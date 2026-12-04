@@ -1,0 +1,574 @@
+cmake_minimum_required(VERSION 3.20)
+project(Win2Win VERSION 0.2.0 LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+option(WIN2WIN_SANITIZERS "Enable address and undefined-behavior sanitizers" OFF)
+set(ZYDIS_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(ZYDIS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(ZYDIS_BUILD_DOXYGEN OFF CACHE BOOL "" FORCE)
+set(ZYDIS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(ZYDIS_FEATURE_ENCODER OFF CACHE BOOL "" FORCE)
+if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zydis/CMakeLists.txt")
+  message(FATAL_ERROR "Initialize the pinned decoder: git submodule update --init --recursive third_party/zydis")
+endif()
+add_subdirectory(third_party/zydis EXCLUDE_FROM_ALL)
+# Native x64 helpers preserve the host FP environment and the guest's 80-bit x87 values.
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
+  message(FATAL_ERROR "The current native runtime requires an x64 host")
+endif()
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(WR_GAS_ABI sysv)
+if(WIN32)
+  set(WR_GAS_ABI win64)
+endif()
+set(WR_FP_OUT "${CMAKE_CURRENT_BINARY_DIR}/native")
+set(WR_FP_GENERATOR "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_fp_asm.py")
+add_custom_command(
+  OUTPUT "${WR_FP_OUT}/x87_helpers.asm" "${WR_FP_OUT}/x87_helpers.S"
+  COMMAND "${Python3_EXECUTABLE}" "${WR_FP_GENERATOR}" --out "${WR_FP_OUT}" --gas-abi ${WR_GAS_ABI}
+  DEPENDS "${WR_FP_GENERATOR}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/sse_recipes.py"
+  VERBATIM)
+if(MSVC)
+  enable_language(ASM_MASM)
+  add_library(win2win_native STATIC "${WR_FP_OUT}/x87_helpers.asm")
+else()
+  enable_language(ASM)
+  add_library(win2win_native STATIC "${WR_FP_OUT}/x87_helpers.S")
+endif()
+set_target_properties(win2win_native PROPERTIES POSITION_INDEPENDENT_CODE ON)
+add_library(win2win_core src/pe.cpp src/pe_modules.cpp src/resources.cpp src/x86.cpp src/cfg.cpp src/lift.cpp)
+target_include_directories(win2win_core PUBLIC include)
+target_link_libraries(win2win_core PUBLIC Zydis)
+if(MSVC)
+  # Correct guest faults depend on C++ stack unwinding (locks, scratch pages,
+  # and callback scopes). Keep this a transitive requirement, not a default
+  # CMAKE_CXX_FLAGS value that an ASan or parent-project configuration can erase.
+  target_compile_options(win2win_core PUBLIC
+    "$<$<COMPILE_LANGUAGE:CXX>:/EHsc>"
+    "$<$<COMPILE_LANGUAGE:CXX>:/we4530>")
+  target_compile_options(win2win_core PRIVATE /W4 /permissive-)
+else()
+  target_compile_options(win2win_core PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+endif()
+if(WIN2WIN_SANITIZERS AND NOT MSVC)
+  target_compile_options(win2win_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
+  target_link_options(win2win_core PUBLIC -fsanitize=address,undefined)
+endif()
+add_library(win2win_guest src/runtime/process.cpp src/runtime/win32.cpp src/runtime/gui.cpp src/runtime/directdraw.cpp src/runtime/direct3d9.cpp src/runtime/dxgi.cpp src/runtime/registry.cpp src/runtime/waveaudio.cpp src/runtime/winsock.cpp src/runtime/winhttp.cpp src/runtime/iphelper.cpp src/runtime/netbios.cpp src/runtime/xinput.cpp src/runtime/ole.cpp src/runtime/d3dx9_math.cpp src/runtime/common_controls.cpp src/runtime/d3d_reflect.cpp src/runtime/d3dx_textures.cpp src/runtime/d3dx11_compile.cpp src/runtime/directinput8.cpp src/runtime/directsound.cpp)
+find_package(Threads REQUIRED)
+target_sources(win2win_guest PRIVATE src/runtime/file_overlap.cpp src/runtime/diagnostics.cpp)
+target_link_libraries(win2win_guest PUBLIC win2win_core win2win_native PRIVATE Threads::Threads)
+if(WIN32)
+  target_link_libraries(win2win_guest PUBLIC user32 comdlg32 gdi32 gdiplus ole32 opengl32 ddraw d3d9 dxgi dxguid uuid dinput8 advapi32 winmm ws2_32 winhttp iphlpapi msimg32)
+endif()
+add_executable(win2win src/main.cpp)
+target_link_libraries(win2win PRIVATE win2win_guest)
+include(CTest)
+if(BUILD_TESTING)
+  if(WIN32)
+    add_executable(win2win_directdraw_boundary tests/directdraw_boundary.cpp)
+    target_link_libraries(win2win_directdraw_boundary PRIVATE win2win_guest)
+    add_test(NAME directdraw_boundary COMMAND win2win_directdraw_boundary)
+    set_tests_properties(directdraw_boundary PROPERTIES TIMEOUT 60)
+    add_executable(win2win_gui_boundary tests/gui_boundary.cpp)
+    target_link_libraries(win2win_gui_boundary PRIVATE win2win_guest)
+    add_test(NAME gui_boundary COMMAND win2win_gui_boundary)
+    set_tests_properties(gui_boundary PROPERTIES TIMEOUT 60)
+    add_executable(win2win_xinput_boundary tests/xinput_boundary.cpp)
+    target_link_libraries(win2win_xinput_boundary PRIVATE win2win_guest)
+    add_test(NAME xinput_boundary COMMAND win2win_xinput_boundary)
+    set_tests_properties(xinput_boundary PROPERTIES TIMEOUT 60)
+  endif()
+  add_executable(win2win_resource_tests tests/resources.cpp)
+  target_link_libraries(win2win_resource_tests PRIVATE win2win_core)
+  add_test(NAME resources COMMAND win2win_resource_tests)
+  add_executable(win2win_tests tests/core.cpp)
+  target_link_libraries(win2win_tests PRIVATE win2win_core)
+  add_test(NAME core COMMAND win2win_tests)
+  add_executable(win2win_fp_faults tests/fp_faults.cpp)
+  target_link_libraries(win2win_fp_faults PRIVATE win2win_core win2win_native)
+  add_test(NAME fp_faults COMMAND win2win_fp_faults)
+  add_test(NAME target_fp_selector COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/target_fp_selector.py)
+  add_test(NAME nls_data COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_nls.py --check)
+  add_executable(win2win_exception_unwind tests/exception_unwind.cpp)
+  target_link_libraries(win2win_exception_unwind PRIVATE win2win_core Threads::Threads)
+  add_test(NAME exception_unwind COMMAND win2win_exception_unwind)
+  set_tests_properties(exception_unwind PROPERTIES TIMEOUT 30)
+  add_executable(win2win_nls_tests tests/nls.cpp)
+  target_link_libraries(win2win_nls_tests PRIVATE win2win_guest)
+  add_test(NAME nls COMMAND win2win_nls_tests)
+  add_executable(win2win_process_tests tests/process.cpp)
+  target_link_libraries(win2win_process_tests PRIVATE win2win_guest)
+  add_test(NAME process COMMAND win2win_process_tests)
+  add_executable(win2win_runtime_tests tests/runtime.cpp)
+  target_link_libraries(win2win_runtime_tests PRIVATE win2win_core Threads::Threads)
+  add_test(NAME runtime COMMAND win2win_runtime_tests)
+  find_package(Python3 COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME frontend COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/frontend.py $<TARGET_FILE:win2win>)
+  endif()
+endif()
+option(WIN2WIN_CONFORMANCE "Compile translated fixtures and compare with external Unicorn" OFF)
+if(BUILD_TESTING AND WIN2WIN_CONFORMANCE)
+  if(WIN32)
+    add_test(NAME directdraw_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/directdraw_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --out ${CMAKE_CURRENT_BINARY_DIR}/directdraw_program)
+    set_tests_properties(directdraw_program PROPERTIES TIMEOUT 300)
+    add_test(NAME window_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/window_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --out ${CMAKE_CURRENT_BINARY_DIR}/window_program)
+    set_tests_properties(window_program PROPERTIES TIMEOUT 300)
+  endif()
+  if(NOT Python3_Interpreter_FOUND)
+    message(FATAL_ERROR "Conformance tests require Python 3 and the optional Unicorn package")
+  endif()
+  add_test(NAME callback_abi COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi_callbacks.py
+    --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --out ${CMAKE_CURRENT_BINARY_DIR}/abi_callbacks)
+  add_test(NAME program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program.py
+    --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --out ${CMAKE_CURRENT_BINARY_DIR}/program)
+  set(WIN2WIN_TEST_NINJA ninja)
+  if(CMAKE_GENERATOR MATCHES "^Ninja")
+    set(WIN2WIN_TEST_NINJA "${CMAKE_MAKE_PROGRAM}")
+  endif()
+  add_test(NAME crt_initializer_startup
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_initializer_startup.py
+      --tool $<TARGET_FILE:win2win> --source ${CMAKE_CURRENT_SOURCE_DIR}
+      --cmake ${CMAKE_COMMAND} --ninja ${WIN2WIN_TEST_NINJA} --cxx ${CMAKE_CXX_COMPILER}
+      --out ${CMAKE_CURRENT_BINARY_DIR}/crt_initializer_startup)
+  set_tests_properties(crt_initializer_startup PROPERTIES TIMEOUT 300)
+  if(WIN32 AND MSVC)
+    add_test(NAME user32_graphics_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/user32_graphics_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/user32_graphics_program)
+    set_tests_properties(user32_graphics_program PROPERTIES TIMEOUT 360)
+    add_test(NAME user32_messagebox_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/user32_messagebox_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/user32_messagebox_program)
+    set_tests_properties(user32_messagebox_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME legacy_window_dib_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/legacy_window_dib_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/legacy_window_dib_program)
+    set_tests_properties(legacy_window_dib_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME virtual_display_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/virtual_display_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/virtual_display_program)
+    set_tests_properties(virtual_display_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME common_dialog_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/common_dialog_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/common_dialog_program)
+    set_tests_properties(common_dialog_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME user32_system_parameters_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/user32_system_parameters_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/user32_system_parameters_program)
+    set_tests_properties(user32_system_parameters_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME user32_wsprintf_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/user32_wsprintf_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/user32_wsprintf_program)
+    set_tests_properties(user32_wsprintf_program PROPERTIES TIMEOUT 360)
+    add_test(NAME user32_dialog_items_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/user32_dialog_items_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/user32_dialog_items_program)
+    set_tests_properties(user32_dialog_items_program PROPERTIES TIMEOUT 360)
+    add_test(NAME user32_clipboard_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/user32_clipboard_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/user32_clipboard_program)
+    set_tests_properties(user32_clipboard_program PROPERTIES TIMEOUT 360)
+    add_test(NAME user32_image_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/user32_graphics_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/user32_image_program --images)
+    set_tests_properties(user32_image_program PROPERTIES TIMEOUT 360)
+
+    add_test(NAME direct3d9_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/direct3d9_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/direct3d9_program)
+    set_tests_properties(direct3d9_program PROPERTIES TIMEOUT 360)
+    add_test(NAME d3dx9_texture_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/d3dx9_texture_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/d3dx9_texture_program)
+    set_tests_properties(d3dx9_texture_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME d3dx9_export_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/d3dx9_export_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/d3dx9_export_program)
+    set_tests_properties(d3dx9_export_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME directsound_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/directsound_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/directsound_program)
+    set_tests_properties(directsound_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME d3d_reflect_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/d3d_reflect_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/d3d_reflect_program)
+    set_tests_properties(d3d_reflect_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME d3dx9_ctab_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/d3dx9_ctab_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/d3dx9_ctab_program)
+    set_tests_properties(d3dx9_ctab_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME pe_modules_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/pe_modules_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/pe_modules_program)
+    set_tests_properties(pe_modules_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME disable_thread_library_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/disable_thread_library_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/disable_thread_library_program)
+    set_tests_properties(disable_thread_library_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME pe_delay_forward_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/pe_delay_forward_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/pe_delay_forward_program)
+    set_tests_properties(pe_delay_forward_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME bundle_diagnostics_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/bundle_diagnostics_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/bundle_diagnostics_program)
+    set_tests_properties(bundle_diagnostics_program PROPERTIES TIMEOUT 120)
+    add_test(NAME netbios_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/netbios_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/netbios_program)
+    set_tests_properties(netbios_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME d3dx_modern_texture_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/d3dx_modern_texture_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/d3dx_modern_texture_program)
+    set_tests_properties(d3dx_modern_texture_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME d3dx11_compile_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/d3dx11_compile_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/d3dx11_compile_program)
+    set_tests_properties(d3dx11_compile_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME dialog_lifecycle_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/dialog_lifecycle_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/dialog_lifecycle_program)
+    set_tests_properties(dialog_lifecycle_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME dxgi_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/dxgi_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/dxgi_program)
+    set_tests_properties(dxgi_program PROPERTIES TIMEOUT 480)
+    add_test(NAME directinput8_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/directinput8_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/directinput8_program)
+    set_tests_properties(directinput8_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME gdiplus_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/gdiplus_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/gdiplus_program)
+    set_tests_properties(gdiplus_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME mmx_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/mmx_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/mmx_program)
+    set_tests_properties(mmx_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME alpha_blend_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/alpha_blend_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/alpha_blend_program)
+    set_tests_properties(alpha_blend_program PROPERTIES TIMEOUT 360)
+    add_test(NAME d3dx9_half_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/d3dx9_half_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/d3dx9_half_program)
+    set_tests_properties(d3dx9_half_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME waveout_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/waveaudio_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/waveout_program)
+    add_test(NAME wavein_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/waveaudio_program.py
+      --mode capture --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/wavein_program)
+    add_test(NAME waveaudio_loopback COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/waveaudio_program.py
+      --mode loopback --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/waveaudio_loopback)
+    add_test(NAME waveaudio_callbacks COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/waveaudio_program.py
+      --mode callbacks --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/waveaudio_callbacks)
+    set_tests_properties(waveout_program wavein_program waveaudio_loopback waveaudio_callbacks
+      PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME winsock_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/winsock_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/winsock_program)
+    add_test(NAME winsock_lookup COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/winsock_program.py
+      --mode lookup --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/winsock_lookup)
+    add_test(NAME winsock_overlapped COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/winsock_program.py
+      --mode overlapped --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/winsock_overlapped)
+    add_test(NAME winsock_async_select COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/winsock_program.py
+      --mode async-select --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/winsock_async_select)
+    set_tests_properties(winsock_program winsock_lookup winsock_overlapped winsock_async_select PROPERTIES TIMEOUT 360)
+    add_test(NAME crt_case_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_case_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_case_program)
+    set_tests_properties(crt_case_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_environment_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_environment_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_environment_program)
+    set_tests_properties(crt_environment_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_process_globals_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_process_globals_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_process_globals_program)
+    set_tests_properties(crt_process_globals_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_ctype_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_ctype_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_ctype_program)
+    set_tests_properties(crt_ctype_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_integer_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_integer_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_integer_program)
+    set_tests_properties(crt_integer_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_secure_copy_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_secure_copy_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_secure_copy_program)
+    set_tests_properties(crt_secure_copy_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_multibyte_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_multibyte_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_multibyte_program)
+    set_tests_properties(crt_multibyte_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_thread_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_thread_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_thread_program)
+    set_tests_properties(crt_thread_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_aligned_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_aligned_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_aligned_program)
+    set_tests_properties(crt_aligned_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_stream_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_stream_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_stream_program)
+    set_tests_properties(crt_stream_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_sin_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_sin_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_sin_program)
+    set_tests_properties(crt_sin_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_x87_math_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_x87_math_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_x87_math_program)
+    set_tests_properties(crt_x87_math_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_fp_control_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_fp_control_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_fp_control_program)
+    set_tests_properties(crt_fp_control_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME vc80_string_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/vc80_string_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/vc80_string_program)
+    set_tests_properties(vc80_string_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME vc80_signal_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/vc80_signal_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/vc80_signal_program)
+    set_tests_properties(vc80_signal_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME vc80_onexit_locks_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/vc80_onexit_locks_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/vc80_onexit_locks_program)
+    set_tests_properties(vc80_onexit_locks_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME vc80_exception_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/vc80_exception_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/vc80_exception_program)
+    set_tests_properties(vc80_exception_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME vc80_stream_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/vc80_stream_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/vc80_stream_program)
+    set_tests_properties(vc80_stream_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_text_decimal_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_text_decimal_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_text_decimal_program)
+    set_tests_properties(crt_text_decimal_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_qsort_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_qsort_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_qsort_program)
+    set_tests_properties(crt_qsort_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME guest_seh_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_seh_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/guest_seh_program)
+    set_tests_properties(guest_seh_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME forwarded_callback_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/forwarded_callback_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/forwarded_callback_program)
+    set_tests_properties(forwarded_callback_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME vc80_cxx_eh_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/vc80_cxx_eh_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/vc80_cxx_eh_program)
+    set_tests_properties(vc80_cxx_eh_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME vc80_cxx_class_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/vc80_cxx_class_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/vc80_cxx_class_program)
+    set_tests_properties(vc80_cxx_class_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME vc80_seh4_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/vc80_seh4_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/vc80_seh4_program)
+    set_tests_properties(vc80_seh4_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME guest_spawn_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_spawn_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/guest_spawn_program)
+    set_tests_properties(guest_spawn_program PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
+    add_test(NAME guest_popen_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_popen_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/guest_popen_program)
+    set_tests_properties(guest_popen_program PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
+    add_test(NAME guest_stack_recovery_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_stack_recovery_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/guest_stack_recovery_program)
+    set_tests_properties(guest_stack_recovery_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_nonlocal_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_nonlocal_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_nonlocal_program)
+    set_tests_properties(crt_nonlocal_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_purecall_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_purecall_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_purecall_program)
+    set_tests_properties(crt_purecall_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME msvcp_values_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/msvcp_values_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/msvcp_values_program)
+    set_tests_properties(msvcp_values_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME cooperative_sleep_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/cooperative_sleep_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/cooperative_sleep_program)
+    set_tests_properties(cooperative_sleep_program PROPERTIES TIMEOUT 300)
+    add_test(NAME file_overlap_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/file_overlap_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/file_overlap_program)
+    set_tests_properties(file_overlap_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME device_metadata_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/device_metadata_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/device_metadata_program)
+    set_tests_properties(device_metadata_program PROPERTIES TIMEOUT 360)
+    add_test(NAME named_pipe_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/named_pipe_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/named_pipe_program)
+    set_tests_properties(named_pipe_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_numeric_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_numeric_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_numeric_program)
+    set_tests_properties(crt_numeric_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_time_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_time_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_time_program)
+    set_tests_properties(crt_time_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_localtime_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_localtime_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_localtime_program)
+    set_tests_properties(crt_localtime_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_timezone_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_timezone_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_timezone_program)
+    set_tests_properties(crt_timezone_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_calendar_format_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_calendar_format_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_calendar_format_program)
+    set_tests_properties(crt_calendar_format_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_errors_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_errors_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_errors_program)
+    set_tests_properties(crt_errors_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_path_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_path_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_path_program)
+    set_tests_properties(crt_path_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_stat_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_stat_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_stat_program)
+    set_tests_properties(crt_stat_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_descriptor_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_descriptor_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_descriptor_program)
+    set_tests_properties(crt_descriptor_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_find_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_find_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_find_program)
+    set_tests_properties(crt_find_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_decimal_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_decimal_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_decimal_program)
+    set_tests_properties(crt_decimal_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME vc80_scanf_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/vc80_scanf_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/vc80_scanf_program)
+    set_tests_properties(vc80_scanf_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_format_int_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_format_int_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_format_int_program)
+    set_tests_properties(crt_format_int_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_stdio_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_stdio_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_stdio_program)
+    set_tests_properties(crt_stdio_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_print_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_print_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_print_program)
+    set_tests_properties(crt_print_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME crt_wide_print_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_wide_print_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_wide_print_program)
+    set_tests_properties(crt_wide_print_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME wait_fault_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/wait_fault_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/wait_fault_program)
+    set_tests_properties(wait_fault_program PROPERTIES TIMEOUT 360)
+    add_test(NAME winhttp_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/winhttp_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/winhttp_program)
+    set_tests_properties(winhttp_program PROPERTIES TIMEOUT 360)
+    add_test(NAME winhttp_callback_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/winhttp_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/winhttp_callback_program --callbacks)
+    set_tests_properties(winhttp_callback_program PROPERTIES TIMEOUT 360)
+    add_test(NAME shell_compat_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/shell_compat_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/shell_compat_program)
+    set_tests_properties(shell_compat_program PROPERTIES TIMEOUT 360)
+    add_test(NAME iphelper_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/iphelper_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/iphelper_program)
+    set_tests_properties(iphelper_program PROPERTIES TIMEOUT 360)
+    add_test(NAME xinput_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/xinput_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/xinput_program)
+    set_tests_properties(xinput_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME ole_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/ole_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/ole_program)
+    set_tests_properties(ole_program PROPERTIES TIMEOUT 360)
+    add_test(NAME ole_stream_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/ole_stream_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/ole_stream_program)
+    set_tests_properties(ole_stream_program PROPERTIES TIMEOUT 360)
+    add_test(NAME ole_apartment_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/ole_apartment_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/ole_apartment_program)
+    set_tests_properties(ole_apartment_program PROPERTIES TIMEOUT 360)
+    add_test(NAME cosetproxyblanket_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/cosetproxyblanket_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/cosetproxyblanket_program)
+    set_tests_properties(cosetproxyblanket_program PROPERTIES TIMEOUT 360)
+    add_test(NAME dbghelp_modules_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/dbghelp_modules_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/dbghelp_modules_program)
+    set_tests_properties(dbghelp_modules_program PROPERTIES TIMEOUT 360)
+    add_test(NAME guest_minidump_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_minidump_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/guest_minidump_program)
+    set_tests_properties(guest_minidump_program PROPERTIES TIMEOUT 360)
+    add_test(NAME dbghelp_stackwalk_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/dbghelp_stackwalk_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/dbghelp_stackwalk_program)
+    set_tests_properties(dbghelp_stackwalk_program PROPERTIES TIMEOUT 360)
+    add_test(NAME com_activation_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/com_activation_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/com_activation_program)
+    set_tests_properties(com_activation_program PROPERTIES TIMEOUT 360)
+    add_test(NAME common_controls_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/common_controls_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/common_controls_program)
+    set_tests_properties(common_controls_program PROPERTIES TIMEOUT 360)
+    add_test(NAME crt_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_program.py
+      --out ${CMAKE_CURRENT_BINARY_DIR}/crt_program)
+    set_tests_properties(crt_program PROPERTIES TIMEOUT 180)
+  endif()
+  add_test(NAME controlflow COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/controlflow.py
+    --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --out ${CMAKE_CURRENT_BINARY_DIR}/controlflow)
+  add_test(NAME simd COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/floating.py
+    --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --out ${CMAKE_CURRENT_BINARY_DIR}/simd
+    --native-lib $<TARGET_FILE:win2win_native> --vectors 192 --simd)
+  add_test(NAME floating COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/floating.py
+    --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --out ${CMAKE_CURRENT_BINARY_DIR}/floating
+    --native-lib $<TARGET_FILE:win2win_native> --vectors 192)
+  add_test(NAME conformance COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance.py
+    --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER}
+    --out ${CMAKE_CURRENT_BINARY_DIR}/conformance --vectors 256)
+  add_test(NAME hot_blocks COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/hot_blocks.py
+    --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+    --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/hot_blocks_fixture)
+  set_tests_properties(hot_blocks PROPERTIES TIMEOUT 360)
+  add_test(NAME function_differential COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance.py
+    --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER}
+    --out ${CMAKE_CURRENT_BINARY_DIR}/function_differential --self-test-functions)
+endif()

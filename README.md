@@ -1,0 +1,310 @@
+# Win2Win
+
+A developing static-recompilation tool for **PE32/i386 Windows programs**, with
+**native Windows x64** as the first intended game host. Guest registers, pointers,
+flags and addresses remain 32-bit; they are not widened into host pointers.
+
+## What exists now
+
+The first seven gates total **50/100 roadmap planning points**. This is a
+verified engineering checkpoint for the documented target profile, not a measure
+of total unknown work, gameplay completion or universal Windows compatibility.
+The exact source, CI and local evidence are recorded in `docs/status.md`.
+
+The 0.2 runtime generates complete CMake/x64 projects for a bounded
+PE32 profile, as well as individual translated slices. It has a Zydis-backed
+analyzer, guarded switch recovery, broad tested integer execution, 80-bit x87
+and SSE/SSE2 helpers, sparse guest memory, fixed-image loading, checked import
+marshalling, heap/file/text APIs and compiled guest callbacks.
+
+The Windows host now has a tested, bounded USER32/GDI/WGL backend: native window
+creation, compiled window callbacks, checked icon resources and an OpenGL
+bootstrap. An author-written original PE32 and its generated x64 version create
+real windows and produce identical triangle framebuffers. Windows, Linux and
+native Windows GUI AddressSanitizer checks passed. See `docs/windowing.md` and
+`verification/windowing-ci.json` for the exact source and acceptance evidence.
+
+**A complete game is not claimed playable yet.** The last verified private-target
+startup was on the Linux diagnostic host, which still stops at
+`USER32!LoadIconA` because no non-Windows GUI backend is provided. The Windows
+synthetic frame is fixture evidence only; target initialization, rendering, and
+player control remain separate acceptance milestones. Read
+`docs/runtime-scope.md` and `docs/status.md` for the historical runtime evidence
+and explicit unsupported boundaries.
+
+## Build
+
+Use CMake 3.20+, Python 3, a C++20 compiler, and Git. On Windows, use an x64 Visual Studio
+developer shell. Only the decoder is needed for normal builds:
+
+```sh
+git submodule update --init --recursive third_party/zydis
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
+
+The executable is `build/win2win` on a single-configuration Unix generator,
+or `build/Release/win2win.exe` with Visual Studio. Ninja on Windows places it
+at `build/win2win.exe`.
+
+```sh
+win2win analyze input.exe pe.json
+win2win imports input.exe imports.json
+win2win cfg input.exe cfg.json
+win2win coverage input.exe coverage.json
+win2win lift input.exe slice.cpp --entry 0x00401000
+```
+
+`lift` emits **C++ source**, not a replacement game EXE. Link emitted source with
+`include/win2win/runtime.hpp` and provide an initialized guest CPU/memory.
+The checked examples in `tests/conformance.py` demonstrate this end to end.
+
+To compare an individual PE32 function with Unicorn, specify its guest entry
+address and concrete cases. The harness supplies a return address and a stack,
+then compares all eight general registers, the return PC, selected x86 flags,
+the stack, and mapped PE bytes. Use leaf routines or functions whose callees
+can run with the supplied memory and without OS imports.
+
+```powershell
+python tests/conformance.py --tool build/win2win.exe --cxx cl --out build/function-check --target input.exe --function-cases cases.json
+```
+
+```json
+{
+  "functions": [{
+    "name": "example",
+    "entry": "0x00401000",
+    "cases": [{
+      "name": "two arguments",
+      "args": [4, 7],
+      "registers": {"ecx": "0x00402000"},
+      "memory": [{"address": "0x00402000", "hex": "11000000"}],
+      "flag_mask": "0x8d5"
+    }]
+  }]
+}
+```
+
+Arguments are 32-bit stack words. Other registers start at zero and the default
+flags are `0x202`. A case can set `flags` or narrow the bits checked with
+`flag_mask`. The default mask uses defined arithmetic flags and DF. Patches
+can initialize PE data or test-stack data outside the call frame. The
+`function_differential` CTest case exercises the harness with the optional
+`WIN2WIN_CONFORMANCE` test configuration.
+
+Unsupported instructions, imports or indirect transfers are errors, never no-ops.
+An unsupported translation does not overwrite the selected output file.
+The CLI also refuses to overwrite its input executable.
+
+Run `imports` before generating a project to find missing static PE imports.
+The report includes the input SHA-256, host profile, and one row per IAT slot.
+Each symbol is marked `function`, `data`, or `missing` using the built runtime's
+registry. Registration indicates availability. Dynamic resolutions and application
+behavior require runtime evidence.
+
+The `delay_imports` report array identifies delay-load slots and their original
+guest thunk addresses. Generated projects admit those thunks and preserve the
+on-disk IAT until the guest's linker helper binds a symbol on first use. This
+uses the guest DLL and export registry. The MSVC unload helper can restore the
+original delay IAT, release its DLL reference, and bind again on a later call.
+The guest registry tracks load-time and explicit references, with pinning
+available through `GetModuleHandleEx`.
+
+`coverage` reports translation gaps by normalized instruction form with counts,
+guest addresses, disassembly and original bytes. The legacy mnemonic totals remain
+available for existing consumers. Check the budget and discovery diagnostics before
+using the counts to scope implementation work.
+
+Discovery follows image-backed CRT initializer tables passed via immediate
+`push` arguments to `MSVCR80.dll!_initterm` or `_initterm_e`, including calls
+through an import thunk. The CFG labels candidate edges `crt_initializer_static`.
+Runtime dispatch still reads the live table and checks each callback target.
+
+Discovery can follow a constant address in a read-only indirect call or jump
+slot. It also recognizes an adjacent `MOV` that loads an executable address
+into the register used by an indirect transfer. The CFG records these edges
+while generated code reads the live operand at runtime.
+
+The PE32 loader initializes static TLS for the initial guest thread before
+dispatching the executable's TLS callback array. Callbacks receive process
+attach and normal process detach notifications in table order. Forced process
+termination skips detach. The runtime checks each live callback target against
+guest execution permissions and the generated dispatcher.
+
+## Generate a native project
+
+```sh
+win2win project input.exe generated/project
+cmake -S generated/project -B generated/project/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWIN2WIN_SOURCE=/absolute/path/to/Win2Win
+cmake --build generated/project/build --parallel 2
+```
+
+Run `recompiled_program` (or `.exe` on Windows) with the original `input.exe`
+and `--root /path/to/data`. The SHA-256 must match. Writes are disabled unless
+`--allow-write` is explicitly supplied. `--report report.json` preserves the
+actual stop/failure, and `--budget N` bounds execution. `--wait-budget-ms N`
+sets the per-call wait budget for synchronization and sleep APIs, with a default
+of 1000 ms. A longer guest wait stops with a budget fault if it reaches that
+limit. No interpreter fallback
+is used. Unsupported imports/instructions stop, rather than returning dummy success.
+
+To lift a PE32 helper DLL with the executable, add `--module helper.dll`
+to project generation and pass the same original DLL to the generated
+runner as `--module helper.dll`. Repeat the flag for each dependency.
+The manifest records each input's SHA-256 and guest image base.
+The runner checks every input before starting guest execution.
+When a traced destination is inside a DLL, pass its RVA plus that DLL's
+manifest image base to `--seed`. Discovery adds it to the matching image.
+
+Run reports also summarize named and ordinal export requests made through
+`GetProcAddress` and `wglGetProcAddress`. A resolved symbol means the lookup
+returned a bridge. Invocation and behavioral verification have separate evidence.
+After 256 distinct lookup outcomes, the report counts omitted requests while
+continuing to update previously recorded entries.
+
+With `--progress-every N`, long runs emit a progress record to stderr after
+every N guest instructions. Each record includes the guest thread, the last
+executed address, and the remaining budget.
+
+Repeat `--first-hit ADDRESS` to watch 32-bit guest addresses. Supply a function
+entry or an instruction address from a symbol map or trace. The first
+successful execution at each address emits a JSON record to stderr with its
+guest thread, instruction ordinal, and destination. The process report
+retains the first hits in execution order and lists any requested addresses
+the run did not execute.
+
+
+Use `--diagnostics-ms 2000` to emit live JSON snapshots while the runner
+executes, including during host waits. Each event records the active APIs and
+which calls have parked their guest worker. Snapshots also include the latest
+indirect branch per guest thread and recent wait and traced API lifecycle
+events. Diagnostics are bounded and the final process report retains a
+snapshot.
+
+Repeat `--first-hit ADDRESS` alongside diagnostics to divide wall time, host
+process CPU time, guest instructions, and API calls at those addresses.
+Use identical inputs and first-hit addresses when comparing builds.
+
+```powershell
+recompiled_program.exe input.exe --diagnostics-ms 2000 --first-hit 0x00401000 --report run.json 2> runtime.jsonl
+```
+
+
+For a hot guest address already verified against the original, repeat
+`--hot-block ADDRESS` during project generation. Build the generated project as
+usual and run it with `--run-hot-blocks`.
+
+```powershell
+win2win project input.exe generated --hot-block 0x00401000
+generated/build/recompiled_program.exe input.exe --run-hot-blocks
+```
+
+The generator groups up to 16 admitted straight-line instructions at each
+address. Each instruction retains its byte guard and budget charge. The
+runner preserves exact progress, first-hit and fault boundaries and uses
+single stepping while other guest threads can run or I/O is pending. The
+`hot_blocks` report lists the executed groups and the instructions they
+covered. Running the same executable with its ordinary arguments provides
+the single-step baseline.
+
+
+
+`api_dispatch_totals` counts API dispatch attempts and normal returns for the
+entire run. The recent transfer window keeps arguments and results for the last
+32 entries. A handler can return an API-level failure code and still count as
+completed.
+
+Supply a full guest command line with `--command-line` to exercise the narrow
+MSVCR80 startup bridge. Its arguments and initial guest environment use
+NUL-terminated strings and arrays of 32-bit guest pointers. The startup bridge
+captures the guest environment on first use and supports literal wildcards
+when wildcard expansion is disabled.
+
+The event bridge supports manual- and auto-reset events, named aliases within a
+guest process, and bounded waits. Multi-object waits accept up to 64
+event, mutex and semaphore handles. The Ex variant supports non-alertable waits. Windows runs use
+unnamed native events under the guest's handle table. Cross-process named events
+and explicit event security attributes are outside this bridge's scope.
+
+Named semaphores use the same guest-local namespace. The runtime validates the
+wait and release access rights of each guest handle. Windows runs back the
+guest object with an unnamed native semaphore.
+
+Critical sections support recursive acquisition and nonblocking try-enter in
+the current single-thread guest. Spin counts are zero in that profile.
+
+`GetSystemInfo` returns a PE32 system record for the virtual x86 processor.
+Affinity queries and setters use one guest processor and affect only guest
+pseudo-handles.
+
+For a private integration, first apply a SHA-bound observed seed profile:
+
+```sh
+python tools/create_project.py --tool build/win2win --exe local/target/program.exe --profile local/target/runtime.json --out generated/target
+```
+
+Supply the original assets locally. Do not commit generated game source, images,
+or data. A generated project is a development tool, not a redistributable game.
+
+## Test translated code
+
+Unicorn is a separate optional test dependency, not part of the product runtime:
+
+```sh
+python -m pip install unicorn==2.1.2
+cmake -S . -B build -DWIN2WIN_CONFORMANCE=ON
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
+
+On Windows, the MSVCR80 fixture tests reuse their Ninja build directories.
+Each run rebuilds and executes the original PE32, regenerates its translation
+with the current lifter, and compares fresh native and translated output.
+Ninja recompiles changed generated code and runtime dependencies as needed.
+
+The integer suite compiles 230 author-created x86 fixtures into a native x64 library and
+checks 256 states per fixture against Unicorn, including registers, EIP, defined
+status flags, and the complete 64 KiB test stack. Windows CI builds the generated
+code with MSVC; Linux CI additionally runs an actual i386 hardware oracle.
+The hardware runner returns **77 (unsupported)**, not success, when the kernel
+cannot execute ELF32. It does not accept game binaries.
+
+## Private target integration
+
+Keep the user-owned executable under ignored `local/`, never in Git. The contract
+is tied to one exact SHA-256, so addresses cannot silently apply to another build:
+
+```sh
+python tools/validate_target.py --tool build/win2win --exe local/target/program.exe --contract local/target/contract.json --out build/target --conformance
+```
+
+Use the appropriate Windows executable path and `--cxx cl` in a developer shell.
+The real-input floating-point corpus can also be reproduced locally on Linux:
+
+```sh
+python tests/floating.py --tool build/win2win --native-lib build/libwin2win_native.a --target local/target/program.exe --contract local/target/contract.json --out local/target-fp --vectors 384
+```
+
+This selects bounded original x87 sequences, not entire game functions. Generated
+game-derived source, manifests and test images remain under ignored `build/` or
+`local/`. No game files are needed by CI. Private-target startup and real-input FP
+results are local observations; Windows CI compares synthetic programs and fixtures.
+
+## Reference repositories
+
+The Zydis submodule pins the decoder used by the CLI. Native floating-point
+helpers are generated from Win2Win-owned scripts at build time. Other open-source
+projects may be checked out under ignored `research/` for local analysis and
+cross-comparison; they are not product dependencies. The local helper can fetch
+selected references on demand:
+
+```sh
+python tools/references.py xboxrecomp recomp-kit remill
+python tools/references.py --all
+```
+
+`--all` includes large repositories. Exact commits and roles are documented;
+no updater follows a moving branch silently. See `NOTICE.md` before copying or
+linking upstream code. The main repository contains no proprietary game binary,
+asset archive, PDB or game-derived generated source.

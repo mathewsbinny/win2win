@@ -1,0 +1,219 @@
+namespace guest_seh {
+constexpr U32 end_of_chain=0xffffffffu;
+constexpr U32 continue_execution=0;
+constexpr U32 continue_search=1;
+constexpr U32 noncontinuable=1u;
+constexpr U32 unwind_flags=0x66u;
+constexpr U32 context_full=0x00010007u;
+constexpr U32 context_size=716;
+constexpr U32 exception_size=80;
+constexpr unsigned argument_limit=15;
+constexpr unsigned chain_limit=1024;
+
+[[noreturn]] void fault(Process& process,const std::string& text) {
+    throw GuestFault(FaultKind::unsupported,process.cpu.eip,"guest SEH: "+text);
+}
+
+struct Scratch {
+    Process& process;
+    U32 address;
+    explicit Scratch(Process& process,std::size_t size):process(process),address(process.allocate_bytes(size)){}
+    Scratch(const Scratch&)=delete;
+    Scratch& operator=(const Scratch&)=delete;
+    ~Scratch(){process.memory.release(address);}
+};
+
+struct Stack {
+    U32 lower, upper;
+    bool includes(U32 address,U32 size) const {
+        return address>=lower && std::uint64_t(address)+size<=upper;
+    }
+};
+
+Stack stack(Process& process) {
+    const auto& cpu=process.cpu;
+    if(!cpu.fs_valid)fault(process,"missing guest TEB");
+    process.memory.check(cpu.fs_base,12,Memory::Read);
+    return {process.memory.load(cpu.fs_base+8,32),process.memory.load(cpu.fs_base+4,32)};
+}
+
+void validate_frame(Process& process,Stack stack,U32 frame,U32 size) {
+    if((frame&3u) || !stack.includes(frame,size))
+        fault(process,"registration outside the active guest stack");
+    process.memory.check(frame,size,Memory::Read);
+}
+
+using Context=std::array<U32,context_size/sizeof(U32)>;
+
+Context make_context(const Cpu& cpu) {
+    Context context{};
+    context[0]=context_full;
+    context[35]=cpu.segment_selectors[SEG_GS];
+    context[36]=cpu.segment_selectors[SEG_FS];
+    context[37]=cpu.segment_selectors[SEG_ES];
+    context[38]=cpu.segment_selectors[SEG_DS];
+    context[39]=cpu.r[EDI];
+    context[40]=cpu.r[ESI];
+    context[41]=cpu.r[EBX];
+    context[42]=cpu.r[EDX];
+    context[43]=cpu.r[ECX];
+    context[44]=cpu.r[EAX];
+    context[45]=cpu.r[EBP];
+    context[46]=cpu.eip;
+    context[47]=cpu.segment_selectors[SEG_CS];
+    context[48]=cpu.flags;
+    context[49]=cpu.r[ESP];
+    context[50]=cpu.segment_selectors[SEG_SS];
+    return context;
+}
+
+template<std::size_t N>
+std::span<const std::uint8_t> bytes(const std::array<U32,N>& input) {
+    return {reinterpret_cast<const std::uint8_t*>(input.data()),sizeof(input)};
+}
+
+#include "guest_seh4.hpp"
+
+U32 dispatch_exception(Process& process,U32 code,U32 flags,std::span<const U32> arguments,bool software=true) {
+    auto& thread=*process.guest_thread_settings(guest_thread_handle);
+    if(thread.seh_dispatch_active)fault(process,"nested RaiseException is not supported");
+    struct ResetActive {
+        Process::ThreadSettings& thread;
+        ~ResetActive(){thread.seh_dispatch_active=false;thread.seh_callback_boundary=0;}
+    } reset{thread};
+    thread.seh_dispatch_active=true;
+    thread.seh_callback_boundary=thread.callback_stack;
+
+    auto& memory=process.memory;
+    const auto active_stack=stack(process);
+    const auto saved_cpu=process.cpu;
+    const auto initial_frame=memory.load(saved_cpu.fs_base,32);
+    auto frame=initial_frame;
+    std::array<U32,exception_size/sizeof(U32)> record{};
+    record[0]=code;
+    record[1]=flags;
+    record[3]=saved_cpu.eip;
+    record[4]=U32(arguments.size());
+    std::copy(arguments.begin(),arguments.end(),record.begin()+5);
+
+    const Scratch scratch(process,exception_size+context_size+4);
+    const auto context_address=scratch.address+exception_size;
+    const auto dispatcher=context_address+context_size;
+    const auto original_context=make_context(saved_cpu);
+    memory.copy_in(scratch.address,bytes(record));
+    memory.copy_in(context_address,bytes(original_context));
+    memory.store(dispatcher,0,32);
+
+    for(unsigned visited=0;frame!=end_of_chain;++visited) {
+        if(visited==chain_limit)fault(process,"registration chain limit");
+        validate_frame(process,active_stack,frame,8);
+        if(frame<saved_cpu.r[ESP])fault(process,"registration precedes the active stack pointer");
+        const auto next=memory.load(frame,32), handler=memory.load(frame+4,32);
+        if((next!=end_of_chain && next<=frame) || !handler)
+            fault(process,"malformed registration chain");
+        const std::array<U32,4> handler_args{scratch.address,frame,context_address,dispatcher};
+        U32 disposition;
+        try {
+            disposition=process.callback(handler,handler_args,false);
+        } catch(const Process::SehResume& resume) {
+            if(resume.pointer_slot) {
+                if(resume.ebp!=frame+16 || resume.pointer_slot!=frame-4)
+                    fault(process,"Handler4 landing does not match the active registration");
+                const auto storage=process.guest_seh_catch_address();
+                std::array<std::uint8_t, exception_size+context_size> payload{};
+                memory.copy_out(scratch.address,payload);
+                memory.copy_in(storage,payload);
+                const auto pointers=storage+exception_size+context_size;
+                memory.store(pointers,storage,32);
+                memory.store(pointers+4,storage+exception_size,32);
+                memory.store(resume.pointer_slot,pointers,32);
+                process.cpu.r[ESI]=resume.pc;
+                for(auto reg : {EBX,ECX,EDX,EDI}) process.cpu.r[reg]=0;
+            } else if(resume.ebp!=frame+12) {
+                fault(process,"C++ landing does not match the active registration");
+            }
+            process.cpu.r[EBP]=resume.ebp;
+            if(software)process.redirect_api_return(resume.pc,resume.esp);
+            else {
+                process.cpu.eip=resume.pc;
+                process.cpu.r[ESP]=resume.esp;
+            }
+            return 0;
+        }
+        if(process.exited())return 0;
+        if(disposition==continue_execution) {
+            if(!software || (flags&noncontinuable))
+                fault(process,"attempted to continue a noncontinuable exception");
+            Context edited{};
+            memory.copy_out(context_address,std::span(reinterpret_cast<std::uint8_t*>(edited.data()),sizeof(edited)));
+            if(edited!=original_context || memory.load(saved_cpu.fs_base,32)!=initial_frame)
+                fault(process,"modified continuation context or registration chain");
+            process.cpu.fp=saved_cpu.fp;
+            return saved_cpu.r[EAX];
+        }
+        if(disposition!=continue_search)fault(process,"nested, collided, or invalid handler disposition");
+        frame=next;
+    }
+    if(!software)fault(process,"unhandled guest stack overflow");
+    fault(process,"unhandled software exception "+std::to_string(code));
+}
+
+U32 raise_exception(Process& process) {
+    const auto code=process.argument(0)&~0x10000000u;
+    const auto flags=process.argument(1)&noncontinuable;
+    const auto pointer=process.argument(3);
+    const auto count=pointer?std::min(process.argument(2),U32(argument_limit)):0;
+    std::array<U32,argument_limit> arguments{};
+    if(count)process.memory.copy_out(pointer,std::span(
+        reinterpret_cast<std::uint8_t*>(arguments.data()),4*count));
+    return dispatch_exception(process,code,flags,std::span(arguments).first(count));
+}
+
+#include "guest_cxx_eh.hpp"
+
+U32 except_handler3(Process& process) {
+    const auto exception=process.argument(0),frame=process.argument(1),context=process.argument(2);
+    auto& memory=process.memory;
+    memory.check(exception,exception_size,Memory::Read);
+    memory.check(context,context_size,Memory::Read);
+    if(memory.load(exception+4,32)&unwind_flags)fault(process,"VC80 unwind is not supported");
+    const auto active_stack=stack(process);
+    if(frame<4)fault(process,"invalid VC80 registration");
+    validate_frame(process,active_stack,frame-4,24);
+
+    const auto table=memory.load(frame+8,32);
+    auto level=memory.load(frame+12,32);
+    if(level==end_of_chain)return continue_search;
+    const Scratch pointers(process,8);
+    memory.store(pointers.address,exception,32);
+    memory.store(pointers.address+4,context,32);
+    const auto location=frame-4;
+    const auto prior=memory.load(location,32);
+    memory.store(location,pointers.address,32);
+    try {
+        for(unsigned visited=0;level!=end_of_chain;++visited) {
+            if(visited==chain_limit)fault(process,"VC80 scope chain limit");
+            const auto entry=std::uint64_t(table)+std::uint64_t(level)*12;
+            if(!table || entry+12>0x100000000ull)fault(process,"invalid VC80 scope table");
+            memory.check(U32(entry),12,Memory::Read);
+            const auto parent=memory.load(U32(entry),32), filter=memory.load(U32(entry)+4,32);
+            if(parent!=end_of_chain && parent>=level)fault(process,"malformed VC80 enclosing scope");
+            if(filter) {
+                const auto decision=std::bit_cast<std::int32_t>(process.callback(filter,{},false,frame+16));
+                if(process.exited())break;
+                if(decision>0)fault(process,"VC80 execute-handler requires guest unwind");
+                if(decision<0) {
+                    memory.store(location,prior,32);
+                    return continue_execution;
+                }
+            }
+            level=parent;
+        }
+    } catch(...) {
+        memory.store(location,prior,32);
+        throw;
+    }
+    memory.store(location,prior,32);
+    return continue_search;
+}
+} // namespace guest_seh

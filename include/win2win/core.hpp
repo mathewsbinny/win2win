@@ -1,0 +1,110 @@
+#pragma once
+#include <Zydis/Zydis.h>
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace wr {
+using Address = std::uint32_t;
+constexpr std::size_t tls_callback_limit=4096;
+struct Section {
+    std::string name;
+    std::uint32_t rva{}, virtual_size{}, raw_offset{}, raw_size{}, characteristics{};
+    std::uint64_t span() const;
+};
+struct Directory { std::uint32_t rva{}, size{}; };
+struct TlsDirectory {
+    Address raw_start{},raw_end{},index{},callbacks{};
+    std::uint32_t zero_fill{},characteristics{};
+};
+struct Import { std::string dll, name; Address iat{}; std::optional<std::uint16_t> ordinal; };
+struct DelayImport { Import symbol; Address initial_target{}; bool unloadable{}; };
+struct Export { Address address{}; bool executable{}; std::string forwarder; };
+struct Image {
+    std::vector<std::uint8_t> bytes;
+    Address base{}, entry{};
+    std::uint32_t size{}, headers_size{};
+    bool large_address_aware{}, dll{};
+    std::array<Directory,16> directories{};
+    std::vector<Section> sections;
+    std::vector<Import> imports;
+    std::vector<DelayImport> delay_imports;
+    std::optional<TlsDirectory> tls;
+    std::set<Address> exports;
+    std::map<std::string,Export> export_symbols;
+    std::vector<Address> tls_callbacks;
+    static Image parse(std::vector<std::uint8_t> bytes);
+    static Image load(const std::filesystem::path& path);
+    Image rebase(Address target) &&;
+    std::optional<std::size_t> offset(Address address, std::size_t count=1) const;
+    std::span<const std::uint8_t> code(Address address) const;
+    const Import* import_at(Address address) const;
+    std::vector<std::uint8_t> mapped() const;
+    std::string json() const;
+};
+struct LiftedImage {
+    std::string name, sha256;
+    Image image;
+};
+struct ModuleExpectation { const char* name; const char* sha256; Address base; };
+struct LinkedExport {
+    Export target;
+    std::vector<std::string> modules;
+};
+std::string pe_module_name(const std::filesystem::path& file);
+LinkedExport resolve_lifted_export(std::span<const LiftedImage> modules,std::string name,std::string symbol);
+std::vector<LiftedImage> plan_module_images(const Image& primary,
+                                            std::span<const std::filesystem::path> paths);
+enum class Flow { normal, call, jump, conditional, ret, stop };
+struct Instruction {
+    Address address{};
+    ZydisDecodedInstruction decoded{};
+    std::array<ZydisDecodedOperand,ZYDIS_MAX_OPERAND_COUNT> operands{};
+    std::vector<std::uint8_t> bytes;
+    std::string text;
+    Flow flow{Flow::normal};
+    std::optional<Address> target, absolute_slot;
+    Address next() const { return address + decoded.length; }
+};
+class Decoder {
+    ZydisDecoder decoder_{};
+    ZydisFormatter formatter_{};
+public:
+    Decoder();
+    std::optional<Instruction> decode(std::span<const std::uint8_t> bytes, Address address) const;
+};
+struct Edge { Address from{}; std::optional<Address> to; std::string kind, detail; };
+struct Block { Address start{}, end{}; std::vector<Address> instructions; };
+struct JumpTable { Address branch{}, guard{}, table{}; std::vector<Address> targets; };
+struct Graph {
+    Address entry{};
+    std::map<Address,Instruction> instructions;
+    std::map<Address,Block> blocks;
+    std::set<Address> function_candidates, roots;
+    std::vector<Edge> edges;
+    std::vector<std::string> diagnostics;
+    std::vector<Address> jump_table_candidates;
+    std::vector<JumpTable> recovered_tables;
+    bool budget_exhausted{};
+    std::string json(const Image& image) const;
+};
+Graph discover(const Image& image, Address entry, std::size_t budget=1000000, bool include_image_roots=true,const std::set<Address>& extra_roots={},bool discover_object_tables=false);
+std::string emit_cpp(const Graph& graph, const std::string& name="recompiled",bool partial=false);
+struct CoverageImage {
+    std::string name,sha256;
+    Address base{},size{};
+    bool dll{},scanned{},budget_exhausted{};
+};
+std::string coverage_json(const Graph& graph,std::span<const CoverageImage> images={});
+void emit_project(const Image& image,const Graph& graph,const std::filesystem::path& output,bool partial=false,
+                  std::span<const LiftedImage> modules={},const std::set<Address>& hot_entries={});
+std::string hex(std::uint64_t value);
+std::string quote(const std::string& value);
+void write_file(const std::filesystem::path& path, const std::string& content);
+}

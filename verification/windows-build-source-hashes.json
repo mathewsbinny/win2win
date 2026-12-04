@@ -1,0 +1,6 @@
+{
+  "tools/windows_x64.py": "046b7bb4b72107086acfb1388b434370de4a03e1a7bb1b47df8017c6732680b1",
+  "tests/windows_x64_build.py": "c74dc1a1bd54dc576d9bbdd4b08fb9212e73709bf3afdb8815ee71c9407c8407",
+  "docs/windows-x64-first.md": "bda83903421608f258410c953cf883e49e932ca75bb5472e6bbfc12492db0b91",
+  ".github/workflows/windows-x64.yml": "4a3f61d1a23cf9ebe0807d24456469eda490198ca0abbf50c71c5f2996bc56ff"
+}
