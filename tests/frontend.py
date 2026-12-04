@@ -1,0 +1,728 @@
+from __future__ import annotations
+import json
+import hashlib
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+from fixtures import make_pe, with_crt_initializers, with_imports, put16, put32
+
+EXE = pathlib.Path(sys.argv.pop(1)).resolve()
+class Frontend(unittest.TestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.path=pathlib.Path(self.temp.name)
+    def tearDown(self):
+        self.temp.cleanup()
+    def invoke(self, command, data, *args, expected=0):
+        p=self.path/'input.exe';p.write_bytes(data)
+        result=subprocess.run([str(EXE),command,str(p),*map(str,args)],capture_output=True,text=True,timeout=20)
+        self.assertEqual(result.returncode,expected,result.stderr)
+        return result
+    def cfg(self,code,*args):
+        return json.loads(self.invoke('cfg',make_pe(bytes.fromhex(code)),*args).stdout)
+    def test_basic_pe(self):
+        j=json.loads(self.invoke('analyze',make_pe(b'\xc3')).stdout)
+        self.assertEqual((j['image_base'],j['entry'],len(j['sections'])),(0x400000,0x401000,2))
+    def test_reject_non_pe(self):
+        self.invoke('analyze',b'no',expected=1)
+    def test_reject_wrong_machine(self):
+        b=make_pe(b'\xc3');put16(b,0x84,0x8664);self.invoke('analyze',b,expected=1)
+    def test_reject_pe32_plus(self):
+        b=make_pe(b'\xc3');put16(b,0x98,0x20b);self.invoke('analyze',b,expected=1)
+    def test_pe_pointer_overflow(self):
+        b=make_pe(b'\xc3');put32(b,0x3c,0xffffffff);self.invoke('analyze',b,expected=1)
+    def test_short_optional_header(self):
+        b=make_pe(b'\xc3');put16(b,0x94,50);self.invoke('analyze',b,expected=1)
+    def test_directory_count_overflow(self):
+        b=make_pe(b'\xc3');put32(b,0x98+92,0xffffffff);self.invoke('analyze',b,expected=1)
+    def test_virtual_wrap(self):
+        b=make_pe(b'\xc3',base=0xfffff000);self.invoke('analyze',b,expected=1)
+    def test_raw_overflow(self):
+        b=make_pe(b'\xc3');put32(b,0x178+20,0xfffffff0);self.invoke('analyze',b,expected=1)
+    def test_virtual_overlap(self):
+        b=make_pe(b'\xc3');put32(b,0x178+40+12,0x1000);self.invoke('analyze',b,expected=1)
+    def test_raw_overlap(self):
+        b=make_pe(b'\xc3');put32(b,0x178+40+20,0x200);self.invoke('analyze',b,expected=1)
+    def test_zero_fill(self):
+        out=self.path/'mapped.bin';self.invoke('dump-image',make_pe(b'\xc3'),out)
+        b=out.read_bytes();self.assertEqual(b[0x2200:0x2300],bytes(0x100));self.assertEqual(b[0x1000],0xc3)
+    def test_name_and_ordinal_imports(self):
+        j=json.loads(self.invoke('analyze',with_imports(b'\xc3')).stdout)
+        self.assertEqual([(i['name'],i['ordinal']) for i in j['imports']],[('Thing',None),('#42',42)])
+    def test_original_thunk_fallback(self):
+        j=json.loads(self.invoke('analyze',with_imports(b'\xc3',True)).stdout)
+        self.assertEqual(len(j['imports']),2)
+    def test_import_preflight(self):
+        cases = [
+            (b'KeRnEl32.DlL', b'GetTickCount', 'function'),
+            (b'kernel32.dll', b'gettickcount', 'missing'),
+            (b'MSVCR80.dll', b'_adjust_fdiv', 'data'),
+        ]
+        for dll, symbol, support in cases:
+            with self.subTest(symbol=symbol):
+                image = with_imports(b'\xc3')
+                image[0x460:0x47f] = (dll + b'\0').ljust(31, b'\0')
+                image[0x4c2:0x4e2] = (symbol + b'\0').ljust(32, b'\0')
+                report = json.loads(self.invoke('imports', image).stdout)
+                self.assertEqual(report['input_sha256'], hashlib.sha256(image).hexdigest())
+                self.assertEqual(report['imports'], [
+                    dict(dll=dll.decode(), symbol=symbol.decode(), ordinal=None, iat=0x4020a0, support=support),
+                    dict(dll=dll.decode(), symbol='#42', ordinal=42, iat=0x4020a4, support='missing'),
+                ])
+        self.assertEqual(json.loads(self.invoke('imports', make_pe(b'\xc3')).stdout)['imports'], [])
+        self.invoke('imports', make_pe(b'\xc3'), '--entry-only', expected=1)
+    def test_import_termination(self):
+        b=with_imports(b'\xc3');put32(b,0x98+100+8,20);self.invoke('analyze',b,expected=1)
+
+    @staticmethod
+    def delay_fixture(legacy=False):
+        image = with_imports(bytes.fromhex('ff1560214000 c3 c3 c3'))
+        put32(image, 0x98 + 96 + 13 * 8, 0x2100)
+        put32(image, 0x98 + 100 + 13 * 8, 64)
+        bias = 0x400000 if legacy else 0
+        put32(image, 0x500, 0 if legacy else 1)
+        for index, rva in enumerate((0x2140, 0x2150, 0x2160, 0x2170), 1):
+            put32(image, 0x500 + 4*index, bias + rva)
+        image[0x540:0x54d] = b'ADVAPI32.dll\0'
+        put32(image, 0x560, 0x401007)
+        put32(image, 0x564, 0x401008)
+        put32(image, 0x570, bias + 0x2180)
+        put32(image, 0x574, 0x8000002a)
+        image[0x582:0x58f] = b'GetUserNameA\0'
+        return image
+
+    def test_delay_imports_keep_thunks_and_static_slots_separate(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                image = self.delay_fixture(legacy)
+                graph = json.loads(self.invoke('cfg', image).stdout)
+                self.assertEqual(graph['roots'], [0x401000, 0x401007, 0x401008])
+                delayed_edges = [(edge['from'],edge['to']) for edge in graph['edges']
+                                 if edge['kind'] == 'call_delay_import']
+                self.assertIn((0x401000,0x401007), delayed_edges)
+                imported = json.loads(self.invoke('imports', image).stdout)
+                self.assertEqual(len(imported['imports']), 2)
+                self.assertEqual(imported['delay_imports'], [
+                    dict(dll='ADVAPI32.dll', symbol='GetUserNameA', ordinal=None, iat=0x402160,
+                         initial_target=0x401007, support='function'),
+                    dict(dll='ADVAPI32.dll', symbol='#42', ordinal=42, iat=0x402164,
+                         initial_target=0x401008, support='missing'),
+                ])
+
+    def test_invalid_delay_imports(self):
+        for offset,value in ((0x500,2),(0x50c,0x20a0),(0x560,0x402000),
+                             (0x508,0x4000),(0x98+100+13*8,32)):
+            with self.subTest(offset=offset,value=value):
+                image = self.delay_fixture()
+                put32(image,offset,value)
+                self.invoke('analyze',image,expected=1)
+    def test_back_edge_splits_existing_block(self):
+        j=self.cfg('31c04083f80575fac3')
+        self.assertEqual([b['start'] for b in j['blocks']],[0x401000,0x401002,0x401008])
+        self.assertEqual(len(j['instructions']),5)
+    def test_direct_call_seed(self):
+        j=self.cfg('e801000000c3c3');self.assertIn(0x401006,j['function_candidates'])
+    def test_import_is_external_not_guessed_code(self):
+        j=json.loads(self.invoke('cfg',with_imports(bytes.fromhex('ff15a0204000c3'))).stdout)
+        self.assertTrue(any(e['kind']=='call_import' and e['detail']=='fake.dll!Thing' for e in j['edges']))
+    def test_crt_initializer_discovery(self):
+        for via_thunk, symbol in [(False, b'_initterm_e'), (True, b'_initterm')]:
+            with self.subTest(via_thunk=via_thunk):
+                image = with_crt_initializers(via_thunk=via_thunk, symbol=symbol)
+                graph = json.loads(self.invoke('cfg', image).stdout)
+                callbacks = [e for e in graph['edges'] if e['kind'] == 'crt_initializer_static']
+                self.assertEqual([(e['from'], e['to']) for e in callbacks],
+                                 [(0x40100a, 0x401030), (0x40100a, 0x401040)])
+                self.assertEqual(graph['diagnostics'], [])
+                self.assertEqual(graph['roots'], [0x401000])
+                self.assertTrue({0x401030, 0x401040}.issubset(graph['function_candidates']))
+        output = self.path / 'crt-project'
+        self.invoke('project', image, output)
+        emitted = (output / 'code_page_1025.cpp').read_text()
+        self.assertIn('case 0x401030u:', emitted)
+        self.assertIn('case 0x401040u:', emitted)
+
+    def test_crt_initializer_discovery_with_reserved_stack_slot(self):
+        for write, expected in (('', True), ('c644240500', False)):
+            with self.subTest(write=write):
+                image = with_crt_initializers(via_thunk=False)
+                code = bytes.fromhex(
+                    '83ec04 c704240c214000 6800214000 ' + write + ' ff15a0204000 83c408 c3')
+                image[0x200:0x200+len(code)] = code
+                graph = json.loads(self.invoke('cfg', image).stdout)
+                targets = [e['to'] for e in graph['edges'] if e['kind'] == 'crt_initializer_static']
+                self.assertEqual(targets, [0x401030, 0x401040] if expected else [])
+
+    def test_crt_initializer_discovery_rejects_invalid_tables(self):
+        for offset, value in [(0x201, 0x40210b), (0x201, 0x403004),
+                              (0x201, 0x4020fc), (0x504, 0x402110)]:
+            with self.subTest(offset=offset, value=value):
+                image = with_crt_initializers(via_thunk=True)
+                put32(image, offset, value)
+                graph = json.loads(self.invoke('cfg', image).stdout)
+                self.assertFalse(any(e['kind'] == 'crt_initializer_static' for e in graph['edges']))
+                self.assertNotIn(0x401030, graph['function_candidates'])
+    def test_indirect_is_unresolved(self):
+        j=self.cfg('ffe0');self.assertEqual(j['edges'][0]['kind'],'jump_indirect');self.assertIsNone(j['edges'][0]['to'])
+
+    def test_user_apc_callback_discovery(self):
+        arguments = bytes.fromhex('6a07 6afe 6830104000')
+        cases = [
+            ('direct', b'', bytes.fromhex('ff15a0204000'), True),
+            ('cached', bytes.fromhex('8b1da0204000'), bytes.fromhex('ffd3'), True),
+            ('clobbered', bytes.fromhex('8b1da0204000 31db'), bytes.fromhex('ffd3'), False),
+        ]
+        for name, prefix, call, expected in cases:
+            with self.subTest(name=name):
+                code = (prefix + arguments + call + b'\xc3').ljust(0x30, b'\xcc')
+                image = with_imports(code + bytes.fromhex('c20400'))
+                image[0x460:0x480] = b'kernel32.dll\0'.ljust(32, b'\0')
+                image[0x4c0:0x4e0] = b'\0\0QueueUserAPC\0'.ljust(32, b'\0')
+                graph = json.loads(self.invoke('cfg', image).stdout)
+                targets = [edge['to'] for edge in graph['edges'] if edge['kind'] == 'user_apc_static']
+                self.assertEqual(targets, [0x401030] if expected else [])
+                self.assertEqual(0x401030 in graph['function_candidates'], expected)
+
+    def test_apc_callback_pushed_from_register(self):
+        cases = (
+            ('bb30104000', True),             # mov ebx, callback
+            ('bb30104000 b300', False),       # mov bl, 0 clobbers part of EBX
+            ('7505 bb30104000', False),       # a branch can bypass the MOV
+            ('bb30104000 e830000000', False), # an intervening call ends the proof
+        )
+        for setup, expected in cases:
+            with self.subTest(setup=setup):
+                code = bytes.fromhex('8b3da0204000 ' + setup + ' 6a07 6afe 53 ffd7 c3')
+                code = code.ljust(0x30, b'\xcc') + bytes.fromhex('c20400')
+                image = with_imports(code.ljust(0x40, b'\xcc') + b'\xc3')
+                image[0x460:0x480] = b'kernel32.dll\0'.ljust(32, b'\0')
+                image[0x4c0:0x4e0] = b'\0\0QueueUserAPC\0'.ljust(32, b'\0')
+                graph = json.loads(self.invoke('cfg', image).stdout)
+                recovered = [e['to'] for e in graph['edges'] if e['kind']=='user_apc_static']
+                self.assertEqual(recovered, [0x401030] if expected else [])
+
+    def test_invalid_parameter_callback_with_scheduled_stack_store(self):
+        for write, expected in (('897c2410', True), ('893c24', False), ('897df8', False)):
+            with self.subTest(write=write):
+                # Push the callback, reuse EBP, then write before calling the import.
+                code = bytes.fromhex('6830104000 bd38404000 ' + write + ' ff15a0204000 c3')
+                code = code.ljust(0x30, b'\xcc') + b'\xc3'
+                image = with_imports(code)
+                image[0x460:0x480] = b'msvcr80.dll\0'.ljust(32, b'\0')
+                name = b'\0\0_set_invalid_parameter_handler\0'
+                image[0x4c0:0x4c0+len(name)] = name
+                graph = json.loads(self.invoke('cfg', image).stdout)
+                self.assertEqual(0x401030 in graph['function_candidates'], expected)
+
+    def test_vc80_signal_callback(self):
+        for handler,expected in (('6830104000',True),('6a00',False),('6a01',False)):
+            with self.subTest(handler=handler):
+                code=bytes.fromhex(handler+' 6a08 ff15a0204000 83c408 c3')
+                image=with_imports(code.ljust(0x30,b'\xcc')+b'\xc3')
+                image[0x460:0x480]=b'msvcr80.dll\0'.ljust(32,b'\0')
+                image[0x4c0:0x4e0]=b'\0\0signal\0'.ljust(32,b'\0')
+                graph=json.loads(self.invoke('cfg',image).stdout)
+                targets=[edge['to'] for edge in graph['edges'] if edge['kind']=='crt_signal_static']
+                self.assertEqual(targets,[0x401030] if expected else [])
+                self.assertEqual(graph['diagnostics'],[])
+
+    def test_qsort_callback_in_reserved_stack_slot(self):
+        for extra, expected in (('890424', True), ('c644240d00', False), ('8906', False)):
+            with self.subTest(extra=extra):
+                code = bytes.fromhex('83ec10 c744240c30104000 ' + extra + ' ff15a0204000 c3')
+                image = with_imports(code.ljust(0x30, b'\xcc') + b'\xc3')
+                image[0x460:0x480] = b'msvcr80.dll\0'.ljust(32, b'\0')
+                image[0x4c0:0x4e0] = b'\0\0qsort\0'.ljust(32, b'\0')
+                graph = json.loads(self.invoke('cfg', image).stdout)
+                targets = [edge['to'] for edge in graph['edges'] if edge['kind'] == 'crt_sort_static']
+                self.assertEqual(targets, [0x401030] if expected else [])
+
+    def test_address_taken_import_thunk(self):
+        for prefix in ('b830104000', '6830104000'):
+            for slot, expected in (('a0204000', True), ('b0204000', False)):
+                with self.subTest(prefix=prefix, slot=slot):
+                    code = bytes.fromhex(prefix + ' c3').ljust(0x30, b'\xcc')
+                    graph = json.loads(self.invoke(
+                        'cfg', with_imports(code + bytes.fromhex('ff25' + slot))).stdout)
+                    edges = [e['to'] for e in graph['edges'] if e['kind'] == 'address_taken_import_thunk']
+                    self.assertEqual(edges, [0x401030] if expected else [])
+
+    def test_thread_start_discovery(self):
+        start = '6830104000'
+        extended = '6a00 6a04 6a00 ' + start + ' 6a00 6a00'
+        cases = [
+            (b'kernel32.dll', b'CreateThread', extended + ' ff15a0204000', True),
+            (b'msvcr80.dll', b'_beginthreadex', '8b1da0204000 ' + extended + ' ffd3', True),
+            (b'msvcr80.dll', b'_beginthread', '6a00 6a00 ' + start + ' ff15a0204000', True),
+            (b'kernel32.dll', b'CreateThread', extended.replace(start, '6830204000') + ' ff15a0204000', False),
+            (b'kernel32.dll', b'CreateThread', extended.replace(start, start + ' 83c404') + ' ff15a0204000', False),
+            (b'kernel32.dll', b'CreateThread', '55 8bec 51 51 ' + extended + ' 895df8 ff15a0204000', True),
+            (b'kernel32.dll', b'CreateThread', '55 8bec 51 51 ' + extended + ' 895de8 ff15a0204000', False),
+            (b'fake.dll', b'CreateThread', extended + ' ff15a0204000', False),
+        ]
+        for dll, name, instructions, expected in cases:
+            with self.subTest(dll=dll, api=name, instructions=instructions):
+                code = (bytes.fromhex(instructions) + b'\xc3').ljust(0x30, b'\xcc')
+                image = with_imports(code + bytes.fromhex('31c0 c20400'))
+                image[0x460:0x480] = dll.ljust(32, b'\0')
+                image[0x4c0:0x4e0] = (b'\0\0' + name).ljust(32, b'\0')
+                graph = json.loads(self.invoke('cfg', image).stdout)
+                edges = [edge for edge in graph['edges'] if edge['kind'] == 'thread_start_static']
+                self.assertEqual([edge['to'] for edge in edges], [0x401030] if expected else [])
+                self.assertEqual(0x401030 in graph['function_candidates'], expected)
+
+    def test_waveform_function_callback_discovery(self):
+        cases = [
+            (b'winmm.dll', b'waveOutOpen', 0x30000, '', True),
+            (b'winmm.dll', b'waveInOpen', 0x30004, '891d00204000 896c2428', True),
+            (b'winmm.dll', b'waveInOpen', 0x30000, '896c240c', False),
+            (b'winmm.dll', b'waveInOpen', 0x30000, '896c2414', False),
+            (b'winmm.dll', b'waveInOpen', 0x30000, '891d00000030', False),
+            (b'winmm.dll', b'waveOutOpen', 0x30001, '', False),
+            (b'winmm.dll', b'waveInOpen', 0x10000, '', False),
+            (b'winmm.dll', b'waveOutOpen', 0x20000, '', False),
+            (b'other.dll', b'waveOutOpen', 0x30000, '', False),
+        ]
+        for dll, name, flags, writes, expected in cases:
+            with self.subTest(dll=dll, api=name, flags=flags):
+                code = b'\x68' + flags.to_bytes(4, 'little')
+                code += bytes.fromhex('6a00 6830104000 6a00 6aff 6a00 ' + writes + ' ff15a0204000 c3')
+                image = with_imports(code.ljust(0x30, b'\xcc') + bytes.fromhex('c21400'))
+                image[0x460:0x480] = dll.ljust(32, b'\0')
+                image[0x4c0:0x4e0] = (b'\0\0' + name).ljust(32, b'\0')
+                graph = json.loads(self.invoke('cfg', image).stdout)
+                actual = [e['to'] for e in graph['edges'] if e['kind'] == 'wave_callback_static']
+                self.assertEqual(actual, [0x401030] if expected else [])
+                self.assertEqual(0x401030 in graph['function_candidates'], expected)
+
+    @staticmethod
+    def pointer_fixture():
+        code=bytearray.fromhex('ff1500204000 b830104000 ffd0 8b0d04204000 ffd1 ff2508204000')
+        for offset, body in [(0x20,'b80b000000c3'),(0x30,'b816000000c3'),
+                             (0x40,'b821000000c3'),(0x50,'c3')]:
+            code=code.ljust(offset,b'\xcc')
+            code.extend(bytes.fromhex(body))
+        data=bytearray(12)
+        for i,target in enumerate((0x401020,0x401040,0x401050)):
+            put32(data,i*4,target)
+        return make_pe(code,data)
+
+    def test_readonly_pointers_and_register_constants(self):
+        image=self.pointer_fixture()
+        put32(image,0x178+40+36,0x40000040)
+        graph=json.loads(self.invoke('cfg',image).stdout)
+        edges={(e['from'],e['to'],e['kind']) for e in graph['edges']}
+        self.assertIn((0x401000,0x401020,'call_readonly_pointer'),edges)
+        self.assertIn((0x40100b,0x401030,'call_register_constant'),edges)
+        self.assertIn((0x401013,0x401040,'call_register_constant'),edges)
+        self.assertIn((0x401015,0x401050,'jump_readonly_pointer'),edges)
+        self.assertIn((0x401013,None,'call_indirect'),edges)
+        self.assertEqual(graph['diagnostics'],[])
+        output=self.path/'pointer-project'
+        self.invoke('project',image,output)
+        emitted=(output/'code_page_1025.cpp').read_text()
+        self.assertIn('case 0x401050u:',emitted)
+        self.assertIn('auto target=m.load(',emitted)
+
+    def test_writable_pointer_slots_remain_unresolved(self):
+        for shared_page in (False,True):
+            with self.subTest(shared_page=shared_page):
+                image=self.pointer_fixture()
+                if shared_page:
+                    put32(image,0x178+40+36,0x40000040)
+                    put16(image,0x86,3)
+                    section=0x178+80
+                    image[section:section+8]=b'.bss\0\0\0\0'
+                    put32(image,section+8,16)
+                    put32(image,section+12,0x2300)
+                    put32(image,section+36,0xc0000080)
+                graph=json.loads(self.invoke('cfg',image).stdout)
+                sites={instruction['address'] for instruction in graph['instructions']}
+                self.assertIn(0x401030,sites)
+                self.assertTrue({0x401020,0x401040,0x401050}.isdisjoint(sites))
+
+    def test_object_method_through_registers(self):
+        table_store = 'c70600204000'  # mov [esi], 0x402000
+        transfer = '8b06 8b5004 ffd2 c3'  # table load, method load, call edx
+        cases = (
+            ('direct', '', table_store, True, True),
+            # The direct call preserves ESI and EDI under the Windows x86 ABI.
+            ('member', '8d7e38 e848000000', table_store+' c70710204000', True, True),
+            ('partial overwrite', '', table_store+' c6460100', True, False),
+            ('unknown alias', '', table_store+' c70710204000', True, False),
+            ('overlapping member', '8d3e', table_store+' c70710204000', True, False),
+            ('branch bypass', '7506', table_store, True, False),
+            ('writable table', '', table_store, False, False),
+        )
+        for name,prefix,setup,read_only,expected in cases:
+            with self.subTest(name=name):
+                code = bytes.fromhex(f'{prefix} {setup} {transfer}')
+                code = code.ljust(0x40,b'\xcc')+b'\xc3'
+                code = code.ljust(0x50,b'\xcc')+b'\xc3'
+                data = bytearray(32)
+                put32(data,4,0x401040)
+                image = make_pe(code,data)
+                if read_only:
+                    put32(image,0x178+40+36,0x40000040)
+                graph = json.loads(self.invoke('cfg',image).stdout)
+                edges = [e for e in graph['edges'] if e['kind']=='call_object_method']
+                self.assertEqual([e['to'] for e in edges],[0x401040] if expected else [])
+                self.assertTrue(any(e['kind']=='call_indirect' for e in graph['edges']))
+                self.assertEqual(graph['diagnostics'],[])
+
+    def test_reloaded_object_method_after_call(self):
+        first = 'c70600204000 8b06 8b5004 ffd2'
+        cases = (
+            ('same object', '', '8b06', True),
+            ('different object', '', '8b07', False),
+            ('overlapping write', 'c6460100', '8b06', False),
+            ('different member', '', '8b4604', False),
+            ('second call in between', 'ffd7', '8b06', False),
+        )
+        for name,between,reload,expected in cases:
+            with self.subTest(name=name):
+                code=bytes.fromhex(f'{first} {between} {reload} 8b4008 ffd0 c3')
+                code=code.ljust(0x40,b'\xcc')+b'\xc3'
+                code=code.ljust(0x50,b'\xcc')+b'\xc3'
+                table=bytearray(16)
+                put32(table,4,0x401040)
+                put32(table,8,0x401050)
+                image=make_pe(code,table)
+                put32(image,0x178+40+36,0x40000040)
+                graph=json.loads(self.invoke('cfg',image).stdout)
+                candidate=[e for e in graph['edges'] if e['kind']=='object_method_after_call_candidate']
+                self.assertEqual([e['to'] for e in candidate],[0x401050] if expected else [])
+                self.assertEqual(graph['diagnostics'],[])
+                if expected:
+                    self.assertTrue(any(e['from']==candidate[0]['from'] and e['kind']=='call_indirect'
+                                        for e in graph['edges']))
+                    output=self.path/'object-after-call-project'
+                    self.invoke('project',image,output)
+                    self.assertIn('case 0x401050u:',(output/'code_page_1025.cpp').read_text())
+
+    def test_factory_object_method_candidate(self):
+        # Call the factory, keep its result in EDI across another call, then dispatch slot zero.
+        prefix = 'e83b000000 8bf8 85ff 740d'
+        dispatch = '8b07 8b10 8bcf ffd2 c3'
+        factory = 'e83b000000 85c0 7407 8bc8 e910000000 33c0 c3'
+        constructor = '56 8bf1 c70600204000 8bc6 5e c3'
+        cases = (
+            ('read-only table', 'e870000000', True, True),
+            ('writable table', 'e870000000', False, False),
+            ('object overwritten', '8bfa909090', True, False),
+        )
+        for name,middle,read_only,expected in cases:
+            with self.subTest(name=name):
+                code = bytes.fromhex(f'{prefix} {middle} {dispatch}')
+                code = code.ljust(0x40,b'\xcc')+bytes.fromhex(factory)
+                code = code.ljust(0x60,b'\xcc')+bytes.fromhex(constructor)
+                code = code.ljust(0x80,b'\xcc')+b'\xc3'
+                code = code.ljust(0x90,b'\xcc')+b'\xc3'
+                data = bytearray(16)
+                put32(data,0,0x401090)
+                image = make_pe(code,data)
+                if read_only:
+                    put32(image,0x178+40+36,0x40000040)
+                graph = json.loads(self.invoke('cfg',image).stdout)
+                edges = {(e['from'],e['to'],e['kind']) for e in graph['edges']}
+                self.assertIn((0x401016,None,'call_indirect'),edges)
+                self.assertEqual((0x401016,0x401090,'factory_object_method_candidate') in edges,expected)
+                self.assertEqual(graph['diagnostics'],[])
+                if expected:
+                    output = self.path/'factory-object-project'
+                    self.invoke('project',image,output)
+                    self.assertIn('case 0x401090u:',(output/'code_page_1025.cpp').read_text())
+
+
+    def test_readonly_object_dispatch_candidates(self):
+        # mov [esi], table; mov eax, [esi]; call [eax+4]; ret
+        code=bytes.fromhex('c70600204000 8b06 ff5004 c3')
+        code=code.ljust(0x20,b'\xcc')+b'\xc3'
+        code=code.ljust(0x30,b'\xcc')+b'\xc3'
+        data=bytearray(16)
+        put32(data,0,0x401020)
+        put32(data,4,0x401030)
+        put32(data,12,0x401040)
+        for read_only in (False,True):
+            with self.subTest(read_only=read_only):
+                image=make_pe(code,data)
+                if read_only:
+                    put32(image,0x178+40+36,0x40000040)
+                ordinary=json.loads(self.invoke('cfg',image).stdout)
+                self.assertNotIn(0x401030,ordinary['function_candidates'])
+                graph=json.loads(self.invoke('cfg',image,'--discover-object-tables').stdout)
+                entries=[e['to'] for e in graph['edges']
+                         if e['kind']=='object_dispatch_candidate']
+                self.assertEqual(entries,[0x401020,0x401030] if read_only else [])
+                self.assertEqual(graph['diagnostics'],[])
+                self.assertIn((0x401008,'call_indirect'),
+                              [(e['from'],e['kind']) for e in graph['edges']])
+                if read_only:
+                    output=self.path/'object-dispatch-project'
+                    self.invoke('project',image,output,'--discover-object-tables')
+                    emitted=(output/'code_page_1025.cpp').read_text()
+                    self.assertIn('case 0x401030u:',emitted)
+
+    def test_jump_table_with_two_taken_guards(self):
+        # JBE enters the table directly or through a shared index-preserving load.
+        code = bytearray.fromhex(
+            '85d2 7508 83f801 760f c3 cccc '
+            '83f802 7606 c3 cccccccccc 90 ff248500204000'
+        ).ljust(0x30,b'\xcc')+b'\xc3\xc3\xc3'
+        data = bytearray(12)
+        for index in range(3):
+            put32(data,index*4,0x401030+index)
+        graph = json.loads(self.invoke('cfg',make_pe(code,data)).stdout)
+        self.assertEqual(len(graph['recovered_tables']),1)
+        table = graph['recovered_tables'][0]
+        self.assertEqual((table['branch'],table['guard'],table['targets']),
+                         (0x401018,0x401007,[0x401030,0x401031,0x401032]))
+        self.assertTrue(table['runtime_target_still_checked'])
+        for name,patch,args in (
+            ('guard bypass',None,('--seed','0x401017')),
+            ('index clobber',(0x17,0x40),()),
+            ('signed guard',(0x0f,0x7e),()),
+        ):
+            with self.subTest(name=name):
+                mutated = bytearray(code)
+                if patch:
+                    mutated[patch[0]] = patch[1]
+                graph = json.loads(self.invoke('cfg',make_pe(mutated,data),*args).stdout)
+                self.assertEqual(graph['recovered_tables'],[])
+
+    def test_jump_table_with_byte_remap(self):
+        # cmp eax,2; ja default; movzx ecx,[eax+map]; jmp [ecx*4+table].
+        code = bytes.fromhex('83f802 771b 0fb68810204000 ff248d00204000')
+        code = code.ljust(0x20,b'\xcc')+b'\xc3\xc3\xc3'
+        data = bytearray(0x13)
+        put32(data,0,0x401021)
+        put32(data,4,0x402000)  # Unreferenced slot is not executable.
+        put32(data,8,0x401022)
+        data[0x10:]=bytes((2,0,2))
+        image = make_pe(code,data)
+        graph = json.loads(self.invoke('cfg',image).stdout)
+        table = graph['recovered_tables'][0]
+        self.assertEqual((table['branch'],table['targets']),(0x40100c,[0x401021,0x401022]))
+        self.assertTrue(table['runtime_target_still_checked'])
+        for address in (0x401005,0x40100c):
+            graph = json.loads(self.invoke('cfg',image,'--seed',hex(address)).stdout)
+            self.assertEqual(graph['recovered_tables'],[])
+        data[0x10]=1
+        graph = json.loads(self.invoke('cfg',make_pe(code,data)).stdout)
+        self.assertEqual(graph['recovered_tables'],[])
+
+    def test_jump_table_is_only_a_candidate(self):
+        j=self.cfg('ff248580204000');self.assertEqual(j['jump_table_candidates'],[0x401000]);self.assertEqual(len(j['instructions']),1)
+    def test_overlap_is_diagnostic(self):
+        j=self.cfg('7401b878563412c3');self.assertTrue(any('overlap' in x for x in j['diagnostics']))
+    def test_decode_stops_at_raw_boundary(self):
+        b=make_pe(b'\x0f');put32(b,0x178+16,1)
+        j=json.loads(self.invoke('cfg',b).stdout);self.assertTrue(any('decode failure' in x for x in j['diagnostics']))
+    def test_budget_is_not_success(self):
+        j=json.loads(self.invoke('cfg',make_pe(bytes.fromhex('9090c3')),'--max-instructions','1',expected=3).stdout)
+        self.assertTrue(j['budget_exhausted'])
+    def test_coverage_groups_unsupported_operand_forms(self):
+        # Two CVTSI2SD register variants and a memory variant share a mnemonic.
+        image = make_pe(bytes.fromhex('f20f2ac0 f20f2acb f20f2a00 c3'))
+        result = self.invoke('coverage', image).stdout
+        self.assertEqual(result, self.invoke('coverage', image).stdout)
+        report = json.loads(result)
+        self.assertEqual(report['schema'], 'win2win.coverage.v1')
+        self.assertFalse(report['budget_exhausted'])
+        self.assertEqual(report['discovery_diagnostics'], [])
+        self.assertEqual((report['admitted_instructions'], report['supported_instruction_forms']), (4, 1))
+        self.assertEqual([row['count'] for row in report['unsupported']], [3])
+        forms = {row['form'].split(' [')[0]: row for row in report['unsupported_forms']}
+        registers = forms['cvtsi2sd xmm, r32']
+        self.assertEqual(registers['count'], 2)
+        self.assertEqual([site['address'] for site in registers['sites']], [0x401000, 0x401004])
+        memory = forms['cvtsi2sd xmm, m32']
+        self.assertEqual(memory['count'], 1)
+        self.assertEqual(memory['sites'][0]['bytes'], [0xf2, 0x0f, 0x2a, 0])
+        self.assertEqual(memory['sites'][0]['address'], 0x401008)
+        limited = json.loads(self.invoke('coverage', image, '--max-instructions', '1', expected=3).stdout)
+        self.assertTrue(limited['budget_exhausted'])
+    def test_scalar_conversion_emission(self):
+        image = make_pe(bytes.fromhex('f30f2acb f30f2a08 f30f2cd9 f30f2c18 f20f2cd9 f20f2c18 c3'))
+        report = json.loads(self.invoke('coverage', image).stdout)
+        self.assertEqual(report['supported_instruction_forms'], 7)
+        source = self.path / 'slice.cpp'
+        project = self.path / 'project'
+        self.invoke('lift', image, source)
+        self.invoke('project', image, project)
+        for path in (source, project / 'code_page_1025.cpp'):
+            text = path.read_text()
+            self.assertEqual(text.count('wr::cvtsi2ss('), 2)
+            self.assertEqual(text.count('wr::cvtt_to_i32('), 4)
+            self.assertEqual(text.count('wr::sse_scalar_load('), 2)
+            self.assertIn('wr::cvtt_to_i32(s,3,s.fp.get64(wr::xmm_offset(1)),true)', text)
+
+    def test_sse2_movq_and_mmx_emission(self):
+        image = make_pe(bytes.fromhex('f30f7e06 f30f7ec1 660fd607 660fd6c1 c3'))
+        report = json.loads(self.invoke('coverage', image).stdout)
+        self.assertEqual(report['supported_instruction_forms'], 5,report)
+        self.assertEqual(report['unsupported_forms'], [])
+        source = self.path / 'movq.cpp'
+        self.invoke('lift', image, source)
+        text = source.read_text()
+        self.assertEqual(text.count('wr::sse_movq_to_xmm('), 3)
+        self.assertEqual(text.count('wr::sse_movq_to_memory('), 1)
+        self.assertIn('wr::sse_scalar_load(m,', text)
+        mmx_image = make_pe(bytes.fromhex('0f6fc1 0f7f07 0f77 c3'))
+        mmx = json.loads(self.invoke('coverage', mmx_image).stdout)
+        self.assertEqual(mmx['supported_instruction_forms'], 4)
+        self.assertEqual(mmx['unsupported_forms'], [])
+        output = self.path / 'mmx.cpp'
+        self.invoke('lift', mmx_image, output)
+        code = output.read_text()
+        self.assertIn('wr_mmx_111_r1', code)
+        self.assertIn('wr_mmx_127_m0', code)
+        self.assertIn('wr_mmx_emms', code)
+
+        unsupported = make_pe(bytes.fromhex('0ff5c1 c3'))  # PMADDWD mm0, mm1
+        rejected = json.loads(self.invoke('coverage', unsupported).stdout)
+        self.assertEqual(rejected['supported_instruction_forms'], 1)
+        self.assertEqual(sum(row['count'] for row in rejected['unsupported_forms']), 1)
+
+    def test_mixed_mmx_sse_trace_forms(self):
+        image = make_pe(bytes.fromhex(
+            '0f2ad1 0f2a18 0f2de5 0f2d2e 0f16ca 0fe70f 0fdbc1 0fdb08 '
+            '0f72f410 0ff2e3 0ff228 0f6010 0f14da c3'))
+        report = json.loads(self.invoke('coverage', image).stdout)
+        self.assertEqual(report['admitted_instructions'], 14)
+        self.assertEqual(report['unsupported_forms'], [])
+        source = self.path / 'mixed.cpp'
+        project = self.path / 'mixed-project'
+        self.invoke('lift', image, source)
+        self.invoke('project', image, project)
+        for path in (source, project / 'code_page_1025.cpp'):
+            cpp = path.read_text()
+            snippets = (
+                'wr::x87_wait(s);wr::sse_execute(s,wr_mmx_42_r17,nullptr)',
+                'wr::sse_memory(s,m,wr_mmx_42_m3,',
+                'wr::x87_wait(s);wr::sse_execute(s,wr_mmx_45_r37,nullptr)',
+                'wr::x87_wait(s);wr::sse_memory(s,m,wr_mmx_45_m5,',
+                's.fp.put64(wr::xmm_offset(1)+8,s.fp.get64(wr::xmm_offset(2)))',
+                'wr::x87_memory(s,m,wr_mmx_127_m1,',
+                'wr::x87_execute(s,wr_mmx_219_r1,nullptr',
+                'wr::x87_memory(s,m,wr_mmx_219_m1,',
+                'wr::mmx_shift_count(s,wr_mmx_242_m4,0x10u)',
+                'wr::x87_memory(s,m,wr_mmx_96_m2,',
+                'wr::sse_execute(s,wr_sse_0_20_r26,nullptr',
+            )
+            for snippet in snippets:
+                self.assertIn(snippet, cpp)
+            self.assertNotIn('wr::x87_wait(s);wr::sse_memory(s,m,wr_mmx_42_m3,', cpp)
+
+    def test_packed_shift_and_high_lane_emission(self):
+        image = make_pe(bytes.fromhex('0f12c8 660f72e010 0f15c1 c3'))
+        output = self.path/'packed-lane-project'
+        self.invoke('project',image,output)
+        cpp = (output/'code_page_1025.cpp').read_text()
+        self.assertIn('s.fp.put64(wr::xmm_offset(1),s.fp.get64(wr::xmm_offset(0)+8))',cpp)
+        self.assertIn('wr::psrad(s.fp,0,0x10u)',cpp)
+        self.assertIn('wr::sse_execute(s,wr_sse_0_21_r1,',cpp)
+
+    def test_packed_compare_and_sign_mask_emission(self):
+        image = make_pe(bytes.fromhex('0fc2da f9 0fc21d00204000 07 0f50cb c3'))
+        output = self.path/'packed-compare-project'
+        self.invoke('project',image,output)
+        cpp = (output/'code_page_1025.cpp').read_text()
+        self.assertIn('wr::cmpps(s,wr_cmpps_1,3,2)',cpp)
+        self.assertIn('wr::cmpps(s,m,wr_cmpps_7,3,',cpp)
+        self.assertIn('wr::movmskps(s.fp,3)',cpp)
+
+    def test_shuffle_and_segment_selector_emission(self):
+        image = make_pe(bytes.fromhex(
+            '0fc6c11b 0fc60500204000e4 '  # SHUFPS register and memory
+            '8c0500204000 8c0d02204000 8c1504204000 '
+            '8c1d06204000 8c2508204000 8c2d0a204000 '  # Store all six selectors
+            '8ce0 668cc9 c3'))  # MOV EAX,FS; MOV CX,CS; RET
+        report = json.loads(self.invoke('coverage', image).stdout)
+        self.assertEqual(report['supported_instruction_forms'], 11)
+        self.assertEqual(report['unsupported_forms'], [])
+        source = self.path / 'slice.cpp'
+        self.invoke('lift', image, source)
+        text = source.read_text()
+        self.assertIn('wr::shufps(s,0,1,0x1bu);', text)
+        self.assertIn('wr::shufps(s,m,0,', text)
+        for name in ('ES', 'CS', 'SS', 'DS', 'FS', 'GS'):
+            self.assertIn(f's.segment_selectors[wr::SEG_{name}]', text)
+        self.assertIn('wr::set_reg(s,0,s.segment_selectors[wr::SEG_FS],32,0);', text)
+        self.assertIn('wr::set_reg(s,1,s.segment_selectors[wr::SEG_CS],16,0);', text)
+    def test_non_code_seed_rejected(self):
+        self.invoke('cfg',make_pe(b'\xc3'),'--entry','0x402000',expected=1)
+    def test_deterministic_manifest(self):
+        b=make_pe(bytes.fromhex('31c04083f80575fac3'))
+        self.assertEqual(self.invoke('cfg',b).stdout,self.invoke('cfg',b).stdout)
+    def test_unsupported_does_not_clobber_output(self):
+        out=self.path/'output.cpp';out.write_text('KEEP')
+        self.invoke('lift',make_pe(bytes.fromhex('0f0b')),out,expected=1);self.assertEqual(out.read_text(),'KEEP')
+    def test_fs_memory_requires_runtime_segment(self):
+        out=self.path/'output.cpp'
+        self.invoke('lift',make_pe(bytes.fromhex('64a100000000c3')),out)
+        self.assertIn('segment_address',out.read_text())
+    def test_integer_lift(self):
+        out=self.path/'output.cpp';self.invoke('lift',make_pe(bytes.fromhex('8b44240403442408c3')),out)
+        self.assertIn('wr::add',out.read_text());self.assertNotIn('decode',out.read_text())
+    def test_rdtsc_emission(self):
+        image = make_pe(bytes.fromhex('0f31c3'))
+        source = self.path / 'slice.cpp'
+        project = self.path / 'project'
+        self.invoke('lift', image, source)
+        self.invoke('project', image, project)
+        for generated in (source, project / 'code_page_1025.cpp'):
+            text = generated.read_text()
+            self.assertIn('#include <win2win/cpuid.hpp>', text)
+            self.assertIn('wr::rdtsc(s);', text)
+        report = json.loads(self.invoke('coverage', image).stdout)
+        self.assertEqual(report['supported_instruction_forms'], 2)
+        self.assertEqual(report['unsupported_forms'], [])
+    def test_cmpxchg8b_emission(self):
+        image = make_pe(bytes.fromhex('0fc708 f00fc70e c3'))
+        source = self.path / 'slice.cpp'
+        self.invoke('lift', image, source)
+        self.assertEqual(source.read_text().count('wr::cmpxchg8b(s,m,'), 2)
+        report = json.loads(self.invoke('coverage', image).stdout)
+        self.assertEqual(report['supported_instruction_forms'], 3)
+        self.assertEqual(report['unsupported_forms'], [])
+    def test_invalid_identifier(self):
+        self.invoke('lift',make_pe(b'\xc3'),self.path/'output.cpp','--name','a;system',expected=1)
+    def test_cpp_keyword_rejected(self):
+        self.invoke('lift',make_pe(b'\xc3'),self.path/'output.cpp','--name','while',expected=1)
+    def test_input_not_overwritten(self):
+        b=make_pe(b'\xc3');p=self.path/'input.exe'
+        self.invoke('lift',b,p,expected=1);self.assertEqual(p.read_bytes(),b)
+    def test_tls_template_in_virtual_section_tail(self):
+        for start in (0x4021fc, 0x402200):
+            with self.subTest(start=hex(start)):
+                image = make_pe(b'\xc3')
+                put32(image, 0x98 + 96 + 9 * 8, 0x2000)
+                put32(image, 0x98 + 100 + 9 * 8, 24)
+                put32(image, 0x400, start)
+                put32(image, 0x404, 0x402208)
+                put32(image, 0x408, 0x402100)
+                tls = json.loads(self.invoke('analyze', image).stdout)['tls']
+                self.assertEqual((tls['raw_start'], tls['raw_end']), (start, 0x402208))
+                put32(image, 0x404, 0x402301)  # crosses from the virtual tail into an image gap
+                result = self.invoke('analyze', image, expected=1)
+                self.assertIn('TLS template outside mapped image data', result.stderr)
+
+    def test_exports_and_tls_seeds(self):
+        b=make_pe(bytes.fromhex('c3c3c3c3'))
+        # Export directory, one function RVA, and a TLS callback VA array.
+        put32(b,0x98+96,0x2000);put32(b,0x98+100,0x40)
+        put32(b,0x400+20,1);put32(b,0x400+28,0x2040);put32(b,0x440,0x1001)
+        put32(b,0x98+96+9*8,0x2060);put32(b,0x98+100+9*8,24)
+        put32(b,0x460+8,0x4020a0);put32(b,0x460+12,0x402080)
+        for i,callback in enumerate((0x401003,0x401002,0x401002)):
+            put32(b,0x480+i*4,callback)
+        j=json.loads(self.invoke('cfg',b).stdout)
+        self.assertEqual(j['roots'],[0x401000,0x401001,0x401002,0x401003])
+        self.assertEqual(j['image']['tls_callbacks'],[0x401003,0x401002,0x401002])
+        put32(b,0x480,0x402100)
+        self.assertIn('TLS callback is not file-backed executable code',self.invoke('cfg',b,expected=1).stderr)
+
+if __name__=='__main__': unittest.main(verbosity=2)

@@ -1,0 +1,282 @@
+#pragma once
+#include "win2win/core.hpp"
+#include "win2win/compiled.hpp"
+#include "win2win/hot_block.hpp"
+#include "win2win/gui.hpp"
+#include "win2win/directdraw.hpp"
+#include "win2win/direct3d9.hpp"
+#include "win2win/waveaudio.hpp"
+#include "win2win/winsock.hpp"
+#include <array>
+#include <chrono>
+#include <functional>
+#include <memory>
+#include <deque>
+#include <filesystem>
+#include <iosfwd>
+#include <tuple>
+#include <set>
+namespace wr {
+using StepFunction=bool(*)(Cpu&,Memory&,std::uint64_t&);
+constexpr U32 guest_application_address_min=0x10000u;
+constexpr U32 guest_application_address_max=0x7ffeffffu;
+struct GuestModuleRecord;
+struct ProcessOptions {
+    U32 stack_base{0x07000000},stack_size{0x00100000},teb{0x7ffde000};
+    std::uint64_t instruction_budget{10000000},progress_every{};
+    std::filesystem::path data_root{"."};
+    std::string command_line{"program.exe"},image_name{"program.exe"};
+    bool allow_file_write{false};
+    std::string user_name{"Win2Win"};
+    U32 wait_budget_ms{1000},diagnostics_ms{},guest_processor_count{1};
+    bool allow_registry_write{false};
+    bool run_hot_blocks{false};
+    std::set<std::string> trace_apis;
+    std::set<U32> first_hit_addresses;
+    std::set<U32> indirect_trace_sites;
+    std::map<std::filesystem::path,std::filesystem::path> guest_child_runners;
+    std::optional<std::pair<std::filesystem::path,std::filesystem::path>> guest_command_processor;
+};
+class Process {
+public:
+    enum class ExportLookup { win32, wgl };
+    struct Api {
+        std::string dll,name;
+        unsigned arguments{};
+        bool caller_cleans_stack{};
+        std::function<U32(Process&)> function;
+        std::uint64_t attempted{}, completed{};
+        bool result_in_edx{};
+    };
+    struct SehSetup { U32 eax,ecx; };
+    struct SehResume { U32 pc,esp,ebp,pointer_slot; };
+    struct ApartmentCall {
+        std::function<U32(Process&)> run;
+        U32 epoch;
+        std::chrono::steady_clock::time_point deadline;
+        std::optional<U32> result;
+    };
+    struct ThreadSettings {
+        U32 error_mode{};
+        U32 affinity_mask{},ideal_processor{};
+        U32 crt_errno{};
+        U32 crt_signal_context{};
+        std::array<U32,10> crt_fault_signals{};
+        U32 common_dialog_error{};
+        U32 crt_tm{};
+        U32 crt_ctime{};
+        U32 crt_strerror{};
+        U32 crt_conversion{};
+        U32 crt_token_cursor{};
+        U32 callback_stack{};
+        bool seh_dispatch_active{};
+        U32 stack_guard{};
+        bool stack_guard_consumed{};
+        U32 seh_callback_boundary{}, seh_catch_storage{};
+        U32 crt_rand_seed{1};
+        U32 crt_terminate_handler{};
+        U32 com_initialization_count{}, com_epoch{};
+        std::deque<std::weak_ptr<ApartmentCall>> com_calls;
+        bool com_apartment_threaded{};
+        std::int32_t priority{};
+        std::optional<std::int32_t> foreground_priority;
+    };
+    struct Transfer {
+        std::uint64_t sequence{};
+        U32 pc{},return_address{},thread_id{};
+        unsigned callback_depth{};
+        std::string api;
+        std::vector<U32> arguments;
+        std::string detail;
+        bool completed{};
+        U32 result{},last_error{};
+        std::optional<U32> result_high;
+        std::optional<std::u16string> wide_detail;
+    };
+private:
+    enum class LookupResult { resolved, missing_bridge, host_unavailable };
+    enum class TlsCallbackState { pending, attaching, attached, detaching, finished };
+    std::map<std::tuple<std::string, std::string, ExportLookup, LookupResult>, std::uint64_t> dynamic_lookups_;
+    std::uint64_t omitted_dynamic_lookups_{};
+    std::unique_ptr<struct Win32State> win32_;
+    std::unique_ptr<class ProcessDiagnostics> diagnostics_;
+    std::unique_ptr<GuiBackend> gui_;
+    std::unique_ptr<DirectDrawBackend> directdraw_;
+    std::unique_ptr<Direct3D9Backend> direct3d9_;
+    std::unique_ptr<WaveAudioBackend> wave_audio_;
+    std::unique_ptr<WinsockBackend> winsock_;
+    std::unique_ptr<Image> source_image_;
+    std::map<U32,Api> apis_;
+    std::map<std::string,U32> api_names_;
+    std::map<std::string,U32> data_names_;
+    struct Module {
+        U32 handle{}, references{1};
+        bool pinned{};
+        U32 image_size{}, entry{};
+        bool visible{true};
+        std::vector<std::string> dependencies;
+        bool thread_notifications{true};
+    };
+    std::map<std::string,Module> modules_;
+    std::map<std::string,LinkedExport> lifted_exports_;
+    struct LiftedIatEvidence {
+        std::string importer,dll,symbol;
+        U32 target{};
+        bool delay{};
+        std::uint64_t calls{},jumps{},returns{};
+    };
+    struct LiftedReturn { U32 slot{},continuation{}; };
+    std::map<U32,LiftedIatEvidence> lifted_iat_evidence_;
+    std::map<U32,std::uint64_t> unattributed_lifted_entries_;
+    std::map<std::pair<U32,unsigned>,std::map<U32,LiftedReturn>> lifted_returns_;
+    std::uint64_t omitted_lifted_return_tracking_{};
+    void observe_lifted_transfer(Cpu& context,LiftedTransfer kind,U32 location,U32 continuation);
+    void discard_lifted_returns();
+    std::vector<std::string> initial_lifted_modules_, attached_lifted_modules_;
+    bool activate_module(const std::string& name,bool static_load);
+    void detach_modules(std::size_t retain,U32 reserved);
+    U32 retain_module(Module& module,bool pin);
+    U32 next_thunk_{0xf0000000},next_module_{0xe0000000};
+    std::uint64_t next_transfer_sequence_{};
+    std::map<std::uint64_t,Transfer> traced_transfers_;
+    std::uint64_t omitted_traced_transfers_{};
+    StepFunction step_{};
+    HotBlockFunction hot_step_{};
+    std::span<const U32> hot_entries_;
+    std::uint64_t hot_block_runs_{},hot_block_instructions_{};
+    std::uint64_t next_progress_{};
+    struct FirstHit { U32 pc,thread,next_pc; std::uint64_t instruction; };
+    std::set<U32> pending_first_hits_;
+    std::vector<FirstHit> first_hits_;
+    static void write_first_hit(std::ostream& out,const FirstHit& event);
+    struct IndirectSiteHit {
+        U32 thread,source,target,start,creator;
+        LiftedTransfer kind;
+        std::uint64_t instruction;
+    };
+    std::set<std::tuple<U32,U32,U32,LiftedTransfer>> indirect_site_keys_;
+    std::vector<IndirectSiteHit> indirect_site_hits_;
+    std::uint64_t omitted_indirect_site_observations_{};
+    bool loaded_{},exited_{};
+    U32 exit_code_{};
+    TlsCallbackState tls_callback_state_{TlsCallbackState::pending};
+    struct Worker;
+    std::map<U32,std::unique_ptr<Worker>> workers_;
+    U32 current_worker_{},last_scheduled_worker_{},next_thread_id_{2};
+    std::size_t live_workers_{};
+    std::optional<U32> static_tls_slot_;
+    std::vector<std::uint8_t> static_tls_template_;
+    void initialize_thread_context(Cpu& context,ThreadSettings& settings,U32 stack,U32 size,U32 teb,U32 thread_id);
+    ThreadSettings main_thread_settings_;
+    std::map<U32,U32> worker_aliases_;
+    Worker* open_worker(U32 handle);
+    std::optional<U32> worker_token(U32 handle) const;
+    bool run_worker_slice(U32 handle,Worker& worker);
+    U32 guest_thread_storage(U32 ThreadSettings::*field,U32 size);
+    struct ApiContinuation {U32 pc,stack;};
+    std::optional<ApiContinuation> api_continuation_;
+    void finish_api(Api& api,std::uint64_t sequence,U32 stack,U32 return_address,U32 value,
+                    std::optional<ApiContinuation> continuation={});
+    void record_fault(GuestFault& fault,const Api* api=nullptr,std::uint64_t sequence=0) const;
+    void step_guest(std::optional<U32>& previous_pc,const char* failure,
+                    std::optional<U32> callback_entry={},bool allow_hot_block=false);
+    void record_guest_instruction(U32 pc);
+    void run_tls_callbacks(U32 reason);
+    void run_module_callbacks(U32 reason);
+
+public:
+    Cpu cpu;
+    Memory memory;
+    ProcessOptions options;
+    U32 image_base{},image_size{},entry{},last_error{};
+    std::string input_sha256;
+    std::uint64_t budget{},executed_instructions{},api_calls{};
+    std::deque<Transfer> recent_transfers;
+    explicit Process(StepFunction step,ProcessOptions opts={},HotBlockFunction hot_step=nullptr,
+                     std::span<const U32> hot_entries={});
+    ~Process();
+    Process(const Process&)=delete;Process& operator=(const Process&)=delete;
+    void load(const Image& image,std::span<const LiftedImage> lifted={});
+
+    void register_api(const std::string& dll,const std::string& name,unsigned arguments,std::function<U32(Process&)> fn,bool caller_cleans_stack=false,bool result_in_edx=false);
+    U32 register_data(const std::string& dll,const std::string& name,std::span<const std::uint8_t> initial);
+    enum class ImportSupport { missing, function, data };
+    ImportSupport import_support(const std::string& dll, const std::string& name) const;
+    U32 resolve(const std::string& dll,const std::string& name,bool allow_unimplemented=false);
+    U32 lookup_export(ExportLookup lookup, const std::string& dll, const std::string& name,
+                      bool host_available = true);
+    U32 module(const std::string& dll,bool create=false);
+    U32 load_library(const std::string& dll);
+    bool free_library(U32 handle);
+    bool disable_module_thread_notifications(U32 handle);
+    U32 module_handle_ex(const std::string& name,std::optional<U32> address,bool unchanged,bool pin);
+    std::string module_name(U32 handle) const;
+    std::vector<GuestModuleRecord> snapshot_modules() const;
+    bool dispatch_api();
+    void redirect_api_return(U32 pc,U32 stack);
+    U32 argument(unsigned index);
+    U32 callback(U32 address,std::span<const U32> args,bool stdcall=true,
+                 std::optional<U32> frame_ebp={},std::optional<SehSetup> seh={});
+    U32 run();
+    void exit(U32 code,bool notify_tls=true);
+    bool exited() const{return exited_;}
+    bool has_live_guest_workers() const{return live_workers_!=0;}
+    U32 create_guest_thread(U32 entry,U32 argument,U32 stack_size,bool suspended,U32 id_output,
+                            bool crt_basic=false);
+    U32 suspend_guest_thread(U32 handle,bool suspend);
+    U32 get_guest_thread_exit_code(U32 handle,U32 output);
+    bool close_guest_thread(U32 handle);
+    bool duplicate_guest_thread(U32 source,U32 target);
+    std::optional<bool> guest_thread_signaled(U32 handle);
+    bool schedule_guest_worker();
+    bool can_park_guest_worker() const;
+    void park_guest_worker(std::function<std::optional<U32>()> poll);
+    bool has_parked_guest_workers() const;
+    static constexpr U32 guest_process_id = 1;
+    U32 current_guest_thread_id() const;
+    U32 guest_system_affinity_mask() const;
+    void set_guest_process_affinity_mask(U32 mask);
+    ThreadSettings* guest_thread_settings(U32 handle);
+    ThreadSettings* guest_thread_settings_by_id(U32 id);
+    bool pump_guest_apartment();
+    U32 invoke_guest_apartment(U32 owner,U32 epoch,std::function<U32(Process&)> operation);
+    U32 guest_errno_address();
+    U32 guest_seh_catch_address();
+    U32 reset_guest_stack_guard();
+    U32 guest_crt_signal_context_address();
+    U32 guest_tm_address();
+    U32 guest_ctime_address();
+    static constexpr U32 guest_strerror_capacity=128;
+    U32 guest_strerror_address();
+    static constexpr U32 guest_conversion_capacity=349;
+    U32 guest_conversion_address();
+    void exit_guest_thread(U32 code,bool close_crt_handle=false);
+    void clear_guest_tls(U32 slot);
+    U32 virtual_alloc(U32 address,U32 size,U32 allocation,U32 protection);
+    bool virtual_free(U32 address,U32 size,U32 operation);
+    bool virtual_protect(U32 address,U32 size,U32 protection,U32 old_protection);
+    U32 virtual_query(U32 address,U32 destination,U32 length);
+    U32 map_external_bytes(std::span<std::uint8_t> bytes);
+    U32 allocate_bytes(std::size_t size,unsigned permission=Memory::Read|Memory::Write);
+    std::string read_string(U32 address,std::size_t maximum=32768);
+    std::u16string read_wstring(U32 address,std::size_t maximum=32768);
+    U32 put_string(const std::string& string);
+    U32 put_wstring(const std::u16string& string);
+    void set_error(U32 value);
+    Win32State& state();
+    const Image& source_image() const;
+    void poll_async_io(bool force=false);
+    bool has_pending_io() const;
+    bool queue_guest_apc(U32 thread,U32 callback,std::span<const U32> arguments);
+    bool queue_guest_apc_for_handle(U32 handle,U32 callback,std::span<const U32> arguments);
+    GuiBackend* gui() {return gui_.get();}
+    const DirectDrawBackend* directdraw() const {return directdraw_.get();}
+    const GuiBackend* gui() const {return gui_.get();}
+    void finish_diagnostics();
+    std::string report(const char* instruction_map_sha256=nullptr) const;
+};
+void install_win32(Process& process);
+int run_program(int argc,char** argv,StepFunction step,const char* expected_sha256,
+                const char* instruction_map_sha256=nullptr,std::span<const ModuleExpectation> expected_modules={},
+                HotBlockFunction hot_step=nullptr,std::span<const U32> hot_entries={});
+}

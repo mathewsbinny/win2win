@@ -1,0 +1,177 @@
+#pragma once
+#include "win2win/runtime.hpp"
+#include "win2win/resources.hpp"
+#include <chrono>
+#include <ctime>
+#include <cstdio>
+#include <deque>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <set>
+#include <string_view>
+namespace wr {
+inline constexpr U32 guest_handle_protect_flag = 2;
+struct GuestOrdinalNameLess {
+    bool operator()(std::u16string_view left,std::u16string_view right) const;
+};
+struct GuestModuleRecord {
+    U32 handle{},base{},size{};
+    std::string name;
+};
+
+struct FileIoRequest;
+
+struct CrtPipeChild;
+struct Win32State {
+    Win32State();
+    struct UserApc { U32 callback{}; std::array<U32,4> arguments{}; unsigned count{}; };
+    std::map<U32,std::deque<UserApc>> user_apcs;
+    struct Heap {U32 maximum{};std::map<U32,U32> blocks;};
+    struct CrtAlignedBlock { U32 base{}, size{}; };
+    struct PipeEnd {
+        std::shared_ptr<void> host;
+        std::shared_ptr<std::wstring> server_name;
+        bool blocking{};
+    };
+    struct File {
+        std::shared_ptr<std::FILE> stream;
+        bool owned{},read{},write{};
+        U32 type{1};
+        std::filesystem::path path;
+        U32 share{7};
+        std::shared_ptr<PipeEnd> pipe{};
+        bool overlapped{};
+    };
+    struct Find {
+        std::uintptr_t native{};std::function<void()> close;
+        std::vector<std::filesystem::path> entries;std::size_t next{};
+        ~Find(){if(close)close();}
+    };
+    std::map<U32,std::shared_ptr<Find>> finds,crt_finds;
+    struct ModuleSnapshot {
+        std::vector<GuestModuleRecord> modules;
+        std::size_t cursor{};
+    };
+    std::map<U32,std::shared_ptr<ModuleSnapshot>> module_snapshots;
+    std::map<U32,Heap> heaps;
+    std::map<U32,CrtAlignedBlock> crt_aligned_blocks;
+    std::map<U32,File> files;
+    std::map<U32,std::shared_ptr<FileIoRequest>> pending_file_io;
+    std::map<std::u16string,std::weak_ptr<std::wstring>,GuestOrdinalNameLess> pipe_names;
+    struct CrtStream {
+        using HostFile = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
+        HostFile stream{nullptr, &std::fclose};
+        bool write{};
+        U32 descriptor{UINT32_MAX};
+        bool pinned{},detached{};
+    };
+    struct CrtDescriptor {
+        U32 stream{};
+        int host{-1};
+        int (*close)(int){};
+        CrtDescriptor() = default;
+        CrtDescriptor(const CrtDescriptor&) = delete;
+        CrtDescriptor& operator=(const CrtDescriptor&) = delete;
+        ~CrtDescriptor() { if(host>=0 && close)close(host); }
+    };
+    std::map<U32,CrtStream> crt_streams;
+    std::map<U32,std::shared_ptr<CrtPipeChild>> crt_pipe_children;
+    std::map<U32,CrtDescriptor> crt_descriptors;
+    U32 crt_iob{};
+    struct RegistryKey { std::shared_ptr<void> native; U32 view; };
+    std::map<U32,RegistryKey> registry_keys;
+    std::map<U32,U32> handle_flags;
+    std::map<U32,U32> process_aliases;
+    std::map<U32,U32> tls;
+    std::set<U32> tls_used;
+    std::map<std::u16string,std::u16string,GuestOrdinalNameLess> environment;
+    struct CrtEnvironmentEntry {
+        std::u16string value;
+        U32 address{};
+    };
+    std::map<std::u16string,CrtEnvironmentEntry,GuestOrdinalNameLess> crt_environment;
+    U32 crt_environment_table{},crt_environment_capacity{};
+    U32 crt_timezone{},crt_daylight{};
+    std::array<std::string,2> crt_timezone_names{"PST","PDT"};
+    bool crt_timezone_initialized{},crt_timezone_override{};
+    std::map<U32,std::size_t> environment_blocks;
+    std::optional<std::vector<Resource>> image_resources;
+    std::set<U32> loaded_resource_addresses;
+    struct LegacyBlock {
+        U32 pointer{},size{};
+        std::uint8_t locks{};
+        bool movable{},global{},clipboard_owned{};
+        U32 attributes{};
+    };
+    std::map<U32,LegacyBlock> legacy_blocks;
+    std::set<U32> virtual_reservations;
+    struct CriticalSection { U32 owner{},depth{}; };
+    std::map<U32,CriticalSection> critical_sections;
+    // Guest-process state: do not change host-wide timer resolution.
+    std::map<U32,U32> timer_periods;
+    struct Mutex {
+        std::u16string name;
+        U32 owner{},depth{};
+        bool abandoned{},native_can_wait{};
+        std::uintptr_t native{};
+        std::function<void(bool)> close;
+        ~Mutex(){if(close)close(owner!=0);}
+    };
+    struct MutexHandle {
+        std::shared_ptr<Mutex> object;
+        U32 access{};
+    };
+    std::map<U32,MutexHandle> mutexes;
+    // A thread's ownership can outlive every guest handle to the mutex.
+    std::map<Mutex*,std::shared_ptr<Mutex>> owned_mutexes;
+    std::map<std::u16string,std::weak_ptr<Mutex>> mutex_names;
+    void abandon_mutexes(U32 thread);
+    struct Event {
+        std::u16string name;
+        bool manual_reset{}, signaled{};
+        std::uintptr_t native{};
+        std::function<void()> close;
+        ~Event(){if(close)close();}
+    };
+    struct EventHandle {
+        std::shared_ptr<Event> object;
+        U32 access{};
+    };
+    std::map<U32,EventHandle> events;
+    std::map<std::u16string,std::weak_ptr<Event>> event_names;
+    struct Semaphore {
+        std::u16string name;
+        U32 count{}, maximum{};
+        std::uintptr_t native{};
+        std::function<void()> close;
+        ~Semaphore(){if(close)close();}
+    };
+    struct SemaphoreHandle {
+        std::shared_ptr<Semaphore> object;
+        U32 access{};
+    };
+    std::map<U32,SemaphoreHandle> semaphores;
+    std::map<std::u16string,std::weak_ptr<Semaphore>> semaphore_names;
+    U32 process_priority_class{0x20},process_error_mode{},process_affinity_mask{1};
+    bool process_background{};
+    U32 next_heap{0xd0000000},next_handle{0xc0000000},process_heap{},crt_heap{},command_line{},wide_command_line{};
+    U32 crt_fmode{},crt_commode{},crt_matherr{},crt_app_type{},crt_thread_locale{},unhandled_exception_filter{};
+    U32 crt_argc_data{},crt_argv_data{},crt_environ_data{},crt_command_line_data{};
+    std::string crt_parsed_command_line;
+    std::vector<U32> crt_onexit;
+    std::array<U32,4> crt_process_signals{};
+    U32 crt_lock_base{};
+    volatile U32 crt_debugger_hook_dummy{};
+    U32 crt_invalid_parameter_handler{};
+    U32 crt_purecall_handler{};
+    U32 crt_multibyte_cp{};
+    bool crt_terminating{};
+    U32 stdin_handle{},stdout_handle{},stderr_handle{};
+    unsigned callback_depth{};
+    std::chrono::steady_clock::time_point clock_start=std::chrono::steady_clock::now();
+    std::chrono::system_clock::time_point wall_clock_start=std::chrono::system_clock::now();
+    std::uint64_t process_kernel_start{},process_user_start{};
+    std::clock_t portable_cpu_start=std::clock();
+};
+}

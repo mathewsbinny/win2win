@@ -1,0 +1,231 @@
+#include "win2win/core.hpp"
+#include "win2win/hash.hpp"
+#include "win2win/process.hpp"
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#ifdef _WIN32
+#include <io.h>
+#include <fcntl.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+namespace {
+std::uint32_t number(const std::string& value) {
+    if(value.empty() || value.front()=='-')throw std::runtime_error("invalid unsigned number");
+    std::size_t used{};const auto n=std::stoull(value,&used,0);
+    if(used!=value.size() || n>std::numeric_limits<std::uint32_t>::max())throw std::runtime_error("invalid 32-bit number");return std::uint32_t(n);
+}
+
+void write_report(const std::string& output,std::string_view text) {
+    if(!output.empty()) {
+        wr::write_file(output,std::string(text));
+        return;
+    }
+#ifdef _WIN32
+    const auto handle=::GetStdHandle(STD_OUTPUT_HANDLE);
+    while(!text.empty()) {
+        const auto count=std::min(text.size(),std::size_t(65536));
+        DWORD written=0;
+        if(!::WriteFile(handle,text.data(),DWORD(count),&written,nullptr) || !written)
+            throw std::runtime_error("cannot write report to stdout");
+        text.remove_prefix(written);
+    }
+#else
+    std::cout<<text<<std::flush;
+    if(!std::cout)throw std::runtime_error("cannot write report to stdout");
+#endif
+}
+
+std::string import_report(const wr::Image& image,std::span<const wr::LiftedImage> modules) {
+    // Inspect the same registry used by generated programs, before loading a
+    // guest image can install unresolved placeholders. No guest code executes.
+    const wr::Process registry([](wr::Cpu&, wr::Memory&, std::uint64_t&) { return false; });
+    using Support = wr::Process::ImportSupport;
+#ifdef _WIN32
+    constexpr auto host="windows-x64";
+#else
+    constexpr auto host="portable-x64";
+#endif
+    std::ostringstream report;
+    report << "{\"schema\":\"win2win.imports.v1\",\"input_sha256\":"
+           << wr::quote(wr::sha256(image.bytes)) << ",\"host\":" << wr::quote(host);
+    std::set<std::string> supplied;
+    for(const auto& module:modules)supplied.insert(module.name);
+    const auto emit=[&](const wr::Import& entry,std::optional<wr::Address> initial_target,bool& first) {
+        const auto symbol = entry.ordinal ? "#" + std::to_string(*entry.ordinal) : entry.name;
+        auto support = registry.import_support(entry.dll, symbol);
+        const auto module=wr::pe_module_name(entry.dll);
+        std::optional<wr::LinkedExport> lifted;
+        if(supplied.contains(module)) {
+            lifted=wr::resolve_lifted_export(modules,module,symbol);
+            support=lifted->target.executable?Support::function:Support::data;
+        }
+        const auto kind=lifted?"lifted":initial_target?"unbundled_delay":
+            support!=Support::missing?"registered_bridge":"missing";
+        if (!first) report << ',';
+        first = false;
+        report << "{\"dll\":" << wr::quote(entry.dll)
+               << ",\"symbol\":" << wr::quote(symbol)
+               << ",\"ordinal\":" << (entry.ordinal ? std::to_string(*entry.ordinal) : "null")
+               << ",\"iat\":" << entry.iat
+               << ",\"support\":"
+               << wr::quote(support == Support::data ? "data" : support == Support::function ? "function" : "missing");
+        if(!modules.empty())report<<",\"binding\":"<<wr::quote(kind);
+        if(initial_target)report<<",\"initial_target\":"<<*initial_target;
+        if(lifted)report<<",\"target_module\":"<<wr::quote(lifted->modules.back())
+                        <<",\"target_address\":"<<lifted->target.address;
+        report<<'}';
+    };
+    const auto inventory=[&](const wr::Image& pe) {
+        report<<",\"imports\":[";
+        bool first=true;
+        for(const auto& entry:pe.imports)emit(entry,{},first);
+        report<<"],\"delay_imports\":[";
+        first=true;
+        for(const auto& delayed:pe.delay_imports)emit(delayed.symbol,delayed.initial_target,first);
+        report<<']';
+    };
+    inventory(image);
+    if(!modules.empty()) {
+        report<<",\"modules\":[";
+        bool first=true;
+        for(const auto& module:modules) {
+            if(!first)report<<',';
+            first=false;
+            report<<"{\"name\":"<<wr::quote(module.name)
+                  <<",\"input_sha256\":"<<wr::quote(module.sha256)
+                  <<",\"base\":"<<module.image.base<<",\"size\":"<<module.image.size;
+            inventory(module.image);
+            report<<'}';
+        }
+        report<<']';
+    }
+    report << "}\n";
+    return report.str();
+}
+
+void discover_modules(wr::Graph& graph,std::span<const wr::LiftedImage> modules,std::size_t budget,bool object_tables,
+                      const std::set<wr::Address>& seeds,std::vector<wr::CoverageImage>* report=nullptr) {
+    for(const auto& module:modules) {
+        const auto& image=module.image;
+        wr::CoverageImage status{module.name,module.sha256,image.base,image.size,true,true,false};
+        if(image.entry==image.base && image.exports.empty()) {
+            if(report)report->push_back(std::move(status));
+            continue;
+        }
+        if(graph.instructions.size()>=budget) {
+            if(!report)throw std::runtime_error("module graph budget exhausted");
+            status.scanned=false;
+            status.budget_exhausted=true;
+            graph.budget_exhausted=true;
+            graph.diagnostics.push_back("module graph budget exhausted before "+module.name);
+            report->push_back(std::move(status));
+            continue;
+        }
+        const auto start=image.entry==image.base?*image.exports.begin():image.entry;
+        const std::set<wr::Address> module_seeds(seeds.lower_bound(image.base),seeds.lower_bound(image.base+image.size));
+        auto dll=wr::discover(image,start,budget-graph.instructions.size(),true,module_seeds,object_tables);
+        status.budget_exhausted=dll.budget_exhausted;
+        if(report)report->push_back(std::move(status));
+        graph.budget_exhausted|=dll.budget_exhausted;
+        graph.instructions.merge(dll.instructions);
+        graph.blocks.merge(dll.blocks);
+        graph.roots.merge(dll.roots);
+        graph.function_candidates.merge(dll.function_candidates);
+        graph.diagnostics.insert(graph.diagnostics.end(),dll.diagnostics.begin(),dll.diagnostics.end());
+    }
+}
+}
+int main(int argc,char** argv) {
+    try {
+#ifdef _WIN32
+        if(_setmode(_fileno(stdout),_O_BINARY)==-1)throw std::runtime_error("cannot set binary stdout");
+#endif
+        if(argc==2 && std::string(argv[1])=="--version"){std::cout<<"Win2Win 0.2.0-runtime-experimental (Zydis 4.1.1)\n";return 0;}
+        if(argc<3){std::cerr<<"usage: win2win analyze|cfg|lift|dump-image|coverage|imports|project <input.exe> [output] [--entry 0xVA] [--max-instructions N] [--name identifier] [--entry-only] [--discover-object-tables] [--seed 0xVA] [--hot-block 0xVA] [--trap-unsupported] [--module helper.dll]\n";return 2;}
+        const std::string command=argv[1];
+        if(command!="analyze" && command!="cfg" && command!="lift" && command!="dump-image" && command!="coverage" && command!="imports" && command!="project")throw std::runtime_error("unknown command");
+        const auto image=wr::Image::load(argv[2]);auto entry=image.entry;std::uint32_t budget=1000000;bool image_roots=true,partial=false,object_tables=false;
+        std::string output,name="recompiled";std::set<wr::Address> seeds,hot_entries;
+        std::vector<std::filesystem::path> module_paths;
+        for(int n=3;n<argc;++n) {
+            const std::string arg=argv[n];
+            if(command=="imports" && arg.starts_with("--") && arg!="--module")
+                throw std::runtime_error("usage: win2win imports <input.exe> [output.json] [--module helper.dll]");
+            if(arg=="--trap-unsupported"){partial=true;continue;}
+            if(arg=="--entry-only"){image_roots=false;continue;}
+            if(arg=="--discover-object-tables"){object_tables=true;continue;}
+            if(arg=="--entry" || arg=="--max-instructions" || arg=="--name" || arg=="--seed" || arg=="--hot-block" || arg=="--module") {
+                if(n+1>=argc)throw std::runtime_error("option requires a value: "+arg);
+                const std::string value=argv[++n];
+                if(arg=="--module")module_paths.emplace_back(value);
+                else if(arg=="--seed")seeds.insert(number(value));
+                else if(arg=="--hot-block") {
+                    if(command!="project")throw std::runtime_error("--hot-block requires project");
+                    hot_entries.insert(number(value));
+                }
+                else if(arg=="--entry"){entry=number(value);image_roots=false;}
+                else if(arg=="--max-instructions")budget=number(value);
+                else name=value;
+            } else if(arg.starts_with("--"))throw std::runtime_error("unknown option: "+arg);
+            else if(output.empty())output=arg;else throw std::runtime_error("unexpected argument: "+arg);
+        }
+        if(!output.empty()) {
+            const auto out=std::filesystem::weakly_canonical(output);
+            const auto aliases=[&](const std::filesystem::path& input) {
+                const auto in=std::filesystem::weakly_canonical(input);
+                return in==out || (std::filesystem::exists(in) && std::filesystem::exists(out) &&
+                                   std::filesystem::equivalent(in,out));
+            };
+            if(aliases(argv[2]))throw std::runtime_error("refusing to overwrite the input executable");
+            if(std::any_of(module_paths.begin(),module_paths.end(),aliases))
+                throw std::runtime_error("refusing to overwrite an input module");
+        }
+        if(!module_paths.empty() && command!="project" && command!="coverage" && command!="imports")
+            throw std::runtime_error("--module is supported by project, coverage, and imports");
+        if(command=="dump-image") {
+            if(output.empty())throw std::runtime_error("dump-image needs an output path");
+            const auto bytes=image.mapped();wr::write_file(output,std::string(reinterpret_cast<const char*>(bytes.data()),bytes.size()));return 0;
+        }
+        if(command=="analyze") {const auto text=image.json()+"\n";write_report(output,text);return 0;}
+        if(command=="project" && output.empty())throw std::runtime_error("project requires an output directory");
+        const auto modules=wr::plan_module_images(image,module_paths);
+        if(command=="imports") {
+            write_report(output,import_report(image,modules));
+            return 0;
+        }
+        auto primary_seeds=seeds;
+        for(const auto& module:modules) {
+            const auto base=module.image.base;
+            primary_seeds.erase(primary_seeds.lower_bound(base),primary_seeds.lower_bound(base+module.image.size));
+        }
+        auto g=wr::discover(image,entry,budget,image_roots,primary_seeds,object_tables);
+        if(command=="coverage") {
+            std::vector<wr::CoverageImage> images;
+            if(!modules.empty()) {
+                images.push_back({wr::pe_module_name(argv[2]),wr::sha256(image.bytes),image.base,image.size,
+                                  false,true,g.budget_exhausted});
+                discover_modules(g,modules,budget,object_tables,seeds,&images);
+            }
+            write_report(output,wr::coverage_json(g,images));
+            return g.budget_exhausted?3:0;
+        }
+        if(command=="cfg") {const auto text=g.json(image);write_report(output,text);return g.budget_exhausted?3:0;}
+        if(command=="project") {
+            discover_modules(g,modules,budget,object_tables,seeds);
+            wr::emit_project(image,g,output,partial,modules,hot_entries);
+            std::cout<<"generated native project with "<<g.instructions.size()<<" admitted instructions\n";
+            return 0;
+        }
+        if(output.empty())throw std::runtime_error("lift needs an output C++ path");
+        // Complete preflight before opening/truncating any output file.
+        const auto source=wr::emit_cpp(g,name,partial);wr::write_file(output,source);
+        std::cout<<"lifted "<<g.instructions.size()<<" instructions in "<<g.blocks.size()<<" blocks\n";return 0;
+    } catch(const std::exception& e) {std::cerr<<"Win2Win: "<<e.what()<<'\n';return 1;}
+}

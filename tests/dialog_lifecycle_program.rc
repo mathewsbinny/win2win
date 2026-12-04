@@ -1,0 +1,19 @@
+#include <windows.h>
+
+100 DIALOG 0, 0, 106, 42
+STYLE DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Win2Win standard resource"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT "Static resource", 101, 3,3,85,10
+    DEFPUSHBUTTON "OK", IDOK, 3,18,34,14
+END
+
+NAMED_DLG DIALOGEX 0, 0, 106, 42
+STYLE DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Win2Win extended resource"
+FONT 8, "MS Shell Dlg", 400, 0, 1
+BEGIN
+    LTEXT "Extended resource", 101, 3,3,85,10
+    DEFPUSHBUTTON "OK", IDOK, 3,18,34,14
+END

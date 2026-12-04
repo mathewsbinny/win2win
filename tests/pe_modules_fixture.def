@@ -1,0 +1,8 @@
+LIBRARY helper.dll
+EXPORTS
+    _fixture_add@8
+    _fixture_tail_alias@8
+    _fixture_dormant@4
+    _fixture_terminate@0
+    _fixture_ordinal@4 @12 NONAME
+    fixture_bias DATA

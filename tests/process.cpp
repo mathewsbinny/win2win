@@ -1,0 +1,1700 @@
+#include "win2win/process.hpp"
+#include "win2win/win32_state.hpp"
+#include "win2win/hash.hpp"
+#include <iostream>
+#include <random>
+#include <fstream>
+#include <stdexcept>
+#include <cstdlib>
+#include <limits>
+#include <thread>
+#include <sstream>
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#endif
+#define CHECK(x) do{if(!(x))throw std::runtime_error("check failed: " #x);}while(0)
+namespace {
+wr::Image image(){wr::Image x;x.base=0x400000;x.entry=0x401000;x.size=0x4000;x.headers_size=512;x.bytes.resize(1536);x.sections={{".text",0x1000,512,512,512,0x60000020},{".data",0x2000,0x1800,1024,512,0xc0000040}};x.bytes[512]=0xc3;return x;}
+wr::Image resource_image() {
+    auto result=image();
+    result.directories[2]={0x2000,512};
+    result.sections[1].characteristics=0x40000040;
+    const auto put=[&](std::size_t offset,wr::U32 value,unsigned bytes=4) {
+        for(unsigned i=0;i<bytes;++i)result.bytes.at(1024+offset+i)=std::uint8_t(value>>(8*i));
+    };
+    const auto text=[&](std::size_t offset,std::u16string_view value) {
+        put(offset,wr::U32(value.size()),2);
+        for(std::size_t i=0;i<value.size();++i)put(offset+2+i*2,value[i],2);
+    };
+    put(12,1,2);put(14,1,2);
+    put(16,0x80000120);put(20,0x80000020);
+    put(24,10);put(28,0x80000040);
+    put(0x2c,1,2);put(0x30,0x80000140);put(0x34,0x80000060);
+    put(0x4e,1,2);put(0x50,17);put(0x54,0x80000080);
+    put(0x6e,1,2);put(0x70,0x0409);put(0x74,0xa0);
+    put(0x8e,2,2);put(0x90,0);put(0x94,0xb0);put(0x98,0x0409);put(0x9c,0xc0);
+    put(0xa0,0x2160);put(0xa4,2);put(0x160,2525,2);
+    put(0xb0,0x2162);put(0xb4,2);put(0x162,1717,2);
+    put(0xc0,0x2164);put(0xc4,2);put(0x164,1740,2);
+    text(0x120,u"TESTTYPE");text(0x140,u"TITLE");
+    return result;
+}
+bool step(wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&) {if(cpu.eip==0x401000){wr::check_code(memory,cpu.eip,{0xc3});cpu.eip=wr::pop(cpu,memory);return true;}return false;}
+
+constexpr wr::U32 traced_call=0x401040, traced_target_base=0x500000, traced_worker_done=0x402080;
+bool indirect_trace_step(wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&) {
+    switch(cpu.eip) {
+    case 0x401010:
+        cpu.r[wr::EDI]=1;
+        [[fallthrough]];
+    case 0x401000:
+        cpu.eip=traced_call;
+        return true;
+    case 0x401020:
+        if(memory.load(traced_worker_done,32))cpu.eip=wr::pop(cpu,memory);
+        return true;
+    case traced_call: {
+        const auto target=memory.load(cpu.r[wr::ESP]+4,32);
+        wr::push(cpu,memory,traced_call+1);
+        cpu.eip=target;
+        if(cpu.trace_indirect)wr::observe_lifted(cpu,wr::LiftedTransfer::indirect_call,traced_call,target);
+        return true;
+    }
+    case traced_call+1:
+        if(cpu.r[wr::EDI])memory.store(traced_worker_done,1,32);
+        cpu.eip=wr::pop(cpu,memory);
+        cpu.r[wr::ESP]+=4;
+        return true;
+    default:
+        if(cpu.eip<traced_target_base || cpu.eip>traced_target_base+4096)return false;
+        cpu.r[wr::EAX]=cpu.eip;
+        cpu.eip=wr::pop(cpu,memory);
+        return true;
+    }
+}
+
+void test_indirect_site_trace() {
+    const auto invoke=[](wr::Process& p,wr::U32 target) {
+        const std::array args{target};
+        CHECK(p.callback(0x401000,args)==target);
+    };
+    {
+        wr::Process untraced(indirect_trace_step);
+        untraced.load(image());
+        invoke(untraced,traced_target_base);
+        CHECK(untraced.report().find("indirect_site_trace")==std::string::npos);
+    }
+    wr::ProcessOptions options;
+    options.indirect_trace_sites={traced_call,0x401030};
+    {
+        wr::Process traced(indirect_trace_step,options);
+        traced.load(image());
+        invoke(traced,traced_target_base);
+        invoke(traced,traced_target_base);
+        invoke(traced,traced_target_base+1);
+        const auto worker=traced.create_guest_thread(0x401010,traced_target_base,0,false,0);
+        CHECK(worker);
+        traced.cpu.eip=0x401020;
+        traced.run();
+        CHECK(traced.guest_thread_signaled(worker)==true);
+
+        const auto report=traced.report();
+        std::ostringstream expected;
+        expected<<"\"indirect_site_trace\":{\"sites\":["<<0x401030<<','<<traced_call
+                <<"],\"record_limit\":4096,\"omitted_observations\":0,\"rows\":[";
+        const auto row=[&](wr::U32 target,wr::U32 thread,wr::U32 start,const char* creator,unsigned instruction) {
+            expected<<"{\"source\":"<<traced_call<<",\"target\":"<<target
+                    <<",\"kind\":\"call\",\"thread_id\":"<<thread<<",\"thread_start\":"<<start
+                    <<",\"creator_thread_id\":"<<creator<<",\"native_instructions\":"<<instruction<<'}';
+        };
+        row(traced_target_base,1,0x401000,"null",2);
+        expected<<',';
+        row(traced_target_base+1,1,0x401000,"null",10);
+        expected<<',';
+        row(traced_target_base,2,0x401010,"1",16);
+        expected<<"]}";
+        CHECK(report.find(expected.str())!=std::string::npos);
+    }
+    {
+        wr::Process capped(indirect_trace_step,options);
+        capped.load(image());
+        for(wr::U32 n=0;n<4096;++n)invoke(capped,traced_target_base+n);
+        invoke(capped,traced_target_base+4096);
+        invoke(capped,traced_target_base+4096);
+        invoke(capped,traced_target_base);
+        const auto report=capped.report();
+        CHECK(report.find("\"omitted_observations\":2")!=std::string::npos);
+        CHECK(report.find("\"target\":"+std::to_string(traced_target_base+4096))==std::string::npos);
+    }
+}
+
+bool hot_worker_order_step(wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&) {
+    constexpr wr::U32 log=0x402100;
+    if(cpu.eip==0x401000) {
+        memory.store(log,1,32);
+        cpu.eip=0x401001;
+        return true;
+    }
+    if(cpu.eip==0x401010) {
+        CHECK(memory.load(log,32)==1);
+        memory.store(log,2,32);
+        cpu.eip=wr::pop(cpu,memory);
+        cpu.r[wr::ESP]+=4;
+        return true;
+    }
+    if(cpu.eip!=0x401001)return false;
+    CHECK(memory.load(log,32)==2);
+    cpu.r[wr::EAX]=19;
+    cpu.eip=wr::pop(cpu,memory);
+    return true;
+}
+void unexpected_hot_block(wr::Cpu&,wr::Memory&,std::uint64_t&,wr::HotBlockRun&) {
+    throw std::runtime_error("hot block attempted while a guest worker could run");
+}
+
+constexpr wr::U32 sleep_data=0x402180;
+bool cooperative_sleep_step(wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&) {
+    const auto load=[&](wr::U32 offset){return memory.load(sleep_data+offset,32);};
+    const auto store=[&](wr::U32 offset,wr::U32 value){memory.store(sleep_data+offset,value,32);};
+    const auto invoke=[&](wr::U32 target,wr::U32 next,std::initializer_list<wr::U32> arguments) {
+        for(auto it=arguments.end();it!=arguments.begin();)wr::push(cpu,memory,*--it);
+        wr::push(cpu,memory,next);
+        cpu.eip=target;
+    };
+    switch(cpu.eip) {
+    case 0x401000: case 0x401001:
+        ++cpu.eip;
+        return true;
+    case 0x401002: invoke(load(12),0x401003,{load(4)});return true;
+    case 0x401003: invoke(load(16),0x401004,{load(0),0xffffffffu});return true;
+    case 0x401004: invoke(load(16),0x401005,{load(4),0xffffffffu});return true;
+    case 0x401005:
+        cpu.r[wr::EAX]=0;
+        cpu.eip=wr::pop(cpu,memory);
+        return true;
+    case 0x401010: invoke(load(8),0x401011,{load(28),load(24)});return true;
+    case 0x401011:
+        store(36,cpu.r[wr::EAX]);
+        store(40,load(32));
+        store(44,load(48));
+        break;
+    case 0x401020:
+        store(32,1);
+        invoke(load(20),0x401021,{0x401030,load(0),7});
+        return true;
+    case 0x401021: break;
+    case 0x401030:
+        store(48,memory.load(cpu.r[wr::ESP]+4,32));
+        break;
+    default: return false;
+    }
+    cpu.eip=wr::pop(cpu,memory);
+    cpu.r[wr::ESP]+=4;
+    return true;
+}
+
+bool apc_step(wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&) {
+    if (cpu.eip!=0x401000) return false;
+    constexpr wr::U32 log=0x402100;
+    const auto argument=memory.load(cpu.r[wr::ESP]+4,32);
+    memory.store(log,memory.load(log,32)*10+argument,32);
+    cpu.eip=wr::pop(cpu,memory);
+    cpu.r[wr::ESP]+=4;
+    return true;
+}
+bool tls_step(wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&) {
+    constexpr wr::U32 log=0x402110;
+    const auto append=[&](wr::U32 value){memory.store(log,memory.load(log,32)*10+value,32);};
+    if(cpu.eip==0x401000) {
+        append(3);
+        if(memory.load(0x402114,32)) {
+            wr::push(cpu,memory,38);wr::push(cpu,memory,0xffffffffu);wr::push(cpu,memory,0x401001);
+            cpu.eip=memory.load(0x402130,32);
+        } else {
+            cpu.r[wr::EAX]=37;
+            cpu.eip=wr::pop(cpu,memory);
+        }
+        return true;
+    }
+    if(cpu.eip!=0x401010 && cpu.eip!=0x401020)return false;
+    const auto stack=cpu.r[wr::ESP];
+    const auto index=memory.load(0x402100,32);
+    const auto block=memory.load(memory.load(cpu.fs_base+0x2c,32)+index*4,32);
+    CHECK(memory.load(block,32)==0x44332211 && memory.load(block+4,32)==0);
+    CHECK(memory.load(stack+4,32)==0x400000 && memory.load(stack+12,32)==0);
+    const auto reason=memory.load(stack+8,32);
+    CHECK(reason==0 || reason==1);
+    append(cpu.eip==0x401020?(reason?2:4):(reason?1:5));
+    if(cpu.eip==0x401020 && reason && memory.load(0x402118,32))memory.store(0x402124,0,32);
+    cpu.eip=wr::pop(cpu,memory);
+    cpu.r[wr::ESP]+=12;
+    return true;
+}
+wr::U32 call(wr::Process& p,const std::string& name,std::initializer_list<wr::U32> args={}) {
+    // Flush the API boundary before calling host code so native CI faults retain
+    // their last known operation rather than leaving an empty test log.
+    std::cerr<<"process API: "<<name<<'\n';
+    const auto sp=p.cpu.r[wr::ESP],pc=p.cpu.eip;auto nonvolatile=p.cpu.r;
+    const auto separator=name.find('!');const auto dll=separator==std::string::npos?"kernel32.dll":name.substr(0,separator);const auto symbol=separator==std::string::npos?name:name.substr(separator+1);
+    for(auto it=args.end();it!=args.begin();)wr::push(p.cpu,p.memory,*--it);wr::push(p.cpu,p.memory,pc);p.cpu.eip=p.resolve(dll,symbol);
+    CHECK(p.cpu.eip!=0);CHECK(p.dispatch_api());if(dll=="msvcr80.dll")p.cpu.r[wr::ESP]+=wr::U32(args.size()*4);CHECK(p.cpu.r[wr::ESP]==sp);CHECK(p.cpu.eip==pc);
+    for(auto r:{wr::EBX,wr::ESI,wr::EDI,wr::EBP})CHECK(p.cpu.r[r]==nonvolatile[r]);return p.cpu.r[wr::EAX];
+}
+template<class F> void fault(F&& f,wr::FaultKind kind){bool caught=false;try{f();}catch(const wr::GuestFault& e){caught=true;CHECK(e.kind==kind);}CHECK(caught);}
+}
+int main(){
+#ifdef _WIN32
+    SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX);
+    // MSVC/UCRT offers a thread-local handler; the MinGW CRT exposes the
+    // process-wide form. This single-fixture executable aborts on either path.
+#if defined(_MSC_VER)
+    _set_thread_local_invalid_parameter_handler(
+#else
+    _set_invalid_parameter_handler(
+#endif
+    [](const wchar_t*,const wchar_t*,const wchar_t*,unsigned,uintptr_t){
+        std::cerr<<"CRT rejected a native argument in process fixture\n";std::abort();
+    });
+#endif
+try{
+    std::cerr<<"process fixture started\n";
+    CHECK(wr::sha256({})=="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    const std::string abc="abc";CHECK(wr::sha256(std::span(reinterpret_cast<const std::uint8_t*>(abc.data()),abc.size()))=="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    std::vector<std::uint8_t> million(1000000,'a');CHECK(wr::sha256(million)=="cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+    test_indirect_site_trace();
+    {
+        const auto branch=[](wr::Cpu& cpu,wr::Memory&,std::uint64_t&) {
+            if(cpu.eip!=0x401000)return false;
+            cpu.eip=0x401020;
+            return true;
+        };
+        wr::Process main(branch);
+        main.load(image());
+        bool caught=false;
+        try {
+            main.run();
+        } catch(const wr::GuestFault& e) {
+            caught=true;
+            CHECK(e.kind==wr::FaultKind::untranslated && e.address==0x401020);
+            CHECK(e.previous_guest_pc==0x401000 && !e.callback_entry);
+        }
+        CHECK(caught);
+
+        wr::Process worker([](wr::Cpu& cpu,wr::Memory&,std::uint64_t&) {
+            if(cpu.eip==0x401000)return true; // Keep the main thread runnable.
+            if(cpu.eip!=0x401010)return false;
+            cpu.eip=0x401020;
+            return true;
+        });
+        worker.load(image());
+        CHECK(worker.create_guest_thread(0x401010,0,0,false,0));
+        caught=false;
+        try {
+            worker.run();
+        } catch(const wr::GuestFault& e) {
+            caught=true;
+            CHECK(e.kind==wr::FaultKind::untranslated && e.address==0x401020);
+            CHECK(e.previous_guest_pc==0x401010 && !e.callback_entry);
+            CHECK(e.thread_id!=0 && e.thread_id!=worker.current_guest_thread_id());
+            CHECK(worker.cpu.eip==0x401000);
+        }
+        CHECK(caught);
+
+        wr::Process after_api([](wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&) {
+            if(cpu.eip!=0x401000)return false;
+            wr::push(cpu,memory,0x401020);
+            cpu.eip=memory.load(0x402000,32);
+            return true;
+        });
+        after_api.load(image());
+        after_api.register_api("test.dll","Noop",0,[](auto&){return 0u;});
+        after_api.memory.store(0x402000,after_api.resolve("test.dll","Noop"),32);
+        caught=false;
+        try {
+            after_api.run();
+        } catch(const wr::GuestFault& e) {
+            caught=true;
+            CHECK(e.kind==wr::FaultKind::untranslated && e.address==0x401020);
+            CHECK(!e.previous_guest_pc && !e.callback_entry);
+            CHECK(after_api.recent_transfers.back().completed);
+        }
+        CHECK(caught);
+
+        wr::Process callback(branch);
+        callback.load(image());
+        caught=false;
+        try {
+            callback.callback(0x401020,{});
+        } catch(const wr::GuestFault& e) {
+            caught=true;
+            CHECK(e.kind==wr::FaultKind::untranslated && e.address==0x401020);
+            CHECK(!e.previous_guest_pc && e.callback_entry==0x401020);
+            CHECK(e.callback_depth==1);
+        }
+        CHECK(caught);
+    }
+    {
+        wr::Process crt_search(step);
+        crt_search.load(image());
+        const auto abc = crt_search.put_string("xabababa");
+        const auto aba = crt_search.put_string("aba");
+        const auto empty = crt_search.put_string("");
+        const auto missing = crt_search.put_string("z");
+        CHECK(call(crt_search, "msvcr80.dll!strstr", {abc, aba}) == abc + 1);
+        CHECK(call(crt_search, "msvcr80.dll!strstr", {abc, empty}) == abc);
+        CHECK(call(crt_search, "msvcr80.dll!strstr", {abc, missing}) == 0);
+        const auto high_byte = crt_search.put_string("\x80");
+        const auto haystack = crt_search.put_string("ab\x80z");
+        const auto choices = crt_search.put_string("z\x80");
+        CHECK(call(crt_search, "msvcr80.dll!strpbrk", {haystack, choices}) == haystack + 2);
+        CHECK(call(crt_search, "msvcr80.dll!strpbrk", {abc, high_byte}) == 0);
+        CHECK(call(crt_search, "msvcr80.dll!strpbrk", {abc, empty}) == 0);
+
+        const auto wide_text = crt_search.put_wstring(u"x\U0001f602x\U0001f602");
+        const auto wide_needle = crt_search.put_wstring(u"\U0001f602");
+        const auto wide_empty = crt_search.put_wstring(u"");
+        CHECK(call(crt_search, "msvcr80.dll!wcsstr", {wide_text, wide_needle}) == wide_text + 2);
+        CHECK(call(crt_search, "msvcr80.dll!wcsstr", {wide_text, wide_empty}) == wide_text);
+        const auto wide_missing = crt_search.put_wstring(u"z");
+        CHECK(call(crt_search, "msvcr80.dll!wcsstr", {wide_text, wide_missing}) == 0);
+
+        CHECK(call(crt_search, "msvcr80.dll!abs", {0xfffffff9u}) == 7);
+        CHECK(call(crt_search, "msvcr80.dll!abs", {0x80000000u}) == 0x80000000u);
+        CHECK(call(crt_search, "msvcr80.dll!_finite", {0, 0x80000000u}) == 1);
+        CHECK(call(crt_search, "msvcr80.dll!_finite", {1, 0}) == 1);
+        CHECK(call(crt_search, "msvcr80.dll!_finite", {0, 0xfff00000u}) == 0);
+        CHECK(call(crt_search, "msvcr80.dll!_finite", {0, 0x7ff80000u}) == 0);
+        CHECK(call(crt_search, "msvcr80.dll!_isnan", {0, 0x7ff00000u}) == 0);
+        CHECK(call(crt_search, "msvcr80.dll!_isnan", {1, 0xfff00000u}) == 1);
+        CHECK(call(crt_search, "msvcr80.dll!_isnan", {0, 0x7ff80000u}) == 1);
+    }
+    {
+        wr::Process invalid(step);
+        invalid.load(image());
+        CHECK(call(invalid,"msvcr80.dll!strtol",{invalid.put_string("1"),0,1})==0);
+        CHECK(invalid.exited() && invalid.run()==0xc000000du);
+    }
+    {
+        wr::Process watson(step);
+        watson.load(image());
+        CHECK(call(watson,"msvcr80.dll!_invoke_watson",{0,0,0,0,0})==0);
+        CHECK(watson.exited() && watson.run()==0xc000000du);
+    }
+    {
+        wr::Process aligned(step);
+        aligned.load(image());
+        const auto pointer=call(aligned,"msvcr80.dll!_aligned_malloc",{32,64});
+        const auto error=call(aligned,"msvcr80.dll!_errno");
+        CHECK(pointer && !(pointer & 63u));
+        aligned.memory.store(pointer,0x12345678u,32);
+        CHECK(call(aligned,"msvcr80.dll!_aligned_realloc",{pointer,0xfffffff0u,64})==0);
+        CHECK(aligned.memory.load(pointer,32)==0x12345678u);
+        CHECK(aligned.memory.load(error,32)==12);
+        CHECK(call(aligned,"msvcr80.dll!_aligned_recalloc",{pointer,0x80000000u,4,64})==0);
+        CHECK(aligned.memory.load(pointer,32)==0x12345678u);
+        CHECK(aligned.memory.load(error,32)==12);
+        CHECK(call(aligned,"msvcr80.dll!_aligned_free",{pointer})==0);
+        fault([&]{(void)aligned.memory.load(pointer,8);},wr::FaultKind::memory);
+    }
+    {
+        wr::Process read_only(step);
+        read_only.load(image());
+        const auto path=read_only.put_string("denied-crt-stream.bin");
+        const auto mode=read_only.put_string("wb");
+        CHECK(call(read_only,"msvcr80.dll!fopen",{path,mode})==0);
+        const auto error=call(read_only,"msvcr80.dll!_errno");
+        CHECK(read_only.memory.load(error,32)==13);
+        const auto standard=call(read_only,"msvcr80.dll!__iob_func");
+        CHECK(standard==read_only.resolve("msvcr80.dll","_iob"));
+        CHECK(call(read_only,"msvcr80.dll!freopen",{path,mode,standard+32})==0);
+        CHECK(read_only.memory.load(error,32)==13);
+        CHECK(read_only.memory.load(standard+32+12,32)==2);
+    }
+    wr::Process p(step);p.load(image());CHECK(p.cpu.fs_valid);CHECK(p.memory.load(p.cpu.fs_base,32)==0xffffffffu);
+    {
+        wr::Process apcs(apc_step);
+        apcs.load(image());
+        const auto thread=call(apcs,"GetCurrentThread");
+        const auto event=call(apcs,"CreateEventA",{0,0,1,0});
+        constexpr wr::U32 callback=0x401000,log=0x402100;
+        CHECK(event);
+        CHECK(call(apcs,"QueueUserAPC",{callback,0,9})==0 && apcs.last_error==6);
+        CHECK(call(apcs,"QueueUserAPC",{callback,thread,1})==1);
+        CHECK(call(apcs,"QueueUserAPC",{callback,thread,2})==1);
+        CHECK(call(apcs,"SleepEx",{0,0})==0 && apcs.memory.load(log,32)==0);
+        CHECK(call(apcs,"WaitForSingleObjectEx",{event,0xffffffffu,1})==0xc0);
+        CHECK(apcs.memory.load(log,32)==12);
+        CHECK(call(apcs,"WaitForSingleObjectEx",{event,0,1})==0);
+        CHECK(call(apcs,"WaitForSingleObjectEx",{event,0,1})==258);
+        CHECK(call(apcs,"QueueUserAPC",{callback,thread,3})==1);
+        CHECK(call(apcs,"SleepEx",{0xffffffffu,1})==0xc0 && apcs.memory.load(log,32)==123);
+        CHECK(call(apcs,"CloseHandle",{event})==1);
+    }
+    {
+        std::ostringstream live;
+        struct RestoreClog {
+            std::streambuf* old;
+            ~RestoreClog(){std::clog.rdbuf(old);}
+        } restore{std::clog.rdbuf(live.rdbuf())};
+        wr::ProcessOptions options;
+        options.diagnostics_ms=10;
+        options.trace_apis={"Sleep"};
+        wr::Process diagnostics(step,options);
+        diagnostics.load(image());
+        CHECK(call(diagnostics,"Sleep",{150})==0);
+        diagnostics.finish_diagnostics();
+        const auto events=live.str();
+        const auto report=diagnostics.report();
+        CHECK(events.find("\"schema\":\"win2win.diagnostics.v1\"")!=std::string::npos);
+        CHECK(events.find("\"active_apis\":[{\"kind\":\"api-active\",\"sequence\":1,\"api\":\"kernel32.dll!Sleep\"")!=std::string::npos);
+        CHECK(report.find("\"kind\":\"api-return\",\"sequence\":1,\"api\":\"kernel32.dll!Sleep\"")!=std::string::npos);
+        CHECK(report.find("\"active_apis\":[]")!=std::string::npos);
+    }
+    for(bool alertable:{true,false}) {
+        wr::ProcessOptions options;
+        options.trace_apis={"SleepEx","QueueUserAPC"};
+        wr::Process sleepers(cooperative_sleep_step,options);
+        sleepers.load(image());
+        const auto sleeper=sleepers.create_guest_thread(0x401010,0,0,false,0);
+        const auto peer=sleepers.create_guest_thread(0x401020,0,0,true,0);
+        CHECK(sleeper && peer);
+        const std::array<wr::U32,8> fields{sleeper,peer,
+            sleepers.resolve("kernel32.dll","SleepEx"),sleepers.resolve("kernel32.dll","ResumeThread"),
+            sleepers.resolve("kernel32.dll","WaitForSingleObject"),sleepers.resolve("kernel32.dll","QueueUserAPC"),
+            wr::U32(alertable),alertable?800u:100u};
+        for(std::size_t index=0;index<fields.size();++index)
+            sleepers.memory.store(sleep_data+wr::U32(index*4),fields[index],32);
+        CHECK(sleepers.run()==0);
+        CHECK(sleepers.memory.load(sleep_data+36,32)==(alertable?0xc0u:0u));
+        CHECK(sleepers.memory.load(sleep_data+40,32)==1);
+        CHECK(sleepers.memory.load(sleep_data+44,32)==(alertable?7u:0u));
+        const auto sleep=std::find_if(sleepers.recent_transfers.begin(),sleepers.recent_transfers.end(),
+            [](const auto& transfer){return transfer.api=="kernel32.dll!SleepEx";});
+        const auto queue=std::find_if(sleepers.recent_transfers.begin(),sleepers.recent_transfers.end(),
+            [](const auto& transfer){return transfer.api=="kernel32.dll!QueueUserAPC";});
+        CHECK(sleep!=sleepers.recent_transfers.end() && sleep->completed && sleep->thread_id==2);
+        CHECK(sleep->return_address==0x401011 && sleep->result==(alertable?0xc0u:0u));
+        CHECK(queue!=sleepers.recent_transfers.end() && queue->completed && queue->thread_id==3);
+        CHECK(sleep->sequence<queue->sequence);
+    }
+    {
+        wr::Process ctype(step);ctype.load(image());
+        CHECK(call(ctype,"msvcr80.dll!isalnum",{'A'})==1);
+        CHECK(call(ctype,"msvcr80.dll!isalnum",{'a'})==2);
+        CHECK(call(ctype,"msvcr80.dll!isalnum",{'4'})==4);
+        CHECK(call(ctype,"msvcr80.dll!isdigit",{'4'})==4);
+        CHECK(call(ctype,"msvcr80.dll!isprint",{'A'})==1);
+        CHECK(call(ctype,"msvcr80.dll!isprint",{'a'})==2);
+        CHECK(call(ctype,"msvcr80.dll!isprint",{'4'})==4);
+        CHECK(call(ctype,"msvcr80.dll!isprint",{'!'})==0x10);
+        CHECK(call(ctype,"msvcr80.dll!isprint",{' '})==0x40);
+        CHECK(call(ctype,"msvcr80.dll!isspace",{'\t'})==8);
+        CHECK(call(ctype,"msvcr80.dll!isspace",{' '})==8);
+        CHECK(call(ctype,"msvcr80.dll!isxdigit",{'F'})==0x80);
+        CHECK(call(ctype,"msvcr80.dll!isxdigit",{'g'})==0);
+        CHECK(call(ctype,"msvcr80.dll!tolower",{'A'})=='a');
+        CHECK(call(ctype,"msvcr80.dll!toupper",{'a'})=='A');
+        CHECK(call(ctype,"msvcr80.dll!tolower",{0x141})==0x141);
+        CHECK(call(ctype,"msvcr80.dll!toupper",{0x161})==0x161);
+        CHECK(call(ctype,"msvcr80.dll!isalnum",{0x141})==1);
+        CHECK(call(ctype,"msvcr80.dll!isdigit",{0x1234})==4);
+        for(auto value:{0xffffffffu,0xfffffffeu,0x80000000u}) {
+            CHECK(call(ctype,"msvcr80.dll!isalnum",{value})==0);
+            CHECK(call(ctype,"msvcr80.dll!isprint",{value})==0);
+            CHECK(call(ctype,"msvcr80.dll!tolower",{value})==value);
+            CHECK(call(ctype,"msvcr80.dll!toupper",{value})==value);
+        }
+    }
+    {
+        wr::Process strings(step);
+        strings.load(image());
+        const auto buffer = strings.allocate_bytes(8192);
+        const auto target = buffer + 4093;
+        const auto abc = strings.put_string("abc");
+        const auto xyz = strings.put_string("xyz");
+        strings.memory.fill(target, 12, 0x5a);
+        CHECK(call(strings, "msvcr80.dll!strcpy", {target, abc}) == target);
+        CHECK(strings.read_string(target) == "abc");
+        CHECK(strings.memory.load(target + 4, 8) == 0x5a);
+        CHECK(call(strings, "msvcr80.dll!strcat", {target, xyz}) == target);
+        CHECK(strings.read_string(target) == "abcxyz");
+        CHECK(call(strings, "msvcr80.dll!strncat", {target, abc, 2}) == target);
+        CHECK(strings.read_string(target) == "abcxyzab");
+
+        strings.memory.fill(target, 12, 0x5a);
+        CHECK(call(strings, "msvcr80.dll!strncpy", {target, abc, 2}) == target);
+        CHECK(strings.memory.load(target + 2, 8) == 0x5a);
+        CHECK(call(strings, "msvcr80.dll!strncpy", {target, abc, 6}) == target);
+        CHECK(strings.read_string(target) == "abc");
+        for (unsigned i = 3; i < 6; ++i) CHECK(strings.memory.load(target + i, 8) == 0);
+        CHECK(strings.memory.load(target + 6, 8) == 0x5a);
+        CHECK(call(strings, "msvcr80.dll!strncpy", {0, 0, 0}) == 0);
+
+        // The bounded copies must succeed without reading past the last guest byte.
+        strings.memory.map(0xffffffffu, 1, wr::Memory::Read | wr::Memory::Write);
+        strings.memory.store(0xffffffffu, 'q', 8);
+        CHECK(call(strings, "msvcr80.dll!strncat", {target, 0xffffffffu, 1}) == target);
+        CHECK(strings.read_string(target) == "abcq");
+        CHECK(call(strings, "msvcr80.dll!strncpy", {target, 0xffffffffu, 1}) == target);
+        CHECK(strings.read_string(target) == "qbcq");
+
+        // A fault on the second page leaves the writable prefix unchanged.
+        strings.memory.store(target + 2, 0, 8);
+        strings.memory.protect(buffer + 4096, 4096, wr::Memory::Read);
+        const auto saved_cpu = strings.cpu;
+        fault([&] { call(strings, "msvcr80.dll!strcat", {target, xyz}); }, wr::FaultKind::memory);
+        strings.cpu = saved_cpu;
+        CHECK(strings.read_string(target) == "qb");
+        fault([&] { call(strings, "msvcr80.dll!strncpy", {target, abc, 6}); }, wr::FaultKind::memory);
+        strings.cpu = saved_cpu;
+        CHECK(strings.read_string(target) == "qb");
+    }
+    {
+        wr::Process strings(step);
+        strings.load(image());
+        const auto pages = strings.allocate_bytes(8192);
+        const auto input = pages + 4094;
+        const std::array<std::uint8_t, 6> bytes{'a', 0x80, 'b', 0x80, 'c', 0};
+        strings.memory.copy_in(input, bytes);
+        const auto equal = strings.allocate_bytes(16);
+        strings.memory.copy_in(equal, bytes);
+        const auto shorter = strings.put_string("a");
+        CHECK(call(strings, "msvcr80.dll!strcmp", {input, equal}) == 0);
+        CHECK(call(strings, "msvcr80.dll!strcmp", {shorter, input}) == 0xffffffffu);
+        CHECK(call(strings, "msvcr80.dll!strcmp", {input, shorter}) == 1);
+        strings.memory.store(equal + 1, 0x7f, 8);
+        CHECK(call(strings, "msvcr80.dll!strcmp", {input, equal}) == 1);
+        CHECK(call(strings, "msvcr80.dll!strncmp", {input, equal, 1}) == 0);
+        CHECK(call(strings, "msvcr80.dll!strncmp", {input, equal, 2}) == 1);
+        CHECK(call(strings, "msvcr80.dll!strncmp", {0, 0, 0}) == 0);
+        CHECK(call(strings, "msvcr80.dll!strchr", {input, 0xffffff80u}) == input + 1);
+        CHECK(call(strings, "msvcr80.dll!strrchr", {input, 0x180}) == input + 3);
+        CHECK(call(strings, "msvcr80.dll!strchr", {input, 0}) == input + 5);
+        CHECK(call(strings, "msvcr80.dll!strrchr", {input, 0}) == input + 5);
+        CHECK(call(strings, "msvcr80.dll!strrchr", {input, 'z'}) == 0);
+
+        strings.memory.protect(pages + 4096, 4096, 0);
+        CHECK(call(strings, "msvcr80.dll!strncmp", {input, equal, 2}) == 1);
+        CHECK(call(strings, "msvcr80.dll!strchr", {input, 0x80}) == input + 1);
+        const auto saved = strings.cpu;
+        fault([&] { call(strings, "msvcr80.dll!strrchr", {input, 0x80}); }, wr::FaultKind::memory);
+        strings.cpu = saved;
+        strings.memory.map(0xffffffffu, 1, wr::Memory::Read | wr::Memory::Write);
+        CHECK(call(strings, "msvcr80.dll!strchr", {0xffffffffu, 0}) == 0xffffffffu);
+        CHECK(call(strings, "msvcr80.dll!strcmp", {0xffffffffu, 0xffffffffu}) == 0);
+        strings.memory.store(0xffffffffu, 'b', 8);
+        fault([&] { call(strings, "msvcr80.dll!strcmp", {0xffffffffu, 0xffffffffu}); }, wr::FaultKind::memory);
+    }
+    {
+        wr::Process crt_memory(step);crt_memory.load(image());
+        const auto work=crt_memory.allocate_bytes(16384), other=crt_memory.allocate_bytes(8192);
+        std::array<std::uint8_t,8192> initial{},observed{};
+        for(std::size_t i=0;i<initial.size();++i)initial[i]=std::uint8_t((i*7u)^(i>>5));
+        crt_memory.memory.copy_in(work,initial);
+        CHECK(call(crt_memory,"msvcr80.dll!memcpy",{other,work,8192})==other);
+        CHECK(call(crt_memory,"msvcr80.dll!memcmp",{other,work,8192})==0);
+        CHECK(call(crt_memory,"msvcr80.dll!memmove",{work+37,work,8192})==work+37);
+        crt_memory.memory.copy_out(work+37,observed);CHECK(observed==initial);
+        CHECK(call(crt_memory,"msvcr80.dll!memmove",{work,work+37,8192})==work);
+        crt_memory.memory.copy_out(work,observed);CHECK(observed==initial);
+
+        CHECK(call(crt_memory,"msvcr80.dll!memset",{work+4093,0x112ff,7})==work+4093);
+        for(unsigned i=4093;i<4100;++i)CHECK(crt_memory.memory.load(work+i,8)==0xff);
+        CHECK(crt_memory.memory.load(work+4092,8)==initial[4092]);
+        CHECK(crt_memory.memory.load(work+4100,8)==initial[4100]);
+        CHECK(std::bit_cast<std::int32_t>(call(crt_memory,"msvcr80.dll!memcmp",{work,other,8192}))>0);
+        CHECK(std::bit_cast<std::int32_t>(call(crt_memory,"msvcr80.dll!memcmp",{other,work,8192}))<0);
+        CHECK(call(crt_memory,"msvcr80.dll!memcpy",{0,0,0})==0);
+        CHECK(call(crt_memory,"msvcr80.dll!memcmp",{0,0,0})==0);
+
+        CHECK(call(crt_memory,"msvcr80.dll!memset",{work,65,6000})==work);
+        crt_memory.memory.store(work+6000,0,8);
+        CHECK(call(crt_memory,"msvcr80.dll!strlen",{work})==6000);
+        crt_memory.memory.protect(work+8192,4096,wr::Memory::Read);
+        crt_memory.memory.store(work+8190,0x4321,16);
+        auto saved_cpu=crt_memory.cpu;
+        fault([&]{call(crt_memory,"msvcr80.dll!memmove",{work+8190,other,4});},wr::FaultKind::memory);
+        crt_memory.cpu=saved_cpu;
+        CHECK(crt_memory.memory.load(work+8190,16)==0x4321);
+        fault([&]{call(crt_memory,"msvcr80.dll!memset",{work+8190,0,4});},wr::FaultKind::memory);
+        crt_memory.cpu=saved_cpu;
+        CHECK(crt_memory.memory.load(work+8190,16)==0x4321);
+
+        crt_memory.memory.map(0xfffffffeu,2,wr::Memory::Read|wr::Memory::Write);
+        crt_memory.memory.store(0xfffffffeu,65,8);
+        CHECK(call(crt_memory,"msvcr80.dll!strlen",{0xfffffffeu})==1);
+        crt_memory.memory.store(0xffffffffu,65,8);
+        fault([&]{call(crt_memory,"msvcr80.dll!strlen",{0xfffffffeu});},wr::FaultKind::memory);
+
+        const auto format=crt_memory.put_string("%s:%+06d:%#x:%-5.3s:%*.*u:%%"),word=crt_memory.put_string("alphabet");
+        const auto output=crt_memory.allocate_bytes(128);
+        CHECK(call(crt_memory,"msvcr80.dll!sprintf",{output,format,word,0xfffffff4u,0x2au,word,7,4,23})==36);
+        CHECK(crt_memory.read_string(output)=="alphabet:-00012:0x2a:alp  :   0023:%");
+        CHECK(crt_memory.memory.load(output+36,8)==0);
+        const auto empty=crt_memory.put_string("%.0d|%#.0o|%08X|%c");
+        CHECK(call(crt_memory,"msvcr80.dll!sprintf",{output,empty,0,0,0x12ab,65})==13);
+        CHECK(crt_memory.read_string(output)=="|0|000012AB|A");
+        const auto narrow=crt_memory.put_string("%hhd|%hhu|%hd|%hu|%.0s");
+        CHECK(call(crt_memory,"msvcr80.dll!sprintf",{output,narrow,0x1ff,0x1ff,0x18001,0x18001,0xffffffffu})==20);
+        CHECK(crt_memory.read_string(output)=="-1|255|-32767|32769|");
+        const auto bounded_string=crt_memory.put_string("%.4s");
+        crt_memory.memory.store(0xffffffffu,0,8);
+        CHECK(call(crt_memory,"msvcr80.dll!sprintf",{output,bounded_string,0xfffffffeu})==1);
+        CHECK(crt_memory.read_string(output)=="A");
+        crt_memory.memory.store(0xffffffffu,65,8);
+        saved_cpu=crt_memory.cpu;
+        fault([&]{call(crt_memory,"msvcr80.dll!sprintf",{output,bounded_string,0xfffffffeu});},wr::FaultKind::memory);
+        crt_memory.cpu=saved_cpu;CHECK(crt_memory.read_string(output)=="A");
+        const auto unsupported=crt_memory.put_string("%n");
+        const auto pointers=crt_memory.put_string("[%p][%p][%#p][%#p][%012p][%-12p][%.3p][%.12p]");
+        CHECK(call(crt_memory,"msvcr80.dll!sprintf",{output,pointers,0x12abcd,0,0x12abcd,0,0x12abcd,0x12abcd,0x12abcd,0x12abcd})==90);
+        CHECK(crt_memory.read_string(output)=="[0012ABCD][00000000][0X0012ABCD][00000000][    0012ABCD][0012ABCD    ][0012ABCD][0012ABCD]");
+        const auto integers=crt_memory.put_string("[%I64d][%I64u][%#I64x][%lld][%Iu][%u]");
+        CHECK(call(crt_memory,"msvcr80.dll!sprintf",{output,integers,0,0x80000000,0xffffffff,0xffffffff,0x9abcdef0,0x12345678,1,1,23,17})==84);
+        CHECK(crt_memory.read_string(output)=="[-9223372036854775808][18446744073709551615][0x123456789abcdef0][4294967297][23][17]");
+#ifdef _WIN32
+        const auto floating=crt_memory.put_string("[%.0f][%+010.2f][%.2e][%g][%u]");
+        CHECK(call(crt_memory,"msvcr80.dll!sprintf",{output,floating,
+            0,0x40040000,0,0xc00a0000,0,0x3ff40000,0,0x7ff80000,123})==40);
+        CHECK(crt_memory.read_string(output)=="[3][-000003.25][1.25e+000][1.#QNAN][123]");
+#endif
+        crt_memory.memory.fill(output,16,0x5a);saved_cpu=crt_memory.cpu;
+        fault([&]{call(crt_memory,"msvcr80.dll!sprintf",{output,unsupported,0,0});},wr::FaultKind::unsupported);
+        crt_memory.cpu=saved_cpu;CHECK(crt_memory.memory.load(output,8)==0x5a);
+        const auto too_wide=crt_memory.put_string("%1048577u");saved_cpu=crt_memory.cpu;
+        fault([&]{call(crt_memory,"msvcr80.dll!sprintf",{output,too_wide,1});},wr::FaultKind::unsupported);
+        crt_memory.cpu=saved_cpu;CHECK(crt_memory.memory.load(output,8)==0x5a);
+        const auto wide_string=crt_memory.put_string("%ls");saved_cpu=crt_memory.cpu;
+        fault([&]{call(crt_memory,"msvcr80.dll!sprintf",{output,wide_string,word});},wr::FaultKind::unsupported);
+        crt_memory.cpu=saved_cpu;CHECK(crt_memory.memory.load(output,8)==0x5a);
+        const auto near_end=crt_memory.allocate_bytes(4096);
+        const auto short_format=crt_memory.put_string("abc");saved_cpu=crt_memory.cpu;
+        fault([&]{call(crt_memory,"msvcr80.dll!sprintf",{near_end+4094,short_format});},wr::FaultKind::memory);
+        crt_memory.cpu=saved_cpu;CHECK(crt_memory.memory.load(near_end+4094,16)==0);
+    }
+    {
+        auto delayed_image=image();
+        delayed_image.directories[13]={0x2000,64};
+        delayed_image.delay_imports.push_back({{"ADVAPI32.dll","GetUserNameA",0x402100,{}},0x401000});
+        delayed_image.bytes[1024+0x101]=0x10;
+        delayed_image.bytes[1024+0x102]=0x40;
+        wr::Process delayed(step);delayed.load(delayed_image);
+        const auto ansi=delayed.put_string("ADVAPI32.dll"),wide=delayed.put_wstring(u"advapi32.dll");
+        CHECK(delayed.memory.load(0x402100,32)==0x401000);
+        CHECK(call(delayed,"GetModuleHandleW",{wide})==0 && delayed.last_error==126);
+        CHECK(call(delayed,"LoadLibraryExA",{ansi,0,1})==0 && delayed.last_error==87);
+        const auto module=call(delayed,"LoadLibraryExA",{ansi,0,0x800});
+        CHECK(module && call(delayed,"GetModuleHandleW",{wide})==module);
+        CHECK(call(delayed,"LoadLibraryA",{ansi})==module);
+        const auto symbol=delayed.put_string("GetUserNameA");
+        const auto address=call(delayed,"GetProcAddress",{module,symbol});
+        CHECK(address);
+        const auto output=delayed.allocate_bytes(4);
+        CHECK(call(delayed,"GetModuleHandleExA",{4,address,output})==1);
+        CHECK(delayed.memory.load(output,32)==module);
+        CHECK(call(delayed,"GetModuleHandleExW",{2,wide,output})==1);
+        CHECK(delayed.memory.load(output,32)==module);
+        CHECK(call(delayed,"GetModuleHandleExA",{3,ansi,output})==0 && delayed.last_error==87);
+        CHECK(delayed.memory.load(output,32)==0);
+        CHECK(call(delayed,"FreeLibrary",{module})==1 && call(delayed,"GetModuleHandleW",{wide})==module);
+        CHECK(call(delayed,"FreeLibrary",{module})==1 && call(delayed,"GetModuleHandleW",{wide})==module);
+        CHECK(call(delayed,"FreeLibrary",{module})==1);
+        CHECK(call(delayed,"GetModuleHandleW",{wide})==0 && delayed.last_error==126);
+        CHECK(call(delayed,"GetProcAddress",{module,symbol})==0 && delayed.last_error==6);
+        CHECK(call(delayed,"GetModuleHandleExA",{4,address,output})==0 && delayed.last_error==126);
+        CHECK(delayed.memory.load(output,32)==0);
+        CHECK(call(delayed,"FreeLibrary",{module})==0 && delayed.last_error==193);
+
+        const auto reloaded=call(delayed,"LoadLibraryA",{ansi});
+        CHECK(reloaded && reloaded!=module);
+        CHECK(call(delayed,"GetModuleHandleExA",{1,ansi,output})==1);
+        CHECK(delayed.memory.load(output,32)==reloaded);
+        CHECK(call(delayed,"FreeLibrary",{reloaded})==1 && call(delayed,"FreeLibrary",{reloaded})==1);
+        CHECK(call(delayed,"GetModuleHandleW",{wide})==reloaded);
+        CHECK(call(delayed,"GetModuleHandleExA",{4,delayed.image_base+0x1000,output})==1);
+        CHECK(delayed.memory.load(output,32)==delayed.image_base);
+        CHECK(call(delayed,"GetModuleHandleA",{delayed.put_string("PROGRAM.EXE")})==delayed.image_base);
+        CHECK(call(delayed,"LoadLibraryA",{delayed.put_string("unknown-win2win-test.dll")})==0 && delayed.last_error==126);
+    }
+    {
+        wr::Process resources(step);
+        resources.load(resource_image());
+        resources.set_error(123);
+        const auto info=call(resources,"FindResourceA",{0,17,10});
+        CHECK(info==resources.image_base+0x20b0 && resources.last_error==123);
+        CHECK(call(resources,"FindResourceA",{resources.image_base,resources.put_string("#17"),resources.put_string("#10")})==info);
+        CHECK(call(resources,"SizeofResource",{0,info})==2);
+        CHECK(call(resources,"LockResource",{info})==0);
+        const auto loaded=call(resources,"LoadResource",{resources.image_base,info});
+        CHECK(loaded==resources.image_base+0x2162);
+        CHECK(call(resources,"LoadResource",{0,info})==loaded);
+        CHECK(call(resources,"LockResource",{loaded})==loaded && resources.memory.load(loaded,16)==1717);
+        fault([&]{resources.memory.store(loaded,0,16);},wr::FaultKind::memory);
+
+        const auto named=call(resources,"FindResourceA",{0,resources.put_string("title"),resources.put_string("testtype")});
+        CHECK(named && call(resources,"FindResourceW",{0,resources.put_wstring(u"TITLE"),resources.put_wstring(u"TestType")})==named);
+        const auto named_data=call(resources,"LoadResource",{0,named});
+        CHECK(named_data && resources.memory.load(call(resources,"LockResource",{named_data}),16)==2525);
+        CHECK(call(resources,"FindResourceA",{0,24,10})==0 && resources.last_error==1814);
+        CHECK(call(resources,"FindResourceA",{0,resources.put_string("#abc"),10})==0 && resources.last_error==1814);
+        CHECK(call(resources,"FindResourceA",{0,17,24})==0 && resources.last_error==1813);
+        CHECK(call(resources,"FindResourceA",{0xff,17,10})==0 && resources.last_error==6);
+        CHECK(call(resources,"LoadResource",{0,loaded})==0 && resources.last_error==1812);
+        CHECK(call(resources,"SizeofResource",{0,info+4})==0 && resources.last_error==1812);
+
+        wr::Process malformed(step);
+        auto broken=resource_image();
+        broken.directories[2].size=8;
+        malformed.load(broken);
+        CHECK(call(malformed,"FindResourceA",{0,17,10})==0 && malformed.last_error==1812);
+    }
+    {
+        wr::ProcessOptions topo;
+        topo.guest_processor_count=16;
+        wr::Process system(step,topo);
+        system.load(image());
+        const auto output=system.allocate_bytes(4096);
+        const auto process_handle=call(system,"GetCurrentProcess");
+        const auto thread_handle=call(system,"GetCurrentThread");
+        call(system,"GetSystemInfo",{output});
+        CHECK(system.memory.load(output+16,32)==0xffff && system.memory.load(output+20,32)==16);
+        CHECK(call(system,"GetProcessAffinityMask",{process_handle,output+40,output+44})==1);
+        CHECK(system.memory.load(output+40,32)==0xffff && system.memory.load(output+44,32)==0xffff);
+        CHECK(call(system,"SetThreadAffinityMask",{thread_handle,1})==0xffff);
+        CHECK(call(system,"SetProcessAffinityMask",{process_handle,3})==1);
+        CHECK(call(system,"SetThreadAffinityMask",{thread_handle,2})==3);
+        CHECK(call(system,"SetThreadAffinityMask",{thread_handle,4})==0 && system.last_error==87);
+        CHECK(call(system,"SetProcessAffinityMask",{process_handle,1})==1);
+        CHECK(call(system,"SetThreadAffinityMask",{thread_handle,1})==1);
+        CHECK(call(system,"SetProcessAffinityMask",{process_handle,3})==1);
+        CHECK(call(system,"SetThreadAffinityMask",{thread_handle,2})==3);
+        CHECK(call(system,"SetProcessAffinityMask",{process_handle,7})==1);
+        CHECK(call(system,"SetThreadAffinityMask",{thread_handle,1})==7);
+        CHECK(call(system,"GetProcessAffinityMask",{process_handle,output+40,output+44})==1);
+        CHECK(system.memory.load(output+40,32)==7 && system.memory.load(output+44,32)==0xffff);
+        CHECK(call(system,"SetThreadIdealProcessor",{thread_handle,2})==0);
+        CHECK(call(system,"SetThreadIdealProcessor",{thread_handle,32})==2);
+        CHECK(call(system,"SetThreadIdealProcessor",{thread_handle,16})==0xffffffffu && system.last_error==87);
+        topo.guest_processor_count=32;
+        const wr::Process maximum(step,topo);
+        CHECK(maximum.guest_system_affinity_mask()==0xffffffffu);
+    }
+    CHECK(p.cpu.segment_selectors[wr::SEG_CS]==0x23 && p.cpu.segment_selectors[wr::SEG_FS]==0x53);
+    for(auto segment:{wr::SEG_ES,wr::SEG_SS,wr::SEG_DS,wr::SEG_GS})CHECK(p.cpu.segment_selectors[segment]==0x2b);
+    CHECK(wr::segment_address(p.cpu,0x1234,2)==0x1234);
+    CHECK(p.memory.load(0x403700,32)==0);fault([&]{p.memory.store(0x401000,0,8);},wr::FaultKind::memory);
+    CHECK(p.memory.permissions(0x401000)==(wr::Memory::Read|wr::Memory::Execute));fault([&]{p.memory.store(p.options.stack_base,0,8);},wr::FaultKind::memory);
+    call(p,"SetLastError",{123});CHECK(call(p,"GetLastError")==123);CHECK(p.memory.load(p.cpu.fs_base+0x34,32)==123);CHECK(p.report().find("\"completed\":true,\"result\":123")!=std::string::npos);
+    {
+        wr::Process system(step);
+        system.load(image());
+        const auto output=system.allocate_bytes(4096);
+        system.memory.store(output+36,0xfeedface,32);
+        const auto saved_cpu=system.cpu;
+        call(system,"GetSystemInfo",{output});
+        const std::array<wr::U32,9> expected{0,4096,0x10000,0x7ffeffff,1,1,586,65536,0x0f060006};
+        for (unsigned i=0;i<expected.size();++i) CHECK(system.memory.load(output+4*i,32)==expected[i]);
+        CHECK(system.memory.load(output+36,32)==0xfeedface);
+        const auto process_handle=call(system,"GetCurrentProcess");
+        const auto thread_handle=call(system,"GetCurrentThread");
+        CHECK(call(system,"GetProcessAffinityMask",{process_handle,output+40,output+44})==1);
+        CHECK(system.memory.load(output+40,32)==1 && system.memory.load(output+44,32)==1);
+        CHECK(call(system,"SetProcessAffinityMask",{process_handle,1})==1);
+        CHECK(call(system,"SetThreadAffinityMask",{thread_handle,1})==1);
+        CHECK(call(system,"SetProcessAffinityMask",{process_handle,2})==0 && system.last_error==87);
+        CHECK(call(system,"SetThreadAffinityMask",{process_handle,1})==0 && system.last_error==6);
+        const std::array<std::array<std::int32_t,4>,13> muldiv_cases{{
+            {{1,1,2,1}},{{-1,1,2,-1}},{{5,1,2,3}},{{-5,1,2,-3}},
+            {{1,-1,2,-1}},{{5,1,-2,-3}},{{-5,1,-2,3}},
+            {{std::numeric_limits<std::int32_t>::min(),1,std::numeric_limits<std::int32_t>::min(),-1}},
+            {{std::numeric_limits<std::int32_t>::min(),1,2,-1}},
+            {{2147483647,2147483647,2147483647,2147483647}},
+            {{2147483647,2,1,-1}},{{std::numeric_limits<std::int32_t>::min(),1,-1,-1}},{{1,1,0,-1}}
+        }};
+        for(const auto& values:muldiv_cases) {
+            const auto result=call(system,"MulDiv",{wr::U32(values[0]),wr::U32(values[1]),wr::U32(values[2])});
+            CHECK(result==wr::U32(values[3]));
+#ifdef _WIN32
+            CHECK(result==wr::U32(::MulDiv(values[0],values[1],values[2])));
+#endif
+        }
+        const auto creation=output+128,exit=output+136,kernel_time=output+144,user_time=output+152;
+        for(const auto address:{creation,exit,kernel_time,user_time}) {
+            system.memory.store(address,0xaaaaaaaa,32);system.memory.store(address+4,0xbbbbbbbb,32);
+        }
+        CHECK(call(system,"GetProcessTimes",{process_handle,creation,exit,kernel_time,user_time})==1);
+        CHECK(system.memory.load(creation,32)!=0 || system.memory.load(creation+4,32)!=0);
+        CHECK(system.memory.load(exit,32)==0 && system.memory.load(exit+4,32)==0);
+        system.memory.store(creation,0x11111111,32);system.memory.store(exit,0x22222222,32);
+        CHECK(call(system,"GetProcessTimes",{thread_handle,creation,exit,kernel_time,user_time})==0 && system.last_error==6);
+        CHECK(system.memory.load(creation,32)==0x11111111 && system.memory.load(exit,32)==0x22222222);
+        const auto before_bad_creation=system.memory.load(creation,32),before_bad_exit=system.memory.load(exit,32);
+        const auto before_bad_kernel=system.memory.load(kernel_time,32);
+        fault([&]{call(system,"GetProcessTimes",{process_handle,creation,exit,kernel_time,1});},wr::FaultKind::memory);
+        CHECK(system.memory.load(creation,32)==before_bad_creation && system.memory.load(exit,32)==before_bad_exit);
+        CHECK(system.memory.load(kernel_time,32)==before_bad_kernel);
+        system.cpu=saved_cpu;
+        CHECK(call(system,"IsDebuggerPresent")==0);
+        CHECK(call(system,"SwitchToThread")==0);
+        CHECK(call(system,"SleepEx",{0,0})==0 && call(system,"SleepEx",{0,1})==0);
+        const auto sleep_start=call(system,"GetTickCount");call(system,"Sleep",{2});
+        CHECK(call(system,"GetTickCount")-sleep_start>=1);
+        {const auto saved=system.cpu;fault([&]{call(system,"Sleep",{1001});},wr::FaultKind::budget);system.cpu=saved;}
+        {const auto saved=system.cpu;fault([&]{call(system,"SleepEx",{1001,1});},wr::FaultKind::budget);system.cpu=saved;}
+        system.memory.store(output+40,0xabcdef,32);
+        fault([&]{call(system,"GetProcessAffinityMask",{process_handle,output+40,1});},wr::FaultKind::memory);
+        CHECK(system.memory.load(output+40,32)==0xabcdef);
+        system.cpu=saved_cpu;
+        system.memory.store(output+4092,0x12345678,32);
+        fault([&]{call(system,"GetSystemInfo",{output+4092});},wr::FaultKind::memory);
+        CHECK(system.memory.load(output+4092,32)==0x12345678);
+    }
+    CHECK(call(p,"SetUnhandledExceptionFilter",{0x401000})==0);CHECK(call(p,"SetUnhandledExceptionFilter",{0})==0x401000);CHECK(call(p,"UnhandledExceptionFilter",{0})==0);
+    auto base=call(p,"VirtualAlloc",{0,12345,0x2000,4});CHECK(base && base%65536==0);fault([&]{p.memory.load(base,8);},wr::FaultKind::memory);
+    CHECK(call(p,"VirtualAlloc",{base+4097,4096,0x1000,4})==base+4096);CHECK(p.memory.load(base+8192,32)==0);
+    p.memory.store(base+4100,0xabcdef12,32);CHECK(call(p,"VirtualAlloc",{base+4096,4096,0x1000,2})==base+4096);CHECK(p.memory.load(base+4100,32)==0xabcdef12);p.memory.store(base+4100,1,32);
+    auto output=p.allocate_bytes(4096);CHECK(call(p,"VirtualProtect",{base+4097,1,2,output})==1);CHECK(p.memory.load(output,32)==4);
+    {
+        wr::Process vm(step);
+        vm.load(image());
+        const auto buffer=vm.allocate_bytes(4096);
+        const auto region=call(vm,"VirtualAlloc",{0x20000,4*4096,0x2000,4});
+        CHECK(region==0x20000);
+        auto query=[&](wr::U32 address,const std::array<wr::U32,7>& expected) {
+            CHECK(call(vm,"VirtualQuery",{address,buffer,32})==28);
+            for(unsigned i=0;i<expected.size();++i)CHECK(vm.memory.load(buffer+i*4,32)==expected[i]);
+        };
+        vm.memory.store(buffer+28,0x12345678,32);
+        vm.set_error(123);
+        query(region+31,{region,region,4,4*4096,0x2000,0,0x20000});
+        CHECK(vm.last_error==123 && vm.memory.load(buffer+28,32)==0x12345678);
+        query(region-5,{region-4096,0,0,4096,0x10000,1,0});
+
+        CHECK(call(vm,"VirtualAlloc",{region+4096,8192,0x1000,2})==region+4096);
+        query(region+4097,{region+4096,region,4,8192,0x1000,2,0x20000});
+        query(region+8192,{region+8192,region,4,4096,0x1000,2,0x20000});
+        CHECK(call(vm,"VirtualProtect",{region+8192,4096,1,buffer+28})==1);
+        query(region+4097,{region+4096,region,4,4096,0x1000,2,0x20000});
+        query(region+8192,{region+8192,region,4,4096,0x1000,1,0x20000});
+        CHECK(call(vm,"VirtualFree",{region+4096,2*4096,0x4000})==1);
+        query(region,{region,region,4,4*4096,0x2000,0,0x20000});
+        CHECK(call(vm,"VirtualFree",{region,0,0x8000})==1);
+        query(region,{region,0,0,vm.image_base-region,0x10000,1,0});
+        query(vm.image_base+4097,{vm.image_base+4096,vm.image_base,0x80,4096,0x1000,0x20,0x1000000});
+        query(wr::guest_application_address_max,{0x7ffef000,0,0,4096,0x10000,1,0});
+
+        vm.memory.store(buffer,0xabcdef01,32);
+        CHECK(call(vm,"VirtualQuery",{region,buffer,27})==0 && vm.last_error==24);
+        CHECK(call(vm,"VirtualQuery",{wr::guest_application_address_max+1,buffer,28})==0 && vm.last_error==87);
+        CHECK(vm.memory.load(buffer,32)==0xabcdef01);
+        CHECK(call(vm,"VirtualQuery",{region,0,28})==0 && vm.last_error==998);
+        vm.memory.store(buffer+4092,0xabcdef02,32);
+        CHECK(call(vm,"VirtualQuery",{region,buffer+4092,28})==0 && vm.last_error==998);
+        CHECK(vm.memory.load(buffer+4092,32)==0xabcdef02);
+    }
+    p.memory.store(output+8,10,32);CHECK(call(p,"InterlockedExchangeAdd",{output+8,5})==10);CHECK(p.memory.load(output+8,32)==15);
+    CHECK(call(p,"InterlockedCompareExchange",{output+8,20,14})==15);CHECK(p.memory.load(output+8,32)==15);
+    CHECK(call(p,"InterlockedCompareExchange",{output+8,20,15})==15);CHECK(p.memory.load(output+8,32)==20);
+    p.memory.store(output+16,0x401000,32);p.memory.store(output+20,0,32);p.cpu.r[wr::EAX]=0;
+    CHECK(call(p,"msvcr80.dll!_initterm_e",{output+16,output+24})==0);call(p,"msvcr80.dll!_initterm",{output+16,output+24});
+    {
+        const auto zero_malloc=call(p,"msvcr80.dll!malloc",{0});CHECK(zero_malloc);
+        const auto zero_calloc=call(p,"msvcr80.dll!calloc",{0,9}),other_zero_calloc=call(p,"msvcr80.dll!calloc",{9,0});CHECK(zero_calloc && other_zero_calloc);
+        const auto null_zero_realloc=call(p,"msvcr80.dll!realloc",{0,0});CHECK(null_zero_realloc);
+        call(p,"msvcr80.dll!free",{0});
+        const auto foreign_heap=call(p,"HeapCreate",{0,0,0}),foreign=call(p,"HeapAlloc",{foreign_heap,0,8});
+        call(p,"msvcr80.dll!free",{foreign});CHECK(call(p,"HeapSize",{foreign_heap,0,foreign})==8);
+        CHECK(call(p,"HeapFree",{foreign_heap,0,foreign})==1);CHECK(call(p,"HeapDestroy",{foreign_heap})==1);
+        auto memory=call(p,"msvcr80.dll!malloc",{4});CHECK(memory);p.memory.store(memory,0x44434241,32);
+        const auto grown=call(p,"msvcr80.dll!realloc",{memory,9000});CHECK(grown && p.memory.load(grown,32)==0x44434241);
+        CHECK(call(p,"msvcr80.dll!realloc",{grown,0x10000000})==0);
+        CHECK(p.memory.load(grown,32)==0x44434241 && p.state().heaps.at(p.state().crt_heap).blocks.at(grown)==9000);
+        CHECK(call(p,"msvcr80.dll!realloc",{grown,0})==0);CHECK(!p.state().heaps.at(p.state().crt_heap).blocks.contains(grown));
+        auto cleared=call(p,"msvcr80.dll!calloc",{4,2});CHECK(cleared);
+        for(unsigned n=0;n<8;++n)CHECK(p.memory.load(cleared+n,8)==0);p.memory.store(cleared,0x55,8);
+        const auto regrown=call(p,"msvcr80.dll!_recalloc",{cleared,8,2});CHECK(regrown && p.memory.load(regrown,8)==0x55);
+        for(unsigned n=8;n<16;++n)CHECK(p.memory.load(regrown+n,8)==0);
+        CHECK(call(p,"msvcr80.dll!_recalloc",{regrown,0xffffffffu,2})==0);
+        CHECK(p.memory.load(regrown,8)==0x55 && p.state().heaps.at(p.state().crt_heap).blocks.at(regrown)==16);
+        CHECK(call(p,"msvcr80.dll!_recalloc",{regrown,0,2})==0);CHECK(call(p,"msvcr80.dll!calloc",{0xffffffffu,2})==0);
+        const auto source=p.put_string("heap duplicate"),duplicate=call(p,"msvcr80.dll!_strdup",{source});
+        CHECK(duplicate && duplicate!=source && p.read_string(duplicate)=="heap duplicate");
+        p.memory.store(source,'H',8);CHECK(p.read_string(duplicate)=="heap duplicate");CHECK(call(p,"msvcr80.dll!_strdup",{0})==0);
+        call(p,"msvcr80.dll!free",{duplicate});call(p,"msvcr80.dll!free",{zero_malloc});call(p,"msvcr80.dll!free",{zero_calloc});
+        call(p,"msvcr80.dll!free",{other_zero_calloc});call(p,"msvcr80.dll!free",{null_zero_realloc});
+        CHECK(p.state().heaps.at(p.state().crt_heap).blocks.empty());
+    }
+    call(p,"msvcr80.dll!__set_app_type",{1});CHECK(p.state().crt_app_type==1);
+    const auto encoded=call(p,"msvcr80.dll!_encode_pointer",{0x12345678});CHECK(encoded!=0x12345678);CHECK(call(p,"msvcr80.dll!_decode_pointer",{encoded})==0x12345678);
+    const auto fmode=call(p,"msvcr80.dll!__p__fmode"),commode=call(p,"msvcr80.dll!__p__commode");CHECK(fmode && commode && fmode!=commode);p.memory.store(fmode,0x4000,32);CHECK(p.memory.load(fmode,32)==0x4000);
+    const auto before_onexit=p.executed_instructions;CHECK(call(p,"msvcr80.dll!_onexit",{0x401000})==0x401000);CHECK(call(p,"msvcr80.dll!_onexit",{0})==0);call(p,"msvcr80.dll!_cexit");CHECK(p.executed_instructions==before_onexit+1);call(p,"msvcr80.dll!_cexit");CHECK(p.executed_instructions==before_onexit+1);
+    const auto adjust_fdiv=p.resolve("msvcr80.dll","_adjust_fdiv");CHECK(adjust_fdiv && p.memory.load(adjust_fdiv,32)==0);p.memory.store(adjust_fdiv,1,32);CHECK(p.memory.load(adjust_fdiv,32)==1);CHECK(!p.dispatch_api());
+    CHECK(call(p,"msvcr80.dll!__getmainargs",{output+32,output+36,output+40,0,output+44})==0);CHECK(p.memory.load(output+32,32)==1);const auto argv=p.memory.load(output+36,32);CHECK(argv && p.read_string(p.memory.load(argv,32))==p.options.image_name && p.memory.load(argv+4,32)==0);CHECK(p.memory.load(p.resolve("msvcr80.dll","__argc"),32)==1 && p.memory.load(p.resolve("msvcr80.dll","__argv"),32)==argv);const auto penv=call(p,"msvcr80.dll!__p__environ");CHECK(penv && p.memory.load(penv,32)==p.memory.load(output+40,32) && p.memory.load(p.memory.load(penv,32),32)==0);
+    {
+        wr::ProcessOptions crt_options;
+        crt_options.command_line=R"crt("C:\Test Folder\tool.exe" "two words" "" a\"b "trailing\\" "open quote)crt";
+        wr::Process crt(step,crt_options);
+        crt.load(image());
+        CHECK(call(crt,"msvcr80.dll!_putenv_s",{crt.put_string("MODE"),crt.put_string("fixture")})==0);
+        const auto outputs=crt.allocate_bytes(16);
+        CHECK(call(crt,"msvcr80.dll!__getmainargs",{outputs,outputs+4,outputs+8,0,outputs+12})==0);
+        const std::array<std::string,6> expected{R"(C:\Test Folder\tool.exe)","two words","",R"(a"b)","trailing\\","open quote"};
+        const auto guest_argv=crt.memory.load(outputs+4,32);
+        CHECK(crt.memory.load(outputs,32)==expected.size());
+        for(unsigned index=0;index<expected.size();++index)
+            CHECK(crt.read_string(crt.memory.load(guest_argv+4*index,32))==expected[index]);
+        CHECK(crt.memory.load(guest_argv+4*expected.size(),32)==0);
+        const auto guest_env=crt.memory.load(outputs+8,32);
+        CHECK(crt.read_string(crt.memory.load(guest_env,32))=="MODE=fixture");
+        CHECK(crt.memory.load(guest_env+4,32)==0);
+        const auto environ_cell=call(crt,"msvcr80.dll!__p__environ");
+        CHECK(crt.memory.load(environ_cell,32)==guest_env);
+        CHECK(call(crt,"msvcr80.dll!__getmainargs",{outputs,outputs+4,outputs+8,0,0})==0);
+        CHECK(crt.memory.load(outputs+4,32)==guest_argv && crt.memory.load(outputs+8,32)==guest_env);
+        crt.memory.store(outputs,0x12345678,32);
+        fault([&]{call(crt,"msvcr80.dll!__getmainargs",{outputs,outputs+4,1,0,0});},wr::FaultKind::memory);
+        CHECK(crt.memory.load(outputs,32)==0x12345678);
+    }
+    p.cpu.fp.put16(0,0x037f);CHECK(call(p,"msvcr80.dll!_controlfp_s",{0,0x10000,0x30000})==0);CHECK((p.cpu.fp.get16(0)&0x300)==0x200);CHECK(call(p,"msvcr80.dll!_controlfp_s",{output+24,0,0})==0);CHECK(p.memory.load(output+24,32)==0x10000);CHECK(call(p,"msvcr80.dll!_controlfp_s",{0,0x30000,0x30000})==22);
+    for(const bool initially_masked : {false,true}) {
+        wr::Process floating(step);
+        floating.load(image());
+        floating.cpu.fp.put16(0,initially_masked?0x037f:0x0377);
+        floating.cpu.fp.put16(2,0x0008);
+        const wr::U32 mask=initially_masked?0x04:0;
+        fault([&]{call(floating,"msvcr80.dll!_control87",{0,mask});},wr::FaultKind::floating);
+        CHECK((floating.cpu.fp.get16(0)&0x08)==0);
+    }
+    CHECK(call(p,"msvcr80.dll!_configthreadlocale",{1})==0);CHECK(call(p,"msvcr80.dll!_configthreadlocale",{0})==1);CHECK(call(p,"msvcr80.dll!_configthreadlocale",{3})==0xffffffffu);
+    fault([&]{p.memory.store(base+4100,3,8);},wr::FaultKind::memory);CHECK(call(p,"VirtualFree",{base+4096,1,0x4000})==1);
+    CHECK(call(p,"VirtualAlloc",{base+4096,4096,0x1000,4})==base+4096);CHECK(p.memory.load(base+4100,32)==0);
+    CHECK(call(p,"VirtualFree",{base,0,0x8000})==1);CHECK(call(p,"VirtualFree",{base,0,0x8000})==0);
+    CHECK(call(p,"VirtualAlloc",{0,0,0x3000,4})==0);CHECK(call(p,"VirtualAlloc",{0,4096,0x3000,0x100})==0);
+    // Invalid output pointer cannot partially change protection.
+    auto allocation=call(p,"VirtualAlloc",{0,4096,0x3000,4});
+    fault([&]{p.virtual_protect(allocation,4096,2,1);},wr::FaultKind::memory);CHECK(p.memory.permissions(allocation)==3);
+    auto heap=call(p,"HeapCreate",{0,0,0});CHECK(heap);auto block=call(p,"HeapAlloc",{heap,8,31});CHECK(block);CHECK(call(p,"HeapSize",{heap,0,block})==31);
+    for(unsigned n=0;n<31;++n)CHECK(p.memory.load(block+n,8)==0);p.memory.store(block,0x12345678,32);
+    auto grow=call(p,"HeapReAlloc",{heap,8,block,9000});CHECK(grow);CHECK(p.memory.load(grow,32)==0x12345678);CHECK(p.memory.load(grow+8500,32)==0);
+    CHECK(call(p,"HeapFree",{heap,0,grow})==1);CHECK(call(p,"HeapFree",{heap,0,grow})==0);CHECK(call(p,"HeapDestroy",{heap})==1);
+    // Internal/API-owned pages must not acquire public VirtualFree ownership.
+    CHECK(!p.state().virtual_reservations.contains(output));
+    auto bounded=call(p,"HeapCreate",{0,0,4095});CHECK(bounded);
+    CHECK(p.state().heaps.at(bounded).maximum==4096);
+    auto ba=call(p,"HeapAlloc",{bounded,8,1536}),bb=call(p,"HeapAlloc",{bounded,8,1536});CHECK(ba && bb);
+    p.memory.store(ba,0x24681357,32);
+    CHECK(call(p,"HeapReAlloc",{bounded,8,ba,3000})==0);
+    CHECK(call(p,"HeapSize",{bounded,0,ba})==1536 && p.memory.load(ba,32)==0x24681357);
+    CHECK(call(p,"VirtualFree",{ba,0,0x8000})==0);
+    CHECK(call(p,"VirtualFree",{ba,4096,0x4000})==0);
+    CHECK(!p.state().virtual_reservations.contains(ba));
+    CHECK(call(p,"HeapDestroy",{bounded})==1);
+    CHECK(!p.state().virtual_reservations.contains(ba));
+    auto fixed=call(p,"GlobalAlloc",{0,32});p.memory.store(fixed,0x12345678,32);
+    CHECK(!p.state().virtual_reservations.contains(fixed));CHECK(call(p,"VirtualFree",{fixed,0,0x8000})==0);
+    CHECK(call(p,"GlobalReAlloc",{fixed,64,0x40})==fixed);CHECK(p.memory.load(fixed+32,32)==0);
+    CHECK(call(p,"GlobalReAlloc",{fixed,8192,0})==0);CHECK(p.memory.load(fixed,32)==0x12345678);
+    auto moved=call(p,"GlobalReAlloc",{fixed,8192,0x42});CHECK(moved && moved!=fixed);CHECK(p.memory.load(moved,32)==0x12345678);CHECK(p.memory.load(moved+7000,32)==0);CHECK(call(p,"GlobalFree",{moved})==0);
+    CHECK(call(p,"VirtualFree",{p.image_base,0,0x8000})==0);CHECK(call(p,"VirtualFree",{p.options.stack_base,0,0x4000})==0);CHECK(p.memory.load(p.image_base+0x1000,8)==0xc3);
+    auto kh=p.module("kernel32.dll",true);auto feature=p.put_string("IsProcessorFeaturePresent");CHECK(call(p,"GetProcAddress",{kh,feature})==p.resolve("kernel32.dll","IsProcessorFeaturePresent"));CHECK(call(p,"IsProcessorFeaturePresent",{0})==0);
+    CHECK(call(p,"GetProcAddress",{kh,feature})==p.resolve("kernel32.dll","IsProcessorFeaturePresent"));
+    CHECK(p.report().find("\"symbol\":\"IsProcessorFeaturePresent\",\"resolver\":\"GetProcAddress\",\"status\":\"resolved\",\"count\":2")!=std::string::npos);
+    {
+        wr::Process nested(step);
+        nested.register_api("test.dll","Outer",0,[](wr::Process& guest){
+            for (unsigned n=0;n<40;++n) call(guest,"GetTickCount");
+            return 17u;
+        });
+        nested.register_api("test.dll","Faulting",0,[](wr::Process& guest)->wr::U32 {
+            throw wr::GuestFault(wr::FaultKind::unsupported,guest.cpu.eip,"synthetic API failure");
+        });
+        nested.load(image());
+        CHECK(call(nested,"test.dll!Outer")==17);
+        CHECK(nested.recent_transfers.size()==32 && nested.recent_transfers.front().api=="kernel32.dll!GetTickCount");
+        fault([&]{call(nested,"test.dll!Faulting");},wr::FaultKind::unsupported);
+        const auto report=nested.report();
+        CHECK(report.find("\"dll\":\"test.dll\",\"symbol\":\"Outer\",\"attempted\":1,\"completed\":1")!=std::string::npos);
+        CHECK(report.find("\"dll\":\"test.dll\",\"symbol\":\"Faulting\",\"attempted\":1,\"completed\":0")!=std::string::npos);
+        CHECK(report.find("\"dll\":\"kernel32.dll\",\"symbol\":\"GetTickCount\",\"attempted\":40,\"completed\":40")!=std::string::npos);
+    }
+    {
+        wr::Process unsupported(step);
+        auto fixture=image();
+        fixture.imports.push_back({"kernel32.dll","",0x402004,42});
+        unsupported.load(fixture);
+        const auto module=unsupported.module("kernel32.dll");
+        CHECK(unsupported.memory.load(0x402004,32)!=0); // IAT placeholder
+        fault([&]{call(unsupported,"GetProcAddress",{module,42});},wr::FaultKind::unsupported);
+        CHECK(unsupported.report().find("\"symbol\":\"#42\",\"resolver\":\"GetProcAddress\",\"status\":\"missing-bridge\"")!=std::string::npos);
+        CHECK(unsupported.last_error==127);
+    }
+    {
+        wr::Process lookups(step);
+        using Lookup=wr::Process::ExportLookup;
+        CHECK(lookups.lookup_export(Lookup::wgl,"opengl32.dll","unsupported_extension",false)==0);
+        CHECK(lookups.report().find("\"resolver\":\"wglGetProcAddress\",\"status\":\"host-unavailable\"")!=std::string::npos);
+        for(unsigned index=0;index<256;++index)
+            CHECK(lookups.lookup_export(Lookup::win32,"test.dll",std::to_string(index))==0);
+        CHECK(lookups.lookup_export(Lookup::wgl,"OPENGL32.DLL","unsupported_extension",false)==0);
+        const auto report=lookups.report();
+        CHECK(report.find("\"omitted_dynamic_lookups\":1")!=std::string::npos);
+        CHECK(report.find("\"status\":\"host-unavailable\",\"count\":2")!=std::string::npos);
+    }
+    auto tls=call(p,"TlsAlloc");CHECK(tls!=0xffffffffu);CHECK(call(p,"TlsSetValue",{tls,0xabcdef})==1);call(p,"SetLastError",{99});CHECK(call(p,"TlsGetValue",{tls})==0xabcdef);CHECK(call(p,"GetLastError")==0);CHECK(call(p,"TlsFree",{tls})==1);CHECK(call(p,"TlsAlloc")==tls);CHECK(call(p,"TlsGetValue",{tls})==0);
+#ifdef _WIN32
+    {
+        const auto path="Software\\Win2Win-Registry-Test-"+std::to_string(std::random_device{}());
+        struct CleanupKey {
+            std::string path;
+            ~CleanupKey(){::RegDeleteTreeA(HKEY_CURRENT_USER,path.c_str());}
+        } cleanup{path};
+        const auto scratch=p.allocate_bytes(4096);
+        const auto path_pointer=p.put_string(path);
+        const auto value_name=p.put_string("fixture");
+        const auto out=scratch, disposition=scratch+4, size=scratch+8, type=scratch+12, data=scratch+16;
+        constexpr wr::U32 current_user=0x80000001u;
+        CHECK(call(p,"advapi32.dll!RegCreateKeyExA",{current_user,path_pointer,0,0,0,KEY_READ|KEY_WRITE,0,out,disposition})==
+              ERROR_ACCESS_DENIED);
+        HKEY native=nullptr;
+        CHECK(::RegOpenKeyExA(HKEY_CURRENT_USER,path.c_str(),0,KEY_READ,&native)==ERROR_FILE_NOT_FOUND);
+        p.options.allow_registry_write=true;
+        CHECK(call(p,"advapi32.dll!RegCreateKeyExA",{current_user,path_pointer,0,0,REG_OPTION_VOLATILE,
+              KEY_READ|KEY_WRITE,0,out,disposition})==ERROR_SUCCESS);
+        CHECK(p.memory.load(disposition,32)==REG_CREATED_NEW_KEY);
+        const auto guest_key=p.memory.load(out,32);
+        p.memory.store(data,0x23f8516c,32);
+        CHECK(call(p,"advapi32.dll!RegSetValueExA",{guest_key,value_name,0,REG_DWORD,data,4})==ERROR_SUCCESS);
+        CHECK(call(p,"advapi32.dll!RegCloseKey",{guest_key})==ERROR_SUCCESS);
+        CHECK(call(p,"advapi32.dll!RegCloseKey",{guest_key})==ERROR_INVALID_HANDLE);
+        p.options.allow_registry_write=false;
+        CHECK(call(p,"advapi32.dll!RegOpenKeyExA",{current_user,path_pointer,0,KEY_READ,out})==ERROR_SUCCESS);
+        const auto reopened=p.memory.load(out,32);
+        CHECK(call(p,"advapi32.dll!RegDeleteValueA",{reopened,value_name})==ERROR_ACCESS_DENIED);
+        p.memory.store(data,0x402304ab,32);
+        p.memory.store(size,1,32);
+        CHECK(call(p,"advapi32.dll!RegQueryValueExA",{reopened,value_name,0,type,data,size})==ERROR_MORE_DATA);
+        CHECK(p.memory.load(size,32)==4 && p.memory.load(data,32)==0x402304ab);
+        CHECK(call(p,"advapi32.dll!RegQueryValueExA",{reopened,value_name,0,type,data,size})==ERROR_SUCCESS);
+        CHECK(p.memory.load(type,32)==REG_DWORD && p.memory.load(data,32)==0x23f8516c);
+        CHECK(call(p,"advapi32.dll!RegCloseKey",{reopened})==ERROR_SUCCESS);
+    }
+#endif
+#ifdef _WIN32
+    {
+        const auto parent_name=p.put_string("SOFTWARE\\Microsoft\\Windows");
+        const auto child_name=p.put_string("CurrentVersion");
+        const auto value=p.put_string("ProgramFilesDir");
+        const auto output=p.allocate_bytes(4096);
+        const auto size=output+4, bytes=output+8;
+        for(const auto view:{KEY_WOW64_32KEY,KEY_WOW64_64KEY}) {
+            const auto guest_view=view==KEY_WOW64_32KEY?0:view;
+            CHECK(call(p,"advapi32.dll!RegOpenKeyExA",{0x80000002u,parent_name,0,wr::U32(KEY_READ|guest_view),output})==ERROR_SUCCESS);
+            const auto parent=p.memory.load(output,32);
+            CHECK(call(p,"advapi32.dll!RegOpenKeyExA",{parent,child_name,0,KEY_READ,output})==ERROR_SUCCESS);
+            const auto child=p.memory.load(output,32);
+            HKEY native=nullptr;
+            CHECK(::RegOpenKeyExA(HKEY_LOCAL_MACHINE,"SOFTWARE\\Microsoft\\Windows\\CurrentVersion",0,
+                                  KEY_READ|view,&native)==ERROR_SUCCESS);
+            char oracle[1024]{};
+            DWORD oracle_length=sizeof oracle;
+            const auto status=::RegQueryValueExA(native,"ProgramFilesDir",nullptr,nullptr,
+                                                  reinterpret_cast<BYTE*>(oracle),&oracle_length);
+            ::RegCloseKey(native);
+            p.memory.store(size,sizeof oracle,32);
+            CHECK(call(p,"advapi32.dll!RegQueryValueExA",{child,value,0,0,bytes,size})==wr::U32(status));
+            if(status==ERROR_SUCCESS)
+                CHECK(p.memory.load(size,32)==oracle_length && p.read_string(bytes,sizeof oracle)==oracle);
+            CHECK(call(p,"advapi32.dll!RegCloseKey",{child})==ERROR_SUCCESS);
+            CHECK(call(p,"advapi32.dll!RegCloseKey",{parent})==ERROR_SUCCESS);
+        }
+    }
+#endif
+    {
+        const auto scratch=p.allocate_bytes(4096);
+        const auto handle_out=scratch, count=scratch+4, input=scratch+8, output=scratch+12;
+        const auto pid=call(p,"GetCurrentProcessId");
+        const auto current=call(p,"GetCurrentProcess");
+        CHECK(call(p,"OpenProcess",{0x1010,0,pid+1000})==0 && p.last_error==87);
+        const auto query=call(p,"OpenProcess",{0x1000,1,pid});
+        CHECK(query && call(p,"GetProcessId",{query})==pid);
+        CHECK(call(p,"GetHandleInformation",{query,output})==1 && p.memory.load(output,32)==1);
+        CHECK(call(p,"TerminateProcess",{query,27})==0 && p.last_error==5 && !p.exited());
+        CHECK(call(p,"WaitForSingleObject",{query,0})==0xffffffffu && p.last_error==5);
+        CHECK(call(p,"psapi.dll!EnumProcessModules",{query,0,0,count})==0 && p.last_error==5);
+        CHECK(call(p,"DuplicateHandle",{current,query,current,handle_out,0x10,0,0})==0 && p.last_error==5);
+        CHECK(call(p,"DuplicateHandle",{current,query,current,handle_out,0,0,2})==1);
+        const auto duplicate=p.memory.load(handle_out,32);
+        CHECK(call(p,"ReadProcessMemory",{duplicate,input,output,4,count})==0 && p.last_error==5);
+        CHECK(call(p,"CloseHandle",{duplicate})==1 && call(p,"CloseHandle",{query})==1);
+
+        CHECK(call(p,"psapi.dll!EnumProcesses",{0,0,count})==1 && p.memory.load(count,32)==0);
+        CHECK(call(p,"psapi.dll!EnumProcesses",{output,4,count})==1 &&
+              p.memory.load(count,32)==4 && p.memory.load(output,32)==pid);
+        CHECK(call(p,"K32EnumProcessModules",{current,0,0,count})==1 && p.memory.load(count,32)>=4);
+        p.memory.store(output+4,0x33aaccdd,32);
+        CHECK(call(p,"psapi.dll!EnumProcessModules",{current,output,4,count})==1);
+        CHECK(p.memory.load(output,32)==p.image_base && p.memory.load(output+4,32)==0x33aaccdd);
+        const auto reader=call(p,"OpenProcess",{0x410,0,pid});
+        p.memory.store(input,0x7aa851c2,32);
+        CHECK(reader && call(p,"ReadProcessMemory",{reader,input,output,4,count})==1);
+        CHECK(p.memory.load(output,32)==0x7aa851c2 && p.memory.load(count,32)==4);
+        CHECK(call(p,"ReadProcessMemory",{reader,1,output,4,count})==0 && p.last_error==299);
+        CHECK(p.memory.load(output,32)==0x7aa851c2 && p.memory.load(count,32)==0);
+        CHECK(call(p,"IsBadWritePtr",{p.image_base,1})==1 && call(p,"IsBadWritePtr",{0,0})==0);
+        CHECK(call(p,"CloseHandle",{reader})==1);
+#ifdef _WIN32
+        p.memory.store(output+40,0x93aaadce,32);
+        CHECK(call(p,"psapi.dll!GetProcessMemoryInfo",{current,output,39})==0 &&
+              p.last_error==ERROR_INSUFFICIENT_BUFFER);
+        CHECK(call(p,"psapi.dll!GetProcessMemoryInfo",{current,output,43})==1);
+        CHECK(p.memory.load(output,32)==40 && p.memory.load(output+12,32)>0 &&
+              p.memory.load(output+40,32)==0x93aaadce);
+        CHECK(call(p,"K32GetProcessMemoryInfo",{current,output,56})==1);
+        const auto written=p.memory.load(output,32);
+        CHECK(written==56 || written==44);
+#endif
+    }
+
+    auto mutex_name=p.put_string("Local\\Win2Win-test-"+std::to_string(std::random_device{}()));
+    auto mutex=call(p,"CreateMutexA",{0,0,mutex_name});
+    CHECK(mutex && p.recent_transfers.back().last_error==0);
+    auto same=call(p,"CreateMutexA",{0,1,mutex_name});
+    CHECK(same && same!=mutex);
+    CHECK(p.recent_transfers.back().completed && p.recent_transfers.back().last_error==183);
+    CHECK(p.recent_transfers.back().thread_id==1 && p.recent_transfers.back().callback_depth==0);
+    CHECK(call(p,"GetLastError")==183);
+    CHECK(call(p,"WaitForSingleObject",{mutex,0xffffffffu})==0);
+    CHECK(call(p,"WaitForSingleObject",{same,0xffffffffu})==0);
+    CHECK(call(p,"ReleaseMutex",{same})==1 && call(p,"ReleaseMutex",{mutex})==1);
+    CHECK(call(p,"ReleaseMutex",{mutex})==0);CHECK(call(p,"GetLastError")==288);
+    CHECK(call(p,"CloseHandle",{mutex})==1);CHECK(call(p,"CloseHandle",{same})==1);
+    {
+        const auto name="Local\\Win2Win-owned-closed-"+std::to_string(std::random_device{}());
+        const auto address=p.put_string(name);
+#ifdef _WIN32
+        struct NativeHandle {
+            HANDLE value;
+            ~NativeHandle(){if(value) ::CloseHandle(value);}
+        };
+        const auto native_wait=[](HANDLE handle) {
+            DWORD result=WAIT_FAILED;
+            std::thread waiter([&] {
+                result=::WaitForSingleObject(handle,0);
+                if(result==WAIT_OBJECT_0 || result==WAIT_ABANDONED) ::ReleaseMutex(handle);
+            });
+            waiter.join();
+            return result;
+        };
+
+        // Native Windows keeps the owning thread's lock after its handle closes.
+        const auto oracle_name=name+"-native";
+        NativeHandle native_owner{::CreateMutexA(nullptr,TRUE,oracle_name.c_str())};
+        NativeHandle native_alias{::OpenMutexA(SYNCHRONIZE,FALSE,oracle_name.c_str())};
+        CHECK(native_owner.value && native_alias.value);
+        CHECK(::CloseHandle(native_owner.value));
+        native_owner.value=nullptr;
+        CHECK(native_wait(native_alias.value)==WAIT_TIMEOUT);
+        NativeHandle native_reopened{::OpenMutexA(SYNCHRONIZE,FALSE,oracle_name.c_str())};
+        CHECK(native_reopened.value && ::ReleaseMutex(native_reopened.value));
+        CHECK(native_wait(native_alias.value)==WAIT_OBJECT_0);
+#endif
+        const auto original=call(p,"CreateMutexA",{0,1,address});
+        CHECK(original && call(p,"WaitForSingleObject",{original,0})==0);
+#ifdef _WIN32
+        NativeHandle observer{::OpenMutexA(SYNCHRONIZE,FALSE,name.c_str())};
+        CHECK(observer.value);
+        CHECK(native_wait(observer.value)==WAIT_TIMEOUT);
+#endif
+        CHECK(call(p,"CloseHandle",{original})==1);
+#ifdef _WIN32
+        CHECK(native_wait(observer.value)==WAIT_TIMEOUT);
+#endif
+        const auto reopened=call(p,"OpenMutexA",{0x100000,0,address});
+        CHECK(reopened && call(p,"ReleaseMutex",{reopened})==1);
+#ifdef _WIN32
+        CHECK(native_wait(observer.value)==WAIT_TIMEOUT);
+#endif
+        CHECK(call(p,"ReleaseMutex",{reopened})==1);
+#ifdef _WIN32
+        CHECK(native_wait(observer.value)==WAIT_OBJECT_0);
+#endif
+        CHECK(call(p,"CloseHandle",{reopened})==1);
+    }
+    {
+        const auto name=p.put_string("Local\\Win2Win-owned-unobserved-"+std::to_string(std::random_device{}()));
+        const auto mutex=call(p,"CreateMutexA",{0,1,name});
+        CHECK(mutex && p.last_error==0);
+        CHECK(call(p,"CloseHandle",{mutex})==1);
+        CHECK(call(p,"OpenMutexA",{0x100000,0,name})==0 && p.last_error==2);
+        const auto recreated=call(p,"CreateMutexA",{0,0,name});
+        CHECK(recreated && p.last_error==0);
+        CHECK(call(p,"ReleaseMutex",{recreated})==0 && p.last_error==288);
+        CHECK(call(p,"CloseHandle",{recreated})==1);
+    }
+    const auto automatic=call(p,"CreateEventA",{0,0,1,0});
+    CHECK(automatic && call(p,"WaitForSingleObject",{automatic,0xffffffffu})==0);
+    CHECK(call(p,"WaitForSingleObject",{automatic,0})==258);
+    {
+        const auto saved=p.cpu;
+        fault([&]{call(p,"WaitForSingleObject",{automatic,0xffffffffu});},wr::FaultKind::budget);
+        p.cpu=saved;
+        CHECK(call(p,"WaitForSingleObject",{automatic,0})==258);
+    }
+    CHECK(call(p,"SetEvent",{automatic})==1 && call(p,"ResetEvent",{automatic})==1);
+    CHECK(call(p,"WaitForSingleObject",{automatic,0})==258);
+    CHECK(call(p,"SetEvent",{automatic})==1 && call(p,"WaitForSingleObject",{automatic,0})==0);
+    CHECK(call(p,"CloseHandle",{automatic})==1);
+    CHECK(call(p,"SetEvent",{automatic})==0 && p.last_error==6);
+
+    const auto event_name=p.put_string("Win2Win-test-event");
+    const auto manual=call(p,"CreateEventA",{0,1,0,event_name});
+    const auto alias=call(p,"CreateEventA",{0,0,1,event_name});
+    CHECK(manual && alias && manual!=alias && p.last_error==183);
+    CHECK(call(p,"WaitForSingleObject",{alias,0})==258); // reopening ignores initial state
+    CHECK(call(p,"CreateMutexA",{0,0,event_name})==0 && p.last_error==6);
+    CHECK(call(p,"SetEvent",{manual})==1);
+    CHECK(call(p,"WaitForSingleObject",{manual,0})==0 && call(p,"WaitForSingleObject",{alias,0})==0);
+    CHECK(call(p,"CloseHandle",{manual})==1 && call(p,"ResetEvent",{alias})==1);
+    CHECK(call(p,"WaitForSingleObject",{alias,1})==258);
+    CHECK(call(p,"CloseHandle",{alias})==1);
+    const auto reused=call(p,"CreateEventA",{0,0,1,event_name});
+    CHECK(reused && p.last_error==0 && call(p,"WaitForSingleObject",{reused,0})==0);
+    CHECK(call(p,"WaitForSingleObject",{reused,0})==258 && call(p,"CloseHandle",{reused})==1);
+    {
+        const auto first=call(p,"CreateEventA",{0,0,1,0});
+        const auto second=call(p,"CreateEventA",{0,0,0,0});
+        const auto mutex=call(p,"CreateMutexA",{0,0,0});
+        const auto handles=p.allocate_bytes(4096);
+        CHECK(first && second && mutex);
+        p.memory.store(handles,first,32);
+        p.memory.store(handles+4,second,32);
+        CHECK(call(p,"WaitForMultipleObjects",{2,handles,1,0})==258);
+        CHECK(call(p,"WaitForMultipleObjects",{2,handles,0,0})==0); // timed-out wait-all leaves first signaled
+        CHECK(call(p,"WaitForMultipleObjects",{2,handles,0,0})==258);
+        CHECK(call(p,"SetEvent",{second})==1);
+        CHECK(call(p,"WaitForMultipleObjectsEx",{2,handles,0,0,0})==1);
+        CHECK(call(p,"SetEvent",{first})==1 && call(p,"SetEvent",{second})==1);
+        CHECK(call(p,"WaitForMultipleObjects",{2,handles,0,0})==0);
+        CHECK(call(p,"WaitForMultipleObjects",{2,handles,0,0})==1);
+        CHECK(call(p,"SetEvent",{first})==1 && call(p,"SetEvent",{second})==1);
+        CHECK(call(p,"WaitForMultipleObjects",{2,handles,1,0})==0);
+        CHECK(call(p,"WaitForMultipleObjects",{2,handles,0,0})==258);
+
+        p.memory.store(handles,mutex,32);
+        CHECK(call(p,"WaitForMultipleObjects",{2,handles,1,0})==258);
+        CHECK(call(p,"ReleaseMutex",{mutex})==0 && p.last_error==288);
+        CHECK(call(p,"SetEvent",{second})==1 && call(p,"WaitForMultipleObjects",{2,handles,1,0xffffffffu})==0);
+        CHECK(call(p,"ReleaseMutex",{mutex})==1);
+
+        p.memory.store(handles,first,32);
+        p.memory.store(handles+4,first,32);
+        CHECK(call(p,"WaitForMultipleObjects",{2,handles,0,0})==0xffffffffu && p.last_error==87);
+        const auto current_thread=call(p,"GetCurrentThread");
+        const auto current_process=call(p,"GetCurrentProcess");
+        CHECK(call(p,"WaitForSingleObject",{current_thread,0})==258);
+        CHECK(call(p,"WaitForSingleObjectEx",{current_process,0,1})==258);
+        p.memory.store(handles+4,current_thread,32);
+        CHECK(call(p,"WaitForMultipleObjects",{2,handles,1,0})==0xffffffffu && p.last_error==6);
+        p.memory.store(handles+4,0xffffffffu,32);
+        CHECK(call(p,"SetEvent",{first})==1);
+        CHECK(call(p,"WaitForMultipleObjects",{2,handles,0,0})==0xffffffffu && p.last_error==6);
+        CHECK(call(p,"WaitForSingleObject",{first,0})==0);
+        CHECK(call(p,"WaitForMultipleObjects",{65,handles,0,0})==0xffffffffu && p.last_error==87);
+        CHECK(call(p,"CloseHandle",{first})==1 && call(p,"CloseHandle",{second})==1 && call(p,"CloseHandle",{mutex})==1);
+    }
+    {
+        const auto name=p.put_string("Win2Win-guest-semaphore");
+        const auto own=call(p,"CreateSemaphoreA",{0,1,2,name});
+        const auto wait_only=call(p,"OpenSemaphoreA",{0x100000,0,name});
+        const auto release_only=call(p,"OpenSemaphoreA",{2,0,name});
+        CHECK(own && wait_only && release_only);
+        const auto alias=call(p,"CreateSemaphoreA",{0,2,2,name});
+        CHECK(alias && p.last_error==183);
+        CHECK(call(p,"CreateEventA",{0,0,0,name})==0 && p.last_error==6);
+        CHECK(call(p,"ReleaseSemaphore",{wait_only,1,0})==0 && p.last_error==5);
+        CHECK(call(p,"WaitForSingleObject",{release_only,0})==0xffffffffu && p.last_error==5);
+        CHECK(call(p,"WaitForSingleObject",{wait_only,0})==0);
+        CHECK(call(p,"WaitForSingleObject",{own,0})==258);
+        const auto previous=p.allocate_bytes(4);
+        CHECK(call(p,"ReleaseSemaphore",{release_only,2,previous})==1 && p.memory.load(previous,32)==0);
+        p.memory.store(previous,0xdeadbeef,32);
+        CHECK(call(p,"ReleaseSemaphore",{own,1,previous})==0 && p.last_error==298);
+        CHECK(p.memory.load(previous,32)==0xdeadbeef);
+
+        const auto gate=call(p,"CreateEventA",{0,0,0,0});
+        const auto handles=p.allocate_bytes(8);
+        p.memory.store(handles,wait_only,32);
+        p.memory.store(handles+4,gate,32);
+        CHECK(call(p,"WaitForMultipleObjects",{2,handles,1,0})==258);
+        CHECK(call(p,"SetEvent",{gate})==1 && call(p,"WaitForMultipleObjects",{2,handles,1,0})==0);
+        CHECK(call(p,"WaitForSingleObject",{alias,0})==0);
+        CHECK(call(p,"WaitForSingleObject",{own,0})==258);
+
+        CHECK(call(p,"CloseHandle",{own})==1 && call(p,"CloseHandle",{alias})==1);
+        CHECK(call(p,"ReleaseSemaphore",{release_only,1,0})==1);
+        CHECK(call(p,"WaitForSingleObject",{wait_only,0})==0);
+        CHECK(call(p,"CloseHandle",{wait_only})==1 && call(p,"CloseHandle",{release_only})==1);
+        CHECK(call(p,"CloseHandle",{gate})==1);
+        CHECK(call(p,"OpenSemaphoreA",{0x100000,0,name})==0 && p.last_error==2);
+    }
+    auto cs=p.allocate_bytes(24);call(p,"InitializeCriticalSection",{cs});call(p,"EnterCriticalSection",{cs});call(p,"EnterCriticalSection",{cs});CHECK(p.memory.load(cs+8,32)==2);call(p,"LeaveCriticalSection",{cs});call(p,"LeaveCriticalSection",{cs});CHECK(p.memory.load(cs+4,32)==0xffffffffu);call(p,"DeleteCriticalSection",{cs});
+    {
+        wr::Process locks(step);
+        locks.load(image());
+        const auto page=locks.allocate_bytes(8192);
+        const auto address=page+4096;
+        CHECK(call(locks,"InitializeCriticalSectionAndSpinCount",{address,4000})==1);
+        CHECK(locks.memory.load(address+20,32)==0);
+        CHECK(call(locks,"SetCriticalSectionSpinCount",{address,1234})==0);
+        CHECK(call(locks,"TryEnterCriticalSection",{address})==1);
+        CHECK(call(locks,"TryEnterCriticalSection",{address})==1);
+        CHECK(locks.memory.load(address+8,32)==2 && locks.memory.load(address+12,32)==1);
+        const auto saved_cpu=locks.cpu;
+        locks.memory.protect(address,4096,wr::Memory::Read);
+        fault([&]{call(locks,"TryEnterCriticalSection",{address});},wr::FaultKind::memory);
+        locks.cpu=saved_cpu;
+        CHECK(locks.memory.load(address+8,32)==2);
+        locks.memory.protect(address,4096,wr::Memory::Read|wr::Memory::Write);
+        call(locks,"LeaveCriticalSection",{address});
+        call(locks,"LeaveCriticalSection",{address});
+        CHECK(locks.memory.load(address+4,32)==0xffffffffu && locks.memory.load(address+12,32)==0);
+        call(locks,"DeleteCriticalSection",{address});
+        fault([&]{call(locks,"TryEnterCriticalSection",{address});},wr::FaultKind::unsupported);
+    }
+    auto env=call(p,"GetEnvironmentStringsW");CHECK(p.memory.load(env,32)==0);CHECK(call(p,"FreeEnvironmentStringsA",{env})==0);CHECK(call(p,"FreeEnvironmentStringsW",{env})==1);
+    auto name=p.put_string("ALPHA"),value=p.put_string("beta");CHECK(call(p,"SetEnvironmentVariableA",{name,value})==1);env=call(p,"GetEnvironmentStringsA");CHECK(p.read_string(env)=="ALPHA=beta");CHECK(call(p,"FreeEnvironmentStringsA",{env})==1);
+    {
+        wr::Process variables(step);
+        variables.load(image());
+        const auto buffer=variables.allocate_bytes(4096);
+        const auto ansi_name=variables.put_string("N\xc9");
+        const auto wide_name=variables.put_wstring(u"n\u00e9");
+        const auto ansi_value=variables.put_string("caf\xe9");
+        CHECK(call(variables,"SetEnvironmentVariableA",{ansi_name,ansi_value})==1);
+        variables.set_error(123);
+        CHECK(call(variables,"GetEnvironmentVariableA",{ansi_name,0,0})==5);
+        CHECK(call(variables,"GetEnvironmentVariableW",{wide_name,0,0})==5);
+        variables.memory.store(buffer,0x12345678,32);
+        CHECK(call(variables,"GetEnvironmentVariableA",{ansi_name,buffer,4})==5);
+        CHECK(variables.memory.load(buffer,32)==0x12345678);
+        CHECK(call(variables,"GetEnvironmentVariableW",{wide_name,buffer,5})==4);
+        CHECK(variables.read_wstring(buffer)==u"caf\u00e9" && variables.last_error==123);
+
+        const auto oem=call(variables,"GetEnvironmentStringsA");
+        CHECK(variables.read_string(oem)=="N\x90=caf\x82" && variables.memory.load(oem+8,8)==0);
+        CHECK(call(variables,"FreeEnvironmentStringsA",{oem})==1);
+        CHECK(call(variables,"SetEnvironmentVariableW",{wide_name,variables.put_wstring(u"\u20ac")})==1);
+        CHECK(variables.state().environment.size()==1);
+        CHECK(call(variables,"GetEnvironmentVariableA",{ansi_name,buffer,2})==1);
+        CHECK(variables.memory.load(buffer,16)==0x80);
+
+        CHECK(call(variables,"SetEnvironmentVariableW",{wide_name,variables.put_wstring(u"")})==1);
+        variables.set_error(99);
+        CHECK(call(variables,"GetEnvironmentVariableW",{wide_name,0,0})==1);
+        CHECK(call(variables,"GetEnvironmentVariableW",{wide_name,buffer,1})==0);
+        CHECK(variables.memory.load(buffer,16)==0 && variables.last_error==99);
+        CHECK(call(variables,"SetEnvironmentVariableA",{ansi_name,0})==1);
+        variables.memory.store(buffer,0xabcdef01,32);
+        CHECK(call(variables,"GetEnvironmentVariableW",{wide_name,buffer,10})==0);
+        CHECK(variables.last_error==203 && variables.memory.load(buffer,32)==0xabcdef01);
+        CHECK(call(variables,"SetEnvironmentVariableW",{wide_name,0})==1);
+        CHECK(call(variables,"GetEnvironmentVariableA",{0,buffer,10})==0 && variables.last_error==203);
+    }
+    auto source=p.put_string("Hello"),destination=p.allocate_bytes(64);CHECK(call(p,"MultiByteToWideChar",{1252,0,source,0xffffffffu,0,0})==6);
+    CHECK(call(p,"MultiByteToWideChar",{1252,0,source,0xffffffffu,destination,5})==0);CHECK(call(p,"GetLastError")==122);
+    CHECK(call(p,"MultiByteToWideChar",{1252,0,source,0xffffffffu,destination,6})==6);CHECK(p.read_wstring(destination)==u"Hello");
+    CHECK(call(p,"WideCharToMultiByte",{1252,0,destination,0xffffffffu,output,64,0,0})==6);CHECK(p.read_string(output)=="Hello");
+
+    auto drive=p.put_string("C:\\"),volume=p.allocate_bytes(1024);
+    CHECK(call(p,"GetLogicalDrives")==4);CHECK(call(p,"GetDriveTypeA",{drive})>=2);
+    CHECK(call(p,"GetVolumeInformationA",{drive,volume,256,volume+512,volume+516,volume+520,volume+256,256})==1);CHECK(p.memory.load(volume+516,32)>0);CHECK(!p.read_string(volume+256).empty());
+#ifdef _WIN32
+    // Compare the marshalled virtual C: information against its actual host root.
+    // The native API documents MAX_PATH+1 as its maximum output buffer size.
+    char native_label[MAX_PATH+1]{},native_fs[MAX_PATH+1]{};DWORD serial{},max_component{},volume_flags{};
+    auto host_root=p.options.data_root.root_path().string();
+    CHECK(::GetVolumeInformationA(host_root.c_str(),native_label,sizeof(native_label),&serial,&max_component,&volume_flags,native_fs,sizeof(native_fs)));
+    CHECK(p.read_string(volume)==native_label && p.read_string(volume+256)==native_fs);
+    CHECK(p.memory.load(volume+512,32)==serial && p.memory.load(volume+516,32)==max_component && p.memory.load(volume+520,32)==volume_flags);
+#endif
+    // Optional buffers stay optional; a size error cannot corrupt guest outputs.
+    CHECK(call(p,"GetVolumeInformationA",{drive,0,0,0,0,0,0,0})==1);
+    p.memory.store(volume,0x12345678,32);
+    CHECK(call(p,"GetVolumeInformationA",{drive,volume,0,0,0,0,0,0})==0);
+    CHECK(call(p,"GetLastError")==122 && p.memory.load(volume,32)==0x12345678);
+    auto message=p.put_string("Win2Win plain message");CHECK(call(p,"FormatMessageA",{0x600,message,0,0,volume,256,0})==23);CHECK(p.read_string(volume)=="Win2Win plain message");
+    CHECK(call(p,"FormatMessageA",{0x600,message,0,0,volume,1,0})==0);CHECK(call(p,"GetLastError")==122);
+    CHECK(call(p,"FormatMessageA",{0x700,message,0,0,volume,256,0})==23);auto allocated_message=p.memory.load(volume,32);CHECK(p.read_string(allocated_message)=="Win2Win plain message");CHECK(call(p,"LocalFree",{allocated_message})==0);
+    {auto saved=p.cpu;auto name_buf=p.allocate_bytes(512);p.memory.store(name_buf,1,32);const auto user=p.resolve("advapi32.dll","GetUserNameA");
+     for(auto capacity:{1u,256u}){p.memory.store(name_buf,capacity,32);wr::push(p.cpu,p.memory,name_buf);wr::push(p.cpu,p.memory,name_buf+8);wr::push(p.cpu,p.memory,saved.eip);p.cpu.eip=user;CHECK(p.dispatch_api());CHECK(p.memory.load(name_buf,32)==p.options.user_name.size()+1);CHECK(p.cpu.r[wr::EAX]==(capacity>1?1u:0u));CHECK(p.cpu.r[wr::ESP]==saved.r[wr::ESP]);}
+     CHECK(p.read_string(name_buf+8)==p.options.user_name);}
+#ifdef _WIN32
+    auto a=p.put_string("alpha"),b=p.put_string("ALPHA");auto aw=p.put_wstring(u"alpha"),bw=p.put_wstring(u"ALPHA");
+    for(auto flags:{0u,1u}){CHECK(call(p,"CompareStringA",{0x409,flags,a,0xffffffffu,b,0xffffffffu})==unsigned(::CompareStringA(0x409,flags,"alpha",-1,"ALPHA",-1)));CHECK(call(p,"CompareStringW",{0x409,flags,aw,5,bw,5})==unsigned(::CompareStringW(0x409,flags,L"alpha",5,L"ALPHA",5)));}
+    char native_message[512]{};auto native_size=::FormatMessageA(0x1200,nullptr,2,0x409,native_message,512,nullptr);CHECK(native_size);
+    CHECK(call(p,"FormatMessageA",{0x1200,0,2,0x409,volume,512,0})==native_size);CHECK(p.read_string(volume)==native_message);
+#endif
+    auto time_buffer=p.allocate_bytes(256);const std::uint64_t epoch=116444736000000000ull;
+    p.state().clock_start-=std::chrono::milliseconds(1234);
+    const auto before_milliseconds=call(p,"GetTickCount"),multimedia_milliseconds=call(p,"winmm.dll!timeGetTime"),after_milliseconds=call(p,"GetTickCount");
+    CHECK(multimedia_milliseconds-before_milliseconds<=after_milliseconds-before_milliseconds);
+    p.memory.store(time_buffer,0xa5a5a5a5u,32);p.memory.store(time_buffer+4,0x5a5a5a5au,32);p.memory.store(time_buffer+8,0x12345678u,32);
+    CHECK(call(p,"winmm.dll!timeGetDevCaps",{time_buffer,8})==0);
+    const auto minimum_period=p.memory.load(time_buffer,32),maximum_period=p.memory.load(time_buffer+4,32);
+    CHECK(minimum_period && minimum_period<=maximum_period && p.memory.load(time_buffer+8,32)==0x12345678u);
+    p.memory.store(time_buffer,0xa5a5a5a5u,32);p.memory.store(time_buffer+4,0x5a5a5a5au,32);
+    CHECK(call(p,"winmm.dll!timeGetDevCaps",{time_buffer,7})==97);
+    CHECK(p.memory.load(time_buffer,32)==0xa5a5a5a5u && p.memory.load(time_buffer+4,32)==0x5a5a5a5au);
+    CHECK(call(p,"winmm.dll!timeGetDevCaps",{0,8})==97);
+    {const auto saved=p.cpu;fault([&]{call(p,"winmm.dll!timeGetDevCaps",{0xfffffffcu,8});},wr::FaultKind::memory);p.cpu=saved;}
+    CHECK(call(p,"winmm.dll!timeEndPeriod",{minimum_period})==97);
+    CHECK(call(p,"winmm.dll!timeBeginPeriod",{minimum_period})==0);CHECK(call(p,"winmm.dll!timeBeginPeriod",{minimum_period})==0);
+    CHECK(p.state().timer_periods.at(minimum_period)==2);
+    CHECK(call(p,"winmm.dll!timeEndPeriod",{minimum_period})==0);CHECK(call(p,"winmm.dll!timeEndPeriod",{minimum_period})==0);
+    CHECK(p.state().timer_periods.empty());CHECK(call(p,"winmm.dll!timeEndPeriod",{minimum_period})==97);
+    if(minimum_period)CHECK(call(p,"winmm.dll!timeBeginPeriod",{minimum_period-1})==97);
+    if(maximum_period!=0xffffffffu)CHECK(call(p,"winmm.dll!timeBeginPeriod",{maximum_period+1})==97);
+    CHECK(call(p,"QueryPerformanceFrequency",{time_buffer})==1);const auto frequency=std::uint64_t(p.memory.load(time_buffer,32))|(std::uint64_t(p.memory.load(time_buffer+4,32))<<32);CHECK(frequency>0);
+    CHECK(call(p,"QueryPerformanceCounter",{time_buffer})==1);const auto counter=std::uint64_t(p.memory.load(time_buffer,32))|(std::uint64_t(p.memory.load(time_buffer+4,32))<<32);CHECK(counter>0);
+    call(p,"GetSystemTimeAsFileTime",{time_buffer});const auto now_ticks=std::uint64_t(p.memory.load(time_buffer,32))|(std::uint64_t(p.memory.load(time_buffer+4,32))<<32);CHECK(now_ticks>epoch);
+    p.memory.store(time_buffer,wr::U32(epoch),32);p.memory.store(time_buffer+4,wr::U32(epoch>>32),32);
+    CHECK(call(p,"FileTimeToSystemTime",{time_buffer,time_buffer+32})==1);CHECK(p.memory.load(time_buffer+32,16)==1970);CHECK(p.memory.load(time_buffer+34,16)==1);CHECK(p.memory.load(time_buffer+36,16)==4);CHECK(p.memory.load(time_buffer+38,16)==1);
+    {
+        const auto system=p.allocate_bytes(32), filetime=system+16, dos=system+24;
+        const std::array<wr::U32,8> leap{2000,2,99,29,12,34,3,999};
+        for(unsigned i=0;i<leap.size();++i)p.memory.store(system+i*2,leap[i],16);
+        CHECK(call(p,"SystemTimeToFileTime",{system,filetime})==1);
+        CHECK(call(p,"FileTimeToDosDateTime",{filetime,dos,dos+2})==1);
+        CHECK(p.memory.load(dos,16)==0x285d && p.memory.load(dos+2,16)==0x6442);
+        CHECK(call(p,"DosDateTimeToFileTime",{0x285d,0x6442,filetime})==1);
+        CHECK(p.memory.load(filetime,32)==0x43530600u && p.memory.load(filetime+4,32)==0x01bf82b1u);
+        CHECK(call(p,"DosDateTimeToFileTime",{0x285e,0x6442,filetime})==0 && p.last_error==87);
+        p.memory.store(system,1900,16);
+        CHECK(call(p,"SystemTimeToFileTime",{system,filetime})==0 && p.last_error==87);
+        CHECK(p.memory.load(filetime,32)==0x43530600u && p.memory.load(filetime+4,32)==0x01bf82b1u);
+    }
+    CHECK(call(p,"GetTimeZoneInformation",{time_buffer+64})!=0xffffffffu);
+    {
+        wr::ProcessOptions options;
+        options.run_hot_blocks=true;
+        constexpr wr::U32 watched[]{0x401000};
+        wr::Process process(hot_worker_order_step,options,unexpected_hot_block,watched);
+        process.load(image());
+        CHECK(process.create_guest_thread(0x401010,0,0,false,0));
+        CHECK(process.run()==19);
+        CHECK(process.executed_instructions==3);
+    }
+    auto path=std::filesystem::temp_directory_path()/("win2win-process-"+std::to_string(std::random_device{}())+"-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(path);{std::ofstream out(path/"sample.bin",std::ios::binary);out<<"ABCDEFGHIJ";}
+    wr::ProcessOptions file_options;file_options.data_root=path;wr::Process files(step,file_options);files.load(image());
+    const auto filename=files.put_string("sample.bin"),file_buffer=files.allocate_bytes(128),count=files.allocate_bytes(4);
+    auto handle=call(files,"CreateFileA",{filename,0x80000000u,1,0,3,0x08000080u,0});CHECK(handle!=0xffffffffu);
+    CHECK(call(files,"GetFileSize",{handle,0})==10);CHECK(call(files,"SetFilePointer",{handle,3,0,0})==3);
+    CHECK(call(files,"ReadFile",{handle,file_buffer,4,count,0})==1);CHECK(files.memory.load(count,32)==4);CHECK(files.memory.load(file_buffer,32)==0x47464544u);
+    CHECK(call(files,"SetFilePointer",{handle,0xfffffffeu,0,2})==8);CHECK(call(files,"ReadFile",{handle,file_buffer,16,count,0})==1);CHECK(files.memory.load(count,32)==2);
+    CHECK(call(files,"SetFilePointerEx",{handle,3,1,file_buffer,0})==1);
+    CHECK(files.memory.load(file_buffer,32)==3 && files.memory.load(file_buffer+4,32)==1);
+    CHECK(call(files,"GetFileSize",{handle,0})==10);
+    CHECK(call(files,"SetFilePointerEx",{handle,0xfffffffeu,0xffffffffu,file_buffer,1})==1);
+    CHECK(files.memory.load(file_buffer,32)==1 && files.memory.load(file_buffer+4,32)==1);
+    CHECK(call(files,"SetFilePointerEx",{handle,0xfffffff4u,0xffffffffu,0,2})==0 && files.last_error==131);
+    CHECK(call(files,"SetFilePointerEx",{handle,0,0,file_buffer,1})==1 && files.memory.load(file_buffer,32)==1);
+    CHECK(call(files,"SetFileTime",{handle,0,0,file_buffer})==0 && files.last_error==5);
+    auto info=files.allocate_bytes(512);CHECK(call(files,"GetFileInformationByHandle",{handle,info})==1);CHECK(files.memory.load(info+36,32)==10);
+    const auto pattern=files.put_string("*.bin");auto found=call(files,"FindFirstFileA",{pattern,info});CHECK(found!=0xffffffffu);CHECK(files.read_string(info+44)=="sample.bin");CHECK(files.memory.load(info+32,32)==10);CHECK(call(files,"FindNextFileA",{found,info})==0);CHECK(call(files,"GetLastError")==18);CHECK(call(files,"FindClose",{found})==1);CHECK(call(files,"FindClose",{found})==0);
+    CHECK(call(files,"WriteFile",{handle,file_buffer,2,count,0})==0);CHECK(call(files,"GetLastError")==5);CHECK(call(files,"CloseHandle",{handle})==1);
+    CHECK(call(files,"CreateFileA",{filename,0x40000000u,3,0,2,0x80,0})==0xffffffffu);CHECK(std::filesystem::file_size(path/"sample.bin")==10);
+    file_options.allow_file_write=true;wr::Process writer(step,file_options);writer.load(image());const auto wn=writer.put_string("sample.bin"),wd=writer.put_string("xyz"),wc=writer.allocate_bytes(4);
+    handle=call(writer,"CreateFileA",{wn,0xc0000000u,3,0,3,0x80,0});CHECK(handle!=0xffffffffu);CHECK(call(writer,"WriteFile",{handle,wd,3,wc,0})==1);
+    CHECK(call(writer,"FlushFileBuffers",{handle})==1);CHECK(call(writer,"SetEndOfFile",{handle})==1);CHECK(call(writer,"GetFileSize",{handle,0})==3);CHECK(call(writer,"CloseHandle",{handle})==1);
+    {
+        const auto stamp=writer.allocate_bytes(128);
+        CHECK(call(writer,"DosDateTimeToFileTime",{0x285d,0x6442,stamp})==1);
+        const auto file=call(writer,"CreateFileA",{wn,0x40000000u,3,0,3,0x80,0});
+        CHECK(file!=0xffffffffu && call(writer,"SetFileTime",{file,0,0,stamp})==1);
+        CHECK(call(writer,"CloseHandle",{file})==1);
+        const auto reader=call(writer,"CreateFileA",{wn,0x80000000u,3,0,3,0x80,0});
+        CHECK(reader!=0xffffffffu && call(writer,"GetFileInformationByHandle",{reader,stamp+16})==1);
+        CHECK(writer.memory.load(stamp+36,32)==writer.memory.load(stamp,32));
+        CHECK(writer.memory.load(stamp+40,32)==writer.memory.load(stamp+4,32));
+        CHECK(call(writer,"CloseHandle",{reader})==1);
+    }
+    std::ifstream file_read(path/"sample.bin",std::ios::binary);std::string file_text((std::istreambuf_iterator<char>(file_read)),{});CHECK(file_text=="xyz");file_read.close();
+    {
+        auto tracing_options=file_options;
+        tracing_options.trace_apis={"CreateFileW"};
+        wr::Process tracing(step,tracing_options);tracing.load(image());
+        const auto missing=tracing.put_wstring(u"\\absent-\u96ea.bin");
+        CHECK(call(tracing,"CreateFileW",{missing,0x80000000u,3,0,3,0x80,0})==0xffffffffu);
+        for(unsigned n=0;n<40;++n)CHECK(call(tracing,"GetLastError")==2);
+        const auto report=tracing.report();
+        CHECK(report.find("\"api\":\"kernel32.dll!CreateFileW\"")>report.find("\"traced_transfers\":["));
+        CHECK(report.find("\"detail\":\"\\\\absent-\\u96ea.bin\",\"completed\":true,\"result\":4294967295,\"last_error\":2")!=std::string::npos);
+        CHECK(report.find("\"omitted_traced_transfers\":0")!=std::string::npos);
+    }
+    const auto readonly_copy=files.put_string("readonly-copy.bin");
+    CHECK(call(files,"CopyFileA",{filename,readonly_copy,0})==0 && files.last_error==5);
+    CHECK(!std::filesystem::exists(path/"readonly-copy.bin"));
+    const auto copied=writer.put_string("copied.bin"),blocked=writer.put_string("blocked-copy.bin");
+    const auto guest_root=writer.put_string("C:\\Win2Win");
+    CHECK(call(writer,"CopyFileA",{wn,guest_root,0})==0 && writer.last_error==5);
+    CHECK(call(writer,"CopyFileA",{guest_root,blocked,0})==0 && writer.last_error==5);
+    auto copy_source=call(writer,"CreateFileA",{wn,0x80000000u,0,0,3,0x80,0});CHECK(copy_source!=0xffffffffu);
+    CHECK(call(writer,"CopyFileA",{wn,blocked,0})==0 && writer.last_error==32);
+    CHECK(!std::filesystem::exists(path/"blocked-copy.bin"));CHECK(call(writer,"CloseHandle",{copy_source})==1);
+    {std::ofstream collision(path/"copied.bin",std::ios::binary);collision<<"preserve";}
+    CHECK(call(writer,"CopyFileA",{wn,copied,1})==0 && writer.last_error==80);
+    {std::ifstream preserved(path/"copied.bin",std::ios::binary);std::string text((std::istreambuf_iterator<char>(preserved)),{});CHECK(text=="preserve");}
+    CHECK(call(writer,"CopyFileA",{wn,copied,0})==1);
+    {std::ifstream copy_read(path/"copied.bin",std::ios::binary);std::string text((std::istreambuf_iterator<char>(copy_read)),{});CHECK(text=="xyz");}
+    auto copy_destination=call(writer,"CreateFileA",{copied,0x80000000u,1,0,3,0x80,0});CHECK(copy_destination!=0xffffffffu);
+    CHECK(call(writer,"CopyFileA",{wn,copied,0})==0 && writer.last_error==32);
+    CHECK(call(writer,"CloseHandle",{copy_destination})==1);
+    CHECK(call(writer,"DeleteFileA",{copied})==1);
+    auto renamed=writer.put_string("renamed.bin");CHECK(call(writer,"MoveFileA",{wn,renamed})==1);CHECK(!std::filesystem::exists(path/"sample.bin"));
+    {std::ofstream collision(path/"sample.bin");collision<<"preserve";}CHECK(call(writer,"MoveFileA",{renamed,wn})==0);CHECK(std::filesystem::file_size(path/"sample.bin")==8);CHECK(call(writer,"DeleteFileA",{wn})==1);CHECK(call(writer,"MoveFileA",{renamed,wn})==1);
+    CHECK(call(writer,"SetFileAttributesA",{wn,1})==1);CHECK(call(writer,"GetFileAttributesA",{wn})&1u);CHECK(call(writer,"SetFileAttributesA",{wn,0x80})==1);CHECK(!(call(writer,"GetFileAttributesA",{wn})&1u));
+    auto folder=writer.put_string("directory");CHECK(call(writer,"CreateDirectoryA",{folder,0})==1);CHECK(call(writer,"CreateDirectoryA",{folder,0})==0);CHECK(call(writer,"GetLastError")==183);CHECK(call(writer,"RemoveDirectoryA",{folder})==1);
+    {
+        const auto relative=writer.put_string("rooted");
+        const auto rooted=writer.put_wstring(u"\\rooted\\");
+        CHECK(call(files,"CreateDirectoryA",{files.put_string("\\rooted\\"),0})==0 && files.last_error==5);
+        CHECK(!std::filesystem::exists(path/"rooted"));
+        CHECK(call(writer,"CreateDirectoryW",{rooted,0})==1);
+        CHECK(std::filesystem::is_directory(path/"rooted"));
+        CHECK(call(writer,"GetFileAttributesA",{relative})&16u);
+        CHECK(call(writer,"RemoveDirectoryA",{relative})==1);
+        CHECK(call(writer,"RemoveDirectoryA",{writer.put_string("\\")})==0 && writer.last_error==5);
+        for(const auto invalid:{"\\\\server\\share","\\\\.\\device","\\..\\outside"}) {
+            const auto name=writer.put_string(invalid);
+            const auto saved_cpu=writer.cpu;
+            fault([&]{call(writer,"CreateDirectoryA",{name,0});},wr::FaultKind::unsupported);
+            writer.cpu=saved_cpu;
+        }
+    }
+    auto exclusive=call(writer,"CreateFileA",{wn,0x80000000u,0,0,3,0x80,0});CHECK(exclusive!=0xffffffffu);CHECK(call(writer,"CreateFileA",{wn,0x80000000u,3,0,3,0x80,0})==0xffffffffu);CHECK(call(writer,"GetLastError")==32);CHECK(call(writer,"DeleteFileA",{wn})==0);CHECK(call(writer,"GetLastError")==32);CHECK(call(writer,"CloseHandle",{exclusive})==1);CHECK(call(writer,"DeleteFileA",{wn})==1);
+    {
+        const auto directory=writer.put_wstring(u"unicod\u00e9");
+        CHECK(call(files,"CreateDirectoryW",{files.put_wstring(u"unicod\u00e9"),0})==0 && files.last_error==5);
+        CHECK(call(writer,"CreateDirectoryW",{directory,0})==1);
+        const auto cafe=writer.put_wstring(u"C:\\Win2Win\\unicod\u00e9\\caf\u00e9.bin");
+        const auto cafe_ansi=writer.put_string("unicod\xe9\\caf\xe9.bin");
+        const auto snow=writer.put_wstring(u"unicod\u00e9\\\u96ea.bin");
+        auto wide=call(writer,"CreateFileW",{cafe,0xc0000000u,0,0,1,0x80,0});
+        CHECK(wide!=0xffffffffu);
+        CHECK(call(writer,"WriteFile",{wide,wd,3,wc,0})==1);
+        const auto wide_info=writer.allocate_bytes(4096);
+        writer.memory.store(wide_info+4,0x12345678,32);
+        CHECK(call(writer,"GetFileSizeEx",{wide,wide_info})==1);
+        CHECK(writer.memory.load(wide_info,32)==3 && writer.memory.load(wide_info+4,32)==0);
+        CHECK(call(writer,"CreateFileA",{cafe_ansi,0x80000000u,3,0,3,0x80,0})==0xffffffffu && writer.last_error==32);
+        CHECK(call(writer,"DeleteFileW",{cafe})==0 && writer.last_error==32);
+        CHECK(call(writer,"CloseHandle",{wide})==1);
+        CHECK(call(writer,"GetFileSizeEx",{wide,wide_info})==0 && writer.last_error==6);
+        wide=call(writer,"CreateFileW",{snow,0x40000000u,3,0,1,0x80,0});
+        CHECK(wide!=0xffffffffu && call(writer,"CloseHandle",{wide})==1);
+
+        const auto mask=writer.put_wstring(u"unicod\u00e9\\*.bin");
+        writer.memory.store(wide_info+592,0xabcdef12,32);
+        const auto wide_search=call(writer,"FindFirstFileW",{mask,wide_info});
+        CHECK(wide_search!=0xffffffffu);
+        std::set<std::u16string> filenames{writer.read_wstring(wide_info+44)};
+        const auto saved_cpu=writer.cpu;
+        fault([&]{call(writer,"FindNextFileW",{wide_search,wide_info+4000});},wr::FaultKind::memory);
+        writer.cpu=saved_cpu;
+        CHECK(call(writer,"FindNextFileW",{wide_search,wide_info})==1);
+        filenames.insert(writer.read_wstring(wide_info+44));
+        const std::set<std::u16string> expected{u"caf\u00e9.bin",u"\u96ea.bin"};
+        CHECK(filenames==expected && writer.memory.load(wide_info+592,32)==0xabcdef12);
+        CHECK(call(writer,"FindNextFileW",{wide_search,wide_info})==0 && writer.last_error==18);
+        CHECK(call(writer,"FindClose",{wide_search})==1);
+
+        const auto wide_copy=writer.put_wstring(u"unicod\u00e9\\copi\u00e9-\u96ea.bin");
+        CHECK(call(writer,"CopyFileW",{cafe,wide_copy,1})==1);
+        {std::ifstream copy_read(path/u8"unicod\u00e9/copi\u00e9-\u96ea.bin",std::ios::binary);std::string text((std::istreambuf_iterator<char>(copy_read)),{});CHECK(text=="xyz");}
+        CHECK(call(writer,"DeleteFileW",{wide_copy})==1);
+        const auto moved=writer.put_wstring(u"unicod\u00e9\\moved-\u96ea.bin");
+        CHECK(call(writer,"MoveFileW",{snow,cafe})==0);
+        CHECK(call(writer,"MoveFileW",{snow,moved})==1);
+        CHECK(call(writer,"DeleteFileW",{moved})==1 && call(writer,"DeleteFileW",{cafe})==1);
+        CHECK(call(writer,"RemoveDirectoryW",{directory})==1);
+        const auto escape=writer.put_wstring(u"..\\outside-\u96ea.bin");
+        fault([&]{call(writer,"CreateFileW",{escape,0x40000000u,3,0,1,0x80,0});},wr::FaultKind::unsupported);
+        writer.cpu=saved_cpu;
+    }
+#ifdef _WIN32
+    {
+        const auto fixture=path/"Windows"/"win2win-profile-fixture.ini";
+        std::filesystem::create_directory(fixture.parent_path());
+        {std::ofstream ini(fixture,std::ios::binary);ini<<"[General]\r\nCount=0x18\r\n[Video]\r\nMode=1\r\n";}
+
+        const auto profile=files.put_string("win2win-profile-fixture.ini");
+        const auto section=files.put_string("general"),entry=files.put_string("count");
+        CHECK(call(files,"GetPrivateProfileIntA",{section,entry,42,profile})==24);
+        CHECK(call(files,"GetPrivateProfileSectionNamesA",{file_buffer,32,profile})==14);
+        CHECK(files.read_string(file_buffer)=="General" && files.read_string(file_buffer+8)=="Video");
+        const auto profile_w=files.put_wstring(u"win2win-profile-fixture.ini");
+        const auto section_w=files.put_wstring(u"General");
+        CHECK(call(files,"GetPrivateProfileSectionW",{section_w,file_buffer,32,profile_w})==11);
+        CHECK(files.read_wstring(file_buffer)==u"Count=0x18" && files.memory.load(file_buffer+22,16)==0);
+        files.memory.store(file_buffer,0x76767676,32);
+        CHECK(call(files,"GetPrivateProfileStringA",{0,0,0,file_buffer,3,profile})==1);
+        CHECK(files.memory.load(file_buffer,32)==0x76000047u && files.last_error==ERROR_MORE_DATA);
+        CHECK(call(files,"WritePrivateProfileStringA",{section,entry,files.put_string("7"),profile})==0 &&
+              files.last_error==ERROR_ACCESS_DENIED);
+        CHECK(call(files,"GetPrivateProfileIntA",{section,entry,42,profile})==24);
+
+        const auto relative=writer.put_wstring(u"win2win-profile-fixture.ini");
+        const auto full=writer.put_wstring(u"C:\\Win2Win\\Windows\\win2win-profile-fixture.ini");
+        const auto wsection=writer.put_wstring(u"General"),wentry=writer.put_wstring(u"Count");
+        const auto new_value=writer.put_wstring(u"7");
+        const auto reader=call(writer,"CreateFileW",{full,GENERIC_READ,FILE_SHARE_READ,0,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,0});
+        CHECK(reader!=0xffffffffu);
+        CHECK(call(writer,"WritePrivateProfileStringW",{wsection,wentry,new_value,relative})==0 &&
+              writer.last_error==ERROR_SHARING_VIOLATION);
+        CHECK(call(writer,"CloseHandle",{reader})==1);
+        CHECK(call(writer,"WritePrivateProfileStringW",{wsection,wentry,new_value,relative})==1);
+        CHECK(call(writer,"GetPrivateProfileIntW",{wsection,wentry,42,relative})==7);
+        CHECK(call(writer,"WritePrivateProfileStringW",{wsection,wentry,0,relative})==1);
+        CHECK(call(writer,"GetPrivateProfileIntW",{wsection,wentry,42,relative})==42);
+    }
+#endif
+    std::filesystem::remove_all(path);
+    // Existing code can execute; modified code and unregistered targets cannot.
+    auto saved=p.cpu;p.cpu.r[wr::EAX]=7;CHECK(p.run()==7);
+    wr::Process q(step);q.load(image());q.memory.protect(0x401000,4096,7);q.memory.store(0x401000,0x90,8);fault([&]{q.run();},wr::FaultKind::unsupported);
+    wr::Process u(step);u.load(image());u.cpu.eip=u.resolve("unknown.dll","Missing",true);fault([&]{u.run();},wr::FaultKind::unsupported);
+    auto with_tls=image();with_tls.directories[9]={0x2000,24};with_tls.tls=wr::TlsDirectory{0x402000,0x402004,0x402100,0,4,0};
+    with_tls.bytes[1024]=0x11;with_tls.bytes[1025]=0x22;with_tls.bytes[1026]=0x33;with_tls.bytes[1027]=0x44;
+    wr::Process t(step);t.load(with_tls);const auto static_index=t.memory.load(0x402100,32);CHECK(static_index==0);
+    const auto tls_vector=t.memory.load(t.cpu.fs_base+0x2c,32),tls_block=t.memory.load(tls_vector+static_index*4,32);
+    CHECK(tls_block==t.state().tls.at(static_index));CHECK(t.memory.load(tls_block,32)==0x44332211);CHECK(t.memory.load(tls_block+4,32)==0);
+    CHECK(call(t,"TlsGetValue",{static_index})==tls_block);CHECK(call(t,"TlsAlloc")==1);
+    auto with_callbacks=with_tls;
+    with_callbacks.tls->callbacks=0x402120;
+    with_callbacks.tls_callbacks={0x401020,0x401010,0x401010};
+    with_callbacks.imports.push_back({"kernel32.dll","TerminateProcess",0x402130,{}});
+    for(std::size_t i=0;i<with_callbacks.tls_callbacks.size();++i) {
+        const auto address=with_callbacks.tls_callbacks[i];
+        for(unsigned byte=0;byte<4;++byte)with_callbacks.bytes[1024+0x120+i*4+byte]=std::uint8_t(address>>(8*byte));
+    }
+    wr::Process tls_lifecycle(tls_step);tls_lifecycle.load(with_callbacks);
+    CHECK(tls_lifecycle.memory.load(0x402110,32)==0);
+    CHECK(tls_lifecycle.run()==37 && tls_lifecycle.memory.load(0x402110,32)==2113455);
+    CHECK(tls_lifecycle.run()==37 && tls_lifecycle.memory.load(0x402110,32)==2113455);
+    wr::Process tls_forced(tls_step);tls_forced.load(with_callbacks);
+    tls_forced.memory.store(0x402114,1,32);
+    CHECK(tls_forced.run()==38 && tls_forced.memory.load(0x402110,32)==2113);
+    wr::Process tls_live(tls_step);tls_live.load(with_callbacks);
+    tls_live.memory.store(0x402118,1,32);
+    CHECK(tls_live.run()==37 && tls_live.memory.load(0x402110,32)==234);
+    wr::Process tls_fault(tls_step);tls_fault.load(with_callbacks);
+    tls_fault.memory.store(0x402124,0x402000,32);
+    fault([&]{tls_fault.run();},wr::FaultKind::memory);
+    CHECK(tls_fault.memory.load(0x402110,32)==2);
+    bool interrupted=false;
+    try{tls_fault.run();}catch(const std::runtime_error& e){interrupted=std::string_view(e.what()).find("interrupted TLS")!=std::string_view::npos;}
+    CHECK(interrupted && tls_fault.memory.load(0x402110,32)==2);
+    std::cout<<"process, image, virtual-memory, heap, static/dynamic TLS, ABI and text checks passed\n";return 0;
+}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
