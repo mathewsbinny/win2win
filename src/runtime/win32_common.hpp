@@ -5,9 +5,21 @@
 #include <array>
 #include <cerrno>
 #include <filesystem>
+#include <functional>
+#include <string>
 #include <string_view>
 
 namespace wr {
+
+using ApiFunction=std::function<U32(Process&)>;
+
+inline U32 arg(Process& process,unsigned index){return process.argument(index);}
+
+inline void kernel(Process& process,const std::string& name,unsigned arguments,ApiFunction function) {
+    process.register_api("kernel32.dll",name,arguments,std::move(function));
+}
+
+inline void zero(Memory& memory,U32 pointer,std::size_t count){memory.fill(pointer,count,0);}
 
 inline constexpr std::array<char16_t,32> cp1252={0x20ac,0x0081,0x201a,0x0192,0x201e,0x2026,0x2020,0x2021,0x02c6,0x2030,0x0160,0x2039,0x0152,0x008d,0x017d,0x008f,0x0090,0x2018,0x2019,0x201c,0x201d,0x2022,0x2013,0x2014,0x02dc,0x2122,0x0161,0x203a,0x0153,0x009d,0x017e,0x0178};
 
@@ -47,6 +59,10 @@ inline std::filesystem::path resolve_guest_path(Process& process,std::u16string 
         if(file==result.end() || *file!=*root)
             throw GuestFault(FaultKind::unsupported,process.cpu.eip,"guest path escapes configured data root");
     return result;
+}
+
+inline std::filesystem::path guest_path(Process& process,U32 pointer,bool unicode=false) {
+    return resolve_guest_path(process,guest_text(process,pointer,unicode,32768));
 }
 
 }

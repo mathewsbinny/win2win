@@ -20,14 +20,6 @@
 
 namespace wr {
 namespace {
-U32 arg(Process& process,unsigned index){return process.argument(index);}
-void kernel(Process& process,const char* name,unsigned arguments,std::function<U32(Process&)> function) {
-    process.register_api("kernel32.dll",name,arguments,std::move(function));
-}
-
-std::filesystem::path guest_path(Process& process,U32 pointer,bool unicode=false) {
-    return resolve_guest_path(process,guest_text(process,pointer,unicode));
-}
 
 U32 logical_drive_strings(Process& process,bool unicode) {
     constexpr std::array<char,5> ansi{'C',':','\\','\0','\0'};
