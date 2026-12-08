@@ -714,11 +714,14 @@ U32 enter_critical_section_at_fn(Process& process, U32 address, std::function<U3
 
 void leave_critical_section(Process& process,U32 address) {
     auto& section=critical_section(process,address);
-    if (!section.depth || section.owner!=process.current_guest_thread_id())
+    // Native ntdll!RtlLeaveCriticalSection decrements RecursionCount and clears
+    // OwningThread when depth reaches 0 without faulting on cross-thread handoff
+    // (used by real Win32 job/audio engines); still trap leaving an unowned lock.
+    if (!section.depth)
         throw GuestFault(FaultKind::unsupported,process.cpu.eip,
-            "critical section is not owned by the current guest thread (address="+hex(address)+
-            ", owner="+std::to_string(section.owner)+", depth="+std::to_string(section.depth)+
-            ", current="+std::to_string(process.current_guest_thread_id())+")");
+            "critical section is not owned (address="+hex(address)+
+            ", owner="+std::to_string(section.owner)+", depth=0, current="+
+            std::to_string(process.current_guest_thread_id())+")");
     const auto depth=section.depth-1;
     write_critical_owner(process,address,section,depth?section.owner:0,depth);
 }
