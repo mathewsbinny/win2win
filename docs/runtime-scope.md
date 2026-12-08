@@ -102,8 +102,12 @@ silently running a stale translation. A report path cannot overwrite the input,
 including through a hard link or an argument-error path.
 
 A PE32 static TLS template can extend into the zero-filled portion of a
-mapped section. Win2Win initializes each thread from the mapped template
-and appends the TLS directory's requested zero-fill bytes.
+mapped section. Win2Win assigns distinct slots to the primary image and
+statically imported helper DLLs, initializes each thread from every mapped
+template, and appends each TLS directory's requested zero-fill bytes. Helper
+TLS callbacks run before that helper's DllMain process/thread notification.
+`DisableThreadLibraryCalls` fails for helpers with active static TLS, matching
+the loader requirement to initialize and detach each worker's TLS block.
 
 For known callback-taking imports, discovery can recover a callback
 address pushed from a register if a same-block MOV establishes its
@@ -170,8 +174,10 @@ reports mutex abandonment to guest waiters. An external Windows waiter sees the
 host mutex released normally because the native host thread remains alive.
 Guest security attributes and handle inheritance are unsupported for these APIs.
 
-Static PE TLS, relocations/rebasing, arbitrary guest DLL loading, callback-based
-window dispatch, SEH/unwind and thread creation still have explicit boundaries.
+Primary-image static TLS, cooperative thread creation, callback-based window
+dispatch, supplied-DLL relocation and bounded SEH/C++ unwind paths are present.
+Helper-DLL static TLS, arbitrary guest DLL loading, host-parallel scheduling and
+the unsupported exception paths documented below still have explicit boundaries.
 Memory-status APIs report host physical and commit statistics alongside the
 guest's modeled 2 GiB user address range. Non-large-address-aware images get
 32-bit signed saturation for legacy physical-memory fields. The PE large-address
@@ -507,15 +513,18 @@ integers, pointers, and legacy decimal floating-point formatting on
 Windows. Wide text conversions in narrow output, UTF-16 streams, and
 %n remain outside this profile.
 
-## Real-target checkpoint
+## Real-target checkpoint (2026-12-07)
 
-The metadata-only runtime profile pins input SHA-256 and observed extra entry
-seeds. With the supplied assets kept locally, native compiled target execution reaches
-`USER32!LoadIconA`, after CRT, tag-file reads and substantial pre-window initialization.
-That call currently stops explicitly. This does NOT mean a window, rendered frame,
-input system, networking, audio, playable loop or original-versus-recompiled
-whole-game fidelity has been completed. The real-input run is local Linux x64;
-Windows CI uses only author-written synthetic PE files and API fixtures, not Halo.
+The metadata-only runtime profile pins the private BFBC2 input SHA-256 and
+observed extra entry seeds. A native Windows run creates one window, reaches
+DXGI/D3D11 resource setup, runs seven cooperative guest workers and records
+1,115,408,433 translated guest instructions plus 2,026,617 API calls. It stops
+explicitly on an untranslated audio-worker target at `0x01330960` before a
+presented game frame. The old Linux `LoadIconA` stop is historical.
+
+This does not establish rendered gameplay, working game audio/input, a playable
+loop, or original-versus-recompiled whole-game fidelity. Hosted CI still uses
+author-written fixtures; private game inputs and generated code remain local.
 
 ## Process and module inspection
 
@@ -679,9 +688,9 @@ The module still receives process notifications. Named, ordinal, and data forwar
 through the hash-pinned module set. Unbundled delay imports remain
 deferred. A missing provider faults if its thunk runs. The manifest
 records the per-IAT lifted bindings and unbundled delay imports.
-Helper static TLS, explicit delay unload, circular dependencies, and
-other collision relocation forms remain pending. Thread notifications
-and DLL resource lookup need separate verification.
+Static TLS in a helper that is only delay-loaded, explicit delay unload,
+circular dependencies, and other collision relocation forms remain pending.
+DLL resource lookup needs separate verification.
 
 The runner reports exact lifted IAT calls and jumps in
 `lifted_iat_transfers`. It counts a return when the translated RET

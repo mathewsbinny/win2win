@@ -35,8 +35,9 @@ def main():
     cfg = out / "cfg.json"
     run([args.tool, "cfg", str(fixture), str(cfg)], out)
     edges = json.loads(cfg.read_text())["edges"]
-    filters = {edge["to"] for edge in edges if edge["kind"] == "seh_filter_static"}
-    assert len(filters) == 2, filters
+    targets = {kind: {edge["to"] for edge in edges if edge["kind"] == kind}
+               for kind in ("seh_filter_static", "seh_handler_static", "seh_finally_static")}
+    assert list(map(len, targets.values())) == [3, 3, 1], targets
 
     native = out / "native"
     translated = out / "translated"
@@ -56,18 +57,30 @@ def main():
     exe = build / "recompiled_program.exe"
     report = translated / "process.json"
     run([str(exe), str(fixture), "--root", str(translated), "--allow-write", "--report", str(report)], out)
-    expected, actual = (struct.unpack("<33I", (path / "record.bin").read_bytes())
-                        for path in (native, translated))
+    expected_bytes, actual_bytes = ((path / "record.bin").read_bytes() for path in (native, translated))
+    assert len(expected_bytes) % 4 == 0 and len(expected_bytes) == len(actual_bytes)
+    expected, actual = (struct.unpack(f"<{len(data)//4}I", data) for data in (expected_bytes, actual_bytes))
     assert expected == actual, [(i, hex(a), hex(b)) for i, (a, b) in enumerate(zip(expected, actual)) if a != b]
     result = json.loads(report.read_text())
     assert result["exited"] and result["exit_code"] == 0
-    for name, count in (("RaiseException", 2), ("_except_handler3", 3)):
+    for name, count in (("RaiseException", 3), ("_except_handler3", 4)):
         calls = [item for item in result["api_dispatch_totals"] if item["symbol"] == name]
         assert len(calls) == 1 and calls[0]["attempted"] == calls[0]["completed"] == count, calls
 
+    execute_native, execute_translated = (out / "execute-handler-native", out / "execute-handler-translated")
+    for folder in (execute_native, execute_translated):
+        folder.mkdir(exist_ok=True)
+        (folder / "execute-handler").touch()
+        (folder / "record.bin").unlink(missing_ok=True)
+    native_process = subprocess.run([str(fixture)], cwd=execute_native, timeout=30)
+    translated_process = subprocess.run(
+        [str(exe), str(fixture), "--root", str(execute_translated), "--allow-write"],
+        cwd=execute_translated, capture_output=True, text=True, timeout=30)
+    assert native_process.returncode == translated_process.returncode == 0, translated_process.stderr
+    assert (execute_native / "record.bin").read_bytes() == (execute_translated / "record.bin").read_bytes()
+
     for mode, fault in (
         ("noncontinuable", "attempted to continue a noncontinuable exception"),
-        ("execute-handler", "VC80 execute-handler requires guest unwind"),
         ("modified-context", "modified continuation context or registration chain"),
     ):
         folder = out / mode
@@ -76,7 +89,7 @@ def main():
         process = subprocess.run([str(exe), str(fixture), "--root", str(folder), "--allow-write"],
                                  capture_output=True, text=True, timeout=30)
         assert process.returncode == 2 and fault in process.stderr, (mode, process.stderr)
-    print("Matched 33 native observations, three handler calls, and three explicit unsupported continuation faults.")
+    print(f"Matched {len(expected)} native observations, Handler3 landing/finally/worker unwind, and two explicit continuation faults.")
     return 0
 
 

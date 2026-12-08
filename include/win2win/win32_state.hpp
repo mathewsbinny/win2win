@@ -25,6 +25,7 @@ struct FileIoRequest;
 struct CrtPipeChild;
 struct Win32State {
     Win32State();
+    ~Win32State();
     struct UserApc { U32 callback{}; std::array<U32,4> arguments{}; unsigned count{}; };
     std::map<U32,std::deque<UserApc>> user_apcs;
     struct Heap {U32 maximum{};std::map<U32,U32> blocks;};

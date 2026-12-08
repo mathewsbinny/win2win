@@ -1,15 +1,20 @@
 # Win2Win
 
+New users and continuation agents should start with
+[`docs/quick-start.md`](docs/quick-start.md). It gives the build, evidence,
+iteration, batching, differential-testing, and handoff order of operations.
+
 A developing static-recompilation tool for **PE32/i386 Windows programs**, with
 **native Windows x64** as the first intended game host. Guest registers, pointers,
 flags and addresses remain 32-bit; they are not widened into host pointers.
 
 ## What exists now
 
-The first seven gates total **50/100 roadmap planning points**. This is a
-verified engineering checkpoint for the documented target profile, not a measure
-of total unknown work, gameplay completion or universal Windows compatibility.
-The exact source, CI and local evidence are recorded in `docs/status.md`.
+The strict accepted-gate audit is **50/100 as of 2026-12-07**, but that binary
+total is no longer a useful shorthand for implementation progress. Gates 8–9
+now contain substantial threading, exception, graphics, audio and input work;
+they remain unaccepted because their end-to-end evidence is incomplete. The
+dated gate-by-gate audit is in `docs/roadmap.md`.
 
 The 0.2 runtime generates complete CMake/x64 projects for a bounded
 PE32 profile, as well as individual translated slices. It has a Zydis-backed
@@ -24,13 +29,13 @@ real windows and produce identical triangle framebuffers. Windows, Linux and
 native Windows GUI AddressSanitizer checks passed. See `docs/windowing.md` and
 `verification/windowing-ci.json` for the exact source and acceptance evidence.
 
-**A complete game is not claimed playable yet.** The last verified private-target
-startup was on the Linux diagnostic host, which still stops at
-`USER32!LoadIconA` because no non-Windows GUI backend is provided. The Windows
-synthetic frame is fixture evidence only; target initialization, rendering, and
-player control remain separate acceptance milestones. Read
-`docs/runtime-scope.md` and `docs/status.md` for the historical runtime evidence
-and explicit unsupported boundaries.
+**A complete game is not claimed playable yet.** The current private-target
+checkpoint runs natively on Windows, creates a window, starts seven cooperative
+guest workers and reaches DXGI/D3D11 resource setup. It stops on an untranslated
+audio-worker target before a presented game frame. Rendering, game audio/input
+and player control remain separate acceptance milestones. Read
+`docs/runtime-scope.md`, `docs/status.md`, and `docs/roadmap.md` for the evidence
+boundary and explicit unsupported behavior.
 
 ## Build
 
@@ -244,8 +249,53 @@ For a private integration, first apply a SHA-bound observed seed profile:
 python tools/create_project.py --tool build/win2win --exe local/target/program.exe --profile local/target/runtime.json --out generated/target
 ```
 
+For repeated local development, `tools/dev_loop.py` regenerates into a staging
+directory, copies only content changes into the live generated project, builds
+with CMake, runs the native program, and prints a bounded stop summary. Unchanged
+generated pages retain their timestamps, so Ninja does not rebuild them.
+
+```sh
+python tools/dev_loop.py --tool build/win2win --exe local/target/program.exe \
+  --profile local/target/runtime.json --project local/generated/program \
+  --build local/generated/program-build --root local/target/data \
+  --report local/target/latest-run.json
+```
+
 Supply the original assets locally. Do not commit generated game source, images,
 or data. A generated project is a development tool, not a redistributable game.
+
+Tracer adapters can emit the tool-neutral `win2win.local-trace.v1` format
+documented in `docs/local-trace-schema.md`. Convert it to a verified runtime
+profile with `tools/compile_trace_profile.py`; the compiler checks the exact
+executable and every module that contributed an observed target by SHA-256.
+
+To build a single prioritized blocker checklist across one or more target
+executables (missing static/delay imports grouped by DLL, unsupported x86
+instruction forms, and dynamic `GetProcAddress` lookups from traces or run
+reports), run `tools/index_gaps.py`:
+
+```sh
+python tools/index_gaps.py --tool build/win2win --exe local/target/program.exe \
+  --module local/target/helper.dll --out-md local/target/blockers.md \
+  --out-json local/target/blockers.json
+```
+
+To prioritize guest functions, `tools/build_function_index.py` merges CFG
+candidates, coverage blockers, and observed trace targets into the deterministic
+artifact documented in `docs/function-index.md`. Its status field distinguishes
+candidate discovery from instruction admission instead of reporting a misleading
+single “ported” percentage.
+
+For project-scale evidence management, the optional read-only ReAgent adapter
+can import that function index plus matching CFG reports, export SHA-bound
+per-function packets, assign conflict-aware agent batches, and attach bounded
+function differential cases. See `docs/reagent-integration.md`. ReAgent is the
+control plane; Win2Win remains the lifter and runtime.
+
+Candidate entry batches can be safety-checked with
+`tools/compile_seed_batch.py` before merging. It validates each VA against
+isolated, diagnostic-free CFG/coverage evidence and writes a separate proposed
+profile as documented in `docs/seed-batches.md`.
 
 ## Test translated code
 

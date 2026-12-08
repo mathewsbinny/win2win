@@ -1,0 +1,109 @@
+from __future__ import annotations
+
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+import build_function_index as indexer
+import compile_trace_profile as trace_profile
+
+
+def pe32(base: int = 0x400000, size: int = 0x4000) -> bytes:
+    data = bytearray(0x200); data[:2] = b'MZ'; struct.pack_into('<I', data, 0x3c, 0x80)
+    data[0x80:0x84] = b'PE\0\0'; struct.pack_into('<H', data, 0x94, 0xe0)
+    struct.pack_into('<H', data, 0x98, 0x10b)
+    struct.pack_into('<I', data, 0x98 + 28, base); struct.pack_into('<I', data, 0x98 + 56, size)
+    return bytes(data)
+
+
+class FunctionIndexTests(unittest.TestCase):
+    def test_merges_cfg_coverage_and_relocated_trace(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            image = Path(temporary) / 'game.exe'; image.write_bytes(pe32())
+            sha = trace_profile.file_sha256(image)
+            cfg = {'schema': 'win2win.cfg.v1', 'roots': [0x401000],
+                   'function_candidates': [0x401000, 0x401020],
+                   'instructions': [{'address': 0x401000, 'size': 2},
+                                    {'address': 0x401002, 'size': 1}],
+                   'edges': [{'from': 0x401002, 'to': 0x401020, 'kind': 'call_direct'}]}
+            coverage = {'schema': 'win2win.coverage.v1', 'unsupported_forms': [
+                {'form': 'bad r32', 'reason': 'unsupported',
+                 'sites': [{'address': 0x401002}]}]}
+            trace = {'schema': 'win2win.local-trace.v1', 'images': [
+                {'sha256': sha, 'image_base': 0x700000, 'image_size': 0x4000}],
+                'indirect_targets': [{'image_sha256': sha, 'target_rva': 0x1020,
+                                      'kind': 'indirect-call', 'count': 7}]}
+            result = indexer.build_index(image, cfg, coverage, trace)
+            self.assertEqual(result['functions'][0]['translation_status'], 'unsupported-instruction')
+            second = result['functions'][1]
+            self.assertEqual((second['preferred_va'], second['rva'], second['trace_hits']),
+                             (0x401020, 0x1020, 7))
+            self.assertEqual(second['callers'], [0x401002])
+            self.assertEqual(second['translation_status'], 'candidate-only')
+
+    def test_keeps_trace_only_interior_entry_out_of_function_boundaries(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            image = Path(temporary) / 'game.exe'; image.write_bytes(pe32())
+            sha = trace_profile.file_sha256(image)
+            cfg = {'schema': 'win2win.cfg.v1', 'roots': [0x401000],
+                   'function_candidates': [0x401000],
+                   'instructions': [{'address': 0x401000, 'size': 2},
+                                    {'address': 0x401002, 'size': 2}], 'edges': []}
+            trace = {'schema': 'win2win.local-trace.v1',
+                     'images': [{'sha256': sha}],
+                     'indirect_targets': [{'image_sha256': sha, 'target_rva': 0x1002,
+                                           'kind': 'indirect-jump', 'count': 3}]}
+            result = indexer.build_index(image, cfg, trace=trace)
+            self.assertEqual(result['function_count'], 1)
+            self.assertEqual(result['functions'][0]['admitted_instructions'], 2)
+            self.assertEqual(result['trace_entries'][0]['preferred_va'], 0x401002)
+            self.assertEqual(result['trace_entries'][0]['classification'],
+                             'trace-entry-not-static-function')
+
+    def test_filters_candidates_and_instructions_from_other_image_ranges(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            image = Path(temporary) / 'game.exe'; image.write_bytes(pe32())
+            cfg = {'schema': 'win2win.cfg.v1', 'roots': [],
+                   'function_candidates': [0x401000, 0x10001000],
+                   'instructions': [{'address': 0x401000, 'size': 1},
+                                    {'address': 0x10001000, 'size': 1}], 'edges': []}
+            result = indexer.build_index(image, cfg)
+            self.assertEqual([row['preferred_va'] for row in result['functions']], [0x401000])
+
+    def test_reports_trace_entry_even_without_static_function_candidates(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            image = Path(temporary) / 'game.exe'; image.write_bytes(pe32())
+            sha = trace_profile.file_sha256(image)
+            cfg = {'schema': 'win2win.cfg.v1', 'roots': [], 'function_candidates': [],
+                   'instructions': [{'address': 0x401002, 'size': 2}], 'edges': []}
+            trace = {'schema': 'win2win.local-trace.v1', 'images': [{'sha256': sha}],
+                     'indirect_targets': [{'image_sha256': sha, 'target_rva': 0x1002,
+                                           'kind': 'indirect-jump'}]}
+            result = indexer.build_index(image, cfg, trace=trace)
+            self.assertEqual(result['function_count'], 0)
+            self.assertEqual(result['trace_entry_count'], 1)
+
+    def test_rebases_coverage_sites_from_loader_base_to_preferred_base(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            image = Path(temporary) / 'game.exe'; image.write_bytes(pe32(0x18000000, 0x4000))
+            sha = trace_profile.file_sha256(image)
+            cfg = {'schema': 'win2win.cfg.v1', 'roots': [0x18001000],
+                   'function_candidates': [0x18001000],
+                   'instructions': [{'address': 0x18001000, 'size': 1}], 'edges': []}
+            coverage = {'schema': 'win2win.coverage.v1',
+                        'images': [{'input_sha256': sha, 'base': 0x08000000, 'size': 0x4000}],
+                        'unsupported_forms': [{'form': 'bad', 'reason': 'unsupported',
+                                               'sites': [{'address': 0x08001000}]}]}
+            result = indexer.build_index(image, cfg, coverage)
+            self.assertEqual(result['functions'][0]['translation_status'],
+                             'unsupported-instruction')
+            self.assertEqual(result['functions'][0]['blocking_forms'][0]['address'],
+                             0x18001000)
+
+
+if __name__ == '__main__':
+    unittest.main()

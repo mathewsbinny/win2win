@@ -207,12 +207,13 @@ void Process::load(const Image& image,std::span<const LiftedImage> lifted) {
     map_image(image);
     for(const auto& item:lifted) {
         const auto& module=item.image;
-        if(!module.dll || module.tls)
+        if(!module.dll)
             throw std::runtime_error("invalid statically linked PE32 DLL");
         map_image(module);
         const auto key=module_key(item.name);
         const auto entrypoint=module.entry!=module.base?module.entry:0;
-        if(!modules_.emplace(key,Module{module.base,1,true,module.size,entrypoint,false,{}}).second)
+        if(!modules_.emplace(key,Module{module.base,1,true,module.size,entrypoint,false,{},true,
+                                       module.tls?module.tls->callbacks:0,bool(module.tls)}).second)
             throw std::runtime_error("duplicate statically linked DLL: "+key);
         for(const auto& [name,target]:module.export_symbols) {
             (void)target;
@@ -227,22 +228,22 @@ void Process::load(const Image& image,std::span<const LiftedImage> lifted) {
     memory.map(options.teb,4096,Memory::Read|Memory::Write);
     // The Win32 guest uses the x86 WoW64 user-mode selectors and flat data segments.
     initialize_thread_context(cpu,main_thread_settings_,options.stack_base,options.stack_size,options.teb,1);
-    if(image.tls) {
-        if(image.tls->raw_end<image.tls->raw_start || std::uint64_t(image.tls->raw_end-image.tls->raw_start)+image.tls->zero_fill>16ull*1024*1024)
+    const auto add_static_tls=[&](const Image& module) {
+        if(!module.tls)return;
+        if(module.tls->raw_end<module.tls->raw_start || std::uint64_t(module.tls->raw_end-module.tls->raw_start)+module.tls->zero_fill>16ull*1024*1024)
             throw std::runtime_error("invalid or oversized static PE TLS allocation");
         U32 index=0;while(index<1088 && state().tls_used.contains(index))++index;
         if(index==1088)throw std::runtime_error("static PE TLS index space exhausted");
-        const auto template_size=std::size_t(image.tls->raw_end-image.tls->raw_start);
-        const auto allocation_size=template_size+image.tls->zero_fill;
+        const auto template_size=std::size_t(module.tls->raw_end-module.tls->raw_start);
+        const auto allocation_size=template_size+module.tls->zero_fill;
         const auto block=allocate_bytes(std::max<std::size_t>(allocation_size,1));
-        static_tls_template_.resize(allocation_size);
-        if(template_size)memory.copy_out(image.tls->raw_start,std::span(static_tls_template_).first(template_size));
-        if(allocation_size)memory.copy_in(block,static_tls_template_);
-        const auto vector=allocate_bytes(1088u*4u);memory.store(vector+index*4,block,32);
-        memory.store(options.teb+0x2c,vector,32);memory.store(image.tls->index,index,32);
+        StaticTls item{module.base,index,module.tls->callbacks,std::vector<std::uint8_t>(allocation_size)};
+        if(template_size)memory.copy_out(module.tls->raw_start,std::span(item.initial).first(template_size));
+        if(allocation_size)memory.copy_in(block,item.initial);
+        memory.store(module.tls->index,index,32);
         state().tls_used.insert(index);state().tls[index]=block;
-        static_tls_slot_=index;
-    }
+        static_tls_.push_back(std::move(item));
+    };
     cpu.eip=entry;push(cpu,memory,PROCESS_RETURN);
     const auto bind=[&](const Image& module_image,std::vector<std::string>& dependencies,
                         const std::string& self) {
@@ -281,6 +282,17 @@ void Process::load(const Image& image,std::span<const LiftedImage> lifted) {
     for(const auto& item:lifted)track_bindings(item.image,item.name);
     bind(image,initial_lifted_modules_,{});
     for(const auto& item:lifted)bind(item.image,modules_.at(item.name).dependencies,item.name);
+    add_static_tls(image);
+    for(const auto& item:lifted)if(item.image.tls) {
+        if(std::find(initial_lifted_modules_.begin(),initial_lifted_modules_.end(),item.name)==initial_lifted_modules_.end())
+            throw std::runtime_error("delay-loaded helper static TLS is unsupported: "+item.name);
+        add_static_tls(item.image);
+    }
+    if(!static_tls_.empty()) {
+        const auto vector=allocate_bytes(1088u*4u);
+        for(const auto& item:static_tls_)memory.store(vector+item.slot*4,state().tls.at(item.slot),32);
+        memory.store(options.teb+0x2c,vector,32);
+    }
     source_image_=std::make_unique<Image>(image);
     loaded_=true;set_error(0);
 }
@@ -409,6 +421,10 @@ bool Process::disable_module_thread_notifications(U32 handle) {
     });
     if(found==modules_.end()) {
         set_error(126); // ERROR_MOD_NOT_FOUND
+        return false;
+    }
+    if(found->second.static_tls) {
+        set_error(87); // Static TLS requires loader thread notifications.
         return false;
     }
     found->second.thread_notifications=false;
@@ -784,17 +800,26 @@ U32 Process::callback(U32 address,std::span<const U32> args,bool stdcall,
 void Process::run_tls_callbacks(U32 reason) {
     const auto& tls=source_image().tls;
     if(!tls || !tls->callbacks)return;
-    const std::array<U32,3> arguments{image_base,reason,0};
+    run_tls_callbacks(image_base,tls->callbacks,reason);
+}
+
+void Process::run_tls_callbacks(U32 module,U32 callbacks,U32 reason) {
+    if(!callbacks)return;
+    const std::array<U32,3> arguments{module,reason,0};
     for(std::size_t index=0;index<tls_callback_limit;++index) {
-        const auto slot=std::uint64_t(tls->callbacks)+index*4;
-        if(slot+4>0x100000000ull)throw GuestFault(FaultKind::memory,tls->callbacks,"TLS callback table wraps");
+        const auto slot=std::uint64_t(callbacks)+index*4;
+        if(slot+4>0x100000000ull)throw GuestFault(FaultKind::memory,callbacks,"TLS callback table wraps");
         const auto target=memory.load(U32(slot),32);
         if(!target)return;
         memory.check(target,1,Memory::Execute);
         callback(target,arguments);
         if(exited_)return;
     }
-    throw GuestFault(FaultKind::unsupported,tls->callbacks,"unterminated guest TLS callback table");
+    throw GuestFault(FaultKind::unsupported,callbacks,"unterminated guest TLS callback table");
+}
+
+void Process::run_module_tls_callbacks(const Module& module,U32 reason) {
+    run_tls_callbacks(module.handle,module.tls_callbacks,reason);
 }
 
 bool Process::activate_module(const std::string& name,bool static_load) {
@@ -810,12 +835,19 @@ bool Process::activate_module(const std::string& name,bool static_load) {
             return false;
         }
     }
+    run_module_tls_callbacks(module,1);
+    if(exited_) {
+        module.visible=false;
+        detach_modules(retain,0);
+        return false;
+    }
     if(module.entry) {
         const std::array<U32,3> attach{module.handle,1,static_load?1u:0u};
         if(!callback(module.entry,attach) || exited_) {
             if(!exited_) {
+                run_module_tls_callbacks(module,0);
                 const std::array<U32,3> detach{module.handle,0,0};
-                callback(module.entry,detach);
+                if(!exited_)callback(module.entry,detach);
             }
             module.visible=false;
             detach_modules(retain,0);
@@ -831,6 +863,8 @@ void Process::detach_modules(std::size_t retain,U32 reserved) {
         auto name=std::move(attached_lifted_modules_.back());
         attached_lifted_modules_.pop_back();
         auto& module=modules_.at(name);
+        run_module_tls_callbacks(module,0);
+        if(exited_)return;
         if(module.entry) {
             const std::array<U32,3> detach{module.handle,0,reserved};
             callback(module.entry,detach);
@@ -856,9 +890,10 @@ void Process::run_module_callbacks(U32 reason) {
     }
     const auto notify=[&](std::size_t index) {
         const auto& module=modules_.at(attached_lifted_modules_.at(index));
-        if(module.entry && module.thread_notifications) {
+        if(module.thread_notifications) {
             const std::array<U32,3> args{module.handle,reason,0};
-            callback(module.entry,args);
+            run_module_tls_callbacks(module,reason);
+            if(!exited_ && module.entry)callback(module.entry,args);
         }
     };
     if(reason==2) {
@@ -913,13 +948,15 @@ U32 Process::create_guest_thread(U32 address,U32 argument,U32 stack_size,bool su
         const auto stack=allocate(size);
         const auto teb=allocate(4096);
         initialize_thread_context(worker->context,worker->settings,stack,size,teb,worker->id);
-        if(static_tls_slot_) {
-            const auto block=allocate(std::max<std::size_t>(static_tls_template_.size(),1));
-            if(!static_tls_template_.empty())memory.copy_in(block,static_tls_template_);
+        if(!static_tls_.empty()) {
             const auto vector=allocate(1088u*4u);
-            memory.store(vector+*static_tls_slot_*4,block,32);
+            for(const auto& item:static_tls_) {
+                const auto block=allocate(std::max<std::size_t>(item.initial.size(),1));
+                if(!item.initial.empty())memory.copy_in(block,item.initial);
+                memory.store(vector+item.slot*4,block,32);
+                worker->tls.emplace(item.slot,block);
+            }
             memory.store(teb+0x2c,vector,32);
-            worker->tls.emplace(*static_tls_slot_,block);
         }
         worker->context.eip=address;
         push(worker->context,memory,argument);

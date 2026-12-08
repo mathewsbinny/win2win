@@ -26,7 +26,11 @@ BOOL CALLBACK dinput_object_fixture(const DIDEVICEOBJECTINSTANCEA *object,void *
     return DIENUM_STOP;
 }
 
-static void keyboard_fixture(IDirectInput8A *root) {
+LRESULT CALLBACK dinput_window_fixture(HWND window,UINT message,WPARAM wparam,LPARAM lparam) {
+    return DefWindowProcA(window,message,wparam,lparam);
+}
+
+static void keyboard_fixture(IDirectInput8A *root,HWND window) {
     IDirectInputDevice8A *keyboard=NULL, *roundtrip=NULL;
     IUnknown *unknown=NULL;
     DIDEVCAPS caps;
@@ -59,12 +63,10 @@ static void keyboard_fixture(IDirectInput8A *root) {
     RECORD(IDirectInputDevice8_EnumObjects(keyboard,dinput_object_fixture,(void*)0x77,DIDFT_BUTTON));
     RECORD(objects);
     RECORD(IDirectInputDevice8_SetDataFormat(keyboard,&c_dfDIKeyboard));
-    if(GetFileAttributesA("check-policy")!=INVALID_FILE_ATTRIBUTES) {
-        if(IDirectInputDevice8_Acquire(keyboard)!=DIERR_NOTINITIALIZED ||
-           IDirectInputDevice8_SetCooperativeLevel(keyboard,NULL,DISCL_BACKGROUND|DISCL_EXCLUSIVE)!=DIERR_UNSUPPORTED ||
-           IDirectInputDevice8_SetCooperativeLevel(keyboard,NULL,
-                DISCL_BACKGROUND|DISCL_NONEXCLUSIVE|DISCL_NOWINKEY)!=DIERR_UNSUPPORTED)ExitProcess(16);
-    }
+    RECORD(IDirectInputDevice8_Acquire(keyboard));
+    RECORD(IDirectInputDevice8_Unacquire(keyboard));
+    RECORD(IDirectInputDevice8_SetCooperativeLevel(keyboard,window,
+        DISCL_FOREGROUND|DISCL_NONEXCLUSIVE|DISCL_NOWINKEY));
     RECORD(IDirectInputDevice8_SetCooperativeLevel(keyboard,NULL,DISCL_BACKGROUND|DISCL_NONEXCLUSIVE));
     RECORD(IDirectInputDevice8_SetProperty(keyboard,DIPROP_BUFFERSIZE,&buffer.diph));
     buffer.dwData=0;
@@ -103,6 +105,8 @@ void __cdecl probe(void) {
     IDirectInput8A *root=NULL, *roundtrip=NULL;
     IUnknown *unknown=NULL;
     HMODULE instance=GetModuleHandleA(NULL);
+    static WNDCLASSEXA klass;
+    HWND window;
     HANDLE file;
     DWORD written;
     RECORD(DirectInput8Create(NULL,DIRECTINPUT_VERSION,&IID_IDirectInput8A,(void**)&root,NULL));
@@ -124,9 +128,18 @@ void __cdecl probe(void) {
     RECORD(IDirectInput8_EnumDevices(root,DI8DEVCLASS_KEYBOARD,dinput_device_fixture,(void*)0x71,DIEDFL_ATTACHEDONLY));
     RECORD(devices);
     RECORD(IDirectInput8_GetDeviceStatus(root,&GUID_SysKeyboard));
-    keyboard_fixture(root);
+    klass.cbSize=sizeof(klass);
+    klass.lpfnWndProc=dinput_window_fixture;
+    klass.hInstance=instance;
+    klass.lpszClassName="Win2WinDirectInputFixture";
+    if(!RegisterClassExA(&klass))ExitProcess(20);
+    window=CreateWindowExA(0,klass.lpszClassName,"DirectInput fixture",WS_OVERLAPPED,
+                           0,0,64,64,NULL,NULL,instance,NULL);
+    if(!window)ExitProcess(21);
+    keyboard_fixture(root,window);
     mouse_fixture(root);
     RECORD(IDirectInput8_Release(root));
+    DestroyWindow(window);
 
     file=CreateFileA("record.bin",GENERIC_WRITE,0,NULL,CREATE_ALWAYS,0,NULL);
     if(file==INVALID_HANDLE_VALUE ||

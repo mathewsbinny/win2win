@@ -666,8 +666,8 @@ bool is_handler3_prolog(const Image& image,Address target) {
     return dll=="msvcr80.dll";
 }
 
-std::vector<Address> handler3_filters(const Image& image,const Graph& graph,Address pc,
-                                       const std::set<Address>& loader_slots) {
+std::vector<std::pair<Address,const char*>> handler3_funclets(
+    const Image& image,const Graph& graph,Address pc,const std::set<Address>& loader_slots) {
     const auto call=graph.instructions.find(pc);
     if(call==graph.instructions.begin())return {};
     const auto table_push=std::prev(call);
@@ -680,13 +680,11 @@ std::vector<Address> handler3_filters(const Image& image,const Graph& graph,Addr
 
     // Each entry is { enclosing level, filter, handler }. The compiler
     // does not emit a record count. Require a valid prior enclosing level
-    // and code pointers within the caller's established function range.
-    const auto upper=graph.function_candidates.upper_bound(pc);
-    if(upper==graph.function_candidates.begin())return {};
-    const auto lower=*std::prev(upper);
-    const auto limit=upper==graph.function_candidates.end()?UINT32_MAX:*upper;
-    const auto local=[lower,limit](Address address){return address>=lower && address<limit;};
-    std::vector<Address> filters;
+    // and nearby forward code pointers. A finally body is also reached by a
+    // normal direct CALL, so function_candidates cannot be used as the upper
+    // bound of the enclosing function here.
+    const auto local=[pc](Address address){return address>=pc && address-pc<0x10000u;};
+    std::vector<std::pair<Address,const char*>> funclets;
     for(unsigned level=0;level<32;++level) {
         const auto slot=std::uint64_t(table)+12*level;
         if(slot+12>0x100000000ull)break;
@@ -700,10 +698,11 @@ std::vector<Address> handler3_filters(const Image& image,const Graph& graph,Addr
         if(seh_word(row,4)) {
             const auto filter=readonly_pointer(image,Address(slot)+4,loader_slots);
             if(!filter || !local(*filter))break;
-            filters.push_back(*filter);
-        }
+            funclets.emplace_back(*filter,"seh_filter_static");
+            funclets.emplace_back(*handler,"seh_handler_static");
+        } else funclets.emplace_back(*handler,"seh_finally_static");
     }
-    return filters;
+    return funclets;
 }
 
 #include "cfg_seh4.hpp"
@@ -930,10 +929,10 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
     }
     callback_calls.clear();
     for(const auto pc:seh_calls) {
-        for(const auto filter:handler3_filters(image,g,pc,loader_slots)) {
-            leaders.insert(filter);
-            g.function_candidates.insert(filter);
-            edge(pc,filter,"seh_filter_static","msvcr80.dll!_except_handler3");
+        for(const auto& [target,kind]:handler3_funclets(image,g,pc,loader_slots)) {
+            leaders.insert(target);
+            g.function_candidates.insert(target);
+            edge(pc,target,kind,"msvcr80.dll!_except_handler3");
             added=true;
         }
     }

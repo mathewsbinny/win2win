@@ -64,8 +64,9 @@ recurrence. The 60-second GUI timeout and all fault tests remain intact;
 527 GUI and 28 resource assertions also passed under Windows ASan.
 
 See `verification/windowing-ci.json` for source/artifact hashes and test scope.
-The 50/100 planning checkpoint is unchanged: this is progress within the later
-GUI/graphics gate, not acceptance of the entire graphics/audio/input system.
+The strict accepted-gate total remains 50/100 in the 2026-12-07 audit. This is
+partial Gate 9 evidence, not acceptance of the graphics/audio/input system; see
+`roadmap.md` for why the binary total understates implemented slices.
 
 ## What will count as playable
 

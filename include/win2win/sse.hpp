@@ -77,6 +77,31 @@ inline void psrad(FpState& fp,unsigned destination,unsigned immediate) {
     }
 }
 
+inline void packed_logical_shift(FpState& fp,unsigned destination,unsigned immediate,
+                                 unsigned width,bool left) {
+    const auto offset=xmm_offset(destination);
+    if(width==16) {
+        for(unsigned lane=0;lane<8;++lane) {
+            const auto at=offset+2*lane;
+            const auto value=fp.get16(at);
+            const auto result=immediate>=16?0u:left?unsigned(value)<<immediate:unsigned(value)>>immediate;
+            fp.put16(at,std::uint16_t(result));
+        }
+        return;
+    }
+    for(unsigned lane=0;lane<4;++lane) {
+        const auto at=offset+4*lane;
+        const auto value=fp.get32(at);
+        const auto result=immediate>=32?0u:left?value<<immediate:value>>immediate;
+        fp.put32(at,result);
+    }
+}
+
+inline void psllw(FpState& fp,unsigned destination,unsigned immediate) {packed_logical_shift(fp,destination,immediate,16,true);}
+inline void psrlw(FpState& fp,unsigned destination,unsigned immediate) {packed_logical_shift(fp,destination,immediate,16,false);}
+inline void pslld(FpState& fp,unsigned destination,unsigned immediate) {packed_logical_shift(fp,destination,immediate,32,true);}
+inline void psrld(FpState& fp,unsigned destination,unsigned immediate) {packed_logical_shift(fp,destination,immediate,32,false);}
+
 inline void stream_xmm_store(const Cpu& cpu,Memory& memory,U32 address,unsigned source) {
     if(address%16)throw GuestFault(FaultKind::memory,address,"SSE aligned operand is misaligned");
     // The guest has no cache-type model. Use a checked, normally ordered

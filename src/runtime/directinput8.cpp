@@ -74,7 +74,6 @@ class DirectInput {
         Native host;
         U32 references{1};
         U32 identity{},identity_references{};
-        bool nonexclusive{};
     };
     Process& p_;
     std::map<U32,Interface> interfaces_;
@@ -312,7 +311,7 @@ class DirectInput {
         case 6:
             return property(native,a[1],a[2],slot==6);
         case 7:
-            return wrapped->nonexclusive?native.Acquire():DIERR_NOTINITIALIZED;
+            return native.Acquire();
         case 8:
             return native.Unacquire();
         case 9: {
@@ -330,13 +329,11 @@ class DirectInput {
             return format(native,a[1]);
         case 13: {
             const auto flags=a[2];
-            if(flags&(DISCL_EXCLUSIVE|DISCL_NOWINKEY))return DIERR_UNSUPPORTED;
+            if(flags&DISCL_EXCLUSIVE)return DIERR_UNSUPPORTED;
             if(!(flags&DISCL_NONEXCLUSIVE))return DIERR_INVALIDPARAM;
             const auto window=a[1]?p_.gui()->owned_native_window(a[1]):0u;
             if(a[1] && !window)return E_HANDLE;
-            const auto status=native.SetCooperativeLevel(reinterpret_cast<HWND>(window),flags);
-            if(SUCCEEDED(status))wrapped->nonexclusive=true;
-            return status;
+            return native.SetCooperativeLevel(reinterpret_cast<HWND>(window),flags);
         }
         case 14:
             return sized_record<DIDEVICEOBJECTINSTANCEA>(a[1],sizeof(DIDEVICEOBJECTINSTANCE_DX3A),
