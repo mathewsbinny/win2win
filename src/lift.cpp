@@ -899,14 +899,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         }
         if(i.flow==Flow::normal)body<<"s.eip="<<number(i.next())<<";\n";
         const auto body_str=body.str();
-        const bool falls_through=!unsupported && i.flow==Flow::normal &&
-            next_it!=graph.instructions.end() &&
-            next_it->first==i.next() &&
-            (next_it->first>>12)==page;
-        chunk<<"case "<<number(pc)<<": { if(run.completed)wr::tick(budget,s.eip);verify("<<word<<','<<bit_mask<<"ull,{"<<bytes_str<<"});\n"
-             <<body_str<<"run.last_pc="<<number(pc)<<";if(++run.completed==run.limit";
-        if(falls_through)chunk<<")return; } [[fallthrough]];\n";
-        else chunk<<" || (s.eip>>12)!="<<page<<"u)return;break; }\n";
+        chunk<<"case "<<number(pc)<<": { if(run.completed)wr::tick(budget,s.eip);if(!fast || !(verified_bits["<<word<<"]&"<<bit_mask<<"ull)){if(wr::check_code_cached(m,s.eip,{"<<bytes_str<<"}) && fast)verified_bits["<<word<<"]|="<<bit_mask<<"ull;}\n"
+             <<body_str<<"run.last_pc="<<number(pc)<<";if(++run.completed==run.limit || (s.eip>>12)!="<<page<<"u)return;break; }\n";
         const auto hot=hot_bodies.find(pc);
         if(hot!=hot_bodies.end()) {
             hot->second="wr::check_code(m,s.eip,{"+bytes_str+"});\n"+body_str;
@@ -925,10 +919,9 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
               <<"const bool fast=m.is_single_threaded();\n"
               <<"static std::uint64_t verified_epoch=0;\n"
               <<"static std::uint64_t verified_bits["<<words<<"]{};\n"
-              <<"const auto verify=[&](std::size_t w,std::uint64_t mask,std::initializer_list<std::uint8_t> bytes){\n"
-              <<"if(fast){const auto epoch=m.exec_epoch();if(verified_epoch!=epoch){std::memset(verified_bits,0,sizeof(verified_bits));verified_epoch=epoch;}else if(verified_bits[w]&mask)return;}\n"
-              <<"if(wr::check_code_cached(m,s.eip,bytes) && fast)verified_bits[w]|=mask;};\n"
-              <<"for(;;){switch(s.eip) {\n"<<body.str()<<"default:return;\n}}}\n"
+              <<"for(;;) {\n"
+              <<"if(fast){const auto epoch=m.exec_epoch();if(verified_epoch!=epoch){std::memset(verified_bits,0,sizeof(verified_bits));verified_epoch=epoch;}}\n"
+              <<"switch(s.eip) {\n"<<body.str()<<"default:return;\n}}}\n"
               <<"bool "<<name<<"(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) { wr::PageSliceRun run{};run.limit=1;"<<name<<"_slice(s,m,budget,run);return run.completed!=0; }\n";
         files[name+".cpp"]=source.str();dispatch<<"void "<<name<<"_slice(wr::Cpu&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&);\n";cmake<<name<<".cpp\n";
     }
