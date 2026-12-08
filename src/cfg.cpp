@@ -433,6 +433,15 @@ struct CallbackImport {
     unsigned argument{};
 };
 
+bool is_msvc_crt_dll(std::string_view dll) {
+    return dll == "msvcrt.dll" || dll == "msvcr70.dll" || dll == "msvcr71.dll" ||
+           dll == "msvcr80.dll" || dll == "msvcr90.dll" || dll == "msvcr100.dll" ||
+           dll == "msvcr110.dll" || dll == "msvcr120.dll" || dll == "ucrtbase.dll" ||
+           dll == "msvcr70d.dll" || dll == "msvcr71d.dll" || dll == "msvcr80d.dll" ||
+           dll == "msvcr90d.dll" || dll == "msvcr100d.dll" || dll == "msvcr110d.dll" ||
+           dll == "msvcr120d.dll";
+}
+
 std::map<Address, CallbackImport> callback_imports(const Image& image) {
     std::map<Address, CallbackImport> imports;
     using Kind = CallbackImport::Kind;
@@ -452,17 +461,18 @@ std::map<Address, CallbackImport> callback_imports(const Image& image) {
         if(!initializer && !invalid_parameter && !purecall && !crt_signal && !crt_sort && !crt_thread && !win32_thread && !waveform && !winsock && !winhttp_status && !dsound_enum && !dbghelp_enum && entry.name!="QueueUserAPC")continue;
         auto dll = entry.dll;
         for (auto& c : dll) c = char(std::tolower(static_cast<unsigned char>(c)));
-        if (initializer && dll == "msvcr80.dll")
+        const bool crt_dll = is_msvc_crt_dll(dll);
+        if (initializer && crt_dll)
             imports.emplace(entry.iat,CallbackImport{&entry,Kind::initializer});
         else if (winhttp_status && dll == "winhttp.dll")
             imports.emplace(entry.iat,CallbackImport{&entry,Kind::winhttp_status,1});
-        else if (invalid_parameter && dll == "msvcr80.dll")
+        else if (invalid_parameter && crt_dll)
             imports.emplace(entry.iat,CallbackImport{&entry,Kind::invalid_parameter});
-        else if (purecall && dll == "msvcr80.dll")
+        else if (purecall && crt_dll)
             imports.emplace(entry.iat,CallbackImport{&entry,Kind::purecall});
-        else if (crt_signal && dll == "msvcr80.dll")
+        else if (crt_signal && crt_dll)
             imports.emplace(entry.iat,CallbackImport{&entry,Kind::crt_signal,1});
-        else if (crt_sort && dll == "msvcr80.dll")
+        else if (crt_sort && crt_dll)
             imports.emplace(entry.iat,CallbackImport{&entry,Kind::crt_sort,3});
         else if (dsound_enum && dll == "dsound.dll")
             imports.emplace(entry.iat,CallbackImport{&entry,Kind::directsound_enum});
@@ -474,7 +484,7 @@ std::map<Address, CallbackImport> callback_imports(const Image& image) {
             imports.emplace(entry.iat,CallbackImport{&entry,Kind::winsock_completion,entry.name=="WSARecv"?6u:8u});
         else if (waveform && dll=="winmm.dll")
             imports.emplace(entry.iat,CallbackImport{&entry,Kind::wave_callback,3});
-        else if ((crt_thread && dll == "msvcr80.dll") || (win32_thread && dll == "kernel32.dll"))
+        else if ((crt_thread && crt_dll) || (win32_thread && dll == "kernel32.dll"))
             imports.emplace(entry.iat,CallbackImport{&entry,Kind::thread_start,entry.name=="_beginthread"?0u:2u});
     }
     return imports;
@@ -663,7 +673,7 @@ bool is_handler3_prolog(const Image& image,Address target) {
     if(!import || import->name!="_except_handler3")return false;
     auto dll=import->dll;
     for(auto& character:dll)character=char(std::tolower(static_cast<unsigned char>(character)));
-    return dll=="msvcr80.dll";
+    return is_msvc_crt_dll(dll);
 }
 
 std::vector<std::pair<Address,const char*>> handler3_funclets(
@@ -1028,8 +1038,11 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
                     if(!proven.emplace(site.invocation,target).second)continue;
                     leaders.insert(target);
                     g.function_candidates.insert(target);
-                    edge(site.invocation,target,"forwarded_member_callback_static",
-                         "argument "+std::to_string(argument)+" at "+hex(pc)+", store "+hex(site.store));
+                    edge(site.invocation,target,
+                         site.member?"forwarded_member_callback_static":"forwarded_callback_static",
+                         site.member
+                             ?"argument "+std::to_string(argument)+" at "+hex(pc)+", store "+hex(site.store)
+                             :"argument "+std::to_string(argument)+" at "+hex(pc));
                     added=true;
                 }
             }

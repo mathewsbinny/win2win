@@ -164,6 +164,42 @@ class Frontend(unittest.TestCase):
                 graph = json.loads(self.invoke('cfg', image).stdout)
                 self.assertFalse(any(e['kind'] == 'crt_initializer_static' for e in graph['edges']))
                 self.assertNotIn(0x401030, graph['function_candidates'])
+
+    def test_crt_initializer_discovery_across_crt_dlls(self):
+        for dll, expected in (
+            (b'msvcrt.dll', True),
+            (b'MSVCR90.DLL', True),
+            (b'msvcr100.dll', True),
+            (b'msvcr120.dll', True),
+            (b'ucrtbase.dll', True),
+            (b'notacrt.dll', False),
+        ):
+            with self.subTest(dll=dll):
+                image = with_crt_initializers(via_thunk=False, symbol=b'_initterm')
+                image[0x460:0x480] = (dll + b'\0').ljust(32, b'\0')
+                graph = json.loads(self.invoke('cfg', image).stdout)
+                targets = [e['to'] for e in graph['edges'] if e['kind'] == 'crt_initializer_static']
+                self.assertEqual(targets, [0x401030, 0x401040] if expected else [])
+
+    def test_forwarded_direct_callback_discovery(self):
+        # Caller at 0x401000: push 0x401030; call 0x401010; ret
+        caller = bytes.fromhex('6830104000 e806000000 c3').ljust(0x10, b'\xcc')
+        cases = (
+            # push ebp; mov ebp, esp; call dword ptr [ebp+8]; pop ebp; ret 4
+            ('ehvec_style', '55 89e5 ff5508 5d c20400', True),
+            # push ebp; mov ebp, esp; mov fs:[0], esp; call dword ptr [ebp+8]; pop ebp; ret 4
+            ('with_teb_write', '55 89e5 64892500000000 ff5508 5d c20400', True),
+            # ret 4 (does not invoke argument)
+            ('unused_arg', 'c20400', False),
+        )
+        for name, helper_hex, expected in cases:
+            with self.subTest(name=name):
+                helper = bytes.fromhex(helper_hex).ljust(0x20, b'\xcc')
+                code = caller + helper + b'\xc3'  # callback at 0x401030
+                graph = self.cfg(code.hex())
+                targets = [e['to'] for e in graph['edges'] if e['kind'] == 'forwarded_callback_static']
+                self.assertEqual(targets, [0x401030] if expected else [])
+                self.assertEqual(0x401030 in graph['function_candidates'], expected)
     def test_indirect_is_unresolved(self):
         j=self.cfg('ffe0');self.assertEqual(j['edges'][0]['kind'],'jump_indirect');self.assertIsNone(j['edges'][0]['to'])
 

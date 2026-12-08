@@ -31,6 +31,7 @@ struct State {
 
 struct Site {
     Address invocation, store;
+    bool member{true};
     auto operator<=>(const Site&) const = default;
 };
 
@@ -109,6 +110,8 @@ bool write_register(State& state, ZydisRegister name, Value value) {
 
 bool write(State& state, const Instruction& ins, const ZydisDecodedOperand& operand, Value value) {
     if (operand.type == ZYDIS_OPERAND_TYPE_MEMORY) {
+        if (operand.mem.segment == ZYDIS_REGISTER_FS || operand.mem.segment == ZYDIS_REGISTER_GS)
+            return true;
         write_memory(state, address(state, ins, operand), std::max(1u, unsigned(operand.size) / 8),
                      operand.size == 32 ? value : Value{}, ins.address);
         return true;
@@ -194,7 +197,8 @@ std::set<Site> trace(const Graph& graph, Address entry, unsigned argument) {
         if (ins.flow == Flow::call && !ins.target) {
             if (ins.decoded.meta.branch_type != ZYDIS_BRANCH_TYPE_FAR) {
                 const auto value = read(state, ins, ins.operands[0]);
-                if (value.kind == ValueKind::member) sites.insert({ins.address, value.store});
+                if (value.kind == ValueKind::member) sites.insert({ins.address, value.store, true});
+                else if (value.kind == ValueKind::callback) sites.insert({ins.address, ins.address, false});
             }
             continue;
         }
