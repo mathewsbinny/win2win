@@ -26,6 +26,7 @@ struct Object {
     Kind kind;
     Native host;
     U32 references{1};
+    U32 guest_window{};
 };
 
 class Dxgi {
@@ -246,7 +247,12 @@ class Dxgi {
         IDXGISwapChain* chain=nullptr;
         const auto status=factory.CreateSwapChain(host_device,&description,&chain);
         Native host(chain);
-        p.memory.store(output,SUCCEEDED(status)?wrap(Kind::swap_chain,std::move(host)):0,32);
+        U32 token=0;
+        if(SUCCEEDED(status)) {
+            token=wrap(Kind::swap_chain,std::move(host));
+            objects.at(token).guest_window=guest.window;
+        }
+        p.memory.store(output,token,32);
         return status;
     }
 
@@ -281,7 +287,25 @@ class Dxgi {
         return status;
     }
 
-    U32 swap_method(IDXGISwapChain& chain,unsigned slot) {
+    U32 swap_desc(const Object& object,IDXGISwapChain& chain) {
+        const auto output=p.argument(1);
+        if(!output)return DXGI_ERROR_INVALID_CALL;
+        p.memory.check(output,60,Memory::Write);
+        DXGI_SWAP_CHAIN_DESC desc{};
+        const auto status=chain.GetDesc(&desc);
+        if(FAILED(status))return status;
+        struct GuestSwapChain {
+            DXGI_MODE_DESC mode;
+            DXGI_SAMPLE_DESC sample;
+            U32 usage,buffers,window,windowed,effect,flags;
+        } guest{desc.BufferDesc,desc.SampleDesc,desc.BufferUsage,desc.BufferCount,
+                object.guest_window,U32(desc.Windowed),U32(desc.SwapEffect),desc.Flags};
+        static_assert(sizeof(guest)==60);
+        p.memory.copy_in(output,std::span(reinterpret_cast<const std::uint8_t*>(&guest),sizeof(guest)));
+        return status;
+    }
+
+    U32 swap_method(const Object& object,IDXGISwapChain& chain,unsigned slot) {
         switch(slot) {
         case 8:return chain.Present(p.argument(1),p.argument(2));
         case 9:return back_buffer(chain);
@@ -295,6 +319,7 @@ class Dxgi {
             return status;
         }
         case 11:return fullscreen_state(chain);
+        case 12:return swap_desc(object,chain);
         case 13:return chain.ResizeBuffers(p.argument(1),p.argument(2),p.argument(3),
                                            DXGI_FORMAT(p.argument(4)),p.argument(5));
         case 14: {
@@ -303,6 +328,25 @@ class Dxgi {
             p.memory.copy_out(p.argument(1),std::span(reinterpret_cast<std::uint8_t*>(&desc),sizeof(desc)));
             const auto status=chain.ResizeTarget(&desc);
             check_gui_callback_failure(*p.gui());
+            return status;
+        }
+        case 15: {
+            const auto output=p.argument(1);
+            if(!output)return DXGI_ERROR_INVALID_CALL;
+            p.memory.check(output,4,Memory::Write);
+            IDXGIOutput* display=nullptr;
+            const auto status=chain.GetContainingOutput(&display);
+            Native host(display);
+            p.memory.store(output,SUCCEEDED(status) && display?wrap(Kind::output,std::move(host)):0,32);
+            return status;
+        }
+        case 17: {
+            const auto output=p.argument(1);
+            if(!output)return DXGI_ERROR_INVALID_CALL;
+            p.memory.check(output,4,Memory::Write);
+            UINT count=0;
+            const auto status=chain.GetLastPresentCount(&count);
+            if(SUCCEEDED(status))p.memory.store(output,count,32);
             return status;
         }
         default:throw GuestFault(FaultKind::unsupported,p.cpu.eip,"DXGI swap-chain method unavailable");
@@ -332,7 +376,7 @@ class Dxgi {
             if(slot==8)return associate(host);
             if(slot==10)return create_swap_chain(host);
         }
-        if(kind==Kind::swap_chain)return swap_method(*static_cast<IDXGISwapChain*>(object.host.get()),slot);
+        if(kind==Kind::swap_chain)return swap_method(object,*static_cast<IDXGISwapChain*>(object.host.get()),slot);
         if(kind==Kind::adapter) {
             auto& host=*static_cast<IDXGIAdapter*>(object.host.get());
             if(slot==7)return enumerate_output(host,p.argument(1),p.argument(2));
@@ -343,6 +387,7 @@ class Dxgi {
             if(slot==7)return describe_output(host,p.argument(1));
             if(slot==8)return mode_list(host);
             if(slot==9)return closest_mode(host);
+            if(slot==10)return host.WaitForVBlank();
         }
         throw GuestFault(FaultKind::unsupported,p.cpu.eip,"DXGI method is outside the implemented bridge");
     }
