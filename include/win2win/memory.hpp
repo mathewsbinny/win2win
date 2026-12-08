@@ -69,6 +69,7 @@ private:
     std::map<U32,Region> regions_;
     std::vector<PageEntry> page_table_{PAGE_COUNT};
     mutable std::recursive_mutex mutex_;
+    bool single_threaded_{false};
     void sync_page_table(const Region& r,std::size_t first,std::size_t last) {
         if((r.base&(PAGE-1))!=0)return;
         const std::size_t base_page=std::size_t(r.base>>12);
@@ -138,7 +139,17 @@ private:
         if(w!=8 && w!=16 && w!=32)throw std::runtime_error("unsupported memory width");
     }
 public:
-    auto lock() { return std::unique_lock<std::recursive_mutex>(mutex_); }
+    struct Guard {
+        std::recursive_mutex* m{};
+        explicit Guard(std::recursive_mutex* mutex) noexcept : m(mutex) { if(m)m->lock(); }
+        Guard(Guard&& other) noexcept : m(std::exchange(other.m,nullptr)) {}
+        Guard& operator=(const Guard&) = delete;
+        ~Guard() { if(m)m->unlock(); }
+        std::recursive_mutex* mutex() const noexcept { return m; }
+        bool owns_lock() const noexcept { return m!=nullptr; }
+    };
+    void set_single_threaded(bool enabled) noexcept { single_threaded_=enabled; }
+    Guard lock() { return Guard(single_threaded_?nullptr:&mutex_); }
     bool available(U32 base,std::size_t size) {
         auto guard=lock();bounds(base,size);if(!size)return false;
         auto it=regions_.lower_bound(base);
@@ -408,6 +419,20 @@ public:
         }
         validate(base,n,Execute);
         spans(base,n,[&](Page& p,std::size_t off,std::size_t len,std::size_t done,U32){std::copy_n(p.bytes()+off,len,bytes.data()+done);});
+    }
+    bool verify_code(U32 base,std::span<const std::uint8_t> expected) {
+        auto guard=lock();
+        const std::size_t n=expected.size();
+        if(n && n<=PAGE) {
+            const std::size_t off=base&(PAGE-1);
+            const auto& entry=page_table_[base>>12];
+            if(entry.data && (entry.permissions&Execute) && off+n<=entry.valid_bytes)
+                return std::memcmp(entry.data+off,expected.data(),n)==0;
+        }
+        std::array<std::uint8_t,15> actual{};
+        validate(base,n,Execute);
+        spans(base,n,[&](Page& p,std::size_t off,std::size_t len,std::size_t done,U32){std::copy_n(p.bytes()+off,len,actual.data()+done);});
+        return std::memcmp(actual.data(),expected.data(),n)==0;
     }
     U32 load(U32 a,unsigned w) {
         auto guard=lock();width_check(w);

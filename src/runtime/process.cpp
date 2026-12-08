@@ -125,6 +125,7 @@ Process::Process(StepFunction step,ProcessOptions opts,HotBlockFunction hot_step
         throw std::runtime_error("guest processor count must be between 1 and 32");
     set_guest_process_affinity_mask(guest_system_affinity_mask());
     options.data_root=std::filesystem::canonical(options.data_root);
+    memory.set_single_threaded(true);
     if(!options.profile_root.empty()) {
         std::filesystem::create_directories(options.profile_root);
         options.profile_root=std::filesystem::canonical(options.profile_root);
@@ -681,8 +682,9 @@ void Process::step_guest(std::optional<U32>& previous_pc,const char* failure,
         record_guest_instruction(hot.last_pc);
     };
     try {
-        if(allow_hot_block && hot_step_ && !has_runnable_guest_worker() &&
+        if(allow_hot_block && hot_step_ &&
            std::binary_search(hot_entries_.begin(),hot_entries_.end(),pc) &&
+           !has_runnable_guest_worker() &&
            !has_pending_io() && !(wave_audio_ && wave_audio_->has_pending_buffers())) {
             const auto watch=pending_first_hits_.lower_bound(pc);
             hot.stop_before=watch==pending_first_hits_.end()?0:*watch;
@@ -1272,16 +1274,17 @@ U32 Process::run() {
     }
     std::optional<U32> previous_pc;
     constexpr U32 parked_poll_interval=64;
+    bool workers_may_be_runnable=true;
     while(!exited_ && cpu.eip!=PROCESS_RETURN) {
-        if(!main_thread_settings_.com_apartment_threaded && pump_guest_apartment()) continue;
+        if(!main_thread_settings_.com_calls.empty() && !main_thread_settings_.com_apartment_threaded && pump_guest_apartment()) continue;
         tick(budget,cpu.eip);
         const bool api_dispatched=dispatch_api();
-        if(api_dispatched)previous_pc.reset();
+        if(api_dispatched){previous_pc.reset();workers_may_be_runnable=true;}
         else step_guest(previous_pc,"untranslated instruction target",{},true);
         if(live_workers_) {
-            if(api_dispatched || has_runnable_guest_worker() || ++parked_poll_counter_>=parked_poll_interval) {
+            if(workers_may_be_runnable || ++parked_poll_counter_>=parked_poll_interval) {
                 parked_poll_counter_=0;
-                schedule_guest_worker();
+                workers_may_be_runnable=schedule_guest_worker();
             }
         }
     }
