@@ -24,8 +24,9 @@ coverage, import-inventory, single-file lifting, and complete-project generation
    control-flow class, direct targets, and import slots.
 3. `src/cfg.cpp` discovers blocks from the selected entry point and explicit or
    image-derived roots. It performs bounded indirect-flow recovery, recognizes
-   guarded jump tables and known compiler exception patterns, and retains
-   unresolved edges, exhausted budgets, and diagnostics in the graph.
+   guarded jump tables, multi-CRT initializer/callback imports, direct and
+   member-forwarded stack callbacks, and known compiler exception patterns, and
+   retains unresolved edges, exhausted budgets, and diagnostics in the graph.
 4. `src/lift.cpp` emits checked C++ and a CMake project. Large programs are split
    by guest code page to bound native compiler memory. Generated manifests record
    input hashes, modules, roots, partial-mode status, and byte-guard policy.
@@ -47,10 +48,14 @@ with those admitted during analysis. Direct calls and branches stay in compiled
 dispatch. Indirect transfers are validated against generated targets; unknown
 destinations stop with a typed guest fault.
 
-`wr::Memory` is a sparse, page-based 4 GiB guest address space. Reservations,
+`wr::Memory` is a sparse, page-based 4 GiB guest address space backed by a
+flat 4 GiB page-pointer table (`1,048,576` entries) synchronized on reservation,
+commit, protection, decommit, and release. Single-page accesses use O(1) table
+lookup and permission checks under the memory lock, while cross-page and
+non-page-aligned accesses fall back to full region validation. Reservations,
 commit state, permissions, wraparound, and cross-page access are checked. Guest
-addresses are never exposed as host pointers; API bridges validate and copy guest
-data at the boundary.
+addresses are never exposed as host pointers; API bridges validate and copy
+guest data at the boundary.
 
 ## Process and compatibility runtime
 
@@ -108,7 +113,11 @@ inventory in [manifest.md](manifest.md).
 - `src/pe*.cpp`, `src/resources.cpp`: PE image and module validation.
 - `src/x86.cpp`, `src/cfg.cpp`: decoding and control-flow recovery.
 - `src/lift.cpp`: C++ and generated-project emission.
-- `src/runtime/`: compatibility runtime and host API backends.
+- `src/runtime/`: modular compatibility runtime and host API backends
+  (`process.cpp`, `win32_common.hpp`, `win32.cpp`, `win32_files.cpp`,
+  `win32_sync.cpp`, `win32_threads.cpp`, `win32_crt.cpp`, `direct3d11.cpp`,
+  `d3dx_textures.cpp`, `dxgi.cpp`, `direct3d9.cpp`, `directdraw.cpp`,
+  `directsound.cpp`, `directinput8.cpp`, `gui.cpp`, and networking/COM layers).
 - `tests/`: unit, conformance, fixture, and platform-boundary tests.
 - `tools/`: project creation, validation, and Windows build drivers.
 - `verification/`: scoped machine-readable evidence and source hashes.

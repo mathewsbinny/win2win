@@ -73,6 +73,7 @@ Use a generated project for a runnable target route:
 win2win project input.exe generated/project \
   --max-instructions 1000000 \
   --seed 0x00401000
+# For large seed lists (hundreds/thousands of seeds), pass --seed-file seeds.txt
 cmake -S generated/project -B generated/build
 cmake --build generated/build --config Release
 ```
@@ -99,8 +100,10 @@ regresses the route.
 
 ## 5. Use the one-command development loop
 
-`tools/dev_loop.py` synchronizes runtime content, regenerates changed pages,
-builds, runs, retains a JSON report, and prints a compact summary.
+`tools/dev_loop.py` synchronizes runtime content, regenerates changed pages
+(automatically spilling profiles larger than 256 seeds to `--seed-file` to
+avoid Windows command-line length limits), builds, runs, retains a JSON report,
+and prints a compact summary.
 
 ```sh
 python tools/dev_loop.py \

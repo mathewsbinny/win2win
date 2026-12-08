@@ -1,15 +1,43 @@
-# Current status (2026-12-07)
+# Current status (2026-12-08)
 
 Windows x64 is the primary target. A private target-derived executable has been
 generated, linked, and inspected as AMD64/PE32+. It was generated without partial
 mode; target binaries and identifying build details remain local.
 
 Actual private-target execution on native Windows is now verified, but no game
-is claimed playable. The current BFBC2 checkpoint creates a native window,
-runs seven cooperative guest workers, reaches DXGI/D3D11 resource setup and
-executes more than 1.1 billion translated guest instructions. It stops on an
-untranslated audio-worker target before a present or game-generated frame.
+is claimed playable. The latest completed BFBC2 checkpoint creates a native
+window, runs cooperative guest workers (up to 7–8 active threads), exercises
+DirectInput device enumeration/acquisition, DirectSound initialization, and
+DXGI/D3D11 device, swap-chain, shader, buffer, texture, view, and state setup,
+and executes more than 1.55 billion translated guest instructions (4.4M+ API
+calls, with 4.88M hot-block runs when workers are parked). It still stops on an
+untranslated service/vtable target before a present or game-generated frame.
 Responsive player control has not been demonstrated.
+
+## Recent architecture, CFG, and runtime improvements
+
+- **Modular runtime translation units:** Deduplicated shared Win32 helpers into
+  `src/runtime/win32_common.hpp`, split `src/runtime/win32.cpp` into focused
+  modules (`win32_files.cpp`, `win32_sync.cpp`, `win32_threads.cpp`, and
+  `win32_crt.cpp` with parameterized CRT module registration), and separated
+  `ID3D11Device` / `ID3D11DeviceContext` (including draw/upload/state bridges)
+  out of `d3dx_textures.cpp` into `src/runtime/direct3d11.cpp`.
+- **Generalized CFG pattern recovery:** Extended `src/cfg.cpp` and
+  `src/cfg_forwarded_callbacks.hpp` to recognize `_initterm` and CRT callback
+  imports across standard MSVC CRT DLL names (`msvcrt.dll`, `msvcr70–120.dll`,
+  `ucrtbase.dll`) and to recover direct stack-forwarded callbacks (such as
+  `__ehvec_ctor`/`__ehvec_dtor` immediate callbacks, preserving stack tracking
+  across TEB `fs:[0]` writes).
+- **Large-profile tooling:** Added `--seed-file <path>` in `src/main.cpp` and
+  automatic spillover in `tools/dev_loop.py` to avoid Windows command-line
+  length limits on profiles with thousands of seeds.
+- **Hot-loop performance (preserving Verification Mode):** Added a flat 4 GiB
+  page-pointer table in `include/win2win/memory.hpp` for O(1) single-page
+  `load`/`store`/`fetch`/`check` fast paths, allowed hot blocks to run while
+  workers are parked, throttled parked-worker polling in `Process::run()` when
+  no workers are runnable (while still waking immediately on any API call), and
+  short-circuited `Process::dispatch_api()` with an O(1) thunk-range check.
+- **Verification:** Full native Windows CTest suite passes (`20/20`).
 
 The optional ReAgent control-plane integration now imports Win2Win function
 indexes and CFG evidence without relabeling lifted code as decompiler output. It
