@@ -73,10 +73,13 @@ def sync_generated(staging: Path, destination: Path) -> dict[str, list[str]]:
     return {'changed': changed, 'unchanged': unchanged, 'removed': removed}
 
 
+INLINE_SEED_LIMIT = 256
+
+
 def generator_command(tool: Path, executable: Path, staging: Path, modules: list[Path],
                       seeds: list[int], maximum: int | None, hot_blocks: list[int],
                       trap_unsupported: bool, discover_object_tables: bool,
-                      extra: list[str]) -> list[str]:
+                      extra: list[str], seed_file: Path | None = None) -> list[str]:
     command = [str(tool), 'project', str(executable), str(staging)]
     for module in modules:
         command += ['--module', str(module)]
@@ -86,8 +89,11 @@ def generator_command(tool: Path, executable: Path, staging: Path, modules: list
         command.append('--trap-unsupported')
     if discover_object_tables:
         command.append('--discover-object-tables')
-    for seed in seeds:
-        command += ['--seed', hex(seed)]
+    if seed_file is not None:
+        command += ['--seed-file', str(seed_file)]
+    else:
+        for seed in seeds:
+            command += ['--seed', hex(seed)]
     for address in sorted(set(hot_blocks)):
         command += ['--hot-block', hex(address)]
     command += extra
@@ -100,10 +106,15 @@ def generate(tool: Path, executable: Path, profile: Path, project: Path,
              extra: list[str] | None = None) -> dict[str, list[str]]:
     seeds = profile_seeds(profile, executable)
     project.parent.mkdir(parents=True, exist_ok=True)
-    staging = project.parent / f'.{project.name}.staging-{uuid.uuid4().hex}'
+    token = uuid.uuid4().hex
+    staging = project.parent / f'.{project.name}.staging-{token}'
+    seed_file: Path | None = None
+    if len(seeds) > INLINE_SEED_LIMIT:
+        seed_file = project.parent / f'.{project.name}.seeds-{token}.txt'
+        seed_file.write_text(''.join(f'{hex(seed)}\n' for seed in seeds), encoding='utf-8')
     command = generator_command(tool, executable, staging, modules, seeds, maximum,
                                 hot_blocks, trap_unsupported, discover_object_tables,
-                                extra or [])
+                                extra or [], seed_file=seed_file)
     try:
         result = subprocess.run(command)
         if result.returncode:
@@ -112,6 +123,8 @@ def generate(tool: Path, executable: Path, profile: Path, project: Path,
     finally:
         if staging.exists():
             shutil.rmtree(staging)
+        if seed_file is not None and seed_file.exists():
+            seed_file.unlink()
 
 
 def configure(cmake: str, project: Path, build: Path, source: Path,

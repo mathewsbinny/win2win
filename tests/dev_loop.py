@@ -85,6 +85,34 @@ class DevLoopTests(unittest.TestCase):
             self.assertEqual(dev_loop.build_project('cmake', build, 'RelWithDebInfo', 3), runner)
         run.assert_called_once()
 
+    def test_large_seed_profile_uses_seed_file_and_cleans_up(self):
+        executable, profile = self.root / 'input.exe', self.root / 'profile.json'
+        project = self.root / 'project'
+        executable.write_bytes(b'input')
+        digest = hashlib.sha256(b'input').hexdigest()
+        seeds = [0x401000 + i * 16 for i in range(dev_loop.INLINE_SEED_LIMIT + 50)]
+        profile.write_text(json.dumps({'schema': 'win2win.runtime-profile.v1',
+                                       'sha256': digest, 'seeds': seeds}))
+        seen_seed_file = []
+
+        def fake_run(command):
+            self.assertIn('--seed-file', command)
+            self.assertNotIn('--seed', command)
+            seed_path = Path(command[command.index('--seed-file') + 1])
+            seen_seed_file.append(seed_path)
+            lines = seed_path.read_text(encoding='utf-8').splitlines()
+            self.assertEqual([int(line, 0) for line in lines], seeds)
+            staging = Path(command[3])
+            staging.mkdir(parents=True, exist_ok=True)
+            (staging / 'main.cpp').write_text('int main() { return 0; }\n', encoding='utf-8')
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(dev_loop.subprocess, 'run', side_effect=fake_run):
+            changes = dev_loop.generate(Path('win2win'), executable, profile, project, [], None, [])
+        self.assertEqual(changes['changed'], ['main.cpp'])
+        self.assertEqual(len(seen_seed_file), 1)
+        self.assertFalse(seen_seed_file[0].exists())
+
 
 if __name__ == '__main__':
     unittest.main()

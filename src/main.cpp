@@ -22,6 +22,20 @@ std::uint32_t number(const std::string& value) {
     if(used!=value.size() || n>std::numeric_limits<std::uint32_t>::max())throw std::runtime_error("invalid 32-bit number");return std::uint32_t(n);
 }
 
+void load_seed_file(const std::string& path,std::set<wr::Address>& seeds) {
+    std::ifstream input(path);
+    if(!input)throw std::runtime_error("cannot open seed file: "+path);
+    std::string line;
+    while(std::getline(input,line)) {
+        const auto comment=line.find('#');
+        if(comment!=std::string::npos)line.erase(comment);
+        const auto first=line.find_first_not_of(" \t\r\n");
+        if(first==std::string::npos)continue;
+        const auto last=line.find_last_not_of(" \t\r\n");
+        seeds.insert(number(line.substr(first,last-first+1)));
+    }
+}
+
 void write_report(const std::string& output,std::string_view text) {
     if(!output.empty()) {
         wr::write_file(output,std::string(text));
@@ -148,7 +162,7 @@ int main(int argc,char** argv) {
         if(_setmode(_fileno(stdout),_O_BINARY)==-1)throw std::runtime_error("cannot set binary stdout");
 #endif
         if(argc==2 && std::string(argv[1])=="--version"){std::cout<<"Win2Win 0.2.0-runtime-experimental (Zydis 4.1.1)\n";return 0;}
-        if(argc<3){std::cerr<<"usage: win2win analyze|cfg|lift|dump-image|coverage|imports|project <input.exe> [output] [--entry 0xVA] [--max-instructions N] [--name identifier] [--entry-only] [--discover-object-tables] [--seed 0xVA] [--hot-block 0xVA] [--trap-unsupported] [--module helper.dll]\n";return 2;}
+        if(argc<3){std::cerr<<"usage: win2win analyze|cfg|lift|dump-image|coverage|imports|project <input.exe> [output] [--entry 0xVA] [--max-instructions N] [--name identifier] [--entry-only] [--discover-object-tables] [--seed 0xVA] [--seed-file path] [--hot-block 0xVA] [--trap-unsupported] [--module helper.dll]\n";return 2;}
         const std::string command=argv[1];
         if(command!="analyze" && command!="cfg" && command!="lift" && command!="dump-image" && command!="coverage" && command!="imports" && command!="project")throw std::runtime_error("unknown command");
         const auto image=wr::Image::load(argv[2]);auto entry=image.entry;std::uint32_t budget=1000000;bool image_roots=true,partial=false,object_tables=false;
@@ -161,11 +175,12 @@ int main(int argc,char** argv) {
             if(arg=="--trap-unsupported"){partial=true;continue;}
             if(arg=="--entry-only"){image_roots=false;continue;}
             if(arg=="--discover-object-tables"){object_tables=true;continue;}
-            if(arg=="--entry" || arg=="--max-instructions" || arg=="--name" || arg=="--seed" || arg=="--hot-block" || arg=="--module") {
+            if(arg=="--entry" || arg=="--max-instructions" || arg=="--name" || arg=="--seed" || arg=="--seed-file" || arg=="--hot-block" || arg=="--module") {
                 if(n+1>=argc)throw std::runtime_error("option requires a value: "+arg);
                 const std::string value=argv[++n];
                 if(arg=="--module")module_paths.emplace_back(value);
                 else if(arg=="--seed")seeds.insert(number(value));
+                else if(arg=="--seed-file")load_seed_file(value,seeds);
                 else if(arg=="--hot-block") {
                     if(command!="project")throw std::runtime_error("--hot-block requires project");
                     hot_entries.insert(number(value));

@@ -753,4 +753,13 @@ class Frontend(unittest.TestCase):
         put32(b,0x480,0x402100)
         self.assertIn('TLS callback is not file-backed executable code',self.invoke('cfg',b,expected=1).stderr)
 
+    def test_seed_file_discovers_entries_and_rejects_bad_input(self):
+        image = make_pe(bytes.fromhex('c3 90 c3 90 c3'))
+        seed_file = self.path / 'seeds.txt'
+        seed_file.write_text('# comment\n\n  0x401002  # inline comment\n4198404\n', encoding='utf-8')
+        report = json.loads(self.invoke('cfg', image, '--seed-file', seed_file).stdout)
+        self.assertEqual(report['roots'], [0x401000, 0x401002, 0x401004])
+        missing = self.path / 'missing-seeds.txt'
+        self.assertIn('cannot open seed file', self.invoke('cfg', image, '--seed-file', missing, expected=1).stderr)
+
 if __name__=='__main__': unittest.main(verbosity=2)
