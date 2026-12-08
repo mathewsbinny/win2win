@@ -36,7 +36,21 @@ Responsive player control has not been demonstrated.
   `load`/`store`/`fetch`/`check` fast paths, allowed hot blocks to run while
   workers are parked, throttled parked-worker polling in `Process::run()` when
   no workers are runnable (while still waking immediately on any API call), and
-  short-circuited `Process::dispatch_api()` with an O(1) thunk-range check.
+  short-circuited `Process::dispatch_api()` with an O(1) thunk-range check
+  (verified ~2.15× wall-time speedup on BFBC2 checkpoints).
+- **D3D11/DXGI, DirectSound, Input, and Profile Isolation:** Raised the live
+  D3D11 object cap to 65,536; added `CreateTexture3D`, buffer/3D-texture SRVs,
+  `CreateGeometryShader`/`CreateComputeShader`/`CheckFormatSupport`, and
+  `IDXGISwapChain::GetDesc`/`GetContainingOutput`/`GetLastPresentCount` +
+  `IDXGIOutput::WaitForVBlank`; added DirectSound8 COM interfaces
+  (`IDirectSound8`, `IDirectSoundBuffer8`, `IDirectSoundNotify`,
+  `IDirectSound3DListener`, `IDirectSound3DBuffer`, `SetSpeakerConfig`); added
+  Win32 cursor/capture/keyboard state bridges (`GetKeyboardState`,
+  `GetKeyNameTextA`, `GetCapture`/`SetCapture`/`ReleaseCapture`,
+  `TrackMouseEvent`, `SetCursorPos`) and DirectInput8 `SetEventNotification` +
+  axis properties; and added `--profile-root` to redirect `C:\Win2Win\Users\...`
+  and `C:\Win2Win\ProgramData\...` to an isolated writable profile directory
+  while keeping `--root` strictly read-only.
 - **Verification:** Full native Windows CTest suite passes (`20/20`).
 
 The optional ReAgent control-plane integration now imports Win2Win function
