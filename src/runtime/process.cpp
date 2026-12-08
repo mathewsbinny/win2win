@@ -114,9 +114,9 @@ struct Process::Worker {
     bool crt_basic{},close_crt_handle{};
 };
 
-Process::Process(StepFunction step,ProcessOptions opts,HotBlockFunction hot_step,std::span<const U32> hot_entries):
+Process::Process(StepFunction step,ProcessOptions opts,HotBlockFunction hot_step,std::span<const U32> hot_entries,PageSliceFunction slice_step):
     win32_(std::make_unique<Win32State>()),step_(step),hot_step_(opts.run_hot_blocks?hot_step:nullptr),
-    hot_entries_(hot_entries),options(std::move(opts)),budget(options.instruction_budget) {
+    slice_step_(slice_step),hot_entries_(hot_entries),options(std::move(opts)),budget(options.instruction_budget) {
     if(!step_)throw std::runtime_error("missing compiled dispatch function");
     if(!budget)throw std::runtime_error("instruction budget must be nonzero");
     if(!options.wait_budget_ms || options.wait_budget_ms==std::numeric_limits<U32>::max())
@@ -678,10 +678,11 @@ void Process::write_first_hit(std::ostream& out,const FirstHit& event) {
        <<",\"native_instructions\":"<<event.instruction<<'}';
 }
 
-void Process::step_guest(std::optional<U32>& previous_pc,const char* failure,
-                         std::optional<U32> callback_entry,bool allow_hot_block) {
+unsigned Process::step_guest(std::optional<U32>& previous_pc,const char* failure,
+                             std::optional<U32> callback_entry,bool allow_hot_block,unsigned max_steps) {
     const auto pc=cpu.eip;
     HotBlockRun hot{};
+    PageSliceRun slice{};
     const auto record_hot=[&] {
         if(!hot.completed)return;
         previous_pc=hot.last_pc;
@@ -689,6 +690,12 @@ void Process::step_guest(std::optional<U32>& previous_pc,const char* failure,
         hot_block_instructions_+=hot.completed;
         executed_instructions+=hot.completed-1;
         record_guest_instruction(hot.last_pc);
+    };
+    const auto record_slice=[&] {
+        if(!slice.completed)return;
+        previous_pc=slice.last_pc;
+        executed_instructions+=slice.completed-1;
+        record_guest_instruction(slice.last_pc);
     };
     try {
         if(allow_hot_block && hot_step_ &&
@@ -702,9 +709,35 @@ void Process::step_guest(std::optional<U32>& previous_pc,const char* failure,
                 hot_step_(cpu,memory,budget,hot);
                 if(hot.completed) {
                     record_hot();
-                    return;
+                    return hot.completed;
                 }
             }
+        }
+        unsigned slice_limit=1u;
+        if(max_steps>1u && slice_step_ && !hot_step_) {
+            slice_limit=max_steps;
+            if(!pending_first_hits_.empty()) {
+                const auto it=pending_first_hits_.lower_bound(pc&~4095u);
+                if(it!=pending_first_hits_.end() && (*it>>12)==(pc>>12))slice_limit=1u;
+            }
+            if(slice_limit>1u && next_progress_)
+                slice_limit=unsigned(std::min<std::uint64_t>(slice_limit,next_progress_-executed_instructions));
+            if(slice_limit>1u && diagnostics_)
+                slice_limit=std::min(slice_limit,unsigned(4096u-(executed_instructions&4095u)));
+            if(slice_limit>1u && has_pending_io())
+                slice_limit=std::min(slice_limit,unsigned(512u-(executed_instructions&511u)));
+        }
+        if(slice_limit>1u) {
+            slice.limit=slice_limit;
+            slice_step_(cpu,memory,budget,slice);
+            if(!slice.completed) {
+                GuestFault fault(FaultKind::untranslated,pc,failure);
+                fault.previous_guest_pc=previous_pc;
+                fault.callback_entry=callback_entry;
+                throw fault;
+            }
+            record_slice();
+            return slice.completed;
         }
         if(!step_(cpu,memory,budget)) {
             GuestFault fault(FaultKind::untranslated,pc,failure);
@@ -714,7 +747,8 @@ void Process::step_guest(std::optional<U32>& previous_pc,const char* failure,
         }
     } catch(const GuestFault& fault) {
         record_hot();
-        const auto fault_pc=hot.completed?cpu.eip:pc;
+        record_slice();
+        const auto fault_pc=(hot.completed || slice.completed)?cpu.eip:pc;
         auto& thread=*guest_thread_settings(0xfffffffeu);
         const auto guard=thread.stack_guard,sp=cpu.r[ESP];
         const auto access=fault.memory_access;
@@ -731,10 +765,11 @@ void Process::step_guest(std::optional<U32>& previous_pc,const char* failure,
         cpu.eip=fault_pc;
         dispatch_guest_stack_overflow(*this,fault);
         previous_pc.reset();
-        return;
+        return 1u;
     }
     previous_pc=pc;
     record_guest_instruction(pc);
+    return 1u;
 }
 
 void Process::record_guest_instruction(U32 pc) {
@@ -1192,7 +1227,7 @@ bool Process::run_worker_slice(U32 handle,Worker& worker) {
             }
         } else if(!exited_ && !worker.exit_code && cpu.eip!=WORKER_RETURN) {
             const U32 quantum=options.worker_quantum?options.worker_quantum:1u;
-            for(U32 step_i=0;step_i<quantum && !exited_ && !worker.exit_code && !worker.wait && cpu.eip!=WORKER_RETURN;++step_i) {
+            for(U32 step_i=0;step_i<quantum && !exited_ && !worker.exit_code && !worker.wait && cpu.eip!=WORKER_RETURN;) {
                 tick(budget,cpu.eip);
                 if(cpu.eip>=0xf0000000u && cpu.eip<next_thunk_) {
                     if(dispatch_api()) {
@@ -1203,7 +1238,7 @@ bool Process::run_worker_slice(U32 handle,Worker& worker) {
                     poll_async_io();
                     if(exited_)break;
                 }
-                step_guest(worker.previous_pc,"untranslated worker instruction");
+                step_i+=step_guest(worker.previous_pc,"untranslated worker instruction",{},false,quantum-step_i);
             }
         }
         if(!exited_ && (worker.exit_code || cpu.eip==WORKER_RETURN)) {
@@ -1298,7 +1333,7 @@ U32 Process::run() {
     bool workers_may_be_runnable=true;
     while(!exited_ && cpu.eip!=PROCESS_RETURN) {
         if(!main_thread_settings_.com_calls.empty() && !main_thread_settings_.com_apartment_threaded && pump_guest_apartment()) continue;
-        for(U32 step_i=0;step_i<quantum && !exited_ && cpu.eip!=PROCESS_RETURN;++step_i) {
+        for(U32 step_i=0;step_i<quantum && !exited_ && cpu.eip!=PROCESS_RETURN;) {
             if(step_i && !main_thread_settings_.com_calls.empty() && !main_thread_settings_.com_apartment_threaded)break;
             tick(budget,cpu.eip);
             if(cpu.eip>=0xf0000000u && cpu.eip<next_thunk_) {
@@ -1307,7 +1342,9 @@ U32 Process::run() {
                 poll_async_io();
                 if(exited_)break;
             }
-            step_guest(previous_pc,"untranslated instruction target",{},true);
+            const bool com_pending=!main_thread_settings_.com_calls.empty() && !main_thread_settings_.com_apartment_threaded;
+            const U32 slice_budget=com_pending?1u:(live_workers_?(quantum-step_i):256u);
+            step_i+=step_guest(previous_pc,"untranslated instruction target",{},true,slice_budget);
         }
         if(live_workers_ && !exited_) {
             if(workers_may_be_runnable || ++parked_poll_counter_>=parked_poll_interval) {
@@ -1564,7 +1601,7 @@ std::string Process::report(const char* instruction_map_sha256) const {
 }
 int run_program(int argc,char** argv,StepFunction step,const char* expected_sha256,
                 const char* instruction_map_sha256,std::span<const ModuleExpectation> expected_modules,
-                HotBlockFunction hot_step,std::span<const U32> hot_entries) {
+                HotBlockFunction hot_step,std::span<const U32> hot_entries,PageSliceFunction slice_step) {
     constexpr U32 fast_fail_status=0xc0000409u;
     std::unique_ptr<Process> process;std::string report_path;
     std::vector<std::filesystem::path> input_paths;
@@ -1714,7 +1751,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                 throw std::runtime_error("module SHA-256 does not match statically translated DLL: "+std::string(expected.name));
             modules.push_back({expected.name,digest,std::move(module).rebase(expected.base)});
         }
-        process=std::make_unique<Process>(step,options,hot_step,hot_entries);
+        process=std::make_unique<Process>(step,options,hot_step,hot_entries,slice_step);
         process->load(image,modules);
         running=true;
         const auto result=process->run();

@@ -13,4 +13,9 @@ inline bool check_code_cached(Memory& memory,U32 pc,std::initializer_list<std::u
         throw GuestFault(FaultKind::unsupported,pc,"self-modified code differs from its static translation");
     return cacheable;
 }
+struct PageSliceRun {
+    U32 last_pc{};
+    unsigned limit{},completed{};
+};
+using PageSliceFunction=void(*)(Cpu&,Memory&,std::uint64_t&,PageSliceRun&);
 }

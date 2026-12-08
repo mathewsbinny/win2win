@@ -850,11 +850,16 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             throw std::runtime_error("hot block requires at least two admitted straight-line instructions at "+hex(entry));
     }
     std::map<Address,std::ostringstream> chunks;std::map<Address,std::size_t> page_counts;std::map<Address,std::set<std::string>> declarations;std::set<Address> cpu_helper_pages;
-    for(const auto& [pc,i]:graph.instructions) {
+    for(auto it=graph.instructions.begin();it!=graph.instructions.end();++it) {
+        const auto pc=it->first;
+        const auto& i=it->second;
+        const auto next_it=std::next(it);
         std::string statement;
+        bool unsupported=false;
         try{statement=translate(i);}catch(const std::exception& e) {
             const auto why="cannot translate "+hex(pc)+" ("+i.text+"): "+e.what();
             if(!partial)throw std::runtime_error(why);
+            unsupported=true;
             statement="throw wr::GuestFault(wr::FaultKind::unsupported,s.eip,"+quote(why)+");";
         }
         const auto page=pc>>12;
@@ -894,7 +899,14 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         }
         if(i.flow==Flow::normal)body<<"s.eip="<<number(i.next())<<";\n";
         const auto body_str=body.str();
-        chunk<<"case "<<number(pc)<<": { if(!fast || !(verified_bits["<<word<<"]&"<<bit_mask<<"ull)){if(wr::check_code_cached(m,s.eip,{"<<bytes_str<<"}) && fast)verified_bits["<<word<<"]|="<<bit_mask<<"ull;}\n"<<body_str<<"return true; }\n";
+        const bool falls_through=!unsupported && i.flow==Flow::normal &&
+            next_it!=graph.instructions.end() &&
+            next_it->first==i.next() &&
+            (next_it->first>>12)==page;
+        chunk<<"case "<<number(pc)<<": { if(run.completed)wr::tick(budget,s.eip);verify("<<word<<','<<bit_mask<<"ull,{"<<bytes_str<<"});\n"
+             <<body_str<<"run.last_pc="<<number(pc)<<";if(++run.completed==run.limit";
+        if(falls_through)chunk<<")return; } [[fallthrough]];\n";
+        else chunk<<" || (s.eip>>12)!="<<page<<"u)return;break; }\n";
         const auto hot=hot_bodies.find(pc);
         if(hot!=hot_bodies.end()) {
             hot->second="wr::check_code(m,s.eip,{"+bytes_str+"});\n"+body_str;
@@ -909,13 +921,16 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         source<<"#include <win2win/compiled.hpp>\n#include <win2win/sse.hpp>\n";
         if(cpu_helper_pages.contains(page))source<<"#include <win2win/cpuid.hpp>\n";
         for(const auto& symbol:declarations[page])source<<"extern \"C\" void "<<symbol<<"(void*,void*,std::uint32_t*);\n";
-        source<<"bool "<<name<<"(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) { (void)budget;\n"
+        source<<"void "<<name<<"_slice(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n"
               <<"const bool fast=m.is_single_threaded();\n"
               <<"static std::uint64_t verified_epoch=0;\n"
               <<"static std::uint64_t verified_bits["<<words<<"]{};\n"
-              <<"if(fast){const auto epoch=m.exec_epoch();if(verified_epoch!=epoch){std::memset(verified_bits,0,sizeof(verified_bits));verified_epoch=epoch;}}\n"
-              <<"switch(s.eip) {\n"<<body.str()<<"default:return false;\n}}\n";
-        files[name+".cpp"]=source.str();dispatch<<"bool "<<name<<"(wr::Cpu&,wr::Memory&,std::uint64_t&);\n";cmake<<name<<".cpp\n";
+              <<"const auto verify=[&](std::size_t w,std::uint64_t mask,std::initializer_list<std::uint8_t> bytes){\n"
+              <<"if(fast){const auto epoch=m.exec_epoch();if(verified_epoch!=epoch){std::memset(verified_bits,0,sizeof(verified_bits));verified_epoch=epoch;}else if(verified_bits[w]&mask)return;}\n"
+              <<"if(wr::check_code_cached(m,s.eip,bytes) && fast)verified_bits[w]|=mask;};\n"
+              <<"for(;;){switch(s.eip) {\n"<<body.str()<<"default:return;\n}}}\n"
+              <<"bool "<<name<<"(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) { wr::PageSliceRun run{};run.limit=1;"<<name<<"_slice(s,m,budget,run);return run.completed!=0; }\n";
+        files[name+".cpp"]=source.str();dispatch<<"void "<<name<<"_slice(wr::Cpu&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&);\n";cmake<<name<<".cpp\n";
     }
     if(!chunks.empty()) {
         const std::uint32_t min_page=chunks.begin()->first;
@@ -926,19 +941,18 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             if(page-min_page<max_table_span)table_end=page+1;
         }
         const std::uint32_t table_span=table_end-min_page;
-        dispatch<<"using PageStepFn=bool(*)(wr::Cpu&,wr::Memory&,std::uint64_t&);\n";
-        dispatch<<"static constexpr PageStepFn kPrimaryPages["<<table_span<<"]={\n";
+        dispatch<<"static constexpr wr::PageSliceFunction kPrimaryPages["<<table_span<<"]={\n";
         for(std::uint32_t p=min_page;p<table_end;++p) {
-            if(chunks.contains(p))dispatch<<"&code_page_"<<p<<",\n";
+            if(chunks.contains(p))dispatch<<"&code_page_"<<p<<"_slice,\n";
             else dispatch<<"nullptr,\n";
         }
         dispatch<<"};\n";
-        dispatch<<"bool compiled_step(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) {\n";
+        dispatch<<"void compiled_step_slice(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n";
         dispatch<<"const wr::U32 page=s.eip>>12;\n";
         dispatch<<"const wr::U32 idx=page-"<<min_page<<"u;\n";
         dispatch<<"if(idx<"<<table_span<<"u) {\n";
-        dispatch<<"if(const auto fn=kPrimaryPages[idx])return fn(s,m,budget);\n";
-        dispatch<<"return false;\n}\n";
+        dispatch<<"if(const auto fn=kPrimaryPages[idx])fn(s,m,budget,run);\n";
+        dispatch<<"return;\n}\n";
         bool has_overflow=false;
         for(const auto& [page,body]:chunks) {
             (void)body;
@@ -948,14 +962,14 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             dispatch<<"switch(page) {\n";
             for(const auto& [page,body]:chunks) {
                 (void)body;
-                if(page>=table_end)dispatch<<"case "<<page<<":return code_page_"<<page<<"(s,m,budget);\n";
+                if(page>=table_end)dispatch<<"case "<<page<<":code_page_"<<page<<"_slice(s,m,budget,run);return;\n";
             }
-            dispatch<<"default:return false;\n}\n";
-        } else {
-            dispatch<<"return false;\n";
+            dispatch<<"default:return;\n}\n";
         }
         dispatch<<"}\n";
+        dispatch<<"bool compiled_step(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) { wr::PageSliceRun run{};run.limit=1;compiled_step_slice(s,m,budget,run);return run.completed!=0; }\n";
     } else {
+        dispatch<<"void compiled_step_slice(wr::Cpu&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&) {}\n";
         dispatch<<"bool compiled_step(wr::Cpu&,wr::Memory&,std::uint64_t&) { return false; }\n";
     }
     files["dispatch.cpp"]=dispatch.str();
@@ -983,7 +997,9 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         files["hot_blocks.cpp"]=hot.str();
         cmake<<"hot_blocks.cpp\n";
     }
-    cmake<<")\ntarget_link_libraries(recompiled_program PRIVATE win2win_guest)\n";files["CMakeLists.txt"]=cmake.str();
+    cmake<<")\ntarget_link_libraries(recompiled_program PRIVATE win2win_guest)\n"
+         <<"target_precompile_headers(recompiled_program PRIVATE <win2win/compiled.hpp> <win2win/sse.hpp>)\n";
+    files["CMakeLists.txt"]=cmake.str();
     // Fingerprint the emitted instruction-address set independently of the
     // input PE identity. Encode sorted addresses as little-endian DWORDs.
     std::vector<std::uint8_t> instruction_map;
@@ -995,7 +1011,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     const auto image_sha256=sha256(image.bytes);
     const auto instruction_map_sha256=sha256(instruction_map);
     std::ostringstream main;
-    main<<"#include <win2win/process.hpp>\nbool compiled_step(wr::Cpu&,wr::Memory&,std::uint64_t&);\n";
+    main<<"#include <win2win/process.hpp>\nbool compiled_step(wr::Cpu&,wr::Memory&,std::uint64_t&);\n"
+        <<"void compiled_step_slice(wr::Cpu&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&);\n";
     if(!hot_blocks.empty()) {
         main<<"void compiled_hot_block(wr::Cpu&,wr::Memory&,std::uint64_t&,wr::HotBlockRun&);\n";
         main<<"constexpr wr::U32 hot_entries[]={";
@@ -1011,9 +1028,10 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     main<<"int main(int argc,char** argv){return wr::run_program(argc,argv,compiled_step,"
         <<quote(image_sha256)<<','<<quote(instruction_map_sha256);
     if(!modules.empty())main<<",modules";
-    else if(!hot_blocks.empty())main<<",{}";
+    else main<<",{}";
     if(!hot_blocks.empty())main<<",compiled_hot_block,hot_entries";
-    main<<");}\n";
+    else main<<",nullptr,{}";
+    main<<",compiled_step_slice);}\n";
     files["main.cpp"]=main.str();
 
     std::ostringstream manifest;
