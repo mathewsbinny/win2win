@@ -117,6 +117,29 @@ void Gui::install(){
     user("GetSystemMetrics",1,[this](Args a){return screen_metric(signed32(a[0]));});
     user("GetKeyState",1,[](Args a){return U32(std::int32_t(GetKeyState(signed32(a[0]))));});
     user("GetAsyncKeyState",1,[](Args a){return U32(std::int32_t(GetAsyncKeyState(signed32(a[0]))));});
+    user("GetKeyboardState",1,[this](Args a){
+        p.memory.check(a[0],256,Memory::Write);
+        std::array<BYTE,256> keys{};
+        const auto value=::GetKeyboardState(keys.data());
+        if(value)p.memory.copy_in(a[0],keys);
+        return native_bool(value);
+    });
+    user("GetKeyNameTextA",3,[this](Args a){
+        const auto size=signed32(a[2]);
+        if(size<=0)return 0u;
+        if(size>4096)unsupported("GetKeyNameTextA exceeds text bound");
+        const auto capacity=std::size_t(size);
+        p.memory.check(a[1],capacity,Memory::Write);
+        std::vector<char> buffer(capacity);
+        const auto length=::GetKeyNameTextA(LONG(signed32(a[0])),buffer.data(),size);
+        if(length>0) {
+            const auto written=std::min<std::size_t>(std::size_t(size),std::size_t(length)+1);
+            p.memory.copy_in(a[1],std::span(reinterpret_cast<const std::uint8_t*>(buffer.data()),written));
+        } else {
+            p.set_error(::GetLastError());
+        }
+        return U32(length);
+    });
     user("MapVirtualKeyA",2,[](Args a){return ::MapVirtualKeyA(a[0],a[1]);});
     user("ToAscii",5,[this](Args a){
         std::array<BYTE,256> keys{};
@@ -377,6 +400,30 @@ void Gui::install(){
     user("SetForegroundWindow",1,[this](Args a){return U32(::SetForegroundWindow(hwnd(a[0])));});
     user("GetFocus",0,[this](Args){return window_token(GetFocus());});
     user("SetFocus",1,[this](Args a){return window_token(SetFocus(hwnd(a[0],true)));});
+    user("GetCapture",0,[this](Args){return window_token(::GetCapture());});
+    user("SetCapture",1,[this](Args a){return window_token(::SetCapture(hwnd(a[0])));});
+    user("ReleaseCapture",0,[this](Args){return native_bool(::ReleaseCapture());});
+    user("TrackMouseEvent",1,[this](Args a)->U32{
+        p.memory.check(a[0],16,Memory::Read|Memory::Write);
+        const auto cb_size=p.memory.load(a[0],32);
+        if(cb_size!=16) {
+            p.set_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        TRACKMOUSEEVENT tme{};
+        tme.cbSize=sizeof(tme);
+        tme.dwFlags=p.memory.load(a[0]+4,32);
+        const auto guest_window=p.memory.load(a[0]+8,32);
+        tme.hwndTrack=hwnd(guest_window,true);
+        tme.dwHoverTime=p.memory.load(a[0]+12,32);
+        const auto value=::TrackMouseEvent(&tme);
+        if(value && (tme.dwFlags&TME_QUERY)) {
+            p.memory.store(a[0]+4,tme.dwFlags,32);
+            p.memory.store(a[0]+8,window_token(tme.hwndTrack),32);
+            p.memory.store(a[0]+12,tme.dwHoverTime,32);
+        }
+        return native_bool(value);
+    });
     user("GetWindowLongA",2,[this](Args a){
         const auto h=hwnd(a[0]);
         const auto w=windows.at(a[0]);
@@ -485,6 +532,14 @@ void Gui::install(){
             p.memory.store(a[0]+4,U32(point.y),32);
         }
         return native_bool(value);
+    });
+    user("SetCursorPos",2,[this](Args a){
+        int x=signed32(a[0]),y=signed32(a[1]);
+        if(cursor_clip) {
+            x=std::clamp(x,int(cursor_clip->left),int(cursor_clip->right-1));
+            y=std::clamp(y,int(cursor_clip->top),int(cursor_clip->bottom-1));
+        }
+        return native_bool(::SetCursorPos(x,y));
     });
     for(bool to_client:{true,false})user(to_client?"ScreenToClient":"ClientToScreen",2,[this,to_client](Args a){p.memory.check(a[1],8,Memory::Read|Memory::Write);POINT pt{signed32(p.memory.load(a[1],32)),signed32(p.memory.load(a[1]+4,32))};auto value=to_client?ScreenToClient(hwnd(a[0]),&pt):ClientToScreen(hwnd(a[0]),&pt);if(value){p.memory.store(a[1],U32(pt.x),32);p.memory.store(a[1]+4,U32(pt.y),32);}return native_bool(value);});
     install_clipboard();
