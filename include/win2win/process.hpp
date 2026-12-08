@@ -31,7 +31,7 @@ struct ProcessOptions {
     std::string command_line{"program.exe"},image_name{"program.exe"};
     bool allow_file_write{false};
     std::string user_name{"Win2Win"};
-    U32 wait_budget_ms{1000},diagnostics_ms{},guest_processor_count{1};
+    U32 wait_budget_ms{1000},diagnostics_ms{},guest_processor_count{1},worker_quantum{1};
     bool allow_registry_write{false};
     bool run_hot_blocks{false};
     std::set<std::string> trace_apis;

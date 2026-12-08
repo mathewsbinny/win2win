@@ -878,9 +878,48 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         source<<"bool "<<name<<"(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) { (void)budget;switch(s.eip) {\n"<<body.str()<<"default:return false;\n}}\n";
         files[name+".cpp"]=source.str();dispatch<<"bool "<<name<<"(wr::Cpu&,wr::Memory&,std::uint64_t&);\n";cmake<<name<<".cpp\n";
     }
-    dispatch<<"bool compiled_step(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) { switch(s.eip>>12) {\n";
-    for(const auto& [page,body]:chunks){(void)body;dispatch<<"case "<<page<<":return code_page_"<<page<<"(s,m,budget);\n";}
-    dispatch<<"default:return false;\n}}\n";files["dispatch.cpp"]=dispatch.str();
+    if(!chunks.empty()) {
+        const std::uint32_t min_page=chunks.begin()->first;
+        constexpr std::uint32_t max_table_span=16384u;
+        std::uint32_t table_end=min_page;
+        for(const auto& [page,body]:chunks) {
+            (void)body;
+            if(page-min_page<max_table_span)table_end=page+1;
+        }
+        const std::uint32_t table_span=table_end-min_page;
+        dispatch<<"using PageStepFn=bool(*)(wr::Cpu&,wr::Memory&,std::uint64_t&);\n";
+        dispatch<<"static constexpr PageStepFn kPrimaryPages["<<table_span<<"]={\n";
+        for(std::uint32_t p=min_page;p<table_end;++p) {
+            if(chunks.contains(p))dispatch<<"&code_page_"<<p<<",\n";
+            else dispatch<<"nullptr,\n";
+        }
+        dispatch<<"};\n";
+        dispatch<<"bool compiled_step(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) {\n";
+        dispatch<<"const wr::U32 page=s.eip>>12;\n";
+        dispatch<<"const wr::U32 idx=page-"<<min_page<<"u;\n";
+        dispatch<<"if(idx<"<<table_span<<"u) {\n";
+        dispatch<<"if(const auto fn=kPrimaryPages[idx])return fn(s,m,budget);\n";
+        dispatch<<"return false;\n}\n";
+        bool has_overflow=false;
+        for(const auto& [page,body]:chunks) {
+            (void)body;
+            if(page>=table_end){has_overflow=true;break;}
+        }
+        if(has_overflow) {
+            dispatch<<"switch(page) {\n";
+            for(const auto& [page,body]:chunks) {
+                (void)body;
+                if(page>=table_end)dispatch<<"case "<<page<<":return code_page_"<<page<<"(s,m,budget);\n";
+            }
+            dispatch<<"default:return false;\n}\n";
+        } else {
+            dispatch<<"return false;\n";
+        }
+        dispatch<<"}\n";
+    } else {
+        dispatch<<"bool compiled_step(wr::Cpu&,wr::Memory&,std::uint64_t&) { return false; }\n";
+    }
+    files["dispatch.cpp"]=dispatch.str();
     if(!hot_blocks.empty()) {
         std::ostringstream hot;
         hot<<"#include <win2win/compiled.hpp>\n#include <win2win/hot_block.hpp>\n#include <win2win/sse.hpp>\n";
