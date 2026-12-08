@@ -10,6 +10,7 @@
 
 #include <array>
 #include <bit>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <span>
@@ -343,6 +344,10 @@ class DirectInput {
             if((flags&DISCL_EXCLUSIVE) && (flags&DISCL_NONEXCLUSIVE))return DIERR_INVALIDPARAM;
             if(!(flags&(DISCL_EXCLUSIVE|DISCL_NONEXCLUSIVE)))return DIERR_INVALIDPARAM;
             if(flags&DISCL_EXCLUSIVE)flags=(flags&~DISCL_EXCLUSIVE)|DISCL_NONEXCLUSIVE;
+            if(flags&DISCL_FOREGROUND) {
+                if(const char* bg=std::getenv("WIN2WIN_DINPUT_BACKGROUND"); bg && bg[0] && bg[0]!='0')
+                    flags=(flags&~DISCL_FOREGROUND)|DISCL_BACKGROUND;
+            }
             const auto window=a[1]?p_.gui()->owned_native_window(a[1]):0u;
             if(a[1] && !window)return E_HANDLE;
             return native.SetCooperativeLevel(reinterpret_cast<HWND>(window),flags);
