@@ -94,22 +94,42 @@ MSG Gui::read_message(U32 at){
 }
 U32 Gui::peek_message(Args a,bool blocking){
     p.memory.check(a[0],28,Memory::Write);auto filter=a[1]==0xffffffffu?reinterpret_cast<HWND>(-1):hwnd(a[1],true);MSG m{};
-    if(blocking) {
-        while(p.has_pending_io()) {
-            p.poll_async_io();
-            if(p.exited())return 0;
-            if(PeekMessageA(&m,filter,a[2],a[3],PM_REMOVE)) {
-                check();write_message(a[0],m);
-                return m.message!=WM_QUIT;
-            }
-            check();
-            // The native mixer cannot run guest callbacks or post guest
-            // pointers. Wake briefly so the guest scheduler can do both.
-            if(p.has_pending_io())MsgWaitForMultipleObjectsEx(0,nullptr,1,QS_ALLINPUT,0);
+    constexpr UINT wm_systimer=0x0118u;
+    const auto consume_host_queued=[&](MSG& msg,bool removed) -> bool {
+        if(msg.message!=wm_systimer)return false;
+        if(!removed) {
+            MSG discard{};
+            ::PeekMessageA(&discard,msg.hwnd,wm_systimer,wm_systimer,PM_REMOVE);
         }
+        ++host_only;host_only_ids.insert(msg.message);
+        ::DispatchMessageA(&msg);
+        check();
+        return true;
+    };
+    for(;;) {
+        if(blocking) {
+            while(p.has_pending_io()) {
+                p.poll_async_io();
+                if(p.exited())return 0;
+                if(PeekMessageA(&m,filter,a[2],a[3],PM_REMOVE)) {
+                    check();
+                    if(consume_host_queued(m,true))continue;
+                    write_message(a[0],m);
+                    return m.message!=WM_QUIT;
+                }
+                check();
+                // The native mixer cannot run guest callbacks or post guest
+                // pointers. Wake briefly so the guest scheduler can do both.
+                if(p.has_pending_io())MsgWaitForMultipleObjectsEx(0,nullptr,1,QS_ALLINPUT,0);
+            }
+        }
+        const auto value=blocking?GetMessageA(&m,filter,a[2],a[3]):PeekMessageA(&m,filter,a[2],a[3],a[4]);
+        const auto error=GetLastError();check();
+        if(value==-1){p.set_error(error);return 0xffffffffu;}
+        if(value && consume_host_queued(m,blocking || (a[4]&PM_REMOVE)!=0))continue;
+        if(value || blocking)write_message(a[0],m);
+        return U32(value);
     }
-    const auto value=blocking?GetMessageA(&m,filter,a[2],a[3]):PeekMessageA(&m,filter,a[2],a[3],a[4]);
-    const auto error=GetLastError();check();if(value==-1){p.set_error(error);return 0xffffffffu;}if(value || blocking)write_message(a[0],m);return U32(value);
 }
 U32 Gui::paint_begin(Args a){
     auto h=hwnd(a[0]);p.memory.check(a[1],64,Memory::Write);const auto key=std::pair{a[0],a[1]};if(paints.contains(key))unsupported("nested BeginPaint at the same guest structure");
