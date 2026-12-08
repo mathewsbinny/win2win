@@ -50,7 +50,6 @@ class Dxgi {
         const auto frame=++present_frames_;
         const auto every=p.options.capture_present_every?p.options.capture_present_every:1u;
         if(frame!=1 && (frame%every)!=0)return;
-        if(captured_frames_>=128)return;
         try {
             ID3D11Texture2D* backbuffer_raw=nullptr;
             if(FAILED(chain.GetBuffer(0,__uuidof(ID3D11Texture2D),reinterpret_cast<void**>(&backbuffer_raw))) || !backbuffer_raw)return;
@@ -132,27 +131,36 @@ class Dxgi {
             std::error_code ec;
             std::filesystem::create_directories(p.options.capture_present_dir,ec);
             if(ec)return;
-            char filename[32]{};
-            std::snprintf(filename,sizeof(filename),"frame_%06llu.bmp",static_cast<unsigned long long>(frame));
-            const auto path=p.options.capture_present_dir/filename;
-            std::ofstream file(path,std::ios::binary|std::ios::trunc);
-            if(!file)return;
-            BITMAPFILEHEADER bfh{};
-            bfh.bfType=0x4D42;
-            bfh.bfOffBits=sizeof(BITMAPFILEHEADER)+sizeof(BITMAPINFOHEADER);
-            bfh.bfSize=bfh.bfOffBits+image_size;
-            BITMAPINFOHEADER bih{};
-            bih.biSize=sizeof(BITMAPINFOHEADER);
-            bih.biWidth=LONG(desc.Width);
-            bih.biHeight=LONG(desc.Height);
-            bih.biPlanes=1;
-            bih.biBitCount=24;
-            bih.biCompression=BI_RGB;
-            bih.biSizeImage=image_size;
-            file.write(reinterpret_cast<const char*>(&bfh),sizeof(bfh));
-            file.write(reinterpret_cast<const char*>(&bih),sizeof(bih));
-            file.write(reinterpret_cast<const char*>(pixels.data()),std::streamsize(pixels.size()));
-            if(file.good())++captured_frames_;
+            const auto write_bmp=[&](const std::filesystem::path& path) {
+                std::ofstream file(path,std::ios::binary|std::ios::trunc);
+                if(!file)return false;
+                BITMAPFILEHEADER bfh{};
+                bfh.bfType=0x4D42;
+                bfh.bfOffBits=sizeof(BITMAPFILEHEADER)+sizeof(BITMAPINFOHEADER);
+                bfh.bfSize=bfh.bfOffBits+image_size;
+                BITMAPINFOHEADER bih{};
+                bih.biSize=sizeof(BITMAPINFOHEADER);
+                bih.biWidth=LONG(desc.Width);
+                bih.biHeight=LONG(desc.Height);
+                bih.biPlanes=1;
+                bih.biBitCount=24;
+                bih.biCompression=BI_RGB;
+                bih.biSizeImage=image_size;
+                file.write(reinterpret_cast<const char*>(&bfh),sizeof(bfh));
+                file.write(reinterpret_cast<const char*>(&bih),sizeof(bih));
+                file.write(reinterpret_cast<const char*>(pixels.data()),std::streamsize(pixels.size()));
+                return file.good();
+            };
+            const auto tmp_latest=p.options.capture_present_dir/"frame_latest.bmp.tmp";
+            const auto latest=p.options.capture_present_dir/"frame_latest.bmp";
+            if(write_bmp(tmp_latest)) {
+                std::filesystem::rename(tmp_latest,latest,ec);
+            }
+            if(captured_frames_<512) {
+                char filename[32]{};
+                std::snprintf(filename,sizeof(filename),"frame_%06llu.bmp",static_cast<unsigned long long>(frame));
+                if(write_bmp(p.options.capture_present_dir/filename))++captured_frames_;
+            }
         } catch(...) {
         }
     }
