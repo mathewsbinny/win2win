@@ -1,4 +1,5 @@
 #include "win2win/process.hpp"
+#include "win2win/win32_state.hpp"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <exception>
 #include <map>
@@ -27,6 +29,7 @@ using Args=std::span<const U32>;
 struct DirectSoundLibrary {
     HMODULE module=::LoadLibraryExW(L"dsound.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
     decltype(&::DirectSoundCreate) create=entry<decltype(create)>("DirectSoundCreate");
+    decltype(&::DirectSoundCreate8) create8=entry<decltype(create8)>("DirectSoundCreate8");
     decltype(&::DirectSoundEnumerateA) enumerate=entry<decltype(enumerate)>("DirectSoundEnumerateA");
     decltype(&::GetDeviceID) device_id=entry<decltype(device_id)>("GetDeviceID");
     ~DirectSoundLibrary(){if(module)::FreeLibrary(module);}
@@ -118,8 +121,11 @@ class DirectSoundBridge {
     Process& p;
     std::map<U32,Object<IDirectSound>> devices;
     std::map<U32,SoundBuffer> buffers;
+    std::map<U32,Object<IDirectSoundNotify>> notifies;
+    std::map<U32,Object<IDirectSound3DListener>> listeners3d;
+    std::map<U32,Object<IDirectSound3DBuffer>> buffers3d;
     std::map<U32,Object<IUnknown>> unknowns;
-    U32 device_table{},buffer_table{},unknown_table{};
+    U32 device_table{},device8_table{},buffer_table{},buffer8_table{},notify_table{},listener3d_table{},buffer3d_table{},unknown_table{};
 
     [[noreturn]] void unsupported(const std::string& text) {
         throw GuestFault(FaultKind::unsupported,p.cpu.eip,"DirectSound: "+text);
@@ -156,7 +162,8 @@ class DirectSoundBridge {
 
     template<class Native,class Kind>
     U32 adopt(Kind& map,U32 table,ComPtr<Native> native) {
-        if(devices.size()+buffers.size()+unknowns.size()>=max_objects)unsupported("COM object limit");
+        const auto total=devices.size()+buffers.size()+notifies.size()+listeners3d.size()+buffers3d.size()+unknowns.size();
+        if(total>=max_objects)unsupported("COM object limit");
         const auto token=p.allocate_bytes(sizeof(U32));
         try {
             p.memory.store(token,table,32);
@@ -203,21 +210,68 @@ class DirectSoundBridge {
         ComPtr<IUnknown> owner(static_cast<IUnknown*>(result));
         const auto is_unknown=IsEqualGUID(iid,IID_IUnknown)!=0;
         const auto is_device=IsEqualGUID(iid,IID_IDirectSound)!=0;
+        const auto is_device8=IsEqualGUID(iid,IID_IDirectSound8)!=0;
         const auto is_buffer=IsEqualGUID(iid,IID_IDirectSoundBuffer)!=0;
-        if(!is_unknown && !is_device && !is_buffer)unsupported("native interface has no guest vtable");
+        const auto is_buffer8=IsEqualGUID(iid,IID_IDirectSoundBuffer8)!=0;
+        const auto is_notify=IsEqualGUID(iid,IID_IDirectSoundNotify)!=0;
+        const auto is_listener3d=IsEqualGUID(iid,IID_IDirectSound3DListener)!=0;
+        const auto is_buffer3d=IsEqualGUID(iid,IID_IDirectSound3DBuffer)!=0;
+        if(!is_unknown && !is_device && !is_device8 && !is_buffer && !is_buffer8 &&
+           !is_notify && !is_listener3d && !is_buffer3d)
+            unsupported("native interface has no guest vtable");
         if(result==object) {
-            if(devices.contains(a[0]) && (is_unknown || is_device))add_ref(find(devices,a[0]));
-            else if(buffers.contains(a[0]) && (is_unknown || is_buffer))add_ref(find(buffers,a[0]));
-            else if(is_unknown)add_ref(find(unknowns,a[0]));
-            else unsupported("native pointer needs a different guest interface vtable");
+            if(devices.contains(a[0]) && (is_unknown || is_device || (is_device8 && p.memory.load(a[0],32)==device8_table)))
+                add_ref(find(devices,a[0]));
+            else if(buffers.contains(a[0]) && (is_unknown || is_buffer || (is_buffer8 && p.memory.load(a[0],32)==buffer8_table)))
+                add_ref(find(buffers,a[0]));
+            else if(notifies.contains(a[0]) && (is_unknown || is_notify))
+                add_ref(find(notifies,a[0]));
+            else if(listeners3d.contains(a[0]) && (is_unknown || is_listener3d))
+                add_ref(find(listeners3d,a[0]));
+            else if(buffers3d.contains(a[0]) && (is_unknown || is_buffer3d))
+                add_ref(find(buffers3d,a[0]));
+            else if(is_unknown && unknowns.contains(a[0]))
+                add_ref(find(unknowns,a[0]));
+            else {
+                // Same native pointer, but guest needs the requested interface's vtable.
+                U32 guest{};
+                if(is_device8)
+                    guest=adopt(devices,device8_table,ComPtr<IDirectSound>(static_cast<IDirectSound*>(owner.release())));
+                else if(is_buffer8)
+                    guest=adopt(buffers,buffer8_table,ComPtr<IDirectSoundBuffer>(static_cast<IDirectSoundBuffer*>(owner.release())));
+                else if(is_notify)
+                    guest=adopt(notifies,notify_table,ComPtr<IDirectSoundNotify>(static_cast<IDirectSoundNotify*>(owner.release())));
+                else if(is_listener3d)
+                    guest=adopt(listeners3d,listener3d_table,ComPtr<IDirectSound3DListener>(static_cast<IDirectSound3DListener*>(owner.release())));
+                else if(is_buffer3d)
+                    guest=adopt(buffers3d,buffer3d_table,ComPtr<IDirectSound3DBuffer>(static_cast<IDirectSound3DBuffer*>(owner.release())));
+                else if(is_device)
+                    guest=adopt(devices,device_table,ComPtr<IDirectSound>(static_cast<IDirectSound*>(owner.release())));
+                else if(is_buffer)
+                    guest=adopt(buffers,buffer_table,ComPtr<IDirectSoundBuffer>(static_cast<IDirectSoundBuffer*>(owner.release())));
+                else
+                    guest=adopt(unknowns,unknown_table,std::move(owner));
+                p.memory.store(a[2],guest,32);
+                return U32(hr);
+            }
             p.memory.store(a[2],a[0],32);
         } else {
             U32 guest{};
             if(is_unknown)guest=wrap_interface(unknowns,unknown_table,std::move(owner));
+            else if(is_device8)
+                guest=adopt(devices,device8_table,ComPtr<IDirectSound>(static_cast<IDirectSound*>(owner.release())));
             else if(is_device)
                 guest=wrap_interface(devices,device_table,ComPtr<IDirectSound>(static_cast<IDirectSound*>(owner.release())));
-            else
+            else if(is_buffer8)
+                guest=adopt(buffers,buffer8_table,ComPtr<IDirectSoundBuffer>(static_cast<IDirectSoundBuffer*>(owner.release())));
+            else if(is_buffer)
                 guest=wrap_interface(buffers,buffer_table,ComPtr<IDirectSoundBuffer>(static_cast<IDirectSoundBuffer*>(owner.release())));
+            else if(is_notify)
+                guest=wrap_interface(notifies,notify_table,ComPtr<IDirectSoundNotify>(static_cast<IDirectSoundNotify*>(owner.release())));
+            else if(is_listener3d)
+                guest=wrap_interface(listeners3d,listener3d_table,ComPtr<IDirectSound3DListener>(static_cast<IDirectSound3DListener*>(owner.release())));
+            else
+                guest=wrap_interface(buffers3d,buffer3d_table,ComPtr<IDirectSound3DBuffer>(static_cast<IDirectSound3DBuffer*>(owner.release())));
             p.memory.store(a[2],guest,32);
         }
         return U32(hr);
@@ -255,19 +309,46 @@ class DirectSoundBridge {
         return table;
     }
 
-    U32 create(Args a) {
-        const auto entry=directsound_library().create;
-        if(!entry)unsupported("System32 dsound.dll or DirectSoundCreate is unavailable");
+    U32 create(Args a,bool ds8=false) {
         if(!a[1])return U32(DSERR_INVALIDPARAM);
         if(a[2])return U32(DSERR_NOAGGREGATION);
         GUID guid{};
         if(a[0])guid=read<GUID>(a[0]);
         check_optional_write<U32>(a[1]);
+        if(ds8) {
+            const auto entry=directsound_library().create8;
+            if(!entry)unsupported("System32 dsound.dll or DirectSoundCreate8 is unavailable");
+            IDirectSound8* output=nullptr;
+            const auto hr=entry(a[0]?&guid:nullptr,&output,nullptr);
+            ComPtr<IDirectSound> native(output);
+            if(SUCCEEDED(hr) && native)p.memory.store(a[1],adopt(devices,device8_table,std::move(native)),32);
+            return U32(hr);
+        }
+        const auto entry=directsound_library().create;
+        if(!entry)unsupported("System32 dsound.dll or DirectSoundCreate is unavailable");
         IDirectSound* output=nullptr;
         const auto hr=entry(a[0]?&guid:nullptr,&output,nullptr);
         ComPtr<IDirectSound> native(output);
         if(SUCCEEDED(hr) && native)p.memory.store(a[1],adopt(devices,device_table,std::move(native)),32);
         return U32(hr);
+    }
+
+    U32 set_notification_positions(IDirectSoundNotify* notify,Args a) {
+        const auto count=a[1],entries=a[2];
+        if(count>1024 || (count && !entries))return U32(DSERR_INVALIDPARAM);
+        std::vector<DSBPOSITIONNOTIFY> native(count);
+        if(count) {
+            p.memory.check(entries,std::size_t(count)*8,Memory::Read);
+            const auto& events=p.state().events;
+            for(U32 i=0;i<count;++i) {
+                native[i].dwOffset=p.memory.load(entries+i*8,32);
+                const auto guest_event=p.memory.load(entries+i*8+4,32);
+                const auto found=events.find(guest_event);
+                if(found==events.end() || !found->second.object || !found->second.object->native)return U32(DSERR_INVALIDPARAM);
+                native[i].hEventNotify=reinterpret_cast<HANDLE>(found->second.object->native);
+            }
+        }
+        return U32(notify->SetNotificationPositions(count,count?native.data():nullptr));
     }
 
     U32 enumerate(Args a) {
@@ -438,8 +519,10 @@ public:
 };
 
 void DirectSoundBridge::install(const std::shared_ptr<DirectSoundBridge>& self) {
-    api(self,"#1",3,[this](Args a){return create(a);});
-    api(self,"DirectSoundCreate",3,[this](Args a){return create(a);});
+    api(self,"#1",3,[this](Args a){return create(a,false);});
+    api(self,"DirectSoundCreate",3,[this](Args a){return create(a,false);});
+    api(self,"#11",3,[this](Args a){return create(a,true);});
+    api(self,"DirectSoundCreate8",3,[this](Args a){return create(a,true);});
     api(self,"#2",2,[this](Args a){return enumerate(a);});
     api(self,"DirectSoundEnumerateA",2,[this](Args a){return enumerate(a);});
     api(self,"#9",2,[this](Args a){return device_id(a);});
@@ -472,13 +555,20 @@ void DirectSoundBridge::install(const std::shared_ptr<DirectSoundBridge>& self) 
         device_api(self,"GetSpeakerConfig",2,[this](auto* d,Args a){
             return scalar<DWORD>(a[1],[&](auto* x){return d->GetSpeakerConfig(x);});
         }),
-        device_api(self,"SetSpeakerConfig",2,[this](auto*,Args)->U32{
-            unsupported("SetSpeakerConfig may change the host audio configuration");
+        device_api(self,"SetSpeakerConfig",2,[](auto* d,Args a)->U32{
+            return U32(d->SetSpeakerConfig(a[1]));
         }),
         device_api(self,"Initialize",2,[this](auto* d,Args a){
             GUID guid{};if(a[1])guid=read<GUID>(a[1]);return U32(d->Initialize(a[1]?&guid:nullptr));
         }),
     });
+    const auto dev_base=device_table;
+    std::array<U32,12> dev8_slots{};
+    for(std::size_t i=0;i<11;++i)dev8_slots[i]=p.memory.load(dev_base+U32(i*4),32);
+    dev8_slots[11]=device_api(self,"VerifyCertification",2,[this](auto* d,Args a){
+        return scalar<DWORD>(a[1],[&](auto* x){return static_cast<IDirectSound8*>(d)->VerifyCertification(x);});
+    });
+    device8_table=vtable(dev8_slots);
     buffer_table=vtable(std::array{
         buffer_api(self,"QueryInterface",3,[this](auto* b,Args a){return query(b,a);}),
         api(self,"IDirectSoundBuffer::AddRef",1,[this](Args a){return add_ref(find(buffers,a[0]));}),
@@ -535,6 +625,122 @@ void DirectSoundBridge::install(const std::shared_ptr<DirectSoundBridge>& self) 
         buffer_api(self,"Stop",1,[](auto* b,Args){return U32(b->Stop());}),
         api(self,"IDirectSoundBuffer::Unlock",5,[this](Args a){return unlock_buffer(a);}),
         buffer_api(self,"Restore",1,[](auto* b,Args){return U32(b->Restore());}),
+    });
+    std::array<U32,24> buf8_slots{};
+    for(std::size_t i=0;i<21;++i)buf8_slots[i]=p.memory.load(buffer_table+U32(i*4),32);
+    buf8_slots[21]=buffer_api(self,"SetFX",4,[this](auto* b,Args a)->U32{
+        if(a[1])unsupported("IDirectSoundBuffer8::SetFX with non-zero effects");
+        return U32(static_cast<IDirectSoundBuffer8*>(b)->SetFX(0,nullptr,nullptr));
+    });
+    buf8_slots[22]=buffer_api(self,"AcquireResources",4,[this](auto* b,Args a)->U32{
+        const auto count=a[2],out=a[3];
+        if(count>64 || (count && !out))return U32(DSERR_INVALIDPARAM);
+        std::vector<DWORD> results(count);
+        if(count)p.memory.check(out,std::size_t(count)*4,Memory::Write);
+        const auto hr=static_cast<IDirectSoundBuffer8*>(b)->AcquireResources(a[1],count,count?results.data():nullptr);
+        if(SUCCEEDED(hr) && count)p.memory.copy_in(out,std::span(reinterpret_cast<const std::uint8_t*>(results.data()),results.size()*4));
+        return U32(hr);
+    });
+    buf8_slots[23]=buffer_api(self,"GetObjectInPath",5,[this](auto*,Args)->U32{
+        unsupported("IDirectSoundBuffer8::GetObjectInPath");
+    });
+    buffer8_table=vtable(buf8_slots);
+
+    notify_table=vtable(std::array{
+        api(self,"IDirectSoundNotify::QueryInterface",3,[this](Args a){return query(find(notifies,a[0]).native.get(),a);}),
+        api(self,"IDirectSoundNotify::AddRef",1,[this](Args a){return add_ref(find(notifies,a[0]));}),
+        api(self,"IDirectSoundNotify::Release",1,[this](Args a){
+            const auto refs=--find(notifies,a[0]).references;
+            if(!refs){notifies.erase(a[0]);p.memory.release(a[0]);}
+            return refs;
+        }),
+        api(self,"IDirectSoundNotify::SetNotificationPositions",3,[this](Args a){
+            return set_notification_positions(find(notifies,a[0]).native.get(),a);
+        }),
+    });
+
+    const auto listener_api=[&](const char* name,unsigned count,auto handler) {
+        return api(self,std::string("IDirectSound3DListener::")+name,count,[this,handler](Args a){
+            return handler(find(listeners3d,a[0]).native.get(),a);
+        });
+    };
+    const auto flt=[](U32 bits){return std::bit_cast<D3DVALUE>(bits);};
+    listener3d_table=vtable(std::array{
+        listener_api("QueryInterface",3,[this](auto* l,Args a){return query(l,a);}),
+        api(self,"IDirectSound3DListener::AddRef",1,[this](Args a){return add_ref(find(listeners3d,a[0]));}),
+        api(self,"IDirectSound3DListener::Release",1,[this](Args a){
+            const auto refs=--find(listeners3d,a[0]).references;
+            if(!refs){listeners3d.erase(a[0]);p.memory.release(a[0]);}
+            return refs;
+        }),
+        listener_api("GetAllParameters",2,[this](auto* l,Args a){return output_record<DS3DLISTENER>(a[1],[&](auto* v){return l->GetAllParameters(v);});}),
+        listener_api("GetDistanceFactor",2,[this](auto* l,Args a){return scalar<D3DVALUE>(a[1],[&](auto* v){return l->GetDistanceFactor(v);});}),
+        listener_api("GetDopplerFactor",2,[this](auto* l,Args a){return scalar<D3DVALUE>(a[1],[&](auto* v){return l->GetDopplerFactor(v);});}),
+        listener_api("GetOrientation",3,[this](auto* l,Args a){
+            check_optional_write<D3DVECTOR>(a[1]);check_optional_write<D3DVECTOR>(a[2]);
+            D3DVECTOR front{},top{};
+            const auto hr=l->GetOrientation(a[1]?&front:nullptr,a[2]?&top:nullptr);
+            if(SUCCEEDED(hr)){if(a[1])write(a[1],front);if(a[2])write(a[2],top);}
+            return U32(hr);
+        }),
+        listener_api("GetPosition",2,[this](auto* l,Args a){return scalar<D3DVECTOR>(a[1],[&](auto* v){return l->GetPosition(v);});}),
+        listener_api("GetRolloffFactor",2,[this](auto* l,Args a){return scalar<D3DVALUE>(a[1],[&](auto* v){return l->GetRolloffFactor(v);});}),
+        listener_api("GetVelocity",2,[this](auto* l,Args a){return scalar<D3DVECTOR>(a[1],[&](auto* v){return l->GetVelocity(v);});}),
+        listener_api("SetAllParameters",3,[this](auto* l,Args a){
+            if(!a[1])return U32(DSERR_INVALIDPARAM);
+            const auto params=read<DS3DLISTENER>(a[1]);
+            return U32(l->SetAllParameters(&params,a[2]));
+        }),
+        listener_api("SetDistanceFactor",3,[flt](auto* l,Args a){return U32(l->SetDistanceFactor(flt(a[1]),a[2]));}),
+        listener_api("SetDopplerFactor",3,[flt](auto* l,Args a){return U32(l->SetDopplerFactor(flt(a[1]),a[2]));}),
+        listener_api("SetOrientation",8,[flt](auto* l,Args a){return U32(l->SetOrientation(flt(a[1]),flt(a[2]),flt(a[3]),flt(a[4]),flt(a[5]),flt(a[6]),a[7]));}),
+        listener_api("SetPosition",5,[flt](auto* l,Args a){return U32(l->SetPosition(flt(a[1]),flt(a[2]),flt(a[3]),a[4]));}),
+        listener_api("SetRolloffFactor",3,[flt](auto* l,Args a){return U32(l->SetRolloffFactor(flt(a[1]),a[2]));}),
+        listener_api("SetVelocity",5,[flt](auto* l,Args a){return U32(l->SetVelocity(flt(a[1]),flt(a[2]),flt(a[3]),a[4]));}),
+        listener_api("CommitDeferredSettings",1,[](auto* l,Args){return U32(l->CommitDeferredSettings());}),
+    });
+
+    const auto buf3d_api=[&](const char* name,unsigned count,auto handler) {
+        return api(self,std::string("IDirectSound3DBuffer::")+name,count,[this,handler](Args a){
+            return handler(find(buffers3d,a[0]).native.get(),a);
+        });
+    };
+    buffer3d_table=vtable(std::array{
+        buf3d_api("QueryInterface",3,[this](auto* b,Args a){return query(b,a);}),
+        api(self,"IDirectSound3DBuffer::AddRef",1,[this](Args a){return add_ref(find(buffers3d,a[0]));}),
+        api(self,"IDirectSound3DBuffer::Release",1,[this](Args a){
+            const auto refs=--find(buffers3d,a[0]).references;
+            if(!refs){buffers3d.erase(a[0]);p.memory.release(a[0]);}
+            return refs;
+        }),
+        buf3d_api("GetAllParameters",2,[this](auto* b,Args a){return output_record<DS3DBUFFER>(a[1],[&](auto* v){return b->GetAllParameters(v);});}),
+        buf3d_api("GetConeAngles",3,[this](auto* b,Args a){
+            check_optional_write<DWORD>(a[1]);check_optional_write<DWORD>(a[2]);
+            DWORD inside{},outside{};
+            const auto hr=b->GetConeAngles(a[1]?&inside:nullptr,a[2]?&outside:nullptr);
+            if(SUCCEEDED(hr)){if(a[1])write(a[1],inside);if(a[2])write(a[2],outside);}
+            return U32(hr);
+        }),
+        buf3d_api("GetConeOrientation",2,[this](auto* b,Args a){return scalar<D3DVECTOR>(a[1],[&](auto* v){return b->GetConeOrientation(v);});}),
+        buf3d_api("GetConeOutsideVolume",2,[this](auto* b,Args a){return scalar<LONG>(a[1],[&](auto* v){return b->GetConeOutsideVolume(v);});}),
+        buf3d_api("GetMaxDistance",2,[this](auto* b,Args a){return scalar<D3DVALUE>(a[1],[&](auto* v){return b->GetMaxDistance(v);});}),
+        buf3d_api("GetMinDistance",2,[this](auto* b,Args a){return scalar<D3DVALUE>(a[1],[&](auto* v){return b->GetMinDistance(v);});}),
+        buf3d_api("GetMode",2,[this](auto* b,Args a){return scalar<DWORD>(a[1],[&](auto* v){return b->GetMode(v);});}),
+        buf3d_api("GetPosition",2,[this](auto* b,Args a){return scalar<D3DVECTOR>(a[1],[&](auto* v){return b->GetPosition(v);});}),
+        buf3d_api("GetVelocity",2,[this](auto* b,Args a){return scalar<D3DVECTOR>(a[1],[&](auto* v){return b->GetVelocity(v);});}),
+        buf3d_api("SetAllParameters",3,[this](auto* b,Args a){
+            if(!a[1])return U32(DSERR_INVALIDPARAM);
+            const auto params=read<DS3DBUFFER>(a[1]);
+            return U32(b->SetAllParameters(&params,a[2]));
+        }),
+        buf3d_api("SetConeAngles",4,[](auto* b,Args a){return U32(b->SetConeAngles(a[1],a[2],a[3]));}),
+        buf3d_api("SetConeOrientation",5,[flt](auto* b,Args a){return U32(b->SetConeOrientation(flt(a[1]),flt(a[2]),flt(a[3]),a[4]));}),
+        buf3d_api("SetConeOutsideVolume",3,[](auto* b,Args a){return U32(b->SetConeOutsideVolume(LONG(a[1]),a[2]));}),
+        buf3d_api("SetMaxDistance",3,[flt](auto* b,Args a){return U32(b->SetMaxDistance(flt(a[1]),a[2]));}),
+        buf3d_api("SetMinDistance",3,[flt](auto* b,Args a){return U32(b->SetMinDistance(flt(a[1]),a[2]));}),
+        buf3d_api("SetMode",3,[](auto* b,Args a){return U32(b->SetMode(a[1],a[2]));}),
+        buf3d_api("SetPosition",5,[flt](auto* b,Args a){return U32(b->SetPosition(flt(a[1]),flt(a[2]),flt(a[3]),a[4]));}),
+        buf3d_api("SetVelocity",5,[flt](auto* b,Args a){return U32(b->SetVelocity(flt(a[1]),flt(a[2]),flt(a[3]),a[4]));}),
     });
 }
 } // namespace
