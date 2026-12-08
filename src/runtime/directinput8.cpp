@@ -1,4 +1,5 @@
 #include "win2win/process.hpp"
+#include "win2win/win32_state.hpp"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -240,13 +241,13 @@ class DirectInput {
     }
 
     U32 property(IDirectInputDevice8A& device,U32 id,U32 address,bool set) {
-        if(id!=1 && id!=2)return DIERR_UNSUPPORTED;
+        if(id!=1 && id!=2 && id!=5 && id!=6)return DIERR_UNSUPPORTED;
         if(!address)return DIERR_INVALIDPARAM;
         auto value=read<DIPROPDWORD>(p_,address);
         if(value.diph.dwSize!=sizeof(value) || value.diph.dwHeaderSize!=sizeof(DIPROPHEADER))
             return DIERR_INVALIDPARAM;
         if(set && id==1 && value.dwData>maximum_events)return DIERR_INVALIDPARAM;
-        const auto& property=id==1?DIPROP_BUFFERSIZE:DIPROP_AXISMODE;
+        const auto& property=id==1?DIPROP_BUFFERSIZE:id==2?DIPROP_AXISMODE:id==5?DIPROP_DEADZONE:DIPROP_SATURATION;
         if(set)return device.SetProperty(property,&value.diph);
         p_.memory.check(address,sizeof(value),Memory::Write);
         const auto status=device.GetProperty(property,&value.diph);
@@ -327,6 +328,16 @@ class DirectInput {
             return data(native,a);
         case 11:
             return format(native,a[1]);
+        case 12: {
+            HANDLE event{};
+            if(a[1]) {
+                const auto found=p_.state().events.find(a[1]);
+                if(found==p_.state().events.end() || !found->second.object || !found->second.object->native)
+                    return E_HANDLE;
+                event=reinterpret_cast<HANDLE>(found->second.object->native);
+            }
+            return native.SetEventNotification(event);
+        }
         case 13: {
             const auto flags=a[2];
             if(flags&DISCL_EXCLUSIVE)return DIERR_UNSUPPORTED;
