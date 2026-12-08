@@ -793,11 +793,11 @@ std::optional<CrtStreamMode> crt_read_stream_mode(Process& process, bool wide_na
         else throw GuestFault(FaultKind::unsupported, process.cpu.eip, "unsupported CRT file mode");
     }
     const bool write = mode[0] != u'r' || update;
-    if (write && !process.options.allow_file_write) {
+    const auto path = guest_path(process, name, wide_names);
+    if (write && !guest_path_writable(process, path)) {
         crt_stream_error(process, EACCES);
         return {};
     }
-    const auto path = guest_path(process, name, wide_names);
     const auto fmode = process.state().crt_fmode;
     if (!specified_translation && fmode && process.memory.load(fmode, 32) == 0x8000)
         mode.push_back(u'b');

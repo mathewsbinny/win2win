@@ -38,7 +38,7 @@ U32 crt_open_descriptor(Process& process,bool wide) {
     auto name=guest_text(process,pointer,wide,32768);
     if(name.empty())return crt_path_status(process,ENOENT);
     const bool changes_file=(flags&3u) || (flags&(_O_CREAT|_O_TRUNC|_O_TEMPORARY));
-    if(changes_file && !process.options.allow_file_write)return crt_path_status(process,EACCES);
+    // Write permission is checked below once the guest path is resolved.
 
     std::filesystem::path path;
     try {
@@ -49,7 +49,8 @@ U32 crt_open_descriptor(Process& process,bool wide) {
     } catch(const std::filesystem::filesystem_error&) {
         return crt_path_status(process,EACCES);
     }
-    if(path==process.options.data_root)return crt_path_status(process,EACCES);
+    if(changes_file && !guest_path_writable(process,path))return crt_path_status(process,EACCES);
+    if(is_guest_root_path(process,path))return crt_path_status(process,EACCES);
 
     const auto& native=legacy_crt_descriptors();
     if(!native.open || !native.close || !native.errno_address)

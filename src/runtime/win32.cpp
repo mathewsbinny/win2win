@@ -197,7 +197,7 @@ U32 filetime_to_dos_time(Process& process) {
 U32 set_file_time(Process& process) {
     const auto it=process.state().files.find(arg(process,0));
     if(it==process.state().files.end()){process.set_error(6);return 0;}
-    if(!process.options.allow_file_write || !it->second.owned || !it->second.write){process.set_error(5);return 0;}
+    if(!guest_path_writable(process,it->second.path) || !it->second.owned || !it->second.write){process.set_error(5);return 0;}
     std::array<std::optional<std::uint64_t>,3> values{};
     for(unsigned index=0;index<values.size();++index) {
         const auto pointer=arg(process,index+1);
@@ -697,8 +697,8 @@ bool profile_may_use_registry(const std::filesystem::path& path) {
 template<class Char>
 U32 write_profile(Process& p) {
     constexpr bool unicode=std::is_same_v<Char,wchar_t>;
-    if(!p.options.allow_file_write){p.set_error(ERROR_ACCESS_DENIED);return 0;}
     const auto path=profile_path(p,arg(p,3),unicode);
+    if(!guest_path_writable(p,path)){p.set_error(ERROR_ACCESS_DENIED);return 0;}
     if(!p.options.allow_registry_write && profile_may_use_registry(path)) {
         p.set_error(ERROR_ACCESS_DENIED);
         return 0;
@@ -744,7 +744,9 @@ U32 copy_guest_path(Process& process,std::u16string_view path,bool unicode,U32 o
 
 std::u16string guest_absolute_path(const Process& process,const std::filesystem::path& path) {
     auto name=std::u16string(guest_working_directory);
-    auto relative=path.lexically_relative(process.options.data_root).generic_u16string();
+    const auto& root=(!process.options.profile_root.empty() && is_under_root(path,process.options.profile_root))
+        ? process.options.profile_root : process.options.data_root;
+    auto relative=path.lexically_relative(root).generic_u16string();
     if(relative!=u"." && !relative.empty()) {
         name+=u'\\';
         std::replace(relative.begin(),relative.end(),u'/',u'\\');
@@ -1400,7 +1402,7 @@ void install_win32(Process& p) {
 #endif
         const bool write=(access&0x40000000u)!=0,read=(access&0x80000000u)!=0;
         if(!read && !write)throw GuestFault(FaultKind::unsupported,q.cpu.eip,"metadata-only CreateFile not implemented");
-        if((write || creation!=3) && !q.options.allow_file_write){q.set_error(5);return 0xffffffffu;}
+        if((write || creation!=3) && !guest_path_writable(q,path)){q.set_error(5);return 0xffffffffu;}
         std::error_code ec;bool exists=std::filesystem::exists(path,ec);if(ec){q.set_error(3);return 0xffffffffu;}
         if(creation<1 || creation>5){q.set_error(87);return 0xffffffffu;}if(creation==1 && exists){q.set_error(80);return 0xffffffffu;}
         if((creation==3 || creation==5) && !exists){q.set_error(2);return 0xffffffffu;}if(creation==5 && !write){q.set_error(5);return 0xffffffffu;}
@@ -1489,7 +1491,7 @@ void install_win32(Process& p) {
         return 1u;
     });
     kernel(p,"SetFileTime",4,set_file_time);
-    kernel(p,"SetEndOfFile",1,[](auto& q){auto it=q.state().files.find(arg(q,0));if(it==q.state().files.end()){q.set_error(6);return 0;}auto& f=it->second;if(!f.write || !q.options.allow_file_write){q.set_error(5);return 0;}
+    kernel(p,"SetEndOfFile",1,[](auto& q){auto it=q.state().files.find(arg(q,0));if(it==q.state().files.end()){q.set_error(6);return 0;}auto& f=it->second;if(!f.write || !guest_path_writable(q,f.path)){q.set_error(5);return 0;}
         if(f.pipe){q.set_error(1);return 0;}
         if(std::fflush(f.stream.get())){q.set_error(5);return 0;}
 #ifdef _WIN32

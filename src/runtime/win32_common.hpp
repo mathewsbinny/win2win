@@ -109,6 +109,24 @@ inline U32 file_error(int value) {
     case ENOMEM:case EMFILE:case ENFILE:return 8;case EEXIST:return 80;case ENOSPC:return 112;case EINVAL:return 87;case EPIPE:return 109;default:return 31;}
 }
 
+inline bool is_under_root(const std::filesystem::path& path,const std::filesystem::path& root) {
+    if(root.empty())return false;
+    auto r=root.begin(),p=path.begin();
+    for(;r!=root.end();++r,++p)
+        if(p==path.end() || *p!=*r)return false;
+    return true;
+}
+
+inline bool is_guest_root_path(const Process& process,const std::filesystem::path& path) {
+    return path==process.options.data_root ||
+        (!process.options.profile_root.empty() && path==process.options.profile_root);
+}
+
+inline bool guest_path_writable(const Process& process,const std::filesystem::path& path) {
+    if(process.options.allow_file_write)return true;
+    return !process.options.profile_root.empty() && is_under_root(path,process.options.profile_root);
+}
+
 inline std::filesystem::path resolve_guest_path(Process& process,std::u16string local,bool drive_root=false) {
     std::replace(local.begin(),local.end(),u'\\',u'/');
     if(local.starts_with(u'/') && !local.starts_with(u"//")) {
@@ -117,17 +135,21 @@ inline std::filesystem::path resolve_guest_path(Process& process,std::u16string 
     auto folded=local;for(auto& ch:folded)if(ch>=u'A' && ch<=u'Z')ch=char16_t(ch+(u'a'-u'A'));
     constexpr std::u16string_view guest_root=u"c:/win2win";
     constexpr std::u16string_view guest_root_prefix=u"c:/win2win/";
-    if(folded==guest_root || folded==guest_root_prefix)local=u".";
-    else if(folded.starts_with(guest_root_prefix))local.erase(0,guest_root_prefix.size());
+    bool in_guest_root=false;
+    if(folded==guest_root || folded==guest_root_prefix){local=u".";in_guest_root=true;}
+    else if(folded.starts_with(guest_root_prefix)){local.erase(0,guest_root_prefix.size());in_guest_root=true;}
     else if(drive_root && (folded==u"c:" || folded==u"c:/"))local=u".";
     else if(drive_root && folded.starts_with(u"c:/"))local.erase(0,3);
     if(local.empty() || local.find(u':')!=std::u16string::npos || local.starts_with(u'/'))
         throw GuestFault(FaultKind::unsupported,process.cpu.eip,"absolute guest paths are not enabled");
-    auto result=std::filesystem::weakly_canonical(process.options.data_root/std::filesystem::path(local));
-    auto root=process.options.data_root.begin(),file=result.begin();
-    for(;root!=process.options.data_root.end();++root,++file)
-        if(file==result.end() || *file!=*root)
-            throw GuestFault(FaultKind::unsupported,process.cpu.eip,"guest path escapes configured data root");
+    auto rel_folded=local;for(auto& ch:rel_folded)if(ch>=u'A' && ch<=u'Z')ch=char16_t(ch+(u'a'-u'A'));
+    const bool use_profile=!process.options.profile_root.empty() && in_guest_root &&
+        (rel_folded==u"users" || rel_folded.starts_with(u"users/") ||
+         rel_folded==u"programdata" || rel_folded.starts_with(u"programdata/"));
+    const auto& base_root=use_profile?process.options.profile_root:process.options.data_root;
+    auto result=std::filesystem::weakly_canonical(base_root/std::filesystem::path(local));
+    if(!is_under_root(result,base_root))
+        throw GuestFault(FaultKind::unsupported,process.cpu.eip,"guest path escapes configured data root");
     return result;
 }
 

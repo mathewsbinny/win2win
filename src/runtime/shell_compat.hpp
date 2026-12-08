@@ -113,7 +113,7 @@ U32 create_shell_directory(Process& process, const std::filesystem::path& path) 
         return error ? shell_directory_error(error) : ERROR_FILE_EXISTS;
     }
     if (error) return shell_directory_error(error);
-    if (!process.options.allow_file_write) return ERROR_ACCESS_DENIED;
+    if (!guest_path_writable(process, path)) return ERROR_ACCESS_DENIED;
     if (std::filesystem::create_directories(path, error)) return ERROR_SUCCESS;
     return error ? shell_directory_error(error) : ERROR_ALREADY_EXISTS;
 }

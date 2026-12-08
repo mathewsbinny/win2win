@@ -1787,5 +1787,35 @@ try{
         CHECK(hp3.run()==13);
         CHECK(hp3.report().find("\"hot_blocks\":{\"runs\":1,\"instructions\":2}")!=std::string::npos);
     }
+    {
+        const auto sandbox=std::filesystem::temp_directory_path()/("win2win_profile_root_"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        const auto ro_root=sandbox/"game_root", prof_root=sandbox/"profile_root";
+        std::filesystem::create_directories(ro_root);
+        wr::ProcessOptions prof_opts;
+        prof_opts.data_root=ro_root;
+        prof_opts.profile_root=prof_root;
+        prof_opts.allow_file_write=false;
+        wr::Process pp(step,prof_opts);
+        pp.load(image());
+        const auto docs_dir=pp.put_string("C:\\Win2Win\\Users\\Current\\Documents");
+        const auto users_dir=pp.put_string("C:\\Win2Win\\Users");
+        const auto cur_dir=pp.put_string("C:\\Win2Win\\Users\\Current");
+        CHECK(call(pp,"CreateDirectoryA",{users_dir,0})==1);
+        CHECK(call(pp,"CreateDirectoryA",{cur_dir,0})==1);
+        CHECK(call(pp,"CreateDirectoryA",{docs_dir,0})==1);
+        const auto save_path=pp.put_string("C:\\Win2Win\\Users\\Current\\Documents\\settings.ini");
+        const auto fh=call(pp,"CreateFileA",{save_path,0x40000000u,0,0,2,0,0});
+        CHECK(fh!=0xffffffffu);
+        CHECK(call(pp,"CloseHandle",{fh})==1);
+        CHECK(std::filesystem::exists(prof_root/"Users"/"Current"/"Documents"/"settings.ini"));
+        CHECK(!std::filesystem::exists(ro_root/"Users"));
+        // Writes to data_root must still be denied when allow_file_write is false.
+        const auto game_path=pp.put_string("C:\\Win2Win\\game.ini");
+        CHECK(call(pp,"CreateFileA",{game_path,0x40000000u,0,0,2,0,0})==0xffffffffu);
+        CHECK(pp.last_error==5);
+        CHECK(!std::filesystem::exists(ro_root/"game.ini"));
+        std::error_code ec;
+        std::filesystem::remove_all(sandbox,ec);
+    }
     std::cout<<"process, image, virtual-memory, heap, static/dynamic TLS, ABI and text checks passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
