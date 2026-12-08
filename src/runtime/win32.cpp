@@ -82,7 +82,6 @@ bool GuestOrdinalNameLess::operator()(std::u16string_view left,std::u16string_vi
 }
 
 namespace {
-U32 arg(Process& p,unsigned n){return p.argument(n);}
 
 constexpr U32 guest_process_handle = 0xffffffffu;
 constexpr U32 guest_thread_handle = 0xfffffffeu;
@@ -585,9 +584,6 @@ U32 set_thread_error_mode(Process& process) {
     return 1;
 }
 
-using ApiFunction=std::function<U32(Process&)>;
-void kernel(Process& p,const std::string& name,unsigned args,ApiFunction function){p.register_api("kernel32.dll",name,args,std::move(function));}
-void zero(Memory& memory,U32 pointer,std::size_t count){memory.fill(pointer,count,0);}
 #ifdef _WIN32
 HANDLE file_handle(const Win32State::File& f) {
     if(f.pipe)return f.pipe->host.get();
@@ -750,95 +746,6 @@ U32 stream_type(std::FILE* file) {
     if(S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))return 3;
     return S_ISCHR(st.st_mode)?2u:1u;
 #endif
-}
-std::filesystem::path guest_path(Process& process,U32 pointer,bool unicode=false) {
-    return resolve_guest_path(process,guest_text(process,pointer,unicode,32768));
-}
-
-U32 logical_drive_strings(Process& process,bool unicode) {
-    constexpr std::array<char,5> ansi{'C',':','\\','\0','\0'};
-    constexpr std::array<char16_t,5> wide{u'C',u':',u'\\',u'\0',u'\0'};
-    if(arg(process,0)<ansi.size())return U32(ansi.size());
-    const auto output=arg(process,1);
-    if(unicode) {
-        process.memory.copy_in(output,std::span(reinterpret_cast<const std::uint8_t*>(wide.data()),sizeof(wide)));
-    } else {
-        process.memory.copy_in(output,std::span(reinterpret_cast<const std::uint8_t*>(ansi.data()),ansi.size()));
-    }
-    return U32(ansi.size()-1);
-}
-
-std::filesystem::path disk_directory(Process& process,U32 pointer,bool unicode) {
-    if(!pointer)return process.options.data_root;
-    auto name=guest_text(process,pointer,unicode,32768);
-    if(name.size()>=2 && name[1]==u':' && name[0]!=u'C' && name[0]!=u'c') {
-        process.set_error(15); // ERROR_INVALID_DRIVE
-        return {};
-    }
-    if(name.empty() || name.starts_with(u'/') || name.starts_with(u'\\')) {
-        process.set_error(3); // ERROR_PATH_NOT_FOUND
-        return {};
-    }
-    return resolve_guest_path(process,std::move(name),true);
-}
-
-U32 disk_free_space(Process& process,bool unicode,bool extended) {
-    const auto directory=disk_directory(process,arg(process,0),unicode);
-    if(directory.empty())return 0;
-    std::array<std::uint64_t,4> values{};
-#ifdef _WIN32
-    if(extended) {
-        ULARGE_INTEGER available{},capacity{},free{};
-        if(!::GetDiskFreeSpaceExW(directory.c_str(),&available,&capacity,&free)) {
-            process.set_error(::GetLastError());
-            return 0;
-        }
-        values={available.QuadPart,capacity.QuadPart,free.QuadPart};
-    } else {
-        // Query the volume that backs this directory, including mounted volumes.
-        // The host path never becomes a guest-visible drive name.
-        std::vector<wchar_t> volume(32768);
-        DWORD sectors{},bytes{},available{},capacity{};
-        if(!::GetVolumePathNameW(directory.c_str(),volume.data(),DWORD(volume.size())) ||
-           !::GetDiskFreeSpaceW(volume.data(),&sectors,&bytes,&available,&capacity)) {
-            process.set_error(::GetLastError());
-            return 0;
-        }
-        values={sectors,bytes,available,capacity};
-    }
-#else
-    std::error_code error;
-    if(!std::filesystem::is_directory(directory,error)) {
-        process.set_error(error && error.value()!=ENOENT && error.value()!=ENOTDIR?file_error(error.value()):3);
-        return 0;
-    }
-    if(extended) {
-        const auto space=std::filesystem::space(directory,error);
-        if(error) {process.set_error(file_error(error.value()));return 0;}
-        values={space.available,space.capacity,space.free};
-    } else {
-        struct statvfs stats{};
-        if(::statvfs(directory.c_str(),&stats)) {process.set_error(file_error(errno));return 0;}
-        constexpr unsigned bytes_per_sector=512;
-        const auto block=stats.f_frsize?stats.f_frsize:stats.f_bsize;
-        const auto limit=std::uint64_t(std::numeric_limits<U32>::max());
-        values={std::max<std::uint64_t>(1,block/bytes_per_sector),bytes_per_sector,
-            std::min(limit,std::uint64_t(stats.f_bavail)),std::min(limit,std::uint64_t(stats.f_blocks))};
-    }
-#endif
-    const auto count=extended?3u:4u;
-    for(unsigned index=0;index<count;++index) {
-        const auto output=arg(process,index+1);
-        if(output)process.memory.check(output,extended?8:4,Memory::Write);
-    }
-    for(unsigned index=0;index<count;++index) {
-        const auto output=arg(process,index+1);
-        if(output) {
-            if(extended)write_u64(process.memory,output,values[index]);
-            else process.memory.store(output,U32(values[index]),32);
-        }
-    }
-    return 1;
 }
 
 U32 heap_create(Process& p,U32 flags,U32 initial,U32 maximum) {
