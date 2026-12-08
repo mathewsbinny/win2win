@@ -32,7 +32,7 @@ struct Frame {
             to_native=[this,cs,pos]{if(p.memory.load(lp+48,32)!=pos)g.unsupported("NCCALCSIZE pointer replacement");auto bytes=read_bytes(p,lp,48);std::copy(bytes.begin(),bytes.end(),reinterpret_cast<std::uint8_t*>(cs->rgrc));unposition(cs->lppos,pos);};to_guest();break;}
         case WM_STYLECHANGING:case WM_STYLECHANGED:wp=scalar(native_w);plain(reinterpret_cast<void*>(native_l),8);break;
         case WM_SIZING:case WM_MOVING:wp=scalar(native_w);plain(reinterpret_cast<void*>(native_l),16);break;
-        case WM_SETTEXT:{wp=scalar(native_w);const auto* text=reinterpret_cast<const char*>(native_l);if(!text){lp=0;break;}std::size_t n=0;while(n<32768 && text[n])++n;if(n==32768)g.unsupported("oversized native window text");lp=scratch.string(std::string(text,n));break;}
+        case WM_SETTEXT:case WM_SETTINGCHANGE:{wp=scalar(native_w);const auto* text=reinterpret_cast<const char*>(native_l);if(!text){lp=0;break;}std::size_t n=0;while(n<32768 && text[n])++n;if(n==32768)g.unsupported("oversized native window text");lp=scratch.string(std::string(text,n));break;}
         case WM_GETTEXT:{wp=scalar(native_w);if(wp>32768)g.unsupported("oversized native text output");if(!native_l && wp)g.unsupported("null native text output");lp=wp?scratch.alloc(wp):0;break;}
         case WM_SETCURSOR:case WM_SETFOCUS:case WM_KILLFOCUS:case WM_CONTEXTMENU:wp=g.window_token(reinterpret_cast<HWND>(native_w));lp=scalar(std::uintptr_t(native_l));break;
         case WM_ACTIVATE:case WM_CAPTURECHANGED:wp=scalar(native_w);lp=g.window_token(reinterpret_cast<HWND>(native_l));break;
@@ -70,9 +70,11 @@ LRESULT CALLBACK Gui::procedure(HWND hwnd,UINT message,WPARAM a,LPARAM b) noexce
         if(g.stopping || g.failure || g.p.exited()){
             const auto value=(g.failure && message==WM_NCCREATE)?0:(g.failure && message==WM_CREATE)?-1:DefWindowProcA(hwnd,message,a,b);forget();return value;
         }
-        // Post-Windows-2000 host non-client/accessibility transport is handled
-        // by the host. Its undocumented native pointers never enter the guest.
-        if((message>=0x90 && message<=0x95) || message==0xae || message==0xaf || message==WM_GETOBJECT || (message>=0x31e && message<=0x321) || message==0x33f || message==0x02e0){
+        // Post-Windows-2000 host non-client/accessibility/broadcast transport is handled
+        // by the host. Its undocumented or host-struct native pointers never enter the guest.
+        if((message>=0x90 && message<=0x95) || message==0xae || message==0xaf || message==WM_GETOBJECT ||
+           (message>=0x31e && message<=0x321) || message==0x33f || message==0x02e0 ||
+           ((message==WM_DEVICECHANGE || message==WM_POWERBROADCAST) && b!=0)){
             ++g.host_only;g.host_only_ids.insert(message);return DefWindowProcA(hwnd,message,a,b);
         }
         Frame frame(g,window,message,a,b);++g.callbacks;
