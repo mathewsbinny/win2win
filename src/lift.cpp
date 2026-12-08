@@ -850,16 +850,11 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             throw std::runtime_error("hot block requires at least two admitted straight-line instructions at "+hex(entry));
     }
     std::map<Address,std::ostringstream> chunks;std::map<Address,std::size_t> page_counts;std::map<Address,std::set<std::string>> declarations;std::set<Address> cpu_helper_pages;
-    for(auto it=graph.instructions.begin();it!=graph.instructions.end();++it) {
-        const auto pc=it->first;
-        const auto& i=it->second;
-        const auto next_it=std::next(it);
+    for(const auto& [pc,i]:graph.instructions) {
         std::string statement;
-        bool unsupported=false;
         try{statement=translate(i);}catch(const std::exception& e) {
             const auto why="cannot translate "+hex(pc)+" ("+i.text+"): "+e.what();
             if(!partial)throw std::runtime_error(why);
-            unsupported=true;
             statement="throw wr::GuestFault(wr::FaultKind::unsupported,s.eip,"+quote(why)+");";
         }
         const auto page=pc>>12;
