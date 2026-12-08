@@ -9,7 +9,7 @@ typedef HRESULT (WINAPI *FactoryProc)(REFIID,void**);
 
 int _fltused;
 
-static DWORD records[192];
+static DWORD records[320];
 static DWORD count;
 #define RECORD(value) records[count++]=(DWORD)(value)
 
@@ -191,8 +191,44 @@ static void check_shaders(ID3D11Device* device,ID3D11DeviceContext* context) {
     RECORD(samples[1]);
     if(query_result!=S_OK || samples[0]!=1024 || samples[1])ExitProcess(34);
 
+    static const WORD indices[3]={0,1,2};
+    static const D3D11_BUFFER_DESC index_desc={
+        sizeof(indices),D3D11_USAGE_IMMUTABLE,D3D11_BIND_INDEX_BUFFER,0,0,0
+    };
+    static const D3D11_SUBRESOURCE_DATA index_initial={indices,0,0};
+    ID3D11Buffer* index_buffer=NULL;
+    RECORD(ID3D11Device_CreateBuffer(device,&index_desc,&index_initial,&index_buffer));
+    if(!index_buffer)ExitProcess(42);
+    ID3D11DeviceContext_IASetIndexBuffer(context,index_buffer,DXGI_FORMAT_R16_UINT,0);
+    ID3D11DeviceContext_VSSetSamplers(context,0,1,&sampler);
+    ID3D11DeviceContext_GSSetShader(context,NULL,NULL,0);
+    ID3D11DeviceContext_CSSetShader(context,NULL,NULL,0);
+    ID3D11DeviceContext_Begin(context,(ID3D11Asynchronous*)query);
+    ID3D11DeviceContext_DrawIndexed(context,3,0,0);
+    ID3D11DeviceContext_End(context,(ID3D11Asynchronous*)query);
+    samples[0]=samples[1]=0;
+    query_result=S_FALSE;
+    for(UINT i=0;i<200 && query_result==S_FALSE;++i) {
+        query_result=ID3D11DeviceContext_GetData(context,(ID3D11Asynchronous*)query,samples,sizeof(samples),0);
+        if(query_result==S_FALSE)Sleep(1);
+    }
+    RECORD(query_result);
+    RECORD(samples[0]);
+    if(query_result!=S_OK || samples[0]!=1024 || samples[1])ExitProcess(43);
+    ID3D11DeviceContext_DrawIndexedInstanced(context,3,1,0,0,0);
+    ID3D11DeviceContext_DrawInstanced(context,3,1,0,0);
+    ID3D11DeviceContext_Flush(context);
+
     ID3D11Buffer* empty_buffer=NULL;
     ID3D11SamplerState* empty_sampler=NULL;
+    ID3D11ShaderResourceView* empty_srv=NULL;
+    ID3D11DeviceContext_GSSetConstantBuffers(context,0,1,&empty_buffer);
+    ID3D11DeviceContext_GSSetShaderResources(context,0,1,&empty_srv);
+    ID3D11DeviceContext_GSSetSamplers(context,0,1,&empty_sampler);
+    ID3D11DeviceContext_CSSetConstantBuffers(context,0,1,&empty_buffer);
+    ID3D11DeviceContext_CSSetSamplers(context,0,1,&empty_sampler);
+    ID3D11DeviceContext_VSSetSamplers(context,0,1,&empty_sampler);
+    ID3D11DeviceContext_IASetIndexBuffer(context,NULL,DXGI_FORMAT_R16_UINT,0);
     ID3D11DeviceContext_IASetVertexBuffers(context,0,1,&empty_buffer,&stride,&offset);
     ID3D11DeviceContext_IASetInputLayout(context,NULL);
     ID3D11DeviceContext_PSSetSamplers(context,0,1,&empty_sampler);
@@ -201,6 +237,8 @@ static void check_shaders(ID3D11Device* device,ID3D11DeviceContext* context) {
     ID3D11DeviceContext_RSSetState(context,NULL);
     ID3D11DeviceContext_OMSetDepthStencilState(context,NULL,0);
     ID3D11DeviceContext_OMSetBlendState(context,NULL,NULL,0xffffffffu);
+    ID3D11DeviceContext_ClearState(context);
+    ID3D11Buffer_Release(index_buffer);
     ID3D11Buffer_Release(vertex_buffer);
     ID3D11Query_Release(query);
     ID3D11BlendState_Release(blend);
@@ -276,6 +314,87 @@ static void check_video_plane(ID3D11Device* device,ID3D11DeviceContext* context)
     ID3D11DeviceContext_Unmap(context,(ID3D11Resource*)readback,0);
     ID3D11Texture2D_Release(readback);
     ID3D11Texture2D_Release(video);
+
+    static const D3D11_TEXTURE2D_DESC rgba_desc={
+        4,2,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE,0,0
+    };
+    static const D3D11_TEXTURE2D_DESC rgba_readback_desc={
+        4,2,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_STAGING,0,D3D11_CPU_ACCESS_READ,0
+    };
+    static const DWORD rgba_pixels[2][4]={
+        {0x11223344u,0x55667788u,0x99aabbccu,0xddeeff00u},
+        {0x01020304u,0x05060708u,0x090a0b0cu,0x0d0e0f10u}
+    };
+    static const DWORD rgba_patch[2]={0xdeadbeefu,0xcafebabeu};
+    static const D3D11_BOX rgba_box={1,1,0,3,2,1};
+    static const D3D11_BOX copy_box={0,0,0,4,2,1};
+    ID3D11Texture2D* rgba=NULL;
+    ID3D11Texture2D* rgba_readback=NULL;
+    RECORD(ID3D11Device_CreateTexture2D(device,&rgba_desc,NULL,&rgba));
+    RECORD(ID3D11Device_CreateTexture2D(device,&rgba_readback_desc,NULL,&rgba_readback));
+    if(!rgba || !rgba_readback)ExitProcess(44);
+    ID3D11DeviceContext_UpdateSubresource(context,(ID3D11Resource*)rgba,0,NULL,rgba_pixels,16,sizeof(rgba_pixels));
+    ID3D11DeviceContext_UpdateSubresource(context,(ID3D11Resource*)rgba,0,&rgba_box,rgba_patch,8,sizeof(rgba_patch));
+    ID3D11DeviceContext_CopySubresourceRegion(context,(ID3D11Resource*)rgba_readback,0,0,0,0,(ID3D11Resource*)rgba,0,&copy_box);
+    D3D11_MAPPED_SUBRESOURCE rgba_mapped;
+    const HRESULT rgba_hr=ID3D11DeviceContext_Map(context,(ID3D11Resource*)rgba_readback,0,D3D11_MAP_READ,0,&rgba_mapped);
+    RECORD(rgba_hr);
+    if(FAILED(rgba_hr) || !rgba_mapped.pData || rgba_mapped.RowPitch<16)ExitProcess(45);
+    for(UINT y=0;y<2;++y) {
+        const DWORD* row=(const DWORD*)((const BYTE*)rgba_mapped.pData+y*rgba_mapped.RowPitch);
+        for(UINT x=0;x<4;++x) {
+            DWORD expected=rgba_pixels[y][x];
+            if(y==1 && x>=1 && x<=2)expected=rgba_patch[x-1];
+            if(row[x]!=expected)ExitProcess(46);
+            RECORD(row[x]);
+        }
+    }
+    ID3D11DeviceContext_Unmap(context,(ID3D11Resource*)rgba_readback,0);
+    ID3D11Texture2D_Release(rgba_readback);
+    ID3D11Texture2D_Release(rgba);
+
+    static const D3D11_BUFFER_DESC default_buf_desc={16,D3D11_USAGE_DEFAULT,D3D11_BIND_VERTEX_BUFFER,0,0,0};
+    static const D3D11_BUFFER_DESC buf_readback_desc={16,D3D11_USAGE_STAGING,0,D3D11_CPU_ACCESS_READ,0,0};
+    static const DWORD buf_init[4]={0x10101010u,0x20202020u,0x30303030u,0x40404040u};
+    static const DWORD buf_patch[2]={0xaaaa5555u,0x12345678u};
+    static const D3D11_BOX buf_box={4,0,0,12,1,1};
+    ID3D11Buffer* default_buf=NULL;
+    ID3D11Buffer* buf_readback=NULL;
+    RECORD(ID3D11Device_CreateBuffer(device,&default_buf_desc,NULL,&default_buf));
+    RECORD(ID3D11Device_CreateBuffer(device,&buf_readback_desc,NULL,&buf_readback));
+    if(!default_buf || !buf_readback)ExitProcess(47);
+    ID3D11DeviceContext_UpdateSubresource(context,(ID3D11Resource*)default_buf,0,NULL,buf_init,0,0);
+    ID3D11DeviceContext_UpdateSubresource(context,(ID3D11Resource*)default_buf,0,&buf_box,buf_patch,0,0);
+    ID3D11DeviceContext_CopyResource(context,(ID3D11Resource*)buf_readback,(ID3D11Resource*)default_buf);
+    D3D11_MAPPED_SUBRESOURCE buf_mapped;
+    if(FAILED(ID3D11DeviceContext_Map(context,(ID3D11Resource*)buf_readback,0,D3D11_MAP_READ,0,&buf_mapped)) ||
+       !buf_mapped.pData)
+        ExitProcess(48);
+    {
+        static const DWORD expected_buf[4]={0x10101010u,0xaaaa5555u,0x12345678u,0x40404040u};
+        const DWORD* actual_buf=(const DWORD*)buf_mapped.pData;
+        for(UINT i=0;i<4;++i) {
+            if(actual_buf[i]!=expected_buf[i])ExitProcess(49);
+            RECORD(actual_buf[i]);
+        }
+    }
+    ID3D11DeviceContext_Unmap(context,(ID3D11Resource*)buf_readback,0);
+    ID3D11Buffer_Release(buf_readback);
+    ID3D11Buffer_Release(default_buf);
+
+    static const D3D11_TEXTURE2D_DESC mip_desc={
+        4,4,2,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,
+        D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET,0,D3D11_RESOURCE_MISC_GENERATE_MIPS
+    };
+    ID3D11Texture2D* mip_tex=NULL;
+    ID3D11ShaderResourceView* mip_srv=NULL;
+    RECORD(ID3D11Device_CreateTexture2D(device,&mip_desc,NULL,&mip_tex));
+    if(!mip_tex)ExitProcess(50);
+    RECORD(ID3D11Device_CreateShaderResourceView(device,(ID3D11Resource*)mip_tex,NULL,&mip_srv));
+    if(!mip_srv)ExitProcess(51);
+    ID3D11DeviceContext_GenerateMips(context,mip_srv);
+    ID3D11ShaderResourceView_Release(mip_srv);
+    ID3D11Texture2D_Release(mip_tex);
 }
 
 static void check_resources(ID3D11Device* device,ID3D11Texture2D* backbuffer) {

@@ -82,7 +82,15 @@ def main():
                 "ID3D11DeviceContext::IASetVertexBuffers", "ID3D11DeviceContext::IASetPrimitiveTopology",
                 "ID3D11DeviceContext::RSSetState", "ID3D11DeviceContext::OMSetDepthStencilState",
                 "ID3D11DeviceContext::OMSetBlendState", "ID3D11DeviceContext::Begin",
-                "ID3D11DeviceContext::Draw", "ID3D11DeviceContext::End", "ID3D11DeviceContext::GetData",
+                "ID3D11DeviceContext::Draw", "ID3D11DeviceContext::DrawIndexed",
+                "ID3D11DeviceContext::DrawIndexedInstanced", "ID3D11DeviceContext::DrawInstanced",
+                "ID3D11DeviceContext::IASetIndexBuffer", "ID3D11DeviceContext::VSSetSamplers",
+                "ID3D11DeviceContext::GSSetShader", "ID3D11DeviceContext::GSSetConstantBuffers",
+                "ID3D11DeviceContext::GSSetShaderResources", "ID3D11DeviceContext::GSSetSamplers",
+                "ID3D11DeviceContext::CSSetShader", "ID3D11DeviceContext::CSSetConstantBuffers",
+                "ID3D11DeviceContext::CSSetSamplers", "ID3D11DeviceContext::CopySubresourceRegion",
+                "ID3D11DeviceContext::GenerateMips", "ID3D11DeviceContext::Flush", "ID3D11DeviceContext::ClearState",
+                "ID3D11DeviceContext::End", "ID3D11DeviceContext::GetData",
                 "ID3D11DeviceContext::UpdateSubresource", "ID3D11Device::CheckFeatureSupport"}
     observed = {item["symbol"] for item in evidence["api_dispatch_totals"] if item["completed"]}
     assert expected <= observed, observed

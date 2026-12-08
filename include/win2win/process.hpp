@@ -228,6 +228,7 @@ public:
     void exit(U32 code,bool notify_tls=true);
     bool exited() const{return exited_;}
     bool has_live_guest_workers() const{return live_workers_!=0;}
+    bool has_runnable_guest_worker() const;
     U32 create_guest_thread(U32 entry,U32 argument,U32 stack_size,bool suspended,U32 id_output,
                             bool crt_basic=false);
     U32 suspend_guest_thread(U32 handle,bool suspend);

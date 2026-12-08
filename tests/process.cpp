@@ -1701,5 +1701,91 @@ try{
     bool interrupted=false;
     try{tls_fault.run();}catch(const std::runtime_error& e){interrupted=std::string_view(e.what()).find("interrupted TLS")!=std::string_view::npos;}
     CHECK(interrupted && tls_fault.memory.load(0x402110,32)==2);
+    {
+        // Hot blocks execute while live workers are suspended/parked, and fall back to single-step while runnable.
+        wr::U32 worker_handle_value=0;
+        const auto hot_step_fn=[](wr::Cpu& s,wr::Memory& m,std::uint64_t&) {
+            if(s.eip==0x400fff){s.eip=0x401000;return true;}
+            if(s.eip==0x401000){s.r[wr::EAX]+=1;s.eip=0x401001;return true;}
+            if(s.eip==0x401001){s.r[wr::EAX]+=2;s.eip=0x401002;return true;}
+            if(s.eip==0x401002){
+                // After executing 0x401000..0x401001 once (while worker is suspended), resume worker and jump to 0x401004.
+                s.eip=0x401004;return true;
+            }
+            if(s.eip==0x401004){s.eip=wr::pop(s,m);return true;}
+            if(s.eip==0x401010){s.r[wr::EDX]=99;s.eip=wr::pop(s,m);return true;}
+            return false;
+        };
+        const auto hot_block_fn=[](wr::Cpu& s,wr::Memory&,std::uint64_t& budget,wr::HotBlockRun& run) {
+            if(s.eip!=0x401000)return;
+            if(run.completed==run.limit || s.eip==run.stop_before)return;
+            s.r[wr::EAX]+=1;s.eip=0x401001;run.last_pc=0x401000;++run.completed;
+            if(run.completed==run.limit || s.eip==run.stop_before)return;
+            wr::tick(budget,s.eip);
+            s.r[wr::EAX]+=2;s.eip=0x401002;run.last_pc=0x401001;++run.completed;
+        };
+        constexpr wr::U32 hot_entries[]={0x401000};
+        wr::ProcessOptions hot_opts;hot_opts.run_hot_blocks=true;
+        wr::Process hp(hot_step_fn,hot_opts,hot_block_fn,hot_entries);
+        hp.register_api("kernel32.dll","TestResumeWorker",0,[&](wr::Process& q)->wr::U32 {
+            CHECK(q.has_live_guest_workers() && !q.has_runnable_guest_worker());
+            CHECK(q.suspend_guest_thread(worker_handle_value,false)==1);
+            CHECK(q.has_runnable_guest_worker());
+            while(q.schedule_guest_worker()){}
+            return q.cpu.r[wr::EAX];
+        });
+        hp.load(image());
+        worker_handle_value=hp.create_guest_thread(0x401010,0,0,true,0);
+        CHECK(hp.has_live_guest_workers() && !hp.has_runnable_guest_worker());
+        const auto resume_stub=hp.resolve("kernel32.dll","TestResumeWorker",true);
+        // Primary runs 0x401000 (hot block while worker is live+suspended) -> 0x401002 -> 0x401004 -> pops resume_stub -> pops PROCESS_RETURN.
+        hp.cpu.r[wr::EAX]=10;
+        hp.cpu.r[wr::ESP]-=4;
+        hp.memory.store(hp.cpu.r[wr::ESP],resume_stub,32);
+        hp.cpu.eip=0x401000;
+        CHECK(hp.run()==13);
+        CHECK(hp.report().find("\"hot_blocks\":{\"runs\":1,\"instructions\":2}")!=std::string::npos);
+
+        // Now verify hot block is bypassed while a worker is runnable (not suspended/parked).
+        wr::Process hp2(hot_step_fn,hot_opts,hot_block_fn,hot_entries);
+        hp2.load(image());
+        const auto w2=hp2.create_guest_thread(0x401010,0,0,false,0);
+        (void)w2;
+        CHECK(hp2.has_live_guest_workers() && hp2.has_runnable_guest_worker());
+        hp2.cpu.r[wr::EAX]=10;
+        hp2.cpu.eip=0x401000;
+        CHECK(hp2.run()==13);
+        CHECK(hp2.report().find("\"hot_blocks\":{\"runs\":0,\"instructions\":0}")!=std::string::npos);
+
+        // Also verify hot block executes while a live worker is genuinely parked in a wait.
+        bool release_parked=false;
+        wr::Process hp3(hot_step_fn,hot_opts,hot_block_fn,hot_entries);
+        hp3.register_api("kernel32.dll","TestParkWorker",0,[&](wr::Process& q)->wr::U32 {
+            if(q.can_park_guest_worker()) {
+                q.park_guest_worker([&]()->std::optional<wr::U32>{
+                    if(!release_parked)return std::nullopt;
+                    return 0u;
+                });
+            }
+            return 0u;
+        });
+        hp3.register_api("kernel32.dll","TestReleaseParked",0,[&](wr::Process& q)->wr::U32 {
+            CHECK(q.has_live_guest_workers() && !q.has_runnable_guest_worker());
+            release_parked=true;
+            while(q.schedule_guest_worker()){}
+            return q.cpu.r[wr::EAX];
+        });
+        hp3.load(image());
+        const auto park_stub=hp3.resolve("kernel32.dll","TestParkWorker",true);
+        const auto release_stub=hp3.resolve("kernel32.dll","TestReleaseParked",true);
+        hp3.create_guest_thread(park_stub,0,0,false,0);
+        // Primary runs 0x400fff -> schedule_guest_worker parks worker in TestParkWorker -> primary hits 0x401000 hot block.
+        hp3.cpu.r[wr::EAX]=10;
+        hp3.cpu.r[wr::ESP]-=4;
+        hp3.memory.store(hp3.cpu.r[wr::ESP],release_stub,32);
+        hp3.cpu.eip=0x400fff;
+        CHECK(hp3.run()==13);
+        CHECK(hp3.report().find("\"hot_blocks\":{\"runs\":1,\"instructions\":2}")!=std::string::npos);
+    }
     std::cout<<"process, image, virtual-memory, heap, static/dynamic TLS, ABI and text checks passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

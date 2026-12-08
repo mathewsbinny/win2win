@@ -455,15 +455,24 @@ class Textures {
         return entry->second;
     }
 
-    std::pair<U32,U32> r8_texture_extent(ID3D11Texture2D& texture,U32 subresource) {
+    struct Texture2DLayout {U32 width,height;TextureBlock block;};
+
+    Texture2DLayout texture2d_layout(ID3D11Texture2D& texture,U32 subresource) {
         D3D11_TEXTURE2D_DESC desc{};
         texture.GetDesc(&desc);
-        if(desc.Format!=DXGI_FORMAT_R8_UNORM)
+        const auto block=texture_block(desc.Format);
+        if(!block.bytes)
             throw GuestFault(FaultKind::unsupported,p.cpu.eip,"unsupported D3D11 texture transfer format");
         if(!desc.MipLevels || subresource/desc.MipLevels>=desc.ArraySize)
             throw GuestFault(FaultKind::unsupported,p.cpu.eip,"invalid D3D11 texture subresource");
         const auto mip=subresource%desc.MipLevels;
-        return {std::max(1u,desc.Width>>mip),std::max(1u,desc.Height>>mip)};
+        return {std::max(1u,desc.Width>>mip),std::max(1u,desc.Height>>mip),block};
+    }
+
+    static std::pair<std::uint64_t,std::uint64_t> block_rows(U32 width,U32 height,TextureBlock block) {
+        const auto cols=(std::uint64_t(width)+block.width-1)/block.width;
+        const auto rows=(std::uint64_t(height)+block.height-1)/block.height;
+        return {cols*block.bytes,rows};
     }
 
     U32 map_resource(Args a) {
@@ -473,21 +482,22 @@ class Textures {
         if(!a[5])return U32(E_INVALIDARG);
         p.memory.check(a[5],12,Memory::Write);
         auto* resource=static_cast<ID3D11Resource*>(entry.native.get());
-        U32 width{},height=1;
+        std::uint64_t row_bytes{},rows=1;
         if(entry.kind==Kind::buffer11) {
             D3D11_BUFFER_DESC desc{};
             static_cast<ID3D11Buffer*>(resource)->GetDesc(&desc);
-            width=desc.ByteWidth;
+            row_bytes=desc.ByteWidth;
         } else {
-            std::tie(width,height)=r8_texture_extent(*static_cast<ID3D11Texture2D*>(resource),a[2]);
+            const auto layout=texture2d_layout(*static_cast<ID3D11Texture2D*>(resource),a[2]);
+            std::tie(row_bytes,rows)=block_rows(layout.width,layout.height,layout.block);
         }
         D3D11_MAPPED_SUBRESOURCE mapping{};
         const auto hr=context.Map(resource,a[2],D3D11_MAP(a[3]),a[4],&mapping);
         if(FAILED(hr))return U32(hr);
         U32 alias{};
         try {
-            const auto bytes=std::uint64_t(mapping.RowPitch)*(height-1)+width;
-            if(mapping.pData && (height==1 || mapping.RowPitch>=width) && bytes<=512ull*1024*1024) {
+            const auto bytes=rows>1?std::uint64_t(mapping.RowPitch)*(rows-1)+row_bytes:row_bytes;
+            if(mapping.pData && bytes>0 && (rows<=1 || mapping.RowPitch>=row_bytes) && bytes<=512ull*1024*1024) {
                 alias=p.map_external_bytes({static_cast<std::uint8_t*>(mapping.pData),std::size_t(bytes)});
                 if(alias && a[3]==D3D11_MAP_READ)p.memory.protect(alias,std::size_t(bytes),Memory::Read);
             }
@@ -518,29 +528,57 @@ class Textures {
         entry.mapping_context.reset();
     }
 
-    U32 update_texture(Args a) {
+    U32 update_subresource(Args a) {
         auto& context=get<ID3D11DeviceContext>(a[0],Kind::context11);
-        auto& texture=get<ID3D11Texture2D>(a[1],Kind::texture11);
-        auto [width,height]=r8_texture_extent(texture,a[2]);
+        auto& entry=resource11(a[1]);
+        auto* resource=static_cast<ID3D11Resource*>(entry.native.get());
         D3D11_BOX box{};
-        if(a[3]) {
-            read_structure(a[3],box);
-            if(box.right>width || box.bottom>height || box.front || box.back!=1 ||
-               box.left>box.right || box.top>box.bottom)
-                throw GuestFault(FaultKind::unsupported,p.cpu.eip,"invalid D3D11 texture upload box");
-            width=box.right-box.left;
-            height=box.bottom-box.top;
-            if(!width || !height)return 0;
+        std::uint64_t bytes{};
+        if(entry.kind==Kind::buffer11) {
+            if(a[2])throw GuestFault(FaultKind::unsupported,p.cpu.eip,"invalid D3D11 buffer subresource");
+            D3D11_BUFFER_DESC desc{};
+            static_cast<ID3D11Buffer*>(resource)->GetDesc(&desc);
+            bytes=desc.ByteWidth;
+            if(a[3]) {
+                read_structure(a[3],box);
+                if(box.right>desc.ByteWidth || box.left>box.right ||
+                   box.top || box.bottom!=1 || box.front || box.back!=1)
+                    throw GuestFault(FaultKind::unsupported,p.cpu.eip,"invalid D3D11 buffer upload box");
+                bytes=box.right-box.left;
+                if(!bytes)return 0;
+            }
+            if(!a[4])throw GuestFault(FaultKind::unsupported,p.cpu.eip,"invalid D3D11 buffer upload source");
+            if(bytes>input_limit)
+                throw GuestFault(FaultKind::unsupported,p.cpu.eip,"D3D11 buffer upload exceeds input limit");
+        } else {
+            auto& texture=*static_cast<ID3D11Texture2D*>(resource);
+            const auto layout=texture2d_layout(texture,a[2]);
+            U32 width=layout.width,height=layout.height;
+            if(a[3]) {
+                read_structure(a[3],box);
+                const auto max_width=U32(((std::uint64_t(width)+layout.block.width-1)/layout.block.width)*layout.block.width);
+                const auto max_height=U32(((std::uint64_t(height)+layout.block.height-1)/layout.block.height)*layout.block.height);
+                if(box.right>max_width || box.bottom>max_height || box.front || box.back!=1 ||
+                   box.left>box.right || box.top>box.bottom)
+                    throw GuestFault(FaultKind::unsupported,p.cpu.eip,"invalid D3D11 texture upload box");
+                if((layout.block.width>1 && ((box.left%layout.block.width) || (box.right!=width && (box.right%layout.block.width)))) ||
+                   (layout.block.height>1 && ((box.top%layout.block.height) || (box.bottom!=height && (box.bottom%layout.block.height)))))
+                    throw GuestFault(FaultKind::unsupported,p.cpu.eip,"unaligned D3D11 block-compressed upload box");
+                width=box.right-box.left;
+                height=box.bottom-box.top;
+                if(!width || !height)return 0;
+            }
+            const auto [row_bytes,rows]=block_rows(width,height,layout.block);
+            if(!a[4] || (rows>1 && a[5]<row_bytes))
+                throw GuestFault(FaultKind::unsupported,p.cpu.eip,"invalid D3D11 texture upload source");
+            bytes=rows>1?std::uint64_t(a[5])*(rows-1)+row_bytes:row_bytes;
+            if(bytes>input_limit)
+                throw GuestFault(FaultKind::unsupported,p.cpu.eip,"D3D11 texture upload exceeds input limit");
         }
-        if(!a[4] || a[5]<width)
-            throw GuestFault(FaultKind::unsupported,p.cpu.eip,"invalid D3D11 texture upload source");
-        const auto bytes=std::uint64_t(a[5])*(height-1)+width;
-        if(bytes>input_limit)
-            throw GuestFault(FaultKind::unsupported,p.cpu.eip,"D3D11 texture upload exceeds input limit");
         p.memory.check(a[4],std::size_t(bytes),Memory::Read);
         std::vector<std::uint8_t> source(static_cast<std::size_t>(bytes));
         p.memory.copy_out(a[4],source);
-        context.UpdateSubresource(&texture,a[2],a[3]?&box:nullptr,source.data(),a[5],a[6]);
+        context.UpdateSubresource(resource,a[2],a[3]?&box:nullptr,source.data(),a[5],a[6]);
         return 0;
     }
 
@@ -768,6 +806,10 @@ public:
             add(11,"VSSetShader",4,[this](Args a){
                 return set_shader(a,Kind::vertex11,&ID3D11DeviceContext::VSSetShader);
             });
+            add(12,"DrawIndexed",4,[this](Args a){
+                get<ID3D11DeviceContext>(a[0],Kind::context11).DrawIndexed(a[1],a[2],std::int32_t(a[3]));
+                return 0u;
+            });
             add(13,"Draw",3,[this](Args a){
                 get<ID3D11DeviceContext>(a[0],Kind::context11).Draw(a[1],a[2]);
                 return 0u;
@@ -790,6 +832,29 @@ public:
                 return 0u;
             });
             add(18,"IASetVertexBuffers",6,[this](Args a){return set_vertex_buffers(a);});
+            add(19,"IASetIndexBuffer",4,[this](Args a){
+                get<ID3D11DeviceContext>(a[0],Kind::context11).IASetIndexBuffer(
+                    get_optional<ID3D11Buffer>(a[1],Kind::buffer11),DXGI_FORMAT(a[2]),a[3]);
+                return 0u;
+            });
+            add(20,"DrawIndexedInstanced",6,[this](Args a){
+                get<ID3D11DeviceContext>(a[0],Kind::context11).DrawIndexedInstanced(
+                    a[1],a[2],a[3],std::int32_t(a[4]),a[5]);
+                return 0u;
+            });
+            add(21,"DrawInstanced",5,[this](Args a){
+                get<ID3D11DeviceContext>(a[0],Kind::context11).DrawInstanced(a[1],a[2],a[3],a[4]);
+                return 0u;
+            });
+            add(22,"GSSetConstantBuffers",4,[this](Args a){
+                return bind_slots<ID3D11Buffer,D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT>(
+                    a,Kind::buffer11,&ID3D11DeviceContext::GSSetConstantBuffers);
+            });
+            add(23,"GSSetShader",4,[this](Args a){
+                if(a[1] || a[3])throw GuestFault(FaultKind::unsupported,p.cpu.eip,"D3D11 non-null geometry shaders are unsupported");
+                get<ID3D11DeviceContext>(a[0],Kind::context11).GSSetShader(nullptr,nullptr,0);
+                return 0u;
+            });
             add(24,"IASetPrimitiveTopology",2,[this](Args a){
                 get<ID3D11DeviceContext>(a[0],Kind::context11).IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY(a[1]));
                 return 0u;
@@ -797,6 +862,10 @@ public:
             add(25,"VSSetShaderResources",4,[this](Args a){
                 return bind_slots<ID3D11ShaderResourceView,D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT>(
                     a,Kind::srv11,&ID3D11DeviceContext::VSSetShaderResources);
+            });
+            add(26,"VSSetSamplers",4,[this](Args a){
+                return bind_slots<ID3D11SamplerState,D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT>(
+                    a,Kind::sampler11,&ID3D11DeviceContext::VSSetSamplers);
             });
             add(27,"Begin",2,[this](Args a){
                 get<ID3D11DeviceContext>(a[0],Kind::context11).Begin(&get<ID3D11Query>(a[1],Kind::query11));
@@ -807,6 +876,14 @@ public:
                 return 0u;
             });
             add(29,"GetData",5,[this](Args a){return query_data(a);});
+            add(31,"GSSetShaderResources",4,[this](Args a){
+                return bind_slots<ID3D11ShaderResourceView,D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT>(
+                    a,Kind::srv11,&ID3D11DeviceContext::GSSetShaderResources);
+            });
+            add(32,"GSSetSamplers",4,[this](Args a){
+                return bind_slots<ID3D11SamplerState,D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT>(
+                    a,Kind::sampler11,&ID3D11DeviceContext::GSSetSamplers);
+            });
             add(33,"OMSetRenderTargets",4,[this](Args a){return set_render_targets(a);});
             add(35,"OMSetBlendState",4,[this](Args a){
                 std::array<float,4> factors{};
@@ -833,6 +910,15 @@ public:
                 return set_rasterizer<D3D11_RECT,D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE>(
                     a,&ID3D11DeviceContext::RSSetScissorRects);
             });
+            add(46,"CopySubresourceRegion",9,[this](Args a){
+                auto& context=get<ID3D11DeviceContext>(a[0],Kind::context11);
+                auto* dest=static_cast<ID3D11Resource*>(resource11(a[1]).native.get());
+                auto* source=static_cast<ID3D11Resource*>(resource11(a[6]).native.get());
+                D3D11_BOX box{};
+                if(a[8])read_structure(a[8],box);
+                context.CopySubresourceRegion(dest,a[2],a[3],a[4],a[5],source,a[7],a[8]?&box:nullptr);
+                return 0u;
+            });
             add(47,"CopyResource",3,[this](Args a){
                 auto& context=get<ID3D11DeviceContext>(a[0],Kind::context11);
                 auto* dest=static_cast<ID3D11Resource*>(resource11(a[1]).native.get());
@@ -840,7 +926,7 @@ public:
                 context.CopyResource(dest,source);
                 return 0u;
             });
-            add(48,"UpdateSubresource",7,[this](Args a){return update_texture(a);});
+            add(48,"UpdateSubresource",7,[this](Args a){return update_subresource(a);});
             add(50,"ClearRenderTargetView",3,[this](Args a){
                 std::array<float,4> color{};
                 read_structure(a[2],color);
@@ -853,11 +939,44 @@ public:
                     &get<ID3D11DepthStencilView>(a[1],Kind::dsv11),a[2],std::bit_cast<float>(a[3]),UINT8(a[4]));
                 return 0u;
             });
+            add(54,"GenerateMips",2,[this](Args a){
+                get<ID3D11DeviceContext>(a[0],Kind::context11).GenerateMips(
+                    &get<ID3D11ShaderResourceView>(a[1],Kind::srv11));
+                return 0u;
+            });
+            add(57,"ResolveSubresource",6,[this](Args a){
+                auto& context=get<ID3D11DeviceContext>(a[0],Kind::context11);
+                auto* dest=static_cast<ID3D11Resource*>(resource11(a[1]).native.get());
+                auto* source=static_cast<ID3D11Resource*>(resource11(a[3]).native.get());
+                context.ResolveSubresource(dest,a[2],source,a[4],DXGI_FORMAT(a[5]));
+                return 0u;
+            });
             add(67,"CSSetShaderResources",4,[this](Args a){
                 return bind_slots<ID3D11ShaderResourceView,D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT>(
                     a,Kind::srv11,&ID3D11DeviceContext::CSSetShaderResources);
             });
+            add(69,"CSSetShader",4,[this](Args a){
+                if(a[1] || a[3])throw GuestFault(FaultKind::unsupported,p.cpu.eip,"D3D11 non-null compute shaders are unsupported");
+                get<ID3D11DeviceContext>(a[0],Kind::context11).CSSetShader(nullptr,nullptr,0);
+                return 0u;
+            });
+            add(70,"CSSetSamplers",4,[this](Args a){
+                return bind_slots<ID3D11SamplerState,D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT>(
+                    a,Kind::sampler11,&ID3D11DeviceContext::CSSetSamplers);
+            });
+            add(71,"CSSetConstantBuffers",4,[this](Args a){
+                return bind_slots<ID3D11Buffer,D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT>(
+                    a,Kind::buffer11,&ID3D11DeviceContext::CSSetConstantBuffers);
+            });
             add(3,"GetDevice",2,[this](Args a){return get_device(get<ID3D11DeviceContext>(a[0],Kind::context11),a[1],Kind::device11);});
+            add(110,"ClearState",1,[this](Args a){
+                get<ID3D11DeviceContext>(a[0],Kind::context11).ClearState();
+                return 0u;
+            });
+            add(111,"Flush",1,[this](Args a){
+                get<ID3D11DeviceContext>(a[0],Kind::context11).Flush();
+                return 0u;
+            });
             add(112,"GetType",1,[this](Args a){return U32(get<ID3D11DeviceContext>(a[0],Kind::context11).GetType());});
             add(113,"GetContextFlags",1,[this](Args a){return get<ID3D11DeviceContext>(a[0],Kind::context11).GetContextFlags();});
         });

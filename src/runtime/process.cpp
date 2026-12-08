@@ -676,7 +676,7 @@ void Process::step_guest(std::optional<U32>& previous_pc,const char* failure,
         record_guest_instruction(hot.last_pc);
     };
     try {
-        if(allow_hot_block && hot_step_ && !live_workers_ &&
+        if(allow_hot_block && hot_step_ && !has_runnable_guest_worker() &&
            std::binary_search(hot_entries_.begin(),hot_entries_.end(),pc) &&
            !has_pending_io() && !(wave_audio_ && wave_audio_->has_pending_buffers())) {
             const auto watch=pending_first_hits_.lower_bound(pc);
@@ -1213,6 +1213,15 @@ bool Process::run_worker_slice(U32 handle,Worker& worker) {
         if(!worker.handle_open && !worker.aliases)workers_.erase(handle);
     }
     return progressed;
+}
+
+bool Process::has_runnable_guest_worker() const {
+    if(!live_workers_)return false;
+    for(const auto& [handle,worker]:workers_) {
+        (void)handle;
+        if(!worker->finished && !worker->suspensions && !worker->wait)return true;
+    }
+    return false;
 }
 
 bool Process::schedule_guest_worker() {
