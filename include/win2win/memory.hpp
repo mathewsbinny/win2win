@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <memory>
@@ -57,8 +58,39 @@ private:
         const std::uint8_t* bytes() const {return external?external:data->data();}
     };
     struct Region { U32 base; std::size_t size; unsigned allocation_permissions; std::vector<Page> pages; };
+    struct PageEntry {
+        std::uint8_t* data{};
+        U32 valid_bytes{};
+        std::uint16_t permissions{};
+        bool owned{};
+    };
+    static_assert(sizeof(PageEntry)==16);
+    static constexpr std::size_t PAGE_COUNT=std::size_t{1}<<20;
     std::map<U32,Region> regions_;
+    std::vector<PageEntry> page_table_{PAGE_COUNT};
     mutable std::recursive_mutex mutex_;
+    void sync_page_table(const Region& r,std::size_t first,std::size_t last) {
+        if((r.base&(PAGE-1))!=0)return;
+        const std::size_t base_page=std::size_t(r.base>>12);
+        for(std::size_t i=first;i<=last;++i) {
+            const auto& p=r.pages[i];
+            auto& entry=page_table_[base_page+i];
+            if(p.committed()) {
+                entry.data=const_cast<std::uint8_t*>(p.bytes());
+                entry.valid_bytes=U32(std::min<std::size_t>(PAGE,r.size-i*PAGE));
+                entry.permissions=std::uint16_t(p.permissions);
+                entry.owned=bool(p.data);
+            } else {
+                entry={};
+            }
+        }
+    }
+    void clear_page_table(U32 base,std::size_t size) {
+        if((base&(PAGE-1))!=0 || !size)return;
+        const std::size_t base_page=std::size_t(base>>12);
+        const std::size_t pages=(size+PAGE-1)/PAGE;
+        for(std::size_t i=0;i<pages;++i)page_table_[base_page+i]={};
+    }
     static void bounds(U32 a,std::size_t n) {
         if(n>0x100000000ull || std::uint64_t(a)+n>0x100000000ull)
             throw GuestFault(FaultKind::memory,a,"guest range wraps");
@@ -126,6 +158,7 @@ public:
         std::vector<std::pair<std::size_t,std::unique_ptr<std::array<std::uint8_t,PAGE>>>> pending;
         for(auto i=first;i<=last;++i)if(!r.pages[i].committed())pending.emplace_back(i,std::make_unique<std::array<std::uint8_t,PAGE>>());
         for(auto& [i,p]:pending){r.pages[i].data=std::move(p);r.pages[i].permissions=permissions;}
+        sync_page_table(r,first,last);
         // Already-committed pages retain contents AND protection (VirtualAlloc).
     }
     void map(U32 base,std::size_t size,unsigned permissions) {
@@ -142,9 +175,14 @@ public:
             region.pages[index].external=bytes.data()+index*PAGE;
             region.pages[index].permissions=permissions;
         }
+        sync_page_table(region,0,region.pages.size()-1);
     }
     void release(U32 base) {
-        auto guard=lock();if(regions_.erase(base)!=1)throw GuestFault(FaultKind::memory,base,"release requires allocation base");
+        auto guard=lock();
+        const auto it=regions_.find(base);
+        if(it==regions_.end())throw GuestFault(FaultKind::memory,base,"release requires allocation base");
+        clear_page_table(it->second.base,it->second.size);
+        regions_.erase(it);
     }
     void decommit(U32 base,std::size_t size) {
         auto guard=lock();auto& r=one_region(base,size);
@@ -152,12 +190,14 @@ public:
         for(auto index=first;index<=last;++index)
             if(r.pages[index].external)throw GuestFault(FaultKind::memory,base,"cannot decommit external backing");
         for(auto index=first;index<=last;++index){r.pages[index].data.reset();r.pages[index].permissions=0;}
+        sync_page_table(r,first,last);
     }
     unsigned protect(U32 base,std::size_t size,unsigned permissions) {
         auto guard=lock();auto& r=one_region(base,size);validate(base,size,0);
         const auto first=(base-r.base)/PAGE,last=(std::size_t(base-r.base)+size-1)/PAGE;
         const unsigned old=r.pages[first].permissions;
         for(auto i=first;i<=last;++i)r.pages[i].permissions=permissions;
+        sync_page_table(r,first,last);
         return old;
     }
     RegionInfo allocation(U32 at) {auto guard=lock();const auto& r=region(at);return {r.base,r.size};}
@@ -185,20 +225,57 @@ public:
     }
     unsigned permissions(U32 at) {auto guard=lock();auto& r=region(at);auto& p=r.pages[(at-r.base)/PAGE];if(!p.committed())throw GuestFault(FaultKind::memory,at,"uncommitted guest memory");return p.permissions;}
     std::vector<RegionInfo> regions() {auto guard=lock();std::vector<RegionInfo> v;for(const auto& [a,r]:regions_)v.push_back({a,r.size});return v;}
-    void check(U32 base,std::size_t size,unsigned access) {auto guard=lock();validate(base,size,access);}
+    void check(U32 base,std::size_t size,unsigned access) {
+        auto guard=lock();
+        if(size && size<=PAGE) {
+            const std::size_t off=base&(PAGE-1);
+            const auto& entry=page_table_[base>>12];
+            if(entry.data && (entry.permissions&access)==access && off+size<=entry.valid_bytes)return;
+        }
+        validate(base,size,access);
+    }
     void initialize(U32 base,std::span<const std::uint8_t> bytes) {
         auto guard=lock();validate(base,bytes.size(),0);
         spans(base,bytes.size(),[&](Page& p,std::size_t off,std::size_t n,std::size_t done,U32){std::copy_n(bytes.data()+done,n,p.bytes()+off);});
     }
     void copy_in(U32 base,std::span<const std::uint8_t> bytes) {
-        auto guard=lock();validate(base,bytes.size(),Write);initialize(base,bytes);
+        auto guard=lock();
+        const std::size_t n=bytes.size();
+        if(n && n<=PAGE) {
+            const std::size_t off=base&(PAGE-1);
+            const auto& entry=page_table_[base>>12];
+            if(entry.data && (entry.permissions&Write) && off+n<=entry.valid_bytes) {
+                std::memcpy(entry.data+off,bytes.data(),n);
+                return;
+            }
+        }
+        validate(base,n,Write);initialize(base,bytes);
     }
     void copy_out(U32 base,std::span<std::uint8_t> bytes) {
-        auto guard=lock();validate(base,bytes.size(),Read);
-        spans(base,bytes.size(),[&](Page& p,std::size_t off,std::size_t n,std::size_t done,U32){std::copy_n(p.bytes()+off,n,bytes.data()+done);});
+        auto guard=lock();
+        const std::size_t n=bytes.size();
+        if(n && n<=PAGE) {
+            const std::size_t off=base&(PAGE-1);
+            const auto& entry=page_table_[base>>12];
+            if(entry.data && (entry.permissions&Read) && off+n<=entry.valid_bytes) {
+                std::memcpy(bytes.data(),entry.data+off,n);
+                return;
+            }
+        }
+        validate(base,n,Read);
+        spans(base,n,[&](Page& p,std::size_t off,std::size_t len,std::size_t done,U32){std::copy_n(p.bytes()+off,len,bytes.data()+done);});
     }
     void fill(U32 destination,std::size_t count,std::uint8_t value) {
-        auto guard=lock();validate(destination,count,Write);
+        auto guard=lock();
+        if(count && count<=PAGE) {
+            const std::size_t off=destination&(PAGE-1);
+            const auto& entry=page_table_[destination>>12];
+            if(entry.data && (entry.permissions&Write) && off+count<=entry.valid_bytes) {
+                std::memset(entry.data+off,value,count);
+                return;
+            }
+        }
+        validate(destination,count,Write);
         spans(destination,count,[&](Page& page,std::size_t off,std::size_t n,std::size_t,U32){
             std::fill_n(page.bytes()+off,n,value);
         });
@@ -210,6 +287,10 @@ public:
            (std::uint64_t(source)+count>destination && std::uint64_t(destination)+count>source))return false;
         auto guard=lock();
         const auto owned_bytes=[&](U32 address,unsigned permission)->std::uint8_t* {
+            const std::size_t off=address&(PAGE-1);
+            const auto& entry=page_table_[address>>12];
+            if(entry.data && entry.owned && (entry.permissions&permission) && off+count<=entry.valid_bytes)
+                return entry.data+off;
             const auto next=regions_.upper_bound(address);
             if(next==regions_.begin())return nullptr;
             auto& allocation=std::prev(next)->second;
@@ -224,7 +305,7 @@ public:
         if(!from)return false;
         auto* to=owned_bytes(destination,Write);
         if(!to)return false;
-        std::copy_n(from,count,to);
+        std::memcpy(to,from,count);
         return true;
     }
     void move_bytes(U32 destination,U32 source,std::size_t count) {
@@ -315,16 +396,43 @@ public:
         }
     }
     void fetch(U32 base,std::span<std::uint8_t> bytes) {
-        auto guard=lock();validate(base,bytes.size(),Execute);
-        spans(base,bytes.size(),[&](Page& p,std::size_t off,std::size_t n,std::size_t done,U32){std::copy_n(p.bytes()+off,n,bytes.data()+done);});
+        auto guard=lock();
+        const std::size_t n=bytes.size();
+        if(n && n<=PAGE) {
+            const std::size_t off=base&(PAGE-1);
+            const auto& entry=page_table_[base>>12];
+            if(entry.data && (entry.permissions&Execute) && off+n<=entry.valid_bytes) {
+                std::memcpy(bytes.data(),entry.data+off,n);
+                return;
+            }
+        }
+        validate(base,n,Execute);
+        spans(base,n,[&](Page& p,std::size_t off,std::size_t len,std::size_t done,U32){std::copy_n(p.bytes()+off,len,bytes.data()+done);});
     }
     U32 load(U32 a,unsigned w) {
-        auto guard=lock();width_check(w);validate(a,w/8,Read);
-        U32 v=0;spans(a,w/8,[&](Page& p,std::size_t off,std::size_t n,std::size_t done,U32){for(std::size_t i=0;i<n;++i)v|=U32(p.bytes()[off+i])<<unsigned(8*(done+i));});return v;
+        auto guard=lock();width_check(w);
+        const unsigned bytes=w>>3;
+        const std::size_t off=a&(PAGE-1);
+        const auto& entry=page_table_[a>>12];
+        if(entry.data && (entry.permissions&Read) && off+bytes<=entry.valid_bytes) {
+            U32 v=0;
+            std::memcpy(&v,entry.data+off,bytes);
+            return v;
+        }
+        validate(a,bytes,Read);
+        U32 v=0;spans(a,bytes,[&](Page& p,std::size_t o,std::size_t n,std::size_t done,U32){for(std::size_t i=0;i<n;++i)v|=U32(p.bytes()[o+i])<<unsigned(8*(done+i));});return v;
     }
     void store(U32 a,U32 v,unsigned w) {
-        auto guard=lock();width_check(w);validate(a,w/8,Write);
-        spans(a,w/8,[&](Page& p,std::size_t off,std::size_t n,std::size_t done,U32){for(std::size_t i=0;i<n;++i)p.bytes()[off+i]=std::uint8_t(v>>unsigned(8*(done+i)));});
+        auto guard=lock();width_check(w);
+        const unsigned bytes=w>>3;
+        const std::size_t off=a&(PAGE-1);
+        const auto& entry=page_table_[a>>12];
+        if(entry.data && (entry.permissions&Write) && off+bytes<=entry.valid_bytes) {
+            std::memcpy(entry.data+off,&v,bytes);
+            return;
+        }
+        validate(a,bytes,Write);
+        spans(a,bytes,[&](Page& p,std::size_t o,std::size_t n,std::size_t done,U32){for(std::size_t i=0;i<n;++i)p.bytes()[o+i]=std::uint8_t(v>>unsigned(8*(done+i)));});
     }
 };
 }
