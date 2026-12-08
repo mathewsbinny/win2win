@@ -31,6 +31,7 @@ struct Cpu {
     U32 pending_lifted_thunk{},pending_lifted_continuation{};
     std::array<std::uint16_t,6> segment_selectors{};
 };
+struct FlagState { U32 flags{}, defined_flags{}; };
 // Generated only at statically relevant control transfers and lifted exports.
 inline void observe_lifted(Cpu& cpu,LiftedTransfer kind,U32 location,U32 continuation=0) {
     if(cpu.lifted_observer)cpu.lifted_observer(cpu.lifted_observer_context,cpu,kind,location,continuation);
@@ -54,24 +55,29 @@ inline void set_reg(Cpu& s,unsigned index,U32 value,unsigned width=32,unsigned s
 inline U32 sign_extend(U32 v,unsigned width) { v&=mask(width);const U32 sign=U32(1)<<(width-1);return (v^sign)-sign; }
 inline U32 szp(U32 value,unsigned width) {
     value&=mask(width);
-    return (value==0?ZF:0) | (value&(U32(1)<<(width-1))?SF:0) | ((std::popcount(value&0xffu)&1)==0?PF:0);
+    const U32 p=(value^(value>>4))&0xfu;
+    return (value==0?ZF:0u) | (value&(U32(1)<<(width-1))?SF:0u) | (((0x9669u>>p)&1u)<<2);
 }
-inline U32 add(Cpu& s,U32 a,U32 b,unsigned width,U32 carry=0) {
+template<class State>
+inline U32 add(State& s,U32 a,U32 b,unsigned width,U32 carry=0) {
     const U32 m=mask(width), sign=U32(1)<<(width-1);a&=m;b&=m;carry&=1;
     const std::uint64_t wide=std::uint64_t(a)+b+carry;const U32 r=U32(wide)&m;
     const U32 f=szp(r,width) | (wide>m?CF:0) | ((~(a^b)&(a^r)&sign)?OF:0) | ((a^b^r)&AF);
     s.flags=(s.flags&~STATUS_FLAGS)|f;s.defined_flags|=STATUS_FLAGS;return r;
 }
-inline U32 sub(Cpu& s,U32 a,U32 b,unsigned width,U32 borrow=0) {
+template<class State>
+inline U32 sub(State& s,U32 a,U32 b,unsigned width,U32 borrow=0) {
     const U32 m=mask(width), sign=U32(1)<<(width-1);a&=m;b&=m;borrow&=1;
     const std::uint64_t rhs=std::uint64_t(b)+borrow;const U32 r=U32(std::uint64_t(a)-rhs)&m;
     const U32 f=szp(r,width) | (std::uint64_t(a)<rhs?CF:0) | (((a^b)&(a^r)&sign)?OF:0) | ((a^b^r)&AF);
     s.flags=(s.flags&~STATUS_FLAGS)|f;s.defined_flags|=STATUS_FLAGS;return r;
 }
-inline U32 logic(Cpu& s,U32 r,unsigned width) {
+template<class State>
+inline U32 logic(State& s,U32 r,unsigned width) {
     r&=mask(width);s.flags=(s.flags&~(CF|PF|ZF|SF|OF))|szp(r,width);s.defined_flags=(s.defined_flags|STATUS_FLAGS)&~AF;return r;
 }
-inline U32 incdec(Cpu& s,U32 a,unsigned width,bool decrement) {
+template<class State>
+inline U32 incdec(State& s,U32 a,unsigned width,bool decrement) {
     const auto carry=s.flags&CF, defined=s.defined_flags&CF;
     const auto r=decrement?sub(s,a,1,width):add(s,a,1,width);
     s.flags=(s.flags&~CF)|carry;s.defined_flags=(s.defined_flags&~CF)|defined;return r;

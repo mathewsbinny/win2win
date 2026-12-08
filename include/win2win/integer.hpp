@@ -7,7 +7,8 @@ inline void tick(std::uint64_t& budget,U32 pc) {
 }
 inline std::int64_t signed_value(U32 v,unsigned w) {return std::bit_cast<std::int32_t>(sign_extend(v,w));}
 // kind: SHL=0 SHR=1 SAR=2 ROL=3 ROR=4 RCL=5 RCR=6.
-inline U32 shift(Cpu& s,U32 a,U32 count,unsigned w,unsigned kind) {
+template<class State>
+inline U32 shift(State& s,U32 a,U32 count,unsigned w,unsigned kind) {
     a&=mask(w);const U32 sign=U32(1)<<(w-1);const unsigned masked=count&31u;
     if(!masked)return a;
     unsigned n=masked;U32 carry=s.flags&CF;
@@ -38,9 +39,10 @@ inline U32 shift(Cpu& s,U32 a,U32 count,unsigned w,unsigned kind) {
     }else s.defined_flags&=~OF;
     return a;
 }
-inline U32 double_shift(Cpu& s,U32 a,U32 b,U32 count,unsigned w,bool right) {
+template<class State>
+inline U32 double_shift_at(State& s,U32 eip,U32 a,U32 b,U32 count,unsigned w,bool right) {
     const unsigned n=count&31u;a&=mask(w);b&=mask(w);if(!n)return a;
-    if(n>w)throw GuestFault(FaultKind::unsupported,s.eip,"undefined SHLD/SHRD destination");
+    if(n>w)throw GuestFault(FaultKind::unsupported,eip,"undefined SHLD/SHRD destination");
     const std::uint64_t wide=right?(std::uint64_t(b)<<w)|a:(std::uint64_t(a)<<w)|b;
     const U32 result=right?U32(wide>>n)&mask(w):U32((wide<<n)>>w)&mask(w);
     const U32 carry=right?((a>>(n-1))&1u):((a>>(w-n))&1u);
@@ -50,11 +52,16 @@ inline U32 double_shift(Cpu& s,U32 a,U32 b,U32 count,unsigned w,bool right) {
     else s.defined_flags&=~OF;
     return result;
 }
-inline void multiply_flags(Cpu& s,bool overflow) {
+inline U32 double_shift(Cpu& s,U32 a,U32 b,U32 count,unsigned w,bool right) {
+    return double_shift_at(s,s.eip,a,b,count,w,right);
+}
+template<class State>
+inline void multiply_flags(State& s,bool overflow) {
     s.flags=(s.flags&~(CF|OF))|(overflow?(CF|OF):0u);
     s.defined_flags=(s.defined_flags&~STATUS_FLAGS)|CF|OF;
 }
-inline U32 imul(Cpu& s,U32 a,U32 b,unsigned w) {
+template<class State>
+inline U32 imul(State& s,U32 a,U32 b,unsigned w) {
     const auto product=signed_value(a,w)*signed_value(b,w);const U32 low=U32(product)&mask(w);
     multiply_flags(s,product!=signed_value(low,w));return low;
 }
@@ -99,7 +106,8 @@ inline U32 scan(Cpu& s,U32 source,U32 old,unsigned w,bool reverse) {
     if(!source){s.flags|=ZF;return old;}// Architecturally undefined destination retained.
     s.flags&=~ZF;return reverse?31u-unsigned(std::countl_zero(source)):unsigned(std::countr_zero(source));
 }
-inline U32 bit_op(Cpu& s,U32 value,U32 bit,unsigned w,unsigned kind) {
+template<class State>
+inline U32 bit_op(State& s,U32 value,U32 bit,unsigned w,unsigned kind) {
     bit%=w;const U32 m=U32(1)<<bit;
     s.flags=(s.flags&~CF)|((value&m)?CF:0u);
     s.defined_flags=(s.defined_flags&~(OF|SF|AF|PF))|CF;

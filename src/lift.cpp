@@ -462,7 +462,15 @@ std::string translate_unlocked(const Instruction& i) {
         return "{auto value="+read(i,d)+";wr::push(s,m,value,"+std::to_string(i.decoded.operand_width)+");}";
     }
     if(op==ZYDIS_MNEMONIC_POP) {
-        return "{auto next=s;auto value=wr::pop(next,m,"+std::to_string(i.decoded.operand_width)+");"+write(i,d,"value","next")+"s=next;}";
+        const auto w=std::to_string(i.decoded.operand_width);
+        if(d.type==ZYDIS_OPERAND_TYPE_REGISTER)
+            return "{auto value=wr::pop(s,m,"+w+");"+write(i,d,"value")+"}";
+        const bool uses_esp=d.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+            (d.mem.base==ZYDIS_REGISTER_ESP || d.mem.base==ZYDIS_REGISTER_SP ||
+             d.mem.index==ZYDIS_REGISTER_ESP || d.mem.index==ZYDIS_REGISTER_SP);
+        if(d.type==ZYDIS_OPERAND_TYPE_MEMORY && !uses_esp)
+            return "{auto value=m.load(s.r[wr::ESP],"+w+");"+write(i,d,"value")+"s.r[wr::ESP]+="+std::to_string(i.decoded.operand_width/8)+";}";
+        return "{const auto old_esp=s.r[wr::ESP];auto value=wr::pop(s,m,"+w+");try{"+write(i,d,"value")+"}catch(...){s.r[wr::ESP]=old_esp;throw;}}";
     }
     if(op==ZYDIS_MNEMONIC_PUSHFD) {
         if(i.decoded.operand_width!=32)throw std::runtime_error("unsupported PUSHFD width");
@@ -470,7 +478,7 @@ std::string translate_unlocked(const Instruction& i) {
     }
     if(op==ZYDIS_MNEMONIC_POPFD) {
         if(i.decoded.operand_width!=32)throw std::runtime_error("unsupported POPFD width");
-        return "{auto next=s;auto value=wr::pop(next,m);wr::popfd_image(next,value);s=next;}";
+        return "wr::popfd_image(s,wr::pop(s,m));";
     }
     if(op==ZYDIS_MNEMONIC_LEAVE) {
         if(i.decoded.operand_width!=32)throw std::runtime_error("16-bit LEAVE not implemented");
@@ -520,29 +528,45 @@ std::string translate_unlocked(const Instruction& i) {
         return "wr::divide(s,"+read(i,d)+","+width+","+(op==ZYDIS_MNEMONIC_IDIV?"true":"false")+");";
     if(op==ZYDIS_MNEMONIC_IMUL) {
         const bool three=i.decoded.operand_count_visible==3;
-        return "{auto a="+read(i,three?src:d)+";auto b="+read(i,three?i.operands[2]:src)+";auto f=s;auto v=wr::imul(f,a,b,"+width+");"+write(i,d,"v")+"s.flags=f.flags;s.defined_flags=f.defined_flags;}";
+        const bool stage=d.type==ZYDIS_OPERAND_TYPE_MEMORY;
+        return "{auto a="+read(i,three?src:d)+";auto b="+read(i,three?i.operands[2]:src)+";"+
+            (stage?"wr::FlagState f{s.flags,s.defined_flags};auto v=wr::imul(f,a,b,"+width+");":
+                   "auto v=wr::imul(s,a,b,"+width+");")+
+            write(i,d,"v")+(stage?"s.flags=f.flags;s.defined_flags=f.defined_flags;}":"}");
     }
-    if(op==ZYDIS_MNEMONIC_SHLD || op==ZYDIS_MNEMONIC_SHRD)
-        return "{auto a="+read(i,d)+";auto b="+read(i,src)+";auto c="+read(i,i.operands[2])+";auto f=s;auto v=wr::double_shift(f,a,b,c,"+width+","+(op==ZYDIS_MNEMONIC_SHRD?"true":"false")+");"+write(i,d,"v")+"s.flags=f.flags;s.defined_flags=f.defined_flags;}";
+    if(op==ZYDIS_MNEMONIC_SHLD || op==ZYDIS_MNEMONIC_SHRD) {
+        const bool stage=d.type==ZYDIS_OPERAND_TYPE_MEMORY;
+        return "{auto a="+read(i,d)+";auto b="+read(i,src)+";auto c="+read(i,i.operands[2])+";"+
+            (stage?"wr::FlagState f{s.flags,s.defined_flags};auto v=wr::double_shift_at(f,s.eip,a,b,c,"+width+","+(op==ZYDIS_MNEMONIC_SHRD?"true":"false")+");":
+                   "auto v=wr::double_shift(s,a,b,c,"+width+","+(op==ZYDIS_MNEMONIC_SHRD?"true":"false")+");")+
+            write(i,d,"v")+(stage?"s.flags=f.flags;s.defined_flags=f.defined_flags;}":"}");
+    }
     if(op==ZYDIS_MNEMONIC_SHL || op==ZYDIS_MNEMONIC_SHR || op==ZYDIS_MNEMONIC_SAR || op==ZYDIS_MNEMONIC_ROL || op==ZYDIS_MNEMONIC_ROR || op==ZYDIS_MNEMONIC_RCL || op==ZYDIS_MNEMONIC_RCR) {
         const unsigned kind=op==ZYDIS_MNEMONIC_SHL?0u:op==ZYDIS_MNEMONIC_SHR?1u:op==ZYDIS_MNEMONIC_SAR?2u:op==ZYDIS_MNEMONIC_ROL?3u:op==ZYDIS_MNEMONIC_ROR?4u:op==ZYDIS_MNEMONIC_RCL?5u:6u;
-        return "{auto a="+read(i,d)+";auto c="+read(i,src)+";auto f=s;auto v=wr::shift(f,a,c,"+width+","+std::to_string(kind)+");"+write(i,d,"v")+"s.flags=f.flags;s.defined_flags=f.defined_flags;}";
+        const bool stage=d.type==ZYDIS_OPERAND_TYPE_MEMORY;
+        return "{auto a="+read(i,d)+";auto c="+read(i,src)+";"+
+            (stage?"wr::FlagState f{s.flags,s.defined_flags};auto v=wr::shift(f,a,c,"+width+","+std::to_string(kind)+");":
+                   "auto v=wr::shift(s,a,c,"+width+","+std::to_string(kind)+");")+
+            write(i,d,"v")+(stage?"s.flags=f.flags;s.defined_flags=f.defined_flags;}":"}");
     }
     if(op==ZYDIS_MNEMONIC_BSF || op==ZYDIS_MNEMONIC_BSR)
         return "{auto source="+read(i,src)+";auto old="+read(i,d)+";auto v=wr::scan(s,source,old,"+width+","+(op==ZYDIS_MNEMONIC_BSR?"true":"false")+");"+write(i,d,"v")+"}";
     if(op==ZYDIS_MNEMONIC_BT || op==ZYDIS_MNEMONIC_BTS || op==ZYDIS_MNEMONIC_BTR || op==ZYDIS_MNEMONIC_BTC) {
         const unsigned kind=op==ZYDIS_MNEMONIC_BT?0u:op==ZYDIS_MNEMONIC_BTS?1u:op==ZYDIS_MNEMONIC_BTR?2u:3u;
+        const bool stage=d.type==ZYDIS_OPERAND_TYPE_MEMORY && kind!=0;
         std::string result="{auto bit="+read(i,src)+";";
         if(d.type==ZYDIS_OPERAND_TYPE_MEMORY) {
             result+="auto at="+address(i,d)+";";
             if(src.type==ZYDIS_OPERAND_TYPE_REGISTER)result+="at=wr::bit_address(at,bit,"+width+");";
-            result+="auto value=m.load(at,"+width+");auto f=s;auto v=wr::bit_op(f,value,bit,"+width+","+std::to_string(kind)+");";
+            result+="auto value=m.load(at,"+width+");";
+            result+=stage?"wr::FlagState f{s.flags,s.defined_flags};auto v=wr::bit_op(f,value,bit,"+width+","+std::to_string(kind)+");":
+                          "auto v=wr::bit_op(s,value,bit,"+width+","+std::to_string(kind)+");";
             if(kind)result+="m.store(at,v,"+width+");";else result+="(void)v;";
         } else {
-            result+="auto value="+read(i,d)+";auto f=s;auto v=wr::bit_op(f,value,bit,"+width+","+std::to_string(kind)+");";
+            result+="auto value="+read(i,d)+";auto v=wr::bit_op(s,value,bit,"+width+","+std::to_string(kind)+");";
             if(kind)result+=write(i,d,"v");else result+="(void)v;";
         }
-        return result+"s.flags=f.flags;s.defined_flags=f.defined_flags;}";
+        return result+(stage?"s.flags=f.flags;s.defined_flags=f.defined_flags;}":"}");
     }
     if(op==ZYDIS_MNEMONIC_CMPXCHG8B) {
         if(d.type!=ZYDIS_OPERAND_TYPE_MEMORY || d.size!=64)
@@ -551,21 +575,26 @@ std::string translate_unlocked(const Instruction& i) {
     }
     if(op==ZYDIS_MNEMONIC_XCHG || op==ZYDIS_MNEMONIC_XADD || op==ZYDIS_MNEMONIC_CMPXCHG) {
         auto destwrite=[&](const std::string& v){return d.type==ZYDIS_OPERAND_TYPE_MEMORY?"m.store(at,"+v+","+width+");":write(i,d,v);};
+        const bool stage=d.type==ZYDIS_OPERAND_TYPE_MEMORY;
         std::string result="{";
         if(d.type==ZYDIS_OPERAND_TYPE_MEMORY)result+="auto at="+address(i,d)+";auto a=m.load(at,"+width+");";
         else result+="auto a="+read(i,d)+";";
         result+="auto b="+read(i,src)+";";
         if(op==ZYDIS_MNEMONIC_XCHG)result+=destwrite("b")+write(i,src,"a");
         else if(op==ZYDIS_MNEMONIC_XADD) {
-            result+="auto f=s;auto v=wr::add(f,a,b,"+width+");";
+            result+=stage?"wr::FlagState f{s.flags,s.defined_flags};auto v=wr::add(f,a,b,"+width+");":
+                          "auto v=wr::add(s,a,b,"+width+");";
             if(d.type==ZYDIS_OPERAND_TYPE_MEMORY)result+=destwrite("v")+write(i,src,"a");
             else result+=write(i,src,"a")+destwrite("v");
-            result+="s.flags=f.flags;s.defined_flags=f.defined_flags;";
+            if(stage)result+="s.flags=f.flags;s.defined_flags=f.defined_flags;";
         }else {
-            result+="auto f=s;auto acc=wr::reg(s,wr::EAX,"+width+");(void)wr::sub(f,acc,a,"+width+");if(acc==a){"+destwrite("b")+"}else{";
+            result+=stage?"wr::FlagState f{s.flags,s.defined_flags};auto acc=wr::reg(s,wr::EAX,"+width+");(void)wr::sub(f,acc,a,"+width+");":
+                          "auto acc=wr::reg(s,wr::EAX,"+width+");(void)wr::sub(s,acc,a,"+width+");";
+            result+="if(acc==a){"+destwrite("b")+"}else{";
             // A failed CMPXCHG still performs a destination write cycle.
             if(d.type==ZYDIS_OPERAND_TYPE_MEMORY)result+=destwrite("a");
-            result+="wr::set_reg(s,wr::EAX,a,"+width+");}s.flags=f.flags;s.defined_flags=f.defined_flags;";
+            result+="wr::set_reg(s,wr::EAX,a,"+width+");}";
+            if(stage)result+="s.flags=f.flags;s.defined_flags=f.defined_flags;";
         }
         return result+"}";
     }
@@ -576,26 +605,30 @@ std::string translate_unlocked(const Instruction& i) {
     if(op==ZYDIS_MNEMONIC_CMC)return "s.flags^=wr::CF;";
     std::string operation;
     bool store=true;
+    const bool stage_flags=d.type==ZYDIS_OPERAND_TYPE_MEMORY && op!=ZYDIS_MNEMONIC_CMP && op!=ZYDIS_MNEMONIC_TEST;
+    const std::string st=stage_flags?"f":"s";
     switch(op) {
-    case ZYDIS_MNEMONIC_ADD:operation="wr::add(f,a,b,"+width+")";break;
-    case ZYDIS_MNEMONIC_ADC:operation="wr::add(f,a,b,"+width+",s.flags&wr::CF)";break;
-    case ZYDIS_MNEMONIC_SUB:operation="wr::sub(f,a,b,"+width+")";break;
-    case ZYDIS_MNEMONIC_SBB:operation="wr::sub(f,a,b,"+width+",s.flags&wr::CF)";break;
-    case ZYDIS_MNEMONIC_CMP:operation="wr::sub(f,a,b,"+width+")";store=false;break;
-    case ZYDIS_MNEMONIC_AND:operation="wr::logic(f,a&b,"+width+")";break;
-    case ZYDIS_MNEMONIC_OR:operation="wr::logic(f,a|b,"+width+")";break;
-    case ZYDIS_MNEMONIC_XOR:operation="wr::logic(f,a^b,"+width+")";break;
-    case ZYDIS_MNEMONIC_TEST:operation="wr::logic(f,a&b,"+width+")";store=false;break;
-    case ZYDIS_MNEMONIC_NEG:operation="wr::sub(f,0,a,"+width+")";break;
-    case ZYDIS_MNEMONIC_INC:operation="wr::incdec(f,a,"+width+",false)";break;
-    case ZYDIS_MNEMONIC_DEC:operation="wr::incdec(f,a,"+width+",true)";break;
+    case ZYDIS_MNEMONIC_ADD:operation="wr::add("+st+",a,b,"+width+")";break;
+    case ZYDIS_MNEMONIC_ADC:operation="wr::add("+st+",a,b,"+width+",s.flags&wr::CF)";break;
+    case ZYDIS_MNEMONIC_SUB:operation="wr::sub("+st+",a,b,"+width+")";break;
+    case ZYDIS_MNEMONIC_SBB:operation="wr::sub("+st+",a,b,"+width+",s.flags&wr::CF)";break;
+    case ZYDIS_MNEMONIC_CMP:operation="wr::sub("+st+",a,b,"+width+")";store=false;break;
+    case ZYDIS_MNEMONIC_AND:operation="wr::logic("+st+",a&b,"+width+")";break;
+    case ZYDIS_MNEMONIC_OR:operation="wr::logic("+st+",a|b,"+width+")";break;
+    case ZYDIS_MNEMONIC_XOR:operation="wr::logic("+st+",a^b,"+width+")";break;
+    case ZYDIS_MNEMONIC_TEST:operation="wr::logic("+st+",a&b,"+width+")";store=false;break;
+    case ZYDIS_MNEMONIC_NEG:operation="wr::sub("+st+",0,a,"+width+")";break;
+    case ZYDIS_MNEMONIC_INC:operation="wr::incdec("+st+",a,"+width+",false)";break;
+    case ZYDIS_MNEMONIC_DEC:operation="wr::incdec("+st+",a,"+width+",true)";break;
     default:throw std::runtime_error("instruction semantics not implemented");
     }
     auto result="{auto a="+read(i,d)+";";
     if(i.decoded.operand_count_visible>1)result+="auto b="+read(i,src)+";";
-    result+="auto f=s;auto v="+operation+";";
+    if(stage_flags)result+="wr::FlagState f{s.flags,s.defined_flags};";
+    result+="auto v="+operation+";";
     result+=store?write(i,d,"v"):"(void)v;";
-    result+="s.flags=f.flags;s.defined_flags=f.defined_flags;}";
+    if(stage_flags)result+="s.flags=f.flags;s.defined_flags=f.defined_flags;";
+    result+="}";
     return result;
 }
 std::string translate(const Instruction& i) {
@@ -816,7 +849,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         if(addresses.size()<2)
             throw std::runtime_error("hot block requires at least two admitted straight-line instructions at "+hex(entry));
     }
-    std::map<Address,std::ostringstream> chunks;std::map<Address,std::set<std::string>> declarations;std::set<Address> cpu_helper_pages;
+    std::map<Address,std::ostringstream> chunks;std::map<Address,std::size_t> page_counts;std::map<Address,std::set<std::string>> declarations;std::set<Address> cpu_helper_pages;
     for(const auto& [pc,i]:graph.instructions) {
         std::string statement;
         try{statement=translate(i);}catch(const std::exception& e) {
@@ -831,51 +864,57 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         else if(is_mmx(i))declarations[page].insert(mmx_native_name(i));
         else if(is_sse(i) && !is_scalar_conversion(i.decoded.mnemonic) && !is_streaming_xmm_store(i.decoded.mnemonic) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVMSKPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVHLPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVLHPS && !is_inline_xmm_immediate_shift(i) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_LDMXCSR && i.decoded.mnemonic!=ZYDIS_MNEMONIC_STMXCSR)declarations[page].insert(sse_native_name(i));
         auto& chunk=chunks[page];
-        chunk<<"case "<<number(pc)<<": { ";
-        const auto hot=hot_bodies.find(pc);
-        std::optional<std::ostringstream> buffer;
-        if(hot!=hot_bodies.end())buffer.emplace();
-        auto& out=buffer?*buffer:chunk;
-        out<<"wr::check_code(m,s.eip,{";
-        bool first=true;for(auto byte:i.bytes){if(!first)out<<',';first=false;out<<unsigned(byte);}
-        out<<"});\n";
-        if(lifted_entries.contains(pc))out<<"wr::observe_lifted(s,wr::LiftedTransfer::entry,"<<number(pc)<<");\n";
+        const std::size_t idx=page_counts[page]++;
+        const std::size_t word=idx>>6;
+        const std::uint64_t bit_mask=std::uint64_t{1}<<(idx&63);
+        std::ostringstream bytes_list;
+        bool first=true;for(auto byte:i.bytes){if(!first)bytes_list<<',';first=false;bytes_list<<unsigned(byte);}
+        const auto bytes_str=bytes_list.str();
+        std::ostringstream body;
+        if(lifted_entries.contains(pc))body<<"wr::observe_lifted(s,wr::LiftedTransfer::entry,"<<number(pc)<<");\n";
         const bool observes_return=!lifted_slots.empty() && i.decoded.mnemonic==ZYDIS_MNEMONIC_RET &&
             i.decoded.operand_width==32;
-        if(observes_return)out<<"const auto return_stack=s.r[wr::ESP];\n";
-        out<<statement<<"\n";
+        if(observes_return)body<<"const auto return_stack=s.r[wr::ESP];\n";
+        body<<statement<<"\n";
         if(!i.target && (i.flow==Flow::call || i.flow==Flow::jump)) {
-            out<<"if(s.trace_indirect)wr::observe_lifted(s,wr::LiftedTransfer::"
-               <<(i.flow==Flow::call?"indirect_call":"indirect_jump")<<','<<number(pc)<<",s.eip);\n";
+            body<<"if(s.trace_indirect)wr::observe_lifted(s,wr::LiftedTransfer::"
+                <<(i.flow==Flow::call?"indirect_call":"indirect_jump")<<','<<number(pc)<<",s.eip);\n";
         }
-        if(observes_return)out<<"wr::observe_lifted(s,wr::LiftedTransfer::returned,return_stack);\n";
+        if(observes_return)body<<"wr::observe_lifted(s,wr::LiftedTransfer::returned,return_stack);\n";
         if(i.absolute_slot && lifted_slots.contains(*i.absolute_slot)) {
             if(i.flow==Flow::call) {
-                out<<"wr::observe_lifted(s,wr::LiftedTransfer::call,"<<number(*i.absolute_slot)
-                   <<','<<number(i.next())<<");\n";
+                body<<"wr::observe_lifted(s,wr::LiftedTransfer::call,"<<number(*i.absolute_slot)
+                    <<','<<number(i.next())<<");\n";
             } else if(i.flow==Flow::jump) {
-                out<<"wr::observe_lifted_jump(s,"<<number(*i.absolute_slot)<<','<<number(pc)<<");\n";
+                body<<"wr::observe_lifted_jump(s,"<<number(*i.absolute_slot)<<','<<number(pc)<<");\n";
             }
         } else if(thunk_calls.contains(pc)) {
-            out<<"s.pending_lifted_thunk="<<number(*i.target)
-               <<";s.pending_lifted_continuation="<<number(i.next())<<";\n";
+            body<<"s.pending_lifted_thunk="<<number(*i.target)
+                <<";s.pending_lifted_continuation="<<number(i.next())<<";\n";
         }
-        if(i.flow==Flow::normal)out<<"s.eip="<<number(i.next())<<";\n";
-        if(buffer) {
-            hot->second=std::move(*buffer).str();
-            chunk<<hot->second;
+        if(i.flow==Flow::normal)body<<"s.eip="<<number(i.next())<<";\n";
+        const auto body_str=body.str();
+        chunk<<"case "<<number(pc)<<": { if(!fast || !(verified_bits["<<word<<"]&"<<bit_mask<<"ull)){if(wr::check_code_cached(m,s.eip,{"<<bytes_str<<"}) && fast)verified_bits["<<word<<"]|="<<bit_mask<<"ull;}\n"<<body_str<<"return true; }\n";
+        const auto hot=hot_bodies.find(pc);
+        if(hot!=hot_bodies.end()) {
+            hot->second="wr::check_code(m,s.eip,{"+bytes_str+"});\n"+body_str;
         }
-        chunk<<"return true; }\n";
     }
     std::map<std::string,std::string> files;std::ostringstream dispatch,cmake;
     dispatch<<"#include <win2win/compiled.hpp>\n";
     cmake<<"cmake_minimum_required(VERSION 3.20)\nproject(RecompiledProgram LANGUAGES C CXX)\nset(CMAKE_CXX_STANDARD 20)\nset(CMAKE_CXX_STANDARD_REQUIRED ON)\nset(WIN2WIN_SOURCE \"\" CACHE PATH \"Path to the matching Win2Win checkout\")\nif(NOT EXISTS \"${WIN2WIN_SOURCE}/CMakeLists.txt\")\nmessage(FATAL_ERROR \"Set WIN2WIN_SOURCE to the Win2Win source tree\")\nendif()\nset(BUILD_TESTING OFF CACHE BOOL \"\" FORCE)\nadd_subdirectory(\"${WIN2WIN_SOURCE}\" win2win)\nadd_executable(recompiled_program main.cpp dispatch.cpp\n";
     for(const auto& [page,body]:chunks) {
         const auto name="code_page_"+std::to_string(page);std::ostringstream source;
+        const std::size_t words=std::max<std::size_t>(1,(page_counts[page]+63)/64);
         source<<"#include <win2win/compiled.hpp>\n#include <win2win/sse.hpp>\n";
         if(cpu_helper_pages.contains(page))source<<"#include <win2win/cpuid.hpp>\n";
         for(const auto& symbol:declarations[page])source<<"extern \"C\" void "<<symbol<<"(void*,void*,std::uint32_t*);\n";
-        source<<"bool "<<name<<"(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) { (void)budget;switch(s.eip) {\n"<<body.str()<<"default:return false;\n}}\n";
+        source<<"bool "<<name<<"(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) { (void)budget;\n"
+              <<"const bool fast=m.is_single_threaded();\n"
+              <<"static std::uint64_t verified_epoch=0;\n"
+              <<"static std::uint64_t verified_bits["<<words<<"]{};\n"
+              <<"if(fast){const auto epoch=m.exec_epoch();if(verified_epoch!=epoch){std::memset(verified_bits,0,sizeof(verified_bits));verified_epoch=epoch;}}\n"
+              <<"switch(s.eip) {\n"<<body.str()<<"default:return false;\n}}\n";
         files[name+".cpp"]=source.str();dispatch<<"bool "<<name<<"(wr::Cpu&,wr::Memory&,std::uint64_t&);\n";cmake<<name<<".cpp\n";
     }
     if(!chunks.empty()) {
