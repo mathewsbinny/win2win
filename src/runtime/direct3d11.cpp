@@ -817,16 +817,55 @@ public:
                 return U32(status);
             });
             add(33,"CheckFeatureSupport",4,[this](Args a){
-                if(a[1]!=D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS)
-                    throw GuestFault(FaultKind::unsupported,p.cpu.eip,"unimplemented D3D11 feature query");
-                D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS options{};
-                static_assert(sizeof(options)==4);
-                if(!a[2] || a[3]!=sizeof(options))return U32(E_INVALIDARG);
-                p.memory.check(a[2],sizeof(options),Memory::Write);
-                const auto hr=get<ID3D11Device>(a[0],Kind::device11).CheckFeatureSupport(
-                    D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS,&options,sizeof(options));
-                if(SUCCEEDED(hr))structure(a[2],options);
+                const auto query=[&]<class Data>(D3D11_FEATURE feature,bool has_input=false) {
+                    Data data{};
+                    if(!a[2] || a[3]!=sizeof(data))return U32(E_INVALIDARG);
+                    if(has_input)read_structure(a[2],data);
+                    p.memory.check(a[2],sizeof(data),Memory::Write);
+                    const auto hr=get<ID3D11Device>(a[0],Kind::device11).CheckFeatureSupport(feature,&data,sizeof(data));
+                    if(SUCCEEDED(hr))structure(a[2],data);
+                    return U32(hr);
+                };
+                switch(a[1]) {
+                case D3D11_FEATURE_THREADING:return query.template operator()<D3D11_FEATURE_DATA_THREADING>(D3D11_FEATURE_THREADING);
+                case D3D11_FEATURE_DOUBLES:return query.template operator()<D3D11_FEATURE_DATA_DOUBLES>(D3D11_FEATURE_DOUBLES);
+                case D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS:return query.template operator()<D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS>(D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS);
+                case D3D11_FEATURE_FORMAT_SUPPORT:return query.template operator()<D3D11_FEATURE_DATA_FORMAT_SUPPORT>(D3D11_FEATURE_FORMAT_SUPPORT,true);
+                case D3D11_FEATURE_FORMAT_SUPPORT2:return query.template operator()<D3D11_FEATURE_DATA_FORMAT_SUPPORT2>(D3D11_FEATURE_FORMAT_SUPPORT2,true);
+                default:throw GuestFault(FaultKind::unsupported,p.cpu.eip,"unimplemented D3D11 feature query");
+                }
+            });
+            add(34,"GetPrivateData",4,[this](Args a){
+                if(!a[1] || !a[2])return U32(E_INVALIDARG);
+                GUID guid{};read_structure(a[1],guid);
+                p.memory.check(a[2],4,Memory::Write);
+                UINT size=p.memory.load(a[2],32);
+                auto& dev=get<ID3D11Device>(a[0],Kind::device11);
+                if(!a[3]) {
+                    const auto hr=dev.GetPrivateData(guid,&size,nullptr);
+                    p.memory.store(a[2],size,32);
+                    return U32(hr);
+                }
+                if(size>input_limit)return U32(E_INVALIDARG);
+                if(size)p.memory.check(a[3],size,Memory::Write);
+                std::vector<std::uint8_t> data(size);
+                const auto hr=dev.GetPrivateData(guid,&size,size?data.data():nullptr);
+                p.memory.store(a[2],size,32);
+                if(SUCCEEDED(hr) && size)p.memory.copy_in(a[3],std::span(data.data(),size));
                 return U32(hr);
+            });
+            add(35,"SetPrivateData",4,[this](Args a){
+                if(!a[1] || a[2]>input_limit || (a[2] && !a[3]))return U32(E_INVALIDARG);
+                GUID guid{};read_structure(a[1],guid);
+                std::vector<std::uint8_t> data(a[2]);
+                if(a[2]){p.memory.check(a[3],a[2],Memory::Read);p.memory.copy_out(a[3],data);}
+                return U32(get<ID3D11Device>(a[0],Kind::device11).SetPrivateData(guid,a[2],a[2]?data.data():nullptr));
+            });
+            add(36,"SetPrivateDataInterface",3,[this](Args a){
+                if(!a[1])return U32(E_INVALIDARG);
+                GUID guid{};read_structure(a[1],guid);
+                if(!a[2])return U32(get<ID3D11Device>(a[0],Kind::device11).SetPrivateDataInterface(guid,nullptr));
+                throw GuestFault(FaultKind::unsupported,p.cpu.eip,"non-null D3D11 SetPrivateDataInterface is unsupported");
             });
             add(37,"GetFeatureLevel",1,[this](Args a){return U32(get<ID3D11Device>(a[0],Kind::device11).GetFeatureLevel());});
             add(38,"GetCreationFlags",1,[this](Args a){return get<ID3D11Device>(a[0],Kind::device11).GetCreationFlags();});
@@ -995,6 +1034,12 @@ public:
                     &get<ID3D11ShaderResourceView>(a[1],Kind::srv11));
                 return 0u;
             });
+            add(55,"SetResourceMinLOD",3,[this](Args a){
+                auto& context=get<ID3D11DeviceContext>(a[0],Kind::context11);
+                auto* resource=static_cast<ID3D11Resource*>(resource11(a[1]).native.get());
+                context.SetResourceMinLOD(resource,std::bit_cast<float>(a[2]));
+                return 0u;
+            });
             add(57,"ResolveSubresource",6,[this](Args a){
                 auto& context=get<ID3D11DeviceContext>(a[0],Kind::context11);
                 auto* dest=static_cast<ID3D11Resource*>(resource11(a[1]).native.get());
@@ -1016,6 +1061,132 @@ public:
             add(71,"CSSetConstantBuffers",4,[this](Args a){
                 return bind_slots<ID3D11Buffer,D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT>(
                     a,Kind::buffer11,&ID3D11DeviceContext::CSSetConstantBuffers);
+            });
+            add(78,"IAGetInputLayout",2,[this](Args a){
+                if(!a[1])return 0u;
+                p.memory.check(a[1],4,Memory::Write);
+                ID3D11InputLayout* layout=nullptr;
+                get<ID3D11DeviceContext>(a[0],Kind::context11).IAGetInputLayout(&layout);
+                p.memory.store(a[1],layout?wrap(Kind::input11,Owner(layout)):0u,32);
+                return 0u;
+            });
+            add(79,"IAGetVertexBuffers",6,[this](Args a){
+                constexpr U32 cap=D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
+                if(a[1]>cap || a[2]>cap-a[1])return 0u;
+                if(a[2] && a[3])p.memory.check(a[3],a[2]*4,Memory::Write);
+                if(a[2] && a[4])p.memory.check(a[4],a[2]*4,Memory::Write);
+                if(a[2] && a[5])p.memory.check(a[5],a[2]*4,Memory::Write);
+                std::array<ID3D11Buffer*,cap> raw{};
+                std::array<UINT,cap> strides{},offsets{};
+                get<ID3D11DeviceContext>(a[0],Kind::context11).IAGetVertexBuffers(
+                    a[1],a[2],a[3]?raw.data():nullptr,a[4]?strides.data():nullptr,a[5]?offsets.data():nullptr);
+                std::array<Owner,cap> owners{};
+                for(U32 i=0;i<a[2];++i)owners[i].reset(raw[i]);
+                for(U32 i=0;i<a[2];++i) {
+                    if(a[3])p.memory.store(a[3]+4*i,owners[i]?wrap(Kind::buffer11,std::move(owners[i])):0u,32);
+                    if(a[4])p.memory.store(a[4]+4*i,strides[i],32);
+                    if(a[5])p.memory.store(a[5]+4*i,offsets[i],32);
+                }
+                return 0u;
+            });
+            add(80,"IAGetIndexBuffer",4,[this](Args a){
+                if(a[1])p.memory.check(a[1],4,Memory::Write);
+                if(a[2])p.memory.check(a[2],4,Memory::Write);
+                if(a[3])p.memory.check(a[3],4,Memory::Write);
+                ID3D11Buffer* buf=nullptr;DXGI_FORMAT fmt{};UINT off{};
+                get<ID3D11DeviceContext>(a[0],Kind::context11).IAGetIndexBuffer(
+                    a[1]?&buf:nullptr,a[2]?&fmt:nullptr,a[3]?&off:nullptr);
+                Owner owner(buf);
+                if(a[1])p.memory.store(a[1],owner?wrap(Kind::buffer11,std::move(owner)):0u,32);
+                if(a[2])p.memory.store(a[2],U32(fmt),32);
+                if(a[3])p.memory.store(a[3],off,32);
+                return 0u;
+            });
+            add(83,"IAGetPrimitiveTopology",2,[this](Args a){
+                if(!a[1])return 0u;
+                p.memory.check(a[1],4,Memory::Write);
+                D3D11_PRIMITIVE_TOPOLOGY topo{};
+                get<ID3D11DeviceContext>(a[0],Kind::context11).IAGetPrimitiveTopology(&topo);
+                p.memory.store(a[1],U32(topo),32);
+                return 0u;
+            });
+            add(89,"OMGetRenderTargets",4,[this](Args a){
+                constexpr U32 cap=D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
+                if(a[1]>cap)return 0u;
+                if(a[1] && a[2])p.memory.check(a[2],a[1]*4,Memory::Write);
+                if(a[3])p.memory.check(a[3],4,Memory::Write);
+                std::array<ID3D11RenderTargetView*,cap> raw{};
+                ID3D11DepthStencilView* dsv=nullptr;
+                get<ID3D11DeviceContext>(a[0],Kind::context11).OMGetRenderTargets(
+                    a[1],(a[1] && a[2])?raw.data():nullptr,a[3]?&dsv:nullptr);
+                std::array<Owner,cap> owners{};
+                for(U32 i=0;i<a[1];++i)owners[i].reset(raw[i]);
+                Owner dsv_owner(dsv);
+                if(a[1] && a[2])for(U32 i=0;i<a[1];++i)p.memory.store(a[2]+4*i,owners[i]?wrap(Kind::rtv11,std::move(owners[i])):0u,32);
+                if(a[3])p.memory.store(a[3],dsv_owner?wrap(Kind::dsv11,std::move(dsv_owner)):0u,32);
+                return 0u;
+            });
+            add(91,"OMGetBlendState",4,[this](Args a){
+                if(a[1])p.memory.check(a[1],4,Memory::Write);
+                if(a[2])p.memory.check(a[2],16,Memory::Write);
+                if(a[3])p.memory.check(a[3],4,Memory::Write);
+                ID3D11BlendState* state=nullptr;std::array<float,4> factor{};UINT mask{};
+                get<ID3D11DeviceContext>(a[0],Kind::context11).OMGetBlendState(
+                    a[1]?&state:nullptr,a[2]?factor.data():nullptr,a[3]?&mask:nullptr);
+                Owner owner(state);
+                if(a[1])p.memory.store(a[1],owner?wrap(Kind::blend11,std::move(owner)):0u,32);
+                if(a[2])structure(a[2],factor);
+                if(a[3])p.memory.store(a[3],mask,32);
+                return 0u;
+            });
+            add(92,"OMGetDepthStencilState",3,[this](Args a){
+                if(a[1])p.memory.check(a[1],4,Memory::Write);
+                if(a[2])p.memory.check(a[2],4,Memory::Write);
+                ID3D11DepthStencilState* state=nullptr;UINT ref{};
+                get<ID3D11DeviceContext>(a[0],Kind::context11).OMGetDepthStencilState(
+                    a[1]?&state:nullptr,a[2]?&ref:nullptr);
+                Owner owner(state);
+                if(a[1])p.memory.store(a[1],owner?wrap(Kind::depth11,std::move(owner)):0u,32);
+                if(a[2])p.memory.store(a[2],ref,32);
+                return 0u;
+            });
+            add(94,"RSGetState",2,[this](Args a){
+                if(!a[1])return 0u;
+                p.memory.check(a[1],4,Memory::Write);
+                ID3D11RasterizerState* state=nullptr;
+                get<ID3D11DeviceContext>(a[0],Kind::context11).RSGetState(&state);
+                p.memory.store(a[1],state?wrap(Kind::raster11,Owner(state)):0u,32);
+                return 0u;
+            });
+            add(95,"RSGetViewports",3,[this](Args a){
+                if(!a[1])return 0u;
+                p.memory.check(a[1],4,Memory::Write);
+                UINT count=p.memory.load(a[1],32);
+                auto& ctx=get<ID3D11DeviceContext>(a[0],Kind::context11);
+                if(!a[2]){ctx.RSGetViewports(&count,nullptr);p.memory.store(a[1],count,32);return 0u;}
+                constexpr UINT cap=D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+                UINT req=std::min(count,cap);
+                if(req)p.memory.check(a[2],req*sizeof(D3D11_VIEWPORT),Memory::Write);
+                std::array<D3D11_VIEWPORT,cap> vals{};
+                ctx.RSGetViewports(&req,vals.data());
+                p.memory.store(a[1],req,32);
+                if(req)p.memory.copy_in(a[2],std::span(reinterpret_cast<const std::uint8_t*>(vals.data()),req*sizeof(D3D11_VIEWPORT)));
+                return 0u;
+            });
+            add(96,"RSGetScissorRects",3,[this](Args a){
+                if(!a[1])return 0u;
+                p.memory.check(a[1],4,Memory::Write);
+                UINT count=p.memory.load(a[1],32);
+                auto& ctx=get<ID3D11DeviceContext>(a[0],Kind::context11);
+                if(!a[2]){ctx.RSGetScissorRects(&count,nullptr);p.memory.store(a[1],count,32);return 0u;}
+                constexpr UINT cap=D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+                UINT req=std::min(count,cap);
+                if(req)p.memory.check(a[2],req*sizeof(D3D11_RECT),Memory::Write);
+                std::array<D3D11_RECT,cap> vals{};
+                ctx.RSGetScissorRects(&req,vals.data());
+                p.memory.store(a[1],req,32);
+                if(req)p.memory.copy_in(a[2],std::span(reinterpret_cast<const std::uint8_t*>(vals.data()),req*sizeof(D3D11_RECT)));
+                return 0u;
             });
             add(110,"ClearState",1,[this](Args a){
                 get<ID3D11DeviceContext>(a[0],Kind::context11).ClearState();
