@@ -46,6 +46,37 @@ inline void write_u64(Memory& memory,U32 address,std::uint64_t value) {
 
 std::string environment_narrow(std::u16string_view text,unsigned code_page);
 
+inline constexpr U32 guest_heap_max_block_size = 128u * 1024 * 1024;
+U32 heap_create(Process& p,U32 flags,U32 initial,U32 maximum);
+U32 owned_allocation(Process& p,U32 size);
+U32 heap_allocate(Process& p,U32 heap,U32 flags,U32 size);
+U32 heap_free(Process& p,U32 heap,U32 flags,U32 pointer);
+U32 heap_reallocate(Process& p,U32 heap,U32 flags,U32 pointer,U32 size);
+
+inline constexpr std::u16string_view guest_working_directory=u"C:\\Win2Win";
+
+template<class Char>
+inline U32 copy_path_result(Process& process,std::basic_string_view<Char> path,U32 output,U32 capacity,U32 filepart=0) {
+    const auto required=U32(path.size()+1);
+    if(capacity<required)return required;
+    process.memory.check(output,std::size_t(required)*sizeof(Char),Memory::Write);
+    if(filepart)process.memory.check(filepart,4,Memory::Write);
+    process.memory.copy_in(output,std::span(reinterpret_cast<const std::uint8_t*>(path.data()),path.size()*sizeof(Char)));
+    process.memory.store(output+U32(path.size()*sizeof(Char)),0,sizeof(Char)*8);
+    if(filepart) {
+        const auto slash=path.find_last_of(Char('\\'));
+        const auto offset=slash==path.npos?0:slash+1;
+        process.memory.store(filepart,output+U32(offset*sizeof(Char)),32);
+    }
+    return required-1;
+}
+
+inline U32 crt_string_address(U32 base, std::uint64_t offset) {
+    if (offset > std::numeric_limits<U32>::max() - base)
+        throw GuestFault(FaultKind::memory, base, "CRT string address wraps");
+    return base + U32(offset);
+}
+
 inline std::optional<U32> guest_process_access(Process& process,U32 handle) {
     if(handle==guest_process_handle)return process_all_access;
     const auto& handles=process.state().process_aliases;
