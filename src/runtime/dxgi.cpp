@@ -179,7 +179,7 @@ class Dxgi {
                 return token;
             }
         }
-        if(objects.size()>=1024)throw GuestFault(FaultKind::unsupported,p.cpu.eip,"DXGI interface limit");
+        if(objects.size()>=65536)throw GuestFault(FaultKind::unsupported,p.cpu.eip,"DXGI interface limit");
         const auto token=p.allocate_bytes(4);
         try {
             p.memory.store(token,tables[std::size_t(kind)],32);
