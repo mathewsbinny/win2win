@@ -218,7 +218,7 @@ class DirectSoundBridge {
         const auto is_buffer3d=IsEqualGUID(iid,IID_IDirectSound3DBuffer)!=0;
         if(!is_unknown && !is_device && !is_device8 && !is_buffer && !is_buffer8 &&
            !is_notify && !is_listener3d && !is_buffer3d)
-            unsupported("native interface has no guest vtable");
+            return U32(E_NOINTERFACE);
         if(result==object) {
             if(devices.contains(a[0]) && (is_unknown || is_device || (is_device8 && p.memory.load(a[0],32)==device8_table)))
                 add_ref(find(devices,a[0]));
@@ -489,7 +489,7 @@ class DirectSoundBridge {
         const auto found=buffer.locks.find(a[1]);
         if(found==buffer.locks.end())return U32(DSERR_INVALIDPARAM);
         auto& lock=found->second;
-        if(a[2]>lock.first_size || a[3]!=lock.guest_second || a[4]>lock.second_size)
+        if(a[2]>lock.first_size || a[4]>lock.second_size || (a[4] && a[3]!=lock.guest_second))
             return U32(DSERR_INVALIDPARAM);
         if(a[2])p.memory.check(lock.guest_first,a[2],Memory::Read);
         if(a[4])p.memory.check(lock.guest_second,a[4],Memory::Read);

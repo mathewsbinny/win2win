@@ -339,9 +339,10 @@ class DirectInput {
             return native.SetEventNotification(event);
         }
         case 13: {
-            const auto flags=a[2];
-            if(flags&DISCL_EXCLUSIVE)return DIERR_UNSUPPORTED;
-            if(!(flags&DISCL_NONEXCLUSIVE))return DIERR_INVALIDPARAM;
+            auto flags=a[2];
+            if((flags&DISCL_EXCLUSIVE) && (flags&DISCL_NONEXCLUSIVE))return DIERR_INVALIDPARAM;
+            if(!(flags&(DISCL_EXCLUSIVE|DISCL_NONEXCLUSIVE)))return DIERR_INVALIDPARAM;
+            if(flags&DISCL_EXCLUSIVE)flags=(flags&~DISCL_EXCLUSIVE)|DISCL_NONEXCLUSIVE;
             const auto window=a[1]?p_.gui()->owned_native_window(a[1]):0u;
             if(a[1] && !window)return E_HANDLE;
             return native.SetCooperativeLevel(reinterpret_cast<HWND>(window),flags);

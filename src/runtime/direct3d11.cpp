@@ -434,13 +434,15 @@ class Direct3D11 final : public D3d11Host {
         std::array<ID3D11RenderTargetView*,D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> targets{};
         if(a[1]>targets.size())
             throw GuestFault(FaultKind::unsupported,p.cpu.eip,"invalid D3D11 render target count");
-        if(a[1])p.memory.check(a[2],a[1]*4,Memory::Read);
-        for(U32 i=0;i<a[1];++i) {
-            const auto token=p.memory.load(a[2]+4*i,32);
-            if(token)targets[i]=&get<ID3D11RenderTargetView>(token,Kind::rtv11);
+        if(a[1] && a[2]) {
+            p.memory.check(a[2],a[1]*4,Memory::Read);
+            for(U32 i=0;i<a[1];++i) {
+                const auto token=p.memory.load(a[2]+4*i,32);
+                if(token)targets[i]=&get<ID3D11RenderTargetView>(token,Kind::rtv11);
+            }
         }
         auto* depth=a[3]?&get<ID3D11DepthStencilView>(a[3],Kind::dsv11):nullptr;
-        context.OMSetRenderTargets(a[1],a[1]?targets.data():nullptr,depth);
+        context.OMSetRenderTargets(a[1],(a[1] && a[2])?targets.data():nullptr,depth);
         return 0;
     }
 
@@ -695,7 +697,7 @@ class Direct3D11 final : public D3d11Host {
         auto& context=get<ID3D11DeviceContext>(a[0],Kind::context11);
         auto& query=get<ID3D11Query>(a[1],Kind::query11);
         if(!a[2])return U32(context.GetData(&query,nullptr,a[3],a[4]));
-        if(a[3]!=query.GetDataSize())return U32(E_INVALIDARG);
+        if(a[3]<query.GetDataSize())return U32(E_INVALIDARG);
         p.memory.check(a[2],a[3],Memory::Write);
         std::vector<std::uint8_t> data(a[3]);
         const auto hr=context.GetData(&query,data.data(),a[3],a[4]);

@@ -483,9 +483,18 @@ void Process::redirect_api_return(U32 pc,U32 stack) {
 }
 
 bool Process::dispatch_api() {
-    if(has_pending_io())poll_async_io();
     if(exited_)return true;
-    if(cpu.eip<0xf0000000u || cpu.eip>=next_thunk_)return false;
+    if(cpu.eip<0xf0000000u || cpu.eip>=next_thunk_) {
+        if((executed_instructions&511u)==0 && has_pending_io()) {
+            poll_async_io();
+            if(exited_)return true;
+        }
+        return false;
+    }
+    if(has_pending_io()) {
+        poll_async_io();
+        if(exited_)return true;
+    }
     const auto it=apis_.find(cpu.eip);
     if(it==apis_.end())return false;
     auto& api=it->second;
@@ -1182,9 +1191,20 @@ bool Process::run_worker_slice(U32 handle,Worker& worker) {
                 throw;
             }
         } else if(!exited_ && !worker.exit_code && cpu.eip!=WORKER_RETURN) {
-            tick(budget,cpu.eip);
-            if(dispatch_api())worker.previous_pc.reset();
-            else step_guest(worker.previous_pc,"untranslated worker instruction");
+            const U32 quantum=options.worker_quantum?options.worker_quantum:1u;
+            for(U32 step_i=0;step_i<quantum && !exited_ && !worker.exit_code && !worker.wait && cpu.eip!=WORKER_RETURN;++step_i) {
+                tick(budget,cpu.eip);
+                if(cpu.eip>=0xf0000000u && cpu.eip<next_thunk_) {
+                    if(dispatch_api()) {
+                        worker.previous_pc.reset();
+                        break;
+                    }
+                } else if((executed_instructions&511u)==0 && has_pending_io()) {
+                    poll_async_io();
+                    if(exited_)break;
+                }
+                step_guest(worker.previous_pc,"untranslated worker instruction");
+            }
         }
         if(!exited_ && (worker.exit_code || cpu.eip==WORKER_RETURN)) {
             const bool returned = !worker.exit_code.has_value();
@@ -1274,14 +1294,22 @@ U32 Process::run() {
     }
     std::optional<U32> previous_pc;
     constexpr U32 parked_poll_interval=64;
+    const U32 quantum=options.worker_quantum?options.worker_quantum:1u;
     bool workers_may_be_runnable=true;
     while(!exited_ && cpu.eip!=PROCESS_RETURN) {
         if(!main_thread_settings_.com_calls.empty() && !main_thread_settings_.com_apartment_threaded && pump_guest_apartment()) continue;
-        tick(budget,cpu.eip);
-        const bool api_dispatched=dispatch_api();
-        if(api_dispatched){previous_pc.reset();workers_may_be_runnable=true;}
-        else step_guest(previous_pc,"untranslated instruction target",{},true);
-        if(live_workers_) {
+        for(U32 step_i=0;step_i<quantum && !exited_ && cpu.eip!=PROCESS_RETURN;++step_i) {
+            if(step_i && !main_thread_settings_.com_calls.empty() && !main_thread_settings_.com_apartment_threaded)break;
+            tick(budget,cpu.eip);
+            if(cpu.eip>=0xf0000000u && cpu.eip<next_thunk_) {
+                if(dispatch_api()){previous_pc.reset();workers_may_be_runnable=true;break;}
+            } else if((executed_instructions&511u)==0 && has_pending_io()) {
+                poll_async_io();
+                if(exited_)break;
+            }
+            step_guest(previous_pc,"untranslated instruction target",{},true);
+        }
+        if(live_workers_ && !exited_) {
             if(workers_may_be_runnable || ++parked_poll_counter_>=parked_poll_interval) {
                 parked_poll_counter_=0;
                 workers_may_be_runnable=schedule_guest_worker();
@@ -1582,7 +1610,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
         return fault && fault->kind==FaultKind::fast_fail?std::bit_cast<int>(fast_fail_status):2;
     };
     try {
-        if(argc<2)throw std::runtime_error("usage: recompiled_program original.exe [--module helper.dll] [--root data-directory] [--profile-root profile-directory] [--capture-present-dir directory] [--capture-present-every N] [--budget N] [--wait-budget-ms N] [--guest-processor-count N] [--report report.json] [--trace-api symbol] [--first-hit ADDRESS] [--trace-indirect-site ADDRESS] [--progress-every N] [--diagnostics-ms N] [--run-hot-blocks] [--allow-write] [--allow-registry-write] [--guest-child child.exe compiled-runner.exe]");
+        if(argc<2)throw std::runtime_error("usage: recompiled_program original.exe [--module helper.dll] [--root data-directory] [--profile-root profile-directory] [--capture-present-dir directory] [--capture-present-every N] [--worker-quantum N] [--budget N] [--wait-budget-ms N] [--guest-processor-count N] [--report report.json] [--trace-api symbol] [--first-hit ADDRESS] [--trace-indirect-site ADDRESS] [--progress-every N] [--diagnostics-ms N] [--run-hot-blocks] [--allow-write] [--allow-registry-write] [--guest-child child.exe compiled-runner.exe]");
         ProcessOptions options;options.image_name=std::filesystem::path(argv[1]).filename().string();options.command_line='"'+std::filesystem::path(argv[1]).filename().string()+'"';
         bool full_exit_code=false,quiet_report=false;
         for(int n=2;n<argc;++n){const std::string arg=argv[n];if(arg=="--allow-write"){options.allow_file_write=true;continue;}
@@ -1600,6 +1628,12 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                 const auto parsed=std::from_chars(value.data(),end,options.capture_present_every);
                 if(parsed.ec!=std::errc{} || parsed.ptr!=end || !options.capture_present_every)
                     throw std::runtime_error("invalid capture-present-every interval");
+            }
+            else if(arg=="--worker-quantum") {
+                const auto end=value.data()+value.size();
+                const auto parsed=std::from_chars(value.data(),end,options.worker_quantum);
+                if(parsed.ec!=std::errc{} || parsed.ptr!=end || !options.worker_quantum || options.worker_quantum>4096)
+                    throw std::runtime_error("invalid worker quantum; expected 1 to 4096");
             }
             else if(arg=="--module")input_paths.emplace_back(value);
             else if(arg=="--trace-api")options.trace_apis.insert(value);
