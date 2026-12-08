@@ -1582,7 +1582,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
         return fault && fault->kind==FaultKind::fast_fail?std::bit_cast<int>(fast_fail_status):2;
     };
     try {
-        if(argc<2)throw std::runtime_error("usage: recompiled_program original.exe [--module helper.dll] [--root data-directory] [--profile-root profile-directory] [--budget N] [--wait-budget-ms N] [--guest-processor-count N] [--report report.json] [--trace-api symbol] [--first-hit ADDRESS] [--trace-indirect-site ADDRESS] [--progress-every N] [--diagnostics-ms N] [--run-hot-blocks] [--allow-write] [--allow-registry-write] [--guest-child child.exe compiled-runner.exe]");
+        if(argc<2)throw std::runtime_error("usage: recompiled_program original.exe [--module helper.dll] [--root data-directory] [--profile-root profile-directory] [--capture-present-dir directory] [--capture-present-every N] [--budget N] [--wait-budget-ms N] [--guest-processor-count N] [--report report.json] [--trace-api symbol] [--first-hit ADDRESS] [--trace-indirect-site ADDRESS] [--progress-every N] [--diagnostics-ms N] [--run-hot-blocks] [--allow-write] [--allow-registry-write] [--guest-child child.exe compiled-runner.exe]");
         ProcessOptions options;options.image_name=std::filesystem::path(argv[1]).filename().string();options.command_line='"'+std::filesystem::path(argv[1]).filename().string()+'"';
         bool full_exit_code=false,quiet_report=false;
         for(int n=2;n<argc;++n){const std::string arg=argv[n];if(arg=="--allow-write"){options.allow_file_write=true;continue;}
@@ -1594,7 +1594,13 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                 options.run_hot_blocks=true;continue;
             }
             if(n+1>=argc)throw std::runtime_error("missing option value");const std::string value=argv[++n];
-            if(arg=="--root")options.data_root=value;else if(arg=="--profile-root")options.profile_root=value;else if(arg=="--report")report_path=value;else if(arg=="--command-line")options.command_line=value;
+            if(arg=="--root")options.data_root=value;else if(arg=="--profile-root")options.profile_root=value;else if(arg=="--capture-present-dir")options.capture_present_dir=value;else if(arg=="--report")report_path=value;else if(arg=="--command-line")options.command_line=value;
+            else if(arg=="--capture-present-every") {
+                const auto end=value.data()+value.size();
+                const auto parsed=std::from_chars(value.data(),end,options.capture_present_every);
+                if(parsed.ec!=std::errc{} || parsed.ptr!=end || !options.capture_present_every)
+                    throw std::runtime_error("invalid capture-present-every interval");
+            }
             else if(arg=="--module")input_paths.emplace_back(value);
             else if(arg=="--trace-api")options.trace_apis.insert(value);
             else if(arg=="--first-hit" || arg=="--trace-indirect-site") {

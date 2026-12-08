@@ -10,7 +10,10 @@
 #include <d3d11.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <vector>
 
 namespace wr {
 namespace {
@@ -36,6 +39,123 @@ class Dxgi {
     std::array<U32,4> tables{};
     std::map<HMONITOR,U32> monitors;
     std::map<U32,Object> objects;
+    std::uint64_t present_frames_{};
+    std::uint64_t captured_frames_{};
+    Native capture_staging_;
+    UINT capture_width_{}, capture_height_{};
+    DXGI_FORMAT capture_format_{DXGI_FORMAT_UNKNOWN};
+
+    void capture_present_frame(IDXGISwapChain& chain) noexcept {
+        if(p.options.capture_present_dir.empty())return;
+        const auto frame=++present_frames_;
+        const auto every=p.options.capture_present_every?p.options.capture_present_every:1u;
+        if(frame!=1 && (frame%every)!=0)return;
+        if(captured_frames_>=128)return;
+        try {
+            ID3D11Texture2D* backbuffer_raw=nullptr;
+            if(FAILED(chain.GetBuffer(0,__uuidof(ID3D11Texture2D),reinterpret_cast<void**>(&backbuffer_raw))) || !backbuffer_raw)return;
+            Native backbuffer_owner(backbuffer_raw);
+            D3D11_TEXTURE2D_DESC desc{};
+            backbuffer_raw->GetDesc(&desc);
+            if(!desc.Width || !desc.Height || desc.Width>8192 || desc.Height>8192)return;
+            const bool is_bgra=desc.Format==DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format==DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+                desc.Format==DXGI_FORMAT_B8G8R8X8_UNORM || desc.Format==DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+            const bool is_rgba=desc.Format==DXGI_FORMAT_R8G8B8A8_UNORM || desc.Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+            if(!is_bgra && !is_rgba)return;
+            ID3D11Device* device_raw=nullptr;
+            backbuffer_raw->GetDevice(&device_raw);
+            if(!device_raw)return;
+            Native device_owner(device_raw);
+            ID3D11DeviceContext* context_raw=nullptr;
+            device_raw->GetImmediateContext(&context_raw);
+            if(!context_raw)return;
+            Native context_owner(context_raw);
+            if(!capture_staging_ || capture_width_!=desc.Width || capture_height_!=desc.Height || capture_format_!=desc.Format) {
+                capture_staging_.reset();
+                D3D11_TEXTURE2D_DESC staging_desc=desc;
+                staging_desc.MipLevels=1;
+                staging_desc.ArraySize=1;
+                staging_desc.SampleDesc={1,0};
+                staging_desc.Usage=D3D11_USAGE_STAGING;
+                staging_desc.BindFlags=0;
+                staging_desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+                staging_desc.MiscFlags=0;
+                ID3D11Texture2D* staging_raw=nullptr;
+                if(FAILED(device_raw->CreateTexture2D(&staging_desc,nullptr,&staging_raw)) || !staging_raw)return;
+                capture_staging_.reset(staging_raw);
+                capture_width_=desc.Width;
+                capture_height_=desc.Height;
+                capture_format_=desc.Format;
+            }
+            auto* staging=static_cast<ID3D11Texture2D*>(capture_staging_.get());
+            if(desc.SampleDesc.Count>1) {
+                D3D11_TEXTURE2D_DESC resolved_desc=desc;
+                resolved_desc.MipLevels=1;
+                resolved_desc.ArraySize=1;
+                resolved_desc.SampleDesc={1,0};
+                resolved_desc.Usage=D3D11_USAGE_DEFAULT;
+                resolved_desc.BindFlags=0;
+                resolved_desc.CPUAccessFlags=0;
+                resolved_desc.MiscFlags=0;
+                ID3D11Texture2D* resolved_raw=nullptr;
+                if(FAILED(device_raw->CreateTexture2D(&resolved_desc,nullptr,&resolved_raw)) || !resolved_raw)return;
+                Native resolved_owner(resolved_raw);
+                context_raw->ResolveSubresource(resolved_raw,0,backbuffer_raw,0,desc.Format);
+                context_raw->CopyResource(staging,resolved_raw);
+            } else {
+                context_raw->CopyResource(staging,backbuffer_raw);
+            }
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if(FAILED(context_raw->Map(staging,0,D3D11_MAP_READ,0,&mapped)) || !mapped.pData)return;
+            const std::uint32_t row_stride=(desc.Width*3u+3u)&~3u;
+            const std::uint32_t image_size=row_stride*desc.Height;
+            std::vector<std::uint8_t> pixels(image_size,0);
+            const auto* src_base=static_cast<const std::uint8_t*>(mapped.pData);
+            for(UINT y=0;y<desc.Height;++y) {
+                const auto* src_row=src_base+std::size_t(desc.Height-1-y)*mapped.RowPitch;
+                auto* dst_row=pixels.data()+std::size_t(y)*row_stride;
+                for(UINT x=0;x<desc.Width;++x) {
+                    const auto* px=src_row+std::size_t(x)*4u;
+                    auto* out=dst_row+std::size_t(x)*3u;
+                    if(is_bgra) {
+                        out[0]=px[0];
+                        out[1]=px[1];
+                        out[2]=px[2];
+                    } else {
+                        out[0]=px[2];
+                        out[1]=px[1];
+                        out[2]=px[0];
+                    }
+                }
+            }
+            context_raw->Unmap(staging,0);
+            std::error_code ec;
+            std::filesystem::create_directories(p.options.capture_present_dir,ec);
+            if(ec)return;
+            char filename[32]{};
+            std::snprintf(filename,sizeof(filename),"frame_%06llu.bmp",static_cast<unsigned long long>(frame));
+            const auto path=p.options.capture_present_dir/filename;
+            std::ofstream file(path,std::ios::binary|std::ios::trunc);
+            if(!file)return;
+            BITMAPFILEHEADER bfh{};
+            bfh.bfType=0x4D42;
+            bfh.bfOffBits=sizeof(BITMAPFILEHEADER)+sizeof(BITMAPINFOHEADER);
+            bfh.bfSize=bfh.bfOffBits+image_size;
+            BITMAPINFOHEADER bih{};
+            bih.biSize=sizeof(BITMAPINFOHEADER);
+            bih.biWidth=LONG(desc.Width);
+            bih.biHeight=LONG(desc.Height);
+            bih.biPlanes=1;
+            bih.biBitCount=24;
+            bih.biCompression=BI_RGB;
+            bih.biSizeImage=image_size;
+            file.write(reinterpret_cast<const char*>(&bfh),sizeof(bfh));
+            file.write(reinterpret_cast<const char*>(&bih),sizeof(bih));
+            file.write(reinterpret_cast<const char*>(pixels.data()),std::streamsize(pixels.size()));
+            if(file.good())++captured_frames_;
+        } catch(...) {
+        }
+    }
 
     GUID guid(U32 address) {
         GUID value{};
@@ -307,7 +427,9 @@ class Dxgi {
 
     U32 swap_method(const Object& object,IDXGISwapChain& chain,unsigned slot) {
         switch(slot) {
-        case 8:return chain.Present(p.argument(1),p.argument(2));
+        case 8:
+            capture_present_frame(chain);
+            return chain.Present(p.argument(1),p.argument(2));
         case 9:return back_buffer(chain);
         case 10: {
             const auto token=p.argument(2);

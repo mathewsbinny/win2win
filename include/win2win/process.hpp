@@ -26,6 +26,8 @@ struct ProcessOptions {
     std::uint64_t instruction_budget{10000000},progress_every{};
     std::filesystem::path data_root{"."};
     std::filesystem::path profile_root;
+    std::filesystem::path capture_present_dir;
+    U32 capture_present_every{30};
     std::string command_line{"program.exe"},image_name{"program.exe"};
     bool allow_file_write{false};
     std::string user_name{"Win2Win"};
