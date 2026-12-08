@@ -22,7 +22,7 @@ constexpr char library[]="d3dcompiler_42.dll";
 constexpr GUID legacy_iid{0x17f27486,0xa342,0x4d10,{0x88,0x42,0xab,0x08,0x74,0xe7,0xf6,0x70}};
 constexpr GUID unknown_iid{0,0,0,{0xc0,0,0,0,0,0,0,0x46}};
 constexpr U32 shader_limit=16*1024*1024;
-constexpr std::size_t object_limit=4096;
+constexpr std::size_t object_limit=65536;
 using Reflect=HRESULT (WINAPI*)(LPCVOID,SIZE_T,REFIID,void**);
 using Args=std::span<const U32>;
 
@@ -159,7 +159,7 @@ U32 Reflection::reflect(Args a) {
     p.memory.check(a[3],4,Memory::Write);
     const auto iid=read<GUID>(a[2]);
     if(a[1]>shader_limit)unsupported("shader bytecode exceeds the 16 MiB limit");
-    if(a[1]>128*1024*1024-shader_bytes)unsupported("aggregate shader bytecode budget exhausted");
+    if(a[1]>512*1024*1024-shader_bytes)unsupported("aggregate shader bytecode budget exhausted");
     const auto entry=compiler().reflect;
     if(!entry)unsupported("System32 D3DCompiler_42 is unavailable");
     Root root;
