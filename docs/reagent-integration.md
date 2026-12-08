@@ -54,8 +54,27 @@ python -m re_agent import-win2win \
 The command writes a deterministic `TargetPlan`, one JSON packet per function,
 and searchable TSV indexes. Stored context includes trace hits, admitted
 instruction counts, translation status, blocking forms, callers/callees,
-imports, and explicit evidence gaps. The `--evidence` directory must be new or
-empty; `--manifest` names an output file.
+imports, and explicit evidence gaps. By default, `--evidence` must be new or
+empty; pass `--update-evidence` for content-synced incremental refreshes,
+`--no-packets` for fast index-only exports (TSV + manifest without per-function
+JSON packets), or `--packets-for-batch <batch.json>` to emit packets only for a
+selected worker batch.
+
+Use `diff-win2win` to summarize newly admitted functions and newly closed
+`unresolved_call` gaps between snapshots, and `export-sites` to turn ranked
+unresolved indirect-call gaps directly into a native breakpoint site plan:
+
+```sh
+python -m re_agent diff-win2win \
+  --before local/reagent/old.manifest.json \
+  --after local/reagent/new.manifest.json \
+  --output local/reagent/diff.json
+
+python -m re_agent export-sites \
+  --manifest local/reagent/new.manifest.json \
+  --min-va 0x00950000 --max-va 0x009dffff \
+  --out local/reagent/renderer-sites.json
+```
 
 An optional preferred-VA address map can add recovered symbols with
 `--address-map local/evidence/names.json`.
