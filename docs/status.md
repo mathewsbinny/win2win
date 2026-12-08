@@ -9,14 +9,16 @@ is claimed playable. The latest completed BFBC2 checkpoint creates a native
 window, runs cooperative guest workers (up to 7–8 active threads), exercises
 DirectInput device enumeration/acquisition, DirectSound initialization, and
 DXGI/D3D11 device, swap-chain, shader (145 pixel / 65 vertex / 51 input
-layouts / 126 `D3DReflect`), buffer, texture (172 Texture2D / 55+ SRVs / 28
-samplers), view, clear, and state setup, **renders 606 live D3D11
-`IDXGISwapChain::Present` frames and 1,815 `ID3D11DeviceContext::Draw` calls**
-across **1.93 billion translated guest instructions** and **5.05M API calls**,
-and sustains the live `PeekMessageA` / `TranslateMessage` / `DispatchMessageA`
-frame loop (`4,675` window callbacks, `262` dispatched messages, `25.18M`
-hot-block runs executing `161.3M` straight-line instructions, and isolated
-writable `Documents\BFBC2\settings.ini` persistence via `--profile-root`).
+layouts / 126 `D3DReflect`), buffer, texture (386 Texture2D / 55+ SRVs / 28
+samplers), view, clear, and state setup, **renders 1,627 live D3D11
+`IDXGISwapChain::Present` frames and 4,878 `ID3D11DeviceContext::Draw` calls**
+across **2.85 billion translated guest instructions** and **6.86M API calls**
+(10 continuous minutes of fault-free live rendering with zero untranslated
+targets and zero runtime errors), sustaining the live `PeekMessageA` /
+`TranslateMessage` / `DispatchMessageA` frame loop (`12,306` window callbacks,
+`685` dispatched messages, `25.16M` hot-block runs executing `161.1M`
+straight-line instructions, and isolated writable
+`Documents\BFBC2\settings.ini` persistence via `--profile-root`).
 Interactive main-menu navigation and playable campaign progression remain in
 progress.
 
