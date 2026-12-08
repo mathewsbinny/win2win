@@ -195,7 +195,7 @@ class ShaderCompiler {
 
     U32 wrap(NativeBlob object) {
         if(!object)return 0;
-        if(blobs.size()>=4096 || object->GetBufferSize()>buffer_limit)
+        if(blobs.size()>=65536 || object->GetBufferSize()>buffer_limit)
             throw GuestFault(FaultKind::unsupported,p.cpu.eip,"D3DX shader blob budget exceeded");
         const auto token=p.allocate_bytes(4);
         try {
