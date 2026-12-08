@@ -75,21 +75,21 @@ U32 disk_free_space(Process& process,bool unicode,bool extended) {
 
 void install_file_path_apis(Process& p) {
     for(bool unicode:{false,true})kernel(p,unicode?"CreateDirectoryW":"CreateDirectoryA",2,[unicode](auto& q){auto path=guest_path(q,arg(q,0),unicode);if(arg(q,1))throw GuestFault(FaultKind::unsupported,q.cpu.eip,"directory security descriptors not implemented");
-        if(!q.options.allow_file_write){q.set_error(5);return 0;}
+        if(!guest_path_writable(q,path)){q.set_error(5);return 0;}
 #ifdef _WIN32
         if(!::CreateDirectoryW(path.c_str(),nullptr)){q.set_error(::GetLastError());return 0;}
 #else
         std::error_code ec;const bool made=std::filesystem::create_directory(path,ec);if(!made){q.set_error(ec?file_error(ec.value()):183);return 0;}
 #endif
         return 1;});
-    for(bool unicode:{false,true})kernel(p,unicode?"RemoveDirectoryW":"RemoveDirectoryA",1,[unicode](auto& q){auto path=guest_path(q,arg(q,0),unicode);if(!q.options.allow_file_write || path==q.options.data_root){q.set_error(5);return 0;}
+    for(bool unicode:{false,true})kernel(p,unicode?"RemoveDirectoryW":"RemoveDirectoryA",1,[unicode](auto& q){auto path=guest_path(q,arg(q,0),unicode);if(!guest_path_writable(q,path) || is_guest_root_path(q,path)){q.set_error(5);return 0;}
 #ifdef _WIN32
         if(!::RemoveDirectoryW(path.c_str())){q.set_error(::GetLastError());return 0;}
 #else
         if(::rmdir(path.c_str())){q.set_error(errno==ENOTEMPTY?145:file_error(errno));return 0;}
 #endif
         return 1;});
-    for(bool unicode:{false,true})kernel(p,unicode?"DeleteFileW":"DeleteFileA",1,[unicode](auto& q){auto path=guest_path(q,arg(q,0),unicode);if(!q.options.allow_file_write || path==q.options.data_root){q.set_error(5);return 0;}
+    for(bool unicode:{false,true})kernel(p,unicode?"DeleteFileW":"DeleteFileA",1,[unicode](auto& q){auto path=guest_path(q,arg(q,0),unicode);if(!guest_path_writable(q,path) || is_guest_root_path(q,path)){q.set_error(5);return 0;}
         for(const auto& [id,old]:q.state().files){(void)id;if(old.path==path && !(old.share&4)){q.set_error(32);return 0;}}
 #ifdef _WIN32
         if(!::DeleteFileW(path.c_str())){q.set_error(::GetLastError());return 0;}
@@ -98,7 +98,7 @@ void install_file_path_apis(Process& p) {
 #endif
         return 1;});
     for(bool unicode:{false,true})kernel(p,unicode?"CopyFileW":"CopyFileA",3,[unicode](auto& q){auto from=guest_path(q,arg(q,0),unicode),to=guest_path(q,arg(q,1),unicode);const bool fail_if_exists=arg(q,2)!=0;
-        if(!q.options.allow_file_write || from==q.options.data_root || to==q.options.data_root){q.set_error(5);return 0;}
+        if(!guest_path_writable(q,to) || is_guest_root_path(q,from) || is_guest_root_path(q,to)){q.set_error(5);return 0;}
         for(const auto& [id,file]:q.state().files){(void)id;if((file.path==from && !(file.share&1)) || (file.path==to && !(file.share&2))){q.set_error(32);return 0;}}
 #ifdef _WIN32
         if(!::CopyFileW(from.c_str(),to.c_str(),fail_if_exists)){q.set_error(::GetLastError());return 0;}
@@ -116,7 +116,7 @@ void install_file_path_apis(Process& p) {
 #endif
     });
     kernel(p,"SetFileAttributesA",2,[](auto& q){auto path=guest_path(q,arg(q,0));const auto flags=arg(q,1);
-        if(!q.options.allow_file_write || path==q.options.data_root){q.set_error(5);return 0;}
+        if(!guest_path_writable(q,path) || is_guest_root_path(q,path)){q.set_error(5);return 0;}
 #ifdef _WIN32
         if(!::SetFileAttributesW(path.c_str(),flags)){q.set_error(::GetLastError());return 0;}
 #else
@@ -126,7 +126,7 @@ void install_file_path_apis(Process& p) {
 #endif
         return 1;});
     for(bool unicode:{false,true})kernel(p,unicode?"MoveFileW":"MoveFileA",2,[unicode](auto& q){auto from=guest_path(q,arg(q,0),unicode),to=guest_path(q,arg(q,1),unicode);
-        if(!q.options.allow_file_write || from==q.options.data_root || to==q.options.data_root){q.set_error(5);return 0;}
+        if(!guest_path_writable(q,from) || !guest_path_writable(q,to) || is_guest_root_path(q,from) || is_guest_root_path(q,to)){q.set_error(5);return 0;}
         for(const auto& [id,file]:q.state().files){(void)id;if((file.path==from || file.path==to) && !(file.share&4)){q.set_error(32);return 0;}}
 #ifdef _WIN32
         if(!::MoveFileW(from.c_str(),to.c_str())){q.set_error(::GetLastError());return 0;}

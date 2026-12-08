@@ -71,8 +71,9 @@ U32 crt_path_operation(Process& process,CrtPathOperation operation,bool unicode)
         return crt_path_status(process,EACCES);
     }
     if(path.empty() || (rename && destination.empty()))return crt_path_status(process,ENOENT);
-    if(!access && !process.options.allow_file_write)return crt_path_status(process,EACCES);
-    if(!access && (path==process.options.data_root || destination==process.options.data_root))
+    if(!access && (!guest_path_writable(process,path) || (rename && !guest_path_writable(process,destination))))
+        return crt_path_status(process,EACCES);
+    if(!access && (is_guest_root_path(process,path) || (rename && is_guest_root_path(process,destination))))
         return crt_path_status(process,operation==CrtPathOperation::mkdir?EEXIST:EACCES);
     if((rename || operation==CrtPathOperation::unlink) && !crt_path_shared_for_delete(process,path))
         return crt_path_status(process,EACCES);

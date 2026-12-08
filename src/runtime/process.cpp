@@ -125,6 +125,10 @@ Process::Process(StepFunction step,ProcessOptions opts,HotBlockFunction hot_step
         throw std::runtime_error("guest processor count must be between 1 and 32");
     set_guest_process_affinity_mask(guest_system_affinity_mask());
     options.data_root=std::filesystem::canonical(options.data_root);
+    if(!options.profile_root.empty()) {
+        std::filesystem::create_directories(options.profile_root);
+        options.profile_root=std::filesystem::canonical(options.profile_root);
+    }
     next_progress_=options.progress_every;
     pending_first_hits_=options.first_hit_addresses;
     first_hits_.reserve(pending_first_hits_.size());
@@ -1575,7 +1579,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
         return fault && fault->kind==FaultKind::fast_fail?std::bit_cast<int>(fast_fail_status):2;
     };
     try {
-        if(argc<2)throw std::runtime_error("usage: recompiled_program original.exe [--module helper.dll] [--root data-directory] [--budget N] [--wait-budget-ms N] [--guest-processor-count N] [--report report.json] [--trace-api symbol] [--first-hit ADDRESS] [--trace-indirect-site ADDRESS] [--progress-every N] [--diagnostics-ms N] [--run-hot-blocks] [--allow-write] [--allow-registry-write] [--guest-child child.exe compiled-runner.exe]");
+        if(argc<2)throw std::runtime_error("usage: recompiled_program original.exe [--module helper.dll] [--root data-directory] [--profile-root profile-directory] [--budget N] [--wait-budget-ms N] [--guest-processor-count N] [--report report.json] [--trace-api symbol] [--first-hit ADDRESS] [--trace-indirect-site ADDRESS] [--progress-every N] [--diagnostics-ms N] [--run-hot-blocks] [--allow-write] [--allow-registry-write] [--guest-child child.exe compiled-runner.exe]");
         ProcessOptions options;options.image_name=std::filesystem::path(argv[1]).filename().string();options.command_line='"'+std::filesystem::path(argv[1]).filename().string()+'"';
         bool full_exit_code=false,quiet_report=false;
         for(int n=2;n<argc;++n){const std::string arg=argv[n];if(arg=="--allow-write"){options.allow_file_write=true;continue;}
@@ -1587,7 +1591,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                 options.run_hot_blocks=true;continue;
             }
             if(n+1>=argc)throw std::runtime_error("missing option value");const std::string value=argv[++n];
-            if(arg=="--root")options.data_root=value;else if(arg=="--report")report_path=value;else if(arg=="--command-line")options.command_line=value;
+            if(arg=="--root")options.data_root=value;else if(arg=="--profile-root")options.profile_root=value;else if(arg=="--report")report_path=value;else if(arg=="--command-line")options.command_line=value;
             else if(arg=="--module")input_paths.emplace_back(value);
             else if(arg=="--trace-api")options.trace_apis.insert(value);
             else if(arg=="--first-hit" || arg=="--trace-indirect-site") {

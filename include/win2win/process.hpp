@@ -25,6 +25,7 @@ struct ProcessOptions {
     U32 stack_base{0x07000000},stack_size{0x00100000},teb{0x7ffde000};
     std::uint64_t instruction_budget{10000000},progress_every{};
     std::filesystem::path data_root{"."};
+    std::filesystem::path profile_root;
     std::string command_line{"program.exe"},image_name{"program.exe"};
     bool allow_file_write{false};
     std::string user_name{"Win2Win"};

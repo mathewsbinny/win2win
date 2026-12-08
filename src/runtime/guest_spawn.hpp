@@ -82,6 +82,8 @@ U32 launch_guest_program(const Process& process,const std::filesystem::path& ima
     auto command=host_argument(runner.native())+L" "+host_argument(image.native())+
                  L" --root "+host_argument(root.native())+L" --command-line "+host_argument(guest)+L" --full-exit-code";
     if(process.options.allow_file_write)command+=L" --allow-write";
+    if(!process.options.profile_root.empty())
+        command+=L" --profile-root "+host_argument(process.options.profile_root.native());
     if(process.options.guest_processor_count!=1)
         command+=L" --guest-processor-count "+std::to_wstring(process.options.guest_processor_count);
     STARTUPINFOEXW startup{};
