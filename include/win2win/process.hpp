@@ -166,6 +166,7 @@ private:
     std::map<U32,std::unique_ptr<Worker>> workers_;
     U32 current_worker_{},last_scheduled_worker_{},next_thread_id_{2};
     std::size_t live_workers_{};
+    U32 parked_poll_counter_{};
     struct StaticTls {
         U32 module{},slot{},callbacks{};
         std::vector<std::uint8_t> initial;

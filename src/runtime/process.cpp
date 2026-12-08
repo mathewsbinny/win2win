@@ -478,8 +478,9 @@ void Process::redirect_api_return(U32 pc,U32 stack) {
 }
 
 bool Process::dispatch_api() {
-    poll_async_io();
+    if(has_pending_io())poll_async_io();
     if(exited_)return true;
+    if(cpu.eip<0xf0000000u || cpu.eip>=next_thunk_)return false;
     const auto it=apis_.find(cpu.eip);
     if(it==apis_.end())return false;
     auto& api=it->second;
@@ -1266,12 +1267,19 @@ U32 Process::run() {
         if(!exited_)tls_callback_state_=TlsCallbackState::attached;
     }
     std::optional<U32> previous_pc;
+    constexpr U32 parked_poll_interval=64;
     while(!exited_ && cpu.eip!=PROCESS_RETURN) {
         if(!main_thread_settings_.com_apartment_threaded && pump_guest_apartment()) continue;
         tick(budget,cpu.eip);
-        if(dispatch_api())previous_pc.reset();
+        const bool api_dispatched=dispatch_api();
+        if(api_dispatched)previous_pc.reset();
         else step_guest(previous_pc,"untranslated instruction target",{},true);
-        schedule_guest_worker();
+        if(live_workers_) {
+            if(api_dispatched || has_runnable_guest_worker() || ++parked_poll_counter_>=parked_poll_interval) {
+                parked_poll_counter_=0;
+                schedule_guest_worker();
+            }
+        }
     }
     if(!exited_)exit(cpu.r[EAX]);return exit_code_;
 }
