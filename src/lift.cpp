@@ -397,6 +397,16 @@ std::string condition(ZydisMnemonic mnemonic) {
     default:throw std::runtime_error("unsupported conditional branch");
     }
 }
+std::pair<std::string,std::string> conditional_parts(const Instruction& i) {
+    const auto op=i.decoded.mnemonic;
+    if(op==ZYDIS_MNEMONIC_LOOP || op==ZYDIS_MNEMONIC_LOOPE || op==ZYDIS_MNEMONIC_LOOPNE) {
+        const auto aw=std::to_string(i.decoded.address_width);
+        const std::string extra=op==ZYDIS_MNEMONIC_LOOPE?" && (s.flags&wr::ZF)":op==ZYDIS_MNEMONIC_LOOPNE?" && !(s.flags&wr::ZF)":"";
+        return {"wr::set_reg(s,wr::ECX,wr::reg(s,wr::ECX,"+aw+")-1,"+aw+");",
+                "wr::reg(s,wr::ECX,"+aw+")!=0"+extra};
+    }
+    return {"",condition(op)};
+}
 std::string translate_unlocked(const Instruction& i) {
     if(i.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR)throw std::runtime_error("far control flow not implemented");
     const auto& d=i.operands[0];const auto& src=i.operands[1];const auto op=i.decoded.mnemonic;
@@ -424,12 +434,8 @@ std::string translate_unlocked(const Instruction& i) {
     if(i.decoded.attributes&(ZYDIS_ATTRIB_HAS_REP|ZYDIS_ATTRIB_HAS_REPE|ZYDIS_ATTRIB_HAS_REPNE))throw std::runtime_error("unsupported repeated instruction");
     if(i.flow==Flow::conditional) {
         if(!i.target)throw std::runtime_error("conditional branch without a target");
-        if(op==ZYDIS_MNEMONIC_LOOP || op==ZYDIS_MNEMONIC_LOOPE || op==ZYDIS_MNEMONIC_LOOPNE) {
-            const auto aw=std::to_string(i.decoded.address_width);
-            const std::string extra=op==ZYDIS_MNEMONIC_LOOPE?" && (s.flags&wr::ZF)":op==ZYDIS_MNEMONIC_LOOPNE?" && !(s.flags&wr::ZF)":"";
-            return "wr::set_reg(s,wr::ECX,wr::reg(s,wr::ECX,"+aw+")-1,"+aw+");s.eip=(wr::reg(s,wr::ECX,"+aw+")!=0"+extra+")?"+number(*i.target)+":"+number(i.next())+";";
-        }
-        return "s.eip=("+condition(op)+")?"+number(*i.target)+":"+number(i.next())+";";
+        const auto [prefix,cond]=conditional_parts(i);
+        return prefix+"s.eip=("+cond+")?"+number(*i.target)+":"+number(i.next())+";";
     }
     if(op==ZYDIS_MNEMONIC_JMP || op==ZYDIS_MNEMONIC_CALL) {
         if(i.decoded.operand_width!=32)throw std::runtime_error("16-bit control transfer not implemented");
@@ -849,13 +855,29 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         if(addresses.size()<2)
             throw std::runtime_error("hot block requires at least two admitted straight-line instructions at "+hex(entry));
     }
-    std::map<Address,std::ostringstream> chunks;std::map<Address,std::size_t> page_counts;std::map<Address,std::set<std::string>> declarations;std::set<Address> cpu_helper_pages;
+    struct PageInsn {
+        Address pc{};
+        std::size_t idx{};
+        std::string bytes_str;
+        std::string body_str;
+        std::string cond_prefix;
+        std::string cond_expr;
+        Flow flow{Flow::normal};
+        std::optional<Address> target;
+        Address next{};
+        bool unsupported{false};
+        bool observes_entry{false};
+    };
+    std::map<Address,std::vector<PageInsn>> page_insns;
+    std::map<Address,std::size_t> page_counts;std::map<Address,std::set<std::string>> declarations;std::set<Address> cpu_helper_pages;
     for(const auto& [pc,i]:graph.instructions) {
         std::string statement;
+        bool unsupported=false;
         try{statement=translate(i);}catch(const std::exception& e) {
             const auto why="cannot translate "+hex(pc)+" ("+i.text+"): "+e.what();
             if(!partial)throw std::runtime_error(why);
             statement="throw wr::GuestFault(wr::FaultKind::unsupported,s.eip,"+quote(why)+");";
+            unsupported=true;
         }
         const auto page=pc>>12;
         if (i.decoded.mnemonic == ZYDIS_MNEMONIC_CPUID || i.decoded.mnemonic == ZYDIS_MNEMONIC_RDTSC)
@@ -863,15 +885,13 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         if(i.decoded.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && i.decoded.opcode>=0xd8 && i.decoded.opcode<=0xdf)declarations[page].insert(fp_native_name(i));
         else if(is_mmx(i))declarations[page].insert(mmx_native_name(i));
         else if(is_sse(i) && !is_scalar_conversion(i.decoded.mnemonic) && !is_streaming_xmm_store(i.decoded.mnemonic) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVMSKPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVHLPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVLHPS && !is_inline_xmm_immediate_shift(i) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_LDMXCSR && i.decoded.mnemonic!=ZYDIS_MNEMONIC_STMXCSR)declarations[page].insert(sse_native_name(i));
-        auto& chunk=chunks[page];
         const std::size_t idx=page_counts[page]++;
-        const std::size_t word=idx>>6;
-        const std::uint64_t bit_mask=std::uint64_t{1}<<(idx&63);
         std::ostringstream bytes_list;
         bool first=true;for(auto byte:i.bytes){if(!first)bytes_list<<',';first=false;bytes_list<<unsigned(byte);}
         const auto bytes_str=bytes_list.str();
         std::ostringstream body;
-        if(lifted_entries.contains(pc))body<<"wr::observe_lifted(s,wr::LiftedTransfer::entry,"<<number(pc)<<");\n";
+        const bool obs_entry=lifted_entries.contains(pc);
+        if(obs_entry)body<<"wr::observe_lifted(s,wr::LiftedTransfer::entry,"<<number(pc)<<");\n";
         const bool observes_return=!lifted_slots.empty() && i.decoded.mnemonic==ZYDIS_MNEMONIC_RET &&
             i.decoded.operand_width==32;
         if(observes_return)body<<"const auto return_stack=s.r[wr::ESP];\n";
@@ -894,44 +914,101 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         }
         if(i.flow==Flow::normal)body<<"s.eip="<<number(i.next())<<";\n";
         const auto body_str=body.str();
-        chunk<<"case "<<number(pc)<<": { if(run.completed)wr::tick(budget,s.eip);if(!fast || !(verified_bits["<<word<<"]&"<<bit_mask<<"ull)){if(wr::check_code_cached(m,s.eip,{"<<bytes_str<<"}) && fast)verified_bits["<<word<<"]|="<<bit_mask<<"ull;}\n"
-             <<body_str<<"run.last_pc="<<number(pc)<<";if(++run.completed==run.limit || (s.eip>>12)!="<<page<<"u)return;break; }\n";
+        PageInsn pi{pc,idx,bytes_str,body_str,"","",i.flow,i.target,i.next(),unsupported,obs_entry};
+        if(!unsupported && i.flow==Flow::conditional && i.target) {
+            auto [cp,ce]=conditional_parts(i);
+            pi.cond_prefix=std::move(cp);
+            pi.cond_expr=std::move(ce);
+        }
+        page_insns[page].push_back(std::move(pi));
         const auto hot=hot_bodies.find(pc);
         if(hot!=hot_bodies.end()) {
             hot->second="wr::check_code(m,s.eip,{"+bytes_str+"});\n"+body_str;
         }
     }
+    const auto in_page=[&](Address page,Address dst){
+        return (dst>>12)==page && graph.instructions.contains(dst);
+    };
+    const auto label_name=[](Address pc){
+        std::ostringstream o;o<<"L_"<<std::hex<<pc;return o.str();
+    };
     std::map<std::string,std::string> files;std::ostringstream dispatch,cmake;
     dispatch<<"#include <win2win/compiled.hpp>\n";
     cmake<<"cmake_minimum_required(VERSION 3.20)\nproject(RecompiledProgram LANGUAGES C CXX)\nset(CMAKE_CXX_STANDARD 20)\nset(CMAKE_CXX_STANDARD_REQUIRED ON)\nset(WIN2WIN_SOURCE \"\" CACHE PATH \"Path to the matching Win2Win checkout\")\nif(NOT EXISTS \"${WIN2WIN_SOURCE}/CMakeLists.txt\")\nmessage(FATAL_ERROR \"Set WIN2WIN_SOURCE to the Win2Win source tree\")\nendif()\nset(BUILD_TESTING OFF CACHE BOOL \"\" FORCE)\nadd_subdirectory(\"${WIN2WIN_SOURCE}\" win2win)\nadd_executable(recompiled_program main.cpp dispatch.cpp\n";
-    for(const auto& [page,body]:chunks) {
+    for(const auto& [page,insns]:page_insns) {
+        std::set<Address> goto_targets;
+        for(const auto& pi:insns) {
+            if(pi.unsupported)continue;
+            if(pi.flow==Flow::normal) {
+                if(in_page(page,pi.next))goto_targets.insert(pi.next);
+            } else if((pi.flow==Flow::jump || pi.flow==Flow::call) && pi.target) {
+                if(in_page(page,*pi.target))goto_targets.insert(*pi.target);
+            } else if(pi.flow==Flow::conditional && pi.target) {
+                if(in_page(page,*pi.target))goto_targets.insert(*pi.target);
+                if(in_page(page,pi.next))goto_targets.insert(pi.next);
+            }
+        }
+        std::ostringstream body_stream;
+        for(const auto& pi:insns) {
+            const std::size_t word=pi.idx>>6;
+            const std::uint64_t bit_mask=std::uint64_t{1}<<(pi.idx&63);
+            body_stream<<"case "<<number(pi.pc)<<": ";
+            if(goto_targets.contains(pi.pc))body_stream<<label_name(pi.pc)<<": ";
+            body_stream<<"{ if(run.completed){if(!budget)tick_exhausted("<<number(pi.pc)<<");--budget;}"
+                       <<"if(!fast || verified_epoch!=m.exec_epoch() || !(verified_bits["<<word<<"]&"<<bit_mask<<"ull))"
+                       <<"verify_slow(m,fast,"<<number(pi.pc)<<','<<word<<','<<bit_mask<<"ull,{"<<pi.bytes_str<<"});\n";
+            if(!pi.unsupported && pi.flow==Flow::conditional && pi.target) {
+                if(pi.observes_entry)body_stream<<"wr::observe_lifted(s,wr::LiftedTransfer::entry,"<<number(pi.pc)<<");\n";
+                if(!pi.cond_prefix.empty())body_stream<<pi.cond_prefix<<"\n";
+                body_stream<<"const bool taken=("<<pi.cond_expr<<");s.eip=taken?"<<number(*pi.target)<<':'<<number(pi.next)<<";\n"
+                           <<"run.last_pc="<<number(pi.pc)<<";if(++run.completed==run.limit)return;\n"
+                           <<"if(taken){"<<(in_page(page,*pi.target)?"goto "+label_name(*pi.target)+";":"return;")
+                           <<"}else{"<<(in_page(page,pi.next)?"goto "+label_name(pi.next)+";":"return;")<<"}\n}\n";
+            } else if(!pi.unsupported && pi.flow==Flow::normal) {
+                body_stream<<pi.body_str<<"run.last_pc="<<number(pi.pc)<<";";
+                if(in_page(page,pi.next))body_stream<<"if(++run.completed==run.limit)return;goto "<<label_name(pi.next)<<"; }\n";
+                else body_stream<<"++run.completed;return; }\n";
+            } else if(!pi.unsupported && (pi.flow==Flow::jump || pi.flow==Flow::call) && pi.target) {
+                body_stream<<pi.body_str<<"run.last_pc="<<number(pi.pc)<<";";
+                if(in_page(page,*pi.target))body_stream<<"if(++run.completed==run.limit)return;goto "<<label_name(*pi.target)<<"; }\n";
+                else body_stream<<"++run.completed;return; }\n";
+            } else {
+                body_stream<<pi.body_str<<"run.last_pc="<<number(pi.pc)<<";if(++run.completed==run.limit || (s.eip>>12)!="<<page<<"u)return;break; }\n";
+            }
+        }
         const auto name="code_page_"+std::to_string(page);std::ostringstream source;
         const std::size_t words=std::max<std::size_t>(1,(page_counts[page]+63)/64);
         source<<"#include <win2win/compiled.hpp>\n#include <win2win/sse.hpp>\n";
         if(cpu_helper_pages.contains(page))source<<"#include <win2win/cpuid.hpp>\n";
         for(const auto& symbol:declarations[page])source<<"extern \"C\" void "<<symbol<<"(void*,void*,std::uint32_t*);\n";
-        source<<"void "<<name<<"_slice(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n"
-              <<"const bool fast=m.is_single_threaded();\n"
-              <<"static std::uint64_t verified_epoch=0;\n"
-              <<"static std::uint64_t verified_bits["<<words<<"]{};\n"
-              <<"for(;;) {\n"
+        source<<"#if defined(_MSC_VER)\n#define WR_NOINLINE __declspec(noinline)\n#elif defined(__GNUC__) || defined(__clang__)\n#define WR_NOINLINE __attribute__((noinline))\n#else\n#define WR_NOINLINE\n#endif\n"
+              <<"namespace {\n"
+              <<"std::uint64_t verified_epoch=0;\n"
+              <<"std::uint64_t verified_bits["<<words<<"]{};\n"
+              <<"[[noreturn]] WR_NOINLINE void tick_exhausted(wr::U32 pc){throw wr::GuestFault(wr::FaultKind::budget,pc,\"execution budget exhausted\");}\n"
+              <<"WR_NOINLINE void verify_slow(wr::Memory& m,bool fast,wr::U32 pc,std::size_t w,std::uint64_t mask,std::initializer_list<std::uint8_t> bytes){\n"
               <<"if(fast){const auto epoch=m.exec_epoch();if(verified_epoch!=epoch){std::memset(verified_bits,0,sizeof(verified_bits));verified_epoch=epoch;}}\n"
-              <<"switch(s.eip) {\n"<<body.str()<<"default:return;\n}}}\n"
+              <<"if(wr::check_code_cached(m,pc,bytes) && fast)verified_bits[w]|=mask;}\n"
+              <<"}\n"
+              <<"void "<<name<<"_slice(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n"
+              <<"const bool fast=m.is_single_threaded();\n"
+              <<"for(;;) {\n"
+              <<"switch(s.eip) {\n"<<body_stream.str()<<"default:return;\n}}}\n"
               <<"bool "<<name<<"(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) { wr::PageSliceRun run{};run.limit=1;"<<name<<"_slice(s,m,budget,run);return run.completed!=0; }\n";
         files[name+".cpp"]=source.str();dispatch<<"void "<<name<<"_slice(wr::Cpu&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&);\n";cmake<<name<<".cpp\n";
     }
-    if(!chunks.empty()) {
-        const std::uint32_t min_page=chunks.begin()->first;
+    if(!page_insns.empty()) {
+        const std::uint32_t min_page=page_insns.begin()->first;
         constexpr std::uint32_t max_table_span=16384u;
         std::uint32_t table_end=min_page;
-        for(const auto& [page,body]:chunks) {
-            (void)body;
+        for(const auto& [page,insns]:page_insns) {
+            (void)insns;
             if(page-min_page<max_table_span)table_end=page+1;
         }
         const std::uint32_t table_span=table_end-min_page;
         dispatch<<"static constexpr wr::PageSliceFunction kPrimaryPages["<<table_span<<"]={\n";
         for(std::uint32_t p=min_page;p<table_end;++p) {
-            if(chunks.contains(p))dispatch<<"&code_page_"<<p<<"_slice,\n";
+            if(page_insns.contains(p))dispatch<<"&code_page_"<<p<<"_slice,\n";
             else dispatch<<"nullptr,\n";
         }
         dispatch<<"};\n";
@@ -942,14 +1019,14 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         dispatch<<"if(const auto fn=kPrimaryPages[idx])fn(s,m,budget,run);\n";
         dispatch<<"return;\n}\n";
         bool has_overflow=false;
-        for(const auto& [page,body]:chunks) {
-            (void)body;
+        for(const auto& [page,insns]:page_insns) {
+            (void)insns;
             if(page>=table_end){has_overflow=true;break;}
         }
         if(has_overflow) {
             dispatch<<"switch(page) {\n";
-            for(const auto& [page,body]:chunks) {
-                (void)body;
+            for(const auto& [page,insns]:page_insns) {
+                (void)insns;
                 if(page>=table_end)dispatch<<"case "<<page<<":code_page_"<<page<<"_slice(s,m,budget,run);return;\n";
             }
             dispatch<<"default:return;\n}\n";
