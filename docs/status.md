@@ -8,11 +8,15 @@ Actual private-target execution on native Windows is now verified, but no game
 is claimed playable. The latest completed BFBC2 checkpoint creates a native
 window, runs cooperative guest workers (up to 7–8 active threads), exercises
 DirectInput device enumeration/acquisition, DirectSound initialization, and
-DXGI/D3D11 device, swap-chain, shader, buffer, texture, view, and state setup,
-and executes more than 1.55 billion translated guest instructions (4.4M+ API
-calls, with 4.88M hot-block runs when workers are parked). It still stops on an
-untranslated service/vtable target before a present or game-generated frame.
-Responsive player control has not been demonstrated.
+DXGI/D3D11 device, swap-chain, shader (145 pixel / 65 vertex / 51 input
+layouts / 126 `D3DReflect`), buffer, texture (42 Texture2D / 51 SRVs / 28
+samplers), view, clear, and state setup, **completes its first live D3D11
+`IDXGISwapChain::Present`**, and enters the live `PeekMessageA` /
+`TranslateMessage` / `DispatchMessageA` frame loop (with 25.17M hot-block runs
+executing 161.2M straight-line instructions and isolated writable
+`Documents\BFBC2\settings.ini` persistence via `--profile-root`). Sustained
+multi-frame menu/gameplay rendering and responsive player control remain in
+progress.
 
 ## Recent architecture, CFG, and runtime improvements
 
