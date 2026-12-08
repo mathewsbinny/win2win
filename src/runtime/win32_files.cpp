@@ -4,6 +4,7 @@
 #include "win2win/win32_state.hpp"
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
 #include <filesystem>
 #include <string_view>
