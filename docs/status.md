@@ -5,22 +5,23 @@ generated, linked, and inspected as AMD64/PE32+. It was generated without partia
 mode; target binaries and identifying build details remain local.
 
 Actual private-target execution on native Windows is now verified, but no game
-is claimed playable. The latest completed BFBC2 checkpoint creates a native
-window, runs cooperative guest workers (up to 7–8 active threads), exercises
-DirectInput device enumeration/acquisition, DirectSound initialization, and
+is claimed playable. The latest completed BFBC2 checkpoint (`4,982` validated
+seeds, `1,090,278` admitted instructions) creates a native window in **12–15 s**,
+reaches its first live D3D11 `IDXGISwapChain::Present` in **50–55 s** (**16.7×
+faster** than pre-Tier-1), runs cooperative guest workers (up to 9–10 active
+threads), exercises DirectInput8 device enumeration/acquisition and live
+`GetDeviceData` polling (`1,042/1,042`), DirectSound8 initialization, and
 DXGI/D3D11 device, swap-chain, shader (145 pixel / 65 vertex / 51 input
-layouts / 126 `D3DReflect`), buffer, texture (386 Texture2D / 55+ SRVs / 28
-samplers), view, clear, and state setup, **renders 1,627 live D3D11
-`IDXGISwapChain::Present` frames and 4,878 `ID3D11DeviceContext::Draw` calls**
-across **2.85 billion translated guest instructions** and **6.86M API calls**
-(10 continuous minutes of fault-free live rendering with zero untranslated
-targets and zero runtime errors), sustaining the live `PeekMessageA` /
-`TranslateMessage` / `DispatchMessageA` frame loop (`12,306` window callbacks,
-`685` dispatched messages, `25.16M` hot-block runs executing `161.1M`
-straight-line instructions, and isolated writable
-`Documents\BFBC2\settings.ini` persistence via `--profile-root`).
-Interactive main-menu navigation and playable campaign progression remain in
-progress.
+layouts / 126 `D3DReflect`), buffer, texture (**1,090 `Texture2D`** / 55+ SRVs /
+28 samplers), view, clear, and state setup, **renders 19,246 live D3D11
+`IDXGISwapChain::Present` frames and 57,738 `ID3D11DeviceContext::Draw` calls**
+across **10.66 billion translated guest instructions** and **16.55M API calls**
+with **zero untranslated instruction targets**, sustaining the live message loop
+and isolated writable `Documents\BFBC2\settings.ini` persistence via
+`--profile-root`. Direct D3D11 backbuffer capture (`--capture-present-dir`)
+visually verified crisp, pixel-accurate Frostbite `LOADING` screen rendering at
+`1024×768` (~28–33 FPS). Post-`LOADING` main-menu navigation and playable
+singleplayer Mission 1 progression remain in progress.
 
 ## Recent architecture, CFG, and runtime improvements
 
@@ -39,26 +40,41 @@ progress.
 - **Large-profile tooling:** Added `--seed-file <path>` in `src/main.cpp` and
   automatic spillover in `tools/dev_loop.py` to avoid Windows command-line
   length limits on profiles with thousands of seeds.
-- **Hot-loop performance (preserving Verification Mode):** Added a flat 4 GiB
-  page-pointer table in `include/win2win/memory.hpp` for O(1) single-page
-  `load`/`store`/`fetch`/`check` fast paths, allowed hot blocks to run while
-  workers are parked, throttled parked-worker polling in `Process::run()` when
-  no workers are runnable (while still waking immediately on any API call), and
-  short-circuited `Process::dispatch_api()` with an O(1) thunk-range check
-  (verified ~2.15× wall-time speedup on BFBC2 checkpoints).
-- **D3D11/DXGI, DirectSound, Input, and Profile Isolation:** Raised the live
-  D3D11 object cap to 65,536; added `CreateTexture3D`, buffer/3D-texture SRVs,
-  `CreateGeometryShader`/`CreateComputeShader`/`CheckFormatSupport`, and
+- **Hot-loop & codegen performance (preserving Verification Mode):**
+  - *Tier 1 (runtime + `dispatch.cpp`):* Flat 4 GiB page-pointer table in
+    `include/win2win/memory.hpp`, lock-free single-threaded `Memory` fast path,
+    direct-indexed primary page function-pointer table in `dispatch.cpp`,
+    async I/O poll throttling (`has_pending_io()` every 512 instructions + on
+    API calls), and `--worker-quantum N` (default `1`; e.g., `--worker-quantum 256`
+    on multi-threaded targets to amortize 608-byte `Cpu` context swaps) —
+    cutting BFBC2 time-to-first-`Present` from **902 s down to 50–55 s (16.7×
+    faster)** and lifting throughput to **~850M guest instructions/min**.
+  - *Tier 2 (emitter + core headers):* Eliminated 608-byte `wr::Cpu` copies on
+    ALU ops and `POP`/`POPFD` via 8-byte `FlagState` staging (zero-copy for
+    register-dest and `CMP`/`TEST`), added lock-free `Memory::load`/`store`/
+    `verify_code` fast paths (avoiding per-access RAII `Guard` EH frames in
+    single-threaded mode) + branchless `wr::szp`, and added `Memory::exec_epoch_`
+    + per-page instruction verification bitsets in `code_page_*.cpp` (still
+    invalidating immediately on any executable-page write or protection change).
+- **D3D11/DXGI, DirectSound, Input, GUI, and Frame Capture:** Raised both D3D11
+  and DXGI wrapped object caps to **65,536**; added `--capture-present-dir` and
+  `--capture-present-every` in `src/runtime/dxgi.cpp` to stage backbuffer 0 via
+  `ID3D11DeviceContext::CopyResource` and write 24-bit `.bmp` frames (plus a
+  rolling `frame_latest.bmp`) even on headless/non-DWM desktops; added
+  `ID3D11Device::CheckFeatureSupport` (features 0–4), `GetPrivateData`/
+  `SetPrivateData`/`SetPrivateDataInterface`, `SetResourceMinLOD`, and 10
+  `ID3D11DeviceContext::*Get*` pipeline state getters (`OMGet*`/`RSGet*`/
+  `IAGet*`); fixed `ID3D11DeviceContext::GetData` (`>=` size) and
+  `OMSetRenderTargets` null-array handling; added `CreateTexture3D`, buffer/3D
+  SRVs, `CreateGeometryShader`/`CreateComputeShader`/`CheckFormatSupport`, and
   `IDXGISwapChain::GetDesc`/`GetContainingOutput`/`GetLastPresentCount` +
-  `IDXGIOutput::WaitForVBlank`; added DirectSound8 COM interfaces
-  (`IDirectSound8`, `IDirectSoundBuffer8`, `IDirectSoundNotify`,
-  `IDirectSound3DListener`, `IDirectSound3DBuffer`, `SetSpeakerConfig`); added
-  Win32 cursor/capture/keyboard state bridges (`GetKeyboardState`,
-  `GetKeyNameTextA`, `GetCapture`/`SetCapture`/`ReleaseCapture`,
-  `TrackMouseEvent`, `SetCursorPos`) and DirectInput8 `SetEventNotification` +
-  axis properties; and added `--profile-root` to redirect `C:\Win2Win\Users\...`
-  and `C:\Win2Win\ProgramData\...` to an isolated writable profile directory
-  while keeping `--root` strictly read-only.
+  `IDXGIOutput::WaitForVBlank`; added DirectSound8 COM interfaces, fixed
+  wrap-around `Unlock` with `bytes2 == 0`, and returned `E_NOINTERFACE` for
+  unwrapped native COM probes (e.g., `IKsPropertySet`); allowed/downgraded
+  `DISCL_EXCLUSIVE` in `IDirectInputDevice8A::SetCooperativeLevel`; marshaled
+  `WM_MOUSEACTIVATE`, `WM_APPCOMMAND`, `WM_*UISTATE`, `WM_INITMENU`/`WM_MENU*`,
+  and `WM_SETTINGCHANGE`; and added `--profile-root` for isolated writable
+  guest profile storage while keeping `--root` strictly read-only.
 - **Verification:** Full native Windows CTest suite passes (`20/20`).
 
 The optional ReAgent control-plane integration now imports Win2Win function
