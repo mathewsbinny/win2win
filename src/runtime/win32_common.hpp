@@ -26,10 +26,25 @@ inline void zero(Memory& memory,U32 pointer,std::size_t count){memory.fill(point
 inline constexpr U32 guest_process_handle = 0xffffffffu;
 inline constexpr U32 guest_thread_handle = 0xfffffffeu;
 inline constexpr U32 guest_process_id = Process::guest_process_id;
+inline constexpr U32 inherit_flag = 1;
+// The existing compatibility profile represents Windows 2000 Workstation.
+inline constexpr std::array<U32,8> guest_version{0,5,2195,2,0,0,0,1};
 inline constexpr U32 process_all_access = 0x001fffffu, process_terminate = 0x0001u,
     process_vm_read = 0x0010u, process_dup_handle = 0x0040u,
     process_set_information = 0x0200u, process_query = 0x0400u,
     process_query_limited = 0x1000u;
+
+inline std::uint64_t read_u64(Memory& memory,U32 address) {
+    std::uint64_t value{};
+    memory.copy_out(address,std::span(reinterpret_cast<std::uint8_t*>(&value),sizeof(value)));
+    return value;
+}
+
+inline void write_u64(Memory& memory,U32 address,std::uint64_t value) {
+    memory.copy_in(address,std::span(reinterpret_cast<const std::uint8_t*>(&value),sizeof(value)));
+}
+
+std::string environment_narrow(std::u16string_view text,unsigned code_page);
 
 inline std::optional<U32> guest_process_access(Process& process,U32 handle) {
     if(handle==guest_process_handle)return process_all_access;
