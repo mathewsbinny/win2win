@@ -1,0 +1,109 @@
+#include "win2win/process.hpp"
+#include <array>
+#include <iostream>
+#include <stdexcept>
+#include <string_view>
+#define CHECK(x) do{if(!(x))throw std::runtime_error("check failed: " #x);}while(0)
+
+namespace {
+wr::Image image() {
+    wr::Image result;
+    result.base=0x400000;result.entry=0x401000;result.size=0x4000;result.headers_size=512;
+    result.bytes.resize(1536);
+    result.sections={{".text",0x1000,512,512,512,0x60000020},
+                     {".data",0x2000,0x1800,1024,512,0xc0000040}};
+    result.bytes[512]=0xc3;
+    return result;
+}
+
+bool step(wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&) {
+    constexpr wr::U32 log=0x402110,index_address=0x502100,disable_iat=0x502130;
+    const auto append=[&](wr::U32 value){memory.store(log,memory.load(log,32)*10+value,32);};
+    const auto tls_value=[&] {
+        const auto index=memory.load(index_address,32);
+        const auto vector=memory.load(cpu.fs_base+0x2c,32);
+        CHECK(vector && memory.load(vector+index*4,32));
+        return memory.load(memory.load(vector+index*4,32),32);
+    };
+    if(cpu.eip==0x401000) {
+        cpu.r[wr::EAX]=0;cpu.eip=wr::pop(cpu,memory);return true;
+    }
+    if(cpu.eip==0x401020) {
+        CHECK(tls_value()==0x44332211);
+        const auto index=memory.load(index_address,32);
+        memory.store(memory.load(memory.load(cpu.fs_base+0x2c,32)+index*4,32),0x99,32);
+        append(5);cpu.r[wr::EAX]=0;cpu.eip=wr::pop(cpu,memory);cpu.r[wr::ESP]+=4;return true;
+    }
+    if(cpu.eip==0x501010) {
+        const auto reason=memory.load(cpu.r[wr::ESP]+8,32);
+        CHECK(memory.load(cpu.r[wr::ESP]+4,32)==0x500000 && memory.load(cpu.r[wr::ESP]+12,32)==0);
+        if(reason==1){CHECK(tls_value()==0x44332211);append(1);}
+        else if(reason==2){CHECK(tls_value()==0x44332211);append(3);}
+        else if(reason==3){CHECK(tls_value()==0x99);append(6);}
+        else if(reason==0){CHECK(tls_value()==0x44332211);append(8);}
+        else CHECK(false);
+        cpu.eip=wr::pop(cpu,memory);cpu.r[wr::ESP]+=12;return true;
+    }
+    if(cpu.eip==0x501001) {
+        CHECK(cpu.r[wr::EAX]==0 && memory.load(cpu.fs_base+0x34,32)==87);
+        cpu.r[wr::EAX]=1;cpu.eip=wr::pop(cpu,memory);cpu.r[wr::ESP]+=12;return true;
+    }
+    if(cpu.eip==0x501000) {
+        const auto reason=memory.load(cpu.r[wr::ESP]+8,32);
+        CHECK(tls_value()==(reason==3?0x99:0x44332211));
+        append(reason==1?2u:reason==2?4u:reason==3?7u:9u);
+        if(reason==1) {
+            wr::push(cpu,memory,0x500000);wr::push(cpu,memory,0x501001);
+            cpu.eip=memory.load(disable_iat,32);
+        } else {
+            cpu.r[wr::EAX]=1;cpu.eip=wr::pop(cpu,memory);cpu.r[wr::ESP]+=12;
+        }
+        return true;
+    }
+    return false;
+}
+}
+
+int main() try {
+    auto primary=image();
+    primary.directories[9]={0x2000,24};
+    primary.tls=wr::TlsDirectory{0x402000,0x402004,0x402100,0,4,0};
+    primary.bytes[1024]=0xaa;primary.bytes[1025]=0xbb;primary.bytes[1026]=0xcc;primary.bytes[1027]=0xdd;
+    primary.imports.push_back({"helper.dll","_touch@0",0x402140,{}});
+    auto helper=image();
+    helper.base=0x500000;helper.entry=0x501000;helper.dll=true;
+    helper.directories[9]={0x2000,24};
+    helper.tls=wr::TlsDirectory{0x502000,0x502004,0x502100,0x502120,4,0};
+    helper.tls_callbacks={0x501010};
+    helper.imports.push_back({"kernel32.dll","DisableThreadLibraryCalls",0x502130,{}});
+    helper.export_symbols.emplace("_touch@0",wr::Export{0x501030,true,{}});
+    helper.exports.insert(0x501030);
+    helper.bytes[1024]=0x11;helper.bytes[1025]=0x22;helper.bytes[1026]=0x33;helper.bytes[1027]=0x44;
+    const auto put=[&](std::size_t offset,wr::U32 value) {
+        for(unsigned byte=0;byte<4;++byte)helper.bytes[1024+offset+byte]=std::uint8_t(value>>(8*byte));
+    };
+    put(0x120,0x501010);put(0x124,0);
+    auto dormant_helper=helper;
+    const std::array modules{wr::LiftedImage{"helper.dll","fixture",std::move(helper)}};
+    wr::Process process(step);process.load(primary,modules);
+    CHECK(process.memory.load(0x402100,32)==0 && process.memory.load(0x502100,32)==1);
+    const auto main_vector=process.memory.load(process.cpu.fs_base+0x2c,32);
+    CHECK(process.memory.load(process.memory.load(main_vector,32),32)==0xddccbbaa);
+    CHECK(process.memory.load(process.memory.load(main_vector+4,32),32)==0x44332211);
+    const auto worker=process.create_guest_thread(0x401020,0,0,false,0);
+    CHECK(worker && process.run()==0);
+    CHECK(process.memory.load(0x402110,32)==123456789);
+    CHECK(process.guest_thread_signaled(worker)==true);
+    bool dormant_rejected=false;
+    try {
+        const std::array dormant{wr::LiftedImage{"helper.dll","fixture",std::move(dormant_helper)}};
+        wr::Process unsupported(step);unsupported.load(image(),dormant);
+    } catch(const std::runtime_error& error) {
+        dormant_rejected=std::string_view(error.what()).find("delay-loaded helper static TLS")!=std::string_view::npos;
+    }
+    CHECK(dormant_rejected);
+    std::cout<<"helper static TLS main/worker blocks and callback lifecycle passed\n";
+    return 0;
+} catch(const std::exception& error) {
+    std::cerr<<error.what()<<'\n';return 1;
+}

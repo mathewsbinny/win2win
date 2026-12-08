@@ -1489,6 +1489,9 @@ try{
     std::filesystem::create_directories(path);{std::ofstream out(path/"sample.bin",std::ios::binary);out<<"ABCDEFGHIJ";}
     wr::ProcessOptions file_options;file_options.data_root=path;wr::Process files(step,file_options);files.load(image());
     const auto filename=files.put_string("sample.bin"),file_buffer=files.allocate_bytes(128),count=files.allocate_bytes(4);
+    const auto absolute_filename=files.put_string("C:\\Win2Win\\sample.bin");
+    auto absolute_handle=call(files,"CreateFileA",{absolute_filename,0x80000000u,1,0,3,0x80,0});
+    CHECK(absolute_handle!=0xffffffffu);CHECK(call(files,"CloseHandle",{absolute_handle})==1);
     auto handle=call(files,"CreateFileA",{filename,0x80000000u,1,0,3,0x08000080u,0});CHECK(handle!=0xffffffffu);
     CHECK(call(files,"GetFileSize",{handle,0})==10);CHECK(call(files,"SetFilePointer",{handle,3,0,0})==3);
     CHECK(call(files,"ReadFile",{handle,file_buffer,4,count,0})==1);CHECK(files.memory.load(count,32)==4);CHECK(files.memory.load(file_buffer,32)==0x47464544u);

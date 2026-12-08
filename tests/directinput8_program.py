@@ -23,7 +23,7 @@ def main():
         f'@call "{vc}" -no_logo -arch=x86 -host_arch=x64\n'
         "@if errorlevel 1 exit /b %errorlevel%\n"
         f'@cl /nologo /O1 /Oi- /arch:IA32 /GS- "{source}" /Fe:fixture.exe /link /NODEFAULTLIB '
-        "/Brepro /ENTRY:probe /SUBSYSTEM:CONSOLE /MAP:fixture.map kernel32.lib dinput8.lib dxguid.lib uuid.lib\n",
+        "/Brepro /ENTRY:probe /SUBSYSTEM:CONSOLE /MAP:fixture.map kernel32.lib user32.lib dinput8.lib dxguid.lib uuid.lib\n",
         encoding="ascii",
     )
     run(["cmd.exe", "/d", "/c", "build-oracle.cmd"], out)
@@ -37,8 +37,8 @@ def main():
 
     seeds = []
     mappings = (out / "fixture.map").read_text()
-    for callback in ("dinput_device_fixture","dinput_object_fixture"):
-        match = re.search(rf"\b_{callback}@8\s+([0-9a-fA-F]{{8}})\b", mappings)
+    for callback in ("dinput_device_fixture","dinput_object_fixture","dinput_window_fixture"):
+        match = re.search(rf"\b_{callback}@\d+\s+([0-9a-fA-F]{{8}})\b", mappings)
         assert match, callback
         seeds.extend(["--seed", "0x"+match[1]])
     project = out / "project"

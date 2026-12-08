@@ -100,11 +100,27 @@ bool is_mmx(const Instruction& i) {
         mmx_register(i.operands[0]) || mmx_register(i.operands[1]);
 }
 
+unsigned mmx_immediate_shift_opcode(ZydisMnemonic mnemonic) {
+    switch(mnemonic) {
+    case ZYDIS_MNEMONIC_PSRLW:return 0xd1;
+    case ZYDIS_MNEMONIC_PSRAW:return 0xe1;
+    case ZYDIS_MNEMONIC_PSLLW:return 0xf1;
+    case ZYDIS_MNEMONIC_PSRLD:return 0xd2;
+    case ZYDIS_MNEMONIC_PSRAD:return 0xe2;
+    case ZYDIS_MNEMONIC_PSLLD:return 0xf2;
+    case ZYDIS_MNEMONIC_PSRLQ:return 0xd3;
+    case ZYDIS_MNEMONIC_PSLLQ:return 0xf3;
+    default:return 0;
+    }
+}
+
 std::string mmx_native_name(const Instruction& i) {
     if(i.decoded.mnemonic==ZYDIS_MNEMONIC_EMMS)return "wr_mmx_emms";
     const unsigned modrm=i.bytes.at(i.decoded.raw.modrm.offset);
-    if(i.decoded.mnemonic==ZYDIS_MNEMONIC_PSLLD && i.operands[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
-        return "wr_mmx_242_m"+std::to_string(modrm&7u);
+    if(i.operands[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+        if(const auto opcode=mmx_immediate_shift_opcode(i.decoded.mnemonic))
+            return "wr_mmx_"+std::to_string(opcode)+"_m"+std::to_string(modrm&7u);
+    }
     // Guest memory has no cache-type model, so MOVNTQ uses the checked MOVQ store.
     const auto opcode=i.decoded.mnemonic==ZYDIS_MNEMONIC_MOVNTQ?0x7fu:i.decoded.opcode;
     const bool memory=modrm<0xc0 || opcode==0x6e || opcode==0x7e;
@@ -119,7 +135,7 @@ std::string translate_mmx(const Instruction& i) {
     if(i.decoded.mnemonic==ZYDIS_MNEMONIC_EMMS)
         return "wr::x87_execute(s,wr_mmx_emms,nullptr,0,true);";
     const auto opcode=i.decoded.opcode;
-    static const std::set<unsigned> supported={0x2a,0x2d,0x60,0x61,0x69,0x6b,0x6e,0x6f,0x72,0x7e,0x7f,0xd5,0xdb,0xe2,0xe5,0xe7,0xef,0xf2,0xf9,0xfd,0xfe};
+    static const std::set<unsigned> supported={0x2a,0x2d,0x60,0x61,0x69,0x6b,0x6e,0x6f,0x71,0x72,0x73,0x7e,0x7f,0xd5,0xdb,0xe2,0xe5,0xe7,0xeb,0xef,0xf2,0xf9,0xfa,0xfd,0xfe};
     if(!supported.contains(opcode))throw std::runtime_error("unsupported MMX operation");
     const auto helper=mmx_native_name(i);
     const auto& dst=i.operands[0];
@@ -142,8 +158,9 @@ std::string translate_mmx(const Instruction& i) {
                 "wr::sse_memory(s,m,"+helper+","+address(i,src)+",8,false,0);";
         return "wr::x87_wait(s);wr::sse_execute(s,"+helper+",nullptr);";
     }
-    if(opcode==0x72 && i.decoded.mnemonic==ZYDIS_MNEMONIC_PSLLD &&
-       mmx_register(dst) && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
+    if((opcode==0x71 || opcode==0x72 || opcode==0x73) &&
+       mmx_immediate_shift_opcode(i.decoded.mnemonic) && mmx_register(dst) &&
+       src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE)
         return "wr::mmx_shift_count(s,"+helper+","+number(std::uint32_t(src.imm.value.u))+");";
     if(opcode==0x6e && src.type==ZYDIS_OPERAND_TYPE_REGISTER)
         return "wr::mmx_movd_in(s,"+helper+","+read(i,src)+");";
@@ -172,6 +189,20 @@ bool is_streaming_xmm_store(ZydisMnemonic mnemonic) {
 bool is_scalar_conversion(ZydisMnemonic mnemonic) {
     return mnemonic == ZYDIS_MNEMONIC_CVTSI2SS || mnemonic == ZYDIS_MNEMONIC_CVTTSS2SI
         || mnemonic == ZYDIS_MNEMONIC_CVTTSD2SI;
+}
+
+bool is_inline_xmm_immediate_shift(const Instruction& i) {
+    if(i.decoded.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY ||
+       i.operands[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+       i.operands[0].reg.value<ZYDIS_REGISTER_XMM0 ||
+       i.operands[0].reg.value>ZYDIS_REGISTER_XMM7 ||
+       i.operands[1].type!=ZYDIS_OPERAND_TYPE_IMMEDIATE)return false;
+    switch(i.decoded.mnemonic) {
+    case ZYDIS_MNEMONIC_PSLLW:case ZYDIS_MNEMONIC_PSRLW:
+    case ZYDIS_MNEMONIC_PSLLD:case ZYDIS_MNEMONIC_PSRLD:
+    case ZYDIS_MNEMONIC_PSRAD:return true;
+    default:return false;
+    }
 }
 
 std::string translate_scalar_conversion(const Instruction& i) {
@@ -226,10 +257,19 @@ std::string translate_sse(const Instruction& i) {
         return "s.fp.put64(wr::xmm_offset("+dst+")"+dst_lane+
             ",s.fp.get64(wr::xmm_offset("+src+")"+src_lane+"));";
     }
-    if(op==ZYDIS_MNEMONIC_PSRAD && i.decoded.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY &&
-       i.operands[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+    if(is_inline_xmm_immediate_shift(i)) {
         const auto dst=std::to_string(i.operands[0].reg.value-ZYDIS_REGISTER_XMM0);
-        return "wr::psrad(s.fp,"+dst+","+number(std::uint32_t(i.operands[1].imm.value.u))+");";
+        const char* helper=nullptr;
+        switch(op) {
+        case ZYDIS_MNEMONIC_PSLLW:helper="psllw";break;
+        case ZYDIS_MNEMONIC_PSRLW:helper="psrlw";break;
+        case ZYDIS_MNEMONIC_PSLLD:helper="pslld";break;
+        case ZYDIS_MNEMONIC_PSRLD:helper="psrld";break;
+        case ZYDIS_MNEMONIC_PSRAD:helper="psrad";break;
+        default:throw std::logic_error("invalid inline XMM shift");
+        }
+        return "wr::"+std::string(helper)+"(s.fp,"+dst+","+
+            number(std::uint32_t(i.operands[1].imm.value.u))+");";
     }
     if(is_streaming_xmm_store(op)) {
         const auto& destination=i.operands[0];
@@ -580,7 +620,7 @@ std::string emit_cpp(const Graph& g,const std::string& name,bool partial) {
         const auto mnemonic = item.second.decoded.mnemonic;
         return mnemonic == ZYDIS_MNEMONIC_CPUID || mnemonic == ZYDIS_MNEMONIC_RDTSC;
     })) out << "#include <win2win/cpuid.hpp>\n";
-    std::set<std::string> fp_declarations;for(const auto& [pc,i]:g.instructions){(void)pc;if(i.decoded.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && i.decoded.opcode>=0xd8 && i.decoded.opcode<=0xdf)fp_declarations.insert(fp_native_name(i));else if(is_mmx(i))fp_declarations.insert(mmx_native_name(i));else if(is_sse(i) && !is_scalar_conversion(i.decoded.mnemonic) && !is_streaming_xmm_store(i.decoded.mnemonic) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVMSKPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVHLPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVLHPS && !(i.decoded.mnemonic==ZYDIS_MNEMONIC_PSRAD && i.operands[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_LDMXCSR && i.decoded.mnemonic!=ZYDIS_MNEMONIC_STMXCSR)fp_declarations.insert(sse_native_name(i));}
+    std::set<std::string> fp_declarations;for(const auto& [pc,i]:g.instructions){(void)pc;if(i.decoded.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && i.decoded.opcode>=0xd8 && i.decoded.opcode<=0xdf)fp_declarations.insert(fp_native_name(i));else if(is_mmx(i))fp_declarations.insert(mmx_native_name(i));else if(is_sse(i) && !is_scalar_conversion(i.decoded.mnemonic) && !is_streaming_xmm_store(i.decoded.mnemonic) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVMSKPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVHLPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVLHPS && !is_inline_xmm_immediate_shift(i) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_LDMXCSR && i.decoded.mnemonic!=ZYDIS_MNEMONIC_STMXCSR)fp_declarations.insert(sse_native_name(i));}
     for(const auto& declaration:fp_declarations)out<<"extern \"C\" void "<<declaration<<"(void*,void*,std::uint32_t*);\n";
     out<<"void "<<name<<"(wr::Cpu& s,wr::Memory& m,wr::U32 stop,std::uint64_t budget,wr::External external=nullptr,void* user=nullptr) {\nwhile(s.eip!=stop) {\nwr::tick(budget,s.eip);\nswitch(s.eip) {\n";
     for(const auto& [pc,i]:g.instructions) {
@@ -789,7 +829,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             cpu_helper_pages.insert(page);
         if(i.decoded.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && i.decoded.opcode>=0xd8 && i.decoded.opcode<=0xdf)declarations[page].insert(fp_native_name(i));
         else if(is_mmx(i))declarations[page].insert(mmx_native_name(i));
-        else if(is_sse(i) && !is_scalar_conversion(i.decoded.mnemonic) && !is_streaming_xmm_store(i.decoded.mnemonic) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVMSKPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVHLPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVLHPS && !(i.decoded.mnemonic==ZYDIS_MNEMONIC_PSRAD && i.operands[1].type==ZYDIS_OPERAND_TYPE_IMMEDIATE) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_LDMXCSR && i.decoded.mnemonic!=ZYDIS_MNEMONIC_STMXCSR)declarations[page].insert(sse_native_name(i));
+        else if(is_sse(i) && !is_scalar_conversion(i.decoded.mnemonic) && !is_streaming_xmm_store(i.decoded.mnemonic) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVMSKPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVHLPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVLHPS && !is_inline_xmm_immediate_shift(i) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_LDMXCSR && i.decoded.mnemonic!=ZYDIS_MNEMONIC_STMXCSR)declarations[page].insert(sse_native_name(i));
         auto& chunk=chunks[page];
         chunk<<"case "<<number(pc)<<": { ";
         const auto hot=hot_bodies.find(pc);

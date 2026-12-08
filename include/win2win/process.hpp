@@ -49,7 +49,7 @@ public:
         bool result_in_edx{};
     };
     struct SehSetup { U32 eax,ecx; };
-    struct SehResume { U32 pc,esp,ebp,pointer_slot; };
+    struct SehResume { U32 pc,esp,ebp,pointer_slot; bool handler3{}; };
     struct ApartmentCall {
         std::function<U32(Process&)> run;
         U32 epoch;
@@ -116,6 +116,8 @@ private:
         bool visible{true};
         std::vector<std::string> dependencies;
         bool thread_notifications{true};
+        U32 tls_callbacks{};
+        bool static_tls{};
     };
     std::map<std::string,Module> modules_;
     std::map<std::string,LinkedExport> lifted_exports_;
@@ -164,8 +166,11 @@ private:
     std::map<U32,std::unique_ptr<Worker>> workers_;
     U32 current_worker_{},last_scheduled_worker_{},next_thread_id_{2};
     std::size_t live_workers_{};
-    std::optional<U32> static_tls_slot_;
-    std::vector<std::uint8_t> static_tls_template_;
+    struct StaticTls {
+        U32 module{},slot{},callbacks{};
+        std::vector<std::uint8_t> initial;
+    };
+    std::vector<StaticTls> static_tls_;
     void initialize_thread_context(Cpu& context,ThreadSettings& settings,U32 stack,U32 size,U32 teb,U32 thread_id);
     ThreadSettings main_thread_settings_;
     std::map<U32,U32> worker_aliases_;
@@ -182,6 +187,8 @@ private:
                     std::optional<U32> callback_entry={},bool allow_hot_block=false);
     void record_guest_instruction(U32 pc);
     void run_tls_callbacks(U32 reason);
+    void run_tls_callbacks(U32 module,U32 callbacks,U32 reason);
+    void run_module_tls_callbacks(const Module& module,U32 reason);
     void run_module_callbacks(U32 reason);
 
 public:

@@ -129,8 +129,8 @@ U32 dispatch_exception(Process& process,U32 code,U32 flags,std::span<const U32> 
                 memory.store(resume.pointer_slot,pointers,32);
                 process.cpu.r[ESI]=resume.pc;
                 for(auto reg : {EBX,ECX,EDX,EDI}) process.cpu.r[reg]=0;
-            } else if(resume.ebp!=frame+12) {
-                fault(process,"C++ landing does not match the active registration");
+            } else if(resume.ebp!=frame+(resume.handler3?16u:12u)) {
+                fault(process,"guest landing does not match the active registration");
             }
             process.cpu.r[EBP]=resume.ebp;
             if(software)process.redirect_api_return(resume.pc,resume.esp);
@@ -171,15 +171,41 @@ U32 raise_exception(Process& process) {
 
 #include "guest_cxx_eh.hpp"
 
+void unwind_handler3(Process& process,U32 frame,U32 target) {
+    auto& memory=process.memory;
+    const auto table=memory.load(frame+8,32);
+    for(unsigned visited=0;;++visited) {
+        const auto level=memory.load(frame+12,32);
+        if(level==target)return;
+        if(level==end_of_chain || visited==chain_limit)fault(process,"invalid VC80 Handler3 unwind target");
+        const auto entry=std::uint64_t(table)+std::uint64_t(level)*12;
+        if(!table || entry+12>0x100000000ull)fault(process,"invalid VC80 scope table");
+        memory.check(U32(entry),12,Memory::Read);
+        const auto parent=memory.load(U32(entry),32),filter=memory.load(U32(entry)+4,32);
+        const auto handler=memory.load(U32(entry)+8,32);
+        if(parent!=end_of_chain && parent>=level)fault(process,"malformed VC80 enclosing scope");
+        memory.store(frame+12,parent,32);
+        if(!filter) {
+            memory.check(handler,1,Memory::Execute);
+            (void)process.callback(handler,{},false,frame+16,Process::SehSetup{handler,1});
+            if(process.exited())return;
+        }
+    }
+}
+
 U32 except_handler3(Process& process) {
     const auto exception=process.argument(0),frame=process.argument(1),context=process.argument(2);
     auto& memory=process.memory;
     memory.check(exception,exception_size,Memory::Read);
     memory.check(context,context_size,Memory::Read);
-    if(memory.load(exception+4,32)&unwind_flags)fault(process,"VC80 unwind is not supported");
     const auto active_stack=stack(process);
-    if(frame<4)fault(process,"invalid VC80 registration");
+    if(frame<8)fault(process,"invalid VC80 registration");
     validate_frame(process,active_stack,frame-4,24);
+
+    if(memory.load(exception+4,32)&unwind_flags) {
+        unwind_handler3(process,frame,end_of_chain);
+        return continue_search;
+    }
 
     const auto table=memory.load(frame+8,32);
     auto level=memory.load(frame+12,32);
@@ -201,7 +227,25 @@ U32 except_handler3(Process& process) {
             if(filter) {
                 const auto decision=std::bit_cast<std::int32_t>(process.callback(filter,{},false,frame+16));
                 if(process.exited())break;
-                if(decision>0)fault(process,"VC80 execute-handler requires guest unwind");
+                if(decision>0) {
+                    auto& thread=*process.guest_thread_settings(guest_thread_handle);
+                    if(!thread.seh_dispatch_active)
+                        fault(process,"VC80 execute-handler requires active guest dispatch");
+                    const auto resume_stack=memory.load(frame-8,32),handler=memory.load(U32(entry)+8,32);
+                    if(!active_stack.includes(resume_stack,4) || resume_stack>=frame ||
+                       (thread.seh_callback_boundary && frame>=thread.seh_callback_boundary))
+                        fault(process,"VC80 Handler3 landing crosses the current guest stack boundary");
+                    memory.check(handler,3,Memory::Execute);
+                    if(memory.load(handler,16)!=0x658bu || memory.load(handler+2,8)!=0xe8u)
+                        fault(process,"unrecognized VC80 Handler3 landing stack prolog");
+                    seh4::unwind_inner_frames(process,frame,context,process.argument(3));
+                    if(process.exited())break;
+                    unwind_handler3(process,frame,level);
+                    if(process.exited())break;
+                    memory.store(frame+12,parent,32);
+                    memory.store(location,prior,32);
+                    throw Process::SehResume{handler,resume_stack,frame+16,0,true};
+                }
                 if(decision<0) {
                     memory.store(location,prior,32);
                     return continue_execution;

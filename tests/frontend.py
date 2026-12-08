@@ -589,9 +589,10 @@ class Frontend(unittest.TestCase):
     def test_mixed_mmx_sse_trace_forms(self):
         image = make_pe(bytes.fromhex(
             '0f2ad1 0f2a18 0f2de5 0f2d2e 0f16ca 0fe70f 0fdbc1 0fdb08 '
-            '0f72f410 0ff2e3 0ff228 0f6010 0f14da c3'))
+            '0f72f410 0f72e110 0f71d008 0f71e108 0f71f208 0f72d308 '
+            '0f72e408 0f72f508 0f73d608 0f73f708 0febc2 0ff2e3 0ff228 0f6010 0f14da c3'))
         report = json.loads(self.invoke('coverage', image).stdout)
-        self.assertEqual(report['admitted_instructions'], 14)
+        self.assertEqual(report['admitted_instructions'], 24)
         self.assertEqual(report['unsupported_forms'], [])
         source = self.path / 'mixed.cpp'
         project = self.path / 'mixed-project'
@@ -609,6 +610,16 @@ class Frontend(unittest.TestCase):
                 'wr::x87_execute(s,wr_mmx_219_r1,nullptr',
                 'wr::x87_memory(s,m,wr_mmx_219_m1,',
                 'wr::mmx_shift_count(s,wr_mmx_242_m4,0x10u)',
+                'wr::mmx_shift_count(s,wr_mmx_226_m1,0x10u)',
+                'wr::mmx_shift_count(s,wr_mmx_209_m0,0x8u)',
+                'wr::mmx_shift_count(s,wr_mmx_225_m1,0x8u)',
+                'wr::mmx_shift_count(s,wr_mmx_241_m2,0x8u)',
+                'wr::mmx_shift_count(s,wr_mmx_210_m3,0x8u)',
+                'wr::mmx_shift_count(s,wr_mmx_226_m4,0x8u)',
+                'wr::mmx_shift_count(s,wr_mmx_242_m5,0x8u)',
+                'wr::mmx_shift_count(s,wr_mmx_211_m6,0x8u)',
+                'wr::mmx_shift_count(s,wr_mmx_243_m7,0x8u)',
+                'wr::x87_execute(s,wr_mmx_235_r2,nullptr',
                 'wr::x87_memory(s,m,wr_mmx_96_m2,',
                 'wr::sse_execute(s,wr_sse_0_20_r26,nullptr',
             )
@@ -616,13 +627,30 @@ class Frontend(unittest.TestCase):
                 self.assertIn(snippet, cpp)
             self.assertNotIn('wr::x87_wait(s);wr::sse_memory(s,m,wr_mmx_42_m3,', cpp)
 
+    def test_mmx_psubd_register_and_memory_emission(self):
+        image = make_pe(bytes.fromhex('0f6fc1 0ffac1 0ffa0500204000 c3'))
+        report = json.loads(self.invoke('coverage',image).stdout)
+        self.assertEqual(report['unsupported_forms'],[])
+        output = self.path/'mmx-psubd.cpp'
+        self.invoke('lift',image,output)
+        cpp = output.read_text()
+        self.assertIn('wr::x87_execute(s,wr_mmx_250_r1,nullptr',cpp)
+        self.assertIn('wr::x87_memory(s,m,wr_mmx_250_m0,',cpp)
+
     def test_packed_shift_and_high_lane_emission(self):
-        image = make_pe(bytes.fromhex('0f12c8 660f72e010 0f15c1 c3'))
+        image = make_pe(bytes.fromhex(
+            '0f12c8 660f72e010 660f71f110 660f71d210 660f72f320 660f72d420 0f15c1 c3'))
+        report = json.loads(self.invoke('coverage',image).stdout)
+        self.assertEqual(report['unsupported_forms'],[])
         output = self.path/'packed-lane-project'
         self.invoke('project',image,output)
         cpp = (output/'code_page_1025.cpp').read_text()
         self.assertIn('s.fp.put64(wr::xmm_offset(1),s.fp.get64(wr::xmm_offset(0)+8))',cpp)
         self.assertIn('wr::psrad(s.fp,0,0x10u)',cpp)
+        self.assertIn('wr::psllw(s.fp,1,0x10u)',cpp)
+        self.assertIn('wr::psrlw(s.fp,2,0x10u)',cpp)
+        self.assertIn('wr::pslld(s.fp,3,0x20u)',cpp)
+        self.assertIn('wr::psrld(s.fp,4,0x20u)',cpp)
         self.assertIn('wr::sse_execute(s,wr_sse_0_21_r1,',cpp)
 
     def test_packed_compare_and_sign_mask_emission(self):

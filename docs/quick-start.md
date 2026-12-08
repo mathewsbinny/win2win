@@ -1,0 +1,267 @@
+# Win2Win quick start and continuation workflow
+
+This is the shortest safe path for a human or coding agent to start Win2Win,
+understand the evidence boundary, and continue an existing target campaign.
+
+## Read this first
+
+Win2Win statically recompiles bounded PE32/i386 code into native x64 C++ and
+provides a guest Windows runtime. It is not a decompiler, emulator for every x86
+program, or turnkey game port.
+
+Before changing code, read:
+
+1. [Current status](status.md) — what has actually run.
+2. [Roadmap](roadmap.md) — accepted gates and remaining end-to-end gaps.
+3. [Runtime scope](runtime-scope.md) — implemented and explicit unsupported behavior.
+4. [Function index](function-index.md) and [seed batches](seed-batches.md) — coverage workflow.
+5. [Win2Win with ReAgent](reagent-integration.md) — optional evidence/control plane.
+
+Do not interpret the 50/100 accepted-gate total as code coverage or gameplay
+progress. Do not claim a game frame, audio, input, or playability without the
+corresponding runtime evidence.
+
+## 1. Build and test the tool
+
+Requirements: CMake 3.20+, Python 3, Git, a C++20 compiler, and the pinned Zydis
+submodule. On Windows, use an x64 Visual Studio developer shell.
+
+```sh
+git submodule update --init --recursive third_party/zydis
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
+
+Executable locations:
+
+- Visual Studio: `build/Release/win2win.exe`
+- Ninja on Windows: `build/win2win.exe`
+- single-configuration Unix: `build/win2win`
+
+Run the smallest relevant tests after each change. Run the full build and CTest
+suite before a checkpoint or handoff. A platform-dependent unrelated legacy test
+failure must be reported precisely; it is not permission to call the suite green.
+
+## 2. Inspect a target without mutating it
+
+Keep user-owned executables and assets under ignored/private storage. Record the
+exact SHA-256 before mixing any profile, trace, CFG, or generated output.
+
+```sh
+win2win analyze input.exe pe.json
+win2win imports input.exe imports.json
+win2win cfg input.exe cfg.json --max-instructions 1000000
+win2win coverage input.exe coverage.json --max-instructions 1000000
+```
+
+For helper DLLs, repeat `--module helper.dll`. Never rebase an observed ASLR
+address by hand; store module + RVA and let the trace/profile compiler use the
+PE preferred base and SHA-bound module identity.
+
+## 3. Choose the output mode
+
+Use a single slice for instruction/codegen work:
+
+```sh
+win2win lift input.exe slice.cpp --entry 0x00401000
+```
+
+Use a generated project for a runnable target route:
+
+```sh
+win2win project input.exe generated/project \
+  --max-instructions 1000000 \
+  --seed 0x00401000
+cmake -S generated/project -B generated/build
+cmake --build generated/build --config Release
+```
+
+`lift` emits C++ source, not a replacement executable. Generated code still
+needs Win2Win's runtime, initialized guest memory/CPU state, imports, and target
+data. Treat generated target-derived source and executables as private artifacts.
+
+## 4. Establish a baseline before fixing anything
+
+Record:
+
+- target/module SHA-256 values;
+- seed/profile count;
+- admitted/supported instruction count;
+- unsupported forms, discovery diagnostics, and budget exhaustion;
+- build generator/configuration;
+- runtime stop reason, guest PC, previous guest PC, thread, instruction count,
+  API count, active workers, and graphics/audio/input counters;
+- exact report and generated-manifest paths.
+
+Without this baseline, a larger seed list can look like progress even when it
+regresses the route.
+
+## 5. Use the one-command development loop
+
+`tools/dev_loop.py` synchronizes runtime content, regenerates changed pages,
+builds, runs, retains a JSON report, and prints a compact summary.
+
+```sh
+python tools/dev_loop.py \
+  --tool build/win2win \
+  --exe local/target/program.exe \
+  --module local/target/helper.dll \
+  --profile local/target/profile.json \
+  --project local/generated/program \
+  --build local/generated/program-build \
+  --root local/target/data \
+  --report local/target/checkpoint-report.json \
+  --diagnostics-ms 60000 \
+  --budget 3000000000
+```
+
+Use the appropriate executable/CMake path for the selected generator. Multi-
+configuration generators place the runner under the requested configuration.
+Do not edit generated pages manually; fix the lifter/runtime/profile source.
+
+## 6. Triage a runtime stop in this order
+
+### A. Untranslated guest target
+
+1. Record the exact target, previous PC, thread, and callback depth.
+2. Run isolated coverage at that target.
+3. Reject it if coverage reports unsupported forms, diagnostics, or budget exhaustion.
+4. Compile a proposed seed batch with `tools/compile_seed_batch.py`.
+5. Merge only the validated, sorted, unique seed delta while preserving the
+   active profile schema and SHA.
+6. Regenerate/build/run; do not claim the seed works until the real route passes it.
+
+### B. Unsupported instruction
+
+1. Minimize the exact operand/prefix form.
+2. Add a synthetic frontend fixture.
+3. Add an independent Unicorn/native differential oracle.
+4. Implement the lifter/helper semantics.
+5. Run focused and full suites, then rerun the target route.
+
+### C. Runtime/API/ABI failure
+
+1. Inspect static imports, dynamic lookups, recent transfers, arguments, and HRESULT/last-error behavior.
+2. Prefer a native PE32 differential fixture over assumptions.
+3. Implement the smallest real semantic slice; do not add dummy-success stubs.
+4. Test lifecycle, marshalling, failure behavior, and teardown.
+5. Rerun the target route and confirm the original stop moved.
+
+### D. Hang or slow route
+
+Use `--diagnostics-ms`, active API records, worker states, and hot-block counters.
+Distinguish real guest waiting from host deadlock and from a translated polling
+loop. Do not treat a long but advancing run as a hang.
+
+## 7. Batch before rerunning
+
+Avoid one-fault-per-build iteration when evidence supports a family:
+
+1. collect trace targets, constructor-referenced vtables, callbacks, and exact siblings;
+2. validate every candidate in isolation;
+3. validate the merged candidate set;
+4. exclude weak adjacency-only or identity-ambiguous candidates;
+5. merge the clean batch and measure the actual generation delta.
+
+Do not add projected deltas from overlapping batches. The next generated
+manifest is the authoritative admitted-instruction count.
+
+## 8. Build and use the function index
+
+```sh
+python tools/build_function_index.py \
+  --image local/target/program.exe \
+  --cfg local/target/program.cfg.json \
+  --coverage local/target/program.coverage.json \
+  --trace local/target/program.trace.json \
+  --out local/target/program.function-index.json
+```
+
+The index distinguishes discovery, trace execution, admission, unsupported
+forms, and missing evidence. “Admitted” is not equivalent to executed or proven.
+
+For thousands of functions, use the optional ReAgent workflow to export
+evidence packets and conflict-aware worker manifests. ReAgent organizes the work;
+Win2Win still performs lifting and runtime execution. See
+[Using Win2Win with ReAgent](reagent-integration.md).
+
+## 9. Function-level differential testing
+
+Start with small trace-hot leaf functions. Compare the original x86 instructions
+under Unicorn with the lifted x64 implementation using concrete register, flag,
+stack, mapped-image, and declared-memory states.
+
+```sh
+python -m pip install unicorn==2.1.2
+python tests/conformance.py \
+  --tool <path-to-win2win-executable> \
+  --target local/target/program.exe \
+  --function-cases local/target/function-cases.json \
+  --out local/target/function-conformance \
+  --cxx <compiler>
+```
+
+Passing supplied vectors is bounded evidence, not universal equivalence. Avoid
+autonomous C++ reconstruction until the function has stable identity, adequate
+semantic evidence, isolated state, and a meaningful differential oracle.
+
+## 10. Parallel-agent rules
+
+Give each worker:
+
+- an immutable parent manifest or evidence packet;
+- a disjoint function/generated-page conflict group;
+- a separate scratch/report directory;
+- an explicit “do not modify active profile/generated output” boundary unless
+  that worker owns the merge;
+- a required validation command and expected artifact schema.
+
+One coordinator owns the active profile, generated project, long runtime process,
+and final merge. Agents should report exact evidence, not merely recommendations.
+
+## 11. How to continue an existing campaign
+
+At the beginning of a continuation:
+
+1. Read the latest local handoff and runtime report.
+2. Verify the target SHA and active profile count/schema.
+3. Check whether a runner/build process is already active before launching another.
+4. Inspect source/profile/generated worktree changes; preserve unrelated user work.
+5. Verify the last proposed profile exactly matches the active seed set except
+   for intentionally retained schema compatibility.
+6. Resume from the last validated stop, not from an older address mentioned in chat.
+7. Keep analysis agents occupied with non-overlapping evidence, runtime, and
+   function-index tasks while one coordinator runs the long checkpoint.
+
+Maintain a private continuation file with:
+
+```text
+target and module paths + SHA-256
+tool-host build path
+active profile path, schema and seed count
+generated project/build paths
+latest completed report and stop
+currently running checkpoint/session
+last admitted-instruction count
+validated but unmerged candidate batches
+source changes and focused/full test results
+next three actions
+```
+
+Update it after every completed checkpoint. Historical manifests and ReAgent
+exports must state which seed/profile snapshot produced them.
+
+## 12. Definition of progress
+
+Useful progress is one or more of:
+
+- a later real-route stop with the previous stop passed;
+- increased actual admitted instructions from a validated non-overlapping batch;
+- an unsupported form removed with independent differential evidence;
+- a runtime/API semantic gap replaced by a tested native-backed implementation;
+- a gate acceptance criterion satisfied end to end;
+- stale/ambiguous evidence eliminated from the work queue.
+
+A successful build alone, a dummy-success import, a larger seed count, or a
+ReAgent ranking report alone is not runtime completion.

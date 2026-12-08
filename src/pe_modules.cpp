@@ -76,8 +76,8 @@ std::vector<LiftedImage> plan_module_images(const Image& primary,
         if(!name.ends_with(".dll") || !names.emplace(name,modules.size()).second)
             throw std::runtime_error("expected a unique module DLL basename: "+name);
         auto module=Image::load(path);
-        if(!module.dll || module.directories[14].rva || module.tls)
-            throw std::runtime_error("module requires native PE32 DLL without static TLS: "+name);
+        if(!module.dll || module.directories[14].rva)
+            throw std::runtime_error("module requires a native PE32 DLL: "+name);
         if(module.entry==module.base && module.export_symbols.empty())
             throw std::runtime_error("module has neither an export nor a DLL entry point: "+name);
         const auto digest=sha256(module.bytes);

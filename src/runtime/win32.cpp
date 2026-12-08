@@ -1,5 +1,7 @@
 #include "guest_path.hpp"
 #include "file_overlap.hpp"
+#include "win32_files.hpp"
+#include "win32_common.hpp"
 #include "stream_hglobal.hpp"
 #include <utility>
 #include <type_traits>
@@ -105,19 +107,35 @@ bool require_process_access(Process& process,U32 handle,U32 requested,bool any=f
 constexpr U32 timer_no_error = 0;
 constexpr U32 timer_no_can_do = 97;
 
+struct TimerLibrary {
+#ifdef _WIN32
+    struct NativeTimeCaps { UINT minimum, maximum; };
+    using Query=UINT(WINAPI*)(NativeTimeCaps*,UINT);
+    using Change=UINT(WINAPI*)(UINT);
+    using Time=DWORD(WINAPI*)();
+    HMODULE module=::LoadLibraryExW(L"winmm.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+    Query query=module?reinterpret_cast<Query>(::GetProcAddress(module,"timeGetDevCaps")):nullptr;
+    Change begin=module?reinterpret_cast<Change>(::GetProcAddress(module,"timeBeginPeriod")):nullptr;
+    Change end=module?reinterpret_cast<Change>(::GetProcAddress(module,"timeEndPeriod")):nullptr;
+    Time time=module?reinterpret_cast<Time>(::GetProcAddress(module,"timeGetTime")):nullptr;
+    ~TimerLibrary(){if(module)::FreeLibrary(module);}
+#endif
+};
+
+TimerLibrary& timer_library() {
+    static TimerLibrary value;
+    return value;
+}
+
 std::pair<U32,U32> timer_caps() {
     static const auto cached=[] {
 #ifdef _WIN32
     // Capability discovery is side-effect free. Resolve dynamically so this
     // bridge adds no WinMM link dependency and never changes host resolution.
-    struct NativeTimeCaps { UINT minimum, maximum; };
-    using Query=UINT(WINAPI*)(NativeTimeCaps*,UINT);
-    const auto module=::LoadLibraryExW(L"winmm.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if(module) {
-        const auto query=reinterpret_cast<Query>(::GetProcAddress(module,"timeGetDevCaps"));
-        NativeTimeCaps caps{};
-        const auto result=query?query(&caps,sizeof(caps)):timer_no_can_do;
-        ::FreeLibrary(module);
+    auto& library=timer_library();
+    if(library.query) {
+        TimerLibrary::NativeTimeCaps caps{};
+        const auto result=library.query(&caps,sizeof(caps));
         if(result==timer_no_error && caps.minimum && caps.minimum<=caps.maximum)
             return std::pair<U32,U32>{U32(caps.minimum),U32(caps.maximum)};
     }
@@ -129,9 +147,32 @@ std::pair<U32,U32> timer_caps() {
     return cached;
 }
 
+U32 change_timer_period(U32 period,bool begin) {
+#ifdef _WIN32
+    const auto operation=begin?timer_library().begin:timer_library().end;
+    return operation?U32(operation(period)):timer_no_can_do;
+#else
+    (void)period;(void)begin;
+    return timer_no_error;
+#endif
+}
+
+void release_timer_periods(Win32State& state) {
+    for(const auto& [period,count]:state.timer_periods)
+        for(U32 remaining=count;remaining;--remaining)(void)change_timer_period(period,false);
+    state.timer_periods.clear();
+}
+
 U32 guest_milliseconds(Process& process) {
     return U32(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now()-process.state().clock_start).count());
+}
+
+U32 multimedia_milliseconds(Process& process) {
+#ifdef _WIN32
+    if(const auto time=timer_library().time)return U32(time());
+#endif
+    return guest_milliseconds(process);
 }
 
 std::uint64_t guest_filetime(std::chrono::system_clock::time_point time) {
@@ -547,10 +588,6 @@ U32 set_thread_error_mode(Process& process) {
 using ApiFunction=std::function<U32(Process&)>;
 void kernel(Process& p,const std::string& name,unsigned args,ApiFunction function){p.register_api("kernel32.dll",name,args,std::move(function));}
 void zero(Memory& memory,U32 pointer,std::size_t count){memory.fill(pointer,count,0);}
-U32 file_error(int value) {
-    switch(value){case ENOENT:return 2;case ENOTDIR:return 3;case EACCES:case EPERM:return 5;case EBADF:return 6;
-    case ENOMEM:case EMFILE:case ENFILE:return 8;case EEXIST:return 80;case ENOSPC:return 112;case EINVAL:return 87;case EPIPE:return 109;default:return 31;}
-}
 #ifdef _WIN32
 HANDLE file_handle(const Win32State::File& f) {
     if(f.pipe)return f.pipe->host.get();
@@ -714,27 +751,6 @@ U32 stream_type(std::FILE* file) {
     return S_ISCHR(st.st_mode)?2u:1u;
 #endif
 }
-std::u16string guest_text(Process& process,U32 pointer,bool unicode,std::size_t maximum);
-
-std::filesystem::path resolve_guest_path(Process& p,std::u16string local,bool drive_root=false) {
-    std::replace(local.begin(),local.end(),u'\\',u'/');
-    // A single leading separator means the root of the current virtual drive.
-    if(local.starts_with(u'/') && !local.starts_with(u"//")) {
-        local.insert(0,u"C:");
-        drive_root=true;
-    }
-    auto folded=local;for(auto& ch:folded)if(ch>=u'A' && ch<=u'Z')ch=char16_t(ch+(u'a'-u'A'));
-    if(folded==u"c:/win2win" || folded==u"c:/win2win/")local=u".";
-    else if(folded.starts_with(u"c:/win2win/"))local.erase(0,13);
-    else if(drive_root && (folded==u"c:" || folded==u"c:/"))local=u".";
-    else if(drive_root && folded.starts_with(u"c:/"))local.erase(0,3);
-    if(local.empty() || local.find(u':')!=std::u16string::npos || local.starts_with(u'/'))throw GuestFault(FaultKind::unsupported,p.cpu.eip,"absolute guest paths are not enabled");
-    auto result=std::filesystem::weakly_canonical(p.options.data_root/std::filesystem::path(local));
-    auto root=p.options.data_root.begin(),file=result.begin();
-    for(;root!=p.options.data_root.end();++root,++file)if(file==result.end() || *file!=*root)throw GuestFault(FaultKind::unsupported,p.cpu.eip,"guest path escapes configured data root");
-    return result;
-}
-
 std::filesystem::path guest_path(Process& process,U32 pointer,bool unicode=false) {
     return resolve_guest_path(process,guest_text(process,pointer,unicode,32768));
 }
@@ -1034,20 +1050,6 @@ std::u16string wide(Process& p,U32 pointer,int count) {
     if(count<=0 || count>1<<20)throw std::runtime_error("invalid conversion length");std::u16string result(std::size_t(count),u'\0');
     p.memory.check(pointer,std::size_t(count)*2,Memory::Read);for(int n=0;n<count;++n)result[std::size_t(n)]=char16_t(p.memory.load(pointer+U32(n*2),16));return result;
 }
-constexpr std::array<char16_t,32> cp1252={0x20ac,0x0081,0x201a,0x0192,0x201e,0x2026,0x2020,0x2021,0x02c6,0x2030,0x0160,0x2039,0x0152,0x008d,0x017d,0x008f,0x0090,0x2018,0x2019,0x201c,0x201d,0x2022,0x2013,0x2014,0x02dc,0x2122,0x0161,0x203a,0x0153,0x009d,0x017e,0x0178};
-
-std::u16string guest_ansi_to_wide(std::string_view ansi) {
-    std::u16string text;
-    text.reserve(ansi.size());
-    for(unsigned char byte:ansi)text.push_back(byte>=128 && byte<160?cp1252[byte-128]:char16_t(byte));
-    return text;
-}
-
-std::u16string guest_text(Process& process,U32 pointer,bool unicode,std::size_t maximum) {
-    if(unicode)return process.read_wstring(pointer,maximum);
-    return guest_ansi_to_wide(process.read_string(pointer,maximum));
-}
-
 std::optional<ResourceName> resource_name(Process& process,U32 value,bool unicode) {
     if(value<=0xffffu)return std::uint16_t(value);
     auto text=guest_text(process,value,unicode,4097);
@@ -4350,6 +4352,10 @@ void Win32State::abandon_mutexes(U32 thread) {
     }
 }
 
+Win32State::~Win32State() {
+    release_timer_periods(*this);
+}
+
 void install_winsock_events(Process& p) {
 #ifdef _WIN32
     p.register_api("ws2_32.dll","WSACreateEvent",0,[](auto& q){
@@ -4913,7 +4919,7 @@ void install_win32(Process& p) {
         return sleep_guest(q,arg(q,0),arg(q,1)!=0)?wait_io_completion:0u;
     });
     kernel(p,"SwitchToThread",0,[](auto& q){if(q.schedule_guest_worker())return 1u;std::this_thread::yield();return 0u;});
-    p.register_api("winmm.dll","timeGetTime",0,[](auto& q){return guest_milliseconds(q);});
+    p.register_api("winmm.dll","timeGetTime",0,[](auto& q){return multimedia_milliseconds(q);});
     p.register_api("winmm.dll","timeGetDevCaps",2,[](auto& q) {
         const auto output=arg(q,0),size=arg(q,1);
         // TIMECAPS is two guest UINTs. Windows accepts larger caller buffers.
@@ -4928,15 +4934,19 @@ void install_win32(Process& p) {
         if(period<minimum || period>maximum)return timer_no_can_do;
         auto& count=q.state().timer_periods[period];
         if(count==std::numeric_limits<U32>::max())return timer_no_can_do;
-        ++count;return timer_no_error;
+        const auto result=change_timer_period(period,true);
+        if(result==timer_no_error)++count;
+        else if(!count)q.state().timer_periods.erase(period);
+        return result;
     });
     p.register_api("winmm.dll","timeEndPeriod",1,[](auto& q) {
         const auto period=arg(q,0);const auto [minimum,maximum]=timer_caps();
         if(period<minimum || period>maximum)return timer_no_can_do;
         const auto found=q.state().timer_periods.find(period);
         if(found==q.state().timer_periods.end())return timer_no_can_do;
-        if(!--found->second)q.state().timer_periods.erase(found);
-        return timer_no_error;
+        const auto result=change_timer_period(period,false);
+        if(result==timer_no_error && !--found->second)q.state().timer_periods.erase(found);
+        return result;
     });
     kernel(p,"QueryPerformanceCounter",1,[](auto& q){auto output=arg(q,0);q.memory.check(output,8,Memory::Write);std::uint64_t value{};
 #ifdef _WIN32
@@ -5153,41 +5163,7 @@ void install_win32(Process& p) {
         words={S_ISDIR(st.st_mode)?16u:128u,0,0,U32(atime),U32(atime>>32),U32(mtime),U32(mtime>>32),U32(st.st_dev),U32(std::uint64_t(st.st_size)>>32),U32(st.st_size),U32(st.st_nlink),U32(std::uint64_t(st.st_ino)>>32),U32(st.st_ino)};
 #endif
         for(unsigned n=0;n<words.size();++n)q.memory.store(dest+n*4,words[n],32);return 1;});
-    for(bool unicode:{false,true})kernel(p,unicode?"CreateDirectoryW":"CreateDirectoryA",2,[unicode](auto& q){auto path=guest_path(q,arg(q,0),unicode);if(arg(q,1))throw GuestFault(FaultKind::unsupported,q.cpu.eip,"directory security descriptors not implemented");
-        if(!q.options.allow_file_write){q.set_error(5);return 0;}
-#ifdef _WIN32
-        if(!::CreateDirectoryW(path.c_str(),nullptr)){q.set_error(::GetLastError());return 0;}
-#else
-        std::error_code ec;const bool made=std::filesystem::create_directory(path,ec);if(!made){q.set_error(ec?file_error(ec.value()):183);return 0;}
-#endif
-        return 1;});
-    for(bool unicode:{false,true})kernel(p,unicode?"RemoveDirectoryW":"RemoveDirectoryA",1,[unicode](auto& q){auto path=guest_path(q,arg(q,0),unicode);if(!q.options.allow_file_write || path==q.options.data_root){q.set_error(5);return 0;}
-#ifdef _WIN32
-        if(!::RemoveDirectoryW(path.c_str())){q.set_error(::GetLastError());return 0;}
-#else
-        if(::rmdir(path.c_str())){q.set_error(errno==ENOTEMPTY?145:file_error(errno));return 0;}
-#endif
-        return 1;});
-    for(bool unicode:{false,true})kernel(p,unicode?"DeleteFileW":"DeleteFileA",1,[unicode](auto& q){auto path=guest_path(q,arg(q,0),unicode);if(!q.options.allow_file_write || path==q.options.data_root){q.set_error(5);return 0;}
-        for(const auto& [id,old]:q.state().files){(void)id;if(old.path==path && !(old.share&4)){q.set_error(32);return 0;}}
-#ifdef _WIN32
-        if(!::DeleteFileW(path.c_str())){q.set_error(::GetLastError());return 0;}
-#else
-        if(::unlink(path.c_str())){q.set_error(file_error(errno));return 0;}
-#endif
-        return 1;});
-    for(bool unicode:{false,true})kernel(p,unicode?"CopyFileW":"CopyFileA",3,[unicode](auto& q){auto from=guest_path(q,arg(q,0),unicode),to=guest_path(q,arg(q,1),unicode);const bool fail_if_exists=arg(q,2)!=0;
-        if(!q.options.allow_file_write || from==q.options.data_root || to==q.options.data_root){q.set_error(5);return 0;}
-        // CopyFile reads the source and writes the destination. Enforce the
-        // corresponding guest sharing permissions before entering the host.
-        for(const auto& [id,file]:q.state().files){(void)id;if((file.path==from && !(file.share&1)) || (file.path==to && !(file.share&2))){q.set_error(32);return 0;}}
-#ifdef _WIN32
-        if(!::CopyFileW(from.c_str(),to.c_str(),fail_if_exists)){q.set_error(::GetLastError());return 0;}
-#else
-        std::error_code ec;const auto option=fail_if_exists?std::filesystem::copy_options::none:std::filesystem::copy_options::overwrite_existing;
-        if(!std::filesystem::copy_file(from,to,option,ec)){q.set_error(ec?file_error(ec.value()):31);return 0;}
-#endif
-        return 1;});
+    install_file_path_apis(p);
     for(bool unicode:{false,true}) {
         kernel(p,unicode?"GetCurrentDirectoryW":"GetCurrentDirectoryA",2,[unicode](auto& q){
             return copy_guest_path(q,guest_working_directory,unicode,arg(q,1),arg(q,0));});
@@ -5199,77 +5175,6 @@ void install_win32(Process& p) {
         kernel(p,unicode?"GetComputerNameW":"GetComputerNameA",2,[unicode](auto& q){return get_computer_name(q,unicode);});
         kernel(p,unicode?"SearchPathW":"SearchPathA",6,[unicode](auto& q){return search_guest_path(q,unicode);});
     }
-    kernel(p,"GetFileAttributesA",1,[](auto& q){const auto path=guest_path(q,arg(q,0));
-#ifdef _WIN32
-        const auto attrs=::GetFileAttributesW(path.c_str());if(attrs==INVALID_FILE_ATTRIBUTES)q.set_error(::GetLastError());return U32(attrs);
-#else
-        struct stat st{};if(::stat(path.c_str(),&st)){q.set_error(file_error(errno));return 0xffffffffu;}
-        U32 attrs=S_ISDIR(st.st_mode)?0x10u:0u;if(!(st.st_mode&0222))attrs|=1;return attrs?attrs:0x80u;
-#endif
-    });
-    kernel(p,"SetFileAttributesA",2,[](auto& q){auto path=guest_path(q,arg(q,0));const auto flags=arg(q,1);
-        if(!q.options.allow_file_write || path==q.options.data_root){q.set_error(5);return 0;}
-#ifdef _WIN32
-        if(!::SetFileAttributesW(path.c_str(),flags)){q.set_error(::GetLastError());return 0;}
-#else
-        if(flags&~0x81u)throw GuestFault(FaultKind::unsupported,q.cpu.eip,"portable file attributes support READONLY/NORMAL only");
-        struct stat st{};if(::stat(path.c_str(),&st)){q.set_error(file_error(errno));return 0;}
-        const auto mode=(flags&1)?st.st_mode&~0222u:st.st_mode|0200u;if(::chmod(path.c_str(),mode)){q.set_error(file_error(errno));return 0;}
-#endif
-        return 1;});
-    for(bool unicode:{false,true})kernel(p,unicode?"MoveFileW":"MoveFileA",2,[unicode](auto& q){auto from=guest_path(q,arg(q,0),unicode),to=guest_path(q,arg(q,1),unicode);
-        if(!q.options.allow_file_write || from==q.options.data_root || to==q.options.data_root){q.set_error(5);return 0;}
-        for(const auto& [id,file]:q.state().files){(void)id;if((file.path==from || file.path==to) && !(file.share&4)){q.set_error(32);return 0;}}
-#ifdef _WIN32
-        if(!::MoveFileW(from.c_str(),to.c_str())){q.set_error(::GetLastError());return 0;}
-#else
-        // RENAME_NOREPLACE preserves Windows' no-clobber contract atomically.
-        if(::syscall(SYS_renameat2,AT_FDCWD,from.c_str(),AT_FDCWD,to.c_str(),1)){
-            if(errno==ENOSYS || errno==EXDEV)throw GuestFault(FaultKind::unsupported,q.cpu.eip,"portable atomic MoveFile is unavailable for this filesystem");
-            q.set_error(errno==EEXIST?183:file_error(errno));return 0;
-        }
-#endif
-        return 1;});
-    // The guest sees one virtual drive, rooted at --root. Do not leak unrelated
-    // host drives or silently treat guest C:\\ as the real host filesystem root.
-    kernel(p,"GetLogicalDrives",0,[](auto&){return 4u;});
-    for(bool unicode:{false,true}) {
-        kernel(p,unicode?"GetLogicalDriveStringsW":"GetLogicalDriveStringsA",2,[unicode](auto& q){return logical_drive_strings(q,unicode);});
-        kernel(p,unicode?"GetDiskFreeSpaceW":"GetDiskFreeSpaceA",5,[unicode](auto& q){return disk_free_space(q,unicode,false);});
-        kernel(p,unicode?"GetDiskFreeSpaceExW":"GetDiskFreeSpaceExA",4,[unicode](auto& q){return disk_free_space(q,unicode,true);});
-        kernel(p,unicode?"GetDriveTypeW":"GetDriveTypeA",1,[unicode](auto& q){
-            const auto pointer=arg(q,0);
-            if(pointer) {
-                const auto name=guest_text(q,pointer,unicode,32768);
-                if(name!=u"C:\\" && name!=u"C:/" && name!=u"c:\\" && name!=u"c:/")return 1u;
-            }
-#ifdef _WIN32
-            return U32(::GetDriveTypeW(q.options.data_root.root_path().c_str()));
-#else
-            return 3u;
-#endif
-        });
-    }
-    kernel(p,"GetVolumeInformationA",8,[](auto& q){auto pointer=arg(q,0);auto drive=pointer?q.read_string(pointer):"C:\\";for(auto& c:drive)c=char(std::tolower(static_cast<unsigned char>(c)));
-        if(drive!="c:\\" && drive!="c:/"){q.set_error(3);return 0;}
-        const auto label=arg(q,1),label_size=arg(q,2),serial=arg(q,3),length=arg(q,4),flags=arg(q,5),fs=arg(q,6),fs_size=arg(q,7);
-        std::string volume="Win2Win",filesystem="POSIX";U32 number=0x57524350u,max_component=255,attributes=3;
-#ifdef _WIN32
-        // GetVolumeInformation limits BOTH buffers to MAX_PATH+1 characters.
-        // Passing 32768 was outside that contract and triggered a heap overflow
-        // inside the Windows ANSI wrapper before a later, unrelated heap free.
-        // Host buffer bounds are fixed here, never copied from guest capacities.
-        char native_label[MAX_PATH+1]{},native_fs[MAX_PATH+1]{};DWORD native_serial{},native_max{},native_flags{};
-        auto hostroot=q.options.data_root.root_path().string();if(!::GetVolumeInformationA(hostroot.c_str(),native_label,sizeof(native_label),&native_serial,&native_max,&native_flags,native_fs,sizeof(native_fs))){q.set_error(::GetLastError());return 0;}
-        volume=native_label;filesystem=native_fs;number=native_serial;max_component=native_max;attributes=native_flags;
-#else
-        struct statvfs info{};if(::statvfs(q.options.data_root.c_str(),&info)){q.set_error(file_error(errno));return 0;}max_component=U32(std::min<unsigned long>(info.f_namemax,0xfffffffful));
-#endif
-        if((label && label_size<=volume.size()) || (fs && fs_size<=filesystem.size())){q.set_error(122);return 0;}
-        if(label)q.memory.check(label,volume.size()+1,Memory::Write);if(fs)q.memory.check(fs,filesystem.size()+1,Memory::Write);for(auto out:{serial,length,flags})if(out)q.memory.check(out,4,Memory::Write);
-        if(label)q.memory.copy_in(label,std::span(reinterpret_cast<const std::uint8_t*>(volume.c_str()),volume.size()+1));if(fs)q.memory.copy_in(fs,std::span(reinterpret_cast<const std::uint8_t*>(filesystem.c_str()),filesystem.size()+1));
-        if(serial)q.memory.store(serial,number,32);if(length)q.memory.store(length,max_component,32);if(flags)q.memory.store(flags,attributes,32);return 1;
-    });
     install_shell_compat(p);
     kernel(p,"lstrlenA",1,[](auto& q){const auto at=arg(q,0);return at?q.memory.c_string_length(at):0u;});
     kernel(p,"lstrlenW",1,[](auto& q){const auto at=arg(q,0);return at?U32(q.read_wstring(at).size()):0u;});

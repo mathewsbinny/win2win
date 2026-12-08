@@ -1,0 +1,117 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+import compile_seed_batch as compiler
+
+
+def pe32(base: int, size: int, marker: bytes) -> bytes:
+    data = bytearray(0x200); data[:2] = b'MZ'; struct.pack_into('<I', data, 0x3c, 0x80)
+    data[0x80:0x84] = b'PE\0\0'; struct.pack_into('<H', data, 0x94, 0xe0)
+    struct.pack_into('<H', data, 0x98, 0x10b)
+    struct.pack_into('<I', data, 0x98 + 28, base); struct.pack_into('<I', data, 0x98 + 56, size)
+    data[-len(marker):] = marker; return bytes(data)
+
+
+class SeedBatchTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(); self.root = Path(self.temp.name)
+        self.image = self.root / 'game.exe'; self.image.write_bytes(pe32(0x400000, 0x4000, b'game'))
+        self.module = self.root / 'helper.dll'; self.module.write_bytes(pe32(0x10000000, 0x3000, b'helper'))
+        self.sha = hashlib.sha256(self.image.read_bytes()).hexdigest()
+        self.evidence = self.root / 'evidence'; self.evidence.mkdir()
+
+    def tearDown(self): self.temp.cleanup()
+
+    def write_evidence(self, va: int, *, diagnostics=False, unsupported=False):
+        cfg = {'schema': 'win2win.cfg.v1', 'budget_exhausted': False,
+               'diagnostics': ['overlap'] if diagnostics else [],
+               'instructions': [{'address': va, 'size': 1}]}
+        coverage = {'schema': 'win2win.coverage.v1', 'budget_exhausted': False,
+                    'discovery_diagnostics': [], 'admitted_instructions': 1,
+                    'supported_instruction_forms': 0 if unsupported else 1,
+                    'unsupported_forms': [{'form': 'bad'}] if unsupported else []}
+        (self.evidence / f'{va:08x}.cfg.json').write_text(json.dumps(cfg))
+        (self.evidence / f'{va:08x}.coverage.json').write_text(json.dumps(coverage))
+
+    def test_accepts_clean_primary_and_module_entries_without_mutating_profile(self):
+        self.write_evidence(0x401000); self.write_evidence(0x10001000)
+        profile = {'schema': 'win2win.runtime-profile.v1', 'sha256': self.sha, 'seeds': [0x401100]}
+        original = json.loads(json.dumps(profile))
+        proposed, report = compiler.compile_batch(
+            self.image, [self.module], [{'va': 0x401000}, {'va': 0x10001000}, {'va': 0x401100}],
+            profile, self.evidence, None, 100)
+        self.assertEqual(profile, original)
+        self.assertEqual(proposed['seeds'], [0x401000, 0x401100, 0x10001000])
+        self.assertEqual((report['accepted_count'], report['already_present_count'], report['rejected_count']), (2, 1, 0))
+
+    def test_rejects_bad_evidence_and_out_of_image_entries(self):
+        self.write_evidence(0x401000, diagnostics=True)
+        self.write_evidence(0x401100, unsupported=True)
+        profile = {'schema': 'win2win.runtime-profile.v1', 'sha256': self.sha, 'seeds': []}
+        proposed, report = compiler.compile_batch(
+            self.image, [self.module], [{'va': 0x401000}, {'va': 0x401100}, {'va': 0x90000000}],
+            profile, self.evidence, None, 100)
+        self.assertEqual(proposed['seeds'], [])
+        self.assertEqual(report['rejected_count'], 3)
+        self.assertTrue(any('unsupported instruction forms' in row.get('reasons', []) for row in report['results']))
+
+    def test_parses_text_and_json_candidates(self):
+        text = self.root / 'batch.txt'; text.write_text('0x401000 # first\n4198656\n')
+        self.assertEqual([row['va'] for row in compiler.candidates(text)], [0x401000, 4198656])
+        data = self.root / 'batch.json'; data.write_text(json.dumps({'candidates': ['0x401000', {'va': 0x401100}]}))
+        self.assertEqual([row['va'] for row in compiler.candidates(data)], [0x401000, 0x401100])
+
+    def test_rejects_overlapping_images_and_conflicting_duplicate_candidates(self):
+        overlap = self.root / 'overlap.dll'
+        overlap.write_bytes(pe32(0x402000, 0x3000, b'overlap'))
+        profile = {'schema': 'win2win.runtime-profile.v1', 'sha256': self.sha, 'seeds': []}
+        with self.assertRaisesRegex(ValueError, 'overlapping preferred image ranges'):
+            compiler.compile_batch(self.image, [overlap], [], profile, self.evidence, None, 100)
+        with self.assertRaisesRegex(ValueError, 'conflicting duplicate candidate'):
+            compiler.compile_batch(self.image, [],
+                                   [{'va': 0x401000, 'cfg': 'a'},
+                                    {'va': 0x401000, 'cfg': 'b'}],
+                                   profile, self.evidence, None, 100)
+
+    def test_rejects_coverage_for_another_image(self):
+        va = 0x401000; self.write_evidence(va)
+        path = self.evidence / f'{va:08x}.coverage.json'
+        coverage = json.loads(path.read_text())
+        coverage['images'] = [{'input_sha256': '0' * 64, 'base': 0x400000, 'size': 0x4000}]
+        path.write_text(json.dumps(coverage))
+        profile = {'schema': 'win2win.runtime-profile.v1', 'sha256': self.sha, 'seeds': []}
+        proposed, report = compiler.compile_batch(
+            self.image, [], [{'va': va}], profile, self.evidence, None, 100)
+        self.assertEqual(proposed['seeds'], [])
+        self.assertIn('coverage image identity mismatch', report['results'][0]['reasons'])
+
+    def test_failed_commands_remove_stale_evidence_first(self):
+        cfg = self.evidence / 'stale.cfg.json'; coverage = self.evidence / 'stale.coverage.json'
+        cfg.write_text('{}'); coverage.write_text('{}')
+        with patch.object(compiler.subprocess, 'run') as run:
+            run.return_value.returncode = 1
+            commands = compiler.run_evidence(self.root / 'win2win.exe', self.image,
+                                             0x401000, 100, cfg, coverage)
+        self.assertFalse(cfg.exists()); self.assertFalse(coverage.exists())
+        self.assertEqual([row['status'] for row in commands], [1, 1])
+
+    def test_resolves_relative_evidence_paths_from_candidate_file(self):
+        batch = self.root / 'batch.json'
+        batch.write_text(json.dumps({'candidates': [
+            {'va': '0x401000', 'cfg': 'evidence/a.cfg.json',
+             'coverage': 'evidence/a.coverage.json'}]}))
+        row = compiler.candidates(batch)[0]
+        self.assertEqual(Path(row['cfg']), (self.root / 'evidence/a.cfg.json').resolve())
+
+
+if __name__ == '__main__': unittest.main()

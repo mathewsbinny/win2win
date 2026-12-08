@@ -10,6 +10,7 @@ import subprocess
 SOURCE = r'''
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <mmsystem.h>
 
 __declspec(noreturn) void entry(void) {
     FILETIME creation, exit_time, kernel, user;
@@ -21,10 +22,19 @@ __declspec(noreturn) void entry(void) {
         exit_time.dwLowDateTime || exit_time.dwHighDateTime) ExitProcess(11);
     if (SleepEx(0, TRUE) != 0) ExitProcess(12);
     DWORD before = GetTickCount();
+    DWORD multimedia = timeGetTime();
+    DWORD clock_delta = multimedia - before;
+    if (before < 1000 || (clock_delta > 1000 && clock_delta < 0xfffffc18u)) ExitProcess(18);
     Sleep(20);
     if (GetTickCount() - before < 1) ExitProcess(13);
     (void)SwitchToThread();
     if (IsDebuggerPresent()) ExitProcess(14);
+    TIMECAPS caps;
+    if (timeGetDevCaps(&caps, sizeof(caps)) != TIMERR_NOERROR ||
+        !caps.wPeriodMin || caps.wPeriodMin > caps.wPeriodMax) ExitProcess(15);
+    if (timeBeginPeriod(caps.wPeriodMin) != TIMERR_NOERROR) ExitProcess(16);
+    if (timeBeginPeriod(caps.wPeriodMin) != TIMERR_NOERROR) ExitProcess(16);
+    if (timeEndPeriod(caps.wPeriodMin) != TIMERR_NOERROR) ExitProcess(17);
     ExitProcess(42);
 }
 '''
@@ -35,6 +45,7 @@ BRIDGES = {
 }
 EXPECTED_CALLS = {name: 1 for name in BRIDGES}
 EXPECTED_CALLS['MulDiv'] = 3
+WINMM_CALLS = {'timeGetTime': 1, 'timeGetDevCaps': 1, 'timeBeginPeriod': 2, 'timeEndPeriod': 1}
 
 def run(command: list[str], *, expected: int = 0, timeout: int = 180,
         **kwargs) -> subprocess.CompletedProcess:
@@ -77,7 +88,7 @@ def main() -> None:
         f'@call "{devcmd}" -no_logo -arch=x86 -host_arch=x64\n'
         '@if errorlevel 1 exit /b %errorlevel%\n'
         f'@cl /nologo /O1 /arch:IA32 /GS- /Zl "{source}" /Fe:"{image}" '
-        '/link /nodefaultlib /entry:entry /subsystem:console kernel32.lib\n',
+        '/link /nodefaultlib /entry:entry /subsystem:console kernel32.lib winmm.lib\n',
         encoding='utf-8')
     run(['cmd.exe', '/d', '/c', str(command)], cwd=args.out)
     run([str(image)], expected=42, cwd=args.out)
@@ -87,6 +98,10 @@ def main() -> None:
                 if row['dll'].lower() == 'kernel32.dll'}
     if not BRIDGES.issubset(imported):
         raise RuntimeError(f'missing fixture imports: {sorted(BRIDGES-imported)}')
+    imported_winmm = {row['symbol'] for row in imports['imports']
+                      if row['dll'].lower() == 'winmm.dll'}
+    if not WINMM_CALLS.keys() <= imported_winmm:
+        raise RuntimeError(f'missing WinMM fixture imports: {sorted(WINMM_CALLS.keys()-imported_winmm)}')
 
     project = args.out/'project'
     if project.exists():
@@ -111,9 +126,12 @@ def main() -> None:
     for bridge, count in EXPECTED_CALLS.items():
         if totals.get(('kernel32.dll', bridge)) != (count, count):
             raise RuntimeError(f'bad translated dispatch for {bridge}: {totals}')
+    for bridge, count in WINMM_CALLS.items():
+        if totals.get(('winmm.dll', bridge)) != (count, count):
+            raise RuntimeError(f'bad translated WinMM dispatch for {bridge}: {totals}')
     if not report['exited'] or report['exit_code'] != 42:
         raise RuntimeError(f'bad translated exit: {report}')
-    print('Native PE32 oracle and translated six-bridge fixture: passed')
+    print('Native PE32 oracle and translated kernel/WinMM fixture: passed')
 
 if __name__ == '__main__':
     main()

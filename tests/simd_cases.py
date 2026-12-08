@@ -25,6 +25,12 @@ def cases():
     add('movntdq_mfence','f30f6f3e660fe73f0faef0','simd_integer')
     add('movq_load_register_store','f30f7e06f30f7ec8660fd60f','simd_integer')
     add('movq_register_destination','f30f7e06660fd6c1660fd607','simd_integer')
+    add('mmx_psubd_register','0f6f060f6f4e100ffac10f7f070f77','simd_integer')
+    add('mmx_psubd_memory','0f6f060ffa46100f7f070f77','simd_integer')
+    for name,opcode,modrm in [('psllw','71','f0'),('psrlw','71','d0'),
+                              ('pslld','72','f0'),('psrld','72','d0')]:
+        for count in [0,1,15,16,31,32,255]:
+            add(f'{name}_immediate_{count}','660f6f06'+'660f'+opcode+modrm+f'{count:02x}'+'660f7f07','simd_integer')
     for n in range(8):add('xmm_register_'+str(n),'0f10'+f'{0xc0+n*8+((n+1)%8):02x}'+'0f58'+f'{0xc0+n*8+((n+2)%8):02x}')
     for prefix,suffix,fmt in [('', 'ps','simd32'),('66','pd','simd64')]:
         for lane,load,store in [('l','12','13'),('h','16','17')]:
