@@ -147,6 +147,7 @@ private:
     std::uint64_t omitted_traced_transfers_{};
     StepFunction step_{};
     HotBlockFunction hot_step_{};
+    PageSliceFunction slice_step_{};
     std::span<const U32> hot_entries_;
     std::uint64_t hot_block_runs_{},hot_block_instructions_{};
     std::uint64_t next_progress_{};
@@ -187,8 +188,8 @@ private:
     void finish_api(Api& api,std::uint64_t sequence,U32 stack,U32 return_address,U32 value,
                     std::optional<ApiContinuation> continuation={});
     void record_fault(GuestFault& fault,const Api* api=nullptr,std::uint64_t sequence=0) const;
-    void step_guest(std::optional<U32>& previous_pc,const char* failure,
-                    std::optional<U32> callback_entry={},bool allow_hot_block=false);
+    unsigned step_guest(std::optional<U32>& previous_pc,const char* failure,
+                        std::optional<U32> callback_entry={},bool allow_hot_block=false,unsigned max_steps=1);
     void record_guest_instruction(U32 pc);
     void run_tls_callbacks(U32 reason);
     void run_tls_callbacks(U32 module,U32 callbacks,U32 reason);
@@ -204,7 +205,7 @@ public:
     std::uint64_t budget{},executed_instructions{},api_calls{};
     std::deque<Transfer> recent_transfers;
     explicit Process(StepFunction step,ProcessOptions opts={},HotBlockFunction hot_step=nullptr,
-                     std::span<const U32> hot_entries={});
+                     std::span<const U32> hot_entries={},PageSliceFunction slice_step=nullptr);
     ~Process();
     Process(const Process&)=delete;Process& operator=(const Process&)=delete;
     void load(const Image& image,std::span<const LiftedImage> lifted={});
@@ -290,5 +291,6 @@ public:
 void install_win32(Process& process);
 int run_program(int argc,char** argv,StepFunction step,const char* expected_sha256,
                 const char* instruction_map_sha256=nullptr,std::span<const ModuleExpectation> expected_modules={},
-                HotBlockFunction hot_step=nullptr,std::span<const U32> hot_entries={});
+                HotBlockFunction hot_step=nullptr,std::span<const U32> hot_entries={},
+                PageSliceFunction slice_step=nullptr);
 }
