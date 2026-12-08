@@ -1,11 +1,13 @@
 #pragma once
 
 #include "win2win/process.hpp"
+#include "win2win/win32_state.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -20,6 +22,28 @@ inline void kernel(Process& process,const std::string& name,unsigned arguments,A
 }
 
 inline void zero(Memory& memory,U32 pointer,std::size_t count){memory.fill(pointer,count,0);}
+
+inline constexpr U32 guest_process_handle = 0xffffffffu;
+inline constexpr U32 guest_thread_handle = 0xfffffffeu;
+inline constexpr U32 guest_process_id = Process::guest_process_id;
+inline constexpr U32 process_all_access = 0x001fffffu, process_terminate = 0x0001u,
+    process_vm_read = 0x0010u, process_dup_handle = 0x0040u,
+    process_set_information = 0x0200u, process_query = 0x0400u,
+    process_query_limited = 0x1000u;
+
+inline std::optional<U32> guest_process_access(Process& process,U32 handle) {
+    if(handle==guest_process_handle)return process_all_access;
+    const auto& handles=process.state().process_aliases;
+    const auto found=handles.find(handle);
+    return found==handles.end()?std::nullopt:std::optional<U32>(found->second);
+}
+
+inline bool require_process_access(Process& process,U32 handle,U32 requested,bool any=false) {
+    const auto granted=guest_process_access(process,handle);
+    if(!granted){process.set_error(6);return false;}
+    if(any?!(requested&*granted):(requested&*granted)!=requested){process.set_error(5);return false;}
+    return true;
+}
 
 inline constexpr std::array<char16_t,32> cp1252={0x20ac,0x0081,0x201a,0x0192,0x201e,0x2026,0x2020,0x2021,0x02c6,0x2030,0x0160,0x2039,0x0152,0x008d,0x017d,0x008f,0x0090,0x2018,0x2019,0x201c,0x201d,0x2022,0x2013,0x2014,0x02dc,0x2122,0x0161,0x203a,0x0153,0x009d,0x017e,0x0178};
 
