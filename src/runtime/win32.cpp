@@ -169,9 +169,9 @@ U32 guest_milliseconds(Process& process) {
 }
 
 U32 multimedia_milliseconds(Process& process) {
-#ifdef _WIN32
-    if(const auto time=timer_library().time)return U32(time());
-#endif
+    // timeGetTime and GetTickCount share an uptime-style time origin. Keep
+    // both on the guest process clock so host uptime cannot leak into guest
+    // timing or disagree with a restored/adjusted guest clock.
     return guest_milliseconds(process);
 }
 

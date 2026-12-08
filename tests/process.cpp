@@ -1423,9 +1423,11 @@ try{
     p.memory.store(volume,0x12345678,32);
     CHECK(call(p,"GetVolumeInformationA",{drive,volume,0,0,0,0,0,0})==0);
     CHECK(call(p,"GetLastError")==122 && p.memory.load(volume,32)==0x12345678);
-    auto message=p.put_string("Win2Win plain message");CHECK(call(p,"FormatMessageA",{0x600,message,0,0,volume,256,0})==23);CHECK(p.read_string(volume)=="Win2Win plain message");
+    constexpr char plain_message[]="Win2Win plain message";
+    constexpr auto plain_message_size=sizeof(plain_message)-1;
+    auto message=p.put_string(plain_message);CHECK(call(p,"FormatMessageA",{0x600,message,0,0,volume,256,0})==plain_message_size);CHECK(p.read_string(volume)==plain_message);
     CHECK(call(p,"FormatMessageA",{0x600,message,0,0,volume,1,0})==0);CHECK(call(p,"GetLastError")==122);
-    CHECK(call(p,"FormatMessageA",{0x700,message,0,0,volume,256,0})==23);auto allocated_message=p.memory.load(volume,32);CHECK(p.read_string(allocated_message)=="Win2Win plain message");CHECK(call(p,"LocalFree",{allocated_message})==0);
+    CHECK(call(p,"FormatMessageA",{0x700,message,0,0,volume,256,0})==plain_message_size);auto allocated_message=p.memory.load(volume,32);CHECK(p.read_string(allocated_message)==plain_message);CHECK(call(p,"LocalFree",{allocated_message})==0);
     {auto saved=p.cpu;auto name_buf=p.allocate_bytes(512);p.memory.store(name_buf,1,32);const auto user=p.resolve("advapi32.dll","GetUserNameA");
      for(auto capacity:{1u,256u}){p.memory.store(name_buf,capacity,32);wr::push(p.cpu,p.memory,name_buf);wr::push(p.cpu,p.memory,name_buf+8);wr::push(p.cpu,p.memory,saved.eip);p.cpu.eip=user;CHECK(p.dispatch_api());CHECK(p.memory.load(name_buf,32)==p.options.user_name.size()+1);CHECK(p.cpu.r[wr::EAX]==(capacity>1?1u:0u));CHECK(p.cpu.r[wr::ESP]==saved.r[wr::ESP]);}
      CHECK(p.read_string(name_buf+8)==p.options.user_name);}
