@@ -9,6 +9,7 @@
 #include <winhttp.h>
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <utility>
@@ -393,6 +394,8 @@ U32 WinHttp::send_request() {
         body.resize(data_length);
         p.memory.copy_out(data_address, body);
     }
+    if (const char* v = std::getenv("WIN2WIN_OFFLINE"); v && v[0] && v[0] != '0')
+        return fail(ERROR_WINHTTP_CANNOT_CONNECT);
     CallbackCapture capture(request->native, request->callback != 0);
     const BOOL ok = ::WinHttpSendRequest(request->native, optional_string(header_address, headers),
                                          header_length, body.empty() ? nullptr : body.data(),

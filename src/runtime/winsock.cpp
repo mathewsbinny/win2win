@@ -10,6 +10,7 @@
 #include "win2win/process.hpp"
 #include "win2win/win32_state.hpp"
 #include <bit>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <list>
@@ -24,6 +25,24 @@ using Clock=std::chrono::steady_clock;
 using SocketOwner=std::shared_ptr<struct Socket>;
 
 int signed32(U32 value) {return std::bit_cast<std::int32_t>(value);}
+
+bool offline_mode() {
+    const char* v=std::getenv("WIN2WIN_OFFLINE");
+    return v && v[0] && v[0]!='0';
+}
+
+bool is_loopback_sockaddr(const sockaddr* sa,int len) {
+    if(!sa || len<int(sizeof(ADDRESS_FAMILY)))return false;
+    if(sa->sa_family==AF_INET && len>=int(sizeof(sockaddr_in))) {
+        const auto* in=reinterpret_cast<const sockaddr_in*>(sa);
+        return (ntohl(in->sin_addr.s_addr)>>24)==127u;
+    }
+    if(sa->sa_family==AF_INET6 && len>=int(sizeof(sockaddr_in6))) {
+        const auto* in6=reinterpret_cast<const sockaddr_in6*>(sa);
+        return IN6_IS_ADDR_LOOPBACK(&in6->sin6_addr)!=0;
+    }
+    return false;
+}
 
 struct Socket {
     SOCKET native=INVALID_SOCKET;
@@ -459,6 +478,8 @@ U32 Winsock::connect_socket() {
     if(!s)return guest_invalid_socket;
     auto address=read_address(arg(1),signed32(arg(2)));
     if(!address)return error(WSAEFAULT);
+    if(offline_mode() && !is_loopback_sockaddr(address->ptr(),address->length))
+        return error(WSAENETUNREACH);
     const auto status=::connect(s->native,address->ptr(),address->length);
     if(!status)return 0;
     const auto code=::WSAGetLastError();
@@ -571,6 +592,10 @@ U32 Winsock::transfer(bool sending,bool datagram) {
             if(!peer)return error(WSAEFAULT);
         }
         return U32(blocking(*s,s->send_timeout,[&](SOCKET native) {
+            if(datagram && peer && offline_mode() && !is_loopback_sockaddr(peer->ptr(),peer->length)) {
+                ::WSASetLastError(WSAENETUNREACH);
+                return SOCKET_ERROR;
+            }
             if(datagram)return ::sendto(native,bytes.data(),int(count),flags,peer?peer->ptr():nullptr,peer?peer->length:0);
             return ::send(native,bytes.data(),int(count),flags);
         }));
@@ -685,6 +710,10 @@ U32 Winsock::host_lookup(bool reverse) {
         result=::gethostbyaddr(address.data(),length,family);
     } else {
         const auto name=pointer?p.read_string(pointer):std::string{};
+        if(offline_mode() && !name.empty() && name!="localhost" && name!="127.0.0.1" && name!="::1") {
+            p.set_error(WSAHOST_NOT_FOUND);
+            return 0;
+        }
         result=::gethostbyname(pointer?name.c_str():nullptr);
     }
     if(!result) {p.set_error(::WSAGetLastError());return 0;}
