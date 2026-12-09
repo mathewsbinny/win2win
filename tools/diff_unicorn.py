@@ -18,7 +18,7 @@ import tempfile
 from typing import Any
 
 try:
-    from unicorn import Uc, UC_ARCH_X86, UC_MODE_32, UC_PROT_ALL, UC_PROT_READ, UC_PROT_WRITE, UC_PROT_EXEC, UcError
+    from unicorn import Uc, UC_ARCH_X86, UC_MODE_32, UC_PROT_ALL, UC_PROT_READ, UC_PROT_WRITE, UC_PROT_EXEC, UC_HOOK_MEM_WRITE, UcError
     from unicorn import x86_const as x86
 except ImportError:
     Uc = None  # type: ignore[assignment]
@@ -38,8 +38,12 @@ STATUS_FLAGS_MASK = 0x8D5  # CF|PF|AF|ZF|SF|OF
 GPR_NAMES = ('eax', 'ecx', 'edx', 'ebx', 'esp', 'ebp', 'esi', 'edi')
 
 
-def parse_pe32_mapped(path: Path, rebase_to: int | None = None) -> tuple[int, int, bytes, list[tuple[int, int]]]:
-    """Return (image_base, image_size, mapped_bytes, exec_ranges) for a PE32 image."""
+def parse_pe32_mapped(path: Path, rebase_to: int | None = None) -> tuple[int, int, bytes, list[int]]:
+    """Return (image_base, image_size, mapped_bytes, page_prots) for a PE32 image.
+
+    `page_prots` holds exact per-4KiB-page Unicorn R/W/X protection masks matching
+    Win2Win's PE loader (combining permissions for sections sharing a page).
+    """
     data = path.read_bytes()
     pe_off = struct.unpack_from('<I', data, 0x3C)[0]
     num_sec = struct.unpack_from('<H', data, pe_off + 6)[0]
@@ -48,9 +52,16 @@ def parse_pe32_mapped(path: Path, rebase_to: int | None = None) -> tuple[int, in
     image_base = struct.unpack_from('<I', data, opt_off + 28)[0]
     image_size = struct.unpack_from('<I', data, opt_off + 56)[0]
     headers_size = struct.unpack_from('<I', data, opt_off + 60)[0]
-    mapped = bytearray((image_size + 0xFFF) & ~0xFFF)
+    aligned_size = (image_size + 0xFFF) & ~0xFFF
+    mapped = bytearray(aligned_size)
     mapped[:min(headers_size, len(data), len(mapped))] = data[:min(headers_size, len(data), len(mapped))]
-    exec_ranges: list[tuple[int, int]] = []
+    page_count = aligned_size // 0x1000
+    page_prots = [0] * page_count
+    prot_r = UC_PROT_READ if Uc is not None else 1
+    prot_w = UC_PROT_WRITE if Uc is not None else 2
+    prot_x = UC_PROT_EXEC if Uc is not None else 4
+    for p in range(0, min(headers_size, aligned_size), 0x1000):
+        page_prots[p // 0x1000] |= prot_r
     sec_off = opt_off + opt_sz
     for i in range(num_sec):
         o = sec_off + i * 40
@@ -59,8 +70,15 @@ def parse_pe32_mapped(path: Path, rebase_to: int | None = None) -> tuple[int, in
         copy_len = min(rsz, len(data) - roff, len(mapped) - rva)
         if copy_len > 0:
             mapped[rva:rva + copy_len] = data[roff:roff + copy_len]
-        if chars & 0x20000000:
-            exec_ranges.append((rva, rva + max(vsz, rsz)))
+        span = max(vsz, rsz)
+        if span > 0:
+            access = (prot_r if (chars & 0x40000000) else 0) | \
+                     (prot_w if (chars & 0x80000000) else 0) | \
+                     (prot_x if (chars & 0x20000000) else 0)
+            p_lo = rva // 0x1000
+            p_hi = min(page_count - 1, (rva + span - 1) // 0x1000)
+            for p in range(p_lo, p_hi + 1):
+                page_prots[p] |= access
 
     target_base = rebase_to if rebase_to is not None else image_base
     if target_base != image_base:
@@ -80,8 +98,7 @@ def parse_pe32_mapped(path: Path, rebase_to: int | None = None) -> tuple[int, in
                         val = struct.unpack_from('<I', mapped, slot)[0]
                         struct.pack_into('<I', mapped, slot, (val + delta) & 0xFFFFFFFF)
             cursor += blk_sz
-    abs_exec = [(target_base + lo, target_base + hi) for lo, hi in exec_ranges]
-    return target_base, len(mapped), bytes(mapped), abs_exec
+    return target_base, len(mapped), bytes(mapped), page_prots
 
 
 def build_vector(rng: random.Random, entry: int, budget: int, pointer_mode: bool) -> dict[str, Any]:
@@ -132,16 +149,41 @@ def build_vector(rng: random.Random, entry: int, budget: int, pointer_mode: bool
 class UnicornOracle:
     """Reusable Unicorn x86-32 oracle with mapped PE image(s) + scratch arenas."""
 
-    def __init__(self, images: list[tuple[int, int, bytes]]) -> None:
+    def __init__(self, images: list[tuple[int, int, bytes, list[int]]]) -> None:
         if Uc is None:
             raise RuntimeError('unicorn package is not installed; run: pip install unicorn')
         self.mu = Uc(UC_ARCH_X86, UC_MODE_32)
         self.images = images
-        for base, size, mapped in images:
+        self._dirty_image_pages: set[tuple[int, int]] = set()
+        self._image_ranges: list[tuple[int, int, int]] = []
+        for idx, (base, size, mapped, page_prots) in enumerate(images):
             self.mu.mem_map(base, size, UC_PROT_ALL)
             self.mu.mem_write(base, mapped)
+            # Apply real per-page R/W/X PE section permissions (grouped into contiguous runs)
+            run_start = 0
+            while run_start < len(page_prots):
+                prot = page_prots[run_start]
+                run_end = run_start + 1
+                while run_end < len(page_prots) and page_prots[run_end] == prot:
+                    run_end += 1
+                self.mu.mem_protect(base + run_start * 0x1000, (run_end - run_start) * 0x1000, prot)
+                run_start = run_end
+            self._image_ranges.append((idx, base, base + size))
         self.mu.mem_map(STACK_BASE, STACK_SIZE, UC_PROT_READ | UC_PROT_WRITE)
         self.mu.mem_map(SCRATCH_BASE, SCRATCH_SIZE, UC_PROT_READ | UC_PROT_WRITE)
+
+        def _on_mem_write(_uc: Any, _access: int, address: int, size: int, _value: int, _user: Any) -> None:
+            lo_page = address & ~0xFFF
+            hi_page = (address + max(size, 1) - 1) & ~0xFFF
+            for idx, lo, hi in self._image_ranges:
+                if lo <= address < hi:
+                    p = lo_page
+                    while p <= hi_page and p < hi:
+                        self._dirty_image_pages.add((idx, p))
+                        p += 0x1000
+                    break
+
+        self.mu.hook_add(UC_HOOK_MEM_WRITE, _on_mem_write)
         self._gpr_ids = (
             x86.UC_X86_REG_EAX, x86.UC_X86_REG_ECX, x86.UC_X86_REG_EDX, x86.UC_X86_REG_EBX,
             x86.UC_X86_REG_ESP, x86.UC_X86_REG_EBP, x86.UC_X86_REG_ESI, x86.UC_X86_REG_EDI,
@@ -150,9 +192,23 @@ class UnicornOracle:
             x86.UC_X86_REG_XMM0, x86.UC_X86_REG_XMM1, x86.UC_X86_REG_XMM2, x86.UC_X86_REG_XMM3,
             x86.UC_X86_REG_XMM4, x86.UC_X86_REG_XMM5, x86.UC_X86_REG_XMM6, x86.UC_X86_REG_XMM7,
         )
+        self._fp_ids = (
+            x86.UC_X86_REG_FP0, x86.UC_X86_REG_FP1, x86.UC_X86_REG_FP2, x86.UC_X86_REG_FP3,
+            x86.UC_X86_REG_FP4, x86.UC_X86_REG_FP5, x86.UC_X86_REG_FP6, x86.UC_X86_REG_FP7,
+        )
+
+    def _restore_dirty_image_pages(self) -> None:
+        if not self._dirty_image_pages:
+            return
+        for idx, page_va in self._dirty_image_pages:
+            base, _size, mapped, _prots = self.images[idx]
+            off = page_va - base
+            self.mu.mem_write(page_va, mapped[off:off + 0x1000])
+        self._dirty_image_pages.clear()
 
     def run_vector(self, vec: dict[str, Any]) -> dict[str, Any]:
         mu = self.mu
+        self._restore_dirty_image_pages()
         # Reset writable scratch/stack memory
         for addr, raw in vec['mem']:
             mu.mem_write(addr, raw)
@@ -162,32 +218,57 @@ class UnicornOracle:
         mu.reg_write(x86.UC_X86_REG_MXCSR, vec['mxcsr'])
         mu.reg_write(x86.UC_X86_REG_FPCW, 0x037F)
         mu.reg_write(x86.UC_X86_REG_FPSW, 0)
+        mu.reg_write(x86.UC_X86_REG_FPTAG, 0xFFFF)
+        for fp_id in self._fp_ids:
+            mu.reg_write(fp_id, (0, 0))
         for xmm_id, raw in zip(self._xmm_ids, vec['xmm']):
             mu.reg_write(xmm_id, int.from_bytes(raw, 'little'))
 
         try:
             mu.emu_start(vec['entry'], vec['sentinel'], count=vec['budget'])
         except UcError as exc:
-            return {'ok': False, 'error': str(exc), 'eip': mu.reg_read(x86.UC_X86_REG_EIP)}
+            eip = mu.reg_read(x86.UC_X86_REG_EIP)
+            self._restore_dirty_image_pages()
+            return {'ok': False, 'error': str(exc), 'eip': eip}
 
         eip = mu.reg_read(x86.UC_X86_REG_EIP)
         if eip != vec['sentinel']:
+            self._restore_dirty_image_pages()
             return {'ok': False, 'error': 'did not reach return sentinel', 'eip': eip}
 
         regs = [int(mu.reg_read(rid)) & 0xFFFFFFFF for rid in self._gpr_ids]
         flags = int(mu.reg_read(x86.UC_X86_REG_EFLAGS)) & 0xFFFFFFFF
         mxcsr = int(mu.reg_read(x86.UC_X86_REG_MXCSR)) & 0xFFFFFFFF
+        fpsw = int(mu.reg_read(x86.UC_X86_REG_FPSW)) & 0xFFFF
+        fptag = int(mu.reg_read(x86.UC_X86_REG_FPTAG)) & 0xFFFF
+        top = (fpsw >> 11) & 7
+        st_regs: list[str] = []
+        for logical in range(8):
+            phys = (top + logical) & 7
+            tag = (fptag >> (phys * 2)) & 3
+            if tag == 3:
+                st_regs.append('')
+            else:
+                val = mu.reg_read(self._fp_ids[phys])
+                if isinstance(val, tuple):
+                    mant, exp = val
+                    st_regs.append(struct.pack('<QH', mant & 0xFFFFFFFFFFFFFFFF, exp & 0xFFFF).hex())
+                else:
+                    st_regs.append(int(val).to_bytes(10, 'little').hex())
         xmms = [int(mu.reg_read(xid)).to_bytes(16, 'little').hex() for xid in self._xmm_ids]
         dumps = [
             {'address': addr, 'hex': bytes(mu.mem_read(addr, length)).hex()}
             for addr, length in vec['dumps']
         ]
+        self._restore_dirty_image_pages()
         return {
             'ok': True,
             'eip': eip,
             'regs': regs,
             'flags': flags,
             'mxcsr': mxcsr,
+            'fsw': fpsw,
+            'st': st_regs,
             'xmm': xmms,
             'dumps': dumps,
         }
@@ -231,6 +312,10 @@ def compare_states(uc_res: dict[str, Any], w2w_res: dict[str, Any]) -> list[str]
     for idx, (ux, wx) in enumerate(zip(uc_res['xmm'], w2w_res['xmm'])):
         if ux != wx:
             diffs.append(f'xmm{idx}: uc={ux} w2w={wx}')
+    if 'st' in uc_res and 'st' in w2w_res:
+        for idx, (us, ws) in enumerate(zip(uc_res['st'], w2w_res['st'])):
+            if us and us != ws:
+                diffs.append(f'st{idx}: uc={us} w2w={ws}')
     for ud, wd in zip(uc_res['dumps'], w2w_res['dumps']):
         if ud['hex'] != wd['hex']:
             ub = bytes.fromhex(ud['hex'])
@@ -254,13 +339,13 @@ def run_differential_test(
     max_verified_functions: int | None = None,
 ) -> dict[str, Any]:
     rng = random.Random(seed)
-    mapped_images: list[tuple[int, int, bytes]] = []
-    base, size, mapped, _ = parse_pe32_mapped(image)
-    mapped_images.append((base, size, mapped))
+    mapped_images: list[tuple[int, int, bytes, list[int]]] = []
+    base, size, mapped, prots = parse_pe32_mapped(image)
+    mapped_images.append((base, size, mapped, prots))
     module_paths: list[Path] = []
     for mod_path, mod_base in (modules or []):
-        mb, ms, mm, _ = parse_pe32_mapped(mod_path, rebase_to=mod_base)
-        mapped_images.append((mb, ms, mm))
+        mb, ms, mm, mp = parse_pe32_mapped(mod_path, rebase_to=mod_base)
+        mapped_images.append((mb, ms, mm, mp))
         module_paths.append(mod_path)
 
     oracle = UnicornOracle(mapped_images)
