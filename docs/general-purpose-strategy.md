@@ -106,7 +106,7 @@ Because recompiled code is ordinary native C++ source, per-app enhancements can 
 
 ## 5. Recommended Progression
 
-1. **Complete the active reference target (BFBC2 on Windows x64)** per [ADDITIONAL OBJECTIVES.md](../ADDITIONAL%20OBJECTIVES.md) to finish Gates 8–10 (threading, SEH/TLS, full graphics/audio/input).
+1. **Complete the active reference target (BFBC2 on Windows x64)** by passing the opening Aurora protocol, then the full campaign, multiplayer, and DLC parity checks in the [roadmap](roadmap.md).
 2. **Validate generality early with 1–2 small utility/productivity apps** (e.g., a CLI tool and a classic Win32 GDI/`COMCTL32` GUI app) to drive runtime modularization and `msvcrt.dll`/GUI bridge coverage without waiting for AAA graphics.
 3. **Introduce Performance Mode** (direct-mapped 4 GiB arena + basic-block/function lifting + dead-flag elimination) once correctness is locked down by Verification Mode and differential tests.
 4. **Expand cross-platform & non-x86 hosts** (Linux x64, Vulkan/DXVK, ARM64) where ahead-of-time static recompilation delivers the largest preservation and speed advantages.

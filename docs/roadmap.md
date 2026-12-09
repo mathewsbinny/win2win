@@ -1,52 +1,172 @@
-# Roadmap and acceptance audit
+# BFBC2 full-parity roadmap and acceptance audit
 
-The first scope is a validated PE32-to-Windows-x64 recompiler/runtime, not
-universal support for arbitrary Windows programs. Gate weights are planning
-weights. They are not percentages of code, effort, elapsed time, instruction
-coverage, or probability of reaching gameplay.
+## Current audit (2026-12-09)
 
-## Current audit (2026-12-07)
+**35/100 across 13 of 33 accepted checks.** Win2Win reaches the BFBC2 menu,
+persists settings, and starts loading Operation Aurora. Player-controlled
+Aurora, a completed campaign, playable multiplayer, and playable DLC still
+require acceptance evidence. Aurora is the first in-mission milestone.
+Passing all five Aurora checks would bring this audit to **43/100**.
 
-The strict accepted-gate total is still **50/100** because Gates 8–11 have not
-met their original end-to-end acceptance evidence. That number is now a poor
-standalone progress summary: substantial threading, exception, windowing,
-graphics, audio, and input slices exist beyond Gate 7, but partial work earns no
-binary gate points.
+The previous **69/100** tracked the narrower Aurora-focused roadmap.
+The earlier **50/100** used all-or-nothing scoring for the original eleven
+gates. Those are historical snapshots under different scoring rules.
 
-| # | Gate | Weight | Status | Evidence and remaining acceptance gap |
-|---:|---|---:|---|---|
-| 1 | Reproducible native toolchain and source retention | 2 | Accepted | Linux and Windows x64 builds, pinned Zydis, retained source and recorded CI artifacts. See `verification/runtime-ci.json` and `verification/windows-x64-build.json`. |
-| 2 | Validated PE image model | 3 | Accepted | Malformed/truncated PE, layout, imports, delay imports, resources, TLS metadata, relocation and SHA-binding checks are exercised by repository tests. |
-| 3 | In-process decoder and bounded CFG | 4 | Accepted | Zydis decoding, deterministic bounded traversal, block splitting, unresolved edges and guarded table recovery have synthetic and private-target evidence. |
-| 4 | First independently checked native translation slice | 6 | Accepted | Generated x64 executes and is compared with independent Unicorn/native PE32 oracles in the conformance and generated-program suites. |
-| 5 | Remaining target-profile integer semantics and indirect flow recovery | 10 | Accepted for the documented profile | Broad integer/prefix suites and guarded indirect-flow tests passed the recorded checkpoint. This is not every x86 encoding or every BFBC2 function. |
-| 6 | x87/SIMD and floating-point fidelity | 10 | Accepted for the documented profile | Independent hardware/oracle suites and the bounded target corpus are recorded in `verification/runtime-ci.json` and `verification/runtime-local.json`. Excluded undefined/environment fields remain documented. |
-| 7 | Guest loader, memory, Win32 ABI and imports | 15 | Accepted for the documented profile | Fixed-image startup, guest memory, checked marshalling, handles and the declared import boundary passed the recorded synthetic and target-profile checks. This never meant the complete Win32 API. |
-| 8 | TLS, callbacks, SEH and threading | 15 | **Partial — not accepted** | Primary and statically imported helper-DLL TLS, dynamic TLS, compiled callbacks, cooperative guest workers, waits/APCs, and bounded VC80 SEH/C++ EH paths exist. Focused native-versus-translated fixtures now cover Handler3 positive-filter landing, local `__finally` unwind and per-thread isolation. Full guest-to-host-to-guest failure behavior is not complete: delay-loaded helper TLS, host-parallel scheduling, cross-callback/nested/collided unwind, vectored/terminal delivery and several edited-context paths remain outside scope. |
-| 9 | Graphics, audio and input | 20 | **Partial — not accepted** | Real Windows USER32, DirectDraw/D3D9/DXGI/D3D11, DirectInput, XInput, DirectSound and waveform slices have focused fixtures. The current BFBC2 run creates one window and reaches D3D11 resource setup, but records zero swaps/presents and has no demonstrated game audio or player-input route. |
-| 10 | Target initialization and playable loop | 10 | **Partial — not accepted** | A SHA-bound native Windows BFBC2 run now executes more than 1.1 billion translated guest instructions, services more than 2 million API calls and runs seven guest workers. It still stops on an untranslated audio-worker target before a presented game frame; no interactive gameplay loop is demonstrated. |
-| 11 | Fidelity/regression and packaging | 5 | **Partial — not accepted** | Deterministic manifests, reports, batch seed validation and synthetic original-versus-recompiled tests exist. The optional ReAgent adapter now exports binary-bound function evidence, conflict-aware worker manifests and bounded differential-ready leaf batches, improving orchestration without replacing Win2Win. There is still no repeatable whole-route BFBC2 comparison and no accepted redistributable end-user package. |
+## Scope and definition of 1:1 parity
 
-Strict accepted points: **2 + 3 + 4 + 6 + 10 + 10 + 15 = 50**.
-Partial Gates 8–11 contribute **zero** accepted points until their stated evidence
-is complete. Do not convert their implementation coverage into invented
-fractional points.
+**100/100 requires the complete singleplayer campaign, multiplayer, and all
+DLC to be fully playable with 1:1 parity** for the documented Windows PE32
+release and content set on native Windows x64. Before accepting a full-content
+gate, record the original executable and module hashes, releases and languages
+covered, base-game and add-on content, modes, maps, difficulties, and supported
+service paths. Trace every item in that inventory to a pass/fail result.
+The inventory must cover all gameplay content and modes in the reference
+release, including content that needs an entitlement or an online service.
 
-## Evidence boundary
+Use the original PE32 game as the reference with matched content, settings,
+starting state, inputs, and network conditions. Match observable behavior,
+including objectives, rules, state transitions, save/profile data, progression,
+network events, graphics, audio, input, and failure/recovery behavior. Compare
+deterministic outcomes exactly. Where the original itself varies, measure its
+repeat-run variation and document comparison tolerances for timing, frame/audio
+output, and network conditions before scoring the translated run. A tolerated
+difference may never change a gameplay outcome or omit a required feature.
 
-The accepted first seven gates are the historical bounded profile recorded in
-`verification/runtime-ci.json`, `verification/runtime-local.json`, and the
-checkpoint revalidation files. Current repository tests add regression evidence;
-they do not retroactively broaden those gates to universal Windows or x86 support.
+Exercise multiplayer with independent clients and the original server or
+service path where available. If a reference service is unavailable, document
+the dependency. A replacement may earn credit only where original-client
+behavior or retained original evidence can verify equivalent outcomes,
+including entitlement and progression. Unverifiable paths remain open and
+block 100/100. An offline launch, a server browser, and a DLC purchase or
+connection screen establish only their corresponding startup or UI behavior.
 
-The 2026-12-07 BFBC2 checkpoint is local private-target evidence. Its retained
-process report records one native window, seven active guest workers,
-1,115,408,433 translated guest instructions, 2,026,617 API calls, and an
-untranslated worker stop at guest address `0x01330960`. It also records zero GL
-swaps, DirectDraw/D3D9 presents, or completed game frames. These facts justify
-“partial” for Gates 8–10, not acceptance.
+## Weighted checks
 
-A reference collection, compile-only stub, dummy-success API, self-consistent
-model, or generated binary that has not executed its acceptance route does not
-pass a gate. A playable claim requires a SHA-identified target to load content,
-present a game-generated scene, sustain its loop, and respond to player input.
+Each accepted check earns its full weight. The score measures completion of this
+evidence plan. Foundation acceptance applies to the documented PE32 profile.
+The campaign, multiplayer, and DLC rows require the complete applicable content
+matrix. Shared systems may reuse evidence, with each content row still
+requiring coverage of its own routes.
+
+| Track | Accepted / available |
+|---|---:|
+| F. Recompiler foundation | 24 / 24 |
+| R. Runtime correctness | 6 / 8 |
+| B. BFBC2 boot and front end | 5 / 5 |
+| A. Operation Aurora opening | 0 / 8 |
+| S. Full singleplayer | 0 / 15 |
+| M. Full multiplayer | 0 / 17 |
+| D. Full DLC | 0 / 13 |
+| P. Parity regression and delivery | 0 / 10 |
+| **Total** | **35 / 100** |
+
+| Check | Points | State | Evidence or pass condition |
+|---|---:|---|---|
+| F1. Native toolchain | 2 | Accepted | Linux and Windows x64 builds, pinned decoder, retained source and CI artifacts. |
+| F2. PE image model | 2 | Accepted | Malformed-image, layout, import, resource, TLS metadata, relocation, and SHA-binding tests. |
+| F3. Decoder and CFG | 2 | Accepted | Deterministic traversal, guarded table recovery, and explicit unresolved edges. |
+| F4. Independently checked lifting | 2 | Accepted | Generated x64 compared with Unicorn and native PE32 oracles. |
+| F5. Integer semantics and indirect flow | 5 | Accepted | Integer, prefix, and guarded indirect-flow suites for the accepted profile. |
+| F6. Floating-point and SIMD fidelity | 5 | Accepted | Hardware and differential tests for the bounded x87/SIMD profile. |
+| F7. Loader, memory, ABI, and imports | 6 | Accepted | Fixed-image startup, checked guest memory and marshalling, handles, and declared imports. |
+| R1. TLS and callbacks | 2 | Accepted | Primary and statically imported helper DLL TLS, dynamic TLS, compiled window callbacks, and per-thread isolation have focused evidence. |
+| R2. Workers and synchronization | 2 | Accepted | Cooperative and host-thread modes have recorded execution evidence. The concurrent atomic-operation and multi-object wait stress test covers the exercised path. |
+| R3. Bounded SEH and C++ exceptions | 2 | Accepted | Native-versus-translated fixtures cover Handler3 positive-filter landing, local `__finally` unwind, and bounded VC80 exception behavior. |
+| R4. Cross-boundary TLS and exceptions | 2 | Open | Verify delay-loaded helper TLS lifecycle, cross-callback and nested/collided unwind, vectored and terminal delivery, and edited-context behavior. |
+| B1. Intro and menu presentation | 2 | Accepted | Both Bink intros run through the recompiled EXE/DLL pair. D3D11 captures show the title screen and live menus. |
+| B2. Menu input and settings | 2 | Accepted | Mouse navigation works and a settings change persists through the isolated profile root. |
+| B3. Campaign start | 1 | Accepted | The menu accepts difficulty selection and Start, then enters Aurora level loading. |
+| A1. First player control | 2 | Open | Finish loading and match the original's control handoff. |
+| A2. Opening 3D graphics | 1 | Open | Capture matching scenes through traversal and the first objective transition. |
+| A3. Opening audio | 1 | Open | Capture and compare in-world and action-linked audio. |
+| A4. Opening input | 1 | Open | Show original-equivalent movement, look, contextual action, and pause/resume. |
+| A5. Repeatable opening loop | 3 | Open | Meet the two-launch Aurora protocol below. |
+| S1. Every campaign mission | 6 | Open | Complete each base-game mission on every shipped difficulty, including scripted events and objective transitions. |
+| S2. Campaign progression and persistence | 5 | Open | Complete a fresh campaign through its ending. Compare transitions, unlocks, settings, death/retry, checkpoint restore, and resume after restarting the game. |
+| S3. Campaign gameplay fidelity | 4 | Open | Compare mission rendering and audio, controls, AI, combat, vehicles, interactions, and difficulty behavior wherever the original route uses them. |
+| M1. Online access and discovery | 3 | Open | Verify identity, required service flows, browser/filtering, lobby or matchmaking where supported, and join/leave behavior. |
+| M2. Every base-game mode and map | 6 | Open | Complete a full round for each shipped base-game mode/map combination supported by the original, with independent clients and stock-client/server interoperability where supported. |
+| M3. Network and rules fidelity | 4 | Open | Compare simulation, hit and damage outcomes, team/objective/score rules, vehicles, round transitions, reconnects, and recovery under representative network conditions and player counts. |
+| M4. Online progression and persistence | 4 | Open | Compare match results, stats, ranks, unlocks, and profile persistence across matches and restarts. |
+| D1. DLC entitlement and content loading | 5 | Open | Verify discovery, authorized access, loading, and expected behavior when entitlement or content is absent for every shipped add-on. |
+| D2. Every DLC gameplay route | 4 | Open | Complete each add-on campaign, mission, or supported mode/map route, including Vietnam, with the same reference checks used for base content. |
+| D3. DLC fidelity and persistence | 4 | Open | Compare add-on gameplay, features, assets, progression, and available interoperability for every add-on, including transitions between base and DLC content where supported. |
+| P1. Full content evidence matrix | 3 | Open | Tie every inventory entry to a passing original-versus-recompiled comparison with traceable build, content, and configuration identities. |
+| P2. Repeatable parity regression | 3 | Open | Retain rerunnable routes, expected observations and tolerances, and results across campaign, multiplayer, and DLC. Include representative failures and recovery. |
+| P3. Clean-system packaging | 2 | Open | Install and use a redistributable tool package on a clean supported Windows x64 environment with user-supplied game content and entitlements. |
+| P4. Release-candidate acceptance | 2 | Open | Recheck the full parity matrix for the same release candidate. Resolve every known in-scope divergence and evidence gap before sign-off. |
+
+Foundation references include the [runtime CI evidence](../verification/runtime-ci.json),
+[local runtime evidence](../verification/runtime-local.json), and
+[Windows build evidence](../verification/windows-x64-build.json).
+
+## Latest retained BFBC2 evidence
+
+The December 9 [status report](status.md) records the Bink intros, interactive
+menus, persisted settings, the Vietnam connection/cancel modal, and entry into
+Aurora loading. The retained local `checkpoint-1777-aurora-report.json` records
+**59,964,685,416 translated instructions, 3,867 completed D3D11 Presents,
+53,859 completed Draws, and 916 completed Texture2D creations**. The run ended
+during level loading with an untranslated-target fault at guest VA
+`0x00C702E0`. These counters establish activity during the run. First player
+control and the five Aurora checks remain open. Keep target-derived artifacts
+and captures in local storage.
+
+## Operation Aurora early acceptance protocol
+
+### Set up the reference and record the run
+
+1. Run the original BFBC2 build through the route below on the same host with
+   matching difficulty, graphics, audio, and controls. Record the visible
+   marker for first player control, the first objective transition reachable
+   from there, and the cues used for audio comparison.
+2. Record the Win2Win revision, Windows and GPU/driver versions, SHA-256 of
+   the guest EXE and each guest DLL used by the generated bundle, and the
+   generated manifest and profile hashes. Record the difficulty, launch
+   command, runtime flags, scheduling mode, and settings. Use an isolated
+   clean profile for each measured run. A recorded offline option is
+   acceptable for this singleplayer route. Use the translated EXE/DLL bundle
+   without a hook, patch, or state edit that bypasses mission loading,
+   substitutes a required effect, or advances the objective.
+3. Start capture before selecting **Singleplayer → New Campaign → difficulty
+   → Start**. Retain synchronized screen or backbuffer capture, game-process
+   audio, timestamped input/actions, the process report, and applicable fault
+   or API diagnostics. Use timestamps to pair each action and observed
+   response and retain the original comparison locally.
+
+### Graphics, audio, and input
+
+- **A2, rendering.** Clear loading and capture the playable 3D world with
+  terrain or geometry, relevant actors or objects, and the gameplay HUD where
+  visible on the original route. Capture scene changes during mouse look,
+  movement, and the first objective transition. The scene stays live without
+  persistent black or frozen frames, missing required geometry, or rendering
+  errors that block the route.
+- **A3, audio.** Record audible in-world ambience, dialogue, or music and at
+  least one distinct sound tied to a recorded gameplay action, such as
+  footsteps while moving. Check the event and timing against the original
+  route. Capture audio from the recompiled process so silence, menu music
+  alone, or successful API counters cannot stand in for mission playback.
+- **A4, input.** Record mouse look and keyboard movement with matching changes
+  in view and player position. Perform an original-route contextual gameplay
+  action that changes game state. Pause, resume, and show that gameplay
+  controls respond again. Record the actions and the resulting changes.
+
+### First control and sustained play
+
+- **A1, handoff.** From a fresh launch, use the in-game campaign menus.
+  Complete Aurora loading and any mandatory scripted lead-in. Match the
+  native reference's first controllable point and record a visible response
+  to player input there.
+- **A5, sustained loop.** From that point, play for at least **three minutes
+  of unpaused player-controlled time** and reach the predefined first
+  objective transition. Show the objective state change, then return to the
+  menu and exit normally. Repeat the whole route from a second fresh launch
+  with the same bundle, settings, and scheduling mode. Both runs must meet
+  the duration and progression criteria, with no crash, hang, untranslated
+  fault, or forced termination on the route.
+
+A passing pair of runs can supply evidence for all five Aurora checks. Assess
+each check separately against its artifacts. The protocol covers the opening
+Aurora route. The full campaign, multiplayer, and DLC gates require their own
+content coverage and reference comparisons.

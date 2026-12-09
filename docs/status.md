@@ -177,18 +177,17 @@ or committed. The original executable remains required as guest data.
 
 ## What remains
 
-The first game-generated present, complete renderer route, demonstrated game
-audio/input, complete TLS/SEH/thread failure semantics, and the interactive loop
-remain unfinished. Primary static TLS, cooperative workers, bounded exception
-paths and multiple real host backends now exist, so older statements that all of
-those areas are wholly absent are obsolete. Their gates remain unaccepted because
-the missing end-to-end behavior is material.
+The next BFBC2 milestone is first player control in Operation Aurora, followed
+by repeatable objective progression with verified in-mission graphics, audio,
+and input. The full roadmap also requires original-versus-recompiled parity
+across the complete campaign, multiplayer, and every DLC. Cross-boundary TLS
+and exception behavior, parity regression, and end-user packaging remain open.
 
 ## Gate interpretation
 
-The strict accepted planning total remains 50/100, not a measured fraction of
-implementation or gameplay. Gates 8–11 are partial and receive zero binary
-points. See `roadmap.md` for the dated audit. Runtime `a9988b3` was validated in run
+The December 9 [full-parity audit](roadmap.md) records **13 of 33 checks
+accepted (35/100)**. Passing the opening Aurora protocol would bring the
+score to **43/100**. Runtime `a9988b3` was validated in run
 `36993865298`; windowing `b02db47` in `37162230094`. Their exact evidence is
 retained in `verification/runtime-ci.json`, `verification/runtime-local.json`,
 `verification/windowing-ci.json` and the earlier foundation/revalidation
