@@ -217,6 +217,11 @@ U32 get_overlapped_result(Process& process) {
     }
     while(!process.exited()) {
         if(const auto ready=poll())return *ready;
+        if(process.is_multithreaded()) {
+            process.wait_multithreaded(std::min(deadline,
+                std::chrono::steady_clock::now()+std::chrono::milliseconds(1)));
+            continue;
+        }
         if(process.schedule_guest_worker())continue;
         std::this_thread::sleep_until(std::min(deadline,
             std::chrono::steady_clock::now()+std::chrono::milliseconds(1)));

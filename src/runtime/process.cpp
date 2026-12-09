@@ -112,6 +112,9 @@ struct Process::Worker {
     std::size_t aliases{};
     bool running{},attached{},finished{},handle_open{true};
     bool crt_basic{},close_crt_handle{};
+    std::atomic<U32> suspensions_atomic{0};
+    std::atomic<bool> exit_requested{false};
+    std::thread host_thread;
 };
 
 Process::Process(StepFunction step,ProcessOptions opts,HotBlockFunction hot_step,std::span<const U32> hot_entries,PageSliceFunction slice_step):
@@ -125,7 +128,14 @@ Process::Process(StepFunction step,ProcessOptions opts,HotBlockFunction hot_step
         throw std::runtime_error("guest processor count must be between 1 and 32");
     set_guest_process_affinity_mask(guest_system_affinity_mask());
     options.data_root=std::filesystem::canonical(options.data_root);
-    memory.set_single_threaded(true);
+    if(options.multithreaded) {
+        hot_step_=nullptr;
+        memory.set_single_threaded(false);
+        memory.set_multithreaded(true);
+        mt_budget_.store(budget,std::memory_order_relaxed);
+    } else {
+        memory.set_single_threaded(true);
+    }
     if(!options.profile_root.empty()) {
         std::filesystem::create_directories(options.profile_root);
         options.profile_root=std::filesystem::canonical(options.profile_root);
@@ -154,7 +164,7 @@ Process::Process(StepFunction step,ProcessOptions opts,HotBlockFunction hot_step
     install_ole(*this);
     install_common_controls(*this);
 }
-Process::~Process(){finish_diagnostics();wave_audio_.reset();if(direct3d9_)direct3d9_->shutdown();if(directdraw_)directdraw_->shutdown();if(gui_)gui_->shutdown();}
+Process::~Process(){stop_and_join_workers();finish_diagnostics();wave_audio_.reset();if(direct3d9_)direct3d9_->shutdown();if(directdraw_)directdraw_->shutdown();if(gui_)gui_->shutdown();}
 const Image& Process::source_image() const {if(!source_image_)throw std::runtime_error("no loaded source image");return *source_image_;}
 Win32State& Process::state(){return *win32_;}
 void Process::poll_async_io(bool force) {
@@ -174,6 +184,8 @@ void Process::initialize_thread_context(Cpu& context,ThreadSettings& settings,U3
     settings.stack_guard=reserve?guard:0;
     settings.affinity_mask=state().process_affinity_mask;
     context.fs_base=teb;context.fs_valid=true;
+    context.thread_id=thread_id;
+    context.callback_depth=0;
     context.trace_indirect=options.diagnostics_ms!=0 || !options.indirect_trace_sites.empty();
     context.lifted_observer_context=this;
     context.lifted_observer=[](void* owner,Cpu& guest,LiftedTransfer kind,U32 location,U32 continuation) {
@@ -581,8 +593,9 @@ void Process::observe_lifted_transfer(Cpu& context,LiftedTransfer kind,U32 locat
     if(kind==LiftedTransfer::indirect_call || kind==LiftedTransfer::indirect_jump) {
         const bool watched=options.indirect_trace_sites.contains(location);
         if(!watched && !diagnostics_)return;
-        const auto* worker=current_worker_?workers_.at(current_worker_).get():nullptr;
-        const auto thread=worker?worker->id:1u;
+        std::unique_lock obs_lock(observer_mutex_,std::defer_lock);
+        if(options.multithreaded)obs_lock.lock();
+        const auto thread=context.thread_id;
         if(diagnostics_)diagnostics_->indirect(kind==LiftedTransfer::indirect_call,location,continuation,thread);
         if(watched) {
             const auto key=std::tuple{thread,location,continuation,kind};
@@ -590,20 +603,25 @@ void Process::observe_lifted_transfer(Cpu& context,LiftedTransfer kind,U32 locat
                 // Repeats of retained keys are still deduplicated at capacity.
                 if(!indirect_site_keys_.contains(key))++omitted_indirect_site_observations_;
             } else if(indirect_site_keys_.insert(key).second) {
-                indirect_site_hits_.push_back({thread,location,continuation,
-                    worker?worker->start_address:source_image_->entry,worker?worker->creator_thread:0u,
-                    kind,executed_instructions+1});
+                const U32 start_addr=options.multithreaded?(thread==1u?source_image_->entry:0u):
+                    (current_worker_?workers_.at(current_worker_)->start_address:source_image_->entry);
+                const U32 creator_id=options.multithreaded?0u:
+                    (current_worker_?workers_.at(current_worker_)->creator_thread:0u);
+                const auto insns=options.multithreaded?mt_executed_instructions_.load(std::memory_order_relaxed):executed_instructions;
+                indirect_site_hits_.push_back({thread,location,continuation,start_addr,creator_id,kind,insns+1});
             }
         }
         return;
     }
+    std::unique_lock obs_lock(observer_mutex_,std::defer_lock);
+    if(options.multithreaded)obs_lock.lock();
     if(kind==LiftedTransfer::entry) {
         if(std::exchange(context.attributed_lifted_entry,0)!=location)
             ++unattributed_lifted_entries_[location];
         return;
     }
 
-    const auto callback=std::pair{current_guest_thread_id(),state().callback_depth};
+    const auto callback=std::pair{context.thread_id,context.callback_depth};
     if(kind==LiftedTransfer::returned) {
         const auto returns=lifted_returns_.find(callback);
         if(returns==lifted_returns_.end())return;
@@ -633,6 +651,8 @@ void Process::observe_lifted_transfer(Cpu& context,LiftedTransfer kind,U32 locat
 }
 
 void Process::discard_lifted_returns() {
+    std::unique_lock obs_lock(observer_mutex_,std::defer_lock);
+    if(options.multithreaded)obs_lock.lock();
     if(!lifted_returns_.empty())
         lifted_returns_.erase({current_guest_thread_id(),state().callback_depth});
 }
@@ -809,8 +829,10 @@ U32 Process::callback(U32 address,std::span<const U32> args,bool stdcall,
         discard_lifted_returns();
         callback_stack=previous_stack;
         --state().callback_depth;
+        cpu.callback_depth=state().callback_depth;
     };
     ++state().callback_depth;
+    cpu.callback_depth=state().callback_depth;
     cpu.attributed_lifted_entry=0;
     try {
         memory.check(entry_stack,(args.size()+1)*4,Memory::Write);
@@ -823,9 +845,55 @@ U32 Process::callback(U32 address,std::span<const U32> args,bool stdcall,
         }
         std::optional<U32> previous_pc;
         while(cpu.eip!=CALLBACK_RETURN && !exited_) {
-            tick(budget,cpu.eip);
-            if(dispatch_api())previous_pc.reset();
-            else step_guest(previous_pc,"untranslated callback instruction",address);
+            if(options.multithreaded) {
+                if(cpu.eip>=0xf0000000u && cpu.eip<next_thunk_) {
+                    (void)mt_checkout_budget(1u,cpu.eip);
+                    if(dispatch_api()){previous_pc.reset();continue;}
+                }
+                const U32 owner=current_worker_;
+                const U32 quantum=options.worker_quantum?options.worker_quantum:1024u;
+                std::uint64_t local_budget=mt_checkout_budget(quantum,cpu.eip);
+                const U32 start_pc=cpu.eip;
+                const U32 tid=cpu.thread_id;
+                PageSliceRun slice{};
+                slice.limit=unsigned(std::min<std::uint64_t>(local_budget,quantum));
+                swap_active_slot(owner);
+                Cpu& slot_cpu=owner?workers_.at(owner)->context:main_slot_.context;
+                api_mutex_.unlock();
+                std::exception_ptr step_err;
+                bool translated=true;
+                try {
+                    if(slice_step_ && slice.limit>1u) {
+                        slice_step_(slot_cpu,memory,local_budget,slice);
+                        translated=slice.completed!=0;
+                    } else {
+                        const U32 before=slot_cpu.eip;
+                        translated=step_(slot_cpu,memory,local_budget);
+                        if(translated){slice.completed=1;slice.last_pc=before;}
+                    }
+                } catch(...) {
+                    step_err=std::current_exception();
+                }
+                api_mutex_.lock();
+                swap_active_slot(owner);
+                current_worker_=owner;
+                mt_return_budget(local_budget);
+                if(slice.completed) {
+                    previous_pc=slice.last_pc;
+                    mt_record_slice(slice.last_pc,tid,slice.completed);
+                }
+                if(step_err)std::rethrow_exception(step_err);
+                if(!translated) {
+                    GuestFault fault(FaultKind::untranslated,start_pc,"untranslated callback instruction");
+                    fault.previous_guest_pc=previous_pc;
+                    fault.callback_entry=address;
+                    throw fault;
+                }
+            } else {
+                tick(budget,cpu.eip);
+                if(dispatch_api())previous_pc.reset();
+                else step_guest(previous_pc,"untranslated callback instruction",address);
+            }
         }
         if(!exited_ && cpu.r[ESP]!=saved.r[ESP]-(stdcall?0u:U32(args.size()*4)))throw GuestFault(FaultKind::unsupported,cpu.eip,"callback ABI stack cleanup mismatch");
         if(!exited_ && !(frame_ebp && seh))for(auto r:{EBX,ESI,EDI,EBP}) {
@@ -987,6 +1055,7 @@ U32 Process::create_guest_thread(U32 address,U32 argument,U32 stack_size,bool su
     }
     worker->crt_basic=crt_basic;
     worker->suspensions=suspended?1u:0u;
+    worker->suspensions_atomic.store(worker->suspensions,std::memory_order_release);
     worker->regions.reserve(4);
     const auto allocate=[&](std::size_t size) {
         const auto base=allocate_bytes(size);
@@ -1023,6 +1092,12 @@ U32 Process::create_guest_thread(U32 address,U32 argument,U32 stack_size,bool su
     ++next_thread_id_;
     state().next_handle+=16;
     ++live_workers_;
+    mt_live_workers_.fetch_add(1,std::memory_order_acq_rel);
+    if(options.multithreaded) {
+        auto* spawned=workers_.at(handle).get();
+        spawned->running=true;
+        spawned->host_thread=std::thread([this,handle,spawned]{worker_thread_main(handle,*spawned);});
+    }
     return handle;
 }
 
@@ -1045,6 +1120,7 @@ bool Process::queue_guest_apc(U32 thread,U32 callback,std::span<const U32> argum
     apc.count=unsigned(arguments.size());
     std::copy(arguments.begin(),arguments.end(),apc.arguments.begin());
     state().user_apcs[thread].push_back(apc);
+    notify_sync();
     return true;
 }
 
@@ -1114,6 +1190,8 @@ U32 Process::suspend_guest_thread(U32 handle,bool suspend) {
         if(previous==127) {set_error(8);return 0xffffffffu;}
         ++worker->suspensions;
     } else if(previous) --worker->suspensions;
+    worker->suspensions_atomic.store(worker->suspensions,std::memory_order_release);
+    if(!suspend && worker->suspensions==0)notify_sync();
     return previous;
 }
 
@@ -1142,8 +1220,10 @@ bool Process::close_guest_thread(U32 handle) {
         auto& worker=*workers_.at(*token);
         if(removed_alias)--worker.aliases;
         else worker.handle_open=false;
-        if(worker.finished && !worker.running && !worker.handle_open && !worker.aliases)
+        if(worker.finished && !worker.running && !worker.handle_open && !worker.aliases) {
+            if(worker.host_thread.joinable())retired_threads_.push_back(std::move(worker.host_thread));
             workers_.erase(*token);
+        }
     }
     return true;
 }
@@ -1161,14 +1241,17 @@ void Process::exit_guest_thread(U32 code,bool close_crt_handle) {
         if(!worker.exit_code) {
             worker.exit_code=code;
             worker.close_crt_handle=close_crt_handle;
+            worker.exit_requested.store(true,std::memory_order_release);
+            notify_sync();
         }
         return;
     }
-    if(live_workers_)throw GuestFault(FaultKind::unsupported,cpu.eip,"primary guest thread exit with live workers");
+    if(has_live_guest_workers())throw GuestFault(FaultKind::unsupported,cpu.eip,"primary guest thread exit with live workers");
     exit(code);
 }
 
 bool Process::can_park_guest_worker() const {
+    if(options.multithreaded)return false;
     return current_worker_ && !win32_->callback_depth && !workers_.at(current_worker_)->wait;
 }
 
@@ -1287,6 +1370,7 @@ bool Process::has_runnable_guest_worker() const {
 }
 
 bool Process::schedule_guest_worker() {
+    if(options.multithreaded)return false;
     if(!live_workers_ || exited_ || tls_callback_state_!=TlsCallbackState::attached)return false;
     auto cursor=workers_.upper_bound(last_scheduled_worker_);
     for(std::size_t scanned=0;scanned<workers_.size();++scanned,++cursor) {
@@ -1312,15 +1396,403 @@ void Process::exit(U32 code,bool notify_tls) {
     // A TLS callback can terminate the process itself.
     if(!exited_) {
         exited_=true;
+        mt_exited_.store(true,std::memory_order_release);
         exit_code_=code;
+        notify_sync();
     }
     tls_callback_state_=TlsCallbackState::finished;
+}
+
+void Process::swap_active_slot(U32 worker_handle) {
+    auto& win32=state();
+    if(worker_handle) {
+        auto& w=*workers_.at(worker_handle);
+        std::swap(cpu,w.context);
+        std::swap(last_error,w.last_error);
+        std::swap(win32.tls,w.tls);
+        std::swap(win32.callback_depth,w.callback_depth);
+    } else {
+        std::swap(cpu,main_slot_.context);
+        std::swap(last_error,main_slot_.last_error);
+        std::swap(win32.tls,main_slot_.tls);
+        std::swap(win32.callback_depth,main_slot_.callback_depth);
+    }
+}
+
+void Process::notify_sync() {
+    if(options.multithreaded)sync_cv_.notify_all();
+}
+
+void Process::wait_multithreaded(std::chrono::steady_clock::time_point until) {
+    const U32 owner=current_worker_;
+    swap_active_slot(owner);
+    std::unique_lock<std::mutex> lock(api_mutex_,std::adopt_lock);
+    sync_cv_.wait_until(lock,until);
+    lock.release();
+    swap_active_slot(owner);
+    current_worker_=owner;
+}
+
+std::uint64_t Process::mt_checkout_budget(U32 max_chunk,U32 pc) {
+    std::uint64_t cur=mt_budget_.load(std::memory_order_relaxed);
+    for(;;) {
+        if(!cur)throw GuestFault(FaultKind::budget,pc,"execution budget exhausted");
+        const std::uint64_t take=std::min<std::uint64_t>(cur,max_chunk);
+        if(mt_budget_.compare_exchange_weak(cur,cur-take,std::memory_order_relaxed))return take;
+    }
+}
+
+void Process::mt_return_budget(std::uint64_t unused) {
+    if(unused)mt_budget_.fetch_add(unused,std::memory_order_relaxed);
+}
+
+void Process::mt_record_slice(U32 pc,U32 thread_id,unsigned completed) {
+    const auto prev=mt_executed_instructions_.fetch_add(completed,std::memory_order_relaxed);
+    const auto total=prev+completed;
+    if(diagnostics_ && ((prev>>12)!=(total>>12))) {
+        diagnostics_->progress(pc,thread_id,total,api_calls,mt_live_workers_.load(std::memory_order_relaxed));
+    }
+    if(options.progress_every) {
+        std::lock_guard g(observer_mutex_);
+        while(next_progress_ && total>=next_progress_) {
+            std::ostringstream progress;
+            progress<<"{\"schema\":\"win2win.progress.v1\",\"native_instructions\":"<<total
+                    <<",\"thread_id\":"<<thread_id<<",\"guest_pc\":"<<pc
+                    <<",\"api_calls\":"<<api_calls<<",\"budget_left\":"<<mt_budget_.load(std::memory_order_relaxed)<<"}\n";
+            std::osyncstream(std::clog)<<progress.str()<<std::flush_emit;
+            next_progress_+=options.progress_every;
+        }
+    }
+}
+
+void Process::stop_and_join_workers() {
+    if(!options.multithreaded)return;
+    std::vector<std::thread> to_join;
+    {
+        std::lock_guard g(api_mutex_);
+        exited_=true;
+        mt_exited_.store(true,std::memory_order_release);
+        sync_cv_.notify_all();
+        for(auto& [h,w]:workers_) {
+            (void)h;
+            if(w->host_thread.joinable())to_join.push_back(std::move(w->host_thread));
+        }
+        for(auto& t:retired_threads_)if(t.joinable())to_join.push_back(std::move(t));
+        retired_threads_.clear();
+    }
+    for(auto& t:to_join)if(t.joinable())t.join();
+    budget=mt_budget_.load(std::memory_order_relaxed);
+    executed_instructions=mt_executed_instructions_.load(std::memory_order_relaxed);
+}
+
+void Process::worker_thread_main(U32 handle,Worker& worker) {
+    try {
+        {
+            std::unique_lock lock(api_mutex_);
+            while(!exited_ && worker.suspensions>0)sync_cv_.wait(lock);
+            if(!exited_ && !worker.attached) {
+                worker.attached=true;
+                swap_active_slot(handle);
+                current_worker_=handle;
+                try {
+                    run_module_callbacks(2);
+                    if(!exited_)run_tls_callbacks(2);
+                } catch(...) {
+                    current_worker_=0;
+                    swap_active_slot(handle);
+                    throw;
+                }
+                current_worker_=0;
+                swap_active_slot(handle);
+            }
+        }
+        const U32 quantum=options.worker_quantum?options.worker_quantum:2048u;
+        while(!mt_exited_.load(std::memory_order_acquire) &&
+              !worker.exit_requested.load(std::memory_order_acquire) &&
+              worker.context.eip!=WORKER_RETURN) {
+            if(worker.suspensions_atomic.load(std::memory_order_acquire)>0) {
+                std::unique_lock lock(api_mutex_);
+                while(!exited_ && worker.suspensions>0)sync_cv_.wait(lock);
+                continue;
+            }
+            const U32 eip=worker.context.eip;
+            if(eip>=0xf0000000u && eip<next_thunk_) {
+                (void)mt_checkout_budget(1u,eip);
+                std::lock_guard lock(api_mutex_);
+                if(exited_)break;
+                swap_active_slot(handle);
+                current_worker_=handle;
+                try {
+                    if(!worker.settings.com_calls.empty() && !worker.settings.com_apartment_threaded)
+                        (void)pump_guest_apartment();
+                    if(dispatch_api())worker.previous_pc.reset();
+                } catch(GuestFault& fault) {
+                    record_fault(fault);
+                    current_worker_=0;
+                    swap_active_slot(handle);
+                    throw;
+                } catch(...) {
+                    current_worker_=0;
+                    swap_active_slot(handle);
+                    throw;
+                }
+                current_worker_=0;
+                swap_active_slot(handle);
+                continue;
+            }
+            std::uint64_t local_budget=mt_checkout_budget(quantum,eip);
+            PageSliceRun slice{};
+            slice.limit=unsigned(std::min<std::uint64_t>(local_budget,quantum));
+            bool translated=true;
+            try {
+                if(slice_step_ && slice.limit>1u) {
+                    slice_step_(worker.context,memory,local_budget,slice);
+                    translated=slice.completed!=0;
+                } else {
+                    const U32 before=worker.context.eip;
+                    translated=step_(worker.context,memory,local_budget);
+                    if(translated){slice.completed=1;slice.last_pc=before;}
+                }
+            } catch(const GuestFault& fault) {
+                mt_return_budget(local_budget);
+                if(slice.completed) {
+                    worker.previous_pc=slice.last_pc;
+                    mt_record_slice(slice.last_pc,worker.id,slice.completed);
+                }
+                std::lock_guard lock(api_mutex_);
+                swap_active_slot(handle);
+                current_worker_=handle;
+                const auto fault_pc=slice.completed?cpu.eip:eip;
+                auto& thread=worker.settings;
+                const auto guard=thread.stack_guard,sp=cpu.r[ESP];
+                const auto access=fault.memory_access;
+                const bool stack_ovf=fault.kind==FaultKind::memory && guard && !thread.stack_guard_consumed &&
+                    !state().callback_depth && !thread.seh_dispatch_active && cpu.fs_valid &&
+                    (access&(Memory::Read|Memory::Write)) && !(access&Memory::Execute) &&
+                    fault.address>=guard && fault.address-guard<Memory::PAGE &&
+                    sp>=guard && sp-guard<2*Memory::PAGE;
+                if(stack_ovf) {
+                    try {
+                        const auto emergency=guard-U32(stack_emergency-Memory::PAGE);
+                        memory.protect(emergency,stack_emergency,Memory::Read|Memory::Write);
+                        memory.store(cpu.fs_base+8,emergency,32);
+                        thread.stack_guard_consumed=true;
+                        cpu.eip=fault_pc;
+                        dispatch_guest_stack_overflow(*this,fault);
+                        worker.previous_pc.reset();
+                    } catch(GuestFault& inner) {
+                        record_fault(inner);
+                        current_worker_=0;
+                        swap_active_slot(handle);
+                        throw;
+                    } catch(...) {
+                        current_worker_=0;
+                        swap_active_slot(handle);
+                        throw;
+                    }
+                    current_worker_=0;
+                    swap_active_slot(handle);
+                    continue;
+                }
+                auto recorded=fault;
+                record_fault(recorded);
+                current_worker_=0;
+                swap_active_slot(handle);
+                throw recorded;
+            }
+            mt_return_budget(local_budget);
+            if(slice.completed) {
+                worker.previous_pc=slice.last_pc;
+                mt_record_slice(slice.last_pc,worker.id,slice.completed);
+            }
+            if(!translated) {
+                std::lock_guard lock(api_mutex_);
+                swap_active_slot(handle);
+                current_worker_=handle;
+                GuestFault fault(FaultKind::untranslated,eip,"untranslated worker instruction");
+                fault.previous_guest_pc=worker.previous_pc;
+                record_fault(fault);
+                current_worker_=0;
+                swap_active_slot(handle);
+                throw fault;
+            }
+        }
+        std::lock_guard lock(api_mutex_);
+        if(!exited_ && (worker.exit_code || worker.context.eip==WORKER_RETURN)) {
+            swap_active_slot(handle);
+            current_worker_=handle;
+            try {
+                const bool returned=!worker.exit_code.has_value();
+                if(returned)worker.exit_code=worker.crt_basic?0u:cpu.r[EAX];
+                if(worker.crt_basic && (returned || worker.close_crt_handle)) {
+                    const auto flags=state().handle_flags.find(handle);
+                    if(flags==state().handle_flags.end() || !(flags->second&guest_handle_protect_flag)) {
+                        worker.handle_open=false;
+                        state().handle_flags.erase(handle);
+                    }
+                }
+                run_tls_callbacks(3);
+                if(!exited_)run_module_callbacks(3);
+                if(gui_)gui_->thread_exited(worker.id);
+                state().abandon_mutexes(worker.id);
+                state().user_apcs.erase(worker.id);
+                discard_lifted_returns();
+            } catch(...) {
+                current_worker_=0;
+                swap_active_slot(handle);
+                worker.running=false;
+                worker.finished=true;
+                --live_workers_;
+                mt_live_workers_.fetch_sub(1,std::memory_order_acq_rel);
+                sync_cv_.notify_all();
+                throw;
+            }
+            current_worker_=0;
+            swap_active_slot(handle);
+        }
+        worker.running=false;
+        worker.finished=true;
+        --live_workers_;
+        mt_live_workers_.fetch_sub(1,std::memory_order_acq_rel);
+        for(const auto base:worker.regions)memory.release(base);
+        worker.regions.clear();
+        sync_cv_.notify_all();
+    } catch(...) {
+        std::lock_guard lock(api_mutex_);
+        if(!mt_exception_)mt_exception_=std::current_exception();
+        exited_=true;
+        mt_exited_.store(true,std::memory_order_release);
+        worker.running=false;
+        if(!worker.finished) {
+            worker.finished=true;
+            --live_workers_;
+            mt_live_workers_.fetch_sub(1,std::memory_order_acq_rel);
+        }
+        sync_cv_.notify_all();
+    }
+}
+
+U32 Process::run_multithreaded() {
+    {
+        std::lock_guard lock(api_mutex_);
+        if(tls_callback_state_==TlsCallbackState::pending) {
+            tls_callback_state_=TlsCallbackState::attaching;
+            run_module_callbacks(1);
+            if(!exited_)run_tls_callbacks(1);
+            if(!exited_)tls_callback_state_=TlsCallbackState::attached;
+        }
+        swap_active_slot(0);
+    }
+    std::optional<U32> previous_pc;
+    const U32 quantum=options.worker_quantum?options.worker_quantum:2048u;
+    try {
+        while(!mt_exited_.load(std::memory_order_acquire) && main_slot_.context.eip!=PROCESS_RETURN) {
+            const U32 eip=main_slot_.context.eip;
+            if(eip>=0xf0000000u && eip<next_thunk_) {
+                (void)mt_checkout_budget(1u,eip);
+                std::lock_guard lock(api_mutex_);
+                if(exited_)break;
+                swap_active_slot(0);
+                current_worker_=0;
+                try {
+                    if(!main_thread_settings_.com_calls.empty() && !main_thread_settings_.com_apartment_threaded)
+                        (void)pump_guest_apartment();
+                    if(dispatch_api())previous_pc.reset();
+                } catch(...) {
+                    swap_active_slot(0);
+                    throw;
+                }
+                swap_active_slot(0);
+                continue;
+            }
+            std::uint64_t local_budget=mt_checkout_budget(quantum,eip);
+            PageSliceRun slice{};
+            slice.limit=unsigned(std::min<std::uint64_t>(local_budget,quantum));
+            bool translated=true;
+            try {
+                if(slice_step_ && slice.limit>1u) {
+                    slice_step_(main_slot_.context,memory,local_budget,slice);
+                    translated=slice.completed!=0;
+                } else {
+                    const U32 before=main_slot_.context.eip;
+                    translated=step_(main_slot_.context,memory,local_budget);
+                    if(translated){slice.completed=1;slice.last_pc=before;}
+                }
+            } catch(const GuestFault& fault) {
+                mt_return_budget(local_budget);
+                if(slice.completed) {
+                    previous_pc=slice.last_pc;
+                    mt_record_slice(slice.last_pc,1u,slice.completed);
+                }
+                std::lock_guard lock(api_mutex_);
+                swap_active_slot(0);
+                current_worker_=0;
+                const auto fault_pc=slice.completed?cpu.eip:eip;
+                auto& thread=main_thread_settings_;
+                const auto guard=thread.stack_guard,sp=cpu.r[ESP];
+                const auto access=fault.memory_access;
+                const bool stack_ovf=fault.kind==FaultKind::memory && guard && !thread.stack_guard_consumed &&
+                    !state().callback_depth && !thread.seh_dispatch_active && cpu.fs_valid &&
+                    (access&(Memory::Read|Memory::Write)) && !(access&Memory::Execute) &&
+                    fault.address>=guard && fault.address-guard<Memory::PAGE &&
+                    sp>=guard && sp-guard<2*Memory::PAGE;
+                if(stack_ovf) {
+                    try {
+                        const auto emergency=guard-U32(stack_emergency-Memory::PAGE);
+                        memory.protect(emergency,stack_emergency,Memory::Read|Memory::Write);
+                        memory.store(cpu.fs_base+8,emergency,32);
+                        thread.stack_guard_consumed=true;
+                        cpu.eip=fault_pc;
+                        dispatch_guest_stack_overflow(*this,fault);
+                        previous_pc.reset();
+                    } catch(...) {
+                        swap_active_slot(0);
+                        throw;
+                    }
+                    swap_active_slot(0);
+                    continue;
+                }
+                auto recorded=fault;
+                record_fault(recorded);
+                swap_active_slot(0);
+                throw recorded;
+            }
+            mt_return_budget(local_budget);
+            if(slice.completed) {
+                previous_pc=slice.last_pc;
+                mt_record_slice(slice.last_pc,1u,slice.completed);
+            }
+            if(!translated) {
+                std::lock_guard lock(api_mutex_);
+                swap_active_slot(0);
+                current_worker_=0;
+                GuestFault fault(FaultKind::untranslated,eip,"untranslated instruction target");
+                fault.previous_guest_pc=previous_pc;
+                record_fault(fault);
+                swap_active_slot(0);
+                throw fault;
+            }
+        }
+        {
+            std::lock_guard lock(api_mutex_);
+            swap_active_slot(0);
+            current_worker_=0;
+            if(!exited_)exit(cpu.r[EAX]);
+        }
+    } catch(...) {
+        stop_and_join_workers();
+        throw;
+    }
+    stop_and_join_workers();
+    if(mt_exception_)std::rethrow_exception(mt_exception_);
+    return exit_code_;
 }
 
 U32 Process::run() {
     if(!loaded_)throw std::runtime_error("no loaded image");
     if(tls_callback_state_==TlsCallbackState::attaching || tls_callback_state_==TlsCallbackState::detaching)
         throw std::runtime_error("cannot resume an interrupted TLS callback sequence");
+    if(options.multithreaded)return run_multithreaded();
     if(tls_callback_state_==TlsCallbackState::pending) {
         tls_callback_state_=TlsCallbackState::attaching;
         run_module_callbacks(1);
@@ -1658,6 +2130,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                 if(!hot_step || hot_entries.empty())throw std::runtime_error("runner has no generated hot blocks");
                 options.run_hot_blocks=true;continue;
             }
+            if(arg=="--multithreaded"){options.multithreaded=true;continue;}
             if(n+1>=argc)throw std::runtime_error("missing option value");const std::string value=argv[++n];
             if(arg=="--root")options.data_root=value;else if(arg=="--profile-root")options.profile_root=value;else if(arg=="--capture-present-dir")options.capture_present_dir=value;else if(arg=="--report")report_path=value;else if(arg=="--command-line")options.command_line=value;
             else if(arg=="--capture-present-every") {

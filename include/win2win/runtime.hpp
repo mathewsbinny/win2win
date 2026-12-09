@@ -29,6 +29,8 @@ struct Cpu {
     void* lifted_observer_context{};
     U32 attributed_lifted_entry{};
     U32 pending_lifted_thunk{},pending_lifted_continuation{};
+    U32 thread_id{1};
+    unsigned callback_depth{};
     std::array<std::uint16_t,6> segment_selectors{};
 };
 struct FlagState { U32 flags{}, defined_flags{}; };

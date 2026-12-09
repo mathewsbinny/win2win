@@ -8,12 +8,17 @@
 #include "win2win/waveaudio.hpp"
 #include "win2win/winsock.hpp"
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <exception>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <deque>
 #include <filesystem>
 #include <iosfwd>
+#include <thread>
 #include <tuple>
 #include <set>
 namespace wr {
@@ -34,6 +39,7 @@ struct ProcessOptions {
     U32 wait_budget_ms{1000},diagnostics_ms{},guest_processor_count{1},worker_quantum{1};
     bool allow_registry_write{false};
     bool run_hot_blocks{false};
+    bool multithreaded{false};
     std::set<std::string> trace_apis;
     std::set<U32> first_hit_addresses;
     std::set<U32> indirect_trace_sites;
@@ -167,10 +173,32 @@ private:
     U32 exit_code_{};
     TlsCallbackState tls_callback_state_{TlsCallbackState::pending};
     struct Worker;
+    struct ThreadSlot {
+        Cpu context;
+        U32 last_error{};
+        std::map<U32,U32> tls;
+        unsigned callback_depth{};
+    };
+    ThreadSlot main_slot_;
+    mutable std::mutex api_mutex_;
+    mutable std::mutex observer_mutex_;
+    std::condition_variable sync_cv_;
+    std::atomic<std::uint64_t> mt_budget_{},mt_executed_instructions_{};
+    std::atomic<bool> mt_exited_{false};
+    std::atomic<std::size_t> mt_live_workers_{0};
+    std::exception_ptr mt_exception_;
+    std::vector<std::thread> retired_threads_;
     std::map<U32,std::unique_ptr<Worker>> workers_;
     U32 current_worker_{},last_scheduled_worker_{},next_thread_id_{2};
     std::size_t live_workers_{};
     U32 parked_poll_counter_{};
+    void swap_active_slot(U32 worker_handle);
+    std::uint64_t mt_checkout_budget(U32 max_chunk,U32 pc);
+    void mt_return_budget(std::uint64_t unused);
+    void mt_record_slice(U32 pc,U32 thread_id,unsigned completed);
+    void worker_thread_main(U32 handle,Worker& worker);
+    U32 run_multithreaded();
+    void stop_and_join_workers();
     struct StaticTls {
         U32 module{},slot{},callbacks{};
         std::vector<std::uint8_t> initial;
@@ -231,8 +259,11 @@ public:
                  std::optional<U32> frame_ebp={},std::optional<SehSetup> seh={});
     U32 run();
     void exit(U32 code,bool notify_tls=true);
-    bool exited() const{return exited_;}
-    bool has_live_guest_workers() const{return live_workers_!=0;}
+    bool exited() const{return options.multithreaded?mt_exited_.load(std::memory_order_acquire):exited_;}
+    bool is_multithreaded() const noexcept{return options.multithreaded;}
+    void notify_sync();
+    void wait_multithreaded(std::chrono::steady_clock::time_point until);
+    bool has_live_guest_workers() const{return options.multithreaded?mt_live_workers_.load(std::memory_order_acquire)!=0:live_workers_!=0;}
     bool has_runnable_guest_worker() const;
     U32 create_guest_thread(U32 entry,U32 argument,U32 stack_size,bool suspended,U32 id_output,
                             bool crt_basic=false);
