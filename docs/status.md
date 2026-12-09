@@ -6,31 +6,32 @@ mode; target binaries and identifying build details remain local.
 
 Actual private-target execution on native Windows now reaches and interactively
 navigates the **live Battlefield: Bad Company 2 Main Menu** across all top-level
-tabs, submenus, and persistent settings (full singleplayer gameplay is not yet
-claimed playable). The latest completed BFBC2 checkpoints (`12,984` validated
-seeds across `BFBC2Game.exe` + `binkw32.dll`, **`1,766,757` admitted
-instructions** with **`0` unsupported sites**) create a native window in
-**3–6 s**, reach their first live D3D11 `IDXGISwapChain::Present` in **22–26 s**
-(**~38× faster** than pre-Tier-1), clear `LOADING` in **2.2 min** (`133–142 s`
-under **`--multithreaded`**, -31% vs cooperative mode), decode and render **both
-full-screen `1024×768` Bink HD intro movies** (`ea_logo_hd.res`: `EA™` →
-`DICE™` → `FROSTBITE™`, and `dolby_hd.res`: `DD DOLBY DIGITAL`) entirely through
-statically recompiled `binkw32.dll` + `BFBC2Game.exe`, render the full
-`BATTLEFIELD: BAD COMPANY 2` title screen, and run the **live, interactive
-Scaleform GFx Main Menu** across **59.79 billion translated guest instructions**,
-**22.69M–25.87M API calls**, **7,004 D3D11 `Present`s**, **99,185
-`ID3D11DeviceContext::Draw` calls**, and **1,045 `Texture2D`s** with **zero
-crashes, deadlocks, or data races** in both cooperative and **`--multithreaded`**
-modes. Live mouse interaction has been visually and functionally verified through
-**`OPTIONS → SETTINGS`** (full controls/video/audio/gameplay/VOIP panel,
-including live **`COLOR BLIND`** checkbox toggle persisted to
+tabs, submenus, persistent settings, and Vietnam DLC modal, and enters **Mission
+1 ("Operation Aurora")** level loading (full playable 3D gameplay is not yet
+claimed). The latest completed BFBC2 checkpoint (Checkpoint 1777: **`24,166`
+validated seeds** across `BFBC2Game.exe` + `binkw32.dll`, **`2,759,043` admitted
+instructions** with **`0` unsupported sites** and **`0` diagnostics**) creates a
+native window in **3–6 s**, reaches its first live D3D11
+`IDXGISwapChain::Present` in **22–28 s** (**~38× faster** than pre-Tier-1),
+clears `LOADING` in **2.2–3.0 min** under **`--multithreaded`**, decodes and
+renders **both full-screen `1024×768` Bink HD intro movies** (`ea_logo_hd.res`:
+`EA™` → `DICE™` → `FROSTBITE™`, and `dolby_hd.res`: `DD DOLBY DIGITAL`) entirely
+through statically recompiled `binkw32.dll` + `BFBC2Game.exe`, renders the full
+`BATTLEFIELD: BAD COMPANY 2` title screen, and runs the **live, interactive
+Scaleform GFx Main Menu** across **63.82 billion translated guest instructions**
+(**80,452** D3D11 `Draw` calls) with **zero crashes, deadlocks, or data races**
+in both cooperative and **`--multithreaded`** modes. Live mouse interaction has
+been visually and functionally verified through **`OPTIONS → SETTINGS`**
+(including live **`COLOR BLIND`** checkbox toggle persisted to
 `GameSettings.ini` as `ColorBlindMode=1` alongside `settings.ini` and
 `GameSettings.bin` in `--profile-root`), **`OPTIONS → ON FOOT`** (full keyboard/
 mouse/joystick keybindings table), **`EXTRAS → CREDITS`**, **`MULTIPLAYER`**
-dropdown (zero hangs under `WIN2WIN_OFFLINE=1`), and **`SINGLEPLAYER → NEW
-CAMPAIGN → SELECT DIFFICULTY`** (`EASY`/`NORMAL`/`HARD` + **`> START`**).
-Vietnam DLC alternate menu verification and playable singleplayer Mission 1
-("Operation Aurora") are in progress.
+dropdown (zero hangs under `WIN2WIN_OFFLINE=1`), **`> VIETNAM`** DLC modal
+(`CONNECTING` + `> CANCEL`), and **`SINGLEPLAYER → NEW CAMPAIGN → SELECT
+DIFFICULTY → > START`** entering **Operation Aurora** (`59.96B` instructions,
+`53,859` D3D11 `Draw`s, `916` `CreateTexture2D`s; cleared `0x00adfb30` and
+reached `.data` callback `0x00c702e0`, with `+563` `.data` callback &
+`Frostbite::Server` seeds validated for Checkpoint 1778).
 
 ## Recent architecture, CFG, and runtime improvements
 
@@ -111,7 +112,34 @@ Vietnam DLC alternate menu verification and playable singleplayer Mission 1
   `WM_MOUSEACTIVATE`, `WM_APPCOMMAND`, `WM_*UISTATE`, `WM_INITMENU`/`WM_MENU*`,
   and `WM_SETTINGCHANGE`; and added `--profile-root` for isolated writable
   guest profile storage while keeping `--root` strictly read-only.
-- **Verification:** Full native Windows CTest suite passes (`20/20`).
+  - *Tier 3B Register Promotion (`wr::FastCpu`) & Flat 4 GB Virtual Memory
+    Arena (`wr::FlatMem`):* Promoted `eax..edi`, `eip`, and `flags` into
+    non-escaping local `wr::FastCpu` registers inside `code_page_<N>_slice`
+    (with exception-safe `FastCpuSync` / `FullCpuScope`), added a contiguous
+    4 GiB virtual arena (`src/memory_arena.cpp` using `VirtualAlloc` on Windows
+    x64 / `mmap` on POSIX x64) with a 1 MiB L1-cached `flat_perms_` table,
+    hoisted `wr::FlatMem fm(m)` into lifted slices, and added lock-free
+    `flat_arena_` fast paths to `copy_in`, `copy_out`, and `fill` (SSE 16-byte
+    loads/stores and `REP STOS`).
+  - *Enhanced CFG Discovery & Guest-VA Hook Registry:* Extended `src/cfg.cpp`
+    switch-table bound tracking to follow `MOV`/`MOVZX` register copies,
+    8/16-bit and memory-slot `CMP` guards, and `jump_direct` merges; extended
+    constructor vtable recovery to aligned subobject offsets, up to 128 slots,
+    and 1-slot MSVC RTTI-backed vtables; added a PE `.reloc` read-only
+    code-pointer sweep (`IMAGE_REL_BASED_HIGHLOW`); and added a zero-overhead
+    opt-in guest-VA function hook registry (`register_guest_hook`,
+    `unregister_guest_hook`, `return_from_guest_hook`) in `wr::Process`
+    supporting both single-threaded and `--multithreaded` execution.
+  - *Semantic Reconstruction & Whole-Function Unicorn Differential Testing:*
+    Added `tools/semantic_rtti.py` and wired `--with-rtti` / `--with-strings`
+    into `tools/build_function_index.py` (reconstructing MSVC RTTI + Frostbite
+    `typeinfo`/`fieldinf` vtables, inheritance, and struct field layouts, plus
+    source-string xrefs and section-guarded majority-voted `__FILE__` contiguity
+    interpolation). Added `--diff-function <spec.txt> <out.json>` batch mode in
+    `src/runtime/process.cpp` and `tools/diff_unicorn.py` to fuzz whole lifted
+    functions side-by-side against Unicorn (QEMU x86) on GPRs, defined EFLAGS,
+    `xmm0..xmm7`, and dirty stack/scratch memory bytes.
+- **Verification:** Full native Windows CTest suite passes (**`21/21`**).
 
 The optional ReAgent control-plane integration now imports Win2Win function
 indexes and CFG evidence without relabeling lifted code as decompiler output. It
