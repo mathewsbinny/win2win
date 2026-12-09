@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 
 import compile_trace_profile as trace_profile
+import semantic_rtti
 
 
 def load(path: Path | None) -> dict | None:
@@ -15,7 +16,7 @@ def load(path: Path | None) -> dict | None:
 
 
 def build_index(image: Path, cfg: dict, coverage: dict | None = None,
-                trace: dict | None = None) -> dict:
+                trace: dict | None = None, include_rtti: bool = False) -> dict:
     if cfg.get('schema') != 'win2win.cfg.v1':
         raise ValueError('unknown CFG schema')
     if coverage is not None and coverage.get('schema') != 'win2win.coverage.v1':
@@ -64,6 +65,10 @@ def build_index(image: Path, cfg: dict, coverage: dict | None = None,
         if len(matches) != 1:
             raise ValueError('coverage image identity does not match the local PE image')
         coverage_image = matches[0]
+    rtti_data = semantic_rtti.scan_msvc_rtti(image) if include_rtti else None
+    rtti_owners = semantic_rtti.build_method_owner_map(rtti_data) if rtti_data else {}
+    if rtti_owners:
+        candidates.update(va for va in rtti_owners if base <= va < limit)
     ordered = sorted(candidates)
     callers: dict[int, set[int]] = {address: set() for address in ordered}
     for edge in cfg.get('edges', []):
@@ -91,23 +96,32 @@ def build_index(image: Path, cfg: dict, coverage: dict | None = None,
         if address in roots: sources.append('root')
         if address in cfg_candidates: sources.append('cfg')
         if address in trace_hits: sources.append('trace')
+        if address in rtti_owners: sources.append('rtti')
         if blockers[address]: status = 'unsupported-instruction'
         elif address not in instructions: status = 'candidate-only'
         else: status = 'admitted'
-        functions.append({'rva': address - base, 'preferred_va': address, 'sources': sources,
-                          'trace_hits': trace_hits.get(address, 0),
-                          'callers': sorted(callers[address]), 'range_end': end,
-                          'admitted_instructions': admitted, 'translation_status': status,
-                          'blocking_forms': sorted(blockers[address], key=lambda row: (row['address'], row['form'], row['reason']))})
+        fn_row = {'rva': address - base, 'preferred_va': address, 'sources': sources,
+                  'trace_hits': trace_hits.get(address, 0),
+                  'callers': sorted(callers[address]), 'range_end': end,
+                  'admitted_instructions': admitted, 'translation_status': status,
+                  'blocking_forms': sorted(blockers[address], key=lambda row: (row['address'], row['form'], row['reason']))}
+        if address in rtti_owners:
+            fn_row['semantic_owners'] = rtti_owners[address]
+        functions.append(fn_row)
     entry_rows = [{'rva': address - base, 'preferred_va': address,
                    'trace_hits': hits, 'admitted': True,
                    'classification': 'trace-entry-not-static-function'}
                   for address, hits in sorted(trace_entries.items())]
-    return {'schema': 'win2win.function-index.v1', 'image_sha256': sha,
-            'preferred_image_base': base, 'image_size': image_size,
-            'function_count': len(functions), 'functions': functions,
-            'trace_entry_count': len(entry_rows), 'trace_entries': entry_rows,
-            'range_note': 'Candidate boundaries are evidence, not proven function extents.'}
+    result = {'schema': 'win2win.function-index.v1', 'image_sha256': sha,
+              'preferred_image_base': base, 'image_size': image_size,
+              'function_count': len(functions), 'functions': functions,
+              'trace_entry_count': len(entry_rows), 'trace_entries': entry_rows,
+              'range_note': 'Candidate boundaries are evidence, not proven function extents.'}
+    if rtti_data is not None:
+        result['rtti_vtable_count'] = rtti_data['vtable_count']
+        result['rtti_namespaces'] = rtti_data['namespaces']
+        result['rtti_vtables'] = rtti_data['vtables']
+    return result
 
 
 def main() -> int:
@@ -116,11 +130,14 @@ def main() -> int:
     parser.add_argument('--cfg', type=Path, required=True)
     parser.add_argument('--coverage', type=Path)
     parser.add_argument('--trace', type=Path)
+    parser.add_argument('--with-rtti', action='store_true',
+                        help='Attach MSVC RTTI and Frostbite typeinfo class/vtable semantic labels')
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
     result = build_index(args.image.resolve(strict=True), load(args.cfg.resolve(strict=True)),
                          load(args.coverage.resolve(strict=True)) if args.coverage else None,
-                         load(args.trace.resolve(strict=True)) if args.trace else None)
+                         load(args.trace.resolve(strict=True)) if args.trace else None,
+                         include_rtti=args.with_rtti)
     trace_profile.write_json_atomic(args.out, result)
     print(f"function index: {result['function_count']} candidates")
     return 0
