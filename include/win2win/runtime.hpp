@@ -33,6 +33,32 @@ struct Cpu {
     unsigned callback_depth{};
     std::array<std::uint16_t,6> segment_selectors{};
 };
+struct FastCpu {
+    std::array<U32,8> r;
+    U32 eip, flags, defined_flags, fs_base, gs_base;
+    bool fs_valid, gs_valid;
+    explicit FastCpu(const Cpu& c) noexcept
+        : r(c.r), eip(c.eip), flags(c.flags), defined_flags(c.defined_flags),
+          fs_base(c.fs_base), gs_base(c.gs_base), fs_valid(c.fs_valid), gs_valid(c.gs_valid) {}
+    void flush_to(Cpu& c) const noexcept {
+        c.r=r; c.eip=eip; c.flags=flags; c.defined_flags=defined_flags;
+    }
+    void reload_from(const Cpu& c) noexcept {
+        r=c.r; eip=c.eip; flags=c.flags; defined_flags=c.defined_flags;
+        fs_base=c.fs_base; gs_base=c.gs_base; fs_valid=c.fs_valid; gs_valid=c.gs_valid;
+    }
+};
+struct FastCpuSync {
+    Cpu& dst;
+    FastCpu& src;
+    ~FastCpuSync() noexcept { src.flush_to(dst); }
+};
+struct FullCpuScope {
+    Cpu& dst;
+    FastCpu& src;
+    FullCpuScope(Cpu& d,FastCpu& f) noexcept : dst(d), src(f) { src.flush_to(dst); }
+    ~FullCpuScope() noexcept { src.reload_from(dst); }
+};
 struct FlagState { U32 flags{}, defined_flags{}; };
 // Generated only at statically relevant control transfers and lifted exports.
 inline void observe_lifted(Cpu& cpu,LiftedTransfer kind,U32 location,U32 continuation=0) {
@@ -45,15 +71,18 @@ inline void observe_lifted_jump(Cpu& cpu,U32 slot,U32 thunk) {
 }
 using External=bool(*)(Cpu&,Memory&,void*);
 constexpr U32 DF=0x400;
-inline U32 segment_address(const Cpu& s,U32 offset,unsigned segment) {
+template<class State>
+inline U32 segment_address(const State& s,U32 offset,unsigned segment) {
     if(!segment)return offset;
     if(segment==1 && s.fs_valid)return s.fs_base+offset;
     if(segment==2 && s.gs_valid)return s.gs_base+offset;
     throw GuestFault(FaultKind::unsupported,s.eip,"uninitialized guest segment");
 }
 inline U32 mask(unsigned width) { if(width!=8 && width!=16 && width!=32)throw std::runtime_error("unsupported integer width");return width==32?0xffffffffu:(U32(1)<<width)-1; }
-inline U32 reg(const Cpu& s,unsigned index,unsigned width=32,unsigned shift=0) { return (s.r.at(index)>>shift)&mask(width); }
-inline void set_reg(Cpu& s,unsigned index,U32 value,unsigned width=32,unsigned shift=0) { const auto m=mask(width)<<shift;s.r.at(index)=(s.r.at(index)&~m)|((value<<shift)&m); }
+template<class State>
+inline U32 reg(const State& s,unsigned index,unsigned width=32,unsigned shift=0) { return (s.r.at(index)>>shift)&mask(width); }
+template<class State>
+inline void set_reg(State& s,unsigned index,U32 value,unsigned width=32,unsigned shift=0) { const auto m=mask(width)<<shift;s.r.at(index)=(s.r.at(index)&~m)|((value<<shift)&m); }
 inline U32 sign_extend(U32 v,unsigned width) { v&=mask(width);const U32 sign=U32(1)<<(width-1);return (v^sign)-sign; }
 inline U32 szp(U32 value,unsigned width) {
     value&=mask(width);
@@ -84,13 +113,17 @@ inline U32 incdec(State& s,U32 a,unsigned width,bool decrement) {
     const auto r=decrement?sub(s,a,1,width):add(s,a,1,width);
     s.flags=(s.flags&~CF)|carry;s.defined_flags=(s.defined_flags&~CF)|defined;return r;
 }
-inline void push(Cpu& s,Memory& m,U32 v,unsigned width=32) { const auto p=s.r[ESP]-width/8;m.store(p,v,width);s.r[ESP]=p; }
-inline U32 pop(Cpu& s,Memory& m,unsigned width=32) { const auto v=m.load(s.r[ESP],width);s.r[ESP]+=width/8;return v; }
-inline U32 pushfd_image(const Cpu& s) {
+template<class State>
+inline void push(State& s,Memory& m,U32 v,unsigned width=32) { const auto p=s.r[ESP]-width/8;m.store(p,v,width);s.r[ESP]=p; }
+template<class State>
+inline U32 pop(State& s,Memory& m,unsigned width=32) { const auto v=m.load(s.r[ESP],width);s.r[ESP]+=width/8;return v; }
+template<class State>
+inline U32 pushfd_image(const State& s) {
     // PUSHFD exposes a 32-bit image, forces reserved bit 1, and clears RF/VM.
     return (s.flags|2u)&~0x30000u;
 }
-inline void popfd_image(Cpu& s,U32 value) {
+template<class State>
+inline void popfd_image(State& s,U32 value) {
     // The recompiled guest runs at user privilege. IF/IOPL, VM, VIF and VIP
     // therefore remain protected; RF is not set by POPFD. ID stays writable so
     // the standard CPUID-presence probe behaves like an IA-32 user process.

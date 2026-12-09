@@ -1391,6 +1391,7 @@ void install_win32(Process& p) {
 #endif
         }
         const auto path=resolve_guest_path(q,std::move(name));
+        if(skip_intro_movie_path(path)){q.set_error(2);return 0xffffffffu;}
         auto access=arg(q,1),share=arg(q,2),security=arg(q,3),creation=arg(q,4),flags=arg(q,5),templ=arg(q,6);
         constexpr U32 normal_attribute=0x00000080u, sequential_scan=0x08000000u, overlapped_flag=0x40000000u;
         if(security || templ || flags&~(normal_attribute|sequential_scan|overlapped_flag) ||
