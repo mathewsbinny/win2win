@@ -52,7 +52,8 @@ inline U32 double_shift_at(State& s,U32 eip,U32 a,U32 b,U32 count,unsigned w,boo
     else s.defined_flags&=~OF;
     return result;
 }
-inline U32 double_shift(Cpu& s,U32 a,U32 b,U32 count,unsigned w,bool right) {
+template<class State>
+inline U32 double_shift(State& s,U32 a,U32 b,U32 count,unsigned w,bool right) {
     return double_shift_at(s,s.eip,a,b,count,w,right);
 }
 template<class State>
@@ -65,7 +66,8 @@ inline U32 imul(State& s,U32 a,U32 b,unsigned w) {
     const auto product=signed_value(a,w)*signed_value(b,w);const U32 low=U32(product)&mask(w);
     multiply_flags(s,product!=signed_value(low,w));return low;
 }
-inline void multiply(Cpu& s,U32 b,unsigned w,bool is_signed) {
+template<class State>
+inline void multiply(State& s,U32 b,unsigned w,bool is_signed) {
     const U32 a=reg(s,EAX,w);
     const std::uint64_t product=is_signed?std::uint64_t(signed_value(a,w)*signed_value(b,w)):std::uint64_t(a)*(b&mask(w));
     const U32 low=U32(product)&mask(w),high=U32(product>>w)&mask(w);
@@ -73,7 +75,8 @@ inline void multiply(Cpu& s,U32 b,unsigned w,bool is_signed) {
     if(w==8)set_reg(s,EAX,U32(product),16);else {set_reg(s,EAX,low,w);set_reg(s,EDX,high,w);}
     multiply_flags(s,overflow);
 }
-inline void divide(Cpu& s,U32 divisor,unsigned w,bool is_signed) {
+template<class State>
+inline void divide(State& s,U32 divisor,unsigned w,bool is_signed) {
     divisor&=mask(w);if(!divisor)throw GuestFault(FaultKind::divide,s.eip,"division by zero");
     const std::uint64_t dividend=w==8?reg(s,EAX,16):(std::uint64_t(reg(s,EDX,w))<<w)|reg(s,EAX,w);
     U32 quotient{},remainder{};
@@ -94,14 +97,16 @@ inline void divide(Cpu& s,U32 divisor,unsigned w,bool is_signed) {
     else {set_reg(s,EAX,quotient,w);set_reg(s,EDX,remainder,w);}
     s.defined_flags&=~STATUS_FLAGS;
 }
-inline bool test_condition(const Cpu& s,unsigned cc) {
+template<class State>
+inline bool test_condition(const State& s,unsigned cc) {
     const bool c=s.flags&CF,z=s.flags&ZF,o=s.flags&OF,sign=s.flags&SF,p=s.flags&PF;
     switch(cc&15){case 0:return o;case 1:return !o;case 2:return c;case 3:return !c;
     case 4:return z;case 5:return !z;case 6:return c||z;case 7:return !(c||z);
     case 8:return sign;case 9:return !sign;case 10:return p;case 11:return !p;
     case 12:return sign!=o;case 13:return sign==o;case 14:return z||sign!=o;default:return !z&&sign==o;}
 }
-inline U32 scan(Cpu& s,U32 source,U32 old,unsigned w,bool reverse) {
+template<class State>
+inline U32 scan(State& s,U32 source,U32 old,unsigned w,bool reverse) {
     source&=mask(w);s.defined_flags=(s.defined_flags&~STATUS_FLAGS)|ZF;
     if(!source){s.flags|=ZF;return old;}// Architecturally undefined destination retained.
     s.flags&=~ZF;return reverse?31u-unsigned(std::countl_zero(source)):unsigned(std::countr_zero(source));

@@ -109,6 +109,7 @@ void install_file_path_apis(Process& p) {
 #endif
         return 1;});
     kernel(p,"GetFileAttributesA",1,[](auto& q){const auto path=guest_path(q,arg(q,0));
+        if(skip_intro_movie_path(path)){q.set_error(2);return 0xffffffffu;}
 #ifdef _WIN32
         const auto attrs=::GetFileAttributesW(path.c_str());if(attrs==INVALID_FILE_ATTRIBUTES)q.set_error(::GetLastError());return U32(attrs);
 #else

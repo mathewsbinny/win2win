@@ -157,4 +157,18 @@ inline std::filesystem::path guest_path(Process& process,U32 pointer,bool unicod
     return resolve_guest_path(process,guest_text(process,pointer,unicode,32768));
 }
 
+// Opt-in dev-only helper: when WIN2WIN_SKIP_INTRO_MOVIES=1 is set, hide
+// unskippable intro movie files so iterative testing can reach gameplay faster
+// while preserving unmodified Bink playback by default.
+inline bool skip_intro_movie_path(const std::filesystem::path& path) {
+    static const bool enabled=[] {
+        const char* value=std::getenv("WIN2WIN_SKIP_INTRO_MOVIES");
+        return value && value[0]=='1' && value[1]=='\0';
+    }();
+    if(!enabled)return false;
+    auto leaf=path.filename().string();
+    for(auto& c:leaf)c=char(std::tolower(static_cast<unsigned char>(c)));
+    return leaf=="ea_logo_hd.res" || leaf=="dolby_hd.res";
+}
+
 }

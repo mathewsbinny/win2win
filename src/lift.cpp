@@ -991,6 +991,19 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                 if(in_page(page,pi.next))goto_targets.insert(pi.next);
             }
         }
+        const auto needs_full_cpu=[](const std::string& b)->bool {
+            static constexpr std::array<std::string_view,17> markers={
+                "s.fp","s.segment_selectors","s.trace_indirect","s.pending_lifted",
+                "observe_lifted","cmpxchg8b","string_op","cpuid","rdtsc",
+                "x87_","sse_","mmx_","cmpps","pshufd","shufps","stream_xmm","fp_"
+            };
+            for(const auto marker:markers)if(b.find(marker)!=std::string::npos)return true;
+            return false;
+        };
+        const auto emit_body=[&](const std::string& b)->std::string {
+            if(needs_full_cpu(b))return "{wr::FullCpuScope _fc(cpu_out,s);auto& s=cpu_out;"+b+"}";
+            return b;
+        };
         std::ostringstream body_stream;
         for(const auto& pi:insns) {
             const std::size_t word=pi.idx>>6;
@@ -1001,22 +1014,22 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                        <<"if(!fast || verified_epoch!=m.exec_epoch() || !(verified_bits["<<word<<"]&"<<bit_mask<<"ull))"
                        <<"verify_slow(m,fast,"<<number(pi.pc)<<','<<word<<','<<bit_mask<<"ull,{"<<pi.bytes_str<<"});\n";
             if(!pi.unsupported && pi.flow==Flow::conditional && pi.target) {
-                if(pi.observes_entry)body_stream<<"wr::observe_lifted(s,wr::LiftedTransfer::entry,"<<number(pi.pc)<<");\n";
+                if(pi.observes_entry)body_stream<<"{wr::FullCpuScope _fc(cpu_out,s);wr::observe_lifted(cpu_out,wr::LiftedTransfer::entry,"<<number(pi.pc)<<");}\n";
                 if(!pi.cond_prefix.empty())body_stream<<pi.cond_prefix<<"\n";
                 body_stream<<"const bool taken=("<<pi.cond_expr<<");s.eip=taken?"<<number(*pi.target)<<':'<<number(pi.next)<<";\n"
                            <<"run.last_pc="<<number(pi.pc)<<";if(++run.completed==run.limit)return;\n"
                            <<"if(taken){"<<(in_page(page,*pi.target)?"goto "+label_name(*pi.target)+";":"return;")
                            <<"}else{"<<(in_page(page,pi.next)?"goto "+label_name(pi.next)+";":"return;")<<"}\n}\n";
             } else if(!pi.unsupported && pi.flow==Flow::normal) {
-                body_stream<<pi.body_str<<"run.last_pc="<<number(pi.pc)<<";";
+                body_stream<<emit_body(pi.body_str)<<"run.last_pc="<<number(pi.pc)<<";";
                 if(in_page(page,pi.next))body_stream<<"if(++run.completed==run.limit)return;goto "<<label_name(pi.next)<<"; }\n";
                 else body_stream<<"++run.completed;return; }\n";
             } else if(!pi.unsupported && (pi.flow==Flow::jump || pi.flow==Flow::call) && pi.target) {
-                body_stream<<pi.body_str<<"run.last_pc="<<number(pi.pc)<<";";
+                body_stream<<emit_body(pi.body_str)<<"run.last_pc="<<number(pi.pc)<<";";
                 if(in_page(page,*pi.target))body_stream<<"if(++run.completed==run.limit)return;goto "<<label_name(*pi.target)<<"; }\n";
                 else body_stream<<"++run.completed;return; }\n";
             } else {
-                body_stream<<pi.body_str<<"run.last_pc="<<number(pi.pc)<<";if(++run.completed==run.limit || (s.eip>>12)!="<<page<<"u)return;break; }\n";
+                body_stream<<emit_body(pi.body_str)<<"run.last_pc="<<number(pi.pc)<<";if(++run.completed==run.limit || (s.eip>>12)!="<<page<<"u)return;break; }\n";
             }
         }
         const auto name="code_page_"+std::to_string(page);std::ostringstream source;
@@ -1033,7 +1046,9 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
               <<"if(fast){const auto epoch=m.exec_epoch();if(verified_epoch!=epoch){std::memset(verified_bits,0,sizeof(verified_bits));verified_epoch=epoch;}}\n"
               <<"if(wr::check_code_cached(m,pc,bytes) && fast)verified_bits[w]|=mask;}\n"
               <<"}\n"
-              <<"void "<<name<<"_slice(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n"
+              <<"void "<<name<<"_slice(wr::Cpu& cpu_out,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n"
+              <<"wr::FastCpu s(cpu_out);\n"
+              <<"wr::FastCpuSync _sync{cpu_out,s};\n"
               <<"const bool fast=m.is_fast_page_table();\n"
               <<"for(;;) {\n"
               <<"switch(s.eip) {\n"<<body_stream.str()<<"default:return;\n}}}\n"
