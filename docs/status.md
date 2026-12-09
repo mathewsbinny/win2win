@@ -4,24 +4,24 @@ Windows x64 is the primary target. A private target-derived executable has been
 generated, linked, and inspected as AMD64/PE32+. It was generated without partial
 mode; target binaries and identifying build details remain local.
 
-Actual private-target execution on native Windows is now verified, but no game
-is claimed playable. The latest completed BFBC2 checkpoint (`4,982` validated
-seeds, `1,090,278` admitted instructions) creates a native window in **12–15 s**,
-reaches its first live D3D11 `IDXGISwapChain::Present` in **50–55 s** (**16.7×
-faster** than pre-Tier-1), runs cooperative guest workers (up to 9–10 active
-threads), exercises DirectInput8 device enumeration/acquisition and live
-`GetDeviceData` polling (`1,042/1,042`), DirectSound8 initialization, and
-DXGI/D3D11 device, swap-chain, shader (145 pixel / 65 vertex / 51 input
-layouts / 126 `D3DReflect`), buffer, texture (**1,090 `Texture2D`** / 55+ SRVs /
-28 samplers), view, clear, and state setup, **renders 19,246 live D3D11
-`IDXGISwapChain::Present` frames and 57,738 `ID3D11DeviceContext::Draw` calls**
-across **10.66 billion translated guest instructions** and **16.55M API calls**
-with **zero untranslated instruction targets**, sustaining the live message loop
-and isolated writable `Documents\BFBC2\settings.ini` persistence via
-`--profile-root`. Direct D3D11 backbuffer capture (`--capture-present-dir`)
-visually verified crisp, pixel-accurate Frostbite `LOADING` screen rendering at
-`1024×768` (~28–33 FPS). Post-`LOADING` main-menu navigation and playable
-singleplayer Mission 1 progression remain in progress.
+Actual private-target execution on native Windows now reaches the **live,
+animating Battlefield: Bad Company 2 Main Menu** (no game is yet claimed fully
+playable end-to-end). The latest completed BFBC2 checkpoint (`10,372` validated
+seeds across `BFBC2Game.exe` + `binkw32.dll`, **`1,556,532` admitted
+instructions** with **`0` unsupported sites**) creates a native window in
+**3–6 s**, reaches its first live D3D11 `IDXGISwapChain::Present` in
+**22–26 s** (**~38× faster** than pre-Tier-1), clears `LOADING` in **3.5 min**,
+decodes and renders **both full-screen `1024×768` Bink HD intro movies**
+(`ea_logo_hd.res`: `EA™` → `DICE™` → `FROSTBITE™`, and `dolby_hd.res`:
+`DD DOLBY DIGITAL`) entirely through statically recompiled `binkw32.dll` +
+`BFBC2Game.exe`, renders the full `BATTLEFIELD: BAD COMPANY 2` title screen,
+and cross-fades into the **live Scaleform GFx Main Menu** (`MAIN`,
+`SINGLEPLAYER`, `MULTIPLAYER`, `OPTIONS`, `CREDITS`, `EXIT GAME`, `VIETNAM`,
+`PLAY NOW`, `RESUME GAME`, `LOGIN`) across **49.68 billion translated guest
+instructions**, **20.77M API calls**, **6,785 D3D11 `Present`s**, and
+**27,608 `ID3D11DeviceContext::Draw` calls**. Interactive Main Menu navigation
+and playable singleplayer Mission 1 ("Operation Aurora") progression remain in
+progress.
 
 ## Recent architecture, CFG, and runtime improvements
 
@@ -56,6 +56,17 @@ singleplayer Mission 1 progression remain in progress.
     single-threaded mode) + branchless `wr::szp`, and added `Memory::exec_epoch_`
     + per-page instruction verification bitsets in `code_page_*.cpp` (still
     invalidating immediately on any executable-page write or protection change).
+  - *Tier 3 (emitter + PCH):* Added CMake PCH
+    (`target_precompile_headers(recompiled_program PRIVATE <win2win/compiled.hpp>
+    <win2win/sse.hpp>)`), in-page `code_page_<N>_slice` loops with direct
+    in-page `goto L_<va>;` / direct off-page `return;`, and `WR_NOINLINE` cold
+    helpers (`tick_exhausted`, `verify_slow`) in `src/lift.cpp` — cutting
+    first-`Present` to **22–26 s (~38× faster than baseline)**, boot-to-video to
+    **3.5 min**, and incremental page rebuilds to **~45 s–3 min**.
+  - *D3DReflect / Input budgets:* Raised `D3DReflect` object/child and
+    `D3DX11` shader-blob caps to **65,536** (512 MiB bytecode budget), and added
+    `WIN2WIN_DINPUT_BACKGROUND=1` in `src/runtime/directinput8.cpp` for
+    unattended DirectInput8 testing.
 - **D3D11/DXGI, DirectSound, Input, GUI, and Frame Capture:** Raised both D3D11
   and DXGI wrapped object caps to **65,536**; added `--capture-present-dir` and
   `--capture-present-every` in `src/runtime/dxgi.cpp` to stage backbuffer 0 via
