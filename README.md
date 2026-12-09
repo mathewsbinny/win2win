@@ -10,11 +10,9 @@ flags and addresses remain 32-bit; they are not widened into host pointers.
 
 ## What exists now
 
-The strict accepted-gate audit is **50/100 as of 2026-12-07**, but that binary
-total is no longer a useful shorthand for implementation progress. Gates 8–9
-now contain substantial threading, exception, graphics, audio and input work;
-they remain unaccepted because their end-to-end evidence is incomplete. The
-dated gate-by-gate audit is in `docs/roadmap.md`.
+The December 9 [full-parity audit](docs/roadmap.md) records **13 of 33 checks
+passed (35/100)**. Full acceptance requires 1:1 parity across the complete
+singleplayer campaign, multiplayer, and all DLC.
 
 The 0.2 runtime generates complete CMake/x64 projects for a bounded
 PE32 profile, as well as individual translated slices. It has a Zydis-backed
@@ -29,13 +27,11 @@ real windows and produce identical triangle framebuffers. Windows, Linux and
 native Windows GUI AddressSanitizer checks passed. See `docs/windowing.md` and
 `verification/windowing-ci.json` for the exact source and acceptance evidence.
 
-**A complete game is not claimed playable yet.** The current private-target
-checkpoint runs natively on Windows, creates a window, starts seven cooperative
-guest workers and reaches DXGI/D3D11 resource setup. It stops on an untranslated
-audio-worker target before a presented game frame. Rendering, game audio/input
-and player control remain separate acceptance milestones. Read
-`docs/runtime-scope.md`, `docs/status.md`, and `docs/roadmap.md` for the evidence
-boundary and explicit unsupported behavior.
+On native Windows x64, BFBC2 plays both recompiled Bink intros, presents the
+interactive main menu, persists settings, and starts loading Operation Aurora.
+The latest retained run stops on an untranslated target during level loading.
+The [Aurora early acceptance protocol](docs/roadmap.md#operation-aurora-early-acceptance-protocol)
+defines the first in-mission milestone.
 
 ## Build
 

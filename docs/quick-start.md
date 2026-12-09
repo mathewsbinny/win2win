@@ -17,9 +17,8 @@ Before changing code, read:
 4. [Function index](function-index.md) and [seed batches](seed-batches.md) — coverage workflow.
 5. [Win2Win with ReAgent](reagent-integration.md) — optional evidence/control plane.
 
-Do not interpret the 50/100 accepted-gate total as code coverage or gameplay
-progress. Do not claim a game frame, audio, input, or playability without the
-corresponding runtime evidence.
+The [roadmap score](roadmap.md) tracks accepted checks. Use the corresponding
+runtime evidence when reporting game frames, audio, input, or playability.
 
 ## 1. Build and test the tool
 
