@@ -6,26 +6,31 @@ mode; target binaries and identifying build details remain local.
 
 Actual private-target execution on native Windows now reaches and interactively
 navigates the **live Battlefield: Bad Company 2 Main Menu** across all top-level
-tabs and submenus (full singleplayer gameplay is not yet claimed playable). The
-latest completed BFBC2 checkpoint (`11,169` validated seeds across
-`BFBC2Game.exe` + `binkw32.dll`, **`1,625,490` admitted instructions** with
-**`0` unsupported sites**) creates a native window in **3–6 s**, reaches its
-first live D3D11 `IDXGISwapChain::Present` in **22–26 s** (**~38× faster** than
-pre-Tier-1), clears `LOADING` in **3.5 min**, decodes and renders **both
+tabs, submenus, and persistent settings (full singleplayer gameplay is not yet
+claimed playable). The latest completed BFBC2 checkpoints (`12,984` validated
+seeds across `BFBC2Game.exe` + `binkw32.dll`, **`1,766,757` admitted
+instructions** with **`0` unsupported sites**) create a native window in
+**3–6 s**, reach their first live D3D11 `IDXGISwapChain::Present` in **22–26 s**
+(**~38× faster** than pre-Tier-1), clear `LOADING` in **2.2 min** (`133–142 s`
+under **`--multithreaded`**, -31% vs cooperative mode), decode and render **both
 full-screen `1024×768` Bink HD intro movies** (`ea_logo_hd.res`: `EA™` →
 `DICE™` → `FROSTBITE™`, and `dolby_hd.res`: `DD DOLBY DIGITAL`) entirely through
-statically recompiled `binkw32.dll` + `BFBC2Game.exe`, renders the full
-`BATTLEFIELD: BAD COMPANY 2` title screen, and runs the **live, interactive
+statically recompiled `binkw32.dll` + `BFBC2Game.exe`, render the full
+`BATTLEFIELD: BAD COMPANY 2` title screen, and run the **live, interactive
 Scaleform GFx Main Menu** across **59.79 billion translated guest instructions**,
-**25.87M API calls**, **7,004 D3D11 `Present`s**, **99,185
+**22.69M–25.87M API calls**, **7,004 D3D11 `Present`s**, **99,185
 `ID3D11DeviceContext::Draw` calls**, and **1,045 `Texture2D`s** with **zero
-crashes or untranslated stops**. Live mouse navigation has been visually verified
-through **`OPTIONS → SETTINGS`** (full controls/video/audio/gameplay/VOIP
-panel), **`EXTRAS → CREDITS`**, **`MULTIPLAYER`** dropdown (zero hangs under
-`WIN2WIN_OFFLINE=1`), and **`SINGLEPLAYER → NEW CAMPAIGN → SELECT DIFFICULTY`**
-(`EASY`/`NORMAL`/`HARD` + **`> START`**). Interactive settings persistence,
-Vietnam DLC menu verification, GIL-style true multi-threading, and playable
-singleplayer Mission 1 ("Operation Aurora") are next.
+crashes, deadlocks, or data races** in both cooperative and **`--multithreaded`**
+modes. Live mouse interaction has been visually and functionally verified through
+**`OPTIONS → SETTINGS`** (full controls/video/audio/gameplay/VOIP panel,
+including live **`COLOR BLIND`** checkbox toggle persisted to
+`GameSettings.ini` as `ColorBlindMode=1` alongside `settings.ini` and
+`GameSettings.bin` in `--profile-root`), **`OPTIONS → ON FOOT`** (full keyboard/
+mouse/joystick keybindings table), **`EXTRAS → CREDITS`**, **`MULTIPLAYER`**
+dropdown (zero hangs under `WIN2WIN_OFFLINE=1`), and **`SINGLEPLAYER → NEW
+CAMPAIGN → SELECT DIFFICULTY`** (`EASY`/`NORMAL`/`HARD` + **`> START`**).
+Vietnam DLC alternate menu verification and playable singleplayer Mission 1
+("Operation Aurora") are in progress.
 
 ## Recent architecture, CFG, and runtime improvements
 
@@ -67,6 +72,18 @@ singleplayer Mission 1 ("Operation Aurora") are next.
     helpers (`tick_exhausted`, `verify_slow`) in `src/lift.cpp` — cutting
     first-`Present` to **22–26 s (~38× faster than baseline)**, boot-to-video to
     **3.5 min**, and incremental page rebuilds to **~45 s–3 min**.
+  - *True Multi-Threaded Guest Execution (`--multithreaded`):* Implemented
+    GIL-style 1:1 `std::thread` guest workers in `src/runtime/process.cpp`,
+    `include/win2win/memory.hpp`, `src/lift.cpp`, `src/runtime/win32_sync.cpp`,
+    `src/runtime/file_overlap.cpp`, `src/runtime/guest_apartment_scheduler.hpp`,
+    and `src/runtime/gui.cpp`. Guest CPU slices run in parallel across host CPU
+    cores with lock-free `std::atomic_ref` guest RAM + retired 4 KiB page
+    quarantine, hardware-atomic `LOCK` RMWs (`atomic_xchg` / `atomic_cmpxchg` /
+    `atomic_cmpxchg64` / `atomic_rmw`), and `thread_local` per-page code
+    verification caches; `api_mutex_` serializes Win32/COM/D3D11 handlers and is
+    released during guest execution, nested callbacks, and all 5 blocking waits.
+    Verified with a 4-thread concurrent `atomic_rmw` + `WaitForMultipleObjects`
+    stress test (`20/20` CTest green) and across `59.79B` BFBC2 instructions.
   - *D3DReflect / Input / Offline toggles:* Raised `D3DReflect` object/child and
     `D3DX11` shader-blob caps to **65,536** (512 MiB bytecode budget), added
     opt-in `WIN2WIN_DINPUT_BACKGROUND=1` in `src/runtime/directinput8.cpp` for
