@@ -992,10 +992,11 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             }
         }
         const auto needs_full_cpu=[](const std::string& b)->bool {
-            static constexpr std::array<std::string_view,17> markers={
+            static constexpr std::array<std::string_view,19> markers={
                 "s.fp","s.segment_selectors","s.trace_indirect","s.pending_lifted",
                 "observe_lifted","cmpxchg8b","string_op","cpuid","rdtsc",
-                "x87_","sse_","mmx_","cmpps","pshufd","shufps","stream_xmm","fp_"
+                "x87_","sse_","mmx_","cmpps","pshufd","shufps","stream_xmm","fp_",
+                "cvtsi2ss","cvtt_to_i32"
             };
             for(const auto marker:markers)if(b.find(marker)!=std::string::npos)return true;
             return false;
