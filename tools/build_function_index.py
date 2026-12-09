@@ -72,6 +72,9 @@ def build_index(image: Path, cfg: dict, coverage: dict | None = None,
         candidates.update(va for va in rtti_owners if base <= va < limit)
     ordered = sorted(candidates)
     string_xrefs = semantic_rtti.scan_string_xrefs(image, ordered) if include_strings else {}
+    file_attribution, translation_units = (
+        semantic_rtti.interpolate_source_files(ordered, string_xrefs) if include_strings else ({}, {})
+    )
     callers: dict[int, set[int]] = {address: set() for address in ordered}
     for edge in cfg.get('edges', []):
         target = edge.get('to')
@@ -113,6 +116,9 @@ def build_index(image: Path, cfg: dict, coverage: dict | None = None,
             fn_row['referenced_strings'] = string_xrefs[address]['strings']
             if string_xrefs[address]['subsystems']:
                 fn_row['inferred_subsystems'] = string_xrefs[address]['subsystems']
+        if address in file_attribution:
+            fn_row['source_file'] = file_attribution[address]['source_file']
+            fn_row['source_file_evidence'] = file_attribution[address]['evidence']
         functions.append(fn_row)
     entry_rows = [{'rva': address - base, 'preferred_va': address,
                    'trace_hits': hits, 'admitted': True,
@@ -131,6 +137,9 @@ def build_index(image: Path, cfg: dict, coverage: dict | None = None,
         result['struct_layouts'] = rtti_data.get('struct_layouts', [])
     if include_strings:
         result['string_attributed_function_count'] = len(string_xrefs)
+        result['source_file_attributed_count'] = len(file_attribution)
+        result['translation_unit_count'] = len(translation_units)
+        result['translation_units'] = translation_units
     return result
 
 

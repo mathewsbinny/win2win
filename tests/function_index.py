@@ -178,24 +178,45 @@ class FunctionIndexTests(unittest.TestCase):
         data[sec2:sec2 + 6] = b'.rdata'
         struct.pack_into('<IIII', data, sec2 + 8, 0x200, 0x2000, 0x200, 0x400)
         struct.pack_into('<I', data, sec2 + 36, 0x40000040)
-        # .rdata @ 0x402000 (file 0x400): "WeaponFiring::fire\0"
-        s = b'WeaponFiring::fire\0'
-        data[0x400:0x400 + len(s)] = s
-        # .text @ 0x401010 (file 0x210): push 0x402000; ret
+        # .rdata @ 0x402000 (file 0x400): "WeaponFiring::fire\0" and "game/ClientSoldier.cpp\0"
+        s1 = b'WeaponFiring::fire\0'
+        s2 = b'game/ClientSoldier.cpp\0'
+        data[0x400:0x400 + len(s1)] = s1
+        data[0x440:0x440 + len(s2)] = s2
+        # fn1 @ 0x401010: push s1; push s2; ret
         data[0x210] = 0x68
         struct.pack_into('<I', data, 0x211, base + 0x2000)
-        data[0x215] = 0xC3
+        data[0x215] = 0x68
+        struct.pack_into('<I', data, 0x216, base + 0x2040)
+        data[0x21A] = 0xC3
+        # fn2 @ 0x401020 (unnamed, between fn1 and fn3): ret
+        data[0x220] = 0xC3
+        # fn3 @ 0x401030: push s2; ret
+        data[0x230] = 0x68
+        struct.pack_into('<I', data, 0x231, base + 0x2040)
+        data[0x235] = 0xC3
         with tempfile.TemporaryDirectory() as temporary:
             image = Path(temporary) / 'str_game.exe'
             image.write_bytes(bytes(data))
-            cfg = {'schema': 'win2win.cfg.v1', 'roots': [0x401010],
-                   'function_candidates': [0x401010],
-                   'instructions': [{'address': 0x401010, 'size': 5}, {'address': 0x401015, 'size': 1}], 'edges': []}
+            cfg = {'schema': 'win2win.cfg.v1', 'roots': [0x401010, 0x401020, 0x401030],
+                   'function_candidates': [0x401010, 0x401020, 0x401030],
+                   'instructions': [
+                       {'address': 0x401010, 'size': 5}, {'address': 0x401015, 'size': 5}, {'address': 0x40101A, 'size': 1},
+                       {'address': 0x401020, 'size': 1},
+                       {'address': 0x401030, 'size': 5}, {'address': 0x401035, 'size': 1},
+                   ], 'edges': []}
             idx = indexer.build_index(image, cfg, include_strings=True)
-            self.assertEqual(idx['string_attributed_function_count'], 1)
-            fn = idx['functions'][0]
-            self.assertEqual(fn['referenced_strings'], ['WeaponFiring::fire'])
-            self.assertIn('Gameplay', fn['inferred_subsystems'])
+            self.assertEqual(idx['string_attributed_function_count'], 2)
+            self.assertEqual(idx['source_file_attributed_count'], 3)
+            self.assertEqual(idx['translation_unit_count'], 1)
+            by_va = {row['preferred_va']: row for row in idx['functions']}
+            self.assertEqual(by_va[0x401010]['referenced_strings'], ['WeaponFiring::fire', 'game/ClientSoldier.cpp'])
+            self.assertIn('Gameplay', by_va[0x401010]['inferred_subsystems'])
+            self.assertEqual(by_va[0x401010]['source_file'], 'game/ClientSoldier.cpp')
+            self.assertEqual(by_va[0x401010]['source_file_evidence'], 'direct')
+            self.assertEqual(by_va[0x401020]['source_file'], 'game/ClientSoldier.cpp')
+            self.assertEqual(by_va[0x401020]['source_file_evidence'], 'interpolated')
+            self.assertEqual(by_va[0x401030]['source_file_evidence'], 'direct')
 
 
 if __name__ == '__main__':

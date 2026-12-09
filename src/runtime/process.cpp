@@ -143,6 +143,7 @@ Process::Process(StepFunction step,ProcessOptions opts,HotBlockFunction hot_step
     next_progress_=options.progress_every;
     pending_first_hits_=options.first_hit_addresses;
     first_hits_.reserve(pending_first_hits_.size());
+    (void)memory.enable_flat_arena();
     install_win32(*this);
     gui_=install_gui(*this);
     directdraw_=install_directdraw(*this);

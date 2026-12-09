@@ -621,6 +621,88 @@ def scan_string_xrefs(image: Path | Pe32View, function_entries: list[int] | None
     return result
 
 
+_SOURCE_FILE_RX = re.compile(
+    r'([A-Za-z0-9_.:\\/ -]+\.(?:cpp|cc|cxx|c|hpp|h|inl))(?:\b|$)',
+    re.IGNORECASE,
+)
+
+
+def _extract_source_file(strings: list[str]) -> str | None:
+    best_hdr: str | None = None
+    for s in strings:
+        match = _SOURCE_FILE_RX.search(s.strip())
+        if not match:
+            continue
+        candidate = match.group(1).strip().replace('\\', '/')
+        # Require at least one path separator or a clean filename token
+        if ' ' in candidate and '/' not in candidate:
+            continue
+        low = candidate.lower()
+        if low.endswith(('.cpp', '.cc', '.cxx', '.c')):
+            return candidate
+        if best_hdr is None:
+            best_hdr = candidate
+    return best_hdr
+
+
+def interpolate_source_files(function_entries: list[int],
+                             string_xrefs: dict[int, dict[str, Any]],
+                             max_gap_bytes: int = 65536) -> tuple[dict[int, dict[str, str]], dict[str, dict[str, int]]]:
+    """Interpolate __FILE__ translation-unit ownership across contiguous functions.
+
+    If two functions within `max_gap_bytes` reference the exact same source file
+    (e.g. from assert(__FILE__) or logging), every intervening function in the
+    sorted address list is attributed to that same translation unit.
+    """
+    ordered = sorted(set(function_entries))
+    direct: dict[int, str] = {}
+    for va in ordered:
+        info = string_xrefs.get(va)
+        if not info:
+            continue
+        src = _extract_source_file(info.get('strings', []))
+        if src:
+            direct[va] = src
+
+    attributed: dict[int, dict[str, str]] = {
+        va: {'source_file': src, 'evidence': 'direct'}
+        for va, src in direct.items()
+    }
+    direct_indices = [idx for idx, va in enumerate(ordered) if va in direct]
+    for pos in range(len(direct_indices) - 1):
+        i = direct_indices[pos]
+        j = direct_indices[pos + 1]
+        src_i = direct[ordered[i]]
+        src_j = direct[ordered[j]]
+        if src_i != src_j:
+            continue
+        if ordered[j] - ordered[i] > max_gap_bytes:
+            continue
+        for k in range(i + 1, j):
+            attributed[ordered[k]] = {'source_file': src_i, 'evidence': 'interpolated'}
+
+    units: dict[str, dict[str, int]] = {}
+    for va, meta in attributed.items():
+        src = meta['source_file']
+        u = units.setdefault(src, {
+            'function_count': 0,
+            'direct_count': 0,
+            'interpolated_count': 0,
+            'min_va': va,
+            'max_va': va,
+        })
+        u['function_count'] += 1
+        if meta['evidence'] == 'direct':
+            u['direct_count'] += 1
+        else:
+            u['interpolated_count'] += 1
+        if va < u['min_va']:
+            u['min_va'] = va
+        if va > u['max_va']:
+            u['max_va'] = va
+    return attributed, dict(sorted(units.items(), key=lambda kv: (-kv[1]['function_count'], kv[0])))
+
+
 def build_method_owner_map(rtti: dict[str, Any]) -> dict[int, list[dict[str, Any]]]:
     owners: dict[int, list[dict[str, Any]]] = {}
     for vt in rtti.get('vtables', []):
