@@ -100,5 +100,58 @@ int main(){try{
         CHECK(g.instructions.contains(0x401020) && g.instructions.contains(0x401024) && g.instructions.contains(0x401028));
         CHECK(g.instructions.contains(0x401030) && g.instructions.contains(0x401034));
     }
+    {
+        // Flat 4 GB virtual memory arena checks (ST + MT + protect/decommit/recommit)
+        wr::Memory fm;
+        CHECK(fm.enable_flat_arena() && fm.has_flat_arena() && fm.flat_base()!=nullptr);
+        fm.set_single_threaded(true);
+        fm.map(0x00400000, 2*wr::Memory::PAGE, wr::Memory::Read|wr::Memory::Write);
+        fm.store(0x00400004, 0x11223344u, 32);
+        fm.store(0x00400008, 0xaabbu, 16);
+        fm.store(0x0040000a, 0xccu, 8);
+        CHECK(fm.load(0x00400004, 32)==0x11223344u);
+        CHECK(fm.load(0x00400008, 16)==0xaabbu);
+        CHECK(fm.load(0x0040000a, 8)==0xccu);
+        CHECK(*reinterpret_cast<const wr::U32*>(fm.flat_base()+0x00400004)==0x11223344u);
+        fm.protect(0x00400000, wr::Memory::PAGE, wr::Memory::Read);
+        bool write_fault=false;
+        try { fm.store(0x00400004, 0x55667788u, 32); } catch(const wr::GuestFault& e) { write_fault=(e.kind==wr::FaultKind::memory); }
+        CHECK(write_fault && fm.load(0x00400004, 32)==0x11223344u);
+        fm.decommit(0x00400000, wr::Memory::PAGE);
+        fm.commit(0x00400000, wr::Memory::PAGE, wr::Memory::Read|wr::Memory::Write);
+        CHECK(fm.load(0x00400004, 32)==0u);
+        fm.set_single_threaded(false);
+        fm.set_multithreaded(true);
+        fm.store(0x00400010, 0xdeadbeefu, 32);
+        CHECK(fm.load(0x00400010, 32)==0xdeadbeefu);
+        fm.release(0x00400000);
+    }
+    {
+        // PE .reloc pointer sweep in cfg.cpp
+        wr::Image img;
+        img.base=0x400000; img.size=0x4000; img.entry=0x401000; img.headers_size=0x200;
+        img.sections.push_back({".text",0x1000,0x200,0x200,0x200,0x60000020u});
+        img.sections.push_back({".rdata",0x2000,0x200,0x400,0x200,0x40000040u});
+        img.sections.push_back({".reloc",0x3000,0x200,0x600,0x200,0x42000040u});
+        img.directories[5]={0x3000, 12};
+        img.bytes.assign(0x800, 0x00);
+        img.bytes[0x200]=0xc3; // entry @ 0x401000
+        img.bytes[0x210]=0xc3; // reloc target 0 @ 0x401010
+        img.bytes[0x220]=0xc3; // reloc target 1 @ 0x401020
+        auto put32=[&](std::size_t off,wr::U32 v){
+            img.bytes[off]=v&0xff; img.bytes[off+1]=(v>>8)&0xff;
+            img.bytes[off+2]=(v>>16)&0xff; img.bytes[off+3]=(v>>24)&0xff;
+        };
+        auto put16=[&](std::size_t off,std::uint16_t v){
+            img.bytes[off]=v&0xff; img.bytes[off+1]=(v>>8)&0xff;
+        };
+        // .rdata @ 0x402000 (file 0x400): two code pointers
+        put32(0x400, 0x401010); put32(0x404, 0x401020);
+        // .reloc block @ 0x403000 (file 0x600): page_rva=0x2000, size=12, HIGHLOW(3) at +0x000 and +0x004
+        put32(0x600, 0x2000); put32(0x604, 12);
+        put16(0x608, (3u<<12)|0x000u); put16(0x60a, (3u<<12)|0x004u);
+        const auto g=wr::discover(img,0x401000,1000,true,{},false);
+        CHECK(g.instructions.contains(0x401010) && g.instructions.contains(0x401020));
+    }
     std::cout<<"core checks passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
