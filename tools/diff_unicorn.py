@@ -1,0 +1,411 @@
+"""Whole-function Unicorn differential tester for Win2Win.
+
+Runs real x86 functions from a PE32 image side-by-side in Unicorn (QEMU x86
+oracle) and a Win2Win lifted executable (--diff-function batch mode) on
+identical randomized inputs, comparing GPRs, defined EFLAGS, XMM0..XMM7, and
+dirty stack/scratch memory bytes bit-for-bit on return.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import random
+import struct
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+try:
+    from unicorn import Uc, UC_ARCH_X86, UC_MODE_32, UC_PROT_ALL, UC_PROT_READ, UC_PROT_WRITE, UC_PROT_EXEC, UcError
+    from unicorn import x86_const as x86
+except ImportError:
+    Uc = None  # type: ignore[assignment]
+    x86 = None  # type: ignore[assignment]
+
+SENTINEL = 0xDEADF00D
+STACK_BASE = 0x28000000
+STACK_SIZE = 0x10000
+STACK_INIT_ESP = STACK_BASE + 0x8000
+SCRATCH_BASE = 0x29000000
+SCRATCH_SIZE = 0x4000
+SCRATCH_DUMP_LEN = 1024
+STACK_DUMP_BEFORE = 256
+STACK_DUMP_AFTER = 256
+STATUS_FLAGS_MASK = 0x8D5  # CF|PF|AF|ZF|SF|OF
+
+GPR_NAMES = ('eax', 'ecx', 'edx', 'ebx', 'esp', 'ebp', 'esi', 'edi')
+
+
+def parse_pe32_mapped(path: Path, rebase_to: int | None = None) -> tuple[int, int, bytes, list[tuple[int, int]]]:
+    """Return (image_base, image_size, mapped_bytes, exec_ranges) for a PE32 image."""
+    data = path.read_bytes()
+    pe_off = struct.unpack_from('<I', data, 0x3C)[0]
+    num_sec = struct.unpack_from('<H', data, pe_off + 6)[0]
+    opt_sz = struct.unpack_from('<H', data, pe_off + 20)[0]
+    opt_off = pe_off + 24
+    image_base = struct.unpack_from('<I', data, opt_off + 28)[0]
+    image_size = struct.unpack_from('<I', data, opt_off + 56)[0]
+    headers_size = struct.unpack_from('<I', data, opt_off + 60)[0]
+    mapped = bytearray((image_size + 0xFFF) & ~0xFFF)
+    mapped[:min(headers_size, len(data), len(mapped))] = data[:min(headers_size, len(data), len(mapped))]
+    exec_ranges: list[tuple[int, int]] = []
+    sec_off = opt_off + opt_sz
+    for i in range(num_sec):
+        o = sec_off + i * 40
+        vsz, rva, rsz, roff = struct.unpack_from('<IIII', data, o + 8)
+        chars = struct.unpack_from('<I', data, o + 36)[0]
+        copy_len = min(rsz, len(data) - roff, len(mapped) - rva)
+        if copy_len > 0:
+            mapped[rva:rva + copy_len] = data[roff:roff + copy_len]
+        if chars & 0x20000000:
+            exec_ranges.append((rva, rva + max(vsz, rsz)))
+
+    target_base = rebase_to if rebase_to is not None else image_base
+    if target_base != image_base:
+        delta = (target_base - image_base) & 0xFFFFFFFF
+        reloc_rva, reloc_sz = struct.unpack_from('<II', data, opt_off + 96 + 5 * 8)
+        cursor = reloc_rva
+        end = reloc_rva + reloc_sz
+        while cursor + 8 <= end and cursor + 8 <= len(mapped):
+            page_rva, blk_sz = struct.unpack_from('<II', mapped, cursor)
+            if blk_sz < 8 or cursor + blk_sz > end:
+                break
+            for pos in range(cursor + 8, cursor + blk_sz, 2):
+                entry = struct.unpack_from('<H', mapped, pos)[0]
+                if (entry >> 12) == 3:
+                    slot = page_rva + (entry & 0xFFF)
+                    if slot + 4 <= len(mapped):
+                        val = struct.unpack_from('<I', mapped, slot)[0]
+                        struct.pack_into('<I', mapped, slot, (val + delta) & 0xFFFFFFFF)
+            cursor += blk_sz
+    abs_exec = [(target_base + lo, target_base + hi) for lo, hi in exec_ranges]
+    return target_base, len(mapped), bytes(mapped), abs_exec
+
+
+def build_vector(rng: random.Random, entry: int, budget: int, pointer_mode: bool) -> dict[str, Any]:
+    """Generate one deterministic randomized input vector."""
+    regs = [rng.getrandbits(32) for _ in range(8)]
+    regs[4] = STACK_INIT_ESP  # esp
+    regs[5] = STACK_INIT_ESP + 0x100  # ebp
+    if pointer_mode:
+        # Point ecx/esi/edi to distinct scratch buffers so __thiscall / struct helpers run cleanly
+        regs[1] = SCRATCH_BASE + 0x000  # ecx (this)
+        regs[6] = SCRATCH_BASE + 0x100  # esi
+        regs[7] = SCRATCH_BASE + 0x200  # edi
+    flags = 0x202 | (rng.getrandbits(12) & STATUS_FLAGS_MASK)
+    mxcsr = 0x1F80
+    xmms = [rng.randbytes(16) for _ in range(8)]
+
+    # Build stack window [STACK_INIT_ESP - STACK_DUMP_BEFORE .. STACK_INIT_ESP + STACK_DUMP_AFTER]
+    stack_buf = bytearray(rng.randbytes(STACK_DUMP_BEFORE + STACK_DUMP_AFTER))
+    # Place return sentinel at [esp]
+    struct.pack_into('<I', stack_buf, STACK_DUMP_BEFORE, SENTINEL)
+    if pointer_mode:
+        # Seed arg0..arg3 with valid scratch pointers or small ints
+        struct.pack_into('<I', stack_buf, STACK_DUMP_BEFORE + 4, SCRATCH_BASE + 0x200)
+        struct.pack_into('<I', stack_buf, STACK_DUMP_BEFORE + 8, SCRATCH_BASE + 0x300)
+        struct.pack_into('<I', stack_buf, STACK_DUMP_BEFORE + 12, rng.randint(0, 16))
+        struct.pack_into('<I', stack_buf, STACK_DUMP_BEFORE + 16, rng.randint(0, 16))
+    scratch_buf = rng.randbytes(SCRATCH_DUMP_LEN)
+
+    return {
+        'entry': entry,
+        'sentinel': SENTINEL,
+        'budget': budget,
+        'regs': regs,
+        'flags': flags,
+        'mxcsr': mxcsr,
+        'xmm': xmms,
+        'mem': [
+            (STACK_INIT_ESP - STACK_DUMP_BEFORE, bytes(stack_buf)),
+            (SCRATCH_BASE, scratch_buf),
+        ],
+        'dumps': [
+            (STACK_INIT_ESP - STACK_DUMP_BEFORE, STACK_DUMP_BEFORE + STACK_DUMP_AFTER),
+            (SCRATCH_BASE, SCRATCH_DUMP_LEN),
+        ],
+    }
+
+
+class UnicornOracle:
+    """Reusable Unicorn x86-32 oracle with mapped PE image(s) + scratch arenas."""
+
+    def __init__(self, images: list[tuple[int, int, bytes]]) -> None:
+        if Uc is None:
+            raise RuntimeError('unicorn package is not installed; run: pip install unicorn')
+        self.mu = Uc(UC_ARCH_X86, UC_MODE_32)
+        self.images = images
+        for base, size, mapped in images:
+            self.mu.mem_map(base, size, UC_PROT_ALL)
+            self.mu.mem_write(base, mapped)
+        self.mu.mem_map(STACK_BASE, STACK_SIZE, UC_PROT_READ | UC_PROT_WRITE)
+        self.mu.mem_map(SCRATCH_BASE, SCRATCH_SIZE, UC_PROT_READ | UC_PROT_WRITE)
+        self._gpr_ids = (
+            x86.UC_X86_REG_EAX, x86.UC_X86_REG_ECX, x86.UC_X86_REG_EDX, x86.UC_X86_REG_EBX,
+            x86.UC_X86_REG_ESP, x86.UC_X86_REG_EBP, x86.UC_X86_REG_ESI, x86.UC_X86_REG_EDI,
+        )
+        self._xmm_ids = (
+            x86.UC_X86_REG_XMM0, x86.UC_X86_REG_XMM1, x86.UC_X86_REG_XMM2, x86.UC_X86_REG_XMM3,
+            x86.UC_X86_REG_XMM4, x86.UC_X86_REG_XMM5, x86.UC_X86_REG_XMM6, x86.UC_X86_REG_XMM7,
+        )
+
+    def run_vector(self, vec: dict[str, Any]) -> dict[str, Any]:
+        mu = self.mu
+        # Reset writable scratch/stack memory
+        for addr, raw in vec['mem']:
+            mu.mem_write(addr, raw)
+        for reg_id, val in zip(self._gpr_ids, vec['regs']):
+            mu.reg_write(reg_id, val)
+        mu.reg_write(x86.UC_X86_REG_EFLAGS, vec['flags'])
+        mu.reg_write(x86.UC_X86_REG_MXCSR, vec['mxcsr'])
+        mu.reg_write(x86.UC_X86_REG_FPCW, 0x037F)
+        mu.reg_write(x86.UC_X86_REG_FPSW, 0)
+        for xmm_id, raw in zip(self._xmm_ids, vec['xmm']):
+            mu.reg_write(xmm_id, int.from_bytes(raw, 'little'))
+
+        try:
+            mu.emu_start(vec['entry'], vec['sentinel'], count=vec['budget'])
+        except UcError as exc:
+            return {'ok': False, 'error': str(exc), 'eip': mu.reg_read(x86.UC_X86_REG_EIP)}
+
+        eip = mu.reg_read(x86.UC_X86_REG_EIP)
+        if eip != vec['sentinel']:
+            return {'ok': False, 'error': 'did not reach return sentinel', 'eip': eip}
+
+        regs = [int(mu.reg_read(rid)) & 0xFFFFFFFF for rid in self._gpr_ids]
+        flags = int(mu.reg_read(x86.UC_X86_REG_EFLAGS)) & 0xFFFFFFFF
+        mxcsr = int(mu.reg_read(x86.UC_X86_REG_MXCSR)) & 0xFFFFFFFF
+        xmms = [int(mu.reg_read(xid)).to_bytes(16, 'little').hex() for xid in self._xmm_ids]
+        dumps = [
+            {'address': addr, 'hex': bytes(mu.mem_read(addr, length)).hex()}
+            for addr, length in vec['dumps']
+        ]
+        return {
+            'ok': True,
+            'eip': eip,
+            'regs': regs,
+            'flags': flags,
+            'mxcsr': mxcsr,
+            'xmm': xmms,
+            'dumps': dumps,
+        }
+
+
+def write_diff_spec(path: Path, vectors: list[dict[str, Any]]) -> None:
+    lines: list[str] = []
+    for idx, vec in enumerate(vectors):
+        if idx:
+            lines.append('---')
+        lines.append(f"entry 0x{vec['entry']:08x}")
+        lines.append(f"sentinel 0x{vec['sentinel']:08x}")
+        lines.append(f"budget {vec['budget']}")
+        reg_str = ' '.join(f'0x{v:08x}' for v in vec['regs'])
+        lines.append(f"regs {reg_str} 0x{vec['flags']:08x} 0x{vec['mxcsr']:08x}")
+        for i, raw in enumerate(vec['xmm']):
+            lines.append(f'xmm{i} {raw.hex()}')
+        for addr, raw in vec['mem']:
+            lines.append(f'mem 0x{addr:08x} {raw.hex()}')
+        for addr, length in vec['dumps']:
+            lines.append(f'dump 0x{addr:08x} {length}')
+    path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def compare_states(uc_res: dict[str, Any], w2w_res: dict[str, Any]) -> list[str]:
+    diffs: list[str] = []
+    if not w2w_res.get('ok'):
+        diffs.append(f"win2win fault: {w2w_res.get('fault_kind')} {w2w_res.get('error')}")
+        return diffs
+    if uc_res['eip'] != w2w_res['eip']:
+        diffs.append(f"eip: uc=0x{uc_res['eip']:08x} w2w=0x{w2w_res['eip']:08x}")
+    for name, uv, wv in zip(GPR_NAMES, uc_res['regs'], w2w_res['regs']):
+        if uv != wv:
+            diffs.append(f'{name}: uc=0x{uv:08x} w2w=0x{wv:08x}')
+    defined = int(w2w_res.get('defined_flags', STATUS_FLAGS_MASK)) & STATUS_FLAGS_MASK
+    if (uc_res['flags'] & defined) != (w2w_res['flags'] & defined):
+        diffs.append(
+            f"eflags(mask=0x{defined:x}): uc=0x{uc_res['flags'] & defined:03x} "
+            f"w2w=0x{w2w_res['flags'] & defined:03x}"
+        )
+    for idx, (ux, wx) in enumerate(zip(uc_res['xmm'], w2w_res['xmm'])):
+        if ux != wx:
+            diffs.append(f'xmm{idx}: uc={ux} w2w={wx}')
+    for ud, wd in zip(uc_res['dumps'], w2w_res['dumps']):
+        if ud['hex'] != wd['hex']:
+            ub = bytes.fromhex(ud['hex'])
+            wb = bytes.fromhex(wd['hex'])
+            first = next((i for i, (a, b) in enumerate(zip(ub, wb)) if a != b), 0)
+            diffs.append(
+                f"mem@0x{ud['address'] + first:08x}: "
+                f"uc=0x{ub[first]:02x} w2w=0x{wb[first]:02x}"
+            )
+    return diffs
+
+
+def run_differential_test(
+    image: Path,
+    runner: Path,
+    functions: list[int],
+    modules: list[tuple[Path, int | None]] | None = None,
+    vectors_per_fn: int = 3,
+    seed: int = 1337,
+    budget: int = 50000,
+    max_verified_functions: int | None = None,
+) -> dict[str, Any]:
+    rng = random.Random(seed)
+    mapped_images: list[tuple[int, int, bytes]] = []
+    base, size, mapped, _ = parse_pe32_mapped(image)
+    mapped_images.append((base, size, mapped))
+    module_paths: list[Path] = []
+    for mod_path, mod_base in (modules or []):
+        mb, ms, mm, _ = parse_pe32_mapped(mod_path, rebase_to=mod_base)
+        mapped_images.append((mb, ms, mm))
+        module_paths.append(mod_path)
+
+    oracle = UnicornOracle(mapped_images)
+    runnable_vectors: list[dict[str, Any]] = []
+    uc_results: list[dict[str, Any]] = []
+    skipped_functions = 0
+    verified_functions: list[int] = []
+
+    for fn in functions:
+        if max_verified_functions is not None and len(verified_functions) >= max_verified_functions:
+            break
+        fn_vecs: list[dict[str, Any]] = []
+        fn_uc: list[dict[str, Any]] = []
+        for vi in range(vectors_per_fn):
+            vec = build_vector(rng, fn, budget, pointer_mode=(vi % 2 == 0))
+            ures = oracle.run_vector(vec)
+            if ures['ok']:
+                fn_vecs.append(vec)
+                fn_uc.append(ures)
+        if fn_vecs:
+            verified_functions.append(fn)
+            runnable_vectors.extend(fn_vecs)
+            uc_results.extend(fn_uc)
+        else:
+            skipped_functions += 1
+
+    if not runnable_vectors:
+        return {
+            'schema': 'win2win.unicorn-diff.v1',
+            'functions_tested': 0,
+            'functions_skipped': skipped_functions,
+            'vectors_tested': 0,
+            'passed': 0,
+            'failed': 0,
+            'failures': [],
+        }
+
+    with tempfile.TemporaryDirectory() as tmp:
+        spec_path = Path(tmp) / 'batch.spec'
+        out_path = Path(tmp) / 'batch.json'
+        write_diff_spec(spec_path, runnable_vectors)
+        cmd = [str(runner), str(image)]
+        for mp in module_paths:
+            cmd.extend(['--module', str(mp)])
+        cmd.extend(['--diff-function', str(spec_path), str(out_path)])
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0 or not out_path.is_file():
+            raise RuntimeError(f'Win2Win diff runner failed (rc={proc.returncode}): {proc.stderr.strip()}')
+        w2w_batch = json.loads(out_path.read_text(encoding='utf-8'))
+
+    w2w_cases = w2w_batch['cases']
+    if len(w2w_cases) != len(uc_results):
+        raise RuntimeError(f'case count mismatch: uc={len(uc_results)} w2w={len(w2w_cases)}')
+
+    passed = 0
+    failures: list[dict[str, Any]] = []
+    untranslated_skipped = 0
+    for idx, (vec, ures, wres) in enumerate(zip(runnable_vectors, uc_results, w2w_cases)):
+        if not wres.get('ok') and wres.get('fault_kind') == 'untranslated':
+            untranslated_skipped += 1
+            continue
+        diffs = compare_states(ures, wres)
+        if not diffs:
+            passed += 1
+        else:
+            failures.append({
+                'case_index': idx,
+                'entry': f"0x{vec['entry']:08x}",
+                'executed_instructions': wres.get('executed_instructions', 0),
+                'diffs': diffs,
+            })
+
+    return {
+        'schema': 'win2win.unicorn-diff.v1',
+        'functions_tested': len(verified_functions),
+        'functions_skipped': skipped_functions,
+        'vectors_tested': passed + len(failures),
+        'vectors_untranslated': untranslated_skipped,
+        'passed': passed,
+        'failed': len(failures),
+        'failures': failures[:50],
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--image', type=Path, required=True, help='Original PE32 executable')
+    parser.add_argument('--runner', type=Path, required=True, help='Built Win2Win recompiled_program executable')
+    parser.add_argument('--module', action='append', default=[], help='Helper DLL path (optionally path@0xBASE)')
+    parser.add_argument('--func', action='append', default=[], help='Function VA (hex/int) to test')
+    parser.add_argument('--profile', type=Path, help='Optional profile.json to sample candidate functions from')
+    parser.add_argument('--max-functions', type=int, default=100, help='Maximum runnable functions to test')
+    parser.add_argument('--vectors', type=int, default=3, help='Randomized input vectors per function')
+    parser.add_argument('--seed', type=int, default=1337, help='PRNG seed')
+    parser.add_argument('--budget', type=int, default=50000, help='Instruction budget per vector')
+    parser.add_argument('--report', type=Path, help='Optional JSON report output path')
+    args = parser.parse_args()
+
+    modules: list[tuple[Path, int | None]] = []
+    manifest = args.runner.parent.parent / 'generated' / 'manifest.json'
+    mod_bases: dict[str, int] = {}
+    if manifest.is_file():
+        mdata = json.loads(manifest.read_text(encoding='utf-8'))
+        for row in mdata.get('modules', []):
+            mod_bases[row['name'].lower()] = int(row['fixed_image_base'])
+    for raw in args.module:
+        if '@' in raw:
+            p_str, b_str = raw.rsplit('@', 1)
+            modules.append((Path(p_str), int(b_str, 0)))
+        else:
+            p = Path(raw)
+            modules.append((p, mod_bases.get(p.name.lower())))
+
+    funcs = [int(f, 0) for f in args.func]
+    if args.profile:
+        prof = json.loads(args.profile.read_text(encoding='utf-8'))
+        rng = random.Random(args.seed)
+        seeds = [int(s) for s in prof.get('seeds', [])]
+        rng.shuffle(seeds)
+        funcs.extend(seeds)
+    if not funcs:
+        raise SystemExit('supply --func 0xVA and/or --profile profile.json')
+
+    report = run_differential_test(
+        image=args.image.resolve(strict=True),
+        runner=args.runner.resolve(strict=True),
+        functions=funcs,
+        modules=modules,
+        vectors_per_fn=args.vectors,
+        seed=args.seed,
+        budget=args.budget,
+        max_verified_functions=args.max_functions,
+    )
+    if args.report:
+        args.report.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+    print(
+        f"unicorn-diff: {report['passed']}/{report['vectors_tested']} vectors passed "
+        f"across {report['functions_tested']} functions "
+        f"(failed={report['failed']}, skipped_non_leaf={report['functions_skipped']}, "
+        f"untranslated={report.get('vectors_untranslated', 0)})"
+    )
+    for fail in report['failures'][:10]:
+        print(f"  MISMATCH {fail['entry']} (case {fail['case_index']}): {'; '.join(fail['diffs'])}")
+    return 0 if report['failed'] == 0 else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -1,0 +1,98 @@
+"""Unit tests for the whole-function Unicorn differential tester."""
+from __future__ import annotations
+
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'tools'))
+
+import diff_unicorn  # noqa: E402
+
+
+def build_synthetic_pe32(code: bytes) -> bytes:
+    """Build a minimal valid 32-bit PE with one .text section at 0x401000."""
+    base = 0x400000
+    data = bytearray(0x400)
+    data[0:2] = b'MZ'
+    struct.pack_into('<I', data, 0x3C, 0x80)
+    data[0x80:0x84] = b'PE\0\0'
+    struct.pack_into('<H', data, 0x84, 0x014C)  # IMAGE_FILE_MACHINE_I386
+    struct.pack_into('<H', data, 0x86, 1)       # NumberOfSections
+    struct.pack_into('<H', data, 0x94, 0xE0)    # SizeOfOptionalHeader
+    struct.pack_into('<H', data, 0x96, 0x0102)  # EXECUTABLE_IMAGE | 32BIT
+    opt = 0x98
+    struct.pack_into('<H', data, opt, 0x010B)   # PE32
+    struct.pack_into('<I', data, opt + 16, 0x1000)  # AddressOfEntryPoint
+    struct.pack_into('<I', data, opt + 20, 0x1000)  # BaseOfCode
+    struct.pack_into('<I', data, opt + 28, base)    # ImageBase
+    struct.pack_into('<I', data, opt + 32, 0x1000)  # SectionAlignment
+    struct.pack_into('<I', data, opt + 36, 0x200)   # FileAlignment
+    struct.pack_into('<H', data, opt + 40, 4)       # MajorOperatingSystemVersion
+    struct.pack_into('<H', data, opt + 48, 4)       # MajorSubsystemVersion
+    struct.pack_into('<I', data, opt + 56, 0x2000)  # SizeOfImage
+    struct.pack_into('<I', data, opt + 60, 0x200)   # SizeOfHeaders
+    struct.pack_into('<H', data, opt + 68, 3)       # Subsystem = CUI
+    struct.pack_into('<I', data, opt + 92, 16)      # NumberOfRvaAndSizes
+    sec = opt + 0xE0
+    data[sec:sec + 5] = b'.text'
+    struct.pack_into('<IIII', data, sec + 8, 0x200, 0x1000, 0x200, 0x200)
+    struct.pack_into('<I', data, sec + 36, 0x60000020)
+    data[0x200:0x200 + len(code)] = code
+    return bytes(data)
+
+
+class DiffUnicornTests(unittest.TestCase):
+    def test_compare_states_detects_register_and_memory_diffs(self) -> None:
+        base = {
+            'ok': True, 'eip': diff_unicorn.SENTINEL,
+            'regs': [1, 2, 3, 4, 5, 6, 7, 8],
+            'flags': 0x246, 'defined_flags': 0x8D5,
+            'xmm': ['00' * 16] * 8,
+            'dumps': [{'address': 0x19000000, 'hex': '11223344'}],
+        }
+        self.assertEqual(diff_unicorn.compare_states(base, dict(base)), [])
+        bad_reg = dict(base, regs=[99, 2, 3, 4, 5, 6, 7, 8])
+        self.assertTrue(any('eax:' in d for d in diff_unicorn.compare_states(base, bad_reg)))
+        bad_mem = dict(base, dumps=[{'address': 0x19000000, 'hex': '1122ff44'}])
+        self.assertTrue(any('mem@0x19000002' in d for d in diff_unicorn.compare_states(base, bad_mem)))
+
+    @unittest.skipUnless(diff_unicorn.Uc is not None, 'unicorn package not installed')
+    def test_unicorn_oracle_runs_arithmetic_and_sse(self) -> None:
+        # 0x401000:
+        #   03 c2              add eax, edx
+        #   33 c3              xor eax, ebx
+        #   89 41 04           mov [ecx+4], eax
+        #   f3 0f 6f 01        movdqu xmm0, [ecx]
+        #   66 0f fe c1        paddd xmm0, xmm1
+        #   f3 0f 7f 07        movdqu [edi], xmm0
+        #   c3                 ret
+        code = bytes([
+            0x03, 0xC2,
+            0x33, 0xC3,
+            0x89, 0x41, 0x04,
+            0xF3, 0x0F, 0x6F, 0x01,
+            0x66, 0x0F, 0xFE, 0xC1,
+            0xF3, 0x0F, 0x7F, 0x07,
+            0xC3,
+        ])
+        pe_bytes = build_synthetic_pe32(code)
+        with tempfile.TemporaryDirectory() as tmp:
+            pe_path = Path(tmp) / 'leaf.exe'
+            pe_path.write_bytes(pe_bytes)
+            base, size, mapped, _ = diff_unicorn.parse_pe32_mapped(pe_path)
+            oracle = diff_unicorn.UnicornOracle([(base, size, mapped)])
+            import random
+            vec = diff_unicorn.build_vector(random.Random(42), 0x401000, 1000, pointer_mode=True)
+            res = oracle.run_vector(vec)
+            self.assertTrue(res['ok'], res)
+            expected_eax = ((vec['regs'][0] + vec['regs'][2]) ^ vec['regs'][3]) & 0xFFFFFFFF
+            self.assertEqual(res['regs'][0], expected_eax)
+
+
+if __name__ == '__main__':
+    unittest.main()
