@@ -84,14 +84,16 @@ class DiffUnicornTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             pe_path = Path(tmp) / 'leaf.exe'
             pe_path.write_bytes(pe_bytes)
-            base, size, mapped, _ = diff_unicorn.parse_pe32_mapped(pe_path)
-            oracle = diff_unicorn.UnicornOracle([(base, size, mapped)])
+            base, size, mapped, prots = diff_unicorn.parse_pe32_mapped(pe_path)
+            oracle = diff_unicorn.UnicornOracle([(base, size, mapped, prots)])
             import random
             vec = diff_unicorn.build_vector(random.Random(42), 0x401000, 1000, pointer_mode=True)
             res = oracle.run_vector(vec)
             self.assertTrue(res['ok'], res)
             expected_eax = ((vec['regs'][0] + vec['regs'][2]) ^ vec['regs'][3]) & 0xFFFFFFFF
             self.assertEqual(res['regs'][0], expected_eax)
+            self.assertIn('st', res)
+            self.assertEqual(len(res['st']), 8)
 
 
 if __name__ == '__main__':

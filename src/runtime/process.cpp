@@ -1149,7 +1149,7 @@ U32 Process::create_guest_thread(U32 address,U32 argument,U32 stack_size,bool su
     state().next_handle+=16;
     ++live_workers_;
     mt_live_workers_.fetch_add(1,std::memory_order_acq_rel);
-    if(options.multithreaded) {
+    if(options.multithreaded && tls_callback_state_!=TlsCallbackState::pending) {
         auto* spawned=workers_.at(handle).get();
         spawned->running=true;
         spawned->host_thread=std::thread([this,handle,spawned]{worker_thread_main(handle,*spawned);});
@@ -1498,7 +1498,8 @@ std::uint64_t Process::mt_checkout_budget(U32 max_chunk,U32 pc) {
     std::uint64_t cur=mt_budget_.load(std::memory_order_relaxed);
     for(;;) {
         if(!cur)throw GuestFault(FaultKind::budget,pc,"execution budget exhausted");
-        const std::uint64_t take=std::min<std::uint64_t>(cur,max_chunk);
+        const std::uint64_t fair=cur>=8?cur/8:cur;
+        const std::uint64_t take=std::min<std::uint64_t>(cur,std::max<std::uint64_t>(1u,std::min<std::uint64_t>(max_chunk,fair)));
         if(mt_budget_.compare_exchange_weak(cur,cur-take,std::memory_order_relaxed))return take;
     }
 }
@@ -1765,6 +1766,13 @@ U32 Process::run_multithreaded() {
             run_module_callbacks(1);
             if(!exited_)run_tls_callbacks(1);
             if(!exited_)tls_callback_state_=TlsCallbackState::attached;
+        }
+        for(auto& [h,w]:workers_) {
+            if(!w->running && !w->finished) {
+                w->running=true;
+                auto* spawned=w.get();
+                spawned->host_thread=std::thread([this,h,spawned]{worker_thread_main(h,*spawned);});
+            }
         }
         swap_active_slot(0);
     }
@@ -2409,10 +2417,29 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
             }
             if(cur.active)cases.push_back(std::move(cur));
             process->memory.set_single_threaded(true);
+            // Snapshot writable PE image sections once so each case starts with clean .data/.bss.
+            struct SectionSnapshot { U32 va; std::vector<std::uint8_t> bytes; };
+            std::vector<SectionSnapshot> writable_snapshots;
+            const auto snapshot_writable=[&](const Image& mod) {
+                for(const auto& sec:mod.sections) {
+                    if(!(sec.characteristics&0x80000000u) || !sec.span())continue;
+                    const U32 va=mod.base+sec.rva;
+                    const std::size_t len=std::size_t(sec.span());
+                    std::vector<std::uint8_t> buf(len);
+                    process->memory.copy_out(va,buf);
+                    writable_snapshots.push_back({va,std::move(buf)});
+                }
+            };
+            snapshot_writable(image);
+            for(const auto& mod:modules)snapshot_writable(mod.image);
             std::ostringstream out;
             out<<"{\"schema\":\"win2win.diff-results.v1\",\"cases\":[";
             for(std::size_t ci=0;ci<cases.size();++ci) {
-                if(ci)out<<',';
+                if(ci) {
+                    out<<',';
+                    for(const auto& snap:writable_snapshots)
+                        process->memory.copy_in(snap.va,snap.bytes);
+                }
                 const auto& dc=cases[ci];
                 for(const auto& [addr,bytes]:dc.mem) {
                     if(bytes.empty())continue;
@@ -2442,6 +2469,8 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                         if(slice_step) {
                             PageSliceRun slice{};
                             slice.limit=unsigned(std::min<std::uint64_t>(rem,256u));
+                            // Instruction 0 of a slice does not decrement `rem` inside slice_step;
+                            // instructions 1..limit-1 decrement `rem` once each (total == slice.completed).
                             --rem;
                             slice_step(process->cpu,process->memory,rem,slice);
                             if(!slice.completed)throw GuestFault(FaultKind::untranslated,process->cpu.eip,"untranslated diff target");
