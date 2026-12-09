@@ -852,7 +852,7 @@ U32 Process::callback(U32 address,std::span<const U32> args,bool stdcall,
                 }
                 const U32 owner=current_worker_;
                 const U32 quantum=options.worker_quantum?options.worker_quantum:1024u;
-                std::uint64_t local_budget=mt_checkout_budget(quantum,cpu.eip);
+                std::uint64_t local_budget=mt_checkout_budget(std::max<U32>(quantum,4u*1024u*1024u),cpu.eip);
                 const U32 start_pc=cpu.eip;
                 const U32 tid=cpu.thread_id;
                 PageSliceRun slice{};
@@ -1540,7 +1540,7 @@ void Process::worker_thread_main(U32 handle,Worker& worker) {
                 swap_active_slot(handle);
                 continue;
             }
-            std::uint64_t local_budget=mt_checkout_budget(quantum,eip);
+            std::uint64_t local_budget=mt_checkout_budget(std::max<U32>(quantum,4u*1024u*1024u),eip);
             PageSliceRun slice{};
             slice.limit=unsigned(std::min<std::uint64_t>(local_budget,quantum));
             bool translated=true;
@@ -1705,7 +1705,7 @@ U32 Process::run_multithreaded() {
                 swap_active_slot(0);
                 continue;
             }
-            std::uint64_t local_budget=mt_checkout_budget(quantum,eip);
+            std::uint64_t local_budget=mt_checkout_budget(std::max<U32>(quantum,4u*1024u*1024u),eip);
             PageSliceRun slice{};
             slice.limit=unsigned(std::min<std::uint64_t>(local_budget,quantum));
             bool translated=true;
