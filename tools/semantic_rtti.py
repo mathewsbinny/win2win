@@ -10,6 +10,7 @@ mutating the target binary. Supports:
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
 import json
 from pathlib import Path
 import re
@@ -247,7 +248,7 @@ def scan_msvc_rtti(image: Path, max_vtable_slots: int = 256) -> dict[str, Any]:
     # 4. Also scan Frostbite-style `typeinfo` section if present:
     #    Static initializers emit `68 <TypeInfoData_VA> b9 <ClassInfo_VA>` (push TypeInfoData*; mov ecx, ClassInfo*)
     #    and virtual `getType()` stubs emit `b8 <ClassInfo_VA> c3` (mov eax, ClassInfo*; ret) at vtable[0].
-    frostbite_types = _scan_frostbite_typeinfo(pe, max_vtable_slots, {v['vtable_va'] for v in vtables})
+    frostbite_types, frostbite_layouts = _scan_frostbite_typeinfo(pe, max_vtable_slots, {v['vtable_va'] for v in vtables})
     for vt_entry in frostbite_types:
         vtables.append(vt_entry)
         for m in vt_entry['methods']:
@@ -273,8 +274,10 @@ def scan_msvc_rtti(image: Path, max_vtable_slots: int = 256) -> dict[str, Any]:
         'frostbite_vtable_count': len(frostbite_types),
         'vtable_count': len(vtables),
         'unique_method_count': len(method_owners),
+        'struct_layout_count': len(frostbite_layouts),
         'namespaces': dict(sorted(namespaces.items(), key=lambda kv: (-kv[1], kv[0]))),
         'vtables': sorted(vtables, key=lambda v: v['vtable_va']),
+        'struct_layouts': sorted(frostbite_layouts, key=lambda s: s['class_name']),
     }
 
 
@@ -307,29 +310,48 @@ def _infer_frostbite_subsystem(name: str) -> str:
     return 'Frostbite'
 
 
-def _scan_frostbite_typeinfo(pe: Pe32View, max_vtable_slots: int, existing_vtables: set[int]) -> list[dict[str, Any]]:
+def _scan_frostbite_typeinfo(pe: Pe32View, max_vtable_slots: int, existing_vtables: set[int]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     ti_sec = next((s for s in pe.sections if s['name'] == 'typeinfo'), None)
     if ti_sec is None or ti_sec['raw_sz'] < 16:
-        return []
+        return [], []
     ti_va = ti_sec['va']
-    ti_end = ti_va + ti_sec['raw_sz']
+    fi_sec = next((s for s in pe.sections if s['name'] == 'fieldinf'), None)
+    fi_lo = fi_sec['va'] if fi_sec else 0
+    fi_hi = (fi_sec['va'] + fi_sec['raw_sz']) if fi_sec else 0
 
-    # Map TypeInfoData VA -> ASCII class name
+    # Map TypeInfoData VA -> metadata (name, size, alignment, field_count, inline fieldinf ptr)
     ti_data_names: dict[int, str] = {}
+    ti_data_meta: dict[int, dict[str, Any]] = {}
     blob = pe.data[ti_sec['raw_off']:ti_sec['raw_off'] + ti_sec['raw_sz']]
-    for off in range(0, len(blob) - 4, 4):
+    for off in range(0, len(blob) - 16, 4):
         name_va = struct.unpack_from('<I', blob, off)[0]
         raw = pe.read_cstr(name_va, 128)
         if raw and len(raw) >= 3 and all(32 <= b < 127 for b in raw):
             text = raw.decode('ascii')
             if text[0].isalpha() and all(c.isalnum() or c in '_:' for c in text):
-                ti_data_names[ti_va + off] = text
+                tid_va = ti_va + off
+                ti_data_names[tid_va] = text
+                flags_sz = struct.unpack_from('<I', blob, off + 4)[0]
+                align_fc = struct.unpack_from('<I', blob, off + 12)[0]
+                inline_fi = struct.unpack_from('<I', blob, off + 24)[0] if off + 28 <= len(blob) else 0
+                ti_data_meta[tid_va] = {
+                    'name': text,
+                    'type_info_data_va': tid_va,
+                    'flags': flags_sz & 0xFFFF,
+                    'size': (flags_sz >> 16) & 0xFFFF,
+                    'alignment': align_fc & 0xFF,
+                    'field_count': (align_fc >> 8) & 0xFF,
+                    'field_va': inline_fi if fi_lo <= inline_fi < fi_hi else 0,
+                }
 
     if not ti_data_names:
-        return []
+        return [], []
 
-    # Map ClassInfo VA -> class name via `68 <TypeInfoData_VA> b9 <ClassInfo_VA>` in executable sections
+    # Map ClassInfo VA -> class name, super_class_info_va, factory_va, field_info_va
+    # Initializer shapes in .text / ctr:
+    #   [68 <fieldinf>] [68 <factory>] [68 <super_ci>] 68 <TypeInfoData_VA> b9 <ClassInfo_VA>
     class_info_names: dict[int, str] = {}
+    class_info_details: dict[int, dict[str, Any]] = {}
     for sec in pe.sections:
         if not sec['executable'] or sec['raw_sz'] < 10:
             continue
@@ -345,13 +367,97 @@ def _scan_frostbite_typeinfo(pe: Pe32View, max_vtable_slots: int, existing_vtabl
                 if tid_va in ti_data_names:
                     ci_va = struct.unpack_from('<I', code, pos + 6)[0]
                     class_info_names[ci_va] = ti_data_names[tid_va]
+                    super_ci = 0
+                    factory_va = 0
+                    field_va = ti_data_meta[tid_va]['field_va']
+                    if pos >= 5 and code[pos - 5] == 0x68:
+                        cand_super = struct.unpack_from('<I', code, pos - 4)[0]
+                        if ti_va <= cand_super < ti_va + ti_sec['vsize']:
+                            super_ci = cand_super
+                    if pos >= 10 and code[pos - 10] == 0x68:
+                        cand_fac = struct.unpack_from('<I', code, pos - 9)[0]
+                        if pe.is_executable_va(cand_fac):
+                            factory_va = cand_fac
+                    if pos >= 15 and code[pos - 15] == 0x68:
+                        cand_fi = struct.unpack_from('<I', code, pos - 14)[0]
+                        if fi_lo <= cand_fi < fi_hi:
+                            field_va = cand_fi
+                    class_info_details[ci_va] = {
+                        'tid_va': tid_va,
+                        'super_ci': super_ci,
+                        'factory_va': factory_va,
+                        'field_va': field_va,
+                    }
             pos += 1
 
+    # Reconstruct Frostbite struct/class field layouts from fieldinf
+    layouts: list[dict[str, Any]] = []
+    seen_layout_tids: set[int] = set()
+
+    def parse_fields(field_va: int, count: int) -> list[dict[str, Any]]:
+        if not field_va or not count or not fi_sec:
+            return []
+        fields: list[dict[str, Any]] = []
+        for idx in range(min(count, 256)):
+            entry_va = field_va + idx * 24
+            off = pe.va_to_offset(entry_va)
+            if off is None or off + 24 > len(pe.data):
+                break
+            f_name_va, f_flags, f_type_va, _res, f_offset, f_sec_off = struct.unpack_from('<IIIIII', pe.data, off)
+            f_name_raw = pe.read_cstr(f_name_va, 128)
+            if not f_name_raw or not all(32 <= b < 127 for b in f_name_raw):
+                break
+            f_type = class_info_names.get(f_type_va) or ti_data_names.get(f_type_va) or f'0x{f_type_va:08x}'
+            fields.append({
+                'name': f_name_raw.decode('ascii'),
+                'type': f_type,
+                'offset': f_offset,
+                'flags': f_flags,
+            })
+        fields.sort(key=lambda item: (item['offset'], item['name']))
+        return fields
+
+    for ci_va, det in class_info_details.items():
+        tid_va = det['tid_va']
+        meta = ti_data_meta[tid_va]
+        fields = parse_fields(det['field_va'], meta['field_count'])
+        super_name = class_info_names.get(det['super_ci'], '')
+        if fields or super_name or det['factory_va']:
+            seen_layout_tids.add(tid_va)
+            layouts.append({
+                'class_name': meta['name'],
+                'namespace': _infer_frostbite_subsystem(meta['name']),
+                'size': meta['size'],
+                'alignment': meta['alignment'],
+                'super_class': super_name,
+                'factory_va': det['factory_va'],
+                'field_count': len(fields),
+                'fields': fields,
+            })
+
+    # Also include standalone value structs (Vec2/Vec3/Vec4/Quat/LinearTransform) whose TypeInfoData points to fieldinf
+    for tid_va, meta in ti_data_meta.items():
+        if tid_va in seen_layout_tids or not meta['field_va'] or not meta['field_count']:
+            continue
+        fields = parse_fields(meta['field_va'], meta['field_count'])
+        if fields:
+            layouts.append({
+                'class_name': meta['name'],
+                'namespace': _infer_frostbite_subsystem(meta['name']),
+                'size': meta['size'],
+                'alignment': meta['alignment'],
+                'super_class': '',
+                'factory_va': 0,
+                'field_count': len(fields),
+                'fields': fields,
+            })
+
     if not class_info_names:
-        return []
+        return [], layouts
 
     # Map getType() stub VA -> class name via `b8 <ClassInfo_VA> c3` in executable sections
     get_type_stubs: dict[int, str] = {}
+    get_type_super: dict[int, str] = {}
     for sec in pe.sections:
         if not sec['executable'] or sec['raw_sz'] < 6:
             continue
@@ -365,11 +471,15 @@ def _scan_frostbite_typeinfo(pe: Pe32View, max_vtable_slots: int, existing_vtabl
             if code[pos + 5] == 0xC3:
                 ci_va = struct.unpack_from('<I', code, pos + 1)[0]
                 if ci_va in class_info_names:
-                    get_type_stubs[sec['va'] + pos] = class_info_names[ci_va]
+                    stub_va = sec['va'] + pos
+                    get_type_stubs[stub_va] = class_info_names[ci_va]
+                    super_ci = class_info_details.get(ci_va, {}).get('super_ci', 0)
+                    if super_ci in class_info_names:
+                        get_type_super[stub_va] = class_info_names[super_ci]
             pos += 1
 
     if not get_type_stubs:
-        return []
+        return [], layouts
 
     # Find .rdata vtables whose slot 0 is a getType() stub
     results: list[dict[str, Any]] = []
@@ -399,6 +509,7 @@ def _scan_frostbite_typeinfo(pe: Pe32View, max_vtable_slots: int, existing_vtabl
             if not methods:
                 continue
             cls_name = get_type_stubs[fn0]
+            super_name = get_type_super.get(fn0, '')
             results.append({
                 'class_name': cls_name,
                 'mangled_name': cls_name,
@@ -408,11 +519,106 @@ def _scan_frostbite_typeinfo(pe: Pe32View, max_vtable_slots: int, existing_vtabl
                 'vtable_rva': vtable_va - pe.image_base,
                 'locator_va': 0,
                 'offset': 0,
-                'base_classes': [],
+                'base_classes': [super_name] if super_name else [],
                 'method_count': len(methods),
                 'methods': methods,
             })
-    return results
+    return results, layouts
+
+
+def _infer_string_subsystem(text: str) -> str:
+    low = text.lower()
+    for needle, tag in (
+        ('havok', 'Havok'),
+        ('hkp', 'Havok'),
+        ('scaleform', 'Scaleform'),
+        ('gfx', 'Scaleform'),
+        ('bink', 'Bink'),
+        ('d3d11', 'Render'),
+        ('dxgi', 'Render'),
+        ('shader', 'Render'),
+        ('directsound', 'Audio'),
+        ('dsound', 'Audio'),
+        ('fmod', 'Audio'),
+        ('audio', 'Audio'),
+        ('weapon', 'Gameplay'),
+        ('soldier', 'Gameplay'),
+        ('vehicle', 'Gameplay'),
+        ('physics', 'Physics'),
+        ('network', 'Network'),
+        ('plasma', 'Online'),
+        ('fesl', 'Online'),
+        ('theater', 'Online'),
+        ('clientlevel', 'Client'),
+        ('serverlevel', 'Server'),
+    ):
+        if needle in low:
+            return tag
+    return ''
+
+
+def scan_string_xrefs(image: Path | Pe32View, function_entries: list[int] | None = None,
+                      min_length: int = 5, max_strings_per_fn: int = 12) -> dict[int, dict[str, Any]]:
+    """Map executable function entry VAs to referenced read-only ASCII strings and inferred subsystems."""
+    pe = image if isinstance(image, Pe32View) else Pe32View(image)
+    str_pattern = re.compile(rb'[ -~]{' + str(min_length).encode('ascii') + rb',200}\x00')
+    string_table: dict[int, str] = {}
+    for sec in pe.sections:
+        if sec['executable'] or sec['raw_sz'] < min_length + 1:
+            continue
+        blob = pe.data[sec['raw_off']:sec['raw_off'] + sec['raw_sz']]
+        for match in str_pattern.finditer(blob):
+            s = match.group(0)[:-1].decode('ascii', errors='ignore')
+            # Filter noisy non-word punctuation runs
+            if sum(c.isalpha() for c in s) < 3:
+                continue
+            string_table[sec['va'] + match.start()] = s
+
+    if not string_table:
+        return {}
+
+    ordered_fns = sorted(set(function_entries)) if function_entries else []
+    xrefs: dict[int, list[str]] = {}
+    seen_pair: set[tuple[int, str]] = set()
+    # Scan .text for `push imm32` (0x68) and `mov reg32, imm32` (0xB8..0xBF)
+    opcodes = {0x68, 0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF}
+    for sec in pe.sections:
+        if not sec['executable'] or sec['raw_sz'] < 5:
+            continue
+        code = pe.data[sec['raw_off']:sec['raw_off'] + sec['raw_sz']]
+        sec_va = sec['va']
+        limit = len(code) - 5
+        for pos in range(limit):
+            if code[pos] not in opcodes:
+                continue
+            imm = struct.unpack_from('<I', code, pos + 1)[0]
+            text = string_table.get(imm)
+            if text is None:
+                continue
+            site_va = sec_va + pos
+            if ordered_fns:
+                idx = bisect_right(ordered_fns, site_va) - 1
+                if idx < 0:
+                    continue
+                owner_va = ordered_fns[idx]
+            else:
+                owner_va = site_va
+            key = (owner_va, text)
+            if key in seen_pair:
+                continue
+            seen_pair.add(key)
+            bucket = xrefs.setdefault(owner_va, [])
+            if len(bucket) < max_strings_per_fn:
+                bucket.append(text)
+
+    result: dict[int, dict[str, Any]] = {}
+    for owner_va, strings in xrefs.items():
+        tags = sorted({tag for s in strings if (tag := _infer_string_subsystem(s))})
+        result[owner_va] = {
+            'strings': strings,
+            'subsystems': tags,
+        }
+    return result
 
 
 def build_method_owner_map(rtti: dict[str, Any]) -> dict[int, list[dict[str, Any]]]:
@@ -433,6 +639,7 @@ def main() -> int:
     parser.add_argument('--image', type=Path, required=True)
     parser.add_argument('--out', type=Path, help='Write full semantic RTTI inventory JSON')
     parser.add_argument('--lookup', action='append', default=[], help='Hex/int VA to look up')
+    parser.add_argument('--dump-struct', help='Regex matching struct/class name to print reconstructed C++ fields')
     parser.add_argument('--export-seeds-for', help='Regex matching class_name or namespace')
     parser.add_argument('--profile', type=Path, help='Optional existing profile.json to exclude already-seeded VAs')
     parser.add_argument('--out-candidates', type=Path, help='Output candidate JSON for compile_seed_batch.py')
@@ -440,12 +647,23 @@ def main() -> int:
 
     rtti = scan_msvc_rtti(args.image.resolve(strict=True))
     print(f"semantic-rtti: {rtti['type_descriptor_count']} TypeDescriptors, "
-          f"{rtti['vtable_count']} vtables, {rtti['unique_method_count']} unique virtual methods")
+          f"{rtti['vtable_count']} vtables, {rtti['unique_method_count']} unique virtual methods, "
+          f"{rtti['struct_layout_count']} struct/class layouts")
     top_ns = list(rtti['namespaces'].items())[:12]
     print('top namespaces:', top_ns)
 
     if args.out:
         trace_profile.write_json_atomic(args.out, rtti)
+
+    if args.dump_struct:
+        rx = re.compile(args.dump_struct, re.IGNORECASE)
+        matched = [s for s in rtti['struct_layouts'] if rx.search(s['class_name'])]
+        print(f'dump-struct {args.dump_struct!r}: {len(matched)} match(es)')
+        for s in matched[:20]:
+            parent = f" : {s['super_class']}" if s['super_class'] else ''
+            print(f"struct {s['class_name']}{parent} // size=0x{s['size']:x}, align={s['alignment']}")
+            for f in s['fields']:
+                print(f"  +0x{f['offset']:04x}  {f['type']} {f['name']};")
 
     if args.lookup:
         owners = build_method_owner_map(rtti)

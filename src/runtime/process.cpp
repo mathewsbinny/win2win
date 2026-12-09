@@ -313,6 +313,47 @@ void Process::load(const Image& image,std::span<const LiftedImage> lifted) {
     source_image_=std::make_unique<Image>(image);
     loaded_=true;set_error(0);
 }
+void Process::register_guest_hook(U32 guest_va,GuestHookFunction fn) {
+    if(!fn)throw std::runtime_error("invalid guest hook registration");
+    std::lock_guard g(observer_mutex_);
+    guest_hooks_[guest_va]=std::move(fn);
+    has_guest_hooks_.store(true,std::memory_order_release);
+}
+bool Process::unregister_guest_hook(U32 guest_va) {
+    std::lock_guard g(observer_mutex_);
+    const bool removed=guest_hooks_.erase(guest_va)!=0;
+    if(guest_hooks_.empty())has_guest_hooks_.store(false,std::memory_order_release);
+    return removed;
+}
+bool Process::has_guest_hook(U32 guest_va) const {
+    if(!has_guest_hooks_.load(std::memory_order_acquire))return false;
+    std::lock_guard g(observer_mutex_);
+    return guest_hooks_.contains(guest_va);
+}
+bool Process::guest_hook_on_page(U32 pc) const {
+    if(!has_guest_hooks_.load(std::memory_order_acquire))return false;
+    std::lock_guard g(observer_mutex_);
+    const auto it=guest_hooks_.lower_bound(pc&~4095u);
+    return it!=guest_hooks_.end() && (it->first>>12)==(pc>>12);
+}
+void Process::return_from_guest_hook(U32 eax_value,unsigned stdcall_stack_args) {
+    if(stdcall_stack_args>64)throw std::runtime_error("too many guest hook stack arguments");
+    const auto ret=memory.load(cpu.r[ESP],32);
+    cpu.r[EAX]=eax_value;
+    cpu.r[ESP]+=4u+stdcall_stack_args*4u;
+    cpu.eip=ret;
+}
+bool Process::dispatch_guest_hook() {
+    if(!has_guest_hooks_.load(std::memory_order_acquire))return false;
+    GuestHookFunction fn;
+    {
+        std::lock_guard g(observer_mutex_);
+        const auto found=guest_hooks_.find(cpu.eip);
+        if(found==guest_hooks_.end())return false;
+        fn=found->second;
+    }
+    return fn(*this);
+}
 void Process::register_api(const std::string& dll,const std::string& name,unsigned arguments,std::function<U32(Process&)> fn,bool caller_cleans_stack,bool result_in_edx) {
     if(arguments>64 || !fn)throw std::runtime_error("invalid API registration");
     const auto key=canonical(dll)+"!"+name;
@@ -719,6 +760,7 @@ unsigned Process::step_guest(std::optional<U32>& previous_pc,const char* failure
     };
     try {
         if(allow_hot_block && hot_step_ &&
+           !has_guest_hooks_.load(std::memory_order_relaxed) &&
            std::binary_search(hot_entries_.begin(),hot_entries_.end(),pc) &&
            !has_runnable_guest_worker() &&
            !has_pending_io() && !(wave_audio_ && wave_audio_->has_pending_buffers())) {
@@ -740,6 +782,7 @@ unsigned Process::step_guest(std::optional<U32>& previous_pc,const char* failure
                 const auto it=pending_first_hits_.lower_bound(pc&~4095u);
                 if(it!=pending_first_hits_.end() && (*it>>12)==(pc>>12))slice_limit=1u;
             }
+            if(slice_limit>1u && guest_hook_on_page(pc))slice_limit=1u;
             if(slice_limit>1u && next_progress_)
                 slice_limit=unsigned(std::min<std::uint64_t>(slice_limit,next_progress_-executed_instructions));
             if(slice_limit>1u && diagnostics_)
@@ -850,13 +893,22 @@ U32 Process::callback(U32 address,std::span<const U32> args,bool stdcall,
                     (void)mt_checkout_budget(1u,cpu.eip);
                     if(dispatch_api()){previous_pc.reset();continue;}
                 }
+                if(has_guest_hooks_.load(std::memory_order_acquire) && has_guest_hook(cpu.eip)) {
+                    const U32 hook_pc=cpu.eip;
+                    if(dispatch_guest_hook()) {
+                        (void)mt_checkout_budget(1u,hook_pc);
+                        mt_record_slice(hook_pc,cpu.thread_id,1u);
+                        previous_pc.reset();
+                        continue;
+                    }
+                }
                 const U32 owner=current_worker_;
                 const U32 quantum=options.worker_quantum?options.worker_quantum:1024u;
                 std::uint64_t local_budget=mt_checkout_budget(std::max<U32>(quantum,4u*1024u*1024u),cpu.eip);
                 const U32 start_pc=cpu.eip;
                 const U32 tid=cpu.thread_id;
                 PageSliceRun slice{};
-                slice.limit=unsigned(std::min<std::uint64_t>(local_budget,quantum));
+                slice.limit=guest_hook_on_page(start_pc)?1u:unsigned(std::min<std::uint64_t>(local_budget,quantum));
                 swap_active_slot(owner);
                 Cpu& slot_cpu=owner?workers_.at(owner)->context:main_slot_.context;
                 api_mutex_.unlock();
@@ -892,7 +944,10 @@ U32 Process::callback(U32 address,std::span<const U32> args,bool stdcall,
             } else {
                 tick(budget,cpu.eip);
                 if(dispatch_api())previous_pc.reset();
-                else step_guest(previous_pc,"untranslated callback instruction",address);
+                else if(has_guest_hooks_.load(std::memory_order_relaxed) && dispatch_guest_hook()) {
+                    previous_pc.reset();
+                    ++executed_instructions;
+                } else step_guest(previous_pc,"untranslated callback instruction",address);
             }
         }
         if(!exited_ && cpu.r[ESP]!=saved.r[ESP]-(stdcall?0u:U32(args.size()*4)))throw GuestFault(FaultKind::unsupported,cpu.eip,"callback ABI stack cleanup mismatch");
@@ -1317,6 +1372,11 @@ bool Process::run_worker_slice(U32 handle,Worker& worker) {
                         worker.previous_pc.reset();
                         break;
                     }
+                } else if(has_guest_hooks_.load(std::memory_order_relaxed) && dispatch_guest_hook()) {
+                    worker.previous_pc.reset();
+                    ++executed_instructions;
+                    ++step_i;
+                    continue;
                 } else if((executed_instructions&511u)==0 && has_pending_io()) {
                     poll_async_io();
                     if(exited_)break;
@@ -1540,9 +1600,33 @@ void Process::worker_thread_main(U32 handle,Worker& worker) {
                 swap_active_slot(handle);
                 continue;
             }
+            if(has_guest_hooks_.load(std::memory_order_acquire) && has_guest_hook(eip)) {
+                bool handled=false;
+                {
+                    std::lock_guard lock(api_mutex_);
+                    if(exited_)break;
+                    swap_active_slot(handle);
+                    current_worker_=handle;
+                    try {
+                        handled=dispatch_guest_hook();
+                    } catch(...) {
+                        current_worker_=0;
+                        swap_active_slot(handle);
+                        throw;
+                    }
+                    current_worker_=0;
+                    swap_active_slot(handle);
+                }
+                if(handled) {
+                    (void)mt_checkout_budget(1u,eip);
+                    worker.previous_pc.reset();
+                    mt_record_slice(eip,worker.id,1u);
+                    continue;
+                }
+            }
             std::uint64_t local_budget=mt_checkout_budget(std::max<U32>(quantum,4u*1024u*1024u),eip);
             PageSliceRun slice{};
-            slice.limit=unsigned(std::min<std::uint64_t>(local_budget,quantum));
+            slice.limit=guest_hook_on_page(eip)?1u:unsigned(std::min<std::uint64_t>(local_budget,quantum));
             bool translated=true;
             try {
                 if(slice_step_ && slice.limit>1u) {
@@ -1705,9 +1789,31 @@ U32 Process::run_multithreaded() {
                 swap_active_slot(0);
                 continue;
             }
+            if(has_guest_hooks_.load(std::memory_order_acquire) && has_guest_hook(eip)) {
+                bool handled=false;
+                {
+                    std::lock_guard lock(api_mutex_);
+                    if(exited_)break;
+                    swap_active_slot(0);
+                    current_worker_=0;
+                    try {
+                        handled=dispatch_guest_hook();
+                    } catch(...) {
+                        swap_active_slot(0);
+                        throw;
+                    }
+                    swap_active_slot(0);
+                }
+                if(handled) {
+                    (void)mt_checkout_budget(1u,eip);
+                    previous_pc.reset();
+                    mt_record_slice(eip,1u,1u);
+                    continue;
+                }
+            }
             std::uint64_t local_budget=mt_checkout_budget(std::max<U32>(quantum,4u*1024u*1024u),eip);
             PageSliceRun slice{};
-            slice.limit=unsigned(std::min<std::uint64_t>(local_budget,quantum));
+            slice.limit=guest_hook_on_page(eip)?1u:unsigned(std::min<std::uint64_t>(local_budget,quantum));
             bool translated=true;
             try {
                 if(slice_step_ && slice.limit>1u) {
@@ -1810,6 +1916,11 @@ U32 Process::run() {
             tick(budget,cpu.eip);
             if(cpu.eip>=0xf0000000u && cpu.eip<next_thunk_) {
                 if(dispatch_api()){previous_pc.reset();workers_may_be_runnable=true;break;}
+            } else if(has_guest_hooks_.load(std::memory_order_relaxed) && dispatch_guest_hook()) {
+                previous_pc.reset();
+                ++executed_instructions;
+                ++step_i;
+                continue;
             } else if((executed_instructions&511u)==0 && has_pending_io()) {
                 poll_async_io();
                 if(exited_)break;

@@ -52,5 +52,53 @@ int main(){try{
       }
     wr::Decoder d;std::array<std::uint8_t,5>b{0xe8,0xfb,0xff,0xff,0xff};auto i=d.decode(b,0x401000);CHECK(i && i->target==0x401000 && i->flow==wr::Flow::call);
     std::array<std::uint8_t,1>bad{0x0f};CHECK(!d.decode(bad,0x401000));
+    {
+        // Synthetic image testing enhanced CFG recovery:
+        //  1. Switch table with 8-bit CMP + MOVZX + register copy (mov ecx, eax; jmp [ecx*4 + table])
+        //  2. Subobject constructor vtable store (mov dword ptr [esi+8], vtable_va)
+        wr::Image img;
+        img.base=0x400000; img.size=0x3000; img.entry=0x401000; img.headers_size=0x200;
+        img.sections.push_back({".text",0x1000,0x200,0x200,0x200,0x60000020u});
+        img.sections.push_back({".rdata",0x2000,0x200,0x400,0x200,0x40000040u});
+        img.bytes.assign(0x600,0x00);
+        // .text @ 0x401000 (file 0x200):
+        //   0x401000: c7 46 08 40 20 40 00   mov dword ptr [esi+8], 0x402040 (subobject vtable)
+        //   0x401007: 3c 02                  cmp al, 2
+        //   0x401009: 77 10                  ja 0x40101b (default)
+        //   0x40100b: 0f b6 c0               movzx eax, al
+        //   0x40100e: 8b c8                  mov ecx, eax
+        //   0x401010: ff 24 8d 00 20 40 00   jmp dword ptr [ecx*4 + 0x402000]
+        //   0x401017: 90 90 90 90
+        //   0x40101b: c3                     ret (default)
+        //   0x401020: c3                     ret (case 0)
+        //   0x401024: c3                     ret (case 1)
+        //   0x401028: c3                     ret (case 2)
+        //   0x401030: c3                     ret (vtable[0])
+        //   0x401034: c3                     ret (vtable[1])
+        const std::uint8_t code[]={
+            0xc7,0x46,0x08,0x40,0x20,0x40,0x00,
+            0x3c,0x02,
+            0x77,0x10,
+            0x0f,0xb6,0xc0,
+            0x8b,0xc8,
+            0xff,0x24,0x8d,0x00,0x20,0x40,0x00
+        };
+        std::copy(std::begin(code),std::end(code),img.bytes.begin()+0x200);
+        img.bytes[0x21b]=0xc3;
+        img.bytes[0x220]=0xc3; img.bytes[0x224]=0xc3; img.bytes[0x228]=0xc3;
+        img.bytes[0x230]=0xc3; img.bytes[0x234]=0xc3;
+        auto put32=[&](std::size_t off,wr::U32 v){
+            img.bytes[off]=v&0xff; img.bytes[off+1]=(v>>8)&0xff;
+            img.bytes[off+2]=(v>>16)&0xff; img.bytes[off+3]=(v>>24)&0xff;
+        };
+        // Switch table @ 0x402000 (file 0x400)
+        put32(0x400,0x401020); put32(0x404,0x401024); put32(0x408,0x401028);
+        // Subobject vtable @ 0x402040 (file 0x440)
+        put32(0x440,0x401030); put32(0x444,0x401034);
+        const auto g=wr::discover(img,0x401000,1000,false,{},true);
+        CHECK(g.recovered_tables.size()==1);
+        CHECK(g.instructions.contains(0x401020) && g.instructions.contains(0x401024) && g.instructions.contains(0x401028));
+        CHECK(g.instructions.contains(0x401030) && g.instructions.contains(0x401034));
+    }
     std::cout<<"core checks passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

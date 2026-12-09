@@ -159,6 +159,44 @@ class FunctionIndexTests(unittest.TestCase):
             self.assertEqual(by_va[0x401010]['semantic_owners'][0]['class_name'], 'dice::ClientSoldier')
             self.assertEqual(by_va[0x401030]['semantic_owners'][0]['slot'], 1)
 
+    def test_string_xref_attribution(self) -> None:
+        base = 0x400000
+        data = bytearray(0x600)
+        data[0:2] = b'MZ'
+        struct.pack_into('<I', data, 0x3C, 0x80)
+        data[0x80:0x84] = b'PE\0\0'
+        struct.pack_into('<H', data, 0x86, 2)
+        struct.pack_into('<H', data, 0x94, 0xE0)
+        struct.pack_into('<H', data, 0x98, 0x10B)
+        struct.pack_into('<I', data, 0x98 + 28, base)
+        struct.pack_into('<I', data, 0x98 + 56, 0x3000)
+        sec = 0x98 + 0xE0
+        data[sec:sec + 5] = b'.text'
+        struct.pack_into('<IIII', data, sec + 8, 0x200, 0x1000, 0x200, 0x200)
+        struct.pack_into('<I', data, sec + 36, 0x60000020)
+        sec2 = sec + 40
+        data[sec2:sec2 + 6] = b'.rdata'
+        struct.pack_into('<IIII', data, sec2 + 8, 0x200, 0x2000, 0x200, 0x400)
+        struct.pack_into('<I', data, sec2 + 36, 0x40000040)
+        # .rdata @ 0x402000 (file 0x400): "WeaponFiring::fire\0"
+        s = b'WeaponFiring::fire\0'
+        data[0x400:0x400 + len(s)] = s
+        # .text @ 0x401010 (file 0x210): push 0x402000; ret
+        data[0x210] = 0x68
+        struct.pack_into('<I', data, 0x211, base + 0x2000)
+        data[0x215] = 0xC3
+        with tempfile.TemporaryDirectory() as temporary:
+            image = Path(temporary) / 'str_game.exe'
+            image.write_bytes(bytes(data))
+            cfg = {'schema': 'win2win.cfg.v1', 'roots': [0x401010],
+                   'function_candidates': [0x401010],
+                   'instructions': [{'address': 0x401010, 'size': 5}, {'address': 0x401015, 'size': 1}], 'edges': []}
+            idx = indexer.build_index(image, cfg, include_strings=True)
+            self.assertEqual(idx['string_attributed_function_count'], 1)
+            fn = idx['functions'][0]
+            self.assertEqual(fn['referenced_strings'], ['WeaponFiring::fire'])
+            self.assertIn('Gameplay', fn['inferred_subsystems'])
+
 
 if __name__ == '__main__':
     unittest.main()

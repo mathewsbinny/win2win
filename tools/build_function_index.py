@@ -16,7 +16,8 @@ def load(path: Path | None) -> dict | None:
 
 
 def build_index(image: Path, cfg: dict, coverage: dict | None = None,
-                trace: dict | None = None, include_rtti: bool = False) -> dict:
+                trace: dict | None = None, include_rtti: bool = False,
+                include_strings: bool = False) -> dict:
     if cfg.get('schema') != 'win2win.cfg.v1':
         raise ValueError('unknown CFG schema')
     if coverage is not None and coverage.get('schema') != 'win2win.coverage.v1':
@@ -70,6 +71,7 @@ def build_index(image: Path, cfg: dict, coverage: dict | None = None,
     if rtti_owners:
         candidates.update(va for va in rtti_owners if base <= va < limit)
     ordered = sorted(candidates)
+    string_xrefs = semantic_rtti.scan_string_xrefs(image, ordered) if include_strings else {}
     callers: dict[int, set[int]] = {address: set() for address in ordered}
     for edge in cfg.get('edges', []):
         target = edge.get('to')
@@ -107,6 +109,10 @@ def build_index(image: Path, cfg: dict, coverage: dict | None = None,
                   'blocking_forms': sorted(blockers[address], key=lambda row: (row['address'], row['form'], row['reason']))}
         if address in rtti_owners:
             fn_row['semantic_owners'] = rtti_owners[address]
+        if address in string_xrefs:
+            fn_row['referenced_strings'] = string_xrefs[address]['strings']
+            if string_xrefs[address]['subsystems']:
+                fn_row['inferred_subsystems'] = string_xrefs[address]['subsystems']
         functions.append(fn_row)
     entry_rows = [{'rva': address - base, 'preferred_va': address,
                    'trace_hits': hits, 'admitted': True,
@@ -121,6 +127,10 @@ def build_index(image: Path, cfg: dict, coverage: dict | None = None,
         result['rtti_vtable_count'] = rtti_data['vtable_count']
         result['rtti_namespaces'] = rtti_data['namespaces']
         result['rtti_vtables'] = rtti_data['vtables']
+        result['struct_layout_count'] = rtti_data.get('struct_layout_count', 0)
+        result['struct_layouts'] = rtti_data.get('struct_layouts', [])
+    if include_strings:
+        result['string_attributed_function_count'] = len(string_xrefs)
     return result
 
 
@@ -131,13 +141,16 @@ def main() -> int:
     parser.add_argument('--coverage', type=Path)
     parser.add_argument('--trace', type=Path)
     parser.add_argument('--with-rtti', action='store_true',
-                        help='Attach MSVC RTTI and Frostbite typeinfo class/vtable semantic labels')
+                        help='Attach MSVC RTTI and Frostbite typeinfo class/vtable/field semantic labels')
+    parser.add_argument('--with-strings', action='store_true',
+                        help='Attach referenced ASCII strings and inferred subsystems per function')
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args()
     result = build_index(args.image.resolve(strict=True), load(args.cfg.resolve(strict=True)),
                          load(args.coverage.resolve(strict=True)) if args.coverage else None,
                          load(args.trace.resolve(strict=True)) if args.trace else None,
-                         include_rtti=args.with_rtti)
+                         include_rtti=args.with_rtti,
+                         include_strings=args.with_strings)
     trace_profile.write_json_atomic(args.out, result)
     print(f"function index: {result['function_count']} candidates")
     return 0
