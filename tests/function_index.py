@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 import build_function_index as indexer
 import compile_trace_profile as trace_profile
+import semantic_rtti
 
 
 def pe32(base: int = 0x400000, size: int = 0x4000) -> bytes:
@@ -103,6 +104,60 @@ class FunctionIndexTests(unittest.TestCase):
                              'unsupported-instruction')
             self.assertEqual(result['functions'][0]['blocking_forms'][0]['address'],
                              0x18001000)
+
+    def test_reconstructs_msvc_rtti_vtable_and_semantic_owners(self):
+        # Build a minimal 2-section PE32 (.text at RVA 0x1000, .rdata at RVA 0x2000)
+        # containing a real 32-bit MSVC TypeDescriptor + CompleteObjectLocator + vftable.
+        base = 0x400000
+        data = bytearray(0x600)
+        data[:2] = b'MZ'
+        struct.pack_into('<I', data, 0x3C, 0x80)
+        data[0x80:0x84] = b'PE\0\0'
+        struct.pack_into('<H', data, 0x80 + 6, 2)       # 2 sections
+        struct.pack_into('<H', data, 0x80 + 20, 0xE0)   # OptionalHeader size
+        opt = 0x80 + 24
+        struct.pack_into('<H', data, opt, 0x10B)        # PE32
+        struct.pack_into('<I', data, opt + 28, base)
+        struct.pack_into('<I', data, opt + 56, 0x3000)
+        sec = opt + 0xE0
+        # Section 0: .text (RVA 0x1000, raw 0x200, size 0x200, executable)
+        data[sec:sec + 5] = b'.text'
+        struct.pack_into('<IIII', data, sec + 8, 0x200, 0x1000, 0x200, 0x200)
+        struct.pack_into('<I', data, sec + 36, 0x60000020)
+        # Section 1: .rdata (RVA 0x2000, raw 0x400, size 0x200, read-only)
+        sec1 = sec + 40
+        data[sec1:sec1 + 6] = b'.rdata'
+        struct.pack_into('<IIII', data, sec1 + 8, 0x200, 0x2000, 0x200, 0x400)
+        struct.pack_into('<I', data, sec1 + 36, 0x40000040)
+        # .rdata layout at VA 0x402000 (file offset 0x400):
+        #   +0x00: TypeDescriptor { pVFTable=0, spare=0, ".?AVClientSoldier@dice@@\0" }
+        #   +0x40: RTTIClassHierarchyDescriptor { sig=0, attr=0, numBases=0, pBaseArray=0 }
+        #   +0x60: RTTICompleteObjectLocator { sig=0, off=0, cdOff=0, pTD=0x402000, pCHD=0x402040 }
+        #   +0x80: vftable[-1] = 0x402060 (locator), vftable[0] = 0x401010, vftable[1] = 0x401030
+        td_name = b'.?AVClientSoldier@dice@@\0'
+        data[0x408:0x408 + len(td_name)] = td_name
+        struct.pack_into('<IIIII', data, 0x460, 0, 0, 0, base + 0x2000, base + 0x2040)
+        struct.pack_into('<III', data, 0x480, base + 0x2060, base + 0x1010, base + 0x1030)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            image = Path(temporary) / 'rtti_game.exe'
+            image.write_bytes(bytes(data))
+            rtti = semantic_rtti.scan_msvc_rtti(image)
+            self.assertEqual(rtti['vtable_count'], 1)
+            vt = rtti['vtables'][0]
+            self.assertEqual(vt['class_name'], 'dice::ClientSoldier')
+            self.assertEqual(vt['namespace'], 'dice')
+            self.assertEqual([m['preferred_va'] for m in vt['methods']], [0x401010, 0x401030])
+
+            cfg = {'schema': 'win2win.cfg.v1', 'roots': [0x401010],
+                   'function_candidates': [0x401010],
+                   'instructions': [{'address': 0x401010, 'size': 1}], 'edges': []}
+            idx = indexer.build_index(image, cfg, include_rtti=True)
+            self.assertEqual(idx['rtti_vtable_count'], 1)
+            by_va = {row['preferred_va']: row for row in idx['functions']}
+            self.assertIn('rtti', by_va[0x401010]['sources'])
+            self.assertEqual(by_va[0x401010]['semantic_owners'][0]['class_name'], 'dice::ClientSoldier')
+            self.assertEqual(by_va[0x401030]['semantic_owners'][0]['slot'], 1)
 
 
 if __name__ == '__main__':
