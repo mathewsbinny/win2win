@@ -112,6 +112,47 @@ during level loading with an untranslated-target fault at guest VA
 control and the five Aurora checks remain open. Keep target-derived artifacts
 and captures in local storage.
 
+## Native-pointer x64 port track
+
+Keep the 32-bit guest build as Win2Win's parity baseline alongside the
+original PE32 game. The baseline runs in a native x64 Windows process while
+preserving the guest's pointer widths and object layouts. Track the native-
+pointer port separately from the 100-point parity audit. Compare the port
+against both builds on matching content, settings, starting state, and inputs.
+
+### Prepare now
+
+- Measure peak committed guest memory, reservations, allocation failures,
+  and the largest or longest-lived allocations on repeatable routes. Record
+  native host allocations separately.
+- Inventory allocation ownership, object layouts and lifetimes, pointer
+  fields, callbacks, and helper-DLL dependencies. Identify which boundaries
+  carry pointers, handles, or offsets and which layouts are shared with files,
+  saves, replays, or network messages.
+- Choose a candidate subsystem with clear ownership and a testable interface.
+  Capture its baseline behavior and write targeted allocation, teardown,
+  and boundary tests. Keep existing asset, save, and wire formats stable
+  through explicit conversion at their boundaries.
+
+### Start widening pointers
+
+Start an opt-in prototype in a separate branch after the 32-bit guest build
+passes the two-launch Aurora protocol below and a repeatable baseline route
+exercises the selected subsystem. A subsystem first used later in the game
+needs its own stable reference route. Full-parity work can continue in
+parallel with the prototype.
+
+Migrate one subsystem at a time. Use native 64-bit pointers for its owned
+objects and explicit adapters at boundaries with 32-bit guest code. Before
+expanding, prove that migrated game logic can allocate and directly use
+objects above the 32-bit address range. If the goal is more than 4 GiB of
+live game-owned memory, demonstrate that separately under a representative
+workload. Verify behavioral parity on the subsystem's reference route,
+including any affected save/load, multiplayer, and DLC behavior.
+
+Consider making the native-pointer build the default after the same release
+candidate passes the full campaign, multiplayer, and DLC parity matrix.
+
 ## Operation Aurora early acceptance protocol
 
 ### Set up the reference and record the run
