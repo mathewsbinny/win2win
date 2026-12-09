@@ -218,6 +218,19 @@ class FunctionIndexTests(unittest.TestCase):
             self.assertEqual(by_va[0x401020]['source_file_evidence'], 'interpolated')
             self.assertEqual(by_va[0x401030]['source_file_evidence'], 'direct')
 
+            # Section-boundary guard & majority-vote check
+            votes_xrefs = {
+                0x401000: {'strings': ['helper.cpp', 'main.cpp'], 'source_file_votes': {'helper.cpp': 1, 'main.cpp': 3}},
+                0x402000: {'strings': ['main.cpp'], 'source_file_votes': {'main.cpp': 1}},
+            }
+            attr, _units = semantic_rtti.interpolate_source_files(
+                [0x401000, 0x401500, 0x402000],
+                votes_xrefs,
+                section_ranges=[(0x401000, 0x401800), (0x402000, 0x402800)],
+            )
+            self.assertEqual(attr[0x401000]['source_file'], 'main.cpp')
+            self.assertNotIn(0x401500, attr)  # must NOT interpolate across executable sections
+
 
 if __name__ == '__main__':
     unittest.main()

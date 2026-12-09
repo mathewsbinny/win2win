@@ -71,10 +71,18 @@ def build_index(image: Path, cfg: dict, coverage: dict | None = None,
     if rtti_owners:
         candidates.update(va for va in rtti_owners if base <= va < limit)
     ordered = sorted(candidates)
-    string_xrefs = semantic_rtti.scan_string_xrefs(image, ordered) if include_strings else {}
-    file_attribution, translation_units = (
-        semantic_rtti.interpolate_source_files(ordered, string_xrefs) if include_strings else ({}, {})
-    )
+    if include_strings:
+        pe_view = semantic_rtti.Pe32View(image)
+        exec_ranges = [
+            (s['va'], s['va'] + max(s['vsize'], s['raw_sz']))
+            for s in pe_view.sections if s['executable']
+        ]
+        string_xrefs = semantic_rtti.scan_string_xrefs(pe_view, ordered)
+        file_attribution, translation_units = semantic_rtti.interpolate_source_files(
+            ordered, string_xrefs, section_ranges=exec_ranges
+        )
+    else:
+        string_xrefs, file_attribution, translation_units = {}, {}, {}
     callers: dict[int, set[int]] = {address: set() for address in ordered}
     for edge in cfg.get('edges', []):
         target = edge.get('to')

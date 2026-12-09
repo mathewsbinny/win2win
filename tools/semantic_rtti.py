@@ -579,6 +579,7 @@ def scan_string_xrefs(image: Path | Pe32View, function_entries: list[int] | None
 
     ordered_fns = sorted(set(function_entries)) if function_entries else []
     xrefs: dict[int, list[str]] = {}
+    file_votes: dict[int, dict[str, int]] = {}
     seen_pair: set[tuple[int, str]] = set()
     # Scan .text for `push imm32` (0x68) and `mov reg32, imm32` (0xB8..0xBF)
     opcodes = {0x68, 0xB8, 0xB9, 0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF}
@@ -603,6 +604,11 @@ def scan_string_xrefs(image: Path | Pe32View, function_entries: list[int] | None
                 owner_va = ordered_fns[idx]
             else:
                 owner_va = site_va
+            # Count every __FILE__ reference for majority vote (not capped by max_strings_per_fn)
+            src_hit = _extract_source_file_token(text)
+            if src_hit is not None:
+                votes = file_votes.setdefault(owner_va, {})
+                votes[src_hit] = votes.get(src_hit, 0) + 1
             key = (owner_va, text)
             if key in seen_pair:
                 continue
@@ -614,10 +620,13 @@ def scan_string_xrefs(image: Path | Pe32View, function_entries: list[int] | None
     result: dict[int, dict[str, Any]] = {}
     for owner_va, strings in xrefs.items():
         tags = sorted({tag for s in strings if (tag := _infer_string_subsystem(s))})
-        result[owner_va] = {
+        row: dict[str, Any] = {
             'strings': strings,
             'subsystems': tags,
         }
+        if owner_va in file_votes:
+            row['source_file_votes'] = file_votes[owner_va]
+        result[owner_va] = row
     return result
 
 
@@ -627,32 +636,42 @@ _SOURCE_FILE_RX = re.compile(
 )
 
 
-def _extract_source_file(strings: list[str]) -> str | None:
-    best_hdr: str | None = None
-    for s in strings:
-        match = _SOURCE_FILE_RX.search(s.strip())
-        if not match:
-            continue
-        candidate = match.group(1).strip().replace('\\', '/')
-        # Require at least one path separator or a clean filename token
-        if ' ' in candidate and '/' not in candidate:
-            continue
-        low = candidate.lower()
-        if low.endswith(('.cpp', '.cc', '.cxx', '.c')):
-            return candidate
-        if best_hdr is None:
-            best_hdr = candidate
-    return best_hdr
+def _extract_source_file_token(text: str) -> str | None:
+    match = _SOURCE_FILE_RX.search(text.strip())
+    if not match:
+        return None
+    candidate = match.group(1).strip().replace('\\', '/')
+    if ' ' in candidate and '/' not in candidate:
+        return None
+    return candidate
+
+
+def _pick_majority_source_file(info: dict[str, Any]) -> str | None:
+    votes: dict[str, int] = dict(info.get('source_file_votes', {}))
+    if not votes:
+        for s in info.get('strings', []):
+            tok = _extract_source_file_token(s)
+            if tok is not None:
+                votes[tok] = votes.get(tok, 0) + 1
+    if not votes:
+        return None
+    # Prefer implementation files (.cpp/.cc/.cxx/.c) over headers; break ties by highest vote count, then name.
+    def rank(item: tuple[str, int]) -> tuple[int, int, str]:
+        path, count = item
+        is_impl = 0 if path.lower().endswith(('.cpp', '.cc', '.cxx', '.c')) else 1
+        return (is_impl, -count, path)
+    return min(votes.items(), key=rank)[0]
 
 
 def interpolate_source_files(function_entries: list[int],
                              string_xrefs: dict[int, dict[str, Any]],
-                             max_gap_bytes: int = 65536) -> tuple[dict[int, dict[str, str]], dict[str, dict[str, int]]]:
+                             max_gap_bytes: int = 65536,
+                             section_ranges: list[tuple[int, int]] | None = None) -> tuple[dict[int, dict[str, str]], dict[str, dict[str, int]]]:
     """Interpolate __FILE__ translation-unit ownership across contiguous functions.
 
-    If two functions within `max_gap_bytes` reference the exact same source file
-    (e.g. from assert(__FILE__) or logging), every intervening function in the
-    sorted address list is attributed to that same translation unit.
+    If two functions within `max_gap_bytes` (and inside the same executable PE
+    section when `section_ranges` is provided) have the same majority-voted
+    source file, every intervening function is attributed to that same unit.
     """
     ordered = sorted(set(function_entries))
     direct: dict[int, str] = {}
@@ -660,9 +679,17 @@ def interpolate_source_files(function_entries: list[int],
         info = string_xrefs.get(va)
         if not info:
             continue
-        src = _extract_source_file(info.get('strings', []))
+        src = _pick_majority_source_file(info)
         if src:
             direct[va] = src
+
+    def section_index(va: int) -> int:
+        if not section_ranges:
+            return 0
+        for idx, (lo, hi) in enumerate(section_ranges):
+            if lo <= va < hi:
+                return idx
+        return -1
 
     attributed: dict[int, dict[str, str]] = {
         va: {'source_file': src, 'evidence': 'direct'}
@@ -678,6 +705,10 @@ def interpolate_source_files(function_entries: list[int],
             continue
         if ordered[j] - ordered[i] > max_gap_bytes:
             continue
+        if section_ranges:
+            sec_i = section_index(ordered[i])
+            if sec_i < 0 or sec_i != section_index(ordered[j]):
+                continue
         for k in range(i + 1, j):
             attributed[ordered[k]] = {'source_file': src_i, 'evidence': 'interpolated'}
 

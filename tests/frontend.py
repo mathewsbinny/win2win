@@ -360,7 +360,7 @@ class Frontend(unittest.TestCase):
         self.invoke('project',image,output)
         emitted=(output/'code_page_1025.cpp').read_text()
         self.assertIn('case 0x401050u:',emitted)
-        self.assertIn('auto target=m.load(',emitted)
+        self.assertIn('auto target=fm.load(',emitted)
 
     def test_writable_pointer_slots_remain_unresolved(self):
         for shared_page in (False,True):
