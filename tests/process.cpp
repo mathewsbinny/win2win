@@ -1939,5 +1939,54 @@ try{
         mp.cpu.eip=wait_stub;
         CHECK(mp.run()==4u*iters);
     }
+    {
+        // Guest-VA function hook registry: intercept, pass-through, unregister, both ST and MT!
+        constexpr wr::U32 entry_pc=0x401000;
+        constexpr wr::U32 callee_pc=0x401020;
+        constexpr wr::U32 after_call=0x401005;
+        for(bool mt : {false, true}) {
+            auto hook_step=[](wr::Cpu& s,wr::Memory& m,std::uint64_t&)->bool {
+                if(s.eip==entry_pc) {
+                    wr::push(s,m,after_call);
+                    s.eip=callee_pc;
+                    return true;
+                }
+                if(s.eip==callee_pc) {
+                    s.r[wr::EAX]=0x1111u;
+                    s.eip=wr::pop(s,m);
+                    return true;
+                }
+                if(s.eip==after_call) {
+                    s.eip=wr::pop(s,m);
+                    return true;
+                }
+                return false;
+            };
+            wr::ProcessOptions opts;
+            opts.multithreaded=mt;
+            opts.instruction_budget=10000;
+            // 1. Intercept and override return value
+            wr::Process hp(hook_step,opts);
+            hp.load(image());
+            unsigned hook_hits=0;
+            hp.register_guest_hook(callee_pc,[&](wr::Process& proc)->bool {
+                ++hook_hits;
+                proc.return_from_guest_hook(0x2222u);
+                return true;
+            });
+            CHECK(hp.has_guest_hook(callee_pc));
+            CHECK(hp.run()==0x2222u && hook_hits==1u);
+            // 2. Pass-through hook (returns false -> runs original guest code)
+            wr::Process hp2(hook_step,opts);
+            hp2.load(image());
+            unsigned passthrough_hits=0;
+            hp2.register_guest_hook(callee_pc,[&](wr::Process&)->bool {
+                ++passthrough_hits;
+                return false;
+            });
+            CHECK(hp2.run()==0x1111u && passthrough_hits==1u);
+            CHECK(hp2.unregister_guest_hook(callee_pc) && !hp2.has_guest_hook(callee_pc));
+        }
+    }
     std::cout<<"process, image, virtual-memory, heap, static/dynamic TLS, ABI and text checks passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

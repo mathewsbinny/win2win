@@ -118,6 +118,10 @@ private:
     std::map<U32,Api> apis_;
     std::map<std::string,U32> api_names_;
     std::map<std::string,U32> data_names_;
+    std::map<U32,std::function<bool(Process&)>> guest_hooks_;
+    std::atomic<bool> has_guest_hooks_{false};
+    bool guest_hook_on_page(U32 pc) const;
+    bool dispatch_guest_hook();
     struct Module {
         U32 handle{}, references{1};
         bool pinned{};
@@ -252,6 +256,11 @@ public:
     U32 module_handle_ex(const std::string& name,std::optional<U32> address,bool unchanged,bool pin);
     std::string module_name(U32 handle) const;
     std::vector<GuestModuleRecord> snapshot_modules() const;
+    using GuestHookFunction=std::function<bool(Process&)>;
+    void register_guest_hook(U32 guest_va,GuestHookFunction fn);
+    bool unregister_guest_hook(U32 guest_va);
+    bool has_guest_hook(U32 guest_va) const;
+    void return_from_guest_hook(U32 eax_value,unsigned stdcall_stack_args=0);
     bool dispatch_api();
     void redirect_api_return(U32 pc,U32 stack);
     U32 argument(unsigned index);

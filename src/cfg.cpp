@@ -34,6 +34,32 @@ std::optional<Address> readonly_pointer(const Image& image,Address slot,const st
     return target;
 }
 
+bool has_msvc_rtti_locator(const Image& image,Address table,const std::set<Address>& loader_slots) {
+    if(table<4)return false;
+    const auto loc_slot=table-4;
+    const auto loc_off=image.offset(loc_slot,4);
+    if(!loc_off)return false;
+    const auto patched=loader_slots.lower_bound(loc_slot>=3?loc_slot-3:0);
+    if(patched!=loader_slots.end() && *patched<=std::uint64_t(loc_slot)+3)return false;
+    const auto& b=image.bytes;
+    const auto read_u32=[&](std::size_t off)->Address {
+        return Address(b[off])|(Address(b[off+1])<<8)|(Address(b[off+2])<<16)|(Address(b[off+3])<<24);
+    };
+    const Address loc_va=read_u32(*loc_off);
+    const auto struct_off=image.offset(loc_va,20);
+    if(!struct_off)return false;
+    const Address sig=read_u32(*struct_off);
+    const Address v_off=read_u32(*struct_off+4);
+    const Address cd_off=read_u32(*struct_off+8);
+    const Address p_td=read_u32(*struct_off+12);
+    const Address p_chd=read_u32(*struct_off+16);
+    if(sig!=0 || v_off>0x100000u || cd_off>0x100000u || !image.offset(p_chd,16))return false;
+    const auto td_off=image.offset(p_td,12);
+    if(!td_off)return false;
+    if(read_u32(*td_off+4)!=0)return false;
+    return b[*td_off+8]=='.' && b[*td_off+9]=='?' && b[*td_off+10]=='A';
+}
+
 std::vector<Address> object_dispatch_targets(const Image& image,const Instruction& store,
                                              const std::set<Address>& loader_slots) {
     if(store.decoded.mnemonic!=ZYDIS_MNEMONIC_MOV || store.decoded.address_width!=32)return {};
@@ -43,23 +69,26 @@ std::vector<Address> object_dispatch_targets(const Image& image,const Instructio
        dst.mem.base==ZYDIS_REGISTER_NONE || dst.mem.base==ZYDIS_REGISTER_ESP ||
        dst.mem.base==ZYDIS_REGISTER_EBP || dst.mem.index!=ZYDIS_REGISTER_NONE ||
        dst.mem.segment==ZYDIS_REGISTER_FS || dst.mem.segment==ZYDIS_REGISTER_GS ||
-       dst.mem.disp.value!=0 || src.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || src.imm.is_relative)return {};
+       dst.mem.disp.value<0 || dst.mem.disp.value>4096 || (dst.mem.disp.value&3)!=0 ||
+       src.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || src.imm.is_relative)return {};
     const auto table=Address(src.imm.value.u);
     if((table&3u) || !image.code(table).empty())return {};
+    const bool rtti_backed=has_msvc_rtti_locator(image,table,loader_slots);
 
-    // MSVC constructors can initialize an object's first word with an
-    // absolute vftable address. Treat contiguous read-only code pointers as
-    // candidate entries and retain runtime validation of the actual target.
+    // MSVC constructors initialize primary and subobject vftable pointers with
+    // absolute read-only table addresses. Treat contiguous read-only code
+    // pointers as candidate entries and retain runtime target validation.
     std::vector<Address> targets;
-    constexpr unsigned max_entries=32;
+    constexpr unsigned max_entries=128;
     for(unsigned i=0;i<max_entries;++i) {
         const auto slot=std::uint64_t(table)+i*4u;
         if(slot>UINT32_MAX)break;
+        if(i>0 && has_msvc_rtti_locator(image,Address(slot),loader_slots))break;
         const auto target=readonly_pointer(image,Address(slot),loader_slots);
         if(!target || *target==store.address)break;
         targets.push_back(*target);
     }
-    if(targets.size()<2)return {};
+    if(targets.size()<(rtti_backed?1u:2u))return {};
     return targets;
 }
 
@@ -98,8 +127,26 @@ bool writes_register(const Instruction& instruction,ZydisRegister reg) {
 
 using IncomingEdges=std::map<Address,std::vector<std::size_t>>;
 
+struct TrackedMemSlot {
+    ZydisRegister base{ZYDIS_REGISTER_NONE};
+    ZydisRegister index{ZYDIS_REGISTER_NONE};
+    std::uint8_t scale{};
+    std::int64_t disp{};
+    std::uint16_t size{};
+    bool operator==(const TrackedMemSlot&) const = default;
+    auto operator<=>(const TrackedMemSlot&) const = default;
+};
+
+std::optional<TrackedMemSlot> as_tracked_mem(const ZydisDecodedOperand& op) {
+    if(op.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+       (op.size!=8 && op.size!=16 && op.size!=32) ||
+       op.mem.segment==ZYDIS_REGISTER_FS || op.mem.segment==ZYDIS_REGISTER_GS)return {};
+    return TrackedMemSlot{op.mem.base,op.mem.index,op.mem.scale,op.mem.disp.value,op.size};
+}
+
 std::optional<unsigned> guard_limit(const Graph& graph,const IncomingEdges& incoming,
-                                    Address guard,ZydisRegister index,bool inclusive) {
+                                    Address guard,ZydisRegister index,bool inclusive,
+                                    const std::optional<TrackedMemSlot>& mem_slot={}) {
     auto pc=guard;
     for(unsigned distance=0;distance<16;++distance) {
         if(graph.roots.contains(pc))return {};
@@ -111,14 +158,25 @@ std::optional<unsigned> guard_limit(const Graph& graph,const IncomingEdges& inco
         if(i.decoded.mnemonic==ZYDIS_MNEMONIC_CMP) {
             const auto& lhs=i.operands[0];
             const auto& rhs=i.operands[1];
-            if(lhs.type!=ZYDIS_OPERAND_TYPE_REGISTER || lhs.size!=32 || lhs.reg.value!=index ||
-               rhs.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE)return {};
-            const auto entries=std::uint64_t(std::uint32_t(rhs.imm.value.u))+unsigned(inclusive);
+            if(rhs.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE)return {};
+            bool matches=false;
+            if(!mem_slot && lhs.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+               (lhs.size==8 || lhs.size==16 || lhs.size==32) &&
+               ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LEGACY_32,lhs.reg.value)==index) {
+                matches=true;
+            } else if(mem_slot) {
+                const auto lhs_mem=as_tracked_mem(lhs);
+                matches=lhs_mem && *lhs_mem==*mem_slot;
+            }
+            if(!matches)return {};
+            const std::uint64_t mask=lhs.size==8?0xffull:lhs.size==16?0xffffull:0xffffffffull;
+            const auto entries=(std::uint64_t(rhs.imm.value.u)&mask)+unsigned(inclusive);
             if(!entries || entries>4096)return {};
             return unsigned(entries);
         }
         const auto* flags=i.decoded.cpu_flags;
-        if((flags && (flags->modified|flags->set_0|flags->set_1|flags->undefined)) || writes_register(i,index))return {};
+        if((flags && (flags->modified|flags->set_0|flags->set_1|flags->undefined)) ||
+           (!mem_slot && writes_register(i,index)))return {};
         pc=i.address;
     }
     return {};
@@ -131,22 +189,54 @@ struct JumpTableBounds {
 
 std::optional<JumpTableBounds> jump_table_bounds(const Graph& graph,const IncomingEdges& incoming,
                                                 Address jump,ZydisRegister index) {
-    std::vector<std::pair<Address,unsigned>> paths{{jump,0}};
-    std::set<Address> visited;
+    struct PathState {
+        Address pc;
+        unsigned distance;
+        ZydisRegister reg;
+        std::optional<TrackedMemSlot> mem;
+    };
+    std::vector<PathState> paths{{jump,0,index,std::nullopt}};
+    std::set<std::tuple<Address,ZydisRegister,std::optional<TrackedMemSlot>>> visited;
     JumpTableBounds bounds;
     while(!paths.empty()) {
-        const auto [pc,distance]=paths.back();
+        const auto state=paths.back();
         paths.pop_back();
-        if(!visited.insert(pc).second)continue;
-        if(visited.size()>64 || graph.roots.contains(pc))return {};
-        const auto edges=incoming.find(pc);
+        if(!visited.emplace(state.pc,state.reg,state.mem).second)continue;
+        if(visited.size()>64 || graph.roots.contains(state.pc))return {};
+        const auto edges=incoming.find(state.pc);
         if(edges==incoming.end())return {};
         for(const auto number:edges->second) {
             const auto& edge=graph.edges[number];
             const auto& pred=graph.instructions.at(edge.from);
-            if(edge.kind=="fallthrough") {
-                if(distance>=16 || pred.next()!=pc || pred.address>=pc || writes_register(pred,index))return {};
-                paths.emplace_back(pred.address,distance+1);
+            if(edge.kind=="fallthrough" || edge.kind=="jump_direct") {
+                if(state.distance>=16)return {};
+                if(edge.kind=="fallthrough" && (pred.next()!=state.pc || pred.address>=state.pc))return {};
+                auto next_reg=state.reg;
+                auto next_mem=state.mem;
+                if(!next_mem && writes_register(pred,next_reg)) {
+                    const auto& dst=pred.operands[0];
+                    const auto& src=pred.operands[1];
+                    const bool is_reg_copy=(pred.decoded.mnemonic==ZYDIS_MNEMONIC_MOV ||
+                                            pred.decoded.mnemonic==ZYDIS_MNEMONIC_MOVZX) &&
+                        dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.size==32 && dst.reg.value==next_reg;
+                    if(is_reg_copy && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                       (src.size==8 || src.size==16 || src.size==32)) {
+                        next_reg=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LEGACY_32,src.reg.value);
+                    } else if(is_reg_copy && as_tracked_mem(src)) {
+                        next_mem=as_tracked_mem(src);
+                    } else {
+                        return {};
+                    }
+                } else if(next_mem) {
+                    if(pred.decoded.mnemonic==ZYDIS_MNEMONIC_MOV && pred.operands[0].type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                        if(const auto written=as_tracked_mem(pred.operands[0]); written && *written==*next_mem)
+                            return {};
+                    }
+                    if((next_mem->base!=ZYDIS_REGISTER_NONE && writes_register(pred,next_mem->base)) ||
+                       (next_mem->index!=ZYDIS_REGISTER_NONE && writes_register(pred,next_mem->index)))
+                        return {};
+                }
+                paths.push_back({pred.address,state.distance+1,next_reg,next_mem});
                 continue;
             }
             const auto mnemonic=pred.decoded.mnemonic;
@@ -157,7 +247,7 @@ std::optional<JumpTableBounds> jump_table_bounds(const Graph& graph,const Incomi
             const bool exclusive=(taken && mnemonic==ZYDIS_MNEMONIC_JB) ||
                                  (fallthrough && mnemonic==ZYDIS_MNEMONIC_JNB);
             if(!inclusive && !exclusive)return {};
-            const auto count=guard_limit(graph,incoming,pred.address,index,inclusive);
+            const auto count=guard_limit(graph,incoming,pred.address,state.reg,inclusive,state.mem);
             if(!count)return {};
             bounds.entries=std::max(bounds.entries,*count);
             if(!bounds.guard || pred.address<bounds.guard)bounds.guard=pred.address;
