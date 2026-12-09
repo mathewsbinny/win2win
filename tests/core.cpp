@@ -124,6 +124,14 @@ int main(){try{
         fm.set_multithreaded(true);
         fm.store(0x00400010, 0xdeadbeefu, 32);
         CHECK(fm.load(0x00400010, 32)==0xdeadbeefu);
+        // Snapshot save & restore check
+        const auto snap_path=std::filesystem::temp_directory_path()/"win2win_core_test.snap";
+        fm.save_snapshot(snap_path);
+        fm.store(0x00400010, 0x00000000u, 32);
+        CHECK(fm.load(0x00400010, 32)==0u);
+        fm.load_snapshot(snap_path);
+        CHECK(fm.load(0x00400010, 32)==0xdeadbeefu);
+        std::filesystem::remove(snap_path);
         fm.release(0x00400000);
     }
     {
