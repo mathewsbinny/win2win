@@ -197,4 +197,66 @@ inline void cvtt_to_i32(Cpu& cpu,unsigned destination,std::uint64_t source,bool 
     cpu.r.at(destination)=U32(source);
     cpu.fp.put32(24,result.get32(24));
 }
+
+// Inline native SSE/SSE2 helpers: operate directly on FpState::bytes+160..287
+// via <emmintrin.h> without 512-byte FpState copies or out-of-line MASM thunks.
+inline __m128 xmm_load_ps(const FpState& fp,unsigned idx) noexcept {
+    return _mm_load_ps(reinterpret_cast<const float*>(fp.bytes.data()+xmm_offset(idx)));
+}
+inline void xmm_store_ps(FpState& fp,unsigned idx,__m128 v) noexcept {
+    _mm_store_ps(reinterpret_cast<float*>(fp.bytes.data()+xmm_offset(idx)),v);
+}
+inline __m128d xmm_load_pd(const FpState& fp,unsigned idx) noexcept {
+    return _mm_load_pd(reinterpret_cast<const double*>(fp.bytes.data()+xmm_offset(idx)));
+}
+inline void xmm_store_pd(FpState& fp,unsigned idx,__m128d v) noexcept {
+    _mm_store_pd(reinterpret_cast<double*>(fp.bytes.data()+xmm_offset(idx)),v);
+}
+inline __m128i xmm_load_si(const FpState& fp,unsigned idx) noexcept {
+    return _mm_load_si128(reinterpret_cast<const __m128i*>(fp.bytes.data()+xmm_offset(idx)));
+}
+inline void xmm_store_si(FpState& fp,unsigned idx,__m128i v) noexcept {
+    _mm_store_si128(reinterpret_cast<__m128i*>(fp.bytes.data()+xmm_offset(idx)),v);
+}
+inline __m128i sse_mem_load128(Memory& m,U32 addr,unsigned align) {
+    if(align && (addr%align)!=0)throw GuestFault(FaultKind::memory,addr,"SSE aligned operand is misaligned");
+    alignas(16) std::array<std::uint8_t,16> buf{};
+    m.copy_out(addr,buf);
+    return _mm_load_si128(reinterpret_cast<const __m128i*>(buf.data()));
+}
+inline void sse_mem_store128(Memory& m,U32 addr,unsigned align,__m128i v) {
+    if(align && (addr%align)!=0)throw GuestFault(FaultKind::memory,addr,"SSE aligned operand is misaligned");
+    alignas(16) std::array<std::uint8_t,16> buf{};
+    _mm_store_si128(reinterpret_cast<__m128i*>(buf.data()),v);
+    m.copy_in(addr,buf);
+}
+inline __m128 sse_mem_load32_ps(Memory& m,U32 addr) {
+    const U32 bits=m.load(addr,32);
+    return _mm_castsi128_ps(_mm_cvtsi32_si128(int(bits)));
+}
+inline __m128d sse_mem_load64_pd(Memory& m,U32 addr) {
+    std::uint64_t bits=0;
+    m.copy_out(addr,std::span(reinterpret_cast<std::uint8_t*>(&bits),8));
+    return _mm_castsi128_pd(_mm_cvtsi64_si128(std::int64_t(bits)));
+}
+inline void sse_mem_store32_ps(Memory& m,U32 addr,__m128 v) {
+    m.store(addr,U32(_mm_cvtsi128_si32(_mm_castps_si128(v))),32);
+}
+inline void sse_mem_store64_pd(Memory& m,U32 addr,__m128d v) {
+    const std::uint64_t bits=std::uint64_t(_mm_cvtsi128_si64(_mm_castpd_si128(v)));
+    m.copy_in(addr,std::span(reinterpret_cast<const std::uint8_t*>(&bits),8));
+}
+template<class F>
+inline void sse_fp_guard(Cpu& s,F&& fn) {
+    const U32 mxcsr=s.fp.get32(24);
+    if(mxcsr&0xffff0000u)throw GuestFault(FaultKind::unsupported,s.eip,"reserved MXCSR bits");
+    const U32 saved=_mm_getcsr();
+    _mm_setcsr((mxcsr|0x1f80u)&~0x3fu);
+    fn();
+    const U32 raised=_mm_getcsr()&0x3fu;
+    _mm_setcsr(saved);
+    if(raised&~(mxcsr>>7)&0x3fu)
+        throw GuestFault(FaultKind::floating,s.eip,"unmasked SIMD exception; resumable delivery not implemented");
+    s.fp.put32(24,mxcsr|raised);
+}
 }

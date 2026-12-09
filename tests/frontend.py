@@ -657,7 +657,7 @@ class Frontend(unittest.TestCase):
                 'wr::mmx_shift_count(s,wr_mmx_243_m7,0x8u)',
                 'wr::x87_execute(s,wr_mmx_235_r2,nullptr',
                 'wr::x87_memory(s,m,wr_mmx_96_m2,',
-                'wr::sse_execute(s,wr_sse_0_20_r26,nullptr',
+                '_mm_unpacklo_ps(',
             )
             for snippet in snippets:
                 self.assertIn(snippet, cpp)
@@ -687,7 +687,7 @@ class Frontend(unittest.TestCase):
         self.assertIn('wr::psrlw(s.fp,2,0x10u)',cpp)
         self.assertIn('wr::pslld(s.fp,3,0x20u)',cpp)
         self.assertIn('wr::psrld(s.fp,4,0x20u)',cpp)
-        self.assertIn('wr::sse_execute(s,wr_sse_0_21_r1,',cpp)
+        self.assertIn('_mm_unpackhi_ps(',cpp)
 
     def test_packed_compare_and_sign_mask_emission(self):
         image = make_pe(bytes.fromhex('0fc2da f9 0fc21d00204000 07 0f50cb c3'))

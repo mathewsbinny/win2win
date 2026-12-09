@@ -9,6 +9,8 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <memory>
@@ -250,6 +252,72 @@ public:
     std::uint8_t* flat_base() const noexcept { return flat_arena_; }
     const std::uint8_t* flat_perms() const noexcept { return flat_perms_; }
     std::uint8_t* flat_perms_mut() const noexcept { return flat_perms_; }
+    void save_snapshot(const std::filesystem::path& path) {
+        auto guard=lock();
+        std::ofstream out(path,std::ios::binary|std::ios::trunc);
+        if(!out)throw std::runtime_error("cannot open snapshot for writing: "+path.string());
+        constexpr char magic[8]={'W','2','W','S','N','A','P','1'};
+        out.write(magic,8);
+        const std::uint32_t reg_count=std::uint32_t(regions_.size());
+        out.write(reinterpret_cast<const char*>(&reg_count),4);
+        for(const auto& [base,r]:regions_) {
+            const std::uint32_t sz=std::uint32_t(r.size);
+            const std::uint32_t aperms=r.allocation_permissions;
+            std::uint32_t committed_count=0;
+            for(const auto& p:r.pages)if(p.committed())++committed_count;
+            out.write(reinterpret_cast<const char*>(&base),4);
+            out.write(reinterpret_cast<const char*>(&sz),4);
+            out.write(reinterpret_cast<const char*>(&aperms),4);
+            out.write(reinterpret_cast<const char*>(&committed_count),4);
+            for(std::uint32_t idx=0;idx<r.pages.size();++idx) {
+                const auto& p=r.pages[idx];
+                if(!p.committed())continue;
+                const std::uint32_t perms=p.permissions;
+                out.write(reinterpret_cast<const char*>(&idx),4);
+                out.write(reinterpret_cast<const char*>(&perms),4);
+                out.write(reinterpret_cast<const char*>(p.bytes()),PAGE);
+            }
+        }
+        if(!out)throw std::runtime_error("failed writing snapshot: "+path.string());
+    }
+    void load_snapshot(const std::filesystem::path& path) {
+        auto guard=lock();
+        std::ifstream in(path,std::ios::binary);
+        if(!in)throw std::runtime_error("cannot open snapshot for reading: "+path.string());
+        char magic[8]{};
+        in.read(magic,8);
+        if(!in || std::memcmp(magic,"W2WSNAP1",8)!=0)throw std::runtime_error("invalid Win2Win snapshot header");
+        // Release all existing reservations first.
+        std::vector<U32> existing;
+        existing.reserve(regions_.size());
+        for(const auto& [base,r]:regions_){(void)r;existing.push_back(base);}
+        for(const auto base:existing)release(base);
+        std::uint32_t reg_count=0;
+        in.read(reinterpret_cast<char*>(&reg_count),4);
+        std::array<std::uint8_t,PAGE> page_buf{};
+        for(std::uint32_t ri=0;ri<reg_count;++ri) {
+            U32 base=0,sz=0,aperms=0,committed_count=0;
+            in.read(reinterpret_cast<char*>(&base),4);
+            in.read(reinterpret_cast<char*>(&sz),4);
+            in.read(reinterpret_cast<char*>(&aperms),4);
+            in.read(reinterpret_cast<char*>(&committed_count),4);
+            if(!in)throw std::runtime_error("truncated Win2Win snapshot region header");
+            reserve(base,sz,aperms);
+            for(std::uint32_t ci=0;ci<committed_count;++ci) {
+                std::uint32_t idx=0,perms=0;
+                in.read(reinterpret_cast<char*>(&idx),4);
+                in.read(reinterpret_cast<char*>(&perms),4);
+                in.read(reinterpret_cast<char*>(page_buf.data()),PAGE);
+                if(!in)throw std::runtime_error("truncated Win2Win snapshot page");
+                const U32 page_va=base+idx*U32(PAGE);
+                const std::size_t page_len=std::min<std::size_t>(PAGE,sz-std::size_t(idx)*PAGE);
+                commit(page_va,page_len,Read|Write);
+                initialize(page_va,std::span(page_buf).first(page_len));
+                if(perms!=(Read|Write))protect(page_va,page_len,perms);
+            }
+        }
+        bump_exec_epoch();
+    }
     struct Guard {
         std::recursive_mutex* m{};
         explicit Guard(std::recursive_mutex* mutex) noexcept : m(mutex) { if(m)m->lock(); }
