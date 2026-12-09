@@ -45,6 +45,7 @@ U32 Process::invoke_guest_apartment(U32 owner, U32 epoch, std::function<U32(Proc
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(options.wait_budget_ms);
     const auto request = std::make_shared<ApartmentCall>(ApartmentCall{std::move(operation), epoch, deadline, {}});
     queue.emplace_back(request);
+    notify_sync();
     const auto result = [this,owner_live,request,deadline]() -> std::optional<U32> {
         if (request->result) return request->result;
         if (exited_ || !owner_live()) return apartment_disconnected;
@@ -55,8 +56,13 @@ U32 Process::invoke_guest_apartment(U32 owner, U32 epoch, std::function<U32(Proc
         park_guest_worker(result);
         return 0;
     }
-    while (!exited_) {
+    while (!exited()) {
         if (const auto finished = result()) return *finished;
+        if (is_multithreaded()) {
+            wait_multithreaded(std::min(deadline,
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(1)));
+            continue;
+        }
         if (schedule_guest_worker()) continue;
         std::this_thread::sleep_until(std::min(deadline,
             std::chrono::steady_clock::now() + std::chrono::milliseconds(1)));

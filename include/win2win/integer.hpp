@@ -114,18 +114,12 @@ inline U32 bit_op(State& s,U32 value,U32 bit,unsigned w,unsigned kind) {
     if(kind==1)return value|m;if(kind==2)return value&~m;if(kind==3)return value^m;return value;
 }
 inline void cmpxchg8b(Cpu& cpu, Memory& memory, U32 address) {
-    // Hold the guest memory lock for the whole transaction. Both outcomes
-    // perform a write, so preflight all eight bytes before changing any state.
-    auto guard = memory.lock();
-    memory.check(address, 8, Memory::Read | Memory::Write);
-    const auto low = memory.load(address, 32);
-    const auto high = memory.load(address + 4, 32);
-    const bool equal = low == cpu.r[EAX] && high == cpu.r[EDX];
-    memory.store(address, equal ? cpu.r[EBX] : low, 32);
-    memory.store(address + 4, equal ? cpu.r[ECX] : high, 32);
+    std::uint64_t expected = std::uint64_t(cpu.r[EAX]) | (std::uint64_t(cpu.r[EDX]) << 32);
+    const std::uint64_t desired = std::uint64_t(cpu.r[EBX]) | (std::uint64_t(cpu.r[ECX]) << 32);
+    const bool equal = memory.atomic_cmpxchg64(address, expected, desired);
     if (!equal) {
-        cpu.r[EAX] = low;
-        cpu.r[EDX] = high;
+        cpu.r[EAX] = U32(expected);
+        cpu.r[EDX] = U32(expected >> 32);
     }
     cpu.flags = (cpu.flags & ~ZF) | (equal ? ZF : 0u);
     cpu.defined_flags |= ZF;

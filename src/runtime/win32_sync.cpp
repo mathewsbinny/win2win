@@ -65,6 +65,12 @@ bool sleep_guest(Process& process,U32 milliseconds,bool alertable=false) {
     }
     while(!process.exited()) {
         if(const auto result=poll())return *result==wait_io_completion;
+        if(process.is_multithreaded()) {
+            const auto wake=process.has_pending_io()?
+                std::min(deadline,std::chrono::steady_clock::now()+std::chrono::milliseconds(1)):deadline;
+            process.wait_multithreaded(wake);
+            continue;
+        }
         if(!process.state().callback_depth && process.schedule_guest_worker())continue;
         const auto wake=(process.has_pending_io() || process.has_parked_guest_workers())?
             std::min(deadline,std::chrono::steady_clock::now()+std::chrono::milliseconds(1)):deadline;
@@ -188,6 +194,7 @@ U32 release_semaphore(Process& process) {
     semaphore.count+=release;
 #endif
     if (previous) process.memory.store(previous,old_count,32);
+    process.notify_sync();
     return 1;
 }
 
@@ -299,6 +306,7 @@ U32 release_mutex(Process& process) {
     if(!--mutex.depth) {
         mutex.owner=0;
         process.state().owned_mutexes.erase(&mutex);
+        process.notify_sync();
     }
     return 1;
 }
@@ -481,6 +489,11 @@ U32 wait_objects(Process& process,std::span<const U32> tokens,bool wait_all,bool
             });
             return 0; // The scheduler supplies the actual API result on wake.
         }
+        if(process.is_multithreaded()) {
+            process.wait_multithreaded(std::min(deadline,
+                std::chrono::steady_clock::now()+std::chrono::milliseconds(1)));
+            continue;
+        }
         if(process.schedule_guest_worker())continue;
         if(process.has_parked_guest_workers() || process.has_pending_io()) {
             // Revisit parked workers and WinMM callbacks before blocking for
@@ -610,6 +623,7 @@ U32 change_event(Process& process, bool signal) {
 #else
     event.signaled=signal;
 #endif
+    if (signal) process.notify_sync();
     return 1;
 }
 
@@ -703,6 +717,11 @@ U32 enter_critical_section_at_fn(Process& process, U32 address, std::function<U3
     }
     while (!process.exited()) {
         if (const auto result=poll()) return *result;
+        if (process.is_multithreaded()) {
+            process.wait_multithreaded(std::min(deadline,
+                std::chrono::steady_clock::now()+std::chrono::milliseconds(1)));
+            continue;
+        }
         if (process.schedule_guest_worker()) continue;
         if (!process.has_parked_guest_workers())
             throw GuestFault(FaultKind::budget,process.cpu.eip,"no runnable guest can release the critical section");
@@ -724,6 +743,7 @@ void leave_critical_section(Process& process,U32 address) {
             std::to_string(process.current_guest_thread_id())+")");
     const auto depth=section.depth-1;
     write_critical_owner(process,address,section,depth?section.owner:0,depth);
+    if (!depth) process.notify_sync();
 }
 
 void install_sync_apis(Process& p) {

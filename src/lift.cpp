@@ -580,6 +580,18 @@ std::string translate_unlocked(const Instruction& i) {
         return "wr::cmpxchg8b(s,m,"+address(i,d)+");";
     }
     if(op==ZYDIS_MNEMONIC_XCHG || op==ZYDIS_MNEMONIC_XADD || op==ZYDIS_MNEMONIC_CMPXCHG) {
+        const bool locked=(i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK)!=0;
+        if(op==ZYDIS_MNEMONIC_XCHG && (d.type==ZYDIS_OPERAND_TYPE_MEMORY || src.type==ZYDIS_OPERAND_TYPE_MEMORY)) {
+            const auto& mem=d.type==ZYDIS_OPERAND_TYPE_MEMORY?d:src;
+            const auto& reg_op=d.type==ZYDIS_OPERAND_TYPE_MEMORY?src:d;
+            return "{auto at="+address(i,mem)+";auto b="+read(i,reg_op)+";auto a=m.atomic_xchg(at,"+width+",b);"+write(i,reg_op,"a")+"}";
+        }
+        if(locked && op==ZYDIS_MNEMONIC_XADD && d.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+            return "{auto at="+address(i,d)+";auto b="+read(i,src)+";wr::FlagState f{};auto a=m.atomic_rmw(at,"+width+",[&](wr::U32 cur){f={s.flags,s.defined_flags};return wr::add(f,cur,b,"+width+");});"+write(i,src,"a")+"s.flags=f.flags;s.defined_flags=f.defined_flags;}";
+        }
+        if(locked && op==ZYDIS_MNEMONIC_CMPXCHG && d.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+            return "{auto at="+address(i,d)+";auto b="+read(i,src)+";auto exp=wr::reg(s,wr::EAX,"+width+");const auto acc=exp;const bool ok=m.atomic_cmpxchg(at,"+width+",exp,b);wr::FlagState f{s.flags,s.defined_flags};(void)wr::sub(f,acc,exp,"+width+");if(!ok)wr::set_reg(s,wr::EAX,exp,"+width+");s.flags=f.flags;s.defined_flags=f.defined_flags;}";
+        }
         auto destwrite=[&](const std::string& v){return d.type==ZYDIS_OPERAND_TYPE_MEMORY?"m.store(at,"+v+","+width+");":write(i,d,v);};
         const bool stage=d.type==ZYDIS_OPERAND_TYPE_MEMORY;
         std::string result="{";
@@ -605,7 +617,11 @@ std::string translate_unlocked(const Instruction& i) {
         return result+"}";
     }
 
-    if(op==ZYDIS_MNEMONIC_NOT)return write(i,d,"~("+read(i,d)+")");
+    if(op==ZYDIS_MNEMONIC_NOT) {
+        if((i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK) && d.type==ZYDIS_OPERAND_TYPE_MEMORY)
+            return "{auto at="+address(i,d)+";(void)m.atomic_rmw(at,"+width+",[](wr::U32 a){return ~a;});}";
+        return write(i,d,"~("+read(i,d)+")");
+    }
     if(op==ZYDIS_MNEMONIC_CLC)return "s.flags&=~wr::CF;s.defined_flags|=wr::CF;";
     if(op==ZYDIS_MNEMONIC_STC)return "s.flags|=wr::CF;s.defined_flags|=wr::CF;";
     if(op==ZYDIS_MNEMONIC_CMC)return "s.flags^=wr::CF;";
@@ -628,6 +644,12 @@ std::string translate_unlocked(const Instruction& i) {
     case ZYDIS_MNEMONIC_DEC:operation="wr::incdec("+st+",a,"+width+",true)";break;
     default:throw std::runtime_error("instruction semantics not implemented");
     }
+    if((i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK) && d.type==ZYDIS_OPERAND_TYPE_MEMORY && store) {
+        std::string result="{auto at="+address(i,d)+";";
+        if(i.decoded.operand_count_visible>1)result+="auto b="+read(i,src)+";";
+        result+="wr::FlagState f{};(void)m.atomic_rmw(at,"+width+",[&](wr::U32 a){f={s.flags,s.defined_flags};return "+operation+";});s.flags=f.flags;s.defined_flags=f.defined_flags;}";
+        return result;
+    }
     auto result="{auto a="+read(i,d)+";";
     if(i.decoded.operand_count_visible>1)result+="auto b="+read(i,src)+";";
     if(stage_flags)result+="wr::FlagState f{s.flags,s.defined_flags};";
@@ -640,6 +662,27 @@ std::string translate_unlocked(const Instruction& i) {
 std::string translate(const Instruction& i) {
     const auto statement=translate_unlocked(i);
     if(i.decoded.mnemonic==ZYDIS_MNEMONIC_CMPXCHG8B)return statement; // the helper holds the memory lock
+    if(i.decoded.mnemonic==ZYDIS_MNEMONIC_XCHG && (i.operands[0].type==ZYDIS_OPERAND_TYPE_MEMORY || i.operands[1].type==ZYDIS_OPERAND_TYPE_MEMORY))
+        return statement; // handled via Memory::atomic_xchg
+    if((i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK) && i.operands[0].type==ZYDIS_OPERAND_TYPE_MEMORY) {
+        switch(i.decoded.mnemonic) {
+        case ZYDIS_MNEMONIC_XADD:
+        case ZYDIS_MNEMONIC_CMPXCHG:
+        case ZYDIS_MNEMONIC_NOT:
+        case ZYDIS_MNEMONIC_ADD:
+        case ZYDIS_MNEMONIC_ADC:
+        case ZYDIS_MNEMONIC_SUB:
+        case ZYDIS_MNEMONIC_SBB:
+        case ZYDIS_MNEMONIC_AND:
+        case ZYDIS_MNEMONIC_OR:
+        case ZYDIS_MNEMONIC_XOR:
+        case ZYDIS_MNEMONIC_NEG:
+        case ZYDIS_MNEMONIC_INC:
+        case ZYDIS_MNEMONIC_DEC:
+            return statement; // handled via Memory::atomic_cmpxchg / atomic_rmw
+        default:break;
+        }
+    }
     const bool implicit=i.decoded.mnemonic==ZYDIS_MNEMONIC_XCHG && (i.operands[0].type==ZYDIS_OPERAND_TYPE_MEMORY || i.operands[1].type==ZYDIS_OPERAND_TYPE_MEMORY);
     if((i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK) || implicit)
         return "{auto memory_guard=m.lock();"+statement+"}";
@@ -983,15 +1026,15 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         for(const auto& symbol:declarations[page])source<<"extern \"C\" void "<<symbol<<"(void*,void*,std::uint32_t*);\n";
         source<<"#if defined(_MSC_VER)\n#define WR_NOINLINE __declspec(noinline)\n#elif defined(__GNUC__) || defined(__clang__)\n#define WR_NOINLINE __attribute__((noinline))\n#else\n#define WR_NOINLINE\n#endif\n"
               <<"namespace {\n"
-              <<"std::uint64_t verified_epoch=0;\n"
-              <<"std::uint64_t verified_bits["<<words<<"]{};\n"
+              <<"thread_local std::uint64_t verified_epoch=0;\n"
+              <<"thread_local std::uint64_t verified_bits["<<words<<"]{};\n"
               <<"[[noreturn]] WR_NOINLINE void tick_exhausted(wr::U32 pc){throw wr::GuestFault(wr::FaultKind::budget,pc,\"execution budget exhausted\");}\n"
               <<"WR_NOINLINE void verify_slow(wr::Memory& m,bool fast,wr::U32 pc,std::size_t w,std::uint64_t mask,std::initializer_list<std::uint8_t> bytes){\n"
               <<"if(fast){const auto epoch=m.exec_epoch();if(verified_epoch!=epoch){std::memset(verified_bits,0,sizeof(verified_bits));verified_epoch=epoch;}}\n"
               <<"if(wr::check_code_cached(m,pc,bytes) && fast)verified_bits[w]|=mask;}\n"
               <<"}\n"
               <<"void "<<name<<"_slice(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n"
-              <<"const bool fast=m.is_single_threaded();\n"
+              <<"const bool fast=m.is_fast_page_table();\n"
               <<"for(;;) {\n"
               <<"switch(s.eip) {\n"<<body_stream.str()<<"default:return;\n}}}\n"
               <<"bool "<<name<<"(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) { wr::PageSliceRun run{};run.limit=1;"<<name<<"_slice(s,m,budget,run);return run.completed!=0; }\n";

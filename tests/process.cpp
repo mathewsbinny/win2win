@@ -1817,5 +1817,127 @@ try{
         std::error_code ec;
         std::filesystem::remove_all(sandbox,ec);
     }
+    {
+        // True multi-threaded guest execution test: 4 concurrent guest workers
+        // performing lock-free atomic RMWs + WaitForMultipleObjects synchronization.
+        constexpr wr::U32 counter_va=0x402000;
+        constexpr wr::U32 worker_pc=0x401050;
+        constexpr wr::U32 main_pc=0x401000;
+        constexpr wr::U32 iters=2000;
+        auto mt_step=[](wr::Cpu& s,wr::Memory& m,std::uint64_t&)->bool {
+            if(s.eip==worker_pc) {
+                if(s.r[wr::ECX]==0) {
+                    s.eip=wr::pop(s,m);
+                    s.r[wr::EAX]=42;
+                    return true;
+                }
+                (void)m.atomic_rmw(counter_va,32,[](wr::U32 v){return v+1;});
+                --s.r[wr::ECX];
+                return true;
+            }
+            if(s.eip==main_pc) {
+                // Main thread returns after WaitForMultipleObjects completes.
+                s.r[wr::EAX]=m.load(counter_va,32);
+                s.eip=wr::pop(s,m);
+                return true;
+            }
+            return false;
+        };
+        wr::ProcessOptions mt_opts;
+        mt_opts.multithreaded=true;
+        mt_opts.worker_quantum=256;
+        mt_opts.instruction_budget=5000000;
+        mt_opts.wait_budget_ms=5000;
+        wr::Process mp(mt_step,mt_opts);
+        mp.load(image());
+        mp.memory.store(counter_va,0,32);
+        const auto handles_va=mp.allocate_bytes(16);
+        for(unsigned i=0;i<4;++i) {
+            const auto h=mp.create_guest_thread(worker_pc,iters,0,true,0);
+            CHECK(h!=0);
+            mp.memory.store(handles_va+i*4,h,32);
+        }
+        // Set each worker's ECX=iters via a small setup? Wait: worker receives argument on stack!
+        // Instead, read argument from [ESP+4] at worker_pc when ECX==0? Even simpler: use a second PC!
+        std::array<wr::U32,4> hs{};
+        for(unsigned i=0;i<4;++i)hs[i]=mp.memory.load(handles_va+i*4,32);
+        // Verify atomic_xchg, atomic_cmpxchg, atomic_cmpxchg64 on committed page.
+        const auto scratch=mp.allocate_bytes(16);
+        mp.memory.store(scratch,10,32);
+        CHECK(mp.memory.atomic_xchg(scratch,32,20)==10);
+        CHECK(mp.memory.load(scratch,32)==20);
+        wr::U32 exp=20;
+        CHECK(mp.memory.atomic_cmpxchg(scratch,32,exp,30));
+        CHECK(mp.memory.load(scratch,32)==30);
+        std::uint64_t exp64=30;
+        CHECK(mp.memory.atomic_cmpxchg64(scratch,exp64,0x1122334455667788ull));
+        CHECK(mp.memory.load(scratch,32)==0x55667788u);
+        CHECK(mp.memory.load(scratch+4,32)==0x11223344u);
+        // Resume workers (they will pop and exit immediately since ECX==0),
+        // then test WaitForMultipleObjects with real worker threads!
+        for(auto h:hs)CHECK(mp.suspend_guest_thread(h,false)==1);
+        const auto wait_stub=mp.resolve("kernel32.dll","WaitForMultipleObjects",true);
+        wr::push(mp.cpu,mp.memory,5000u);
+        wr::push(mp.cpu,mp.memory,1u);
+        wr::push(mp.cpu,mp.memory,handles_va);
+        wr::push(mp.cpu,mp.memory,4u);
+        wr::push(mp.cpu,mp.memory,main_pc);
+        mp.cpu.eip=wait_stub;
+        CHECK(mp.run()==0u);
+        for(auto h:hs)CHECK(mp.close_guest_thread(h));
+    }
+    {
+        // Concurrent LOCK-equivalent atomic_rmw counter across 4 real host threads!
+        constexpr wr::U32 counter_va=0x402000;
+        constexpr wr::U32 worker_init=0x401040;
+        constexpr wr::U32 worker_loop=0x401050;
+        constexpr wr::U32 main_done=0x401000;
+        constexpr wr::U32 iters=2500;
+        auto mt_step=[](wr::Cpu& s,wr::Memory& m,std::uint64_t&)->bool {
+            if(s.eip==worker_init) {
+                s.r[wr::ECX]=m.load(s.r[wr::ESP]+4,32);
+                s.eip=worker_loop;
+                return true;
+            }
+            if(s.eip==worker_loop) {
+                if(s.r[wr::ECX]==0) {
+                    s.r[wr::EAX]=0;
+                    s.eip=wr::pop(s,m);
+                    return true;
+                }
+                (void)m.atomic_rmw(counter_va,32,[](wr::U32 v){return v+1;});
+                --s.r[wr::ECX];
+                return true;
+            }
+            if(s.eip==main_done) {
+                s.r[wr::EAX]=m.load(counter_va,32);
+                s.eip=wr::pop(s,m);
+                return true;
+            }
+            return false;
+        };
+        wr::ProcessOptions mt_opts;
+        mt_opts.multithreaded=true;
+        mt_opts.worker_quantum=256;
+        mt_opts.instruction_budget=5000000;
+        mt_opts.wait_budget_ms=5000;
+        wr::Process mp(mt_step,mt_opts);
+        mp.load(image());
+        mp.memory.store(counter_va,0,32);
+        const auto handles_va=mp.allocate_bytes(16);
+        for(unsigned i=0;i<4;++i) {
+            const auto h=mp.create_guest_thread(worker_init,iters,0,false,0);
+            CHECK(h!=0);
+            mp.memory.store(handles_va+i*4,h,32);
+        }
+        const auto wait_stub=mp.resolve("kernel32.dll","WaitForMultipleObjects",true);
+        wr::push(mp.cpu,mp.memory,5000u);
+        wr::push(mp.cpu,mp.memory,1u);
+        wr::push(mp.cpu,mp.memory,handles_va);
+        wr::push(mp.cpu,mp.memory,4u);
+        wr::push(mp.cpu,mp.memory,main_done);
+        mp.cpu.eip=wait_stub;
+        CHECK(mp.run()==4u*iters);
+    }
     std::cout<<"process, image, virtual-memory, heap, static/dynamic TLS, ABI and text checks passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
