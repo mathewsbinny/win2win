@@ -28,6 +28,7 @@ void Gui::thread_exited(U32 guest_thread) noexcept {
     if(clipboard_open && clipboard_open->thread==guest_thread)clipboard_open.reset();
     if(const auto owner=windows.find(clipboard_owner);
        owner!=windows.end() && owner->second->owner_thread==guest_thread)clipboard_owner=0;
+    if(p.is_multithreaded() && active_gui==this)active_gui=nullptr;
 }
 
 void Gui::install_clipboard() {
