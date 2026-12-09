@@ -128,11 +128,12 @@ def generate(tool: Path, executable: Path, profile: Path, project: Path,
 
 
 def configure(cmake: str, project: Path, build: Path, source: Path,
-              generator: str, configuration: str) -> None:
+              generator: str, configuration: str, unity_build: bool = False) -> None:
     build.parent.mkdir(parents=True, exist_ok=True)
     command = [cmake, '-S', str(project), '-B', str(build),
                f'-DWIN2WIN_SOURCE={source}', f'-DCMAKE_BUILD_TYPE={configuration}',
-               '-DBUILD_TESTING=OFF']
+               '-DBUILD_TESTING=OFF',
+               f'-DWIN2WIN_UNITY_BUILD={"ON" if unity_build else "OFF"}']
     if not (build / 'CMakeCache.txt').exists():
         command += ['-G', generator]
     subprocess.run(command, check=True)
@@ -219,6 +220,8 @@ def main() -> int:
     parser.add_argument('--hot-block', type=number, action='append', default=[])
     parser.add_argument('--trap-unsupported', action='store_true')
     parser.add_argument('--discover-object-tables', action='store_true')
+    parser.add_argument('--unity-build', action='store_true',
+                        help='Enable CMake UNITY_BUILD for faster full rebuilds')
     parser.add_argument('--generator-arg', action='append', default=[])
     parser.add_argument('--diagnostics-ms', type=int, default=2000)
     parser.add_argument('--budget', type=int, default=1_000_000_000)
@@ -233,7 +236,8 @@ def main() -> int:
                        args.hot_block, args.trap_unsupported, args.discover_object_tables,
                        args.generator_arg)
     print(f"generate: {len(changes['changed'])} changed, {len(changes['unchanged'])} unchanged, {len(changes['removed'])} removed")
-    configure(args.cmake, project, build, args.win2win_source.resolve(strict=True), args.generator, args.config)
+    configure(args.cmake, project, build, args.win2win_source.resolve(strict=True), args.generator, args.config,
+              unity_build=args.unity_build)
     runner = build_project(args.cmake, build, args.config, args.jobs)
     if args.skip_run:
         return 0

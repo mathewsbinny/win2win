@@ -407,7 +407,7 @@ std::pair<std::string,std::string> conditional_parts(const Instruction& i) {
     }
     return {"",condition(op)};
 }
-std::string translate_unlocked(const Instruction& i) {
+std::string translate_unlocked(const Instruction& i,bool skip_flags=false) {
     if(i.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR)throw std::runtime_error("far control flow not implemented");
     const auto& d=i.operands[0];const auto& src=i.operands[1];const auto op=i.decoded.mnemonic;
     if(is_scalar_conversion(op))return translate_scalar_conversion(i);
@@ -627,22 +627,37 @@ std::string translate_unlocked(const Instruction& i) {
     if(op==ZYDIS_MNEMONIC_CMC)return "s.flags^=wr::CF;";
     std::string operation;
     bool store=true;
-    const bool stage_flags=d.type==ZYDIS_OPERAND_TYPE_MEMORY && op!=ZYDIS_MNEMONIC_CMP && op!=ZYDIS_MNEMONIC_TEST;
+    const bool stage_flags=!skip_flags && d.type==ZYDIS_OPERAND_TYPE_MEMORY && op!=ZYDIS_MNEMONIC_CMP && op!=ZYDIS_MNEMONIC_TEST;
     const std::string st=stage_flags?"f":"s";
-    switch(op) {
-    case ZYDIS_MNEMONIC_ADD:operation="wr::add("+st+",a,b,"+width+")";break;
-    case ZYDIS_MNEMONIC_ADC:operation="wr::add("+st+",a,b,"+width+",s.flags&wr::CF)";break;
-    case ZYDIS_MNEMONIC_SUB:operation="wr::sub("+st+",a,b,"+width+")";break;
-    case ZYDIS_MNEMONIC_SBB:operation="wr::sub("+st+",a,b,"+width+",s.flags&wr::CF)";break;
-    case ZYDIS_MNEMONIC_CMP:operation="wr::sub("+st+",a,b,"+width+")";store=false;break;
-    case ZYDIS_MNEMONIC_AND:operation="wr::logic("+st+",a&b,"+width+")";break;
-    case ZYDIS_MNEMONIC_OR:operation="wr::logic("+st+",a|b,"+width+")";break;
-    case ZYDIS_MNEMONIC_XOR:operation="wr::logic("+st+",a^b,"+width+")";break;
-    case ZYDIS_MNEMONIC_TEST:operation="wr::logic("+st+",a&b,"+width+")";store=false;break;
-    case ZYDIS_MNEMONIC_NEG:operation="wr::sub("+st+",0,a,"+width+")";break;
-    case ZYDIS_MNEMONIC_INC:operation="wr::incdec("+st+",a,"+width+",false)";break;
-    case ZYDIS_MNEMONIC_DEC:operation="wr::incdec("+st+",a,"+width+",true)";break;
-    default:throw std::runtime_error("instruction semantics not implemented");
+    if(skip_flags && !(i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK)) {
+        switch(op) {
+        case ZYDIS_MNEMONIC_ADD:operation="a+b";break;
+        case ZYDIS_MNEMONIC_SUB:operation="a-b";break;
+        case ZYDIS_MNEMONIC_AND:operation="a&b";break;
+        case ZYDIS_MNEMONIC_OR:operation="a|b";break;
+        case ZYDIS_MNEMONIC_XOR:operation="a^b";break;
+        case ZYDIS_MNEMONIC_NEG:operation="0u-a";break;
+        case ZYDIS_MNEMONIC_INC:operation="a+1u";break;
+        case ZYDIS_MNEMONIC_DEC:operation="a-1u";break;
+        default:break;
+        }
+    }
+    if(operation.empty()) {
+        switch(op) {
+        case ZYDIS_MNEMONIC_ADD:operation="wr::add("+st+",a,b,"+width+")";break;
+        case ZYDIS_MNEMONIC_ADC:operation="wr::add("+st+",a,b,"+width+",s.flags&wr::CF)";break;
+        case ZYDIS_MNEMONIC_SUB:operation="wr::sub("+st+",a,b,"+width+")";break;
+        case ZYDIS_MNEMONIC_SBB:operation="wr::sub("+st+",a,b,"+width+",s.flags&wr::CF)";break;
+        case ZYDIS_MNEMONIC_CMP:operation="wr::sub("+st+",a,b,"+width+")";store=false;break;
+        case ZYDIS_MNEMONIC_AND:operation="wr::logic("+st+",a&b,"+width+")";break;
+        case ZYDIS_MNEMONIC_OR:operation="wr::logic("+st+",a|b,"+width+")";break;
+        case ZYDIS_MNEMONIC_XOR:operation="wr::logic("+st+",a^b,"+width+")";break;
+        case ZYDIS_MNEMONIC_TEST:operation="wr::logic("+st+",a&b,"+width+")";store=false;break;
+        case ZYDIS_MNEMONIC_NEG:operation="wr::sub("+st+",0,a,"+width+")";break;
+        case ZYDIS_MNEMONIC_INC:operation="wr::incdec("+st+",a,"+width+",false)";break;
+        case ZYDIS_MNEMONIC_DEC:operation="wr::incdec("+st+",a,"+width+",true)";break;
+        default:throw std::runtime_error("instruction semantics not implemented");
+        }
     }
     if((i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK) && d.type==ZYDIS_OPERAND_TYPE_MEMORY && store) {
         std::string result="{auto at="+address(i,d)+";";
@@ -659,8 +674,8 @@ std::string translate_unlocked(const Instruction& i) {
     result+="}";
     return result;
 }
-std::string translate(const Instruction& i) {
-    const auto statement=translate_unlocked(i);
+std::string translate(const Instruction& i,bool skip_flags=false) {
+    const auto statement=translate_unlocked(i,skip_flags);
     if(i.decoded.mnemonic==ZYDIS_MNEMONIC_CMPXCHG8B)return statement; // the helper holds the memory lock
     if(i.decoded.mnemonic==ZYDIS_MNEMONIC_XCHG && (i.operands[0].type==ZYDIS_OPERAND_TYPE_MEMORY || i.operands[1].type==ZYDIS_OPERAND_TYPE_MEMORY))
         return statement; // handled via Memory::atomic_xchg
@@ -689,6 +704,37 @@ std::string translate(const Instruction& i) {
     return statement;
 }
 
+std::set<Address> compute_dead_flags(const Graph& g) {
+    std::set<Address> dead;
+    for(const auto& [start,block]:g.blocks) {
+        (void)start;
+        bool flags_live=true;
+        for(auto it=block.instructions.rbegin();it!=block.instructions.rend();++it) {
+            const auto& i=g.instructions.at(*it);
+            const auto op=i.decoded.mnemonic;
+            const bool reads_flags=(i.decoded.cpu_flags && i.decoded.cpu_flags->tested!=0) ||
+                op==ZYDIS_MNEMONIC_PUSHFD || op==ZYDIS_MNEMONIC_PUSHF || op==ZYDIS_MNEMONIC_LAHF ||
+                op==ZYDIS_MNEMONIC_ADC || op==ZYDIS_MNEMONIC_SBB ||
+                op==ZYDIS_MNEMONIC_RCL || op==ZYDIS_MNEMONIC_RCR ||
+                op==ZYDIS_MNEMONIC_CMC || i.flow!=Flow::normal;
+            if(reads_flags) {
+                flags_live=true;
+                continue;
+            }
+            const bool full_overwrite=
+                op==ZYDIS_MNEMONIC_ADD || op==ZYDIS_MNEMONIC_SUB || op==ZYDIS_MNEMONIC_CMP ||
+                op==ZYDIS_MNEMONIC_AND || op==ZYDIS_MNEMONIC_OR || op==ZYDIS_MNEMONIC_XOR ||
+                op==ZYDIS_MNEMONIC_TEST || op==ZYDIS_MNEMONIC_NEG;
+            const bool can_elide=!(i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK) &&
+                (op==ZYDIS_MNEMONIC_ADD || op==ZYDIS_MNEMONIC_SUB || op==ZYDIS_MNEMONIC_AND ||
+                 op==ZYDIS_MNEMONIC_OR || op==ZYDIS_MNEMONIC_XOR || op==ZYDIS_MNEMONIC_NEG ||
+                 op==ZYDIS_MNEMONIC_INC || op==ZYDIS_MNEMONIC_DEC);
+            if(!flags_live && can_elide)dead.insert(*it);
+            if(full_overwrite && !(i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK))flags_live=false;
+        }
+    }
+    return dead;
+}
 }
 std::string emit_cpp(const Graph& g,const std::string& name,bool partial) {
     if(name.empty() || !(std::isalpha(static_cast<unsigned char>(name[0])) || name[0]=='_'))throw std::runtime_error("invalid C++ function name");
@@ -912,11 +958,12 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         bool observes_entry{false};
     };
     std::map<Address,std::vector<PageInsn>> page_insns;
+    const auto dead_flags=compute_dead_flags(graph);
     std::map<Address,std::size_t> page_counts;std::map<Address,std::set<std::string>> declarations;std::set<Address> cpu_helper_pages;
     for(const auto& [pc,i]:graph.instructions) {
         std::string statement;
         bool unsupported=false;
-        try{statement=translate(i);}catch(const std::exception& e) {
+        try{statement=translate(i,dead_flags.contains(pc));}catch(const std::exception& e) {
             const auto why="cannot translate "+hex(pc)+" ("+i.text+"): "+e.what();
             if(!partial)throw std::runtime_error(why);
             statement="throw wr::GuestFault(wr::FaultKind::unsupported,s.eip,"+quote(why)+");";
@@ -1005,15 +1052,16 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             if(needs_full_cpu(b))return "{wr::FullCpuScope _fc(cpu_out,s);auto& s=cpu_out;"+b+"}";
             return b;
         };
+        const auto ptag=std::to_string(page);
         std::ostringstream body_stream;
         for(const auto& pi:insns) {
             const std::size_t word=pi.idx>>6;
             const std::uint64_t bit_mask=std::uint64_t{1}<<(pi.idx&63);
             body_stream<<"case "<<number(pi.pc)<<": ";
             if(goto_targets.contains(pi.pc))body_stream<<label_name(pi.pc)<<": ";
-            body_stream<<"{ if(run.completed){if(!budget)tick_exhausted("<<number(pi.pc)<<");--budget;}"
-                       <<"if(!fast || verified_epoch!=m.exec_epoch() || !(verified_bits["<<word<<"]&"<<bit_mask<<"ull))"
-                       <<"verify_slow(m,fast,"<<number(pi.pc)<<','<<word<<','<<bit_mask<<"ull,{"<<pi.bytes_str<<"});\n";
+            body_stream<<"{ if(run.completed){if(!budget)tick_exhausted_"<<ptag<<"("<<number(pi.pc)<<");--budget;}"
+                       <<"if(!fast || verified_epoch_"<<ptag<<"!=m.exec_epoch() || !(verified_bits_"<<ptag<<"["<<word<<"]&"<<bit_mask<<"ull))"
+                       <<"verify_slow_"<<ptag<<"(m,fast,"<<number(pi.pc)<<','<<word<<','<<bit_mask<<"ull,{"<<pi.bytes_str<<"});\n";
             if(!pi.unsupported && pi.flow==Flow::conditional && pi.target) {
                 if(pi.observes_entry)body_stream<<"{wr::FullCpuScope _fc(cpu_out,s);wr::observe_lifted(cpu_out,wr::LiftedTransfer::entry,"<<number(pi.pc)<<");}\n";
                 if(!pi.cond_prefix.empty())body_stream<<pi.cond_prefix<<"\n";
@@ -1038,14 +1086,14 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         source<<"#include <win2win/compiled.hpp>\n#include <win2win/sse.hpp>\n";
         if(cpu_helper_pages.contains(page))source<<"#include <win2win/cpuid.hpp>\n";
         for(const auto& symbol:declarations[page])source<<"extern \"C\" void "<<symbol<<"(void*,void*,std::uint32_t*);\n";
-        source<<"#if defined(_MSC_VER)\n#define WR_NOINLINE __declspec(noinline)\n#elif defined(__GNUC__) || defined(__clang__)\n#define WR_NOINLINE __attribute__((noinline))\n#else\n#define WR_NOINLINE\n#endif\n"
+        source<<"#if defined(_MSC_VER)\n#ifndef WR_NOINLINE\n#define WR_NOINLINE __declspec(noinline)\n#endif\n#elif defined(__GNUC__) || defined(__clang__)\n#ifndef WR_NOINLINE\n#define WR_NOINLINE __attribute__((noinline))\n#endif\n#else\n#ifndef WR_NOINLINE\n#define WR_NOINLINE\n#endif\n#endif\n"
               <<"namespace {\n"
-              <<"thread_local std::uint64_t verified_epoch=0;\n"
-              <<"thread_local std::uint64_t verified_bits["<<words<<"]{};\n"
-              <<"[[noreturn]] WR_NOINLINE void tick_exhausted(wr::U32 pc){throw wr::GuestFault(wr::FaultKind::budget,pc,\"execution budget exhausted\");}\n"
-              <<"WR_NOINLINE void verify_slow(wr::Memory& m,bool fast,wr::U32 pc,std::size_t w,std::uint64_t mask,std::initializer_list<std::uint8_t> bytes){\n"
-              <<"if(fast){const auto epoch=m.exec_epoch();if(verified_epoch!=epoch){std::memset(verified_bits,0,sizeof(verified_bits));verified_epoch=epoch;}}\n"
-              <<"if(wr::check_code_cached(m,pc,bytes) && fast)verified_bits[w]|=mask;}\n"
+              <<"thread_local std::uint64_t verified_epoch_"<<ptag<<"=0;\n"
+              <<"thread_local std::uint64_t verified_bits_"<<ptag<<"["<<words<<"]{};\n"
+              <<"[[noreturn]] WR_NOINLINE void tick_exhausted_"<<ptag<<"(wr::U32 pc){throw wr::GuestFault(wr::FaultKind::budget,pc,\"execution budget exhausted\");}\n"
+              <<"WR_NOINLINE void verify_slow_"<<ptag<<"(wr::Memory& m,bool fast,wr::U32 pc,std::size_t w,std::uint64_t mask,std::initializer_list<std::uint8_t> bytes){\n"
+              <<"if(fast){const auto epoch=m.exec_epoch();if(verified_epoch_"<<ptag<<"!=epoch){std::memset(verified_bits_"<<ptag<<",0,sizeof(verified_bits_"<<ptag<<"));verified_epoch_"<<ptag<<"=epoch;}}\n"
+              <<"if(wr::check_code_cached(m,pc,bytes) && fast)verified_bits_"<<ptag<<"[w]|=mask;}\n"
               <<"}\n"
               <<"void "<<name<<"_slice(wr::Cpu& cpu_out,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n"
               <<"wr::FastCpu s(cpu_out);\n"
@@ -1123,7 +1171,13 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         cmake<<"hot_blocks.cpp\n";
     }
     cmake<<")\ntarget_link_libraries(recompiled_program PRIVATE win2win_guest)\n"
-         <<"target_precompile_headers(recompiled_program PRIVATE <win2win/compiled.hpp> <win2win/sse.hpp>)\n";
+         <<"target_precompile_headers(recompiled_program PRIVATE <win2win/compiled.hpp> <win2win/sse.hpp>)\n"
+         <<"option(WIN2WIN_UNITY_BUILD \"Batch generated code_page_*.cpp units for faster full rebuilds\" OFF)\n"
+         <<"set(WIN2WIN_UNITY_BATCH_SIZE 16 CACHE STRING \"Pages per unity batch when WIN2WIN_UNITY_BUILD=ON\")\n"
+         <<"if(WIN2WIN_UNITY_BUILD)\n"
+         <<"  set_target_properties(recompiled_program PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE \"${WIN2WIN_UNITY_BATCH_SIZE}\")\n"
+         <<"  set_source_files_properties(main.cpp dispatch.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)\n"
+         <<"endif()\n";
     files["CMakeLists.txt"]=cmake.str();
     // Fingerprint the emitted instruction-address set independently of the
     // input PE identity. Encode sorted addresses as little-endian DWORDs.

@@ -120,8 +120,6 @@ private:
     std::map<std::string,U32> data_names_;
     std::map<U32,std::function<bool(Process&)>> guest_hooks_;
     std::atomic<bool> has_guest_hooks_{false};
-    bool guest_hook_on_page(U32 pc) const;
-    bool dispatch_guest_hook();
     struct Module {
         U32 handle{}, references{1};
         bool pinned{};
@@ -260,6 +258,8 @@ public:
     void register_guest_hook(U32 guest_va,GuestHookFunction fn);
     bool unregister_guest_hook(U32 guest_va);
     bool has_guest_hook(U32 guest_va) const;
+    bool guest_hook_on_page(U32 pc) const;
+    bool dispatch_guest_hook();
     void return_from_guest_hook(U32 eax_value,unsigned stdcall_stack_args=0);
     bool dispatch_api();
     void redirect_api_return(U32 pc,U32 stack);

@@ -42,6 +42,22 @@ void decommit_flat_pages(std::uint8_t* addr, std::size_t bytes) noexcept {
 #endif
 }
 
+bool protect_flat_pages(std::uint8_t* addr, std::size_t bytes, unsigned permissions) noexcept {
+    if (!addr || !bytes) return false;
+#ifdef _WIN32
+    DWORD prot = PAGE_NOACCESS;
+    if (permissions & Memory::Write) prot = PAGE_READWRITE;
+    else if (permissions & (Memory::Read | Memory::Execute)) prot = PAGE_READONLY;
+    DWORD old_prot = 0;
+    return ::VirtualProtect(addr, bytes, prot, &old_prot) != 0;
+#else
+    int prot = PROT_NONE;
+    if (permissions & (Memory::Read | Memory::Execute)) prot |= PROT_READ;
+    if (permissions & Memory::Write) prot |= PROT_WRITE;
+    return ::mprotect(addr, bytes, prot) == 0;
+#endif
+}
+
 void release_flat_arena(std::uint8_t* base, std::size_t bytes) noexcept {
     if (!base) return;
 #ifdef _WIN32

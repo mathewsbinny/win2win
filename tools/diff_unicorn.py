@@ -18,7 +18,7 @@ import tempfile
 from typing import Any
 
 try:
-    from unicorn import Uc, UC_ARCH_X86, UC_MODE_32, UC_PROT_ALL, UC_PROT_READ, UC_PROT_WRITE, UC_PROT_EXEC, UC_HOOK_MEM_WRITE, UcError
+    from unicorn import Uc, UC_ARCH_X86, UC_MODE_32, UC_PROT_ALL, UC_PROT_READ, UC_PROT_WRITE, UC_PROT_EXEC, UC_HOOK_MEM_WRITE, UC_HOOK_CODE, UcError
     from unicorn import x86_const as x86
 except ImportError:
     Uc = None  # type: ignore[assignment]
@@ -101,9 +101,26 @@ def parse_pe32_mapped(path: Path, rebase_to: int | None = None) -> tuple[int, in
     return target_base, len(mapped), bytes(mapped), page_prots
 
 
-def build_vector(rng: random.Random, entry: int, budget: int, pointer_mode: bool) -> dict[str, Any]:
-    """Generate one deterministic randomized input vector."""
-    regs = [rng.getrandbits(32) for _ in range(8)]
+EDGE_INTS = (0, 1, 0xFFFFFFFF, 0x7FFFFFFF, 0x80000000, 0x0000FFFF, 0x00010000, 0xDEADBEEF)
+EDGE_FLOATS_F32 = (
+    0x00000000,  # +0.0
+    0x80000000,  # -0.0
+    0x3F800000,  # +1.0
+    0xBF800000,  # -1.0
+    0x7F800000,  # +inf
+    0xFF800000,  # -inf
+    0x7FC00000,  # qNaN
+    0x00000001,  # min subnormal
+)
+
+
+def build_vector(rng: random.Random, entry: int, budget: int, pointer_mode: bool,
+                 edge_mode: bool = False) -> dict[str, Any]:
+    """Generate one deterministic randomized or edge-case input vector."""
+    if edge_mode:
+        regs = [rng.choice(EDGE_INTS) for _ in range(8)]
+    else:
+        regs = [rng.getrandbits(32) for _ in range(8)]
     regs[4] = STACK_INIT_ESP  # esp
     regs[5] = STACK_INIT_ESP + 0x100  # ebp
     if pointer_mode:
@@ -113,7 +130,13 @@ def build_vector(rng: random.Random, entry: int, budget: int, pointer_mode: bool
         regs[7] = SCRATCH_BASE + 0x200  # edi
     flags = 0x202 | (rng.getrandbits(12) & STATUS_FLAGS_MASK)
     mxcsr = 0x1F80
-    xmms = [rng.randbytes(16) for _ in range(8)]
+    if edge_mode:
+        xmms = [
+            struct.pack('<4I', *(rng.choice(EDGE_FLOATS_F32) for _ in range(4)))
+            for _ in range(8)
+        ]
+    else:
+        xmms = [rng.randbytes(16) for _ in range(8)]
 
     # Build stack window [STACK_INIT_ESP - STACK_DUMP_BEFORE .. STACK_INIT_ESP + STACK_DUMP_AFTER]
     stack_buf = bytearray(rng.randbytes(STACK_DUMP_BEFORE + STACK_DUMP_AFTER))
@@ -183,7 +206,21 @@ class UnicornOracle:
                         p += 0x1000
                     break
 
+        self._active_stubs: dict[int, tuple[int, int]] = {}
         self.mu.hook_add(UC_HOOK_MEM_WRITE, _on_mem_write)
+
+        def _on_code(uc: Any, address: int, _size: int, _user: Any) -> None:
+            stub = self._active_stubs.get(address)
+            if stub is None:
+                return
+            ret_val, nargs = stub
+            esp = int(uc.reg_read(x86.UC_X86_REG_ESP)) & 0xFFFFFFFF
+            ret_addr = struct.unpack_from('<I', bytes(uc.mem_read(esp, 4)), 0)[0]
+            uc.reg_write(x86.UC_X86_REG_EAX, ret_val & 0xFFFFFFFF)
+            uc.reg_write(x86.UC_X86_REG_ESP, (esp + 4 + nargs * 4) & 0xFFFFFFFF)
+            uc.reg_write(x86.UC_X86_REG_EIP, ret_addr)
+
+        self.mu.hook_add(UC_HOOK_CODE, _on_code)
         self._gpr_ids = (
             x86.UC_X86_REG_EAX, x86.UC_X86_REG_ECX, x86.UC_X86_REG_EDX, x86.UC_X86_REG_EBX,
             x86.UC_X86_REG_ESP, x86.UC_X86_REG_EBP, x86.UC_X86_REG_ESI, x86.UC_X86_REG_EDI,
@@ -209,6 +246,7 @@ class UnicornOracle:
     def run_vector(self, vec: dict[str, Any]) -> dict[str, Any]:
         mu = self.mu
         self._restore_dirty_image_pages()
+        self._active_stubs = {va: (ret_val, nargs) for va, ret_val, nargs in vec.get('stubs', [])}
         # Reset writable scratch/stack memory
         for addr, raw in vec['mem']:
             mu.mem_write(addr, raw)
@@ -290,6 +328,8 @@ def write_diff_spec(path: Path, vectors: list[dict[str, Any]]) -> None:
             lines.append(f'mem 0x{addr:08x} {raw.hex()}')
         for addr, length in vec['dumps']:
             lines.append(f'dump 0x{addr:08x} {length}')
+        for va, ret_val, nargs in vec.get('stubs', []):
+            lines.append(f'stub 0x{va:08x} 0x{ret_val:08x} {nargs}')
     path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
 
@@ -337,6 +377,7 @@ def run_differential_test(
     seed: int = 1337,
     budget: int = 50000,
     max_verified_functions: int | None = None,
+    stubs: list[tuple[int, int, int]] | None = None,
 ) -> dict[str, Any]:
     rng = random.Random(seed)
     mapped_images: list[tuple[int, int, bytes, list[int]]] = []
@@ -360,7 +401,9 @@ def run_differential_test(
         fn_vecs: list[dict[str, Any]] = []
         fn_uc: list[dict[str, Any]] = []
         for vi in range(vectors_per_fn):
-            vec = build_vector(rng, fn, budget, pointer_mode=(vi % 2 == 0))
+            vec = build_vector(rng, fn, budget, pointer_mode=(vi % 2 == 0), edge_mode=(vi % 3 == 2))
+            if stubs:
+                vec['stubs'] = list(stubs)
             ures = oracle.run_vector(vec)
             if ures['ok']:
                 fn_vecs.append(vec)
@@ -441,8 +484,20 @@ def main() -> int:
     parser.add_argument('--vectors', type=int, default=3, help='Randomized input vectors per function')
     parser.add_argument('--seed', type=int, default=1337, help='PRNG seed')
     parser.add_argument('--budget', type=int, default=50000, help='Instruction budget per vector')
+    parser.add_argument('--stub', action='append', default=[],
+                        help='Stub callee VA as 0xVA=0xRET[:stack_args] in both Unicorn and Win2Win')
     parser.add_argument('--report', type=Path, help='Optional JSON report output path')
     args = parser.parse_args()
+
+    parsed_stubs: list[tuple[int, int, int]] = []
+    for raw in args.stub:
+        va_part, rhs = raw.split('=', 1)
+        if ':' in rhs:
+            ret_part, arg_part = rhs.split(':', 1)
+            nargs = int(arg_part, 0)
+        else:
+            ret_part, nargs = rhs, 0
+        parsed_stubs.append((int(va_part, 0), int(ret_part, 0), nargs))
 
     modules: list[tuple[Path, int | None]] = []
     manifest = args.runner.parent.parent / 'generated' / 'manifest.json'
@@ -478,6 +533,7 @@ def main() -> int:
         seed=args.seed,
         budget=args.budget,
         max_verified_functions=args.max_functions,
+        stubs=parsed_stubs,
     )
     if args.report:
         args.report.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')

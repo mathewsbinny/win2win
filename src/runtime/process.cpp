@@ -313,6 +313,32 @@ void Process::load(const Image& image,std::span<const LiftedImage> lifted) {
     }
     source_image_=std::make_unique<Image>(image);
     loaded_=true;set_error(0);
+    // Opt-in dev fast-intro hook (default OFF): cleanly fast-forwards Bink movie
+    // frames via guest-VA hooks without breaking the engine's movie state machine.
+    if(const char* fast_bink=std::getenv("WIN2WIN_FAST_BINK"); fast_bink && fast_bink[0]=='1' && fast_bink[1]=='\0') {
+        auto hook_bink=[&](const char* sym,GuestHookFunction fn) {
+            const auto found=lifted_exports_.find(std::string("binkw32.dll!")+sym);
+            if(found!=lifted_exports_.end() && found->second.target.executable)
+                register_guest_hook(found->second.target.address,std::move(fn));
+        };
+        hook_bink("_BinkWait@4",[](Process& proc)->bool {
+            proc.return_from_guest_hook(0u,1u);
+            return true;
+        });
+        hook_bink("_BinkDoFrame@4",[](Process& proc)->bool {
+            proc.return_from_guest_hook(0u,1u);
+            return true;
+        });
+        hook_bink("_BinkNextFrame@4",[](Process& proc)->bool {
+            const U32 hbink=proc.memory.load(proc.cpu.r[ESP]+4u,32);
+            if(hbink) {
+                const U32 total_frames=proc.memory.load(hbink+8u,32);
+                if(total_frames)proc.memory.store(hbink+12u,total_frames,32);
+            }
+            proc.return_from_guest_hook(0u,1u);
+            return true;
+        });
+    }
 }
 void Process::register_guest_hook(U32 guest_va,GuestHookFunction fn) {
     if(!fn)throw std::runtime_error("invalid guest hook registration");
@@ -2380,6 +2406,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                 std::array<std::array<std::uint8_t,16>,8> xmm{};
                 std::vector<std::pair<U32,std::vector<std::uint8_t>>> mem;
                 std::vector<std::pair<U32,U32>> dumps;
+                std::vector<std::tuple<U32,U32,unsigned>> stubs;
                 bool active{};
             };
             std::ifstream in(diff_spec_path);
@@ -2413,6 +2440,9 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                 } else if(key=="dump") {
                     std::string addr_s;U32 len{};ls>>addr_s>>len;
                     cur.dumps.emplace_back(U32(std::stoull(addr_s,nullptr,0)),len);
+                } else if(key=="stub") {
+                    std::string va_s,ret_s;unsigned nargs{};ls>>va_s>>ret_s>>nargs;
+                    cur.stubs.emplace_back(U32(std::stoull(va_s,nullptr,0)),U32(std::stoull(ret_s,nullptr,0)),nargs);
                 }
             }
             if(cur.active)cases.push_back(std::move(cur));
@@ -2459,6 +2489,12 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                 process->cpu.fp.put32(24,dc.mxcsr);
                 for(unsigned i=0;i<8;++i)
                     std::copy_n(dc.xmm[i].data(),16,process->cpu.fp.bytes.data()+160+i*16);
+                for(const auto& [sva,sret,sargs]:dc.stubs) {
+                    process->register_guest_hook(sva,[sret,sargs](Process& proc)->bool {
+                        proc.return_from_guest_hook(sret,sargs);
+                        return true;
+                    });
+                }
                 std::uint64_t rem=dc.budget, executed=0;
                 bool ok=true;
                 std::string err, fkind;
@@ -2466,9 +2502,14 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                 try {
                     while(process->cpu.eip!=dc.sentinel) {
                         if(!rem)throw GuestFault(FaultKind::budget,process->cpu.eip,"diff budget exhausted");
+                        if(process->has_guest_hook(process->cpu.eip) && process->dispatch_guest_hook()) {
+                            --rem;
+                            ++executed;
+                            continue;
+                        }
                         if(slice_step) {
                             PageSliceRun slice{};
-                            slice.limit=unsigned(std::min<std::uint64_t>(rem,256u));
+                            slice.limit=process->guest_hook_on_page(process->cpu.eip)?1u:unsigned(std::min<std::uint64_t>(rem,256u));
                             // Instruction 0 of a slice does not decrement `rem` inside slice_step;
                             // instructions 1..limit-1 decrement `rem` once each (total == slice.completed).
                             --rem;
@@ -2487,6 +2528,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                 } catch(const std::exception& ex) {
                     ok=false;err=ex.what();fkind="exception";
                 }
+                for(const auto& [sva,sret,sargs]:dc.stubs){(void)sret;(void)sargs;process->unregister_guest_hook(sva);}
                 out<<"{\"ok\":"<<(ok?"true":"false")
                    <<",\"entry\":"<<dc.entry
                    <<",\"eip\":"<<process->cpu.eip
