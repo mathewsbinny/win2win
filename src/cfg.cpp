@@ -898,7 +898,35 @@ std::set<Address> initializer_targets(const Image& image, const Graph& graph, Ad
 }
 }
 
-Graph discover(const Image& image,Address entry,std::size_t budget,bool include_image_roots,const std::set<Address>& extra_roots,bool discover_object_tables) {
+std::vector<std::pair<Address,Address>> data_callback_targets(const Image& image,const Decoder& decoder,
+                                                              const std::set<Address>& loader_slots) {
+    const auto& b=image.bytes;
+    const auto read_u32=[&](std::size_t off)->Address {
+        return Address(b[off])|(Address(b[off+1])<<8)|(Address(b[off+2])<<16)|(Address(b[off+3])<<24);
+    };
+    std::vector<std::pair<Address,Address>> results;
+    for(const auto& sec:image.sections) {
+        if((sec.characteristics&0x20000000u) || !(sec.characteristics&0x80000000u) || sec.raw_size<4)continue;
+        const std::size_t limit=std::min<std::size_t>(sec.raw_size,b.size()-std::min<std::size_t>(sec.raw_offset,b.size()));
+        for(std::size_t off=0;off+4<=limit;off+=4) {
+            const Address slot=image.base+sec.rva+Address(off);
+            if(loader_slots.contains(slot))continue;
+            const Address target=read_u32(sec.raw_offset+off);
+            if((target&15u)!=0 || (target&0xffffu)==0 || image.code(target).empty())continue;
+            if(target>image.base) {
+                const auto prev=image.offset(target-1,1);
+                if(!prev)continue;
+                const auto pb=b[*prev];
+                if(pb!=0xcc && pb!=0xc3 && pb!=0x90)continue;
+            }
+            if(!decoder.decode(image.code(target),target))continue;
+            results.emplace_back(slot,target);
+        }
+    }
+    return results;
+}
+
+Graph discover(const Image& image,Address entry,std::size_t budget,bool include_image_roots,const std::set<Address>& extra_roots,bool discover_object_tables,bool discover_data_tables) {
     if (image.code(entry).empty()) throw std::runtime_error("seed is not file-backed executable code: "+hex(entry));
     if(!budget)throw std::runtime_error("instruction budget must be positive");
     Graph g;g.entry=entry;g.roots.insert(entry);
@@ -930,6 +958,7 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
     bool object_dispatch_scanned=false;
     bool forwarded_callbacks_scanned=false;
     bool reloc_scanned=false;
+    bool data_callbacks_scanned=false;
     for(;;) {
     while(!work.empty()) {
         if(g.instructions.size()>=budget){g.budget_exhausted=true;g.diagnostics.push_back("instruction budget exhausted; pending targets="+std::to_string(work.size()));break;}
@@ -1237,6 +1266,21 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
                 edge(pc,target,"object_dispatch_candidate",hex(Address(store.operands[1].imm.value.u)));
                 added=true;
             }
+        }
+    }
+    if(!added && discover_data_tables && !data_callbacks_scanned) {
+        data_callbacks_scanned=true;
+        for(const auto& [slot,target]:data_callback_targets(image,decoder,loader_slots)) {
+            if(g.instructions.contains(target))continue;
+            const auto next=g.instructions.upper_bound(target);
+            if(next!=g.instructions.begin()) {
+                const auto& previous=std::prev(next)->second;
+                if(previous.address!=target && previous.next()>target)continue;
+            }
+            leaders.insert(target);
+            g.function_candidates.insert(target);
+            edge(g.entry,target,"data_callback_candidate",hex(slot));
+            added=true;
         }
     }
     if(!added)break;

@@ -24,6 +24,7 @@ namespace detail {
 std::uint8_t* reserve_flat_arena(std::size_t bytes) noexcept;
 bool commit_flat_pages(std::uint8_t* addr, std::size_t bytes) noexcept;
 void decommit_flat_pages(std::uint8_t* addr, std::size_t bytes) noexcept;
+bool protect_flat_pages(std::uint8_t* addr, std::size_t bytes, unsigned permissions) noexcept;
 void release_flat_arena(std::uint8_t* base, std::size_t bytes) noexcept;
 }
 enum class FaultKind { memory, divide, unsupported, untranslated, budget, breakpoint, floating, fast_fail };
@@ -376,7 +377,12 @@ public:
         const auto first=(base-r.base)/PAGE,last=(std::size_t(base-r.base)+size-1)/PAGE;
         const unsigned old=r.pages[first].permissions;
         bool touched_exec=(permissions&Execute)!=0;
-        for(auto i=first;i<=last;++i){if(r.pages[i].permissions&Execute)touched_exec=true;r.pages[i].permissions=permissions;}
+        for(auto i=first;i<=last;++i){
+            if(r.pages[i].permissions&Execute)touched_exec=true;
+            r.pages[i].permissions=permissions;
+            if(!multithreaded_ && r.pages[i].arena)
+                (void)detail::protect_flat_pages(r.pages[i].arena,PAGE,permissions);
+        }
         sync_page_table(r,first,last);
         if(touched_exec)bump_exec_epoch();
         return old;
@@ -418,7 +424,13 @@ public:
     void initialize(U32 base,std::span<const std::uint8_t> bytes) {
         auto guard=lock();validate(base,bytes.size(),0);
         bool touched_exec=false;
-        spans(base,bytes.size(),[&](Page& p,std::size_t off,std::size_t n,std::size_t done,U32){if(p.permissions&Execute)touched_exec=true;std::copy_n(bytes.data()+done,n,p.bytes()+off);});
+        spans(base,bytes.size(),[&](Page& p,std::size_t off,std::size_t n,std::size_t done,U32){
+            if(p.permissions&Execute)touched_exec=true;
+            const bool need_rw=!multithreaded_ && p.arena && !(p.permissions&Write);
+            if(need_rw)(void)detail::protect_flat_pages(p.arena,PAGE,Read|Write);
+            std::copy_n(bytes.data()+done,n,p.bytes()+off);
+            if(need_rw)(void)detail::protect_flat_pages(p.arena,PAGE,p.permissions);
+        });
         if(touched_exec)bump_exec_epoch();
     }
     void copy_in(U32 base,std::span<const std::uint8_t> bytes) {
