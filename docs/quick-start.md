@@ -251,6 +251,38 @@ Passing supplied vectors is bounded evidence, not universal equivalence. Avoid
 autonomous C++ reconstruction until the function has stable identity, adequate
 semantic evidence, isolated state, and a meaningful differential oracle.
 
+### Semantic RTTI / `fieldinf` / `__FILE__` Attribution
+
+Inspect MSVC RTTI and Frostbite `typeinfo`/`fieldinf` class hierarchies,
+vtables, struct field offsets, and `__FILE__` translation-unit groupings without
+decompiling or mutating the binary:
+
+```sh
+python tools/semantic_rtti.py --image local/target/program.exe \
+  --lookup 0x00c702e0 \
+  --dump-struct "^(Vec3|SoldierEntityData)$"
+
+python tools/build_function_index.py \
+  --image local/target/program.exe \
+  --cfg local/target/cfg.json \
+  --with-rtti --with-strings \
+  --out local/target/function-index.json
+```
+
+### Whole-Function Unicorn Differential Testing
+
+Run lifted functions from any built Win2Win runner side-by-side against Unicorn
+(`pip install unicorn`) on randomized GPRs, EFLAGS, `xmm0..xmm7`, and
+stack/scratch memory buffers:
+
+```sh
+python tools/diff_unicorn.py \
+  --image local/target/program.exe \
+  --runner local/generated/program-build/recompiled_program.exe \
+  --profile local/target/profile.json \
+  --max-functions 100 --vectors 5
+```
+
 ## 10. Parallel-agent rules
 
 Give each worker:
