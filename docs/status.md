@@ -1,27 +1,31 @@
-# Current status (2026-12-08)
+# Current status (2026-12-09)
 
 Windows x64 is the primary target. A private target-derived executable has been
 generated, linked, and inspected as AMD64/PE32+. It was generated without partial
 mode; target binaries and identifying build details remain local.
 
-Actual private-target execution on native Windows now reaches the **live,
-animating Battlefield: Bad Company 2 Main Menu** (no game is yet claimed fully
-playable end-to-end). The latest completed BFBC2 checkpoint (`10,372` validated
-seeds across `BFBC2Game.exe` + `binkw32.dll`, **`1,556,532` admitted
-instructions** with **`0` unsupported sites**) creates a native window in
-**3–6 s**, reaches its first live D3D11 `IDXGISwapChain::Present` in
-**22–26 s** (**~38× faster** than pre-Tier-1), clears `LOADING` in **3.5 min**,
-decodes and renders **both full-screen `1024×768` Bink HD intro movies**
-(`ea_logo_hd.res`: `EA™` → `DICE™` → `FROSTBITE™`, and `dolby_hd.res`:
-`DD DOLBY DIGITAL`) entirely through statically recompiled `binkw32.dll` +
-`BFBC2Game.exe`, renders the full `BATTLEFIELD: BAD COMPANY 2` title screen,
-and cross-fades into the **live Scaleform GFx Main Menu** (`MAIN`,
-`SINGLEPLAYER`, `MULTIPLAYER`, `OPTIONS`, `CREDITS`, `EXIT GAME`, `VIETNAM`,
-`PLAY NOW`, `RESUME GAME`, `LOGIN`) across **49.68 billion translated guest
-instructions**, **20.77M API calls**, **6,785 D3D11 `Present`s**, and
-**27,608 `ID3D11DeviceContext::Draw` calls**. Interactive Main Menu navigation
-and playable singleplayer Mission 1 ("Operation Aurora") progression remain in
-progress.
+Actual private-target execution on native Windows now reaches and interactively
+navigates the **live Battlefield: Bad Company 2 Main Menu** across all top-level
+tabs and submenus (full singleplayer gameplay is not yet claimed playable). The
+latest completed BFBC2 checkpoint (`11,169` validated seeds across
+`BFBC2Game.exe` + `binkw32.dll`, **`1,625,490` admitted instructions** with
+**`0` unsupported sites**) creates a native window in **3–6 s**, reaches its
+first live D3D11 `IDXGISwapChain::Present` in **22–26 s** (**~38× faster** than
+pre-Tier-1), clears `LOADING` in **3.5 min**, decodes and renders **both
+full-screen `1024×768` Bink HD intro movies** (`ea_logo_hd.res`: `EA™` →
+`DICE™` → `FROSTBITE™`, and `dolby_hd.res`: `DD DOLBY DIGITAL`) entirely through
+statically recompiled `binkw32.dll` + `BFBC2Game.exe`, renders the full
+`BATTLEFIELD: BAD COMPANY 2` title screen, and runs the **live, interactive
+Scaleform GFx Main Menu** across **59.79 billion translated guest instructions**,
+**25.87M API calls**, **7,004 D3D11 `Present`s**, **99,185
+`ID3D11DeviceContext::Draw` calls**, and **1,045 `Texture2D`s** with **zero
+crashes or untranslated stops**. Live mouse navigation has been visually verified
+through **`OPTIONS → SETTINGS`** (full controls/video/audio/gameplay/VOIP
+panel), **`EXTRAS → CREDITS`**, **`MULTIPLAYER`** dropdown (zero hangs under
+`WIN2WIN_OFFLINE=1`), and **`SINGLEPLAYER → NEW CAMPAIGN → SELECT DIFFICULTY`**
+(`EASY`/`NORMAL`/`HARD` + **`> START`**). Interactive settings persistence,
+Vietnam DLC menu verification, GIL-style true multi-threading, and playable
+singleplayer Mission 1 ("Operation Aurora") are next.
 
 ## Recent architecture, CFG, and runtime improvements
 
@@ -63,10 +67,14 @@ progress.
     helpers (`tick_exhausted`, `verify_slow`) in `src/lift.cpp` — cutting
     first-`Present` to **22–26 s (~38× faster than baseline)**, boot-to-video to
     **3.5 min**, and incremental page rebuilds to **~45 s–3 min**.
-  - *D3DReflect / Input budgets:* Raised `D3DReflect` object/child and
-    `D3DX11` shader-blob caps to **65,536** (512 MiB bytecode budget), and added
-    `WIN2WIN_DINPUT_BACKGROUND=1` in `src/runtime/directinput8.cpp` for
-    unattended DirectInput8 testing.
+  - *D3DReflect / Input / Offline toggles:* Raised `D3DReflect` object/child and
+    `D3DX11` shader-blob caps to **65,536** (512 MiB bytecode budget), added
+    opt-in `WIN2WIN_DINPUT_BACKGROUND=1` in `src/runtime/directinput8.cpp` for
+    unattended DirectInput8 testing, and added opt-in `WIN2WIN_OFFLINE=1` in
+    `src/runtime/winsock.cpp` and `src/runtime/winhttp.cpp` (instantly returning
+    `WSAENETUNREACH` / `WSAHOST_NOT_FOUND` / `ERROR_WINHTTP_CANNOT_CONNECT` for
+    non-loopback hosts while keeping 100% of the Winsock2/WinHTTP stack and
+    `localhost`/`127.0.0.1`/`::1` connectivity intact).
 - **D3D11/DXGI, DirectSound, Input, GUI, and Frame Capture:** Raised both D3D11
   and DXGI wrapped object caps to **65,536**; added `--capture-present-dir` and
   `--capture-present-every` in `src/runtime/dxgi.cpp` to stage backbuffer 0 via

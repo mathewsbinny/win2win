@@ -125,11 +125,21 @@ Useful runner flags (pass directly to `recompiled_program` or via `--runner-arg`
   and `C:\Win2Win\ProgramData\...`) into an isolated writable directory while
   keeping `--root` strictly read-only.
 - `--worker-quantum <N>`: run up to `N` instructions per cooperative guest thread
-  context switch (`1..4096`, default `1`; use e.g. `--worker-quantum 256` on
+  context switch (`1..4096`, default `1`; use e.g. `--worker-quantum 2048` on
   multi-threaded targets to amortize `Cpu` context swaps).
 - `--capture-present-dir <dir>` and `--capture-present-every <N>`: stage D3D11
   backbuffer 0 inside `IDXGISwapChain::Present` and write 24-bit `.bmp` frames
   (plus a rolling `frame_latest.bmp`) without relying on DWM composition.
+
+Useful opt-in runtime environment variables (all disabled by default):
+
+- `WIN2WIN_OFFLINE=1`: fail non-loopback Winsock2 (`connect`/`sendto`/
+  `gethostbyname`) and WinHTTP (`WinHttpSendRequest`) calls immediately while
+  keeping `localhost`/`127.0.0.1`/`::1` and the full network stack intact
+  (useful for retired online game servers during menu navigation).
+- `WIN2WIN_DINPUT_BACKGROUND=1`: downgrade `DISCL_FOREGROUND` to
+  `DISCL_BACKGROUND` in `IDirectInputDevice8A::SetCooperativeLevel` so
+  unattended/background test harnesses can deliver DirectInput8 input reliably.
 
 For rapid onboarding of new 2000–2015 Win32 targets or when entering a new
 execution phase (post-`D3D11CreateDevice`, post-first-`Present`, main menu, or
