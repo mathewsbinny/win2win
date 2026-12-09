@@ -2233,6 +2233,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
     try {
         if(argc<2)throw std::runtime_error("usage: recompiled_program original.exe [--module helper.dll] [--root data-directory] [--profile-root profile-directory] [--capture-present-dir directory] [--capture-present-every N] [--worker-quantum N] [--budget N] [--wait-budget-ms N] [--guest-processor-count N] [--report report.json] [--trace-api symbol] [--first-hit ADDRESS] [--trace-indirect-site ADDRESS] [--progress-every N] [--diagnostics-ms N] [--run-hot-blocks] [--allow-write] [--allow-registry-write] [--guest-child child.exe compiled-runner.exe]");
         ProcessOptions options;options.image_name=std::filesystem::path(argv[1]).filename().string();options.command_line='"'+std::filesystem::path(argv[1]).filename().string()+'"';
+        std::filesystem::path diff_spec_path, diff_out_path;
         bool full_exit_code=false,quiet_report=false;
         for(int n=2;n<argc;++n){const std::string arg=argv[n];if(arg=="--allow-write"){options.allow_file_write=true;continue;}
             if(arg=="--allow-registry-write"){options.allow_registry_write=true;continue;}
@@ -2243,6 +2244,12 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                 options.run_hot_blocks=true;continue;
             }
             if(arg=="--multithreaded"){options.multithreaded=true;continue;}
+            if(arg=="--diff-function") {
+                if(n+2>=argc)throw std::runtime_error("--diff-function requires <spec.txt> <out.json>");
+                diff_spec_path=argv[++n];
+                diff_out_path=argv[++n];
+                continue;
+            }
             if(n+1>=argc)throw std::runtime_error("missing option value");const std::string value=argv[++n];
             if(arg=="--root")options.data_root=value;else if(arg=="--profile-root")options.profile_root=value;else if(arg=="--capture-present-dir")options.capture_present_dir=value;else if(arg=="--report")report_path=value;else if(arg=="--command-line")options.command_line=value;
             else if(arg=="--capture-present-every") {
@@ -2338,6 +2345,155 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
         }
         process=std::make_unique<Process>(step,options,hot_step,hot_entries,slice_step);
         process->load(image,modules);
+        if(!diff_spec_path.empty()) {
+            const auto parse_hex_bytes=[](const std::string& hex_str)->std::vector<std::uint8_t> {
+                if(hex_str.size()&1u)throw std::runtime_error("odd hex string in diff spec");
+                std::vector<std::uint8_t> out(hex_str.size()/2);
+                const auto nibble=[](char c)->std::uint8_t {
+                    if(c>='0' && c<='9')return std::uint8_t(c-'0');
+                    if(c>='a' && c<='f')return std::uint8_t(c-'a'+10);
+                    if(c>='A' && c<='F')return std::uint8_t(c-'A'+10);
+                    throw std::runtime_error("invalid hex character in diff spec");
+                };
+                for(std::size_t i=0;i<out.size();++i)
+                    out[i]=std::uint8_t((nibble(hex_str[i*2])<<4)|nibble(hex_str[i*2+1]));
+                return out;
+            };
+            const auto to_hex=[](std::span<const std::uint8_t> bytes)->std::string {
+                constexpr char d[]="0123456789abcdef";
+                std::string s;s.reserve(bytes.size()*2);
+                for(auto b:bytes){s.push_back(d[b>>4]);s.push_back(d[b&15]);}
+                return s;
+            };
+            struct DiffCase {
+                U32 entry{}, sentinel{0xdeadf00du}, flags{0x202u}, mxcsr{0x1f80u};
+                std::uint64_t budget{100000};
+                std::array<U32,8> regs{};
+                std::array<std::array<std::uint8_t,16>,8> xmm{};
+                std::vector<std::pair<U32,std::vector<std::uint8_t>>> mem;
+                std::vector<std::pair<U32,U32>> dumps;
+                bool active{};
+            };
+            std::ifstream in(diff_spec_path);
+            if(!in)throw std::runtime_error("cannot open diff spec: "+diff_spec_path.string());
+            std::vector<DiffCase> cases;
+            DiffCase cur;
+            std::string line;
+            while(std::getline(in,line)) {
+                if(!line.empty() && line.back()=='\r')line.pop_back();
+                if(line.empty() || line[0]=='#')continue;
+                if(line=="---"){if(cur.active){cases.push_back(std::move(cur));cur=DiffCase{};}continue;}
+                std::istringstream ls(line);
+                std::string key;ls>>key;
+                cur.active=true;
+                if(key=="entry"){std::string v;ls>>v;cur.entry=U32(std::stoull(v,nullptr,0));}
+                else if(key=="sentinel"){std::string v;ls>>v;cur.sentinel=U32(std::stoull(v,nullptr,0));}
+                else if(key=="budget"){ls>>cur.budget;}
+                else if(key=="regs") {
+                    for(unsigned i=0;i<8;++i){std::string v;ls>>v;cur.regs[i]=U32(std::stoull(v,nullptr,0));}
+                    std::string fl,mx;ls>>fl>>mx;
+                    cur.flags=U32(std::stoull(fl,nullptr,0));
+                    cur.mxcsr=U32(std::stoull(mx,nullptr,0));
+                } else if(key.size()==4 && key.starts_with("xmm") && key[3]>='0' && key[3]<='7') {
+                    std::string hx;ls>>hx;
+                    auto bytes=parse_hex_bytes(hx);
+                    if(bytes.size()!=16)throw std::runtime_error("xmm value must be 16 bytes");
+                    std::copy_n(bytes.data(),16,cur.xmm[unsigned(key[3]-'0')].data());
+                } else if(key=="mem") {
+                    std::string addr_s,hx;ls>>addr_s>>hx;
+                    cur.mem.emplace_back(U32(std::stoull(addr_s,nullptr,0)),parse_hex_bytes(hx));
+                } else if(key=="dump") {
+                    std::string addr_s;U32 len{};ls>>addr_s>>len;
+                    cur.dumps.emplace_back(U32(std::stoull(addr_s,nullptr,0)),len);
+                }
+            }
+            if(cur.active)cases.push_back(std::move(cur));
+            process->memory.set_single_threaded(true);
+            std::ostringstream out;
+            out<<"{\"schema\":\"win2win.diff-results.v1\",\"cases\":[";
+            for(std::size_t ci=0;ci<cases.size();++ci) {
+                if(ci)out<<',';
+                const auto& dc=cases[ci];
+                for(const auto& [addr,bytes]:dc.mem) {
+                    if(bytes.empty())continue;
+                    const U32 start_page=addr&~4095u;
+                    const U32 end_page=U32(((std::uint64_t(addr)+bytes.size()+4095ull)&~4095ull));
+                    for(U32 p=start_page;p<end_page;p+=4096u) {
+                        if(process->memory.available(p,4096u))
+                            process->memory.map(p,4096u,Memory::Read|Memory::Write);
+                    }
+                    process->memory.copy_in(addr,bytes);
+                }
+                process->cpu.r=dc.regs;
+                process->cpu.eip=dc.entry;
+                process->cpu.flags=dc.flags;
+                process->cpu.defined_flags=STATUS_FLAGS;
+                process->cpu.fp=FpState{};
+                process->cpu.fp.put32(24,dc.mxcsr);
+                for(unsigned i=0;i<8;++i)
+                    std::copy_n(dc.xmm[i].data(),16,process->cpu.fp.bytes.data()+160+i*16);
+                std::uint64_t rem=dc.budget, executed=0;
+                bool ok=true;
+                std::string err, fkind;
+                U32 faddr=0;
+                try {
+                    while(process->cpu.eip!=dc.sentinel) {
+                        if(!rem)throw GuestFault(FaultKind::budget,process->cpu.eip,"diff budget exhausted");
+                        if(slice_step) {
+                            PageSliceRun slice{};
+                            slice.limit=unsigned(std::min<std::uint64_t>(rem,256u));
+                            --rem;
+                            slice_step(process->cpu,process->memory,rem,slice);
+                            if(!slice.completed)throw GuestFault(FaultKind::untranslated,process->cpu.eip,"untranslated diff target");
+                            executed+=slice.completed;
+                        } else {
+                            --rem;
+                            if(!step(process->cpu,process->memory,rem))
+                                throw GuestFault(FaultKind::untranslated,process->cpu.eip,"untranslated diff target");
+                            ++executed;
+                        }
+                    }
+                } catch(const GuestFault& gf) {
+                    ok=false;err=gf.what();fkind=fault_name(gf.kind);faddr=gf.address;
+                } catch(const std::exception& ex) {
+                    ok=false;err=ex.what();fkind="exception";
+                }
+                out<<"{\"ok\":"<<(ok?"true":"false")
+                   <<",\"entry\":"<<dc.entry
+                   <<",\"eip\":"<<process->cpu.eip
+                   <<",\"executed_instructions\":"<<executed
+                   <<",\"regs\":["<<process->cpu.r[0]<<','<<process->cpu.r[1]<<','<<process->cpu.r[2]<<','<<process->cpu.r[3]
+                   <<','<<process->cpu.r[4]<<','<<process->cpu.r[5]<<','<<process->cpu.r[6]<<','<<process->cpu.r[7]<<']'
+                   <<",\"flags\":"<<process->cpu.flags
+                   <<",\"defined_flags\":"<<process->cpu.defined_flags
+                   <<",\"mxcsr\":"<<process->cpu.fp.get32(24)
+                   <<",\"fsw\":"<<process->cpu.fp.get16(2)
+                   <<",\"st\":[";
+                for(unsigned i=0;i<8;++i) {
+                    if(i)out<<',';
+                    out<<quote(to_hex(std::span(process->cpu.fp.bytes).subspan(32+i*16,10)));
+                }
+                out<<"],\"xmm\":[";
+                for(unsigned i=0;i<8;++i) {
+                    if(i)out<<',';
+                    out<<quote(to_hex(std::span(process->cpu.fp.bytes).subspan(160+i*16,16)));
+                }
+                out<<"],\"dumps\":[";
+                for(std::size_t di=0;di<dc.dumps.size();++di) {
+                    if(di)out<<',';
+                    const auto [da,dl]=dc.dumps[di];
+                    std::vector<std::uint8_t> buf(dl);
+                    if(dl)process->memory.copy_out(da,buf);
+                    out<<"{\"address\":"<<da<<",\"hex\":"<<quote(to_hex(buf))<<'}';
+                }
+                out<<']';
+                if(!ok)out<<",\"error\":"<<quote(err)<<",\"fault_kind\":"<<quote(fkind)<<",\"fault_address\":"<<faddr;
+                out<<'}';
+            }
+            out<<"]}\n";
+            write_file(diff_out_path.string(),out.str());
+            return 0;
+        }
         running=true;
         const auto result=process->run();
         process->finish_diagnostics();
