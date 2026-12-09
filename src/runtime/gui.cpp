@@ -92,7 +92,7 @@ public:
     explicit Gui(Process& process):p(process){install();}
     ~Gui() override{shutdown();}
     [[noreturn]] void unsupported(const std::string& text){throw GuestFault(FaultKind::unsupported,p.cpu.eip,text);}
-    void enter(){if(GetCurrentThreadId()!=thread)unsupported("GUI called from a different host thread");if(active_gui && active_gui!=this)unsupported("one guest GUI per host thread is supported");active_gui=this;check();}
+    void enter(){if(!p.is_multithreaded() && GetCurrentThreadId()!=thread)unsupported("GUI called from a different host thread");if(active_gui && active_gui!=this)unsupported("one guest GUI per host thread is supported");active_gui=this;check();}
     void check(){if(failure)std::rethrow_exception(failure);}
     void api(const char* dll,const char* name,unsigned n,std::function<U32(Args)> fn,U32 bad=0) {
         p.register_api(dll,name,n,[this,n,fn=std::move(fn),bad](Process& q){
