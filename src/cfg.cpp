@@ -60,8 +60,14 @@ bool has_msvc_rtti_locator(const Image& image,Address table,const std::set<Addre
     return b[*td_off+8]=='.' && b[*td_off+9]=='?' && b[*td_off+10]=='A';
 }
 
-std::vector<std::pair<Address,Address>> reloc_code_targets(const Image& image,const Decoder& decoder,
-                                                           const std::set<Address>& loader_slots) {
+struct RelocCodeTarget {
+    Address slot{};
+    Address target{};
+    bool function_entry{};
+};
+
+std::vector<RelocCodeTarget> reloc_code_targets(const Image& image,const Decoder& decoder,
+                                                const std::set<Address>& loader_slots) {
     const auto dir=image.directories[5];
     if(!dir.rva || dir.size<8 || std::uint64_t(dir.rva)+dir.size>image.size)return {};
     const auto& b=image.bytes;
@@ -99,7 +105,7 @@ std::vector<std::pair<Address,Address>> reloc_code_targets(const Image& image,co
     }
     if(raw.empty())return {};
     std::sort(raw.begin(),raw.end());
-    std::vector<std::pair<Address,Address>> accepted;
+    std::vector<RelocCodeTarget> accepted;
     const auto clean_boundary=[&](Address target)->bool {
         if((target&15u)==0)return true;
         if(target>image.base) {
@@ -113,8 +119,9 @@ std::vector<std::pair<Address,Address>> reloc_code_targets(const Image& image,co
     for(std::size_t i=0;i<raw.size();++i) {
         const bool adjacent_prev=i>0 && raw[i-1].first+4==raw[i].first;
         const bool adjacent_next=i+1<raw.size() && raw[i].first+4==raw[i+1].first;
-        if(adjacent_prev || adjacent_next || clean_boundary(raw[i].second))
-            accepted.push_back(raw[i]);
+        const bool is_entry=clean_boundary(raw[i].second);
+        if(adjacent_prev || adjacent_next || is_entry)
+            accepted.push_back({raw[i].first,raw[i].second,is_entry});
     }
     return accepted;
 }
@@ -1200,16 +1207,16 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
     }
     if(!added && include_image_roots && !reloc_scanned) {
         reloc_scanned=true;
-        for(const auto& [slot,target]:reloc_code_targets(image,decoder,loader_slots)) {
-            if(g.instructions.contains(target))continue;
-            const auto next=g.instructions.upper_bound(target);
+        for(const auto& item:reloc_code_targets(image,decoder,loader_slots)) {
+            if(g.instructions.contains(item.target))continue;
+            const auto next=g.instructions.upper_bound(item.target);
             if(next!=g.instructions.begin()) {
                 const auto& previous=std::prev(next)->second;
-                if(previous.address!=target && previous.next()>target)continue;
+                if(previous.address!=item.target && previous.next()>item.target)continue;
             }
-            leaders.insert(target);
-            g.function_candidates.insert(target);
-            edge(g.entry,target,"reloc_code_pointer",hex(slot));
+            leaders.insert(item.target);
+            if(item.function_entry)g.function_candidates.insert(item.target);
+            edge(g.entry,item.target,"reloc_code_pointer",hex(item.slot));
             added=true;
         }
     }

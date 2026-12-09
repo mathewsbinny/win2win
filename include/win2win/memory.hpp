@@ -248,6 +248,7 @@ public:
     bool has_flat_arena() const noexcept { return flat_arena_!=nullptr; }
     std::uint8_t* flat_base() const noexcept { return flat_arena_; }
     const std::uint8_t* flat_perms() const noexcept { return flat_perms_; }
+    std::uint8_t* flat_perms_mut() const noexcept { return flat_perms_; }
     struct Guard {
         std::recursive_mutex* m{};
         explicit Guard(std::recursive_mutex* mutex) noexcept : m(mutex) { if(m)m->lock(); }
@@ -421,8 +422,17 @@ public:
         if(touched_exec)bump_exec_epoch();
     }
     void copy_in(U32 base,std::span<const std::uint8_t> bytes) {
-        auto guard=lock();
         const std::size_t n=bytes.size();
+        if(flat_arena_ && lock_free_pages_ && n && n<=PAGE) [[likely]] {
+            const std::size_t off=base&(PAGE-1);
+            const std::uint8_t perm=single_threaded_?flat_perms_[base>>12]
+                :std::atomic_ref<std::uint8_t>(flat_perms_[base>>12]).load(std::memory_order_acquire);
+            if((perm&FLAT_WRITABLE) && off+n<=PAGE) [[likely]] {
+                std::memcpy(flat_arena_+base,bytes.data(),n);
+                return;
+            }
+        }
+        auto guard=lock();
         if(n && n<=PAGE) {
             const std::size_t off=base&(PAGE-1);
             const auto& entry=page_table_[base>>12];
@@ -435,8 +445,17 @@ public:
         validate(base,n,Write);initialize(base,bytes);
     }
     void copy_out(U32 base,std::span<std::uint8_t> bytes) {
-        auto guard=lock();
         const std::size_t n=bytes.size();
+        if(flat_arena_ && lock_free_pages_ && n && n<=PAGE) [[likely]] {
+            const std::size_t off=base&(PAGE-1);
+            const std::uint8_t perm=single_threaded_?flat_perms_[base>>12]
+                :std::atomic_ref<std::uint8_t>(flat_perms_[base>>12]).load(std::memory_order_acquire);
+            if((perm&Read) && off+n<=PAGE) [[likely]] {
+                std::memcpy(bytes.data(),flat_arena_+base,n);
+                return;
+            }
+        }
+        auto guard=lock();
         if(n && n<=PAGE) {
             const std::size_t off=base&(PAGE-1);
             const auto& entry=page_table_[base>>12];
@@ -449,6 +468,15 @@ public:
         spans(base,n,[&](Page& p,std::size_t off,std::size_t len,std::size_t done,U32){std::copy_n(p.bytes()+off,len,bytes.data()+done);});
     }
     void fill(U32 destination,std::size_t count,std::uint8_t value) {
+        if(flat_arena_ && lock_free_pages_ && count && count<=PAGE) [[likely]] {
+            const std::size_t off=destination&(PAGE-1);
+            const std::uint8_t perm=single_threaded_?flat_perms_[destination>>12]
+                :std::atomic_ref<std::uint8_t>(flat_perms_[destination>>12]).load(std::memory_order_acquire);
+            if((perm&FLAT_WRITABLE) && off+count<=PAGE) [[likely]] {
+                std::memset(flat_arena_+destination,value,count);
+                return;
+            }
+        }
         auto guard=lock();
         if(count && count<=PAGE) {
             const std::size_t off=destination&(PAGE-1);
@@ -829,6 +857,57 @@ public:
         const U32 next=fn(old);
         store(a,next,w);
         return old;
+    }
+    friend struct FlatMem;
+};
+
+// Local hoisted view of Memory's 4 GiB flat arena for lifted page slices.
+// Keeps base and perms in host registers across in-page goto loops, removing
+// per-instruction lock_free_pages_/single_threaded_ branches.
+struct FlatMem {
+    Memory& m;
+    std::uint8_t* base;
+    std::uint8_t* perms;
+    explicit FlatMem(Memory& mem) noexcept
+        : m(mem),
+          base(mem.is_fast_page_table() ? mem.flat_base() : nullptr),
+          perms(mem.flat_perms_mut()) {}
+    Memory::U32 load(Memory::U32 a,unsigned w) const {
+        if(base) [[likely]] {
+            const unsigned bytes=w>>3;
+            const std::uint8_t perm=std::atomic_ref<std::uint8_t>(perms[a>>12]).load(std::memory_order_acquire);
+            if((perm&Memory::Read) && ((a&(Memory::PAGE-1))+bytes<=Memory::PAGE)) [[likely]] {
+                if(w==32) {
+                    if((a&3u)==0) [[likely]] return std::atomic_ref<Memory::U32>(*reinterpret_cast<Memory::U32*>(base+a)).load(std::memory_order_relaxed);
+                    Memory::U32 v;std::memcpy(&v,base+a,4);return v;
+                }
+                if(w==16) {
+                    if((a&1u)==0) [[likely]] return std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(base+a)).load(std::memory_order_relaxed);
+                    std::uint16_t v;std::memcpy(&v,base+a,2);return v;
+                }
+                return std::atomic_ref<std::uint8_t>(base[a]).load(std::memory_order_relaxed);
+            }
+        }
+        return m.load(a,w);
+    }
+    void store(Memory::U32 a,Memory::U32 v,unsigned w) const {
+        if(base) [[likely]] {
+            const unsigned bytes=w>>3;
+            const std::uint8_t perm=std::atomic_ref<std::uint8_t>(perms[a>>12]).load(std::memory_order_acquire);
+            if((perm&Memory::FLAT_WRITABLE) && ((a&(Memory::PAGE-1))+bytes<=Memory::PAGE)) [[likely]] {
+                if(w==32) {
+                    if((a&3u)==0) [[likely]] { std::atomic_ref<Memory::U32>(*reinterpret_cast<Memory::U32*>(base+a)).store(v,std::memory_order_relaxed); return; }
+                    std::memcpy(base+a,&v,4);return;
+                }
+                if(w==16) {
+                    if((a&1u)==0) [[likely]] { std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(base+a)).store(std::uint16_t(v),std::memory_order_relaxed); return; }
+                    const auto v16=std::uint16_t(v);std::memcpy(base+a,&v16,2);return;
+                }
+                std::atomic_ref<std::uint8_t>(base[a]).store(std::uint8_t(v),std::memory_order_relaxed);
+                return;
+            }
+        }
+        m.store(a,v,w);
     }
 };
 }
