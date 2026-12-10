@@ -135,7 +135,7 @@ std::string translate_mmx(const Instruction& i) {
     if(i.decoded.mnemonic==ZYDIS_MNEMONIC_EMMS)
         return "wr::x87_execute(s,wr_mmx_emms,nullptr,0,true);";
     const auto opcode=i.decoded.opcode;
-    static const std::set<unsigned> supported={0x2a,0x2d,0x60,0x61,0x69,0x6b,0x6e,0x6f,0x71,0x72,0x73,0x7e,0x7f,0xd5,0xdb,0xe2,0xe5,0xe7,0xeb,0xef,0xf2,0xf9,0xfa,0xfd,0xfe};
+    static const std::set<unsigned> supported={0x2a,0x2d,0x60,0x61,0x62,0x65,0x67,0x68,0x69,0x6a,0x6b,0x6e,0x6f,0x71,0x72,0x73,0x7e,0x7f,0xd1,0xd2,0xd5,0xd8,0xd9,0xdb,0xe2,0xe5,0xe7,0xeb,0xed,0xef,0xf1,0xf2,0xf9,0xfa,0xfd,0xfe};
     if(!supported.contains(opcode))throw std::runtime_error("unsupported MMX operation");
     const auto helper=mmx_native_name(i);
     const auto& dst=i.operands[0];
@@ -169,7 +169,7 @@ std::string translate_mmx(const Instruction& i) {
     if(src.type==ZYDIS_OPERAND_TYPE_MEMORY || dst.type==ZYDIS_OPERAND_TYPE_MEMORY) {
         const bool store=dst.type==ZYDIS_OPERAND_TYPE_MEMORY;
         const auto& memory=store?dst:src;
-        const auto width=(opcode==0x60 || opcode==0x6e || opcode==0x7e)?32u:64u;
+        const auto width=(opcode==0x60 || opcode==0x61 || opcode==0x62 || opcode==0x6e || opcode==0x7e)?32u:64u;
         if(memory.size!=width)throw std::runtime_error("unsupported MMX operand width");
         return "wr::x87_memory(s,m,"+helper+","+address(i,memory)+","+
             std::to_string(width/8)+","+(store?"true":"false")+",0,true);";
@@ -487,6 +487,23 @@ std::string translate_sse(const Instruction& i) {
         const auto src=std::to_string(unsigned(source.reg.value-ZYDIS_REGISTER_XMM0));
         return "wr::shufps(s,"+dst+","+src+","+control+");";
     }
+    if(op==ZYDIS_MNEMONIC_CMPSS && i.decoded.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY) {
+        const auto dst=std::to_string(unsigned(i.operands[0].reg.value-ZYDIS_REGISTER_XMM0));
+        const auto imm=std::to_string(unsigned(i.operands[2].imm.value.u&7u));
+        const auto& src=i.operands[1];
+        const auto sexpr=(src.type==ZYDIS_OPERAND_TYPE_MEMORY)
+            ?("wr::sse_mem_load32_ps(m,"+address(i,src)+")")
+            :("wr::xmm_load_ps(s.fp,"+std::to_string(unsigned(src.reg.value-ZYDIS_REGISTER_XMM0))+")");
+        return "wr::cmpss_op(s,"+dst+","+sexpr+","+imm+");";
+    }
+    if(op==ZYDIS_MNEMONIC_HADDPS && i.decoded.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY) {
+        const auto dst=std::to_string(unsigned(i.operands[0].reg.value-ZYDIS_REGISTER_XMM0));
+        const auto& src=i.operands[1];
+        const auto sexpr=(src.type==ZYDIS_OPERAND_TYPE_MEMORY)
+            ?("_mm_castsi128_ps(wr::sse_mem_load128(m,"+address(i,src)+",16))")
+            :("wr::xmm_load_ps(s.fp,"+std::to_string(unsigned(src.reg.value-ZYDIS_REGISTER_XMM0))+")");
+        return "wr::haddps_op(s,"+dst+","+sexpr+");";
+    }
     if(op==ZYDIS_MNEMONIC_STMXCSR)return write(i,i.operands[0],"s.fp.get32(24)");
     if(op==ZYDIS_MNEMONIC_LDMXCSR)return "{auto value="+read(i,i.operands[0])+";if(value&0xffff0000u)throw wr::GuestFault(wr::FaultKind::unsupported,s.eip,\"reserved MXCSR bits\");s.fp.put32(24,value);}";
     if(i.decoded.opcode_map!=ZYDIS_OPCODE_MAP_0F)throw std::runtime_error("SIMD opcode map not supported");
@@ -618,6 +635,18 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags=false) {
     if(op==ZYDIS_MNEMONIC_POPFD) {
         if(i.decoded.operand_width!=32)throw std::runtime_error("unsupported POPFD width");
         return "wr::popfd_image(s,wr::pop(s,m));";
+    }
+    if(op==ZYDIS_MNEMONIC_PUSHF) {
+        return "wr::push(s,m,wr::pushfd_image(s)&0xffffu,16);";
+    }
+    if(op==ZYDIS_MNEMONIC_POPF) {
+        return "wr::popfd_image(s,(s.flags&0xffff0000u)|(wr::pop(s,m,16)&0xffffu));";
+    }
+    if(op==ZYDIS_MNEMONIC_PUSHAD) {
+        return "{const wr::U32 _sp=s.r[wr::ESP];wr::push(s,m,s.r[wr::EAX]);wr::push(s,m,s.r[wr::ECX]);wr::push(s,m,s.r[wr::EDX]);wr::push(s,m,s.r[wr::EBX]);wr::push(s,m,_sp);wr::push(s,m,s.r[wr::EBP]);wr::push(s,m,s.r[wr::ESI]);wr::push(s,m,s.r[wr::EDI]);}";
+    }
+    if(op==ZYDIS_MNEMONIC_POPAD) {
+        return "{const wr::U32 _di=wr::pop(s,m);const wr::U32 _si=wr::pop(s,m);const wr::U32 _bp=wr::pop(s,m);(void)wr::pop(s,m);const wr::U32 _bx=wr::pop(s,m);const wr::U32 _dx=wr::pop(s,m);const wr::U32 _cx=wr::pop(s,m);const wr::U32 _ax=wr::pop(s,m);s.r[wr::EDI]=_di;s.r[wr::ESI]=_si;s.r[wr::EBP]=_bp;s.r[wr::EBX]=_bx;s.r[wr::EDX]=_dx;s.r[wr::ECX]=_cx;s.r[wr::EAX]=_ax;}";
     }
     if(op==ZYDIS_MNEMONIC_LEAVE) {
         if(i.decoded.operand_width!=32)throw std::runtime_error("16-bit LEAVE not implemented");
@@ -1107,7 +1136,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             cpu_helper_pages.insert(page);
         if(i.decoded.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && i.decoded.opcode>=0xd8 && i.decoded.opcode<=0xdf)declarations[page].insert(fp_native_name(i));
         else if(is_mmx(i))declarations[page].insert(mmx_native_name(i));
-        else if(is_sse(i) && !try_inline_sse(i) && !is_scalar_conversion(i.decoded.mnemonic) && !is_streaming_xmm_store(i.decoded.mnemonic) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVMSKPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVHLPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVLHPS && !is_inline_xmm_immediate_shift(i) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_LDMXCSR && i.decoded.mnemonic!=ZYDIS_MNEMONIC_STMXCSR)declarations[page].insert(sse_native_name(i));
+        else if(is_sse(i) && !try_inline_sse(i) && !is_scalar_conversion(i.decoded.mnemonic) && !is_streaming_xmm_store(i.decoded.mnemonic) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVMSKPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVHLPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVLHPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_CMPSS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_HADDPS && !is_inline_xmm_immediate_shift(i) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_LDMXCSR && i.decoded.mnemonic!=ZYDIS_MNEMONIC_STMXCSR)declarations[page].insert(sse_native_name(i));
         const std::size_t idx=page_counts[page]++;
         std::ostringstream bytes_list;
         bool first=true;for(auto byte:i.bytes){if(!first)bytes_list<<',';first=false;bytes_list<<unsigned(byte);}
@@ -1158,6 +1187,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     std::map<std::string,std::string> files;std::ostringstream dispatch,cmake;
     dispatch<<"#include <win2win/compiled.hpp>\n";
     cmake<<"cmake_minimum_required(VERSION 3.20)\nproject(RecompiledProgram LANGUAGES C CXX)\nset(CMAKE_CXX_STANDARD 20)\nset(CMAKE_CXX_STANDARD_REQUIRED ON)\nset(WIN2WIN_SOURCE \"\" CACHE PATH \"Path to the matching Win2Win checkout\")\nif(NOT EXISTS \"${WIN2WIN_SOURCE}/CMakeLists.txt\")\nmessage(FATAL_ERROR \"Set WIN2WIN_SOURCE to the Win2Win source tree\")\nendif()\nset(BUILD_TESTING OFF CACHE BOOL \"\" FORCE)\nadd_subdirectory(\"${WIN2WIN_SOURCE}\" win2win)\nadd_executable(recompiled_program main.cpp dispatch.cpp\n";
+    std::vector<std::string> page_files;
+    page_files.reserve(page_insns.size());
     for(const auto& [page,insns]:page_insns) {
         std::set<Address> goto_targets;
         for(const auto& pi:insns) {
@@ -1172,10 +1203,10 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             }
         }
         const auto needs_full_cpu=[](const std::string& b)->bool {
-            static constexpr std::array<std::string_view,19> markers={
+            static constexpr std::string_view markers[]={
                 "s.fp","s.segment_selectors","s.trace_indirect","s.pending_lifted",
                 "observe_lifted","cmpxchg8b","string_op","cpuid","rdtsc",
-                "x87_","sse_","mmx_","cmpps","pshufd","shufps","stream_xmm","fp_",
+                "x87_","sse_","mmx_","cmpps","cmpss_op","haddps_op","pshufd","shufps","stream_xmm","fp_",
                 "cvtsi2ss","cvtt_to_i32"
             };
             for(const auto marker:markers)if(b.find(marker)!=std::string::npos)return true;
@@ -1236,7 +1267,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
               <<"for(;;) {\n"
               <<"switch(s.eip) {\n"<<body_stream.str()<<"default:return;\n}}}\n"
               <<"bool "<<name<<"(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) { wr::PageSliceRun run{};run.limit=1;"<<name<<"_slice(s,m,budget,run);return run.completed!=0; }\n";
-        files[name+".cpp"]=source.str();dispatch<<"void "<<name<<"_slice(wr::Cpu&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&);\n";cmake<<name<<".cpp\n";
+        files[name+".cpp"]=source.str();dispatch<<"void "<<name<<"_slice(wr::Cpu&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&);\n";page_files.push_back(name+".cpp");
     }
     if(!page_insns.empty()) {
         const std::uint32_t min_page=page_insns.begin()->first;
@@ -1303,6 +1334,10 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         files["hot_blocks.cpp"]=hot.str();
         cmake<<"hot_blocks.cpp\n";
     }
+    const bool use_dll_shards=page_files.size()>2000;
+    if(!use_dll_shards) {
+        for(const auto& pf:page_files)cmake<<pf<<'\n';
+    }
     cmake<<")\ntarget_link_libraries(recompiled_program PRIVATE win2win_guest)\n"
          <<"target_precompile_headers(recompiled_program PRIVATE <win2win/compiled.hpp> <win2win/sse.hpp>)\n"
          <<"option(WIN2WIN_UNITY_BUILD \"Batch generated code_page_*.cpp units for faster full rebuilds\" ON)\n"
@@ -1311,6 +1346,25 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
          <<"  set_target_properties(recompiled_program PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE \"${WIN2WIN_UNITY_BATCH_SIZE}\")\n"
          <<"  set_source_files_properties(main.cpp dispatch.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)\n"
          <<"endif()\n";
+    if(use_dll_shards) {
+        constexpr std::size_t pages_per_shard=1400;
+        const std::size_t num_shards=(page_files.size()+pages_per_shard-1)/pages_per_shard;
+        for(std::size_t s=0;s<num_shards;++s) {
+            const std::size_t begin=s*pages_per_shard;
+            const std::size_t end=std::min(page_files.size(),begin+pages_per_shard);
+            const std::string sname="code_shard_"+std::to_string(s);
+            cmake<<"add_library("<<sname<<" SHARED\n";
+            for(std::size_t k=begin;k<end;++k)cmake<<page_files[k]<<'\n';
+            cmake<<")\n"
+                 <<"set_target_properties("<<sname<<" PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)\n"
+                 <<"target_link_libraries("<<sname<<" PRIVATE win2win_core win2win_native)\n"
+                 <<"target_precompile_headers("<<sname<<" PRIVATE <win2win/compiled.hpp> <win2win/sse.hpp>)\n"
+                 <<"if(WIN2WIN_UNITY_BUILD)\n"
+                 <<"  set_target_properties("<<sname<<" PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE \"${WIN2WIN_UNITY_BATCH_SIZE}\")\n"
+                 <<"endif()\n"
+                 <<"target_link_libraries(recompiled_program PRIVATE "<<sname<<")\n";
+        }
+    }
     files["CMakeLists.txt"]=cmake.str();
     // Fingerprint the emitted instruction-address set independently of the
     // input PE identity. Encode sorted addresses as little-endian DWORDs.

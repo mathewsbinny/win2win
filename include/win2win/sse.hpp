@@ -259,4 +259,29 @@ inline void sse_fp_guard(Cpu& s,F&& fn) {
         throw GuestFault(FaultKind::floating,s.eip,"unmasked SIMD exception; resumable delivery not implemented");
     s.fp.put32(24,mxcsr|raised);
 }
+inline void cmpss_op(Cpu& s,unsigned dst,__m128 src,unsigned imm) {
+    sse_fp_guard(s,[&]{
+        const __m128 a=xmm_load_ps(s.fp,dst);
+        __m128 r{};
+        switch(imm&7u) {
+        case 0: r=_mm_cmpeq_ss(a,src); break;
+        case 1: r=_mm_cmplt_ss(a,src); break;
+        case 2: r=_mm_cmple_ss(a,src); break;
+        case 3: r=_mm_cmpunord_ss(a,src); break;
+        case 4: r=_mm_cmpneq_ss(a,src); break;
+        case 5: r=_mm_cmpnlt_ss(a,src); break;
+        case 6: r=_mm_cmpnle_ss(a,src); break;
+        default: r=_mm_cmpord_ss(a,src); break;
+        }
+        xmm_store_ps(s.fp,dst,r);
+    });
+}
+inline void haddps_op(Cpu& s,unsigned dst,__m128 b) {
+    sse_fp_guard(s,[&]{
+        const __m128 a=xmm_load_ps(s.fp,dst);
+        const __m128 lo=_mm_shuffle_ps(a,b,_MM_SHUFFLE(2,0,2,0));
+        const __m128 hi=_mm_shuffle_ps(a,b,_MM_SHUFFLE(3,1,3,1));
+        xmm_store_ps(s.fp,dst,_mm_add_ps(lo,hi));
+    });
+}
 }

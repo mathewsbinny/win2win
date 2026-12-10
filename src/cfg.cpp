@@ -1065,7 +1065,7 @@ std::vector<Address> linear_prologue_targets(const Image& image,const Graph& g) 
         if(!(sec.characteristics&0x20000000u) || sec.raw_size<16)continue;
         const std::size_t limit=std::min<std::size_t>(sec.raw_size,b.size()-std::min<std::size_t>(sec.raw_offset,b.size()));
         const Address base_va=image.base+sec.rva;
-        for(std::size_t off=0;off+3<limit;off+=16) {
+        for(std::size_t off=0;off+1<limit;off+=16) {
             const Address va=base_va+Address(off);
             if((va&15u)!=0 || g.instructions.contains(va))continue;
             if(off>0) {
@@ -1073,20 +1073,11 @@ std::vector<Address> linear_prologue_targets(const Image& image,const Graph& g) 
                 if(pb!=0xcc && pb!=0x90 && pb!=0xc3)continue;
             }
             const auto b0=b[sec.raw_offset+off];
-            const auto b1=b[sec.raw_offset+off+1];
-            const auto b2=b[sec.raw_offset+off+2];
+            // Skip padding/null/trivial single-byte traps; validate_speculative_seed
+            // will trial-decode the full transitive closure and reject any non-code
+            // or overlapping candidate with zero diagnostics.
             if(b0==0xcc || b0==0x00 || b0==0x90)continue;
-            // Standard MSVC/GCC x86 function prologues:
-            const bool is_prolog=
-                (b0==0x55 && b1==0x8b && b2==0xec) ||                     // push ebp; mov ebp, esp
-                (b0==0x83 && b1==0xec) ||                                 // sub esp, imm8
-                (b0==0x81 && b1==0xec) ||                                 // sub esp, imm32
-                (b0==0x6a && b1==0xff && b2==0x68) ||                     // push -1; push eh_handler
-                ((b0==0x53 || b0==0x56 || b0==0x57) &&                    // push ebx/esi/edi; ...
-                 (b1==0x53 || b1==0x55 || b1==0x56 || b1==0x57 || b1==0x8b || b1==0x83 || b1==0x81 || b1==0x8d)) ||
-                (b0==0x51 && (b1==0x53 || b1==0x55 || b1==0x56 || b1==0x57 || b1==0x8b)) || // push ecx; ...
-                (b0==0x8b && (b1==0x44 || b1==0x4c || b1==0x54 || b1==0x41 || b1==0x01));   // mov reg, [esp/ecx+...]
-            if(is_prolog)results.push_back(va);
+            results.push_back(va);
         }
     }
     return results;
@@ -1341,7 +1332,30 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
         auto bounds=jump_table_bounds(g,incoming,pc,operand.mem.index);
         const auto remap=bounds?std::nullopt:jump_table_remap(g,incoming,pc,operand.mem.index);
         if(remap)bounds=jump_table_bounds(g,incoming,remap->load,remap->index);
-        if(!bounds)continue;
+        if(!bounds) {
+            // Fallback for MSVC in-code (.text) switch tables embedded right after
+            // `jmp dword ptr [reg*4 + table]`: walk consecutive nearby in-function
+            // code pointers and vet each via validate_speculative_seed.
+            const auto table=Address(operand.mem.disp.value);
+            if(table>=jump.next() && table-jump.next()<=0x100u && !image.code(table).empty()) {
+                JumpTable t;t.branch=pc;t.guard=pc;t.table=table;
+                for(unsigned slot=0;slot<256u;++slot) {
+                    const auto off=image.offset(table+slot*4,4);
+                    if(!off)break;
+                    const auto& b=image.bytes;
+                    const Address target=Address(b[*off])|(Address(b[*off+1])<<8)|(Address(b[*off+2])<<16)|(Address(b[*off+3])<<24);
+                    if(target<pc-0x2000u || target>pc+0x8000u || image.code(target).empty())break;
+                    if(!g.instructions.contains(target) && !validate_speculative_seed(image,decoder,g,target,65536u))break;
+                    t.targets.push_back(target);
+                }
+                if(t.targets.size()>=2) {
+                    recovered.insert(pc);g.recovered_tables.push_back(t);
+                    for(auto target:t.targets){leaders.insert(target);edge(pc,target,"jump_table_incode",hex(table));}
+                    added=true;
+                }
+            }
+            continue;
+        }
         std::vector<unsigned> slots;
         if(remap) {
             const auto map_offset=image.offset(remap->table,bounds->entries);
