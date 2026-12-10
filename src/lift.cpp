@@ -55,8 +55,106 @@ std::string fp_native_name(const Instruction& i) {
     const auto modrm=i.bytes.at(i.decoded.raw.modrm.offset);
     return "wr_x87_"+std::to_string(i.decoded.opcode)+(modrm>=0xc0?"_r"+std::to_string(modrm):"_m"+std::to_string((modrm>>3)&7u));
 }
+thread_local bool g_fast_x87=false;
+
+std::optional<std::string> try_translate_fast_x87(const Instruction& i,const std::string& name) {
+    auto st_idx=[](const ZydisDecodedOperand& op)->std::optional<unsigned> {
+        if(op.type==ZYDIS_OPERAND_TYPE_REGISTER && op.reg.value>=ZYDIS_REGISTER_ST0 && op.reg.value<=ZYDIS_REGISTER_ST7)
+            return unsigned(op.reg.value-ZYDIS_REGISTER_ST0);
+        return std::nullopt;
+    };
+    const unsigned nops=i.decoded.operand_count_visible;
+    const auto& op0=i.operands[0];
+    const auto& op1=i.operands[1];
+    if(name=="fldz")return "wr::f87_push(cpu_out.fp,0.0);";
+    if(name=="fld1")return "wr::f87_push(cpu_out.fp,1.0);";
+    if(name=="fchs")return "wr::f87_set(cpu_out.fp,0u,-wr::f87_get(cpu_out.fp,0u));";
+    if(name=="fabs")return "wr::f87_set(cpu_out.fp,0u,std::fabs(wr::f87_get(cpu_out.fp,0u)));";
+    if(name=="fsqrt")return "wr::f87_set(cpu_out.fp,0u,std::sqrt(wr::f87_get(cpu_out.fp,0u)));";
+    if(name=="fnop")return "";
+    if(name=="fnstsw" && nops>=1 && op0.type==ZYDIS_OPERAND_TYPE_REGISTER && op0.reg.value==ZYDIS_REGISTER_AX)
+        return "wr::set_reg(s,0,cpu_out.fp.get16(2),16,0);";
+    if(name=="fxch") {
+        unsigned idx=1u;
+        if(nops>=1) { if(const auto k=st_idx(op0))idx=*k; else return std::nullopt; }
+        return "wr::f87_xchg(cpu_out.fp,"+std::to_string(idx)+"u);";
+    }
+    if(name=="fld" && nops>=1) {
+        if(op0.type==ZYDIS_OPERAND_TYPE_MEMORY && (op0.size==32 || op0.size==64)) {
+            return "wr::f87_push(cpu_out.fp,wr::f87_load_f"+std::to_string(op0.size)+"(fm,"+address(i,op0)+"));";
+        }
+        if(const auto k=st_idx(op0))
+            return "wr::f87_push(cpu_out.fp,wr::f87_get(cpu_out.fp,"+std::to_string(*k)+"u));";
+        return std::nullopt;
+    }
+    if(name=="fild" && nops>=1 && op0.type==ZYDIS_OPERAND_TYPE_MEMORY && op0.size==32) {
+        return "wr::f87_push(cpu_out.fp,double(std::int32_t(fm.load("+address(i,op0)+",32))));";
+    }
+    if((name=="fst" || name=="fstp") && nops>=1) {
+        const std::string pop=(name=="fstp")?"wr::f87_pop(cpu_out.fp);":"";
+        if(op0.type==ZYDIS_OPERAND_TYPE_MEMORY && (op0.size==32 || op0.size==64)) {
+            return "wr::f87_store_f"+std::to_string(op0.size)+"(fm,"+address(i,op0)+",wr::f87_get(cpu_out.fp,0u));"+pop;
+        }
+        if(const auto k=st_idx(op0))
+            return "wr::f87_set(cpu_out.fp,"+std::to_string(*k)+"u,wr::f87_get(cpu_out.fp,0u));"+pop;
+        return std::nullopt;
+    }
+    if((name=="fist" || name=="fistp") && nops>=1 && op0.type==ZYDIS_OPERAND_TYPE_MEMORY && op0.size==32) {
+        const std::string pop=(name=="fistp")?"wr::f87_pop(cpu_out.fp);":"";
+        return "fm.store("+address(i,op0)+",wr::U32(wr::f87_round_i32(cpu_out.fp,wr::f87_get(cpu_out.fp,0u))),32);"+pop;
+    }
+    if(name=="fcomi" || name=="fcomip" || name=="fucomi" || name=="fucomip") {
+        unsigned rhs=1u;
+        if(nops>=2) { if(const auto k=st_idx(op1))rhs=*k; else return std::nullopt; }
+        else if(nops==1) { if(const auto k=st_idx(op0))rhs=*k; else return std::nullopt; }
+        const std::string pop=(name=="fcomip" || name=="fucomip")?"wr::f87_pop(cpu_out.fp);":"";
+        return "wr::f87_comi(s,wr::f87_get(cpu_out.fp,0u),wr::f87_get(cpu_out.fp,"+std::to_string(rhs)+"u));"+pop;
+    }
+    if(name=="fcompp" || name=="fucompp") {
+        return "wr::f87_com_fsw(cpu_out.fp,wr::f87_get(cpu_out.fp,0u),wr::f87_get(cpu_out.fp,1u));wr::f87_pop(cpu_out.fp);wr::f87_pop(cpu_out.fp);";
+    }
+    if(name=="fcom" || name=="fcomp" || name=="fucom" || name=="fucomp") {
+        const std::string pop=(name=="fcomp" || name=="fucomp")?"wr::f87_pop(cpu_out.fp);":"";
+        if(nops>=1 && op0.type==ZYDIS_OPERAND_TYPE_MEMORY && (op0.size==32 || op0.size==64)) {
+            return "wr::f87_com_fsw(cpu_out.fp,wr::f87_get(cpu_out.fp,0u),wr::f87_load_f"+std::to_string(op0.size)+"(fm,"+address(i,op0)+"));"+pop;
+        }
+        unsigned rhs=1u;
+        if(nops>=1) { if(const auto k=st_idx(op0))rhs=*k; else return std::nullopt; }
+        return "wr::f87_com_fsw(cpu_out.fp,wr::f87_get(cpu_out.fp,0u),wr::f87_get(cpu_out.fp,"+std::to_string(rhs)+"u));"+pop;
+    }
+    // Binary arithmetic: fadd/faddp, fsub/fsubp/fsubr/fsubrp, fmul/fmulp, fdiv/fdivp/fdivr/fdivrp
+    const bool is_add=(name=="fadd" || name=="faddp");
+    const bool is_sub=(name=="fsub" || name=="fsubp");
+    const bool is_subr=(name=="fsubr" || name=="fsubrp");
+    const bool is_mul=(name=="fmul" || name=="fmulp");
+    const bool is_div=(name=="fdiv" || name=="fdivp");
+    const bool is_divr=(name=="fdivr" || name=="fdivrp");
+    if(is_add || is_sub || is_subr || is_mul || is_div || is_divr) {
+        const bool do_pop=(name.back()=='p');
+        const char* op_ch=(is_add?"+":(is_mul?"*":((is_sub||is_subr)?"-":"/")));
+        const bool rev=(is_subr || is_divr);
+        if(nops>=1 && op0.type==ZYDIS_OPERAND_TYPE_MEMORY && (op0.size==32 || op0.size==64)) {
+            const std::string rhs="wr::f87_load_f"+std::to_string(op0.size)+"(fm,"+address(i,op0)+")";
+            const std::string expr=rev?(rhs+op_ch+"wr::f87_get(cpu_out.fp,0u)"):("wr::f87_get(cpu_out.fp,0u)"+std::string(op_ch)+rhs);
+            return "wr::f87_set(cpu_out.fp,0u,"+expr+");";
+        }
+        if(nops>=2) {
+            const auto d_i=st_idx(op0), s_i=st_idx(op1);
+            if(!d_i || !s_i)return std::nullopt;
+            const std::string a="wr::f87_get(cpu_out.fp,"+std::to_string(*d_i)+"u)";
+            const std::string b="wr::f87_get(cpu_out.fp,"+std::to_string(*s_i)+"u)";
+            const std::string expr=rev?(b+op_ch+a):(a+op_ch+b);
+            return "wr::f87_set(cpu_out.fp,"+std::to_string(*d_i)+"u,"+expr+");"+(do_pop?"wr::f87_pop(cpu_out.fp);":"");
+        }
+    }
+    return std::nullopt;
+}
+
 std::string translate_fp(const Instruction& i) {
     const auto name=std::string(ZydisMnemonicGetString(i.decoded.mnemonic));const auto& d=i.operands[0];
+    if(g_fast_x87) {
+        if(const auto fast=try_translate_fast_x87(i,name))return *fast;
+    }
     if(name=="fwait")return "wr::x87_wait(s);";
     if(name=="fnclex")return "wr::x87_clear(s);";
     if(name=="fninit")return "wr::x87_init(s);";
@@ -1122,6 +1220,7 @@ std::string coverage_json(const Graph& g,std::span<const CoverageImage> images) 
 void emit_project(const Image& image,const Graph& graph,const std::filesystem::path& output,bool partial,
                   std::span<const LiftedImage> modules,const std::set<Address>& hot_entries,
                   const EmitProjectOptions& project_options) {
+    struct FastX87Scope { bool prev; FastX87Scope(bool en):prev(g_fast_x87){g_fast_x87=en;} ~FastX87Scope(){g_fast_x87=prev;} } _fx87(project_options.fast_x87);
     if(!hot_entries.empty() && partial)throw std::runtime_error("hot blocks require strict project generation");
     if(graph.entry!=image.entry)throw std::runtime_error("program project requires the original PE entry point");
     if(graph.budget_exhausted || !graph.diagnostics.empty())throw std::runtime_error("project generation requires a complete, diagnostic-free graph");
@@ -1385,6 +1484,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         }
         std::ostringstream fn_header;
         fn_header<<"#pragma once\n#include <win2win/compiled.hpp>\n";
+        fn_header<<"wr::FastPageSliceFunction wr_lookup_fn(wr::U32 pc) noexcept;\n";
         for(const auto& [entry_va,sym]:fn_symbols) {
             (void)entry_va;
             fn_header<<"void "<<sym<<"(wr::FastCpu&,wr::Cpu&,wr::FlatMem&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&);\n";
@@ -1417,8 +1517,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                         if(in_fn(pi->next))goto_targets.insert(pi->next);
                     } else if(pi->flow==Flow::jump && pi->target) {
                         if(in_fn(*pi->target))goto_targets.insert(*pi->target);
-                    } else if(pi->flow==Flow::call && pi->target) {
-                        if(in_fn(*pi->target))goto_targets.insert(*pi->target);
+                    } else if(pi->flow==Flow::call) {
+                        if(pi->target && in_fn(*pi->target))goto_targets.insert(*pi->target);
                         if(in_fn(pi->next))goto_targets.insert(pi->next);
                     } else if(pi->flow==Flow::conditional && pi->target) {
                         if(in_fn(*pi->target))goto_targets.insert(*pi->target);
@@ -1521,6 +1621,16 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                             } else {
                                 src<<"return; }\n";
                             }
+                        } else if(!pi.unsupported && pi.flow==Flow::call && !pi.target && in_fn(pi.next)) {
+                            src<<emit_body(pi.body_str)<<"++local_ran;if(++completed>=limit)return;"
+                               <<"if(run.allow_cross_page && run.call_depth<64u){"
+                               <<"static thread_local wr::U32 _ic_va=0u;"
+                               <<"static thread_local wr::FastPageSliceFunction _ic_fn=nullptr;"
+                               <<"wr::FastPageSliceFunction _fn=(_ic_va==s.eip)?_ic_fn:wr_lookup_fn(s.eip);"
+                               <<"if(_fn){_ic_va=s.eip;_ic_fn=_fn;run.completed=completed;++run.call_depth;"
+                               <<"_fn(s,cpu_out,fm,m,budget,run);--run.call_depth;completed=run.completed;"
+                               <<"if(s.eip=="<<number(pi.next)<<" && completed<limit)goto "<<label_name(pi.next)<<";}}"
+                               <<"return; }\n";
                         } else {
                             if(pi.unsupported)src<<"s.eip="<<number(pi.pc)<<";";
                             src<<emit_body(pi.body_str)<<"++local_ran;if(++completed>=limit || s.eip<"<<number(ea)<<" || s.eip>"<<number(vec.back()->pc)<<")return;break; }\n";
@@ -1631,7 +1741,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             files[fname]=src.str();
             page_files.push_back(fname);
         }
-        dispatch<<"#include <algorithm>\n#include \"functions.hpp\"\n";
+        dispatch<<"#include <algorithm>\n#include <vector>\n#include \"functions.hpp\"\n";
         if(!fn_insns.empty()) {
             dispatch<<"struct FnTableEntry { wr::U32 start; wr::U32 end; wr::FastPageSliceFunction fn; };\n";
             dispatch<<"static constexpr FnTableEntry kFunctions[]={\n";
@@ -1639,20 +1749,36 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                 dispatch<<"{"<<number(ea)<<','<<number(vec.back()->pc+1u)<<",&"<<fn_symbols.at(ea)<<"},\n";
             }
             dispatch<<"};\n";
+            dispatch<<"wr::FastPageSliceFunction wr_lookup_fn(wr::U32 pc) noexcept {\n"
+                    <<"static const struct FastTable {\n"
+                    <<"wr::U32 base{}; wr::U32 slots{}; std::vector<wr::U32> idx;\n"
+                    <<"FastTable() {\n"
+                    <<"constexpr std::size_t n=sizeof(kFunctions)/sizeof(kFunctions[0]);\n"
+                    <<"base=kFunctions[0].start & ~15u;\n"
+                    <<"wr::U32 max_va=base;\n"
+                    <<"for(std::size_t i=0;i<n;++i){if(kFunctions[i].start>=base && kFunctions[i].start-base<(64u<<20))max_va=kFunctions[i].start;}\n"
+                    <<"slots=((max_va-base)>>4)+1u;\n"
+                    <<"idx.assign(slots,0xffffffffu);\n"
+                    <<"for(std::size_t i=0;i<n;++i){const wr::U32 st=kFunctions[i].start;if((st&15u)==0u && st>=base){const wr::U32 sl=(st-base)>>4;if(sl<slots)idx[sl]=wr::U32(i);}}\n"
+                    <<"}\n} kFast;\n"
+                    <<"if((pc&15u)==0u && pc>=kFast.base){const wr::U32 sl=(pc-kFast.base)>>4;if(sl<kFast.slots){const wr::U32 i=kFast.idx[sl];if(i!=0xffffffffu)return kFunctions[i].fn;}}\n"
+                    <<"constexpr auto kBegin=kFunctions; constexpr auto kEnd=kFunctions+(sizeof(kFunctions)/sizeof(kFunctions[0]));\n"
+                    <<"const auto it=std::upper_bound(kBegin,kEnd,pc,[](wr::U32 v,const FnTableEntry& e){return v<e.start;});\n"
+                    <<"if(it==kBegin)return nullptr;\n"
+                    <<"const auto& entry=*std::prev(it);\n"
+                    <<"return (pc<entry.end)?entry.fn:nullptr;\n}\n";
             dispatch<<"void compiled_step_slice(wr::Cpu& cpu_out,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n";
             dispatch<<"wr::FastCpu s(cpu_out);\nwr::FastCpuSync _sync{cpu_out,s};\nwr::FlatMem fm(m);\n";
-            dispatch<<"constexpr auto kBegin=kFunctions;\nconstexpr auto kEnd=kFunctions+(sizeof(kFunctions)/sizeof(kFunctions[0]));\n";
             dispatch<<"while(run.completed<run.limit) {\n";
-            dispatch<<"const wr::U32 pc=s.eip;\n";
-            dispatch<<"const auto it=std::upper_bound(kBegin,kEnd,pc,[](wr::U32 v,const FnTableEntry& e){return v<e.start;});\n";
-            dispatch<<"if(it==kBegin)return;\nconst auto& entry=*std::prev(it);\n";
-            dispatch<<"if(pc>=entry.end)return;\n";
+            dispatch<<"wr::FastPageSliceFunction fn=wr_lookup_fn(s.eip);\n";
+            dispatch<<"if(!fn)return;\n";
             dispatch<<"const unsigned before=run.completed;\n";
-            dispatch<<"entry.fn(s,cpu_out,fm,m,budget,run);\n";
+            dispatch<<"fn(s,cpu_out,fm,m,budget,run);\n";
             dispatch<<"if(run.completed==before || !run.allow_cross_page)return;\n";
             dispatch<<"}\n}\n";
             dispatch<<"bool compiled_step(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) { wr::PageSliceRun run{};run.limit=1;run.allow_cross_page=false;compiled_step_slice(s,m,budget,run);return run.completed!=0; }\n";
         } else {
+            dispatch<<"wr::FastPageSliceFunction wr_lookup_fn(wr::U32) noexcept { return nullptr; }\n";
             dispatch<<"void compiled_step_slice(wr::Cpu&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&) {}\n";
             dispatch<<"bool compiled_step(wr::Cpu&,wr::Memory&,std::uint64_t&) { return false; }\n";
         }

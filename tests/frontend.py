@@ -841,5 +841,15 @@ class Frontend(unittest.TestCase):
         self.assertIn('OUTPUT_NAME "${WIN2WIN_OUTPUT_NAME}"', cmake_txt)
         self.assertIn('Recompiled"', cmake_txt)
         self.assertIn('/bigobj', cmake_txt)
+        # Verify --fast-x87 lowers fld1/fadd/fstp inline without FullCpuScope/MASM x87_execute
+        x87_code = bytes.fromhex('d9e8 d9e8 dec1 d91c24 c3') # fld1; fld1; faddp; fstp [esp]; ret
+        x87_proj = self.path / 'fast_x87_proj'
+        self.invoke('project', make_pe(x87_code), x87_proj, '--function-lift', '--fast-codegen', '--fast-x87')
+        x87_tu = (x87_proj / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('wr::f87_push(cpu_out.fp,1.0)', x87_tu)
+        self.assertNotIn('wr::x87_execute', x87_tu)
+        self.assertNotIn('FullCpuScope', x87_tu)
+        x87_disp = (x87_proj / 'dispatch.cpp').read_text(encoding='utf-8')
+        self.assertIn('wr_lookup_fn', x87_disp)
 
 if __name__=='__main__': unittest.main(verbosity=2)
