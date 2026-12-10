@@ -1303,7 +1303,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     };
     const auto strip_trailing_eip=[](const std::string& b)->std::string {
         const auto pos=b.rfind("s.eip=");
-        if(pos!=std::string::npos && b.find('\n',pos)==b.size()-1)return b.substr(0,pos);
+        if(pos!=std::string::npos && (pos==0 || b[pos-1]=='\n') && b.find('\n',pos)==b.size()-1)return b.substr(0,pos);
         return b;
     };
     const auto sanitize_ident=[](const std::string& raw,std::size_t max_len=56)->std::string {
@@ -1497,7 +1497,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                             else if(in_fn(pi.next))src<<"goto "<<label_name(pi.next)<<"; }\n";
                             else src<<"++local_ran;++completed;return; }\n";
                         } else if(!pi.unsupported && pi.flow==Flow::jump && pi.target) {
-                            src<<emit_body(strip_trailing_eip(pi.body_str));
+                            if(pi.observes_entry)src<<"{wr::FullCpuScope _fc(cpu_out,s);wr::observe_lifted(cpu_out,wr::LiftedTransfer::entry,"<<number(pi.pc)<<");}";
                             if(in_fn(*pi.target)) {
                                 if(*pi.target<=pi.pc)src<<"++local_ran;if(++completed>=limit){s.eip="<<number(*pi.target)<<";return;}";
                                 src<<"goto "<<label_name(*pi.target)<<"; }\n";
