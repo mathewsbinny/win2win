@@ -24,6 +24,15 @@ struct HotspotRule {
 U32 native_adler32(U32 adler, const std::uint8_t* data, std::size_t len) noexcept;
 U32 native_crc32(U32 crc, const std::uint8_t* data, std::size_t len) noexcept;
 
+struct NativeInflateResult {
+    bool ok{false};
+    std::size_t consumed{};
+    std::size_t produced{};
+    U32 adler{1u};
+};
+NativeInflateResult native_zlib_decompress(const std::uint8_t* src, std::size_t src_len,
+                                           std::uint8_t* dst, std::size_t dst_cap) noexcept;
+
 class HotspotRegistry {
 public:
     HotspotRegistry();

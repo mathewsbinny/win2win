@@ -81,6 +81,44 @@ bool install_crc32_hook(Process& process, U32 va) {
     return true;
 }
 
+bool install_inflate_hook(Process& process, U32 va) {
+    // Handles one-shot cdecl inflate(z_streamp strm, int flush) when flush==Z_FINISH (4)
+    // and the stream starts cleanly at total_in==0, total_out==0 with a valid zlib header.
+    // All other calls (streaming chunks, raw deflate, preset dict, insufficient outbuf)
+    // return false to transparently fall through to the original lifted x86 inflate().
+    process.register_guest_hook(va, [](Process& proc) -> bool {
+        const U32 strm = proc.memory.load(proc.cpu.r[ESP] + 4u, 32);
+        const U32 flush = proc.memory.load(proc.cpu.r[ESP] + 8u, 32);
+        if (!strm || flush != 4u) return false; // Z_FINISH == 4
+        if (!proc.memory.flat_range_writable(strm, 56u)) return false;
+        const U32 next_in = proc.memory.load(strm + 0u, 32);
+        const U32 avail_in = proc.memory.load(strm + 4u, 32);
+        const U32 total_in = proc.memory.load(strm + 8u, 32);
+        const U32 next_out = proc.memory.load(strm + 12u, 32);
+        const U32 avail_out = proc.memory.load(strm + 16u, 32);
+        const U32 total_out = proc.memory.load(strm + 20u, 32);
+        if (total_in != 0u || total_out != 0u || !next_in || !next_out || avail_in < 6u || avail_out == 0u)
+            return false;
+        if (!proc.memory.flat_range_readable(next_in, avail_in) ||
+            !proc.memory.flat_range_writable(next_out, avail_out))
+            return false;
+        const auto res = native_zlib_decompress(
+            proc.memory.flat_base() + next_in, avail_in,
+            proc.memory.flat_base() + next_out, avail_out);
+        if (!res.ok) return false;
+        proc.memory.store(strm + 0u, next_in + U32(res.consumed), 32);
+        proc.memory.store(strm + 4u, avail_in - U32(res.consumed), 32);
+        proc.memory.store(strm + 8u, U32(res.consumed), 32);
+        proc.memory.store(strm + 12u, next_out + U32(res.produced), 32);
+        proc.memory.store(strm + 16u, avail_out - U32(res.produced), 32);
+        proc.memory.store(strm + 20u, U32(res.produced), 32);
+        proc.memory.store(strm + 48u, res.adler, 32);
+        proc.return_from_guest_hook(1u, 0u); // Z_STREAM_END == 1
+        return true;
+    });
+    return true;
+}
+
 // Find a function prologue (0xcc/0x90/0xc3 boundary) shortly before a signature offset.
 std::optional<U32> find_enclosing_prologue(const Image& image, const Section& sec, std::size_t hit_off) {
     const std::size_t start = hit_off > 384 ? hit_off - 384 : 0;
@@ -156,6 +194,182 @@ U32 native_crc32(U32 crc, const std::uint8_t* data, std::size_t len) noexcept {
     return c ^ 0xffffffffu;
 }
 
+NativeInflateResult native_zlib_decompress(const std::uint8_t* src, std::size_t src_len,
+                                           std::uint8_t* dst, std::size_t dst_cap) noexcept {
+    NativeInflateResult fail{};
+    if (!src || !dst || src_len < 6u) return fail;
+    const unsigned cmf = src[0], flg = src[1];
+    if ((cmf & 0x0fu) != 8u || (cmf >> 4) > 7u || (((cmf << 8) | flg) % 31u) != 0u || (flg & 0x20u))
+        return fail;
+
+    struct BitReader {
+        const std::uint8_t* data;
+        std::size_t size, pos{2};
+        std::uint32_t bitbuf{0};
+        int bitcnt{0};
+        bool eof{false};
+        int bits(int need) noexcept {
+            std::uint32_t val = bitbuf;
+            while (bitcnt < need) {
+                if (pos >= size) { eof = true; return 0; }
+                val |= std::uint32_t(data[pos++]) << bitcnt;
+                bitcnt += 8;
+            }
+            bitbuf = val >> need;
+            bitcnt -= need;
+            return int(val & ((1u << need) - 1u));
+        }
+        void align_byte() noexcept { bitbuf = 0; bitcnt = 0; }
+    } br{src, src_len};
+
+    struct HuffTable {
+        std::array<std::int16_t, 16> count{};
+        std::array<std::int16_t, 320> symbol{};
+        bool build(const std::int16_t* lengths, int n) noexcept {
+            count.fill(0);
+            for (int i = 0; i < n; ++i) {
+                if (lengths[i] < 0 || lengths[i] > 15) return false;
+                ++count[lengths[i]];
+            }
+            if (count[0] == n) return true;
+            int left = 1;
+            for (int len = 1; len <= 15; ++len) {
+                left <<= 1;
+                left -= count[len];
+                if (left < 0) return false;
+            }
+            std::array<std::int16_t, 16> offs{};
+            offs[1] = 0;
+            for (int len = 1; len < 15; ++len) offs[len + 1] = std::int16_t(offs[len] + count[len]);
+            for (int sym = 0; sym < n; ++sym) {
+                if (lengths[sym] != 0) symbol[offs[lengths[sym]]++] = std::int16_t(sym);
+            }
+            return true;
+        }
+        int decode(BitReader& r) const noexcept {
+            int code = 0, first = 0, index = 0;
+            for (int len = 1; len <= 15; ++len) {
+                code |= r.bits(1);
+                if (r.eof) return -1;
+                const int c = count[len];
+                if (code - c < first) return symbol[index + (code - first)];
+                index += c;
+                first = (first + c) << 1;
+                code <<= 1;
+            }
+            return -1;
+        }
+    };
+
+    static constexpr std::int16_t kLenBase[29] = {
+        3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258};
+    static constexpr std::int16_t kLenExt[29] = {
+        0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0};
+    static constexpr std::int16_t kDistBase[30] = {
+        1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577};
+    static constexpr std::int16_t kDistExt[30] = {
+        0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13};
+    static constexpr int kOrder[19] = {16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15};
+
+    std::size_t out_pos = 0;
+    auto decode_codes = [&](const HuffTable& litlen, const HuffTable& dist) noexcept -> bool {
+        for (;;) {
+            const int sym = litlen.decode(br);
+            if (sym < 0) return false;
+            if (sym < 256) {
+                if (out_pos >= dst_cap) return false;
+                dst[out_pos++] = std::uint8_t(sym);
+            } else if (sym == 256) {
+                return true;
+            } else {
+                const int li = sym - 257;
+                if (li >= 29) return false;
+                const std::size_t length = std::size_t(kLenBase[li] + br.bits(kLenExt[li]));
+                const int di = dist.decode(br);
+                if (di < 0 || di >= 30 || br.eof) return false;
+                const std::size_t distance = std::size_t(kDistBase[di] + br.bits(kDistExt[di]));
+                if (br.eof || distance == 0 || distance > out_pos || out_pos + length > dst_cap) return false;
+                for (std::size_t k = 0; k < length; ++k) dst[out_pos + k] = dst[out_pos + k - distance];
+                out_pos += length;
+            }
+        }
+    };
+
+    HuffTable litlen{}, dist{}, clen{};
+    int last = 0;
+    do {
+        last = br.bits(1);
+        const int type = br.bits(2);
+        if (br.eof) return fail;
+        if (type == 0) {
+            br.align_byte();
+            if (br.pos + 4 > br.size) return fail;
+            const std::uint16_t len = std::uint16_t(br.data[br.pos]) | (std::uint16_t(br.data[br.pos + 1]) << 8);
+            const std::uint16_t nlen = std::uint16_t(br.data[br.pos + 2]) | (std::uint16_t(br.data[br.pos + 3]) << 8);
+            br.pos += 4;
+            if (len != std::uint16_t(~nlen) || br.pos + len > br.size || out_pos + len > dst_cap) return fail;
+            std::memcpy(dst + out_pos, br.data + br.pos, len);
+            br.pos += len;
+            out_pos += len;
+        } else if (type == 1) {
+            std::array<std::int16_t, 288> ll{};
+            std::array<std::int16_t, 30> dl{};
+            for (int i = 0; i <= 143; ++i) ll[i] = 8;
+            for (int i = 144; i <= 255; ++i) ll[i] = 9;
+            for (int i = 256; i <= 279; ++i) ll[i] = 7;
+            for (int i = 280; i <= 287; ++i) ll[i] = 8;
+            dl.fill(5);
+            if (!litlen.build(ll.data(), 288) || !dist.build(dl.data(), 30)) return fail;
+            if (!decode_codes(litlen, dist)) return fail;
+        } else if (type == 2) {
+            const int nlen = br.bits(5) + 257;
+            const int ndist = br.bits(5) + 1;
+            const int ncode = br.bits(4) + 4;
+            if (br.eof || nlen > 286 || ndist > 30) return fail;
+            std::array<std::int16_t, 320> lengths{};
+            for (int i = 0; i < ncode; ++i) lengths[kOrder[i]] = std::int16_t(br.bits(3));
+            for (int i = ncode; i < 19; ++i) lengths[kOrder[i]] = 0;
+            if (br.eof || !clen.build(lengths.data(), 19)) return fail;
+            int idx = 0;
+            while (idx < nlen + ndist) {
+                const int sym = clen.decode(br);
+                if (sym < 0) return fail;
+                if (sym < 16) {
+                    lengths[idx++] = std::int16_t(sym);
+                } else {
+                    std::int16_t val = 0;
+                    int rep = 0;
+                    if (sym == 16) {
+                        if (idx == 0) return fail;
+                        val = lengths[idx - 1];
+                        rep = 3 + br.bits(2);
+                    } else if (sym == 17) {
+                        rep = 3 + br.bits(3);
+                    } else {
+                        rep = 11 + br.bits(7);
+                    }
+                    if (br.eof || idx + rep > nlen + ndist) return fail;
+                    while (rep--) lengths[idx++] = val;
+                }
+            }
+            if (lengths[256] == 0) return fail;
+            if (!litlen.build(lengths.data(), nlen) || !dist.build(lengths.data() + nlen, ndist)) return fail;
+            if (!decode_codes(litlen, dist)) return fail;
+        } else {
+            return fail;
+        }
+    } while (!last);
+
+    br.align_byte();
+    if (br.pos + 4 > br.size) return fail;
+    const U32 expected_adler = (U32(br.data[br.pos]) << 24) | (U32(br.data[br.pos + 1]) << 16) |
+                               (U32(br.data[br.pos + 2]) << 8) | U32(br.data[br.pos + 3]);
+    br.pos += 4;
+    const U32 actual_adler = native_adler32(1u, dst, out_pos);
+    if (actual_adler != expected_adler) return fail;
+    return {true, br.pos, out_pos, actual_adler};
+}
+
 HotspotRegistry::HotspotRegistry() {
     // 1. Bink fast-intro skip (opt-in via --fast-bink or WIN2WIN_FAST_BINK=1).
     register_rule({
@@ -216,6 +430,10 @@ HotspotRegistry::HotspotRegistry() {
             if (const auto it = proc.options.hotspot_overrides.find("crc32"); it != proc.options.hotspot_overrides.end()) {
                 install_crc32_hook(proc, it->second);
                 installed.push_back({"zlib_crc32", "zlib", it->second});
+            }
+            if (const auto it = proc.options.hotspot_overrides.find("inflate"); it != proc.options.hotspot_overrides.end()) {
+                install_inflate_hook(proc, it->second);
+                installed.push_back({"zlib_inflate", "zlib", it->second});
             }
             return installed;
         }

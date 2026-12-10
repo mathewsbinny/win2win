@@ -308,6 +308,10 @@ public:
     void exit(U32 code,bool notify_tls=true);
     bool exited() const{return options.multithreaded?mt_exited_.load(std::memory_order_acquire):exited_;}
     bool is_multithreaded() const noexcept{return options.multithreaded;}
+    bool fast_cs_enabled() const noexcept{return options.play_mode && options.multithreaded && !diagnostics_ && options.trace_apis.empty();}
+    bool fast_cs_try_enter(U32 addr,U32 thread_id);
+    bool fast_cs_enter(U32 addr,U32 thread_id);
+    bool fast_cs_leave(U32 addr,U32 thread_id);
     void notify_sync();
     void wait_multithreaded(std::chrono::steady_clock::time_point until);
     bool has_live_guest_workers() const{return options.multithreaded?mt_live_workers_.load(std::memory_order_acquire)!=0:live_workers_!=0;}

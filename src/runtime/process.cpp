@@ -332,6 +332,7 @@ void Process::load(const Image& image,std::span<const LiftedImage> lifted) {
 
 void Process::save_snapshot(const std::filesystem::path& path) {
     if(!loaded_)throw std::runtime_error("cannot snapshot an unloaded process");
+    if(has_live_guest_workers())throw std::runtime_error("cannot snapshot while guest worker threads are running");
     std::ofstream out(path,std::ios::binary|std::ios::trunc);
     if(!out)throw std::runtime_error("cannot open process snapshot for writing: "+path.string());
     auto write_pod=[&](const auto& v){out.write(reinterpret_cast<const char*>(&v),sizeof(v));};
@@ -382,6 +383,28 @@ void Process::save_snapshot(const std::filesystem::path& path) {
     write_pod(w.crt_matherr);write_pod(w.crt_app_type);write_pod(w.crt_thread_locale);
     write_pod(w.unhandled_exception_filter);write_pod(w.crt_lock_base);write_pod(w.crt_iob);
     write_pod(w.crt_invalid_parameter_handler);write_pod(w.crt_purecall_handler);
+    {
+        std::vector<std::tuple<U32,std::string,std::uint8_t,std::uint8_t,std::uint8_t,U32,U32,std::int64_t>> open_files;
+        for(const auto& [fh,f]:w.files) {
+            if(!f.owned || !f.stream || f.pipe || f.path.empty())continue;
+#ifdef _WIN32
+            const std::int64_t pos=_ftelli64(f.stream.get());
+#else
+            const std::int64_t pos=std::ftell(f.stream.get());
+#endif
+            const auto u8=f.path.u8string();
+            open_files.emplace_back(fh,std::string(reinterpret_cast<const char*>(u8.data()),u8.size()),
+                std::uint8_t(f.read?1:0),std::uint8_t(f.write?1:0),std::uint8_t(f.overlapped?1:0),
+                f.type,f.share,pos>=0?pos:0);
+        }
+        const std::uint32_t nf=std::uint32_t(open_files.size());write_pod(nf);
+        for(const auto& [fh,ps,rd,wr_b,ov,tp,sh,pos]:open_files) {
+            write_pod(fh);
+            const std::uint32_t plen=std::uint32_t(ps.size());write_pod(plen);
+            if(plen)out.write(ps.data(),plen);
+            write_pod(rd);write_pod(wr_b);write_pod(ov);write_pod(tp);write_pod(sh);write_pod(pos);
+        }
+    }
     memory.save_snapshot(out);
     if(!out)throw std::runtime_error("failed writing process snapshot: "+path.string());
 }
@@ -453,6 +476,37 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     read_pod(w.crt_matherr);read_pod(w.crt_app_type);read_pod(w.crt_thread_locale);
     read_pod(w.unhandled_exception_filter);read_pod(w.crt_lock_base);read_pod(w.crt_iob);
     read_pod(w.crt_invalid_parameter_handler);read_pod(w.crt_purecall_handler);
+    {
+        w.files.clear();
+        std::uint32_t nf=0;read_pod(nf);
+        for(std::uint32_t i=0;i<nf;++i) {
+            U32 fh=0,plen=0,tp=1,sh=7;std::uint8_t rd=0,wr_b=0,ov=0;std::int64_t pos=0;
+            read_pod(fh);read_pod(plen);
+            std::string ps(plen,'\0');
+            if(plen)in.read(ps.data(),plen);
+            read_pod(rd);read_pod(wr_b);read_pod(ov);read_pod(tp);read_pod(sh);read_pod(pos);
+            if(!in)throw std::runtime_error("truncated Win2Win process snapshot file entry");
+            const auto fpath=std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(ps.data()),ps.size()));
+            const char* mode=(rd && wr_b)?"r+b":(wr_b?"r+b":"rb");
+#ifdef _WIN32
+            std::FILE* raw=_wfopen(fpath.c_str(),(rd && wr_b)?L"r+b":(wr_b?L"r+b":L"rb"));
+#else
+            std::FILE* raw=std::fopen(fpath.c_str(),mode);
+#endif
+            (void)mode;
+            if(raw) {
+#ifdef _WIN32
+                _fseeki64(raw,pos,SEEK_SET);
+#else
+                std::fseek(raw,long(pos),SEEK_SET);
+#endif
+                Win32State::File f{};
+                f.stream=std::shared_ptr<std::FILE>(raw,&std::fclose);
+                f.owned=true;f.read=rd!=0;f.write=wr_b!=0;f.overlapped=ov!=0;f.type=tp;f.share=sh;f.path=fpath;
+                w.files.emplace(fh,std::move(f));
+            }
+        }
+    }
     if(!in)throw std::runtime_error("truncated Win2Win process snapshot");
     memory.load_snapshot(in);
     main_slot_.context=cpu;
@@ -501,6 +555,46 @@ Process::FastCS* Process::get_fast_cs(U32 addr) {
     if(!slot)slot=std::make_unique<FastCS>();
     return slot.get();
 }
+bool Process::fast_cs_try_enter(U32 addr,U32 thread_id) {
+    auto* cs=get_fast_cs(addr);
+    if(cs->owner.load(std::memory_order_relaxed)==thread_id) {
+        ++cs->depth;
+        return true;
+    }
+    U32 expected=0u;
+    if(!cs->owner.compare_exchange_strong(expected,thread_id,std::memory_order_seq_cst,std::memory_order_relaxed))
+        return false;
+    cs->depth=1u;
+    return true;
+}
+bool Process::fast_cs_enter(U32 addr,U32 thread_id) {
+    if(fast_cs_try_enter(addr,thread_id))return true;
+    auto* cs=get_fast_cs(addr);
+    cs->waiters.fetch_add(1u,std::memory_order_seq_cst);
+    for(;;) {
+        if(mt_exited_.load(std::memory_order_acquire)) {
+            cs->waiters.fetch_sub(1u,std::memory_order_seq_cst);
+            return false;
+        }
+        U32 expected=0u;
+        if(cs->owner.compare_exchange_weak(expected,thread_id,std::memory_order_seq_cst,std::memory_order_seq_cst))break;
+        cs->owner.wait(expected,std::memory_order_relaxed);
+    }
+    cs->waiters.fetch_sub(1u,std::memory_order_seq_cst);
+    cs->depth=1u;
+    return true;
+}
+bool Process::fast_cs_leave(U32 addr,U32 thread_id) {
+    (void)thread_id;
+    auto* cs=get_fast_cs(addr);
+    if(cs->owner.load(std::memory_order_relaxed)==0u || cs->depth==0u)return false;
+    if(--cs->depth==0u) {
+        cs->owner.store(0u,std::memory_order_seq_cst);
+        if(cs->waiters.load(std::memory_order_seq_cst)!=0u)cs->owner.notify_one();
+        notify_sync();
+    }
+    return true;
+}
 bool Process::try_fast_mt_api(Cpu& ctx,U32 eip,U32 thread_id,std::map<U32,U32>& tls,U32& last_err) {
     if(!options.play_mode || diagnostics_ || !options.trace_apis.empty())return false;
     auto arg=[&](unsigned i)->U32 { return memory.load(ctx.r[ESP]+4u+i*4u,32); };
@@ -526,42 +620,15 @@ bool Process::try_fast_mt_api(Cpu& ctx,U32 eip,U32 thread_id,std::map<U32,U32>& 
         const U32 addr=arg(0);
         if(!addr || !memory.flat_range_writable(addr,24u))return false;
         const bool try_only=(eip==fast_apis_.cs_try_enter || eip==fast_apis_.rtl_cs_try_enter);
-        auto* cs=get_fast_cs(addr);
-        if(cs->owner.load(std::memory_order_relaxed)==thread_id) {
-            ++cs->depth;
-        } else {
-            U32 expected=0u;
-            if(!cs->owner.compare_exchange_strong(expected,thread_id,std::memory_order_acquire,std::memory_order_relaxed)) {
-                if(try_only) {
-                    const U32 ret=memory.load(ctx.r[ESP],32);
-                    ctx.r[EAX]=0u; ctx.r[ESP]+=8u; ctx.eip=ret; return true;
-                }
-                cs->waiters.fetch_add(1u,std::memory_order_relaxed);
-                for(;;) {
-                    if(mt_exited_.load(std::memory_order_acquire)) {
-                        cs->waiters.fetch_sub(1u,std::memory_order_relaxed);
-                        return false;
-                    }
-                    expected=0u;
-                    if(cs->owner.compare_exchange_weak(expected,thread_id,std::memory_order_acquire,std::memory_order_relaxed))break;
-                    cs->owner.wait(expected,std::memory_order_relaxed);
-                }
-                cs->waiters.fetch_sub(1u,std::memory_order_relaxed);
-            }
-            cs->depth=1u;
-        }
+        const bool ok=try_only?fast_cs_try_enter(addr,thread_id):fast_cs_enter(addr,thread_id);
+        if(!ok && !try_only)return false;
         const U32 ret=memory.load(ctx.r[ESP],32);
-        ctx.r[EAX]=try_only?1u:0u; ctx.r[ESP]+=8u; ctx.eip=ret; return true;
+        ctx.r[EAX]=try_only?(ok?1u:0u):0u; ctx.r[ESP]+=8u; ctx.eip=ret; return true;
     }
     if(eip==fast_apis_.cs_leave || eip==fast_apis_.rtl_cs_leave) {
         const U32 addr=arg(0);
         if(!addr || !memory.flat_range_writable(addr,24u))return false;
-        auto* cs=get_fast_cs(addr);
-        if(cs->depth==0u)return false;
-        if(--cs->depth==0u) {
-            cs->owner.store(0u,std::memory_order_release);
-            if(cs->waiters.load(std::memory_order_acquire)!=0u)cs->owner.notify_one();
-        }
+        if(!fast_cs_leave(addr,thread_id))return false;
         const U32 ret=memory.load(ctx.r[ESP],32);
         ctx.r[EAX]=0u; ctx.r[ESP]+=8u; ctx.eip=ret; return true;
     }

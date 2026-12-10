@@ -2038,6 +2038,32 @@ try{
         hp.memory.store(sp+8u,buf,32);
         hp.memory.store(sp+12u,9u,32);
         CHECK(hp.run()==0xcbf43926u);
+        // Verify native_zlib_decompress and --hotspot inflate=0x401000 (Z_FINISH -> Z_STREAM_END == 1)
+        const std::uint8_t zbuf[]={0x78,0xda,0xf3,0x48,0xcd,0xc9,0xc9,0xd7,0x51,0x08,0xcf,0xcc,0x33,0x02,0x62,0x45,0x05,0x8f,0x11,0xc6,0x07,0x00,0xce,0xc8,0x50,0xf1};
+        std::array<std::uint8_t,256> zout{};
+        const auto zres=wr::native_zlib_decompress(zbuf,sizeof(zbuf),zout.data(),zout.size());
+        CHECK(zres.ok && zres.consumed==sizeof(zbuf) && zres.produced==256u);
+        CHECK(std::string_view(reinterpret_cast<const char*>(zout.data()),16)=="Hello, Win2Win! ");
+        wr::ProcessOptions iopts;
+        iopts.hotspot_overrides["inflate"]=0x401000u;
+        iopts.instruction_budget=100;
+        wr::Process ip(never_step,iopts);
+        ip.load(image());
+        const wr::U32 strm_va=0x402100u, in_va=0x402200u, out_va=0x402300u;
+        ip.memory.copy_in(in_va,zbuf);
+        ip.memory.fill(strm_va,56u,0);
+        ip.memory.store(strm_va+0u,in_va,32);
+        ip.memory.store(strm_va+4u,wr::U32(sizeof(zbuf)),32);
+        ip.memory.store(strm_va+12u,out_va,32);
+        ip.memory.store(strm_va+16u,256u,32);
+        const wr::U32 isp=ip.cpu.r[wr::ESP];
+        ip.memory.store(isp+4u,strm_va,32);
+        ip.memory.store(isp+8u,4u,32); // Z_FINISH
+        CHECK(ip.run()==1u); // Z_STREAM_END
+        CHECK(ip.memory.load(strm_va+8u,32)==sizeof(zbuf) && ip.memory.load(strm_va+20u,32)==256u);
+        std::array<std::uint8_t,16> head{};
+        ip.memory.copy_out(out_va,head);
+        CHECK(std::string_view(reinterpret_cast<const char*>(head.data()),16)=="Hello, Win2Win! ");
     }
     // Verify Process::save_snapshot / load_snapshot + --snapshot-before-api round-trip
     {
