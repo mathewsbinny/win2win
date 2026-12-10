@@ -692,6 +692,7 @@ void initialize_critical_section(Process& process, U32 address) {
 }
 
 bool try_enter_critical_section(Process& process,U32 address) {
+    if(process.fast_cs_enabled())return process.fast_cs_try_enter(address,process.current_guest_thread_id());
     auto& section=critical_section(process,address);
     const auto thread=process.current_guest_thread_id();
     if (section.owner && section.owner!=thread) return false;
@@ -732,6 +733,11 @@ U32 enter_critical_section_at_fn(Process& process, U32 address, std::function<U3
 }
 
 void leave_critical_section(Process& process,U32 address) {
+    if(process.fast_cs_enabled()) {
+        if(!process.fast_cs_leave(address,process.current_guest_thread_id()))
+            throw GuestFault(FaultKind::unsupported,process.cpu.eip,"critical section is not owned (fast_cs)");
+        return;
+    }
     auto& section=critical_section(process,address);
     // Native ntdll!RtlLeaveCriticalSection decrements RecursionCount and clears
     // OwningThread when depth reaches 0 without faulting on cross-thread handoff

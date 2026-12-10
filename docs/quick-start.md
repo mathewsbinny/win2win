@@ -16,6 +16,7 @@ Before changing code, read:
 3. [Runtime scope](runtime-scope.md) — implemented and explicit unsupported behavior.
 4. [Function index](function-index.md) and [seed batches](seed-batches.md) — coverage workflow.
 5. [Win2Win with ReAgent](reagent-integration.md) — optional evidence/control plane.
+6. [Scenario coverage ledger](scenario-ledger.md) — compare consecutive runs and verify whether a reported blocker was cleared.
 
 The [roadmap score](roadmap.md) tracks accepted checks. Use the corresponding
 runtime evidence when reporting game frames, audio, input, or playability.
