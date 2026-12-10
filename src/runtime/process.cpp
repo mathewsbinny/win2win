@@ -4,6 +4,15 @@
 #include "diagnostics.hpp"
 #include "win2win/hash.hpp"
 #include "win2win/win32_state.hpp"
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <cctype>
 #include <charconv>
 #include <cstring>
@@ -351,9 +360,15 @@ void Process::init_fast_apis() {
         const auto it=api_names_.find(key);
         return it!=api_names_.end()?it->second:0u;
     };
-    fast_apis_.memcpy_fn=find_thunk("msvcr80.dll","memcpy");
-    fast_apis_.memmove_fn=find_thunk("msvcr80.dll","memmove");
-    fast_apis_.memset_fn=find_thunk("msvcr80.dll","memset");
+    auto find_crt=[&](const char* name)->U32 {
+        for(const char* dll:{"msvcr80.dll","msvcrt.dll","msvcr90.dll","msvcr100.dll","msvcr110.dll","msvcr120.dll"}) {
+            if(const U32 t=find_thunk(dll,name))return t;
+        }
+        return 0u;
+    };
+    fast_apis_.memcpy_fn=find_crt("memcpy");
+    fast_apis_.memmove_fn=find_crt("memmove");
+    fast_apis_.memset_fn=find_crt("memset");
     fast_apis_.get_current_thread_id=find_thunk("kernel32.dll","GetCurrentThreadId");
     fast_apis_.get_tick_count=find_thunk("kernel32.dll","GetTickCount");
     fast_apis_.qpc=find_thunk("kernel32.dll","QueryPerformanceCounter");
@@ -372,16 +387,28 @@ bool Process::try_fast_mt_api(Cpu& ctx,U32 eip,U32 thread_id) {
     }
     if(eip==fast_apis_.get_tick_count) {
         const U32 ret=memory.load(ctx.r[ESP],32);
+#ifdef _WIN32
+        ctx.r[EAX]=U32(::GetTickCount());
+#else
         const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
-        ctx.r[EAX]=U32(ms); ctx.r[ESP]+=4u; ctx.eip=ret; return true;
+        ctx.r[EAX]=U32(ms);
+#endif
+        ctx.r[ESP]+=4u; ctx.eip=ret; return true;
     }
     if(eip==fast_apis_.qpc) {
         const U32 ret=memory.load(ctx.r[ESP],32);
         const U32 out=arg(0);
         if(!out)return false;
-        const auto ticks=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::uint64_t ticks=0;
+#ifdef _WIN32
+        LARGE_INTEGER li{};
+        ::QueryPerformanceCounter(&li);
+        ticks=std::uint64_t(li.QuadPart);
+#else
+        ticks=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
         memory.store(out,U32(ticks),32);
         memory.store(out+4u,U32(ticks>>32),32);
         ctx.r[EAX]=1u; ctx.r[ESP]+=8u; ctx.eip=ret; return true;
@@ -392,20 +419,10 @@ bool Process::try_fast_mt_api(Cpu& ctx,U32 eip,U32 thread_id) {
         if(n>0) {
             if(n>64u*1024u*1024u)return false;
             auto* base=memory.flat_base();
-            const auto* perms=memory.flat_perms();
-            if(base && perms && std::uint64_t(dst)+n<=0x100000000ull && std::uint64_t(src)+n<=0x100000000ull) {
-                bool ok=true;
-                for(U32 p=dst>>12, end=(dst+n-1)>>12; p<=end; ++p)
-                    if(!(perms[p]&0x10u)){ok=false;break;}
-                if(ok) {
-                    for(U32 p=src>>12, end=(src+n-1)>>12; p<=end; ++p)
-                        if(!(perms[p]&Memory::Read)){ok=false;break;}
-                }
-                if(ok) {
-                    if(eip==fast_apis_.memmove_fn)std::memmove(base+dst,base+src,n);
-                    else std::memcpy(base+dst,base+src,n);
-                    ctx.r[EAX]=dst; ctx.r[ESP]+=4u; ctx.eip=ret; return true;
-                }
+            if(base && memory.flat_range_writable(dst,n) && memory.flat_range_readable(src,n)) {
+                if(eip==fast_apis_.memmove_fn)std::memmove(base+dst,base+src,n);
+                else std::memcpy(base+dst,base+src,n);
+                ctx.r[EAX]=dst; ctx.r[ESP]+=4u; ctx.eip=ret; return true;
             }
             return false;
         }
@@ -417,15 +434,9 @@ bool Process::try_fast_mt_api(Cpu& ctx,U32 eip,U32 thread_id) {
         if(n>0) {
             if(n>64u*1024u*1024u)return false;
             auto* base=memory.flat_base();
-            const auto* perms=memory.flat_perms();
-            if(base && perms && std::uint64_t(dst)+n<=0x100000000ull) {
-                bool ok=true;
-                for(U32 p=dst>>12, end=(dst+n-1)>>12; p<=end; ++p)
-                    if(!(perms[p]&0x10u)){ok=false;break;}
-                if(ok) {
-                    std::memset(base+dst,int(val&0xffu),n);
-                    ctx.r[EAX]=dst; ctx.r[ESP]+=4u; ctx.eip=ret; return true;
-                }
+            if(base && memory.flat_range_writable(dst,n)) {
+                std::memset(base+dst,int(val&0xffu),n);
+                ctx.r[EAX]=dst; ctx.r[ESP]+=4u; ctx.eip=ret; return true;
             }
             return false;
         }
@@ -436,8 +447,7 @@ bool Process::try_fast_mt_api(Cpu& ctx,U32 eip,U32 thread_id) {
        eip==fast_apis_.interlocked_cmpxchg) {
         const U32 ptr=arg(0);
         auto* base=memory.flat_base();
-        const auto* perms=memory.flat_perms();
-        if(!base || !perms || (ptr&3u)!=0 || !(perms[ptr>>12]&0x10u))return false;
+        if(!base || (ptr&3u)!=0 || !memory.flat_range_writable(ptr,4u))return false;
         std::atomic_ref<U32> cell(*reinterpret_cast<U32*>(base+ptr));
         const U32 ret=memory.load(ctx.r[ESP],32);
         if(eip==fast_apis_.interlocked_inc) {

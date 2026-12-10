@@ -1225,8 +1225,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             body_stream<<"case "<<number(pi.pc)<<": ";
             if(goto_targets.contains(pi.pc))body_stream<<label_name(pi.pc)<<": ";
             body_stream<<"{ if(completed){if(!budget)tick_exhausted_"<<ptag<<"("<<number(pi.pc)<<");--budget;}"
-                       <<"if(!fast || !(vbits["<<word<<"]&"<<bit_mask<<"ull) || cur_epoch!=m.exec_epoch())"
-                       <<"{verify_slow_"<<ptag<<"(m,fast,"<<number(pi.pc)<<','<<word<<','<<bit_mask<<"ull,{"<<pi.bytes_str<<"});cur_epoch=fast?m.exec_epoch():0ull;}\n";
+                       <<"if(!fast || !(vbits["<<word<<"]&"<<bit_mask<<"ull))"
+                       <<"verify_slow_"<<ptag<<"(m,fast,"<<number(pi.pc)<<','<<word<<','<<bit_mask<<"ull,{"<<pi.bytes_str<<"});\n";
             if(!pi.unsupported && pi.flow==Flow::conditional && pi.target) {
                 if(pi.observes_entry)body_stream<<"{wr::FullCpuScope _fc(cpu_out,s);wr::observe_lifted(cpu_out,wr::LiftedTransfer::entry,"<<number(pi.pc)<<");}\n";
                 if(!pi.cond_prefix.empty())body_stream<<pi.cond_prefix<<"\n";
@@ -1267,7 +1267,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
               <<"struct SliceSync{wr::PageSliceRun& r;unsigned& c;wr::U32& lp;~SliceSync() noexcept{r.completed=c;r.last_pc=lp;}} _ss{run,completed,last_pc};\n"
               <<"const bool fast=m.is_fast_page_table();\n"
               <<"std::uint64_t* const vbits=verified_bits_"<<ptag<<";\n"
-              <<"std::uint64_t cur_epoch=fast?verified_epoch_"<<ptag<<":0ull;\n"
+              <<"if(fast){const auto _ep=m.exec_epoch();if(verified_epoch_"<<ptag<<"!=_ep){std::memset(vbits,0,sizeof(verified_bits_"<<ptag<<"));verified_epoch_"<<ptag<<"=_ep;}}\n"
               <<"wr::FlatMem fm(m);\n"
               <<"for(;;) {\n"
               <<"switch(s.eip) {\n"<<body_stream.str()<<"default:return;\n}}}\n"
@@ -1375,6 +1375,14 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                  <<"target_precompile_headers("<<sname<<" PRIVATE <win2win/compiled.hpp> <win2win/sse.hpp>)\n"
                  <<"if(WIN2WIN_UNITY_BUILD)\n"
                  <<"  set_target_properties("<<sname<<" PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE \"${WIN2WIN_UNITY_BATCH_SIZE}\")\n"
+                 <<"endif()\n"
+                 <<"if(MSVC)\n"
+                 <<"  target_link_options("<<sname<<" PRIVATE /OPT:REF /OPT:ICF)\n"
+                 <<"  if(WIN2WIN_FAST_AVX2)\n"
+                 <<"    target_compile_options("<<sname<<" PRIVATE /arch:AVX2)\n"
+                 <<"  endif()\n"
+                 <<"elseif(WIN2WIN_FAST_AVX2)\n"
+                 <<"  target_compile_options("<<sname<<" PRIVATE -mavx2)\n"
                  <<"endif()\n"
                  <<"target_link_libraries(recompiled_program PRIVATE "<<sname<<")\n";
         }

@@ -462,10 +462,11 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget) {
         s.eip=next_pc; return true;
     }
 
-    // 6. String instructions (MOVSB/W/D, STOSB/W/D, LODSB/W/D, SCASB/W/D, CMPSB/W/D)
-    if(mn==ZYDIS_MNEMONIC_MOVSB || mn==ZYDIS_MNEMONIC_MOVSW || mn==ZYDIS_MNEMONIC_MOVSD ||
-       mn==ZYDIS_MNEMONIC_STOSB || mn==ZYDIS_MNEMONIC_STOSW || mn==ZYDIS_MNEMONIC_STOSD ||
-       mn==ZYDIS_MNEMONIC_LODSB || mn==ZYDIS_MNEMONIC_LODSW || mn==ZYDIS_MNEMONIC_LODSD) {
+    // 6. String instructions (MOVSB/W/D, STOSB/W/D, LODSB/W/D) — guard on ZYDIS_CATEGORY_STRINGOP so SSE2 MOVSD is not mis-dispatched!
+    if(ins->decoded.meta.category==ZYDIS_CATEGORY_STRINGOP &&
+       (mn==ZYDIS_MNEMONIC_MOVSB || mn==ZYDIS_MNEMONIC_MOVSW || mn==ZYDIS_MNEMONIC_MOVSD ||
+        mn==ZYDIS_MNEMONIC_STOSB || mn==ZYDIS_MNEMONIC_STOSW || mn==ZYDIS_MNEMONIC_STOSD ||
+        mn==ZYDIS_MNEMONIC_LODSB || mn==ZYDIS_MNEMONIC_LODSW || mn==ZYDIS_MNEMONIC_LODSD)) {
         const unsigned w=(mn==ZYDIS_MNEMONIC_MOVSB||mn==ZYDIS_MNEMONIC_STOSB||mn==ZYDIS_MNEMONIC_LODSB)?8u:
                          (mn==ZYDIS_MNEMONIC_MOVSW||mn==ZYDIS_MNEMONIC_STOSW||mn==ZYDIS_MNEMONIC_LODSW)?16u:32u;
         const U32 step=(s.flags&DF)?U32(-std::int32_t(w/8)):U32(w/8);
