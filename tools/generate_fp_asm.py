@@ -70,6 +70,13 @@ def main():
     for opcode in range(0xd8,0xe0):
         for digit in range(8):hdr.append(f'void wr_x87_{opcode}_m{digit}(void*,void*,wr::U32*);')
         for modrm in range(0xc0,0x100):hdr.append(f'void wr_x87_{opcode}_r{modrm}(void*,void*,wr::U32*);')
+    mmx_ops=(0x60,0x61,0x62,0x65,0x67,0x68,0x69,0x6a,0x6b,0x6e,0x6f,0x7e,0x7f,0xd1,0xd2,0xd3,0xd5,0xd8,0xd9,0xdb,0xe1,0xe2,0xe5,0xeb,0xed,0xef,0xf1,0xf2,0xf3,0xf9,0xfa,0xfd,0xfe)
+    hdr.append('void wr_mmx_emms(void*,void*,wr::U32*);')
+    for opcode in mmx_ops:
+        for reg in range(8):
+            if opcode not in (0x6e,0x7e):
+                for operand in range(8):hdr.append(f'void wr_mmx_{opcode}_r{reg*8+operand}(void*,void*,wr::U32*);')
+            hdr.append(f'void wr_mmx_{opcode}_m{reg}(void*,void*,wr::U32*);')
     hdr+=['}','namespace wr {','inline X87Native x87_lookup_mem(unsigned opcode,unsigned digit) noexcept {',
           'static constexpr X87Native tbl[8][8]={']
     for opcode in range(0xd8,0xe0):
@@ -79,6 +86,17 @@ def main():
           'static constexpr X87Native tbl[8][64]={']
     for opcode in range(0xd8,0xe0):
         hdr.append('{'+','.join(f'wr_x87_{opcode}_r{m}' for m in range(0xc0,0x100))+'},')
-    hdr+=['};','return (opcode>=0xd8 && opcode<=0xdf && modrm>=0xc0 && modrm<=0xff)?tbl[opcode-0xd8][modrm-0xc0]:nullptr;','}','}']
+    hdr+=['};','return (opcode>=0xd8 && opcode<=0xdf && modrm>=0xc0 && modrm<=0xff)?tbl[opcode-0xd8][modrm-0xc0]:nullptr;','}',
+          'inline X87Native mmx_lookup_mem(unsigned opcode,unsigned reg) noexcept {',
+          'if(reg>=8)return nullptr; switch(opcode){']
+    for opcode in mmx_ops:
+        hdr.append(f'case 0x{opcode:02x}:{{static constexpr X87Native t[8]={{'+','.join(f'wr_mmx_{opcode}_m{r}' for r in range(8))+'};return t[reg];}')
+    hdr+=['default:return nullptr;}}',
+          'inline X87Native mmx_lookup_reg(unsigned opcode,unsigned modrm) noexcept {',
+          'if(modrm<0xc0||modrm>0xff)return nullptr; const unsigned k=modrm-0xc0; switch(opcode){']
+    for opcode in mmx_ops:
+        if opcode in (0x6e,0x7e):continue
+        hdr.append(f'case 0x{opcode:02x}:{{static constexpr X87Native t[64]={{'+','.join(f'wr_mmx_{opcode}_r{k}' for k in range(64))+'};return t[k];}')
+    hdr+=['default:return nullptr;}}','}']
     (a.out/'x87_dispatch.hpp').write_text('\n'.join(hdr)+'\n',encoding='ascii')
 if __name__=='__main__':main()

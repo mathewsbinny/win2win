@@ -1698,6 +1698,17 @@ void Process::worker_thread_main(U32 handle,Worker& worker) {
                     worker.previous_pc=slice.last_pc;
                     mt_record_slice(slice.last_pc,worker.id,slice.completed);
                 }
+                if(options.fallback_interpreter && fault.kind==FaultKind::unsupported &&
+                   std::string_view(fault.what()).find("cannot translate")!=std::string_view::npos) {
+                    auto fb_budget=mt_checkout_budget(1u,worker.context.eip);
+                    const bool ok=try_fallback_interpret(worker.context,worker.context.eip,fb_budget);
+                    mt_return_budget(fb_budget);
+                    if(ok) {
+                        worker.previous_pc=fault.address;
+                        mt_record_slice(fault.address,worker.id,1u);
+                        continue;
+                    }
+                }
                 std::lock_guard lock(api_mutex_);
                 swap_active_slot(handle);
                 current_worker_=handle;
@@ -1901,6 +1912,17 @@ U32 Process::run_multithreaded() {
                 if(slice.completed) {
                     previous_pc=slice.last_pc;
                     mt_record_slice(slice.last_pc,1u,slice.completed);
+                }
+                if(options.fallback_interpreter && fault.kind==FaultKind::unsupported &&
+                   std::string_view(fault.what()).find("cannot translate")!=std::string_view::npos) {
+                    auto fb_budget=mt_checkout_budget(1u,main_slot_.context.eip);
+                    const bool ok=try_fallback_interpret(main_slot_.context,main_slot_.context.eip,fb_budget);
+                    mt_return_budget(fb_budget);
+                    if(ok) {
+                        previous_pc=fault.address;
+                        mt_record_slice(fault.address,1u,1u);
+                        continue;
+                    }
                 }
                 std::lock_guard lock(api_mutex_);
                 swap_active_slot(0);
