@@ -13,6 +13,25 @@ inline bool check_code_cached(Memory& memory,U32 pc,std::initializer_list<std::u
         throw GuestFault(FaultKind::unsupported,pc,"self-modified code differs from its static translation");
     return cacheable;
 }
+inline bool verify_page_bytes(Memory& memory,U32 page_base,const std::uint8_t* table,std::size_t size) noexcept {
+    if(!memory.is_fast_page_table())return false;
+    try {
+        std::size_t pos=0;
+        while(pos+3<=size) {
+            const U32 off=U32(table[pos])|(U32(table[pos+1])<<8);
+            const std::size_t len=table[pos+2];
+            pos+=3;
+            if(pos+len>size)return false;
+            bool cacheable=false;
+            if(!memory.verify_code(page_base+off,std::span<const std::uint8_t>(table+pos,len),&cacheable) || !cacheable)
+                return false;
+            pos+=len;
+        }
+        return true;
+    } catch(...) {
+        return false;
+    }
+}
 struct PageSliceRun {
     U32 last_pc{};
     unsigned limit{},completed{};
