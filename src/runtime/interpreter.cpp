@@ -712,6 +712,61 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget) {
             s.eip=next_pc; return true;
         }
     }
+    // 9. Full MMX ISA dispatch (0x0F map + EMMS) via win2win_native helpers!
+    if(mn==ZYDIS_MNEMONIC_EMMS) {
+        x87_execute(s,wr_mmx_emms,nullptr,0,true);
+        s.eip=next_pc; return true;
+    }
+    if(ins->decoded.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY && ins->decoded.opcode_map==ZYDIS_OPCODE_MAP_0F) {
+        auto is_mmx_reg=[](const ZydisDecodedOperand& o){
+            return o.type==ZYDIS_OPERAND_TYPE_REGISTER && o.reg.value>=ZYDIS_REGISTER_MM0 && o.reg.value<=ZYDIS_REGISTER_MM7;
+        };
+        if((nops>=1 && is_mmx_reg(op0)) || (nops>=2 && is_mmx_reg(op1))) {
+            const unsigned op=ins->decoded.opcode;
+            const unsigned modrm=(unsigned(ins->decoded.raw.modrm.mod)<<6)|(unsigned(ins->decoded.raw.modrm.reg)<<3)|unsigned(ins->decoded.raw.modrm.rm);
+            // Immediate MMX shifts (0x71/0x72/0x73 -> map to canonical 0xd1/0xd2/0xd3/0xe1/0xe2/0xf1/0xf2/0xf3)
+            if((op==0x71||op==0x72||op==0x73) && is_mmx_reg(op0) && op1.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                unsigned sop=0;
+                if(mn==ZYDIS_MNEMONIC_PSRLW)sop=0xd1; else if(mn==ZYDIS_MNEMONIC_PSRLD)sop=0xd2; else if(mn==ZYDIS_MNEMONIC_PSRLQ)sop=0xd3;
+                else if(mn==ZYDIS_MNEMONIC_PSRAW)sop=0xe1; else if(mn==ZYDIS_MNEMONIC_PSRAD)sop=0xe2;
+                else if(mn==ZYDIS_MNEMONIC_PSLLW)sop=0xf1; else if(mn==ZYDIS_MNEMONIC_PSLLD)sop=0xf2; else if(mn==ZYDIS_MNEMONIC_PSLLQ)sop=0xf3;
+                if(const auto fn=mmx_lookup_mem(sop,unsigned(op0.reg.value-ZYDIS_REGISTER_MM0))) {
+                    mmx_shift_count(s,fn,op1.imm.value.u);
+                    s.eip=next_pc; return true;
+                }
+            } else if(op==0x6e && is_mmx_reg(op0) && op1.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                unsigned w=0; U32 val=0;
+                if(read_op(s,m,op1,w,val)) {
+                    if(const auto fn=mmx_lookup_mem(0x6e,unsigned(op0.reg.value-ZYDIS_REGISTER_MM0))) {
+                        x87_execute(s,fn,&val,0,true);
+                        s.eip=next_pc; return true;
+                    }
+                }
+            } else if(op==0x7e && is_mmx_reg(op1) && op0.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+                if(const auto fn=mmx_lookup_mem(0x7e,unsigned(op1.reg.value-ZYDIS_REGISTER_MM0))) {
+                    U32 val=0; x87_execute(s,fn,&val,0,true);
+                    if(write_op(s,m,op0,val)){ s.eip=next_pc; return true; }
+                }
+            } else if(op0.type==ZYDIS_OPERAND_TYPE_MEMORY || op1.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                const bool store=(op0.type==ZYDIS_OPERAND_TYPE_MEMORY);
+                const auto& mem=store?op0:op1;
+                const auto& r=store?op1:op0;
+                U32 ea=0;
+                if(is_mmx_reg(r) && compute_ea(s,mem,ea)) {
+                    const unsigned bytes=mem.size/8;
+                    if(const auto fn=mmx_lookup_mem(op,unsigned(r.reg.value-ZYDIS_REGISTER_MM0)); fn && (bytes==4||bytes==8)) {
+                        x87_memory(s,m,fn,ea,bytes,store,0,true);
+                        s.eip=next_pc; return true;
+                    }
+                }
+            } else if(is_mmx_reg(op0) && is_mmx_reg(op1)) {
+                if(const auto fn=mmx_lookup_reg(op,modrm)) {
+                    x87_execute(s,fn,nullptr,0,true);
+                    s.eip=next_pc; return true;
+                }
+            }
+        }
+    }
 
     return false;
 }
