@@ -88,10 +88,7 @@ exhausted budgets, floating-point faults, and fast-fail conditions become explic
 `GuestFault` categories. Missing imports and unavailable host APIs are reported
 separately, with transfer and callback context retained for diagnostics.
 
-There is no generic runtime decoder, bytecode interpreter, emulator fallback, or
-execution of the original native game process. A successful build proves only
-that admitted code compiled; startup, rendering, input, audio, and gameplay need
-their own execution evidence.
+In default Verification Mode, there is no runtime interpreter fallback or execution of the original native game process; untranslated targets raise explicit `GuestFault::untranslated` errors. An opt-in `--fallback-interpreter` mode (default OFF, paired with `--log-missed-seeds`) provides a bounded Zydis single-instruction stepper for rare missed indirect targets so they can be captured and promoted into a 100% statically lifted rebuild. A successful build proves only that admitted code compiled; startup, rendering, input, audio, and gameplay need their own execution evidence.
 
 Zydis is the in-process decoder dependency. Unicorn is an optional external
 differential oracle, not a product runtime dependency. Additional open-source
