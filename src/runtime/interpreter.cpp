@@ -1,6 +1,7 @@
 #include "win2win/interpreter.hpp"
 #include "win2win/core.hpp"
 #include "win2win/sse.hpp"
+#include "x87_dispatch.hpp"
 #include <array>
 #include <cstring>
 #include <emmintrin.h>
@@ -682,6 +683,35 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget) {
     }
     if(mn==ZYDIS_MNEMONIC_FNCLEX) { x87_clear(s); s.eip=next_pc; return true; }
     if(mn==ZYDIS_MNEMONIC_FNINIT) { x87_init(s); s.eip=next_pc; return true; }
+    // Full 80-bit x87 FPU dispatch (0xD8..0xDF) via win2win_native helpers!
+    if(ins->decoded.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && ins->decoded.opcode>=0xd8 && ins->decoded.opcode<=0xdf) {
+        const unsigned op=ins->decoded.opcode;
+        const unsigned modrm=(unsigned(ins->decoded.raw.modrm.mod)<<6)|(unsigned(ins->decoded.raw.modrm.reg)<<3)|unsigned(ins->decoded.raw.modrm.rm);
+        const unsigned fop=((op&7u)<<8)|modrm;
+        if(modrm<0xc0) {
+            const unsigned digit=(modrm>>3)&7u;
+            const auto fn=x87_lookup_mem(op,digit);
+            if(!fn)return false;
+            for(unsigned k=0;k<nops;++k) {
+                if(ins->operands[k].type==ZYDIS_OPERAND_TYPE_MEMORY) {
+                    U32 ea=0; if(!compute_ea(s,ins->operands[k],ea))return false;
+                    const unsigned bytes=ins->operands[k].size/8;
+                    if(!bytes || bytes>10)return false;
+                    const bool store=(ins->operands[k].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)!=0;
+                    x87_memory(s,m,fn,ea,bytes,store,fop);
+                    s.eip=next_pc; return true;
+                }
+            }
+            return false;
+        } else {
+            const auto fn=x87_lookup_reg(op,modrm);
+            if(!fn)return false;
+            const bool int_flags=(mn==ZYDIS_MNEMONIC_FCOMI || mn==ZYDIS_MNEMONIC_FCOMIP ||
+                                  mn==ZYDIS_MNEMONIC_FUCOMI || mn==ZYDIS_MNEMONIC_FUCOMIP);
+            x87_execute(s,fn,nullptr,fop,false,int_flags);
+            s.eip=next_pc; return true;
+        }
+    }
 
     return false;
 }

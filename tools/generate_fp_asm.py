@@ -66,4 +66,19 @@ def main():
             out+=helper(name,[prefix,0x41,0x0f,0x2c,0x03,0x41,0x89,0x03],masm,win64)
         out+='END\n' if masm else '' if win64 else '.section .note.GNU-stack,"",@progbits\n'
         (a.out/f'x87_helpers.{ext}').write_text(out)
+    hdr=['#pragma once','#include "win2win/x87.hpp"','extern "C" {']
+    for opcode in range(0xd8,0xe0):
+        for digit in range(8):hdr.append(f'void wr_x87_{opcode}_m{digit}(void*,void*,wr::U32*);')
+        for modrm in range(0xc0,0x100):hdr.append(f'void wr_x87_{opcode}_r{modrm}(void*,void*,wr::U32*);')
+    hdr+=['}','namespace wr {','inline X87Native x87_lookup_mem(unsigned opcode,unsigned digit) noexcept {',
+          'static constexpr X87Native tbl[8][8]={']
+    for opcode in range(0xd8,0xe0):
+        hdr.append('{'+','.join(f'wr_x87_{opcode}_m{d}' for d in range(8))+'},')
+    hdr+=['};','return (opcode>=0xd8 && opcode<=0xdf && digit<8)?tbl[opcode-0xd8][digit]:nullptr;','}',
+          'inline X87Native x87_lookup_reg(unsigned opcode,unsigned modrm) noexcept {',
+          'static constexpr X87Native tbl[8][64]={']
+    for opcode in range(0xd8,0xe0):
+        hdr.append('{'+','.join(f'wr_x87_{opcode}_r{m}' for m in range(0xc0,0x100))+'},')
+    hdr+=['};','return (opcode>=0xd8 && opcode<=0xdf && modrm>=0xc0 && modrm<=0xff)?tbl[opcode-0xd8][modrm-0xc0]:nullptr;','}','}']
+    (a.out/'x87_dispatch.hpp').write_text('\n'.join(hdr)+'\n',encoding='ascii')
 if __name__=='__main__':main()

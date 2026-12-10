@@ -25,7 +25,7 @@ endif()
 set(WR_FP_OUT "${CMAKE_CURRENT_BINARY_DIR}/native")
 set(WR_FP_GENERATOR "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_fp_asm.py")
 add_custom_command(
-  OUTPUT "${WR_FP_OUT}/x87_helpers.asm" "${WR_FP_OUT}/x87_helpers.S"
+  OUTPUT "${WR_FP_OUT}/x87_helpers.asm" "${WR_FP_OUT}/x87_helpers.S" "${WR_FP_OUT}/x87_dispatch.hpp"
   COMMAND "${Python3_EXECUTABLE}" "${WR_FP_GENERATOR}" --out "${WR_FP_OUT}" --gas-abi ${WR_GAS_ABI}
   DEPENDS "${WR_FP_GENERATOR}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/sse_recipes.py"
   VERBATIM)
@@ -58,6 +58,7 @@ endif()
 add_library(win2win_guest src/runtime/process.cpp src/runtime/win32.cpp src/runtime/win32_files.cpp src/runtime/win32_sync.cpp src/runtime/win32_threads.cpp src/runtime/win32_crt.cpp src/runtime/gui.cpp src/runtime/directdraw.cpp src/runtime/direct3d9.cpp src/runtime/direct3d11.cpp src/runtime/dxgi.cpp src/runtime/registry.cpp src/runtime/waveaudio.cpp src/runtime/winsock.cpp src/runtime/winhttp.cpp src/runtime/iphelper.cpp src/runtime/netbios.cpp src/runtime/xinput.cpp src/runtime/ole.cpp src/runtime/d3dx9_math.cpp src/runtime/common_controls.cpp src/runtime/d3d_reflect.cpp src/runtime/d3dx_textures.cpp src/runtime/d3dx11_compile.cpp src/runtime/directinput8.cpp src/runtime/directsound.cpp)
 find_package(Threads REQUIRED)
 target_sources(win2win_guest PRIVATE src/runtime/file_overlap.cpp src/runtime/diagnostics.cpp src/runtime/interpreter.cpp)
+target_include_directories(win2win_guest PRIVATE "${WR_FP_OUT}")
 target_link_libraries(win2win_guest PUBLIC win2win_core win2win_native PRIVATE Threads::Threads)
 if(WIN32)
   target_link_libraries(win2win_guest PUBLIC user32 comdlg32 gdi32 gdiplus ole32 opengl32 ddraw d3d9 dxgi dxguid uuid dinput8 advapi32 winmm ws2_32 winhttp iphlpapi msimg32)
