@@ -196,9 +196,14 @@ private:
         }
         std::array<std::uint8_t,15> actual{};
         validate(base,n,Execute);
-        spans(base,n,[&](Page& p,std::size_t off,std::size_t len,std::size_t done,U32){std::copy_n(p.bytes()+off,len,actual.data()+done);});
-        if(cacheable)*cacheable=false;
-        return std::memcmp(actual.data(),expected.data(),n)==0;
+        bool all_owned=true;
+        spans(base,n,[&](Page& p,std::size_t off,std::size_t len,std::size_t done,U32){
+            if(!p.owned())all_owned=false;
+            std::copy_n(p.bytes()+off,len,actual.data()+done);
+        });
+        const bool ok=std::memcmp(actual.data(),expected.data(),n)==0;
+        if(cacheable)*cacheable=ok && all_owned;
+        return ok;
     }
     U32 load_slow(U32 a,unsigned w) {
         auto guard=lock();width_check(w);
