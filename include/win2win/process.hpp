@@ -15,6 +15,8 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
 #include <deque>
 #include <filesystem>
 #include <iosfwd>
@@ -229,10 +231,21 @@ private:
     struct FastApis {
         U32 memcpy_fn{}, memmove_fn{}, memset_fn{};
         U32 get_current_thread_id{}, get_tick_count{}, qpc{};
+        U32 tls_get{}, tls_set{};
+        U32 cs_enter{}, cs_try_enter{}, cs_leave{};
+        U32 rtl_cs_enter{}, rtl_cs_try_enter{}, rtl_cs_leave{};
         U32 interlocked_inc{}, interlocked_dec{}, interlocked_xchg{}, interlocked_xadd{}, interlocked_cmpxchg{};
     } fast_apis_;
+    struct FastCS {
+        std::atomic<U32> owner{0};
+        U32 depth{0};
+        std::atomic<U32> waiters{0};
+    };
+    mutable std::shared_mutex fast_cs_mu_;
+    std::unordered_map<U32,std::unique_ptr<FastCS>> fast_cs_map_;
+    FastCS* get_fast_cs(U32 addr);
     void init_fast_apis();
-    bool try_fast_mt_api(Cpu& context,U32 eip,U32 thread_id);
+    bool try_fast_mt_api(Cpu& context,U32 eip,U32 thread_id,std::map<U32,U32>& tls,U32& last_err);
     std::set<U32> missed_seeds_;
     std::uint64_t fallback_interpreted_instructions_{};
     bool try_fallback_interpret(Cpu& context,U32 pc,std::uint64_t& rem_budget);

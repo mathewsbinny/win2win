@@ -372,15 +372,94 @@ void Process::init_fast_apis() {
     fast_apis_.get_current_thread_id=find_thunk("kernel32.dll","GetCurrentThreadId");
     fast_apis_.get_tick_count=find_thunk("kernel32.dll","GetTickCount");
     fast_apis_.qpc=find_thunk("kernel32.dll","QueryPerformanceCounter");
+    fast_apis_.tls_get=find_thunk("kernel32.dll","TlsGetValue");
+    fast_apis_.tls_set=find_thunk("kernel32.dll","TlsSetValue");
+    fast_apis_.cs_enter=find_thunk("kernel32.dll","EnterCriticalSection");
+    fast_apis_.cs_try_enter=find_thunk("kernel32.dll","TryEnterCriticalSection");
+    fast_apis_.cs_leave=find_thunk("kernel32.dll","LeaveCriticalSection");
+    fast_apis_.rtl_cs_enter=find_thunk("ntdll.dll","RtlEnterCriticalSection");
+    fast_apis_.rtl_cs_try_enter=find_thunk("ntdll.dll","RtlTryEnterCriticalSection");
+    fast_apis_.rtl_cs_leave=find_thunk("ntdll.dll","RtlLeaveCriticalSection");
     fast_apis_.interlocked_inc=find_thunk("kernel32.dll","InterlockedIncrement");
     fast_apis_.interlocked_dec=find_thunk("kernel32.dll","InterlockedDecrement");
     fast_apis_.interlocked_xchg=find_thunk("kernel32.dll","InterlockedExchange");
     fast_apis_.interlocked_xadd=find_thunk("kernel32.dll","InterlockedExchangeAdd");
     fast_apis_.interlocked_cmpxchg=find_thunk("kernel32.dll","InterlockedCompareExchange");
 }
-bool Process::try_fast_mt_api(Cpu& ctx,U32 eip,U32 thread_id) {
+Process::FastCS* Process::get_fast_cs(U32 addr) {
+    {
+        std::shared_lock sl(fast_cs_mu_);
+        if(const auto it=fast_cs_map_.find(addr); it!=fast_cs_map_.end())return it->second.get();
+    }
+    std::unique_lock ul(fast_cs_mu_);
+    auto& slot=fast_cs_map_[addr];
+    if(!slot)slot=std::make_unique<FastCS>();
+    return slot.get();
+}
+bool Process::try_fast_mt_api(Cpu& ctx,U32 eip,U32 thread_id,std::map<U32,U32>& tls,U32& last_err) {
     if(!options.play_mode || diagnostics_ || !options.trace_apis.empty())return false;
     auto arg=[&](unsigned i)->U32 { return memory.load(ctx.r[ESP]+4u+i*4u,32); };
+    if(eip==fast_apis_.tls_get) {
+        const U32 ret=memory.load(ctx.r[ESP],32);
+        const U32 slot=arg(0);
+        if(slot>=1088u)return false;
+        last_err=0u;
+        if(ctx.fs_valid)memory.store(ctx.fs_base+0x34u,0u,32);
+        const auto it=tls.find(slot);
+        ctx.r[EAX]=(it!=tls.end())?it->second:0u;
+        ctx.r[ESP]+=8u; ctx.eip=ret; return true;
+    }
+    if(eip==fast_apis_.tls_set) {
+        const U32 ret=memory.load(ctx.r[ESP],32);
+        const U32 slot=arg(0);
+        if(slot>=1088u)return false;
+        tls[slot]=arg(1);
+        ctx.r[EAX]=1u; ctx.r[ESP]+=12u; ctx.eip=ret; return true;
+    }
+    if(eip==fast_apis_.cs_enter || eip==fast_apis_.rtl_cs_enter ||
+       eip==fast_apis_.cs_try_enter || eip==fast_apis_.rtl_cs_try_enter) {
+        const U32 addr=arg(0);
+        if(!addr || !memory.flat_range_writable(addr,24u))return false;
+        const bool try_only=(eip==fast_apis_.cs_try_enter || eip==fast_apis_.rtl_cs_try_enter);
+        auto* cs=get_fast_cs(addr);
+        if(cs->owner.load(std::memory_order_relaxed)==thread_id) {
+            ++cs->depth;
+        } else {
+            U32 expected=0u;
+            if(!cs->owner.compare_exchange_strong(expected,thread_id,std::memory_order_acquire,std::memory_order_relaxed)) {
+                if(try_only) {
+                    const U32 ret=memory.load(ctx.r[ESP],32);
+                    ctx.r[EAX]=0u; ctx.r[ESP]+=8u; ctx.eip=ret; return true;
+                }
+                cs->waiters.fetch_add(1u,std::memory_order_relaxed);
+                for(;;) {
+                    if(mt_exited_.load(std::memory_order_acquire)) {
+                        cs->waiters.fetch_sub(1u,std::memory_order_relaxed);
+                        return false;
+                    }
+                    expected=0u;
+                    if(cs->owner.compare_exchange_weak(expected,thread_id,std::memory_order_acquire,std::memory_order_relaxed))break;
+                    cs->owner.wait(expected,std::memory_order_relaxed);
+                }
+                cs->waiters.fetch_sub(1u,std::memory_order_relaxed);
+            }
+            cs->depth=1u;
+        }
+        const U32 ret=memory.load(ctx.r[ESP],32);
+        ctx.r[EAX]=try_only?1u:0u; ctx.r[ESP]+=8u; ctx.eip=ret; return true;
+    }
+    if(eip==fast_apis_.cs_leave || eip==fast_apis_.rtl_cs_leave) {
+        const U32 addr=arg(0);
+        if(!addr || !memory.flat_range_writable(addr,24u))return false;
+        auto* cs=get_fast_cs(addr);
+        if(cs->depth==0u)return false;
+        if(--cs->depth==0u) {
+            cs->owner.store(0u,std::memory_order_release);
+            if(cs->waiters.load(std::memory_order_acquire)!=0u)cs->owner.notify_one();
+        }
+        const U32 ret=memory.load(ctx.r[ESP],32);
+        ctx.r[EAX]=0u; ctx.r[ESP]+=8u; ctx.eip=ret; return true;
+    }
     if(eip==fast_apis_.get_current_thread_id) {
         const U32 ret=memory.load(ctx.r[ESP],32);
         ctx.r[EAX]=thread_id; ctx.r[ESP]+=4u; ctx.eip=ret; return true;
@@ -1658,6 +1737,10 @@ void Process::exit(U32 code,bool notify_tls) {
         mt_exited_.store(true,std::memory_order_release);
         exit_code_=code;
         notify_sync();
+        if(options.multithreaded) {
+            std::shared_lock sl(fast_cs_mu_);
+            for(auto& [addr,cs]:fast_cs_map_){(void)addr;cs->owner.notify_all();}
+        }
     }
     tls_callback_state_=TlsCallbackState::finished;
 }
@@ -1733,6 +1816,10 @@ void Process::stop_and_join_workers() {
         exited_=true;
         mt_exited_.store(true,std::memory_order_release);
         sync_cv_.notify_all();
+        {
+            std::shared_lock sl(fast_cs_mu_);
+            for(auto& [addr,cs]:fast_cs_map_){(void)addr;cs->owner.notify_all();}
+        }
         for(auto& [h,w]:workers_) {
             (void)h;
             if(w->host_thread.joinable())to_join.push_back(std::move(w->host_thread));
@@ -1777,7 +1864,7 @@ void Process::worker_thread_main(U32 handle,Worker& worker) {
             }
             const U32 eip=worker.context.eip;
             if(eip>=0xf0000000u && eip<next_thunk_) {
-                if(try_fast_mt_api(worker.context,eip,worker.id)) {
+                if(try_fast_mt_api(worker.context,eip,worker.id,worker.tls,worker.last_error)) {
                     worker.previous_pc.reset();
                     continue;
                 }
@@ -2006,7 +2093,7 @@ U32 Process::run_multithreaded() {
         while(!mt_exited_.load(std::memory_order_acquire) && main_slot_.context.eip!=PROCESS_RETURN) {
             const U32 eip=main_slot_.context.eip;
             if(eip>=0xf0000000u && eip<next_thunk_) {
-                if(try_fast_mt_api(main_slot_.context,eip,1u)) {
+                if(try_fast_mt_api(main_slot_.context,eip,1u,main_slot_.tls,main_slot_.last_error)) {
                     previous_pc.reset();
                     continue;
                 }
