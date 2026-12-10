@@ -837,5 +837,9 @@ class Frontend(unittest.TestCase):
         self.invoke('project', image, proj_pg)
         pg = (proj_pg / 'code_page_1025.cpp').read_text(encoding='utf-8')
         self.assertIn('&0xffu', pg)
+        cmake_txt = (proj_pg / 'CMakeLists.txt').read_text(encoding='utf-8')
+        self.assertIn('OUTPUT_NAME "${WIN2WIN_OUTPUT_NAME}"', cmake_txt)
+        self.assertIn('Recompiled"', cmake_txt)
+        self.assertIn('/bigobj', cmake_txt)
 
 if __name__=='__main__': unittest.main(verbosity=2)
