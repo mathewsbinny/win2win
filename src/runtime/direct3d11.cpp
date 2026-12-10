@@ -86,6 +86,10 @@ class Direct3D11 final : public D3d11Host {
     struct SubresourceMap {
         U32 buffer{};
         Owner context{};
+        void* native_data{};
+        std::size_t bytes{};
+        std::uint8_t pool_bucket{0xffu};
+        bool write_back{false};
     };
     struct Object {
         Kind kind;
@@ -110,6 +114,24 @@ class Direct3D11 final : public D3d11Host {
     std::unordered_map<NativeKey,U32,NativeKeyHash> native_to_token;
     std::vector<U32> free_tokens;
     std::vector<U32> token_slabs;
+    std::array<std::vector<U32>,13> transfer_pool; // buckets 0..12 => 4 KiB .. 16 MiB
+    static std::optional<std::uint8_t> transfer_bucket_for(std::size_t bytes) noexcept {
+        if(bytes>(16u<<20))return std::nullopt;
+        std::uint8_t b=0;
+        std::size_t cap=4096u;
+        while(cap<bytes && b<12u){cap<<=1;++b;}
+        return b;
+    }
+    U32 acquire_transfer_window(std::uint8_t b) {
+        auto& fl=transfer_pool[b];
+        if(!fl.empty()){const U32 v=fl.back();fl.pop_back();return v;}
+        return p.allocate_bytes(U32(4096u<<b));
+    }
+    void release_transfer_window(std::uint8_t b,U32 va) {
+        auto& fl=transfer_pool[b];
+        if(fl.size()<8u)fl.push_back(va);
+        else p.memory.release(va);
+    }
     U32 alloc_token() {
         if(free_tokens.empty()) {
             const U32 slab=p.allocate_bytes(65536u);
@@ -560,13 +582,31 @@ class Direct3D11 final : public D3d11Host {
         const auto hr=context.Map(resource,a[2],D3D11_MAP(a[3]),a[4],&mapping);
         if(FAILED(hr))return U32(hr);
         U32 alias{};
+        std::uint8_t pool_bucket=0xffu;
+        std::size_t mapped_bytes=0;
+        bool write_back=false;
         try {
             const auto slice_bytes=rows>1?std::uint64_t(mapping.RowPitch)*(rows-1)+row_bytes:row_bytes;
             const auto bytes=slices>1?std::uint64_t(mapping.DepthPitch)*(slices-1)+slice_bytes:slice_bytes;
             if(mapping.pData && bytes>0 && (rows<=1 || mapping.RowPitch>=row_bytes) &&
                (slices<=1 || mapping.DepthPitch>=slice_bytes) && bytes<=512ull*1024*1024) {
-                alias=p.map_external_bytes({static_cast<std::uint8_t*>(mapping.pData),std::size_t(bytes)});
-                if(alias && a[3]==D3D11_MAP_READ)p.memory.protect(alias,std::size_t(bytes),Memory::Read);
+                mapped_bytes=std::size_t(bytes);
+                if(p.options.play_mode && p.memory.flat_base()) {
+                    if(const auto b=transfer_bucket_for(mapped_bytes)) {
+                        alias=acquire_transfer_window(*b);
+                        if(alias) {
+                            pool_bucket=*b;
+                            write_back=(a[3]!=D3D11_MAP_READ);
+                            if(a[3]!=D3D11_MAP_WRITE_DISCARD) {
+                                std::memcpy(p.memory.flat_base()+alias,mapping.pData,mapped_bytes);
+                            }
+                        }
+                    }
+                }
+                if(!alias) {
+                    alias=p.map_external_bytes({static_cast<std::uint8_t*>(mapping.pData),mapped_bytes});
+                    if(alias && a[3]==D3D11_MAP_READ)p.memory.protect(alias,mapped_bytes,Memory::Read);
+                }
             }
             if(!alias) {
                 context.Unmap(resource,a[2]);
@@ -576,20 +616,31 @@ class Direct3D11 final : public D3d11Host {
             p.memory.store(a[5]+4,mapping.RowPitch,32);
             p.memory.store(a[5]+8,mapping.DepthPitch,32);
         } catch(...) {
-            if(alias)p.memory.release(alias);
+            if(alias) {
+                if(pool_bucket!=0xffu)release_transfer_window(pool_bucket,alias);
+                else p.memory.release(alias);
+            }
             context.Unmap(resource,a[2]);
             throw;
         }
         context.AddRef();
-        entry.mappings.emplace(a[2],SubresourceMap{alias,Owner{&context}});
+        entry.mappings.emplace(a[2],SubresourceMap{alias,Owner{&context},mapping.pData,mapped_bytes,pool_bucket,write_back});
         return U32(hr);
     }
 
     void unmap_subresource(Object& entry,U32 subresource) {
         const auto it=entry.mappings.find(subresource);
         if(it==entry.mappings.end())return;
-        p.memory.release(it->second.buffer);
-        auto* context=static_cast<ID3D11DeviceContext*>(it->second.context.get());
+        auto& m=it->second;
+        if(m.pool_bucket!=0xffu) {
+            if(m.write_back && m.native_data && m.bytes && p.memory.flat_base()) {
+                std::memcpy(m.native_data,p.memory.flat_base()+m.buffer,m.bytes);
+            }
+            release_transfer_window(m.pool_bucket,m.buffer);
+        } else {
+            p.memory.release(m.buffer);
+        }
+        auto* context=static_cast<ID3D11DeviceContext*>(m.context.get());
         context->Unmap(static_cast<ID3D11Resource*>(entry.native.get()),subresource);
         entry.mappings.erase(it);
     }

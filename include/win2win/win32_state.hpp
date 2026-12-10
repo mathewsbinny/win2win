@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <set>
 #include <shared_mutex>
 #include <string_view>
@@ -43,6 +44,14 @@ struct Win32State {
         bool blocking{};
     };
     struct File {
+        struct ReadCache {
+            std::mutex mu;
+            std::uint64_t buf_off{};
+            std::size_t buf_len{};
+            std::uint64_t logical_pos{};
+            bool pos_valid{false};
+            std::vector<std::uint8_t> buf;
+        };
         std::shared_ptr<std::FILE> stream;
         bool owned{},read{},write{};
         U32 type{1};
@@ -50,6 +59,7 @@ struct Win32State {
         U32 share{7};
         std::shared_ptr<PipeEnd> pipe{};
         bool overlapped{};
+        std::shared_ptr<ReadCache> read_cache{};
     };
     struct Find {
         std::uintptr_t native{};std::function<void()> close;

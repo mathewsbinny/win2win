@@ -1494,7 +1494,8 @@ void install_win32(Process& p) {
         auto id=q.state().next_handle;q.state().next_handle+=16;
         {
             std::unique_lock flk(q.state().files_mu);
-            q.state().files[id]={std::shared_ptr<std::FILE>(file,[](std::FILE* f){std::fclose(f);}),true,read,write,1,path,share,{},overlapped};
+            auto rc=(read && !write && !overlapped)?std::make_shared<Win32State::File::ReadCache>():std::shared_ptr<Win32State::File::ReadCache>{};
+            q.state().files[id]={std::shared_ptr<std::FILE>(file,[](std::FILE* f){std::fclose(f);}),true,read,write,1,path,share,{},overlapped,std::move(rc)};
         }
         if(creation==2 || creation==4){
 #ifdef _WIN32
