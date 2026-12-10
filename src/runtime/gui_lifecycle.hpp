@@ -84,7 +84,10 @@ U32 Gui::send_message(Args a,bool post){
 void Gui::write_message(U32 at,const MSG& m){
     if(!scalar_message(m.message) || (m.message==WM_TIMER && m.lParam))unsupported("queued message contains unsupported native data: "+hex(m.message));
     // Legacy public MSG32 is 28 bytes. Host-private lPrivate is not exposed.
-    const std::array<U32,7> v{window_token(m.hwnd),m.message,scalar(m.wParam),scalar(std::uintptr_t(m.lParam)),m.time,U32(m.pt.x),U32(m.pt.y)};
+    std::array<U32,7> v{};
+    try{v={window_token(m.hwnd),m.message,scalar(m.wParam),scalar(std::uintptr_t(m.lParam)),m.time,U32(m.pt.x),U32(m.pt.y)};}
+    catch(const GuestFault&){throw;}
+    catch(const std::runtime_error& e){unsupported("queued message "+hex(m.message)+": "+e.what());}
     p.memory.check(at,28,Memory::Write);for(unsigned i=0;i<7;++i)p.memory.store(at+4*i,v[i],32);
 }
 MSG Gui::read_message(U32 at){
