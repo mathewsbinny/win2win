@@ -120,8 +120,8 @@ bool install_inflate_hook(Process& process, U32 va) {
 }
 
 // Find a function prologue (0xcc/0x90/0xc3 boundary) shortly before a signature offset.
-std::optional<U32> find_enclosing_prologue(const Image& image, const Section& sec, std::size_t hit_off) {
-    const std::size_t start = hit_off > 384 ? hit_off - 384 : 0;
+std::optional<U32> find_enclosing_prologue(const Image& image, const Section& sec, std::size_t hit_off, std::size_t max_back = 384) {
+    const std::size_t start = hit_off > max_back ? hit_off - max_back : 0;
     const std::size_t raw_base = sec.raw_offset;
     for (std::size_t off = hit_off; off > start; --off) {
         if ((off & 15u) != 0) continue;
@@ -133,6 +133,55 @@ std::optional<U32> find_enclosing_prologue(const Image& image, const Section& se
         const std::uint8_t b0 = image.bytes[raw_base + off];
         if (b0 == 0x55 || b0 == 0x53 || b0 == 0x56 || b0 == 0x57 || b0 == 0x8b || b0 == 0x83 || b0 == 0x81) {
             return image.base + sec.rva + U32(off);
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<U32> find_rdata_string_va(const Image& image, std::string_view needle) {
+    for (const auto& sec : image.sections) {
+        if ((sec.characteristics & 0x20000000u) || sec.raw_size < needle.size() + 1) continue;
+        const std::size_t raw_end = std::min<std::size_t>(image.bytes.size(), std::size_t(sec.raw_offset) + sec.raw_size);
+        if (raw_end <= sec.raw_offset + needle.size()) continue;
+        const auto* data = reinterpret_cast<const char*>(image.bytes.data() + sec.raw_offset);
+        const std::size_t len = raw_end - sec.raw_offset;
+        const std::string_view hay(data, len);
+        std::size_t pos = 0;
+        while ((pos = hay.find(needle, pos)) != std::string_view::npos) {
+            const bool end_nul = (pos + needle.size() < len && data[pos + needle.size()] == '\0');
+            const bool start_ok = (pos == 0 || data[pos - 1] == '\0');
+            if (end_nul && start_ok) return image.base + sec.rva + U32(pos);
+            ++pos;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<U32> scan_zlib_inflate(const Image& image) {
+    // Standard zlib 1.2.x inflate() references both "invalid block type" and "incorrect data check"
+    // (or "invalid stored block lengths") within the same ~8 KiB function body.
+    const auto s1 = find_rdata_string_va(image, "invalid block type");
+    auto s2 = find_rdata_string_va(image, "incorrect data check");
+    if (!s2) s2 = find_rdata_string_va(image, "invalid stored block lengths");
+    if (!s1 || !s2) return std::nullopt;
+    const std::uint8_t b1[4] = {std::uint8_t(*s1), std::uint8_t(*s1 >> 8), std::uint8_t(*s1 >> 16), std::uint8_t(*s1 >> 24)};
+    const std::uint8_t b2[4] = {std::uint8_t(*s2), std::uint8_t(*s2 >> 8), std::uint8_t(*s2 >> 16), std::uint8_t(*s2 >> 24)};
+    for (const auto& sec : image.sections) {
+        if (!(sec.characteristics & 0x20000000u) || sec.raw_size < 128) continue;
+        const std::size_t raw_end = std::min<std::size_t>(image.bytes.size(), std::size_t(sec.raw_offset) + sec.raw_size);
+        if (raw_end <= sec.raw_offset + 128) continue;
+        const auto* data = image.bytes.data() + sec.raw_offset;
+        const std::size_t len = raw_end - sec.raw_offset;
+        for (std::size_t off = 0; off + 4 <= len; ++off) {
+            if (std::memcmp(data + off, b1, 4) != 0) continue;
+            const std::size_t w0 = off > 8192 ? off - 8192 : 0;
+            const std::size_t w1 = std::min(len, off + 8192);
+            bool found_s2 = false;
+            for (std::size_t j = w0; j + 4 <= w1; ++j) {
+                if (std::memcmp(data + j, b2, 4) == 0) { found_s2 = true; break; }
+            }
+            if (!found_s2) continue;
+            if (const auto va = find_enclosing_prologue(image, sec, off, 4096)) return va;
         }
     }
     return std::nullopt;
@@ -434,6 +483,11 @@ HotspotRegistry::HotspotRegistry() {
             if (const auto it = proc.options.hotspot_overrides.find("inflate"); it != proc.options.hotspot_overrides.end()) {
                 install_inflate_hook(proc, it->second);
                 installed.push_back({"zlib_inflate", "zlib", it->second});
+            } else if (enabled) {
+                if (const auto va = scan_zlib_inflate(image)) {
+                    install_inflate_hook(proc, *va);
+                    installed.push_back({"zlib_inflate", "zlib", *va});
+                }
             }
             return installed;
         }

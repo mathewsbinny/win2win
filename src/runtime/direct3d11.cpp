@@ -14,6 +14,7 @@
 #include <span>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -96,6 +97,17 @@ class Direct3D11 final : public D3d11Host {
     DxgiAdapterLookup find_adapter;
     std::array<U32,count> tables{};
     std::map<U32,Object> objects;
+    struct NativeKey {
+        void* ptr{};
+        Kind kind{};
+        bool operator==(const NativeKey&) const noexcept=default;
+    };
+    struct NativeKeyHash {
+        std::size_t operator()(const NativeKey& k) const noexcept {
+            return std::hash<void*>{}(k.ptr) ^ (std::size_t(k.kind) * 0x9e3779b97f4a7c15ull);
+        }
+    };
+    std::unordered_map<NativeKey,U32,NativeKeyHash> native_to_token;
     std::vector<U32> free_tokens;
     std::vector<U32> token_slabs;
     U32 alloc_token() {
@@ -131,11 +143,10 @@ class Direct3D11 final : public D3d11Host {
 
     U32 wrap(Kind kind,Owner native) {
         if(!native)return 0;
-        for(auto& [token,existing]:objects) {
-            if(existing.kind==kind && existing.native.get()==native.get()) {
-                ++existing.refs;
-                return token;
-            }
+        const NativeKey key{native.get(),kind};
+        if(const auto found=native_to_token.find(key); found!=native_to_token.end()) {
+            ++objects.at(found->second).refs;
+            return found->second;
         }
         if(objects.size()>=65536)
             throw GuestFault(FaultKind::unsupported,p.cpu.eip,"Direct3D object limit exceeded");
@@ -143,7 +154,10 @@ class Direct3D11 final : public D3d11Host {
         try {
             p.memory.store(token,tables[std::size_t(kind)],32);
             objects.emplace(token,Object{kind,std::move(native)});
+            native_to_token.emplace(key,token);
         } catch(...) {
+            native_to_token.erase(key);
+            objects.erase(token);
             free_token(token);
             throw;
         }
@@ -156,6 +170,7 @@ class Direct3D11 final : public D3d11Host {
         if(!remaining) {
             while(!entry.mappings.empty())unmap_subresource(entry,entry.mappings.begin()->first);
             if(entry.buffer)p.memory.release(entry.buffer);
+            native_to_token.erase(NativeKey{entry.native.get(),kind});
             free_token(token);
             objects.erase(token);
         }

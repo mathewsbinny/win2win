@@ -1291,6 +1291,20 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         if(needs_full_cpu(b))return "{wr::FullCpuScope _fc(cpu_out,s);auto& s=cpu_out;"+b+"}";
         return b;
     };
+    const auto is_nonfaulting_straight=[&](const PageInsn& pi)->bool {
+        if(pi.unsupported || pi.observes_entry || pi.flow!=Flow::normal || !pi.fused_setup.empty())return false;
+        if(needs_full_cpu(pi.body_str))return false;
+        static constexpr std::string_view fault_markers[]={
+            "fm.","m.","div","throw","wr::bound","wr::int_"
+        };
+        for(const auto marker:fault_markers)if(pi.body_str.find(marker)!=std::string::npos)return false;
+        return true;
+    };
+    const auto strip_trailing_eip=[](const std::string& b)->std::string {
+        const auto pos=b.rfind("s.eip=");
+        if(pos!=std::string::npos && b.find('\n',pos)==b.size()-1)return b.substr(0,pos);
+        return b;
+    };
     const auto sanitize_ident=[](const std::string& raw,std::size_t max_len=56)->std::string {
         std::string out;
         out.reserve(std::min(raw.size(),max_len));
@@ -1455,6 +1469,22 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                     src<<"{ if(!budget_safe && completed){if(!budget)tick_exhausted_"<<sym<<"("<<number(pi.pc)<<");--budget;}"
                        <<"if(!page_ok && (!fast || !(vbits["<<word<<"]&"<<bit_mask<<"ull)))"
                        <<"verify_slow_"<<sym<<"(m,fast,"<<number(pi.pc)<<','<<word<<','<<bit_mask<<"ull,{"<<pi.bytes_str<<"});\n";
+                    if(is_nonfaulting_straight(pi) &&
+                       (fi==0 || !is_nonfaulting_straight(*vec[fi-1]) || pi.pc!=vec[fi-1]->next || graph.blocks.contains(pi.pc))) {
+                        std::size_t end_i=fi+1;
+                        while(end_i<vec.size() && (end_i-fi)<16u &&
+                              vec[end_i]->pc==vec[end_i-1]->next &&
+                              !graph.blocks.contains(vec[end_i]->pc) &&
+                              is_nonfaulting_straight(*vec[end_i]))++end_i;
+                        const std::size_t clen=end_i-fi;
+                        if(clen>=2u) {
+                            const Address after_pc=vec[end_i-1]->next;
+                            src<<"if(page_ok && budget_safe && completed+"<<clen<<"u<=limit){\n";
+                            for(std::size_t k=fi;k<end_i;++k)src<<strip_trailing_eip(vec[k]->body_str);
+                            src<<"s.eip="<<number(after_pc)<<";last_pc="<<number(vec[end_i-1]->pc)<<";completed+="<<clen<<"u;local_ran+="<<clen<<"u;"
+                               <<"if(completed==limit)return;"<<(in_fn(after_pc)?"goto "+label_name(after_pc)+";":"return;")<<"}\n";
+                        }
+                    }
                     if(!pi.fused_setup.empty() && in_fn(pi.fused_jcc_pc)) {
                         src<<"if(page_ok && budget_safe && completed+2u<=limit){\n"
                            <<pi.fused_setup<<"\n"
@@ -1546,7 +1576,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         }
         const auto ptag=std::to_string(page);
         std::ostringstream body_stream;
-        for(const auto& pi:insns) {
+        for(std::size_t ii=0;ii<insns.size();++ii) {
+            const auto& pi=insns[ii];
             if(const auto sem=project_options.semantic_index.find(pi.pc); sem!=project_options.semantic_index.end()) {
                 body_stream<<"// fn: "<<sem->second.name;
                 if(!sem->second.source_file.empty())body_stream<<" ("<<sem->second.source_file<<")";
@@ -1559,6 +1590,22 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             body_stream<<"{ if(!budget_safe && completed){if(!budget)tick_exhausted_"<<ptag<<"("<<number(pi.pc)<<");--budget;}"
                        <<"if(!page_ok && (!fast || !(vbits["<<word<<"]&"<<bit_mask<<"ull)))"
                        <<"verify_slow_"<<ptag<<"(m,fast,"<<number(pi.pc)<<','<<word<<','<<bit_mask<<"ull,{"<<pi.bytes_str<<"});\n";
+            if(is_nonfaulting_straight(pi) &&
+               (ii==0 || !is_nonfaulting_straight(insns[ii-1]) || pi.pc!=insns[ii-1].next || graph.blocks.contains(pi.pc))) {
+                std::size_t end_i=ii+1;
+                while(end_i<insns.size() && (end_i-ii)<16u &&
+                      insns[end_i].pc==insns[end_i-1].next &&
+                      !graph.blocks.contains(insns[end_i].pc) &&
+                      is_nonfaulting_straight(insns[end_i]))++end_i;
+                const std::size_t clen=end_i-ii;
+                if(clen>=2u) {
+                    const Address after_pc=insns[end_i-1].next;
+                    body_stream<<"if(page_ok && budget_safe && completed+"<<clen<<"u<=limit){\n";
+                    for(std::size_t k=ii;k<end_i;++k)body_stream<<strip_trailing_eip(insns[k].body_str);
+                    body_stream<<"s.eip="<<number(after_pc)<<";last_pc="<<number(insns[end_i-1].pc)<<";completed+="<<clen<<"u;"
+                               <<"if(completed==limit)return;"<<(in_page(page,after_pc)?"goto "+label_name(after_pc)+";":"return;")<<"}\n";
+                }
+            }
             if(!pi.fused_setup.empty()) {
                 body_stream<<"if(page_ok && budget_safe && completed+2u<=limit){\n"
                            <<pi.fused_setup<<"\n"
