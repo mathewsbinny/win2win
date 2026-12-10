@@ -484,6 +484,34 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget) {
         }
         s.eip=next_pc; return true;
     }
+    if(ins->decoded.meta.category==ZYDIS_CATEGORY_STRINGOP &&
+       (mn==ZYDIS_MNEMONIC_CMPSB || mn==ZYDIS_MNEMONIC_CMPSW || mn==ZYDIS_MNEMONIC_CMPSD ||
+        mn==ZYDIS_MNEMONIC_SCASB || mn==ZYDIS_MNEMONIC_SCASW || mn==ZYDIS_MNEMONIC_SCASD)) {
+        const unsigned w=(mn==ZYDIS_MNEMONIC_CMPSB||mn==ZYDIS_MNEMONIC_SCASB)?8u:
+                         (mn==ZYDIS_MNEMONIC_CMPSW||mn==ZYDIS_MNEMONIC_SCASW)?16u:32u;
+        const U32 step=(s.flags&DF)?U32(-std::int32_t(w/8)):U32(w/8);
+        const bool repe=(ins->decoded.attributes&(ZYDIS_ATTRIB_HAS_REPE|ZYDIS_ATTRIB_HAS_REP))!=0;
+        const bool repne=(ins->decoded.attributes&ZYDIS_ATTRIB_HAS_REPNE)!=0;
+        const bool has_rep=repe || repne;
+        if(!has_rep || s.r[ECX]!=0) {
+            if(mn==ZYDIS_MNEMONIC_CMPSB || mn==ZYDIS_MNEMONIC_CMPSW || mn==ZYDIS_MNEMONIC_CMPSD) {
+                const U32 a=m.load(s.r[ESI],w), b=m.load(s.r[EDI],w);
+                (void)sub(s,a,b,w);
+                s.r[ESI]+=step; s.r[EDI]+=step;
+            } else {
+                const U32 a=reg(s,EAX,w), b=m.load(s.r[EDI],w);
+                (void)sub(s,a,b,w);
+                s.r[EDI]+=step;
+            }
+            if(has_rep) {
+                --s.r[ECX];
+                const bool zf=(s.flags&ZF)!=0;
+                const bool cont=repe ? zf : !zf;
+                if(s.r[ECX]!=0 && cont) { s.eip=pc; return true; }
+            }
+        }
+        s.eip=next_pc; return true;
+    }
 
     // 7. Common SSE/SSE2/SSE3 ops
     if(mn==ZYDIS_MNEMONIC_MOVAPS || mn==ZYDIS_MNEMONIC_MOVUPS || mn==ZYDIS_MNEMONIC_MOVDQA || mn==ZYDIS_MNEMONIC_MOVDQU ||
