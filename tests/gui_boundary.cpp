@@ -15,6 +15,7 @@ namespace {
 unsigned checks=0;
 #define CHECK(x) do{if(!(x))throw std::runtime_error("GUI assertion failed: " #x);++checks;}while(0)
 constexpr wr::U32 Entry=0x401000, Callback=0x401010, Custom=WM_APP+21, HostPrivate=0x60;
+void CALLBACK native_timer(HWND,UINT,UINT_PTR,DWORD){}
 thread_local wr::Process* current=nullptr;
 enum class Mode {normal,fault_on_create,fault_on_custom,untranslated_on_resize};
 thread_local Mode mode=Mode::normal;
@@ -96,6 +97,8 @@ void basic(){
     CHECK(invoke(p,"PeekMessageA",{msg,w.handle,Custom,Custom,PM_REMOVE})==0);
     CHECK(::PostMessageA(w.native(),HostPrivate,0,0));
     CHECK(invoke(p,"PeekMessageA",{msg,w.handle,HostPrivate,HostPrivate,PM_REMOVE})==0);
+    CHECK(::PostMessageA(w.native(),WM_TIMER,7,reinterpret_cast<LPARAM>(&native_timer)));
+    CHECK(invoke(p,"PeekMessageA",{msg,w.handle,WM_TIMER,WM_TIMER,PM_REMOVE})==0);
     CHECK(p.memory.load(msg-4,32)==0x55667788);
     fault([&]{invoke(p,"PeekMessageA",{msg+4,w.handle,Custom,Custom,PM_REMOVE});},wr::FaultKind::memory);
     fault([&]{invoke(p,"SendMessageA",{w.handle,WM_COPYDATA,0,scratch});},wr::FaultKind::unsupported);
