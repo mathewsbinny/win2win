@@ -37,9 +37,10 @@ struct FastCpu {
     std::array<U32,8> r;
     U32 eip, flags, defined_flags, fs_base, gs_base;
     bool fs_valid, gs_valid;
-    explicit FastCpu(const Cpu& c) noexcept
+    FpState& fp;
+    explicit FastCpu(Cpu& c) noexcept
         : r(c.r), eip(c.eip), flags(c.flags), defined_flags(c.defined_flags),
-          fs_base(c.fs_base), gs_base(c.gs_base), fs_valid(c.fs_valid), gs_valid(c.gs_valid) {}
+          fs_base(c.fs_base), gs_base(c.gs_base), fs_valid(c.fs_valid), gs_valid(c.gs_valid), fp(c.fp) {}
     void flush_to(Cpu& c) const noexcept {
         c.r=r; c.eip=eip; c.flags=flags; c.defined_flags=defined_flags;
     }

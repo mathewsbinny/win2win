@@ -246,8 +246,8 @@ inline void sse_mem_store64_pd(Memory& m,U32 addr,__m128d v) {
     const std::uint64_t bits=std::uint64_t(_mm_cvtsi128_si64(_mm_castpd_si128(v)));
     m.copy_in(addr,std::span(reinterpret_cast<const std::uint8_t*>(&bits),8));
 }
-template<class F>
-inline void sse_fp_guard(Cpu& s,F&& fn) {
+template<class State,class F>
+inline void sse_fp_guard(State& s,F&& fn) {
     const U32 mxcsr=s.fp.get32(24);
     if(mxcsr&0xffff0000u)throw GuestFault(FaultKind::unsupported,s.eip,"reserved MXCSR bits");
     const U32 saved=_mm_getcsr();
@@ -259,7 +259,8 @@ inline void sse_fp_guard(Cpu& s,F&& fn) {
         throw GuestFault(FaultKind::floating,s.eip,"unmasked SIMD exception; resumable delivery not implemented");
     s.fp.put32(24,mxcsr|raised);
 }
-inline void cmpss_op(Cpu& s,unsigned dst,__m128 src,unsigned imm) {
+template<class State>
+inline void cmpss_op(State& s,unsigned dst,__m128 src,unsigned imm) {
     sse_fp_guard(s,[&]{
         const __m128 a=xmm_load_ps(s.fp,dst);
         __m128 r{};
@@ -276,7 +277,8 @@ inline void cmpss_op(Cpu& s,unsigned dst,__m128 src,unsigned imm) {
         xmm_store_ps(s.fp,dst,r);
     });
 }
-inline void haddps_op(Cpu& s,unsigned dst,__m128 b) {
+template<class State>
+inline void haddps_op(State& s,unsigned dst,__m128 b) {
     sse_fp_guard(s,[&]{
         const __m128 a=xmm_load_ps(s.fp,dst);
         const __m128 lo=_mm_shuffle_ps(a,b,_MM_SHUFFLE(2,0,2,0));

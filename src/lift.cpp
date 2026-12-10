@@ -1204,9 +1204,10 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         }
         const auto needs_full_cpu=[](const std::string& b)->bool {
             static constexpr std::string_view markers[]={
-                "s.fp","s.segment_selectors","s.trace_indirect","s.pending_lifted",
+                "s.segment_selectors","s.trace_indirect","s.pending_lifted",
                 "observe_lifted","cmpxchg8b","string_op","cpuid","rdtsc",
-                "x87_","sse_","mmx_","cmpps","cmpss_op","haddps_op","pshufd","shufps","stream_xmm","fp_",
+                "x87_","sse_execute","sse_memory","sse_movq","sse_store_xmm",
+                "mmx_","cmpps","pshufd","shufps","stream_xmm","fp_",
                 "cvtsi2ss","cvtt_to_i32"
             };
             for(const auto marker:markers)if(b.find(marker)!=std::string::npos)return true;
@@ -1223,26 +1224,26 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             const std::uint64_t bit_mask=std::uint64_t{1}<<(pi.idx&63);
             body_stream<<"case "<<number(pi.pc)<<": ";
             if(goto_targets.contains(pi.pc))body_stream<<label_name(pi.pc)<<": ";
-            body_stream<<"{ if(run.completed){if(!budget)tick_exhausted_"<<ptag<<"("<<number(pi.pc)<<");--budget;}"
-                       <<"if(!fast || verified_epoch_"<<ptag<<"!=m.exec_epoch() || !(verified_bits_"<<ptag<<"["<<word<<"]&"<<bit_mask<<"ull))"
-                       <<"verify_slow_"<<ptag<<"(m,fast,"<<number(pi.pc)<<','<<word<<','<<bit_mask<<"ull,{"<<pi.bytes_str<<"});\n";
+            body_stream<<"{ if(completed){if(!budget)tick_exhausted_"<<ptag<<"("<<number(pi.pc)<<");--budget;}"
+                       <<"if(!fast || !(vbits["<<word<<"]&"<<bit_mask<<"ull) || cur_epoch!=m.exec_epoch())"
+                       <<"{verify_slow_"<<ptag<<"(m,fast,"<<number(pi.pc)<<','<<word<<','<<bit_mask<<"ull,{"<<pi.bytes_str<<"});cur_epoch=fast?m.exec_epoch():0ull;}\n";
             if(!pi.unsupported && pi.flow==Flow::conditional && pi.target) {
                 if(pi.observes_entry)body_stream<<"{wr::FullCpuScope _fc(cpu_out,s);wr::observe_lifted(cpu_out,wr::LiftedTransfer::entry,"<<number(pi.pc)<<");}\n";
                 if(!pi.cond_prefix.empty())body_stream<<pi.cond_prefix<<"\n";
                 body_stream<<"const bool taken=("<<pi.cond_expr<<");s.eip=taken?"<<number(*pi.target)<<':'<<number(pi.next)<<";\n"
-                           <<"run.last_pc="<<number(pi.pc)<<";if(++run.completed==run.limit)return;\n"
+                           <<"last_pc="<<number(pi.pc)<<";if(++completed==limit)return;\n"
                            <<"if(taken){"<<(in_page(page,*pi.target)?"goto "+label_name(*pi.target)+";":"return;")
                            <<"}else{"<<(in_page(page,pi.next)?"goto "+label_name(pi.next)+";":"return;")<<"}\n}\n";
             } else if(!pi.unsupported && pi.flow==Flow::normal) {
-                body_stream<<emit_body(pi.body_str)<<"run.last_pc="<<number(pi.pc)<<";";
-                if(in_page(page,pi.next))body_stream<<"if(++run.completed==run.limit)return;goto "<<label_name(pi.next)<<"; }\n";
-                else body_stream<<"++run.completed;return; }\n";
+                body_stream<<emit_body(pi.body_str)<<"last_pc="<<number(pi.pc)<<";";
+                if(in_page(page,pi.next))body_stream<<"if(++completed==limit)return;goto "<<label_name(pi.next)<<"; }\n";
+                else body_stream<<"++completed;return; }\n";
             } else if(!pi.unsupported && (pi.flow==Flow::jump || pi.flow==Flow::call) && pi.target) {
-                body_stream<<emit_body(pi.body_str)<<"run.last_pc="<<number(pi.pc)<<";";
-                if(in_page(page,*pi.target))body_stream<<"if(++run.completed==run.limit)return;goto "<<label_name(*pi.target)<<"; }\n";
-                else body_stream<<"++run.completed;return; }\n";
+                body_stream<<emit_body(pi.body_str)<<"last_pc="<<number(pi.pc)<<";";
+                if(in_page(page,*pi.target))body_stream<<"if(++completed==limit)return;goto "<<label_name(*pi.target)<<"; }\n";
+                else body_stream<<"++completed;return; }\n";
             } else {
-                body_stream<<emit_body(pi.body_str)<<"run.last_pc="<<number(pi.pc)<<";if(++run.completed==run.limit || (s.eip>>12)!="<<page<<"u)return;break; }\n";
+                body_stream<<emit_body(pi.body_str)<<"last_pc="<<number(pi.pc)<<";if(++completed==limit || (s.eip>>12)!="<<page<<"u)return;break; }\n";
             }
         }
         const auto name="code_page_"+std::to_string(page);std::ostringstream source;
@@ -1262,7 +1263,11 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
               <<"void "<<name<<"_slice(wr::Cpu& cpu_out,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n"
               <<"wr::FastCpu s(cpu_out);\n"
               <<"wr::FastCpuSync _sync{cpu_out,s};\n"
+              <<"unsigned completed=run.completed;wr::U32 last_pc=run.last_pc;const unsigned limit=run.limit;\n"
+              <<"struct SliceSync{wr::PageSliceRun& r;unsigned& c;wr::U32& lp;~SliceSync() noexcept{r.completed=c;r.last_pc=lp;}} _ss{run,completed,last_pc};\n"
               <<"const bool fast=m.is_fast_page_table();\n"
+              <<"std::uint64_t* const vbits=verified_bits_"<<ptag<<";\n"
+              <<"std::uint64_t cur_epoch=fast?verified_epoch_"<<ptag<<":0ull;\n"
               <<"wr::FlatMem fm(m);\n"
               <<"for(;;) {\n"
               <<"switch(s.eip) {\n"<<body_stream.str()<<"default:return;\n}}}\n"
@@ -1341,7 +1346,16 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     cmake<<")\ntarget_link_libraries(recompiled_program PRIVATE win2win_guest)\n"
          <<"target_precompile_headers(recompiled_program PRIVATE <win2win/compiled.hpp> <win2win/sse.hpp>)\n"
          <<"option(WIN2WIN_UNITY_BUILD \"Batch generated code_page_*.cpp units for faster full rebuilds\" ON)\n"
+         <<"option(WIN2WIN_FAST_AVX2 \"Enable AVX2 codegen on generated pages\" OFF)\n"
          <<"set(WIN2WIN_UNITY_BATCH_SIZE 16 CACHE STRING \"Pages per unity batch when WIN2WIN_UNITY_BUILD=ON\")\n"
+         <<"if(MSVC)\n"
+         <<"  target_link_options(recompiled_program PRIVATE /OPT:REF /OPT:ICF)\n"
+         <<"  if(WIN2WIN_FAST_AVX2)\n"
+         <<"    target_compile_options(recompiled_program PRIVATE /arch:AVX2)\n"
+         <<"  endif()\n"
+         <<"elseif(WIN2WIN_FAST_AVX2)\n"
+         <<"  target_compile_options(recompiled_program PRIVATE -mavx2)\n"
+         <<"endif()\n"
          <<"if(WIN2WIN_UNITY_BUILD)\n"
          <<"  set_target_properties(recompiled_program PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE \"${WIN2WIN_UNITY_BATCH_SIZE}\")\n"
          <<"  set_source_files_properties(main.cpp dispatch.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)\n"
