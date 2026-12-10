@@ -1,5 +1,6 @@
 """Compare native PE32 DXGI 1.0 adapter discovery with the Win2Win guest."""
 import argparse
+import csv
 import json
 from pathlib import Path
 import struct
@@ -52,8 +53,10 @@ def main():
          f"-DWIN2WIN_SOURCE={source.parents[1]}"], out)
     run([args.cmake, "--build", str(build), "--target", "recompiled_program", "--parallel", "6"], out)
     report = translated / "process.json"
-    run([str(build / "recompiled_program.exe"), str(fixture), "--root", str(translated),
-         "--allow-write", "--report", str(report)], out)
+    present_timing = translated / "present-timing.csv"
+    recompiled = build / f"{fixture.stem} Recompiled.exe"
+    run([str(recompiled), str(fixture), "--root", str(translated),
+         "--allow-write", "--present-timing", str(present_timing), "--report", str(report)], out)
 
     native = list(struct.iter_unpack("<I", (original / "record.bin").read_bytes()))
     guest = list(struct.iter_unpack("<I", (translated / "record.bin").read_bytes()))
@@ -62,6 +65,14 @@ def main():
                               if before != after]
     evidence = json.loads(report.read_text())
     assert evidence["exited"] and evidence["exit_code"] == 0
+    with present_timing.open(newline="") as stream:
+        timings = list(csv.DictReader(stream))
+    assert timings, "Present timing file contains no samples"
+    for timing in timings:
+        assert int(timing["start_qpc"]) > 0, timing
+        assert int(timing["present_duration_qpc"]) >= 0, timing
+        assert int(timing["thread_id"]) > 0, timing
+        assert int(timing["qpc_frequency"]) > 0, timing
     expected = {"CreateDXGIFactory", "IDXGIFactory::EnumAdapters", "IDXGIAdapter::GetDesc", "IDXGIAdapter::EnumOutputs",
                 "D3D11CreateDevice", "IDXGIFactory::CreateSwapChain",
                 "IDXGISwapChain::GetBuffer", "IDXGISwapChain::Present", "ID3D11Device::CreateTexture2D",

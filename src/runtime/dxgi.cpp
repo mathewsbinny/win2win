@@ -33,6 +33,12 @@ struct Object {
 };
 
 class Dxgi {
+    struct PresentTiming {
+        LONGLONG start_qpc{};
+        LONGLONG duration_qpc{};
+        DWORD thread_id{};
+    };
+
     Process& p;
     D3D11DeviceLookup find_device;
     D3D11TextureWrap wrap_texture;
@@ -44,6 +50,25 @@ class Dxgi {
     Native capture_staging_;
     UINT capture_width_{}, capture_height_{};
     DXGI_FORMAT capture_format_{DXGI_FORMAT_UNKNOWN};
+    std::filesystem::path present_timing_path_;
+    LARGE_INTEGER timing_frequency_{};
+    std::vector<PresentTiming> present_timings_;
+
+    void write_present_timings() noexcept {
+        if(present_timing_path_.empty())return;
+        try {
+            const auto parent=present_timing_path_.parent_path();
+            if(!parent.empty()) {
+                std::error_code error;
+                std::filesystem::create_directories(parent,error);
+            }
+            std::ofstream output(present_timing_path_,std::ios::trunc);
+            if(!output)return;
+            output<<"start_qpc,present_duration_qpc,thread_id,qpc_frequency\n";
+            for(const auto& timing:present_timings_)
+                output<<timing.start_qpc<<','<<timing.duration_qpc<<','<<timing.thread_id<<','<<timing_frequency_.QuadPart<<'\n';
+        } catch(...) {}
+    }
 
     void capture_present_frame(IDXGISwapChain& chain) noexcept {
         if(p.options.capture_present_dir.empty())return;
@@ -435,9 +460,18 @@ class Dxgi {
 
     U32 swap_method(const Object& object,IDXGISwapChain& chain,unsigned slot) {
         switch(slot) {
-        case 8:
+        case 8: {
             capture_present_frame(chain);
-            return chain.Present(p.argument(1),p.argument(2));
+            const bool measure=!present_timing_path_.empty() && present_timings_.size()<2000000;
+            LARGE_INTEGER before{},after{};
+            if(measure)QueryPerformanceCounter(&before);
+            const auto status=chain.Present(p.argument(1),p.argument(2));
+            if(measure) {
+                QueryPerformanceCounter(&after);
+                present_timings_.push_back({before.QuadPart,after.QuadPart-before.QuadPart,GetCurrentThreadId()});
+            }
+            return status;
+        }
         case 9:return back_buffer(chain);
         case 10: {
             const auto token=p.argument(2);
@@ -536,13 +570,20 @@ class Dxgi {
 
 public:
     Dxgi(Process& process,D3D11DeviceLookup lookup,D3D11TextureWrap texture):
-        p(process),find_device(std::move(lookup)),wrap_texture(std::move(texture)) {}
+        p(process),find_device(std::move(lookup)),wrap_texture(std::move(texture)),
+        present_timing_path_(process.options.present_timing_path) {
+        if(!present_timing_path_.empty()) {
+            QueryPerformanceFrequency(&timing_frequency_);
+            present_timings_.reserve(262144);
+        }
+    }
     IDXGIAdapter* native_adapter(U32 token) {
         const auto it=objects.find(token);
         return it!=objects.end() && it->second.kind==Kind::adapter?
             static_cast<IDXGIAdapter*>(it->second.host.get()):nullptr;
     }
     ~Dxgi() {
+        write_present_timings();
         for(const auto& [token,object]:objects)
             for(auto count=object.references;count>1;--count)object.host->Release();
     }
