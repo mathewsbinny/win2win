@@ -63,6 +63,8 @@ struct LockedRegion {
     DWORD second_size{};
     U32 guest_first{};
     U32 guest_second{};
+    std::uint8_t bucket_first{0xffu};
+    std::uint8_t bucket_second{0xffu};
 };
 
 struct SoundBuffer : Object<IDirectSoundBuffer> {
@@ -445,6 +447,35 @@ class DirectSoundBridge {
         return U32(hr);
     }
 
+    std::array<std::vector<U32>,11> lock_pool; // buckets 0..10 => 4 KiB .. 4 MiB
+    static std::optional<std::uint8_t> lock_bucket_for(std::size_t bytes) noexcept {
+        if(bytes>(4u<<20))return std::nullopt;
+        std::uint8_t b=0;
+        std::size_t cap=4096u;
+        while(cap<bytes && b<10u){cap<<=1;++b;}
+        return b;
+    }
+    U32 acquire_lock_window(std::size_t bytes,std::uint8_t& out_bucket) {
+        out_bucket=0xffu;
+        if(p.options.play_mode) {
+            if(const auto b=lock_bucket_for(bytes)) {
+                auto& fl=lock_pool[*b];
+                out_bucket=*b;
+                if(!fl.empty()){const U32 v=fl.back();fl.pop_back();return v;}
+                return p.allocate_bytes(U32(4096u<<*b));
+            }
+        }
+        return p.allocate_bytes(U32(std::max<std::size_t>(bytes,1u)));
+    }
+    void release_lock_window(U32 va,std::uint8_t bucket) {
+        if(!va)return;
+        if(bucket!=0xffu) {
+            auto& fl=lock_pool[bucket];
+            if(fl.size()<8u){fl.push_back(va);return;}
+        }
+        p.memory.release(va);
+    }
+
     U32 lock_buffer(Args a) {
         if(!a[3] || !a[4] || bool(a[5])!=bool(a[6]) || a[2]>max_buffer_bytes)
             return U32(DSERR_INVALIDPARAM);
@@ -458,13 +489,20 @@ class DirectSoundBridge {
             if(lock.first_size>max_buffer_bytes || lock.second_size>max_buffer_bytes ||
                 std::uint64_t(lock.first_size)+lock.second_size>max_buffer_bytes)
                 unsupported("native lock exceeded guest buffer limit");
+            auto* fb=p.memory.flat_base();
             if(lock.first) {
-                lock.guest_first=p.allocate_bytes(std::max<DWORD>(lock.first_size,1));
-                p.memory.copy_in(lock.guest_first,std::span(static_cast<const std::uint8_t*>(lock.first),lock.first_size));
+                lock.guest_first=acquire_lock_window(lock.first_size,lock.bucket_first);
+                if(fb && lock.first_size && p.memory.flat_range_writable(lock.guest_first,lock.first_size))
+                    std::memcpy(fb+lock.guest_first,lock.first,lock.first_size);
+                else
+                    p.memory.copy_in(lock.guest_first,std::span(static_cast<const std::uint8_t*>(lock.first),lock.first_size));
             }
             if(lock.second) {
-                lock.guest_second=p.allocate_bytes(std::max<DWORD>(lock.second_size,1));
-                p.memory.copy_in(lock.guest_second,std::span(static_cast<const std::uint8_t*>(lock.second),lock.second_size));
+                lock.guest_second=acquire_lock_window(lock.second_size,lock.bucket_second);
+                if(fb && lock.second_size && p.memory.flat_range_writable(lock.guest_second,lock.second_size))
+                    std::memcpy(fb+lock.guest_second,lock.second,lock.second_size);
+                else
+                    p.memory.copy_in(lock.guest_second,std::span(static_cast<const std::uint8_t*>(lock.second),lock.second_size));
             }
             p.memory.store(a[3],lock.guest_first,32);
             p.memory.store(a[4],lock.first_size,32);
@@ -480,8 +518,8 @@ class DirectSoundBridge {
     }
 
     void free_lock(const LockedRegion& lock) {
-        if(lock.guest_first)p.memory.release(lock.guest_first);
-        if(lock.guest_second)p.memory.release(lock.guest_second);
+        release_lock_window(lock.guest_first,lock.bucket_first);
+        release_lock_window(lock.guest_second,lock.bucket_second);
     }
 
     U32 unlock_buffer(Args a) {
@@ -491,10 +529,23 @@ class DirectSoundBridge {
         auto& lock=found->second;
         if(a[2]>lock.first_size || a[4]>lock.second_size || (a[4] && a[3]!=lock.guest_second))
             return U32(DSERR_INVALIDPARAM);
-        if(a[2])p.memory.check(lock.guest_first,a[2],Memory::Read);
-        if(a[4])p.memory.check(lock.guest_second,a[4],Memory::Read);
-        if(a[2])p.memory.copy_out(lock.guest_first,std::span(static_cast<std::uint8_t*>(lock.first),a[2]));
-        if(a[4])p.memory.copy_out(lock.guest_second,std::span(static_cast<std::uint8_t*>(lock.second),a[4]));
+        auto* fb=p.memory.flat_base();
+        if(a[2]) {
+            if(fb && p.memory.flat_range_readable(lock.guest_first,a[2]))
+                std::memcpy(lock.first,fb+lock.guest_first,a[2]);
+            else {
+                p.memory.check(lock.guest_first,a[2],Memory::Read);
+                p.memory.copy_out(lock.guest_first,std::span(static_cast<std::uint8_t*>(lock.first),a[2]));
+            }
+        }
+        if(a[4]) {
+            if(fb && p.memory.flat_range_readable(lock.guest_second,a[4]))
+                std::memcpy(lock.second,fb+lock.guest_second,a[4]);
+            else {
+                p.memory.check(lock.guest_second,a[4],Memory::Read);
+                p.memory.copy_out(lock.guest_second,std::span(static_cast<std::uint8_t*>(lock.second),a[4]));
+            }
+        }
         const auto hr=buffer.native->Unlock(lock.first,a[2],lock.second,a[4]);
         if(SUCCEEDED(hr)) {
             free_lock(lock);

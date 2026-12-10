@@ -407,11 +407,16 @@ void Process::save_snapshot(const std::filesystem::path& path) {
         std::vector<std::tuple<U32,std::string,std::uint8_t,std::uint8_t,std::uint8_t,U32,U32,std::int64_t>> open_files;
         for(const auto& [fh,f]:w.files) {
             if(!f.owned || !f.stream || f.pipe || f.path.empty())continue;
+            std::int64_t pos=0;
+            if(f.read_cache && f.read_cache->pos_valid) {
+                pos=std::int64_t(f.read_cache->logical_pos);
+            } else {
 #ifdef _WIN32
-            const std::int64_t pos=_ftelli64(f.stream.get());
+                pos=_ftelli64(f.stream.get());
 #else
-            const std::int64_t pos=std::ftell(f.stream.get());
+                pos=std::ftell(f.stream.get());
 #endif
+            }
             const auto u8=f.path.u8string();
             open_files.emplace_back(fh,std::string(reinterpret_cast<const char*>(u8.data()),u8.size()),
                 std::uint8_t(f.read?1:0),std::uint8_t(f.write?1:0),std::uint8_t(f.overlapped?1:0),
@@ -761,6 +766,7 @@ bool Process::try_fast_mt_api(Cpu& ctx,U32 eip,U32 thread_id,std::map<U32,U32>& 
         if(!base || !memory.flat_range_writable(transferred,4u) ||
            (size>0u && !memory.flat_range_writable(pointer,size)))return false;
         std::shared_ptr<std::FILE> stream;
+        std::shared_ptr<Win32State::File::ReadCache> rcache;
         {
             std::shared_lock sl(win32_->files_mu);
             const auto it=win32_->files.find(handle);
@@ -768,10 +774,92 @@ bool Process::try_fast_mt_api(Cpu& ctx,U32 eip,U32 thread_id,std::map<U32,U32>& 
             const auto& f=it->second;
             if(f.pipe || f.overlapped || !f.read || !f.stream)return false;
             stream=f.stream;
+            rcache=f.read_cache;
         }
         const U32 ret=memory.load(ctx.r[ESP],32);
         U32 done=0;
         bool ok=false;
+        if(rcache) {
+            std::lock_guard clk(rcache->mu);
+            constexpr std::size_t kReadAhead=262144u; // 256 KiB in 64-bit host RAM
+            if(!rcache->pos_valid) {
+#ifdef _WIN32
+                LARGE_INTEGER z{}, cur{};
+                const HANDLE h=reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stream.get())));
+                if(::SetFilePointerEx(h,z,&cur,FILE_CURRENT)) {
+                    rcache->logical_pos=std::uint64_t(cur.QuadPart);
+                    rcache->pos_valid=true;
+                }
+#else
+                const off_t cur=::lseek(fileno(stream.get()),0,SEEK_CUR);
+                if(cur>=0){rcache->logical_pos=std::uint64_t(cur);rcache->pos_valid=true;}
+#endif
+            }
+            if(size==0u) {
+                ok=true; done=0u;
+            } else if(rcache->pos_valid && size<=131072u) {
+                if(rcache->buf_len>0 && rcache->logical_pos>=rcache->buf_off &&
+                   rcache->logical_pos+size<=rcache->buf_off+rcache->buf_len) {
+                    std::memcpy(base+pointer,rcache->buf.data()+(rcache->logical_pos-rcache->buf_off),size);
+                    rcache->logical_pos+=size;
+                    done=size; ok=true;
+                } else {
+                    if(rcache->buf.size()<kReadAhead)rcache->buf.resize(kReadAhead);
+                    std::size_t got=0;
+#ifdef _WIN32
+                    const HANDLE h=reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stream.get())));
+                    LARGE_INTEGER li{}; li.QuadPart=std::int64_t(rcache->logical_pos);
+                    DWORD count=0;
+                    if(::SetFilePointerEx(h,li,nullptr,FILE_BEGIN) &&
+                       ::ReadFile(h,rcache->buf.data(),DWORD(kReadAhead),&count,nullptr)!=FALSE) {
+                        got=count; ok=true;
+                    } else {
+                        last_err=::GetLastError();
+                        if(ctx.fs_valid)memory.store(ctx.fs_base+0x34u,last_err,32);
+                    }
+#else
+                    if(::lseek(fileno(stream.get()),off_t(rcache->logical_pos),SEEK_SET)>=0) {
+                        ssize_t count=0;
+                        do{count=::read(fileno(stream.get()),rcache->buf.data(),kReadAhead);}while(count<0 && errno==EINTR);
+                        if(count>=0){got=std::size_t(count);ok=true;}
+                    }
+#endif
+                    if(ok) {
+                        rcache->buf_off=rcache->logical_pos;
+                        rcache->buf_len=got;
+                        const std::size_t take=std::min<std::size_t>(size,got);
+                        if(take)std::memcpy(base+pointer,rcache->buf.data(),take);
+                        rcache->logical_pos+=take;
+                        done=U32(take);
+                    }
+                }
+            } else {
+                // Large bulk read (>128 KiB): sync OS position and read directly into guest flat_base.
+#ifdef _WIN32
+                const HANDLE h=reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stream.get())));
+                if(rcache->pos_valid) {
+                    LARGE_INTEGER li{}; li.QuadPart=std::int64_t(rcache->logical_pos);
+                    ::SetFilePointerEx(h,li,nullptr,FILE_BEGIN);
+                }
+                DWORD count=0;
+                ok=(::ReadFile(h,base+pointer,size,&count,nullptr)!=FALSE);
+                done=count;
+                if(ok && rcache->pos_valid)rcache->logical_pos+=done;
+                else if(!ok) {
+                    last_err=::GetLastError();
+                    if(ctx.fs_valid)memory.store(ctx.fs_base+0x34u,last_err,32);
+                }
+#else
+                if(rcache->pos_valid)::lseek(fileno(stream.get()),off_t(rcache->logical_pos),SEEK_SET);
+                ssize_t count=0;
+                do{count=::read(fileno(stream.get()),base+pointer,size);}while(count<0 && errno==EINTR);
+                ok=(count>=0);
+                if(ok){done=U32(count);if(rcache->pos_valid)rcache->logical_pos+=done;}
+#endif
+            }
+            memory.store(transferred,done,32);
+            ctx.r[EAX]=ok?1u:0u; ctx.r[ESP]+=24u; ctx.eip=ret; return true;
+        }
 #ifdef _WIN32
         DWORD count=0;
         const HANDLE h=reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stream.get())));
@@ -793,6 +881,7 @@ bool Process::try_fast_mt_api(Cpu& ctx,U32 eip,U32 thread_id,std::map<U32,U32>& 
     if((eip==fast_apis_.set_file_pointer || eip==fast_apis_.set_file_pointer_ex) && win32_) {
         const U32 handle=arg(0);
         std::shared_ptr<std::FILE> stream;
+        std::shared_ptr<Win32State::File::ReadCache> rcache;
         {
             std::shared_lock sl(win32_->files_mu);
             const auto it=win32_->files.find(handle);
@@ -800,6 +889,7 @@ bool Process::try_fast_mt_api(Cpu& ctx,U32 eip,U32 thread_id,std::map<U32,U32>& 
             const auto& f=it->second;
             if(f.pipe || !f.stream)return false;
             stream=f.stream;
+            rcache=f.read_cache;
         }
         const bool ex=(eip==fast_apis_.set_file_pointer_ex);
         const U32 method=ex?arg(4):arg(3);
@@ -820,22 +910,54 @@ bool Process::try_fast_mt_api(Cpu& ctx,U32 eip,U32 thread_id,std::map<U32,U32>& 
         const U32 ret=memory.load(ctx.r[ESP],32);
         std::uint64_t pos=0;
         bool ok=false;
+        if(rcache) {
+            std::lock_guard clk(rcache->mu);
+            if(method==0u && distance>=0) {
+                rcache->logical_pos=std::uint64_t(distance);
+                rcache->pos_valid=true;
+                pos=rcache->logical_pos;
+                ok=true;
+            } else if(method==1u && rcache->pos_valid &&
+                      (distance>=0 || std::uint64_t(-distance)<=rcache->logical_pos)) {
+                rcache->logical_pos=std::uint64_t(std::int64_t(rcache->logical_pos)+distance);
+                pos=rcache->logical_pos;
+                ok=true;
+            } else {
 #ifdef _WIN32
-        LARGE_INTEGER li{}, out_li{};
-        li.QuadPart=distance;
-        const HANDLE h=reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stream.get())));
-        ok=(::SetFilePointerEx(h,li,&out_li,method)!=FALSE);
-        if(ok)pos=std::uint64_t(out_li.QuadPart);
-        else {
-            last_err=::GetLastError();
-            if(ctx.fs_valid)memory.store(ctx.fs_base+0x34u,last_err,32);
-        }
+                LARGE_INTEGER li{}, out_li{};
+                li.QuadPart=distance;
+                const HANDLE h=reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stream.get())));
+                ok=(::SetFilePointerEx(h,li,&out_li,method)!=FALSE);
+                if(ok){pos=std::uint64_t(out_li.QuadPart);rcache->logical_pos=pos;rcache->pos_valid=true;}
+                else {
+                    last_err=::GetLastError();
+                    if(ctx.fs_valid)memory.store(ctx.fs_base+0x34u,last_err,32);
+                }
 #else
-        const int whence=(method==0u)?SEEK_SET:(method==1u?SEEK_CUR:SEEK_END);
-        const off_t res=::lseek(fileno(stream.get()),off_t(distance),whence);
-        ok=(res>=0);
-        if(ok)pos=std::uint64_t(res);
+                const int whence=(method==0u)?SEEK_SET:(method==1u?SEEK_CUR:SEEK_END);
+                const off_t res=::lseek(fileno(stream.get()),off_t(distance),whence);
+                ok=(res>=0);
+                if(ok){pos=std::uint64_t(res);rcache->logical_pos=pos;rcache->pos_valid=true;}
 #endif
+            }
+        } else {
+#ifdef _WIN32
+            LARGE_INTEGER li{}, out_li{};
+            li.QuadPart=distance;
+            const HANDLE h=reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stream.get())));
+            ok=(::SetFilePointerEx(h,li,&out_li,method)!=FALSE);
+            if(ok)pos=std::uint64_t(out_li.QuadPart);
+            else {
+                last_err=::GetLastError();
+                if(ctx.fs_valid)memory.store(ctx.fs_base+0x34u,last_err,32);
+            }
+#else
+            const int whence=(method==0u)?SEEK_SET:(method==1u?SEEK_CUR:SEEK_END);
+            const off_t res=::lseek(fileno(stream.get()),off_t(distance),whence);
+            ok=(res>=0);
+            if(ok)pos=std::uint64_t(res);
+#endif
+        }
         if(ex) {
             if(ok && high_or_out) {
                 memory.store(high_or_out,U32(pos),32);
