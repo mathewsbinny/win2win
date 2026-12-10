@@ -14,7 +14,7 @@
 namespace {
 unsigned checks=0;
 #define CHECK(x) do{if(!(x))throw std::runtime_error("GUI assertion failed: " #x);++checks;}while(0)
-constexpr wr::U32 Entry=0x401000, Callback=0x401010, Custom=WM_APP+21;
+constexpr wr::U32 Entry=0x401000, Callback=0x401010, Custom=WM_APP+21, HostPrivate=0x60;
 thread_local wr::Process* current=nullptr;
 enum class Mode {normal,fault_on_create,fault_on_custom,untranslated_on_resize};
 thread_local Mode mode=Mode::normal;
@@ -27,6 +27,7 @@ bool step(wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&){
     if(cpu.eip==Entry){cpu.eip=wr::pop(cpu,memory);return true;}
     if(cpu.eip!=Callback)return false;
     const auto message=memory.load(cpu.r[wr::ESP]+8,32);
+    if(message==HostPrivate)throw wr::GuestFault(wr::FaultKind::unsupported,cpu.eip,"host-private message reached guest WNDPROC");
     if(mode==Mode::untranslated_on_resize && message==WM_WINDOWPOSCHANGING)return false;
     if((mode==Mode::fault_on_create && message==WM_CREATE) || (mode==Mode::fault_on_custom && message==Custom))
         throw wr::GuestFault(wr::FaultKind::unsupported,cpu.eip,"deliberate WNDPROC fault");
@@ -93,6 +94,8 @@ void basic(){
     CHECK(invoke(p,"PeekMessageA",{msg,w.handle,Custom,Custom,PM_REMOVE})==1);
     CHECK(invoke(p,"DispatchMessageA",{msg})==54);
     CHECK(invoke(p,"PeekMessageA",{msg,w.handle,Custom,Custom,PM_REMOVE})==0);
+    CHECK(::PostMessageA(w.native(),HostPrivate,0,0));
+    CHECK(invoke(p,"PeekMessageA",{msg,w.handle,HostPrivate,HostPrivate,PM_REMOVE})==0);
     CHECK(p.memory.load(msg-4,32)==0x55667788);
     fault([&]{invoke(p,"PeekMessageA",{msg+4,w.handle,Custom,Custom,PM_REMOVE});},wr::FaultKind::memory);
     fault([&]{invoke(p,"SendMessageA",{w.handle,WM_COPYDATA,0,scratch});},wr::FaultKind::unsupported);
