@@ -3050,7 +3050,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
         return fault && fault->kind==FaultKind::fast_fail?std::bit_cast<int>(fast_fail_status):2;
     };
     try {
-        if(argc<2)throw std::runtime_error("usage: recompiled_program original.exe [--module helper.dll] [--root data-directory] [--profile-root profile-directory] [--capture-present-dir directory] [--capture-present-every N] [--worker-quantum N] [--budget N] [--wait-budget-ms N] [--guest-processor-count N] [--report report.json] [--trace-api symbol] [--first-hit ADDRESS] [--trace-indirect-site ADDRESS] [--progress-every N] [--diagnostics-ms N] [--run-hot-blocks] [--allow-write] [--allow-registry-write] [--guest-child child.exe compiled-runner.exe]");
+        if(argc<2)throw std::runtime_error("usage: recompiled_program original.exe [--module helper.dll] [--root data-directory] [--profile-root profile-directory] [--capture-present-dir directory] [--capture-present-every N] [--present-timing csv-file] [--worker-quantum N] [--budget N] [--wait-budget-ms N] [--guest-processor-count N] [--report report.json] [--trace-api symbol] [--first-hit ADDRESS] [--trace-indirect-site ADDRESS] [--progress-every N] [--diagnostics-ms N] [--run-hot-blocks] [--allow-write] [--allow-registry-write] [--guest-child child.exe compiled-runner.exe]");
         ProcessOptions options;options.image_name=std::filesystem::path(argv[1]).filename().string();options.command_line='"'+std::filesystem::path(argv[1]).filename().string()+'"';
         if(const char* fb=std::getenv("WIN2WIN_FALLBACK_INTERPRETER"); fb && fb[0]=='1' && fb[1]=='\0')
             options.fallback_interpreter=true;
@@ -3087,7 +3087,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                 continue;
             }
             if(n+1>=argc)throw std::runtime_error("missing option value");const std::string value=argv[++n];
-            if(arg=="--root")options.data_root=value;else if(arg=="--profile-root")options.profile_root=value;else if(arg=="--capture-present-dir")options.capture_present_dir=value;else if(arg=="--log-missed-seeds")options.missed_seeds_log=value;else if(arg=="--report")report_path=value;else if(arg=="--command-line")options.command_line=value;else if(arg=="--save-snapshot")options.save_snapshot_path=value;else if(arg=="--load-snapshot")options.load_snapshot_path=value;else if(arg=="--snapshot-before-api")options.snapshot_before_api=value;
+            if(arg=="--root")options.data_root=value;else if(arg=="--profile-root")options.profile_root=value;else if(arg=="--capture-present-dir")options.capture_present_dir=value;else if(arg=="--present-timing")options.present_timing_path=value;else if(arg=="--log-missed-seeds")options.missed_seeds_log=value;else if(arg=="--report")report_path=value;else if(arg=="--command-line")options.command_line=value;else if(arg=="--save-snapshot")options.save_snapshot_path=value;else if(arg=="--load-snapshot")options.load_snapshot_path=value;else if(arg=="--snapshot-before-api")options.snapshot_before_api=value;
             else if(arg=="--hotspot") {
                 const auto eq=value.find('=');
                 if(eq==std::string::npos || eq==0 || eq+1>=value.size())
