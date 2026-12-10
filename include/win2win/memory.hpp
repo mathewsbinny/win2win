@@ -250,6 +250,27 @@ public:
         return true;
     }
     bool has_flat_arena() const noexcept { return flat_arena_!=nullptr; }
+    U32 find_free_region(U32 min_base,U32 max_end,U32 length,U32 align=65536u) {
+        if(!length || align==0 || (align&(align-1u))!=0 || min_base>=max_end)return 0;
+        auto guard=lock();
+        const auto align_up=[align](std::uint64_t v)->std::uint64_t {
+            return (v+align-1u)&~std::uint64_t(align-1u);
+        };
+        std::uint64_t cand=align_up(min_base);
+        auto it=regions_.upper_bound(U32(std::min<std::uint64_t>(cand,0xffffffffull)));
+        if(it!=regions_.begin()) {
+            const auto prev=std::prev(it);
+            const std::uint64_t prev_end=std::uint64_t(prev->first)+prev->second.size;
+            if(prev_end>cand)cand=align_up(prev_end);
+        }
+        for(;it!=regions_.end();++it) {
+            if(cand+length>max_end)return 0;
+            if(cand+length<=it->first)return U32(cand);
+            const std::uint64_t reg_end=std::uint64_t(it->first)+it->second.size;
+            if(reg_end>cand)cand=align_up(reg_end);
+        }
+        return (cand+length<=max_end)?U32(cand):0u;
+    }
     std::uint8_t* flat_base() const noexcept { return flat_arena_; }
     const std::uint8_t* flat_perms() const noexcept { return flat_perms_; }
     std::uint8_t* flat_perms_mut() const noexcept { return flat_perms_; }
