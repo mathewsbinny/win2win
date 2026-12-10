@@ -40,6 +40,10 @@ struct ProcessOptions {
     bool allow_registry_write{false};
     bool run_hot_blocks{false};
     bool multithreaded{false};
+    bool fallback_interpreter{false};
+    bool offline{false};
+    bool fast_bink{false};
+    std::filesystem::path missed_seeds_log;
     std::set<std::string> trace_apis;
     std::set<U32> first_hit_addresses;
     std::set<U32> indirect_trace_sites;
@@ -220,6 +224,9 @@ private:
     void record_fault(GuestFault& fault,const Api* api=nullptr,std::uint64_t sequence=0) const;
     unsigned step_guest(std::optional<U32>& previous_pc,const char* failure,
                         std::optional<U32> callback_entry={},bool allow_hot_block=false,unsigned max_steps=1);
+    std::set<U32> missed_seeds_;
+    std::uint64_t fallback_interpreted_instructions_{};
+    bool try_fallback_interpret(Cpu& context,U32 pc,std::uint64_t& rem_budget);
     void record_guest_instruction(U32 pc);
     void run_tls_callbacks(U32 reason);
     void run_tls_callbacks(U32 module,U32 callbacks,U32 reason);

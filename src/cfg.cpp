@@ -926,7 +926,173 @@ std::vector<std::pair<Address,Address>> data_callback_targets(const Image& image
     return results;
 }
 
-Graph discover(const Image& image,Address entry,std::size_t budget,bool include_image_roots,const std::set<Address>& extra_roots,bool discover_object_tables,bool discover_data_tables) {
+bool speculative_opcode_allowed(const Instruction& ins) {
+    if(ins.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR)return false;
+    switch(ins.decoded.mnemonic) {
+    case ZYDIS_MNEMONIC_AAA: case ZYDIS_MNEMONIC_AAD: case ZYDIS_MNEMONIC_AAM: case ZYDIS_MNEMONIC_AAS:
+    case ZYDIS_MNEMONIC_ARPL: case ZYDIS_MNEMONIC_BOUND: case ZYDIS_MNEMONIC_CLI: case ZYDIS_MNEMONIC_STI:
+    case ZYDIS_MNEMONIC_DAA: case ZYDIS_MNEMONIC_DAS: case ZYDIS_MNEMONIC_HLT: case ZYDIS_MNEMONIC_IN:
+    case ZYDIS_MNEMONIC_OUT: case ZYDIS_MNEMONIC_INSB: case ZYDIS_MNEMONIC_INSW: case ZYDIS_MNEMONIC_INSD:
+    case ZYDIS_MNEMONIC_OUTSB: case ZYDIS_MNEMONIC_OUTSW: case ZYDIS_MNEMONIC_OUTSD:
+    case ZYDIS_MNEMONIC_IRET: case ZYDIS_MNEMONIC_IRETD: case ZYDIS_MNEMONIC_INTO:
+    case ZYDIS_MNEMONIC_LDS: case ZYDIS_MNEMONIC_LES: case ZYDIS_MNEMONIC_LFS:
+    case ZYDIS_MNEMONIC_LGS: case ZYDIS_MNEMONIC_LSS: case ZYDIS_MNEMONIC_INT1:
+    case ZYDIS_MNEMONIC_SALC: case ZYDIS_MNEMONIC_ENTER:
+        return false;
+    case ZYDIS_MNEMONIC_INT:
+        return ins.decoded.operand_count_visible>=1 && ins.operands[0].type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+               ins.operands[0].imm.value.u==3;
+    default:
+        return true;
+    }
+}
+
+// Trial-decodes the transitive direct-CFG closure of a heuristic candidate seed
+// against the committed Graph without mutating g or emitting diagnostics.
+// Rejects any seed that decodes invalidly, hits unbacked bytes, uses unsupported
+// privileged/BCD opcodes, or overlaps any committed or trial instruction.
+bool validate_speculative_seed(const Image& image,const Decoder& decoder,const Graph& g,
+                               Address seed,std::size_t remaining_budget) {
+    if(g.instructions.contains(seed))return false;
+    std::map<Address,std::uint8_t> trial; // address -> decoded length
+    std::vector<Address> stack;
+    stack.push_back(seed);
+    const std::size_t max_trial=std::min<std::size_t>(remaining_budget,65536u);
+    while(!stack.empty()) {
+        const Address a=stack.back();
+        stack.pop_back();
+        if(g.instructions.contains(a) || trial.contains(a))continue;
+        if(trial.size()>=max_trial)return false;
+        const auto g_succ=g.instructions.lower_bound(a);
+        if(g_succ!=g.instructions.begin()) {
+            const auto& p=std::prev(g_succ)->second;
+            if(std::uint64_t(p.address)+p.decoded.length>a)return false;
+        }
+        const auto t_succ=trial.lower_bound(a);
+        if(t_succ!=trial.begin()) {
+            const auto prev=std::prev(t_succ);
+            if(std::uint64_t(prev->first)+prev->second>a)return false;
+        }
+        const auto bytes=image.code(a);
+        if(bytes.empty())return false;
+        const auto decoded=decoder.decode(bytes,a);
+        if(!decoded || !speculative_opcode_allowed(*decoded))return false;
+        const auto end=std::uint64_t(a)+decoded->decoded.length;
+        if(g_succ!=g.instructions.end() && end>g_succ->first)return false;
+        if(t_succ!=trial.end() && end>t_succ->first)return false;
+        trial.emplace(a,std::uint8_t(decoded->decoded.length));
+        const Address next=decoded->next();
+        if(decoded->flow==Flow::normal) {
+            stack.push_back(next);
+        } else if(decoded->flow==Flow::call || decoded->flow==Flow::conditional) {
+            stack.push_back(next);
+            if(decoded->target)stack.push_back(*decoded->target);
+        } else if(decoded->flow==Flow::jump && decoded->target) {
+            stack.push_back(*decoded->target);
+        }
+    }
+    return !trial.empty();
+}
+
+std::vector<std::pair<Address,Address>> rtti_and_rdata_vtable_targets(const Image& image,const Decoder& decoder,
+                                                                      const std::set<Address>& loader_slots) {
+    const auto& b=image.bytes;
+    const auto read_u32=[&](std::size_t off)->Address {
+        return Address(b[off])|(Address(b[off+1])<<8)|(Address(b[off+2])<<16)|(Address(b[off+3])<<24);
+    };
+    const auto is_clean_code_ptr=[&](Address target)->bool {
+        if((target&15u)!=0 || (target&0xffffu)==0 || image.code(target).empty())return false;
+        if(target>image.base) {
+            const auto prev=image.offset(target-1,1);
+            if(!prev)return false;
+            const auto pb=b[*prev];
+            if(pb!=0xcc && pb!=0xc3 && pb!=0x90)return false;
+        }
+        return decoder.decode(image.code(target),target).has_value();
+    };
+    std::vector<std::pair<Address,Address>> results;
+    std::set<Address> seen;
+    for(const auto& sec:image.sections) {
+        // Read-only initialized non-executable sections (.rdata)
+        if((sec.characteristics&0x20000000u) || (sec.characteristics&0x80000000u) || sec.raw_size<8)continue;
+        const std::size_t limit=std::min<std::size_t>(sec.raw_size,b.size()-std::min<std::size_t>(sec.raw_offset,b.size()));
+        // Pass 1: MSVC RTTICompleteObjectLocator -> vtable runs
+        for(std::size_t off=0;off+8<=limit;off+=4) {
+            const Address col_va=read_u32(sec.raw_offset+off);
+            const auto col_off=image.offset(col_va,20);
+            if(!col_off)continue;
+            if(read_u32(*col_off)!=0)continue; // signature == 0 for 32-bit MSVC RTTI
+            const Address td_va=read_u32(*col_off+12);
+            const Address chd_va=read_u32(*col_off+16);
+            const auto td_off=image.offset(td_va,12);
+            if(!td_off || !image.offset(chd_va,16))continue;
+            if(b[*td_off+8]!='.' || b[*td_off+9]!='?')continue;
+            for(std::size_t voff=off+4;voff+4<=limit;voff+=4) {
+                const Address slot=image.base+sec.rva+Address(voff);
+                if(loader_slots.contains(slot))break;
+                const Address target=read_u32(sec.raw_offset+voff);
+                if(image.code(target).empty() || !decoder.decode(image.code(target),target))break;
+                if(seen.insert(target).second)results.emplace_back(slot,target);
+            }
+        }
+        // Pass 2: Clean >= 2 consecutive 16-byte-aligned .text function-pointer runs (/GR- vtables)
+        std::vector<std::pair<Address,Address>> run;
+        for(std::size_t off=0;off+4<=limit;off+=4) {
+            const Address slot=image.base+sec.rva+Address(off);
+            const Address target=read_u32(sec.raw_offset+off);
+            if(!loader_slots.contains(slot) && is_clean_code_ptr(target)) {
+                run.emplace_back(slot,target);
+            } else {
+                if(run.size()>=2) {
+                    for(const auto& item:run)
+                        if(seen.insert(item.second).second)results.push_back(item);
+                }
+                run.clear();
+            }
+        }
+        if(run.size()>=2) {
+            for(const auto& item:run)
+                if(seen.insert(item.second).second)results.push_back(item);
+        }
+    }
+    return results;
+}
+
+std::vector<Address> linear_prologue_targets(const Image& image,const Graph& g) {
+    const auto& b=image.bytes;
+    std::vector<Address> results;
+    for(const auto& sec:image.sections) {
+        if(!(sec.characteristics&0x20000000u) || sec.raw_size<16)continue;
+        const std::size_t limit=std::min<std::size_t>(sec.raw_size,b.size()-std::min<std::size_t>(sec.raw_offset,b.size()));
+        const Address base_va=image.base+sec.rva;
+        for(std::size_t off=0;off+3<limit;off+=16) {
+            const Address va=base_va+Address(off);
+            if((va&15u)!=0 || g.instructions.contains(va))continue;
+            if(off>0) {
+                const auto pb=b[sec.raw_offset+off-1];
+                if(pb!=0xcc && pb!=0x90 && pb!=0xc3)continue;
+            }
+            const auto b0=b[sec.raw_offset+off];
+            const auto b1=b[sec.raw_offset+off+1];
+            const auto b2=b[sec.raw_offset+off+2];
+            if(b0==0xcc || b0==0x00 || b0==0x90)continue;
+            // Standard MSVC/GCC x86 function prologues:
+            const bool is_prolog=
+                (b0==0x55 && b1==0x8b && b2==0xec) ||                     // push ebp; mov ebp, esp
+                (b0==0x83 && b1==0xec) ||                                 // sub esp, imm8
+                (b0==0x81 && b1==0xec) ||                                 // sub esp, imm32
+                (b0==0x6a && b1==0xff && b2==0x68) ||                     // push -1; push eh_handler
+                ((b0==0x53 || b0==0x56 || b0==0x57) &&                    // push ebx/esi/edi; ...
+                 (b1==0x53 || b1==0x55 || b1==0x56 || b1==0x57 || b1==0x8b || b1==0x83 || b1==0x81 || b1==0x8d)) ||
+                (b0==0x51 && (b1==0x53 || b1==0x55 || b1==0x56 || b1==0x57 || b1==0x8b)) || // push ecx; ...
+                (b0==0x8b && (b1==0x44 || b1==0x4c || b1==0x54 || b1==0x41 || b1==0x01));   // mov reg, [esp/ecx+...]
+            if(is_prolog)results.push_back(va);
+        }
+    }
+    return results;
+}
+
+Graph discover(const Image& image,Address entry,std::size_t budget,bool include_image_roots,const std::set<Address>& extra_roots,bool discover_object_tables,bool discover_data_tables,bool discover_rtti,bool discover_prologues) {
     if (image.code(entry).empty()) throw std::runtime_error("seed is not file-backed executable code: "+hex(entry));
     if(!budget)throw std::runtime_error("instruction budget must be positive");
     Graph g;g.entry=entry;g.roots.insert(entry);
@@ -959,6 +1125,8 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
     bool forwarded_callbacks_scanned=false;
     bool reloc_scanned=false;
     bool data_callbacks_scanned=false;
+    bool rtti_scanned=false;
+    bool prologues_scanned=false;
     for(;;) {
     while(!work.empty()) {
         if(g.instructions.size()>=budget){g.budget_exhausted=true;g.diagnostics.push_back("instruction budget exhausted; pending targets="+std::to_string(work.size()));break;}
@@ -1271,16 +1439,92 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
     if(!added && discover_data_tables && !data_callbacks_scanned) {
         data_callbacks_scanned=true;
         for(const auto& [slot,target]:data_callback_targets(image,decoder,loader_slots)) {
-            if(g.instructions.contains(target))continue;
-            const auto next=g.instructions.upper_bound(target);
-            if(next!=g.instructions.begin()) {
-                const auto& previous=std::prev(next)->second;
-                if(previous.address!=target && previous.next()>target)continue;
-            }
+            if(g.instructions.size()>=budget)break;
+            if(!validate_speculative_seed(image,decoder,g,target,budget-g.instructions.size()))continue;
             leaders.insert(target);
             g.function_candidates.insert(target);
             edge(g.entry,target,"data_callback_candidate",hex(slot));
             added=true;
+            // Drain immediately so subsequent speculative seeds see committed instructions.
+            while(!work.empty() && g.instructions.size()<budget) {
+                const auto sa=work.top();work.pop();
+                auto succ=g.instructions.lower_bound(sa);
+                if(succ!=g.instructions.end() && succ->first==sa)continue;
+                if(succ!=g.instructions.begin() && std::uint64_t(std::prev(succ)->second.address)+std::prev(succ)->second.decoded.length>sa)continue;
+                const auto sb=image.code(sa);
+                if(sb.empty())continue;
+                auto sd=decoder.decode(sb,sa);
+                if(!sd)continue;
+                if(succ!=g.instructions.end() && std::uint64_t(sa)+sd->decoded.length>succ->first)continue;
+                const auto si=*sd;g.instructions.emplace(sa,std::move(*sd));
+                const auto snext=si.next();
+                if(si.flow==Flow::normal){edge(sa,snext,"fallthrough");continue;}
+                if(si.flow==Flow::ret){edge(sa,{},"return");continue;}
+                if(si.flow==Flow::stop){edge(sa,{},"stop",si.text);continue;}
+                if(si.flow==Flow::call || si.flow==Flow::conditional){leaders.insert(snext);edge(sa,snext,si.flow==Flow::call?"call_continuation":"branch_not_taken");}
+                if(si.target){leaders.insert(*si.target);edge(sa,si.target,si.flow==Flow::call?"call_direct":si.flow==Flow::conditional?"branch_taken":"jump_direct");if(si.flow==Flow::call && !image.code(*si.target).empty())g.function_candidates.insert(*si.target);}
+                else edge(sa,{},si.flow==Flow::call?"call_indirect":"jump_indirect",si.text);
+            }
+        }
+    }
+    if(!added && discover_rtti && !rtti_scanned) {
+        rtti_scanned=true;
+        for(const auto& [slot,target]:rtti_and_rdata_vtable_targets(image,decoder,loader_slots)) {
+            if(g.instructions.size()>=budget)break;
+            if(!validate_speculative_seed(image,decoder,g,target,budget-g.instructions.size()))continue;
+            leaders.insert(target);
+            g.function_candidates.insert(target);
+            edge(g.entry,target,"rtti_vtable_candidate",hex(slot));
+            added=true;
+            while(!work.empty() && g.instructions.size()<budget) {
+                const auto sa=work.top();work.pop();
+                auto succ=g.instructions.lower_bound(sa);
+                if(succ!=g.instructions.end() && succ->first==sa)continue;
+                if(succ!=g.instructions.begin() && std::uint64_t(std::prev(succ)->second.address)+std::prev(succ)->second.decoded.length>sa)continue;
+                const auto sb=image.code(sa);
+                if(sb.empty())continue;
+                auto sd=decoder.decode(sb,sa);
+                if(!sd)continue;
+                if(succ!=g.instructions.end() && std::uint64_t(sa)+sd->decoded.length>succ->first)continue;
+                const auto si=*sd;g.instructions.emplace(sa,std::move(*sd));
+                const auto snext=si.next();
+                if(si.flow==Flow::normal){edge(sa,snext,"fallthrough");continue;}
+                if(si.flow==Flow::ret){edge(sa,{},"return");continue;}
+                if(si.flow==Flow::stop){edge(sa,{},"stop",si.text);continue;}
+                if(si.flow==Flow::call || si.flow==Flow::conditional){leaders.insert(snext);edge(sa,snext,si.flow==Flow::call?"call_continuation":"branch_not_taken");}
+                if(si.target){leaders.insert(*si.target);edge(sa,si.target,si.flow==Flow::call?"call_direct":si.flow==Flow::conditional?"branch_taken":"jump_direct");if(si.flow==Flow::call && !image.code(*si.target).empty())g.function_candidates.insert(*si.target);}
+                else edge(sa,{},si.flow==Flow::call?"call_indirect":"jump_indirect",si.text);
+            }
+        }
+    }
+    if(!added && discover_prologues && !prologues_scanned) {
+        prologues_scanned=true;
+        for(const auto target:linear_prologue_targets(image,g)) {
+            if(g.instructions.size()>=budget)break;
+            if(!validate_speculative_seed(image,decoder,g,target,budget-g.instructions.size()))continue;
+            leaders.insert(target);
+            g.function_candidates.insert(target);
+            edge(g.entry,target,"linear_prologue_candidate",hex(target));
+            added=true;
+            while(!work.empty() && g.instructions.size()<budget) {
+                const auto sa=work.top();work.pop();
+                auto succ=g.instructions.lower_bound(sa);
+                if(succ!=g.instructions.end() && succ->first==sa)continue;
+                if(succ!=g.instructions.begin() && std::uint64_t(std::prev(succ)->second.address)+std::prev(succ)->second.decoded.length>sa)continue;
+                const auto sb=image.code(sa);
+                if(sb.empty())continue;
+                auto sd=decoder.decode(sb,sa);
+                if(!sd)continue;
+                if(succ!=g.instructions.end() && std::uint64_t(sa)+sd->decoded.length>succ->first)continue;
+                const auto si=*sd;g.instructions.emplace(sa,std::move(*sd));
+                const auto snext=si.next();
+                if(si.flow==Flow::normal){edge(sa,snext,"fallthrough");continue;}
+                if(si.flow==Flow::ret){edge(sa,{},"return");continue;}
+                if(si.flow==Flow::stop){edge(sa,{},"stop",si.text);continue;}
+                if(si.flow==Flow::call || si.flow==Flow::conditional){leaders.insert(snext);edge(sa,snext,si.flow==Flow::call?"call_continuation":"branch_not_taken");}
+                if(si.target){leaders.insert(*si.target);edge(sa,si.target,si.flow==Flow::call?"call_direct":si.flow==Flow::conditional?"branch_taken":"jump_direct");if(si.flow==Flow::call && !image.code(*si.target).empty())g.function_candidates.insert(*si.target);}
+                else edge(sa,{},si.flow==Flow::call?"call_indirect":"jump_indirect",si.text);
+            }
         }
     }
     if(!added)break;

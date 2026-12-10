@@ -125,7 +125,8 @@ std::string import_report(const wr::Image& image,std::span<const wr::LiftedImage
 }
 
 void discover_modules(wr::Graph& graph,std::span<const wr::LiftedImage> modules,std::size_t budget,bool object_tables,
-                      const std::set<wr::Address>& seeds,std::vector<wr::CoverageImage>* report=nullptr,bool data_tables=false) {
+                      const std::set<wr::Address>& seeds,std::vector<wr::CoverageImage>* report=nullptr,bool data_tables=false,
+                      bool rtti_tables=false,bool prologues=false) {
     for(const auto& module:modules) {
         const auto& image=module.image;
         wr::CoverageImage status{module.name,module.sha256,image.base,image.size,true,true,false};
@@ -144,7 +145,7 @@ void discover_modules(wr::Graph& graph,std::span<const wr::LiftedImage> modules,
         }
         const auto start=image.entry==image.base?*image.exports.begin():image.entry;
         const std::set<wr::Address> module_seeds(seeds.lower_bound(image.base),seeds.lower_bound(image.base+image.size));
-        auto dll=wr::discover(image,start,budget-graph.instructions.size(),true,module_seeds,object_tables,data_tables);
+        auto dll=wr::discover(image,start,budget-graph.instructions.size(),true,module_seeds,object_tables,data_tables,rtti_tables,prologues);
         status.budget_exhausted=dll.budget_exhausted;
         if(report)report->push_back(std::move(status));
         graph.budget_exhausted|=dll.budget_exhausted;
@@ -165,7 +166,7 @@ int main(int argc,char** argv) {
         if(argc<3){std::cerr<<"usage: win2win analyze|cfg|lift|dump-image|coverage|imports|project <input.exe> [output] [--entry 0xVA] [--max-instructions N] [--name identifier] [--entry-only] [--discover-object-tables] [--seed 0xVA] [--seed-file path] [--hot-block 0xVA] [--trap-unsupported] [--module helper.dll]\n";return 2;}
         const std::string command=argv[1];
         if(command!="analyze" && command!="cfg" && command!="lift" && command!="dump-image" && command!="coverage" && command!="imports" && command!="project")throw std::runtime_error("unknown command");
-        const auto image=wr::Image::load(argv[2]);auto entry=image.entry;std::uint32_t budget=1000000;bool image_roots=true,partial=false,object_tables=false,data_tables=false;
+        const auto image=wr::Image::load(argv[2]);auto entry=image.entry;std::uint32_t budget=1000000;bool image_roots=true,partial=false,object_tables=false,data_tables=false,rtti_tables=false,prologues=false;
         std::string output,name="recompiled";std::set<wr::Address> seeds,hot_entries;
         std::vector<std::filesystem::path> module_paths;
         for(int n=3;n<argc;++n) {
@@ -176,6 +177,9 @@ int main(int argc,char** argv) {
             if(arg=="--entry-only"){image_roots=false;continue;}
             if(arg=="--discover-object-tables"){object_tables=true;continue;}
             if(arg=="--discover-data-tables"){data_tables=true;continue;}
+            if(arg=="--discover-rtti"){rtti_tables=true;continue;}
+            if(arg=="--discover-prologues"){prologues=true;continue;}
+            if(arg=="--discover-all"){object_tables=true;data_tables=true;rtti_tables=true;prologues=true;continue;}
             if(arg=="--entry" || arg=="--max-instructions" || arg=="--name" || arg=="--seed" || arg=="--seed-file" || arg=="--hot-block" || arg=="--module") {
                 if(n+1>=argc)throw std::runtime_error("option requires a value: "+arg);
                 const std::string value=argv[++n];
@@ -221,20 +225,20 @@ int main(int argc,char** argv) {
             const auto base=module.image.base;
             primary_seeds.erase(primary_seeds.lower_bound(base),primary_seeds.lower_bound(base+module.image.size));
         }
-        auto g=wr::discover(image,entry,budget,image_roots,primary_seeds,object_tables,data_tables);
+        auto g=wr::discover(image,entry,budget,image_roots,primary_seeds,object_tables,data_tables,rtti_tables,prologues);
         if(command=="coverage") {
             std::vector<wr::CoverageImage> images;
             if(!modules.empty()) {
                 images.push_back({wr::pe_module_name(argv[2]),wr::sha256(image.bytes),image.base,image.size,
                                   false,true,g.budget_exhausted});
-                discover_modules(g,modules,budget,object_tables,seeds,&images,data_tables);
+                discover_modules(g,modules,budget,object_tables,seeds,&images,data_tables,rtti_tables,prologues);
             }
             write_report(output,wr::coverage_json(g,images));
             return g.budget_exhausted?3:0;
         }
         if(command=="cfg") {const auto text=g.json(image);write_report(output,text);return g.budget_exhausted?3:0;}
         if(command=="project") {
-            discover_modules(g,modules,budget,object_tables,seeds,nullptr,data_tables);
+            discover_modules(g,modules,budget,object_tables,seeds,nullptr,data_tables,rtti_tables,prologues);
             wr::emit_project(image,g,output,partial,modules,hot_entries);
             std::cout<<"generated native project with "<<g.instructions.size()<<" admitted instructions\n";
             return 0;

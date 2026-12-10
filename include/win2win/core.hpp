@@ -94,7 +94,7 @@ struct Graph {
     bool budget_exhausted{};
     std::string json(const Image& image) const;
 };
-Graph discover(const Image& image, Address entry, std::size_t budget=1000000, bool include_image_roots=true,const std::set<Address>& extra_roots={},bool discover_object_tables=false,bool discover_data_tables=false);
+Graph discover(const Image& image, Address entry, std::size_t budget=1000000, bool include_image_roots=true,const std::set<Address>& extra_roots={},bool discover_object_tables=false,bool discover_data_tables=false,bool discover_rtti=false,bool discover_prologues=false);
 std::string emit_cpp(const Graph& graph, const std::string& name="recompiled",bool partial=false);
 struct CoverageImage {
     std::string name,sha256;
