@@ -1,40 +1,22 @@
-# Current status (2026-12-09)
+# Current status (2026-12-10)
 
-Windows x64 is the primary target. A private target-derived executable has been
-generated, linked, and inspected as AMD64/PE32+. It was generated without partial
-mode; target binaries and identifying build details remain local.
+Windows x64 is the primary target. A private target-derived executable (`BFBC2Game Recompiled.exe`) has been generated, linked, and inspected as AMD64/PE32+ without partial mode; target binaries and identifying build details remain local.
 
-Actual private-target execution on native Windows now reaches and interactively
-navigates the **live Battlefield: Bad Company 2 Main Menu** across all top-level
-tabs, submenus, persistent settings, and Vietnam DLC modal, and enters **Mission
-1 ("Operation Aurora")** level loading (full playable 3D gameplay is not yet
-claimed). The latest completed BFBC2 checkpoint (Checkpoint 1777: **`24,166`
-validated seeds** across `BFBC2Game.exe` + `binkw32.dll`, **`2,759,043` admitted
-instructions** with **`0` unsupported sites** and **`0` diagnostics**) creates a
-native window in **3–6 s**, reaches its first live D3D11
-`IDXGISwapChain::Present` in **22–28 s** (**~38× faster** than pre-Tier-1),
-clears `LOADING` in **2.2–3.0 min** under **`--multithreaded`**, decodes and
-renders **both full-screen `1024×768` Bink HD intro movies** (`ea_logo_hd.res`:
-`EA™` → `DICE™` → `FROSTBITE™`, and `dolby_hd.res`: `DD DOLBY DIGITAL`) entirely
-through statically recompiled `binkw32.dll` + `BFBC2Game.exe`, renders the full
-`BATTLEFIELD: BAD COMPANY 2` title screen, and runs the **live, interactive
-Scaleform GFx Main Menu** across **63.82 billion translated guest instructions**
-(**80,452** D3D11 `Draw` calls) with **zero crashes, deadlocks, or data races**
-in both cooperative and **`--multithreaded`** modes. Live mouse interaction has
-been visually and functionally verified through **`OPTIONS → SETTINGS`**
-(including live **`COLOR BLIND`** checkbox toggle persisted to
-`GameSettings.ini` as `ColorBlindMode=1` alongside `settings.ini` and
-`GameSettings.bin` in `--profile-root`), **`OPTIONS → ON FOOT`** (full keyboard/
-mouse/joystick keybindings table), **`EXTRAS → CREDITS`**, **`MULTIPLAYER`**
-dropdown (zero hangs under `WIN2WIN_OFFLINE=1`), **`> VIETNAM`** DLC modal
-(`CONNECTING` + `> CANCEL`), and **`SINGLEPLAYER → NEW CAMPAIGN → SELECT
-DIFFICULTY → > START`** entering **Operation Aurora** (`59.96B` instructions,
-`53,859` D3D11 `Draw`s, `916` `CreateTexture2D`s; cleared `0x00adfb30` and
-reached `.data` callback `0x00c702e0`, with `+563` `.data` callback &
-`Frostbite::Server` seeds validated for Checkpoint 1778).
+Actual private-target execution on native Windows now reaches, interactively navigates, and plays through:
+1. **Live Battlefield: Bad Company 2 Main Menu** across all top-level tabs, submenus, persistent settings (`COLOR BLIND` persisted to `GameSettings.ini` in `--profile-root`), `OPTIONS → ON FOOT`, `EXTRAS → CREDITS`, `MULTIPLAYER` (offline-safe under `--offline`), and `> VIETNAM` DLC modal.
+2. **Live 3D real-time D3D11 rendering of Mission 1 ("Operation Aurora" / `sp_01`)** on `BFBC2Game Recompiled.exe` (Checkpoint 1781: **`4,732,708` admitted instructions**, **`481.2 MB` single standalone `.exe`**, **4.83× smaller** than Checkpoint 1780's `2,322 MB` across 3 DLL shards):
+   - Opens live Win32 window in **`3.0 s`**, first D3D11 `IDXGISwapChain::Present` in **`9.0 s`**, Main Menu transition in **`51.1 s`**, clicks `SINGLEPLAYER → NEW CAMPAIGN → > START` at **`175.4 s`**, completes `sp_01` level load and renders the **live 3D Operation Aurora 1944 boat infiltration scene** (`bright=81.7%`, `nonzero=100.0%`, full skeletal animation, normal-mapped uniforms, lighting, ocean/clouds, `SAVING_` HUD, and opening dialogue subtitle *"Hey, you missed a spot, Wyatt."*) across **`281.3M` native instructions** and **`12.5M` API calls**, exiting cleanly via `WM_CLOSE` with **`exit_code = 0`** and **zero faults**.
+   - Whole-function Unicorn differential verification passed **`5,123 / 5,136` vectors (99.75%) across 1,200 real BFBC2 functions** (0 Win2Win codegen bugs; remaining 13 diffs verified QEMU softfloat vs. x86 hardware) and **`366 / 366` (100%)** on Checkpoint 1781 (`--function-lift --fast-codegen` + `WIN2WIN_HW_FAULT_MEM=ON` + `WIN2WIN_FAST_AVX2=ON`).
+   - Checkpoint 1782 (`4,781,198` admitted instructions, `+48,490` promoted statically from Operation Aurora's `missed_seeds_1779.txt`, plus O(1) inline-cached vtable dispatch and inline `--fast-x87`) is emitted with `0` diagnostics and compiling.
 
 ## Recent architecture, CFG, and runtime improvements
 
+- **Latest performance & runtime milestones (`68c0786`):**
+  - *`--fast-codegen` (`97337e0`, `2cc6efa`, `2779202`):* Opt-in mode for `--function-lift` emitting once-per-function `exec_epoch`-gated verification (including cross-page owned-page `verify_code_slow` caching), straight-line fallthrough with zero per-instruction `last_pc`/budget bookkeeping, and back-edge/call/ret-only slice checks — cutting BFBC2's compiled binary size **4.83×** (`2,322 MB` → `481.2 MB` single `.exe`) and fixing 8/16-bit `CMP`/`TEST`+`Jcc` flag-fusion operand masking (`904ea62`).
+  - *O(1) direct-indexed dispatch + 1-slot indirect-call inline cache (`68c0786`):* `wr_lookup_fn()` resolves 16-byte-aligned function entries in O(1) via a lazily initialized 4-byte slot table, and indirect `CALL` sites in `--function-lift --fast-codegen` use a thread-local 1-slot inline cache (`_ic_va == s.eip`) to stay in host registers across C++ vtable calls.
+  - *Opt-in inline `--fast-x87` (`68c0786`):* [fp_fast.hpp](file:///c:/Programming/Projects/win2win/include/win2win/fp_fast.hpp) lowers hot x87 ops (`fld`/`fstp`/`fadd*`/`fsub*`/`fmul*`/`fdiv*`/`fchs`/`fabs`/`fsqrt`/`fxch`/`fcom*`/`fnstsw ax`) directly to inline IEEE-754 `double` helpers without `FullCpuScope`, `m.lock()`, or MASM call-outs while maintaining exact FXSAVE binary compatibility.
+  - *64-bit host-backed runtime & I/O (`79f5174`, `e22f79e`, `bc62889`):* Streaming RFC 1950/1951 `zlib` `inflate()` hotspot with 9-bit fast Huffman tables and 32 KiB sliding windows in 64-bit host RAM; lock-free zero-copy `ReadFile`/`SetFilePointer(Ex)` with per-file 256 KiB 64-bit host read-ahead caches; pooled 32-bit flat-arena transfer windows for D3D11 `Map`/`Unmap` (skipping initial GPU→guest readback on `D3D11_MAP_WRITE_DISCARD`) and DirectSound `Lock`/`Unlock`; O(1) `Direct3D11::wrap()` reverse index and O(1) 64 KiB Heap slab sub-allocator + `/LARGEADDRESSAWARE` 3.5 GiB guest VA support (`5ccb2c5`).
+  - *Snapshot & packaging polish (`6a12224`, `57a23c1`):* `W2WPROC2` snapshots serialize full heap slab/bucket/freelist metadata; generated executables are named `<InputStem> Recompiled.exe` (e.g., `BFBC2Game Recompiled.exe`) with `/bigobj` enabled automatically on MSVC.
 - **Architectural milestones (1-shot whole-binary lifting, native-speed runtime, semantic export):**
   - *Multi-signal CFG discovery & speculative overlap sandbox (`src/cfg.cpp`):*
     `--discover-rtti`, `--discover-data-tables`, `--discover-prologues`, and
