@@ -3078,6 +3078,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                         if(slice_step) {
                             PageSliceRun slice{};
                             slice.limit=process->guest_hook_on_page(process->cpu.eip)?1u:unsigned(std::min<std::uint64_t>(rem,256u));
+                            slice.allow_cross_page=dc.stubs.empty();
                             // Instruction 0 of a slice does not decrement `rem` inside slice_step;
                             // instructions 1..limit-1 decrement `rem` once each (total == slice.completed).
                             --rem;
