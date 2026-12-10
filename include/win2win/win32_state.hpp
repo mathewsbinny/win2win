@@ -9,6 +9,7 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <shared_mutex>
 #include <string_view>
 namespace wr {
 inline constexpr U32 guest_handle_protect_flag = 2;
@@ -64,6 +65,7 @@ struct Win32State {
     std::map<U32,Heap> heaps;
     std::map<U32,CrtAlignedBlock> crt_aligned_blocks;
     std::map<U32,File> files;
+    mutable std::shared_mutex files_mu;
     std::map<U32,std::shared_ptr<FileIoRequest>> pending_file_io;
     std::map<std::u16string,std::weak_ptr<std::wstring>,GuestOrdinalNameLess> pipe_names;
     struct CrtStream {

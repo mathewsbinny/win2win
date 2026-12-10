@@ -13,6 +13,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <io.h>
+#else
+#include <unistd.h>
 #endif
 #include <cctype>
 #include <charconv>
@@ -553,6 +556,9 @@ void Process::init_fast_apis() {
     fast_apis_.interlocked_xchg=find_thunk("kernel32.dll","InterlockedExchange");
     fast_apis_.interlocked_xadd=find_thunk("kernel32.dll","InterlockedExchangeAdd");
     fast_apis_.interlocked_cmpxchg=find_thunk("kernel32.dll","InterlockedCompareExchange");
+    fast_apis_.read_file=find_thunk("kernel32.dll","ReadFile");
+    fast_apis_.set_file_pointer=find_thunk("kernel32.dll","SetFilePointer");
+    fast_apis_.set_file_pointer_ex=find_thunk("kernel32.dll","SetFilePointerEx");
 }
 Process::FastCS* Process::get_fast_cs(U32 addr) {
     {
@@ -725,6 +731,104 @@ bool Process::try_fast_mt_api(Cpu& ctx,U32 eip,U32 thread_id,std::map<U32,U32>& 
             ctx.r[EAX]=expected; ctx.r[ESP]+=16u;
         }
         ctx.eip=ret; return true;
+    }
+    if(eip==fast_apis_.read_file && win32_) {
+        const U32 handle=arg(0), pointer=arg(1), size=arg(2), transferred=arg(3), overlap=arg(4);
+        if(overlap || !transferred || size>64u*1024u*1024u)return false;
+        auto* base=memory.flat_base();
+        if(!base || !memory.flat_range_writable(transferred,4u) ||
+           (size>0u && !memory.flat_range_writable(pointer,size)))return false;
+        std::shared_ptr<std::FILE> stream;
+        {
+            std::shared_lock sl(win32_->files_mu);
+            const auto it=win32_->files.find(handle);
+            if(it==win32_->files.end())return false;
+            const auto& f=it->second;
+            if(f.pipe || f.overlapped || !f.read || !f.stream)return false;
+            stream=f.stream;
+        }
+        const U32 ret=memory.load(ctx.r[ESP],32);
+        U32 done=0;
+        bool ok=false;
+#ifdef _WIN32
+        DWORD count=0;
+        const HANDLE h=reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stream.get())));
+        ok=(::ReadFile(h,size?(base+pointer):nullptr,size,&count,nullptr)!=FALSE);
+        done=count;
+        if(!ok) {
+            last_err=::GetLastError();
+            if(ctx.fs_valid)memory.store(ctx.fs_base+0x34u,last_err,32);
+        }
+#else
+        ssize_t count=0;
+        do{count=::read(fileno(stream.get()),size?(base+pointer):nullptr,size);}while(count<0 && errno==EINTR);
+        ok=(count>=0);
+        if(ok)done=U32(count);
+#endif
+        memory.store(transferred,done,32);
+        ctx.r[EAX]=ok?1u:0u; ctx.r[ESP]+=24u; ctx.eip=ret; return true;
+    }
+    if((eip==fast_apis_.set_file_pointer || eip==fast_apis_.set_file_pointer_ex) && win32_) {
+        const U32 handle=arg(0);
+        std::shared_ptr<std::FILE> stream;
+        {
+            std::shared_lock sl(win32_->files_mu);
+            const auto it=win32_->files.find(handle);
+            if(it==win32_->files.end())return false;
+            const auto& f=it->second;
+            if(f.pipe || !f.stream)return false;
+            stream=f.stream;
+        }
+        const bool ex=(eip==fast_apis_.set_file_pointer_ex);
+        const U32 method=ex?arg(4):arg(3);
+        if(method>2u)return false;
+        std::int64_t distance=0;
+        const U32 high_or_out=ex?arg(3):arg(2);
+        if(ex) {
+            if(high_or_out && !memory.flat_range_writable(high_or_out,8u))return false;
+            distance=std::bit_cast<std::int64_t>((std::uint64_t(arg(2))<<32)|arg(1));
+        } else {
+            if(high_or_out) {
+                if(!memory.flat_range_writable(high_or_out,4u))return false;
+                distance=std::bit_cast<std::int64_t>((std::uint64_t(memory.load(high_or_out,32))<<32)|arg(1));
+            } else {
+                distance=std::bit_cast<std::int32_t>(arg(1));
+            }
+        }
+        const U32 ret=memory.load(ctx.r[ESP],32);
+        std::uint64_t pos=0;
+        bool ok=false;
+#ifdef _WIN32
+        LARGE_INTEGER li{}, out_li{};
+        li.QuadPart=distance;
+        const HANDLE h=reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stream.get())));
+        ok=(::SetFilePointerEx(h,li,&out_li,method)!=FALSE);
+        if(ok)pos=std::uint64_t(out_li.QuadPart);
+        else {
+            last_err=::GetLastError();
+            if(ctx.fs_valid)memory.store(ctx.fs_base+0x34u,last_err,32);
+        }
+#else
+        const int whence=(method==0u)?SEEK_SET:(method==1u?SEEK_CUR:SEEK_END);
+        const off_t res=::lseek(fileno(stream.get()),off_t(distance),whence);
+        ok=(res>=0);
+        if(ok)pos=std::uint64_t(res);
+#endif
+        if(ex) {
+            if(ok && high_or_out) {
+                memory.store(high_or_out,U32(pos),32);
+                memory.store(high_or_out+4u,U32(pos>>32),32);
+            }
+            ctx.r[EAX]=ok?1u:0u; ctx.r[ESP]+=24u; ctx.eip=ret; return true;
+        } else {
+            if(!ok) { ctx.r[EAX]=0xffffffffu; ctx.r[ESP]+=20u; ctx.eip=ret; return true; }
+            if(high_or_out)memory.store(high_or_out,U32(pos>>32),32);
+            if(U32(pos)==0xffffffffu) {
+                last_err=0u;
+                if(ctx.fs_valid)memory.store(ctx.fs_base+0x34u,0u,32);
+            }
+            ctx.r[EAX]=U32(pos); ctx.r[ESP]+=20u; ctx.eip=ret; return true;
+        }
     }
     return false;
 }

@@ -241,6 +241,7 @@ private:
         U32 cs_enter{}, cs_try_enter{}, cs_leave{};
         U32 rtl_cs_enter{}, rtl_cs_try_enter{}, rtl_cs_leave{};
         U32 interlocked_inc{}, interlocked_dec{}, interlocked_xchg{}, interlocked_xadd{}, interlocked_cmpxchg{};
+        U32 read_file{}, set_file_pointer{}, set_file_pointer_ex{};
     } fast_apis_;
     struct FastCS {
         std::atomic<U32> owner{0};
