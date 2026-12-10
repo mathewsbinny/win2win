@@ -25,7 +25,7 @@ jobs:
           tar --exclude=.git -czf zydis-source.tar.gz zydis
           sha256sum zydis-source.tar.gz > SHA256SUMS
       - name: Preserve sources and original licenses for offline builds
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: zydis-source-a2278f1
           path: |

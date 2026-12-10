@@ -8,14 +8,14 @@ permissions:
   contents: read
 jobs:
   diagnose:
-    runs-on: windows-2022
+    runs-on: windows-2025-vs2026
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: false
       - run: git submodule update --init --recursive third_party/zydis
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
       - uses: ilammy/msvc-dev-cmd@v1
@@ -27,7 +27,7 @@ jobs:
         run: cmake --build build-asan --target win2win_process_tests --parallel 2
       - name: Execute native process regression
         run: ctest --test-dir build-asan -R '^process$' --output-on-failure
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: windows-memory-diagnostics

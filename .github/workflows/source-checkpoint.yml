@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           submodules: false
@@ -20,7 +20,7 @@ jobs:
           git bundle create Win2Win.bundle --all
           git bundle verify Win2Win.bundle
           sha256sum Win2Win.bundle > SHA256SUMS
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: recoverable-source
           path: |
