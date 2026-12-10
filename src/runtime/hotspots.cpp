@@ -4,6 +4,8 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
 
 namespace wr {
 
@@ -82,14 +84,20 @@ bool install_crc32_hook(Process& process, U32 va) {
 }
 
 bool install_inflate_hook(Process& process, U32 va) {
-    // Handles one-shot cdecl inflate(z_streamp strm, int flush) when flush==Z_FINISH (4)
-    // and the stream starts cleanly at total_in==0, total_out==0 with a valid zlib header.
-    // All other calls (streaming chunks, raw deflate, preset dict, insufficient outbuf)
-    // return false to transparently fall through to the original lifted x86 inflate().
-    process.register_guest_hook(va, [](Process& proc) -> bool {
+    // Handles both one-shot (Z_FINISH) and streaming (Z_NO_FLUSH / Z_SYNC_FLUSH / Z_FINISH)
+    // cdecl inflate(z_streamp strm, int flush) for RFC 1950 zlib streams.
+    // Non-zlib / preset-dict / raw-deflate streams return false to transparently fall through
+    // to the original lifted x86 inflate().
+    struct StreamTable {
+        std::mutex mu;
+        std::unordered_map<U32, std::shared_ptr<NativeZlibStream>> streams;
+    };
+    auto table = std::make_shared<StreamTable>();
+    process.register_guest_hook(va, [table](Process& proc) -> bool {
         const U32 strm = proc.memory.load(proc.cpu.r[ESP] + 4u, 32);
         const U32 flush = proc.memory.load(proc.cpu.r[ESP] + 8u, 32);
-        if (!strm || flush != 4u) return false; // Z_FINISH == 4
+        (void)flush;
+        if (!strm) return false;
         if (!proc.memory.flat_range_writable(strm, 56u)) return false;
         const U32 next_in = proc.memory.load(strm + 0u, 32);
         const U32 avail_in = proc.memory.load(strm + 4u, 32);
@@ -97,23 +105,73 @@ bool install_inflate_hook(Process& process, U32 va) {
         const U32 next_out = proc.memory.load(strm + 12u, 32);
         const U32 avail_out = proc.memory.load(strm + 16u, 32);
         const U32 total_out = proc.memory.load(strm + 20u, 32);
-        if (total_in != 0u || total_out != 0u || !next_in || !next_out || avail_in < 6u || avail_out == 0u)
-            return false;
-        if (!proc.memory.flat_range_readable(next_in, avail_in) ||
-            !proc.memory.flat_range_writable(next_out, avail_out))
-            return false;
-        const auto res = native_zlib_decompress(
-            proc.memory.flat_base() + next_in, avail_in,
-            proc.memory.flat_base() + next_out, avail_out);
-        if (!res.ok) return false;
-        proc.memory.store(strm + 0u, next_in + U32(res.consumed), 32);
-        proc.memory.store(strm + 4u, avail_in - U32(res.consumed), 32);
-        proc.memory.store(strm + 8u, U32(res.consumed), 32);
-        proc.memory.store(strm + 12u, next_out + U32(res.produced), 32);
-        proc.memory.store(strm + 16u, avail_out - U32(res.produced), 32);
-        proc.memory.store(strm + 20u, U32(res.produced), 32);
-        proc.memory.store(strm + 48u, res.adler, 32);
-        proc.return_from_guest_hook(1u, 0u); // Z_STREAM_END == 1
+
+        std::shared_ptr<NativeZlibStream> stream;
+        if (total_in == 0u && total_out == 0u) {
+            if (!next_in || avail_in < 2u) {
+                std::lock_guard lk(table->mu);
+                table->streams.erase(strm);
+                return false;
+            }
+            const unsigned cmf = proc.memory.load(next_in, 8);
+            const unsigned flg = proc.memory.load(next_in + 1u, 8);
+            if ((cmf & 0x0fu) != 8u || (cmf >> 4) > 7u || (((cmf << 8) | flg) % 31u) != 0u || (flg & 0x20u)) {
+                std::lock_guard lk(table->mu);
+                table->streams.erase(strm);
+                return false;
+            }
+            stream = std::make_shared<NativeZlibStream>();
+            std::lock_guard lk(table->mu);
+            if (table->streams.size() >= 256u) table->streams.clear();
+            table->streams[strm] = stream;
+        } else {
+            std::lock_guard lk(table->mu);
+            const auto it = table->streams.find(strm);
+            if (it == table->streams.end()) return false;
+            stream = it->second;
+        }
+
+        const bool in_flat = (avail_in == 0u) || (next_in && proc.memory.flat_range_readable(next_in, avail_in));
+        const bool out_flat = (avail_out == 0u) || (next_out && proc.memory.flat_range_writable(next_out, avail_out));
+        std::vector<std::uint8_t> tmp_in, tmp_out;
+        const std::uint8_t* in_ptr = nullptr;
+        std::uint8_t* out_ptr = nullptr;
+        if (avail_in > 0u) {
+            if (in_flat) {
+                in_ptr = proc.memory.flat_base() + next_in;
+            } else {
+                tmp_in.resize(avail_in);
+                proc.memory.copy_out(next_in, tmp_in);
+                in_ptr = tmp_in.data();
+            }
+        }
+        if (avail_out > 0u) {
+            if (out_flat) {
+                out_ptr = proc.memory.flat_base() + next_out;
+            } else {
+                tmp_out.resize(avail_out);
+                out_ptr = tmp_out.data();
+            }
+        }
+
+        std::size_t consumed = 0, produced = 0;
+        const auto st = stream->step(in_ptr, avail_in, out_ptr, avail_out, consumed, produced);
+        if (!out_flat && produced > 0u) {
+            proc.memory.copy_in(next_out, std::span(tmp_out.data(), produced));
+        }
+        proc.memory.store(strm + 0u, next_in + U32(consumed), 32);
+        proc.memory.store(strm + 4u, avail_in - U32(consumed), 32);
+        proc.memory.store(strm + 8u, total_in + U32(consumed), 32);
+        proc.memory.store(strm + 12u, next_out + U32(produced), 32);
+        proc.memory.store(strm + 16u, avail_out - U32(produced), 32);
+        proc.memory.store(strm + 20u, total_out + U32(produced), 32);
+        proc.memory.store(strm + 48u, stream->adler(), 32);
+
+        if (st == NativeInflateStatus::StreamEnd || st == NativeInflateStatus::DataError) {
+            std::lock_guard lk(table->mu);
+            table->streams.erase(strm);
+        }
+        proc.return_from_guest_hook(U32(static_cast<std::int32_t>(st)), 0u);
         return true;
     });
     return true;
@@ -243,180 +301,527 @@ U32 native_crc32(U32 crc, const std::uint8_t* data, std::size_t len) noexcept {
     return c ^ 0xffffffffu;
 }
 
-NativeInflateResult native_zlib_decompress(const std::uint8_t* src, std::size_t src_len,
-                                           std::uint8_t* dst, std::size_t dst_cap) noexcept {
-    NativeInflateResult fail{};
-    if (!src || !dst || src_len < 6u) return fail;
-    const unsigned cmf = src[0], flg = src[1];
-    if ((cmf & 0x0fu) != 8u || (cmf >> 4) > 7u || (((cmf << 8) | flg) % 31u) != 0u || (flg & 0x20u))
-        return fail;
+namespace {
 
-    struct BitReader {
-        const std::uint8_t* data;
-        std::size_t size, pos{2};
-        std::uint32_t bitbuf{0};
-        int bitcnt{0};
-        bool eof{false};
-        int bits(int need) noexcept {
-            std::uint32_t val = bitbuf;
-            while (bitcnt < need) {
-                if (pos >= size) { eof = true; return 0; }
-                val |= std::uint32_t(data[pos++]) << bitcnt;
-                bitcnt += 8;
-            }
-            bitbuf = val >> need;
-            bitcnt -= need;
-            return int(val & ((1u << need) - 1u));
+struct FastHuffTable {
+    static constexpr int kFastBits = 9;
+    static constexpr int kFastSize = 1 << kFastBits;
+    std::array<std::int16_t, 16> count{};
+    std::array<std::int16_t, 320> symbol{};
+    // fast[rev_bits]: (sym << 4) | len, or 0 if code length > kFastBits or invalid.
+    std::array<std::uint16_t, kFastSize> fast{};
+
+    bool build(const std::int16_t* lengths, int n) noexcept {
+        count.fill(0);
+        fast.fill(0);
+        for (int i = 0; i < n; ++i) {
+            if (lengths[i] < 0 || lengths[i] > 15) return false;
+            ++count[lengths[i]];
         }
-        void align_byte() noexcept { bitbuf = 0; bitcnt = 0; }
-    } br{src, src_len};
+        if (count[0] == n) return true;
+        int left = 1;
+        for (int len = 1; len <= 15; ++len) {
+            left <<= 1;
+            left -= count[len];
+            if (left < 0) return false;
+        }
+        std::array<std::int16_t, 16> offs{};
+        offs[1] = 0;
+        for (int len = 1; len < 15; ++len) offs[len + 1] = std::int16_t(offs[len] + count[len]);
+        for (int sym = 0; sym < n; ++sym) {
+            if (lengths[sym] != 0) symbol[offs[lengths[sym]]++] = std::int16_t(sym);
+        }
+        // Populate 9-bit bit-reversed fast lookup table for codes of length 1..9.
+        int code = 0;
+        int idx = 0;
+        for (int len = 1; len <= kFastBits; ++len) {
+            for (int c = 0; c < count[len]; ++c) {
+                const int sym = symbol[idx++];
+                // Reverse lowest `len` bits of `code`.
+                int rev = 0;
+                for (int b = 0; b < len; ++b) rev = (rev << 1) | ((code >> b) & 1);
+                const std::uint16_t entry = std::uint16_t((sym << 4) | len);
+                const int step = 1 << len;
+                for (int slot = rev; slot < kFastSize; slot += step) fast[slot] = entry;
+                ++code;
+            }
+            code <<= 1;
+        }
+        return true;
+    }
 
-    struct HuffTable {
-        std::array<std::int16_t, 16> count{};
-        std::array<std::int16_t, 320> symbol{};
-        bool build(const std::int16_t* lengths, int n) noexcept {
-            count.fill(0);
-            for (int i = 0; i < n; ++i) {
-                if (lengths[i] < 0 || lengths[i] > 15) return false;
-                ++count[lengths[i]];
+    // Returns >= 0 for decoded symbol, -1 for need-more-input, -2 for invalid code.
+    int decode(std::uint64_t& bitbuf, int& bitcnt) const noexcept {
+        if (bitcnt >= 1) {
+            const std::uint16_t e = fast[bitbuf & (kFastSize - 1)];
+            if (e) {
+                const int len = e & 0xf;
+                if (bitcnt >= len) {
+                    bitbuf >>= len;
+                    bitcnt -= len;
+                    return e >> 4;
+                }
+                return -1; // need more input
             }
-            if (count[0] == n) return true;
-            int left = 1;
-            for (int len = 1; len <= 15; ++len) {
-                left <<= 1;
-                left -= count[len];
-                if (left < 0) return false;
+        }
+        // Slow path for 10..15 bit codes (or incomplete fast entry): peek without mutating until complete.
+        std::uint64_t b = bitbuf;
+        int bc = bitcnt;
+        int code = 0, first = 0, index = 0;
+        for (int len = 1; len <= 15; ++len) {
+            if (bc < 1) return -1;
+            code |= int(b & 1u);
+            b >>= 1;
+            --bc;
+            const int c = count[len];
+            if (code - c < first) {
+                bitbuf = b;
+                bitcnt = bc;
+                return symbol[index + (code - first)];
             }
-            std::array<std::int16_t, 16> offs{};
-            offs[1] = 0;
-            for (int len = 1; len < 15; ++len) offs[len + 1] = std::int16_t(offs[len] + count[len]);
-            for (int sym = 0; sym < n; ++sym) {
-                if (lengths[sym] != 0) symbol[offs[lengths[sym]]++] = std::int16_t(sym);
-            }
+            index += c;
+            first = (first + c) << 1;
+            code <<= 1;
+        }
+        return -2;
+    }
+};
+
+constexpr std::int16_t kLenBase[29] = {
+    3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258};
+constexpr std::int16_t kLenExt[29] = {
+    0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0};
+constexpr std::int16_t kDistBase[30] = {
+    1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577};
+constexpr std::int16_t kDistExt[30] = {
+    0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13};
+constexpr int kCodeOrder[19] = {16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15};
+
+} // namespace
+
+struct NativeZlibStream::Impl {
+    enum class Phase {
+        Header,
+        BlockHeader,
+        StoredLen,
+        StoredCopy,
+        DynHeader,
+        DynCodeLens,
+        DynTreeLens,
+        DecodeSym,
+        DecodeLenExt,
+        DecodeDist,
+        DecodeDistExt,
+        CopyMatch,
+        Adler,
+        Done,
+        Error,
+    };
+
+    Phase phase{Phase::Header};
+    std::uint64_t bitbuf{0};
+    int bitcnt{0};
+    int last_block{0};
+    U32 adler_val{1u};
+
+    // Stored block / dynamic header scratch
+    std::uint8_t hdr_buf[4]{};
+    int hdr_pos{0};
+    std::size_t stored_rem{0};
+
+    int nlen{0}, ndist{0}, ncode{0}, tree_idx{0};
+    std::array<std::int16_t, 320> lengths{};
+    FastHuffTable litlen{}, dist{}, clen{};
+
+    // Active match state
+    int cur_sym{0};
+    std::size_t match_len{0};
+    std::size_t match_dist{0};
+
+    // 32 KiB sliding window
+    std::array<std::uint8_t, 32768> window{};
+    std::size_t win_pos{0};
+    std::size_t win_filled{0};
+
+    void reset() noexcept {
+        phase = Phase::Header;
+        bitbuf = 0;
+        bitcnt = 0;
+        last_block = 0;
+        adler_val = 1u;
+        hdr_pos = 0;
+        stored_rem = 0;
+        nlen = ndist = ncode = tree_idx = 0;
+        cur_sym = 0;
+        match_len = match_dist = 0;
+        win_pos = 0;
+        win_filled = 0;
+    }
+
+    static void fill_bits(std::uint64_t& bitbuf, int& bitcnt,
+                          const std::uint8_t*& in, const std::uint8_t* in_end, int need) noexcept {
+        while (bitcnt < need && in < in_end) {
+            bitbuf |= std::uint64_t(*in++) << bitcnt;
+            bitcnt += 8;
+        }
+    }
+
+    bool read_aligned_byte(std::uint8_t& out_b, const std::uint8_t*& in, const std::uint8_t* in_end) noexcept {
+        if (bitcnt >= 8) {
+            out_b = std::uint8_t(bitbuf & 0xffu);
+            bitbuf >>= 8;
+            bitcnt -= 8;
             return true;
         }
-        int decode(BitReader& r) const noexcept {
-            int code = 0, first = 0, index = 0;
-            for (int len = 1; len <= 15; ++len) {
-                code |= r.bits(1);
-                if (r.eof) return -1;
-                const int c = count[len];
-                if (code - c < first) return symbol[index + (code - first)];
-                index += c;
-                first = (first + c) << 1;
-                code <<= 1;
-            }
-            return -1;
+        if (in < in_end) {
+            out_b = *in++;
+            return true;
         }
-    };
+        return false;
+    }
 
-    static constexpr std::int16_t kLenBase[29] = {
-        3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258};
-    static constexpr std::int16_t kLenExt[29] = {
-        0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0};
-    static constexpr std::int16_t kDistBase[30] = {
-        1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577};
-    static constexpr std::int16_t kDistExt[30] = {
-        0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13};
-    static constexpr int kOrder[19] = {16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15};
+    void build_fixed_tables() noexcept {
+        std::array<std::int16_t, 288> ll{};
+        std::array<std::int16_t, 30> dl{};
+        for (int i = 0; i <= 143; ++i) ll[i] = 8;
+        for (int i = 144; i <= 255; ++i) ll[i] = 9;
+        for (int i = 256; i <= 279; ++i) ll[i] = 7;
+        for (int i = 280; i <= 287; ++i) ll[i] = 8;
+        dl.fill(5);
+        litlen.build(ll.data(), 288);
+        dist.build(dl.data(), 30);
+    }
 
-    std::size_t out_pos = 0;
-    auto decode_codes = [&](const HuffTable& litlen, const HuffTable& dist) noexcept -> bool {
+    NativeInflateStatus step(const std::uint8_t* src, std::size_t src_len,
+                             std::uint8_t* dst, std::size_t dst_cap,
+                             std::size_t& consumed, std::size_t& produced) noexcept {
+        consumed = 0;
+        produced = 0;
+        if (phase == Phase::Done) return NativeInflateStatus::StreamEnd;
+        if (phase == Phase::Error) return NativeInflateStatus::DataError;
+
+        const std::uint8_t* in = src;
+        const std::uint8_t* const in_end = src + src_len;
+        std::uint8_t* out = dst;
+        std::uint8_t* const out_end = dst + dst_cap;
+
+        auto finish = [&](NativeInflateStatus st) noexcept {
+            consumed = std::size_t(in - src);
+            produced = std::size_t(out - dst);
+            if (produced > 0) adler_val = native_adler32(adler_val, dst, produced);
+            if (st == NativeInflateStatus::Ok && consumed == 0 && produced == 0)
+                return NativeInflateStatus::BufError;
+            return st;
+        };
+
         for (;;) {
-            const int sym = litlen.decode(br);
-            if (sym < 0) return false;
-            if (sym < 256) {
-                if (out_pos >= dst_cap) return false;
-                dst[out_pos++] = std::uint8_t(sym);
-            } else if (sym == 256) {
-                return true;
-            } else {
-                const int li = sym - 257;
-                if (li >= 29) return false;
-                const std::size_t length = std::size_t(kLenBase[li] + br.bits(kLenExt[li]));
-                const int di = dist.decode(br);
-                if (di < 0 || di >= 30 || br.eof) return false;
-                const std::size_t distance = std::size_t(kDistBase[di] + br.bits(kDistExt[di]));
-                if (br.eof || distance == 0 || distance > out_pos || out_pos + length > dst_cap) return false;
-                for (std::size_t k = 0; k < length; ++k) dst[out_pos + k] = dst[out_pos + k - distance];
-                out_pos += length;
-            }
-        }
-    };
-
-    HuffTable litlen{}, dist{}, clen{};
-    int last = 0;
-    do {
-        last = br.bits(1);
-        const int type = br.bits(2);
-        if (br.eof) return fail;
-        if (type == 0) {
-            br.align_byte();
-            if (br.pos + 4 > br.size) return fail;
-            const std::uint16_t len = std::uint16_t(br.data[br.pos]) | (std::uint16_t(br.data[br.pos + 1]) << 8);
-            const std::uint16_t nlen = std::uint16_t(br.data[br.pos + 2]) | (std::uint16_t(br.data[br.pos + 3]) << 8);
-            br.pos += 4;
-            if (len != std::uint16_t(~nlen) || br.pos + len > br.size || out_pos + len > dst_cap) return fail;
-            std::memcpy(dst + out_pos, br.data + br.pos, len);
-            br.pos += len;
-            out_pos += len;
-        } else if (type == 1) {
-            std::array<std::int16_t, 288> ll{};
-            std::array<std::int16_t, 30> dl{};
-            for (int i = 0; i <= 143; ++i) ll[i] = 8;
-            for (int i = 144; i <= 255; ++i) ll[i] = 9;
-            for (int i = 256; i <= 279; ++i) ll[i] = 7;
-            for (int i = 280; i <= 287; ++i) ll[i] = 8;
-            dl.fill(5);
-            if (!litlen.build(ll.data(), 288) || !dist.build(dl.data(), 30)) return fail;
-            if (!decode_codes(litlen, dist)) return fail;
-        } else if (type == 2) {
-            const int nlen = br.bits(5) + 257;
-            const int ndist = br.bits(5) + 1;
-            const int ncode = br.bits(4) + 4;
-            if (br.eof || nlen > 286 || ndist > 30) return fail;
-            std::array<std::int16_t, 320> lengths{};
-            for (int i = 0; i < ncode; ++i) lengths[kOrder[i]] = std::int16_t(br.bits(3));
-            for (int i = ncode; i < 19; ++i) lengths[kOrder[i]] = 0;
-            if (br.eof || !clen.build(lengths.data(), 19)) return fail;
-            int idx = 0;
-            while (idx < nlen + ndist) {
-                const int sym = clen.decode(br);
-                if (sym < 0) return fail;
-                if (sym < 16) {
-                    lengths[idx++] = std::int16_t(sym);
-                } else {
-                    std::int16_t val = 0;
-                    int rep = 0;
-                    if (sym == 16) {
-                        if (idx == 0) return fail;
-                        val = lengths[idx - 1];
-                        rep = 3 + br.bits(2);
-                    } else if (sym == 17) {
-                        rep = 3 + br.bits(3);
-                    } else {
-                        rep = 11 + br.bits(7);
-                    }
-                    if (br.eof || idx + rep > nlen + ndist) return fail;
-                    while (rep--) lengths[idx++] = val;
+            switch (phase) {
+            case Phase::Header: {
+                while (hdr_pos < 2 && in < in_end) hdr_buf[hdr_pos++] = *in++;
+                if (hdr_pos < 2) return finish(NativeInflateStatus::Ok);
+                const unsigned cmf = hdr_buf[0], flg = hdr_buf[1];
+                if ((cmf & 0x0fu) != 8u || (cmf >> 4) > 7u || (((cmf << 8) | flg) % 31u) != 0u || (flg & 0x20u)) {
+                    phase = Phase::Error;
+                    return finish(NativeInflateStatus::DataError);
                 }
+                hdr_pos = 0;
+                phase = Phase::BlockHeader;
+                break;
             }
-            if (lengths[256] == 0) return fail;
-            if (!litlen.build(lengths.data(), nlen) || !dist.build(lengths.data() + nlen, ndist)) return fail;
-            if (!decode_codes(litlen, dist)) return fail;
-        } else {
-            return fail;
+            case Phase::BlockHeader: {
+                fill_bits(bitbuf, bitcnt, in, in_end, 3);
+                if (bitcnt < 3) return finish(NativeInflateStatus::Ok);
+                last_block = int(bitbuf & 1u);
+                const int type = int((bitbuf >> 1) & 3u);
+                bitbuf >>= 3;
+                bitcnt -= 3;
+                if (type == 0) {
+                    const int drop = bitcnt & 7;
+                    bitbuf >>= drop;
+                    bitcnt -= drop;
+                    hdr_pos = 0;
+                    phase = Phase::StoredLen;
+                } else if (type == 1) {
+                    build_fixed_tables();
+                    phase = Phase::DecodeSym;
+                } else if (type == 2) {
+                    phase = Phase::DynHeader;
+                } else {
+                    phase = Phase::Error;
+                    return finish(NativeInflateStatus::DataError);
+                }
+                break;
+            }
+            case Phase::StoredLen: {
+                while (hdr_pos < 4) {
+                    std::uint8_t b = 0;
+                    if (!read_aligned_byte(b, in, in_end)) return finish(NativeInflateStatus::Ok);
+                    hdr_buf[hdr_pos++] = b;
+                }
+                const std::uint16_t len = std::uint16_t(hdr_buf[0]) | (std::uint16_t(hdr_buf[1]) << 8);
+                const std::uint16_t nlen_v = std::uint16_t(hdr_buf[2]) | (std::uint16_t(hdr_buf[3]) << 8);
+                if (len != std::uint16_t(~nlen_v)) {
+                    phase = Phase::Error;
+                    return finish(NativeInflateStatus::DataError);
+                }
+                stored_rem = len;
+                hdr_pos = 0;
+                phase = Phase::StoredCopy;
+                break;
+            }
+            case Phase::StoredCopy: {
+                while (stored_rem > 0 && out < out_end) {
+                    std::uint8_t b = 0;
+                    if (!read_aligned_byte(b, in, in_end)) return finish(NativeInflateStatus::Ok);
+                    *out++ = b;
+                    window[win_pos] = b;
+                    win_pos = (win_pos + 1u) & 32767u;
+                    if (win_filled < 32768u) ++win_filled;
+                    --stored_rem;
+                }
+                if (stored_rem > 0) return finish(NativeInflateStatus::Ok);
+                if (last_block) {
+                    const int drop = bitcnt & 7;
+                    bitbuf >>= drop;
+                    bitcnt -= drop;
+                    hdr_pos = 0;
+                    phase = Phase::Adler;
+                } else {
+                    phase = Phase::BlockHeader;
+                }
+                break;
+            }
+            case Phase::DynHeader: {
+                fill_bits(bitbuf, bitcnt, in, in_end, 14);
+                if (bitcnt < 14) return finish(NativeInflateStatus::Ok);
+                nlen = int(bitbuf & 31u) + 257;
+                ndist = int((bitbuf >> 5) & 31u) + 1;
+                ncode = int((bitbuf >> 10) & 15u) + 4;
+                bitbuf >>= 14;
+                bitcnt -= 14;
+                if (nlen > 286 || ndist > 30) {
+                    phase = Phase::Error;
+                    return finish(NativeInflateStatus::DataError);
+                }
+                lengths.fill(0);
+                tree_idx = 0;
+                phase = Phase::DynCodeLens;
+                break;
+            }
+            case Phase::DynCodeLens: {
+                while (tree_idx < ncode) {
+                    fill_bits(bitbuf, bitcnt, in, in_end, 3);
+                    if (bitcnt < 3) return finish(NativeInflateStatus::Ok);
+                    lengths[kCodeOrder[tree_idx++]] = std::int16_t(bitbuf & 7u);
+                    bitbuf >>= 3;
+                    bitcnt -= 3;
+                }
+                if (!clen.build(lengths.data(), 19)) {
+                    phase = Phase::Error;
+                    return finish(NativeInflateStatus::DataError);
+                }
+                lengths.fill(0);
+                tree_idx = 0;
+                phase = Phase::DynTreeLens;
+                break;
+            }
+            case Phase::DynTreeLens: {
+                while (tree_idx < nlen + ndist) {
+                    fill_bits(bitbuf, bitcnt, in, in_end, 15);
+                    std::uint64_t saved_buf = bitbuf;
+                    int saved_cnt = bitcnt;
+                    const int sym = clen.decode(bitbuf, bitcnt);
+                    if (sym == -1) return finish(NativeInflateStatus::Ok);
+                    if (sym < 0) {
+                        phase = Phase::Error;
+                        return finish(NativeInflateStatus::DataError);
+                    }
+                    if (sym < 16) {
+                        lengths[tree_idx++] = std::int16_t(sym);
+                    } else {
+                        const int ext_bits = (sym == 16) ? 2 : (sym == 17 ? 3 : 7);
+                        fill_bits(bitbuf, bitcnt, in, in_end, ext_bits);
+                        if (bitcnt < ext_bits) {
+                            bitbuf = saved_buf;
+                            bitcnt = saved_cnt;
+                            return finish(NativeInflateStatus::Ok);
+                        }
+                        std::int16_t val = 0;
+                        int rep = 0;
+                        if (sym == 16) {
+                            if (tree_idx == 0) { phase = Phase::Error; return finish(NativeInflateStatus::DataError); }
+                            val = lengths[tree_idx - 1];
+                            rep = 3 + int(bitbuf & 3u);
+                        } else if (sym == 17) {
+                            rep = 3 + int(bitbuf & 7u);
+                        } else {
+                            rep = 11 + int(bitbuf & 127u);
+                        }
+                        bitbuf >>= ext_bits;
+                        bitcnt -= ext_bits;
+                        if (tree_idx + rep > nlen + ndist) {
+                            phase = Phase::Error;
+                            return finish(NativeInflateStatus::DataError);
+                        }
+                        while (rep--) lengths[tree_idx++] = val;
+                    }
+                }
+                if (lengths[256] == 0 ||
+                    !litlen.build(lengths.data(), nlen) ||
+                    !dist.build(lengths.data() + nlen, ndist)) {
+                    phase = Phase::Error;
+                    return finish(NativeInflateStatus::DataError);
+                }
+                phase = Phase::DecodeSym;
+                break;
+            }
+            case Phase::DecodeSym: {
+                for (;;) {
+                    fill_bits(bitbuf, bitcnt, in, in_end, 15);
+                    const std::uint64_t saved_buf = bitbuf;
+                    const int saved_cnt = bitcnt;
+                    const int sym = litlen.decode(bitbuf, bitcnt);
+                    if (sym == -1) return finish(NativeInflateStatus::Ok);
+                    if (sym < 0) {
+                        phase = Phase::Error;
+                        return finish(NativeInflateStatus::DataError);
+                    }
+                    if (sym < 256) {
+                        if (out >= out_end) {
+                            bitbuf = saved_buf;
+                            bitcnt = saved_cnt;
+                            return finish(NativeInflateStatus::Ok);
+                        }
+                        *out++ = std::uint8_t(sym);
+                        window[win_pos] = std::uint8_t(sym);
+                        win_pos = (win_pos + 1u) & 32767u;
+                        if (win_filled < 32768u) ++win_filled;
+                        continue;
+                    }
+                    if (sym == 256) {
+                        if (last_block) {
+                            const int drop = bitcnt & 7;
+                            bitbuf >>= drop;
+                            bitcnt -= drop;
+                            hdr_pos = 0;
+                            phase = Phase::Adler;
+                        } else {
+                            phase = Phase::BlockHeader;
+                        }
+                        break;
+                    }
+                    const int li = sym - 257;
+                    if (li >= 29) {
+                        phase = Phase::Error;
+                        return finish(NativeInflateStatus::DataError);
+                    }
+                    cur_sym = li;
+                    phase = Phase::DecodeLenExt;
+                    break;
+                }
+                break;
+            }
+            case Phase::DecodeLenExt: {
+                const int ext = kLenExt[cur_sym];
+                fill_bits(bitbuf, bitcnt, in, in_end, ext);
+                if (bitcnt < ext) return finish(NativeInflateStatus::Ok);
+                match_len = std::size_t(kLenBase[cur_sym] + int(bitbuf & ((1u << ext) - 1u)));
+                bitbuf >>= ext;
+                bitcnt -= ext;
+                phase = Phase::DecodeDist;
+                break;
+            }
+            case Phase::DecodeDist: {
+                fill_bits(bitbuf, bitcnt, in, in_end, 15);
+                const int di = dist.decode(bitbuf, bitcnt);
+                if (di == -1) return finish(NativeInflateStatus::Ok);
+                if (di < 0 || di >= 30) {
+                    phase = Phase::Error;
+                    return finish(NativeInflateStatus::DataError);
+                }
+                cur_sym = di;
+                phase = Phase::DecodeDistExt;
+                break;
+            }
+            case Phase::DecodeDistExt: {
+                const int ext = kDistExt[cur_sym];
+                fill_bits(bitbuf, bitcnt, in, in_end, ext);
+                if (bitcnt < ext) return finish(NativeInflateStatus::Ok);
+                match_dist = std::size_t(kDistBase[cur_sym] + int(bitbuf & ((1u << ext) - 1u)));
+                bitbuf >>= ext;
+                bitcnt -= ext;
+                if (match_dist == 0 || match_dist > win_filled) {
+                    phase = Phase::Error;
+                    return finish(NativeInflateStatus::DataError);
+                }
+                phase = Phase::CopyMatch;
+                break;
+            }
+            case Phase::CopyMatch: {
+                while (match_len > 0 && out < out_end) {
+                    const std::uint8_t b = window[(win_pos - match_dist) & 32767u];
+                    *out++ = b;
+                    window[win_pos] = b;
+                    win_pos = (win_pos + 1u) & 32767u;
+                    if (win_filled < 32768u) ++win_filled;
+                    --match_len;
+                }
+                if (match_len > 0) return finish(NativeInflateStatus::Ok);
+                phase = Phase::DecodeSym;
+                break;
+            }
+            case Phase::Adler: {
+                while (hdr_pos < 4) {
+                    std::uint8_t b = 0;
+                    if (!read_aligned_byte(b, in, in_end)) return finish(NativeInflateStatus::Ok);
+                    hdr_buf[hdr_pos++] = b;
+                }
+                // Flush pending adler over newly produced bytes before comparing!
+                produced = std::size_t(out - dst);
+                if (produced > 0) {
+                    adler_val = native_adler32(adler_val, dst, produced);
+                    out = dst; // prevent double-adler in finish()
+                }
+                const U32 expected_adler = (U32(hdr_buf[0]) << 24) | (U32(hdr_buf[1]) << 16) |
+                                           (U32(hdr_buf[2]) << 8) | U32(hdr_buf[3]);
+                consumed = std::size_t(in - src);
+                if (adler_val != expected_adler) {
+                    phase = Phase::Error;
+                    return NativeInflateStatus::DataError;
+                }
+                phase = Phase::Done;
+                return NativeInflateStatus::StreamEnd;
+            }
+            case Phase::Done:
+                return finish(NativeInflateStatus::StreamEnd);
+            case Phase::Error:
+                return finish(NativeInflateStatus::DataError);
+            }
         }
-    } while (!last);
+    }
+};
 
-    br.align_byte();
-    if (br.pos + 4 > br.size) return fail;
-    const U32 expected_adler = (U32(br.data[br.pos]) << 24) | (U32(br.data[br.pos + 1]) << 16) |
-                               (U32(br.data[br.pos + 2]) << 8) | U32(br.data[br.pos + 3]);
-    br.pos += 4;
-    const U32 actual_adler = native_adler32(1u, dst, out_pos);
-    if (actual_adler != expected_adler) return fail;
-    return {true, br.pos, out_pos, actual_adler};
+NativeZlibStream::NativeZlibStream() : impl_(std::make_unique<Impl>()) {}
+NativeZlibStream::~NativeZlibStream() = default;
+NativeZlibStream::NativeZlibStream(NativeZlibStream&&) noexcept = default;
+NativeZlibStream& NativeZlibStream::operator=(NativeZlibStream&&) noexcept = default;
+
+void NativeZlibStream::reset() noexcept { impl_->reset(); }
+NativeInflateStatus NativeZlibStream::step(const std::uint8_t* src, std::size_t src_len,
+                                           std::uint8_t* dst, std::size_t dst_cap,
+                                           std::size_t& consumed, std::size_t& produced) noexcept {
+    return impl_->step(src, src_len, dst, dst_cap, consumed, produced);
+}
+U32 NativeZlibStream::adler() const noexcept { return impl_->adler_val; }
+bool NativeZlibStream::done() const noexcept { return impl_->phase == Impl::Phase::Done; }
+
+NativeInflateResult native_zlib_decompress(const std::uint8_t* src, std::size_t src_len,
+                                           std::uint8_t* dst, std::size_t dst_cap) noexcept {
+    NativeZlibStream strm;
+    std::size_t consumed = 0, produced = 0;
+    const auto st = strm.step(src, src_len, dst, dst_cap, consumed, produced);
+    if (st != NativeInflateStatus::StreamEnd) return {};
+    return {true, consumed, produced, strm.adler()};
 }
 
 HotspotRegistry::HotspotRegistry() {
