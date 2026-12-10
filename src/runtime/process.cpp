@@ -1394,8 +1394,37 @@ U32 Process::callback(U32 address,std::span<const U32> args,bool stdcall,
                     previous_pc=slice.last_pc;
                     mt_record_slice(slice.last_pc,tid,slice.completed);
                 }
-                if(step_err)std::rethrow_exception(step_err);
+                if(step_err) {
+                    if(options.fallback_interpreter) {
+                        try { std::rethrow_exception(step_err); }
+                        catch(const GuestFault& gf) {
+                            if(gf.kind==FaultKind::unsupported &&
+                               std::string_view(gf.what()).find("cannot translate")!=std::string_view::npos) {
+                                auto fb_budget=options.no_budget?1000ull:mt_checkout_budget(1u,cpu.eip);
+                                const U32 fb_pc=cpu.eip;
+                                const bool ok=try_fallback_interpret(cpu,fb_pc,fb_budget);
+                                if(!options.no_budget)mt_return_budget(fb_budget);
+                                if(ok) {
+                                    previous_pc=fb_pc;
+                                    if(!options.play_mode)mt_record_slice(fb_pc,tid,1u);
+                                    continue;
+                                }
+                            }
+                        } catch(...) {}
+                    }
+                    std::rethrow_exception(step_err);
+                }
                 if(!translated) {
+                    if(options.fallback_interpreter) {
+                        auto fb_budget=options.no_budget?1000ull:mt_checkout_budget(1u,start_pc);
+                        const bool ok=try_fallback_interpret(cpu,start_pc,fb_budget);
+                        if(!options.no_budget)mt_return_budget(fb_budget);
+                        if(ok) {
+                            previous_pc=start_pc;
+                            if(!options.play_mode)mt_record_slice(start_pc,tid,1u);
+                            continue;
+                        }
+                    }
                     GuestFault fault(FaultKind::untranslated,start_pc,"untranslated callback instruction");
                     fault.previous_guest_pc=previous_pc;
                     fault.callback_entry=address;
