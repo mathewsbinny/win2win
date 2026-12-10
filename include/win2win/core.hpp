@@ -101,9 +101,19 @@ struct CoverageImage {
     Address base{},size{};
     bool dll{},scanned{},budget_exhausted{};
 };
+struct SemanticFunctionInfo {
+    std::string name;
+    std::string class_name;
+    std::string source_file;
+};
+struct EmitProjectOptions {
+    bool function_lift{false};
+    std::map<Address, SemanticFunctionInfo> semantic_index;
+};
 std::string coverage_json(const Graph& graph,std::span<const CoverageImage> images={});
 void emit_project(const Image& image,const Graph& graph,const std::filesystem::path& output,bool partial=false,
-                  std::span<const LiftedImage> modules={},const std::set<Address>& hot_entries={});
+                  std::span<const LiftedImage> modules={},const std::set<Address>& hot_entries={},
+                  const EmitProjectOptions& project_options={});
 std::string hex(std::uint64_t value);
 std::string quote(const std::string& value);
 void write_file(const std::filesystem::path& path, const std::string& content);

@@ -798,4 +798,27 @@ class Frontend(unittest.TestCase):
         missing = self.path / 'missing-seeds.txt'
         self.assertIn('cannot open seed file', self.invoke('cfg', image, '--seed-file', missing, expected=1).stderr)
 
+    def test_function_lift_and_semantic_index(self):
+        # 0x401000: call 0x401010; ret
+        # 0x401010: mov eax, 42; ret
+        code = bytes.fromhex('e80b000000 c3').ljust(0x10, b'\xcc') + bytes.fromhex('b82a000000 c3')
+        image = make_pe(code)
+        sem = self.path / 'semantic.json'
+        sem.write_text(json.dumps({
+            'functions': [
+                {'va': '0x00401000', 'name': 'Frostbite::Server::update', 'class_name': 'Frostbite::Server', 'source_file': 'ServerPlayer.cpp'},
+                {'va': '0x00401010', 'name': 'Frostbite::Server::helper', 'class_name': 'Frostbite::Server', 'source_file': 'ServerPlayer.cpp'},
+            ]
+        }), encoding='utf-8')
+        proj = self.path / 'fn_proj'
+        self.invoke('project', image, proj, '--function-lift', '--semantic-index', sem)
+        self.assertTrue((proj / 'functions.hpp').exists())
+        tu = (proj / 'tu_ServerPlayer.cpp').read_text(encoding='utf-8')
+        self.assertIn('void fn_Frostbite_Server_update_401000(', tu)
+        self.assertIn('void fn_Frostbite_Server_helper_401010(', tu)
+        self.assertIn('fn_Frostbite_Server_helper_401010(s,cpu_out,fm,m,budget,run);', tu)
+        self.assertIn('// Guest VA: 0x401000 | Class: Frostbite::Server | Source: ServerPlayer.cpp', tu)
+        dispatch = (proj / 'dispatch.cpp').read_text(encoding='utf-8')
+        self.assertIn('kFunctions[]', dispatch)
+
 if __name__=='__main__': unittest.main(verbosity=2)
