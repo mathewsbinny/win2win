@@ -309,10 +309,12 @@ Each run rebuilds and executes the original PE32, regenerates its translation
 with the current lifter, and compares fresh native and translated output.
 Ninja recompiles changed generated code and runtime dependencies as needed.
 
-The integer suite compiles 230 author-created x86 fixtures into a native x64 library and
-checks 256 states per fixture against Unicorn, including registers, EIP, defined
-status flags, and the complete 64 KiB test stack. Windows CI builds the generated
-code with MSVC; Linux CI additionally runs an actual i386 hardware oracle.
+The optional integer conformance suite compiles 230 author-created x86 fixtures into a
+native x64 library and checks 256 states per fixture against Unicorn, including
+registers, EIP, defined status flags, and the complete 64 KiB test stack. The main
+Windows CI gate runs the default CLI and runtime suite with MSVC. Linux hardware-oracle
+coverage remains available as an explicit conformance run rather than blocking the
+native Windows product gate.
 The hardware runner returns **77 (unsupported)**, not success, when the kernel
 cannot execute ELF32. It does not accept game binaries.
 

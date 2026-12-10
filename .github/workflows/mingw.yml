@@ -7,15 +7,15 @@ permissions:
   contents: read
 jobs:
   windows_mingw:
-    runs-on: windows-2022
+    runs-on: windows-2025-vs2026
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           submodules: false
       - run: git submodule update --init --recursive third_party/zydis
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
       # MASM is used only for the independent original-byte FP oracle.
@@ -39,7 +39,7 @@ jobs:
         run: cmake --build build --parallel 2
       - name: Execute all native Windows suites with the independent original-byte oracles
         run: ctest --test-dir build --output-on-failure
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: native-mingw-windows

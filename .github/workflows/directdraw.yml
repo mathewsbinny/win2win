@@ -13,18 +13,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022]
+        os: [ubuntu-24.04, windows-2025-vs2026]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
           submodules: false
       - name: Initialize pinned decoder
         run: git submodule update --init --recursive third_party/zydis
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
       - uses: ilammy/msvc-dev-cmd@v1
@@ -56,7 +56,7 @@ jobs:
           git bundle create build/Win2Win.bundle --all
           git -C third_party/zydis bundle create "$GITHUB_WORKSPACE/build/Zydis.bundle" --all
           git -C third_party/zydis/dependencies/zycore bundle create "$GITHUB_WORKSPACE/build/Zycore.bundle" --all
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: directdraw-${{ matrix.os }}
@@ -80,15 +80,15 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
   windows_gui_memory:
-    runs-on: windows-2022
+    runs-on: windows-2025-vs2026
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           submodules: false
       - run: git submodule update --init --recursive third_party/zydis
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
       - uses: ilammy/msvc-dev-cmd@v1
@@ -100,7 +100,7 @@ jobs:
         run: cmake --build asan --target win2win_exception_unwind win2win_gui_boundary win2win_directdraw_boundary win2win_resource_tests --parallel 2
       - name: Run native window failure-path and resource tests
         run: ctest --test-dir asan -R "^(exception_unwind|gui_boundary|directdraw_boundary|resources)$" --output-on-failure
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: directdraw-windows-asan

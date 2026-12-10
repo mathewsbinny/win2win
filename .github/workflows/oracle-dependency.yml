@@ -17,7 +17,7 @@ jobs:
           set -euo pipefail
           python3 -m pip download unicorn==2.1.2 --platform manylinux_2_17_x86_64 --python-version 313 --implementation cp --abi cp313 --only-binary=:all: --no-deps --dest wheelhouse
           sha256sum wheelhouse/* > SHA256SUMS
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: unicorn-2.1.2-test-only
           path: |
