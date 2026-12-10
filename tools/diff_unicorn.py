@@ -109,8 +109,11 @@ EDGE_FLOATS_F32 = (
     0xBF800000,  # -1.0
     0x7F800000,  # +inf
     0xFF800000,  # -inf
-    0x7FC00000,  # qNaN
+    0x7FC00000,  # +qNaN
+    0xFFC00000,  # -qNaN
     0x00000001,  # min subnormal
+    0x7F7FFFFF,  # FLT_MAX
+    0xFF7FFFFF,  # -FLT_MAX
 )
 
 
@@ -148,7 +151,19 @@ def build_vector(rng: random.Random, entry: int, budget: int, pointer_mode: bool
         struct.pack_into('<I', stack_buf, STACK_DUMP_BEFORE + 8, SCRATCH_BASE + 0x300)
         struct.pack_into('<I', stack_buf, STACK_DUMP_BEFORE + 12, rng.randint(0, 16))
         struct.pack_into('<I', stack_buf, STACK_DUMP_BEFORE + 16, rng.randint(0, 16))
-    scratch_buf = rng.randbytes(SCRATCH_DUMP_LEN)
+    elif edge_mode:
+        # Populate stack args with adversarial edge floats/ints for x87/SSE/math functions
+        for arg_i in range(6):
+            pool = EDGE_FLOATS_F32 if (arg_i % 2 == 0) else EDGE_INTS
+            struct.pack_into('<I', stack_buf, STACK_DUMP_BEFORE + 4 + arg_i * 4, rng.choice(pool))
+    if edge_mode:
+        sbuf = bytearray(SCRATCH_DUMP_LEN)
+        for off in range(0, SCRATCH_DUMP_LEN, 4):
+            pool = EDGE_FLOATS_F32 if ((off // 4) % 2 == 0) else EDGE_INTS
+            struct.pack_into('<I', sbuf, off, rng.choice(pool))
+        scratch_buf = bytes(sbuf)
+    else:
+        scratch_buf = rng.randbytes(SCRATCH_DUMP_LEN)
 
     return {
         'entry': entry,
@@ -368,6 +383,34 @@ def compare_states(uc_res: dict[str, Any], w2w_res: dict[str, Any]) -> list[str]
     return diffs
 
 
+def discover_direct_callees(mapped_images: list[tuple[int, int, bytes, list[int]]],
+                            entry: int, window: int = 0x200) -> list[tuple[int, int, int]]:
+    """Scan a function's initial bytes for direct x86 CALL rel32 (0xE8) targets inside mapped code."""
+    for base, size, mapped, prots in mapped_images:
+        if not (base <= entry < base + size):
+            continue
+        off0 = entry - base
+        end = min(size - 5, off0 + window)
+        found: list[int] = []
+        seen: set[int] = {entry}
+        for pos in range(off0, end):
+            if mapped[pos] != 0xE8:
+                continue
+            rel = struct.unpack_from('<i', mapped, pos + 1)[0]
+            target = (base + pos + 5 + rel) & 0xFFFFFFFF
+            if target in seen:
+                continue
+            if base <= target < base + size:
+                page_idx = (target - base) // 0x1000
+                if page_idx < len(prots) and (prots[page_idx] & UC_PROT_EXEC):
+                    seen.add(target)
+                    found.append(target)
+                    if len(found) >= 8:
+                        break
+        return [(va, (va ^ 0x13572468) & 0xFFFFFFFF, 0) for va in found]
+    return []
+
+
 def run_differential_test(
     image: Path,
     runner: Path,
@@ -378,6 +421,7 @@ def run_differential_test(
     budget: int = 50000,
     max_verified_functions: int | None = None,
     stubs: list[tuple[int, int, int]] | None = None,
+    auto_stub_callees: bool = False,
 ) -> dict[str, Any]:
     rng = random.Random(seed)
     mapped_images: list[tuple[int, int, bytes, list[int]]] = []
@@ -400,11 +444,18 @@ def run_differential_test(
             break
         fn_vecs: list[dict[str, Any]] = []
         fn_uc: list[dict[str, Any]] = []
+        auto_stubs: list[tuple[int, int, int]] | None = None
         for vi in range(vectors_per_fn):
             vec = build_vector(rng, fn, budget, pointer_mode=(vi % 2 == 0), edge_mode=(vi % 3 == 2))
             if stubs:
                 vec['stubs'] = list(stubs)
             ures = oracle.run_vector(vec)
+            if not ures['ok'] and auto_stub_callees:
+                if auto_stubs is None:
+                    auto_stubs = discover_direct_callees(mapped_images, fn)
+                if auto_stubs:
+                    vec['stubs'] = list(stubs or []) + auto_stubs
+                    ures = oracle.run_vector(vec)
             if ures['ok']:
                 fn_vecs.append(vec)
                 fn_uc.append(ures)
@@ -486,6 +537,8 @@ def main() -> int:
     parser.add_argument('--budget', type=int, default=50000, help='Instruction budget per vector')
     parser.add_argument('--stub', action='append', default=[],
                         help='Stub callee VA as 0xVA=0xRET[:stack_args] in both Unicorn and Win2Win')
+    parser.add_argument('--auto-stub-callees', action='store_true',
+                        help='Automatically stub direct CALL rel32 callees on non-leaf functions')
     parser.add_argument('--report', type=Path, help='Optional JSON report output path')
     args = parser.parse_args()
 
@@ -534,6 +587,7 @@ def main() -> int:
         budget=args.budget,
         max_verified_functions=args.max_functions,
         stubs=parsed_stubs,
+        auto_stub_callees=args.auto_stub_callees,
     )
     if args.report:
         args.report.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
