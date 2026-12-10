@@ -1842,7 +1842,17 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     if(!use_dll_shards) {
         for(const auto& pf:page_files)cmake<<pf<<'\n';
     }
+    std::string out_name="recompiled_program";
+    if(!project_options.output_name.empty()) {
+        std::string clean;
+        for(unsigned char c:project_options.output_name) {
+            if(c!='"' && c!='\\' && c!='/' && c!='\n' && c!='\r' && c!=';')clean.push_back(char(c));
+        }
+        if(!clean.empty())out_name=clean;
+    }
     cmake<<")\ntarget_link_libraries(recompiled_program PRIVATE win2win_guest)\n"
+         <<"set(WIN2WIN_OUTPUT_NAME \""<<out_name<<"\" CACHE STRING \"Output executable base name\")\n"
+         <<"set_target_properties(recompiled_program PROPERTIES OUTPUT_NAME \"${WIN2WIN_OUTPUT_NAME}\")\n"
          <<"target_precompile_headers(recompiled_program PRIVATE <win2win/compiled.hpp> <win2win/sse.hpp>)\n"
          <<"option(WIN2WIN_UNITY_BUILD \"Batch generated code_page_*.cpp units for faster full rebuilds\" ON)\n"
          <<"option(WIN2WIN_FAST_AVX2 \"Enable AVX2 codegen on generated pages\" OFF)\n"
@@ -1851,6 +1861,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
          <<"option(WIN2WIN_PGO_USE \"Build with MSVC Profile-Guided Optimization profile (/GL /LTCG:PGOPTIMIZE)\" OFF)\n"
          <<"set(WIN2WIN_UNITY_BATCH_SIZE 16 CACHE STRING \"Pages per unity batch when WIN2WIN_UNITY_BUILD=ON\")\n"
          <<"if(MSVC)\n"
+         <<"  target_compile_options(recompiled_program PRIVATE /bigobj)\n"
          <<"  target_link_options(recompiled_program PRIVATE /OPT:REF /OPT:ICF)\n"
          <<"  if(WIN2WIN_FAST_AVX2)\n"
          <<"    target_compile_options(recompiled_program PRIVATE /arch:AVX2)\n"
@@ -1894,6 +1905,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                  <<"  set_target_properties("<<sname<<" PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE \"${WIN2WIN_UNITY_BATCH_SIZE}\")\n"
                  <<"endif()\n"
                  <<"if(MSVC)\n"
+                 <<"  target_compile_options("<<sname<<" PRIVATE /bigobj)\n"
                  <<"  target_link_options("<<sname<<" PRIVATE /OPT:REF /OPT:ICF)\n"
                  <<"  if(WIN2WIN_FAST_AVX2)\n"
                  <<"    target_compile_options("<<sname<<" PRIVATE /arch:AVX2)\n"

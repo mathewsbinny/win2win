@@ -326,6 +326,10 @@ int main(int argc,char** argv) {
         }
         if(command=="cfg") {const auto text=g.json(image);write_report(output,text);return g.budget_exhausted?3:0;}
         if(command=="project") {
+            if(project_options.output_name.empty()) {
+                const auto stem=std::filesystem::path(argv[2]).stem().string();
+                if(!stem.empty())project_options.output_name=stem+" Recompiled";
+            }
             discover_modules(g,modules,budget,object_tables,seeds,nullptr,data_tables,rtti_tables,prologues);
             wr::emit_project(image,g,output,partial,modules,hot_entries,project_options);
             std::cout<<"generated native project with "<<g.instructions.size()<<" admitted instructions\n";

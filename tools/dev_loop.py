@@ -145,8 +145,13 @@ def build_project(cmake: str, build: Path, configuration: str, jobs: int | None)
     if jobs is not None:
         command += ['--parallel', str(jobs)]
     subprocess.run(command, check=True)
-    name = 'recompiled_program.exe' if os.name == 'nt' else 'recompiled_program'
-    candidates = [build / name, build / configuration / name]
+    ext = '.exe' if os.name == 'nt' else ''
+    candidates = [build / f'recompiled_program{ext}', build / configuration / f'recompiled_program{ext}']
+    for directory in (build, build / configuration):
+        if directory.is_dir():
+            for p in sorted(directory.glob(f'* Recompiled{ext}')):
+                if p.is_file():
+                    return p
     for executable in candidates:
         if executable.is_file():
             return executable

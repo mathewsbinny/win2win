@@ -109,6 +109,7 @@ struct SemanticFunctionInfo {
 struct EmitProjectOptions {
     bool function_lift{false};
     bool fast_codegen{false};
+    std::string output_name;
     std::map<Address, SemanticFunctionInfo> semantic_index;
 };
 std::string coverage_json(const Graph& graph,std::span<const CoverageImage> images={});
