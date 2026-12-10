@@ -938,6 +938,20 @@ public:
         store(a,next,w);
         return old;
     }
+    bool flat_range_readable(U32 addr,U32 len) const noexcept {
+        if(!flat_arena_ || !flat_perms_ || !len)return flat_arena_ && flat_perms_ && !len;
+        if(std::uint64_t(addr)+len>0x100000000ull)return false;
+        for(U32 p=addr>>12, end=(addr+len-1)>>12; p<=end; ++p)
+            if(!(std::atomic_ref<std::uint8_t>(flat_perms_[p]).load(std::memory_order_acquire)&Read))return false;
+        return true;
+    }
+    bool flat_range_writable(U32 addr,U32 len) const noexcept {
+        if(!flat_arena_ || !flat_perms_ || !len)return flat_arena_ && flat_perms_ && !len;
+        if(std::uint64_t(addr)+len>0x100000000ull)return false;
+        for(U32 p=addr>>12, end=(addr+len-1)>>12; p<=end; ++p)
+            if(!(std::atomic_ref<std::uint8_t>(flat_perms_[p]).load(std::memory_order_acquire)&FLAT_WRITABLE))return false;
+        return true;
+    }
     friend struct FlatMem;
 };
 
