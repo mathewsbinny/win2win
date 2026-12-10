@@ -821,4 +821,15 @@ class Frontend(unittest.TestCase):
         dispatch = (proj / 'dispatch.cpp').read_text(encoding='utf-8')
         self.assertIn('kFunctions[]', dispatch)
 
+    def test_function_lift_fast_codegen(self):
+        # 0x401000: xor eax,eax; mov ecx, 5; loop: add eax, ecx; dec ecx; jnz loop; ret
+        code = bytes.fromhex('31c0 b905000000 01c8 49 75fb c3')
+        image = make_pe(code)
+        proj = self.path / 'fast_proj'
+        self.invoke('project', image, proj, '--function-lift', '--fast-codegen')
+        tu = (proj / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertNotIn('last_pc', tu)
+        self.assertEqual(tu.count('verify_page_bytes'), 1)
+        self.assertIn('FastSync', tu)
+
 if __name__=='__main__': unittest.main(verbosity=2)

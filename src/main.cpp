@@ -260,6 +260,10 @@ int main(int argc,char** argv) {
                 if(command!="project")throw std::runtime_error("--function-lift requires project");
                 project_options.function_lift=true;continue;
             }
+            if(arg=="--fast-codegen"){
+                if(command!="project")throw std::runtime_error("--fast-codegen requires project");
+                project_options.fast_codegen=true;continue;
+            }
             if(arg=="--entry" || arg=="--max-instructions" || arg=="--name" || arg=="--seed" || arg=="--seed-file" || arg=="--hot-block" || arg=="--module" || arg=="--semantic-index") {
                 if(n+1>=argc)throw std::runtime_error("option requires a value: "+arg);
                 const std::string value=argv[++n];
