@@ -931,6 +931,7 @@ std::optional<std::string> try_fuse_cmp_jcc(const Instruction& cmp_i,const Instr
     const unsigned w=d.size;
     if(w!=8 && w!=16 && w!=32)return std::nullopt;
     const std::string stype=(w==32)?"std::int32_t":((w==16)?"std::int16_t":"std::int8_t");
+    const std::string msk=(w==8)?"&0xffu":((w==16)?"&0xffffu":"");
     const auto jop=jcc_i.decoded.mnemonic;
     std::string cond;
     if(op==ZYDIS_MNEMONIC_CMP) {
@@ -947,7 +948,7 @@ std::optional<std::string> try_fuse_cmp_jcc(const Instruction& cmp_i,const Instr
         case ZYDIS_MNEMONIC_JNLE: cond=stype+"(_fa)>"+stype+"(_fb)";break;
         default:return std::nullopt;
         }
-        return "const wr::U32 _fa="+read(cmp_i,d)+";const wr::U32 _fb="+read(cmp_i,src)+";const bool taken=("+cond+");";
+        return "const wr::U32 _fa=("+read(cmp_i,d)+")"+msk+";const wr::U32 _fb=("+read(cmp_i,src)+")"+msk+";const bool taken=("+cond+");";
     } else {
         switch(jop) {
         case ZYDIS_MNEMONIC_JZ:   cond="_fr==0u";break;
@@ -956,11 +957,11 @@ std::optional<std::string> try_fuse_cmp_jcc(const Instruction& cmp_i,const Instr
         case ZYDIS_MNEMONIC_JNS:  cond=stype+"(_fr)>=0";break;
         case ZYDIS_MNEMONIC_JL:   cond=stype+"(_fr)<0";break;
         case ZYDIS_MNEMONIC_JNL:  cond=stype+"(_fr)>=0";break;
-        case ZYDIS_MNEMONIC_JLE:  cond=stype+"(_fr)<=0";break;
+        case ZYDIS_MNEMONIC_JLE:  cond=stype+"(_fr)<="+std::string("0");break;
         case ZYDIS_MNEMONIC_JNLE: cond=stype+"(_fr)>0";break;
         default:return std::nullopt;
         }
-        return "const wr::U32 _fr=("+read(cmp_i,d)+")&("+read(cmp_i,src)+");const bool taken=("+cond+");";
+        return "const wr::U32 _fr=(("+read(cmp_i,d)+")&("+read(cmp_i,src)+"))"+msk+";const bool taken=("+cond+");";
     }
 }
 }
@@ -1363,7 +1364,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             }
             unnamed_fns.push_back(entry_va);
         }
-        constexpr std::size_t fns_per_group=64;
+        constexpr std::size_t fns_per_group=128;
         for(std::size_t i=0;i<unnamed_fns.size();i+=fns_per_group) {
             const std::string gname="fn_group_"+std::to_string(i/fns_per_group)+".cpp";
             auto& dst=file_groups[gname];
@@ -1371,12 +1372,13 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             dst.insert(dst.end(),unnamed_fns.begin()+i,unnamed_fns.begin()+end);
         }
         const bool sharded=file_groups.size()>2000;
+        const std::size_t files_per_shard=300; // <= 38,400 exports/DLL (well under PE 65,535 limit)
         std::map<Address,std::size_t> fn_shard;
         {
             std::size_t idx=0;
             for(const auto& [fname,fvec]:file_groups) {
                 (void)fname;
-                const std::size_t shard_id=sharded?(idx/1400):0;
+                const std::size_t shard_id=sharded?(idx/files_per_shard):0;
                 for(const auto ea:fvec)fn_shard[ea]=shard_id;
                 ++idx;
             }
@@ -1876,7 +1878,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
          <<"  set_source_files_properties(main.cpp dispatch.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)\n"
          <<"endif()\n";
     if(use_dll_shards) {
-        constexpr std::size_t pages_per_shard=1400;
+        const std::size_t pages_per_shard=project_options.function_lift?300u:1400u;
         const std::size_t num_shards=(page_files.size()+pages_per_shard-1)/pages_per_shard;
         for(std::size_t s=0;s<num_shards;++s) {
             const std::size_t begin=s*pages_per_shard;
