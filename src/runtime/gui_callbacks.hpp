@@ -1,7 +1,12 @@
 struct Frame {
     Gui& g;Process& p;std::shared_ptr<Window> w;UINT message;WPARAM native_w;LPARAM native_l;U32 wp{},lp{};
     Scratch scratch;std::function<void()> to_native=[]{},to_guest=[]{};std::vector<U32> transient;
-    Frame(Gui& gui,std::shared_ptr<Window> window,UINT m,WPARAM a,LPARAM b):g(gui),p(gui.p),w(std::move(window)),message(m),native_w(a),native_l(b),scratch(p){marshal();g.frames.push_back(this);}
+    Frame(Gui& gui,std::shared_ptr<Window> window,UINT m,WPARAM a,LPARAM b):g(gui),p(gui.p),w(std::move(window)),message(m),native_w(a),native_l(b),scratch(p){
+        try{marshal();}
+        catch(const GuestFault&){throw;}
+        catch(const std::runtime_error& e){g.unsupported("native window message "+hex(message)+": "+e.what());}
+        g.frames.push_back(this);
+    }
     ~Frame(){if(!g.frames.empty() && g.frames.back()==this)g.frames.pop_back();for(auto id:transient)g.handles.erase(id);}
     U32 borrow(Kind kind,std::uintptr_t native){if(!native)return 0;const auto id=g.token(kind,native,0,false,false);transient.push_back(id);return id;}
     void plain(void* native,std::size_t n){if(!native)g.unsupported("null native structure in window callback");lp=scratch.alloc(n);auto* b=static_cast<std::uint8_t*>(native);to_guest=[this,b,n]{p.memory.copy_in(lp,std::span(b,n));};to_native=[this,b,n]{auto v=read_bytes(p,lp,n);std::copy(v.begin(),v.end(),b);};to_guest();}
@@ -72,7 +77,9 @@ LRESULT CALLBACK Gui::procedure(HWND hwnd,UINT message,WPARAM a,LPARAM b) noexce
         }
         // Post-Windows-2000 host non-client/accessibility/broadcast transport is handled
         // by the host. Its undocumented or host-struct native pointers never enter the guest.
-        if(message==0x60 || (message>=0x90 && message<=0x95) || message==0xae || message==0xaf || message==WM_GETOBJECT ||
+        const auto fits_guest_scalar=[](std::uintptr_t value){return value<=0xffffffffull || value>=0xffffffff80000000ull;};
+        if((message>=0xc000 && (!fits_guest_scalar(a) || !fits_guest_scalar(std::uintptr_t(b)))) ||
+           message==0x60 || (message>=0x90 && message<=0x95) || message==0xae || message==0xaf || message==WM_GETOBJECT ||
            (message>=0x31e && message<=0x321) || message==0x33f || message==0x02e0 ||
            ((message==WM_DEVICECHANGE || message==WM_POWERBROADCAST) && b!=0)){
             ++g.host_only;g.host_only_ids.insert(message);return DefWindowProcA(hwnd,message,a,b);
