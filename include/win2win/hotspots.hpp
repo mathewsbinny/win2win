@@ -3,6 +3,7 @@
 #include "win2win/runtime.hpp"
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -32,6 +33,32 @@ struct NativeInflateResult {
 };
 NativeInflateResult native_zlib_decompress(const std::uint8_t* src, std::size_t src_len,
                                            std::uint8_t* dst, std::size_t dst_cap) noexcept;
+
+enum class NativeInflateStatus : int {
+    Ok = 0,
+    StreamEnd = 1,
+    DataError = -3,
+    BufError = -5,
+};
+
+class NativeZlibStream {
+public:
+    NativeZlibStream();
+    ~NativeZlibStream();
+    NativeZlibStream(NativeZlibStream&&) noexcept;
+    NativeZlibStream& operator=(NativeZlibStream&&) noexcept;
+
+    void reset() noexcept;
+    NativeInflateStatus step(const std::uint8_t* src, std::size_t src_len,
+                             std::uint8_t* dst, std::size_t dst_cap,
+                             std::size_t& consumed, std::size_t& produced) noexcept;
+    U32 adler() const noexcept;
+    bool done() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 class HotspotRegistry {
 public:

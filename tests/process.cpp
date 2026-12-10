@@ -2064,6 +2064,27 @@ try{
         std::array<std::uint8_t,16> head{};
         ip.memory.copy_out(out_va,head);
         CHECK(std::string_view(reinterpret_cast<const char*>(head.data()),16)=="Hello, Win2Win! ");
+        // Verify streaming NativeZlibStream with tiny 1-byte input / 3-byte output chunks
+        {
+            wr::NativeZlibStream zs;
+            std::vector<std::uint8_t> streamed;
+            std::size_t in_pos=0;
+            wr::NativeInflateStatus st=wr::NativeInflateStatus::Ok;
+            for(int guard=0; guard<1000 && st!=wr::NativeInflateStatus::StreamEnd; ++guard) {
+                std::uint8_t chunk[3]{};
+                std::size_t c=0, p=0;
+                const std::size_t in_take=(in_pos<sizeof(zbuf))?1u:0u;
+                st=zs.step(zbuf+in_pos,in_take,chunk,sizeof(chunk),c,p);
+                CHECK(st!=wr::NativeInflateStatus::DataError);
+                in_pos+=c;
+                streamed.insert(streamed.end(),chunk,chunk+p);
+            }
+            CHECK(st==wr::NativeInflateStatus::StreamEnd);
+            CHECK(in_pos==sizeof(zbuf));
+            CHECK(streamed.size()==256u);
+            CHECK(std::memcmp(streamed.data(),zout.data(),256u)==0);
+            CHECK(zs.adler()==zres.adler);
+        }
     }
     // Verify Process::save_snapshot / load_snapshot + --snapshot-before-api round-trip
     {
