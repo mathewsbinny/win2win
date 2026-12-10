@@ -96,6 +96,23 @@ class Direct3D11 final : public D3d11Host {
     DxgiAdapterLookup find_adapter;
     std::array<U32,count> tables{};
     std::map<U32,Object> objects;
+    std::vector<U32> free_tokens;
+    std::vector<U32> token_slabs;
+    U32 alloc_token() {
+        if(free_tokens.empty()) {
+            const U32 slab=p.allocate_bytes(65536u);
+            token_slabs.push_back(slab);
+            free_tokens.reserve(4096u);
+            for(U32 off=65536u;off>0;off-=16u)free_tokens.push_back(slab+off-16u);
+        }
+        const U32 tok=free_tokens.back();
+        free_tokens.pop_back();
+        return tok;
+    }
+    void free_token(U32 tok) {
+        p.memory.store(tok,0u,32);
+        free_tokens.push_back(tok);
+    }
 
     Object& object(U32 token,Kind kind) {
         const auto entry=objects.find(token);
@@ -122,13 +139,12 @@ class Direct3D11 final : public D3d11Host {
         }
         if(objects.size()>=65536)
             throw GuestFault(FaultKind::unsupported,p.cpu.eip,"Direct3D object limit exceeded");
-        const auto token=p.allocate_bytes(4);
+        const auto token=alloc_token();
         try {
             p.memory.store(token,tables[std::size_t(kind)],32);
-            p.memory.protect(token,4096,Memory::Read);
             objects.emplace(token,Object{kind,std::move(native)});
         } catch(...) {
-            p.memory.release(token);
+            free_token(token);
             throw;
         }
         return token;
@@ -140,7 +156,7 @@ class Direct3D11 final : public D3d11Host {
         if(!remaining) {
             while(!entry.mappings.empty())unmap_subresource(entry,entry.mappings.begin()->first);
             if(entry.buffer)p.memory.release(entry.buffer);
-            p.memory.release(token);
+            free_token(token);
             objects.erase(token);
         }
         return remaining;

@@ -2274,7 +2274,8 @@ U32 Process::reset_guest_stack_guard() {
 }
 namespace {
 U32 choose_guest_allocation(Memory& memory,U32 length) {
-    for(U32 base=0x10000000; base<=0x6fff0000u-length; base+=65536)
+    if(length>0x6efe0000u)return 0;
+    for(U32 base=0x10000000; base<=0x7efe0000u-length; base+=65536)
         if(memory.available(base,length))return base;
     return 0;
 }
