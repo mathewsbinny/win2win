@@ -43,6 +43,8 @@ struct ProcessOptions {
     bool fallback_interpreter{false};
     bool offline{false};
     bool fast_bink{false};
+    bool play_mode{false};
+    bool no_budget{false};
     std::filesystem::path missed_seeds_log;
     std::set<std::string> trace_apis;
     std::set<U32> first_hit_addresses;
@@ -224,6 +226,13 @@ private:
     void record_fault(GuestFault& fault,const Api* api=nullptr,std::uint64_t sequence=0) const;
     unsigned step_guest(std::optional<U32>& previous_pc,const char* failure,
                         std::optional<U32> callback_entry={},bool allow_hot_block=false,unsigned max_steps=1);
+    struct FastApis {
+        U32 memcpy_fn{}, memmove_fn{}, memset_fn{};
+        U32 get_current_thread_id{}, get_tick_count{}, qpc{};
+        U32 interlocked_inc{}, interlocked_dec{}, interlocked_xchg{}, interlocked_xadd{}, interlocked_cmpxchg{};
+    } fast_apis_;
+    void init_fast_apis();
+    bool try_fast_mt_api(Cpu& context,U32 eip,U32 thread_id);
     std::set<U32> missed_seeds_;
     std::uint64_t fallback_interpreted_instructions_{};
     bool try_fallback_interpret(Cpu& context,U32 pc,std::uint64_t& rem_budget);
