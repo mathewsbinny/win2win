@@ -245,7 +245,32 @@ U32 heap_create(Process& p,U32 flags,U32 initial,U32 maximum) {
     // an upper bound for both in-place and moving reallocations.
     const auto rounded=(std::uint64_t(maximum)+4095u)&~std::uint64_t(4095u);
     if(rounded>0xffffffffu){p.set_error(8);return 0;}
-    const auto id=p.state().next_heap;p.state().next_heap+=16;p.state().heaps[id]={U32(rounded),{}};return id;
+    const auto id=p.state().next_heap;p.state().next_heap+=16;p.state().heaps[id]=Win32State::Heap{U32(rounded),{},{},{},{}};return id;
+}
+namespace {
+constexpr U32 kHeapSlabSize=65536u;
+constexpr U32 kHeapMaxSlabBlock=16384u;
+std::optional<std::uint8_t> heap_bucket_for(U32 size) noexcept {
+    if(size>kHeapMaxSlabBlock)return std::nullopt;
+    const U32 req=std::max(size,1u);
+    for(std::uint8_t b=0;b<11u;++b)if((16u<<b)>=req)return b;
+    return std::nullopt;
+}
+U32 heap_slab_alloc(Process& p,Win32State::Heap& h,std::uint8_t bucket) {
+    auto& fl=h.free_lists[bucket];
+    if(fl.empty()) {
+        const U32 slab=owned_allocation(p,kHeapSlabSize);
+        if(!slab)return 0u;
+        h.slabs.push_back(slab);
+        const U32 stride=16u<<bucket;
+        const U32 count=kHeapSlabSize/stride;
+        fl.reserve(count);
+        for(U32 i=count;i>0;--i)fl.push_back(slab+(i-1u)*stride);
+    }
+    const U32 ptr=fl.back();
+    fl.pop_back();
+    return ptr;
+}
 }
 U32 owned_allocation(Process& p,U32 size) {
     const auto pointer=p.virtual_alloc(0,std::max(size,1u),0x3000,0x04);
@@ -262,17 +287,36 @@ U32 heap_allocate(Process& p,U32 heap,U32 flags,U32 size) {
         for(const auto& [at,n]:it->second.blocks){(void)at;total+=n;}
         if(total>maximum){p.set_error(8);return 0;}
     }
+    if(p.options.play_mode || it->second.blocks.size()>=256u) {
+        if(const auto b=heap_bucket_for(size)) {
+            const auto pointer=heap_slab_alloc(p,it->second,*b);
+            if(!pointer)return 0;
+            if((flags&8u) && size)zero(p.memory,pointer,size);
+            it->second.blocks[pointer]=size;
+            it->second.block_buckets[pointer]=*b;
+            return pointer;
+        }
+    }
     const auto pointer=owned_allocation(p,size);if(pointer)it->second.blocks[pointer]=size;return pointer;
 }
 U32 heap_free(Process& p,U32 heap,U32 flags,U32 pointer) {
     auto it=p.state().heaps.find(heap);if(it==p.state().heaps.end() || flags&~1u){p.set_error(87);return 0;}
     if(!pointer)return 1;auto block=it->second.blocks.find(pointer);if(block==it->second.blocks.end()){p.set_error(87);return 0;}
-    p.memory.release(pointer);it->second.blocks.erase(block);return 1;
+    if(const auto bit=it->second.block_buckets.find(pointer); bit!=it->second.block_buckets.end()) {
+        it->second.free_lists[bit->second].push_back(pointer);
+        it->second.block_buckets.erase(bit);
+    } else {
+        p.memory.release(pointer);
+    }
+    it->second.blocks.erase(block);return 1;
 }
 U32 heap_reallocate(Process& p,U32 heap,U32 flags,U32 pointer,U32 size) {
     auto it=p.state().heaps.find(heap);if(it==p.state().heaps.end() || flags&~0x19u){p.set_error(87);return 0;}
     auto block=it->second.blocks.find(pointer);if(block==it->second.blocks.end()){p.set_error(87);return 0;}
-    const auto prior=block->second;const auto allocation=p.memory.allocation(pointer);
+    const auto prior=block->second;
+    const auto old_bit=it->second.block_buckets.find(pointer);
+    const bool old_is_slab=(old_bit!=it->second.block_buckets.end());
+    const U32 capacity=old_is_slab?(16u<<old_bit->second):p.memory.allocation(pointer).size;
     // Check the budget before the in-place shortcut as well as before a move.
     // Failure must preserve the original allocation, bytes and requested size.
     if(size>guest_heap_max_block_size){p.set_error(8);return 0;}
@@ -281,12 +325,29 @@ U32 heap_reallocate(Process& p,U32 heap,U32 flags,U32 pointer,U32 size) {
         for(const auto& [at,n]:it->second.blocks)if(at!=pointer)total+=n;
         if(total>maximum){p.set_error(8);return 0;}
     }
-    if(size<=allocation.size){if((flags&8u) && size>prior)zero(p.memory,pointer+prior,size-prior);block->second=size;return pointer;}
+    if(size<=capacity){if((flags&8u) && size>prior)zero(p.memory,pointer+prior,size-prior);block->second=size;return pointer;}
     if(flags&0x10){p.set_error(8);return 0;}
-    auto replacement=owned_allocation(p,size);if(!replacement)return 0;
-    try {p.memory.move_bytes(replacement,pointer,std::min(prior,size));p.memory.release(pointer);}
-    catch(...){p.memory.release(replacement);throw;}
-    it->second.blocks.erase(pointer);it->second.blocks[replacement]=size;return replacement;
+    const auto new_b=(p.options.play_mode || it->second.blocks.size()>=256u)?heap_bucket_for(size):std::nullopt;
+    const auto replacement=new_b?heap_slab_alloc(p,it->second,*new_b):owned_allocation(p,size);
+    if(!replacement)return 0;
+    try {
+        p.memory.move_bytes(replacement,pointer,std::min(prior,size));
+        if((flags&8u) && size>prior)zero(p.memory,replacement+prior,size-prior);
+        if(old_is_slab) {
+            it->second.free_lists[old_bit->second].push_back(pointer);
+            it->second.block_buckets.erase(old_bit);
+        } else {
+            p.memory.release(pointer);
+        }
+    } catch(...) {
+        if(new_b)it->second.free_lists[*new_b].push_back(replacement);
+        else p.memory.release(replacement);
+        throw;
+    }
+    it->second.blocks.erase(pointer);
+    it->second.blocks[replacement]=size;
+    if(new_b)it->second.block_buckets[replacement]=*new_b;
+    return replacement;
 }
 
 namespace {
@@ -1327,7 +1388,7 @@ void install_win32(Process& p) {
     kernel(p,"HeapFree",3,[](auto& q){return heap_free(q,arg(q,0),arg(q,1),arg(q,2));});
     kernel(p,"HeapReAlloc",4,[](auto& q){return heap_reallocate(q,arg(q,0),arg(q,1),arg(q,2),arg(q,3));});
     kernel(p,"HeapSize",3,[](auto& q){auto it=q.state().heaps.find(arg(q,0));if(it==q.state().heaps.end() || arg(q,1)&~1u){q.set_error(87);return 0xffffffffu;}auto b=it->second.blocks.find(arg(q,2));if(b==it->second.blocks.end()){q.set_error(87);return 0xffffffffu;}return b->second;});
-    kernel(p,"HeapDestroy",1,[](auto& q){const auto heap=arg(q,0);auto it=q.state().heaps.find(heap);if(it==q.state().heaps.end() || heap==q.state().process_heap){q.set_error(6);return 0;}for(auto& [at,size]:it->second.blocks){(void)size;q.memory.release(at);}q.state().heaps.erase(it);return 1;});
+    kernel(p,"HeapDestroy",1,[](auto& q){const auto heap=arg(q,0);auto it=q.state().heaps.find(heap);if(it==q.state().heaps.end() || heap==q.state().process_heap){q.set_error(6);return 0;}for(auto& [at,size]:it->second.blocks){(void)size;if(!it->second.block_buckets.contains(at))q.memory.release(at);}for(const auto slab:it->second.slabs)q.memory.release(slab);q.state().heaps.erase(it);return 1;});
     for(bool local:{false,true}) {
         kernel(p,local?"LocalAlloc":"GlobalAlloc",2,[local](auto& q){return allocate_legacy_block(q,arg(q,0),arg(q,1),!local);});
         kernel(p,local?"LocalFree":"GlobalFree",1,[](auto& q){return free_legacy_block(q,arg(q,0));});
