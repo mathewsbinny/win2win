@@ -82,11 +82,15 @@ TextureBlock texture_block(DXGI_FORMAT format) {
 }
 
 class Direct3D11 final : public D3d11Host {
+    struct SubresourceMap {
+        U32 buffer{};
+        Owner context{};
+    };
     struct Object {
         Kind kind;
         Owner native;
-        U32 refs{1},buffer{},mapped_subresource{};
-        Owner mapping_context{};
+        U32 refs{1},buffer{};
+        std::map<U32,SubresourceMap> mappings;
     };
     Process& p;
     DxgiAdapterLookup find_adapter;
@@ -134,7 +138,7 @@ class Direct3D11 final : public D3d11Host {
         auto& entry=object(token,kind);
         const auto remaining=--entry.refs;
         if(!remaining) {
-            if(entry.mapping_context)unmap_resource(entry);
+            while(!entry.mappings.empty())unmap_subresource(entry,entry.mappings.begin()->first);
             if(entry.buffer)p.memory.release(entry.buffer);
             p.memory.release(token);
             objects.erase(token);
@@ -504,7 +508,7 @@ class Direct3D11 final : public D3d11Host {
     U32 map_resource(Args a) {
         auto& context=get<ID3D11DeviceContext>(a[0],Kind::context11);
         auto& entry=resource11(a[1]);
-        if(entry.mapping_context || (entry.kind==Kind::buffer11 && a[2]))return U32(E_INVALIDARG);
+        if(entry.mappings.contains(a[2]) || (entry.kind==Kind::buffer11 && a[2]))return U32(E_INVALIDARG);
         if(!a[5])return U32(E_INVALIDARG);
         p.memory.check(a[5],12,Memory::Write);
         auto* resource=static_cast<ID3D11Resource*>(entry.native.get());
@@ -546,18 +550,17 @@ class Direct3D11 final : public D3d11Host {
             throw;
         }
         context.AddRef();
-        entry.mapping_context.reset(&context);
-        entry.mapped_subresource=a[2];
-        entry.buffer=alias;
+        entry.mappings.emplace(a[2],SubresourceMap{alias,Owner{&context}});
         return U32(hr);
     }
 
-    void unmap_resource(Object& entry) {
-        p.memory.release(entry.buffer);
-        auto* context=static_cast<ID3D11DeviceContext*>(entry.mapping_context.get());
-        context->Unmap(static_cast<ID3D11Resource*>(entry.native.get()),entry.mapped_subresource);
-        entry.buffer=0;
-        entry.mapping_context.reset();
+    void unmap_subresource(Object& entry,U32 subresource) {
+        const auto it=entry.mappings.find(subresource);
+        if(it==entry.mappings.end())return;
+        p.memory.release(it->second.buffer);
+        auto* context=static_cast<ID3D11DeviceContext*>(it->second.context.get());
+        context->Unmap(static_cast<ID3D11Resource*>(entry.native.get()),subresource);
+        entry.mappings.erase(it);
     }
 
     U32 update_subresource(Args a) {
@@ -910,9 +913,11 @@ public:
             add(15,"Unmap",3,[this](Args a){
                 auto& context=get<ID3D11DeviceContext>(a[0],Kind::context11);
                 auto& entry=resource11(a[1]);
-                if(a[2]!=entry.mapped_subresource || entry.mapping_context.get()!=&context)
+                const auto it=entry.mappings.find(a[2]);
+                if(it==entry.mappings.end())return 0u;
+                if(it->second.context.get()!=&context)
                     throw GuestFault(FaultKind::unsupported,p.cpu.eip,"invalid D3D11 resource unmap");
-                unmap_resource(entry);
+                unmap_subresource(entry,a[2]);
                 return 0u;
             });
             add(16,"PSSetConstantBuffers",4,[this](Args a){
