@@ -607,6 +607,60 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget) {
         }
         s.eip=next_pc; return true;
     }
+    if(mn==ZYDIS_MNEMONIC_SHUFPS || mn==ZYDIS_MNEMONIC_PSHUFD) {
+        unsigned dst=0; if(nops<3 || op0.type!=ZYDIS_OPERAND_TYPE_REGISTER || !map_xmm(op0.reg.value,dst))return false;
+        __m128 a{},b{}; load_xmm(s,dst,a);
+        if(!read_xmm_op(s,m,op1,16u,true,b))return false;
+        const U32 imm=U32(ins->operands[2].imm.value.u)&0xffu;
+        std::array<U32,4> va{},vb{},vo{};
+        std::memcpy(va.data(),&a,16); std::memcpy(vb.data(),&b,16);
+        if(mn==ZYDIS_MNEMONIC_SHUFPS) {
+            vo[0]=va[(imm>>0)&3u]; vo[1]=va[(imm>>2)&3u];
+            vo[2]=vb[(imm>>4)&3u]; vo[3]=vb[(imm>>6)&3u];
+        } else {
+            vo[0]=vb[(imm>>0)&3u]; vo[1]=vb[(imm>>2)&3u];
+            vo[2]=vb[(imm>>4)&3u]; vo[3]=vb[(imm>>6)&3u];
+        }
+        __m128 r{}; std::memcpy(&r,vo.data(),16);
+        store_xmm(s,dst,r);
+        s.eip=next_pc; return true;
+    }
+    if(mn==ZYDIS_MNEMONIC_UNPCKLPS || mn==ZYDIS_MNEMONIC_UNPCKHPS || mn==ZYDIS_MNEMONIC_MOVLHPS || mn==ZYDIS_MNEMONIC_MOVHLPS ||
+       mn==ZYDIS_MNEMONIC_MAXPS || mn==ZYDIS_MNEMONIC_MINPS || mn==ZYDIS_MNEMONIC_MAXSS || mn==ZYDIS_MNEMONIC_MINSS ||
+       mn==ZYDIS_MNEMONIC_SQRTSS || mn==ZYDIS_MNEMONIC_SQRTPS || mn==ZYDIS_MNEMONIC_RSQRTSS || mn==ZYDIS_MNEMONIC_RSQRTPS ||
+       mn==ZYDIS_MNEMONIC_RCPSS || mn==ZYDIS_MNEMONIC_RCPPS) {
+        unsigned dst=0; if(op0.type!=ZYDIS_OPERAND_TYPE_REGISTER || !map_xmm(op0.reg.value,dst))return false;
+        const bool scalar=(mn==ZYDIS_MNEMONIC_MAXSS||mn==ZYDIS_MNEMONIC_MINSS||mn==ZYDIS_MNEMONIC_SQRTSS||mn==ZYDIS_MNEMONIC_RSQRTSS||mn==ZYDIS_MNEMONIC_RCPSS);
+        __m128 a{},b{}; load_xmm(s,dst,a);
+        if(!read_xmm_op(s,m,op1,scalar?4u:16u,!scalar,b))return false;
+        __m128 r{};
+        sse_fp_guard(s,[&]{
+            if(mn==ZYDIS_MNEMONIC_UNPCKLPS)r=_mm_unpacklo_ps(a,b);
+            else if(mn==ZYDIS_MNEMONIC_UNPCKHPS)r=_mm_unpackhi_ps(a,b);
+            else if(mn==ZYDIS_MNEMONIC_MOVLHPS)r=_mm_movelh_ps(a,b);
+            else if(mn==ZYDIS_MNEMONIC_MOVHLPS)r=_mm_movehl_ps(a,b);
+            else if(mn==ZYDIS_MNEMONIC_MAXPS)r=_mm_max_ps(a,b);
+            else if(mn==ZYDIS_MNEMONIC_MINPS)r=_mm_min_ps(a,b);
+            else if(mn==ZYDIS_MNEMONIC_MAXSS)r=_mm_max_ss(a,b);
+            else if(mn==ZYDIS_MNEMONIC_MINSS)r=_mm_min_ss(a,b);
+            else if(mn==ZYDIS_MNEMONIC_SQRTSS)r=_mm_sqrt_ss(b);
+            else if(mn==ZYDIS_MNEMONIC_SQRTPS)r=_mm_sqrt_ps(b);
+            else if(mn==ZYDIS_MNEMONIC_RSQRTSS)r=_mm_rsqrt_ss(b);
+            else if(mn==ZYDIS_MNEMONIC_RSQRTPS)r=_mm_rsqrt_ps(b);
+            else if(mn==ZYDIS_MNEMONIC_RCPSS)r=_mm_rcp_ss(b);
+            else r=_mm_rcp_ps(b);
+            if(mn==ZYDIS_MNEMONIC_SQRTSS||mn==ZYDIS_MNEMONIC_RSQRTSS||mn==ZYDIS_MNEMONIC_RCPSS)
+                r=_mm_move_ss(a,r);
+        });
+        store_xmm(s,dst,r);
+        s.eip=next_pc; return true;
+    }
+    if(mn==ZYDIS_MNEMONIC_MOVMSKPS) {
+        unsigned src=0; if(op1.type!=ZYDIS_OPERAND_TYPE_REGISTER || !map_xmm(op1.reg.value,src))return false;
+        __m128 v{}; load_xmm(s,src,v);
+        if(!write_op(s,m,op0,U32(_mm_movemask_ps(v))))return false;
+        s.eip=next_pc; return true;
+    }
     if(mn==ZYDIS_MNEMONIC_UCOMISS || mn==ZYDIS_MNEMONIC_COMISS || mn==ZYDIS_MNEMONIC_UCOMISD || mn==ZYDIS_MNEMONIC_COMISD) {
         unsigned dst=0; if(op0.type!=ZYDIS_OPERAND_TYPE_REGISTER || !map_xmm(op0.reg.value,dst))return false;
         const bool is_d=(mn==ZYDIS_MNEMONIC_UCOMISD||mn==ZYDIS_MNEMONIC_COMISD);
