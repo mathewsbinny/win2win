@@ -36,6 +36,7 @@ struct PageSliceRun {
     U32 last_pc{};
     unsigned limit{},completed{};
     bool allow_cross_page{true};
+    unsigned call_depth{};
 };
 using PageSliceFunction=void(*)(Cpu&,Memory&,std::uint64_t&,PageSliceRun&);
 using FastPageSliceFunction=void(*)(FastCpu&,Cpu&,FlatMem&,Memory&,std::uint64_t&,PageSliceRun&);

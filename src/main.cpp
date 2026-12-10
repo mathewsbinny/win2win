@@ -156,6 +156,81 @@ void discover_modules(wr::Graph& graph,std::span<const wr::LiftedImage> modules,
         graph.diagnostics.insert(graph.diagnostics.end(),dll.diagnostics.begin(),dll.diagnostics.end());
     }
 }
+void load_semantic_index(const std::string& path,std::map<wr::Address,wr::SemanticFunctionInfo>& out) {
+    std::ifstream input(path);
+    if(!input)throw std::runtime_error("cannot open semantic index: "+path);
+    const std::string text((std::istreambuf_iterator<char>(input)),std::istreambuf_iterator<char>());
+    const auto extract_str=[](std::string_view obj,std::string_view key)->std::string {
+        const std::string pat="\""+std::string(key)+"\"";
+        auto pos=obj.find(pat);
+        if(pos==std::string_view::npos)return {};
+        pos=obj.find(':',pos+pat.size());
+        if(pos==std::string_view::npos)return {};
+        ++pos;
+        while(pos<obj.size() && (obj[pos]==' ' || obj[pos]=='\t' || obj[pos]=='\n' || obj[pos]=='\r'))++pos;
+        if(pos>=obj.size() || obj[pos]!='"')return {};
+        ++pos;
+        std::string val;
+        while(pos<obj.size() && obj[pos]!='"') {
+            if(obj[pos]=='\\' && pos+1<obj.size()){++pos;val.push_back(obj[pos]);}
+            else val.push_back(obj[pos]);
+            ++pos;
+        }
+        return val;
+    };
+    const auto extract_va=[&](std::string_view obj)->std::optional<wr::Address> {
+        for(std::string_view key:{"va","entry","address"}) {
+            const auto s=extract_str(obj,key);
+            if(!s.empty()) {
+                try{return number(s);}catch(...){}
+            }
+            const std::string pat="\""+std::string(key)+"\"";
+            auto pos=obj.find(pat);
+            if(pos==std::string_view::npos)continue;
+            pos=obj.find(':',pos+pat.size());
+            if(pos==std::string_view::npos)continue;
+            ++pos;
+            while(pos<obj.size() && (obj[pos]==' ' || obj[pos]=='\t'))++pos;
+            if(pos<obj.size() && std::isdigit(static_cast<unsigned char>(obj[pos]))) {
+                std::size_t end=pos;
+                while(end<obj.size() && std::isdigit(static_cast<unsigned char>(obj[end])))++end;
+                try{return number(std::string(obj.substr(pos,end-pos)));}catch(...){}
+            }
+        }
+        return std::nullopt;
+    };
+    std::size_t i=0;
+    while(i<text.size()) {
+        if(text[i]!='{'){++i;continue;}
+        int depth=0;
+        bool in_str=false;
+        std::size_t j=i;
+        for(;j<text.size();++j) {
+            if(in_str){if(text[j]=='\\')++j;else if(text[j]=='"')in_str=false;}
+            else if(text[j]=='"')in_str=true;
+            else if(text[j]=='{')++depth;
+            else if(text[j]=='}'){if(--depth==0)break;}
+        }
+        if(j<text.size() && depth==0) {
+            const std::string_view obj(text.data()+i,j-i+1);
+            if(obj.find("\"functions\"")!=std::string_view::npos) {
+                ++i;
+                continue;
+            }
+            if(const auto va=extract_va(obj)) {
+                wr::SemanticFunctionInfo info;
+                info.name=extract_str(obj,"name");
+                if(info.name.empty())info.name=extract_str(obj,"symbol");
+                info.class_name=extract_str(obj,"class_name");
+                if(info.class_name.empty())info.class_name=extract_str(obj,"rtti_class");
+                info.source_file=extract_str(obj,"source_file");
+                if(!info.name.empty() || !info.class_name.empty() || !info.source_file.empty())
+                    out[*va]=std::move(info);
+            }
+            i=j+1;
+        } else ++i;
+    }
+}
 }
 int main(int argc,char** argv) {
     try {
@@ -167,6 +242,7 @@ int main(int argc,char** argv) {
         const std::string command=argv[1];
         if(command!="analyze" && command!="cfg" && command!="lift" && command!="dump-image" && command!="coverage" && command!="imports" && command!="project")throw std::runtime_error("unknown command");
         const auto image=wr::Image::load(argv[2]);auto entry=image.entry;std::uint32_t budget=1000000;bool image_roots=true,partial=false,object_tables=false,data_tables=false,rtti_tables=false,prologues=false;
+        wr::EmitProjectOptions project_options{};
         std::string output,name="recompiled";std::set<wr::Address> seeds,hot_entries;
         std::vector<std::filesystem::path> module_paths;
         for(int n=3;n<argc;++n) {
@@ -180,12 +256,20 @@ int main(int argc,char** argv) {
             if(arg=="--discover-rtti"){rtti_tables=true;continue;}
             if(arg=="--discover-prologues"){prologues=true;continue;}
             if(arg=="--discover-all"){object_tables=true;data_tables=true;rtti_tables=true;prologues=true;continue;}
-            if(arg=="--entry" || arg=="--max-instructions" || arg=="--name" || arg=="--seed" || arg=="--seed-file" || arg=="--hot-block" || arg=="--module") {
+            if(arg=="--function-lift"){
+                if(command!="project")throw std::runtime_error("--function-lift requires project");
+                project_options.function_lift=true;continue;
+            }
+            if(arg=="--entry" || arg=="--max-instructions" || arg=="--name" || arg=="--seed" || arg=="--seed-file" || arg=="--hot-block" || arg=="--module" || arg=="--semantic-index") {
                 if(n+1>=argc)throw std::runtime_error("option requires a value: "+arg);
                 const std::string value=argv[++n];
                 if(arg=="--module")module_paths.emplace_back(value);
                 else if(arg=="--seed")seeds.insert(number(value));
                 else if(arg=="--seed-file")load_seed_file(value,seeds);
+                else if(arg=="--semantic-index") {
+                    if(command!="project")throw std::runtime_error("--semantic-index requires project");
+                    load_semantic_index(value,project_options.semantic_index);
+                }
                 else if(arg=="--hot-block") {
                     if(command!="project")throw std::runtime_error("--hot-block requires project");
                     hot_entries.insert(number(value));
@@ -239,7 +323,7 @@ int main(int argc,char** argv) {
         if(command=="cfg") {const auto text=g.json(image);write_report(output,text);return g.budget_exhausted?3:0;}
         if(command=="project") {
             discover_modules(g,modules,budget,object_tables,seeds,nullptr,data_tables,rtti_tables,prologues);
-            wr::emit_project(image,g,output,partial,modules,hot_entries);
+            wr::emit_project(image,g,output,partial,modules,hot_entries,project_options);
             std::cout<<"generated native project with "<<g.instructions.size()<<" admitted instructions\n";
             return 0;
         }
