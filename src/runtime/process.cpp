@@ -1,4 +1,5 @@
 #include "win2win/process.hpp"
+#include "win2win/interpreter.hpp"
 #include "file_overlap.hpp"
 #include "diagnostics.hpp"
 #include "win2win/hash.hpp"
@@ -315,7 +316,9 @@ void Process::load(const Image& image,std::span<const LiftedImage> lifted) {
     loaded_=true;set_error(0);
     // Opt-in dev fast-intro hook (default OFF): cleanly fast-forwards Bink movie
     // frames via guest-VA hooks without breaking the engine's movie state machine.
-    if(const char* fast_bink=std::getenv("WIN2WIN_FAST_BINK"); fast_bink && fast_bink[0]=='1' && fast_bink[1]=='\0') {
+    const char* fast_bink_env=std::getenv("WIN2WIN_FAST_BINK");
+    const bool enable_fast_bink=options.fast_bink || (fast_bink_env && fast_bink_env[0]=='1' && fast_bink_env[1]=='\0');
+    if(enable_fast_bink) {
         auto hook_bink=[&](const char* sym,GuestHookFunction fn) {
             const auto found=lifted_exports_.find(std::string("binkw32.dll!")+sym);
             if(found!=lifted_exports_.end() && found->second.target.executable)
@@ -821,6 +824,11 @@ unsigned Process::step_guest(std::optional<U32>& previous_pc,const char* failure
             slice.limit=slice_limit;
             slice_step_(cpu,memory,budget,slice);
             if(!slice.completed) {
+                if(try_fallback_interpret(cpu,pc,budget)) {
+                    ++executed_instructions;
+                    record_guest_instruction(pc);
+                    return 1u;
+                }
                 GuestFault fault(FaultKind::untranslated,pc,failure);
                 fault.previous_guest_pc=previous_pc;
                 fault.callback_entry=callback_entry;
@@ -830,6 +838,11 @@ unsigned Process::step_guest(std::optional<U32>& previous_pc,const char* failure
             return slice.completed;
         }
         if(!step_(cpu,memory,budget)) {
+            if(try_fallback_interpret(cpu,pc,budget)) {
+                ++executed_instructions;
+                record_guest_instruction(pc);
+                return 1u;
+            }
             GuestFault fault(FaultKind::untranslated,pc,failure);
             fault.previous_guest_pc=previous_pc;
             fault.callback_entry=callback_entry;
@@ -1455,6 +1468,20 @@ bool Process::has_runnable_guest_worker() const {
     }
     return false;
 }
+bool Process::try_fallback_interpret(Cpu& context,U32 pc,std::uint64_t& rem_budget) {
+    if(!options.fallback_interpreter)return false;
+    if(!wr::interpret_one(context,memory,rem_budget))return false;
+    std::lock_guard g(observer_mutex_);
+    ++fallback_interpreted_instructions_;
+    if(missed_seeds_.insert(pc).second && !options.missed_seeds_log.empty()) {
+        std::ofstream out(options.missed_seeds_log,std::ios::app);
+        if(out) {
+            out<<"0x"<<std::hex<<std::setw(8)<<std::setfill('0')<<pc<<'\n';
+            out.flush();
+        }
+    }
+    return true;
+}
 
 bool Process::schedule_guest_worker() {
     if(options.multithreaded)return false;
@@ -1718,6 +1745,16 @@ void Process::worker_thread_main(U32 handle,Worker& worker) {
                 mt_record_slice(slice.last_pc,worker.id,slice.completed);
             }
             if(!translated) {
+                if(options.fallback_interpreter) {
+                    auto fb_budget=mt_checkout_budget(1u,eip);
+                    const bool ok=try_fallback_interpret(worker.context,eip,fb_budget);
+                    mt_return_budget(fb_budget);
+                    if(ok) {
+                        worker.previous_pc=eip;
+                        mt_record_slice(eip,worker.id,1u);
+                        continue;
+                    }
+                }
                 std::lock_guard lock(api_mutex_);
                 swap_active_slot(handle);
                 current_worker_=handle;
@@ -1904,6 +1941,16 @@ U32 Process::run_multithreaded() {
                 mt_record_slice(slice.last_pc,1u,slice.completed);
             }
             if(!translated) {
+                if(options.fallback_interpreter) {
+                    auto fb_budget=mt_checkout_budget(1u,eip);
+                    const bool ok=try_fallback_interpret(main_slot_.context,eip,fb_budget);
+                    mt_return_budget(fb_budget);
+                    if(ok) {
+                        previous_pc=eip;
+                        mt_record_slice(eip,1u,1u);
+                        continue;
+                    }
+                }
                 std::lock_guard lock(api_mutex_);
                 swap_active_slot(0);
                 current_worker_=0;
@@ -2267,6 +2314,8 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
     try {
         if(argc<2)throw std::runtime_error("usage: recompiled_program original.exe [--module helper.dll] [--root data-directory] [--profile-root profile-directory] [--capture-present-dir directory] [--capture-present-every N] [--worker-quantum N] [--budget N] [--wait-budget-ms N] [--guest-processor-count N] [--report report.json] [--trace-api symbol] [--first-hit ADDRESS] [--trace-indirect-site ADDRESS] [--progress-every N] [--diagnostics-ms N] [--run-hot-blocks] [--allow-write] [--allow-registry-write] [--guest-child child.exe compiled-runner.exe]");
         ProcessOptions options;options.image_name=std::filesystem::path(argv[1]).filename().string();options.command_line='"'+std::filesystem::path(argv[1]).filename().string()+'"';
+        if(const char* fb=std::getenv("WIN2WIN_FALLBACK_INTERPRETER"); fb && fb[0]=='1' && fb[1]=='\0')
+            options.fallback_interpreter=true;
         std::filesystem::path diff_spec_path, diff_out_path;
         bool full_exit_code=false,quiet_report=false;
         for(int n=2;n<argc;++n){const std::string arg=argv[n];if(arg=="--allow-write"){options.allow_file_write=true;continue;}
@@ -2278,6 +2327,17 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                 options.run_hot_blocks=true;continue;
             }
             if(arg=="--multithreaded"){options.multithreaded=true;continue;}
+            if(arg=="--fallback-interpreter"){options.fallback_interpreter=true;continue;}
+            if(arg=="--offline"){
+                options.offline=true;
+#ifdef _WIN32
+                _putenv_s("WIN2WIN_OFFLINE","1");
+#else
+                setenv("WIN2WIN_OFFLINE","1",1);
+#endif
+                continue;
+            }
+            if(arg=="--fast-bink"){options.fast_bink=true;continue;}
             if(arg=="--diff-function") {
                 if(n+2>=argc)throw std::runtime_error("--diff-function requires <spec.txt> <out.json>");
                 diff_spec_path=argv[++n];
@@ -2285,7 +2345,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                 continue;
             }
             if(n+1>=argc)throw std::runtime_error("missing option value");const std::string value=argv[++n];
-            if(arg=="--root")options.data_root=value;else if(arg=="--profile-root")options.profile_root=value;else if(arg=="--capture-present-dir")options.capture_present_dir=value;else if(arg=="--report")report_path=value;else if(arg=="--command-line")options.command_line=value;
+            if(arg=="--root")options.data_root=value;else if(arg=="--profile-root")options.profile_root=value;else if(arg=="--capture-present-dir")options.capture_present_dir=value;else if(arg=="--log-missed-seeds")options.missed_seeds_log=value;else if(arg=="--report")report_path=value;else if(arg=="--command-line")options.command_line=value;
             else if(arg=="--capture-present-every") {
                 const auto end=value.data()+value.size();
                 const auto parsed=std::from_chars(value.data(),end,options.capture_present_every);

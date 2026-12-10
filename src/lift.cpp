@@ -1305,7 +1305,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     }
     cmake<<")\ntarget_link_libraries(recompiled_program PRIVATE win2win_guest)\n"
          <<"target_precompile_headers(recompiled_program PRIVATE <win2win/compiled.hpp> <win2win/sse.hpp>)\n"
-         <<"option(WIN2WIN_UNITY_BUILD \"Batch generated code_page_*.cpp units for faster full rebuilds\" OFF)\n"
+         <<"option(WIN2WIN_UNITY_BUILD \"Batch generated code_page_*.cpp units for faster full rebuilds\" ON)\n"
          <<"set(WIN2WIN_UNITY_BATCH_SIZE 16 CACHE STRING \"Pages per unity batch when WIN2WIN_UNITY_BUILD=ON\")\n"
          <<"if(WIN2WIN_UNITY_BUILD)\n"
          <<"  set_target_properties(recompiled_program PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE \"${WIN2WIN_UNITY_BATCH_SIZE}\")\n"

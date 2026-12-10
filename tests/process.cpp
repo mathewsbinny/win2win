@@ -1988,5 +1988,33 @@ try{
             CHECK(hp2.unregister_guest_hook(callee_pc) && !hp2.has_guest_hook(callee_pc));
         }
     }
+    // Verify built-in Zydis fallback interpreter executes untranslated x86 code & logs missed seeds
+    {
+        auto fb_img=image();
+        // Write raw x86: b8 28 00 00 00 (mov eax, 40); 83 c0 02 (add eax, 2); c3 (ret) at 0x401000
+        const std::uint8_t prog[]={0xb8,0x28,0x00,0x00,0x00,0x83,0xc0,0x02,0xc3};
+        const auto off=fb_img.offset(0x401000,sizeof(prog));
+        CHECK(off.has_value());
+        std::copy(std::begin(prog),std::end(prog),fb_img.bytes.begin()+*off);
+        const auto never_step=[](wr::Cpu&,wr::Memory&,std::uint64_t&)->bool { return false; };
+        for(const bool mt:{false,true}) {
+            const auto log_path=std::filesystem::temp_directory_path()/("w2w_missed_seeds_"+std::to_string(mt)+".txt");
+            std::error_code ec;
+            std::filesystem::remove(log_path,ec);
+            wr::ProcessOptions opts;
+            opts.multithreaded=mt;
+            opts.fallback_interpreter=true;
+            opts.missed_seeds_log=log_path;
+            opts.instruction_budget=1000;
+            wr::Process fp(never_step,opts);
+            fp.load(fb_img);
+            CHECK(fp.run()==42u);
+            std::ifstream in(log_path);
+            std::string logged;
+            std::getline(in,logged);
+            CHECK(logged=="0x00401000");
+            std::filesystem::remove(log_path,ec);
+        }
+    }
     std::cout<<"process, image, virtual-memory, heap, static/dynamic TLS, ABI and text checks passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
