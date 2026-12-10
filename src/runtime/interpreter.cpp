@@ -689,6 +689,47 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget) {
         if(!write_op(s,m,op0,U32(_mm_movemask_ps(v))))return false;
         s.eip=next_pc; return true;
     }
+    if(mn==ZYDIS_MNEMONIC_CMPPS || mn==ZYDIS_MNEMONIC_CMPSS || mn==ZYDIS_MNEMONIC_CMPPD || mn==ZYDIS_MNEMONIC_CMPSD) {
+        unsigned dst=0; if(nops<3 || op0.type!=ZYDIS_OPERAND_TYPE_REGISTER || !map_xmm(op0.reg.value,dst))return false;
+        const bool is_d=(mn==ZYDIS_MNEMONIC_CMPPD || mn==ZYDIS_MNEMONIC_CMPSD);
+        const bool scalar=(mn==ZYDIS_MNEMONIC_CMPSS || mn==ZYDIS_MNEMONIC_CMPSD);
+        __m128 a{},b{}; load_xmm(s,dst,a);
+        if(!read_xmm_op(s,m,op1,scalar?(is_d?8u:4u):16u,!scalar,b))return false;
+        const U32 pred=U32(ins->operands[2].imm.value.u)&7u;
+        auto cmp_f=[](auto x,auto y,U32 p)->bool {
+            const bool unord=(x!=x)||(y!=y);
+            switch(p) {
+            case 0: return !unord && x==y;
+            case 1: return !unord && x<y;
+            case 2: return !unord && x<=y;
+            case 3: return unord;
+            case 4: return unord || x!=y;
+            case 5: return unord || !(x<y);
+            case 6: return unord || !(x<=y);
+            default: return !unord;
+            }
+        };
+        if(is_d) {
+            std::array<double,2> va{},vb{}; std::array<std::uint64_t,2> vo{};
+            std::memcpy(va.data(),&a,16); std::memcpy(vb.data(),&b,16); std::memcpy(vo.data(),&a,16);
+            const unsigned lanes=scalar?1u:2u;
+            sse_fp_guard(s,[&]{
+                for(unsigned i=0;i<lanes;++i)vo[i]=cmp_f(va[i],vb[i],pred)?0xffffffffffffffffull:0ull;
+            });
+            __m128 r{}; std::memcpy(&r,vo.data(),16);
+            store_xmm(s,dst,r);
+        } else {
+            std::array<float,4> va{},vb{}; std::array<U32,4> vo{};
+            std::memcpy(va.data(),&a,16); std::memcpy(vb.data(),&b,16); std::memcpy(vo.data(),&a,16);
+            const unsigned lanes=scalar?1u:4u;
+            sse_fp_guard(s,[&]{
+                for(unsigned i=0;i<lanes;++i)vo[i]=cmp_f(va[i],vb[i],pred)?0xffffffffu:0u;
+            });
+            __m128 r{}; std::memcpy(&r,vo.data(),16);
+            store_xmm(s,dst,r);
+        }
+        s.eip=next_pc; return true;
+    }
     if(mn==ZYDIS_MNEMONIC_UCOMISS || mn==ZYDIS_MNEMONIC_COMISS || mn==ZYDIS_MNEMONIC_UCOMISD || mn==ZYDIS_MNEMONIC_COMISD) {
         unsigned dst=0; if(op0.type!=ZYDIS_OPERAND_TYPE_REGISTER || !map_xmm(op0.reg.value,dst))return false;
         const bool is_d=(mn==ZYDIS_MNEMONIC_UCOMISD||mn==ZYDIS_MNEMONIC_COMISD);
