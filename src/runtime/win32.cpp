@@ -1186,11 +1186,15 @@ bool close_handle(Process& process,U32 handle) {
         return false;
     }
     bool closed_file=false;
-    if(const auto file=state.files.find(handle);file!=state.files.end()) {
-        auto stream=file->second.stream;
-        state.files.erase(file);
-        retire_file_io(process,stream);
-        closed_file=true;
+    {
+        std::unique_lock flk(state.files_mu);
+        if(const auto file=state.files.find(handle);file!=state.files.end()) {
+            auto stream=file->second.stream;
+            state.files.erase(file);
+            flk.unlock();
+            retire_file_io(process,stream);
+            closed_file=true;
+        }
     }
     if(!(closed_file || process.close_guest_thread(handle) || state.process_aliases.erase(handle) ||
          state.module_snapshots.erase(handle) || close_mutex(state,handle) || close_event(state,handle) || close_semaphore(state,handle))) {
@@ -1279,6 +1283,7 @@ U32 duplicate_handle(Process& process) {
 
     const auto target=state.next_handle;
     if(const auto file=state.files.find(source);file!=state.files.end()) {
+        std::unique_lock flk(state.files_mu);
         state.files.emplace(target,file->second);
     } else if(process_access) {
         state.process_aliases.emplace(target,same?*process_access:access);
@@ -1487,7 +1492,10 @@ void install_win32(Process& p) {
 #endif
         std::setvbuf(file,nullptr,_IONBF,0);
         auto id=q.state().next_handle;q.state().next_handle+=16;
-        q.state().files[id]={std::shared_ptr<std::FILE>(file,[](std::FILE* f){std::fclose(f);}),true,read,write,1,path,share,{},overlapped};
+        {
+            std::unique_lock flk(q.state().files_mu);
+            q.state().files[id]={std::shared_ptr<std::FILE>(file,[](std::FILE* f){std::fclose(f);}),true,read,write,1,path,share,{},overlapped};
+        }
         if(creation==2 || creation==4){
 #ifdef _WIN32
             q.set_error(open_error);
