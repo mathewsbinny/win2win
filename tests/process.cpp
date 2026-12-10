@@ -2039,5 +2039,54 @@ try{
         hp.memory.store(sp+12u,9u,32);
         CHECK(hp.run()==0xcbf43926u);
     }
+    // Verify Process::save_snapshot / load_snapshot + --snapshot-before-api round-trip
+    {
+        const auto snap_path=std::filesystem::temp_directory_path()/"w2w_proc_snapshot_test.w2wsnap";
+        std::error_code ec;
+        std::filesystem::remove(snap_path,ec);
+        const auto step_snap=[](wr::Cpu& s,wr::Memory& m,std::uint64_t&)->bool {
+            if(s.eip==0x401000u) {
+                // Store 0x12345678 into writable .data and jump to GetCurrentThreadId thunk stored at 0x402000
+                m.store(0x402010u,0x12345678u,32);
+                s.r[wr::EBX]=0x55aau;
+                s.r[wr::ESP]-=4u;
+                m.store(s.r[wr::ESP],0x401004u,32);
+                s.eip=m.load(0x402000u,32);
+                return true;
+            }
+            if(s.eip==0x401004u) {
+                // Return EAX (thread id == 1) + EBX (0x55aa) + [0x402010] (0x12345678)
+                s.r[wr::EAX]=s.r[wr::EAX]+s.r[wr::EBX]+m.load(0x402010u,32);
+                const wr::U32 ret=m.load(s.r[wr::ESP],32);
+                s.r[wr::ESP]+=4u;
+                s.eip=ret;
+                return true;
+            }
+            return false;
+        };
+        const auto img=image();
+        {
+            wr::ProcessOptions opts;
+            opts.save_snapshot_path=snap_path;
+            opts.snapshot_before_api="kernel32.dll!GetCurrentThreadId";
+            opts.snapshot_only=true;
+            wr::Process p1(step_snap,opts);
+            p1.load(img);
+            p1.memory.store(0x402000u,p1.resolve("kernel32.dll","GetCurrentThreadId"),32);
+            CHECK(p1.run()==0u);
+            CHECK(std::filesystem::exists(snap_path));
+        }
+        {
+            wr::ProcessOptions opts;
+            wr::Process p2(step_snap,opts);
+            p2.load(img);
+            (void)p2.resolve("kernel32.dll","GetCurrentThreadId");
+            p2.load_snapshot(snap_path);
+            CHECK(p2.memory.load(0x402010u,32)==0x12345678u);
+            CHECK(p2.cpu.r[wr::EBX]==0x55aau);
+            CHECK(p2.run()==(1u+0x55aau+0x12345678u));
+        }
+        std::filesystem::remove(snap_path,ec);
+    }
     std::cout<<"process, image, virtual-memory, heap, static/dynamic TLS, ABI and text checks passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

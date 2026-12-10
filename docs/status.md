@@ -35,6 +35,49 @@ reached `.data` callback `0x00c702e0`, with `+563` `.data` callback &
 
 ## Recent architecture, CFG, and runtime improvements
 
+- **Architectural milestones (1-shot whole-binary lifting, native-speed runtime, semantic export):**
+  - *Multi-signal CFG discovery & speculative overlap sandbox (`src/cfg.cpp`):*
+    `--discover-rtti`, `--discover-data-tables`, `--discover-prologues`, and
+    `--discover-all` with `validate_speculative_seed` automatic overlap
+    rejection and in-code `.text` switch-table recovery. Recovers **`4,556,031`
+    instructions (~99% of `BFBC2Game.exe` + `binkw32.dll`)** in **42 s** with
+    **`0` diagnostics**.
+  - *Automatic DLL sharding (`src/lift.cpp`):* Projects with `> 2,000` generated
+    pages automatically split into `code_shard_0..N.dll` (`SHARED`,
+    `WINDOWS_EXPORT_ALL_SYMBOLS ON`), bypassing the Windows PE32+ 2 GiB
+    `LNK1248` limit and enabling ~25 s runtime-only relinks of
+    `recompiled_program.exe`.
+  - *Built-in Zydis fallback interpreter (`src/runtime/interpreter.cpp`):*
+    Opt-in `--fallback-interpreter` + `--log-missed-seeds <path>` with full
+    integer, SSE/SSE2/SSE3, MMX, and 80-bit x87 FPU dispatch.
+  - *Tier 3C / Tier 4 codegen (`src/lift.cpp`, `include/win2win/compiled.hpp`):*
+    Dead-flag elimination, `CMP`/`TEST`+`Jcc` flag-fusion, once-per-`exec_epoch`
+    page-level code verification (`wr::verify_page_bytes`), cross-page
+    `FastCpu&`+`FlatMem&` chaining, inline SSE2 intrinsics without
+    `FullCpuScope` flushing, opt-in `-DWIN2WIN_HW_FAULT_MEM=ON` (hardware VEH /
+    `VirtualProtect` faulted `FlatMem`), `WIN2WIN_FAST_AVX2`,
+    `WIN2WIN_COMPACT_CODE`, and `WIN2WIN_PGO_GEN`/`WIN2WIN_PGO_USE`.
+  - *Function-level lifting & semantic project export (`--function-lift`,
+    `--semantic-index <json>`):* Groups lifted code by recovered functions
+    (`fn_<name>_<va>`) with direct C++ `call`s across functions, binary-search
+    `kFunctions[]` fallback dispatch, and automatic `.cpp` translation-unit
+    organization (`tu_<source>.cpp`) + class/source comments from
+    `build_function_index.py` / `semantic_rtti.py`.
+  - *Lock-free MT Win32/CRT fast paths (`--play` / `--no-trace`, `--no-budget`):*
+    Lock-free `memcpy`/`memmove`/`memset`, `Interlocked*`, real host
+    `QueryPerformanceCounter`/`GetTickCount`/`GetCurrentThreadId`, lock-free
+    `TlsGetValue`/`TlsSetValue`, and per-CS `std::atomic::wait`/`notify_one`
+    `EnterCriticalSection`/`TryEnterCriticalSection`/`LeaveCriticalSection`
+    bypassing `api_mutex_`, plus 64 KiB slab-pooled D3D11 COM object tokens
+    saving 500+ MB of guest VA space.
+  - *Pluggable native hot-spot registry (`include/win2win/hotspots.hpp`,
+    `src/runtime/hotspots.cpp`):* Data-driven `HotspotRegistry` supporting
+    opt-in `--fast-bink`, `--fast-zlib` (`adler32`/`crc32`), and explicit
+    `--hotspot <name>=<va>` overrides.
+  - *Full process snapshot & instant restore (`--save-snapshot`,
+    `--load-snapshot`, `--snapshot-before-api`, `--snapshot-only`):* Self-contained
+    `W2WPROC1` + `W2WSNAP1` binary snapshots capturing CPU, x87/SSE, TLS,
+    heaps, CRT state, and all committed virtual memory pages.
 - **Modular runtime translation units:** Deduplicated shared Win32 helpers into
   `src/runtime/win32_common.hpp`, split `src/runtime/win32.cpp` into focused
   modules (`win32_files.cpp`, `win32_sync.cpp`, `win32_threads.cpp`, and

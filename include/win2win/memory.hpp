@@ -253,10 +253,8 @@ public:
     std::uint8_t* flat_base() const noexcept { return flat_arena_; }
     const std::uint8_t* flat_perms() const noexcept { return flat_perms_; }
     std::uint8_t* flat_perms_mut() const noexcept { return flat_perms_; }
-    void save_snapshot(const std::filesystem::path& path) {
+    void save_snapshot(std::ostream& out) {
         auto guard=lock();
-        std::ofstream out(path,std::ios::binary|std::ios::trunc);
-        if(!out)throw std::runtime_error("cannot open snapshot for writing: "+path.string());
         constexpr char magic[8]={'W','2','W','S','N','A','P','1'};
         out.write(magic,8);
         const std::uint32_t reg_count=std::uint32_t(regions_.size());
@@ -270,21 +268,26 @@ public:
             out.write(reinterpret_cast<const char*>(&sz),4);
             out.write(reinterpret_cast<const char*>(&aperms),4);
             out.write(reinterpret_cast<const char*>(&committed_count),4);
+            static constexpr std::array<char,PAGE> kZeroPage{};
             for(std::uint32_t idx=0;idx<r.pages.size();++idx) {
                 const auto& p=r.pages[idx];
                 if(!p.committed())continue;
                 const std::uint32_t perms=p.permissions;
                 out.write(reinterpret_cast<const char*>(&idx),4);
                 out.write(reinterpret_cast<const char*>(&perms),4);
-                out.write(reinterpret_cast<const char*>(p.bytes()),PAGE);
+                if(perms&Read)out.write(reinterpret_cast<const char*>(p.bytes()),PAGE);
+                else out.write(kZeroPage.data(),PAGE);
             }
         }
-        if(!out)throw std::runtime_error("failed writing snapshot: "+path.string());
+        if(!out)throw std::runtime_error("failed writing memory snapshot");
     }
-    void load_snapshot(const std::filesystem::path& path) {
+    void save_snapshot(const std::filesystem::path& path) {
+        std::ofstream out(path,std::ios::binary|std::ios::trunc);
+        if(!out)throw std::runtime_error("cannot open snapshot for writing: "+path.string());
+        save_snapshot(out);
+    }
+    void load_snapshot(std::istream& in) {
         auto guard=lock();
-        std::ifstream in(path,std::ios::binary);
-        if(!in)throw std::runtime_error("cannot open snapshot for reading: "+path.string());
         char magic[8]{};
         in.read(magic,8);
         if(!in || std::memcmp(magic,"W2WSNAP1",8)!=0)throw std::runtime_error("invalid Win2Win snapshot header");
@@ -318,6 +321,11 @@ public:
             }
         }
         bump_exec_epoch();
+    }
+    void load_snapshot(const std::filesystem::path& path) {
+        std::ifstream in(path,std::ios::binary);
+        if(!in)throw std::runtime_error("cannot open snapshot for reading: "+path.string());
+        load_snapshot(in);
     }
     struct Guard {
         std::recursive_mutex* m{};

@@ -48,6 +48,10 @@ struct ProcessOptions {
     bool fast_zlib{false};
     bool play_mode{false};
     bool no_budget{false};
+    bool snapshot_only{false};
+    std::filesystem::path save_snapshot_path;
+    std::filesystem::path load_snapshot_path;
+    std::string snapshot_before_api;
     std::map<std::string,U32> hotspot_overrides;
     std::filesystem::path missed_seeds_log;
     std::set<std::string> trace_apis;
@@ -250,6 +254,7 @@ private:
     bool try_fast_mt_api(Cpu& context,U32 eip,U32 thread_id,std::map<U32,U32>& tls,U32& last_err);
     std::set<U32> missed_seeds_;
     std::uint64_t fallback_interpreted_instructions_{};
+    bool snapshot_saved_{false};
     bool try_fallback_interpret(Cpu& context,U32 pc,std::uint64_t& rem_budget);
     void record_guest_instruction(U32 pc);
     void run_tls_callbacks(U32 reason);
@@ -270,6 +275,8 @@ public:
     ~Process();
     Process(const Process&)=delete;Process& operator=(const Process&)=delete;
     void load(const Image& image,std::span<const LiftedImage> lifted={});
+    void save_snapshot(const std::filesystem::path& path);
+    void load_snapshot(const std::filesystem::path& path);
 
     void register_api(const std::string& dll,const std::string& name,unsigned arguments,std::function<U32(Process&)> fn,bool caller_cleans_stack=false,bool result_in_edx=false);
     U32 register_data(const std::string& dll,const std::string& name,std::span<const std::uint8_t> initial);

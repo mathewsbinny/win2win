@@ -329,6 +329,136 @@ void Process::load(const Image& image,std::span<const LiftedImage> lifted) {
     // Apply pluggable opt-in native hot-spot overrides (default OFF unless enabled via CLI/env).
     HotspotRegistry{}.apply(*this,image,lifted);
 }
+
+void Process::save_snapshot(const std::filesystem::path& path) {
+    if(!loaded_)throw std::runtime_error("cannot snapshot an unloaded process");
+    std::ofstream out(path,std::ios::binary|std::ios::trunc);
+    if(!out)throw std::runtime_error("cannot open process snapshot for writing: "+path.string());
+    auto write_pod=[&](const auto& v){out.write(reinterpret_cast<const char*>(&v),sizeof(v));};
+    constexpr char magic[8]={'W','2','W','P','R','O','C','1'};
+    out.write(magic,8);
+    write_pod(cpu.r);
+    write_pod(cpu.eip);
+    write_pod(cpu.flags);
+    write_pod(cpu.defined_flags);
+    write_pod(cpu.fs_base);
+    const std::uint8_t fs_v=cpu.fs_valid?1u:0u;
+    write_pod(fs_v);
+    write_pod(cpu.fp.bytes);
+    write_pod(cpu.segment_selectors);
+    write_pod(last_error);
+    write_pod(executed_instructions);
+    write_pod(api_calls);
+    const auto tls_state=static_cast<std::uint32_t>(tls_callback_state_);
+    write_pod(tls_state);
+    auto& w=state();
+    const auto write_u32_map=[&](const std::map<U32,U32>& m) {
+        const std::uint32_t n=std::uint32_t(m.size());write_pod(n);
+        for(const auto& [k,v]:m){write_pod(k);write_pod(v);}
+    };
+    const auto write_u32_set=[&](const std::set<U32>& s) {
+        const std::uint32_t n=std::uint32_t(s.size());write_pod(n);
+        for(const auto v:s)write_pod(v);
+    };
+    write_u32_map(w.tls);
+    write_u32_set(w.tls_used);
+    write_u32_set(w.virtual_reservations);
+    {
+        const std::uint32_t nh=std::uint32_t(w.heaps.size());write_pod(nh);
+        for(const auto& [h,heap]:w.heaps) {
+            write_pod(h);write_pod(heap.maximum);write_u32_map(heap.blocks);
+        }
+    }
+    {
+        const std::uint32_t na=std::uint32_t(w.crt_aligned_blocks.size());write_pod(na);
+        for(const auto& [k,b]:w.crt_aligned_blocks){write_pod(k);write_pod(b.base);write_pod(b.size);}
+    }
+    {
+        const std::uint32_t no=std::uint32_t(w.crt_onexit.size());write_pod(no);
+        for(const auto v:w.crt_onexit)write_pod(v);
+    }
+    write_pod(w.next_heap);write_pod(w.next_handle);write_pod(w.process_heap);write_pod(w.crt_heap);
+    write_pod(w.command_line);write_pod(w.wide_command_line);write_pod(w.crt_fmode);write_pod(w.crt_commode);
+    write_pod(w.crt_matherr);write_pod(w.crt_app_type);write_pod(w.crt_thread_locale);
+    write_pod(w.unhandled_exception_filter);write_pod(w.crt_lock_base);write_pod(w.crt_iob);
+    write_pod(w.crt_invalid_parameter_handler);write_pod(w.crt_purecall_handler);
+    memory.save_snapshot(out);
+    if(!out)throw std::runtime_error("failed writing process snapshot: "+path.string());
+}
+
+void Process::load_snapshot(const std::filesystem::path& path) {
+    if(!loaded_)throw std::runtime_error("cannot restore snapshot into an unloaded process");
+    std::ifstream in(path,std::ios::binary);
+    if(!in)throw std::runtime_error("cannot open process snapshot for reading: "+path.string());
+    auto read_pod=[&](auto& v){in.read(reinterpret_cast<char*>(&v),sizeof(v));};
+    char magic[8]{};
+    in.read(magic,8);
+    if(!in || std::memcmp(magic,"W2WPROC1",8)!=0)throw std::runtime_error("invalid Win2Win process snapshot header");
+    read_pod(cpu.r);
+    read_pod(cpu.eip);
+    read_pod(cpu.flags);
+    read_pod(cpu.defined_flags);
+    read_pod(cpu.fs_base);
+    std::uint8_t fs_v=0;
+    read_pod(fs_v);
+    cpu.fs_valid=fs_v!=0;
+    read_pod(cpu.fp.bytes);
+    read_pod(cpu.segment_selectors);
+    read_pod(last_error);
+    read_pod(executed_instructions);
+    read_pod(api_calls);
+    std::uint32_t tls_state=0;
+    read_pod(tls_state);
+    tls_callback_state_=static_cast<TlsCallbackState>(tls_state);
+    auto& w=state();
+    const auto read_u32_map=[&](std::map<U32,U32>& m) {
+        m.clear();
+        std::uint32_t n=0;read_pod(n);
+        for(std::uint32_t i=0;i<n;++i){U32 k=0,v=0;read_pod(k);read_pod(v);m[k]=v;}
+    };
+    const auto read_u32_set=[&](std::set<U32>& s) {
+        s.clear();
+        std::uint32_t n=0;read_pod(n);
+        for(std::uint32_t i=0;i<n;++i){U32 v=0;read_pod(v);s.insert(v);}
+    };
+    read_u32_map(w.tls);
+    read_u32_set(w.tls_used);
+    read_u32_set(w.virtual_reservations);
+    {
+        w.heaps.clear();
+        std::uint32_t nh=0;read_pod(nh);
+        for(std::uint32_t i=0;i<nh;++i) {
+            U32 h=0,mx=0;read_pod(h);read_pod(mx);
+            Win32State::Heap heap{};heap.maximum=mx;
+            read_u32_map(heap.blocks);
+            w.heaps.emplace(h,std::move(heap));
+        }
+    }
+    {
+        w.crt_aligned_blocks.clear();
+        std::uint32_t na=0;read_pod(na);
+        for(std::uint32_t i=0;i<na;++i) {
+            U32 k=0,b=0,sz=0;read_pod(k);read_pod(b);read_pod(sz);
+            w.crt_aligned_blocks[k]={b,sz};
+        }
+    }
+    {
+        w.crt_onexit.clear();
+        std::uint32_t no=0;read_pod(no);
+        w.crt_onexit.resize(no);
+        for(std::uint32_t i=0;i<no;++i)read_pod(w.crt_onexit[i]);
+    }
+    read_pod(w.next_heap);read_pod(w.next_handle);read_pod(w.process_heap);read_pod(w.crt_heap);
+    read_pod(w.command_line);read_pod(w.wide_command_line);read_pod(w.crt_fmode);read_pod(w.crt_commode);
+    read_pod(w.crt_matherr);read_pod(w.crt_app_type);read_pod(w.crt_thread_locale);
+    read_pod(w.unhandled_exception_filter);read_pod(w.crt_lock_base);read_pod(w.crt_iob);
+    read_pod(w.crt_invalid_parameter_handler);read_pod(w.crt_purecall_handler);
+    if(!in)throw std::runtime_error("truncated Win2Win process snapshot");
+    memory.load_snapshot(in);
+    main_slot_.context=cpu;
+    main_slot_.last_error=last_error;
+    main_slot_.tls=w.tls;
+}
 void Process::init_fast_apis() {
     auto find_thunk=[&](const char* dll,const char* name)->U32 {
         const auto key=module_key(dll)+"!"+name;
@@ -760,6 +890,21 @@ bool Process::dispatch_api() {
     const auto it=apis_.find(cpu.eip);
     if(it==apis_.end())return false;
     auto& api=it->second;
+    if(!snapshot_saved_ && !options.save_snapshot_path.empty() && !options.snapshot_before_api.empty()) {
+        const auto& target=options.snapshot_before_api;
+        bool matched=(api.name==target);
+        if(!matched) {
+            const auto bang=target.find('!');
+            if(bang!=std::string::npos) {
+                matched=(canonical(target.substr(0,bang))==api.dll && target.substr(bang+1)==api.name);
+            }
+        }
+        if(matched) {
+            save_snapshot(options.save_snapshot_path);
+            snapshot_saved_=true;
+            if(options.snapshot_only){exit(0,false);return true;}
+        }
+    }
     if(options.play_mode && !diagnostics_ && options.trace_apis.empty() && api.function) {
         const auto return_address=memory.load(cpu.r[ESP],32);
         memory.check(cpu.r[ESP],(api.arguments+1)*4,Memory::Read);
@@ -2579,6 +2724,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
             }
             if(arg=="--fast-bink"){options.fast_bink=true;continue;}
             if(arg=="--fast-zlib"){options.fast_zlib=true;continue;}
+            if(arg=="--snapshot-only"){options.snapshot_only=true;continue;}
             if(arg=="--play" || arg=="--no-trace"){options.play_mode=true;continue;}
             if(arg=="--no-budget"){options.no_budget=true;options.instruction_budget=(std::numeric_limits<std::uint64_t>::max)()/4u;continue;}
             if(arg=="--diff-function") {
@@ -2588,7 +2734,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                 continue;
             }
             if(n+1>=argc)throw std::runtime_error("missing option value");const std::string value=argv[++n];
-            if(arg=="--root")options.data_root=value;else if(arg=="--profile-root")options.profile_root=value;else if(arg=="--capture-present-dir")options.capture_present_dir=value;else if(arg=="--log-missed-seeds")options.missed_seeds_log=value;else if(arg=="--report")report_path=value;else if(arg=="--command-line")options.command_line=value;
+            if(arg=="--root")options.data_root=value;else if(arg=="--profile-root")options.profile_root=value;else if(arg=="--capture-present-dir")options.capture_present_dir=value;else if(arg=="--log-missed-seeds")options.missed_seeds_log=value;else if(arg=="--report")report_path=value;else if(arg=="--command-line")options.command_line=value;else if(arg=="--save-snapshot")options.save_snapshot_path=value;else if(arg=="--load-snapshot")options.load_snapshot_path=value;else if(arg=="--snapshot-before-api")options.snapshot_before_api=value;
             else if(arg=="--hotspot") {
                 const auto eq=value.find('=');
                 if(eq==std::string::npos || eq==0 || eq+1>=value.size())
@@ -2695,6 +2841,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
         }
         process=std::make_unique<Process>(step,options,hot_step,hot_entries,slice_step);
         process->load(image,modules);
+        if(!options.load_snapshot_path.empty())process->load_snapshot(options.load_snapshot_path);
         if(!diff_spec_path.empty()) {
             const auto parse_hex_bytes=[](const std::string& hex_str)->std::vector<std::uint8_t> {
                 if(hex_str.size()&1u)throw std::runtime_error("odd hex string in diff spec");
@@ -2883,6 +3030,8 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
         }
         running=true;
         const auto result=process->run();
+        if(!options.save_snapshot_path.empty() && options.snapshot_before_api.empty())
+            process->save_snapshot(options.save_snapshot_path);
         process->finish_diagnostics();
         const auto report=process->report(instruction_map_sha256);if(!report_path.empty())write_file(report_path,report+"\n");
         if(!quiet_report)std::cout<<report<<'\n';
