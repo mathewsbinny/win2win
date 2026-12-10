@@ -2134,6 +2134,30 @@ try{
             CHECK(p2.run()==(1u+0x55aau+0x12345678u));
         }
         std::filesystem::remove(snap_path,ec);
+        // Verify heap slab ownership & bucket metadata survive snapshot restore (sibling slab allocation survives HeapFree)
+        {
+            const auto slab_snap=std::filesystem::temp_directory_path()/"w2w_heap_slab_snapshot_test.w2wsnap";
+            std::filesystem::remove(slab_snap,ec);
+            wr::ProcessOptions popts;
+            popts.play_mode=true;
+            wr::Process orig(step,popts);
+            orig.load(img);
+            const auto h=call(orig,"HeapCreate",{0,0,0});
+            const auto a=call(orig,"HeapAlloc",{h,0,32});
+            const auto b=call(orig,"HeapAlloc",{h,0,32});
+            CHECK(h && a && b && b==a+32u);
+            orig.memory.store(b,0x12345678u,32);
+            orig.save_snapshot(slab_snap);
+            wr::Process rest(step,popts);
+            rest.load(img);
+            (void)rest.resolve("kernel32.dll","HeapFree");
+            rest.load_snapshot(slab_snap);
+            CHECK(rest.memory.load(b,32)==0x12345678u);
+            CHECK(call(rest,"HeapFree",{h,0,a})==1u);
+            CHECK(rest.memory.load(b,32)==0x12345678u);
+            CHECK(call(rest,"HeapFree",{h,0,b})==1u);
+            std::filesystem::remove(slab_snap,ec);
+        }
     }
     std::cout<<"process, image, virtual-memory, heap, static/dynamic TLS, ABI and text checks passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

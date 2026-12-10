@@ -348,7 +348,7 @@ void Process::save_snapshot(const std::filesystem::path& path) {
     std::ofstream out(path,std::ios::binary|std::ios::trunc);
     if(!out)throw std::runtime_error("cannot open process snapshot for writing: "+path.string());
     auto write_pod=[&](const auto& v){out.write(reinterpret_cast<const char*>(&v),sizeof(v));};
-    constexpr char magic[8]={'W','2','W','P','R','O','C','1'};
+    constexpr char magic[8]={'W','2','W','P','R','O','C','2'};
     out.write(magic,8);
     write_pod(cpu.r);
     write_pod(cpu.eip);
@@ -380,6 +380,14 @@ void Process::save_snapshot(const std::filesystem::path& path) {
         const std::uint32_t nh=std::uint32_t(w.heaps.size());write_pod(nh);
         for(const auto& [h,heap]:w.heaps) {
             write_pod(h);write_pod(heap.maximum);write_u32_map(heap.blocks);
+            const std::uint32_t nb=std::uint32_t(heap.block_buckets.size());write_pod(nb);
+            for(const auto& [ptr,b]:heap.block_buckets){write_pod(ptr);write_pod(b);}
+            for(const auto& fl:heap.free_lists) {
+                const std::uint32_t nfl=std::uint32_t(fl.size());write_pod(nfl);
+                for(const auto ptr:fl)write_pod(ptr);
+            }
+            const std::uint32_t ns=std::uint32_t(heap.slabs.size());write_pod(ns);
+            for(const auto s:heap.slabs)write_pod(s);
         }
     }
     {
@@ -428,7 +436,9 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     auto read_pod=[&](auto& v){in.read(reinterpret_cast<char*>(&v),sizeof(v));};
     char magic[8]{};
     in.read(magic,8);
-    if(!in || std::memcmp(magic,"W2WPROC1",8)!=0)throw std::runtime_error("invalid Win2Win process snapshot header");
+    const bool v1=(std::memcmp(magic,"W2WPROC1",8)==0);
+    const bool v2=(std::memcmp(magic,"W2WPROC2",8)==0);
+    if(!in || (!v1 && !v2))throw std::runtime_error("invalid Win2Win process snapshot header");
     read_pod(cpu.r);
     read_pod(cpu.eip);
     read_pod(cpu.flags);
@@ -466,6 +476,18 @@ void Process::load_snapshot(const std::filesystem::path& path) {
             U32 h=0,mx=0;read_pod(h);read_pod(mx);
             Win32State::Heap heap{};heap.maximum=mx;
             read_u32_map(heap.blocks);
+            if(v2) {
+                std::uint32_t nb=0;read_pod(nb);
+                for(std::uint32_t j=0;j<nb;++j){U32 ptr=0;std::uint8_t b=0;read_pod(ptr);read_pod(b);heap.block_buckets[ptr]=b;}
+                for(auto& fl:heap.free_lists) {
+                    std::uint32_t nfl=0;read_pod(nfl);
+                    fl.resize(nfl);
+                    for(std::uint32_t j=0;j<nfl;++j)read_pod(fl[j]);
+                }
+                std::uint32_t ns=0;read_pod(ns);
+                heap.slabs.resize(ns);
+                for(std::uint32_t j=0;j<ns;++j)read_pod(heap.slabs[j]);
+            }
             w.heaps.emplace(h,std::move(heap));
         }
     }
