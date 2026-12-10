@@ -1,4 +1,5 @@
 #include "win2win/process.hpp"
+#include "win2win/hotspots.hpp"
 #include "win2win/win32_state.hpp"
 #include "win2win/hash.hpp"
 #include <iostream>
@@ -2015,6 +2016,28 @@ try{
             CHECK(logged=="0x00401000");
             std::filesystem::remove(log_path,ec);
         }
+    }
+    // Verify HotspotRegistry native_adler32 / native_crc32 & --hotspot override execution
+    {
+        const std::uint8_t msg[]="123456789";
+        CHECK(wr::native_adler32(1u,msg,9u)==0x091e01deu);
+        CHECK(wr::native_adler32(0u,nullptr,0u)==1u);
+        CHECK(wr::native_crc32(0u,msg,9u)==0xcbf43926u);
+        CHECK(wr::native_crc32(0u,nullptr,0u)==0u);
+        wr::ProcessOptions opts;
+        opts.hotspot_overrides["crc32"]=0x401000u;
+        opts.instruction_budget=100;
+        const auto never_step=[](wr::Cpu&,wr::Memory&,std::uint64_t&)->bool { return false; };
+        wr::Process hp(never_step,opts);
+        hp.load(image());
+        const wr::U32 buf=0x402000u;
+        hp.memory.copy_in(buf,std::span<const std::uint8_t>(msg,9u));
+        // Push cdecl args: crc=0, buf, len=9; return address = PROCESS_RETURN
+        const wr::U32 sp=hp.cpu.r[wr::ESP];
+        hp.memory.store(sp+4u,0u,32);
+        hp.memory.store(sp+8u,buf,32);
+        hp.memory.store(sp+12u,9u,32);
+        CHECK(hp.run()==0xcbf43926u);
     }
     std::cout<<"process, image, virtual-memory, heap, static/dynamic TLS, ABI and text checks passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}

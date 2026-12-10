@@ -1,4 +1,5 @@
 #include "win2win/process.hpp"
+#include "win2win/hotspots.hpp"
 #include "win2win/interpreter.hpp"
 #include "file_overlap.hpp"
 #include "diagnostics.hpp"
@@ -325,34 +326,8 @@ void Process::load(const Image& image,std::span<const LiftedImage> lifted) {
     source_image_=std::make_unique<Image>(image);
     loaded_=true;set_error(0);
     init_fast_apis();
-    // Opt-in dev fast-intro hook (default OFF): cleanly fast-forwards Bink movie
-    // frames via guest-VA hooks without breaking the engine's movie state machine.
-    const char* fast_bink_env=std::getenv("WIN2WIN_FAST_BINK");
-    const bool enable_fast_bink=options.fast_bink || (fast_bink_env && fast_bink_env[0]=='1' && fast_bink_env[1]=='\0');
-    if(enable_fast_bink) {
-        auto hook_bink=[&](const char* sym,GuestHookFunction fn) {
-            const auto found=lifted_exports_.find(std::string("binkw32.dll!")+sym);
-            if(found!=lifted_exports_.end() && found->second.target.executable)
-                register_guest_hook(found->second.target.address,std::move(fn));
-        };
-        hook_bink("_BinkWait@4",[](Process& proc)->bool {
-            proc.return_from_guest_hook(0u,1u);
-            return true;
-        });
-        hook_bink("_BinkDoFrame@4",[](Process& proc)->bool {
-            proc.return_from_guest_hook(0u,1u);
-            return true;
-        });
-        hook_bink("_BinkNextFrame@4",[](Process& proc)->bool {
-            const U32 hbink=proc.memory.load(proc.cpu.r[ESP]+4u,32);
-            if(hbink) {
-                const U32 total_frames=proc.memory.load(hbink+8u,32);
-                if(total_frames)proc.memory.store(hbink+12u,total_frames,32);
-            }
-            proc.return_from_guest_hook(0u,1u);
-            return true;
-        });
-    }
+    // Apply pluggable opt-in native hot-spot overrides (default OFF unless enabled via CLI/env).
+    HotspotRegistry{}.apply(*this,image,lifted);
 }
 void Process::init_fast_apis() {
     auto find_thunk=[&](const char* dll,const char* name)->U32 {
@@ -2602,6 +2577,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                 continue;
             }
             if(arg=="--fast-bink"){options.fast_bink=true;continue;}
+            if(arg=="--fast-zlib"){options.fast_zlib=true;continue;}
             if(arg=="--play" || arg=="--no-trace"){options.play_mode=true;continue;}
             if(arg=="--no-budget"){options.no_budget=true;options.instruction_budget=(std::numeric_limits<std::uint64_t>::max)()/4u;continue;}
             if(arg=="--diff-function") {
@@ -2612,6 +2588,19 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
             }
             if(n+1>=argc)throw std::runtime_error("missing option value");const std::string value=argv[++n];
             if(arg=="--root")options.data_root=value;else if(arg=="--profile-root")options.profile_root=value;else if(arg=="--capture-present-dir")options.capture_present_dir=value;else if(arg=="--log-missed-seeds")options.missed_seeds_log=value;else if(arg=="--report")report_path=value;else if(arg=="--command-line")options.command_line=value;
+            else if(arg=="--hotspot") {
+                const auto eq=value.find('=');
+                if(eq==std::string::npos || eq==0 || eq+1>=value.size())
+                    throw std::runtime_error("invalid --hotspot; expected name=0xVA");
+                const std::string hname=value.substr(0,eq);
+                const std::string hva=value.substr(eq+1);
+                const bool hex=hva.starts_with("0x") || hva.starts_with("0X");
+                U32 addr{};
+                const auto parsed=std::from_chars(hva.data()+(hex?2:0),hva.data()+hva.size(),addr,hex?16:10);
+                if(parsed.ec!=std::errc{} || parsed.ptr!=hva.data()+hva.size() || !addr)
+                    throw std::runtime_error("invalid --hotspot address: "+hva);
+                options.hotspot_overrides[hname]=addr;
+            }
             else if(arg=="--capture-present-every") {
                 const auto end=value.data()+value.size();
                 const auto parsed=std::from_chars(value.data(),end,options.capture_present_every);

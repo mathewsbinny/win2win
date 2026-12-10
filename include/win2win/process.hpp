@@ -45,8 +45,10 @@ struct ProcessOptions {
     bool fallback_interpreter{false};
     bool offline{false};
     bool fast_bink{false};
+    bool fast_zlib{false};
     bool play_mode{false};
     bool no_budget{false};
+    std::map<std::string,U32> hotspot_overrides;
     std::filesystem::path missed_seeds_log;
     std::set<std::string> trace_apis;
     std::set<U32> first_hit_addresses;
