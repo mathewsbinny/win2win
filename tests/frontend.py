@@ -822,8 +822,9 @@ class Frontend(unittest.TestCase):
         self.assertIn('kFunctions[]', dispatch)
 
     def test_function_lift_fast_codegen(self):
-        # 0x401000: xor eax,eax; mov ecx, 5; loop: add eax, ecx; dec ecx; jnz loop; ret
-        code = bytes.fromhex('31c0 b905000000 01c8 49 75fb c3')
+        # 0x401000: xor eax,eax; mov ecx, 5; loop: add eax, ecx; dec ecx; jnz loop;
+        #           cmp cl, 0xff; je done; xor eax,eax; ret; done: xor eax,eax; ret
+        code = bytes.fromhex('31c0 b905000000 01c8 49 75fb 80f9ff 7403 31c0 c3 31c0 c3')
         image = make_pe(code)
         proj = self.path / 'fast_proj'
         self.invoke('project', image, proj, '--function-lift', '--fast-codegen')
@@ -831,5 +832,10 @@ class Frontend(unittest.TestCase):
         self.assertNotIn('last_pc', tu)
         self.assertEqual(tu.count('verify_page_bytes'), 1)
         self.assertIn('FastSync', tu)
+        # Ensure 8-bit CMP+Jcc flag fusion masks operands to &0xffu (prevents 0xff != 0xffffffff bug)
+        proj_pg = self.path / 'pg_proj'
+        self.invoke('project', image, proj_pg)
+        pg = (proj_pg / 'code_page_1025.cpp').read_text(encoding='utf-8')
+        self.assertIn('&0xffu', pg)
 
 if __name__=='__main__': unittest.main(verbosity=2)
