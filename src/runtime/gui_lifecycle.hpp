@@ -94,12 +94,12 @@ MSG Gui::read_message(U32 at){
 }
 U32 Gui::peek_message(Args a,bool blocking){
     p.memory.check(a[0],28,Memory::Write);auto filter=a[1]==0xffffffffu?reinterpret_cast<HWND>(-1):hwnd(a[1],true);MSG m{};
-    constexpr UINT wm_systimer=0x0118u;
+    constexpr UINT wm_internal_0060=0x0060u,wm_systimer=0x0118u;
     const auto consume_host_queued=[&](MSG& msg,bool removed) -> bool {
-        if(msg.message!=wm_systimer)return false;
+        if(msg.message!=wm_internal_0060 && msg.message!=wm_systimer)return false;
         if(!removed) {
             MSG discard{};
-            ::PeekMessageA(&discard,msg.hwnd,wm_systimer,wm_systimer,PM_REMOVE);
+            ::PeekMessageA(&discard,msg.hwnd,msg.message,msg.message,PM_REMOVE);
         }
         ++host_only;host_only_ids.insert(msg.message);
         ::DispatchMessageA(&msg);

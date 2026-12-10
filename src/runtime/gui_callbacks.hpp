@@ -72,7 +72,7 @@ LRESULT CALLBACK Gui::procedure(HWND hwnd,UINT message,WPARAM a,LPARAM b) noexce
         }
         // Post-Windows-2000 host non-client/accessibility/broadcast transport is handled
         // by the host. Its undocumented or host-struct native pointers never enter the guest.
-        if((message>=0x90 && message<=0x95) || message==0xae || message==0xaf || message==WM_GETOBJECT ||
+        if(message==0x60 || (message>=0x90 && message<=0x95) || message==0xae || message==0xaf || message==WM_GETOBJECT ||
            (message>=0x31e && message<=0x321) || message==0x33f || message==0x02e0 ||
            ((message==WM_DEVICECHANGE || message==WM_POWERBROADCAST) && b!=0)){
             ++g.host_only;g.host_only_ids.insert(message);return DefWindowProcA(hwnd,message,a,b);
