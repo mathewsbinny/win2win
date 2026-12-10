@@ -4,6 +4,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 option(WIN2WIN_SANITIZERS "Enable address and undefined-behavior sanitizers" OFF)
+option(WIN2WIN_HW_FAULT_MEM "Use OS VirtualProtect + SEH hardware-faulted FlatMem" OFF)
 set(ZYDIS_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 set(ZYDIS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(ZYDIS_BUILD_DOXYGEN OFF CACHE BOOL "" FORCE)
@@ -44,9 +45,16 @@ if(MSVC)
   # Correct guest faults depend on C++ stack unwinding (locks, scratch pages,
   # and callback scopes). Keep this a transitive requirement, not a default
   # CMAKE_CXX_FLAGS value that an ASan or parent-project configuration can erase.
-  target_compile_options(win2win_core PUBLIC
-    "$<$<COMPILE_LANGUAGE:CXX>:/EHsc>"
-    "$<$<COMPILE_LANGUAGE:CXX>:/we4530>")
+  if(WIN2WIN_HW_FAULT_MEM)
+    target_compile_definitions(win2win_core PUBLIC WIN2WIN_HW_FAULT_MEM=1)
+    target_compile_options(win2win_core PUBLIC
+      "$<$<COMPILE_LANGUAGE:CXX>:/EHa>"
+      "$<$<COMPILE_LANGUAGE:CXX>:/we4530>")
+  else()
+    target_compile_options(win2win_core PUBLIC
+      "$<$<COMPILE_LANGUAGE:CXX>:/EHsc>"
+      "$<$<COMPILE_LANGUAGE:CXX>:/we4530>")
+  endif()
   target_compile_options(win2win_core PRIVATE /W4 /permissive-)
 else()
   target_compile_options(win2win_core PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)

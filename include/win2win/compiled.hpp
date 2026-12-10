@@ -16,6 +16,8 @@ inline bool check_code_cached(Memory& memory,U32 pc,std::initializer_list<std::u
 struct PageSliceRun {
     U32 last_pc{};
     unsigned limit{},completed{};
+    bool allow_cross_page{true};
 };
 using PageSliceFunction=void(*)(Cpu&,Memory&,std::uint64_t&,PageSliceRun&);
+using FastPageSliceFunction=void(*)(FastCpu&,Cpu&,FlatMem&,Memory&,std::uint64_t&,PageSliceRun&);
 }

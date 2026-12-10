@@ -966,6 +966,7 @@ unsigned Process::step_guest(std::optional<U32>& previous_pc,const char* failure
         }
         if(slice_limit>1u) {
             slice.limit=slice_limit;
+            slice.allow_cross_page=!has_guest_hooks_.load(std::memory_order_relaxed) && pending_first_hits_.empty();
             slice_step_(cpu,memory,budget,slice);
             if(!slice.completed) {
                 if(try_fallback_interpret(cpu,pc,budget)) {
@@ -1830,6 +1831,7 @@ void Process::worker_thread_main(U32 handle,Worker& worker) {
             std::uint64_t local_budget=options.no_budget?((std::numeric_limits<std::uint64_t>::max)()/4u):mt_checkout_budget(std::max<U32>(quantum,4u*1024u*1024u),eip);
             PageSliceRun slice{};
             slice.limit=guest_hook_on_page(eip)?1u:unsigned(std::min<std::uint64_t>(local_budget,options.play_mode?std::max<U32>(quantum,65536u):quantum));
+            slice.allow_cross_page=!has_guest_hooks_.load(std::memory_order_relaxed) && pending_first_hits_.empty();
             bool translated=true;
             try {
                 if(slice_step_ && slice.limit>1u) {
@@ -2049,6 +2051,7 @@ U32 Process::run_multithreaded() {
             std::uint64_t local_budget=options.no_budget?((std::numeric_limits<std::uint64_t>::max)()/4u):mt_checkout_budget(std::max<U32>(quantum,4u*1024u*1024u),eip);
             PageSliceRun slice{};
             slice.limit=guest_hook_on_page(eip)?1u:unsigned(std::min<std::uint64_t>(local_budget,options.play_mode?std::max<U32>(quantum,65536u):quantum));
+            slice.allow_cross_page=!has_guest_hooks_.load(std::memory_order_relaxed) && pending_first_hits_.empty();
             bool translated=true;
             try {
                 if(slice_step_ && slice.limit>1u) {
@@ -2513,7 +2516,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
             }
             if(arg=="--fast-bink"){options.fast_bink=true;continue;}
             if(arg=="--play" || arg=="--no-trace"){options.play_mode=true;continue;}
-            if(arg=="--no-budget"){options.no_budget=true;continue;}
+            if(arg=="--no-budget"){options.no_budget=true;options.instruction_budget=(std::numeric_limits<std::uint64_t>::max)()/4u;continue;}
             if(arg=="--diff-function") {
                 if(n+2>=argc)throw std::runtime_error("--diff-function requires <spec.txt> <out.json>");
                 diff_spec_path=argv[++n];

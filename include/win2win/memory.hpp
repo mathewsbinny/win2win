@@ -28,6 +28,7 @@ bool commit_flat_pages(std::uint8_t* addr, std::size_t bytes) noexcept;
 void decommit_flat_pages(std::uint8_t* addr, std::size_t bytes) noexcept;
 bool protect_flat_pages(std::uint8_t* addr, std::size_t bytes, unsigned permissions) noexcept;
 void release_flat_arena(std::uint8_t* base, std::size_t bytes) noexcept;
+void install_hw_fault_translator(std::uint8_t* arena_base) noexcept;
 }
 enum class FaultKind { memory, divide, unsupported, untranslated, budget, breakpoint, floating, fast_fail };
 class GuestFault : public std::runtime_error {
@@ -965,9 +966,24 @@ struct FlatMem {
     explicit FlatMem(Memory& mem) noexcept
         : m(mem),
           base(mem.is_fast_page_table() ? mem.flat_base() : nullptr),
-          perms(mem.flat_perms_mut()) {}
+          perms(mem.flat_perms_mut()) {
+#ifdef WIN2WIN_HW_FAULT_MEM
+        if(base)detail::install_hw_fault_translator(base);
+#endif
+    }
     Memory::U32 load(Memory::U32 a,unsigned w) const {
         if(base) [[likely]] {
+#ifdef WIN2WIN_HW_FAULT_MEM
+            if(w==32) {
+                if((a&3u)==0) [[likely]] return std::atomic_ref<Memory::U32>(*reinterpret_cast<Memory::U32*>(base+a)).load(std::memory_order_relaxed);
+                Memory::U32 v;std::memcpy(&v,base+a,4);return v;
+            }
+            if(w==16) {
+                if((a&1u)==0) [[likely]] return std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(base+a)).load(std::memory_order_relaxed);
+                std::uint16_t v;std::memcpy(&v,base+a,2);return v;
+            }
+            return std::atomic_ref<std::uint8_t>(base[a]).load(std::memory_order_relaxed);
+#else
             const unsigned bytes=w>>3;
             const std::uint8_t perm=std::atomic_ref<std::uint8_t>(perms[a>>12]).load(std::memory_order_acquire);
             if((perm&Memory::Read) && ((a&(Memory::PAGE-1))+bytes<=Memory::PAGE)) [[likely]] {
@@ -981,12 +997,29 @@ struct FlatMem {
                 }
                 return std::atomic_ref<std::uint8_t>(base[a]).load(std::memory_order_relaxed);
             }
+#endif
         }
         return m.load(a,w);
     }
     void store(Memory::U32 a,Memory::U32 v,unsigned w) const {
         if(base) [[likely]] {
             const unsigned bytes=w>>3;
+#ifdef WIN2WIN_HW_FAULT_MEM
+            const std::uint8_t perm=std::atomic_ref<std::uint8_t>(perms[a>>12]).load(std::memory_order_relaxed);
+            if(!(perm&Memory::Execute)) [[likely]] {
+                if(w==32) {
+                    if((a&3u)==0) [[likely]] { std::atomic_ref<Memory::U32>(*reinterpret_cast<Memory::U32*>(base+a)).store(v,std::memory_order_relaxed); return; }
+                    std::memcpy(base+a,&v,4);return;
+                }
+                if(w==16) {
+                    if((a&1u)==0) [[likely]] { std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(base+a)).store(std::uint16_t(v),std::memory_order_relaxed); return; }
+                    const auto v16=std::uint16_t(v);std::memcpy(base+a,&v16,2);return;
+                }
+                std::atomic_ref<std::uint8_t>(base[a]).store(std::uint8_t(v),std::memory_order_relaxed);
+                return;
+            }
+            (void)bytes;
+#else
             const std::uint8_t perm=std::atomic_ref<std::uint8_t>(perms[a>>12]).load(std::memory_order_acquire);
             if((perm&Memory::FLAT_WRITABLE) && ((a&(Memory::PAGE-1))+bytes<=Memory::PAGE)) [[likely]] {
                 if(w==32) {
@@ -1000,6 +1033,7 @@ struct FlatMem {
                 std::atomic_ref<std::uint8_t>(base[a]).store(std::uint8_t(v),std::memory_order_relaxed);
                 return;
             }
+#endif
         }
         m.store(a,v,w);
     }

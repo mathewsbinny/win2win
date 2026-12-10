@@ -1224,7 +1224,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             const std::uint64_t bit_mask=std::uint64_t{1}<<(pi.idx&63);
             body_stream<<"case "<<number(pi.pc)<<": ";
             if(goto_targets.contains(pi.pc))body_stream<<label_name(pi.pc)<<": ";
-            body_stream<<"{ if(completed){if(!budget)tick_exhausted_"<<ptag<<"("<<number(pi.pc)<<");--budget;}"
+            body_stream<<"{ if(!budget_safe && completed){if(!budget)tick_exhausted_"<<ptag<<"("<<number(pi.pc)<<");--budget;}"
                        <<"if(!fast || !(vbits["<<word<<"]&"<<bit_mask<<"ull))"
                        <<"verify_slow_"<<ptag<<"(m,fast,"<<number(pi.pc)<<','<<word<<','<<bit_mask<<"ull,{"<<pi.bytes_str<<"});\n";
             if(!pi.unsupported && pi.flow==Flow::conditional && pi.target) {
@@ -1260,19 +1260,17 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
               <<"if(fast){const auto epoch=m.exec_epoch();if(verified_epoch_"<<ptag<<"!=epoch){std::memset(verified_bits_"<<ptag<<",0,sizeof(verified_bits_"<<ptag<<"));verified_epoch_"<<ptag<<"=epoch;}}\n"
               <<"if(wr::check_code_cached(m,pc,bytes) && fast)verified_bits_"<<ptag<<"[w]|=mask;}\n"
               <<"}\n"
-              <<"void "<<name<<"_slice(wr::Cpu& cpu_out,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n"
-              <<"wr::FastCpu s(cpu_out);\n"
-              <<"wr::FastCpuSync _sync{cpu_out,s};\n"
-              <<"unsigned completed=run.completed;wr::U32 last_pc=run.last_pc;const unsigned limit=run.limit;\n"
-              <<"struct SliceSync{wr::PageSliceRun& r;unsigned& c;wr::U32& lp;~SliceSync() noexcept{r.completed=c;r.last_pc=lp;}} _ss{run,completed,last_pc};\n"
+              <<"void "<<name<<"_slice(wr::FastCpu& s,wr::Cpu& cpu_out,wr::FlatMem& fm,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n"
+              <<"unsigned completed=run.completed;wr::U32 last_pc=run.last_pc;const unsigned start_completed=completed;const unsigned limit=run.limit;\n"
+              <<"const bool budget_safe=(budget>=std::uint64_t(limit-start_completed));\n"
+              <<"struct SliceSync{wr::PageSliceRun& r;std::uint64_t& b;unsigned& c;wr::U32& lp;unsigned sc;bool bs;~SliceSync() noexcept{r.completed=c;r.last_pc=lp;if(bs && c>sc){const unsigned d=c-sc-(sc==0?1u:0u);b-=d;}}} _ss{run,budget,completed,last_pc,start_completed,budget_safe};\n"
               <<"const bool fast=m.is_fast_page_table();\n"
               <<"std::uint64_t* const vbits=verified_bits_"<<ptag<<";\n"
               <<"if(fast){const auto _ep=m.exec_epoch();if(verified_epoch_"<<ptag<<"!=_ep){std::memset(vbits,0,sizeof(verified_bits_"<<ptag<<"));verified_epoch_"<<ptag<<"=_ep;}}\n"
-              <<"wr::FlatMem fm(m);\n"
               <<"for(;;) {\n"
               <<"switch(s.eip) {\n"<<body_stream.str()<<"default:return;\n}}}\n"
-              <<"bool "<<name<<"(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) { wr::PageSliceRun run{};run.limit=1;"<<name<<"_slice(s,m,budget,run);return run.completed!=0; }\n";
-        files[name+".cpp"]=source.str();dispatch<<"void "<<name<<"_slice(wr::Cpu&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&);\n";page_files.push_back(name+".cpp");
+              <<"bool "<<name<<"(wr::Cpu& cpu_out,wr::Memory& m,std::uint64_t& budget) { wr::FastCpu s(cpu_out);wr::FastCpuSync _sync{cpu_out,s};wr::FlatMem fm(m);wr::PageSliceRun run{};run.limit=1;run.allow_cross_page=false;"<<name<<"_slice(s,cpu_out,fm,m,budget,run);return run.completed!=0; }\n";
+        files[name+".cpp"]=source.str();dispatch<<"void "<<name<<"_slice(wr::FastCpu&,wr::Cpu&,wr::FlatMem&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&);\n";page_files.push_back(name+".cpp");
     }
     if(!page_insns.empty()) {
         const std::uint32_t min_page=page_insns.begin()->first;
@@ -1283,33 +1281,40 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             if(page-min_page<max_table_span)table_end=page+1;
         }
         const std::uint32_t table_span=table_end-min_page;
-        dispatch<<"static constexpr wr::PageSliceFunction kPrimaryPages["<<table_span<<"]={\n";
+        dispatch<<"static constexpr wr::FastPageSliceFunction kPrimaryPages["<<table_span<<"]={\n";
         for(std::uint32_t p=min_page;p<table_end;++p) {
             if(page_insns.contains(p))dispatch<<"&code_page_"<<p<<"_slice,\n";
             else dispatch<<"nullptr,\n";
         }
         dispatch<<"};\n";
-        dispatch<<"void compiled_step_slice(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n";
+        dispatch<<"void compiled_step_slice(wr::Cpu& cpu_out,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n";
+        dispatch<<"wr::FastCpu s(cpu_out);\n";
+        dispatch<<"wr::FastCpuSync _sync{cpu_out,s};\n";
+        dispatch<<"wr::FlatMem fm(m);\n";
+        dispatch<<"while(run.completed<run.limit) {\n";
         dispatch<<"const wr::U32 page=s.eip>>12;\n";
         dispatch<<"const wr::U32 idx=page-"<<min_page<<"u;\n";
-        dispatch<<"if(idx<"<<table_span<<"u) {\n";
-        dispatch<<"if(const auto fn=kPrimaryPages[idx])fn(s,m,budget,run);\n";
-        dispatch<<"return;\n}\n";
+        dispatch<<"wr::FastPageSliceFunction fn=nullptr;\n";
+        dispatch<<"if(idx<"<<table_span<<"u)fn=kPrimaryPages[idx];\n";
         bool has_overflow=false;
         for(const auto& [page,insns]:page_insns) {
             (void)insns;
             if(page>=table_end){has_overflow=true;break;}
         }
         if(has_overflow) {
-            dispatch<<"switch(page) {\n";
+            dispatch<<"else switch(page) {\n";
             for(const auto& [page,insns]:page_insns) {
                 (void)insns;
-                if(page>=table_end)dispatch<<"case "<<page<<":code_page_"<<page<<"_slice(s,m,budget,run);return;\n";
+                if(page>=table_end)dispatch<<"case "<<page<<":fn=&code_page_"<<page<<"_slice;break;\n";
             }
-            dispatch<<"default:return;\n}\n";
+            dispatch<<"default:break;\n}\n";
         }
-        dispatch<<"}\n";
-        dispatch<<"bool compiled_step(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) { wr::PageSliceRun run{};run.limit=1;compiled_step_slice(s,m,budget,run);return run.completed!=0; }\n";
+        dispatch<<"if(!fn)return;\n";
+        dispatch<<"const unsigned before=run.completed;\n";
+        dispatch<<"fn(s,cpu_out,fm,m,budget,run);\n";
+        dispatch<<"if(run.completed==before || !run.allow_cross_page)return;\n";
+        dispatch<<"}\n}\n";
+        dispatch<<"bool compiled_step(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) { wr::PageSliceRun run{};run.limit=1;run.allow_cross_page=false;compiled_step_slice(s,m,budget,run);return run.completed!=0; }\n";
     } else {
         dispatch<<"void compiled_step_slice(wr::Cpu&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&) {}\n";
         dispatch<<"bool compiled_step(wr::Cpu&,wr::Memory&,std::uint64_t&) { return false; }\n";
@@ -1347,14 +1352,32 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
          <<"target_precompile_headers(recompiled_program PRIVATE <win2win/compiled.hpp> <win2win/sse.hpp>)\n"
          <<"option(WIN2WIN_UNITY_BUILD \"Batch generated code_page_*.cpp units for faster full rebuilds\" ON)\n"
          <<"option(WIN2WIN_FAST_AVX2 \"Enable AVX2 codegen on generated pages\" OFF)\n"
+         <<"option(WIN2WIN_COMPACT_CODE \"Optimize generated pages for size (/Os / -Os) to improve i-cache and reduce DLL shards\" OFF)\n"
+         <<"option(WIN2WIN_PGO_GEN \"Build with MSVC Profile-Guided Optimization instrumentation (/GL /LTCG:PGINSTRUMENT)\" OFF)\n"
+         <<"option(WIN2WIN_PGO_USE \"Build with MSVC Profile-Guided Optimization profile (/GL /LTCG:PGOPTIMIZE)\" OFF)\n"
          <<"set(WIN2WIN_UNITY_BATCH_SIZE 16 CACHE STRING \"Pages per unity batch when WIN2WIN_UNITY_BUILD=ON\")\n"
          <<"if(MSVC)\n"
          <<"  target_link_options(recompiled_program PRIVATE /OPT:REF /OPT:ICF)\n"
          <<"  if(WIN2WIN_FAST_AVX2)\n"
          <<"    target_compile_options(recompiled_program PRIVATE /arch:AVX2)\n"
          <<"  endif()\n"
-         <<"elseif(WIN2WIN_FAST_AVX2)\n"
-         <<"  target_compile_options(recompiled_program PRIVATE -mavx2)\n"
+         <<"  if(WIN2WIN_COMPACT_CODE)\n"
+         <<"    target_compile_options(recompiled_program PRIVATE /Os)\n"
+         <<"  endif()\n"
+         <<"  if(WIN2WIN_PGO_GEN)\n"
+         <<"    target_compile_options(recompiled_program PRIVATE /GL)\n"
+         <<"    target_link_options(recompiled_program PRIVATE /LTCG:PGINSTRUMENT)\n"
+         <<"  elseif(WIN2WIN_PGO_USE)\n"
+         <<"    target_compile_options(recompiled_program PRIVATE /GL)\n"
+         <<"    target_link_options(recompiled_program PRIVATE /LTCG:PGOPTIMIZE)\n"
+         <<"  endif()\n"
+         <<"else()\n"
+         <<"  if(WIN2WIN_FAST_AVX2)\n"
+         <<"    target_compile_options(recompiled_program PRIVATE -mavx2)\n"
+         <<"  endif()\n"
+         <<"  if(WIN2WIN_COMPACT_CODE)\n"
+         <<"    target_compile_options(recompiled_program PRIVATE -Os)\n"
+         <<"  endif()\n"
          <<"endif()\n"
          <<"if(WIN2WIN_UNITY_BUILD)\n"
          <<"  set_target_properties(recompiled_program PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE \"${WIN2WIN_UNITY_BATCH_SIZE}\")\n"
@@ -1381,8 +1404,23 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                  <<"  if(WIN2WIN_FAST_AVX2)\n"
                  <<"    target_compile_options("<<sname<<" PRIVATE /arch:AVX2)\n"
                  <<"  endif()\n"
-                 <<"elseif(WIN2WIN_FAST_AVX2)\n"
-                 <<"  target_compile_options("<<sname<<" PRIVATE -mavx2)\n"
+                 <<"  if(WIN2WIN_COMPACT_CODE)\n"
+                 <<"    target_compile_options("<<sname<<" PRIVATE /Os)\n"
+                 <<"  endif()\n"
+                 <<"  if(WIN2WIN_PGO_GEN)\n"
+                 <<"    target_compile_options("<<sname<<" PRIVATE /GL)\n"
+                 <<"    target_link_options("<<sname<<" PRIVATE /LTCG:PGINSTRUMENT)\n"
+                 <<"  elseif(WIN2WIN_PGO_USE)\n"
+                 <<"    target_compile_options("<<sname<<" PRIVATE /GL)\n"
+                 <<"    target_link_options("<<sname<<" PRIVATE /LTCG:PGOPTIMIZE)\n"
+                 <<"  endif()\n"
+                 <<"else()\n"
+                 <<"  if(WIN2WIN_FAST_AVX2)\n"
+                 <<"    target_compile_options("<<sname<<" PRIVATE -mavx2)\n"
+                 <<"  endif()\n"
+                 <<"  if(WIN2WIN_COMPACT_CODE)\n"
+                 <<"    target_compile_options("<<sname<<" PRIVATE -Os)\n"
+                 <<"  endif()\n"
                  <<"endif()\n"
                  <<"target_link_libraries(recompiled_program PRIVATE "<<sname<<")\n";
         }
