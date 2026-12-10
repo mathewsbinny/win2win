@@ -324,6 +324,15 @@ void Process::load(const Image& image,std::span<const LiftedImage> lifted) {
         memory.store(options.teb+0x2c,vector,32);
     }
     source_image_=std::make_unique<Image>(image);
+    large_address_aware_=false;
+    if(image.bytes.size()>=0x40u) {
+        const U32 pe_off=U32(image.bytes[0x3c])|(U32(image.bytes[0x3d])<<8)|
+                         (U32(image.bytes[0x3e])<<16)|(U32(image.bytes[0x3f])<<24);
+        if(pe_off+24u<=image.bytes.size()) {
+            const std::uint16_t ch=std::uint16_t(image.bytes[pe_off+22])|(std::uint16_t(image.bytes[pe_off+23])<<8);
+            large_address_aware_=(ch&0x0020u)!=0;
+        }
+    }
     loaded_=true;set_error(0);
     init_fast_apis();
     // Apply pluggable opt-in native hot-spot overrides (default OFF unless enabled via CLI/env).
@@ -2485,8 +2494,10 @@ U32 Process::reset_guest_stack_guard() {
     return 1;
 }
 namespace {
-U32 choose_guest_allocation(Memory& memory,U32 length) {
-    return memory.find_free_region(0x10000000u,0x7efe0000u,length,65536u);
+U32 choose_guest_allocation(Memory& memory,U32 length,bool laa=false) {
+    if(const U32 lo=memory.find_free_region(0x10000000u,0x7efe0000u,length,65536u))return lo;
+    if(laa)return memory.find_free_region(0x80000000u,0xef000000u,length,65536u);
+    return 0;
 }
 }
 
@@ -2494,7 +2505,7 @@ U32 Process::map_external_bytes(std::span<std::uint8_t> bytes) {
     if(bytes.empty() || bytes.size()>512ull*1024*1024)return 0;
     const auto length=page_size(U32(bytes.size()));
     auto guard=memory.lock();
-    const auto base=choose_guest_allocation(memory,length);
+    const auto base=choose_guest_allocation(memory,length,large_address_aware_);
     if(!base)return 0;
     memory.map_external(base,bytes,Memory::Read|Memory::Write);
     return base;
@@ -2509,7 +2520,7 @@ U32 Process::virtual_alloc(U32 at,U32 size,U32 allocation,U32 protect) {
         if(!size || expanded>512ull*1024*1024){set_error(87);return 0;}
         const auto length=page_size(U32(expanded));U32 chosen=base;
         if(!at) {
-            chosen=choose_guest_allocation(memory,length);
+            chosen=choose_guest_allocation(memory,length,large_address_aware_);
             if(!chosen){set_error(8);return 0;}
         }
         if(reserve){memory.reserve(chosen,length,perm);try{if(allocation&0x1000u)memory.commit(chosen,length,perm);state().virtual_reservations.insert(chosen);}catch(...){memory.release(chosen);throw;}}
@@ -2572,7 +2583,8 @@ U32 Process::virtual_query(U32 at,U32 destination,U32 length) {
 }
 U32 Process::allocate_bytes(std::size_t size,unsigned permission) {
     if(size>512ull*1024*1024)throw std::runtime_error("oversized host-to-guest copy");
-    auto p=virtual_alloc(0,U32(std::max<std::size_t>(size,1)),0x3000,native_protection(permission));if(!p)throw std::runtime_error("guest allocation failed");
+    auto p=virtual_alloc(0,U32(std::max<std::size_t>(size,1)),0x3000,native_protection(permission));
+    if(!p)throw std::runtime_error("guest allocation failed (size="+std::to_string(size)+")");
     // Internal API buffers are not public VirtualAlloc reservations.
     state().virtual_reservations.erase(p);return p;
 }

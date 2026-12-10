@@ -1466,22 +1466,10 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
             if(si.flow==Flow::normal){edge(sa,snext,"fallthrough");continue;}
             if(si.flow==Flow::ret){edge(sa,{},"return");continue;}
             if(si.flow==Flow::stop){edge(sa,{},"stop",si.text);continue;}
-            if(!callback_slots.empty() && si.flow==Flow::call)callback_calls.push_back(sa);
-            if(si.flow==Flow::call && si.target) {
-                if(is_handler3_prolog(image,*si.target))seh_calls.push_back(sa);
-                if(handler4_prolog(image,decoder,*si.target))seh4_calls.push_back(sa);
-                const auto pb=image.code(*si.target);
-                if(pb.size()>=3 && pb[0]==0x6a && pb[1]==0xff && pb[2]==0x50)cxx_eh_calls.push_back(sa);
-            }
             if(si.flow==Flow::call || si.flow==Flow::conditional){leaders.insert(snext);edge(sa,snext,si.flow==Flow::call?"call_continuation":"branch_not_taken");}
             if(si.target){leaders.insert(*si.target);edge(sa,si.target,si.flow==Flow::call?"call_direct":si.flow==Flow::conditional?"branch_taken":"jump_direct");if(si.flow==Flow::call && !image.code(*si.target).empty())g.function_candidates.insert(*si.target);}
             else {
-                const auto& sop=si.operands[0];
-                if(si.decoded.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR && sop.size==32 && !si.absolute_slot && sop.type==ZYDIS_OPERAND_TYPE_REGISTER)
-                    register_transfers.push_back(sa);
                 edge(sa,{},si.flow==Flow::call?"call_indirect":"jump_indirect",si.text);
-                if(si.flow==Flow::jump && si.decoded.operand_count_visible && sop.type==ZYDIS_OPERAND_TYPE_MEMORY && sop.mem.index!=ZYDIS_REGISTER_NONE)
-                    g.jump_table_candidates.push_back(sa);
             }
         }
     };

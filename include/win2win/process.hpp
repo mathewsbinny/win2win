@@ -255,6 +255,7 @@ private:
     std::set<U32> missed_seeds_;
     std::uint64_t fallback_interpreted_instructions_{};
     bool snapshot_saved_{false};
+    bool large_address_aware_{false};
     bool try_fallback_interpret(Cpu& context,U32 pc,std::uint64_t& rem_budget);
     void record_guest_instruction(U32 pc);
     void run_tls_callbacks(U32 reason);
