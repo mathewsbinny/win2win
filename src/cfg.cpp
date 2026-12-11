@@ -8,6 +8,8 @@
 #include <stdexcept>
 
 namespace wr {
+bool can_lift_instruction(const Instruction& instruction);
+
 namespace {
 std::optional<Address> readonly_pointer(const Image& image,Address slot,const std::set<Address>& loader_slots) {
     const auto offset=image.offset(slot,4);
@@ -339,10 +341,30 @@ std::optional<ByteRemap> jump_table_remap(const Graph& graph,const IncomingEdges
     const auto& i=graph.instructions.at(edge.from);
     const auto& dst=i.operands[0];
     const auto& src=i.operands[1];
-    if(i.next()!=jump || i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVZX || i.decoded.address_width!=32 ||
-       dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.size!=32 || dst.reg.value!=index ||
+    if(i.next()!=jump || i.decoded.address_width!=32 ||
+       dst.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
        src.type!=ZYDIS_OPERAND_TYPE_MEMORY || src.size!=8 || src.mem.segment==ZYDIS_REGISTER_FS ||
        src.mem.segment==ZYDIS_REGISTER_GS)return {};
+    if(i.decoded.mnemonic==ZYDIS_MNEMONIC_MOVZX) {
+        if(dst.size!=32 || dst.reg.value!=index)return {};
+    } else {
+        // Another legacy zero-extension idiom clears the full register
+        // immediately before writing its low byte.
+        if(i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOV || dst.size!=8 ||
+           dst.reg.value<ZYDIS_REGISTER_AL || dst.reg.value>ZYDIS_REGISTER_BL ||
+           ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LEGACY_32,dst.reg.value)!=index ||
+           graph.roots.contains(i.address))return {};
+        const auto predecessors=incoming.find(i.address);
+        if(predecessors==incoming.end() || predecessors->second.size()!=1)return {};
+        const auto& predecessor=graph.edges[predecessors->second.front()];
+        if(predecessor.kind!="fallthrough")return {};
+        const auto& clear=graph.instructions.at(predecessor.from);
+        const auto& left=clear.operands[0];
+        const auto& right=clear.operands[1];
+        if(clear.next()!=i.address || clear.decoded.mnemonic!=ZYDIS_MNEMONIC_XOR ||
+           left.type!=ZYDIS_OPERAND_TYPE_REGISTER || right.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+           left.reg.value!=index || right.reg.value!=index)return {};
+    }
     if(src.mem.base!=ZYDIS_REGISTER_NONE && src.mem.index==ZYDIS_REGISTER_NONE)
         return ByteRemap{i.address,Address(src.mem.disp.value),src.mem.base};
     if(src.mem.base==ZYDIS_REGISTER_NONE && src.mem.index!=ZYDIS_REGISTER_NONE && src.mem.scale==1)
@@ -814,6 +836,23 @@ std::uint32_t seh_word(std::span<const std::uint8_t> bytes,std::size_t offset) {
         Address(bytes[offset+2])<<16 | Address(bytes[offset+3])<<24;
 }
 
+bool call_has_continuation(const Image& image,const Instruction& call) {
+    if(call.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR)return true;
+    std::optional<Address> slot=call.absolute_slot;
+    if(call.target) {
+        const auto thunk=image.code(*call.target);
+        if(thunk.size()<6 || thunk[0]!=0xff || thunk[1]!=0x25)return true;
+        slot=seh_word(thunk,2);
+    }
+    if(!slot)return true;
+    const auto* import=image.import_at(*slot);
+    if(!import || import->name!="_CxxThrowException")return true;
+    auto dll=import->dll;
+    for(auto& character:dll)character=char(std::tolower(static_cast<unsigned char>(character)));
+    return !is_msvc_crt_dll(dll);
+}
+
+
 bool is_handler3_prolog(const Image& image,Address target) {
     // The x86 MSVC __SEH_prolog helper pushes the VC80 handler thunk,
     // copies FS:[0] to the new registration, and installs the link.
@@ -951,12 +990,10 @@ bool speculative_opcode_allowed(const Instruction& ins) {
 // against the committed Graph without mutating g or emitting diagnostics.
 // Rejects any seed that decodes invalidly, hits unbacked bytes, uses unsupported
 // privileged/BCD opcodes, or overlaps any committed or trial instruction.
-bool validate_speculative_seed(const Image& image,const Decoder& decoder,const Graph& g,
-                               Address seed,std::size_t remaining_budget) {
-    if(g.instructions.contains(seed))return false;
+bool validate_speculative_seeds(const Image& image,const Decoder& decoder,const Graph& g,
+                                std::span<const Address> seeds,std::size_t remaining_budget,bool require_liftable=false) {
     std::map<Address,std::uint8_t> trial; // address -> decoded length
-    std::vector<Address> stack;
-    stack.push_back(seed);
+    std::vector<Address> stack(seeds.begin(),seeds.end());
     const std::size_t max_trial=std::min<std::size_t>(remaining_budget,65536u);
     while(!stack.empty()) {
         const Address a=stack.back();
@@ -976,7 +1013,8 @@ bool validate_speculative_seed(const Image& image,const Decoder& decoder,const G
         const auto bytes=image.code(a);
         if(bytes.empty())return false;
         const auto decoded=decoder.decode(bytes,a);
-        if(!decoded || !speculative_opcode_allowed(*decoded))return false;
+        if(!decoded || !speculative_opcode_allowed(*decoded) ||
+           (require_liftable && !can_lift_instruction(*decoded)))return false;
         const auto end=std::uint64_t(a)+decoded->decoded.length;
         if(g_succ!=g.instructions.end() && end>g_succ->first)return false;
         if(t_succ!=trial.end() && end>t_succ->first)return false;
@@ -985,13 +1023,19 @@ bool validate_speculative_seed(const Image& image,const Decoder& decoder,const G
         if(decoded->flow==Flow::normal) {
             stack.push_back(next);
         } else if(decoded->flow==Flow::call || decoded->flow==Flow::conditional) {
-            stack.push_back(next);
+            if(decoded->flow!=Flow::call || call_has_continuation(image,*decoded))stack.push_back(next);
             if(decoded->target)stack.push_back(*decoded->target);
         } else if(decoded->flow==Flow::jump && decoded->target) {
             stack.push_back(*decoded->target);
         }
     }
     return !trial.empty();
+}
+
+bool validate_speculative_seed(const Image& image,const Decoder& decoder,const Graph& graph,
+                               Address seed,std::size_t remaining_budget) {
+    if(graph.instructions.contains(seed))return false;
+    return validate_speculative_seeds(image,decoder,graph,std::span(&seed,1),remaining_budget);
 }
 
 std::vector<std::pair<Address,Address>> rtti_and_rdata_vtable_targets(const Image& image,const Decoder& decoder,
@@ -1083,6 +1127,63 @@ std::vector<Address> linear_prologue_targets(const Image& image,const Graph& g) 
     return results;
 }
 
+// A validated switch can coexist with an earlier prologue scan that decoded
+// its embedded data as instructions. Keep real entry evidence and retire only
+// speculative starts covered by the table's proven byte ranges.
+static void discard_switch_data(const Image& image,Graph& graph,const std::set<Address>& speculative,
+                                std::set<Address>& leaders) {
+    // MSVC uses LEA ECX,[ECX+0] to align neighboring switch tables.
+    // Require proven data on both sides before including those three bytes.
+    std::set<Address> storage_starts;
+    for(const auto& table:graph.recovered_tables)
+        for(const auto& [begin,end]:table.storage)storage_starts.insert(begin);
+    constexpr std::array<std::uint8_t,3> alignment{0x8d,0x49,0x00};
+    for(auto& table:graph.recovered_tables) {
+        std::vector<std::pair<Address,std::uint64_t>> padding;
+        for(const auto& [begin,end]:table.storage) {
+            if((end&3)!=1 || end+3>UINT32_MAX || !storage_starts.contains(Address(end+3)))continue;
+            const auto bytes=image.code(Address(end));
+            if(bytes.size()>=alignment.size() && std::ranges::equal(bytes.first(alignment.size()),alignment))
+                padding.emplace_back(Address(end),end+3);
+        }
+        table.storage.insert(table.storage.end(),padding.begin(),padding.end());
+    }
+    std::set<Address> discard;
+    for(const auto& table:graph.recovered_tables) {
+        for(const auto& [begin,end]:table.storage) {
+            for(auto it=speculative.lower_bound(begin);it!=speculative.end() && *it<end;++it)
+                if(!graph.roots.contains(*it))discard.insert(*it);
+        }
+    }
+    if(discard.empty())return;
+    std::map<Address,std::vector<Address>> outgoing;
+    std::vector<Address> keep;
+    for(const auto& table:graph.recovered_tables) {
+        keep.push_back(table.branch);
+        keep.push_back(table.guard);
+    }
+    for(const auto& edge:graph.edges) {
+        if(!edge.to || !discard.contains(*edge.to) || edge.kind=="linear_prologue_candidate")continue;
+        if(discard.contains(edge.from))outgoing[edge.from].push_back(*edge.to);
+        else keep.push_back(*edge.to);
+    }
+    for(std::size_t i=0;i<keep.size();++i) {
+        const auto address=keep[i];
+        if(!discard.erase(address))continue;
+        if(const auto it=outgoing.find(address);it!=outgoing.end())
+            keep.insert(keep.end(),it->second.begin(),it->second.end());
+    }
+    for(const auto address:discard) {
+        graph.instructions.erase(address);
+        graph.function_candidates.erase(address);
+        leaders.erase(address);
+    }
+    std::erase_if(graph.edges,[&](const Edge& edge) {
+        return discard.contains(edge.from) || (edge.to && discard.contains(*edge.to));
+    });
+    std::erase_if(graph.jump_table_candidates,[&](Address address){return discard.contains(address);});
+}
+
 Graph discover(const Image& image,Address entry,std::size_t budget,bool include_image_roots,const std::set<Address>& extra_roots,bool discover_object_tables,bool discover_data_tables,bool discover_rtti,bool discover_prologues) {
     if (image.code(entry).empty()) throw std::runtime_error("seed is not file-backed executable code: "+hex(entry));
     if(!budget)throw std::runtime_error("instruction budget must be positive");
@@ -1107,6 +1208,15 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
     auto edge=[&](Address from,std::optional<Address> to,const std::string& kind,const std::string& detail="") {
         g.edges.push_back({from,to,kind,detail});if(to)enqueue(*to);
     };
+    std::set<Address> speculative_jump_tables,speculative_instructions;
+    auto record_jump_table_candidate=[&](const Instruction& instruction,bool speculative) {
+        if(instruction.flow!=Flow::jump || !instruction.decoded.operand_count_visible)return;
+        const auto& operand=instruction.operands[0];
+        if(operand.type==ZYDIS_OPERAND_TYPE_MEMORY && operand.mem.index!=ZYDIS_REGISTER_NONE) {
+            g.jump_table_candidates.push_back(instruction.address);
+            if(speculative)speculative_jump_tables.insert(instruction.address);
+        }
+    };
     std::set<Address> recovered;
     const auto callback_slots = callback_imports(image);
     std::vector<Address> callback_calls,seh_calls,seh4_calls,cxx_eh_calls;
@@ -1118,6 +1228,31 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
     bool data_callbacks_scanned=false;
     bool rtti_scanned=false;
     bool prologues_scanned=false;
+    auto drain_speculative=[&]() {
+        while(!work.empty() && g.instructions.size()<budget) {
+            const auto sa=work.top();work.pop();
+            auto succ=g.instructions.lower_bound(sa);
+            if(succ!=g.instructions.end() && succ->first==sa)continue;
+            if(succ!=g.instructions.begin() && std::uint64_t(std::prev(succ)->second.address)+std::prev(succ)->second.decoded.length>sa)continue;
+            const auto sb=image.code(sa);
+            if(sb.empty())continue;
+            auto sd=decoder.decode(sb,sa);
+            if(!sd)continue;
+            if(succ!=g.instructions.end() && std::uint64_t(sa)+sd->decoded.length>succ->first)continue;
+            const auto si=*sd;g.instructions.emplace(sa,std::move(*sd));
+            speculative_instructions.insert(sa);
+            const auto snext=si.next();
+            if(si.flow==Flow::normal){edge(sa,snext,"fallthrough");continue;}
+            if(si.flow==Flow::ret){edge(sa,{},"return");continue;}
+            if(si.flow==Flow::stop){edge(sa,{},"stop",si.text);continue;}
+            if((si.flow==Flow::call && call_has_continuation(image,si)) || si.flow==Flow::conditional){leaders.insert(snext);edge(sa,snext,si.flow==Flow::call?"call_continuation":"branch_not_taken");}
+            if(si.target){leaders.insert(*si.target);edge(sa,si.target,si.flow==Flow::call?"call_direct":si.flow==Flow::conditional?"branch_taken":"jump_direct");if(si.flow==Flow::call && !image.code(*si.target).empty())g.function_candidates.insert(*si.target);}
+            else {
+                edge(sa,{},si.flow==Flow::call?"call_indirect":"jump_indirect",si.text);
+                record_jump_table_candidate(si,true);
+            }
+        }
+    };
     for(;;) {
     while(!work.empty()) {
         if(g.instructions.size()>=budget){g.budget_exhausted=true;g.diagnostics.push_back("instruction budget exhausted; pending targets="+std::to_string(work.size()));break;}
@@ -1169,7 +1304,7 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
             if(prolog_bytes.size()>=3 && prolog_bytes[0]==0x6a && prolog_bytes[1]==0xff && prolog_bytes[2]==0x50)
                 cxx_eh_calls.push_back(a);
         }
-        if(i.flow==Flow::call || i.flow==Flow::conditional){leaders.insert(next);edge(a,next,i.flow==Flow::call?"call_continuation":"branch_not_taken");}
+        if((i.flow==Flow::call && call_has_continuation(image,i)) || i.flow==Flow::conditional){leaders.insert(next);edge(a,next,i.flow==Flow::call?"call_continuation":"branch_not_taken");}
         if(i.target){
             leaders.insert(*i.target);
             const auto kind=i.flow==Flow::call?"call_direct":i.flow==Flow::conditional?"branch_taken":"jump_direct";
@@ -1199,7 +1334,7 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
                     } else if(operand.type==ZYDIS_OPERAND_TYPE_REGISTER)register_transfers.push_back(a);
                 }
                 edge(a,{},i.flow==Flow::call?"call_indirect":"jump_indirect",i.text);
-                if(i.flow==Flow::jump && i.decoded.operand_count_visible && i.operands[0].type==ZYDIS_OPERAND_TYPE_MEMORY && i.operands[0].mem.index!=ZYDIS_REGISTER_NONE)g.jump_table_candidates.push_back(a);
+                record_jump_table_candidate(i,false);
             }
         }
     }
@@ -1317,14 +1452,24 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
     cxx_eh_calls.clear();
     // Every known path to the indexed jump must establish an unsigned
     // upper bound. A guard can enter on its taken or fallthrough edge.
+    // Finish the ordinary discovery sequence before recovered speculative
+    // switch cases can affect the graph used by the heuristic seed scans.
+    const auto speculative_scans_complete=[&] {
+        return (!discover_data_tables || data_callbacks_scanned) &&
+            (!discover_rtti || rtti_scanned) && (!discover_prologues || prologues_scanned);
+    };
+    const bool recover_speculative=speculative_scans_complete();
+    const auto eligible_jump_table=[&](Address pc) {
+        return !recovered.contains(pc) && (recover_speculative || !speculative_jump_tables.contains(pc));
+    };
     IncomingEdges incoming;
-    if(std::any_of(g.jump_table_candidates.begin(),g.jump_table_candidates.end(),
-                   [&](auto pc){return !recovered.contains(pc);})) {
+    if(std::any_of(g.jump_table_candidates.begin(),g.jump_table_candidates.end(),eligible_jump_table)) {
         for(std::size_t number=0;number<g.edges.size();++number)
             if(const auto target=g.edges[number].to)incoming[*target].push_back(number);
     }
+    std::vector<std::pair<JumpTable,std::string>> speculative_tables;
     for(auto pc:g.jump_table_candidates) {
-        if(recovered.contains(pc))continue;
+        if(!eligible_jump_table(pc))continue;
         const auto& jump=g.instructions.at(pc);
         const auto& operand=jump.operands[0];
         if(operand.mem.base!=ZYDIS_REGISTER_NONE || operand.mem.scale!=4 || jump.decoded.address_width!=32 || operand.size!=32)continue;
@@ -1332,7 +1477,9 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
         auto bounds=jump_table_bounds(g,incoming,pc,operand.mem.index);
         const auto remap=bounds?std::nullopt:jump_table_remap(g,incoming,pc,operand.mem.index);
         if(remap)bounds=jump_table_bounds(g,incoming,remap->load,remap->index);
+        const auto speculative=speculative_jump_tables.contains(pc);
         if(!bounds) {
+            if(speculative)continue;
             // Fallback for MSVC in-code (.text) switch tables embedded right after
             // `jmp dword ptr [reg*4 + table]`: walk consecutive nearby in-function
             // code pointers and vet each via validate_speculative_seed.
@@ -1379,10 +1526,44 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
             t.targets.push_back(target);
         }
         if(t.targets.size()!=slots.size())continue;
-        recovered.insert(pc);g.recovered_tables.push_back(t);
+        if(remap)t.storage.emplace_back(remap->table,std::uint64_t(remap->table)+bounds->entries);
+        for(const auto slot:slots) {
+            const auto begin=table+slot*4u;
+            t.storage.emplace_back(begin,std::uint64_t(begin)+4u);
+        }
         const auto detail=remap?hex(table)+" via byte table "+hex(remap->table):hex(table);
+        if(speculative) {
+            speculative_tables.emplace_back(std::move(t),detail);
+            continue;
+        }
+        recovered.insert(pc);g.recovered_tables.push_back(t);
         for(auto target:t.targets){leaders.insert(target);edge(pc,target,"jump_table_static",detail);}
         added=true;
+    }
+    if(!speculative_tables.empty()) {
+        // The trial decoder proves the direct closure. Drain the cases in the same
+        // mode so unrelated indirect transfers are not explored as a side effect.
+        decltype(work) pending;
+        pending.swap(work);
+        for(auto& [table,detail]:speculative_tables) {
+            if(std::any_of(table.targets.begin(),table.targets.end(),
+                           [&](Address target){return !g.instructions.contains(target);}) &&
+               !validate_speculative_seeds(image,decoder,g,table.targets,budget-g.instructions.size(),true))
+                continue;
+            recovered.insert(table.branch);
+            for(const auto target:table.targets) {
+                leaders.insert(target);
+                edge(table.branch,target,"jump_table_static",detail);
+            }
+            g.recovered_tables.push_back(std::move(table));
+            drain_speculative();
+            added=true;
+        }
+        while(!work.empty()) {
+            pending.push(work.top());
+            work.pop();
+        }
+        pending.swap(work);
     }
     if(!added && !forwarded_callbacks_scanned) {
         forwarded_callbacks_scanned=true;
@@ -1450,29 +1631,6 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
             }
         }
     }
-    auto drain_speculative=[&]() {
-        while(!work.empty() && g.instructions.size()<budget) {
-            const auto sa=work.top();work.pop();
-            auto succ=g.instructions.lower_bound(sa);
-            if(succ!=g.instructions.end() && succ->first==sa)continue;
-            if(succ!=g.instructions.begin() && std::uint64_t(std::prev(succ)->second.address)+std::prev(succ)->second.decoded.length>sa)continue;
-            const auto sb=image.code(sa);
-            if(sb.empty())continue;
-            auto sd=decoder.decode(sb,sa);
-            if(!sd)continue;
-            if(succ!=g.instructions.end() && std::uint64_t(sa)+sd->decoded.length>succ->first)continue;
-            const auto si=*sd;g.instructions.emplace(sa,std::move(*sd));
-            const auto snext=si.next();
-            if(si.flow==Flow::normal){edge(sa,snext,"fallthrough");continue;}
-            if(si.flow==Flow::ret){edge(sa,{},"return");continue;}
-            if(si.flow==Flow::stop){edge(sa,{},"stop",si.text);continue;}
-            if(si.flow==Flow::call || si.flow==Flow::conditional){leaders.insert(snext);edge(sa,snext,si.flow==Flow::call?"call_continuation":"branch_not_taken");}
-            if(si.target){leaders.insert(*si.target);edge(sa,si.target,si.flow==Flow::call?"call_direct":si.flow==Flow::conditional?"branch_taken":"jump_direct");if(si.flow==Flow::call && !image.code(*si.target).empty())g.function_candidates.insert(*si.target);}
-            else {
-                edge(sa,{},si.flow==Flow::call?"call_indirect":"jump_indirect",si.text);
-            }
-        }
-    };
     if(!added && discover_data_tables && !data_callbacks_scanned) {
         data_callbacks_scanned=true;
         for(const auto& [slot,target]:data_callback_targets(image,decoder,loader_slots)) {
@@ -1509,7 +1667,109 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
             drain_speculative();
         }
     }
-    if(!added)break;
+    if(!added) {
+        if(!recover_speculative && speculative_scans_complete() && !speculative_jump_tables.empty())continue;
+        break;
+    }
+    }
+    discard_switch_data(image,g,speculative_instructions,leaders);
+
+    // Check late speculative register transfers with the complete graph so
+    // branch entries and overlapping table data cannot supply a false slice.
+    std::set<Address> receiver_entries=g.function_candidates;
+    std::set<Address> recovered_receiver_sources;
+    std::vector<Address> speculative_register_transfers;
+    for(const auto& transfer:g.edges) {
+        const auto& instruction=g.instructions.at(transfer.from);
+        if(transfer.to && *transfer.to!=instruction.next())receiver_entries.insert(*transfer.to);
+        if(transfer.kind=="call_indirect" || transfer.kind=="jump_indirect") {
+            if(speculative_instructions.contains(transfer.from) &&
+               instruction.decoded.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR &&
+               instruction.operands[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
+               instruction.operands[0].size==32)speculative_register_transfers.push_back(transfer.from);
+        } else if(transfer.to && !instruction.target && transfer.kind!="call_continuation" &&
+                  (instruction.flow==Flow::call || instruction.flow==Flow::jump)) {
+            recovered_receiver_sources.insert(transfer.from);
+        }
+    }
+    const auto local_receiver_method=[&](Address pc) -> std::optional<ObjectMethod> {
+        const auto at=g.instructions.find(pc);
+        const auto loads=object_method_load(g,at,receiver_entries);
+        if(!loads)return {};
+        // Only a local store may prove the table here. An intervening
+        // call can mutate the receiver and ends the proof.
+        return object_method_target(image,g,*loads,receiver_entries,loader_slots,{});
+    };
+    std::vector<Address> local_receiver_sources;
+    std::set<Address> local_receiver_targets;
+    for(const auto pc:speculative_register_transfers) {
+        if(recovered_receiver_sources.contains(pc))continue;
+        const auto method=local_receiver_method(pc);
+        if(!method || !g.instructions.contains(method->target))continue;
+        local_receiver_sources.push_back(pc);
+        local_receiver_targets.insert(method->target);
+    }
+    // A newly recovered destination can itself be another slice's entry.
+    receiver_entries.insert(local_receiver_targets.begin(),local_receiver_targets.end());
+    for(const auto pc:local_receiver_sources) {
+        const auto method=local_receiver_method(pc);
+        if(!method)continue;
+        const bool call=g.instructions.at(pc).flow==Flow::call;
+        leaders.insert(method->target);
+        recovered_receiver_sources.insert(pc);
+        g.edges.push_back({pc,method->target,call?"call_object_method":"jump_object_method",
+                           "read-only object table "+hex(method->table)});
+    }
+    // Speculative discovery defers transfer classification until overlapping
+    // decodes have been discarded. Preserve the runtime operand and only
+    // attach targets that survived as exact instruction boundaries.
+    for(auto& transfer:g.edges) {
+        if(transfer.kind!="call_indirect" && transfer.kind!="jump_indirect")continue;
+        const auto at=g.instructions.find(transfer.from);
+        const auto& instruction=at->second;
+        const auto& operand=instruction.operands[0];
+        if(instruction.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR || operand.size!=32)continue;
+        const bool call=instruction.flow==Flow::call;
+        if(operand.type==ZYDIS_OPERAND_TYPE_REGISTER && !recovered_receiver_sources.contains(transfer.from)) {
+            const auto definition=register_definition(g,at,operand.reg.value,receiver_entries);
+            if(definition==g.instructions.end())continue;
+            const auto& move=definition->second;
+            const auto& dst=move.operands[0];
+            const auto& src=move.operands[1];
+            if(move.decoded.mnemonic!=ZYDIS_MNEMONIC_MOV || move.decoded.address_width!=32 ||
+               dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.reg.value!=operand.reg.value || dst.size!=32 ||
+               src.type!=ZYDIS_OPERAND_TYPE_MEMORY || src.size!=32 ||
+               src.mem.base!=ZYDIS_REGISTER_NONE || src.mem.index!=ZYDIS_REGISTER_NONE ||
+               src.mem.segment==ZYDIS_REGISTER_FS || src.mem.segment==ZYDIS_REGISTER_GS)continue;
+            // A local full-width IAT load identifies the API. The emitted
+            // indirect transfer still reads and validates its guest operand.
+            if(const auto* import=image.import_at(Address(src.mem.disp.value))) {
+                transfer.kind=call?"call_import":"jump_import";
+                transfer.detail=import->dll+"!"+import->name;
+            }
+            continue;
+        }
+        if(!instruction.absolute_slot || !speculative_instructions.contains(transfer.from))continue;
+        const auto slot=*instruction.absolute_slot;
+        if(const auto* import=image.import_at(slot)) {
+            transfer.kind=call?"call_import":"jump_import";
+            transfer.detail=import->dll+"!"+import->name;
+        } else if(const auto delayed=delay_slots.find(slot);delayed!=delay_slots.end()) {
+            const auto& binding=*delayed->second;
+            if(!g.instructions.contains(binding.initial_target))continue;
+            transfer.to=binding.initial_target;
+            transfer.kind=call?"call_delay_import":"jump_delay_import";
+            transfer.detail=binding.symbol.dll+"!"+binding.symbol.name;
+        } else if(const auto target=readonly_pointer(image,slot,loader_slots);
+                  target && g.instructions.contains(*target)) {
+            transfer.to=*target;
+            transfer.kind=call?"call_readonly_pointer":"jump_readonly_pointer";
+            transfer.detail=hex(slot);
+        } else continue;
+        if(transfer.to) {
+            leaders.insert(*transfer.to);
+            if(call)g.function_candidates.insert(*transfer.to);
+        }
     }
     // A second pass splits blocks at every discovered target. No stale overlapping blocks.
     std::set<Address> assigned;

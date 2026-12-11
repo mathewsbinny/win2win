@@ -35,6 +35,65 @@ extern "C" void wr_cvttsd2si(void*,void*,U32*);
 
 inline unsigned xmm_offset(unsigned index) { return 160 + 16 * index; }
 
+using XmmBytes = std::array<std::uint8_t,16>;
+
+inline XmmBytes xmm_bytes(const FpState& fp,unsigned index) {
+    XmmBytes value;
+    std::copy_n(fp.bytes.data()+xmm_offset(index),value.size(),value.begin());
+    return value;
+}
+
+inline XmmBytes xmm_bytes(Memory& memory,U32 address) {
+    if(address%16)throw GuestFault(FaultKind::memory,address,"SSE aligned operand is misaligned");
+    XmmBytes value;
+    memory.copy_out(address,value);
+    return value;
+}
+
+inline void pshufb(FpState& fp,unsigned destination,const XmmBytes& control) {
+    const auto source=xmm_bytes(fp,destination);
+    const auto offset=xmm_offset(destination);
+    for(unsigned i=0;i<control.size();++i)
+        fp.bytes[offset+i]=(control[i]&0x80u)?0:source[control[i]&0x0fu];
+}
+
+inline void pmaxud(FpState& fp,unsigned destination,const XmmBytes& source) {
+    const auto lanes=std::bit_cast<std::array<U32,4>>(source);
+    const auto offset=xmm_offset(destination);
+    for(unsigned i=0;i<lanes.size();++i) {
+        const auto at=offset+4*i;
+        fp.put32(at,(std::max)(fp.get32(at),lanes[i]));
+    }
+}
+
+template<class Lane>
+inline bool sse_overlapping_nans(__m128i lhs,__m128i rhs) {
+    constexpr Lane magnitude_mask=std::numeric_limits<Lane>::max()>>1;
+    constexpr Lane infinity=sizeof(Lane)==4?Lane(0x7f800000u):Lane(0x7ff0000000000000ull);
+    const auto left=std::bit_cast<std::array<Lane,16/sizeof(Lane)>>(lhs);
+    const auto right=std::bit_cast<std::array<Lane,16/sizeof(Lane)>>(rhs);
+    for(std::size_t i=0;i<left.size();++i)
+        if((left[i]&magnitude_mask)>infinity && (right[i]&magnitude_mask)>infinity)return true;
+    return false;
+}
+
+inline void fxsave32(const FpState& fp,Memory& memory,U32 address) {
+    if(address%16)throw GuestFault(FaultKind::memory,address,"FXSAVE destination is misaligned");
+    auto image=fp;
+    // The internal format stores flat 64-bit pointers. The legacy guest
+    // format uses their low dwords and the flat x87 model has no saved selectors.
+    image.bytes[5]=0;
+    image.put16(6,std::uint16_t(image.get16(6)&0x7ffu));
+    image.put32(12,0);
+    image.put32(20,0);
+    image.put32(28,0xffffu);
+    for(unsigned i=0;i<8;++i)
+        std::fill_n(image.bytes.begin()+42+16*i,6,0);
+    std::fill(image.bytes.begin()+288,image.bytes.begin()+464,0);
+    // The last 48 bytes are reserved for software and FXSAVE leaves them intact.
+    memory.copy_in(address,std::span(image.bytes).first(464));
+}
+
 inline void cmpps(Cpu& cpu,X87Native native,unsigned destination,std::array<std::uint64_t,2> source) {
     alignas(16) auto operand=source;
     const auto offset=xmm_offset(destination);
