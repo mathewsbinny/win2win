@@ -5,10 +5,14 @@ import struct
 import sys
 import tempfile
 import unittest
+from subprocess import CompletedProcess
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 import build_function_index as indexer
+import compare_opfor_inventory as opfor
+import run_ghidra_mod_map as headless
 import compile_trace_profile as trace_profile
 import export_mod_map as exporter
 import semantic_rtti
@@ -290,6 +294,48 @@ class ModMapTests(unittest.TestCase):
         symbols['symbols'] = [{'rva': 0x1000, 'kind': 'function', 'name': 'f', 'evidence': 'review'}] * 2
         with self.assertRaisesRegex(ValueError, 'duplicated'):
             exporter.build_mod_map(self.image, self.cfg, symbols=symbols)
+
+
+class ModMapWorkflowTests(unittest.TestCase):
+    def test_headless_requires_receipt_even_if_ghidra_exits_zero(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            launcher = root / 'headless.exe'
+            launcher.touch()
+            with patch.object(headless.subprocess, 'run', return_value=CompletedProcess([], 0)):
+                with self.assertRaisesRegex(ValueError, 'did not complete'):
+                    headless.run_headless(launcher, root, 'Test', 'game.exe', 'export', ['out.json'])
+
+            def complete(command, *, check):
+                receipt = Path(command[command.index('status-file') + 1])
+                self.assertEqual(receipt.parent.parent, root.resolve())
+                receipt.write_text('export\n', encoding='utf-8')
+                return CompletedProcess(command, 0)
+
+            with patch.object(headless.subprocess, 'run', side_effect=complete):
+                headless.run_headless(launcher, root, 'Test', 'game.exe', 'export', ['out.json'])
+
+    def test_opfor_comparison_matches_rvas_and_reports_abi_conflicts(self):
+        sha = 'a' * 64
+        mod_map = {'schema': 'win2win.mod-map.v1', 'image': {
+            'machine': 'i386', 'sha256': sha, 'preferred_base': 0x400000, 'size': 0x4000},
+            'functions': [{'rva': 0x1000, 'translation_status': 'admitted'}], 'symbols': [
+                {'rva': rva, 'kind': 'function', 'name': 'Original', 'evidence': 'review',
+                 'calling_convention': '__cdecl'} for rva in (0x1000, 0x1010)]}
+        inventory = {'schema': 'opfor.detour-inventory.v1', 'image_sha256': sha,
+                     'preferred_base': 0x400000, 'skipped': 1, 'sites': [
+                         {'rva': rva, 'abi': abi, 'detour': 'opfor_shim', 'source': 'ui.rs',
+                          'verification': {'return_cleanup': 'match'}}
+                         for rva, abi in ((0x1000, 'C'), (0x1010, 'system'), (0x1020, 'cdecl'))]}
+        result = opfor.compare_inventory(mod_map, inventory)
+        self.assertEqual(result['counts'], {'abi-match': 1, 'abi-conflict': 1, 'unreviewed': 1})
+        first = result['sites'][0]
+        self.assertEqual(first['candidate_status'], 'admitted')
+        self.assertEqual(first['detour'], 'opfor_shim')
+        self.assertEqual(first['reviewed_symbol']['name'], 'Original')
+        inventory['image_sha256'] = 'b' * 64
+        with self.assertRaisesRegex(ValueError, 'same image SHA-256'):
+            opfor.compare_inventory(mod_map, inventory)
 
 
 if __name__ == '__main__':

@@ -4,7 +4,9 @@
 import java.io.Reader;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
@@ -35,6 +37,14 @@ public class Win2WinModMap extends GhidraScript {
     public void run() throws Exception {
         String hash = executableHash();
         String[] args = getScriptArgs();
+        Path receipt = null;
+        if (args.length >= 2 && "status-file".equals(args[0])) {
+            receipt = Path.of(args[1]);
+            args = Arrays.copyOfRange(args, 2, args.length);
+            if (Files.exists(receipt)) {
+                throw new IllegalArgumentException("status file already exists");
+            }
+        }
         String action = args.length == 0 && !isRunningHeadless()
             ? askChoice("Win2Win mod map", "Action", List.of("import", "review", "export"), "import")
             : args.length == 0 ? "" : args[0];
@@ -55,6 +65,9 @@ public class Win2WinModMap extends GhidraScript {
             case "export" -> exportReviewed(fileArgument(args, "Save Win2Win symbols", "Save"), hash);
             default -> throw new IllegalArgumentException("usage: import <map.json>, " +
                 "review <hex-rva> <evidence-note>, or export <symbols.json>");
+        }
+        if (receipt != null) {
+            Files.writeString(receipt, action + "\n", StandardOpenOption.CREATE_NEW);
         }
     }
 
