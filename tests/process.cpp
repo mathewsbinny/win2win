@@ -414,6 +414,20 @@ try{
     }
     wr::Process p(step);p.load(image());CHECK(p.cpu.fs_valid);CHECK(p.memory.load(p.cpu.fs_base,32)==0xffffffffu);
     {
+        wr::Process input(step);
+        input.load(image());
+        CHECK(input.report().find("\"buffered_input\"")==std::string::npos);
+        auto& profile=input.state().buffered_input_profile.emplace();
+        profile.keyboard.record_transitions(0,0,0);
+        for(std::int64_t elapsed=0;elapsed<66;++elapsed)
+            profile.keyboard.record_transitions(elapsed,1,2);
+        const auto report=input.report();
+        CHECK(report.find("\"button_down\":66,\"button_up\":132,\"transition_batches\":66")!=std::string::npos);
+        CHECK(report.find("\"recent_transitions\":[{\"elapsed_ms\":2,\"down\":1,\"up\":2}")!=std::string::npos);
+        CHECK(report.find("{\"elapsed_ms\":65,\"down\":1,\"up\":2}]")!=std::string::npos);
+        CHECK(report.find("{\"elapsed_ms\":1,\"down\":1,\"up\":2}")==std::string::npos);
+    }
+    {
         wr::Process apcs(apc_step);
         apcs.load(image());
         const auto thread=call(apcs,"GetCurrentThread");

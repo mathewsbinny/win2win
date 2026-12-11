@@ -49,8 +49,9 @@ def main():
          f"-DCMAKE_CXX_COMPILER={args.cxx}", f"-DCMAKE_MAKE_PROGRAM={args.ninja}",
          f"-DWIN2WIN_SOURCE={source.parents[1]}"], out)
     run([args.cmake, "--build", str(build), "--target", "recompiled_program", "--parallel", "2"], out)
+    runner = build / f"{fixture.stem} Recompiled.exe"
     report = translated / "process.json"
-    run([str(build / "recompiled_program.exe"), str(fixture), "--root", str(translated),
+    run([str(runner), str(fixture), "--root", str(translated),
          "--allow-write", "--report", str(report)], out)
     decode = lambda path: [value for value, in struct.iter_unpack("<I", path.read_bytes())]
     expected = decode(original / "record.bin")
@@ -60,6 +61,7 @@ def main():
              if before != after]
     assert not delta, delta
     evidence = json.loads(report.read_text())
+    assert "buffered_input" not in evidence
     names = {"DirectInput8Create","IDirectInput8A::EnumDevices","IDirectInput8A::CreateDevice",
              "IDirectInputDevice8A::GetDeviceState","IDirectInputDevice8A::SetDataFormat"}
     dispatches = [row for row in evidence["api_dispatch_totals"] if row["symbol"] in names]
@@ -68,9 +70,14 @@ def main():
     policy = out / "policy"
     policy.mkdir(exist_ok=True)
     (policy / "check-policy").touch()
-    run([str(build / "recompiled_program.exe"), str(fixture), "--root", str(policy),
-         "--allow-write", "--report", str(policy / "process.json")], out)
+    run([str(runner), str(fixture), "--root", str(policy),
+         "--allow-write", "--profile-input", "--report", str(policy / "process.json")], out)
     assert decode(policy / "record.bin") == expected
+    profile = json.loads((policy / "process.json").read_text())["buffered_input"]
+    assert profile["keyboard"]["polls"] == 1, profile
+    assert profile["keyboard"]["delivered_events"] == 0, profile
+    assert profile["keyboard"]["count_only_polls"] == 0, profile
+    assert profile["mouse"]["polls"] == 0, profile
     print(f"Original PE32 and translated x64 matched all {len(expected)} DirectInput records.")
     print("Translated-only acquisition policy checks passed.")
     return 0

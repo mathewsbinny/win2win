@@ -9,6 +9,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <shared_mutex>
 #include <string_view>
@@ -37,6 +38,31 @@ struct Win32State {
         std::array<std::vector<U32>,11> free_lists;
         std::vector<U32> slabs;
     };
+    struct BufferedInputCounters {
+        struct Transition {
+            std::int64_t elapsed_ms{};
+            U32 down{},up{};
+        };
+        std::uint64_t polls{},failed_polls{},overflow_polls{},empty_polls{},count_only_polls{};
+        std::uint64_t peek_events{},delivered_events{},button_down{},button_up{};
+        std::uint64_t transition_batches{};
+        std::array<Transition,64> transitions{};
+
+        void record_transitions(std::int64_t elapsed_ms,U32 down,U32 up) noexcept {
+            if(!down && !up)return;
+            button_down+=down;
+            button_up+=up;
+            transitions[transition_batches%transitions.size()]={elapsed_ms,down,up};
+            ++transition_batches;
+        }
+    };
+    struct BufferedInputProfile {
+        std::chrono::steady_clock::time_point started{std::chrono::steady_clock::now()};
+        std::int64_t started_unix_ms{std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count()};
+        BufferedInputCounters keyboard,mouse;
+    };
+    std::optional<BufferedInputProfile> buffered_input_profile;
     struct CrtAlignedBlock { U32 base{}, size{}; };
     struct PipeEnd {
         std::shared_ptr<void> host;
