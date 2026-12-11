@@ -593,6 +593,44 @@ class Frontend(unittest.TestCase):
         bypass = json.loads(self.invoke('cfg', make_pe(code, data), '--seed', '0x401006').stdout)
         self.assertEqual(bypass['recovered_tables'], [])
 
+    def test_jump_table_constant_survives_unique_conditional_fallthrough(self):
+        code = bytearray.fromhex('ba01000000 85c9 7417 90 39d0 7712 ff248500204000')
+        code = code.ljust(0x20, b'\xcc') + b'\xc3' * 3
+        data = bytearray(8)
+        put32(data, 0, 0x401021)
+        put32(data, 4, 0x401022)
+        graph = json.loads(self.invoke('cfg', make_pe(code, data)).stdout)
+        self.assertEqual([(table['branch'], table['targets']) for table in graph['recovered_tables']],
+                         [(0x40100e, [0x401021, 0x401022])])
+
+        clobbered = bytearray(code)
+        clobbered[9] = 0x42  # INC EDX changes the bound.
+        for image, seeds in ((make_pe(clobbered, data), ()),
+                             (make_pe(code, data), ('--seed', '0x401009'))):
+            with self.subTest(seeds=seeds):
+                graph = json.loads(self.invoke('cfg', image, *seeds).stdout)
+                self.assertEqual(graph['recovered_tables'], [])
+
+    def test_jump_table_with_affine_byte_remap_guard(self):
+        # cmp (esi - 4),2 protects a remap indexed by esi.
+        code = bytearray.fromhex('8d4efc 90 83f902 7717 0fb6960c204000 ff249500204000')
+        code = code.ljust(0x20, b'\xcc') + b'\xc3' * 3
+        data = bytearray(0x13)
+        put32(data, 0, 0x401021)
+        put32(data, 8, 0x401022)
+        data[0x10:] = bytes((2, 0, 2))
+        graph = json.loads(self.invoke('cfg', make_pe(code, data)).stdout)
+        self.assertEqual([(table['branch'], table['targets']) for table in graph['recovered_tables']],
+                         [(0x401010, [0x401021, 0x401022])])
+
+        clobbered = bytearray(code)
+        clobbered[3] = 0x46  # INC ESI after the LEA invalidates the adjustment.
+        for image, seeds in ((make_pe(clobbered, data), ()),
+                             (make_pe(code, data), ('--seed', '0x401004'))):
+            with self.subTest(seeds=seeds):
+                graph = json.loads(self.invoke('cfg', image, *seeds).stdout)
+                self.assertEqual(graph['recovered_tables'], [])
+
     def test_jump_table_with_register_save_after_byte_remap(self):
         data = bytearray(0x13)
         put32(data, 0, 0x401021)
