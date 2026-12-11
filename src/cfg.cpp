@@ -219,9 +219,9 @@ std::optional<Address> local_guard_constant(const Graph& graph,const IncomingEdg
         const auto edges=incoming.find(pc);
         if(edges==incoming.end() || edges->second.size()!=1)return {};
         const auto& edge=graph.edges[edges->second.front()];
-        if(edge.kind!="fallthrough")return {};
+        if(edge.kind!="fallthrough" && edge.kind!="branch_not_taken")return {};
         const auto& i=graph.instructions.at(edge.from);
-        if(i.next()!=pc || i.address>=pc || i.flow!=Flow::normal)return {};
+        if(i.next()!=pc || i.address>=pc || (i.flow!=Flow::normal && i.flow!=Flow::conditional))return {};
         if(writes_register(i,reg)) {
             const auto& dst=i.operands[0];
             const auto& src=i.operands[1];
@@ -234,9 +234,41 @@ std::optional<Address> local_guard_constant(const Graph& graph,const IncomingEdg
     }
     return {};
 }
-std::optional<unsigned> guard_limit(const Graph& graph,const IncomingEdges& incoming,
+struct GuardLimit {
+    unsigned entries{};
+    std::int64_t index_adjustment{};
+};
+
+std::optional<std::int64_t> guarded_affine_adjustment(const Graph& graph,const IncomingEdges& incoming,
+                                                      Address pc,ZydisRegister result,ZydisRegister source) {
+    // Accept a single fallthrough definition of result = source + displacement.
+    // Any later write to source invalidates the normalization.
+    for(unsigned distance=0;distance<16;++distance) {
+        if(graph.roots.contains(pc))return {};
+        const auto edges=incoming.find(pc);
+        if(edges==incoming.end() || edges->second.size()!=1)return {};
+        const auto& edge=graph.edges[edges->second.front()];
+        if(edge.kind!="fallthrough")return {};
+        const auto& i=graph.instructions.at(edge.from);
+        if(i.next()!=pc || i.address>=pc || i.flow!=Flow::normal || writes_register(i,source))return {};
+        if(writes_register(i,result)) {
+            const auto& dst=i.operands[0];
+            const auto& address=i.operands[1];
+            if(i.decoded.mnemonic==ZYDIS_MNEMONIC_LEA && i.decoded.address_width==32 &&
+               dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.reg.value==result && dst.size==32 &&
+               address.type==ZYDIS_OPERAND_TYPE_MEMORY && address.mem.base==source &&
+               address.mem.index==ZYDIS_REGISTER_NONE)
+                return -std::int64_t(std::int32_t(address.mem.disp.value));
+            return {};
+        }
+        pc=i.address;
+    }
+    return {};
+}
+
+std::optional<GuardLimit> guard_limit(const Graph& graph,const IncomingEdges& incoming,
                                     Address guard,ZydisRegister index,bool inclusive,
-                                    const std::optional<TrackedMemSlot>& mem_slot={}) {
+                                    const std::optional<TrackedMemSlot>& mem_slot,bool normalize_byte_index) {
     auto pc=guard;
     for(unsigned distance=0;distance<16;++distance) {
         if(graph.roots.contains(pc))return {};
@@ -256,6 +288,7 @@ std::optional<unsigned> guard_limit(const Graph& graph,const IncomingEdges& inco
                 limit=local_guard_constant(graph,incoming,i.address,rhs.reg.value);
             if(!limit)return {};
             bool matches=false;
+            std::int64_t index_adjustment=0;
             if(!mem_slot && lhs.type==ZYDIS_OPERAND_TYPE_REGISTER &&
                (lhs.size==8 || lhs.size==16 || lhs.size==32) &&
                ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LEGACY_32,lhs.reg.value)==index) {
@@ -264,11 +297,18 @@ std::optional<unsigned> guard_limit(const Graph& graph,const IncomingEdges& inco
                 const auto lhs_mem=as_tracked_mem(lhs);
                 matches=lhs_mem && *lhs_mem==*mem_slot;
             }
+            if(!matches && normalize_byte_index && !mem_slot && lhs.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+               lhs.size==32 && lhs.reg.value!=index) {
+                if(const auto adjustment=guarded_affine_adjustment(graph,incoming,i.address,lhs.reg.value,index)) {
+                    matches=true;
+                    index_adjustment=*adjustment;
+                }
+            }
             if(!matches)return {};
             const std::uint64_t mask=lhs.size==8?0xffull:lhs.size==16?0xffffull:0xffffffffull;
             const auto entries=(*limit&mask)+unsigned(inclusive);
             if(!entries || entries>4096)return {};
-            return unsigned(entries);
+            return GuardLimit{unsigned(entries),index_adjustment};
         }
         const auto* flags=i.decoded.cpu_flags;
         if((flags && (flags->modified|flags->set_0|flags->set_1|flags->undefined)) ||
@@ -281,10 +321,11 @@ std::optional<unsigned> guard_limit(const Graph& graph,const IncomingEdges& inco
 struct JumpTableBounds {
     unsigned entries{};
     Address guard{};
+    std::int64_t index_adjustment{};
 };
 
 std::optional<JumpTableBounds> jump_table_bounds(const Graph& graph,const IncomingEdges& incoming,
-                                                Address jump,ZydisRegister index) {
+                                                Address jump,ZydisRegister index,bool normalize_byte_index=false) {
     struct PathState {
         Address pc;
         unsigned distance;
@@ -343,9 +384,10 @@ std::optional<JumpTableBounds> jump_table_bounds(const Graph& graph,const Incomi
             const bool exclusive=(taken && mnemonic==ZYDIS_MNEMONIC_JB) ||
                                  (fallthrough && mnemonic==ZYDIS_MNEMONIC_JNB);
             if(!inclusive && !exclusive)return {};
-            const auto count=guard_limit(graph,incoming,pred.address,state.reg,inclusive,state.mem);
-            if(!count)return {};
-            bounds.entries=std::max(bounds.entries,*count);
+            const auto count=guard_limit(graph,incoming,pred.address,state.reg,inclusive,state.mem,normalize_byte_index);
+            if(!count || (bounds.entries && bounds.index_adjustment!=count->index_adjustment))return {};
+            bounds.entries=std::max(bounds.entries,count->entries);
+            bounds.index_adjustment=count->index_adjustment;
             if(!bounds.guard || pred.address<bounds.guard)bounds.guard=pred.address;
         }
     }
@@ -1518,7 +1560,7 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
         if(operand.mem.segment==ZYDIS_REGISTER_FS || operand.mem.segment==ZYDIS_REGISTER_GS)continue;
         auto bounds=jump_table_bounds(g,incoming,pc,operand.mem.index);
         const auto remap=bounds?std::nullopt:jump_table_remap(g,incoming,pc,operand.mem.index);
-        if(remap)bounds=jump_table_bounds(g,incoming,remap->load,remap->index);
+        if(remap)bounds=jump_table_bounds(g,incoming,remap->load,remap->index,true);
         const auto speculative=speculative_jump_tables.contains(pc);
         if(!bounds) {
             if(speculative)continue;
@@ -1546,8 +1588,12 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
             continue;
         }
         std::vector<unsigned> slots;
+        Address remap_table{};
         if(remap) {
-            const auto map_offset=image.offset(remap->table,bounds->entries);
+            const auto adjusted=std::int64_t(remap->table)+bounds->index_adjustment;
+            if(adjusted<0 || std::uint64_t(adjusted)+bounds->entries>0x100000000ull)continue;
+            remap_table=Address(adjusted);
+            const auto map_offset=image.offset(remap_table,bounds->entries);
             if(!map_offset)continue;
             const auto first=image.bytes.begin()+*map_offset;
             std::set<unsigned> used(first,first+bounds->entries);
@@ -1568,12 +1614,12 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
             t.targets.push_back(target);
         }
         if(t.targets.size()!=slots.size())continue;
-        if(remap)t.storage.emplace_back(remap->table,std::uint64_t(remap->table)+bounds->entries);
+        if(remap)t.storage.emplace_back(remap_table,std::uint64_t(remap_table)+bounds->entries);
         for(const auto slot:slots) {
             const auto begin=table+slot*4u;
             t.storage.emplace_back(begin,std::uint64_t(begin)+4u);
         }
-        const auto detail=remap?hex(table)+" via byte table "+hex(remap->table):hex(table);
+        const auto detail=remap?hex(table)+" via byte table "+hex(remap_table):hex(table);
         if(speculative) {
             speculative_tables.emplace_back(std::move(t),detail);
             continue;
