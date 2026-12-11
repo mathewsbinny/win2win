@@ -1,6 +1,7 @@
 #include "win2win/core.hpp"
 #include "win2win/hash.hpp"
 #include <cctype>
+#include <charconv>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -1305,7 +1306,7 @@ ProjectFiles parse_project_index(std::string contents,const std::string& identit
         const auto name=line.size()>65?line.substr(65):std::string{};
         const std::string_view file=name;
         const bool known_file=file=="CMakeLists.txt" || file=="manifest.json" || file=="README.md" ||
-            file=="main.cpp" || file=="dispatch.cpp" || file=="hot_blocks.cpp" || file=="functions.hpp" ||
+            file=="main.cpp" || file=="dispatch.cpp" || file=="hot_blocks.cpp" || file=="functions.hpp" || file=="guest-symbols.tsv" ||
             ((file.starts_with("fn_range_") || file.starts_with("tu_")) &&
              (file.ends_with(".cpp") || file.ends_with(".hpp")));
         if(line.size()<=65 || line[64]!=' ' || line.find_first_not_of("0123456789abcdef")!=64 ||
@@ -1466,7 +1467,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     std::vector<Address> fn_entries;
     std::map<std::string,Address> unity_groups;
     bool stable_fn_groups=false;
-    if(project_options.function_lift) {
+    if(project_options.function_lift || project_options.guest_symbols) {
         std::set<Address> entry_set;
         if(graph.instructions.contains(graph.entry))entry_set.insert(graph.entry);
         for(const auto a:graph.function_candidates)if(graph.instructions.contains(a))entry_set.insert(a);
@@ -2328,6 +2329,58 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     }
     const auto image_sha256=sha256(image.bytes);
     const auto instruction_map_sha256=sha256(instruction_map);
+    if(project_options.guest_symbols) {
+        struct SymbolLocation { std::string_view file,symbol; std::size_t line{}; };
+        std::map<Address,SymbolLocation> locations;
+        for(const auto& file:page_files) {
+            std::string_view source=files.at(file);
+            std::string_view symbol;
+            std::size_t line=0;
+            while(!source.empty()) {
+                ++line;
+                const auto end=source.find('\n');
+                const auto text=source.substr(0,end);
+                source=end==std::string_view::npos?std::string_view{}:source.substr(end+1);
+                if(text.starts_with("void ")) {
+                    const auto signature=text.find("(wr::FastCpu&");
+                    if(signature!=std::string_view::npos)symbol=text.substr(5,signature-5);
+                }
+                if(!text.starts_with("case 0x") || symbol.empty())continue;
+                const auto suffix=text.find("u:",7);
+                if(suffix==std::string_view::npos)continue;
+                Address address{};
+                const auto parsed=std::from_chars(text.data()+7,text.data()+suffix,address,16);
+                if(parsed.ec!=std::errc{} || parsed.ptr!=text.data()+suffix ||
+                   !graph.instructions.contains(address) || !locations.emplace(address,SymbolLocation{file,symbol,line}).second)
+                    throw std::runtime_error("unexpected guest symbol case in "+file);
+            }
+        }
+        if(locations.size()!=graph.instructions.size())
+            throw std::runtime_error("guest symbol map does not cover the emitted instruction map");
+        std::ostringstream symbols;
+        symbols<<"win2win.guest-symbols.v1\t"<<image_sha256<<'\t'<<instruction_map_sha256<<'\n';
+        symbols<<"guest_address\tguest_function_entry\thost_symbol\tsource\tline\n";
+        for(const auto& [address,location]:locations) {
+            symbols<<hex(address)<<'\t';
+            const auto owner=std::upper_bound(fn_entries.begin(),fn_entries.end(),address);
+            if(owner!=fn_entries.begin()) {
+                const auto entry=*std::prev(owner);
+                const auto shares_section=[&](const Image& current) {
+                    if(entry<current.base || std::uint64_t(address)>=std::uint64_t(current.base)+current.size)
+                        return false;
+                    return std::any_of(current.sections.begin(),current.sections.end(),[&](const auto& section) {
+                        const auto begin=std::uint64_t(current.base)+section.rva;
+                        return entry>=begin && std::uint64_t(address)<begin+section.span();
+                    });
+                };
+                if(shares_section(image) || std::any_of(modules.begin(),modules.end(),[&](const auto& module) {
+                    return shares_section(module.image);
+                }))symbols<<hex(entry);
+            }
+            symbols<<'\t'<<location.symbol<<'\t'<<location.file<<'\t'<<location.line<<'\n';
+        }
+        files["guest-symbols.tsv"]=symbols.str();
+    }
     std::ostringstream main;
     main<<"#include <win2win/process.hpp>\nbool compiled_step(wr::Cpu&,wr::Memory&,std::uint64_t&);\n"
         <<"void compiled_step_slice(wr::Cpu&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&);\n";

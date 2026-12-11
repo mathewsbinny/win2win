@@ -38,6 +38,8 @@ public:
     unsigned memory_access{};
     unsigned callback_depth{};
     std::uint32_t guest_pc{}, thread_id{};
+    std::array<std::uint32_t,16> guest_return_addresses{};
+    unsigned guest_frame_count{};
     std::optional<std::uint32_t> previous_guest_pc, callback_entry;
     std::uint64_t transfer_sequence{};
     std::string active_api;

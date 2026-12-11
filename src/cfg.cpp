@@ -212,6 +212,28 @@ std::optional<TrackedMemSlot> as_tracked_mem(const ZydisDecodedOperand& op) {
     return TrackedMemSlot{op.mem.base,op.mem.index,op.mem.scale,op.mem.disp.value,op.size};
 }
 
+std::optional<Address> local_guard_constant(const Graph& graph,const IncomingEdges& incoming,
+                                        Address pc,ZydisRegister reg) {
+    for(unsigned distance=0;distance<16;++distance) {
+        if(graph.roots.contains(pc))return {};
+        const auto edges=incoming.find(pc);
+        if(edges==incoming.end() || edges->second.size()!=1)return {};
+        const auto& edge=graph.edges[edges->second.front()];
+        if(edge.kind!="fallthrough")return {};
+        const auto& i=graph.instructions.at(edge.from);
+        if(i.next()!=pc || i.address>=pc || i.flow!=Flow::normal)return {};
+        if(writes_register(i,reg)) {
+            const auto& dst=i.operands[0];
+            const auto& src=i.operands[1];
+            if(i.decoded.mnemonic==ZYDIS_MNEMONIC_MOV && dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+               dst.reg.value==reg && dst.size==32 && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+               !src.imm.is_relative)return Address(src.imm.value.u);
+            return {};
+        }
+        pc=i.address;
+    }
+    return {};
+}
 std::optional<unsigned> guard_limit(const Graph& graph,const IncomingEdges& incoming,
                                     Address guard,ZydisRegister index,bool inclusive,
                                     const std::optional<TrackedMemSlot>& mem_slot={}) {
@@ -226,7 +248,13 @@ std::optional<unsigned> guard_limit(const Graph& graph,const IncomingEdges& inco
         if(i.decoded.mnemonic==ZYDIS_MNEMONIC_CMP) {
             const auto& lhs=i.operands[0];
             const auto& rhs=i.operands[1];
-            if(rhs.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE)return {};
+            std::optional<std::uint64_t> limit;
+            if(rhs.type==ZYDIS_OPERAND_TYPE_IMMEDIATE)limit=rhs.imm.value.u;
+            else if(lhs.type==ZYDIS_OPERAND_TYPE_REGISTER && lhs.size==32 &&
+                    rhs.type==ZYDIS_OPERAND_TYPE_REGISTER && rhs.size==32 &&
+                    lhs.reg.value!=rhs.reg.value)
+                limit=local_guard_constant(graph,incoming,i.address,rhs.reg.value);
+            if(!limit)return {};
             bool matches=false;
             if(!mem_slot && lhs.type==ZYDIS_OPERAND_TYPE_REGISTER &&
                (lhs.size==8 || lhs.size==16 || lhs.size==32) &&
@@ -238,7 +266,7 @@ std::optional<unsigned> guard_limit(const Graph& graph,const IncomingEdges& inco
             }
             if(!matches)return {};
             const std::uint64_t mask=lhs.size==8?0xffull:lhs.size==16?0xffffull:0xffffffffull;
-            const auto entries=(std::uint64_t(rhs.imm.value.u)&mask)+unsigned(inclusive);
+            const auto entries=(*limit&mask)+unsigned(inclusive);
             if(!entries || entries>4096)return {};
             return unsigned(entries);
         }
@@ -333,15 +361,29 @@ struct ByteRemap {
 
 std::optional<ByteRemap> jump_table_remap(const Graph& graph,const IncomingEdges& incoming,
                                           Address jump,ZydisRegister index) {
-    if(graph.roots.contains(jump))return {};
-    const auto edges=incoming.find(jump);
-    if(edges==incoming.end() || edges->second.size()!=1)return {};
-    const auto& edge=graph.edges[edges->second.front()];
-    if(edge.kind!="fallthrough")return {};
-    const auto& i=graph.instructions.at(edge.from);
+    // The compiler can schedule register saves and unrelated work after the
+    // remap load. Walk back only along a single uninterrupted fallthrough.
+    const Instruction* load=nullptr;
+    auto pc=jump;
+    for(unsigned distance=0;distance<16;++distance) {
+        if(graph.roots.contains(pc))return {};
+        const auto edges=incoming.find(pc);
+        if(edges==incoming.end() || edges->second.size()!=1)return {};
+        const auto& edge=graph.edges[edges->second.front()];
+        if(edge.kind!="fallthrough")return {};
+        const auto& predecessor=graph.instructions.at(edge.from);
+        if(predecessor.flow!=Flow::normal || predecessor.next()!=pc || predecessor.address>=pc)return {};
+        if(writes_register(predecessor,index)) {
+            load=&predecessor;
+            break;
+        }
+        pc=predecessor.address;
+    }
+    if(!load)return {};
+    const auto& i=*load;
     const auto& dst=i.operands[0];
     const auto& src=i.operands[1];
-    if(i.next()!=jump || i.decoded.address_width!=32 ||
+    if(i.decoded.address_width!=32 ||
        dst.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
        src.type!=ZYDIS_OPERAND_TYPE_MEMORY || src.size!=8 || src.mem.segment==ZYDIS_REGISTER_FS ||
        src.mem.segment==ZYDIS_REGISTER_GS)return {};

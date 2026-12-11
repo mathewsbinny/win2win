@@ -50,6 +50,7 @@ struct ProcessOptions {
     bool play_mode{false};
     bool no_budget{false};
     bool snapshot_only{false};
+    bool crash_context{false};
     std::filesystem::path save_snapshot_path;
     std::filesystem::path load_snapshot_path;
     std::string snapshot_before_api;
@@ -104,6 +105,11 @@ public:
         bool com_apartment_threaded{};
         std::int32_t priority{};
         std::optional<std::int32_t> foreground_priority;
+    };
+    struct CrashGuestContext {
+        U32 pc{};
+        std::array<U32,16> returns{};
+        unsigned count{};
     };
     struct Transfer {
         std::uint64_t sequence{};
@@ -232,7 +238,7 @@ private:
     std::optional<ApiContinuation> api_continuation_;
     void finish_api(Api& api,std::uint64_t sequence,U32 stack,U32 return_address,U32 value,
                     std::optional<ApiContinuation> continuation={});
-    void record_fault(GuestFault& fault,const Api* api=nullptr,std::uint64_t sequence=0) const;
+    void record_fault(GuestFault& fault,const Api* api=nullptr,std::uint64_t sequence=0);
     unsigned step_guest(std::optional<U32>& previous_pc,const char* failure,
                         std::optional<U32> callback_entry={},bool allow_hot_block=false,unsigned max_steps=1);
     struct FastApis {
@@ -260,6 +266,8 @@ private:
     bool large_address_aware_{false};
     bool try_fallback_interpret(Cpu& context,U32 pc,std::uint64_t& rem_budget);
     void record_guest_instruction(U32 pc);
+    CrashGuestContext crash_guest_context_{};
+    CrashGuestContext capture_guest_context();
     void run_tls_callbacks(U32 reason);
     void run_tls_callbacks(U32 module,U32 callbacks,U32 reason);
     void run_module_tls_callbacks(const Module& module,U32 reason);
@@ -285,6 +293,7 @@ public:
     U32 register_data(const std::string& dll,const std::string& name,std::span<const std::uint8_t> initial);
     enum class ImportSupport { missing, function, data };
     ImportSupport import_support(const std::string& dll, const std::string& name) const;
+    bool has_com_registration(std::string_view interface_or_method) const;
     U32 resolve(const std::string& dll,const std::string& name,bool allow_unimplemented=false);
     U32 lookup_export(ExportLookup lookup, const std::string& dll, const std::string& name,
                       bool host_available = true);
@@ -371,6 +380,7 @@ public:
     const DirectDrawBackend* directdraw() const {return directdraw_.get();}
     const GuiBackend* gui() const {return gui_.get();}
     void finish_diagnostics();
+    const CrashGuestContext& last_crash_guest_context() const noexcept {return crash_guest_context_;}
     std::string report(const char* instruction_map_sha256=nullptr) const;
 };
 void install_win32(Process& process);

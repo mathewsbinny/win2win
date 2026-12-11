@@ -53,7 +53,7 @@ LinkedExport resolve_lifted_export(std::span<const LiftedImage> modules,std::str
 
 
 std::vector<LiftedImage> plan_module_images(const Image& primary,
-                                            std::span<const std::filesystem::path> paths) {
+                                            std::span<const std::filesystem::path> paths,bool validate_bindings) {
     if(paths.empty())return {};
     if(primary.dll)throw std::runtime_error("the primary image must be a PE32 executable");
     if(paths.size()>16)throw std::runtime_error("too many statically lifted modules");
@@ -90,6 +90,7 @@ std::vector<LiftedImage> plan_module_images(const Image& primary,
         ranges.emplace_back(base,std::uint64_t(base)+module.size);
         modules.push_back({name,digest,std::move(module).rebase(base)});
     }
+    if(!validate_bindings)return modules;
     const auto validate_delays=[&](const Image& image) {
         for(const auto& item:image.delay_imports) {
             const auto target=pe_module_name(item.symbol.dll);
