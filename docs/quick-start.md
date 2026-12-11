@@ -172,7 +172,7 @@ Do not edit generated pages manually; fix the lifter/runtime/profile source.
 1. Record the exact target, previous PC, thread, and callback depth.
 2. Run isolated coverage at that target.
 3. Reject it if coverage reports unsupported forms, diagnostics, or budget exhaustion.
-4. Compile a proposed seed batch with `tools/compile_seed_batch.py`.
+4. Compile a proposed seed batch using the [seed-batch tool](seed-batches.md).
 5. Merge only the validated, sorted, unique seed delta while preserving the
    active profile schema and SHA.
 6. Regenerate/build/run; do not claim the seed works until the real route passes it.

@@ -104,6 +104,12 @@ void basic(){
     host_private_registered=::RegisterWindowMessageA(("Win2WinHostBoundary-"+std::to_string(GetCurrentProcessId())).c_str());
     CHECK(host_private_registered>=0xc000);
     ::SendMessageA(w.native(),host_private_registered,reinterpret_cast<WPARAM>(&native_timer),0);
+    COMBOBOXINFO combo{};
+    combo.cbSize=sizeof(combo);
+    CHECK(::SendMessageA(w.native(),CB_GETCOMBOBOXINFO,0,reinterpret_cast<LPARAM>(&combo))==0);
+    wr::check_gui_callback_failure(*p.gui());
+    CHECK(combo.cbSize==sizeof(combo) && !combo.hwndCombo);
+    fault([&]{invoke(p,"SendMessageA",{w.handle,CB_GETCOMBOBOXINFO,0,scratch});},wr::FaultKind::unsupported);
     CHECK(p.memory.load(msg-4,32)==0x55667788);
     fault([&]{invoke(p,"PeekMessageA",{msg+4,w.handle,Custom,Custom,PM_REMOVE});},wr::FaultKind::memory);
     fault([&]{invoke(p,"SendMessageA",{w.handle,WM_COPYDATA,0,scratch});},wr::FaultKind::unsupported);

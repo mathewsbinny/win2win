@@ -1,9 +1,12 @@
 # Batch seed validation
 
-`tools/compile_seed_batch.py` validates proposed guest entry VAs before they
-enter a runtime profile. It never edits the input profile. Each new candidate
-must belong to exactly one supplied PE32 image and must have isolated CFG and
+`win2win-seed-batch` is a standalone Rust command for validating proposed guest
+entry VAs. It writes a separate profile and report. Each new candidate must
+belong to exactly one supplied PE32 image and must have isolated CFG and
 coverage evidence with no diagnostics, exhausted budget, or unsupported forms.
+
+Existing Python orchestration can continue using `tools/compile_seed_batch.py`.
+Both commands use the same profile and report schemas.
 
 Candidate files may be newline-delimited numeric addresses (with `#` comments)
 or JSON lists. JSON rows may provide explicit `cfg` and `coverage` paths.
@@ -11,7 +14,8 @@ or JSON lists. JSON rows may provide explicit `cfg` and `coverage` paths.
 Run fresh isolated evidence and compile a proposed profile:
 
 ```sh
-python tools/compile_seed_batch.py --tool build/win2win --image game.exe \
+cargo run --release --locked --manifest-path tools/seed-batch/Cargo.toml -- \
+  --tool build/win2win --image game.exe \
   --module helper.dll --candidates candidates.txt --profile current.json \
   --evidence-dir evidence --out-profile proposed.json --report batch-report.json
 ```

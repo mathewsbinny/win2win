@@ -77,9 +77,13 @@ LRESULT CALLBACK Gui::procedure(HWND hwnd,UINT message,WPARAM a,LPARAM b) noexce
         }
         // Post-Windows-2000 host non-client/accessibility/broadcast transport is handled
         // by the host. Its undocumented or host-struct native pointers never enter the guest.
+        // Accessibility clients also probe custom windows with CB_GETCOMBOBOXINFO.
+        // This is a native COMBOBOXINFO output pointer and the custom class's
+        // default procedure reports that it is not a native combo box.
         const auto fits_guest_scalar=[](std::uintptr_t value){return value<=0xffffffffull || value>=0xffffffff80000000ull;};
         if((message>=0xc000 && (!fits_guest_scalar(a) || !fits_guest_scalar(std::uintptr_t(b)))) ||
            message==0x60 || (message>=0x90 && message<=0x95) || message==0xae || message==0xaf || message==WM_GETOBJECT ||
+           message==CB_GETCOMBOBOXINFO ||
            (message>=0x31e && message<=0x321) || message==0x33f || message==0x02e0 ||
            ((message==WM_DEVICECHANGE || message==WM_POWERBROADCAST) && b!=0)){
             ++g.host_only;g.host_only_ids.insert(message);return DefWindowProcA(hwnd,message,a,b);

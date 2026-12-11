@@ -35,12 +35,12 @@ defines the first in-mission milestone.
 
 ## Build
 
-Use CMake 3.20+, Python 3, a C++20 compiler, and Git. On Windows, use an x64 Visual Studio
+Use CMake 3.20+, a C++20 compiler, and Git. On Windows, use an x64 Visual Studio
 developer shell. Only the decoder is needed for normal builds:
 
 ```sh
 git submodule update --init --recursive third_party/zydis
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
@@ -48,6 +48,14 @@ ctest --test-dir build -C Release --output-on-failure
 The executable is `build/win2win` on a single-configuration Unix generator,
 or `build/Release/win2win.exe` with Visual Studio. Ninja on Windows places it
 at `build/win2win.exe`.
+
+Use C++ for Win2Win's compiler, runtime, and tooling that shares its build or
+internal libraries. Prefer Rust for standalone tools. Replace Python dependencies
+incrementally and preserve existing command and report behavior during migration.
+Native builds generate the floating-point helpers with C++.
+Use `-DBUILD_TESTING=OFF` for a native build without Python. Install Python 3
+to run the full test suite and existing Python tools. Cross-builds without a
+target emulator use the Python generator on the build host.
 
 ```sh
 win2win analyze input.exe pe.json
@@ -288,10 +296,9 @@ per-function packets, assign conflict-aware agent batches, and attach bounded
 function differential cases. See `docs/reagent-integration.md`. ReAgent is the
 control plane; Win2Win remains the lifter and runtime.
 
-Candidate entry batches can be safety-checked with
-`tools/compile_seed_batch.py` before merging. It validates each VA against
-isolated, diagnostic-free CFG/coverage evidence and writes a separate proposed
-profile as documented in `docs/seed-batches.md`.
+The standalone Rust seed-batch tool validates candidate entries against isolated
+CFG and coverage evidence, then writes a separate proposed runtime profile.
+See [batch seed validation](docs/seed-batches.md).
 
 ## Test translated code
 
