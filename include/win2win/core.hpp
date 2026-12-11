@@ -115,8 +115,11 @@ struct EmitProjectOptions {
     bool function_lift{false};
     bool fast_codegen{false};
     bool fast_x87{false};
+    std::set<Address> fast_x87_entries;
     std::string output_name;
     std::map<Address, SemanticFunctionInfo> semantic_index;
+    bool incremental_layout{false};
+    bool refresh_project{false};
 };
 std::string coverage_json(const Graph& graph,std::span<const CoverageImage> images={});
 void emit_project(const Image& image,const Graph& graph,const std::filesystem::path& output,bool partial=false,

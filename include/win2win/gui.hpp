@@ -15,6 +15,9 @@ public:
     virtual std::string report() const=0;
     // Host-only integration boundary; never place this value in guest memory.
     virtual std::uintptr_t owned_native_window(std::uint32_t) const {return 0;}
+    virtual std::uintptr_t referenced_native_window(std::uint32_t token) const {
+        return owned_native_window(token);
+    }
     virtual std::uintptr_t native_window(std::uint32_t) {throw std::runtime_error("native window lookup unavailable");}
 };
 // A non-Windows host returns an unavailable backend: it must never pretend that

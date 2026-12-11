@@ -61,7 +61,7 @@ def main():
          f"-DCMAKE_MAKE_PROGRAM={args.ninja}"], out)
     run([args.cmake, "--build", str(build), "--target", "recompiled_program", "--parallel", "2"], out)
     report = translated / "process.json"
-    run([str(build / "recompiled_program.exe"), str(fixture), "--root", str(translated),
+    run([str(build / f"{fixture.stem} Recompiled.exe"), str(fixture), "--root", str(translated),
          "--allow-write", "--report", str(report)], out)
     expected, actual = (list(struct.iter_unpack("<I", (base / "directsound.bin").read_bytes()))
                         for base in (native, translated))

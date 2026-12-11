@@ -153,6 +153,13 @@ public:
         if(it==windows.end() || !it->second->alive)return 0;
         return reinterpret_cast<std::uintptr_t>(it->second->native);
     }
+    std::uintptr_t referenced_native_window(U32 id) const override {
+        if(const auto owned=owned_native_window(id))return owned;
+        const auto it=handles.find(id);
+        if(it==handles.end() || it->second.kind!=Kind::foreign_window)return 0;
+        const auto window=reinterpret_cast<HWND>(it->second.native);
+        return ::IsWindow(window)?it->second.native:0;
+    }
     std::uintptr_t native_window(U32 id) override {enter();return reinterpret_cast<std::uintptr_t>(hwnd(id,true));}
     void install();
     void install_clipboard();

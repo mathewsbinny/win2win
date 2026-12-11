@@ -1,6 +1,7 @@
 #include "win2win/core.hpp"
 #include "win2win/hash.hpp"
 #include <cctype>
+#include <fstream>
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
@@ -55,7 +56,6 @@ std::string fp_native_name(const Instruction& i) {
     const auto modrm=i.bytes.at(i.decoded.raw.modrm.offset);
     return "wr_x87_"+std::to_string(i.decoded.opcode)+(modrm>=0xc0?"_r"+std::to_string(modrm):"_m"+std::to_string((modrm>>3)&7u));
 }
-thread_local bool g_fast_x87=false;
 
 std::optional<std::string> try_translate_fast_x87(const Instruction& i,const std::string& name) {
     auto st_idx=[](const ZydisDecodedOperand& op)->std::optional<unsigned> {
@@ -150,9 +150,9 @@ std::optional<std::string> try_translate_fast_x87(const Instruction& i,const std
     return std::nullopt;
 }
 
-std::string translate_fp(const Instruction& i) {
+std::string translate_fp(const Instruction& i,bool fast_x87) {
     const auto name=std::string(ZydisMnemonicGetString(i.decoded.mnemonic));const auto& d=i.operands[0];
-    if(g_fast_x87) {
+    if(fast_x87) {
         if(const auto fast=try_translate_fast_x87(i,name))return *fast;
     }
     if(name=="fwait")return "wr::x87_wait(s);";
@@ -692,7 +692,7 @@ std::pair<std::string,std::string> conditional_parts(const Instruction& i) {
     }
     return {"",condition(op)};
 }
-std::string translate_unlocked(const Instruction& i,bool skip_flags=false) {
+std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x87) {
     if(i.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR)throw std::runtime_error("far control flow not implemented");
     const auto& d=i.operands[0];const auto& src=i.operands[1];const auto op=i.decoded.mnemonic;
     if(op==ZYDIS_MNEMONIC_FXSAVE) {
@@ -708,7 +708,7 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags=false) {
         return write(i,d,"wr::crc32c("+read(i,d)+","+read(i,src)+","+std::to_string(src.size)+")");
     }
     if(is_scalar_conversion(op))return translate_scalar_conversion(i);
-    if((i.decoded.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && i.decoded.opcode>=0xd8 && i.decoded.opcode<=0xdf) || op==ZYDIS_MNEMONIC_FWAIT)return translate_fp(i);
+    if((i.decoded.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && i.decoded.opcode>=0xd8 && i.decoded.opcode<=0xdf) || op==ZYDIS_MNEMONIC_FWAIT)return translate_fp(i,fast_x87);
     if(is_mmx(i))return translate_mmx(i);
     if(is_sse(i))return translate_sse(i);
     auto width=std::to_string(d.size);
@@ -983,8 +983,8 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags=false) {
     result+="}";
     return result;
 }
-std::string translate(const Instruction& i,bool skip_flags=false) {
-    const auto statement=translate_unlocked(i,skip_flags);
+std::string translate(const Instruction& i,bool skip_flags=false,bool fast_x87=false) {
+    const auto statement=translate_unlocked(i,skip_flags,fast_x87);
     if(i.decoded.mnemonic==ZYDIS_MNEMONIC_CMPXCHG8B)return statement; // the helper holds the memory lock
     if(i.decoded.mnemonic==ZYDIS_MNEMONIC_XCHG && (i.operands[0].type==ZYDIS_OPERAND_TYPE_MEMORY || i.operands[1].type==ZYDIS_OPERAND_TYPE_MEMORY))
         return statement; // handled via Memory::atomic_xchg
@@ -1275,14 +1275,146 @@ std::string coverage_json(const Graph& g,std::span<const CoverageImage> images) 
     out << "}\n";
     return out.str();
 }
+namespace {
+using ProjectFiles = std::map<std::string,std::string>;
+namespace fs = std::filesystem;
+constexpr auto project_index_name = ".win2win-generated";
+
+std::string text_sha256(std::string_view contents) {
+    return sha256({reinterpret_cast<const std::uint8_t*>(contents.data()),contents.size()});
+}
+
+std::string read_project_file(const fs::path& path) {
+    if(!fs::is_regular_file(fs::symlink_status(path)))
+        throw std::runtime_error("expected a regular generated file: "+path.string());
+    std::ifstream input(path,std::ios::binary);
+    if(!input)throw std::runtime_error("cannot read generated file: "+path.string());
+    std::ostringstream contents;
+    if(input.peek()!=std::char_traits<char>::eof())contents<<input.rdbuf();
+    if(input.bad() || !contents)throw std::runtime_error("could not read generated file: "+path.string());
+    return contents.str();
+}
+
+ProjectFiles parse_project_index(std::string contents,const std::string& identity) {
+    std::istringstream input(std::move(contents));
+    std::string line;
+    if(!std::getline(input,line) || line!=identity)
+        throw std::runtime_error("generated project belongs to a different executable or module set");
+    ProjectFiles index;
+    while(std::getline(input,line)) {
+        const auto name=line.size()>65?line.substr(65):std::string{};
+        const std::string_view file=name;
+        const bool known_file=file=="CMakeLists.txt" || file=="manifest.json" || file=="README.md" ||
+            file=="main.cpp" || file=="dispatch.cpp" || file=="hot_blocks.cpp" || file=="functions.hpp" ||
+            ((file.starts_with("fn_range_") || file.starts_with("tu_")) &&
+             (file.ends_with(".cpp") || file.ends_with(".hpp")));
+        if(line.size()<=65 || line[64]!=' ' || line.find_first_not_of("0123456789abcdef")!=64 ||
+           !known_file ||
+           name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")!=std::string::npos ||
+           !index.emplace(name,line.substr(0,64)).second)
+            throw std::runtime_error("invalid generated-project file index");
+    }
+    if(!index.contains("CMakeLists.txt") || !index.contains("manifest.json"))
+        throw std::runtime_error("incomplete generated-project file index");
+    return index;
+}
+
+void refresh_project_files(const fs::path& output,const ProjectFiles& files,const std::string& identity) {
+    auto root=fs::absolute(output).lexically_normal();
+    while(root.filename().empty() && root!=root.root_path())root=root.parent_path();
+    if(!fs::is_directory(fs::symlink_status(root)) ||
+       fs::canonical(root)!=fs::canonical(root.parent_path())/root.filename())
+        throw std::runtime_error("--refresh-project requires a generated directory, without a link at its root");
+    const auto staging=root/".win2win-refresh";
+    if(!fs::create_directory(staging))
+        throw std::runtime_error("generated project already has a refresh in progress: "+staging.string());
+
+    struct Change {
+        std::string name;
+        bool had_old{};
+        bool has_new{};
+        bool saved{};
+        bool installed{};
+    };
+    std::vector<Change> changes;
+    try {
+        const auto old_index=read_project_file(root/project_index_name);
+        const auto old_files=parse_project_index(old_index,identity);
+        for(const auto& [name,hash]:old_files) {
+            const auto path=root/name;
+            const bool exists=fs::exists(fs::symlink_status(path));
+            const auto next=files.find(name);
+            if(exists) {
+                const auto previous=read_project_file(path);
+                if(next!=files.end() && previous==next->second)continue;
+                if(text_sha256(previous)!=hash)
+                    throw std::runtime_error("generated file was modified: "+path.string());
+            }
+            if(exists || next!=files.end())changes.push_back({name,exists,next!=files.end()});
+        }
+        for(const auto& [name,contents]:files) {
+            (void)contents;
+            if(name==project_index_name || old_files.contains(name))continue;
+            if(fs::exists(fs::symlink_status(root/name)))
+                throw std::runtime_error("refresh would overwrite a file outside the generated set: "+(root/name).string());
+            changes.push_back({name,false,true});
+        }
+        if(old_index!=files.at(project_index_name))changes.push_back({project_index_name,true,true});
+
+        fs::create_directory(staging/"old");
+        fs::create_directory(staging/"new");
+        for(const auto& change:changes)
+            if(change.has_new)write_file(staging/"new"/change.name,files.at(change.name));
+        for(auto& change:changes) {
+            if(change.had_old) {
+                fs::rename(root/change.name,staging/"old"/change.name);
+                change.saved=true;
+            }
+            if(change.has_new) {
+                fs::rename(staging/"new"/change.name,root/change.name);
+                change.installed=true;
+            }
+        }
+    } catch(...) {
+        bool recovered=true;
+        for(auto it=changes.rbegin();it!=changes.rend();++it) {
+            std::error_code error;
+            if(it->installed)fs::remove(root/it->name,error);
+            if(!error && it->saved)fs::rename(staging/"old"/it->name,root/it->name,error);
+            if(error)recovered=false;
+        }
+        if(!recovered)
+            throw std::runtime_error("refresh rollback requires recovery from: "+staging.string());
+        std::error_code error;
+        fs::remove_all(staging,error);
+        throw;
+    }
+    fs::remove_all(staging);
+}
+}
+
 void emit_project(const Image& image,const Graph& graph,const std::filesystem::path& output,bool partial,
                   std::span<const LiftedImage> modules,const std::set<Address>& hot_entries,
                   const EmitProjectOptions& project_options) {
-    struct FastX87Scope { bool prev; FastX87Scope(bool en):prev(g_fast_x87){g_fast_x87=en;} ~FastX87Scope(){g_fast_x87=prev;} } _fx87(project_options.fast_x87);
+    if(project_options.incremental_layout && !project_options.function_lift)
+        throw std::runtime_error("--incremental-layout requires --function-lift");
+    if(project_options.refresh_project && !project_options.incremental_layout)
+        throw std::runtime_error("--refresh-project requires --incremental-layout");
+    if(!project_options.fast_x87_entries.empty()) {
+        if(project_options.fast_x87)
+            throw std::runtime_error("--fast-x87 and --fast-x87-entry cannot be combined");
+        if(!project_options.function_lift || !project_options.fast_codegen)
+            throw std::runtime_error("--fast-x87-entry requires --function-lift and --fast-codegen");
+    }
     if(!hot_entries.empty() && partial)throw std::runtime_error("hot blocks require strict project generation");
     if(graph.entry!=image.entry)throw std::runtime_error("program project requires the original PE entry point");
     if(graph.budget_exhausted || !graph.diagnostics.empty())throw std::runtime_error("project generation requires a complete, diagnostic-free graph");
-    if(std::filesystem::exists(output))throw std::runtime_error("project output directory already exists; generation never overwrites an existing tree");
+    if(project_options.refresh_project) {
+        if(!std::filesystem::is_regular_file(std::filesystem::symlink_status(output/project_index_name)))
+            throw std::runtime_error("--refresh-project requires an existing Win2Win project generated with refresh support");
+    } else if(std::filesystem::exists(output)) {
+        throw std::runtime_error("project output directory already exists; generation never overwrites an existing tree");
+    }
     std::set<Address> lifted_slots,lifted_entries;
     std::set<Address> thunk_calls;
     if(!modules.empty()) {
@@ -1331,6 +1463,47 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         if(addresses.size()<2)
             throw std::runtime_error("hot block requires at least two admitted straight-line instructions at "+hex(entry));
     }
+    std::vector<Address> fn_entries;
+    std::map<std::string,Address> unity_groups;
+    bool stable_fn_groups=false;
+    if(project_options.function_lift) {
+        std::set<Address> entry_set;
+        if(graph.instructions.contains(graph.entry))entry_set.insert(graph.entry);
+        for(const auto a:graph.function_candidates)if(graph.instructions.contains(a))entry_set.insert(a);
+        for(const auto a:graph.roots)if(graph.instructions.contains(a))entry_set.insert(a);
+        for(const auto& [a,info]:project_options.semantic_index){(void)info;if(graph.instructions.contains(a))entry_set.insert(a);}
+        if(!graph.instructions.empty() && (entry_set.empty() || graph.instructions.begin()->first < *entry_set.begin()))
+            entry_set.insert(graph.instructions.begin()->first);
+        fn_entries.assign(entry_set.begin(),entry_set.end());
+    }
+    std::set<Address> fast_x87_sites;
+    if(!project_options.fast_x87_entries.empty()) {
+        std::map<Address,std::span<const Address>> switch_targets;
+        for(const auto& table:graph.recovered_tables)
+            switch_targets.emplace(table.branch,table.targets);
+        for(const auto entry:project_options.fast_x87_entries) {
+            const auto first=std::lower_bound(fn_entries.begin(),fn_entries.end(),entry);
+            if(first==fn_entries.end() || *first!=entry)
+                throw std::runtime_error("--fast-x87-entry is not an emitted function entry: "+hex(entry));
+            const auto end=std::next(first);
+            std::vector<Address> work{entry};
+            while(!work.empty()) {
+                const auto pc=work.back();
+                work.pop_back();
+                if(pc<entry || (end!=fn_entries.end() && pc>=*end))continue;
+                const auto it=graph.instructions.find(pc);
+                if(it==graph.instructions.end() || !fast_x87_sites.insert(pc).second)continue;
+                const auto& instruction=it->second;
+                if(instruction.flow==Flow::normal || instruction.flow==Flow::call ||
+                   instruction.flow==Flow::conditional)work.push_back(instruction.next());
+                if(instruction.flow==Flow::conditional || instruction.flow==Flow::jump) {
+                    if(instruction.target)work.push_back(*instruction.target);
+                    else if(const auto table=switch_targets.find(pc);table!=switch_targets.end())
+                        work.insert(work.end(),table->second.begin(),table->second.end());
+                }
+            }
+        }
+    }
     struct PageInsn {
         Address pc{};
         std::size_t idx{};
@@ -1356,7 +1529,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     for(const auto& [pc,i]:graph.instructions) {
         std::string statement;
         bool unsupported=false;
-        try{statement=translate(i,dead_flags.contains(pc));}catch(const std::exception& e) {
+        const bool fast_x87=project_options.fast_x87 || (!fast_x87_sites.empty() && fast_x87_sites.contains(pc));
+        try{statement=translate(i,dead_flags.contains(pc),fast_x87);}catch(const std::exception& e) {
             const auto why="cannot translate "+hex(pc)+" ("+i.text+"): "+e.what();
             if(!partial)throw std::runtime_error(why);
             statement="throw wr::GuestFault(wr::FaultKind::unsupported,s.eip,"+quote(why)+");";
@@ -1476,17 +1650,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         return out;
     };
     if(project_options.function_lift) {
-        std::vector<Address> fn_entries;
-        {
-            std::set<Address> entry_set;
-            if(graph.instructions.contains(graph.entry))entry_set.insert(graph.entry);
-            for(const auto a:graph.function_candidates)if(graph.instructions.contains(a))entry_set.insert(a);
-            for(const auto a:graph.roots)if(graph.instructions.contains(a))entry_set.insert(a);
-            for(const auto& [a,info]:project_options.semantic_index){(void)info;if(graph.instructions.contains(a))entry_set.insert(a);}
-            if(!graph.instructions.empty() && (entry_set.empty() || graph.instructions.begin()->first < *entry_set.begin()))
-                entry_set.insert(graph.instructions.begin()->first);
-            fn_entries.assign(entry_set.begin(),entry_set.end());
-        }
+
         std::map<Address,std::vector<const PageInsn*>> fn_insns;
         std::map<Address,Address> insn_owner;
         for(const auto& [page,insns]:page_insns) {
@@ -1510,7 +1674,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             sym+=hx.str();
             fn_symbols[entry_va]=std::move(sym);
         }
-        // Group functions into source files: by recovered source_file when available, else batches of 64.
+        // Preserve recovered source files. Group the remaining functions separately.
         std::map<std::string,std::vector<Address>> file_groups;
         std::vector<Address> unnamed_fns;
         for(const auto& [entry_va,vec]:fn_insns) {
@@ -1521,14 +1685,31 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             }
             unnamed_fns.push_back(entry_va);
         }
-        constexpr std::size_t fns_per_group=128;
-        for(std::size_t i=0;i<unnamed_fns.size();i+=fns_per_group) {
-            const std::string gname="fn_group_"+std::to_string(i/fns_per_group)+".cpp";
-            auto& dst=file_groups[gname];
-            const std::size_t end=std::min(unnamed_fns.size(),i+fns_per_group);
-            dst.insert(dst.end(),unnamed_fns.begin()+i,unnamed_fns.begin()+end);
+        constexpr std::size_t shard_threshold=2000;
+        if(project_options.incremental_layout) {
+            constexpr unsigned source_range_shift=14;
+            constexpr unsigned unity_range_shift=17;
+            std::map<Address,std::vector<Address>> address_groups;
+            for(const auto ea:unnamed_fns)address_groups[ea>>source_range_shift].push_back(ea);
+            stable_fn_groups=file_groups.size()+address_groups.size()<=shard_threshold;
+            if(stable_fn_groups) {
+                for(auto& [range,entries]:address_groups) {
+                    const std::string name="fn_range_"+std::to_string(range)+".cpp";
+                    unity_groups.emplace(name,entries.front()>>unity_range_shift);
+                    file_groups.emplace(name,std::move(entries));
+                }
+            }
         }
-        const bool sharded=file_groups.size()>2000;
+        if(!stable_fn_groups) {
+            constexpr std::size_t fns_per_group=128;
+            for(std::size_t i=0;i<unnamed_fns.size();i+=fns_per_group) {
+                const std::string gname="fn_group_"+std::to_string(i/fns_per_group)+".cpp";
+                auto& dst=file_groups[gname];
+                const std::size_t end=std::min(unnamed_fns.size(),i+fns_per_group);
+                dst.insert(dst.end(),unnamed_fns.begin()+i,unnamed_fns.begin()+end);
+            }
+        }
+        const bool sharded=file_groups.size()>shard_threshold;
         const std::size_t files_per_shard=300; // <= 38,400 exports/DLL (well under PE 65,535 limit)
         std::map<Address,std::size_t> fn_shard;
         {
@@ -1540,16 +1721,22 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                 ++idx;
             }
         }
+        constexpr std::string_view fn_header_start=
+            "#pragma once\n#include <win2win/compiled.hpp>\n"
+            "wr::FastPageSliceFunction wr_lookup_fn(wr::U32 pc) noexcept;\n";
+        const auto declare_function=[](std::ostringstream& out,const std::string& symbol) {
+            out<<"void "<<symbol<<"(wr::FastCpu&,wr::Cpu&,wr::FlatMem&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&);\n";
+        };
         std::ostringstream fn_header;
-        fn_header<<"#pragma once\n#include <win2win/compiled.hpp>\n";
-        fn_header<<"wr::FastPageSliceFunction wr_lookup_fn(wr::U32 pc) noexcept;\n";
+        fn_header<<fn_header_start;
         for(const auto& [entry_va,sym]:fn_symbols) {
             (void)entry_va;
-            fn_header<<"void "<<sym<<"(wr::FastCpu&,wr::Cpu&,wr::FlatMem&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&);\n";
+            declare_function(fn_header,sym);
         }
         files["functions.hpp"]=fn_header.str();
         for(const auto& [fname,fvec]:file_groups) {
             std::set<std::string> group_decls;
+            std::set<Address> direct_callees;
             bool need_cpuid=false;
             for(const auto ea:fvec) {
                 for(const auto* pi:fn_insns.at(ea)) {
@@ -1560,7 +1747,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                 }
             }
             std::ostringstream src;
-            src<<"#include <win2win/compiled.hpp>\n#include <win2win/sse.hpp>\n#include \"functions.hpp\"\n";
+            const auto header_name=stable_fn_groups?std::filesystem::path(fname).stem().string()+".hpp":"functions.hpp";
+            src<<"#include <win2win/compiled.hpp>\n#include <win2win/sse.hpp>\n#include \""<<header_name<<"\"\n";
             if(need_cpuid)src<<"#include <win2win/cpuid.hpp>\n";
             for(const auto& symbol:group_decls)src<<"extern \"C\" void "<<symbol<<"(void*,void*,std::uint32_t*);\n";
             src<<"#if defined(_MSC_VER)\n#ifndef WR_NOINLINE\n#define WR_NOINLINE __declspec(noinline)\n#endif\n#elif defined(__GNUC__) || defined(__clang__)\n#ifndef WR_NOINLINE\n#define WR_NOINLINE __attribute__((noinline))\n#endif\n#else\n#ifndef WR_NOINLINE\n#define WR_NOINLINE\n#endif\n#endif\n";
@@ -1670,6 +1858,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                             if(in_fn(*pi.target)) {
                                 src<<"goto "<<label_name(*pi.target)<<"; }\n";
                             } else if(direct_call_ok) {
+                                if(stable_fn_groups)direct_callees.insert(*pi.target);
                                 src<<"if(run.allow_cross_page && run.call_depth<64u){"
                                    <<"run.completed=completed;++run.call_depth;"
                                    <<callee_it->second<<"(s,cpu_out,fm,m,budget,run);"
@@ -1781,6 +1970,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                         if(in_fn(*pi.target)) {
                             src<<"goto "<<label_name(*pi.target)<<"; }\n";
                         } else if(direct_call_ok) {
+                            if(stable_fn_groups)direct_callees.insert(*pi.target);
                             src<<"if(budget_safe && run.allow_cross_page && run.call_depth<64u){"
                                <<"run.completed=completed;run.last_pc=last_pc;++run.call_depth;"
                                <<callee_it->second<<"(s,cpu_out,fm,m,budget,run);"
@@ -1795,6 +1985,12 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                     }
                 }
                 src<<"default:return;\n}}}\n";
+            }
+            if(stable_fn_groups) {
+                std::ostringstream local_header;
+                local_header<<fn_header_start;
+                for(const auto callee:direct_callees)declare_function(local_header,fn_symbols.at(callee));
+                files[header_name]=local_header.str();
             }
             files[fname]=src.str();
             page_files.push_back(fname);
@@ -2008,7 +2204,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             if(found!=declarations.end())hot_symbols.insert(found->second.begin(),found->second.end());
         }
         for(const auto& symbol:hot_symbols)hot<<"extern \"C\" void "<<symbol<<"(void*,void*,std::uint32_t*);\n";
-        hot<<"void compiled_hot_block(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget,wr::HotBlockRun& run) {\nwr::FlatMem fm(m);\nswitch(s.eip) {\n";
+        hot<<"void compiled_hot_block(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget,wr::HotBlockRun& run) {\n[[maybe_unused]] auto& cpu_out=s;\nwr::FlatMem fm(m);\nswitch(s.eip) {\n";
         for(const auto& [entry,addresses]:hot_blocks) {
             hot<<"case "<<number(entry)<<":\n";
             for(const auto pc:addresses) {
@@ -2068,9 +2264,15 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
          <<"    target_compile_options(recompiled_program PRIVATE -Os)\n"
          <<"  endif()\n"
          <<"endif()\n"
-         <<"if(WIN2WIN_UNITY_BUILD)\n"
-         <<"  set_target_properties(recompiled_program PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE \"${WIN2WIN_UNITY_BATCH_SIZE}\")\n"
-         <<"  set_source_files_properties(main.cpp dispatch.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)\n"
+         <<"if(WIN2WIN_UNITY_BUILD)\n";
+    if(stable_fn_groups) {
+        cmake<<"  set_target_properties(recompiled_program PROPERTIES UNITY_BUILD ON UNITY_BUILD_MODE GROUP)\n";
+        for(const auto& [file,group]:unity_groups)
+            cmake<<"  set_source_files_properties("<<file<<" PROPERTIES UNITY_GROUP range_"<<group<<")\n";
+    } else {
+        cmake<<"  set_target_properties(recompiled_program PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE \"${WIN2WIN_UNITY_BATCH_SIZE}\")\n";
+    }
+    cmake<<"  set_source_files_properties(main.cpp dispatch.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)\n"
          <<"endif()\n";
     if(use_dll_shards) {
         const std::size_t pages_per_shard=project_options.function_lift?300u:1400u;
@@ -2165,6 +2367,16 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                 <<",\"fixed_image_base\":"<<module.image.base<<'}';
     }
     manifest<<']';
+    if(!project_options.fast_x87_entries.empty()) {
+        manifest<<",\"fast_x87_entries\":[";
+        bool first=true;
+        for(const auto entry:project_options.fast_x87_entries) {
+            if(!first)manifest<<',';
+            first=false;
+            manifest<<entry;
+        }
+        manifest<<']';
+    }
     if(!hot_blocks.empty()) {
         manifest<<",\"hot_blocks\":[";
         bool first=true;
@@ -2232,13 +2444,32 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         first_root=false;
         manifest<<root;
     }
-    manifest<<"],\"partial\":"<<(partial?"true":"false")
-        <<",\"instruction_guard\":\"compare original bytes before each translated instruction\"}\n";
+    manifest<<"],\"partial\":"<<(partial?"true":"false");
+    if(project_options.incremental_layout)
+        manifest<<",\"incremental_layout\":"<<(stable_fn_groups?"true":"false");
+    manifest<<",\"instruction_guard\":\"compare original bytes before each translated instruction\"}\n";
     files["manifest.json"]=manifest.str();
     files["README.md"]="# Generated native program\n\nThis is private, input-derived output. Do not add it or the input executable to the Win2Win repository. Build with CMake and -DWIN2WIN_SOURCE=<matching source checkout>. Run recompiled_program <original.exe> --root <data-directory> --report <report.json>. The runtime checks the SHA-256 of the original file, then executes generated native code, not its x86 instructions. Unknown imports, unknown code targets, changed code bytes, and unsupported exceptions stop explicitly. Filesystem writes are disabled unless --allow-write is supplied. This is not an OS security sandbox; run only inputs you trust.\n";
     if(!modules.empty())files["README.md"]+=
         "\nThis bundle also requires one --module <original.dll> per DLL listed in manifest.json. "
         "Win2Win verifies each original SHA-256 before loading the statically linked guest bundle.\n";
+    if(stable_fn_groups) {
+        std::ostringstream identity;
+        identity<<"win2win.generated.v1 "<<image_sha256;
+        for(const auto& module:modules)
+            identity<<' '<<quote(module.name)<<' '<<module.sha256<<' '<<module.image.base;
+        const auto project_identity=identity.str();
+        std::ostringstream index;
+        index<<project_identity<<'\n';
+        for(const auto& [name,contents]:files)index<<text_sha256(contents)<<' '<<name<<'\n';
+        files[project_index_name]=index.str();
+        if(project_options.refresh_project) {
+            refresh_project_files(output,files,project_identity);
+            return;
+        }
+    } else if(project_options.refresh_project) {
+        throw std::runtime_error("the updated project requires the sharded output layout; generate a fresh project");
+    }
     // Preflight every translation before creating any output. A failed write
     // removes only the directory this call created, never a preexisting tree.
     if(!std::filesystem::create_directories(output))throw std::runtime_error("cannot create new project directory");

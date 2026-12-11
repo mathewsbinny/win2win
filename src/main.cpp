@@ -238,7 +238,7 @@ int main(int argc,char** argv) {
         if(_setmode(_fileno(stdout),_O_BINARY)==-1)throw std::runtime_error("cannot set binary stdout");
 #endif
         if(argc==2 && std::string(argv[1])=="--version"){std::cout<<"Win2Win 0.2.0-runtime-experimental (Zydis 4.1.1)\n";return 0;}
-        if(argc<3){std::cerr<<"usage: win2win analyze|cfg|lift|dump-image|coverage|imports|project <input.exe> [output] [--entry 0xVA] [--max-instructions N] [--name identifier] [--entry-only] [--discover-object-tables] [--seed 0xVA] [--seed-file path] [--hot-block 0xVA] [--trap-unsupported] [--module helper.dll]\n";return 2;}
+        if(argc<3){std::cerr<<"usage: win2win analyze|cfg|lift|dump-image|coverage|imports|project <input.exe> [output] [--entry 0xVA] [--max-instructions N] [--name identifier] [--entry-only] [--discover-object-tables] [--seed 0xVA] [--seed-file path] [--hot-block 0xVA] [--fast-x87-entry 0xVA] [--incremental-layout] [--refresh-project] [--trap-unsupported] [--module helper.dll]\n";return 2;}
         const std::string command=argv[1];
         if(command!="analyze" && command!="cfg" && command!="lift" && command!="dump-image" && command!="coverage" && command!="imports" && command!="project")throw std::runtime_error("unknown command");
         const auto image=wr::Image::load(argv[2]);auto entry=image.entry;std::uint32_t budget=1000000;bool image_roots=true,partial=false,object_tables=false,data_tables=false,rtti_tables=false,prologues=false;
@@ -264,16 +264,28 @@ int main(int argc,char** argv) {
                 if(command!="project")throw std::runtime_error("--fast-codegen requires project");
                 project_options.fast_codegen=true;continue;
             }
+            if(arg=="--incremental-layout"){
+                if(command!="project")throw std::runtime_error("--incremental-layout requires project");
+                project_options.incremental_layout=true;continue;
+            }
+            if(arg=="--refresh-project"){
+                if(command!="project")throw std::runtime_error("--refresh-project requires project");
+                project_options.refresh_project=true;continue;
+            }
             if(arg=="--fast-x87"){
                 if(command!="project")throw std::runtime_error("--fast-x87 requires project");
                 project_options.fast_x87=true;continue;
             }
-            if(arg=="--entry" || arg=="--max-instructions" || arg=="--name" || arg=="--seed" || arg=="--seed-file" || arg=="--hot-block" || arg=="--module" || arg=="--semantic-index") {
+            if(arg=="--entry" || arg=="--max-instructions" || arg=="--name" || arg=="--seed" || arg=="--seed-file" || arg=="--hot-block" || arg=="--module" || arg=="--semantic-index" || arg=="--fast-x87-entry") {
                 if(n+1>=argc)throw std::runtime_error("option requires a value: "+arg);
                 const std::string value=argv[++n];
                 if(arg=="--module")module_paths.emplace_back(value);
                 else if(arg=="--seed")seeds.insert(number(value));
                 else if(arg=="--seed-file")load_seed_file(value,seeds);
+                else if(arg=="--fast-x87-entry") {
+                    if(command!="project")throw std::runtime_error("--fast-x87-entry requires project");
+                    project_options.fast_x87_entries.insert(number(value));
+                }
                 else if(arg=="--semantic-index") {
                     if(command!="project")throw std::runtime_error("--semantic-index requires project");
                     load_semantic_index(value,project_options.semantic_index);

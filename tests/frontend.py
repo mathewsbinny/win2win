@@ -852,4 +852,60 @@ class Frontend(unittest.TestCase):
         x87_disp = (x87_proj / 'dispatch.cpp').read_text(encoding='utf-8')
         self.assertIn('wr_lookup_fn', x87_disp)
 
+
+    def test_incremental_refresh_preserves_unchanged_sources(self):
+        code = bytes.fromhex('e8fb3f0000 c3').ljust(0x4000, b'\xcc')
+        code += b'\xc3' + b'\xcc' * 0x3fff + bytes.fromhex('31c0 c3')
+        image = make_pe(code)
+        project = self.path / 'incremental'
+        options = ('--function-lift', '--fast-codegen', '--incremental-layout')
+        self.invoke('project', image, project, *options)
+        root = project / 'fn_range_256.cpp'
+        header = project / 'fn_range_256.hpp'
+        self.assertIn('void fn_405000(', header.read_text(encoding='utf-8'))
+        previous = (root.stat().st_mtime_ns, root.read_bytes(), header.read_bytes())
+        notes = project / 'notes.txt'
+        notes.write_bytes(b'local notes')
+
+        refresh = (*options, '--refresh-project', '--seed', '0x409000')
+        self.invoke('project', image, project, *refresh)
+        manifest = json.loads((project / 'manifest.json').read_text(encoding='utf-8'))
+        self.assertTrue(manifest['incremental_layout'])
+        self.assertIn(0x409000, manifest['roots'])
+        self.assertTrue((project / 'fn_range_258.cpp').is_file())
+        self.assertEqual(previous, (root.stat().st_mtime_ns, root.read_bytes(), header.read_bytes()))
+        self.assertEqual(notes.read_bytes(), b'local notes')
+
+        root.write_bytes(b'local generated source edit')
+        snapshot = {p.name: p.read_bytes() for p in project.iterdir()}
+        result = self.invoke('project', image, project, *options, '--refresh-project', expected=1)
+        self.assertIn('generated file was modified', result.stderr)
+        self.assertEqual(snapshot, {p.name: p.read_bytes() for p in project.iterdir()})
+
+        root.write_bytes(previous[1])
+        self.invoke('project', image, project, *options, '--refresh-project')
+        self.assertFalse((project / 'fn_range_258.cpp').exists())
+        self.assertEqual(notes.read_bytes(), b'local notes')
+
+    def test_selective_fast_x87_keeps_callee_exact(self):
+        # Entry loads 1, calls a second x87 function, and returns.
+        image = make_pe(bytes.fromhex('d9e8 e801000000 c3 d9e8 dec1 c3'))
+        project = self.path / 'selective_x87'
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen',
+                    '--fast-x87-entry', '0x401000')
+        tu = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        entry, callee = tu.split('void fn_401008(', 1)
+        self.assertIn('wr::f87_push(cpu_out.fp,1.0)', entry)
+        self.assertNotIn('wr::x87_execute', entry)
+        self.assertIn('wr::x87_execute', callee)
+        self.assertNotIn('wr::f87_push', callee)
+
+        hot_project = self.path / 'selective_x87_hot'
+        hot_image = make_pe(bytes.fromhex('d9e8 d9e8 dec1 c3'))
+        self.invoke('project', hot_image, hot_project, '--function-lift', '--fast-codegen',
+                    '--fast-x87-entry', '0x401000', '--hot-block', '0x401000')
+        hot = (hot_project / 'hot_blocks.cpp').read_text(encoding='utf-8')
+        self.assertIn('auto& cpu_out=s;', hot)
+        self.assertIn('wr::f87_push(cpu_out.fp,1.0)', hot)
+
 if __name__=='__main__': unittest.main(verbosity=2)

@@ -82,6 +82,27 @@ cmake --build generated/build --config Release
 needs Win2Win's runtime, initialized guest memory/CPU state, imports, and target
 data. Treat generated target-derived source and executables as private artifacts.
 
+For projects generated with `--function-lift --fast-codegen`, repeat
+`--fast-x87-entry <VA>` for function entries that passed differential checks.
+The option accelerates reachable instructions within each selected function group.
+Other sites use exact x87. The whole-project `--fast-x87` option is separate.
+
+For repeated function-lift builds, add `--incremental-layout`. It groups
+functions without recovered source filenames by 16 KiB guest address ranges.
+Each generated file declares the functions it calls directly. With Unity
+builds enabled, fixed 128 KiB ranges determine batch membership.
+
+Repeat the original project command with the updated seed list and
+`--refresh-project` to update an existing project created with refresh support.
+Keep the same Ninja build directory so it can reuse objects for unchanged
+inputs. Finish any running build before refreshing. Win2Win checks that the
+executable and module set match and preserves unrelated files. It refuses
+to replace a generated file that was edited locally.
+
+When the address layout would exceed 2,000 generated source groups, Win2Win
+keeps the usual layout and records `"incremental_layout": false` in the
+manifest. Generate a fresh project if a refresh would require that layout.
+
 ## 4. Establish a baseline before fixing anything
 
 Record:
