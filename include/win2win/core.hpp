@@ -81,7 +81,12 @@ public:
 };
 struct Edge { Address from{}; std::optional<Address> to; std::string kind, detail; };
 struct Block { Address start{}, end{}; std::vector<Address> instructions; };
-struct JumpTable { Address branch{}, guard{}, table{}; std::vector<Address> targets; };
+struct JumpTable {
+    Address branch{}, guard{}, table{};
+    std::vector<Address> targets;
+    // File-backed storage established by a bounded switch, with exclusive ends.
+    std::vector<std::pair<Address,std::uint64_t>> storage;
+};
 struct Graph {
     Address entry{};
     std::map<Address,Instruction> instructions;

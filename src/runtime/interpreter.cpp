@@ -195,6 +195,44 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget) {
     const auto& op2 = ins->operands[2];
     const unsigned nops = ins->decoded.operand_count_visible;
 
+    if(mn==ZYDIS_MNEMONIC_FXSAVE) {
+        U32 address{};
+        if(op0.size!=4096 || !compute_ea(s,op0,address))return false;
+        fxsave32(s.fp,m,address);
+        s.eip=next_pc;
+        return true;
+    }
+    if(mn==ZYDIS_MNEMONIC_CRC32) {
+        U32 value{},prior{};
+        unsigned width{},dest_width{};
+        if(op0.type!=ZYDIS_OPERAND_TYPE_REGISTER || op0.size!=32 ||
+           !read_op(s,m,op0,dest_width,prior) || !read_op(s,m,op1,width,value) ||
+           (width!=8 && width!=16 && width!=32))return false;
+        if(!write_op(s,m,op0,crc32c(prior,value,width)))return false;
+        s.eip=next_pc;
+        return true;
+    }
+    if((mn==ZYDIS_MNEMONIC_PSHUFB || mn==ZYDIS_MNEMONIC_PMAXUD) &&
+       ins->decoded.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY) {
+        unsigned destination{};
+        if(op0.type!=ZYDIS_OPERAND_TYPE_REGISTER || !map_xmm(op0.reg.value,destination) ||
+           op1.size!=128)return false;
+        XmmBytes source;
+        if(op1.type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            unsigned index{};
+            if(!map_xmm(op1.reg.value,index))return false;
+            source=xmm_bytes(s.fp,index);
+        } else {
+            U32 address{};
+            if(!compute_ea(s,op1,address))return false;
+            source=xmm_bytes(m,address);
+        }
+        if(mn==ZYDIS_MNEMONIC_PSHUFB)pshufb(s.fp,destination,source);
+        else pmaxud(s.fp,destination,source);
+        s.eip=next_pc;
+        return true;
+    }
+
     // 1. NOP / PAUSE / INT3 / Flag ops
     if(mn==ZYDIS_MNEMONIC_NOP || mn==ZYDIS_MNEMONIC_PAUSE) { s.eip=next_pc; return true; }
     if(mn==ZYDIS_MNEMONIC_INT3) { throw GuestFault(FaultKind::breakpoint, pc, "int3"); }

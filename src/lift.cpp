@@ -331,6 +331,10 @@ std::string sse_native_name(const Instruction& i) {
     const unsigned modrm=i.bytes.at(i.decoded.raw.modrm.offset);
     return "wr_sse_"+std::to_string(sse_prefix(i))+"_"+std::to_string(i.decoded.opcode)+(modrm>=0xc0?"_r"+std::to_string(modrm-0xc0):"_m"+std::to_string((modrm>>3)&7));
 }
+bool packed_commutative_fp(ZydisMnemonic op) {
+    return op==ZYDIS_MNEMONIC_ADDPS || op==ZYDIS_MNEMONIC_MULPS ||
+           op==ZYDIS_MNEMONIC_ADDPD || op==ZYDIS_MNEMONIC_MULPD;
+}
 std::optional<std::string> try_inline_sse(const Instruction& i) {
     if(i.decoded.opcode_map!=ZYDIS_OPCODE_MAP_0F || i.decoded.operand_count_visible<2)return {};
     const auto op=i.decoded.mnemonic;
@@ -438,6 +442,21 @@ std::optional<std::string> try_inline_sse(const Instruction& i) {
     case ZYDIS_MNEMONIC_DIVSD: sd_fn="_mm_div_sd";break;
     default:break;
     }
+    if(packed_commutative_fp(op)) {
+        const auto rhs=rhs_si();
+        if(!rhs)return {};
+        const bool packed_double=pd_fn!=nullptr;
+        const std::string cast=packed_double?"_mm_castsi128_pd":"_mm_castsi128_ps";
+        const std::string lane=packed_double?"std::uint64_t":"wr::U32";
+        const std::string store=packed_double?"wr::xmm_store_pd":"wr::xmm_store_ps";
+        const std::string fn=packed_double?pd_fn:ps_fn;
+        const std::string operand=is_xmm(src)?"nullptr":"&_rhs";
+        // A compiler may commute the intrinsic operands, which can change
+        // the selected NaN payload. Execute the exact guest form in that case.
+        return "{alignas(16) __m128i _rhs="+*rhs+";const auto _lhs=wr::xmm_load_si(s.fp,"+di+");"
+               "if(wr::sse_overlapping_nans<"+lane+">(_lhs,_rhs))wr::sse_execute(s,"+sse_native_name(i)+","+operand+");"
+               "else wr::sse_fp_guard(s,[&]{"+store+"(s.fp,"+di+","+fn+"("+cast+"(_lhs),"+cast+"(_rhs)));});}";
+    }
     if(ps_fn) {
         if(auto r=rhs_si())
             return "{const __m128 _rhs=_mm_castsi128_ps("+*r+");wr::sse_fp_guard(s,[&]{wr::xmm_store_ps(s.fp,"+di+","+std::string(ps_fn)+"(wr::xmm_load_ps(s.fp,"+di+"),_rhs));});}";
@@ -465,6 +484,24 @@ std::optional<std::string> try_inline_sse(const Instruction& i) {
 
 std::string translate_sse(const Instruction& i) {
     const auto op=i.decoded.mnemonic;
+    if((op==ZYDIS_MNEMONIC_PSHUFB || op==ZYDIS_MNEMONIC_PMAXUD) &&
+       i.decoded.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY) {
+        const auto& destination=i.operands[0];
+        const auto& source=i.operands[1];
+        const auto xmm=[](const ZydisDecodedOperand& operand) {
+            return operand.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                operand.reg.value>=ZYDIS_REGISTER_XMM0 && operand.reg.value<=ZYDIS_REGISTER_XMM7;
+        };
+        if(!xmm(destination) || source.size!=128 ||
+           (!xmm(source) && source.type!=ZYDIS_OPERAND_TYPE_MEMORY))
+            throw std::runtime_error("unsupported packed SIMD form");
+        const auto input=xmm(source)
+            ?"wr::xmm_bytes(s.fp,"+std::to_string(unsigned(source.reg.value-ZYDIS_REGISTER_XMM0))+")"
+            :"wr::xmm_bytes(m,"+address(i,source)+")";
+        const char* helper=op==ZYDIS_MNEMONIC_PSHUFB?"pshufb":"pmaxud";
+        return "wr::"+std::string(helper)+"(s.fp,"+
+            std::to_string(unsigned(destination.reg.value-ZYDIS_REGISTER_XMM0))+","+input+");";
+    }
     if((op==ZYDIS_MNEMONIC_CMPPS || op==ZYDIS_MNEMONIC_MOVMSKPS) &&
        i.decoded.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY) {
         const auto& destination=i.operands[0];
@@ -658,6 +695,18 @@ std::pair<std::string,std::string> conditional_parts(const Instruction& i) {
 std::string translate_unlocked(const Instruction& i,bool skip_flags=false) {
     if(i.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR)throw std::runtime_error("far control flow not implemented");
     const auto& d=i.operands[0];const auto& src=i.operands[1];const auto op=i.decoded.mnemonic;
+    if(op==ZYDIS_MNEMONIC_FXSAVE) {
+        if(d.type!=ZYDIS_OPERAND_TYPE_MEMORY || d.size!=4096)
+            throw std::runtime_error("unsupported FXSAVE form");
+        return "wr::fxsave32(s.fp,m,"+address(i,d)+");";
+    }
+    if(op==ZYDIS_MNEMONIC_CRC32) {
+        if(d.type!=ZYDIS_OPERAND_TYPE_REGISTER || d.size!=32 ||
+           (src.type!=ZYDIS_OPERAND_TYPE_REGISTER && src.type!=ZYDIS_OPERAND_TYPE_MEMORY) ||
+           (src.size!=8 && src.size!=16 && src.size!=32))
+            throw std::runtime_error("unsupported CRC32 form");
+        return write(i,d,"wr::crc32c("+read(i,d)+","+read(i,src)+","+std::to_string(src.size)+")");
+    }
     if(is_scalar_conversion(op))return translate_scalar_conversion(i);
     if((i.decoded.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && i.decoded.opcode>=0xd8 && i.decoded.opcode<=0xdf) || op==ZYDIS_MNEMONIC_FWAIT)return translate_fp(i);
     if(is_mmx(i))return translate_mmx(i);
@@ -1063,6 +1112,15 @@ std::optional<std::string> try_fuse_cmp_jcc(const Instruction& cmp_i,const Instr
     }
 }
 }
+bool can_lift_instruction(const Instruction& instruction) {
+    try {
+        (void)translate(instruction);
+        return true;
+    } catch(const std::runtime_error&) {
+        return false;
+    }
+}
+
 std::string emit_cpp(const Graph& g,const std::string& name,bool partial) {
     if(name.empty() || !(std::isalpha(static_cast<unsigned char>(name[0])) || name[0]=='_'))throw std::runtime_error("invalid C++ function name");
     for(unsigned char c:name)if(!(std::isalnum(c)||c=='_'))throw std::runtime_error("invalid C++ function name");
@@ -1309,7 +1367,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             cpu_helper_pages.insert(page);
         if(i.decoded.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && i.decoded.opcode>=0xd8 && i.decoded.opcode<=0xdf)declarations[page].insert(fp_native_name(i));
         else if(is_mmx(i))declarations[page].insert(mmx_native_name(i));
-        else if(is_sse(i) && !try_inline_sse(i) && !is_scalar_conversion(i.decoded.mnemonic) && !is_streaming_xmm_store(i.decoded.mnemonic) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVMSKPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVHLPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVLHPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_CMPSS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_HADDPS && !is_inline_xmm_immediate_shift(i) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_LDMXCSR && i.decoded.mnemonic!=ZYDIS_MNEMONIC_STMXCSR)declarations[page].insert(sse_native_name(i));
+        else if(is_sse(i) && (!try_inline_sse(i) || packed_commutative_fp(i.decoded.mnemonic)) && !is_scalar_conversion(i.decoded.mnemonic) && !is_streaming_xmm_store(i.decoded.mnemonic) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVMSKPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVHLPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVLHPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_CMPSS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_HADDPS && !is_inline_xmm_immediate_shift(i) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_LDMXCSR && i.decoded.mnemonic!=ZYDIS_MNEMONIC_STMXCSR)declarations[page].insert(sse_native_name(i));
         const std::size_t idx=page_counts[page]++;
         std::ostringstream bytes_list;
         bool first=true;for(auto byte:i.bytes){if(!first)bytes_list<<',';first=false;bytes_list<<unsigned(byte);}

@@ -5,6 +5,12 @@ inline void tick(std::uint64_t& budget,U32 pc) {
     if(!budget)throw GuestFault(FaultKind::budget,pc,"execution budget exhausted");
     --budget;
 }
+inline U32 crc32c(U32 crc,U32 value,unsigned width) noexcept {
+    crc^=value&mask(width);
+    for(unsigned bit=0;bit<width;++bit)
+        crc=(crc>>1)^((0u-(crc&1u))&0x82f63b78u);
+    return crc;
+}
 inline std::int64_t signed_value(U32 v,unsigned w) {return std::bit_cast<std::int32_t>(sign_extend(v,w));}
 // kind: SHL=0 SHR=1 SAR=2 ROL=3 ROR=4 RCL=5 RCR=6.
 template<class State>
