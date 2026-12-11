@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 import build_function_index as indexer
 import compile_trace_profile as trace_profile
+import export_mod_map as exporter
 import semantic_rtti
 
 
@@ -230,6 +231,65 @@ class FunctionIndexTests(unittest.TestCase):
             )
             self.assertEqual(attr[0x401000]['source_file'], 'main.cpp')
             self.assertNotIn(0x401500, attr)  # must NOT interpolate across executable sections
+
+
+class ModMapTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.image = Path(directory.name) / 'game.exe'
+        data = bytearray(pe32()) + bytes(0x200)
+        struct.pack_into('<H', data, 0x86, 1)
+        section = 0x178
+        data[section:section + 8] = b'.text\0\0\0'
+        struct.pack_into('<IIII', data, section + 8, 0x200, 0x1000, 0x200, 0x200)
+        data[0x200:0x202] = b'\x90\xc3'
+        self.image.write_bytes(data)
+        self.sha = trace_profile.file_sha256(self.image)
+        self.cfg = {
+            'schema': 'win2win.cfg.v1', 'budget_exhausted': True, 'whole_program_complete': False,
+            'image': {'machine': 'i386', 'image_base': 0x400000, 'image_size': 0x4000,
+                      'imports': [{'dll': 'x.dll', 'name': None, 'ordinal': 9, 'iat': 0x402008}]},
+            'roots': [0x401000], 'function_candidates': [0x401000, 0x401030],
+            'instructions': [{'address': 0x401000, 'size': 1, 'bytes': '90'},
+                             {'address': 0x401001, 'size': 1, 'bytes': 'c3'}],
+            'edges': [{'from': 0x401000, 'to': 0x401030, 'kind': 'call_direct'},
+                      {'from': 0x401000, 'to': 0x401001, 'kind': 'call_continuation'},
+                      {'from': 0x401001, 'to': None, 'kind': 'jump_indirect'}],
+        }
+
+    def test_exports_rvas_with_separate_symbol_and_coverage_evidence(self):
+        symbols = {'schema': 'win2win.mod-symbols.v1', 'image_sha256': self.sha, 'symbols': [
+            {'rva': 0x2000, 'kind': 'data', 'name': 'Settings', 'type': 'int[4]', 'evidence': 'review'},
+            {'rva': 0x1000, 'kind': 'function', 'name': 'ReadSetting', 'calling_convention': '__cdecl',
+             'evidence': 'call site review'},
+        ]}
+        coverage = {'schema': 'win2win.coverage.v1', 'unsupported_forms': [
+            {'form': 'blocked', 'reason': 'unsupported', 'sites': [{'address': 0x401000}]}]}
+        result = exporter.build_mod_map(self.image, self.cfg, coverage, symbols=symbols)
+        self.assertEqual(result['image']['sha256'], self.sha)
+        self.assertTrue(result['analysis']['budget_exhausted'])
+        self.assertEqual([row['rva'] for row in result['functions']], [0x1000, 0x1030])
+        self.assertEqual(result['functions'][0]['blocking_forms'][0]['rva'], 0x1000)
+        self.assertEqual(result['functions'][1]['translation_status'], 'candidate-only')
+        self.assertEqual(result['imports'][0]['iat_rva'], 0x2008)
+        self.assertEqual(result['imports'][0]['ordinal'], 9)
+        self.assertEqual([row['target_rva'] for row in result['transfers']], [0x1030, None])
+        self.assertEqual([row['kind'] for row in result['symbols']], ['function', 'data'])
+
+    def test_rejects_cfg_from_same_layout_with_different_instruction_bytes(self):
+        self.cfg['instructions'][0]['bytes'] = 'cc'
+        with self.assertRaisesRegex(ValueError, 'instruction bytes do not match'):
+            exporter.build_mod_map(self.image, self.cfg)
+
+    def test_rejects_mismatched_symbols_and_duplicate_rvas(self):
+        symbols = {'schema': 'win2win.mod-symbols.v1', 'image_sha256': '0' * 64, 'symbols': []}
+        with self.assertRaisesRegex(ValueError, 'different image SHA-256'):
+            exporter.build_mod_map(self.image, self.cfg, symbols=symbols)
+        symbols['image_sha256'] = self.sha
+        symbols['symbols'] = [{'rva': 0x1000, 'kind': 'function', 'name': 'f', 'evidence': 'review'}] * 2
+        with self.assertRaisesRegex(ValueError, 'duplicated'):
+            exporter.build_mod_map(self.image, self.cfg, symbols=symbols)
 
 
 if __name__ == '__main__':
