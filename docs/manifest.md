@@ -101,3 +101,41 @@ analyzeHeadless path/to/projects Project -process input.exe -noanalysis \
 python tools/export_mod_map.py --image input.exe --cfg cfg.json \
   --symbols input.symbols.json --out input.reviewed.mod-map.json
 ```
+
+### Run the headless workflow in automation
+
+Ghidra can return process exit code 0 even when a script throws an exception.
+Use the wrapper to require a completion receipt from the script and a successful
+Ghidra process exit. The receipt is held in a temporary directory under the
+project directory and cleaned up by the wrapper.
+
+```sh
+python tools/run_ghidra_mod_map.py --launcher path/to/analyzeHeadless \
+  --project-dir path/to/projects --project Project --program input.exe \
+  import input.mod-map.json
+```
+
+Use `analyzeHeadless.bat` on Windows. `review 0x1000 "Evidence note"` and
+`export input.symbols.json` work with the same options. The wrapper exits 1 if
+the Ghidra process or Win2Win script fails. Ghidra's own output includes the
+underlying error.
+
+### Compare with Battlefield-OPFOR detours
+
+Run `python tools/verify_detour_abi.py --inventory detours.json` from the
+Battlefield-OPFOR checkout, then compare its output with a Win2Win mod map that
+includes the reviewed symbols for the same binary:
+
+```sh
+python tools/compare_opfor_inventory.py --mod-map input.reviewed.mod-map.json \
+  --inventory detours.json --out detour-comparison.json
+```
+
+The comparison requires an exact image SHA-256 and joins records by RVA. It
+reports OPFOR detour names and original symbol names side by side, and preserves
+the verifier's observed prologue and return-cleanup results. A recognized
+calling-convention disagreement or a reviewed data symbol at a detour address
+causes exit 1 after writing the report. Invalid or mismatched input causes
+exit 2. An unreviewed site or missing calling convention remains an evidence
+gap. This comparison covers the resolved non-naked detours exported by the
+verifier and does not establish complete ABI equivalence.
