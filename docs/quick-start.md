@@ -151,6 +151,9 @@ Useful runner flags (pass directly to `recompiled_program` or via `--runner-arg`
 - `--capture-present-dir <dir>` and `--capture-present-every <N>`: stage D3D11
   backbuffer 0 inside `IDXGISwapChain::Present` and write 24-bit `.bmp` frames
   (plus a rolling `frame_latest.bmp`) without relying on DWM composition.
+- `--profile-input` adds a `buffered_input` section to the process report. It
+  records DirectInput buffered polls, count-only queries, delivered keyboard
+  and mouse events, and recent button transitions without recording key identities.
 
 Useful opt-in runtime environment variables (all disabled by default):
 

@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <dinput.h>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdlib>
@@ -76,6 +77,8 @@ class DirectInput {
         Native host;
         U32 references{1};
         U32 identity{},identity_references{};
+        Win32State::BufferedInputCounters* buffered_input{};
+        std::vector<U32> button_offsets{};
     };
     Process& p_;
     std::map<U32,Interface> interfaces_;
@@ -195,7 +198,13 @@ class DirectInput {
             if(id!=GUID_SysKeyboard && id!=GUID_SysMouse)return DIERR_UNSUPPORTED;
             IDirectInputDevice8A* device{};
             const auto status=native.CreateDevice(id,&device,nullptr);
-            if(SUCCEEDED(status) && device)p_.memory.store(a[2],wrap(Kind::device,Native(device)),32);
+            if(SUCCEEDED(status) && device) {
+                const auto token=wrap(Kind::device,Native(device));
+                if(auto& profile=p_.state().buffered_input_profile)
+                    interfaces_.at(token).buffered_input=
+                        id==GUID_SysKeyboard?&profile->keyboard:&profile->mouse;
+                p_.memory.store(a[2],token,32);
+            }
             return status;
         }
         case 4: {
@@ -221,7 +230,7 @@ class DirectInput {
         }
     }
 
-    U32 format(IDirectInputDevice8A& device,U32 address) {
+    U32 format(IDirectInputDevice8A& device,Interface& wrapped,U32 address) {
         if(!address)return DIERR_INVALIDPARAM;
         const auto data=read<std::array<U32,6>>(p_,address);
         if(data[0]!=24 || data[1]!=16 || !data[3] || data[3]>maximum_state ||
@@ -238,7 +247,14 @@ class DirectInput {
         }
         DIDATAFORMAT native{sizeof(native),sizeof(DIOBJECTDATAFORMAT),
             data[2],data[3],count,count?objects.data():nullptr};
-        return device.SetDataFormat(&native);
+        const auto status=device.SetDataFormat(&native);
+        if(SUCCEEDED(status) && wrapped.buffered_input) {
+            wrapped.button_offsets.clear();
+            for(const auto& object:objects)
+                if(object.dwType&DIDFT_BUTTON)wrapped.button_offsets.push_back(object.dwOfs);
+            std::sort(wrapped.button_offsets.begin(),wrapped.button_offsets.end());
+        }
+        return status;
     }
 
     U32 property(IDirectInputDevice8A& device,U32 id,U32 address,bool set) {
@@ -256,7 +272,40 @@ class DirectInput {
         return status;
     }
 
-    U32 data(IDirectInputDevice8A& device,Args a) {
+    void record_buffered_input(Interface& wrapped,HRESULT status,bool peek,bool has_output,
+                               std::span<const DIDEVICEOBJECTDATA> delivered) {
+        auto& counters=*wrapped.buffered_input;
+        ++counters.polls;
+        if(FAILED(status)) {
+            ++counters.failed_polls;
+            return;
+        }
+        if(status==DI_BUFFEROVERFLOW)++counters.overflow_polls;
+        if(!has_output) {
+            ++counters.count_only_polls;
+            return;
+        }
+        if(delivered.empty())++counters.empty_polls;
+        if(peek) {
+            counters.peek_events+=delivered.size();
+            return;
+        }
+        counters.delivered_events+=delivered.size();
+        U32 down{},up{};
+        for(const auto& entry:delivered) {
+            if(!std::binary_search(wrapped.button_offsets.begin(),wrapped.button_offsets.end(),entry.dwOfs))
+                continue;
+            if(entry.dwData&0x80u)++down;
+            else ++up;
+        }
+        if(!down && !up)return;
+        const auto& profile=*p_.state().buffered_input_profile;
+        const auto elapsed=std::chrono::steady_clock::now()-profile.started;
+        counters.record_transitions(
+            std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(),down,up);
+    }
+
+    U32 data(IDirectInputDevice8A& device,Interface& wrapped,Args a) {
         const auto width=a[1],output=a[2],count_slot=a[3];
         if((width!=16 && width!=20) || !count_slot)return DIERR_INVALIDPARAM;
         auto count=DWORD(p_.memory.load(count_slot,32));
@@ -269,14 +318,15 @@ class DirectInput {
         const auto status=device.GetDeviceData(sizeof(DIDEVICEOBJECTDATA),
             !output?nullptr:capacity?entries.data():&empty,&count,a[4]);
         p_.memory.store(count_slot,count,32);
-        if(output && SUCCEEDED(status)) {
-            for(U32 i=0;i<std::min<U32>(capacity,count);++i) {
-                const auto& entry=entries[i];
-                const std::array<U32,5> record{entry.dwOfs,entry.dwData,entry.dwTimeStamp,
-                    entry.dwSequence,U32(entry.uAppData)};
-                write(p_,output+i*width,record,width);
-            }
+        const auto copied=SUCCEEDED(status)?std::min<U32>(capacity,count):0u;
+        for(U32 i=0;i<copied;++i) {
+            const auto& entry=entries[i];
+            const std::array<U32,5> record{entry.dwOfs,entry.dwData,entry.dwTimeStamp,
+                entry.dwSequence,U32(entry.uAppData)};
+            write(p_,output+i*width,record,width);
         }
+        if(wrapped.buffered_input)
+            record_buffered_input(wrapped,status,(a[4]&DIGDD_PEEK)!=0,output!=0,std::span(entries).first(copied));
         return status;
     }
 
@@ -326,9 +376,9 @@ class DirectInput {
             return status;
         }
         case 10:
-            return data(native,a);
+            return data(native,*wrapped,a);
         case 11:
-            return format(native,a[1]);
+            return format(native,*wrapped,a[1]);
         case 12: {
             HANDLE event{};
             if(a[1]) {

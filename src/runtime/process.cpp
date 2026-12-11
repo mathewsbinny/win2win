@@ -2944,6 +2944,29 @@ std::string Process::report(const char* instruction_map_sha256) const {
     if(hot_step_)out<<",\"hot_blocks\":{\"runs\":"<<hot_block_runs_
                      <<",\"instructions\":"<<hot_block_instructions_<<'}';
     if(diagnostics_)out<<",\"diagnostics\":"<<diagnostics_->snapshot();
+    if(const auto& profile=win32_->buffered_input_profile) {
+        const auto write_device=[&](const Win32State::BufferedInputCounters& input) {
+            out<<"{\"polls\":"<<input.polls<<",\"failed_polls\":"<<input.failed_polls
+               <<",\"overflow_polls\":"<<input.overflow_polls<<",\"empty_polls\":"<<input.empty_polls
+               <<",\"count_only_polls\":"<<input.count_only_polls
+               <<",\"peek_events\":"<<input.peek_events<<",\"delivered_events\":"<<input.delivered_events
+               <<",\"button_down\":"<<input.button_down<<",\"button_up\":"<<input.button_up
+               <<",\"transition_batches\":"<<input.transition_batches<<",\"recent_transitions\":[";
+            const auto retained=std::min<std::uint64_t>(input.transition_batches,input.transitions.size());
+            const auto begin=input.transition_batches-retained;
+            for(auto i=begin;i<input.transition_batches;++i) {
+                if(i!=begin)out<<',';
+                const auto& event=input.transitions[i%input.transitions.size()];
+                out<<"{\"elapsed_ms\":"<<event.elapsed_ms<<",\"down\":"<<event.down<<",\"up\":"<<event.up<<'}';
+            }
+            out<<"]}";
+        };
+        out<<",\"buffered_input\":{\"started_unix_ms\":"<<profile->started_unix_ms<<",\"keyboard\":";
+        write_device(profile->keyboard);
+        out<<",\"mouse\":";
+        write_device(profile->mouse);
+        out<<'}';
+    }
     out << ",\"api_dispatch_totals\":[";
     first = true;
     for (const auto& [address, api] : apis_) {
@@ -3050,16 +3073,17 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
         return fault && fault->kind==FaultKind::fast_fail?std::bit_cast<int>(fast_fail_status):2;
     };
     try {
-        if(argc<2)throw std::runtime_error("usage: recompiled_program original.exe [--module helper.dll] [--root data-directory] [--profile-root profile-directory] [--capture-present-dir directory] [--capture-present-every N] [--present-timing csv-file] [--worker-quantum N] [--budget N] [--wait-budget-ms N] [--guest-processor-count N] [--report report.json] [--trace-api symbol] [--first-hit ADDRESS] [--trace-indirect-site ADDRESS] [--progress-every N] [--diagnostics-ms N] [--run-hot-blocks] [--allow-write] [--allow-registry-write] [--guest-child child.exe compiled-runner.exe]");
+        if(argc<2)throw std::runtime_error("usage: recompiled_program original.exe [--module helper.dll] [--root data-directory] [--profile-root profile-directory] [--capture-present-dir directory] [--capture-present-every N] [--present-timing csv-file] [--profile-input] [--worker-quantum N] [--budget N] [--wait-budget-ms N] [--guest-processor-count N] [--report report.json] [--trace-api symbol] [--first-hit ADDRESS] [--trace-indirect-site ADDRESS] [--progress-every N] [--diagnostics-ms N] [--run-hot-blocks] [--allow-write] [--allow-registry-write] [--guest-child child.exe compiled-runner.exe]");
         ProcessOptions options;options.image_name=std::filesystem::path(argv[1]).filename().string();options.command_line='"'+std::filesystem::path(argv[1]).filename().string()+'"';
         if(const char* fb=std::getenv("WIN2WIN_FALLBACK_INTERPRETER"); fb && fb[0]=='1' && fb[1]=='\0')
             options.fallback_interpreter=true;
         std::filesystem::path diff_spec_path, diff_out_path;
-        bool full_exit_code=false,quiet_report=false;
+        bool full_exit_code=false,quiet_report=false,profile_input=false;
         for(int n=2;n<argc;++n){const std::string arg=argv[n];if(arg=="--allow-write"){options.allow_file_write=true;continue;}
             if(arg=="--allow-registry-write"){options.allow_registry_write=true;continue;}
             if(arg=="--full-exit-code"){full_exit_code=true;continue;}
             if(arg=="--quiet-report"){quiet_report=true;continue;}
+            if(arg=="--profile-input"){profile_input=true;continue;}
             if(arg=="--run-hot-blocks"){
                 if(!hot_step || hot_entries.empty())throw std::runtime_error("runner has no generated hot blocks");
                 options.run_hot_blocks=true;continue;
@@ -3193,6 +3217,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
             modules.push_back({expected.name,digest,std::move(module).rebase(expected.base)});
         }
         process=std::make_unique<Process>(step,options,hot_step,hot_entries,slice_step);
+        if(profile_input)process->state().buffered_input_profile.emplace();
         process->load(image,modules);
         if(!options.load_snapshot_path.empty())process->load_snapshot(options.load_snapshot_path);
         if(!diff_spec_path.empty()) {
