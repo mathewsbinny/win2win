@@ -1,12 +1,14 @@
 """Unit tests for the whole-function Unicorn differential tester."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'tools'))
@@ -60,6 +62,38 @@ class DiffUnicornTests(unittest.TestCase):
         self.assertTrue(any('eax:' in d for d in diff_unicorn.compare_states(base, bad_reg)))
         bad_mem = dict(base, dumps=[{'address': 0x19000000, 'hex': '1122ff44'}])
         self.assertTrue(any('mem@0x19000002' in d for d in diff_unicorn.compare_states(base, bad_mem)))
+
+    def test_function_results_distinguish_matched_from_incomplete(self) -> None:
+        same = {
+            'ok': True, 'eip': diff_unicorn.SENTINEL, 'regs': [0] * 8,
+            'flags': 0, 'xmm': ['00' * 16] * 8, 'dumps': [],
+        }
+        unavailable = {'ok': False}
+        untranslated = {'ok': False, 'fault_kind': 'untranslated'}
+        different = dict(same, regs=[1] * 8)
+        oracle_results = [same, same, same, same, unavailable, unavailable, same, same]
+        runner_results = [same, same, same, untranslated, different, same]
+
+        def run_fixture(command, **kwargs):
+            Path(command[-1]).write_text(json.dumps({'cases': runner_results}))
+            return subprocess.CompletedProcess(command, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / 'leaf.exe'
+            image.write_bytes(build_synthetic_pe32(b'\xc3'))
+            with patch.object(diff_unicorn, 'UnicornOracle') as oracle, \
+                    patch.object(diff_unicorn.subprocess, 'run', side_effect=run_fixture):
+                oracle.return_value.run_vector.side_effect = oracle_results
+                report = diff_unicorn.run_differential_test(
+                    image, image, [0x401000, 0x401004, 0x401008, 0x40100c], vectors_per_fn=2)
+
+        self.assertEqual(report['functions_matched'], 1)
+        fields = ('passed', 'failed', 'untranslated', 'oracle_skipped')
+        rows = {row['entry']: tuple(row[field] for field in fields) for row in report['function_results']}
+        self.assertEqual(rows, {
+            '0x00401000': (2, 0, 0, 0), '0x00401004': (1, 0, 1, 0),
+            '0x00401008': (0, 0, 0, 2), '0x0040100c': (1, 1, 0, 0),
+        })
 
     @unittest.skipUnless(diff_unicorn.Uc is not None, 'unicorn package not installed')
     def test_unicorn_oracle_runs_arithmetic_and_sse(self) -> None:

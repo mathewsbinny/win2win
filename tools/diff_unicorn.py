@@ -438,6 +438,7 @@ def run_differential_test(
     uc_results: list[dict[str, Any]] = []
     skipped_functions = 0
     verified_functions: list[int] = []
+    function_results: dict[int, dict[str, Any]] = {}
 
     for fn in functions:
         if max_verified_functions is not None and len(verified_functions) >= max_verified_functions:
@@ -459,6 +460,11 @@ def run_differential_test(
             if ures['ok']:
                 fn_vecs.append(vec)
                 fn_uc.append(ures)
+        function = function_results.setdefault(fn, {
+            'entry': f'0x{fn:08x}', 'passed': 0, 'failed': 0,
+            'untranslated': 0, 'oracle_skipped': 0,
+        })
+        function['oracle_skipped'] += vectors_per_fn - len(fn_vecs)
         if fn_vecs:
             verified_functions.append(fn)
             runnable_vectors.extend(fn_vecs)
@@ -471,7 +477,10 @@ def run_differential_test(
             'schema': 'win2win.unicorn-diff.v1',
             'functions_tested': 0,
             'functions_skipped': skipped_functions,
+            'functions_matched': 0,
+            'function_results': list(function_results.values()),
             'vectors_tested': 0,
+            'vectors_untranslated': 0,
             'passed': 0,
             'failed': 0,
             'failures': [],
@@ -498,13 +507,17 @@ def run_differential_test(
     failures: list[dict[str, Any]] = []
     untranslated_skipped = 0
     for idx, (vec, ures, wres) in enumerate(zip(runnable_vectors, uc_results, w2w_cases)):
+        function = function_results[vec['entry']]
         if not wres.get('ok') and wres.get('fault_kind') == 'untranslated':
             untranslated_skipped += 1
+            function['untranslated'] += 1
             continue
         diffs = compare_states(ures, wres)
         if not diffs:
             passed += 1
+            function['passed'] += 1
         else:
+            function['failed'] += 1
             failures.append({
                 'case_index': idx,
                 'entry': f"0x{vec['entry']:08x}",
@@ -512,10 +525,15 @@ def run_differential_test(
                 'diffs': diffs,
             })
 
+    # An entry matches only if every oracle-runnable vector translated and matched.
+    matched = sum(1 for item in function_results.values()
+                  if item['passed'] and not (item['failed'] or item['untranslated']))
     return {
         'schema': 'win2win.unicorn-diff.v1',
         'functions_tested': len(verified_functions),
         'functions_skipped': skipped_functions,
+        'functions_matched': matched,
+        'function_results': list(function_results.values()),
         'vectors_tested': passed + len(failures),
         'vectors_untranslated': untranslated_skipped,
         'passed': passed,
@@ -594,6 +612,7 @@ def main() -> int:
     print(
         f"unicorn-diff: {report['passed']}/{report['vectors_tested']} vectors passed "
         f"across {report['functions_tested']} functions "
+        f"({report['functions_matched']} matched every oracle-runnable vector) "
         f"(failed={report['failed']}, skipped_non_leaf={report['functions_skipped']}, "
         f"untranslated={report.get('vectors_untranslated', 0)})"
     )
