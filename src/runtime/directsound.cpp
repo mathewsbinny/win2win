@@ -599,7 +599,9 @@ void DirectSoundBridge::install(const std::shared_ptr<DirectSoundBridge>& self) 
         device_api(self,"GetCaps",2,[this](auto* d,Args a){return output_record<DSCAPS>(a[1],[&](auto* c){return d->GetCaps(c);});}),
         device_api(self,"DuplicateSoundBuffer",3,[this](auto* d,Args a){return duplicate_buffer(d,a);}),
         device_api(self,"SetCooperativeLevel",3,[this](auto* d,Args a){
-            const auto hwnd=p.gui()?reinterpret_cast<HWND>(p.gui()->owned_native_window(a[1])):nullptr;
+            // DirectSound accepts the window returned by GetForegroundWindow or GetDesktopWindow.
+            const auto hwnd=p.gui()
+                ? reinterpret_cast<HWND>(p.gui()->referenced_native_window(a[1])) : nullptr;
             return U32(hwnd?d->SetCooperativeLevel(hwnd,a[2]):DSERR_INVALIDPARAM);
         }),
         device_api(self,"Compact",1,[](auto* d,Args){return U32(d->Compact());}),

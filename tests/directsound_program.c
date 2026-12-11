@@ -104,6 +104,7 @@ void __cdecl probe(void){
     observe(IDirectSound_GetCaps(device,&bad_capabilities));
     observe(IDirectSound_GetSpeakerConfig(device,&state));
     observe(IDirectSound_SetCooperativeLevel(device,NULL,DSSCL_NORMAL));
+    observe(IDirectSound_SetCooperativeLevel(device,GetDesktopWindow(),DSSCL_PRIORITY));
 
     klass.lpfnWndProc=DirectSoundFixtureWindow;
     klass.hInstance=GetModuleHandleA(NULL);
