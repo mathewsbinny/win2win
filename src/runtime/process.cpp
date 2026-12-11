@@ -18,6 +18,7 @@
 #include <unistd.h>
 #endif
 #include <cctype>
+#include <cstdlib>
 #include <charconv>
 #include <cstring>
 #include <fstream>
@@ -638,7 +639,7 @@ bool Process::fast_cs_leave(U32 addr,U32 thread_id) {
     return true;
 }
 bool Process::try_fast_mt_api(Cpu& ctx,U32 eip,U32 thread_id,std::map<U32,U32>& tls,U32& last_err) {
-    if(!options.play_mode || diagnostics_ || !options.trace_apis.empty())return false;
+    if(!options.play_mode || options.crash_context || diagnostics_ || !options.trace_apis.empty())return false;
     auto arg=[&](unsigned i)->U32 { return memory.load(ctx.r[ESP]+4u+i*4u,32); };
     if(eip==fast_apis_.tls_get) {
         const U32 ret=memory.load(ctx.r[ESP],32);
@@ -1040,6 +1041,16 @@ Process::ImportSupport Process::import_support(const std::string& dll, const std
     if (found != api_names_.end() && apis_.at(found->second).function) return ImportSupport::function;
     return ImportSupport::missing;
 }
+bool Process::has_com_registration(std::string_view requested) const {
+    const bool method=requested.find("::")!=std::string_view::npos;
+    return std::any_of(apis_.begin(),apis_.end(),[&](const auto& registration) {
+        const auto& api=registration.second;
+        if(!api.function)return false;
+        if(method)return api.name==requested;
+        const auto separator=api.name.find("::");
+        return separator!=std::string::npos && std::string_view(api.name).substr(0,separator)==requested;
+    });
+}
 U32 Process::resolve(const std::string& dll,const std::string& name,bool allow_unimplemented) {
     const auto key=canonical(dll)+"!"+name;
     if(const auto target=lifted_exports_.find(key);target!=lifted_exports_.end())return target->second.target.address;
@@ -1199,6 +1210,7 @@ void Process::redirect_api_return(U32 pc,U32 stack) {
 }
 
 bool Process::dispatch_api() {
+    if(options.crash_context && !options.multithreaded)crash_guest_context_=capture_guest_context();
     if(exited_)return true;
     if(cpu.eip<0xf0000000u || cpu.eip>=next_thunk_) {
         if((executed_instructions&511u)==0 && has_pending_io()) {
@@ -1229,7 +1241,7 @@ bool Process::dispatch_api() {
             if(options.snapshot_only){exit(0,false);return true;}
         }
     }
-    if(options.play_mode && !diagnostics_ && options.trace_apis.empty() && api.function) {
+    if(options.play_mode && !options.crash_context && !diagnostics_ && options.trace_apis.empty() && api.function) {
         const auto return_address=memory.load(cpu.r[ESP],32);
         memory.check(cpu.r[ESP],(api.arguments+1)*4,Memory::Read);
         const auto stack=cpu.r[ESP];
@@ -1314,12 +1326,36 @@ bool Process::dispatch_api() {
     return true;
 }
 
-void Process::record_fault(GuestFault& fault,const Api* api,std::uint64_t sequence) const {
+Process::CrashGuestContext Process::capture_guest_context() {
+    CrashGuestContext snapshot;
+    snapshot.pc=cpu.eip;
+    if(!cpu.fs_valid)return snapshot;
+    // A corrupt or omitted frame pointer only shortens this best-effort walk.
+    try {
+        const auto low=memory.load(cpu.fs_base+8,32),high=memory.load(cpu.fs_base+4,32);
+        auto frame=cpu.r[EBP];
+        while(snapshot.count<snapshot.returns.size() && !(frame&3u) && frame>=low &&
+              frame>=cpu.r[ESP] && frame<=high && high-frame>=8u) {
+            const auto next=memory.load(frame,32),target=memory.load(frame+4,32);
+            memory.check(target,1,Memory::Execute);
+            snapshot.returns[snapshot.count++]=target;
+            if(next<=frame)break;
+            frame=next;
+        }
+    } catch(const GuestFault&) { /* Keep frames already established. */ }
+    return snapshot;
+}
+void Process::record_fault(GuestFault& fault,const Api* api,std::uint64_t sequence) {
     const auto thread=current_guest_thread_id();
     if(!fault.thread_id) {
         fault.thread_id=thread;
         fault.guest_pc=cpu.eip;
         fault.callback_depth=win32_->callback_depth;
+        if(options.crash_context) {
+            const auto snapshot=capture_guest_context();
+            fault.guest_frame_count=snapshot.count;
+            fault.guest_return_addresses=snapshot.returns;
+        }
     }
     if(api && fault.thread_id==thread && fault.active_api.empty()) {
         fault.active_api=api->dll+"!"+api->name;
@@ -1438,6 +1474,7 @@ void Process::write_first_hit(std::ostream& out,const FirstHit& event) {
 
 unsigned Process::step_guest(std::optional<U32>& previous_pc,const char* failure,
                              std::optional<U32> callback_entry,bool allow_hot_block,unsigned max_steps) {
+    if(options.crash_context && !options.multithreaded)crash_guest_context_=capture_guest_context();
     const auto pc=cpu.eip;
     HotBlockRun hot{};
     PageSliceRun slice{};
@@ -1516,7 +1553,7 @@ unsigned Process::step_guest(std::optional<U32>& previous_pc,const char* failure
             fault.callback_entry=callback_entry;
             throw fault;
         }
-    } catch(const GuestFault& fault) {
+    } catch(GuestFault& fault) {
         record_hot();
         record_slice();
         const auto fault_pc=(hot.completed || slice.completed)?cpu.eip:pc;
@@ -1527,8 +1564,10 @@ unsigned Process::step_guest(std::optional<U32>& previous_pc,const char* failure
            state().callback_depth || thread.seh_dispatch_active || !cpu.fs_valid ||
            !(access&(Memory::Read|Memory::Write)) || (access&Memory::Execute) ||
            fault.address<guard || fault.address-guard>=Memory::PAGE ||
-           sp<guard || sp-guard>=2*Memory::PAGE)
+           sp<guard || sp-guard>=2*Memory::PAGE) {
+            if(options.crash_context)record_fault(fault);
             throw;
+        }
         const auto emergency=guard-U32(stack_emergency-Memory::PAGE);
         memory.protect(emergency,stack_emergency,Memory::Read|Memory::Write);
         memory.store(cpu.fs_base+8,emergency,32);
@@ -3025,6 +3064,61 @@ std::string Process::report(const char* instruction_map_sha256) const {
         << ",\"direct3d9\":" << (direct3d9_?direct3d9_->report():"null") << '}';
     return out.str();
 }
+namespace {
+std::string guest_symbol_at(const std::filesystem::path& path,const char* image_hash,
+                            const char* map_hash,U32 address) {
+    if(path.empty() || !image_hash || !map_hash)return "null";
+    try {
+        std::ifstream input(path);
+        std::string line;
+        if(!std::getline(input,line) ||
+           line!=std::string("win2win.guest-symbols.v1\t")+image_hash+'\t'+map_hash)return "null";
+        if(!std::getline(input,line))return "null";
+        const auto prefix=hex(address)+'\t';
+        while(std::getline(input,line)) {
+            if(!line.starts_with(prefix))continue;
+            std::istringstream row(line.substr(prefix.size()));
+            std::string entry,symbol,source,line_number;
+            if(!std::getline(row,entry,'\t') || !std::getline(row,symbol,'\t') ||
+               !std::getline(row,source,'\t') || !std::getline(row,line_number))return "null";
+            unsigned number{};
+            const auto parsed=std::from_chars(line_number.data(),line_number.data()+line_number.size(),number);
+            if(parsed.ec!=std::errc{} || parsed.ptr!=line_number.data()+line_number.size())return "null";
+            return "{\"guest_function_entry\":"+(entry.empty()?std::string("null"):quote(entry))+
+                ",\"host_symbol\":"+quote(symbol)+",\"source\":"+quote(source)+",\"line\":"+std::to_string(number)+'}';
+        }
+    } catch(const std::exception&) {}
+    return "null";
+}
+
+#if defined(_WIN32) && defined(_MSC_VER)
+struct NativeRunnerFault {
+    DWORD code{};
+    std::uintptr_t host_pc{},host_address{};
+};
+int capture_runner_fault(EXCEPTION_POINTERS* exception,NativeRunnerFault* fault) noexcept {
+    const auto& record=*exception->ExceptionRecord;
+    switch(record.ExceptionCode) {
+    case EXCEPTION_ACCESS_VIOLATION:
+    case EXCEPTION_ILLEGAL_INSTRUCTION:
+    case EXCEPTION_INT_DIVIDE_BY_ZERO:
+        fault->code=record.ExceptionCode;
+        fault->host_pc=reinterpret_cast<std::uintptr_t>(record.ExceptionAddress);
+        if(record.ExceptionCode==EXCEPTION_ACCESS_VIOLATION && record.NumberParameters>=2)
+            fault->host_address=record.ExceptionInformation[1];
+        return EXCEPTION_EXECUTE_HANDLER;
+    default:
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+}
+// This wrapper owns no C++ objects. C++ GuestFault exceptions keep their
+// ordinary path through the runtime and are not matched by the SEH filter.
+U32 run_with_native_fault_capture(Process* process,NativeRunnerFault* fault) {
+    __try { return process->run(); }
+    __except(capture_runner_fault(GetExceptionInformation(),fault)) { return 0; }
+}
+#endif
+}
 int run_program(int argc,char** argv,StepFunction step,const char* expected_sha256,
                 const char* instruction_map_sha256,std::span<const ModuleExpectation> expected_modules,
                 HotBlockFunction hot_step,std::span<const U32> hot_entries,PageSliceFunction slice_step) {
@@ -3034,7 +3128,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
     if(argc>1)input_paths.emplace_back(argv[1]);
     std::vector<std::filesystem::path> protected_paths=input_paths;
     for(int n=2;n+1<argc;++n)
-        if(std::string_view(argv[n])=="--module")protected_paths.emplace_back(argv[n+1]);
+        if(std::string_view(argv[n])=="--module" || std::string_view(argv[n])=="--guest-symbols")protected_paths.emplace_back(argv[n+1]);
     const auto report_aliases_input=[&] {
         const auto output=std::filesystem::weakly_canonical(report_path);
         return std::any_of(protected_paths.begin(),protected_paths.end(),[&](const auto& path){
@@ -3043,6 +3137,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                                      std::filesystem::equivalent(input,output));
         });
     };
+    std::filesystem::path guest_symbols_path;
     bool running=false;
     const auto fail=[&](const std::exception& error,const GuestFault* fault) {
         // Even failures during option parsing must never turn the diagnostic
@@ -3065,6 +3160,16 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
             if(fault->callback_depth)report+=",\"callback_depth\":"+std::to_string(fault->callback_depth);
             if(!fault->active_api.empty())report+=",\"active_api\":"+quote(fault->active_api);
             if(fault->transfer_sequence)report+=",\"transfer_sequence\":"+std::to_string(fault->transfer_sequence);
+            if(running && process->options.crash_context) {
+                const auto pc=fault->thread_id?fault->guest_pc:process->cpu.eip;
+                report+=",\"guest_symbol\":"+guest_symbol_at(guest_symbols_path,expected_sha256,instruction_map_sha256,pc);
+                report+=",\"guest_stack\":{\"method\":\"x86 EBP chain\",\"return_addresses\":[";
+                for(unsigned index=0;index<fault->guest_frame_count;++index) {
+                    if(index)report+=',';
+                    report+=std::to_string(fault->guest_return_addresses[index]);
+                }
+                report+="]}";
+            }
             report+='}';
         }
         report+="}\n";
@@ -3073,7 +3178,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
         return fault && fault->kind==FaultKind::fast_fail?std::bit_cast<int>(fast_fail_status):2;
     };
     try {
-        if(argc<2)throw std::runtime_error("usage: recompiled_program original.exe [--module helper.dll] [--root data-directory] [--profile-root profile-directory] [--capture-present-dir directory] [--capture-present-every N] [--present-timing csv-file] [--profile-input] [--worker-quantum N] [--budget N] [--wait-budget-ms N] [--guest-processor-count N] [--report report.json] [--trace-api symbol] [--first-hit ADDRESS] [--trace-indirect-site ADDRESS] [--progress-every N] [--diagnostics-ms N] [--run-hot-blocks] [--allow-write] [--allow-registry-write] [--guest-child child.exe compiled-runner.exe]");
+        if(argc<2)throw std::runtime_error("usage: recompiled_program original.exe [--module helper.dll] [--root data-directory] [--profile-root profile-directory] [--capture-present-dir directory] [--capture-present-every N] [--present-timing csv-file] [--profile-input] [--crash-context] [--guest-symbols map.tsv] [--worker-quantum N] [--budget N] [--wait-budget-ms N] [--guest-processor-count N] [--report report.json] [--trace-api symbol] [--first-hit ADDRESS] [--trace-indirect-site ADDRESS] [--progress-every N] [--diagnostics-ms N] [--run-hot-blocks] [--allow-write] [--allow-registry-write] [--guest-child child.exe compiled-runner.exe]");
         ProcessOptions options;options.image_name=std::filesystem::path(argv[1]).filename().string();options.command_line='"'+std::filesystem::path(argv[1]).filename().string()+'"';
         if(const char* fb=std::getenv("WIN2WIN_FALLBACK_INTERPRETER"); fb && fb[0]=='1' && fb[1]=='\0')
             options.fallback_interpreter=true;
@@ -3084,6 +3189,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
             if(arg=="--full-exit-code"){full_exit_code=true;continue;}
             if(arg=="--quiet-report"){quiet_report=true;continue;}
             if(arg=="--profile-input"){profile_input=true;continue;}
+            if(arg=="--crash-context"){options.crash_context=true;continue;}
             if(arg=="--run-hot-blocks"){
                 if(!hot_step || hot_entries.empty())throw std::runtime_error("runner has no generated hot blocks");
                 options.run_hot_blocks=true;continue;
@@ -3111,7 +3217,8 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                 continue;
             }
             if(n+1>=argc)throw std::runtime_error("missing option value");const std::string value=argv[++n];
-            if(arg=="--root")options.data_root=value;else if(arg=="--profile-root")options.profile_root=value;else if(arg=="--capture-present-dir")options.capture_present_dir=value;else if(arg=="--present-timing")options.present_timing_path=value;else if(arg=="--log-missed-seeds")options.missed_seeds_log=value;else if(arg=="--report")report_path=value;else if(arg=="--command-line")options.command_line=value;else if(arg=="--save-snapshot")options.save_snapshot_path=value;else if(arg=="--load-snapshot")options.load_snapshot_path=value;else if(arg=="--snapshot-before-api")options.snapshot_before_api=value;
+            if(arg=="--guest-symbols"){guest_symbols_path=value;options.crash_context=true;}
+            else if(arg=="--root")options.data_root=value;else if(arg=="--profile-root")options.profile_root=value;else if(arg=="--capture-present-dir")options.capture_present_dir=value;else if(arg=="--present-timing")options.present_timing_path=value;else if(arg=="--log-missed-seeds")options.missed_seeds_log=value;else if(arg=="--report")report_path=value;else if(arg=="--command-line")options.command_line=value;else if(arg=="--save-snapshot")options.save_snapshot_path=value;else if(arg=="--load-snapshot")options.load_snapshot_path=value;else if(arg=="--snapshot-before-api")options.snapshot_before_api=value;
             else if(arg=="--hotspot") {
                 const auto eq=value.find('=');
                 if(eq==std::string::npos || eq==0 || eq+1>=value.size())
@@ -3408,7 +3515,50 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
             return 0;
         }
         running=true;
-        const auto result=process->run();
+        U32 result{};
+#if defined(_WIN32) && defined(_MSC_VER)
+        if(options.crash_context && !options.multithreaded) {
+            NativeRunnerFault fault;
+            result=run_with_native_fault_capture(process.get(),&fault);
+            if(fault.code) {
+                // Avoid querying locked runtime internals after a host exception.
+                std::ostringstream crash;
+                MEMORY_BASIC_INFORMATION mapping{};
+                const auto host_base=::VirtualQuery(reinterpret_cast<const void*>(fault.host_pc),
+                    &mapping,sizeof(mapping))?reinterpret_cast<std::uintptr_t>(mapping.AllocationBase):0u;
+                wchar_t module_name[1024]{};
+                const auto module_length=host_base?::GetModuleFileNameW(reinterpret_cast<HMODULE>(host_base),
+                    module_name,DWORD(std::size(module_name))):0u;
+                const auto& snapshot=process->last_crash_guest_context();
+                const auto guest=snapshot.pc?snapshot.pc:process->cpu.eip;
+                crash<<"{\"schema\":\"win2win.native-fault.v1\",\"exception_code\":"<<fault.code
+                     <<",\"host_pc\":"<<quote(hex(fault.host_pc))<<",\"host_module_base\":"<<quote(hex(host_base))
+                     <<",\"host_rva\":"<<(host_base && fault.host_pc>=host_base?quote(hex(fault.host_pc-host_base)):"null")
+                     <<",\"host_module\":"<<(module_length && module_length<std::size(module_name)?
+                         quote_wide(std::u16string_view(reinterpret_cast<const char16_t*>(module_name),module_length)):"null")
+                     <<",\"host_address\":"<<quote(hex(fault.host_address))
+                     <<",\"last_synchronized_guest_pc\":"<<guest
+                     <<",\"guest_symbol\":"<<guest_symbol_at(guest_symbols_path,expected_sha256,instruction_map_sha256,guest)
+                     <<",\"guest_stack\":{\"method\":\"last synchronized x86 EBP chain\",\"return_addresses\":[";
+                for(unsigned index=0;index<snapshot.count;++index) {
+                    if(index)crash<<',';
+                    crash<<snapshot.returns[index];
+                }
+                crash<<"]},\"recent_api_calls\":[";
+                bool first=true;
+                for(const auto& api:process->recent_transfers) {
+                    if(!first)crash<<',';
+                    first=false;crash<<quote(api.api);
+                }
+                crash<<"]}\n";
+                const auto message=crash.str();
+                try{if(!report_path.empty() && !report_aliases_input())write_file(report_path,message);}catch(const std::exception&){}
+                std::cerr<<message<<std::flush;
+                std::_Exit(std::bit_cast<std::int32_t>(fault.code));
+            }
+        } else
+#endif
+        result=process->run();
         if(!options.save_snapshot_path.empty() && options.snapshot_before_api.empty())
             process->save_snapshot(options.save_snapshot_path);
         process->finish_diagnostics();

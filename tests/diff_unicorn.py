@@ -63,6 +63,26 @@ class DiffUnicornTests(unittest.TestCase):
         bad_mem = dict(base, dumps=[{'address': 0x19000000, 'hex': '1122ff44'}])
         self.assertTrue(any('mem@0x19000002' in d for d in diff_unicorn.compare_states(base, bad_mem)))
 
+    def test_compare_states_rejects_incomplete_or_misaddressed_runner_data(self) -> None:
+        oracle = {
+            'ok': True, 'eip': diff_unicorn.SENTINEL, 'regs': [0] * 8,
+            'flags': 0, 'xmm': ['00' * 16] * 8, 'st': [''] * 8,
+            'dumps': [{'address': 0x19000000, 'hex': '11223344'}],
+        }
+        cases = (
+            ({'regs': [0] * 7}, 'regs:'),
+            ({'xmm': ['00' * 16] * 9}, 'xmm:'),
+            ({'st': None}, 'st:'),
+            ({'dumps': []}, 'dumps:'),
+            ({'dumps': [{'address': 0x19001000, 'hex': '11223344'}]}, 'dump address:'),
+            ({'dumps': [{'address': 0x19000000, 'hex': '1122'}]}, 'w2w length=2'),
+            ({'dumps': [{'address': 0x19000000, 'hex': 'not hex'}]}, 'invalid runner bytes'),
+        )
+        for override, reason in cases:
+            with self.subTest(override=override):
+                self.assertTrue(any(reason in diff for diff in
+                                    diff_unicorn.compare_states(oracle, dict(oracle, **override))))
+
     def test_function_results_distinguish_matched_from_incomplete(self) -> None:
         same = {
             'ok': True, 'eip': diff_unicorn.SENTINEL, 'regs': [0] * 8,
@@ -72,7 +92,9 @@ class DiffUnicornTests(unittest.TestCase):
         untranslated = {'ok': False, 'fault_kind': 'untranslated'}
         different = dict(same, regs=[1] * 8)
         oracle_results = [same, same, same, same, unavailable, unavailable, same, same]
-        runner_results = [same, same, same, untranslated, different, same]
+        runner_results = [dict(case, entry=entry) for case, entry in zip(
+            [same, same, same, untranslated, different, same],
+            [0x401000, 0x401000, 0x401004, 0x401004, 0x40100c, 0x40100c], strict=True)]
 
         def run_fixture(command, **kwargs):
             Path(command[-1]).write_text(json.dumps({'cases': runner_results}))
@@ -86,6 +108,12 @@ class DiffUnicornTests(unittest.TestCase):
                 oracle.return_value.run_vector.side_effect = oracle_results
                 report = diff_unicorn.run_differential_test(
                     image, image, [0x401000, 0x401004, 0x401008, 0x40100c], vectors_per_fn=2)
+
+                runner_results[0]['entry'] = 0x401004
+                oracle.return_value.run_vector.side_effect = oracle_results
+                with self.assertRaisesRegex(RuntimeError, 'runner case 0 entry mismatch'):
+                    diff_unicorn.run_differential_test(
+                        image, image, [0x401000, 0x401004, 0x401008, 0x40100c], vectors_per_fn=2)
 
         self.assertEqual(report['functions_matched'], 1)
         fields = ('passed', 'failed', 'untranslated', 'oracle_skipped')

@@ -1,0 +1,58 @@
+{
+  "schema": "win2win.function-reference.v1",
+  "oracle": "Unicorn x86-32 with the real PE32 method and leaf",
+  "image_sha256": "a658ae5870a41a3d4f147e00adae1466a822a7526341c6938e69de14bc295ec5",
+  "module_sha256": [],
+  "cases": [
+    {
+      "entry": 4198400,
+      "eip": 3735941133,
+      "regs": [
+        44,
+        419430656,
+        0,
+        0,
+        419434756,
+        0,
+        0,
+        0
+      ],
+      "dumps": [
+        {
+          "address": 419430656,
+          "hex": "000200190c000000"
+        },
+        {
+          "address": 419434740,
+          "hex": "301040000c00000005104000"
+        }
+      ],
+      "ok": true,
+      "flags": 514,
+      "flags_mask": 2261
+    },
+    {
+      "entry": 4198400,
+      "eip": 4198400,
+      "regs": [
+        0,
+        419627008,
+        0,
+        0,
+        419434752,
+        0,
+        0,
+        0
+      ],
+      "dumps": [
+        {
+          "address": 419434740,
+          "hex": "000000000000000000000000"
+        }
+      ],
+      "ok": false,
+      "fault_kind": "memory",
+      "fault_address": 419627008
+    }
+  ]
+}

@@ -103,6 +103,41 @@ When the address layout would exceed 2,000 generated source groups, Win2Win
 keeps the usual layout and records `"incremental_layout": false` in the
 manifest. Generate a fresh project if a refresh would require that layout.
 
+Run the compatibility preflight before project generation:
+
+```text
+win2win preflight input.exe preflight.json --module helper.dll --com ID3D11Device::CreateBuffer
+```
+
+The report counts implemented, partial, and missing imports and keeps direct
+and delay-loaded entries visible. An implemented classification indicates a
+registered bridge or supplied export. The partial classification identifies
+known factory, loader, or API limitations. COM interface and method
+requirements are checked separately against registered guest handlers. A PE
+import table cannot enumerate calls through runtime vtables. Supply known
+method names with repeatable `--com` arguments.
+
+Generate a project with `--guest-symbols` to emit `guest-symbols.tsv`.
+Look up an original x86 address to find its generated host symbol and exact
+C++ source line, plus the nearest discovered function entry in the same section.
+Use a debug-capable build to set source breakpoints. Optimized
+and fused code can move the machine instruction associated with a line.
+
+Run the translated program with `--report process.json --guest-symbols path/to/guest-symbols.tsv`
+to include a hash-matched symbol and a bounded EBP-chain stack for caught guest
+faults. `--crash-context` enables the same diagnostics without a symbol map.
+The report retains recent API calls. On MSVC Windows builds, single-threaded
+runs also capture main-thread access violations, illegal instructions, and
+integer divide-by-zero exceptions. Native faults report the host exception PC
+and last synchronized guest PC and stack. Crash diagnostics can add overhead.
+Frame-pointer omission can shorten a guest
+stack.
+
+For isolated function correctness checks, use the
+[function replay harness](../tools/function-replay/README.md). It runs the same
+initialized fixture through checked and optimized runners and reports the first
+state or memory difference against a pinned reference.
+
 ## 4. Establish a baseline before fixing anything
 
 Record:

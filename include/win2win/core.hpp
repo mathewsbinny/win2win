@@ -60,7 +60,7 @@ struct LinkedExport {
 std::string pe_module_name(const std::filesystem::path& file);
 LinkedExport resolve_lifted_export(std::span<const LiftedImage> modules,std::string name,std::string symbol);
 std::vector<LiftedImage> plan_module_images(const Image& primary,
-                                            std::span<const std::filesystem::path> paths);
+                                            std::span<const std::filesystem::path> paths,bool validate_bindings=true);
 enum class Flow { normal, call, jump, conditional, ret, stop };
 struct Instruction {
     Address address{};
@@ -120,6 +120,7 @@ struct EmitProjectOptions {
     std::map<Address, SemanticFunctionInfo> semantic_index;
     bool incremental_layout{false};
     bool refresh_project{false};
+    bool guest_symbols{false};
 };
 std::string coverage_json(const Graph& graph,std::span<const CoverageImage> images={});
 void emit_project(const Image& image,const Graph& graph,const std::filesystem::path& output,bool partial=false,

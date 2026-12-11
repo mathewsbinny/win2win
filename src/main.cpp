@@ -56,7 +56,27 @@ void write_report(const std::string& output,std::string_view text) {
 #endif
 }
 
-std::string import_report(const wr::Image& image,std::span<const wr::LiftedImage> modules) {
+struct ImportCoverage {
+    std::string_view status, note;
+};
+ImportCoverage import_coverage(std::string_view dll,std::string_view symbol,wr::Process::ImportSupport support,
+                               bool lifted,bool delay) {
+    using Support=wr::Process::ImportSupport;
+    if(lifted)return {"implemented","statically supplied export"};
+    if(support==Support::missing)return {"missing","no registered bridge or supplied export"};
+    if(delay)return {"partial","delay-load binding depends on the guest loader path"};
+    if((dll=="d3d11.dll" && (symbol=="D3D11CreateDevice" || symbol=="D3D11CreateDeviceAndSwapChain")) ||
+       (dll=="dxgi.dll" && symbol.starts_with("CreateDXGIFactory")) ||
+       (dll=="dinput8.dll" && symbol=="DirectInput8Create") ||
+       (dll=="dsound.dll" && (symbol.starts_with("DirectSoundCreate") || symbol=="#1" || symbol=="#8")))
+        return {"partial","factory exposes a bounded guest COM interface and method surface"};
+    if(dll=="dbghelp.dll" && symbol=="StackWalk64")return {"partial","x86 frame-pointer format only"};
+    if(dll=="kernel32.dll" && symbol=="GetProcAddress")return {"partial","late-bound symbols need runtime evidence"};
+    return {"implemented","registered bridge"};
+}
+
+std::string import_report(const wr::Image& image,std::span<const wr::LiftedImage> modules,
+                          bool preflight=false,const std::set<std::string>& com_requests={}) {
     // Inspect the same registry used by generated programs, before loading a
     // guest image can install unresolved placeholders. No guest code executes.
     const wr::Process registry([](wr::Cpu&, wr::Memory&, std::uint64_t&) { return false; });
@@ -70,17 +90,26 @@ std::string import_report(const wr::Image& image,std::span<const wr::LiftedImage
     report << "{\"schema\":\"win2win.imports.v1\",\"input_sha256\":"
            << wr::quote(wr::sha256(image.bytes)) << ",\"host\":" << wr::quote(host);
     std::set<std::string> supplied;
+    std::map<std::string_view,std::size_t> counts{{"implemented",0},{"partial",0},{"missing",0}};
+    std::set<std::string> com_factories;
     for(const auto& module:modules)supplied.insert(module.name);
     const auto emit=[&](const wr::Import& entry,std::optional<wr::Address> initial_target,bool& first) {
         const auto symbol = entry.ordinal ? "#" + std::to_string(*entry.ordinal) : entry.name;
         auto support = registry.import_support(entry.dll, symbol);
         const auto module=wr::pe_module_name(entry.dll);
         std::optional<wr::LinkedExport> lifted;
+        std::string binding_error;
         if(supplied.contains(module)) {
-            lifted=wr::resolve_lifted_export(modules,module,symbol);
-            support=lifted->target.executable?Support::function:Support::data;
+            try {
+                lifted=wr::resolve_lifted_export(modules,module,symbol);
+                support=lifted->target.executable?Support::function:Support::data;
+            } catch(const std::runtime_error& error) {
+                if(!preflight)throw;
+                support=Support::missing;
+                binding_error=error.what();
+            }
         }
-        const auto kind=lifted?"lifted":initial_target?"unbundled_delay":
+        const auto kind=lifted?"lifted":!binding_error.empty()?"unresolved_lifted_export":initial_target?"unbundled_delay":
             support!=Support::missing?"registered_bridge":"missing";
         if (!first) report << ',';
         first = false;
@@ -91,6 +120,18 @@ std::string import_report(const wr::Image& image,std::span<const wr::LiftedImage
                << ",\"support\":"
                << wr::quote(support == Support::data ? "data" : support == Support::function ? "function" : "missing");
         if(!modules.empty())report<<",\"binding\":"<<wr::quote(kind);
+        if(preflight) {
+            const auto coverage=import_coverage(module,symbol,support,lifted.has_value(),initial_target.has_value());
+            ++counts.at(coverage.status);
+            report<<",\"compatibility\":"<<wr::quote(std::string(coverage.status))<<",\"compatibility_note\":"<<wr::quote(std::string(coverage.note));
+            if((module=="d3d11.dll" && symbol.starts_with("D3D11Create")) ||
+               (module=="dxgi.dll" && symbol.starts_with("CreateDXGIFactory")) ||
+               (module=="dinput8.dll" && symbol=="DirectInput8Create") ||
+               (module=="dsound.dll" && (symbol.starts_with("DirectSoundCreate") || symbol=="#1" || symbol=="#8")) ||
+               (module=="ole32.dll" && (symbol=="CoCreateInstance" || symbol=="CoGetClassObject")))
+                com_factories.insert(module+"!"+symbol);
+        }
+        if(!binding_error.empty())report<<",\"binding_error\":"<<wr::quote(binding_error);
         if(initial_target)report<<",\"initial_target\":"<<*initial_target;
         if(lifted)report<<",\"target_module\":"<<wr::quote(lifted->modules.back())
                         <<",\"target_address\":"<<lifted->target.address;
@@ -119,6 +160,26 @@ std::string import_report(const wr::Image& image,std::span<const wr::LiftedImage
             report<<'}';
         }
         report<<']';
+    }
+    if(preflight) {
+        report<<",\"compatibility_totals\":{\"implemented\":"<<counts.at("implemented")
+              <<",\"partial\":"<<counts.at("partial")<<",\"missing\":"<<counts.at("missing")
+              <<"},\"com\":{\"factory_imports\":[";
+        bool first=true;
+        for(const auto& factory:com_factories) {
+            if(!first)report<<',';
+            first=false;report<<wr::quote(factory);
+        }
+        report<<"],\"dynamic_usage\":\"requires evidence\",\"requirements\":[";
+        first=true;
+        for(const auto& name:com_requests) {
+            if(!first)report<<',';
+            first=false;
+            report<<"{\"name\":"<<wr::quote(name)
+                  <<",\"kind\":"<<wr::quote(name.find("::")==std::string::npos?"interface":"method")
+                  <<",\"status\":"<<wr::quote(registry.has_com_registration(name)?"registered":"unresolved")<<'}';
+        }
+        report<<"]}";
     }
     report << "}\n";
     return report.str();
@@ -238,17 +299,23 @@ int main(int argc,char** argv) {
         if(_setmode(_fileno(stdout),_O_BINARY)==-1)throw std::runtime_error("cannot set binary stdout");
 #endif
         if(argc==2 && std::string(argv[1])=="--version"){std::cout<<"Win2Win 0.2.0-runtime-experimental (Zydis 4.1.1)\n";return 0;}
-        if(argc<3){std::cerr<<"usage: win2win analyze|cfg|lift|dump-image|coverage|imports|project <input.exe> [output] [--entry 0xVA] [--max-instructions N] [--name identifier] [--entry-only] [--discover-object-tables] [--seed 0xVA] [--seed-file path] [--hot-block 0xVA] [--fast-x87-entry 0xVA] [--incremental-layout] [--refresh-project] [--trap-unsupported] [--module helper.dll]\n";return 2;}
+        if(argc<3){std::cerr<<"usage: win2win analyze|cfg|lift|dump-image|coverage|imports|preflight|project <input.exe> [output] [--entry 0xVA] [--max-instructions N] [--name identifier] [--entry-only] [--discover-object-tables] [--seed 0xVA] [--seed-file path] [--hot-block 0xVA] [--fast-x87-entry 0xVA] [--incremental-layout] [--refresh-project] [--trap-unsupported] [--module helper.dll]\n";return 2;}
         const std::string command=argv[1];
-        if(command!="analyze" && command!="cfg" && command!="lift" && command!="dump-image" && command!="coverage" && command!="imports" && command!="project")throw std::runtime_error("unknown command");
+        if(command!="analyze" && command!="cfg" && command!="lift" && command!="dump-image" && command!="coverage" && command!="imports" && command!="preflight" && command!="project")throw std::runtime_error("unknown command");
         const auto image=wr::Image::load(argv[2]);auto entry=image.entry;std::uint32_t budget=1000000;bool image_roots=true,partial=false,object_tables=false,data_tables=false,rtti_tables=false,prologues=false;
         wr::EmitProjectOptions project_options{};
         std::string output,name="recompiled";std::set<wr::Address> seeds,hot_entries;
         std::vector<std::filesystem::path> module_paths;
+        std::set<std::string> com_requests;
         for(int n=3;n<argc;++n) {
             const std::string arg=argv[n];
-            if(command=="imports" && arg.starts_with("--") && arg!="--module")
-                throw std::runtime_error("usage: win2win imports <input.exe> [output.json] [--module helper.dll]");
+            if(arg=="--com" && command=="preflight") {
+                if(++n>=argc || std::string_view(argv[n]).starts_with("--"))
+                    throw std::runtime_error("--com requires an interface or Interface::Method");
+                com_requests.insert(argv[n]);continue;
+            }
+            if((command=="imports" || command=="preflight") && arg.starts_with("--") && arg!="--module")
+                throw std::runtime_error("imports and preflight accept --module. Use --com Interface::Method with preflight.");
             if(arg=="--trap-unsupported"){partial=true;continue;}
             if(arg=="--entry-only"){image_roots=false;continue;}
             if(arg=="--discover-object-tables"){object_tables=true;continue;}
@@ -267,6 +334,10 @@ int main(int argc,char** argv) {
             if(arg=="--incremental-layout"){
                 if(command!="project")throw std::runtime_error("--incremental-layout requires project");
                 project_options.incremental_layout=true;continue;
+            }
+            if(arg=="--guest-symbols"){
+                if(command!="project")throw std::runtime_error("--guest-symbols requires project");
+                project_options.guest_symbols=true;continue;
             }
             if(arg=="--refresh-project"){
                 if(command!="project")throw std::runtime_error("--refresh-project requires project");
@@ -311,7 +382,7 @@ int main(int argc,char** argv) {
             if(std::any_of(module_paths.begin(),module_paths.end(),aliases))
                 throw std::runtime_error("refusing to overwrite an input module");
         }
-        if(!module_paths.empty() && command!="project" && command!="coverage" && command!="imports")
+        if(!module_paths.empty() && command!="project" && command!="coverage" && command!="imports" && command!="preflight")
             throw std::runtime_error("--module is supported by project, coverage, and imports");
         if(command=="dump-image") {
             if(output.empty())throw std::runtime_error("dump-image needs an output path");
@@ -319,9 +390,9 @@ int main(int argc,char** argv) {
         }
         if(command=="analyze") {const auto text=image.json()+"\n";write_report(output,text);return 0;}
         if(command=="project" && output.empty())throw std::runtime_error("project requires an output directory");
-        const auto modules=wr::plan_module_images(image,module_paths);
-        if(command=="imports") {
-            write_report(output,import_report(image,modules));
+        const auto modules=wr::plan_module_images(image,module_paths,command!="preflight");
+        if(command=="imports" || command=="preflight") {
+            write_report(output,import_report(image,modules,command=="preflight",com_requests));
             return 0;
         }
         auto primary_seeds=seeds;

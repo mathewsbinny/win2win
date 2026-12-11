@@ -73,6 +73,38 @@ class Frontend(unittest.TestCase):
                 ])
         self.assertEqual(json.loads(self.invoke('imports', make_pe(b'\xc3')).stdout)['imports'], [])
         self.invoke('imports', make_pe(b'\xc3'), '--entry-only', expected=1)
+    def test_preflight_reports_partial_imports_and_separate_com_requirements(self):
+        image = with_imports(b'\xc3')
+        image[0x460:0x480] = b'D3D11.dll\0'.ljust(32, b'\0')
+        image[0x4c2:0x4e2] = b'D3D11CreateDevice\0'.ljust(32, b'\0')
+        result = self.invoke('preflight', image, '--com', 'ID3D11Device::CreateBuffer',
+                             '--com', 'IUnknownFuture::Missing')
+        report = json.loads(result.stdout)
+        self.assertEqual(report['compatibility_totals']['missing'], 1 if sys.platform == 'win32' else 2)
+        self.assertEqual(report['imports'][0]['compatibility'], 'partial' if sys.platform == 'win32' else 'missing')
+        self.assertEqual(report['com']['factory_imports'], ['d3d11.dll!D3D11CreateDevice'])
+        methods = {row['name']: row['status'] for row in report['com']['requirements']}
+        self.assertEqual(methods['IUnknownFuture::Missing'], 'unresolved')
+        self.assertEqual(methods['ID3D11Device::CreateBuffer'], 'registered' if sys.platform == 'win32' else 'unresolved')
+
+    def test_guest_symbols_point_to_exact_generated_cases(self):
+        image = make_pe(bytes.fromhex('31c0 c3'))
+        for name, options in (('page', ()), ('function', ('--function-lift', '--fast-codegen'))):
+            with self.subTest(name=name):
+                project = self.path / name
+                self.invoke('project', image, project, '--guest-symbols', *options)
+                lines = (project / 'guest-symbols.tsv').read_text().splitlines()
+                manifest = json.loads((project / 'manifest.json').read_text())
+                self.assertEqual(lines[0].split('\t')[2], manifest['instruction_map_sha256'])
+                self.assertEqual(len(lines), 4)
+                for index, row in enumerate(lines[2:]):
+                    pc, entry, symbol, file, line_number = row.split('\t')
+                    self.assertEqual(pc, hex(0x401000 + 2 * index))
+                    self.assertEqual(entry, hex(0x401000))
+                    self.assertTrue(symbol)
+                    source = (project / file).read_text().splitlines()
+                    self.assertTrue(source[int(line_number) - 1].startswith(f'case {pc}u:'))
+
     def test_import_termination(self):
         b=with_imports(b'\xc3');put32(b,0x98+100+8,20);self.invoke('analyze',b,expected=1)
 
@@ -548,6 +580,37 @@ class Frontend(unittest.TestCase):
         data[0x10]=1
         graph = json.loads(self.invoke('cfg',make_pe(code,data)).stdout)
         self.assertEqual(graph['recovered_tables'],[])
+
+    def test_jump_table_with_constant_register_guard(self):
+        # mov edx,1; push esi; cmp eax,edx; ja default; jmp [eax*4+table].
+        code = bytes.fromhex('ba01000000 56 39d0 7716 ff248500204000').ljust(0x20, b'\xcc') + b'\xc3' * 3
+        data = bytearray(8)
+        put32(data, 0, 0x401021)
+        put32(data, 4, 0x401022)
+        graph = json.loads(self.invoke('cfg', make_pe(code, data)).stdout)
+        self.assertEqual([(table['branch'], table['targets']) for table in graph['recovered_tables']],
+                         [(0x40100a, [0x401021, 0x401022])])
+        bypass = json.loads(self.invoke('cfg', make_pe(code, data), '--seed', '0x401006').stdout)
+        self.assertEqual(bypass['recovered_tables'], [])
+
+    def test_jump_table_with_register_save_after_byte_remap(self):
+        data = bytearray(0x13)
+        put32(data, 0, 0x401021)
+        put32(data, 8, 0x401022)
+        data[0x10:] = bytes((2, 0, 2))
+        prefix = bytes.fromhex('83f802 771b 0fb68810204000')
+        jump = bytes.fromhex('ff248d00204000')
+        def image(gap):
+            return make_pe((prefix + gap + jump).ljust(0x20, b'\xcc') + b'\xc3' * 3, data)
+
+        saves = bytes.fromhex('56 57')
+        graph = json.loads(self.invoke('cfg', image(saves)).stdout)
+        self.assertEqual([(table['branch'], table['targets']) for table in graph['recovered_tables']],
+                         [(0x40100e, [0x401021, 0x401022])])
+        for gap, seeds in ((saves, ('--seed', '0x40100c')), (bytes.fromhex('b101'), ())):
+            with self.subTest(gap=gap, seeds=seeds):
+                graph = json.loads(self.invoke('cfg', image(gap), *seeds).stdout)
+                self.assertEqual(graph['recovered_tables'], [])
 
     def test_jump_table_is_only_a_candidate(self):
         j=self.cfg('ff248580204000');self.assertEqual(j['jump_table_candidates'],[0x401000]);self.assertEqual(len(j['instructions']),1)

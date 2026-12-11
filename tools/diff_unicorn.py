@@ -353,6 +353,16 @@ def compare_states(uc_res: dict[str, Any], w2w_res: dict[str, Any]) -> list[str]
     if not w2w_res.get('ok'):
         diffs.append(f"win2win fault: {w2w_res.get('fault_kind')} {w2w_res.get('error')}")
         return diffs
+    for field, expected in (('regs', len(GPR_NAMES)), ('xmm', 8), ('st', 8),
+                            ('dumps', len(uc_res['dumps']))):
+        if field == 'st' and field not in uc_res:
+            continue
+        returned = w2w_res.get(field)
+        if not isinstance(returned, list) or len(returned) != expected:
+            actual = len(returned) if isinstance(returned, list) else 'missing or invalid'
+            diffs.append(f'{field}: expected {expected} values, runner returned {actual}')
+    if diffs:
+        return diffs
     if uc_res['eip'] != w2w_res['eip']:
         diffs.append(f"eip: uc=0x{uc_res['eip']:08x} w2w=0x{w2w_res['eip']:08x}")
     for name, uv, wv in zip(GPR_NAMES, uc_res['regs'], w2w_res['regs']):
@@ -372,10 +382,25 @@ def compare_states(uc_res: dict[str, Any], w2w_res: dict[str, Any]) -> list[str]
             if us and us != ws:
                 diffs.append(f'st{idx}: uc={us} w2w={ws}')
     for ud, wd in zip(uc_res['dumps'], w2w_res['dumps']):
-        if ud['hex'] != wd['hex']:
+        if not isinstance(wd, dict):
+            diffs.append(f"mem@0x{ud['address']:08x}: invalid runner dump")
+            continue
+        if ud['address'] != wd.get('address'):
+            diffs.append(f"dump address: uc=0x{ud['address']:08x} w2w={wd.get('address')!r}")
+            continue
+        if ud['hex'] != wd.get('hex'):
             ub = bytes.fromhex(ud['hex'])
-            wb = bytes.fromhex(wd['hex'])
-            first = next((i for i, (a, b) in enumerate(zip(ub, wb)) if a != b), 0)
+            try:
+                wb = bytes.fromhex(wd.get('hex', ''))
+            except (TypeError, ValueError):
+                diffs.append(f"mem@0x{ud['address']:08x}: invalid runner bytes")
+                continue
+            if len(ub) != len(wb):
+                diffs.append(f"mem@0x{ud['address']:08x}: uc length={len(ub)} w2w length={len(wb)}")
+                continue
+            if ub == wb:
+                continue
+            first = next(i for i, (a, b) in enumerate(zip(ub, wb)) if a != b)
             diffs.append(
                 f"mem@0x{ud['address'] + first:08x}: "
                 f"uc=0x{ub[first]:02x} w2w=0x{wb[first]:02x}"
@@ -507,6 +532,9 @@ def run_differential_test(
     failures: list[dict[str, Any]] = []
     untranslated_skipped = 0
     for idx, (vec, ures, wres) in enumerate(zip(runnable_vectors, uc_results, w2w_cases)):
+        if wres.get('entry') != vec['entry']:
+            raise RuntimeError(
+                f"runner case {idx} entry mismatch: expected 0x{vec['entry']:08x}, got {wres.get('entry')!r}")
         function = function_results[vec['entry']]
         if not wres.get('ok') and wres.get('fault_kind') == 'untranslated':
             untranslated_skipped += 1
