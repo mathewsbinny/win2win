@@ -1,0 +1,37 @@
+#pragma once
+#include "win2win/core.hpp"
+
+namespace wr {
+struct BatchInstruction {
+    Address pc{};
+    unsigned size{};
+};
+
+struct BatchEdge {
+    Address from{};
+    std::optional<Address> to;
+    unsigned kind{},detail{};
+    auto operator<=>(const BatchEdge&) const = default;
+};
+
+struct BatchLedger {
+    std::vector<BatchInstruction> instructions;
+    std::vector<BatchEdge> edges;
+    std::set<Address> roots,open,resolved;
+    std::set<std::pair<Address,Address>> switch_pairs;
+    std::vector<std::string> diagnostics;
+    bool budget_exhausted{};
+};
+
+using BatchStrings=std::map<std::string,unsigned>;
+BatchLedger capture_indirect_ledger(const Graph& graph,BatchStrings& strings);
+
+struct BatchVerification {
+    bool accepted{};
+    std::string report;
+};
+
+BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& trial,
+                                       BatchStrings& strings,const std::set<Address>& protected_pcs,
+                                       std::string_view input_sha256);
+}

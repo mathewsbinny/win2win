@@ -1,0 +1,579 @@
+#include "win2win/indirect.hpp"
+#include "win2win/call_summary.hpp"
+#include "win2win/hash.hpp"
+
+#include <algorithm>
+#include <iterator>
+#include <limits>
+#include <sstream>
+#include <tuple>
+
+namespace wr {
+namespace {
+enum class Stage { target, table, receiver };
+struct ValueLocation {
+    ZydisRegister reg{};
+    std::optional<std::int64_t> stack;
+};
+struct Definition { Address pc; std::string_view role; std::string_view operation; };
+struct TableCandidate { Address store, table, target; };
+struct Path {
+    Address pc{};
+    ValueLocation value{};
+    Stage stage{Stage::target};
+    std::optional<std::int64_t> slot;
+    std::optional<Address> absolute_slot;
+    std::vector<Address> visited, branches;
+    std::vector<Definition> definitions;
+    std::optional<TableCandidate> candidate;
+};
+struct Result { Path path; Address at{}; std::string_view blocker; };
+
+using Incoming = std::vector<const Edge*>;
+using CalleeSummaries = std::map<Address,std::optional<CalleeSummary>>;
+constexpr unsigned instruction_limit=80, path_limit=64, state_limit=512;
+
+ZydisRegister whole(ZydisRegister reg) {
+    return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LEGACY_32,reg);
+}
+
+bool writes(const Instruction& i,ZydisRegister reg) {
+    for(const auto& operand:std::span(i.operands).first(i.decoded.operand_count))
+        if(operand.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+           (operand.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) && whole(operand.reg.value)==reg)return true;
+    return false;
+}
+
+bool reg32(const ZydisDecodedOperand& operand) {
+    return operand.type==ZYDIS_OPERAND_TYPE_REGISTER && operand.size==32;
+}
+
+bool flat_memory(const Instruction& i,const ZydisDecodedOperand& operand) {
+    return i.decoded.address_width==32 && operand.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+        operand.mem.segment!=ZYDIS_REGISTER_FS && operand.mem.segment!=ZYDIS_REGISTER_GS;
+}
+
+bool stack_operand(const Instruction& i,const ZydisDecodedOperand& operand) {
+    return flat_memory(i,operand) && operand.mem.index==ZYDIS_REGISTER_NONE &&
+        (operand.mem.base==ZYDIS_REGISTER_ESP || operand.mem.base==ZYDIS_REGISTER_EBP);
+}
+
+std::string_view role(Stage stage) {
+    switch(stage) {
+        case Stage::target:return "target";
+        case Stage::table:return "vtable";
+        case Stage::receiver:return "receiver";
+    }
+    return "target";
+}
+
+bool predecessor(std::string_view kind) {
+    return kind=="fallthrough" || kind=="branch_taken" || kind=="branch_not_taken" ||
+           kind=="jump_direct" || kind=="call_continuation" ||
+           kind=="jump_table_static" || kind=="jump_table_incode";
+}
+
+auto incoming_at(const Incoming& incoming,Address pc) {
+    const auto first=std::lower_bound(incoming.begin(),incoming.end(),pc,
+        [](const Edge* edge,Address address){return *edge->to<address;});
+    const auto last=std::upper_bound(first,incoming.end(),pc,
+        [](Address address,const Edge* edge){return address<*edge->to;});
+    return std::pair(first,last);
+}
+
+const CalleeSummary* summarize(const Graph& graph,CalleeSummaries& summaries,const Instruction& call) {
+    if(!call.target || call.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR ||
+       call.decoded.operand_width!=32)return nullptr;
+    const auto [position,inserted]=summaries.try_emplace(*call.target);
+    if(inserted)position->second=summarize_direct_callee(graph,*call.target);
+    return position->second?&*position->second:nullptr;
+}
+
+std::optional<Address> word(const Image& image,Address address) {
+    const auto offset=image.offset(address,4);
+    if(!offset)return {};
+    Address result=0;
+    for(unsigned n=0;n<4;++n)result|=Address(image.bytes[*offset+n])<<(n*8);
+    return result;
+}
+
+std::optional<TableCandidate> candidate(const Image& image,Address store,Address table,
+                                         std::optional<std::int64_t> slot) {
+    if(!slot)return {};
+    const auto address=std::int64_t(table)+*slot;
+    if(address<0 || address>UINT32_MAX)return {};
+    const auto target=word(image,Address(address));
+    if(!target || image.code(*target).empty())return {};
+    return TableCandidate{store,table,*target};
+}
+
+const Instruction* local_field_store(const Graph& graph,const Incoming& incoming,
+                                     Address pc,const ZydisDecodedOperand& field) {
+    for(unsigned depth=0;depth<24;++depth) {
+        if(graph.roots.contains(pc) || graph.function_candidates.contains(pc))return nullptr;
+        const auto [first,last]=incoming_at(incoming,pc);
+        if(first==last || std::next(first)!=last || (*first)->kind!="fallthrough")return nullptr;
+        const auto& i=graph.instructions.at((*first)->from);
+        if(i.flow!=Flow::normal || writes(i,field.mem.base))return nullptr;
+        for(const auto& operand:std::span(i.operands).first(i.decoded.operand_count)) {
+            if(operand.type!=ZYDIS_OPERAND_TYPE_MEMORY || !(operand.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))continue;
+            const auto& src=i.operands[1];
+            if(&operand==&i.operands[0] && i.decoded.mnemonic==ZYDIS_MNEMONIC_MOV &&
+               flat_memory(i,operand) && operand.size==32 && operand.mem.index==ZYDIS_REGISTER_NONE &&
+               operand.mem.base==field.mem.base && operand.mem.disp.value==field.mem.disp.value &&
+               (reg32(src) || (src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && !src.imm.is_relative)))return &i;
+            return nullptr;
+        }
+        pc=i.address;
+    }
+    return nullptr;
+}
+
+// Follow a unique local receiver chain to a table install. An intervening
+// unknown writer or changed base invalidates the candidate.
+std::optional<TableCandidate> local_table_store(const Image& image,const Graph& graph,const Incoming& incoming,
+    Address pc,const ZydisDecodedOperand& field,std::optional<std::int64_t> slot) {
+    auto base=field.mem.base;
+    const auto offset=field.mem.disp.value;
+    for(unsigned depth=0;depth<24;++depth) {
+        if(graph.roots.contains(pc) || graph.function_candidates.contains(pc))return {};
+        const auto [first,last]=incoming_at(incoming,pc);
+        if(first==last || std::next(first)!=last)return {};
+        const auto& edge=**first;
+        const auto& i=graph.instructions.at(edge.from);
+        pc=i.address;
+        if(edge.kind=="call_continuation" && i.target &&
+           i.decoded.operand_width==32 && i.decoded.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR) {
+            const auto summary=summarize_direct_callee(graph,*i.target);
+            if(!summary || summary->modified.contains(base))return {};
+            for(auto write=summary->field_writes.rbegin();write!=summary->field_writes.rend();++write) {
+                if(write->entry_base!=base)return {};
+                const auto begin=std::int64_t(write->displacement);
+                if(begin+4<=offset || begin>=offset+4)continue;
+                if(begin==offset && write->literal)return candidate(image,write->instruction,*write->literal,slot);
+                return {};
+            }
+            continue;
+        }
+        if(edge.kind!="fallthrough" || i.flow!=Flow::normal)return {};
+        const auto& dst=i.operands[0];
+        const auto& src=i.operands[1];
+        if(writes(i,base)) {
+            if(i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOV || !reg32(dst) || dst.reg.value!=base)return {};
+            if(reg32(src))base=src.reg.value;
+            else if(flat_memory(i,src) && src.size==32 && src.mem.index==ZYDIS_REGISTER_NONE &&
+                    src.mem.base!=ZYDIS_REGISTER_NONE && !stack_operand(i,src)) {
+                const auto* store=local_field_store(graph,incoming,i.address,src);
+                if(!store || !reg32(store->operands[1]))return {};
+                base=store->operands[1].reg.value;
+                pc=store->address;
+            } else return {};
+            continue;
+        }
+        for(const auto& operand:std::span(i.operands).first(i.decoded.operand_count)) {
+            if(operand.type!=ZYDIS_OPERAND_TYPE_MEMORY || !(operand.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))continue;
+            if(&operand==&dst && i.decoded.mnemonic==ZYDIS_MNEMONIC_MOV &&
+               flat_memory(i,operand) && operand.size==32 && operand.mem.index==ZYDIS_REGISTER_NONE &&
+               operand.mem.base==base && operand.mem.disp.value==offset &&
+               src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && !src.imm.is_relative)
+                return candidate(image,i.address,Address(src.imm.value.u),slot);
+            return {};
+        }
+    }
+    return {};
+}
+
+std::string_view source_value(const Image& image,const Graph& graph,const Incoming& incoming,
+    Path& path,const Instruction& i,const ZydisDecodedOperand& source) {
+    if(reg32(source)) {
+        path.definitions.push_back({i.address,role(path.stage),"register_copy"});
+        path.value={source.reg.value,{}};
+        return {};
+    }
+    if(source.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && !source.imm.is_relative) {
+        path.definitions.push_back({i.address,role(path.stage),"immediate"});
+        if(path.stage==Stage::table)path.candidate=candidate(image,i.address,Address(source.imm.value.u),path.slot);
+        return "literal_definition";
+    }
+    if(!flat_memory(i,source) || source.size!=32)return "unmodeled_definition";
+    if(stack_operand(i,source)) {
+        path.definitions.push_back({i.address,role(path.stage),"stack_load"});
+        path.value={source.mem.base,source.mem.disp.value};
+        return {};
+    }
+    if(source.mem.index!=ZYDIS_REGISTER_NONE)return "indexed_memory_load";
+    if(source.mem.base==ZYDIS_REGISTER_NONE) {
+        path.definitions.push_back({i.address,role(path.stage),"absolute_pointer_load"});
+        path.absolute_slot=Address(source.mem.disp.value);
+        return "absolute_memory_value_unproved";
+    }
+    if(path.stage==Stage::receiver) {
+        path.definitions.push_back({i.address,role(path.stage),"object_field_load"});
+        const auto* store=local_field_store(graph,incoming,i.address,source);
+        if(!store)return "object_field_reaching_writes_unproved";
+        path.pc=store->address;
+        path.definitions.push_back({store->address,role(path.stage),"object_field_store"});
+        return source_value(image,graph,incoming,path,*store,store->operands[1]);
+    }
+    if(path.stage==Stage::target) {
+        path.definitions.push_back({i.address,"target","method_pointer_load"});
+        path.slot=source.mem.disp.value;
+        path.stage=Stage::table;
+    } else {
+        path.definitions.push_back({i.address,"vtable","receiver_field_load"});
+        path.candidate=local_table_store(image,graph,incoming,i.address,source,path.slot);
+        path.stage=Stage::receiver;
+    }
+    path.value={source.mem.base,{}};
+    return {};
+}
+
+std::string_view follow(const Image& image,const Graph& graph,const Incoming& incoming,Path& path,const Instruction& i) {
+    const auto& dst=i.operands[0];
+    const auto& src=i.operands[1];
+    const auto op=i.decoded.mnemonic;
+    if(!path.value.stack) {
+        if(!writes(i,path.value.reg))return {};
+        if(op==ZYDIS_MNEMONIC_MOV && reg32(dst) && dst.reg.value==path.value.reg)
+            return source_value(image,graph,incoming,path,i,src);
+        path.definitions.push_back({i.address,role(path.stage),"register_write"});
+        return "unmodeled_register_write";
+    }
+
+    const auto base=path.value.reg;
+    auto offset=*path.value.stack;
+    // Normalize constant ESP changes while walking back. A PUSH writes its
+    // new top-of-stack; a POP may also write an explicit memory destination.
+    if(base==ZYDIS_REGISTER_ESP && op==ZYDIS_MNEMONIC_PUSH && i.decoded.operand_width==32 &&
+       i.decoded.stack_width==32) {
+        if(offset==0)return source_value(image,graph,incoming,path,i,dst);
+        if(offset<4 && offset>-4)return "partial_stack_overlap";
+        path.value.stack=offset-4;
+        return {};
+    }
+    if(base==ZYDIS_REGISTER_ESP && writes(i,base)) {
+        if((op==ZYDIS_MNEMONIC_ADD || op==ZYDIS_MNEMONIC_SUB) && reg32(dst) &&
+           dst.reg.value==base && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            const auto delta=std::int64_t(std::int32_t(src.imm.value.u));
+            offset+=op==ZYDIS_MNEMONIC_ADD?delta:-delta;
+            path.value.stack=offset;
+            return {};
+        }
+        return "stack_base_change_unproved";
+    }
+    if(writes(i,base))return "stack_base_change_unproved";
+    for(const auto& operand:std::span(i.operands).first(i.decoded.operand_count)) {
+        if(operand.type!=ZYDIS_OPERAND_TYPE_MEMORY || !(operand.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))continue;
+        if(!stack_operand(i,operand) || operand.mem.base!=base || !operand.size || (operand.size%8))
+            return "memory_write_alias_unproved";
+        const auto start=operand.mem.disp.value,end=start+operand.size/8;
+        if(end<=offset || start>=offset+4)continue;
+        if(&operand!=&dst || start!=offset || operand.size!=32 || op!=ZYDIS_MNEMONIC_MOV)
+            return "partial_stack_overlap";
+        path.definitions.push_back({i.address,role(path.stage),"stack_store"});
+        return source_value(image,graph,incoming,path,i,src);
+    }
+    return {};
+}
+
+std::vector<Result> explain(const Image& image,const Graph& graph,const Incoming& incoming,
+                            CalleeSummaries& summaries,const Instruction& site) {
+    Path initial;
+    initial.pc=site.address;
+    std::vector<Result> results;
+    const auto& operand=site.operands[0];
+    if(reg32(operand))initial.value={operand.reg.value,{}};
+    else if(const auto blocker=source_value(image,graph,incoming,initial,site,operand);!blocker.empty())
+        return {{std::move(initial),site.address,blocker}};
+
+    std::vector<Path> work;
+    work.push_back(std::move(initial));
+    unsigned states=0;
+    while(!work.empty()) {
+        auto path=std::move(work.back());
+        work.pop_back();
+        const auto pc=path.pc;
+        const auto stop=[&](Address at,std::string_view blocker) {
+            results.push_back({std::move(path),at,blocker});
+        };
+        if(++states>state_limit || results.size()+work.size()>=path_limit) {
+            stop(pc,"path_limit");
+            work.clear();
+            break;
+        }
+        if(path.visited.size()>=instruction_limit) {stop(pc,"instruction_limit");continue;}
+        if(std::find(path.visited.begin(),path.visited.end(),pc)!=path.visited.end()) {
+            stop(pc,"loop_requires_fixed_point");continue;
+        }
+        path.visited.push_back(pc);
+        const auto [first,last]=incoming_at(incoming,pc);
+        const bool root=graph.roots.contains(pc);
+        if(root)results.push_back({path,pc,"entry_state_unproved"});
+        if(first==last) {
+            if(!root)stop(pc,"missing_predecessor");
+            continue;
+        }
+        for(auto it=first;it!=last;++it) {
+            if(work.size()+results.size()+1>=path_limit) {
+                stop(pc,"path_limit");
+                break;
+            }
+            const auto& edge=**it;
+            auto next=path;
+            if(std::next(first)!=last || edge.kind!="fallthrough")next.branches.push_back(edge.from);
+            if(!predecessor(edge.kind) || !graph.instructions.contains(edge.from)) {
+                results.push_back({std::move(next),edge.from,"incoming_transfer_unproved"});
+                continue;
+            }
+            const auto& i=graph.instructions.at(edge.from);
+            if(edge.kind=="call_continuation") {
+                const auto* summary=summarize(graph,summaries,i);
+                if(summary && summary->field_writes.empty() && !next.value.stack && next.value.reg==ZYDIS_REGISTER_EAX &&
+                   (summary->returned_literal || summary->returned_absolute_slot)) {
+                    const auto& definition=graph.instructions.at(summary->return_definition);
+                    const auto blocker=source_value(image,graph,incoming,next,definition,definition.operands[1]);
+                    results.push_back({std::move(next),definition.address,blocker});
+                    continue;
+                }
+                const bool esp_slot=next.value.reg==ZYDIS_REGISTER_ESP && next.value.stack && *next.value.stack>=0;
+                const bool safe_value=summary && summary->field_writes.empty() && next.value.reg!=ZYDIS_REGISTER_ESP &&
+                    !summary->modified.contains(next.value.reg) && !next.value.stack;
+                if(safe_value || (esp_slot && summary && summary->field_writes.empty())) {
+                    if(esp_slot)*next.value.stack+=summary->stack_pop_bytes;
+                    next.definitions.push_back({i.address,role(next.stage),
+                        esp_slot?"callee_stack_cleanup":"callee_preserves_register"});
+                    next.pc=i.address;
+                    work.push_back(std::move(next));
+                    continue;
+                }
+                const auto blocker=next.value.stack?"call_may_alias_stack":"call_clobber_unproved";
+                results.push_back({std::move(next),i.address,blocker});
+                continue;
+            }
+            next.pc=i.address;
+            const auto blocker=follow(image,graph,incoming,next,i);
+            if(!blocker.empty()) {
+                const auto at=next.pc;
+                results.push_back({std::move(next),at,blocker});
+                continue;
+            }
+            work.push_back(std::move(next));
+        }
+    }
+    return results;
+}
+
+void write_addresses(std::ostream& out,const std::vector<Address>& pcs) {
+    out<<'[';
+    bool first=true;
+    for(const auto pc:pcs) {
+        if(!first)out<<',';
+        first=false;
+        out<<pc;
+    }
+    out<<']';
+}
+
+// Find a short evidence path. Keep the edge kinds so a discovery candidate
+// can be distinguished from execution ingress even if both start at the PE entry.
+void write_discovery(std::ostream& out,const Graph& graph,const Incoming& incoming,Address pc) {
+    std::map<Address,const Edge*> next{{pc,nullptr}};
+    std::vector<Address> pending{pc};
+    std::optional<Address> root;
+    constexpr std::size_t search_limit=4096;
+    for(std::size_t n=0;n<pending.size();++n) {
+        const auto at=pending[n];
+        if(graph.roots.contains(at)) {
+            root=at;
+            break;
+        }
+        const auto [first,last]=incoming_at(incoming,at);
+        for(auto edge=first;edge!=last && next.size()<search_limit;++edge) {
+            if(!graph.instructions.contains((*edge)->from))continue;
+            if(next.emplace((*edge)->from,*edge).second)pending.push_back((*edge)->from);
+        }
+    }
+    out<<"{\"root\":";
+    if(root)out<<*root;
+    else out<<"null";
+    out<<",\"limit_reached\":"<<(next.size()==search_limit?"true":"false")<<",\"edges\":[";
+    bool first=true;
+    for(auto at=root;at;) {
+        const auto* edge=next.at(*at);
+        if(!edge)break;
+        if(!first)out<<',';
+        first=false;
+        out<<"{\"from\":"<<edge->from<<",\"to\":"<<*edge->to<<",\"kind\":"<<quote(edge->kind);
+        if(!edge->detail.empty())out<<",\"detail\":"<<quote(edge->detail);
+        out<<'}';
+        at=edge->to;
+    }
+    out<<"]}";
+}
+
+void write_conflict(std::ostream& out,const Graph& graph,const Incoming& incoming,
+                    Address site,const DecodeConflict& conflict) {
+    const auto admitted=graph.instructions.find(conflict.incumbent);
+    out<<"{\"candidate\":"<<conflict.candidate<<",\"candidate_end\":"<<conflict.candidate_end
+       <<",\"incumbent\":"<<conflict.incumbent<<",\"incumbent_end\":"<<conflict.incumbent_end
+       <<",\"incumbent_is_trial\":"<<(conflict.incumbent_is_trial?"true":"false")
+       <<",\"case_path\":";
+    write_addresses(out,conflict.candidate_path);
+    out<<",\"switch_discovery\":";
+    write_discovery(out,graph,incoming,site);
+    if(conflict.incumbent_is_trial) {
+        out<<",\"incumbent_case_path\":";
+        write_addresses(out,conflict.incumbent_trial_path);
+    } else {
+        out<<",\"incumbent_discovery\":";
+        write_discovery(out,graph,incoming,conflict.incumbent);
+        if(admitted!=graph.instructions.end())
+            out<<",\"incumbent_instruction\":"<<quote(admitted->second.text);
+    }
+    out<<'}';
+}
+
+void write_result(std::ostream& out,const Graph& graph,const Result& result) {
+    out<<"{\"blocker\":"<<quote(std::string(result.blocker))<<",\"at\":"<<result.at;
+    const auto blocker_instruction=graph.instructions.find(result.at);
+    if(blocker_instruction!=graph.instructions.end())
+        out<<",\"stopping_instruction\":"<<quote(blocker_instruction->second.text);
+    if(result.path.value.reg!=ZYDIS_REGISTER_NONE)
+        out<<",\"remaining_value\":"<<quote(ZydisRegisterGetString(result.path.value.reg));
+    if(result.path.value.stack)out<<",\"stack_displacement\":"<<*result.path.value.stack;
+    if(result.path.slot)out<<",\"method_slot_bytes\":"<<*result.path.slot;
+    if(result.path.absolute_slot)out<<",\"absolute_slot\":"<<*result.path.absolute_slot;
+    out<<",\"incoming_branches\":[";
+    bool first=true;
+    for(const auto pc:result.path.branches) {
+        if(!first)out<<',';
+        first=false;out<<pc;
+    }
+    out<<"],\"definitions\":[";
+    first=true;
+    for(const auto& def:result.path.definitions) {
+        if(!first)out<<',';
+        first=false;
+        out<<"{\"pc\":"<<def.pc<<",\"role\":"<<quote(std::string(def.role))
+           <<",\"operation\":"<<quote(std::string(def.operation))
+           <<",\"instruction\":"<<quote(graph.instructions.at(def.pc).text)<<'}';
+    }
+    out<<']';
+    if(result.path.candidate) {
+        const auto& value=*result.path.candidate;
+        out<<",\"candidate\":{\"store\":"<<value.store<<",\"table\":"<<value.table
+           <<",\"target\":"<<value.target<<",\"proven\":false}";
+    }
+    out<<'}';
+}
+}
+
+std::string indirect_report(const Image& image,const Graph& graph,const std::set<Address>& sites,
+                            const std::multimap<Address,IndirectObservation>& observations,bool summary) {
+    Incoming incoming;
+    incoming.reserve(graph.edges.size());
+    for(const auto& edge:graph.edges)if(edge.to)incoming.push_back(&edge);
+    std::sort(incoming.begin(),incoming.end(),[](const Edge* a,const Edge* b) {
+        return std::tie(a->to,a->from,a->kind)<std::tie(b->to,b->from,b->kind);
+    });
+    std::ostringstream out;
+    out<<"{\"schema\":\"win2win.indirect-explanation.v1\",\"input_sha256\":"<<quote(sha256(image.bytes))
+       <<",\"budget_exhausted\":"<<(graph.budget_exhausted?"true":"false")
+       <<",\"graph_diagnostics\":"<<graph.diagnostics.size()<<",\"site_count\":"<<sites.size()
+       <<",\"sites\":[";
+    std::map<std::string_view,std::size_t> blocker_counts, observed_blocker_counts;
+    bool first_site=true;
+    CalleeSummaries summaries;
+    std::size_t observed_sites=0, observation_records=0, candidate_sites=0;
+    std::size_t candidate_sites_with_observations=0, candidate_sites_matching_observations=0;
+    for(const auto pc:sites) {
+        const auto [start,end]=observations.equal_range(pc);
+        if(start!=end)++observed_sites;
+        observation_records+=std::size_t(std::distance(start,end));
+        const auto it=graph.instructions.find(pc);
+        const bool indirect=it!=graph.instructions.end() && !it->second.target &&
+            (it->second.flow==Flow::call || it->second.flow==Flow::jump) &&
+            it->second.decoded.operand_count_visible && it->second.decoded.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR;
+        auto paths=indirect?explain(image,graph,incoming,summaries,it->second):std::vector<Result>{};
+        std::set<std::string_view> blockers;
+        if(paths.empty())blockers.insert(it==graph.instructions.end()?"site_not_admitted":"not_a_near_indirect_transfer");
+        for(const auto& path:paths)blockers.insert(path.blocker);
+        for(const auto blocker:blockers) {
+            ++blocker_counts[blocker];
+            if(start!=end)++observed_blocker_counts[blocker];
+        }
+        std::set<Address> candidate_targets;
+        for(const auto& path:paths)
+            if(path.path.candidate)candidate_targets.insert(path.path.candidate->target);
+        if(!candidate_targets.empty()) {
+            ++candidate_sites;
+            if(start!=end)++candidate_sites_with_observations;
+            const auto matches=[&](const auto& pair){return candidate_targets.contains(pair.second.target);};
+            if(std::any_of(start,end,matches))++candidate_sites_matching_observations;
+        }
+        if(summary)continue;
+        if(!first_site)out<<',';
+        first_site=false;
+        out<<"{\"site\":"<<pc;
+        if(it!=graph.instructions.end()) {
+            out<<",\"instruction\":"<<quote(it->second.text)
+               <<",\"instruction_end\":"<<std::uint64_t(pc)+it->second.decoded.length
+               <<",\"discovery\":";
+            write_discovery(out,graph,incoming,pc);
+        }
+        if(paths.empty())out<<",\"status\":"<<quote(std::string(*blockers.begin()));
+        if(const auto collision=graph.switch_conflicts.find(pc);collision!=graph.switch_conflicts.end()) {
+            out<<",\"switch_conflict\":";
+            write_conflict(out,graph,incoming,pc,collision->second);
+        }
+        out<<",\"paths\":[";
+        bool first=true;
+        for(const auto& path:paths) {
+            if(!first)out<<',';
+            first=false;write_result(out,graph,path);
+        }
+        out<<"],\"archived_targets\":[";
+        first=true;
+        for(auto obs=start;obs!=end;++obs) {
+            if(!first)out<<',';
+            first=false;
+            out<<"{\"target\":"<<obs->second.target<<",\"trace_sha256\":"<<quote(obs->second.trace_sha256)
+               <<",\"sequence\":"<<obs->second.sequence<<",\"trace\":"<<quote(obs->second.trace)
+               <<",\"matches_local_candidate\":"<<(candidate_targets.contains(obs->second.target)?"true":"false")<<'}';
+        }
+        out<<"]}";
+    }
+    out<<"],\"observed_sites\":"<<observed_sites<<",\"observation_records\":"<<observation_records
+       <<",\"candidate_sites\":"<<candidate_sites
+       <<",\"candidate_sites_with_observations\":"<<candidate_sites_with_observations
+       <<",\"candidate_sites_matching_observations\":"<<candidate_sites_matching_observations;
+    const auto write_counts=[&](const auto& counts) {
+        bool first=true;
+        for(const auto& [blocker,count]:counts) {
+            if(!first)out<<',';
+            first=false;out<<quote(std::string(blocker))<<':'<<count;
+        }
+        out<<'}';
+    };
+    out<<",\"blocker_sites\":{";
+    write_counts(blocker_counts);
+    out<<",\"observed_blocker_sites\":{";
+    write_counts(observed_blocker_counts);
+    std::vector<std::tuple<std::size_t,std::size_t,std::string_view>> priorities;
+    for(const auto& [name,count]:blocker_counts) {
+        const auto known=observed_blocker_counts.find(name);
+        priorities.emplace_back(known==observed_blocker_counts.end()?0:known->second,count,name);
+    }
+    std::sort(priorities.begin(),priorities.end(),std::greater<>());
+    out<<",\"priorities\":[";
+    bool first=true;
+    for(const auto& [observed,count,name]:priorities) {
+        if(!first)out<<',';
+        first=false;
+        out<<"{\"blocker\":"<<quote(std::string(name))<<",\"sites\":"<<count
+           <<",\"sites_with_observations\":"<<observed<<'}';
+    }
+    out<<"]}\n";
+    return out.str();
+}
+}
