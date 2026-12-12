@@ -41,6 +41,11 @@ class Frontend(unittest.TestCase):
         self.assertEqual(report['input_sha256'], image_hash)
         self.assertEqual(report['site_count'], 1)
         self.assertEqual(report['observed_sites'], 1)
+        self.assertEqual(report['observation_singleton_sites'], 1)
+        self.assertEqual(report['observation_polymorphic_sites'], 0)
+        self.assertEqual(report['observation_confirmed_sites'], 0)
+        self.assertEqual(report['observation_conflict_sites'], 0)
+        self.assertEqual(report['observation_singleton_unproved_site_addresses'], [site])
         self.assertEqual(report['blocker_sites'], {'entry_state_unproved': 1})
         call, = report['sites']
         self.assertEqual(call['site'], site)
@@ -54,10 +59,14 @@ class Frontend(unittest.TestCase):
         self.assertEqual(call['archived_targets'], [
             {'target':0x401000,'trace_sha256':witness_hash,'sequence':42,'trace':'capture.jsonl',
              'matches_local_candidate':False}])
+        self.assertEqual(call['observation_assessment'], {
+            'records':1, 'distinct_targets':1,
+            'disposition':'observed_singleton_unproved', 'consensus_target':0x401000})
         summary = json.loads(self.invoke('explain-indirect', image, *options, '--summary').stdout)
         self.assertEqual(summary['blocker_sites'], report['blocker_sites'])
         self.assertEqual(summary['sites'], [])
         self.assertEqual(summary['observation_records'], 1)
+        self.assertEqual(summary['observation_singleton_unproved_site_addresses'], [site])
         limited = self.invoke('explain-indirect', image, *options, '--max-instructions', '1', expected=3)
         self.assertTrue(json.loads(limited.stdout)['budget_exhausted'])
         self.invoke('explain-indirect', image, observations, *options, expected=1)
@@ -85,6 +94,32 @@ class Frontend(unittest.TestCase):
         self.assertEqual(summary['candidate_site_addresses'], [0x40100b])
         self.assertEqual(summary['candidate_sites'], 1)
         self.assertEqual(summary['sites'], [])
+
+        observations = self.path / 'observations.tsv'
+        image_hash = hashlib.sha256(image).hexdigest()
+        witness_hash = 'b' * 64
+        observations.write_text(
+            f'win2win.indirect-observations.v1\t{image_hash}\n'
+            f'0x40100b\t0x40100e\t{witness_hash}\t7\tcapture.jsonl\n', encoding='ascii')
+        confirmed = json.loads(self.invoke(
+            'explain-indirect', image, '--site', '0x40100b',
+            '--indirect-observations', observations).stdout)
+        self.assertEqual(confirmed['observation_confirmed_sites'], 1)
+        self.assertEqual(confirmed['observation_conflict_sites'], 0)
+        self.assertEqual(confirmed['sites'][0]['observation_assessment']['disposition'],
+                         'local_candidate_confirmed')
+
+        observations.write_text(
+            f'win2win.indirect-observations.v1\t{image_hash}\n'
+            f'0x40100b\t0x401000\t{witness_hash}\t8\tcapture.jsonl\n', encoding='ascii')
+        conflict = json.loads(self.invoke(
+            'explain-indirect', image, '--site', '0x40100b',
+            '--indirect-observations', observations).stdout)
+        self.assertEqual(conflict['observation_confirmed_sites'], 0)
+        self.assertEqual(conflict['observation_conflict_sites'], 1)
+        self.assertEqual(conflict['observation_conflict_site_addresses'], [0x40100b])
+        self.assertEqual(conflict['sites'][0]['observation_assessment']['disposition'],
+                         'local_candidate_conflict')
 
     def test_explain_indirect_leaf_getter_provenance(self):
         # The near getter loads EAX from an absolute slot and returns.
@@ -1209,6 +1244,16 @@ class Frontend(unittest.TestCase):
         batch = json.loads(rejected.stdout)
         self.assertFalse(batch['accepted'])
         self.assertIn(0x401050, batch['lost_boundaries'])
+
+        unsupported_image = make_pe(bytes.fromhex('c3').ljust(0x10, b'\xcc') + b'\xfa\xc3')
+        trial = self.path / 'unsupported-trial.txt'
+        trial.write_text('0x401010\n', encoding='ascii')
+        rejected = self.invoke('verify-indirect-batch', unsupported_image,
+                               '--trial-seed-file', trial, expected=3)
+        unsupported = json.loads(rejected.stdout)
+        self.assertEqual(unsupported['unliftable_new_boundaries'], [0x401010])
+        self.assertEqual(unsupported['unliftable_new_instructions'], [{
+            'address':0x401010, 'bytes':'fa', 'instruction':'cli'}])
 
         project = self.path / 'accepted-project'
         self.invoke('project', image, project, *flags, '--guest-symbols')

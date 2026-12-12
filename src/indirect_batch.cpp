@@ -73,6 +73,17 @@ void addresses(std::ostream& out,const T& pcs) {
     }
     out<<']';
 }
+
+std::string instruction_bytes(const Instruction& instruction) {
+    constexpr char digits[]="0123456789abcdef";
+    std::string result;
+    result.reserve(instruction.bytes.size()*2);
+    for(const auto byte:instruction.bytes) {
+        result.push_back(digits[byte>>4]);
+        result.push_back(digits[byte&15]);
+    }
+    return result;
+}
 }
 
 BatchLedger capture_indirect_ledger(const Graph& graph,BatchStrings& strings) {
@@ -192,6 +203,16 @@ BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& t
     addresses(out,unadmitted_roots);
     out<<",\"unliftable_new_boundaries\":";
     addresses(out,unsupported);
+    out<<",\"unliftable_new_instructions\":[";
+    bool first_unsupported=true;
+    for(const auto pc:unsupported) {
+        if(!first_unsupported)out<<',';
+        first_unsupported=false;
+        const auto& instruction=trial.instructions.at(pc);
+        out<<"{\"address\":"<<pc<<",\"bytes\":"<<quote(instruction_bytes(instruction))
+           <<",\"instruction\":"<<quote(instruction.text)<<'}';
+    }
+    out<<']';
     out<<"}\n";
     return {accepted,out.str()};
 }
