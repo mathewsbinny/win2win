@@ -2,6 +2,7 @@
 #include "win2win/hash.hpp"
 #include "win2win/indirect.hpp"
 #include "win2win/indirect_batch.hpp"
+#include <algorithm>
 #include <charconv>
 #include "win2win/process.hpp"
 #include <fstream>
@@ -236,8 +237,20 @@ void discover_modules(wr::Graph& graph,std::span<const wr::LiftedImage> modules,
                       bool rtti_tables=false,bool prologues=false,bool include_control_flow=false) {
     for(const auto& module:modules) {
         const auto& image=module.image;
-        wr::CoverageImage status{module.name,module.sha256,image.base,image.size,true,true,false};
-        if(image.entry==image.base && image.exports.empty()) {
+        wr::CoverageImage status{module.name,module.sha256,image.base,image.size,true,false,false};
+        const std::set<wr::Address> module_seeds(seeds.lower_bound(image.base),seeds.lower_bound(image.base+image.size));
+        auto start=image.entry;
+        if(start==image.base && !image.exports.empty())start=*image.exports.begin();
+        if(start==image.base && !image.tls_callbacks.empty())start=image.tls_callbacks.front();
+        if(start==image.base && !image.delay_imports.empty())start=image.delay_imports.front().initial_target;
+        if(start==image.base) {
+            const auto seed=std::find_if(module_seeds.begin(),module_seeds.end(),
+                [&](wr::Address address){return !image.code(address).empty();});
+            if(seed!=module_seeds.end())start=*seed;
+        }
+        if(start==image.base) {
+            for(const auto seed:module_seeds)
+                graph.diagnostics.push_back("non-code or unbacked module seed: "+wr::hex(seed));
             if(report)report->push_back(std::move(status));
             continue;
         }
@@ -250,8 +263,7 @@ void discover_modules(wr::Graph& graph,std::span<const wr::LiftedImage> modules,
             report->push_back(std::move(status));
             continue;
         }
-        const auto start=image.entry==image.base?*image.exports.begin():image.entry;
-        const std::set<wr::Address> module_seeds(seeds.lower_bound(image.base),seeds.lower_bound(image.base+image.size));
+        status.scanned=true;
         auto dll=wr::discover(image,start,budget-graph.instructions.size(),true,module_seeds,object_tables,data_tables,rtti_tables,prologues);
         status.budget_exhausted=dll.budget_exhausted;
         if(report)report->push_back(std::move(status));
@@ -524,7 +536,8 @@ int main(int argc,char** argv) {
             const auto baseline=wr::capture_indirect_ledger(scan(seeds,nullptr),strings);
             trial_seeds.insert(seeds.begin(),seeds.end());
             auto trial=scan(trial_seeds,&defer_prologues);
-            const auto report=wr::verify_indirect_batch(baseline,trial,strings,protected_pcs,wr::sha256(image.bytes));
+            const auto report=wr::verify_indirect_batch(baseline,trial,strings,protected_pcs,trial_seeds,
+                                                         wr::sha256(image.bytes));
             if(command=="verify-indirect-batch") {
                 write_report(output,report.report);
                 return report.accepted?0:3;
@@ -555,7 +568,9 @@ int main(int argc,char** argv) {
                 discover_modules(g,modules,budget,object_tables,seeds,&images,data_tables,rtti_tables,prologues);
             }
             write_report(output,wr::coverage_json(g,images));
-            return g.budget_exhausted?3:0;
+            const bool missing_seed=std::any_of(seeds.begin(),seeds.end(),
+                [&](wr::Address seed){return !g.instructions.contains(seed);});
+            return g.budget_exhausted || missing_seed?3:0;
         }
         if(command=="cfg") {const auto text=g.json(image);write_report(output,text);return g.budget_exhausted?3:0;}
         if(command=="project") {

@@ -99,7 +99,7 @@ BatchLedger capture_indirect_ledger(const Graph& graph,BatchStrings& strings) {
 
 BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& trial,
                                        BatchStrings& strings,const std::set<Address>& protected_pcs,
-                                       std::string_view input_sha256) {
+                                       const std::set<Address>& requested_roots,std::string_view input_sha256) {
     const auto after=capture_indirect_ledger(trial,strings);
     const auto prologue=intern(strings,"linear_prologue_candidate");
     const auto call_indirect=intern(strings,"call_indirect");
@@ -130,10 +130,12 @@ BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& t
         else lost_boundaries.insert(pc);
     }
     const auto lost_roots=difference(before.roots,after.roots);
-    std::vector<Address> unadmitted_roots;
+    std::set<Address> unadmitted_roots;
+    for(const auto root:requested_roots)
+        if(!admitted(after,root))unadmitted_roots.insert(root);
     for(const auto root:after.roots)
         if(!admitted(after,root) && (!before.roots.contains(root) || admitted(before,root)))
-            unadmitted_roots.push_back(root);
+            unadmitted_roots.insert(root);
     const auto lost_switches=difference(before.switch_pairs,after.switch_pairs);
     const auto added_switches=difference(after.switch_pairs,before.switch_pairs);
     std::vector<BatchEdge> lost_edges;

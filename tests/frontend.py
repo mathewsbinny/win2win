@@ -208,7 +208,9 @@ class Frontend(unittest.TestCase):
             (body, (), 'call_import'),
             (body, ('--seed', '0x401006'), 'call_indirect'),
             ('8b1da0204000 ffd3 b301 75fa c3', (), 'call_indirect'),
-            ('8b1da0204000 ffd3 e803000000 75f7 c3 c3', (), 'call_indirect'),
+            ('8b1da0204000 ffd3 e803000000 75f7 c3 c70100204000 c3', (), 'call_import'),
+            ('8b1da0204000 ffd3 e803000000 75f7 c3 b301 c3', (), 'call_indirect'),
+            ('8b1da0204000 ffd3 e803000000 75f7 c3 31db c3', (), 'call_indirect'),
             ('8b1da0204000 ffd3 8b1da4204000 75f6 c3', (), 'call_indirect'),
         )
         for code, options, expected in cases:
@@ -919,6 +921,44 @@ class Frontend(unittest.TestCase):
         report = self.invoke('verify-indirect-batch', make_pe(b'\xc3'),
                              '--trial-seed-file', roots, expected=3)
         self.assertEqual(json.loads(report.stdout)['unadmitted_trial_roots'], [0x400000])
+
+    def test_explicit_seed_in_dll_with_only_forwarded_exports(self):
+        def dll(base, exported_rva, forwarder=b''):
+            data = bytearray(0x100)
+            data[0x60:0x60 + len(forwarder) + 1] = forwarder + b'\0'
+            for offset, value in ((16, 1), (20, 1), (28, 0x2040), (0x40, exported_rva)):
+                put32(data, offset, value)
+            image = make_pe(b'\xc3', data, base)
+            put16(image, 0x96, 0x2102)
+            put32(image, 0xa8, 0)
+            put32(image, 0xf8, 0x2000)
+            put32(image, 0xfc, 0x100)
+            return image
+
+        target = self.path / 'target.dll'
+        target.write_bytes(dll(0x500000, 0x1000))
+        forwarded = self.path / 'forwarded.dll'
+        forwarded.write_bytes(dll(0x600000, 0x2060, b'target.#1'))
+        modules = ('--module', target, '--module', forwarded)
+        primary = make_pe(b'\xc3')
+        initial = json.loads(self.invoke('coverage', primary, *modules).stdout)
+        self.assertFalse(initial['images'][-1]['scanned'])
+
+        seeds = self.path / 'seeds.txt'
+        seeds.write_text('0x601000\n', encoding='ascii')
+        trial = json.loads(self.invoke('verify-indirect-batch', primary, *modules,
+                                      '--trial-seed-file', seeds).stdout)
+        self.assertTrue(trial['accepted'])
+        self.assertEqual(trial['added_boundaries'], 1)
+        coverage = json.loads(self.invoke('coverage', primary, *modules, '--seed-file', seeds).stdout)
+        self.assertTrue(coverage['images'][-1]['scanned'])
+        self.assertEqual(coverage['images'][-1]['admitted_instructions'], 1)
+
+        seeds.write_text('0x602000\n', encoding='ascii')
+        rejected = self.invoke('verify-indirect-batch', primary, *modules, '--seed-file', seeds, expected=3)
+        self.assertEqual(json.loads(rejected.stdout)['unadmitted_trial_roots'], [0x602000])
+        bad_coverage = self.invoke('coverage', primary, *modules, '--seed-file', seeds, expected=3)
+        self.assertIn('non-code or unbacked module seed', bad_coverage.stdout)
 
     def test_jump_table_recomputed_guard_index(self):
         # ECX in the guard and EDX at dispatch both compute EBX - 6.
