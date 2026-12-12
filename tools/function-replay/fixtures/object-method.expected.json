@@ -29,7 +29,17 @@
       ],
       "ok": true,
       "flags": 514,
-      "flags_mask": 2261
+      "flags_mask": 2261,
+      "stub_calls": [
+        {
+          "target": 4198464,
+          "return_address": 4198448,
+          "esp": 419434740,
+          "ecx": 419430656,
+          "edx": 0,
+          "args": [12]
+        }
+      ]
     },
     {
       "entry": 4198400,
@@ -52,7 +62,8 @@
       ],
       "ok": false,
       "fault_kind": "memory",
-      "fault_address": 419627008
+      "fault_address": 419627008,
+      "stub_calls": []
     }
   ]
 }
