@@ -161,6 +161,24 @@ class Frontend(unittest.TestCase):
         self.assertEqual(path['blocker'], 'literal_definition')
         self.assertTrue(any(d['operation']=='callee_stack_cleanup' for d in path['definitions']))
 
+    def test_explain_indirect_proves_saved_register_and_caller_stack(self):
+        cases = (
+            ('b820104000 e803000000 ffd0 c3 50 31c0 58 c3',
+             0x40100a, 'literal_definition', 'callee_paths_preserve_register'),
+            ('b820104000 50 6a00 e805000000 8b0424 ffd0 85c9 7401 90 c20400',
+             0x401010, 'literal_definition', 'callee_frame_local_stack_cleanup'),
+            ('b820104000 50 6a00 e805000000 8b0424 ffd0 c744240801000000 c20400',
+             0x401010, 'call_may_alias_stack', None),
+        )
+        for code, site, blocker, operation in cases:
+            with self.subTest(code=code):
+                report = json.loads(self.invoke('explain-indirect', make_pe(bytes.fromhex(code)),
+                                                '--site', hex(site)).stdout)
+                path, = report['sites'][0]['paths']
+                self.assertEqual(path['blocker'], blocker)
+                if operation:
+                    self.assertIn(operation, [d['operation'] for d in path['definitions']])
+
     def test_explain_indirect_reports_call_and_alias_barriers(self):
         cases = (
             ('8b118b4204e803000000ffd0c331c0c3', 0x40100a, 0x401005, 'call_clobber_unproved'),

@@ -33,6 +33,7 @@ struct Result { Path path; Address at{}; std::string_view blocker; };
 
 using Incoming = std::vector<const Edge*>;
 struct CalleeSummaries {
+    CalleeRegisterAnalysis register_effects;
     std::map<Address,std::optional<CalleeSummary>> straight_line;
     std::map<Address,std::optional<LiteralReturnSummary>> literal_returns;
     std::map<Address,std::optional<ThreadLocalReadSummary>> thread_local_reads;
@@ -366,13 +367,31 @@ std::vector<Result> explain(const Image& image,const Graph& graph,const Incoming
                         continue;
                     }
                 }
-                const bool esp_slot=next.value.reg==ZYDIS_REGISTER_ESP && next.value.stack && *next.value.stack>=0;
-                const bool safe_value=summary && summary->field_writes.empty() && next.value.reg!=ZYDIS_REGISTER_ESP &&
-                    !summary->modified.contains(next.value.reg) && !next.value.stack;
-                if(safe_value || (esp_slot && summary && summary->field_writes.empty())) {
-                    if(esp_slot)*next.value.stack+=summary->stack_pop_bytes;
-                    next.definitions.push_back({i.address,role(next.stage),
-                        esp_slot?"callee_stack_cleanup":"callee_preserves_register"});
+                const bool near_call=i.target && i.decoded.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR &&
+                    i.decoded.operand_width==32;
+                std::optional<unsigned> stack_pop;
+                bool preserved=false;
+                std::string_view operation;
+                if(near_call && next.value.reg==ZYDIS_REGISTER_ESP && next.value.stack && *next.value.stack>=0) {
+                    if(summary && summary->field_writes.empty()) {
+                        stack_pop=summary->stack_pop_bytes;
+                        operation="callee_stack_cleanup";
+                    } else if((stack_pop=summaries.register_effects.frame_local_stack_pop(*i.target))) {
+                        operation="callee_frame_local_stack_cleanup";
+                    }
+                } else if(near_call && !next.value.stack && next.value.reg!=ZYDIS_REGISTER_ESP) {
+                    if(summary && !summary->modified.contains(next.value.reg)) {
+                        preserved=true;
+                        operation="callee_preserves_register";
+                    } else if(!summary) {
+                        const auto* modified=summaries.register_effects.modified_registers(*i.target);
+                        preserved=modified && !modified->contains(next.value.reg);
+                        operation="callee_paths_preserve_register";
+                    }
+                }
+                if(preserved || stack_pop) {
+                    if(stack_pop)*next.value.stack+=*stack_pop;
+                    next.definitions.push_back({i.address,role(next.stage),operation});
                     next.pc=i.address;
                     work.push_back(std::move(next));
                     continue;
@@ -526,7 +545,7 @@ std::string indirect_report(const Image& image,const Graph& graph,const std::set
        <<",\"sites\":[";
     std::map<std::string_view,std::size_t> blocker_counts, observed_blocker_counts;
     bool first_site=true;
-    CalleeSummaries summaries;
+    CalleeSummaries summaries{CalleeRegisterAnalysis(image,graph),{},{},{}};
     std::size_t observed_sites=0, observation_records=0, candidate_sites=0;
     std::size_t candidate_sites_with_observations=0, candidate_sites_matching_observations=0;
     for(const auto pc:sites) {
