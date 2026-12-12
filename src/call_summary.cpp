@@ -1,9 +1,28 @@
 #include "win2win/call_summary.hpp"
 
+#include <algorithm>
+
 namespace wr {
 namespace {
 bool general_register(ZydisRegister reg) {
     return ZydisRegisterGetClass(reg)==ZYDIS_REGCLASS_GPR32;
+}
+
+bool overrides_eax(const Instruction& instruction) {
+    const auto operands=std::span(instruction.operands).first(instruction.decoded.operand_count);
+    return std::any_of(operands.begin(),operands.end(),[](const auto& operand) {
+        return operand.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            (operand.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+            ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LEGACY_32,operand.reg.value)==ZYDIS_REGISTER_EAX;
+    });
+}
+
+bool has_edge(const Graph& graph,Address from,Address to,std::string_view kind) {
+    const auto first=std::lower_bound(graph.edges.begin(),graph.edges.end(),from,
+        [](const Edge& edge,Address pc){return edge.from<pc;});
+    for(auto edge=first;edge!=graph.edges.end() && edge->from==from;++edge)
+        if(edge->to==to && edge->kind==kind)return true;
+    return false;
 }
 
 bool flat_memory(const Instruction& instruction,const ZydisDecodedOperand& operand) {
@@ -62,5 +81,74 @@ std::optional<CalleeSummary> summarize_direct_callee(const Graph& graph,Address 
         result.field_writes.push_back(write);
     }
     return {};
+}
+
+std::optional<LiteralReturnSummary> summarize_literal_return(const Graph& graph,Address entry) {
+    struct State {
+        std::optional<std::uint32_t> value;
+        std::set<Address> definitions;
+    };
+    constexpr unsigned instruction_limit=64, byte_span=1024;
+    std::map<Address,State> work{{entry,{}}};
+    std::optional<LiteralReturnSummary> result;
+    unsigned examined=0;
+    while(!work.empty()) {
+        auto pending=work.extract(work.begin());
+        const auto pc=pending.key();
+        auto state=std::move(pending.mapped());
+        if(++examined>instruction_limit)return {};
+        const auto position=graph.instructions.find(pc);
+        if(position==graph.instructions.end())return {};
+        const auto& ins=position->second;
+        const auto& dst=ins.operands[0];
+        const auto& src=ins.operands[1];
+        if(ins.flow==Flow::ret) {
+            if(ins.decoded.mnemonic!=ZYDIS_MNEMONIC_RET ||
+               ins.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR ||
+               ins.decoded.operand_width!=32 || !state.value ||
+               (result && result->value!=*state.value))return {};
+            if(!result)result=LiteralReturnSummary{*state.value,{},{}};
+            result->definitions.merge(state.definitions);
+            result->return_sites.insert(pc);
+            continue;
+        }
+        if(ins.flow==Flow::call) {
+            if(!ins.target || ins.decoded.operand_width!=32 ||
+               ins.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR)return {};
+            state={}; // A normal continuation says nothing about the nested return value.
+        } else if(ins.decoded.mnemonic==ZYDIS_MNEMONIC_MOV && dst.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+                  dst.reg.value==ZYDIS_REGISTER_EAX && dst.size==32 &&
+                  src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && !src.imm.is_relative) {
+            state={std::uint32_t(src.imm.value.u),{pc}};
+        } else if(overrides_eax(ins))state={};
+
+        // Forward-only control flow lets all inputs merge before a node is visited.
+        const auto follow=[&](Address next,std::string_view kind) {
+            if(next<=pc || next-entry>=byte_span || !has_edge(graph,pc,next,kind))return false;
+            const auto [it,inserted]=work.try_emplace(next,state);
+            if(!inserted) {
+                if(it->second.value!=state.value)it->second={};
+                else it->second.definitions.insert(state.definitions.begin(),state.definitions.end());
+            }
+            return true;
+        };
+        switch(ins.flow) {
+            case Flow::normal:
+                if(!follow(ins.next(),"fallthrough"))return {};
+                break;
+            case Flow::call:
+                if(!follow(ins.next(),"call_continuation"))return {};
+                break;
+            case Flow::conditional:
+                if(!ins.target || !follow(*ins.target,"branch_taken") ||
+                   !follow(ins.next(),"branch_not_taken"))return {};
+                break;
+            case Flow::jump:
+                if(!ins.target || !follow(*ins.target,"jump_direct"))return {};
+                break;
+            default:return {};
+        }
+    }
+    return result;
 }
 }

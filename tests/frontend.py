@@ -91,6 +91,27 @@ class Frontend(unittest.TestCase):
         self.assertEqual(path['definitions'][-1]['operation'], 'absolute_pointer_load')
         self.assertEqual(path['definitions'][-1]['role'], 'receiver')
 
+    def test_explain_indirect_branching_callee_receiver_literal(self):
+        prefix = bytes.fromhex('e813000000 8b5010 8b4204 ffd0 c3').ljust(0x18, b'\xcc')
+        # Both paths join before setting EAX. The nested call may clobber
+        # EAX and memory, so only the returned address is established.
+        body = bytes.fromhex('85c9 7405 e81f000000 b800204000 c3')
+        image = make_pe((prefix + body).ljust(0x40, b'\xcc') + b'\xc3')
+        result = self.invoke('explain-indirect', image, '--site', '0x40100b')
+        path, = json.loads(result.stdout)['sites'][0]['paths']
+        self.assertEqual(path['callee_return'], {'entry':0x401018,'eax':0x402000,
+                                                 'normal_return_sites':[0x401026]})
+        self.assertEqual(path['receiver_vtable_field'], 0x402010)
+        self.assertEqual(path['blocker'], 'receiver_vtable_reaching_writes_unproved')
+        self.assertNotIn('candidate', path)
+        self.assertEqual(path['definitions'][-1]['pc'], 0x401021)
+
+        divergent = bytes.fromhex('85c9 7406 b800204000 c3 b804204000 c3')
+        result = self.invoke('explain-indirect', make_pe(prefix + divergent), '--site', '0x40100b')
+        path, = json.loads(result.stdout)['sites'][0]['paths']
+        self.assertEqual(path['blocker'], 'call_clobber_unproved')
+        self.assertNotIn('callee_return', path)
+
     def test_explain_indirect_constructor_and_receiver_publication(self):
         for alias in (False, True):
             with self.subTest(alias=alias):
