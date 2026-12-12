@@ -261,10 +261,10 @@ private:
     void init_fast_apis();
     bool try_fast_mt_api(Cpu& context,U32 eip,U32 thread_id,std::map<U32,U32>& tls,U32& last_err);
     std::set<U32> missed_seeds_;
-    std::uint64_t fallback_interpreted_instructions_{};
+    std::atomic<std::uint64_t> fallback_interpreted_instructions_{};
     bool snapshot_saved_{false};
     bool large_address_aware_{false};
-    bool try_fallback_interpret(Cpu& context,U32 pc,std::uint64_t& rem_budget);
+    bool try_fallback_interpret(Cpu& context,U32 pc,std::uint64_t& rem_budget,bool prepaid=false);
     void record_guest_instruction(U32 pc);
     CrashGuestContext crash_guest_context_{};
     CrashGuestContext capture_guest_context();

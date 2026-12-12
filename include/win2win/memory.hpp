@@ -192,19 +192,19 @@ private:
             const auto& entry=page_table_[base>>12];
             if(entry.data && (entry.permissions&Execute) && off+n<=entry.valid_bytes) {
                 const bool ok=std::memcmp(entry.data+off,expected.data(),n)==0;
-                if(cacheable)*cacheable=ok && entry.owned;
+                if(cacheable)*cacheable=ok && entry.owned && !(entry.permissions&Write);
                 return ok;
             }
         }
         std::array<std::uint8_t,15> actual{};
         validate(base,n,Execute);
-        bool all_owned=true;
+        bool all_cacheable=true;
         spans(base,n,[&](Page& p,std::size_t off,std::size_t len,std::size_t done,U32){
-            if(!p.owned())all_owned=false;
+            if(!p.owned() || (p.permissions&Write))all_cacheable=false;
             std::copy_n(p.bytes()+off,len,actual.data()+done);
         });
         const bool ok=std::memcmp(actual.data(),expected.data(),n)==0;
-        if(cacheable)*cacheable=ok && all_owned;
+        if(cacheable)*cacheable=ok && all_cacheable;
         return ok;
     }
     U32 load_slow(U32 a,unsigned w) {
@@ -755,7 +755,7 @@ public:
                 const auto* ptr=single_threaded_?entry.data:std::atomic_ref<std::uint8_t*>(entry.data).load(std::memory_order_acquire);
                 if(ptr && (single_threaded_ || entry.owned) && (entry.permissions&Execute) && off+n<=entry.valid_bytes) {
                     const bool ok=std::memcmp(ptr+off,expected.data(),n)==0;
-                    if(cacheable)*cacheable=ok && entry.owned;
+                    if(cacheable)*cacheable=ok && entry.owned && !(entry.permissions&Write);
                     return ok;
                 }
             }

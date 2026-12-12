@@ -17,6 +17,27 @@ int main(){try{
     std::array<std::uint8_t,4> out{1,2,3,4};fault(FaultKind::memory,[&]{m.copy_out(0x11ffe,out);});CHECK((out==std::array<std::uint8_t,4>{1,2,3,4}));
     m.decommit(0x10000,0x1000);m.commit(0x10000,0x1000,Memory::Read|Memory::Write);CHECK(m.load(0x10000,32)==0);
     fault(FaultKind::memory,[&]{m.release(0x11000);});m.release(0x10000);CHECK(m.available(0x10000,0x3000));
+    for(const bool fast:{false,true}) {
+        Memory code;
+        code.set_single_threaded(fast);
+        code.map(0x30000,0x2000,Memory::Read|Memory::Write|Memory::Execute);
+        const std::array<std::uint8_t,2> bytes{0x90,0xc3};
+        code.copy_in(0x30fff,bytes);
+        for(const auto address:{0x30fffu,0x31000u}) {
+            bool cacheable=true;
+            const auto expected=address==0x30fff?std::span<const std::uint8_t>(bytes):
+                                                std::span<const std::uint8_t>(bytes).last(1);
+            CHECK(code.verify_code(address,expected,&cacheable) && !cacheable);
+        }
+        code.protect(0x30000,0x2000,Memory::Read|Memory::Execute);
+        bool cacheable=false;
+        CHECK(code.verify_code(0x30fff,bytes,&cacheable) && cacheable);
+        const auto epoch=code.exec_epoch();
+        code.protect(0x31000,0x1000,Memory::Read|Memory::Write|Memory::Execute);
+        code.store(0x31000,0x90,8);
+        CHECK(code.exec_epoch()!=epoch);
+        CHECK(!code.verify_code(0x30fff,bytes));
+    }
     Memory movq_memory;movq_memory.map(0x20000,0x1000,Memory::Read|Memory::Write);
     const U32 movq_edge=0x20ff8;const std::uint64_t movq_value=0x8877665544332211ull;
     sse_movq_to_memory(movq_memory,movq_edge,movq_value);CHECK(sse_scalar_load(movq_memory,movq_edge,8)==movq_value);

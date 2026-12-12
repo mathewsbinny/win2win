@@ -349,7 +349,7 @@ void Process::save_snapshot(const std::filesystem::path& path) {
     std::ofstream out(path,std::ios::binary|std::ios::trunc);
     if(!out)throw std::runtime_error("cannot open process snapshot for writing: "+path.string());
     auto write_pod=[&](const auto& v){out.write(reinterpret_cast<const char*>(&v),sizeof(v));};
-    constexpr char magic[8]={'W','2','W','P','R','O','C','2'};
+    constexpr char magic[8]={'W','2','W','P','R','O','C','3'};
     out.write(magic,8);
     write_pod(cpu.r);
     write_pod(cpu.eip);
@@ -362,6 +362,7 @@ void Process::save_snapshot(const std::filesystem::path& path) {
     write_pod(cpu.segment_selectors);
     write_pod(last_error);
     write_pod(executed_instructions);
+    write_pod(fallback_interpreted_instructions_.load(std::memory_order_relaxed));
     write_pod(api_calls);
     const auto tls_state=static_cast<std::uint32_t>(tls_callback_state_);
     write_pod(tls_state);
@@ -444,7 +445,8 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     in.read(magic,8);
     const bool v1=(std::memcmp(magic,"W2WPROC1",8)==0);
     const bool v2=(std::memcmp(magic,"W2WPROC2",8)==0);
-    if(!in || (!v1 && !v2))throw std::runtime_error("invalid Win2Win process snapshot header");
+    const bool v3=(std::memcmp(magic,"W2WPROC3",8)==0);
+    if(!in || (!v1 && !v2 && !v3))throw std::runtime_error("invalid Win2Win process snapshot header");
     read_pod(cpu.r);
     read_pod(cpu.eip);
     read_pod(cpu.flags);
@@ -457,6 +459,10 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     read_pod(cpu.segment_selectors);
     read_pod(last_error);
     read_pod(executed_instructions);
+    mt_executed_instructions_.store(executed_instructions,std::memory_order_relaxed);
+    std::uint64_t fallback=0;
+    if(v3)read_pod(fallback);
+    fallback_interpreted_instructions_.store(fallback,std::memory_order_relaxed);
     read_pod(api_calls);
     std::uint32_t tls_state=0;
     read_pod(tls_state);
@@ -482,7 +488,7 @@ void Process::load_snapshot(const std::filesystem::path& path) {
             U32 h=0,mx=0;read_pod(h);read_pod(mx);
             Win32State::Heap heap{};heap.maximum=mx;
             read_u32_map(heap.blocks);
-            if(v2) {
+            if(v2 || v3) {
                 std::uint32_t nb=0;read_pod(nb);
                 for(std::uint32_t j=0;j<nb;++j){U32 ptr=0;std::uint8_t b=0;read_pod(ptr);read_pod(b);heap.block_buckets[ptr]=b;}
                 for(auto& fl:heap.free_lists) {
@@ -1529,8 +1535,8 @@ unsigned Process::step_guest(std::optional<U32>& previous_pc,const char* failure
             slice.allow_cross_page=!has_guest_hooks_.load(std::memory_order_relaxed) && pending_first_hits_.empty();
             slice_step_(cpu,memory,budget,slice);
             if(!slice.completed) {
-                if(try_fallback_interpret(cpu,pc,budget)) {
-                    ++executed_instructions;
+                if(try_fallback_interpret(cpu,pc,budget,true)) {
+                    previous_pc=pc;
                     record_guest_instruction(pc);
                     return 1u;
                 }
@@ -1543,8 +1549,8 @@ unsigned Process::step_guest(std::optional<U32>& previous_pc,const char* failure
             return slice.completed;
         }
         if(!step_(cpu,memory,budget)) {
-            if(try_fallback_interpret(cpu,pc,budget)) {
-                ++executed_instructions;
+            if(try_fallback_interpret(cpu,pc,budget,true)) {
+                previous_pc=pc;
                 record_guest_instruction(pc);
                 return 1u;
             }
@@ -1662,13 +1668,16 @@ U32 Process::callback(U32 address,std::span<const U32> args,bool stdcall,
                 std::exception_ptr step_err;
                 bool translated=true;
                 try {
-                    if(slice_step_ && slice.limit>1u) {
+                    if(slice_step_) {
+                        slice.first_instruction_prepaid=false;
                         slice_step_(slot_cpu,memory,local_budget,slice);
                         translated=slice.completed!=0;
                     } else {
                         const U32 before=slot_cpu.eip;
+                        tick(local_budget,before);
                         translated=step_(slot_cpu,memory,local_budget);
                         if(translated){slice.completed=1;slice.last_pc=before;}
+                        else ++local_budget;
                     }
                 } catch(...) {
                     step_err=std::current_exception();
@@ -1687,13 +1696,12 @@ U32 Process::callback(U32 address,std::span<const U32> args,bool stdcall,
                         catch(const GuestFault& gf) {
                             if(gf.kind==FaultKind::unsupported &&
                                std::string_view(gf.what()).find("cannot translate")!=std::string_view::npos) {
-                                auto fb_budget=options.no_budget?1000ull:mt_checkout_budget(1u,cpu.eip);
                                 const U32 fb_pc=cpu.eip;
-                                const bool ok=try_fallback_interpret(cpu,fb_pc,fb_budget);
-                                if(!options.no_budget)mt_return_budget(fb_budget);
+                                std::uint64_t fb_budget=0;
+                                const bool ok=try_fallback_interpret(cpu,fb_pc,fb_budget,true);
                                 if(ok) {
                                     previous_pc=fb_pc;
-                                    if(!options.play_mode)mt_record_slice(fb_pc,tid,1u);
+                                    mt_record_slice(fb_pc,tid,1u);
                                     continue;
                                 }
                             }
@@ -1708,7 +1716,7 @@ U32 Process::callback(U32 address,std::span<const U32> args,bool stdcall,
                         if(!options.no_budget)mt_return_budget(fb_budget);
                         if(ok) {
                             previous_pc=start_pc;
-                            if(!options.play_mode)mt_record_slice(start_pc,tid,1u);
+                            mt_record_slice(start_pc,tid,1u);
                             continue;
                         }
                     }
@@ -2204,9 +2212,9 @@ bool Process::has_runnable_guest_worker() const {
     }
     return false;
 }
-bool Process::try_fallback_interpret(Cpu& context,U32 pc,std::uint64_t& rem_budget) {
+bool Process::try_fallback_interpret(Cpu& context,U32 pc,std::uint64_t& rem_budget,bool prepaid) {
     if(!options.fallback_interpreter)return false;
-    if(!wr::interpret_one(context,memory,rem_budget))return false;
+    if(!wr::interpret_one(context,memory,rem_budget,prepaid))return false;
     std::lock_guard g(observer_mutex_);
     ++fallback_interpreted_instructions_;
     if(missed_seeds_.insert(pc).second && !options.missed_seeds_log.empty()) {
@@ -2304,6 +2312,7 @@ void Process::mt_return_budget(std::uint64_t unused) {
 void Process::mt_record_slice(U32 pc,U32 thread_id,unsigned completed) {
     const auto prev=mt_executed_instructions_.fetch_add(completed,std::memory_order_relaxed);
     const auto total=prev+completed;
+    if(options.play_mode && !diagnostics_ && !options.progress_every)return;
     if(diagnostics_ && ((prev>>12)!=(total>>12))) {
         diagnostics_->progress(pc,thread_id,total,api_calls,mt_live_workers_.load(std::memory_order_relaxed));
     }
@@ -2433,28 +2442,30 @@ void Process::worker_thread_main(U32 handle,Worker& worker) {
             slice.allow_cross_page=!has_guest_hooks_.load(std::memory_order_relaxed) && pending_first_hits_.empty();
             bool translated=true;
             try {
-                if(slice_step_ && slice.limit>1u) {
+                if(slice_step_) {
+                    slice.first_instruction_prepaid=false;
                     slice_step_(worker.context,memory,local_budget,slice);
                     translated=slice.completed!=0;
                 } else {
                     const U32 before=worker.context.eip;
+                    tick(local_budget,before);
                     translated=step_(worker.context,memory,local_budget);
                     if(translated){slice.completed=1;slice.last_pc=before;}
+                    else ++local_budget;
                 }
             } catch(const GuestFault& fault) {
                 if(!options.no_budget)mt_return_budget(local_budget);
                 if(slice.completed) {
                     worker.previous_pc=slice.last_pc;
-                    if(!options.play_mode)mt_record_slice(slice.last_pc,worker.id,slice.completed);
+                    mt_record_slice(slice.last_pc,worker.id,slice.completed);
                 }
                 if(options.fallback_interpreter && fault.kind==FaultKind::unsupported &&
                    std::string_view(fault.what()).find("cannot translate")!=std::string_view::npos) {
-                    auto fb_budget=options.no_budget?1000ull:mt_checkout_budget(1u,worker.context.eip);
-                    const bool ok=try_fallback_interpret(worker.context,worker.context.eip,fb_budget);
-                    if(!options.no_budget)mt_return_budget(fb_budget);
+                    std::uint64_t fb_budget=0;
+                    const bool ok=try_fallback_interpret(worker.context,worker.context.eip,fb_budget,true);
                     if(ok) {
                         worker.previous_pc=fault.address;
-                        if(!options.play_mode)mt_record_slice(fault.address,worker.id,1u);
+                        mt_record_slice(fault.address,worker.id,1u);
                         continue;
                     }
                 }
@@ -2502,7 +2513,7 @@ void Process::worker_thread_main(U32 handle,Worker& worker) {
             if(!options.no_budget)mt_return_budget(local_budget);
             if(slice.completed) {
                 worker.previous_pc=slice.last_pc;
-                if(!options.play_mode)mt_record_slice(slice.last_pc,worker.id,slice.completed);
+                mt_record_slice(slice.last_pc,worker.id,slice.completed);
             }
             if(!translated) {
                 if(options.fallback_interpreter) {
@@ -2653,28 +2664,30 @@ U32 Process::run_multithreaded() {
             slice.allow_cross_page=!has_guest_hooks_.load(std::memory_order_relaxed) && pending_first_hits_.empty();
             bool translated=true;
             try {
-                if(slice_step_ && slice.limit>1u) {
+                if(slice_step_) {
+                    slice.first_instruction_prepaid=false;
                     slice_step_(main_slot_.context,memory,local_budget,slice);
                     translated=slice.completed!=0;
                 } else {
                     const U32 before=main_slot_.context.eip;
+                    tick(local_budget,before);
                     translated=step_(main_slot_.context,memory,local_budget);
                     if(translated){slice.completed=1;slice.last_pc=before;}
+                    else ++local_budget;
                 }
             } catch(const GuestFault& fault) {
                 if(!options.no_budget)mt_return_budget(local_budget);
                 if(slice.completed) {
                     previous_pc=slice.last_pc;
-                    if(!options.play_mode)mt_record_slice(slice.last_pc,1u,slice.completed);
+                    mt_record_slice(slice.last_pc,1u,slice.completed);
                 }
                 if(options.fallback_interpreter && fault.kind==FaultKind::unsupported &&
                    std::string_view(fault.what()).find("cannot translate")!=std::string_view::npos) {
-                    auto fb_budget=options.no_budget?1000ull:mt_checkout_budget(1u,main_slot_.context.eip);
-                    const bool ok=try_fallback_interpret(main_slot_.context,main_slot_.context.eip,fb_budget);
-                    if(!options.no_budget)mt_return_budget(fb_budget);
+                    std::uint64_t fb_budget=0;
+                    const bool ok=try_fallback_interpret(main_slot_.context,main_slot_.context.eip,fb_budget,true);
                     if(ok) {
                         previous_pc=fault.address;
-                        if(!options.play_mode)mt_record_slice(fault.address,1u,1u);
+                        mt_record_slice(fault.address,1u,1u);
                         continue;
                     }
                 }
@@ -2714,7 +2727,7 @@ U32 Process::run_multithreaded() {
             if(!options.no_budget)mt_return_budget(local_budget);
             if(slice.completed) {
                 previous_pc=slice.last_pc;
-                if(!options.play_mode)mt_record_slice(slice.last_pc,1u,slice.completed);
+                mt_record_slice(slice.last_pc,1u,slice.completed);
             }
             if(!translated) {
                 if(options.fallback_interpreter) {
@@ -2921,7 +2934,10 @@ void Process::finish_diagnostics() {
 std::string Process::report(const char* instruction_map_sha256) const {
     std::ostringstream out;out<<"{\"schema\":\"win2win.process.v1\",\"input_sha256\":"<<quote(input_sha256);
     if(instruction_map_sha256)out<<",\"instruction_map_sha256\":"<<quote(instruction_map_sha256);
-    out<<",\"exited\":"<<(exited_?"true":"false")<<",\"exit_code\":"<<exit_code_<<",\"eip\":"<<cpu.eip<<",\"esp\":"<<cpu.r[ESP]<<",\"native_instructions\":"<<executed_instructions<<",\"api_calls\":"<<api_calls<<",\"budget_left\":"<<budget<<",\"wait_budget_ms\":"<<options.wait_budget_ms<<",\"guest_processor_count\":"<<options.guest_processor_count<<",\"recent_transfers\":[";
+    const auto fallback=fallback_interpreted_instructions_.load(std::memory_order_relaxed);
+    out<<",\"exited\":"<<(exited_?"true":"false")<<",\"exit_code\":"<<exit_code_<<",\"eip\":"<<cpu.eip<<",\"esp\":"<<cpu.r[ESP]<<",\"guest_instructions\":"<<executed_instructions
+       <<",\"native_instructions\":"<<(executed_instructions-std::min(executed_instructions,fallback))
+       <<",\"fallback_interpreted_instructions\":"<<fallback<<",\"api_calls\":"<<api_calls<<",\"budget_left\":"<<budget<<",\"wait_budget_ms\":"<<options.wait_budget_ms<<",\"guest_processor_count\":"<<options.guest_processor_count<<",\"recent_transfers\":[";
     bool first=true;
     for(const auto& transfer:recent_transfers) {
         if(!first)out<<',';
@@ -3462,7 +3478,12 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                             // Instruction 0 of a slice does not decrement `rem` inside slice_step;
                             // instructions 1..limit-1 decrement `rem` once each (total == slice.completed).
                             --rem;
-                            slice_step(process->cpu,process->memory,rem,slice);
+                            try {
+                                slice_step(process->cpu,process->memory,rem,slice);
+                            } catch(...) {
+                                executed+=slice.completed;
+                                throw;
+                            }
                             if(!slice.completed)throw GuestFault(FaultKind::untranslated,process->cpu.eip,"untranslated diff target");
                             executed+=slice.completed;
                         } else {

@@ -1279,9 +1279,11 @@ class Frontend(unittest.TestCase):
         proj = self.path / 'fast_proj'
         self.invoke('project', image, proj, '--function-lift', '--fast-codegen')
         tu = (proj / 'fn_group_0.cpp').read_text(encoding='utf-8')
-        self.assertNotIn('last_pc', tu)
+        self.assertIn('run.last_pc', tu)
         self.assertEqual(tu.count('verify_page_bytes'), 1)
-        self.assertIn('FastSync', tu)
+        self.assertIn('run.first_instruction_prepaid', tu)
+        self.assertIn('slice_epoch!=current_epoch', tu)
+        self.assertIn('verify_slow_', tu)
         # Ensure 8-bit CMP+Jcc flag fusion masks operands to &0xffu (prevents 0xff != 0xffffffff bug)
         proj_pg = self.path / 'pg_proj'
         self.invoke('project', image, proj_pg)
