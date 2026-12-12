@@ -59,6 +59,76 @@ For helper DLLs, repeat `--module helper.dll`. Never rebase an observed ASLR
 address by hand; store module + RVA and let the trace/profile compiler use the
 PE preferred base and SHA-bound module identity.
 
+### Trace an indirect call or jump
+
+The explainer walks backwards from a near indirect transfer in the primary
+PE32 image. It reports each explored CFG path, including branches, the
+instructions that supplied the method pointer, vtable and receiver, and the
+first point where the tracked value could not be established. Reuse the seed
+file and discovery flags from the candidate build. The site list selects report
+rows and does not seed the CFG.
+
+```sh
+win2win explain-indirect input.exe --site 0x00401095
+win2win explain-indirect input.exe indirect.json --site-file sites.txt --summary \
+  --seed-file seeds.txt --discover-data-tables --discover-rtti --discover-prologues
+```
+
+Use one preferred image VA per line in the site file. Repeat `--site` to select
+individual sites. With `--summary`, the report counts distinct sites per stopping
+reason. One site can have several reasons across its paths. Omitting
+`--summary` includes the path details. Counts include budget and path-limit stops.
+
+Paths are bounded and can include infeasible CFG branches. The report shows
+the selected instruction's byte range and a discovery path with typed edges.
+If a bounded switch trial encounters an overlap, the report includes the two
+byte ranges, the trial's case path, and the incumbent's discovery path.
+The graph uses the same admission checks with or without the report.
+
+The explainer follows register copies, stack stores and reloads, and constant
+stack adjustments. A bounded summary of a straight-line direct callee records
+literal returns, absolute pointer loads, modified registers, stack cleanup, and
+receiver-relative stores. A local receiver publication and reload can connect
+the dispatch to a constructor's vtable install. Alternate ingress, unknown
+aliases, and calls outside the summary stop the analysis. Candidate vtables
+carry `proven: false` and leave runtime dispatch checks enabled.
+
+Use `--indirect-observations observations.tsv` to join pre-verified archive
+evidence. The UTF-8 tab-delimited header has two fields,
+`win2win.indirect-observations.v1` and the lowercase SHA-256 of the input PE.
+Each subsequent row has five fields in order: source VA, target VA, lowercase
+trace SHA-256, decimal sequence number, and trace name. The explainer verifies
+the image binding and reports the supplied trace identity and record number.
+It counts observed sites per stopping reason and checks recorded targets
+against locally identified candidates. Verify trace identities and sequence
+numbers against the archived traces when producing the TSV.
+
+### Verify an indirect recovery batch
+
+```sh
+win2win verify-indirect-batch input.exe indirect-batch.json \
+  --seed-file seeds.txt --defer-prologue-file overlapping-guesses.txt \
+  --protected-pc-file archived-pcs.txt --discover-data-tables --discover-rtti
+```
+
+Each input list takes one preferred VA per line. The command builds its baseline
+and trial sequentially with the same image and flags. Use
+`--defer-prologue-file` to try bounded switches before selected linear-prologue
+guesses in the primary image. Use `--trial-seed-file` to add entry evidence to
+the trial. Optional `--indirect-observations` marks archived source and target
+addresses as protected in addition to `--protected-pc-file`. Pass `--module`
+to include supplied helper images in both graphs.
+
+The verifier checks direct and indirect edges, existing switch pairs, explicit
+roots, diagnostics, and translation of newly admitted instructions. It permits
+retirement only when an overlapping new instruction displaces a boundary
+reachable solely through a linear-prologue guess and the boundary has no
+independent or protected evidence. It returns 3 when the trial fails the gate.
+The JSON distinguishes previously open sites that resolved, newly open sites,
+and retired artifacts. The command keeps both graph trials in memory only as
+needed and writes the audit report. Run the relevant [function replay fixtures](../tools/function-replay/README.md)
+before promoting a batch.
+
 ## 3. Choose the output mode
 
 Use a single slice for instruction/codegen work:

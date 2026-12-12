@@ -22,6 +22,120 @@ class Frontend(unittest.TestCase):
         return result
     def cfg(self,code,*args):
         return json.loads(self.invoke('cfg',make_pe(bytes.fromhex(code)),*args).stdout)
+    def test_explain_indirect_paths_spill_and_archive(self):
+        # Two predecessors store distinct receivers in a slot above the saved EBX.
+        # Both converge through a reload and two vtable loads before the indirect call.
+        image = make_pe(bytes.fromhex(
+            '85c0 7408 89742404 eb06 9090 897c2404 53 8b4c2408 8b11 8b420c 89c3 ffd3 c3'))
+        site = 0x40101c
+        observations = self.path / 'observations.tsv'
+        image_hash = hashlib.sha256(image).hexdigest()
+        witness_hash = 'a' * 64
+        observations.write_text(
+            f'win2win.indirect-observations.v1\t{image_hash}\n'
+            f'{site:#x}\t0x401000\t{witness_hash}\t42\tcapture.jsonl\n', encoding='ascii')
+        sites = self.path / 'sites.txt'
+        sites.write_text(f'{site:#x}\n{site:#x} # duplicate\n', encoding='ascii')
+        options = ['--site-file', sites, '--indirect-observations', observations]
+        report = json.loads(self.invoke('explain-indirect', image, *options).stdout)
+        self.assertEqual(report['input_sha256'], image_hash)
+        self.assertEqual(report['site_count'], 1)
+        self.assertEqual(report['observed_sites'], 1)
+        self.assertEqual(report['blocker_sites'], {'entry_state_unproved': 1})
+        call, = report['sites']
+        self.assertEqual(call['site'], site)
+        self.assertEqual({p['remaining_value'] for p in call['paths']}, {'esi','edi'})
+        for path in call['paths']:
+            self.assertEqual(path['method_slot_bytes'], 12)
+            operations = {d['operation'] for d in path['definitions']}
+            self.assertTrue({'register_copy','method_pointer_load','receiver_field_load',
+                             'stack_load','stack_store'} <= operations)
+            self.assertTrue(path['incoming_branches'])
+        self.assertEqual(call['archived_targets'], [
+            {'target':0x401000,'trace_sha256':witness_hash,'sequence':42,'trace':'capture.jsonl',
+             'matches_local_candidate':False}])
+        summary = json.loads(self.invoke('explain-indirect', image, *options, '--summary').stdout)
+        self.assertEqual(summary['blocker_sites'], report['blocker_sites'])
+        self.assertEqual(summary['sites'], [])
+        self.assertEqual(summary['observation_records'], 1)
+        limited = self.invoke('explain-indirect', image, *options, '--max-instructions', '1', expected=3)
+        self.assertTrue(json.loads(limited.stdout)['budget_exhausted'])
+        self.invoke('explain-indirect', image, observations, *options, expected=1)
+        invalid = observations.read_text(encoding='ascii').replace(image_hash, '0' * 64)
+        observations.write_text(invalid, encoding='ascii')
+        result = self.invoke('explain-indirect', image, *options, expected=1)
+        self.assertIn('input SHA-256 mismatch', result.stderr)
+
+    def test_explain_indirect_candidate_and_blocker(self):
+        # A literal vtable install immediately precedes the load. The receiver
+        # itself comes from a field with unknown reaching writes.
+        code = bytes.fromhex('8b4e04 c70100204000 8b11 ff6204 c3')
+        image = make_pe(code, bytes.fromhex('00000000 0e104000'))
+        report = json.loads(self.invoke('explain-indirect', image, '--site', '0x40100b').stdout)
+        jump, = report['sites']
+        path, = jump['paths']
+        self.assertEqual(path['blocker'], 'object_field_reaching_writes_unproved')
+        self.assertEqual(path['at'], 0x401000)
+        self.assertEqual(path['method_slot_bytes'], 4)
+        self.assertEqual(path['candidate'], {'store':0x401003,'table':0x402000,
+                                            'target':0x40100e,'proven':False})
+
+    def test_explain_indirect_leaf_getter_provenance(self):
+        # The near getter loads EAX from an absolute slot and returns.
+        code = bytes.fromhex('e808000000 8b10 8b4204 ffd0 c3 a100204000 c3')
+        report = json.loads(self.invoke('explain-indirect', make_pe(code), '--site', '0x40100a').stdout)
+        path, = report['sites'][0]['paths']
+        self.assertEqual(path['blocker'], 'absolute_memory_value_unproved')
+        self.assertEqual((path['at'], path['absolute_slot']), (0x40100d, 0x402000))
+        self.assertEqual(path['incoming_branches'], [0x401000])
+        self.assertEqual(path['definitions'][-1]['operation'], 'absolute_pointer_load')
+        self.assertEqual(path['definitions'][-1]['role'], 'receiver')
+
+    def test_explain_indirect_constructor_and_receiver_publication(self):
+        for alias in (False, True):
+            with self.subTest(alias=alias):
+                # Constructor writes [ECX]. The caller publishes ECX in
+                # an object field and reloads it before reading the vtable.
+                gap = bytes.fromhex('891e') if alias else b''
+                code = bytes.fromhex('e816000000 894e04') + gap
+                code += bytes.fromhex('8b4e04 8b11 8b4204 ffd0 c3')
+                code = code.ljust(0x1b, b'\xcc') + bytes.fromhex('c70100204000 c3')
+                code = code.ljust(0x30, b'\xcc') + b'\xc3'
+                image = make_pe(code, bytes.fromhex('00000000 30104000'))
+                site = 0x401010 + len(gap)
+                result = self.invoke('explain-indirect', image, '--site', hex(site))
+                path, = json.loads(result.stdout)['sites'][0]['paths']
+                if alias:
+                    self.assertNotIn('candidate', path)
+                    self.assertEqual(path['blocker'], 'object_field_reaching_writes_unproved')
+                else:
+                    self.assertEqual(path['candidate'], {'store':0x40101b,'table':0x402000,
+                                                         'target':0x401030,'proven':False})
+                    self.assertTrue(any(d['operation']=='object_field_store' for d in path['definitions']))
+
+    def test_explain_indirect_callee_preserves_register_and_cleans_stack(self):
+        # The callee only executes RET 4. EAX remains live, and its RET
+        # removes the argument before the saved pointer is read from ESP.
+        code = bytes.fromhex('b820104000 50 6a00 e805000000 8b0424 ffd0 c20400')
+        report = json.loads(self.invoke('explain-indirect', make_pe(code), '--site', '0x401010').stdout)
+        path, = report['sites'][0]['paths']
+        self.assertEqual(path['blocker'], 'literal_definition')
+        self.assertTrue(any(d['operation']=='callee_stack_cleanup' for d in path['definitions']))
+
+    def test_explain_indirect_reports_call_and_alias_barriers(self):
+        cases = (
+            ('8b118b4204e803000000ffd0c331c0c3', 0x40100a, 0x401005, 'call_clobber_unproved'),
+            ('89442404891e8b442404ffd0c3', 0x40100a, 0x401004, 'memory_write_alias_unproved'),
+        )
+        for code, site, stopped, blocker in cases:
+            with self.subTest(blocker=blocker):
+                result = self.invoke('explain-indirect', make_pe(bytes.fromhex(code)),
+                                     '--site', hex(site))
+                report = json.loads(result.stdout)
+                path, = report['sites'][0]['paths']
+                self.assertEqual((path['at'], path['blocker']), (stopped, blocker))
+                self.assertTrue(path['stopping_instruction'])
+
     def test_basic_pe(self):
         j=json.loads(self.invoke('analyze',make_pe(b'\xc3')).stdout)
         self.assertEqual((j['image_base'],j['entry'],len(j['sections'])),(0x400000,0x401000,2))
@@ -687,6 +801,38 @@ class Frontend(unittest.TestCase):
         self.assertEqual(seeded['recovered_tables'], [])
         self.assertIn(0x401050, {i['address'] for i in seeded['instructions']})
         self.assertEqual(seeded['diagnostics'], [])
+
+        explanation = json.loads(self.invoke('explain-indirect', image, *options,
+                                             '--seed', '0x401050', '--site', '0x401025').stdout)
+        conflict = explanation['sites'][0]['switch_conflict']
+        self.assertEqual((conflict['candidate'], conflict['candidate_end']),
+                         (0x40104e, 0x401053))
+        self.assertEqual((conflict['incumbent'], conflict['incumbent_end']),
+                         (0x401050, 0x401051))
+        self.assertEqual(conflict['case_path'], [0x40104e])
+        self.assertEqual(conflict['incumbent_discovery']['root'], 0x401050)
+        self.assertEqual(conflict['switch_discovery']['root'], 0x401000)
+        self.assertTrue(any(e['kind'].endswith('_candidate')
+                            for e in conflict['switch_discovery']['edges']))
+
+        # With linear prologue discovery alone, the dispatcher is decoded
+        # during the scan. Defer its two competing guesses in a scratch graph.
+        deferred = self.path / 'deferred.txt'
+        deferred.write_text('0x401050\n0x401060\n', encoding='ascii')
+        flags = ('--defer-prologue-file', deferred)
+        batch = json.loads(self.invoke('verify-indirect-batch', image, *flags).stdout)
+        self.assertTrue(batch['accepted'])
+        self.assertEqual(batch['added_switch_pairs'], 2)
+        self.assertEqual(batch['resolved_previous_sites'], [0x401025])
+        self.assertEqual(batch['retired_prologue_artifacts'],
+                         [0x401050, 0x401051, 0x401060, 0x401061])
+        protected = self.path / 'protected.txt'
+        protected.write_text('0x401050\n', encoding='ascii')
+        rejected = self.invoke('verify-indirect-batch', image, *flags,
+                               '--protected-pc-file', protected, expected=3)
+        batch = json.loads(rejected.stdout)
+        self.assertFalse(batch['accepted'])
+        self.assertIn(0x401050, batch['lost_boundaries'])
 
     def test_jump_table_recomputed_guard_index(self):
         # ECX in the guard and EDX at dispatch both compute EBX - 6.

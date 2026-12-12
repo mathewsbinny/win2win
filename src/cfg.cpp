@@ -1,4 +1,5 @@
 #include "win2win/core.hpp"
+#include "win2win/call_summary.hpp"
 #include <algorithm>
 #include <cctype>
 #include <deque>
@@ -189,19 +190,10 @@ std::optional<Address> returned_literal_target(const Graph& graph,InstructionPos
     const auto& call=std::prev(at)->second;
     if(call.next()!=transfer.address || call.flow!=Flow::call || !call.target ||
        call.decoded.operand_width!=32 || call.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR)return {};
-    const auto callee=graph.instructions.find(*call.target);
-    if(callee==graph.instructions.end())return {};
-    const auto& move=callee->second;
-    const auto& dst=move.operands[0];
-    const auto& src=move.operands[1];
-    if(move.decoded.mnemonic!=ZYDIS_MNEMONIC_MOV || dst.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-       dst.reg.value!=ZYDIS_REGISTER_EAX || dst.size!=32 ||
-       src.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || src.imm.is_relative)return {};
-    const auto ret=graph.instructions.find(move.next());
-    if(ret==graph.instructions.end() || ret->second.decoded.mnemonic!=ZYDIS_MNEMONIC_RET ||
-       ret->second.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR ||
-       ret->second.decoded.operand_width!=32 || ret->second.decoded.operand_count_visible)return {};
-    const auto target=Address(src.imm.value.u);
+    const auto summary=summarize_direct_callee(graph,*call.target,2);
+    if(!summary || !summary->returned_literal || summary->stack_pop_bytes ||
+       !summary->field_writes.empty())return {};
+    const auto target=*summary->returned_literal;
     if(!graph.instructions.contains(target))return {};
     return target;
 }
@@ -1117,24 +1109,50 @@ bool speculative_opcode_allowed(const Instruction& ins) {
 // Rejects any seed that decodes invalidly, hits unbacked bytes, uses unsupported
 // privileged/BCD opcodes, or overlaps any committed or trial instruction.
 bool validate_speculative_seeds(const Image& image,const Decoder& decoder,const Graph& g,
-                                std::span<const Address> seeds,std::size_t remaining_budget,bool require_liftable=false) {
+                                std::span<const Address> seeds,std::size_t remaining_budget,bool require_liftable=false,
+                                DecodeConflict* conflict=nullptr) {
     std::map<Address,std::uint8_t> trial; // address -> decoded length
     std::vector<Address> stack(seeds.begin(),seeds.end());
     const std::size_t max_trial=std::min<std::size_t>(remaining_budget,65536u);
+    std::map<Address,Address> parents;
+    if(conflict)for(const auto seed:seeds)parents.emplace(seed,seed);
+    const auto trace=[&](Address pc) {
+        std::vector<Address> path;
+        for(unsigned n=0;n<64;++n) {
+            path.push_back(pc);
+            const auto parent=parents.find(pc);
+            if(parent==parents.end() || parent->second==pc)break;
+            pc=parent->second;
+        }
+        std::reverse(path.begin(),path.end());
+        return path;
+    };
     while(!stack.empty()) {
         const Address a=stack.back();
         stack.pop_back();
         if(g.instructions.contains(a) || trial.contains(a))continue;
         if(trial.size()>=max_trial)return false;
+        const auto overlap=[&](Address prior,unsigned length,bool prior_is_trial,
+                               std::uint64_t end=0) {
+            if(conflict) {
+                if(!end) {
+                    const auto instruction=decoder.decode(image.code(a),a);
+                    end=std::uint64_t(a)+(instruction?instruction->decoded.length:0);
+                }
+                *conflict={a,prior,end,std::uint64_t(prior)+length,prior_is_trial,trace(a),{}};
+                if(prior_is_trial)conflict->incumbent_trial_path=trace(prior);
+            }
+            return false;
+        };
         const auto g_succ=g.instructions.lower_bound(a);
         if(g_succ!=g.instructions.begin()) {
             const auto& p=std::prev(g_succ)->second;
-            if(std::uint64_t(p.address)+p.decoded.length>a)return false;
+            if(std::uint64_t(p.address)+p.decoded.length>a)return overlap(p.address,p.decoded.length,false);
         }
         const auto t_succ=trial.lower_bound(a);
         if(t_succ!=trial.begin()) {
             const auto prev=std::prev(t_succ);
-            if(std::uint64_t(prev->first)+prev->second>a)return false;
+            if(std::uint64_t(prev->first)+prev->second>a)return overlap(prev->first,prev->second,true);
         }
         const auto bytes=image.code(a);
         if(bytes.empty())return false;
@@ -1142,17 +1160,23 @@ bool validate_speculative_seeds(const Image& image,const Decoder& decoder,const 
         if(!decoded || !speculative_opcode_allowed(*decoded) ||
            (require_liftable && !can_lift_instruction(*decoded)))return false;
         const auto end=std::uint64_t(a)+decoded->decoded.length;
-        if(g_succ!=g.instructions.end() && end>g_succ->first)return false;
-        if(t_succ!=trial.end() && end>t_succ->first)return false;
+        if(g_succ!=g.instructions.end() && end>g_succ->first)
+            return overlap(g_succ->first,g_succ->second.decoded.length,false,end);
+        if(t_succ!=trial.end() && end>t_succ->first)
+            return overlap(t_succ->first,t_succ->second,true,end);
         trial.emplace(a,std::uint8_t(decoded->decoded.length));
         const Address next=decoded->next();
+        const auto enqueue=[&](Address to) {
+            if(conflict)parents.try_emplace(to,a);
+            stack.push_back(to);
+        };
         if(decoded->flow==Flow::normal) {
-            stack.push_back(next);
+            enqueue(next);
         } else if(decoded->flow==Flow::call || decoded->flow==Flow::conditional) {
-            if(decoded->flow!=Flow::call || call_has_continuation(image,*decoded))stack.push_back(next);
-            if(decoded->target)stack.push_back(*decoded->target);
+            if(decoded->flow!=Flow::call || call_has_continuation(image,*decoded))enqueue(next);
+            if(decoded->target)enqueue(*decoded->target);
         } else if(decoded->flow==Flow::jump && decoded->target) {
-            stack.push_back(*decoded->target);
+            enqueue(*decoded->target);
         }
     }
     return !trial.empty();
@@ -1310,7 +1334,8 @@ static void discard_switch_data(const Image& image,Graph& graph,const std::set<A
     std::erase_if(graph.jump_table_candidates,[&](Address address){return discard.contains(address);});
 }
 
-Graph discover(const Image& image,Address entry,std::size_t budget,bool include_image_roots,const std::set<Address>& extra_roots,bool discover_object_tables,bool discover_data_tables,bool discover_rtti,bool discover_prologues) {
+Graph discover(const Image& image,Address entry,std::size_t budget,bool include_image_roots,const std::set<Address>& extra_roots,bool discover_object_tables,bool discover_data_tables,bool discover_rtti,bool discover_prologues,
+               const std::set<Address>* explain_switches,const std::set<Address>* defer_prologues) {
     if (image.code(entry).empty()) throw std::runtime_error("seed is not file-backed executable code: "+hex(entry));
     if(!budget)throw std::runtime_error("instruction budget must be positive");
     Graph g;g.entry=entry;g.roots.insert(entry);
@@ -1354,6 +1379,7 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
     bool data_callbacks_scanned=false;
     bool rtti_scanned=false;
     bool prologues_scanned=false;
+    std::vector<Address> deferred_prologues;
     auto drain_speculative=[&]() {
         while(!work.empty() && g.instructions.size()<budget) {
             const auto sa=work.top();work.pop();
@@ -1379,6 +1405,8 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
             }
         }
     };
+    IncomingEdges incoming;
+    std::size_t indexed_edges=0;
     for(;;) {
     while(!work.empty()) {
         if(g.instructions.size()>=budget){g.budget_exhausted=true;g.diagnostics.push_back("instruction budget exhausted; pending targets="+std::to_string(work.size()));break;}
@@ -1589,10 +1617,9 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
     const auto eligible_jump_table=[&](Address pc) {
         return !recovered.contains(pc) && (recover_speculative || !speculative_jump_tables.contains(pc));
     };
-    IncomingEdges incoming;
     if(std::any_of(g.jump_table_candidates.begin(),g.jump_table_candidates.end(),eligible_jump_table)) {
-        for(std::size_t number=0;number<g.edges.size();++number)
-            if(const auto target=g.edges[number].to)incoming[*target].push_back(number);
+        for(;indexed_edges<g.edges.size();++indexed_edges)
+            if(const auto target=g.edges[indexed_edges].to)incoming[*target].push_back(indexed_edges);
     }
     std::vector<std::pair<JumpTable,std::string>> speculative_tables;
     for(auto pc:g.jump_table_candidates) {
@@ -1677,10 +1704,16 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
         decltype(work) pending;
         pending.swap(work);
         for(auto& [table,detail]:speculative_tables) {
+            DecodeConflict collision;
+            const bool explain=explain_switches && explain_switches->contains(table.branch) &&
+                               !g.switch_conflicts.contains(table.branch);
             if(std::any_of(table.targets.begin(),table.targets.end(),
                            [&](Address target){return !g.instructions.contains(target);}) &&
-               !validate_speculative_seeds(image,decoder,g,table.targets,budget-g.instructions.size(),true))
+               !validate_speculative_seeds(image,decoder,g,table.targets,budget-g.instructions.size(),true,
+                                           explain?&collision:nullptr)) {
+                if(collision.incumbent_end)g.switch_conflicts.emplace(table.branch,std::move(collision));
                 continue;
+            }
             recovered.insert(table.branch);
             for(const auto target:table.targets) {
                 leaders.insert(target);
@@ -1791,6 +1824,10 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
         prologues_scanned=true;
         for(const auto target:linear_prologue_targets(image,g)) {
             if(g.instructions.size()>=budget)break;
+            if(defer_prologues && defer_prologues->contains(target)) {
+                deferred_prologues.push_back(target);
+                continue;
+            }
             if(!validate_speculative_seed(image,decoder,g,target,budget-g.instructions.size()))continue;
             leaders.insert(target);
             g.function_candidates.insert(target);
@@ -1799,8 +1836,21 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
             drain_speculative();
         }
     }
+    if(!added && !deferred_prologues.empty()) {
+        for(const auto target:deferred_prologues) {
+            if(g.instructions.size()>=budget)break;
+            if(!validate_speculative_seed(image,decoder,g,target,budget-g.instructions.size()))continue;
+            leaders.insert(target);
+            g.function_candidates.insert(target);
+            edge(g.entry,target,"linear_prologue_candidate",hex(target));
+            added=true;
+            drain_speculative();
+        }
+        deferred_prologues.clear();
+    }
     if(!added)break;
     }
+    incoming.clear();
     discard_switch_data(image,g,speculative_instructions,leaders);
 
     // Check late speculative register transfers with the complete graph so
