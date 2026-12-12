@@ -268,7 +268,8 @@ std::optional<std::int64_t> guarded_affine_adjustment(const Graph& graph,const I
 
 std::optional<GuardLimit> guard_limit(const Graph& graph,const IncomingEdges& incoming,
                                     Address guard,ZydisRegister index,bool inclusive,
-                                    const std::optional<TrackedMemSlot>& mem_slot,bool normalize_byte_index) {
+                                    const std::optional<TrackedMemSlot>& mem_slot,bool normalize_byte_index,
+                                    std::optional<std::int32_t> recomputed_index) {
     auto pc=guard;
     for(unsigned distance=0;distance<16;++distance) {
         if(graph.roots.contains(pc))return {};
@@ -289,7 +290,13 @@ std::optional<GuardLimit> guard_limit(const Graph& graph,const IncomingEdges& in
             if(!limit)return {};
             bool matches=false;
             std::int64_t index_adjustment=0;
-            if(!mem_slot && lhs.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+            if(recomputed_index) {
+                // The guard and the post-guard LEA must compute the same full
+                // 32-bit index. The base register must survive both slices.
+                if(lhs.type!=ZYDIS_OPERAND_TYPE_REGISTER || lhs.size!=32 || lhs.reg.value==index)return {};
+                const auto adjustment=guarded_affine_adjustment(graph,incoming,i.address,lhs.reg.value,index);
+                matches=adjustment && *adjustment==-std::int64_t(*recomputed_index);
+            } else if(!mem_slot && lhs.type==ZYDIS_OPERAND_TYPE_REGISTER &&
                (lhs.size==8 || lhs.size==16 || lhs.size==32) &&
                ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LEGACY_32,lhs.reg.value)==index) {
                 matches=true;
@@ -331,14 +338,15 @@ std::optional<JumpTableBounds> jump_table_bounds(const Graph& graph,const Incomi
         unsigned distance;
         ZydisRegister reg;
         std::optional<TrackedMemSlot> mem;
+        std::optional<std::int32_t> recomputed_index;
     };
-    std::vector<PathState> paths{{jump,0,index,std::nullopt}};
-    std::set<std::tuple<Address,ZydisRegister,std::optional<TrackedMemSlot>>> visited;
+    std::vector<PathState> paths{{jump,0,index,std::nullopt,std::nullopt}};
+    std::set<std::tuple<Address,ZydisRegister,std::optional<TrackedMemSlot>,std::optional<std::int32_t>>> visited;
     JumpTableBounds bounds;
     while(!paths.empty()) {
         const auto state=paths.back();
         paths.pop_back();
-        if(!visited.emplace(state.pc,state.reg,state.mem).second)continue;
+        if(!visited.emplace(state.pc,state.reg,state.mem,state.recomputed_index).second)continue;
         if(visited.size()>64 || graph.roots.contains(state.pc))return {};
         const auto edges=incoming.find(state.pc);
         if(edges==incoming.end())return {};
@@ -350,6 +358,7 @@ std::optional<JumpTableBounds> jump_table_bounds(const Graph& graph,const Incomi
                 if(edge.kind=="fallthrough" && (pred.next()!=state.pc || pred.address>=state.pc))return {};
                 auto next_reg=state.reg;
                 auto next_mem=state.mem;
+                auto recomputed_index=state.recomputed_index;
                 if(!next_mem && writes_register(pred,next_reg)) {
                     const auto& dst=pred.operands[0];
                     const auto& src=pred.operands[1];
@@ -357,10 +366,17 @@ std::optional<JumpTableBounds> jump_table_bounds(const Graph& graph,const Incomi
                                             pred.decoded.mnemonic==ZYDIS_MNEMONIC_MOVZX) &&
                         dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.size==32 && dst.reg.value==next_reg;
                     if(is_reg_copy && src.type==ZYDIS_OPERAND_TYPE_REGISTER &&
-                       (src.size==8 || src.size==16 || src.size==32)) {
+                       (src.size==32 || (!recomputed_index && (src.size==8 || src.size==16)))) {
                         next_reg=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LEGACY_32,src.reg.value);
-                    } else if(is_reg_copy && as_tracked_mem(src)) {
+                    } else if(!recomputed_index && is_reg_copy && as_tracked_mem(src)) {
                         next_mem=as_tracked_mem(src);
+                    } else if(!normalize_byte_index && !recomputed_index &&
+                              pred.decoded.mnemonic==ZYDIS_MNEMONIC_LEA && pred.decoded.address_width==32 &&
+                              dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.size==32 && dst.reg.value==next_reg &&
+                              src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.mem.base!=ZYDIS_REGISTER_NONE &&
+                              src.mem.index==ZYDIS_REGISTER_NONE && src.mem.base!=next_reg) {
+                        next_reg=src.mem.base;
+                        recomputed_index=std::int32_t(src.mem.disp.value);
                     } else {
                         return {};
                     }
@@ -373,7 +389,7 @@ std::optional<JumpTableBounds> jump_table_bounds(const Graph& graph,const Incomi
                        (next_mem->index!=ZYDIS_REGISTER_NONE && writes_register(pred,next_mem->index)))
                         return {};
                 }
-                paths.push_back({pred.address,state.distance+1,next_reg,next_mem});
+                paths.push_back({pred.address,state.distance+1,next_reg,next_mem,recomputed_index});
                 continue;
             }
             const auto mnemonic=pred.decoded.mnemonic;
@@ -384,7 +400,8 @@ std::optional<JumpTableBounds> jump_table_bounds(const Graph& graph,const Incomi
             const bool exclusive=(taken && mnemonic==ZYDIS_MNEMONIC_JB) ||
                                  (fallthrough && mnemonic==ZYDIS_MNEMONIC_JNB);
             if(!inclusive && !exclusive)return {};
-            const auto count=guard_limit(graph,incoming,pred.address,state.reg,inclusive,state.mem,normalize_byte_index);
+            const auto count=guard_limit(graph,incoming,pred.address,state.reg,inclusive,state.mem,
+                                         normalize_byte_index,state.recomputed_index);
             if(!count || (bounds.entries && bounds.index_adjustment!=count->index_adjustment))return {};
             bounds.entries=std::max(bounds.entries,count->entries);
             bounds.index_adjustment=count->index_adjustment;
