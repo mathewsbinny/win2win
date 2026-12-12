@@ -66,11 +66,16 @@ std::optional<CalleeSummary> summarize_direct_callee(const Graph& graph,Address 
             result.return_definition=instruction.address;
             result.returned_literal.reset();
             result.returned_absolute_slot.reset();
+            result.returned_entry_field=false;
             if(dst.reg.value!=ZYDIS_REGISTER_EAX)continue;
             if(literal)result.returned_literal=std::uint32_t(src.imm.value.u);
-            else if(flat_memory(instruction,src) && src.size==32 &&
-                    src.mem.base==ZYDIS_REGISTER_NONE && src.mem.index==ZYDIS_REGISTER_NONE)
-                result.returned_absolute_slot=Address(src.mem.disp.value);
+            else if(flat_memory(instruction,src) && src.size==32 && src.mem.index==ZYDIS_REGISTER_NONE) {
+                if(src.mem.base==ZYDIS_REGISTER_NONE)
+                    result.returned_absolute_slot=Address(src.mem.disp.value);
+                else if(general_register(src.mem.base) && src.mem.base!=ZYDIS_REGISTER_ESP &&
+                        src.mem.base!=ZYDIS_REGISTER_EBP && !result.modified.contains(src.mem.base))
+                    result.returned_entry_field=true;
+            }
             continue;
         }
 
@@ -87,9 +92,25 @@ std::optional<CalleeSummary> summarize_direct_callee(const Graph& graph,Address 
 namespace {
 using StackOffset=std::optional<std::int64_t>;
 
+// These MSVCR80 imports use caller cleanup. Only the x87 intrinsics
+// are known to avoid guest writes through pointer arguments.
+std::optional<bool> crt_tail_writes_arguments(const Import* import,bool include_buffer_copies=false) {
+    if(!import)return {};
+    auto dll=import->dll;
+    std::transform(dll.begin(),dll.end(),dll.begin(),[](unsigned char c){return char(std::tolower(c));});
+    if(dll!="msvcr80.dll")return {};
+    if(import->name=="_CIsqrt" || import->name=="_CIsin" || import->name=="_CIcos" ||
+       import->name=="_CIasin" || import->name=="_CIacos" || import->name=="_CIexp")return false;
+    if(import->name=="memset" || (include_buffer_copies &&
+       (import->name=="memmove" || import->name=="memcpy")))return true;
+    return {};
+}
+
 struct FrameState {
     Address pc{};
     StackOffset sp{0},bp;
+    StackOffset argument;
+    std::map<ZydisRegister,std::int64_t> frame_pointers;
     std::set<ZydisRegister> modified;
     std::map<std::int64_t,ZydisRegister> saved;
     auto operator<=>(const FrameState&) const = default;
@@ -115,12 +136,14 @@ struct FrameState {
             set_sp(*sp+4);
         } else modified.insert(reg);
         if(reg==ZYDIS_REGISTER_EBP)bp.reset();
+        frame_pointers.erase(reg);
     }
 };
 
 StackOffset frame_base(const FrameState& state,ZydisRegister reg) {
     if(reg==ZYDIS_REGISTER_ESP)return state.sp;
     if(reg==ZYDIS_REGISTER_EBP)return state.bp;
+    if(const auto found=state.frame_pointers.find(reg);found!=state.frame_pointers.end())return found->second;
     return {};
 }
 
@@ -188,6 +211,8 @@ void apply_frame_instruction(FrameState& state,const Instruction& ins,bool& outs
     StackOffset assignment;
     if(full_register(dst)) {
         if(mov && full_register(src))assignment=frame_base(state,src.reg.value);
+        else if(mov && state.argument && src.size==32 && frame_address(state,ins,src)==StackOffset{4})
+            assignment=state.argument;
         else if(op==ZYDIS_MNEMONIC_LEA)assignment=frame_address(state,ins,src);
         else if(dst.reg.value==ZYDIS_REGISTER_ESP && state.sp &&
                 (op==ZYDIS_MNEMONIC_SUB || op==ZYDIS_MNEMONIC_ADD) &&
@@ -208,13 +233,17 @@ void apply_frame_instruction(FrameState& state,const Instruction& ins,bool& outs
             fixed_frame_store(op) && operand.size && operand.size%8==0;
         const auto offset=fixed?frame_address(state,ins,operand):std::nullopt;
         const auto bytes=operand.size/8;
-        if(!offset || *offset < -65536 || *offset+bytes>0) {
+        if(!offset || *offset < -65536 || *offset+bytes>65536) {
             state.saved.clear();
+            state.argument.reset();
             outside=true;
             continue;
         }
+        if(*offset+bytes>0)outside=true;
+        if(*offset<4 && *offset+bytes>0)state.saved.clear();
+        if(*offset<8 && *offset+bytes>4)state.argument.reset();
         state.write_stack(*offset,bytes);
-        if(mov && operand.size==32 && state.sp && *offset>=*state.sp && full_register(src) &&
+        if(mov && operand.size==32 && state.sp && *offset>=*state.sp && *offset+4<=0 && full_register(src) &&
            src.reg.value!=ZYDIS_REGISTER_ESP && !state.modified.contains(src.reg.value))
             state.saved[*offset]=src.reg.value;
     }
@@ -227,12 +256,18 @@ void apply_frame_instruction(FrameState& state,const Instruction& ins,bool& outs
         const bool exact=full_register(dst) && dst.reg.value==reg;
         if(reg==ZYDIS_REGISTER_ESP)state.set_sp(exact?assignment:std::nullopt);
         if(reg==ZYDIS_REGISTER_EBP)state.bp=exact?assignment:std::nullopt;
+        if(reg!=ZYDIS_REGISTER_ESP && reg!=ZYDIS_REGISTER_EBP) {
+            state.frame_pointers.erase(reg);
+            if(state.argument && exact && assignment)state.frame_pointers.emplace(reg,*assignment);
+        }
     }
 }
 }
 
-CalleeRegisterAnalysis::CalleeRegisterAnalysis(const Image& image,const Graph& graph)
-    :image_(image),graph_(graph) {
+CalleeRegisterAnalysis::CalleeRegisterAnalysis(const Image& image,const Graph& graph,
+                                               bool use_resolved_call_edges,bool deep)
+    :image_(image),graph_(graph),use_resolved_call_edges_(use_resolved_call_edges),
+     depth_limit_(deep?8:4),instruction_limit_(deep?512:128) {
     outgoing_.reserve(graph.edges.size());
     for(const auto& edge:graph.edges)outgoing_.push_back(&edge);
     std::sort(outgoing_.begin(),outgoing_.end(),[](const Edge* a,const Edge* b){return a->from<b->from;});
@@ -246,8 +281,43 @@ bool CalleeRegisterAnalysis::edge_exists(Address from,std::optional<Address> to,
     return false;
 }
 
+const Edge* CalleeRegisterAnalysis::resolved_call_edge(Address call) const {
+    if(!use_resolved_call_edges_)return nullptr;
+    auto it=std::lower_bound(outgoing_.begin(),outgoing_.end(),call,
+        [](const Edge* edge,Address pc){return edge->from<pc;});
+    const Edge* resolution=nullptr;
+    for(;it!=outgoing_.end() && (*it)->from==call;++it) {
+        const auto* edge=*it;
+        if(edge->kind=="call_continuation")continue;
+        if(resolution || (edge->kind!="call_import" && edge->kind!="call_readonly_pointer" &&
+                          edge->kind!="call_register_constant"))return nullptr;
+        resolution=edge;
+    }
+    return resolution;
+}
+
+bool CalleeRegisterAnalysis::resolved_call_preserves_register(const Instruction& call,ZydisRegister reg) {
+    if(call.flow!=Flow::call || call.target || call.decoded.operand_width!=32 ||
+       call.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR)return false;
+    const auto* edge=resolved_call_edge(call.address);
+    if(!edge)return false;
+    if(edge->kind=="call_import")
+        return reg==ZYDIS_REGISTER_EBX || reg==ZYDIS_REGISTER_EBP ||
+               reg==ZYDIS_REGISTER_ESI || reg==ZYDIS_REGISTER_EDI;
+    const auto* modified=edge->to?modified_registers(*edge->to):nullptr;
+    return modified && !modified->contains(reg);
+}
+
 const std::set<ZydisRegister>* CalleeRegisterAnalysis::modified_registers(Address entry) {
-    return modified_registers(entry,4);
+    return modified_registers(entry,depth_limit_);
+}
+
+const std::set<ZydisRegister>* CalleeRegisterAnalysis::modified_registers_with_frame_argument(
+    Address entry,std::int64_t offset) {
+    if(offset<8 || offset>65535)return nullptr;
+    const auto [it,inserted]=argument_frames_.try_emplace(std::pair(entry,offset));
+    if(inserted)it->second=analyze_frame(entry,depth_limit_,offset);
+    return it->second?&it->second->modified:nullptr;
 }
 
 const std::set<ZydisRegister>* CalleeRegisterAnalysis::modified_registers(Address entry,unsigned depth) {
@@ -261,7 +331,7 @@ const std::set<ZydisRegister>* CalleeRegisterAnalysis::modified_registers(Addres
 }
 
 std::optional<unsigned> CalleeRegisterAnalysis::frame_local_stack_pop(Address entry) {
-    if(const auto* frame=frame_effects(entry,4);frame && !frame->writes_outside_frame)
+    if(const auto* frame=frame_effects(entry,depth_limit_);frame && !frame->writes_outside_frame)
         return frame->pop_bytes;
     return {};
 }
@@ -273,14 +343,21 @@ const CalleeRegisterAnalysis::FrameEffects* CalleeRegisterAnalysis::frame_effect
     return it->second?&*it->second:nullptr;
 }
 
-std::optional<CalleeRegisterAnalysis::FrameEffects> CalleeRegisterAnalysis::analyze_frame(Address entry,unsigned depth) {
+std::optional<CalleeRegisterAnalysis::FrameEffects> CalleeRegisterAnalysis::analyze_frame(
+    Address entry,unsigned depth,std::optional<std::int64_t> argument) {
     FrameState initial{};
     initial.pc=entry;
+    initial.argument=argument;
     std::set<FrameState> seen{initial};
     std::vector<FrameState> work{initial};
     std::optional<unsigned> pop_bytes;
     FrameEffects result;
-    constexpr std::size_t state_limit=128;
+    const auto record_return=[&](const FrameState& state,unsigned count) {
+        if(pop_bytes && *pop_bytes!=count)return false;
+        pop_bytes=count;
+        result.modified.insert(state.modified.begin(),state.modified.end());
+        return true;
+    };
     for(std::size_t n=0;n<work.size();++n) {
         auto state=work[n];
         const auto pc=state.pc;
@@ -291,7 +368,7 @@ std::optional<CalleeRegisterAnalysis::FrameEffects> CalleeRegisterAnalysis::anal
             if(!edge_exists(pc,target,kind))return false;
             state.pc=target;
             if(seen.insert(state).second) {
-                if(work.size()==state_limit)return false;
+                if(work.size()==instruction_limit_)return false;
                 work.push_back(state);
             }
             return true;
@@ -306,9 +383,21 @@ std::optional<CalleeRegisterAnalysis::FrameEffects> CalleeRegisterAnalysis::anal
                 if(!ins.target || !follow(*ins.target,"branch_taken") ||
                    !follow(ins.next(),"branch_not_taken"))return {};
                 break;
-            case Flow::jump:
-                if(!ins.target || !follow(*ins.target,"jump_direct"))return {};
+            case Flow::jump: {
+                if(ins.target) {
+                    if(!follow(*ins.target,"jump_direct"))return {};
+                    break;
+                }
+                if(state.sp!=StackOffset{0} || !ins.absolute_slot ||
+                   ins.decoded.operand_width!=32 || ins.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR ||
+                   !edge_exists(pc,{},"jump_import"))return {};
+                const auto writes_arguments=crt_tail_writes_arguments(image_.import_at(*ins.absolute_slot),use_resolved_call_edges_);
+                if(!writes_arguments)return {};
+                state.modified.insert({ZYDIS_REGISTER_EAX,ZYDIS_REGISTER_ECX,ZYDIS_REGISTER_EDX});
+                result.writes_outside_frame|=*writes_arguments;
+                if(!record_return(state,0))return {};
                 break;
+            }
             case Flow::call: {
                 if(ins.decoded.operand_width!=32 || ins.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR)return {};
                 if(ins.target) {
@@ -317,19 +406,42 @@ std::optional<CalleeRegisterAnalysis::FrameEffects> CalleeRegisterAnalysis::anal
                     if(!callee)return {};
                     if(callee->writes_outside_frame || !state.sp) {
                         state.saved.clear();
+                        state.argument.reset();
                         result.writes_outside_frame=true;
                     }
                     if(callee->modified.contains(ZYDIS_REGISTER_EBP))state.bp.reset();
                     state.modified.insert(callee->modified.begin(),callee->modified.end());
+                    for(const auto reg:callee->modified)state.frame_pointers.erase(reg);
                     if(state.sp)state.set_sp(*state.sp+callee->pop_bytes);
                 } else {
-                    if(!ins.absolute_slot || !image_.import_at(*ins.absolute_slot) ||
-                       !edge_exists(pc,{},"call_import"))return {};
-                    // Native register effects are known, but the import may
-                    // write through an argument and its stack pop is unknown.
-                    state.set_sp({});
+                    const auto* binding=ins.absolute_slot?image_.import_at(*ins.absolute_slot):nullptr;
+                    const auto* resolution=resolved_call_edge(pc);
+                    if((!binding || !edge_exists(pc,{},"call_import")) &&
+                       (!resolution || resolution->kind!="call_import"))return {};
+                    if(!binding && resolution) {
+                        for(const auto& import:image_.imports)
+                            if(import.dll+"!"+import.name==resolution->detail) {
+                                binding=&import;
+                                break;
+                            }
+                    }
+                    // Unknown cleanup invalidates ESP. Buffer imports use caller
+                    // cleanup, but can still overwrite an aliased save slot.
+                    const auto writes_arguments=use_resolved_call_edges_?
+                        crt_tail_writes_arguments(binding,true):std::optional<bool>{};
+                    if(!writes_arguments) {
+                        state.set_sp({});
+                        state.frame_pointers.clear();
+                    }
+                    if(writes_arguments.value_or(true)) {
+                        state.saved.clear();
+                        state.argument.reset();
+                        result.writes_outside_frame=true;
+                    }
+                    state.frame_pointers.erase(ZYDIS_REGISTER_EAX);
+                    state.frame_pointers.erase(ZYDIS_REGISTER_ECX);
+                    state.frame_pointers.erase(ZYDIS_REGISTER_EDX);
                     state.modified.insert({ZYDIS_REGISTER_EAX,ZYDIS_REGISTER_ECX,ZYDIS_REGISTER_EDX});
-                    result.writes_outside_frame=true;
                 }
                 if(!follow(ins.next(),"call_continuation"))return {};
                 break;
@@ -339,9 +451,7 @@ std::optional<CalleeRegisterAnalysis::FrameEffects> CalleeRegisterAnalysis::anal
                    ins.decoded.operand_width!=32 || ins.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR ||
                    !edge_exists(pc,{},"return"))return {};
                 const unsigned count=ins.decoded.operand_count_visible?unsigned(ins.operands[0].imm.value.u):0u;
-                if(pop_bytes && *pop_bytes!=count)return {};
-                pop_bytes=count;
-                result.modified.insert(state.modified.begin(),state.modified.end());
+                if(!record_return(state,count))return {};
                 break;
             }
             default:return {};
@@ -357,7 +467,6 @@ std::optional<std::set<ZydisRegister>> CalleeRegisterAnalysis::analyze(Address e
     std::set<Address> seen{entry};
     std::vector<Address> work{entry};
     bool saw_return=false;
-    constexpr std::size_t instruction_limit=128;
     for(std::size_t n=0;n<work.size();++n) {
         const auto pc=work[n];
         const auto it=graph_.instructions.find(pc);
@@ -371,7 +480,7 @@ std::optional<std::set<ZydisRegister>> CalleeRegisterAnalysis::analyze(Address e
         const auto follow=[&](Address target,std::string_view kind) {
             if(!edge_exists(pc,target,kind))return false;
             if(seen.insert(target).second) {
-                if(work.size()==instruction_limit)return false;
+                if(work.size()==instruction_limit_)return false;
                 work.push_back(target);
             }
             return true;
@@ -396,9 +505,17 @@ std::optional<std::set<ZydisRegister>> CalleeRegisterAnalysis::analyze(Address e
                     if(!effects)return {};
                     modified.insert(effects->begin(),effects->end());
                 } else {
-                    if(!ins.absolute_slot || !image_.import_at(*ins.absolute_slot) ||
-                       !edge_exists(pc,{},"call_import"))return {};
-                    modified.insert({ZYDIS_REGISTER_EAX,ZYDIS_REGISTER_ECX,ZYDIS_REGISTER_EDX});
+                    const auto* resolution=resolved_call_edge(pc);
+                    if(resolution && resolution->to) {
+                        const auto* effects=modified_registers(*resolution->to,depth-1);
+                        if(!effects)return {};
+                        modified.insert(effects->begin(),effects->end());
+                    } else {
+                        if((!ins.absolute_slot || !image_.import_at(*ins.absolute_slot) ||
+                            !edge_exists(pc,{},"call_import")) &&
+                           (!resolution || resolution->kind!="call_import"))return {};
+                        modified.insert({ZYDIS_REGISTER_EAX,ZYDIS_REGISTER_ECX,ZYDIS_REGISTER_EDX});
+                    }
                 }
                 break;
             case Flow::ret:

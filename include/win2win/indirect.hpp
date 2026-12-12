@@ -9,5 +9,5 @@ struct IndirectObservation {
 };
 
 std::string indirect_report(const Image& image,const Graph& graph,const std::set<Address>& sites,
-                            const std::multimap<Address,IndirectObservation>& observations,bool summary=false);
+                            const std::multimap<Address,IndirectObservation>& observations,bool summary=false,bool prove_literals=false,bool deep=false);
 }

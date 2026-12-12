@@ -100,6 +100,24 @@ carry `proven: false` and leave runtime dispatch checks enabled. A recognized
 `TlsGetValue` wrapper reports the TLS index's storage address and the
 import instruction. The value depends on the same thread's reaching writes.
 
+Use `--deep` when an instruction, path, or callee-summary limit stops the
+analysis. For explanations, this raises the bounds on the backward search
+and the callee return analysis. A resolved import continuation can establish
+that an x86 nonvolatile register survives a normal return. The report can
+then continue to an earlier definition. Keep tracking memory writes
+separately, since a buffer operation can overwrite a saved register slot
+through an alias.
+
+For a vtable that changes during teardown, replay both receiver states with
+the original instructions and record the selected slot and target. Record
+whether the replay supplied the order of teardown and reentry. A fixture
+with that ordering establishes the dispatch result under those conditions.
+An archived source-to-target match establishes what ran in that trace.
+Promoting a target requires accounting for competing writes and unresolved
+calls along the incoming paths. Keep checked dispatch where that proof is
+open.
+
+
 Use `--indirect-observations observations.tsv` to join pre-verified archive
 evidence. The UTF-8 tab-delimited header has two fields,
 `win2win.indirect-observations.v1` and the lowercase SHA-256 of the input PE.
