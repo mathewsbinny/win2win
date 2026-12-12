@@ -39,6 +39,15 @@ struct Win32State {
         std::vector<U32> slabs;
     };
     struct BufferedInputCounters {
+        enum class Operation { cooperative, acquire, unacquire, read };
+        struct Sample {
+            std::int64_t elapsed_ms{};
+            Operation operation{};
+            U32 device{},window{},result{},flags{},requested{},returned{},copied{},width{};
+            bool foreground_present{},foreground_process{},foreground_window{};
+            bool focus_known{},focused_window{},has_output{};
+            std::uint64_t sequence{};
+        };
         struct Transition {
             std::int64_t elapsed_ms{};
             U32 down{},up{};
@@ -47,6 +56,20 @@ struct Win32State {
         std::uint64_t peek_events{},delivered_events{},button_down{},button_up{};
         std::uint64_t transition_batches{};
         std::array<Transition,64> transitions{};
+        std::array<Sample,512> reads{};
+        std::array<Sample,64> lifecycle{};
+        std::uint64_t read_samples{},lifecycle_samples{};
+
+        void record_sample(Sample sample) noexcept {
+            sample.sequence=read_samples+lifecycle_samples;
+            if(sample.operation==Operation::read) {
+                reads[read_samples%reads.size()]=sample;
+                ++read_samples;
+            } else {
+                lifecycle[lifecycle_samples%lifecycle.size()]=sample;
+                ++lifecycle_samples;
+            }
+        }
 
         void record_transitions(std::int64_t elapsed_ms,U32 down,U32 up) noexcept {
             if(!down && !up)return;

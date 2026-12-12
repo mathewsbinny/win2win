@@ -421,7 +421,15 @@ try{
         profile.keyboard.record_transitions(0,0,0);
         for(std::int64_t elapsed=0;elapsed<66;++elapsed)
             profile.keyboard.record_transitions(elapsed,1,2);
+        using Input=wr::Win32State::BufferedInputCounters;
+        profile.keyboard.record_sample({0,Input::Operation::acquire,7,8,0});
+        for(std::int64_t elapsed=0;elapsed<514;++elapsed)
+            profile.keyboard.record_sample({elapsed,Input::Operation::read,7,8,0});
         const auto report=input.report();
+        CHECK(report.find("\"timeline_samples\":515,\"timeline\":[{\"elapsed_ms\":0,\"operation\":\"acquire\"")!=std::string::npos);
+        CHECK(report.find("{\"elapsed_ms\":2,\"operation\":\"get_device_data\"")!=std::string::npos);
+        CHECK(report.find("{\"elapsed_ms\":1,\"operation\":\"get_device_data\"")==std::string::npos);
+        CHECK(report.find("{\"elapsed_ms\":513,\"operation\":\"get_device_data\"")!=std::string::npos);
         CHECK(report.find("\"button_down\":66,\"button_up\":132,\"transition_batches\":66")!=std::string::npos);
         CHECK(report.find("\"recent_transitions\":[{\"elapsed_ms\":2,\"down\":1,\"up\":2}")!=std::string::npos);
         CHECK(report.find("{\"elapsed_ms\":65,\"down\":1,\"up\":2}]")!=std::string::npos);
