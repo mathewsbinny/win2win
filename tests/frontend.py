@@ -211,6 +211,45 @@ class Frontend(unittest.TestCase):
                 self.assertEqual(path['blocker'], 'literal_definition')
                 self.assertEqual(path['at'], 0x401000)
 
+    def test_explain_indirect_summary_reuses_equivalent_loop_states(self):
+        # Every arm preserves EAX. Reconverging diamonds would enumerate
+        # exponentially many witnesses without merging equal value states.
+        code = bytes.fromhex('b830104000') + bytes.fromhex('740190') * 16
+        code += bytes.fromhex('4a75cd ffd0 c3')
+        report = json.loads(self.invoke('explain-indirect', make_pe(code),
+                                        '--site', '0x401038', '--summary').stdout)
+        self.assertEqual(report['blocker_sites'], {'literal_definition': 1})
+        self.assertEqual(report['literal_definition_site_addresses'], [0x401038])
+        self.assertEqual(report['instruction_limit_site_addresses'], [])
+        self.assertEqual(report['path_limit_site_addresses'], [])
+
+    def test_explain_indirect_literal_proof_checks_unmodeled_ingress(self):
+        code = bytes.fromhex('7407 b830104000 eb05 b834104000 ffd0 c3')
+        code = code.ljust(0x30, b'\xcc') + b'\xc3\xcc\xcc\xcc\xc3'
+        image = make_pe(code)
+        args = ['explain-indirect', image, '--site', '0x40100e', '--seed', '0x401030',
+                '--seed', '0x401034', '--summary', '--prove-literals']
+        report = json.loads(self.invoke(*args).stdout)
+        proof, = report['literal_target_proofs']
+        self.assertTrue(proof['proven'])
+        self.assertEqual([target['target'] for target in proof['targets']], [0x401030, 0x401034])
+        report = json.loads(self.invoke(*args, '--seed', '0x40100e').stdout)
+        proof, = report['literal_target_proofs']
+        self.assertFalse(proof['proven'])
+        self.assertIn('entry_state_unproved', proof['blockers'])
+
+    def test_explain_indirect_deep_reaches_a_definition_beyond_default_budget(self):
+        code = bytes.fromhex('b830114000') + b'\x90' * 100 + bytes.fromhex('ffd0 c3')
+        code = code.ljust(0x130, b'\xcc') + b'\xc3'
+        args = ['explain-indirect', make_pe(code), '--site', '0x401069', '--seed', '0x401130',
+                '--summary', '--prove-literals']
+        report = json.loads(self.invoke(*args).stdout)
+        self.assertEqual(report['instruction_limit_site_addresses'], [0x401069])
+        self.assertFalse(report['literal_target_proofs'][0]['proven'])
+        report = json.loads(self.invoke(*args, '--deep').stdout)
+        self.assertEqual(report['instruction_limit_site_addresses'], [])
+        self.assertTrue(report['literal_target_proofs'][0]['proven'])
+
     def test_explain_indirect_prunes_signed_and_unsigned_range_conflicts(self):
         cases = (
             ('83fa08 7208', '83fa08 7208', [0x401030]),
@@ -289,6 +328,76 @@ class Frontend(unittest.TestCase):
                 self.assertEqual(path['blocker'], blocker)
                 if operation:
                     self.assertIn(operation, [d['operation'] for d in path['definitions']])
+
+    def test_explain_indirect_tracks_crt_tail_thunk_register_and_alias_effects(self):
+        code = bytes.fromhex('be30104000 e816000000 ffd6 c3').ljust(0x20, b'\xcc')
+        code += bytes.fromhex('56 31f6 e818000000 5e c3')
+        code = code.ljust(0x30, b'\xcc') + b'\xc3'
+        code = code.ljust(0x40, b'\xcc') + bytes.fromhex('ff25a0204000')
+        for symbol, blocker in ((b'_CIsqrt', 'literal_definition'),
+                                (b'_CIcos', 'literal_definition'),
+                                (b'_CIasin', 'literal_definition'),
+                                (b'memset', 'call_clobber_unproved'),
+                                (b'unknown', 'call_clobber_unproved')):
+            with self.subTest(symbol=symbol):
+                image = with_imports(code)
+                image[0x460:0x480] = b'MsVcR80.DlL\0'.ljust(32, b'\0')
+                image[0x4c2:0x4e2] = (symbol + b'\0').ljust(32, b'\0')
+                report = json.loads(self.invoke('explain-indirect', image, '--site', '0x40100a').stdout)
+                self.assertEqual(report['blocker_sites'], {blocker:1})
+
+    def test_explain_indirect_uses_proven_import_continuations(self):
+        cases = (
+            ('be30104000 ffd0 ffd6 c3', 0x401007, 'call_clobber_unproved'),
+            ('be30104000 ff15a0204000 ffd6 c3', 0x40100b, 'literal_definition'),
+            ('be30104000 8b1da0204000 ffd3 ffd6 c3', 0x40100d, 'literal_definition'),
+            ('b830104000 ff15a0204000 ffd0 c3', 0x40100b, 'call_clobber_unproved'),
+        )
+        for code, site, blocker in cases:
+            with self.subTest(code=code):
+                image = with_imports(bytes.fromhex(code))
+                report = json.loads(self.invoke('explain-indirect', image, '--site', hex(site)).stdout)
+                self.assertEqual(report['blocker_sites'], {blocker:1})
+                if blocker=='literal_definition':
+                    path, = report['sites'][0]['paths']
+                    self.assertIn('resolved_call_preserves_register',
+                                  [definition['operation'] for definition in path['definitions']])
+
+    def test_explain_indirect_deep_extends_callee_summary_budget(self):
+        # Each helper has a direct call and RET. The innermost helper saves
+        # and restores ESI, so a complete normal-return summary preserves it.
+        code = bytes.fromhex('be60104000 e803000000 ffd6 c3')
+        code += bytes.fromhex('e801000000 c3') * 5
+        code += bytes.fromhex('56 31f6 5e c3')
+        for flags, blocker in (((), 'call_clobber_unproved'), (('--deep',), 'literal_definition')):
+            with self.subTest(flags=flags):
+                report = json.loads(self.invoke('explain-indirect', make_pe(code), '--site',
+                                                '0x40100a', *flags).stdout)
+                self.assertEqual(report['blocker_sites'], {blocker:1})
+
+    def test_explain_indirect_checks_caller_frame_argument_overlap(self):
+        for argument, blocker in (('8d442408 50', 'literal_definition'),
+                                  ('8d4424f4 50', 'call_clobber_unproved')):
+            with self.subTest(argument=argument):
+                code = bytes.fromhex('be40104000 '+argument+' e811000000 83c404 ffd6 c3')
+                code = code.ljust(0x20, b'\xcc') + bytes.fromhex('56 31f6 8b442408 c70001000000 5e c3')
+                report = json.loads(self.invoke('explain-indirect', make_pe(code), '--site', '0x401012').stdout)
+                self.assertEqual(report['blocker_sites'], {blocker:1})
+                if blocker=='literal_definition':
+                    path, = report['sites'][0]['paths']
+                    self.assertIn('callee_frame_argument_preserves_register',
+                                  [definition['operation'] for definition in path['definitions']])
+
+    def test_explain_indirect_looks_up_getter_field_in_the_caller(self):
+        code = bytes.fromhex('895118 e818000000 8b10 8b4204 ffd0 c3').ljust(0x20, b'\xcc')
+        code += bytes.fromhex('8b4118 c3')
+        report = json.loads(self.invoke('explain-indirect', make_pe(code), '--site', '0x40100d').stdout)
+        path, = report['sites'][0]['paths']
+        self.assertEqual(path['blocker'], 'entry_state_unproved')
+        self.assertEqual(path['remaining_value'], 'edx')
+        definitions = {(entry['pc'], entry['operation']) for entry in path['definitions']}
+        self.assertIn((0x401003, 'callee_returns_receiver_field'), definitions)
+        self.assertIn((0x401000, 'object_field_store'), definitions)
 
     def test_explain_indirect_reports_call_and_alias_barriers(self):
         cases = (

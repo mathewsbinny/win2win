@@ -363,7 +363,7 @@ int main(int argc,char** argv) {
         if(_setmode(_fileno(stdout),_O_BINARY)==-1)throw std::runtime_error("cannot set binary stdout");
 #endif
         if(argc==2 && std::string(argv[1])=="--version"){std::cout<<"Win2Win 0.2.0-runtime-experimental (Zydis 4.1.1)\n";return 0;}
-        if(argc<3){std::cerr<<"usage: win2win analyze|cfg|lift|dump-image|coverage|imports|preflight|explain-indirect|verify-indirect-batch|project <input.exe> [output] [--entry 0xVA] [--max-instructions N] [--name identifier] [--entry-only] [--discover-object-tables] [--seed 0xVA] [--seed-file path] [--hot-block 0xVA] [--fast-x87-entry 0xVA] [--incremental-layout] [--refresh-project] [--trap-unsupported] [--module helper.dll]\n       win2win explain-indirect <input.exe> [output] --site 0xVA [--site-file path] [--indirect-observations path] [--summary]\n       win2win verify-indirect-batch <input.exe> [output] [--defer-prologue-file path] [--trial-seed-file path] [--protected-pc-file path]\n       win2win project <input.exe> <output> [indirect batch options]\n";return 2;}
+        if(argc<3){std::cerr<<"usage: win2win analyze|cfg|lift|dump-image|coverage|imports|preflight|explain-indirect|verify-indirect-batch|project <input.exe> [output] [--entry 0xVA] [--max-instructions N] [--name identifier] [--entry-only] [--discover-object-tables] [--seed 0xVA] [--seed-file path] [--hot-block 0xVA] [--fast-x87-entry 0xVA] [--incremental-layout] [--refresh-project] [--trap-unsupported] [--module helper.dll]\n       win2win explain-indirect <input.exe> [output] --site 0xVA [--site-file path] [--indirect-observations path] [--summary] [--prove-literals] [--deep]\n       win2win verify-indirect-batch <input.exe> [output] [--defer-prologue-file path] [--trial-seed-file path] [--protected-pc-file path]\n       win2win project <input.exe> <output> [indirect batch options]\n";return 2;}
         const std::string command=argv[1];
         if(command!="analyze" && command!="cfg" && command!="lift" && command!="dump-image" && command!="coverage" && command!="imports" && command!="preflight" && command!="explain-indirect" && command!="verify-indirect-batch" && command!="project")throw std::runtime_error("unknown command");
         const auto image=wr::Image::load(argv[2]);auto entry=image.entry;std::uint32_t budget=(command=="explain-indirect" || command=="verify-indirect-batch")?6500000:1000000;bool image_roots=true,partial=false,object_tables=false,data_tables=false,rtti_tables=false,prologues=false;
@@ -374,7 +374,7 @@ int main(int argc,char** argv) {
         std::set<wr::Address> indirect_sites,defer_prologues,trial_seeds,protected_pcs;
         std::vector<std::filesystem::path> report_inputs;
         std::string observation_path;
-        bool indirect_summary=false;
+        bool indirect_summary=false, prove_literals=false, indirect_deep=false;
         bool verify_batch=command=="verify-indirect-batch";
         for(int n=3;n<argc;++n) {
             const std::string arg=argv[n];
@@ -397,6 +397,8 @@ int main(int argc,char** argv) {
             }
             if(command=="explain-indirect") {
                 if(arg=="--summary"){indirect_summary=true;continue;}
+                if(arg=="--prove-literals"){prove_literals=true;continue;}
+                if(arg=="--deep"){indirect_deep=true;continue;}
                 if(arg=="--site" || arg=="--site-file" || arg=="--indirect-observations") {
                     if(++n>=argc || std::string_view(argv[n]).starts_with("--"))
                         throw std::runtime_error("option requires a value: "+arg);
@@ -557,7 +559,7 @@ int main(int argc,char** argv) {
             wr::discover(image,entry,budget,image_roots,primary_seeds,object_tables,data_tables,rtti_tables,prologues,
                          command=="explain-indirect"?&indirect_sites:nullptr);
         if(command=="explain-indirect") {
-            write_report(output,wr::indirect_report(image,g,indirect_sites,observations,indirect_summary));
+            write_report(output,wr::indirect_report(image,g,indirect_sites,observations,indirect_summary,prove_literals,indirect_deep));
             return g.budget_exhausted?3:0;
         }
         if(command=="coverage") {
