@@ -3492,7 +3492,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                 std::uint64_t rem=dc.budget, executed=0;
                 bool ok=true;
                 std::string err, fkind;
-                U32 faddr=0;
+                U32 faddr=0, access=0;
                 try {
                     while(process->cpu.eip!=dc.sentinel) {
                         if(!rem)throw GuestFault(FaultKind::budget,process->cpu.eip,"diff budget exhausted");
@@ -3525,6 +3525,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                     }
                 } catch(const GuestFault& gf) {
                     ok=false;err=gf.what();fkind=fault_name(gf.kind);faddr=gf.address;
+                    if(gf.kind==FaultKind::memory)access=gf.memory_access;
                 } catch(const std::exception& ex) {
                     ok=false;err=ex.what();fkind="exception";
                 }
@@ -3571,6 +3572,9 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                 }
                 out<<']';
                 if(!ok)out<<",\"error\":"<<quote(err)<<",\"fault_kind\":"<<quote(fkind)<<",\"fault_address\":"<<faddr;
+                const auto* access_name=access&Memory::Execute?"execute":
+                    access&Memory::Write?"write":access&Memory::Read?"read":nullptr;
+                if(access_name)out<<",\"fault_access\":"<<quote(access_name);
                 out<<'}';
             }
             out<<"]}\n";

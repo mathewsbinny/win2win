@@ -1475,6 +1475,7 @@ class Frontend(unittest.TestCase):
         self.assertIn('OUTPUT_NAME "${WIN2WIN_OUTPUT_NAME}"', cmake_txt)
         self.assertIn('Recompiled"', cmake_txt)
         self.assertIn('/bigobj', cmake_txt)
+        self.assertRegex(cmake_txt, r'option\(WIN2WIN_UNITY_BUILD "[^"]*" ON\)')
         # Verify --fast-x87 lowers fld1/fadd/fstp inline without FullCpuScope/MASM x87_execute
         x87_code = bytes.fromhex('d9e8 d9e8 dec1 d91c24 c3') # fld1; fld1; faddp; fstp [esp]; ret
         x87_proj = self.path / 'fast_x87_proj'
@@ -1505,6 +1506,8 @@ class Frontend(unittest.TestCase):
         self.invoke('project', image, project, *refresh)
         manifest = json.loads((project / 'manifest.json').read_text(encoding='utf-8'))
         self.assertTrue(manifest['incremental_layout'])
+        self.assertRegex((project / 'CMakeLists.txt').read_text(encoding='utf-8'),
+                         r'option\(WIN2WIN_UNITY_BUILD "[^"]*" OFF\)')
         self.assertIn(0x409000, manifest['roots'])
         self.assertTrue((project / 'fn_range_258.cpp').is_file())
         self.assertEqual(previous, (root.stat().st_mtime_ns, root.read_bytes(), header.read_bytes()))

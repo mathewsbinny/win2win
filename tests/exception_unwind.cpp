@@ -40,11 +40,12 @@ void other_thread_can_enter(wr::Memory& memory) {
     check(acquired,"handled exception retained the guest memory mutex");
     check(memory.load(0x10004,32)==0x24681357,"post-fault cross-thread write failed");
 }
-void guest_fault(wr::Memory& memory,const std::function<void()>& operation) {
+void guest_fault(wr::Memory& memory,const std::function<void()>& operation,unsigned access=0) {
     bool caught=false;
     try { operation(); }
     catch(const wr::GuestFault& error) {
         check(error.kind==wr::FaultKind::memory,"wrong guest fault kind");
+        if(access)check(error.memory_access==access,"guest fault lost its memory access");
         caught=true;
     }
     check(caught,"expected guest memory fault");
@@ -64,7 +65,9 @@ int main() {
         memory.commit(0x11000,0x1000,wr::Memory::Read);
         memory.store(0x10000,0x13572468,32);
         std::array<std::uint8_t,4> bytes{1,2,3,4};
-        guest_fault(memory,[&]{(void)memory.load(0,32);});
+        guest_fault(memory,[&]{(void)memory.load(0,32);},wr::Memory::Read);
+        guest_fault(memory,[&]{memory.store(0,0,32);},wr::Memory::Write);
+        guest_fault(memory,[&]{memory.fetch(0,bytes);},wr::Memory::Execute);
         guest_fault(memory,[&]{memory.store(0x11000,0,32);});
         guest_fault(memory,[&]{memory.store(0x10fff,0,32);});
         guest_fault(memory,[&]{memory.check(0x11fff,2,wr::Memory::Read);});

@@ -132,17 +132,17 @@ private:
             if(flat_perms_)std::atomic_ref<std::uint8_t>(flat_perms_[base_page+i]).store(0,std::memory_order_release);
         }
     }
-    static void bounds(U32 a,std::size_t n) {
+    static void bounds(U32 a,std::size_t n,unsigned access=0) {
         if(n>0x100000000ull || std::uint64_t(a)+n>0x100000000ull)
-            throw GuestFault(FaultKind::memory,a,"guest range wraps");
+            throw GuestFault(FaultKind::memory,a,"guest range wraps",access);
     }
-    Region& region(U32 a) {
+    Region& region(U32 a,unsigned access=0) {
         auto it=regions_.upper_bound(a);
         if(it!=regions_.begin()) {
             auto& r=std::prev(it)->second;
             if(std::uint64_t(a)-r.base<r.size)return r;
         }
-        throw GuestFault(FaultKind::memory,a,"unmapped guest memory");
+        throw GuestFault(FaultKind::memory,a,"unmapped guest memory",access);
     }
     Region& one_region(U32 a,std::size_t n) {
         bounds(a,n);if(!n)throw GuestFault(FaultKind::memory,a,"empty page range");
@@ -150,11 +150,11 @@ private:
         if(n>r.size-std::size_t(a-r.base))throw GuestFault(FaultKind::memory,a,"range crosses a reservation");
         return r;
     }
-    template<class F> void spans(U32 a,std::size_t n,F&& f) {
-        bounds(a,n);
+    template<class F> void spans(U32 a,std::size_t n,F&& f,unsigned access=0) {
+        bounds(a,n,access);
         std::size_t done=0;
         while(done<n) {
-            const U32 p=a+U32(done);auto& r=region(p);const std::size_t off=p-r.base;
+            const U32 p=a+U32(done);auto& r=region(p,access);const std::size_t off=p-r.base;
             auto& page=r.pages.at(off/PAGE);
             const auto len=std::min({n-done,PAGE-off%PAGE,r.size-off});
             f(page,off%PAGE,len,done,p);done+=len;
@@ -164,10 +164,10 @@ private:
         spans(a,n,[&](Page& p,std::size_t,std::size_t,std::size_t,U32 at){
             if(!p.committed())throw GuestFault(FaultKind::memory,at,"uncommitted guest memory",access);
             if((p.permissions&access)!=access)throw GuestFault(FaultKind::memory,at,"guest memory permission fault",access);
-        });
+        },access);
     }
     std::span<const std::uint8_t> readable_chunk(U32 address,std::size_t maximum) {
-        const auto& r=region(address);
+        const auto& r=region(address,Read);
         const auto offset=std::size_t(address-r.base);
         const auto& page=r.pages.at(offset/PAGE);
         if(!page.committed())throw GuestFault(FaultKind::memory,address,"uncommitted guest memory",Read);

@@ -13,20 +13,75 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 #[derive(Parser)]
 #[command(about = "Replay a Win2Win function fixture against an independent reference")]
 struct Args {
-    #[arg(long)]
-    fixture: PathBuf,
-    #[arg(long)]
-    reference: PathBuf,
-    #[arg(long)]
-    image: PathBuf,
+    #[arg(long, conflicts_with_all = ["fixture", "reference", "image", "module", "checked", "optimized"])]
+    suite: Option<PathBuf>,
+    #[arg(long, required_unless_present = "suite")]
+    fixture: Option<PathBuf>,
+    #[arg(long, required_unless_present = "suite")]
+    reference: Option<PathBuf>,
+    #[arg(long, required_unless_present = "suite")]
+    image: Option<PathBuf>,
     #[arg(long)]
     module: Vec<PathBuf>,
-    #[arg(long)]
+    #[arg(long, required_unless_present = "suite")]
+    checked: Option<PathBuf>,
+    #[arg(long, required_unless_present = "suite")]
+    optimized: Option<PathBuf>,
+}
+
+struct ReplayInput {
+    fixture: PathBuf,
+    reference: PathBuf,
+    image: PathBuf,
+    module: Vec<PathBuf>,
     checked: PathBuf,
-    #[arg(long)]
     optimized: PathBuf,
 }
 
+fn suite_inputs(path: &Path) -> Result<Vec<(String, ReplayInput)>> {
+    let mut document = document(path, "win2win.function-suite.v1")?;
+    let root = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut names = std::collections::BTreeSet::new();
+    cases(&mut document)?
+        .into_iter()
+        .map(|entry| {
+            let name = entry["name"]
+                .as_str()
+                .filter(|name| !name.trim().is_empty())
+                .ok_or("suite entry requires a name")?;
+            if !names.insert(name.to_owned()) {
+                return Err(format!("duplicate suite entry {name}").into());
+            }
+            let resolve = |value: &Value| -> Result<PathBuf> {
+                let file = value
+                    .as_str()
+                    .filter(|file| !file.is_empty())
+                    .ok_or_else(|| format!("{name}: expected a nonempty path"))?;
+                Ok(root.join(file))
+            };
+            let modules = match entry.get("modules") {
+                None => Vec::new(),
+                Some(list) => list
+                    .as_array()
+                    .ok_or("modules must be an array")?
+                    .iter()
+                    .map(resolve)
+                    .collect::<Result<_>>()?,
+            };
+            Ok((
+                name.to_owned(),
+                ReplayInput {
+                    fixture: resolve(&entry["fixture"])?,
+                    reference: resolve(&entry["reference"])?,
+                    image: resolve(&entry["image"])?,
+                    module: modules,
+                    checked: resolve(&entry["checked"])?,
+                    optimized: resolve(&entry["optimized"])?,
+                },
+            ))
+        })
+        .collect()
+}
 fn document(path: &Path, schema: &str) -> Result<Value> {
     let input: Value = serde_json::from_slice(&fs::read(path)?)?;
     if input["schema"] != schema {
@@ -89,7 +144,7 @@ fn fixture_cases(contents: &str) -> Result<Vec<String>> {
     Ok(cases)
 }
 
-fn run(program: &Path, args: &Args, fixture: &Path, output: &Path) -> Result<Value> {
+fn run(program: &Path, args: &ReplayInput, fixture: &Path, output: &Path) -> Result<Value> {
     let mut runner = Command::new(program.canonicalize()?);
     runner.arg(&args.image);
     for module in &args.module {
@@ -165,6 +220,7 @@ fn validate_reference(reference: &Value) -> Result<()> {
         "st",
         "fault_kind",
         "fault_address",
+        "fault_access",
         "stub_calls",
     ];
     for field in object.keys() {
@@ -205,6 +261,14 @@ fn validate_reference(reference: &Value) -> Result<()> {
             {
                 return Err("stub call requires five ABI fields and 0 to 64 stack words".into());
             }
+        }
+    }
+    if let Some(access) = reference.get("fault_access") {
+        if reference["ok"] != false
+            || reference["fault_kind"] != "memory"
+            || !matches!(access.as_str(), Some("read" | "write" | "execute"))
+        {
+            return Err("fault_access requires a memory fault and read, write, or execute".into());
         }
     }
     if reference["ok"] == false
@@ -276,6 +340,7 @@ fn first_difference(reference: &Value, actual: &Value) -> Result<Option<Value>> 
         "ok",
         "fault_kind",
         "fault_address",
+        "fault_access",
         "eip",
         "mxcsr",
         "fsw",
@@ -332,7 +397,7 @@ fn first_difference(reference: &Value, actual: &Value) -> Result<Option<Value>> 
     )
 }
 
-fn replay(args: &Args) -> Result<bool> {
+fn replay(args: &ReplayInput) -> Result<Value> {
     let mut reference_doc = document(&args.reference, "win2win.function-reference.v1")?;
     if reference_doc["image_sha256"] != sha256(&args.image)? {
         return Err("reference image SHA-256 does not match the supplied image".into());
@@ -385,14 +450,54 @@ fn replay(args: &Args) -> Result<bool> {
             "checked":{"first_divergence":checked_delta},
             "optimized":{"first_divergence":optimized_delta}}));
     }
-    let report = json!({"schema":"win2win.function-replay.v1","passed":passed,
-                        "failed":reference.len()-passed,"cases":rows});
+    Ok(
+        json!({"schema":"win2win.function-replay.v1","passed":passed,
+              "failed":reference.len()-passed,"cases":rows}),
+    )
+}
+
+fn run_input(args: Args) -> Result<bool> {
+    let (report, passed) = if let Some(path) = args.suite {
+        let mut reports = Vec::new();
+        let mut passed = 0;
+        let mut failed = 0;
+        let mut errors = 0;
+        for (name, input) in suite_inputs(&path)? {
+            match replay(&input) {
+                Ok(report) => {
+                    passed += report["passed"].as_u64().unwrap_or_default();
+                    failed += report["failed"].as_u64().unwrap_or_default();
+                    reports.push(json!({"name":name,"report":report}));
+                }
+                Err(error) => {
+                    errors += 1;
+                    reports.push(json!({"name":name,"error":error.to_string()}));
+                }
+            }
+        }
+        (
+            json!({"schema":"win2win.function-suite-results.v1","passed":passed,
+                "failed":failed,"errors":errors,"fixtures":reports}),
+            failed == 0 && errors == 0,
+        )
+    } else {
+        let report = replay(&ReplayInput {
+            fixture: args.fixture.ok_or("missing --fixture")?,
+            reference: args.reference.ok_or("missing --reference")?,
+            image: args.image.ok_or("missing --image")?,
+            module: args.module,
+            checked: args.checked.ok_or("missing --checked")?,
+            optimized: args.optimized.ok_or("missing --optimized")?,
+        })?;
+        let passed = report["failed"] == 0;
+        (report, passed)
+    };
     println!("{}", serde_json::to_string_pretty(&report)?);
-    Ok(passed == reference.len())
+    Ok(passed)
 }
 
 fn main() -> ExitCode {
-    match replay(&Args::parse()) {
+    match run_input(Args::parse()) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(error) => {
@@ -459,6 +564,22 @@ mod tests {
             "stub_call_count"
         );
         actual["stub_calls"] = json!([{}]);
+        assert!(validate_reference(&actual).is_err());
+    }
+
+    #[test]
+    fn checks_optional_fault_access() {
+        let expected = json!({"entry":1,"ok":false,"eip":3,"regs":[0,0,0,0,0,0,0,0],
+            "fault_kind":"memory","fault_address":99,"fault_access":"write","dumps":[]});
+        validate_reference(&expected).unwrap();
+        let mut actual = expected.clone();
+        actual["fault_access"] = json!("read");
+        assert_eq!(
+            first_difference(&expected, &actual).unwrap().unwrap()["field"],
+            "fault_access"
+        );
+        assert!(first_difference(&expected, &expected).unwrap().is_none());
+        actual["fault_access"] = json!("unknown");
         assert!(validate_reference(&actual).is_err());
     }
 
