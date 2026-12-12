@@ -135,6 +135,28 @@ bool full_register(const ZydisDecodedOperand& op) {
     return op.type==ZYDIS_OPERAND_TYPE_REGISTER && op.size==32 && general_register(op.reg.value);
 }
 
+bool fixed_frame_store(ZydisMnemonic mnemonic) {
+    switch(mnemonic) {
+        case ZYDIS_MNEMONIC_MOV:
+        case ZYDIS_MNEMONIC_MOVD:
+        case ZYDIS_MNEMONIC_MOVQ:
+        case ZYDIS_MNEMONIC_MOVSS:
+        case ZYDIS_MNEMONIC_MOVSD:
+        case ZYDIS_MNEMONIC_MOVAPS:
+        case ZYDIS_MNEMONIC_MOVUPS:
+        case ZYDIS_MNEMONIC_MOVDQA:
+        case ZYDIS_MNEMONIC_MOVDQU:
+        case ZYDIS_MNEMONIC_FST:
+        case ZYDIS_MNEMONIC_FSTP:
+        case ZYDIS_MNEMONIC_FIST:
+        case ZYDIS_MNEMONIC_FISTP:
+        case ZYDIS_MNEMONIC_FISTTP:
+            return true;
+        default:
+            return false;
+    }
+}
+
 void apply_frame_instruction(FrameState& state,const Instruction& ins,bool& outside) {
     const auto op=ins.decoded.mnemonic;
     const auto& dst=ins.operands[0];
@@ -181,16 +203,18 @@ void apply_frame_instruction(FrameState& state,const Instruction& ins,bool& outs
     }
     for(const auto& operand:std::span(ins.operands).first(ins.decoded.operand_count)) {
         if(operand.type!=ZYDIS_OPERAND_TYPE_MEMORY || !(operand.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))continue;
-        // Only an explicit fixed-size MOV has a known write span in this model.
-        const auto offset=mov && &operand==&dst && operand.size==32?
-            frame_address(state,ins,operand):std::nullopt;
-        if(!offset || *offset < -65536 || *offset+4>0) {
+        // Limit the proof to explicit stores whose decoded size is the write span.
+        const bool fixed=&operand==&dst && operand.visibility==ZYDIS_OPERAND_VISIBILITY_EXPLICIT &&
+            fixed_frame_store(op) && operand.size && operand.size%8==0;
+        const auto offset=fixed?frame_address(state,ins,operand):std::nullopt;
+        const auto bytes=operand.size/8;
+        if(!offset || *offset < -65536 || *offset+bytes>0) {
             state.saved.clear();
             outside=true;
             continue;
         }
-        state.write_stack(*offset,4);
-        if(state.sp && *offset>=*state.sp && full_register(src) &&
+        state.write_stack(*offset,bytes);
+        if(mov && operand.size==32 && state.sp && *offset>=*state.sp && full_register(src) &&
            src.reg.value!=ZYDIS_REGISTER_ESP && !state.modified.contains(src.reg.value))
             state.saved[*offset]=src.reg.value;
     }
