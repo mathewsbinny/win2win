@@ -631,6 +631,37 @@ class Frontend(unittest.TestCase):
                 graph = json.loads(self.invoke('cfg', image, *seeds).stdout)
                 self.assertEqual(graph['recovered_tables'], [])
 
+    def test_bounded_switch_cases_precede_linear_prologue_scan(self):
+        # A writable callback table discovers the dispatcher at 0x401020.
+        # Each selected case begins with a MOV whose immediate also looks
+        # like a valid aligned prologue entry two bytes into the instruction.
+        code = bytearray(b'\xcc' * 0x71)
+        code[0] = 0xc3
+        switch = bytes.fromhex('83f801 774b ff248510204000')
+        code[0x20:0x20+len(switch)] = switch
+        first_case = bytes.fromhex('b89040c300 c3')
+        for offset in (0x4e, 0x5e):
+            code[offset:offset+len(first_case)] = first_case
+        code[0x70] = 0xc3
+        data = bytearray(0x18)
+        put32(data, 0, 0x401020)
+        put32(data, 0x10, 0x40104e)
+        put32(data, 0x14, 0x40105e)
+        image = make_pe(code, data)
+        options = ('--discover-data-tables', '--discover-prologues')
+        graph = json.loads(self.invoke('cfg', image, *options).stdout)
+        self.assertEqual([(t['branch'], t['targets']) for t in graph['recovered_tables']],
+                         [(0x401025, [0x40104e, 0x40105e])])
+        decoded = {i['address'] for i in graph['instructions']}
+        self.assertTrue({0x40104e, 0x40105e} <= decoded)
+        self.assertFalse({0x401050, 0x401060} & decoded)
+        self.assertEqual(graph['diagnostics'], [])
+
+        seeded = json.loads(self.invoke('cfg', image, *options, '--seed', '0x401050').stdout)
+        self.assertEqual(seeded['recovered_tables'], [])
+        self.assertIn(0x401050, {i['address'] for i in seeded['instructions']})
+        self.assertEqual(seeded['diagnostics'], [])
+
     def test_jump_table_recomputed_guard_index(self):
         # ECX in the guard and EDX at dispatch both compute EBX - 6.
         code = bytearray.fromhex('8d4bfa 90 83f902 7717 90 8d53fa ff249500204000')

@@ -1553,13 +1553,14 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
     cxx_eh_calls.clear();
     // Every known path to the indexed jump must establish an unsigned
     // upper bound. A guard can enter on its taken or fallthrough edge.
-    // Finish the ordinary discovery sequence before recovered speculative
-    // switch cases can affect the graph used by the heuristic seed scans.
-    const auto speculative_scans_complete=[&] {
+    // Keep data and RTTI discovery ahead of speculative case recovery.
+    // Complete bounded case paths before the linear prologue scan can
+    // mistake a byte inside one of their instructions for an entry.
+    const auto switch_inputs_ready=[&] {
         return (!discover_data_tables || data_callbacks_scanned) &&
-            (!discover_rtti || rtti_scanned) && (!discover_prologues || prologues_scanned);
+            (!discover_rtti || rtti_scanned);
     };
-    const bool recover_speculative=speculative_scans_complete();
+    const bool recover_speculative=switch_inputs_ready();
     const auto eligible_jump_table=[&](Address pc) {
         return !recovered.contains(pc) && (recover_speculative || !speculative_jump_tables.contains(pc));
     };
@@ -1760,6 +1761,7 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
             drain_speculative();
         }
     }
+    if(!added && !recover_speculative && switch_inputs_ready() && !speculative_jump_tables.empty())continue;
     if(!added && discover_prologues && !prologues_scanned) {
         prologues_scanned=true;
         for(const auto target:linear_prologue_targets(image,g)) {
@@ -1772,10 +1774,7 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
             drain_speculative();
         }
     }
-    if(!added) {
-        if(!recover_speculative && speculative_scans_complete() && !speculative_jump_tables.empty())continue;
-        break;
-    }
+    if(!added)break;
     }
     discard_switch_data(image,g,speculative_instructions,leaders);
 
