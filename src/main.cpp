@@ -351,7 +351,7 @@ int main(int argc,char** argv) {
         if(_setmode(_fileno(stdout),_O_BINARY)==-1)throw std::runtime_error("cannot set binary stdout");
 #endif
         if(argc==2 && std::string(argv[1])=="--version"){std::cout<<"Win2Win 0.2.0-runtime-experimental (Zydis 4.1.1)\n";return 0;}
-        if(argc<3){std::cerr<<"usage: win2win analyze|cfg|lift|dump-image|coverage|imports|preflight|explain-indirect|verify-indirect-batch|project <input.exe> [output] [--entry 0xVA] [--max-instructions N] [--name identifier] [--entry-only] [--discover-object-tables] [--seed 0xVA] [--seed-file path] [--hot-block 0xVA] [--fast-x87-entry 0xVA] [--incremental-layout] [--refresh-project] [--trap-unsupported] [--module helper.dll]\n       win2win explain-indirect <input.exe> [output] --site 0xVA [--site-file path] [--indirect-observations path] [--summary]\n       win2win verify-indirect-batch <input.exe> [output] [--defer-prologue-file path] [--trial-seed-file path] [--protected-pc-file path]\n";return 2;}
+        if(argc<3){std::cerr<<"usage: win2win analyze|cfg|lift|dump-image|coverage|imports|preflight|explain-indirect|verify-indirect-batch|project <input.exe> [output] [--entry 0xVA] [--max-instructions N] [--name identifier] [--entry-only] [--discover-object-tables] [--seed 0xVA] [--seed-file path] [--hot-block 0xVA] [--fast-x87-entry 0xVA] [--incremental-layout] [--refresh-project] [--trap-unsupported] [--module helper.dll]\n       win2win explain-indirect <input.exe> [output] --site 0xVA [--site-file path] [--indirect-observations path] [--summary]\n       win2win verify-indirect-batch <input.exe> [output] [--defer-prologue-file path] [--trial-seed-file path] [--protected-pc-file path]\n       win2win project <input.exe> <output> [indirect batch options]\n";return 2;}
         const std::string command=argv[1];
         if(command!="analyze" && command!="cfg" && command!="lift" && command!="dump-image" && command!="coverage" && command!="imports" && command!="preflight" && command!="explain-indirect" && command!="verify-indirect-batch" && command!="project")throw std::runtime_error("unknown command");
         const auto image=wr::Image::load(argv[2]);auto entry=image.entry;std::uint32_t budget=(command=="explain-indirect" || command=="verify-indirect-batch")?6500000:1000000;bool image_roots=true,partial=false,object_tables=false,data_tables=false,rtti_tables=false,prologues=false;
@@ -363,11 +363,13 @@ int main(int argc,char** argv) {
         std::vector<std::filesystem::path> report_inputs;
         std::string observation_path;
         bool indirect_summary=false;
+        bool verify_batch=command=="verify-indirect-batch";
         for(int n=3;n<argc;++n) {
             const std::string arg=argv[n];
-            if(command=="verify-indirect-batch" &&
+            if((verify_batch || command=="project") &&
                (arg=="--trial-seed-file" || arg=="--defer-prologue-file" || arg=="--protected-pc-file" ||
                 arg=="--indirect-observations")) {
+                verify_batch=true;
                 if(++n>=argc || std::string_view(argv[n]).starts_with("--"))
                     throw std::runtime_error("option requires a value: "+arg);
                 const std::string value=argv[n];
@@ -444,7 +446,8 @@ int main(int argc,char** argv) {
                 else if(arg=="--seed")seeds.insert(number(value));
                 else if(arg=="--seed-file") {
                     load_seed_file(value,seeds);
-                    if(command=="explain-indirect" || command=="verify-indirect-batch")report_inputs.emplace_back(value);
+                    if(command=="explain-indirect" || command=="verify-indirect-batch" || command=="project")
+                        report_inputs.emplace_back(value);
                 }
                 else if(arg=="--fast-x87-entry") {
                     if(command!="project")throw std::runtime_error("--fast-x87-entry requires project");
@@ -475,7 +478,7 @@ int main(int argc,char** argv) {
             if(std::any_of(module_paths.begin(),module_paths.end(),aliases))
                 throw std::runtime_error("refusing to overwrite an input module");
             if(std::any_of(report_inputs.begin(),report_inputs.end(),aliases))
-                throw std::runtime_error("refusing to overwrite an indirect explanation input");
+                throw std::runtime_error("refusing to overwrite an indirect analysis input");
         }
         if(!module_paths.empty() && command!="project" && command!="coverage" && command!="imports" && command!="preflight" &&
            command!="verify-indirect-batch")
@@ -496,7 +499,8 @@ int main(int argc,char** argv) {
             if(indirect_sites.empty())throw std::runtime_error("explain-indirect requires --site or --site-file");
             if(!observation_path.empty())observations=load_indirect_observations(observation_path,image);
         }
-        if(command=="verify-indirect-batch") {
+        std::optional<wr::Graph> verified_graph;
+        if(verify_batch) {
             if(!observation_path.empty()) {
                 for(const auto& [source,observation]:load_indirect_observations(observation_path,image)) {
                     protected_pcs.insert(source);
@@ -519,18 +523,26 @@ int main(int argc,char** argv) {
             wr::BatchStrings strings;
             const auto baseline=wr::capture_indirect_ledger(scan(seeds,nullptr),strings);
             trial_seeds.insert(seeds.begin(),seeds.end());
-            const auto trial=scan(trial_seeds,&defer_prologues);
+            auto trial=scan(trial_seeds,&defer_prologues);
             const auto report=wr::verify_indirect_batch(baseline,trial,strings,protected_pcs,wr::sha256(image.bytes));
-            write_report(output,report.report);
-            return report.accepted?0:3;
+            if(command=="verify-indirect-batch") {
+                write_report(output,report.report);
+                return report.accepted?0:3;
+            }
+            if(!report.accepted) {
+                std::cerr<<report.report;
+                return 3;
+            }
+            verified_graph.emplace(std::move(trial));
         }
         auto primary_seeds=seeds;
         for(const auto& module:modules) {
             const auto base=module.image.base;
             primary_seeds.erase(primary_seeds.lower_bound(base),primary_seeds.lower_bound(base+module.image.size));
         }
-        auto g=wr::discover(image,entry,budget,image_roots,primary_seeds,object_tables,data_tables,rtti_tables,prologues,
-                            command=="explain-indirect"?&indirect_sites:nullptr);
+        auto g=verified_graph?std::move(*verified_graph):
+            wr::discover(image,entry,budget,image_roots,primary_seeds,object_tables,data_tables,rtti_tables,prologues,
+                         command=="explain-indirect"?&indirect_sites:nullptr);
         if(command=="explain-indirect") {
             write_report(output,wr::indirect_report(image,g,indirect_sites,observations,indirect_summary));
             return g.budget_exhausted?3:0;
@@ -551,7 +563,7 @@ int main(int argc,char** argv) {
                 const auto stem=std::filesystem::path(argv[2]).stem().string();
                 if(!stem.empty())project_options.output_name=stem+" Recompiled";
             }
-            discover_modules(g,modules,budget,object_tables,seeds,nullptr,data_tables,rtti_tables,prologues);
+            if(!verified_graph)discover_modules(g,modules,budget,object_tables,seeds,nullptr,data_tables,rtti_tables,prologues);
             wr::emit_project(image,g,output,partial,modules,hot_entries,project_options);
             std::cout<<"generated native project with "<<g.instructions.size()<<" admitted instructions\n";
             return 0;

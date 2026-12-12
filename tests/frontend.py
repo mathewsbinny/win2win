@@ -834,6 +834,24 @@ class Frontend(unittest.TestCase):
         self.assertFalse(batch['accepted'])
         self.assertIn(0x401050, batch['lost_boundaries'])
 
+        project = self.path / 'accepted-project'
+        self.invoke('project', image, project, *flags, '--guest-symbols')
+        rows = (project / 'guest-symbols.tsv').read_text().splitlines()[2:]
+        emitted = {int(row.split('\t')[0], 16) for row in rows}
+        self.assertTrue({0x40104e, 0x40105e} <= emitted)
+        self.assertFalse({0x401050, 0x401060} & emitted)
+
+        rejected_project = self.path / 'rejected-project'
+        result = self.invoke('project', image, rejected_project, *flags,
+                             '--protected-pc-file', protected, expected=3)
+        self.assertFalse(json.loads(result.stderr)['accepted'])
+        self.assertFalse(rejected_project.exists())
+        manifest = (project / 'manifest.json').read_bytes()
+        result = self.invoke('project', image, project, *flags, '--refresh-project',
+                             '--protected-pc-file', protected, expected=3)
+        self.assertFalse(json.loads(result.stderr)['accepted'])
+        self.assertEqual((project / 'manifest.json').read_bytes(), manifest)
+
     def test_jump_table_recomputed_guard_index(self):
         # ECX in the guard and EDX at dispatch both compute EBX - 6.
         code = bytearray.fromhex('8d4bfa 90 83f902 7717 90 8d53fa ff249500204000')
