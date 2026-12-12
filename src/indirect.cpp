@@ -18,6 +18,7 @@ struct ValueLocation {
 };
 using ValueRange=std::pair<std::uint32_t,std::uint32_t>;
 using RegisterConstraints=std::map<ZydisRegister,std::vector<ValueRange>>;
+using SwitchCases=std::map<std::pair<Address,Address>,std::pair<ZydisRegister,std::vector<ValueRange>>>;
 struct ValueState {
     Address pc{};
     ValueLocation value;
@@ -197,6 +198,23 @@ const Instruction* local_field_store(const Graph& graph,const Incoming& incoming
     return reaching;
 }
 
+bool intersect_constraint(RegisterConstraints& constraints,ZydisRegister reg,
+                          std::vector<ValueRange> allowed) {
+    const auto existing=constraints.find(reg);
+    if(existing==constraints.end()) {
+        if(allowed.empty())return false;
+        constraints.emplace(reg,std::move(allowed));
+        return true;
+    }
+    std::vector<ValueRange> intersection;
+    for(const auto& [min,max]:existing->second)for(const auto& [lo,hi]:allowed) {
+        const auto low=std::max(min,lo),high=std::min(max,hi);
+        if(low<=high)intersection.emplace_back(low,high);
+    }
+    if(intersection.empty())return false;
+    existing->second=std::move(intersection);
+    return true;
+}
 bool constrain_branch(const Graph& graph,const Incoming& incoming,const Instruction& branch,
                       std::string_view edge,RegisterConstraints& constraints) {
     if(edge!="branch_taken" && edge!="branch_not_taken")return true;
@@ -250,35 +268,33 @@ bool constrain_branch(const Graph& graph,const Incoming& incoming,const Instruct
             if(boundary)append(0,boundary-1);
         } else append(boundary,UINT32_MAX);
     }
-    const auto existing=constraints.find(lhs.reg.value);
-    if(existing==constraints.end()) {
-        if(allowed.empty())return false;
-        constraints.emplace(lhs.reg.value,std::move(allowed));
-        return true;
-    }
-    std::vector<ValueRange> intersection;
-    for(const auto& [min,max]:existing->second)for(const auto& [lo,hi]:allowed) {
-        const auto low=std::max(min,lo),high=std::min(max,hi);
-        if(low<=high)intersection.emplace_back(low,high);
-    }
-    if(intersection.empty())return false;
-    existing->second=std::move(intersection);
-    return true;
+    return intersect_constraint(constraints,lhs.reg.value,std::move(allowed));
 }
-bool feasible_store_ingress(const Graph& graph,const Incoming& incoming,Address store,const RegisterConstraints& tests) {
+bool constrain_edge(const Graph& graph,const Incoming& incoming,const SwitchCases& cases,
+                    const Instruction& instruction,const Edge& edge,RegisterConstraints& constraints) {
+    if(edge.kind=="jump_table_static" && edge.to) {
+        const auto found=cases.find({edge.from,*edge.to});
+        if(found!=cases.end())
+            return intersect_constraint(constraints,found->second.first,found->second.second);
+    }
+    return constrain_branch(graph,incoming,instruction,edge.kind,constraints);
+}
+
+bool feasible_store_ingress(const Graph& graph,const Incoming& incoming,const SwitchCases& cases,
+                            Address store,const RegisterConstraints& tests) {
     if(tests.empty() || graph.roots.contains(store) || graph.function_candidates.contains(store))return true;
     const auto [first,last]=incoming_at(incoming,store);
     if(first==last)return true;
     for(auto edge=first;edge!=last;++edge) {
         auto prior=tests;
-        if(constrain_branch(graph,incoming,graph.instructions.at((*edge)->from),(*edge)->kind,prior))
+        if(constrain_edge(graph,incoming,cases,graph.instructions.at((*edge)->from),**edge,prior))
             return true;
     }
     return false;
 }
 
 TableEvidence local_table_stores(const Image& image,const Graph& graph,const Incoming& incoming,
-    Address use,const ZydisDecodedOperand& field,std::optional<std::int64_t> slot) {
+    const SwitchCases& cases,Address use,const ZydisDecodedOperand& field,std::optional<std::int64_t> slot) {
     struct State {
         Address pc;
         ZydisRegister base;
@@ -343,13 +359,15 @@ TableEvidence local_table_stores(const Image& image,const Graph& graph,const Inc
                 if(!stopped)enqueue(i.address,base,{});
                 continue;
             }
-            if(!field_predecessor((*edge)->kind)) {
+            const bool guarded_switch=(*edge)->kind=="jump_table_static" && (*edge)->to &&
+                cases.contains({i.address,*(*edge)->to});
+            if(!field_predecessor((*edge)->kind) && !guarded_switch) {
                 evidence.all_paths_covered=false;
                 continue;
             }
             auto previous_tests=tests;
             std::erase_if(previous_tests,[&](const auto& known){return writes(i,known.first);});
-            if(!constrain_branch(graph,incoming,i,(*edge)->kind,previous_tests)) {
+            if(!constrain_edge(graph,incoming,cases,i,**edge,previous_tests)) {
                 ++evidence.pruned_predecessors;
                 continue;
             }
@@ -383,7 +401,7 @@ TableEvidence local_table_stores(const Image& image,const Graph& graph,const Inc
                     if(!overlaps_field(operand.mem.disp.value,operand.size/8,offset))continue;
                     if(operand.size==32 && operand.mem.disp.value==offset &&
                        src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && !src.imm.is_relative) {
-                        if(feasible_store_ingress(graph,incoming,i.address,previous_tests))
+                        if(feasible_store_ingress(graph,incoming,cases,i.address,previous_tests))
                             record(i.address,Address(src.imm.value.u));
                         else ++evidence.pruned_predecessors;
                     } else evidence.all_paths_covered=false;
@@ -398,7 +416,7 @@ TableEvidence local_table_stores(const Image& image,const Graph& graph,const Inc
     return evidence;
 }
 std::string_view source_value(const Image& image,const Graph& graph,const Incoming& incoming,
-    Path& path,const Instruction& i,const ZydisDecodedOperand& source) {
+    const SwitchCases& cases,Path& path,const Instruction& i,const ZydisDecodedOperand& source) {
     if(reg32(source)) {
         path.definitions.push_back({i.address,role(path.stage),"register_copy"});
         path.value={source.reg.value,{}};
@@ -428,7 +446,7 @@ std::string_view source_value(const Image& image,const Graph& graph,const Incomi
         path.pc=store->address;
         path.constraints.clear();
         path.definitions.push_back({store->address,role(path.stage),"object_field_store"});
-        return source_value(image,graph,incoming,path,*store,store->operands[1]);
+        return source_value(image,graph,incoming,cases,path,*store,store->operands[1]);
     }
     if(path.stage==Stage::target) {
         path.definitions.push_back({i.address,"target","method_pointer_load"});
@@ -436,7 +454,7 @@ std::string_view source_value(const Image& image,const Graph& graph,const Incomi
         path.stage=Stage::table;
     } else {
         path.definitions.push_back({i.address,"vtable","receiver_field_load"});
-        auto evidence=local_table_stores(image,graph,incoming,i.address,source,path.slot);
+        auto evidence=local_table_stores(image,graph,incoming,cases,i.address,source,path.slot);
         if(evidence.all_paths_covered && evidence.candidates.size()==1)
             path.candidate=*evidence.candidates.begin();
         if(!evidence.candidates.empty())path.table_evidence=std::move(evidence);
@@ -447,14 +465,14 @@ std::string_view source_value(const Image& image,const Graph& graph,const Incomi
     return {};
 }
 
-std::string_view follow(const Image& image,const Graph& graph,const Incoming& incoming,Path& path,const Instruction& i) {
+std::string_view follow(const Image& image,const Graph& graph,const Incoming& incoming,const SwitchCases& cases,Path& path,const Instruction& i) {
     const auto& dst=i.operands[0];
     const auto& src=i.operands[1];
     const auto op=i.decoded.mnemonic;
     if(!path.value.stack) {
         if(!writes(i,path.value.reg))return {};
         if(op==ZYDIS_MNEMONIC_MOV && reg32(dst) && dst.reg.value==path.value.reg)
-            return source_value(image,graph,incoming,path,i,src);
+            return source_value(image,graph,incoming,cases,path,i,src);
         path.definitions.push_back({i.address,role(path.stage),"register_write"});
         return "unmodeled_register_write";
     }
@@ -465,7 +483,7 @@ std::string_view follow(const Image& image,const Graph& graph,const Incoming& in
     // new top-of-stack; a POP may also write an explicit memory destination.
     if(base==ZYDIS_REGISTER_ESP && op==ZYDIS_MNEMONIC_PUSH && i.decoded.operand_width==32 &&
        i.decoded.stack_width==32) {
-        if(offset==0)return source_value(image,graph,incoming,path,i,dst);
+        if(offset==0)return source_value(image,graph,incoming,cases,path,i,dst);
         if(offset<4 && offset>-4)return "partial_stack_overlap";
         path.value.stack=offset-4;
         return {};
@@ -490,19 +508,19 @@ std::string_view follow(const Image& image,const Graph& graph,const Incoming& in
         if(&operand!=&dst || start!=offset || operand.size!=32 || op!=ZYDIS_MNEMONIC_MOV)
             return "partial_stack_overlap";
         path.definitions.push_back({i.address,role(path.stage),"stack_store"});
-        return source_value(image,graph,incoming,path,i,src);
+        return source_value(image,graph,incoming,cases,path,i,src);
     }
     return {};
 }
 
 std::vector<Result> explain(const Image& image,const Graph& graph,const Incoming& incoming,
-                            CalleeSummaries& summaries,const Instruction& site) {
+                            const SwitchCases& cases,CalleeSummaries& summaries,const Instruction& site) {
     Path initial;
     initial.pc=site.address;
     std::vector<Result> results;
     const auto& operand=site.operands[0];
     if(reg32(operand))initial.value={operand.reg.value,{}};
-    else if(const auto blocker=source_value(image,graph,incoming,initial,site,operand);!blocker.empty())
+    else if(const auto blocker=source_value(image,graph,incoming,cases,initial,site,operand);!blocker.empty())
         return {{std::move(initial),site.address,blocker}};
 
     std::vector<Path> work;
@@ -550,7 +568,7 @@ std::vector<Result> explain(const Image& image,const Graph& graph,const Incoming
                 if(summary && summary->field_writes.empty() && !next.value.stack && next.value.reg==ZYDIS_REGISTER_EAX &&
                    (summary->returned_literal || summary->returned_absolute_slot)) {
                     const auto& definition=graph.instructions.at(summary->return_definition);
-                    const auto blocker=source_value(image,graph,incoming,next,definition,definition.operands[1]);
+                    const auto blocker=source_value(image,graph,incoming,cases,next,definition,definition.operands[1]);
                     results.push_back({std::move(next),definition.address,blocker});
                     continue;
                 }
@@ -612,9 +630,9 @@ std::vector<Result> explain(const Image& image,const Graph& graph,const Incoming
                 continue;
             }
             std::erase_if(next.constraints,[&](const auto& known){return writes(i,known.first);});
-            if(!constrain_branch(graph,incoming,i,edge.kind,next.constraints))continue;
+            if(!constrain_edge(graph,incoming,cases,i,edge,next.constraints))continue;
             next.pc=i.address;
-            const auto blocker=follow(image,graph,incoming,next,i);
+            const auto blocker=follow(image,graph,incoming,cases,next,i);
             if(!blocker.empty()) {
                 const auto at=next.pc;
                 results.push_back({std::move(next),at,blocker});
@@ -772,6 +790,18 @@ std::string indirect_report(const Image& image,const Graph& graph,const std::set
        <<",\"sites\":[";
     std::map<std::string_view,std::size_t> blocker_counts, observed_blocker_counts;
     bool first_site=true;
+    SwitchCases cases;
+    for(const auto& table:graph.recovered_tables) {
+        if(table.read_only_slots.empty())continue;
+        const auto reg=graph.instructions.at(table.branch).operands[0].mem.index;
+        for(std::size_t n=0;n<table.read_only_slots.size();++n) {
+            const auto slot=table.read_only_slots[n];
+            auto& [index,ranges]=cases[{table.branch,table.targets[n]}];
+            index=reg;
+            if(!ranges.empty() && ranges.back().second+1==slot)ranges.back().second=slot;
+            else ranges.emplace_back(slot,slot);
+        }
+    }
     CalleeSummaries summaries{CalleeRegisterAnalysis(image,graph),{},{},{}};
     std::size_t observed_sites=0, observation_records=0;
     std::vector<Address> candidate_sites;
@@ -784,7 +814,7 @@ std::string indirect_report(const Image& image,const Graph& graph,const std::set
         const bool indirect=it!=graph.instructions.end() && !it->second.target &&
             (it->second.flow==Flow::call || it->second.flow==Flow::jump) &&
             it->second.decoded.operand_count_visible && it->second.decoded.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR;
-        auto paths=indirect?explain(image,graph,incoming,summaries,it->second):std::vector<Result>{};
+        auto paths=indirect?explain(image,graph,incoming,cases,summaries,it->second):std::vector<Result>{};
         std::set<std::string_view> blockers;
         if(paths.empty())blockers.insert(it==graph.instructions.end()?"site_not_admitted":"not_a_near_indirect_transfer");
         for(const auto& path:paths)blockers.insert(path.blocker);

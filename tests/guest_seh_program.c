@@ -6,6 +6,19 @@
 static DWORD record[64], used;
 static DWORD mode;
 static DWORD main_thread_id;
+static DWORD inner_context[10];
+
+static BOOL same_context(const CONTEXT* context,BOOL save) {
+    DWORD registers[]={context->Eax,context->Ecx,context->Edx,context->Ebx,
+        context->Esp,context->Ebp,context->Esi,context->Edi,context->Eip,context->EFlags};
+    unsigned i;
+    BOOL identical=TRUE;
+    for(i=0;i<sizeof(registers)/sizeof(registers[0]);++i) {
+        if(save)inner_context[i]=registers[i];
+        else if(inner_context[i]!=registers[i])identical=FALSE;
+    }
+    return identical;
+}
 static void observe(DWORD value){record[used++]=value;}
 
 static LONG filter(EXCEPTION_POINTERS* pointers,DWORD marker) {
@@ -23,7 +36,11 @@ static LONG filter(EXCEPTION_POINTERS* pointers,DWORD marker) {
     observe((ULONG_PTR)exception->ExceptionAddress==context->Eip);
     if(mode==2)return EXCEPTION_EXECUTE_HANDLER;
     if(mode==3)context->Eip^=1;
-    if(marker==0x1234 && exception->ExceptionCode==0xe1234567 && !mode)return EXCEPTION_CONTINUE_SEARCH;
+    if(exception->ExceptionCode==0xe1234567 && !mode) {
+        const BOOL inner=marker==0x1234;
+        observe(same_context(context,inner));
+        if(inner)return EXCEPTION_CONTINUE_SEARCH;
+    }
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 

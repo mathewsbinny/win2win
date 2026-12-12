@@ -128,12 +128,13 @@ def generate(tool: Path, executable: Path, profile: Path, project: Path,
 
 
 def configure(cmake: str, project: Path, build: Path, source: Path,
-              generator: str, configuration: str, unity_build: bool = False) -> None:
+              generator: str, configuration: str, unity_build: bool | None = False) -> None:
     build.parent.mkdir(parents=True, exist_ok=True)
     command = [cmake, '-S', str(project), '-B', str(build),
                f'-DWIN2WIN_SOURCE={source}', f'-DCMAKE_BUILD_TYPE={configuration}',
-               '-DBUILD_TESTING=OFF',
-               f'-DWIN2WIN_UNITY_BUILD={"ON" if unity_build else "OFF"}']
+               '-DBUILD_TESTING=OFF']
+    if unity_build is not None:
+        command.append(f'-DWIN2WIN_UNITY_BUILD={"ON" if unity_build else "OFF"}')
     if not (build / 'CMakeCache.txt').exists():
         command += ['-G', generator]
     subprocess.run(command, check=True)
@@ -208,13 +209,13 @@ def number(value: str) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--tool', type=Path, required=True)
-    parser.add_argument('--exe', type=Path, required=True)
-    parser.add_argument('--profile', type=Path, required=True)
+    parser.add_argument('--tool', type=Path)
+    parser.add_argument('--exe', type=Path)
+    parser.add_argument('--profile', type=Path)
     parser.add_argument('--project', type=Path, required=True)
     parser.add_argument('--build', type=Path, required=True)
-    parser.add_argument('--root', type=Path, required=True)
-    parser.add_argument('--report', type=Path, required=True)
+    parser.add_argument('--root', type=Path)
+    parser.add_argument('--report', type=Path)
     parser.add_argument('--module', type=Path, action='append', default=[])
     parser.add_argument('--win2win-source', type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument('--cmake', default='cmake')
@@ -232,17 +233,34 @@ def main() -> int:
     parser.add_argument('--budget', type=int, default=1_000_000_000)
     parser.add_argument('--wait-budget-ms', type=int, default=60_000)
     parser.add_argument('--runner-arg', action='append', default=[])
+    parser.add_argument('--reuse-generated', action='store_true',
+                        help='Build an existing generated project without invoking Win2Win code generation')
     parser.add_argument('--skip-run', action='store_true')
     args = parser.parse_args()
-    tool, executable, profile = args.tool.resolve(strict=True), args.exe.resolve(strict=True), args.profile.resolve(strict=True)
+    if not args.skip_run and not all((args.exe, args.root, args.report)):
+        parser.error('--exe, --root and --report are required when running a project')
     modules = [path.resolve(strict=True) for path in args.module]
+    executable = args.exe.resolve(strict=True) if args.exe else None
     project, build = args.project.resolve(), args.build.resolve()
-    changes = generate(tool, executable, profile, project, modules, args.max_instructions,
-                       args.hot_block, args.trap_unsupported, args.discover_object_tables,
-                       args.generator_arg)
-    print(f"generate: {len(changes['changed'])} changed, {len(changes['unchanged'])} unchanged, {len(changes['removed'])} removed")
+    if args.reuse_generated:
+        if not (project / 'CMakeLists.txt').is_file() or not (project / 'manifest.json').is_file():
+            raise ValueError('--reuse-generated requires an existing generated project')
+        if any((args.max_instructions is not None, args.hot_block, args.trap_unsupported,
+                args.discover_object_tables, args.generator_arg)):
+            parser.error('--reuse-generated cannot be used with code-generation options')
+        print('generate: reused existing project')
+    else:
+        if not all((args.tool, executable, args.profile)):
+            parser.error('--tool, --exe and --profile are required for code generation')
+        changes = generate(args.tool.resolve(strict=True), executable, args.profile.resolve(strict=True),
+                           project, modules, args.max_instructions, args.hot_block,
+                           args.trap_unsupported, args.discover_object_tables, args.generator_arg)
+        print(f"generate: {len(changes['changed'])} changed, {len(changes['unchanged'])} unchanged, {len(changes['removed'])} removed")
+    unity_build = args.unity_build
+    if args.reuse_generated and not args.unity_build:
+        unity_build = None
     configure(args.cmake, project, build, args.win2win_source.resolve(strict=True), args.generator, args.config,
-              unity_build=args.unity_build)
+              unity_build=unity_build)
     runner = build_project(args.cmake, build, args.config, args.jobs)
     if args.skip_run:
         return 0

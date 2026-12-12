@@ -54,13 +54,17 @@ def main():
          f"-DWIN2WIN_SOURCE={source.parents[1]}", f"-DCMAKE_CXX_COMPILER={args.cxx}",
          f"-DCMAKE_MAKE_PROGRAM={args.ninja}"], out)
     run([args.cmake, "--build", str(build), "--target", "recompiled_program", "--parallel", "2"], out)
-    exe = build / "recompiled_program.exe"
+    exe = build / f"{fixture.stem} Recompiled.exe"
     report = translated / "process.json"
     run([str(exe), str(fixture), "--root", str(translated), "--allow-write", "--report", str(report)], out)
     expected_bytes, actual_bytes = ((path / "record.bin").read_bytes() for path in (native, translated))
     assert len(expected_bytes) % 4 == 0 and len(expected_bytes) == len(actual_bytes)
     expected, actual = (struct.unpack(f"<{len(data)//4}I", data) for data in (expected_bytes, actual_bytes))
     assert expected == actual, [(i, hex(a), hex(b)) for i, (a, b) in enumerate(zip(expected, actual)) if a != b]
+    # The two registrations must see the same complete integer/control context.
+    # Raw stack and API addresses differ between WOW64 and the guest.
+    assert expected[0] == 0x1234 and expected[11] == 0x4321, expected
+    assert (expected[10], expected[21], expected[22]) == (1, 1, 0xa1), expected
     result = json.loads(report.read_text())
     assert result["exited"] and result["exit_code"] == 0
     for name, count in (("RaiseException", 3), ("_except_handler3", 4)):
@@ -89,7 +93,7 @@ def main():
         process = subprocess.run([str(exe), str(fixture), "--root", str(folder), "--allow-write"],
                                  capture_output=True, text=True, timeout=30)
         assert process.returncode == 2 and fault in process.stderr, (mode, process.stderr)
-    print(f"Matched {len(expected)} native observations, Handler3 landing/finally/worker unwind, and two explicit continuation faults.")
+    print(f"Matched {len(expected)} native observations including handler order, saved registers across filters, Handler3 recovery, and two explicit continuation faults.")
     return 0
 
 

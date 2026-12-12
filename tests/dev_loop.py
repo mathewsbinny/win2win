@@ -85,6 +85,26 @@ class DevLoopTests(unittest.TestCase):
             self.assertEqual(dev_loop.build_project('cmake', build, 'RelWithDebInfo', 3), runner)
         run.assert_called_once()
 
+    def test_reuse_generated_builds_without_generator_or_game_inputs(self):
+        project = self.root / 'project'
+        project.mkdir()
+        (project / 'CMakeLists.txt').write_text('project(fixture)')
+        (project / 'manifest.json').write_text('{}')
+        build = self.root / 'build'
+        argv = ['dev_loop.py', '--project', str(project), '--build', str(build),
+                '--reuse-generated', '--skip-run']
+        with mock.patch.object(sys, 'argv', argv), \
+             mock.patch.object(dev_loop, 'generate') as generate, \
+             mock.patch.object(dev_loop, 'configure') as configure, \
+             mock.patch.object(dev_loop, 'build_project') as compile_project, \
+             mock.patch.object(dev_loop, 'run_program') as run:
+            self.assertEqual(dev_loop.main(), 0)
+        generate.assert_not_called()
+        run.assert_not_called()
+        configure.assert_called_once()
+        self.assertIsNone(configure.call_args.kwargs['unity_build'])
+        compile_project.assert_called_once()
+
     def test_large_seed_profile_uses_seed_file_and_cleans_up(self):
         executable, profile = self.root / 'input.exe', self.root / 'profile.json'
         project = self.root / 'project'

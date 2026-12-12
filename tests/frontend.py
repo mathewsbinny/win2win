@@ -241,6 +241,28 @@ class Frontend(unittest.TestCase):
                 recovered = any(d['operation']=='object_field_store' for d in path['definitions'])
                 self.assertEqual(recovered, offset == 8)
 
+    def test_explain_indirect_constrains_guarded_readonly_switch_cases(self):
+        code = bytes.fromhex('83f801 773a bf40104000 ff248500204000').ljust(0x20, b'\xcc')
+        code += bytes.fromhex('83f801 740a c3')
+        code = code.ljust(0x2f, b'\xcc') + bytes.fromhex('ffd7 c3')
+        code = code.ljust(0x3f, b'\xcc') + b'\xc3\xc3'
+        for readonly, shared, expected in (
+            (True, False, 'no_feasible_predecessor_proved'),
+            (False, False, 'literal_definition'),
+            (True, True, 'literal_definition'),
+        ):
+            with self.subTest(readonly=readonly, shared=shared):
+                data = bytearray(8)
+                put32(data, 0, 0x401020)
+                put32(data, 4, 0x401020 if shared else 0x40103f)
+                image = make_pe(code, data)
+                if readonly:
+                    put32(image, 0x98+224+40+36, 0x40000040)
+                report = json.loads(self.invoke('explain-indirect', image, '--site', '0x40102f').stdout)
+                paths = report['sites'][0]['paths']
+                self.assertTrue(paths)
+                self.assertEqual({path['blocker'] for path in paths}, {expected})
+
     def test_explain_indirect_callee_preserves_register_and_cleans_stack(self):
         # The callee only executes RET 4. EAX remains live, and its RET
         # removes the argument before the saved pointer is read from ESP.

@@ -383,7 +383,9 @@ fn first_difference(reference: &Value, actual: &Value) -> Result<Option<Value>> 
     if let Some(mask) = word(&reference["flags_mask"]) {
         let want = word(&reference["flags"]).ok_or("invalid reference flags")? & mask;
         let actual_flags = word(&actual["flags"]).map(|flags| flags & mask);
-        let defined = word(&actual["defined_flags"]).unwrap_or(0);
+        // The runtime's defined mask tracks arithmetic flags. DF is always defined.
+        const DIRECTION_FLAG: u32 = 0x400;
+        let defined = word(&actual["defined_flags"]).unwrap_or(0) | DIRECTION_FLAG;
         if defined & mask != mask || actual_flags != Some(want) {
             return Ok(Some(json!({"field":"flags", "mask":mask, "expected":want,
                                   "actual":actual_flags, "actual_defined_mask":defined})));
@@ -541,6 +543,19 @@ mod tests {
             first_difference(&expected, &actual).unwrap().unwrap()["field"],
             "entry"
         );
+    }
+
+    #[test]
+    fn compares_direction_flag_outside_arithmetic_defined_mask() {
+        let expected = json!({"entry":1,"ok":true,"eip":2,"regs":[0,0,0,0,0,0,0,0],
+            "flags":0,"flags_mask":0x400,"dumps":[]});
+        let mut actual = expected.clone();
+        actual["defined_flags"] = json!(0x8d5);
+        assert!(first_difference(&expected, &actual).unwrap().is_none());
+        actual["flags"] = json!(0x400);
+        let diff = first_difference(&expected, &actual).unwrap().unwrap();
+        assert_eq!(diff["field"], "flags");
+        assert_eq!(diff["actual"], 0x400);
     }
 
     #[test]

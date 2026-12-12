@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -20,6 +21,8 @@ thread_local wr::Process* current=nullptr;
 thread_local UINT host_private_registered=0;
 enum class Mode {normal,fault_on_create,fault_on_custom,untranslated_on_resize};
 thread_local Mode mode=Mode::normal;
+using FocusEvent=std::array<wr::U32,3>;
+thread_local std::vector<FocusEvent>* focus_events=nullptr;
 wr::Image image(){
     wr::Image im;im.base=0x400000;im.entry=Entry;im.size=0x3000;im.headers_size=512;
     im.bytes.resize(1536);im.sections={{".text",0x1000,512,512,512,0x60000020},{".data",0x2000,512,1024,512,0xc0000040}};
@@ -29,6 +32,9 @@ bool step(wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&){
     if(cpu.eip==Entry){cpu.eip=wr::pop(cpu,memory);return true;}
     if(cpu.eip!=Callback)return false;
     const auto message=memory.load(cpu.r[wr::ESP]+8,32);
+    if(focus_events && (message==WM_SETFOCUS || message==WM_KILLFOCUS))
+        focus_events->push_back({message,memory.load(cpu.r[wr::ESP]+4,32),
+                                memory.load(cpu.r[wr::ESP]+12,32)});
     if(message==HostPrivate)throw wr::GuestFault(wr::FaultKind::unsupported,cpu.eip,"host-private message reached guest WNDPROC");
     if(message==host_private_registered)throw wr::GuestFault(wr::FaultKind::unsupported,cpu.eip,"registered host message reached guest WNDPROC");
     if(mode==Mode::untranslated_on_resize && message==WM_WINDOWPOSCHANGING)return false;
@@ -73,6 +79,48 @@ struct TestWindow {
     HWND native() const{return FindWindowA(nullptr,title_text.c_str());}
     ~TestWindow(){current=&p;}
 };
+void focus_changes(){
+    TestWindow w("focus");
+    const auto child=[&]{
+        return invoke(w.p,"CreateWindowExA",{0,w.name,w.title,WS_CHILD,0,0,64,64,
+                                             w.handle,0,w.p.image_base,0});
+    };
+    const auto first=child(), second=child();
+    CHECK(first && second && first!=second);
+    const auto host_first=reinterpret_cast<HWND>(w.p.gui()->owned_native_window(first));
+    const auto host_second=reinterpret_cast<HWND>(w.p.gui()->owned_native_window(second));
+    CHECK(host_first && host_second && !IsWindowVisible(host_first) && !IsWindowVisible(host_second));
+    const auto token=[&](HWND handle){
+        CHECK(!handle || handle==host_first || handle==host_second);
+        return handle==host_first?first:handle==host_second?second:0u;
+    };
+    std::vector<FocusEvent> events;
+    focus_events=&events;
+    struct ResetCapture { ~ResetCapture(){focus_events=nullptr;} } capture;
+    ::SetFocus(nullptr);
+    events.clear();
+    ::SetFocus(host_first);
+    CHECK(::GetFocus()==host_first);
+    events.clear();
+    const auto native_second=token(::SetFocus(host_second));
+    CHECK(::GetFocus()==host_second);
+    const auto native_clear=token(::SetFocus(nullptr));
+    CHECK(::GetFocus()==nullptr);
+    const auto native_events=events;
+    events.clear();
+    CHECK(invoke(w.p,"GetFocus")==0);
+    invoke(w.p,"SetFocus",{first});
+    CHECK(invoke(w.p,"GetFocus")==first && ::GetFocus()==host_first);
+    events.clear();
+    CHECK(invoke(w.p,"SetFocus",{second})==native_second);
+    CHECK(invoke(w.p,"GetFocus")==second && ::GetFocus()==host_second);
+    CHECK(invoke(w.p,"SetFocus",{0})==native_clear);
+    CHECK(invoke(w.p,"GetFocus")==0 && ::GetFocus()==nullptr);
+    CHECK(events==native_events);
+    const std::vector<FocusEvent> expected{{WM_KILLFOCUS,first,second},
+        {WM_SETFOCUS,second,first},{WM_KILLFOCUS,second,0}};
+    CHECK(events==expected);
+}
 void basic(){
     mode=Mode::normal;TestWindow w("basic");auto& p=w.p;CHECK(w.native());
     auto icon=invoke(p,"LoadIconA",{0,32512});CHECK(icon);CHECK(invoke(p,"IsWindow",{icon})==0);
@@ -296,6 +344,7 @@ void synchronous_resize_callback_errors() {
 }
 int main(){SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX);try{
     std::cerr<<"basic boundary tests"<<std::endl;basic();
+    std::cerr<<"focus callback order tests"<<std::endl;focus_changes();
     std::cerr<<"cursor confinement tests"<<std::endl;cursor_confinement();
     std::cerr<<"class rejection tests"<<std::endl;class_errors();
     std::cerr<<"callback failure tests"<<std::endl;callback_errors();
