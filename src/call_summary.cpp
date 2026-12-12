@@ -84,6 +84,94 @@ std::optional<CalleeSummary> summarize_direct_callee(const Graph& graph,Address 
     return {};
 }
 
+CalleeRegisterAnalysis::CalleeRegisterAnalysis(const Image& image,const Graph& graph)
+    :image_(image),graph_(graph) {
+    outgoing_.reserve(graph.edges.size());
+    for(const auto& edge:graph.edges)outgoing_.push_back(&edge);
+    std::sort(outgoing_.begin(),outgoing_.end(),[](const Edge* a,const Edge* b){return a->from<b->from;});
+}
+
+bool CalleeRegisterAnalysis::edge_exists(Address from,std::optional<Address> to,std::string_view kind) const {
+    auto it=std::lower_bound(outgoing_.begin(),outgoing_.end(),from,
+        [](const Edge* edge,Address pc){return edge->from<pc;});
+    for(;it!=outgoing_.end() && (*it)->from==from;++it)
+        if((*it)->to==to && (*it)->kind==kind)return true;
+    return false;
+}
+
+const std::set<ZydisRegister>* CalleeRegisterAnalysis::modified_registers(Address entry) {
+    return modified_registers(entry,4);
+}
+
+const std::set<ZydisRegister>* CalleeRegisterAnalysis::modified_registers(Address entry,unsigned depth) {
+    if(!depth)return nullptr;
+    const auto [it,inserted]=summaries_.try_emplace(std::pair(entry,depth));
+    if(inserted)it->second=analyze(entry,depth);
+    return it->second?&*it->second:nullptr;
+}
+
+std::optional<std::set<ZydisRegister>> CalleeRegisterAnalysis::analyze(Address entry,unsigned depth) {
+    std::set<ZydisRegister> modified;
+    std::set<Address> seen{entry};
+    std::vector<Address> work{entry};
+    bool saw_return=false;
+    constexpr std::size_t instruction_limit=128;
+    for(std::size_t n=0;n<work.size();++n) {
+        const auto pc=work[n];
+        const auto it=graph_.instructions.find(pc);
+        if(it==graph_.instructions.end())return {};
+        const auto& ins=it->second;
+        for(const auto& op:std::span(ins.operands).first(ins.decoded.operand_count)) {
+            if(op.type!=ZYDIS_OPERAND_TYPE_REGISTER || !(op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))continue;
+            const auto reg=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LEGACY_32,op.reg.value);
+            if(general_register(reg))modified.insert(reg);
+        }
+        const auto follow=[&](Address target,std::string_view kind) {
+            if(!edge_exists(pc,target,kind))return false;
+            if(seen.insert(target).second) {
+                if(work.size()==instruction_limit)return false;
+                work.push_back(target);
+            }
+            return true;
+        };
+        switch(ins.flow) {
+            case Flow::normal:
+                if(!follow(ins.next(),"fallthrough"))return {};
+                break;
+            case Flow::conditional:
+                if(!ins.target || !follow(*ins.target,"branch_taken") ||
+                   !follow(ins.next(),"branch_not_taken"))return {};
+                break;
+            case Flow::jump:
+                if(!ins.target || !follow(*ins.target,"jump_direct"))return {};
+                break;
+            case Flow::call:
+                if(ins.decoded.operand_width!=32 || ins.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR ||
+                   !follow(ins.next(),"call_continuation"))return {};
+                if(ins.target) {
+                    if(!edge_exists(pc,*ins.target,"call_direct"))return {};
+                    const auto* effects=modified_registers(*ins.target,depth-1);
+                    if(!effects)return {};
+                    modified.insert(effects->begin(),effects->end());
+                } else {
+                    if(!ins.absolute_slot || !image_.import_at(*ins.absolute_slot) ||
+                       !edge_exists(pc,{},"call_import"))return {};
+                    modified.insert({ZYDIS_REGISTER_EAX,ZYDIS_REGISTER_ECX,ZYDIS_REGISTER_EDX});
+                }
+                break;
+            case Flow::ret:
+                if(ins.decoded.mnemonic!=ZYDIS_MNEMONIC_RET || ins.decoded.operand_width!=32 ||
+                   ins.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR ||
+                   !edge_exists(pc,{},"return"))return {};
+                saw_return=true;
+                break;
+            default:return {};
+        }
+    }
+    if(!saw_return)return {};
+    return modified;
+}
+
 std::optional<ThreadLocalReadSummary> summarize_thread_local_read(const Image& image,
                                                                  const Graph& graph,Address entry) {
     const auto at=[&](Address pc) -> const Instruction* {
