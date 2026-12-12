@@ -522,6 +522,7 @@ InstructionPosition register_definition(const Graph& graph,InstructionPosition c
 }
 
 using ReverseTransfers=std::vector<const Edge*>;
+using ImportCalleeSummaries=std::map<Address,std::optional<CalleeSummary>>;
 
 const Import* import_register_load(const Image& image,const Instruction& ins,ZydisRegister reg) {
     const auto& dst=ins.operands[0];
@@ -535,10 +536,10 @@ const Import* import_register_load(const Image& image,const Instruction& ins,Zyd
 }
 
 const Import* loop_import(const Image& image,const Graph& graph,const ReverseTransfers& incoming,
-                          const Instruction& site,ZydisRegister reg) {
+                          ImportCalleeSummaries& callees,const Instruction& site,ZydisRegister reg) {
     // The same register must reach the first iteration from an IAT load.
-    // On a back edge an ABI-preserving import call leaves that value intact.
-    // Unmodeled ingress and unknown calls stop the proof.
+    // Import calls preserve nonvolatile registers under the modeled ABI.
+    // Direct guest calls need an independent normal-return summary.
     std::set<Address> visited{site.address};
     std::vector<Address> work{site.address};
     const Import* binding=nullptr;
@@ -555,10 +556,14 @@ const Import* loop_import(const Image& image,const Graph& graph,const ReverseTra
             if(pred==graph.instructions.end())return nullptr;
             const auto& ins=pred->second;
             if(cfg.kind=="call_continuation") {
-                const bool preserves=ins.address==site.address ||
-                    (ins.absolute_slot && image.import_at(*ins.absolute_slot));
-                if(!preserves || ins.decoded.operand_width!=32 ||
+                if(ins.decoded.operand_width!=32 ||
                    ins.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR)return nullptr;
+                if(ins.target) {
+                    const auto [summary,inserted]=callees.try_emplace(*ins.target);
+                    if(inserted)summary->second=summarize_direct_callee(graph,*ins.target);
+                    if(!summary->second || summary->second->modified.contains(reg))return nullptr;
+                } else if(ins.address!=site.address && (!ins.absolute_slot || !image.import_at(*ins.absolute_slot)))
+                    return nullptr;
             } else if(cfg.kind!="fallthrough" && cfg.kind!="branch_taken" &&
                       cfg.kind!="branch_not_taken" && cfg.kind!="jump_direct")return nullptr;
             if(writes_register(ins,reg)) {
@@ -593,9 +598,10 @@ void recover_loop_imports(const Image& image,Graph& graph) {
     for(const auto& edge:graph.edges)
         if(edge.to)incoming.push_back(&edge);
     std::sort(incoming.begin(),incoming.end(),[](const Edge* a,const Edge* b){return a->to<b->to;});
+    ImportCalleeSummaries callees;
     for(auto* edge:candidates) {
         const auto& ins=graph.instructions.at(edge->from);
-        const auto* import=loop_import(image,graph,incoming,ins,ins.operands[0].reg.value);
+        const auto* import=loop_import(image,graph,incoming,callees,ins,ins.operands[0].reg.value);
         if(!import)continue;
         edge->kind=ins.flow==Flow::call?"call_import":"jump_import";
         edge->detail=import->dll+"!"+import->name;

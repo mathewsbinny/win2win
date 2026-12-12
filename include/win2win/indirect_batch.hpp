@@ -33,5 +33,5 @@ struct BatchVerification {
 
 BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& trial,
                                        BatchStrings& strings,const std::set<Address>& protected_pcs,
-                                       std::string_view input_sha256);
+                                       const std::set<Address>& requested_roots,std::string_view input_sha256);
 }
