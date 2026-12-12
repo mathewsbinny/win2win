@@ -16,7 +16,15 @@ struct ValueLocation {
     std::optional<std::int64_t> stack;
 };
 struct Definition { Address pc; std::string_view role; std::string_view operation; };
-struct TableCandidate { Address store, table, target; };
+struct TableCandidate {
+    Address store, table, target;
+    auto operator<=>(const TableCandidate&) const = default;
+};
+struct TableEvidence {
+    std::set<TableCandidate> candidates;
+    bool all_paths_covered{true};
+    unsigned pruned_predecessors{};
+};
 struct Path {
     Address pc{};
     ValueLocation value{};
@@ -28,6 +36,7 @@ struct Path {
     std::vector<Address> visited, branches;
     std::vector<Definition> definitions;
     std::optional<TableCandidate> candidate;
+    std::optional<TableEvidence> table_evidence;
 };
 struct Result { Path path; Address at{}; std::string_view blocker; };
 
@@ -136,60 +145,166 @@ const Instruction* local_field_store(const Graph& graph,const Incoming& incoming
     return nullptr;
 }
 
-// Follow a unique local receiver chain to a table install. An intervening
-// unknown writer or changed base invalidates the candidate.
-std::optional<TableCandidate> local_table_store(const Image& image,const Graph& graph,const Incoming& incoming,
-    Address pc,const ZydisDecodedOperand& field,std::optional<std::int64_t> slot) {
-    auto base=field.mem.base;
-    const auto offset=field.mem.disp.value;
-    for(unsigned depth=0;depth<24;++depth) {
-        if(graph.roots.contains(pc) || graph.function_candidates.contains(pc))return {};
-        const auto [first,last]=incoming_at(incoming,pc);
-        if(first==last || std::next(first)!=last)return {};
-        const auto& edge=**first;
-        const auto& i=graph.instructions.at(edge.from);
-        pc=i.address;
-        if(edge.kind=="call_continuation" && i.target &&
-           i.decoded.operand_width==32 && i.decoded.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR) {
-            const auto summary=summarize_direct_callee(graph,*i.target);
-            if(!summary || summary->modified.contains(base))return {};
-            for(auto write=summary->field_writes.rbegin();write!=summary->field_writes.rend();++write) {
-                if(write->entry_base!=base)return {};
-                const auto begin=std::int64_t(write->displacement);
-                if(begin+4<=offset || begin>=offset+4)continue;
-                if(begin==offset && write->literal)return candidate(image,write->instruction,*write->literal,slot);
-                return {};
-            }
-            continue;
-        }
-        if(edge.kind!="fallthrough" || i.flow!=Flow::normal)return {};
-        const auto& dst=i.operands[0];
-        const auto& src=i.operands[1];
-        if(writes(i,base)) {
-            if(i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOV || !reg32(dst) || dst.reg.value!=base)return {};
-            if(reg32(src))base=src.reg.value;
-            else if(flat_memory(i,src) && src.size==32 && src.mem.index==ZYDIS_REGISTER_NONE &&
-                    src.mem.base!=ZYDIS_REGISTER_NONE && !stack_operand(i,src)) {
-                const auto* store=local_field_store(graph,incoming,i.address,src);
-                if(!store || !reg32(store->operands[1]))return {};
-                base=store->operands[1].reg.value;
-                pc=store->address;
-            } else return {};
-            continue;
-        }
-        for(const auto& operand:std::span(i.operands).first(i.decoded.operand_count)) {
-            if(operand.type!=ZYDIS_OPERAND_TYPE_MEMORY || !(operand.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))continue;
-            if(&operand==&dst && i.decoded.mnemonic==ZYDIS_MNEMONIC_MOV &&
-               flat_memory(i,operand) && operand.size==32 && operand.mem.index==ZYDIS_REGISTER_NONE &&
-               operand.mem.base==base && operand.mem.disp.value==offset &&
-               src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && !src.imm.is_relative)
-                return candidate(image,i.address,Address(src.imm.value.u),slot);
-            return {};
-        }
-    }
-    return {};
+bool field_predecessor(std::string_view kind) {
+    return kind=="fallthrough" || kind=="branch_taken" || kind=="branch_not_taken" || kind=="jump_direct";
 }
 
+bool overlaps_field(std::int64_t begin,unsigned size,std::int64_t field) {
+    // Guest effective addresses wrap at 32 bits.
+    return std::uint32_t(begin-field)<4u || std::uint32_t(field-begin)<size;
+}
+
+using ZeroTests=std::map<ZydisRegister,bool>;
+
+bool constrain_zero_test(const Graph& graph,const Incoming& incoming,const Instruction& branch,
+                         std::string_view edge,ZeroTests& tests) {
+    if(edge!="branch_taken" && edge!="branch_not_taken")return true;
+    const auto op=branch.decoded.mnemonic;
+    if(op!=ZYDIS_MNEMONIC_JZ && op!=ZYDIS_MNEMONIC_JNZ)return true;
+    if(graph.roots.contains(branch.address) || graph.function_candidates.contains(branch.address))return true;
+    const auto [first,last]=incoming_at(incoming,branch.address);
+    if(first==last || std::next(first)!=last || (*first)->kind!="fallthrough")return true;
+    const auto& test=graph.instructions.at((*first)->from);
+    if(test.decoded.mnemonic!=ZYDIS_MNEMONIC_TEST || !reg32(test.operands[0]) ||
+       !reg32(test.operands[1]) || test.operands[0].reg.value!=test.operands[1].reg.value)return true;
+    const auto reg=test.operands[0].reg.value;
+    const bool zero=(op==ZYDIS_MNEMONIC_JZ)==(edge=="branch_taken");
+    const auto [pos,inserted]=tests.try_emplace(reg,zero);
+    return inserted || pos->second==zero;
+}
+
+bool feasible_store_ingress(const Graph& graph,const Incoming& incoming,Address store,const ZeroTests& tests) {
+    if(tests.empty() || graph.roots.contains(store) || graph.function_candidates.contains(store))return true;
+    const auto [first,last]=incoming_at(incoming,store);
+    if(first==last)return true;
+    for(auto edge=first;edge!=last;++edge) {
+        auto prior=tests;
+        if(constrain_zero_test(graph,incoming,graph.instructions.at((*edge)->from),(*edge)->kind,prior))
+            return true;
+    }
+    return false;
+}
+
+TableEvidence local_table_stores(const Image& image,const Graph& graph,const Incoming& incoming,
+    Address use,const ZydisDecodedOperand& field,std::optional<std::int64_t> slot) {
+    struct State {
+        Address pc;
+        ZydisRegister base;
+        ZeroTests tests;
+        auto operator<=>(const State&) const = default;
+    };
+    const State initial{use,field.mem.base,{}};
+    std::vector<State> work{initial};
+    std::set<State> seen{initial};
+    TableEvidence evidence;
+    const auto offset=field.mem.disp.value;
+    constexpr std::size_t limit=128;
+    const auto enqueue=[&](Address pc,ZydisRegister base,const ZeroTests& tests) {
+        State next{pc,base,tests};
+        if(seen.contains(next))return;
+        if(work.size()==limit) {
+            evidence.all_paths_covered=false;
+        } else {
+            seen.insert(next);
+            work.push_back(std::move(next));
+        }
+    };
+    const auto record=[&](Address store,Address table) {
+        if(const auto value=candidate(image,store,table,slot))evidence.candidates.insert(*value);
+        else evidence.all_paths_covered=false;
+    };
+    for(std::size_t n=0;n<work.size();++n) {
+        const auto [pc,base,tests]=work[n];
+        if(graph.roots.contains(pc) || graph.function_candidates.contains(pc)) {
+            evidence.all_paths_covered=false;
+            continue;
+        }
+        const auto [first,last]=incoming_at(incoming,pc);
+        if(first==last)evidence.all_paths_covered=false;
+        for(auto edge=first;edge!=last;++edge) {
+            const auto& i=graph.instructions.at((*edge)->from);
+            if((*edge)->kind=="call_continuation") {
+                if(!i.target || i.decoded.operand_width!=32 ||
+                   i.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR) {
+                    evidence.all_paths_covered=false;
+                    continue;
+                }
+                const auto summary=summarize_direct_callee(graph,*i.target);
+                if(!summary || summary->modified.contains(base)) {
+                    evidence.all_paths_covered=false;
+                    continue;
+                }
+                bool stopped=false;
+                for(auto write=summary->field_writes.rbegin();write!=summary->field_writes.rend();++write) {
+                    if(write->entry_base!=base) {
+                        stopped=true;
+                        evidence.all_paths_covered=false;
+                        break;
+                    }
+                    if(!overlaps_field(write->displacement,4,offset))continue;
+                    stopped=true;
+                    if(write->displacement==offset && write->literal)
+                        record(write->instruction,*write->literal);
+                    else evidence.all_paths_covered=false;
+                    break;
+                }
+                if(!stopped)enqueue(i.address,base,{});
+                continue;
+            }
+            if(!field_predecessor((*edge)->kind)) {
+                evidence.all_paths_covered=false;
+                continue;
+            }
+            auto previous_tests=tests;
+            std::erase_if(previous_tests,[&](const auto& known){return writes(i,known.first);});
+            if(!constrain_zero_test(graph,incoming,i,(*edge)->kind,previous_tests)) {
+                ++evidence.pruned_predecessors;
+                continue;
+            }
+            const auto& dst=i.operands[0];
+            const auto& src=i.operands[1];
+            if(writes(i,base)) {
+                if(i.decoded.mnemonic==ZYDIS_MNEMONIC_MOV && reg32(dst) && dst.reg.value==base) {
+                    if(reg32(src)) {
+                        enqueue(i.address,src.reg.value,previous_tests);
+                        continue;
+                    }
+                    if(flat_memory(i,src) && src.size==32 && src.mem.index==ZYDIS_REGISTER_NONE &&
+                       src.mem.base!=ZYDIS_REGISTER_NONE && !stack_operand(i,src)) {
+                        const auto* store=local_field_store(graph,incoming,i.address,src);
+                        if(store && reg32(store->operands[1])) {
+                            enqueue(store->address,store->operands[1].reg.value,{});
+                            continue;
+                        }
+                    }
+                }
+                evidence.all_paths_covered=false;
+                continue;
+            }
+            bool stopped=false;
+            for(const auto& operand:std::span(i.operands).first(i.decoded.operand_count)) {
+                if(operand.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
+                   !(operand.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE))continue;
+                if(&operand==&dst && i.decoded.mnemonic==ZYDIS_MNEMONIC_MOV &&
+                   flat_memory(i,operand) && operand.size && operand.size%8==0 &&
+                   operand.mem.index==ZYDIS_REGISTER_NONE && operand.mem.base==base) {
+                    if(!overlaps_field(operand.mem.disp.value,operand.size/8,offset))continue;
+                    if(operand.size==32 && operand.mem.disp.value==offset &&
+                       src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && !src.imm.is_relative) {
+                        if(feasible_store_ingress(graph,incoming,i.address,previous_tests))
+                            record(i.address,Address(src.imm.value.u));
+                        else ++evidence.pruned_predecessors;
+                    } else evidence.all_paths_covered=false;
+                } else evidence.all_paths_covered=false;
+                stopped=true;
+                break;
+            }
+            if(!stopped)enqueue(i.address,base,previous_tests);
+        }
+    }
+    if(evidence.candidates.empty())evidence.all_paths_covered=false;
+    return evidence;
+}
 std::string_view source_value(const Image& image,const Graph& graph,const Incoming& incoming,
     Path& path,const Instruction& i,const ZydisDecodedOperand& source) {
     if(reg32(source)) {
@@ -228,7 +343,10 @@ std::string_view source_value(const Image& image,const Graph& graph,const Incomi
         path.stage=Stage::table;
     } else {
         path.definitions.push_back({i.address,"vtable","receiver_field_load"});
-        path.candidate=local_table_store(image,graph,incoming,i.address,source,path.slot);
+        auto evidence=local_table_stores(image,graph,incoming,i.address,source,path.slot);
+        if(evidence.all_paths_covered && evidence.candidates.size()==1)
+            path.candidate=*evidence.candidates.begin();
+        if(!evidence.candidates.empty())path.table_evidence=std::move(evidence);
         path.vtable_displacement=source.mem.disp.value;
         path.stage=Stage::receiver;
     }
@@ -521,6 +639,19 @@ void write_result(std::ostream& out,const Graph& graph,const Result& result) {
            <<",\"instruction\":"<<quote(graph.instructions.at(def.pc).text)<<'}';
     }
     out<<']';
+    if(const auto& evidence=result.path.table_evidence) {
+        out<<",\"reaching_table_stores\":{\"all_paths_covered\":"
+           <<(evidence->all_paths_covered?"true":"false")
+           <<",\"pruned_predecessors\":"<<evidence->pruned_predecessors<<",\"candidates\":[";
+        bool first_candidate=true;
+        for(const auto& value:evidence->candidates) {
+            if(!first_candidate)out<<',';
+            first_candidate=false;
+            out<<"{\"store\":"<<value.store<<",\"table\":"<<value.table
+               <<",\"target\":"<<value.target<<'}';
+        }
+        out<<"]}";
+    }
     if(result.path.candidate) {
         const auto& value=*result.path.candidate;
         out<<",\"candidate\":{\"store\":"<<value.store<<",\"table\":"<<value.table
@@ -565,8 +696,12 @@ std::string indirect_report(const Image& image,const Graph& graph,const std::set
             if(start!=end)++observed_blocker_counts[blocker];
         }
         std::set<Address> candidate_targets;
-        for(const auto& path:paths)
+        for(const auto& path:paths) {
             if(path.path.candidate)candidate_targets.insert(path.path.candidate->target);
+            if(path.path.table_evidence)
+                for(const auto& value:path.path.table_evidence->candidates)
+                    candidate_targets.insert(value.target);
+        }
         if(!candidate_targets.empty()) {
             ++candidate_sites;
             if(start!=end)++candidate_sites_with_observations;

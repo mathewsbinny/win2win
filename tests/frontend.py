@@ -152,6 +152,43 @@ class Frontend(unittest.TestCase):
                                                          'target':0x401030,'proven':False})
                     self.assertTrue(any(d['operation']=='object_field_store' for d in path['definitions']))
 
+    def test_explain_indirect_collects_branch_and_loop_table_definitions(self):
+        cases = (
+            ('85d2 7408 c70100204000 eb06 c70108204000', 0x401017, True, (0x401030, 0x401034)),
+            ('85d2 7408 c70100204000 eb06 c70608204000', 0x401017, False, (0x401030,)),
+            ('c70100204000 4a 75fd', 0x40100e, True, (0x401030,)),
+        )
+        for prefix, site, complete, targets in cases:
+            with self.subTest(prefix=prefix):
+                code = bytes.fromhex(prefix + ' 8b11 8b4204 ffd0 c3').ljust(0x30, b'\xcc')
+                code += b'\xc3\xcc\xcc\xcc\xc3'
+                image = make_pe(code, bytes.fromhex('00000000 30104000 00000000 34104000'))
+                report = json.loads(self.invoke('explain-indirect', image, '--site', hex(site)).stdout)
+                evidence = [p['reaching_table_stores'] for p in report['sites'][0]['paths']
+                            if 'reaching_table_stores' in p]
+                self.assertTrue(evidence)
+                for record in evidence:
+                    self.assertIs(record['all_paths_covered'], complete)
+                    self.assertEqual(tuple(c['target'] for c in record['candidates']), targets)
+
+    def test_explain_indirect_prunes_conflicting_repeated_zero_test(self):
+        main = '85d2 7408 c70100204000 eb06 c70108204000'
+        for redef in (False, True):
+            with self.subTest(redef=redef):
+                # The taken first branch cannot reach this call unless EDX changes.
+                gap = '31d2 42' if redef else ''
+                code = bytes.fromhex(main + gap + '85d2 7408 8b11 8b4204 ffd0 c3 c3')
+                code = code.ljust(0x30, b'\xcc') + b'\xc3\xcc\xcc\xcc\xc3'
+                image = make_pe(code, bytes.fromhex('00000000 30104000 00000000 34104000'))
+                site = 0x40101b + (3 if redef else 0)
+                report = json.loads(self.invoke('explain-indirect', image, '--site', hex(site)).stdout)
+                evidence = next(p['reaching_table_stores'] for p in report['sites'][0]['paths']
+                                if 'reaching_table_stores' in p)
+                self.assertTrue(evidence['all_paths_covered'])
+                self.assertEqual(evidence['pruned_predecessors'], 0 if redef else 1)
+                self.assertEqual(tuple(c['target'] for c in evidence['candidates']),
+                                 (0x401030, 0x401034) if redef else (0x401030,))
+
     def test_explain_indirect_callee_preserves_register_and_cleans_stack(self):
         # The callee only executes RET 4. EAX remains live, and its RET
         # removes the argument before the saved pointer is read from ESP.
@@ -290,6 +327,12 @@ class Frontend(unittest.TestCase):
             ('53 31db e802000000 5b c3 51 59 c3', 'call_import'),
             ('53 31db e802000000 5b c3 8901 c3', 'call_indirect'),
             ('53 31db e802000000 5b c3 c744240401000000 c3', 'call_indirect'),
+            ('53 31db 83ec04 c6042401 83c404 5b c3', 'call_import'),
+            ('53 31db c644240101 5b c3', 'call_indirect'),
+            ('53 31db 83ec04 d9e8 d91c24 83c404 5b c3', 'call_import'),
+            ('53 31db d9e8 d91c24 5b c3', 'call_indirect'),
+            ('53 31db 83ec04 f30f110424 83c404 5b c3', 'call_import'),
+            ('53 31db 83ec04 f20f110424 83c404 5b c3', 'call_indirect'),
         )
         for callee, expected in cases:
             with self.subTest(callee=callee):
