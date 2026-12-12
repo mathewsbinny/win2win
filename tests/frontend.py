@@ -80,6 +80,12 @@ class Frontend(unittest.TestCase):
         self.assertEqual(path['candidate'], {'store':0x401003,'table':0x402000,
                                             'target':0x40100e,'proven':False})
 
+        summary = json.loads(self.invoke('explain-indirect', image, '--site', '0x40100b',
+                                         '--summary').stdout)
+        self.assertEqual(summary['candidate_site_addresses'], [0x40100b])
+        self.assertEqual(summary['candidate_sites'], 1)
+        self.assertEqual(summary['sites'], [])
+
     def test_explain_indirect_leaf_getter_provenance(self):
         # The near getter loads EAX from an absolute slot and returns.
         code = bytes.fromhex('e808000000 8b10 8b4204 ffd0 c3 a100204000 c3')
@@ -131,11 +137,11 @@ class Frontend(unittest.TestCase):
         self.assertNotIn('callee_return', path)
 
     def test_explain_indirect_constructor_and_receiver_publication(self):
-        for alias in (False, True):
-            with self.subTest(alias=alias):
+        for gap_hex in ('', '891e', '895e04'):
+            with self.subTest(gap=gap_hex):
                 # Constructor writes [ECX]. The caller publishes ECX in
                 # an object field and reloads it before reading the vtable.
-                gap = bytes.fromhex('891e') if alias else b''
+                gap = bytes.fromhex(gap_hex)
                 code = bytes.fromhex('e816000000 894e04') + gap
                 code += bytes.fromhex('8b4e04 8b11 8b4204 ffd0 c3')
                 code = code.ljust(0x1b, b'\xcc') + bytes.fromhex('c70100204000 c3')
@@ -144,9 +150,12 @@ class Frontend(unittest.TestCase):
                 site = 0x401010 + len(gap)
                 result = self.invoke('explain-indirect', image, '--site', hex(site))
                 path, = json.loads(result.stdout)['sites'][0]['paths']
-                if alias:
+                if gap:
                     self.assertNotIn('candidate', path)
-                    self.assertEqual(path['blocker'], 'object_field_reaching_writes_unproved')
+                    # A disjoint store preserves the published pointer but may
+                    # still overwrite the vtable in the pointed-to object.
+                    if gap_hex == '891e':
+                        self.assertTrue(any(d['operation']=='object_field_store' for d in path['definitions']))
                 else:
                     self.assertEqual(path['candidate'], {'store':0x40101b,'table':0x402000,
                                                          'target':0x401030,'proven':False})
@@ -188,6 +197,49 @@ class Frontend(unittest.TestCase):
                 self.assertEqual(evidence['pruned_predecessors'], 0 if redef else 1)
                 self.assertEqual(tuple(c['target'] for c in evidence['candidates']),
                                  (0x401030, 0x401034) if redef else (0x401030,))
+
+    def test_explain_indirect_fixed_point_tracks_register_and_stack_values(self):
+        cases = (
+            ('b830104000 4a 75fd ffd0 c3', 0x401008),
+            ('6830104000 4a 75fd ff1424 c3', 0x401008),
+        )
+        for code, site in cases:
+            with self.subTest(code=code):
+                report = json.loads(self.invoke('explain-indirect', make_pe(bytes.fromhex(code)),
+                                                '--site', hex(site)).stdout)
+                path, = report['sites'][0]['paths']
+                self.assertEqual(path['blocker'], 'literal_definition')
+                self.assertEqual(path['at'], 0x401000)
+
+    def test_explain_indirect_prunes_signed_and_unsigned_range_conflicts(self):
+        cases = (
+            ('83fa08 7208', '83fa08 7208', [0x401030]),
+            ('83faf8 7c08', '83faf8 7c08', [0x401030]),
+            # Unsigned >= 8 does not exclude the signed range below -8.
+            ('83faf8 7c08', '83fa08 7208', [0x401030, 0x401034]),
+        )
+        for before, after, expected in cases:
+            with self.subTest(before=before, after=after):
+                code = bytes.fromhex(before + ' c70100204000 eb06 c70108204000 ' + after +
+                                     ' 8b11 8b4204 ffd0 c3 c3')
+                code = code.ljust(0x30, b'\xcc') + b'\xc3\xcc\xcc\xcc\xc3'
+                image = make_pe(code, bytes.fromhex('00000000 30104000 00000000 34104000'))
+                report = json.loads(self.invoke('explain-indirect', image, '--site', '0x40101d').stdout)
+                evidence = next(p['reaching_table_stores'] for p in report['sites'][0]['paths']
+                                if 'reaching_table_stores' in p)
+                self.assertTrue(evidence['all_paths_covered'])
+                self.assertEqual([c['target'] for c in evidence['candidates']], expected)
+
+    def test_explain_indirect_receiver_store_survives_disjoint_direct_write(self):
+        for offset in (4, 8):
+            with self.subTest(offset=offset):
+                code = bytes.fromhex('894e04 e813000000 8b4e04 8b11 8b4204 ffd0 c3')
+                code = code.ljust(0x1b, b'\xcc') + bytes.fromhex(f'c746{offset:02x} 01000000 c3')
+                report = json.loads(self.invoke('explain-indirect', make_pe(code),
+                                                '--site', '0x401010').stdout)
+                path, = report['sites'][0]['paths']
+                recovered = any(d['operation']=='object_field_store' for d in path['definitions'])
+                self.assertEqual(recovered, offset == 8)
 
     def test_explain_indirect_callee_preserves_register_and_cleans_stack(self):
         # The callee only executes RET 4. EAX remains live, and its RET
