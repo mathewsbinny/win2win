@@ -50,10 +50,16 @@ def main():
          f"-DCMAKE_MAKE_PROGRAM={args.ninja}"], out)
     run([args.cmake, "--build", str(build), "--target", "recompiled_program", "--parallel", "2"], out)
     report = translated / "process.json"
-    execute = [str(build / "recompiled_program.exe"), str(fixture), "--allow-write", "--root"]
+    execute = [str(build / f"{fixture.stem} Recompiled.exe"), str(fixture), "--allow-write", "--root"]
     run(execute + [str(translated), "--report", str(report)], out)
-    expected = (1,) + (0xC00000FD, 0, 2, 1, 1, 1, 1, 0xC00000FD, 1, 0, 1, 1) * 2
-    assert observations(native) == observations(translated) == expected, (observations(native), observations(translated))
+    reference = observations(native)
+    assert len(reference) == 27 and reference[0] == 1, reference
+    for start in (1, 14):
+        chunk = reference[start:start + 13]
+        assert chunk[:7] == (0xC00000FD, 0, 2, 1, 1, 1, 1), chunk
+        assert chunk[7] < 1024, chunk  # The faulting PC is inside descend.
+        assert chunk[8:] == (0xC00000FD, 1, 0, 1, 1), chunk
+    assert observations(translated) == reference, (reference, observations(translated))
     result = json.loads(report.read_text())
     assert result["exited"] and result["exit_code"] == 0
     calls = {row["symbol"]: row for row in result["api_dispatch_totals"]}
@@ -62,9 +68,9 @@ def main():
         assert calls[api]["attempted"] == calls[api]["completed"] == 2, calls
     (scope / "scope.flag").touch()
     run(execute + [str(scope)], out)
-    chunk = expected[1:13]
-    assert observations(scope) == (1,) + (chunk[:7] + (1,) + chunk[7:]) * 2
-    print("Matched 25 native observations across two actual guard faults and repairs.")
+    first, second = reference[1:14], reference[14:27]
+    assert observations(scope) == (1,) + first[:8] + (1,) + first[8:] + second[:8] + (1,) + second[8:]
+    print("Matched 27 native observations, including exact faulting PCs for two guard faults and repairs.")
     return 0
 
 

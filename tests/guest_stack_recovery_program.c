@@ -62,6 +62,9 @@ static LONG inspect(EXCEPTION_POINTERS *pointers) {
     observe(exception->NumberParameters>1 && exception->ExceptionInformation[1]!=0);
     observe((ULONG_PTR)exception->ExceptionAddress==context->Eip);
     observe((context->ContextFlags&CONTEXT_FULL)==CONTEXT_FULL);
+    // The same PE runs on both sides. This offset identifies the exact
+    // faulting instruction without comparing host-specific stack addresses.
+    observe(context->Eip-(DWORD)(ULONG_PTR)descend);
     if(scope_checks)observe(_resetstkoflw()==0);
     return EXCEPTION_EXECUTE_HANDLER;
 }

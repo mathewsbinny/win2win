@@ -84,6 +84,8 @@ struct Block { Address start{}, end{}; std::vector<Address> instructions; };
 struct JumpTable {
     Address branch{}, guard{}, table{};
     std::vector<Address> targets;
+    // Selector slots corresponding to targets when the guarded table is read-only.
+    std::vector<unsigned> read_only_slots;
     // File-backed storage established by a bounded switch, with exclusive ends.
     std::vector<std::pair<Address,std::uint64_t>> storage;
 };

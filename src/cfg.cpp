@@ -1822,6 +1822,9 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
             t.targets.push_back(target);
         }
         if(t.targets.size()!=slots.size())continue;
+        if(!remap && std::all_of(slots.begin(),slots.end(),[&](unsigned slot) {
+               return readonly_pointer(image,table+slot*4u,loader_slots).has_value();
+           }))t.read_only_slots=slots;
         if(remap)t.storage.emplace_back(remap_table,std::uint64_t(remap_table)+bounds->entries);
         for(const auto slot:slots) {
             const auto begin=table+slot*4u;

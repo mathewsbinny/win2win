@@ -13,6 +13,7 @@
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
+#include <d3d11.h>
 #endif
 #define CHECK(x) do{if(!(x))throw std::runtime_error("check failed: " #x);}while(0)
 namespace {
@@ -260,6 +261,52 @@ int main(){
 #endif
 try{
     std::cerr<<"process fixture started\n";
+#ifdef _WIN32
+    for(bool play:{false,true}) {
+        wr::ProcessOptions options;
+        options.play_mode=play;
+        wr::Process graphics(step,options);
+        graphics.load(image());
+        const auto scratch=graphics.allocate_bytes(4096);
+        const auto result=call(graphics,"d3d11.dll!D3D11CreateDevice",
+            {0,D3D_DRIVER_TYPE_WARP,0,0,0,0,D3D11_SDK_VERSION,scratch,0,scratch+4});
+        if(result==wr::U32(E_NOINTERFACE) || result==wr::U32(DXGI_ERROR_UNSUPPORTED)) {
+            std::cerr<<"D3D11 WARP is unavailable\n";
+            break;
+        }
+        CHECK(result==0);
+        const auto device=graphics.memory.load(scratch,32),context=graphics.memory.load(scratch+4,32);
+        const auto method=[&]<typename... Words>(wr::U32 object,unsigned slot,Words... words) {
+            const std::array<wr::U32,sizeof...(words)+1> args{object,wr::U32(words)...};
+            const auto table=graphics.memory.load(object,32);
+            return graphics.callback(graphics.memory.load(table+4*slot,32),args);
+        };
+        constexpr unsigned size=256;
+        const auto desc=scratch+32,mapping=scratch+128,buffer_out=scratch+16;
+        const auto make_buffer=[&](D3D11_USAGE usage,wr::U32 bind,wr::U32 access) {
+            const std::array<wr::U32,6> fields{size,wr::U32(usage),bind,access,0,0};
+            for(unsigned i=0;i<fields.size();++i)graphics.memory.store(desc+4*i,fields[i],32);
+            CHECK(method(device,3,desc,0,buffer_out)==0);
+            return graphics.memory.load(buffer_out,32);
+        };
+        const auto dynamic=make_buffer(D3D11_USAGE_DYNAMIC,D3D11_BIND_VERTEX_BUFFER,D3D11_CPU_ACCESS_WRITE);
+        const auto staging=make_buffer(D3D11_USAGE_STAGING,0,D3D11_CPU_ACCESS_READ);
+        std::array<std::uint8_t,size> expected{},actual{};
+        for(unsigned i=0;i<size;++i)expected[i]=std::uint8_t(i*29u+7u);
+        CHECK(method(context,14,dynamic,0,D3D11_MAP_WRITE_DISCARD,0,mapping)==0);
+        graphics.memory.copy_in(graphics.memory.load(mapping,32),expected);
+        method(context,15,dynamic,0);
+        method(context,47,staging,dynamic);
+        CHECK(method(context,14,staging,0,D3D11_MAP_READ,0,mapping)==0);
+        const auto view=graphics.memory.load(mapping,32);
+        graphics.memory.copy_out(view,actual);
+        CHECK(actual==expected);
+        if(!play)fault([&]{graphics.memory.store(view,0,8);},wr::FaultKind::memory);
+        method(context,15,staging,0);
+        for(auto handle:{staging,dynamic,context,device})method(handle,2);
+        std::cerr<<"D3D11 WARP transfer matched all bytes in "<<(play?"play":"checked")<<" mode\n";
+    }
+#endif
     CHECK(wr::sha256({})=="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     const std::string abc="abc";CHECK(wr::sha256(std::span(reinterpret_cast<const std::uint8_t*>(abc.data()),abc.size()))=="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     std::vector<std::uint8_t> million(1000000,'a');CHECK(wr::sha256(million)=="cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
