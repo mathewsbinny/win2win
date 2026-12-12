@@ -3014,6 +3014,41 @@ std::string Process::report(const char* instruction_map_sha256) const {
                 const auto& event=input.transitions[i%input.transitions.size()];
                 out<<"{\"elapsed_ms\":"<<event.elapsed_ms<<",\"down\":"<<event.down<<",\"up\":"<<event.up<<'}';
             }
+            out<<"],\"timeline_samples\":"<<input.read_samples+input.lifecycle_samples<<",\"timeline\":[";
+            std::vector<const Win32State::BufferedInputCounters::Sample*> timeline;
+            const auto append=[&](const auto& ring,std::uint64_t count) {
+                const auto retained=std::min<std::uint64_t>(count,ring.size());
+                for(auto i=count-retained;i<count;++i)timeline.push_back(&ring[i%ring.size()]);
+            };
+            append(input.reads,input.read_samples);
+            append(input.lifecycle,input.lifecycle_samples);
+            std::sort(timeline.begin(),timeline.end(),[](const auto* left,const auto* right) {
+                return left->sequence<right->sequence;
+            });
+            for(const auto* row:timeline) {
+                if(row!=timeline.front())out<<',';
+                const auto& sample=*row;
+                using Operation=Win32State::BufferedInputCounters::Operation;
+                const char* operation=sample.operation==Operation::cooperative?"set_cooperative_level":
+                    sample.operation==Operation::acquire?"acquire":
+                    sample.operation==Operation::unacquire?"unacquire":"get_device_data";
+                out<<"{\"elapsed_ms\":"<<sample.elapsed_ms<<",\"operation\":"<<quote(operation)
+                   <<",\"device\":"<<sample.device<<",\"guest_window\":"<<sample.window
+                   <<",\"hresult\":"<<sample.result
+                   <<",\"foreground_present\":"<<(sample.foreground_present?"true":"false")
+                   <<",\"foreground_process\":"<<(sample.foreground_process?"true":"false")
+                   <<",\"foreground_window\":"<<(sample.foreground_window?"true":"false")
+                   <<",\"focus_known\":"<<(sample.focus_known?"true":"false")
+                   <<",\"focused_window\":"<<(sample.focused_window?"true":"false");
+                if(sample.operation==Operation::cooperative)
+                    out<<",\"guest_flags\":"<<sample.requested<<",\"host_flags\":"<<sample.flags;
+                if(sample.operation==Operation::read)
+                    out<<",\"flags\":"<<sample.flags<<",\"record_bytes\":"<<sample.width
+                       <<",\"has_output\":"<<(sample.has_output?"true":"false")
+                       <<",\"requested\":"<<sample.requested<<",\"returned\":"<<sample.returned
+                       <<",\"copied\":"<<sample.copied;
+                out<<'}';
+            }
             out<<"]}";
         };
         out<<",\"buffered_input\":{\"started_unix_ms\":"<<profile->started_unix_ms<<",\"keyboard\":";

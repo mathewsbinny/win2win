@@ -78,6 +78,18 @@ def main():
     assert profile["keyboard"]["delivered_events"] == 0, profile
     assert profile["keyboard"]["count_only_polls"] == 0, profile
     assert profile["mouse"]["polls"] == 0, profile
+    timeline = profile["keyboard"]["timeline"]
+    assert profile["keyboard"]["timeline_samples"] == len(timeline), timeline
+    assert [event["elapsed_ms"] for event in timeline] == sorted(event["elapsed_ms"] for event in timeline)
+    configured = [event for event in timeline if event["operation"] == "set_cooperative_level"]
+    assert any(event["guest_window"] and event["hresult"] == 0 for event in configured), timeline
+    assert any(event["operation"] == "acquire" and event["hresult"] == 0 for event in timeline), timeline
+    assert any(event["operation"] == "unacquire" for event in timeline), timeline
+    reads = [event for event in timeline if event["operation"] == "get_device_data"]
+    assert len(reads) == 1 and reads[0]["record_bytes"] == 20 and reads[0]["has_output"], reads
+    for event in timeline:
+        for field in ("foreground_present", "foreground_process", "foreground_window", "focus_known", "focused_window"):
+            assert isinstance(event[field], bool), event
     print(f"Original PE32 and translated x64 matched all {len(expected)} DirectInput records.")
     print("Translated-only acquisition policy checks passed.")
     return 0

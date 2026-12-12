@@ -272,6 +272,12 @@ Useful runner flags (pass directly to `recompiled_program` or via `--runner-arg`
 - `--profile-input` adds a `buffered_input` section to the process report. It
   records DirectInput buffered polls, count-only queries, delivered keyboard
   and mouse events, and recent button transitions without recording key identities.
+  Each device retains the latest 512 read samples and 64 lifecycle events on
+  the report clock so repeated polling cannot evict the acquisition history.
+  The timeline records native cooperative-level results, acquisition result
+  changes, and completed buffered reads. Empty reads with unchanged results
+  are sampled at most every 100 ms. It includes the cooperative guest
+  window token and whether the host foreground and focused windows match it.
 
 Useful opt-in runtime environment variables (all disabled by default):
 

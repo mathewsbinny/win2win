@@ -79,6 +79,10 @@ class DirectInput {
         U32 identity{},identity_references{};
         Win32State::BufferedInputCounters* buffered_input{};
         std::vector<U32> button_offsets{};
+        U32 cooperative_window{};
+        std::optional<std::pair<Win32State::BufferedInputCounters::Operation,U32>> last_acquisition;
+        std::optional<U32> last_read_result;
+        std::int64_t last_read_sample_ms{};
     };
     Process& p_;
     std::map<U32,Interface> interfaces_;
@@ -305,12 +309,49 @@ class DirectInput {
             std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(),down,up);
     }
 
+    using InputSample=Win32State::BufferedInputCounters::Sample;
+    using InputOperation=Win32State::BufferedInputCounters::Operation;
+
+    std::int64_t input_elapsed_ms() {
+        const auto& profile=*p_.state().buffered_input_profile;
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now()-profile.started).count();
+    }
+
+    void record_input_sample(Interface& wrapped,InputSample sample) {
+        const auto window=sample.window
+            ?reinterpret_cast<HWND>(p_.gui()->owned_native_window(sample.window)):nullptr;
+        const auto foreground=::GetForegroundWindow();
+        DWORD foreground_pid{};
+        if(foreground)::GetWindowThreadProcessId(foreground,&foreground_pid);
+        sample.foreground_present=foreground!=nullptr;
+        sample.foreground_process=foreground_pid==::GetCurrentProcessId();
+        sample.foreground_window=window && window==foreground;
+        GUITHREADINFO focus{sizeof(GUITHREADINFO)};
+        sample.focus_known=foreground && ::GetGUIThreadInfo(0,&focus);
+        sample.focused_window=sample.focus_known && window && window==focus.hwndFocus;
+        wrapped.buffered_input->record_sample(sample);
+    }
+
+    U32 acquisition(Interface& wrapped,U32 device,InputOperation operation,HRESULT status) {
+        if(wrapped.buffered_input) {
+            const auto outcome=std::pair{operation,U32(status)};
+            if(wrapped.last_acquisition!=outcome) {
+                wrapped.last_acquisition=outcome;
+                record_input_sample(wrapped,{input_elapsed_ms(),operation,device,
+                                             wrapped.cooperative_window,U32(status)});
+            }
+        }
+        return U32(status);
+    }
+
     U32 data(IDirectInputDevice8A& device,Interface& wrapped,Args a) {
         const auto width=a[1],output=a[2],count_slot=a[3];
         if((width!=16 && width!=20) || !count_slot)return DIERR_INVALIDPARAM;
         auto count=DWORD(p_.memory.load(count_slot,32));
         p_.memory.check(count_slot,4,Memory::Write);
         if(output && count>maximum_events)return DIERR_INVALIDPARAM;
+        const auto requested=count;
         const auto capacity=output?count:0u;
         if(capacity)p_.memory.check(output,std::size_t(width)*capacity,Memory::Write);
         std::vector<DIDEVICEOBJECTDATA> entries(capacity);
@@ -325,8 +366,19 @@ class DirectInput {
                 entry.dwSequence,U32(entry.uAppData)};
             write(p_,output+i*width,record,width);
         }
-        if(wrapped.buffered_input)
+        if(wrapped.buffered_input) {
             record_buffered_input(wrapped,status,(a[4]&DIGDD_PEEK)!=0,output!=0,std::span(entries).first(copied));
+            const auto now=input_elapsed_ms();
+            if(!output || copied || wrapped.last_read_result!=U32(status) ||
+               now-wrapped.last_read_sample_ms>=100) {
+                wrapped.last_read_sample_ms=now;
+                wrapped.last_read_result=U32(status);
+                InputSample sample{now,InputOperation::read,a[0],wrapped.cooperative_window,
+                                   U32(status),a[4],requested,count,copied,width};
+                sample.has_output=output!=0;
+                record_input_sample(wrapped,sample);
+            }
+        }
         return status;
     }
 
@@ -363,9 +415,9 @@ class DirectInput {
         case 6:
             return property(native,a[1],a[2],slot==6);
         case 7:
-            return native.Acquire();
+            return acquisition(*wrapped,a[0],InputOperation::acquire,native.Acquire());
         case 8:
-            return native.Unacquire();
+            return acquisition(*wrapped,a[0],InputOperation::unacquire,native.Unacquire());
         case 9: {
             const auto length=a[1];
             if(length>maximum_state || !a[2])return DIERR_INVALIDPARAM;
@@ -400,7 +452,13 @@ class DirectInput {
             }
             const auto window=a[1]?p_.gui()->owned_native_window(a[1]):0u;
             if(a[1] && !window)return E_HANDLE;
-            return native.SetCooperativeLevel(reinterpret_cast<HWND>(window),flags);
+            const auto status=native.SetCooperativeLevel(reinterpret_cast<HWND>(window),flags);
+            if(wrapped->buffered_input) {
+                if(SUCCEEDED(status))wrapped->cooperative_window=a[1];
+                record_input_sample(*wrapped,{input_elapsed_ms(),InputOperation::cooperative,
+                                            a[0],a[1],U32(status),flags,a[2]});
+            }
+            return U32(status);
         }
         case 14:
             return sized_record<DIDEVICEOBJECTINSTANCEA>(a[1],sizeof(DIDEVICEOBJECTINSTANCE_DX3A),
