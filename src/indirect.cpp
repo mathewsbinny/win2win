@@ -21,8 +21,9 @@ struct Path {
     Address pc{};
     ValueLocation value{};
     Stage stage{Stage::target};
-    std::optional<std::int64_t> slot;
-    std::optional<Address> absolute_slot;
+    std::optional<std::int64_t> slot,vtable_displacement;
+    std::optional<Address> absolute_slot,callee_entry;
+    std::optional<LiteralReturnSummary> callee_return;
     std::vector<Address> visited, branches;
     std::vector<Definition> definitions;
     std::optional<TableCandidate> candidate;
@@ -30,7 +31,10 @@ struct Path {
 struct Result { Path path; Address at{}; std::string_view blocker; };
 
 using Incoming = std::vector<const Edge*>;
-using CalleeSummaries = std::map<Address,std::optional<CalleeSummary>>;
+struct CalleeSummaries {
+    std::map<Address,std::optional<CalleeSummary>> straight_line;
+    std::map<Address,std::optional<LiteralReturnSummary>> literal_returns;
+};
 constexpr unsigned instruction_limit=80, path_limit=64, state_limit=512;
 
 ZydisRegister whole(ZydisRegister reg) {
@@ -84,7 +88,7 @@ auto incoming_at(const Incoming& incoming,Address pc) {
 const CalleeSummary* summarize(const Graph& graph,CalleeSummaries& summaries,const Instruction& call) {
     if(!call.target || call.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR ||
        call.decoded.operand_width!=32)return nullptr;
-    const auto [position,inserted]=summaries.try_emplace(*call.target);
+    const auto [position,inserted]=summaries.straight_line.try_emplace(*call.target);
     if(inserted)position->second=summarize_direct_callee(graph,*call.target);
     return position->second?&*position->second:nullptr;
 }
@@ -222,6 +226,7 @@ std::string_view source_value(const Image& image,const Graph& graph,const Incomi
     } else {
         path.definitions.push_back({i.address,"vtable","receiver_field_load"});
         path.candidate=local_table_store(image,graph,incoming,i.address,source,path.slot);
+        path.vtable_displacement=source.mem.disp.value;
         path.stage=Stage::receiver;
     }
     path.value={source.mem.base,{}};
@@ -335,6 +340,21 @@ std::vector<Result> explain(const Image& image,const Graph& graph,const Incoming
                     results.push_back({std::move(next),definition.address,blocker});
                     continue;
                 }
+                if(!summary && i.target && i.decoded.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR &&
+                   i.decoded.operand_width==32 && !next.value.stack && next.value.reg==ZYDIS_REGISTER_EAX) {
+                    const auto [position,inserted]=summaries.literal_returns.try_emplace(*i.target);
+                    if(inserted)position->second=summarize_literal_return(graph,*i.target);
+                    if(const auto& literal=position->second) {
+                        next.callee_entry=*i.target;
+                        next.callee_return=*literal;
+                        for(const auto definition:literal->definitions)
+                            next.definitions.push_back({definition,role(next.stage),"callee_return_literal"});
+                        const auto blocker=next.stage==Stage::receiver?
+                            "receiver_vtable_reaching_writes_unproved":"literal_definition";
+                        results.push_back({std::move(next),i.address,blocker});
+                        continue;
+                    }
+                }
                 const bool esp_slot=next.value.reg==ZYDIS_REGISTER_ESP && next.value.stack && *next.value.stack>=0;
                 const bool safe_value=summary && summary->field_writes.empty() && next.value.reg!=ZYDIS_REGISTER_ESP &&
                     !summary->modified.contains(next.value.reg) && !next.value.stack;
@@ -363,7 +383,8 @@ std::vector<Result> explain(const Image& image,const Graph& graph,const Incoming
     return results;
 }
 
-void write_addresses(std::ostream& out,const std::vector<Address>& pcs) {
+template<class Range>
+void write_addresses(std::ostream& out,const Range& pcs) {
     out<<'[';
     bool first=true;
     for(const auto pc:pcs) {
@@ -443,6 +464,14 @@ void write_result(std::ostream& out,const Graph& graph,const Result& result) {
     if(result.path.value.stack)out<<",\"stack_displacement\":"<<*result.path.value.stack;
     if(result.path.slot)out<<",\"method_slot_bytes\":"<<*result.path.slot;
     if(result.path.absolute_slot)out<<",\"absolute_slot\":"<<*result.path.absolute_slot;
+    if(const auto& literal=result.path.callee_return) {
+        out<<",\"callee_return\":{\"entry\":"<<*result.path.callee_entry<<",\"eax\":"<<literal->value
+           <<",\"normal_return_sites\":";
+        write_addresses(out,literal->return_sites);
+        out<<'}';
+        if(result.path.stage==Stage::receiver && result.path.vtable_displacement)
+            out<<",\"receiver_vtable_field\":"<<Address(literal->value+Address(*result.path.vtable_displacement));
+    }
     out<<",\"incoming_branches\":[";
     bool first=true;
     for(const auto pc:result.path.branches) {

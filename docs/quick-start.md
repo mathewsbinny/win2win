@@ -88,7 +88,12 @@ The graph uses the same admission checks with or without the report.
 The explainer follows register copies, stack stores and reloads, and constant
 stack adjustments. A bounded summary of a straight-line direct callee records
 literal returns, absolute pointer loads, modified registers, stack cleanup, and
-receiver-relative stores. A local receiver publication and reload can connect
+receiver-relative stores. When all modeled normal paths through a bounded
+forward-branching callee return the same EAX literal, the report shows that
+literal and the normal return sites. The analysis gives nested calls an
+unknown EAX value until a later definition establishes it. The returned
+literal identifies the receiver's vtable field without proving the field's
+current value or the object's lifetime. A local receiver publication and reload can connect
 the dispatch to a constructor's vtable install. Alternate ingress, unknown
 aliases, and calls outside the summary stop the analysis. Candidate vtables
 carry `proven: false` and leave runtime dispatch checks enabled.
