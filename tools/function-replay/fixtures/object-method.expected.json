@@ -62,6 +62,7 @@
       ],
       "ok": false,
       "fault_kind": "memory",
+      "fault_access": "read",
       "fault_address": 419627008,
       "stub_calls": []
     }

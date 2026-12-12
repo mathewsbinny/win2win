@@ -68,3 +68,31 @@ and `args`. An empty array asserts that no traced stub call occurred.
 Modeled calls use deterministic return and stack effects. The runner
 reports guest faults at the instruction boundary. Windows exception handler
 dispatch and performance attribution require separate fixtures.
+
+## Run a suite
+
+Pass a local JSON manifest with --suite instead of the single-fixture arguments.
+Paths are relative to the manifest. Each entry retains its own image and ordered
+module hash checks. The result reports per-fixture divergences and input or runner
+errors, and a failed entry does not prevent later fixtures from running.
+
+    {
+      "schema": "win2win.function-suite.v1",
+      "cases": [
+        {
+          "name": "object method",
+          "fixture": "object-method.spec",
+          "reference": "object-method.expected.json",
+          "image": "object-method.exe",
+          "checked": "checked/object-method Recompiled.exe",
+          "optimized": "optimized/object-method Recompiled.exe"
+        }
+      ]
+    }
+
+Use the optional modules array for module inputs. Keep game binaries, game
+fixture data, and generated runners outside the repository.
+
+A memory fault reference may include fault_access with value read, write,
+or execute. This checks the access attempted at the faulting instruction.
+The field is optional for older references.
