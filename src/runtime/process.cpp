@@ -3370,7 +3370,12 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                 std::array<std::array<std::uint8_t,16>,8> xmm{};
                 std::vector<std::pair<U32,std::vector<std::uint8_t>>> mem;
                 std::vector<std::pair<U32,U32>> dumps;
-                std::vector<std::tuple<U32,U32,unsigned>> stubs;
+                struct Stub {
+                    U32 address, result;
+                    unsigned pop_words;
+                    std::optional<unsigned> capture_words;
+                };
+                std::vector<Stub> stubs;
                 bool active{};
             };
             std::ifstream in(diff_spec_path);
@@ -3405,8 +3410,20 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                     std::string addr_s;U32 len{};ls>>addr_s>>len;
                     cur.dumps.emplace_back(U32(std::stoull(addr_s,nullptr,0)),len);
                 } else if(key=="stub") {
-                    std::string va_s,ret_s;unsigned nargs{};ls>>va_s>>ret_s>>nargs;
-                    cur.stubs.emplace_back(U32(std::stoull(va_s,nullptr,0)),U32(std::stoull(ret_s,nullptr,0)),nargs);
+                    std::string address,result,words,trailing;
+                    unsigned pop_words{};
+                    if(!(ls>>address>>result>>pop_words) || pop_words>64)
+                        throw std::runtime_error("stub requires an address, return value and at most 64 popped words");
+                    std::optional<unsigned> capture_words;
+                    if(ls>>words) {
+                        std::size_t consumed{};
+                        const auto count=std::stoul(words,&consumed,10);
+                        if(consumed!=words.size() || count>64 || ls>>trailing)
+                            throw std::runtime_error("stub trace requires a stack word count from 0 to 64");
+                        capture_words=unsigned(count);
+                    }
+                    cur.stubs.push_back({U32(std::stoull(address,nullptr,0)),U32(std::stoull(result,nullptr,0)),
+                                         pop_words,capture_words});
                 }
             }
             if(cur.active)cases.push_back(std::move(cur));
@@ -3453,9 +3470,22 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                 process->cpu.fp.put32(24,dc.mxcsr);
                 for(unsigned i=0;i<8;++i)
                     std::copy_n(dc.xmm[i].data(),16,process->cpu.fp.bytes.data()+160+i*16);
-                for(const auto& [sva,sret,sargs]:dc.stubs) {
-                    process->register_guest_hook(sva,[sret,sargs](Process& proc)->bool {
-                        proc.return_from_guest_hook(sret,sargs);
+                struct StubCall {
+                    U32 target, return_address, esp, ecx, edx;
+                    std::vector<U32> args;
+                };
+                std::vector<StubCall> stub_calls;
+                for(const auto& stub:dc.stubs) {
+                    process->register_guest_hook(stub.address,[stub,&stub_calls](Process& proc)->bool {
+                        if(stub.capture_words) {
+                            const U32 sp=proc.cpu.r[ESP];
+                            StubCall call{stub.address,proc.memory.load(sp,32),sp,
+                                          proc.cpu.r[ECX],proc.cpu.r[EDX],{}};
+                            for(unsigned i=0;i<*stub.capture_words;++i)
+                                call.args.push_back(proc.memory.load(sp+4u+4u*i,32));
+                            stub_calls.push_back(std::move(call));
+                        }
+                        proc.return_from_guest_hook(stub.result,stub.pop_words);
                         return true;
                     });
                 }
@@ -3498,7 +3528,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                 } catch(const std::exception& ex) {
                     ok=false;err=ex.what();fkind="exception";
                 }
-                for(const auto& [sva,sret,sargs]:dc.stubs){(void)sret;(void)sargs;process->unregister_guest_hook(sva);}
+                for(const auto& stub:dc.stubs)process->unregister_guest_hook(stub.address);
                 out<<"{\"ok\":"<<(ok?"true":"false")
                    <<",\"entry\":"<<dc.entry
                    <<",\"eip\":"<<process->cpu.eip
@@ -3518,6 +3548,18 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                 for(unsigned i=0;i<8;++i) {
                     if(i)out<<',';
                     out<<quote(to_hex(std::span(process->cpu.fp.bytes).subspan(160+i*16,16)));
+                }
+                out<<"],\"stub_calls\":[";
+                for(std::size_t call_index=0;call_index<stub_calls.size();++call_index) {
+                    if(call_index)out<<',';
+                    const auto& call=stub_calls[call_index];
+                    out<<"{\"target\":"<<call.target<<",\"return_address\":"<<call.return_address
+                       <<",\"esp\":"<<call.esp<<",\"ecx\":"<<call.ecx<<",\"edx\":"<<call.edx<<",\"args\":[";
+                    for(std::size_t i=0;i<call.args.size();++i) {
+                        if(i)out<<',';
+                        out<<call.args[i];
+                    }
+                    out<<"]}";
                 }
                 out<<"],\"dumps\":[";
                 for(std::size_t di=0;di<dc.dumps.size();++di) {

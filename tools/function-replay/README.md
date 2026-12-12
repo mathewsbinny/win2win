@@ -48,7 +48,7 @@ The guest image and any `--module` images provide their normal PE mappings.
 | `xmm0` through `xmm7` | 16 bytes in memory-order hexadecimal |
 | `mem` | Guest address and hexadecimal bytes |
 | `dump` | Address and byte length |
-| `stub` | Guest callee address, EAX return value, and number of 32-bit stack arguments popped by the callee |
+| `stub` | Guest callee address, EAX return value, number of stack words popped, and optional number of stack words to capture |
 
 Supply a reference document with schema `win2win.function-reference.v1`, the
 lowercase `image_sha256`, an ordered `module_sha256` array, and a `cases` array.
@@ -59,6 +59,12 @@ Cases require numeric `entry` and `eip`, Boolean `ok`, eight `regs`, and ordered
 architecturally defined bits. JSON reports exit with 0 for a match and 1 for a
 divergence. Input or runner failures exit with 2.
 
-Modeled calls currently use deterministic return and stack effects. The runner
+When the optional stack word count is set, including zero, the runner records
+the modeled call target, return address, ESP, ECX, EDX and the selected 32-bit
+stack words in call order. The optional `stub_calls` reference array checks
+these records using the fields `target`, `return_address`, `esp`, `ecx`, `edx`
+and `args`. An empty array asserts that no traced stub call occurred.
+
+Modeled calls use deterministic return and stack effects. The runner
 reports guest faults at the instruction boundary. Windows exception handler
 dispatch and performance attribution require separate fixtures.

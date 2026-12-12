@@ -165,6 +165,7 @@ fn validate_reference(reference: &Value) -> Result<()> {
         "st",
         "fault_kind",
         "fault_address",
+        "stub_calls",
     ];
     for field in object.keys() {
         if !fields.contains(&field.as_str()) {
@@ -188,6 +189,22 @@ fn validate_reference(reference: &Value) -> Result<()> {
         let bytes = read_bytes(&dump["hex"])?;
         if u64::from(address) + bytes.len() as u64 > 1u64 << 32 {
             return Err("dump extends past the guest address space".into());
+        }
+    }
+    if let Some(calls) = reference.get("stub_calls") {
+        let calls = calls.as_array().ok_or("stub_calls must be an array")?;
+        for call in calls {
+            let object = call.as_object().ok_or("stub call must be an object")?;
+            if object.len() != 6
+                || ["target", "return_address", "esp", "ecx", "edx"]
+                    .iter()
+                    .any(|field| word(&call[field]).is_none())
+                || !call["args"].as_array().is_some_and(|args| {
+                    args.len() <= 64 && args.iter().all(|arg| word(arg).is_some())
+                })
+            {
+                return Err("stub call requires five ABI fields and 0 to 64 stack words".into());
+            }
         }
     }
     if reference["ok"] == false
@@ -260,7 +277,6 @@ fn first_difference(reference: &Value, actual: &Value) -> Result<Option<Value>> 
         "fault_kind",
         "fault_address",
         "eip",
-        "regs",
         "mxcsr",
         "fsw",
         "xmm",
@@ -271,6 +287,33 @@ fn first_difference(reference: &Value, actual: &Value) -> Result<Option<Value>> 
                 return Ok(Some(state_difference(field, expected, &actual[field])));
             }
         }
+    }
+    if let Some(expected) = reference["stub_calls"].as_array() {
+        let actual = actual["stub_calls"].as_array();
+        let count = actual.map(Vec::len);
+        if count != Some(expected.len()) {
+            return Ok(Some(json!({
+                "field":"stub_call_count", "expected":expected.len(), "actual":count
+            })));
+        }
+        for (index, (wanted, observed)) in expected
+            .iter()
+            .zip(actual.into_iter().flatten())
+            .enumerate()
+        {
+            if wanted != observed {
+                return Ok(Some(json!({
+                    "field":"stub_call", "index":index, "expected":wanted, "actual":observed
+                })));
+            }
+        }
+    }
+    if actual["regs"] != reference["regs"] {
+        return Ok(Some(state_difference(
+            "regs",
+            &reference["regs"],
+            &actual["regs"],
+        )));
     }
     if let Some(mask) = word(&reference["flags_mask"]) {
         let want = word(&reference["flags"]).ok_or("invalid reference flags")? & mask;
@@ -393,6 +436,30 @@ mod tests {
             first_difference(&expected, &actual).unwrap().unwrap()["field"],
             "entry"
         );
+    }
+
+    #[test]
+    fn stub_calls_compare_order_arguments_and_count() {
+        let first =
+            json!({"target":10,"return_address":11,"esp":4096,"ecx":23,"edx":42,"args":[7]});
+        let second =
+            json!({"target":12,"return_address":13,"esp":4096,"ecx":23,"edx":42,"args":[9]});
+        let expected = json!({"entry":1,"ok":true,"eip":2,"regs":[0,0,0,0,0,0,0,0],
+            "dumps":[],"stub_calls":[first.clone(),second.clone()]});
+        validate_reference(&expected).unwrap();
+        assert!(first_difference(&expected, &expected).unwrap().is_none());
+        let mut actual = expected.clone();
+        actual["stub_calls"] = json!([second, first]);
+        let diff = first_difference(&expected, &actual).unwrap().unwrap();
+        assert_eq!(diff["field"], "stub_call");
+        assert_eq!(diff["index"], 0);
+        actual["stub_calls"] = json!([]);
+        assert_eq!(
+            first_difference(&expected, &actual).unwrap().unwrap()["field"],
+            "stub_call_count"
+        );
+        actual["stub_calls"] = json!([{}]);
+        assert!(validate_reference(&actual).is_err());
     }
 
     #[test]
