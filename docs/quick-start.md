@@ -129,6 +129,12 @@ and retired artifacts. The command keeps both graph trials in memory only as
 needed and writes the audit report. Run the relevant [function replay fixtures](../tools/function-replay/README.md)
 before promoting a batch.
 
+Pass the same batch options to `win2win project` to generate from the verified
+trial. Win2Win compares both graphs before it creates or refreshes the
+project and uses the accepted trial directly for code generation. A rejected
+trial returns 3 and prints its JSON report on stderr. An existing project
+stays intact.
+
 ## 3. Choose the output mode
 
 Use a single slice for instruction/codegen work:
