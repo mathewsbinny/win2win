@@ -780,9 +780,17 @@ std::string indirect_report(const Image& image,const Graph& graph,const std::set
     Incoming incoming;
     incoming.reserve(graph.edges.size());
     for(const auto& edge:graph.edges)if(edge.to)incoming.push_back(&edge);
-    std::sort(incoming.begin(),incoming.end(),[](const Edge* a,const Edge* b) {
-        return std::tie(a->to,a->from,a->kind)<std::tie(b->to,b->from,b->kind);
+    const auto key=[](const Edge* edge) {
+        return std::tie(edge->to,edge->from,edge->kind,edge->detail);
+    };
+    std::sort(incoming.begin(),incoming.end(),[&](const Edge* a,const Edge* b) {
+        return key(a)<key(b);
     });
+    // Switch slots sharing a destination also share one selector constraint.
+    // Revisit that predecessor only once so duplicate slots do not exhaust path limits.
+    incoming.erase(std::unique(incoming.begin(),incoming.end(),[&](const Edge* a,const Edge* b) {
+        return a->kind=="jump_table_static" && key(a)==key(b);
+    }),incoming.end());
     std::ostringstream out;
     out<<"{\"schema\":\"win2win.indirect-explanation.v1\",\"input_sha256\":"<<quote(sha256(image.bytes))
        <<",\"budget_exhausted\":"<<(graph.budget_exhausted?"true":"false")
