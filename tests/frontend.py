@@ -240,6 +240,23 @@ class Frontend(unittest.TestCase):
                 if expected == 'call_import':
                     self.assertEqual([e['detail'] for e in calls], ['fake.dll!Thing', 'fake.dll!#42'])
 
+    def test_cached_import_paths_follow_full_width_register_copies(self):
+        joined = '85c0 740a 8b1da0204000 89de eb08 8b3d{slot}204000 89fe ffd6 c3'
+        cases = (
+            ('8b1da0204000 89db 89d9 ffd1 c3', 0x40100a, 'call_import'),
+            ('8b1da0204000 88cb 89d9 ffd1 c3', 0x40100a, 'call_indirect'),
+            ('a1a0204000 ff15a4204000 89c3 ffd3 c3', 0x40100d, 'call_indirect'),
+            (joined.format(slot='a0'), 0x401016, 'call_import'),
+            (joined.format(slot='a4'), 0x401016, 'call_indirect'),
+        )
+        for code, site, expected in cases:
+            with self.subTest(code=code):
+                graph = json.loads(self.invoke('cfg', with_imports(bytes.fromhex(code))).stdout)
+                self.assertEqual(graph['diagnostics'], [])
+                edges = [e for e in graph['edges'] if e['from']==site and
+                         e['kind'] in ('call_import', 'call_indirect')]
+                self.assertEqual([(e['kind'], e['to']) for e in edges], [(expected, None)])
+
     def test_name_and_ordinal_imports(self):
         j=json.loads(self.invoke('analyze',with_imports(b'\xc3')).stdout)
         self.assertEqual([(i['name'],i['ordinal']) for i in j['imports']],[('Thing',None),('#42',42)])

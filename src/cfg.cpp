@@ -524,6 +524,10 @@ InstructionPosition register_definition(const Graph& graph,InstructionPosition c
 using ReverseTransfers=std::vector<const Edge*>;
 using ImportCalleeSummaries=std::map<Address,std::optional<CalleeSummary>>;
 
+bool tracked_import_register(ZydisRegister reg) {
+    return ZydisRegisterGetClass(reg)==ZYDIS_REGCLASS_GPR32 && reg!=ZYDIS_REGISTER_ESP;
+}
+
 const Import* import_register_load(const Image& image,const Instruction& ins,ZydisRegister reg) {
     const auto& dst=ins.operands[0];
     const auto& src=ins.operands[1];
@@ -543,16 +547,18 @@ struct LoopImportProof {
 std::optional<LoopImportProof> loop_import(const Image& image,const Graph& graph,const ReverseTransfers& incoming,
                                           ImportCalleeSummaries& callees,const std::set<Address>& import_calls,
                                           const std::set<Address>& candidates,const Instruction& site,
-                                          ZydisRegister reg) {
-    // The same register must reach the first iteration from an IAT load.
-    // Import calls preserve nonvolatile registers under the modeled ABI.
-    // Direct guest calls need an independent normal-return summary.
-    std::set<Address> visited{site.address};
-    std::vector<Address> work{site.address};
+                                          ZydisRegister target_register) {
+    // The value must originate in an IAT load on every incoming path.
+    // A register copy changes which register must be tracked on its path.
+    // Import calls preserve only nonvolatile registers under the modeled ABI.
+    using State=std::pair<Address,ZydisRegister>;
+    const State start{site.address,target_register};
+    std::set<State> visited{start};
+    std::vector<State> work{start};
     LoopImportProof proof;
     constexpr std::size_t limit=96;
     for(std::size_t n=0;n<work.size();++n) {
-        const auto pc=work[n];
+        const auto [pc,reg]=work[n];
         if(graph.function_candidates.contains(pc))return {};
         auto edge=std::lower_bound(incoming.begin(),incoming.end(),pc,
             [](const Edge* candidate,Address address){return *candidate->to<address;});
@@ -569,21 +575,34 @@ std::optional<LoopImportProof> loop_import(const Image& image,const Graph& graph
                     const auto [summary,inserted]=callees.try_emplace(*ins.target);
                     if(inserted)summary->second=summarize_direct_callee(graph,*ins.target);
                     if(!summary->second || summary->second->modified.contains(reg))return {};
-                } else if(!import_calls.contains(ins.address)) {
-                    if(!candidates.contains(ins.address))return {};
-                    proof.required_imports.insert(ins.address);
+                } else {
+                    if(!callee_saved(reg))return {};
+                    if(!import_calls.contains(ins.address)) {
+                        if(!candidates.contains(ins.address))return {};
+                        proof.required_imports.insert(ins.address);
+                    }
                 }
             } else if(cfg.kind!="fallthrough" && cfg.kind!="branch_taken" &&
                       cfg.kind!="branch_not_taken" && cfg.kind!="jump_direct")return {};
+            auto input=reg;
             if(writes_register(ins,reg)) {
-                const auto* load=import_register_load(image,ins,reg);
-                if(!load || (proof.binding && proof.binding!=load))return {};
-                proof.binding=load;
-                continue;
+                if(const auto* load=import_register_load(image,ins,reg)) {
+                    if(proof.binding && proof.binding!=load)return {};
+                    proof.binding=load;
+                    continue;
+                }
+                const auto& dst=ins.operands[0];
+                const auto& src=ins.operands[1];
+                if(ins.decoded.mnemonic!=ZYDIS_MNEMONIC_MOV ||
+                   dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.reg.value!=reg || dst.size!=32 ||
+                   src.type!=ZYDIS_OPERAND_TYPE_REGISTER || src.size!=32 ||
+                   !tracked_import_register(src.reg.value))return {};
+                input=src.reg.value;
             }
-            if(visited.insert(ins.address).second) {
+            const State next{ins.address,input};
+            if(visited.insert(next).second) {
                 if(work.size()==limit)return {};
-                work.push_back(ins.address);
+                work.push_back(next);
             }
         }
     }
@@ -601,7 +620,7 @@ void recover_loop_imports(const Image& image,Graph& graph) {
         const auto& ins=graph.instructions.at(edge.from);
         const auto& op=ins.operands[0];
         if(ins.decoded.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR &&
-           op.type==ZYDIS_OPERAND_TYPE_REGISTER && op.size==32 && callee_saved(op.reg.value)) {
+           op.type==ZYDIS_OPERAND_TYPE_REGISTER && op.size==32 && tracked_import_register(op.reg.value)) {
             candidates.emplace(edge.from,&edge);
             if(ins.flow==Flow::call)candidate_calls.insert(edge.from);
         }
