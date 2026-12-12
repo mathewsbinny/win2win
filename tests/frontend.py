@@ -265,12 +265,29 @@ class Frontend(unittest.TestCase):
             ('e801000000 c3 dd01 c3', 'call_import'),
             ('ff15a4204000 c3', 'call_import'),
             ('ffd0 c3', 'call_indirect'),
+            ('53 31db 5b c3', 'call_import'),
+            ('53 31db c7042401000000 5b c3', 'call_indirect'),
+            ('53 31db 8901 5b c3', 'call_indirect'),
+            ('53 31db 85c9 7401 90 5b c3', 'call_import'),
+            ('53 31db e802000000 5b c3 51 59 c3', 'call_import'),
+            ('53 31db e802000000 5b c3 8901 c3', 'call_indirect'),
+            ('53 31db e802000000 5b c3 c744240401000000 c3', 'call_indirect'),
         )
         for callee, expected in cases:
             with self.subTest(callee=callee):
                 graph = json.loads(self.invoke('cfg', with_imports(bytes.fromhex(prefix + callee))).stdout)
                 self.assertEqual(graph['diagnostics'], [])
                 calls = [e for e in graph['edges'] if e['from']==0x401006 and
+                         e['kind'] in ('call_import', 'call_indirect')]
+                self.assertEqual([(e['kind'], e['to']) for e in calls], [(expected, None)])
+
+    def test_cached_import_preservation_accounts_for_loop_counter(self):
+        prefix = '8b0da0204000 e803000000 ffd1 c3 '
+        for callee, expected in (('90 c3', 'call_import'), ('e2fe c3', 'call_indirect')):
+            with self.subTest(callee=callee):
+                graph = json.loads(self.invoke('cfg', with_imports(bytes.fromhex(prefix + callee))).stdout)
+                self.assertEqual(graph['diagnostics'], [])
+                calls = [e for e in graph['edges'] if e['from']==0x40100b and
                          e['kind'] in ('call_import', 'call_indirect')]
                 self.assertEqual([(e['kind'], e['to']) for e in calls], [(expected, None)])
 
