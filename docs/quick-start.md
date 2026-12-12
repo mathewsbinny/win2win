@@ -96,7 +96,9 @@ literal identifies the receiver's vtable field without proving the field's
 current value or the object's lifetime. A local receiver publication and reload can connect
 the dispatch to a constructor's vtable install. Alternate ingress, unknown
 aliases, and calls outside the summary stop the analysis. Candidate vtables
-carry `proven: false` and leave runtime dispatch checks enabled.
+carry `proven: false` and leave runtime dispatch checks enabled. A recognized
+`TlsGetValue` wrapper reports the TLS index's storage address and the
+import instruction. The value depends on the same thread's reaching writes.
 
 Use `--indirect-observations observations.tsv` to join pre-verified archive
 evidence. The UTF-8 tab-delimited header has two fields,

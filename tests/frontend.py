@@ -91,6 +91,24 @@ class Frontend(unittest.TestCase):
         self.assertEqual(path['definitions'][-1]['operation'], 'absolute_pointer_load')
         self.assertEqual(path['definitions'][-1]['role'], 'receiver')
 
+    def test_explain_indirect_thread_local_receiver(self):
+        code = bytes.fromhex('e808000000 8b10 8b4204 ffd0 c3 a100204000 50 ff15a0204000 c3')
+        image = with_imports(code)
+        image[0x460:0x47f] = b'KeRnEl32.DlL\0'.ljust(31, b'\0')
+        image[0x4c2:0x4e2] = b'TlsGetValue\0'.ljust(32, b'\0')
+        result = self.invoke('explain-indirect', image, '--site', '0x40100a')
+        path, = json.loads(result.stdout)['sites'][0]['paths']
+        self.assertEqual(path['blocker'], 'tls_slot_reaching_writes_unproved')
+        self.assertEqual(path['thread_local_read'], {
+            'index_storage': 0x402000, 'index_load': 0x40100d, 'import_call': 0x401013})
+        self.assertNotIn('candidate', path)
+
+        image[0x460:0x47f] = b'other.dll\0'.ljust(31, b'\0')
+        result = self.invoke('explain-indirect', image, '--site', '0x40100a')
+        path, = json.loads(result.stdout)['sites'][0]['paths']
+        self.assertEqual(path['blocker'], 'call_clobber_unproved')
+        self.assertNotIn('thread_local_read', path)
+
     def test_explain_indirect_branching_callee_receiver_literal(self):
         prefix = bytes.fromhex('e813000000 8b5010 8b4204 ffd0 c3').ljust(0x18, b'\xcc')
         # Both paths join before setting EAX. The nested call may clobber
@@ -781,6 +799,9 @@ class Frontend(unittest.TestCase):
         graph, recovered = run(leaf, *flags)
         self.assertEqual([(e['kind'], e['to']) for e in recovered],
                          [('call_register_constant', 0x401020)])
+        _, longer = run(bytes.fromhex('b820104000 b934120000 c3'), *flags)
+        self.assertEqual([(e['kind'], e['to']) for e in longer],
+                         [('call_register_constant', 0x401020)])
         transfer = next(i for i in graph['instructions'] if i['address'] == 0x401005)
         self.assertEqual(transfer['bytes'], 'ffd0')
         for body, options in ((leaf, ()), (leaf, (*flags, '--seed', '0x401005')),
@@ -872,6 +893,13 @@ class Frontend(unittest.TestCase):
                              '--protected-pc-file', protected, expected=3)
         self.assertFalse(json.loads(result.stderr)['accepted'])
         self.assertEqual((project / 'manifest.json').read_bytes(), manifest)
+
+    def test_indirect_batch_rejects_unadmitted_trial_root(self):
+        roots = self.path / 'trial.txt'
+        roots.write_text('0x400000\n', encoding='ascii')
+        report = self.invoke('verify-indirect-batch', make_pe(b'\xc3'),
+                             '--trial-seed-file', roots, expected=3)
+        self.assertEqual(json.loads(report.stdout)['unadmitted_trial_roots'], [0x400000])
 
     def test_jump_table_recomputed_guard_index(self):
         # ECX in the guard and EDX at dispatch both compute EBX - 6.

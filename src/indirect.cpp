@@ -24,6 +24,7 @@ struct Path {
     std::optional<std::int64_t> slot,vtable_displacement;
     std::optional<Address> absolute_slot,callee_entry;
     std::optional<LiteralReturnSummary> callee_return;
+    std::optional<ThreadLocalReadSummary> tls_read;
     std::vector<Address> visited, branches;
     std::vector<Definition> definitions;
     std::optional<TableCandidate> candidate;
@@ -34,6 +35,7 @@ using Incoming = std::vector<const Edge*>;
 struct CalleeSummaries {
     std::map<Address,std::optional<CalleeSummary>> straight_line;
     std::map<Address,std::optional<LiteralReturnSummary>> literal_returns;
+    std::map<Address,std::optional<ThreadLocalReadSummary>> thread_local_reads;
 };
 constexpr unsigned instruction_limit=80, path_limit=64, state_limit=512;
 
@@ -342,6 +344,15 @@ std::vector<Result> explain(const Image& image,const Graph& graph,const Incoming
                 }
                 if(!summary && i.target && i.decoded.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR &&
                    i.decoded.operand_width==32 && !next.value.stack && next.value.reg==ZYDIS_REGISTER_EAX) {
+                    const auto [tls,new_tls]=summaries.thread_local_reads.try_emplace(*i.target);
+                    if(new_tls)tls->second=summarize_thread_local_read(image,graph,*i.target);
+                    if(tls->second) {
+                        next.tls_read=*tls->second;
+                        next.definitions.push_back({next.tls_read->index_load,role(next.stage),"tls_index_load"});
+                        next.definitions.push_back({next.tls_read->import_call,role(next.stage),"tls_value_read"});
+                        results.push_back({std::move(next),i.address,"tls_slot_reaching_writes_unproved"});
+                        continue;
+                    }
                     const auto [position,inserted]=summaries.literal_returns.try_emplace(*i.target);
                     if(inserted)position->second=summarize_literal_return(graph,*i.target);
                     if(const auto& literal=position->second) {
@@ -464,6 +475,9 @@ void write_result(std::ostream& out,const Graph& graph,const Result& result) {
     if(result.path.value.stack)out<<",\"stack_displacement\":"<<*result.path.value.stack;
     if(result.path.slot)out<<",\"method_slot_bytes\":"<<*result.path.slot;
     if(result.path.absolute_slot)out<<",\"absolute_slot\":"<<*result.path.absolute_slot;
+    if(const auto& tls=result.path.tls_read)
+        out<<",\"thread_local_read\":{\"index_storage\":"<<tls->index_storage
+           <<",\"index_load\":"<<tls->index_load<<",\"import_call\":"<<tls->import_call<<'}';
     if(const auto& literal=result.path.callee_return) {
         out<<",\"callee_return\":{\"entry\":"<<*result.path.callee_entry<<",\"eax\":"<<literal->value
            <<",\"normal_return_sites\":";

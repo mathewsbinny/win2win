@@ -1,6 +1,7 @@
 #include "win2win/call_summary.hpp"
 
 #include <algorithm>
+#include <cctype>
 
 namespace wr {
 namespace {
@@ -81,6 +82,37 @@ std::optional<CalleeSummary> summarize_direct_callee(const Graph& graph,Address 
         result.field_writes.push_back(write);
     }
     return {};
+}
+
+std::optional<ThreadLocalReadSummary> summarize_thread_local_read(const Image& image,
+                                                                 const Graph& graph,Address entry) {
+    const auto at=[&](Address pc) -> const Instruction* {
+        const auto it=graph.instructions.find(pc);
+        return it==graph.instructions.end()?nullptr:&it->second;
+    };
+    const auto* load=at(entry);
+    if(!load || load->decoded.mnemonic!=ZYDIS_MNEMONIC_MOV)return {};
+    const auto& dst=load->operands[0];
+    const auto& src=load->operands[1];
+    if(dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.reg.value!=ZYDIS_REGISTER_EAX ||
+       !flat_memory(*load,src) || src.size!=32 || src.mem.base!=ZYDIS_REGISTER_NONE ||
+       src.mem.index!=ZYDIS_REGISTER_NONE)return {};
+    const auto* push=at(load->next());
+    if(!push || push->decoded.mnemonic!=ZYDIS_MNEMONIC_PUSH ||
+       push->operands[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+       push->operands[0].reg.value!=ZYDIS_REGISTER_EAX)return {};
+    const auto* call=at(push->next());
+    if(!call || call->flow!=Flow::call || call->decoded.operand_width!=32 ||
+       call->decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR || !call->absolute_slot)return {};
+    const auto* import=image.import_at(*call->absolute_slot);
+    if(!import || import->name!="TlsGetValue")return {};
+    auto dll=import->dll;
+    std::transform(dll.begin(),dll.end(),dll.begin(),[](unsigned char c){return char(std::tolower(c));});
+    if(dll!="kernel32.dll")return {};
+    const auto* ret=at(call->next());
+    if(!ret || ret->decoded.mnemonic!=ZYDIS_MNEMONIC_RET || ret->decoded.operand_width!=32 ||
+       ret->decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR || ret->decoded.operand_count_visible)return {};
+    return ThreadLocalReadSummary{Address(src.mem.disp.value),load->address,call->address};
 }
 
 std::optional<LiteralReturnSummary> summarize_literal_return(const Graph& graph,Address entry) {

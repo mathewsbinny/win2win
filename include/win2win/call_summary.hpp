@@ -21,6 +21,14 @@ struct CalleeSummary {
 // Summarize a bounded straight-line callee on successful near return.
 std::optional<CalleeSummary> summarize_direct_callee(const Graph& graph,Address entry,unsigned limit=32);
 
+struct ThreadLocalReadSummary {
+    Address index_storage{}, index_load{}, import_call{};
+};
+
+// Recognize a near wrapper returning the value of kernel32!TlsGetValue.
+std::optional<ThreadLocalReadSummary> summarize_thread_local_read(const Image& image,
+                                                                 const Graph& graph,Address entry);
+
 struct LiteralReturnSummary {
     std::uint32_t value{};
     std::set<Address> definitions, return_sites;
