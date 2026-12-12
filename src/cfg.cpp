@@ -293,8 +293,9 @@ std::optional<GuardLimit> guard_limit(const Graph& graph,const IncomingEdges& in
         const auto edges=incoming.find(pc);
         if(edges==incoming.end() || edges->second.size()!=1)return {};
         const auto& edge=graph.edges[edges->second.front()];
-        if(edge.kind!="fallthrough")return {};
         const auto& i=graph.instructions.at(edge.from);
+        if(edge.kind!="fallthrough" &&
+           !(normalize_byte_index && edge.kind=="branch_not_taken" && i.next()==pc))return {};
         if(i.decoded.mnemonic==ZYDIS_MNEMONIC_CMP) {
             const auto& lhs=i.operands[0];
             const auto& rhs=i.operands[1];
@@ -370,9 +371,13 @@ std::optional<JumpTableBounds> jump_table_bounds(const Graph& graph,const Incomi
         for(const auto number:edges->second) {
             const auto& edge=graph.edges[number];
             const auto& pred=graph.instructions.at(edge.from);
-            if(edge.kind=="fallthrough" || edge.kind=="jump_direct") {
+            // Falling through JB only supplies a lower bound. For a byte remap,
+            // keep looking for an earlier upper bound on every incoming path.
+            const bool lower_bound_fallthrough=normalize_byte_index && edge.kind=="branch_not_taken" &&
+                pred.decoded.mnemonic==ZYDIS_MNEMONIC_JB;
+            if(edge.kind=="fallthrough" || edge.kind=="jump_direct" || lower_bound_fallthrough) {
                 if(state.distance>=16)return {};
-                if(edge.kind=="fallthrough" && (pred.next()!=state.pc || pred.address>=state.pc))return {};
+                if(edge.kind!="jump_direct" && (pred.next()!=state.pc || pred.address>=state.pc))return {};
                 auto next_reg=state.reg;
                 auto next_mem=state.mem;
                 auto recomputed_index=state.recomputed_index;
@@ -466,22 +471,37 @@ std::optional<ByteRemap> jump_table_remap(const Graph& graph,const IncomingEdges
     if(i.decoded.mnemonic==ZYDIS_MNEMONIC_MOVZX) {
         if(dst.size!=32 || dst.reg.value!=index)return {};
     } else {
-        // Another legacy zero-extension idiom clears the full register
-        // immediately before writing its low byte.
+        // A clear before the byte write proves the upper bits are zero.
         if(i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOV || dst.size!=8 ||
            dst.reg.value<ZYDIS_REGISTER_AL || dst.reg.value>ZYDIS_REGISTER_BL ||
            ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LEGACY_32,dst.reg.value)!=index ||
            graph.roots.contains(i.address))return {};
-        const auto predecessors=incoming.find(i.address);
-        if(predecessors==incoming.end() || predecessors->second.size()!=1)return {};
-        const auto& predecessor=graph.edges[predecessors->second.front()];
-        if(predecessor.kind!="fallthrough")return {};
-        const auto& clear=graph.instructions.at(predecessor.from);
-        const auto& left=clear.operands[0];
-        const auto& right=clear.operands[1];
-        if(clear.next()!=i.address || clear.decoded.mnemonic!=ZYDIS_MNEMONIC_XOR ||
-           left.type!=ZYDIS_OPERAND_TYPE_REGISTER || right.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-           left.reg.value!=index || right.reg.value!=index)return {};
+        bool cleared=false;
+        auto cursor=i.address;
+        for(unsigned distance=0;distance<16;++distance) {
+            if(graph.roots.contains(cursor))return {};
+            const auto edges=incoming.find(cursor);
+            if(edges==incoming.end() || edges->second.size()!=1)return {};
+            const auto& edge=graph.edges[edges->second.front()];
+            if(edge.kind!="fallthrough" && edge.kind!="branch_not_taken")return {};
+            const auto& pred=graph.instructions.at(edge.from);
+            if(pred.next()!=cursor || pred.address>=cursor)return {};
+            const auto& left=pred.operands[0];
+            const auto& right=pred.operands[1];
+            if(pred.decoded.mnemonic==ZYDIS_MNEMONIC_XOR && left.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+               right.type==ZYDIS_OPERAND_TYPE_REGISTER && left.reg.value==index && right.reg.value==index) {
+                cleared=true;
+                break;
+            }
+            const bool zero_shift=(pred.decoded.mnemonic==ZYDIS_MNEMONIC_SHR ||
+                                   pred.decoded.mnemonic==ZYDIS_MNEMONIC_SHL ||
+                                   pred.decoded.mnemonic==ZYDIS_MNEMONIC_SAR) &&
+                left.type==ZYDIS_OPERAND_TYPE_REGISTER && left.size<=32 &&
+                right.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && (right.imm.value.u&31u)==0;
+            if(!zero_shift && writes_register(pred,index))return {};
+            cursor=pred.address;
+        }
+        if(!cleared)return {};
     }
     if(src.mem.base!=ZYDIS_REGISTER_NONE && src.mem.index==ZYDIS_REGISTER_NONE)
         return ByteRemap{i.address,Address(src.mem.disp.value),src.mem.base};

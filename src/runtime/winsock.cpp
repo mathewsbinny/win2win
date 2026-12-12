@@ -197,7 +197,7 @@ private:
     }
 };
 
-struct LookupStorage {U32 host{},protocol{};};
+struct LookupStorage {U32 host{},protocol{},service{};};
 
 
 constexpr U32 overlapped_size=20;
@@ -383,6 +383,7 @@ private:
     U32 hostname();
     U32 host_lookup(bool reverse);
     U32 protocol_lookup();
+    U32 service_lookup();
     U32 scatter_receive(bool datagram);
     U32 overlapped_result();
     U32 extended_ioctl();
@@ -751,6 +752,27 @@ U32 Winsock::protocol_lookup() {
     } catch(const std::length_error&) {p.set_error(WSAENOBUFS);return 0;}
 }
 
+U32 Winsock::service_lookup() {
+    if(!started())return 0;
+    const auto pointer=arg(0),protocol=arg(1);
+    if(!pointer) {p.set_error(WSAEFAULT);return 0;}
+    const auto name=p.read_string(pointer);
+    const auto protocol_name=protocol?p.read_string(protocol):std::string{};
+    const auto* result=::getservbyname(name.c_str(),protocol?protocol_name.c_str():nullptr);
+    if(!result) {p.set_error(::WSAGetLastError());return 0;}
+    auto& base=lookups[p.current_guest_thread_id()].service;
+    if(!base)base=p.allocate_bytes(lookup_capacity);
+    try {
+        // PE32 SERVENT stores a 16-bit network-order port at offset 8.
+        LookupResult guest(base,16);
+        guest.put_word(0,guest.text(result->s_name));
+        guest.put_word(4,guest.list(result->s_aliases));
+        guest.put_word(8,U32(u_short(result->s_port)),2);
+        guest.put_word(12,guest.text(result->s_proto));
+        return guest.publish(p);
+    } catch(const std::length_error&) {p.set_error(WSAENOBUFS);return 0;}
+}
+
 
 bool Winsock::read_overlap(Overlapped& spec,U32 socket_token,U32 address,U32 callback) {
     if(!address)return callback==0;
@@ -1033,12 +1055,21 @@ void Winsock::poll_socket_notifications() {
 }
 
 void Winsock::install() {
-    const auto add=[&](const char* name,unsigned ordinal,unsigned count,std::function<U32(Process&)> function) {
-        p.register_api("ws2_32.dll",name,count,function);
-        if(ordinal)p.register_api("ws2_32.dll","#"+std::to_string(ordinal),count,std::move(function));
+    const auto add=[&](const char* name,unsigned ordinal,unsigned count,
+                       std::function<U32(Process&)> function,unsigned legacy_ordinal=0) {
+        const auto install=[&](const char* module,unsigned export_ordinal) {
+            p.register_api(module,name,count,function);
+            if(export_ordinal)
+                p.register_api(module,"#"+std::to_string(export_ordinal),count,function);
+        };
+        install("ws2_32.dll",ordinal);
+        // The classic Winsock exports already carry ordinals above. The
+        // Winsock 2-only helpers below stay on the WS2_32 surface.
+        if(ordinal)install("wsock32.dll",legacy_ordinal?legacy_ordinal:ordinal);
     };
-    const auto member=[&](const char* name,unsigned ordinal,unsigned count,U32(Winsock::*function)()) {
-        add(name,ordinal,count,[this,function](Process&){return (this->*function)();});
+    const auto member=[&](const char* name,unsigned ordinal,unsigned count,
+                          U32(Winsock::*function)(),unsigned legacy_ordinal=0) {
+        add(name,ordinal,count,[this,function](Process&){return (this->*function)();},legacy_ordinal);
     };
     member("accept",1,3,&Winsock::accept_socket);
     member("bind",2,3,&Winsock::bind_socket);
@@ -1049,13 +1080,13 @@ void Winsock::install() {
     add("getsockopt",7,5,[this](Process&){return option(false);});
     add("htonl",8,1,[this](Process&){return ::htonl(arg(0));});
     add("htons",9,1,[this](Process&){return U32(::htons(u_short(arg(0))));});
-    member("ioctlsocket",10,3,&Winsock::ioctl);
+    member("ioctlsocket",10,3,&Winsock::ioctl,12);
     add("inet_addr",11,1,[this](Process&){
         const auto pointer=arg(0);
         if(!pointer)return U32(INADDR_NONE);
         return U32(::inet_addr(p.read_string(pointer).c_str()));
-    });
-    member("inet_ntoa",12,1,&Winsock::inet_string);
+    },10);
+    member("inet_ntoa",12,1,&Winsock::inet_string,11);
     add("listen",13,2,[this](Process&){
         const auto s=socket(arg(0));
         return s?result(::listen(s->native,signed32(arg(1)))):guest_invalid_socket;
@@ -1076,6 +1107,7 @@ void Winsock::install() {
     add("gethostbyaddr",51,3,[this](Process&){return host_lookup(true);});
     add("gethostbyname",52,1,[this](Process&){return host_lookup(false);});
     member("getprotobyname",53,1,&Winsock::protocol_lookup);
+    member("getservbyname",55,2,&Winsock::service_lookup);
     member("gethostname",57,2,&Winsock::hostname);
     member("WSAAsyncSelect",101,4,&Winsock::async_select);
     add("WSAGetLastError",111,0,[this](Process&){

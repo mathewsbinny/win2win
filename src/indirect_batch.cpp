@@ -1,7 +1,9 @@
 #include "win2win/indirect_batch.hpp"
 
 #include <algorithm>
+#include <array>
 #include <sstream>
+#include <unordered_set>
 
 namespace wr {
 bool can_lift_instruction(const Instruction& instruction);
@@ -33,6 +35,31 @@ auto position(const BatchLedger& ledger,Address pc) {
 bool admitted(const BatchLedger& ledger,Address pc) {
     const auto it=position(ledger,pc);
     return it!=ledger.instructions.end() && it->pc==pc;
+}
+
+auto outgoing(const BatchLedger& ledger,Address pc) {
+    return std::lower_bound(ledger.edges.begin(),ledger.edges.end(),pc,
+        [](const BatchEdge& edge,Address from){return edge.from<from;});
+}
+
+std::set<Address> reached_by_direct_flow(const BatchLedger& ledger,BatchStrings& strings,
+                                        const std::set<Address>& roots,std::set<Address> targets) {
+    if(targets.empty() || roots.empty())return {};
+    const std::array kinds{intern(strings,"fallthrough"),intern(strings,"call_direct"),
+        intern(strings,"call_continuation"),intern(strings,"branch_taken"),
+        intern(strings,"branch_not_taken"),intern(strings,"jump_direct")};
+    std::vector<Address> work(roots.begin(),roots.end());
+    std::unordered_set<Address> seen(roots.begin(),roots.end());
+    std::set<Address> reached;
+    for(std::size_t i=0;i<work.size() && !targets.empty();++i) {
+        const auto pc=work[i];
+        if(!admitted(ledger,pc))continue;
+        if(targets.erase(pc))reached.insert(pc);
+        for(auto edge=outgoing(ledger,pc);edge!=ledger.edges.end() && edge->from==pc;++edge)
+            if(edge->to && std::ranges::find(kinds,edge->kind)!=kinds.end() &&
+               seen.insert(*edge->to).second)work.push_back(*edge->to);
+    }
+    return reached;
 }
 
 bool has_new_overlap(const BatchLedger& before,const BatchLedger& after,const BatchInstruction& old) {
@@ -150,14 +177,22 @@ BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& t
     const auto lost_switches=difference(before.switch_pairs,after.switch_pairs);
     const auto added_switches=difference(after.switch_pairs,before.switch_pairs);
     std::vector<BatchEdge> lost_edges;
+    std::set<Address> missing_prologue_targets;
     auto current=after.edges.begin();
     for(const auto& edge:before.edges) {
         while(current!=after.edges.end() && *current<edge)++current;
         if(current!=after.edges.end() && *current==edge)continue;
         if(retired.contains(edge.from) || (edge.to && edge.kind==prologue && retired.contains(*edge.to)))continue;
         if((edge.kind==call_indirect || edge.kind==jump_indirect) && after.resolved.contains(edge.from))continue;
+        if(edge.kind==prologue && edge.to && admitted(before,*edge.to) && !missing.contains(*edge.to))
+            missing_prologue_targets.insert(*edge.to);
         lost_edges.push_back(edge);
     }
+    const auto superseded_prologues=reached_by_direct_flow(after,strings,requested_roots,
+                                                          std::move(missing_prologue_targets));
+    std::erase_if(lost_edges,[&](const auto& edge){
+        return edge.kind==prologue && edge.to && superseded_prologues.contains(*edge.to);
+    });
     std::size_t added_boundaries=0;
     std::vector<Address> unsupported;
     for(const auto& entry:after.instructions) {
@@ -189,7 +224,42 @@ BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& t
        <<",\"budget_exhausted\":"<<(before.budget_exhausted || after.budget_exhausted?"true":"false")
        <<",\"new_diagnostics\":"<<(new_diagnostics?"true":"false")
        <<",\"prior_open_count\":"<<before.open.size()<<",\"trial_open_count\":"<<after.open.size()
-       <<",\"resolved_previous_sites\":";
+       <<",\"lost_edge_details\":[";
+    std::vector<std::string_view> labels(strings.size());
+    for(const auto& [label,id]:strings)labels[id]=label;
+    const auto write_edge=[&](const BatchEdge& edge) {
+        out<<"\"from\":"<<edge.from<<",\"to\":";
+        if(edge.to)out<<*edge.to;
+        else out<<"null";
+        out<<",\"kind\":"<<quote(std::string(labels[edge.kind]))
+           <<",\"detail\":"<<quote(std::string(labels[edge.detail]));
+    };
+    bool first_lost=true;
+    for(const auto& edge:lost_edges) {
+        if(!first_lost)out<<',';
+        first_lost=false;
+        out<<'{';
+        write_edge(edge);
+        out<<",\"trial_edges\":[";
+        auto replacement=outgoing(after,edge.from);
+        bool first_replacement=true;
+        unsigned replacements=0;
+        for(;replacement!=after.edges.end() && replacement->from==edge.from;++replacement) {
+            if(std::binary_search(before.edges.begin(),before.edges.end(),*replacement))continue;
+            if(replacements==32)break;
+            ++replacements;
+            if(!first_replacement)out<<',';
+            first_replacement=false;
+            out<<'{';
+            write_edge(*replacement);
+            out<<'}';
+        }
+        out<<"],\"trial_edges_truncated\":"
+           <<(replacement!=after.edges.end() && replacement->from==edge.from?"true":"false")<<'}';
+    }
+    out<<"],\"superseded_prologue_sites\":";
+    addresses(out,superseded_prologues);
+    out<<",\"resolved_previous_sites\":";
     addresses(out,resolved_open);
     out<<",\"new_open_sites\":";
     addresses(out,new_open);

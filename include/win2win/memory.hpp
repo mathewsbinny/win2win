@@ -30,7 +30,7 @@ bool protect_flat_pages(std::uint8_t* addr, std::size_t bytes, unsigned permissi
 void release_flat_arena(std::uint8_t* base, std::size_t bytes) noexcept;
 void install_hw_fault_translator(std::uint8_t* arena_base) noexcept;
 }
-enum class FaultKind { memory, divide, unsupported, untranslated, budget, breakpoint, floating, fast_fail };
+enum class FaultKind { memory, divide, unsupported, untranslated, budget, breakpoint, floating, fast_fail, privileged_instruction };
 class GuestFault : public std::runtime_error {
 public:
     FaultKind kind;

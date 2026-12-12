@@ -161,8 +161,12 @@ reachable solely through a linear-prologue guess and the boundary has no
 independent or protected evidence. It returns 3 when the trial fails the gate.
 The JSON distinguishes previously open sites that resolved, newly open sites,
 retired artifacts, and each unliftable new instruction's address, bytes, and
-decoded text. The command keeps both graph trials in memory only as
-needed and writes the audit report. Run the relevant [function replay fixtures](../tools/function-replay/README.md)
+decoded text. The `lost_edge_details` array identifies each missing edge
+and shows up to 32 new trial edges at the same source. The
+`superseded_prologue_sites` array records unchanged instruction boundaries
+whose prologue guesses were replaced by direct control flow from an explicit
+trial root. The command keeps both graph trials in memory only as needed and
+writes the audit report. Run the relevant [function replay fixtures](../tools/function-replay/README.md)
 before promoting a batch.
 
 Pass the same batch options to `win2win project` to generate from the verified
