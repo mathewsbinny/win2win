@@ -130,6 +130,10 @@ BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& t
         else lost_boundaries.insert(pc);
     }
     const auto lost_roots=difference(before.roots,after.roots);
+    std::vector<Address> unadmitted_roots;
+    for(const auto root:after.roots)
+        if(!admitted(after,root) && (!before.roots.contains(root) || admitted(before,root)))
+            unadmitted_roots.push_back(root);
     const auto lost_switches=difference(before.switch_pairs,after.switch_pairs);
     const auto added_switches=difference(after.switch_pairs,before.switch_pairs);
     std::vector<BatchEdge> lost_edges;
@@ -162,7 +166,7 @@ BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& t
     const auto new_open=difference(after.open,before.open);
     const bool accepted=!before.budget_exhausted && !after.budget_exhausted && !new_diagnostics &&
         lost_roots.empty() && lost_switches.empty() && lost_boundaries.empty() && lost_edges.empty() &&
-        unsupported.empty();
+        unsupported.empty() && unadmitted_roots.empty();
     std::ostringstream out;
     out<<"{\"schema\":\"win2win.indirect-batch.v1\",\"accepted\":"<<(accepted?"true":"false")
        <<",\"input_sha256\":"<<quote(std::string(input_sha256))
@@ -182,6 +186,8 @@ BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& t
     addresses(out,lost_boundaries);
     out<<",\"lost_roots\":";
     addresses(out,lost_roots);
+    out<<",\"unadmitted_trial_roots\":";
+    addresses(out,unadmitted_roots);
     out<<",\"unliftable_new_boundaries\":";
     addresses(out,unsupported);
     out<<"}\n";

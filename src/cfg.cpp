@@ -190,7 +190,7 @@ std::optional<Address> returned_literal_target(const Graph& graph,InstructionPos
     const auto& call=std::prev(at)->second;
     if(call.next()!=transfer.address || call.flow!=Flow::call || !call.target ||
        call.decoded.operand_width!=32 || call.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR)return {};
-    const auto summary=summarize_direct_callee(graph,*call.target,2);
+    const auto summary=summarize_direct_callee(graph,*call.target,8);
     if(!summary || !summary->returned_literal || summary->stack_pop_bytes ||
        !summary->field_writes.empty())return {};
     const auto target=*summary->returned_literal;
