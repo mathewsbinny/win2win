@@ -38,6 +38,9 @@ struct PageSliceRun {
     unsigned limit{},completed{};
     bool allow_cross_page{true};
     unsigned call_depth{};
+    // The single-thread dispatcher and differential driver pay for the first
+    // instruction before entering a slice. Worker budget checkouts only reserve it.
+    bool first_instruction_prepaid{true};
 };
 using PageSliceFunction=void(*)(Cpu&,Memory&,std::uint64_t&,PageSliceRun&);
 using FastPageSliceFunction=void(*)(FastCpu&,Cpu&,FlatMem&,Memory&,std::uint64_t&,PageSliceRun&);

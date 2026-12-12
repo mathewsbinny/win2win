@@ -2024,6 +2024,11 @@ try{
             wr::Process fp(never_step,opts);
             fp.load(fb_img);
             CHECK(fp.run()==42u);
+            CHECK(fp.executed_instructions==3u && fp.budget==997u);
+            const auto report=fp.report();
+            CHECK(report.find("\"native_instructions\":0")!=std::string::npos);
+            CHECK(report.find("\"fallback_interpreted_instructions\":3")!=std::string::npos);
+            CHECK(report.find("\"guest_instructions\":3")!=std::string::npos);
             std::ifstream in(log_path);
             std::string logged;
             std::getline(in,logged);

@@ -167,7 +167,7 @@ bool read_xmm_op(const Cpu& s, Memory& m, const ZydisDecodedOperand& op, unsigne
 
 } // namespace
 
-bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget) {
+bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
     thread_local Decoder decoder;
     const U32 pc = s.eip;
     // Fetch up to 15 executable bytes from guest memory (clamp at unmapped page boundary).
@@ -186,7 +186,7 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget) {
     if(!ins)return false;
     // Verify Execute permission on the full decoded instruction length.
     m.check(pc, ins->decoded.length, Memory::Execute);
-    tick(budget, pc);
+    if(!prepaid)tick(budget,pc);
 
     const U32 next_pc = pc + U32(ins->decoded.length);
     const auto mn = ins->decoded.mnemonic;
