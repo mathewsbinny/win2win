@@ -1070,6 +1070,32 @@ try{
     auto kh=p.module("kernel32.dll",true);auto feature=p.put_string("IsProcessorFeaturePresent");CHECK(call(p,"GetProcAddress",{kh,feature})==p.resolve("kernel32.dll","IsProcessorFeaturePresent"));CHECK(call(p,"IsProcessorFeaturePresent",{0})==0);
     CHECK(call(p,"GetProcAddress",{kh,feature})==p.resolve("kernel32.dll","IsProcessorFeaturePresent"));
     CHECK(p.report().find("\"symbol\":\"IsProcessorFeaturePresent\",\"resolver\":\"GetProcAddress\",\"status\":\"resolved\",\"count\":2")!=std::string::npos);
+#ifdef _WIN32
+    {
+        const auto legacy=call(p,"LoadLibraryA",{p.put_string("WSOCK32.DLL")});
+        CHECK(legacy && p.module_name(legacy)=="wsock32.dll");
+        for(const auto* name:{"WSAStartup","socket","sendto","select","recvfrom","bind",
+                              "getsockname","closesocket","setsockopt","ioctlsocket",
+                              "WSAGetLastError","gethostname","gethostbyname","gethostbyaddr",
+                              "getservbyname","inet_addr","inet_ntoa","htonl","htons","ntohl","ntohs"}) {
+            const auto address=call(p,"GetProcAddress",{legacy,p.put_string(name)});
+            CHECK(address && address==p.resolve("wsock32.dll",name,false));
+        }
+        const auto ipv4=p.put_string("127.0.0.1");
+        CHECK(call(p,"GetProcAddress",{legacy,10})==p.resolve("wsock32.dll","#10",false));
+        CHECK(call(p,"wsock32.dll!#10",{ipv4})==0x0100007f);
+        CHECK(call(p,"ws2_32.dll!#11",{ipv4})==0x0100007f);
+        CHECK(call(p,"wsock32.dll!htons",{0x1234})==0x3412);
+        CHECK(p.import_support("wsock32.dll","WSARecv")==wr::Process::ImportSupport::missing);
+        CHECK(call(p,"wsock32.dll!WSAStartup",{0x0101,p.allocate_bytes(400)})==0);
+        const auto service=call(p,"wsock32.dll!#55",{p.put_string("http"),p.put_string("tcp")});
+        CHECK(service);
+        CHECK(p.memory.load(service+8,16)==0x5000);
+        CHECK(p.read_string(p.memory.load(service+12,32))=="tcp");
+        CHECK(call(p,"wsock32.dll!WSACleanup",{})==0);
+        CHECK(call(p,"FreeLibrary",{legacy}));
+    }
+#endif
     {
         wr::Process nested(step);
         nested.register_api("test.dll","Outer",0,[](wr::Process& guest){

@@ -87,6 +87,7 @@ const char* fault_name(FaultKind kind) {
     case FaultKind::breakpoint:return "breakpoint";
     case FaultKind::floating:return "floating";
     case FaultKind::fast_fail:return "fast-fail";
+    case FaultKind::privileged_instruction:return "privileged-instruction";
     }
     return "unknown";
 }

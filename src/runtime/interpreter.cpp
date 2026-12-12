@@ -233,6 +233,8 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
         return true;
     }
 
+    if(mn==ZYDIS_MNEMONIC_IN || mn==ZYDIS_MNEMONIC_OUT)
+        throw GuestFault(FaultKind::privileged_instruction,pc,"user-mode port I/O");
     // 1. NOP / PAUSE / INT3 / Flag ops
     if(mn==ZYDIS_MNEMONIC_NOP || mn==ZYDIS_MNEMONIC_PAUSE) { s.eip=next_pc; return true; }
     if(mn==ZYDIS_MNEMONIC_INT3) { throw GuestFault(FaultKind::breakpoint, pc, "int3"); }

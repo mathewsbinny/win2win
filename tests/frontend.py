@@ -1103,6 +1103,23 @@ class Frontend(unittest.TestCase):
         graph = json.loads(self.invoke('cfg',make_pe(code,data)).stdout)
         self.assertEqual(graph['recovered_tables'],[])
 
+    def test_jump_table_remap_across_conditional_and_masked_shift(self):
+        code = bytes.fromhex(
+            '83f802 772b 7601 c3 31c9 7224 c1e940 8a8808204000 ff248d00204000')
+        code = code.ljust(0x30, b'\xcc') + b'\xc3' * 3
+        data = bytearray(11)
+        put32(data, 0, 0x401031)
+        put32(data, 4, 0x401032)
+        data[8:] = bytes((0, 1, 0))
+        graph = json.loads(self.invoke('cfg', make_pe(code, data)).stdout)
+        self.assertEqual([(table['branch'], table['targets']) for table in graph['recovered_tables']],
+                         [(0x401015, [0x401031, 0x401032])])
+        bypass = json.loads(self.invoke('cfg', make_pe(code, data), '--seed', '0x40100f').stdout)
+        self.assertEqual(bypass['recovered_tables'], [])
+        clobbered = code[:12] + bytes.fromhex('b50190') + code[15:]  # MOV CH,1
+        changed = json.loads(self.invoke('cfg', make_pe(clobbered, data)).stdout)
+        self.assertEqual(changed['recovered_tables'], [])
+
     def test_jump_table_with_constant_register_guard(self):
         # mov edx,1; push esi; cmp eax,edx; ja default; jmp [eax*4+table].
         code = bytes.fromhex('ba01000000 56 39d0 7716 ff248500204000').ljust(0x20, b'\xcc') + b'\xc3' * 3
@@ -1235,6 +1252,7 @@ class Frontend(unittest.TestCase):
         self.assertTrue(batch['accepted'])
         self.assertEqual(batch['added_switch_pairs'], 2)
         self.assertEqual(batch['resolved_previous_sites'], [0x401025])
+        self.assertEqual(batch['lost_edge_details'], [])
         self.assertEqual(batch['retired_prologue_artifacts'],
                          [0x401050, 0x401051, 0x401060, 0x401061])
         protected = self.path / 'protected.txt'
@@ -1244,6 +1262,9 @@ class Frontend(unittest.TestCase):
         batch = json.loads(rejected.stdout)
         self.assertFalse(batch['accepted'])
         self.assertIn(0x401050, batch['lost_boundaries'])
+        self.assertEqual(len(batch['lost_edge_details']), batch['lost_edges'])
+        self.assertTrue(any(edge['to'] == 0x401050
+                            for edge in batch['lost_edge_details']))
 
         unsupported_image = make_pe(bytes.fromhex('c3').ljust(0x10, b'\xcc') + b'\xfa\xc3')
         trial = self.path / 'unsupported-trial.txt'
@@ -1272,6 +1293,20 @@ class Frontend(unittest.TestCase):
                              '--protected-pc-file', protected, expected=3)
         self.assertFalse(json.loads(result.stderr)['accepted'])
         self.assertEqual((project / 'manifest.json').read_bytes(), manifest)
+
+    def test_indirect_batch_supersedes_prologue_with_direct_root_path(self):
+        # Entry returns. The unaligned trial root jumps to an aligned
+        # instruction discovered only as a prologue in the baseline.
+        code = b'\xc3'.ljust(0x11, b'\xcc') + b'\xeb\x0d'
+        code = code.ljust(0x20, b'\xcc') + b'\xc3'
+        roots = self.path / 'direct-trial.txt'
+        roots.write_text('0x401011\n', encoding='ascii')
+        report = json.loads(self.invoke('verify-indirect-batch', make_pe(code),
+            '--discover-prologues', '--trial-seed-file', roots).stdout)
+        self.assertTrue(report['accepted'])
+        self.assertEqual(report['superseded_prologue_sites'], [0x401020])
+        self.assertEqual(report['lost_edge_details'], [])
+        self.assertEqual(report['lost_boundaries'], [])
 
     def test_indirect_batch_rejects_unadmitted_trial_root(self):
         roots = self.path / 'trial.txt'
@@ -1388,6 +1423,16 @@ class Frontend(unittest.TestCase):
         self.assertEqual(memory['sites'][0]['address'], 0x401008)
         limited = json.loads(self.invoke('coverage', image, '--max-instructions', '1', expected=3).stdout)
         self.assertTrue(limited['budget_exhausted'])
+    def test_port_io_emits_guest_privilege_faults(self):
+        # Scalar register-port and immediate-port forms in a user-mode image.
+        image = make_pe(bytes.fromhex('ec ee 66ed 66ef e480 e680 c3'))
+        report = json.loads(self.invoke('coverage', image).stdout)
+        self.assertEqual(report['admitted_instructions'], 7)
+        self.assertEqual(report['supported_instruction_forms'], 7)
+        output = self.path / 'port_io.cpp'
+        self.invoke('lift', image, output)
+        emitted = output.read_text(encoding='utf-8')
+        self.assertEqual(emitted.count('wr::FaultKind::privileged_instruction'), 6)
     def test_scalar_conversion_emission(self):
         image = make_pe(bytes.fromhex('f30f2acb f30f2a08 f30f2cd9 f30f2c18 f20f2cd9 f20f2c18 c3'))
         report = json.loads(self.invoke('coverage', image).stdout)

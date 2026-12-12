@@ -746,6 +746,8 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
         if(i.decoded.operand_count_visible)result+="s.r[wr::ESP]+="+number(std::uint32_t(d.imm.value.u))+";";
         return result;
     }
+    if(op==ZYDIS_MNEMONIC_IN || op==ZYDIS_MNEMONIC_OUT)
+        return "throw wr::GuestFault(wr::FaultKind::privileged_instruction,s.eip,\"user-mode port I/O\");";
     if(op==ZYDIS_MNEMONIC_NOP)return ";";
     if(op==ZYDIS_MNEMONIC_PAUSE)return "wr::cpu_pause();";
     if(op==ZYDIS_MNEMONIC_MOV && i.decoded.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && i.decoded.opcode==0x8c) {
