@@ -631,6 +631,26 @@ class Frontend(unittest.TestCase):
                 graph = json.loads(self.invoke('cfg', image, *seeds).stdout)
                 self.assertEqual(graph['recovered_tables'], [])
 
+    def test_jump_table_recomputed_guard_index(self):
+        # ECX in the guard and EDX at dispatch both compute EBX - 6.
+        code = bytearray.fromhex('8d4bfa 90 83f902 7717 90 8d53fa ff249500204000')
+        code = code.ljust(0x20, b'\xcc') + b'\xc3'*4
+        data = bytearray(12)
+        for n in range(3):
+            put32(data, n*4, 0x401021+n)
+        gp = json.loads(self.invoke('cfg', make_pe(code, data)).stdout)
+        self.assertEqual([(t['branch'], t['targets']) for t in gp['recovered_tables']],
+                         [(0x40100d, [0x401021, 0x401022, 0x401023])])
+
+        for location, opcode in ((3, 0x43), (9, 0x43), (12, 0xfb)):
+            with self.subTest(location=location):
+                mutant = bytearray(code)
+                mutant[location] = opcode
+                gp = json.loads(self.invoke('cfg', make_pe(mutant, data)).stdout)
+                self.assertEqual(gp['recovered_tables'], [])
+        bypass = self.invoke('cfg', make_pe(code, data), '--seed', '0x40100a')
+        self.assertEqual(json.loads(bypass.stdout)['recovered_tables'], [])
+
     def test_jump_table_with_register_save_after_byte_remap(self):
         data = bytearray(0x13)
         put32(data, 0, 0x401021)
