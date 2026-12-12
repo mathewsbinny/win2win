@@ -631,6 +631,32 @@ class Frontend(unittest.TestCase):
                 graph = json.loads(self.invoke('cfg', image, *seeds).stdout)
                 self.assertEqual(graph['recovered_tables'], [])
 
+    def test_indirect_target_from_literal_leaf_return(self):
+        # The direct callee loads the destination into EAX and returns.
+        prefix = bytes.fromhex('e808000000 ffd0 c3').ljust(0xd, b'\xcc')
+        leaf = bytes.fromhex('b820104000 c3')
+        flags = ('--seed', '0x401020')
+        def run(body, *extra):
+            code = (prefix + body).ljust(0x20, b'\xcc') + b'\xc3'
+            code = code.ljust(0x30, b'\xcc') + bytes.fromhex('ebd3')
+            graph = json.loads(self.invoke('cfg', make_pe(code), *extra).stdout)
+            return graph, [e for e in graph['edges'] if e['from'] == 0x401005
+                           and e['kind'] != 'call_continuation']
+
+        graph, recovered = run(leaf, *flags)
+        self.assertEqual([(e['kind'], e['to']) for e in recovered],
+                         [('call_register_constant', 0x401020)])
+        transfer = next(i for i in graph['instructions'] if i['address'] == 0x401005)
+        self.assertEqual(transfer['bytes'], 'ffd0')
+        for body, options in ((leaf, ()), (leaf, (*flags, '--seed', '0x401005')),
+                              (leaf, (*flags, '--seed', '0x401030')),
+                              (bytes.fromhex('66b82010 c3'), flags),
+                              (bytes.fromhex('b820104000 c20400'), flags)):
+            with self.subTest(body=body.hex(), options=options):
+                _, unresolved = run(body, *options)
+                self.assertEqual([(e['kind'], e['to']) for e in unresolved],
+                                 [('call_indirect', None)])
+
     def test_bounded_switch_cases_precede_linear_prologue_scan(self):
         # A writable callback table discovers the dispatcher at 0x401020.
         # Each selected case begins with a MOV whose immediate also looks

@@ -181,6 +181,31 @@ std::optional<Address> register_target(const Image& image,const Instruction& mov
 
 using InstructionPosition=std::map<Address,Instruction>::const_iterator;
 
+std::optional<Address> returned_literal_target(const Graph& graph,InstructionPosition at) {
+    const auto& transfer=at->second;
+    if(transfer.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR ||
+       transfer.operands[0].type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+       transfer.operands[0].reg.value!=ZYDIS_REGISTER_EAX || at==graph.instructions.begin())return {};
+    const auto& call=std::prev(at)->second;
+    if(call.next()!=transfer.address || call.flow!=Flow::call || !call.target ||
+       call.decoded.operand_width!=32 || call.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR)return {};
+    const auto callee=graph.instructions.find(*call.target);
+    if(callee==graph.instructions.end())return {};
+    const auto& move=callee->second;
+    const auto& dst=move.operands[0];
+    const auto& src=move.operands[1];
+    if(move.decoded.mnemonic!=ZYDIS_MNEMONIC_MOV || dst.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
+       dst.reg.value!=ZYDIS_REGISTER_EAX || dst.size!=32 ||
+       src.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || src.imm.is_relative)return {};
+    const auto ret=graph.instructions.find(move.next());
+    if(ret==graph.instructions.end() || ret->second.decoded.mnemonic!=ZYDIS_MNEMONIC_RET ||
+       ret->second.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR ||
+       ret->second.decoded.operand_width!=32 || ret->second.decoded.operand_count_visible)return {};
+    const auto target=Address(src.imm.value.u);
+    if(!graph.instructions.contains(target))return {};
+    return target;
+}
+
 bool writes_register(const ZydisDecodedOperand& operand,ZydisRegister reg) {
     return operand.type==ZYDIS_OPERAND_TYPE_REGISTER &&
         (operand.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
@@ -1783,10 +1808,14 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
     std::set<Address> receiver_entries=g.function_candidates;
     std::set<Address> recovered_receiver_sources;
     std::vector<Address> speculative_register_transfers;
-    for(const auto& transfer:g.edges) {
-        const auto& instruction=g.instructions.at(transfer.from);
+    std::vector<std::pair<std::size_t,Address>> returning_literals;
+    for(std::size_t n=0;n<g.edges.size();++n) {
+        const auto& transfer=g.edges[n];
+        const auto at=g.instructions.find(transfer.from);
+        const auto& instruction=at->second;
         if(transfer.to && *transfer.to!=instruction.next())receiver_entries.insert(*transfer.to);
         if(transfer.kind=="call_indirect" || transfer.kind=="jump_indirect") {
+            if(const auto target=returned_literal_target(g,at))returning_literals.emplace_back(n,*target);
             if(speculative_instructions.contains(transfer.from) &&
                instruction.decoded.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR &&
                instruction.operands[0].type==ZYDIS_OPERAND_TYPE_REGISTER &&
@@ -1796,6 +1825,13 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
             recovered_receiver_sources.insert(transfer.from);
         }
     }
+    // A candidate destination can introduce an independent entry into
+    // another slice. Include it before proving either class of transfer.
+    std::set<Address> literal_destinations;
+    for(const auto& [n,target]:returning_literals)
+        if(!receiver_entries.contains(g.edges[n].from))literal_destinations.insert(target);
+    receiver_entries.insert(literal_destinations.begin(),literal_destinations.end());
+
     const auto local_receiver_method=[&](Address pc) -> std::optional<ObjectMethod> {
         const auto at=g.instructions.find(pc);
         const auto loads=object_method_load(g,at,receiver_entries);
@@ -1872,8 +1908,20 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
         } else continue;
         if(transfer.to) {
             leaders.insert(*transfer.to);
+            receiver_entries.insert(*transfer.to);
             if(call)g.function_candidates.insert(*transfer.to);
         }
+    }
+    for(const auto& [n,target]:returning_literals) {
+        auto& transfer=g.edges[n];
+        if(receiver_entries.contains(transfer.from) || recovered_receiver_sources.contains(transfer.from) ||
+           (transfer.kind!="call_indirect" && transfer.kind!="jump_indirect"))continue;
+        const bool call=transfer.kind=="call_indirect";
+        transfer.to=target;
+        transfer.kind=call?"call_register_constant":"jump_register_constant";
+        transfer.detail="literal leaf return";
+        leaders.insert(target);
+        if(call)g.function_candidates.insert(target);
     }
     // A second pass splits blocks at every discovered target. No stale overlapping blocks.
     std::set<Address> assigned;
