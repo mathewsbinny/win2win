@@ -27,6 +27,8 @@ class CalleeRegisterAnalysis {
 public:
     CalleeRegisterAnalysis(const Image& image,const Graph& graph);
     const std::set<ZydisRegister>* modified_registers(Address entry);
+    // The callee's stack writes stay below its own entry ESP on all paths.
+    std::optional<unsigned> frame_local_stack_pop(Address entry);
 
 private:
     struct FrameEffects {

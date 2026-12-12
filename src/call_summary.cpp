@@ -236,6 +236,12 @@ const std::set<ZydisRegister>* CalleeRegisterAnalysis::modified_registers(Addres
     return it->second?&*it->second:nullptr;
 }
 
+std::optional<unsigned> CalleeRegisterAnalysis::frame_local_stack_pop(Address entry) {
+    if(const auto* frame=frame_effects(entry,4);frame && !frame->writes_outside_frame)
+        return frame->pop_bytes;
+    return {};
+}
+
 const CalleeRegisterAnalysis::FrameEffects* CalleeRegisterAnalysis::frame_effects(Address entry,unsigned depth) {
     if(!depth)return nullptr;
     const auto [it,inserted]=frames_.try_emplace(std::pair(entry,depth));
