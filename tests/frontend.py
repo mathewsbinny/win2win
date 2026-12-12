@@ -257,6 +257,23 @@ class Frontend(unittest.TestCase):
                          e['kind'] in ('call_import', 'call_indirect')]
                 self.assertEqual([(e['kind'], e['to']) for e in edges], [(expected, None)])
 
+    def test_cached_import_preservation_checks_all_direct_callee_paths(self):
+        prefix = '8b1da0204000 ffd3 e803000000 75f7 c3 '
+        cases = (
+            ('85c9 7401 90 c3', 'call_import'),
+            ('85c9 7402 b301 c3', 'call_indirect'),
+            ('e801000000 c3 dd01 c3', 'call_import'),
+            ('ff15a4204000 c3', 'call_import'),
+            ('ffd0 c3', 'call_indirect'),
+        )
+        for callee, expected in cases:
+            with self.subTest(callee=callee):
+                graph = json.loads(self.invoke('cfg', with_imports(bytes.fromhex(prefix + callee))).stdout)
+                self.assertEqual(graph['diagnostics'], [])
+                calls = [e for e in graph['edges'] if e['from']==0x401006 and
+                         e['kind'] in ('call_import', 'call_indirect')]
+                self.assertEqual([(e['kind'], e['to']) for e in calls], [(expected, None)])
+
     def test_name_and_ordinal_imports(self):
         j=json.loads(self.invoke('analyze',with_imports(b'\xc3')).stdout)
         self.assertEqual([(i['name'],i['ordinal']) for i in j['imports']],[('Thing',None),('#42',42)])

@@ -21,6 +21,24 @@ struct CalleeSummary {
 // Summarize a bounded straight-line callee on successful near return.
 std::optional<CalleeSummary> summarize_direct_callee(const Graph& graph,Address entry,unsigned limit=32);
 
+// Bounded register effects on admitted normal-return paths. Stack and memory
+// effects are intentionally outside this summary.
+class CalleeRegisterAnalysis {
+public:
+    CalleeRegisterAnalysis(const Image& image,const Graph& graph);
+    const std::set<ZydisRegister>* modified_registers(Address entry);
+
+private:
+    const std::set<ZydisRegister>* modified_registers(Address entry,unsigned depth);
+    std::optional<std::set<ZydisRegister>> analyze(Address entry,unsigned depth);
+    bool edge_exists(Address from,std::optional<Address> to,std::string_view kind) const;
+
+    const Image& image_;
+    const Graph& graph_;
+    std::vector<const Edge*> outgoing_;
+    std::map<std::pair<Address,unsigned>,std::optional<std::set<ZydisRegister>>> summaries_;
+};
+
 struct ThreadLocalReadSummary {
     Address index_storage{}, index_load{}, import_call{};
 };

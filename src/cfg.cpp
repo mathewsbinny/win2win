@@ -522,7 +522,6 @@ InstructionPosition register_definition(const Graph& graph,InstructionPosition c
 }
 
 using ReverseTransfers=std::vector<const Edge*>;
-using ImportCalleeSummaries=std::map<Address,std::optional<CalleeSummary>>;
 
 bool tracked_import_register(ZydisRegister reg) {
     return ZydisRegisterGetClass(reg)==ZYDIS_REGCLASS_GPR32 && reg!=ZYDIS_REGISTER_ESP;
@@ -545,7 +544,7 @@ struct LoopImportProof {
 };
 
 std::optional<LoopImportProof> loop_import(const Image& image,const Graph& graph,const ReverseTransfers& incoming,
-                                          ImportCalleeSummaries& callees,const std::set<Address>& import_calls,
+                                          CalleeRegisterAnalysis& callees,const std::set<Address>& import_calls,
                                           const std::set<Address>& candidates,const Instruction& site,
                                           ZydisRegister target_register) {
     // The value must originate in an IAT load on every incoming path.
@@ -572,9 +571,8 @@ std::optional<LoopImportProof> loop_import(const Image& image,const Graph& graph
                 if(ins.decoded.operand_width!=32 ||
                    ins.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR)return {};
                 if(ins.target) {
-                    const auto [summary,inserted]=callees.try_emplace(*ins.target);
-                    if(inserted)summary->second=summarize_direct_callee(graph,*ins.target);
-                    if(!summary->second || summary->second->modified.contains(reg))return {};
+                    const auto* modified=callees.modified_registers(*ins.target);
+                    if(!modified || modified->contains(reg))return {};
                 } else {
                     if(!callee_saved(reg))return {};
                     if(!import_calls.contains(ins.address)) {
@@ -631,7 +629,7 @@ void recover_loop_imports(const Image& image,Graph& graph) {
     for(const auto& edge:graph.edges)
         if(edge.to)incoming.push_back(&edge);
     std::sort(incoming.begin(),incoming.end(),[](const Edge* a,const Edge* b){return a->to<b->to;});
-    ImportCalleeSummaries callees;
+    CalleeRegisterAnalysis callees(image,graph);
     std::map<Address,LoopImportProof> proofs;
     std::map<Address,std::vector<Address>> dependents;
     for(const auto& [pc,edge]:candidates) {
