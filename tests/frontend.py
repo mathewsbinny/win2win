@@ -201,6 +201,25 @@ class Frontend(unittest.TestCase):
     def test_zero_fill(self):
         out=self.path/'mapped.bin';self.invoke('dump-image',make_pe(b'\xc3'),out)
         b=out.read_bytes();self.assertEqual(b[0x2200:0x2300],bytes(0x100));self.assertEqual(b[0x1000],0xc3)
+    def test_loop_import_keeps_checked_register_transfer(self):
+        # First ingress initializes EBX. Both loop arms preserve it.
+        body = '8b1da0204000 ffd3 49 75fb c3'
+        cases = (
+            (body, (), 'call_import'),
+            (body, ('--seed', '0x401006'), 'call_indirect'),
+            ('8b1da0204000 ffd3 b301 75fa c3', (), 'call_indirect'),
+            ('8b1da0204000 ffd3 e803000000 75f7 c3 c3', (), 'call_indirect'),
+            ('8b1da0204000 ffd3 8b1da4204000 75f6 c3', (), 'call_indirect'),
+        )
+        for code, options, expected in cases:
+            with self.subTest(code=code, options=options):
+                graph = json.loads(self.invoke('cfg', with_imports(bytes.fromhex(code)), *options).stdout)
+                calls = [e for e in graph['edges'] if e['from']==0x401006 and e['kind'] in
+                         ('call_import','call_indirect')]
+                self.assertEqual([(e['kind'], e['to']) for e in calls], [(expected, None)])
+                transfer = next(i for i in graph['instructions'] if i['address']==0x401006)
+                self.assertEqual(transfer['bytes'], 'ffd3')
+
     def test_name_and_ordinal_imports(self):
         j=json.loads(self.invoke('analyze',with_imports(b'\xc3')).stdout)
         self.assertEqual([(i['name'],i['ordinal']) for i in j['imports']],[('Thing',None),('#42',42)])

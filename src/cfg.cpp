@@ -521,6 +521,87 @@ InstructionPosition register_definition(const Graph& graph,InstructionPosition c
     return graph.instructions.end();
 }
 
+using ReverseTransfers=std::vector<const Edge*>;
+
+const Import* import_register_load(const Image& image,const Instruction& ins,ZydisRegister reg) {
+    const auto& dst=ins.operands[0];
+    const auto& src=ins.operands[1];
+    if(ins.decoded.mnemonic!=ZYDIS_MNEMONIC_MOV || ins.decoded.address_width!=32 ||
+       dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.reg.value!=reg || dst.size!=32 ||
+       src.type!=ZYDIS_OPERAND_TYPE_MEMORY || src.size!=32 ||
+       src.mem.base!=ZYDIS_REGISTER_NONE || src.mem.index!=ZYDIS_REGISTER_NONE ||
+       src.mem.segment==ZYDIS_REGISTER_FS || src.mem.segment==ZYDIS_REGISTER_GS)return nullptr;
+    return image.import_at(Address(src.mem.disp.value));
+}
+
+const Import* loop_import(const Image& image,const Graph& graph,const ReverseTransfers& incoming,
+                          const Instruction& site,ZydisRegister reg) {
+    // The same register must reach the first iteration from an IAT load.
+    // On a back edge an ABI-preserving import call leaves that value intact.
+    // Unmodeled ingress and unknown calls stop the proof.
+    std::set<Address> visited{site.address};
+    std::vector<Address> work{site.address};
+    const Import* binding=nullptr;
+    constexpr std::size_t limit=96;
+    for(std::size_t n=0;n<work.size();++n) {
+        const auto pc=work[n];
+        if(graph.function_candidates.contains(pc))return nullptr;
+        auto edge=std::lower_bound(incoming.begin(),incoming.end(),pc,
+            [](const Edge* candidate,Address address){return *candidate->to<address;});
+        if(edge==incoming.end() || (*edge)->to!=pc)return nullptr;
+        for(;edge!=incoming.end() && (*edge)->to==pc;++edge) {
+            const auto& cfg=**edge;
+            const auto pred=graph.instructions.find(cfg.from);
+            if(pred==graph.instructions.end())return nullptr;
+            const auto& ins=pred->second;
+            if(cfg.kind=="call_continuation") {
+                const bool preserves=ins.address==site.address ||
+                    (ins.absolute_slot && image.import_at(*ins.absolute_slot));
+                if(!preserves || ins.decoded.operand_width!=32 ||
+                   ins.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR)return nullptr;
+            } else if(cfg.kind!="fallthrough" && cfg.kind!="branch_taken" &&
+                      cfg.kind!="branch_not_taken" && cfg.kind!="jump_direct")return nullptr;
+            if(writes_register(ins,reg)) {
+                const auto* load=import_register_load(image,ins,reg);
+                if(!load || (binding && binding!=load))return nullptr;
+                binding=load;
+                continue;
+            }
+            if(visited.insert(ins.address).second) {
+                if(work.size()==limit)return nullptr;
+                work.push_back(ins.address);
+            }
+        }
+    }
+    return binding;
+}
+
+void recover_loop_imports(const Image& image,Graph& graph) {
+    if(image.imports.empty())return;
+    std::vector<Edge*> candidates;
+    for(auto& edge:graph.edges) {
+        if(edge.kind!="call_indirect" && edge.kind!="jump_indirect")continue;
+        const auto& ins=graph.instructions.at(edge.from);
+        const auto& op=ins.operands[0];
+        if(ins.decoded.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR &&
+           op.type==ZYDIS_OPERAND_TYPE_REGISTER && op.size==32 && callee_saved(op.reg.value))
+            candidates.push_back(&edge);
+    }
+    if(candidates.empty())return;
+    ReverseTransfers incoming;
+    incoming.reserve(graph.edges.size());
+    for(const auto& edge:graph.edges)
+        if(edge.to)incoming.push_back(&edge);
+    std::sort(incoming.begin(),incoming.end(),[](const Edge* a,const Edge* b){return a->to<b->to;});
+    for(auto* edge:candidates) {
+        const auto& ins=graph.instructions.at(edge->from);
+        const auto* import=loop_import(image,graph,incoming,ins,ins.operands[0].reg.value);
+        if(!import)continue;
+        edge->kind=ins.flow==Flow::call?"call_import":"jump_import";
+        edge->detail=import->dll+"!"+import->name;
+    }
+}
+
 struct ObjectMethod {
     Address target;
     Address table;
@@ -1923,17 +2004,8 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
         if(operand.type==ZYDIS_OPERAND_TYPE_REGISTER && !recovered_receiver_sources.contains(transfer.from)) {
             const auto definition=register_definition(g,at,operand.reg.value,receiver_entries);
             if(definition==g.instructions.end())continue;
-            const auto& move=definition->second;
-            const auto& dst=move.operands[0];
-            const auto& src=move.operands[1];
-            if(move.decoded.mnemonic!=ZYDIS_MNEMONIC_MOV || move.decoded.address_width!=32 ||
-               dst.type!=ZYDIS_OPERAND_TYPE_REGISTER || dst.reg.value!=operand.reg.value || dst.size!=32 ||
-               src.type!=ZYDIS_OPERAND_TYPE_MEMORY || src.size!=32 ||
-               src.mem.base!=ZYDIS_REGISTER_NONE || src.mem.index!=ZYDIS_REGISTER_NONE ||
-               src.mem.segment==ZYDIS_REGISTER_FS || src.mem.segment==ZYDIS_REGISTER_GS)continue;
-            // A local full-width IAT load identifies the API. The emitted
-            // indirect transfer still reads and validates its guest operand.
-            if(const auto* import=image.import_at(Address(src.mem.disp.value))) {
+            // Import provenance does not replace the runtime operand.
+            if(const auto* import=import_register_load(image,definition->second,operand.reg.value)) {
                 transfer.kind=call?"call_import":"jump_import";
                 transfer.detail=import->dll+"!"+import->name;
             }
@@ -1973,6 +2045,7 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
         leaders.insert(target);
         if(call)g.function_candidates.insert(target);
     }
+    recover_loop_imports(image,g);
     // A second pass splits blocks at every discovered target. No stale overlapping blocks.
     std::set<Address> assigned;
     for(const auto& [address,unused]:g.instructions) {
