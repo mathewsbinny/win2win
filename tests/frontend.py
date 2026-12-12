@@ -222,6 +222,24 @@ class Frontend(unittest.TestCase):
                 transfer = next(i for i in graph['instructions'] if i['address']==0x401006)
                 self.assertEqual(transfer['bytes'], 'ffd3')
 
+    def test_multiple_cached_imports_require_every_loop_call_to_be_proved(self):
+        initial = '8b1da0204000 8b35a4204000'
+        sites = (0x40100c, 0x40100e)
+        for tail, options, expected in (
+            ('49 75f9 c3', (), 'call_import'),
+            ('b301 75f8 c3', (), 'call_indirect'),
+            ('49 75f9 c3', ('--seed', '0x40100c'), 'call_indirect'),
+        ):
+            with self.subTest(tail=tail, options=options):
+                code = bytes.fromhex(initial + ' ffd3 ffd6 ' + tail)
+                graph = json.loads(self.invoke('cfg', with_imports(code), *options).stdout)
+                calls = [e for e in graph['edges'] if e['from'] in sites and
+                         e['kind'] in ('call_import', 'call_indirect')]
+                self.assertEqual([(e['from'], e['kind'], e['to']) for e in calls],
+                                 [(site, expected, None) for site in sites])
+                if expected == 'call_import':
+                    self.assertEqual([e['detail'] for e in calls], ['fake.dll!Thing', 'fake.dll!#42'])
+
     def test_name_and_ordinal_imports(self):
         j=json.loads(self.invoke('analyze',with_imports(b'\xc3')).stdout)
         self.assertEqual([(i['name'],i['ordinal']) for i in j['imports']],[('Thing',None),('#42',42)])
