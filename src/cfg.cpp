@@ -535,62 +535,76 @@ const Import* import_register_load(const Image& image,const Instruction& ins,Zyd
     return image.import_at(Address(src.mem.disp.value));
 }
 
-const Import* loop_import(const Image& image,const Graph& graph,const ReverseTransfers& incoming,
-                          ImportCalleeSummaries& callees,const Instruction& site,ZydisRegister reg) {
+struct LoopImportProof {
+    const Import* binding{};
+    std::set<Address> required_imports;
+};
+
+std::optional<LoopImportProof> loop_import(const Image& image,const Graph& graph,const ReverseTransfers& incoming,
+                                          ImportCalleeSummaries& callees,const std::set<Address>& import_calls,
+                                          const std::set<Address>& candidates,const Instruction& site,
+                                          ZydisRegister reg) {
     // The same register must reach the first iteration from an IAT load.
     // Import calls preserve nonvolatile registers under the modeled ABI.
     // Direct guest calls need an independent normal-return summary.
     std::set<Address> visited{site.address};
     std::vector<Address> work{site.address};
-    const Import* binding=nullptr;
+    LoopImportProof proof;
     constexpr std::size_t limit=96;
     for(std::size_t n=0;n<work.size();++n) {
         const auto pc=work[n];
-        if(graph.function_candidates.contains(pc))return nullptr;
+        if(graph.function_candidates.contains(pc))return {};
         auto edge=std::lower_bound(incoming.begin(),incoming.end(),pc,
             [](const Edge* candidate,Address address){return *candidate->to<address;});
-        if(edge==incoming.end() || (*edge)->to!=pc)return nullptr;
+        if(edge==incoming.end() || (*edge)->to!=pc)return {};
         for(;edge!=incoming.end() && (*edge)->to==pc;++edge) {
             const auto& cfg=**edge;
             const auto pred=graph.instructions.find(cfg.from);
-            if(pred==graph.instructions.end())return nullptr;
+            if(pred==graph.instructions.end())return {};
             const auto& ins=pred->second;
             if(cfg.kind=="call_continuation") {
                 if(ins.decoded.operand_width!=32 ||
-                   ins.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR)return nullptr;
+                   ins.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR)return {};
                 if(ins.target) {
                     const auto [summary,inserted]=callees.try_emplace(*ins.target);
                     if(inserted)summary->second=summarize_direct_callee(graph,*ins.target);
-                    if(!summary->second || summary->second->modified.contains(reg))return nullptr;
-                } else if(ins.address!=site.address && (!ins.absolute_slot || !image.import_at(*ins.absolute_slot)))
-                    return nullptr;
+                    if(!summary->second || summary->second->modified.contains(reg))return {};
+                } else if(!import_calls.contains(ins.address)) {
+                    if(!candidates.contains(ins.address))return {};
+                    proof.required_imports.insert(ins.address);
+                }
             } else if(cfg.kind!="fallthrough" && cfg.kind!="branch_taken" &&
-                      cfg.kind!="branch_not_taken" && cfg.kind!="jump_direct")return nullptr;
+                      cfg.kind!="branch_not_taken" && cfg.kind!="jump_direct")return {};
             if(writes_register(ins,reg)) {
                 const auto* load=import_register_load(image,ins,reg);
-                if(!load || (binding && binding!=load))return nullptr;
-                binding=load;
+                if(!load || (proof.binding && proof.binding!=load))return {};
+                proof.binding=load;
                 continue;
             }
             if(visited.insert(ins.address).second) {
-                if(work.size()==limit)return nullptr;
+                if(work.size()==limit)return {};
                 work.push_back(ins.address);
             }
         }
     }
-    return binding;
+    if(!proof.binding)return {};
+    return proof;
 }
 
 void recover_loop_imports(const Image& image,Graph& graph) {
     if(image.imports.empty())return;
-    std::vector<Edge*> candidates;
+    std::map<Address,Edge*> candidates;
+    std::set<Address> candidate_calls,import_calls;
     for(auto& edge:graph.edges) {
+        if(edge.kind=="call_import")import_calls.insert(edge.from);
         if(edge.kind!="call_indirect" && edge.kind!="jump_indirect")continue;
         const auto& ins=graph.instructions.at(edge.from);
         const auto& op=ins.operands[0];
         if(ins.decoded.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR &&
-           op.type==ZYDIS_OPERAND_TYPE_REGISTER && op.size==32 && callee_saved(op.reg.value))
-            candidates.push_back(&edge);
+           op.type==ZYDIS_OPERAND_TYPE_REGISTER && op.size==32 && callee_saved(op.reg.value)) {
+            candidates.emplace(edge.from,&edge);
+            if(ins.flow==Flow::call)candidate_calls.insert(edge.from);
+        }
     }
     if(candidates.empty())return;
     ReverseTransfers incoming;
@@ -599,12 +613,32 @@ void recover_loop_imports(const Image& image,Graph& graph) {
         if(edge.to)incoming.push_back(&edge);
     std::sort(incoming.begin(),incoming.end(),[](const Edge* a,const Edge* b){return a->to<b->to;});
     ImportCalleeSummaries callees;
-    for(auto* edge:candidates) {
-        const auto& ins=graph.instructions.at(edge->from);
-        const auto* import=loop_import(image,graph,incoming,callees,ins,ins.operands[0].reg.value);
-        if(!import)continue;
-        edge->kind=ins.flow==Flow::call?"call_import":"jump_import";
-        edge->detail=import->dll+"!"+import->name;
+    std::map<Address,LoopImportProof> proofs;
+    std::map<Address,std::vector<Address>> dependents;
+    for(const auto& [pc,edge]:candidates) {
+        const auto& ins=graph.instructions.at(pc);
+        auto proof=loop_import(image,graph,incoming,callees,import_calls,candidate_calls,ins,ins.operands[0].reg.value);
+        if(!proof)continue;
+        for(const auto required:proof->required_imports)dependents[required].push_back(pc);
+        proofs.emplace(pc,std::move(*proof));
+    }
+
+    // A continuation can rely on the ABI of an earlier dynamic call.
+    // A group may rely on itself across loop iterations, provided each site
+    // has its own reaching IAT load and every required call passes its proof.
+    std::vector<Address> rejected;
+    for(const auto& [required,sites]:dependents)
+        if(!proofs.contains(required))rejected.push_back(required);
+    for(std::size_t n=0;n<rejected.size();++n) {
+        const auto branches=dependents.find(rejected[n]);
+        if(branches==dependents.end())continue;
+        for(const auto pc:branches->second)
+            if(proofs.erase(pc))rejected.push_back(pc);
+    }
+    for(const auto& [pc,proof]:proofs) {
+        auto* edge=candidates.at(pc);
+        edge->kind=edge->kind=="call_indirect"?"call_import":"jump_import";
+        edge->detail=proof.binding->dll+"!"+proof.binding->name;
     }
 }
 
