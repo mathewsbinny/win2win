@@ -924,6 +924,9 @@ std::string indirect_report(const Image& image,const Graph& graph,const std::set
     }
     CalleeSummaries summaries{CalleeRegisterAnalysis(image,graph,!prove_literals,deep && !prove_literals),{},{},{},{}};
     std::size_t observed_sites=0, observation_records=0;
+    std::size_t observation_singleton_sites=0, observation_polymorphic_sites=0;
+    std::size_t observation_confirmed_sites=0, observation_conflict_sites=0;
+    std::vector<Address> observation_singleton_unproved_sites, observation_conflict_site_addresses;
     std::vector<Address> candidate_sites;
     std::vector<Address> depth_limited_sites, path_limited_sites, literal_definition_sites;
     std::size_t candidate_sites_with_observations=0, candidate_sites_matching_observations=0;
@@ -1004,6 +1007,32 @@ std::string indirect_report(const Image& image,const Graph& graph,const std::set
             }
             literal_proofs<<"]}";
         }
+        std::set<Address> observed_targets;
+        for(auto obs=start;obs!=end;++obs)observed_targets.insert(obs->second.target);
+        const bool observations_confirmed=!observed_targets.empty() &&
+            std::ranges::all_of(observed_targets,[&](Address target){return candidate_targets.contains(target);});
+        const bool observations_conflict=!candidate_targets.empty() && !observed_targets.empty() &&
+            !observations_confirmed;
+        std::string_view observation_disposition="no_observations";
+        if(observed_targets.size()==1) {
+            ++observation_singleton_sites;
+            if(observations_confirmed)observation_disposition="local_candidate_confirmed";
+            else if(observations_conflict)observation_disposition="local_candidate_conflict";
+            else {
+                observation_disposition="observed_singleton_unproved";
+                observation_singleton_unproved_sites.push_back(pc);
+            }
+        } else if(observed_targets.size()>1) {
+            ++observation_polymorphic_sites;
+            if(observations_confirmed)observation_disposition="local_candidates_cover_observations";
+            else if(observations_conflict)observation_disposition="local_candidate_conflict";
+            else observation_disposition="observed_polymorphic_unproved";
+        }
+        if(observations_confirmed)++observation_confirmed_sites;
+        if(observations_conflict) {
+            ++observation_conflict_sites;
+            observation_conflict_site_addresses.push_back(pc);
+        }
         if(summary) {
             if(blockers.contains("instruction_limit"))depth_limited_sites.push_back(pc);
             if(blockers.contains("path_limit"))path_limited_sites.push_back(pc);
@@ -1030,7 +1059,11 @@ std::string indirect_report(const Image& image,const Graph& graph,const std::set
             if(!first)out<<',';
             first=false;write_result(out,graph,path);
         }
-        out<<"],\"archived_targets\":[";
+        out<<"],\"observation_assessment\":{\"records\":"<<std::distance(start,end)
+           <<",\"distinct_targets\":"<<observed_targets.size()
+           <<",\"disposition\":"<<quote(std::string(observation_disposition));
+        if(observed_targets.size()==1)out<<",\"consensus_target\":"<<*observed_targets.begin();
+        out<<"},\"archived_targets\":[";
         first=true;
         for(auto obs=start;obs!=end;++obs) {
             if(!first)out<<',';
@@ -1042,6 +1075,10 @@ std::string indirect_report(const Image& image,const Graph& graph,const std::set
         out<<"]}";
     }
     out<<"],\"observed_sites\":"<<observed_sites<<",\"observation_records\":"<<observation_records
+       <<",\"observation_singleton_sites\":"<<observation_singleton_sites
+       <<",\"observation_polymorphic_sites\":"<<observation_polymorphic_sites
+       <<",\"observation_confirmed_sites\":"<<observation_confirmed_sites
+       <<",\"observation_conflict_sites\":"<<observation_conflict_sites
        <<",\"candidate_sites\":"<<candidate_sites.size()
        <<",\"candidate_sites_with_observations\":"<<candidate_sites_with_observations
        <<",\"candidate_sites_matching_observations\":"<<candidate_sites_matching_observations;
@@ -1056,6 +1093,10 @@ std::string indirect_report(const Image& image,const Graph& graph,const std::set
         out<<",\"literal_definition_site_addresses\":";
         write_addresses(out,literal_definition_sites);
     }
+    out<<",\"observation_singleton_unproved_site_addresses\":";
+    write_addresses(out,observation_singleton_unproved_sites);
+    out<<",\"observation_conflict_site_addresses\":";
+    write_addresses(out,observation_conflict_site_addresses);
     const auto write_counts=[&](const auto& counts) {
         bool first=true;
         for(const auto& [blocker,count]:counts) {

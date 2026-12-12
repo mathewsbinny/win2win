@@ -128,6 +128,16 @@ It counts observed sites per stopping reason and checks recorded targets
 against locally identified candidates. Verify trace identities and sequence
 numbers against the archived traces when producing the TSV.
 
+Observation accounting is deliberately separate from static recovery. Each
+reported site includes an `observation_assessment` with its record count,
+distinct target count, and disposition. A singleton target with no exhaustive
+local proof is `observed_singleton_unproved`; it is evidence for prioritization,
+not a graph edge. `local_candidate_confirmed` means the local candidates cover
+the archived target set, while `local_candidate_conflict` exposes a recorded
+target outside that set. Summary reports include counts and address lists for
+unproved singletons and conflicts so large batches can be dispositioned without
+silently promoting trace consensus to a closed-world target claim.
+
 ### Verify an indirect recovery batch
 
 ```sh
@@ -150,7 +160,8 @@ retirement only when an overlapping new instruction displaces a boundary
 reachable solely through a linear-prologue guess and the boundary has no
 independent or protected evidence. It returns 3 when the trial fails the gate.
 The JSON distinguishes previously open sites that resolved, newly open sites,
-and retired artifacts. The command keeps both graph trials in memory only as
+retired artifacts, and each unliftable new instruction's address, bytes, and
+decoded text. The command keeps both graph trials in memory only as
 needed and writes the audit report. Run the relevant [function replay fixtures](../tools/function-replay/README.md)
 before promoting a batch.
 
@@ -159,6 +170,25 @@ trial. Win2Win compares both graphs before it creates or refreshes the
 project and uses the accepted trial directly for code generation. A rejected
 trial returns 3 and prints its JSON report on stderr. An existing project
 stays intact.
+
+#### BFBC2 offline seed additions
+
+For the audited `BFBC2Game.exe` with SHA-256
+`c603f686b2ea9cc7ec84e8548fddf3b2e8e0be5a62f3f4860148e543906b0162`,
+the verified additions to the pinned game seed list are:
+
+```text
+0x012b1b20
+0x012bf030
+```
+
+Pass these addresses with `--trial-seed-file` alongside the pinned baseline
+`--seed-file`, `--discover-data-tables`, `--discover-rtti`,
+`--discover-prologues`, and `--max-instructions 6500000`. The recorded
+game-only comparison added 53 instruction boundaries and preserved all
+existing edges, switch pairs, boundaries, and roots, with zero newly open
+indirect sites. Revalidate against your own baseline before adding the seeds.
+Reproducing the recorded comparison requires the original baseline seed list.
 
 ## 3. Choose the output mode
 
