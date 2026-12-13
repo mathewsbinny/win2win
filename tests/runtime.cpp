@@ -1,4 +1,4 @@
-#include "win2win/integer.hpp"
+#include "win2win/compiled.hpp"
 #include "win2win/cpuid.hpp"
 #include "win2win/sse.hpp"
 #include <emmintrin.h>
@@ -32,11 +32,34 @@ int main(){try{
         code.protect(0x30000,0x2000,Memory::Read|Memory::Execute);
         bool cacheable=false;
         CHECK(code.verify_code(0x30fff,bytes,&cacheable) && cacheable);
+        constexpr U32 instruction_pc=0x30fff;
+        const std::array<std::uint8_t,5> records{0xff,0x0f,2,0x90,0xc3};
+        std::array<std::uint64_t,1> verified_bits{};
+        std::uint64_t verified_epoch=0;
+        bool region_verified=false;
+        LiftedCodeGuard guard(code,verified_epoch,region_verified,verified_bits,0x30000,records);
+        std::uint64_t guard_budget=1;
+        guard.before(instruction_pc,0,records.data()+2,guard_budget,false);
+        CHECK(guard_budget==1 && guard.region_current()==fast);
+        guard.before(instruction_pc,0,records.data()+2,guard_budget,true);
+        CHECK(guard_budget==0);
         const auto epoch=code.exec_epoch();
         code.protect(0x31000,0x1000,Memory::Read|Memory::Write|Memory::Execute);
         code.store(0x31000,0x90,8);
         CHECK(code.exec_epoch()!=epoch);
         CHECK(!code.verify_code(0x30fff,bytes));
+        for(const auto expected:{FaultKind::budget,FaultKind::unsupported}) {
+            bool caught=false;
+            try {
+                guard.before(instruction_pc,0,records.data()+2,guard_budget,true);
+            } catch(const GuestFault& e) {
+                CHECK(e.kind==expected && e.address==instruction_pc && guard_budget==0);
+                caught=true;
+            }
+            CHECK(caught);
+            if(expected==FaultKind::budget) guard_budget=1;
+        }
+        CHECK(!guard.region_current() && !region_verified && verified_bits[0]==0);
     }
     Memory movq_memory;movq_memory.map(0x20000,0x1000,Memory::Read|Memory::Write);
     const U32 movq_edge=0x20ff8;const std::uint64_t movq_value=0x8877665544332211ull;
