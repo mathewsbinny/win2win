@@ -2,11 +2,12 @@
 
 ## Current audit (2026-12-09)
 
-**35/100 across 13 of 33 accepted checks.** Win2Win reaches the BFBC2 menu,
-persists settings, and starts loading Operation Aurora. Player-controlled
-Aurora, a completed campaign, playable multiplayer, and playable DLC still
-require acceptance evidence. Aurora is the first in-mission milestone.
-Passing all five Aurora checks would bring this audit to **43/100**.
+**35/100 across 13 of 33 accepted checks.** Win2Win reaches the BFBC2 menu
+and persists settings. Archived x64 runs also show live 3D rendering in
+Operation Aurora. The formal Aurora checks require matched comparisons and
+the repeatable opening protocol below. Passing all five would bring this
+audit to **43/100**. See [current status](status.md) for the latest offline
+audit and Checkpoint 1783 build state.
 
 The previous **69/100** tracked the narrower Aurora-focused roadmap.
 The earlier **50/100** used all-or-nothing scoring for the original eleven
@@ -100,11 +101,11 @@ Foundation references include the [runtime CI evidence](../verification/runtime-
 [local runtime evidence](../verification/runtime-local.json), and
 [Windows build evidence](../verification/windows-x64-build.json).
 
-## Latest retained BFBC2 evidence
+## Retained BFBC2 evidence
 
-The December 9 [status report](status.md) records the Bink intros, interactive
-menus, persisted settings, the Vietnam connection/cancel modal, and entry into
-Aurora loading. The retained local `checkpoint-1777-aurora-report.json` records
+The [status report](status.md) summarizes the later live Aurora rendering
+evidence and the latest offline graph. The earlier local
+`checkpoint-1777-aurora-report.json` records
 **59,964,685,416 translated instructions, 3,867 completed D3D11 Presents,
 53,859 completed Draws, and 916 completed Texture2D creations**. The run ended
 during level loading with an untranslated-target fault at guest VA

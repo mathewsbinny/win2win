@@ -1,4 +1,72 @@
-# Current status (2026-12-10)
+# Current status (2026-12-12)
+
+Win2Win takes shipped PE32/i386 binaries as input and generates native Windows
+x64 projects while preserving 32-bit guest state. The latest source verified
+by the BFBC2 audit is `112f76c`. The original game, generated projects, runners,
+and raw traces are retained locally.
+
+## BFBC2 and Bink offline audit
+
+### Discovery
+
+The accepted graph contains **4,981,133 instruction boundaries**. Checkpoint
+1783 used the exact set of **5,058 explicit seeds** and emitted the complete
+pinned instruction map. The accepted graph retains **4,230 protected archive
+boundaries** and accounts for **635,704 direct source sites**. The retained
+instruction, edge, and switch-target files match their accepted fingerprints.
+
+Of **98,100 reviewed function-index entries**, **97,530 are admitted (99.42%)**.
+Of the 570 unadmitted entries, 24 have evidence identifying their values as
+packed text. The remaining **546** are outside that classification.
+
+### Dispatch
+
+The ledger accounts for **79,156 indirect sites**.
+
+| Disposition | Sites |
+|---|---:|
+| Identified import boundary | 18,328 |
+| Concrete static target evidence | 1,071 |
+| Static target unresolved | 59,757 |
+
+Runtime witnesses establish observed source/target pairs. An exhaustive target
+set requires independent proof. Remaining work includes the initialization
+paths for six legacy Winsock resolver slots, covering 21 callsites, and the
+writer provenance of a cached factory object.
+
+### Differential correctness
+
+All **22 Verification Mode tests** passed on the audited source. The offline
+audit rechecked and dispositioned all five archived differential failures,
+including x87 and SIMD cases checked against native hardware. Four replay
+cases for the latest admitted callback matched the x86 oracle. Each result
+applies to its recorded inputs and execution path.
+
+The latest source also improves guarded byte-remapped switch recovery, models
+legacy Winsock resolver lookups, and raises a guest protection fault for scalar
+user-mode port I/O. Generated code checks guest instruction bytes at runtime
+and accounts for the execution budget precisely when a slice stops.
+
+## Checkpoint 1783
+
+Generation completed in both standard and fast-codegen variants. The standard
+Release build is paused at **step 161 of 258**, before linking. Its completed
+compiler outputs and timing logs are retained. Live launch and audit follow-up
+are paused with it.
+
+The standard variant emitted **3.73 GB of C++** and the fast-codegen variant
+emitted **3.76 GB**. The archived 1782 project emitted **0.94 GB**. Both current
+variants repeat budget and byte-verification logic at instruction boundaries.
+The linked executable size, complete native build time, and controlled Aurora
+frame timings are pending for 1783.
+
+When work resumes, finish the baseline and record those measurements before
+compacting the emitted guards. Compare the compact build against the same
+pinned graph, Verification Mode tests, focused differential cases, and Aurora
+scenario. Same-architecture x86 reassembly is a design proposal for testing
+discovery and reference recovery.
+
+## Historical private-target milestones (2026-12-10)
 
 Windows x64 is the primary target. A private target-derived executable (`BFBC2Game Recompiled.exe`) has been generated, linked, and inspected as AMD64/PE32+ without partial mode; target binaries and identifying build details remain local.
 
@@ -7,11 +75,11 @@ Actual private-target execution on native Windows now reaches, interactively nav
 2. **Live 3D real-time D3D11 rendering of Mission 1 ("Operation Aurora" / `sp_01`)** on `BFBC2Game Recompiled.exe` (Checkpoint 1781: **`4,732,708` admitted instructions**, **`481.2 MB` single standalone `.exe`**, **4.83× smaller** than Checkpoint 1780's `2,322 MB` across 3 DLL shards):
    - Opens live Win32 window in **`3.0 s`**, first D3D11 `IDXGISwapChain::Present` in **`9.0 s`**, Main Menu transition in **`51.1 s`**, clicks `SINGLEPLAYER → NEW CAMPAIGN → > START` at **`175.4 s`**, completes `sp_01` level load and renders the **live 3D Operation Aurora 1944 boat infiltration scene** (`bright=81.7%`, `nonzero=100.0%`, full skeletal animation, normal-mapped uniforms, lighting, ocean/clouds, `SAVING_` HUD, and opening dialogue subtitle *"Hey, you missed a spot, Wyatt."*) across **`281.3M` native instructions** and **`12.5M` API calls**, exiting cleanly via `WM_CLOSE` with **`exit_code = 0`** and **zero faults**.
    - Whole-function Unicorn differential verification passed **`5,123 / 5,136` vectors (99.75%) across 1,200 real BFBC2 functions** (0 Win2Win codegen bugs; remaining 13 diffs verified QEMU softfloat vs. x86 hardware) and **`366 / 366` (100%)** on Checkpoint 1781 (`--function-lift --fast-codegen` + `WIN2WIN_HW_FAULT_MEM=ON` + `WIN2WIN_FAST_AVX2=ON`).
-   - Checkpoint 1782 (`4,781,198` admitted instructions, `+48,490` promoted statically from Operation Aurora's `missed_seeds_1779.txt`, plus O(1) inline-cached vtable dispatch and inline `--fast-x87`) is emitted with `0` diagnostics and compiling.
+   - Checkpoint 1782 (`4,781,198` admitted instructions, `+48,490` promoted statically from Operation Aurora's `missed_seeds_1779.txt`, plus O(1) inline-cached vtable dispatch and inline `--fast-x87`) linked as a private **509 MB** x64 runner with partial emission.
 
 ## Recent architecture, CFG, and runtime improvements
 
-- **Latest performance & runtime milestones (`68c0786`):**
+- **Checkpoint 1781/1782 performance & runtime milestones (`68c0786`):**
   - *`--fast-codegen` (`97337e0`, `2cc6efa`, `2779202`):* Opt-in mode for `--function-lift` emitting once-per-function `exec_epoch`-gated verification (including cross-page owned-page `verify_code_slow` caching), straight-line fallthrough with zero per-instruction `last_pc`/budget bookkeeping, and back-edge/call/ret-only slice checks — cutting BFBC2's compiled binary size **4.83×** (`2,322 MB` → `481.2 MB` single `.exe`) and fixing 8/16-bit `CMP`/`TEST`+`Jcc` flag-fusion operand masking (`904ea62`).
   - *O(1) direct-indexed dispatch + 1-slot indirect-call inline cache (`68c0786`):* `wr_lookup_fn()` resolves 16-byte-aligned function entries in O(1) via a lazily initialized 4-byte slot table, and indirect `CALL` sites in `--function-lift --fast-codegen` use a thread-local 1-slot inline cache (`_ic_va == s.eip`) to stay in host registers across C++ vtable calls.
   - *Opt-in inline `--fast-x87` (`68c0786`):* [fp_fast.hpp](file:///c:/Programming/Projects/win2win/include/win2win/fp_fast.hpp) lowers hot x87 ops (`fld`/`fstp`/`fadd*`/`fsub*`/`fmul*`/`fdiv*`/`fchs`/`fabs`/`fsqrt`/`fxch`/`fcom*`/`fnstsw ax`) directly to inline IEEE-754 `double` helpers without `FullCpuScope`, `m.lock()`, or MASM call-outs while maintaining exact FXSAVE binary compatibility.
@@ -164,7 +232,7 @@ Actual private-target execution on native Windows now reaches, interactively nav
     `src/runtime/process.cpp` and `tools/diff_unicorn.py` to fuzz whole lifted
     functions side-by-side against Unicorn (QEMU x86) on GPRs, defined EFLAGS,
     `xmm0..xmm7`, and dirty stack/scratch memory bytes.
-- **Verification:** Full native Windows CTest suite passes (**`21/21`**).
+- **Historical verification:** The native Windows CTest suite passed **`21/21`** at this milestone.
 
 The optional ReAgent control-plane integration now imports Win2Win function
 indexes and CFG evidence without relabeling lifted code as decompiler output. It
@@ -202,11 +270,11 @@ or committed. The original executable remains required as guest data.
 
 ## What remains
 
-The next BFBC2 milestone is first player control in Operation Aurora, followed
-by repeatable objective progression with verified in-mission graphics, audio,
-and input. The full roadmap also requires original-versus-recompiled parity
-across the complete campaign, multiplayer, and every DLC. Cross-boundary TLS
-and exception behavior, parity regression, and end-user packaging remain open.
+The next measured BFBC2 milestone is a repeatable Aurora opening with matched
+original and recompiled inputs, gameplay behavior, and in-mission graphics and
+audio. The full roadmap also requires original-versus-recompiled parity across
+the complete campaign, multiplayer, and every DLC. Cross-boundary TLS and
+exception behavior, parity regression, and end-user packaging remain open.
 
 ## Gate interpretation
 

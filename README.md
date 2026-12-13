@@ -27,11 +27,16 @@ real windows and produce identical triangle framebuffers. Windows, Linux and
 native Windows GUI AddressSanitizer checks passed. See `docs/windowing.md` and
 `verification/windowing-ci.json` for the exact source and acceptance evidence.
 
-On native Windows x64, BFBC2 plays both recompiled Bink intros, presents the
-interactive main menu, persists settings, and starts loading Operation Aurora.
-The latest retained run stops on an untranslated target during level loading.
-The [Aurora early acceptance protocol](docs/roadmap.md#operation-aurora-early-acceptance-protocol)
-defines the first in-mission milestone.
+Earlier private Windows x64 runs played both recompiled Bink intros, presented
+the interactive main menu, persisted settings, and reached live 3D rendering in
+Operation Aurora. The current BFBC2 and Bink audit pins 4,981,133 instruction
+boundaries and admits 97,530 of 98,100 reviewed function entries. All 22
+Verification Mode tests passed on the audited source.
+
+Checkpoint 1783 generated the pinned instruction map with complete emission.
+Its native build is paused before linking, with Aurora frame timing still
+pending. See [current status](docs/status.md) for separate discovery, dispatch,
+correctness, and gameplay results.
 
 ## Build
 
