@@ -94,3 +94,40 @@ The exporter also supports a conditional branch that tests a recovered call's re
 The program exporter can resolve an absolute indirect call followed by `ret`, or an indirect tail jump, through the original PE's import address table. It verifies the named import and emits the corresponding Windows API call. The supported signatures are currently `kernel32.dll!GetACP` and `kernel32.dll!GetOEMCP`. Other IAT slots are rejected.
 
 Build `fixtures/imports.cpp` with `--map` and export `_import_entry` and `_import_tail` using their original virtual addresses. Run the original fixture with no arguments for `GetACP` and with `tail` for `GetOEMCP`. Run each rebuilt program with no arguments. Each rebuilt program should return the same system code page as its corresponding original path. `_unsupported_import` exercises rejection before project emission.
+
+## Recover a read-only initialized global
+
+The program exporter recognizes a direct 32-bit absolute load followed by `ret`. The target must be four file-backed bytes in a readable, non-executable PE section. Scalar data loads reject relocation-bearing cells. It emits the recovered globals in `program_data.cpp` and links that translation unit with the recovered code.
+
+Build `fixtures/initialized_data.cpp` with `--map`, then export `_read_fixed_data` using its preferred virtual address. Run the original and rebuilt programs to compare their Windows exit codes. Both should return `0x01234567`. Selecting `_read_writable_data` exports the writable scalar. Selecting `_read_pointer_data` rejects a relocation-bearing scalar load.
+
+## Rebuild a writable global and a relocated pointer
+
+The exporter can read and write a file-backed 32-bit scalar in writable PE data. It also supports one level of dereferencing through an initialized pointer with an exact PE `HIGHLOW` relocation. It writes the pointer initializer as the address of the reconstructed scalar. This lets the x86 linker assign a fresh address and emit a new relocation.
+
+Build `fixtures/writable_pointer.cpp` with `--map` and export `_read_pointer_value` and `_store_then_read` using their original virtual addresses. Run the original fixture with no arguments for the initial value and with `write` for the second case. Run each rebuilt program with no arguments. The expected exit codes are `0x12345678` and `0x10203040`. To repeat the image-base check from the MSVC developer shell, set `LINK` to `/BASE:0x00600000` for the rebuilt programs. `_expose_address` is a rejection case for treating a relocatable pointer as a plain 32-bit return value.
+
+## Rebuild TLS startup callbacks
+
+With `--startup-tls`, the exporter reads the original PE TLS callback vector and recovers supported process-attach callbacks in table order. The supported callback writes a 32-bit immediate into a writable initialized global and returns with the Win32 callback stack convention. `program_tls.cpp` registers the rebuilt callbacks with the Windows loader. The exporter supports reason-gated stores and atomic increments of writable globals. It can combine those callbacks with recovered initialized TLS variables.
+
+Build `fixtures/tls_startup.cpp` with `--map` and export `_observe_startup` by preferred virtual address with `--startup-tls --build`. Two callbacks write to the same global before the entry driver runs. The original fixture and the rebuilt program both return `0x2a4b6c8d`. A control rebuilt without `--startup-tls` returns the file initializer `0x00000011`.
+
+## Rebuild initialized per-thread TLS
+
+The exporter recognizes the MSVC i386 static TLS sequence that reads a 32-bit slot, updates it by a signed byte displacement, and returns its previous value. It matches the TLS index operand against the PE directory and takes the initializer from the file-backed TLS template. The rebuilt source uses `__declspec(thread)` to give each thread independent storage.
+
+Build `fixtures/thread_local_original.cpp` and `fixtures/thread_local_driver.cpp` together with `build_win32.py --map`. Export `_recovered_entry` by preferred virtual address using `--driver "$tools/fixtures/thread_local_driver.cpp" --build`. The same driver runs both executables. The main thread reads the initializer before creating workers. All four worker threads read the initializer, wait at a barrier, and read their own incremented value. Each thread should print `12340020 12340021` alongside its index.
+
+## Verify TLS from process startup through thread exit
+
+Build `fixtures/combined_tls_original.cpp` and `fixtures/combined_tls_driver.cpp` together with `build_win32.py --map`. Look up the four `recovered_*` symbols in the original linker map and supply their preferred virtual addresses.
+
+```powershell
+python -B "$tools/export_call_chain.py" --input $fixtureExe --entry $entry `
+  --export "recovered_process_state=$processState" --export "recovered_attach_count=$attachCount" `
+  --export "recovered_detach_count=$detachCount" --driver "$tools/fixtures/combined_tls_driver.cpp" `
+  --out $replay --startup-tls --build
+```
+
+The original and rebuilt programs should return zero and print four worker attach events before release and four detach events after joining. The process startup marker is `1f2e3d4c`. The main thread and each worker report `12340020 12340021`. The exporter preserves callback order and rejects a combined export if nonzero bytes remain in the initialized TLS template outside the recovered slots.
