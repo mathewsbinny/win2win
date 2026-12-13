@@ -45,12 +45,19 @@ static void capture(int result) {
 
 void __cdecl probe(void) {
     DWORD written;
+    DWORD stack_before, stack_after;
+    int formatted;
     unsigned i;
     HANDLE file;
     volatile char *large=long_text;
     for(i=0;i<1030;++i)large[i]='a';
     CASE("plain %% tail");
-    CASE("%d|%u|%i|%ld", -2147483647-1, 4294967295u, -19, -30L);
+    reset();
+    __asm mov stack_before, esp
+    formatted=wsprintfA(output,"%d|%u|%i|%ld",-2147483647-1,4294967295u,-19,-30L);
+    __asm mov stack_after, esp
+    if(stack_before!=stack_after)ExitProcess(2);
+    capture(formatted);
     CASE("%04d|%04d|%-05d|%#06x|%#06X", -3, 3, 7, 0x3fu, 0x3fu);
     CASE("%#.0x|%#x|%.0u|%.u|%05.2d", 0, 0, 0, 0, 12);
     CASE("%hd|%hu|%hx|%hX", 0xffff, 0xffff, 0xffff, 0xffff);

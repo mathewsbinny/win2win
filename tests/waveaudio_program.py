@@ -62,12 +62,13 @@ def main():
                        for edge in edgelist)
         run([args.tool, "project", str(fixture), str(project), *seeds], out)
         run([args.cmake, "-S", str(project), "-B", str(build), "-G", "Ninja",
-             "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_CXX_COMPILER={args.cxx}",
+             "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_TRY_COMPILE_CONFIGURATION=Release",
+             f"-DCMAKE_CXX_COMPILER={args.cxx}",
              f"-DCMAKE_MAKE_PROGRAM={args.ninja}",
              f"-DWIN2WIN_SOURCE={source.parents[1]}"], out)
         run([args.cmake, "--build", str(build), "--target", "recompiled_program", "--parallel", "2"], out)
         report = out / "process.json"
-        run([str(build / "recompiled_program.exe"), str(fixture), "--root", str(out),
+        run([str(build / f"{fixture.stem} Recompiled.exe"), str(fixture), "--root", str(out),
              "--budget", "100000", "--report", str(report)], out)
     evidence = json.loads(report.read_text())
     assert evidence["exited"] and evidence["exit_code"] == 0

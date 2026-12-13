@@ -167,6 +167,11 @@ std::string import_report(const wr::Image& image,std::span<const wr::LiftedImage
                << ",\"support\":"
                << wr::quote(support == Support::data ? "data" : support == Support::function ? "function" : "missing");
         if(!modules.empty())report<<",\"binding\":"<<wr::quote(kind);
+        if(!lifted && !initial_target && support==Support::function) {
+            if(const auto abi=registry.import_stack_signature(entry.dll,symbol))
+                report<<",\"bridge_stack\":{\"argument_slots\":"<<abi->argument_slots
+                      <<",\"caller_cleans_stack\":"<<(abi->caller_cleans_stack?"true":"false")<<'}';
+        }
         if(preflight) {
             const auto coverage=import_coverage(module,symbol,support,lifted.has_value(),initial_target.has_value());
             ++counts.at(coverage.status);

@@ -1048,6 +1048,14 @@ Process::ImportSupport Process::import_support(const std::string& dll, const std
     if (found != api_names_.end() && apis_.at(found->second).function) return ImportSupport::function;
     return ImportSupport::missing;
 }
+std::optional<Process::ImportStackSignature> Process::import_stack_signature(
+    const std::string& dll,const std::string& name) const {
+    const auto found=api_names_.find(canonical(dll)+"!"+name);
+    if(found==api_names_.end())return {};
+    const auto& api=apis_.at(found->second);
+    if(!api.function)return {};
+    return ImportStackSignature{api.arguments,api.caller_cleans_stack};
+}
 bool Process::has_com_registration(std::string_view requested) const {
     const bool method=requested.find("::")!=std::string_view::npos;
     return std::any_of(apis_.begin(),apis_.end(),[&](const auto& registration) {

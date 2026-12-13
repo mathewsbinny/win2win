@@ -60,10 +60,19 @@ def main():
     delta = [(i, hex(before), hex(after)) for i, (before, after) in enumerate(zip(expected, observed))
              if before != after]
     assert not delta, delta
+    for marker in (0xa0010001, 0xa0010002):
+        start = expected.index(marker) + 1
+        # Creation delivered an interface, followed by format, cooperative
+        # level, and the first acquisition. Later statuses are oracle values.
+        assert expected[start:start + 5] == [0, 1, 0, 0, 0], expected[start:start + 10]
+    unacquired = expected.index(0xa0010003) + 1
+    assert expected[unacquired + 2:unacquired + 5] == [0x12345678, 0x76543210, 1]
     evidence = json.loads(report.read_text())
     assert "buffered_input" not in evidence
     names = {"DirectInput8Create","IDirectInput8A::EnumDevices","IDirectInput8A::CreateDevice",
-             "IDirectInputDevice8A::GetDeviceState","IDirectInputDevice8A::SetDataFormat"}
+             "IDirectInputDevice8A::GetDeviceState","IDirectInputDevice8A::SetDataFormat",
+             "IDirectInputDevice8A::SetCooperativeLevel","IDirectInputDevice8A::Acquire",
+             "IDirectInputDevice8A::Unacquire","IDirectInputDevice8A::GetDeviceData"}
     dispatches = [row for row in evidence["api_dispatch_totals"] if row["symbol"] in names]
     assert {row["symbol"] for row in dispatches} == names, dispatches
     assert all(row["attempted"] == row["completed"] for row in dispatches), dispatches
@@ -74,9 +83,10 @@ def main():
          "--allow-write", "--profile-input", "--report", str(policy / "process.json")], out)
     assert decode(policy / "record.bin") == expected
     profile = json.loads((policy / "process.json").read_text())["buffered_input"]
-    assert profile["keyboard"]["polls"] == 1, profile
+    assert profile["keyboard"]["polls"] == 3, profile
     assert profile["keyboard"]["delivered_events"] == 0, profile
-    assert profile["keyboard"]["count_only_polls"] == 0, profile
+    assert profile["keyboard"]["count_only_polls"] == 1, profile
+    assert profile["keyboard"]["failed_polls"] == 1, profile
     assert profile["mouse"]["polls"] == 0, profile
     timeline = profile["keyboard"]["timeline"]
     assert profile["keyboard"]["timeline_samples"] == len(timeline), timeline
@@ -86,7 +96,8 @@ def main():
     assert any(event["operation"] == "acquire" and event["hresult"] == 0 for event in timeline), timeline
     assert any(event["operation"] == "unacquire" for event in timeline), timeline
     reads = [event for event in timeline if event["operation"] == "get_device_data"]
-    assert len(reads) == 1 and reads[0]["record_bytes"] == 20 and reads[0]["has_output"], reads
+    assert [read["record_bytes"] for read in reads] == [20, 20, 20], reads
+    assert [read["has_output"] for read in reads] == [True, False, True], reads
     for event in timeline:
         for field in ("foreground_present", "foreground_process", "foreground_window", "focus_known", "focused_window"):
             assert isinstance(event[field], bool), event

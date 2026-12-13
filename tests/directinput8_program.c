@@ -4,7 +4,7 @@
 #include <windows.h>
 #include <dinput.h>
 
-static DWORD records[96], n;
+static DWORD records[128], n;
 static DWORD devices, objects;
 #define RECORD(v) records[n++]=(DWORD)(v)
 
@@ -38,8 +38,11 @@ static void keyboard_fixture(IDirectInput8A *root,HWND window) {
     DIDEVICEOBJECTINSTANCEA object;
     DIPROPDWORD buffer={{sizeof(buffer),sizeof(DIPROPHEADER),0,DIPH_DEVICE},32};
     DIDEVICEOBJECTDATA events[8];
+    DIDEVICEOBJECTDATA unacquired_event={0x12345678,0x76543210,0,0,0};
     BYTE state[258];
     DWORD count=8;
+    DWORD stack_before, stack_after;
+    HRESULT status;
     RECORD(IDirectInput8_CreateDevice(root,&GUID_SysKeyboard,&keyboard,NULL));
     if(!keyboard)ExitProcess(11);
     RECORD(IDirectInputDevice8_QueryInterface(keyboard,&IID_IUnknown,(void**)&unknown));
@@ -81,8 +84,22 @@ static void keyboard_fixture(IDirectInput8A *root,HWND window) {
     RECORD(state[257]);
     RECORD(IDirectInputDevice8_GetDeviceData(keyboard,sizeof(events[0]),events,&count,DIGDD_PEEK));
     RECORD(count<=8);
+    count=0;
+    RECORD(IDirectInputDevice8_GetDeviceData(keyboard,sizeof(events[0]),NULL,&count,0));
+    RECORD(count);
     RECORD(IDirectInputDevice8_Poll(keyboard));
     RECORD(IDirectInputDevice8_Unacquire(keyboard));
+    count=1;
+    __asm mov stack_before, esp
+    status=IDirectInputDevice8_GetDeviceData(keyboard,sizeof(unacquired_event),
+                                            &unacquired_event,&count,DIGDD_PEEK);
+    __asm mov stack_after, esp
+    RECORD(0xa0010003);
+    RECORD(status);
+    RECORD(count);
+    RECORD(unacquired_event.dwOfs);
+    RECORD(unacquired_event.dwData);
+    RECORD(stack_before==stack_after);
     RECORD(IDirectInputDevice8_GetDeviceState(keyboard,256,state+1));
     RECORD(IDirectInputDevice8_Release(keyboard));
 }
@@ -99,6 +116,24 @@ static void mouse_fixture(IDirectInput8A *root) {
     RECORD(IDirectInputDevice8_GetDeviceState(mouse,sizeof(state),&state));
     RECORD(IDirectInputDevice8_Unacquire(mouse));
     RECORD(IDirectInputDevice8_Release(mouse));
+}
+
+/* Startup path exercised by the game: create, format, set the window policy,
+ * acquire, then release acquisition. Repeat the acquire transition deliberately. */
+static void startup_device_fixture(IDirectInput8A *root,HWND window,const GUID *id,
+                                   const DIDATAFORMAT *format) {
+    IDirectInputDevice8A *device=NULL;
+    RECORD(IDirectInput8_CreateDevice(root,id,&device,NULL));
+    RECORD(device!=NULL);
+    if(!device)ExitProcess(22);
+    RECORD(IDirectInputDevice8_SetDataFormat(device,format));
+    RECORD(IDirectInputDevice8_SetCooperativeLevel(device,window,DISCL_BACKGROUND|DISCL_NONEXCLUSIVE));
+    RECORD(IDirectInputDevice8_Acquire(device));
+    RECORD(IDirectInputDevice8_Acquire(device));
+    RECORD(IDirectInputDevice8_Unacquire(device));
+    RECORD(IDirectInputDevice8_Acquire(device));
+    RECORD(IDirectInputDevice8_Unacquire(device));
+    RECORD(IDirectInputDevice8_Release(device));
 }
 
 void __cdecl probe(void) {
@@ -138,6 +173,10 @@ void __cdecl probe(void) {
     if(!window)ExitProcess(21);
     keyboard_fixture(root,window);
     mouse_fixture(root);
+    RECORD(0xa0010001);
+    startup_device_fixture(root,window,&GUID_SysKeyboard,&c_dfDIKeyboard);
+    RECORD(0xa0010002);
+    startup_device_fixture(root,window,&GUID_SysMouse,&c_dfDIMouse2);
     RECORD(IDirectInput8_Release(root));
     DestroyWindow(window);
 

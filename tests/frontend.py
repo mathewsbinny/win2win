@@ -589,8 +589,12 @@ class Frontend(unittest.TestCase):
                 image[0x4c2:0x4e2] = (symbol + b'\0').ljust(32, b'\0')
                 report = json.loads(self.invoke('imports', image).stdout)
                 self.assertEqual(report['input_sha256'], hashlib.sha256(image).hexdigest())
+                named = dict(dll=dll.decode(), symbol=symbol.decode(), ordinal=None,
+                             iat=0x4020a0, support=support)
+                if support == 'function':
+                    named['bridge_stack'] = {'argument_slots': 0, 'caller_cleans_stack': False}
                 self.assertEqual(report['imports'], [
-                    dict(dll=dll.decode(), symbol=symbol.decode(), ordinal=None, iat=0x4020a0, support=support),
+                    named,
                     dict(dll=dll.decode(), symbol='#42', ordinal=42, iat=0x4020a4, support='missing'),
                 ])
         self.assertEqual(json.loads(self.invoke('imports', make_pe(b'\xc3')).stdout)['imports'], [])

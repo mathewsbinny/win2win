@@ -1,0 +1,17 @@
+{
+  "schema": "win2win.import-profiles.v1",
+  "profiles": {
+    "bfbc2-bink": {
+      "image": {
+        "path": "BFBC2Game.exe",
+        "sha256": "c603f686b2ea9cc7ec84e8548fddf3b2e8e0be5a62f3f4860148e543906b0162"
+      },
+      "modules": [
+        {
+          "path": "binkw32.dll",
+          "sha256": "2d11d2b7eaf631829328a5c51c15358046e6c65810bc39cd2aed1949a87e0ccf"
+        }
+      ]
+    }
+  }
+}

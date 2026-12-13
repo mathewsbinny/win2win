@@ -41,7 +41,7 @@ def main():
     translated = out / "translated"
     translated.mkdir(exist_ok=True)
     report = translated / "process.json"
-    run([str(build / "recompiled_program.exe"), str(fixture), "--root", str(translated),
+    run([str(build / f"{fixture.stem} Recompiled.exe"), str(fixture), "--root", str(translated),
          "--allow-write", "--report", str(report)], translated)
     fmt = struct.Struct("<i5I192s")
     reference = list(fmt.iter_unpack((native / "record.bin").read_bytes()))

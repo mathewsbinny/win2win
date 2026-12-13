@@ -44,8 +44,17 @@ static void scan_file(const char *input,unsigned count,const char *fmt) {
 void __cdecl probe(void) {
     HANDLE output;
     DWORD written;
+    DWORD stack_before, stack_after;
+    struct Record *first;
+    int parsed;
     install_handler();
-    NS("  -42 0x21 077 1f", "%d%i%o%x%n", &r->buf[0],&r->buf[1],&r->buf[2],&r->buf[3],&r->n);
+    first=next();
+    __asm mov stack_before, esp
+    parsed=sscanf("  -42 0x21 077 1f","%d%i%o%x%n",
+                  &first->buf[0],&first->buf[1],&first->buf[2],&first->buf[3],&first->n);
+    __asm mov stack_after, esp
+    if(stack_before!=stack_after)ExitProcess(4);
+    done(first,parsed);
     NS("129 -32769 -32769 12345", "%hhd%hd%ld%I32d%n", &r->buf[0],&r->buf[1],&r->buf[2],&r->buf[3],&r->n);
     NS("-9223372036854775808 ffFFffffFFFFFFFF", "%I64d%I64x%n", &r->buf[0],&r->buf[2],&r->n);
     NS("9999999999999999999999999 -9999999999999999999999999", "%u%d%n", &r->buf[0],&r->buf[1],&r->n);

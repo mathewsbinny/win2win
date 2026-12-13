@@ -50,7 +50,7 @@ def main():
     run([args.cmake,"--build",str(build),"--target","recompiled_program","--parallel","3"],out)
     report=dirs[1]/"process.json"
     report.unlink(missing_ok=True)
-    run([str(build/"recompiled_program.exe"),str(fixture),"--root",str(dirs[1]),
+    run([str(build/f"{fixture.stem} Recompiled.exe"),str(fixture),"--root",str(dirs[1]),
          "--allow-write","--report",str(report)],dirs[1])
     fmt=struct.Struct("<7i12I")
     expected,observed=[list(fmt.iter_unpack((d/"record.bin").read_bytes())) for d in dirs]

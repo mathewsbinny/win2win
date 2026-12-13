@@ -57,6 +57,7 @@ void __cdecl probe(void){
     IUnknown *unknown=NULL;
     GUID output=invalid_guid;
     HRESULT status;
+    DWORD stack_before, stack_after;
     DSCAPS capabilities={sizeof(DSCAPS)};
     DSCAPS bad_capabilities={4};
     DSBCAPS buffer_capabilities={sizeof(DSBCAPS)};
@@ -76,7 +77,11 @@ void __cdecl probe(void){
     observe(enumerate_all());
     observe(listed_guid>=1);observe(contexts==listed);
     observe(DirectSoundEnumerateA(NULL,NULL));
-    observe(GetDeviceID(NULL,&output));observe(output.Data1);
+    __asm mov stack_before, esp
+    status=GetDeviceID(NULL,&output);
+    __asm mov stack_after, esp
+    if(stack_before!=stack_after)ExitProcess(4);
+    observe(status);observe(output.Data1);
     observe(GetDeviceID(&invalid_guid,&output));observe(output.Data1);
     observe(GetDeviceID(&DSDEVID_DefaultPlayback,&output));
     observe(output.Data1!=invalid_guid.Data1);
@@ -84,7 +89,10 @@ void __cdecl probe(void){
     observe(DirectSoundCreate(NULL,&unchanged,(IUnknown*)1));observe(unchanged==(IDirectSound*)0x55667788);
     observe(DirectSoundCreate(&invalid_guid,&unchanged,NULL));observe(unchanged==(IDirectSound*)0x55667788);
 
+    __asm mov stack_before, esp
     status=DirectSoundCreate(NULL,&device,NULL);
+    __asm mov stack_after, esp
+    if(stack_before!=stack_after)ExitProcess(5);
     if(status==DSERR_NODRIVER)ExitProcess(77);
     observe(status);
     if(FAILED(status) || !device)ExitProcess(2);

@@ -293,6 +293,11 @@ public:
     U32 register_data(const std::string& dll,const std::string& name,std::span<const std::uint8_t> initial);
     enum class ImportSupport { missing, function, data };
     ImportSupport import_support(const std::string& dll, const std::string& name) const;
+    struct ImportStackSignature {
+        unsigned argument_slots;
+        bool caller_cleans_stack;
+    };
+    std::optional<ImportStackSignature> import_stack_signature(const std::string& dll,const std::string& name) const;
     bool has_com_registration(std::string_view interface_or_method) const;
     U32 resolve(const std::string& dll,const std::string& name,bool allow_unimplemented=false);
     U32 lookup_export(ExportLookup lookup, const std::string& dll, const std::string& name,
