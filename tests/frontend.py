@@ -1775,6 +1775,9 @@ class Frontend(unittest.TestCase):
         header = project / 'fn_range_256.hpp'
         self.assertIn('void fn_405000(', header.read_text(encoding='utf-8'))
         previous = (root.stat().st_mtime_ns, root.read_bytes(), header.read_bytes())
+        main = project / 'main.cpp'
+        previous_main = (main.stat().st_mtime_ns, main.read_bytes())
+        old_manifest = json.loads((project / 'manifest.json').read_text(encoding='utf-8'))
         notes = project / 'notes.txt'
         notes.write_bytes(b'local notes')
 
@@ -1785,6 +1788,10 @@ class Frontend(unittest.TestCase):
         self.assertRegex((project / 'CMakeLists.txt').read_text(encoding='utf-8'),
                          r'option\(WIN2WIN_UNITY_BUILD "[^"]*" OFF\)')
         self.assertIn(0x409000, manifest['roots'])
+        self.assertNotEqual(manifest['instruction_map_sha256'], old_manifest['instruction_map_sha256'])
+        dispatch = (project / 'dispatch.cpp').read_text(encoding='utf-8')
+        self.assertIn(f'wr_instruction_map_sha256[]="{manifest["instruction_map_sha256"]}"', dispatch)
+        self.assertEqual(previous_main, (main.stat().st_mtime_ns, main.read_bytes()))
         self.assertTrue((project / 'fn_range_258.cpp').is_file())
         self.assertEqual(previous, (root.stat().st_mtime_ns, root.read_bytes(), header.read_bytes()))
         self.assertEqual(notes.read_bytes(), b'local notes')

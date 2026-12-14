@@ -20,22 +20,23 @@ constexpr U32 header_size=32;
 constexpr U32 max_buffer=32u*1024u*1024u;
 constexpr U32 max_device_buffers=256;
 
+// The Windows loader can resolve these import addresses at load time.
 struct Playback {
     using Handle=HWAVEOUT;
     using Caps=WAVEOUTCAPSA;
     static constexpr bool capture=false;
     static constexpr UINT opened=WOM_OPEN,closed=WOM_CLOSE,completed=WOM_DONE;
     static constexpr const char* prefix="waveOut";
-    static constexpr auto count=::waveOutGetNumDevs;
-    static constexpr auto caps=::waveOutGetDevCapsA;
-    static constexpr auto open=::waveOutOpen;
-    static constexpr auto close=::waveOutClose;
-    static constexpr auto reset=::waveOutReset;
-    static constexpr auto prepare=::waveOutPrepareHeader;
-    static constexpr auto unprepare=::waveOutUnprepareHeader;
-    static constexpr auto message=::waveOutMessage;
-    static constexpr auto position=::waveOutGetPosition;
-    static constexpr auto submit=::waveOutWrite;
+    static inline const auto count=::waveOutGetNumDevs;
+    static inline const auto caps=::waveOutGetDevCapsA;
+    static inline const auto open=::waveOutOpen;
+    static inline const auto close=::waveOutClose;
+    static inline const auto reset=::waveOutReset;
+    static inline const auto prepare=::waveOutPrepareHeader;
+    static inline const auto unprepare=::waveOutUnprepareHeader;
+    static inline const auto message=::waveOutMessage;
+    static inline const auto position=::waveOutGetPosition;
+    static inline const auto submit=::waveOutWrite;
 };
 
 struct Capture {
@@ -44,16 +45,16 @@ struct Capture {
     static constexpr bool capture=true;
     static constexpr UINT opened=WIM_OPEN,closed=WIM_CLOSE,completed=WIM_DATA;
     static constexpr const char* prefix="waveIn";
-    static constexpr auto count=::waveInGetNumDevs;
-    static constexpr auto caps=::waveInGetDevCapsA;
-    static constexpr auto open=::waveInOpen;
-    static constexpr auto close=::waveInClose;
-    static constexpr auto reset=::waveInReset;
-    static constexpr auto prepare=::waveInPrepareHeader;
-    static constexpr auto unprepare=::waveInUnprepareHeader;
-    static constexpr auto message=::waveInMessage;
-    static constexpr auto position=::waveInGetPosition;
-    static constexpr auto submit=::waveInAddBuffer;
+    static inline const auto count=::waveInGetNumDevs;
+    static inline const auto caps=::waveInGetDevCapsA;
+    static inline const auto open=::waveInOpen;
+    static inline const auto close=::waveInClose;
+    static inline const auto reset=::waveInReset;
+    static inline const auto prepare=::waveInPrepareHeader;
+    static inline const auto unprepare=::waveInUnprepareHeader;
+    static inline const auto message=::waveInMessage;
+    static inline const auto position=::waveInGetPosition;
+    static inline const auto submit=::waveInAddBuffer;
 };
 
 struct Buffer {

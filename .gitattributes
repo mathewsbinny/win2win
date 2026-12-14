@@ -1,0 +1,5 @@
+# Store normalized text in Git and use LF for source on every host.
+* text=auto eol=lf
+
+*.bat text eol=crlf
+*.cmd text eol=crlf

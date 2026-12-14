@@ -26,6 +26,21 @@ verification gate.
 
 ## Follow-up findings
 
+- Guest thread setup, cooperative scheduling, host worker lifetime and
+  COM apartment scheduling now live in `src/runtime/process_threads.cpp`.
+  The worker layout stays private to the runtime. Both execution modes
+  retain the same dispatch, TLS callbacks, stack guards and exit handling.
+
+- Git stores text with LF and checks it out with LF, with CRLF checkouts
+  for Windows command scripts. The source policy checks the index so it
+  also catches non-normalized text added outside the usual Git filters.
+- The repository now defines C++ formatting and targeted clang-tidy checks.
+  Apply `clang-format` to code you change. Configure with
+  `-DWIN2WIN_CLANG_TIDY=ON` and build with Ninja to run the analysis on
+  Win2Win's compiler core and runtime, including selected runtime modules.
+  Set `WIN2WIN_CLANG_TIDY_EXECUTABLE` if clang-tidy is outside your PATH.
+  Existing formatting is preserved.
+
 - The runtime and compiler core now share private warning flags. MSVC
   treats narrowing, sign conversion diagnostics, and shadowing as errors.
   Guest HRESULT conversions explicitly preserve their 32-bit values, and

@@ -82,6 +82,7 @@ struct Win32State {
         }
     };
     struct BufferedInputProfile {
+        BufferedInputProfile() noexcept;
         std::chrono::steady_clock::time_point started{std::chrono::steady_clock::now()};
         std::int64_t started_unix_ms{std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count()};
@@ -244,4 +245,6 @@ struct Win32State {
     std::uint64_t process_kernel_start{},process_user_start{};
     std::clock_t portable_cpu_start=std::clock();
 };
+inline Win32State::BufferedInputProfile::BufferedInputProfile() noexcept = default;
+
 }

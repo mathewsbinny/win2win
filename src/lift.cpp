@@ -2099,7 +2099,6 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         dispatch<<"bool compiled_step(wr::Cpu&,wr::Memory&,std::uint64_t&) { return false; }\n";
     }
     }
-    files["dispatch.cpp"]=dispatch.str();
     if(!hot_blocks.empty()) {
         std::ostringstream hot;
         hot<<"#include <win2win/compiled.hpp>\n#include <win2win/hot_block.hpp>\n#include <win2win/sse.hpp>\n";
@@ -2235,6 +2234,9 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     }
     const auto image_sha256=sha256(image.bytes);
     const auto instruction_map_sha256=sha256(instruction_map);
+    if(stable_fn_groups)
+        dispatch<<"extern const char wr_instruction_map_sha256[]="<<quote(instruction_map_sha256)<<";\n";
+    files["dispatch.cpp"]=std::move(dispatch).str();
     if(project_options.guest_symbols) {
         struct SymbolLocation { std::string_view file,symbol; std::size_t line{}; };
         std::map<Address,SymbolLocation> locations;
@@ -2290,6 +2292,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     std::ostringstream main;
     main<<"#include <win2win/process.hpp>\nbool compiled_step(wr::Cpu&,wr::Memory&,std::uint64_t&);\n"
         <<"void compiled_step_slice(wr::Cpu&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&);\n";
+    if(stable_fn_groups)main<<"extern const char wr_instruction_map_sha256[];\n";
     if(!hot_blocks.empty()) {
         main<<"void compiled_hot_block(wr::Cpu&,wr::Memory&,std::uint64_t&,wr::HotBlockRun&);\n";
         main<<"constexpr wr::U32 hot_entries[]={";
@@ -2303,7 +2306,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         main<<"};\n";
     }
     main<<"int main(int argc,char** argv){return wr::run_program(argc,argv,compiled_step,"
-        <<quote(image_sha256)<<','<<quote(instruction_map_sha256);
+        <<quote(image_sha256)<<','
+        <<(stable_fn_groups?"wr_instruction_map_sha256":quote(instruction_map_sha256));
     if(!modules.empty())main<<",modules";
     else main<<",{}";
     if(!hot_blocks.empty())main<<",compiled_hot_block,hot_entries";

@@ -169,7 +169,7 @@ Actual private-target execution on native Windows now reaches, interactively nav
   - *True Multi-Threaded Guest Execution (`--multithreaded`):* Implemented
     GIL-style 1:1 `std::thread` guest workers in `src/runtime/process.cpp`,
     `include/win2win/memory.hpp`, `src/lift.cpp`, `src/runtime/win32_sync.cpp`,
-    `src/runtime/file_overlap.cpp`, `src/runtime/guest_apartment_scheduler.hpp`,
+    `src/runtime/file_overlap.cpp`, `src/runtime/process_threads.cpp`,
     and `src/runtime/gui.cpp`. Guest CPU slices run in parallel across host CPU
     cores with lock-free `std::atomic_ref` guest RAM + retired 4 KiB page
     quarantine, hardware-atomic `LOCK` RMWs (`atomic_xchg` / `atomic_cmpxchg` /

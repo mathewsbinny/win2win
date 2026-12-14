@@ -267,7 +267,9 @@ builds enabled, fixed 128 KiB ranges determine batch membership.
 Repeat the original project command with the updated seed list and
 `--refresh-project` to update an existing project created with refresh support.
 Keep the same Ninja build directory so it can reuse objects for unchanged
-inputs. Finish any running build before refreshing. Win2Win checks that the
+inputs. The instruction-map fingerprint lives in the dispatch unit, so
+a seed change alone does not recompile the program entry point. Finish any
+running build before refreshing. Win2Win checks that the
 executable and module set match and preserves unrelated files. It refuses
 to replace a generated file that was edited locally.
 
