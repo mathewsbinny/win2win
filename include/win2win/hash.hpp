@@ -5,6 +5,23 @@
 #include <span>
 #include <string>
 namespace wr {
+// IEEE CRC-32 with a prior finalized value for streaming callers.
+inline std::uint32_t crc32(std::uint32_t prior, std::span<const std::uint8_t> data) noexcept {
+    static constexpr auto table = [] {
+        std::array<std::uint32_t, 256> values{};
+        for (std::uint32_t i = 0; i < values.size(); ++i) {
+            auto word = i;
+            for (int bit = 0; bit < 8; ++bit)
+                word = (word & 1u) ? (0xedb88320u ^ (word >> 1)) : (word >> 1);
+            values[i] = word;
+        }
+        return values;
+    }();
+    auto crc = prior ^ 0xffffffffu;
+    for (auto byte : data) crc = table[(crc ^ byte) & 0xffu] ^ (crc >> 8);
+    return crc ^ 0xffffffffu;
+}
+
 // SHA-256 for binding generated code to exactly the analyzed input, not auth.
 inline std::string sha256(std::span<const std::uint8_t> input) {
     constexpr std::array<std::uint32_t,64> k={

@@ -80,6 +80,13 @@ extern "C" std::uint32_t __fastcall fixture_receiver_bit_select(const void*);
 extern "C" std::uint32_t __fastcall fixture_framed_sse(void*, std::uint32_t, void*);
 extern "C" std::uint32_t __fastcall fixture_framed_x87(void*, std::uint32_t, const void*);
 
+extern "C" std::uint32_t __fastcall fixture_receiver_masked_load(void*);
+extern "C" std::uint32_t __fastcall fixture_receiver_dirty_state(void*);
+
+extern "C" std::uint32_t __fastcall fixture_stack_boolean(void*, std::uint32_t, std::uint32_t);
+extern "C" std::uint32_t __fastcall fixture_stack_order(
+    void*, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t);
+
 int main() {
     std::uintptr_t stack_before, stack_after;
     __asm mov stack_before, esp
@@ -203,6 +210,34 @@ int main() {
     if (fixture_framed_x87(lanes + 1, 0, lanes) != reinterpret_cast<std::uintptr_t>(lanes) ||
         lanes[0] != 1.25f || lanes[1] != 1.25f || lanes[2] != 1.25f ||
         lanes[3] != 1.25f || lanes[4] != 5.0f) return 36;
+    std::uint32_t masked[] = {0x11111111u, 0x22222222u, 0xffffffa0u, 0x44444444u};
+    if (fixture_receiver_masked_load(masked) != 5 || masked[2] != 0xffffffa0u) return 37;
+    if (fixture_receiver_dirty_state(masked) != 9 || masked[1] != 9 ||
+        masked[3] != 0x444444c4u || masked[0] != 0x11111111u || masked[2] != 0xffffffa0u) return 38;
+    masked[3] = 0x44444444u;
+    if (fixture_receiver_dirty_state(masked) != 9 || masked[3] != 0x44444444u) return 39;
+    std::uint32_t stack_boolean[] = {1, 2, 3, 4};
+    if (fixture_stack_boolean(stack_boolean, 0, 0x100) != 0 || stack_boolean[2] != 0 ||
+        stack_boolean[3] != 0 || stack_boolean[0] != 1 || stack_boolean[1] != 2) return 40;
+    stack_boolean[3] = 0xaabbccddu;
+    if (fixture_stack_boolean(stack_boolean, 0, 0x180) != 1 || stack_boolean[2] != 1 ||
+        stack_boolean[3] != 0) return 41;
+    std::uint32_t alias_result, second_word, third_word;
+    __asm {
+        sub esp, 8
+        push 0x48000000
+        push 0x0a0a0a0a0
+        push 0x12345678
+        mov ecx, esp
+        call fixture_stack_order
+        mov alias_result, eax
+        mov ecx, [esp]
+        mov edx, [esp + 4]
+        mov second_word, ecx
+        mov third_word, edx
+        add esp, 8
+    }
+    if (alias_result != 0x12345678u || second_word != 0xa0a0a0a0u || third_word != 0x12345678u) return 42;
     unsigned char immediate_byte[]{0x11, 0x22, 0x33};
     std::uint32_t immediate_receiver[]{0x13579bdfu, 0xaabbccddu};
     std::uint32_t immediate_stack[34]{};

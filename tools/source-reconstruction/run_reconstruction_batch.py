@@ -12,6 +12,7 @@ import sys
 
 import pefile
 
+from checkpoint_recipe import RECIPE_PATHS, validate_recipe
 from compare_bytes import RelocationIndex, compare as compare_body, link_symbols
 from compare_pe import compare as compare_pe, compare_relocations
 from check_reconstruction_lifetime import verify as verify_lifecycle
@@ -541,6 +542,41 @@ def run_batch(tool, recipe, out, cache_dir=None, compiler=None, planned_targets=
     return success
 
 
+def verification_suite(ctest, build, configuration, out):
+    base = [str(ctest), "--test-dir", str(build), "-C", configuration, "-L", "^verification$"]
+    run = [*base, "--output-on-failure", "-j", "1", "--no-tests=error"]
+    tests, error, exit_code = [], None, None
+    with (out / "verification-mode.log").open("wb") as log:
+        try:
+            discovery = subprocess.run([*base, "--show-only=json-v1"], check=True,
+                                       capture_output=True, timeout=60)
+            tests = [row["name"] for row in json.loads(discovery.stdout)["tests"]]
+            if not tests or len(tests) != len(set(tests)):
+                raise ValueError("expected a nonempty set of uniquely labelled Verification Mode tests")
+            exit_code = subprocess.run(run, stdout=log, stderr=subprocess.STDOUT, timeout=240).returncode
+        except (OSError, KeyError, subprocess.SubprocessError, ValueError) as exc:
+            error = str(exc)
+            log.write(error.encode("utf-8", errors="replace"))
+    passed = exit_code == 0 and error is None
+    if not passed:
+        write_json(out / "verification-replay.json", {"argv": run, "cwd": str(Path.cwd()), "exit_code": exit_code,
+                                                      "log": "verification-mode.log", "error": error})
+    return passed, tests
+
+
+def checkpoint_command(spec, variables, report, destination):
+    script = Path(__file__).resolve().with_name("promote_recovered_checkpoint.py")
+    argv = [sys.executable, "-B", str(script), "--batch-report", str(report), "--out", str(destination)]
+    for name in RECIPE_PATHS:
+        if name in spec:
+            argv.extend((f"--{name}", str(resolve(spec[name], variables))))
+    if spec.get("replay-cleanup"):
+        argv.append("--replay-cleanup")
+    if "launches" in spec:
+        argv.extend(("--launches", str(spec["launches"])))
+    return argv
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("tool", "out", "ctest", "build-tree"):
@@ -548,8 +584,19 @@ def main():
     parser.add_argument("recipes", nargs="+", type=Path)
     parser.add_argument("--cache-dir", type=Path)
     parser.add_argument("--checkpoint", type=Path, help="assemble and verify a checkpoint after the batch gates pass")
+    parser.add_argument("--build-config", default="Release", help="CTest configuration (default: Release)")
     args = parser.parse_args()
     out = args.out.resolve()
+    checkpoint_argv = None
+    if args.checkpoint:
+        variables = {"out": str(out), "recipe": str(args.checkpoint.resolve().parent)}
+        variables.update({f"batch_{index}": str(out / f"batch-{index}") for index in range(1, len(args.recipes) + 1)})
+        try:
+            spec = json.loads(args.checkpoint.read_bytes())
+            validate_recipe(spec)
+            checkpoint_argv = checkpoint_command(spec, variables, out / "report.json", out / "checkpoint")
+        except (KeyError, OSError, ValueError) as error:
+            parser.error(f"invalid checkpoint recipe: {error}")
     out.mkdir(parents=True, exist_ok=False)
     cache = args.cache_dir.resolve() if args.cache_dir else None
     compiler = toolchain() if cache else None
@@ -561,56 +608,14 @@ def main():
         path = out / f"batch-{index + 1}"
         passed = run_batch(args.tool.resolve(), recipe.resolve(), path, cache, compiler, targets)
         results.append({"report": str(path.relative_to(out) / "batch-report.json"), "passed": passed})
-    suite_argv = [str(args.ctest), "--test-dir", str(args.build_tree), "--output-on-failure", "-j", "1",
-                  "--no-tests=error", "--repeat", "until-pass:3"]
-    with (out / "verification-mode.log").open("wb") as log:
-        try:
-            suite = subprocess.run(suite_argv, stdout=log, stderr=subprocess.STDOUT, timeout=240)
-            suite_code = suite.returncode
-        except (OSError, subprocess.TimeoutExpired) as error:
-            log.write(str(error).encode("utf-8", errors="replace"))
-            suite_code = None
-    suite_log = (out / "verification-mode.log").read_text(encoding="utf-8", errors="replace")
-    suite_passed = suite_code == 0 and "100% tests passed out of 22" in suite_log
-    if not suite_passed:
-        write_json(out / "verification-replay.json", {"argv": suite_argv, "cwd": str(Path.cwd()),
-                                                     "exit_code": suite_code, "log": "verification-mode.log"})
+    suite_passed, suite_tests = verification_suite(args.ctest, args.build_tree, args.build_config, out)
     report = {"batches": results, "verification_mode_passed": suite_passed,
-              "verification_mode_log": "verification-mode.log"}
+              "verification_mode_log": "verification-mode.log", "verification_mode_tests": suite_tests}
     summary = out / "report.json"
     write_json(summary, report)
     success = suite_passed and all(row["passed"] for row in results)
-    if args.checkpoint and success:
-        spec = json.loads(args.checkpoint.read_bytes())
-        variables = {"out": str(out), "recipe": str(args.checkpoint.resolve().parent)}
-        variables.update({f"batch_{index + 1}": str(out / f"batch-{index + 1}") for index in range(len(results))})
-        script = Path(__file__).resolve().with_name("promote_recovered_checkpoint.py")
-        argv = [sys.executable, "-B", str(script), "--batch-report", str(summary), "--out", str(out / "checkpoint")]
-        for name in ("cmake", "ninja", "startup", "c-initializers", "cpp-initializers", "game-handoff",
-                     "platform-initializer", "lifetime-initializers", "shared-manager-initializer", "clock-initializer",
-                     "object-initializers", "lookup-initializers", "pool-initializers", "bucket-initializers",
-                     "resource-initializers", "registry-initializers", "composite-initializers",
-                     "copy-registry-initializers", "release-crc-initializers", "image-buffer-initializers", "config-initializers",
-                     "tree-pool-initializers", "record-pool-initializers", "registry-variants", "derived-registry",
-                     "startup-reserve-pool", "prime-bucket-table", "inline-registry", "x87-lifecycle",
-                     "value-factory-registry", "startup-triplets", "base-registry-group", "lock-cleanup-startup",
-                     "binding-range-startup", "mixed-frontier-startup", "reset-tree-startup", "paired-pool-startup", "registry-math-startup",
-                     "owned-cell-startup", "composite-manager-startup", "ordered-lock-registry-startup", "triplet-registry-startup",
-                     "pointer-registry-startup", "mixed-pool-registry-startup", "reference-timer-startup", "scalar-registry-startup",
-                     "vc80-string-startup", "repeat-composite-startup", "registry-before-lock-startup", "settings-registry-startup",
-                     "string-cleanup-startup", "registry-triplet-frontier", "game-soot-startup", "event-handoff", "owned-settings-triple", "event-adjacent-registry",
-                     "following-pool-startup", "following-base-rows", "small-startup-pool", "post-small-pool", "post-cleanup-registry",
-                     "deferred-registry-factory", "fallback-string-tree", "nonlinear-registry", "late-registry-vector", "token-list-startup", "after-list-registry", "simd-defaults-startup", "after-simd-registry",
-                     "release-cell-startup", "between-release-first", "between-release-second", "after-release-registry", "collision-startup", "before-collision-registry", "havok-reflection", "registry-bound-factory",
-                     "havok-reflection-mixed", "startup-pools-tls", "tail-startup-lock", "havok-reflection-late", "tail-token-records", "late-deferred-registry-factory", "shared-config-factory",
-                     "original-image", "embedded-image",
-                     "final-startup-scalars", "between-lock-registry", "post-scalar-lock-registry", "havok-member-lookup", "alternate-text-factory", "nested-text-factory", "startup-records-modes", "post-three-slot-registry", "shared-live-registry", "late-startup-token-lock", "post-6330-registry", "post-6570-registry", "shared-post-6570-registry", "token-vector-tail",
-                     "soot-instance-startup", "post-6700-split-registry", "shared-post-6700-registry", "simd-tls-bridge", "expanded-havok-reflection", "expanded-havok-members", "configuration-factory-runtime",
-                     "interleaved-havok-reflection", "expanded-havok-member-storage", "havok-table-handoff", "tls-mutable-handoff", "mixed-type-info-handoff", "havok-shared-patches", "ordered-havok-handoff"):
-            if name in spec:
-                argv.extend((f"--{name}", str(resolve(spec[name], variables))))
-        if spec.get("replay-cleanup") is True:
-            argv.append("--replay-cleanup")
+    if checkpoint_argv and success:
+        argv = checkpoint_argv
         with (out / "checkpoint.log").open("wb") as log:
             try:
                 status = subprocess.run(argv, stdout=log, stderr=subprocess.STDOUT, timeout=400).returncode

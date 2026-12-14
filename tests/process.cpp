@@ -261,6 +261,26 @@ int main(){
 #endif
 try{
     std::cerr<<"process fixture started\n";
+    {
+        const wr::Process runtime([](wr::Cpu&, wr::Memory&, std::uint64_t&) { return false; });
+        for (const auto& [key, entry] : runtime.registered_bridge_imports()) {
+            const auto separator = key.find('!');
+            const auto dll = key.substr(0, separator);
+            const auto name = key.substr(separator + 1);
+            const auto actual = wr::bridge_import(dll, name);
+            CHECK(actual.support == runtime.import_support(dll, name));
+            CHECK(actual.signature == runtime.import_stack_signature(dll, name));
+            const auto method = name.find("::");
+            if (method != std::string::npos) {
+                const auto interface_name = name.substr(0, method);
+                CHECK(wr::has_bridge_com_registration(name) == runtime.has_com_registration(name));
+                CHECK(wr::has_bridge_com_registration(interface_name) == runtime.has_com_registration(interface_name));
+            }
+        }
+        CHECK(wr::bridge_import("KERNEL32.DLL", "GetLastError").support == wr::ImportSupport::function);
+        CHECK(wr::bridge_import("KERNEL32.DLL", "getlasterror").support == wr::ImportSupport::missing);
+        CHECK(!wr::has_bridge_com_registration("IUnknown::NotARealMethod"));
+    }
 #ifdef _WIN32
     for(bool play:{false,true}) {
         wr::ProcessOptions options;
@@ -444,6 +464,29 @@ try{
         CHECK(aligned.memory.load(error,32)==12);
         CHECK(call(aligned,"msvcr80.dll!_aligned_free",{pointer})==0);
         fault([&]{(void)aligned.memory.load(pointer,8);},wr::FaultKind::memory);
+    }
+    {
+        wr::ProcessOptions options;
+        options.play_mode = true;
+        wr::Process aligned(step, options);
+        aligned.load(image());
+        const auto pointer = call(aligned, "msvcr80.dll!_aligned_offset_malloc", {16, 16, 3});
+        const auto neighbor = call(aligned, "msvcr80.dll!_aligned_offset_malloc", {16, 16, 3});
+        const auto reusable = call(aligned, "msvcr80.dll!_aligned_offset_malloc", {96, 16, 3});
+        CHECK(pointer && neighbor && reusable && ((pointer + 3) & 15u) == 0u);
+        aligned.memory.fill(pointer, 16, 0x12);
+        aligned.memory.fill(neighbor, 16, 0x34);
+        aligned.memory.fill(reusable, 96, 0x56);
+        CHECK(call(aligned, "msvcr80.dll!_aligned_free", {reusable}) == 0);
+        CHECK(call(aligned, "msvcr80.dll!_aligned_offset_recalloc", {pointer, 32, 1, 16, 3}) == pointer);
+        CHECK(aligned.memory.load(pointer + 16, 32) == 0);
+        const auto grown = call(aligned, "msvcr80.dll!_aligned_offset_recalloc", {pointer, 96, 1, 16, 3});
+        CHECK(grown == reusable);
+        for (wr::U32 i = 0; i < 96; ++i)
+            CHECK(aligned.memory.load(grown + i, 8) == (i < 16 ? 0x12u : 0u));
+        CHECK(aligned.memory.load(neighbor, 32) == 0x34343434u);
+        CHECK(call(aligned, "msvcr80.dll!_aligned_free", {grown}) == 0);
+        CHECK(call(aligned, "msvcr80.dll!_aligned_free", {neighbor}) == 0);
     }
     {
         wr::Process read_only(step);
@@ -2212,13 +2255,17 @@ try{
             return false;
         };
         const auto img=image();
+        auto helper = image();
+        helper.base = helper.entry = 0x500000u;
+        helper.dll = true;
+        const std::array modules{wr::LiftedImage{"helper.dll", {}, helper}};
         {
             wr::ProcessOptions opts;
             opts.save_snapshot_path=snap_path;
             opts.snapshot_before_api="kernel32.dll!GetCurrentThreadId";
             opts.snapshot_only=true;
             wr::Process p1(step_snap,opts);
-            p1.load(img);
+            p1.load(img, modules);
             p1.memory.store(0x402000u,p1.resolve("kernel32.dll","GetCurrentThreadId"),32);
             CHECK(p1.run()==0u);
             CHECK(std::filesystem::exists(snap_path));
@@ -2226,13 +2273,40 @@ try{
         {
             wr::ProcessOptions opts;
             wr::Process p2(step_snap,opts);
-            p2.load(img);
+            p2.load(img, modules);
             (void)p2.resolve("kernel32.dll","GetCurrentThreadId");
             p2.load_snapshot(snap_path);
             CHECK(p2.memory.load(0x402010u,32)==0x12345678u);
             CHECK(p2.cpu.r[wr::EBX]==0x55aau);
             CHECK(p2.run()==(1u+0x55aau+0x12345678u));
         }
+        const auto reject_identity = [&](const auto& input, const auto& dependencies,
+                                         wr::ProcessOptions options = {}) {
+            wr::Process destination(step_snap, options);
+            destination.load(input, dependencies);
+            destination.cpu.r[wr::EBX] = 0xabcd;
+            destination.memory.store(0x402010u, 0x98989898u, 32);
+            const auto epoch = destination.memory.exec_epoch();
+            bool rejected = false;
+            try {
+                destination.load_snapshot(snap_path);
+            } catch (const std::runtime_error& error) {
+                rejected = std::string_view(error.what()).find("image or load layout does not match") != std::string_view::npos;
+            }
+            CHECK(rejected && destination.memory.exec_epoch() == epoch);
+            CHECK(destination.cpu.r[wr::EBX] == 0xabcdu);
+            CHECK(destination.memory.load(0x402010u, 32) == 0x98989898u);
+        };
+        auto other = img;
+        other.bytes.back() ^= 1;
+        reject_identity(other, modules);
+        auto other_modules = modules;
+        other_modules.front().image.bytes.back() ^= 1;
+        reject_identity(img, other_modules);
+        reject_identity(img, std::span<const wr::LiftedImage>{});
+        wr::ProcessOptions different_layout;
+        different_layout.stack_size += wr::Memory::PAGE;
+        reject_identity(img, modules, different_layout);
         std::filesystem::remove(snap_path,ec);
         // Verify heap slab ownership & bucket metadata survive snapshot restore (sibling slab allocation survives HeapFree)
         {
@@ -2246,16 +2320,165 @@ try{
             const auto a=call(orig,"HeapAlloc",{h,0,32});
             const auto b=call(orig,"HeapAlloc",{h,0,32});
             CHECK(h && a && b && b==a+32u);
+            constexpr wr::U32 large_size = 20000;
+            const auto large = call(orig, "HeapAlloc", {h, 0, large_size});
+            CHECK(large);
+            orig.memory.store(large + large_size - 4, 0x87654321u, 32);
             orig.memory.store(b,0x12345678u,32);
+            const auto aligned_block = call(orig, "msvcr80.dll!_aligned_malloc", {16, 16});
+            CHECK(aligned_block);
+            orig.memory.store(aligned_block, 0xfedcba98u, 32);
+            const auto reserved = call(orig, "VirtualAlloc", {0, 8192, 0x2000, 4});
+            CHECK(reserved);
+            CHECK(call(orig, "VirtualAlloc", {reserved, 4096, 0x1000, 4}) == reserved);
+            const auto fixture = slab_snap.filename().string() + ".bin";
+            const auto fixture_path = slab_snap.parent_path() / fixture;
+            { std::ofstream out(fixture_path, std::ios::binary); out << "ABCDEFGH"; }
+            orig.options.data_root = slab_snap.parent_path();
+            const auto file = call(orig, "CreateFileA", {orig.put_string(fixture), 0x80000000u, 7, 0, 3, 0, 0});
+            CHECK(file != 0xffffffffu);
+            CHECK(call(orig, "SetFilePointer", {file, 3, 0, 0}) == 3);
             orig.save_snapshot(slab_snap);
+            CHECK(call(orig, "CloseHandle", {file}) == 1);
             wr::Process rest(step,popts);
             rest.load(img);
             (void)rest.resolve("kernel32.dll","HeapFree");
             rest.load_snapshot(slab_snap);
             CHECK(rest.memory.load(b,32)==0x12345678u);
+            CHECK(rest.memory.load(aligned_block, 32) == 0xfedcba98u);
+            CHECK(rest.state().crt_aligned_blocks.contains(aligned_block));
+            CHECK(rest.state().virtual_reservations.contains(reserved));
+            CHECK(rest.memory.allocation(reserved).size == 8192);
+            CHECK(rest.memory.load(large + large_size - 4, 32) == 0x87654321u);
+            CHECK(call(rest, "HeapFree", {h, 0, large}) == 1);
             CHECK(call(rest,"HeapFree",{h,0,a})==1u);
             CHECK(rest.memory.load(b,32)==0x12345678u);
             CHECK(call(rest,"HeapFree",{h,0,b})==1u);
+            CHECK(call(rest, "SetFilePointer", {file, 0, 0, 1}) == 3);
+            CHECK(call(rest, "SetFilePointer", {file, 6, 0, 0}) == 6);
+            rest.cpu.r[wr::EBX] = 0xabcdef01u;
+            rest.memory.store(0x402010u, 0x5a5a5a5au, 32);
+            rest.state().crt_onexit.push_back(0x401000u);
+
+            const auto read_snapshot = [](const auto& file_path) {
+                std::ifstream input(file_path, std::ios::binary);
+                CHECK(input);
+                return std::string(std::istreambuf_iterator<char>{input}, {});
+            };
+            const auto malformed = slab_snap.parent_path() / "w2w_process_malformed.w2wsnap";
+            const auto observed = slab_snap.parent_path() / "w2w_process_observed.w2wsnap";
+            rest.save_snapshot(observed);
+            const auto expected = read_snapshot(observed);
+            const auto sealed = read_snapshot(slab_snap);
+            CHECK(sealed.starts_with("W2WPROC5"));
+            constexpr std::size_t identity_size = 64;
+            auto valid = sealed.substr(0, sealed.size() - sizeof(wr::U32));
+            valid.erase(8, identity_size);
+            valid[7] = '3';
+            const auto write_snapshot = [&](std::string_view bytes) {
+                std::ofstream output(malformed, std::ios::binary | std::ios::trunc);
+                output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+                CHECK(output);
+            };
+            const auto reject_snapshot = [&](std::string_view bytes, std::string_view diagnostic = {}) {
+                write_snapshot(bytes);
+                bool rejected = false;
+                try {
+                    rest.load_snapshot(malformed);
+                } catch (const std::runtime_error& error) {
+                    rejected = std::string_view(error.what()).find(diagnostic) != std::string_view::npos;
+                }
+                CHECK(rejected);
+                rest.save_snapshot(observed);
+                CHECK(read_snapshot(observed) == expected);
+            };
+            reject_snapshot(std::string_view(valid).substr(0, 10));
+            reject_snapshot(std::string_view(valid).substr(0, valid.size() - 1));
+
+            const auto reject_metadata = [&](std::string_view message) {
+                orig.save_snapshot(malformed);
+                reject_snapshot(read_snapshot(malformed), message);
+            };
+            // These records are internally well-formed and carry correct CRCs.
+            orig.state().virtual_reservations.insert(reserved + 1);
+            reject_metadata("missing allocation");
+            orig.state().virtual_reservations.erase(reserved + 1);
+            auto& source_heap = orig.state().heaps.at(h);
+            source_heap.free_lists.at(source_heap.block_buckets.at(a)).push_back(a);
+            reject_metadata("invalid Win2Win process snapshot heap slot");
+            source_heap.free_lists.at(source_heap.block_buckets.at(a)).pop_back();
+            source_heap.blocks.at(a) = 33;
+            reject_metadata("invalid Win2Win process snapshot heap slot");
+            source_heap.blocks.at(a) = 32;
+            source_heap.blocks.erase(large);
+            source_heap.blocks.emplace(large + 16, large_size);
+            reject_metadata("missing allocation");
+            source_heap.blocks.erase(large + 16);
+            source_heap.blocks.emplace(large, large_size);
+            auto& metadata = orig.state().crt_aligned_blocks.at(aligned_block);
+            metadata.size = 200;
+            reject_metadata("aligned allocation bounds");
+            metadata.size = 16;
+
+            const auto memory_header = valid.find("W2WSNAP1");
+            CHECK(memory_header != std::string::npos);
+            auto corrupt = sealed;
+            corrupt[8 + identity_size] ^= 1; // First byte of EAX, structurally valid metadata.
+            reject_snapshot(corrupt, "checksum or trailer");
+            corrupt = sealed;
+            corrupt[sealed.size() - sizeof(wr::U32) - 1] ^= 1; // Last committed-page byte.
+            reject_snapshot(corrupt, "checksum or trailer");
+            reject_snapshot(std::string_view(sealed).substr(0, sealed.size() - 1), "checksum or trailer");
+            reject_snapshot(sealed + 'x', "checksum or trailer");
+            reject_snapshot(std::string_view(valid).substr(0, memory_header - 2));
+            const auto file_path_size = fixture_path.u8string().size();
+            const auto file_path_length = memory_header - 3 - 2 * sizeof(wr::U32) -
+                sizeof(std::int64_t) - file_path_size - sizeof(wr::U32);
+            auto short_path = valid.substr(0, file_path_length);
+            short_path.append(sizeof(wr::U32), static_cast<char>(0xff));
+            reject_snapshot(short_path);
+
+            // V2 predates the interpreter fallback counter. The rest of the
+            // heap and file records have the same layout.
+            const auto fallback_offset = 8 + sizeof(orig.cpu.r) + 4 * sizeof(wr::U32) + 1 +
+                sizeof(orig.cpu.fp.bytes) + sizeof(orig.cpu.segment_selectors) +
+                sizeof(orig.last_error) + sizeof(orig.executed_instructions);
+            write_snapshot(valid);
+            rest.load_snapshot(malformed);
+            CHECK(rest.memory.load(b, 32) == 0x12345678u);
+            auto legacy = valid;
+            legacy[7] = '4';
+            const auto v4_crc = wr::crc32(0, std::span(reinterpret_cast<const std::uint8_t*>(legacy.data()), legacy.size()));
+            legacy.append(reinterpret_cast<const char*>(&v4_crc), sizeof(v4_crc));
+            write_snapshot(legacy);
+            rest.load_snapshot(malformed);
+            CHECK(rest.memory.load(b, 32) == 0x12345678u);
+            legacy = valid;
+            legacy[7] = '2';
+            legacy.erase(fallback_offset, sizeof(std::uint64_t));
+            write_snapshot(legacy);
+            rest.load_snapshot(malformed);
+            CHECK(rest.memory.load(b, 32) == 0x12345678u);
+            CHECK(call(rest, "SetFilePointer", {file, 0, 0, 1}) == 3);
+
+            // A snapshot without heaps also shares V1's record layout after
+            // removing the fallback counter.
+            rest.state().heaps.clear();
+            rest.state().crt_aligned_blocks.clear();
+            rest.save_snapshot(observed);
+            legacy = read_snapshot(observed);
+            legacy.resize(legacy.size() - sizeof(wr::U32));
+            legacy.erase(8, identity_size);
+            legacy[7] = '1';
+            legacy.erase(fallback_offset, sizeof(std::uint64_t));
+            write_snapshot(legacy);
+            rest.load_snapshot(malformed);
+            CHECK(rest.memory.load(b, 32) == 0x12345678u);
+            CHECK(call(rest, "SetFilePointer", {file, 0, 0, 1}) == 3);
+            CHECK(call(rest, "CloseHandle", {file}) == 1);
+            std::filesystem::remove(fixture_path, ec);
+            std::filesystem::remove(malformed, ec);
+            std::filesystem::remove(observed, ec);
             std::filesystem::remove(slab_snap,ec);
         }
     }

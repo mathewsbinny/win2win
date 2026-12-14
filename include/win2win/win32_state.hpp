@@ -32,6 +32,8 @@ struct Win32State {
     struct UserApc { U32 callback{}; std::array<U32,4> arguments{}; unsigned count{}; };
     std::map<U32,std::deque<UserApc>> user_apcs;
     struct Heap {
+        static constexpr U32 slab_size = 65536;
+        static constexpr U32 slot_size(std::uint8_t bucket) { return 16u << bucket; }
         U32 maximum{};
         std::map<U32,U32> blocks;
         std::map<U32,std::uint8_t> block_buckets;

@@ -11,6 +11,7 @@ import subprocess
 import pefile
 
 from assemble_recovered_project import assemble
+from checkpoint_recipe import OPTIONAL_RECIPE_PATHS, REQUIRED_RECIPE_PATHS
 
 
 def digest(data):
@@ -396,28 +397,9 @@ def promote(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("out", "cmake", "ninja", "batch-report", "startup", "c-initializers", "cpp-initializers", "game-handoff"):
+    for name in ("out", "batch-report", *REQUIRED_RECIPE_PATHS):
         parser.add_argument(f"--{name}", required=True, type=Path)
-    for name in ("platform-initializer", "lifetime-initializers", "shared-manager-initializer", "clock-initializer",
-                 "object-initializers", "lookup-initializers", "pool-initializers", "bucket-initializers",
-                 "resource-initializers", "registry-initializers", "composite-initializers",
-                 "copy-registry-initializers", "release-crc-initializers", "image-buffer-initializers", "config-initializers",
-                 "tree-pool-initializers", "record-pool-initializers", "registry-variants", "derived-registry",
-                 "startup-reserve-pool", "prime-bucket-table", "inline-registry", "x87-lifecycle",
-                 "value-factory-registry", "startup-triplets", "base-registry-group", "lock-cleanup-startup",
-                 "binding-range-startup", "mixed-frontier-startup", "reset-tree-startup", "paired-pool-startup", "registry-math-startup",
-                 "owned-cell-startup", "composite-manager-startup", "ordered-lock-registry-startup", "triplet-registry-startup",
-                 "pointer-registry-startup", "mixed-pool-registry-startup", "reference-timer-startup", "scalar-registry-startup",
-                 "vc80-string-startup", "repeat-composite-startup", "registry-before-lock-startup", "settings-registry-startup",
-                 "string-cleanup-startup", "registry-triplet-frontier", "game-soot-startup", "event-handoff", "owned-settings-triple", "event-adjacent-registry",
-                 "following-pool-startup", "following-base-rows", "small-startup-pool", "post-small-pool", "post-cleanup-registry",
-                 "deferred-registry-factory", "fallback-string-tree", "nonlinear-registry", "late-registry-vector", "token-list-startup", "after-list-registry", "simd-defaults-startup", "after-simd-registry",
-                 "release-cell-startup", "between-release-first", "between-release-second", "after-release-registry", "collision-startup", "before-collision-registry", "havok-reflection", "registry-bound-factory",
-                 "havok-reflection-mixed", "startup-pools-tls", "tail-startup-lock", "havok-reflection-late", "tail-token-records", "late-deferred-registry-factory", "shared-config-factory",
-                 "original-image", "embedded-image",
-                 "final-startup-scalars", "between-lock-registry", "post-scalar-lock-registry", "havok-member-lookup", "alternate-text-factory", "nested-text-factory", "startup-records-modes", "post-three-slot-registry", "shared-live-registry", "late-startup-token-lock", "post-6330-registry", "post-6570-registry", "shared-post-6570-registry", "token-vector-tail",
-                 "soot-instance-startup", "post-6700-split-registry", "shared-post-6700-registry", "simd-tls-bridge", "expanded-havok-reflection", "expanded-havok-members", "configuration-factory-runtime", "configuration-factory-key-runtime", "game-entry-prefix", "game-runtime-settings", "late-token-bridges", "post-e120-registry", "late-object-startup", "post-array-registry", "late-token-tail", "nav-accessor-group", "kynapse-bank-continuation", "typed-ai-tail", "kynapse-builder", "reused-named-banks", "kynapse-builder-ef30", "late-accessor-tail", "startup-scalar", "kynapse-builder-f330", "extended-accessor-startup", "final-named-banks", "kynapse-builder-fe20", "startup-scalar-pair", "final-registry-late", "post-kynapse-data", "startup-inline-names", "complete-crt-tail", "crt-tls-notification", "real-process-startup", "winmain-instance-gate", "command-options-phase", "argv-descriptor-registration", "policy-bootstrap", "policy-option-lookup", "data-mount", "policy-options", "config-root", "core-config", "policy-wrapper-handoff", "wrapper-checkpoint", "runtime-profile-handoff", "dxgi-adapter-continuation", "window-profile", "defaults-persistence", "second-apply", "package-provider", "heartbeat-core", "core-main", "package-core", "frontend-bootstrap", "live-forced-profile", "early-registry-headers", "frontend-type-ranges", "registry-parent-inventory", "registry-original-order", "registry-original-seal", "local-mount-reacquire", "published-package-mount", "frontend-resource-prefix", "installed-overlay-provider", "secure-profile-prelude", "primary-overlay-publication", "secure-profile-return", "build-overlay-continuation", "normal-profile-return", "derived-config-prefix", "normal-scratch-handoff", "secure-scratch-handoff", "live-config-registry", "secure-config-registry", "forced-secure-registry", "live-game-guid", "live-settings-sequence", "secure-live-settings", "temporary-server", "secure-temporary-server", "startup-settings-tail", "startup-scratch-cleanup", "secure-startup-scratch-cleanup", "ea-jobs-startup", "ea-jobs-backend", "ea-jobs-arrays", "ea-worker-request", "ea-worker-suspended", "ea-startup-registration", "runtime-argv-snapshot", "runtime-argv-format", "runtime-resource-prefix", "runtime-resource-manager-secure", "runtime-resource-manager", "resource-auxiliary-prefix", "resource-read-ahead", "resource-read-ahead-retained", "resource-read-ahead-pair", "resource-job-queue", "resource-database-provider", "resource-manifest-xml", "resource-database-publication", "resource-platform-publication", "resource-async-loader",
-                 "interleaved-havok-reflection", "expanded-havok-member-storage", "havok-table-handoff", "tls-mutable-handoff", "mixed-type-info-handoff", "havok-shared-patches", 'ordered-havok-handoff', 'late-havok-publications', 'late-havok-reflection', 'next-havok-mutable', 'next-havok-reflection', 'terrain-havok-handoff', 'terrain-havok-reflection', 'inherited-havok-members', 'havok-publication-series', 'havok-publication-descriptors', 'post-series-havok-patches', 'post-series-havok-descriptors', 'havok-publication-run-two', 'havok-run-two-descriptors', 'havok-publication-run-three', 'late-havok-distinct', 'havok-run-three-descriptors', 'final-havok-copies', 'final-havok-descriptors', 'simd-spin-startup', 'post-simd-scalar-copies', 'plasma-startup', 'post-c130-registry', 'obstacle-startup', 'unknown-startup', 'post-plasma-registry-continuation', 'late-startup-defaults', 'kynapse-registration', 'named-accessor-startup', 'first-later-registry', 'detached-registry-startup', 'post-5007c0-registry', 'animation-startup', 'post-dee0-registry', 'late-singleton-locks', 'post-physics-registry'):
+    for name in OPTIONAL_RECIPE_PATHS:
         parser.add_argument(f"--{name}", type=Path)
     parser.add_argument("--replay-cleanup", action="store_true")
     parser.add_argument("--launches", type=int, default=5)

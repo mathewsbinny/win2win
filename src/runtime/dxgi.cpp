@@ -218,11 +218,11 @@ class Dxgi {
     }
 
     U32 create(U32 identifier,U32 output) {
-        if(!identifier || !output)return E_POINTER;
+        if(!identifier || !output)return U32(E_POINTER);
         p.memory.check(output,4,Memory::Write);
         const auto iid=guid(identifier);
         p.memory.store(output,0,32);
-        if(!IsEqualGUID(iid,IID_IDXGIFactory))return E_NOINTERFACE;
+        if(!IsEqualGUID(iid,IID_IDXGIFactory))return U32(E_NOINTERFACE);
         IDXGIFactory* factory=nullptr;
         const auto status=::CreateDXGIFactory(IID_IDXGIFactory,reinterpret_cast<void**>(&factory));
         Native host(factory);
@@ -231,7 +231,7 @@ class Dxgi {
     }
 
     U32 query(const Object& object,U32 token,U32 identifier,U32 output) {
-        if(!identifier || !output)return E_POINTER;
+        if(!identifier || !output)return U32(E_POINTER);
         p.memory.check(output,4,Memory::Write);
         const auto iid=guid(identifier);
         p.memory.store(output,0,32);
@@ -239,7 +239,7 @@ class Dxgi {
             object.kind==Kind::adapter?IID_IDXGIAdapter:
             object.kind==Kind::output?IID_IDXGIOutput:IID_IDXGISwapChain;
         if(!IsEqualGUID(iid,concrete) && !IsEqualGUID(iid,IID_IDXGIObject) &&
-           !IsEqualGUID(iid,IID_IUnknown))return E_NOINTERFACE;
+           !IsEqualGUID(iid,IID_IUnknown))return U32(E_NOINTERFACE);
         auto& owned=objects.at(token);
         owned.host->AddRef();
         ++owned.references;
@@ -248,7 +248,7 @@ class Dxgi {
     }
 
     U32 enumerate(IDXGIFactory& factory,U32 index,U32 output) {
-        if(!output)return DXGI_ERROR_INVALID_CALL;
+        if(!output)return U32(DXGI_ERROR_INVALID_CALL);
         p.memory.store(output,0,32);
         IDXGIAdapter* adapter=nullptr;
         const auto status=factory.EnumAdapters(index,&adapter);
@@ -258,7 +258,7 @@ class Dxgi {
     }
 
     U32 describe(IDXGIAdapter& adapter,U32 output) {
-        if(!output)return E_INVALIDARG;
+        if(!output)return U32(E_INVALIDARG);
         constexpr std::size_t guest_size=292;
         p.memory.check(output,guest_size,Memory::Write);
         DXGI_ADAPTER_DESC description{};
@@ -283,7 +283,7 @@ class Dxgi {
     }
 
     U32 enumerate_output(IDXGIAdapter& adapter,U32 index,U32 output) {
-        if(!output)return DXGI_ERROR_INVALID_CALL;
+        if(!output)return U32(DXGI_ERROR_INVALID_CALL);
         p.memory.store(output,0,32);
         IDXGIOutput* display=nullptr;
         const auto status=adapter.EnumOutputs(index,&display);
@@ -305,7 +305,7 @@ class Dxgi {
     }
 
     U32 describe_output(IDXGIOutput& display,U32 output) {
-        if(!output)return DXGI_ERROR_INVALID_CALL;
+        if(!output)return U32(DXGI_ERROR_INVALID_CALL);
         constexpr std::size_t guest_size=92;
         p.memory.check(output,guest_size,Memory::Write);
         DXGI_OUTPUT_DESC description{};
@@ -329,7 +329,7 @@ class Dxgi {
         const auto flags=p.argument(2);
         const auto count_address=p.argument(3);
         const auto output=p.argument(4);
-        if(!count_address)return DXGI_ERROR_INVALID_CALL;
+        if(!count_address)return U32(DXGI_ERROR_INVALID_CALL);
         p.memory.check(count_address,4,Memory::Write);
         UINT count=p.memory.load(count_address,32);
         if(!output) {
@@ -355,9 +355,9 @@ class Dxgi {
         const auto requested=p.argument(1);
         const auto output=p.argument(2);
         const auto device=p.argument(3);
-        if(!requested || !output)return DXGI_ERROR_INVALID_CALL;
+        if(!requested || !output)return U32(DXGI_ERROR_INVALID_CALL);
         auto* native=device?find_device(device):nullptr;
-        if(device && !native)return DXGI_ERROR_INVALID_CALL;
+        if(device && !native)return U32(DXGI_ERROR_INVALID_CALL);
         DXGI_MODE_DESC request{},selected{};
         p.memory.copy_out(requested,std::span(reinterpret_cast<std::uint8_t*>(&request),sizeof(request)));
         p.memory.check(output,sizeof(selected),Memory::Write);
@@ -374,7 +374,7 @@ class Dxgi {
     U32 associate(IDXGIFactory& factory) {
         const auto token=p.argument(1);
         const auto hwnd=token?window(token):nullptr;
-        if(token && !hwnd)return DXGI_ERROR_INVALID_CALL;
+        if(token && !hwnd)return U32(DXGI_ERROR_INVALID_CALL);
         return factory.MakeWindowAssociation(hwnd,p.argument(2));
     }
 
@@ -382,9 +382,9 @@ class Dxgi {
         const auto device=p.argument(1);
         const auto input=p.argument(2);
         const auto output=p.argument(3);
-        if(!input || !output)return DXGI_ERROR_INVALID_CALL;
+        if(!input || !output)return U32(DXGI_ERROR_INVALID_CALL);
         auto* host_device=find_device(device);
-        if(!host_device)return DXGI_ERROR_INVALID_CALL;
+        if(!host_device)return U32(DXGI_ERROR_INVALID_CALL);
         p.memory.check(output,4,Memory::Write);
         struct GuestDesc {
             DXGI_MODE_DESC mode;
@@ -394,7 +394,7 @@ class Dxgi {
         static_assert(sizeof(guest)==60);
         p.memory.copy_out(input,std::span(reinterpret_cast<std::uint8_t*>(&guest),sizeof(guest)));
         const auto hwnd=window(guest.window);
-        if(!hwnd)return DXGI_ERROR_INVALID_CALL;
+        if(!hwnd)return U32(DXGI_ERROR_INVALID_CALL);
         DXGI_SWAP_CHAIN_DESC description{guest.mode,guest.sample,guest.usage,guest.buffers,hwnd,
                                          BOOL(guest.windowed),DXGI_SWAP_EFFECT(guest.effect),guest.flags};
         IDXGISwapChain* chain=nullptr;
@@ -412,11 +412,11 @@ class Dxgi {
     U32 back_buffer(IDXGISwapChain& chain) {
         const auto output=p.argument(3);
         const auto identifier=p.argument(2);
-        if(!identifier || !output)return DXGI_ERROR_INVALID_CALL;
+        if(!identifier || !output)return U32(DXGI_ERROR_INVALID_CALL);
         p.memory.check(output,4,Memory::Write);
         const auto iid=guid(identifier);
         p.memory.store(output,0,32);
-        if(!IsEqualGUID(iid,__uuidof(ID3D11Texture2D)))return E_NOINTERFACE;
+        if(!IsEqualGUID(iid,__uuidof(ID3D11Texture2D)))return U32(E_NOINTERFACE);
         ID3D11Texture2D* texture=nullptr;
         const auto status=chain.GetBuffer(p.argument(1),iid,reinterpret_cast<void**>(&texture));
         Native host(texture);
@@ -442,7 +442,7 @@ class Dxgi {
 
     U32 swap_desc(const Object& object,IDXGISwapChain& chain) {
         const auto output=p.argument(1);
-        if(!output)return DXGI_ERROR_INVALID_CALL;
+        if(!output)return U32(DXGI_ERROR_INVALID_CALL);
         p.memory.check(output,60,Memory::Write);
         DXGI_SWAP_CHAIN_DESC desc{};
         const auto status=chain.GetDesc(&desc);
@@ -476,7 +476,7 @@ class Dxgi {
         case 10: {
             const auto token=p.argument(2);
             const auto display=objects.find(token);
-            if(token && (display==objects.end() || display->second.kind!=Kind::output))return DXGI_ERROR_INVALID_CALL;
+            if(token && (display==objects.end() || display->second.kind!=Kind::output))return U32(DXGI_ERROR_INVALID_CALL);
             auto* target=token?static_cast<IDXGIOutput*>(display->second.host.get()):nullptr;
             const auto status=chain.SetFullscreenState(p.argument(1)!=0,target);
             check_gui_callback_failure(*p.gui());
@@ -487,7 +487,7 @@ class Dxgi {
         case 13:return chain.ResizeBuffers(p.argument(1),p.argument(2),p.argument(3),
                                            DXGI_FORMAT(p.argument(4)),p.argument(5));
         case 14: {
-            if(!p.argument(1))return DXGI_ERROR_INVALID_CALL;
+            if(!p.argument(1))return U32(DXGI_ERROR_INVALID_CALL);
             DXGI_MODE_DESC desc{};
             p.memory.copy_out(p.argument(1),std::span(reinterpret_cast<std::uint8_t*>(&desc),sizeof(desc)));
             const auto status=chain.ResizeTarget(&desc);
@@ -496,7 +496,7 @@ class Dxgi {
         }
         case 15: {
             const auto output=p.argument(1);
-            if(!output)return DXGI_ERROR_INVALID_CALL;
+            if(!output)return U32(DXGI_ERROR_INVALID_CALL);
             p.memory.check(output,4,Memory::Write);
             IDXGIOutput* display=nullptr;
             const auto status=chain.GetContainingOutput(&display);
@@ -506,7 +506,7 @@ class Dxgi {
         }
         case 17: {
             const auto output=p.argument(1);
-            if(!output)return DXGI_ERROR_INVALID_CALL;
+            if(!output)return U32(DXGI_ERROR_INVALID_CALL);
             p.memory.check(output,4,Memory::Write);
             UINT count=0;
             const auto status=chain.GetLastPresentCount(&count);

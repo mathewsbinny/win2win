@@ -3,8 +3,14 @@ project(Win2Win VERSION 0.2.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-option(WIN2WIN_SANITIZERS "Enable address and undefined-behavior sanitizers" OFF)
+option(WIN2WIN_SANITIZERS "Enable AddressSanitizer (and UBSan on GCC/Clang outside MSVC mode)" OFF)
+include(cmake/MSVCAddressSanitizer.cmake)
 option(WIN2WIN_HW_FAULT_MEM "Use OS VirtualProtect + SEH hardware-faulted FlatMem" OFF)
+option(WIN2WIN_RUNTIME_WINHTTP "Include the Windows WinHTTP guest runtime module" ON)
+option(WIN2WIN_RUNTIME_IPHELPER "Include the Windows IP Helper guest runtime module" ON)
+option(WIN2WIN_RUNTIME_NETBIOS "Include the Windows NetBIOS guest runtime module" ON)
+option(WIN2WIN_RUNTIME_WAVEAUDIO "Include the Windows WaveAudio guest runtime module" ON)
+option(WIN2WIN_RUNTIME_DIRECTSOUND "Include the Windows DirectSound guest runtime module" ON)
 set(ZYDIS_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 set(ZYDIS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(ZYDIS_BUILD_DOXYGEN OFF CACHE BOOL "" FORCE)
@@ -29,7 +35,8 @@ if(CMAKE_CROSSCOMPILING AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
   set(WR_FP_GENERATOR "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_fp_asm.py")
   set(WR_FP_GENERATOR_DEPS
     "${CMAKE_CURRENT_SOURCE_DIR}/tools/generate_fp_asm.py"
-    "${CMAKE_CURRENT_SOURCE_DIR}/tools/sse_recipes.py")
+    "${CMAKE_CURRENT_SOURCE_DIR}/tools/fp_recipes.def"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tools/fp_helper_wrapper.def")
 else()
   add_executable(win2win_fp_generator EXCLUDE_FROM_ALL tools/generate_fp_asm.cpp)
   set(WR_FP_GENERATOR win2win_fp_generator)
@@ -48,7 +55,7 @@ else()
   add_library(win2win_native STATIC "${WR_FP_OUT}/x87_helpers.S")
 endif()
 set_target_properties(win2win_native PROPERTIES POSITION_INDEPENDENT_CODE ON)
-add_library(win2win_core src/pe.cpp src/pe_modules.cpp src/resources.cpp src/x86.cpp src/call_summary.cpp src/cfg.cpp src/indirect.cpp src/indirect_batch.cpp src/lift.cpp src/compiled.cpp src/memory_arena.cpp)
+add_library(win2win_core src/pe.cpp src/pe_modules.cpp src/resources.cpp src/x86.cpp src/call_summary.cpp src/cfg.cpp src/indirect.cpp src/indirect_batch.cpp src/lift.cpp src/compiled.cpp src/memory_arena.cpp src/memory_snapshot.cpp)
 target_include_directories(win2win_core PUBLIC include)
 target_link_libraries(win2win_core PUBLIC Zydis)
 if(MSVC)
@@ -65,24 +72,86 @@ if(MSVC)
       "$<$<COMPILE_LANGUAGE:CXX>:/EHsc>"
       "$<$<COMPILE_LANGUAGE:CXX>:/we4530>")
   endif()
-  target_compile_options(win2win_core PRIVATE /W4 /permissive-)
+  # Keep diagnostics private to owned code. Reject implicit value changes and
+  # shadowing in the runtime and compiler without treating SDK deprecations as errors.
+  set(WR_PROJECT_WARNINGS /W4 /permissive- /we4244 /we4245 /we4267 /we4456 /we4457 /we4458 /we4459)
 else()
-  target_compile_options(win2win_core PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+  set(WR_PROJECT_WARNINGS -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
 endif()
-if(WIN2WIN_SANITIZERS AND NOT MSVC)
-  target_compile_options(win2win_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
-  target_link_options(win2win_core PUBLIC -fsanitize=address,undefined)
+target_compile_options(win2win_core PRIVATE ${WR_PROJECT_WARNINGS})
+if(WIN2WIN_SANITIZERS)
+  if(MSVC)
+    set(WR_ASAN_COMPILE "$<$<COMPILE_LANGUAGE:C,CXX>:/fsanitize=address;/Zi>")
+    set(WR_ASAN_LINK /INCREMENTAL:NO /DEBUG)
+    target_compile_options(win2win_core PUBLIC "${WR_ASAN_COMPILE}")
+    target_link_options(win2win_core PUBLIC ${WR_ASAN_LINK})
+    foreach(decoder Zydis Zycore)
+      if(TARGET ${decoder})
+        get_target_property(decoder_imported ${decoder} IMPORTED)
+        if(NOT decoder_imported)
+          target_compile_options(${decoder} PRIVATE "${WR_ASAN_COMPILE}")
+          target_link_options(${decoder} PRIVATE ${WR_ASAN_LINK})
+        endif()
+      endif()
+    endforeach()
+  else()
+    target_compile_options(win2win_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(win2win_core PUBLIC -fsanitize=address,undefined)
+  endif()
 endif()
-add_library(win2win_guest src/runtime/process.cpp src/runtime/win32.cpp src/runtime/win32_files.cpp src/runtime/win32_sync.cpp src/runtime/win32_threads.cpp src/runtime/win32_crt.cpp src/runtime/gui.cpp src/runtime/directdraw.cpp src/runtime/direct3d9.cpp src/runtime/direct3d11.cpp src/runtime/dxgi.cpp src/runtime/registry.cpp src/runtime/waveaudio.cpp src/runtime/winsock.cpp src/runtime/winhttp.cpp src/runtime/iphelper.cpp src/runtime/netbios.cpp src/runtime/xinput.cpp src/runtime/ole.cpp src/runtime/d3dx9_math.cpp src/runtime/common_controls.cpp src/runtime/d3d_reflect.cpp src/runtime/d3dx_textures.cpp src/runtime/d3dx11_compile.cpp src/runtime/directinput8.cpp src/runtime/directsound.cpp)
+add_library(win2win_guest src/runtime/process.cpp src/runtime/process_snapshot.cpp src/runtime/win32.cpp src/runtime/win32_files.cpp src/runtime/win32_sync.cpp src/runtime/win32_threads.cpp src/runtime/win32_crt.cpp src/runtime/gui.cpp src/runtime/directdraw.cpp src/runtime/direct3d9.cpp src/runtime/direct3d11.cpp src/runtime/dxgi.cpp src/runtime/registry.cpp src/runtime/winsock.cpp src/runtime/xinput.cpp src/runtime/ole.cpp src/runtime/d3dx9_math.cpp src/runtime/common_controls.cpp src/runtime/d3d_reflect.cpp src/runtime/d3dx_textures.cpp src/runtime/d3dx11_compile.cpp src/runtime/directinput8.cpp)
 find_package(Threads REQUIRED)
 target_sources(win2win_guest PRIVATE src/runtime/file_overlap.cpp src/runtime/diagnostics.cpp src/runtime/interpreter.cpp src/runtime/hotspots.cpp)
 target_include_directories(win2win_guest PRIVATE "${WR_FP_OUT}")
+target_compile_options(win2win_guest PRIVATE ${WR_PROJECT_WARNINGS})
 target_link_libraries(win2win_guest PUBLIC win2win_core win2win_native PRIVATE Threads::Threads)
 if(WIN32)
-  target_link_libraries(win2win_guest PUBLIC user32 comdlg32 gdi32 gdiplus ole32 opengl32 ddraw d3d9 dxgi dxguid uuid dinput8 advapi32 winmm ws2_32 winhttp iphlpapi msimg32)
+  target_link_libraries(win2win_guest PUBLIC user32 comdlg32 gdi32 gdiplus ole32 opengl32 ddraw d3d9 dxgi dxguid uuid dinput8 advapi32 ws2_32 msimg32)
 endif()
+function(win2win_add_windows_runtime target option source)
+  if(NOT WIN32 OR NOT ${option})
+    return()
+  endif()
+  add_library(${target} OBJECT ${source})
+  target_link_libraries(${target} PRIVATE win2win_core)
+  target_compile_options(${target} PRIVATE ${WR_PROJECT_WARNINGS})
+  target_sources(win2win_guest PRIVATE $<TARGET_OBJECTS:${target}>)
+  if(ARGN)
+    target_link_libraries(win2win_guest PRIVATE ${ARGN})
+  endif()
+  # Keep module toggles out of unrelated runtime compile commands.
+  set_property(SOURCE src/runtime/process.cpp src/runtime/process_snapshot.cpp
+    APPEND PROPERTY COMPILE_DEFINITIONS ${option}=1)
+endfunction()
+win2win_add_windows_runtime(win2win_rt_winhttp WIN2WIN_RUNTIME_WINHTTP src/runtime/winhttp.cpp winhttp)
+win2win_add_windows_runtime(win2win_rt_iphelper WIN2WIN_RUNTIME_IPHELPER src/runtime/iphelper.cpp iphlpapi)
+win2win_add_windows_runtime(win2win_rt_netbios WIN2WIN_RUNTIME_NETBIOS src/runtime/netbios.cpp)
+win2win_add_windows_runtime(win2win_rt_waveaudio WIN2WIN_RUNTIME_WAVEAUDIO src/runtime/waveaudio.cpp winmm)
+win2win_add_windows_runtime(win2win_rt_directsound WIN2WIN_RUNTIME_DIRECTSOUND src/runtime/directsound.cpp)
+# The CLI uses only metadata from the default runtime registrations.
+# Cross-builds without an emulator query the target registry at runtime.
+if(CMAKE_CROSSCOMPILING AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
+  add_library(win2win_import_catalog STATIC src/import_catalog_runtime.cpp)
+  target_link_libraries(win2win_import_catalog PRIVATE win2win_guest)
+else()
+  add_executable(win2win_import_catalog_generator EXCLUDE_FROM_ALL tools/generate_import_catalog.cpp)
+  target_link_libraries(win2win_import_catalog_generator PRIVATE win2win_guest)
+  set(WR_IMPORT_CATALOG_DIR "${CMAKE_CURRENT_BINARY_DIR}/import-catalog/$<CONFIG>")
+  set(WR_IMPORT_CATALOG "${WR_IMPORT_CATALOG_DIR}/import_catalog_entries.inc")
+  add_custom_command(
+    OUTPUT "${WR_IMPORT_CATALOG}"
+    COMMAND win2win_import_catalog_generator "${WR_IMPORT_CATALOG}"
+    DEPENDS win2win_import_catalog_generator
+    VERBATIM)
+  add_library(win2win_import_catalog STATIC src/import_catalog.cpp "${WR_IMPORT_CATALOG}")
+  target_include_directories(win2win_import_catalog PRIVATE "${WR_IMPORT_CATALOG_DIR}")
+  if(MSVC AND WIN2WIN_SANITIZERS)
+    target_compile_options(win2win_import_catalog PRIVATE "${WR_ASAN_COMPILE}")
+  endif()
+endif()
+target_include_directories(win2win_import_catalog PUBLIC include)
 add_executable(win2win src/main.cpp)
-target_link_libraries(win2win PRIVATE win2win_guest)
+target_link_libraries(win2win PRIVATE win2win_core win2win_import_catalog)
 include(CTest)
 if(BUILD_TESTING)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -127,15 +196,23 @@ if(BUILD_TESTING)
   target_link_libraries(win2win_nls_tests PRIVATE win2win_guest)
   add_test(NAME nls COMMAND win2win_nls_tests)
   add_executable(win2win_process_tests tests/process.cpp)
-  target_link_libraries(win2win_process_tests PRIVATE win2win_guest)
+  target_link_libraries(win2win_process_tests PRIVATE win2win_guest win2win_import_catalog)
   add_test(NAME process COMMAND win2win_process_tests)
   add_executable(win2win_helper_tls_tests tests/helper_tls.cpp)
   target_link_libraries(win2win_helper_tls_tests PRIVATE win2win_guest)
   add_test(NAME helper_tls COMMAND win2win_helper_tls_tests)
   add_executable(win2win_runtime_tests tests/runtime.cpp)
   target_link_libraries(win2win_runtime_tests PRIVATE win2win_core Threads::Threads)
+  if(WIN32)
+    add_library(win2win_epoch_writer SHARED tests/epoch_writer.cpp)
+    target_link_libraries(win2win_epoch_writer PRIVATE win2win_core)
+    target_link_libraries(win2win_runtime_tests PRIVATE win2win_epoch_writer)
+  endif()
   add_test(NAME runtime COMMAND win2win_runtime_tests)
   add_test(NAME frontend COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/frontend.py $<TARGET_FILE:win2win>)
+  # Keep the default acceptance gate separate from opt-in conformance tests.
+  get_property(WIN2WIN_VERIFICATION_TESTS DIRECTORY PROPERTY TESTS)
+  set_property(TEST ${WIN2WIN_VERIFICATION_TESTS} PROPERTY LABELS verification)
 endif()
 option(WIN2WIN_CONFORMANCE "Compile translated fixtures and compare with external Unicorn" OFF)
 if(BUILD_TESTING AND WIN2WIN_CONFORMANCE)
@@ -215,10 +292,12 @@ if(BUILD_TESTING AND WIN2WIN_CONFORMANCE)
       --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
       --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/d3dx9_export_program)
     set_tests_properties(d3dx9_export_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
-    add_test(NAME directsound_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/directsound_program.py
-      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
-      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/directsound_program)
-    set_tests_properties(directsound_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    if(WIN2WIN_RUNTIME_DIRECTSOUND)
+      add_test(NAME directsound_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/directsound_program.py
+        --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+        --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/directsound_program)
+      set_tests_properties(directsound_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    endif()
     add_test(NAME d3d_reflect_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/d3d_reflect_program.py
       --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
       --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/d3d_reflect_program)
@@ -243,10 +322,12 @@ if(BUILD_TESTING AND WIN2WIN_CONFORMANCE)
       --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
       --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/bundle_diagnostics_program)
     set_tests_properties(bundle_diagnostics_program PROPERTIES TIMEOUT 120)
-    add_test(NAME netbios_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/netbios_program.py
-      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
-      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/netbios_program)
-    set_tests_properties(netbios_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    if(WIN2WIN_RUNTIME_NETBIOS)
+      add_test(NAME netbios_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/netbios_program.py
+        --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+        --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/netbios_program)
+      set_tests_properties(netbios_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    endif()
     add_test(NAME d3dx_modern_texture_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/d3dx_modern_texture_program.py
       --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
       --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/d3dx_modern_texture_program)
@@ -283,20 +364,22 @@ if(BUILD_TESTING AND WIN2WIN_CONFORMANCE)
       --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
       --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/d3dx9_half_program)
     set_tests_properties(d3dx9_half_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
-    add_test(NAME waveout_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/waveaudio_program.py
-      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
-      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/waveout_program)
-    add_test(NAME wavein_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/waveaudio_program.py
-      --mode capture --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
-      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/wavein_program)
-    add_test(NAME waveaudio_loopback COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/waveaudio_program.py
-      --mode loopback --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
-      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/waveaudio_loopback)
-    add_test(NAME waveaudio_callbacks COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/waveaudio_program.py
-      --mode callbacks --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
-      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/waveaudio_callbacks)
-    set_tests_properties(waveout_program wavein_program waveaudio_loopback waveaudio_callbacks
-      PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    if(WIN2WIN_RUNTIME_WAVEAUDIO)
+      add_test(NAME waveout_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/waveaudio_program.py
+        --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+        --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/waveout_program)
+      add_test(NAME wavein_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/waveaudio_program.py
+        --mode capture --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+        --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/wavein_program)
+      add_test(NAME waveaudio_loopback COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/waveaudio_program.py
+        --mode loopback --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+        --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/waveaudio_loopback)
+      add_test(NAME waveaudio_callbacks COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/waveaudio_program.py
+        --mode callbacks --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+        --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/waveaudio_callbacks)
+      set_tests_properties(waveout_program wavein_program waveaudio_loopback waveaudio_callbacks
+        PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    endif()
     add_test(NAME winsock_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/winsock_program.py
       --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
       --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/winsock_program)
@@ -518,22 +601,26 @@ if(BUILD_TESTING AND WIN2WIN_CONFORMANCE)
       --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
       --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/wait_fault_program)
     set_tests_properties(wait_fault_program PROPERTIES TIMEOUT 360)
-    add_test(NAME winhttp_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/winhttp_program.py
-      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
-      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/winhttp_program)
-    set_tests_properties(winhttp_program PROPERTIES TIMEOUT 360)
-    add_test(NAME winhttp_callback_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/winhttp_program.py
-      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
-      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/winhttp_callback_program --callbacks)
-    set_tests_properties(winhttp_callback_program PROPERTIES TIMEOUT 360)
+    if(WIN2WIN_RUNTIME_WINHTTP)
+      add_test(NAME winhttp_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/winhttp_program.py
+        --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+        --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/winhttp_program)
+      set_tests_properties(winhttp_program PROPERTIES TIMEOUT 360)
+      add_test(NAME winhttp_callback_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/winhttp_program.py
+        --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+        --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/winhttp_callback_program --callbacks)
+      set_tests_properties(winhttp_callback_program PROPERTIES TIMEOUT 360)
+    endif()
     add_test(NAME shell_compat_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/shell_compat_program.py
       --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
       --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/shell_compat_program)
     set_tests_properties(shell_compat_program PROPERTIES TIMEOUT 360)
-    add_test(NAME iphelper_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/iphelper_program.py
-      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
-      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/iphelper_program)
-    set_tests_properties(iphelper_program PROPERTIES TIMEOUT 360)
+    if(WIN2WIN_RUNTIME_IPHELPER)
+      add_test(NAME iphelper_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/iphelper_program.py
+        --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+        --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/iphelper_program)
+      set_tests_properties(iphelper_program PROPERTIES TIMEOUT 360)
+    endif()
     add_test(NAME xinput_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/xinput_program.py
       --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
       --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/xinput_program)

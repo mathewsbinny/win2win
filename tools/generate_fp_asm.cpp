@@ -4,6 +4,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -13,10 +14,19 @@
 namespace {
 enum class Format { gas, gas_win64, masm };
 using Bytes = std::vector<unsigned>;
-constexpr std::array mmx_ops{0x60u, 0x61u, 0x62u, 0x65u, 0x67u, 0x68u, 0x69u, 0x6au, 0x6bu,
-                             0x6eu, 0x6fu, 0x7eu, 0x7fu, 0xd1u, 0xd2u, 0xd3u, 0xd5u, 0xd8u,
-                             0xd9u, 0xdbu, 0xe1u, 0xe2u, 0xe5u, 0xebu, 0xedu, 0xefu, 0xf1u,
-                             0xf2u, 0xf3u, 0xf9u, 0xfau, 0xfdu, 0xfeu};
+struct MmxRecipe {
+    unsigned opcode;
+    bool register_forms;
+    bool dispatch;
+};
+
+constexpr MmxRecipe mmx_recipes[] = {
+#define WR_FP_SSE(...)
+#define WR_FP_MMX(opcode, register_forms, dispatch) {opcode, register_forms, dispatch},
+#include "fp_recipes.def"
+#undef WR_FP_MMX
+#undef WR_FP_SSE
+};
 
 std::string helper_name(std::string_view family, unsigned opcode, char form, unsigned operand) {
     return "wr_" + std::string(family) + "_" + std::to_string(opcode) + "_" + form +
@@ -42,44 +52,38 @@ void write_bytes(std::ostream& out, const Bytes& bytes, bool masm) {
     out << '\n';
 }
 
-void write_helper(std::ostream& out, Format format, const std::string& name, const Bytes& code) {
+std::string helper_wrapper(Format format) {
+    std::ostringstream text;
     const bool masm = format == Format::masm;
-    const bool win64 = format != Format::gas;
-    if (masm)
-        out << "PUBLIC " << name << '\n' << name << " PROC FRAME\n";
-    else {
-        out << ".globl " << name << '\n';
-        if (win64)
-            out << ".seh_proc " << name << '\n';
-        else
-            out << ".type " << name << ", @function\n";
-        out << name << ":\n";
-    }
-    // R10, R11, and R9 are volatile under both x64 calling conventions.
-    out << (win64 ? "mov r10, rcx\nmov r11, rdx\nmov r9, r8\n"
-                  : "mov r10, rdi\nmov r11, rsi\nmov r9, rdx\n")
-        << "sub rsp, 520\n";
-    if (masm)
-        out << ".allocstack 520\n.endprolog\n";
-    else if (win64)
-        out << ".seh_stackalloc 520\n.seh_endprologue\n";
+#define WR_FP_FORMAT(sysv, win64, masm_text) \
+    text << (masm ? masm_text : format == Format::gas_win64 ? win64 : sysv);
+#define WR_FP_COMMON(line) text << line;
+#define WR_FP_BYTES(...) write_bytes(text, {__VA_ARGS__}, masm);
+#include "fp_helper_wrapper.def"
+#undef WR_FP_BYTES
+#undef WR_FP_COMMON
+#undef WR_FP_FORMAT
+    return std::move(text).str();
+}
 
-    write_bytes(out, {0x48, 0x0f, 0xae, 0x04, 0x24}, masm); // FXSAVE64 [RSP]
-    write_bytes(out, {0x49, 0x0f, 0xae, 0x0a}, masm);       // FXRSTOR64 [R10]
-    out << "pushfq\npop rax\n"
-        << (masm ? "and eax, 0FFFFF72Ah\n" : "and eax, 0xfffff72a\n") << "mov ecx, DWORD PTR [r9]\n"
-        << (masm ? "and ecx, 08D5h\n" : "and ecx, 0x8d5\n") << "or eax, ecx\npush rax\npopfq\n";
-    write_bytes(out, code, masm);
-    out << "pushfq\npop rax\nmov DWORD PTR [r9], eax\n";
-    write_bytes(out, {0x49, 0x0f, 0xae, 0x02}, masm);       // FXSAVE64 [R10]
-    write_bytes(out, {0x48, 0x0f, 0xae, 0x0c, 0x24}, masm); // FXRSTOR64 [RSP]
-    out << "add rsp, 520\nret\n";
-    if (masm)
-        out << name << " ENDP\n";
-    else if (win64)
-        out << ".seh_endproc\n";
-    else
-        out << ".size " << name << ", .-" << name << '\n';
+void write_helper(std::ostream& out, Format format, std::string_view wrapper,
+                  const std::string& name, const Bytes& code) {
+    while (!wrapper.empty()) {
+        const auto next = wrapper.find('{');
+        out << wrapper.substr(0, next);
+        if (next == std::string_view::npos)
+            return;
+        wrapper.remove_prefix(next);
+        if (wrapper.starts_with("{symbol}")) {
+            out << name;
+            wrapper.remove_prefix(std::string_view("{symbol}").size());
+        } else if (wrapper.starts_with("{instruction}")) {
+            write_bytes(out, code, format == Format::masm);
+            wrapper.remove_prefix(std::string_view("{instruction}").size());
+        } else {
+            throw std::runtime_error("unknown floating-point helper placeholder");
+        }
+    }
 }
 
 auto sse_recipes() {
@@ -88,26 +92,20 @@ auto sse_recipes() {
         for (auto opcode : opcodes)
             recipes.emplace(prefix, opcode);
     };
-    for (unsigned prefix : {0u, 0x66u, 0xf2u, 0xf3u})
-        add(prefix, {0x10, 0x11, 0x51, 0x58, 0x59, 0x5a, 0x5c, 0x5d, 0x5e, 0x5f});
-    for (unsigned prefix : {0u, 0x66u})
-        add(prefix, {0x28, 0x29, 0x2e, 0x2f, 0x54, 0x55, 0x56, 0x57, 0x5b});
-    add(0xf3, {0x52, 0x53, 0x5b, 0x6f, 0x7f, 0xe6});
-    add(0, {0x14, 0x15, 0x52, 0x53});
-    add(0x66,
-        {0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6f,
-         0x74, 0x75, 0x76, 0x7f, 0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd,
-         0xde, 0xdf, 0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe8, 0xe9, 0xea, 0xeb, 0xec, 0xed,
-         0xee, 0xef, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe});
-    add(0xf2, {0xe6});
+#define WR_FP_SSE(prefix, ...) add(prefix, {__VA_ARGS__});
+#define WR_FP_MMX(...)
+#include "fp_recipes.def"
+#undef WR_FP_MMX
+#undef WR_FP_SSE
     return recipes;
 }
 
 void write_assembly(std::ostream& out, Format format) {
     out << (format == Format::masm ? "option casemap:none\n.code\n"
                                    : ".intel_syntax noprefix\n.text\n");
+    const auto wrapper = helper_wrapper(format);
     const auto helper = [&](const std::string& name, const Bytes& code) {
-        write_helper(out, format, name, code);
+        write_helper(out, format, wrapper, name, code);
     };
     for (unsigned opcode = 0xd8; opcode < 0xe0; ++opcode) {
         for (unsigned digit = 0; digit < 8; ++digit)
@@ -134,20 +132,17 @@ void write_assembly(std::ostream& out, Format format) {
         helper("wr_cmpps_" + std::to_string(predicate), {0x41, 0x0f, 0xc2, 0x03, predicate});
 
     helper("wr_mmx_emms", {0x0f, 0x77});
-    const auto mmx = [&](unsigned opcode) {
+    for (const auto& [opcode, register_forms, dispatch] : mmx_recipes) {
+        (void)dispatch;
         for (unsigned reg = 0; reg < 8; ++reg) {
-            if (opcode != 0x6e && opcode != 0x7e)
+            if (register_forms)
                 for (unsigned operand = 0; operand < 8; ++operand) {
                     const auto modrm = reg * 8 + operand;
                     helper(helper_name("mmx", opcode, 'r', modrm), {0x0f, opcode, 0xc0 + modrm});
                 }
             helper(helper_name("mmx", opcode, 'm', reg), {0x41, 0x0f, opcode, reg * 8 + 3});
         }
-    };
-    mmx(0x2a);
-    mmx(0x2d);
-    for (auto opcode : mmx_ops)
-        mmx(opcode);
+    }
     helper("wr_cvtsi2ss", {0xf3, 0x41, 0x0f, 0x2a, 0x03});
     helper("wr_cvttss2si", {0xf3, 0x41, 0x0f, 0x2c, 0x03, 0x41, 0x89, 0x03});
     helper("wr_cvttsd2si", {0xf2, 0x41, 0x0f, 0x2c, 0x03, 0x41, 0x89, 0x03});
@@ -178,13 +173,16 @@ void write_header(std::ostream& out) {
             declaration(helper_name("x87", opcode, 'r', modrm));
     }
     declaration("wr_mmx_emms");
-    for (auto opcode : mmx_ops)
+    for (const auto& [opcode, register_forms, dispatch] : mmx_recipes) {
+        if (!dispatch)
+            continue;
         for (unsigned reg = 0; reg < 8; ++reg) {
-            if (opcode != 0x6e && opcode != 0x7e)
+            if (register_forms)
                 for (unsigned operand = 0; operand < 8; ++operand)
                     declaration(helper_name("mmx", opcode, 'r', reg * 8 + operand));
             declaration(helper_name("mmx", opcode, 'm', reg));
         }
+    }
 
     out << "}\nnamespace wr {\n"
            "inline X87Native x87_lookup_mem(unsigned opcode,unsigned digit) noexcept {\n"
@@ -207,7 +205,10 @@ void write_header(std::ostream& out) {
            "modrm<=0xff)?tbl[opcode-0xd8][modrm-0xc0]:nullptr;\n}\n"
            "inline X87Native mmx_lookup_mem(unsigned opcode,unsigned reg) noexcept {\n"
            "if(reg>=8)return nullptr; switch(opcode){\n";
-    for (auto opcode : mmx_ops) {
+    for (const auto& recipe : mmx_recipes) {
+        if (!recipe.dispatch)
+            continue;
+        const auto opcode = recipe.opcode;
         out << "case 0x" << hex_byte(opcode) << ":{static constexpr X87Native t[8]={";
         write_symbols(out, "mmx", opcode, 'm', 0, 8);
         out << "};return t[reg];}\n";
@@ -216,8 +217,8 @@ void write_header(std::ostream& out) {
            "inline X87Native mmx_lookup_reg(unsigned opcode,unsigned modrm) noexcept {\n"
            "if(modrm<0xc0||modrm>0xff)return nullptr; const unsigned k=modrm-0xc0; "
            "switch(opcode){\n";
-    for (auto opcode : mmx_ops) {
-        if (opcode == 0x6e || opcode == 0x7e)
+    for (const auto& [opcode, register_forms, dispatch] : mmx_recipes) {
+        if (!dispatch || !register_forms)
             continue;
         out << "case 0x" << hex_byte(opcode) << ":{static constexpr X87Native t[64]={";
         write_symbols(out, "mmx", opcode, 'r', 0, 64);

@@ -1,0 +1,20 @@
+// Assembly fragments ordered by execution. Format columns are SysV GAS,
+// Win64 GAS, and Win64 MASM. The two placeholders are a symbol and its opcode bytes.
+WR_FP_FORMAT(".globl {symbol}\n.type {symbol}, @function\n{symbol}:\n", ".globl {symbol}\n.seh_proc {symbol}\n{symbol}:\n", "PUBLIC {symbol}\n{symbol} PROC FRAME\n")
+// R10, R11, and R9 are volatile under both x64 calling conventions.
+WR_FP_FORMAT("mov r10, rdi\nmov r11, rsi\nmov r9, rdx\n", "mov r10, rcx\nmov r11, rdx\nmov r9, r8\n", "mov r10, rcx\nmov r11, rdx\nmov r9, r8\n")
+WR_FP_COMMON("sub rsp, 520\n")
+WR_FP_FORMAT("", ".seh_stackalloc 520\n.seh_endprologue\n", ".allocstack 520\n.endprolog\n")
+// Save host FP state, then restore the guest FP state.
+WR_FP_BYTES(0x48, 0x0f, 0xae, 0x04, 0x24)
+WR_FP_BYTES(0x49, 0x0f, 0xae, 0x0a)
+WR_FP_COMMON("pushfq\npop rax\n")
+WR_FP_FORMAT("and eax, 0xfffff72a\n", "and eax, 0xfffff72a\n", "and eax, 0FFFFF72Ah\n")
+WR_FP_COMMON("mov ecx, DWORD PTR [r9]\n")
+WR_FP_FORMAT("and ecx, 0x8d5\n", "and ecx, 0x8d5\n", "and ecx, 08D5h\n")
+WR_FP_COMMON("or eax, ecx\npush rax\npopfq\n{instruction}pushfq\npop rax\nmov DWORD PTR [r9], eax\n")
+// Save guest FP state and restore the host FP state.
+WR_FP_BYTES(0x49, 0x0f, 0xae, 0x02)
+WR_FP_BYTES(0x48, 0x0f, 0xae, 0x0c, 0x24)
+WR_FP_COMMON("add rsp, 520\nret\n")
+WR_FP_FORMAT(".size {symbol}, .-{symbol}\n", ".seh_endproc\n", "{symbol} ENDP\n")

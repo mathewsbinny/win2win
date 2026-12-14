@@ -45,7 +45,7 @@ constexpr std::array crt_error_messages{
     "Illegal byte sequence",
     "Unknown error",
 };
-constexpr U32 crt_error_count=crt_error_messages.size()-1;
+constexpr U32 crt_error_count=static_cast<U32>(crt_error_messages.size()-1);
 
 std::string crt_error_text(Process& process,U32 table,U32 code) {
     const auto index=code<crt_error_count?code:crt_error_count;

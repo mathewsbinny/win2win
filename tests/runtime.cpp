@@ -4,6 +4,10 @@
 #include <emmintrin.h>
 #include <iostream>
 #include <thread>
+
+#ifdef _WIN32
+extern "C" __declspec(dllimport) void write_executable_byte(wr::Memory&, wr::U32, std::uint8_t);
+#endif
 #define CHECK(x) do {if(!(x))throw std::runtime_error("check failed: " #x);}while(0)
 template<class F> void fault(wr::FaultKind kind,F&& fn){bool caught=false;try{fn();}catch(const wr::GuestFault& e){CHECK(e.kind==kind);caught=true;}CHECK(caught);}
 int main(){try{
@@ -34,10 +38,8 @@ int main(){try{
         CHECK(code.verify_code(0x30fff,bytes,&cacheable) && cacheable);
         constexpr U32 instruction_pc=0x30fff;
         const std::array<std::uint8_t,5> records{0xff,0x0f,2,0x90,0xc3};
-        std::array<std::uint64_t,1> verified_bits{};
-        std::uint64_t verified_epoch=0;
-        bool region_verified=false;
-        LiftedCodeGuard guard(code,verified_epoch,region_verified,verified_bits,0x30000,records);
+        CodeRegionProof proof;
+        LiftedCodeGuard guard(code,0x30000,records,true,&proof);
         std::uint64_t guard_budget=1;
         guard.before(instruction_pc,0,records.data()+2,guard_budget,false);
         CHECK(guard_budget==1 && guard.region_current()==fast);
@@ -45,9 +47,22 @@ int main(){try{
         CHECK(guard_budget==0);
         const auto epoch=code.exec_epoch();
         code.protect(0x31000,0x1000,Memory::Read|Memory::Write|Memory::Execute);
+        CHECK(code.exec_epoch()>epoch);
+        const auto writable_epoch=code.exec_epoch();
+#ifdef _WIN32
+        write_executable_byte(code,0x31000,0x90);
+#else
         code.store(0x31000,0x90,8);
-        CHECK(code.exec_epoch()!=epoch);
+#endif
+        CHECK(code.exec_epoch()>writable_epoch);
         CHECK(!code.verify_code(0x30fff,bytes));
+
+        Memory other;
+        CHECK(other.exec_epoch()>code.exec_epoch());
+        const auto other_epoch=other.exec_epoch();
+        code.protect(0x31000,0x1000,Memory::Read|Memory::Execute);
+        CHECK(code.exec_epoch()>other_epoch);
+        CHECK(other.exec_epoch()==other_epoch);
         for(const auto expected:{FaultKind::budget,FaultKind::unsupported}) {
             bool caught=false;
             try {
@@ -59,7 +74,148 @@ int main(){try{
             CHECK(caught);
             if(expected==FaultKind::budget) guard_budget=1;
         }
-        CHECK(!guard.region_current() && !region_verified && verified_bits[0]==0);
+        CHECK(!guard.region_current());
+        LiftedCodeGuard changed(code,0x30000,records,true,&proof);
+        CHECK(!changed.region_current());
+        fault(FaultKind::unsupported,[&]{changed.before(instruction_pc,0,records.data()+2,guard_budget,false);});
+    }
+    {
+        constexpr U32 base=0x40000;
+        constexpr std::array<std::uint8_t,4> first{0,0,1,0x90}, mismatch{0,0,1,0xcc};
+        Memory code;
+        code.set_single_threaded(true);
+        code.map(base,Memory::PAGE,Memory::Read|Memory::Execute);
+        code.initialize(base,std::span(first).last(1));
+        std::uint64_t budget=3;
+        CodeRegionProof proof;
+        LiftedCodeGuard outer(code,base,first,true,&proof);
+        CHECK(outer.region_current());
+
+        // The same guest address may refer to different bytes in another
+        // image. Occupy both ways and evict the original table while the outer
+        // slice is still active.
+        std::array<std::uint8_t,4> alternate=first;
+        LiftedCodeGuard inner(code,base,mismatch);
+        CHECK(!inner.region_current());
+        fault(FaultKind::unsupported,[&]{inner.before(base,0,mismatch.data()+2,budget,false);});
+        LiftedCodeGuard evict(code,base,alternate);
+        CHECK(evict.region_current());
+        outer.before(base,0,first.data()+2,budget,true);
+
+        Memory other;
+        other.set_single_threaded(true);
+        other.map(base,Memory::PAGE,Memory::Read|Memory::Execute);
+        other.initialize(base,std::span(mismatch).last(1));
+        CHECK(proof.matches(code.exec_epoch_domain(),code.exec_epoch()));
+        LiftedCodeGuard separate(other,base,first,true,&proof);
+        CHECK(!separate.region_current());
+        fault(FaultKind::unsupported,[&]{separate.before(base,0,first.data()+2,budget,false);});
+        LiftedCodeGuard sparse(code,base,first,false);
+        CHECK(!sparse.region_current());
+        sparse.before(base,300,first.data()+2,budget,true);
+        CHECK(budget==1);
+    }
+    {
+        constexpr U32 base=0x50000;
+        constexpr U32 marker=0xa5b60c12u;
+        constexpr auto size=Memory::PAGE-1; // Partial pages use sparse backing.
+        Memory memory;
+        CHECK(memory.enable_flat_arena());
+        memory.set_multithreaded(true);
+        memory.map(base,size,Memory::Read|Memory::Write);
+        std::atomic<bool> initialized{false}, failed{false};
+        std::jthread reader([&](std::stop_token stop) {
+            while(!stop.stop_requested()) {
+                try {
+                    const auto value=memory.load(base,32);
+                    if(value!=0 && value!=marker)failed=true;
+                    U32 expected=3;
+                    if(memory.atomic_cmpxchg(base,32,expected,4) ||
+                       (expected!=0 && expected!=marker))failed=true;
+                } catch(const GuestFault& fault) {
+                    if(fault.kind!=FaultKind::memory)failed=true;
+                }
+                initialized=true;
+            }
+        });
+        while(!initialized.load())std::this_thread::yield();
+        for(unsigned i=0;i<512;++i) {
+            memory.store(base,marker,32);
+            if(i&1u) {
+                memory.release(base);
+                memory.map(base,size,Memory::Read|Memory::Write);
+            } else {
+                memory.decommit(base,size);
+                memory.commit(base,size,Memory::Read|Memory::Write);
+            }
+            CHECK(memory.load(base,32)==0);
+        }
+        reader.request_stop();
+        reader.join();
+        CHECK(!failed.load());
+        memory.release(base);
+        memory.map(base,Memory::PAGE,Memory::Read|Memory::Write);
+        CHECK(memory.atomic_xchg(base,32,marker)==0);
+        CHECK(memory.atomic_rmw(base,32,[](U32 value){return value+1;})==marker);
+        CHECK(memory.load(base,32)==marker+1);
+    }
+    {
+        constexpr U32 base=0x60000;
+        constexpr auto permissions=Memory::Read|Memory::Write;
+        Memory memory;
+        CHECK(memory.enable_flat_arena());
+        memory.set_multithreaded(true);
+        memory.map(base,2*Memory::PAGE,permissions);
+        memory.store(base,0x12345678,32);
+        {
+            const auto old=memory.pin_flat_arena();
+            CHECK(old.data());
+            const FlatMem held_slice(memory);
+            memory.decommit(base,Memory::PAGE);
+            // A view on another thread cannot enter while a retired page is
+            // still visible to the older view.
+            std::atomic<bool> refused{false};
+            std::jthread contender([&] {
+                const auto fresh=memory.pin_flat_arena();
+                refused=!fresh.data();
+            });
+            contender.join();
+            CHECK(refused);
+            CHECK(old.data()[base]==0x78);
+            fault(FaultKind::memory,[&]{memory.load(base,32);});
+            memory.commit(base,Memory::PAGE,permissions);
+            CHECK(memory.load(base,32)==0);
+            memory.store(base,0xa5c03412u,32);
+            memory.decommit(base+Memory::PAGE,Memory::PAGE);
+            const auto increment=[&](const FlatMem& slice) {
+                for(unsigned i=0;i<4096;++i)
+                    slice.atomic_rmw<32>(base,[](U32 value){return value+1;});
+            };
+            std::jthread concurrent([&]{
+                const FlatMem fallback_slice(memory);
+                increment(fallback_slice);
+            });
+            increment(held_slice);
+            concurrent.join();
+        }
+        const auto fresh=memory.pin_flat_arena();
+        CHECK(fresh.data() && memory.load(base,32)==0xa5c03412u+8192);
+        fault(FaultKind::memory,[&]{memory.load(base+Memory::PAGE,32);});
+        memory.release(base);
+    }
+    {
+        constexpr U32 base=0x60000;
+        Memory memory;
+        CHECK(memory.enable_flat_arena());
+        memory.set_multithreaded(true);
+        memory.map(base,Memory::PAGE,Memory::Read|Memory::Write);
+        auto older=std::unique_ptr<Memory::FlatArenaView>(new Memory::FlatArenaView(memory.pin_flat_arena()));
+        const auto newer=memory.pin_flat_arena();
+        CHECK(older->data() && newer.data());
+        older.reset();
+        memory.store(base,0x45,8);
+        memory.release(base);
+        CHECK(newer.data()[base]==0x45);
     }
     Memory movq_memory;movq_memory.map(0x20000,0x1000,Memory::Read|Memory::Write);
     const U32 movq_edge=0x20ff8;const std::uint64_t movq_value=0x8877665544332211ull;

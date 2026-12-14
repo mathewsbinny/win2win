@@ -889,20 +889,20 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
     if(op==ZYDIS_MNEMONIC_CMPXCHG8B) {
         if(d.type!=ZYDIS_OPERAND_TYPE_MEMORY || d.size!=64)
             throw std::runtime_error("CMPXCHG8B needs a 64-bit memory operand");
-        return "wr::cmpxchg8b(s,m,"+address(i,d)+");";
+        return "wr::cmpxchg8b(s,fm,"+address(i,d)+");";
     }
     if(op==ZYDIS_MNEMONIC_XCHG || op==ZYDIS_MNEMONIC_XADD || op==ZYDIS_MNEMONIC_CMPXCHG) {
         const bool locked=(i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK)!=0;
         if(op==ZYDIS_MNEMONIC_XCHG && (d.type==ZYDIS_OPERAND_TYPE_MEMORY || src.type==ZYDIS_OPERAND_TYPE_MEMORY)) {
             const auto& mem=d.type==ZYDIS_OPERAND_TYPE_MEMORY?d:src;
             const auto& reg_op=d.type==ZYDIS_OPERAND_TYPE_MEMORY?src:d;
-            return "{auto at="+address(i,mem)+";auto b="+read(i,reg_op)+";auto a=m.atomic_xchg(at,"+width+",b);"+write(i,reg_op,"a")+"}";
+            return "{auto at="+address(i,mem)+";auto b="+read(i,reg_op)+";auto a=fm.atomic_xchg<"+width+">(at,b);"+write(i,reg_op,"a")+"}";
         }
         if(locked && op==ZYDIS_MNEMONIC_XADD && d.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-            return "{auto at="+address(i,d)+";auto b="+read(i,src)+";wr::FlagState f{};auto a=m.atomic_rmw(at,"+width+",[&](wr::U32 cur){f={s.flags,s.defined_flags};return wr::add(f,cur,b,"+width+");});"+write(i,src,"a")+"s.flags=f.flags;s.defined_flags=f.defined_flags;}";
+            return "{auto at="+address(i,d)+";auto b="+read(i,src)+";wr::FlagState f{};auto a=fm.atomic_rmw<"+width+">(at,[&](wr::U32 cur){f={s.flags,s.defined_flags};return wr::add(f,cur,b,"+width+");});"+write(i,src,"a")+"s.flags=f.flags;s.defined_flags=f.defined_flags;}";
         }
         if(locked && op==ZYDIS_MNEMONIC_CMPXCHG && d.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-            return "{auto at="+address(i,d)+";auto b="+read(i,src)+";auto exp=wr::reg(s,wr::EAX,"+width+");const auto acc=exp;const bool ok=m.atomic_cmpxchg(at,"+width+",exp,b);wr::FlagState f{s.flags,s.defined_flags};(void)wr::sub(f,acc,exp,"+width+");if(!ok)wr::set_reg(s,wr::EAX,exp,"+width+");s.flags=f.flags;s.defined_flags=f.defined_flags;}";
+            return "{auto at="+address(i,d)+";auto b="+read(i,src)+";auto exp=wr::reg(s,wr::EAX,"+width+");const auto acc=exp;const bool ok=fm.atomic_cmpxchg<"+width+">(at,exp,b);wr::FlagState f{s.flags,s.defined_flags};(void)wr::sub(f,acc,exp,"+width+");if(!ok)wr::set_reg(s,wr::EAX,exp,"+width+");s.flags=f.flags;s.defined_flags=f.defined_flags;}";
         }
         auto destwrite=[&](const std::string& v){return d.type==ZYDIS_OPERAND_TYPE_MEMORY?"fm.store(at,"+v+","+width+");":write(i,d,v);};
         const bool stage=d.type==ZYDIS_OPERAND_TYPE_MEMORY;
@@ -931,7 +931,7 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
 
     if(op==ZYDIS_MNEMONIC_NOT) {
         if((i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK) && d.type==ZYDIS_OPERAND_TYPE_MEMORY)
-            return "{auto at="+address(i,d)+";(void)m.atomic_rmw(at,"+width+",[](wr::U32 a){return ~a;});}";
+            return "{auto at="+address(i,d)+";(void)fm.atomic_rmw<"+width+">(at,[](wr::U32 a){return ~a;});}";
         return write(i,d,"~("+read(i,d)+")");
     }
     if(op==ZYDIS_MNEMONIC_CLC)return "s.flags&=~wr::CF;s.defined_flags|=wr::CF;";
@@ -974,7 +974,7 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
     if((i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK) && d.type==ZYDIS_OPERAND_TYPE_MEMORY && store) {
         std::string result="{auto at="+address(i,d)+";";
         if(i.decoded.operand_count_visible>1)result+="auto b="+read(i,src)+";";
-        result+="wr::FlagState f{};(void)m.atomic_rmw(at,"+width+",[&](wr::U32 a){f={s.flags,s.defined_flags};return "+operation+";});s.flags=f.flags;s.defined_flags=f.defined_flags;}";
+        result+="wr::FlagState f{};(void)fm.atomic_rmw<"+width+">(at,[&](wr::U32 a){f={s.flags,s.defined_flags};return "+operation+";});s.flags=f.flags;s.defined_flags=f.defined_flags;}";
         return result;
     }
     auto result="{auto a="+read(i,d)+";";
@@ -1511,7 +1511,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         Address pc{};
         std::size_t idx{};
         std::vector<std::uint8_t> raw_bytes;
-        std::string body_str;
+        std::string effects;
         std::string cond_prefix;
         std::string cond_expr;
         std::string fused_setup;
@@ -1523,6 +1523,10 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         Address next{};
         bool unsupported{false};
         bool observes_entry{false};
+        bool accesses_memory{false};
+    };
+    const auto emit_fallthrough=[](std::ostream& out,const PageInsn& instruction) {
+        if(instruction.flow==Flow::normal)out<<"s.eip="<<number(instruction.next)<<";\n";
     };
     std::map<Address,std::vector<PageInsn>> page_insns;
     const auto dead_flags=compute_dead_flags(graph);
@@ -1568,9 +1572,13 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             body<<"s.pending_lifted_thunk="<<number(*i.target)
                 <<";s.pending_lifted_continuation="<<number(i.next())<<";\n";
         }
-        if(i.flow==Flow::normal)body<<"s.eip="<<number(i.next())<<";\n";
-        const auto body_str=body.str();
-        PageInsn pi{pc,idx,i.bytes,body_str,"","","",0,0,0,i.flow,i.target,i.next(),unsupported,obs_entry};
+        // LEA computes an address without a memory access. Include implicit
+        // operands for instructions such as register PUSH and POP.
+        const auto operands=std::span(i.operands).first(i.decoded.operand_count);
+        const bool accesses_memory=i.decoded.mnemonic!=ZYDIS_MNEMONIC_LEA &&
+            std::ranges::any_of(operands,[](const auto& operand){return operand.type==ZYDIS_OPERAND_TYPE_MEMORY;});
+        PageInsn pi{pc,idx,i.bytes,std::move(body).str(),"","","",0,0,0,i.flow,i.target,i.next(),
+                    unsupported,obs_entry,accesses_memory};
         if(!unsupported && i.flow==Flow::conditional && i.target) {
             auto [cp,ce]=conditional_parts(i);
             pi.cond_prefix=std::move(cp);
@@ -1591,13 +1599,19 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                 }
             }
         }
-        page_insns[page].push_back(std::move(pi));
         const auto hot=hot_bodies.find(pc);
         if(hot!=hot_bodies.end()) {
-            std::ostringstream bytes_list;
-            bool first=true;for(auto byte:i.bytes){if(!first)bytes_list<<',';first=false;bytes_list<<unsigned(byte);}
-            hot->second="wr::check_code(m,s.eip,{"+bytes_list.str()+"});\n"+body_str;
+            std::ostringstream source;
+            source<<"wr::check_code(m,s.eip,{";
+            for(std::size_t n=0;n<i.bytes.size();++n) {
+                if(n)source<<',';
+                source<<unsigned(i.bytes[n]);
+            }
+            source<<"});\n"<<pi.effects;
+            emit_fallthrough(source,pi);
+            hot->second=std::move(source).str();
         }
+        page_insns[page].push_back(std::move(pi));
     }
     const auto in_page=[&](Address page,Address dst){
         return (dst>>12)==page && graph.instructions.contains(dst);
@@ -1607,7 +1621,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     };
     std::map<std::string,std::string> files;std::ostringstream dispatch,cmake;
     dispatch<<"#include <win2win/compiled.hpp>\n";
-    cmake<<"cmake_minimum_required(VERSION 3.20)\nproject(RecompiledProgram LANGUAGES C CXX)\nset(CMAKE_CXX_STANDARD 20)\nset(CMAKE_CXX_STANDARD_REQUIRED ON)\nset(WIN2WIN_SOURCE \"\" CACHE PATH \"Path to the matching Win2Win checkout\")\nif(NOT EXISTS \"${WIN2WIN_SOURCE}/CMakeLists.txt\")\nmessage(FATAL_ERROR \"Set WIN2WIN_SOURCE to the Win2Win source tree\")\nendif()\nset(BUILD_TESTING OFF CACHE BOOL \"\" FORCE)\nadd_subdirectory(\"${WIN2WIN_SOURCE}\" win2win)\nadd_executable(recompiled_program main.cpp dispatch.cpp\n";
+    cmake<<"cmake_minimum_required(VERSION 3.20)\nproject(RecompiledProgram LANGUAGES C CXX)\nset(CMAKE_CXX_STANDARD 20)\nset(CMAKE_CXX_STANDARD_REQUIRED ON)\nset(WIN2WIN_SOURCE \"\" CACHE PATH \"Path to the matching Win2Win checkout\")\nif(NOT EXISTS \"${WIN2WIN_SOURCE}/CMakeLists.txt\")\nmessage(FATAL_ERROR \"Set WIN2WIN_SOURCE to the Win2Win source tree\")\nendif()\nif(MSVC AND WIN2WIN_SANITIZERS)\ninclude(\"${WIN2WIN_SOURCE}/cmake/MSVCAddressSanitizer.cmake\")\nendif()\nset(BUILD_TESTING OFF CACHE BOOL \"\" FORCE)\nadd_subdirectory(\"${WIN2WIN_SOURCE}\" win2win EXCLUDE_FROM_ALL)\nadd_executable(recompiled_program main.cpp dispatch.cpp\n";
     std::vector<std::string> page_files;
     const auto needs_full_cpu=[](const std::string& b)->bool {
         static constexpr std::string_view markers[]={
@@ -1620,23 +1634,46 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         for(const auto marker:markers)if(b.find(marker)!=std::string::npos)return true;
         return false;
     };
-    const auto emit_body=[&](const std::string& b)->std::string {
-        if(needs_full_cpu(b))return "{wr::FullCpuScope _fc(cpu_out,s);auto& s=cpu_out;"+b+"}";
-        return b;
+    const auto emit_body=[&](std::ostream& out,const PageInsn& instruction) {
+        const bool full_cpu=needs_full_cpu(instruction.effects);
+        if(full_cpu)out<<"{wr::FullCpuScope _fc(cpu_out,s);auto& s=cpu_out;";
+        out<<instruction.effects;
+        emit_fallthrough(out,instruction);
+        if(full_cpu)out<<'}';
     };
     const auto is_nonfaulting_straight=[&](const PageInsn& pi)->bool {
-        if(pi.unsupported || pi.observes_entry || pi.flow!=Flow::normal || !pi.fused_setup.empty())return false;
-        if(needs_full_cpu(pi.body_str))return false;
+        if(pi.unsupported || pi.observes_entry || pi.accesses_memory ||
+           pi.flow!=Flow::normal || !pi.fused_setup.empty())return false;
+        if(needs_full_cpu(pi.effects))return false;
         static constexpr std::string_view fault_markers[]={
             "fm.","m.","div","throw","wr::bound","wr::int_"
         };
-        for(const auto marker:fault_markers)if(pi.body_str.find(marker)!=std::string::npos)return false;
+        for(const auto marker:fault_markers)if(pi.effects.find(marker)!=std::string::npos)return false;
         return true;
     };
-    const auto strip_trailing_eip=[](const std::string& b)->std::string {
-        const auto pos=b.rfind("s.eip=");
-        if(pos!=std::string::npos && (pos==0 || b[pos-1]=='\n') && b.find('\n',pos)==b.size()-1)return b.substr(0,pos);
-        return b;
+    const auto emit_straight_run=[&](std::ostream& out,std::size_t begin,std::size_t size,
+                                      const auto& instruction_at,const auto& contains) {
+        const auto& first=instruction_at(begin);
+        if(!is_nonfaulting_straight(first))return;
+        if(begin>0 && !graph.blocks.contains(first.pc)) {
+            const auto& previous=instruction_at(begin-1);
+            if(first.pc==previous.next && is_nonfaulting_straight(previous))return;
+        }
+
+        std::size_t end=begin+1;
+        while(end<size && end-begin<16u) {
+            const auto& next=instruction_at(end);
+            if(next.pc!=instruction_at(end-1).next || graph.blocks.contains(next.pc) ||
+               !is_nonfaulting_straight(next))break;
+            ++end;
+        }
+        const auto count=end-begin;
+        if(count<2u)return;
+        const auto& last=instruction_at(end-1);
+        out<<"if(guard.region_current() && completed+"<<count<<"u<=limit && budget>="<<(count-1)<<"u){budget-="<<(count-1)<<"u;\n";
+        for(auto n=begin;n<end;++n)out<<instruction_at(n).effects;
+        out<<"s.eip="<<number(last.next)<<";last_pc="<<number(last.pc)<<";completed+="<<count<<"u;"
+           <<"if(completed==limit)return;"<<(contains(last.next)?"goto "+label_name(last.next)+";":"return;")<<"}\n";
     };
     const auto sanitize_ident=[](const std::string& raw,std::size_t max_len=56)->std::string {
         std::string out;
@@ -1748,6 +1785,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             declare_function(fn_header,sym);
         }
         files["functions.hpp"]=fn_header.str();
+        bool uses_indirect_cache=false;
         for(const auto& [fname,fvec]:file_groups) {
             std::set<std::string> group_decls;
             std::set<Address> direct_callees;
@@ -1792,13 +1830,10 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                 const auto region_base=compact_verify?std::optional<Address>{ea}:std::nullopt;
                 for(const auto* pi:vec)
                     guard_records.push_back(emit_guard_record(fn_table,*pi,region_base,table_offset));
-                const std::size_t words=std::max<std::size_t>(1,(vec.size()+63)/64);
-                src<<"namespace {\n";
-                src<<"static constexpr std::uint8_t kBytes_"<<sym<<"[]={"<<fn_table.str()<<"};\n";
-                src<<"thread_local std::uint64_t verified_epoch_"<<sym<<"=0;\n"
-                   <<"thread_local bool fn_verified_"<<sym<<"=false;\n"
-                   <<"thread_local std::uint64_t verified_bits_"<<sym<<"["<<words<<"]{};\n"
-                   <<"}\n";
+                src<<"namespace {\n"
+                   <<"static constexpr std::uint8_t kBytes_"<<sym<<"[]={"<<fn_table.str()<<"};\n";
+                if(compact_verify)src<<"constinit wr::CodeRegionProof proof_"<<sym<<";\n";
+                src<<"}\n";
                 if(const auto sem=project_options.semantic_index.find(ea); sem!=project_options.semantic_index.end()) {
                     src<<"// Guest VA: "<<hex(ea);
                     if(!sem->second.class_name.empty())src<<" | Class: "<<sem->second.class_name;
@@ -1808,8 +1843,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                 src<<"void "<<sym<<"(wr::FastCpu& s,wr::Cpu& cpu_out,wr::FlatMem& fm,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n"
                    <<"unsigned completed=run.completed;wr::U32 last_pc=run.last_pc;const unsigned limit=run.limit;\n"
                    <<"struct FnSliceSync{wr::PageSliceRun& r;unsigned& c;wr::U32& lp;~FnSliceSync() noexcept{if(c>r.completed){r.completed=c;r.last_pc=lp;}}} _ss{run,completed,last_pc};\n"
-                   <<"wr::LiftedCodeGuard guard(m,verified_epoch_"<<sym<<",fn_verified_"<<sym<<",verified_bits_"<<sym
-                   <<','<<number(ea)<<','<<(compact_verify?"kBytes_"+sym:"{}")<<");\n"
+                   <<"wr::LiftedCodeGuard guard(m,"<<number(ea)<<",kBytes_"<<sym
+                   <<(compact_verify?",true,&proof_"+sym:",false")<<");\n"
                    <<"for(;;) {\nswitch(s.eip) {\n";
                 for(std::size_t fi=0;fi<vec.size();++fi) {
                     const auto& pi=*vec[fi];
@@ -1817,22 +1852,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                     if(goto_targets.contains(pi.pc))src<<label_name(pi.pc)<<": ";
                     src<<"{ guard.before("<<number(pi.pc)<<','<<fi<<",kBytes_"<<sym<<'+'<<guard_records[fi]
                        <<",budget,completed || !run.first_instruction_prepaid);\n";
-                    if(is_nonfaulting_straight(pi) &&
-                       (fi==0 || !is_nonfaulting_straight(*vec[fi-1]) || pi.pc!=vec[fi-1]->next || graph.blocks.contains(pi.pc))) {
-                        std::size_t end_i=fi+1;
-                        while(end_i<vec.size() && (end_i-fi)<16u &&
-                              vec[end_i]->pc==vec[end_i-1]->next &&
-                              !graph.blocks.contains(vec[end_i]->pc) &&
-                              is_nonfaulting_straight(*vec[end_i]))++end_i;
-                        const std::size_t clen=end_i-fi;
-                        if(clen>=2u) {
-                            const Address after_pc=vec[end_i-1]->next;
-                            src<<"if(guard.region_current() && completed+"<<clen<<"u<=limit && budget>="<<(clen-1)<<"u){budget-="<<(clen-1)<<"u;\n";
-                            for(std::size_t k=fi;k<end_i;++k)src<<strip_trailing_eip(vec[k]->body_str);
-                            src<<"s.eip="<<number(after_pc)<<";last_pc="<<number(vec[end_i-1]->pc)<<";completed+="<<clen<<"u;"
-                               <<"if(completed==limit)return;"<<(in_fn(after_pc)?"goto "+label_name(after_pc)+";":"return;")<<"}\n";
-                        }
-                    }
+                    emit_straight_run(src,fi,vec.size(),
+                                      [&](std::size_t n)->const PageInsn& {return *vec[n];},in_fn);
                     if(!pi.fused_setup.empty() && in_fn(pi.fused_jcc_pc)) {
                         src<<"if(guard.region_current() && completed+2u<=limit && budget){\n"
                            <<pi.fused_setup<<"\n--budget;\n"
@@ -1849,15 +1870,18 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                            <<"if(taken){"<<(in_fn(*pi.target)?"goto "+label_name(*pi.target)+";":"return;")
                            <<"}else{"<<(in_fn(pi.next)?"goto "+label_name(pi.next)+";":"return;")<<"}\n}\n";
                     } else if(!pi.unsupported && pi.flow==Flow::normal) {
-                        src<<emit_body(pi.body_str)<<"last_pc="<<number(pi.pc)<<";";
+                        emit_body(src,pi);
+                        src<<"last_pc="<<number(pi.pc)<<";";
                         if(in_fn(pi.next))src<<"if(++completed==limit)return;goto "<<label_name(pi.next)<<"; }\n";
                         else src<<"++completed;return; }\n";
                     } else if(!pi.unsupported && pi.flow==Flow::jump && pi.target) {
-                        src<<emit_body(pi.body_str)<<"last_pc="<<number(pi.pc)<<";";
+                        emit_body(src,pi);
+                        src<<"last_pc="<<number(pi.pc)<<";";
                         if(in_fn(*pi.target))src<<"if(++completed==limit)return;goto "<<label_name(*pi.target)<<"; }\n";
                         else src<<"++completed;return; }\n";
                     } else if(!pi.unsupported && pi.flow==Flow::call && pi.target) {
-                        src<<emit_body(pi.body_str)<<"last_pc="<<number(pi.pc)<<";if(++completed==limit)return;";
+                        emit_body(src,pi);
+                        src<<"last_pc="<<number(pi.pc)<<";if(++completed==limit)return;";
                         const auto callee_it=fn_symbols.find(*pi.target);
                         const bool direct_call_ok=callee_it!=fn_symbols.end() && *pi.target!=ea &&
                             fn_shard.at(*pi.target)==fn_shard.at(ea) && in_fn(pi.next);
@@ -1876,18 +1900,18 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                         }
                     } else if(project_options.fast_codegen && !pi.unsupported && pi.flow==Flow::call &&
                               !pi.target && in_fn(pi.next)) {
-                        src<<emit_body(pi.body_str)<<"last_pc="<<number(pi.pc)<<";if(++completed==limit)return;"
-                           <<"if(run.allow_cross_page && run.call_depth<64u){"
-                           <<"static thread_local wr::U32 cached_pc=0u;"
-                           <<"static thread_local wr::FastPageSliceFunction cached_fn=nullptr;"
-                           <<"auto fn=(cached_pc==s.eip)?cached_fn:wr_lookup_fn(s.eip);"
-                           <<"if(fn){cached_pc=s.eip;cached_fn=fn;run.completed=completed;run.last_pc=last_pc;"
+                        uses_indirect_cache=true;
+                        emit_body(src,pi);
+                        src<<"last_pc="<<number(pi.pc)<<";if(++completed==limit)return;"
+                           <<"if(run.allow_cross_page && run.call_depth<64u && run.indirect_cache){"
+                           <<"if(auto fn=run.indirect_cache->lookup(s.eip)){run.completed=completed;run.last_pc=last_pc;"
                            <<"++run.call_depth;fn(s,cpu_out,fm,m,budget,run);"
                            <<"--run.call_depth;completed=run.completed;last_pc=run.last_pc;"
                            <<"if(s.eip=="<<number(pi.next)<<" && completed<limit)goto "<<label_name(pi.next)<<";}}"
                            <<"return; }\n";
                     } else {
-                        src<<emit_body(pi.body_str)<<"last_pc="<<number(pi.pc)<<";if(++completed==limit || s.eip<"<<number(ea)<<" || s.eip>"<<number(vec.back()->pc)<<")return;break; }\n";
+                        emit_body(src,pi);
+                        src<<"last_pc="<<number(pi.pc)<<";if(++completed==limit || s.eip<"<<number(ea)<<" || s.eip>"<<number(vec.back()->pc)<<")return;break; }\n";
                     }
                 }
                 src<<"default:return;\n}}}\n";
@@ -1928,6 +1952,10 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                     <<"const auto& entry=*std::prev(it);\n"
                     <<"return (pc<entry.end)?entry.fn:nullptr;\n}\n";
             dispatch<<"void compiled_step_slice(wr::Cpu& cpu_out,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n";
+            if(uses_indirect_cache) {
+                dispatch<<"static constinit thread_local wr::IndirectDispatchCache cache(wr_lookup_fn);\n"
+                        <<"wr::IndirectDispatchCache::Scope cache_scope(run,cache);\n";
+            }
             dispatch<<"wr::FastCpu s(cpu_out);\nwr::FastCpuSync _sync{cpu_out,s};\nwr::FlatMem fm(m);\n";
             dispatch<<"while(run.completed<run.limit) {\n";
             dispatch<<"wr::FastPageSliceFunction fn=wr_lookup_fn(s.eip);\n";
@@ -1973,22 +2001,9 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             if(goto_targets.contains(pi.pc))body_stream<<label_name(pi.pc)<<": ";
             body_stream<<"{ guard.before("<<number(pi.pc)<<','<<pi.idx<<",kPageBytes_"<<ptag<<'+'<<record
                        <<",budget,completed || !run.first_instruction_prepaid);\n";
-            if(is_nonfaulting_straight(pi) &&
-               (ii==0 || !is_nonfaulting_straight(insns[ii-1]) || pi.pc!=insns[ii-1].next || graph.blocks.contains(pi.pc))) {
-                std::size_t end_i=ii+1;
-                while(end_i<insns.size() && (end_i-ii)<16u &&
-                      insns[end_i].pc==insns[end_i-1].next &&
-                      !graph.blocks.contains(insns[end_i].pc) &&
-                      is_nonfaulting_straight(insns[end_i]))++end_i;
-                const std::size_t clen=end_i-ii;
-                if(clen>=2u) {
-                    const Address after_pc=insns[end_i-1].next;
-                    body_stream<<"if(guard.region_current() && completed+"<<clen<<"u<=limit && budget>="<<(clen-1)<<"u){budget-="<<(clen-1)<<"u;\n";
-                    for(std::size_t k=ii;k<end_i;++k)body_stream<<strip_trailing_eip(insns[k].body_str);
-                    body_stream<<"s.eip="<<number(after_pc)<<";last_pc="<<number(insns[end_i-1].pc)<<";completed+="<<clen<<"u;"
-                               <<"if(completed==limit)return;"<<(in_page(page,after_pc)?"goto "+label_name(after_pc)+";":"return;")<<"}\n";
-                }
-            }
+            emit_straight_run(body_stream,ii,insns.size(),
+                              [&](std::size_t n)->const PageInsn& {return insns[n];},
+                              [&](Address target){return in_page(page,target);});
             if(!pi.fused_setup.empty()) {
                 body_stream<<"if(guard.region_current() && completed+2u<=limit && budget){\n"
                            <<pi.fused_setup<<"\n--budget;\n"
@@ -2005,33 +2020,32 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                            <<"if(taken){"<<(in_page(page,*pi.target)?"goto "+label_name(*pi.target)+";":"return;")
                            <<"}else{"<<(in_page(page,pi.next)?"goto "+label_name(pi.next)+";":"return;")<<"}\n}\n";
             } else if(!pi.unsupported && pi.flow==Flow::normal) {
-                body_stream<<emit_body(pi.body_str)<<"last_pc="<<number(pi.pc)<<";";
+                emit_body(body_stream,pi);
+                body_stream<<"last_pc="<<number(pi.pc)<<";";
                 if(in_page(page,pi.next))body_stream<<"if(++completed==limit)return;goto "<<label_name(pi.next)<<"; }\n";
                 else body_stream<<"++completed;return; }\n";
             } else if(!pi.unsupported && (pi.flow==Flow::jump || pi.flow==Flow::call) && pi.target) {
-                body_stream<<emit_body(pi.body_str)<<"last_pc="<<number(pi.pc)<<";";
+                emit_body(body_stream,pi);
+                body_stream<<"last_pc="<<number(pi.pc)<<";";
                 if(in_page(page,*pi.target))body_stream<<"if(++completed==limit)return;goto "<<label_name(*pi.target)<<"; }\n";
                 else body_stream<<"++completed;return; }\n";
             } else {
-                body_stream<<emit_body(pi.body_str)<<"last_pc="<<number(pi.pc)<<";if(++completed==limit || (s.eip>>12)!="<<page<<"u)return;break; }\n";
+                emit_body(body_stream,pi);
+                body_stream<<"last_pc="<<number(pi.pc)<<";if(++completed==limit || (s.eip>>12)!="<<page<<"u)return;break; }\n";
             }
         }
         const auto name="code_page_"+std::to_string(page);std::ostringstream source;
-        const std::size_t words=std::max<std::size_t>(1,(page_counts[page]+63)/64);
         source<<"#include <win2win/compiled.hpp>\n#include <win2win/sse.hpp>\n";
         if(cpu_helper_pages.contains(page))source<<"#include <win2win/cpuid.hpp>\n";
         for(const auto& symbol:declarations[page])source<<"extern \"C\" void "<<symbol<<"(void*,void*,std::uint32_t*);\n";
         source<<"namespace {\n"
               <<"static constexpr std::uint8_t kPageBytes_"<<ptag<<"[]={"<<page_table.str()<<"};\n"
-              <<"thread_local std::uint64_t verified_epoch_"<<ptag<<"=0;\n"
-              <<"thread_local bool page_verified_"<<ptag<<"=false;\n"
-              <<"thread_local std::uint64_t verified_bits_"<<ptag<<"["<<words<<"]{};\n"
+              <<"constinit wr::CodeRegionProof proof_"<<ptag<<";\n"
               <<"}\n"
               <<"void "<<name<<"_slice(wr::FastCpu& s,wr::Cpu& cpu_out,wr::FlatMem& fm,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n"
               <<"unsigned completed=run.completed;wr::U32 last_pc=run.last_pc;const unsigned limit=run.limit;\n"
               <<"struct SliceSync{wr::PageSliceRun& r;unsigned& c;wr::U32& lp;~SliceSync() noexcept{if(c>r.completed){r.completed=c;r.last_pc=lp;}}} _ss{run,completed,last_pc};\n"
-              <<"wr::LiftedCodeGuard guard(m,verified_epoch_"<<ptag<<",page_verified_"<<ptag<<",verified_bits_"<<ptag
-              <<','<<number(page<<12)<<",kPageBytes_"<<ptag<<");\n"
+              <<"wr::LiftedCodeGuard guard(m,"<<number(page<<12)<<",kPageBytes_"<<ptag<<",true,&proof_"<<ptag<<");\n"
               <<"for(;;) {\n"
               <<"switch(s.eip) {\n"<<body_stream.str()<<"default:return;\n}}}\n"
               <<"bool "<<name<<"(wr::Cpu& cpu_out,wr::Memory& m,std::uint64_t& budget) { wr::FastCpu s(cpu_out);wr::FastCpuSync _sync{cpu_out,s};wr::FlatMem fm(m);wr::PageSliceRun run{};run.limit=1;run.allow_cross_page=false;"<<name<<"_slice(s,cpu_out,fm,m,budget,run);return run.completed!=0; }\n";

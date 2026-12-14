@@ -36,6 +36,8 @@ inline bool verify_page_bytes(Memory& memory,U32 page_base,const std::uint8_t* t
         return false;
     }
 }
+class IndirectDispatchCache;
+
 struct PageSliceRun {
     U32 last_pc{};
     unsigned limit{},completed{};
@@ -44,15 +46,43 @@ struct PageSliceRun {
     // The single-thread dispatcher and differential driver pay for the first
     // instruction before entering a slice. Worker budget checkouts only reserve it.
     bool first_instruction_prepaid{true};
+    IndirectDispatchCache* indirect_cache{};
 };
 
-// The generated region owns its thread-local cache. Each slice tracks whether
-// it can still use the whole-region verification for straight-line runs.
+// A proof belongs to one immutable generated region. Its first executable
+// epoch domain can share positive whole-region checks across host threads.
+class CodeRegionProof {
+public:
+    bool matches(const void* domain, std::uint64_t epoch) const noexcept {
+        return domain_.load(std::memory_order_relaxed) == domain &&
+               epoch_.load(std::memory_order_acquire) == epoch;
+    }
+
+    void publish(const void* domain, std::uint64_t epoch) noexcept {
+        auto owner = domain_.load(std::memory_order_relaxed);
+        if (!owner && domain_.compare_exchange_strong(owner, domain, std::memory_order_relaxed)) {
+            owner = domain;
+        }
+        if (owner == domain) epoch_.store(epoch, std::memory_order_release);
+    }
+
+private:
+    std::atomic<const void*> domain_{};
+    std::atomic<std::uint64_t> epoch_{};
+};
+
+// A generated region provides its immutable verification records. Each slice
+// tracks whether it can still use whole-region verification for grouped runs.
 class LiftedCodeGuard {
 public:
-    LiftedCodeGuard(Memory& memory,std::uint64_t& verified_epoch,bool& region_verified,
-                    std::span<std::uint64_t> verified_bits,U32 region_base,
-                    std::span<const std::uint8_t> region_bytes);
+    LiftedCodeGuard(Memory& memory, U32 region_base, std::span<const std::uint8_t> records,
+                    bool compact_records = true, CodeRegionProof* shared_proof = nullptr);
+
+    // Older generated projects pass their own TLS state. Accept those calls
+    // while using the bounded cache when a whole-region table is available.
+    LiftedCodeGuard(Memory& memory, std::uint64_t&, bool&, std::span<std::uint64_t>,
+                    U32 region_base, std::span<const std::uint8_t> records)
+        : LiftedCodeGuard(memory, region_base, records) {}
 
     void before(U32 pc,std::size_t index,const std::uint8_t* record,
                 std::uint64_t& budget,bool charge) {
@@ -65,23 +95,19 @@ public:
             slice_epoch_=current_epoch;
             region_current_=false;
         }
-        const bool stale=fast_ && verified_epoch_!=current_epoch;
-        const auto word=index>>6;
-        const auto mask=std::uint64_t{1}<<(index&63u);
-        if(stale || (!region_current_ && (!fast_ || !(verified_bits_[word]&mask))))
-            verify_slow(pc,word,mask,record);
+        if (!region_current_) verify_slow(pc, index, record);
     }
 
     bool region_current() const noexcept { return region_current_; }
 
 private:
     [[noreturn]] static void throw_budget(U32 pc);
-    void verify_slow(U32 pc,std::size_t word,std::uint64_t mask,const std::uint8_t* record);
+    void verify_slow(U32 pc, std::size_t index, const std::uint8_t* record);
 
     Memory& memory_;
-    std::uint64_t& verified_epoch_;
-    bool& region_verified_;
-    std::span<std::uint64_t> verified_bits_;
+    U32 region_base_;
+    std::span<const std::uint8_t> records_;
+    bool compact_records_;
     bool fast_;
     std::uint64_t slice_epoch_;
     bool region_current_{};
@@ -89,4 +115,41 @@ private:
 
 using PageSliceFunction=void(*)(Cpu&,Memory&,std::uint64_t&,PageSliceRun&);
 using FastPageSliceFunction=void(*)(FastCpu&,Cpu&,FlatMem&,Memory&,std::uint64_t&,PageSliceRun&);
+
+// The resolver belongs to one generated image and uses its immutable dispatch
+// table. Resolved functions still perform their normal guest-code checks.
+class IndirectDispatchCache {
+public:
+    using Resolver = FastPageSliceFunction (*)(U32) noexcept;
+
+    explicit constexpr IndirectDispatchCache(Resolver resolve) noexcept : resolve_(resolve) {}
+
+    FastPageSliceFunction lookup(U32 pc) noexcept {
+        auto& entry = entries_[(pc ^ (pc >> 4) ^ (pc >> 10)) & (entries_.size() - 1)];
+        if (entry.pc == pc && entry.function) return entry.function;
+        const auto function = resolve_(pc);
+        if (function) entry = {pc, function};
+        return function;
+    }
+
+    struct Scope {
+        Scope(PageSliceRun& run, IndirectDispatchCache& cache) noexcept
+            : run_(run), previous_(run.indirect_cache) { run.indirect_cache = &cache; }
+        Scope(const Scope&) = delete;
+        Scope& operator=(const Scope&) = delete;
+        ~Scope() { run_.indirect_cache = previous_; }
+
+    private:
+        PageSliceRun& run_;
+        IndirectDispatchCache* previous_;
+    };
+
+private:
+    struct Entry {
+        U32 pc{};
+        FastPageSliceFunction function{};
+    };
+    Resolver resolve_;
+    std::array<Entry, 64> entries_{};
+};
 }

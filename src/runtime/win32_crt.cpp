@@ -305,13 +305,18 @@ U32 crt_aligned_reallocate(Process& process, U32 pointer, U32 size, U32 alignmen
         previous = blocks.find(pointer);
         if (previous == blocks.end())
             throw GuestFault(FaultKind::memory, pointer, "invalid CRT aligned allocation");
-        const auto capacity = process.memory.allocation(previous->second.base).size;
-        if (((std::uint64_t(pointer) + offset) & mask) == 0 &&
-            std::uint64_t(pointer - previous->second.base) + size <= capacity) {
-            if (clear && size > previous->second.size)
-                process.memory.fill(pointer + previous->second.size, size - previous->second.size, 0);
-            previous->second.size = size;
-            return pointer;
+        const auto base = previous->second.base;
+        const auto required = std::uint64_t(pointer - base) + size;
+        if (((std::uint64_t(pointer) + offset) & mask) == 0 && required <= guest_heap_max_block_size) {
+            const auto last_error = process.last_error;
+            // A slab reservation contains many independent heap blocks.
+            if (heap_reallocate(process, crt_heap(process), 0x10u, base, U32(required))) {
+                if (clear && size > previous->second.size)
+                    process.memory.fill(pointer + previous->second.size, size - previous->second.size, 0);
+                previous->second.size = size;
+                return pointer;
+            }
+            process.set_error(last_error);
         }
     }
 
@@ -321,8 +326,9 @@ U32 crt_aligned_reallocate(Process& process, U32 pointer, U32 size, U32 alignmen
     const auto start = std::uint64_t(base) + sizeof(U32) + offset;
     const U32 aligned = U32(((start + mask) & ~std::uint64_t(mask)) - offset);
     try {
-        if (previous != blocks.end())
-            process.memory.move_bytes(aligned, pointer, std::min(size, previous->second.size));
+        const auto preserved = previous == blocks.end() ? 0u : std::min(size, previous->second.size);
+        if (preserved) process.memory.move_bytes(aligned, pointer, preserved);
+        if (clear && preserved < size) process.memory.fill(aligned + preserved, size - preserved, 0);
         blocks.emplace(aligned, Win32State::CrtAlignedBlock{base, size});
     } catch (...) {
         (void)heap_free(process, crt_heap(process), 0, base);
@@ -1421,11 +1427,11 @@ auto crt_printf_output(Process& process, unsigned format_arg, bool explicit_list
             }
         } else if(conversion=='p') {
             if(length!=Length::plain || plus || space)unsupported("modifier on %p");
-            const auto pointer=take();
-            const auto digits=unsigned_digits(pointer,16,true);
+            const auto argument=take();
+            const auto digits=unsigned_digits(argument,16,true);
             value.assign(digits.begin(),digits.end());
             value.insert(0,8-value.size(),'0');
-            if(alternate && pointer)prefix={Char('0'),Char('X')};
+            if(alternate && argument)prefix={Char('0'),Char('X')};
             // Legacy CRT fixes pointer precision at eight digits on x86.
             zero=false;
         } else if(std::string_view("feEgG").find(conversion)!=std::string_view::npos) {

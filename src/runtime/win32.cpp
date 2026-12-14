@@ -248,22 +248,21 @@ U32 heap_create(Process& p,U32 flags,U32 initial,U32 maximum) {
     const auto id=p.state().next_heap;p.state().next_heap+=16;p.state().heaps[id]=Win32State::Heap{U32(rounded),{},{},{},{}};return id;
 }
 namespace {
-constexpr U32 kHeapSlabSize=65536u;
 constexpr U32 kHeapMaxSlabBlock=16384u;
 std::optional<std::uint8_t> heap_bucket_for(U32 size) noexcept {
     if(size>kHeapMaxSlabBlock)return std::nullopt;
     const U32 req=std::max(size,1u);
-    for(std::uint8_t b=0;b<11u;++b)if((16u<<b)>=req)return b;
+    for(std::uint8_t b=0;b<11u;++b)if(Win32State::Heap::slot_size(b)>=req)return b;
     return std::nullopt;
 }
 U32 heap_slab_alloc(Process& p,Win32State::Heap& h,std::uint8_t bucket) {
     auto& fl=h.free_lists[bucket];
     if(fl.empty()) {
-        const U32 slab=owned_allocation(p,kHeapSlabSize);
+        const U32 slab=owned_allocation(p,Win32State::Heap::slab_size);
         if(!slab)return 0u;
         h.slabs.push_back(slab);
-        const U32 stride=16u<<bucket;
-        const U32 count=kHeapSlabSize/stride;
+        const U32 stride=Win32State::Heap::slot_size(bucket);
+        const U32 count=Win32State::Heap::slab_size/stride;
         fl.reserve(count);
         for(U32 i=count;i>0;--i)fl.push_back(slab+(i-1u)*stride);
     }
@@ -316,7 +315,7 @@ U32 heap_reallocate(Process& p,U32 heap,U32 flags,U32 pointer,U32 size) {
     const auto prior=block->second;
     const auto old_bit=it->second.block_buckets.find(pointer);
     const bool old_is_slab=(old_bit!=it->second.block_buckets.end());
-    const U32 capacity=old_is_slab?(16u<<old_bit->second):p.memory.allocation(pointer).size;
+    const auto capacity=old_is_slab?Win32State::Heap::slot_size(old_bit->second):p.memory.allocation(pointer).size;
     // Check the budget before the in-place shortcut as well as before a move.
     // Failure must preserve the original allocation, bytes and requested size.
     if(size>guest_heap_max_block_size){p.set_error(8);return 0;}
@@ -1044,7 +1043,10 @@ U32 multibyte_to_wide(Process& p) {
     for(auto byte:input)output.push_back(byte>=128 && byte<160?cp1252[byte-128]:char16_t(byte));
 #endif
     if(!capacity)return U32(output.size());if(capacity<output.size()){p.set_error(122);return 0;}
-    p.memory.check(dest,output.size()*2,Memory::Write);for(std::size_t n=0;n<output.size();++n)p.memory.store(dest+U32(n*2),U32(output[n]),16);return U32(output.size());
+    p.memory.check(dest,output.size()*2,Memory::Write);
+    for(std::size_t index=0;index<output.size();++index)
+        p.memory.store(dest+U32(index*2),U32(output[index]),16);
+    return U32(output.size());
 }
 U32 wide_to_multibyte(Process& p) {
     const auto cp=arg(p,0)==0?1252u:arg(p,0)==1?437u:arg(p,0),flags=arg(p,1),source=arg(p,2),count=arg(p,3),dest=arg(p,4),capacity=arg(p,5),def=arg(p,6),used=arg(p,7);

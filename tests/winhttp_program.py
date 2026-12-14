@@ -60,6 +60,7 @@ def compare(args, out, port):
         run([args.tool, "project", str(fixture), str(project)], out)
         run([args.cmake, "-S", str(project), "-B", str(build), "-G", "Ninja",
              "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_TRY_COMPILE_CONFIGURATION=Release",
+             "-DWIN2WIN_OUTPUT_NAME=recompiled_program",
              f"-DCMAKE_CXX_COMPILER={args.cxx}",
              f"-DCMAKE_MAKE_PROGRAM={args.ninja}", f"-DWIN2WIN_SOURCE={source.parents[1]}"], out)
         run([args.cmake, "--build", str(build), "--target", "recompiled_program", "--parallel", "2"], out)

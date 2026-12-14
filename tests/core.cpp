@@ -2,7 +2,9 @@
 #include "win2win/integer.hpp"
 #include <algorithm>
 #include <initializer_list>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #define CHECK(x) do { if(!(x))throw std::runtime_error("check failed: " #x); } while(0)
 namespace {
@@ -281,7 +283,7 @@ int main(){try{
     {
         // Flat 4 GB virtual memory arena checks (ST + MT + protect/decommit/recommit)
         wr::Memory fm;
-        CHECK(fm.enable_flat_arena() && fm.has_flat_arena() && fm.flat_base()!=nullptr);
+        CHECK(fm.enable_flat_arena() && fm.has_flat_arena());
         fm.set_single_threaded(true);
         fm.map(0x00400000, 2*wr::Memory::PAGE, wr::Memory::Read|wr::Memory::Write);
         fm.store(0x00400004, 0x11223344u, 32);
@@ -290,7 +292,7 @@ int main(){try{
         CHECK(fm.load(0x00400004, 32)==0x11223344u);
         CHECK(fm.load(0x00400008, 16)==0xaabbu);
         CHECK(fm.load(0x0040000a, 8)==0xccu);
-        CHECK(*reinterpret_cast<const wr::U32*>(fm.flat_base()+0x00400004)==0x11223344u);
+        CHECK(*reinterpret_cast<const wr::U32*>(fm.pin_flat_arena().data()+0x00400004)==0x11223344u);
         fm.protect(0x00400000, wr::Memory::PAGE, wr::Memory::Read);
         bool write_fault=false;
         try { fm.store(0x00400004, 0x55667788u, 32); } catch(const wr::GuestFault& e) { write_fault=(e.kind==wr::FaultKind::memory); }
@@ -309,8 +311,103 @@ int main(){try{
         CHECK(fm.load(0x00400010, 32)==0u);
         fm.load_snapshot(snap_path);
         CHECK(fm.load(0x00400010, 32)==0xdeadbeefu);
+        const auto sealed = [&] {
+            std::ifstream input(snap_path, std::ios::binary);
+            CHECK(input);
+            return std::string(std::istreambuf_iterator<char>{input}, {});
+        }();
+        CHECK(sealed.starts_with("W2WSNAP2W2WSNAP1"));
+        const auto write = [&](std::string_view bytes) {
+            std::ofstream out(snap_path, std::ios::binary | std::ios::trunc);
+            out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            CHECK(out);
+        };
+        const auto reject = [&](std::string_view bytes) {
+            write(bytes);
+            const auto epoch = fm.exec_epoch();
+            bool rejected = false;
+            try {
+                fm.load_snapshot(snap_path);
+            } catch (const std::runtime_error& error) {
+                rejected = std::string_view(error.what()).find("checksum or trailer") != std::string_view::npos;
+            }
+            CHECK(rejected && fm.exec_epoch() == epoch);
+            CHECK(fm.load(0x00400010, 32) == 0x10203040u);
+        };
+        fm.store(0x00400010, 0x10203040u, 32);
+        auto corrupt = sealed;
+        corrupt[corrupt.size() - sizeof(wr::U32) - 1] ^= 1;
+        reject(corrupt);
+        reject(std::string_view(sealed).substr(0, sealed.size() - 1));
+        reject(sealed + 'x');
+        write(std::string_view(sealed).substr(8, sealed.size() - 8 - sizeof(wr::U32)));
+        fm.load_snapshot(snap_path);
+        CHECK(fm.load(0x00400010, 32) == 0xdeadbeefu);
         std::filesystem::remove(snap_path);
         fm.release(0x00400000);
+    }
+    {
+        constexpr wr::U32 base = 0x400000;
+        constexpr wr::U32 partial_base = base + 3 * wr::Memory::PAGE;
+        constexpr auto page = wr::Memory::PAGE;
+        wr::Memory memory;
+        memory.map(base, 2 * page, wr::Memory::Read | wr::Memory::Write);
+        memory.store(base, 0x12345678, 32);
+        memory.protect(base, page, wr::Memory::Read);
+        std::array<std::uint8_t, 3> backing{0x11, 0x22, 0x33};
+        memory.map_external(partial_base, backing, wr::Memory::Read);
+        std::ostringstream snapshot;
+        memory.save_snapshot(snapshot);
+        const auto contents = snapshot.str();
+
+        constexpr std::size_t region_count = 8;
+        constexpr std::size_t first_region = region_count + 4;
+        constexpr std::size_t first_page = first_region + 16;
+        constexpr std::size_t second_page = first_page + 8 + page;
+        constexpr std::size_t second_region = second_page + 8 + page;
+        constexpr std::size_t partial_data = second_region + 16 + 8;
+        CHECK(contents.size() == partial_data + page);
+        CHECK(contents.substr(partial_data, 3) == "\x11\x22\x33");
+        CHECK(contents.find_first_not_of('\0', partial_data + 3) == std::string::npos);
+
+        const auto reject = [&](const std::string& malformed) {
+            std::istringstream input(malformed);
+            const auto epoch = memory.exec_epoch();
+            bool rejected = false;
+            try {
+                memory.load_snapshot(input);
+            } catch (const std::runtime_error&) {
+                rejected = true;
+            }
+            CHECK(rejected && memory.exec_epoch() == epoch);
+            CHECK(memory.load(base, 32) == 0x12345678);
+            CHECK(memory.permissions(base) == wr::Memory::Read);
+            CHECK(memory.load(partial_base + 2, 8) == 0x33);
+        };
+        const auto reject_word = [&](std::size_t offset, wr::U32 value) {
+            auto malformed = contents;
+            std::memcpy(malformed.data() + offset, &value, sizeof(value));
+            reject(malformed);
+        };
+
+        reject(contents.substr(0, region_count));
+        reject(contents.substr(0, contents.size() - 1));
+        reject_word(region_count, 0xffffffffu);
+        reject_word(first_region + 4, 0);
+        reject_word(first_region + 12, 3);
+        reject_word(first_page, 0x00100000);
+        reject_word(second_page, 0);
+        reject_word(second_region, base);
+        reject_word(second_region, 0xffffffffu);
+
+        // Process snapshots can embed this record within a larger stream.
+        std::istringstream valid(contents + "trailer");
+        memory.load_snapshot(valid);
+        CHECK(valid.peek() == 't');
+        CHECK(memory.load(base, 32) == 0x12345678);
+        CHECK(memory.permissions(base) == wr::Memory::Read);
+        CHECK(memory.allocation(partial_base).size == backing.size());
+        CHECK(memory.load(partial_base + 2, 8) == 0x33);
     }
     {
         // PE .reloc pointer sweep in cfg.cpp

@@ -97,16 +97,24 @@ constexpr std::size_t indirect_site_record_limit=4096;
 }
 void install_registry(Process& p);
 void install_winsock_events(Process& p);
+#ifdef WIN2WIN_RUNTIME_WINHTTP
 void install_winhttp(Process& p);
+#endif
+#ifdef WIN2WIN_RUNTIME_IPHELPER
 void install_iphelper(Process& p);
+#endif
+#ifdef WIN2WIN_RUNTIME_NETBIOS
 void install_netbios(Process& p);
+#endif
 void install_xinput(Process& p);
 void install_d3dx9_math(Process& p);
 void install_d3d_reflect(Process& p);
 void install_d3dx_textures(Process& p);
 void install_d3dx11_compile(Process& p);
 void install_directinput8(Process& p);
+#ifdef WIN2WIN_RUNTIME_DIRECTSOUND
 void install_directsound(Process& p);
+#endif
 void install_ole(Process& p);
 void install_common_controls(Process& p);
 void dispatch_guest_stack_overflow(Process&,const GuestFault&);
@@ -166,19 +174,29 @@ Process::Process(StepFunction step,ProcessOptions opts,HotBlockFunction hot_step
     directdraw_=install_directdraw(*this);
     direct3d9_=install_direct3d9(*this);
     install_registry(*this);
+#ifdef WIN2WIN_RUNTIME_WAVEAUDIO
     wave_audio_=install_wave_audio(*this);
+#endif
     winsock_=install_winsock(*this);
     install_winsock_events(*this);
+#ifdef WIN2WIN_RUNTIME_WINHTTP
     install_winhttp(*this);
+#endif
+#ifdef WIN2WIN_RUNTIME_IPHELPER
     install_iphelper(*this);
+#endif
+#ifdef WIN2WIN_RUNTIME_NETBIOS
     install_netbios(*this);
+#endif
     install_xinput(*this);
     install_d3dx9_math(*this);
     install_d3d_reflect(*this);
     install_d3dx_textures(*this);
     install_d3dx11_compile(*this);
     install_directinput8(*this);
+#ifdef WIN2WIN_RUNTIME_DIRECTSOUND
     install_directsound(*this);
+#endif
     install_ole(*this);
     install_common_controls(*this);
 }
@@ -256,6 +274,7 @@ void Process::load(const Image& image,std::span<const LiftedImage> lifted) {
         }
     }
     image_base=image.base;image_size=image.size;entry=image.entry;input_sha256=sha256(image.bytes);
+    bind_snapshot_image(image, lifted);
     if(options.diagnostics_ms)diagnostics_=std::make_unique<ProcessDiagnostics>(options.diagnostics_ms,input_sha256);
     if(!options.stack_size || options.stack_base%4096 || options.stack_size%4096 || std::uint64_t(options.stack_base)+options.stack_size>0x100000000ull)throw std::runtime_error("invalid guest stack");
     memory.map(options.stack_base,options.stack_size,Memory::Read|Memory::Write);
@@ -344,222 +363,6 @@ void Process::load(const Image& image,std::span<const LiftedImage> lifted) {
     HotspotRegistry{}.apply(*this,image,lifted);
 }
 
-void Process::save_snapshot(const std::filesystem::path& path) {
-    if(!loaded_)throw std::runtime_error("cannot snapshot an unloaded process");
-    if(has_live_guest_workers())throw std::runtime_error("cannot snapshot while guest worker threads are running");
-    std::ofstream out(path,std::ios::binary|std::ios::trunc);
-    if(!out)throw std::runtime_error("cannot open process snapshot for writing: "+path.string());
-    auto write_pod=[&](const auto& v){out.write(reinterpret_cast<const char*>(&v),sizeof(v));};
-    constexpr char magic[8]={'W','2','W','P','R','O','C','3'};
-    out.write(magic,8);
-    write_pod(cpu.r);
-    write_pod(cpu.eip);
-    write_pod(cpu.flags);
-    write_pod(cpu.defined_flags);
-    write_pod(cpu.fs_base);
-    const std::uint8_t fs_v=cpu.fs_valid?1u:0u;
-    write_pod(fs_v);
-    write_pod(cpu.fp.bytes);
-    write_pod(cpu.segment_selectors);
-    write_pod(last_error);
-    write_pod(executed_instructions);
-    write_pod(fallback_interpreted_instructions_.load(std::memory_order_relaxed));
-    write_pod(api_calls);
-    const auto tls_state=static_cast<std::uint32_t>(tls_callback_state_);
-    write_pod(tls_state);
-    auto& w=state();
-    const auto write_u32_map=[&](const std::map<U32,U32>& m) {
-        const std::uint32_t n=std::uint32_t(m.size());write_pod(n);
-        for(const auto& [k,v]:m){write_pod(k);write_pod(v);}
-    };
-    const auto write_u32_set=[&](const std::set<U32>& s) {
-        const std::uint32_t n=std::uint32_t(s.size());write_pod(n);
-        for(const auto v:s)write_pod(v);
-    };
-    write_u32_map(w.tls);
-    write_u32_set(w.tls_used);
-    write_u32_set(w.virtual_reservations);
-    {
-        const std::uint32_t nh=std::uint32_t(w.heaps.size());write_pod(nh);
-        for(const auto& [h,heap]:w.heaps) {
-            write_pod(h);write_pod(heap.maximum);write_u32_map(heap.blocks);
-            const std::uint32_t nb=std::uint32_t(heap.block_buckets.size());write_pod(nb);
-            for(const auto& [ptr,b]:heap.block_buckets){write_pod(ptr);write_pod(b);}
-            for(const auto& fl:heap.free_lists) {
-                const std::uint32_t nfl=std::uint32_t(fl.size());write_pod(nfl);
-                for(const auto ptr:fl)write_pod(ptr);
-            }
-            const std::uint32_t ns=std::uint32_t(heap.slabs.size());write_pod(ns);
-            for(const auto s:heap.slabs)write_pod(s);
-        }
-    }
-    {
-        const std::uint32_t na=std::uint32_t(w.crt_aligned_blocks.size());write_pod(na);
-        for(const auto& [k,b]:w.crt_aligned_blocks){write_pod(k);write_pod(b.base);write_pod(b.size);}
-    }
-    {
-        const std::uint32_t no=std::uint32_t(w.crt_onexit.size());write_pod(no);
-        for(const auto v:w.crt_onexit)write_pod(v);
-    }
-    write_pod(w.next_heap);write_pod(w.next_handle);write_pod(w.process_heap);write_pod(w.crt_heap);
-    write_pod(w.command_line);write_pod(w.wide_command_line);write_pod(w.crt_fmode);write_pod(w.crt_commode);
-    write_pod(w.crt_matherr);write_pod(w.crt_app_type);write_pod(w.crt_thread_locale);
-    write_pod(w.unhandled_exception_filter);write_pod(w.crt_lock_base);write_pod(w.crt_iob);
-    write_pod(w.crt_invalid_parameter_handler);write_pod(w.crt_purecall_handler);
-    {
-        std::vector<std::tuple<U32,std::string,std::uint8_t,std::uint8_t,std::uint8_t,U32,U32,std::int64_t>> open_files;
-        for(const auto& [fh,f]:w.files) {
-            if(!f.owned || !f.stream || f.pipe || f.path.empty())continue;
-            std::int64_t pos=0;
-            if(f.read_cache && f.read_cache->pos_valid) {
-                pos=std::int64_t(f.read_cache->logical_pos);
-            } else {
-#ifdef _WIN32
-                pos=_ftelli64(f.stream.get());
-#else
-                pos=std::ftell(f.stream.get());
-#endif
-            }
-            const auto u8=f.path.u8string();
-            open_files.emplace_back(fh,std::string(reinterpret_cast<const char*>(u8.data()),u8.size()),
-                std::uint8_t(f.read?1:0),std::uint8_t(f.write?1:0),std::uint8_t(f.overlapped?1:0),
-                f.type,f.share,pos>=0?pos:0);
-        }
-        const std::uint32_t nf=std::uint32_t(open_files.size());write_pod(nf);
-        for(const auto& [fh,ps,rd,wr_b,ov,tp,sh,pos]:open_files) {
-            write_pod(fh);
-            const std::uint32_t plen=std::uint32_t(ps.size());write_pod(plen);
-            if(plen)out.write(ps.data(),plen);
-            write_pod(rd);write_pod(wr_b);write_pod(ov);write_pod(tp);write_pod(sh);write_pod(pos);
-        }
-    }
-    memory.save_snapshot(out);
-    if(!out)throw std::runtime_error("failed writing process snapshot: "+path.string());
-}
-
-void Process::load_snapshot(const std::filesystem::path& path) {
-    if(!loaded_)throw std::runtime_error("cannot restore snapshot into an unloaded process");
-    std::ifstream in(path,std::ios::binary);
-    if(!in)throw std::runtime_error("cannot open process snapshot for reading: "+path.string());
-    auto read_pod=[&](auto& v){in.read(reinterpret_cast<char*>(&v),sizeof(v));};
-    char magic[8]{};
-    in.read(magic,8);
-    const bool v1=(std::memcmp(magic,"W2WPROC1",8)==0);
-    const bool v2=(std::memcmp(magic,"W2WPROC2",8)==0);
-    const bool v3=(std::memcmp(magic,"W2WPROC3",8)==0);
-    if(!in || (!v1 && !v2 && !v3))throw std::runtime_error("invalid Win2Win process snapshot header");
-    read_pod(cpu.r);
-    read_pod(cpu.eip);
-    read_pod(cpu.flags);
-    read_pod(cpu.defined_flags);
-    read_pod(cpu.fs_base);
-    std::uint8_t fs_v=0;
-    read_pod(fs_v);
-    cpu.fs_valid=fs_v!=0;
-    read_pod(cpu.fp.bytes);
-    read_pod(cpu.segment_selectors);
-    read_pod(last_error);
-    read_pod(executed_instructions);
-    mt_executed_instructions_.store(executed_instructions,std::memory_order_relaxed);
-    std::uint64_t fallback=0;
-    if(v3)read_pod(fallback);
-    fallback_interpreted_instructions_.store(fallback,std::memory_order_relaxed);
-    read_pod(api_calls);
-    std::uint32_t tls_state=0;
-    read_pod(tls_state);
-    tls_callback_state_=static_cast<TlsCallbackState>(tls_state);
-    auto& w=state();
-    const auto read_u32_map=[&](std::map<U32,U32>& m) {
-        m.clear();
-        std::uint32_t n=0;read_pod(n);
-        for(std::uint32_t i=0;i<n;++i){U32 k=0,v=0;read_pod(k);read_pod(v);m[k]=v;}
-    };
-    const auto read_u32_set=[&](std::set<U32>& s) {
-        s.clear();
-        std::uint32_t n=0;read_pod(n);
-        for(std::uint32_t i=0;i<n;++i){U32 v=0;read_pod(v);s.insert(v);}
-    };
-    read_u32_map(w.tls);
-    read_u32_set(w.tls_used);
-    read_u32_set(w.virtual_reservations);
-    {
-        w.heaps.clear();
-        std::uint32_t nh=0;read_pod(nh);
-        for(std::uint32_t i=0;i<nh;++i) {
-            U32 h=0,mx=0;read_pod(h);read_pod(mx);
-            Win32State::Heap heap{};heap.maximum=mx;
-            read_u32_map(heap.blocks);
-            if(v2 || v3) {
-                std::uint32_t nb=0;read_pod(nb);
-                for(std::uint32_t j=0;j<nb;++j){U32 ptr=0;std::uint8_t b=0;read_pod(ptr);read_pod(b);heap.block_buckets[ptr]=b;}
-                for(auto& fl:heap.free_lists) {
-                    std::uint32_t nfl=0;read_pod(nfl);
-                    fl.resize(nfl);
-                    for(std::uint32_t j=0;j<nfl;++j)read_pod(fl[j]);
-                }
-                std::uint32_t ns=0;read_pod(ns);
-                heap.slabs.resize(ns);
-                for(std::uint32_t j=0;j<ns;++j)read_pod(heap.slabs[j]);
-            }
-            w.heaps.emplace(h,std::move(heap));
-        }
-    }
-    {
-        w.crt_aligned_blocks.clear();
-        std::uint32_t na=0;read_pod(na);
-        for(std::uint32_t i=0;i<na;++i) {
-            U32 k=0,b=0,sz=0;read_pod(k);read_pod(b);read_pod(sz);
-            w.crt_aligned_blocks[k]={b,sz};
-        }
-    }
-    {
-        w.crt_onexit.clear();
-        std::uint32_t no=0;read_pod(no);
-        w.crt_onexit.resize(no);
-        for(std::uint32_t i=0;i<no;++i)read_pod(w.crt_onexit[i]);
-    }
-    read_pod(w.next_heap);read_pod(w.next_handle);read_pod(w.process_heap);read_pod(w.crt_heap);
-    read_pod(w.command_line);read_pod(w.wide_command_line);read_pod(w.crt_fmode);read_pod(w.crt_commode);
-    read_pod(w.crt_matherr);read_pod(w.crt_app_type);read_pod(w.crt_thread_locale);
-    read_pod(w.unhandled_exception_filter);read_pod(w.crt_lock_base);read_pod(w.crt_iob);
-    read_pod(w.crt_invalid_parameter_handler);read_pod(w.crt_purecall_handler);
-    {
-        w.files.clear();
-        std::uint32_t nf=0;read_pod(nf);
-        for(std::uint32_t i=0;i<nf;++i) {
-            U32 fh=0,plen=0,tp=1,sh=7;std::uint8_t rd=0,wr_b=0,ov=0;std::int64_t pos=0;
-            read_pod(fh);read_pod(plen);
-            std::string ps(plen,'\0');
-            if(plen)in.read(ps.data(),plen);
-            read_pod(rd);read_pod(wr_b);read_pod(ov);read_pod(tp);read_pod(sh);read_pod(pos);
-            if(!in)throw std::runtime_error("truncated Win2Win process snapshot file entry");
-            const auto fpath=std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(ps.data()),ps.size()));
-            const char* mode=(rd && wr_b)?"r+b":(wr_b?"r+b":"rb");
-#ifdef _WIN32
-            std::FILE* raw=_wfopen(fpath.c_str(),(rd && wr_b)?L"r+b":(wr_b?L"r+b":L"rb"));
-#else
-            std::FILE* raw=std::fopen(fpath.c_str(),mode);
-#endif
-            (void)mode;
-            if(raw) {
-#ifdef _WIN32
-                _fseeki64(raw,pos,SEEK_SET);
-#else
-                std::fseek(raw,long(pos),SEEK_SET);
-#endif
-                Win32State::File f{};
-                f.stream=std::shared_ptr<std::FILE>(raw,&std::fclose);
-                f.owned=true;f.read=rd!=0;f.write=wr_b!=0;f.overlapped=ov!=0;f.type=tp;f.share=sh;f.path=fpath;
-                w.files.emplace(fh,std::move(f));
-            }
-        }
-    }
-    if(!in)throw std::runtime_error("truncated Win2Win process snapshot");
-    memory.load_snapshot(in);
-    main_slot_.context=cpu;
-    main_slot_.last_error=last_error;
-    main_slot_.tls=w.tls;
-}
 void Process::init_fast_apis() {
     auto find_thunk=[&](const char* dll,const char* name)->U32 {
         const auto key=module_key(dll)+"!"+name;
@@ -719,7 +522,8 @@ bool Process::try_fast_mt_api(Cpu& ctx,U32 eip,U32 thread_id,std::map<U32,U32>& 
         const U32 dst=arg(0), src=arg(1), n=arg(2);
         if(n>0) {
             if(n>64u*1024u*1024u)return false;
-            auto* base=memory.flat_base();
+            const auto arena=memory.pin_flat_arena();
+            auto* base=arena.data();
             if(base && memory.flat_range_writable(dst,n) && memory.flat_range_readable(src,n)) {
                 if(eip==fast_apis_.memmove_fn)std::memmove(base+dst,base+src,n);
                 else std::memcpy(base+dst,base+src,n);
@@ -734,7 +538,8 @@ bool Process::try_fast_mt_api(Cpu& ctx,U32 eip,U32 thread_id,std::map<U32,U32>& 
         const U32 dst=arg(0), val=arg(1), n=arg(2);
         if(n>0) {
             if(n>64u*1024u*1024u)return false;
-            auto* base=memory.flat_base();
+            const auto arena=memory.pin_flat_arena();
+            auto* base=arena.data();
             if(base && memory.flat_range_writable(dst,n)) {
                 std::memset(base+dst,int(val&0xffu),n);
                 ctx.r[EAX]=dst; ctx.r[ESP]+=4u; ctx.eip=ret; return true;
@@ -747,7 +552,8 @@ bool Process::try_fast_mt_api(Cpu& ctx,U32 eip,U32 thread_id,std::map<U32,U32>& 
        eip==fast_apis_.interlocked_xchg || eip==fast_apis_.interlocked_xadd ||
        eip==fast_apis_.interlocked_cmpxchg) {
         const U32 ptr=arg(0);
-        auto* base=memory.flat_base();
+        const auto arena=memory.pin_flat_arena();
+        auto* base=arena.data();
         if(!base || (ptr&3u)!=0 || !memory.flat_range_writable(ptr,4u))return false;
         std::atomic_ref<U32> cell(*reinterpret_cast<U32*>(base+ptr));
         const U32 ret=memory.load(ctx.r[ESP],32);
@@ -770,7 +576,8 @@ bool Process::try_fast_mt_api(Cpu& ctx,U32 eip,U32 thread_id,std::map<U32,U32>& 
     if(eip==fast_apis_.read_file && win32_) {
         const U32 handle=arg(0), pointer=arg(1), size=arg(2), transferred=arg(3), overlap=arg(4);
         if(overlap || !transferred || size>64u*1024u*1024u)return false;
-        auto* base=memory.flat_base();
+        const auto arena=memory.pin_flat_arena();
+        auto* base=arena.data();
         if(!base || !memory.flat_range_writable(transferred,4u) ||
            (size>0u && !memory.flat_range_writable(pointer,size)))return false;
         std::shared_ptr<std::FILE> stream;
@@ -1056,6 +863,21 @@ std::optional<Process::ImportStackSignature> Process::import_stack_signature(
     if(!api.function)return {};
     return ImportStackSignature{api.arguments,api.caller_cleans_stack};
 }
+std::map<std::string, BridgeImport> Process::registered_bridge_imports() const {
+    std::map<std::string, BridgeImport> entries;
+    for (const auto& [key, address] : api_names_) {
+        const auto& api = apis_.at(address);
+        if (api.function) {
+            entries.emplace(key, BridgeImport{ImportSupport::function,
+                            ImportStackSignature{api.arguments, api.caller_cleans_stack}});
+        }
+    }
+    for (const auto& [key, address] : data_names_) {
+        entries.emplace(key, BridgeImport{ImportSupport::data, std::nullopt});
+    }
+    return entries;
+}
+
 bool Process::has_com_registration(std::string_view requested) const {
     const bool method=requested.find("::")!=std::string_view::npos;
     return std::any_of(apis_.begin(),apis_.end(),[&](const auto& registration) {
@@ -1182,9 +1004,9 @@ U32 Process::module_handle_ex(const std::string& name,std::optional<U32> address
     if(address) {
         const auto at=*address;
         if(loaded_ && at>=image_base && at-image_base<image_size)return image_base;
-        for(const auto& [name,module]:modules_) {
+        for(const auto& [module_name,module]:modules_) {
             if(module.visible && module.image_size && at>=module.handle && at-module.handle<module.image_size)
-                return unchanged?module.handle:retain_module(modules_.at(name),pin);
+                return unchanged?module.handle:retain_module(modules_.at(module_name),pin);
         }
         const auto next=apis_.upper_bound(at);
         if(next!=apis_.begin()) {

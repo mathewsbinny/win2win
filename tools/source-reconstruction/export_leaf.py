@@ -38,6 +38,8 @@ RECIPROCAL_DIFFERENCE_READ_LIMIT = 39
 REPEATED_FILL_KIND = "fill_dwords_from_stack_seed"
 RECEIVER_COMPARE_KIND = "compare_receiver_fields_then_load"
 RECEIVER_BIT_SELECT_KIND = "select_by_masked_receiver_bits"
+RECEIVER_MASKED_LOAD_KIND = "load_shifted_receiver_bits"
+RECEIVER_DIRTY_STATE_KIND = "set_receiver_state_and_dirty_flags"
 RECEIVER_BIT_SELECT_READ_LIMIT = 40
 RECEIVER_COMPARE_READ_LIMIT = 56
 ORDERED_RECEIVER_COPY_KIND = "copy_ordered_receiver_dwords"
@@ -52,6 +54,9 @@ STACK_COMPARE_KIND = "compare_stack_pointer_dwords"
 INDEXED_ADDRESS_KIND = "indexed_address"
 INDEXED_RECEIVER_KIND = "indexed_receiver_access"
 STACK_DWORD_COPY_KIND = "copy_stack_dwords_to_pointer"
+STACK_BOOL_KIND = "normalize_stack_byte"
+ORDERED_STACK_RECEIVER_KIND = "copy_ordered_stack_args_to_receiver"
+STACK_RECEIVER_READ_LIMIT = 72
 STACK_TRANSFER_KIND = "store_stack_scalar_bits"
 X87_LOAD_KIND = "load_x87_scalar"
 X87_CONSTANT_KIND = "load_x87_constant"
@@ -829,6 +834,97 @@ def decode_unsigned_remainder_leaf(code):
     return STACK_REMAINDER_KIND, operand, code[:length], cleanup
 
 
+def decode_stack_boolean_leaf(code):
+    cleared, stored = None, None
+    if code.startswith((b"\x33\xc0", b"\x31\xc0")):
+        arg = decode_stack_load(code[2:], opcode=0x38)
+        if arg is None:
+            return None
+        slot, position = arg[0], arg[1] + 2
+        clear = decode_base_displacement(code, position, 0xc7, 1)
+        if clear is not None:
+            cleared, position = clear
+            if not code.startswith(b"\x00" * 4, position):
+                return None
+            position += 4
+        if not code.startswith(b"\x0f\x95\xc0", position):
+            return None
+        position += 3
+        store = decode_base_displacement(code, position, 0x89, 1)
+        if store is not None:
+            stored, position = store
+            base, step = 0, 1
+        elif cleared is None and code.startswith(b"\x8d\x04", position) and position + 7 <= len(code):
+            sib = code[position + 2]
+            if sib & 0x3f != 5:
+                return None
+            step = 1 << (sib >> 6)
+            base = int.from_bytes(code[position + 3:position + 7], "little")
+            position += 7
+        else:
+            return None
+    else:
+        arg = decode_stack_load(code, opcode=0x8a)
+        if arg is None:
+            return None
+        slot, position = arg
+        if (not code.startswith(b"\xf6\xd8\x1b\xc0\x83\xe0", position)
+                or code[position + 7:position + 9] != b"\x83\xc0"
+                or position + 10 > len(code)):
+            return None
+        step = int.from_bytes(code[position + 6:position + 7], "little", signed=True)
+        base = int.from_bytes(code[position + 9:position + 10], "little", signed=True)
+        position += 10
+    tail = decode_near_return(code, position, slot)
+    if tail is None or (stored is not None and not tail[1]):
+        return None
+    size, cleanup = tail
+    operand = dict(slot=slot, receiver=stored is not None, cleared=cleared, stored=stored, base=base, step=step)
+    return STACK_BOOL_KIND, operand, code[:size], cleanup
+
+
+def decode_ordered_stack_receiver_leaf(code):
+    position = 0
+    operations, origins, pending = [], {}, set()
+    offsets, slots = set(), set()
+    load_after_store = False
+    while len(operations) < 16 and position + 2 <= len(code):
+        if code[position] == 0x8b:
+            register = (code[position + 1] >> 3) & 7
+            load = decode_stack_load(code[position:], destination=register) if register in (0, 2) else None
+            if load is None or register in pending:
+                return None
+            slot, width = load
+            operations.append({"load": register, "slot": slot})
+            origins[register] = slot
+            pending.add(register)
+            slots.add(slot)
+            load_after_store |= bool(offsets)
+            position += width
+        elif code[position] == 0x89:
+            register = (code[position + 1] >> 3) & 7
+            if register not in origins:
+                return None
+            store = decode_base_displacement(code, position, 0x89, (register << 3) | 1)
+            if store is None:
+                return None
+            offset, position = store
+            if offset in offsets or not -0x4000 <= offset <= 0x4000:
+                return None
+            offsets.add(offset)
+            pending.discard(register)
+            operations.append({"store": offset, "register": register, "slot": origins[register]})
+        else:
+            break
+    if not load_after_store or len(slots) < 2 or 0 not in origins or pending:
+        return None
+    tail = decode_near_return(code, position, max(slots))
+    if tail is None or not tail[1]:
+        return None
+    size, cleanup = tail
+    return ORDERED_STACK_RECEIVER_KIND, dict(operations=operations, return_slot=origins[0]), code[:size], cleanup
+
+
 def decode_stack_dword_copy_leaf(code):
     # Load the volatile registers before any store, even when the destination aliases the stack.
     loads = {}
@@ -1508,6 +1604,63 @@ def decode_receiver_compare_leaf(code):
     return RECEIVER_COMPARE_KIND, operand, code[:length], cleanup
 
 
+def decode_receiver_masked_load_leaf(code):
+    load = decode_base_displacement(code, 0, 0x8b, 1)
+    if load is None:
+        return None
+    field, position = load
+    shift = 0
+    if code.startswith(b"\xd1\xe8", position):
+        shift, position = 1, position + 2
+    elif code.startswith(b"\xc1\xe8", position):
+        operand = code[position + 2:position + 3]
+        if not operand or not 1 <= operand[0] <= 31:
+            return None
+        shift, position = operand[0], position + 3
+    if code.startswith(b"\x83\xe0", position) and position + 3 < len(code):
+        mask, position = code[position + 2], position + 3
+        if mask >= 128:
+            return None
+    elif code.startswith(b"\x25", position) and position + 5 < len(code):
+        mask = int.from_bytes(code[position + 1:position + 5], "little")
+        position += 5
+    else:
+        return None
+    if mask == 0 or not code.startswith(b"\xc3", position):
+        return None
+    return RECEIVER_MASKED_LOAD_KIND, dict(field=field, shift=shift, mask=mask), code[:position + 1], 0
+
+
+def decode_receiver_dirty_state_leaf(code):
+    if not code.startswith(b"\xb8") or len(code) < 18:
+        return None
+    state = int.from_bytes(code[1:5], "little")
+    if not 0 < state <= 0xffff:
+        return None
+    compared = decode_base_displacement(code, 5, 0x39, 1)
+    if compared is None:
+        return None
+    field, branch = compared
+    if not code.startswith(b"\x74", branch) or code[branch + 2:branch + 4] != b"\x66\x81":
+        return None
+    dirty = decode_base_displacement(code, branch + 3, 0x81, 9)
+    if dirty is None:
+        return None
+    flags, immediate = dirty
+    store = decode_base_displacement(code, immediate + 2, 0x89, 1)
+    if store is None:
+        return None
+    stored_field, ret = store
+    if (stored_field != field or code[branch + 1] != ret - branch - 2
+            or not code.startswith(b"\xc3", ret)):
+        return None
+    mask = int.from_bytes(code[immediate:immediate + 2], "little")
+    if not mask:
+        return None
+    operand = dict(field=field, flags=flags, mask=mask, state=state, branch=branch)
+    return RECEIVER_DIRTY_STATE_KIND, operand, code[:ret + 1], 0
+
+
 def decode_receiver_bit_select_leaf(code):
     field_load = decode_base_displacement(code, 0, 0x8b, 1)
     if field_load is None:
@@ -1698,6 +1851,12 @@ def decode_source_leaf(code):
     publication = decode_pointer_publication_leaf(code)
     if publication is not None:
         return publication
+    ordered_stack = decode_ordered_stack_receiver_leaf(code)
+    if ordered_stack is not None:
+        return ordered_stack
+    stack_boolean = decode_stack_boolean_leaf(code)
+    if stack_boolean is not None:
+        return stack_boolean
     stack_copy = decode_stack_dword_copy_leaf(code)
     if stack_copy is not None:
         return stack_copy
@@ -1821,6 +1980,9 @@ def decode_source_leaf(code):
     repeated_fill = decode_repeated_fill_leaf(code)
     if repeated_fill is not None:
         return repeated_fill
+    receiver_state = decode_receiver_masked_load_leaf(code) or decode_receiver_dirty_state_leaf(code)
+    if receiver_state is not None:
+        return receiver_state
     receiver_bit_select = decode_receiver_bit_select_leaf(code)
     if receiver_bit_select is not None:
         return receiver_bit_select
@@ -1899,6 +2061,11 @@ def recover(pe, entry, *, allow_fixed_addresses=False):
                 extended = decode_receiver_argument_init_leaf(read_code(pe, entry, ARGUMENT_INIT_READ_LIMIT))
             if extended is None and code.startswith(REALIGNED_FRAME + b"\xf3\x0f"):
                 extended = decode_framed_sse_transfer_leaf(read_code(pe, entry, FRAMED_SSE_READ_LIMIT))
+        if extended is None and len(code) == SOURCE_READ_LIMIT:
+            if code[:3] in (b"\x8b\x44\x24", b"\x8b\x54\x24"):
+                extended = decode_ordered_stack_receiver_leaf(read_code(pe, entry, STACK_RECEIVER_READ_LIMIT))
+            elif code[:5] in (b"\x33\xc0\x38\x44\x24", b"\x31\xc0\x38\x44\x24"):
+                extended = decode_stack_boolean_leaf(read_code(pe, entry, 40))
         if extended is None:
             raise ValueError(f"{entry:#x}: {error}") from error
         kind, operand, code, stack_bytes = extended
@@ -1936,7 +2103,8 @@ def recover(pe, entry, *, allow_fixed_addresses=False):
                 POINTER_PUBLICATION_KIND, INTERLEAVED_PAIR_KIND, SCALED_RECEIVER_ADD_KIND,
                 FRAMED_SCALAR_KIND, SCALAR_SUBTRACT_KIND, X87_CONSTANT_KIND, CONDITIONAL_SCALAR_KIND,
                 NULL_GUARDED_POINTER_KIND, REPEATED_FILL_KIND, RECEIVER_COMPARE_KIND, RECIPROCAL_DIFFERENCE_KIND,
-                ORDERED_RECEIVER_COPY_KIND, FRAMED_SSE_TRANSFER_KIND, REALIGNED_X87_COPY_KIND, RECEIVER_BIT_SELECT_KIND):
+                ORDERED_RECEIVER_COPY_KIND, FRAMED_SSE_TRANSFER_KIND, REALIGNED_X87_COPY_KIND, RECEIVER_BIT_SELECT_KIND,
+                RECEIVER_MASKED_LOAD_KIND, RECEIVER_DIRTY_STATE_KIND, STACK_BOOL_KIND, ORDERED_STACK_RECEIVER_KIND):
         sites = relocation_sites(pe)
         rva = entry - pe.OPTIONAL_HEADER.ImageBase
         extends_before_entry = kind in (INDEXED_RECEIVER_KIND, STACK_DWORD_COPY_KIND, INTERLEAVED_PAIR_KIND)
@@ -1946,7 +2114,9 @@ def recover(pe, entry, *, allow_fixed_addresses=False):
         extends_before_entry |= kind in (FRAMED_SCALAR_KIND, SCALAR_SUBTRACT_KIND, X87_CONSTANT_KIND,
                                           CONDITIONAL_SCALAR_KIND, NULL_GUARDED_POINTER_KIND, REPEATED_FILL_KIND,
                                           RECEIVER_COMPARE_KIND, RECIPROCAL_DIFFERENCE_KIND, ORDERED_RECEIVER_COPY_KIND,
-                                          FRAMED_SSE_TRANSFER_KIND, REALIGNED_X87_COPY_KIND, RECEIVER_BIT_SELECT_KIND)
+                                          FRAMED_SSE_TRANSFER_KIND, REALIGNED_X87_COPY_KIND, RECEIVER_BIT_SELECT_KIND,
+                                          RECEIVER_MASKED_LOAD_KIND, RECEIVER_DIRTY_STATE_KIND,
+                                          STACK_BOOL_KIND, ORDERED_STACK_RECEIVER_KIND)
         position = bisect_left(sites, rva - 3 if extends_before_entry else rva)
         if position < len(sites) and sites[position] < rva + len(code):
             raise ValueError(f"{entry:#x}: scalar leaf intersects a base relocation")
@@ -2451,6 +2621,23 @@ def emit(out, routines, digest, *, fixed_data_fixture_base=None):
             stack_slots = 0
             raw = [f"        _emit {byte:#x}" for byte in bytes.fromhex(routine["x86_bytes"])]
             body = ["    __asm {", "        // Each original load or store can observe the previous writes.", *raw, "    }"]
+        elif kind in (RECEIVER_MASKED_LOAD_KIND, RECEIVER_DIRTY_STATE_KIND):
+            naked = True
+            parameters = ["void* receiver"]
+            arguments = ["receiver"]
+            field = operand["field"]
+            flags = operand.get("flags", field)
+            start = min(0, field, flags)
+            end = max(0, field + 4, flags + 2)
+            replay_fits = end - start <= 65536
+            replay_setup = [
+                f"        unsigned char storage[{end - start}]{{}};",
+                f"        auto* receiver = storage + {-start};",
+                f"        std::memcpy(storage + {field - start}, &field, sizeof field);",
+            ]
+            raw = [f"        _emit {byte:#x}" for byte in bytes.fromhex(routine["x86_bytes"])]
+            body = ["    __asm {", "        // Retain partial writes, defined flags and original branch encodings.",
+                    *raw, "    }"]
         elif kind == RECEIVER_BIT_SELECT_KIND:
             naked = True
             parameters = ["const void* receiver"]
@@ -2715,6 +2902,31 @@ def emit(out, routines, digest, *, fixed_data_fixture_base=None):
                 "        ret 4",
                 "    }",
             ]
+        elif kind in (STACK_BOOL_KIND, ORDERED_STACK_RECEIVER_KIND):
+            naked = True
+            receiver = operand["receiver"] if kind == STACK_BOOL_KIND else True
+            convention = "__fastcall" if receiver else "__stdcall" if stack_slots else "__cdecl"
+            slots = max(stack_slots, operand.get("slot", 0) // 4)
+            parameters = ["std::uint32_t"] * slots
+            if kind == STACK_BOOL_KIND:
+                arguments = ["0u"] * slots
+                arguments[operand["slot"] // 4 - 1] = "field"
+                offsets = [offset for offset in (operand["cleared"], operand["stored"]) if offset is not None]
+            else:
+                arguments = [f"(field ^ {slot * 0x31415926 & 0xffffffff:#x}u)" for slot in range(slots)]
+                offsets = [op["store"] for op in operand["operations"] if "store" in op]
+            if receiver:
+                parameters = ["void* receiver", "std::uint32_t", *parameters]
+                arguments = ["receiver", "0u", *arguments]
+                low, high = min(0, *offsets), max(0, *offsets) + 4
+                replay_fits = high - low <= 65536
+                replay_setup = [f"        unsigned char actual[{high - low}]{{}}, expected[{high - low}]{{}};",
+                                f"        void* receiver = actual + {-low};",
+                                "        std::memset(actual, 0xad, sizeof actual);",
+                                "        std::memcpy(expected, actual, sizeof actual);"]
+            stack_slots = 0
+            body = ["    __asm {", "        // Preserve argument reads and writes in their decoded order.",
+                    *[f"        _emit {byte:#x}" for byte in bytes.fromhex(routine["x86_bytes"])], "    }"]
         elif kind == STACK_DWORD_COPY_KIND:
             naked = True
             receiver = operand["receiver"]
@@ -3170,6 +3382,23 @@ def emit(out, routines, digest, *, fixed_data_fixture_base=None):
                 ]
             else:
                 case = ["        return 4;"]
+        elif kind == RECEIVER_DIRTY_STATE_KIND:
+            field_index = operand["field"] - start
+            flag_index = operand["flags"] - start
+            case = [*replay_setup,
+                    "        unsigned char expected[sizeof storage];",
+                    "        std::memcpy(expected, storage, sizeof storage);",
+                    f"        const std::uint32_t state = {operand['state']:#x}u;",
+                    "        if (field != state) {",
+                    "            std::uint16_t dirty;",
+                    f"            std::memcpy(&dirty, expected + {flag_index}, sizeof dirty);",
+                    f"            dirty |= {operand['mask']:#x}u;",
+                    f"            std::memcpy(expected + {flag_index}, &dirty, sizeof dirty);",
+                    f"            std::memcpy(expected + {field_index}, &state, sizeof state);",
+                    "        }",
+                    f"        const auto result = {call};",
+                    "        if (result != state || std::memcmp(storage, expected, sizeof storage)) return 3;",
+                    "        return print_result(result);"]
         elif kind == ORDERED_RECEIVER_COPY_KIND:
             case = ordered_copy_replay(operand["operations"], call)
         elif kind == FRAMED_SCALAR_KIND and operand["mode"] == "empty":
@@ -3243,6 +3472,32 @@ def emit(out, routines, digest, *, fixed_data_fixture_base=None):
                 f"        if (word != 0x80000000u + field * {operand['multiplier']:#x}u) return 3;",
                 "        return print_result(word);",
             ]
+        elif kind == STACK_BOOL_KIND:
+            normalized = "static_cast<std::uint32_t>((field & 0xffu) != 0)"
+            case = [*replay_setup, f"        const auto bit = {normalized};"]
+            if operand["receiver"]:
+                if operand["cleared"] is not None:
+                    case.append(f"        std::memset(expected + {operand['cleared'] - low}, 0, 4);")
+                case.extend([f"        std::memcpy(expected + {operand['stored'] - low}, &bit, sizeof bit);",
+                             f"        const auto result = {call};",
+                             "        if (result != bit || std::memcmp(actual, expected, sizeof actual)) return 3;",
+                             "        return print_result(result);"])
+            else:
+                base, step = (operand[key] & 0xffffffff for key in ("base", "step"))
+                case.extend([f"        const auto result = {call};",
+                             f"        if (result != {base:#x}u + bit * {step:#x}u) return 3;",
+                             "        return print_result(result);"])
+        elif kind == ORDERED_STACK_RECEIVER_KIND:
+            case = [*replay_setup]
+            for i, op in enumerate(operand["operations"]):
+                if "store" in op:
+                    argument = arguments[1 + op["slot"] // 4]
+                    case.extend([f"        const std::uint32_t word_{i} = {argument};",
+                                 f"        std::memcpy(expected + {op['store'] - low}, &word_{i}, sizeof word_{i});"])
+            expected_return = arguments[1 + operand["return_slot"] // 4]
+            case.extend([f"        const auto result = {call};",
+                         f"        if (result != {expected_return} || std::memcmp(actual, expected, sizeof actual)) return 3;",
+                         "        return print_result(result);"])
         elif kind == STACK_DWORD_COPY_KIND:
             case = [
                 *replay_setup,

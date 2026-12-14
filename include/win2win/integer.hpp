@@ -124,7 +124,8 @@ inline U32 bit_op(State& s,U32 value,U32 bit,unsigned w,unsigned kind) {
     s.defined_flags=(s.defined_flags&~(OF|SF|AF|PF))|CF;
     if(kind==1)return value|m;if(kind==2)return value&~m;if(kind==3)return value^m;return value;
 }
-inline void cmpxchg8b(Cpu& cpu, Memory& memory, U32 address) {
+template<class MemoryView>
+inline void cmpxchg8b(Cpu& cpu, MemoryView& memory, U32 address) {
     std::uint64_t expected = std::uint64_t(cpu.r[EAX]) | (std::uint64_t(cpu.r[EDX]) << 32);
     const std::uint64_t desired = std::uint64_t(cpu.r[EBX]) | (std::uint64_t(cpu.r[ECX]) << 32);
     const bool equal = memory.atomic_cmpxchg64(address, expected, desired);

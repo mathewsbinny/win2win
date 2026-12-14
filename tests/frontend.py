@@ -1605,7 +1605,7 @@ class Frontend(unittest.TestCase):
         image = make_pe(bytes.fromhex('0fc708 f00fc70e c3'))
         source = self.path / 'slice.cpp'
         self.invoke('lift', image, source)
-        self.assertEqual(source.read_text().count('wr::cmpxchg8b(s,m,'), 2)
+        self.assertEqual(source.read_text().count('wr::cmpxchg8b(s,fm,'), 2)
         report = json.loads(self.invoke('coverage', image).stdout)
         self.assertEqual(report['supported_instruction_forms'], 3)
         self.assertEqual(report['unsupported_forms'], [])
@@ -1678,6 +1678,53 @@ class Frontend(unittest.TestCase):
         dispatch = (proj / 'dispatch.cpp').read_text(encoding='utf-8')
         self.assertIn('kFunctions[]', dispatch)
 
+    def test_straight_run_eip_and_direct_jump(self):
+        # Straight setup, then a loop containing a direct jump over UD2.
+        code = bytes.fromhex('31c0 b902000000 83c007 eb02 0f0b 49 75f6 c3')
+        for name, options, source in (
+            ('page', (), 'code_page_1025.cpp'),
+            ('function', ('--function-lift',), 'fn_group_0.cpp'),
+            ('fast', ('--function-lift', '--fast-codegen'), 'fn_group_0.cpp'),
+        ):
+            with self.subTest(mode=name):
+                project = self.path / name
+                self.invoke('project', make_pe(code), project, *options)
+                text = (project / source).read_text(encoding='utf-8')
+                run = text.split('budget-=1u;\n', 1)[1].split('completed+=2u;', 1)[0]
+                self.assertNotIn('s.eip=0x401002u;', run)
+                self.assertIn('s.eip=0x401007u;last_pc=0x401002u;', run)
+                self.assertIn('{auto target=0x40100eu;s.eip=target;}', text)
+                self.assertIn('goto L_40100e;', text)
+
+    def test_straight_run_stops_before_implicit_stack_access(self):
+        code = bytes.fromhex('bc00105000 31c0 50 58 40 c3')
+        for name, options, source in (
+            ('page', (), 'code_page_1025.cpp'),
+            ('function', ('--function-lift',), 'fn_group_0.cpp'),
+            ('fast', ('--function-lift', '--fast-codegen'), 'fn_group_0.cpp'),
+        ):
+            with self.subTest(mode=name):
+                project = self.path / name
+                self.invoke('project', make_pe(code), project, *options)
+                text = (project / source).read_text(encoding='utf-8')
+                run = text.split('budget-=1u;\n', 1)[1].split('completed+=2u;', 1)[0]
+                self.assertIn('s.eip=0x401007u;last_pc=0x401005u;', run)
+                self.assertNotIn('wr::push', run)
+                self.assertNotIn('wr::pop', run)
+                self.assertIn('wr::push', text)
+                self.assertIn('wr::pop', text)
+
+    def test_fast_indirect_calls_share_one_dispatch_cache(self):
+        code = bytes.fromhex('bb10104000 ffd3 40 ffd3 c3') + bytes(5) + bytes.fromhex('40 c3')
+        project = self.path / 'fast_indirect'
+        self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
+                    '--seed', '0x401010')
+        body = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertEqual(body.count('run.indirect_cache->lookup(s.eip)'), 2)
+        self.assertNotIn('thread_local wr::FastPageSliceFunction', body)
+        dispatch = (project / 'dispatch.cpp').read_text(encoding='utf-8')
+        self.assertEqual(dispatch.count('thread_local wr::IndirectDispatchCache'), 1)
+
     def test_function_lift_fast_codegen(self):
         # 0x401000: xor eax,eax; mov ecx, 5; loop: add eax, ecx; dec ecx; jnz loop;
         #           cmp cl, 0xff; je done; xor eax,eax; ret; done: xor eax,eax; ret
@@ -1688,6 +1735,7 @@ class Frontend(unittest.TestCase):
         tu = (proj / 'fn_group_0.cpp').read_text(encoding='utf-8')
         self.assertIn('run.last_pc', tu)
         self.assertEqual(tu.count('wr::LiftedCodeGuard guard('), 1)
+        self.assertNotIn('thread_local', tu)
         self.assertIn('run.first_instruction_prepaid', tu)
         self.assertIn('guard.before(0x401000u,0,kBytes_fn_401000+2,', tu)
         self.assertNotIn('m.exec_epoch()', tu)
@@ -1696,9 +1744,11 @@ class Frontend(unittest.TestCase):
         self.invoke('project', image, proj_pg)
         pg = (proj_pg / 'code_page_1025.cpp').read_text(encoding='utf-8')
         self.assertIn('guard.before(0x401000u,0,kPageBytes_1025+2,', pg)
+        self.assertNotIn('thread_local', pg)
         self.assertIn('&0xffu', pg)
         cmake_txt = (proj_pg / 'CMakeLists.txt').read_text(encoding='utf-8')
         self.assertIn('OUTPUT_NAME "${WIN2WIN_OUTPUT_NAME}"', cmake_txt)
+        self.assertIn('add_subdirectory("${WIN2WIN_SOURCE}" win2win EXCLUDE_FROM_ALL)', cmake_txt)
         self.assertIn('Recompiled"', cmake_txt)
         self.assertIn('/bigobj', cmake_txt)
         self.assertRegex(cmake_txt, r'option\(WIN2WIN_UNITY_BUILD "[^"]*" ON\)')

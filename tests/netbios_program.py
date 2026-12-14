@@ -35,6 +35,7 @@ def main():
     refresh_project(args.tool, fixture, project)
     run([args.cmake, "-S", str(project), "-B", str(build), "-G", "Ninja",
          "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_TRY_COMPILE_CONFIGURATION=Release",
+         "-DWIN2WIN_OUTPUT_NAME=recompiled_program",
          f"-DCMAKE_CXX_COMPILER={args.cxx}", f"-DCMAKE_MAKE_PROGRAM={args.ninja}",
          f"-DWIN2WIN_SOURCE={source.parents[1]}"], out)
     run([args.cmake, "--build", str(build), "--target", "recompiled_program", "--parallel", "4"], out)

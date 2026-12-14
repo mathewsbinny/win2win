@@ -489,7 +489,8 @@ class DirectSoundBridge {
             if(lock.first_size>max_buffer_bytes || lock.second_size>max_buffer_bytes ||
                 std::uint64_t(lock.first_size)+lock.second_size>max_buffer_bytes)
                 unsupported("native lock exceeded guest buffer limit");
-            auto* fb=p.memory.flat_base();
+            const auto arena=p.memory.pin_flat_arena();
+            auto* fb=arena.data();
             if(lock.first) {
                 lock.guest_first=acquire_lock_window(lock.first_size,lock.bucket_first);
                 if(fb && lock.first_size && p.memory.flat_range_writable(lock.guest_first,lock.first_size))
@@ -529,7 +530,8 @@ class DirectSoundBridge {
         auto& lock=found->second;
         if(a[2]>lock.first_size || a[4]>lock.second_size || (a[4] && a[3]!=lock.guest_second))
             return U32(DSERR_INVALIDPARAM);
-        auto* fb=p.memory.flat_base();
+        const auto arena=p.memory.pin_flat_arena();
+        auto* fb=arena.data();
         if(a[2]) {
             if(fb && p.memory.flat_range_readable(lock.guest_first,a[2]))
                 std::memcpy(lock.first,fb+lock.guest_first,a[2]);

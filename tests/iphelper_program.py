@@ -35,6 +35,7 @@ def main():
         run([args.tool, "project", str(image), str(project)], out)
         run([args.cmake, "-S", str(project), "-B", str(build), "-G", "Ninja",
              "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_CXX_COMPILER={args.cxx}",
+             "-DWIN2WIN_OUTPUT_NAME=recompiled_program",
              f"-DCMAKE_MAKE_PROGRAM={args.ninja}", f"-DWIN2WIN_SOURCE={source.parents[1]}"], out)
         run([args.cmake, "--build", str(build), "--target", "recompiled_program", "--parallel", "4"], out)
         run([str(build / "recompiled_program.exe"), str(image), "--budget", "100000",

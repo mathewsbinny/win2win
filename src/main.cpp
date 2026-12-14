@@ -4,7 +4,7 @@
 #include "win2win/indirect_batch.hpp"
 #include <algorithm>
 #include <charconv>
-#include "win2win/process.hpp"
+#include "win2win/import_catalog.hpp"
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -106,9 +106,9 @@ void write_report(const std::string& output,std::string_view text) {
 struct ImportCoverage {
     std::string_view status, note;
 };
-ImportCoverage import_coverage(std::string_view dll,std::string_view symbol,wr::Process::ImportSupport support,
+ImportCoverage import_coverage(std::string_view dll,std::string_view symbol,wr::ImportSupport support,
                                bool lifted,bool delay) {
-    using Support=wr::Process::ImportSupport;
+    using Support=wr::ImportSupport;
     if(lifted)return {"implemented","statically supplied export"};
     if(support==Support::missing)return {"missing","no registered bridge or supplied export"};
     if(delay)return {"partial","delay-load binding depends on the guest loader path"};
@@ -124,10 +124,7 @@ ImportCoverage import_coverage(std::string_view dll,std::string_view symbol,wr::
 
 std::string import_report(const wr::Image& image,std::span<const wr::LiftedImage> modules,
                           bool preflight=false,const std::set<std::string>& com_requests={}) {
-    // Inspect the same registry used by generated programs, before loading a
-    // guest image can install unresolved placeholders. No guest code executes.
-    const wr::Process registry([](wr::Cpu&, wr::Memory&, std::uint64_t&) { return false; });
-    using Support = wr::Process::ImportSupport;
+    using Support = wr::ImportSupport;
 #ifdef _WIN32
     constexpr auto host="windows-x64";
 #else
@@ -142,7 +139,8 @@ std::string import_report(const wr::Image& image,std::span<const wr::LiftedImage
     for(const auto& module:modules)supplied.insert(module.name);
     const auto emit=[&](const wr::Import& entry,std::optional<wr::Address> initial_target,bool& first) {
         const auto symbol = entry.ordinal ? "#" + std::to_string(*entry.ordinal) : entry.name;
-        auto support = registry.import_support(entry.dll, symbol);
+        const auto bridge = wr::bridge_import(entry.dll, symbol);
+        auto support = bridge.support;
         const auto module=wr::pe_module_name(entry.dll);
         std::optional<wr::LinkedExport> lifted;
         std::string binding_error;
@@ -168,7 +166,7 @@ std::string import_report(const wr::Image& image,std::span<const wr::LiftedImage
                << wr::quote(support == Support::data ? "data" : support == Support::function ? "function" : "missing");
         if(!modules.empty())report<<",\"binding\":"<<wr::quote(kind);
         if(!lifted && !initial_target && support==Support::function) {
-            if(const auto abi=registry.import_stack_signature(entry.dll,symbol))
+            if(const auto& abi=bridge.signature)
                 report<<",\"bridge_stack\":{\"argument_slots\":"<<abi->argument_slots
                       <<",\"caller_cleans_stack\":"<<(abi->caller_cleans_stack?"true":"false")<<'}';
         }
@@ -229,7 +227,7 @@ std::string import_report(const wr::Image& image,std::span<const wr::LiftedImage
             first=false;
             report<<"{\"name\":"<<wr::quote(name)
                   <<",\"kind\":"<<wr::quote(name.find("::")==std::string::npos?"interface":"method")
-                  <<",\"status\":"<<wr::quote(registry.has_com_registration(name)?"registered":"unresolved")<<'}';
+                  <<",\"status\":"<<wr::quote(wr::has_bridge_com_registration(name)?"registered":"unresolved")<<'}';
         }
         report<<"]}";
     }

@@ -14,6 +14,7 @@ from compare_pe import base_relocations, compare_relocations
 from export_leaf import (
     CONDITIONAL_SCALAR_KIND, NULL_GUARDED_POINTER_KIND, REPEATED_FILL_KIND,
     FRAMED_SSE_TRANSFER_KIND, REALIGNED_X87_COPY_KIND, RECEIVER_BIT_SELECT_KIND,
+    RECEIVER_MASKED_LOAD_KIND, RECEIVER_DIRTY_STATE_KIND, STACK_BOOL_KIND, ORDERED_STACK_RECEIVER_KIND,
     RECEIVER_COMPARE_KIND, RECIPROCAL_DIFFERENCE_KIND,
     ORDERED_RECEIVER_COPY_KIND,
     FRAMED_SCALAR_KIND, SCALAR_SUBTRACT_KIND, X87_CONSTANT_KIND,
@@ -106,7 +107,9 @@ def main():
                     stack_bytes = routine.get("stack_bytes", 0)
                     kind = routine["kind"]
                     uses_register = kind in FIELD_TYPES or kind in STATE_LEAF_KINDS or kind in (
-                        NULL_GUARDED_POINTER_KIND, RECEIVER_COMPARE_KIND, ORDERED_RECEIVER_COPY_KIND, FRAMED_SSE_TRANSFER_KIND, REALIGNED_X87_COPY_KIND, RECEIVER_BIT_SELECT_KIND,
+                        NULL_GUARDED_POINTER_KIND, RECEIVER_COMPARE_KIND, ORDERED_RECEIVER_COPY_KIND,
+                        FRAMED_SSE_TRANSFER_KIND, REALIGNED_X87_COPY_KIND, RECEIVER_BIT_SELECT_KIND,
+                        RECEIVER_MASKED_LOAD_KIND, RECEIVER_DIRTY_STATE_KIND, ORDERED_STACK_RECEIVER_KIND,
                         INDEXED_ADDRESS_KIND, INDEXED_RECEIVER_KIND, PAIR_STORE_KIND, POINTER_PUBLICATION_KIND,
                         FIXED_DESCRIPTOR_STORE_KIND, INLINE_DESCRIPTOR_KIND, INTERLEAVED_PAIR_KIND, RECEIVER_FIELDS_INIT_KIND, ARGUMENT_INIT_KIND, SCALED_RECEIVER_ADD_KIND,
                         "return_ecx", "store_ecx_to_stack_pointer", "store_adjusted_ecx_to_stack_pointer",
@@ -115,6 +118,7 @@ def main():
                     if uses_register:
                         decoration = f"@{name}@{stack_bytes + (8 if stack_bytes else 4)}"
                     elif (kind == STACK_TRANSFER_KIND or (kind == STACK_DWORD_COPY_KIND and routine["operand"]["receiver"])
+                          or (kind == STACK_BOOL_KIND and routine["operand"]["receiver"])
                           or (kind == CONDITIONAL_SCALAR_KIND and routine["operand"]["receiver"])
                           or (kind == RECIPROCAL_DIFFERENCE_KIND and routine["operand"]["source"] == "receiver")
                           or (kind == SCALAR_SUBTRACT_KIND and routine["operand"]["receiver"])
@@ -124,7 +128,7 @@ def main():
                         decoration = f"@{name}@{stack_bytes + (8 if stack_bytes else 4)}"
                     elif stack_bytes:
                         decoration = f"_{name}@{stack_bytes}"
-                    elif kind in (CONDITIONAL_SCALAR_KIND, REPEATED_FILL_KIND, RECIPROCAL_DIFFERENCE_KIND, FIXED_ADDRESS_LOAD_KIND, FIXED_STACK_STORE_KIND, STACK_DWORD_COPY_KIND, NARROW_POINTER_LOAD_KIND, X87_LOAD_KIND, X87_CONSTANT_KIND, FRAMED_SCALAR_KIND, SCALAR_SUBTRACT_KIND, SCALAR_ADD_KIND, SCALED_UPDATE_KIND, STACK_COMPARE_KIND, STACK_REMAINDER_KIND, STACK_SLOT_KIND, STACK_SWAP_KIND, "empty", "return_stack_argument", "subtract_shift_stack", "dereference_stack_pointer",
+                    elif kind in (STACK_BOOL_KIND, CONDITIONAL_SCALAR_KIND, REPEATED_FILL_KIND, RECIPROCAL_DIFFERENCE_KIND, FIXED_ADDRESS_LOAD_KIND, FIXED_STACK_STORE_KIND, STACK_DWORD_COPY_KIND, NARROW_POINTER_LOAD_KIND, X87_LOAD_KIND, X87_CONSTANT_KIND, FRAMED_SCALAR_KIND, SCALAR_SUBTRACT_KIND, SCALAR_ADD_KIND, SCALED_UPDATE_KIND, STACK_COMPARE_KIND, STACK_REMAINDER_KIND, STACK_SLOT_KIND, STACK_SWAP_KIND, "empty", "return_stack_argument", "subtract_shift_stack", "dereference_stack_pointer",
                                   "store_immediate_stack_pointer"):
                         decoration = f"_{name}"
                     else:

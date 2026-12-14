@@ -22,11 +22,11 @@ jobs:
         with:
           arch: x64
       - name: Configure all native C++ boundaries with ASan
-        run: cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Release -DWIN2WIN_CONFORMANCE=OFF "-DCMAKE_C_FLAGS=/fsanitize=address /Zi" "-DCMAKE_CXX_FLAGS=/fsanitize=address /Zi" "-DCMAKE_EXE_LINKER_FLAGS=/INCREMENTAL:NO /DEBUG"
-      - name: Compile process regression
-        run: cmake --build build-asan --target win2win_process_tests --parallel 2
-      - name: Execute native process regression
-        run: ctest --test-dir build-asan -R '^process$' --output-on-failure
+        run: cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Release -DWIN2WIN_CONFORMANCE=OFF -DWIN2WIN_SANITIZERS=ON
+      - name: Compile process and runtime regressions
+        run: cmake --build build-asan --target win2win_process_tests win2win_runtime_tests --parallel 2
+      - name: Execute native process and runtime regressions
+        run: ctest --test-dir build-asan -R '^(process|runtime)$' --output-on-failure
       - uses: actions/upload-artifact@v6
         if: always()
         with:

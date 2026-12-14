@@ -798,11 +798,24 @@ void install_sync_apis(Process& p) {
         }
         return 1u;
     });
-    kernel(p,"InterlockedIncrement",1,[](auto& q){auto g=q.memory.lock();auto at=arg(q,0);auto v=q.memory.load(at,32)+1;q.memory.store(at,v,32);return v;});
-    kernel(p,"InterlockedDecrement",1,[](auto& q){auto g=q.memory.lock();auto at=arg(q,0);auto v=q.memory.load(at,32)-1;q.memory.store(at,v,32);return v;});
-    kernel(p,"InterlockedExchange",2,[](auto& q){auto g=q.memory.lock();auto at=arg(q,0);auto old=q.memory.load(at,32);q.memory.store(at,arg(q,1),32);return old;});
-    kernel(p,"InterlockedExchangeAdd",2,[](auto& q){auto g=q.memory.lock();auto at=arg(q,0);auto old=q.memory.load(at,32);q.memory.store(at,old+arg(q,1),32);return old;});
-    kernel(p,"InterlockedCompareExchange",3,[](auto& q){auto g=q.memory.lock();auto at=arg(q,0);auto old=q.memory.load(at,32);if(old==arg(q,2))q.memory.store(at,arg(q,1),32);return old;});
+    kernel(p,"InterlockedIncrement",1,[](auto& q){
+        return q.memory.atomic_rmw(arg(q,0),32,[](U32 value){return value+1;})+1;
+    });
+    kernel(p,"InterlockedDecrement",1,[](auto& q){
+        return q.memory.atomic_rmw(arg(q,0),32,[](U32 value){return value-1;})-1;
+    });
+    kernel(p,"InterlockedExchange",2,[](auto& q){
+        return q.memory.atomic_xchg(arg(q,0),32,arg(q,1));
+    });
+    kernel(p,"InterlockedExchangeAdd",2,[](auto& q){
+        const auto delta=arg(q,1);
+        return q.memory.atomic_rmw(arg(q,0),32,[delta](U32 value){return value+delta;});
+    });
+    kernel(p,"InterlockedCompareExchange",3,[](auto& q){
+        auto expected=arg(q,2);
+        q.memory.atomic_cmpxchg(arg(q,0),32,expected,arg(q,1));
+        return expected;
+    });
     kernel(p,"Sleep",1,[](auto& q){sleep_guest(q,arg(q,0));return 0u;});
     kernel(p,"SleepEx",2,[](auto& q){
         return sleep_guest(q,arg(q,0),arg(q,1)!=0)?wait_io_completion:0u;

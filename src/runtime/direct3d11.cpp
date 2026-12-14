@@ -591,14 +591,18 @@ class Direct3D11 final : public D3d11Host {
             if(mapping.pData && bytes>0 && (rows<=1 || mapping.RowPitch>=row_bytes) &&
                (slices<=1 || mapping.DepthPitch>=slice_bytes) && bytes<=512ull*1024*1024) {
                 mapped_bytes=std::size_t(bytes);
-                if(p.options.play_mode && p.memory.flat_base()) {
+                if(p.options.play_mode && p.memory.has_flat_arena()) {
                     if(const auto b=transfer_bucket_for(mapped_bytes)) {
                         alias=acquire_transfer_window(*b);
                         if(alias) {
                             pool_bucket=*b;
                             write_back=(a[3]!=D3D11_MAP_READ);
                             if(a[3]!=D3D11_MAP_WRITE_DISCARD) {
-                                std::memcpy(p.memory.flat_base()+alias,mapping.pData,mapped_bytes);
+                                const auto arena=p.memory.pin_flat_arena();
+                                if(arena.data() && p.memory.flat_range_writable(alias,U32(mapped_bytes)))
+                                    std::memcpy(arena.data()+alias,mapping.pData,mapped_bytes);
+                                else
+                                    p.memory.copy_in(alias,std::span(static_cast<const std::uint8_t*>(mapping.pData),mapped_bytes));
                             }
                         }
                     }
@@ -633,8 +637,12 @@ class Direct3D11 final : public D3d11Host {
         if(it==entry.mappings.end())return;
         auto& m=it->second;
         if(m.pool_bucket!=0xffu) {
-            if(m.write_back && m.native_data && m.bytes && p.memory.flat_base()) {
-                std::memcpy(m.native_data,p.memory.flat_base()+m.buffer,m.bytes);
+            if(m.write_back && m.native_data && m.bytes) {
+                const auto arena=p.memory.pin_flat_arena();
+                if(arena.data() && p.memory.flat_range_readable(m.buffer,U32(m.bytes)))
+                    std::memcpy(m.native_data,arena.data()+m.buffer,m.bytes);
+                else
+                    p.memory.copy_out(m.buffer,std::span(static_cast<std::uint8_t*>(m.native_data),m.bytes));
             }
             release_transfer_window(m.pool_bucket,m.buffer);
         } else {
@@ -760,20 +768,20 @@ class Direct3D11 final : public D3d11Host {
     U32 set_vertex_buffers(Args a) {
         constexpr U32 capacity=D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
         auto& context=get<ID3D11DeviceContext>(a[0],Kind::context11);
-        const auto start=a[1],count=a[2];
-        if(start>capacity || count>capacity-start)
+        const auto start=a[1],buffer_count=a[2];
+        if(start>capacity || buffer_count>capacity-start)
             throw GuestFault(FaultKind::unsupported,p.cpu.eip,"invalid D3D11 vertex buffer slot range");
         std::array<ID3D11Buffer*,capacity> buffers{};
         std::array<UINT,capacity> strides{},offsets{};
-        if(count && a[3])p.memory.check(a[3],count*4,Memory::Read);
-        if(count && a[4])p.memory.check(a[4],count*4,Memory::Read);
-        if(count && a[5])p.memory.check(a[5],count*4,Memory::Read);
-        for(U32 i=0;i<count;++i) {
+        if(buffer_count && a[3])p.memory.check(a[3],buffer_count*4,Memory::Read);
+        if(buffer_count && a[4])p.memory.check(a[4],buffer_count*4,Memory::Read);
+        if(buffer_count && a[5])p.memory.check(a[5],buffer_count*4,Memory::Read);
+        for(U32 i=0;i<buffer_count;++i) {
             if(a[3])buffers[i]=get_optional<ID3D11Buffer>(p.memory.load(a[3]+4*i,32),Kind::buffer11);
             if(a[4])strides[i]=p.memory.load(a[4]+4*i,32);
             if(a[5])offsets[i]=p.memory.load(a[5]+4*i,32);
         }
-        context.IASetVertexBuffers(start,count,a[3]?buffers.data():nullptr,
+        context.IASetVertexBuffers(start,buffer_count,a[3]?buffers.data():nullptr,
                                   a[4]?strides.data():nullptr,a[5]?offsets.data():nullptr);
         return 0;
     }
@@ -1248,11 +1256,11 @@ public:
             add(95,"RSGetViewports",3,[this](Args a){
                 if(!a[1])return 0u;
                 p.memory.check(a[1],4,Memory::Write);
-                UINT count=p.memory.load(a[1],32);
+                UINT viewport_count=p.memory.load(a[1],32);
                 auto& ctx=get<ID3D11DeviceContext>(a[0],Kind::context11);
-                if(!a[2]){ctx.RSGetViewports(&count,nullptr);p.memory.store(a[1],count,32);return 0u;}
+                if(!a[2]){ctx.RSGetViewports(&viewport_count,nullptr);p.memory.store(a[1],viewport_count,32);return 0u;}
                 constexpr UINT cap=D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-                UINT req=std::min(count,cap);
+                UINT req=std::min(viewport_count,cap);
                 if(req)p.memory.check(a[2],req*sizeof(D3D11_VIEWPORT),Memory::Write);
                 std::array<D3D11_VIEWPORT,cap> vals{};
                 ctx.RSGetViewports(&req,vals.data());
@@ -1263,11 +1271,11 @@ public:
             add(96,"RSGetScissorRects",3,[this](Args a){
                 if(!a[1])return 0u;
                 p.memory.check(a[1],4,Memory::Write);
-                UINT count=p.memory.load(a[1],32);
+                UINT rectangle_count=p.memory.load(a[1],32);
                 auto& ctx=get<ID3D11DeviceContext>(a[0],Kind::context11);
-                if(!a[2]){ctx.RSGetScissorRects(&count,nullptr);p.memory.store(a[1],count,32);return 0u;}
+                if(!a[2]){ctx.RSGetScissorRects(&rectangle_count,nullptr);p.memory.store(a[1],rectangle_count,32);return 0u;}
                 constexpr UINT cap=D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-                UINT req=std::min(count,cap);
+                UINT req=std::min(rectangle_count,cap);
                 if(req)p.memory.check(a[2],req*sizeof(D3D11_RECT),Memory::Write);
                 std::array<D3D11_RECT,cap> vals{};
                 ctx.RSGetScissorRects(&req,vals.data());

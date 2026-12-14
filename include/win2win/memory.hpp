@@ -10,7 +10,8 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
+#include <functional>
+#include <iosfwd>
 #include <limits>
 #include <map>
 #include <memory>
@@ -19,6 +20,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace wr {
@@ -81,6 +83,7 @@ private:
     };
     static_assert(sizeof(PageEntry)==16);
     static constexpr std::size_t PAGE_COUNT=std::size_t{1}<<20;
+    static constexpr std::size_t MAX_RESERVATION_SIZE = 512ull * 1024 * 1024;
     static constexpr std::size_t FLAT_ARENA_SIZE=std::size_t{0x100010000ull};
     static constexpr std::uint8_t FLAT_WRITABLE=0x10u;
     std::map<U32,Region> regions_;
@@ -88,25 +91,87 @@ private:
     std::uint8_t* flat_arena_{};
     std::unique_ptr<std::uint8_t[]> flat_perms_owner_;
     std::uint8_t* flat_perms_{};
-    std::vector<std::unique_ptr<std::array<std::uint8_t,PAGE>>> retired_pages_;
+    static constexpr unsigned ARENA_RETIRING=1u<<31;
+    std::atomic<unsigned> arena_readers_{};
+    std::vector<U32> retired_arena_pages_;
     mutable std::recursive_mutex mutex_;
     bool single_threaded_{false};
     bool multithreaded_{false};
     bool lock_free_pages_{false};
+    void reserve_arena_retirements(std::size_t count) {
+        if(!multithreaded_ || !count)return;
+        const auto needed=retired_arena_pages_.size()+count;
+        if(needed>retired_arena_pages_.capacity())
+            retired_arena_pages_.reserve(std::max(needed,retired_arena_pages_.capacity()*2));
+    }
+
+    void retire_arena_page(std::uint8_t* page) noexcept {
+        if(!page)return;
+        if(multithreaded_)retired_arena_pages_.push_back(U32(page-flat_arena_));
+        else detail::decommit_flat_pages(page,PAGE);
+    }
+
+    void reclaim_arena_pages() noexcept {
+        // The mapping lock is held and the reader gate is closed. A guest
+        // replacement at the same address now owns the host page.
+        std::ranges::sort(retired_arena_pages_);
+        std::uint64_t start=0,end=0;
+        for(const auto offset:retired_arena_pages_) {
+            if(offset<end || page_table_[offset>>12].data==flat_arena_+offset)continue;
+            if(offset!=end) {
+                if(end>start)detail::decommit_flat_pages(flat_arena_+start,end-start);
+                start=offset;
+            }
+            end=std::uint64_t(offset)+PAGE;
+        }
+        if(end>start)detail::decommit_flat_pages(flat_arena_+start,end-start);
+        retired_arena_pages_.clear();
+        arena_readers_.store(0,std::memory_order_release);
+    }
+
+    void publish_arena_retirements() noexcept {
+        if(!retired_arena_pages_.empty() &&
+           (arena_readers_.fetch_or(ARENA_RETIRING,std::memory_order_acq_rel)&~ARENA_RETIRING)==0)
+            reclaim_arena_pages();
+    }
+
+    void try_reclaim_arena_pages() noexcept {
+        std::unique_lock guard(mutex_,std::try_to_lock);
+        if(guard && arena_readers_.load(std::memory_order_acquire)==ARENA_RETIRING)
+            reclaim_arena_pages();
+    }
+
+    bool enter_arena() noexcept {
+        auto state=arena_readers_.load(std::memory_order_relaxed);
+        for(;;) {
+            if(state&ARENA_RETIRING) {
+                if(state==ARENA_RETIRING)try_reclaim_arena_pages();
+                return false;
+            }
+            if(arena_readers_.compare_exchange_weak(state,state+1,std::memory_order_acq_rel,
+                                                    std::memory_order_relaxed))
+                return true;
+        }
+    }
+
+    void leave_arena() noexcept {
+        if(arena_readers_.fetch_sub(1,std::memory_order_acq_rel)==(ARENA_RETIRING|1u))
+            try_reclaim_arena_pages();
+    }
+
     void sync_page_table(const Region& r,std::size_t first,std::size_t last) {
         if((r.base&(PAGE-1))!=0)return;
         const std::size_t base_page=std::size_t(r.base>>12);
         for(std::size_t i=first;i<=last;++i) {
             const auto& p=r.pages[i];
             auto& entry=page_table_[base_page+i];
-            std::atomic_ref<std::uint8_t*> data_ref(entry.data);
-            data_ref.store(nullptr,std::memory_order_release);
+            entry.data=nullptr;
             std::uint8_t fperm=0;
             if(p.committed()) {
                 entry.valid_bytes=U32(std::min<std::size_t>(PAGE,r.size-i*PAGE));
                 entry.permissions=std::uint16_t(p.permissions);
                 entry.owned=p.owned();
-                data_ref.store(const_cast<std::uint8_t*>(p.bytes()),std::memory_order_release);
+                entry.data=const_cast<std::uint8_t*>(p.bytes());
                 if(p.arena && entry.valid_bytes==PAGE) {
                     fperm=std::uint8_t(p.permissions);
                     if((p.permissions&Write) && !(p.permissions&Execute))fperm|=FLAT_WRITABLE;
@@ -125,7 +190,7 @@ private:
         const std::size_t pages=(size+PAGE-1)/PAGE;
         for(std::size_t i=0;i<pages;++i) {
             auto& entry=page_table_[base_page+i];
-            std::atomic_ref<std::uint8_t*>(entry.data).store(nullptr,std::memory_order_release);
+            entry.data=nullptr;
             entry.valid_bytes=0;
             entry.permissions=0;
             entry.owned=false;
@@ -178,12 +243,25 @@ private:
     static void width_check(unsigned w) {
         if(w!=8 && w!=16 && w!=32)throw std::runtime_error("unsupported memory width");
     }
-    static std::uint64_t next_exec_epoch() noexcept {
+    static std::atomic<std::uint64_t>& local_exec_epoch_counter() noexcept {
         static std::atomic<std::uint64_t> counter{1};
-        return counter.fetch_add(1,std::memory_order_relaxed);
+        return counter;
     }
-    std::atomic<std::uint64_t> exec_epoch_{next_exec_epoch()};
-    void bump_exec_epoch() noexcept { exec_epoch_.store(next_exec_epoch(),std::memory_order_release); }
+
+    // Generated DLLs can have separate copies of this header's static counter.
+    // An executable-memory change must publish through the Memory owner's counter.
+    std::atomic<std::uint64_t>& exec_epoch_counter_ = local_exec_epoch_counter();
+    std::atomic<std::uint64_t> exec_epoch_{exec_epoch_counter_.fetch_add(1, std::memory_order_relaxed)};
+
+    void bump_exec_epoch() noexcept {
+        // A later ticket also carries the writes published by earlier tickets.
+        const auto next = exec_epoch_counter_.fetch_add(1, std::memory_order_acq_rel);
+        auto current = exec_epoch_.load(std::memory_order_relaxed);
+        while (current < next &&
+               !exec_epoch_.compare_exchange_weak(current, next, std::memory_order_release,
+                                                  std::memory_order_relaxed)) {
+        }
+    }
     bool verify_code_slow(U32 base,std::span<const std::uint8_t> expected,bool* cacheable) {
         auto guard=lock();
         const std::size_t n=expected.size();
@@ -207,12 +285,39 @@ private:
         if(cacheable)*cacheable=ok && all_cacheable;
         return ok;
     }
+    static U32 load_atomic_bytes(std::uint8_t* address,unsigned w) {
+        const auto offset=reinterpret_cast<std::uintptr_t>(address);
+        if(w==32 && (offset&3u)==0)
+            return std::atomic_ref<U32>(*reinterpret_cast<U32*>(address)).load(std::memory_order_relaxed);
+        if(w==16 && (offset&1u)==0)
+            return std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(address)).load(std::memory_order_relaxed);
+        U32 value=0;
+        for(unsigned n=0;n<w/8;++n)
+            value|=U32(std::atomic_ref<std::uint8_t>(address[n]).load(std::memory_order_relaxed))<<(8u*n);
+        return value;
+    }
+
+    static void store_atomic_bytes(std::uint8_t* address,U32 value,unsigned w) {
+        const auto offset=reinterpret_cast<std::uintptr_t>(address);
+        if(w==32 && (offset&3u)==0) {
+            std::atomic_ref<U32>(*reinterpret_cast<U32*>(address)).store(value,std::memory_order_relaxed);
+        } else if(w==16 && (offset&1u)==0) {
+            std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(address))
+                .store(std::uint16_t(value),std::memory_order_relaxed);
+        } else {
+            for(unsigned n=0;n<w/8;++n)
+                std::atomic_ref<std::uint8_t>(address[n]).store(std::uint8_t(value>>(8u*n)),std::memory_order_relaxed);
+        }
+    }
+
     U32 load_slow(U32 a,unsigned w) {
         auto guard=lock();width_check(w);
         const unsigned bytes=w>>3;
         const std::size_t off=a&(PAGE-1);
         const auto& entry=page_table_[a>>12];
         if(entry.data && (entry.permissions&Read) && off+bytes<=entry.valid_bytes) {
+            if(multithreaded_ && flat_arena_ && entry.data+off==flat_arena_+a)
+                return load_atomic_bytes(entry.data+off,w);
             U32 v=0;
             std::memcpy(&v,entry.data+off,bytes);
             return v;
@@ -227,7 +332,10 @@ private:
         const auto& entry=page_table_[a>>12];
         if(entry.data && (entry.permissions&Write) && off+bytes<=entry.valid_bytes) {
             if(entry.permissions&Execute)bump_exec_epoch();
-            std::memcpy(entry.data+off,&v,bytes);
+            if(multithreaded_ && flat_arena_ && entry.data+off==flat_arena_+a)
+                store_atomic_bytes(entry.data+off,v,w);
+            else
+                std::memcpy(entry.data+off,&v,bytes);
             return;
         }
         validate(a,bytes,Write);
@@ -278,83 +386,61 @@ public:
         }
         return (cand+length<=max_end)?U32(cand):0u;
     }
-    std::uint8_t* flat_base() const noexcept { return flat_arena_; }
-    const std::uint8_t* flat_perms() const noexcept { return flat_perms_; }
-    std::uint8_t* flat_perms_mut() const noexcept { return flat_perms_; }
-    void save_snapshot(std::ostream& out) {
-        auto guard=lock();
-        constexpr char magic[8]={'W','2','W','S','N','A','P','1'};
-        out.write(magic,8);
-        const std::uint32_t reg_count=std::uint32_t(regions_.size());
-        out.write(reinterpret_cast<const char*>(&reg_count),4);
-        for(const auto& [base,r]:regions_) {
-            const std::uint32_t sz=std::uint32_t(r.size);
-            const std::uint32_t aperms=r.allocation_permissions;
-            std::uint32_t committed_count=0;
-            for(const auto& p:r.pages)if(p.committed())++committed_count;
-            out.write(reinterpret_cast<const char*>(&base),4);
-            out.write(reinterpret_cast<const char*>(&sz),4);
-            out.write(reinterpret_cast<const char*>(&aperms),4);
-            out.write(reinterpret_cast<const char*>(&committed_count),4);
-            static constexpr std::array<char,PAGE> kZeroPage{};
-            for(std::uint32_t idx=0;idx<r.pages.size();++idx) {
-                const auto& p=r.pages[idx];
-                if(!p.committed())continue;
-                const std::uint32_t perms=p.permissions;
-                out.write(reinterpret_cast<const char*>(&idx),4);
-                out.write(reinterpret_cast<const char*>(&perms),4);
-                if(perms&Read)out.write(reinterpret_cast<const char*>(p.bytes()),PAGE);
-                else out.write(kZeroPage.data(),PAGE);
+    // A thread-local view keeps arena backing alive. Its address is valid
+    // only within the view's scope, after checking the guest permissions.
+    class FlatArenaView {
+    public:
+        FlatArenaView(const FlatArenaView&)=delete;
+        FlatArenaView& operator=(const FlatArenaView&)=delete;
+        ~FlatArenaView() {
+            if(owns_pin_) {
+                if(next_)next_->previous_=previous_;
+                else current_=previous_;
+                if(previous_)previous_->next_=next_;
+                memory_.leave_arena();
             }
         }
-        if(!out)throw std::runtime_error("failed writing memory snapshot");
-    }
-    void save_snapshot(const std::filesystem::path& path) {
-        std::ofstream out(path,std::ios::binary|std::ios::trunc);
-        if(!out)throw std::runtime_error("cannot open snapshot for writing: "+path.string());
-        save_snapshot(out);
-    }
-    void load_snapshot(std::istream& in) {
-        auto guard=lock();
-        char magic[8]{};
-        in.read(magic,8);
-        if(!in || std::memcmp(magic,"W2WSNAP1",8)!=0)throw std::runtime_error("invalid Win2Win snapshot header");
-        // Release all existing reservations first.
-        std::vector<U32> existing;
-        existing.reserve(regions_.size());
-        for(const auto& [base,r]:regions_){(void)r;existing.push_back(base);}
-        for(const auto base:existing)release(base);
-        std::uint32_t reg_count=0;
-        in.read(reinterpret_cast<char*>(&reg_count),4);
-        std::array<std::uint8_t,PAGE> page_buf{};
-        for(std::uint32_t ri=0;ri<reg_count;++ri) {
-            U32 base=0,sz=0,aperms=0,committed_count=0;
-            in.read(reinterpret_cast<char*>(&base),4);
-            in.read(reinterpret_cast<char*>(&sz),4);
-            in.read(reinterpret_cast<char*>(&aperms),4);
-            in.read(reinterpret_cast<char*>(&committed_count),4);
-            if(!in)throw std::runtime_error("truncated Win2Win snapshot region header");
-            reserve(base,sz,aperms);
-            for(std::uint32_t ci=0;ci<committed_count;++ci) {
-                std::uint32_t idx=0,perms=0;
-                in.read(reinterpret_cast<char*>(&idx),4);
-                in.read(reinterpret_cast<char*>(&perms),4);
-                in.read(reinterpret_cast<char*>(page_buf.data()),PAGE);
-                if(!in)throw std::runtime_error("truncated Win2Win snapshot page");
-                const U32 page_va=base+idx*U32(PAGE);
-                const std::size_t page_len=std::min<std::size_t>(PAGE,sz-std::size_t(idx)*PAGE);
-                commit(page_va,page_len,Read|Write);
-                initialize(page_va,std::span(page_buf).first(page_len));
-                if(perms!=(Read|Write))protect(page_va,page_len,perms);
+        std::uint8_t* data() const noexcept { return base_; }
+
+    private:
+        friend class Memory;
+        explicit FlatArenaView(Memory& memory,bool borrow) noexcept : memory_(memory) {
+            if(!memory.flat_arena_)return;
+            if(memory.multithreaded_ && !(borrow && current_ && &current_->memory_==&memory)) {
+                if(!memory.enter_arena())return;
+                previous_=current_;
+                if(previous_)previous_->next_=this;
+                current_=this;
+                owns_pin_=true;
             }
+            base_=memory.flat_arena_;
         }
-        bump_exec_epoch();
-    }
-    void load_snapshot(const std::filesystem::path& path) {
-        std::ifstream in(path,std::ios::binary);
-        if(!in)throw std::runtime_error("cannot open snapshot for reading: "+path.string());
-        load_snapshot(in);
-    }
+        static inline thread_local FlatArenaView* current_{};
+        Memory& memory_;
+        FlatArenaView* previous_{};
+        FlatArenaView* next_{};
+        std::uint8_t* base_{};
+        bool owns_pin_{};
+    };
+
+    FlatArenaView pin_flat_arena() noexcept { return FlatArenaView(*this,false); }
+
+private:
+    // Internal operations can borrow an outer view because they finish
+    // synchronously on the same thread.
+    FlatArenaView pin_flat_operation() noexcept { return FlatArenaView(*this,true); }
+
+public:
+    void save_snapshot(std::ostream& out);
+    void save_snapshot(const std::filesystem::path& path);
+    void load_snapshot(std::istream& in);
+    struct SnapshotRegion {
+        U32 base, size, allocation_permissions, committed_count;
+    };
+    // Enclosing formats can validate references and their footer before mapping changes.
+    void load_snapshot(std::istream& in,
+                       const std::function<void(std::span<const SnapshotRegion>)>& validate);
+    void load_snapshot(const std::filesystem::path& path);
     struct Guard {
         std::recursive_mutex* m{};
         explicit Guard(std::recursive_mutex* mutex) noexcept : m(mutex) { if(m)m->lock(); }
@@ -370,6 +456,7 @@ public:
     bool is_multithreaded() const noexcept { return multithreaded_; }
     bool is_fast_page_table() const noexcept { return lock_free_pages_; }
     std::uint64_t exec_epoch() const noexcept { return exec_epoch_.load(std::memory_order_acquire); }
+    const void* exec_epoch_domain() const noexcept { return &exec_epoch_counter_; }
     Guard lock() { return Guard(single_threaded_?nullptr:&mutex_); }
     bool available(U32 base,std::size_t size) {
         auto guard=lock();bounds(base,size);if(!size)return false;
@@ -380,7 +467,7 @@ public:
     }
     void reserve(U32 base,std::size_t size,unsigned allocation_permissions=0) {
         auto guard=lock();
-        if(!size || size>512ull*1024*1024 || !available(base,size))throw GuestFault(FaultKind::memory,base,"invalid or overlapping reservation");
+        if(!size || size>MAX_RESERVATION_SIZE || !available(base,size))throw GuestFault(FaultKind::memory,base,"invalid or overlapping reservation");
         regions_.emplace(base,Region{base,size,allocation_permissions,std::vector<Page>((size+PAGE-1)/PAGE)});
     }
     void commit(U32 base,std::size_t size,unsigned permissions) {
@@ -390,13 +477,16 @@ public:
         if(flat_arena_ && (r.base&(PAGE-1))==0 && (r.size&(PAGE-1))==0) {
             // Commit all newly needed pages in the flat 4 GiB arena first.
             std::vector<std::size_t> newly_committed;
+            const auto count=last-first+1;
+            newly_committed.reserve(count);
+            reserve_arena_retirements(count);
             for(auto i=first;i<=last;++i) {
                 if(r.pages[i].committed())continue;
                 auto* addr=flat_arena_+std::size_t(r.base)+i*PAGE;
                 if(!detail::commit_flat_pages(addr,PAGE)) {
-                    if(!multithreaded_) {
-                        for(const auto idx:newly_committed)detail::decommit_flat_pages(flat_arena_+std::size_t(r.base)+idx*PAGE,PAGE);
-                    }
+                    for(const auto idx:newly_committed)
+                        retire_arena_page(flat_arena_+std::size_t(r.base)+idx*PAGE);
+                    publish_arena_retirements();
                     throw std::bad_alloc();
                 }
                 newly_committed.push_back(i);
@@ -441,41 +531,40 @@ public:
         const auto it=regions_.find(base);
         if(it==regions_.end())throw GuestFault(FaultKind::memory,base,"release requires allocation base");
         bool touched_exec=false;
-        for(const auto& p:it->second.pages)if(p.committed() && (p.permissions&Execute)){touched_exec=true;break;}
-        clear_page_table(it->second.base,it->second.size);
-        if(multithreaded_) {
-            for(auto& p:it->second.pages) {
-                if(p.data)retired_pages_.push_back(std::move(p.data));
-                p.arena=nullptr;
-            }
-        } else {
-            for(auto& p:it->second.pages) {
-                if(p.arena){detail::decommit_flat_pages(p.arena,PAGE);p.arena=nullptr;}
-            }
+        std::size_t arena_pages=0;
+        for(const auto& p:it->second.pages) {
+            touched_exec|=p.committed() && (p.permissions&Execute);
+            if(p.arena)++arena_pages;
         }
+        reserve_arena_retirements(arena_pages);
+        clear_page_table(it->second.base,it->second.size);
+        for(const auto& p:it->second.pages)retire_arena_page(p.arena);
         regions_.erase(it);
         if(touched_exec)bump_exec_epoch();
+        publish_arena_retirements();
     }
     void decommit(U32 base,std::size_t size) {
         auto guard=lock();auto& r=one_region(base,size);
         const auto first=(base-r.base)/PAGE,last=(std::size_t(base-r.base)+size-1)/PAGE;
-        for(auto index=first;index<=last;++index)
+        std::size_t arena_pages=0;
+        for(auto index=first;index<=last;++index) {
             if(r.pages[index].external)throw GuestFault(FaultKind::memory,base,"cannot decommit external backing");
+            if(r.pages[index].arena)++arena_pages;
+        }
+        reserve_arena_retirements(arena_pages);
         bool touched_exec=false;
         for(auto index=first;index<=last;++index){
             if(r.pages[index].permissions&Execute)touched_exec=true;
             r.pages[index].permissions=0;
         }
-        sync_page_table(r,first,last);
         for(auto index=first;index<=last;++index){
-            if(multithreaded_ && r.pages[index].data)retired_pages_.push_back(std::move(r.pages[index].data));
-            else r.pages[index].data.reset();
-            if(r.pages[index].arena) {
-                if(!multithreaded_)detail::decommit_flat_pages(r.pages[index].arena,PAGE);
-                r.pages[index].arena=nullptr;
-            }
+            r.pages[index].data.reset();
+            retire_arena_page(r.pages[index].arena);
+            r.pages[index].arena=nullptr;
         }
+        sync_page_table(r,first,last);
         if(touched_exec)bump_exec_epoch();
+        publish_arena_retirements();
     }
     unsigned protect(U32 base,std::size_t size,unsigned permissions) {
         auto guard=lock();auto& r=one_region(base,size);validate(base,size,0);
@@ -540,12 +629,12 @@ public:
     }
     void copy_in(U32 base,std::span<const std::uint8_t> bytes) {
         const std::size_t n=bytes.size();
-        if(flat_arena_ && lock_free_pages_ && n && n<=PAGE) [[likely]] {
+        if(const auto arena=pin_flat_operation(); arena.data() && lock_free_pages_ && n && n<=PAGE) [[likely]] {
             const std::size_t off=base&(PAGE-1);
             const std::uint8_t perm=single_threaded_?flat_perms_[base>>12]
                 :std::atomic_ref<std::uint8_t>(flat_perms_[base>>12]).load(std::memory_order_acquire);
             if((perm&FLAT_WRITABLE) && off+n<=PAGE) [[likely]] {
-                std::memcpy(flat_arena_+base,bytes.data(),n);
+                std::memcpy(arena.data()+base,bytes.data(),n);
                 return;
             }
         }
@@ -563,12 +652,12 @@ public:
     }
     void copy_out(U32 base,std::span<std::uint8_t> bytes) {
         const std::size_t n=bytes.size();
-        if(flat_arena_ && lock_free_pages_ && n && n<=PAGE) [[likely]] {
+        if(const auto arena=pin_flat_operation(); arena.data() && lock_free_pages_ && n && n<=PAGE) [[likely]] {
             const std::size_t off=base&(PAGE-1);
             const std::uint8_t perm=single_threaded_?flat_perms_[base>>12]
                 :std::atomic_ref<std::uint8_t>(flat_perms_[base>>12]).load(std::memory_order_acquire);
             if((perm&Read) && off+n<=PAGE) [[likely]] {
-                std::memcpy(bytes.data(),flat_arena_+base,n);
+                std::memcpy(bytes.data(),arena.data()+base,n);
                 return;
             }
         }
@@ -585,12 +674,12 @@ public:
         spans(base,n,[&](Page& p,std::size_t off,std::size_t len,std::size_t done,U32){std::copy_n(p.bytes()+off,len,bytes.data()+done);});
     }
     void fill(U32 destination,std::size_t count,std::uint8_t value) {
-        if(flat_arena_ && lock_free_pages_ && count && count<=PAGE) [[likely]] {
+        if(const auto arena=pin_flat_operation(); arena.data() && lock_free_pages_ && count && count<=PAGE) [[likely]] {
             const std::size_t off=destination&(PAGE-1);
             const std::uint8_t perm=single_threaded_?flat_perms_[destination>>12]
                 :std::atomic_ref<std::uint8_t>(flat_perms_[destination>>12]).load(std::memory_order_acquire);
             if((perm&FLAT_WRITABLE) && off+count<=PAGE) [[likely]] {
-                std::memset(flat_arena_+destination,value,count);
+                std::memset(arena.data()+destination,value,count);
                 return;
             }
         }
@@ -747,15 +836,21 @@ public:
         spans(base,n,[&](Page& p,std::size_t off,std::size_t len,std::size_t done,U32){std::copy_n(p.bytes()+off,len,bytes.data()+done);});
     }
     bool verify_code(U32 base,std::span<const std::uint8_t> expected,bool* cacheable=nullptr) {
-        if(lock_free_pages_) {
-            const std::size_t n=expected.size();
-            if(n && n<=PAGE) {
-                const std::size_t off=base&(PAGE-1);
-                auto& entry=page_table_[base>>12];
-                const auto* ptr=single_threaded_?entry.data:std::atomic_ref<std::uint8_t*>(entry.data).load(std::memory_order_acquire);
-                if(ptr && (single_threaded_ || entry.owned) && (entry.permissions&Execute) && off+n<=entry.valid_bytes) {
-                    const bool ok=std::memcmp(ptr+off,expected.data(),n)==0;
+        const auto size=expected.size();
+        const auto offset=base&(PAGE-1);
+        if(size && size<=PAGE-offset) {
+            if(single_threaded_) {
+                const auto& entry=page_table_[base>>12];
+                if(entry.data && (entry.permissions&Execute) && offset+size<=entry.valid_bytes) {
+                    const bool ok=std::memcmp(entry.data+offset,expected.data(),size)==0;
                     if(cacheable)*cacheable=ok && entry.owned && !(entry.permissions&Write);
+                    return ok;
+                }
+            } else if(const auto arena=pin_flat_operation(); multithreaded_ && arena.data()) {
+                const auto perm=std::atomic_ref<std::uint8_t>(flat_perms_[base>>12]).load(std::memory_order_acquire);
+                if((perm&(Execute|Write))==Execute) {
+                    const bool ok=std::memcmp(arena.data()+base,expected.data(),size)==0;
+                    if(cacheable)*cacheable=ok;
                     return ok;
                 }
             }
@@ -763,128 +858,100 @@ public:
         return verify_code_slow(base,expected,cacheable);
     }
     U32 load(U32 a,unsigned w) {
-        if(flat_arena_ && lock_free_pages_) [[likely]] {
+        if(const auto arena=pin_flat_operation(); arena.data() && lock_free_pages_) [[likely]] {
             const unsigned bytes=w>>3;
             const std::size_t off=a&(PAGE-1);
             const std::uint8_t perm=single_threaded_?flat_perms_[a>>12]
                 :std::atomic_ref<std::uint8_t>(flat_perms_[a>>12]).load(std::memory_order_acquire);
             if((w==32 || w==16 || w==8) && (perm&Read) && off+bytes<=PAGE) [[likely]] {
                 if(single_threaded_) {
-                    if(w==32){U32 v;std::memcpy(&v,flat_arena_+a,4);return v;}
-                    if(w==16){std::uint16_t v;std::memcpy(&v,flat_arena_+a,2);return v;}
-                    return flat_arena_[a];
+                    if(w==32){U32 v;std::memcpy(&v,arena.data()+a,4);return v;}
+                    if(w==16){std::uint16_t v;std::memcpy(&v,arena.data()+a,2);return v;}
+                    return arena.data()[a];
                 }
-                if(w==32) {
-                    if((a&3u)==0)return std::atomic_ref<U32>(*reinterpret_cast<U32*>(flat_arena_+a)).load(std::memory_order_relaxed);
-                    U32 v=0;
-                    for(unsigned i=0;i<4;++i)v|=U32(std::atomic_ref<std::uint8_t>(flat_arena_[std::size_t(a)+i]).load(std::memory_order_relaxed))<<(i*8);
-                    return v;
-                }
-                if(w==16) {
-                    if((a&1u)==0)return std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(flat_arena_+a)).load(std::memory_order_relaxed);
-                    return U32(std::atomic_ref<std::uint8_t>(flat_arena_[a]).load(std::memory_order_relaxed))|
-                           (U32(std::atomic_ref<std::uint8_t>(flat_arena_[std::size_t(a)+1]).load(std::memory_order_relaxed))<<8);
-                }
-                return std::atomic_ref<std::uint8_t>(flat_arena_[a]).load(std::memory_order_relaxed);
+                return load_atomic_bytes(arena.data()+a,w);
             }
         }
-        if(lock_free_pages_) {
-            auto& entry=page_table_[a>>12];
+        if(single_threaded_) {
+            const auto& entry=page_table_[a>>12];
             const std::size_t off=a&(PAGE-1);
             const unsigned bytes=w>>3;
-            auto* ptr=single_threaded_?entry.data:std::atomic_ref<std::uint8_t*>(entry.data).load(std::memory_order_acquire);
-            if((w==32 || w==16 || w==8) && ptr && (single_threaded_ || entry.owned) && (entry.permissions&Read) && off+bytes<=entry.valid_bytes) {
-                if(single_threaded_) {
-                    if(w==32){U32 v;std::memcpy(&v,ptr+off,4);return v;}
-                    if(w==16){std::uint16_t v;std::memcpy(&v,ptr+off,2);return v;}
-                    return ptr[off];
-                }
-                if(w==32) {
-                    if((off&3)==0)return std::atomic_ref<U32>(*reinterpret_cast<U32*>(ptr+off)).load(std::memory_order_relaxed);
-                    U32 v=0;
-                    for(unsigned i=0;i<4;++i)v|=U32(std::atomic_ref<std::uint8_t>(ptr[off+i]).load(std::memory_order_relaxed))<<(i*8);
-                    return v;
-                }
-                if(w==16) {
-                    if((off&1)==0)return std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(ptr+off)).load(std::memory_order_relaxed);
-                    return U32(std::atomic_ref<std::uint8_t>(ptr[off]).load(std::memory_order_relaxed))|
-                           (U32(std::atomic_ref<std::uint8_t>(ptr[off+1]).load(std::memory_order_relaxed))<<8);
-                }
-                return std::atomic_ref<std::uint8_t>(ptr[off]).load(std::memory_order_relaxed);
+            if((w==32 || w==16 || w==8) && entry.data && (entry.permissions&Read) && off+bytes<=entry.valid_bytes) {
+                if(w==32){U32 v;std::memcpy(&v,entry.data+off,4);return v;}
+                if(w==16){std::uint16_t v;std::memcpy(&v,entry.data+off,2);return v;}
+                return entry.data[off];
             }
         }
         return load_slow(a,w);
     }
     void store(U32 a,U32 v,unsigned w) {
-        if(flat_arena_ && lock_free_pages_) [[likely]] {
+        if(const auto arena=pin_flat_operation(); arena.data() && lock_free_pages_) [[likely]] {
             const unsigned bytes=w>>3;
             const std::size_t off=a&(PAGE-1);
             const std::uint8_t perm=single_threaded_?flat_perms_[a>>12]
                 :std::atomic_ref<std::uint8_t>(flat_perms_[a>>12]).load(std::memory_order_acquire);
             if((w==32 || w==16 || w==8) && (perm&FLAT_WRITABLE) && off+bytes<=PAGE) [[likely]] {
                 if(single_threaded_) {
-                    if(w==32){std::memcpy(flat_arena_+a,&v,4);return;}
-                    if(w==16){const auto v16=std::uint16_t(v);std::memcpy(flat_arena_+a,&v16,2);return;}
-                    flat_arena_[a]=std::uint8_t(v);
+                    if(w==32){std::memcpy(arena.data()+a,&v,4);return;}
+                    if(w==16){const auto v16=std::uint16_t(v);std::memcpy(arena.data()+a,&v16,2);return;}
+                    arena.data()[a]=std::uint8_t(v);
                     return;
                 }
-                if(w==32) {
-                    if((a&3u)==0){std::atomic_ref<U32>(*reinterpret_cast<U32*>(flat_arena_+a)).store(v,std::memory_order_relaxed);return;}
-                    for(unsigned i=0;i<4;++i)std::atomic_ref<std::uint8_t>(flat_arena_[std::size_t(a)+i]).store(std::uint8_t(v>>(i*8)),std::memory_order_relaxed);
-                    return;
-                }
-                if(w==16) {
-                    if((a&1u)==0){std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(flat_arena_+a)).store(std::uint16_t(v),std::memory_order_relaxed);return;}
-                    std::atomic_ref<std::uint8_t>(flat_arena_[a]).store(std::uint8_t(v),std::memory_order_relaxed);
-                    std::atomic_ref<std::uint8_t>(flat_arena_[std::size_t(a)+1]).store(std::uint8_t(v>>8),std::memory_order_relaxed);
-                    return;
-                }
-                std::atomic_ref<std::uint8_t>(flat_arena_[a]).store(std::uint8_t(v),std::memory_order_relaxed);
+                store_atomic_bytes(arena.data()+a,v,w);
                 return;
             }
         }
-        if(lock_free_pages_) {
-            auto& entry=page_table_[a>>12];
+        if(single_threaded_) {
+            const auto& entry=page_table_[a>>12];
             const std::size_t off=a&(PAGE-1);
             const unsigned bytes=w>>3;
-            auto* ptr=single_threaded_?entry.data:std::atomic_ref<std::uint8_t*>(entry.data).load(std::memory_order_acquire);
-            if((w==32 || w==16 || w==8) && ptr && (single_threaded_ || entry.owned) && (entry.permissions&Write) && off+bytes<=entry.valid_bytes) {
+            if((w==32 || w==16 || w==8) && entry.data && (entry.permissions&Write) && off+bytes<=entry.valid_bytes) {
                 if(entry.permissions&Execute)bump_exec_epoch();
-                if(single_threaded_) {
-                    if(w==32){std::memcpy(ptr+off,&v,4);return;}
-                    if(w==16){const auto v16=std::uint16_t(v);std::memcpy(ptr+off,&v16,2);return;}
-                    ptr[off]=std::uint8_t(v);
-                    return;
-                }
-                if(w==32) {
-                    if((off&3)==0){std::atomic_ref<U32>(*reinterpret_cast<U32*>(ptr+off)).store(v,std::memory_order_relaxed);return;}
-                    for(unsigned i=0;i<4;++i)std::atomic_ref<std::uint8_t>(ptr[off+i]).store(std::uint8_t(v>>(i*8)),std::memory_order_relaxed);
-                    return;
-                }
-                if(w==16) {
-                    if((off&1)==0){std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(ptr+off)).store(std::uint16_t(v),std::memory_order_relaxed);return;}
-                    std::atomic_ref<std::uint8_t>(ptr[off]).store(std::uint8_t(v),std::memory_order_relaxed);
-                    std::atomic_ref<std::uint8_t>(ptr[off+1]).store(std::uint8_t(v>>8),std::memory_order_relaxed);
-                    return;
-                }
-                std::atomic_ref<std::uint8_t>(ptr[off]).store(std::uint8_t(v),std::memory_order_relaxed);
+                if(w==32){std::memcpy(entry.data+off,&v,4);return;}
+                if(w==16){const auto v16=std::uint16_t(v);std::memcpy(entry.data+off,&v16,2);return;}
+                entry.data[off]=std::uint8_t(v);
                 return;
             }
         }
         store_slow(a,v,w);
     }
+private:
+    struct FlatAtomicAccess {
+        explicit FlatAtomicAccess(Memory& memory)
+            : arena(memory.pin_flat_operation()),
+              lock(memory.multithreaded_ && memory.flat_arena_ && !arena.data()?&memory.mutex_:nullptr),
+              base(arena.data()?arena.data():(lock.owns_lock()?memory.flat_arena_:nullptr)) {}
+        FlatArenaView arena;
+        Guard lock;
+        std::uint8_t* base;
+    };
+
+    std::uint8_t* flat_atomic_address(std::uint8_t* base,U32 address,unsigned bytes) {
+        if(!multithreaded_ || !base || (address&(bytes-1)))return nullptr;
+        const auto perm=std::atomic_ref<std::uint8_t>(flat_perms_[address>>12]).load(std::memory_order_acquire);
+        if((perm&(Read|Write))!=(Read|Write))return nullptr;
+        if(perm&Execute)bump_exec_epoch();
+        return base+address;
+    }
+
+    template<class T,class F>
+    static T update_atomic(T& cell,F& fn) {
+        auto ref=std::atomic_ref<T>(cell);
+        auto current=ref.load(std::memory_order_relaxed);
+        for(;;) {
+            const auto next=T(fn(current));
+            if(ref.compare_exchange_weak(current,next,std::memory_order_acq_rel,std::memory_order_acquire))
+                return current;
+        }
+    }
+
+public:
     U32 atomic_xchg(U32 a,unsigned w,U32 desired) {
-        if(multithreaded_) {
-            auto& entry=page_table_[a>>12];
-            const std::size_t off=a&(PAGE-1);
-            const unsigned bytes=w>>3;
-            auto* ptr=std::atomic_ref<std::uint8_t*>(entry.data).load(std::memory_order_acquire);
-            if(ptr && entry.owned && (entry.permissions&(Read|Write))==(Read|Write) && off+bytes<=entry.valid_bytes && (off&(bytes-1))==0) {
-                if(entry.permissions&Execute)bump_exec_epoch();
-                if(w==32)return std::atomic_ref<U32>(*reinterpret_cast<U32*>(ptr+off)).exchange(desired,std::memory_order_acq_rel);
-                if(w==16)return std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(ptr+off)).exchange(std::uint16_t(desired),std::memory_order_acq_rel);
-                if(w==8)return std::atomic_ref<std::uint8_t>(ptr[off]).exchange(std::uint8_t(desired),std::memory_order_acq_rel);
-            }
+        const FlatAtomicAccess arena(*this);
+        if(auto* ptr=(w==32 || w==16 || w==8)?flat_atomic_address(arena.base,a,w>>3):nullptr) {
+            if(w==32)return std::atomic_ref<U32>(*reinterpret_cast<U32*>(ptr)).exchange(desired,std::memory_order_acq_rel);
+            if(w==16)return std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(ptr)).exchange(std::uint16_t(desired),std::memory_order_acq_rel);
+            if(w==8)return std::atomic_ref<std::uint8_t>(*ptr).exchange(std::uint8_t(desired),std::memory_order_acq_rel);
         }
         auto guard=lock();
         const U32 old=load(a,w);
@@ -892,17 +959,11 @@ public:
         return old;
     }
     bool atomic_cmpxchg(U32 a,unsigned w,U32& expected,U32 desired) {
-        if(multithreaded_) {
-            auto& entry=page_table_[a>>12];
-            const std::size_t off=a&(PAGE-1);
-            const unsigned bytes=w>>3;
-            auto* ptr=std::atomic_ref<std::uint8_t*>(entry.data).load(std::memory_order_acquire);
-            if(ptr && entry.owned && (entry.permissions&(Read|Write))==(Read|Write) && off+bytes<=entry.valid_bytes && (off&(bytes-1))==0) {
-                if(entry.permissions&Execute)bump_exec_epoch();
-                if(w==32)return std::atomic_ref<U32>(*reinterpret_cast<U32*>(ptr+off)).compare_exchange_strong(expected,desired,std::memory_order_acq_rel,std::memory_order_acquire);
-                if(w==16){std::uint16_t exp=std::uint16_t(expected);const bool ok=std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(ptr+off)).compare_exchange_strong(exp,std::uint16_t(desired),std::memory_order_acq_rel,std::memory_order_acquire);expected=exp;return ok;}
-                if(w==8){std::uint8_t exp=std::uint8_t(expected);const bool ok=std::atomic_ref<std::uint8_t>(ptr[off]).compare_exchange_strong(exp,std::uint8_t(desired),std::memory_order_acq_rel,std::memory_order_acquire);expected=exp;return ok;}
-            }
+        const FlatAtomicAccess arena(*this);
+        if(auto* ptr=(w==32 || w==16 || w==8)?flat_atomic_address(arena.base,a,w>>3):nullptr) {
+            if(w==32)return std::atomic_ref<U32>(*reinterpret_cast<U32*>(ptr)).compare_exchange_strong(expected,desired,std::memory_order_acq_rel,std::memory_order_acquire);
+            if(w==16){std::uint16_t exp=std::uint16_t(expected);const bool ok=std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(ptr)).compare_exchange_strong(exp,std::uint16_t(desired),std::memory_order_acq_rel,std::memory_order_acquire);expected=exp;return ok;}
+            if(w==8){std::uint8_t exp=std::uint8_t(expected);const bool ok=std::atomic_ref<std::uint8_t>(*ptr).compare_exchange_strong(exp,std::uint8_t(desired),std::memory_order_acq_rel,std::memory_order_acquire);expected=exp;return ok;}
         }
         auto guard=lock();
         const U32 cur=load(a,w);
@@ -912,14 +973,9 @@ public:
         return false;
     }
     bool atomic_cmpxchg64(U32 a,std::uint64_t& expected,std::uint64_t desired) {
-        if(multithreaded_) {
-            auto& entry=page_table_[a>>12];
-            const std::size_t off=a&(PAGE-1);
-            auto* ptr=std::atomic_ref<std::uint8_t*>(entry.data).load(std::memory_order_acquire);
-            if(ptr && entry.owned && (entry.permissions&(Read|Write))==(Read|Write) && off+8<=entry.valid_bytes && (off&7)==0) {
-                if(entry.permissions&Execute)bump_exec_epoch();
-                return std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(ptr+off)).compare_exchange_strong(expected,desired,std::memory_order_acq_rel,std::memory_order_acquire);
-            }
+        const FlatAtomicAccess arena(*this);
+        if(auto* ptr=flat_atomic_address(arena.base,a,8)) {
+            return std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(ptr)).compare_exchange_strong(expected,desired,std::memory_order_acq_rel,std::memory_order_acquire);
         }
         auto guard=lock();
         check(a,8,Read|Write);
@@ -936,38 +992,11 @@ public:
     }
     template<class F>
     U32 atomic_rmw(U32 a,unsigned w,F&& fn) {
-        if(multithreaded_) {
-            auto& entry=page_table_[a>>12];
-            const std::size_t off=a&(PAGE-1);
-            const unsigned bytes=w>>3;
-            auto* ptr=std::atomic_ref<std::uint8_t*>(entry.data).load(std::memory_order_acquire);
-            if(ptr && entry.owned && (entry.permissions&(Read|Write))==(Read|Write) && off+bytes<=entry.valid_bytes && (off&(bytes-1))==0) {
-                if(entry.permissions&Execute)bump_exec_epoch();
-                if(w==32) {
-                    auto ref=std::atomic_ref<U32>(*reinterpret_cast<U32*>(ptr+off));
-                    U32 cur=ref.load(std::memory_order_relaxed);
-                    for(;;) {
-                        const U32 next=fn(cur);
-                        if(ref.compare_exchange_weak(cur,next,std::memory_order_acq_rel,std::memory_order_acquire))return cur;
-                    }
-                }
-                if(w==16) {
-                    auto ref=std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(ptr+off));
-                    std::uint16_t cur=ref.load(std::memory_order_relaxed);
-                    for(;;) {
-                        const auto next=std::uint16_t(fn(cur));
-                        if(ref.compare_exchange_weak(cur,next,std::memory_order_acq_rel,std::memory_order_acquire))return cur;
-                    }
-                }
-                if(w==8) {
-                    auto ref=std::atomic_ref<std::uint8_t>(ptr[off]);
-                    std::uint8_t cur=ref.load(std::memory_order_relaxed);
-                    for(;;) {
-                        const auto next=std::uint8_t(fn(cur));
-                        if(ref.compare_exchange_weak(cur,next,std::memory_order_acq_rel,std::memory_order_acquire))return cur;
-                    }
-                }
-            }
+        const FlatAtomicAccess arena(*this);
+        if(auto* ptr=(w==32 || w==16 || w==8)?flat_atomic_address(arena.base,a,w>>3):nullptr) {
+            if(w==32)return update_atomic(*reinterpret_cast<U32*>(ptr),fn);
+            if(w==16)return update_atomic(*reinterpret_cast<std::uint16_t*>(ptr),fn);
+            if(w==8)return update_atomic(*ptr,fn);
         }
         auto guard=lock();
         const U32 old=load(a,w);
@@ -997,29 +1026,33 @@ public:
 // per-instruction lock_free_pages_/single_threaded_ branches.
 struct FlatMem {
     Memory& m;
+    Memory::FlatArenaView arena;
     std::uint8_t* base;
     std::uint8_t* perms;
     explicit FlatMem(Memory& mem) noexcept
         : m(mem),
-          base(mem.is_fast_page_table() ? mem.flat_base() : nullptr),
-          perms(mem.flat_perms_mut()) {
+          arena(mem.pin_flat_arena()),
+          base(mem.is_fast_page_table() ? arena.data() : nullptr),
+          perms(mem.flat_perms_) {
 #ifdef WIN2WIN_HW_FAULT_MEM
-        if(base)detail::install_hw_fault_translator(base);
+        if(base && !m.is_multithreaded())detail::install_hw_fault_translator(base);
 #endif
     }
     Memory::U32 load(Memory::U32 a,unsigned w) const {
         if(base) [[likely]] {
 #ifdef WIN2WIN_HW_FAULT_MEM
-            if(w==32) {
-                if((a&3u)==0) [[likely]] return std::atomic_ref<Memory::U32>(*reinterpret_cast<Memory::U32*>(base+a)).load(std::memory_order_relaxed);
-                Memory::U32 v;std::memcpy(&v,base+a,4);return v;
+            if(!m.is_multithreaded()) {
+                if(w==32) {
+                    if((a&3u)==0) [[likely]] return std::atomic_ref<Memory::U32>(*reinterpret_cast<Memory::U32*>(base+a)).load(std::memory_order_relaxed);
+                    Memory::U32 v;std::memcpy(&v,base+a,4);return v;
+                }
+                if(w==16) {
+                    if((a&1u)==0) [[likely]] return std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(base+a)).load(std::memory_order_relaxed);
+                    std::uint16_t v;std::memcpy(&v,base+a,2);return v;
+                }
+                return std::atomic_ref<std::uint8_t>(base[a]).load(std::memory_order_relaxed);
             }
-            if(w==16) {
-                if((a&1u)==0) [[likely]] return std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(base+a)).load(std::memory_order_relaxed);
-                std::uint16_t v;std::memcpy(&v,base+a,2);return v;
-            }
-            return std::atomic_ref<std::uint8_t>(base[a]).load(std::memory_order_relaxed);
-#else
+#endif
             const unsigned bytes=w>>3;
             const std::uint8_t perm=std::atomic_ref<std::uint8_t>(perms[a>>12]).load(std::memory_order_acquire);
             if((perm&Memory::Read) && ((a&(Memory::PAGE-1))+bytes<=Memory::PAGE)) [[likely]] {
@@ -1033,7 +1066,6 @@ struct FlatMem {
                 }
                 return std::atomic_ref<std::uint8_t>(base[a]).load(std::memory_order_relaxed);
             }
-#endif
         }
         return m.load(a,w);
     }
@@ -1041,21 +1073,23 @@ struct FlatMem {
         if(base) [[likely]] {
             const unsigned bytes=w>>3;
 #ifdef WIN2WIN_HW_FAULT_MEM
-            const std::uint8_t perm=std::atomic_ref<std::uint8_t>(perms[a>>12]).load(std::memory_order_relaxed);
-            if(!(perm&Memory::Execute)) [[likely]] {
-                if(w==32) {
-                    if((a&3u)==0) [[likely]] { std::atomic_ref<Memory::U32>(*reinterpret_cast<Memory::U32*>(base+a)).store(v,std::memory_order_relaxed); return; }
-                    std::memcpy(base+a,&v,4);return;
+            if(!m.is_multithreaded()) {
+                const std::uint8_t perm=std::atomic_ref<std::uint8_t>(perms[a>>12]).load(std::memory_order_relaxed);
+                if(!(perm&Memory::Execute)) [[likely]] {
+                    if(w==32) {
+                        if((a&3u)==0) [[likely]] { std::atomic_ref<Memory::U32>(*reinterpret_cast<Memory::U32*>(base+a)).store(v,std::memory_order_relaxed); return; }
+                        std::memcpy(base+a,&v,4);return;
+                    }
+                    if(w==16) {
+                        if((a&1u)==0) [[likely]] { std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(base+a)).store(std::uint16_t(v),std::memory_order_relaxed); return; }
+                        const auto v16=std::uint16_t(v);std::memcpy(base+a,&v16,2);return;
+                    }
+                    std::atomic_ref<std::uint8_t>(base[a]).store(std::uint8_t(v),std::memory_order_relaxed);
+                    return;
                 }
-                if(w==16) {
-                    if((a&1u)==0) [[likely]] { std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(base+a)).store(std::uint16_t(v),std::memory_order_relaxed); return; }
-                    const auto v16=std::uint16_t(v);std::memcpy(base+a,&v16,2);return;
-                }
-                std::atomic_ref<std::uint8_t>(base[a]).store(std::uint8_t(v),std::memory_order_relaxed);
-                return;
+                (void)bytes;
             }
-            (void)bytes;
-#else
+#endif
             const std::uint8_t perm=std::atomic_ref<std::uint8_t>(perms[a>>12]).load(std::memory_order_acquire);
             if((perm&Memory::FLAT_WRITABLE) && ((a&(Memory::PAGE-1))+bytes<=Memory::PAGE)) [[likely]] {
                 if(w==32) {
@@ -1069,9 +1103,56 @@ struct FlatMem {
                 std::atomic_ref<std::uint8_t>(base[a]).store(std::uint8_t(v),std::memory_order_relaxed);
                 return;
             }
-#endif
         }
         m.store(a,v,w);
+    }
+
+    template<unsigned Width>
+    Memory::U32 atomic_xchg(Memory::U32 address,Memory::U32 desired) const {
+        if(auto* cell=atomic_cell<Width>(address)) {
+            using T=AtomicWord<Width>;
+            return std::atomic_ref<T>(*cell).exchange(T(desired),std::memory_order_acq_rel);
+        }
+        return m.atomic_xchg(address,Width,desired);
+    }
+
+    template<unsigned Width>
+    bool atomic_cmpxchg(Memory::U32 address,Memory::U32& expected,Memory::U32 desired) const {
+        if(auto* cell=atomic_cell<Width>(address)) {
+            using T=AtomicWord<Width>;
+            auto actual=T(expected);
+            const bool result=std::atomic_ref<T>(*cell).compare_exchange_strong(
+                actual,T(desired),std::memory_order_acq_rel,std::memory_order_acquire);
+            expected=actual;
+            return result;
+        }
+        return m.atomic_cmpxchg(address,Width,expected,desired);
+    }
+
+    bool atomic_cmpxchg64(Memory::U32 address,std::uint64_t& expected,std::uint64_t desired) const {
+        if(auto* cell=atomic_cell<64>(address)) {
+            return std::atomic_ref<std::uint64_t>(*cell).compare_exchange_strong(
+                expected,desired,std::memory_order_acq_rel,std::memory_order_acquire);
+        }
+        return m.atomic_cmpxchg64(address,expected,desired);
+    }
+
+    template<unsigned Width,class F>
+    Memory::U32 atomic_rmw(Memory::U32 address,F&& fn) const {
+        if(auto* cell=atomic_cell<Width>(address))return Memory::update_atomic(*cell,fn);
+        return m.atomic_rmw(address,Width,fn);
+    }
+
+private:
+    template<unsigned Width>
+    using AtomicWord=std::conditional_t<Width==8,std::uint8_t,std::conditional_t<Width==16,std::uint16_t,
+                     std::conditional_t<Width==32,Memory::U32,std::uint64_t>>>;
+
+    template<unsigned Width>
+    AtomicWord<Width>* atomic_cell(Memory::U32 address) const {
+        static_assert(Width==8 || Width==16 || Width==32 || Width==64);
+        // This FlatMem already pins the arena for the generated slice.
+        return reinterpret_cast<AtomicWord<Width>*>(m.flat_atomic_address(base,address,Width/8));
     }
 };
 }

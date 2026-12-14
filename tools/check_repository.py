@@ -1,14 +1,19 @@
 """Verify tracked-source policy and the required decoder gitlink."""
 from __future__ import annotations
+from os import fsdecode
 from pathlib import Path
 import subprocess
 
 ROOT=Path(__file__).resolve().parents[1]
-def git(*args):return subprocess.check_output(['git',*args],cwd=ROOT,text=True)
+def git(*args):return subprocess.check_output(['git',*args],cwd=ROOT)
 def main():
     tracked={}
-    for line in git('ls-files','--stage').splitlines():
-        meta,path=line.split('\t',1);mode,sha,stage=meta.split()
+    for line in git('ls-files','--stage','-z').split(b'\0'):
+        if not line:
+            continue
+        header, raw_path = line.split(b'\t', 1)
+        mode,sha,stage = header.decode('ascii').split()
+        path = fsdecode(raw_path)
         if stage!='0':raise RuntimeError('unmerged index')
         tracked[path]=(mode,sha)
         if Path(path).suffix.lower() in {'.exe','.dll','.xbe','.xex','.zip','.pdb','.bundle'}:

@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   verify:
-    if: ${{ !contains(github.event.head_commit.message, '[source-transfer]') }}
+    if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/work/runtime-checkpoint' || !contains(github.event.head_commit.message, '[source-transfer]') }}
     runs-on: windows-2025-vs2026
     timeout-minutes: 25
     steps:
@@ -32,12 +32,31 @@ jobs:
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
       - name: Compile
         run: cmake --build build --parallel 2
+      - name: Compare native and cross-build FP generator outputs
+        run: python -B tests/fp_generator_parity.py --native build/win2win_fp_generator.exe
       - name: Run Win2Win CLI and runtime tests
         run: ctest --test-dir build --output-on-failure
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+      - name: Install Win32 reconstruction fixture dependencies
+        run: python -m pip install -r tools/source-reconstruction/requirements-verification.txt
+      - name: Verify Win32 source export and persisted replay
+        shell: pwsh
+        run: |
+          python -B tests/reconstruction_contracts.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tools/source-reconstruction/verify_matching_pe.py --tool build/win2win.exe --out build/win32-matching-pe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B tools/source-reconstruction/verify_replay_checkpoint.py --out build/win32-replay-checkpoint
+          exit $LASTEXITCODE
       - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: windows-test-log
-          path: build/Testing/Temporary/LastTest.log
+          path: |
+            build/Testing/Temporary/LastTest.log
+            build/win32-matching-pe/*.json
+            build/win32-replay-checkpoint/*.json
           retention-days: 14
           if-no-files-found: warn

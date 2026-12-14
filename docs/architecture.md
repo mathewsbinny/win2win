@@ -16,6 +16,14 @@ and per-instruction byte guards.
 
 The `win2win` command-line tool in `src/main.cpp` exposes image inspection, CFG,
 coverage, import-inventory, single-file lifting, and complete-project generation.
+Native builds link the CLI against the compiler core and an import catalog.
+A build tool linked to the guest runtime generates the catalog from the runtime's
+default registrations, including data exports and stack signatures. Native
+compiler invocations can report imports and COM support without starting a guest
+process. Cross-builds without an emulator query the target runtime registrations
+when an import or preflight report needs them. Generated projects build the
+guest runtime as a dependency of the translated executable and exclude unrelated
+compiler tools from their default build.
 
 1. `src/pe.cpp`, `src/pe_modules.cpp`, and `src/resources.cpp` validate PE32
    headers, sections, directories, imports, delay imports, exports, TLS metadata,
@@ -48,14 +56,22 @@ with those admitted during analysis. Direct calls and branches stay in compiled
 dispatch. Indirect transfers are validated against generated targets; unknown
 destinations stop with a typed guest fault.
 
+Whole-region byte proofs can be shared across host threads in the same
+executable-memory epoch domain. A bounded per-thread cache covers individual
+checks when a whole region cannot be verified. Executable memory changes
+advance the owning memory object's epoch, including writes from generated DLLs.
+
 `wr::Memory` is a sparse, page-based 4 GiB guest address space backed by a
 flat 4 GiB page-pointer table (`1,048,576` entries) synchronized on reservation,
 commit, protection, decommit, and release. Single-page accesses use O(1) table
 lookup and permission checks under the memory lock, while cross-page and
 non-page-aligned accesses fall back to full region validation. Reservations,
 commit state, permissions, wraparound, and cross-page access are checked. Guest
-addresses are never exposed as host pointers; API bridges validate and copy
-guest data at the boundary.
+addresses reach host memory through checked accesses. Generated slices and
+runtime bridges scope any direct arena view to the host thread using it. Release
+and decommit revoke guest access, and the runtime returns the host pages when
+older arena views finish. Sparse page accesses use the mapping lock and release
+their backing immediately.
 
 ## Process and compatibility runtime
 
@@ -80,6 +96,28 @@ the result back to the host API.
 Filesystem and registry writes are disabled by default. This is a compatibility
 boundary, not an OS security sandbox; run generated programs only with trusted
 inputs and data.
+
+## Win32 reconstruction toolchain
+
+The Win32 source reconstruction tools live under
+[`tools/source-reconstruction/`](../tools/source-reconstruction/README.md).
+They recover selected functions and build PE32 fixtures with an x86 MSVC
+toolchain. The regular Win2Win CLI still emits native x64 projects and
+retains its own build and runtime dependencies.
+
+The Python reconstruction tools consume a PE, a hash-bound function index,
+and pinned graph streams. Exporters produce C++ and a source manifest.
+Comparison tools report linked function bytes, base relocations, behavior,
+and whole-file identity separately. The batch runner verifies these receipts
+and runs the labelled Verification Mode suite. Checkpoint assembly takes
+verified module inputs and keeps startup implementation and promotion
+evidence together.
+
+Offline replay checkpoints are local verification artifacts. Each replay
+driver declares the input identities, CPU registers, memory mappings and
+modeled state required for its continuation. An authored Win32 fixture tests
+fresh-process restoration. Target-specific startup traces and installed game
+assets stay in the private evidence workspace.
 
 ## Failure and evidence model
 
@@ -118,3 +156,5 @@ inventory in [manifest.md](manifest.md).
 - `tests/`: unit, conformance, fixture, and platform-boundary tests.
 - `tools/`: project creation, validation, and Windows build drivers.
 - `verification/`: scoped machine-readable evidence and source hashes.
+
+The [maintenance audit](maintenance-audit.md) records the checked repository boundaries and the next refactoring priorities.

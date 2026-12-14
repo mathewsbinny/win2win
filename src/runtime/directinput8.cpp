@@ -132,12 +132,12 @@ class DirectInput {
         Interface* object=entry!=interfaces_.end() &&
             (kind==Kind::identity || entry->second.kind==kind)?&entry->second:nullptr;
         if(slot==0) {
-            if(!a[2])return E_POINTER;
+            if(!a[2])return U32(E_POINTER);
             p_.memory.store(a[2],0,32);
-            if(!object || !a[1])return E_POINTER;
+            if(!object || !a[1])return U32(E_POINTER);
             const auto iid=read<GUID>(p_,a[1]);
             const auto& actual=object->kind==Kind::root?IID_IDirectInput8A:IID_IDirectInputDevice8A;
-            if(iid!=actual && iid!=IID_IUnknown)return E_NOINTERFACE;
+            if(iid!=actual && iid!=IID_IUnknown)return U32(E_NOINTERFACE);
             const auto result=iid==IID_IUnknown?identity(primary,*object):primary;
             object->host->AddRef();
             ++(iid==IID_IUnknown?object->identity_references:object->references);
@@ -164,13 +164,13 @@ class DirectInput {
     }
 
     U32 create(Args a) {
-        if(!a[3])return E_POINTER;
+        if(!a[3])return U32(E_POINTER);
         p_.memory.store(a[3],0,32);
         if(!a[0] || (a[0]!=p_.image_base && p_.module_name(a[0]).empty()) || !a[2])
-            return DIERR_INVALIDPARAM;
+            return U32(DIERR_INVALIDPARAM);
         const auto iid=read<GUID>(p_,a[2]);
-        if(iid!=IID_IDirectInput8A && iid!=IID_IUnknown)return E_NOINTERFACE;
-        if(a[4])return CLASS_E_NOAGGREGATION;
+        if(iid!=IID_IDirectInput8A && iid!=IID_IUnknown)return U32(E_NOINTERFACE);
+        if(a[4])return U32(CLASS_E_NOAGGREGATION);
         void* host{};
         const auto status=::DirectInput8Create(::GetModuleHandleW(nullptr),a[1],IID_IDirectInput8A,&host,nullptr);
         if(SUCCEEDED(status) && host) {
@@ -190,16 +190,16 @@ class DirectInput {
     U32 root(unsigned slot,Args a) {
         if(slot<3)return unknown(Kind::root,slot,a);
         auto* wrapped=find(a[0],Kind::root);
-        if(!wrapped)return DIERR_INVALIDPARAM;
+        if(!wrapped)return U32(DIERR_INVALIDPARAM);
         auto& native=*static_cast<IDirectInput8A*>(wrapped->host.get());
         switch(slot) {
         case 3: {
-            if(!a[2])return E_POINTER;
+            if(!a[2])return U32(E_POINTER);
             p_.memory.store(a[2],0,32);
-            if(!a[1])return DIERR_INVALIDPARAM;
-            if(a[3])return CLASS_E_NOAGGREGATION;
+            if(!a[1])return U32(DIERR_INVALIDPARAM);
+            if(a[3])return U32(CLASS_E_NOAGGREGATION);
             const auto id=read<GUID>(p_,a[1]);
-            if(id!=GUID_SysKeyboard && id!=GUID_SysMouse)return DIERR_UNSUPPORTED;
+            if(id!=GUID_SysKeyboard && id!=GUID_SysMouse)return U32(DIERR_UNSUPPORTED);
             IDirectInputDevice8A* device{};
             const auto status=native.CreateDevice(id,&device,nullptr);
             if(SUCCEEDED(status) && device) {
@@ -212,7 +212,7 @@ class DirectInput {
             return status;
         }
         case 4: {
-            if(!a[2])return DIERR_INVALIDPARAM;
+            if(!a[2])return U32(DIERR_INVALIDPARAM);
             Enumeration process{p_,a[2],a[3]};
             const auto status=native.EnumDevices(a[1],report_entry<DIDEVICEINSTANCEA>,&process,a[4]);
             if(process.failure)std::rethrow_exception(process.failure);
@@ -221,7 +221,7 @@ class DirectInput {
         case 5:
             return a[1]?native.GetDeviceStatus(read<GUID>(p_,a[1])):DIERR_INVALIDPARAM;
         case 8: {
-            if(!a[1] || !a[2] || !a[3])return DIERR_INVALIDPARAM;
+            if(!a[1] || !a[2] || !a[3])return U32(DIERR_INVALIDPARAM);
             p_.memory.check(a[3],16,Memory::Write);
             GUID result{};
             const auto text=p_.read_string(a[2],1024);
@@ -230,16 +230,16 @@ class DirectInput {
             return status;
         }
         default:
-            return DIERR_UNSUPPORTED;
+            return U32(DIERR_UNSUPPORTED);
         }
     }
 
     U32 format(IDirectInputDevice8A& device,Interface& wrapped,U32 address) {
-        if(!address)return DIERR_INVALIDPARAM;
+        if(!address)return U32(DIERR_INVALIDPARAM);
         const auto data=read<std::array<U32,6>>(p_,address);
         if(data[0]!=24 || data[1]!=16 || !data[3] || data[3]>maximum_state ||
            data[4]>maximum_objects || (data[4] && !data[5]))
-            return DIERR_INVALIDPARAM;
+            return U32(DIERR_INVALIDPARAM);
         const auto count=data[4];
         p_.memory.check(data[5],count*16,Memory::Read);
         std::vector<GUID> guids(count);
@@ -262,12 +262,12 @@ class DirectInput {
     }
 
     U32 property(IDirectInputDevice8A& device,U32 id,U32 address,bool set) {
-        if(id!=1 && id!=2 && id!=5 && id!=6)return DIERR_UNSUPPORTED;
-        if(!address)return DIERR_INVALIDPARAM;
+        if(id!=1 && id!=2 && id!=5 && id!=6)return U32(DIERR_UNSUPPORTED);
+        if(!address)return U32(DIERR_INVALIDPARAM);
         auto value=read<DIPROPDWORD>(p_,address);
         if(value.diph.dwSize!=sizeof(value) || value.diph.dwHeaderSize!=sizeof(DIPROPHEADER))
-            return DIERR_INVALIDPARAM;
-        if(set && id==1 && value.dwData>maximum_events)return DIERR_INVALIDPARAM;
+            return U32(DIERR_INVALIDPARAM);
+        if(set && id==1 && value.dwData>maximum_events)return U32(DIERR_INVALIDPARAM);
         const auto& property=id==1?DIPROP_BUFFERSIZE:id==2?DIPROP_AXISMODE:id==5?DIPROP_DEADZONE:DIPROP_SATURATION;
         if(set)return device.SetProperty(property,&value.diph);
         p_.memory.check(address,sizeof(value),Memory::Write);
@@ -347,10 +347,10 @@ class DirectInput {
 
     U32 data(IDirectInputDevice8A& device,Interface& wrapped,Args a) {
         const auto width=a[1],output=a[2],count_slot=a[3];
-        if((width!=16 && width!=20) || !count_slot)return DIERR_INVALIDPARAM;
+        if((width!=16 && width!=20) || !count_slot)return U32(DIERR_INVALIDPARAM);
         auto count=DWORD(p_.memory.load(count_slot,32));
         p_.memory.check(count_slot,4,Memory::Write);
-        if(output && count>maximum_events)return DIERR_INVALIDPARAM;
+        if(output && count>maximum_events)return U32(DIERR_INVALIDPARAM);
         const auto requested=count;
         const auto capacity=output?count:0u;
         if(capacity)p_.memory.check(output,std::size_t(width)*capacity,Memory::Write);
@@ -384,9 +384,9 @@ class DirectInput {
 
     template<class Layout>
     U32 sized_record(U32 address,U32 legacy_size,auto operation) {
-        if(!address)return DIERR_INVALIDPARAM;
+        if(!address)return U32(DIERR_INVALIDPARAM);
         const auto size=p_.memory.load(address,32);
-        if(size!=legacy_size && size!=sizeof(Layout))return DIERR_INVALIDPARAM;
+        if(size!=legacy_size && size!=sizeof(Layout))return U32(DIERR_INVALIDPARAM);
         p_.memory.check(address,size,Memory::Write);
         Layout value{};
         value.dwSize=size;
@@ -398,14 +398,14 @@ class DirectInput {
     U32 device(unsigned slot,Args a) {
         if(slot<3)return unknown(Kind::device,slot,a);
         auto* wrapped=find(a[0],Kind::device);
-        if(!wrapped)return DIERR_INVALIDPARAM;
+        if(!wrapped)return U32(DIERR_INVALIDPARAM);
         auto& native=*static_cast<IDirectInputDevice8A*>(wrapped->host.get());
         switch(slot) {
         case 3:
             return sized_record<DIDEVCAPS>(a[1],sizeof(DIDEVCAPS_DX3),
                 [&](auto* output){return native.GetCapabilities(output);});
         case 4: {
-            if(!a[1])return DIERR_INVALIDPARAM;
+            if(!a[1])return U32(DIERR_INVALIDPARAM);
             Enumeration process{p_,a[1],a[2]};
             const auto status=native.EnumObjects(report_entry<DIDEVICEOBJECTINSTANCEA>,&process,a[3]);
             if(process.failure)std::rethrow_exception(process.failure);
@@ -420,7 +420,7 @@ class DirectInput {
             return acquisition(*wrapped,a[0],InputOperation::unacquire,native.Unacquire());
         case 9: {
             const auto length=a[1];
-            if(length>maximum_state || !a[2])return DIERR_INVALIDPARAM;
+            if(length>maximum_state || !a[2])return U32(DIERR_INVALIDPARAM);
             p_.memory.check(a[2],length,Memory::Write);
             std::vector<std::uint8_t> state(std::max(1u,length));
             const auto status=native.GetDeviceState(length,state.data());
@@ -436,22 +436,22 @@ class DirectInput {
             if(a[1]) {
                 const auto found=p_.state().events.find(a[1]);
                 if(found==p_.state().events.end() || !found->second.object || !found->second.object->native)
-                    return E_HANDLE;
+                    return U32(E_HANDLE);
                 event=reinterpret_cast<HANDLE>(found->second.object->native);
             }
             return native.SetEventNotification(event);
         }
         case 13: {
             auto flags=a[2];
-            if((flags&DISCL_EXCLUSIVE) && (flags&DISCL_NONEXCLUSIVE))return DIERR_INVALIDPARAM;
-            if(!(flags&(DISCL_EXCLUSIVE|DISCL_NONEXCLUSIVE)))return DIERR_INVALIDPARAM;
+            if((flags&DISCL_EXCLUSIVE) && (flags&DISCL_NONEXCLUSIVE))return U32(DIERR_INVALIDPARAM);
+            if(!(flags&(DISCL_EXCLUSIVE|DISCL_NONEXCLUSIVE)))return U32(DIERR_INVALIDPARAM);
             if(flags&DISCL_EXCLUSIVE)flags=(flags&~DISCL_EXCLUSIVE)|DISCL_NONEXCLUSIVE;
             if(flags&DISCL_FOREGROUND) {
                 if(const char* bg=std::getenv("WIN2WIN_DINPUT_BACKGROUND"); bg && bg[0] && bg[0]!='0')
                     flags=(flags&~DISCL_FOREGROUND)|DISCL_BACKGROUND;
             }
             const auto window=a[1]?p_.gui()->owned_native_window(a[1]):0u;
-            if(a[1] && !window)return E_HANDLE;
+            if(a[1] && !window)return U32(E_HANDLE);
             const auto status=native.SetCooperativeLevel(reinterpret_cast<HWND>(window),flags);
             if(wrapped->buffered_input) {
                 if(SUCCEEDED(status))wrapped->cooperative_window=a[1];
@@ -469,7 +469,7 @@ class DirectInput {
         case 25:
             return native.Poll();
         default:
-            return DIERR_UNSUPPORTED;
+            return U32(DIERR_UNSUPPORTED);
         }
     }
 

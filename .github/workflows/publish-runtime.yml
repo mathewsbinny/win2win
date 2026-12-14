@@ -108,7 +108,7 @@ jobs:
         with:
           arch: x64
       - name: Configure all native C++ boundaries with ASan
-        run: cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Release -DWIN2WIN_CONFORMANCE=OFF "-DCMAKE_C_FLAGS=/fsanitize=address /Zi" "-DCMAKE_CXX_FLAGS=/fsanitize=address /Zi" "-DCMAKE_EXE_LINKER_FLAGS=/INCREMENTAL:NO /DEBUG"
+        run: cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Release -DWIN2WIN_CONFORMANCE=OFF -DWIN2WIN_SANITIZERS=ON
       - name: Compile native process and NLS regressions
         run: cmake --build build-asan --target win2win_process_tests win2win_nls_tests --parallel 2
       - name: Execute native process and NLS regressions

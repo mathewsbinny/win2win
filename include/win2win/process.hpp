@@ -1,5 +1,6 @@
 #pragma once
 #include "win2win/core.hpp"
+#include "win2win/import_catalog.hpp"
 #include "win2win/compiled.hpp"
 #include "win2win/hot_block.hpp"
 #include "win2win/gui.hpp"
@@ -136,6 +137,8 @@ private:
     std::unique_ptr<WaveAudioBackend> wave_audio_;
     std::unique_ptr<WinsockBackend> winsock_;
     std::unique_ptr<Image> source_image_;
+    std::string snapshot_image_identity_;
+    void bind_snapshot_image(const Image& image, std::span<const LiftedImage> lifted);
     std::map<U32,Api> apis_;
     std::map<std::string,U32> api_names_;
     std::map<std::string,U32> data_names_;
@@ -291,12 +294,10 @@ public:
 
     void register_api(const std::string& dll,const std::string& name,unsigned arguments,std::function<U32(Process&)> fn,bool caller_cleans_stack=false,bool result_in_edx=false);
     U32 register_data(const std::string& dll,const std::string& name,std::span<const std::uint8_t> initial);
-    enum class ImportSupport { missing, function, data };
+    using ImportSupport = wr::ImportSupport;
+    using ImportStackSignature = wr::ImportStackSignature;
     ImportSupport import_support(const std::string& dll, const std::string& name) const;
-    struct ImportStackSignature {
-        unsigned argument_slots;
-        bool caller_cleans_stack;
-    };
+    std::map<std::string, BridgeImport> registered_bridge_imports() const;
     std::optional<ImportStackSignature> import_stack_signature(const std::string& dll,const std::string& name) const;
     bool has_com_registration(std::string_view interface_or_method) const;
     U32 resolve(const std::string& dll,const std::string& name,bool allow_unimplemented=false);

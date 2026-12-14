@@ -88,8 +88,8 @@ inline void fxsave32(const FpState& fp,Memory& memory,U32 address) {
     image.put32(20,0);
     image.put32(28,0xffffu);
     for(unsigned i=0;i<8;++i)
-        std::fill_n(image.bytes.begin()+42+16*i,6,0);
-    std::fill(image.bytes.begin()+288,image.bytes.begin()+464,0);
+        std::fill_n(image.bytes.begin()+42+16*i,6,std::uint8_t{0});
+    std::fill(image.bytes.begin()+288,image.bytes.begin()+464,std::uint8_t{0});
     // The last 48 bytes are reserved for software and FXSAVE leaves them intact.
     memory.copy_in(address,std::span(image.bytes).first(464));
 }

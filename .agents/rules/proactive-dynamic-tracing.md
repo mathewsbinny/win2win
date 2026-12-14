@@ -5,6 +5,10 @@ description: Proactively run native dynamic traces (Stalker / bounded --sites / 
 
 # Proactive Dynamic Tracing for Win2Win Compatibility Campaigns
 
+Apply this workflow when the active campaign authorizes live execution of the
+original target. If the campaign pauses live launches, use archived traces
+and offline comparisons until that authorization changes.
+
 When advancing a Win2Win static-recompilation target (such as BFBC2 or any 2000–2015 Win32 PE32 app):
 
 1. **Do not grind through untranslated indirect targets one slow Verification-Mode run at a time.** Whenever a target hits 2 consecutive untranslated indirect-target stops — or enters a new execution phase (e.g., post-`D3D11CreateDevice`, post-first-`Present`, intro movies, main menu, or level load) — proactively run a bounded **native x86 dynamic trace** on the original executable to harvest the entire upcoming batch of indirect targets in 30–120 seconds.

@@ -397,3 +397,48 @@ extern "C" __declspec(naked) std::uint32_t __fastcall fixture_framed_x87(void*, 
         ret 4
     }
 }
+
+extern "C" __declspec(naked) std::uint32_t __fastcall fixture_receiver_masked_load(void*) {
+    __asm {
+        mov eax, [ecx + 8]
+        shr eax, 5
+        and eax, 7
+        ret
+    }
+}
+
+extern "C" __declspec(naked) std::uint32_t __fastcall fixture_receiver_dirty_state(void*) {
+    __asm {
+        mov eax, 9
+        cmp [ecx + 4], eax
+        je unchanged
+        or word ptr [ecx + 12], 0x80
+        mov [ecx + 4], eax
+    unchanged:
+        ret
+    }
+}
+
+extern "C" __declspec(naked) std::uint32_t __fastcall fixture_stack_boolean(void*, std::uint32_t, std::uint32_t) {
+    __asm {
+        xor eax, eax
+        cmp byte ptr [esp + 4], al
+        mov dword ptr [ecx + 12], 0
+        setne al
+        mov [ecx + 8], eax
+        ret 4
+    }
+}
+
+extern "C" __declspec(naked) std::uint32_t __fastcall fixture_stack_order(
+    void*, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {
+    __asm {
+        mov eax, [esp + 4]
+        mov edx, [esp + 8]
+        mov [ecx + 8], eax
+        mov eax, [esp + 12]
+        mov [ecx + 12], edx
+        mov [ecx + 16], eax
+        ret 12
+    }
+}

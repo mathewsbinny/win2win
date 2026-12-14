@@ -1,4 +1,5 @@
 #include "win2win/hotspots.hpp"
+#include "win2win/hash.hpp"
 #include "win2win/process.hpp"
 #include <algorithm>
 #include <array>
@@ -10,19 +11,6 @@
 namespace wr {
 
 namespace {
-
-const std::array<U32, 256>& crc32_table() noexcept {
-    static const auto table = [] {
-        std::array<U32, 256> t{};
-        for (U32 i = 0; i < 256u; ++i) {
-            U32 c = i;
-            for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
-            t[i] = c;
-        }
-        return t;
-    }();
-    return table;
-}
 
 bool env_flag(const char* name) {
     const char* v = std::getenv(name);
@@ -43,8 +31,9 @@ bool install_adler32_hook(Process& process, U32 va) {
             return true;
         }
         U32 res = adler;
-        if (proc.memory.flat_range_readable(buf, len)) {
-            res = native_adler32(adler, proc.memory.flat_base() + buf, len);
+        const auto arena = proc.memory.pin_flat_arena();
+        if (arena.data() && proc.memory.flat_range_readable(buf, len)) {
+            res = native_adler32(adler, arena.data() + buf, len);
         } else {
             std::vector<std::uint8_t> tmp(len);
             proc.memory.copy_out(buf, tmp);
@@ -70,8 +59,9 @@ bool install_crc32_hook(Process& process, U32 va) {
             return true;
         }
         U32 res = crc;
-        if (proc.memory.flat_range_readable(buf, len)) {
-            res = native_crc32(crc, proc.memory.flat_base() + buf, len);
+        const auto arena = proc.memory.pin_flat_arena();
+        if (arena.data() && proc.memory.flat_range_readable(buf, len)) {
+            res = native_crc32(crc, arena.data() + buf, len);
         } else {
             std::vector<std::uint8_t> tmp(len);
             proc.memory.copy_out(buf, tmp);
@@ -131,14 +121,15 @@ bool install_inflate_hook(Process& process, U32 va) {
             stream = it->second;
         }
 
-        const bool in_flat = (avail_in == 0u) || (next_in && proc.memory.flat_range_readable(next_in, avail_in));
-        const bool out_flat = (avail_out == 0u) || (next_out && proc.memory.flat_range_writable(next_out, avail_out));
+        const auto arena = proc.memory.pin_flat_arena();
+        const bool in_flat = (avail_in == 0u) || (arena.data() && next_in && proc.memory.flat_range_readable(next_in, avail_in));
+        const bool out_flat = (avail_out == 0u) || (arena.data() && next_out && proc.memory.flat_range_writable(next_out, avail_out));
         std::vector<std::uint8_t> tmp_in, tmp_out;
         const std::uint8_t* in_ptr = nullptr;
         std::uint8_t* out_ptr = nullptr;
         if (avail_in > 0u) {
             if (in_flat) {
-                in_ptr = proc.memory.flat_base() + next_in;
+                in_ptr = arena.data() + next_in;
             } else {
                 tmp_in.resize(avail_in);
                 proc.memory.copy_out(next_in, tmp_in);
@@ -147,7 +138,7 @@ bool install_inflate_hook(Process& process, U32 va) {
         }
         if (avail_out > 0u) {
             if (out_flat) {
-                out_ptr = proc.memory.flat_base() + next_out;
+                out_ptr = arena.data() + next_out;
             } else {
                 tmp_out.resize(avail_out);
                 out_ptr = tmp_out.data();
@@ -294,11 +285,7 @@ U32 native_adler32(U32 adler, const std::uint8_t* data, std::size_t len) noexcep
 }
 
 U32 native_crc32(U32 crc, const std::uint8_t* data, std::size_t len) noexcept {
-    if (!data) return 0u;
-    const auto& t = crc32_table();
-    U32 c = crc ^ 0xffffffffu;
-    for (std::size_t i = 0; i < len; ++i) c = t[(c ^ data[i]) & 0xffu] ^ (c >> 8);
-    return c ^ 0xffffffffu;
+    return data ? wr::crc32(crc, std::span(data, len)) : 0u;
 }
 
 namespace {

@@ -6,8 +6,9 @@ understand the evidence boundary, and continue an existing target campaign.
 ## Read this first
 
 Win2Win statically recompiles bounded PE32/i386 code into native x64 C++ and
-provides a guest Windows runtime. It is not a decompiler, emulator for every x86
-program, or turnkey game port.
+provides a guest Windows runtime. The repository also includes
+[Win32 source reconstruction tools](../tools/source-reconstruction/README.md)
+and fixtures for selected PE32 functions and startup paths.
 
 Before changing code, read:
 
@@ -42,6 +43,27 @@ Executable locations:
 Run the smallest relevant tests after each change. Run the full build and CTest
 suite before a checkpoint or handoff. A platform-dependent unrelated legacy test
 failure must be reported precisely; it is not permission to call the suite green.
+
+Use `ctest --test-dir build -C Release -L '^verification$' --output-on-failure`
+to run the default acceptance suite explicitly. Win32 source reconstruction
+has an additional CI check that builds the authored PE matching and replay
+checkpoint fixtures from an MSVC x86 shell. Use
+`tools/source-reconstruction/requirements-verification.txt` for its Python
+dependencies.
+
+### Run with sanitizers
+
+Configure a separate build with the project sanitizer switch.
+
+```sh
+cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo -DWIN2WIN_SANITIZERS=ON
+cmake --build build-asan --config RelWithDebInfo
+ctest --test-dir build-asan -C RelWithDebInfo -L '^verification$' --output-on-failure
+```
+
+Use an x64 Visual Studio developer shell for the Windows build so the
+AddressSanitizer runtime is on the path. MSVC builds enable AddressSanitizer.
+GCC and Clang outside MSVC mode enable AddressSanitizer and UBSan.
 
 ## 2. Inspect a target without mutating it
 
@@ -216,6 +238,21 @@ cmake --build generated/build --config Release
 `lift` emits C++ source, not a replacement executable. Generated code still
 needs Win2Win's runtime, initialized guest memory/CPU state, imports, and target
 data. Treat generated target-derived source and executables as private artifacts.
+
+Windows builds include the following optional modules by default:
+
+| Module | CMake option to disable it |
+| --- | --- |
+| WinHTTP | `-DWIN2WIN_RUNTIME_WINHTTP=OFF` |
+| IP Helper | `-DWIN2WIN_RUNTIME_IPHELPER=OFF` |
+| NetBIOS | `-DWIN2WIN_RUNTIME_NETBIOS=OFF` |
+| WaveAudio | `-DWIN2WIN_RUNTIME_WAVEAUDIO=OFF` |
+| DirectSound | `-DWIN2WIN_RUNTIME_DIRECTSOUND=OFF` |
+
+The options apply to both the Win2Win checkout and generated projects.
+WaveAudio controls waveform input and output. WinMM timing functions
+remain available. Use an `imports` report from a Win2Win build with the
+same options to check the guest's imports against that configuration.
 
 For projects generated with `--function-lift --fast-codegen`, repeat
 `--fast-x87-entry <VA>` for function entries that passed differential checks.
