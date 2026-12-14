@@ -104,6 +104,8 @@ def run_evidence(tool: Path, image: Path, va: int, maximum: int,
 
 
 def validate(va: int, image: dict, cfg: dict, coverage: dict) -> list[str]:
+    if not isinstance(cfg, dict) or not isinstance(coverage, dict):
+        raise ValueError('CFG and coverage evidence must be JSON objects')
     reasons = []
     if cfg.get('schema') != 'win2win.cfg.v1': reasons.append('unknown CFG schema')
     if coverage.get('schema') != 'win2win.coverage.v1': reasons.append('unknown coverage schema')
@@ -116,16 +118,30 @@ def validate(va: int, image: dict, cfg: dict, coverage: dict) -> list[str]:
     if isinstance(cfg_image, dict) and (cfg_image.get('image_base') != image['base'] or
                                        cfg_image.get('image_size') != image['size']):
         reasons.append('CFG image layout mismatch')
-    coverage_images = coverage.get('images')
-    if isinstance(coverage_images, list) and not any(
-            isinstance(row, dict) and row.get('input_sha256') == image['sha256'] and
-            row.get('size') == image['size']
-            for row in coverage_images):
-        reasons.append('coverage image identity mismatch')
-    admitted = {row.get('address') for row in cfg.get('instructions', []) if isinstance(row, dict)}
-    if va not in admitted: reasons.append('candidate entry was not admitted')
-    if coverage.get('supported_instruction_forms') != coverage.get('admitted_instructions'):
-        reasons.append('not every admitted instruction is supported')
+    if 'images' in coverage:
+        coverage_images = coverage['images']
+        if not isinstance(coverage_images, list) or not any(
+                isinstance(row, dict) and row.get('input_sha256') == image['sha256'] and
+                row.get('base') == image['base'] and row.get('size') == image['size']
+                for row in coverage_images):
+            reasons.append('coverage image identity mismatch')
+    if any('entry' in report and report['entry'] != va for report in (cfg, coverage)):
+        reasons.append('isolated entry mismatch')
+    instructions = cfg.get('instructions')
+    if not isinstance(instructions, list):
+        instructions = []
+    if not any(isinstance(row, dict) and type(row.get('address')) is int and row['address'] == va
+               for row in instructions):
+        reasons.append('candidate entry was not admitted')
+    count = coverage.get('admitted_instructions')
+    supported = coverage.get('supported_instruction_forms')
+    if type(count) is not int or count <= 0 or type(supported) is not int or not 0 <= supported <= count:
+        reasons.append('invalid coverage instruction counts')
+    else:
+        if count != len(instructions):
+            reasons.append('CFG and coverage instruction counts differ')
+        if supported != count:
+            reasons.append('not every admitted instruction is supported')
     return reasons
 
 

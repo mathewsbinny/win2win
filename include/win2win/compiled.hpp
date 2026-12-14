@@ -116,6 +116,36 @@ private:
 using PageSliceFunction=void(*)(Cpu&,Memory&,std::uint64_t&,PageSliceRun&);
 using FastPageSliceFunction=void(*)(FastCpu&,Cpu&,FlatMem&,Memory&,std::uint64_t&,PageSliceRun&);
 
+struct FunctionDispatchEntry {
+    U32 start{},end{};
+    FastPageSliceFunction function{};
+};
+
+// The table is sorted by start address and outlives the index.
+class FunctionDispatchIndex {
+public:
+    explicit FunctionDispatchIndex(std::span<const FunctionDispatchEntry> entries) noexcept;
+
+    FastPageSliceFunction lookup(U32 pc) const noexcept {
+        if((pc&15u)==0u && pc>=base_) {
+            const auto slot=(pc-base_)>>4;
+            if(slot<slot_count_) {
+                const auto index=slots_[slot];
+                if(index!=missing_slot)return entries_[index].function;
+            }
+        }
+        return find_range(pc);
+    }
+
+private:
+    FastPageSliceFunction find_range(U32 pc) const noexcept;
+    static constexpr U32 missing_slot=std::numeric_limits<U32>::max();
+    std::span<const FunctionDispatchEntry> entries_;
+    U32 base_{};
+    U32 slot_count_{};
+    std::unique_ptr<U32[]> slots_;
+};
+
 // The resolver belongs to one generated image and uses its immutable dispatch
 // table. Resolved functions still perform their normal guest-code checks.
 class IndirectDispatchCache {

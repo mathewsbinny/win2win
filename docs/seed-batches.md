@@ -5,8 +5,15 @@ entry VAs. It writes a separate profile and report. Each new candidate must
 belong to exactly one supplied PE32 image and must have isolated CFG and
 coverage evidence with no diagnostics, exhausted budget, or unsupported forms.
 
-Existing Python orchestration can continue using `tools/compile_seed_batch.py`.
-Both commands use the same profile and report schemas.
+Onboarding uses an installed `win2win-seed-batch` from PATH. Use
+`--seed-batch-tool` to select a specific build. Python-only installations can
+still use `tools/compile_seed_batch.py`. Keep the compatibility command until
+the supported onboarding packages include the Rust executable. Both validators
+use the same profile and report schemas.
+
+Fresh coverage reports identify the image and entry. Both validators reject
+an identity or entry mismatch when those fields are present, and require
+the admitted and supported counts to agree with the isolated CFG.
 
 Candidate files may be newline-delimited numeric addresses (with `#` comments)
 or JSON lists. JSON rows may provide explicit `cfg` and `coverage` paths.

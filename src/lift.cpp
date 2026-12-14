@@ -1,7 +1,6 @@
 #include "win2win/core.hpp"
 #include "win2win/hash.hpp"
 #include <cctype>
-#include <charconv>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -58,7 +57,7 @@ std::string fp_native_name(const Instruction& i) {
     return "wr_x87_"+std::to_string(i.decoded.opcode)+(modrm>=0xc0?"_r"+std::to_string(modrm):"_m"+std::to_string((modrm>>3)&7u));
 }
 
-std::optional<std::string> try_translate_fast_x87(const Instruction& i,const std::string& name) {
+std::optional<std::string> try_translate_fast_x87(const Instruction& i,const std::string& name,bool& may_fault) {
     auto st_idx=[](const ZydisDecodedOperand& op)->std::optional<unsigned> {
         if(op.type==ZYDIS_OPERAND_TYPE_REGISTER && op.reg.value>=ZYDIS_REGISTER_ST0 && op.reg.value<=ZYDIS_REGISTER_ST7)
             return unsigned(op.reg.value-ZYDIS_REGISTER_ST0);
@@ -67,100 +66,158 @@ std::optional<std::string> try_translate_fast_x87(const Instruction& i,const std
     const unsigned nops=i.decoded.operand_count_visible;
     const auto& op0=i.operands[0];
     const auto& op1=i.operands[1];
-    if(name=="fldz")return "wr::f87_push(cpu_out.fp,0.0);";
-    if(name=="fld1")return "wr::f87_push(cpu_out.fp,1.0);";
-    if(name=="fchs")return "wr::f87_set(cpu_out.fp,0u,-wr::f87_get(cpu_out.fp,0u));";
-    if(name=="fabs")return "wr::f87_set(cpu_out.fp,0u,std::fabs(wr::f87_get(cpu_out.fp,0u)));";
-    if(name=="fsqrt")return "wr::f87_set(cpu_out.fp,0u,std::sqrt(wr::f87_get(cpu_out.fp,0u)));";
-    if(name=="fnop")return "";
+    if(name=="fldz" || name=="fld1") {
+        const auto opcode=((unsigned(i.decoded.opcode)&7u)<<8)|i.bytes.at(i.decoded.raw.modrm.offset);
+        may_fault=true;
+        return "wr::f87_push_constant(s,cpu_out,"+fp_native_name(i)+","+std::to_string(opcode)+
+            ","+(name=="fld1"?"true":"false")+");";
+    }
+    if(name=="fsqrt") {
+        const auto opcode=((unsigned(i.decoded.opcode)&7u)<<8)|i.bytes.at(i.decoded.raw.modrm.offset);
+        may_fault=true;
+        return "wr::f87_square_root(s,cpu_out,"+fp_native_name(i)+","+std::to_string(opcode)+");";
+    }
     if(name=="fnstsw" && nops>=1 && op0.type==ZYDIS_OPERAND_TYPE_REGISTER && op0.reg.value==ZYDIS_REGISTER_AX)
         return "wr::set_reg(s,0,cpu_out.fp.get16(2),16,0);";
-    if(name=="fxch") {
-        unsigned idx=1u;
-        if(nops>=1) { if(const auto k=st_idx(op0))idx=*k; else return std::nullopt; }
-        return "wr::f87_xchg(cpu_out.fp,"+std::to_string(idx)+"u);";
-    }
-    if(name=="fld" && nops>=1) {
-        if(op0.type==ZYDIS_OPERAND_TYPE_MEMORY && (op0.size==32 || op0.size==64)) {
-            return "wr::f87_push(cpu_out.fp,wr::f87_load_f"+std::to_string(op0.size)+"(fm,"+address(i,op0)+"));";
+    const bool floating_load=name=="fld";
+    const bool integer_load=name=="fild";
+    const bool floating_store=name=="fst" || name=="fstp";
+    const bool integer_store=name=="fist" || name=="fistp";
+    if((floating_load || integer_load || floating_store || integer_store) &&
+       nops>=1 && op0.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+        const char* format=nullptr;
+        if(floating_load || floating_store) {
+            if(op0.size==32)format="float32";
+            if(op0.size==64)format="float64";
+            if(op0.size==80)format="float80";
+        } else {
+            if(op0.size==16)format="int16";
+            if(op0.size==32)format="int32";
+            if(op0.size==64)format="int64";
         }
-        if(const auto k=st_idx(op0))
-            return "wr::f87_push(cpu_out.fp,wr::f87_get(cpu_out.fp,"+std::to_string(*k)+"u));";
-        return std::nullopt;
+        if(!format)return std::nullopt;
+        const auto opcode=((unsigned(i.decoded.opcode)&7u)<<8)|i.bytes.at(i.decoded.raw.modrm.offset);
+        const bool store=floating_store || integer_store;
+        may_fault=true;
+        auto code="wr::"+std::string(store?"f87_store_memory":"f87_load_memory")+
+            "<wr::X87MemoryFormat::"+format+">(s,cpu_out,m,"+fp_native_name(i)+","+
+            std::to_string(opcode)+","+address(i,op0);
+        if(store)code+=name.back()=='p'?",true":",false";
+        return code+");";
     }
-    if(name=="fild" && nops>=1 && op0.type==ZYDIS_OPERAND_TYPE_MEMORY && op0.size==32) {
-        return "wr::f87_push(cpu_out.fp,double(std::int32_t(fm.load("+address(i,op0)+",32))));";
-    }
-    if((name=="fst" || name=="fstp") && nops>=1) {
-        const std::string pop=(name=="fstp")?"wr::f87_pop(cpu_out.fp);":"";
-        if(op0.type==ZYDIS_OPERAND_TYPE_MEMORY && (op0.size==32 || op0.size==64)) {
-            return "wr::f87_store_f"+std::to_string(op0.size)+"(fm,"+address(i,op0)+",wr::f87_get(cpu_out.fp,0u));"+pop;
+    const bool integer_compare=name=="fcomi" || name=="fcomip" || name=="fucomi" || name=="fucomip";
+    const bool stack_compare=name=="fcom" || name=="fcomp" || name=="fucom" || name=="fucomp";
+    const bool double_pop=name=="fcompp" || name=="fucompp";
+    const bool integer_memory_compare=name=="ficom" || name=="ficomp";
+    if(integer_compare || stack_compare || double_pop || integer_memory_compare) {
+        const auto opcode=((unsigned(i.decoded.opcode)&7u)<<8)|i.bytes.at(i.decoded.raw.modrm.offset);
+        const bool single_pop=name=="fcomp" || name=="fucomp" || name=="fcomip" || name=="fucomip" || name=="ficomp";
+        if(nops>=1 && op0.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+            const char* format=nullptr;
+            if(integer_memory_compare) {
+                if(op0.size==16)format="int16";
+                if(op0.size==32)format="int32";
+            } else if(stack_compare) {
+                if(op0.size==32)format="float32";
+                if(op0.size==64)format="float64";
+            }
+            if(!format)return std::nullopt;
+            may_fault=true;
+            return "wr::f87_compare_memory<wr::X87CompareOperand::"+std::string(format)+
+                ">(s,cpu_out,m,"+fp_native_name(i)+","+std::to_string(opcode)+","+address(i,op0)+
+                ","+(single_pop?"true":"false")+");";
         }
-        if(const auto k=st_idx(op0))
-            return "wr::f87_set(cpu_out.fp,"+std::to_string(*k)+"u,wr::f87_get(cpu_out.fp,0u));"+pop;
-        return std::nullopt;
+        if(integer_memory_compare)return std::nullopt;
+
+        // Register encodings specify ST(i) in ModRM. The double-pop forms
+        // instead have a fixed ST(1) operand.
+        const auto rhs=double_pop?1u:(opcode&7u);
+        const auto pops=double_pop?2u:(single_pop?1u:0u);
+        may_fault=true;
+        return "wr::f87_compare_register(s,cpu_out,"+fp_native_name(i)+","+std::to_string(opcode)+
+            ","+std::to_string(rhs)+","+std::to_string(pops)+","+(integer_compare?"true":"false")+");";
     }
-    if((name=="fist" || name=="fistp") && nops>=1 && op0.type==ZYDIS_OPERAND_TYPE_MEMORY && op0.size==32) {
-        const std::string pop=(name=="fistp")?"wr::f87_pop(cpu_out.fp);":"";
-        return "fm.store("+address(i,op0)+",wr::U32(wr::f87_round_i32(cpu_out.fp,wr::f87_get(cpu_out.fp,0u))),32);"+pop;
-    }
-    if(name=="fcomi" || name=="fcomip" || name=="fucomi" || name=="fucomip") {
-        unsigned rhs=1u;
-        if(nops>=2) { if(const auto k=st_idx(op1))rhs=*k; else return std::nullopt; }
-        else if(nops==1) { if(const auto k=st_idx(op0))rhs=*k; else return std::nullopt; }
-        const std::string pop=(name=="fcomip" || name=="fucomip")?"wr::f87_pop(cpu_out.fp);":"";
-        return "wr::f87_comi(s,wr::f87_get(cpu_out.fp,0u),wr::f87_get(cpu_out.fp,"+std::to_string(rhs)+"u));"+pop;
-    }
-    if(name=="fcompp" || name=="fucompp") {
-        return "wr::f87_com_fsw(cpu_out.fp,wr::f87_get(cpu_out.fp,0u),wr::f87_get(cpu_out.fp,1u));wr::f87_pop(cpu_out.fp);wr::f87_pop(cpu_out.fp);";
-    }
-    if(name=="fcom" || name=="fcomp" || name=="fucom" || name=="fucomp") {
-        const std::string pop=(name=="fcomp" || name=="fucomp")?"wr::f87_pop(cpu_out.fp);":"";
-        if(nops>=1 && op0.type==ZYDIS_OPERAND_TYPE_MEMORY && (op0.size==32 || op0.size==64)) {
-            return "wr::f87_com_fsw(cpu_out.fp,wr::f87_get(cpu_out.fp,0u),wr::f87_load_f"+std::to_string(op0.size)+"(fm,"+address(i,op0)+"));"+pop;
+    const char* binary=nullptr;
+    if(name=="fadd" || name=="faddp" || name=="fiadd")binary="add";
+    if(name=="fsub" || name=="fsubp" || name=="fisub")binary="subtract";
+    if(name=="fsubr" || name=="fsubrp" || name=="fisubr")binary="reverse_subtract";
+    if(name=="fmul" || name=="fmulp" || name=="fimul")binary="multiply";
+    if(name=="fdiv" || name=="fdivp" || name=="fidiv")binary="divide";
+    if(name=="fdivr" || name=="fdivrp" || name=="fidivr")binary="reverse_divide";
+    if(!binary)return std::nullopt;
+
+    const auto opcode=((unsigned(i.decoded.opcode)&7u)<<8)|i.bytes.at(i.decoded.raw.modrm.offset);
+    const auto operation="wr::X87BinaryOperation::"+std::string(binary);
+    if(nops>=1 && op0.type==ZYDIS_OPERAND_TYPE_MEMORY) {
+        const bool integer=name.starts_with("fi");
+        const char* format=nullptr;
+        if(integer) {
+            if(op0.size==16)format="int16";
+            if(op0.size==32)format="int32";
+        } else {
+            if(op0.size==32)format="float32";
+            if(op0.size==64)format="float64";
         }
-        unsigned rhs=1u;
-        if(nops>=1) { if(const auto k=st_idx(op0))rhs=*k; else return std::nullopt; }
-        return "wr::f87_com_fsw(cpu_out.fp,wr::f87_get(cpu_out.fp,0u),wr::f87_get(cpu_out.fp,"+std::to_string(rhs)+"u));"+pop;
+        if(!format)return std::nullopt;
+        may_fault=true;
+        return "wr::f87_arithmetic_memory<wr::X87MemoryFormat::"+std::string(format)+
+            ">(s,cpu_out,m,"+fp_native_name(i)+","+std::to_string(opcode)+","+address(i,op0)+","+operation+");";
     }
-    // Binary arithmetic: fadd/faddp, fsub/fsubp/fsubr/fsubrp, fmul/fmulp, fdiv/fdivp/fdivr/fdivrp
-    const bool is_add=(name=="fadd" || name=="faddp");
-    const bool is_sub=(name=="fsub" || name=="fsubp");
-    const bool is_subr=(name=="fsubr" || name=="fsubrp");
-    const bool is_mul=(name=="fmul" || name=="fmulp");
-    const bool is_div=(name=="fdiv" || name=="fdivp");
-    const bool is_divr=(name=="fdivr" || name=="fdivrp");
-    if(is_add || is_sub || is_subr || is_mul || is_div || is_divr) {
-        const bool do_pop=(name.back()=='p');
-        const char* op_ch=(is_add?"+":(is_mul?"*":((is_sub||is_subr)?"-":"/")));
-        const bool rev=(is_subr || is_divr);
-        if(nops>=1 && op0.type==ZYDIS_OPERAND_TYPE_MEMORY && (op0.size==32 || op0.size==64)) {
-            const std::string rhs="wr::f87_load_f"+std::to_string(op0.size)+"(fm,"+address(i,op0)+")";
-            const std::string expr=rev?(rhs+op_ch+"wr::f87_get(cpu_out.fp,0u)"):("wr::f87_get(cpu_out.fp,0u)"+std::string(op_ch)+rhs);
-            return "wr::f87_set(cpu_out.fp,0u,"+expr+");";
-        }
-        if(nops>=2) {
-            const auto d_i=st_idx(op0), s_i=st_idx(op1);
-            if(!d_i || !s_i)return std::nullopt;
-            const std::string a="wr::f87_get(cpu_out.fp,"+std::to_string(*d_i)+"u)";
-            const std::string b="wr::f87_get(cpu_out.fp,"+std::to_string(*s_i)+"u)";
-            const std::string expr=rev?(b+op_ch+a):(a+op_ch+b);
-            return "wr::f87_set(cpu_out.fp,"+std::to_string(*d_i)+"u,"+expr+");"+(do_pop?"wr::f87_pop(cpu_out.fp);":"");
-        }
+    if(nops>=2) {
+        const auto destination=st_idx(op0), source=st_idx(op1);
+        if(!destination || !source)return std::nullopt;
+        may_fault=true;
+        return "wr::f87_arithmetic_register(s,cpu_out,"+fp_native_name(i)+","+std::to_string(opcode)+
+            ","+std::to_string(*destination)+","+std::to_string(*source)+","+operation+
+            ","+(name.back()=='p'?"true":"false")+");";
     }
     return std::nullopt;
 }
 
-std::string translate_fp(const Instruction& i,bool fast_x87) {
+struct LoweredInstruction {
+    std::string code;
+    bool needs_full_cpu{};
+    bool may_fault{};
+};
+
+std::string require_full_cpu(std::string code,bool& needs_full_cpu) {
+    needs_full_cpu=true;
+    return code;
+}
+
+std::string translate_fp(const Instruction& i,bool fast_x87,LoweredInstruction& lowered) {
+    auto& needs_full_cpu=lowered.needs_full_cpu;
     const auto name=std::string(ZydisMnemonicGetString(i.decoded.mnemonic));const auto& d=i.operands[0];
     if(fast_x87) {
-        if(const auto fast=try_translate_fast_x87(i,name))return *fast;
+        if(name=="fchs" || name=="fabs") {
+            const auto opcode=((unsigned(i.decoded.opcode)&7u)<<8)|i.bytes.at(i.decoded.raw.modrm.offset);
+            lowered.may_fault=true;
+            return "wr::f87_change_sign(s,cpu_out,"+fp_native_name(i)+","+std::to_string(opcode)+
+                ","+(name=="fabs"?"true":"false")+");";
+        }
+        if(d.type==ZYDIS_OPERAND_TYPE_REGISTER && d.reg.value>=ZYDIS_REGISTER_ST0 &&
+           d.reg.value<=ZYDIS_REGISTER_ST7) {
+            const char* move=nullptr;
+            if(name=="fld")move="duplicate";
+            if(name=="fst")move="store";
+            if(name=="fstp")move="store_pop";
+            if(name=="fxch")move="exchange";
+            if(move) {
+                const auto opcode=((unsigned(i.decoded.opcode)&7u)<<8)|i.bytes.at(i.decoded.raw.modrm.offset);
+                lowered.may_fault=true;
+                return "wr::f87_move_register(s,cpu_out,"+fp_native_name(i)+","+std::to_string(opcode)+
+                    ","+std::to_string(opcode&7u)+
+                    ",wr::X87RegisterMove::"+move+");";
+            }
+        }
+        if(const auto fast=try_translate_fast_x87(i,name,lowered.may_fault))return *fast;
     }
-    if(name=="fwait")return "wr::x87_wait(s);";
-    if(name=="fnclex")return "wr::x87_clear(s);";
-    if(name=="fninit")return "wr::x87_init(s);";
+    if(name=="fwait")return require_full_cpu("wr::x87_wait(s);",needs_full_cpu);
+    if(name=="fnclex")return require_full_cpu("wr::x87_clear(s);",needs_full_cpu);
+    if(name=="fninit")return require_full_cpu("wr::x87_init(s);",needs_full_cpu);
     if(name=="fnstsw")return write(i,d,"s.fp.get16(2)");
     if(name=="fnstcw")return write(i,d,"s.fp.get16(0)");
+    needs_full_cpu=true;
     if(name=="fnsave" || name=="frstor" || name=="fnstenv" || name=="fldenv") {
         if(i.decoded.operand_width!=32)throw std::runtime_error("16-bit x87 environments not implemented");
         const bool restore=name=="frstor" || name=="fldenv",registers=name=="fnsave" || name=="frstor";
@@ -336,7 +393,7 @@ bool packed_commutative_fp(ZydisMnemonic op) {
     return op==ZYDIS_MNEMONIC_ADDPS || op==ZYDIS_MNEMONIC_MULPS ||
            op==ZYDIS_MNEMONIC_ADDPD || op==ZYDIS_MNEMONIC_MULPD;
 }
-std::optional<std::string> try_inline_sse(const Instruction& i) {
+std::optional<std::string> try_inline_sse(const Instruction& i,bool& needs_full_cpu) {
     if(i.decoded.opcode_map!=ZYDIS_OPCODE_MAP_0F || i.decoded.operand_count_visible<2)return {};
     const auto op=i.decoded.mnemonic;
     const auto& d=i.operands[0];
@@ -454,36 +511,37 @@ std::optional<std::string> try_inline_sse(const Instruction& i) {
         const std::string operand=is_xmm(src)?"nullptr":"&_rhs";
         // A compiler may commute the intrinsic operands, which can change
         // the selected NaN payload. Execute the exact guest form in that case.
-        return "{alignas(16) __m128i _rhs="+*rhs+";const auto _lhs=wr::xmm_load_si(s.fp,"+di+");"
+        return require_full_cpu("{alignas(16) __m128i _rhs="+*rhs+";const auto _lhs=wr::xmm_load_si(s.fp,"+di+");"
                "if(wr::sse_overlapping_nans<"+lane+">(_lhs,_rhs))wr::sse_execute(s,"+sse_native_name(i)+","+operand+");"
-               "else wr::sse_fp_guard(s,[&]{"+store+"(s.fp,"+di+","+fn+"("+cast+"(_lhs),"+cast+"(_rhs)));});}";
+               "else wr::sse_fp_guard(s,[&]{"+store+"(s.fp,"+di+","+fn+"("+cast+"(_lhs),"+cast+"(_rhs)));});}",needs_full_cpu);
     }
     if(ps_fn) {
         if(auto r=rhs_si())
-            return "{const __m128 _rhs=_mm_castsi128_ps("+*r+");wr::sse_fp_guard(s,[&]{wr::xmm_store_ps(s.fp,"+di+","+std::string(ps_fn)+"(wr::xmm_load_ps(s.fp,"+di+"),_rhs));});}";
+            return require_full_cpu("{const __m128 _rhs=_mm_castsi128_ps("+*r+");wr::sse_fp_guard(s,[&]{wr::xmm_store_ps(s.fp,"+di+","+std::string(ps_fn)+"(wr::xmm_load_ps(s.fp,"+di+"),_rhs));});}",needs_full_cpu);
     }
     if(ss_fn) {
         std::string r;
         if(is_xmm(src))r="wr::xmm_load_ps(s.fp,"+xmm_i(src)+")";
         else if(src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.size==32)r="wr::sse_mem_load32_ps(m,"+address(i,src)+")";
         if(!r.empty())
-            return "{const __m128 _rhs="+r+";wr::sse_fp_guard(s,[&]{wr::xmm_store_ps(s.fp,"+di+","+std::string(ss_fn)+"(wr::xmm_load_ps(s.fp,"+di+"),_rhs));});}";
+            return require_full_cpu("{const __m128 _rhs="+r+";wr::sse_fp_guard(s,[&]{wr::xmm_store_ps(s.fp,"+di+","+std::string(ss_fn)+"(wr::xmm_load_ps(s.fp,"+di+"),_rhs));});}",needs_full_cpu);
     }
     if(pd_fn) {
         if(auto r=rhs_si())
-            return "{const __m128d _rhs=_mm_castsi128_pd("+*r+");wr::sse_fp_guard(s,[&]{wr::xmm_store_pd(s.fp,"+di+","+std::string(pd_fn)+"(wr::xmm_load_pd(s.fp,"+di+"),_rhs));});}";
+            return require_full_cpu("{const __m128d _rhs=_mm_castsi128_pd("+*r+");wr::sse_fp_guard(s,[&]{wr::xmm_store_pd(s.fp,"+di+","+std::string(pd_fn)+"(wr::xmm_load_pd(s.fp,"+di+"),_rhs));});}",needs_full_cpu);
     }
     if(sd_fn) {
         std::string r;
         if(is_xmm(src))r="wr::xmm_load_pd(s.fp,"+xmm_i(src)+")";
         else if(src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.size==64)r="wr::sse_mem_load64_pd(m,"+address(i,src)+")";
         if(!r.empty())
-            return "{const __m128d _rhs="+r+";wr::sse_fp_guard(s,[&]{wr::xmm_store_pd(s.fp,"+di+","+std::string(sd_fn)+"(wr::xmm_load_pd(s.fp,"+di+"),_rhs));});}";
+            return require_full_cpu("{const __m128d _rhs="+r+";wr::sse_fp_guard(s,[&]{wr::xmm_store_pd(s.fp,"+di+","+std::string(sd_fn)+"(wr::xmm_load_pd(s.fp,"+di+"),_rhs));});}",needs_full_cpu);
     }
     return {};
 }
 
-std::string translate_sse(const Instruction& i) {
+std::string translate_sse(const Instruction& i,LoweredInstruction& lowered) {
+    auto& needs_full_cpu=lowered.needs_full_cpu;
     const auto op=i.decoded.mnemonic;
     if((op==ZYDIS_MNEMONIC_PSHUFB || op==ZYDIS_MNEMONIC_PMAXUD) &&
        i.decoded.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY) {
@@ -512,8 +570,8 @@ std::string translate_sse(const Instruction& i) {
                          std::to_string(source.reg.value-ZYDIS_REGISTER_XMM0)+")");
         const auto arguments=sse_native_name(i)+","+std::to_string(destination.reg.value-ZYDIS_REGISTER_XMM0)+",";
         if(source.type==ZYDIS_OPERAND_TYPE_MEMORY)
-            return "wr::cmpps(s,m,"+arguments+address(i,source)+");";
-        return "wr::cmpps(s,"+arguments+std::to_string(source.reg.value-ZYDIS_REGISTER_XMM0)+");";
+            return require_full_cpu("wr::cmpps(s,m,"+arguments+address(i,source)+");",needs_full_cpu);
+        return require_full_cpu("wr::cmpps(s,"+arguments+std::to_string(source.reg.value-ZYDIS_REGISTER_XMM0)+");",needs_full_cpu);
     }
     if((op==ZYDIS_MNEMONIC_MOVHLPS || op==ZYDIS_MNEMONIC_MOVLHPS) &&
        i.decoded.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY) {
@@ -548,7 +606,7 @@ std::string translate_sse(const Instruction& i) {
            source.reg.value<ZYDIS_REGISTER_XMM0 || source.reg.value>ZYDIS_REGISTER_XMM7)
             throw std::runtime_error("unsupported streaming XMM store form");
         const auto xmm=unsigned(source.reg.value-ZYDIS_REGISTER_XMM0);
-        return "wr::stream_xmm_store(s,m,"+address(i,destination)+","+std::to_string(xmm)+");";
+        return require_full_cpu("wr::stream_xmm_store(s,m,"+address(i,destination)+","+std::to_string(xmm)+");",needs_full_cpu);
     }
     if(op==ZYDIS_MNEMONIC_MOVD && i.decoded.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY) {
         const auto& dst=i.operands[0];
@@ -558,7 +616,7 @@ std::string translate_sse(const Instruction& i) {
                    operand.reg.value>=ZYDIS_REGISTER_XMM0 && operand.reg.value<=ZYDIS_REGISTER_XMM7;
         };
         if(xmm(dst) && src.size==32)
-            return "wr::sse_movq_to_xmm(s,"+std::to_string(dst.reg.value-ZYDIS_REGISTER_XMM0)+","+read(i,src)+");";
+            return require_full_cpu("wr::sse_movq_to_xmm(s,"+std::to_string(dst.reg.value-ZYDIS_REGISTER_XMM0)+","+read(i,src)+");",needs_full_cpu);
         if(xmm(src) && dst.size==32)
             return write(i,dst,"s.fp.get32(wr::xmm_offset("+std::to_string(src.reg.value-ZYDIS_REGISTER_XMM0)+"))");
         throw std::runtime_error("unsupported SSE2 MOVD form");
@@ -568,8 +626,8 @@ std::string translate_sse(const Instruction& i) {
         const auto& src=i.operands[1];
         const auto control=number(std::uint32_t(i.operands[2].imm.value.u));
         if(src.type==ZYDIS_OPERAND_TYPE_MEMORY)
-            return "wr::pshufd(s,m,"+address(i,src)+","+dst+","+control+");";
-        return "wr::pshufd(s,"+dst+","+std::to_string(src.reg.value-ZYDIS_REGISTER_XMM0)+","+control+");";
+            return require_full_cpu("wr::pshufd(s,m,"+address(i,src)+","+dst+","+control+");",needs_full_cpu);
+        return require_full_cpu("wr::pshufd(s,"+dst+","+std::to_string(src.reg.value-ZYDIS_REGISTER_XMM0)+","+control+");",needs_full_cpu);
     }
     if(op==ZYDIS_MNEMONIC_MOVQ && i.decoded.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY) {
         const auto prefix=sse_prefix(i);
@@ -578,12 +636,12 @@ std::string translate_sse(const Instruction& i) {
         const auto is_xmm=[](const ZydisDecodedOperand& operand){return operand.type==ZYDIS_OPERAND_TYPE_REGISTER && operand.reg.value>=ZYDIS_REGISTER_XMM0 && operand.reg.value<=ZYDIS_REGISTER_XMM7;};
         if(prefix==0xf3 && i.decoded.opcode==0x7e && is_xmm(destination) && source.size==64) {
             const auto value=source.type==ZYDIS_OPERAND_TYPE_MEMORY?"wr::sse_scalar_load(m,"+address(i,source)+",8)":is_xmm(source)?"s.fp.get64(wr::xmm_offset("+std::to_string(xmm(source))+"))":std::string{};
-            if(!value.empty())return "wr::sse_movq_to_xmm(s,"+std::to_string(xmm(destination))+","+value+");";
+            if(!value.empty())return require_full_cpu("wr::sse_movq_to_xmm(s,"+std::to_string(xmm(destination))+","+value+");",needs_full_cpu);
         }
         if(prefix==0x66 && i.decoded.opcode==0xd6 && is_xmm(source)) {
             const auto value="s.fp.get64(wr::xmm_offset("+std::to_string(xmm(source))+"))";
-            if(destination.type==ZYDIS_OPERAND_TYPE_MEMORY && destination.size==64)return "wr::sse_movq_to_memory(m,"+address(i,destination)+","+value+");";
-            if(is_xmm(destination))return "wr::sse_movq_to_xmm(s,"+std::to_string(xmm(destination))+","+value+");";
+            if(destination.type==ZYDIS_OPERAND_TYPE_MEMORY && destination.size==64)return require_full_cpu("wr::sse_movq_to_memory(m,"+address(i,destination)+","+value+");",needs_full_cpu);
+            if(is_xmm(destination))return require_full_cpu("wr::sse_movq_to_xmm(s,"+std::to_string(xmm(destination))+","+value+");",needs_full_cpu);
         }
         throw std::runtime_error("unsupported SSE2 MOVQ form");
     }
@@ -607,8 +665,8 @@ std::string translate_sse(const Instruction& i) {
             }
             if(is_m64(destination) && is_xmm(source)) {
                 const auto reg=std::to_string(unsigned(source.reg.value-ZYDIS_REGISTER_XMM0));
-                return "wr::sse_store_xmm_half(s,m,"+address(i,destination)+","+reg+","+
-                    std::to_string(lane)+");";
+                return require_full_cpu("wr::sse_store_xmm_half(s,m,"+address(i,destination)+","+reg+","+
+                    std::to_string(lane)+");",needs_full_cpu);
             }
         }
         throw std::runtime_error("unsupported SSE packed half move form");
@@ -619,11 +677,12 @@ std::string translate_sse(const Instruction& i) {
         const auto dst=std::to_string(unsigned(destination.reg.value-ZYDIS_REGISTER_XMM0));
         const auto control=number(std::uint32_t(i.operands[2].imm.value.u));
         if(source.type==ZYDIS_OPERAND_TYPE_MEMORY)
-            return "wr::shufps(s,m,"+dst+","+address(i,source)+","+control+");";
+            return require_full_cpu("wr::shufps(s,m,"+dst+","+address(i,source)+","+control+");",needs_full_cpu);
         const auto src=std::to_string(unsigned(source.reg.value-ZYDIS_REGISTER_XMM0));
-        return "wr::shufps(s,"+dst+","+src+","+control+");";
+        return require_full_cpu("wr::shufps(s,"+dst+","+src+","+control+");",needs_full_cpu);
     }
     if(op==ZYDIS_MNEMONIC_CMPSS && i.decoded.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY) {
+        lowered.may_fault=true;
         const auto dst=std::to_string(unsigned(i.operands[0].reg.value-ZYDIS_REGISTER_XMM0));
         const auto imm=std::to_string(unsigned(i.operands[2].imm.value.u&7u));
         const auto& src=i.operands[1];
@@ -633,6 +692,7 @@ std::string translate_sse(const Instruction& i) {
         return "wr::cmpss_op(s,"+dst+","+sexpr+","+imm+");";
     }
     if(op==ZYDIS_MNEMONIC_HADDPS && i.decoded.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY) {
+        lowered.may_fault=true;
         const auto dst=std::to_string(unsigned(i.operands[0].reg.value-ZYDIS_REGISTER_XMM0));
         const auto& src=i.operands[1];
         const auto sexpr=(src.type==ZYDIS_OPERAND_TYPE_MEMORY)
@@ -643,7 +703,8 @@ std::string translate_sse(const Instruction& i) {
     if(op==ZYDIS_MNEMONIC_STMXCSR)return write(i,i.operands[0],"s.fp.get32(24)");
     if(op==ZYDIS_MNEMONIC_LDMXCSR)return "{auto value="+read(i,i.operands[0])+";if(value&0xffff0000u)throw wr::GuestFault(wr::FaultKind::unsupported,s.eip,\"reserved MXCSR bits\");s.fp.put32(24,value);}";
     if(i.decoded.opcode_map!=ZYDIS_OPCODE_MAP_0F)throw std::runtime_error("SIMD opcode map not supported");
-    if(auto fast=try_inline_sse(i))return *fast;
+    if(auto fast=try_inline_sse(i,needs_full_cpu))return *fast;
+    needs_full_cpu=true;
     static const std::set<unsigned> recipes={0x10,0x11,0x14,0x15,0x28,0x29,0x2e,0x2f,0x51,0x52,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5a,0x5b,0x5c,0x5d,0x5e,0x5f,0x6610,0x6611,0x6628,0x6629,0x662e,0x662f,0x6651,0x6654,0x6655,0x6656,0x6657,0x6658,0x6659,0x665a,0x665b,0x665c,0x665d,0x665e,0x665f,0x6660,0x6661,0x6662,0x6663,0x6664,0x6665,0x6666,0x6667,0x6668,0x6669,0x666a,0x666b,0x666c,0x666d,0x666f,0x6674,0x6675,0x6676,0x667f,0x66d1,0x66d2,0x66d3,0x66d4,0x66d5,0x66d8,0x66d9,0x66da,0x66db,0x66dc,0x66dd,0x66de,0x66df,0x66e0,0x66e1,0x66e2,0x66e3,0x66e4,0x66e5,0x66e6,0x66e8,0x66e9,0x66ea,0x66eb,0x66ec,0x66ed,0x66ee,0x66ef,0x66f1,0x66f2,0x66f3,0x66f4,0x66f5,0x66f6,0x66f8,0x66f9,0x66fa,0x66fb,0x66fc,0x66fd,0x66fe,0xf210,0xf211,0xf251,0xf258,0xf259,0xf25a,0xf25c,0xf25d,0xf25e,0xf25f,0xf2e6,0xf310,0xf311,0xf351,0xf352,0xf353,0xf358,0xf359,0xf35a,0xf35b,0xf35c,0xf35d,0xf35e,0xf35f,0xf36f,0xf37f,0xf3e6};
     if(!recipes.contains((sse_prefix(i)<<8)|i.decoded.opcode))throw std::runtime_error("SIMD instruction recipe not implemented");
     bool integer_flags=false;const auto name=std::string(ZydisMnemonicGetString(op));
@@ -693,7 +754,8 @@ std::pair<std::string,std::string> conditional_parts(const Instruction& i) {
     }
     return {"",condition(op)};
 }
-std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x87) {
+std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x87,LoweredInstruction& lowered) {
+    auto& needs_full_cpu=lowered.needs_full_cpu;
     if(i.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR)throw std::runtime_error("far control flow not implemented");
     const auto& d=i.operands[0];const auto& src=i.operands[1];const auto op=i.decoded.mnemonic;
     if(op==ZYDIS_MNEMONIC_FXSAVE) {
@@ -708,10 +770,10 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
             throw std::runtime_error("unsupported CRC32 form");
         return write(i,d,"wr::crc32c("+read(i,d)+","+read(i,src)+","+std::to_string(src.size)+")");
     }
-    if(is_scalar_conversion(op))return translate_scalar_conversion(i);
-    if((i.decoded.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && i.decoded.opcode>=0xd8 && i.decoded.opcode<=0xdf) || op==ZYDIS_MNEMONIC_FWAIT)return translate_fp(i,fast_x87);
-    if(is_mmx(i))return translate_mmx(i);
-    if(is_sse(i))return translate_sse(i);
+    if(is_scalar_conversion(op))return require_full_cpu(translate_scalar_conversion(i),needs_full_cpu);
+    if((i.decoded.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && i.decoded.opcode>=0xd8 && i.decoded.opcode<=0xdf) || op==ZYDIS_MNEMONIC_FWAIT)return translate_fp(i,fast_x87,lowered);
+    if(is_mmx(i))return require_full_cpu(translate_mmx(i),needs_full_cpu);
+    if(is_sse(i))return translate_sse(i,lowered);
     auto width=std::to_string(d.size);
     // String opcodes are distinguished from SSE MOVSD by instruction category.
     if(i.decoded.meta.category==ZYDIS_CATEGORY_STRINGOP || i.decoded.meta.category==ZYDIS_CATEGORY_IOSTRINGOP) {
@@ -727,7 +789,7 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
         const unsigned repeat=(i.decoded.attributes&ZYDIS_ATTRIB_HAS_REPNE)?2u:(i.decoded.attributes&(ZYDIS_ATTRIB_HAS_REP|ZYDIS_ATTRIB_HAS_REPE))?1u:0u;
         unsigned segment=0;
         for(unsigned n=0;n<i.decoded.operand_count;++n)if(i.operands[n].type==ZYDIS_OPERAND_TYPE_MEMORY){if(i.operands[n].mem.segment==ZYDIS_REGISTER_FS)segment=1;if(i.operands[n].mem.segment==ZYDIS_REGISTER_GS)segment=2;}
-        return "wr::string_op(s,m,"+std::to_string(kind)+","+std::to_string(w)+","+std::to_string(i.decoded.address_width)+","+std::to_string(repeat)+","+std::to_string(segment)+",budget);";
+        return require_full_cpu("wr::string_op(s,m,"+std::to_string(kind)+","+std::to_string(w)+","+std::to_string(i.decoded.address_width)+","+std::to_string(repeat)+","+std::to_string(segment)+",budget);",needs_full_cpu);
     }
     if(i.decoded.attributes&(ZYDIS_ATTRIB_HAS_REP|ZYDIS_ATTRIB_HAS_REPE|ZYDIS_ATTRIB_HAS_REPNE))throw std::runtime_error("unsupported repeated instruction");
     if(i.flow==Flow::conditional) {
@@ -746,8 +808,10 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
         if(i.decoded.operand_count_visible)result+="s.r[wr::ESP]+="+number(std::uint32_t(d.imm.value.u))+";";
         return result;
     }
-    if(op==ZYDIS_MNEMONIC_IN || op==ZYDIS_MNEMONIC_OUT)
+    if(op==ZYDIS_MNEMONIC_IN || op==ZYDIS_MNEMONIC_OUT) {
+        lowered.may_fault=true;
         return "throw wr::GuestFault(wr::FaultKind::privileged_instruction,s.eip,\"user-mode port I/O\");";
+    }
     if(op==ZYDIS_MNEMONIC_NOP)return ";";
     if(op==ZYDIS_MNEMONIC_PAUSE)return "wr::cpu_pause();";
     if(op==ZYDIS_MNEMONIC_MOV && i.decoded.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && i.decoded.opcode==0x8c) {
@@ -755,7 +819,7 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
         if(src.type!=ZYDIS_OPERAND_TYPE_REGISTER || src.reg.value<ZYDIS_REGISTER_ES || src.reg.value>ZYDIS_REGISTER_GS)
             throw std::runtime_error("unsupported segment selector");
         const auto selector=selectors[src.reg.value-ZYDIS_REGISTER_ES];
-        return write(i,d,std::string("s.segment_selectors[wr::")+selector+"]");
+        return require_full_cpu(write(i,d,std::string("s.segment_selectors[wr::")+selector+"]"),needs_full_cpu);
     }
     if(op==ZYDIS_MNEMONIC_MOV || op==ZYDIS_MNEMONIC_MOVZX || op==ZYDIS_MNEMONIC_MOVSX) {
         auto value=read(i,src);
@@ -799,6 +863,7 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
         return "{const wr::U32 _di=wr::pop(s,m);const wr::U32 _si=wr::pop(s,m);const wr::U32 _bp=wr::pop(s,m);(void)wr::pop(s,m);const wr::U32 _bx=wr::pop(s,m);const wr::U32 _dx=wr::pop(s,m);const wr::U32 _cx=wr::pop(s,m);const wr::U32 _ax=wr::pop(s,m);s.r[wr::EDI]=_di;s.r[wr::ESI]=_si;s.r[wr::EBP]=_bp;s.r[wr::EBX]=_bx;s.r[wr::EDX]=_dx;s.r[wr::ECX]=_cx;s.r[wr::EAX]=_ax;}";
     }
     if(op==ZYDIS_MNEMONIC_LEAVE) {
+        lowered.may_fault=true;
         if(i.decoded.operand_width!=32)throw std::runtime_error("16-bit LEAVE not implemented");
         return "{auto p=s.r[wr::EBP];auto v=fm.load(p,32);s.r[wr::ESP]=p+4;s.r[wr::EBP]=v;}";
     }
@@ -817,8 +882,8 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
     case ZYDIS_MNEMONIC_LFENCE:return "_mm_lfence();";
     case ZYDIS_MNEMONIC_MFENCE:return "_mm_mfence();";
     case ZYDIS_MNEMONIC_SFENCE:return "_mm_sfence();";
-    case ZYDIS_MNEMONIC_CPUID:return "wr::cpuid(s);";
-    case ZYDIS_MNEMONIC_RDTSC:return "wr::rdtsc(s);";
+    case ZYDIS_MNEMONIC_CPUID:return require_full_cpu("wr::cpuid(s);",needs_full_cpu);
+    case ZYDIS_MNEMONIC_RDTSC:return require_full_cpu("wr::rdtsc(s);",needs_full_cpu);
     case ZYDIS_MNEMONIC_CDQ:return "s.r[wr::EDX]=(s.r[wr::EAX]&0x80000000u)?0xffffffffu:0u;";
     case ZYDIS_MNEMONIC_CWD:return "wr::set_reg(s,wr::EDX,(s.r[wr::EAX]&0x8000u)?0xffffu:0u,16);";
     case ZYDIS_MNEMONIC_CWDE:return "s.r[wr::EAX]=wr::sign_extend(s.r[wr::EAX],16);";
@@ -828,22 +893,29 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
     case ZYDIS_MNEMONIC_LAHF:return "wr::set_reg(s,wr::EAX,(s.flags&0xd5u)|2u,8,8);";
     case ZYDIS_MNEMONIC_SAHF:return "s.flags=(s.flags&~0xd5u)|(wr::reg(s,wr::EAX,8,8)&0xd5u);s.defined_flags|=0xd5u;";
     case ZYDIS_MNEMONIC_INT:
-        if(d.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && d.imm.value.u==0x29)
+        if(d.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && d.imm.value.u==0x29) {
+            lowered.may_fault=true;
             return "throw wr::GuestFault(wr::FaultKind::fast_fail,s.eip,\"guest Windows fast-fail reason \"+std::to_string(s.r[wr::ECX]));";
+        }
         break;
-    case ZYDIS_MNEMONIC_INT3:return "throw wr::GuestFault(wr::FaultKind::breakpoint,s.eip,\"guest breakpoint\");";
+    case ZYDIS_MNEMONIC_INT3:
+        lowered.may_fault=true;
+        return "throw wr::GuestFault(wr::FaultKind::breakpoint,s.eip,\"guest breakpoint\");";
     default:break;
     }
     if(op==ZYDIS_MNEMONIC_BSWAP){if(d.size!=32)throw std::runtime_error("undefined 16-bit BSWAP");return "{auto a="+read(i,d)+";auto v=(a>>24)|((a>>8)&0xff00u)|((a<<8)&0xff0000u)|(a<<24);"+write(i,d,"v")+"}";}
     if(op==ZYDIS_MNEMONIC_XLAT) {
+        lowered.may_fault=true;
         auto off=i.decoded.address_width==16?"((wr::reg(s,wr::EBX,16)+wr::reg(s,wr::EAX,8))&0xffffu)":"(s.r[wr::EBX]+wr::reg(s,wr::EAX,8))";
         unsigned segment=0;for(unsigned n=0;n<i.decoded.operand_count;++n)if(i.operands[n].type==ZYDIS_OPERAND_TYPE_MEMORY){if(i.operands[n].mem.segment==ZYDIS_REGISTER_FS)segment=1;if(i.operands[n].mem.segment==ZYDIS_REGISTER_GS)segment=2;}
         return "wr::set_reg(s,wr::EAX,fm.load(wr::segment_address(s,"+std::string(off)+","+std::to_string(segment)+"),8),8);";
     }
     if(op==ZYDIS_MNEMONIC_MUL || (op==ZYDIS_MNEMONIC_IMUL && i.decoded.operand_count_visible==1))
         return "wr::multiply(s,"+read(i,d)+","+width+","+(op==ZYDIS_MNEMONIC_IMUL?"true":"false")+");";
-    if(op==ZYDIS_MNEMONIC_DIV || op==ZYDIS_MNEMONIC_IDIV)
+    if(op==ZYDIS_MNEMONIC_DIV || op==ZYDIS_MNEMONIC_IDIV) {
+        lowered.may_fault=true;
         return "wr::divide(s,"+read(i,d)+","+width+","+(op==ZYDIS_MNEMONIC_IDIV?"true":"false")+");";
+    }
     if(op==ZYDIS_MNEMONIC_IMUL) {
         const bool three=i.decoded.operand_count_visible==3;
         const bool stage=d.type==ZYDIS_OPERAND_TYPE_MEMORY;
@@ -853,6 +925,10 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
             write(i,d,"v")+(stage?"s.flags=f.flags;s.defined_flags=f.defined_flags;}":"}");
     }
     if(op==ZYDIS_MNEMONIC_SHLD || op==ZYDIS_MNEMONIC_SHRD) {
+        const auto& count=i.operands[2];
+        // Out-of-range 16-bit counts fault in the runtime helper.
+        if(d.size==16 && (count.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || (count.imm.value.u&31u)>16))
+            lowered.may_fault=true;
         const bool stage=d.type==ZYDIS_OPERAND_TYPE_MEMORY;
         return "{auto a="+read(i,d)+";auto b="+read(i,src)+";auto c="+read(i,i.operands[2])+";"+
             (stage?"wr::FlagState f{s.flags,s.defined_flags};auto v=wr::double_shift_at(f,s.eip,a,b,c,"+width+","+(op==ZYDIS_MNEMONIC_SHRD?"true":"false")+");":
@@ -889,7 +965,7 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
     if(op==ZYDIS_MNEMONIC_CMPXCHG8B) {
         if(d.type!=ZYDIS_OPERAND_TYPE_MEMORY || d.size!=64)
             throw std::runtime_error("CMPXCHG8B needs a 64-bit memory operand");
-        return "wr::cmpxchg8b(s,fm,"+address(i,d)+");";
+        return require_full_cpu("wr::cmpxchg8b(s,fm,"+address(i,d)+");",needs_full_cpu);
     }
     if(op==ZYDIS_MNEMONIC_XCHG || op==ZYDIS_MNEMONIC_XADD || op==ZYDIS_MNEMONIC_CMPXCHG) {
         const bool locked=(i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK)!=0;
@@ -986,11 +1062,16 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
     result+="}";
     return result;
 }
-std::string translate(const Instruction& i,bool skip_flags=false,bool fast_x87=false) {
-    const auto statement=translate_unlocked(i,skip_flags,fast_x87);
-    if(i.decoded.mnemonic==ZYDIS_MNEMONIC_CMPXCHG8B)return statement; // the helper holds the memory lock
+LoweredInstruction translate(const Instruction& i,bool skip_flags=false,bool fast_x87=false) {
+    LoweredInstruction result;
+    // Include implicit operands such as the stack access of register PUSH and POP.
+    const auto operands=std::span(i.operands).first(i.decoded.operand_count);
+    result.may_fault=i.decoded.mnemonic!=ZYDIS_MNEMONIC_LEA &&
+        std::ranges::any_of(operands,[](const auto& operand){return operand.type==ZYDIS_OPERAND_TYPE_MEMORY;});
+    result.code=translate_unlocked(i,skip_flags,fast_x87,result);
+    if(i.decoded.mnemonic==ZYDIS_MNEMONIC_CMPXCHG8B)return result; // the helper holds the memory lock
     if(i.decoded.mnemonic==ZYDIS_MNEMONIC_XCHG && (i.operands[0].type==ZYDIS_OPERAND_TYPE_MEMORY || i.operands[1].type==ZYDIS_OPERAND_TYPE_MEMORY))
-        return statement; // handled via Memory::atomic_xchg
+        return result; // handled via Memory::atomic_xchg
     if((i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK) && i.operands[0].type==ZYDIS_OPERAND_TYPE_MEMORY) {
         switch(i.decoded.mnemonic) {
         case ZYDIS_MNEMONIC_XADD:
@@ -1006,14 +1087,16 @@ std::string translate(const Instruction& i,bool skip_flags=false,bool fast_x87=f
         case ZYDIS_MNEMONIC_NEG:
         case ZYDIS_MNEMONIC_INC:
         case ZYDIS_MNEMONIC_DEC:
-            return statement; // handled via Memory::atomic_cmpxchg / atomic_rmw
+            return result; // handled via Memory::atomic_cmpxchg / atomic_rmw
         default:break;
         }
     }
     const bool implicit=i.decoded.mnemonic==ZYDIS_MNEMONIC_XCHG && (i.operands[0].type==ZYDIS_OPERAND_TYPE_MEMORY || i.operands[1].type==ZYDIS_OPERAND_TYPE_MEMORY);
-    if((i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK) || implicit)
-        return "{auto memory_guard=m.lock();"+statement+"}";
-    return statement;
+    if((i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK) || implicit) {
+        result.may_fault=true;
+        result.code="{auto memory_guard=m.lock();"+result.code+"}";
+    }
+    return result;
 }
 
 std::set<Address> compute_dead_flags(const Graph& g) {
@@ -1141,7 +1224,7 @@ std::string emit_cpp(const Graph& g,const std::string& name,bool partial) {
     out<<"void "<<name<<"(wr::Cpu& s,wr::Memory& m,wr::U32 stop,std::uint64_t budget,wr::External external=nullptr,void* user=nullptr) {\nwr::FlatMem fm(m);\nwhile(s.eip!=stop) {\nwr::tick(budget,s.eip);\nswitch(s.eip) {\n";
     for(const auto& [pc,i]:g.instructions) {
         std::string statement;
-        try{statement=translate(i);}catch(const std::exception& e){
+        try{statement=translate(i).code;}catch(const std::exception& e){
             const auto message="cannot lift "+hex(pc)+" ("+i.text+"): "+e.what();
             if(!partial)throw std::runtime_error(message);
             statement="throw wr::GuestFault(wr::FaultKind::unsupported,s.eip,"+quote(message)+");";
@@ -1226,7 +1309,7 @@ std::string coverage_json(const Graph& g,std::span<const CoverageImage> images) 
             forms[{coverage_form(instruction), reason}].push_back(&instruction);
         }
     }
-    std::ostringstream out;out<<"{\"schema\":\"win2win.coverage.v1\",\"admitted_instructions\":"<<g.instructions.size()<<",\"supported_instruction_forms\":"<<supported<<",\"not_a_game_completion_percentage\":true,\"unsupported\":[";
+    std::ostringstream out;out<<"{\"schema\":\"win2win.coverage.v1\",\"entry\":"<<g.entry<<",\"admitted_instructions\":"<<g.instructions.size()<<",\"supported_instruction_forms\":"<<supported<<",\"not_a_game_completion_percentage\":true,\"unsupported\":[";
     bool first=true;for(const auto& [why,n]:failures){if(!first)out<<',';first=false;out<<"{\"reason\":"<<quote(why)<<",\"count\":"<<n<<'}';}
     out << "],\"budget_exhausted\":" << (g.budget_exhausted ? "true" : "false")
         << ",\"discovery_diagnostics\":[";
@@ -1523,7 +1606,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         Address next{};
         bool unsupported{false};
         bool observes_entry{false};
-        bool accesses_memory{false};
+        bool may_fault{false};
+        bool needs_full_cpu{false};
     };
     const auto emit_fallthrough=[](std::ostream& out,const PageInsn& instruction) {
         if(instruction.flow==Flow::normal)out<<"s.eip="<<number(instruction.next)<<";\n";
@@ -1533,21 +1617,22 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     const auto flag_killing_blocks=compute_flag_killing_blocks(graph);
     std::map<Address,std::size_t> page_counts;std::map<Address,std::set<std::string>> declarations;std::set<Address> cpu_helper_pages;
     for(const auto& [pc,i]:graph.instructions) {
-        std::string statement;
+        LoweredInstruction lowered;
         bool unsupported=false;
         const bool fast_x87=project_options.fast_x87 || (!fast_x87_sites.empty() && fast_x87_sites.contains(pc));
-        try{statement=translate(i,dead_flags.contains(pc),fast_x87);}catch(const std::exception& e) {
+        try{lowered=translate(i,dead_flags.contains(pc),fast_x87);}catch(const std::exception& e) {
             const auto why="cannot translate "+hex(pc)+" ("+i.text+"): "+e.what();
             if(!partial)throw std::runtime_error(why);
-            statement="throw wr::GuestFault(wr::FaultKind::unsupported,s.eip,"+quote(why)+");";
+            lowered.code="throw wr::GuestFault(wr::FaultKind::unsupported,s.eip,"+quote(why)+");";
             unsupported=true;
         }
         const auto page=pc>>12;
         if (i.decoded.mnemonic == ZYDIS_MNEMONIC_CPUID || i.decoded.mnemonic == ZYDIS_MNEMONIC_RDTSC)
             cpu_helper_pages.insert(page);
+        bool inline_sse_needs_full_cpu=false;
         if(i.decoded.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && i.decoded.opcode>=0xd8 && i.decoded.opcode<=0xdf)declarations[page].insert(fp_native_name(i));
         else if(is_mmx(i))declarations[page].insert(mmx_native_name(i));
-        else if(is_sse(i) && (!try_inline_sse(i) || packed_commutative_fp(i.decoded.mnemonic)) && !is_scalar_conversion(i.decoded.mnemonic) && !is_streaming_xmm_store(i.decoded.mnemonic) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVMSKPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVHLPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVLHPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_CMPSS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_HADDPS && !is_inline_xmm_immediate_shift(i) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_LDMXCSR && i.decoded.mnemonic!=ZYDIS_MNEMONIC_STMXCSR)declarations[page].insert(sse_native_name(i));
+        else if(is_sse(i) && (!try_inline_sse(i,inline_sse_needs_full_cpu) || packed_commutative_fp(i.decoded.mnemonic)) && !is_scalar_conversion(i.decoded.mnemonic) && !is_streaming_xmm_store(i.decoded.mnemonic) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVMSKPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVHLPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVLHPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_CMPSS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_HADDPS && !is_inline_xmm_immediate_shift(i) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_LDMXCSR && i.decoded.mnemonic!=ZYDIS_MNEMONIC_STMXCSR)declarations[page].insert(sse_native_name(i));
         const std::size_t idx=page_counts[page]++;
         std::ostringstream body;
         const bool obs_entry=lifted_entries.contains(pc);
@@ -1555,13 +1640,15 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         const bool observes_return=!lifted_slots.empty() && i.decoded.mnemonic==ZYDIS_MNEMONIC_RET &&
             i.decoded.operand_width==32;
         if(observes_return)body<<"const auto return_stack=s.r[wr::ESP];\n";
-        body<<statement<<"\n";
-        if(!i.target && (i.flow==Flow::call || i.flow==Flow::jump)) {
+        body<<lowered.code<<"\n";
+        const bool observes_indirect=!i.target && (i.flow==Flow::call || i.flow==Flow::jump);
+        const bool observes_slot=i.absolute_slot && lifted_slots.contains(*i.absolute_slot);
+        if(observes_indirect) {
             body<<"if(s.trace_indirect)wr::observe_lifted(s,wr::LiftedTransfer::"
                 <<(i.flow==Flow::call?"indirect_call":"indirect_jump")<<','<<number(pc)<<",s.eip);\n";
         }
         if(observes_return)body<<"wr::observe_lifted(s,wr::LiftedTransfer::returned,return_stack);\n";
-        if(i.absolute_slot && lifted_slots.contains(*i.absolute_slot)) {
+        if(observes_slot) {
             if(i.flow==Flow::call) {
                 body<<"wr::observe_lifted(s,wr::LiftedTransfer::call,"<<number(*i.absolute_slot)
                     <<','<<number(i.next())<<");\n";
@@ -1572,13 +1659,10 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             body<<"s.pending_lifted_thunk="<<number(*i.target)
                 <<";s.pending_lifted_continuation="<<number(i.next())<<";\n";
         }
-        // LEA computes an address without a memory access. Include implicit
-        // operands for instructions such as register PUSH and POP.
-        const auto operands=std::span(i.operands).first(i.decoded.operand_count);
-        const bool accesses_memory=i.decoded.mnemonic!=ZYDIS_MNEMONIC_LEA &&
-            std::ranges::any_of(operands,[](const auto& operand){return operand.type==ZYDIS_OPERAND_TYPE_MEMORY;});
         PageInsn pi{pc,idx,i.bytes,std::move(body).str(),"","","",0,0,0,i.flow,i.target,i.next(),
-                    unsupported,obs_entry,accesses_memory};
+                    unsupported,obs_entry,lowered.may_fault,
+                    lowered.needs_full_cpu || obs_entry || observes_return || observes_indirect ||
+                    (observes_slot && (i.flow==Flow::call || i.flow==Flow::jump)) || thunk_calls.contains(pc)};
         if(!unsupported && i.flow==Flow::conditional && i.target) {
             auto [cp,ce]=conditional_parts(i);
             pi.cond_prefix=std::move(cp);
@@ -1623,33 +1707,36 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     dispatch<<"#include <win2win/compiled.hpp>\n";
     cmake<<"cmake_minimum_required(VERSION 3.20)\nproject(RecompiledProgram LANGUAGES C CXX)\nset(CMAKE_CXX_STANDARD 20)\nset(CMAKE_CXX_STANDARD_REQUIRED ON)\nset(WIN2WIN_SOURCE \"\" CACHE PATH \"Path to the matching Win2Win checkout\")\nif(NOT EXISTS \"${WIN2WIN_SOURCE}/CMakeLists.txt\")\nmessage(FATAL_ERROR \"Set WIN2WIN_SOURCE to the Win2Win source tree\")\nendif()\nif(MSVC AND WIN2WIN_SANITIZERS)\ninclude(\"${WIN2WIN_SOURCE}/cmake/MSVCAddressSanitizer.cmake\")\nendif()\nset(BUILD_TESTING OFF CACHE BOOL \"\" FORCE)\nadd_subdirectory(\"${WIN2WIN_SOURCE}\" win2win EXCLUDE_FROM_ALL)\nadd_executable(recompiled_program main.cpp dispatch.cpp\n";
     std::vector<std::string> page_files;
-    const auto needs_full_cpu=[](const std::string& b)->bool {
-        static constexpr std::string_view markers[]={
-            "s.segment_selectors","s.trace_indirect","s.pending_lifted",
-            "observe_lifted","cmpxchg8b","string_op","cpuid","rdtsc",
-            "x87_","sse_execute","sse_memory","sse_movq","sse_store_xmm",
-            "mmx_","cmpps","pshufd","shufps","stream_xmm","fp_",
-            "cvtsi2ss","cvtt_to_i32"
-        };
-        for(const auto marker:markers)if(b.find(marker)!=std::string::npos)return true;
-        return false;
+    struct GuestCase { Address pc; std::string_view symbol; std::size_t offset; };
+    struct SymbolLocation { std::string_view file,symbol; std::size_t line; };
+    std::map<Address,SymbolLocation> locations;
+    std::set<std::string> host_symbols;
+    const auto record_guest_locations=[&](const std::string& name,const std::vector<GuestCase>& cases,
+                                          std::size_t base_offset) {
+        if(cases.empty())return;
+        const auto file=files.find(name);
+        const std::string_view source=file->second;
+        std::size_t previous=0,line=1;
+        for(const auto& entry:cases) {
+            const auto offset=base_offset+entry.offset;
+            if(offset<previous || offset>=source.size() || !graph.instructions.contains(entry.pc))
+                throw std::runtime_error("invalid guest symbol location in "+name);
+            line+=std::size_t(std::ranges::count(source.substr(previous,offset-previous),'\n'));
+            if(!locations.emplace(entry.pc,SymbolLocation{file->first,entry.symbol,line}).second)
+                throw std::runtime_error("duplicate guest symbol case in "+name);
+            previous=offset;
+        }
     };
     const auto emit_body=[&](std::ostream& out,const PageInsn& instruction) {
-        const bool full_cpu=needs_full_cpu(instruction.effects);
+        const bool full_cpu=instruction.needs_full_cpu;
         if(full_cpu)out<<"{wr::FullCpuScope _fc(cpu_out,s);auto& s=cpu_out;";
         out<<instruction.effects;
         emit_fallthrough(out,instruction);
         if(full_cpu)out<<'}';
     };
-    const auto is_nonfaulting_straight=[&](const PageInsn& pi)->bool {
-        if(pi.unsupported || pi.observes_entry || pi.accesses_memory ||
-           pi.flow!=Flow::normal || !pi.fused_setup.empty())return false;
-        if(needs_full_cpu(pi.effects))return false;
-        static constexpr std::string_view fault_markers[]={
-            "fm.","m.","div","throw","wr::bound","wr::int_"
-        };
-        for(const auto marker:fault_markers)if(pi.effects.find(marker)!=std::string::npos)return false;
-        return true;
+    const auto is_nonfaulting_straight=[](const PageInsn& pi) {
+        return !pi.unsupported && !pi.may_fault && !pi.needs_full_cpu &&
+            pi.flow==Flow::normal && pi.fused_setup.empty();
     };
     const auto emit_straight_run=[&](std::ostream& out,std::size_t begin,std::size_t size,
                                       const auto& instruction_at,const auto& contains) {
@@ -1674,6 +1761,33 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         for(auto n=begin;n<end;++n)out<<instruction_at(n).effects;
         out<<"s.eip="<<number(last.next)<<";last_pc="<<number(last.pc)<<";completed+="<<count<<"u;"
            <<"if(completed==limit)return;"<<(contains(last.next)?"goto "+label_name(last.next)+";":"return;")<<"}\n";
+    };
+    const auto emit_branch_destinations=[&](std::ostream& out,Address taken,Address fallthrough,
+                                           const auto& contains) {
+        out<<"if(taken){"<<(contains(taken)?"goto "+label_name(taken)+";":"return;")
+           <<"}else{"<<(contains(fallthrough)?"goto "+label_name(fallthrough)+";":"return;")<<"}\n}\n";
+    };
+    const auto emit_fused_branch=[&](std::ostream& out,const PageInsn& pi,const auto& contains) {
+        if(pi.fused_setup.empty() || !contains(pi.fused_jcc_pc))return;
+        out<<"if(guard.region_current() && completed+2u<=limit && budget){\n"
+           <<pi.fused_setup<<"\n--budget;\n"
+           <<"s.eip=taken?"<<number(pi.fused_target)<<':'<<number(pi.fused_next)<<";\n"
+           <<"last_pc="<<number(pi.fused_jcc_pc)<<";completed+=2u;if(completed==limit)return;\n";
+        emit_branch_destinations(out,pi.fused_target,pi.fused_next,contains);
+    };
+    const auto emit_conditional_branch=[&](std::ostream& out,const PageInsn& pi,const auto& contains) {
+        if(pi.observes_entry)
+            out<<"{wr::FullCpuScope _fc(cpu_out,s);wr::observe_lifted(cpu_out,wr::LiftedTransfer::entry,"<<number(pi.pc)<<");}\n";
+        if(!pi.cond_prefix.empty())out<<pi.cond_prefix<<"\n";
+        out<<"const bool taken=("<<pi.cond_expr<<");s.eip=taken?"<<number(*pi.target)<<':'<<number(pi.next)<<";\n"
+           <<"last_pc="<<number(pi.pc)<<";if(++completed==limit)return;\n";
+        emit_branch_destinations(out,*pi.target,pi.next,contains);
+    };
+    const auto emit_fixed_successor=[&](std::ostream& out,const PageInsn& pi,Address target,const auto& contains) {
+        emit_body(out,pi);
+        out<<"last_pc="<<number(pi.pc)<<";";
+        if(contains(target))out<<"if(++completed==limit)return;goto "<<label_name(target)<<"; }\n";
+        else out<<"++completed;return; }\n";
     };
     const auto sanitize_ident=[](const std::string& raw,std::size_t max_len=56)->std::string {
         std::string out;
@@ -1799,6 +1913,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                 }
             }
             std::ostringstream src;
+            std::vector<GuestCase> guest_cases;
             const auto header_name=stable_fn_groups?std::filesystem::path(fname).stem().string()+".hpp":"functions.hpp";
             src<<"#include <win2win/compiled.hpp>\n#include <win2win/sse.hpp>\n#include \""<<header_name<<"\"\n";
             if(need_cpuid)src<<"#include <win2win/cpuid.hpp>\n";
@@ -1806,6 +1921,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             for(const auto ea:fvec) {
                 const auto& vec=fn_insns.at(ea);
                 const auto& sym=fn_symbols.at(ea);
+                const std::string_view host_symbol=project_options.guest_symbols
+                    ? std::string_view(*host_symbols.insert(sym).first) : std::string_view{};
                 const auto in_fn=[&](Address dst){const auto it=insn_owner.find(dst);return it!=insn_owner.end() && it->second==ea;};
                 std::set<Address> goto_targets;
                 for(const auto* pi:vec) {
@@ -1848,37 +1965,21 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                    <<"for(;;) {\nswitch(s.eip) {\n";
                 for(std::size_t fi=0;fi<vec.size();++fi) {
                     const auto& pi=*vec[fi];
+                    if(project_options.guest_symbols)
+                        guest_cases.push_back({pi.pc,host_symbol,std::size_t(src.tellp())});
                     src<<"case "<<number(pi.pc)<<": ";
                     if(goto_targets.contains(pi.pc))src<<label_name(pi.pc)<<": ";
                     src<<"{ guard.before("<<number(pi.pc)<<','<<fi<<",kBytes_"<<sym<<'+'<<guard_records[fi]
                        <<",budget,completed || !run.first_instruction_prepaid);\n";
                     emit_straight_run(src,fi,vec.size(),
                                       [&](std::size_t n)->const PageInsn& {return *vec[n];},in_fn);
-                    if(!pi.fused_setup.empty() && in_fn(pi.fused_jcc_pc)) {
-                        src<<"if(guard.region_current() && completed+2u<=limit && budget){\n"
-                           <<pi.fused_setup<<"\n--budget;\n"
-                           <<"s.eip=taken?"<<number(pi.fused_target)<<':'<<number(pi.fused_next)<<";\n"
-                           <<"last_pc="<<number(pi.fused_jcc_pc)<<";completed+=2u;if(completed==limit)return;\n"
-                           <<"if(taken){"<<(in_fn(pi.fused_target)?"goto "+label_name(pi.fused_target)+";":"return;")
-                           <<"}else{"<<(in_fn(pi.fused_next)?"goto "+label_name(pi.fused_next)+";":"return;")<<"}\n}\n";
-                    }
+                    emit_fused_branch(src,pi,in_fn);
                     if(!pi.unsupported && pi.flow==Flow::conditional && pi.target) {
-                        if(pi.observes_entry)src<<"{wr::FullCpuScope _fc(cpu_out,s);wr::observe_lifted(cpu_out,wr::LiftedTransfer::entry,"<<number(pi.pc)<<");}\n";
-                        if(!pi.cond_prefix.empty())src<<pi.cond_prefix<<"\n";
-                        src<<"const bool taken=("<<pi.cond_expr<<");s.eip=taken?"<<number(*pi.target)<<':'<<number(pi.next)<<";\n"
-                           <<"last_pc="<<number(pi.pc)<<";if(++completed==limit)return;\n"
-                           <<"if(taken){"<<(in_fn(*pi.target)?"goto "+label_name(*pi.target)+";":"return;")
-                           <<"}else{"<<(in_fn(pi.next)?"goto "+label_name(pi.next)+";":"return;")<<"}\n}\n";
+                        emit_conditional_branch(src,pi,in_fn);
                     } else if(!pi.unsupported && pi.flow==Flow::normal) {
-                        emit_body(src,pi);
-                        src<<"last_pc="<<number(pi.pc)<<";";
-                        if(in_fn(pi.next))src<<"if(++completed==limit)return;goto "<<label_name(pi.next)<<"; }\n";
-                        else src<<"++completed;return; }\n";
+                        emit_fixed_successor(src,pi,pi.next,in_fn);
                     } else if(!pi.unsupported && pi.flow==Flow::jump && pi.target) {
-                        emit_body(src,pi);
-                        src<<"last_pc="<<number(pi.pc)<<";";
-                        if(in_fn(*pi.target))src<<"if(++completed==limit)return;goto "<<label_name(*pi.target)<<"; }\n";
-                        else src<<"++completed;return; }\n";
+                        emit_fixed_successor(src,pi,*pi.target,in_fn);
                     } else if(!pi.unsupported && pi.flow==Flow::call && pi.target) {
                         emit_body(src,pi);
                         src<<"last_pc="<<number(pi.pc)<<";if(++completed==limit)return;";
@@ -1923,34 +2024,19 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                 files[header_name]=local_header.str();
             }
             files[fname]=src.str();
+            record_guest_locations(fname,guest_cases,0);
             page_files.push_back(fname);
         }
-        dispatch<<"#include <algorithm>\n#include <vector>\n#include \"functions.hpp\"\n";
+        dispatch<<"#include \"functions.hpp\"\n";
         if(!fn_insns.empty()) {
-            dispatch<<"struct FnTableEntry { wr::U32 start; wr::U32 end; wr::FastPageSliceFunction fn; };\n";
-            dispatch<<"static constexpr FnTableEntry kFunctions[]={\n";
+            dispatch<<"static constexpr wr::FunctionDispatchEntry kFunctions[]={\n";
             for(const auto& [ea,vec]:fn_insns) {
                 dispatch<<"{"<<number(ea)<<','<<number(vec.back()->pc+1u)<<",&"<<fn_symbols.at(ea)<<"},\n";
             }
             dispatch<<"};\n";
             dispatch<<"wr::FastPageSliceFunction wr_lookup_fn(wr::U32 pc) noexcept {\n"
-                    <<"static const struct FastTable {\n"
-                    <<"wr::U32 base{}; wr::U32 slots{}; std::vector<wr::U32> idx;\n"
-                    <<"FastTable() {\n"
-                    <<"constexpr std::size_t n=sizeof(kFunctions)/sizeof(kFunctions[0]);\n"
-                    <<"base=kFunctions[0].start & ~15u;\n"
-                    <<"wr::U32 max_va=base;\n"
-                    <<"for(std::size_t i=0;i<n;++i){if(kFunctions[i].start>=base && kFunctions[i].start-base<(64u<<20))max_va=kFunctions[i].start;}\n"
-                    <<"slots=((max_va-base)>>4)+1u;\n"
-                    <<"idx.assign(slots,0xffffffffu);\n"
-                    <<"for(std::size_t i=0;i<n;++i){const wr::U32 st=kFunctions[i].start;if((st&15u)==0u && st>=base){const wr::U32 sl=(st-base)>>4;if(sl<slots)idx[sl]=wr::U32(i);}}\n"
-                    <<"}\n} kFast;\n"
-                    <<"if((pc&15u)==0u && pc>=kFast.base){const wr::U32 sl=(pc-kFast.base)>>4;if(sl<kFast.slots){const wr::U32 i=kFast.idx[sl];if(i!=0xffffffffu)return kFunctions[i].fn;}}\n"
-                    <<"constexpr auto kBegin=kFunctions; constexpr auto kEnd=kFunctions+(sizeof(kFunctions)/sizeof(kFunctions[0]));\n"
-                    <<"const auto it=std::upper_bound(kBegin,kEnd,pc,[](wr::U32 v,const FnTableEntry& e){return v<e.start;});\n"
-                    <<"if(it==kBegin)return nullptr;\n"
-                    <<"const auto& entry=*std::prev(it);\n"
-                    <<"return (pc<entry.end)?entry.fn:nullptr;\n}\n";
+                    <<"static const wr::FunctionDispatchIndex index(kFunctions);\n"
+                    <<"return index.lookup(pc);\n}\n";
             dispatch<<"void compiled_step_slice(wr::Cpu& cpu_out,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n";
             if(uses_indirect_cache) {
                 dispatch<<"static constinit thread_local wr::IndirectDispatchCache cache(wr_lookup_fn);\n"
@@ -1985,7 +2071,12 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                 if(in_page(page,pi.next))goto_targets.insert(pi.next);
             }
         }
+        const auto contains=[&](Address target){return in_page(page,target);};
         const auto ptag=std::to_string(page);
+        const auto name="code_page_"+ptag;
+        const std::string_view host_symbol=project_options.guest_symbols
+            ? std::string_view(*host_symbols.insert(name+"_slice").first) : std::string_view{};
+        std::vector<GuestCase> guest_cases;
         std::ostringstream body_stream;
         std::ostringstream page_table;
         std::size_t table_offset=0;
@@ -1997,44 +2088,27 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                 body_stream<<'\n';
             }
             const auto record=emit_guard_record(page_table,pi,page<<12,table_offset);
+            if(project_options.guest_symbols)
+                guest_cases.push_back({pi.pc,host_symbol,std::size_t(body_stream.tellp())});
             body_stream<<"case "<<number(pi.pc)<<": ";
             if(goto_targets.contains(pi.pc))body_stream<<label_name(pi.pc)<<": ";
             body_stream<<"{ guard.before("<<number(pi.pc)<<','<<pi.idx<<",kPageBytes_"<<ptag<<'+'<<record
                        <<",budget,completed || !run.first_instruction_prepaid);\n";
             emit_straight_run(body_stream,ii,insns.size(),
-                              [&](std::size_t n)->const PageInsn& {return insns[n];},
-                              [&](Address target){return in_page(page,target);});
-            if(!pi.fused_setup.empty()) {
-                body_stream<<"if(guard.region_current() && completed+2u<=limit && budget){\n"
-                           <<pi.fused_setup<<"\n--budget;\n"
-                           <<"s.eip=taken?"<<number(pi.fused_target)<<':'<<number(pi.fused_next)<<";\n"
-                           <<"last_pc="<<number(pi.fused_jcc_pc)<<";completed+=2u;if(completed==limit)return;\n"
-                           <<"if(taken){"<<(in_page(page,pi.fused_target)?"goto "+label_name(pi.fused_target)+";":"return;")
-                           <<"}else{"<<(in_page(page,pi.fused_next)?"goto "+label_name(pi.fused_next)+";":"return;")<<"}\n}\n";
-            }
+                              [&](std::size_t n)->const PageInsn& {return insns[n];},contains);
+            emit_fused_branch(body_stream,pi,contains);
             if(!pi.unsupported && pi.flow==Flow::conditional && pi.target) {
-                if(pi.observes_entry)body_stream<<"{wr::FullCpuScope _fc(cpu_out,s);wr::observe_lifted(cpu_out,wr::LiftedTransfer::entry,"<<number(pi.pc)<<");}\n";
-                if(!pi.cond_prefix.empty())body_stream<<pi.cond_prefix<<"\n";
-                body_stream<<"const bool taken=("<<pi.cond_expr<<");s.eip=taken?"<<number(*pi.target)<<':'<<number(pi.next)<<";\n"
-                           <<"last_pc="<<number(pi.pc)<<";if(++completed==limit)return;\n"
-                           <<"if(taken){"<<(in_page(page,*pi.target)?"goto "+label_name(*pi.target)+";":"return;")
-                           <<"}else{"<<(in_page(page,pi.next)?"goto "+label_name(pi.next)+";":"return;")<<"}\n}\n";
+                emit_conditional_branch(body_stream,pi,contains);
             } else if(!pi.unsupported && pi.flow==Flow::normal) {
-                emit_body(body_stream,pi);
-                body_stream<<"last_pc="<<number(pi.pc)<<";";
-                if(in_page(page,pi.next))body_stream<<"if(++completed==limit)return;goto "<<label_name(pi.next)<<"; }\n";
-                else body_stream<<"++completed;return; }\n";
+                emit_fixed_successor(body_stream,pi,pi.next,contains);
             } else if(!pi.unsupported && (pi.flow==Flow::jump || pi.flow==Flow::call) && pi.target) {
-                emit_body(body_stream,pi);
-                body_stream<<"last_pc="<<number(pi.pc)<<";";
-                if(in_page(page,*pi.target))body_stream<<"if(++completed==limit)return;goto "<<label_name(*pi.target)<<"; }\n";
-                else body_stream<<"++completed;return; }\n";
+                emit_fixed_successor(body_stream,pi,*pi.target,contains);
             } else {
                 emit_body(body_stream,pi);
                 body_stream<<"last_pc="<<number(pi.pc)<<";if(++completed==limit || (s.eip>>12)!="<<page<<"u)return;break; }\n";
             }
         }
-        const auto name="code_page_"+std::to_string(page);std::ostringstream source;
+        std::ostringstream source;
         source<<"#include <win2win/compiled.hpp>\n#include <win2win/sse.hpp>\n";
         if(cpu_helper_pages.contains(page))source<<"#include <win2win/cpuid.hpp>\n";
         for(const auto& symbol:declarations[page])source<<"extern \"C\" void "<<symbol<<"(void*,void*,std::uint32_t*);\n";
@@ -2047,9 +2121,14 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
               <<"struct SliceSync{wr::PageSliceRun& r;unsigned& c;wr::U32& lp;~SliceSync() noexcept{if(c>r.completed){r.completed=c;r.last_pc=lp;}}} _ss{run,completed,last_pc};\n"
               <<"wr::LiftedCodeGuard guard(m,"<<number(page<<12)<<",kPageBytes_"<<ptag<<",true,&proof_"<<ptag<<");\n"
               <<"for(;;) {\n"
-              <<"switch(s.eip) {\n"<<body_stream.str()<<"default:return;\n}}}\n"
+              <<"switch(s.eip) {\n";
+        const auto body_offset=guest_cases.empty()?0u:std::size_t(source.tellp());
+        source<<body_stream.str()<<"default:return;\n}}}\n"
               <<"bool "<<name<<"(wr::Cpu& cpu_out,wr::Memory& m,std::uint64_t& budget) { wr::FastCpu s(cpu_out);wr::FastCpuSync _sync{cpu_out,s};wr::FlatMem fm(m);wr::PageSliceRun run{};run.limit=1;run.allow_cross_page=false;"<<name<<"_slice(s,cpu_out,fm,m,budget,run);return run.completed!=0; }\n";
-        files[name+".cpp"]=source.str();dispatch<<"void "<<name<<"_slice(wr::FastCpu&,wr::Cpu&,wr::FlatMem&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&);\n";page_files.push_back(name+".cpp");
+        const auto filename=name+".cpp";
+        files[filename]=source.str();
+        record_guest_locations(filename,guest_cases,body_offset);
+        dispatch<<"void "<<name<<"_slice(wr::FastCpu&,wr::Cpu&,wr::FlatMem&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&);\n";page_files.push_back(name+".cpp");
     }
     if(!page_insns.empty()) {
         const std::uint32_t min_page=page_insns.begin()->first;
@@ -2238,31 +2317,6 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         dispatch<<"extern const char wr_instruction_map_sha256[]="<<quote(instruction_map_sha256)<<";\n";
     files["dispatch.cpp"]=std::move(dispatch).str();
     if(project_options.guest_symbols) {
-        struct SymbolLocation { std::string_view file,symbol; std::size_t line{}; };
-        std::map<Address,SymbolLocation> locations;
-        for(const auto& file:page_files) {
-            std::string_view source=files.at(file);
-            std::string_view symbol;
-            std::size_t line=0;
-            while(!source.empty()) {
-                ++line;
-                const auto end=source.find('\n');
-                const auto text=source.substr(0,end);
-                source=end==std::string_view::npos?std::string_view{}:source.substr(end+1);
-                if(text.starts_with("void ")) {
-                    const auto signature=text.find("(wr::FastCpu&");
-                    if(signature!=std::string_view::npos)symbol=text.substr(5,signature-5);
-                }
-                if(!text.starts_with("case 0x") || symbol.empty())continue;
-                const auto suffix=text.find("u:",7);
-                if(suffix==std::string_view::npos)continue;
-                Address address{};
-                const auto parsed=std::from_chars(text.data()+7,text.data()+suffix,address,16);
-                if(parsed.ec!=std::errc{} || parsed.ptr!=text.data()+suffix ||
-                   !graph.instructions.contains(address) || !locations.emplace(address,SymbolLocation{file,symbol,line}).second)
-                    throw std::runtime_error("unexpected guest symbol case in "+file);
-            }
-        }
         if(locations.size()!=graph.instructions.size())
             throw std::runtime_error("guest symbol map does not cover the emitted instruction map");
         std::ostringstream symbols;

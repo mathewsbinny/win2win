@@ -10,7 +10,8 @@ from struct import Struct, unpack
 
 import pefile
 
-from export_leaf import IMMEDIATE_STORE_KINDS, read_code, recover
+from export_leaf import read_code, recover
+from leaf_decode import IMMEDIATE_STORE_KINDS
 from plan_image import has_pc, indexed_functions, load_pcs
 
 

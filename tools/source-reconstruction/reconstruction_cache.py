@@ -6,6 +6,7 @@ from importlib.metadata import PackageNotFoundError, version
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -29,6 +30,11 @@ def tree(root):
     return files
 
 
+LOCAL_INCLUDE = re.compile(r'^\s*#\s*include\s*"([^"\r\n]+)"', re.MULTILINE)
+SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".hxx", ".inl", ".inc"}
+VERIFIER_SUFFIXES = SOURCE_SUFFIXES | {".py", ".asm"}
+
+
 def source_dependencies(script):
     root = script.parent
     files = set()
@@ -38,7 +44,15 @@ def source_dependencies(script):
         if path in files:
             continue
         files.add(path)
-        if path.suffix != ".py":
+        suffix = path.suffix.lower()
+        if suffix in SOURCE_SUFFIXES:
+            source = path.read_text(encoding="utf-8")
+            for name in LOCAL_INCLUDE.findall(source):
+                header = (path.parent / name).resolve()
+                if header.is_relative_to(root) and header.is_file():
+                    pending.append(header)
+            continue
+        if suffix != ".py":
             continue
         module = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(module):
@@ -47,7 +61,7 @@ def source_dependencies(script):
             elif isinstance(node, ast.Import):
                 paths = [root / (part.name.replace(".", "/") + ".py") for part in node.names]
             elif (isinstance(node, ast.Constant) and isinstance(node.value, str)
-                  and node.value.endswith((".py", ".cpp", ".hpp", ".asm"))):
+                  and Path(node.value).suffix.lower() in VERIFIER_SUFFIXES):
                 name = node.value
                 paths = [root / name, root / "fixtures" / name]
             else:
@@ -55,6 +69,17 @@ def source_dependencies(script):
             pending.extend(candidate.resolve() for candidate in paths
                            if candidate.is_file() and candidate.resolve().is_relative_to(root))
     return files
+
+
+def external_argument_inputs(arguments, output):
+    inputs = []
+    for argument in arguments:
+        if not argument or argument.startswith("-"):
+            continue
+        path = Path(argument).resolve()
+        if not path.is_relative_to(output) and (path.is_file() or path.is_dir()):
+            inputs.append(path)
+    return inputs
 
 
 def toolchain():

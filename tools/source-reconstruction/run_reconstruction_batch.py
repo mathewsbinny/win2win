@@ -19,7 +19,7 @@ from check_reconstruction_lifetime import verify as verify_lifecycle
 from export_call_chain import read_imports
 from export_leaf import read_code
 from reconstruction_frontier import abi_evidence, build_frontier, object_accesses, run_cfg
-from reconstruction_cache import CfgCache, digest, fingerprint, publish, restore, toolchain
+from reconstruction_cache import CfgCache, digest, external_argument_inputs, fingerprint, publish, restore, toolchain
 from reconstruction_coverage import compare as compare_coverage, snapshot as coverage_snapshot
 from reconstruction_coverage import GraphEdges, cached_graph_edges
 
@@ -306,8 +306,7 @@ def run_batch(tool, recipe, out, cache_dir=None, compiler=None, planned_targets=
                 if payload == out or not payload.is_relative_to(out):
                     raise ValueError("cached artifacts must be in a dedicated output subdirectory")
                 inputs = [resolve(item, variables) for item in cache.get("inputs", []) + config.get("evidence_inputs", [])]
-                external_arguments = [Path(arg).resolve() for arg in args
-                                      if Path(arg).is_file() and not Path(arg).resolve().is_relative_to(out)]
+                external_arguments = external_argument_inputs(args, out)
                 input_image = resolve(config["original"], variables)
                 cache_original = None if input_image.is_relative_to(out) else input_image
                 key, identity = fingerprint(script, [arg.replace(str(out), "{out}") for arg in args],

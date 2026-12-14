@@ -8,6 +8,9 @@ production analysis and x64 emission are C++, the compatibility layer is a
 separate guest runtime, and the Win32 reconstruction tools consume explicit
 PE, index, graph and receipt artifacts. Keep private campaign inputs and
 generated checkpoints in the evidence workspace.
+BFBC2 is the sole end-to-end target for this audit. The audit excludes a
+second target for DirectX, COM, and CRT coverage and reconciliation of the
+local main checkout with origin/main. Audit changes live in the isolated worktree.
 
 ## Verified findings and changes
 
@@ -25,6 +28,82 @@ first-attempt failures, and both Win32 fixtures. Hosted CI remains a separate
 verification gate.
 
 ## Follow-up findings
+
+- Fast x87 sign operations now preserve the full 80-bit operand and record
+  the guest instruction position. Pending exceptions, empty registers, and
+  nonstandard operands use the native x87 helper.
+  Register-to-register loads, stores and exchanges also preserve the original
+  value bits. Stack and tag cases that can raise a fault use native x87.
+  Register arithmetic uses inline integer operations for proven exact results
+  at the guest precision and the native helper for the other operands.
+  Register comparisons preserve the 80-bit ordering and the instruction's
+  flag and pop behavior. NaNs, infinities, denormals, empty tags, and pending
+  exceptions use the native helper. Memory comparisons use the same ordering
+  for single- and double-precision floats and 16- and 32-bit signed integers.
+  They check the full operand span before updating x87 state and record the
+  guest data address.
+  FLD and FILD now share that checked operand handling. They preserve normal
+  values and signed zero across single, double, and extended formats, and
+  convert all signed 16-, 32-, and 64-bit integers exactly. FLD1 and FLDZ
+  preserve the stack tags and instruction position. Faulting stack and
+  operand cases use native x87.
+  FST and FIST write inline when the value is exactly representable in the
+  destination. Native stores handle rounding, subnormal destinations, and
+  exceptional values. Both paths check write permissions for the full
+  destination before committing x87 state.
+  Memory arithmetic now uses the same exact integer result check as register
+  arithmetic, including signed integer memory operands. FSQRT inlines
+  positive normal powers of four and delegates other values to native x87.
+  FNOP uses the native waiting path so pending exceptions reach the correct
+  instruction boundary.
+
+- Optional API lock timing reports contention at serialized multithreaded
+  dispatch by thunk. The timing starts before waiting and excludes time
+  spent inside API handlers.
+
+- Reconstruction cache keys follow local C/C++ includes and hash directory
+  arguments outside the batch output. A verifier now reruns when those
+  inputs change.
+
+- The pure i386 leaf decoder lives in `tools/source-reconstruction/leaf_decode.py`.
+  It selects instruction shapes and retains the existing match order. The
+  export command owns PE admission, relocation policy, and source writing.
+
+- The onboarding sweep uses the installed Rust seed validator when available.
+  Both validators now require consistent CFG and coverage counts. Fresh
+  coverage reports identify their input image and entry.
+
+- Guest memory reservation, page mapping, and protection changes live in
+  `src/memory_regions.cpp`. Flat-arena setup releases the host reservation
+  if allocating its guest permission table fails.
+
+- The function dispatcher keeps a dense index only where there are enough
+  aligned entries to justify it. Sparse addresses, interior instruction
+  addresses, and allocation failure use the same sorted range lookup.
+
+- Page and function emission share the same conditional branch, fused
+  compare and branch, and fixed successor output. Each mode supplies the
+  addresses it can dispatch locally.
+
+- Instruction lowering records when an operation or transfer observer needs
+  the full guest CPU state. Page and function emitters use that decision
+  directly when synchronizing state around an instruction.
+  Straight-line batches also use explicit memory and fault effects. Register
+  forms of SHLD/SHRD, CMPSS, and HADDPS retain their own fault boundary
+  when their runtime helpers can raise a guest fault.
+
+- The page and function emitters now record guest symbol positions when they
+  write each instruction case. The symbol report uses those positions for
+  source line numbers without parsing C++ declarations and labels.
+
+- Checkpoint receipt loading and initializer order validation now live in
+  `tools/source-reconstruction/checkpoint_receipts.py`. Composition supplies
+  module-specific behavior rules, and the shared validator checks the image
+  binding and contiguous order against the original table.
+
+- PE mapping, import and export registration, and lifted DLL lifecycle now
+  live in `src/runtime/process_loader.cpp`. Module selection definitions
+  reach the loader and snapshot code that consume them.
 
 - Guest thread setup, cooperative scheduling, host worker lifetime and
   COM apartment scheduling now live in `src/runtime/process_threads.cpp`.

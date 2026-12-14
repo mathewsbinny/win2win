@@ -52,6 +52,7 @@ struct ProcessOptions {
     bool no_budget{false};
     bool snapshot_only{false};
     bool crash_context{false};
+    bool api_lock_stats{false};
     std::filesystem::path save_snapshot_path;
     std::filesystem::path load_snapshot_path;
     std::string snapshot_before_api;
@@ -207,6 +208,12 @@ private:
     };
     ThreadSlot main_slot_;
     mutable std::mutex api_mutex_;
+    struct ApiLockTiming {
+        std::uint64_t acquisitions{},contended{},total_wait_ns{},max_wait_ns{};
+    };
+    std::map<U32,ApiLockTiming> api_lock_timings_;
+    std::unique_lock<std::mutex> profile_api_dispatch_lock(U32 eip);
+    void write_api_lock_timings(std::ostream& out) const;
     mutable std::mutex observer_mutex_;
     std::condition_variable sync_cv_;
     std::atomic<std::uint64_t> mt_budget_{},mt_executed_instructions_{};

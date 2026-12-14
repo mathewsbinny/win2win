@@ -1,16 +1,158 @@
 #pragma once
-#include "win2win/integer.hpp"
+#include "win2win/x87.hpp"
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 
 namespace wr {
 
-// Opt-in fast inline IEEE-754 double x87 helpers (--fast-x87).
+// Inline fast-x87 operations and compatibility helpers for previously emitted code.
 // Keeps FpState in exact FXSAVE binary format (logical ST(0)..ST(7) at bytes[32 + 16*i],
 // FSW at bytes[2..3], abridged FTW at bytes[4]) so rare transcendentals/control ops
 // can seamlessly fall back to exact 80-bit MASM x87_execute at any instruction boundary.
+
+inline unsigned f87_slot(unsigned index) noexcept { return 32u+16u*index; }
+
+struct X87Value {
+    std::uint64_t significand;
+    std::uint16_t sign_exponent;
+};
+
+inline X87Value f87_value(const FpState& fp, unsigned index) {
+    const auto slot = f87_slot(index);
+    return {fp.get64(slot), fp.get16(slot + 8)};
+}
+
+inline void f87_write_value(FpState& fp, unsigned index, X87Value value) {
+    const auto slot = f87_slot(index);
+    fp.put64(slot, value.significand);
+    fp.put16(slot + 8, value.sign_exponent);
+}
+
+inline X87Value f87_integer_value(std::uint64_t magnitude, bool negative) {
+    if (!magnitude) return {};
+    const unsigned shift = unsigned(std::countl_zero(magnitude));
+    const auto exponent = 16383u + 63u - shift;
+    return {magnitude << shift, std::uint16_t(exponent | (negative ? 0x8000u : 0u))};
+}
+
+inline unsigned f87_tag(unsigned top,unsigned index) noexcept { return 1u<<((top+index)&7u); }
+
+inline bool f87_pending_exception(const FpState& fp) {
+    return (fp.get16(2)&~fp.get16(0)&0x3fu)!=0;
+}
+
+inline bool f87_has_fast_value(const FpState& fp,unsigned top,unsigned index) {
+    if(!(fp.bytes[4]&f87_tag(top,index)))return false;
+    const auto slot=f87_slot(index);
+    const auto exponent=fp.get16(slot+8)&0x7fffu;
+    const auto significand=fp.get64(slot);
+    const bool finite_normal=exponent && exponent!=0x7fffu && (significand>>63);
+    const bool zero=!exponent && !significand;
+    return finite_normal || zero;
+}
+
+template<class State>
+inline void f87_execute_native(State& s,Cpu& backing,X87Native native,unsigned opcode,
+                               bool integer_flags=false,void* operand=nullptr,U32 address=0) {
+    if constexpr(std::is_same_v<State,FastCpu>) {
+        FullCpuScope scope(backing,s);
+        x87_execute(backing,native,operand,opcode,false,integer_flags,address,operand!=nullptr);
+    } else {
+        x87_execute(s,native,operand,opcode,false,integer_flags,address,operand!=nullptr);
+    }
+}
+
+inline void f87_record_register(FpState& fp,U32 eip,unsigned opcode,unsigned top,bool clear_c1=true) {
+    const auto replaced=0x3800u|(clear_c1?0x0200u:0u);
+    fp.put16(2,std::uint16_t((fp.get16(2)&~replaced)|(top<<11)));
+    fp.put16(6,std::uint16_t(opcode&0x7ffu));
+    fp.put64(8,eip);
+}
+
+// Keep the full significand for sign changes and register transfers.
+template<class State>
+inline void f87_change_sign(State& s,Cpu& backing,X87Native native,unsigned opcode,bool absolute) {
+    auto& fp=s.fp;
+    const auto top=fp.top();
+    if(f87_pending_exception(fp) || !f87_has_fast_value(fp,top,0u)) {
+        f87_execute_native(s,backing,native,opcode);
+        return;
+    }
+    if(absolute)fp.bytes[41]&=0x7fu;
+    else fp.bytes[41]^=0x80u;
+    f87_record_register(fp,s.eip,opcode,top);
+}
+
+inline unsigned f87_pop_register(FpState& fp,unsigned top) {
+    // FXSAVE numbers slots relative to TOP. Keep the popped physical
+    // register value in the tail slot even though its tag is empty.
+    constexpr unsigned slot_size=16;
+    auto* const st0=fp.bytes.data()+f87_slot(0);
+    std::array<std::uint8_t,slot_size> retired;
+    std::memcpy(retired.data(),st0,slot_size);
+    std::memmove(st0,st0+slot_size,7u*slot_size);
+    std::memcpy(st0+7u*slot_size,retired.data(),slot_size);
+    fp.bytes[4]&=std::uint8_t(~f87_tag(top,0));
+    return (top+1u)&7u;
+}
+
+inline void f87_push_value(FpState& fp, unsigned next_top, X87Value value) {
+    constexpr unsigned slot_size = 16;
+    const auto slot = f87_slot(0);
+    auto* const st0 = fp.bytes.data() + slot;
+    std::memmove(st0 + slot_size, st0, 7u * slot_size);
+    f87_write_value(fp, 0, value);
+    fp.bytes[4] |= std::uint8_t(f87_tag(next_top, 0));
+}
+
+template<class State>
+inline void f87_push_constant(State& s, Cpu& backing, X87Native native, unsigned opcode, bool one) {
+    auto& fp = s.fp;
+    const auto next_top = (fp.top() + 7u) & 7u;
+    if (f87_pending_exception(fp) || (fp.bytes[4] & f87_tag(next_top, 0))) {
+        f87_execute_native(s, backing, native, opcode);
+        return;
+    }
+    const X87Value value = one ? X87Value{0x8000000000000000ull, 0x3fffu} : X87Value{};
+    f87_push_value(fp, next_top, value);
+    f87_record_register(fp, s.eip, opcode, next_top);
+}
+
+enum class X87RegisterMove { duplicate, store, store_pop, exchange };
+
+template<class State>
+inline void f87_move_register(State& s,Cpu& backing,X87Native native,unsigned opcode,
+                              unsigned index,X87RegisterMove move) {
+    auto& fp=s.fp;
+    auto top=fp.top();
+    auto& tags=fp.bytes[4];
+    auto* const st0=fp.bytes.data()+f87_slot(0);
+    auto* const target=fp.bytes.data()+f87_slot(index);
+    const auto source_index=move==X87RegisterMove::duplicate?index:0u;
+    const auto push_top=(top+7u)&7u;
+    if(f87_pending_exception(fp) || !f87_has_fast_value(fp,top,source_index) ||
+       (move==X87RegisterMove::duplicate && (tags&f87_tag(push_top,0))) ||
+       (move==X87RegisterMove::exchange && !f87_has_fast_value(fp,top,index))) {
+        f87_execute_native(s,backing,native,opcode);
+        return;
+    }
+
+    constexpr unsigned value_size=10;
+    if(move==X87RegisterMove::duplicate) {
+        f87_push_value(fp,push_top,f87_value(fp,index));
+        top=push_top;
+    } else if(move==X87RegisterMove::exchange) {
+        if(index!=0)std::swap_ranges(st0,st0+value_size,target);
+    } else {
+        if(index!=0)std::memcpy(target,st0,value_size);
+        tags|=std::uint8_t(f87_tag(top,index));
+        if(move==X87RegisterMove::store_pop)top=f87_pop_register(fp,top);
+    }
+    f87_record_register(fp,s.eip,opcode,top);
+}
 
 inline double f87_f80_to_f64(const std::uint8_t* p) noexcept {
     std::uint64_t sig{};
@@ -78,6 +220,86 @@ inline double f87_get(const FpState& fp, unsigned i) noexcept {
 
 inline void f87_set(FpState& fp, unsigned i, double v) noexcept {
     f87_f64_to_f80(v, fp.bytes.data() + 32u + (i & 7u) * 16u);
+}
+
+enum class X87BinaryOperation { add, subtract, reverse_subtract, multiply, divide, reverse_divide };
+
+// Nonzero integer operands with at most 26 bits bound every inline result
+// to 52 bits. Other operands, and zero results with a rounding-dependent
+// sign, go through x87.
+inline std::int64_t f87_small_integer(X87Value operand) {
+    const auto [significand, sign_exponent] = operand;
+    const int exponent=int(sign_exponent&0x7fffu)-16383;
+    if(exponent<0 || exponent>25 || !(significand>>63))return 0;
+    const auto shift=unsigned(63-exponent);
+    if(significand&((std::uint64_t{1}<<shift)-1u))return 0;
+    const auto value=std::int64_t(significand>>shift);
+    return (sign_exponent&0x8000u)?-value:value;
+}
+
+inline std::int64_t f87_small_integer(const FpState& fp,unsigned top,unsigned index) {
+    if(!(fp.bytes[4]&f87_tag(top,index)))return 0;
+    return f87_small_integer(f87_value(fp,index));
+}
+
+inline std::int64_t f87_exact_integer_result(std::int64_t left,std::int64_t right,
+                                            X87BinaryOperation operation) {
+    if(!left || !right)return 0;
+    switch(operation) {
+    case X87BinaryOperation::add:return left+right;
+    case X87BinaryOperation::subtract:return left-right;
+    case X87BinaryOperation::reverse_subtract:return right-left;
+    case X87BinaryOperation::multiply:return left*right;
+    case X87BinaryOperation::divide:return left%right?0:left/right;
+    case X87BinaryOperation::reverse_divide:return right%left?0:right/left;
+    }
+    return 0;
+}
+
+inline bool f87_write_exact_integer_result(FpState& fp, unsigned destination, std::int64_t left,
+                                            std::int64_t right, X87BinaryOperation operation) {
+    const auto precision = (fp.get16(0) >> 8) & 3u;
+    if (precision == 1u) return false;
+    const auto result = f87_exact_integer_result(left, right, operation);
+    if (!result) return false;
+    const auto magnitude = std::uint64_t(result < 0 ? -result : result);
+    if (precision == 0u && std::bit_width(magnitude >> std::countr_zero(magnitude)) > 24)
+        return false;
+    f87_write_value(fp, destination, f87_integer_value(magnitude, result < 0));
+    return true;
+}
+
+template<class State>
+inline void f87_arithmetic_register(State& s,Cpu& backing,X87Native native,unsigned opcode,
+                                    unsigned destination,unsigned source,X87BinaryOperation operation,bool pop) {
+    auto& fp=s.fp;
+    auto top=fp.top();
+    if(!f87_pending_exception(fp) &&
+       f87_write_exact_integer_result(fp,destination,f87_small_integer(fp,top,destination),
+                                      f87_small_integer(fp,top,source),operation)) {
+        if(pop)top=f87_pop_register(fp,top);
+        f87_record_register(fp,s.eip,opcode,top);
+        return;
+    }
+    f87_execute_native(s,backing,native,opcode);
+}
+
+template<class State>
+inline void f87_square_root(State& s, Cpu& backing, X87Native native, unsigned opcode) {
+    auto& fp = s.fp;
+    const auto top = fp.top();
+    const auto value = f87_value(fp, 0);
+    const int unbiased = int(value.sign_exponent) - 16383;
+    // A positive normal power of four has a one-bit result at every
+    // supported precision. Delegate rounding and special cases to x87.
+    if (!f87_pending_exception(fp) && ((fp.get16(0) >> 8) & 3u) != 1u &&
+        f87_has_fast_value(fp, top, 0) && value.sign_exponent < 0x8000u &&
+        value.significand == 0x8000000000000000ull && unbiased % 2 == 0) {
+        f87_write_value(fp, 0, {value.significand, std::uint16_t(16383 + unbiased / 2)});
+        f87_record_register(fp, s.eip, opcode, top);
+        return;
+    }
+    f87_execute_native(s, backing, native, opcode);
 }
 
 inline void f87_push(FpState& fp, double v) noexcept {
@@ -150,6 +372,7 @@ inline void f87_com_fsw(FpState& fp, double a, double b) noexcept {
     fp.put16(2, fsw);
 }
 
+// Retained for generated projects that still use the original double helper.
 inline void f87_comi(FastCpu& s, double a, double b) noexcept {
     U32 f = s.flags & ~(ZF | PF | CF | OF | SF | AF);
     if (std::isnan(a) || std::isnan(b)) f |= (ZF | PF | CF);
@@ -157,6 +380,228 @@ inline void f87_comi(FastCpu& s, double a, double b) noexcept {
     else if (a == b) f |= ZF;
     s.flags = f;
     s.defined_flags |= (ZF | PF | CF | OF | SF | AF);
+}
+
+// Compare normal values and signed zero without rounding the significands.
+inline int f87_compare_finite(X87Value left, X87Value right) {
+    const auto [lhs_sig, lhs_exp] = left;
+    const auto [rhs_sig, rhs_exp] = right;
+    if (!lhs_sig && !rhs_sig) return 0;
+    const bool lhs_negative = (lhs_exp & 0x8000u) != 0;
+    const bool rhs_negative = (rhs_exp & 0x8000u) != 0;
+    if (lhs_negative != rhs_negative) return lhs_negative ? -1 : 1;
+    if (lhs_exp == rhs_exp && lhs_sig == rhs_sig) return 0;
+    const bool smaller_magnitude = lhs_exp == rhs_exp ? lhs_sig < rhs_sig : lhs_exp < rhs_exp;
+    return smaller_magnitude != lhs_negative ? -1 : 1;
+}
+
+inline void f87_compare_status(FpState& fp, int order) {
+    const auto comparison = order < 0 ? 0x0100u : order == 0 ? 0x4000u : 0u;
+    fp.put16(2, std::uint16_t((fp.get16(2) & ~0x4500u) | comparison));
+}
+
+template<class State>
+inline void f87_compare_register(State& s, Cpu& backing, X87Native native, unsigned opcode,
+                                 unsigned index, unsigned pops, bool integer_flags) {
+    auto& fp = s.fp;
+    auto top = fp.top();
+    if (f87_pending_exception(fp) || !f87_has_fast_value(fp, top, 0) ||
+        !f87_has_fast_value(fp, top, index)) {
+        f87_execute_native(s, backing, native, opcode, integer_flags);
+        return;
+    }
+
+    const auto order = f87_compare_finite(f87_value(fp, 0), f87_value(fp, index));
+    if (integer_flags) {
+        const auto comparison = order < 0 ? CF : order == 0 ? ZF : 0u;
+        s.flags = (s.flags & ~STATUS_FLAGS) | comparison;
+        s.defined_flags |= STATUS_FLAGS;
+    } else {
+        f87_compare_status(fp, order);
+    }
+    for (unsigned i = 0; i < pops; ++i) top = f87_pop_register(fp, top);
+    // The native EFLAGS compare leaves the x87 condition field intact.
+    f87_record_register(fp, s.eip, opcode, top, !integer_flags);
+}
+
+enum class X87MemoryFormat { float32, float64, float80, int16, int32, int64 };
+using X87CompareOperand = X87MemoryFormat;
+
+template<X87MemoryFormat Format>
+inline constexpr unsigned f87_operand_size = Format == X87MemoryFormat::float80 ? 10 :
+    Format == X87MemoryFormat::float64 || Format == X87MemoryFormat::int64 ? 8 :
+    Format == X87MemoryFormat::int16 ? 2 : 4;
+
+template<X87MemoryFormat Format>
+inline std::optional<X87Value> f87_decode_memory_operand(const std::uint8_t* operand) {
+    constexpr unsigned size = f87_operand_size<Format>;
+    std::uint64_t bits{};
+    std::memcpy(&bits, operand, std::min<unsigned>(size, 8));
+    if constexpr (Format == X87MemoryFormat::float80) {
+        std::uint16_t sign_exponent{};
+        std::memcpy(&sign_exponent, operand + 8, 2);
+        const auto exponent = sign_exponent & 0x7fffu;
+        if ((!exponent && !bits) || (exponent && exponent != 0x7fffu && (bits >> 63)))
+            return X87Value{bits, sign_exponent};
+        return std::nullopt;
+    } else if constexpr (Format == X87MemoryFormat::int16 || Format == X87MemoryFormat::int32 ||
+                         Format == X87MemoryFormat::int64) {
+        const std::uint64_t sign_bit = std::uint64_t{1} << (size * 8u - 1u);
+        const bool negative = (bits & sign_bit) != 0;
+        // Unsigned subtraction also covers INT64_MIN at the full width.
+        const auto magnitude = negative ? (sign_bit << 1) - bits : bits;
+        return f87_integer_value(magnitude, negative);
+    } else {
+        constexpr bool narrow = Format == X87MemoryFormat::float32;
+        constexpr unsigned fraction_bits = narrow ? 23 : 52;
+        constexpr unsigned exponent_mask = narrow ? 0xffu : 0x7ffu;
+        constexpr unsigned bias = narrow ? 127 : 1023;
+        constexpr auto integer_bit = std::uint64_t{1} << fraction_bits;
+        const auto fraction = bits & (integer_bit - 1);
+        const auto exponent = (bits >> fraction_bits) & exponent_mask;
+        const auto sign = std::uint16_t((bits >> (narrow ? 31 : 63)) << 15);
+        // The native helper handles the denormal and invalid-operation rules.
+        if (exponent == exponent_mask || (!exponent && fraction)) return std::nullopt;
+        if (!exponent) return X87Value{0, sign};
+        return X87Value{
+            (integer_bit | fraction) << (63u - fraction_bits),
+            std::uint16_t(sign | (exponent + (16383u - bias))),
+        };
+    }
+}
+
+template<X87CompareOperand Format, class State>
+inline void f87_compare_memory(State& s, Cpu& backing, Memory& m, X87Native native,
+                                unsigned opcode, U32 address, bool pop) {
+    // Match the native helper's fault order and read the exact operand once.
+    x87_wait(s.fp, s.eip);
+    auto guard = m.lock();
+    alignas(16) std::array<std::uint8_t, f87_operand_size<Format>> operand{};
+    m.check(address, operand.size(), Memory::Read);
+    m.copy_out(address, operand);
+    const auto right = f87_decode_memory_operand<Format>(operand.data());
+    auto& fp = s.fp;
+    auto top = fp.top();
+    if (!right || !f87_has_fast_value(fp, top, 0)) {
+        f87_execute_native(s, backing, native, opcode, false, operand.data(), address);
+        return;
+    }
+
+    f87_compare_status(fp, f87_compare_finite(f87_value(fp, 0), *right));
+    if (pop) top = f87_pop_register(fp, top);
+    f87_record_register(fp, s.eip, opcode, top);
+    fp.put64(16, address);
+}
+
+template<X87MemoryFormat Format, class State>
+inline void f87_arithmetic_memory(State& s, Cpu& backing, Memory& m, X87Native native,
+                                   unsigned opcode, U32 address, X87BinaryOperation operation) {
+    x87_wait(s.fp, s.eip);
+    auto guard = m.lock();
+    alignas(16) std::array<std::uint8_t, f87_operand_size<Format>> operand{};
+    m.check(address, operand.size(), Memory::Read);
+    m.copy_out(address, operand);
+    auto& fp = s.fp;
+    const auto top = fp.top();
+    const auto right = f87_decode_memory_operand<Format>(operand.data());
+    if (right && f87_write_exact_integer_result(fp, 0, f87_small_integer(fp, top, 0),
+                                                f87_small_integer(*right), operation)) {
+        f87_record_register(fp, s.eip, opcode, top);
+        fp.put64(16, address);
+        return;
+    }
+    f87_execute_native(s, backing, native, opcode, false, operand.data(), address);
+}
+
+template<X87MemoryFormat Format, class State>
+inline void f87_load_memory(State& s, Cpu& backing, Memory& m, X87Native native,
+                             unsigned opcode, U32 address) {
+    x87_wait(s.fp, s.eip);
+    auto guard = m.lock();
+    alignas(16) std::array<std::uint8_t, f87_operand_size<Format>> operand{};
+    m.check(address, operand.size(), Memory::Read);
+    m.copy_out(address, operand);
+    const auto value = f87_decode_memory_operand<Format>(operand.data());
+
+    auto& fp = s.fp;
+    const auto next_top = (fp.top() + 7u) & 7u;
+    if (!value || (fp.bytes[4] & f87_tag(next_top, 0))) {
+        f87_execute_native(s, backing, native, opcode, false, operand.data(), address);
+        return;
+    }
+    f87_push_value(fp, next_top, *value);
+    f87_record_register(fp, s.eip, opcode, next_top);
+    fp.put64(16, address);
+}
+
+// The caller has already checked that ST(0) is a normal value or zero.
+template<X87MemoryFormat Format>
+inline bool f87_encode_exact_store(X87Value value, std::uint8_t* operand) {
+    constexpr unsigned size = f87_operand_size<Format>;
+    const auto [significand, sign_exponent] = value;
+    const bool negative = (sign_exponent & 0x8000u) != 0;
+    const int exponent = int(sign_exponent & 0x7fffu) - 16383;
+    if constexpr (Format == X87MemoryFormat::float80) {
+        std::memcpy(operand, &significand, 8);
+        std::memcpy(operand + 8, &sign_exponent, 2);
+        return true;
+    } else {
+        std::uint64_t bits{};
+        if constexpr (Format == X87MemoryFormat::int16 || Format == X87MemoryFormat::int32 ||
+                      Format == X87MemoryFormat::int64) {
+            constexpr unsigned width = size * 8u;
+            if (significand) {
+                if (exponent < 0 || exponent >= int(width)) return false;
+                const unsigned discarded = 63u - unsigned(exponent);
+                const auto fraction_mask = (std::uint64_t{1} << discarded) - 1u;
+                if (significand & fraction_mask) return false;
+                const auto magnitude = significand >> discarded;
+                constexpr auto sign_bit = std::uint64_t{1} << (width - 1u);
+                if (negative ? magnitude > sign_bit : magnitude >= sign_bit) return false;
+                bits = negative ? std::uint64_t{0} - magnitude : magnitude;
+            }
+        } else {
+            constexpr bool narrow = Format == X87MemoryFormat::float32;
+            constexpr int bias = narrow ? 127 : 1023;
+            constexpr unsigned fraction_bits = narrow ? 23 : 52;
+            bits = std::uint64_t(negative) << (size * 8u - 1u);
+            if (significand) {
+                // Delegate subnormal destinations and all rounded results to
+                // native x87, including their exception and C1 behavior.
+                if (exponent < 1 - bias || exponent > bias) return false;
+                constexpr unsigned discarded = 63u - fraction_bits;
+                constexpr auto low_mask = (std::uint64_t{1} << discarded) - 1u;
+                if (significand & low_mask) return false;
+                constexpr auto fraction_mask = (std::uint64_t{1} << fraction_bits) - 1u;
+                bits |= (std::uint64_t(exponent + bias) << fraction_bits) |
+                        ((significand >> discarded) & fraction_mask);
+            }
+        }
+        std::memcpy(operand, &bits, size);
+        return true;
+    }
+}
+
+template<X87MemoryFormat Format, class State>
+inline void f87_store_memory(State& s, Cpu& backing, Memory& m, X87Native native,
+                              unsigned opcode, U32 address, bool pop) {
+    x87_wait(s.fp, s.eip);
+    auto guard = m.lock();
+    alignas(16) std::array<std::uint8_t, f87_operand_size<Format>> operand{};
+    m.check(address, operand.size(), Memory::Write);
+
+    auto& fp = s.fp;
+    auto top = fp.top();
+    if (!f87_has_fast_value(fp, top, 0) ||
+        !f87_encode_exact_store<Format>(f87_value(fp, 0), operand.data())) {
+        f87_execute_native(s, backing, native, opcode, false, operand.data(), address);
+        m.copy_in(address, operand);
+        return;
+    }
+    m.copy_in(address, operand);
+    if (pop) top = f87_pop_register(fp, top);
+    f87_record_register(fp, s.eip, opcode, top);
+    fp.put64(16, address);
 }
 
 } // namespace wr

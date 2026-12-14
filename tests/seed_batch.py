@@ -12,6 +12,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 import compile_seed_batch as compiler
+from onboard_target import seed_batch_command
 
 
 def pe32(base: int, size: int, marker: bytes) -> bytes:
@@ -94,6 +95,38 @@ class SeedBatchTests(unittest.TestCase):
             self.image, [], [{'va': va}], profile, self.evidence, None, 100)
         self.assertEqual(proposed['seeds'], [])
         self.assertIn('coverage image identity mismatch', report['results'][0]['reasons'])
+
+    def test_rejects_unbound_entry_and_incomplete_counts(self):
+        va = 0x401000
+        self.write_evidence(va)
+        path = self.evidence / f'{va:08x}.coverage.json'
+        coverage = json.loads(path.read_text())
+        profile = {'schema': 'win2win.runtime-profile.v1', 'sha256': self.sha, 'seeds': []}
+        cases = (
+            ({'entry': va + 4}, 'isolated entry mismatch'),
+            ({'admitted_instructions': None, 'supported_instruction_forms': None},
+             'invalid coverage instruction counts'),
+            ({'admitted_instructions': 2, 'supported_instruction_forms': 2},
+             'CFG and coverage instruction counts differ'),
+            ({'images': None}, 'coverage image identity mismatch'),
+        )
+        for updates, reason in cases:
+            with self.subTest(reason=reason):
+                path.write_text(json.dumps(coverage | updates))
+                proposed, report = compiler.compile_batch(
+                    self.image, [], [{'va': va}], profile, self.evidence, None, 100)
+                self.assertEqual(proposed['seeds'], [])
+                self.assertIn(reason, report['results'][0]['reasons'])
+
+    def test_onboarding_selects_seed_validator(self):
+        explicit = self.root / 'seed validator.exe'
+        explicit.touch()
+        with patch('onboard_target.shutil.which', return_value='installed-validator') as which:
+            self.assertEqual(seed_batch_command(explicit), [str(explicit.resolve())])
+            which.assert_not_called()
+            self.assertEqual(seed_batch_command(None), ['installed-validator'])
+        with patch('onboard_target.shutil.which', return_value=None):
+            self.assertEqual(seed_batch_command(None), [sys.executable, str(ROOT / 'tools/compile_seed_batch.py')])
 
     def test_failed_commands_remove_stale_evidence_first(self):
         cfg = self.evidence / 'stale.cfg.json'; coverage = self.evidence / 'stale.coverage.json'

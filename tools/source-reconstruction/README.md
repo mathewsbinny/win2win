@@ -165,6 +165,8 @@ evidence requirements.
 `run_reconstruction_batch.py` runs a set of local JSON evidence and replay
 recipes. It tracks behavioral differences, function bytes, relocations and
 whole-file identity separately. Use `--cache-dir` to reuse hash-verified
-outputs and CFG scans. Set `coverage_baseline` in a recipe to compare its
+outputs and CFG scans. Verifier keys include local quoted C/C++ headers
+and existing external files and directories passed as arguments.
+List other verifier inputs under `cache.inputs`. Set `coverage_baseline` in a recipe to compare its
 coverage against an older snapshot and reject lost pinned boundaries or edges.
 Failed comparisons retain a replay bundle under the batch output directory.

@@ -566,12 +566,11 @@ int main(int argc,char** argv) {
             return g.budget_exhausted?3:0;
         }
         if(command=="coverage") {
-            std::vector<wr::CoverageImage> images;
-            if(!modules.empty()) {
-                images.push_back({wr::pe_module_name(argv[2]),wr::sha256(image.bytes),image.base,image.size,
-                                  false,true,g.budget_exhausted});
+            std::vector<wr::CoverageImage> images{
+                {wr::pe_module_name(argv[2]),wr::sha256(image.bytes),image.base,image.size,
+                 false,true,g.budget_exhausted}};
+            if(!modules.empty())
                 discover_modules(g,modules,budget,object_tables,seeds,&images,data_tables,rtti_tables,prologues);
-            }
             write_report(output,wr::coverage_json(g,images));
             const bool missing_seed=std::any_of(seeds.begin(),seeds.end(),
                 [&](wr::Address seed){return !g.instructions.contains(seed);});

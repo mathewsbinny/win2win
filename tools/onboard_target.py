@@ -2,7 +2,7 @@
 """Iterative native indirect-branch onboarding tool for Win2Win PE32 targets.
 
 Automates the static-CFG -> unresolved indirect-site plan -> bounded native
-capture -> compile_seed_batch validation -> profile merge loop so any 2000-2015
+capture -> seed-batch validation -> profile merge loop so any 2000-2015
 Win32 executable can build a near-complete, SHA-bound seed profile in minutes
 while keeping the recompiled x64 output 100% pure static code.
 """
@@ -15,6 +15,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -184,12 +185,22 @@ def select_hot_blocks(generated_dir: Path, diagnostics_paths: list[Path], limit:
     return results[:limit]
 
 
+def seed_batch_command(tool: Path | None) -> list[str]:
+    if tool is not None:
+        return [str(tool.resolve(strict=True))]
+    installed = shutil.which("win2win-seed-batch")
+    if installed:
+        return [installed]
+    return [sys.executable, str(Path(__file__).with_name("compile_seed_batch.py"))]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sweep = sub.add_parser("sweep", help="Run iterative CFG -> native capture -> compile_seed_batch onboarding")
+    sweep = sub.add_parser("sweep", help="Run iterative CFG, native capture, and seed validation")
     sweep.add_argument("--tool", type=Path, required=True, help="Path to win2win executable")
+    sweep.add_argument("--seed-batch-tool", type=Path, help="Path to win2win-seed-batch executable")
     sweep.add_argument("--exe", type=Path, required=True, help="Path to target x86 PE32 executable")
     sweep.add_argument("--module", type=Path, action="append", default=[], help="Optional translated helper DLLs")
     sweep.add_argument("--profile", type=Path, required=True, help="Path to winrecomp.runtime-profile.v1 JSON")
@@ -212,10 +223,10 @@ def main() -> int:
             print(f"--hot-block 0x{entry:08X}  # {length} insns, {samples} samples")
         return 0
 
+    batch_command = seed_batch_command(args.seed_batch_tool)
     image_sha = sha256_file(args.exe)
     profile = load_or_init_profile(args.profile, image_sha)
     save_profile(args.profile, profile)
-    batch_tool = Path(__file__).with_name("compile_seed_batch.py")
 
     for step in range(1, args.passes + 1):
         plan_path = args.work_dir / f"site-plan-pass{step}.json"
@@ -239,7 +250,7 @@ def main() -> int:
         report_path = args.work_dir / f"proposal-pass{step}.json"
         ev_dir = args.work_dir / f"evidence-pass{step}"
         validate_cmd = [
-            sys.executable, str(batch_tool),
+            *batch_command,
             "--tool", str(args.tool), "--image", str(args.exe),
             "--profile", str(args.profile), "--candidates", str(cand_path),
             "--evidence-dir", str(ev_dir), "--out-profile", str(out_prof),

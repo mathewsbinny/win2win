@@ -8,6 +8,7 @@ import re
 import shutil
 
 from checkpoint_image_inputs import embed_image_inputs
+from checkpoint_receipts import extend_interleaved_order, load_module_receipts, verified_initializer_prefix
 
 
 MODULES = (
@@ -24,39 +25,83 @@ def digest(path):
 
 
 
-def extend_interleaved_order(prefix, table, parts):
-    """Verify each declared group against the actual PE table before merging."""
-    physical = [(row["target_va"], row["slot_va"]) for row in table]
-    physical_indices = {slot: i for i, (_, slot) in enumerate(physical)}
-    original = [entry for entry in physical if entry[0] is not None]
-    indices = {slot: i for i, (_, slot) in enumerate(original)}
-    selected = []
-    for part in parts:
-        groups = part.get("ordered_groups", (part,))
-        if [row for group in groups for row in group["ordered_slots"]] != part["ordered_slots"]:
-            raise ValueError("interleaved startup manifest does not enumerate its declared slots")
-        for group in groups:
-            rows = [(row["target_va"], row["slot_va"]) for row in group["ordered_slots"]]
-            previous = group["predecessor"]
-            following = group["next_initializer"]
-            window = [(previous["target_va"], previous["slot_va"]), *rows]
-            if following is not None:
-                window.append((following["target_va"], following["slot_va"]))
-            if any(target is None for target, _ in window):
-                start = physical_indices[previous["slot_va"]]
-                reference = physical
-            else:
-                start = indices[previous["slot_va"]]
-                reference = original
-            if (reference[start:start + len(window)] != window or
-                    (following is None and start + len(window) != len(reference))):
-                raise ValueError("interleaved startup group does not match its original neighbors")
-            selected.extend(entry for entry in rows if entry[0] is not None)
-    start = indices[prefix[-1][1]] + 1
-    selected.sort(key=lambda row: row[1])
-    if selected != original[start:start + len(selected)]:
-        raise ValueError("interleaved startup has duplicate slots or an unresolved gap")
-    prefix.extend(selected)
+def validate_checkpoint_behavior(module, verification_dir, behavior):
+    matches_original_table_bytes = (
+        module == "expanded_havok_member_storage"
+        and behavior.get("native_matches_original_file") is True
+        and behavior.get("native_launches", 0) > 0
+        and behavior.get("first_different_byte", -1) is None
+        and behavior.get("native_exit") == 0
+        and behavior.get("original") == behavior.get("rebuilt")
+        and behavior.get("original") is not None
+    )
+    if module in ("secure_profile_prelude", "secure_profile_return", "build_overlay_continuation",
+                  "normal_profile_return", "derived_config_prefix", "normal_scratch_handoff", "secure_scratch_handoff", "live_config_registry", "secure_config_registry", "forced_secure_registry", "live_game_guid", "live_settings_sequence", "secure_live_settings", "temporary_server", "secure_temporary_server",
+                  "startup_settings_tail", "startup_scratch_cleanup", "secure_startup_scratch_cleanup"):
+        native_launches = behavior.get("launches", 0) if module in ("live_settings_sequence", "temporary_server") else behavior.get("native_launches", 0)
+        matches_original_table_bytes = (native_launches > 0
+                                        and bool(behavior.get("original"))
+                                        and behavior["original"] == behavior.get("rebuilt"))
+    if module in ("ea_jobs_startup", "ea_jobs_backend", "ea_jobs_arrays"):
+        matches_original_table_bytes = (behavior.get("launches", 0) > 0
+                                        and bool(behavior.get("original"))
+                                        and behavior["original"] == behavior.get("rebuilt"))
+    if module in ("ea_worker_request", "ea_worker_suspended", "ea_startup_registration",
+                  "runtime_argv_snapshot", "runtime_argv_format",
+                  "runtime_resource_prefix", "runtime_resource_manager_secure", "runtime_resource_manager",
+                  "resource_auxiliary_prefix", "resource_read_ahead",
+                  "resource_read_ahead_retained", "resource_read_ahead_pair"):
+        matches_original_table_bytes = (bool(behavior.get("original"))
+                                        and behavior["original"] == behavior.get("rebuilt"))
+    if module == "resource_job_queue":
+        original = behavior.get("original", [])
+        matches_original_table_bytes = (
+            behavior.get("matched_native_pe32_launches", 0) == len(original) > 0
+            and behavior.get("first_differing_observation", -1) is None
+            and original == behavior.get("rebuilt"))
+    if module == "resource_database_provider":
+        original = behavior.get("original", [])
+        matches_original_table_bytes = (
+            behavior.get("matched_native_launches", 0) >= len(original) > 0
+            and behavior.get("next_original_va") == 0x4A8946
+            and original == behavior.get("rebuilt"))
+    if module == "resource_manifest_xml":
+        original = behavior.get("original", [])
+        matches_original_table_bytes = (
+            behavior.get("matching_native_pe32_launches", 0) == len(original) > 0
+            and behavior.get("first_differing_observation", -1) is None
+            and behavior.get("original_stored_text_nodes") == 0
+            and original == behavior.get("rebuilt"))
+    if module == "resource_database_publication":
+        original = behavior.get("original", [])
+        matches_original_table_bytes = (
+            behavior.get("native_matched_launches", 0) == len(original) > 0
+            and behavior.get("original") == behavior.get("rebuilt"))
+    if module == "resource_platform_publication":
+        original = behavior.get("original", [])
+        matches_original_table_bytes = bool(original) and original == behavior.get("rebuilt")
+    if module == "resource_async_loader":
+        original = behavior.get("original", [])
+        matches_original_table_bytes = (
+            behavior.get("native_matched_async_launches", 0) == len(original) > 0
+            and behavior.get("native_unchanged_job_queue_launches", 0) > 0
+            and original == behavior.get("rebuilt"))
+    matches_shared_table_bytes = False
+    if module == "havok_shared_patches":
+        comparison = json.loads((verification_dir / "shared-bank-behavior.json").read_bytes())
+        matches_shared_table_bytes = (
+            behavior.get("native_launches", 0) > 0
+            and behavior["original"] == behavior["rebuilt"] == comparison["expected_hex"] == comparison["actual_hex"]
+        )
+    if not (matches_original_table_bytes or matches_shared_table_bytes) and behavior.get("native_matches_emulation") is not True and not (
+        behavior.get("native_launches", 0) > 0
+        and (behavior.get("first_divergent_launch", -1) is None
+             or (module in ("policy_wrapper_handoff", "wrapper_checkpoint", "runtime_profile_handoff", "dxgi_adapter_continuation", "package_core", "frontend_bootstrap", "frontend_type_ranges", "frontend_resource_prefix", "installed_overlay_provider", "secure_profile_prelude")
+                 and (behavior.get("first_difference", -1) is None
+                      or behavior.get("first_different_byte", -1) is None)))
+        and behavior.get("original") == behavior.get("rebuilt") and behavior.get("original") is not None
+    ):
+        raise ValueError(f"{module} has no matching native behavior report")
 
 
 def make_havok_dispatch(ordered, descriptors, publications, publication_calls,
@@ -102,9 +147,6 @@ def assemble(out, verified, platform=None, lifetime=None, shared_manager=None, c
              late_startup_token_lock=None, post_6330_registry=None, post_6570_registry=None, shared_post_6570_registry=None, token_vector_tail=None,
              soot_instance_startup=None, post_6700_split_registry=None, shared_post_6700_registry=None, simd_tls_bridge=None, expanded_havok_reflection=None, expanded_havok_members=None, configuration_factory_runtime=None,
              interleaved_havok_reflection=None, expanded_havok_member_storage=None, havok_table_handoff=None, tls_mutable_handoff=None, mixed_type_info_handoff=None, havok_shared_patches=None, ordered_havok_handoff=None, late_havok_publications=None, late_havok_reflection=None, next_havok_mutable=None, next_havok_reflection=None, terrain_havok_handoff=None, terrain_havok_reflection=None, inherited_havok_members=None, havok_publication_series=None, havok_publication_descriptors=None, post_series_havok_patches=None, post_series_havok_descriptors=None, havok_publication_run_two=None, havok_run_two_descriptors=None, havok_publication_run_three=None, late_havok_distinct=None, havok_run_three_descriptors=None, final_havok_copies=None, final_havok_descriptors=None, simd_spin_startup=None, post_simd_scalar_copies=None, plasma_startup=None, post_c130_registry=None, configuration_factory_key_runtime=None, obstacle_startup=None, unknown_startup=None, post_plasma_registry_continuation=None, late_startup_defaults=None, kynapse_registration=None, named_accessor_startup=None, first_later_registry=None, detached_registry_startup=None, post_5007c0_registry=None, animation_startup=None, post_dee0_registry=None, late_singleton_locks=None, post_physics_registry=None, game_entry_prefix=None, late_token_bridges=None, post_e120_registry=None, game_runtime_settings=None, late_object_startup=None, post_array_registry=None, late_token_tail=None, nav_accessor_group=None, kynapse_bank_continuation=None, typed_ai_tail=None, kynapse_builder=None, reused_named_banks=None, kynapse_builder_ef30=None, late_accessor_tail=None, startup_scalar=None, kynapse_builder_f330=None, extended_accessor_startup=None, final_named_banks=None, kynapse_builder_fe20=None, startup_scalar_pair=None, final_registry_late=None, post_kynapse_data=None, startup_inline_names=None, complete_crt_tail=None, crt_tls_notification=None, real_process_startup=None, winmain_instance_gate=None, command_options_phase=None, argv_descriptor_registration=None, policy_bootstrap=None, policy_option_lookup=None, data_mount=None, policy_options=None, config_root=None, core_config=None, policy_wrapper_handoff=None, wrapper_checkpoint=None, runtime_profile_handoff=None, dxgi_adapter_continuation=None, window_profile=None, defaults_persistence=None, second_apply=None, package_provider=None, heartbeat_core=None, core_main=None, package_core=None, frontend_bootstrap=None, live_forced_profile=None, early_registry_headers=None, frontend_type_ranges=None, registry_parent_inventory=None, registry_original_order=None, registry_original_seal=None, local_mount_reacquire=None, published_package_mount=None, frontend_resource_prefix=None, installed_overlay_provider=None, secure_profile_prelude=None, primary_overlay_publication=None, secure_profile_return=None, build_overlay_continuation=None, normal_profile_return=None, derived_config_prefix=None, normal_scratch_handoff=None, secure_scratch_handoff=None, live_config_registry=None, secure_config_registry=None, forced_secure_registry=None, live_game_guid=None, live_settings_sequence=None, secure_live_settings=None, temporary_server=None, secure_temporary_server=None, startup_settings_tail=None, startup_scratch_cleanup=None, secure_startup_scratch_cleanup=None, ea_jobs_startup=None, ea_jobs_backend=None, ea_jobs_arrays=None, ea_worker_request=None, ea_worker_suspended=None, ea_startup_registration=None, runtime_argv_snapshot=None, runtime_argv_format=None, runtime_resource_prefix=None, runtime_resource_manager_secure=None, runtime_resource_manager=None, resource_auxiliary_prefix=None, resource_read_ahead=None, resource_read_ahead_retained=None, resource_read_ahead_pair=None, resource_job_queue=None, resource_database_provider=None, resource_manifest_xml=None, resource_database_publication=None, resource_platform_publication=None, resource_async_loader=None):
-    source_dirs = []
-    binary_hash = None
-    manifests = {}
     files = {}
     modules = MODULES
     if platform is not None:
@@ -1278,96 +1320,7 @@ def assemble(out, verified, platform=None, lifetime=None, shared_manager=None, c
         modules += (("resource_async_loader", "resource-async-loader-manifest.json",
                      ('resource_job_queue.cpp', 'resource_job_queue.hpp', 'resource_async_loader.cpp', 'resource_async_loader.hpp')),)
         verified += (resource_async_loader,)
-    for (module, manifest_name, sources), verification_dir in zip(modules, verified, strict=True):
-        source = verification_dir / "source"
-        manifest_path = source / manifest_name
-        manifest = json.loads(manifest_path.read_bytes())
-        if "ordered_slots" not in manifest and "ordered_groups" in manifest:
-            manifest["ordered_slots"] = [row for group in manifest["ordered_groups"] for row in group["ordered_slots"]]
-        behavior_path = verification_dir / "behavior.json"
-        behavior = json.loads(behavior_path.read_bytes())
-        matches_original_table_bytes = (
-            module == "expanded_havok_member_storage"
-            and behavior.get("native_matches_original_file") is True
-            and behavior.get("native_launches", 0) > 0
-            and behavior.get("first_different_byte", -1) is None
-            and behavior.get("native_exit") == 0
-            and behavior.get("original") == behavior.get("rebuilt")
-            and behavior.get("original") is not None
-        )
-        if module in ("secure_profile_prelude", "secure_profile_return", "build_overlay_continuation",
-                      "normal_profile_return", "derived_config_prefix", "normal_scratch_handoff", "secure_scratch_handoff", "live_config_registry", "secure_config_registry", "forced_secure_registry", "live_game_guid", "live_settings_sequence", "secure_live_settings", "temporary_server", "secure_temporary_server",
-                      "startup_settings_tail", "startup_scratch_cleanup", "secure_startup_scratch_cleanup"):
-            native_launches = behavior.get("launches", 0) if module in ("live_settings_sequence", "temporary_server") else behavior.get("native_launches", 0)
-            matches_original_table_bytes = (native_launches > 0
-                                            and bool(behavior.get("original"))
-                                            and behavior["original"] == behavior.get("rebuilt"))
-        if module in ("ea_jobs_startup", "ea_jobs_backend", "ea_jobs_arrays"):
-            matches_original_table_bytes = (behavior.get("launches", 0) > 0
-                                            and bool(behavior.get("original"))
-                                            and behavior["original"] == behavior.get("rebuilt"))
-        if module in ("ea_worker_request", "ea_worker_suspended", "ea_startup_registration",
-                      "runtime_argv_snapshot", "runtime_argv_format",
-                      "runtime_resource_prefix", "runtime_resource_manager_secure", "runtime_resource_manager",
-                      "resource_auxiliary_prefix", "resource_read_ahead",
-                      "resource_read_ahead_retained", "resource_read_ahead_pair"):
-            matches_original_table_bytes = (bool(behavior.get("original"))
-                                            and behavior["original"] == behavior.get("rebuilt"))
-        if module == "resource_job_queue":
-            original = behavior.get("original", [])
-            matches_original_table_bytes = (
-                behavior.get("matched_native_pe32_launches", 0) == len(original) > 0
-                and behavior.get("first_differing_observation", -1) is None
-                and original == behavior.get("rebuilt"))
-        if module == "resource_database_provider":
-            original = behavior.get("original", [])
-            matches_original_table_bytes = (
-                behavior.get("matched_native_launches", 0) >= len(original) > 0
-                and behavior.get("next_original_va") == 0x4A8946
-                and original == behavior.get("rebuilt"))
-        if module == "resource_manifest_xml":
-            original = behavior.get("original", [])
-            matches_original_table_bytes = (
-                behavior.get("matching_native_pe32_launches", 0) == len(original) > 0
-                and behavior.get("first_differing_observation", -1) is None
-                and behavior.get("original_stored_text_nodes") == 0
-                and original == behavior.get("rebuilt"))
-        if module == "resource_database_publication":
-            original = behavior.get("original", [])
-            matches_original_table_bytes = (
-                behavior.get("native_matched_launches", 0) == len(original) > 0
-                and behavior.get("original") == behavior.get("rebuilt"))
-        if module == "resource_platform_publication":
-            original = behavior.get("original", [])
-            matches_original_table_bytes = bool(original) and original == behavior.get("rebuilt")
-        if module == "resource_async_loader":
-            original = behavior.get("original", [])
-            matches_original_table_bytes = (
-                behavior.get("native_matched_async_launches", 0) == len(original) > 0
-                and behavior.get("native_unchanged_job_queue_launches", 0) > 0
-                and original == behavior.get("rebuilt"))
-        matches_shared_table_bytes = False
-        if module == "havok_shared_patches":
-            comparison = json.loads((verification_dir / "shared-bank-behavior.json").read_bytes())
-            matches_shared_table_bytes = (
-                behavior.get("native_launches", 0) > 0
-                and behavior["original"] == behavior["rebuilt"] == comparison["expected_hex"] == comparison["actual_hex"]
-            )
-        if not (matches_original_table_bytes or matches_shared_table_bytes) and behavior.get("native_matches_emulation") is not True and not (
-            behavior.get("native_launches", 0) > 0
-            and (behavior.get("first_divergent_launch", -1) is None
-                 or (module in ("policy_wrapper_handoff", "wrapper_checkpoint", "runtime_profile_handoff", "dxgi_adapter_continuation", "package_core", "frontend_bootstrap", "frontend_type_ranges", "frontend_resource_prefix", "installed_overlay_provider", "secure_profile_prelude")
-                     and (behavior.get("first_difference", -1) is None
-                          or behavior.get("first_different_byte", -1) is None)))
-            and behavior.get("original") == behavior.get("rebuilt") and behavior.get("original") is not None
-        ):
-            raise ValueError(f"{module} has no matching native behavior report")
-        if binary_hash is None:
-            binary_hash = manifest["image_sha256"]
-        if manifest["image_sha256"] != binary_hash:
-            raise ValueError(f"{module} was recovered from a different image")
-        manifests[module] = manifest
-        source_dirs.append((module, source, sources, manifest_path, behavior_path))
+    binary_hash, manifests, source_dirs = load_module_receipts(modules, verified, validate_checkpoint_behavior)
 
     if game_entry_prefix is not None:
         recovered = manifests["game_entry_prefix"]
@@ -1404,7 +1357,6 @@ def assemble(out, verified, platform=None, lifetime=None, shared_manager=None, c
     # Only a consecutive ordered prefix can run before the checkpoint.
     # Isolated copy verification does not authorize crossing an earlier gap.
     slots = manifests["cpp_runtime"]["ordered_slots"]
-    prefix = []
     extra = []
     if platform is not None:
         recovered = manifests["platform"]
@@ -4273,24 +4225,7 @@ def assemble(out, verified, platform=None, lifetime=None, shared_manager=None, c
             image_ranges[name] = binding
             range_constants.extend((f"inline constexpr unsigned long long {name}_file_offset = {offset}ull;\n",
                                     f"inline constexpr unsigned {name}_size = {size}u;\n"))
-    remaining = iter(extra)
-    expected = next(remaining, None)
-    for row in slots:
-        if row["kind"] not in ("null", "prepare_main_arguments"):
-            if expected is not None:
-                if (row["target_va"], row["slot_va"]) != expected:
-                    raise ValueError("verified initializer does not occupy the next unresolved slot")
-                prefix.append(row["target_va"])
-                expected = next(remaining, None)
-                continue
-            first_open = row
-            break
-        if row["target_va"] is not None:
-            prefix.append(row["target_va"])
-    else:
-        first_open = None
-    if expected is not None or len(prefix) != 1 + len(extra):
-        raise ValueError("checkpoint requires the verified main-argument initializer prefix")
+    prefix, first_open = verified_initializer_prefix(slots, extra)
     module_hashes = {}
     out.mkdir(parents=True, exist_ok=False)
     for module, source, sources, manifest, behavior in source_dirs:

@@ -1,5 +1,7 @@
 #include "win2win/compiled.hpp"
 
+#include <new>
+
 namespace wr {
 namespace {
 
@@ -87,6 +89,45 @@ void LiftedCodeGuard::verify_slow(U32 pc, std::size_t index, const std::uint8_t*
     if (check_code_cached(memory_, pc, expected) && can_record) {
         entry.checked[word] |= mask;
     }
+}
+
+FunctionDispatchIndex::FunctionDispatchIndex(std::span<const FunctionDispatchEntry> entries) noexcept
+    : entries_(entries) {
+    if(entries.empty() || entries.size()>missing_slot)return;
+
+    // A sparse suffix should neither inflate the table nor displace the
+    // dense prefix. Bound the allocation by four slots per indexed entry.
+    constexpr U32 max_indexed_span=64u<<20;
+    base_=entries.front().start & ~15u;
+    U32 aligned_entries=0;
+    U32 dense_slots=0;
+    for(const auto& entry:entries) {
+        const auto offset=entry.start-base_;
+        if(offset>=max_indexed_span)break;
+        if(offset&15u)continue;
+        ++aligned_entries;
+        const auto slots=(offset>>4)+1u;
+        if(slots<=4u*aligned_entries)dense_slots=slots;
+    }
+    if(!dense_slots)return;
+    slots_.reset(new(std::nothrow) U32[dense_slots]);
+    if(!slots_)return;
+    slot_count_=dense_slots;
+    std::fill_n(slots_.get(),slot_count_,missing_slot);
+    for(std::size_t index=0;index<entries.size();++index) {
+        const auto offset=entries[index].start-base_;
+        const auto slot=offset>>4;
+        if(slot>=slot_count_)break;
+        if((offset&15u)==0u)slots_[slot]=U32(index);
+    }
+}
+
+FastPageSliceFunction FunctionDispatchIndex::find_range(U32 pc) const noexcept {
+    const auto it=std::upper_bound(entries_.begin(),entries_.end(),pc,
+        [](U32 address,const FunctionDispatchEntry& entry){return address<entry.start;});
+    if(it==entries_.begin())return nullptr;
+    const auto& candidate=*std::prev(it);
+    return pc<candidate.end?candidate.function:nullptr;
 }
 
 } // namespace wr

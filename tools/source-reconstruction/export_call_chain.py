@@ -12,7 +12,8 @@ import sys
 
 import pefile
 
-from export_leaf import decode_leaf, read_code
+from export_leaf import read_code
+from leaf_decode import decode_leaf
 
 
 def relative_target(code, offset, address):

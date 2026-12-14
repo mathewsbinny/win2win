@@ -2,9 +2,11 @@
 #include "win2win/integer.hpp"
 namespace wr {
 using X87Native=void(*)(void*,void*,U32*);
-inline void x87_wait(const Cpu& s) {
-    if((s.fp.get16(2)&~s.fp.get16(0))&0x3fu)throw GuestFault(FaultKind::floating,s.eip,"pending guest x87 exception; SEH delivery is not implemented");
+inline void x87_wait(const FpState& fp, U32 eip) {
+    if ((fp.get16(2) & ~fp.get16(0)) & 0x3fu)
+        throw GuestFault(FaultKind::floating, eip, "pending guest x87 exception; SEH delivery is not implemented");
 }
+inline void x87_wait(const Cpu& s) { x87_wait(s.fp, s.eip); }
 inline void x87_execute(Cpu& s,X87Native native,void* operand,unsigned opcode,bool control=false,bool integer_flags=false,U32 data_address=0,bool has_memory=false) {
     x87_wait(s);
     auto result=s.fp;const auto control_word=s.fp.get16(0);auto flags=s.flags;

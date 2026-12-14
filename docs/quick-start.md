@@ -300,6 +300,12 @@ and fused code can move the machine instruction associated with a line.
 Run the translated program with `--report process.json --guest-symbols path/to/guest-symbols.tsv`
 to include a hash-matched symbol and a bounded EBP-chain stack for caught guest
 faults. `--crash-context` enables the same diagnostics without a symbol map.
+
+Use `--multithreaded --api-lock-stats --report process.json` to measure wait
+time for serialized API dispatch. The `api_dispatch_lock` object reports
+acquisitions, contended acquisitions, and total and maximum wait time in
+nanoseconds, also grouped by API. It measures entry into serialized dispatch
+and leaves the normal `--play` fast paths enabled.
 The report retains recent API calls. On MSVC Windows builds, single-threaded
 runs also capture main-thread access violations, illegal instructions, and
 integer divide-by-zero exceptions. Native faults report the host exception PC

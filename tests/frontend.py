@@ -1551,9 +1551,11 @@ class Frontend(unittest.TestCase):
         output = self.path/'packed-compare-project'
         self.invoke('project',image,output)
         cpp = (output/'code_page_1025.cpp').read_text()
-        self.assertIn('wr::cmpps(s,wr_cmpps_1,3,2)',cpp)
-        self.assertIn('wr::cmpps(s,m,wr_cmpps_7,3,',cpp)
-        self.assertIn('wr::movmskps(s.fp,3)',cpp)
+        scope = '{wr::FullCpuScope _fc(cpu_out,s);auto& s=cpu_out;'
+        self.assertIn(scope + 'wr::cmpps(s,wr_cmpps_1,3,2)', cpp)
+        self.assertIn(scope + 'wr::cmpps(s,m,wr_cmpps_7,3,', cpp)
+        self.assertIn('wr::movmskps(s.fp,3)', cpp)
+        self.assertEqual(cpp.count(scope), 2)
 
     def test_shuffle_and_segment_selector_emission(self):
         image = make_pe(bytes.fromhex(
@@ -1714,6 +1716,27 @@ class Frontend(unittest.TestCase):
                 self.assertIn('wr::push', text)
                 self.assertIn('wr::pop', text)
 
+    def test_straight_run_stops_before_faulting_register_instruction(self):
+        # Each form can fault without accessing guest memory.
+        for label, instruction, helper in (
+            ('shift', '660fa5d0', 'wr::double_shift('),
+            ('compare', 'f30fc2c101', 'wr::cmpss_op('),
+            ('add', 'f20f7cc1', 'wr::haddps_op('),
+        ):
+            image = make_pe(bytes.fromhex(f'b911000000 31c0 {instruction} 40 c3'))
+            for mode, options, source in (
+                ('page', (), 'code_page_1025.cpp'),
+                ('function', ('--function-lift',), 'fn_group_0.cpp'),
+            ):
+                with self.subTest(form=label, mode=mode):
+                    project = self.path / f'{label}-{mode}'
+                    self.invoke('project', image, project, *options)
+                    text = (project / source).read_text(encoding='utf-8')
+                    guarded = text.split('case 0x401007u:', 1)
+                    self.assertNotIn(helper, guarded[0])
+                    self.assertIn(helper, guarded[1])
+                    self.assertIn('s.eip=0x401007u;last_pc=0x401005u;completed+=2u;', guarded[0])
+
     def test_fast_indirect_calls_share_one_dispatch_cache(self):
         code = bytes.fromhex('bb10104000 ffd3 40 ffd3 c3') + bytes(5) + bytes.fromhex('40 c3')
         project = self.path / 'fast_indirect'
@@ -1752,12 +1775,13 @@ class Frontend(unittest.TestCase):
         self.assertIn('Recompiled"', cmake_txt)
         self.assertIn('/bigobj', cmake_txt)
         self.assertRegex(cmake_txt, r'option\(WIN2WIN_UNITY_BUILD "[^"]*" ON\)')
-        # Verify --fast-x87 lowers fld1/fadd/fstp inline without FullCpuScope/MASM x87_execute
+        # Verify --fast-x87 emits the inline helpers with guarded defaults.
         x87_code = bytes.fromhex('d9e8 d9e8 dec1 d91c24 c3') # fld1; fld1; faddp; fstp [esp]; ret
         x87_proj = self.path / 'fast_x87_proj'
         self.invoke('project', make_pe(x87_code), x87_proj, '--function-lift', '--fast-codegen', '--fast-x87')
         x87_tu = (x87_proj / 'fn_group_0.cpp').read_text(encoding='utf-8')
-        self.assertIn('wr::f87_push(cpu_out.fp,1.0)', x87_tu)
+        self.assertIn('wr::f87_push_constant(s,cpu_out,wr_x87_217_r232,488,true)', x87_tu)
+        self.assertIn('wr::f87_arithmetic_register(s,cpu_out,wr_x87_222_r193,1729,1,0,wr::X87BinaryOperation::add,true);', x87_tu)
         self.assertNotIn('wr::x87_execute', x87_tu)
         self.assertNotIn('FullCpuScope', x87_tu)
         x87_disp = (x87_proj / 'dispatch.cpp').read_text(encoding='utf-8')
@@ -1807,6 +1831,116 @@ class Frontend(unittest.TestCase):
         self.assertFalse((project / 'fn_range_258.cpp').exists())
         self.assertEqual(notes.read_bytes(), b'local notes')
 
+    def test_fast_x87_sign_operations_keep_native_fallback(self):
+        project = self.path / 'fp_sign'
+        self.invoke('project', make_pe(bytes.fromhex('31c0 40 d9e0 d9e1 c3')), project,
+                    '--function-lift', '--fast-codegen', '--fast-x87')
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('wr::f87_change_sign(s,cpu_out,wr_x87_217_r224,480,false);', source)
+        self.assertIn('wr::f87_change_sign(s,cpu_out,wr_x87_217_r225,481,true);', source)
+        self.assertIn('s.eip=0x401003u;last_pc=0x401002u;completed+=2u;', source)
+        self.assertEqual(source.count('wr::f87_change_sign('), 2)
+
+    def test_fast_x87_register_moves_keep_native_fallback(self):
+        project = self.path / 'fp_register_moves'
+        self.invoke('project', make_pe(bytes.fromhex('d9c1 d9c9 ddd1 ddd9 c3')), project,
+                    '--function-lift', '--fast-codegen', '--fast-x87')
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        for move in ('duplicate', 'exchange', 'store', 'store_pop'):
+            self.assertIn('wr::X87RegisterMove::' + move + ');', source)
+        self.assertEqual(source.count('wr::f87_move_register('), 4)
+        self.assertNotIn('wr::f87_get(', source)
+
+    def test_fast_x87_register_comparison_forms(self):
+        project = self.path / 'fp_register_comparison'
+        code = bytes.fromhex('d0c8 d8d1 d8da dae9 ded9 dbe9 dbf2 dfe9 dff2 c3')
+        self.invoke('project', make_pe(code), project,
+                    '--function-lift', '--fast-codegen', '--fast-x87')
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        for native, opcode, index, pops, flags in (
+            ('216_r209', 209, 1, 0, 'false'), ('216_r218', 218, 2, 1, 'false'),
+            ('218_r233', 745, 1, 2, 'false'), ('222_r217', 1753, 1, 2, 'false'),
+            ('219_r233', 1001, 1, 0, 'true'), ('219_r242', 1010, 2, 0, 'true'),
+            ('223_r233', 2025, 1, 1, 'true'), ('223_r242', 2034, 2, 1, 'true'),
+        ):
+            self.assertIn(
+                f'wr::f87_compare_register(s,cpu_out,wr_x87_{native},{opcode},{index},{pops},{flags});',
+                source)
+        self.assertNotIn('wr::f87_get(', source)
+
+    def test_fast_x87_memory_comparison_forms(self):
+        project = self.path / 'fp_memory_comparison'
+        code = bytes.fromhex('d810 d818 dc10 dc18 de10 de18 da10 da18 c3')
+        self.invoke('project', make_pe(code), project,
+                    '--function-lift', '--fast-codegen', '--fast-x87')
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        for fmt, opcode in (('float32', 216), ('float64', 220), ('int16', 222), ('int32', 218)):
+            for pop in (False, True):
+                modrm = 24 if pop else 16
+                digit = 3 if pop else 2
+                operation = ((opcode & 7) << 8) | modrm
+                self.assertRegex(
+                    source,
+                    rf'wr::f87_compare_memory<wr::X87CompareOperand::{fmt}>'
+                    rf'\(s,cpu_out,m,wr_x87_{opcode}_m{digit},{operation},[^;]+,{str(pop).lower()}\);')
+        self.assertNotIn('wr::f87_get(', source)
+
+    def test_fast_x87_memory_load_formats(self):
+        project = self.path / 'fp_memory_loads'
+        code = bytes.fromhex('d900 dd00 db28 df00 db00 df28 d9ee d9e8 c3')
+        self.invoke('project', make_pe(code), project,
+                    '--function-lift', '--fast-codegen', '--fast-x87')
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        for fmt, native, opcode in (
+            ('float32', '217_m0', 256), ('float64', '221_m0', 1280), ('float80', '219_m5', 808),
+            ('int16', '223_m0', 1792), ('int32', '219_m0', 768), ('int64', '223_m5', 1832),
+        ):
+            self.assertIn(
+                f'wr::f87_load_memory<wr::X87MemoryFormat::{fmt}>(s,cpu_out,m,wr_x87_{native},{opcode},',
+                source)
+        self.assertIn('wr::f87_push_constant(s,cpu_out,wr_x87_217_r238,494,false);', source)
+        self.assertIn('wr::f87_push_constant(s,cpu_out,wr_x87_217_r232,488,true);', source)
+
+    def test_fast_x87_memory_store_formats(self):
+        project = self.path / 'fp_memory_stores'
+        code = bytes.fromhex('d910 d918 dd10 dd18 db38 df10 df18 db10 db18 df38 c3')
+        self.invoke('project', make_pe(code), project,
+                    '--function-lift', '--fast-codegen', '--fast-x87')
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        for fmt, native, opcode, pop in (
+            ('float32', '217_m2', 272, 'false'), ('float32', '217_m3', 280, 'true'),
+            ('float64', '221_m2', 1296, 'false'), ('float64', '221_m3', 1304, 'true'),
+            ('float80', '219_m7', 824, 'true'),
+            ('int16', '223_m2', 1808, 'false'), ('int16', '223_m3', 1816, 'true'),
+            ('int32', '219_m2', 784, 'false'), ('int32', '219_m3', 792, 'true'),
+            ('int64', '223_m7', 1848, 'true'),
+        ):
+            self.assertRegex(
+                source,
+                rf'wr::f87_store_memory<wr::X87MemoryFormat::{fmt}>'
+                rf'[(]s,cpu_out,m,wr_x87_{native},{opcode},[^;]+,{pop}[)];')
+        self.assertNotIn('wr::f87_get(', source)
+
+    def test_fast_x87_memory_arithmetic_and_waiting_operations(self):
+        project = self.path / 'fp_memory_arithmetic'
+        code = bytes.fromhex('d800 d808 d820 d828 d830 d838 dc00 de00 da00 d9fa d9d0 c3')
+        self.invoke('project', make_pe(code), project,
+                    '--function-lift', '--fast-codegen', '--fast-x87')
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        for modrm, operation in (
+            (0, 'add'), (1, 'multiply'), (4, 'subtract'), (5, 'reverse_subtract'),
+            (6, 'divide'), (7, 'reverse_divide'),
+        ):
+            self.assertRegex(source, rf'f87_arithmetic_memory<wr::X87MemoryFormat::float32>'
+                             rf'[(]s,cpu_out,m,wr_x87_216_m{modrm},{modrm * 8},'
+                             rf'[^;]+,wr::X87BinaryOperation::{operation}[)];')
+        for fmt in ('float64', 'int16', 'int32'):
+            self.assertIn(f'f87_arithmetic_memory<wr::X87MemoryFormat::{fmt}>', source)
+        self.assertIn('wr::f87_square_root(s,cpu_out,wr_x87_217_r250,506);', source)
+        self.assertIn('wr::x87_execute(s,wr_x87_217_r208,nullptr,464,false,false);', source)
+        self.assertNotIn('wr::f87_get(', source)
+        self.assertNotIn('std::sqrt(', source)
+
     def test_selective_fast_x87_keeps_callee_exact(self):
         # Entry loads 1, calls a second x87 function, and returns.
         image = make_pe(bytes.fromhex('d9e8 e801000000 c3 d9e8 dec1 c3'))
@@ -1815,7 +1949,7 @@ class Frontend(unittest.TestCase):
                     '--fast-x87-entry', '0x401000')
         tu = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
         entry, callee = tu.split('void fn_401008(', 1)
-        self.assertIn('wr::f87_push(cpu_out.fp,1.0)', entry)
+        self.assertIn('wr::f87_push_constant(s,cpu_out,wr_x87_217_r232,488,true)', entry)
         self.assertNotIn('wr::x87_execute', entry)
         self.assertIn('wr::x87_execute', callee)
         self.assertNotIn('wr::f87_push', callee)
@@ -1826,6 +1960,6 @@ class Frontend(unittest.TestCase):
                     '--fast-x87-entry', '0x401000', '--hot-block', '0x401000')
         hot = (hot_project / 'hot_blocks.cpp').read_text(encoding='utf-8')
         self.assertIn('auto& cpu_out=s;', hot)
-        self.assertIn('wr::f87_push(cpu_out.fp,1.0)', hot)
+        self.assertIn('wr::f87_push_constant(s,cpu_out,wr_x87_217_r232,488,true)', hot)
 
 if __name__=='__main__': unittest.main(verbosity=2)

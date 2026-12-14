@@ -12,6 +12,29 @@ extern "C" __declspec(dllimport) void write_executable_byte(wr::Memory&, wr::U32
 template<class F> void fault(wr::FaultKind kind,F&& fn){bool caught=false;try{fn();}catch(const wr::GuestFault& e){CHECK(e.kind==kind);caught=true;}CHECK(caught);}
 int main(){try{
     using namespace wr;
+    {
+        const auto first=+[](FastCpu& cpu,Cpu&,FlatMem&,Memory&,std::uint64_t&,PageSliceRun&) { cpu.r[EAX]=1; };
+        const auto second=+[](FastCpu& cpu,Cpu&,FlatMem&,Memory&,std::uint64_t&,PageSliceRun&) { cpu.r[EAX]=2; };
+        const std::array table{
+            FunctionDispatchEntry{0x401000,0x401008,first},
+            FunctionDispatchEntry{0x401010,0x401013,second},
+            FunctionDispatchEntry{0x401021,0x401034,first},
+            FunctionDispatchEntry{0x43fff00,0x43fff04,second}
+        };
+        const FunctionDispatchIndex index(table);
+        CHECK(index.lookup(0x400fff)==nullptr);
+        CHECK(index.lookup(0x401000)==first);
+        CHECK(index.lookup(0x401007)==first);
+        CHECK(index.lookup(0x401008)==nullptr);
+        CHECK(index.lookup(0x401010)==second);
+        CHECK(index.lookup(0x401020)==nullptr);
+        CHECK(index.lookup(0x401021)==first);
+        CHECK(index.lookup(0x401030)==first);
+        CHECK(index.lookup(0x43fff00)==second);
+        CHECK(index.lookup(0x43fff04)==nullptr);
+        const FunctionDispatchIndex empty({});
+        CHECK(empty.lookup(0x401000)==nullptr);
+    }
     Memory m;m.reserve(0x10000,0x3000);
     fault(FaultKind::memory,[&]{m.load(0x10000,8);});
     m.commit(0x10000,0x2000,Memory::Read|Memory::Write);CHECK(m.load(0x10000,32)==0);

@@ -145,3 +145,48 @@ fn refuses_an_evidence_output_that_aliases_the_input_image() {
     assert_eq!(fs::read(&fixture.image).unwrap(), before);
     assert!(!fixture.file("proposed.json").exists());
 }
+
+#[test]
+fn rejects_inconsistent_isolated_evidence() {
+    let fixture = Fixture::new();
+    let reports = [
+        (
+            0x401100,
+            json!({"entry": 0x401104, "admitted_instructions": 1, "supported_instruction_forms": 1}),
+            "isolated entry mismatch",
+        ),
+        (0x401200, json!({}), "invalid coverage instruction counts"),
+        (
+            0x401300,
+            json!({"admitted_instructions": 2, "supported_instruction_forms": 2}),
+            "CFG and coverage instruction counts differ",
+        ),
+        (
+            0x401400,
+            json!({"images": null, "admitted_instructions": 1, "supported_instruction_forms": 1}),
+            "coverage image identity mismatch",
+        ),
+    ];
+    write_json(
+        &fixture.file("candidates.json"),
+        &json!(reports.iter().map(|(va, _, _)| va).collect::<Vec<_>>()),
+    );
+    for (va, mut coverage, _) in reports.clone() {
+        write_json(
+            &fixture.file(&format!("evidence/{va:08x}.cfg.json")),
+            &json!({"schema": "win2win.cfg.v1", "entry": va, "instructions": [{"address": va}]}),
+        );
+        coverage["schema"] = json!("win2win.coverage.v1");
+        write_json(
+            &fixture.file(&format!("evidence/{va:08x}.coverage.json")),
+            &coverage,
+        );
+    }
+    let output = fixture.run(&[]);
+    assert!(output.status.success());
+    let report = fixture.json("report.json");
+    assert_eq!(report["accepted_count"], 0);
+    for (index, (_, _, reason)) in reports.iter().enumerate() {
+        assert_eq!(report["results"][index]["reasons"], json!([reason]));
+    }
+}

@@ -326,22 +326,40 @@ fn validate(va: u32, image: &Image, cfg: &Value, coverage: &Value) -> Vec<&'stat
             reasons.push("CFG image layout mismatch");
         }
     }
-    if let Some(images) = coverage["images"].as_array() {
-        if !images
-            .iter()
-            .any(|row| row["input_sha256"] == image.sha256 && row["size"] == image.size)
-        {
+    if let Some(images) = coverage.get("images") {
+        if !images.as_array().is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row["input_sha256"] == image.sha256
+                    && row["base"] == image.base
+                    && row["size"] == image.size
+            })
+        }) {
             reasons.push("coverage image identity mismatch");
         }
     }
-    if !cfg["instructions"]
-        .as_array()
-        .is_some_and(|rows| rows.iter().any(|row| row["address"] == va))
+    if [cfg, coverage]
+        .iter()
+        .any(|report| report.get("entry").is_some_and(|entry| *entry != va))
     {
+        reasons.push("isolated entry mismatch");
+    }
+    let instructions = cfg["instructions"].as_array();
+    if !instructions.is_some_and(|rows| rows.iter().any(|row| row["address"] == va)) {
         reasons.push("candidate entry was not admitted");
     }
-    if coverage["supported_instruction_forms"] != coverage["admitted_instructions"] {
-        reasons.push("not every admitted instruction is supported");
+    match (
+        coverage["admitted_instructions"].as_u64(),
+        coverage["supported_instruction_forms"].as_u64(),
+    ) {
+        (Some(count), Some(supported)) if count > 0 && supported <= count => {
+            if count != instructions.map_or(0, Vec::len) as u64 {
+                reasons.push("CFG and coverage instruction counts differ");
+            }
+            if supported != count {
+                reasons.push("not every admitted instruction is supported");
+            }
+        }
+        _ => reasons.push("invalid coverage instruction counts"),
     }
     reasons
 }
@@ -363,7 +381,12 @@ fn validate_candidate(
     if !cfg.is_file() || !coverage.is_file() {
         return Err("isolated CFG/coverage evidence is missing".into());
     }
-    let reasons = validate(va, image, &read_json(&cfg)?, &read_json(&coverage)?);
+    let cfg_report = read_json(&cfg)?;
+    let coverage_report = read_json(&coverage)?;
+    if !cfg_report.is_object() || !coverage_report.is_object() {
+        return Err("CFG and coverage evidence must be JSON objects".into());
+    }
+    let reasons = validate(va, image, &cfg_report, &coverage_report);
     let accepted = reasons.is_empty() && successful;
     result["cfg"] = json!(path_text(&cfg));
     result["coverage"] = json!(path_text(&coverage));
