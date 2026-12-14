@@ -131,3 +131,40 @@ python -B "$tools/export_call_chain.py" --input $fixtureExe --entry $entry `
 ```
 
 The original and rebuilt programs should return zero and print four worker attach events before release and four detach events after joining. The process startup marker is `1f2e3d4c`. The main thread and each worker report `12340020 12340021`. The exporter preserves callback order and rejects a combined export if nonzero bytes remain in the initialized TLS template outside the recovered slots.
+
+
+## Verify recovered x86 with an authored Win32 executable
+
+Run from an MSVC x86 developer shell with `pefile` and `capstone` installed.
+Set `$win2win` to the built Win2Win executable and `$check` to a new directory.
+
+```powershell
+python -B "$tools/verify_matching_pe.py" --tool $win2win --out $check
+```
+
+The fixture checks linked function bytes and relocation records, then compares
+the complete PE and runs both executables. It exercises the Win32 loader,
+TLS, imports, and SEH, as well as ordered receiver and x87 copies with
+overlapping inputs, SSE scalar broadcasts, and masked predicates.
+
+## Plan and verify indexed routines
+
+`plan_image.py` records one disposition per indexed entry. Supply
+`--graph-pcs` and `--graph-pcs-sha256` to tie entries to a pinned graph.
+Use `--batch-size` and `--verify-linked` to emit Win32 batches and compare
+linked routine bodies. `--verified-ledger` reuses previous image-, index-,
+and graph-bound evidence. `--allow-fixed-addresses` opts into candidates
+that require their original data virtual addresses.
+
+`plan_shared_blockers.py` ranks unresolved shared callees and merges verified
+body receipts with `--verified-out`. `rank_unverified_leaf_shapes.py` groups
+unpinned or unresolved work into explicit dispositions and ranks the admitted
+leaf shapes. The index, observed dispatch, bytes, and behavior have separate
+evidence requirements.
+
+`run_reconstruction_batch.py` runs a set of local JSON evidence and replay
+recipes. It tracks behavioral differences, function bytes, relocations and
+whole-file identity separately. Use `--cache-dir` to reuse hash-verified
+outputs and CFG scans. Set `coverage_baseline` in a recipe to compare its
+coverage against an older snapshot and reject lost pinned boundaries or edges.
+Failed comparisons retain a replay bundle under the batch output directory.

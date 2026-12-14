@@ -267,35 +267,80 @@ def inspect_routine(pe, address, imports, relocations, tls):
     return {"kind": "constant", "value": operand, "x86_bytes": body.hex()}, ()
 
 
-def recover_chain(pe, entries, tls):
+def recover_chain(pe, entries, tls, *, pe_entry=None):
     routines, visiting = {}, set()
     imports = read_imports(pe)
     relocations = read_relocations(pe)
+
+    def import_at(address):
+        from startup_flow import LOCAL_OUTPUT_IMPORTS
+
+        dll, symbol = imports.get(address, (b"", None))
+        api = symbol.decode("ascii", errors="replace") if symbol else ""
+        scalar_apis = IMPORT_APIS | {"GetCurrentProcessId", "GetCurrentThreadId", "GetTickCount"}
+        if dll != b"kernel32.dll" or api not in scalar_apis | {"ExitProcess"} | LOCAL_OUTPUT_IMPORTS.keys():
+            raise ValueError(f"{address:#x}: unsupported IAT call ({dll!r}, {symbol!r})")
+        return (int(api == "ExitProcess" or api in LOCAL_OUTPUT_IMPORTS), "stdcall", api == "ExitProcess"), api
+
+    def data_at(address):
+        return read_data_cell(pe, address, relocations)
+
+    def check_relocation(start, end, allowed):
+        base = pe.OPTIONAL_HEADER.ImageBase
+        rva = start - base
+        index = bisect_left(relocations, (rva - 7, 0))
+        for position in range(index, len(relocations)):
+            offset, kind = relocations[position]
+            address = base + offset
+            if address >= end:
+                break
+            width = 4 if kind == 3 else 8
+            if address + width <= start:
+                continue
+            if address != allowed or kind != 3 or address + 4 > end:
+                raise ValueError(f"{start:#x}: unmodeled relocation overlaps a decoded instruction")
 
     def visit(address):
         if address in visiting:
             raise ValueError(f"{address:#x}: recursive call or branch")
         if address in routines:
-            return
+            return signature(routines[address])
         if len(routines) + len(visiting) >= 256:
             raise ValueError("reachable routine count exceeds 256")
         visiting.add(address)
-        routine, targets = inspect_routine(pe, address, imports, relocations, tls)
-        for target in targets:
-            visit(target)
+        try:
+            if address == pe_entry:
+                raise ValueError("decode from PE entry")
+            routine, targets = inspect_routine(pe, address, imports, relocations, tls)
+        except ValueError:
+            if pe_entry is None:
+                raise
+            from startup_flow import recover_flow
+            routine = recover_flow(pe, address, visit, import_at, data_at, check_relocation,
+                                   entry_point=address == pe_entry)
+        else:
+            for target in targets:
+                if visit(target)[0]:
+                    raise ValueError(f"{address:#x}: zero-argument pattern calls a function with arguments")
         visiting.remove(address)
         routines[address] = routine
+        return signature(routine)
+
+    def signature(routine):
+        return routine.get("arity", 0), routine.get("convention", "cdecl"), routine.get("noreturn", False)
 
     for entry in entries:
         visit(entry)
-    ordered = sorted(routines)
-    for left, right in zip(ordered, ordered[1:]):
-        if left + len(routines[left]["x86_bytes"]) // 2 > right:
-            raise ValueError(f"{right:#x}: target overlaps another recovered routine")
+    ranges = sorted((row["va"], row["va"] + len(row["bytes"]) // 2)
+                    for address, routine in routines.items()
+                    for row in routine.get("instructions", ({"va": address, "bytes": routine["x86_bytes"]},)))
+    for (_, end), (start, _) in zip(ranges, ranges[1:]):
+        if end > start:
+            raise ValueError(f"{start:#x}: target overlaps another recovered routine")
     return routines
 
 
-def emit(out, routines, entry, image_hash, startup, exports):
+def emit(out, routines, entry, image_hash, startup, exports, *, pe_entry=False):
     source = ["#include <cstdint>", "#include <windows.h>", "",
               'static_assert(sizeof(void*) == 4, "Compile this source project as Win32");', ""]
     globals_by_address = {}
@@ -335,6 +380,22 @@ def emit(out, routines, entry, image_hash, startup, exports):
     # The recovered routines are ordered with callees before callers.
     for address, routine in routines.items():
         statements = []
+        if routine["kind"] == "decoded-flow":
+            parameters = ", ".join(f"std::uint32_t arg{i}" for i in range(routine["arity"]))
+            name = "recovered_pe_entry" if pe_entry and address == entry else f"fn_{address:08x}"
+            result = "void" if routine["noreturn"] else "std::uint32_t"
+            source.append(f'extern "C" __declspec(noinline) {result} __{routine["convention"]} {name}({parameters}) {{')
+            source.append("    std::uint32_t eax = 0, ebx = 0, esi = 0, edi = 0;")
+            source.append("    bool zero = false;")
+            if routine["slots"]:
+                source.append(f'    std::uint32_t slots[{routine["slots"]}]{{}};')
+            if routine["locals"]:
+                source.append(f'    std::uint32_t locals[{routine["locals"]}]{{}};')
+            source.append(f"    goto loc_{address:08x};")
+            for row in routine["instructions"]:
+                source.extend([f'loc_{row["va"]:08x}:', *(f"    {line}" for line in row["statements"])])
+            source.extend(["}", ""])
+            continue
         if routine["kind"] == "constant":
             expression = f"{routine['value']:#010x}u"
         elif routine["kind"] == "import":
@@ -359,13 +420,14 @@ def emit(out, routines, entry, image_hash, startup, exports):
         else:
             expression = (f"fn_{routine['test_va']:08x}() == 0 ? "
                           f"fn_{routine['zero_va']:08x}() : fn_{routine['nonzero_va']:08x}()")
-        source.extend([f"static __declspec(noinline) std::uint32_t fn_{address:08x}() {{",
+        linkage = 'extern "C"' if pe_entry else "static"
+        source.extend([f"{linkage} __declspec(noinline) std::uint32_t fn_{address:08x}() {{",
                        *statements, f"    return {expression};", "}", ""])
     if exports:
         for name, address in exports.items():
             source.extend([f'extern "C" std::uint32_t {name}() {{',
                            f"    return fn_{address:08x}();", "}", ""])
-    else:
+    elif not pe_entry:
         source.extend(["int main() {", f"    ::ExitProcess(fn_{entry:08x}());", "}", ""])
     out.mkdir(parents=True, exist_ok=False)
     (out / "program.cpp").write_text("\n".join(source), encoding="utf-8")
@@ -385,7 +447,7 @@ def emit(out, routines, entry, image_hash, startup, exports):
         write_startup(out, startup, declaration, globals_by_address)
         sources.append("program_tls.cpp")
     report = {"sources": sources, "tls_callbacks": startup, "schema": "win2win.win32-call-chain.v1", "image_sha256": image_hash,
-              "entry_va": entry, "exports": exports,
+              "entry_va": entry, "pe_entry": pe_entry, "exports": exports,
               "data": [globals_by_address[address] for address in addresses],
               "routines": [
                   {"original_va": address, **routine} for address, routine in routines.items()
@@ -397,8 +459,10 @@ def emit(out, routines, entry, image_hash, startup, exports):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, required=True)
-    parser.add_argument("--entry", type=lambda value: int(value, 0), required=True,
+    entry_options = parser.add_mutually_exclusive_group(required=True)
+    entry_options.add_argument("--entry", type=lambda value: int(value, 0),
                         help="preferred VA of the explicitly selected zero-argument routine")
+    entry_options.add_argument("--pe-entry", action="store_true", help="decode from the input PE entry point")
     parser.add_argument("--out", type=Path, required=True, help="new project directory")
     parser.add_argument("--build", action="store_true", help="build a Win32 executable using MSVC")
     parser.add_argument("--startup-tls", action="store_true",
@@ -412,6 +476,8 @@ def main():
         parser.error("--driver requires --build")
     if args.export and not args.driver:
         parser.error("--export requires --driver")
+    if args.pe_entry and args.driver:
+        parser.error("--pe-entry supplies the rebuilt PE entry and cannot use a driver")
     try:
         exports = {"recovered_entry": args.entry} if args.driver else {}
         for declaration in args.export:
@@ -425,15 +491,18 @@ def main():
             if pe.FILE_HEADER.Machine != 0x14c or pe.OPTIONAL_HEADER.Magic != 0x10b:
                 raise ValueError("expected i386 PE32")
             tls = read_tls_directory(pe)
-            routines = recover_chain(pe, (args.entry, *exports.values()), tls)
-            startup = recover_startup(pe, tls, routines) if args.startup_tls else []
-        sources = emit(args.out, routines, args.entry, hashlib.sha256(image).hexdigest(), startup, exports)
+            entry = pe.OPTIONAL_HEADER.ImageBase + pe.OPTIONAL_HEADER.AddressOfEntryPoint if args.pe_entry else args.entry
+            routines = recover_chain(pe, (entry, *exports.values()), tls, pe_entry=entry if args.pe_entry else None)
+            startup = recover_startup(pe, tls, routines) if args.startup_tls or (args.pe_entry and tls) else []
+        sources = emit(args.out, routines, entry, hashlib.sha256(image).hexdigest(), startup, exports,
+                       pe_entry=args.pe_entry)
         if driver:
             sources.append(driver)
         if args.build:
             builder = Path(__file__).with_name("build_win32.py")
+            flags = ["--map", "--entry-symbol", "recovered_pe_entry"] if args.pe_entry else []
             subprocess.run([sys.executable, "-B", builder, *sources,
-                            "--out", args.out / "program.exe"], check=True)
+                            "--out", args.out / "program.exe", *flags], check=True)
     except (OSError, ValueError, pefile.PEFormatError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
     print(f"{len(routines)} recovered routines: {args.out / 'source-manifest.json'}")

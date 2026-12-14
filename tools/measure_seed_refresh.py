@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import struct
 import subprocess
+from time import perf_counter
 
 
 def run(*argv):
@@ -45,9 +46,12 @@ def main():
                         help="Set the entry RVA in a private PE32 copy and restrict discovery to that entry")
     parser.add_argument("--pcs", type=Path, help="Pinned little-endian full-graph instruction addresses")
     parser.add_argument("--pcs-sha256")
+    parser.add_argument("--max-rebuilt-cpp-objects", type=int)
     args = parser.parse_args()
     if bool(args.pcs) != bool(args.pcs_sha256):
         parser.error("--pcs and --pcs-sha256 must be used together")
+    if args.max_rebuilt_cpp_objects is not None and args.max_rebuilt_cpp_objects < 0:
+        parser.error("expected a nonnegative object rebuild budget")
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     generated = out / "generated"
@@ -111,7 +115,9 @@ def main():
                  f"-DCMAKE_MAKE_PROGRAM={args.ninja}", "-DCMAKE_BUILD_TYPE=Release",
                  "-DCMAKE_TRY_COMPILE_CONFIGURATION=Release"]
     run(*configure)
+    started = perf_counter()
     initial = run(args.ninja, "-C", build, "-j", "2")
+    initial_seconds = perf_counter() - started
     first = inventory(generated)
     run(args.tool, "project", image, generated, *flags, "--refresh-project", "--seed", seed)
     second = inventory(generated)
@@ -119,21 +125,33 @@ def main():
     if not manifest["incremental_layout"]:
         raise RuntimeError("expected a project with stable function groups")
     run(*configure)
+    started = perf_counter()
     rebuild = run(args.ninja, "-C", build, "-j", "2")
+    rebuild_seconds = perf_counter() - started
+    compiled = cpp_actions(rebuild)
+    unchanged = sorted(name for name in first if first[name] == second.get(name))
+    redundant = [value for value in compiled if Path(value).stem in unchanged]
+    within_budget = args.max_rebuilt_cpp_objects is None or len(compiled) <= args.max_rebuilt_cpp_objects
     report = {
         "probe_entry": hex(args.probe_entry) if args.probe_entry is not None else None, "seed": seed,
         "original_image_sha256": original_sha256,
         "before_pcs": len(before_graph[0]), "after_pcs": len(after_graph[0]),
         "pc_pin_sha256": args.pcs_sha256, "preserved_baseline_graph": True,
         "initial_cpp_objects": cpp_actions(initial),
-        "rebuilt_cpp_objects": cpp_actions(rebuild),
-        "unchanged_sources": sorted(name for name in first if first[name] == second.get(name)),
+        "rebuilt_cpp_objects": compiled,
+        "initial_ninja_seconds": initial_seconds,
+        "refresh_ninja_seconds": rebuild_seconds,
+        "max_rebuilt_cpp_objects": args.max_rebuilt_cpp_objects,
+        "within_object_budget": within_budget,
+        "compiled_unchanged_sources": redundant,
+        "unchanged_sources": unchanged,
         "added_sources": sorted(second.keys() - first.keys()),
         "changed_sources": sorted(name for name in first.keys() & second.keys() if first[name] != second[name]),
     }
     (out / "seed-refresh.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2))
+    return 0 if within_budget else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

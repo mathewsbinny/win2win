@@ -31,3 +31,19 @@ range while keeping interior basic-block and tail-call evidence available.
 Run the command once per executable or DLL. Image SHA-256 and preferred PE base
 keep rows stable across ASLR-relocated native traces; downstream tooling can
 join module indexes by `(image_sha256, rva)`.
+
+## Admit an observed standalone leaf
+
+Use the source-reconstruction tool promote_observed_leaf_entries.py with a
+review receipt from the pointer-publication audit and the retained traces.
+The tool rechecks each trace's hash and image identity, confirms the
+indirect call and both pinned endpoints, and verifies that the destination
+is a self-contained leaf. Forward conditional arms are eligible when every
+edge is pinned and no edge from outside the body reaches its interior.
+An incoming non-call edge to the entry, byte overlap, or unsupported
+instruction keeps the entry out of the derived index.
+
+The original index and full graph remain the reference artifacts. The
+derived index keeps every existing row and adds only the verified leaf
+entries. Dispatch ownership and byte-exact x86 reconstruction are verified
+separately.

@@ -1,6 +1,7 @@
 """Build a supplied reconstruction and its replay driver as a Win32 PE."""
 import argparse
 from pathlib import Path
+import re
 import struct
 import subprocess
 
@@ -20,6 +21,10 @@ def main():
     parser.add_argument("sources", nargs="+", type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--map", action="store_true", help="emit a linker map with Win32 function addresses")
+    parser.add_argument("--entry-symbol", help="use a custom Win32 PE entry instead of the CRT startup")
+    parser.add_argument("--deterministic", action="store_true", help="link without a wall-clock PE timestamp")
+    parser.add_argument("--fixed-base", type=lambda value: int(value, 0),
+                        help="link a fixture PE at the supplied preferred base without base relocations")
     args = parser.parse_args()
     output = args.out.resolve()
     sources = [str(path.resolve(strict=True)) for path in args.sources]
@@ -27,11 +32,23 @@ def main():
     if output.exists():
         parser.error("use a new executable path")
     link_flags = ["/MACHINE:X86"]
+    if args.fixed_base is not None:
+        if not 0x10000 <= args.fixed_base < 0x80000000 or args.fixed_base % 0x10000:
+            parser.error("--fixed-base must be a 64 KiB-aligned Win32 image address")
+        link_flags.extend([f"/BASE:{args.fixed_base:#x}", "/FIXED", "/DYNAMICBASE:NO"])
+    if args.deterministic:
+        link_flags.extend(("/Brepro", "/INCREMENTAL:NO"))
+    if args.entry_symbol:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", args.entry_symbol):
+            parser.error("invalid entry symbol")
+        link_flags.extend(["/ENTRY:" + args.entry_symbol, "/SUBSYSTEM:CONSOLE", "kernel32.lib"])
     if args.map:
         map_file = output.with_suffix(".map")
         if map_file.exists():
             parser.error("use a new linker map path")
-        link_flags.extend(["/MAP:" + str(map_file), "/INCREMENTAL:NO", "/OPT:NOICF", "/OPT:NOREF"])
+        link_flags.extend(["/MAP:" + str(map_file), "/OPT:NOICF", "/OPT:NOREF"])
+        if not args.deterministic:
+            link_flags.append("/INCREMENTAL:NO")
     subprocess.run(["cl.exe", "/nologo", "/MD", "/O2", "/EHsc", "/std:c++20",
                     *sources, "/Fe:" + str(output), "/link", *link_flags],
                    cwd=output.parent, check=True)
