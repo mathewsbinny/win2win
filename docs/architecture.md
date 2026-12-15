@@ -56,6 +56,12 @@ Win2Win's test suite and the generated runner's differential mode require
 tracking. The emitter's flag-state helpers require generated runtime ABI
 2. Regenerate ABI 1 projects to build with this runtime.
 
+Fast function lifting can elide a comparison flag update when both branch
+paths overwrite those flags within the same verified slice. The emitter
+checks the local paths for flag readers and faulting instructions. If the
+remaining budget or slice limit is too short, it executes the ordinary
+instruction cases and publishes flags at each observable stop.
+
 The two MSVC PGO options are mutually exclusive. A selected PGO mode
 applies to the generated executable and every generated DLL shard.
 

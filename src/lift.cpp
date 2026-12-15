@@ -104,6 +104,44 @@ bool reads_status_flags(const Instruction& instruction) {
     }
 }
 
+// Compare masked operands directly when the next instruction branches on
+// the result and both paths overwrite the arithmetic flags before exit.
+std::optional<std::string> compare_predicate(const Instruction& instruction,
+                                             const BranchCondition& branch) {
+    const auto mnemonic=instruction.decoded.mnemonic;
+    if((mnemonic!=ZYDIS_MNEMONIC_CMP && mnemonic!=ZYDIS_MNEMONIC_TEST) ||
+       branch.decrement_width)return std::nullopt;
+    const auto alu=lift_scalar_alu::lower(instruction,false);
+    const auto left=lift_operands::render_read(*alu.left);
+    const auto right=lift_operands::render_read(*alu.right);
+    const auto width=std::to_string(alu.width);
+    const auto masked=[&](const std::string& operand) {
+        return "("+operand+"&wr::mask("+width+"))";
+    };
+    if(mnemonic==ZYDIS_MNEMONIC_TEST) {
+        const auto result=masked("("+left+"&"+right+")");
+        if(branch.predicate==BranchPredicate::zero)return result+"==0";
+        if(branch.predicate==BranchPredicate::nonzero)return result+"!=0";
+        return std::nullopt;
+    }
+    const auto signed_operand=[&](const std::string& operand) {
+        return "wr::signed_value("+operand+","+width+")";
+    };
+    switch(branch.predicate) {
+    case BranchPredicate::zero: return masked(left)+"=="+masked(right);
+    case BranchPredicate::nonzero: return masked(left)+"!="+masked(right);
+    case BranchPredicate::below: return masked(left)+"<"+masked(right);
+    case BranchPredicate::not_below: return masked(left)+">="+masked(right);
+    case BranchPredicate::below_or_equal: return masked(left)+"<="+masked(right);
+    case BranchPredicate::above: return masked(left)+">"+masked(right);
+    case BranchPredicate::less: return signed_operand(left)+"<"+signed_operand(right);
+    case BranchPredicate::greater_or_equal: return signed_operand(left)+">="+signed_operand(right);
+    case BranchPredicate::less_or_equal: return signed_operand(left)+"<="+signed_operand(right);
+    case BranchPredicate::greater: return signed_operand(left)+">"+signed_operand(right);
+    default: return std::nullopt;
+    }
+}
+
 std::optional<std::string> omit_status_flags(const Instruction& instruction) {
     using lift_scalar_alu::Flags;
     if(!overwrites_status_flags(instruction) &&
@@ -692,31 +730,75 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         out<<"if(taken){"<<(contains(taken)?"goto "+label_name(taken)+";":"return;")
            <<"}else{"<<(contains(fallthrough)?"goto "+label_name(fallthrough)+";":"return;")<<"}\n}\n";
     };
-    const auto emit_flags_across_jump=[&](std::ostream& out,std::size_t index,std::size_t size,
-                                         const auto& instruction_at,const auto& contains) {
+    // Walk the local CFG through nonfaulting, flag-transparent instructions.
+    // A bounded proof keeps loop handling and generated code size predictable.
+    using FlagOverwritePath=std::vector<const PageInsn*>;
+    const auto find_flag_overwrite=[&](Address pc,std::size_t size,const auto& instruction_at,
+                                       const auto& contains) -> FlagOverwritePath {
+        FlagOverwritePath path;
+        constexpr std::size_t max_steps=4;
+        while(path.size()<max_steps && contains(pc)) {
+            std::size_t low=0,high=size;
+            while(low<high) {
+                const auto mid=low+(high-low)/2;
+                if(instruction_at(mid).pc<pc)low=mid+1;
+                else high=mid;
+            }
+            if(low==size)return {};
+            const auto& step=instruction_at(low);
+            if(step.pc!=pc || !is_nonfaulting(step))return {};
+            const auto& inst=graph.instructions.at(pc);
+            if(reads_status_flags(inst))return {};
+            path.push_back(&step);
+            if(step.flow==Flow::normal) {
+                if(overwrites_status_flags(inst))return path;
+                pc=step.next;
+            } else if(step.flow==Flow::jump && step.target) {
+                pc=*step.target;
+            } else return {};
+        }
+        return {};
+    };
+    const auto emit_flag_overwrite_path=[&](std::ostream& out,const FlagOverwritePath& path,
+                                            const auto& contains) {
+        for(const auto* step:path) {
+            out<<"s.eip="<<number(step->pc)<<";";
+            out<<step->effects;
+        }
+        const auto& last=*path.back();
+        out<<"s.eip="<<number(last.next)<<";last_pc="<<number(last.pc)<<";completed+="<<path.size()+2
+           <<"u;if(completed==limit)return;"
+           <<(contains(last.next)?"goto "+label_name(last.next)+";":"return;");
+    };
+    const auto emit_flags_across_branch=[&](std::ostream& out,std::size_t index,std::size_t size,
+                                           const auto& instruction_at,const auto& contains) {
         const auto& first=instruction_at(index);
         if(!project_options.function_lift || !project_options.fast_codegen ||
            !is_nonfaulting_straight(first) || index+1==size)return;
-        const auto& jump=instruction_at(index+1);
-        if(jump.pc!=first.next || jump.flow!=Flow::jump || !jump.target ||
-           !is_nonfaulting(jump) || !contains(*jump.target))return;
-        auto low=std::size_t{0},high=size;
-        while(low<high) {
-            const auto mid=low+(high-low)/2;
-            if(instruction_at(mid).pc<*jump.target)low=mid+1;
-            else high=mid;
-        }
-        if(low==size)return;
-        const auto& target=instruction_at(low);
-        if(target.pc!=*jump.target || !is_nonfaulting_straight(target) ||
-           !overwrites_status_flags(graph.instructions.at(target.pc)))return;
-        const auto effects=omit_status_flags(graph.instructions.at(first.pc));
+        const auto& branch=instruction_at(index+1);
+        if(branch.pc!=first.next || !branch.target || !is_nonfaulting(branch) ||
+           (branch.flow!=Flow::jump && !branch.condition))return;
+        const auto& inst=graph.instructions.at(first.pc);
+        const auto effects=branch.condition?compare_predicate(inst,*branch.condition):omit_status_flags(inst);
         if(!effects)return;
-        // Neither the jump nor the overwrite can fault or observe the old
-        // flags. Budget, code verification and slice limits still apply.
-        begin_group(out,3);
-        out<<*effects<<'\n'<<target.effects;
-        end_group(out,target,3,contains);
+        const auto taken=find_flag_overwrite(*branch.target,size,instruction_at,contains);
+        if(taken.empty())return;
+        if(!branch.condition) {
+            begin_group(out,taken.size()+2);
+            out<<*effects<<'\n';
+            emit_flag_overwrite_path(out,taken,contains);
+            out<<"}\n";
+            return;
+        }
+        const auto fallthrough=find_flag_overwrite(branch.next,size,instruction_at,contains);
+        if(fallthrough.empty())return;
+        const auto max_path=std::max(taken.size(),fallthrough.size());
+        out<<"if(guard.region_current() && completed+"<<max_path+2<<"u<=limit && budget>="<<max_path+1<<"u){\n"
+           <<"if("<<*effects<<"){budget-="<<taken.size()+1<<"u;";
+        emit_flag_overwrite_path(out,taken,contains);
+        out<<"}else{budget-="<<fallthrough.size()+1<<"u;";
+        emit_flag_overwrite_path(out,fallthrough,contains);
+        out<<"}}\n";
     };
     const auto emit_conditional_branch=[&](std::ostream& out,const PageInsn& pi,const auto& contains) {
         if(pi.observes_entry)
@@ -764,7 +846,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             slice.guest_cases.push_back({pi.pc,slice.host_symbol,std::size_t(out.tellp())});
         emit_case_header(out,pi.pc,index,slice.byte_table,record,slice.local_labels.contains(pi.pc),slice.single_case);
         emit_straight_run(out,index,size,instruction_at,contains);
-        emit_flags_across_jump(out,index,size,instruction_at,contains);
+        emit_flags_across_branch(out,index,size,instruction_at,contains);
         if(pi.unsupported)return false;
         if(pi.condition)
             emit_conditional_branch(out,pi,contains);

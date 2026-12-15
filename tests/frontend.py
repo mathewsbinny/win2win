@@ -1968,6 +1968,24 @@ class Frontend(unittest.TestCase):
         self.assertIn('if(s.eip!=0x401009u)return;', helper)
         self.assertNotIn('switch(s.eip)', helper)
 
+    def test_compare_branch_elides_flags_only_when_both_paths_overwrite(self):
+        # cmp al, -1; je taken; nop; sub ecx,ecx; ret; taken: sub edx,edx; ret
+        for label, taken in (('overwrite', '29d2'), ('reads_flags', '11d2')):
+            with self.subTest(taken=taken):
+                project = self.path / label
+                code = bytes.fromhex(f'3cff 7404 90 29c9 c3 {taken} c3')
+                self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen')
+                text = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+                compare = text.split('case 0x401000u:', 1)[1].split('case 0x401002u:', 1)[0]
+                self.assertIn('wr::sub(s,a,b,8)', compare)
+                if label == 'overwrite':
+                    self.assertIn('completed+4u<=limit && budget>=3u', compare)
+                    self.assertIn('&wr::mask(8)', compare)
+                    self.assertIn('completed+=3u', compare)
+                    self.assertIn('completed+=4u', compare)
+                else:
+                    self.assertNotIn('&wr::mask(8)', compare)
+
     def test_experimental_llvm_register_run_keeps_step_fallback(self):
         image = make_pe(bytes.fromhex('b801000000 83c002 83e801 c3'))
         project = self.path / 'llvm_runs'
