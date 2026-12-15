@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -125,6 +126,15 @@ class SeedBatchTests(unittest.TestCase):
             self.assertEqual(seed_batch_command(explicit), [str(explicit.resolve())])
             which.assert_not_called()
             self.assertEqual(seed_batch_command(None), ['installed-validator'])
+        win2win = self.root / 'tool folder' / 'win2win.exe'
+        companion = win2win.with_name(
+            'win2win-seed-batch.exe' if sys.platform == 'win32' else 'win2win-seed-batch')
+        with patch('onboard_target.shutil.which', return_value=str(companion)) as which:
+            self.assertEqual(seed_batch_command(None, win2win=win2win), [str(companion)])
+            which.assert_called_once()
+            self.assertEqual(Path(which.call_args.args[0]), companion)
+        with patch('onboard_target.shutil.which', side_effect=[None, 'installed-validator']):
+            self.assertEqual(seed_batch_command(None, win2win=win2win), ['installed-validator'])
         with patch('onboard_target.shutil.which', return_value=None):
             self.assertEqual(seed_batch_command(None), [sys.executable, str(ROOT / 'tools/compile_seed_batch.py')])
 
@@ -147,4 +157,56 @@ class SeedBatchTests(unittest.TestCase):
         self.assertEqual(Path(row['cfg']), (self.root / 'evidence/a.cfg.json').resolve())
 
 
-if __name__ == '__main__': unittest.main()
+def verify_packaged_validator(win2win: Path) -> None:
+    win2win = win2win.resolve(strict=True)
+    command = seed_batch_command(None, win2win=win2win)
+    assert len(command) == 1 and Path(command[0]).parent == win2win.parent, command
+
+    with tempfile.TemporaryDirectory(prefix='seed batch ') as scratch:
+        root = Path(scratch)
+        image = root / 'game.exe'
+        image.write_bytes(pe32(0x400000, 0x4000, b'game'))
+        profile = root / 'profile.json'
+        profile.write_text(json.dumps({
+            'schema': 'winrecomp.runtime-profile.v1',
+            'sha256': hashlib.sha256(image.read_bytes()).hexdigest(),
+            'seeds': [0x401100],
+        }), encoding='utf-8')
+        candidates = root / 'candidates.txt'
+        candidates.write_text('0x401000\n0x401100\n0x401200\n0x90000000\n', encoding='utf-8')
+        evidence = root / 'evidence'
+        evidence.mkdir()
+        for va, supported in ((0x401000, 1), (0x401200, 0)):
+            (evidence / f'{va:08x}.cfg.json').write_text(json.dumps({
+                'schema': 'win2win.cfg.v1', 'entry': va, 'instructions': [{'address': va, 'size': 1}],
+            }), encoding='utf-8')
+            (evidence / f'{va:08x}.coverage.json').write_text(json.dumps({
+                'schema': 'win2win.coverage.v1', 'entry': va, 'admitted_instructions': 1,
+                'supported_instruction_forms': supported,
+            }), encoding='utf-8')
+        arguments = [
+            '--image', str(image), '--profile', str(profile),
+            '--candidates', str(candidates), '--evidence-dir', str(evidence),
+        ]
+        outcomes = []
+        for name, validator in (('packaged', command),
+                                ('legacy', [sys.executable, str(ROOT / 'tools/compile_seed_batch.py')])):
+            proposed, report = root / f'{name}-profile.json', root / f'{name}-report.json'
+            subprocess.run([
+                *validator, *arguments, '--out-profile', str(proposed), '--report', str(report),
+            ], check=True)
+            proposed_profile = json.loads(proposed.read_text(encoding='utf-8'))
+            decision_report = json.loads(report.read_text(encoding='utf-8'))
+            decisions = [(row['va'], row['status'], row.get('reasons', [])) for row in decision_report['results']]
+            outcomes.append((proposed_profile, decisions))
+        assert outcomes[0] == outcomes[1], outcomes
+        assert outcomes[0][0]['seeds'] == [0x401000, 0x401100], outcomes[0]
+        assert [row[1] for row in outcomes[0][1]] == ['accepted', 'already-present', 'rejected', 'rejected']
+        print('Packaged and legacy validators agree on profile, decisions, and rejection reasons.')
+
+
+if __name__ == '__main__':
+    if len(sys.argv) == 3 and sys.argv[1] == '--packaged-tool':
+        verify_packaged_validator(Path(sys.argv[2]))
+    else:
+        unittest.main()

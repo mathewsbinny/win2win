@@ -5,11 +5,14 @@ entry VAs. It writes a separate profile and report. Each new candidate must
 belong to exactly one supplied PE32 image and must have isolated CFG and
 coverage evidence with no diagnostics, exhausted budget, or unsupported forms.
 
-Onboarding uses an installed `win2win-seed-batch` from PATH. Use
-`--seed-batch-tool` to select a specific build. Python-only installations can
-still use `tools/compile_seed_batch.py`. Keep the compatibility command until
-the supported onboarding packages include the Rust executable. Both validators
-use the same profile and report schemas.
+The Windows `windows-x64-onboarding-tools` CI artifact bundles
+`win2win-seed-batch.exe` beside `win2win.exe`. Keep the executables together
+and select Win2Win with `tools/onboard_target.py sweep --tool`.
+Onboarding selects `--seed-batch-tool` first, then the validator next to
+the selected Win2Win executable, then the validator on PATH. Python-only
+source checkouts use `tools/compile_seed_batch.py` as a compatibility path.
+Both validators use the same profile and report schemas. CI checks that
+the packaged and Python commands agree on a saved-evidence batch.
 
 Fresh coverage reports identify the image and entry. Both validators reject
 an identity or entry mismatch when those fields are present, and require

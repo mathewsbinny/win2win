@@ -185,9 +185,14 @@ def select_hot_blocks(generated_dir: Path, diagnostics_paths: list[Path], limit:
     return results[:limit]
 
 
-def seed_batch_command(tool: Path | None) -> list[str]:
+def seed_batch_command(tool: Path | None, *, win2win: Path | None = None) -> list[str]:
     if tool is not None:
         return [str(tool.resolve(strict=True))]
+    if win2win is not None:
+        name = "win2win-seed-batch.exe" if sys.platform == "win32" else "win2win-seed-batch"
+        sibling = shutil.which(str(win2win.resolve().with_name(name)))
+        if sibling:
+            return [sibling]
     installed = shutil.which("win2win-seed-batch")
     if installed:
         return [installed]
@@ -223,7 +228,7 @@ def main() -> int:
             print(f"--hot-block 0x{entry:08X}  # {length} insns, {samples} samples")
         return 0
 
-    batch_command = seed_batch_command(args.seed_batch_tool)
+    batch_command = seed_batch_command(args.seed_batch_tool, win2win=args.tool)
     image_sha = sha256_file(args.exe)
     profile = load_or_init_profile(args.profile, image_sha)
     save_profile(args.profile, profile)

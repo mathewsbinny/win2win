@@ -89,9 +89,13 @@ verification gate.
   A rebuilt 28-function cohort matched function bytes, relocation records,
   and offline behavior. The authored matching PE also remained byte-identical.
 
-- The onboarding sweep uses the installed Rust seed validator when available.
-  Both validators now require consistent CFG and coverage counts. Fresh
-  coverage reports identify their input image and entry.
+- Windows CI packages the Rust seed validator beside Win2Win, where the
+  onboarding sweep can select it directly. Explicit overrides and PATH still
+  work. Python-only checkouts retain the legacy command. The packaged and
+  legacy commands produced the same proposed profile, seed decisions, and
+  rejection reasons on a saved-evidence batch. Both validators require
+  consistent CFG and coverage counts. Fresh coverage reports identify their
+  input image and entry.
 
 - Guest memory reservation, page mapping, and protection changes live in
   `src/memory_regions.cpp`. Flat-arena setup releases the host reservation
@@ -240,7 +244,7 @@ outstanding requirement.
 | Heavy implementation headers | Partial | Memory region and snapshot work moved into source files. Inline hot paths and several private API implementation headers remain. |
 | Mixed line endings | Addressed | Git attributes define normalized text and Windows script checkout behavior. The source policy checks the Git index. |
 | FP generator drift | Addressed | Both generators use shared recipes and ABI wrappers. CI compares MASM, GAS, and dispatch output for both GAS ABIs. |
-| Mixed-language tooling overlap | Partial | Seed validation checks both implementations and uses Rust when available. Remaining fallback and migration decisions need explicit compatibility checks. |
+| Mixed-language tooling overlap | Addressed | Windows onboarding packages and prefers the Rust validator. CI tests command selection and batch parity. The Python command remains supported for Python-only checkouts. |
 | Generated build weight | Partial | Compact guard, unity-size, and seed refresh measurements are recorded in the boundary audit. The matched checkpoint baseline and Aurora comparison remain open. |
 | MSVC sanitizer configuration | Addressed | CMake enables MSVC AddressSanitizer through the shared sanitizer option. Release ASan runs the verification suite. |
 | API coverage outside BFBC2 | Out of scope | The second full target was removed from this audit. |
