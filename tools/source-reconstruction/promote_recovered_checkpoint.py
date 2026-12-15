@@ -10,7 +10,7 @@ import subprocess
 
 import pefile
 
-from assemble_recovered_project import assemble
+from assemble_recovered_project import compose_checkpoint
 from checkpoint_recipe import OPTIONAL_RECIPE_PATHS, REQUIRED_RECIPE_PATHS
 
 
@@ -130,31 +130,7 @@ def promote(args):
         if report_file.get("batch_passed") is not True:
             raise ValueError("a referenced reconstruction batch did not pass")
         summaries.append({"name": report_file["name"], "sha256": digest(path.read_bytes())})
-    manifest = assemble(args.out, (args.startup, args.c_initializers, args.cpp_initializers, args.game_handoff),
-                        args.platform_initializer, args.lifetime_initializers, args.shared_manager_initializer,
-                        args.clock_initializer, args.object_initializers, args.lookup_initializers, args.pool_initializers,
-                        args.bucket_initializers, args.resource_initializers, args.registry_initializers,
-                        args.composite_initializers, args.copy_registry_initializers, args.release_crc_initializers,
-                        args.image_buffer_initializers, args.config_initializers, args.tree_pool_initializers,
-                        args.record_pool_initializers, args.registry_variants, args.derived_registry,
-                        args.startup_reserve_pool, args.prime_bucket_table, args.inline_registry, args.x87_lifecycle,
-                        args.value_factory_registry, args.startup_triplets, args.base_registry_group,
-                        args.lock_cleanup_startup, args.binding_range_startup, args.mixed_frontier_startup,
-                        args.reset_tree_startup, args.paired_pool_startup, args.registry_math_startup,
-                        args.owned_cell_startup, args.composite_manager_startup, args.ordered_lock_registry_startup,
-                        args.triplet_registry_startup, args.pointer_registry_startup, args.mixed_pool_registry_startup,
-                        args.reference_timer_startup, args.scalar_registry_startup, args.vc80_string_startup,
-                        args.repeat_composite_startup, args.registry_before_lock_startup, args.settings_registry_startup,
-                        args.string_cleanup_startup, args.registry_triplet_frontier, args.game_soot_startup, args.event_handoff,
-                        args.owned_settings_triple, args.event_adjacent_registry,
-                        args.following_pool_startup, args.following_base_rows, args.small_startup_pool, args.post_small_pool, args.post_cleanup_registry,
-                        args.deferred_registry_factory, args.fallback_string_tree, args.nonlinear_registry, args.late_registry_vector, args.token_list_startup, args.after_list_registry, args.simd_defaults_startup, args.after_simd_registry,
-                        args.release_cell_startup, args.between_release_first, args.between_release_second, args.after_release_registry, args.collision_startup, args.before_collision_registry, args.havok_reflection, args.registry_bound_factory,
-                        args.havok_reflection_mixed, args.startup_pools_tls, args.tail_startup_lock, args.havok_reflection_late, args.tail_token_records, args.late_deferred_registry_factory, args.shared_config_factory, args.embedded_image,
-                        args.final_startup_scalars, args.between_lock_registry, args.post_scalar_lock_registry, args.havok_member_lookup, args.alternate_text_factory, args.nested_text_factory, args.startup_records_modes, args.post_three_slot_registry, args.shared_live_registry,
-                        args.late_startup_token_lock, args.post_6330_registry, args.post_6570_registry, args.shared_post_6570_registry, args.token_vector_tail,
-                        args.soot_instance_startup, args.post_6700_split_registry, args.shared_post_6700_registry, args.simd_tls_bridge, args.expanded_havok_reflection, args.expanded_havok_members, args.configuration_factory_runtime,
-                        args.interleaved_havok_reflection, args.expanded_havok_member_storage, args.havok_table_handoff, args.tls_mutable_handoff, args.mixed_type_info_handoff, args.havok_shared_patches, args.ordered_havok_handoff, args.late_havok_publications, args.late_havok_reflection, args.next_havok_mutable, args.next_havok_reflection, args.terrain_havok_handoff, args.terrain_havok_reflection, args.inherited_havok_members, args.havok_publication_series, args.havok_publication_descriptors, args.post_series_havok_patches, args.post_series_havok_descriptors, args.havok_publication_run_two, args.havok_run_two_descriptors, args.havok_publication_run_three, args.late_havok_distinct, args.havok_run_three_descriptors, args.final_havok_copies, args.final_havok_descriptors, args.simd_spin_startup, args.post_simd_scalar_copies, args.plasma_startup, args.post_c130_registry, args.configuration_factory_key_runtime, args.obstacle_startup, args.unknown_startup, args.post_plasma_registry_continuation, args.late_startup_defaults, args.kynapse_registration, args.named_accessor_startup, args.first_later_registry, args.detached_registry_startup, args.post_5007c0_registry, args.animation_startup, args.post_dee0_registry, args.late_singleton_locks, args.post_physics_registry, args.game_entry_prefix, args.late_token_bridges, args.post_e120_registry, args.game_runtime_settings, args.late_object_startup, args.post_array_registry, args.late_token_tail, args.nav_accessor_group, args.kynapse_bank_continuation, args.typed_ai_tail, args.kynapse_builder, args.reused_named_banks, args.kynapse_builder_ef30, args.late_accessor_tail, args.startup_scalar, args.kynapse_builder_f330, args.extended_accessor_startup, args.final_named_banks, args.kynapse_builder_fe20, args.startup_scalar_pair, args.final_registry_late, args.post_kynapse_data, args.startup_inline_names, args.complete_crt_tail, args.crt_tls_notification, args.real_process_startup, args.winmain_instance_gate, args.command_options_phase, args.argv_descriptor_registration, args.policy_bootstrap, args.policy_option_lookup, args.data_mount, args.policy_options, args.config_root, args.core_config, args.policy_wrapper_handoff, args.wrapper_checkpoint, args.runtime_profile_handoff, args.dxgi_adapter_continuation, args.window_profile, args.defaults_persistence, args.second_apply, args.package_provider, args.heartbeat_core, args.core_main, args.package_core, args.frontend_bootstrap, args.live_forced_profile, args.early_registry_headers, args.frontend_type_ranges, args.registry_parent_inventory, args.registry_original_order, args.registry_original_seal, args.local_mount_reacquire, args.published_package_mount, args.frontend_resource_prefix, args.installed_overlay_provider, args.secure_profile_prelude, args.primary_overlay_publication, args.secure_profile_return, args.build_overlay_continuation, args.normal_profile_return, args.derived_config_prefix, args.normal_scratch_handoff, args.secure_scratch_handoff, args.live_config_registry, args.secure_config_registry, args.forced_secure_registry, args.live_game_guid, args.live_settings_sequence, args.secure_live_settings, args.temporary_server, args.secure_temporary_server, args.startup_settings_tail, args.startup_scratch_cleanup, args.secure_startup_scratch_cleanup, args.ea_jobs_startup, args.ea_jobs_backend, args.ea_jobs_arrays, args.ea_worker_request, args.ea_worker_suspended, args.ea_startup_registration, args.runtime_argv_snapshot, args.runtime_argv_format, args.runtime_resource_prefix, args.runtime_resource_manager_secure, args.runtime_resource_manager, args.resource_auxiliary_prefix, args.resource_read_ahead, args.resource_read_ahead_retained, args.resource_read_ahead_pair, args.resource_job_queue, args.resource_database_provider, args.resource_manifest_xml, args.resource_database_publication, args.resource_platform_publication, args.resource_async_loader)
+    manifest = compose_checkpoint(args)
     result = {"schema": "win2win.checkpoint-promotion.v1", "batch_report_sha256": digest(args.batch_report.read_bytes()),
               "verified_batches": summaries, "promoted": False}
     builds = []

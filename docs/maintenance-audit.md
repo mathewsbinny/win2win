@@ -105,6 +105,13 @@ verification gate.
   `tools/source-reconstruction/checkpoint_receipts.py`. Composition supplies
   module-specific behavior rules, and the shared validator checks the image
   binding and contiguous order against the original table.
+  The standalone assembler and native promotion share one named mapping for
+  all 240 optional composition inputs. The shared catalogue also registers
+  the secure runtime resource manager option in the standalone command.
+  An explicit entry source path lets a clean checkout use a supplied
+  checkpoint shim. Missing entry sources fail before project output begins.
+  The authored fixture's manifest, generated source, and rebuilt PE match
+  the previous assembly API byte for byte.
 
 - PE mapping, import and export registration, and lifted DLL lifecycle now
   live in `src/runtime/process_loader.cpp`. Module selection definitions
@@ -171,9 +178,42 @@ guest API addresses. The compiler import catalog follows the same selection.
 The rest of the runtime still needs a dependency inventory.
 Size and performance work should use a common generated input and record
 executable sections, object rebuild counts, and native compile time.
-The emitted verification and indirect dispatch caches need tests for runtime
-and thread isolation before changing their storage. The memory quarantine
-needs reader lifetime measurements before introducing reclamation.
+The verification and indirect dispatch caches have bounded storage. Future
+changes need runtime and thread isolation checks. The arena reclaims retired
+pages after its readers exit. Longer workload measurements remain useful for
+characterizing peak memory.
+
+## Disposition of the original findings
+
+The original review contains 23 top-level findings. The four priorities below
+group related work for the next passes. Partial findings retain a concrete
+outstanding requirement.
+
+| Finding | Status | Current evidence and remaining work |
+| --- | --- | --- |
+| Monolithic runtime and compiler coupling | Partial | The CLI links the compiler core and import catalog. Five runtime modules can be omitted at build time. The rest of the dependency inventory is open. |
+| x64 host requirement | Open | The native build requires x64. A portable floating-point backend and ARM64 validation remain future work. |
+| Oversized implementation files | Partial | Process loading, threads, snapshots, and memory regions have separate owners. Core analysis, lifting, and API implementation still have large concentrations. |
+| Text-based instruction lifting | Partial | Instructions carry state and fault effects, and source positions come from emission. C++ lowering still uses source strings. |
+| Duplicate emission paths | Partial | Page and function emission share branch and successor output. Mode-specific paths still need separate coverage and consolidation. |
+| Per-site and per-function generated TLS | Addressed | Indirect dispatch uses one bounded thread-local cache at the dispatcher. The frontend checks the emitted storage count. Guard bookkeeping uses shared runtime support. |
+| Fast x87 precision and cost | Partial | Verified inline paths preserve extended values and use native helpers for the remaining cases. Stack representation and performance work remain open. |
+| Hardware-fault unwind cost | Partial | The build propagates the required MSVC exception mode. The cost of the hardware-fault build and its unwinding boundaries still need matched measurements. |
+| Unbounded retired pages | Addressed | Flat arena retirement waits for existing views to leave and then reclaims pages. Runtime tests exercise held views, concurrent access, release, and recommit. |
+| API mutex contention | Partial | Timing separates wait time from handler execution by thunk. Contention and callback lock scope still need workload evidence. |
+| Cross-boundary TLS and exceptions | Partial | Focused fixtures cover TLS and bounded guest unwind. Delay-loaded lifecycle and nested, vectored, or edited-context paths remain in roadmap item R4. |
+| Snapshot integrity | Addressed | Versioned checksums, image and module binding, and staged validation reject malformed restores. Tests cover legacy formats and state preservation after rejection. |
+| Formatting and static analysis | Addressed | The repository tracks C++ formatting and clang-tidy settings. CMake can enable analysis for the compiler and runtime. |
+| Inconsistent warning controls | Addressed | Compiler and runtime use the same private warning policy, with selected MSVC diagnostics treated as errors. |
+| Heavy implementation headers | Partial | Memory region and snapshot work moved into source files. Inline hot paths and several private API implementation headers remain. |
+| Mixed line endings | Addressed | Git attributes define normalized text and Windows script checkout behavior. The source policy checks the Git index. |
+| FP generator drift | Addressed | Both generators use shared recipes and ABI wrappers. CI compares MASM, GAS, and dispatch output for both GAS ABIs. |
+| Mixed-language tooling overlap | Partial | Seed validation checks both implementations and uses Rust when available. Remaining fallback and migration decisions need explicit compatibility checks. |
+| Generated build weight | Partial | Compact guard, unity-size, and seed refresh measurements are recorded in the boundary audit. The matched checkpoint baseline and Aurora comparison remain open. |
+| MSVC sanitizer configuration | Addressed | CMake enables MSVC AddressSanitizer through the shared sanitizer option. Release ASan runs the verification suite. |
+| API coverage outside BFBC2 | Out of scope | The second full target was removed from this audit. |
+| Unicorn differential blind spots | Partial | Native x86 replay and boundary fixtures cover selected CPU, ABI, and lifecycle paths. A pure-function oracle alone leaves API and concurrency behavior open. |
+| Dirty local main and branch drift | Out of scope | Local checkout reconciliation was removed from this audit. |
 
 ## Priorities for the next passes
 

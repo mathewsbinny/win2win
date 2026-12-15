@@ -8,6 +8,7 @@ import re
 import shutil
 
 from checkpoint_image_inputs import embed_image_inputs
+from checkpoint_recipe import OPTIONAL_COMPOSITION_PATHS, REQUIRED_COMPOSITION_PATHS
 from checkpoint_receipts import extend_interleaved_order, load_module_receipts, verified_initializer_prefix
 
 
@@ -146,7 +147,11 @@ def assemble(out, verified, platform=None, lifetime=None, shared_manager=None, c
              final_startup_scalars=None, between_lock_registry=None, post_scalar_lock_registry=None, havok_member_lookup=None, alternate_text_factory=None, nested_text_factory=None, startup_records_modes=None, post_three_slot_registry=None, shared_live_registry=None,
              late_startup_token_lock=None, post_6330_registry=None, post_6570_registry=None, shared_post_6570_registry=None, token_vector_tail=None,
              soot_instance_startup=None, post_6700_split_registry=None, shared_post_6700_registry=None, simd_tls_bridge=None, expanded_havok_reflection=None, expanded_havok_members=None, configuration_factory_runtime=None,
-             interleaved_havok_reflection=None, expanded_havok_member_storage=None, havok_table_handoff=None, tls_mutable_handoff=None, mixed_type_info_handoff=None, havok_shared_patches=None, ordered_havok_handoff=None, late_havok_publications=None, late_havok_reflection=None, next_havok_mutable=None, next_havok_reflection=None, terrain_havok_handoff=None, terrain_havok_reflection=None, inherited_havok_members=None, havok_publication_series=None, havok_publication_descriptors=None, post_series_havok_patches=None, post_series_havok_descriptors=None, havok_publication_run_two=None, havok_run_two_descriptors=None, havok_publication_run_three=None, late_havok_distinct=None, havok_run_three_descriptors=None, final_havok_copies=None, final_havok_descriptors=None, simd_spin_startup=None, post_simd_scalar_copies=None, plasma_startup=None, post_c130_registry=None, configuration_factory_key_runtime=None, obstacle_startup=None, unknown_startup=None, post_plasma_registry_continuation=None, late_startup_defaults=None, kynapse_registration=None, named_accessor_startup=None, first_later_registry=None, detached_registry_startup=None, post_5007c0_registry=None, animation_startup=None, post_dee0_registry=None, late_singleton_locks=None, post_physics_registry=None, game_entry_prefix=None, late_token_bridges=None, post_e120_registry=None, game_runtime_settings=None, late_object_startup=None, post_array_registry=None, late_token_tail=None, nav_accessor_group=None, kynapse_bank_continuation=None, typed_ai_tail=None, kynapse_builder=None, reused_named_banks=None, kynapse_builder_ef30=None, late_accessor_tail=None, startup_scalar=None, kynapse_builder_f330=None, extended_accessor_startup=None, final_named_banks=None, kynapse_builder_fe20=None, startup_scalar_pair=None, final_registry_late=None, post_kynapse_data=None, startup_inline_names=None, complete_crt_tail=None, crt_tls_notification=None, real_process_startup=None, winmain_instance_gate=None, command_options_phase=None, argv_descriptor_registration=None, policy_bootstrap=None, policy_option_lookup=None, data_mount=None, policy_options=None, config_root=None, core_config=None, policy_wrapper_handoff=None, wrapper_checkpoint=None, runtime_profile_handoff=None, dxgi_adapter_continuation=None, window_profile=None, defaults_persistence=None, second_apply=None, package_provider=None, heartbeat_core=None, core_main=None, package_core=None, frontend_bootstrap=None, live_forced_profile=None, early_registry_headers=None, frontend_type_ranges=None, registry_parent_inventory=None, registry_original_order=None, registry_original_seal=None, local_mount_reacquire=None, published_package_mount=None, frontend_resource_prefix=None, installed_overlay_provider=None, secure_profile_prelude=None, primary_overlay_publication=None, secure_profile_return=None, build_overlay_continuation=None, normal_profile_return=None, derived_config_prefix=None, normal_scratch_handoff=None, secure_scratch_handoff=None, live_config_registry=None, secure_config_registry=None, forced_secure_registry=None, live_game_guid=None, live_settings_sequence=None, secure_live_settings=None, temporary_server=None, secure_temporary_server=None, startup_settings_tail=None, startup_scratch_cleanup=None, secure_startup_scratch_cleanup=None, ea_jobs_startup=None, ea_jobs_backend=None, ea_jobs_arrays=None, ea_worker_request=None, ea_worker_suspended=None, ea_startup_registration=None, runtime_argv_snapshot=None, runtime_argv_format=None, runtime_resource_prefix=None, runtime_resource_manager_secure=None, runtime_resource_manager=None, resource_auxiliary_prefix=None, resource_read_ahead=None, resource_read_ahead_retained=None, resource_read_ahead_pair=None, resource_job_queue=None, resource_database_provider=None, resource_manifest_xml=None, resource_database_publication=None, resource_platform_publication=None, resource_async_loader=None):
+             interleaved_havok_reflection=None, expanded_havok_member_storage=None, havok_table_handoff=None, tls_mutable_handoff=None, mixed_type_info_handoff=None, havok_shared_patches=None, ordered_havok_handoff=None, late_havok_publications=None, late_havok_reflection=None, next_havok_mutable=None, next_havok_reflection=None, terrain_havok_handoff=None, terrain_havok_reflection=None, inherited_havok_members=None, havok_publication_series=None, havok_publication_descriptors=None, post_series_havok_patches=None, post_series_havok_descriptors=None, havok_publication_run_two=None, havok_run_two_descriptors=None, havok_publication_run_three=None, late_havok_distinct=None, havok_run_three_descriptors=None, final_havok_copies=None, final_havok_descriptors=None, simd_spin_startup=None, post_simd_scalar_copies=None, plasma_startup=None, post_c130_registry=None, configuration_factory_key_runtime=None, obstacle_startup=None, unknown_startup=None, post_plasma_registry_continuation=None, late_startup_defaults=None, kynapse_registration=None, named_accessor_startup=None, first_later_registry=None, detached_registry_startup=None, post_5007c0_registry=None, animation_startup=None, post_dee0_registry=None, late_singleton_locks=None, post_physics_registry=None, game_entry_prefix=None, late_token_bridges=None, post_e120_registry=None, game_runtime_settings=None, late_object_startup=None, post_array_registry=None, late_token_tail=None, nav_accessor_group=None, kynapse_bank_continuation=None, typed_ai_tail=None, kynapse_builder=None, reused_named_banks=None, kynapse_builder_ef30=None, late_accessor_tail=None, startup_scalar=None, kynapse_builder_f330=None, extended_accessor_startup=None, final_named_banks=None, kynapse_builder_fe20=None, startup_scalar_pair=None, final_registry_late=None, post_kynapse_data=None, startup_inline_names=None, complete_crt_tail=None, crt_tls_notification=None, real_process_startup=None, winmain_instance_gate=None, command_options_phase=None, argv_descriptor_registration=None, policy_bootstrap=None, policy_option_lookup=None, data_mount=None, policy_options=None, config_root=None, core_config=None, policy_wrapper_handoff=None, wrapper_checkpoint=None, runtime_profile_handoff=None, dxgi_adapter_continuation=None, window_profile=None, defaults_persistence=None, second_apply=None, package_provider=None, heartbeat_core=None, core_main=None, package_core=None, frontend_bootstrap=None, live_forced_profile=None, early_registry_headers=None, frontend_type_ranges=None, registry_parent_inventory=None, registry_original_order=None, registry_original_seal=None, local_mount_reacquire=None, published_package_mount=None, frontend_resource_prefix=None, installed_overlay_provider=None, secure_profile_prelude=None, primary_overlay_publication=None, secure_profile_return=None, build_overlay_continuation=None, normal_profile_return=None, derived_config_prefix=None, normal_scratch_handoff=None, secure_scratch_handoff=None, live_config_registry=None, secure_config_registry=None, forced_secure_registry=None, live_game_guid=None, live_settings_sequence=None, secure_live_settings=None, temporary_server=None, secure_temporary_server=None, startup_settings_tail=None, startup_scratch_cleanup=None, secure_startup_scratch_cleanup=None, ea_jobs_startup=None, ea_jobs_backend=None, ea_jobs_arrays=None, ea_worker_request=None, ea_worker_suspended=None, ea_startup_registration=None, runtime_argv_snapshot=None, runtime_argv_format=None, runtime_resource_prefix=None, runtime_resource_manager_secure=None, runtime_resource_manager=None, resource_auxiliary_prefix=None, resource_read_ahead=None, resource_read_ahead_retained=None, resource_read_ahead_pair=None, resource_job_queue=None, resource_database_provider=None, resource_manifest_xml=None, resource_database_publication=None, resource_platform_publication=None, resource_async_loader=None, *, entry_source=None):
+    if entry_source is None:
+        entry_source = Path(__file__).resolve().parent / "fixtures/recovered_project_entry.cpp"
+    if not entry_source.is_file():
+        raise ValueError(f"checkpoint entry source is missing: {entry_source}. Supply --entry-source.")
     files = {}
     modules = MODULES
     if platform is not None:
@@ -4313,7 +4318,6 @@ def assemble(out, verified, platform=None, lifetime=None, shared_manager=None, c
         path = shim / name
         path.write_text(source, encoding="ascii")
         files[path.relative_to(out).as_posix()] = digest(path)
-    entry_source = Path(__file__).resolve().parent / "fixtures/recovered_project_entry.cpp"
     shutil.copyfile(entry_source, shim / "entry.cpp")
     if registry_parent_inventory is not None:
         from emit_registry_owner_audit import emit_registry_owner_candidates
@@ -4636,276 +4640,47 @@ target_link_options(startup_checkpoint PRIVATE /ENTRY:fixture_start /SUBSYSTEM:C
     return result
 
 
+COMPOSITION_PARAMETER_ALIASES = {
+    "platform-initializer": "platform",
+    "lifetime-initializers": "lifetime",
+    "shared-manager-initializer": "shared_manager",
+    "clock-initializer": "clock",
+    "object-initializers": "objects",
+    "lookup-initializers": "lookups",
+    "pool-initializers": "pool",
+    "bucket-initializers": "buckets",
+    "resource-initializers": "resources",
+    "registry-initializers": "registry",
+    "composite-initializers": "composite",
+    "copy-registry-initializers": "copy_registry",
+    "release-crc-initializers": "release_crc",
+    "image-buffer-initializers": "image_buffer",
+    "config-initializers": "config_resource",
+    "tree-pool-initializers": "tree_pool",
+    "record-pool-initializers": "record_pool",
+}
+
+
+def compose_checkpoint(args):
+    """Bind parsed composition inputs to the assembler by parameter name."""
+    verified = tuple(getattr(args, name.replace("-", "_")) for name in REQUIRED_COMPOSITION_PATHS)
+    stages = {}
+    for name in OPTIONAL_COMPOSITION_PATHS:
+        attr = name.replace("-", "_")
+        parameter = COMPOSITION_PARAMETER_ALIASES.get(name, attr)
+        stages[parameter] = getattr(args, attr)
+    return assemble(args.out, verified, **stages)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("out", "startup", "c-initializers", "cpp-initializers", "game-handoff"):
+    for name in ("out", *REQUIRED_COMPOSITION_PATHS):
         parser.add_argument(f"--{name}", type=Path, required=True)
-    parser.add_argument("--platform-initializer", type=Path)
-    parser.add_argument("--lifetime-initializers", type=Path)
-    parser.add_argument("--shared-manager-initializer", type=Path)
-    parser.add_argument("--clock-initializer", type=Path)
-    parser.add_argument("--object-initializers", type=Path)
-    parser.add_argument("--lookup-initializers", type=Path)
-    parser.add_argument("--pool-initializers", type=Path)
-    parser.add_argument("--bucket-initializers", type=Path)
-    parser.add_argument("--resource-initializers", type=Path)
-    parser.add_argument("--registry-initializers", type=Path)
-    parser.add_argument("--composite-initializers", type=Path)
-    parser.add_argument("--copy-registry-initializers", type=Path)
-    parser.add_argument("--release-crc-initializers", type=Path)
-    parser.add_argument("--image-buffer-initializers", type=Path)
-    parser.add_argument("--config-initializers", type=Path)
-    parser.add_argument("--tree-pool-initializers", type=Path)
-    parser.add_argument("--record-pool-initializers", type=Path)
-    parser.add_argument("--registry-variants", type=Path)
-    parser.add_argument("--derived-registry", type=Path)
-    parser.add_argument("--startup-reserve-pool", type=Path)
-    parser.add_argument("--prime-bucket-table", type=Path)
-    parser.add_argument("--inline-registry", type=Path)
-    parser.add_argument("--x87-lifecycle", type=Path)
-    parser.add_argument("--value-factory-registry", type=Path)
-    parser.add_argument("--startup-triplets", type=Path)
-    parser.add_argument("--base-registry-group", type=Path)
-    parser.add_argument("--lock-cleanup-startup", type=Path)
-    parser.add_argument("--binding-range-startup", type=Path)
-    parser.add_argument("--mixed-frontier-startup", type=Path)
-    parser.add_argument("--reset-tree-startup", type=Path)
-    parser.add_argument("--paired-pool-startup", type=Path)
-    parser.add_argument("--registry-math-startup", type=Path)
-    parser.add_argument("--owned-cell-startup", type=Path)
-    parser.add_argument("--composite-manager-startup", type=Path)
-    parser.add_argument("--ordered-lock-registry-startup", type=Path)
-    parser.add_argument("--triplet-registry-startup", type=Path)
-    parser.add_argument("--pointer-registry-startup", type=Path)
-    parser.add_argument("--mixed-pool-registry-startup", type=Path)
-    parser.add_argument("--reference-timer-startup", type=Path)
-    parser.add_argument("--scalar-registry-startup", type=Path)
-    parser.add_argument("--vc80-string-startup", type=Path)
-    parser.add_argument("--repeat-composite-startup", type=Path)
-    parser.add_argument("--registry-before-lock-startup", type=Path)
-    parser.add_argument("--settings-registry-startup", type=Path)
-    parser.add_argument("--string-cleanup-startup", type=Path)
-    parser.add_argument("--registry-triplet-frontier", type=Path)
-    parser.add_argument("--game-soot-startup", type=Path)
-    parser.add_argument("--event-handoff", type=Path)
-    parser.add_argument("--following-pool-startup", type=Path)
-    parser.add_argument("--following-base-rows", type=Path)
-    parser.add_argument("--small-startup-pool", type=Path)
-    parser.add_argument("--deferred-registry-factory", type=Path)
-    parser.add_argument("--fallback-string-tree", type=Path)
-    parser.add_argument("--nonlinear-registry", type=Path)
-    parser.add_argument("--late-registry-vector", type=Path)
-    parser.add_argument("--token-list-startup", type=Path)
-    parser.add_argument("--after-list-registry", type=Path)
-    parser.add_argument("--simd-defaults-startup", type=Path)
-    parser.add_argument("--havok-reflection-mixed", type=Path)
-    parser.add_argument("--startup-pools-tls", type=Path)
-    parser.add_argument("--tail-startup-lock", type=Path)
-    parser.add_argument("--havok-reflection-late", type=Path)
-    parser.add_argument("--tail-token-records", type=Path)
-    parser.add_argument("--interleaved-havok-reflection", type=Path)
-    parser.add_argument("--expanded-havok-member-storage", type=Path)
-    parser.add_argument("--havok-table-handoff", type=Path)
-    parser.add_argument("--tls-mutable-handoff", type=Path)
-    parser.add_argument("--mixed-type-info-handoff", type=Path)
-    parser.add_argument("--havok-shared-patches", type=Path)
-    parser.add_argument("--ordered-havok-handoff", type=Path)
-    parser.add_argument("--late-havok-publications", type=Path)
-    parser.add_argument("--late-havok-reflection", type=Path)
-    parser.add_argument("--next-havok-mutable", type=Path)
-    parser.add_argument("--next-havok-reflection", type=Path)
-    parser.add_argument("--terrain-havok-handoff", type=Path)
-    parser.add_argument("--terrain-havok-reflection", type=Path)
-    parser.add_argument("--inherited-havok-members", type=Path)
-    parser.add_argument("--havok-publication-series", type=Path)
-    parser.add_argument("--havok-publication-descriptors", type=Path)
-    parser.add_argument("--post-series-havok-patches", type=Path)
-    parser.add_argument("--post-series-havok-descriptors", type=Path)
-    parser.add_argument("--havok-publication-run-two", type=Path)
-    parser.add_argument("--havok-run-two-descriptors", type=Path)
-    parser.add_argument("--havok-publication-run-three", type=Path)
-    parser.add_argument("--late-havok-distinct", type=Path)
-    parser.add_argument("--havok-run-three-descriptors", type=Path)
-    parser.add_argument("--final-havok-copies", type=Path)
-    parser.add_argument("--final-havok-descriptors", type=Path)
-    parser.add_argument("--simd-spin-startup", type=Path)
-    parser.add_argument("--post-simd-scalar-copies", type=Path)
-    parser.add_argument("--plasma-startup", type=Path)
-    parser.add_argument("--post-c130-registry", type=Path)
-    parser.add_argument("--expanded-havok-members", type=Path)
-    parser.add_argument("--configuration-factory-runtime", type=Path)
-    parser.add_argument("--configuration-factory-key-runtime", type=Path)
-    parser.add_argument("--game-entry-prefix", type=Path)
-    parser.add_argument("--game-runtime-settings", type=Path)
-    parser.add_argument("--late-token-bridges", type=Path)
-    parser.add_argument("--post-e120-registry", type=Path)
-    parser.add_argument("--late-object-startup", type=Path)
-    parser.add_argument("--post-array-registry", type=Path)
-    parser.add_argument("--late-token-tail", type=Path)
-    parser.add_argument("--nav-accessor-group", type=Path)
-    parser.add_argument("--kynapse-bank-continuation", type=Path)
-    parser.add_argument("--typed-ai-tail", type=Path)
-    parser.add_argument("--kynapse-builder", type=Path)
-    parser.add_argument("--reused-named-banks", type=Path)
-    parser.add_argument("--kynapse-builder-ef30", type=Path)
-    parser.add_argument("--late-accessor-tail", type=Path)
-    parser.add_argument("--startup-scalar", type=Path)
-    parser.add_argument("--kynapse-builder-f330", type=Path)
-    parser.add_argument("--extended-accessor-startup", type=Path)
-    parser.add_argument("--final-named-banks", type=Path)
-    parser.add_argument("--kynapse-builder-fe20", type=Path)
-    parser.add_argument("--startup-scalar-pair", type=Path)
-    parser.add_argument("--final-registry-late", type=Path)
-    parser.add_argument("--post-kynapse-data", type=Path)
-    parser.add_argument("--startup-inline-names", type=Path)
-    parser.add_argument("--complete-crt-tail", type=Path)
-    parser.add_argument("--crt-tls-notification", type=Path)
-    parser.add_argument("--real-process-startup", type=Path)
-    parser.add_argument("--winmain-instance-gate", type=Path)
-    parser.add_argument("--command-options-phase", type=Path)
-    parser.add_argument("--argv-descriptor-registration", type=Path)
-    parser.add_argument("--policy-bootstrap", type=Path)
-    parser.add_argument("--policy-option-lookup", type=Path)
-    parser.add_argument("--data-mount", type=Path)
-    parser.add_argument("--policy-options", type=Path)
-    parser.add_argument("--config-root", type=Path)
-    parser.add_argument("--core-config", type=Path)
-    parser.add_argument("--policy-wrapper-handoff", type=Path)
-    parser.add_argument("--wrapper-checkpoint", type=Path)
-    parser.add_argument("--runtime-profile-handoff", type=Path)
-    parser.add_argument("--dxgi-adapter-continuation", type=Path)
-    parser.add_argument("--window-profile", type=Path)
-    parser.add_argument("--defaults-persistence", type=Path)
-    parser.add_argument("--second-apply", type=Path)
-    parser.add_argument("--package-provider", type=Path)
-    parser.add_argument("--heartbeat-core", type=Path)
-    parser.add_argument("--core-main", type=Path)
-    parser.add_argument("--package-core", type=Path)
-    parser.add_argument("--frontend-bootstrap", type=Path)
-    parser.add_argument("--live-forced-profile", type=Path)
-    parser.add_argument("--early-registry-headers", type=Path)
-    parser.add_argument("--frontend-type-ranges", type=Path)
-    parser.add_argument("--registry-parent-inventory", type=Path)
-    parser.add_argument("--registry-original-order", type=Path)
-    parser.add_argument("--registry-original-seal", type=Path)
-    parser.add_argument("--local-mount-reacquire", type=Path)
-    parser.add_argument("--published-package-mount", type=Path)
-    parser.add_argument("--frontend-resource-prefix", type=Path)
-    parser.add_argument("--installed-overlay-provider", type=Path)
-    parser.add_argument("--secure-profile-prelude", type=Path)
-    parser.add_argument("--primary-overlay-publication", type=Path)
-    parser.add_argument("--secure-profile-return", type=Path)
-    parser.add_argument("--build-overlay-continuation", type=Path)
-    parser.add_argument("--normal-profile-return", type=Path)
-    parser.add_argument("--derived-config-prefix", type=Path)
-    parser.add_argument("--normal-scratch-handoff", type=Path)
-    parser.add_argument("--secure-scratch-handoff", type=Path)
-    parser.add_argument("--live-config-registry", type=Path)
-    parser.add_argument("--secure-config-registry", type=Path)
-    parser.add_argument("--forced-secure-registry", type=Path)
-    parser.add_argument("--live-game-guid", type=Path)
-    parser.add_argument("--live-settings-sequence", type=Path)
-    parser.add_argument("--secure-live-settings", type=Path)
-    parser.add_argument("--temporary-server", type=Path)
-    parser.add_argument("--secure-temporary-server", type=Path)
-    parser.add_argument("--startup-settings-tail", type=Path)
-    parser.add_argument("--startup-scratch-cleanup", type=Path)
-    parser.add_argument("--secure-startup-scratch-cleanup", type=Path)
-    parser.add_argument("--ea-jobs-startup", type=Path)
-    parser.add_argument("--ea-jobs-backend", type=Path)
-    parser.add_argument("--ea-jobs-arrays", type=Path)
-    parser.add_argument("--ea-worker-request", type=Path)
-    parser.add_argument("--ea-worker-suspended", type=Path)
-    parser.add_argument("--ea-startup-registration", type=Path)
-    parser.add_argument("--runtime-argv-snapshot", type=Path)
-    parser.add_argument("--runtime-argv-format", type=Path)
-    parser.add_argument("--runtime-resource-prefix", type=Path)
-    parser.add_argument("--runtime-resource-manager", type=Path)
-    parser.add_argument("--resource-auxiliary-prefix", type=Path)
-    parser.add_argument("--resource-read-ahead", type=Path)
-    parser.add_argument("--resource-read-ahead-retained", type=Path)
-    parser.add_argument("--resource-read-ahead-pair", type=Path)
-    parser.add_argument("--resource-job-queue", type=Path)
-    parser.add_argument("--resource-database-provider", type=Path)
-    parser.add_argument("--resource-manifest-xml", type=Path)
-    parser.add_argument("--resource-database-publication", type=Path)
-    parser.add_argument("--resource-platform-publication", type=Path)
-    parser.add_argument("--resource-async-loader", type=Path)
-    parser.add_argument("--obstacle-startup", type=Path)
-    parser.add_argument("--unknown-startup", type=Path)
-    parser.add_argument("--post-plasma-registry-continuation", type=Path)
-    parser.add_argument("--late-startup-defaults", type=Path)
-    parser.add_argument("--kynapse-registration", type=Path)
-    parser.add_argument("--named-accessor-startup", type=Path)
-    parser.add_argument("--first-later-registry", type=Path)
-    parser.add_argument("--detached-registry-startup", type=Path)
-    parser.add_argument("--post-5007c0-registry", type=Path)
-    parser.add_argument("--animation-startup", type=Path)
-    parser.add_argument("--post-dee0-registry", type=Path)
-    parser.add_argument("--late-singleton-locks", type=Path)
-    parser.add_argument("--post-physics-registry", type=Path)
-    parser.add_argument("--soot-instance-startup", type=Path)
-    parser.add_argument("--post-6700-split-registry", type=Path)
-    parser.add_argument("--shared-post-6700-registry", type=Path)
-    parser.add_argument("--simd-tls-bridge", type=Path)
-    parser.add_argument("--expanded-havok-reflection", type=Path)
-    parser.add_argument("--token-vector-tail", type=Path)
-    parser.add_argument("--late-startup-token-lock", type=Path)
-    parser.add_argument("--post-6330-registry", type=Path)
-    parser.add_argument("--post-6570-registry", type=Path)
-    parser.add_argument("--shared-post-6570-registry", type=Path)
-    parser.add_argument("--startup-records-modes", type=Path)
-    parser.add_argument("--post-three-slot-registry", type=Path)
-    parser.add_argument("--shared-live-registry", type=Path)
-    parser.add_argument("--final-startup-scalars", type=Path)
-    parser.add_argument("--between-lock-registry", type=Path)
-    parser.add_argument("--post-scalar-lock-registry", type=Path)
-    parser.add_argument("--havok-member-lookup", type=Path)
-    parser.add_argument("--alternate-text-factory", type=Path)
-    parser.add_argument("--nested-text-factory", type=Path)
-    parser.add_argument("--embedded-image", type=Path)
-    parser.add_argument("--shared-config-factory", type=Path)
-    parser.add_argument("--late-deferred-registry-factory", type=Path)
-    parser.add_argument("--havok-reflection", type=Path)
-    parser.add_argument("--registry-bound-factory", type=Path)
-    parser.add_argument("--release-cell-startup", type=Path)
-    parser.add_argument("--between-release-first", type=Path)
-    parser.add_argument("--between-release-second", type=Path)
-    parser.add_argument("--after-release-registry", type=Path)
-    parser.add_argument("--collision-startup", type=Path)
-    parser.add_argument("--before-collision-registry", type=Path)
-    parser.add_argument("--after-simd-registry", type=Path)
-    parser.add_argument("--post-cleanup-registry", type=Path)
-    parser.add_argument("--post-small-pool", type=Path)
-    parser.add_argument("--event-adjacent-registry", type=Path)
-    parser.add_argument("--owned-settings-triple", type=Path)
+    for name in OPTIONAL_COMPOSITION_PATHS:
+        parser.add_argument(f"--{name}", type=Path)
     args = parser.parse_args()
     try:
-        result = assemble(args.out, (args.startup, args.c_initializers, args.cpp_initializers, args.game_handoff),
-                          args.platform_initializer, args.lifetime_initializers, args.shared_manager_initializer,
-                          args.clock_initializer, args.object_initializers, args.lookup_initializers,
-                          args.pool_initializers, args.bucket_initializers, args.resource_initializers,
-                          args.registry_initializers, args.composite_initializers, args.copy_registry_initializers,
-                          args.release_crc_initializers, args.image_buffer_initializers, args.config_initializers,
-                          args.tree_pool_initializers, args.record_pool_initializers, args.registry_variants,
-                          args.derived_registry, args.startup_reserve_pool, args.prime_bucket_table, args.inline_registry,
-                          args.x87_lifecycle, args.value_factory_registry, args.startup_triplets, args.base_registry_group,
-                          args.lock_cleanup_startup, args.binding_range_startup, args.mixed_frontier_startup,
-                          args.reset_tree_startup, args.paired_pool_startup, args.registry_math_startup,
-                          args.owned_cell_startup, args.composite_manager_startup, args.ordered_lock_registry_startup,
-                          args.triplet_registry_startup, args.pointer_registry_startup, args.mixed_pool_registry_startup,
-                          args.reference_timer_startup, args.scalar_registry_startup, args.vc80_string_startup,
-                          args.repeat_composite_startup, args.registry_before_lock_startup, args.settings_registry_startup,
-                          args.string_cleanup_startup, args.registry_triplet_frontier, args.game_soot_startup, args.event_handoff,
-                          args.owned_settings_triple, args.event_adjacent_registry,
-                          args.following_pool_startup, args.following_base_rows, args.small_startup_pool, args.post_small_pool, args.post_cleanup_registry,
-                          args.deferred_registry_factory, args.fallback_string_tree, args.nonlinear_registry, args.late_registry_vector, args.token_list_startup, args.after_list_registry, args.simd_defaults_startup, args.after_simd_registry,
-                          args.release_cell_startup, args.between_release_first, args.between_release_second, args.after_release_registry, args.collision_startup, args.before_collision_registry, args.havok_reflection, args.registry_bound_factory,
-                          args.havok_reflection_mixed, args.startup_pools_tls, args.tail_startup_lock, args.havok_reflection_late, args.tail_token_records, args.late_deferred_registry_factory, args.shared_config_factory, args.embedded_image,
-                          args.final_startup_scalars, args.between_lock_registry, args.post_scalar_lock_registry, args.havok_member_lookup, args.alternate_text_factory, args.nested_text_factory, args.startup_records_modes, args.post_three_slot_registry, args.shared_live_registry,
-                          args.late_startup_token_lock, args.post_6330_registry, args.post_6570_registry, args.shared_post_6570_registry, args.token_vector_tail,
-                          args.soot_instance_startup, args.post_6700_split_registry, args.shared_post_6700_registry, args.simd_tls_bridge, args.expanded_havok_reflection, args.expanded_havok_members, args.configuration_factory_runtime,
-                          args.interleaved_havok_reflection, args.expanded_havok_member_storage, args.havok_table_handoff, args.tls_mutable_handoff, args.mixed_type_info_handoff, args.havok_shared_patches, args.ordered_havok_handoff, args.late_havok_publications, args.late_havok_reflection, args.next_havok_mutable, args.next_havok_reflection, args.terrain_havok_handoff, args.terrain_havok_reflection, args.inherited_havok_members, args.havok_publication_series, args.havok_publication_descriptors, args.post_series_havok_patches, args.post_series_havok_descriptors, args.havok_publication_run_two, args.havok_run_two_descriptors, args.havok_publication_run_three, args.late_havok_distinct, args.havok_run_three_descriptors, args.final_havok_copies, args.final_havok_descriptors, args.simd_spin_startup, args.post_simd_scalar_copies, args.plasma_startup, args.post_c130_registry, args.configuration_factory_key_runtime, args.obstacle_startup, args.unknown_startup, args.post_plasma_registry_continuation, args.late_startup_defaults, args.kynapse_registration, args.named_accessor_startup, args.first_later_registry, args.detached_registry_startup, args.post_5007c0_registry, args.animation_startup, args.post_dee0_registry, args.late_singleton_locks, args.post_physics_registry, args.game_entry_prefix, args.late_token_bridges, args.post_e120_registry, args.game_runtime_settings, args.late_object_startup, args.post_array_registry, args.late_token_tail, args.nav_accessor_group, args.kynapse_bank_continuation, args.typed_ai_tail, args.kynapse_builder, args.reused_named_banks, args.kynapse_builder_ef30, args.late_accessor_tail, args.startup_scalar, args.kynapse_builder_f330, args.extended_accessor_startup, args.final_named_banks, args.kynapse_builder_fe20, args.startup_scalar_pair, args.final_registry_late, args.post_kynapse_data, args.startup_inline_names, args.complete_crt_tail, args.crt_tls_notification, args.real_process_startup, args.winmain_instance_gate, args.command_options_phase, args.argv_descriptor_registration, args.policy_bootstrap, args.policy_option_lookup, args.data_mount, args.policy_options, args.config_root, args.core_config, args.policy_wrapper_handoff, args.wrapper_checkpoint, args.runtime_profile_handoff, args.dxgi_adapter_continuation, args.window_profile, args.defaults_persistence, args.second_apply, args.package_provider, args.heartbeat_core, args.core_main, args.package_core, args.frontend_bootstrap, args.live_forced_profile, args.early_registry_headers, args.frontend_type_ranges, args.registry_parent_inventory, args.registry_original_order, args.registry_original_seal, args.local_mount_reacquire, args.published_package_mount, args.frontend_resource_prefix, args.installed_overlay_provider, args.secure_profile_prelude, args.primary_overlay_publication, args.secure_profile_return, args.build_overlay_continuation, args.normal_profile_return, args.derived_config_prefix, args.normal_scratch_handoff, args.secure_scratch_handoff, args.live_config_registry, args.secure_config_registry, args.forced_secure_registry, args.live_game_guid, args.live_settings_sequence, args.secure_live_settings, args.temporary_server, args.secure_temporary_server, args.startup_settings_tail, args.startup_scratch_cleanup, args.secure_startup_scratch_cleanup, args.ea_jobs_startup, args.ea_jobs_backend, args.ea_jobs_arrays, args.ea_worker_request, args.ea_worker_suspended, args.ea_startup_registration, args.runtime_argv_snapshot, args.runtime_argv_format, args.runtime_resource_prefix, args.runtime_resource_manager_secure, args.runtime_resource_manager, args.resource_auxiliary_prefix, args.resource_read_ahead, args.resource_read_ahead_retained, args.resource_read_ahead_pair, args.resource_job_queue, args.resource_database_provider, args.resource_manifest_xml, args.resource_database_publication, args.resource_platform_publication, args.resource_async_loader)
+        result = compose_checkpoint(args)
     except (OSError, ValueError, KeyError) as error:
         parser.exit(1, f"{error}\n")
     boundary = result["first_unresolved_initializer"]

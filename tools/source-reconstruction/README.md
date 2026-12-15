@@ -147,6 +147,19 @@ the complete PE and runs both executables. It exercises the Win32 loader,
 TLS, imports, and SEH, as well as ordered receiver and x87 copies with
 overlapping inputs, SSE scalar broadcasts, and masked predicates.
 
+## Compose a startup checkpoint
+
+Use `assemble_recovered_project.py` to generate a Win32 checkpoint project
+from the verified startup, C initializer, C++ initializer, and game handoff
+receipts. Pass your checkpoint entry shim with `--entry-source path/to/entry.cpp`.
+A clean checkout requires that input. A local checkout with
+`fixtures/recovered_project_entry.cpp` can still omit the option.
+
+Use the same `--entry-source` option with `promote_recovered_checkpoint.py`
+to build and verify the composed PE, or set the `entry-source` path in the
+batch's checkpoint recipe. The generated manifest records the SHA-256 of
+the emitted entry source.
+
 ## Plan and verify indexed routines
 
 `plan_image.py` records one disposition per indexed entry. Supply

@@ -1,13 +1,7 @@
 """Command-line and JSON fields shared by checkpoint promotion and batch recipes."""
 
-REQUIRED_RECIPE_PATHS = (
-    "cmake",
-    "ninja",
-    "startup",
-    "c-initializers",
-    "cpp-initializers",
-    "game-handoff",
-)
+REQUIRED_COMPOSITION_PATHS = ("startup", "c-initializers", "cpp-initializers", "game-handoff")
+REQUIRED_RECIPE_PATHS = ("cmake", "ninja", *REQUIRED_COMPOSITION_PATHS)
 
 OPTIONAL_RECIPE_PATHS = (
     "platform-initializer",
@@ -251,7 +245,9 @@ OPTIONAL_RECIPE_PATHS = (
     "post-dee0-registry",
     "late-singleton-locks",
     "post-physics-registry",
+    "entry-source",
 )
+OPTIONAL_COMPOSITION_PATHS = tuple(name for name in OPTIONAL_RECIPE_PATHS if name != "original-image")
 RECIPE_PATHS = REQUIRED_RECIPE_PATHS + OPTIONAL_RECIPE_PATHS
 RECIPE_FIELDS = {*RECIPE_PATHS, "replay-cleanup", "launches", "name", "description"}
 

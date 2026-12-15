@@ -2,15 +2,19 @@
 
 import argparse
 import json
+from inspect import signature
 from struct import pack
 from pathlib import Path
 import shutil
 import sys
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/source-reconstruction"))
 
 from capstone import CS_ARCH_X86, CS_MODE_32, Cs
+
+import assemble_recovered_project as composition
 
 from audit_trial_frontier import (UNKNOWN, attribute_blockers, explicit_return_targets, infer_flags, reach,
                                   return_slot_prefix, transfer)
@@ -18,7 +22,8 @@ from audit_graph_index import audit as audit_graph_index, open_priority
 from fixtures import make_pe
 from reconstruction_cache import digest
 from checkpoint_receipts import extend_interleaved_order, load_module_receipts, verified_initializer_prefix
-from checkpoint_recipe import OPTIONAL_RECIPE_PATHS, REQUIRED_RECIPE_PATHS, validate_recipe
+from checkpoint_recipe import (OPTIONAL_COMPOSITION_PATHS, OPTIONAL_RECIPE_PATHS,
+                               REQUIRED_COMPOSITION_PATHS, REQUIRED_RECIPE_PATHS, validate_recipe)
 from reconstruction_cache import external_argument_inputs, fingerprint, publish, restore
 from run_reconstruction_batch import checkpoint_command, verification_suite
 
@@ -41,6 +46,44 @@ def check_recipe():
             pass
         else:
             raise AssertionError(f"accepted invalid recipe {invalid}")
+
+
+
+def check_composition_arguments():
+    names = ("out", *REQUIRED_RECIPE_PATHS, *OPTIONAL_RECIPE_PATHS)
+    args = argparse.Namespace(**{name.replace("-", "_"): Path(name) for name in names})
+    assembler_parameters = signature(composition.assemble)
+    with patch.object(composition, "assemble") as assemble:
+        composition.compose_checkpoint(args)
+    bound = assembler_parameters.bind(*assemble.call_args.args, **assemble.call_args.kwargs)
+    assert bound.arguments["out"] == Path("out")
+    assert bound.arguments["verified"] == tuple(map(Path, REQUIRED_COMPOSITION_PATHS))
+    assert set(assemble.call_args.kwargs) == set(assembler_parameters.parameters) - {"out", "verified"}
+    assert set(assemble.call_args.kwargs.values()) == set(map(Path, OPTIONAL_COMPOSITION_PATHS))
+    assert bound.arguments["platform"] == Path("platform-initializer")
+    assert bound.arguments["config_resource"] == Path("config-initializers")
+    assert bound.arguments["embedded_image"] == Path("embedded-image")
+    assert bound.arguments["resource_async_loader"] == Path("resource-async-loader")
+
+    argv = ["assemble_recovered_project.py", "--out", "out"]
+    for name in REQUIRED_COMPOSITION_PATHS:
+        argv.extend((f"--{name}", name))
+    argv.extend(("--runtime-resource-manager-secure", "secure-receipt", "--entry-source", "entry.cpp"))
+    with patch.object(sys, "argv", argv), patch.object(composition, "assemble") as assemble:
+        assemble.return_value = {"first_unresolved_initializer": None}
+        composition.main()
+    assert assemble.call_args.kwargs["runtime_resource_manager_secure"] == Path("secure-receipt")
+    assert assemble.call_args.kwargs["entry_source"] == Path("entry.cpp")
+
+    with TemporaryDirectory(prefix="w2w-missing-entry-") as tmp:
+        out = Path(tmp) / "checkpoint"
+        try:
+            composition.assemble(out, (), entry_source=Path(tmp) / "missing.cpp")
+        except ValueError as error:
+            assert "Supply --entry-source" in str(error)
+        else:
+            raise AssertionError("assembly accepted a missing entry source")
+        assert not out.exists()
 
 
 def check_receipts():
@@ -369,6 +412,7 @@ def main():
     if args.ctest is None:
         parser.error("CTest is required")
     check_recipe()
+    check_composition_arguments()
     check_receipts()
     check_initializer_order()
     check_cache_dependencies()
