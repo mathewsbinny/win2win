@@ -676,7 +676,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
            <<"if(completed==limit)return;"<<(contains(last.next)?"goto "+label_name(last.next)+";":"return;")<<"}\n";
     };
     std::ostringstream llvm_register_runs,llvm_register_declarations;
-    std::size_t llvm_straight_groups=0,llvm_branch_groups=0,llvm_memory_moves=0;
+    std::size_t llvm_straight_groups=0,llvm_branch_groups=0,llvm_memory_moves=0,llvm_memory_groups=0;
+    std::set<Address> llvm_memory_group_interiors;
     std::vector<Address> llvm_instruction_sites;
     const auto emit_llvm_register_run=[&](std::ostream& out,std::size_t begin,std::size_t end,
                                          const auto& instruction_at) {
@@ -844,6 +845,46 @@ add_executable(recompiled_program main.cpp dispatch.cpp
            <<"last_pc="<<number(pi.pc)<<";if(++completed==limit)return;\n";
         emit_branch_destinations(out,*pi.target,pi.next,contains);
     };
+    const auto emit_llvm_memory_run=[&](std::ostream& out,std::size_t begin,std::size_t size,
+                                        const auto& instruction_at,const auto& contains) {
+        const auto& first=instruction_at(begin);
+        if(!project_options.llvm_memory_moves || !first.may_fault ||
+           llvm_memory_group_interiors.contains(first.pc))return;
+        std::array<const Instruction*,8> instructions{};
+        std::size_t available=0;
+        for(std::size_t n=begin;n<size && available<instructions.size();++n) {
+            const auto& next=instruction_at(n);
+            if(next.unsupported || next.needs_full_cpu || !next.may_fault || next.flow!=Flow::normal)break;
+            if(n!=begin && (next.pc!=instruction_at(n-1).next || graph.blocks.contains(next.pc)))break;
+            instructions[available++]=&graph.instructions.at(next.pc);
+        }
+        if(available<2)return;
+        const auto symbol="wr_llvm_memory_run_"+label_name(first.pc);
+        const auto emission=lift_llvm_registers::emit_memory_run(symbol,std::span(instructions).first(available));
+        if(!emission)return;
+        ++llvm_memory_groups;
+        const auto count=emission->instruction_count;
+        llvm_register_runs<<emission->ir;
+        llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol<<"(wr::U32*,const wr::FlatMem*);\n";
+        out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\n";
+        begin_group(out,count);
+        out<<"if(const auto fault="<<symbol<<"(s.r.data(),&fm)){\nstatic constexpr wr::U32 pcs[]={";
+        for(std::size_t n=0;n<count;++n) {
+            const auto pc=instructions[n]->address;
+            if(n) {
+                out<<',';
+                llvm_memory_group_interiors.insert(pc);
+            }
+            out<<number(pc);
+        }
+        // The first instruction was charged by the caller or the normal guard.
+        // Refund the rest of the prepaid group after the faulting instruction.
+        out<<"};\nconst auto retired=fault-1u;budget+="<<count<<"u-fault;"
+           <<"s.eip=pcs[retired];if(retired)last_pc=pcs[retired-1u];completed+=retired;"
+           <<"wr::detail::rethrow_llvm_memory_fault();}\n";
+        end_group(out,instruction_at(begin+count-1),count,contains);
+        out<<"#endif\n";
+    };
     const auto emit_llvm_memory_move=[&](std::ostream& out,const PageInsn& pi) {
         if(!project_options.llvm_memory_moves || pi.unsupported || !pi.may_fault || pi.needs_full_cpu)
             return false;
@@ -852,13 +893,18 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         if(!emission)return false;
         ++llvm_memory_moves;
         llvm_instruction_sites.push_back(pi.pc);
-        llvm_register_runs<<emission->ir;
-        llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol<<"(wr::U32*,const wr::FlatMem*);\n";
-        out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\nif("<<symbol
-           <<"(s.r.data(),&fm))wr::detail::rethrow_llvm_memory_fault();\n";
-        emit_fallthrough(out,pi);
+        // A resume inside a group uses the ordinary instruction case. Avoid
+        // emitting another LLVM function for a move already in that group.
+        if(!llvm_memory_group_interiors.contains(pi.pc)) {
+            llvm_register_runs<<emission->ir;
+            llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol<<"(wr::U32*,const wr::FlatMem*);\n";
+            out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\nif("<<symbol
+               <<"(s.r.data(),&fm))wr::detail::rethrow_llvm_memory_fault();\n";
+            emit_fallthrough(out,pi);
+            out<<"#elif";
+        } else out<<"#if";
         // Keep the host AV within a translator-enabled catch frame on clang-cl.
-        out<<"#elif defined(WIN2WIN_HW_FAULT_MEM) && defined(__clang__)\n"
+        out<<" defined(WIN2WIN_HW_FAULT_MEM) && defined(__clang__)\n"
            <<emission->bridged_cpp;
         emit_fallthrough(out,pi);
         out<<"#else\n";
@@ -903,6 +949,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             slice.guest_cases.push_back({pi.pc,slice.host_symbol,std::size_t(out.tellp())});
         emit_case_header(out,pi.pc,index,slice.byte_table,record,slice.local_labels.contains(pi.pc),slice.single_case);
         emit_straight_run(out,index,size,instruction_at,contains);
+        emit_llvm_memory_run(out,index,size,instruction_at,contains);
         emit_flags_across_branch(out,index,size,instruction_at,contains);
         if(pi.unsupported)return false;
         if(pi.condition)
@@ -1570,7 +1617,8 @@ endif()
         const auto duplicates=std::ranges::unique(llvm_instruction_sites);
         manifest<<",\"llvm_register_runs\":{\"straight_groups\":"<<llvm_straight_groups
                 <<",\"branch_groups\":"<<llvm_branch_groups;
-        if(project_options.llvm_memory_moves)manifest<<",\"memory_moves\":"<<llvm_memory_moves;
+        if(project_options.llvm_memory_moves)
+            manifest<<",\"memory_moves\":"<<llvm_memory_moves<<",\"memory_groups\":"<<llvm_memory_groups;
         manifest<<",\"instruction_sites\":"
                 <<(duplicates.begin()-llvm_instruction_sites.begin())<<'}';
     }

@@ -262,6 +262,33 @@ struct Run {
     }
 };
 
+std::optional<lift_scalar_transfer::Move> flat_memory_move(const Instruction& instruction) {
+    if(instruction.flow!=Flow::normal || instruction.decoded.mnemonic!=ZYDIS_MNEMONIC_MOV)
+        return std::nullopt;
+    const auto transfer=lift_instruction::lower(instruction,false).scalar_transfer;
+    const auto* move=transfer?std::get_if<lift_scalar_transfer::Move>(&*transfer):nullptr;
+    if(!move || move->sign_extend_width)return std::nullopt;
+    const auto* src=std::get_if<lift_operands::MemoryOperand>(&move->source);
+    const auto* dst=std::get_if<lift_operands::MemoryOperand>(&move->destination);
+    if(bool(src)==bool(dst))return std::nullopt;
+    const auto& memory=src?*src:*dst;
+    if(memory.width!=32 || memory.address.segment!=x86_operands::SegmentOverride::none)
+        return std::nullopt;
+    if(src) {
+        const auto* reg=std::get_if<Register>(&move->destination);
+        if(!reg || reg->width!=32)return std::nullopt;
+    }
+    return *move;
+}
+
+void emit_memory_status(Run& run,const std::string& failed,std::size_t index) {
+    const auto number=std::to_string(index+1);
+    run.ir<<"  br i1 "<<failed<<", label %fault."<<number<<", label %access."<<number
+          <<"\nfault."<<number<<":\n";
+    run.finish(".memory."+number,"i32 "+number);
+    run.ir<<"access."<<number<<":\n";
+}
+
 } // namespace
 
 std::optional<std::string> emit(std::string_view symbol,std::span<const Instruction* const> instructions) {
@@ -312,17 +339,10 @@ std::optional<std::string> emit_branch(std::string_view symbol,const Instruction
 }
 
 std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const Instruction& instruction) {
-    if(instruction.flow!=Flow::normal || instruction.decoded.mnemonic!=ZYDIS_MNEMONIC_MOV)
-        return std::nullopt;
-    const auto transfer=lift_instruction::lower(instruction,false).scalar_transfer;
-    const auto* move=transfer?std::get_if<lift_scalar_transfer::Move>(&*transfer):nullptr;
-    if(!move || move->sign_extend_width)return std::nullopt;
+    const auto move=flat_memory_move(instruction);
+    if(!move)return std::nullopt;
     const auto* src=std::get_if<lift_operands::MemoryOperand>(&move->source);
-    const auto* dst=std::get_if<lift_operands::MemoryOperand>(&move->destination);
-    if(bool(src)==bool(dst))return std::nullopt;
-    const auto& memory=src?*src:*dst;
-    if(memory.width!=32 || memory.address.segment!=x86_operands::SegmentOverride::none)
-        return std::nullopt;
+    const auto& memory=src?*src:std::get<lift_operands::MemoryOperand>(move->destination);
 
     Run run;
     run.ir<<"define i32 @"<<symbol<<"(ptr nonnull align 4 %regs, ptr nonnull %memory) nounwind {\nentry:\n";
@@ -330,13 +350,12 @@ std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const
     const auto cpp_address=lift_operands::render_address(memory.address,lift_operands::AddressUse::memory_access);
     std::string cpp;
     if(src) {
-        const auto* reg=std::get_if<Register>(&move->destination);
-        if(!reg || reg->width!=32)return std::nullopt;
+        const auto& reg=std::get<Register>(move->destination);
         const auto result=run.value("call i64 @wr_llvm_memory_load32(ptr %memory, i32 "+address+")");
         const auto failed=run.value("icmp uge i64 "+result+", 4294967296");
         run.ir<<"  br i1 "<<failed<<", label %fault, label %loaded\nfault:\n  ret i32 1\nloaded:\n";
         const auto bits=run.value("trunc i64 "+result+" to i32");
-        const auto slot=run.address(reg->index);
+        const auto slot=run.address(reg.index);
         run.ir<<"  store i32 "<<bits<<", ptr "<<slot<<", align 4\n  ret i32 0\n";
         cpp=lift_operands::render_write(move->destination,
             "wr::detail::load32_with_fault_bridge(fm,"+cpp_address+")");
@@ -351,6 +370,38 @@ std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const
     }
     run.ir<<"}\n";
     return MemoryMoveEmission{std::move(run.ir).str(),std::move(cpp)};
+}
+
+std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
+                                                std::span<const Instruction* const> instructions) {
+    Run run;
+    run.ir<<"define i32 @"<<symbol<<"(ptr nonnull align 4 %regs, ptr nonnull %memory) nounwind {\nentry:\n";
+    std::size_t count=0;
+    for(const auto* instruction:instructions) {
+        const auto move=flat_memory_move(*instruction);
+        if(!move)break;
+        if(const auto* src=std::get_if<lift_operands::MemoryOperand>(&move->source)) {
+            const auto address=run.effective_address(src->address);
+            const auto result=run.value("call i64 @wr_llvm_memory_load32(ptr %memory, i32 "+address+")");
+            emit_memory_status(run,run.value("icmp uge i64 "+result+", 4294967296"),count++);
+            run.write(move->destination,run.value("trunc i64 "+result+" to i32"));
+        } else {
+            const auto& dst=std::get<lift_operands::MemoryOperand>(move->destination);
+            const auto address=run.effective_address(dst.address);
+            const auto bits=run.read(move->source);
+            if(bits.empty())break;
+            const auto status=run.value("call i32 @wr_llvm_memory_store32(ptr %memory, i32 "+address+
+                                        ", i32 "+bits+")");
+            emit_memory_status(run,run.value("icmp ne i32 "+status+", 0"),count++);
+            // Stop before another guest instruction can use stale executable bytes.
+            // A store may have modified code and advanced the executable epoch.
+            break;
+        }
+    }
+    if(count<2)return std::nullopt;
+    run.finish({},"i32 0");
+    run.ir<<"}\n";
+    return MemoryRunEmission{std::move(run.ir).str(),count};
 }
 
 } // namespace wr::lift_llvm_registers

@@ -21,4 +21,13 @@ struct MemoryMoveEmission {
 };
 std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const Instruction& instruction);
 
+struct MemoryRunEmission {
+    std::string ir;
+    std::size_t instruction_count{};
+};
+
+// The generated function returns zero on success or a one-based fault index.
+std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
+                                                std::span<const Instruction* const> instructions);
+
 } // namespace wr::lift_llvm_registers

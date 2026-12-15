@@ -2049,7 +2049,11 @@ class Frontend(unittest.TestCase):
                     '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves')
         manifest = json.loads((project / 'manifest.json').read_text(encoding='utf-8'))
         self.assertEqual(manifest['llvm_register_runs']['memory_moves'], 2)
+        self.assertEqual(manifest['llvm_register_runs']['memory_groups'], 1)
         ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertIn('define i32 @wr_llvm_memory_run_L_401000', ir)
+        self.assertNotIn('define i32 @wr_llvm_move_L_401002', ir)
+        self.assertIn('fault.2:', ir)
         self.assertIn('call i64 @wr_llvm_memory_load32', ir)
         self.assertIn('call i32 @wr_llvm_memory_store32', ir)
         self.assertIn('label %fault, label %loaded', ir)
@@ -2058,6 +2062,17 @@ class Frontend(unittest.TestCase):
         self.assertIn('wr::detail::load32_with_fault_bridge(fm,', source)
         self.assertIn('wr::detail::store32_with_fault_bridge(fm,', source)
         self.assertIn('s.eip=0x401002u;', source)
+
+    def test_llvm_memory_run_stops_at_a_store(self):
+        # Two loads, a store, then another load. The store can modify that load.
+        image = make_pe(bytes.fromhex('8b01 8b11 8910 8b19 c3'))
+        project = self.path / 'llvm_store_boundary'
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves')
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('pcs[]={0x401000u,0x401002u,0x401004u}', source)
+        self.assertIn('budget+=3u-fault', source)
+        self.assertIn('s.eip=0x401006u;last_pc=0x401004u;completed+=3u;', source)
 
     def test_experimental_llvm_register_run_keeps_step_fallback(self):
         image = make_pe(bytes.fromhex('b801000000 83c002 83e801 c3'))
