@@ -3,6 +3,19 @@ project(Win2Win VERSION 0.2.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+# Probe the compiler's target because the system processor can describe
+# the build machine when the selected compiler emits a different architecture.
+include(CheckCXXSourceCompiles)
+check_cxx_source_compiles([=[
+#if defined(_M_ARM64EC) || (!defined(_M_X64) && !defined(__x86_64__))
+#error Win2Win requires an x64 compiler target
+#endif
+static_assert(sizeof(void*) == 8);
+int main() { return 0; }
+]=] WIN2WIN_TARGET_X64)
+if(NOT WIN2WIN_TARGET_X64)
+  message(FATAL_ERROR "The current native runtime requires an x64 compiler target")
+endif()
 option(WIN2WIN_SANITIZERS "Enable AddressSanitizer (and UBSan on GCC/Clang outside MSVC mode)" OFF)
 include(cmake/MSVCAddressSanitizer.cmake)
 option(WIN2WIN_HW_FAULT_MEM "Use OS VirtualProtect + SEH hardware-faulted FlatMem" OFF)
@@ -34,10 +47,6 @@ if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zydis/CMakeLists.txt")
   message(FATAL_ERROR "Initialize the pinned decoder: git submodule update --init --recursive third_party/zydis")
 endif()
 add_subdirectory(third_party/zydis EXCLUDE_FROM_ALL)
-# Native x64 helpers preserve the host FP environment and the guest's 80-bit x87 values.
-if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$")
-  message(FATAL_ERROR "The current native runtime requires an x64 host")
-endif()
 set(WR_GAS_ABI sysv)
 if(WIN32)
   set(WR_GAS_ABI win64)
