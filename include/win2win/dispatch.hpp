@@ -103,10 +103,14 @@ private:
 
 // A generated region provides its immutable verification records. Each slice
 // tracks whether it can still use whole-region verification for grouped runs.
+enum class CodeGuardRecords : std::uint8_t { individual, offsets, contiguous };
+
 class LiftedCodeGuard {
 public:
     LiftedCodeGuard(Memory& memory, U32 region_base, std::span<const std::uint8_t> records,
                     bool compact_records = true, CodeRegionProof* shared_proof = nullptr);
+    LiftedCodeGuard(Memory& memory, U32 region_base, std::span<const std::uint8_t> records,
+                    CodeGuardRecords format, CodeRegionProof* shared_proof);
 
     // Older generated projects pass their own TLS state. Accept those calls
     // while using the bounded cache when a whole-region table is available.
@@ -133,7 +137,7 @@ private:
     Memory& memory_;
     U32 region_base_;
     std::span<const std::uint8_t> records_;
-    bool compact_records_;
+    CodeGuardRecords format_;
     bool fast_;
     std::uint64_t slice_epoch_;
     bool region_current_{};

@@ -1,5 +1,6 @@
 #include "win2win/dispatch.hpp"
 
+#include <cstring>
 #include <exception>
 #include <new>
 #include <utility>
@@ -66,7 +67,7 @@ struct RegionKey {
     const std::uint8_t* records{};
     std::size_t size{};
     U32 base{};
-    bool compact{};
+    CodeGuardRecords format{};
     bool operator==(const RegionKey&) const = default;
 };
 
@@ -99,13 +100,64 @@ RegionVerification& verification_for(const RegionKey& key, bool& inserted) noexc
     return entry;
 }
 
+bool verify_contiguous_records(Memory& memory,U32 base,std::span<const std::uint8_t> records) noexcept {
+    try {
+        std::uint64_t pc=base;
+        U32 start=base;
+        constexpr std::size_t batch_size=128;
+        constexpr std::size_t copy_width=16;
+        std::array<std::uint8_t,batch_size+copy_width-1> bytes;
+        std::size_t used=0;
+        const auto flush=[&] {
+            if(!used)return true;
+            bool cacheable=false;
+            const auto expected=std::span(bytes).first(std::exchange(used,0));
+            return memory.verify_code(start,expected,&cacheable) && cacheable;
+        };
+        while(!records.empty()) {
+            if(records.front()==0) {
+                if(records.size()<4 || !flush())return false;
+                pc=std::uint64_t(base)+records[1]+(U32(records[2])<<8);
+                records=records.subspan(3);
+            }
+            const auto length=records.front();
+            records=records.subspan(1);
+            if(length==0 || length>15 || length>records.size() || pc+length>(std::uint64_t{1}<<32))
+                return false;
+            // Keep runs on the fast single-page path. A single instruction
+            // spanning two pages still uses the normal cross-page verifier.
+            if(used && (used+length>batch_size ||
+                        (start/Memory::PAGE)!=(pc+length-1)/Memory::PAGE) && !flush())
+                return false;
+            if(!used)start=U32(pc);
+            // A fixed-width copy can overwrite padding or bytes filled by
+            // the next record. Verification only reads the committed prefix.
+            if(records.size()>=copy_width)
+                std::memcpy(bytes.data()+used,records.data(),copy_width);
+            else
+                std::memcpy(bytes.data()+used,records.data(),length);
+            used+=length;
+            pc+=length;
+            records=records.subspan(length);
+        }
+        return flush();
+    } catch(...) {
+        return false;
+    }
+}
+
 } // namespace
 
 LiftedCodeGuard::LiftedCodeGuard(Memory& memory, U32 region_base, std::span<const std::uint8_t> records,
                                  bool compact_records, CodeRegionProof* shared_proof)
-    : memory_(memory), region_base_(region_base), records_(records), compact_records_(compact_records),
+    : LiftedCodeGuard(memory,region_base,records,
+                      compact_records?CodeGuardRecords::offsets:CodeGuardRecords::individual,shared_proof) {}
+
+LiftedCodeGuard::LiftedCodeGuard(Memory& memory,U32 region_base,std::span<const std::uint8_t> records,
+                                 CodeGuardRecords format,CodeRegionProof* shared_proof)
+    : memory_(memory), region_base_(region_base), records_(records), format_(format),
       fast_(memory.is_fast_page_table()), slice_epoch_(fast_ ? memory.exec_epoch() : 0u) {
-    if (!fast_ || !compact_records_ || records_.empty()) return;
+    if (!fast_ || format_==CodeGuardRecords::individual || records_.empty()) return;
     const auto* domain = memory_.exec_epoch_domain();
     if (shared_proof && shared_proof->matches(domain, slice_epoch_)) {
         region_current_ = true;
@@ -114,9 +166,11 @@ LiftedCodeGuard::LiftedCodeGuard(Memory& memory, U32 region_base, std::span<cons
 
     bool inserted = false;
     auto& entry = verification_for({domain, slice_epoch_, records_.data(), records_.size(),
-                                    region_base_, compact_records_}, inserted);
+                                    region_base_, format_}, inserted);
     if (inserted) {
-        entry.whole = verify_page_bytes(memory_, region_base_, records_.data(), records_.size());
+        entry.whole = format_==CodeGuardRecords::contiguous
+            ? verify_contiguous_records(memory_,region_base_,records_)
+            : verify_page_bytes(memory_,region_base_,records_.data(),records_.size());
     }
     region_current_ = entry.whole;
     if (region_current_ && shared_proof) shared_proof->publish(domain, slice_epoch_);
@@ -140,7 +194,7 @@ void LiftedCodeGuard::verify_slow(U32 pc, std::size_t index, const std::uint8_t*
     const auto mask = std::uint64_t{1} << (index & 63u);
     bool inserted = false;
     auto& entry = verification_for({memory_.exec_epoch_domain(), slice_epoch_, records_.data(),
-                                    records_.size(), region_base_, compact_records_}, inserted);
+                                    records_.size(), region_base_, format_}, inserted);
     const bool can_record = word < entry.checked.size();
     if (entry.whole || (can_record && (entry.checked[word] & mask))) return;
     if (check_code_cached(memory_, pc, expected) && can_record) {

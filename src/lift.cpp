@@ -1012,8 +1012,13 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         return out;
     };
     const auto emit_guard_record=[](std::ostream& out,const PageInsn& pi,
-                                    std::optional<Address> region_base,std::size_t& offset) {
-        if(region_base) {
+                                    std::optional<Address> region_base,std::size_t& offset,
+                                    std::uint64_t* contiguous_pc=nullptr) {
+        if(contiguous_pc && *contiguous_pc!=pi.pc) {
+            out<<"0,";
+            ++offset;
+        }
+        if(region_base && (!contiguous_pc || *contiguous_pc!=pi.pc)) {
             const Address delta=pi.pc-*region_base;
             out<<(delta&0xffu)<<','<<((delta>>8)&0xffu)<<',';
             offset+=2;
@@ -1022,6 +1027,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         out<<pi.raw_bytes.size()<<',';
         for(const auto b:pi.raw_bytes)out<<unsigned(b)<<',';
         offset+=1+pi.raw_bytes.size();
+        if(contiguous_pc)*contiguous_pc=std::uint64_t(pi.pc)+pi.raw_bytes.size();
         return record;
     };
     const auto emit_slice_declaration=[](std::ostream& out,std::string_view symbol) {
@@ -1037,7 +1043,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     const auto emit_slice_open=[&](std::ostream& out,std::string_view symbol,
                                    Address base,std::string_view byte_table,std::string_view proof,
                                    std::optional<Address> fast_entry={},bool single_case=false,
-                                   bool local_cpu=false) {
+                                   bool local_cpu=false,bool packed_guards=false) {
         out<<"void "<<symbol<<"(wr::FastCpu& "<<(local_cpu?"parent_state":"s")
            <<",wr::Cpu& cpu_out,wr::FlatMem& fm,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n";
         if(local_cpu)out<<"#ifdef WIN2WIN_LOCAL_FAST_CPU\nwr::LocalFastCpu local{parent_state};auto& s=local.state;\n"
@@ -1046,6 +1052,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
            <<"wr::PageSliceProgress progress{run,completed,last_pc};\n"
            <<"wr::LiftedCodeGuard guard(m,"<<number(base)<<','<<byte_table;
         if(proof.empty())out<<",false";
+        else if(packed_guards)out<<",wr::CodeGuardRecords::contiguous,&"<<proof;
         else out<<",true,&"<<proof;
         out<<");\n";
         if(fast_entry && !single_case)out<<"if(s.eip=="<<number(*fast_entry)<<")goto "<<label_name(*fast_entry)<<";\n";
@@ -1198,13 +1205,27 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                 const auto byte_table="kBytes_"+sym;
                 const bool compact_verify=!vec.empty() && (vec.back()->pc - ea) < 65536u;
                 const auto proof=compact_verify?"proof_"+sym:std::string{};
+                bool packed_guards=false;
+                if(compact_verify && project_options.fast_codegen) {
+                    std::uint64_t next=ea;
+                    std::size_t gaps=0;
+                    for(const auto* pi:vec) {
+                        gaps+=pi->pc!=next;
+                        next=std::uint64_t(pi->pc)+pi->raw_bytes.size();
+                    }
+                    // A gap marker plus its offset uses three bytes. The
+                    // old table used two offset bytes for every instruction.
+                    packed_guards=3*gaps<2*vec.size();
+                }
                 std::ostringstream fn_table;
                 std::vector<std::size_t> guard_records;
                 guard_records.reserve(vec.size());
                 std::size_t table_offset=0;
+                std::uint64_t contiguous_pc=ea;
                 const auto region_base=compact_verify?std::optional<Address>{ea}:std::nullopt;
                 for(const auto* pi:vec)
-                    guard_records.push_back(emit_guard_record(fn_table,*pi,region_base,table_offset));
+                    guard_records.push_back(emit_guard_record(fn_table,*pi,region_base,table_offset,
+                                                              packed_guards?&contiguous_pc:nullptr));
                 emit_slice_guard_table(src,byte_table,proof,fn_table.view());
                 if(const auto sem=project_options.semantic_index.find(ea); sem!=project_options.semantic_index.end()) {
                     src<<"// Guest VA: "<<hex(ea);
@@ -1212,7 +1233,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                     if(!sem->second.source_file.empty())src<<" | Source: "<<sem->second.source_file;
                     src<<'\n';
                 }
-                emit_slice_open(src,sym,ea,byte_table,proof,fast_entry,single_case,project_options.fast_codegen);
+                emit_slice_open(src,sym,ea,byte_table,proof,fast_entry,single_case,
+                                project_options.fast_codegen,packed_guards);
                 const auto outside_slice="s.eip<"+number(ea)+" || s.eip>"+number(vec.back()->pc);
                 const SliceCases cases{byte_table,host_symbol,goto_targets,guest_cases,single_case};
                 for(std::size_t fi=0;fi<vec.size();++fi) {

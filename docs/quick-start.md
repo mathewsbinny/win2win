@@ -418,6 +418,12 @@ executable bytes. Segment-relative moves use the existing C++ path.
 Keep MSVC-specific PGO options off for the Clang comparison. Use identical
 unity, guard, and verification settings in the two builds.
 
+With `--fast-codegen`, function slices pack their code-check tables when
+consecutive instruction lengths reconstruct more guest offsets than the gap
+markers cost. Whole-region verification checks contiguous bytes in batches
+within a page. The generated slice still checks the original bytes at each
+instruction when its whole-region proof is unavailable or invalidated.
+
 For repeated function-lift builds, add `--incremental-layout`. It groups
 functions without recovered source filenames by 16 KiB guest address ranges.
 Use `--incremental-range-kib N` to choose 4, 8, 16, 32, 64, or 128 KiB.

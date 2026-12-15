@@ -103,6 +103,29 @@ int main(){try{
         fault(FaultKind::unsupported,[&]{changed.before(instruction_pc,0,records.data()+2,guard_budget,false);});
     }
     {
+        constexpr U32 base=0x35fffu;
+        constexpr std::array<std::uint8_t,9> records{2,0x66,0x90,1,0x90,0,5,0,1};
+        constexpr std::array<std::uint8_t,10> complete{2,0x66,0x90,1,0x90,0,5,0,1,0xc3};
+        Memory code;
+        code.set_single_threaded(true);
+        code.map(base&~(Memory::PAGE-1),2*Memory::PAGE,Memory::Read|Memory::Execute);
+        code.initialize(base,std::span(complete).subspan(1,2));
+        code.initialize(base+2,std::span(complete).subspan(4,1));
+        code.initialize(base+5,std::span(complete).last(1));
+        CodeRegionProof proof;
+        LiftedCodeGuard guard(code,base,complete,CodeGuardRecords::contiguous,&proof);
+        CHECK(guard.region_current());
+        LiftedCodeGuard truncated(code,base,records,CodeGuardRecords::contiguous,nullptr);
+        CHECK(!truncated.region_current());
+        const std::array<std::uint8_t,1> changed{0xcc};
+        code.initialize(base+5,changed);
+        std::uint64_t budget=2;
+        guard.before(base+2,1,complete.data()+3,budget,true);
+        CHECK(!guard.region_current() && budget==1);
+        fault(FaultKind::unsupported,[&]{guard.before(base+5,2,complete.data()+8,budget,true);});
+        CHECK(budget==0);
+    }
+    {
         constexpr U32 base=0x40000;
         constexpr std::array<std::uint8_t,4> first{0,0,1,0x90}, mismatch{0,0,1,0xcc};
         Memory code;

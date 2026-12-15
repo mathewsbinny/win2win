@@ -2035,6 +2035,8 @@ class Frontend(unittest.TestCase):
         self.assertIn('if(s.eip==0x401000u)goto L_401000;', primary)
         self.assertIn('switch(s.eip)', primary)
         self.assertIn('case 0x401006u:', primary)
+        self.assertIn('[]={3,131,192,1,2,235,1,0,6,0,2,41,201,1,195,};', primary)
+        self.assertIn('guard.before(0x401006u,2,kBytes_fn_401000+10,', primary)
         first = primary.split('case 0x401000u:', 1)[1].split('case 0x401003u:', 1)[0]
         self.assertIn('guard.region_current() && completed+3u<=limit && budget>=2u', first)
         self.assertIn('auto v=a+b;', first)
@@ -2234,7 +2236,8 @@ class Frontend(unittest.TestCase):
         self.assertEqual(tu.count('wr::LiftedCodeGuard guard('), 1)
         self.assertNotIn('thread_local', tu)
         self.assertIn('run.first_instruction_prepaid', tu)
-        self.assertIn('guard.before(0x401000u,0,kBytes_fn_401000+2,', tu)
+        self.assertIn('wr::CodeGuardRecords::contiguous', tu)
+        self.assertIn('guard.before(0x401000u,0,kBytes_fn_401000+0,', tu)
         self.assertNotIn('m.exec_epoch()', tu)
         # CMP must publish flags before Jcc so a slice can end at either PC.
         proj_pg = self.path / 'pg_proj'
