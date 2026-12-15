@@ -3,6 +3,7 @@
 #include "win2win/process.hpp"
 
 #ifdef _WIN32
+#include "boundary_profile.hpp"
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -307,6 +308,7 @@ class Direct3D11 final : public D3d11Host {
                 p.memory.check(guest_initial[0],desc.ByteWidth,Memory::Read);
                 bytes.resize(desc.ByteWidth);
                 p.memory.copy_out(guest_initial[0],bytes);
+                record_boundary_payload(p,{.from_guest=bytes.size()});
                 initial.pSysMem=bytes.data();
             }
             initial.SysMemPitch=guest_initial[1];
@@ -411,6 +413,7 @@ class Direct3D11 final : public D3d11Host {
                 p.memory.check(guest[0],std::size_t(bytes),Memory::Read);
                 data[i].resize(std::size_t(bytes));
                 p.memory.copy_out(guest[0],data[i]);
+                record_boundary_payload(p,{.from_guest=bytes});
                 initial[i]={data[i].data(),guest[1],guest[2]};
                 copied+=bytes;
             }
@@ -461,6 +464,7 @@ class Direct3D11 final : public D3d11Host {
                 p.memory.check(guest[0],std::size_t(bytes),Memory::Read);
                 data[mip].resize(std::size_t(bytes));
                 p.memory.copy_out(guest[0],data[mip]);
+                record_boundary_payload(p,{.from_guest=bytes});
                 initial[mip]={data[mip].data(),guest[1],guest[2]};
                 copied+=bytes;
             }
@@ -603,6 +607,7 @@ class Direct3D11 final : public D3d11Host {
                                     std::memcpy(arena.data()+alias,mapping.pData,mapped_bytes);
                                 else
                                     p.memory.copy_in(alias,std::span(static_cast<const std::uint8_t*>(mapping.pData),mapped_bytes));
+                                record_boundary_payload(p,{.to_guest=mapped_bytes});
                             }
                         }
                     }
@@ -643,6 +648,7 @@ class Direct3D11 final : public D3d11Host {
                     std::memcpy(m.native_data,arena.data()+m.buffer,m.bytes);
                 else
                     p.memory.copy_out(m.buffer,std::span(static_cast<std::uint8_t*>(m.native_data),m.bytes));
+                record_boundary_payload(p,{.from_guest=m.bytes});
             }
             release_transfer_window(m.pool_bucket,m.buffer);
         } else {
@@ -726,6 +732,7 @@ class Direct3D11 final : public D3d11Host {
         p.memory.check(a[4],std::size_t(bytes),Memory::Read);
         std::vector<std::uint8_t> source(static_cast<std::size_t>(bytes));
         p.memory.copy_out(a[4],source);
+        record_boundary_payload(p,{.from_guest=source.size()});
         context.UpdateSubresource(resource,a[2],a[3]?&box:nullptr,source.data(),a[5],a[6]);
         return 0;
     }

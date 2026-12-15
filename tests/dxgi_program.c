@@ -11,6 +11,7 @@ int _fltused;
 
 static DWORD records[320];
 static DWORD count;
+static UINT readback_pitches[5];
 #define RECORD(value) records[count++]=(DWORD)(value)
 
 static DXGI_MODE_DESC modes[256];
@@ -285,6 +286,7 @@ static void check_video_plane(ID3D11Device* device,ID3D11DeviceContext* context)
     const HRESULT initial_result=ID3D11DeviceContext_Map(context,(ID3D11Resource*)readback,0,D3D11_MAP_READ,0,&initial_mapping);
     RECORD(initial_result);
     if(FAILED(initial_result) || !initial_mapping.pData || initial_mapping.RowPitch<8)ExitProcess(39);
+    readback_pitches[0]=initial_mapping.RowPitch;
     for(UINT y=0;y<4;++y) {
         const BYTE* row=(const BYTE*)initial_mapping.pData+y*initial_mapping.RowPitch;
         for(UINT x=0;x<8;++x) {
@@ -300,6 +302,7 @@ static void check_video_plane(ID3D11Device* device,ID3D11DeviceContext* context)
     const HRESULT result=ID3D11DeviceContext_Map(context,(ID3D11Resource*)readback,0,D3D11_MAP_READ,0,&mapped);
     RECORD(result);
     if(FAILED(result) || !mapped.pData || mapped.RowPitch<8)ExitProcess(36);
+    readback_pitches[1]=mapped.RowPitch;
     for(UINT y=0;y<4;++y) {
         DWORD digest=0x811c9dc5;
         const BYTE* row=(const BYTE*)mapped.pData+y*mapped.RowPitch;
@@ -340,6 +343,7 @@ static void check_video_plane(ID3D11Device* device,ID3D11DeviceContext* context)
     const HRESULT rgba_hr=ID3D11DeviceContext_Map(context,(ID3D11Resource*)rgba_readback,0,D3D11_MAP_READ,0,&rgba_mapped);
     RECORD(rgba_hr);
     if(FAILED(rgba_hr) || !rgba_mapped.pData || rgba_mapped.RowPitch<16)ExitProcess(45);
+    readback_pitches[2]=rgba_mapped.RowPitch;
     for(UINT y=0;y<2;++y) {
         const DWORD* row=(const DWORD*)((const BYTE*)rgba_mapped.pData+y*rgba_mapped.RowPitch);
         for(UINT x=0;x<4;++x) {
@@ -381,6 +385,46 @@ static void check_video_plane(ID3D11Device* device,ID3D11DeviceContext* context)
     ID3D11DeviceContext_Unmap(context,(ID3D11Resource*)buf_readback,0);
     ID3D11Buffer_Release(buf_readback);
     ID3D11Buffer_Release(default_buf);
+
+    static const D3D11_TEXTURE3D_DESC volume_desc={
+        4,2,2,1,DXGI_FORMAT_R8_UNORM,D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE,0,0
+    };
+    static const D3D11_TEXTURE3D_DESC volume_readback_desc={
+        4,2,2,1,DXGI_FORMAT_R8_UNORM,D3D11_USAGE_STAGING,0,D3D11_CPU_ACCESS_READ,0
+    };
+    static const BYTE volume_seed[2][3][8]={
+        {{1,2,3,4},{5,6,7,8}},{{9,10,11,12},{13,14,15,16}}
+    };
+    static const BYTE volume_patch[2][3][4]={
+        {{101,102},{103,104}},{{105,106},{107,108}}
+    };
+    static const D3D11_SUBRESOURCE_DATA volume_initial={volume_seed,8,24};
+    static const D3D11_BOX volume_box={1,0,0,3,2,2};
+    ID3D11Texture3D *volume=NULL, *volume_readback=NULL;
+    RECORD(ID3D11Device_CreateTexture3D(device,&volume_desc,&volume_initial,&volume));
+    RECORD(ID3D11Device_CreateTexture3D(device,&volume_readback_desc,NULL,&volume_readback));
+    if(!volume || !volume_readback)ExitProcess(50);
+    ID3D11DeviceContext_UpdateSubresource(context,(ID3D11Resource*)volume,0,&volume_box,volume_patch,4,12);
+    ID3D11DeviceContext_CopyResource(context,(ID3D11Resource*)volume_readback,(ID3D11Resource*)volume);
+    D3D11_MAPPED_SUBRESOURCE volume_mapping;
+    if(FAILED(ID3D11DeviceContext_Map(context,(ID3D11Resource*)volume_readback,0,D3D11_MAP_READ,0,&volume_mapping)) ||
+       !volume_mapping.pData || volume_mapping.RowPitch<4 || volume_mapping.DepthPitch<volume_mapping.RowPitch+4)
+        ExitProcess(51);
+    readback_pitches[3]=volume_mapping.RowPitch;
+    readback_pitches[4]=volume_mapping.DepthPitch;
+    for(UINT z=0;z<2;++z) {
+        for(UINT y=0;y<2;++y) {
+            const BYTE* row=(const BYTE*)volume_mapping.pData+z*volume_mapping.DepthPitch+y*volume_mapping.RowPitch;
+            for(UINT x=0;x<4;++x) {
+                const BYTE expected=x>=1 && x<=2?volume_patch[z][y][x-1]:volume_seed[z][y][x];
+                if(row[x]!=expected)ExitProcess(52);
+                RECORD(row[x]);
+            }
+        }
+    }
+    ID3D11DeviceContext_Unmap(context,(ID3D11Resource*)volume_readback,0);
+    ID3D11Texture3D_Release(volume_readback);
+    ID3D11Texture3D_Release(volume);
 
     static const D3D11_TEXTURE2D_DESC mip_desc={
         4,4,2,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,
@@ -634,6 +678,7 @@ void WINAPI probe(void) {
     IDXGIFactory_Release(factory);
     FreeLibrary(module);
 
+    for(UINT i=0;i<ARRAYSIZE(readback_pitches);++i)RECORD(readback_pitches[i]);
     const HANDLE file=CreateFileA("record.bin",GENERIC_WRITE,0,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
     if(file==INVALID_HANDLE_VALUE)ExitProcess(15);
     DWORD written=0;

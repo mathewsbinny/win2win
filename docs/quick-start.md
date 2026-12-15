@@ -413,9 +413,10 @@ counts, fast-path counts, total and maximum service time, serialized mutex
 wait, time spent in guest callbacks, and the declared stack argument bytes
 for dispatches through the serialized or cooperative path.
 The payload fields record bytes copied in each direction for DirectInput
-state and buffered events and DirectSound lock and unlock sample data.
-Copies are counted after they complete, including each segment of a
-wrapped DirectSound buffer. Service time
+state and buffered events, DirectSound lock and unlock sample data, and
+D3D11 buffer and texture uploads and pooled map transfers. Direct mappings
+alias host memory and incur no counted copy. D3D11 counts the copied span
+including any gaps between rows or slices. Service time
 includes guest callbacks. Mutex wait is reported separately, and time
 spent parked after a cooperative wait yields is outside the service interval.
 Use this opt-in report to find expensive boundaries before collecting

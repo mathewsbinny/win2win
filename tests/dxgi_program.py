@@ -56,10 +56,14 @@ def main():
     present_timing = translated / "present-timing.csv"
     recompiled = build / f"{fixture.stem} Recompiled.exe"
     run([str(recompiled), str(fixture), "--root", str(translated),
-         "--allow-write", "--present-timing", str(present_timing), "--report", str(report)], out)
+         "--allow-write", "--profile-boundaries", "--present-timing", str(present_timing),
+         "--report", str(report)], out)
 
     native = list(struct.iter_unpack("<I", (original / "record.bin").read_bytes()))
     guest = list(struct.iter_unpack("<I", (translated / "record.bin").read_bytes()))
+    # The last five values report host-dependent row and slice pitches. Resource
+    # contents must match even when native and translated mappings use different pitches.
+    native, guest = native[:-5], guest[:-5]
     assert len(native) == len(guest), (native, guest)
     assert native == guest, [(i, before, after) for i, (before, after) in enumerate(zip(native, guest))
                               if before != after]
@@ -102,10 +106,38 @@ def main():
                 "ID3D11DeviceContext::CSSetSamplers", "ID3D11DeviceContext::CopySubresourceRegion",
                 "ID3D11DeviceContext::GenerateMips", "ID3D11DeviceContext::Flush", "ID3D11DeviceContext::ClearState",
                 "ID3D11DeviceContext::End", "ID3D11DeviceContext::GetData",
-                "ID3D11DeviceContext::UpdateSubresource", "ID3D11Device::CheckFeatureSupport"}
+                "ID3D11DeviceContext::UpdateSubresource", "ID3D11Device::CreateTexture3D",
+                "ID3D11Device::CheckFeatureSupport"}
     observed = {item["symbol"] for item in evidence["api_dispatch_totals"] if item["completed"]}
     assert expected <= observed, observed
+    play = out / "play-profiled"
+    play.mkdir(exist_ok=True)
+    play_report = play / "process.json"
+    run([str(recompiled), str(fixture), "--root", str(play), "--allow-write",
+         "--play", "--profile-boundaries", "--report", str(play_report)], out)
+    play_records = [value for value, in struct.iter_unpack("<I", (play / "record.bin").read_bytes())]
+    assert [(value,) for value in play_records[:-5]] == native
+    first_r8, second_r8, rgba, volume_row, volume_slice = play_records[-5:]
+    assert min(first_r8, second_r8) >= 8 and rgba >= 16
+    assert volume_row >= 4 and volume_slice >= volume_row + 4
+    expected_readback = (3 * (first_r8 + second_r8) + 16 + rgba + 16 + 16 + 4096
+                         + volume_slice + volume_row + 4)
+    for data, readback, writeback in (
+            (evidence, 0, 0),
+            (json.loads(play_report.read_text()), expected_readback, 4096)):
+        rows = {row["api"].partition("!")[2]: row for row in data["boundary_profile"]}
+        for symbol, to_guest, from_guest in (
+                ("ID3D11Device::CreateBuffer", 0, 48 + 6 + 16),
+                ("ID3D11Device::CreateTexture2D", 0, 4 + 3 * 12 + 8),
+                ("ID3D11Device::CreateTexture3D", 0, 24 + 8 + 4),
+                ("ID3D11DeviceContext::UpdateSubresource", 0, 44 + 5 + 32 + 8 + 16 + 8 + 18),
+                ("ID3D11DeviceContext::Map", readback, 0),
+                ("ID3D11DeviceContext::Unmap", 0, writeback)):
+            row = rows[symbol]
+            assert (row["payload_to_guest_bytes"], row["payload_from_guest_bytes"]) == (
+                to_guest, from_guest), row
     print(f"Native PE32 and translated x64 matched {len(native)} DXGI and D3D11 startup records.")
+    print(f"D3D11 pooled readback copied {expected_readback} bytes; writeback copied 4096 bytes.")
     return 0
 
 
