@@ -2041,6 +2041,24 @@ class Frontend(unittest.TestCase):
         self.invoke('project', image, project, *base, '--refresh-project')
         self.assertTrue(all(not path.exists() for path in artifacts))
 
+    def test_experimental_llvm_memory_moves_use_fault_bridge(self):
+        # mov eax,[ecx]; mov [edx],eax; mov eax,fs:[ecx]; ret
+        image = make_pe(bytes.fromhex('8b01 8902 648b01 c3'))
+        project = self.path / 'llvm_memory_moves'
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves')
+        manifest = json.loads((project / 'manifest.json').read_text(encoding='utf-8'))
+        self.assertEqual(manifest['llvm_register_runs']['memory_moves'], 2)
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertIn('call i64 @wr_llvm_memory_load32', ir)
+        self.assertIn('call i32 @wr_llvm_memory_store32', ir)
+        self.assertIn('label %fault, label %loaded', ir)
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('wr::detail::rethrow_llvm_memory_fault();', source)
+        self.assertIn('wr::detail::load32_with_fault_bridge(fm,', source)
+        self.assertIn('wr::detail::store32_with_fault_bridge(fm,', source)
+        self.assertIn('s.eip=0x401002u;', source)
+
     def test_experimental_llvm_register_run_keeps_step_fallback(self):
         image = make_pe(bytes.fromhex('b801000000 83c002 83e801 c3'))
         project = self.path / 'llvm_runs'

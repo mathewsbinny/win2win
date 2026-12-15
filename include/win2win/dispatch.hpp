@@ -1,6 +1,22 @@
 #pragma once
 #include "win2win/integer.hpp"
 namespace wr {
+namespace detail {
+// A load returns its unsigned 32-bit value or sets bit 32 on failure.
+// A store returns zero on success. Retrieve a failure on the same thread.
+extern "C" std::uint64_t wr_llvm_memory_load32(const FlatMem* memory,U32 address) noexcept;
+extern "C" U32 wr_llvm_memory_store32(const FlatMem* memory,U32 address,U32 value) noexcept;
+[[noreturn]] void rethrow_llvm_memory_fault();
+inline U32 load32_with_fault_bridge(const FlatMem& memory,U32 address) {
+    const auto result=wr_llvm_memory_load32(&memory,address);
+    if(result>>32)rethrow_llvm_memory_fault();
+    return U32(result);
+}
+inline void store32_with_fault_bridge(const FlatMem& memory,U32 address,U32 value) {
+    if(wr_llvm_memory_store32(&memory,address,value))rethrow_llvm_memory_fault();
+}
+}
+
 inline void check_code(Memory& memory,U32 pc,std::initializer_list<std::uint8_t> expected) {
     if(expected.size()>15)throw std::runtime_error("invalid generated instruction length");
     if(!memory.verify_code(pc,std::span<const std::uint8_t>(expected.begin(),expected.size())))

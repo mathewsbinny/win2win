@@ -323,6 +323,8 @@ std::string coverage_json(const Graph& g,std::span<const CoverageImage> images) 
 void emit_project(const Image& image,const Graph& graph,const std::filesystem::path& output,bool partial,
                   std::span<const LiftedImage> modules,const std::set<Address>& hot_entries,
                   const EmitProjectOptions& project_options) {
+    if(project_options.llvm_memory_moves && !project_options.llvm_register_runs)
+        throw std::runtime_error("--experimental-llvm-memory-moves requires --experimental-llvm-register-runs");
     if(project_options.llvm_register_runs && (!project_options.function_lift || !project_options.fast_codegen))
         throw std::runtime_error("--experimental-llvm-register-runs requires --function-lift and --fast-codegen");
     if(project_options.incremental_layout && !project_options.function_lift)
@@ -674,7 +676,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
            <<"if(completed==limit)return;"<<(contains(last.next)?"goto "+label_name(last.next)+";":"return;")<<"}\n";
     };
     std::ostringstream llvm_register_runs,llvm_register_declarations;
-    std::size_t llvm_straight_groups=0,llvm_branch_groups=0;
+    std::size_t llvm_straight_groups=0,llvm_branch_groups=0,llvm_memory_moves=0;
     std::vector<Address> llvm_instruction_sites;
     const auto emit_llvm_register_run=[&](std::ostream& out,std::size_t begin,std::size_t end,
                                          const auto& instruction_at) {
@@ -842,8 +844,30 @@ add_executable(recompiled_program main.cpp dispatch.cpp
            <<"last_pc="<<number(pi.pc)<<";if(++completed==limit)return;\n";
         emit_branch_destinations(out,*pi.target,pi.next,contains);
     };
+    const auto emit_llvm_memory_move=[&](std::ostream& out,const PageInsn& pi) {
+        if(!project_options.llvm_memory_moves || pi.unsupported || !pi.may_fault || pi.needs_full_cpu)
+            return false;
+        const auto symbol="wr_llvm_move_"+label_name(pi.pc);
+        const auto emission=lift_llvm_registers::emit_memory_move(symbol,graph.instructions.at(pi.pc));
+        if(!emission)return false;
+        ++llvm_memory_moves;
+        llvm_instruction_sites.push_back(pi.pc);
+        llvm_register_runs<<emission->ir;
+        llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol<<"(wr::U32*,const wr::FlatMem*);\n";
+        out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\nif("<<symbol
+           <<"(s.r.data(),&fm))wr::detail::rethrow_llvm_memory_fault();\n";
+        emit_fallthrough(out,pi);
+        // Keep the host AV within a translator-enabled catch frame on clang-cl.
+        out<<"#elif defined(WIN2WIN_HW_FAULT_MEM) && defined(__clang__)\n"
+           <<emission->bridged_cpp;
+        emit_fallthrough(out,pi);
+        out<<"#else\n";
+        return true;
+    };
     const auto emit_case_effects=[&](std::ostream& out,const PageInsn& pi) {
+        const bool has_llvm=emit_llvm_memory_move(out,pi);
         emit_body(out,pi);
+        if(has_llvm)out<<"#endif\n";
         out<<"last_pc="<<number(pi.pc)<<";";
     };
     const auto emit_fixed_successor=[&](std::ostream& out,const PageInsn& pi,Address target,const auto& contains) {
@@ -1148,8 +1172,15 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             record_guest_locations(fname,guest_cases,0);
             page_files.push_back(fname);
         }
-        if(project_options.llvm_register_runs)
-            files["llvm_register_runs.hpp"]="#pragma once\n"+llvm_register_declarations.str();
+        if(project_options.llvm_register_runs) {
+            std::string header="#pragma once\n";
+            if(llvm_memory_moves)header+=
+                "#include <win2win/generated_runtime_abi.hpp>\n"
+                "#if (defined(WIN2WIN_LLVM_REGISTER_RUNS) || (defined(WIN2WIN_HW_FAULT_MEM) && defined(__clang__))) && WR_LLVM_MEMORY_BRIDGE_ABI != 1\n"
+                "#error Experimental LLVM memory moves require memory bridge ABI 1\n"
+                "#endif\n";
+            files["llvm_register_runs.hpp"]=header+llvm_register_declarations.str();
+        }
         dispatch<<"#include \"functions.hpp\"\n";
         if(!fn_insns.empty()) {
             dispatch<<"static constexpr wr::FunctionDispatchEntry kFunctions[]={\n";
@@ -1294,7 +1325,11 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     }
     cmake<<")\n";
     if(llvm_register_runs.tellp()>0) {
-        files["llvm_register_runs.ll"]="declare i8 @llvm.ctpop.i8(i8)\n"+llvm_register_runs.str();
+        std::string llvm_declarations="declare i8 @llvm.ctpop.i8(i8)\n";
+        if(llvm_memory_moves)llvm_declarations+=
+            "declare i64 @wr_llvm_memory_load32(ptr, i32) nounwind\n"
+            "declare i32 @wr_llvm_memory_store32(ptr, i32, i32) nounwind\n";
+        files["llvm_register_runs.ll"]=llvm_declarations+llvm_register_runs.str();
         cmake<<R"cmake(option(WIN2WIN_LLVM_REGISTER_RUNS "Compile the emitted LLVM register runs" ON)
 if(WIN2WIN_LLVM_REGISTER_RUNS)
 if(NOT WIN32 OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR NOT MSVC)
@@ -1534,7 +1569,9 @@ endif()
         std::ranges::sort(llvm_instruction_sites);
         const auto duplicates=std::ranges::unique(llvm_instruction_sites);
         manifest<<",\"llvm_register_runs\":{\"straight_groups\":"<<llvm_straight_groups
-                <<",\"branch_groups\":"<<llvm_branch_groups<<",\"instruction_sites\":"
+                <<",\"branch_groups\":"<<llvm_branch_groups;
+        if(project_options.llvm_memory_moves)manifest<<",\"memory_moves\":"<<llvm_memory_moves;
+        manifest<<",\"instruction_sites\":"
                 <<(duplicates.begin()-llvm_instruction_sites.begin())<<'}';
     }
     manifest<<",\"instruction_guard\":\"compare original bytes before each translated instruction\"}\n";

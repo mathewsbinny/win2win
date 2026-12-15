@@ -1,4 +1,4 @@
-#include "win2win/memory.hpp"
+#include "win2win/dispatch.hpp"
 #include <exception>
 #include <functional>
 #include <iostream>
@@ -55,12 +55,37 @@ void guest_fault(wr::Memory& memory,const std::function<void()>& operation,unsig
     check(caught,"expected guest memory fault");
     other_thread_can_enter(memory);
 }
+void llvm_memory_bridge(wr::Memory& memory) {
+    wr::FlatMem flat(memory);
+    using namespace wr::detail;
+    check(wr_llvm_memory_store32(&flat,0x10008,0xffffffffu)==0,"LLVM bridge rejected a writable page");
+    check(wr_llvm_memory_load32(&flat,0x10008)==0xffffffffu,"LLVM bridge misread all-ones data");
+    guest_fault(memory,[&] {
+        check(wr_llvm_memory_load32(&flat,0x12000)==(std::uint64_t{1}<<32),"LLVM bridge lost load failure");
+        rethrow_llvm_memory_fault();
+    },wr::Memory::Read);
+    guest_fault(memory,[&] {
+        check(wr_llvm_memory_store32(&flat,0x11000,0xffffffffu)==1,"LLVM bridge lost store failure");
+        rethrow_llvm_memory_fault();
+    },wr::Memory::Write);
+    bool consumed=false;
+    try { rethrow_llvm_memory_fault(); }
+    catch(const std::logic_error&) { consumed=true; }
+    check(consumed,"LLVM bridge retained a consumed fault");
+    check(wr_llvm_memory_load32(&flat,0x11000)==0,"LLVM bridge changed a read-only page");
+}
 #if defined(_WIN32) && defined(WIN2WIN_HW_FAULT_MEM)
 void __cdecl test_se_translator(unsigned int, _EXCEPTION_POINTERS*) {}
 
-bool has_hardware_fault(wr::FlatMem& memory, wr::Memory::U32 address, unsigned access) {
+bool has_hardware_fault(wr::FlatMem& memory, wr::Memory::U32 address, unsigned access,
+                        bool bridge=false) {
     try {
-        if (access == wr::Memory::Write) memory.store(address, 0x12345678, 32);
+        if(bridge) {
+            const bool failed=access==wr::Memory::Write
+                ? wr::detail::wr_llvm_memory_store32(&memory,address,0x12345678)!=0
+                : (wr::detail::wr_llvm_memory_load32(&memory,address)>>32)!=0;
+            if(failed)wr::detail::rethrow_llvm_memory_fault();
+        } else if (access == wr::Memory::Write) memory.store(address, 0x12345678, 32);
         else (void)memory.load(address, 32);
     } catch (const wr::GuestFault& fault) {
         return fault.kind == wr::FaultKind::memory && fault.address == address &&
@@ -81,6 +106,10 @@ void hardware_fault_arenas() {
         wr::FlatMem committed(first);
         check(has_hardware_fault(committed,0x60000,wr::Memory::Read),"new no-access page allowed a hardware read");
         check(has_hardware_fault(committed,0x61000,wr::Memory::Write),"new read-only page allowed a hardware write");
+        check(has_hardware_fault(committed,0x60000,wr::Memory::Read,true),
+              "LLVM bridge lost a translated hardware read fault");
+        check(has_hardware_fault(committed,0x61000,wr::Memory::Write,true),
+              "LLVM bridge lost a translated hardware write fault");
         first.protect(0x60000,wr::Memory::PAGE,wr::Memory::Read|wr::Memory::Write);
         check(committed.load(0x60000,32)==0,"newly accessible page was not zero-initialized");
     }
@@ -99,9 +128,16 @@ void hardware_fault_arenas() {
     bool first_caught = false, second_caught = false;
     const auto run = [&](wr::Memory& memory, wr::Memory::U32 address, bool& caught) {
         wr::FlatMem flat(memory);
+        const auto status=wr::detail::wr_llvm_memory_store32(&flat,address,0x12345678);
+        // Both faults must be pending before either thread consumes its own.
         ready.arrive_and_wait();
-        caught = has_hardware_fault(flat, address, wr::Memory::Write);
-        ready.arrive_and_wait();
+        if(status) {
+            try { wr::detail::rethrow_llvm_memory_fault(); }
+            catch(const wr::GuestFault& fault) {
+                caught=fault.kind==wr::FaultKind::memory && fault.address==address &&
+                       fault.memory_access==wr::Memory::Write;
+            }
+        }
     };
     std::thread a(run, std::ref(first), 0x40400u, std::ref(first_caught));
     std::thread b(run, std::ref(second), 0x50500u, std::ref(second_caught));
@@ -123,6 +159,7 @@ int main() {
         memory.commit(0x10000,0x1000,wr::Memory::Read|wr::Memory::Write);
         memory.commit(0x11000,0x1000,wr::Memory::Read);
         memory.store(0x10000,0x13572468,32);
+        llvm_memory_bridge(memory);
         std::array<std::uint8_t,4> bytes{1,2,3,4};
         guest_fault(memory,[&]{(void)memory.load(0,32);},wr::Memory::Read);
         guest_fault(memory,[&]{memory.store(0,0,32);},wr::Memory::Write);

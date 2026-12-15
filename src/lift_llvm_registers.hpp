@@ -14,4 +14,11 @@ std::optional<std::string> emit_branch(std::string_view symbol,const Instruction
                                        std::span<const Instruction* const> taken,
                                        std::span<const Instruction* const> fallthrough);
 
+// Returns a status before the caller advances the guest instruction pointer.
+struct MemoryMoveEmission {
+    std::string ir;
+    std::string bridged_cpp;
+};
+std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const Instruction& instruction);
+
 } // namespace wr::lift_llvm_registers

@@ -1,6 +1,8 @@
 #include "win2win/dispatch.hpp"
 
+#include <exception>
 #include <new>
+#include <utility>
 
 namespace wr {
 namespace detail {
@@ -18,6 +20,39 @@ WIN2WIN_COLD_FAULT void raise_guest_fault(FaultKind kind,U32 pc,const char* mess
 
 WIN2WIN_COLD_FAULT void raise_divide_fault(DivideError error,U32 pc,const char* message) {
     throw GuestFault(error,pc,message);
+}
+
+namespace {
+
+thread_local std::exception_ptr llvm_memory_fault;
+
+} // namespace
+
+// Use the normal guest-memory checks while keeping the IR frame nounwind.
+// A failing access transfers the original exception to its C++ caller.
+extern "C" std::uint64_t wr_llvm_memory_load32(const FlatMem* memory,U32 address) noexcept {
+    try {
+        return memory->load(address,32);
+    } catch(...) {
+        llvm_memory_fault=std::current_exception();
+        return std::uint64_t{1}<<32;
+    }
+}
+
+extern "C" U32 wr_llvm_memory_store32(const FlatMem* memory,U32 address,U32 value) noexcept {
+    try {
+        memory->store(address,value,32);
+        return 0;
+    } catch(...) {
+        llvm_memory_fault=std::current_exception();
+        return 1;
+    }
+}
+
+WIN2WIN_COLD_FAULT void rethrow_llvm_memory_fault() {
+    auto fault=std::exchange(llvm_memory_fault,{});
+    if(!fault)throw std::logic_error("LLVM memory bridge reported a fault without an exception");
+    std::rethrow_exception(fault);
 }
 
 #undef WIN2WIN_COLD_FAULT

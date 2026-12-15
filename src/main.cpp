@@ -464,6 +464,10 @@ int main(int argc,char** argv) {
                 if(command!="project")throw std::runtime_error("--experimental-llvm-register-runs requires project");
                 project_options.llvm_register_runs=true;continue;
             }
+            if(arg=="--experimental-llvm-memory-moves"){
+                if(command!="project")throw std::runtime_error("--experimental-llvm-memory-moves requires project");
+                project_options.llvm_memory_moves=true;continue;
+            }
             if(arg=="--incremental-layout"){
                 if(command!="project")throw std::runtime_error("--incremental-layout requires project");
                 project_options.incremental_layout=true;continue;

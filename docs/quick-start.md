@@ -382,6 +382,13 @@ same slice. Build the project with clang-cl. Set
 project using C++ throughout. Other instructions and interrupted runs use
 the generated C++ path.
 
+Add `--experimental-llvm-memory-moves` to test 32-bit flat-memory
+`MOV` instructions in the same LLVM build. The bridge uses the runtime's
+normal guest-memory checks and returns fault status to the C++ dispatcher
+before it advances the guest PC or retires the instruction. The clang-cl C++
+fallback for these moves uses the same bridge in hardware-fault builds.
+Segment-relative moves use the existing C++ path.
+
 Keep MSVC-specific PGO options off for the Clang comparison. Use identical
 unity, guard, and verification settings in the two builds.
 
