@@ -162,8 +162,7 @@ void Process::bind_snapshot_image(const Image& image, std::span<const LiftedImag
 void Process::save_snapshot(const std::filesystem::path& path) {
     if(!loaded_)throw std::runtime_error("cannot snapshot an unloaded process");
     if(has_live_guest_workers())throw std::runtime_error("cannot snapshot while guest worker threads are running");
-    if (has_active_deferred_static_tls()) throw std::runtime_error("cannot snapshot while a late-loaded TLS module is active");
-    if (has_dynamic_lifted_modules()) throw std::runtime_error("cannot snapshot while a late-loaded lifted DLL is active");
+    if (loader_owner_) throw std::runtime_error("cannot snapshot during a lifted DLL loader callback");
     if (!fls_callbacks_.empty() || !fls_threads_.empty() || !fls_freeing_.empty())
         throw std::runtime_error("cannot snapshot while fiber-local storage is active");
     std::ofstream file(path, std::ios::binary | std::ios::trunc);
@@ -172,7 +171,8 @@ void Process::save_snapshot(const std::filesystem::path& path) {
     std::ostream out(&checksummed);
     auto write_pod=[&](const auto& v){out.write(reinterpret_cast<const char*>(&v),sizeof(v));};
     auto& w=state();
-    out.write(w.file_apis_ansi ? "W2WPROC5" : "W2WPROC6", 8);
+    const bool lifted = std::ranges::any_of(modules_, [](const auto& item) { return item.second.image_size != 0; });
+    out.write(lifted ? "W2WPROC7" : w.file_apis_ansi ? "W2WPROC5" : "W2WPROC6", 8);
     out.write(snapshot_image_identity_.data(), static_cast<std::streamsize>(snapshot_image_identity_.size()));
     write_pod(cpu.r);
     write_pod(cpu.eip);
@@ -189,7 +189,36 @@ void Process::save_snapshot(const std::filesystem::path& path) {
     write_pod(api_calls);
     const auto tls_state=static_cast<std::uint32_t>(tls_callback_state_);
     write_pod(tls_state);
-    if (!w.file_apis_ansi) write_pod(std::uint8_t{0});
+    if (lifted || !w.file_apis_ansi) write_pod(std::uint8_t(w.file_apis_ansi));
+    if (lifted) {
+        write_pod(next_module_);
+        write_pod(U32(modules_.size()));
+        for (const auto& [name, module] : modules_) {
+            write_pod(U32(name.size()));
+            out.write(name.data(), static_cast<std::streamsize>(name.size()));
+            write_pod(module.handle);
+            write_pod(module.references);
+            write_pod(std::uint8_t(module.pinned));
+            write_pod(std::uint8_t(module.visible));
+            write_pod(std::uint8_t(module.thread_notifications));
+            write_pod(U32(module.forward_dependencies.size()));
+            for (const auto& dependency : module.forward_dependencies) write_pod(modules_.at(dependency).handle);
+        }
+        write_pod(U32(attached_lifted_modules_.size()));
+        for (const auto& name : attached_lifted_modules_) write_pod(modules_.at(name).handle);
+        write_pod(U32(std::ranges::count_if(static_tls_, [](const auto& item) { return !item.startup; })));
+        for (const auto& item : static_tls_) {
+            if (item.startup) continue;
+            write_pod(item.module);
+            write_pod(item.slot);
+            const auto& block = item.blocks_by_thread.at(1);
+            write_pod(block.slot_address);
+            write_pod(block.address);
+            write_pod(U32(item.initial.size()));
+            if (!item.initial.empty())
+                out.write(reinterpret_cast<const char*>(item.initial.data()), static_cast<std::streamsize>(item.initial.size()));
+        }
+    }
     const auto write_u32_map=[&](const std::map<U32,U32>& m) {
         const std::uint32_t n=std::uint32_t(m.size());write_pod(n);
         for(const auto& [k,v]:m){write_pod(k);write_pod(v);}
@@ -261,8 +290,7 @@ void Process::save_snapshot(const std::filesystem::path& path) {
 void Process::load_snapshot(const std::filesystem::path& path) {
     if (!loaded_) throw std::runtime_error("cannot restore snapshot into an unloaded process");
     if (has_live_guest_workers()) throw std::runtime_error("cannot restore snapshot while guest worker threads are running");
-    if (has_active_deferred_static_tls()) throw std::runtime_error("cannot restore snapshot while a late-loaded TLS module is active");
-    if (has_dynamic_lifted_modules()) throw std::runtime_error("cannot restore snapshot while a late-loaded lifted DLL is active");
+    if (loader_owner_) throw std::runtime_error("cannot restore snapshot during a lifted DLL loader callback");
     if (!fls_callbacks_.empty() || !fls_threads_.empty() || !fls_freeing_.empty())
         throw std::runtime_error("cannot restore snapshot while fiber-local storage is active");
     std::ifstream in(path, std::ios::binary);
@@ -275,7 +303,10 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     const bool v4 = std::memcmp(magic, "W2WPROC4", sizeof(magic)) == 0;
     const bool v5 = std::memcmp(magic, "W2WPROC5", sizeof(magic)) == 0;
     const bool v6 = std::memcmp(magic, "W2WPROC6", sizeof(magic)) == 0;
-    const bool has_checksum = v4 || v5 || v6;
+    const bool v7 = std::memcmp(magic, "W2WPROC7", sizeof(magic)) == 0;
+    const bool has_checksum = v4 || v5 || v6 || v7;
+    if (!v7 && has_dynamic_lifted_modules())
+        throw std::runtime_error("legacy snapshot cannot restore over an active late-loaded lifted DLL");
     if (!in || (!v1 && !v2 && !v3 && !has_checksum))
         throw std::runtime_error("invalid Win2Win process snapshot header");
 
@@ -283,7 +314,7 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     detail::SnapshotChecksumBuffer checksummed(*in.rdbuf(), header_crc);
     std::istream checked_input(&checksummed);
     const SnapshotReader reader{has_checksum ? checked_input : in};
-    if (v5 || v6) {
+    if (v5 || v6 || v7) {
         std::array<char, 64> identity{};
         reader.read_bytes(identity.data(), identity.size());
         if (std::string_view(identity.data(), identity.size()) != snapshot_image_identity_)
@@ -335,7 +366,119 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     if (tls_state > static_cast<U32>(TlsCallbackState::finished))
         throw std::runtime_error("invalid Win2Win process snapshot TLS callback state");
 
-    const bool file_apis_ansi = !v6 || read_flag();
+    const bool file_apis_ansi = !(v6 || v7) || read_flag();
+    const auto invalid_loader = [] {
+        throw std::runtime_error("invalid lifted DLL state in Win2Win process snapshot");
+    };
+    decltype(modules_) loader_records;
+    std::vector<std::string> attached;
+    std::vector<StaticTls> restored_static_tls;
+    U32 next_module = next_module_;
+    if (v7) {
+        next_module = reader.get();
+        if (next_module < 0xe0000000u || next_module > 0xf0000000u || next_module%0x10000u)
+            invalid_loader();
+        std::map<U32,std::string> names_by_handle;
+        std::map<std::string,std::vector<U32>> forwarders;
+        const auto lifted_count = U32(std::ranges::count_if(modules_, [](const auto& item) { return item.second.image_size != 0; }));
+        const auto module_count = reader.get();
+        if (module_count < lifted_count || module_count - lifted_count > (next_module - 0xe0000000u)/0x10000u)
+            invalid_loader();
+        U32 restored_lifted = 0;
+        for (U32 index=0; index<module_count; ++index) {
+            const auto bytes=reader.get();
+            if (!bytes || bytes>32768) invalid_loader();
+            std::string name(bytes,'\0');
+            reader.read_bytes(name.data(),bytes);
+            if (name.find('\0')!=name.npos || name.find_first_of("/\\")!=name.npos) invalid_loader();
+            Module module;
+            module.handle=reader.get();
+            module.references=reader.get();
+            module.pinned=read_flag();
+            module.visible=read_flag();
+            module.thread_notifications=read_flag();
+            const auto initial=modules_.find(name);
+            if (initial!=modules_.end() && initial->second.image_size) {
+                if (module.handle!=initial->second.handle ||
+                    (!module.visible && module.references) ||
+                    (initial->second.initial_mapping.empty() && !module.pinned))
+                    invalid_loader();
+                module.image_size=initial->second.image_size;
+                ++restored_lifted;
+            } else if (!module.visible || !module.references || module.handle<0xe0000000u ||
+                       module.handle>=next_module || module.handle%0x10000u) {
+                invalid_loader();
+            }
+            const auto count=reader.get();
+            if (count>lifted_count || (count && (!module.visible || !module.image_size))) invalid_loader();
+            auto& targets=forwarders[name];
+            for (U32 edge=0; edge<count; ++edge) targets.push_back(reader.get());
+            if (!names_by_handle.emplace(module.handle,name).second ||
+                !loader_records.emplace(name,std::move(module)).second) invalid_loader();
+        }
+        if (restored_lifted!=lifted_count) invalid_loader();
+        const auto known_handle = [&](U32 handle) -> const std::string& {
+            const auto found=names_by_handle.find(handle);
+            if (found==names_by_handle.end()) invalid_loader();
+            return found->second;
+        };
+        for (const auto& [name,targets] : forwarders) {
+            for (const auto handle : targets) {
+                const auto& dependency=known_handle(handle);
+                const auto& record=loader_records.at(dependency);
+                auto& edges=loader_records.at(name).forward_dependencies;
+                if (name==dependency || !record.image_size || !record.visible ||
+                    std::ranges::find(edges,dependency)!=edges.end()) invalid_loader();
+                edges.push_back(dependency);
+            }
+        }
+        const auto attached_count=reader.get();
+        if (attached_count>lifted_count) invalid_loader();
+        std::set<std::string> attached_names;
+        for (U32 index=0; index<attached_count; ++index) {
+            const auto& name=known_handle(reader.get());
+            const auto& record=loader_records.at(name);
+            if (!record.visible || !record.image_size || !attached_names.insert(name).second) invalid_loader();
+            attached.push_back(name);
+        }
+        for (const auto& [name,record] : loader_records) {
+            if (!record.image_size) continue;
+            if (record.visible!=attached_names.contains(name)) invalid_loader();
+            if (record.visible)
+                for (const auto& dependency : modules_.at(name).dependencies)
+                    if (!attached_names.contains(dependency)) invalid_loader();
+        }
+        std::set<U32> slots, late_tls_modules, tls_blocks;
+        for (const auto& item : static_tls_) {
+            if (!item.startup) continue;
+            restored_static_tls.push_back(item);
+            slots.insert(item.slot);
+        }
+        const auto late_count=reader.get();
+        if (late_count>deferred_static_tls_.size()) invalid_loader();
+        for (U32 index=0; index<late_count; ++index) {
+            StaticTls item;
+            item.module=reader.get();
+            item.slot=reader.get();
+            const auto slot_address=reader.get();
+            const auto block=reader.get();
+            const auto bytes=reader.get();
+            const auto definition=deferred_static_tls_.find(item.module);
+            if (definition==deferred_static_tls_.end() || !attached_names.contains(known_handle(item.module)) ||
+                !late_tls_modules.insert(item.module).second || item.slot>=1088 || !slots.insert(item.slot).second ||
+                !tls_blocks.insert(block).second || bytes>16u*1024u*1024u ||
+                bytes!=std::uint64_t(definition->second.raw_end - definition->second.raw_start)+definition->second.zero_fill)
+                invalid_loader();
+            item.initial.resize(bytes);
+            if (bytes) reader.read_bytes(reinterpret_cast<char*>(item.initial.data()),bytes);
+            item.blocks_by_thread.emplace(1,StaticTls::Block{slot_address,block});
+            restored_static_tls.push_back(std::move(item));
+        }
+        for (const auto& [module, definition] : deferred_static_tls_) {
+            (void)definition;
+            if (attached_names.contains(known_handle(module))!=late_tls_modules.contains(module)) invalid_loader();
+        }
+    }
     auto tls = read_map();
     auto tls_used = read_set();
     auto reservations = read_set();
@@ -398,10 +541,39 @@ void Process::load_snapshot(const std::filesystem::path& path) {
         file_positions.emplace(handle, offset);
     }
     auto main_tls = tls;
-    memory.load_snapshot(reader.input, [&](std::span<const Memory::SnapshotRegion> regions) {
+    memory.load_snapshot_validated(reader.input, [&](std::span<const Memory::SnapshotRegion> regions, const auto& word) {
         if (has_checksum && !detail::verify_snapshot_checksum(in, checksummed.checksum()))
             throw std::runtime_error("invalid Win2Win process snapshot checksum or trailer");
         validate_snapshot_allocations(regions, reservations, heaps, state_fields[crt_heap_field], aligned_blocks);
+        if (v7) {
+            const auto allocated = [&](U32 address, std::size_t size) {
+                const auto region = std::ranges::lower_bound(regions, address, {}, &Memory::SnapshotRegion::base);
+                return region!=regions.end() && region->base==address && region->size==size &&
+                    region->committed_count==(std::size_t(region->size)+Memory::PAGE-1)/Memory::PAGE;
+            };
+            for (const auto& [name,module] : loader_records) {
+                (void)name;
+                if (module.image_size && !allocated(module.handle,module.image_size)) invalid_loader();
+            }
+            for (const auto& item : restored_static_tls) {
+                if (item.startup) continue;
+                const auto& block=item.blocks_by_thread.at(1);
+                const auto vector=word(options.teb+0x2c);
+                const auto tls_index=deferred_static_tls_.at(item.module).index;
+                const auto allocation_size=std::max<std::size_t>(item.initial.size(),1);
+                const auto rounded_size=(allocation_size+Memory::PAGE-1)/Memory::PAGE*Memory::PAGE;
+                if (!vector || !*vector || !allocated(*vector,2*Memory::PAGE) ||
+                    !allocated(block.address,rounded_size) || block.address==*vector ||
+                    block.address==options.teb || block.address==options.stack_base || block.address==image_base ||
+                    reservations.contains(block.address) || heaps.contains(block.address) ||
+                    std::ranges::any_of(loader_records, [&](const auto& entry) {
+                        return entry.second.image_size && entry.second.handle==block.address;
+                    }) ||
+                    std::uint64_t(*vector)+item.slot*4!=block.slot_address ||
+                    word(block.slot_address)!=block.address || word(tls_index)!=item.slot)
+                    invalid_loader();
+            }
+        }
     });
 
     // Reopen only after the memory record has passed validation. Missing host
@@ -443,6 +615,23 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     for (std::size_t i = 0; i < snapshot_state_fields.size(); ++i)
         w.*snapshot_state_fields[i] = state_fields[i];
     w.files = std::move(files);
+    if (v7) {
+        std::erase_if(modules_, [](const auto& item) { return !item.second.image_size; });
+        for (auto& [name, saved] : loader_records) {
+            if (!saved.image_size) continue;
+            auto& module=modules_.at(name);
+            module.references=saved.references;
+            module.pinned=saved.pinned;
+            module.visible=saved.visible;
+            module.thread_notifications=saved.thread_notifications;
+            module.forward_dependencies=std::move(saved.forward_dependencies);
+        }
+        std::erase_if(loader_records, [](const auto& item) { return item.second.image_size != 0; });
+        modules_.merge(loader_records);
+        next_module_=next_module;
+        attached_lifted_modules_=std::move(attached);
+        static_tls_=std::move(restored_static_tls);
+    }
     main_slot_.context = cpu;
     main_slot_.last_error = last_error;
     main_slot_.tls = std::move(main_tls);

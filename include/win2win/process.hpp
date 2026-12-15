@@ -264,7 +264,6 @@ private:
     bool install_deferred_static_tls(U32 module);
     void remove_deferred_static_tls(U32 module);
     void forget_deferred_tls_blocks(U32 thread_id);
-    bool has_active_deferred_static_tls() const;
     struct FlsThread {
         std::uint64_t order{};
         std::map<U32,U32> values;

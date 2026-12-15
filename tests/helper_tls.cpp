@@ -232,6 +232,57 @@ int main() try {
     CHECK(retry.load_library("bridge.dll")==0x600000);
     CHECK(retry.load_library("helper.dll")==0x500000);
     retry.memory.store(0x502000,0x0badc0de,32);
+    {
+        const auto filename="w2w-lifted-checkpoint-"+std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        const auto snapshot=std::filesystem::temp_directory_path()/filename;
+        const auto malformed=std::filesystem::temp_directory_path()/(filename+".malformed");
+        const auto tls_block=retry.memory.load(retry_vector,32);
+        const auto log=retry.memory.load(0x402110,32);
+        const auto synthetic=retry.module("dynamic-fixture.dll",true);
+        retry.memory.store(tls_block,0x12345678,32);
+        retry.save_snapshot(snapshot);
+        retry.memory.store(retry_vector,0,32);
+        retry.save_snapshot(malformed);
+        retry.memory.store(retry_vector,tls_block,32);
+        retry.memory.store(tls_block,0x44332211,32);
+
+        wr::Process restored(step);
+        restored.load(dynamic, transitive_modules);
+        bool rejected=false;
+        try {
+            restored.load_snapshot(malformed);
+        } catch (const std::runtime_error& error) {
+            rejected=std::string_view(error.what()).find("invalid lifted DLL state")!=std::string_view::npos;
+        }
+        CHECK(rejected && restored.memory.load(0x402110,32)==0);
+        CHECK(restored.module("helper.dll",false)==0);
+        restored.load_snapshot(snapshot);
+        CHECK(restored.module("dynamic-fixture.dll",false)==synthetic);
+        CHECK(restored.module("bridge.dll",false)==0x600000);
+        CHECK(restored.module("helper.dll",false)==0x500000);
+        CHECK(restored.memory.load(0x402110,32)==log);
+        CHECK(restored.memory.load(0x502000,32)==0x0badc0de);
+        CHECK(restored.memory.load(retry_vector,32)==tls_block);
+        CHECK(restored.memory.load(tls_block,32)==0x12345678);
+        CHECK(restored.memory.load(0x602140,32)==0x501030);
+        restored.memory.store(tls_block,0x44332211,32);
+        CHECK(restored.free_library(0x600000));
+        CHECK(restored.module("bridge.dll",false)==0x600000);
+        CHECK(restored.free_library(0x600000));
+        CHECK(restored.module("bridge.dll",false)==0 && restored.module("helper.dll",false)==0x500000);
+        CHECK(restored.free_library(0x500000));
+        CHECK(restored.module("helper.dll",false)==0);
+        CHECK(restored.memory.load(retry_vector,32)==0);
+        CHECK(restored.load_library("bridge.dll")==0x600000);
+        CHECK(restored.memory.load(0x502000,32)==0x44332211);
+        CHECK(restored.memory.load(restored.memory.load(retry_vector,32),32)==0x44332211);
+        restored.load_snapshot(snapshot);
+        CHECK(restored.memory.load(0x502000,32)==0x0badc0de);
+        CHECK(restored.memory.load(restored.memory.load(retry_vector,32),32)==0x12345678);
+        std::filesystem::remove(malformed);
+        std::filesystem::remove(snapshot);
+    }
     CHECK(retry.free_library(0x600000));
     CHECK(retry.module("bridge.dll",false)==0x600000 && retry.module("helper.dll",false)==0x500000);
     CHECK(retry.free_library(0x600000));

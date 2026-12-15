@@ -1,6 +1,8 @@
 #include "win2win/memory.hpp"
 #include "snapshot_checksum.hpp"
+#include <algorithm>
 #include <deque>
+#include <iterator>
 #include <fstream>
 
 namespace wr {
@@ -54,6 +56,11 @@ void Memory::load_snapshot(std::istream& in) {
 }
 void Memory::load_snapshot(std::istream& in,
                            const std::function<void(std::span<const SnapshotRegion>)>& validate) {
+    load_snapshot_validated(in, [&](auto regions, const auto&) { validate(regions); });
+}
+
+void Memory::load_snapshot_validated(std::istream& in,
+    const std::function<void(std::span<const SnapshotRegion>, const SnapshotWordReader&)>& validate) {
     auto guard = lock();
     char magic[8]{};
     in.read(magic, sizeof(magic));
@@ -77,6 +84,7 @@ void Memory::load_snapshot(std::istream& in,
     // Grow staging storage only as records are read from the stream.
     std::vector<SnapshotRegion> regions;
     std::deque<SnapshotPage> pages;
+    std::vector<std::size_t> page_offsets;
     std::uint64_t previous_end = 0;
     const U32 region_count = read_word();
     for (U32 ri = 0; ri < region_count; ++ri) {
@@ -88,6 +96,7 @@ void Memory::load_snapshot(std::istream& in,
             throw std::runtime_error("invalid Win2Win snapshot region");
         }
         regions.push_back(region);
+        page_offsets.push_back(pages.size());
         previous_end = end;
 
         U32 next_index = 0;
@@ -107,7 +116,23 @@ void Memory::load_snapshot(std::istream& in,
         }
     }
 
-    validate(regions);
+    const SnapshotWordReader staged_word = [&](U32 address) -> std::optional<U32> {
+        if (address & 3u) return {};
+        const auto upper = std::ranges::upper_bound(regions, address, {}, &SnapshotRegion::base);
+        if (upper == regions.begin()) return {};
+        const auto region = std::prev(upper);
+        const auto offset = address - region->base;
+        if (std::uint64_t(offset) + sizeof(U32) > region->size) return {};
+        const U32 index = offset / PAGE;
+        const auto start = pages.begin() + page_offsets[std::size_t(region - regions.begin())];
+        const auto end = start + region->committed_count;
+        const auto page = std::ranges::lower_bound(start, end, index, {}, &SnapshotPage::index);
+        if (page == end || page->index != index || !(page->permissions & Read)) return {};
+        U32 value;
+        std::memcpy(&value, page->data.data() + offset % PAGE, sizeof(value));
+        return value;
+    };
+    validate(regions, staged_word);
     while (!regions_.empty()) {
         release(regions_.begin()->first);
     }

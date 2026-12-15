@@ -294,10 +294,6 @@ Process::StaticTls Process::static_tls_template(U32 module, const TlsDirectory& 
     return result;
 }
 
-bool Process::has_active_deferred_static_tls() const {
-    return std::ranges::any_of(static_tls_, [](const auto& item) { return !item.startup; });
-}
-
 bool Process::install_deferred_static_tls(U32 module) {
     const auto definition = deferred_static_tls_.find(module);
     if (definition == deferred_static_tls_.end()) return true;

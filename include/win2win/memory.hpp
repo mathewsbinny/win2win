@@ -374,6 +374,9 @@ public:
     // Enclosing formats can validate references and their footer before mapping changes.
     void load_snapshot(std::istream& in,
                        const std::function<void(std::span<const SnapshotRegion>)>& validate);
+    using SnapshotWordReader = std::function<std::optional<U32>(U32)>;
+    void load_snapshot_validated(std::istream& in,
+        const std::function<void(std::span<const SnapshotRegion>, const SnapshotWordReader&)>& validate);
     void load_snapshot(const std::filesystem::path& path);
     struct Guard {
         std::recursive_mutex* m{};
