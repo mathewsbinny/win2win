@@ -881,7 +881,7 @@ std::optional<ObjectMethod> object_method_target(const Image& image,const Graph&
 }
 
 struct CallbackImport {
-    enum class Kind { initializer, user_apc, thread_start, wave_callback, winsock_completion, invalid_parameter, winhttp_status, crt_sort, directsound_enum, dbghelp_enum, purecall, crt_signal };
+    enum class Kind { initializer, user_apc, thread_start, wave_callback, winsock_completion, invalid_parameter, winhttp_status, crt_sort, directsound_enum, dbghelp_enum, purecall, crt_signal, fls_cleanup };
     const Import* symbol;
     Kind kind;
     unsigned argument{};
@@ -910,9 +910,10 @@ std::map<Address, CallbackImport> callback_imports(const Image& image) {
         const bool winhttp_status = entry.name == "WinHttpSetStatusCallback";
         const bool crt_thread = entry.name == "_beginthread" || entry.name == "_beginthreadex";
         const bool win32_thread = entry.name == "CreateThread";
+        const bool fls_cleanup = entry.name == "FlsAlloc";
         const bool waveform=entry.name=="waveOutOpen" || entry.name=="waveInOpen";
         const bool winsock=entry.name=="WSARecv" || entry.name=="WSARecvFrom" || entry.name=="WSAIoctl";
-        if(!initializer && !invalid_parameter && !purecall && !crt_signal && !crt_sort && !crt_thread && !win32_thread && !waveform && !winsock && !winhttp_status && !dsound_enum && !dbghelp_enum && entry.name!="QueueUserAPC")continue;
+        if(!initializer && !invalid_parameter && !purecall && !crt_signal && !crt_sort && !crt_thread && !win32_thread && !fls_cleanup && !waveform && !winsock && !winhttp_status && !dsound_enum && !dbghelp_enum && entry.name!="QueueUserAPC")continue;
         auto dll = entry.dll;
         for (auto& c : dll) c = char(std::tolower(static_cast<unsigned char>(c)));
         const bool crt_dll = is_msvc_crt_dll(dll);
@@ -932,6 +933,8 @@ std::map<Address, CallbackImport> callback_imports(const Image& image) {
             imports.emplace(entry.iat,CallbackImport{&entry,Kind::directsound_enum});
         else if (dbghelp_enum && dll == "dbghelp.dll")
             imports.emplace(entry.iat,CallbackImport{&entry,Kind::dbghelp_enum,1});
+        else if (fls_cleanup && dll == "kernel32.dll")
+            imports.emplace(entry.iat,CallbackImport{&entry,Kind::fls_cleanup});
         else if (entry.name == "QueueUserAPC" && dll == "kernel32.dll")
             imports.emplace(entry.iat,CallbackImport{&entry,Kind::user_apc});
         else if(winsock && dll=="ws2_32.dll")
@@ -1754,6 +1757,7 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
                 leaders.insert(*target);
                 g.function_candidates.insert(*target);
                 const auto kind=import->kind==CallbackImport::Kind::user_apc?"user_apc_static":
+                    import->kind==CallbackImport::Kind::fls_cleanup?"fls_cleanup_static":
                     import->kind==CallbackImport::Kind::wave_callback?"wave_callback_static":
                     import->kind==CallbackImport::Kind::winsock_completion?"winsock_completion_static":
                     import->kind==CallbackImport::Kind::winhttp_status?"winhttp_status_static":

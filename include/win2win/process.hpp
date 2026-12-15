@@ -246,6 +246,17 @@ private:
     void remove_deferred_static_tls(U32 module);
     void forget_deferred_tls_blocks(U32 thread_id);
     bool has_active_deferred_static_tls() const;
+    struct FlsThread {
+        std::uint64_t order{};
+        std::map<U32,U32> values;
+    };
+    std::map<U32,FlsThread> fls_threads_;
+    std::map<U32,U32> fls_callbacks_;
+    std::set<U32> fls_freeing_;
+    U32 next_fls_slot_{1};
+    std::uint64_t next_fls_thread_order_{};
+    void install_fls_apis();
+    void run_fls_callbacks();
     void initialize_thread_context(Cpu& context,ThreadSettings& settings,U32 stack,U32 size,U32 teb,U32 thread_id);
     ThreadSettings main_thread_settings_;
     std::map<U32,U32> worker_aliases_;

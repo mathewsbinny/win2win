@@ -433,7 +433,8 @@ bool Process::run_worker_slice(U32 handle,Worker& worker) {
                     win32.handle_flags.erase(handle);
                 }
             }
-            run_tls_callbacks(3); // DLL_THREAD_DETACH
+            run_fls_callbacks();
+            if(!exited_)run_tls_callbacks(3); // DLL_THREAD_DETACH
             if(!exited_)run_module_callbacks(3);
             if(gui_)gui_->thread_exited(worker.id);
             win32.abandon_mutexes(worker.id);
@@ -490,7 +491,8 @@ void Process::exit(U32 code,bool notify_tls) {
     if(exited_)return;
     if(notify_tls && tls_callback_state_==TlsCallbackState::attached) {
         tls_callback_state_=TlsCallbackState::detaching;
-        run_tls_callbacks(0); // DLL_PROCESS_DETACH
+        run_fls_callbacks();
+        if(!exited_)run_tls_callbacks(0); // DLL_PROCESS_DETACH
         if(!exited_)run_module_callbacks(0);
     }
     // A TLS callback can terminate the process itself.
@@ -800,7 +802,8 @@ void Process::worker_thread_main(U32 handle,Worker& worker) {
                         state().handle_flags.erase(handle);
                     }
                 }
-                run_tls_callbacks(3);
+                run_fls_callbacks();
+                if(!exited_)run_tls_callbacks(3);
                 if(!exited_)run_module_callbacks(3);
                 if(gui_)gui_->thread_exited(worker.id);
                 state().abandon_mutexes(worker.id);

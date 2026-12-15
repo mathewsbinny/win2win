@@ -166,7 +166,16 @@ verification gate.
   was added. A separate PE32 probe matched the public flags, spin-count
   updates, recursive lock behavior, and invalid-parameter results in ten
   launches per mode. The new registration preserves existing built-in thunk
-  addresses. The delay-load fixture's next CRT import is `FlsAlloc`.
+  addresses. The fixture now passes `FlsAlloc` and `FlsSetValue` and
+  reaches `LoadLibraryExW` with the system-directory flag
+  in both translated modes.
+
+- Guest threads have FLS slots with cleanup on explicit free, worker exit,
+  and process exit. Native Windows observations place FLS cleanup before
+  PE TLS callbacks and DllMain detach. The compiler discovers literal FLS
+  callbacks supplied to `FlsAlloc`, and the PE32 fixture matched cleanup
+  order, slot reuse, and output in native and both translated modes.
+  Fiber switching and snapshot persistence of active FLS state remain open.
 
 - Guest exception registration and stack-guard delivery live in
   `src/runtime/process_exceptions.cpp`. The primary thread and both worker

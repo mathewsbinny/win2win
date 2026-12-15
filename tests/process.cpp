@@ -407,6 +407,29 @@ try{
     test_indirect_site_trace();
     test_callback_lock_handoff();
     {
+        constexpr wr::U32 fls_cleanup = 0x401020, recorded = 0x402100;
+        wr::Process with_fls([](wr::Cpu& cpu,wr::Memory& memory,std::uint64_t& budget) {
+            if (cpu.eip != fls_cleanup) return step(cpu,memory,budget);
+            memory.store(recorded,memory.load(cpu.r[wr::ESP]+4,32),32);
+            cpu.eip=wr::pop(cpu,memory);
+            cpu.r[wr::ESP]+=4;
+            return true;
+        });
+        with_fls.load(image());
+        const auto slot=call(with_fls,"FlsAlloc",{fls_cleanup});
+        CHECK(slot==1);
+        CHECK(call(with_fls,"FlsGetValue",{slot})==0 && with_fls.last_error==87);
+        CHECK(call(with_fls,"FlsSetValue",{slot,0x12345678})==1);
+        CHECK(call(with_fls,"FlsGetValue",{slot})==0x12345678 && with_fls.last_error==0);
+        CHECK(call(with_fls,"FlsFree",{slot})==1);
+        CHECK(with_fls.memory.load(recorded,32)==0x12345678);
+        CHECK(call(with_fls,"FlsGetValue",{slot})==0 && with_fls.last_error==0);
+        CHECK(call(with_fls,"FlsFree",{slot})==0 && with_fls.last_error==87);
+        CHECK(call(with_fls,"FlsAlloc",{0})==slot);
+        CHECK(call(with_fls,"FlsSetValue",{4080,1})==0 && with_fls.last_error==87);
+        CHECK(call(with_fls,"FlsFree",{slot})==1);
+    }
+    {
         const auto branch=[](wr::Cpu& cpu,wr::Memory&,std::uint64_t&) {
             if(cpu.eip!=0x401000)return false;
             cpu.eip=0x401020;
