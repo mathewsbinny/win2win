@@ -138,7 +138,7 @@ BatchLedger capture_indirect_ledger(const Graph& graph,BatchStrings& strings) {
 BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& trial,
                                        BatchStrings& strings,const std::set<Address>& protected_pcs,
                                        const std::set<Address>& requested_roots,std::string_view input_sha256,
-                                       const std::set<Address>& excluded_prologues) {
+                                       const std::set<Address>& excluded_prologues,bool preserve_layout) {
     const auto after=capture_indirect_ledger(trial,strings);
     const auto prologue=intern(strings,"linear_prologue_candidate");
     const auto call_indirect=intern(strings,"call_indirect");
@@ -164,7 +164,7 @@ BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& t
 
     std::set<Address> retired, lost_boundaries;
     for(const auto pc:missing) {
-        if(from_weak.contains(pc) && !independently_supported.contains(pc) && !admitted(after,pc))
+        if(!preserve_layout && from_weak.contains(pc) && !independently_supported.contains(pc) && !admitted(after,pc))
             retired.insert(pc);
         else lost_boundaries.insert(pc);
     }
@@ -293,6 +293,18 @@ BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& t
             out<<"{\"pc\":"<<pc<<",\"skipped_guess\":"
                <<(trial.skipped_prologue_guesses.contains(pc)?"true":"false")
                <<",\"admitted\":"<<(admitted(after,pc)?"true":"false")<<'}';
+        }
+        out<<']';
+    }
+    if(preserve_layout) {
+        out<<R"(,"preserve_baseline_layout":true,"layout_conflicts":[)";
+        bool first=true;
+        for(const auto& [pc,conflict]:trial.layout_conflicts) {
+            if(!first)out<<',';
+            first=false;
+            out<<R"({"attempted_pc":)"<<pc<<R"(,"attempted_size":)"<<conflict.attempted.size
+               <<R"(,"baseline_pc":)"<<conflict.baseline.pc<<R"(,"baseline_size":)"
+               <<conflict.baseline.size<<'}';
         }
         out<<']';
     }

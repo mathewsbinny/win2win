@@ -59,6 +59,39 @@ class Frontend(unittest.TestCase):
                                 '--exclude-new-prologue-file', excluded, expected=1)
         self.assertIn('cannot exclude an existing boundary or protected entry', protected.stderr)
 
+    def test_trial_preserves_baseline_instruction_spans(self):
+        code = bytes.fromhex('e92b000000').ljust(0x0f, b'\xcc')
+        code += bytes.fromhex('68 b81131c0c3 c3')
+        code = code.ljust(0x30, b'\xcc') + bytes.fromhex('e9dbffffff')
+        image = make_pe(code)
+        seeds = self.path / 'trial-seeds.txt'
+        seeds.write_text('0x40100f\n0x401012\n', encoding='ascii')
+        result = self.invoke('verify-indirect-batch', image, '--trial-seed-file', seeds,
+                             '--preserve-baseline-layout', expected=3)
+        report = json.loads(result.stdout)
+        self.assertTrue(report['preserve_baseline_layout'])
+        self.assertEqual(report['lost_boundaries'], [])
+        self.assertEqual(report['lost_edges'], 0)
+        self.assertEqual(sorted(report['unadmitted_trial_roots']), [0x40100f, 0x401012])
+        self.assertEqual(report['layout_conflicts'], [
+            {'attempted_pc': 0x40100f, 'attempted_size': 5, 'baseline_pc': 0x401010, 'baseline_size': 5},
+            {'attempted_pc': 0x401012, 'attempted_size': 2, 'baseline_pc': 0x401010, 'baseline_size': 5},
+        ])
+        usable = code.ljust(0x40, b'\xcc') + bytes.fromhex('31c0 c3')
+        seeds.write_text('0x401040\n', encoding='ascii')
+        result = self.invoke('verify-indirect-batch', make_pe(usable), '--trial-seed-file', seeds,
+                             '--preserve-baseline-layout')
+        report = json.loads(result.stdout)
+        self.assertTrue(report['accepted'])
+        self.assertEqual(report['added_boundaries'], 2)
+        self.assertEqual(report['layout_conflicts'], [])
+        self.assertEqual(report['lost_boundaries'], [])
+        self.assertEqual(report['lost_edges'], 0)
+
+        output = self.path / 'project'
+        self.invoke('project', image, output, '--preserve-baseline-layout', expected=1)
+        self.assertFalse(output.exists())
+
     def test_full_graph_export_and_pin_gate(self):
         image = make_pe(bytes.fromhex('31c0 7401 40 c3'))
         reference = self.path / 'reference'

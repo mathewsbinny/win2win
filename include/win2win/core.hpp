@@ -95,6 +95,13 @@ struct DecodeConflict {
     bool incumbent_is_trial{};
     std::vector<Address> candidate_path, incumbent_trial_path;
 };
+struct InstructionBoundary {
+    Address pc{};
+    unsigned size{};
+};
+struct LayoutConflict {
+    InstructionBoundary attempted, baseline;
+};
 struct Graph {
     Address entry{};
     std::map<Address,Instruction> instructions;
@@ -106,13 +113,15 @@ struct Graph {
     std::vector<JumpTable> recovered_tables;
     std::map<Address,DecodeConflict> switch_conflicts;
     std::set<Address> skipped_prologue_guesses;
+    std::map<Address,LayoutConflict> layout_conflicts;
     bool budget_exhausted{};
     std::string json(const Image& image) const;
 };
 Graph discover(const Image& image, Address entry, std::size_t budget=1000000, bool include_image_roots=true,const std::set<Address>& extra_roots={},bool discover_object_tables=false,bool discover_data_tables=false,bool discover_rtti=false,bool discover_prologues=false,
                const std::set<Address>* explain_switches=nullptr,
                const std::set<Address>* defer_prologues=nullptr,
-               const std::set<Address>* exclude_prologues=nullptr);
+               const std::set<Address>* exclude_prologues=nullptr,
+               std::span<const InstructionBoundary> baseline_layout={});
 std::string emit_cpp(const Graph& graph, const std::string& name="recompiled",bool partial=false);
 struct CoverageImage {
     std::string name,sha256;

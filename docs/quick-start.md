@@ -244,10 +244,17 @@ specified addresses only when the linear prologue scan tries them. It rejects
 existing baseline boundaries, protected PCs, and explicit trial roots.
 Ordinary discovery can still admit a listed address, and the report records
 whether the guess was skipped and whether the address was admitted.
-The option is unavailable to `project`. It permits
+The option is available only in the verifier. By default, the verifier permits
 retirement only when an overlapping new instruction displaces a boundary
 reachable solely through a linear-prologue guess and the boundary has no
 independent or protected evidence. It returns 3 when the trial fails the gate.
+Use the verifier's `--preserve-baseline-layout` option to reserve every byte of
+each decoded baseline instruction, including supplied modules. The trial
+reports worklist decodes that hit reserved spans and treats any lost baseline
+instruction as a gate failure. A blocked target still needs evidence
+for admission. This option requires a complete baseline scan and is available
+only in the verifier.
+
 The JSON distinguishes previously open sites that resolved, newly open sites,
 retired artifacts, and each unliftable new instruction's address, bytes, and
 decoded text. The `lost_edge_details` array identifies each missing edge

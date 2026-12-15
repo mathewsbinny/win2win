@@ -1262,12 +1262,39 @@ bool speculative_opcode_allowed(const Instruction& ins) {
     }
 }
 
+// Reserve the byte spans from the baseline only during an explicit trial.
+class BaselineLayout {
+public:
+    explicit BaselineLayout(std::span<const InstructionBoundary> boundaries):boundaries_(boundaries) {}
+
+    std::optional<InstructionBoundary> overlap(Address pc,unsigned size) const {
+        if(boundaries_.empty())return {};
+        const auto next=std::ranges::lower_bound(boundaries_,pc,{},&InstructionBoundary::pc);
+        if(next!=boundaries_.end() && next->pc==pc)
+            return next->size==size?std::nullopt:std::optional(*next);
+        if(next!=boundaries_.begin()) {
+            const auto& prior=*std::prev(next);
+            if(std::uint64_t(prior.pc)+prior.size>pc)return prior;
+        }
+        if(next!=boundaries_.end() && std::uint64_t(pc)+size>next->pc)return *next;
+        return {};
+    }
+
+    bool contains(Address pc) const {
+        return std::ranges::binary_search(boundaries_,pc,{},&InstructionBoundary::pc);
+    }
+
+private:
+    std::span<const InstructionBoundary> boundaries_;
+};
+
 // Trial-decodes the transitive direct-CFG closure of a heuristic candidate seed
 // against the committed Graph without mutating g or emitting diagnostics.
 // Rejects any seed that decodes invalidly, hits unbacked bytes, uses unsupported
 // privileged/BCD opcodes, or overlaps any committed or trial instruction.
 bool validate_speculative_seeds(const Image& image,const Decoder& decoder,const Graph& g,
-                                std::span<const Address> seeds,std::size_t remaining_budget,bool require_liftable=false,
+                                std::span<const Address> seeds,std::size_t remaining_budget,const BaselineLayout& layout,
+                                bool require_liftable=false,
                                 DecodeConflict* conflict=nullptr) {
     std::map<Address,std::uint8_t> trial; // address -> decoded length
     std::vector<Address> stack(seeds.begin(),seeds.end());
@@ -1318,6 +1345,8 @@ bool validate_speculative_seeds(const Image& image,const Decoder& decoder,const 
         if(!decoded || !speculative_opcode_allowed(*decoded) ||
            (require_liftable && !can_lift_instruction(*decoded)))return false;
         const auto end=std::uint64_t(a)+decoded->decoded.length;
+        if(const auto reserved=layout.overlap(a,decoded->decoded.length))
+            return overlap(reserved->pc,reserved->size,false,end);
         if(g_succ!=g.instructions.end() && end>g_succ->first)
             return overlap(g_succ->first,g_succ->second.decoded.length,false,end);
         if(t_succ!=trial.end() && end>t_succ->first)
@@ -1341,9 +1370,9 @@ bool validate_speculative_seeds(const Image& image,const Decoder& decoder,const 
 }
 
 bool validate_speculative_seed(const Image& image,const Decoder& decoder,const Graph& graph,
-                               Address seed,std::size_t remaining_budget) {
+                               Address seed,std::size_t remaining_budget,const BaselineLayout& layout) {
     if(graph.instructions.contains(seed))return false;
-    return validate_speculative_seeds(image,decoder,graph,std::span(&seed,1),remaining_budget);
+    return validate_speculative_seeds(image,decoder,graph,std::span(&seed,1),remaining_budget,layout);
 }
 
 std::vector<std::pair<Address,Address>> rtti_and_rdata_vtable_targets(const Image& image,const Decoder& decoder,
@@ -1439,7 +1468,7 @@ std::vector<Address> linear_prologue_targets(const Image& image,const Graph& g) 
 // its embedded data as instructions. Keep real entry evidence and retire only
 // speculative starts covered by the table's proven byte ranges.
 static void discard_switch_data(const Image& image,Graph& graph,const std::set<Address>& speculative,
-                                std::set<Address>& leaders) {
+                                std::set<Address>& leaders,const BaselineLayout& layout) {
     // MSVC uses LEA ECX,[ECX+0] to align neighboring switch tables.
     // Require proven data on both sides before including those three bytes.
     std::set<Address> storage_starts;
@@ -1481,6 +1510,11 @@ static void discard_switch_data(const Image& image,Graph& graph,const std::set<A
         if(const auto it=outgoing.find(address);it!=outgoing.end())
             keep.insert(keep.end(),it->second.begin(),it->second.end());
     }
+    std::erase_if(discard,[&](Address pc) {
+        if(!layout.contains(pc))return false;
+        graph.diagnostics.push_back("switch storage overlaps baseline instruction: "+hex(pc));
+        return true;
+    });
     for(const auto address:discard) {
         graph.instructions.erase(address);
         graph.function_candidates.erase(address);
@@ -1494,10 +1528,20 @@ static void discard_switch_data(const Image& image,Graph& graph,const std::set<A
 
 Graph discover(const Image& image,Address entry,std::size_t budget,bool include_image_roots,const std::set<Address>& extra_roots,bool discover_object_tables,bool discover_data_tables,bool discover_rtti,bool discover_prologues,
                const std::set<Address>* explain_switches,const std::set<Address>* defer_prologues,
-               const std::set<Address>* exclude_prologues) {
+               const std::set<Address>* exclude_prologues,std::span<const InstructionBoundary> baseline_layout) {
     if (image.code(entry).empty()) throw std::runtime_error("seed is not file-backed executable code: "+hex(entry));
     if(!budget)throw std::runtime_error("instruction budget must be positive");
     Graph g;g.entry=entry;g.roots.insert(entry);
+    const BaselineLayout layout(baseline_layout);
+    const auto blocks_baseline_overlap=[&](const Instruction& instruction) {
+        const auto pc=instruction.address;
+        const auto size=instruction.decoded.length;
+        const auto reserved=layout.overlap(pc,size);
+        if(!reserved)return false;
+        g.layout_conflicts.try_emplace(pc,LayoutConflict{{pc,size},*reserved});
+        g.diagnostics.push_back("trial decode overlaps baseline instruction: "+hex(pc)+" / "+hex(reserved->pc));
+        return true;
+    };
     if(include_image_roots){g.roots.insert(image.exports.begin(),image.exports.end());g.roots.insert(image.tls_callbacks.begin(),image.tls_callbacks.end());}
     std::map<Address,const DelayImport*> delay_slots;
     std::set<Address> loader_slots;
@@ -1548,7 +1592,7 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
             const auto sb=image.code(sa);
             if(sb.empty())continue;
             auto sd=decoder.decode(sb,sa);
-            if(!sd)continue;
+            if(!sd || blocks_baseline_overlap(*sd))continue;
             if(succ!=g.instructions.end() && std::uint64_t(sa)+sd->decoded.length>succ->first)continue;
             const auto si=*sd;g.instructions.emplace(sa,std::move(*sd));
             speculative_instructions.insert(sa);
@@ -1580,6 +1624,7 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
         if(bytes.empty()){g.diagnostics.push_back("non-code or unbacked target: "+hex(a));continue;}
         auto decoded=decoder.decode(bytes,a);
         if(!decoded){g.diagnostics.push_back("decode failure: "+hex(a));continue;}
+        if(blocks_baseline_overlap(*decoded))continue;
         if(successor!=g.instructions.end() && std::uint64_t(a)+decoded->decoded.length>successor->first){g.diagnostics.push_back("instruction overlaps established code: "+hex(a));continue;}
         const auto i=*decoded;g.instructions.emplace(a,std::move(*decoded));
         const auto next=i.next();
@@ -1805,7 +1850,7 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
                     const auto& b=image.bytes;
                     const Address target=Address(b[*off])|(Address(b[*off+1])<<8)|(Address(b[*off+2])<<16)|(Address(b[*off+3])<<24);
                     if(target<pc-0x2000u || target>pc+0x8000u || image.code(target).empty())break;
-                    if(!g.instructions.contains(target) && !validate_speculative_seed(image,decoder,g,target,65536u))break;
+                    if(!g.instructions.contains(target) && !validate_speculative_seed(image,decoder,g,target,65536u,layout))break;
                     t.targets.push_back(target);
                 }
                 if(t.targets.size()>=2) {
@@ -1871,7 +1916,7 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
                                !g.switch_conflicts.contains(table.branch);
             if(std::any_of(table.targets.begin(),table.targets.end(),
                            [&](Address target){return !g.instructions.contains(target);}) &&
-               !validate_speculative_seeds(image,decoder,g,table.targets,budget-g.instructions.size(),true,
+               !validate_speculative_seeds(image,decoder,g,table.targets,budget-g.instructions.size(),layout,true,
                                            explain?&collision:nullptr)) {
                 if(collision.incumbent_end)g.switch_conflicts.emplace(table.branch,std::move(collision));
                 continue;
@@ -1961,7 +2006,7 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
         data_callbacks_scanned=true;
         for(const auto& [slot,target]:data_callback_targets(image,decoder,loader_slots)) {
             if(g.instructions.size()>=budget)break;
-            if(!validate_speculative_seed(image,decoder,g,target,budget-g.instructions.size()))continue;
+            if(!validate_speculative_seed(image,decoder,g,target,budget-g.instructions.size(),layout))continue;
             leaders.insert(target);
             g.function_candidates.insert(target);
             edge(g.entry,target,"data_callback_candidate",hex(slot));
@@ -1973,7 +2018,7 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
         rtti_scanned=true;
         for(const auto& [slot,target]:rtti_and_rdata_vtable_targets(image,decoder,loader_slots)) {
             if(g.instructions.size()>=budget)break;
-            if(!validate_speculative_seed(image,decoder,g,target,budget-g.instructions.size()))continue;
+            if(!validate_speculative_seed(image,decoder,g,target,budget-g.instructions.size(),layout))continue;
             leaders.insert(target);
             g.function_candidates.insert(target);
             edge(g.entry,target,"rtti_vtable_candidate",hex(slot));
@@ -1994,7 +2039,7 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
                 deferred_prologues.push_back(target);
                 continue;
             }
-            if(!validate_speculative_seed(image,decoder,g,target,budget-g.instructions.size()))continue;
+            if(!validate_speculative_seed(image,decoder,g,target,budget-g.instructions.size(),layout))continue;
             leaders.insert(target);
             g.function_candidates.insert(target);
             edge(g.entry,target,"linear_prologue_candidate",hex(target));
@@ -2005,7 +2050,7 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
     if(!added && !deferred_prologues.empty()) {
         for(const auto target:deferred_prologues) {
             if(g.instructions.size()>=budget)break;
-            if(!validate_speculative_seed(image,decoder,g,target,budget-g.instructions.size()))continue;
+            if(!validate_speculative_seed(image,decoder,g,target,budget-g.instructions.size(),layout))continue;
             leaders.insert(target);
             g.function_candidates.insert(target);
             edge(g.entry,target,"linear_prologue_candidate",hex(target));
@@ -2017,7 +2062,7 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
     if(!added)break;
     }
     incoming.clear();
-    discard_switch_data(image,g,speculative_instructions,leaders);
+    discard_switch_data(image,g,speculative_instructions,leaders,layout);
 
     // Check late speculative register transfers with the complete graph so
     // branch entries and overlapping table data cannot supply a false slice.

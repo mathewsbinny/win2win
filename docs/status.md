@@ -15,9 +15,18 @@ pinned instruction map. The accepted graph retains **4,230 protected archive
 boundaries** and accounts for **635,704 direct source sites**. The retained
 instruction, edge, and switch-target files match their accepted fingerprints.
 
-Of **98,100 reviewed function-index entries**, **97,530 are admitted (99.42%)**.
-Of the 570 unadmitted entries, 24 have evidence identifying their values as
-packed text. The remaining **546** are outside that classification.
+The pinned graph index audit accounts for all **98,130 raw index rows**.
+It records **97,530 admitted entries**, **30 historical exclusions**,
+**24 packed-text values**, and **546 reviewed open entries**.
+The admission rate among the 98,100 entries after historical exclusions is
+**99.42%**. Each open entry has an evidence-backed disposition.
+
+The report-only trial for callback `0x011cd0bc` reserved the pinned instruction
+spans and preserved all 65 boundaries lost in the prior trial. It blocked four
+competing decodes and retained every pinned switch pair. The gate still
+rejected the batch with 585 unliftable new boundaries and 313 newly open
+indirect sites. Its 257 recorded edge losses were prologue and RTTI candidate
+edges, which the pinned edge stream excludes. The callback remains open.
 
 ### Dispatch
 

@@ -238,7 +238,8 @@ std::string import_report(const wr::Image& image,std::span<const wr::LiftedImage
 
 void discover_modules(wr::Graph& graph,std::span<const wr::LiftedImage> modules,std::size_t budget,bool object_tables,
                       const std::set<wr::Address>& seeds,std::vector<wr::CoverageImage>* report=nullptr,bool data_tables=false,
-                      bool rtti_tables=false,bool prologues=false,bool include_control_flow=false) {
+                      bool rtti_tables=false,bool prologues=false,bool include_control_flow=false,
+                      std::span<const wr::InstructionBoundary> baseline_layout={}) {
     for(const auto& module:modules) {
         const auto& image=module.image;
         wr::CoverageImage status{module.name,module.sha256,image.base,image.size,true,false,false};
@@ -268,7 +269,7 @@ void discover_modules(wr::Graph& graph,std::span<const wr::LiftedImage> modules,
             continue;
         }
         status.scanned=true;
-        auto dll=wr::discover(image,start,budget-graph.instructions.size(),true,module_seeds,object_tables,data_tables,rtti_tables,prologues);
+        auto dll=wr::discover(image,start,budget-graph.instructions.size(),true,module_seeds,object_tables,data_tables,rtti_tables,prologues,nullptr,nullptr,nullptr,baseline_layout);
         status.budget_exhausted=dll.budget_exhausted;
         if(report)report->push_back(std::move(status));
         graph.budget_exhausted|=dll.budget_exhausted;
@@ -278,6 +279,7 @@ void discover_modules(wr::Graph& graph,std::span<const wr::LiftedImage> modules,
         graph.function_candidates.merge(dll.function_candidates);
         graph.diagnostics.insert(graph.diagnostics.end(),dll.diagnostics.begin(),dll.diagnostics.end());
         if(include_control_flow) {
+            graph.layout_conflicts.merge(dll.layout_conflicts);
             graph.edges.insert(graph.edges.end(),std::make_move_iterator(dll.edges.begin()),
                                std::make_move_iterator(dll.edges.end()));
             graph.recovered_tables.insert(graph.recovered_tables.end(),std::make_move_iterator(dll.recovered_tables.begin()),
@@ -367,7 +369,7 @@ int main(int argc,char** argv) {
         if(_setmode(_fileno(stdout),_O_BINARY)==-1)throw std::runtime_error("cannot set binary stdout");
 #endif
         if(argc==2 && std::string(argv[1])=="--version"){std::cout<<"Win2Win 0.2.0-runtime-experimental (Zydis 4.1.1)\n";return 0;}
-        if(argc<3){std::cerr<<"usage: win2win analyze|cfg|graph-export|lift|dump-image|coverage|imports|preflight|explain-indirect|verify-indirect-batch|project <input.exe> [output] [--entry 0xVA] [--max-instructions N] [--name identifier] [--entry-only] [--discover-object-tables] [--seed 0xVA] [--seed-file path] [--hot-block 0xVA] [--fast-x87-entry 0xVA] [--incremental-layout] [--refresh-project] [--trap-unsupported] [--module helper.dll]\n       win2win explain-indirect <input.exe> [output] --site 0xVA [--site-file path] [--indirect-observations path] [--summary] [--prove-literals] [--deep]\n       win2win verify-indirect-batch <input.exe> [output] [--defer-prologue-file path] [--exclude-new-prologue-file path] [--trial-seed-file path] [--protected-pc-file path]\n       win2win project <input.exe> <output> [indirect batch options]\n";return 2;}
+        if(argc<3){std::cerr<<"usage: win2win analyze|cfg|graph-export|lift|dump-image|coverage|imports|preflight|explain-indirect|verify-indirect-batch|project <input.exe> [output] [--entry 0xVA] [--max-instructions N] [--name identifier] [--entry-only] [--discover-object-tables] [--seed 0xVA] [--seed-file path] [--hot-block 0xVA] [--fast-x87-entry 0xVA] [--incremental-layout] [--refresh-project] [--trap-unsupported] [--module helper.dll]\n       win2win explain-indirect <input.exe> [output] --site 0xVA [--site-file path] [--indirect-observations path] [--summary] [--prove-literals] [--deep]\n       win2win verify-indirect-batch <input.exe> [output] [--defer-prologue-file path] [--exclude-new-prologue-file path] [--preserve-baseline-layout] [--trial-seed-file path] [--protected-pc-file path]\n       win2win project <input.exe> <output> [indirect batch options]\n";return 2;}
         const std::string command=argv[1];
         const bool graph_export=command=="graph-export";
         if(!graph_export && command!="analyze" && command!="cfg" && command!="lift" && command!="dump-image" && command!="coverage" && command!="imports" && command!="preflight" && command!="explain-indirect" && command!="verify-indirect-batch" && command!="project")throw std::runtime_error("unknown command");
@@ -379,10 +381,16 @@ int main(int argc,char** argv) {
         std::set<wr::Address> indirect_sites,defer_prologues,exclude_prologues,trial_seeds,protected_pcs;
         std::vector<std::filesystem::path> report_inputs;
         std::string observation_path;
-        bool indirect_summary=false, prove_literals=false, indirect_deep=false;
+        bool indirect_summary=false, prove_literals=false, indirect_deep=false, preserve_layout=false;
         bool verify_batch=command=="verify-indirect-batch";
         for(int n=3;n<argc;++n) {
             const std::string arg=argv[n];
+            if(arg=="--preserve-baseline-layout") {
+                if(command!="verify-indirect-batch")
+                    throw std::runtime_error("--preserve-baseline-layout requires verify-indirect-batch");
+                preserve_layout=true;
+                continue;
+            }
             if(arg=="--exclude-new-prologue-file") {
                 if(command!="verify-indirect-batch")
                     throw std::runtime_error("--exclude-new-prologue-file requires verify-indirect-batch");
@@ -540,23 +548,24 @@ int main(int argc,char** argv) {
             }
             const bool scan_prologues=prologues || !defer_prologues.empty() || !exclude_prologues.empty();
             const auto scan=[&](const std::set<wr::Address>& roots,const std::set<wr::Address>* deferred,
-                                const std::set<wr::Address>* excluded) {
+                                const std::set<wr::Address>* excluded,
+                                std::span<const wr::InstructionBoundary> layout) {
                 auto primary=roots;
                 for(const auto& module:modules) {
                     const auto base=module.image.base;
                     primary.erase(primary.lower_bound(base),primary.lower_bound(base+module.image.size));
                 }
                 auto graph=wr::discover(image,entry,budget,image_roots,primary,object_tables,data_tables,rtti_tables,
-                                        scan_prologues,nullptr,deferred,excluded);
+                                        scan_prologues,nullptr,deferred,excluded,layout);
                 std::vector<wr::CoverageImage> analyzed_modules;
                 discover_modules(graph,modules,budget,object_tables,roots,&analyzed_modules,data_tables,rtti_tables,
-                                 scan_prologues,true);
+                                 scan_prologues,true,layout);
                 return graph;
             };
             wr::BatchStrings strings;
-            const auto baseline=wr::capture_indirect_ledger(scan(seeds,nullptr,nullptr),strings);
-            if(!exclude_prologues.empty() && baseline.budget_exhausted)
-                throw std::runtime_error("cannot exclude guesses without a complete baseline scan");
+            const auto baseline=wr::capture_indirect_ledger(scan(seeds,nullptr,nullptr,{}),strings);
+            if((preserve_layout || !exclude_prologues.empty()) && baseline.budget_exhausted)
+                throw std::runtime_error("trial safeguards require a complete baseline scan");
             trial_seeds.insert(seeds.begin(),seeds.end());
             for(const auto pc:exclude_prologues) {
                 if(image.code(pc).empty())
@@ -567,9 +576,11 @@ int main(int argc,char** argv) {
                 if(defer_prologues.contains(pc))
                     throw std::runtime_error("cannot both defer and exclude a prologue guess: "+wr::hex(pc));
             }
-            auto trial=scan(trial_seeds,&defer_prologues,&exclude_prologues);
+            const auto layout=preserve_layout?std::span<const wr::InstructionBoundary>(baseline.instructions):
+                                              std::span<const wr::InstructionBoundary>();
+            auto trial=scan(trial_seeds,&defer_prologues,&exclude_prologues,layout);
             const auto report=wr::verify_indirect_batch(baseline,trial,strings,protected_pcs,trial_seeds,
-                                                         wr::sha256(image.bytes),exclude_prologues);
+                                                         wr::sha256(image.bytes),exclude_prologues,preserve_layout);
             if(command=="verify-indirect-batch") {
                 write_report(output,report.report);
                 return report.accepted?0:3;

@@ -2,10 +2,7 @@
 #include "win2win/core.hpp"
 
 namespace wr {
-struct BatchInstruction {
-    Address pc{};
-    unsigned size{};
-};
+using BatchInstruction=InstructionBoundary;
 
 struct BatchEdge {
     Address from{};
@@ -34,5 +31,5 @@ struct BatchVerification {
 BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& trial,
                                        BatchStrings& strings,const std::set<Address>& protected_pcs,
                                        const std::set<Address>& requested_roots,std::string_view input_sha256,
-                                       const std::set<Address>& excluded_prologues={});
+                                       const std::set<Address>& excluded_prologues={},bool preserve_layout=false);
 }
