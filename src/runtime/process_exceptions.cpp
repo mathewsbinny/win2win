@@ -67,7 +67,8 @@ bool try_dispatch_guest_fault(Process& process, const GuestFault& fault, U32 fau
     const bool access_violation=fault.kind==FaultKind::memory &&
         (access&(Memory::Read|Memory::Write|Memory::Execute));
     const bool integer_divide=fault.kind==FaultKind::divide && fault.divide_error.has_value();
-    if ((!access_violation && !integer_divide) || process.state().callback_depth ||
+    const bool simd_fault=fault.kind==FaultKind::floating && fault.simd_fault_mxcsr.has_value();
+    if ((!access_violation && !integer_divide && !simd_fault) || process.state().callback_depth ||
         thread.seh_dispatch_active || !cpu.fs_valid)
         return false;
 
@@ -94,6 +95,18 @@ bool try_dispatch_guest_fault(Process& process, const GuestFault& fault, U32 fau
         memory.load(cpu.fs_base,32)==guest_seh::end_of_chain)
         return false;
     cpu.eip = fault_pc;
+    if (simd_fault) {
+        const auto mxcsr=*fault.simd_fault_mxcsr;
+        const auto previous=cpu.fp.get32(24);
+        const U32 code=(mxcsr&~(mxcsr>>7)&7u)?0xc00002b5u:0xc00002b4u;
+        const std::array<U32,2> parameters{0,mxcsr};
+        cpu.fp.put32(24,mxcsr);
+        if (guest_seh::walk_exception_handlers(process,code,0,parameters,
+                                              guest_seh::ExceptionSource::instruction_fault))
+            return true;
+        cpu.fp.put32(24,previous);
+        return false;
+    }
     const U32 code=access_violation?0xc0000005u:
         fault.divide_error==DivideError::zero_divisor?0xc0000094u:0xc0000095u;
     const auto parameters=access_violation?std::span<const U32>{arguments}:std::span<const U32>{};

@@ -848,7 +848,19 @@ int main(){try{
     wr::x87_clear(cpu);wr::x87_wait(cpu);wr::x87_init(cpu);
     // Unmasked SSE divide by zero likewise faults without committing XMM/MXCSR.
     cpu.fp.put32(160,0x3f800000);cpu.fp.put32(176,0);cpu.fp.put32(24,0x1d80);before=cpu;
-    wr::U32 dummy{};fault([&]{wr::sse_execute(cpu,wr_sse_243_94_r1,&dummy);},wr::FaultKind::floating);
+    wr::U32 dummy{};
+    const auto host_mxcsr=_mm_getcsr();
+    bool trapped=false;
+    try {
+        wr::sse_execute(cpu,wr_sse_243_94_r1,&dummy);
+    } catch(const wr::GuestFault& error) {
+        CHECK(error.kind==wr::FaultKind::floating);
+#if defined(_MSC_VER) && defined(_WIN32)
+        CHECK(error.simd_fault_mxcsr==0x1d84u);
+#endif
+        trapped=true;
+    }
+    CHECK(trapped && _mm_getcsr()==host_mxcsr);
     CHECK(cpu.fp.bytes==before.fp.bytes && cpu.flags==before.flags);
     cpu.fp.put32(24,0x1f80);wr::sse_execute(cpu,wr_sse_243_94_r1,&dummy);CHECK(cpu.fp.get32(160)==0x7f800000 && (cpu.fp.get32(24)&4u));
     // Reserved MXCSR and incorrectly aligned operands are rejected before native execution.

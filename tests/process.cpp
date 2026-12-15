@@ -736,6 +736,46 @@ try{
             }
         }
     }
+#if defined(_MSC_VER) && defined(_WIN32)
+    {
+        constexpr wr::U32 division=0x401000, handler=0x401040;
+        const auto translated_handler=[](wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&) {
+            if (cpu.eip!=handler)return false;
+            const auto pointers=memory.load(cpu.r[wr::ESP]+4,32);
+            const auto record=memory.load(pointers,32),context=memory.load(pointers+4,32);
+            CHECK(memory.load(record,32)==0xc00002b5u && memory.load(record+16,32)==2);
+            CHECK(memory.load(record+12,32)==division && memory.load(context+184,32)==division);
+            CHECK(memory.load(record+20,32)==0 && memory.load(record+24,32)==0x1d84u);
+            CHECK(memory.load(context+228,32)==0x1d84u);
+            CHECK(memory.load(context+364,32)==0x3f800000 && memory.load(context+380,32)==0);
+            memory.store(context+228,0x1f80,32);
+            memory.store(context+380,0x40000000,32);
+            cpu.r[wr::EAX]=0xffffffffu;
+            cpu.eip=wr::pop(cpu,memory);
+            cpu.r[wr::ESP]+=4;
+            return true;
+        };
+        auto fixture=image();
+        const std::uint8_t instructions[]={0xf3,0x0f,0x5e,0xc1,0xc3}; // divss xmm0,xmm1; ret
+        const auto offset=fixture.offset(division,sizeof(instructions));
+        CHECK(offset);
+        std::copy(std::begin(instructions),std::end(instructions),fixture.bytes.begin()+*offset);
+        for (const bool mt : {false,true}) {
+            wr::ProcessOptions opts;
+            opts.multithreaded=mt;
+            opts.fallback_interpreter=true;
+            wr::Process guest(translated_handler,opts);
+            guest.load(fixture);
+            CHECK(call(guest,"AddVectoredExceptionHandler",{1,handler}));
+            guest.cpu.r[wr::EAX]=42;
+            guest.cpu.fp.put32(160,0x3f800000);
+            guest.cpu.fp.put32(176,0);
+            guest.cpu.fp.put32(24,0x1d80);
+            CHECK(guest.run()==42);
+            CHECK(guest.cpu.fp.get32(160)==0x3f000000 && guest.cpu.fp.get32(24)==0x1f80);
+        }
+    }
+#endif
     {
         const auto branch=[](wr::Cpu& cpu,wr::Memory&,std::uint64_t&) {
             if(cpu.eip!=0x401000)return false;

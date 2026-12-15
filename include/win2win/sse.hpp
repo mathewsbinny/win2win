@@ -3,6 +3,23 @@
 #include <emmintrin.h>
 namespace wr {
 inline void cpu_pause() {_mm_pause();}
+
+#if defined(_MSC_VER) && defined(_WIN32)
+bool capture_simd_fault_status(void (*execute)(void*),void* operation,U32& mxcsr);
+#endif
+
+template<class Operation>
+[[noreturn]] void throw_simd_fault(U32 pc,Operation replay) {
+    GuestFault fault(FaultKind::floating,pc,"unmasked SIMD exception");
+#if defined(_MSC_VER) && defined(_WIN32)
+    U32 mxcsr{};
+    if(capture_simd_fault_status([](void* opaque) { (*static_cast<Operation*>(opaque))(); },&replay,mxcsr))
+        fault.simd_fault_mxcsr=mxcsr;
+#else
+    (void)replay;
+#endif
+    throw fault;
+}
 inline FpState sse_result(const Cpu& s,X87Native native,void* operand,U32& flags) {
     auto result=s.fp;const auto mxcsr=s.fp.get32(24);
     if(mxcsr&0xffff0000u)throw GuestFault(FaultKind::unsupported,s.eip,"reserved MXCSR bits");
@@ -10,7 +27,11 @@ inline FpState sse_result(const Cpu& s,X87Native native,void* operand,U32& flags
     // merge sticky bits; an old sticky bit alone must not cause a new exception.
     result.put32(24,(mxcsr|0x1f80u)&~0x3fu);native(result.bytes.data(),operand,&flags);
     const auto raised=result.get32(24)&0x3fu;
-    if(raised&~(mxcsr>>7)&0x3fu)throw GuestFault(FaultKind::floating,s.eip,"unmasked SIMD exception; resumable delivery not implemented");
+    if(raised&~(mxcsr>>7)&0x3fu) {
+        auto input=s.fp;
+        auto replay_flags=s.flags;
+        throw_simd_fault(s.eip,[&]{native(input.bytes.data(),operand,&replay_flags);});
+    }
     result.put32(24,mxcsr|raised);
     return result;
 }
@@ -314,13 +335,24 @@ template<class State,class F>
 inline void sse_fp_guard(State& s,F&& fn) {
     const U32 mxcsr=s.fp.get32(24);
     if(mxcsr&0xffff0000u)throw GuestFault(FaultKind::unsupported,s.eip,"reserved MXCSR bits");
+    const U32 unmasked=~(mxcsr>>7)&0x3fu;
+    // Existing generated operations can store their XMM result in the callback.
+    std::array<std::uint8_t,128> original_xmm;
+    auto* xmm=s.fp.bytes.data()+xmm_offset(0);
+    if(unmasked)std::copy_n(xmm,original_xmm.size(),original_xmm.begin());
     const U32 saved=_mm_getcsr();
     _mm_setcsr((mxcsr|0x1f80u)&~0x3fu);
     fn();
     const U32 raised=_mm_getcsr()&0x3fu;
     _mm_setcsr(saved);
-    if(raised&~(mxcsr>>7)&0x3fu)
-        throw GuestFault(FaultKind::floating,s.eip,"unmasked SIMD exception; resumable delivery not implemented");
+    if(raised&unmasked) {
+        std::copy(original_xmm.begin(),original_xmm.end(),xmm);
+        throw_simd_fault(s.eip,[&]{
+            _mm_setcsr(mxcsr);
+            fn();
+            std::copy(original_xmm.begin(),original_xmm.end(),xmm);
+        });
+    }
     s.fp.put32(24,mxcsr|raised);
 }
 template<class State>
