@@ -22,6 +22,8 @@ constexpr std::array snapshot_state_fields{
 };
 constexpr auto crt_heap_field =
     std::ranges::find(snapshot_state_fields, &Win32State::crt_heap) - snapshot_state_fields.begin();
+constexpr auto next_handle_field =
+    std::ranges::find(snapshot_state_fields, &Win32State::next_handle) - snapshot_state_fields.begin();
 
 void validate_snapshot_allocations(std::span<const Memory::SnapshotRegion> regions,
                                    const std::set<U32>& reservations,
@@ -164,8 +166,8 @@ void Process::save_snapshot(const std::filesystem::path& path) {
     if(!loaded_)throw std::runtime_error("cannot snapshot an unloaded process");
     if(has_live_guest_workers())throw std::runtime_error("cannot snapshot while guest worker threads are running");
     if (loader_owner_) throw std::runtime_error("cannot snapshot during a lifted DLL loader callback");
-    if (main_thread_settings_.seh_dispatch_active || !state().vectored_exceptions.entries.empty() || !state().vectored_continues.entries.empty())
-        throw std::runtime_error("cannot snapshot active exception dispatch or registered vectored handlers");
+    if (main_thread_settings_.seh_dispatch_active || state().vectored_exceptions.dispatchers || state().vectored_continues.dispatchers)
+        throw std::runtime_error("cannot snapshot during active exception dispatch");
     if (!fls_freeing_.empty() || tls_callback_state_==TlsCallbackState::detaching)
         throw std::runtime_error("cannot snapshot while FLS cleanup is in progress");
     if (fls_threads_.size()>fls_threads_.count(1))
@@ -179,7 +181,9 @@ void Process::save_snapshot(const std::filesystem::path& path) {
     const bool lifted = std::ranges::any_of(modules_, [](const auto& item) { return item.second.image_size != 0; });
     const bool fiber_locals = !fls_callbacks_.empty() || !fls_threads_.empty() ||
         next_fls_thread_order_ || next_fls_slot_ != 1;
-    const char* version = fiber_locals ? "W2WPROC8" :
+    const bool vectored = !w.vectored_exceptions.entries.empty() || !w.vectored_continues.entries.empty();
+    const bool extended = fiber_locals || vectored;
+    const char* version = vectored ? "W2WPROC9" : fiber_locals ? "W2WPROC8" :
         lifted ? "W2WPROC7" : w.file_apis_ansi ? "W2WPROC5" : "W2WPROC6";
     out.write(version, 8);
     out.write(snapshot_image_identity_.data(), static_cast<std::streamsize>(snapshot_image_identity_.size()));
@@ -198,8 +202,8 @@ void Process::save_snapshot(const std::filesystem::path& path) {
     write_pod(api_calls);
     const auto tls_state=static_cast<std::uint32_t>(tls_callback_state_);
     write_pod(tls_state);
-    if (fiber_locals || lifted || !w.file_apis_ansi) write_pod(std::uint8_t(w.file_apis_ansi));
-    if (fiber_locals) {
+    if (extended || lifted || !w.file_apis_ansi) write_pod(std::uint8_t(w.file_apis_ansi));
+    if (extended) {
         write_pod(std::uint8_t(lifted));
         write_pod(next_fls_slot_);
         write_pod(next_fls_thread_order_);
@@ -313,6 +317,15 @@ void Process::save_snapshot(const std::filesystem::path& path) {
         for(const auto v:w.crt_onexit)write_pod(v);
     }
     for (auto field : snapshot_state_fields) write_pod(w.*field);
+    if (vectored) {
+        for (const auto* handlers : {&w.vectored_exceptions,&w.vectored_continues}) {
+            write_pod(U32(handlers->entries.size()));
+            for (const auto& handler : handlers->entries) {
+                write_pod(handler.handle);
+                write_pod(handler.target);
+            }
+        }
+    }
     {
         std::vector<std::tuple<U32,std::string,std::uint8_t,std::uint8_t,std::uint8_t,U32,U32,std::int64_t>> open_files;
         for(const auto& [fh,f]:w.files) {
@@ -351,8 +364,8 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     if (!loaded_) throw std::runtime_error("cannot restore snapshot into an unloaded process");
     if (has_live_guest_workers()) throw std::runtime_error("cannot restore snapshot while guest worker threads are running");
     if (loader_owner_) throw std::runtime_error("cannot restore snapshot during a lifted DLL loader callback");
-    if (main_thread_settings_.seh_dispatch_active || !state().vectored_exceptions.entries.empty() || !state().vectored_continues.entries.empty())
-        throw std::runtime_error("cannot restore over active exception dispatch or registered vectored handlers");
+    if (main_thread_settings_.seh_dispatch_active || state().vectored_exceptions.dispatchers || state().vectored_continues.dispatchers)
+        throw std::runtime_error("cannot restore during active exception dispatch");
     if (!fls_freeing_.empty() || tls_callback_state_==TlsCallbackState::detaching)
         throw std::runtime_error("cannot restore snapshot while FLS cleanup is in progress");
     std::ifstream in(path, std::ios::binary);
@@ -367,8 +380,10 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     const bool v6 = std::memcmp(magic, "W2WPROC6", sizeof(magic)) == 0;
     const bool v7 = std::memcmp(magic, "W2WPROC7", sizeof(magic)) == 0;
     const bool v8 = std::memcmp(magic, "W2WPROC8", sizeof(magic)) == 0;
-    const bool has_checksum = v4 || v5 || v6 || v7 || v8;
-    if (!v7 && !v8 && has_dynamic_lifted_modules())
+    const bool v9 = std::memcmp(magic, "W2WPROC9", sizeof(magic)) == 0;
+    const bool extended = v8 || v9;
+    const bool has_checksum = v4 || v5 || v6 || v7 || extended;
+    if (!v7 && !extended && has_dynamic_lifted_modules())
         throw std::runtime_error("legacy snapshot cannot restore over an active late-loaded lifted DLL");
     if (!in || (!v1 && !v2 && !v3 && !has_checksum))
         throw std::runtime_error("invalid Win2Win process snapshot header");
@@ -377,7 +392,7 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     detail::SnapshotChecksumBuffer checksummed(*in.rdbuf(), header_crc);
     std::istream checked_input(&checksummed);
     const SnapshotReader reader{has_checksum ? checked_input : in};
-    if (v5 || v6 || v7 || v8) {
+    if (v5 || v6 || v7 || extended) {
         std::array<char, 64> identity{};
         reader.read_bytes(identity.data(), identity.size());
         if (std::string_view(identity.data(), identity.size()) != snapshot_image_identity_)
@@ -429,9 +444,9 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     if (tls_state > static_cast<U32>(TlsCallbackState::finished))
         throw std::runtime_error("invalid Win2Win process snapshot TLS callback state");
 
-    const bool file_apis_ansi = !(v6 || v7 || v8) || read_flag();
-    const bool restore_loader = v7 || (v8 && read_flag());
-    if (v8 && restore_loader!=std::ranges::any_of(modules_,[](const auto& entry) { return entry.second.image_size != 0; }))
+    const bool file_apis_ansi = !(v6 || v7 || extended) || read_flag();
+    const bool restore_loader = v7 || (extended && read_flag());
+    if (extended && restore_loader!=std::ranges::any_of(modules_,[](const auto& entry) { return entry.second.image_size != 0; }))
         throw std::runtime_error("invalid lifted DLL catalog in Win2Win process snapshot");
     decltype(fls_callbacks_) restored_callbacks;
     decltype(fls_threads_) restored_fls_threads;
@@ -442,7 +457,7 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     U32 restored_next_thread=next_thread_id_;
     decltype(Win32State::critical_sections) restored_critical_sections;
     decltype(fast_cs_map_) restored_fast_sections;
-    if (v8) {
+    if (extended) {
         const auto invalid_fls = [] {
             throw std::runtime_error("invalid fiber-local storage in Win2Win process snapshot");
         };
@@ -653,6 +668,32 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     std::array<U32, snapshot_state_fields.size()> state_fields{};
     for (auto& field : state_fields) field = reader.get();
 
+    Win32State::VectoredHandlers restored_exceptions, restored_continues;
+    std::set<U32> handler_handles;
+    if (v9) {
+        const auto invalid_handler = [] {
+            throw std::runtime_error("invalid vectored handler in Win2Win process snapshot");
+        };
+        const auto next = state_fields[next_handle_field];
+        constexpr U32 first_handle=0xc0000000u, limit=0xe0000000u, stride=16;
+        if (next<first_handle || next%stride) invalid_handler();
+        for (auto* handlers : {&restored_exceptions,&restored_continues}) {
+            const auto count=reader.get();
+            if (count>(std::min(next,limit)-first_handle)/stride-handler_handles.size())
+                invalid_handler();
+            for (U32 i=0; i<count; ++i) {
+                const auto handle=reader.get();
+                const auto target=reader.get();
+                if (handle<first_handle || handle>=std::min(next,limit) || handle%stride ||
+                    heaps.contains(handle) || !handler_handles.insert(handle).second)
+                    invalid_handler();
+                // Win32 stores the callback address even if the DLL providing
+                // it has become inactive; invocation still checks dispatch.
+                handlers->entries.push_back({handle,target});
+            }
+        }
+    }
+
     decltype(Win32State::files) files;
     std::map<U32, std::int64_t> file_positions;
     for (auto remaining = reader.get(); remaining != 0; --remaining) {
@@ -679,7 +720,7 @@ void Process::load_snapshot(const std::filesystem::path& path) {
             throw std::runtime_error("invalid Win2Win process snapshot file entry");
         file_positions.emplace(handle, offset);
     }
-    if (v8) {
+    if (extended) {
         const std::array streams{stdin,stdout,stderr};
         for (const auto& [handle,index] : standard_bindings) {
             auto* stream=streams[index];
@@ -692,6 +733,8 @@ void Process::load_snapshot(const std::filesystem::path& path) {
                 throw std::runtime_error("duplicate standard stream handle in Win2Win process snapshot");
         }
     }
+    if (std::ranges::any_of(handler_handles,[&](U32 handle) { return files.contains(handle); }))
+        throw std::runtime_error("vectored handler collides with a file handle in Win2Win process snapshot");
     auto main_tls = tls;
     memory.load_snapshot_validated(reader.input, [&](std::span<const Memory::SnapshotRegion> regions, const auto& word) {
         if (has_checksum && !detail::verify_snapshot_checksum(in, checksummed.checksum()))
@@ -767,7 +810,9 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     for (std::size_t i = 0; i < snapshot_state_fields.size(); ++i)
         w.*snapshot_state_fields[i] = state_fields[i];
     w.files = std::move(files);
-    if (v8) {
+    w.vectored_exceptions=std::move(restored_exceptions);
+    w.vectored_continues=std::move(restored_continues);
+    if (extended) {
         w.stdin_handle=standard_handles[0];
         w.stdout_handle=standard_handles[1];
         w.stderr_handle=standard_handles[2];

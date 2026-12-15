@@ -510,10 +510,11 @@ try{
         CHECK(call(with_fls,"FlsFree",{slot})==1);
     }
     {
-        constexpr wr::U32 handler=0x401040, landing=0x401080, thunk=0x402150;
+        constexpr wr::U32 handler=0x401040, continuing=0x401060, landing=0x401080;
+        constexpr wr::U32 recorded=0x402100, thunk=0x402150, deferred_target=0xfedc9876;
         auto fixture=image();
         fixture.imports.push_back({"kernel32.dll","RaiseException",thunk,{}});
-        wr::Process vectored([](wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&) {
+        const auto vectored_step=[](wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&) {
             switch(cpu.eip) {
             case 0x401000:
                 for (const auto value : {0u,0u,0u,0xe1234567u,0x401020u}) wr::push(cpu,memory,value);
@@ -523,6 +524,7 @@ try{
                 const auto pointers=memory.load(cpu.r[wr::ESP]+4,32);
                 CHECK(memory.load(memory.load(pointers,32),32)==0xe1234567u);
                 const auto context=memory.load(pointers+4,32);
+                memory.store(recorded,1,32);
                 memory.store(context+176,0xaabbccddu,32);
                 memory.store(context+172,0x11223344u,32);
                 memory.store(context+184,landing,32);
@@ -532,21 +534,73 @@ try{
                 cpu.r[wr::ESP]+=4;
                 return true;
             }
+            case continuing: {
+                const auto pointers=memory.load(cpu.r[wr::ESP]+4,32);
+                const auto context=memory.load(pointers+4,32);
+                CHECK(memory.load(context+176,32)==0xaabbccddu && memory.load(recorded,32)==1);
+                memory.store(recorded,2,32);
+                cpu.r[wr::EAX]=0;
+                cpu.eip=wr::pop(cpu,memory);
+                cpu.r[wr::ESP]+=4;
+                return true;
+            }
             case landing:
                 CHECK(cpu.r[wr::EAX]==0xaabbccddu && cpu.r[wr::ECX]==0x11223344u && (cpu.flags&wr::CF));
+                CHECK(memory.load(recorded,32)==2);
                 cpu.r[wr::EAX]=0;
                 cpu.eip=wr::pop(cpu,memory);
                 return true;
             default:
                 return false;
             }
-        });
+        };
+        wr::Process vectored(vectored_step);
         vectored.load(fixture);
         const auto removed=call(vectored,"AddVectoredExceptionHandler",{1,0x401020});
         CHECK(removed && call(vectored,"RemoveVectoredExceptionHandler",{removed})==1);
         CHECK(call(vectored,"RemoveVectoredExceptionHandler",{removed})==0);
-        CHECK(call(vectored,"AddVectoredExceptionHandler",{0,handler})!=0);
+        const auto first=call(vectored,"AddVectoredExceptionHandler",{0,handler});
+        const auto last=call(vectored,"AddVectoredExceptionHandler",{0,deferred_target});
+        const auto continuation=call(vectored,"AddVectoredContinueHandler",{0,continuing});
+        CHECK(first && last && continuation);
+        const auto checkpoint=std::filesystem::temp_directory_path()/("w2w-vectored-"+
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        const auto invalid=std::filesystem::path(checkpoint.string()+".malformed");
+        vectored.save_snapshot(checkpoint);
+        std::ifstream snapshot(checkpoint,std::ios::binary);
+        std::string blob(std::istreambuf_iterator<char>{snapshot},{});
+        snapshot.close();
+        CHECK(blob.starts_with("W2WPROC9"));
+        const std::string needle(reinterpret_cast<const char*>(&deferred_target),sizeof(deferred_target));
+        const auto position=blob.find(needle);
+        CHECK(position>=sizeof(last) && position<blob.find("W2WSNAP1"));
+        blob.replace(position-sizeof(last),sizeof(first),reinterpret_cast<const char*>(&first),sizeof(first));
+        const auto checksum=wr::crc32(0,std::span(reinterpret_cast<const std::uint8_t*>(blob.data()),blob.size()-sizeof(wr::U32)));
+        blob.replace(blob.size()-sizeof(checksum),sizeof(checksum),reinterpret_cast<const char*>(&checksum),sizeof(checksum));
+        {std::ofstream output(invalid,std::ios::binary);output.write(blob.data(),std::streamsize(blob.size()));}
+
+        wr::Process restored(vectored_step);
+        restored.load(fixture);
+        const auto extra=call(restored,"AddVectoredContinueHandler",{1,0x401020});
+        CHECK(extra);
+        bool rejected=false;
+        try {
+            restored.load_snapshot(invalid);
+        } catch (const std::runtime_error& error) {
+            rejected=std::string_view(error.what()).find("invalid vectored handler")!=std::string_view::npos;
+        }
+        CHECK(rejected && restored.memory.load(recorded,32)==0);
+        CHECK(call(restored,"RemoveVectoredContinueHandler",{extra})==1);
+        restored.load_snapshot(checkpoint);
+        CHECK(call(restored,"RemoveVectoredContinueHandler",{last})==0);
+        CHECK(call(restored,"RemoveVectoredExceptionHandler",{last})==1);
+        const auto allocated=call(restored,"AddVectoredExceptionHandler",{0,deferred_target});
+        CHECK(allocated==continuation+16);
+        CHECK(call(restored,"RemoveVectoredExceptionHandler",{allocated})==1);
+        CHECK(restored.run()==0);
         CHECK(vectored.run()==0);
+        std::filesystem::remove(invalid);
+        std::filesystem::remove(checkpoint);
     }
     {
         const auto branch=[](wr::Cpu& cpu,wr::Memory&,std::uint64_t&) {
