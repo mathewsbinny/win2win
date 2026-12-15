@@ -364,7 +364,15 @@ WinMM waveform imports live with WaveAudio. Core multimedia timing stays
 available through the existing dynamic WinMM binding.
 New snapshots check the selected modules because registrations determine
 guest API addresses. The compiler import catalog follows the same selection.
-The rest of the runtime still needs a dependency inventory.
+Windows CI also builds the CLI and process fixture with all five modules
+disabled. The frontend checks each omitted API and the retained
+`winmm!timeGetTime` import. The process fixture checks that the catalog
+and runtime registrations agree.
+The native CLI links the compiler core and static catalog. Generating
+that catalog still builds the guest runtime. Cross-builds without an
+emulator query the linked runtime. DirectInput8 has an isolated installer
+and native boundary fixture, which gives the next dependency review a
+specific target.
 Size and performance work should use a common generated input and record
 executable sections, object rebuild counts, and native compile time.
 The verification and indirect dispatch caches have bounded storage. Future
@@ -380,7 +388,7 @@ outstanding requirement.
 
 | Finding | Status | Current evidence and remaining work |
 | --- | --- | --- |
-| Monolithic runtime and compiler coupling | Partial | The CLI links the compiler core and import catalog. Five runtime modules can be omitted at build time. The rest of the dependency inventory is open. |
+| Monolithic runtime and compiler coupling | Partial | The CLI links the compiler core and import catalog. CI verifies that all five optional modules can be omitted together. Catalog generation still builds the guest runtime, and the other dependencies require review. |
 | x64 host requirement | Open | The native build requires x64. A portable floating-point backend and ARM64 validation remain future work. |
 | Oversized implementation files | Partial | Process loading, threads, snapshots, and memory regions have separate owners. Heuristic seed scanning and protected trial decoding also have a dedicated compiler unit. Core analysis, lifting, and API implementation still have large concentrations. |
 | Text-based instruction lifting | Partial | Instructions carry state and fault effects, and source positions come from emission. C++ lowering still uses source strings. |
@@ -407,11 +415,12 @@ outstanding requirement.
 ## Priorities for the next passes
 
 1. **Separate checkpoint composition from promotion.** Receipt validation,
-   ordered initializer handling, and verified source materialization have
-   separate owners. The assembler still owns the target-specific startup
-   stage selection, dependency checks, and generated runtime configuration.
-   Require identical manifest and generated source for the authored fixture
-   before moving those stages.
+   ordered initializer handling, source materialization, and CMake
+   rendering have separate owners. All 32 build-option combinations
+   produced identical CMake, and the authored checkpoint produced identical
+   manifests, sources, and linked PE before and after the extraction.
+   The assembler still owns target-specific startup selection, dependency
+   checks, and the generated runtime header.
 2. **Extend Win32 exporter coverage through the separated decoder and emitter.**
    Keep decoder priority explicit as new instruction families are added.
    Use the authored matching fixture and pinned body ledger to catch changes

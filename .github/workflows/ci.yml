@@ -78,3 +78,28 @@ jobs:
             build/win32-replay-checkpoint/*.json
           retention-days: 14
           if-no-files-found: warn
+  verify-reduced-runtime:
+    if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/work/runtime-checkpoint' || !contains(github.event.head_commit.message, '[source-transfer]') }}
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: false
+      - name: Initialize only the production decoder dependency
+        run: git submodule update --init --recursive third_party/zydis
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Configure with optional modules disabled
+        run: >-
+          cmake -S . -B build-reduced -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+          -DWIN2WIN_RUNTIME_WINHTTP=OFF -DWIN2WIN_RUNTIME_IPHELPER=OFF -DWIN2WIN_RUNTIME_NETBIOS=OFF
+          -DWIN2WIN_RUNTIME_WAVEAUDIO=OFF -DWIN2WIN_RUNTIME_DIRECTSOUND=OFF
+      - name: Compile the CLI and process fixture
+        run: cmake --build build-reduced --parallel 2 --target win2win win2win_process_tests
+      - name: Verify the reduced import catalog and runtime
+        run: ctest --test-dir build-reduced --output-on-failure --no-tests=error -R '^(frontend|process)$'

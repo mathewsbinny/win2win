@@ -1,5 +1,6 @@
 from __future__ import annotations
 import json
+import os
 import hashlib
 import pathlib
 import struct
@@ -726,6 +727,14 @@ class Frontend(unittest.TestCase):
     def test_original_thunk_fallback(self):
         j=json.loads(self.invoke('analyze',with_imports(b'\xc3',True)).stdout)
         self.assertEqual(len(j['imports']),2)
+    def named_import_probe(self, dll, symbol):
+        image = with_imports(b'\xc3')
+        image[0x460:0x47f] = (dll + b'\0').ljust(31, b'\0')
+        image[0x4c2:0x4e2] = (symbol + b'\0').ljust(32, b'\0')
+        report = json.loads(self.invoke('imports', image).stdout)
+        self.assertEqual(report['input_sha256'], hashlib.sha256(image).hexdigest())
+        return report['imports']
+
     def test_import_preflight(self):
         cases = [
             (b'KeRnEl32.DlL', b'GetTickCount', 'function'),
@@ -734,21 +743,31 @@ class Frontend(unittest.TestCase):
         ]
         for dll, symbol, support in cases:
             with self.subTest(symbol=symbol):
-                image = with_imports(b'\xc3')
-                image[0x460:0x47f] = (dll + b'\0').ljust(31, b'\0')
-                image[0x4c2:0x4e2] = (symbol + b'\0').ljust(32, b'\0')
-                report = json.loads(self.invoke('imports', image).stdout)
-                self.assertEqual(report['input_sha256'], hashlib.sha256(image).hexdigest())
                 named = dict(dll=dll.decode(), symbol=symbol.decode(), ordinal=None,
                              iat=0x4020a0, support=support)
                 if support == 'function':
                     named['bridge_stack'] = {'argument_slots': 0, 'caller_cleans_stack': False}
-                self.assertEqual(report['imports'], [
+                self.assertEqual(self.named_import_probe(dll, symbol), [
                     named,
                     dict(dll=dll.decode(), symbol='#42', ordinal=42, iat=0x4020a4, support='missing'),
                 ])
         self.assertEqual(json.loads(self.invoke('imports', make_pe(b'\xc3')).stdout)['imports'], [])
         self.invoke('imports', make_pe(b'\xc3'), '--entry-only', expected=1)
+    def test_optional_runtime_import_catalog(self):
+        disabled = set(os.environ.get('WIN2WIN_TEST_DISABLED_RUNTIME_MODULES', '').split(','))
+        probes = (
+            ('WINHTTP', b'winhttp.dll', b'WinHttpOpen'),
+            ('IPHELPER', b'iphlpapi.dll', b'GetAdaptersInfo'),
+            ('NETBIOS', b'netapi32.dll', b'Netbios'),
+            ('WAVEAUDIO', b'winmm.dll', b'waveOutGetNumDevs'),
+            ('DIRECTSOUND', b'dsound.dll', b'DirectSoundCreate'),
+        )
+        for module, dll, symbol in probes:
+            with self.subTest(module=module):
+                expected = 'function' if sys.platform == 'win32' and module not in disabled else 'missing'
+                self.assertEqual(self.named_import_probe(dll, symbol)[0]['support'], expected)
+        self.assertEqual(self.named_import_probe(b'winmm.dll', b'timeGetTime')[0]['support'], 'function')
+
     def test_preflight_reports_partial_imports_and_separate_com_requirements(self):
         image = with_imports(b'\xc3')
         image[0x460:0x480] = b'D3D11.dll\0'.ljust(32, b'\0')
