@@ -8,10 +8,18 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 namespace wr {
+
+enum class FaultKind;
+
+namespace detail {
+std::string quote_wide(std::u16string_view text);
+const char* fault_name(FaultKind kind);
+}
 
 class ProcessDiagnostics {
 public:

@@ -1,7 +1,9 @@
 
 #include "diagnostics.hpp"
 #include "win2win/core.hpp"
+#include "win2win/memory.hpp"
 #include <ctime>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <syncstream>
@@ -12,6 +14,36 @@
 #endif
 
 namespace wr {
+namespace detail {
+
+std::string quote_wide(std::u16string_view text) {
+    std::ostringstream out;
+    out<<'"';
+    for(const auto ch:text) {
+        if(ch==u'\\' || ch==u'"')out<<'\\'<<char(ch);
+        else if(ch>=32 && ch<127)out<<char(ch);
+        else out<<"\\u"<<std::hex<<std::setw(4)<<std::setfill('0')<<unsigned(ch);
+    }
+    out<<'"';
+    return out.str();
+}
+
+const char* fault_name(FaultKind kind) {
+    switch(kind) {
+    case FaultKind::memory:return "memory";
+    case FaultKind::divide:return "divide";
+    case FaultKind::unsupported:return "unsupported";
+    case FaultKind::untranslated:return "untranslated";
+    case FaultKind::budget:return "budget";
+    case FaultKind::breakpoint:return "breakpoint";
+    case FaultKind::floating:return "floating";
+    case FaultKind::fast_fail:return "fast-fail";
+    case FaultKind::privileged_instruction:return "privileged-instruction";
+    }
+    return "unknown";
+}
+
+} // namespace detail
 namespace {
 
 std::optional<std::uint64_t> host_cpu_ms() {
