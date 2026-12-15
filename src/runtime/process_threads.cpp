@@ -719,6 +719,14 @@ void Process::worker_thread_main(U32 handle,Worker& worker) {
                     if(translated){slice.completed=1;slice.last_pc=before;}
                     else ++local_budget;
                 }
+                if(!translated) {
+                    memory.check(eip,1,Memory::Execute);
+                    if(try_fallback_interpret(worker.context,eip,local_budget)) {
+                        translated=true;
+                        slice.completed=1;
+                        slice.last_pc=eip;
+                    }
+                }
             } catch(const GuestFault& fault) {
                 if(!options.no_budget)mt_return_budget(local_budget);
                 if(slice.completed) {
@@ -771,16 +779,6 @@ void Process::worker_thread_main(U32 handle,Worker& worker) {
                 mt_record_slice(slice.last_pc,worker.id,slice.completed);
             }
             if(!translated) {
-                if(options.fallback_interpreter) {
-                    auto fb_budget=mt_checkout_budget(1u,eip);
-                    const bool ok=try_fallback_interpret(worker.context,eip,fb_budget);
-                    mt_return_budget(fb_budget);
-                    if(ok) {
-                        worker.previous_pc=eip;
-                        mt_record_slice(eip,worker.id,1u);
-                        continue;
-                    }
-                }
                 std::lock_guard lock(api_mutex_);
                 swap_active_slot(handle);
                 current_worker_=handle;
@@ -932,6 +930,14 @@ U32 Process::run_multithreaded() {
                     if(translated){slice.completed=1;slice.last_pc=before;}
                     else ++local_budget;
                 }
+                if(!translated) {
+                    memory.check(eip,1,Memory::Execute);
+                    if(try_fallback_interpret(main_slot_.context,eip,local_budget)) {
+                        translated=true;
+                        slice.completed=1;
+                        slice.last_pc=eip;
+                    }
+                }
             } catch(const GuestFault& fault) {
                 if(!options.no_budget)mt_return_budget(local_budget);
                 if(slice.completed) {
@@ -976,16 +982,6 @@ U32 Process::run_multithreaded() {
                 mt_record_slice(slice.last_pc,1u,slice.completed);
             }
             if(!translated) {
-                if(options.fallback_interpreter) {
-                    auto fb_budget=mt_checkout_budget(1u,eip);
-                    const bool ok=try_fallback_interpret(main_slot_.context,eip,fb_budget);
-                    mt_return_budget(fb_budget);
-                    if(ok) {
-                        previous_pc=eip;
-                        mt_record_slice(eip,1u,1u);
-                        continue;
-                    }
-                }
                 std::lock_guard lock(api_mutex_);
                 swap_active_slot(0);
                 current_worker_=0;

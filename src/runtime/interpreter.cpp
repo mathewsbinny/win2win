@@ -176,7 +176,7 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
     try {
         for(; fetched < buf.size(); ++fetched) {
             const U32 addr = pc + U32(fetched);
-            buf[fetched] = std::uint8_t(m.load(addr, 8));
+            m.fetch(addr,std::span(buf).subspan(fetched,1));
         }
     } catch(const GuestFault&) {
         if(fetched == 0)throw;

@@ -663,6 +663,42 @@ try{
         }
     }
     {
+        constexpr wr::U32 denied=0x402100, handler=0x401040, alternate=0x401060;
+        const auto dispatch=[](wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&) {
+            switch(cpu.eip) {
+            case 0x401000:
+                cpu.eip=denied;
+                return true;
+            case handler: {
+                const auto pointers=memory.load(cpu.r[wr::ESP]+4,32);
+                const auto record=memory.load(pointers,32), context=memory.load(pointers+4,32);
+                CHECK(memory.load(record,32)==0xc0000005u && memory.load(record+16,32)==2);
+                CHECK(memory.load(record+12,32)==denied && memory.load(record+24,32)==denied);
+                CHECK(memory.load(record+20,32)==8 && memory.load(context+184,32)==denied);
+                memory.store(context+184,alternate,32);
+                cpu.r[wr::EAX]=0xffffffffu;
+                cpu.eip=wr::pop(cpu,memory);
+                cpu.r[wr::ESP]+=4;
+                return true;
+            }
+            case alternate:
+                cpu.r[wr::EAX]=42;
+                cpu.eip=wr::pop(cpu,memory);
+                return true;
+            default:
+                return false;
+            }
+        };
+        for (const bool mt : {false,true}) {
+            wr::ProcessOptions options;
+            options.multithreaded=mt;
+            wr::Process guest(dispatch,options);
+            guest.load(image());
+            CHECK(call(guest,"AddVectoredExceptionHandler",{1,handler}));
+            CHECK(guest.run()==42);
+        }
+    }
+    {
         const auto branch=[](wr::Cpu& cpu,wr::Memory&,std::uint64_t&) {
             if(cpu.eip!=0x401000)return false;
             cpu.eip=0x401020;
@@ -2707,6 +2743,7 @@ try{
             opts.instruction_budget=1000;
             wr::Process fp(never_step,opts);
             fp.load(fb_img);
+            fp.memory.protect(0x401000,4096,wr::Memory::Execute);
             CHECK(fp.run()==42u);
             CHECK(fp.executed_instructions==3u && fp.budget==997u);
             const auto report=fp.report();

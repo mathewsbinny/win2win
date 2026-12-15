@@ -857,6 +857,7 @@ unsigned Process::step_guest(std::optional<U32>& previous_pc,const char* failure
             slice.allow_cross_page=!has_guest_hooks_.load(std::memory_order_relaxed) && pending_first_hits_.empty();
             slice_step_(cpu,memory,budget,slice);
             if(!slice.completed) {
+                memory.check(pc,1,Memory::Execute);
                 if(try_fallback_interpret(cpu,pc,budget,true)) {
                     previous_pc=pc;
                     record_guest_instruction(pc);
@@ -871,6 +872,7 @@ unsigned Process::step_guest(std::optional<U32>& previous_pc,const char* failure
             return slice.completed;
         }
         if(!step_(cpu,memory,budget)) {
+            memory.check(pc,1,Memory::Execute);
             if(try_fallback_interpret(cpu,pc,budget,true)) {
                 previous_pc=pc;
                 record_guest_instruction(pc);

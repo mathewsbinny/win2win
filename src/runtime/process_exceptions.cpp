@@ -66,13 +66,15 @@ bool try_dispatch_guest_fault(Process& process, const GuestFault& fault, U32 fau
     const auto access = fault.memory_access;
     if (fault.kind != FaultKind::memory || process.state().callback_depth ||
         thread.seh_dispatch_active || !cpu.fs_valid ||
-        !(access & (Memory::Read | Memory::Write)) || (access & Memory::Execute))
+        !(access & (Memory::Read | Memory::Write | Memory::Execute)))
         return false;
 
     const auto guard = thread.stack_guard;
     const auto stack_pointer = cpu.r[ESP];
-    const std::array<U32, 2> arguments{(access & Memory::Write) ? 1u : 0u, fault.address};
-    if (guard && !thread.stack_guard_consumed &&
+    const bool fetching=(access&Memory::Execute)!=0;
+    const U32 operation=fetching?8u:(access&Memory::Write)?1u:0u;
+    const std::array<U32, 2> arguments{operation,fault.address};
+    if (!fetching && guard && !thread.stack_guard_consumed &&
         fault.address >= guard && fault.address - guard < Memory::PAGE &&
         stack_pointer >= guard && stack_pointer - guard < 2 * Memory::PAGE) {
         const auto emergency = guard - U32(detail::stack_emergency - Memory::PAGE);
