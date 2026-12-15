@@ -14,6 +14,15 @@
 namespace wr {
 namespace {
 #include "guest_seh.hpp"
+
+U32 x87_exception_code(unsigned status) {
+    if(status&1u)return (status&0x40u)?0xc0000092u:0xc0000090u;
+    if(status&4u)return 0xc000008eu;
+    if(status&2u)return 0xc0000090u;
+    if(status&8u)return 0xc0000091u;
+    if(status&16u)return 0xc0000093u;
+    return 0xc000008fu;
+}
 }
 
 void install_vectored_exception_apis(Process& p) {
@@ -68,7 +77,8 @@ bool try_dispatch_guest_fault(Process& process, const GuestFault& fault, U32 fau
         (access&(Memory::Read|Memory::Write|Memory::Execute));
     const bool integer_divide=fault.kind==FaultKind::divide && fault.divide_error.has_value();
     const bool simd_fault=fault.kind==FaultKind::floating && fault.simd_fault_mxcsr.has_value();
-    if ((!access_violation && !integer_divide && !simd_fault) || process.state().callback_depth ||
+    const bool x87_fault=fault.kind==FaultKind::floating && fault.x87_pending_status.has_value();
+    if ((!access_violation && !integer_divide && !simd_fault && !x87_fault) || process.state().callback_depth ||
         thread.seh_dispatch_active || !cpu.fs_valid)
         return false;
 
@@ -106,6 +116,11 @@ bool try_dispatch_guest_fault(Process& process, const GuestFault& fault, U32 fau
             return true;
         cpu.fp.put32(24,previous);
         return false;
+    }
+    if (x87_fault) {
+        const std::array<U32,1> parameters{0};
+        return guest_seh::walk_exception_handlers(process,x87_exception_code(*fault.x87_pending_status),
+                                                  0,parameters,guest_seh::ExceptionSource::instruction_fault).has_value();
     }
     const U32 code=access_violation?0xc0000005u:
         fault.divide_error==DivideError::zero_divisor?0xc0000094u:0xc0000095u;

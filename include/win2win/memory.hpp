@@ -56,6 +56,7 @@ public:
     unsigned memory_access{};
     std::optional<DivideError> divide_error;
     std::optional<std::uint32_t> simd_fault_mxcsr;
+    std::optional<std::uint16_t> x87_pending_status;
     unsigned callback_depth{};
     std::uint32_t guest_pc{}, thread_id{};
     std::array<std::uint32_t,16> guest_return_addresses{};

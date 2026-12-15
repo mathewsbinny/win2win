@@ -777,6 +777,55 @@ try{
     }
 #endif
     {
+        constexpr wr::U32 divide_pc=0x401004, waiter=0x401008, handler=0x401040;
+        const auto translated_handler=[](wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&) {
+            if (cpu.eip!=handler)return false;
+            const auto pointers=memory.load(cpu.r[wr::ESP]+4,32);
+            const auto record=memory.load(pointers,32),context=memory.load(pointers+4,32);
+            CHECK(memory.load(record,32)==0xc000008eu && memory.load(record+16,32)==1);
+            CHECK(memory.load(record+12,32)==waiter && memory.load(record+20,32)==0);
+            CHECK(memory.load(context+184,32)==waiter && memory.load(context+40,32)==divide_pc);
+            const auto status=memory.load(context+206,16);
+            CHECK(status==0xb084u || status==0xb886u);
+            CHECK(memory.load(context+176,32)==status);
+            memory.store(context+206,status&0x3800u,16);
+            cpu.r[wr::EAX]=0xffffffffu;
+            cpu.eip=wr::pop(cpu,memory);
+            cpu.r[wr::ESP]+=4;
+            return true;
+        };
+        auto fixture=image();
+        // fld1; fldz; fdivp; fnstsw ax; fwait; ret
+        const std::uint8_t instructions[]={0xd9,0xe8,0xd9,0xee,0xde,0xf9,0xdf,0xe0,0x9b,0xc3};
+        const auto offset=fixture.offset(fixture.entry,sizeof(instructions));
+        CHECK(offset);
+        std::copy(std::begin(instructions),std::end(instructions),fixture.bytes.begin()+*offset);
+        for (const bool mt : {false,true}) {
+            wr::ProcessOptions opts;
+            opts.multithreaded=mt;
+            opts.fallback_interpreter=true;
+            wr::Process guest(translated_handler,opts);
+            guest.load(fixture);
+            CHECK(call(guest,"AddVectoredExceptionHandler",{1,handler}));
+            guest.cpu.r[wr::EAX]=0;
+            guest.cpu.fp.put16(0,0x037b);
+            CHECK(guest.run()==0xb084u);
+            CHECK(guest.cpu.fp.get16(2)==0x3000 && guest.cpu.fp.bytes[4]==0xc0);
+
+            // Win32 selects zero-divide when denormal and zero-divide are both pending.
+            auto seeded=fixture;
+            seeded.entry=waiter;
+            wr::Process multiple(translated_handler,opts);
+            multiple.load(seeded);
+            CHECK(call(multiple,"AddVectoredExceptionHandler",{1,handler}));
+            multiple.cpu.r[wr::EAX]=0xb886u;
+            multiple.cpu.fp.put16(0,0x0379);
+            multiple.cpu.fp.put16(2,0xb886);
+            multiple.cpu.fp.put64(8,divide_pc);
+            CHECK(multiple.run()==0xb886u && multiple.cpu.fp.get16(2)==0x3800u);
+        }
+    }
+    {
         const auto branch=[](wr::Cpu& cpu,wr::Memory&,std::uint64_t&) {
             if(cpu.eip!=0x401000)return false;
             cpu.eip=0x401020;

@@ -837,15 +837,19 @@ int main(){try{
     exact_x87_memory_arithmetic();
     exact_x87_square_root();
     wr::Memory memory;memory.map(0x10000,4096,3);wr::Cpu cpu;cpu.eip=0x401000;
-    // A signaling NaN raises an unmasked invalid operation. No guest data or
-    // register changes are committed; host floating-point remains usable.
+    // An unmasked signaling NaN leaves a pending fault without pushing onto
+    // the x87 stack. The next waiting instruction observes it.
     memory.store(0x10000,0x7fa12345,32);cpu.fp.put16(0,0x37e);auto before=cpu;
-    fault([&]{wr::x87_memory(cpu,memory,wr_x87_217_m0,0x10000,4,false,0x100);},wr::FaultKind::floating);
-    CHECK(cpu.fp.bytes==before.fp.bytes && cpu.flags==before.flags);CHECK(memory.load(0x10000,32)==0x7fa12345);
-    cpu.fp.put16(0,0x37f);wr::x87_memory(cpu,memory,wr_x87_217_m0,0x10000,4,false,0x100);CHECK(cpu.fp.get16(2)&1u);
-    // Pending exceptions remain explicit until cleared by a non-waiting control.
-    cpu.fp.put16(0,0x37e);before=cpu;fault([&]{wr::x87_wait(cpu);},wr::FaultKind::floating);CHECK(cpu.fp.bytes==before.fp.bytes);
-    wr::x87_clear(cpu);wr::x87_wait(cpu);wr::x87_init(cpu);
+    wr::x87_memory(cpu,memory,wr_x87_217_m0,0x10000,4,false,0x100);
+    CHECK(wr::x87_pending_flags(cpu.fp)==1 && cpu.fp.top()==before.fp.top());
+    CHECK(cpu.fp.bytes[4]==before.fp.bytes[4] && cpu.flags==before.flags);
+    CHECK(memory.load(0x10000,32)==0x7fa12345);
+    CHECK(cpu.fp.get64(8)==cpu.eip && cpu.fp.get64(16)==0x10000);
+    before=cpu;fault([&]{wr::x87_wait(cpu);},wr::FaultKind::floating);CHECK(cpu.fp.bytes==before.fp.bytes);
+    wr::x87_clear(cpu);wr::x87_wait(cpu);
+    cpu.fp.put16(0,0x37f);wr::x87_memory(cpu,memory,wr_x87_217_m0,0x10000,4,false,0x100);
+    CHECK((cpu.fp.get16(2)&1u) && !wr::x87_pending_flags(cpu.fp));
+    wr::x87_init(cpu);
     // Unmasked SSE divide by zero likewise faults without committing XMM/MXCSR.
     cpu.fp.put32(160,0x3f800000);cpu.fp.put32(176,0);cpu.fp.put32(24,0x1d80);before=cpu;
     wr::U32 dummy{};

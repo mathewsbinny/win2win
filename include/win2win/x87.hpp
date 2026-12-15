@@ -2,21 +2,29 @@
 #include "win2win/integer.hpp"
 namespace wr {
 using X87Native=void(*)(void*,void*,U32*);
+inline unsigned x87_pending_flags(const FpState& fp) {
+    return fp.get16(2)&~fp.get16(0)&0x3fu;
+}
+inline bool x87_store_completed(const FpState& fp) {
+    // An unmasked precision exception is reported after the rounded store.
+    return !(x87_pending_flags(fp)&0x1fu);
+}
 inline void x87_wait(const FpState& fp, U32 eip) {
-    if ((fp.get16(2) & ~fp.get16(0)) & 0x3fu)
-        throw GuestFault(FaultKind::floating, eip, "pending guest x87 exception; SEH delivery is not implemented");
+    const auto pending=x87_pending_flags(fp);
+    if (pending) {
+        GuestFault fault(FaultKind::floating,eip,"pending guest x87 exception");
+        fault.x87_pending_status=std::uint16_t(pending|(fp.get16(2)&0x40u));
+        throw fault;
+    }
 }
 inline void x87_wait(const Cpu& s) { x87_wait(s.fp, s.eip); }
 inline void x87_execute(Cpu& s,X87Native native,void* operand,unsigned opcode,bool control=false,bool integer_flags=false,U32 data_address=0,bool has_memory=false) {
     x87_wait(s);
-    auto result=s.fp;const auto control_word=s.fp.get16(0);auto flags=s.flags;
-    // Never expose the host process to a guest's unmasked exception. The first
-    // unmasked operation stops explicitly, before committing its data/registers.
-    if(!control)result.put16(0,std::uint16_t(control_word|0x3fu));
+    auto result=s.fp;auto flags=s.flags;
+    // The native wrapper saves the result with FXSAVE and restores the host
+    // state without waiting. Only the next waiting guest instruction delivers
+    // an exception left pending by the arithmetic.
     native(result.bytes.data(),operand,&flags);
-    if(!control)result.put16(0,control_word);
-    if(!control && (result.get16(2)&~control_word&0x3fu))
-        throw GuestFault(FaultKind::floating,s.eip,"unmasked x87 exception; resumable exception delivery not implemented");
     // Do not let saved host instruction/data pointers leak into guest state.
     if(control) {
         result.put64(8,s.fp.get64(8));result.put64(16,s.fp.get64(16));result.put16(6,s.fp.get16(6));
@@ -34,7 +42,7 @@ inline void x87_memory(Cpu& s,Memory& m,X87Native native,U32 address,unsigned si
     alignas(16) std::array<std::uint8_t,16> operand{};
     if(!store)m.copy_out(address,std::span(operand.data(),size));
     x87_execute(s,native,operand.data(),opcode,control,false,address,true);
-    if(store)m.copy_in(address,std::span(operand.data(),size));
+    if(store && x87_store_completed(s.fp))m.copy_in(address,std::span(operand.data(),size));
 }
 inline void mmx_shift_count(Cpu& cpu,X87Native native,std::uint64_t count) {
     // The m64 count form has the same lane semantics as the immediate form.

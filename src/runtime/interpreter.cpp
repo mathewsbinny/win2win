@@ -835,12 +835,6 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
         if(!write_op(s,m,op0,s.fp.get16(0)))return false;
         s.eip=next_pc; return true;
     }
-    if(mn==ZYDIS_MNEMONIC_FLDCW) {
-        unsigned w=0; U32 cw=0;
-        if(!read_op(s,m,op0,w,cw))return false;
-        s.fp.put16(0,std::uint16_t(cw));
-        s.eip=next_pc; return true;
-    }
     if(mn==ZYDIS_MNEMONIC_FNSTSW) {
         if(!write_op(s,m,op0,s.fp.get16(2)))return false;
         s.eip=next_pc; return true;
@@ -862,7 +856,7 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
                     const unsigned bytes=ins->operands[k].size/8;
                     if(!bytes || bytes>10)return false;
                     const bool store=(ins->operands[k].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)!=0;
-                    x87_memory(s,m,fn,ea,bytes,store,fop);
+                    x87_memory(s,m,fn,ea,bytes,store,fop,mn==ZYDIS_MNEMONIC_FLDCW);
                     s.eip=next_pc; return true;
                 }
             }

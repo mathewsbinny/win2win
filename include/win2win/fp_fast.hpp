@@ -41,7 +41,7 @@ inline X87Value f87_integer_value(std::uint64_t magnitude, bool negative) {
 inline unsigned f87_tag(unsigned top,unsigned index) noexcept { return 1u<<((top+index)&7u); }
 
 inline bool f87_pending_exception(const FpState& fp) {
-    return (fp.get16(2)&~fp.get16(0)&0x3fu)!=0;
+    return x87_pending_flags(fp)!=0;
 }
 
 inline bool f87_has_fast_value(const FpState& fp,unsigned top,unsigned index) {
@@ -595,7 +595,7 @@ inline void f87_store_memory(State& s, Cpu& backing, Memory& m, X87Native native
     if (!f87_has_fast_value(fp, top, 0) ||
         !f87_encode_exact_store<Format>(f87_value(fp, 0), operand.data())) {
         f87_execute_native(s, backing, native, opcode, false, operand.data(), address);
-        m.copy_in(address, operand);
+        if (x87_store_completed(fp))m.copy_in(address, operand);
         return;
     }
     m.copy_in(address, operand);
