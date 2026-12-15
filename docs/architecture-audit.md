@@ -26,6 +26,22 @@ separate Win32 workflow builds recovered source into PE32 executables.
 
 Keep the x64 runner as the main gameplay validation path and the Win32 rebuild as a separate source-recovery track. Use the six pinned graph fingerprints and the 22 Verification Mode tests as baseline gates for changes to either track.
 
+## Reconstruction gate follow-up
+
+Checkpoint promotion now independently checks all 22 named Windows
+Verification Mode tests against the CTest JUnit receipt. It also rechecks
+recorded behavior evidence digests. New batches compare paired observations
+or validate explicit attestations bound to both input images. Verifier cache
+keys hash paths passed either as separate arguments or as attached option
+values. Regression fixtures cover omitted, skipped, and disabled tests,
+mutated reports, empty observations, and changed cache inputs.
+
+The actual Windows 22-test profile and authored Win32 fixtures passed.
+Read-only validation of the latest bounded startup archive compared 263
+reports with default observation keys and one C-initializer report with
+explicit observation keys. One evidence-only report had no behavior claim.
+No target processes ran in that archive check.
+
 ## First fix
 
 The opt-in control-flow differential test failed to link after runtime

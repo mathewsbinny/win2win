@@ -12,6 +12,7 @@ import pefile
 
 from assemble_recovered_project import compose_checkpoint
 from checkpoint_recipe import OPTIONAL_RECIPE_PATHS, REQUIRED_RECIPE_PATHS
+from reconstruction_verification import require_checkpoint_suite
 
 
 def digest(data):
@@ -119,19 +120,33 @@ def verify_cleanup_replay(executable, env, expected_stdout, log, runs, build, *,
 
 
 def promote(args):
-    suite = json.loads(args.batch_report.read_bytes())
-    if (suite.get("verification_mode_passed") is not True or not suite.get("batches")
+    suite_blob = args.batch_report.read_bytes()
+    suite = json.loads(suite_blob)
+    require_checkpoint_suite(suite, args.batch_report.parent)
+    if (not suite.get("batches")
             or any(row.get("passed") is not True for row in suite["batches"])):
         raise ValueError("checkpoint promotion requires passing reconstruction batches and Verification Mode")
     summaries = []
     for row in suite["batches"]:
         path = args.batch_report.parent / row["report"]
-        report_file = json.loads(path.read_bytes())
+        batch_blob = path.read_bytes()
+        report_file = json.loads(batch_blob)
         if report_file.get("batch_passed") is not True:
             raise ValueError("a referenced reconstruction batch did not pass")
-        summaries.append({"name": report_file["name"], "sha256": digest(path.read_bytes())})
+        mode = report_file.get("mode")
+        if mode not in ("reconstruction", "evidence_only") or (mode == "evidence_only" and "verifier" in report_file):
+            raise ValueError("invalid reconstruction batch mode")
+        if mode == "reconstruction":
+            behavior = report_file.get("behavior", {})
+            if behavior.get("status") != "matched" or behavior.get("method") not in ("paired", "attested"):
+                raise ValueError("checkpoint promotion requires verified reconstruction behavior")
+            observation = (path.parent / behavior["observations"]).resolve()
+            if (not observation.is_relative_to(path.parent.resolve())
+                    or digest(observation.read_bytes()) != behavior.get("sha256")):
+                raise ValueError("checkpoint promotion behavior evidence digest mismatch")
+        summaries.append({"name": report_file["name"], "sha256": digest(batch_blob)})
     manifest = compose_checkpoint(args)
-    result = {"schema": "win2win.checkpoint-promotion.v1", "batch_report_sha256": digest(args.batch_report.read_bytes()),
+    result = {"schema": "win2win.checkpoint-promotion.v1", "batch_report_sha256": digest(suite_blob),
               "verified_batches": summaries, "promoted": False}
     builds = []
     runs = []

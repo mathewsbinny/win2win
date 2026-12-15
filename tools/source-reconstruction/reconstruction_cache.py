@@ -74,7 +74,11 @@ def source_dependencies(script):
 def external_argument_inputs(arguments, output):
     inputs = []
     for argument in arguments:
-        if not argument or argument.startswith("-"):
+        if argument.startswith("--") and "=" in argument:
+            argument = argument.partition("=")[2]
+        elif argument.startswith("-"):
+            continue
+        if not argument:
             continue
         path = Path(argument).resolve()
         if not path.is_relative_to(output) and (path.is_file() or path.is_dir()):

@@ -22,6 +22,7 @@ from reconstruction_frontier import abi_evidence, build_frontier, object_accesse
 from reconstruction_cache import CfgCache, digest, external_argument_inputs, fingerprint, publish, restore, toolchain
 from reconstruction_coverage import compare as compare_coverage, snapshot as coverage_snapshot
 from reconstruction_coverage import GraphEdges, cached_graph_edges
+from reconstruction_verification import LOG_NAME, verification_suite
 
 
 def write_json(path, data):
@@ -131,6 +132,38 @@ def first_difference(original, rebuilt, pointer=""):
     elif original != rebuilt:
         return {"path": pointer, "original": original, "rebuilt": rebuilt}
     return None
+
+
+def compare_observations(spec, observed, images):
+    if not isinstance(observed, dict):
+        raise ValueError("expected behavior observations as a JSON object")
+    if spec.get("attestation") is True:
+        if "original_key" in spec or "rebuilt_key" in spec:
+            raise ValueError("choose either paired behavior observations or an attestation")
+        checks = observed.get("checks")
+        if (observed.get("schema") != "win2win.reconstruction-behavior.v1"
+                or observed.get("passed") is not True
+                or not isinstance(checks, list) or not checks
+                or any(not isinstance(check, dict) or not isinstance(check.get("name"), str)
+                       or not check["name"] or check.get("passed") is not True for check in checks)
+                or len({check["name"] for check in checks}) != len(checks)):
+            raise ValueError("invalid or nonpassing behavior attestation")
+        for side in ("original", "rebuilt"):
+            if side not in images or observed.get(f"{side}_sha256") != images[side]["sha256"]:
+                raise ValueError(f"behavior attestation does not match the {side} image")
+        return None
+
+    if ("original_key" in spec) != ("rebuilt_key" in spec):
+        raise ValueError("behavior requires both original and rebuilt observation keys")
+    left, right = spec.get("original_key", "original"), spec.get("rebuilt_key", "rebuilt")
+    if (not isinstance(left, str) or not isinstance(right, str) or left == right
+            or left not in observed or right not in observed):
+        raise ValueError("missing distinct original and rebuilt observations")
+    for key in (left, right):
+        value = observed[key]
+        if value is None or (isinstance(value, (dict, list, str)) and not value):
+            raise ValueError(f"empty behavior observation: {key}")
+    return {"original": observed[left], "rebuilt": observed[right]}
 
 
 def divergence_context(original, rebuilt, difference):
@@ -292,6 +325,11 @@ def run_batch(tool, recipe, out, cache_dir=None, compiler=None, planned_targets=
         verifier = config.get("verifier")
         result["mode"] = "reconstruction" if verifier else "evidence_only"
         build_ok = verifier is not None
+        observations = config.get("observations")
+        observation_path = resolve(observations["path"], variables) if observations else None
+        if observation_path is not None and (
+                not verifier or not observation_path.is_relative_to(out) or observation_path == out):
+            raise ValueError("behavior observations require a verifier and a file inside the fresh batch output")
         if verifier:
             if Path(verifier["script"]).name != verifier["script"] or not verifier["script"].endswith(".py"):
                 raise ValueError("verifier must name a repository Python script")
@@ -479,17 +517,20 @@ def run_batch(tool, recipe, out, cache_dir=None, compiler=None, planned_targets=
             result["pe_layout_report"] = "pe-layout.json"
 
         result["behavior"] = {"status": "unverified"}
-        observations = config.get("observations")
         paired = None
-        if observations:
-            path = resolve(observations["path"], variables)
-            if path.is_file():
-                observed = json.loads(path.read_bytes())
-                result["behavior"] = {"status": "matched" if build_ok else "divergent",
-                                      "observations": str(path.relative_to(out))}
-                if "original_key" in observations and "rebuilt_key" in observations:
-                    left, right = observed[observations["original_key"]], observed[observations["rebuilt_key"]]
-                    paired = {"original": left, "rebuilt": right}
+        if observation_path is not None and observation_path.is_file():
+            if not observation_path.resolve().is_relative_to(out):
+                raise ValueError("behavior observations escaped the batch output")
+            blob = observation_path.read_bytes()
+            result["behavior"].update(observations=str(observation_path.relative_to(out)),
+                                      sha256=sha256(blob).hexdigest())
+            if build_ok:
+                observed = json.loads(blob)
+                paired = compare_observations(observations, observed, result["images"])
+                result["behavior"]["status"] = "matched"
+                result["behavior"]["method"] = "paired" if paired is not None else "attested"
+                if paired is not None:
+                    left, right = paired["original"], paired["rebuilt"]
                     difference = first_difference(left, right)
                     result["behavior"]["first_difference"] = difference
                     if difference is not None:
@@ -541,28 +582,6 @@ def run_batch(tool, recipe, out, cache_dir=None, compiler=None, planned_targets=
     return success
 
 
-def verification_suite(ctest, build, configuration, out):
-    base = [str(ctest), "--test-dir", str(build), "-C", configuration, "-L", "^verification$"]
-    run = [*base, "--output-on-failure", "-j", "1", "--no-tests=error"]
-    tests, error, exit_code = [], None, None
-    with (out / "verification-mode.log").open("wb") as log:
-        try:
-            discovery = subprocess.run([*base, "--show-only=json-v1"], check=True,
-                                       capture_output=True, timeout=60)
-            tests = [row["name"] for row in json.loads(discovery.stdout)["tests"]]
-            if not tests or len(tests) != len(set(tests)):
-                raise ValueError("expected a nonempty set of uniquely labelled Verification Mode tests")
-            exit_code = subprocess.run(run, stdout=log, stderr=subprocess.STDOUT, timeout=240).returncode
-        except (OSError, KeyError, subprocess.SubprocessError, ValueError) as exc:
-            error = str(exc)
-            log.write(error.encode("utf-8", errors="replace"))
-    passed = exit_code == 0 and error is None
-    if not passed:
-        write_json(out / "verification-replay.json", {"argv": run, "cwd": str(Path.cwd()), "exit_code": exit_code,
-                                                      "log": "verification-mode.log", "error": error})
-    return passed, tests
-
-
 def checkpoint_command(spec, variables, report, destination):
     script = Path(__file__).resolve().with_name("promote_recovered_checkpoint.py")
     argv = [sys.executable, "-B", str(script), "--batch-report", str(report), "--out", str(destination)]
@@ -607,9 +626,12 @@ def main():
         path = out / f"batch-{index + 1}"
         passed = run_batch(args.tool.resolve(), recipe.resolve(), path, cache, compiler, targets)
         results.append({"report": str(path.relative_to(out) / "batch-report.json"), "passed": passed})
-    suite_passed, suite_tests = verification_suite(args.ctest, args.build_tree, args.build_config, out)
+    suite = verification_suite(args.ctest, args.build_tree, args.build_config, out,
+                               checkpoint=bool(args.checkpoint))
+    suite_passed = suite["passed"]
     report = {"batches": results, "verification_mode_passed": suite_passed,
-              "verification_mode_log": "verification-mode.log", "verification_mode_tests": suite_tests}
+              "verification_mode_log": LOG_NAME, "verification_mode_tests": suite["tests"],
+              "verification_mode": suite}
     summary = out / "report.json"
     write_json(summary, report)
     success = suite_passed and all(row["passed"] for row in results)

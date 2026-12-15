@@ -192,6 +192,26 @@ List other verifier inputs under `cache.inputs`. Set `coverage_baseline` in a re
 coverage against an older snapshot and reject lost pinned boundaries or edges.
 Failed comparisons retain a replay bundle under the batch output directory.
 
+For a reconstructed batch, set the observations path to a report the verifier
+writes inside the fresh batch output. The runner compares nonempty original
+and rebuilt observations, using the keys original and rebuilt by default.
+Use original_key and rebuilt_key for a verifier with different field names.
+A verifier with its own comparison can set attestation to true in the
+observations recipe. Its report must use schema
+win2win.reconstruction-behavior.v1, bind both original_sha256 and
+rebuilt_sha256 to the declared PE images, set passed to true, and list its
+named, passing checks. An empty report or a successful process exit alone
+cannot establish a behavior match.
+
+Checkpoint promotion requires the 22 named Windows Verification Mode tests
+and their actual passing CTest JUnit results. Use CTest 3.21 or newer.
+The batch runner records the inventory and the JUnit digest. Keep
+verification-mode.xml beside report.json and retain each batch's hashed
+observation report. Older receipts remain historical evidence. Regenerate
+them before using them as promotion inputs. A generic run without
+--checkpoint can select a different nonempty labelled suite and still
+records individual outcomes.
+
 ## Summarize startup initializer coverage
 
 `summarize_startup_coverage.py` counts original non-null initializer slots backed

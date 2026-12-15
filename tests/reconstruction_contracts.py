@@ -7,6 +7,7 @@ from struct import pack
 from pathlib import Path
 import shutil
 import sys
+from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -25,12 +26,15 @@ from fixtures import make_pe, put16, put32
 from export_leaf import recover
 from leaf_decode import FRAMED_SSE_SHUFFLE_KIND, ORDERED_DWORD_SWAP_KIND, RECEIVER_BYTE_BIT_KIND
 from reconstruction_cache import digest
+from promote_recovered_checkpoint import promote
 from checkpoint_receipts import extend_interleaved_order, load_module_receipts, verified_initializer_prefix
 from checkpoint_sources import emit_verified_sources
 from checkpoint_recipe import (OPTIONAL_COMPOSITION_PATHS, OPTIONAL_RECIPE_PATHS,
                                REQUIRED_COMPOSITION_PATHS, REQUIRED_RECIPE_PATHS, validate_recipe)
 from reconstruction_cache import external_argument_inputs, fingerprint, publish, restore
-from run_reconstruction_batch import checkpoint_command, verification_suite
+from run_reconstruction_batch import checkpoint_command, compare_observations, run_batch
+from reconstruction_verification import (JUNIT_NAME, WINDOWS_CHECKPOINT_TESTS,
+                                         require_checkpoint_suite, verification_suite)
 from summarize_startup_coverage import checkpoint_diff, summarize
 
 
@@ -379,6 +383,12 @@ def check_cache_dependencies():
 
         receipt.write_text('{"ok":false}', encoding="utf-8")
         assert key()!=baseline and not restore(cache,key(),out/"directory-miss")
+        arguments = [f"--inputs={input_dir}", f'--report={out / "ignored.json"}']
+        extra = external_argument_inputs(arguments, out)
+        assert extra == [input_dir.resolve()]
+        attached = key()
+        receipt.write_text('{"ok":true}', encoding="utf-8")
+        assert key() != attached
 
 
 def check_graph_index():
@@ -649,12 +659,122 @@ def check_ctest(ctest):
             f'add_test(unstable "{python}" "-c" "{attempt}" "{counter.as_posix()}")\n'
             'set_tests_properties(unstable PROPERTIES LABELS verification)\n'
             f'add_test(extra "{python}" "-c" "raise SystemExit(99)")\n', encoding="utf-8")
-        succeeded, names = verification_suite(ctest, build, "Release", build)
-        assert names == ["unstable"] and not succeeded and counter.read_text() == "1"
+        suite = verification_suite(ctest, build, "Release", build)
+        assert suite["tests"] == ["unstable"] and not suite["passed"] and counter.read_text() == "1"
         failure = json.loads((build / "verification-replay.json").read_bytes())
         assert failure["exit_code"] != 0 and "--repeat" not in failure["argv"]
-        succeeded, names = verification_suite(ctest, build, "Release", build)
-        assert succeeded and names == ["unstable"] and counter.read_text() == "2"
+        suite = verification_suite(ctest, build, "Release", build)
+        assert suite["passed"] and suite["tests"] == ["unstable"] and counter.read_text() == "2"
+
+
+def rejects(function, message):
+    try:
+        function()
+    except ValueError as exc:
+        assert message in str(exc), str(exc)
+    else:
+        raise AssertionError("expected rejection: " + message)
+
+
+def check_checkpoint_suite(ctest):
+    with TemporaryDirectory(prefix="w2w-promotion-suite-") as tmp:
+        root = Path(tmp)
+        python = Path(sys.executable).as_posix()
+        assert len(WINDOWS_CHECKPOINT_TESTS) == 22
+        for mode in ("complete", "missing", "skipped", "disabled"):
+            folder = root / mode
+            folder.mkdir()
+            lines = []
+            for name in sorted(WINDOWS_CHECKPOINT_TESTS):
+                front = name == "frontend"
+                if front and mode == "missing":
+                    continue
+                skip = front and mode == "skipped"
+                code = "77" if skip else "0"
+                properties = " SKIP_RETURN_CODE 77" if skip else (
+                    " DISABLED TRUE" if front and mode == "disabled" else "")
+                lines.extend([f'add_test({name} "{python}" "-c" "raise SystemExit({code})")',
+                              f'set_tests_properties({name} PROPERTIES LABELS verification{properties})'])
+            (folder / "CTestTestfile.cmake").write_text("\n".join(lines), encoding="utf-8")
+            receipt = verification_suite(ctest, folder, "Release", folder, checkpoint=True)
+            assert receipt["passed"] == (mode == "complete"), receipt
+            if mode in ("disabled", "skipped"):
+                assert receipt["exit_code"] == 0 and receipt["outcomes"]["frontend"] is False
+            if mode == "complete":
+                suite = {"verification_mode_passed": True, "verification_mode": receipt}
+                require_checkpoint_suite(suite, folder)
+                rejects(lambda: require_checkpoint_suite({"verification_mode_passed": True}, folder),
+                        "current passing Verification Mode receipt")
+                observations = folder / "observations.json"
+                observations.write_text('{"original":3,"rebuilt":3}', encoding="utf-8")
+                batch = folder / "batch.json"
+                batch.write_text(json.dumps({
+                    "name": "authored batch", "mode": "reconstruction", "batch_passed": True,
+                    "behavior": {"status": "matched", "method": "paired", "observations": observations.name,
+                                 "sha256": digest(observations)},
+                }), encoding="utf-8")
+                summary = folder / "report.json"
+                suite["batches"] = [{"report": batch.name, "passed": True}]
+                summary.write_text(json.dumps(suite), encoding="utf-8")
+                args = SimpleNamespace(batch_report=summary)
+                with patch("promote_recovered_checkpoint.compose_checkpoint",
+                           side_effect=ValueError("reached checkpoint assembly")) as compose:
+                    rejects(lambda: promote(args), "reached checkpoint assembly")
+                    compose.reset_mock()
+                    observations.write_text('{"original":3,"rebuilt":4}', encoding="utf-8")
+                    rejects(lambda: promote(args), "behavior evidence digest mismatch")
+                    compose.assert_not_called()
+                junit = folder / JUNIT_NAME
+                junit.write_bytes(junit.read_bytes() + b"\n")
+                rejects(lambda: require_checkpoint_suite(suite, folder), "JUnit digest mismatch")
+
+
+def check_behavior_gate():
+    with TemporaryDirectory(prefix="w2w-behavior-gate-") as tmp:
+        root = Path(tmp)
+        image = root / "fixture.exe"
+        image.write_bytes(make_pe(b"\xC3"))
+        recipe = root / "recipe.json"
+        config = {"name": "behavior fixture", "original": str(image), "boundaries": [],
+                  "verifier": {"script": "plan_image.py"}, "observations": {"path": "{out}/observations.json"}}
+        for step, payload in enumerate(({}, {"original": [], "rebuilt": []},
+                                        {"original": {"return": 3}, "rebuilt": {"return": 4}},
+                                        {"original": {"return": 3}, "rebuilt": {"return": 3}})):
+            out = root / f"batch-{step}"
+            recipe.write_text(json.dumps(config), encoding="utf-8")
+
+            def run_verifier(*args, **kwargs):
+                (out / "observations.json").write_text(json.dumps(payload), encoding="utf-8")
+                return SimpleNamespace(returncode=0)
+
+            with patch("run_reconstruction_batch.subprocess.run", side_effect=run_verifier):
+                assert run_batch(Path(sys.executable), recipe, out) == (step == 3)
+            result = json.loads((out / "batch-report.json").read_bytes())
+            if step < 2:
+                assert result["behavior"]["status"] == "unverified"
+            elif step == 2:
+                assert result["behavior"]["status"] == "divergent"
+                assert result["behavior"]["first_difference"]["path"] == "/return"
+            else:
+                assert result["behavior"]["method"] == "paired"
+                assert result["behavior"]["sha256"] == digest(out / "observations.json")
+
+        images = {"original": {"sha256": "original"}, "rebuilt": {"sha256": "rebuilt"}}
+        observed = {"schema": "win2win.reconstruction-behavior.v1", "passed": True,
+                    "original_sha256": "original", "rebuilt_sha256": "rebuilt",
+                    "checks": [{"name": "call_order", "passed": True}]}
+        assert compare_observations({"attestation": True}, observed, images) is None
+        rejects(lambda: compare_observations({"attestation": True}, observed, {"original": images["original"]}),
+                "does not match the rebuilt image")
+        rejects(lambda: compare_observations({"attestation": True}, dict(observed, checks=[]), images),
+                "invalid or nonpassing behavior attestation")
+        external = root / "preexisting.json"
+        external.write_text(json.dumps({"original": 0, "rebuilt": 0}), encoding="utf-8")
+        config["observations"]["path"] = str(external)
+        recipe.write_text(json.dumps(config), encoding="utf-8")
+        with patch("run_reconstruction_batch.subprocess.run") as verifier:
+            assert not run_batch(Path(sys.executable), recipe, root / "stale-batch")
+            verifier.assert_not_called()
 
 
 def main():
@@ -679,6 +799,8 @@ def main():
     check_ingress_attribution()
     check_startup_coverage()
     check_ctest(args.ctest)
+    check_checkpoint_suite(args.ctest)
+    check_behavior_gate()
     print("Checkpoint receipts, initializer order, cache, recipe, graph-index and labelled Verification Mode contracts passed.")
 
 
