@@ -112,16 +112,18 @@ def compare_in_workspace(args, source, functions, expected_record, version, out,
     refresh_project(args.tool, fixture, project)
     cmake, cxx, ninja = (Path(shutil.which(exe) or exe).resolve()
                          for exe in (args.cmake, args.cxx, args.ninja))
-    settings = (source.parents[1], cmake, cxx, ninja)
+    output_name = "recompiled_program"
+    settings = (source.parents[1], cmake, cxx, ninja, output_name)
     build_key = sha256(json.dumps(tuple(map(str, settings))).encode()).hexdigest()[:16]
     build = out / "build" / build_key
     if not (build / "build.ninja").is_file():
         run([str(cmake), "-S", str(project), "-B", str(build), "-G", "Ninja",
              "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_TRY_COMPILE_CONFIGURATION=Release",
+             f"-DWIN2WIN_OUTPUT_NAME={output_name}",
              f"-DCMAKE_CXX_COMPILER={cxx}",
              f"-DCMAKE_MAKE_PROGRAM={ninja}", f"-DWIN2WIN_SOURCE={source.parents[1]}"], out)
     run([str(cmake), "--build", str(build), "--target", "recompiled_program", "--parallel", "2"], out)
-    run([str(build / "recompiled_program.exe"), str(fixture), "--root", str(translated_root),
+    run([str(build / f"{output_name}.exe"), str(fixture), "--root", str(translated_root),
          "--allow-write", "--report", str(report)], out)
     observed = result.read_bytes()
     if compare_records is None:
