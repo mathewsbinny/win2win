@@ -188,6 +188,7 @@ struct LoweredInstruction {
     std::optional<BranchCondition> branch;
     bool needs_full_cpu{};
     bool may_fault{};
+    bool uses_fast_x87{};
 };
 
 std::string require_full_cpu(std::string code,bool& needs_full_cpu) {
@@ -202,6 +203,7 @@ std::string translate_fp(const Instruction& i,bool fast_x87,LoweredInstruction& 
         if(name=="fchs" || name=="fabs") {
             const auto opcode=((unsigned(i.decoded.opcode)&7u)<<8)|i.bytes.at(i.decoded.raw.modrm.offset);
             lowered.may_fault=true;
+            lowered.uses_fast_x87=true;
             return "wr::f87_change_sign(s,cpu_out,"+fp_native_name(i)+","+std::to_string(opcode)+
                 ","+(name=="fabs"?"true":"false")+");";
         }
@@ -215,12 +217,16 @@ std::string translate_fp(const Instruction& i,bool fast_x87,LoweredInstruction& 
             if(move) {
                 const auto opcode=((unsigned(i.decoded.opcode)&7u)<<8)|i.bytes.at(i.decoded.raw.modrm.offset);
                 lowered.may_fault=true;
+                lowered.uses_fast_x87=true;
                 return "wr::f87_move_register(s,cpu_out,"+fp_native_name(i)+","+std::to_string(opcode)+
                     ","+std::to_string(opcode&7u)+
                     ",wr::X87RegisterMove::"+move+");";
             }
         }
-        if(const auto fast=try_translate_fast_x87(i,name,lowered.may_fault))return *fast;
+        if(const auto fast=try_translate_fast_x87(i,name,lowered.may_fault)) {
+            lowered.uses_fast_x87=true;
+            return *fast;
+        }
     }
     if(name=="fwait")return require_full_cpu("wr::x87_wait(s);",needs_full_cpu);
     if(name=="fnclex")return require_full_cpu("wr::x87_clear(s);",needs_full_cpu);
@@ -1534,6 +1540,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         bool observes_entry{false};
         bool may_fault{false};
         bool needs_full_cpu{false};
+        bool uses_fast_x87{false};
     };
     const auto emit_fallthrough=[](std::ostream& out,const PageInsn& instruction) {
         if(instruction.flow==Flow::normal)out<<"s.eip="<<number(instruction.next)<<";\n";
@@ -1541,6 +1548,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     std::map<Address,std::vector<PageInsn>> page_insns;
     const auto dead_flags=compute_dead_flags(graph);
     const auto flag_killing_blocks=compute_flag_killing_blocks(graph);
+    bool hot_uses_fast_x87=false;
     std::map<Address,std::set<std::string>> declarations;std::set<Address> cpu_helper_pages;
     for(const auto& [pc,i]:graph.instructions) {
         LoweredInstruction lowered;
@@ -1587,7 +1595,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         PageInsn pi{pc,i.bytes,std::move(body).str(),lowered.branch,"",0,0,0,i.flow,i.target,i.next(),
                     unsupported,obs_entry,lowered.may_fault,
                     lowered.needs_full_cpu || obs_entry || observes_return || observes_indirect ||
-                    (observes_slot && (i.flow==Flow::call || i.flow==Flow::jump)) || thunk_calls.contains(pc)};
+                    (observes_slot && (i.flow==Flow::call || i.flow==Flow::jump)) || thunk_calls.contains(pc),
+                    lowered.uses_fast_x87};
         if(!unsupported && !obs_entry && (i.decoded.mnemonic==ZYDIS_MNEMONIC_CMP || i.decoded.mnemonic==ZYDIS_MNEMONIC_TEST)) {
             const auto next_it=graph.instructions.find(i.next());
             if(next_it!=graph.instructions.end() && (next_it->first>>12)==page &&
@@ -1605,6 +1614,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         }
         const auto hot=hot_bodies.find(pc);
         if(hot!=hot_bodies.end()) {
+            hot_uses_fast_x87|=pi.uses_fast_x87;
             std::ostringstream source;
             source<<"wr::check_code(m,s.eip,{";
             for(std::size_t n=0;n<i.bytes.size();++n) {
@@ -1624,7 +1634,11 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         std::ostringstream o;o<<"L_"<<std::hex<<pc;return o.str();
     };
     project_output::ProjectFiles files;std::ostringstream dispatch,cmake;
-    dispatch<<"#include <win2win/compiled.hpp>\n";
+    constexpr auto generated_headers="#include <win2win/dispatch.hpp>\n#include <win2win/sse.hpp>\n";
+    constexpr auto fast_x87_header="#include <win2win/fp_fast.hpp>\n";
+    const auto pch_headers=std::string("<win2win/dispatch.hpp> <win2win/sse.hpp>")+
+        (project_options.fast_x87?" <win2win/fp_fast.hpp>":"");
+    dispatch<<"#include <win2win/dispatch.hpp>\n";
     cmake<<"cmake_minimum_required(VERSION 3.20)\nproject(RecompiledProgram LANGUAGES C CXX)\nset(CMAKE_CXX_STANDARD 20)\nset(CMAKE_CXX_STANDARD_REQUIRED ON)\nset(WIN2WIN_SOURCE \"\" CACHE PATH \"Path to the matching Win2Win checkout\")\nif(NOT EXISTS \"${WIN2WIN_SOURCE}/CMakeLists.txt\")\nmessage(FATAL_ERROR \"Set WIN2WIN_SOURCE to the Win2Win source tree\")\nendif()\nif(MSVC AND WIN2WIN_SANITIZERS)\ninclude(\"${WIN2WIN_SOURCE}/cmake/MSVCAddressSanitizer.cmake\")\nendif()\nset(BUILD_TESTING OFF CACHE BOOL \"\" FORCE)\nadd_subdirectory(\"${WIN2WIN_SOURCE}\" win2win EXCLUDE_FROM_ALL)\nadd_executable(recompiled_program main.cpp dispatch.cpp\n";
     std::vector<std::string> page_files;
     struct GuestCase { Address pc; std::string_view symbol; std::size_t offset; };
@@ -1914,7 +1928,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             }
         }
         constexpr std::string_view fn_header_start=
-            "#pragma once\n#include <win2win/compiled.hpp>\n"
+            "#pragma once\n#include <win2win/dispatch.hpp>\n"
             "wr::FastPageSliceFunction wr_lookup_fn(wr::U32 pc) noexcept;\n";
         std::ostringstream fn_header;
         fn_header<<fn_header_start;
@@ -1927,9 +1941,10 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         for(const auto& [fname,fvec]:file_groups) {
             std::set<std::string> group_decls;
             std::set<Address> direct_callees;
-            bool need_cpuid=false;
+            bool need_cpuid=false,need_fast_x87=false;
             for(const auto ea:fvec) {
                 for(const auto* pi:fn_insns.at(ea)) {
+                    need_fast_x87|=pi->uses_fast_x87;
                     const auto pg=pi->pc>>12;
                     if(cpu_helper_pages.contains(pg))need_cpuid=true;
                     if(const auto dit=declarations.find(pg); dit!=declarations.end())
@@ -1939,7 +1954,9 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             std::ostringstream src;
             std::vector<GuestCase> guest_cases;
             const auto header_name=stable_fn_groups?std::filesystem::path(fname).stem().string()+".hpp":"functions.hpp";
-            src<<"#include <win2win/compiled.hpp>\n#include <win2win/sse.hpp>\n#include \""<<header_name<<"\"\n";
+            src<<generated_headers;
+            if(need_fast_x87)src<<fast_x87_header;
+            src<<"#include \""<<header_name<<"\"\n";
             if(need_cpuid)src<<"#include <win2win/cpuid.hpp>\n";
             for(const auto& symbol:group_decls)src<<"extern \"C\" void "<<symbol<<"(void*,void*,std::uint32_t*);\n";
             for(const auto ea:fvec) {
@@ -2066,7 +2083,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             }
         }
         std::ostringstream source;
-        source<<"#include <win2win/compiled.hpp>\n#include <win2win/sse.hpp>\n";
+        source<<generated_headers;
+        if(std::ranges::any_of(insns,&PageInsn::uses_fast_x87))source<<fast_x87_header;
         if(cpu_helper_pages.contains(page))source<<"#include <win2win/cpuid.hpp>\n";
         for(const auto& symbol:declarations[page])source<<"extern \"C\" void "<<symbol<<"(void*,void*,std::uint32_t*);\n";
         emit_slice_guard_table(source,byte_table,proof,page_table.view());
@@ -2120,7 +2138,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     }
     if(!hot_blocks.empty()) {
         std::ostringstream hot;
-        hot<<"#include <win2win/compiled.hpp>\n#include <win2win/hot_block.hpp>\n#include <win2win/sse.hpp>\n";
+        hot<<generated_headers<<"#include <win2win/hot_block.hpp>\n";
+        if(hot_uses_fast_x87)hot<<fast_x87_header;
         std::set<std::string> hot_symbols;
         for(const auto& [entry,addresses]:hot_blocks) {
             (void)addresses;
@@ -2157,7 +2176,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     cmake<<")\ntarget_link_libraries(recompiled_program PRIVATE win2win_guest)\n"
          <<"set(WIN2WIN_OUTPUT_NAME \""<<out_name<<"\" CACHE STRING \"Output executable base name\")\n"
          <<"set_target_properties(recompiled_program PROPERTIES OUTPUT_NAME \"${WIN2WIN_OUTPUT_NAME}\")\n"
-         <<"target_precompile_headers(recompiled_program PRIVATE <win2win/compiled.hpp> <win2win/sse.hpp>)\n"
+         <<"target_precompile_headers(recompiled_program PRIVATE "<<pch_headers<<")\n"
          <<"option(WIN2WIN_UNITY_BUILD \"Batch generated guest translation units for faster full builds\" "
          <<(stable_fn_groups?"OFF":"ON")<<")\n"
          <<"option(WIN2WIN_FAST_AVX2 \"Enable AVX2 codegen on generated pages\" OFF)\n"
@@ -2211,7 +2230,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             cmake<<")\n"
                  <<"set_target_properties("<<sname<<" PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)\n"
                  <<"target_link_libraries("<<sname<<" PRIVATE win2win_core win2win_native)\n"
-                 <<"target_precompile_headers("<<sname<<" PRIVATE <win2win/compiled.hpp> <win2win/sse.hpp>)\n"
+                 <<"target_precompile_headers("<<sname<<" PRIVATE "<<pch_headers<<")\n"
                  <<"if(WIN2WIN_UNITY_BUILD)\n"
                  <<"  set_target_properties("<<sname<<" PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE \"${WIN2WIN_UNITY_BATCH_SIZE}\")\n"
                  <<"endif()\n"

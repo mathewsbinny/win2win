@@ -1,4 +1,4 @@
-#include "win2win/compiled.hpp"
+#include "win2win/dispatch.hpp"
 
 #include <new>
 

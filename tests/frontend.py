@@ -2010,6 +2010,8 @@ class Frontend(unittest.TestCase):
         self.assertIn('wr::f87_change_sign(s,cpu_out,wr_x87_217_r225,481,true);', source)
         self.assertIn('s.eip=0x401003u;last_pc=0x401002u;completed+=2u;', source)
         self.assertEqual(source.count('wr::f87_change_sign('), 2)
+        self.assertIn('#include <win2win/fp_fast.hpp>', source)
+        self.assertIn('<win2win/fp_fast.hpp>', (project / 'CMakeLists.txt').read_text(encoding='utf-8'))
 
     def test_fast_x87_register_moves_keep_native_fallback(self):
         project = self.path / 'fp_register_moves'
@@ -2123,6 +2125,20 @@ class Frontend(unittest.TestCase):
         self.assertNotIn('wr::x87_execute', entry)
         self.assertIn('wr::x87_execute', callee)
         self.assertNotIn('wr::f87_push', callee)
+
+        # Keep the dependency out of unrelated shards and the shared PCH.
+        far_image = make_pe(bytes.fromhex('d9e8 e8f93f0000 c3').ljust(0x4000, b'\xcc') +
+                            bytes.fromhex('d9e8 dec1 c3'))
+        incremental = self.path / 'selective_x87_incremental'
+        self.invoke('project', far_image, incremental, '--function-lift', '--fast-codegen',
+                    '--incremental-layout', '--fast-x87-entry', '0x401000')
+        selected = (incremental / 'fn_range_256.cpp').read_text(encoding='utf-8')
+        unrelated = (incremental / 'fn_range_257.cpp').read_text(encoding='utf-8')
+        self.assertIn('#include <win2win/fp_fast.hpp>', selected)
+        self.assertIn('wr::f87_push_constant(', selected)
+        self.assertNotIn('fp_fast.hpp', unrelated)
+        self.assertIn('wr::x87_execute(', unrelated)
+        self.assertNotIn('fp_fast.hpp', (incremental / 'CMakeLists.txt').read_text(encoding='utf-8'))
 
         hot_project = self.path / 'selective_x87_hot'
         hot_image = make_pe(bytes.fromhex('d9e8 d9e8 dec1 c3'))
