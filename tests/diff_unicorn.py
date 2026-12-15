@@ -182,6 +182,38 @@ class DiffUnicornTests(unittest.TestCase):
                     f'eip: uc={entries[1]} w2w=0',
                 ])
 
+    def test_arithmetic_status_is_opt_in_and_independent_of_returned_data(self) -> None:
+        entry = 0x401000
+        observed = {'ok': True, 'entry': entry, 'eip': diff_unicorn.SENTINEL, 'regs': [0] * 8,
+                    'flags': 0, 'xmm': ['00' * 16] * 8, 'st': [''] * 8, 'dumps': [],
+                    'mxcsr': 0x1fa0, 'fsw': 0x3820}
+        runner_cases = [dict(observed, fsw=0x3c20), dict(observed, mxcsr=0x1fa2),
+                        {k: v for k, v in observed.items() if k != 'fsw'}]
+
+        def run_fixture(command, **_kwargs):
+            Path(command[-1]).write_text(json.dumps({'cases': runner_cases}))
+            return subprocess.CompletedProcess(command, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / 'fixture.exe'
+            image.write_bytes(build_synthetic_pe32(b'\xc3'))
+            with patch.object(diff_unicorn, 'UnicornOracle') as oracle, \
+                    patch.object(diff_unicorn.subprocess, 'run', side_effect=run_fixture):
+                oracle.return_value.run_vector.return_value = observed
+                defaults = diff_unicorn.run_differential_test(image, image, [entry])
+                self.assertNotIn('arithmetic_status', defaults)
+                report = diff_unicorn.run_differential_test(image, image, [entry],
+                                                           compare_arithmetic_status=True)
+        self.assertEqual((report['passed'], report['failed']), (3, 0))
+        status = report['arithmetic_status']
+        self.assertEqual(status['totals'], {'matched': 1, 'different': 1, 'unavailable': 1})
+        self.assertEqual(report['function_results'][0]['arithmetic_status'], status['totals'])
+        self.assertEqual(status['observations'][0]['case_index'], 1)
+        self.assertEqual(status['observations'][0]['observations'], [
+            {'field': 'mxcsr', 'state': 'different', 'mask': 0xffff, 'unicorn': 0x1fa0, 'win2win': 0x1fa2},
+        ])
+        self.assertEqual(status['observations'][1]['observations'][0]['field'], 'fsw')
+
     def test_optional_fallback_accounts_for_attempts_and_retired_instructions(self) -> None:
         entry = 0x401000
         fault = {'ok': False, 'entry': entry, 'eip': entry,

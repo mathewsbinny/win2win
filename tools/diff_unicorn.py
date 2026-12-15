@@ -433,6 +433,28 @@ def compare_states(uc_res: dict[str, Any], w2w_res: dict[str, Any]) -> list[str]
     return diffs
 
 
+# Compare MXCSR controls and sticky flags, plus x87 exceptions, stack fault
+# and TOP. Per-instruction x87 condition bits require a defined-bit trace.
+FP_STATUS_MASKS = {'mxcsr': 0xffff, 'fsw': 0x387f}
+
+
+def compare_fp_status(oracle: dict[str, Any], runner: dict[str, Any]) -> list[dict[str, Any]]:
+    """Record raw and masked status differences for two returning executions."""
+    observations = []
+    for field, mask in FP_STATUS_MASKS.items():
+        expected, actual = oracle.get(field), runner.get(field)
+        if any(type(value) is not int or not 0 <= value <= 0xffffffff
+               for value in (expected, actual)):
+            state = 'unavailable'
+        elif (expected ^ actual) & mask:
+            state = 'different'
+        else:
+            continue
+        observations.append({'field': field, 'state': state, 'mask': mask,
+                             'unicorn': expected, 'win2win': actual})
+    return observations
+
+
 def compare_memory_fault(uc_res: dict[str, Any], w2w_res: dict[str, Any]) -> list[str]:
     if w2w_res.get('ok') is not False:
         return [f"expected a Win2Win fault, got ok={w2w_res.get('ok')!r}"]
@@ -482,6 +504,7 @@ def run_differential_test(
     auto_stub_callees: bool = False,
     compare_memory_faults: bool = False,
     fallback_interpreter: bool = False,
+    compare_arithmetic_status: bool = False,
 ) -> dict[str, Any]:
     rng = random.Random(seed)
     mapped_images: list[tuple[int, int, bytes, list[int]]] = []
@@ -502,6 +525,8 @@ def run_differential_test(
     function_results: dict[int, dict[str, Any]] = {}
     fault_totals: dict[str, Any] = {'matched': 0, 'failed': 0, 'untranslated': 0}
     fault_failures: list[dict[str, Any]] = []
+    status_totals = {'matched': 0, 'different': 0, 'unavailable': 0}
+    status_observations: list[dict[str, Any]] = []
 
     for fn in functions:
         if max_verified_functions is not None and admitted_functions >= max_verified_functions:
@@ -532,6 +557,8 @@ def run_differential_test(
             function.setdefault('memory_faults', dict.fromkeys(fault_totals, 0))
         if fallback_interpreter:
             function.setdefault('fallback_dispatch', {'attempted_vectors': 0, 'retired_instructions': 0})
+        if compare_arithmetic_status:
+            function.setdefault('arithmetic_status', dict.fromkeys(status_totals, 0))
         if fn_vecs:
             admitted_functions += 1
             returning_functions += any(result['ok'] for result in fn_uc)
@@ -557,6 +584,12 @@ def run_differential_test(
         fault_totals['failures'] = fault_failures
     if fallback_interpreter:
         report['fallback_dispatch'] = {'attempted_vectors': 0, 'retired_instructions': 0}
+    if compare_arithmetic_status:
+        report['arithmetic_status'] = {
+            'totals': status_totals,
+            'masks': FP_STATUS_MASKS,
+            'observations': status_observations,
+        }
     if not runnable_vectors:
         return report
 
@@ -616,6 +649,19 @@ def run_differential_test(
             untranslated_skipped += 1
             function['untranslated'] += 1
             continue
+        if compare_arithmetic_status and wres.get('ok'):
+            observations = compare_fp_status(ures, wres)
+            if not observations:
+                state = 'matched'
+            elif any(item['state'] == 'different' for item in observations):
+                state = 'different'
+            else:
+                state = 'unavailable'
+            status_totals[state] += 1
+            function['arithmetic_status'][state] += 1
+            if observations and len(status_observations) < 50:
+                status_observations.append({'case_index': idx, 'entry': function['entry'],
+                                            'observations': observations})
         diffs = compare_states(ures, wres)
         if not diffs:
             passed += 1
@@ -662,6 +708,8 @@ def main() -> int:
                         help='Allow the Win2Win fallback interpreter and report its dispatch separately')
     parser.add_argument('--compare-memory-faults', action='store_true',
                         help='Compare first unmapped/protected read, write, or execute faults separately from return state')
+    parser.add_argument('--compare-arithmetic-status', action='store_true',
+                        help='Compare MXCSR and x87 status on returning vectors in a separate report')
     parser.add_argument('--report', type=Path, help='Optional JSON report output path')
     args = parser.parse_args()
 
@@ -713,6 +761,7 @@ def main() -> int:
         auto_stub_callees=args.auto_stub_callees,
         compare_memory_faults=args.compare_memory_faults,
         fallback_interpreter=args.fallback_interpreter,
+        compare_arithmetic_status=args.compare_arithmetic_status,
     )
     if args.report:
         args.report.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
@@ -738,7 +787,18 @@ def main() -> int:
               f"untranslated={faults['untranslated']}")
         for fail in faults['failures'][:10]:
             print(f"  MISMATCH {fail['entry']} (case {fail['case_index']}): {'; '.join(fail['diffs'])}")
-    return int(bool(report['failed'] or fault_failures))
+    status_issues = 0
+    if args.compare_arithmetic_status:
+        status = report['arithmetic_status']
+        totals = status['totals']
+        status_issues = totals['different'] + totals['unavailable']
+        print(f"arithmetic-status diff: matched={totals['matched']}, different={totals['different']}, "
+              f"unavailable={totals['unavailable']}")
+        for vector in status['observations'][:10]:
+            for item in vector['observations']:
+                print(f"  STATUS {vector['entry']} (case {vector['case_index']}): {item['field']} "
+                      f"{item['state']}, uc={item['unicorn']!r}, w2w={item['win2win']!r}")
+    return int(bool(report['failed'] or fault_failures or status_issues))
 
 
 if __name__ == '__main__':

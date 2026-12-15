@@ -651,6 +651,15 @@ python tools/diff_unicorn.py \
   --max-functions 100 --vectors 5
 ```
 
+Add `--compare-arithmetic-status` to compare MXCSR and the x87 exception,
+stack-fault, and TOP bits for vectors that return on both sides. The
+`arithmetic_status` report records raw values, comparison masks, and
+matched, different, or unavailable counts per function and for the batch.
+Ordinary return-state counters keep their existing meaning. The command
+returns a nonzero status when this opt-in comparison finds a difference or
+unavailable status. Resolve differences against native x86 evidence where
+the emulator and translated runner disagree.
+
 Add `--compare-memory-faults` to compare the first unmapped or protected
 read, write, or instruction fetch by guest EIP, access type, and fault
 address. For a jump to an unmapped or non-executable page, EIP is the
