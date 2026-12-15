@@ -1631,6 +1631,36 @@ try{
         CHECK(call(p,"CloseHandle",{gate})==1);
         CHECK(call(p,"OpenSemaphoreA",{0x100000,0,name})==0 && p.last_error==2);
     }
+    {
+        wr::ProcessOptions options;
+        options.guest_processor_count = 2;
+        wr::Process locks(step, options);
+        locks.load(image());
+        const auto address = locks.allocate_bytes(24);
+        constexpr wr::U32 debug_flag = 0x01000000u;
+        for (const auto flags : {0u,1u,debug_flag}) {
+            locks.set_error(123);
+            CHECK(call(locks,"InitializeCriticalSectionEx",{address,4000,flags})==1);
+            CHECK(locks.last_error==123);
+            CHECK(locks.memory.load(address,32)==0xffffffffu);
+            CHECK(locks.memory.load(address+4,32)==0xffffffffu);
+            CHECK(locks.memory.load(address+8,32)==0);
+            CHECK(locks.memory.load(address+20,32)==(4000u|(flags&debug_flag)));
+            CHECK(call(locks,"SetCriticalSectionSpinCount",{address,1234})==4000);
+            CHECK(locks.memory.load(address+20,32)==(1234u|(flags&debug_flag)));
+            CHECK(call(locks,"TryEnterCriticalSection",{address})==1);
+            call(locks,"LeaveCriticalSection",{address});
+            call(locks,"DeleteCriticalSection",{address});
+        }
+        locks.memory.fill(address,24,0xa5);
+        CHECK(call(locks,"InitializeCriticalSectionEx",{address,4000,0x80000000u})==0 && locks.last_error==87);
+        CHECK(call(locks,"InitializeCriticalSectionEx",{address,0xab000fa0u,0})==0 && locks.last_error==87);
+        for (wr::U32 offset=0; offset<24; offset+=4)
+            CHECK(locks.memory.load(address+offset,32)==0xa5a5a5a5u);
+        CHECK(call(locks,"InitializeCriticalSectionAndSpinCount",{address,500})==1);
+        CHECK(call(locks,"SetCriticalSectionSpinCount",{address,1234})==500);
+        call(locks,"DeleteCriticalSection",{address});
+    }
     auto cs=p.allocate_bytes(24);call(p,"InitializeCriticalSection",{cs});call(p,"EnterCriticalSection",{cs});call(p,"EnterCriticalSection",{cs});CHECK(p.memory.load(cs+8,32)==2);call(p,"LeaveCriticalSection",{cs});call(p,"LeaveCriticalSection",{cs});CHECK(p.memory.load(cs+4,32)==0xffffffffu);call(p,"DeleteCriticalSection",{cs});
     {
         wr::Process locks(step);

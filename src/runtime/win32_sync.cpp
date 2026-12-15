@@ -752,15 +752,48 @@ void leave_critical_section(Process& process,U32 address) {
     if (!depth) process.notify_sync();
 }
 
+namespace {
+constexpr U32 critical_section_spin_mask = 0x00ffffffu;
+constexpr U32 critical_section_no_debug_info = 0x01000000u;
+
+U32 guest_spin_count(const Process& process, U32 spin) {
+    return process.options.guest_processor_count > 1 ? spin & critical_section_spin_mask : 0u;
+}
+} // namespace
+
+void install_critical_section_ex(Process& p) {
+    kernel(p,"InitializeCriticalSectionEx",3,[](auto& q){
+        const auto address = arg(q,0), spin = arg(q,1), flags = arg(q,2);
+        // The documented debug-info flag is in the high byte. Windows ignores
+        // unused low flag bits, but rejects invalid spin counts and high flags.
+        if ((spin & ~critical_section_spin_mask) ||
+            (flags & ~(critical_section_spin_mask | critical_section_no_debug_info))) {
+            q.set_error(87);
+            return 0u;
+        }
+        initialize_critical_section(q,address);
+        q.memory.store(address,0xffffffffu,32); // No guest debug record allocated.
+        q.memory.store(address+20,guest_spin_count(q,spin)|(flags&critical_section_no_debug_info),32);
+        return 1u;
+    });
+}
+
 void install_sync_apis(Process& p) {
     kernel(p,"InitializeCriticalSection",1,[](auto& q){initialize_critical_section(q,arg(q,0));return 0u;});
-    // This guest exposes one execution thread. There is no contender to spin for.
-    kernel(p,"InitializeCriticalSectionAndSpinCount",2,[](auto& q){initialize_critical_section(q,arg(q,0));return 1u;});
+    kernel(p,"InitializeCriticalSectionAndSpinCount",2,[](auto& q){
+        const auto address = arg(q,0);
+        const auto spin = arg(q,1);
+        initialize_critical_section(q,address);
+        q.memory.store(address+20,guest_spin_count(q,spin),32);
+        return 1u;
+    });
     kernel(p,"SetCriticalSectionSpinCount",2,[](auto& q){
-        const auto address=arg(q,0);
+        const auto address = arg(q,0);
         (void)critical_section(q,address);
-        q.memory.store(address+20,0,32);
-        return 0u;
+        const auto previous = q.memory.load(address+20,32);
+        const auto spin = guest_spin_count(q,arg(q,1));
+        q.memory.store(address+20,(previous&~critical_section_spin_mask)|spin,32);
+        return previous&critical_section_spin_mask;
     });
     kernel(p,"EnterCriticalSection",1,enter_critical_section);
     kernel(p,"TryEnterCriticalSection",1,[](auto& q){return U32(try_enter_critical_section(q,arg(q,0)));});

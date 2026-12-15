@@ -161,8 +161,12 @@ verification gate.
   modeled x86 CPUID capabilities and return zero for unavailable features.
   The PE32 capability probe produced identical bytes in ten launches in
   each of native, translated cooperative, and translated multithreaded
-  modes. The larger real PE32 delay-load fixture then advanced to the
-  unimplemented CRT import `InitializeCriticalSectionEx` in both translated modes.
+  modes. The larger PE32 delay-load fixture advanced through
+  `InitializeCriticalSectionEx` in both translated modes after that import
+  was added. A separate PE32 probe matched the public flags, spin-count
+  updates, recursive lock behavior, and invalid-parameter results in ten
+  launches per mode. The new registration preserves existing built-in thunk
+  addresses. The delay-load fixture's next CRT import is `FlsAlloc`.
 
 - Guest exception registration and stack-guard delivery live in
   `src/runtime/process_exceptions.cpp`. The primary thread and both worker
