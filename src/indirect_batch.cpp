@@ -297,6 +297,33 @@ BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& t
         out<<']';
     }
     if(preserve_layout) {
+        std::map<Address,std::vector<const BatchEdge*>> trial_sources,baseline_sources;
+        for(const auto& [pc,conflict]:trial.layout_conflicts) {
+            trial_sources.try_emplace(pc);
+            baseline_sources.try_emplace(conflict.baseline.pc);
+        }
+        const auto collect_sources=[](const auto& edges,auto& destinations) {
+            if(destinations.empty())return;
+            for(const auto& edge:edges) {
+                if(!edge.to)continue;
+                if(const auto it=destinations.find(*edge.to);it!=destinations.end())
+                    it->second.push_back(&edge);
+            }
+        };
+        collect_sources(after.edges,trial_sources);
+        collect_sources(before.edges,baseline_sources);
+        const auto write_sources=[&](const auto& sources) {
+            out<<'[';
+            bool first_source=true;
+            for(const auto* source:sources) {
+                if(!first_source)out<<',';
+                first_source=false;
+                out<<'{';
+                write_edge(*source);
+                out<<'}';
+            }
+            out<<']';
+        };
         out<<R"(,"preserve_baseline_layout":true,"layout_conflicts":[)";
         bool first=true;
         for(const auto& [pc,conflict]:trial.layout_conflicts) {
@@ -304,7 +331,14 @@ BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& t
             first=false;
             out<<R"({"attempted_pc":)"<<pc<<R"(,"attempted_size":)"<<conflict.attempted.size
                <<R"(,"baseline_pc":)"<<conflict.baseline.pc<<R"(,"baseline_size":)"
-               <<conflict.baseline.size<<'}';
+               <<conflict.baseline.size
+               <<R"(,"attempted_root":)"<<(after.roots.contains(pc)?"true":"false")
+               <<R"(,"baseline_root":)"<<(before.roots.contains(conflict.baseline.pc)?"true":"false")
+               <<R"(,"trial_incoming":)";
+            write_sources(trial_sources.at(pc));
+            out<<R"(,"baseline_incoming":)";
+            write_sources(baseline_sources.at(conflict.baseline.pc));
+            out<<'}';
         }
         out<<']';
     }

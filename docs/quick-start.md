@@ -250,8 +250,10 @@ reachable solely through a linear-prologue guess and the boundary has no
 independent or protected evidence. It returns 3 when the trial fails the gate.
 Use the verifier's `--preserve-baseline-layout` option to reserve every byte of
 each decoded baseline instruction, including supplied modules. The trial
-reports worklist decodes that hit reserved spans and treats any lost baseline
-instruction as a gate failure. A blocked target still needs evidence
+reports worklist decodes that hit reserved spans along with their incoming
+trial edges and the protected instruction's incoming baseline edges. It also
+records whether either address was a root. Any lost baseline instruction fails
+the gate. A blocked target still needs evidence
 for admission. This option requires a complete baseline scan and is available
 only in the verifier.
 

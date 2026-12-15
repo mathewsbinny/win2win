@@ -73,10 +73,24 @@ class Frontend(unittest.TestCase):
         self.assertEqual(report['lost_boundaries'], [])
         self.assertEqual(report['lost_edges'], 0)
         self.assertEqual(sorted(report['unadmitted_trial_roots']), [0x40100f, 0x401012])
+        original_jump = {'from': 0x401030, 'to': 0x401010, 'kind': 'jump_direct', 'detail': ''}
         self.assertEqual(report['layout_conflicts'], [
-            {'attempted_pc': 0x40100f, 'attempted_size': 5, 'baseline_pc': 0x401010, 'baseline_size': 5},
-            {'attempted_pc': 0x401012, 'attempted_size': 2, 'baseline_pc': 0x401010, 'baseline_size': 5},
+            {'attempted_pc': pc, 'attempted_size': size, 'baseline_pc': 0x401010, 'baseline_size': 5,
+             'attempted_root': True, 'baseline_root': False, 'trial_incoming': [],
+             'baseline_incoming': [original_jump]}
+            for pc, size in [(0x40100f, 5), (0x401012, 2)]
         ])
+
+        transfer = code[:0x20] + bytes.fromhex('e9edffffff') + code[0x25:]
+        seeds.write_text('0x401020\n', encoding='ascii')
+        result = self.invoke('verify-indirect-batch', make_pe(transfer), '--trial-seed-file', seeds,
+                             '--preserve-baseline-layout', expected=3)
+        [collision] = json.loads(result.stdout)['layout_conflicts']
+        self.assertFalse(collision['attempted_root'])
+        self.assertEqual(collision['trial_incoming'], [
+            {'from': 0x401020, 'to': 0x401012, 'kind': 'jump_direct', 'detail': ''},
+        ])
+        self.assertEqual(collision['baseline_incoming'], [original_jump])
         usable = code.ljust(0x40, b'\xcc') + bytes.fromhex('31c0 c3')
         seeds.write_text('0x401040\n', encoding='ascii')
         result = self.invoke('verify-indirect-batch', make_pe(usable), '--trial-seed-file', seeds,
