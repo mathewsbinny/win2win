@@ -701,6 +701,44 @@ void release_timer_periods(Win32State& state) {
     state.timer_periods.clear();
 }
 
+namespace {
+U32 load_library_ex(Process& process, bool wide) {
+    constexpr U32 search_system32 = 0x800;
+    if (arg(process,1) || (arg(process,2) & ~search_system32)) {
+        process.set_error(87);
+        return 0;
+    }
+    const auto address = arg(process,0);
+    if (!address) return process.load_library({});
+    const auto name = wide ? environment_narrow(process.read_wstring(address),1252) : process.read_string(address);
+    return process.load_library(name);
+}
+} // namespace
+
+U32 get_guest_startup_info(Process& process) {
+    constexpr U32 startup_info_size = 68;
+    const auto address = arg(process,0);
+    zero(process.memory,address,startup_info_size);
+    process.memory.store(address,startup_info_size,32);
+    process.memory.store(address+56,process.state().stdin_handle,32);
+    process.memory.store(address+60,process.state().stdout_handle,32);
+    process.memory.store(address+64,process.state().stderr_handle,32);
+    return 0;
+}
+
+void install_process_startup_apis(Process& p) {
+    kernel(p,"LoadLibraryExW",3,[](auto& q){return load_library_ex(q,true);});
+    kernel(p,"GetStartupInfoW",1,get_guest_startup_info);
+    kernel(p,"IsValidCodePage",1,[](auto& q){
+        const auto page = arg(q,0);
+#ifdef _WIN32
+        return U32(::IsValidCodePage(page) != FALSE);
+#else
+        return U32(page == 1252 || page == 437);
+#endif
+    });
+}
+
 void install_thread_process_apis(Process& p) {
     kernel(p,"GetCurrentProcess",0,[](auto&){return guest_process_handle;});
     kernel(p,"GetCurrentThread",0,[](auto&){return guest_thread_handle;});
@@ -774,11 +812,7 @@ void install_thread_process_apis(Process& p) {
         return module?1u:0u;
     });
     kernel(p,"LoadLibraryA",1,[](auto& q){const auto at=arg(q,0);return q.load_library(at?q.read_string(at):std::string{});});
-    kernel(p,"LoadLibraryExA",3,[](auto& q){
-        if(arg(q,1) || (arg(q,2)&~0x800u)){q.set_error(87);return 0u;}
-        const auto at=arg(q,0);
-        return q.load_library(at?q.read_string(at):std::string{});
-    });
+    kernel(p,"LoadLibraryExA",3,[](auto& q){return load_library_ex(q,false);});
     kernel(p,"FreeLibrary",1,[](auto& q){return U32(q.free_library(arg(q,0)));});
     kernel(p,"DisableThreadLibraryCalls",1,[](auto& q){return U32(q.disable_module_thread_notifications(arg(q,0)));});
     kernel(p,"GetProcAddress",2,[](auto& q){

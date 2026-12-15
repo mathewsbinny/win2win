@@ -1421,7 +1421,7 @@ void install_win32(Process& p) {
     kernel(p,"LoadResource",2,load_image_resource);
     kernel(p,"LockResource",1,[](auto& q){const auto handle=arg(q,0);return q.state().loaded_resource_addresses.contains(handle)?handle:0u;});
     kernel(p,"SizeofResource",2,[](auto& q){const auto* resource=image_resource_from_handle(q);return resource?resource->size:0u;});
-    kernel(p,"GetStartupInfoA",1,[](auto& q){auto at=arg(q,0);zero(q.memory,at,68);q.memory.store(at,68,32);q.memory.store(at+56,q.state().stdin_handle,32);q.memory.store(at+60,q.state().stdout_handle,32);q.memory.store(at+64,q.state().stderr_handle,32);return 0;});
+    kernel(p,"GetStartupInfoA",1,get_guest_startup_info);
     kernel(p,"GetACP",0,[](auto&){return 1252;});kernel(p,"GetOEMCP",0,[](auto&){return 437;});
     kernel(p,"GetCPInfo",2,[](auto& q){auto cp=arg(q,0),at=arg(q,1);
 #ifdef _WIN32

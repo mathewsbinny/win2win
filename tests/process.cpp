@@ -407,6 +407,30 @@ try{
     test_indirect_site_trace();
     test_callback_lock_handoff();
     {
+        wr::Process startup(step);
+        startup.load(image());
+        const auto output=startup.allocate_bytes(160);
+        startup.memory.fill(output,160,0xa5);
+        startup.set_error(123);
+        call(startup,"GetStartupInfoA",{output});
+        call(startup,"GetStartupInfoW",{output+80});
+        CHECK(startup.last_error==123);
+        CHECK(startup.memory.load(output,32)==68);
+        CHECK(startup.memory.load(output+68,32)==0xa5a5a5a5u);
+        CHECK(startup.memory.load(output+148,32)==0xa5a5a5a5u);
+        for(wr::U32 offset=0;offset<68;offset+=4)
+            CHECK(startup.memory.load(output+offset,32)==startup.memory.load(output+80+offset,32));
+        CHECK(startup.memory.load(output+56,32)==call(startup,"GetStdHandle",{0xfffffff6u}));
+        CHECK(startup.memory.load(output+60,32)==call(startup,"GetStdHandle",{0xfffffff5u}));
+        CHECK(startup.memory.load(output+64,32)==call(startup,"GetStdHandle",{0xfffffff4u}));
+        startup.set_error(123);
+        CHECK(call(startup,"IsValidCodePage",{1252})==1);
+        CHECK(call(startup,"IsValidCodePage",{437})==1);
+        CHECK(call(startup,"IsValidCodePage",{0})==0);
+        CHECK(call(startup,"IsValidCodePage",{0xffffffffu})==0);
+        CHECK(startup.last_error==123);
+    }
+    {
         constexpr wr::U32 fls_cleanup = 0x401020, recorded = 0x402100;
         wr::Process with_fls([](wr::Cpu& cpu,wr::Memory& memory,std::uint64_t& budget) {
             if (cpu.eip != fls_cleanup) return step(cpu,memory,budget);
@@ -968,8 +992,14 @@ try{
         CHECK(delayed.memory.load(0x402100,32)==0x401000);
         CHECK(call(delayed,"GetModuleHandleW",{wide})==0 && delayed.last_error==126);
         CHECK(call(delayed,"LoadLibraryExA",{ansi,0,1})==0 && delayed.last_error==87);
-        const auto module=call(delayed,"LoadLibraryExA",{ansi,0,0x800});
-        CHECK(module && call(delayed,"GetModuleHandleW",{wide})==module);
+        CHECK(call(delayed,"LoadLibraryExW",{wide,1,0x800})==0 && delayed.last_error==87);
+        CHECK(call(delayed,"LoadLibraryExW",{wide,0,0x80000000u})==0 && delayed.last_error==87);
+        const auto missing=delayed.put_wstring(u"win2win-fixture-absent-8373.dll");
+        CHECK(call(delayed,"LoadLibraryExW",{missing,0,0x800})==0 && delayed.last_error==126);
+        delayed.set_error(123);
+        const auto module=call(delayed,"LoadLibraryExW",{wide,0,0x800});
+        CHECK(module && delayed.last_error==123);
+        CHECK(call(delayed,"GetModuleHandleW",{wide})==module);
         CHECK(call(delayed,"LoadLibraryA",{ansi})==module);
         const auto symbol=delayed.put_string("GetUserNameA");
         const auto address=call(delayed,"GetProcAddress",{module,symbol});
@@ -990,7 +1020,7 @@ try{
         CHECK(delayed.memory.load(output,32)==0);
         CHECK(call(delayed,"FreeLibrary",{module})==0 && delayed.last_error==193);
 
-        const auto reloaded=call(delayed,"LoadLibraryA",{ansi});
+        const auto reloaded=call(delayed,"LoadLibraryExA",{ansi,0,0x800});
         CHECK(reloaded && reloaded!=module);
         CHECK(call(delayed,"GetModuleHandleExA",{1,ansi,output})==1);
         CHECK(delayed.memory.load(output,32)==reloaded);

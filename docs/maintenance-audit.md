@@ -166,9 +166,16 @@ verification gate.
   was added. A separate PE32 probe matched the public flags, spin-count
   updates, recursive lock behavior, and invalid-parameter results in ten
   launches per mode. The new registration preserves existing built-in thunk
-  addresses. The fixture now passes `FlsAlloc` and `FlsSetValue` and
-  reaches `LoadLibraryExW` with the system-directory flag
-  in both translated modes.
+  addresses. The fixture passes `FlsAlloc`, `FlsSetValue`,
+  `LoadLibraryExW`, `GetStartupInfoW`, and `IsValidCodePage` in both
+  translated modes. Its first remaining CRT failure is dynamic lookup of
+  `LCMapStringEx`.
+
+- The wide loader and startup-information APIs share the existing guest
+  loader and 68-byte startup record with their ANSI counterparts. A PE32
+  probe matched module handles, reference counts, error results, layout,
+  and standard handles in ten native and ten translated launches per
+  execution mode. Code-page validity follows the platform's NLS support.
 
 - Guest threads have FLS slots with cleanup on explicit free, worker exit,
   and process exit. Native Windows observations place FLS cleanup before

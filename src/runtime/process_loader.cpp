@@ -1,5 +1,6 @@
 #include "process_internal.hpp"
 #include "win32_sync.hpp"
+#include "win32_threads.hpp"
 #include "diagnostics.hpp"
 #include "win2win/hash.hpp"
 #include "win2win/hotspots.hpp"
@@ -112,6 +113,7 @@ Process::Process(StepFunction step,ProcessOptions opts,HotBlockFunction hot_step
     // Append new registrations to preserve the addresses of existing built-in thunks.
     install_critical_section_ex(*this);
     install_fls_apis();
+    install_process_startup_apis(*this);
 }
 Process::~Process(){stop_and_join_workers();finish_diagnostics();wave_audio_.reset();if(direct3d9_)direct3d9_->shutdown();if(directdraw_)directdraw_->shutdown();if(gui_)gui_->shutdown();}
 const Image& Process::source_image() const {if(!source_image_)throw std::runtime_error("no loaded source image");return *source_image_;}
