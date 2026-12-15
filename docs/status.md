@@ -98,6 +98,14 @@ Neither prefix has base relocations, and whole-image identity remains
 open. The batch preserved all six graph pins and checked 11 boundaries,
 ten traversed edges, and all 22 Verification Mode tests.
 
+The modeled TLS lookup returned zero in both replays. A second fixture
+matched the resulting seven-instruction continuation to the direct
+allocator call at `0x00420c0f`, including all 16 executed bytes, three
+ordered writes, and the argument registers and stack. The relative call
+displacement differs because it points at a local fixture stub. The eight
+required pinned boundaries and eight edges matched, and all 22 Verification
+Mode tests passed. The called allocator and its return are the next gate.
+
 ## Checkpoint history and next build
 
 Checkpoints 1782 and 1783 are retired. Their logs, graph pins, and differential
