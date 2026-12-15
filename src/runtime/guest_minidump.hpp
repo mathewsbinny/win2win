@@ -76,14 +76,14 @@ U32 write_guest_minidump(Process& process) {
     GuestDump dump;
     try {
         auto& memory=process.memory;
-        const auto stack=guest_seh::stack(process);
+        const auto stack=guest_context::read_stack_bounds(process.cpu,memory);
         const auto api_stack=process.cpu.r[ESP];
         constexpr U32 api_frame_size=32;
         if(!stack.includes(api_stack,api_frame_size))return fail(487);
         const auto caller_stack=api_stack+api_frame_size;
         const auto stack_length=stack.upper-caller_stack;
         if(!stack_length || stack_length>dump_stack_limit)return fail(50);
-        auto saved=guest_seh::make_context(process.cpu);
+        auto saved=guest_context::integer_context(process.cpu);
         saved[46]=memory.load(api_stack,32);
         saved[49]=caller_stack;
         memory.check(saved[46],1,Memory::Execute);
@@ -139,15 +139,15 @@ U32 write_guest_minidump(Process& process) {
         dump.word(thread+8,0x20); // NORMAL_PRIORITY_CLASS
         dump.word(thread+12,8);
         dump.word(thread+16,process.cpu.fs_base);
-        const auto context=dump.allocate(guest_seh::context_size);
+        const auto context=dump.allocate(guest_context::context_size);
         const auto stack_data=dump.allocate(stack_length);
-        const auto raw_context=guest_seh::bytes(saved);
-        std::copy(raw_context.begin(),raw_context.end(),dump.data(context,guest_seh::context_size).begin());
+        const auto raw_context=guest_context::bytes(saved);
+        std::copy(raw_context.begin(),raw_context.end(),dump.data(context,guest_context::context_size).begin());
         memory.copy_out(caller_stack,dump.data(stack_data,stack_length));
         dump.word(thread+24,caller_stack);
         dump.word(thread+32,stack_length);
         dump.word(thread+36,stack_data);
-        dump.word(thread+40,guest_seh::context_size);
+        dump.word(thread+40,guest_context::context_size);
         dump.word(thread+44,context);
         const auto ranges=dump.stream(dump_memory_list,20);
         dump.word(ranges,1);

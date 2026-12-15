@@ -1,4 +1,5 @@
 #include "process_exceptions.hpp"
+#include "guest_context.hpp"
 #include "process_internal.hpp"
 #include "win32_common.hpp"
 #include "win2win/sse.hpp"

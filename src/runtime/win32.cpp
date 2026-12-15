@@ -1,4 +1,5 @@
 #include "guest_path.hpp"
+#include "guest_context.hpp"
 #include "file_overlap.hpp"
 #include "win32_files.hpp"
 #include "win32_sync.hpp"
@@ -9,7 +10,6 @@
 #include <utility>
 #include <type_traits>
 #include "win2win/process.hpp"
-#include "win2win/sse.hpp"
 #include "win2win/hash.hpp"
 #include "win2win/cpuid.hpp"
 #include "win2win/win32_state.hpp"
@@ -1256,7 +1256,6 @@ void find_data(Process& p,U32 destination,const std::filesystem::path& path,bool
 #endif
 }
 namespace {
-#include "guest_seh.hpp"
 #include "user32_wsprintf.hpp"
 
 constexpr U32 duplicate_close_source=1,duplicate_same_access=2;

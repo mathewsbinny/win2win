@@ -1,14 +1,17 @@
 namespace guest_seh {
+using guest_context::bytes;
+using guest_context::Context;
+using guest_context::context_size;
+using guest_context::StackBounds;
+
 constexpr U32 end_of_chain=0xffffffffu;
 constexpr U32 continue_execution=0;
 constexpr U32 continue_search=1;
 constexpr U32 noncontinuable=1u;
 constexpr U32 unwind_flags=0x66u;
-constexpr U32 context_full=0x00010007u;
 constexpr U32 context_floating_point=0x8u;
 constexpr U32 context_extended_registers=0x20u;
 constexpr std::size_t extended_register_offset=204;
-constexpr U32 context_size=716;
 constexpr U32 exception_size=80;
 constexpr unsigned argument_limit=15;
 constexpr unsigned chain_limit=1024;
@@ -26,52 +29,19 @@ struct Scratch {
     ~Scratch(){process.memory.release(address);}
 };
 
-struct Stack {
-    U32 lower, upper;
-    bool includes(U32 address,U32 size) const {
-        return address>=lower && std::uint64_t(address)+size<=upper;
-    }
-};
-
-Stack stack(Process& process) {
-    const auto& cpu=process.cpu;
-    if(!cpu.fs_valid)fault(process,"missing guest TEB");
-    process.memory.check(cpu.fs_base,12,Memory::Read);
-    return {process.memory.load(cpu.fs_base+8,32),process.memory.load(cpu.fs_base+4,32)};
+StackBounds stack(Process& process) {
+    if(!process.cpu.fs_valid)fault(process,"missing guest TEB");
+    return guest_context::read_stack_bounds(process.cpu,process.memory);
 }
 
-void validate_frame(Process& process,Stack stack,U32 frame,U32 size) {
+void validate_frame(Process& process,StackBounds stack,U32 frame,U32 size) {
     if((frame&3u) || !stack.includes(frame,size))
         fault(process,"registration outside the active guest stack");
     process.memory.check(frame,size,Memory::Read);
 }
 
-using Context=std::array<U32,context_size/sizeof(U32)>;
-
-Context make_context(const Cpu& cpu) {
-    Context context{};
-    context[0]=context_full;
-    context[35]=cpu.segment_selectors[SEG_GS];
-    context[36]=cpu.segment_selectors[SEG_FS];
-    context[37]=cpu.segment_selectors[SEG_ES];
-    context[38]=cpu.segment_selectors[SEG_DS];
-    context[39]=cpu.r[EDI];
-    context[40]=cpu.r[ESI];
-    context[41]=cpu.r[EBX];
-    context[42]=cpu.r[EDX];
-    context[43]=cpu.r[ECX];
-    context[44]=cpu.r[EAX];
-    context[45]=cpu.r[EBP];
-    context[46]=cpu.eip;
-    context[47]=cpu.segment_selectors[SEG_CS];
-    context[48]=cpu.flags;
-    context[49]=cpu.r[ESP];
-    context[50]=cpu.segment_selectors[SEG_SS];
-    return context;
-}
-
 Context make_exception_context(const Cpu& cpu) {
-    auto context=make_context(cpu);
+    auto context=guest_context::integer_context(cpu);
     context[0]|=context_floating_point|context_extended_registers;
     const auto image=fxsave32_image(cpu.fp);
     context[7]=image.get16(0);
@@ -113,11 +83,6 @@ FpState resume_exception_fp(Process& process,const FpState& saved,const Context&
     return restored;
 }
 
-template<std::size_t N>
-std::span<const std::uint8_t> bytes(const std::array<U32,N>& input) {
-    return {reinterpret_cast<const std::uint8_t*>(input.data()),sizeof(input)};
-}
-
 bool call_vectored(Process& process, Win32State::VectoredHandlers& handlers,U32 pointers) {
     auto& thread=*process.guest_thread_settings(guest_thread_handle);
     struct DispatchScope {
@@ -143,7 +108,7 @@ bool call_vectored(Process& process, Win32State::VectoredHandlers& handlers,U32 
 }
 
 U32 resume_exception(Process& process,const Cpu& saved,const Context& original,U32 context_address,
-                     Stack active_stack,U32 initial_frame,U32 flags,bool software) {
+                     StackBounds active_stack,U32 initial_frame,U32 flags,bool software) {
     if (flags&noncontinuable)
         fault(process,"attempted to continue a noncontinuable exception");
     Context edited{};
