@@ -1,4 +1,4 @@
-"""Compare original and rebuilt PE32 prefixes at a declared call."""
+"""Compare original and rebuilt PE32 prefixes at a declared call or through a near return."""
 
 import argparse
 from collections import Counter
@@ -33,16 +33,16 @@ def page(address):
 @dataclass(frozen=True)
 class Replay:
     prefix: bytes
-    call: bytes
+    terminal: bytes
     relocations: Counter
     observation: dict
     executed: bytes
     instruction_vas: list[int]
 
 
-def code_ranges(pe, side, call_size):
-    entry, call = side["entry"], side["call"]
-    raw = side.get("ranges", [{"start": entry, "end": call + call_size}])
+def code_ranges(pe, entry, terminal, terminal_size, raw):
+    if raw is None:
+        raw = [{"start": entry, "end": terminal + terminal_size}]
     if not raw:
         raise ValueError("expected at least one executable range")
     ranges = [(row["start"], row["end"]) for row in raw]
@@ -54,32 +54,40 @@ def code_ranges(pe, side, call_size):
         raise ValueError("overlapping executable ranges")
     if ranges[0][0] != entry:
         raise ValueError("the first executable range must begin at the entry")
-    if not any(lo <= call < hi == call + call_size for lo, hi in ranges):
-        raise ValueError("the terminal call must end its executable range")
+    if not any(lo <= terminal < hi == terminal + terminal_size for lo, hi in ranges):
+        raise ValueError("the terminal instruction must end its executable range")
     return [(lo, hi, read_code(pe, lo, hi - lo, exact=True)) for lo, hi in ranges]
 
 
 def replay(pe, side, state, spans, budget):
-    entry, call, target = (side[name] for name in ("entry", "call", "target"))
-    if not all(type(at) is int and 0 <= at <= 0xffffffff for at in (entry, call, target)) or entry == call:
-        raise ValueError("expected distinct 32-bit entry and call addresses and a 32-bit target")
+    is_return = "return" in side
+    key = "return" if is_return else "call"
+    entry, terminal, target = (side[name] for name in ("entry", key, "target"))
+    if not all(type(at) is int and 0 <= at <= 0xffffffff for at in (entry, terminal, target)):
+        raise ValueError("expected 32-bit entry, terminal and target addresses")
+    if (is_return and ("call" in side or "slot" in side or target == terminal)) or (not is_return and entry == terminal):
+        raise ValueError("inconsistent terminal instruction contract")
     decoder = Cs(CS_ARCH_X86, CS_MODE_32)
     decoder.detail = True
-    instruction = next(decoder.disasm(read_code(pe, call, 15), call, 1), None)
-    if instruction is None or instruction.mnemonic != "call" or len(instruction.operands) != 1:
-        raise ValueError(f"expected a near call at {call:#x}")
-    operand = instruction.operands[0]
+    instruction = next(decoder.disasm(read_code(pe, terminal, 15), terminal, 1), None)
     slot = side.get("slot")
-    if slot is None:
-        if operand.type != X86_OP_IMM or (operand.imm & 0xffffffff) != target:
-            raise ValueError(f"call at {call:#x} does not match its declared direct target")
-        read_code(pe, target, 1, exact=True)
-    elif (type(slot) is not int or not 0 <= slot <= 0xfffffffc
-          or operand.type != X86_OP_MEM or operand.size != 4
-          or operand.mem.base or operand.mem.index or operand.mem.segment
-          or (operand.mem.disp & 0xffffffff) != slot):
-        raise ValueError(f"call at {call:#x} does not match its declared indirect slot")
-    regions = code_ranges(pe, side, instruction.size)
+    if is_return:
+        if instruction is None or instruction.bytes[0] not in (0xc2, 0xc3) or instruction.mnemonic != "ret":
+            raise ValueError(f"expected an unprefixed near return at {terminal:#x}")
+    else:
+        if instruction is None or instruction.mnemonic != "call" or len(instruction.operands) != 1:
+            raise ValueError(f"expected a near call at {terminal:#x}")
+        operand = instruction.operands[0]
+        if slot is None:
+            if operand.type != X86_OP_IMM or (operand.imm & 0xffffffff) != target:
+                raise ValueError(f"call at {terminal:#x} does not match its declared direct target")
+            read_code(pe, target, 1, exact=True)
+        elif (type(slot) is not int or not 0 <= slot <= 0xfffffffc
+              or operand.type != X86_OP_MEM or operand.size != 4
+              or operand.mem.base or operand.mem.index or operand.mem.segment
+              or (operand.mem.disp & 0xffffffff) != slot):
+            raise ValueError(f"call at {terminal:#x} does not match its declared indirect slot")
+    regions = code_ranges(pe, entry, terminal, instruction.size, side.get("ranges"))
     code_pages = {at for lo, hi, _ in regions for at in range(page(lo), page(hi - 1) + PAGE, PAGE)}
     machine = Uc(UC_ARCH_X86, UC_MODE_32)
     for at in sorted(code_pages):
@@ -109,7 +117,7 @@ def replay(pe, side, state, spans, budget):
 
     def step(cpu, address, size, _):
         nonlocal stopped
-        if address == call:
+        if address == terminal:
             stopped = True
             cpu.emu_stop()
         elif len(instruction_vas) == budget:
@@ -131,12 +139,26 @@ def replay(pe, side, state, spans, budget):
             after = (value & ((1 << (8 * size)) - 1)).to_bytes(size, "little").hex()
             writes.append({"address": address, "before": before, "after": after})
 
-    machine.hook_add(UC_HOOK_CODE, step)
+    code_hook = machine.hook_add(UC_HOOK_CODE, step)
     machine.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, access)
     machine.emu_start(entry, 0, count=budget + 1)
-    if not stopped:
-        raise ValueError("instruction budget exhausted before the declared call")
-    if slot is not None:
+    if not stopped or (is_return and len(instruction_vas) == budget):
+        raise ValueError(f"instruction budget exhausted before executing the declared {key}" if is_return
+                         else "instruction budget exhausted before the declared call")
+    if is_return:
+        stack = machine.reg_read(REGISTERS["esp"])
+        if any(at not in declared for at in range(stack, stack + 4)):
+            raise ValueError(f"undeclared return address at {stack:#x}")
+        destination = int.from_bytes(machine.mem_read(stack, 4), "little")
+        if destination != target:
+            raise ValueError(f"return at {terminal:#x} targets {destination:#x}, expected {target:#x}")
+        machine.hook_del(code_hook)
+        machine.emu_start(terminal, target, count=1)
+        if machine.reg_read(x86_const.UC_X86_REG_EIP) != target:
+            raise ValueError(f"return at {terminal:#x} did not reach {target:#x}")
+        instruction_vas.append(terminal)
+        executed.extend(instruction.bytes)
+    elif slot is not None:
         if any(at not in declared for at in range(slot, slot + 4)):
             raise ValueError(f"undeclared indirect slot at {slot:#x}")
         resolved = int.from_bytes(machine.mem_read(slot, 4), "little")
@@ -148,7 +170,7 @@ def replay(pe, side, state, spans, budget):
     relocations = Counter()
     index = RelocationIndex(pe)
     for lo, hi, data in regions:
-        length = call - lo if lo <= call < hi else hi - lo
+        length = terminal - lo if lo <= terminal < hi else hi - lo
         relocations.update({(len(prefix) + offset, kind): count
                             for (offset, kind), count in index.function_entries(lo, length).items()})
         prefix.extend(data[:length])
@@ -170,6 +192,9 @@ def verify(contract, original, rebuilt):
            for at, data in spans):
         raise ValueError("expected nonempty input bytes inside the guest address space")
 
+    if ("return" in contract["original"]) != ("return" in contract["rebuilt"]):
+        raise ValueError("both images must use the same terminal instruction kind")
+    kind = "return" if "return" in contract["original"] else "call"
     rows, blobs = {}, {}
     for name, image in (("original", original), ("rebuilt", rebuilt)):
         blob = image.read_bytes()
@@ -191,11 +216,11 @@ def verify(contract, original, rebuilt):
         "behavior_matches": difference is None,
         "first_difference": difference,
         "prefix_bytes": compare(old.prefix, new.prefix, contract["original"]["entry"], contract["rebuilt"]["entry"],
-                                "prefix ending before the declared call"),
+                                f"prefix ending before the declared {kind}"),
         "executed_bytes": compare(old.executed, new.executed, contract["original"]["entry"], contract["rebuilt"]["entry"],
-                                  "executed instructions before the declared call"),
-        "call_bytes": compare(old.call, new.call, contract["original"]["call"], contract["rebuilt"]["call"],
-                              "call at the stop"),
+                                  f"executed instructions {'through' if kind == 'return' else 'before'} the declared {kind}"),
+        f"{kind}_bytes": compare(old.terminal, new.terminal, contract["original"][kind], contract["rebuilt"][kind],
+                              f"{kind} at the stop"),
         "relocations": compare_relocations(old.relocations, new.relocations),
         "whole_pe_identity": blobs["original"] == blobs["rebuilt"],
         "original": original_observation,

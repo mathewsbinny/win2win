@@ -886,6 +886,37 @@ def check_multirange_call_frontier():
                 "overlapping executable ranges")
 
 
+def check_return_frontier():
+    from verify_call_frontier import REGISTERS, SCHEMA, verify
+
+    # RET 12 consumes a return address followed by three stdcall arguments.
+    code = bytes.fromhex("b807000000 c20c00")
+    with TemporaryDirectory(prefix="w2w-return-frontier-") as tmp:
+        original, rebuilt = (Path(tmp) / name for name in ("original.exe", "rebuilt.exe"))
+        original.write_bytes(make_pe(code))
+        rebuilt.write_bytes(make_pe(code))
+        side = {"sha256": digest(original), "entry": 0x401000, "return": 0x401005, "target": 0x71008000}
+        contract = {
+            "schema": SCHEMA, "original": side, "rebuilt": side,
+            "registers": dict.fromkeys(REGISTERS, 0) | {"esp": 0x71000ff0, "eflags": 2},
+            "memory_inputs": [{"address": 0x71000ff0, "bytes": "00800071010000000200000003000000"}],
+            "instruction_budget": 2,
+        }
+        result = verify(contract, original, rebuilt)
+        assert result["behavior_matches"] and result["return_bytes"]["byte_exact"]
+        assert result["original"]["registers"]["esp"] == 0x71001000
+        assert result["original"]["registers"]["eax"] == 7
+        assert result["inputs"]["original"]["instruction_vas"] == [0x401000, 0x401005]
+        rejects(lambda: verify(dict(contract, instruction_budget=1), original, rebuilt),
+                "instruction budget exhausted")
+        rejects(lambda: verify(dict(contract, rebuilt=dict(side, target=0x71008004)), original, rebuilt),
+                "targets 0x71008000")
+        rebuilt.write_bytes(make_pe(bytes.fromhex("b807000000 c20800")))
+        result = verify(dict(contract, rebuilt=dict(side, sha256=digest(rebuilt))), original, rebuilt)
+        assert not result["behavior_matches"] and not result["return_bytes"]["byte_exact"]
+        assert result["first_difference"]["path"] == "/registers/esp"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ctest", type=Path, default=shutil.which("ctest"))
@@ -912,6 +943,7 @@ def main():
     check_behavior_gate()
     check_call_frontier()
     check_multirange_call_frontier()
+    check_return_frontier()
     print("Checkpoint receipts, initializer order, cache, recipe, graph-index and labelled Verification Mode contracts passed.")
 
 

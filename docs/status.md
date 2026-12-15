@@ -121,6 +121,21 @@ batches verified 40 pinned boundaries and 39 edges, and all 22 Verification
 Mode tests passed. Both code prefixes had zero base relocations. Whole-PE
 identity, both allocator returns, and the standalone game entry remain open.
 
+The Win32 allocation at `0x0041a150` is now verified through its nested
+mount TLS lookup and the lookup helper's return back into the allocator.
+Two offline traces reached TLS slot 7 and captured its nonzero value from
+the retained mount model. The rebuilt PE matched the 139 executed bytes
+leading to that import, then the 11 executed bytes including the lookup return
+through the next allocator call. The full 13-byte TLS lookup helper also
+matched the linked bytes, with zero base relocations. This was a scoped
+helper comparison. It leaves the indexed function-body ledger unchanged.
+
+The three batches checked 57 distinct pinned boundaries, 55 pinned edges,
+and 15 ordered writes. They verified the caller-specific return address
+from the saved stack, which the static graph records only as a return.
+The full pinned graph matched and all 22 Verification Mode tests passed.
+The allocator's lock, block acquisition, and final return remain open.
+
 ## Checkpoint history and next build
 
 Checkpoints 1782 and 1783 are retired. Their logs, graph pins, and differential

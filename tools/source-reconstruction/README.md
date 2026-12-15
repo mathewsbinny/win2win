@@ -70,7 +70,13 @@ addresses and the supplied memory. The report lists executed instruction
 addresses in order. Its prefix and relocation offsets use the concatenated
 ranges in contract order.
 
-Both runs stop before executing the call. Compare the ordered memory writes,
+For a return boundary, use `return` in place of `call`, and give the
+expected resume address as `target`. The stack must supply that address.
+The replay executes the near return and stops at the caller, so stack
+cleanup participates in the comparison and the return bytes are reported
+separately.
+
+Both call-boundary runs stop before executing the call. Compare the ordered memory writes,
 their before and after bytes, the final register values, and the final
 snapshots. The JSON also reports the full prefix bytes, executed instruction bytes, call bytes, prefix
 relocation entries, and whole-image identity separately. A reconstruction batch can use
