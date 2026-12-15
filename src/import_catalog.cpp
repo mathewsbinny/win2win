@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <functional>
 
 namespace wr {
 namespace {
@@ -14,6 +15,9 @@ struct Entry {
 constexpr Entry entries[] = {
 #include "import_catalog_entries.inc"
 };
+
+static_assert(std::ranges::adjacent_find(entries, std::greater_equal{}, &Entry::key) == std::end(entries),
+              "Import catalog keys must be unique and sorted");
 
 } // namespace
 

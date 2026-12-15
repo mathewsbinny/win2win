@@ -373,9 +373,14 @@ Windows CI also builds the CLI and process fixture with all six modules
 disabled. The frontend checks each omitted API and the retained
 `winmm!timeGetTime` import. The process fixture checks that the catalog
 and runtime registrations agree.
-The native CLI links the compiler core and static catalog. Generating
-that catalog still builds the guest runtime. Cross-builds without an
-emulator query the linked runtime. Disabling DirectInput 8 removes its source, host DLL dependency,
+A CLI build can reuse catalog metadata from a matching runtime build
+without compiling or linking the guest runtime. CI checks the CLI target's
+dependency graph and compares every cached catalog entry against the
+configured runtime. Standard builds still generate their catalog from the
+runtime. Cross-builds without an emulator can use the prebuilt catalog or
+query the linked runtime. The checked MSVC Ninja plan goes from 88 to 48
+object files for the CLI target when reusing a catalog.
+Disabling DirectInput 8 removes its source, host DLL dependency,
 and guest registrations. The enabled catalog stays byte-identical.
 Snapshot image identity distinguishes Windows builds with the module disabled.
 An authored PE32 and its x64 translation matched all 96 DirectInput
@@ -396,8 +401,8 @@ outstanding requirement.
 
 | Finding | Status | Current evidence and remaining work |
 | --- | --- | --- |
-| Monolithic runtime and compiler coupling | Partial | The CLI links the compiler core and import catalog. CI verifies that all six optional modules can be omitted together. Catalog generation still builds the guest runtime, and the other dependencies require review. |
-| x64 host requirement | Open | CMake checks the compiler's target and rejects x86 and ARM64EC. Native ARM64 still needs portable x87/SSE state handling, host fault-context support, and execution validation. |
+| Monolithic runtime and compiler coupling | Partial | The CLI links the compiler core and import catalog. CI verifies that all six optional modules can be omitted together. A matching prebuilt catalog removes the guest runtime from the CLI target's dependency graph. Default catalog generation still builds the runtime, and other dependencies require review. |
+| x64 host requirement | Deferred | The current maintenance audit targets x64. A future ARM64 port will need portable x87/SSE state handling, host fault-context support, and native validation. |
 | Oversized implementation files | Partial | Process loading, threads, snapshots, and memory regions have separate owners. Heuristic seed scanning and protected trial decoding also have a dedicated compiler unit. Project publication and refresh now own their index validation and transaction separately from instruction emission. Analysis, opcode lowering, and API implementation still have large concentrations. |
 | Text-based instruction lifting | Partial | Conditional lowering carries typed predicates and counter widths. Source positions come from emission, and broader opcode lowering still uses C++ strings. |
 | Duplicate emission paths | Addressed | Page and function lifts share case lowering, guard and slice setup, dispatch and completion. Dense and sparse lookup, function call chaining, and straight-line hot-block execution retain their distinct contracts. Exact project and native fixture parity covers each mode. |

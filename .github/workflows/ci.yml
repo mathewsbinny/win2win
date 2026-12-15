@@ -103,3 +103,18 @@ jobs:
         run: cmake --build build-reduced --parallel 2 --target win2win win2win_process_tests
       - name: Verify the reduced import catalog and runtime
         run: ctest --test-dir build-reduced --output-on-failure --no-tests=error -R '^(frontend|process)$'
+      - name: Verify the CLI-only build with a prebuilt catalog
+        shell: pwsh
+        run: |
+          $catalog = (Resolve-Path 'build-reduced/import-catalog/Release/import_catalog_entries.inc').Path
+          cmake -S . -B build-reduced "-DWIN2WIN_PREBUILT_IMPORT_CATALOG=$catalog"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $commands = ninja -C build-reduced -t commands win2win
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($commands -match 'win2win_guest|win2win_native|win2win_import_catalog_generator') {
+            throw 'The prebuilt-catalog CLI still depends on guest runtime targets'
+          }
+          cmake --build build-reduced --parallel 2 --target win2win win2win_verify_import_catalog
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir build-reduced --output-on-failure --no-tests=error -R '^frontend$'
+          exit $LASTEXITCODE

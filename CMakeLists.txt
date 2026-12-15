@@ -161,14 +161,32 @@ win2win_add_windows_runtime(win2win_rt_netbios WIN2WIN_RUNTIME_NETBIOS src/runti
 win2win_add_windows_runtime(win2win_rt_waveaudio WIN2WIN_RUNTIME_WAVEAUDIO src/runtime/waveaudio.cpp winmm)
 win2win_add_windows_runtime(win2win_rt_directinput8 WIN2WIN_RUNTIME_DIRECTINPUT8 src/runtime/directinput8.cpp dinput8)
 win2win_add_windows_runtime(win2win_rt_directsound WIN2WIN_RUNTIME_DIRECTSOUND src/runtime/directsound.cpp)
-# The CLI uses only metadata from the default runtime registrations.
-# Cross-builds without an emulator query the target registry at runtime.
+# The CLI can use metadata exported by a matching runtime build.
+set(WIN2WIN_PREBUILT_IMPORT_CATALOG "" CACHE FILEPATH "Previously generated import_catalog_entries.inc")
+set(WR_CAN_RUN_IMPORT_CATALOG_GENERATOR ON)
 if(CMAKE_CROSSCOMPILING AND NOT CMAKE_CROSSCOMPILING_EMULATOR)
-  add_library(win2win_import_catalog STATIC src/import_catalog_runtime.cpp)
-  target_link_libraries(win2win_import_catalog PRIVATE win2win_guest)
-else()
+  set(WR_CAN_RUN_IMPORT_CATALOG_GENERATOR OFF)
+endif()
+if(WR_CAN_RUN_IMPORT_CATALOG_GENERATOR)
   add_executable(win2win_import_catalog_generator EXCLUDE_FROM_ALL tools/generate_import_catalog.cpp)
   target_link_libraries(win2win_import_catalog_generator PRIVATE win2win_guest)
+endif()
+if(WIN2WIN_PREBUILT_IMPORT_CATALOG)
+  if(NOT EXISTS "${WIN2WIN_PREBUILT_IMPORT_CATALOG}" OR IS_DIRECTORY "${WIN2WIN_PREBUILT_IMPORT_CATALOG}")
+    message(FATAL_ERROR "WIN2WIN_PREBUILT_IMPORT_CATALOG must name an existing catalog file")
+  endif()
+  set(WR_IMPORT_CATALOG_DIR "${CMAKE_CURRENT_BINARY_DIR}/prebuilt-import-catalog")
+  set(WR_IMPORT_CATALOG "${WR_IMPORT_CATALOG_DIR}/import_catalog_entries.inc")
+  configure_file("${WIN2WIN_PREBUILT_IMPORT_CATALOG}" "${WR_IMPORT_CATALOG}" COPYONLY)
+  if(WR_CAN_RUN_IMPORT_CATALOG_GENERATOR)
+    set(WR_RUNTIME_IMPORT_CATALOG "${CMAKE_CURRENT_BINARY_DIR}/import-catalog/$<CONFIG>/runtime-check.inc")
+    add_custom_target(win2win_verify_import_catalog
+      COMMAND win2win_import_catalog_generator "${WR_RUNTIME_IMPORT_CATALOG}"
+      COMMAND "${CMAKE_COMMAND}" -E compare_files "${WR_IMPORT_CATALOG}" "${WR_RUNTIME_IMPORT_CATALOG}"
+      DEPENDS win2win_import_catalog_generator
+      VERBATIM)
+  endif()
+elseif(WR_CAN_RUN_IMPORT_CATALOG_GENERATOR)
   set(WR_IMPORT_CATALOG_DIR "${CMAKE_CURRENT_BINARY_DIR}/import-catalog/$<CONFIG>")
   set(WR_IMPORT_CATALOG "${WR_IMPORT_CATALOG_DIR}/import_catalog_entries.inc")
   add_custom_command(
@@ -176,6 +194,13 @@ else()
     COMMAND win2win_import_catalog_generator "${WR_IMPORT_CATALOG}"
     DEPENDS win2win_import_catalog_generator
     VERBATIM)
+endif()
+
+# A cross-build without a supplied catalog or emulator queries the target registry.
+if(NOT WIN2WIN_PREBUILT_IMPORT_CATALOG AND NOT WR_CAN_RUN_IMPORT_CATALOG_GENERATOR)
+  add_library(win2win_import_catalog STATIC src/import_catalog_runtime.cpp)
+  target_link_libraries(win2win_import_catalog PRIVATE win2win_guest)
+else()
   add_library(win2win_import_catalog STATIC src/import_catalog.cpp "${WR_IMPORT_CATALOG}")
   target_include_directories(win2win_import_catalog PRIVATE "${WR_IMPORT_CATALOG_DIR}")
   if(MSVC AND WIN2WIN_SANITIZERS)
