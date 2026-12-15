@@ -71,6 +71,13 @@ class GraphEdges:
                 position += 1
         return kinds
 
+    def outgoing_for(self, source):
+        if not self._sorted:
+            return [edge for edge in EDGE.iter_unpack(self._data) if edge[0] == source]
+        start = bisect_left(self._indices, (source, 0, 0), key=self._at)
+        end = bisect_left(self._indices, (source + 1, 0, 0), lo=start, key=self._at)
+        return [self._at(index) for index in range(start, end)]
+
     def incoming_for(self, targets):
         remaining = {target: [] for target in targets if target not in self._incoming}
         if remaining:

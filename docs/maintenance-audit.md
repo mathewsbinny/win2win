@@ -29,6 +29,11 @@ verification gate.
 
 ## Follow-up findings
 
+- Full pinned graph verification uses the shipped `graph-export` command
+  and `verify_graph_export.py`. The export retains the archived stream
+  format and records image identity, discovery options, and excluded kinds in
+  its manifest. The gate reports removed and added records separately.
+
 - Fast x87 sign operations now preserve the full 80-bit operand and record
   the guest instruction position. Pending exceptions, empty registers, and
   nonstandard operands use the native x87 helper.

@@ -32,6 +32,39 @@ Run the command once per executable or DLL. Image SHA-256 and preferred PE base
 keep rows stable across ASLR-relocated native traces; downstream tooling can
 join module indexes by `(image_sha256, rva)`.
 
+## Account for indexed entries against a pinned graph
+
+Run the full pin comparison workflow from [Quick start](quick-start.md#verify-a-full-pinned-graph),
+then pass its fresh graph directory and pins to the index audit.
+
+```sh
+python tools/source-reconstruction/audit_graph_index.py \
+  --image game.exe --index game.function-index.json \
+  --pins graph-pins.json --graph fresh-graph --out index-audit
+```
+
+The audit checks the image against the graph manifest and emits one JSONL record
+for every indexed address. It reports exact admissions, interior addresses in
+pinned instructions, and incoming pinned edges to open entries. A standalone
+decode is recorded as evidence for review. Pinned incoming edges and reviewed
+callback publications rank ahead of generic pointer-like operands. Reviewed
+non-pointer uses rank below entries with unresolved provenance. A legacy raw CSV with a `pc` column requires
+`--raw-index-sha256` from the archived index receipt.
+
+Optional `--reviews` points to a JSON document with schema
+`win2win.graph-index-review.v1`, the `image_sha256`, `index_sha256`, all
+three `graph_pins`, and an `entries` list. Each review specifies an indexed
+`entry` as an integer, a `disposition` of `historical_exclusion`, `explained`,
+or `open`, a `reason`, and one or more evidence records with `path` and
+`sha256`. Relative evidence paths resolve from the review document. An optional
+`blocked_by` list identifies unadmitted entries to review before a callback that calls them.
+The audit rejects stale reviews for admitted entries and checks evidence hashes.
+An explanation that conflicts with a pinned incoming edge stays open.
+`--require-reviewed` returns 3 for missing or conflicting reviews.
+An open row with a review still needs entry evidence before admission.
+The report keeps historical exclusions in the raw denominator and records
+static admission separately from dispatch and behavior.
+
 ## Admit an observed standalone leaf
 
 Use the source-reconstruction tool promote_observed_leaf_entries.py with a

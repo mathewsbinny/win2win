@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from struct import pack
 from pathlib import Path
 import shutil
 import sys
@@ -9,6 +10,13 @@ from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/source-reconstruction"))
 
+from capstone import CS_ARCH_X86, CS_MODE_32, Cs
+
+from audit_trial_frontier import (UNKNOWN, attribute_blockers, explicit_return_targets, infer_flags, reach,
+                                  return_slot_prefix, transfer)
+from audit_graph_index import audit as audit_graph_index, open_priority
+from fixtures import make_pe
+from reconstruction_cache import digest
 from checkpoint_receipts import extend_interleaved_order, load_module_receipts, verified_initializer_prefix
 from checkpoint_recipe import OPTIONAL_RECIPE_PATHS, REQUIRED_RECIPE_PATHS, validate_recipe
 from reconstruction_cache import external_argument_inputs, fingerprint, publish, restore
@@ -148,6 +156,191 @@ def check_cache_dependencies():
         assert key()!=baseline and not restore(cache,key(),out/"directory-miss")
 
 
+def check_graph_index():
+    callback = {"evidence_group": "pinned_callback_publication"}
+    assert open_priority([], None, callback) < open_priority([], None, dict(callback, blocked_by=[0x401010]))
+    with TemporaryDirectory() as work:
+        root = Path(work)
+        image = root / "fixture.exe"
+        image.write_bytes(make_pe(bytes.fromhex("b890909090 e906000000")))
+        graph = root / "graph"
+        graph.mkdir()
+        (graph / "pcs.u32le").write_bytes(pack("<2I", 0x401000, 0x401005))
+        (graph / "edges.u32le").write_bytes(pack("<6I", 0x401000, 0x401005, 0, 0x401005, 0x401010, 5))
+        (graph / "switches.u32le").write_bytes(b"")
+        # The graph stream can retain an edge to a candidate whose decode is still open.
+        (graph / "graph-manifest.json").write_text(json.dumps({
+            "schema": "win2win.graph-export.v1",
+            "images": [{"sha256": digest(image), "base": 0x400000, "size": 0x3000}],
+            "discovery": {}, "excluded_edges": {}, "diagnostics": [],
+            "records": {"pcs.u32le": 2, "edges.u32le": 2, "switches.u32le": 0},
+        }), encoding="utf-8")
+        pins = root / "pins.json"
+        hashes = {path.name: digest(path) for path in graph.glob("*.u32le")}
+        pins.write_text(json.dumps({"directory": graph.name, "sha256": hashes}), encoding="utf-8")
+        index = root / "raw.csv"
+        index.write_text("pc,name\n0x401000,root\n0x401002,overlap\n0x401010,open-target\n",
+                         encoding="ascii")
+        index_hash = digest(index)
+        witness = root / "witness.txt"
+        witness.write_text("Decoded owner covers the indexed interior address. Target ingress needs review.",
+                           encoding="ascii")
+        ref = {"path": witness.name, "sha256": digest(witness)}
+        review_path = root / "review.json"
+        def review(records):
+            review_path.write_text(json.dumps({
+                "schema": "win2win.graph-index-review.v1", "image_sha256": digest(image),
+                "index_sha256": index_hash, "graph_pins": hashes, "entries": records,
+            }), encoding="utf-8")
+
+        first = audit_graph_index(image, index, index_hash, pins, graph, None, root / "unreviewed")
+        assert first["dispositions"]["open_unreviewed"] == 2
+        assert not first["all_unadmitted_reviewed"]
+        assert first["priority_entries"][0]["priority"] == "pinned-incoming-edge"
+        assert first["priority_entries"][1]["pinned_instruction_owner"]["pc"] == 0x401000
+
+        records = [
+            {"entry": 0x401002, "disposition": "explained", "reason": "indexed interior",
+             "evidence": [ref]},
+            {"entry": 0x401010, "disposition": "open", "reason": "retained jump needs decode evidence",
+             "evidence": [ref]},
+        ]
+        review(records)
+        final = audit_graph_index(image, index, index_hash, pins, graph, review_path, root / "reviewed")
+        assert final["all_unadmitted_reviewed"]
+        assert final["dispositions"] == {
+            "graph_admitted": 1, "historical_exclusion": 0, "explained": 1,
+            "open_reviewed": 1, "open_unreviewed": 0, "open_review_conflict": 0,
+        }
+        ledger = (root / "reviewed" / "index-entries.jsonl").read_text(encoding="utf-8").splitlines()
+        assert [json.loads(row)["entry"] for row in ledger] == [0x401000, 0x401002, 0x401010]
+
+        review([records[0], dict(records[1], disposition="explained")])
+        conflict = audit_graph_index(image, index, index_hash, pins, graph, review_path, root / "conflict")
+        assert not conflict["all_unadmitted_reviewed"]
+        assert conflict["dispositions"]["open_review_conflict"] == 1
+
+        review([dict(records[0], entry=0x401000)])
+        try:
+            audit_graph_index(image, index, index_hash, pins, graph, review_path, root / "stale")
+        except ValueError as error:
+            assert "unique unadmitted" in str(error)
+        else:
+            raise AssertionError("stale review of an admitted entry passed the gate")
+        review([dict(records[1], blocked_by=[0x401000])])
+        try:
+            audit_graph_index(image, index, index_hash, pins, graph, review_path, root / "invalid-blocker")
+        except ValueError as error:
+            assert "invalid blocked_by" in str(error)
+        else:
+            raise AssertionError("admitted entry was accepted as an open blocker")
+        review(records)
+        witness.write_text("changed", encoding="ascii")
+        try:
+            audit_graph_index(image, index, index_hash, pins, graph, review_path, root / "tampered")
+        except ValueError as error:
+            assert "evidence digest changed" in str(error)
+        else:
+            raise AssertionError("changed review evidence passed its digest check")
+
+
+def check_trial_flags():
+    decoder = Cs(CS_ARCH_X86, CS_MODE_32)
+    decoder.detail = True
+    body = bytes.fromhex("25ff000000 7206 7504 7404 cf 90 c3 90 c3")
+    instructions = {instruction.address: instruction for instruction in decoder.disasm(body, 0x1000)}
+    graph = {
+        0x1000: [(0x1000, 0x1005, 0)],
+        0x1005: [(0x1005, 0x100d, 1), (0x1005, 0x1007, 2)],
+        0x1007: [(0x1007, 0x100d, 1), (0x1007, 0x1009, 2)],
+        0x1009: [(0x1009, 0x100f, 1), (0x1009, 0x100b, 2)],
+    }
+
+    def outgoing(pc):
+        return graph.get(pc, [])
+
+    def cuts(ingress):
+        states = infer_flags(ingress, outgoing, instructions.get)
+        return {
+            (source, target, kind) for pc, flags in states.items() for source, target, kind in outgoing(pc)
+            if transfer(instructions[pc], target, kind, flags) is None
+        }
+
+    assert 0x100b in reach([0x1000], outgoing)
+    assert cuts([0x1000]) == {(0x1005, 0x100d, 1), (0x1009, 0x100b, 2)}
+    assert 0x100b not in reach([0x1000], outgoing, cuts([0x1000]))
+    assert cuts([0x1000, 0x1009]) == {(0x1005, 0x100d, 1)}
+    assert not cuts([0x1000, 0x1005, 0x1009])
+    call = next(decoder.disasm(bytes.fromhex("e805000000"), 0x2000))
+    assert transfer(call, 0x2005, 3, (False, True, False)) == UNKNOWN
+
+
+def check_return_slot():
+    decoder = Cs(CS_ARCH_X86, CS_MODE_32)
+    decoder.detail = True
+    instructions = {insn.address: insn for insn in decoder.disasm(
+        bytes.fromhex("8f4424fc 53 6812345678 c3"), 0x401000)}
+    report = return_slot_prefix(0x401000, 0x402005, instructions.get)
+    first, second, third = report["steps"]
+    assert first["esp_after"] == 4 and first["written_stack_offset"] == 0
+    assert first["original_slot"] == {"kind": "saved-continuation", "address": 0x402005}
+    assert second["esp_after"] == 0 and second["written_stack_offset"] == 0
+    assert second["original_slot"] == {"kind": "incoming-register", "register": "ebx"}
+    assert third["esp_after"] == -4 and third["written_stack_offset"] == -4
+
+    class Incoming:
+        def __init__(self, *rows):
+            self.rows = rows
+
+        def incoming_for(self, targets):
+            return {pc: list(self.rows) for pc in targets}
+
+    fallthrough = {"site_va": 0x401005, "graph_edge_kind": 0}
+    proof = explicit_return_targets(instructions, Incoming(fallthrough), set(), instructions.get)
+    assert proof["return_instruction_count"] == 1
+    assert proof["explicit_targets"][0]["target"] == 0x78563412
+    assert not explicit_return_targets(instructions, Incoming(fallthrough), {0x40100a},
+                                       instructions.get)["explicit_targets"]
+    alternate = {"site_va": 0x401003, "graph_edge_kind": 5}
+    assert not explicit_return_targets(instructions, Incoming(fallthrough, alternate), set(),
+                                       instructions.get)["explicit_targets"]
+
+
+def check_ingress_attribution():
+    incoming = {
+        1: [],
+        2: [{"site_va": 99, "graph_edge_kind": 4}],
+        3: [],
+        10: [{"site_va": 1, "graph_edge_kind": 0}, {"site_va": 2, "graph_edge_kind": 5}],
+        11: [{"site_va": 3, "graph_edge_kind": 3}],
+    }
+    sources = {1: [{"source": 0, "kind": "function_candidate"}],
+               3: [{"source": 0, "kind": "explicit_seed"}]}
+    report = attribute_blockers([1, 2, 3], incoming, incoming.keys(), {10, 11}, set(), sources,
+                                lambda pc: pc == 99)
+    rows = report["contributing_ingresses"]
+    assert [row["entry"] for row in rows] == [3, 2, 1]
+    assert rows[1]["attribution"] == "edge-from-accepted-boundary"
+    assert rows[1]["example_path"] == [(2, 10, 5)]
+    assert rows[2]["attribution"] == "discovery-candidate"
+    assert {"blockers": [10], "ingresses": [1, 2]} in report["shared_blocker_sets"]
+
+    omitted = attribute_blockers([1, 2, 3], incoming, incoming.keys() - {11}, {10, 11},
+                                 {(3, 11, 3)}, sources, lambda pc: pc == 99)
+    assert [row["entry"] for row in omitted["contributing_ingresses"]] == [2, 1]
+    assert omitted["shared_blocker_sets"] == [{"blockers": [10], "ingresses": [1, 2]}]
+
+    incoming[1] = [{"site_va": 98, "graph_edge_kind": 0}]
+    sources[98] = [{"source": 100, "kind": "linear_prologue_candidate"}]
+    report = attribute_blockers([1, 2, 3], incoming, incoming.keys(), {10, 11}, set(),
+                                sources, lambda pc: pc == 99, {98: []})
+    assert report["trial_prologue_deferral_candidates"] == [98]
+    report = attribute_blockers([1, 2, 3], incoming, incoming.keys(), {10, 11}, set(),
+                                sources, lambda pc: pc == 99, {98: [{"site_va": 6}]})
+    assert not report["trial_prologue_deferral_candidates"]
+
+
+
 def check_ctest(ctest):
     with TemporaryDirectory(prefix="w2w-ctest-policy-") as tmp:
         build = Path(tmp)
@@ -179,8 +372,12 @@ def main():
     check_receipts()
     check_initializer_order()
     check_cache_dependencies()
+    check_graph_index()
+    check_trial_flags()
+    check_return_slot()
+    check_ingress_attribution()
     check_ctest(args.ctest)
-    print("Checkpoint receipts, initializer order, cache, recipe and labelled Verification Mode contracts passed.")
+    print("Checkpoint receipts, initializer order, cache, recipe, graph-index and labelled Verification Mode contracts passed.")
 
 
 if __name__ == "__main__":

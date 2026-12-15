@@ -160,6 +160,67 @@ target outside that set. Summary reports include counts and address lists for
 unproved singletons and conflicts so large batches can be dispositioned without
 silently promoting trace consensus to a closed-world target claim.
 
+### Verify a full pinned graph
+
+```sh
+win2win graph-export input.exe fresh-graph --seed-file seeds.txt \
+  --discover-data-tables --discover-rtti --discover-prologues \
+  --max-instructions 6500000 --module helper.dll
+python tools/source-reconstruction/verify_graph_export.py graph-pins.json fresh-graph
+```
+
+Use the original seed list, discovery flags, instruction budget, and module list.
+Graph export analyzes PE files offline and writes to a new directory. It rejects
+missing explicit seeds and budget exhaustion before writing the streams.
+The manifest records each analyzed image hash and base, the discovery options,
+diagnostics, and edge kinds outside the legacy pinned format.
+
+The pin file contains a `directory` and a `sha256` object keyed by
+`pcs.u32le`, `edges.u32le`, and `switches.u32le`. Relative directories
+resolve from the pin file. The verifier emits JSON with exact added and removed
+record counts and sample addresses on a mismatch. When the archived directory
+contains a graph export manifest, it also checks image and discovery provenance.
+Exit code 3 indicates a graph or manifest mismatch. The graph verifies static
+discovery, including recovered targets. Dispatch and functional behavior use
+separate checks.
+
+### Diagnose a rejected trial
+
+Export the accepted graph and an isolated trial with the same discovery
+options. Add only the candidate entry to the trial seed list. Run the indirect
+batch verifier with those same seeds, then analyze its report.
+
+```sh
+python tools/source-reconstruction/audit_trial_frontier.py \
+  --image input.exe --pins graph-pins.json --accepted accepted-graph \
+  --trial trial-graph --gate rejected-trial.json --entry 0x401000
+```
+
+The diagnostic walks new boundaries, stopping at the accepted graph. It
+propagates known carry, zero, and overflow flags through supported
+instructions and merges conflicting facts at joins. It starts with unknown
+flags at graph roots and candidates from `ingress.u32le` and at other
+recorded outside predecessors. Calls and assumed continuations clear flag
+facts. The report lists contradictory branch records, residual unliftable
+instructions with paths, and trial instructions that overlap lost pinned
+boundaries. It also records incoming edges to the competing instructions
+and accepted edges from retained predecessors. The diagnostic leaves the graph and gate result intact.
+Use `--continuation CALL_VA:RESUME_VA` to check which remaining blockers
+depend on a recorded call continuation. The report gives the original
+return-slot writes in the callee's linear push/pop prefix and lists direct
+`push immediate; ret` transfers with a unique recorded predecessor. The
+hypothetical omission is reported separately from the accepted graph and
+does not prove that a callee cannot return to that address.
+The report attributes residual blockers to recorded ingress addresses and
+groups ingresses that reach the same blocker set. Current graph exports
+record each ingress's origin, including roots, function candidates, and
+discovery references. Edges from outside the trial region are listed
+separately, with the source's accepted boundary status. These paths remain
+static evidence for review.
+The report lists trial-only linear-prologue guesses with no recorded incoming
+flow as candidates for a separate `--defer-prologue-file` trial. It does not
+defer those guesses itself.
+
 ### Verify an indirect recovery batch
 
 ```sh
@@ -177,7 +238,13 @@ addresses as protected in addition to `--protected-pc-file`. Pass `--module`
 to include supplied helper images in both graphs.
 
 The verifier checks direct and indirect edges, existing switch pairs, explicit
-roots, diagnostics, and translation of newly admitted instructions. It permits
+roots, diagnostics, and translation of newly admitted instructions.
+For a report-only isolation trial, `--exclude-new-prologue-file` skips
+specified addresses only when the linear prologue scan tries them. It rejects
+existing baseline boundaries, protected PCs, and explicit trial roots.
+Ordinary discovery can still admit a listed address, and the report records
+whether the guess was skipped and whether the address was admitted.
+The option is unavailable to `project`. It permits
 retirement only when an overlapping new instruction displaces a boundary
 reachable solely through a linear-prologue guess and the boundary has no
 independent or protected evidence. It returns 3 when the trial fails the gate.

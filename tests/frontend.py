@@ -2,6 +2,7 @@ from __future__ import annotations
 import json
 import hashlib
 import pathlib
+import struct
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,108 @@ class Frontend(unittest.TestCase):
         return result
     def cfg(self,code,*args):
         return json.loads(self.invoke('cfg',make_pe(bytes.fromhex(code)),*args).stdout)
+    def test_prologue_exclusion_is_trial_only_and_preserves_direct_entries(self):
+        code = bytes.fromhex('c3').ljust(0x10, bytes([0xcc]))
+        code += bytes.fromhex('e911000000')
+        code = code.ljust(0x26, bytes([0xcc])) + bytes.fromhex('fac3')
+        code = code.ljust(0x35, bytes([0xcc])) + bytes.fromhex('e9d6ffffff')
+        image = make_pe(code)
+        seeds = self.path / 'trial-seeds.txt'
+        seeds.write_text('0x401026\n', encoding='ascii')
+        excluded = self.path / 'excluded.txt'
+        excluded.write_text('0x401010\n', encoding='ascii')
+        result = self.invoke('verify-indirect-batch', image, '--trial-seed-file', seeds,
+                             '--exclude-new-prologue-file', excluded, expected=3)
+        report = json.loads(result.stdout)
+        self.assertEqual(report['trial_prologue_exclusions'], [
+            {'pc': 0x401010, 'skipped_guess': True, 'admitted': False},
+        ])
+        self.assertEqual(report['lost_boundaries'], [])
+        self.assertEqual(report['unliftable_new_boundaries'], [0x401026])
+
+        seeds.write_text('0x401026\n0x401035\n', encoding='ascii')
+        result = self.invoke('verify-indirect-batch', image, '--trial-seed-file', seeds,
+                             '--exclude-new-prologue-file', excluded, expected=3)
+        report = json.loads(result.stdout)
+        self.assertEqual(report['trial_prologue_exclusions'], [
+            {'pc': 0x401010, 'skipped_guess': False, 'admitted': True},
+        ])
+        self.assertEqual(report['lost_boundaries'], [])
+
+        output = self.path / 'project'
+        self.invoke('project', image, output, '--exclude-new-prologue-file', excluded, expected=1)
+        self.assertFalse(output.exists())
+        excluded.write_text('0x401000\n', encoding='ascii')
+        protected = self.invoke('verify-indirect-batch', image, '--trial-seed-file', seeds,
+                                '--exclude-new-prologue-file', excluded, expected=1)
+        self.assertIn('cannot exclude an existing boundary or protected entry', protected.stderr)
+
+    def test_full_graph_export_and_pin_gate(self):
+        image = make_pe(bytes.fromhex('31c0 7401 40 c3'))
+        reference = self.path / 'reference'
+        candidate = self.path / 'candidate'
+        self.invoke('graph-export', image, reference)
+        self.invoke('graph-export', image, candidate)
+        self.assertEqual((reference / 'pcs.u32le').read_bytes(),
+                         struct.pack('<4I', 0x401000, 0x401002, 0x401004, 0x401005))
+        expected_edges = [
+            (0x401000, 0x401002, 0), (0x401002, 0x401004, 2), (0x401002, 0x401005, 1),
+            (0x401004, 0x401005, 0), (0x401005, 0, 18),
+        ]
+        self.assertEqual(list(struct.iter_unpack('<III', (reference / 'edges.u32le').read_bytes())),
+                         expected_edges)
+        self.assertEqual((reference / 'switches.u32le').read_bytes(), b'')
+        ingress = (reference / 'ingress.u32le').read_bytes()
+        manifest = json.loads((reference / 'graph-manifest.json').read_text(encoding='utf-8'))
+        self.assertIn((0x401000,), list(struct.iter_unpack('<I', ingress)))
+        self.assertEqual(manifest['ingress']['sha256'], hashlib.sha256(ingress).hexdigest())
+        provenance = (reference / 'ingress-provenance.u32le').read_bytes()
+        kinds = manifest['ingress_provenance']['kinds']
+        self.assertEqual(manifest['ingress_provenance']['sha256'], hashlib.sha256(provenance).hexdigest())
+        self.assertIn((0x401000, 0, kinds.index('image_root')), list(struct.iter_unpack('<III', provenance)))
+
+
+        names = ('pcs.u32le', 'edges.u32le', 'switches.u32le')
+        pins = self.path / 'pins.json'
+        pins.write_text(json.dumps({
+            'directory': reference.name,
+            'sha256': {name: hashlib.sha256((reference / name).read_bytes()).hexdigest() for name in names},
+        }), encoding='utf-8')
+        verifier = pathlib.Path(__file__).resolve().parents[1] / 'tools/source-reconstruction/verify_graph_export.py'
+        def verify(path):
+            return subprocess.run([sys.executable, '-B', str(verifier), str(pins), str(path)],
+                                  capture_output=True, text=True, timeout=20)
+        report = verify(candidate)
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertTrue(json.loads(report.stdout)['matches'])
+
+        different_image = self.path / 'different-image'
+        self.invoke('graph-export', make_pe(bytes.fromhex('31c0 7401 40 c3'), b'changed'), different_image)
+        report = verify(different_image)
+        self.assertEqual(report.returncode, 3, report.stderr)
+        diff = json.loads(report.stdout)
+        self.assertEqual(diff['manifest_mismatches'], ['images'])
+        self.assertTrue(all(stream['matches'] for stream in diff['streams'].values()))
+
+        other = self.path / 'other'
+        self.invoke('graph-export', make_pe(bytes.fromhex('c3')), other)
+        report = verify(other)
+        self.assertEqual(report.returncode, 3, report.stderr)
+        diff = json.loads(report.stdout)
+        self.assertIn('images', diff['manifest_mismatches'])
+        self.assertEqual(diff['streams']['pcs.u32le']['removed'], 3)
+        self.assertEqual(diff['streams']['edges.u32le']['removed'], 5)
+        self.assertEqual(diff['streams']['edges.u32le']['added_sample'], [[0x401000, 0, 18]])
+
+        self.invoke('graph-export', image, reference, expected=1)
+        self.assertEqual(verify(candidate).returncode, 0)
+        partial = self.path / 'partial'
+        self.invoke('graph-export', image, partial, '--max-instructions', '1', expected=1)
+        self.assertFalse(partial.exists())
+        missing = self.path / 'missing'
+        self.invoke('graph-export', image, missing, '--seed', '0x400000', expected=1)
+        self.assertFalse(missing.exists())
+
     def test_explain_indirect_paths_spill_and_archive(self):
         # Two predecessors store distinct receivers in a slot above the saved EBX.
         # Both converge through a reload and two vtable loads before the indirect call.

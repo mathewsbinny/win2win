@@ -105,12 +105,14 @@ struct Graph {
     std::vector<Address> jump_table_candidates;
     std::vector<JumpTable> recovered_tables;
     std::map<Address,DecodeConflict> switch_conflicts;
+    std::set<Address> skipped_prologue_guesses;
     bool budget_exhausted{};
     std::string json(const Image& image) const;
 };
 Graph discover(const Image& image, Address entry, std::size_t budget=1000000, bool include_image_roots=true,const std::set<Address>& extra_roots={},bool discover_object_tables=false,bool discover_data_tables=false,bool discover_rtti=false,bool discover_prologues=false,
                const std::set<Address>* explain_switches=nullptr,
-               const std::set<Address>* defer_prologues=nullptr);
+               const std::set<Address>* defer_prologues=nullptr,
+               const std::set<Address>* exclude_prologues=nullptr);
 std::string emit_cpp(const Graph& graph, const std::string& name="recompiled",bool partial=false);
 struct CoverageImage {
     std::string name,sha256;

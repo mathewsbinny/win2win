@@ -1,3 +1,4 @@
+#include "graph_export.hpp"
 #include "win2win/core.hpp"
 #include "win2win/hash.hpp"
 #include "win2win/indirect.hpp"
@@ -366,21 +367,32 @@ int main(int argc,char** argv) {
         if(_setmode(_fileno(stdout),_O_BINARY)==-1)throw std::runtime_error("cannot set binary stdout");
 #endif
         if(argc==2 && std::string(argv[1])=="--version"){std::cout<<"Win2Win 0.2.0-runtime-experimental (Zydis 4.1.1)\n";return 0;}
-        if(argc<3){std::cerr<<"usage: win2win analyze|cfg|lift|dump-image|coverage|imports|preflight|explain-indirect|verify-indirect-batch|project <input.exe> [output] [--entry 0xVA] [--max-instructions N] [--name identifier] [--entry-only] [--discover-object-tables] [--seed 0xVA] [--seed-file path] [--hot-block 0xVA] [--fast-x87-entry 0xVA] [--incremental-layout] [--refresh-project] [--trap-unsupported] [--module helper.dll]\n       win2win explain-indirect <input.exe> [output] --site 0xVA [--site-file path] [--indirect-observations path] [--summary] [--prove-literals] [--deep]\n       win2win verify-indirect-batch <input.exe> [output] [--defer-prologue-file path] [--trial-seed-file path] [--protected-pc-file path]\n       win2win project <input.exe> <output> [indirect batch options]\n";return 2;}
+        if(argc<3){std::cerr<<"usage: win2win analyze|cfg|graph-export|lift|dump-image|coverage|imports|preflight|explain-indirect|verify-indirect-batch|project <input.exe> [output] [--entry 0xVA] [--max-instructions N] [--name identifier] [--entry-only] [--discover-object-tables] [--seed 0xVA] [--seed-file path] [--hot-block 0xVA] [--fast-x87-entry 0xVA] [--incremental-layout] [--refresh-project] [--trap-unsupported] [--module helper.dll]\n       win2win explain-indirect <input.exe> [output] --site 0xVA [--site-file path] [--indirect-observations path] [--summary] [--prove-literals] [--deep]\n       win2win verify-indirect-batch <input.exe> [output] [--defer-prologue-file path] [--exclude-new-prologue-file path] [--trial-seed-file path] [--protected-pc-file path]\n       win2win project <input.exe> <output> [indirect batch options]\n";return 2;}
         const std::string command=argv[1];
-        if(command!="analyze" && command!="cfg" && command!="lift" && command!="dump-image" && command!="coverage" && command!="imports" && command!="preflight" && command!="explain-indirect" && command!="verify-indirect-batch" && command!="project")throw std::runtime_error("unknown command");
+        const bool graph_export=command=="graph-export";
+        if(!graph_export && command!="analyze" && command!="cfg" && command!="lift" && command!="dump-image" && command!="coverage" && command!="imports" && command!="preflight" && command!="explain-indirect" && command!="verify-indirect-batch" && command!="project")throw std::runtime_error("unknown command");
         const auto image=wr::Image::load(argv[2]);auto entry=image.entry;std::uint32_t budget=(command=="explain-indirect" || command=="verify-indirect-batch")?6500000:1000000;bool image_roots=true,partial=false,object_tables=false,data_tables=false,rtti_tables=false,prologues=false;
         wr::EmitProjectOptions project_options{};
         std::string output,name="recompiled";std::set<wr::Address> seeds,hot_entries;
         std::vector<std::filesystem::path> module_paths;
         std::set<std::string> com_requests;
-        std::set<wr::Address> indirect_sites,defer_prologues,trial_seeds,protected_pcs;
+        std::set<wr::Address> indirect_sites,defer_prologues,exclude_prologues,trial_seeds,protected_pcs;
         std::vector<std::filesystem::path> report_inputs;
         std::string observation_path;
         bool indirect_summary=false, prove_literals=false, indirect_deep=false;
         bool verify_batch=command=="verify-indirect-batch";
         for(int n=3;n<argc;++n) {
             const std::string arg=argv[n];
+            if(arg=="--exclude-new-prologue-file") {
+                if(command!="verify-indirect-batch")
+                    throw std::runtime_error("--exclude-new-prologue-file requires verify-indirect-batch");
+                if(++n>=argc || std::string_view(argv[n]).starts_with("--"))
+                    throw std::runtime_error("option requires a value: "+arg);
+                report_inputs.emplace_back(argv[n]);
+                load_seed_file(argv[n],exclude_prologues);
+                if(exclude_prologues.empty())throw std::runtime_error("prologue exclusion file is empty");
+                continue;
+            }
             if((verify_batch || command=="project") &&
                (arg=="--trial-seed-file" || arg=="--defer-prologue-file" || arg=="--protected-pc-file" ||
                 arg=="--indirect-observations")) {
@@ -484,6 +496,8 @@ int main(int argc,char** argv) {
             } else if(arg.starts_with("--"))throw std::runtime_error("unknown option: "+arg);
             else if(output.empty())output=arg;else throw std::runtime_error("unexpected argument: "+arg);
         }
+        if(graph_export && (output.empty() || std::filesystem::exists(output)))
+            throw std::runtime_error("graph-export requires a new output directory");
         if(!output.empty()) {
             const auto out=std::filesystem::weakly_canonical(output);
             const auto aliases=[&](const std::filesystem::path& input) {
@@ -498,15 +512,15 @@ int main(int argc,char** argv) {
                 throw std::runtime_error("refusing to overwrite an indirect analysis input");
         }
         if(!module_paths.empty() && command!="project" && command!="coverage" && command!="imports" && command!="preflight" &&
-           command!="verify-indirect-batch")
-            throw std::runtime_error("--module requires project, coverage, imports, preflight, or verify-indirect-batch");
+           command!="verify-indirect-batch" && !graph_export)
+            throw std::runtime_error("--module requires project, graph-export, coverage, imports, preflight, or verify-indirect-batch");
         if(command=="dump-image") {
             if(output.empty())throw std::runtime_error("dump-image needs an output path");
             const auto bytes=image.mapped();wr::write_file(output,std::string(reinterpret_cast<const char*>(bytes.data()),bytes.size()));return 0;
         }
         if(command=="analyze") {const auto text=image.json()+"\n";write_report(output,text);return 0;}
         if(command=="project" && output.empty())throw std::runtime_error("project requires an output directory");
-        const auto modules=wr::plan_module_images(image,module_paths,command!="preflight");
+        const auto modules=wr::plan_module_images(image,module_paths,command!="preflight" && !graph_export);
         if(command=="imports" || command=="preflight") {
             write_report(output,import_report(image,modules,command=="preflight",com_requests));
             return 0;
@@ -524,25 +538,38 @@ int main(int argc,char** argv) {
                     protected_pcs.insert(observation.target);
                 }
             }
-            const auto scan=[&](const std::set<wr::Address>& roots,const std::set<wr::Address>* deferred) {
+            const bool scan_prologues=prologues || !defer_prologues.empty() || !exclude_prologues.empty();
+            const auto scan=[&](const std::set<wr::Address>& roots,const std::set<wr::Address>* deferred,
+                                const std::set<wr::Address>* excluded) {
                 auto primary=roots;
                 for(const auto& module:modules) {
                     const auto base=module.image.base;
                     primary.erase(primary.lower_bound(base),primary.lower_bound(base+module.image.size));
                 }
                 auto graph=wr::discover(image,entry,budget,image_roots,primary,object_tables,data_tables,rtti_tables,
-                                        prologues || !defer_prologues.empty(),nullptr,deferred);
+                                        scan_prologues,nullptr,deferred,excluded);
                 std::vector<wr::CoverageImage> analyzed_modules;
                 discover_modules(graph,modules,budget,object_tables,roots,&analyzed_modules,data_tables,rtti_tables,
-                                 prologues || !defer_prologues.empty(),true);
+                                 scan_prologues,true);
                 return graph;
             };
             wr::BatchStrings strings;
-            const auto baseline=wr::capture_indirect_ledger(scan(seeds,nullptr),strings);
+            const auto baseline=wr::capture_indirect_ledger(scan(seeds,nullptr,nullptr),strings);
+            if(!exclude_prologues.empty() && baseline.budget_exhausted)
+                throw std::runtime_error("cannot exclude guesses without a complete baseline scan");
             trial_seeds.insert(seeds.begin(),seeds.end());
-            auto trial=scan(trial_seeds,&defer_prologues);
+            for(const auto pc:exclude_prologues) {
+                if(image.code(pc).empty())
+                    throw std::runtime_error("prologue exclusion is outside primary image code: "+wr::hex(pc));
+                if(trial_seeds.contains(pc) || protected_pcs.contains(pc) || baseline.roots.contains(pc) ||
+                   std::ranges::binary_search(baseline.instructions,pc,{},&wr::BatchInstruction::pc))
+                    throw std::runtime_error("cannot exclude an existing boundary or protected entry: "+wr::hex(pc));
+                if(defer_prologues.contains(pc))
+                    throw std::runtime_error("cannot both defer and exclude a prologue guess: "+wr::hex(pc));
+            }
+            auto trial=scan(trial_seeds,&defer_prologues,&exclude_prologues);
             const auto report=wr::verify_indirect_batch(baseline,trial,strings,protected_pcs,trial_seeds,
-                                                         wr::sha256(image.bytes));
+                                                         wr::sha256(image.bytes),exclude_prologues);
             if(command=="verify-indirect-batch") {
                 write_report(output,report.report);
                 return report.accepted?0:3;
@@ -564,6 +591,14 @@ int main(int argc,char** argv) {
         if(command=="explain-indirect") {
             write_report(output,wr::indirect_report(image,g,indirect_sites,observations,indirect_summary,prove_literals,indirect_deep));
             return g.budget_exhausted?3:0;
+        }
+        if(graph_export) {
+            std::vector<wr::CoverageImage> images{
+                {wr::pe_module_name(argv[2]),wr::sha256(image.bytes),image.base,image.size,
+                 false,true,g.budget_exhausted}};
+            discover_modules(g,modules,budget,object_tables,seeds,&images,data_tables,rtti_tables,prologues,true);
+            wr::export_graph(g,images,seeds,{budget,image_roots,object_tables,data_tables,rtti_tables,prologues},output);
+            return 0;
         }
         if(command=="coverage") {
             std::vector<wr::CoverageImage> images{

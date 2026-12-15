@@ -1493,7 +1493,8 @@ static void discard_switch_data(const Image& image,Graph& graph,const std::set<A
 }
 
 Graph discover(const Image& image,Address entry,std::size_t budget,bool include_image_roots,const std::set<Address>& extra_roots,bool discover_object_tables,bool discover_data_tables,bool discover_rtti,bool discover_prologues,
-               const std::set<Address>* explain_switches,const std::set<Address>* defer_prologues) {
+               const std::set<Address>* explain_switches,const std::set<Address>* defer_prologues,
+               const std::set<Address>* exclude_prologues) {
     if (image.code(entry).empty()) throw std::runtime_error("seed is not file-backed executable code: "+hex(entry));
     if(!budget)throw std::runtime_error("instruction budget must be positive");
     Graph g;g.entry=entry;g.roots.insert(entry);
@@ -1985,6 +1986,10 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
         prologues_scanned=true;
         for(const auto target:linear_prologue_targets(image,g)) {
             if(g.instructions.size()>=budget)break;
+            if(exclude_prologues && exclude_prologues->contains(target)) {
+                g.skipped_prologue_guesses.insert(target);
+                continue;
+            }
             if(defer_prologues && defer_prologues->contains(target)) {
                 deferred_prologues.push_back(target);
                 continue;

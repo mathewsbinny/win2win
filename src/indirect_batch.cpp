@@ -137,7 +137,8 @@ BatchLedger capture_indirect_ledger(const Graph& graph,BatchStrings& strings) {
 
 BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& trial,
                                        BatchStrings& strings,const std::set<Address>& protected_pcs,
-                                       const std::set<Address>& requested_roots,std::string_view input_sha256) {
+                                       const std::set<Address>& requested_roots,std::string_view input_sha256,
+                                       const std::set<Address>& excluded_prologues) {
     const auto after=capture_indirect_ledger(trial,strings);
     const auto prologue=intern(strings,"linear_prologue_candidate");
     const auto call_indirect=intern(strings,"call_indirect");
@@ -283,6 +284,18 @@ BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& t
            <<",\"instruction\":"<<quote(instruction.text)<<'}';
     }
     out<<']';
+    if(!excluded_prologues.empty()) {
+        out<<",\"trial_prologue_exclusions\":[";
+        bool first=true;
+        for(const auto pc:excluded_prologues) {
+            if(!first)out<<',';
+            first=false;
+            out<<"{\"pc\":"<<pc<<",\"skipped_guess\":"
+               <<(trial.skipped_prologue_guesses.contains(pc)?"true":"false")
+               <<",\"admitted\":"<<(admitted(after,pc)?"true":"false")<<'}';
+        }
+        out<<']';
+    }
     out<<"}\n";
     return {accepted,out.str()};
 }
