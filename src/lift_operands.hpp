@@ -1,10 +1,28 @@
 #pragma once
 
 #include "win2win/core.hpp"
+#include "x86_operands.hpp"
+#include <variant>
 
 namespace wr::lift_operands {
 
 enum class AddressUse { memory_access, effective_address };
+
+struct MemoryOperand {
+    x86_operands::EffectiveAddress address;
+    unsigned width;
+};
+using ScalarOperand = std::variant<x86_operands::Register, std::uint32_t, MemoryOperand>;
+using Destination = std::variant<x86_operands::Register, MemoryOperand>;
+
+ScalarOperand lower_read(const Instruction& instruction, const ZydisDecodedOperand& operand);
+Destination lower_write(const Instruction& instruction, const ZydisDecodedOperand& operand);
+std::string render_read(const ScalarOperand& operand);
+std::string render_write(const Destination& operand, const std::string& value,
+                         const std::string& state = "s");
+std::string render_address(const x86_operands::EffectiveAddress& address,
+                           AddressUse use = AddressUse::memory_access, const std::string& state = "s");
+
 
 inline std::string number(std::uint32_t value) { return hex(value) + "u"; }
 std::string address(const Instruction& instruction, const ZydisDecodedOperand& operand,

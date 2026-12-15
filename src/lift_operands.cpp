@@ -1,8 +1,6 @@
 #include "lift_operands.hpp"
-#include "x86_operands.hpp"
 
 #include <stdexcept>
-#include <variant>
 
 namespace wr::lift_operands {
 namespace {
@@ -11,14 +9,6 @@ using x86_operands::AddressWidth;
 using x86_operands::EffectiveAddress;
 using x86_operands::Register;
 using x86_operands::SegmentOverride;
-
-struct MemoryOperand {
-    EffectiveAddress address;
-    unsigned width;
-};
-
-using ScalarOperand = std::variant<Register, std::uint32_t, MemoryOperand>;
-using Destination = std::variant<Register, MemoryOperand>;
 
 Register reginfo(ZydisRegister r) {
     if (const auto reg = x86_operands::decode_register(r)) return *reg;
@@ -36,6 +26,8 @@ EffectiveAddress lower_address(const Instruction& instruction, const ZydisDecode
 bool scalar_memory_width(unsigned width) {
     return width == 8 || width == 16 || width == 32;
 }
+
+} // namespace
 
 ScalarOperand lower_read(const Instruction& instruction, const ZydisDecodedOperand& operand) {
     switch (operand.type) {
@@ -76,15 +68,16 @@ std::string render_address(const EffectiveAddress& address, AddressUse use, cons
     return result;
 }
 
-} // namespace
-
 std::string address(const Instruction& instruction, const ZydisDecodedOperand& operand,
                     AddressUse use, const std::string& state) {
     return render_address(lower_address(instruction, operand), use, state);
 }
 
 std::string read(const Instruction& instruction, const ZydisDecodedOperand& operand) {
-    const auto lowered = lower_read(instruction, operand);
+    return render_read(lower_read(instruction, operand));
+}
+
+std::string render_read(const ScalarOperand& lowered) {
     if (const auto* reg = std::get_if<Register>(&lowered)) return render_register(*reg, "s");
     if (const auto* value = std::get_if<std::uint32_t>(&lowered)) return number(*value);
     const auto& memory = std::get<MemoryOperand>(lowered);
@@ -94,7 +87,10 @@ std::string read(const Instruction& instruction, const ZydisDecodedOperand& oper
 
 std::string write(const Instruction& instruction, const ZydisDecodedOperand& operand,
                   const std::string& value, const std::string& state) {
-    const auto lowered = lower_write(instruction, operand);
+    return render_write(lower_write(instruction, operand), value, state);
+}
+
+std::string render_write(const Destination& lowered, const std::string& value, const std::string& state) {
     if (const auto* reg = std::get_if<Register>(&lowered))
         return "wr::set_reg(" + state + "," + std::to_string(reg->index) + "," + value + "," +
             std::to_string(reg->width) + "," + std::to_string(reg->shift) + ");";

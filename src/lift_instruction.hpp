@@ -1,6 +1,6 @@
 #pragma once
 
-#include "win2win/core.hpp"
+#include "lift_scalar_alu.hpp"
 
 namespace wr::lift_instruction {
 
@@ -28,6 +28,7 @@ struct LoweredInstruction {
     std::string code;
     std::optional<BranchCondition> branch;
     std::optional<StringOperation> string_operation;
+    std::optional<lift_scalar_alu::AluInstruction> scalar_alu;
     bool needs_full_cpu{};
     bool may_fault{};
     bool uses_fast_x87{};

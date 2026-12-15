@@ -325,54 +325,8 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
     if(op==ZYDIS_MNEMONIC_CLC)return "s.flags&=~wr::CF;s.defined_flags|=wr::CF;";
     if(op==ZYDIS_MNEMONIC_STC)return "s.flags|=wr::CF;s.defined_flags|=wr::CF;";
     if(op==ZYDIS_MNEMONIC_CMC)return "s.flags^=wr::CF;";
-    std::string operation;
-    bool store=true;
-    const bool stage_flags=!skip_flags && d.type==ZYDIS_OPERAND_TYPE_MEMORY && op!=ZYDIS_MNEMONIC_CMP && op!=ZYDIS_MNEMONIC_TEST;
-    const std::string st=stage_flags?"f":"s";
-    if(skip_flags && !(i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK)) {
-        switch(op) {
-        case ZYDIS_MNEMONIC_ADD:operation="a+b";break;
-        case ZYDIS_MNEMONIC_SUB:operation="a-b";break;
-        case ZYDIS_MNEMONIC_AND:operation="a&b";break;
-        case ZYDIS_MNEMONIC_OR:operation="a|b";break;
-        case ZYDIS_MNEMONIC_XOR:operation="a^b";break;
-        case ZYDIS_MNEMONIC_NEG:operation="0u-a";break;
-        case ZYDIS_MNEMONIC_INC:operation="a+1u";break;
-        case ZYDIS_MNEMONIC_DEC:operation="a-1u";break;
-        default:break;
-        }
-    }
-    if(operation.empty()) {
-        switch(op) {
-        case ZYDIS_MNEMONIC_ADD:operation="wr::add("+st+",a,b,"+width+")";break;
-        case ZYDIS_MNEMONIC_ADC:operation="wr::add("+st+",a,b,"+width+",s.flags&wr::CF)";break;
-        case ZYDIS_MNEMONIC_SUB:operation="wr::sub("+st+",a,b,"+width+")";break;
-        case ZYDIS_MNEMONIC_SBB:operation="wr::sub("+st+",a,b,"+width+",s.flags&wr::CF)";break;
-        case ZYDIS_MNEMONIC_CMP:operation="wr::sub("+st+",a,b,"+width+")";store=false;break;
-        case ZYDIS_MNEMONIC_AND:operation="wr::logic("+st+",a&b,"+width+")";break;
-        case ZYDIS_MNEMONIC_OR:operation="wr::logic("+st+",a|b,"+width+")";break;
-        case ZYDIS_MNEMONIC_XOR:operation="wr::logic("+st+",a^b,"+width+")";break;
-        case ZYDIS_MNEMONIC_TEST:operation="wr::logic("+st+",a&b,"+width+")";store=false;break;
-        case ZYDIS_MNEMONIC_NEG:operation="wr::sub("+st+",0,a,"+width+")";break;
-        case ZYDIS_MNEMONIC_INC:operation="wr::incdec("+st+",a,"+width+",false)";break;
-        case ZYDIS_MNEMONIC_DEC:operation="wr::incdec("+st+",a,"+width+",true)";break;
-        default:throw std::runtime_error("instruction semantics not implemented");
-        }
-    }
-    if((i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK) && d.type==ZYDIS_OPERAND_TYPE_MEMORY && store) {
-        std::string result="{auto at="+address(i,d)+";";
-        if(i.decoded.operand_count_visible>1)result+="auto b="+read(i,src)+";";
-        result+="wr::FlagState f{};(void)fm.atomic_rmw<"+width+">(at,[&](wr::U32 a){f={s.flags,s.defined_flags};return "+operation+";});s.flags=f.flags;s.defined_flags=f.defined_flags;}";
-        return result;
-    }
-    auto result="{auto a="+read(i,d)+";";
-    if(i.decoded.operand_count_visible>1)result+="auto b="+read(i,src)+";";
-    if(stage_flags)result+="wr::FlagState f{s.flags,s.defined_flags};";
-    result+="auto v="+operation+";";
-    result+=store?write(i,d,"v"):"(void)v;";
-    if(stage_flags)result+="s.flags=f.flags;s.defined_flags=f.defined_flags;";
-    result+="}";
-    return result;
+    lowered.scalar_alu=lift_scalar_alu::lower(i,skip_flags);
+    return {};
 }
 } // namespace
 
@@ -383,7 +337,7 @@ LoweredInstruction lower(const Instruction& i,bool skip_flags,bool fast_x87) {
     result.may_fault=i.decoded.mnemonic!=ZYDIS_MNEMONIC_LEA &&
         std::ranges::any_of(operands,[](const auto& operand){return operand.type==ZYDIS_OPERAND_TYPE_MEMORY;});
     result.code=translate_unlocked(i,skip_flags,fast_x87,result);
-    if(result.branch || result.string_operation)return result; // These encodings do not accept LOCK.
+    if(result.branch || result.string_operation || result.scalar_alu)return result;
     if(i.decoded.mnemonic==ZYDIS_MNEMONIC_CMPXCHG8B)return result; // the helper holds the memory lock
     if(i.decoded.mnemonic==ZYDIS_MNEMONIC_XCHG && (i.operands[0].type==ZYDIS_OPERAND_TYPE_MEMORY || i.operands[1].type==ZYDIS_OPERAND_TYPE_MEMORY))
         return result; // handled via Memory::atomic_xchg

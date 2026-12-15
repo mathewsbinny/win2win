@@ -57,7 +57,8 @@ void emit_non_branch_statement(std::ostream& out,const LoweredInstruction& lower
         out<<"wr::string_op(s,m,"<<static_cast<unsigned>(op->kind)<<','
            <<op->operand_width<<','<<op->address_width<<','
            <<static_cast<unsigned>(op->repeat)<<','<<static_cast<unsigned>(op->segment)<<",budget);";
-    } else out<<lowered.code;
+    } else if(lowered.scalar_alu)out<<lift_scalar_alu::render(*lowered.scalar_alu);
+    else out<<lowered.code;
 }
 void emit_lowered_statement(std::ostream& out,const Instruction& i,const LoweredInstruction& lowered) {
     if(lowered.branch) {
