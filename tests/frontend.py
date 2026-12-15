@@ -2003,6 +2003,36 @@ class Frontend(unittest.TestCase):
         self.assertIn('if(take_branch)', text)
         self.assertIn('wr::sub(s,a,b,8)', text)
 
+    def test_partial_flag_writes_must_collectively_replace_prior_flags(self):
+        # TEST clears CF and preserves raw AF. INC replaces AF and preserves CF.
+        for label, taken, optimized in (
+            ('complete', '85d2 42', True),
+            ('reads_replaced_carry', '85d2 11d2', True),
+            ('preserves_auxiliary_carry', '85d2 90', False),
+            ('preserves_carry', '42 90 90', False),
+        ):
+            with self.subTest(taken=taken):
+                code = bytes.fromhex(f'3cff 7404 85c9 41 c3 {taken} c3')
+                project = self.path / label
+                self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
+                            '--experimental-llvm-register-runs')
+                manifest = json.loads((project / 'manifest.json').read_text(encoding='utf-8'))
+                self.assertEqual(manifest['llvm_register_runs']['branch_groups'], int(optimized))
+                text = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+                compare = text.split('case 0x401000u:', 1)[1].split('case 0x401002u:', 1)[0]
+                self.assertIn('wr::sub(s,a,b,8)', compare)
+                self.assertEqual('completed+4u<=limit && budget>=3u' in compare, optimized)
+
+        # The same partial writes allow an earlier ADD to skip its flags
+        # inside a straight run, with the ordinary ADD kept at short stops.
+        code = bytes.fromhex('83c001 85c9 42 c3')
+        project = self.path / 'partial_flag_straight'
+        self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen')
+        text = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        first = text.split('case 0x401000u:', 1)[1].split('case 0x401003u:', 1)[0]
+        self.assertIn('auto v=a+b;', first)
+        self.assertIn('wr::add(s,a,b,32)', first)
+
     def test_experimental_llvm_register_run_supports_partial_registers(self):
         project = self.path / 'llvm_partial_regs'
         # mov cl,ah; add ah,0x7f; sub cl,1; neg ax; ret

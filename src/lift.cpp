@@ -80,27 +80,37 @@ void emit_lowered_statement(std::ostream& out,const Instruction& i,const Lowered
         out<<"s.eip=("<<render_branch_predicate(*lowered.branch)<<")?"<<number(*i.target)<<':'<<number(i.next())<<';';
     } else emit_non_branch_statement(out,lowered);
 }
-bool overwrites_status_flags(const Instruction& instruction) {
-    if(instruction.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK)return false;
+constexpr ZydisAccessedFlagsMask status_flags=
+    ZYDIS_CPUFLAG_CF|ZYDIS_CPUFLAG_PF|ZYDIS_CPUFLAG_AF|ZYDIS_CPUFLAG_ZF|ZYDIS_CPUFLAG_SF|ZYDIS_CPUFLAG_OF;
+constexpr auto logic_flags=status_flags&~ZYDIS_CPUFLAG_AF;
+
+ZydisAccessedFlagsMask overwritten_status_flags(const Instruction& instruction) {
+    if(instruction.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK)return 0;
     switch(instruction.decoded.mnemonic) {
     case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_CMP:
-    case ZYDIS_MNEMONIC_NEG:
-        return true;
+    case ZYDIS_MNEMONIC_NEG: case ZYDIS_MNEMONIC_ADC: case ZYDIS_MNEMONIC_SBB:
+        return status_flags;
+    case ZYDIS_MNEMONIC_INC: case ZYDIS_MNEMONIC_DEC:
+        return status_flags&~ZYDIS_CPUFLAG_CF;
+    case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_XOR:
+    case ZYDIS_MNEMONIC_TEST:
+        // The runtime leaves the raw AF bit intact even when it becomes undefined.
+        return logic_flags;
     default:
-        return false;
+        return 0;
     }
 }
 
-bool reads_status_flags(const Instruction& instruction) {
-    // The decoded mask covers other status flag consumers such as CMOVcc.
-    if(instruction.decoded.cpu_flags && instruction.decoded.cpu_flags->tested)return true;
+ZydisAccessedFlagsMask read_status_flags(const Instruction& instruction) {
+    const auto tested=instruction.decoded.cpu_flags?instruction.decoded.cpu_flags->tested&status_flags:0u;
     switch(instruction.decoded.mnemonic) {
     case ZYDIS_MNEMONIC_PUSHFD: case ZYDIS_MNEMONIC_PUSHF: case ZYDIS_MNEMONIC_LAHF:
+        return status_flags;
     case ZYDIS_MNEMONIC_ADC: case ZYDIS_MNEMONIC_SBB: case ZYDIS_MNEMONIC_RCL:
     case ZYDIS_MNEMONIC_RCR: case ZYDIS_MNEMONIC_CMC:
-        return true;
+        return tested|ZYDIS_CPUFLAG_CF;
     default:
-        return false;
+        return tested;
     }
 }
 
@@ -144,12 +154,9 @@ std::optional<std::string> compare_predicate(const Instruction& instruction,
 
 std::optional<std::string> omit_status_flags(const Instruction& instruction) {
     using lift_scalar_alu::Flags;
-    if(!overwrites_status_flags(instruction) &&
-       instruction.decoded.mnemonic!=ZYDIS_MNEMONIC_INC &&
-       instruction.decoded.mnemonic!=ZYDIS_MNEMONIC_DEC &&
-       instruction.decoded.mnemonic!=ZYDIS_MNEMONIC_AND &&
-       instruction.decoded.mnemonic!=ZYDIS_MNEMONIC_OR &&
-       instruction.decoded.mnemonic!=ZYDIS_MNEMONIC_XOR)return std::nullopt;
+    if(!overwritten_status_flags(instruction))return std::nullopt;
+    if(instruction.decoded.mnemonic==ZYDIS_MNEMONIC_CMP ||
+       instruction.decoded.mnemonic==ZYDIS_MNEMONIC_TEST)return std::string{};
     const auto alu=lift_scalar_alu::lower(instruction,true);
     if(alu.flags!=Flags::omit)return std::nullopt;
     return lift_scalar_alu::render(alu);
@@ -738,12 +745,14 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         // The last instruction's state is observable even if the next block
         // overwrites it. Elide only flags killed inside the verified group.
         std::array<std::optional<std::string>,16> flag_free;
-        bool flags_live=true;
+        auto flags_live=status_flags;
         for(auto n=end;n>begin;--n) {
             const auto& instruction=graph.instructions.at(instruction_at(n-1).pc);
-            if(!flags_live)flag_free[n-1-begin]=omit_status_flags(instruction);
-            if(reads_status_flags(instruction))flags_live=true;
-            else if(overwrites_status_flags(instruction))flags_live=false;
+            const auto overwritten=overwritten_status_flags(instruction);
+            // Logical operations also invalidate the definition of AF.
+            const auto affected=overwritten==logic_flags?status_flags:overwritten;
+            if(!(flags_live&affected))flag_free[n-1-begin]=omit_status_flags(instruction);
+            flags_live=(flags_live&~overwritten)|read_status_flags(instruction);
         }
         for(auto n=begin;n<end;++n) {
             if(const auto& effects=flag_free[n-begin])out<<*effects<<'\n';
@@ -757,12 +766,14 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         out<<"if(taken){"<<(contains(taken)?"goto "+label_name(taken)+";":"return;")
            <<"}else{"<<(contains(fallthrough)?"goto "+label_name(fallthrough)+";":"return;")<<"}\n}\n";
     };
-    // Walk the local CFG through nonfaulting, flag-transparent instructions.
+    // Walk the local CFG through nonfaulting instructions that cannot read
+    // any of the flags still awaiting an overwrite.
     // A bounded proof keeps loop handling and generated code size predictable.
     using FlagOverwritePath=std::vector<const PageInsn*>;
     const auto find_flag_overwrite=[&](Address pc,std::size_t size,const auto& instruction_at,
                                        const auto& contains) -> FlagOverwritePath {
         FlagOverwritePath path;
+        auto remaining_flags=status_flags;
         constexpr std::size_t max_steps=4;
         while(path.size()<max_steps && contains(pc)) {
             std::size_t low=0,high=size;
@@ -775,10 +786,11 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             const auto& step=instruction_at(low);
             if(step.pc!=pc || !is_nonfaulting(step))return {};
             const auto& inst=graph.instructions.at(pc);
-            if(reads_status_flags(inst))return {};
+            if(read_status_flags(inst)&remaining_flags)return {};
             path.push_back(&step);
             if(step.flow==Flow::normal) {
-                if(overwrites_status_flags(inst))return path;
+                remaining_flags&=~overwritten_status_flags(inst);
+                if(!remaining_flags)return path;
                 pc=step.next;
             } else if(step.flow==Flow::jump && step.target) {
                 pc=*step.target;

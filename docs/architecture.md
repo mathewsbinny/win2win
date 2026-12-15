@@ -58,7 +58,11 @@ tracking. The emitter's flag-state helpers require generated runtime ABI
 
 Fast function lifting can elide a comparison flag update when both branch
 paths overwrite those flags within the same verified slice. The emitter
-checks the local paths for flag readers and faulting instructions. If the
+tracks individual status flags across the local paths and stops the proof
+at a potentially faulting instruction or a read of a flag still awaiting
+an overwrite. Logical operations preserve raw AF, while INC and DEC
+preserve CF. A sequence can replace all flags even if each instruction
+replaces only some of them. If the
 remaining budget or slice limit is too short, it executes the ordinary
 instruction cases and publishes flags at each observable stop.
 
