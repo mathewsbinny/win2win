@@ -3,7 +3,8 @@
 Runs real x86 functions from a PE32 image side-by-side in Unicorn (QEMU x86
 oracle) and a Win2Win lifted executable (--diff-function batch mode) on
 identical randomized inputs, comparing GPRs, defined EFLAGS, XMM0..XMM7, and
-dirty stack/scratch memory bytes bit-for-bit on return.
+dirty stack/scratch memory bytes bit-for-bit on return. Explicitly traced
+stubs can also be compared by call order and input arguments.
 """
 from __future__ import annotations
 
@@ -39,6 +40,29 @@ STACK_DUMP_AFTER = 256
 STATUS_FLAGS_MASK = 0x8D5  # CF|PF|AF|ZF|SF|OF
 
 GPR_NAMES = ('eax', 'ecx', 'edx', 'ebx', 'esp', 'ebp', 'esi', 'edi')
+# Address, EAX result, words popped, and optional stack words to observe.
+StubSpec = tuple[int, int, int] | tuple[int, int, int, int]
+STUB_CALL_FIELDS = ('target', 'return_address', 'esp', 'ecx', 'edx', 'args')
+
+
+def parse_stub(text: str) -> StubSpec:
+    try:
+        address, spec = text.split('=', 1)
+        result, *counts = spec.split(':')
+        if len(counts) > 2:
+            raise ValueError
+        fields = int(address, 0), int(result, 0)
+        if any(not 0 <= word <= 0xffffffff for word in fields):
+            raise ValueError
+        words = [int(count, 0) for count in counts]
+        if any(not 0 <= count <= 64 for count in words):
+            raise ValueError
+        if len(words) == 2:
+            return (*fields, words[0], words[1])
+        return (*fields, words[0] if words else 0)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            'expected ADDRESS=RETURN[:POP_WORDS[:CAPTURE_WORDS]] with word counts from 0 to 64') from exc
 
 
 def parse_pe32_mapped(path: Path, rebase_to: int | None = None) -> tuple[int, int, bytes, list[int]]:
@@ -225,7 +249,8 @@ class UnicornOracle:
                         p += 0x1000
                     break
 
-        self._active_stubs: dict[int, tuple[int, int]] = {}
+        self._active_stubs: dict[int, StubSpec] = {}
+        self._stub_calls: list[dict[str, Any]] = []
         self.mu.hook_add(UC_HOOK_MEM_WRITE, _on_mem_write)
         self._memory_fault: dict[str, Any] = {}
         if track_memory_faults:
@@ -236,11 +261,22 @@ class UnicornOracle:
             stub = self._active_stubs.get(address)
             if stub is None:
                 return
-            ret_val, nargs = stub
+            _, ret_val, pop_words, *capture = stub
             esp = int(uc.reg_read(x86.UC_X86_REG_ESP)) & 0xFFFFFFFF
-            ret_addr = struct.unpack_from('<I', bytes(uc.mem_read(esp, 4)), 0)[0]
+            ret_addr = struct.unpack('<I', uc.mem_read(esp, 4))[0]
+            if capture:
+                words = [
+                    struct.unpack('<I', uc.mem_read((esp + 4 + 4*i) & 0xffffffff, 4))[0]
+                    for i in range(capture[0])
+                ]
+                self._stub_calls.append({
+                    'target': address, 'return_address': ret_addr, 'esp': esp,
+                    'ecx': int(uc.reg_read(x86.UC_X86_REG_ECX)) & 0xffffffff,
+                    'edx': int(uc.reg_read(x86.UC_X86_REG_EDX)) & 0xffffffff,
+                    'args': words,
+                })
             uc.reg_write(x86.UC_X86_REG_EAX, ret_val & 0xFFFFFFFF)
-            uc.reg_write(x86.UC_X86_REG_ESP, (esp + 4 + nargs * 4) & 0xFFFFFFFF)
+            uc.reg_write(x86.UC_X86_REG_ESP, (esp + 4 + pop_words * 4) & 0xFFFFFFFF)
             uc.reg_write(x86.UC_X86_REG_EIP, ret_addr)
 
         self.mu.hook_add(UC_HOOK_CODE, _on_code)
@@ -286,7 +322,8 @@ class UnicornOracle:
         mu = self.mu
         self._restore_dirty_image_pages()
         self._memory_fault = {}
-        self._active_stubs = {va: (ret_val, nargs) for va, ret_val, nargs in vec.get('stubs', [])}
+        self._active_stubs = {stub[0]: stub for stub in vec.get('stubs', [])}
+        self._stub_calls = []
         # Reset writable scratch/stack memory
         for addr, raw in vec['mem']:
             mu.mem_write(addr, raw)
@@ -307,7 +344,8 @@ class UnicornOracle:
         except UcError as exc:
             eip = mu.reg_read(x86.UC_X86_REG_EIP)
             self._restore_dirty_image_pages()
-            return {'ok': False, 'error': str(exc), 'eip': eip, **self._memory_fault}
+            return {'ok': False, 'error': str(exc), 'eip': eip,
+                    'stub_calls': self._stub_calls, **self._memory_fault}
 
         eip = mu.reg_read(x86.UC_X86_REG_EIP)
         if eip != vec['sentinel']:
@@ -349,6 +387,7 @@ class UnicornOracle:
             'st': st_regs,
             'xmm': xmms,
             'dumps': dumps,
+            'stub_calls': self._stub_calls,
         }
 
 
@@ -368,8 +407,8 @@ def write_diff_spec(path: Path, vectors: list[dict[str, Any]]) -> None:
             lines.append(f'mem 0x{addr:08x} {raw.hex()}')
         for addr, length in vec['dumps']:
             lines.append(f'dump 0x{addr:08x} {length}')
-        for va, ret_val, nargs in vec.get('stubs', []):
-            lines.append(f'stub 0x{va:08x} 0x{ret_val:08x} {nargs}')
+        for va, ret_val, *counts in vec.get('stubs', []):
+            lines.append(f'stub 0x{va:08x} 0x{ret_val:08x} ' + ' '.join(map(str, counts)))
     path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
 
@@ -455,6 +494,32 @@ def compare_fp_status(oracle: dict[str, Any], runner: dict[str, Any]) -> list[di
     return observations
 
 
+def compare_stub_calls(oracle: dict[str, Any], runner: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+    expected, actual = oracle.get('stub_calls'), runner.get('stub_calls')
+
+    def valid_word(value: Any) -> bool:
+        return type(value) is int and 0 <= value <= 0xffffffff
+
+    def valid_trace(trace: Any) -> bool:
+        return isinstance(trace, list) and all(
+            isinstance(call, dict) and all(valid_word(call.get(field)) for field in STUB_CALL_FIELDS[:-1])
+            and isinstance(call.get('args'), list) and all(valid_word(arg) for arg in call['args'])
+            for call in trace
+        )
+
+    if not valid_trace(expected) or not valid_trace(actual):
+        return 'unavailable', {'reason': 'missing or malformed stub trace'}
+    for index, (reference, observed) in enumerate(zip(expected, actual)):
+        for field in STUB_CALL_FIELDS:
+            if reference[field] != observed[field]:
+                return 'different', {'call_index': index, 'field': field,
+                                    'unicorn': reference[field], 'win2win': observed[field]}
+    if len(expected) != len(actual):
+        return 'different', {'call_index': min(len(expected), len(actual)), 'field': 'count',
+                            'unicorn': len(expected), 'win2win': len(actual)}
+    return 'matched', None
+
+
 def compare_memory_fault(uc_res: dict[str, Any], w2w_res: dict[str, Any]) -> list[str]:
     if w2w_res.get('ok') is not False:
         return [f"expected a Win2Win fault, got ok={w2w_res.get('ok')!r}"]
@@ -500,7 +565,7 @@ def run_differential_test(
     seed: int = 1337,
     budget: int = 50000,
     max_verified_functions: int | None = None,
-    stubs: list[tuple[int, int, int]] | None = None,
+    stubs: list[StubSpec] | None = None,
     auto_stub_callees: bool = False,
     compare_memory_faults: bool = False,
     fallback_interpreter: bool = False,
@@ -527,6 +592,10 @@ def run_differential_test(
     fault_failures: list[dict[str, Any]] = []
     status_totals = {'matched': 0, 'different': 0, 'unavailable': 0}
     status_observations: list[dict[str, Any]] = []
+    trace_stubs = any(len(stub) == 4 for stub in stubs or ())
+    explicit_targets = {stub[0] for stub in stubs or ()}
+    stub_totals = {'matched': 0, 'different': 0, 'unavailable': 0, 'matched_calls': 0}
+    stub_observations: list[dict[str, Any]] = []
 
     for fn in functions:
         if max_verified_functions is not None and admitted_functions >= max_verified_functions:
@@ -541,7 +610,8 @@ def run_differential_test(
             ures = oracle.run_vector(vec)
             if not ures['ok'] and auto_stub_callees:
                 if auto_stubs is None:
-                    auto_stubs = discover_direct_callees(mapped_images, fn)
+                    auto_stubs = [stub for stub in discover_direct_callees(mapped_images, fn)
+                                  if stub[0] not in explicit_targets]
                 if auto_stubs:
                     vec['stubs'] = list(stubs or []) + auto_stubs
                     ures = oracle.run_vector(vec)
@@ -559,6 +629,8 @@ def run_differential_test(
             function.setdefault('fallback_dispatch', {'attempted_vectors': 0, 'retired_instructions': 0})
         if compare_arithmetic_status:
             function.setdefault('arithmetic_status', dict.fromkeys(status_totals, 0))
+        if trace_stubs:
+            function.setdefault('stub_calls', dict.fromkeys(stub_totals, 0))
         if fn_vecs:
             admitted_functions += 1
             returning_functions += any(result['ok'] for result in fn_uc)
@@ -590,6 +662,8 @@ def run_differential_test(
             'masks': FP_STATUS_MASKS,
             'observations': status_observations,
         }
+    if trace_stubs:
+        report['stub_calls'] = {'totals': stub_totals, 'observations': stub_observations}
     if not runnable_vectors:
         return report
 
@@ -629,18 +703,31 @@ def run_differential_test(
                 totals['attempted_vectors'] += attempts > 0
                 totals['retired_instructions'] += retired
         untranslated = not wres.get('ok') and wres.get('fault_kind') == 'untranslated'
+        fault_diffs = compare_memory_fault(ures, wres) if not ures['ok'] and not untranslated else []
+        if trace_stubs:
+            same_boundary = ures['ok'] == wres.get('ok') and ures['eip'] == wres.get('eip')
+            if untranslated or not same_boundary or fault_diffs:
+                state, observation = 'unavailable', {'reason': 'executions ended at different boundaries'}
+            else:
+                state, observation = compare_stub_calls(ures, wres)
+            for totals in (stub_totals, function['stub_calls']):
+                totals[state] += 1
+                if state == 'matched':
+                    totals['matched_calls'] += len(ures['stub_calls'])
+            if observation and len(stub_observations) < 50:
+                stub_observations.append({'case_index': idx, 'entry': function['entry'], 'state': state,
+                                          **observation})
         if not ures['ok']:
             if untranslated:
                 disposition = 'untranslated'
             else:
-                diffs = compare_memory_fault(ures, wres)
-                disposition = 'failed' if diffs else 'matched'
-                if diffs and len(fault_failures) < 50:
+                disposition = 'failed' if fault_diffs else 'matched'
+                if fault_diffs and len(fault_failures) < 50:
                     fault_failures.append({
                         'case_index': idx,
                         'entry': function['entry'],
                         'executed_instructions': wres.get('executed_instructions', 0),
-                        'diffs': diffs,
+                        'diffs': fault_diffs,
                     })
             fault_totals[disposition] += 1
             function['memory_faults'][disposition] += 1
@@ -700,8 +787,9 @@ def main() -> int:
     parser.add_argument('--vectors', type=int, default=3, help='Randomized input vectors per function')
     parser.add_argument('--seed', type=int, default=1337, help='PRNG seed')
     parser.add_argument('--budget', type=int, default=50000, help='Instruction budget per vector')
-    parser.add_argument('--stub', action='append', default=[],
-                        help='Stub callee VA as 0xVA=0xRET[:stack_args] in both Unicorn and Win2Win')
+    parser.add_argument('--stub', action='append', default=[], type=parse_stub,
+                        help='Model a callee as ADDRESS=RETURN[:POP_WORDS[:CAPTURE_WORDS]]; '
+                             'capture enables an ordered call comparison')
     parser.add_argument('--auto-stub-callees', action='store_true',
                         help='Automatically stub direct CALL rel32 callees on non-leaf functions')
     parser.add_argument('--fallback-interpreter', action='store_true',
@@ -712,16 +800,6 @@ def main() -> int:
                         help='Compare MXCSR and x87 status on returning vectors in a separate report')
     parser.add_argument('--report', type=Path, help='Optional JSON report output path')
     args = parser.parse_args()
-
-    parsed_stubs: list[tuple[int, int, int]] = []
-    for raw in args.stub:
-        va_part, rhs = raw.split('=', 1)
-        if ':' in rhs:
-            ret_part, arg_part = rhs.split(':', 1)
-            nargs = int(arg_part, 0)
-        else:
-            ret_part, nargs = rhs, 0
-        parsed_stubs.append((int(va_part, 0), int(ret_part, 0), nargs))
 
     modules: list[tuple[Path, int | None]] = []
     manifest = args.runner.parent.parent / 'generated' / 'manifest.json'
@@ -757,7 +835,7 @@ def main() -> int:
         seed=args.seed,
         budget=args.budget,
         max_verified_functions=args.max_functions,
-        stubs=parsed_stubs,
+        stubs=args.stub,
         auto_stub_callees=args.auto_stub_callees,
         compare_memory_faults=args.compare_memory_faults,
         fallback_interpreter=args.fallback_interpreter,
@@ -798,7 +876,16 @@ def main() -> int:
             for item in vector['observations']:
                 print(f"  STATUS {vector['entry']} (case {vector['case_index']}): {item['field']} "
                       f"{item['state']}, uc={item['unicorn']!r}, w2w={item['win2win']!r}")
-    return int(bool(report['failed'] or fault_failures or status_issues))
+    stub_issues = 0
+    if 'stub_calls' in report:
+        calls = report['stub_calls']
+        totals = calls['totals']
+        stub_issues = totals['different'] + totals['unavailable']
+        print(f"stub-call diff: matched={totals['matched']}, different={totals['different']}, "
+              f"unavailable={totals['unavailable']}, matched_calls={totals['matched_calls']}")
+        for vector in calls['observations'][:10]:
+            print(f"  STUB {vector['entry']} (case {vector['case_index']}): {vector}")
+    return int(bool(report['failed'] or fault_failures or status_issues or stub_issues))
 
 
 if __name__ == '__main__':

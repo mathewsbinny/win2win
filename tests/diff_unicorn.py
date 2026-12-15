@@ -1,6 +1,7 @@
 """Unit tests for the whole-function Unicorn differential tester."""
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 import struct
@@ -213,6 +214,79 @@ class DiffUnicornTests(unittest.TestCase):
             {'field': 'mxcsr', 'state': 'different', 'mask': 0xffff, 'unicorn': 0x1fa0, 'win2win': 0x1fa2},
         ])
         self.assertEqual(status['observations'][1]['observations'][0]['field'], 'fsw')
+
+    def test_stub_trace_compares_order_arguments_and_availability(self) -> None:
+        entry = 0x401000
+        first = {'target': 0x401040, 'return_address': 0x401010, 'esp': 0x28007ff4,
+                 'ecx': 7, 'edx': 9, 'args': [42, 3]}
+        second = dict(first, target=0x401050, args=[])
+        returned = {'ok': True, 'entry': entry, 'eip': diff_unicorn.SENTINEL,
+                    'regs': [0] * 8, 'flags': 0, 'xmm': ['00' * 16] * 8, 'dumps': []}
+        observed = dict(returned, stub_calls=[first, second])
+        runner_cases = [
+            observed,
+            dict(returned, stub_calls=[dict(first, args=[43, 3]), second]),
+            dict(returned, stub_calls=[second, first]),
+            dict(returned, stub_calls=[first]),
+            returned,
+            dict(returned, stub_calls=[dict(first, ecx=True), second]),
+        ]
+
+        def run_fixture(command, **_kwargs):
+            spec = Path(command[-2]).read_text()
+            self.assertEqual(spec.count('stub 0x00401040 0x00000011 0 2'), len(runner_cases))
+            self.assertEqual(spec.count('stub 0x00401050 0x00000022 0 0'), len(runner_cases))
+            Path(command[-1]).write_text(json.dumps({'cases': runner_cases}))
+            return subprocess.CompletedProcess(command, 0)
+
+        self.assertEqual(diff_unicorn.parse_stub('0x401040=0x11'), (0x401040, 0x11, 0))
+        self.assertEqual(diff_unicorn.parse_stub('0x401040=0x11:2'), (0x401040, 0x11, 2))
+        traced = [diff_unicorn.parse_stub(text) for text in ('0x401040=0x11:0:2', '0x401050=0x22:0:0')]
+        with self.assertRaisesRegex(argparse.ArgumentTypeError, 'word counts'):
+            diff_unicorn.parse_stub('0x401040=0x11:0:65')
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / 'calls.exe'
+            image.write_bytes(build_synthetic_pe32(b'\xc3'))
+            with patch.object(diff_unicorn, 'UnicornOracle') as oracle, \
+                    patch.object(diff_unicorn.subprocess, 'run', side_effect=run_fixture):
+                oracle.return_value.run_vector.return_value = observed
+                report = diff_unicorn.run_differential_test(
+                    image, image, [entry], vectors_per_fn=len(runner_cases), stubs=traced)
+        self.assertEqual((report['passed'], report['failed']), (6, 0))
+        traces = report['stub_calls']
+        self.assertEqual(traces['totals'], {'matched': 1, 'different': 3, 'unavailable': 2, 'matched_calls': 2})
+        self.assertEqual(report['function_results'][0]['stub_calls'], traces['totals'])
+        self.assertEqual([item.get('field') for item in traces['observations']],
+                         ['args', 'target', 'count', None, None])
+        self.assertEqual(traces['observations'][0]['call_index'], 0)
+
+    @unittest.skipUnless(diff_unicorn.Uc is not None, 'unicorn package not installed')
+    def test_oracle_captures_cdecl_and_stdcall_stack_arguments(self) -> None:
+        import random
+
+        # mov ecx,7; mov edx,9; push 3; push 42; call first; add esp,8;
+        # push 85; call second; ret. Only second pops its arguments.
+        code = bytes.fromhex('b907000000 ba09000000 6a03 6a2a e82d000000 83c408 6a55 e833000000 c3')
+        code = code.ljust(0x40, b'\xcc') + b'\xc3'
+        code = code.ljust(0x50, b'\xcc') + bytes.fromhex('c20400')
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / 'calls.exe'
+            image.write_bytes(build_synthetic_pe32(code))
+            oracle = diff_unicorn.UnicornOracle([diff_unicorn.parse_pe32_mapped(image)])
+            vec = diff_unicorn.build_vector(random.Random(42), 0x401000, 40, pointer_mode=False)
+            vec['stubs'] = [(0x401040, 17, 0, 2), (0x401050, 34, 1, 1)]
+            result = oracle.run_vector(vec)
+            self.assertTrue(result['ok'], result)
+            self.assertEqual(result['regs'][4], diff_unicorn.STACK_INIT_ESP + 4)
+            self.assertEqual(result['regs'][0], 34)
+            self.assertEqual(result['stub_calls'], [
+                {'target': 0x401040, 'return_address': 0x401013, 'esp': diff_unicorn.STACK_INIT_ESP - 12,
+                 'ecx': 7, 'edx': 9, 'args': [42, 3]},
+                {'target': 0x401050, 'return_address': 0x40101d, 'esp': diff_unicorn.STACK_INIT_ESP - 8,
+                 'ecx': 7, 'edx': 9, 'args': [85]},
+            ])
+            vec['stubs'] = [(0x401040, 17, 0), (0x401050, 34, 1)]
+            self.assertEqual(oracle.run_vector(vec)['stub_calls'], [])
 
     def test_optional_fallback_accounts_for_attempts_and_retired_instructions(self) -> None:
         entry = 0x401000

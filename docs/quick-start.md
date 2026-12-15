@@ -651,6 +651,15 @@ python tools/diff_unicorn.py \
   --max-functions 100 --vectors 5
 ```
 
+To compare modeled calls, use `--stub ADDRESS=RETURN:POP_WORDS:CAPTURE_WORDS`.
+Both counts are in 32-bit stack words. For example, `--stub 0x401040=0x11:0:2`
+returns 0x11 from a cdecl callee and observes two stack arguments. A capture
+count of zero still records the target, return address, ESP, ECX and EDX.
+The `stub_calls` report compares call order and inputs separately from
+returning state and memory faults. It records the first difference per
+vector and counts the calls in matching traces. A differing or unavailable
+trace produces a nonzero exit. Vectors skipped by the oracle remain skips.
+
 Add `--compare-arithmetic-status` to compare MXCSR and the x87 exception,
 stack-fault, and TOP bits for vectors that return on both sides. The
 `arithmetic_status` report records raw values, comparison masks, and
