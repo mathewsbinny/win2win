@@ -10,192 +10,9 @@ using lift_operands::number;
 using lift_operands::read;
 using lift_operands::write;
 
-std::string fp_native_name(const Instruction& i) {
-    const auto modrm=i.bytes.at(i.decoded.raw.modrm.offset);
-    return "wr_x87_"+std::to_string(i.decoded.opcode)+(modrm>=0xc0?"_r"+std::to_string(modrm):"_m"+std::to_string((modrm>>3)&7u));
-}
-
-std::optional<std::string> try_translate_fast_x87(const Instruction& i,const std::string& name,bool& may_fault) {
-    auto st_idx=[](const ZydisDecodedOperand& op)->std::optional<unsigned> {
-        if(op.type==ZYDIS_OPERAND_TYPE_REGISTER && op.reg.value>=ZYDIS_REGISTER_ST0 && op.reg.value<=ZYDIS_REGISTER_ST7)
-            return unsigned(op.reg.value-ZYDIS_REGISTER_ST0);
-        return std::nullopt;
-    };
-    const unsigned nops=i.decoded.operand_count_visible;
-    const auto& op0=i.operands[0];
-    const auto& op1=i.operands[1];
-    if(name=="fldz" || name=="fld1") {
-        const auto opcode=((unsigned(i.decoded.opcode)&7u)<<8)|i.bytes.at(i.decoded.raw.modrm.offset);
-        may_fault=true;
-        return "wr::f87_push_constant(s,cpu_out,"+fp_native_name(i)+","+std::to_string(opcode)+
-            ","+(name=="fld1"?"true":"false")+");";
-    }
-    if(name=="fsqrt") {
-        const auto opcode=((unsigned(i.decoded.opcode)&7u)<<8)|i.bytes.at(i.decoded.raw.modrm.offset);
-        may_fault=true;
-        return "wr::f87_square_root(s,cpu_out,"+fp_native_name(i)+","+std::to_string(opcode)+");";
-    }
-    if(name=="fnstsw" && nops>=1 && op0.type==ZYDIS_OPERAND_TYPE_REGISTER && op0.reg.value==ZYDIS_REGISTER_AX)
-        return "wr::set_reg(s,0,cpu_out.fp.get16(2),16,0);";
-    const bool floating_load=name=="fld";
-    const bool integer_load=name=="fild";
-    const bool floating_store=name=="fst" || name=="fstp";
-    const bool integer_store=name=="fist" || name=="fistp";
-    if((floating_load || integer_load || floating_store || integer_store) &&
-       nops>=1 && op0.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-        const char* format=nullptr;
-        if(floating_load || floating_store) {
-            if(op0.size==32)format="float32";
-            if(op0.size==64)format="float64";
-            if(op0.size==80)format="float80";
-        } else {
-            if(op0.size==16)format="int16";
-            if(op0.size==32)format="int32";
-            if(op0.size==64)format="int64";
-        }
-        if(!format)return std::nullopt;
-        const auto opcode=((unsigned(i.decoded.opcode)&7u)<<8)|i.bytes.at(i.decoded.raw.modrm.offset);
-        const bool store=floating_store || integer_store;
-        may_fault=true;
-        auto code="wr::"+std::string(store?"f87_store_memory":"f87_load_memory")+
-            "<wr::X87MemoryFormat::"+format+">(s,cpu_out,m,"+fp_native_name(i)+","+
-            std::to_string(opcode)+","+address(i,op0);
-        if(store)code+=name.back()=='p'?",true":",false";
-        return code+");";
-    }
-    const bool integer_compare=name=="fcomi" || name=="fcomip" || name=="fucomi" || name=="fucomip";
-    const bool stack_compare=name=="fcom" || name=="fcomp" || name=="fucom" || name=="fucomp";
-    const bool double_pop=name=="fcompp" || name=="fucompp";
-    const bool integer_memory_compare=name=="ficom" || name=="ficomp";
-    if(integer_compare || stack_compare || double_pop || integer_memory_compare) {
-        const auto opcode=((unsigned(i.decoded.opcode)&7u)<<8)|i.bytes.at(i.decoded.raw.modrm.offset);
-        const bool single_pop=name=="fcomp" || name=="fucomp" || name=="fcomip" || name=="fucomip" || name=="ficomp";
-        if(nops>=1 && op0.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-            const char* format=nullptr;
-            if(integer_memory_compare) {
-                if(op0.size==16)format="int16";
-                if(op0.size==32)format="int32";
-            } else if(stack_compare) {
-                if(op0.size==32)format="float32";
-                if(op0.size==64)format="float64";
-            }
-            if(!format)return std::nullopt;
-            may_fault=true;
-            return "wr::f87_compare_memory<wr::X87CompareOperand::"+std::string(format)+
-                ">(s,cpu_out,m,"+fp_native_name(i)+","+std::to_string(opcode)+","+address(i,op0)+
-                ","+(single_pop?"true":"false")+");";
-        }
-        if(integer_memory_compare)return std::nullopt;
-
-        // Register encodings specify ST(i) in ModRM. The double-pop forms
-        // instead have a fixed ST(1) operand.
-        const auto rhs=double_pop?1u:(opcode&7u);
-        const auto pops=double_pop?2u:(single_pop?1u:0u);
-        may_fault=true;
-        return "wr::f87_compare_register(s,cpu_out,"+fp_native_name(i)+","+std::to_string(opcode)+
-            ","+std::to_string(rhs)+","+std::to_string(pops)+","+(integer_compare?"true":"false")+");";
-    }
-    const char* binary=nullptr;
-    if(name=="fadd" || name=="faddp" || name=="fiadd")binary="add";
-    if(name=="fsub" || name=="fsubp" || name=="fisub")binary="subtract";
-    if(name=="fsubr" || name=="fsubrp" || name=="fisubr")binary="reverse_subtract";
-    if(name=="fmul" || name=="fmulp" || name=="fimul")binary="multiply";
-    if(name=="fdiv" || name=="fdivp" || name=="fidiv")binary="divide";
-    if(name=="fdivr" || name=="fdivrp" || name=="fidivr")binary="reverse_divide";
-    if(!binary)return std::nullopt;
-
-    const auto opcode=((unsigned(i.decoded.opcode)&7u)<<8)|i.bytes.at(i.decoded.raw.modrm.offset);
-    const auto operation="wr::X87BinaryOperation::"+std::string(binary);
-    if(nops>=1 && op0.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-        const bool integer=name.starts_with("fi");
-        const char* format=nullptr;
-        if(integer) {
-            if(op0.size==16)format="int16";
-            if(op0.size==32)format="int32";
-        } else {
-            if(op0.size==32)format="float32";
-            if(op0.size==64)format="float64";
-        }
-        if(!format)return std::nullopt;
-        may_fault=true;
-        return "wr::f87_arithmetic_memory<wr::X87MemoryFormat::"+std::string(format)+
-            ">(s,cpu_out,m,"+fp_native_name(i)+","+std::to_string(opcode)+","+address(i,op0)+","+operation+");";
-    }
-    if(nops>=2) {
-        const auto destination=st_idx(op0), source=st_idx(op1);
-        if(!destination || !source)return std::nullopt;
-        may_fault=true;
-        return "wr::f87_arithmetic_register(s,cpu_out,"+fp_native_name(i)+","+std::to_string(opcode)+
-            ","+std::to_string(*destination)+","+std::to_string(*source)+","+operation+
-            ","+(name.back()=='p'?"true":"false")+");";
-    }
-    return std::nullopt;
-}
-
 std::string require_full_cpu(std::string code,bool& needs_full_cpu) {
     needs_full_cpu=true;
     return code;
-}
-
-std::string translate_fp(const Instruction& i,bool fast_x87,Lowering& lowered) {
-    auto& needs_full_cpu=lowered.needs_full_cpu;
-    const auto name=std::string(ZydisMnemonicGetString(i.decoded.mnemonic));const auto& d=i.operands[0];
-    if(fast_x87) {
-        if(name=="fchs" || name=="fabs") {
-            const auto opcode=((unsigned(i.decoded.opcode)&7u)<<8)|i.bytes.at(i.decoded.raw.modrm.offset);
-            lowered.may_fault=true;
-            lowered.uses_fast_x87=true;
-            return "wr::f87_change_sign(s,cpu_out,"+fp_native_name(i)+","+std::to_string(opcode)+
-                ","+(name=="fabs"?"true":"false")+");";
-        }
-        if(d.type==ZYDIS_OPERAND_TYPE_REGISTER && d.reg.value>=ZYDIS_REGISTER_ST0 &&
-           d.reg.value<=ZYDIS_REGISTER_ST7) {
-            const char* move=nullptr;
-            if(name=="fld")move="duplicate";
-            if(name=="fst")move="store";
-            if(name=="fstp")move="store_pop";
-            if(name=="fxch")move="exchange";
-            if(move) {
-                const auto opcode=((unsigned(i.decoded.opcode)&7u)<<8)|i.bytes.at(i.decoded.raw.modrm.offset);
-                lowered.may_fault=true;
-                lowered.uses_fast_x87=true;
-                return "wr::f87_move_register(s,cpu_out,"+fp_native_name(i)+","+std::to_string(opcode)+
-                    ","+std::to_string(opcode&7u)+
-                    ",wr::X87RegisterMove::"+move+");";
-            }
-        }
-        if(const auto fast=try_translate_fast_x87(i,name,lowered.may_fault)) {
-            lowered.uses_fast_x87=true;
-            return *fast;
-        }
-    }
-    if(name=="fwait")return require_full_cpu("wr::x87_wait(s);",needs_full_cpu);
-    if(name=="fnclex")return require_full_cpu("wr::x87_clear(s);",needs_full_cpu);
-    if(name=="fninit")return require_full_cpu("wr::x87_init(s);",needs_full_cpu);
-    if(name=="fnstsw")return write(i,d,"s.fp.get16(2)");
-    if(name=="fnstcw")return write(i,d,"s.fp.get16(0)");
-    needs_full_cpu=true;
-    if(name=="fnsave" || name=="frstor" || name=="fnstenv" || name=="fldenv") {
-        if(i.decoded.operand_width!=32)throw std::runtime_error("16-bit x87 environments not implemented");
-        const bool restore=name=="frstor" || name=="fldenv",registers=name=="fnsave" || name=="frstor";
-        return (restore?"wr::x87_wait(s);":"")+std::string("wr::x87_env(s,m,")+address(i,d)+","+(restore?"true":"false")+","+(registers?"true":"false")+");";
-    }
-    static const std::set<std::string> supported={
-        "f2xm1","fabs","fadd","faddp","fchs","fcmovb","fcmovbe","fcmove","fcmovnb","fcmovnbe","fcmovne","fcmovnu","fcmovu",
-        "fcom","fcomi","fcomip","fcomp","fcompp","fcos","fdecstp","fdiv","fdivp","fdivr","fdivrp","ffree",
-        "fiadd","ficom","ficomp","fidiv","fidivr","fild","fimul","fincstp","fist","fistp","fisub","fisubr",
-        "fld","fld1","fldl2e","fldl2t","fldlg2","fldln2","fldpi","fldz","fldcw","fmul","fmulp","fnop",
-        "fpatan","fprem","fprem1","fptan","frndint","fscale","fsin","fsincos","fsqrt","fst","fstp","fsub","fsubp","fsubr","fsubrp",
-        "ftst","fucom","fucomi","fucomip","fucomp","fucompp","fxam","fxch","fxtract","fyl2x","fyl2xp1"};
-    if(!supported.contains(name) || i.decoded.opcode<0xd8 || i.decoded.opcode>0xdf)throw std::runtime_error("unsupported x87 operation");
-    const auto opcode=((unsigned(i.decoded.opcode)&7u)<<8)|i.bytes.at(i.decoded.raw.modrm.offset);
-    const auto native=fp_native_name(i);
-    for(unsigned n=0;n<i.decoded.operand_count_visible;++n)if(i.operands[n].type==ZYDIS_OPERAND_TYPE_MEMORY) {
-        const auto& op=i.operands[n];const bool store=(op.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)!=0;
-        return "wr::x87_memory(s,m,"+native+","+address(i,op)+","+std::to_string(op.size/8)+","+(store?"true":"false")+","+std::to_string(opcode)+","+(name=="fldcw"?"true":"false")+");";
-    }
-    const bool integer_flags=name=="fcomi" || name=="fucomi" || name=="fcomip" || name=="fucomip";
-    return "wr::x87_execute(s,"+native+",nullptr,"+std::to_string(opcode)+",false,"+(integer_flags?"true":"false")+");";
 }
 
 unsigned sse_prefix(const Instruction& i) {
@@ -690,8 +507,13 @@ std::optional<Lowering> lower(const Instruction& instruction, bool fast_x87) {
     const auto op = instruction.decoded.mnemonic;
     if (is_scalar_conversion(op))
         lowered.code = require_full_cpu(translate_scalar_conversion(instruction), lowered.needs_full_cpu);
-    else if (is_x87(instruction) || op == ZYDIS_MNEMONIC_FWAIT)
-        lowered.code = translate_fp(instruction, fast_x87, lowered);
+    else if (is_x87(instruction) || op == ZYDIS_MNEMONIC_FWAIT) {
+        auto x87 = lift_x87::lower(instruction, fast_x87);
+        lowered.needs_full_cpu = x87.needs_full_cpu;
+        lowered.may_fault = x87.may_fault;
+        lowered.uses_fast_x87 = x87.uses_fast_x87;
+        lowered.x87 = std::move(x87.operation);
+    }
     else if (is_mmx(instruction))
         lowered.code = require_full_cpu(translate_mmx(instruction), lowered.needs_full_cpu);
     else if (is_sse(instruction))
@@ -702,7 +524,7 @@ std::optional<Lowering> lower(const Instruction& instruction, bool fast_x87) {
 }
 
 std::optional<std::string> native_declaration(const Instruction& instruction, Emission emission) {
-    if (is_x87(instruction)) return fp_native_name(instruction);
+    if (is_x87(instruction)) return lift_x87::native_declaration(instruction);
     if (is_mmx(instruction)) return mmx_native_name(instruction);
     if (!is_sse(instruction)) return std::nullopt;
 

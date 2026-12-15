@@ -64,9 +64,9 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
         lowered.needs_full_cpu=fp->needs_full_cpu;
         lowered.may_fault|=fp->may_fault;
         lowered.uses_fast_x87=fp->uses_fast_x87;
+        lowered.x87=std::move(fp->x87);
         return std::move(fp->code);
     }
-    auto width=std::to_string(d.size);
     // String opcodes are distinguished from SSE MOVSD by instruction category.
     if(i.decoded.meta.category==ZYDIS_CATEGORY_STRINGOP || i.decoded.meta.category==ZYDIS_CATEGORY_IOSTRINGOP) {
         StringKind kind;
@@ -197,72 +197,16 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
         unsigned segment=0;for(unsigned n=0;n<i.decoded.operand_count;++n)if(i.operands[n].type==ZYDIS_OPERAND_TYPE_MEMORY){if(i.operands[n].mem.segment==ZYDIS_REGISTER_FS)segment=1;if(i.operands[n].mem.segment==ZYDIS_REGISTER_GS)segment=2;}
         return "wr::set_reg(s,wr::EAX,fm.load(wr::segment_address(s,"+std::string(off)+","+std::to_string(segment)+"),8),8);";
     }
-    if(op==ZYDIS_MNEMONIC_MUL || (op==ZYDIS_MNEMONIC_IMUL && i.decoded.operand_count_visible==1))
-        return "wr::multiply(s,"+read(i,d)+","+width+","+(op==ZYDIS_MNEMONIC_IMUL?"true":"false")+");";
-    if(op==ZYDIS_MNEMONIC_DIV || op==ZYDIS_MNEMONIC_IDIV) {
-        lowered.may_fault=true;
-        return "wr::divide(s,"+read(i,d)+","+width+","+(op==ZYDIS_MNEMONIC_IDIV?"true":"false")+");";
-    }
-    if(op==ZYDIS_MNEMONIC_IMUL) {
-        const bool three=i.decoded.operand_count_visible==3;
-        const bool stage=d.type==ZYDIS_OPERAND_TYPE_MEMORY;
-        return "{auto a="+read(i,three?src:d)+";auto b="+read(i,three?i.operands[2]:src)+";"+
-            (stage?"wr::FlagState f{s.flags,s.defined_flags};auto v=wr::imul(f,a,b,"+width+");":
-                   "auto v=wr::imul(s,a,b,"+width+");")+
-            write(i,d,"v")+(stage?"s.flags=f.flags;s.defined_flags=f.defined_flags;}":"}");
+    if(auto integer=lift_scalar_integer::lower(i)) {
+        needs_full_cpu=integer->needs_full_cpu;
+        lowered.may_fault|=integer->may_fault;
+        lowered.scalar_integer=std::move(*integer);
+        return {};
     }
     if(auto operation=lift_bit_operations::lower(i)) {
         lowered.may_fault|=lift_bit_operations::count_may_fault(*operation);
         lowered.bit_operation=std::move(*operation);
         return {};
-    }
-    if(op==ZYDIS_MNEMONIC_CMPXCHG8B) {
-        if(d.type!=ZYDIS_OPERAND_TYPE_MEMORY || d.size!=64)
-            throw std::runtime_error("CMPXCHG8B needs a 64-bit memory operand");
-        return require_full_cpu("wr::cmpxchg8b(s,fm,"+address(i,d)+");",needs_full_cpu);
-    }
-    if(op==ZYDIS_MNEMONIC_XCHG || op==ZYDIS_MNEMONIC_XADD || op==ZYDIS_MNEMONIC_CMPXCHG) {
-        const bool locked=(i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK)!=0;
-        if(op==ZYDIS_MNEMONIC_XCHG && (d.type==ZYDIS_OPERAND_TYPE_MEMORY || src.type==ZYDIS_OPERAND_TYPE_MEMORY)) {
-            const auto& mem=d.type==ZYDIS_OPERAND_TYPE_MEMORY?d:src;
-            const auto& reg_op=d.type==ZYDIS_OPERAND_TYPE_MEMORY?src:d;
-            return "{auto at="+address(i,mem)+";auto b="+read(i,reg_op)+";auto a=fm.atomic_xchg<"+width+">(at,b);"+write(i,reg_op,"a")+"}";
-        }
-        if(locked && op==ZYDIS_MNEMONIC_XADD && d.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-            return "{auto at="+address(i,d)+";auto b="+read(i,src)+";wr::FlagState f{};auto a=fm.atomic_rmw<"+width+">(at,[&](wr::U32 cur){f={s.flags,s.defined_flags};return wr::add(f,cur,b,"+width+");});"+write(i,src,"a")+"s.flags=f.flags;s.defined_flags=f.defined_flags;}";
-        }
-        if(locked && op==ZYDIS_MNEMONIC_CMPXCHG && d.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-            return "{auto at="+address(i,d)+";auto b="+read(i,src)+";auto exp=wr::reg(s,wr::EAX,"+width+");const auto acc=exp;const bool ok=fm.atomic_cmpxchg<"+width+">(at,exp,b);wr::FlagState f{s.flags,s.defined_flags};(void)wr::sub(f,acc,exp,"+width+");if(!ok)wr::set_reg(s,wr::EAX,exp,"+width+");s.flags=f.flags;s.defined_flags=f.defined_flags;}";
-        }
-        auto destwrite=[&](const std::string& v){return d.type==ZYDIS_OPERAND_TYPE_MEMORY?"fm.store(at,"+v+","+width+");":write(i,d,v);};
-        const bool stage=d.type==ZYDIS_OPERAND_TYPE_MEMORY;
-        std::string result="{";
-        if(d.type==ZYDIS_OPERAND_TYPE_MEMORY)result+="auto at="+address(i,d)+";auto a=fm.load(at,"+width+");";
-        else result+="auto a="+read(i,d)+";";
-        result+="auto b="+read(i,src)+";";
-        if(op==ZYDIS_MNEMONIC_XCHG)result+=destwrite("b")+write(i,src,"a");
-        else if(op==ZYDIS_MNEMONIC_XADD) {
-            result+=stage?"wr::FlagState f{s.flags,s.defined_flags};auto v=wr::add(f,a,b,"+width+");":
-                          "auto v=wr::add(s,a,b,"+width+");";
-            if(d.type==ZYDIS_OPERAND_TYPE_MEMORY)result+=destwrite("v")+write(i,src,"a");
-            else result+=write(i,src,"a")+destwrite("v");
-            if(stage)result+="s.flags=f.flags;s.defined_flags=f.defined_flags;";
-        }else {
-            result+=stage?"wr::FlagState f{s.flags,s.defined_flags};auto acc=wr::reg(s,wr::EAX,"+width+");(void)wr::sub(f,acc,a,"+width+");":
-                          "auto acc=wr::reg(s,wr::EAX,"+width+");(void)wr::sub(s,acc,a,"+width+");";
-            result+="if(acc==a){"+destwrite("b")+"}else{";
-            // A failed CMPXCHG still performs a destination write cycle.
-            if(d.type==ZYDIS_OPERAND_TYPE_MEMORY)result+=destwrite("a");
-            result+="wr::set_reg(s,wr::EAX,a,"+width+");}";
-            if(stage)result+="s.flags=f.flags;s.defined_flags=f.defined_flags;";
-        }
-        return result+"}";
-    }
-
-    if(op==ZYDIS_MNEMONIC_NOT) {
-        if((i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK) && d.type==ZYDIS_OPERAND_TYPE_MEMORY)
-            return "{auto at="+address(i,d)+";(void)fm.atomic_rmw<"+width+">(at,[](wr::U32 a){return ~a;});}";
-        return write(i,d,"~("+read(i,d)+")");
     }
     if(op==ZYDIS_MNEMONIC_CLC)return "s.flags&=~wr::CF;s.defined_flags|=wr::CF;";
     if(op==ZYDIS_MNEMONIC_STC)return "s.flags|=wr::CF;s.defined_flags|=wr::CF;";
@@ -280,32 +224,9 @@ LoweredInstruction lower(const Instruction& i,bool skip_flags,bool fast_x87) {
         std::ranges::any_of(operands,[](const auto& operand){return operand.type==ZYDIS_OPERAND_TYPE_MEMORY;});
     result.code=translate_unlocked(i,skip_flags,fast_x87,result);
     if(result.branch || result.string_operation || result.scalar_alu || result.scalar_transfer ||
-       result.control_transfer || result.bit_operation)
+       result.control_transfer || result.bit_operation || result.x87 || result.scalar_integer)
         return result;
-    if(i.decoded.mnemonic==ZYDIS_MNEMONIC_CMPXCHG8B)return result; // the helper holds the memory lock
-    if(i.decoded.mnemonic==ZYDIS_MNEMONIC_XCHG && (i.operands[0].type==ZYDIS_OPERAND_TYPE_MEMORY || i.operands[1].type==ZYDIS_OPERAND_TYPE_MEMORY))
-        return result; // handled via Memory::atomic_xchg
-    if((i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK) && i.operands[0].type==ZYDIS_OPERAND_TYPE_MEMORY) {
-        switch(i.decoded.mnemonic) {
-        case ZYDIS_MNEMONIC_XADD:
-        case ZYDIS_MNEMONIC_CMPXCHG:
-        case ZYDIS_MNEMONIC_NOT:
-        case ZYDIS_MNEMONIC_ADD:
-        case ZYDIS_MNEMONIC_ADC:
-        case ZYDIS_MNEMONIC_SUB:
-        case ZYDIS_MNEMONIC_SBB:
-        case ZYDIS_MNEMONIC_AND:
-        case ZYDIS_MNEMONIC_OR:
-        case ZYDIS_MNEMONIC_XOR:
-        case ZYDIS_MNEMONIC_NEG:
-        case ZYDIS_MNEMONIC_INC:
-        case ZYDIS_MNEMONIC_DEC:
-            return result; // handled via Memory::atomic_cmpxchg / atomic_rmw
-        default:break;
-        }
-    }
-    const bool implicit=i.decoded.mnemonic==ZYDIS_MNEMONIC_XCHG && (i.operands[0].type==ZYDIS_OPERAND_TYPE_MEMORY || i.operands[1].type==ZYDIS_OPERAND_TYPE_MEMORY);
-    if((i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK) || implicit) {
+    if(i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK) {
         result.may_fault=true;
         result.code="{auto memory_guard=m.lock();"+result.code+"}";
     }

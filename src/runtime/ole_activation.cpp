@@ -1,15 +1,23 @@
+#include "ole_stream.hpp"
+#include "win2win/process.hpp"
+
+#include <limits>
+#include <utility>
+
+namespace wr::ole_detail {
 namespace {
 constexpr U32 com_class_not_registered=0x80040154u;
 constexpr U32 com_not_initialized=0x800401f0u;
 constexpr U32 com_no_aggregation=0x80040110u;
 constexpr U32 com_wrong_thread=0x8001010eu;
-constexpr U32 com_invalid_pointer=0x80004003u;
 constexpr U32 com_inproc_server=0x1u;
 constexpr U32 com_context_mask=0x17u;
 constexpr ComGuid clsid_global_table{0x23,0x03,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
 constexpr ComGuid iid_global_table{
     0x46,0x01,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46,
 };
+
+}
 
 class GlobalInterfaceTable {
     struct Registration {U32 stream,owner;};
@@ -155,4 +163,9 @@ std::shared_ptr<GlobalInterfaceTable> install_com_activation(Process& process,
     process.register_api("ole32.dll","CoCreateInstance",5,[table](auto& guest){return table->activate(guest);});
     return table;
 }
+
+void finish_apartment(Process& process,GlobalInterfaceTable& table) {
+    table.finish_apartment(process);
 }
+
+} // namespace wr::ole_detail

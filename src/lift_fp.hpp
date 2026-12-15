@@ -1,11 +1,12 @@
 #pragma once
 
-#include "win2win/core.hpp"
+#include "lift_x87.hpp"
 
 namespace wr::lift_fp {
 
 struct Lowering {
     std::string code;
+    std::optional<lift_x87::Operation> x87;
     bool needs_full_cpu{};
     bool may_fault{};
     bool uses_fast_x87{};

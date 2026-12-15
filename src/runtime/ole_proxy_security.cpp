@@ -1,6 +1,9 @@
-namespace {
-constexpr ComGuid iid_client_security{0x3d,0x01,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
+#include "ole_internal.hpp"
+#include "win2win/process.hpp"
 
+
+namespace wr::ole_detail {
+namespace {
 U32 proxy_method(Process& process, U32 object, unsigned slot) {
     const auto table = process.memory.load(object, 32);
     const auto address = std::uint64_t(table) + slot * 4;
@@ -36,6 +39,8 @@ U32 set_proxy_blanket(Process& process, U32 security_iid) {
     return blanket_status;
 }
 
+}
+
 void install_proxy_security(Process& process) {
     const auto iid = process.allocate_bytes(iid_client_security.size(), Memory::Read);
     process.memory.initialize(iid, iid_client_security);
@@ -43,4 +48,5 @@ void install_proxy_security(Process& process) {
         return set_proxy_blanket(guest, iid);
     });
 }
-}
+
+} // namespace wr::ole_detail

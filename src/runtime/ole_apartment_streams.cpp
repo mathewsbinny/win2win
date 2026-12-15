@@ -1,3 +1,10 @@
+#include "ole_stream.hpp"
+#include "win2win/process.hpp"
+
+#include <limits>
+#include <utility>
+
+namespace wr::ole_detail {
 namespace {
 constexpr U32 com_not_initialized_apartment = 0x800401f0u;
 constexpr U32 com_wrong_apartment = 0x8001010eu;
@@ -24,6 +31,8 @@ bool same_com_apartment(Apartment a,Apartment b) {
 bool live_com_apartment(Process& process,Apartment apartment) {
     const auto* settings=process.guest_thread_settings_by_id(apartment.thread);
     return settings && settings->com_initialization_count && settings->com_epoch==apartment.epoch;
+}
+
 }
 
 class ApartmentStreams : public std::enable_shared_from_this<ApartmentStreams> {
@@ -328,4 +337,9 @@ std::shared_ptr<ApartmentStreams> install_apartment_streams(Process& process,con
     transport->install(process);
     return transport;
 }
+
+void finish_apartment(Process& process,ApartmentStreams& streams) {
+    streams.finish_apartment(process);
 }
+
+} // namespace wr::ole_detail

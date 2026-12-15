@@ -37,7 +37,7 @@ U32 convert_security_descriptor(Process& process) {
         return 0;
     }
     const std::unique_ptr<void, decltype(&::LocalFree)> descriptor(raw, ::LocalFree);
-    const auto address = allocate_legacy_block(process, LMEM_FIXED, size);
+    const auto address = allocate_fixed_legacy_block(process, size);
     if (!address) return 0;
     const auto bytes = std::span(static_cast<const std::uint8_t*>(descriptor.get()), size);
     process.memory.copy_in(address, bytes);

@@ -1,23 +1,19 @@
 
 #include "win2win/process.hpp"
 #include "win2win/win32_state.hpp"
-#include "stream_hglobal.hpp"
+#include "ole_internal.hpp"
 
-#include <algorithm>
 #include <array>
-#include <bit>
-#include <map>
 #include <limits>
 #include <memory>
 #include <set>
-#include <utility>
 
 namespace wr {
 namespace {
-constexpr U32 current_thread=0xfffffffeu;
+using ole_detail::current_thread;
 constexpr U32 s_false=1;
-constexpr U32 invalid_argument=0x80070057u;
-constexpr U32 out_of_memory=0x8007000eu;
+using ole_detail::invalid_argument;
+using ole_detail::out_of_memory;
 constexpr U32 changed_mode=0x80010106u;
 constexpr U32 bad_variant_type=0x80020008u;
 constexpr U32 apartment_threaded=0x2;
@@ -104,16 +100,11 @@ U32 clear_variant(Process& process,U32 address,AutomationStrings& strings) {
 }
 }
 
-#include "ole_stream.hpp"
-#include "ole_activation.hpp"
-#include "ole_proxy_security.hpp"
-#include "ole_apartment_streams.hpp"
-
 void install_ole(Process& process) {
-    install_proxy_security(process);
-    const auto streams=install_global_streams(process);
-    const auto table=install_com_activation(process,streams);
-    const auto apartments=install_apartment_streams(process,streams);
+    ole_detail::install_proxy_security(process);
+    const auto streams=ole_detail::install_global_streams(process);
+    const auto table=ole_detail::install_com_activation(process,streams);
+    const auto apartments=ole_detail::install_apartment_streams(process,streams);
     process.register_api("ole32.dll","CoInitialize",1,[](auto& guest) {
         return initialize_com(guest,guest.argument(0),apartment_threaded);
     });
@@ -123,8 +114,8 @@ void install_ole(Process& process) {
     process.register_api("ole32.dll","CoUninitialize",0,[table,apartments](auto& guest) {
         auto& count=guest.guest_thread_settings(current_thread)->com_initialization_count;
         if(count && !--count) {
-            table->finish_apartment(guest);
-            apartments->finish_apartment(guest);
+            ole_detail::finish_apartment(guest,*table);
+            ole_detail::finish_apartment(guest,*apartments);
         }
         return 0u;
     });
