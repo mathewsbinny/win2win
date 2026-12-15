@@ -358,6 +358,10 @@ range with translated code. They can also create more compile jobs. Use the
 same range size when refreshing an existing project.
 Each generated file declares the functions it calls directly. With Unity
 builds enabled, fixed 128 KiB ranges determine batch membership.
+Set `-DWIN2WIN_UNITY_BATCH_SIZE=N` to cap the number of sources per unity
+object. Incremental builds split each 128 KiB range at fixed source slots
+so that adding a seed leaves existing group names stable. A value of 0
+keeps each 128 KiB group together.
 
 Repeat the original project command with the updated seed list and
 `--refresh-project` to update an existing project created with refresh support.

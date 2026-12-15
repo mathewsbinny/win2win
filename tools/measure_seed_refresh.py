@@ -84,6 +84,8 @@ def main():
                         help="Measure the emitted CMake target, including PCH, reconfigure, and link")
     parser.add_argument("--unity", action="store_true",
                         help="Enable address-grouped unity for the generated build")
+    parser.add_argument("--unity-batch-size", type=int,
+                        help="Set the maximum number of sources per generated unity object")
     parser.add_argument("--range-kib", type=int, choices=(4, 8, 16, 32, 64, 128), default=16,
                         help="Guest address range per generated C++ source")
     parser.add_argument("--jobs", type=int, default=2)
@@ -95,6 +97,8 @@ def main():
     args = parser.parse_args()
     if args.unity and not args.generated_build:
         parser.error("--unity requires --generated-build")
+    if args.unity_batch_size is not None and (not args.unity or args.unity_batch_size < 0):
+        parser.error("--unity-batch-size requires --unity and a nonnegative value")
     if args.jobs < 1:
         parser.error("--jobs must be positive")
     if not 0 <= args.seed <= 0xffffffff or any(not 0 <= seed <= 0xffffffff for seed in args.base_seed):
@@ -157,6 +161,8 @@ def main():
         cmake_options.append(f"-DWIN2WIN_SOURCE={args.source.resolve()}")
         if args.unity:
             cmake_options.append("-DWIN2WIN_UNITY_BUILD=ON")
+        if args.unity_batch_size is not None:
+            cmake_options.append(f"-DWIN2WIN_UNITY_BATCH_SIZE={args.unity_batch_size}")
         ninja_target.append("recompiled_program")
     else:
         # Keep the isolated object measurement available for quick checks.
@@ -233,7 +239,7 @@ def main():
         observed_rebuild = observed_dispatch and bool(refresh_actions["links"])
         report.update(initial_build=initial_actions, refresh_build=refresh_actions,
                       followup_build_idle=idle, observed_dispatch_and_link=observed_rebuild,
-                      unity=args.unity)
+                      unity=args.unity, unity_batch_size=args.unity_batch_size)
         for label, output in (("initial", initial), ("refresh", rebuild), ("followup", no_op)):
             (out / f"ninja-{label}.log").write_text(output, encoding="utf-8")
     (out / "seed-refresh.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

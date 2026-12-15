@@ -396,7 +396,9 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             throw std::runtime_error("hot block requires at least two admitted straight-line instructions at "+hex(entry));
     }
     std::vector<Address> fn_entries;
-    std::map<std::string,Address> unity_groups;
+    constexpr Address unity_range_bytes=128u*1024u;
+    const auto source_range_bytes=range_kib*1024u;
+    std::map<std::string,Address> unity_addresses;
     bool stable_fn_groups=false;
     if(project_options.function_lift || project_options.guest_symbols) {
         std::set<Address> entry_set;
@@ -803,8 +805,6 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         }
         constexpr std::size_t shard_threshold=2000;
         if(project_options.incremental_layout) {
-            const auto source_range_bytes=range_kib*1024u;
-            constexpr unsigned unity_range_shift=17;
             std::map<Address,std::vector<Address>> address_groups;
             for(const auto ea:unnamed_fns)address_groups[ea/source_range_bytes].push_back(ea);
             stable_fn_groups=file_groups.size()+address_groups.size()<=shard_threshold;
@@ -813,7 +813,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             if(stable_fn_groups) {
                 for(auto& [range,entries]:address_groups) {
                     const std::string name="fn_range_"+std::to_string(range)+".cpp";
-                    unity_groups.emplace(name,entries.front()>>unity_range_shift);
+                    unity_addresses.emplace(name,entries.front());
                     file_groups.emplace(name,std::move(entries));
                 }
             }
@@ -1095,7 +1095,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
          <<"option(WIN2WIN_COMPACT_CODE \"Optimize generated pages for size (/Os / -Os) to improve i-cache and reduce DLL shards\" OFF)\n"
          <<"option(WIN2WIN_PGO_GEN \"Build with MSVC Profile-Guided Optimization instrumentation (/GL /LTCG:PGINSTRUMENT)\" OFF)\n"
          <<"option(WIN2WIN_PGO_USE \"Build with MSVC Profile-Guided Optimization profile (/GL /LTCG:PGOPTIMIZE)\" OFF)\n"
-         <<"set(WIN2WIN_UNITY_BATCH_SIZE 16 CACHE STRING \"Pages per unity batch when WIN2WIN_UNITY_BUILD=ON\")\n"
+         <<"set(WIN2WIN_UNITY_BATCH_SIZE 16 CACHE STRING \"Source files per unity batch when WIN2WIN_UNITY_BUILD=ON\")\n"
          <<"if(MSVC)\n"
          <<"  target_compile_options(recompiled_program PRIVATE /bigobj)\n"
          <<"  target_link_options(recompiled_program PRIVATE /OPT:REF /OPT:ICF)\n"
@@ -1122,9 +1122,25 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
          <<"endif()\n"
          <<"if(WIN2WIN_UNITY_BUILD)\n";
     if(stable_fn_groups) {
-        cmake<<"  set_target_properties(recompiled_program PROPERTIES UNITY_BUILD ON UNITY_BUILD_MODE GROUP)\n";
-        for(const auto& [file,group]:unity_groups)
-            cmake<<"  set_source_files_properties("<<file<<" PROPERTIES UNITY_GROUP range_"<<group<<")\n";
+        const auto slots_per_window=unity_range_bytes/source_range_bytes;
+        // GROUP mode ignores CMake's batch size. Use address slots so adding a
+        // source does not shift existing unity groups.
+        cmake<<"  set_target_properties(recompiled_program PROPERTIES UNITY_BUILD ON UNITY_BUILD_MODE GROUP)\n"
+             <<"  if(NOT WIN2WIN_UNITY_BATCH_SIZE MATCHES \"^(0|[1-9][0-9]*)$\")\n"
+             <<"    message(FATAL_ERROR \"WIN2WIN_UNITY_BATCH_SIZE must be a nonnegative integer\")\n"
+             <<"  endif()\n"
+             <<"  function(win2win_group_range source group slot)\n"
+             <<"    if(WIN2WIN_UNITY_BATCH_SIZE GREATER 0 AND WIN2WIN_UNITY_BATCH_SIZE LESS "<<slots_per_window<<")\n"
+             <<"      math(EXPR chunk \"${slot} / ${WIN2WIN_UNITY_BATCH_SIZE}\")\n"
+             <<"      string(APPEND group \"_${chunk}\")\n"
+             <<"    endif()\n"
+             <<"    set_source_files_properties(\"${source}\" PROPERTIES UNITY_GROUP \"${group}\")\n"
+             <<"  endfunction()\n";
+        for(const auto& [file,address]:unity_addresses) {
+            const auto group=address/unity_range_bytes;
+            const auto slot=(address%unity_range_bytes)/source_range_bytes;
+            cmake<<"  win2win_group_range("<<file<<" range_"<<group<<' '<<slot<<")\n";
+        }
     } else {
         cmake<<"  set_target_properties(recompiled_program PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE \"${WIN2WIN_UNITY_BATCH_SIZE}\")\n";
     }

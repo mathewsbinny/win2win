@@ -129,7 +129,10 @@ generated C++ objects in this mode. Use repeated `--base-seed` arguments
 for the existing seeds and `--unity` to measure address-grouped unity.
 The report identifies unchanged sources rebuilt inside a unity object.
 Use `--range-kib` to compare guest address range sizes on the same seed
-change and image. The receipt records the selected range size.
+change and image. With `--unity`, `--unity-batch-size` sets the cap for the
+same generated target. The receipt records the range size and any
+explicit unity cap. CMake's address-grouped build uses fixed source slots
+to enforce the cap without renumbering existing groups on refresh.
 The tool compiles and links the target without starting it.
 
 An authored PE32 seed update kept the dispatch object and one range compile
@@ -140,6 +143,13 @@ With unity disabled, one matched refresh took 23.7 seconds at 16 KiB and
 the same instruction-map digest, and returned 42, matching the original
 routine in Unicorn. Both follow-up builds were idle. This measures a
 seed that lands in a separate 4 KiB range inside the same 16 KiB range.
+
+With 4 KiB sources and unity enabled, the same authored seed update took
+24.3 seconds with a cap of 16 and 1.2 seconds with a cap of two. Both
+refreshes included dispatch and a relink. The cap of two compiled a new
+unity object and reused the existing object. The generated sources,
+instruction-map digest, executable size, and fixture result matched.
+Both follow-up builds were idle.
 
 `tools/measure_unity.py` compiles one full eight-file generated unity group
 at batch sizes eight and four. It selects the group nearest the median by
