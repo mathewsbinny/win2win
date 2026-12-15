@@ -30,7 +30,22 @@ bool commit_flat_pages(std::uint8_t* addr, std::size_t bytes) noexcept;
 void decommit_flat_pages(std::uint8_t* addr, std::size_t bytes) noexcept;
 bool protect_flat_pages(std::uint8_t* addr, std::size_t bytes, unsigned permissions) noexcept;
 void release_flat_arena(std::uint8_t* base, std::size_t bytes) noexcept;
-void install_hw_fault_translator(std::uint8_t* arena_base) noexcept;
+#ifdef WIN2WIN_HW_FAULT_MEM
+class HardwareFaultArena {
+public:
+    explicit HardwareFaultArena(std::uint8_t* base) noexcept;
+    ~HardwareFaultArena();
+    HardwareFaultArena(const HardwareFaultArena&) = delete;
+    HardwareFaultArena& operator=(const HardwareFaultArena&) = delete;
+    static std::optional<std::uint32_t> guest_address(std::uintptr_t host_address) noexcept;
+
+private:
+    static thread_local HardwareFaultArena* current_;
+    std::uint8_t* base_;
+    HardwareFaultArena* older_{};
+    HardwareFaultArena* newer_{};
+};
+#endif
 }
 enum class FaultKind { memory, divide, unsupported, untranslated, budget, breakpoint, floating, fast_fail, privileged_instruction };
 class GuestFault : public std::runtime_error {
@@ -814,15 +829,20 @@ struct FlatMem {
     Memory::FlatArenaView arena;
     std::uint8_t* base;
     std::uint8_t* perms;
+#ifdef WIN2WIN_HW_FAULT_MEM
+private:
+    detail::HardwareFaultArena hardware_fault_arena_;
+public:
+#endif
     explicit FlatMem(Memory& mem) noexcept
         : m(mem),
           arena(mem.pin_flat_arena()),
           base(mem.is_fast_page_table() ? arena.data() : nullptr),
-          perms(mem.flat_perms_) {
+          perms(mem.flat_perms_)
 #ifdef WIN2WIN_HW_FAULT_MEM
-        if(base && !m.is_multithreaded())detail::install_hw_fault_translator(base);
+          , hardware_fault_arena_(mem.is_multithreaded() ? nullptr : base)
 #endif
-    }
+    {}
     Memory::U32 load(Memory::U32 a,unsigned w) const {
         if(base) [[likely]] {
 #ifdef WIN2WIN_HW_FAULT_MEM

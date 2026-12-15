@@ -3,6 +3,10 @@
 #include <functional>
 #include <iostream>
 #include <thread>
+#if defined(_WIN32) && defined(WIN2WIN_HW_FAULT_MEM)
+#include <barrier>
+#include <eh.h>
+#endif
 
 namespace {
 unsigned checks=0;
@@ -51,6 +55,52 @@ void guest_fault(wr::Memory& memory,const std::function<void()>& operation,unsig
     check(caught,"expected guest memory fault");
     other_thread_can_enter(memory);
 }
+#if defined(_WIN32) && defined(WIN2WIN_HW_FAULT_MEM)
+void __cdecl test_se_translator(unsigned int, _EXCEPTION_POINTERS*) {}
+
+bool has_hardware_fault(wr::FlatMem& memory, wr::Memory::U32 address, unsigned access) {
+    try {
+        if (access == wr::Memory::Write) memory.store(address, 0x12345678, 32);
+        else (void)memory.load(address, 32);
+    } catch (const wr::GuestFault& fault) {
+        return fault.kind == wr::FaultKind::memory && fault.address == address &&
+               fault.memory_access == access &&
+               std::string_view(fault.what()).starts_with("hardware flat-arena ");
+    }
+    return false;
+}
+
+void hardware_fault_arenas() {
+    wr::Memory first, second;
+    check(first.enable_flat_arena() && second.enable_flat_arena(), "could not reserve two hardware fault arenas");
+    first.set_single_threaded(true);
+    second.set_single_threaded(true);
+    const auto previous = ::_set_se_translator(test_se_translator);
+    {
+        auto older = std::make_unique<wr::FlatMem>(first);
+        const auto newer = std::make_unique<wr::FlatMem>(second);
+        check(has_hardware_fault(*older, 0x10100, wr::Memory::Read), "nested arena masked original read fault");
+        check(has_hardware_fault(*newer, 0x20200, wr::Memory::Write), "nested arena lost its write fault");
+        older.reset();
+        check(has_hardware_fault(*newer, 0x30300, wr::Memory::Read), "retiring older arena broke the active arena");
+    }
+    check(::_set_se_translator(previous) == test_se_translator, "hardware arena retained the caller's SEH translator");
+
+    std::barrier<> ready(2);
+    bool first_caught = false, second_caught = false;
+    const auto run = [&](wr::Memory& memory, wr::Memory::U32 address, bool& caught) {
+        wr::FlatMem flat(memory);
+        ready.arrive_and_wait();
+        caught = has_hardware_fault(flat, address, wr::Memory::Write);
+        ready.arrive_and_wait();
+    };
+    std::thread a(run, std::ref(first), 0x40400u, std::ref(first_caught));
+    std::thread b(run, std::ref(second), 0x50500u, std::ref(second_caught));
+    a.join();
+    b.join();
+    check(first_caught && second_caught, "concurrent host threads attributed faults to the wrong guest arena");
+}
+#endif
 }
 int main() {
     try {
@@ -89,6 +139,9 @@ int main() {
         catch(const std::runtime_error&) {width_fault=true;}
         check(width_fault,"invalid-width exception missing");
         other_thread_can_enter(memory);
+#if defined(_WIN32) && defined(WIN2WIN_HW_FAULT_MEM)
+        hardware_fault_arenas();
+#endif
         std::cout<<checks<<" exception-unwind and post-fault cross-thread assertions passed\n";
         return 0;
     } catch(const std::exception& error) {

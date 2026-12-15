@@ -144,6 +144,16 @@ verification gate.
   The VC80 conformance fixture matches native overflow and repair observations
   on primary and worker threads in both execution modes.
 
+- Hardware-fault attribution uses the active guest arenas on the faulting
+  host thread. Tests cover nested and concurrent host use, out-of-order
+  retirement, and restoration of the caller's SEH translator. The same
+  generated stack-guard fixture matches the native observations with
+  hardware faults disabled or enabled, on primary and worker threads.
+  One clean MSVC Release build per mode took 80.79 seconds with
+  `/EHsc` and 79.14 seconds with `/EHa`. The linked executable grew from
+  5,236,224 to 5,567,488 bytes (6.33%), and the PE exception directory
+  grew from 213,696 to 229,356 bytes (7.33%).
+
 - Git stores text with LF and checks it out with LF, with CRLF checkouts
   for Windows command scripts. The source policy checks the index so it
   also catches non-normalized text added outside the usual Git filters.
@@ -220,7 +230,7 @@ outstanding requirement.
 | Duplicate emission paths | Partial | Page and function emission share branch and successor output. Mode-specific paths still need separate coverage and consolidation. |
 | Per-site and per-function generated TLS | Addressed | Indirect dispatch uses one bounded thread-local cache at the dispatcher. The frontend checks the emitted storage count. Guard bookkeeping uses shared runtime support. |
 | Fast x87 precision and cost | Partial | Verified inline paths preserve extended values and use native helpers for the remaining cases. Stack representation and performance work remain open. |
-| Hardware-fault unwind cost | Partial | The build propagates the required MSVC exception mode. The cost of the hardware-fault build and its unwinding boundaries still need matched measurements. |
+| Hardware-fault unwind cost | Partial | Matched MSVC fixture builds quantify code and exception-directory growth. The arena translator now attributes nested and concurrent faults correctly and restores the prior thread handler. Generated BFBC2 runtime cost remains unmeasured. |
 | Unbounded retired pages | Addressed | Flat arena retirement waits for existing views to leave and then reclaims pages. Runtime tests exercise held views, concurrent access, release, and recommit. |
 | API mutex contention | Partial | Timing separates wait time from handler execution by thunk. Contention and callback lock scope still need workload evidence. |
 | Cross-boundary TLS and exceptions | Partial | Focused fixtures cover TLS and bounded guest unwind. Delay-loaded lifecycle and nested, vectored, or edited-context paths remain in roadmap item R4. |

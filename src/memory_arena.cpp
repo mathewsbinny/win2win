@@ -11,40 +11,60 @@
 #else
 #include <sys/mman.h>
 #endif
-#include <atomic>
-
 namespace wr::detail {
-namespace {
-std::atomic<std::uintptr_t> g_hw_arena_base{0};
 #if defined(_WIN32) && defined(WIN2WIN_HW_FAULT_MEM)
+namespace {
+thread_local _se_translator_function previous_translator = nullptr;
+
 void __cdecl hw_se_translator(unsigned int code, EXCEPTION_POINTERS* ep) {
     if (code == EXCEPTION_ACCESS_VIOLATION && ep && ep->ExceptionRecord &&
         ep->ExceptionRecord->NumberParameters >= 2) {
-        const auto base = g_hw_arena_base.load(std::memory_order_acquire);
-        const auto fault_addr = static_cast<std::uintptr_t>(ep->ExceptionRecord->ExceptionInformation[1]);
-        if (base && fault_addr >= base && fault_addr < base + 0x100000000ull) {
-            const auto guest_va = static_cast<Memory::U32>(fault_addr - base);
-            const bool is_write = ep->ExceptionRecord->ExceptionInformation[0] == 1;
-            GuestFault gf(FaultKind::memory, guest_va, is_write ? "hardware flat-arena write fault" : "hardware flat-arena read fault");
-            gf.memory_access = is_write ? Memory::Write : Memory::Read;
-            throw gf;
+        const auto& record = *ep->ExceptionRecord;
+        const auto fault_address = static_cast<std::uintptr_t>(record.ExceptionInformation[1]);
+        if (const auto address = HardwareFaultArena::guest_address(fault_address)) {
+            const auto access = record.ExceptionInformation[0];
+            const auto operation = access == 1 ? "write" : access == 8 ? "execute" : "read";
+            GuestFault fault(FaultKind::memory, *address, std::string("hardware flat-arena ") + operation + " fault");
+            fault.memory_access = access == 1 ? Memory::Write : access == 8 ? Memory::Execute : Memory::Read;
+            throw fault;
         }
     }
-    throw GuestFault(FaultKind::unsupported, 0u, "unhandled host structured exception");
+    if (previous_translator) previous_translator(code, ep);
+    else throw GuestFault(FaultKind::unsupported, 0u, "unhandled host structured exception");
 }
-#endif
 }
 
-void install_hw_fault_translator(std::uint8_t* arena_base) noexcept {
-    if (arena_base) g_hw_arena_base.store(reinterpret_cast<std::uintptr_t>(arena_base), std::memory_order_release);
-#if defined(_WIN32) && defined(WIN2WIN_HW_FAULT_MEM)
-    thread_local bool installed = false;
-    if (!installed) {
-        ::_set_se_translator(hw_se_translator);
-        installed = true;
-    }
-#endif
+thread_local HardwareFaultArena* HardwareFaultArena::current_ = nullptr;
+
+HardwareFaultArena::HardwareFaultArena(std::uint8_t* base) noexcept : base_(base) {
+    if (!base_) return;
+    older_ = current_;
+    if (older_) older_->newer_ = this;
+    else previous_translator = ::_set_se_translator(hw_se_translator);
+    current_ = this;
 }
+
+HardwareFaultArena::~HardwareFaultArena() {
+    if (!base_) return;
+    if (newer_) newer_->older_ = older_;
+    else current_ = older_;
+    if (older_) older_->newer_ = newer_;
+    if (!current_) {
+        ::_set_se_translator(previous_translator);
+        previous_translator = nullptr;
+    }
+}
+
+std::optional<std::uint32_t> HardwareFaultArena::guest_address(std::uintptr_t host_address) noexcept {
+    for (auto* arena = current_; arena; arena = arena->older_) {
+        const auto base = reinterpret_cast<std::uintptr_t>(arena->base_);
+        if (host_address >= base && host_address - base < 0x100000000ull)
+            return static_cast<std::uint32_t>(host_address - base);
+    }
+    return std::nullopt;
+}
+#endif
+
 std::uint8_t* reserve_flat_arena(std::size_t bytes) noexcept {
     if constexpr (sizeof(void*) < 8) return nullptr;
 #ifdef _WIN32
