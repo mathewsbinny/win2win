@@ -777,6 +777,56 @@ def check_behavior_gate():
             verifier.assert_not_called()
 
 
+def check_call_frontier():
+    from verify_call_frontier import REGISTERS, SCHEMA, verify
+
+    # Increment a global, push an argument, and stop before calling a stub.
+    body = bytes.fromhex("83050000007201 6a05")
+    tail = bytes.fromhex("e801000000 cc c3")
+    with TemporaryDirectory(prefix="w2w-call-frontier-") as tmp:
+        original = Path(tmp) / "original.exe"
+        rebuilt = Path(tmp) / "rebuilt.exe"
+        original.write_bytes(make_pe(body + tail))
+        rebuilt.write_bytes(make_pe(body + tail, base=0x600000))
+
+        def side(path, entry):
+            return {"sha256": digest(path), "entry": entry, "call": entry + len(body),
+                    "target": entry + len(body) + 6}
+
+        contract = {
+            "schema": SCHEMA,
+            "original": side(original, 0x401000),
+            "rebuilt": side(rebuilt, 0x601000),
+            "registers": dict.fromkeys(REGISTERS, 0) | {"esp": 0x71001000, "eflags": 2},
+            "memory_inputs": [{"address": 0x72000000, "bytes": "03000000"},
+                              {"address": 0x71000ffc, "bytes": "ffffffff"}],
+            "instruction_budget": 2,
+        }
+        result = verify(contract, original, rebuilt)
+        assert result["behavior_matches"] and result["prefix_bytes"]["byte_exact"]
+        assert not result["whole_pe_identity"]
+        assert result["inputs"]["original"]["steps"] == 2
+        assert result["original"]["writes"] == [
+            {"address": 0x72000000, "before": "03000000", "after": "04000000"},
+            {"address": 0x71000ffc, "before": "ffffffff", "after": "05000000"},
+        ]
+        rejects(lambda: verify(dict(contract, instruction_budget=1), original, rebuilt),
+                "instruction budget exhausted")
+        partial = [{"address": 0x72000000, "bytes": "030000"}, contract["memory_inputs"][1]]
+        rejects(lambda: verify(dict(contract, memory_inputs=partial), original, rebuilt),
+                "undeclared prefix memory access")
+        wrong_target = dict(contract["rebuilt"], target=0x601000)
+        rejects(lambda: verify(dict(contract, rebuilt=wrong_target), original, rebuilt),
+                "does not match its declared direct target")
+
+        rebuilt.write_bytes(make_pe(body[:-1] + b"\x06" + tail, base=0x600000))
+        rejects(lambda: verify(contract, original, rebuilt), "PE differs from the contract hash")
+        result = verify(dict(contract, rebuilt=side(rebuilt, 0x601000)), original, rebuilt)
+        assert not result["behavior_matches"] and not result["prefix_bytes"]["byte_exact"]
+        assert result["first_difference"] == {"path": "/writes/1/after", "original": "05000000",
+                                              "rebuilt": "06000000"}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ctest", type=Path, default=shutil.which("ctest"))
@@ -801,6 +851,7 @@ def main():
     check_ctest(args.ctest)
     check_checkpoint_suite(args.ctest)
     check_behavior_gate()
+    check_call_frontier()
     print("Checkpoint receipts, initializer order, cache, recipe, graph-index and labelled Verification Mode contracts passed.")
 
 

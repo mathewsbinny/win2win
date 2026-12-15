@@ -67,6 +67,16 @@ bodies**. A bounded BFBC2 startup checkpoint verified behavior for **2,989 of
 2,989 non-null C++ initializer slots** in order. The standalone x86 menu,
 playable level, and whole-game PE identity remain separate open milestones.
 
+The Win32 reconstruction batch now verifies the observed resource-loader path
+up to its first allocator call. Two offline replays each matched 162,420
+archived trace records. The linked fixture matched the original across the 11
+instructions before the call, all 43 prefix bytes, the general registers and
+flags, and ten ordered memory writes. The prefix has zero PE base relocations
+on both sides. The call's relative displacement differs because the fixture
+uses a local stub. Whole-image identity, the alternate branch, and the
+allocator's behavior remain open. The batch verified 12 pinned instruction
+boundaries and the direct call edge, and all 22 Verification Mode tests passed.
+
 ## Checkpoint history and next build
 
 Checkpoints 1782 and 1783 are retired. Their logs, graph pins, and differential

@@ -1,0 +1,159 @@
+"""Compare original and rebuilt PE32 prefixes at a declared direct call."""
+
+import argparse
+from hashlib import sha256
+import json
+from pathlib import Path
+
+from capstone import CS_ARCH_X86, CS_MODE_32, Cs
+from capstone.x86 import X86_OP_IMM
+import pefile
+from unicorn import (Uc, UC_ARCH_X86, UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE,
+                     UC_MEM_WRITE, UC_MODE_32, UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE)
+from unicorn import x86_const
+
+from compare_bytes import RelocationIndex, compare
+from compare_pe import compare_relocations
+from export_leaf import read_code
+from run_reconstruction_batch import first_difference
+
+
+REGISTERS = {name: getattr(x86_const, f"UC_X86_REG_{name.upper()}") for name in
+             ("eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "eflags")}
+SCHEMA = "win2win.call-frontier-input.v1"
+PAGE = 0x1000
+
+
+def page(address):
+    return address & -PAGE
+
+
+def replay(pe, side, state, spans, budget):
+    entry, call, target = (side[name] for name in ("entry", "call", "target"))
+    if not all(type(at) is int for at in (entry, call, target)) or not 0 <= entry < call <= 0xfffffffa:
+        raise ValueError("expected an ordered executable prefix ending at a call")
+    decoder = Cs(CS_ARCH_X86, CS_MODE_32)
+    decoder.detail = True
+    instruction = next(decoder.disasm(read_code(pe, call, 15), call, 1), None)
+    if (instruction is None or instruction.mnemonic != "call" or len(instruction.operands) != 1
+            or instruction.operands[0].type != X86_OP_IMM
+            or (instruction.operands[0].imm & 0xffffffff) != target):
+        raise ValueError(f"call at {call:#x} does not match its declared direct target")
+    read_code(pe, target, 1, exact=True)
+    code = read_code(pe, entry, call - entry, exact=True)
+    code_start, code_end = page(entry), page(call + instruction.size - 1) + PAGE
+    machine = Uc(UC_ARCH_X86, UC_MODE_32)
+    machine.mem_map(code_start, code_end - code_start)
+    machine.mem_write(entry, code + instruction.bytes)
+    machine.mem_protect(code_start, code_end - code_start, UC_PROT_READ | UC_PROT_EXEC)
+    mapped = set()
+    declared = set()
+    for address, data in spans:
+        addresses = set(range(address, address + len(data)))
+        if declared.intersection(addresses) or any(code_start <= at < code_end for at in addresses):
+            raise ValueError("overlapping replay inputs or input overlapping executable code")
+        declared.update(addresses)
+        for at in range(page(address), page(address + len(data) - 1) + PAGE, PAGE):
+            if at not in mapped:
+                machine.mem_map(at, PAGE, UC_PROT_READ | UC_PROT_WRITE)
+                mapped.add(at)
+        machine.mem_write(address, data)
+    for name, register in REGISTERS.items():
+        machine.reg_write(register, state[name])
+    writes = []
+    steps = 0
+    stopped = False
+
+    def step(cpu, address, size, _):
+        nonlocal steps, stopped
+        if address == call:
+            stopped = True
+            cpu.emu_stop()
+        elif steps == budget:
+            cpu.emu_stop()
+        elif address < entry or address + size > call:
+            raise ValueError(f"execution left the declared prefix at {address:#x}")
+        else:
+            steps += 1
+
+    def access(cpu, kind, address, size, value, _):
+        if any(at not in declared for at in range(address, address + size)):
+            raise ValueError(f"undeclared prefix memory access at {address:#x}")
+        if kind == UC_MEM_WRITE:
+            before = bytes(cpu.mem_read(address, size)).hex()
+            after = (value & ((1 << (8 * size)) - 1)).to_bytes(size, "little").hex()
+            writes.append({"address": address, "before": before, "after": after})
+
+    machine.hook_add(UC_HOOK_CODE, step)
+    machine.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, access)
+    machine.emu_start(entry, 0, count=budget + 1)
+    if not stopped:
+        raise ValueError("instruction budget exhausted before the declared call")
+    observation = {"registers": {name: machine.reg_read(reg) for name, reg in REGISTERS.items()},
+                   "writes": writes, "memory": [bytes(machine.mem_read(at, len(data))).hex() for at, data in spans]}
+    return code, bytes(instruction.bytes), RelocationIndex(pe).function_entries(entry, len(code)), observation, steps
+
+
+def verify(contract, original, rebuilt):
+    if contract.get("schema") != SCHEMA:
+        raise ValueError("unsupported call-frontier contract")
+    budget = contract.get("instruction_budget", 256)
+    if type(budget) is not int or budget < 1:
+        raise ValueError("expected a positive instruction budget")
+    registers = contract["registers"]
+    if set(registers) != set(REGISTERS) or any(type(v) is not int or not 0 <= v <= 0xffffffff
+                                               for v in registers.values()):
+        raise ValueError("expected a complete 32-bit general register and flags input")
+    spans = [(row["address"], bytes.fromhex(row["bytes"])) for row in contract["memory_inputs"]]
+    if any(not data or type(at) is not int or not 0 <= at < at + len(data) <= 0x100000000
+           for at, data in spans):
+        raise ValueError("expected nonempty input bytes inside the guest address space")
+
+    rows, blobs = {}, {}
+    for name, image in (("original", original), ("rebuilt", rebuilt)):
+        blob = image.read_bytes()
+        blobs[name] = blob
+        spec = contract[name]
+        if sha256(blob).hexdigest() != spec["sha256"]:
+            raise ValueError(f"{name} PE differs from the contract hash")
+        with pefile.PE(data=blob, fast_load=True) as pe:
+            if (pe.FILE_HEADER.Machine, pe.OPTIONAL_HEADER.Magic) != (0x14c, 0x10b):
+                raise ValueError("expected i386 PE32 images")
+            rows[name] = replay(pe, spec, registers, spans, budget)
+
+    old, new = rows["original"], rows["rebuilt"]
+    original_observation, rebuilt_observation = old[3], new[3]
+    difference = first_difference(original_observation["writes"], rebuilt_observation["writes"], "/writes")
+    difference = difference or first_difference(original_observation, rebuilt_observation)
+    return {
+        "schema": "win2win.call-frontier-verification.v1",
+        "behavior_matches": difference is None,
+        "first_difference": difference,
+        "prefix_bytes": compare(old[0], new[0], contract["original"]["entry"], contract["rebuilt"]["entry"],
+                                "prefix ending before the declared call"),
+        "call_bytes": compare(old[1], new[1], contract["original"]["call"], contract["rebuilt"]["call"],
+                              "direct call at the stop"),
+        "relocations": compare_relocations(old[2], new[2]),
+        "whole_pe_identity": blobs["original"] == blobs["rebuilt"],
+        "original": original_observation,
+        "rebuilt": rebuilt_observation,
+        "inputs": {name: dict(contract[name], steps=rows[name][4]) for name in rows},
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("original", "rebuilt", "contract", "out"):
+        parser.add_argument(f"--{name}", required=True, type=Path)
+    parser.add_argument("--report-only", action="store_true",
+                        help="let the reconstruction batch evaluate the paired observations")
+    args = parser.parse_args()
+    raw = args.contract.read_bytes()
+    result = verify(json.loads(raw), args.original, args.rebuilt)
+    result["contract_sha256"] = sha256(raw).hexdigest()
+    args.out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    return int(not args.report_only and not result["behavior_matches"])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -42,6 +42,35 @@ python -B "$tools/verify_bfbc2.py" --game $game --lift-image $liftInput --win32 
 
 `verification.json` records separately whether the Win32 result matched the original for each vector and which x64 machine-state observations differed. The original routine bytes run in Unicorn. The Win32 replay compares returned values and output bytes, including the bytes beyond the last written record.
 
+## Compare the state at a startup call
+
+Run the bounded offline comparator with a `win2win.call-frontier-input.v1`
+JSON contract.
+
+```powershell
+python tools/source-reconstruction/verify_call_frontier.py --original original.exe --rebuilt rebuilt.exe --contract frontier.json --out frontier-report.json
+```
+
+Give each image's SHA-256 and preferred virtual addresses for `entry`, `call`,
+and the direct `target`. Provide shared initial `registers` (eight general
+registers plus EFLAGS), and list the required memory snapshots in
+`memory_inputs` as objects with an integer `address` and hex `bytes`. Set
+`instruction_budget` to bound the path when the 256-instruction default is
+insufficient. The replay uses executable bytes from the pinned images and
+rejects memory accesses outside the declared snapshots.
+
+Both runs stop before executing the call. Compare the ordered memory writes,
+their before and after bytes, the final register values, and the final
+snapshots. The JSON also reports the prefix bytes, call bytes, prefix relocation
+entries, and whole-image identity separately. A reconstruction batch can use
+this command with `--report-only` as its verifier and read the paired `original` and
+`rebuilt` observations from the report. The batch can then capture its normal
+failure replay even when those observations diverge. This replay compares
+general registers, flags, and declared memory in a flat x86 model. Use a
+separate native fixture or an
+extended replay to verify the callee and return path.
+
+
 ## Compare function bytes
 
 With an automatic export manifest, `compare_bytes.py` uses the linker map to find the candidate function and decodes its body independently of the reference body. For other routines, pass one or more `--pair ORIGINAL_VA:SIZE:REBUILT_VA:SIZE` values, using independently established boundaries for both functions. Include the return instruction and exclude unrelated padding after it.
