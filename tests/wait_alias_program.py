@@ -53,6 +53,12 @@ EXPECTED = {
     "sta_apc_observation": (0x1234, 0xa17),
     "sta_abandoned_mutex": (0, 128),
     "sta_abandoned_mutex_release": (1, 0x1234),
+    "worker_alias_wait_all": (0xffffffff, 87),
+    "worker_alias_wait_all_preserves_event": (0, 87),
+    "worker_alias_wait_any": (0, 87),
+    "worker_alias_wait_any_preserves_event": (0, 87),
+    "process_alias_wait_all": (0xffffffff, 87),
+    "process_alias_wait_all_preserves_event": (0, 87),
 }
 
 
@@ -103,7 +109,7 @@ def main():
         assert observed == expected, {name: (expected[name], actual) for name, actual in observed.items()
                                      if actual != expected[name]}
         rows = json.loads(report.read_text(encoding="utf-8"))["api_dispatch_totals"]
-        for name, count in (("WaitForMultipleObjects", 5), ("WaitForMultipleObjectsEx", 1),
+        for name, count in (("WaitForMultipleObjects", 7), ("WaitForMultipleObjectsEx", 2),
                             ("CoWaitForMultipleHandles", 23)):
             matches = [(row["attempted"], row["completed"]) for row in rows if row["symbol"] == name]
             assert matches == [(count, count)], (name, matches)

@@ -325,7 +325,10 @@ struct WaitObject {
     std::shared_ptr<std::FILE> file;
     std::uintptr_t native_file{};
 
-    const void* identity() const {
+    const void* identity(Process& guest) const {
+        // Different guest handles can refer to the same thread or process.
+        if(thread)return guest.guest_thread_settings(thread);
+        if(process)return &guest;
         if(event)return event.get();
         if(mutex)return mutex.get();
         if(file)return file.get();
@@ -455,7 +458,7 @@ U32 wait_objects(Process& process,std::span<const U32> tokens,bool wait_all,bool
         auto& object=objects[index];
         if(!resolve_wait_object(process,tokens[index],object,allow_pseudo))return finish(wait_failed);
         if(wait_all) {
-            const auto identity=object.identity();
+            const auto identity=object.identity(process);
             if(!seen_tokens.insert(tokens[index]).second ||
                (identity && !seen_objects.insert(identity).second)) {
                 process.set_error(87);

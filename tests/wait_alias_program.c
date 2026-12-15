@@ -135,6 +135,41 @@ static void observe_abandoned_mutex(HANDLE event) {
     CloseHandle(mutex);
 }
 
+static HANDLE duplicate_same_access(HANDLE source) {
+    HANDLE current=GetCurrentProcess(), copy=NULL;
+    if(!DuplicateHandle(current,source,current,&copy,0,FALSE,DUPLICATE_SAME_ACCESS))
+        ExitProcess(12);
+    return copy;
+}
+
+static void observe_mixed_wait_aliases(HANDLE worker,HANDLE event) {
+    HANDLE worker_alias=duplicate_same_access(worker);
+    HANDLE process_a=duplicate_same_access(GetCurrentProcess());
+    HANDLE process_b=duplicate_same_access(GetCurrentProcess());
+    HANDLE mixed[3]={event,worker,worker_alias};
+
+    SetEvent(event);
+    SetLastError(SENTINEL);
+    observe(WaitForMultipleObjects(3,mixed,TRUE,0));
+    observe(WaitForSingleObject(event,0));
+
+    SetEvent(event);
+    HANDLE ready_pair[2]={worker_alias,event};
+    observe(WaitForMultipleObjects(2,ready_pair,FALSE,0));
+    observe(WaitForSingleObject(event,0));
+
+    mixed[1]=process_a;
+    mixed[2]=process_b;
+    SetEvent(event);
+    SetLastError(SENTINEL);
+    observe(WaitForMultipleObjectsEx(3,mixed,TRUE,0,FALSE));
+    observe(WaitForSingleObject(event,0));
+
+    CloseHandle(process_b);
+    CloseHandle(process_a);
+    CloseHandle(worker_alias);
+}
+
 void probe(void) {
     HANDLE blocker = CreateEventA(0, FALSE, FALSE, 0);
     HANDLE gate = CreateEventA(0, FALSE, TRUE, 0);
@@ -183,6 +218,7 @@ void probe(void) {
     observe(WaitForSingleObject(gate, 0));
     observe_abandoned_mutex(blocker);
     observe_sta_flags(blocker);
+    observe_mixed_wait_aliases(thread,blocker);
 
     DWORD written = 0;
     HANDLE output = CreateFileA("record.bin", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
