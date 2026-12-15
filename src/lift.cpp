@@ -174,8 +174,18 @@ std::optional<std::string> try_translate_fast_x87(const Instruction& i,const std
     return std::nullopt;
 }
 
+enum class BranchPredicate {
+    overflow, no_overflow, below, not_below, zero, nonzero, below_or_equal, above,
+    sign, no_sign, parity, no_parity, less, greater_or_equal, less_or_equal, greater,
+    cx_zero, ecx_zero, count_nonzero, count_nonzero_and_equal, count_nonzero_and_not_equal,
+};
+struct BranchCondition {
+    BranchPredicate predicate;
+    unsigned decrement_width{};
+};
 struct LoweredInstruction {
     std::string code;
+    std::optional<BranchCondition> branch;
     bool needs_full_cpu{};
     bool may_fault{};
 };
@@ -721,38 +731,70 @@ std::string translate_sse(const Instruction& i,LoweredInstruction& lowered) {
     }
     return "wr::sse_execute(s,"+sse_native_name(i)+",nullptr,"+(integer_flags?"true":"false")+");";
 }
-std::string condition(ZydisMnemonic mnemonic) {
-    switch(mnemonic){
-    case ZYDIS_MNEMONIC_JO:return "(s.flags&wr::OF)!=0";
-    case ZYDIS_MNEMONIC_JNO:return "(s.flags&wr::OF)==0";
-    case ZYDIS_MNEMONIC_JB:return "(s.flags&wr::CF)!=0";
-    case ZYDIS_MNEMONIC_JNB:return "(s.flags&wr::CF)==0";
-    case ZYDIS_MNEMONIC_JZ:return "(s.flags&wr::ZF)!=0";
-    case ZYDIS_MNEMONIC_JNZ:return "(s.flags&wr::ZF)==0";
-    case ZYDIS_MNEMONIC_JBE:return "(s.flags&(wr::CF|wr::ZF))!=0";
-    case ZYDIS_MNEMONIC_JNBE:return "(s.flags&(wr::CF|wr::ZF))==0";
-    case ZYDIS_MNEMONIC_JS:return "(s.flags&wr::SF)!=0";
-    case ZYDIS_MNEMONIC_JNS:return "(s.flags&wr::SF)==0";
-    case ZYDIS_MNEMONIC_JP:return "(s.flags&wr::PF)!=0";
-    case ZYDIS_MNEMONIC_JNP:return "(s.flags&wr::PF)==0";
-    case ZYDIS_MNEMONIC_JL:return "bool(s.flags&wr::SF)!=bool(s.flags&wr::OF)";
-    case ZYDIS_MNEMONIC_JNL:return "bool(s.flags&wr::SF)==bool(s.flags&wr::OF)";
-    case ZYDIS_MNEMONIC_JLE:return "(s.flags&wr::ZF)!=0 || bool(s.flags&wr::SF)!=bool(s.flags&wr::OF)";
-    case ZYDIS_MNEMONIC_JNLE:return "(s.flags&wr::ZF)==0 && bool(s.flags&wr::SF)==bool(s.flags&wr::OF)";
-    case ZYDIS_MNEMONIC_JECXZ:return "s.r[wr::ECX]==0";
-    case ZYDIS_MNEMONIC_JCXZ:return "(s.r[wr::ECX]&0xffffu)==0";
+BranchCondition lower_branch_condition(const Instruction& i) {
+    switch(i.decoded.mnemonic) {
+    case ZYDIS_MNEMONIC_JO:return {BranchPredicate::overflow};
+    case ZYDIS_MNEMONIC_JNO:return {BranchPredicate::no_overflow};
+    case ZYDIS_MNEMONIC_JB:return {BranchPredicate::below};
+    case ZYDIS_MNEMONIC_JNB:return {BranchPredicate::not_below};
+    case ZYDIS_MNEMONIC_JZ:return {BranchPredicate::zero};
+    case ZYDIS_MNEMONIC_JNZ:return {BranchPredicate::nonzero};
+    case ZYDIS_MNEMONIC_JBE:return {BranchPredicate::below_or_equal};
+    case ZYDIS_MNEMONIC_JNBE:return {BranchPredicate::above};
+    case ZYDIS_MNEMONIC_JS:return {BranchPredicate::sign};
+    case ZYDIS_MNEMONIC_JNS:return {BranchPredicate::no_sign};
+    case ZYDIS_MNEMONIC_JP:return {BranchPredicate::parity};
+    case ZYDIS_MNEMONIC_JNP:return {BranchPredicate::no_parity};
+    case ZYDIS_MNEMONIC_JL:return {BranchPredicate::less};
+    case ZYDIS_MNEMONIC_JNL:return {BranchPredicate::greater_or_equal};
+    case ZYDIS_MNEMONIC_JLE:return {BranchPredicate::less_or_equal};
+    case ZYDIS_MNEMONIC_JNLE:return {BranchPredicate::greater};
+    case ZYDIS_MNEMONIC_JECXZ:return {BranchPredicate::ecx_zero};
+    case ZYDIS_MNEMONIC_JCXZ:return {BranchPredicate::cx_zero};
+    case ZYDIS_MNEMONIC_LOOP:return {BranchPredicate::count_nonzero,i.decoded.address_width};
+    case ZYDIS_MNEMONIC_LOOPE:return {BranchPredicate::count_nonzero_and_equal,i.decoded.address_width};
+    case ZYDIS_MNEMONIC_LOOPNE:return {BranchPredicate::count_nonzero_and_not_equal,i.decoded.address_width};
     default:throw std::runtime_error("unsupported conditional branch");
     }
 }
-std::pair<std::string,std::string> conditional_parts(const Instruction& i) {
-    const auto op=i.decoded.mnemonic;
-    if(op==ZYDIS_MNEMONIC_LOOP || op==ZYDIS_MNEMONIC_LOOPE || op==ZYDIS_MNEMONIC_LOOPNE) {
-        const auto aw=std::to_string(i.decoded.address_width);
-        const std::string extra=op==ZYDIS_MNEMONIC_LOOPE?" && (s.flags&wr::ZF)":op==ZYDIS_MNEMONIC_LOOPNE?" && !(s.flags&wr::ZF)":"";
-        return {"wr::set_reg(s,wr::ECX,wr::reg(s,wr::ECX,"+aw+")-1,"+aw+");",
-                "wr::reg(s,wr::ECX,"+aw+")!=0"+extra};
+std::string render_branch_predicate(const BranchCondition& condition) {
+    switch(condition.predicate) {
+    case BranchPredicate::overflow:return "(s.flags&wr::OF)!=0";
+    case BranchPredicate::no_overflow:return "(s.flags&wr::OF)==0";
+    case BranchPredicate::below:return "(s.flags&wr::CF)!=0";
+    case BranchPredicate::not_below:return "(s.flags&wr::CF)==0";
+    case BranchPredicate::zero:return "(s.flags&wr::ZF)!=0";
+    case BranchPredicate::nonzero:return "(s.flags&wr::ZF)==0";
+    case BranchPredicate::below_or_equal:return "(s.flags&(wr::CF|wr::ZF))!=0";
+    case BranchPredicate::above:return "(s.flags&(wr::CF|wr::ZF))==0";
+    case BranchPredicate::sign:return "(s.flags&wr::SF)!=0";
+    case BranchPredicate::no_sign:return "(s.flags&wr::SF)==0";
+    case BranchPredicate::parity:return "(s.flags&wr::PF)!=0";
+    case BranchPredicate::no_parity:return "(s.flags&wr::PF)==0";
+    case BranchPredicate::less:return "bool(s.flags&wr::SF)!=bool(s.flags&wr::OF)";
+    case BranchPredicate::greater_or_equal:return "bool(s.flags&wr::SF)==bool(s.flags&wr::OF)";
+    case BranchPredicate::less_or_equal:return "(s.flags&wr::ZF)!=0 || bool(s.flags&wr::SF)!=bool(s.flags&wr::OF)";
+    case BranchPredicate::greater:return "(s.flags&wr::ZF)==0 && bool(s.flags&wr::SF)==bool(s.flags&wr::OF)";
+    case BranchPredicate::ecx_zero:return "s.r[wr::ECX]==0";
+    case BranchPredicate::cx_zero:return "(s.r[wr::ECX]&0xffffu)==0";
+    case BranchPredicate::count_nonzero:
+        return "wr::reg(s,wr::ECX,"+std::to_string(condition.decrement_width)+")!=0";
+    case BranchPredicate::count_nonzero_and_equal:
+        return "wr::reg(s,wr::ECX,"+std::to_string(condition.decrement_width)+")!=0 && (s.flags&wr::ZF)";
+    case BranchPredicate::count_nonzero_and_not_equal:
+        return "wr::reg(s,wr::ECX,"+std::to_string(condition.decrement_width)+")!=0 && !(s.flags&wr::ZF)";
     }
-    return {"",condition(op)};
+    throw std::logic_error("invalid lowered branch predicate");
+}
+void emit_branch_counter_update(std::ostream& out,const BranchCondition& condition,std::string_view suffix={}) {
+    if(condition.decrement_width)
+        out<<"wr::set_reg(s,wr::ECX,wr::reg(s,wr::ECX,"<<condition.decrement_width<<")-1,"<<condition.decrement_width<<");"<<suffix;
+}
+void emit_lowered_statement(std::ostream& out,const Instruction& i,const LoweredInstruction& lowered) {
+    if(lowered.branch) {
+        emit_branch_counter_update(out,*lowered.branch);
+        out<<"s.eip=("<<render_branch_predicate(*lowered.branch)<<")?"<<number(*i.target)<<':'<<number(i.next())<<';';
+    } else out<<lowered.code;
 }
 std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x87,LoweredInstruction& lowered) {
     auto& needs_full_cpu=lowered.needs_full_cpu;
@@ -794,8 +836,8 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
     if(i.decoded.attributes&(ZYDIS_ATTRIB_HAS_REP|ZYDIS_ATTRIB_HAS_REPE|ZYDIS_ATTRIB_HAS_REPNE))throw std::runtime_error("unsupported repeated instruction");
     if(i.flow==Flow::conditional) {
         if(!i.target)throw std::runtime_error("conditional branch without a target");
-        const auto [prefix,cond]=conditional_parts(i);
-        return prefix+"s.eip=("+cond+")?"+number(*i.target)+":"+number(i.next())+";";
+        lowered.branch=lower_branch_condition(i);
+        return {};
     }
     if(op==ZYDIS_MNEMONIC_JMP || op==ZYDIS_MNEMONIC_CALL) {
         if(i.decoded.operand_width!=32)throw std::runtime_error("16-bit control transfer not implemented");
@@ -1069,6 +1111,7 @@ LoweredInstruction translate(const Instruction& i,bool skip_flags=false,bool fas
     result.may_fault=i.decoded.mnemonic!=ZYDIS_MNEMONIC_LEA &&
         std::ranges::any_of(operands,[](const auto& operand){return operand.type==ZYDIS_OPERAND_TYPE_MEMORY;});
     result.code=translate_unlocked(i,skip_flags,fast_x87,result);
+    if(result.branch)return result; // Conditional control transfers do not accept LOCK.
     if(i.decoded.mnemonic==ZYDIS_MNEMONIC_CMPXCHG8B)return result; // the helper holds the memory lock
     if(i.decoded.mnemonic==ZYDIS_MNEMONIC_XCHG && (i.operands[0].type==ZYDIS_OPERAND_TYPE_MEMORY || i.operands[1].type==ZYDIS_OPERAND_TYPE_MEMORY))
         return result; // handled via Memory::atomic_xchg
@@ -1223,13 +1266,15 @@ std::string emit_cpp(const Graph& g,const std::string& name,bool partial) {
     for(const auto& declaration:fp_declarations)out<<"extern \"C\" void "<<declaration<<"(void*,void*,std::uint32_t*);\n";
     out<<"void "<<name<<"(wr::Cpu& s,wr::Memory& m,wr::U32 stop,std::uint64_t budget,wr::External external=nullptr,void* user=nullptr) {\nwr::FlatMem fm(m);\nwhile(s.eip!=stop) {\nwr::tick(budget,s.eip);\nswitch(s.eip) {\n";
     for(const auto& [pc,i]:g.instructions) {
-        std::string statement;
-        try{statement=translate(i).code;}catch(const std::exception& e){
+        LoweredInstruction lowered;
+        try{lowered=translate(i);}catch(const std::exception& e){
             const auto message="cannot lift "+hex(pc)+" ("+i.text+"): "+e.what();
             if(!partial)throw std::runtime_error(message);
-            statement="throw wr::GuestFault(wr::FaultKind::unsupported,s.eip,"+quote(message)+");";
+            lowered.code="throw wr::GuestFault(wr::FaultKind::unsupported,s.eip,"+quote(message)+");";
         }
-        out<<"case "<<number(pc)<<": { "<<statement<<"\n";
+        out<<"case "<<number(pc)<<": { ";
+        emit_lowered_statement(out,i,lowered);
+        out<<'\n';
         if(i.flow==Flow::normal)out<<"s.eip="<<number(i.next())<<";\n";
         out<<"break; }\n";
     }
@@ -1478,8 +1523,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         std::size_t idx{};
         std::vector<std::uint8_t> raw_bytes;
         std::string effects;
-        std::string cond_prefix;
-        std::string cond_expr;
+        std::optional<BranchCondition> condition;
         std::string fused_setup;
         Address fused_jcc_pc{};
         Address fused_target{};
@@ -1523,7 +1567,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         const bool observes_return=!lifted_slots.empty() && i.decoded.mnemonic==ZYDIS_MNEMONIC_RET &&
             i.decoded.operand_width==32;
         if(observes_return)body<<"const auto return_stack=s.r[wr::ESP];\n";
-        body<<lowered.code<<"\n";
+        if(!lowered.branch)body<<lowered.code<<'\n';
         const bool observes_indirect=!i.target && (i.flow==Flow::call || i.flow==Flow::jump);
         const bool observes_slot=i.absolute_slot && lifted_slots.contains(*i.absolute_slot);
         if(observes_indirect) {
@@ -1542,15 +1586,10 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             body<<"s.pending_lifted_thunk="<<number(*i.target)
                 <<";s.pending_lifted_continuation="<<number(i.next())<<";\n";
         }
-        PageInsn pi{pc,idx,i.bytes,std::move(body).str(),"","","",0,0,0,i.flow,i.target,i.next(),
+        PageInsn pi{pc,idx,i.bytes,std::move(body).str(),lowered.branch,"",0,0,0,i.flow,i.target,i.next(),
                     unsupported,obs_entry,lowered.may_fault,
                     lowered.needs_full_cpu || obs_entry || observes_return || observes_indirect ||
                     (observes_slot && (i.flow==Flow::call || i.flow==Flow::jump)) || thunk_calls.contains(pc)};
-        if(!unsupported && i.flow==Flow::conditional && i.target) {
-            auto [cp,ce]=conditional_parts(i);
-            pi.cond_prefix=std::move(cp);
-            pi.cond_expr=std::move(ce);
-        }
         if(!unsupported && !obs_entry && (i.decoded.mnemonic==ZYDIS_MNEMONIC_CMP || i.decoded.mnemonic==ZYDIS_MNEMONIC_TEST)) {
             const auto next_it=graph.instructions.find(i.next());
             if(next_it!=graph.instructions.end() && (next_it->first>>12)==page &&
@@ -1684,8 +1723,9 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     const auto emit_conditional_branch=[&](std::ostream& out,const PageInsn& pi,const auto& contains) {
         if(pi.observes_entry)
             out<<"{wr::FullCpuScope _fc(cpu_out,s);wr::observe_lifted(cpu_out,wr::LiftedTransfer::entry,"<<number(pi.pc)<<");}\n";
-        if(!pi.cond_prefix.empty())out<<pi.cond_prefix<<"\n";
-        out<<"const bool taken=("<<pi.cond_expr<<");s.eip=taken?"<<number(*pi.target)<<':'<<number(pi.next)<<";\n"
+        const auto& condition=*pi.condition;
+        emit_branch_counter_update(out,condition,"\n");
+        out<<"const bool taken=("<<render_branch_predicate(condition)<<");s.eip=taken?"<<number(*pi.target)<<':'<<number(pi.next)<<";\n"
            <<"last_pc="<<number(pi.pc)<<";if(++completed==limit)return;\n";
         emit_branch_destinations(out,*pi.target,pi.next,contains);
     };
@@ -1697,7 +1737,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     };
     const auto emit_common_successor=[&](std::ostream& out,const PageInsn& pi,const auto& contains) {
         if(pi.unsupported)return false;
-        if(pi.flow==Flow::conditional && pi.target)
+        if(pi.condition)
             emit_conditional_branch(out,pi,contains);
         else if(pi.flow==Flow::normal)
             emit_fixed_successor(out,pi,pi.next,contains);
