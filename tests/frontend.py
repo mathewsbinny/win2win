@@ -2052,11 +2052,12 @@ class Frontend(unittest.TestCase):
         self.assertEqual(manifest['llvm_register_runs']['memory_groups'], 1)
         ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
         self.assertIn('define i32 @wr_llvm_memory_run_L_401000', ir)
+        self.assertNotIn('define i32 @wr_llvm_move_L_401000', ir)
         self.assertNotIn('define i32 @wr_llvm_move_L_401002', ir)
         self.assertIn('fault.2:', ir)
         self.assertIn('call i64 @wr_llvm_memory_load32', ir)
         self.assertIn('call i32 @wr_llvm_memory_store32', ir)
-        self.assertIn('label %fault, label %loaded', ir)
+        self.assertIn('label %fault.1, label %access.1', ir)
         source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
         self.assertIn('wr::detail::rethrow_llvm_memory_fault();', source)
         self.assertIn('wr::detail::load32_with_fault_bridge(fm,', source)
@@ -2087,6 +2088,8 @@ class Frontend(unittest.TestCase):
         self.assertIn('pcs[]={0x401000u,0x401002u,0x401004u}', source)
         self.assertIn('budget+=3u-fault', source)
         self.assertIn('s.eip=0x401006u;last_pc=0x401004u;completed+=3u;', source)
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertIn('define i32 @wr_llvm_move_L_401006', ir)
 
     def test_experimental_llvm_register_run_keeps_step_fallback(self):
         image = make_pe(bytes.fromhex('b801000000 83c002 83e801 c3'))

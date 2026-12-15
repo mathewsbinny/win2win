@@ -678,7 +678,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     std::ostringstream llvm_register_runs,llvm_register_declarations;
     std::size_t llvm_straight_groups=0,llvm_branch_groups=0,llvm_memory_moves=0;
     std::size_t llvm_memory_groups=0,llvm_mixed_memory_groups=0;
-    std::set<Address> llvm_memory_group_interiors;
+    std::set<Address> llvm_memory_group_sites;
     std::vector<Address> llvm_instruction_sites;
     const auto emit_llvm_register_run=[&](std::ostream& out,std::size_t begin,std::size_t end,
                                          const auto& instruction_at) {
@@ -849,7 +849,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     const auto emit_llvm_memory_run=[&](std::ostream& out,std::size_t begin,std::size_t size,
                                         const auto& instruction_at,const auto& contains) {
         const auto& first=instruction_at(begin);
-        if(!project_options.llvm_memory_moves || llvm_memory_group_interiors.contains(first.pc))return;
+        if(!project_options.llvm_memory_moves || llvm_memory_group_sites.contains(first.pc))return;
         std::array<const Instruction*,8> instructions{};
         std::size_t available=0;
         bool has_access=false;
@@ -880,10 +880,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         for(std::size_t n=0;n<count;++n) {
             const auto pc=instructions[n]->address;
             llvm_instruction_sites.push_back(pc);
-            if(n) {
-                out<<',';
-                llvm_memory_group_interiors.insert(pc);
-            }
+            llvm_memory_group_sites.insert(pc);
+            if(n)out<<',';
             out<<number(pc);
         }
         // The first instruction was charged by the caller or the normal guard.
@@ -902,9 +900,9 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         if(!emission)return false;
         ++llvm_memory_moves;
         llvm_instruction_sites.push_back(pi.pc);
-        // A resume inside a group uses the ordinary instruction case. Avoid
-        // emitting another LLVM function for a move already in that group.
-        if(!llvm_memory_group_interiors.contains(pi.pc)) {
+        // An interrupted group uses the ordinary instruction cases, including
+        // its first instruction when the group guard cannot run it.
+        if(!llvm_memory_group_sites.contains(pi.pc)) {
             llvm_register_runs<<emission->ir;
             llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol<<"(wr::U32*,const wr::FlatMem*);\n";
             out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\nif("<<symbol
