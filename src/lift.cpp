@@ -1,7 +1,7 @@
 #include "win2win/core.hpp"
 #include "win2win/hash.hpp"
+#include "project_output.hpp"
 #include <cctype>
-#include <fstream>
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
@@ -1361,123 +1361,6 @@ std::string coverage_json(const Graph& g,std::span<const CoverageImage> images) 
     out << "}\n";
     return out.str();
 }
-namespace {
-using ProjectFiles = std::map<std::string,std::string>;
-namespace fs = std::filesystem;
-constexpr auto project_index_name = ".win2win-generated";
-
-std::string text_sha256(std::string_view contents) {
-    return sha256({reinterpret_cast<const std::uint8_t*>(contents.data()),contents.size()});
-}
-
-std::string read_project_file(const fs::path& path) {
-    if(!fs::is_regular_file(fs::symlink_status(path)))
-        throw std::runtime_error("expected a regular generated file: "+path.string());
-    std::ifstream input(path,std::ios::binary);
-    if(!input)throw std::runtime_error("cannot read generated file: "+path.string());
-    std::ostringstream contents;
-    if(input.peek()!=std::char_traits<char>::eof())contents<<input.rdbuf();
-    if(input.bad() || !contents)throw std::runtime_error("could not read generated file: "+path.string());
-    return contents.str();
-}
-
-ProjectFiles parse_project_index(std::string contents,const std::string& identity) {
-    std::istringstream input(std::move(contents));
-    std::string line;
-    if(!std::getline(input,line) || line!=identity)
-        throw std::runtime_error("generated project belongs to a different executable or module set");
-    ProjectFiles index;
-    while(std::getline(input,line)) {
-        const auto name=line.size()>65?line.substr(65):std::string{};
-        const std::string_view file=name;
-        const bool known_file=file=="CMakeLists.txt" || file=="manifest.json" || file=="README.md" ||
-            file=="main.cpp" || file=="dispatch.cpp" || file=="hot_blocks.cpp" || file=="functions.hpp" || file=="guest-symbols.tsv" ||
-            ((file.starts_with("fn_range_") || file.starts_with("tu_")) &&
-             (file.ends_with(".cpp") || file.ends_with(".hpp")));
-        if(line.size()<=65 || line[64]!=' ' || line.find_first_not_of("0123456789abcdef")!=64 ||
-           !known_file ||
-           name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")!=std::string::npos ||
-           !index.emplace(name,line.substr(0,64)).second)
-            throw std::runtime_error("invalid generated-project file index");
-    }
-    if(!index.contains("CMakeLists.txt") || !index.contains("manifest.json"))
-        throw std::runtime_error("incomplete generated-project file index");
-    return index;
-}
-
-void refresh_project_files(const fs::path& output,const ProjectFiles& files,const std::string& identity) {
-    auto root=fs::absolute(output).lexically_normal();
-    while(root.filename().empty() && root!=root.root_path())root=root.parent_path();
-    if(!fs::is_directory(fs::symlink_status(root)) ||
-       fs::canonical(root)!=fs::canonical(root.parent_path())/root.filename())
-        throw std::runtime_error("--refresh-project requires a generated directory, without a link at its root");
-    const auto staging=root/".win2win-refresh";
-    if(!fs::create_directory(staging))
-        throw std::runtime_error("generated project already has a refresh in progress: "+staging.string());
-
-    struct Change {
-        std::string name;
-        bool had_old{};
-        bool has_new{};
-        bool saved{};
-        bool installed{};
-    };
-    std::vector<Change> changes;
-    try {
-        const auto old_index=read_project_file(root/project_index_name);
-        const auto old_files=parse_project_index(old_index,identity);
-        for(const auto& [name,hash]:old_files) {
-            const auto path=root/name;
-            const bool exists=fs::exists(fs::symlink_status(path));
-            const auto next=files.find(name);
-            if(exists) {
-                const auto previous=read_project_file(path);
-                if(next!=files.end() && previous==next->second)continue;
-                if(text_sha256(previous)!=hash)
-                    throw std::runtime_error("generated file was modified: "+path.string());
-            }
-            if(exists || next!=files.end())changes.push_back({name,exists,next!=files.end()});
-        }
-        for(const auto& [name,contents]:files) {
-            (void)contents;
-            if(name==project_index_name || old_files.contains(name))continue;
-            if(fs::exists(fs::symlink_status(root/name)))
-                throw std::runtime_error("refresh would overwrite a file outside the generated set: "+(root/name).string());
-            changes.push_back({name,false,true});
-        }
-        if(old_index!=files.at(project_index_name))changes.push_back({project_index_name,true,true});
-
-        fs::create_directory(staging/"old");
-        fs::create_directory(staging/"new");
-        for(const auto& change:changes)
-            if(change.has_new)write_file(staging/"new"/change.name,files.at(change.name));
-        for(auto& change:changes) {
-            if(change.had_old) {
-                fs::rename(root/change.name,staging/"old"/change.name);
-                change.saved=true;
-            }
-            if(change.has_new) {
-                fs::rename(staging/"new"/change.name,root/change.name);
-                change.installed=true;
-            }
-        }
-    } catch(...) {
-        bool recovered=true;
-        for(auto it=changes.rbegin();it!=changes.rend();++it) {
-            std::error_code error;
-            if(it->installed)fs::remove(root/it->name,error);
-            if(!error && it->saved)fs::rename(staging/"old"/it->name,root/it->name,error);
-            if(error)recovered=false;
-        }
-        if(!recovered)
-            throw std::runtime_error("refresh rollback requires recovery from: "+staging.string());
-        std::error_code error;
-        fs::remove_all(staging,error);
-        throw;
-    }
-    fs::remove_all(staging);
-}
-}
 
 void emit_project(const Image& image,const Graph& graph,const std::filesystem::path& output,bool partial,
                   std::span<const LiftedImage> modules,const std::set<Address>& hot_entries,
@@ -1496,7 +1379,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     if(graph.entry!=image.entry)throw std::runtime_error("program project requires the original PE entry point");
     if(graph.budget_exhausted || !graph.diagnostics.empty())throw std::runtime_error("project generation requires a complete, diagnostic-free graph");
     if(project_options.refresh_project) {
-        if(!std::filesystem::is_regular_file(std::filesystem::symlink_status(output/project_index_name)))
+        if(!std::filesystem::is_regular_file(std::filesystem::symlink_status(output/project_output::project_index_name)))
             throw std::runtime_error("--refresh-project requires an existing Win2Win project generated with refresh support");
     } else if(std::filesystem::exists(output)) {
         throw std::runtime_error("project output directory already exists; generation never overwrites an existing tree");
@@ -1703,7 +1586,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     const auto label_name=[](Address pc){
         std::ostringstream o;o<<"L_"<<std::hex<<pc;return o.str();
     };
-    std::map<std::string,std::string> files;std::ostringstream dispatch,cmake;
+    project_output::ProjectFiles files;std::ostringstream dispatch,cmake;
     dispatch<<"#include <win2win/compiled.hpp>\n";
     cmake<<"cmake_minimum_required(VERSION 3.20)\nproject(RecompiledProgram LANGUAGES C CXX)\nset(CMAKE_CXX_STANDARD 20)\nset(CMAKE_CXX_STANDARD_REQUIRED ON)\nset(WIN2WIN_SOURCE \"\" CACHE PATH \"Path to the matching Win2Win checkout\")\nif(NOT EXISTS \"${WIN2WIN_SOURCE}/CMakeLists.txt\")\nmessage(FATAL_ERROR \"Set WIN2WIN_SOURCE to the Win2Win source tree\")\nendif()\nif(MSVC AND WIN2WIN_SANITIZERS)\ninclude(\"${WIN2WIN_SOURCE}/cmake/MSVCAddressSanitizer.cmake\")\nendif()\nset(BUILD_TESTING OFF CACHE BOOL \"\" FORCE)\nadd_subdirectory(\"${WIN2WIN_SOURCE}\" win2win EXCLUDE_FROM_ALL)\nadd_executable(recompiled_program main.cpp dispatch.cpp\n";
     std::vector<std::string> page_files;
@@ -2471,21 +2354,15 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         for(const auto& module:modules)
             identity<<' '<<quote(module.name)<<' '<<module.sha256<<' '<<module.image.base;
         const auto project_identity=identity.str();
-        std::ostringstream index;
-        index<<project_identity<<'\n';
-        for(const auto& [name,contents]:files)index<<text_sha256(contents)<<' '<<name<<'\n';
-        files[project_index_name]=index.str();
+        files[project_output::project_index_name]=project_output::build_project_index(files,project_identity);
         if(project_options.refresh_project) {
-            refresh_project_files(output,files,project_identity);
+            project_output::refresh_project_files(output,files,project_identity);
             return;
         }
     } else if(project_options.refresh_project) {
         throw std::runtime_error("the updated project requires the sharded output layout; generate a fresh project");
     }
-    // Preflight every translation before creating any output. A failed write
-    // removes only the directory this call created, never a preexisting tree.
-    if(!std::filesystem::create_directories(output))throw std::runtime_error("cannot create new project directory");
-    try{for(const auto& [path,content]:files)write_file(output/path,content);}catch(...){std::filesystem::remove_all(output);throw;}
+    project_output::write_new_project(output,files);
 }
 
 }
