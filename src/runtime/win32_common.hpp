@@ -55,6 +55,7 @@ U32 heap_free(Process& p,U32 heap,U32 flags,U32 pointer);
 U32 heap_reallocate(Process& p,U32 heap,U32 flags,U32 pointer,U32 size);
 
 inline constexpr std::u16string_view guest_working_directory=u"C:\\Win2Win";
+inline constexpr std::u16string_view guest_windows_directory=u"C:\\Win2Win\\Windows";
 
 template<class Char>
 inline U32 copy_path_result(Process& process,std::basic_string_view<Char> path,U32 output,U32 capacity,U32 filepart=0) {
