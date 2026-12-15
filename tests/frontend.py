@@ -103,6 +103,18 @@ class Frontend(unittest.TestCase):
         self.assertEqual(report['lost_boundaries'], [])
         self.assertEqual(report['lost_edges'], 0)
 
+        seeds.write_text('0x401012\n0x401040\n', encoding='ascii')
+        isolated = self.invoke('verify-indirect-batch', make_pe(usable), '--trial-seed-file', seeds,
+                               '--preserve-baseline-layout', '--isolate-trial-seeds', expected=3)
+        matrix = json.loads(isolated.stdout)
+        self.assertEqual(matrix['schema'], 'win2win.indirect-seed-isolation.v1')
+        self.assertFalse(matrix['accepted'])
+        rejected, accepted = matrix['trials']
+        self.assertEqual(rejected['root'], 0x401012)
+        self.assertEqual(rejected['report']['unadmitted_trial_roots'], [0x401012])
+        self.assertEqual(accepted, {'root': 0x401040, 'report': report})
+        self.invoke('verify-indirect-batch', make_pe(usable), '--isolate-trial-seeds', expected=1)
+
         output = self.path / 'project'
         self.invoke('project', image, output, '--preserve-baseline-layout', expected=1)
         self.assertFalse(output.exists())

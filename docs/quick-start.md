@@ -237,6 +237,11 @@ the trial. Optional `--indirect-observations` marks archived source and target
 addresses as protected in addition to `--protected-pc-file`. Pass `--module`
 to include supplied helper images in both graphs.
 
+Add `--isolate-trial-seeds` to test each new address in `--trial-seed-file`
+against one shared baseline. The JSON report includes each root and its
+individual gate result. The command exits with status 3 if any trial fails.
+Verify accepted roots together before using them in a generated project.
+
 The verifier checks direct and indirect edges, existing switch pairs, explicit
 roots, diagnostics, and translation of newly admitted instructions.
 For a report-only isolation trial, `--exclude-new-prologue-file` skips
