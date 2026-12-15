@@ -1,4 +1,5 @@
 #include "lift_operands.hpp"
+#include "x86_operands.hpp"
 
 #include <stdexcept>
 #include <variant>
@@ -6,23 +7,10 @@
 namespace wr::lift_operands {
 namespace {
 
-struct Register { unsigned index, width, shift; };
-
-enum class AddressWidth { bits16, bits32 };
-enum class SegmentOverride { none, fs, gs };
-
-struct ScaledRegister {
-    Register reg;
-    unsigned scale;
-};
-
-struct EffectiveAddress {
-    std::uint32_t displacement;
-    AddressWidth width;
-    SegmentOverride segment;
-    std::optional<Register> base;
-    std::optional<ScaledRegister> index;
-};
+using x86_operands::AddressWidth;
+using x86_operands::EffectiveAddress;
+using x86_operands::Register;
+using x86_operands::SegmentOverride;
 
 struct MemoryOperand {
     EffectiveAddress address;
@@ -33,31 +21,16 @@ using ScalarOperand = std::variant<Register, std::uint32_t, MemoryOperand>;
 using Destination = std::variant<Register, MemoryOperand>;
 
 Register reginfo(ZydisRegister r) {
-    switch(r) {
-#define R(name,idx,w,s) case ZYDIS_REGISTER_##name:return {idx,w,s};
-    R(EAX,0,32,0) R(ECX,1,32,0) R(EDX,2,32,0) R(EBX,3,32,0) R(ESP,4,32,0) R(EBP,5,32,0) R(ESI,6,32,0) R(EDI,7,32,0)
-    R(AX,0,16,0) R(CX,1,16,0) R(DX,2,16,0) R(BX,3,16,0) R(SP,4,16,0) R(BP,5,16,0) R(SI,6,16,0) R(DI,7,16,0)
-    R(AL,0,8,0) R(CL,1,8,0) R(DL,2,8,0) R(BL,3,8,0) R(AH,0,8,8) R(CH,1,8,8) R(DH,2,8,8) R(BH,3,8,8)
-#undef R
-    default:throw std::runtime_error("unsupported register");
-    }
+    if (const auto reg = x86_operands::decode_register(r)) return *reg;
+    throw std::runtime_error("unsupported register");
 }
 
 EffectiveAddress lower_address(const Instruction& instruction, const ZydisDecodedOperand& operand) {
     if (operand.type != ZYDIS_OPERAND_TYPE_MEMORY) throw std::runtime_error("expected memory operand");
     const auto width = instruction.decoded.address_width;
     if (width != 16 && width != 32) throw std::runtime_error("unsupported address width");
-
-    const auto& memory = operand.mem;
-    auto segment = SegmentOverride::none;
-    if (memory.segment == ZYDIS_REGISTER_FS) segment = SegmentOverride::fs;
-    if (memory.segment == ZYDIS_REGISTER_GS) segment = SegmentOverride::gs;
-
-    EffectiveAddress address{std::uint32_t(memory.disp.value),
-                             width == 16 ? AddressWidth::bits16 : AddressWidth::bits32, segment, {}, {}};
-    if (memory.base != ZYDIS_REGISTER_NONE) address.base = reginfo(memory.base);
-    if (memory.index != ZYDIS_REGISTER_NONE) address.index = ScaledRegister{reginfo(memory.index), memory.scale};
-    return address;
+    if (const auto address = x86_operands::decode_address(width, operand)) return *address;
+    throw std::runtime_error("unsupported register");
 }
 
 bool scalar_memory_width(unsigned width) {

@@ -1,6 +1,7 @@
 #include "win2win/interpreter.hpp"
 #include "win2win/core.hpp"
 #include "win2win/sse.hpp"
+#include "../x86_operands.hpp"
 #include "x87_dispatch.hpp"
 #include <array>
 #include <cstring>
@@ -8,37 +9,6 @@
 
 namespace wr {
 namespace {
-
-bool map_gpr(ZydisRegister r, unsigned& idx, unsigned& width, unsigned& shift) {
-    shift = 0;
-    switch(r) {
-    case ZYDIS_REGISTER_AL:  idx=EAX; width=8;  return true;
-    case ZYDIS_REGISTER_CL:  idx=ECX; width=8;  return true;
-    case ZYDIS_REGISTER_DL:  idx=EDX; width=8;  return true;
-    case ZYDIS_REGISTER_BL:  idx=EBX; width=8;  return true;
-    case ZYDIS_REGISTER_AH:  idx=EAX; width=8;  shift=8; return true;
-    case ZYDIS_REGISTER_CH:  idx=ECX; width=8;  shift=8; return true;
-    case ZYDIS_REGISTER_DH:  idx=EDX; width=8;  shift=8; return true;
-    case ZYDIS_REGISTER_BH:  idx=EBX; width=8;  shift=8; return true;
-    case ZYDIS_REGISTER_AX:  idx=EAX; width=16; return true;
-    case ZYDIS_REGISTER_CX:  idx=ECX; width=16; return true;
-    case ZYDIS_REGISTER_DX:  idx=EDX; width=16; return true;
-    case ZYDIS_REGISTER_BX:  idx=EBX; width=16; return true;
-    case ZYDIS_REGISTER_SP:  idx=ESP; width=16; return true;
-    case ZYDIS_REGISTER_BP:  idx=EBP; width=16; return true;
-    case ZYDIS_REGISTER_SI:  idx=ESI; width=16; return true;
-    case ZYDIS_REGISTER_DI:  idx=EDI; width=16; return true;
-    case ZYDIS_REGISTER_EAX: idx=EAX; width=32; return true;
-    case ZYDIS_REGISTER_ECX: idx=ECX; width=32; return true;
-    case ZYDIS_REGISTER_EDX: idx=EDX; width=32; return true;
-    case ZYDIS_REGISTER_EBX: idx=EBX; width=32; return true;
-    case ZYDIS_REGISTER_ESP: idx=ESP; width=32; return true;
-    case ZYDIS_REGISTER_EBP: idx=EBP; width=32; return true;
-    case ZYDIS_REGISTER_ESI: idx=ESI; width=32; return true;
-    case ZYDIS_REGISTER_EDI: idx=EDI; width=32; return true;
-    default: return false;
-    }
-}
 
 bool map_xmm(ZydisRegister r, unsigned& idx) {
     if(r>=ZYDIS_REGISTER_XMM0 && r<=ZYDIS_REGISTER_XMM7) {
@@ -48,69 +18,77 @@ bool map_xmm(ZydisRegister r, unsigned& idx) {
     return false;
 }
 
-bool compute_ea(const Cpu& s, const ZydisDecodedOperand& op, U32& ea) {
-    if(op.type!=ZYDIS_OPERAND_TYPE_MEMORY)return false;
-    U32 addr=0;
-    if(op.mem.base!=ZYDIS_REGISTER_NONE) {
-        unsigned idx=0,w=0,sh=0;
-        if(!map_gpr(op.mem.base,idx,w,sh) || w!=32)return false;
-        addr+=s.r[idx];
+class OperandAccess {
+public:
+    OperandAccess(Cpu& cpu, Memory& memory, unsigned address_width)
+        : cpu_(cpu), memory_(memory), address_width_(address_width) {}
+
+    bool address(const ZydisDecodedOperand& op, U32& ea, bool apply_segment = true) const {
+        using namespace x86_operands;
+        const auto decoded = decode_address(address_width_, op);
+        if (!decoded) return false;
+        const unsigned width = decoded->width == AddressWidth::bits16 ? 16u : 32u;
+        U32 offset = decoded->displacement;
+        if (decoded->base) offset += reg(cpu_, decoded->base->index, width);
+        if (decoded->index) offset += reg(cpu_, decoded->index->reg.index, width) * decoded->index->scale;
+        offset &= mask(width);
+
+        if (apply_segment && decoded->segment != SegmentOverride::none) {
+            const bool fs = decoded->segment == SegmentOverride::fs;
+            if (fs ? !cpu_.fs_valid : !cpu_.gs_valid) return false;
+            offset = segment_address(cpu_, offset, fs ? 1u : 2u);
+        }
+        ea = offset;
+        return true;
     }
-    if(op.mem.index!=ZYDIS_REGISTER_NONE) {
-        unsigned idx=0,w=0,sh=0;
-        if(!map_gpr(op.mem.index,idx,w,sh) || w!=32)return false;
-        addr+=s.r[idx]*U32(op.mem.scale);
-    }
-    if(op.mem.disp.has_displacement)addr+=U32(op.mem.disp.value);
-    if(op.mem.segment==ZYDIS_REGISTER_FS) {
-        if(!s.fs_valid)return false;
-        addr+=s.fs_base;
-    } else if(op.mem.segment==ZYDIS_REGISTER_GS) {
+
+    bool read(const ZydisDecodedOperand& op, unsigned& width, U32& val) const {
+        width = op.size;
+        if (op.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+            const auto src = x86_operands::decode_register(op.reg.value);
+            if (!src) return false;
+            width = src->width;
+            val = reg(cpu_, src->index, width, src->shift);
+            return true;
+        }
+        if (op.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            val = U32(op.imm.value.u) & mask(width ? width : 32);
+            return true;
+        }
+        if (op.type == ZYDIS_OPERAND_TYPE_MEMORY) {
+            if (width != 8 && width != 16 && width != 32) return false;
+            U32 ea{};
+            if (!address(op, ea)) return false;
+            val = memory_.load(ea, width);
+            return true;
+        }
         return false;
     }
-    ea=addr;
-    return true;
-}
 
-bool read_op(const Cpu& s, Memory& m, const ZydisDecodedOperand& op, unsigned& width, U32& val) {
-    width=op.size;
-    if(op.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-        unsigned idx=0,w=0,sh=0;
-        if(!map_gpr(op.reg.value,idx,w,sh))return false;
-        width=w;
-        val=reg(s,idx,w,sh);
-        return true;
+    bool write(const ZydisDecodedOperand& op, U32 val) const {
+        if (op.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+            const auto dst = x86_operands::decode_register(op.reg.value);
+            if (!dst) return false;
+            set_reg(cpu_, dst->index, val, dst->width, dst->shift);
+            return true;
+        }
+        if (op.type == ZYDIS_OPERAND_TYPE_MEMORY) {
+            if (op.size != 8 && op.size != 16 && op.size != 32) return false;
+            U32 ea{};
+            if (!address(op, ea)) return false;
+            memory_.store(ea, val, op.size);
+            return true;
+        }
+        return false;
     }
-    if(op.type==ZYDIS_OPERAND_TYPE_IMMEDIATE) {
-        val=U32(op.imm.value.u)&mask(width?width:32);
-        return true;
-    }
-    if(op.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-        if(width!=8 && width!=16 && width!=32)return false;
-        U32 ea=0;
-        if(!compute_ea(s,op,ea))return false;
-        val=m.load(ea,width);
-        return true;
-    }
-    return false;
-}
 
-bool write_op(Cpu& s, Memory& m, const ZydisDecodedOperand& op, U32 val) {
-    if(op.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-        unsigned idx=0,w=0,sh=0;
-        if(!map_gpr(op.reg.value,idx,w,sh))return false;
-        set_reg(s,idx,val,w,sh);
-        return true;
-    }
-    if(op.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-        if(op.size!=8 && op.size!=16 && op.size!=32)return false;
-        U32 ea=0;
-        if(!compute_ea(s,op,ea))return false;
-        m.store(ea,val,op.size);
-        return true;
-    }
-    return false;
-}
+    bool read_xmm(const ZydisDecodedOperand& op, unsigned bytes, bool aligned, __m128& out) const;
+
+private:
+    Cpu& cpu_;
+    Memory& memory_;
+    unsigned address_width_;
+};
 
 int condition_code(ZydisMnemonic m) {
     switch(m) {
@@ -146,19 +124,19 @@ void store_xmm(Cpu& s, unsigned idx, __m128 v) {
     std::memcpy(s.fp.bytes.data() + xmm_offset(idx), buf, 16);
 }
 
-bool read_xmm_op(const Cpu& s, Memory& m, const ZydisDecodedOperand& op, unsigned bytes, bool aligned, __m128& out) {
+bool OperandAccess::read_xmm(const ZydisDecodedOperand& op, unsigned bytes, bool aligned, __m128& out) const {
     if(op.type==ZYDIS_OPERAND_TYPE_REGISTER) {
         unsigned idx=0;
         if(!map_xmm(op.reg.value,idx))return false;
-        load_xmm(s,idx,out);
+        load_xmm(cpu_,idx,out);
         return true;
     }
     if(op.type==ZYDIS_OPERAND_TYPE_MEMORY) {
         U32 ea=0;
-        if(!compute_ea(s,op,ea))return false;
+        if(!address(op,ea))return false;
         if(aligned && (ea&15u))throw GuestFault(FaultKind::memory,ea,"SSE aligned operand is misaligned");
         alignas(16) std::uint8_t buf[16]{};
-        m.copy_out(ea,std::span(buf,bytes));
+        memory_.copy_out(ea,std::span(buf,bytes));
         out=_mm_load_ps(reinterpret_cast<const float*>(buf));
         return true;
     }
@@ -194,10 +172,11 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
     const auto& op1 = ins->operands[1];
     const auto& op2 = ins->operands[2];
     const unsigned nops = ins->decoded.operand_count_visible;
+    const OperandAccess operands{s, m, ins->decoded.address_width};
 
     if(mn==ZYDIS_MNEMONIC_FXSAVE) {
         U32 address{};
-        if(op0.size!=4096 || !compute_ea(s,op0,address))return false;
+        if(op0.size!=4096 || !operands.address(op0,address))return false;
         fxsave32(s.fp,m,address);
         s.eip=next_pc;
         return true;
@@ -206,9 +185,9 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
         U32 value{},prior{};
         unsigned width{},dest_width{};
         if(op0.type!=ZYDIS_OPERAND_TYPE_REGISTER || op0.size!=32 ||
-           !read_op(s,m,op0,dest_width,prior) || !read_op(s,m,op1,width,value) ||
+           !operands.read(op0,dest_width,prior) || !operands.read(op1,width,value) ||
            (width!=8 && width!=16 && width!=32))return false;
-        if(!write_op(s,m,op0,crc32c(prior,value,width)))return false;
+        if(!operands.write(op0,crc32c(prior,value,width)))return false;
         s.eip=next_pc;
         return true;
     }
@@ -224,7 +203,7 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
             source=xmm_bytes(s.fp,index);
         } else {
             U32 address{};
-            if(!compute_ea(s,op1,address))return false;
+            if(!operands.address(op1,address))return false;
             source=xmm_bytes(m,address);
         }
         if(mn==ZYDIS_MNEMONIC_PSHUFB)pshufb(s.fp,destination,source);
@@ -259,14 +238,14 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
         if(ins->decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR)return false;
         if(ins->target){ s.eip=*ins->target; return true; }
         unsigned w=0; U32 tgt=0;
-        if(!read_op(s,m,op0,w,tgt) || w!=32)return false;
+        if(!operands.read(op0,w,tgt) || w!=32)return false;
         s.eip=tgt; return true;
     }
     if(mn==ZYDIS_MNEMONIC_CALL) {
         if(ins->decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR)return false;
         U32 tgt=0;
         if(ins->target) tgt=*ins->target;
-        else { unsigned w=0; if(!read_op(s,m,op0,w,tgt) || w!=32)return false; }
+        else { unsigned w=0; if(!operands.read(op0,w,tgt) || w!=32)return false; }
         s.r[ESP]-=4; m.store(s.r[ESP],next_pc,32);
         s.eip=tgt; return true;
     }
@@ -296,14 +275,14 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
             s.eip=test_condition(s,unsigned(cc))?*ins->target:next_pc; return true;
         }
         if(nops==1) { // SETcc
-            if(!write_op(s,m,op0,test_condition(s,unsigned(cc))?1u:0u))return false;
+            if(!operands.write(op0,test_condition(s,unsigned(cc))?1u:0u))return false;
             s.eip=next_pc; return true;
         }
         if(nops==2) { // CMOVcc
             unsigned w=0; U32 src=0;
-            if(!read_op(s,m,op1,w,src))return false;
+            if(!operands.read(op1,w,src))return false;
             if(test_condition(s,unsigned(cc))) {
-                if(!write_op(s,m,op0,src))return false;
+                if(!operands.write(op0,src))return false;
             }
             s.eip=next_pc; return true;
         }
@@ -312,37 +291,37 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
     // 3. Data movement: MOV / MOVZX / MOVSX / LEA / XCHG / PUSH / POP / PUSHFD / POPFD / BSWAP / CDQ / CWDE / CBW / CWD
     if(mn==ZYDIS_MNEMONIC_MOV) {
         unsigned w=0; U32 src=0;
-        if(!read_op(s,m,op1,w,src))return false;
-        if(!write_op(s,m,op0,src))return false;
+        if(!operands.read(op1,w,src))return false;
+        if(!operands.write(op0,src))return false;
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_MOVZX) {
         unsigned w=0; U32 src=0;
-        if(!read_op(s,m,op1,w,src))return false;
-        if(!write_op(s,m,op0,src&mask(w)))return false;
+        if(!operands.read(op1,w,src))return false;
+        if(!operands.write(op0,src&mask(w)))return false;
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_MOVSX) {
         unsigned w=0; U32 src=0;
-        if(!read_op(s,m,op1,w,src))return false;
-        if(!write_op(s,m,op0,sign_extend(src,w)))return false;
+        if(!operands.read(op1,w,src))return false;
+        if(!operands.write(op0,sign_extend(src,w)))return false;
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_LEA) {
         U32 ea=0;
-        if(!compute_ea(s,op1,ea))return false;
-        if(!write_op(s,m,op0,ea))return false;
+        if(!operands.address(op1,ea,false))return false;
+        if(!operands.write(op0,ea))return false;
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_XCHG) {
         unsigned w0=0,w1=0; U32 v0=0,v1=0;
-        if(!read_op(s,m,op0,w0,v0) || !read_op(s,m,op1,w1,v1))return false;
-        if(!write_op(s,m,op0,v1) || !write_op(s,m,op1,v0))return false;
+        if(!operands.read(op0,w0,v0) || !operands.read(op1,w1,v1))return false;
+        if(!operands.write(op0,v1) || !operands.write(op1,v0))return false;
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_PUSH) {
         unsigned w=0; U32 val=0;
-        if(!read_op(s,m,op0,w,val))return false;
+        if(!operands.read(op0,w,val))return false;
         const unsigned push_w=(ins->decoded.operand_width==16)?16u:32u;
         if(op0.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && op0.imm.is_signed && w<push_w)val=sign_extend(val,w);
         s.r[ESP]-=push_w/8;
@@ -353,7 +332,7 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
         const unsigned pop_w=(ins->decoded.operand_width==16)?16u:32u;
         const U32 val=m.load(s.r[ESP],pop_w);
         s.r[ESP]+=pop_w/8;
-        if(!write_op(s,m,op0,val))return false;
+        if(!operands.write(op0,val))return false;
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_PUSHFD) { s.r[ESP]-=4; m.store(s.r[ESP],s.flags,32); s.eip=next_pc; return true; }
@@ -388,10 +367,10 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_BSWAP && op0.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-        unsigned idx=0,w=0,sh=0;
-        if(!map_gpr(op0.reg.value,idx,w,sh) || w!=32)return false;
-        const U32 v=s.r[idx];
-        s.r[idx]=((v&0xffu)<<24)|((v&0xff00u)<<8)|((v>>8)&0xff00u)|((v>>24)&0xffu);
+        const auto dst=x86_operands::decode_register(op0.reg.value);
+        if(!dst || dst->width!=32)return false;
+        const U32 v=s.r[dst->index];
+        s.r[dst->index]=((v&0xffu)<<24)|((v&0xff00u)<<8)|((v>>8)&0xff00u)|((v>>24)&0xffu);
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_CDQ) { s.r[EDX]=(s.r[EAX]&0x80000000u)?0xffffffffu:0u; s.eip=next_pc; return true; }
@@ -404,7 +383,7 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
        mn==ZYDIS_MNEMONIC_SBB || mn==ZYDIS_MNEMONIC_CMP || mn==ZYDIS_MNEMONIC_AND ||
        mn==ZYDIS_MNEMONIC_OR  || mn==ZYDIS_MNEMONIC_XOR || mn==ZYDIS_MNEMONIC_TEST) {
         unsigned w0=0,w1=0; U32 a=0,b=0;
-        if(!read_op(s,m,op0,w0,a) || !read_op(s,m,op1,w1,b))return false;
+        if(!operands.read(op0,w0,a) || !operands.read(op1,w1,b))return false;
         if(op1.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && op1.imm.is_signed && w1<w0)b=sign_extend(b,w1);
         U32 r=0;
         if(mn==ZYDIS_MNEMONIC_ADD)r=add(s,a,b,w0);
@@ -415,34 +394,34 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
         else if(mn==ZYDIS_MNEMONIC_OR)r=logic(s,a|b,w0);
         else r=logic(s,a^b,w0);
         if(mn!=ZYDIS_MNEMONIC_CMP && mn!=ZYDIS_MNEMONIC_TEST) {
-            if(!write_op(s,m,op0,r))return false;
+            if(!operands.write(op0,r))return false;
         }
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_INC || mn==ZYDIS_MNEMONIC_DEC || mn==ZYDIS_MNEMONIC_NEG || mn==ZYDIS_MNEMONIC_NOT) {
         unsigned w=0; U32 a=0;
-        if(!read_op(s,m,op0,w,a))return false;
+        if(!operands.read(op0,w,a))return false;
         U32 r=0;
         if(mn==ZYDIS_MNEMONIC_INC) { const U32 cf=s.flags&CF; const U32 df=s.defined_flags&CF; r=add(s,a,1,w); s.flags=(s.flags&~CF)|cf; s.defined_flags=(s.defined_flags&~CF)|df; }
         else if(mn==ZYDIS_MNEMONIC_DEC) { const U32 cf=s.flags&CF; const U32 df=s.defined_flags&CF; r=sub(s,a,1,w); s.flags=(s.flags&~CF)|cf; s.defined_flags=(s.defined_flags&~CF)|df; }
         else if(mn==ZYDIS_MNEMONIC_NEG) { r=sub(s,0,a,w); s.flags=(s.flags&~CF)|((a&mask(w))?CF:0u); s.defined_flags|=CF; }
         else r=(~a)&mask(w);
-        if(!write_op(s,m,op0,r))return false;
+        if(!operands.write(op0,r))return false;
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_XADD) {
         unsigned w0=0,w1=0; U32 a=0,b=0;
-        if(!read_op(s,m,op0,w0,a) || !read_op(s,m,op1,w1,b))return false;
+        if(!operands.read(op0,w0,a) || !operands.read(op1,w1,b))return false;
         const U32 r=add(s,a,b,w0);
-        if(!write_op(s,m,op1,a) || !write_op(s,m,op0,r))return false;
+        if(!operands.write(op1,a) || !operands.write(op0,r))return false;
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_CMPXCHG) {
         unsigned w0=0,w1=0; U32 dst=0,src=0;
-        if(!read_op(s,m,op0,w0,dst) || !read_op(s,m,op1,w1,src))return false;
+        if(!operands.read(op0,w0,dst) || !operands.read(op1,w1,src))return false;
         const U32 acc=reg(s,EAX,w0);
         sub(s,acc,dst,w0);
-        if(acc==dst) { if(!write_op(s,m,op0,src))return false; }
+        if(acc==dst) { if(!operands.write(op0,src))return false; }
         else set_reg(s,EAX,dst,w0);
         s.eip=next_pc; return true;
     }
@@ -451,53 +430,53 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
     if(mn==ZYDIS_MNEMONIC_SHL || mn==ZYDIS_MNEMONIC_SHR || mn==ZYDIS_MNEMONIC_SAR ||
        mn==ZYDIS_MNEMONIC_ROL || mn==ZYDIS_MNEMONIC_ROR || mn==ZYDIS_MNEMONIC_RCL || mn==ZYDIS_MNEMONIC_RCR) {
         unsigned w0=0,w1=0; U32 a=0,cnt=1;
-        if(!read_op(s,m,op0,w0,a))return false;
-        if(nops>=2 && !read_op(s,m,op1,w1,cnt))return false;
+        if(!operands.read(op0,w0,a))return false;
+        if(nops>=2 && !operands.read(op1,w1,cnt))return false;
         const unsigned kind=(mn==ZYDIS_MNEMONIC_SHL)?0:(mn==ZYDIS_MNEMONIC_SHR)?1:(mn==ZYDIS_MNEMONIC_SAR)?2:
                             (mn==ZYDIS_MNEMONIC_ROL)?3:(mn==ZYDIS_MNEMONIC_ROR)?4:(mn==ZYDIS_MNEMONIC_RCL)?5:6;
-        if(!write_op(s,m,op0,shift(s,a,cnt,w0,kind)))return false;
+        if(!operands.write(op0,shift(s,a,cnt,w0,kind)))return false;
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_SHLD || mn==ZYDIS_MNEMONIC_SHRD) {
         unsigned w0=0,w1=0,w2=0; U32 a=0,b=0,cnt=0;
-        if(!read_op(s,m,op0,w0,a) || !read_op(s,m,op1,w1,b) || !read_op(s,m,op2,w2,cnt))return false;
-        if(!write_op(s,m,op0,double_shift_at(s,pc,a,b,cnt,w0,mn==ZYDIS_MNEMONIC_SHRD)))return false;
+        if(!operands.read(op0,w0,a) || !operands.read(op1,w1,b) || !operands.read(op2,w2,cnt))return false;
+        if(!operands.write(op0,double_shift_at(s,pc,a,b,cnt,w0,mn==ZYDIS_MNEMONIC_SHRD)))return false;
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_BT || mn==ZYDIS_MNEMONIC_BTS || mn==ZYDIS_MNEMONIC_BTR || mn==ZYDIS_MNEMONIC_BTC) {
         unsigned w0=0,w1=0; U32 a=0,b=0;
-        if(!read_op(s,m,op0,w0,a) || !read_op(s,m,op1,w1,b))return false;
+        if(!operands.read(op0,w0,a) || !operands.read(op1,w1,b))return false;
         const unsigned kind=(mn==ZYDIS_MNEMONIC_BT)?0:(mn==ZYDIS_MNEMONIC_BTS)?1:(mn==ZYDIS_MNEMONIC_BTR)?2:3;
         const U32 r=bit_op(s,a,b,w0,kind);
-        if(kind!=0 && !write_op(s,m,op0,r))return false;
+        if(kind!=0 && !operands.write(op0,r))return false;
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_BSF || mn==ZYDIS_MNEMONIC_BSR) {
         unsigned w0=0,w1=0; U32 old=0,src=0;
-        if(!read_op(s,m,op0,w0,old) || !read_op(s,m,op1,w1,src))return false;
-        if(!write_op(s,m,op0,scan(s,src,old,w0,mn==ZYDIS_MNEMONIC_BSR)))return false;
+        if(!operands.read(op0,w0,old) || !operands.read(op1,w1,src))return false;
+        if(!operands.write(op0,scan(s,src,old,w0,mn==ZYDIS_MNEMONIC_BSR)))return false;
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_MUL || (mn==ZYDIS_MNEMONIC_IMUL && nops==1)) {
         unsigned w=0; U32 b=0;
-        if(!read_op(s,m,op0,w,b))return false;
+        if(!operands.read(op0,w,b))return false;
         multiply(s,b,w,mn==ZYDIS_MNEMONIC_IMUL);
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_IMUL && nops>=2) {
         unsigned w0=0,w1=0,w2=0; U32 a=0,b=0;
         if(nops==2) {
-            if(!read_op(s,m,op0,w0,a) || !read_op(s,m,op1,w1,b))return false;
+            if(!operands.read(op0,w0,a) || !operands.read(op1,w1,b))return false;
         } else {
-            if(!read_op(s,m,op1,w0,a) || !read_op(s,m,op2,w2,b))return false;
+            if(!operands.read(op1,w0,a) || !operands.read(op2,w2,b))return false;
             if(op2.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && op2.imm.is_signed && w2<w0)b=sign_extend(b,w2);
         }
-        if(!write_op(s,m,op0,imul(s,a,b,w0)))return false;
+        if(!operands.write(op0,imul(s,a,b,w0)))return false;
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_DIV || mn==ZYDIS_MNEMONIC_IDIV) {
         unsigned w=0; U32 d=0;
-        if(!read_op(s,m,op0,w,d))return false;
+        if(!operands.read(op0,w,d))return false;
         divide(s,d,w,mn==ZYDIS_MNEMONIC_IDIV);
         s.eip=next_pc; return true;
     }
@@ -558,12 +537,12 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
        mn==ZYDIS_MNEMONIC_MOVAPD || mn==ZYDIS_MNEMONIC_MOVUPD) {
         const bool aligned=(mn==ZYDIS_MNEMONIC_MOVAPS || mn==ZYDIS_MNEMONIC_MOVDQA || mn==ZYDIS_MNEMONIC_MOVAPD);
         __m128 v{};
-        if(!read_xmm_op(s,m,op1,16,aligned,v))return false;
+        if(!operands.read_xmm(op1,16,aligned,v))return false;
         if(op0.type==ZYDIS_OPERAND_TYPE_REGISTER) {
             unsigned idx=0; if(!map_xmm(op0.reg.value,idx))return false;
             store_xmm(s,idx,v);
         } else if(op0.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-            U32 ea=0; if(!compute_ea(s,op0,ea))return false;
+            U32 ea=0; if(!operands.address(op0,ea))return false;
             if(aligned && (ea&15u))throw GuestFault(FaultKind::memory,ea,"SSE aligned operand is misaligned");
             alignas(16) std::uint8_t out[16];
             _mm_store_ps(reinterpret_cast<float*>(out),v);
@@ -579,12 +558,12 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
                 __m128 a{},b{}; load_xmm(s,dst,a); load_xmm(s,src,b);
                 store_xmm(s,dst,_mm_move_ss(a,b));
             } else {
-                __m128 v{}; if(!read_xmm_op(s,m,op1,4,false,v))return false;
+                __m128 v{}; if(!operands.read_xmm(op1,4,false,v))return false;
                 store_xmm(s,dst,v);
             }
         } else if(op0.type==ZYDIS_OPERAND_TYPE_MEMORY && op1.type==ZYDIS_OPERAND_TYPE_REGISTER) {
             unsigned src=0; U32 ea=0;
-            if(!map_xmm(op1.reg.value,src) || !compute_ea(s,op0,ea))return false;
+            if(!map_xmm(op1.reg.value,src) || !operands.address(op0,ea))return false;
             m.store(ea,s.fp.get32(xmm_offset(src)),32);
         } else return false;
         s.eip=next_pc; return true;
@@ -596,13 +575,13 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
                 unsigned src=0; if(!map_xmm(op1.reg.value,src))return false;
                 s.fp.put64(xmm_offset(dst),s.fp.get64(xmm_offset(src)));
             } else if(op1.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-                U32 ea=0; if(!compute_ea(s,op1,ea))return false;
+                U32 ea=0; if(!operands.address(op1,ea))return false;
                 std::uint64_t bits=0; m.copy_out(ea,std::span(reinterpret_cast<std::uint8_t*>(&bits),8));
                 s.fp.put64(xmm_offset(dst),bits); s.fp.put64(xmm_offset(dst)+8,0);
             } else return false;
         } else if(op0.type==ZYDIS_OPERAND_TYPE_MEMORY && op1.type==ZYDIS_OPERAND_TYPE_REGISTER) {
             unsigned src=0; U32 ea=0;
-            if(!map_xmm(op1.reg.value,src) || !compute_ea(s,op0,ea))return false;
+            if(!map_xmm(op1.reg.value,src) || !operands.address(op0,ea))return false;
             const std::uint64_t bits=s.fp.get64(xmm_offset(src));
             m.copy_in(ea,std::span(reinterpret_cast<const std::uint8_t*>(&bits),8));
         } else return false;
@@ -612,12 +591,12 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
         unsigned xidx=0;
         if(op0.type==ZYDIS_OPERAND_TYPE_REGISTER && map_xmm(op0.reg.value,xidx)) {
             unsigned w=0; U32 val=0;
-            if(!read_op(s,m,op1,w,val))return false;
+            if(!operands.read(op1,w,val))return false;
             s.fp.put64(xmm_offset(xidx),val); s.fp.put64(xmm_offset(xidx)+8,0);
             s.eip=next_pc; return true;
         }
         if(op1.type==ZYDIS_OPERAND_TYPE_REGISTER && map_xmm(op1.reg.value,xidx)) {
-            if(!write_op(s,m,op0,s.fp.get32(xmm_offset(xidx))))return false;
+            if(!operands.write(op0,s.fp.get32(xmm_offset(xidx))))return false;
             s.eip=next_pc; return true;
         }
         return false;
@@ -635,7 +614,7 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
         const bool is_ss=(mn==ZYDIS_MNEMONIC_ADDSS||mn==ZYDIS_MNEMONIC_SUBSS||mn==ZYDIS_MNEMONIC_MULSS||mn==ZYDIS_MNEMONIC_DIVSS);
         const bool is_sd=(mn==ZYDIS_MNEMONIC_ADDSD||mn==ZYDIS_MNEMONIC_SUBSD||mn==ZYDIS_MNEMONIC_MULSD||mn==ZYDIS_MNEMONIC_DIVSD);
         __m128 a{},b{}; load_xmm(s,dst,a);
-        if(!read_xmm_op(s,m,op1,is_ss?4u:is_sd?8u:16u,!(is_ss||is_sd),b))return false;
+        if(!operands.read_xmm(op1,is_ss?4u:is_sd?8u:16u,!(is_ss||is_sd),b))return false;
         if(mn==ZYDIS_MNEMONIC_XORPS || mn==ZYDIS_MNEMONIC_XORPD || mn==ZYDIS_MNEMONIC_PXOR) {
             store_xmm(s,dst,_mm_xor_ps(a,b));
         } else if(mn==ZYDIS_MNEMONIC_ANDPS || mn==ZYDIS_MNEMONIC_ANDPD || mn==ZYDIS_MNEMONIC_PAND) {
@@ -678,7 +657,7 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
     if(mn==ZYDIS_MNEMONIC_SHUFPS || mn==ZYDIS_MNEMONIC_PSHUFD) {
         unsigned dst=0; if(nops<3 || op0.type!=ZYDIS_OPERAND_TYPE_REGISTER || !map_xmm(op0.reg.value,dst))return false;
         __m128 a{},b{}; load_xmm(s,dst,a);
-        if(!read_xmm_op(s,m,op1,16u,true,b))return false;
+        if(!operands.read_xmm(op1,16u,true,b))return false;
         const U32 imm=U32(ins->operands[2].imm.value.u)&0xffu;
         std::array<U32,4> va{},vb{},vo{};
         std::memcpy(va.data(),&a,16); std::memcpy(vb.data(),&b,16);
@@ -700,7 +679,7 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
         unsigned dst=0; if(op0.type!=ZYDIS_OPERAND_TYPE_REGISTER || !map_xmm(op0.reg.value,dst))return false;
         const bool scalar=(mn==ZYDIS_MNEMONIC_MAXSS||mn==ZYDIS_MNEMONIC_MINSS||mn==ZYDIS_MNEMONIC_SQRTSS||mn==ZYDIS_MNEMONIC_RSQRTSS||mn==ZYDIS_MNEMONIC_RCPSS);
         __m128 a{},b{}; load_xmm(s,dst,a);
-        if(!read_xmm_op(s,m,op1,scalar?4u:16u,!scalar,b))return false;
+        if(!operands.read_xmm(op1,scalar?4u:16u,!scalar,b))return false;
         __m128 r{};
         sse_fp_guard(s,[&]{
             if(mn==ZYDIS_MNEMONIC_UNPCKLPS)r=_mm_unpacklo_ps(a,b);
@@ -726,7 +705,7 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
     if(mn==ZYDIS_MNEMONIC_MOVMSKPS) {
         unsigned src=0; if(op1.type!=ZYDIS_OPERAND_TYPE_REGISTER || !map_xmm(op1.reg.value,src))return false;
         __m128 v{}; load_xmm(s,src,v);
-        if(!write_op(s,m,op0,U32(_mm_movemask_ps(v))))return false;
+        if(!operands.write(op0,U32(_mm_movemask_ps(v))))return false;
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_CMPPS || mn==ZYDIS_MNEMONIC_CMPSS || mn==ZYDIS_MNEMONIC_CMPPD || mn==ZYDIS_MNEMONIC_CMPSD) {
@@ -734,7 +713,7 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
         const bool is_d=(mn==ZYDIS_MNEMONIC_CMPPD || mn==ZYDIS_MNEMONIC_CMPSD);
         const bool scalar=(mn==ZYDIS_MNEMONIC_CMPSS || mn==ZYDIS_MNEMONIC_CMPSD);
         __m128 a{},b{}; load_xmm(s,dst,a);
-        if(!read_xmm_op(s,m,op1,scalar?(is_d?8u:4u):16u,!scalar,b))return false;
+        if(!operands.read_xmm(op1,scalar?(is_d?8u:4u):16u,!scalar,b))return false;
         const U32 pred=U32(ins->operands[2].imm.value.u)&7u;
         auto cmp_f=[](auto x,auto y,U32 p)->bool {
             const bool unord=(x!=x)||(y!=y);
@@ -774,7 +753,7 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
         unsigned dst=0; if(op0.type!=ZYDIS_OPERAND_TYPE_REGISTER || !map_xmm(op0.reg.value,dst))return false;
         const bool is_d=(mn==ZYDIS_MNEMONIC_UCOMISD||mn==ZYDIS_MNEMONIC_COMISD);
         __m128 a{},b{}; load_xmm(s,dst,a);
-        if(!read_xmm_op(s,m,op1,is_d?8u:4u,false,b))return false;
+        if(!operands.read_xmm(op1,is_d?8u:4u,false,b))return false;
         bool unordered=false, less=false, eq=false;
         sse_fp_guard(s,[&]{
             if(is_d) {
@@ -794,7 +773,7 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
     }
     if(mn==ZYDIS_MNEMONIC_CVTSI2SS || mn==ZYDIS_MNEMONIC_CVTSI2SD) {
         unsigned dst=0,w=0; U32 iv=0;
-        if(op0.type!=ZYDIS_OPERAND_TYPE_REGISTER || !map_xmm(op0.reg.value,dst) || !read_op(s,m,op1,w,iv))return false;
+        if(op0.type!=ZYDIS_OPERAND_TYPE_REGISTER || !map_xmm(op0.reg.value,dst) || !operands.read(op1,w,iv))return false;
         __m128 a{}; load_xmm(s,dst,a);
         sse_fp_guard(s,[&]{
             if(mn==ZYDIS_MNEMONIC_CVTSI2SS)store_xmm(s,dst,_mm_cvtsi32_ss(a,std::int32_t(iv)));
@@ -804,19 +783,19 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
     }
     if(mn==ZYDIS_MNEMONIC_CVTTSS2SI || mn==ZYDIS_MNEMONIC_CVTTSD2SI) {
         const bool is_d=(mn==ZYDIS_MNEMONIC_CVTTSD2SI);
-        __m128 b{}; if(!read_xmm_op(s,m,op1,is_d?8u:4u,false,b))return false;
+        __m128 b{}; if(!operands.read_xmm(op1,is_d?8u:4u,false,b))return false;
         std::int32_t iv=0;
         sse_fp_guard(s,[&]{
             iv=is_d?_mm_cvttsd_si32(_mm_castps_pd(b)):_mm_cvttss_si32(b);
         });
-        if(!write_op(s,m,op0,U32(iv)))return false;
+        if(!operands.write(op0,U32(iv)))return false;
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_CVTSS2SD || mn==ZYDIS_MNEMONIC_CVTSD2SS) {
         unsigned dst=0; if(op0.type!=ZYDIS_OPERAND_TYPE_REGISTER || !map_xmm(op0.reg.value,dst))return false;
         const bool s2d=(mn==ZYDIS_MNEMONIC_CVTSS2SD);
         __m128 a{},b{}; load_xmm(s,dst,a);
-        if(!read_xmm_op(s,m,op1,s2d?4u:8u,false,b))return false;
+        if(!operands.read_xmm(op1,s2d?4u:8u,false,b))return false;
         sse_fp_guard(s,[&]{
             if(s2d)store_xmm(s,dst,_mm_castpd_ps(_mm_cvtss_sd(_mm_castps_pd(a),b)));
             else store_xmm(s,dst,_mm_cvtsd_ss(a,_mm_castps_pd(b)));
@@ -825,18 +804,18 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
     }
     if(mn==ZYDIS_MNEMONIC_CMPSS && nops==3 && op0.type==ZYDIS_OPERAND_TYPE_REGISTER) {
         unsigned dst=0; if(!map_xmm(op0.reg.value,dst))return false;
-        __m128 b{}; if(!read_xmm_op(s,m,op1,4,false,b))return false;
+        __m128 b{}; if(!operands.read_xmm(op1,4,false,b))return false;
         cmpss_op(s,dst,b,unsigned(op2.imm.value.u&7u));
         s.eip=next_pc; return true;
     }
     // 8. Core x87 FPU control/status ops (FLDCW/FNSTCW/FNSTSW/FNCLEX/FNINIT/FWAIT)
     if(mn==ZYDIS_MNEMONIC_FWAIT) { x87_wait(s); s.eip=next_pc; return true; }
     if(mn==ZYDIS_MNEMONIC_FNSTCW) {
-        if(!write_op(s,m,op0,s.fp.get16(0)))return false;
+        if(!operands.write(op0,s.fp.get16(0)))return false;
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_FNSTSW) {
-        if(!write_op(s,m,op0,s.fp.get16(2)))return false;
+        if(!operands.write(op0,s.fp.get16(2)))return false;
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_FNCLEX) { x87_clear(s); s.eip=next_pc; return true; }
@@ -852,7 +831,7 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
             if(!fn)return false;
             for(unsigned k=0;k<nops;++k) {
                 if(ins->operands[k].type==ZYDIS_OPERAND_TYPE_MEMORY) {
-                    U32 ea=0; if(!compute_ea(s,ins->operands[k],ea))return false;
+                    U32 ea=0; if(!operands.address(ins->operands[k],ea))return false;
                     const unsigned bytes=ins->operands[k].size/8;
                     if(!bytes || bytes>10)return false;
                     const bool store=(ins->operands[k].actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)!=0;
@@ -894,7 +873,7 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
                 }
             } else if(op==0x6e && is_mmx_reg(op0) && op1.type==ZYDIS_OPERAND_TYPE_REGISTER) {
                 unsigned w=0; U32 val=0;
-                if(read_op(s,m,op1,w,val)) {
+                if(operands.read(op1,w,val)) {
                     if(const auto fn=mmx_lookup_mem(0x6e,unsigned(op0.reg.value-ZYDIS_REGISTER_MM0))) {
                         x87_execute(s,fn,&val,0,true);
                         s.eip=next_pc; return true;
@@ -903,14 +882,14 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
             } else if(op==0x7e && is_mmx_reg(op1) && op0.type==ZYDIS_OPERAND_TYPE_REGISTER) {
                 if(const auto fn=mmx_lookup_mem(0x7e,unsigned(op1.reg.value-ZYDIS_REGISTER_MM0))) {
                     U32 val=0; x87_execute(s,fn,&val,0,true);
-                    if(write_op(s,m,op0,val)){ s.eip=next_pc; return true; }
+                    if(operands.write(op0,val)){ s.eip=next_pc; return true; }
                 }
             } else if(op0.type==ZYDIS_OPERAND_TYPE_MEMORY || op1.type==ZYDIS_OPERAND_TYPE_MEMORY) {
                 const bool store=(op0.type==ZYDIS_OPERAND_TYPE_MEMORY);
                 const auto& mem=store?op0:op1;
                 const auto& r=store?op1:op0;
                 U32 ea=0;
-                if(is_mmx_reg(r) && compute_ea(s,mem,ea)) {
+                if(is_mmx_reg(r) && operands.address(mem,ea)) {
                     const unsigned bytes=mem.size/8;
                     if(const auto fn=mmx_lookup_mem(op,unsigned(r.reg.value-ZYDIS_REGISTER_MM0)); fn && (bytes==4||bytes==8)) {
                         x87_memory(s,m,fn,ea,bytes,store,0,true);

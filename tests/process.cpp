@@ -2888,6 +2888,38 @@ try{
             std::filesystem::remove(log_path,ec);
         }
     }
+    {
+        auto fallback_image = image();
+        // BX + SI wraps to 0x18 before either segment base is added.
+        const std::uint8_t program[] = {
+            0xbb, 0xf0, 0xff, 0x22, 0x11, // mov ebx, 0x1122fff0
+            0xbe, 0x28, 0x00, 0x44, 0x33, // mov esi, 0x33440028
+            0x64, 0x67, 0x8b, 0x00,       // mov eax, fs:[bx+si] (TEB self pointer)
+            0x65, 0x67, 0x8d, 0x10,       // lea edx, gs:[bx+si] (no segment addition)
+            0x65, 0x67, 0x8b, 0x38,       // mov edi, gs:[bx+si]
+            0x01, 0xd0,                   // add eax, edx
+            0x01, 0xf8,                   // add eax, edi
+            0xc3,                         // ret
+        };
+        const auto offset = fallback_image.offset(0x401000, sizeof(program));
+        CHECK(offset.has_value());
+        std::copy(std::begin(program), std::end(program), fallback_image.bytes.begin() + *offset);
+        const auto never_step = [](wr::Cpu&, wr::Memory&, std::uint64_t&) { return false; };
+        for (const bool multithreaded : {false, true}) {
+            wr::ProcessOptions options;
+            options.multithreaded = multithreaded;
+            options.fallback_interpreter = true;
+            options.instruction_budget = 100;
+            wr::Process process(never_step, options);
+            process.load(fallback_image);
+            const auto teb = process.cpu.fs_base;
+            process.cpu.gs_base = 0x402000;
+            process.cpu.gs_valid = true;
+            process.memory.store(0x402018, 18u, 32);
+            CHECK(process.run() == teb + 42u);
+            CHECK(process.report().find("\"fallback_interpreted_instructions\":8") != std::string::npos);
+        }
+    }
     // Verify HotspotRegistry native_adler32 / native_crc32 & --hotspot override execution
     {
         const std::uint8_t msg[]="123456789";
