@@ -1493,6 +1493,29 @@ endif()
         }
     }
     files["CMakeLists.txt"]=cmake.str();
+    files["CMakePresets.json"]=R"json({
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 29, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "windows-clang",
+      "displayName": "Windows Release (clang-cl and LLD)",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" },
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-clang",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "clang-cl",
+        "CMAKE_CXX_COMPILER": "clang-cl",
+        "CMAKE_LINKER_TYPE": "LLD"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "windows-clang", "configurePreset": "windows-clang" }
+  ]
+}
+)json";
     // Fingerprint the emitted instruction-address set independently of the
     // input PE identity. Encode sorted addresses as little-endian DWORDs.
     std::vector<std::uint8_t> instruction_map;
@@ -1671,6 +1694,13 @@ endif()
     manifest<<",\"instruction_guard\":\"compare original bytes before each translated instruction\"}\n";
     files["manifest.json"]=manifest.str();
     files["README.md"]="# Generated native program\n\nThis is private, input-derived output. Do not add it or the input executable to the Win2Win repository. Build with CMake and -DWIN2WIN_SOURCE=<matching source checkout>. Run recompiled_program <original.exe> --root <data-directory> --report <report.json>. The runtime checks the SHA-256 of the original file, then executes generated native code, not its x86 instructions. Unknown imports, unknown code targets, changed code bytes, and unsupported exceptions stop explicitly. Filesystem writes are disabled unless --allow-write is supplied. This is not an OS security sandbox; run only inputs you trust.\n";
+    files["README.md"]+=
+        "\nFor clang-cl and LLD, use the `windows-clang` preset from an x64 Visual Studio developer shell "
+        "with CMake 3.29+, Ninja, clang-cl and lld-link available.\n\n"
+        "```powershell\n"
+        "cmake --preset windows-clang -DWIN2WIN_SOURCE=C:/path/to/win2win\n"
+        "cmake --build --preset windows-clang --parallel\n"
+        "```\n";
     if(!modules.empty())files["README.md"]+=
         "\nThis bundle also requires one --module <original.dll> per DLL listed in manifest.json. "
         "Win2Win verifies each original SHA-256 before loading the statically linked guest bundle.\n";

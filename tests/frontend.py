@@ -2175,6 +2175,16 @@ class Frontend(unittest.TestCase):
         header = project / 'fn_range_256.hpp'
         self.assertIn('void fn_405000(', header.read_text(encoding='utf-8'))
         previous = (root.stat().st_mtime_ns, root.read_bytes(), header.read_bytes())
+        preset_file = project / 'CMakePresets.json'
+        preset_bytes = preset_file.read_bytes()
+        presets = json.loads(preset_bytes)
+        clang = presets['configurePresets'][0]
+        self.assertEqual(clang['name'], 'windows-clang')
+        self.assertEqual(clang['generator'], 'Ninja')
+        self.assertEqual(clang['cacheVariables']['CMAKE_CXX_COMPILER'], 'clang-cl')
+        self.assertEqual(clang['cacheVariables']['CMAKE_LINKER_TYPE'], 'LLD')
+        self.assertEqual(presets['buildPresets'][0]['configurePreset'], clang['name'])
+        previous_preset = (preset_file.stat().st_mtime_ns, preset_bytes)
         main = project / 'main.cpp'
         previous_main = (main.stat().st_mtime_ns, main.read_bytes())
         old_manifest = json.loads((project / 'manifest.json').read_text(encoding='utf-8'))
@@ -2194,6 +2204,7 @@ class Frontend(unittest.TestCase):
         dispatch = (project / 'dispatch.cpp').read_text(encoding='utf-8')
         self.assertIn(f'wr_instruction_map_sha256[]="{manifest["instruction_map_sha256"]}"', dispatch)
         self.assertEqual(previous_main, (main.stat().st_mtime_ns, main.read_bytes()))
+        self.assertEqual(previous_preset, (preset_file.stat().st_mtime_ns, preset_file.read_bytes()))
         self.assertTrue((project / 'fn_range_258.cpp').is_file())
         self.assertEqual(previous, (root.stat().st_mtime_ns, root.read_bytes(), header.read_bytes()))
         self.assertEqual(notes.read_bytes(), b'local notes')

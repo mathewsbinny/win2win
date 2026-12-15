@@ -34,7 +34,7 @@ ProjectFiles parse_project_index(std::string contents,const std::string& identit
     while(std::getline(input,line)) {
         const auto name=line.size()>65?line.substr(65):std::string{};
         const std::string_view file=name;
-        const bool known_file=file=="CMakeLists.txt" || file=="manifest.json" || file=="README.md" ||
+        const bool known_file=file=="CMakeLists.txt" || file=="CMakePresets.json" || file=="manifest.json" || file=="README.md" ||
             file=="main.cpp" || file=="dispatch.cpp" || file=="hot_blocks.cpp" || file=="functions.hpp" || file=="guest-symbols.tsv" ||
             file=="llvm_register_runs.ll" || file=="llvm_register_runs.hpp" ||
             (file.starts_with("llvm_range_") && file.ends_with(".ll")) ||

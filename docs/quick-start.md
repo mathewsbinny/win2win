@@ -357,13 +357,15 @@ includes PE loading, instruction decoding, and execution support. Existing
 generated projects can select the same build with
 `-DWIN2WIN_RUNTIME_ONLY_CORE=ON`.
 
-Use a fresh build directory to compare Clang-CL and LLD against
-MSVC on the same generated project. Run this from an x64 Visual Studio
-developer shell with `clang-cl` and `lld-link` on PATH and CMake 3.29 or newer.
+Generated projects include a `windows-clang` preset for a Release build
+with Ninja, clang-cl and LLD. Run this from an x64 Visual Studio developer
+shell with these tools on PATH and CMake 3.29 or newer. The preset uses
+its own `build-clang` directory so an existing MSVC build can be reused
+for a matched comparison.
 
 ```powershell
-cmake -S . -B build-clang -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_LINKER_TYPE=LLD -DWIN2WIN_SOURCE=C:/path/to/win2win
-cmake --build build-clang --parallel
+cmake --preset windows-clang -DWIN2WIN_SOURCE=C:/path/to/win2win
+cmake --build --preset windows-clang --parallel
 ```
 
 For an independent register-state experiment, configure a fast function-lift
@@ -377,7 +379,7 @@ guarded runs of supported register instructions and compare branches. The
 LLVM path supports byte, word, and dword register operands, including carry
 chains and register-only address calculations. It can take
 either branch when both paths overwrite the comparison flags within the
-same slice. Build the project with clang-cl. Set
+same slice. Build the project with the `windows-clang` preset. Set
 `-DWIN2WIN_LLVM_REGISTER_RUNS=OFF` at configure time to build the same
 project using C++ throughout. Other instructions and interrupted runs use
 the generated C++ path.
