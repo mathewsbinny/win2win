@@ -216,9 +216,11 @@ verification gate.
   word observed in native WoW64 exports. The PE32 fixture checks empty and
   nonempty removal, returned entries and links, and a flush after four
   publishers contribute 64 distinct entries.
-  Both translated modes of the larger CRT and TLS fixture pass the flush
-  during DLL teardown and reach a previously untranslated callback at
-  `0x08002560` when `FlsFree` releases the slot.
+  The archived CRT and TLS bundle reached an FLS cleanup callback missing
+  from its dispatch table. Regeneration with the current compiler emits
+  `0x08002560` without a manual seed. The refreshed fixture matches native
+  output and exit status in ten launches per mode, from the real PE entry
+  through late DLL attach, worker TLS cleanup, FLS cleanup, and unload.
 
 - Guest threads have FLS slots with cleanup on explicit free, worker exit,
   and process exit. Native Windows observations place FLS cleanup before
