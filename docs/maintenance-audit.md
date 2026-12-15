@@ -358,21 +358,21 @@ verification gate.
   calling-convention, flags, unwind, and FP-state wrapper from
   `tools/fp_helper_wrapper.def`. The x64 requirement remains in effect.
 
-WinHTTP, IP Helper, NetBIOS, WaveAudio, and DirectSound have independent
+WinHTTP, IP Helper, NetBIOS, WaveAudio, DirectInput 8, and DirectSound have independent
 runtime targets. Disabling a module omits its source and registration.
 WinMM waveform imports live with WaveAudio. Core multimedia timing stays
 available through the existing dynamic WinMM binding.
 New snapshots check the selected modules because registrations determine
 guest API addresses. The compiler import catalog follows the same selection.
-Windows CI also builds the CLI and process fixture with all five modules
+Windows CI also builds the CLI and process fixture with all six modules
 disabled. The frontend checks each omitted API and the retained
 `winmm!timeGetTime` import. The process fixture checks that the catalog
 and runtime registrations agree.
 The native CLI links the compiler core and static catalog. Generating
 that catalog still builds the guest runtime. Cross-builds without an
-emulator query the linked runtime. DirectInput8 has an isolated installer
-and native boundary fixture, which gives the next dependency review a
-specific target.
+emulator query the linked runtime. Disabling DirectInput 8 removes its source, host DLL dependency,
+and guest registrations. The enabled catalog stays byte-identical.
+Snapshot image identity distinguishes Windows builds with the module disabled.
 Size and performance work should use a common generated input and record
 executable sections, object rebuild counts, and native compile time.
 The verification and indirect dispatch caches have bounded storage. Future
@@ -388,7 +388,7 @@ outstanding requirement.
 
 | Finding | Status | Current evidence and remaining work |
 | --- | --- | --- |
-| Monolithic runtime and compiler coupling | Partial | The CLI links the compiler core and import catalog. CI verifies that all five optional modules can be omitted together. Catalog generation still builds the guest runtime, and the other dependencies require review. |
+| Monolithic runtime and compiler coupling | Partial | The CLI links the compiler core and import catalog. CI verifies that all six optional modules can be omitted together. Catalog generation still builds the guest runtime, and the other dependencies require review. |
 | x64 host requirement | Open | The native build requires x64. A portable floating-point backend and ARM64 validation remain future work. |
 | Oversized implementation files | Partial | Process loading, threads, snapshots, and memory regions have separate owners. Heuristic seed scanning and protected trial decoding also have a dedicated compiler unit. Core analysis, lifting, and API implementation still have large concentrations. |
 | Text-based instruction lifting | Partial | Instructions carry state and fault effects, and source positions come from emission. C++ lowering still uses source strings. |

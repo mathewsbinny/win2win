@@ -49,7 +49,9 @@ void install_d3dx9_math(Process& p);
 void install_d3d_reflect(Process& p);
 void install_d3dx_textures(Process& p);
 void install_d3dx11_compile(Process& p);
+#ifdef WIN2WIN_RUNTIME_DIRECTINPUT8
 void install_directinput8(Process& p);
+#endif
 #ifdef WIN2WIN_RUNTIME_DIRECTSOUND
 void install_directsound(Process& p);
 #endif
@@ -106,7 +108,9 @@ Process::Process(StepFunction step,ProcessOptions opts,HotBlockFunction hot_step
     install_d3d_reflect(*this);
     install_d3dx_textures(*this);
     install_d3dx11_compile(*this);
+#ifdef WIN2WIN_RUNTIME_DIRECTINPUT8
     install_directinput8(*this);
+#endif
 #ifdef WIN2WIN_RUNTIME_DIRECTSOUND
     install_directsound(*this);
 #endif

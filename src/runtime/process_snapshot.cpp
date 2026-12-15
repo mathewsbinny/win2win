@@ -138,6 +138,9 @@ void Process::bind_snapshot_image(const Image& image, std::span<const LiftedImag
 #ifndef WIN2WIN_RUNTIME_DIRECTSOUND
     identity += "/no-directsound";
 #endif
+#ifndef WIN2WIN_RUNTIME_DIRECTINPUT8
+    identity += "/no-directinput8";
+#endif
 #endif
     const auto append_word = [&](U32 word) {
         for (unsigned shift = 0; shift < 32; shift += 8)

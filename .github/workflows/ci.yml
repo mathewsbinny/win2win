@@ -98,7 +98,7 @@ jobs:
         run: >-
           cmake -S . -B build-reduced -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
           -DWIN2WIN_RUNTIME_WINHTTP=OFF -DWIN2WIN_RUNTIME_IPHELPER=OFF -DWIN2WIN_RUNTIME_NETBIOS=OFF
-          -DWIN2WIN_RUNTIME_WAVEAUDIO=OFF -DWIN2WIN_RUNTIME_DIRECTSOUND=OFF
+          -DWIN2WIN_RUNTIME_WAVEAUDIO=OFF -DWIN2WIN_RUNTIME_DIRECTINPUT8=OFF -DWIN2WIN_RUNTIME_DIRECTSOUND=OFF
       - name: Compile the CLI and process fixture
         run: cmake --build build-reduced --parallel 2 --target win2win win2win_process_tests
       - name: Verify the reduced import catalog and runtime

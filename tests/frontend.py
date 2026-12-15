@@ -760,6 +760,7 @@ class Frontend(unittest.TestCase):
             ('IPHELPER', b'iphlpapi.dll', b'GetAdaptersInfo'),
             ('NETBIOS', b'netapi32.dll', b'Netbios'),
             ('WAVEAUDIO', b'winmm.dll', b'waveOutGetNumDevs'),
+            ('DIRECTINPUT8', b'dinput8.dll', b'DirectInput8Create'),
             ('DIRECTSOUND', b'dsound.dll', b'DirectSoundCreate'),
         )
         for module, dll, symbol in probes:

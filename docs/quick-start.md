@@ -323,6 +323,7 @@ Windows builds include the following optional modules by default:
 | IP Helper | `-DWIN2WIN_RUNTIME_IPHELPER=OFF` |
 | NetBIOS | `-DWIN2WIN_RUNTIME_NETBIOS=OFF` |
 | WaveAudio | `-DWIN2WIN_RUNTIME_WAVEAUDIO=OFF` |
+| DirectInput 8 | `-DWIN2WIN_RUNTIME_DIRECTINPUT8=OFF` |
 | DirectSound | `-DWIN2WIN_RUNTIME_DIRECTSOUND=OFF` |
 
 The options apply to both the Win2Win checkout and generated projects.
