@@ -1683,6 +1683,12 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                             ++executed;
                             continue;
                         }
+                        const auto reject_untranslated = [&] {
+                            // Mirror execution's first-byte fetch check before classifying a missing step.
+                            const U32 pc=process->cpu.eip;
+                            process->memory.check(pc,1,Memory::Execute);
+                            throw GuestFault(FaultKind::untranslated,pc,"untranslated diff target");
+                        };
                         if(slice_step) {
                             PageSliceRun slice{};
                             slice.limit=process->guest_hook_on_page(process->cpu.eip)?1u:unsigned(std::min<std::uint64_t>(rem,256u));
@@ -1696,12 +1702,11 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                                 executed+=slice.completed;
                                 throw;
                             }
-                            if(!slice.completed)throw GuestFault(FaultKind::untranslated,process->cpu.eip,"untranslated diff target");
+                            if(!slice.completed)reject_untranslated();
                             executed+=slice.completed;
                         } else {
                             --rem;
-                            if(!step(process->cpu,process->memory,rem))
-                                throw GuestFault(FaultKind::untranslated,process->cpu.eip,"untranslated diff target");
+                            if(!step(process->cpu,process->memory,rem))reject_untranslated();
                             ++executed;
                         }
                     }

@@ -615,11 +615,11 @@ python tools/diff_unicorn.py \
 ```
 
 Add `--compare-memory-faults` to compare the first unmapped or protected
-read or write by guest instruction address, access type, and fault address.
-The report counts matched faults, mismatches, and untranslated cases
-separately from returning vectors. Instruction-fetch faults, runs that
-exhaust the instruction budget, and other unsupported oracle results
-remain skips.
+read, write, or instruction fetch by guest EIP, access type, and fault
+address. For a jump to an unmapped or non-executable page, EIP is the
+destination of the jump. The report counts matched faults, mismatches, and
+untranslated cases separately from returning vectors. Runs that exhaust
+the instruction budget and unsupported oracle results remain skips.
 
 ## 10. Parallel-agent rules
 

@@ -130,7 +130,8 @@ class DiffUnicornTests(unittest.TestCase):
             bytes.fromhex('90 a1 78563412 c3'),  # nop; mov eax, [0x12345678]; ret
             bytes.fromhex('a3 00104000 c3'),     # mov [read-only .text], eax; ret
             bytes.fromhex('b8 78563412 ffe0'),  # jump to an unmapped address
-            bytes.fromhex('eb fe'),              # consume the instruction budget
+            bytes.fromhex('b8 00004000 ffe0'),  # jump to a mapped, non-executable header
+            bytes.fromhex('eb fe'),             # consume the instruction budget
         )
         instructions = b''.join(code.ljust(16, b'\xcc') for code in routines)
         base = 0x401000
@@ -139,11 +140,16 @@ class DiffUnicornTests(unittest.TestCase):
                 'fault_address': 0x12345678, 'fault_access': 'read'}
         write = {'entry': entries[1], 'eip': entries[1], 'ok': False, 'fault_kind': 'memory',
                  'fault_address': base, 'fault_access': 'write'}
+        fetches = [
+            {'entry': entry, 'eip': target, 'ok': False, 'fault_kind': 'memory',
+             'fault_address': target, 'fault_access': 'execute'}
+            for entry, target in zip(entries[2:4], (0x12345678, 0x400000), strict=True)
+        ]
 
         def run_fixture(command, **_kwargs):
             spec = Path(command[-2]).read_text()
             self.assertEqual([line for line in spec.splitlines() if line.startswith('entry ')],
-                             [f'entry 0x{entry:08x}' for entry in entries[:2]])
+                             [f'entry 0x{entry:08x}' for entry in entries[:-1]])
             Path(command[-1]).write_text(json.dumps({'cases': runner_cases}))
             return subprocess.CompletedProcess(command, 0)
 
@@ -152,24 +158,24 @@ class DiffUnicornTests(unittest.TestCase):
             image.write_bytes(build_synthetic_pe32(instructions))
             defaults = diff_unicorn.run_differential_test(
                 image, image, entries, vectors_per_fn=1, budget=8)
-            self.assertEqual(defaults['functions_skipped'], 4)
+            self.assertEqual(defaults['functions_skipped'], 5)
             self.assertNotIn('memory_faults', defaults)
-            runner_cases = [read, write]
+            runner_cases = [read, write, *fetches]
             with patch.object(diff_unicorn.subprocess, 'run', side_effect=run_fixture):
                 report = diff_unicorn.run_differential_test(
                     image, image, entries, vectors_per_fn=1, budget=8, compare_memory_faults=True)
                 self.assertEqual(report['vectors_tested'], 0)
-                self.assertEqual(report['functions_skipped'], 2)
+                self.assertEqual(report['functions_skipped'], 1)
                 self.assertEqual(report['memory_faults'],
-                                 {'matched': 2, 'failed': 0, 'untranslated': 0, 'failures': []})
-                self.assertEqual([row['oracle_skipped'] for row in report['function_results']], [0, 0, 1, 1])
+                                 {'matched': 4, 'failed': 0, 'untranslated': 0, 'failures': []})
+                self.assertEqual([row['oracle_skipped'] for row in report['function_results']], [0, 0, 0, 0, 1])
 
                 runner_cases = [dict(read, fault_kind='untranslated'),
-                                dict(write, eip=0, fault_address=0, fault_access='read')]
+                                dict(write, eip=0, fault_address=0, fault_access='read'), *fetches]
                 report = diff_unicorn.run_differential_test(
                     image, image, entries, vectors_per_fn=1, budget=8, compare_memory_faults=True)
                 faults = report['memory_faults']
-                self.assertEqual((faults['matched'], faults['failed'], faults['untranslated']), (0, 1, 1))
+                self.assertEqual((faults['matched'], faults['failed'], faults['untranslated']), (2, 1, 1))
                 self.assertEqual(faults['failures'][0]['diffs'], [
                     "fault_access: uc='write' w2w='read'",
                     f'fault_address: uc={base} w2w=0',

@@ -20,7 +20,8 @@ from typing import Any
 try:
     from unicorn import (Uc, UcError, UC_ARCH_X86, UC_MODE_32, UC_PROT_ALL, UC_PROT_READ, UC_PROT_WRITE,
                          UC_PROT_EXEC, UC_HOOK_MEM_WRITE, UC_HOOK_CODE, UC_HOOK_MEM_READ_INVALID,
-                         UC_HOOK_MEM_WRITE_INVALID, UC_MEM_READ_PROT, UC_MEM_READ_UNMAPPED)
+                         UC_HOOK_MEM_WRITE_INVALID, UC_HOOK_MEM_FETCH_INVALID,
+                         UC_MEM_FETCH_PROT, UC_MEM_FETCH_UNMAPPED, UC_MEM_READ_PROT, UC_MEM_READ_UNMAPPED)
     from unicorn import x86_const as x86
 except ImportError:
     Uc = None  # type: ignore[assignment]
@@ -228,7 +229,8 @@ class UnicornOracle:
         self.mu.hook_add(UC_HOOK_MEM_WRITE, _on_mem_write)
         self._memory_fault: dict[str, Any] = {}
         if track_memory_faults:
-            self.mu.hook_add(UC_HOOK_MEM_READ_INVALID | UC_HOOK_MEM_WRITE_INVALID, self._on_memory_fault)
+            self.mu.hook_add(UC_HOOK_MEM_READ_INVALID | UC_HOOK_MEM_WRITE_INVALID |
+                             UC_HOOK_MEM_FETCH_INVALID, self._on_memory_fault)
 
         def _on_code(uc: Any, address: int, _size: int, _user: Any) -> None:
             stub = self._active_stubs.get(address)
@@ -258,10 +260,16 @@ class UnicornOracle:
     def _on_memory_fault(self, _uc: Any, access: int, address: int, _size: int,
                          _value: int, _user: Any) -> bool:
         if not self._memory_fault:
+            if access in (UC_MEM_FETCH_PROT, UC_MEM_FETCH_UNMAPPED):
+                fault_access = 'execute'
+            elif access in (UC_MEM_READ_PROT, UC_MEM_READ_UNMAPPED):
+                fault_access = 'read'
+            else:
+                fault_access = 'write'
             self._memory_fault = {
                 'fault_kind': 'memory',
                 'fault_address': address,
-                'fault_access': 'read' if access in (UC_MEM_READ_PROT, UC_MEM_READ_UNMAPPED) else 'write',
+                'fault_access': fault_access,
             }
         return False
 
@@ -636,7 +644,7 @@ def main() -> int:
     parser.add_argument('--auto-stub-callees', action='store_true',
                         help='Automatically stub direct CALL rel32 callees on non-leaf functions')
     parser.add_argument('--compare-memory-faults', action='store_true',
-                        help='Compare first unmapped/protected read and write faults separately from return state')
+                        help='Compare first unmapped/protected read, write, or execute faults separately from return state')
     parser.add_argument('--report', type=Path, help='Optional JSON report output path')
     args = parser.parse_args()
 
