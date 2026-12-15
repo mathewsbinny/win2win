@@ -162,6 +162,7 @@ void Process::bind_snapshot_image(const Image& image, std::span<const LiftedImag
 void Process::save_snapshot(const std::filesystem::path& path) {
     if(!loaded_)throw std::runtime_error("cannot snapshot an unloaded process");
     if(has_live_guest_workers())throw std::runtime_error("cannot snapshot while guest worker threads are running");
+    if (has_active_deferred_static_tls()) throw std::runtime_error("cannot snapshot while a late-loaded TLS module is active");
     std::ofstream file(path, std::ios::binary | std::ios::trunc);
     if (!file) throw std::runtime_error("cannot open process snapshot for writing: " + path.string());
     detail::SnapshotChecksumBuffer checksummed(*file.rdbuf());
@@ -256,6 +257,7 @@ void Process::save_snapshot(const std::filesystem::path& path) {
 void Process::load_snapshot(const std::filesystem::path& path) {
     if (!loaded_) throw std::runtime_error("cannot restore snapshot into an unloaded process");
     if (has_live_guest_workers()) throw std::runtime_error("cannot restore snapshot while guest worker threads are running");
+    if (has_active_deferred_static_tls()) throw std::runtime_error("cannot restore snapshot while a late-loaded TLS module is active");
     std::ifstream in(path, std::ios::binary);
     if (!in) throw std::runtime_error("cannot open process snapshot for reading: " + path.string());
     char magic[8]{};

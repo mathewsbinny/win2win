@@ -233,10 +233,19 @@ private:
     U32 run_multithreaded();
     void stop_and_join_workers();
     struct StaticTls {
-        U32 module{},slot{},callbacks{};
+        U32 module{},slot{};
+        bool startup{};
         std::vector<std::uint8_t> initial;
+        struct Block { U32 slot_address{}, address{}; };
+        std::map<U32, Block> blocks_by_thread;
     };
     std::vector<StaticTls> static_tls_;
+    std::map<U32, TlsDirectory> deferred_static_tls_;
+    StaticTls static_tls_template(U32 module, const TlsDirectory& directory, bool startup);
+    bool install_deferred_static_tls(U32 module);
+    void remove_deferred_static_tls(U32 module);
+    void forget_deferred_tls_blocks(U32 thread_id);
+    bool has_active_deferred_static_tls() const;
     void initialize_thread_context(Cpu& context,ThreadSettings& settings,U32 stack,U32 size,U32 teb,U32 thread_id);
     ThreadSettings main_thread_settings_;
     std::map<U32,U32> worker_aliases_;

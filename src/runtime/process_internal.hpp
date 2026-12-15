@@ -21,7 +21,7 @@ struct Process::Worker {
     };
     Cpu context;
     ThreadSettings settings;
-    U32 id{},suspensions{},last_error{};
+    U32 id{},suspensions{},last_error{},teb{};
     U32 start_address{},creator_thread{};
     std::optional<U32> exit_code, previous_pc;
     std::optional<PendingWait> wait;

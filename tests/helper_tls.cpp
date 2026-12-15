@@ -25,6 +25,34 @@ bool step(wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&) {
         CHECK(vector && memory.load(vector+index*4,32));
         return memory.load(memory.load(vector+index*4,32),32);
     };
+    constexpr wr::U32 late_worker_ready = 0x402180, late_worker_done = 0x402184;
+    constexpr wr::U32 late_published = 0x402188;
+    constexpr wr::U32 late_driver = 0x401050, late_loaded = 0x401054, late_worker = 0x401058;
+    constexpr wr::U32 load_iat = 0x402140, dll_name = 0x402194;
+    if (cpu.eip == late_driver) {
+        if (!memory.load(late_worker_ready, 32)) return true;
+        CHECK(memory.load(log, 32) == 0);
+        wr::push(cpu, memory, dll_name);
+        wr::push(cpu, memory, late_loaded);
+        cpu.eip = memory.load(load_iat, 32);
+        return true;
+    }
+    if (cpu.eip == late_loaded) {
+        CHECK(cpu.r[wr::EAX] == 0x600000);
+        CHECK(tls_value() == 0x44332211);
+        memory.store(late_published, 1, 32);
+        if (memory.load(log, 32) != 12567) return true;
+        cpu.r[wr::EAX] = 0;
+        cpu.eip = wr::pop(cpu, memory);
+        return true;
+    }
+    if (cpu.eip == late_worker) {
+        memory.store(late_worker_ready, 1, 32);
+        if (!memory.load(late_published, 32)) return true;
+        memory.store(late_worker_done, 1, 32);
+        cpu.eip = 0x401020;
+        return true;
+    }
     if(cpu.eip==0x401000) {
         cpu.r[wr::EAX]=0;cpu.eip=wr::pop(cpu,memory);return true;
     }
@@ -46,7 +74,7 @@ bool step(wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&) {
     }
     if(cpu.eip==0x501001) {
         CHECK(cpu.r[wr::EAX]==0 && memory.load(cpu.fs_base+0x34,32)==87);
-        cpu.r[wr::EAX]=1;cpu.eip=wr::pop(cpu,memory);cpu.r[wr::ESP]+=12;return true;
+        cpu.r[wr::EAX]=!memory.load(0x40218c,32);cpu.eip=wr::pop(cpu,memory);cpu.r[wr::ESP]+=12;return true;
     }
     if(cpu.eip==0x501000) {
         const auto reason=memory.load(cpu.r[wr::ESP]+8,32);
@@ -115,14 +143,33 @@ int main() try {
     CHECK(transitive.run() == 0);
     CHECK(transitive.memory.load(0x402110, 32) == 123456789);
 
-    bool dormant_rejected=false;
-    try {
-        const std::array dormant{wr::LiftedImage{"helper.dll","fixture",std::move(dormant_helper)}};
-        wr::Process unsupported(step);unsupported.load(image(),dormant);
-    } catch(const std::runtime_error& error) {
-        dormant_rejected=std::string_view(error.what()).find("delay-loaded helper static TLS")!=std::string_view::npos;
+    auto dynamic = image();
+    dynamic.entry = 0x401050;
+    dynamic.imports.push_back({"kernel32.dll", "LoadLibraryA", 0x402140, {}});
+    const auto name = std::string_view("bridge.dll");
+    for (std::size_t offset = 0; offset < name.size(); ++offset)
+        dynamic.bytes[1024 + 0x194 + offset] = static_cast<std::uint8_t>(name[offset]);
+    for (const bool multithreaded : {false, true}) {
+        wr::ProcessOptions options;
+        options.multithreaded = multithreaded;
+        wr::Process late(step, options);
+        late.load(dynamic, transitive_modules);
+        CHECK(late.memory.load(late.cpu.fs_base + 0x2c, 32) == 0);
+        CHECK(late.create_guest_thread(0x401058, 0, 0, false, 0));
+        CHECK(late.run() == 0);
+        CHECK(late.memory.load(0x402184, 32) == 1);
+        CHECK(late.memory.load(0x402110, 32) == 1256789);
     }
-    CHECK(dormant_rejected);
+    wr::Process retry(step);
+    retry.load(dynamic, transitive_modules);
+    retry.memory.store(0x40218c, 1, 32);
+    CHECK(!retry.load_library("bridge.dll") && retry.last_error == 1114);
+    CHECK(!retry.module("helper.dll", false));
+    const auto retry_vector = retry.memory.load(retry.cpu.fs_base + 0x2c, 32);
+    CHECK(retry_vector && retry.memory.load(retry_vector, 32) == 0);
+    retry.memory.store(0x40218c, 0, 32);
+    CHECK(retry.load_library("bridge.dll") == 0x600000);
+    CHECK(retry.memory.load(retry_vector, 32) != 0);
     std::cout<<"helper static TLS main/worker blocks and callback lifecycle passed\n";
     return 0;
 } catch(const std::exception& error) {

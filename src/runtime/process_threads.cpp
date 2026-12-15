@@ -83,14 +83,16 @@ U32 Process::create_guest_thread(U32 address,U32 argument,U32 stack_size,bool su
         const auto size=page_size(std::max(stack_size?stack_size:options.stack_size,8192u));
         const auto stack=allocate(size);
         const auto teb=allocate(4096);
+        worker->teb=teb;
         initialize_thread_context(worker->context,worker->settings,stack,size,teb,worker->id);
         if(!static_tls_.empty()) {
             const auto vector=allocate(1088u*4u);
-            for(const auto& item:static_tls_) {
+            for(auto& item:static_tls_) {
                 const auto block=allocate(std::max<std::size_t>(item.initial.size(),1));
                 if(!item.initial.empty())memory.copy_in(block,item.initial);
                 memory.store(vector+item.slot*4,block,32);
-                worker->tls.emplace(item.slot,block);
+                if (item.startup) worker->tls.emplace(item.slot,block);
+                else item.blocks_by_thread.emplace(worker->id, StaticTls::Block{vector + item.slot * 4, block});
             }
             memory.store(teb+0x2c,vector,32);
         }
@@ -100,6 +102,7 @@ U32 Process::create_guest_thread(U32 address,U32 argument,U32 stack_size,bool su
         // Establish the map slot before moving ownership of allocations.
         workers_.try_emplace(handle).first->second=std::move(worker);
     }catch(const std::exception&) {
+        forget_deferred_tls_blocks(worker->id);
         for(const auto base:worker->regions)memory.release(base);
         set_error(8);
         return 0;
@@ -314,6 +317,11 @@ bool Process::close_guest_thread(U32 handle) {
     return true;
 }
 
+void Process::forget_deferred_tls_blocks(U32 thread_id) {
+    for (auto& item : static_tls_)
+        if (!item.startup) item.blocks_by_thread.erase(thread_id);
+}
+
 void Process::clear_guest_tls(U32 slot) {
     state().tls.erase(slot);
     for(auto& [handle,worker]:workers_) { (void)handle;worker->tls.erase(slot); }
@@ -444,6 +452,7 @@ bool Process::run_worker_slice(U32 handle,Worker& worker) {
     }
     restore_context();
     if(worker.finished) {
+        forget_deferred_tls_blocks(worker.id);
         for(const auto base:worker.regions)memory.release(base);
         worker.regions.clear();
         if(!worker.handle_open && !worker.aliases)workers_.erase(handle);
@@ -814,6 +823,7 @@ void Process::worker_thread_main(U32 handle,Worker& worker) {
         worker.finished=true;
         --live_workers_;
         mt_live_workers_.fetch_sub(1,std::memory_order_acq_rel);
+        forget_deferred_tls_blocks(worker.id);
         for(const auto base:worker.regions)memory.release(base);
         worker.regions.clear();
         sync_cv_.notify_all();

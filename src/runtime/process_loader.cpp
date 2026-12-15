@@ -158,16 +158,10 @@ void Process::load(const Image& image,std::span<const LiftedImage> lifted) {
     initialize_thread_context(cpu,main_thread_settings_,options.stack_base,options.stack_size,options.teb,1);
     const auto add_static_tls=[&](const Image& module) {
         if(!module.tls)return;
-        if(module.tls->raw_end<module.tls->raw_start || std::uint64_t(module.tls->raw_end-module.tls->raw_start)+module.tls->zero_fill>16ull*1024*1024)
-            throw std::runtime_error("invalid or oversized static PE TLS allocation");
-        U32 index=0;while(index<1088 && state().tls_used.contains(index))++index;
-        if(index==1088)throw std::runtime_error("static PE TLS index space exhausted");
-        const auto template_size=std::size_t(module.tls->raw_end-module.tls->raw_start);
-        const auto allocation_size=template_size+module.tls->zero_fill;
-        const auto block=allocate_bytes(std::max<std::size_t>(allocation_size,1));
-        StaticTls item{module.base,index,module.tls->callbacks,std::vector<std::uint8_t>(allocation_size)};
-        if(template_size)memory.copy_out(module.tls->raw_start,std::span(item.initial).first(template_size));
-        if(allocation_size)memory.copy_in(block,item.initial);
+        auto item = static_tls_template(module.base, *module.tls, true);
+        const auto index = item.slot;
+        const auto block = allocate_bytes(std::max<std::size_t>(item.initial.size(), 1));
+        if (!item.initial.empty()) memory.copy_in(block, item.initial);
         memory.store(module.tls->index,index,32);
         state().tls_used.insert(index);state().tls[index]=block;
         static_tls_.push_back(std::move(item));
@@ -224,9 +218,8 @@ void Process::load(const Image& image,std::span<const LiftedImage> lifted) {
     add_static_tls(image);
     for (const auto& item : lifted) {
         if (!item.image.tls) continue;
-        if (!startup_modules.contains(item.name))
-            throw std::runtime_error("delay-loaded helper static TLS is unsupported: "+item.name);
-        add_static_tls(item.image);
+        if (startup_modules.contains(item.name)) add_static_tls(item.image);
+        else deferred_static_tls_.emplace(item.image.base, *item.image.tls);
     }
     if(!static_tls_.empty()) {
         const auto vector=allocate_bytes(1088u*4u);
@@ -247,6 +240,103 @@ void Process::load(const Image& image,std::span<const LiftedImage> lifted) {
     init_fast_apis();
     // Apply pluggable opt-in native hot-spot overrides (default OFF unless enabled via CLI/env).
     HotspotRegistry{}.apply(*this,image,lifted);
+}
+
+Process::StaticTls Process::static_tls_template(U32 module, const TlsDirectory& directory, bool startup) {
+    if (directory.raw_end < directory.raw_start ||
+        std::uint64_t(directory.raw_end - directory.raw_start) + directory.zero_fill > 16ull * 1024 * 1024)
+        throw std::runtime_error("invalid or oversized static PE TLS allocation");
+    U32 index = 0;
+    while (index < 1088 && std::ranges::any_of(static_tls_, [index](const auto& item) {
+        return item.slot == index;
+    })) ++index;
+    if (index == 1088) throw std::runtime_error("static PE TLS index space exhausted");
+    const auto size = std::size_t(directory.raw_end - directory.raw_start);
+    StaticTls result{module, index, startup, std::vector<std::uint8_t>(size + directory.zero_fill), {}};
+    if (size) memory.copy_out(directory.raw_start, std::span(result.initial).first(size));
+    return result;
+}
+
+bool Process::has_active_deferred_static_tls() const {
+    return std::ranges::any_of(static_tls_, [](const auto& item) { return !item.startup; });
+}
+
+bool Process::install_deferred_static_tls(U32 module) {
+    const auto definition = deferred_static_tls_.find(module);
+    if (definition == deferred_static_tls_.end()) return true;
+
+    struct Allocation {
+        Worker* worker{};
+        U32 teb{}, vector{}, block{};
+        bool new_vector{};
+    };
+    std::vector<Allocation> pending;
+    StaticTls item;
+    try {
+        item = static_tls_template(module, definition->second, false);
+        memory.check(definition->second.index, 4, Memory::Write);
+        static_tls_.reserve(static_tls_.size() + 1);
+        pending.reserve(workers_.size() + 1);
+        pending.push_back({nullptr, options.teb});
+        for (auto& [handle, worker] : workers_) {
+            (void)handle;
+            if (!worker->finished) pending.push_back({worker.get(), worker->teb});
+        }
+        for (auto& thread : pending) {
+            if (thread.worker) thread.worker->regions.reserve(thread.worker->regions.size() + 2);
+            thread.vector = memory.load(thread.teb + 0x2c, 32);
+            if (!thread.vector) {
+                thread.vector = allocate_bytes(1088u * 4u);
+                thread.new_vector = true;
+                memory.check(thread.teb + 0x2c, 4, Memory::Write);
+            }
+            memory.check(thread.vector + item.slot * 4, 4, Memory::Write);
+            thread.block = allocate_bytes(std::max<std::size_t>(item.initial.size(), 1));
+            if (!item.initial.empty()) memory.copy_in(thread.block, item.initial);
+            item.blocks_by_thread.emplace(thread.worker ? thread.worker->id : 1u,
+                StaticTls::Block{thread.vector + item.slot * 4, thread.block});
+        }
+    } catch (const std::exception&) {
+        for (const auto& thread : pending) {
+            if (thread.block) memory.release(thread.block);
+            if (thread.new_vector) memory.release(thread.vector);
+        }
+        return false;
+    }
+    // Publish fully initialized blocks before calling any guest loader callback.
+    for (const auto& thread : pending) {
+        memory.store(thread.vector + item.slot * 4, thread.block, 32);
+        if (thread.new_vector) memory.store(thread.teb + 0x2c, thread.vector, 32);
+        if (thread.worker) {
+            if (thread.new_vector) thread.worker->regions.push_back(thread.vector);
+            thread.worker->regions.push_back(thread.block);
+        }
+    }
+    memory.store(definition->second.index, item.slot, 32);
+    static_tls_.push_back(std::move(item));
+    return true;
+}
+
+void Process::remove_deferred_static_tls(U32 module) {
+    const auto item = std::ranges::find_if(static_tls_, [module](const auto& current) {
+        return current.module == module && !current.startup;
+    });
+    if (item == static_tls_.end()) return;
+    const auto release = [&](const StaticTls::Block& block) {
+        if (memory.load(block.slot_address, 32) == block.address)
+            memory.store(block.slot_address, 0, 32);
+        memory.release(block.address);
+    };
+    release(item->blocks_by_thread.at(1u));
+    for (auto& [handle, worker] : workers_) {
+        (void)handle;
+        const auto owned = item->blocks_by_thread.find(worker->id);
+        if (owned != item->blocks_by_thread.end() && !worker->finished) {
+            release(owned->second);
+            std::erase(worker->regions, owned->second.address);
+        }
+    }
+    static_tls_.erase(item);
 }
 
 void Process::init_fast_apis() {
@@ -528,6 +618,11 @@ bool Process::activate_module(const std::string& name,bool static_load) {
             return false;
         }
     }
+    if (!install_deferred_static_tls(module.handle)) {
+        module.visible = false;
+        detach_modules(retain, 0);
+        return false;
+    }
     run_module_tls_callbacks(module,1);
     if(exited_) {
         module.visible=false;
@@ -542,6 +637,7 @@ bool Process::activate_module(const std::string& name,bool static_load) {
                 const std::array<U32,3> detach{module.handle,0,0};
                 if(!exited_)callback(module.entry,detach);
             }
+            remove_deferred_static_tls(module.handle);
             module.visible=false;
             detach_modules(retain,0);
             return false;
@@ -562,6 +658,7 @@ void Process::detach_modules(std::size_t retain,U32 reserved) {
             const std::array<U32,3> detach{module.handle,0,reserved};
             callback(module.entry,detach);
         }
+        remove_deferred_static_tls(module.handle);
         module.visible=false;
     }
 }
@@ -581,19 +678,22 @@ void Process::run_module_callbacks(U32 reason) {
         detach_modules(0,1);
         return;
     }
-    const auto notify=[&](std::size_t index) {
-        const auto& module=modules_.at(attached_lifted_modules_.at(index));
-        if(module.thread_notifications) {
+    const auto attached = attached_lifted_modules_;
+    const auto notify=[&](const std::string& name) {
+        const auto& module=modules_.at(name);
+        if(module.visible && module.thread_notifications) {
             const std::array<U32,3> args{module.handle,reason,0};
             run_module_tls_callbacks(module,reason);
             if(!exited_ && module.entry)callback(module.entry,args);
         }
     };
     if(reason==2) {
-        const auto count=attached_lifted_modules_.size();
-        for(std::size_t i=0;i<count && !exited_;++i)notify(i);
+        for (const auto& name : attached) {
+            if (exited_) break;
+            notify(name);
+        }
     } else {
-        for(auto i=attached_lifted_modules_.size();i && !exited_;)notify(--i);
+        for (auto i = attached.rbegin(); i != attached.rend() && !exited_; ++i) notify(*i);
     }
 }
 } // namespace wr
