@@ -2850,6 +2850,10 @@ try{
             CHECK(hp2.unregister_guest_hook(callee_pc) && !hp2.has_guest_hook(callee_pc));
         }
     }
+    const auto replay_path = std::filesystem::temp_directory_path() /
+        ("w2w-process-replay-" + std::to_string(std::random_device{}()) + "-" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    CHECK(std::filesystem::create_directory(replay_path));
     // Verify built-in Zydis fallback interpreter executes untranslated x86 code & logs missed seeds
     {
         auto fb_img=image();
@@ -2860,7 +2864,7 @@ try{
         std::copy(std::begin(prog),std::end(prog),fb_img.bytes.begin()+*off);
         const auto never_step=[](wr::Cpu&,wr::Memory&,std::uint64_t&)->bool { return false; };
         for(const bool mt:{false,true}) {
-            const auto log_path=std::filesystem::temp_directory_path()/("w2w_missed_seeds_"+std::to_string(mt)+".txt");
+            const auto log_path=replay_path/("missed_seeds_"+std::to_string(mt)+".txt");
             std::error_code ec;
             std::filesystem::remove(log_path,ec);
             wr::ProcessOptions opts;
@@ -2955,7 +2959,7 @@ try{
     }
     // Verify Process::save_snapshot / load_snapshot + --snapshot-before-api round-trip
     {
-        const auto snap_path=std::filesystem::temp_directory_path()/"w2w_proc_snapshot_test.w2wsnap";
+        const auto snap_path=replay_path/"process.w2wsnap";
         std::error_code ec;
         std::filesystem::remove(snap_path,ec);
         const auto step_snap=[](wr::Cpu& s,wr::Memory& m,std::uint64_t&)->bool {
@@ -3034,7 +3038,7 @@ try{
         std::filesystem::remove(snap_path,ec);
         // Verify heap slab ownership & bucket metadata survive snapshot restore (sibling slab allocation survives HeapFree)
         {
-            const auto slab_snap=std::filesystem::temp_directory_path()/"w2w_heap_slab_snapshot_test.w2wsnap";
+            const auto slab_snap=replay_path/"heap_slab.w2wsnap";
             std::filesystem::remove(slab_snap,ec);
             wr::ProcessOptions popts;
             popts.play_mode=true;
@@ -3206,5 +3210,6 @@ try{
             std::filesystem::remove(slab_snap,ec);
         }
     }
+    std::filesystem::remove_all(replay_path);
     std::cout<<"process, image, virtual-memory, heap, static/dynamic TLS, ABI and text checks passed\n";return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
