@@ -17,7 +17,7 @@ struct Run {
     std::array<std::string,8> registers;
     std::array<bool,8> changed{};
     std::string flags;
-    std::optional<bool> arithmetic_flags;
+    U32 known_flags{},unknown_flags{};
     unsigned next_value{};
 
     std::string value(std::string_view instruction) {
@@ -67,8 +67,18 @@ struct Run {
         return true;
     }
 
+    const std::string& read_flags() {
+        if(flags.empty())flags=value("load i32, ptr %flags, align 4");
+        return flags;
+    }
+
+    void define_flags(U32 known,U32 unknown=0) {
+        known_flags=(known_flags&~unknown)|known;
+        unknown_flags=(unknown_flags&~known)|unknown;
+    }
+
     void write_flags(const std::string& result,const std::string& left,const std::string& right,
-                     unsigned width,bool arithmetic,bool subtract) {
+                     unsigned width,bool arithmetic,bool subtract,const std::string& carry) {
         const auto zero=value("icmp eq i32 "+result+", 0");
         const auto zf=value("select i1 "+zero+", i32 64, i32 0");
         const auto sign_bit=std::to_string(U32{1}<<(width-1));
@@ -80,23 +90,64 @@ struct Run {
         const auto pf=value("select i1 "+even+", i32 4, i32 0");
         auto bits=binary("or",binary("or",zf,sf),pf);
         if(arithmetic) {
-            const auto carry=value("icmp ult i32 "+(subtract?left:result)+", "+(subtract?right:left));
-            const auto cf=value("zext i1 "+carry+" to i32");
             const auto changed_left=binary("xor",left,result);
             const auto changed_operand=binary("xor",subtract?left:right,subtract?right:result);
             const auto overflow=binary("and",binary("and",changed_operand,changed_left),sign_bit);
             const auto of=width==8?binary("shl",overflow,"4"):binary("lshr",overflow,std::to_string(width-12));
             const auto af=binary("and",binary("xor",changed_left,right),"16");
-            bits=binary("or",binary("or",binary("or",bits,cf),af),of);
+            bits=binary("or",binary("or",bits,af),of);
+            if(!carry.empty())bits=binary("or",bits,carry);
         }
-        if(flags.empty())flags=value("load i32, ptr %flags, align 4");
         constexpr auto logic_mask=STATUS_FLAGS&~AF;
-        flags=binary("or",binary("and",flags,std::to_string(~(arithmetic?STATUS_FLAGS:logic_mask))),bits);
-        arithmetic_flags=arithmetic;
+        const auto written=arithmetic?(carry.empty()?STATUS_FLAGS&~CF:STATUS_FLAGS):logic_mask;
+        flags=binary("or",binary("and",read_flags(),std::to_string(~written)),bits);
+        define_flags(written,arithmetic?0u:AF);
+    }
+
+    bool implicit(lift_scalar_misc::Implicit kind) {
+        using lift_scalar_misc::Implicit;
+        switch(kind) {
+        case Implicit::nop:return true;
+        case Implicit::clear_carry:
+            flags=binary("and",read_flags(),std::to_string(~CF));
+            define_flags(CF);
+            return true;
+        case Implicit::set_carry:
+            flags=binary("or",read_flags(),std::to_string(CF));
+            define_flags(CF);
+            return true;
+        case Implicit::complement_carry:
+            flags=binary("xor",read_flags(),std::to_string(CF));
+            return true;
+        default:return false;
+        }
+    }
+
+    std::string effective_address(const x86_operands::EffectiveAddress& address) {
+        auto offset=std::to_string(address.displacement);
+        if(address.base)offset=binary("add",offset,read(*address.base));
+        if(address.index) {
+            const auto& index=*address.index;
+            const auto scaled=binary("mul",read(index.reg),std::to_string(index.scale));
+            offset=binary("add",offset,scaled);
+        }
+        return extend(offset,address.width==x86_operands::AddressWidth::bits16?16:32,false);
     }
 
     bool instruction(const lift_instruction::LoweredInstruction& operation) {
+        if(operation.scalar_misc) {
+            const auto* form=std::get_if<lift_scalar_misc::Implicit>(&operation.scalar_misc->operation);
+            return form && implicit(*form);
+        }
+        if(operation.scalar_integer) {
+            const auto* op=std::get_if<lift_scalar_integer::Complement>(&operation.scalar_integer->operation);
+            if(!op || op->atomic)return false;
+            const auto* reg=std::get_if<Register>(&op->destination);
+            return reg && write(op->destination,binary("xor",read(*reg),std::to_string(mask(op->width))));
+        }
         if(operation.scalar_transfer) {
+            if(const auto* lea=std::get_if<lift_scalar_transfer::LoadAddress>(&*operation.scalar_transfer))
+                return write(lea->destination,effective_address(lea->address));
             const auto* move=std::get_if<lift_scalar_transfer::Move>(&*operation.scalar_transfer);
             if(!move)return false;
             auto from=read(move->source);
@@ -111,27 +162,47 @@ struct Run {
         if(width!=8 && width!=16 && width!=32)return false;
         const auto kind=alu->operation;
         const bool negate=kind==Operation::negate;
-        if(!negate && !alu->right)return false;
+        const bool preserve_carry=kind==Operation::increment || kind==Operation::decrement;
+        const bool uses_carry=kind==Operation::adc || kind==Operation::sbb;
+        if(!negate && !preserve_carry && !alu->right)return false;
         auto a=negate?"0":read(*alu->left);
-        auto b=read(negate?*alu->left:*alu->right);
+        auto b=preserve_carry?"1":read(negate?*alu->left:*alu->right);
         if(a.empty() || b.empty())return false;
         a=extend(a,width,false);
         b=extend(b,width,false);
 
-        const bool subtract=negate || kind==Operation::sub || kind==Operation::compare;
-        const bool arithmetic=kind==Operation::add || subtract;
+        const bool subtract=negate || kind==Operation::sub || kind==Operation::compare ||
+            kind==Operation::sbb || kind==Operation::decrement;
+        const bool arithmetic=subtract || kind==Operation::add || kind==Operation::adc ||
+            kind==Operation::increment;
         std::string_view opcode;
         switch(kind) {
-        case Operation::add: opcode="add"; break;
-        case Operation::sub: case Operation::compare: case Operation::negate: opcode="sub"; break;
+        case Operation::add: case Operation::adc: case Operation::increment:
+            opcode="add"; break;
+        case Operation::sub: case Operation::compare: case Operation::negate:
+        case Operation::sbb: case Operation::decrement:
+            opcode="sub"; break;
         case Operation::bit_and: case Operation::test: opcode="and"; break;
         case Operation::bit_or: opcode="or"; break;
         case Operation::bit_xor: opcode="xor"; break;
         default: return false;
         }
 
-        const auto result=extend(binary(opcode,a,b),width,false);
-        write_flags(result,a,b,width,arithmetic,subtract);
+        const auto partial=extend(binary(opcode,a,b),width,false);
+        auto result=partial;
+        std::string carry;
+        if(arithmetic && !preserve_carry) {
+            auto carry_bit=value("icmp ult i32 "+(subtract?a:partial)+", "+(subtract?b:a));
+            if(uses_carry) {
+                const auto carry_in=binary("and",read_flags(),std::to_string(CF));
+                result=extend(binary(opcode,partial,carry_in),width,false);
+                const auto extra=value("icmp ult i32 "+(subtract?partial:result)+", "+
+                                       (subtract?carry_in:partial));
+                carry_bit=value("or i1 "+carry_bit+", "+extra);
+            }
+            carry=value("zext i1 "+carry_bit+" to i32");
+        }
+        write_flags(result,a,b,width,arithmetic,subtract,carry);
         return !alu->destination || write(*alu->destination,result);
     }
 
@@ -176,14 +247,14 @@ struct Run {
             const auto ptr=address(reg);
             ir<<"  store i32 "<<registers[reg]<<", ptr "<<ptr<<", align 4\n";
         }
-        if(arithmetic_flags) {
-            ir<<"  store i32 "<<flags<<", ptr %flags, align 4\n";
+        if(!flags.empty())ir<<"  store i32 "<<flags<<", ptr %flags, align 4\n";
+        if(known_flags || unknown_flags) {
             const auto tracking=value("icmp ne ptr %defined, null");
             ir<<"  br i1 "<<tracking<<", label %track"<<label_suffix<<", label %done"<<label_suffix
                <<"\ntrack"<<label_suffix<<":\n";
             const auto before=value("load i32, ptr %defined, align 4");
-            const auto remaining=*arithmetic_flags?before:binary("and",before,std::to_string(~AF));
-            const auto new_flags=binary("or",remaining,std::to_string(*arithmetic_flags?STATUS_FLAGS:STATUS_FLAGS&~AF));
+            const auto remaining=unknown_flags?binary("and",before,std::to_string(~unknown_flags)):before;
+            const auto new_flags=known_flags?binary("or",remaining,std::to_string(known_flags)):remaining;
             ir<<"  store i32 "<<new_flags<<", ptr %defined, align 4\n"
               <<"  br label %done"<<label_suffix<<"\ndone"<<label_suffix<<":\n";
         }
@@ -225,9 +296,9 @@ std::optional<std::string> emit_branch(std::string_view symbol,const Instruction
         run.registers=entry_registers;
         run.changed.fill(false);
         run.flags.clear();
-        run.arithmetic_flags.reset();
+        run.known_flags=0;
+        run.unknown_flags=0;
         for(const auto* instruction:path) {
-            if(instruction->decoded.mnemonic==ZYDIS_MNEMONIC_NOP)continue;
             if(instruction->flow==Flow::jump && instruction->target)continue;
             if(!run.instruction(lift_instruction::lower(*instruction,false)))return false;
         }

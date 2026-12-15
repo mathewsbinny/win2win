@@ -2015,6 +2015,32 @@ class Frontend(unittest.TestCase):
         self.assertIn('4294902015', ir)
         self.assertIn('65535', ir)
 
+    def test_experimental_llvm_register_run_handles_carry_and_lea(self):
+        project = self.path / 'llvm_carry_and_lea'
+        # lea eax,[ecx+edx*4-1]; stc; inc eax; adc eax,ecx; sbb edx,eax; ret
+        image = make_pe(bytes.fromhex('8d4491ff f9 40 11c8 19c2 c3'))
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs')
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        manifest = json.loads((project / 'manifest.json').read_text(encoding='utf-8'))
+        self.assertEqual(manifest['llvm_register_runs']['instruction_sites'], 5)
+        self.assertIn('mul i32', ir)
+        self.assertIn('or i1', ir)
+        self.assertIn('icmp ult i32', ir)
+
+    def test_incremental_refresh_updates_and_removes_llvm_artifacts(self):
+        image = make_pe(bytes.fromhex('b801000000 83c002 c3'))
+        project = self.path / 'llvm_refresh'
+        base = ('--function-lift', '--fast-codegen', '--incremental-layout')
+        llvm = '--experimental-llvm-register-runs'
+        self.invoke('project', image, project, *base, llvm)
+        artifacts = [project / name for name in ('llvm_register_runs.ll', 'llvm_register_runs.hpp')]
+        original = [path.read_bytes() for path in artifacts]
+        self.invoke('project', image, project, *base, llvm, '--refresh-project')
+        self.assertEqual([path.read_bytes() for path in artifacts], original)
+        self.invoke('project', image, project, *base, '--refresh-project')
+        self.assertTrue(all(not path.exists() for path in artifacts))
+
     def test_experimental_llvm_register_run_keeps_step_fallback(self):
         image = make_pe(bytes.fromhex('b801000000 83c002 83e801 c3'))
         project = self.path / 'llvm_runs'
