@@ -65,6 +65,7 @@ U32 Process::callback(U32 address,std::span<const U32> args,bool stdcall,
                 // Publish the suspended API caller's state before another thread enters the API lock.
                 swap_active_slot(owner);
                 Cpu& slot_cpu=owner?workers_.at(owner)->context:main_slot_.context;
+                auto* timing=pause_api_lock_hold();
                 api_mutex_.unlock();
                 std::exception_ptr step_err;
                 bool translated=true;
@@ -85,6 +86,7 @@ U32 Process::callback(U32 address,std::span<const U32> args,bool stdcall,
                 }
                 // Restore that caller before dispatching another API or propagating a guest fault.
                 api_mutex_.lock();
+                resume_api_lock_hold(timing);
                 swap_active_slot(owner);
                 current_worker_=owner;
                 mt_return_budget(local_budget);

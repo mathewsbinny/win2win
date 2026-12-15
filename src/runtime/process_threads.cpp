@@ -536,9 +536,11 @@ void Process::notify_sync() {
 void Process::wait_multithreaded(std::chrono::steady_clock::time_point until) {
     const U32 owner=current_worker_;
     swap_active_slot(owner);
+    auto* timing=pause_api_lock_hold();
     std::unique_lock<std::mutex> lock(api_mutex_,std::adopt_lock);
     sync_cv_.wait_until(lock,until);
     lock.release();
+    resume_api_lock_hold(timing);
     swap_active_slot(owner);
     current_worker_=owner;
 }
@@ -601,22 +603,50 @@ void Process::stop_and_join_workers() {
     executed_instructions=mt_executed_instructions_.load(std::memory_order_relaxed);
 }
 
-std::unique_lock<std::mutex> Process::profile_api_dispatch_lock(U32 eip) {
-    std::unique_lock lock(api_mutex_,std::defer_lock);
-    const bool contended=!lock.try_lock();
+Process::ApiDispatchLock::ApiDispatchLock(Process& process,U32 eip)
+    :process_(process),lock_(process.api_mutex_,std::defer_lock) {
+    if(!process.options.api_lock_stats && !process.options.profile_boundaries) {
+        lock_.lock();
+        return;
+    }
+    const bool contended=!lock_.try_lock();
     std::uint64_t wait_ns=0;
     if(contended) {
         const auto started=std::chrono::steady_clock::now();
-        lock.lock();
+        lock_.lock();
         wait_ns=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now()-started).count());
     }
-    auto& timing=api_lock_timings_[eip];
+    auto& timing=process.api_lock_timings_[eip];
     ++timing.acquisitions;
     if(contended)++timing.contended;
     timing.total_wait_ns+=wait_ns;
     timing.max_wait_ns=std::max(timing.max_wait_ns,wait_ns);
-    return lock;
+    process.resume_api_lock_hold(&timing);
+}
+
+Process::ApiDispatchLock::~ApiDispatchLock() {
+    process_.pause_api_lock_hold();
+}
+
+Process::ApiLockTiming* Process::pause_api_lock_hold() noexcept {
+    auto* timing=active_api_lock_timing_;
+    if(timing) {
+        const auto hold_ns=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now()-api_lock_held_since_).count());
+        ++timing->hold_segments;
+        timing->total_hold_ns+=hold_ns;
+        timing->max_hold_segment_ns=std::max(timing->max_hold_segment_ns,hold_ns);
+        active_api_lock_timing_=nullptr;
+    }
+    return timing;
+}
+
+void Process::resume_api_lock_hold(ApiLockTiming* timing) noexcept {
+    if(timing) {
+        api_lock_held_since_=std::chrono::steady_clock::now();
+        active_api_lock_timing_=timing;
+    }
 }
 
 void Process::worker_thread_main(U32 handle,Worker& worker) {
@@ -656,7 +686,7 @@ void Process::worker_thread_main(U32 handle,Worker& worker) {
                     continue;
                 }
                 if(!options.no_budget)(void)mt_checkout_budget(1u,eip);
-                auto lock=(options.api_lock_stats || options.profile_boundaries)?profile_api_dispatch_lock(eip):std::unique_lock(api_mutex_);
+                ApiDispatchLock lock(*this,eip);
                 if(exited_)break;
                 swap_active_slot(handle);
                 current_worker_=handle;
@@ -876,7 +906,7 @@ U32 Process::run_multithreaded() {
                     continue;
                 }
                 if(!options.no_budget)(void)mt_checkout_budget(1u,eip);
-                auto lock=(options.api_lock_stats || options.profile_boundaries)?profile_api_dispatch_lock(eip):std::unique_lock(api_mutex_);
+                ApiDispatchLock lock(*this,eip);
                 if(exited_)break;
                 swap_active_slot(0);
                 current_worker_=0;

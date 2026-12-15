@@ -231,14 +231,27 @@ private:
     mutable std::mutex api_mutex_;
     struct ApiLockTiming {
         std::uint64_t acquisitions{},contended{},total_wait_ns{},max_wait_ns{};
+        std::uint64_t hold_segments{},total_hold_ns{},max_hold_segment_ns{};
     };
     std::map<U32,ApiLockTiming> api_lock_timings_;
+    // Accessed only while api_mutex_ is held. Temporary releases save the
+    // timing row on the caller's stack until it owns the mutex again.
+    ApiLockTiming* active_api_lock_timing_{};
+    std::chrono::steady_clock::time_point api_lock_held_since_;
+    class ApiDispatchLock {
+        Process& process_;
+        std::unique_lock<std::mutex> lock_;
+    public:
+        ApiDispatchLock(Process& process,U32 eip);
+        ~ApiDispatchLock();
+    };
+    ApiLockTiming* pause_api_lock_hold() noexcept;
+    void resume_api_lock_hold(ApiLockTiming* timing) noexcept;
     class BoundaryProfile;
     friend void record_boundary_payload(Process&, BoundaryPayload) noexcept;
     std::unique_ptr<BoundaryProfile> boundary_profile_;
     void write_boundary_profile(std::ostream&) const;
     bool run_fast_mt_api(Cpu& context,U32 eip,U32 thread_id,std::map<U32,U32>& tls,U32& last_error);
-    std::unique_lock<std::mutex> profile_api_dispatch_lock(U32 eip);
     void write_api_lock_timings(std::ostream& out) const;
     mutable std::mutex observer_mutex_;
     std::condition_variable sync_cv_;

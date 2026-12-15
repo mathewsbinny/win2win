@@ -1069,9 +1069,10 @@ try{
         CHECK(report.find("\"active_apis\":[]")!=std::string::npos);
     }
     {
-        constexpr wr::U32 main_entry=0x401000,main_after=0x401004,main_done=0x401008;
+        constexpr wr::U32 main_entry=0x401000,main_after=0x401004,main_done=0x401008,main_after_wait=0x40100c;
         constexpr wr::U32 worker_entry=0x401010,worker_wait=0x401014,worker_done=0x401018;
-        constexpr wr::U32 hold_api=0x402000,probe_api=0x402004,fast_api=0x402008;
+        constexpr wr::U32 callback_entry=0x401020;
+        constexpr wr::U32 hold_api=0x402000,probe_api=0x402004,fast_api=0x402008,sleep_api=0x40201c;
         constexpr wr::U32 ready=0x40200c,holding=0x402010,attempting=0x402014,called=0x402018;
         auto profile_step=[](wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&)->bool {
             switch(cpu.eip) {
@@ -1084,9 +1085,14 @@ try{
                 return true;
             case main_after:
                 if(memory.load(called,32)) {
-                    wr::push(cpu,memory,main_done);
-                    cpu.eip=memory.load(fast_api,32);
+                    wr::push(cpu,memory,25);
+                    wr::push(cpu,memory,main_after_wait);
+                    cpu.eip=memory.load(sleep_api,32);
                 }
+                return true;
+            case main_after_wait:
+                wr::push(cpu,memory,main_done);
+                cpu.eip=memory.load(fast_api,32);
                 return true;
             case main_done:
                 CHECK(cpu.r[wr::EAX]==1);
@@ -1105,6 +1111,11 @@ try{
                 }
                 return true;
             case worker_done:
+                cpu.eip=wr::pop(cpu,memory);
+                return true;
+            case callback_entry:
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                cpu.r[wr::EAX]=0;
                 cpu.eip=wr::pop(cpu,memory);
                 return true;
             }
@@ -1128,7 +1139,7 @@ try{
                 std::this_thread::yield();
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(60));
-            return 0u;
+            return p.callback(callback_entry,{});
         });
         profiled.register_api("fixture.dll","Probe",0,[=](wr::Process& p) {
             p.memory.store(called,1,32);
@@ -1137,6 +1148,7 @@ try{
         profiled.memory.store(hold_api,profiled.resolve("fixture.dll","Hold"),32);
         profiled.memory.store(probe_api,profiled.resolve("fixture.dll","Probe"),32);
         profiled.memory.store(fast_api,profiled.resolve("kernel32.dll","GetCurrentThreadId"),32);
+        profiled.memory.store(sleep_api,profiled.resolve("kernel32.dll","Sleep"),32);
         CHECK(profiled.create_guest_thread(worker_entry,0,0,false,0));
         CHECK(profiled.run()==0);
         const auto report=profiled.report();
@@ -1145,14 +1157,30 @@ try{
         CHECK(hold!=std::string::npos);
         const auto hold_end=report.find('}',hold);
         CHECK(report.substr(hold,hold_end-hold+1).ends_with(",\"argument_bytes\":4}"));
+        const auto metric=[](std::string_view row,std::string_view name) {
+            const auto offset=row.find(name);
+            CHECK(offset!=std::string_view::npos);
+            return std::stoull(std::string(row.substr(offset+name.size())));
+        };
+        const auto hold_profile=std::string_view(report).substr(hold,hold_end-hold);
+        const auto service=metric(hold_profile,"\"service_ns\":");
+        const auto held=metric(hold_profile,"\"mutex_hold_ns\":");
+        CHECK(held>=50000000 && service>=held+80000000);
         const auto probe=report.find("\"api\":\"fixture.dll!Probe\",\"calls\":1,\"fast_calls\":0,");
         CHECK(probe!=std::string::npos);
         const auto wait=report.find("\"mutex_ns\":",probe);
         CHECK(wait<report.find('}',probe));
         CHECK(std::stoull(report.substr(wait+sizeof("\"mutex_ns\":")-1))>0);
-        CHECK(report.find("\"api_dispatch_lock\":{\"acquisitions\":2,\"contended\":1,")!=std::string::npos);
+        CHECK(report.find("\"api_dispatch_lock\":{\"acquisitions\":3,\"contended\":1,")!=std::string::npos);
         CHECK(report.find("\"api\":\"fixture.dll!Probe\",\"acquisitions\":1,\"contended\":1,")!=std::string::npos);
-        CHECK(report.find("\"api\":\"fixture.dll!Hold\",\"acquisitions\":1,\"contended\":0,")!=std::string::npos);
+        const auto lock_hold=report.find("\"api\":\"fixture.dll!Hold\",\"acquisitions\":1,\"contended\":0,");
+        CHECK(lock_hold!=std::string::npos);
+        CHECK(metric(std::string_view(report).substr(lock_hold,report.find('}',lock_hold)-lock_hold),
+                     "\"hold_segments\":")==2);
+        const auto lock_sleep=report.find("\"api\":\"kernel32.dll!Sleep\",\"acquisitions\":1,");
+        CHECK(lock_sleep!=std::string::npos);
+        CHECK(metric(std::string_view(report).substr(lock_sleep,report.find('}',lock_sleep)-lock_sleep),
+                     "\"hold_segments\":")>=2);
     }
     for(bool alertable:{true,false}) {
         wr::ProcessOptions options;

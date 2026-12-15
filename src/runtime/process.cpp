@@ -1044,7 +1044,9 @@ void Process::write_api_lock_timings(std::ostream& out) const {
     ApiLockTiming total;
     const auto write=[&](const ApiLockTiming& timing) {
         out<<"\"acquisitions\":"<<timing.acquisitions<<",\"contended\":"<<timing.contended
-           <<",\"total_wait_ns\":"<<timing.total_wait_ns<<",\"max_wait_ns\":"<<timing.max_wait_ns;
+           <<",\"total_wait_ns\":"<<timing.total_wait_ns<<",\"max_wait_ns\":"<<timing.max_wait_ns
+           <<",\"hold_segments\":"<<timing.hold_segments<<",\"total_hold_ns\":"<<timing.total_hold_ns
+           <<",\"max_hold_segment_ns\":"<<timing.max_hold_segment_ns;
     };
     for(const auto& [eip,timing]:api_lock_timings_) {
         (void)eip;
@@ -1052,6 +1054,9 @@ void Process::write_api_lock_timings(std::ostream& out) const {
         total.contended+=timing.contended;
         total.total_wait_ns+=timing.total_wait_ns;
         total.max_wait_ns=std::max(total.max_wait_ns,timing.max_wait_ns);
+        total.hold_segments+=timing.hold_segments;
+        total.total_hold_ns+=timing.total_hold_ns;
+        total.max_hold_segment_ns=std::max(total.max_hold_segment_ns,timing.max_hold_segment_ns);
     }
     out<<",\"api_dispatch_lock\":{";
     write(total);
@@ -1089,6 +1094,7 @@ void Process::write_boundary_profile(std::ostream& out) const {
            <<",\"calls\":"<<row.calls<<",\"fast_calls\":"<<row.fast_calls
            <<",\"service_ns\":"<<row.service_ns<<",\"max_service_ns\":"<<row.max_service_ns
            <<",\"mutex_ns\":"<<(wait==api_lock_timings_.end()?0:wait->second.total_wait_ns)
+           <<",\"mutex_hold_ns\":"<<(wait==api_lock_timings_.end()?0:wait->second.total_hold_ns)
            <<",\"callback_ns\":"<<row.callback_ns
            <<",\"payload_to_guest_bytes\":"<<row.payload.to_guest
            <<",\"payload_from_guest_bytes\":"<<row.payload.from_guest

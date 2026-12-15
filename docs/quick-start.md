@@ -455,15 +455,17 @@ to include a hash-matched symbol and a bounded EBP-chain stack for caught guest
 faults. `--crash-context` enables the same diagnostics without a symbol map.
 
 Use `--multithreaded --api-lock-stats --report process.json` to measure wait
-time for serialized API dispatch. The `api_dispatch_lock` object reports
-acquisitions, contended acquisitions, and total and maximum wait time in
-nanoseconds, also grouped by API. It measures entry into serialized dispatch
-and leaves the normal `--play` fast paths enabled.
+and hold time for serialized API dispatch. The `api_dispatch_lock` object
+reports acquisition counts, total and maximum entry wait, total hold time,
+and the count and maximum duration of uninterrupted hold segments. All
+times are in nanoseconds and are also grouped by the outer dispatch thunk.
+Hold time excludes intervals when dispatch releases the mutex for a wait
+or a guest callback. The normal `--play` fast paths stay enabled.
 
 Use `--profile-boundaries --report process.json` to rank import thunks by
 total dispatch service time. The `boundary_profile` rows include dispatch
 counts, fast-path counts, total and maximum service time, serialized mutex
-wait, time spent in guest callbacks, and the declared stack argument bytes
+wait and hold time, time spent in guest callbacks, and the declared stack argument bytes
 for dispatches through the serialized or cooperative path.
 The payload fields record bytes copied in each direction for DirectInput
 state and buffered events, DirectSound lock and unlock sample data, and
