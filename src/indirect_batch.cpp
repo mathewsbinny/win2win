@@ -110,6 +110,99 @@ std::string instruction_bytes(const Instruction& instruction) {
     }
     return result;
 }
+
+void write_flag_branch_audit(std::ostream& out,const BatchLedger& before,const BatchLedger& after,
+                            const Graph& graph,BatchStrings& strings,const std::set<Address>& protected_pcs,
+                            const std::set<Address>& roots,std::span<const Address> unsupported) {
+    struct Ingress {
+        const BatchEdge* sole_edge{};
+        bool multiple{},external{};
+    };
+    std::map<Address,Ingress> incoming;
+    for(const auto& ins:after.instructions)
+        if(!admitted(before,ins.pc))incoming.try_emplace(ins.pc);
+    for(const auto& edge:after.edges) {
+        if(!edge.to)continue;
+        const auto destination=incoming.find(*edge.to);
+        if(destination==incoming.end())continue;
+        auto& row=destination->second;
+        row.multiple|=row.sole_edge!=nullptr;
+        row.sole_edge=&edge;
+        row.external|=!incoming.contains(edge.from);
+    }
+
+    const auto fallthrough=intern(strings,"fallthrough");
+    const auto taken_kind=intern(strings,"branch_taken");
+    const auto not_taken_kind=intern(strings,"branch_not_taken");
+    struct Witness { Address producer{}, rejected_target{}; unsigned rejected_kind{}; std::string_view flag; };
+    std::map<Address,Witness> witnesses;
+    std::set<Address> entries;
+    for(const auto& [pc,source]:incoming) {
+        if(source.external || graph.roots.contains(pc) || roots.contains(pc) || protected_pcs.contains(pc)) {
+            entries.insert(pc);
+            continue;
+        }
+        if(graph.function_candidates.contains(pc) || source.multiple || !source.sole_edge ||
+           source.sole_edge->kind!=fallthrough)continue;
+        const auto& branch=graph.instructions.at(pc);
+        if(!branch.target || branch.flow!=Flow::conditional)continue;
+        const auto producer=graph.instructions.find(source.sole_edge->from);
+        if(producer==graph.instructions.end() || producer->second.flow!=Flow::normal ||
+           producer->second.next()!=pc)continue;
+        const auto mnemonic=producer->second.decoded.mnemonic;
+        if(mnemonic!=ZYDIS_MNEMONIC_TEST && mnemonic!=ZYDIS_MNEMONIC_AND &&
+           mnemonic!=ZYDIS_MNEMONIC_OR && mnemonic!=ZYDIS_MNEMONIC_XOR)continue;
+        switch(branch.decoded.mnemonic) {
+        case ZYDIS_MNEMONIC_JB:
+            witnesses.emplace(pc,Witness{producer->first,*branch.target,taken_kind,"CF"});
+            break;
+        case ZYDIS_MNEMONIC_JNB:
+            witnesses.emplace(pc,Witness{producer->first,branch.next(),not_taken_kind,"CF"});
+            break;
+        case ZYDIS_MNEMONIC_JO:
+            witnesses.emplace(pc,Witness{producer->first,*branch.target,taken_kind,"OF"});
+            break;
+        case ZYDIS_MNEMONIC_JNO:
+            witnesses.emplace(pc,Witness{producer->first,branch.next(),not_taken_kind,"OF"});
+            break;
+        default:break;
+        }
+    }
+
+    const auto project=[&](bool exclude) {
+        std::vector<Address> work(entries.begin(),entries.end());
+        std::unordered_set<Address> reached(entries.begin(),entries.end());
+        for(std::size_t n=0;n<work.size();++n) {
+            const auto pc=work[n];
+            const auto witness=witnesses.find(pc);
+            for(auto edge=outgoing(after,pc);edge!=after.edges.end() && edge->from==pc;++edge) {
+                if(!edge->to || !incoming.contains(*edge->to))continue;
+                if(exclude && witness!=witnesses.end() && edge->kind==witness->second.rejected_kind &&
+                   *edge->to==witness->second.rejected_target)continue;
+                if(reached.insert(*edge->to).second)work.push_back(*edge->to);
+            }
+        }
+        return reached;
+    };
+    const auto original=project(false);
+    const auto projected=project(true);
+    std::vector<Address> removed_unsupported;
+    for(const auto pc:unsupported)
+        if(original.contains(pc) && !projected.contains(pc))removed_unsupported.push_back(pc);
+    out<<R"(,"flag_branch_audit":{"scope":"projection over recorded trial ingress","reachable_new_before":)"
+       <<original.size()<<R"(,"reachable_new_after":)"<<projected.size()
+       <<R"(,"unsupported_removed_in_projection":)";
+    addresses(out,removed_unsupported);
+    out<<R"(,"witnesses":[)";
+    bool first=true;
+    for(const auto& [pc,witness]:witnesses) {
+        if(!first)out<<',';
+        first=false;
+        out<<R"({"branch":)"<<pc<<R"(,"producer":)"<<witness.producer
+           <<R"(,"flag":")"<<witness.flag<<R"(","value":0,"excluded_target":)"<<witness.rejected_target<<'}';
+    }
+    out<<"]}";
+}
 }
 
 BatchLedger capture_indirect_ledger(const Graph& graph,BatchStrings& strings) {
@@ -137,7 +230,8 @@ BatchLedger capture_indirect_ledger(const Graph& graph,BatchStrings& strings) {
 BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& trial,
                                        BatchStrings& strings,const std::set<Address>& protected_pcs,
                                        const std::set<Address>& requested_roots,std::string_view input_sha256,
-                                       const std::set<Address>& excluded_prologues,bool preserve_layout) {
+                                       const std::set<Address>& excluded_prologues,bool preserve_layout,
+                                       bool audit_flag_branches) {
     const auto after=capture_indirect_ledger(trial,strings);
     const auto prologue=intern(strings,"linear_prologue_candidate");
     const auto call_indirect=intern(strings,"call_indirect");
@@ -341,6 +435,8 @@ BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& t
         }
         out<<']';
     }
+    if(audit_flag_branches)
+        write_flag_branch_audit(out,before,after,trial,strings,protected_pcs,requested_roots,unsupported);
     out<<"}\n";
     return {accepted,out.str()};
 }

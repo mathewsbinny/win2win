@@ -119,6 +119,32 @@ class Frontend(unittest.TestCase):
         self.invoke('project', image, output, '--preserve-baseline-layout', expected=1)
         self.assertFalse(output.exists())
 
+    def test_flag_branch_audit_preserves_independent_ingress(self):
+        # TEST clears CF, so JB cannot take its edge through this predecessor.
+        code = bytes.fromhex('c3').ljust(0x10, b'\xcc') + bytes.fromhex('85c0 7204 c3')
+        image = make_pe(code.ljust(0x18, b'\xcc') + bytes.fromhex('fa c3'))
+        seeds = self.path / 'flag-audit-seeds.txt'
+        for extra, witnesses, removed in (
+            ('', 1, [0x401018]),
+            ('0x401018\n', 1, []),
+            ('0x401012\n', 0, []),
+        ):
+            with self.subTest(extra=extra):
+                seeds.write_text('0x401010\n' + extra, encoding='ascii')
+                result = self.invoke('verify-indirect-batch', image, '--trial-seed-file', seeds,
+                                     '--preserve-baseline-layout', '--audit-flag-branches', expected=3)
+                report = json.loads(result.stdout)
+                self.assertFalse(report['accepted'])
+                self.assertEqual(report['unliftable_new_boundaries'], [0x401018])
+                audit = report['flag_branch_audit']
+                self.assertEqual(len(audit['witnesses']), witnesses)
+                self.assertEqual(audit['unsupported_removed_in_projection'], removed)
+                if witnesses:
+                    self.assertEqual(audit['witnesses'][0], {
+                        'branch': 0x401012, 'producer': 0x401010, 'flag': 'CF', 'value': 0,
+                        'excluded_target': 0x401018,
+                    })
+
     def test_full_graph_export_and_pin_gate(self):
         image = make_pe(bytes.fromhex('31c0 7401 40 c3'))
         reference = self.path / 'reference'

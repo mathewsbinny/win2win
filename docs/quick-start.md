@@ -242,6 +242,12 @@ against one shared baseline. The JSON report includes each root and its
 individual gate result. The command exits with status 3 if any trial fails.
 Verify accepted roots together before using them in a generated project.
 
+Use `--audit-flag-branches` to report constant carry or overflow witnesses
+in newly reached code. The projection requires a sole adjacent producer
+for each branch and keeps targets reachable through other recorded ingress.
+The report lists unsupported PCs that lose reachability in this projection.
+The gate still uses the full trial graph and its ordinary checks.
+
 The verifier checks direct and indirect edges, existing switch pairs, explicit
 roots, diagnostics, and translation of newly admitted instructions.
 For a report-only isolation trial, `--exclude-new-prologue-file` skips

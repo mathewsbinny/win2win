@@ -369,7 +369,7 @@ int main(int argc,char** argv) {
         if(_setmode(_fileno(stdout),_O_BINARY)==-1)throw std::runtime_error("cannot set binary stdout");
 #endif
         if(argc==2 && std::string(argv[1])=="--version"){std::cout<<"Win2Win 0.2.0-runtime-experimental (Zydis 4.1.1)\n";return 0;}
-        if(argc<3){std::cerr<<"usage: win2win analyze|cfg|graph-export|lift|dump-image|coverage|imports|preflight|explain-indirect|verify-indirect-batch|project <input.exe> [output] [--entry 0xVA] [--max-instructions N] [--name identifier] [--entry-only] [--discover-object-tables] [--seed 0xVA] [--seed-file path] [--hot-block 0xVA] [--fast-x87-entry 0xVA] [--incremental-layout] [--incremental-range-kib N] [--refresh-project] [--trap-unsupported] [--module helper.dll]\n       win2win explain-indirect <input.exe> [output] --site 0xVA [--site-file path] [--indirect-observations path] [--summary] [--prove-literals] [--deep]\n       win2win verify-indirect-batch <input.exe> [output] [--defer-prologue-file path] [--exclude-new-prologue-file path] [--preserve-baseline-layout] [--trial-seed-file path] [--isolate-trial-seeds] [--protected-pc-file path]\n       win2win project <input.exe> <output> [indirect batch options]\n";return 2;}
+        if(argc<3){std::cerr<<"usage: win2win analyze|cfg|graph-export|lift|dump-image|coverage|imports|preflight|explain-indirect|verify-indirect-batch|project <input.exe> [output] [--entry 0xVA] [--max-instructions N] [--name identifier] [--entry-only] [--discover-object-tables] [--seed 0xVA] [--seed-file path] [--hot-block 0xVA] [--fast-x87-entry 0xVA] [--incremental-layout] [--incremental-range-kib N] [--refresh-project] [--trap-unsupported] [--module helper.dll]\n       win2win explain-indirect <input.exe> [output] --site 0xVA [--site-file path] [--indirect-observations path] [--summary] [--prove-literals] [--deep]\n       win2win verify-indirect-batch <input.exe> [output] [--defer-prologue-file path] [--exclude-new-prologue-file path] [--preserve-baseline-layout] [--trial-seed-file path] [--isolate-trial-seeds] [--audit-flag-branches] [--protected-pc-file path]\n       win2win project <input.exe> <output> [indirect batch options]\n";return 2;}
         const std::string command=argv[1];
         const bool graph_export=command=="graph-export";
         if(!graph_export && command!="analyze" && command!="cfg" && command!="lift" && command!="dump-image" && command!="coverage" && command!="imports" && command!="preflight" && command!="explain-indirect" && command!="verify-indirect-batch" && command!="project")throw std::runtime_error("unknown command");
@@ -382,10 +382,16 @@ int main(int argc,char** argv) {
         std::vector<std::filesystem::path> report_inputs;
         std::string observation_path;
         bool indirect_summary=false, prove_literals=false, indirect_deep=false, preserve_layout=false;
-        bool isolate_trial_seeds=false;
+        bool isolate_trial_seeds=false,audit_flag_branches=false;
         bool verify_batch=command=="verify-indirect-batch";
         for(int n=3;n<argc;++n) {
             const std::string arg=argv[n];
+            if(arg=="--audit-flag-branches") {
+                if(command!="verify-indirect-batch")
+                    throw std::runtime_error("--audit-flag-branches requires verify-indirect-batch");
+                audit_flag_branches=true;
+                continue;
+            }
             if(arg=="--isolate-trial-seeds") {
                 if(command!="verify-indirect-batch")
                     throw std::runtime_error("--isolate-trial-seeds requires verify-indirect-batch");
@@ -611,7 +617,7 @@ int main(int argc,char** argv) {
                     roots.insert(root);
                     const auto trial=scan(roots,&defer_prologues,&exclude_prologues,layout);
                     const auto result=wr::verify_indirect_batch(baseline,trial,strings,protected_pcs,roots,
-                                                               image_sha,exclude_prologues,preserve_layout);
+                                                               image_sha,exclude_prologues,preserve_layout,audit_flag_branches);
                     roots.erase(root);
                     if(!first)results<<',';
                     first=false;
@@ -627,7 +633,7 @@ int main(int argc,char** argv) {
             }
             auto trial=scan(trial_seeds,&defer_prologues,&exclude_prologues,layout);
             const auto report=wr::verify_indirect_batch(baseline,trial,strings,protected_pcs,trial_seeds,
-                                                         image_sha,exclude_prologues,preserve_layout);
+                                                         image_sha,exclude_prologues,preserve_layout,audit_flag_branches);
             if(command=="verify-indirect-batch") {
                 write_report(output,report.report);
                 return report.accepted?0:3;
