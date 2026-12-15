@@ -8,6 +8,7 @@ struct Win32State;
 
 void install_sync_apis(Process& process);
 void install_critical_section_ex(Process& process);
+void install_slist_initializers(Process& process);
 
 [[noreturn]] void wait_budget_fault(Process& process, const char* operation, U32 limit);
 U32 create_event(Process& process, U32 security, bool manual_reset, bool signaled, U32 pointer);

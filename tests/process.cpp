@@ -1714,6 +1714,24 @@ try{
         CHECK(call(locks,"SetCriticalSectionSpinCount",{address,1234})==500);
         call(locks,"DeleteCriticalSection",{address});
     }
+    {
+        const auto storage=p.allocate_bytes(24);
+        for (const auto [dll,name] : {
+                 std::pair{"kernel32.dll","InitializeSListHead"},
+                 std::pair{"ntdll.dll","RtlInitializeSListHead"}}) {
+            p.memory.fill(storage,24,0xa5);
+            p.set_error(123);
+            const auto initializer=p.resolve(dll,name,false);
+            CHECK(initializer!=0);
+            const auto signature=p.import_stack_signature(dll,name);
+            CHECK(signature && signature->argument_slots==1 && !signature->caller_cleans_stack);
+            const std::array<wr::U32,1> args{storage+8};
+            p.callback(initializer,args);
+            CHECK(p.last_error==123);
+            for (wr::U32 offset=0; offset<24; offset+=4)
+                CHECK(p.memory.load(storage+offset,32)==(offset==8 || offset==12 ? 0u : 0xa5a5a5a5u));
+        }
+    }
     auto cs=p.allocate_bytes(24);call(p,"InitializeCriticalSection",{cs});call(p,"EnterCriticalSection",{cs});call(p,"EnterCriticalSection",{cs});CHECK(p.memory.load(cs+8,32)==2);call(p,"LeaveCriticalSection",{cs});call(p,"LeaveCriticalSection",{cs});CHECK(p.memory.load(cs+4,32)==0xffffffffu);call(p,"DeleteCriticalSection",{cs});
     {
         wr::Process locks(step);

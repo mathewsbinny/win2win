@@ -190,6 +190,12 @@ verification gate.
   produced identical bytes in ten launches each on native Windows and in
   both translated modes. Locale sort handles remain unsupported.
 
+- The Win32 SLIST initialization imports clear only the eight-byte guest
+  header and preserve last error. The native PE32 startup probe also checks
+  the guard words around the header. In the larger CRT and TLS fixture,
+  both translated execution modes now complete this call and reach the
+  next unsupported import, `GetModuleFileNameW`.
+
 - Guest threads have FLS slots with cleanup on explicit free, worker exit,
   and process exit. Native Windows observations place FLS cleanup before
   PE TLS callbacks and DllMain detach. The compiler discovers literal FLS

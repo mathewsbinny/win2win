@@ -778,6 +778,16 @@ void install_critical_section_ex(Process& p) {
     });
 }
 
+void install_slist_initializers(Process& p) {
+    const auto initialize = [](Process& q) {
+        // SLIST_HEADER is eight bytes in the guest's Win32 ABI.
+        q.memory.fill(arg(q,0),8,0);
+        return 0u;
+    };
+    kernel(p,"InitializeSListHead",1,initialize);
+    p.register_api("ntdll.dll","RtlInitializeSListHead",1,initialize);
+}
+
 void install_sync_apis(Process& p) {
     kernel(p,"InitializeCriticalSection",1,[](auto& q){initialize_critical_section(q,arg(q,0));return 0u;});
     kernel(p,"InitializeCriticalSectionAndSpinCount",2,[](auto& q){
