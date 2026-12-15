@@ -63,6 +63,27 @@ int main(){try{
             equal("LCMapStringW",row.code,flag,p.memory.load(dst,16),expected);++comparisons;
         }
     }
+    const auto locale=p.put_wstring(u"en-US");
+    const auto word=p.put_wstring(u"Abc");
+    CHECK(call(p,"LCMapStringEx",{locale,0x200,word,0xffffffffu,0,0,0,0,0})==4);
+    CHECK(call(p,"LCMapStringEx",{locale,0x200,word,0xffffffffu,dst,4,0,0,0})==4);
+    CHECK(p.read_wstring(dst)==u"ABC");
+    CHECK(call(p,"LCMapStringEx",{locale,0x200,word,0xffffffffu,dst,3,0,0,0})==0 && p.last_error==122);
+#ifdef _WIN32
+    wchar_t output[32]{};
+    const int bytes=::LCMapStringEx(L"en-US",LCMAP_SORTKEY,L"Abc",-1,output,64,nullptr,nullptr,0);
+    CHECK(bytes>0 && bytes<=64);
+    CHECK(call(p,"LCMapStringEx",{locale,LCMAP_SORTKEY,word,0xffffffffu,word,64,0,0,0})==0);
+    CHECK(p.last_error==87 && p.read_wstring(word)==u"Abc");
+    p.memory.fill(dst,64,0xa5);
+    CHECK(call(p,"LCMapStringEx",{locale,LCMAP_SORTKEY,word,0xffffffffu,dst,64,0,0,0})==wr::U32(bytes));
+    const auto* native=reinterpret_cast<const unsigned char*>(output);
+    for(int i=0;i<bytes;++i) CHECK(p.memory.load(dst+wr::U32(i),8)==native[i]);
+    CHECK(p.memory.load(dst+wr::U32(bytes),8)==0xa5);
+    const int hash=::LCMapStringEx(L"en-US",LCMAP_HASH,L"Abc",-1,output,4,nullptr,nullptr,0);
+    CHECK(call(p,"LCMapStringEx",{locale,LCMAP_HASH,word,0xffffffffu,dst,4,0,0,0})==wr::U32(hash));
+    CHECK(p.memory.load(dst,32)==wr::U32(hash));
+#endif
     const std::array<wr::U32,4> flags{0,0x200,0x220,0x400};
     for(const auto& row:wr::nls_encodings){
         p.memory.store(src,row.code,16);

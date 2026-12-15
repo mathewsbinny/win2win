@@ -417,6 +417,7 @@ public:
     std::string report(const char* instruction_map_sha256=nullptr) const;
 };
 void install_win32(Process& process);
+void install_nls_extension_apis(Process& process);
 int run_program(int argc,char** argv,StepFunction step,const char* expected_sha256,
                 const char* instruction_map_sha256=nullptr,std::span<const ModuleExpectation> expected_modules={},
                 HotBlockFunction hot_step=nullptr,std::span<const U32> hot_entries={},

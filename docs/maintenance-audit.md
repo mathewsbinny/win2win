@@ -168,14 +168,19 @@ verification gate.
   launches per mode. The new registration preserves existing built-in thunk
   addresses. The fixture passes `FlsAlloc`, `FlsSetValue`,
   `LoadLibraryExW`, `GetStartupInfoW`, and `IsValidCodePage` in both
-  translated modes. Its first remaining CRT failure is dynamic lookup of
-  `LCMapStringEx`.
+  translated modes. Native locale mapping moved the next CRT failure
+  from dynamic lookup of `LCMapStringEx` to `InitializeSListHead`.
 
 - The wide loader and startup-information APIs share the existing guest
   loader and 68-byte startup record with their ANSI counterparts. A PE32
   probe matched module handles, reference counts, error results, layout,
   and standard handles in ten native and ten translated launches per
   execution mode. Code-page validity follows the platform's NLS support.
+
+- `LCMapStringEx` uses the guest locale and Windows NLS to map UTF-16 text
+  and produce byte-sized sort keys and hashes. The PE32 sort-key probe
+  produced identical bytes in ten launches each on native Windows and in
+  both translated modes. Locale sort handles remain unsupported.
 
 - Guest threads have FLS slots with cleanup on explicit free, worker exit,
   and process exit. Native Windows observations place FLS cleanup before

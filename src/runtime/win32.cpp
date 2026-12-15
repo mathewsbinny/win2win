@@ -1090,8 +1090,10 @@ U32 classify(Process& p,bool unicode) {
     p.memory.check(dest,result.size()*2,Memory::Write);for(std::size_t n=0;n<result.size();++n)p.memory.store(dest+U32(n*2),result[n],16);return 1;
 #endif
 }
-U32 map_string(Process& p,bool unicode) {
-    const auto locale=(arg(p,0)==0x400 || arg(p,0)==0x800)?0x409u:arg(p,0),flags=arg(p,1),source=arg(p,2),raw_count=arg(p,3),dest=arg(p,4),capacity=arg(p,5);
+U32 map_string(Process& p,bool unicode,std::optional<U32> locale_override={}) {
+    const auto requested_locale=locale_override.value_or(arg(p,0));
+    const auto locale=(requested_locale==0x400 || requested_locale==0x800)?0x409u:requested_locale;
+    const auto flags=arg(p,1),source=arg(p,2),raw_count=arg(p,3),dest=arg(p,4),capacity=arg(p,5);
     const auto count=(raw_count&0x80000000u)?0xffffffffu:raw_count;
 #ifdef _WIN32
     if(unicode){const auto input=wide(p,source,int(std::bit_cast<std::int32_t>(count)));const auto* text=reinterpret_cast<const wchar_t*>(input.data());const auto need=LCMapStringW(locale,flags,text,int(input.size()),nullptr,0);
@@ -1113,6 +1115,84 @@ U32 map_string(Process& p,bool unicode) {
     p.memory.check(dest,output.size()*(unicode?2:1),Memory::Write);for(unsigned n=0;n<output.size();++n)p.memory.store(dest+n*(unicode?2:1),output[n],unicode?16:8);return U32(output.size());
 #endif
 }
+U32 map_string_ex(Process& p) {
+    constexpr U32 sort_key_flag = 0x400;
+    constexpr U32 hash_flag = 0x40000;
+    constexpr U32 sort_handle_flag = 0x20000000;
+    const auto locale_address=arg(p,0),flags=arg(p,1),source=arg(p,2),destination=arg(p,4);
+    const auto source_count=std::bit_cast<std::int32_t>(arg(p,3));
+    const auto capacity=std::bit_cast<std::int32_t>(arg(p,5));
+    const auto version_address=arg(p,6),reserved=arg(p,7),sort_handle=arg(p,8);
+    if (sort_handle || (flags&sort_handle_flag))
+        throw GuestFault(FaultKind::unsupported,p.cpu.eip,"LCMapStringEx sort handles are unsupported");
+    constexpr U32 case_flags = 0x300;
+    const bool in_place = capacity && source == destination;
+    const bool case_mapping = (flags&case_flags) && !(flags&(sort_key_flag|hash_flag));
+    if (reserved || !source || !source_count || capacity<0 || (capacity && !destination) ||
+        (in_place && !case_mapping)) {
+        p.set_error(87);
+        return 0;
+    }
+    const auto locale=locale_address?p.read_wstring(locale_address):std::u16string(u"en-US");
+#ifdef _WIN32
+    static_assert(sizeof(wchar_t)==2 && sizeof(NLSVERSIONINFOEX)==32);
+    const auto text=wide(p,source,source_count<0?-1:source_count);
+    const auto* locale_name=locale==u"!x-sys-default-locale"?L"en-US":reinterpret_cast<const wchar_t*>(locale.c_str());
+    NLSVERSIONINFOEX version{};
+    if (version_address) {
+        const auto size=p.memory.load(version_address,32);
+        if (size!=12 && size!=sizeof(version)) {
+            p.set_error(87);
+            return 0;
+        }
+        p.memory.copy_out(version_address,{reinterpret_cast<std::uint8_t*>(&version),size});
+    }
+    const auto map=[&](wchar_t* output,int length) {
+        const auto host_error=::GetLastError();
+        ::SetLastError(p.last_error);
+        const auto count=::LCMapStringEx(locale_name,flags,reinterpret_cast<const wchar_t*>(text.data()),
+            source_count<0?-1:source_count,output,length,
+            version_address?reinterpret_cast<LPNLSVERSIONINFO>(&version):nullptr,nullptr,0);
+        const auto guest_error=::GetLastError();
+        ::SetLastError(host_error);
+        return std::pair{count,guest_error};
+    };
+    if (flags&hash_flag) {
+        // Hash mode returns the hash itself and has a fixed four-byte output.
+        if (capacity!=4) {
+            p.set_error(87);
+            return 0;
+        }
+        std::array<wchar_t,2> output{wchar_t(0xffff),wchar_t(0xffff)};
+        const auto [hash,error]=map(output.data(),capacity);
+        p.set_error(error);
+        if (hash || (output[0]==0 && output[1]==0))
+            p.memory.copy_in(destination,{reinterpret_cast<const std::uint8_t*>(output.data()),4});
+        return U32(hash);
+    }
+    const auto [required,query_error]=map(nullptr,0);
+    if (!required || !capacity) {
+        p.set_error(query_error);
+        return U32(required);
+    }
+    if (capacity<required) {
+        p.set_error(122);
+        return 0;
+    }
+    const auto byte_units=(flags&sort_key_flag)!=0;
+    std::vector<wchar_t> output(byte_units?(std::size_t(required)+1)/2:std::size_t(required));
+    const auto [written,error]=map(output.data(),required);
+    p.set_error(error);
+    if (written) p.memory.copy_in(destination,{reinterpret_cast<const std::uint8_t*>(output.data()),
+        std::size_t(written)*(byte_units?1:sizeof(wchar_t))});
+    return U32(written);
+#else
+    if (version_address || !(locale.empty() || locale==u"en-US" || locale==u"en-us" || locale==u"!x-sys-default-locale"))
+        throw GuestFault(FaultKind::unsupported,p.cpu.eip,"portable LCMapStringEx locale or version information is unsupported");
+    return map_string(p,true,locale.empty()?0x7fu:0x409u);
+#endif
+}
+
 constexpr std::size_t find_data_size(bool unicode){return unicode?592u:320u;}
 
 #ifdef _WIN32
@@ -1369,6 +1449,10 @@ void release_stream_hglobal(Process& process,U32 handle) {
 #include "dbghelp_stackwalk.hpp"
 
 
+
+void install_nls_extension_apis(Process& p) {
+    kernel(p,"LCMapStringEx",9,map_string_ex);
+}
 
 void install_win32(Process& p) {
     install_dbghelp(p);
