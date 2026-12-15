@@ -153,6 +153,16 @@ The two batches preserved all six full-graph fingerprints and passed
 all 22 Verification Mode tests. The selected refill's block acquisition,
 the lock releases, and final allocation return remain open.
 
+A separate joined replay follows the refill through its nested TLS read to
+the allocator-wide critical section. The TLS read returns the value
+recorded by the prior modeled TLS update. The rebuilt fixture matched 62
+executed bytes, the six-byte import call, and ten ordered writes. Both
+retained traces record the lock's initialization and an earlier acquire
+and release. The refill batch checked 19 pinned boundaries and 17 static
+edges. All three batches passed the 22 Verification Mode tests.
+The next selected refill branch leads to `VirtualAlloc`. Its arguments,
+result, and the remaining releases and returns still need verification.
+
 ## Checkpoint history and next build
 
 Checkpoints 1782 and 1783 are retired. Their logs, graph pins, and differential

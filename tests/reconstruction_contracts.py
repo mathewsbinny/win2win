@@ -953,6 +953,18 @@ def check_modeled_stdcall():
         assert not result["behavior_matches"] and result["executed_bytes"]["byte_exact"]
         assert result["first_difference"]["path"] == "/writes/2/after"
 
+        # A terminal indirect call can resolve to a different target from the
+        # earlier modeled import. Only the earlier call is executed.
+        indirect = code[:9] + bytes.fromhex("ff1504000072")
+        original.write_bytes(make_pe(indirect))
+        rebuilt.write_bytes(make_pe(indirect))
+        terminal = dict(side, sha256=digest(original), slot=slot+4, target=target+0x1000)
+        contract.update(original=terminal, rebuilt=terminal)
+        contract["memory_inputs"].append({"address": slot+4, "bytes": "00200073"})
+        result = verify(contract, original, rebuilt)
+        assert result["behavior_matches"]
+        assert result["original"]["modeled_calls"] == [{"arguments": [5], "eax": 9}]
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

@@ -136,8 +136,8 @@ def replay(pe, side, state, spans, budget):
         machine.mem_map(at, PAGE)
     for lo, _, data in regions:
         machine.mem_write(lo, data)
-    for target, stub in stubs.items():
-        machine.mem_write(target, stub)
+    for stub_address, stub in stubs.items():
+        machine.mem_write(stub_address, stub)
     for at in sorted(code_pages):
         machine.mem_protect(at, PAGE, UC_PROT_READ | UC_PROT_EXEC)
     mapped = set()
