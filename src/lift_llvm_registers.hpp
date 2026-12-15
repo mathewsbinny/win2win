@@ -2,8 +2,16 @@
 
 #include "win2win/core.hpp"
 
+namespace wr::lift_instruction { struct BranchCondition; }
+
 namespace wr::lift_llvm_registers {
 
 std::optional<std::string> emit(std::string_view symbol,std::span<const Instruction* const> instructions);
+
+// The caller proves both paths overwrite the comparison flags within the slice.
+std::optional<std::string> emit_branch(std::string_view symbol,const Instruction& compare,
+                                       const lift_instruction::BranchCondition& branch,
+                                       std::span<const Instruction* const> taken,
+                                       std::span<const Instruction* const> fallthrough);
 
 } // namespace wr::lift_llvm_registers

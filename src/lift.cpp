@@ -674,6 +674,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
            <<"if(completed==limit)return;"<<(contains(last.next)?"goto "+label_name(last.next)+";":"return;")<<"}\n";
     };
     std::ostringstream llvm_register_runs,llvm_register_declarations;
+    std::size_t llvm_straight_groups=0,llvm_branch_groups=0;
+    std::vector<Address> llvm_instruction_sites;
     const auto emit_llvm_register_run=[&](std::ostream& out,std::size_t begin,std::size_t end,
                                          const auto& instruction_at) {
         if(!project_options.llvm_register_runs)return false;
@@ -683,6 +685,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         const auto ir=lift_llvm_registers::emit(symbol,std::span(instructions).first(end-begin));
         if(!ir)return false;
         llvm_register_runs<<*ir;
+        ++llvm_straight_groups;
+        for(auto n=begin;n<end;++n)llvm_instruction_sites.push_back(instruction_at(n).pc);
         llvm_register_declarations<<"extern \"C\" void "<<symbol<<"(wr::U32*,wr::U32*,wr::U32*);\n";
         out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\n"<<symbol
            <<"(s.r.data(),&s.flags,wr::track_defined_flags?&s.defined_flags:nullptr);\n#else\n";
@@ -760,15 +764,42 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         return {};
     };
     const auto emit_flag_overwrite_path=[&](std::ostream& out,const FlagOverwritePath& path,
-                                            const auto& contains) {
+                                            const auto& contains,bool llvm_has_effects=false) {
+        if(llvm_has_effects)out<<"\n#ifndef WIN2WIN_LLVM_REGISTER_RUNS\n";
         for(const auto* step:path) {
             out<<"s.eip="<<number(step->pc)<<";";
             out<<step->effects;
         }
+        if(llvm_has_effects)out<<"\n#endif\n";
         const auto& last=*path.back();
         out<<"s.eip="<<number(last.next)<<";last_pc="<<number(last.pc)<<";completed+="<<path.size()+2
            <<"u;if(completed==limit)return;"
            <<(contains(last.next)?"goto "+label_name(last.next)+";":"return;");
+    };
+    const auto emit_llvm_branch=[&](std::ostream& out,const Instruction& compare,
+                                    const BranchCondition& condition,const FlagOverwritePath& taken,
+                                    const FlagOverwritePath& fallthrough) {
+        if(!project_options.llvm_register_runs)return false;
+        const auto instructions=[&](const FlagOverwritePath& path) {
+            std::vector<const Instruction*> result;
+            result.reserve(path.size());
+            for(const auto* step:path)result.push_back(&graph.instructions.at(step->pc));
+            return result;
+        };
+        const auto symbol="wr_llvm_branch_"+label_name(compare.address);
+        const auto ir=lift_llvm_registers::emit_branch(symbol,compare,condition,
+                                                      instructions(taken),instructions(fallthrough));
+        if(!ir)return false;
+        llvm_register_runs<<*ir;
+        ++llvm_branch_groups;
+        llvm_instruction_sites.push_back(compare.address);
+        llvm_instruction_sites.push_back(compare.next());
+        for(const auto* step:taken)llvm_instruction_sites.push_back(step->pc);
+        for(const auto* step:fallthrough)llvm_instruction_sites.push_back(step->pc);
+        llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol<<"(wr::U32*,wr::U32*,wr::U32*);\n";
+        out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\nconst bool take_branch="<<symbol
+           <<"(s.r.data(),&s.flags,wr::track_defined_flags?&s.defined_flags:nullptr)!=0;\n#else\n";
+        return true;
     };
     const auto emit_flags_across_branch=[&](std::ostream& out,std::size_t index,std::size_t size,
                                            const auto& instruction_at,const auto& contains) {
@@ -793,11 +824,13 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         const auto fallthrough=find_flag_overwrite(branch.next,size,instruction_at,contains);
         if(fallthrough.empty())return;
         const auto max_path=std::max(taken.size(),fallthrough.size());
-        out<<"if(guard.region_current() && completed+"<<max_path+2<<"u<=limit && budget>="<<max_path+1<<"u){\n"
-           <<"if("<<*effects<<"){budget-="<<taken.size()+1<<"u;";
-        emit_flag_overwrite_path(out,taken,contains);
+        out<<"if(guard.region_current() && completed+"<<max_path+2<<"u<=limit && budget>="<<max_path+1<<"u){\n";
+        const bool has_llvm=emit_llvm_branch(out,inst,*branch.condition,taken,fallthrough);
+        if(has_llvm)out<<"const bool take_branch=("<<*effects<<");\n#endif\n";
+        out<<"if("<<(has_llvm?"take_branch":*effects)<<"){budget-="<<taken.size()+1<<"u;";
+        emit_flag_overwrite_path(out,taken,contains,has_llvm);
         out<<"}else{budget-="<<fallthrough.size()+1<<"u;";
-        emit_flag_overwrite_path(out,fallthrough,contains);
+        emit_flag_overwrite_path(out,fallthrough,contains,has_llvm);
         out<<"}}\n";
     };
     const auto emit_conditional_branch=[&](std::ostream& out,const PageInsn& pi,const auto& contains) {
@@ -1497,6 +1530,13 @@ endif()
         manifest<<",\"incremental_layout\":"<<(stable_fn_groups?"true":"false");
     if(stable_fn_groups && range_kib!=default_range_kib)
         manifest<<",\"incremental_range_kib\":"<<range_kib;
+    if(project_options.llvm_register_runs) {
+        std::ranges::sort(llvm_instruction_sites);
+        const auto duplicates=std::ranges::unique(llvm_instruction_sites);
+        manifest<<",\"llvm_register_runs\":{\"straight_groups\":"<<llvm_straight_groups
+                <<",\"branch_groups\":"<<llvm_branch_groups<<",\"instruction_sites\":"
+                <<(duplicates.begin()-llvm_instruction_sites.begin())<<'}';
+    }
     manifest<<",\"instruction_guard\":\"compare original bytes before each translated instruction\"}\n";
     files["manifest.json"]=manifest.str();
     files["README.md"]="# Generated native program\n\nThis is private, input-derived output. Do not add it or the input executable to the Win2Win repository. Build with CMake and -DWIN2WIN_SOURCE=<matching source checkout>. Run recompiled_program <original.exe> --root <data-directory> --report <report.json>. The runtime checks the SHA-256 of the original file, then executes generated native code, not its x86 instructions. Unknown imports, unknown code targets, changed code bytes, and unsupported exceptions stop explicitly. Filesystem writes are disabled unless --allow-write is supplied. This is not an OS security sandbox; run only inputs you trust.\n";

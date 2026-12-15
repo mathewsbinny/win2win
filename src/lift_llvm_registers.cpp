@@ -37,25 +37,42 @@ struct Run {
     std::string read(const ScalarOperand& operand) {
         if(const auto* literal=std::get_if<std::uint32_t>(&operand))return std::to_string(*literal);
         const auto* reg=std::get_if<Register>(&operand);
-        if(!reg || reg->width!=32)return {};
+        if(!reg)return {};
         auto& result=registers[reg->index];
         if(result.empty())result=value("load i32, ptr "+address(reg->index)+", align 4");
-        return result;
+        if(reg->width==32)return result;
+        const auto shifted=reg->shift?binary("lshr",result,std::to_string(reg->shift)):result;
+        return binary("and",shifted,std::to_string(mask(reg->width)));
+    }
+
+    std::string extend(const std::string& input,unsigned width,bool sign) {
+        if(width==32)return input;
+        if(!sign)return binary("and",input,std::to_string(mask(width)));
+        const auto amount=std::to_string(32-width);
+        return binary("ashr",binary("shl",input,amount),amount);
     }
 
     bool write(const lift_operands::Destination& destination,std::string result) {
         const auto* reg=std::get_if<Register>(&destination);
-        if(!reg || reg->width!=32)return false;
+        if(!reg)return false;
+        if(reg->width<32) {
+            const auto full=read(Register{reg->index,32,0});
+            const auto cleared=binary("and",full,std::to_string(~(mask(reg->width)<<reg->shift)));
+            const auto narrow=extend(result,reg->width,false);
+            const auto shifted=reg->shift?binary("shl",narrow,std::to_string(reg->shift)):narrow;
+            result=binary("or",cleared,shifted);
+        }
         registers[reg->index]=std::move(result);
         changed[reg->index]=true;
         return true;
     }
 
     void write_flags(const std::string& result,const std::string& left,const std::string& right,
-                     bool arithmetic,bool subtract) {
+                     unsigned width,bool arithmetic,bool subtract) {
         const auto zero=value("icmp eq i32 "+result+", 0");
         const auto zf=value("select i1 "+zero+", i32 64, i32 0");
-        const auto sf=binary("lshr",binary("and",result,"2147483648"),"24");
+        const auto sign_bit=std::to_string(U32{1}<<(width-1));
+        const auto sf=binary("lshr",binary("and",result,sign_bit),std::to_string(width-8));
         const auto byte=value("trunc i32 "+result+" to i8");
         const auto parity=value("call i8 @llvm.ctpop.i8(i8 "+byte+")");
         const auto parity_bit=value("and i8 "+parity+", 1");
@@ -67,7 +84,8 @@ struct Run {
             const auto cf=value("zext i1 "+carry+" to i32");
             const auto changed_left=binary("xor",left,result);
             const auto changed_operand=binary("xor",subtract?left:right,subtract?right:result);
-            const auto of=binary("lshr",binary("and",binary("and",changed_operand,changed_left),"2147483648"),"20");
+            const auto overflow=binary("and",binary("and",changed_operand,changed_left),sign_bit);
+            const auto of=width==8?binary("shl",overflow,"4"):binary("lshr",overflow,std::to_string(width-12));
             const auto af=binary("and",binary("xor",changed_left,right),"16");
             bits=binary("or",binary("or",binary("or",bits,cf),af),of);
         }
@@ -80,36 +98,79 @@ struct Run {
     bool instruction(const lift_instruction::LoweredInstruction& operation) {
         if(operation.scalar_transfer) {
             const auto* move=std::get_if<lift_scalar_transfer::Move>(&*operation.scalar_transfer);
-            if(!move || move->sign_extend_width)return false;
-            const auto from=read(move->source);
-            return !from.empty() && write(move->destination,from);
+            if(!move)return false;
+            auto from=read(move->source);
+            if(from.empty())return false;
+            if(move->sign_extend_width)from=extend(from,move->sign_extend_width,true);
+            return write(move->destination,std::move(from));
         }
         const auto& alu=operation.scalar_alu;
-        if(!alu || alu->atomic || alu->width!=32 || !alu->left || !alu->right ||
-           alu->flags!=lift_scalar_alu::Flags::update)return false;
-        const auto a=read(*alu->left);
-        const auto b=read(*alu->right);
-        if(a.empty() || b.empty())return false;
-
+        if(!alu || alu->atomic || !alu->left || alu->flags!=lift_scalar_alu::Flags::update)
+            return false;
+        const auto width=alu->width;
+        if(width!=8 && width!=16 && width!=32)return false;
         const auto kind=alu->operation;
-        const bool subtract=kind==Operation::sub || kind==Operation::compare;
+        const bool negate=kind==Operation::negate;
+        if(!negate && !alu->right)return false;
+        auto a=negate?"0":read(*alu->left);
+        auto b=read(negate?*alu->left:*alu->right);
+        if(a.empty() || b.empty())return false;
+        a=extend(a,width,false);
+        b=extend(b,width,false);
+
+        const bool subtract=negate || kind==Operation::sub || kind==Operation::compare;
         const bool arithmetic=kind==Operation::add || subtract;
         std::string_view opcode;
         switch(kind) {
         case Operation::add: opcode="add"; break;
-        case Operation::sub: case Operation::compare: opcode="sub"; break;
+        case Operation::sub: case Operation::compare: case Operation::negate: opcode="sub"; break;
         case Operation::bit_and: case Operation::test: opcode="and"; break;
         case Operation::bit_or: opcode="or"; break;
         case Operation::bit_xor: opcode="xor"; break;
         default: return false;
         }
 
-        const auto result=binary(opcode,a,b);
-        write_flags(result,a,b,arithmetic,subtract);
+        const auto result=extend(binary(opcode,a,b),width,false);
+        write_flags(result,a,b,width,arithmetic,subtract);
         return !alu->destination || write(*alu->destination,result);
     }
 
-    void finish() {
+    std::optional<std::string> predicate(const Instruction& compare,
+                                         const lift_instruction::BranchCondition& branch) {
+        using lift_instruction::BranchPredicate;
+        if(branch.decrement_width)return std::nullopt;
+        const auto alu=lift_scalar_alu::lower(compare,false);
+        if((alu.operation!=Operation::compare && alu.operation!=Operation::test) ||
+           alu.atomic || !alu.left || !alu.right)return std::nullopt;
+        auto left=read(*alu.left);
+        auto right=read(*alu.right);
+        if(left.empty() || right.empty())return std::nullopt;
+        const auto condition=branch.predicate;
+        if(alu.operation==Operation::test) {
+            if(condition!=BranchPredicate::zero && condition!=BranchPredicate::nonzero)return std::nullopt;
+            left=binary("and",left,right);
+            right="0";
+        }
+        std::string_view op;
+        switch(condition) {
+        case BranchPredicate::zero: op="eq"; break;
+        case BranchPredicate::nonzero: op="ne"; break;
+        case BranchPredicate::below: op="ult"; break;
+        case BranchPredicate::not_below: op="uge"; break;
+        case BranchPredicate::below_or_equal: op="ule"; break;
+        case BranchPredicate::above: op="ugt"; break;
+        case BranchPredicate::less: op="slt"; break;
+        case BranchPredicate::greater_or_equal: op="sge"; break;
+        case BranchPredicate::less_or_equal: op="sle"; break;
+        case BranchPredicate::greater: op="sgt"; break;
+        default: return std::nullopt;
+        }
+        left=extend(left,alu.width,op.front()=='s');
+        right=extend(right,alu.width,op.front()=='s');
+        return value("icmp "+std::string(op)+" i32 "+left+", "+right);
+    }
+
+    void finish(std::string_view label_suffix={},std::string_view result="void") {
         for(unsigned reg=0;reg<registers.size();++reg) {
             if(!changed[reg])continue;
             const auto ptr=address(reg);
@@ -118,14 +179,15 @@ struct Run {
         if(arithmetic_flags) {
             ir<<"  store i32 "<<flags<<", ptr %flags, align 4\n";
             const auto tracking=value("icmp ne ptr %defined, null");
-            ir<<"  br i1 "<<tracking<<", label %track, label %done\ntrack:\n";
+            ir<<"  br i1 "<<tracking<<", label %track"<<label_suffix<<", label %done"<<label_suffix
+               <<"\ntrack"<<label_suffix<<":\n";
             const auto before=value("load i32, ptr %defined, align 4");
             const auto remaining=*arithmetic_flags?before:binary("and",before,std::to_string(~AF));
             const auto new_flags=binary("or",remaining,std::to_string(*arithmetic_flags?STATUS_FLAGS:STATUS_FLAGS&~AF));
             ir<<"  store i32 "<<new_flags<<", ptr %defined, align 4\n"
-              <<"  br label %done\ndone:\n";
+              <<"  br label %done"<<label_suffix<<"\ndone"<<label_suffix<<":\n";
         }
-        ir<<"  ret void\n}\n";
+        ir<<"  ret "<<result<<'\n';
     }
 };
 
@@ -141,6 +203,40 @@ std::optional<std::string> emit(std::string_view symbol,std::span<const Instruct
         if(!run.instruction(lowered))return std::nullopt;
     }
     run.finish();
+    run.ir<<"}\n";
+    return std::move(run.ir).str();
+}
+
+std::optional<std::string> emit_branch(std::string_view symbol,const Instruction& compare,
+                                       const lift_instruction::BranchCondition& branch,
+                                       std::span<const Instruction* const> taken,
+                                       std::span<const Instruction* const> fallthrough) {
+    Run run;
+    run.ir<<"define i32 @"<<symbol
+          <<"(ptr noalias nonnull align 4 %regs, ptr noalias nonnull align 4 %flags, "
+            "ptr noalias align 4 %defined) nounwind {\nentry:\n";
+    const auto predicate=run.predicate(compare,branch);
+    if(!predicate)return std::nullopt;
+    run.ir<<"  br i1 "<<*predicate<<", label %taken, label %fallthrough\n";
+    const auto entry_registers=run.registers;
+    const auto emit_arm=[&](std::span<const Instruction* const> path,std::string_view name,
+                            std::string_view result) {
+        run.ir<<name<<":\n";
+        run.registers=entry_registers;
+        run.changed.fill(false);
+        run.flags.clear();
+        run.arithmetic_flags.reset();
+        for(const auto* instruction:path) {
+            if(instruction->decoded.mnemonic==ZYDIS_MNEMONIC_NOP)continue;
+            if(instruction->flow==Flow::jump && instruction->target)continue;
+            if(!run.instruction(lift_instruction::lower(*instruction,false)))return false;
+        }
+        run.finish("."+std::string(name),result);
+        return true;
+    };
+    if(!emit_arm(taken,"taken","i32 1") || !emit_arm(fallthrough,"fallthrough","i32 0"))
+        return std::nullopt;
+    run.ir<<"}\n";
     return std::move(run.ir).str();
 }
 

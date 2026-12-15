@@ -1986,6 +1986,35 @@ class Frontend(unittest.TestCase):
                 else:
                     self.assertNotIn('&wr::mask(8)', compare)
 
+    def test_experimental_llvm_branch_keeps_cpp_and_slice_fallbacks(self):
+        project = self.path / 'llvm_branch'
+        image = make_pe(bytes.fromhex('3cff 7404 90 29c9 c3 29d2 c3'))
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs')
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        text = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        manifest = json.loads((project / 'manifest.json').read_text(encoding='utf-8'))
+        self.assertEqual(manifest['llvm_register_runs']['branch_groups'], 1)
+        self.assertEqual(manifest['llvm_register_runs']['instruction_sites'], 5)
+        self.assertIn('define i32 @wr_llvm_branch_L_401000', ir)
+        self.assertIn('label %taken, label %fallthrough', ir)
+        self.assertIn('ret i32 0', ir)
+        self.assertIn('ret i32 1', ir)
+        self.assertIn('if(take_branch)', text)
+        self.assertIn('wr::sub(s,a,b,8)', text)
+
+    def test_experimental_llvm_register_run_supports_partial_registers(self):
+        project = self.path / 'llvm_partial_regs'
+        # mov cl,ah; add ah,0x7f; sub cl,1; neg ax; ret
+        image = make_pe(bytes.fromhex('88e1 80c47f 80e901 66f7d8 c3'))
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs')
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertIn('define void @wr_llvm_run_L_401000', ir)
+        self.assertIn('lshr i32', ir)
+        self.assertIn('4294902015', ir)
+        self.assertIn('65535', ir)
+
     def test_experimental_llvm_register_run_keeps_step_fallback(self):
         image = make_pe(bytes.fromhex('b801000000 83c002 83e801 c3'))
         project = self.path / 'llvm_runs'

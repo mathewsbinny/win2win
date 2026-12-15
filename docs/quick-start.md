@@ -373,10 +373,13 @@ return or fault. The option defaults to off.
 
 Add `--experimental-llvm-register-runs` to a project generation command
 with `--function-lift --fast-codegen` to test direct LLVM output on
-guarded runs of supported 32-bit register instructions. Build the generated
-project with clang-cl. Set `-DWIN2WIN_LLVM_REGISTER_RUNS=OFF` at configure
-time to build the same project using C++ throughout. Other instructions and interrupted runs use the
-generated C++ path.
+guarded runs of supported register instructions and compare branches. The
+LLVM path supports byte, word, and dword register operands. It can take
+either branch when both paths overwrite the comparison flags within the
+same slice. Build the project with clang-cl. Set
+`-DWIN2WIN_LLVM_REGISTER_RUNS=OFF` at configure time to build the same
+project using C++ throughout. Other instructions and interrupted runs use
+the generated C++ path.
 
 Keep MSVC-specific PGO options off for the Clang comparison. Use identical
 unity, guard, and verification settings in the two builds.
