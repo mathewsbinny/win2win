@@ -917,6 +917,43 @@ def check_return_frontier():
         assert result["first_difference"]["path"] == "/registers/esp"
 
 
+def check_modeled_stdcall():
+    from verify_call_frontier import REGISTERS, SCHEMA, verify
+
+    entry, slot, target = 0x401000, 0x72000000, 0x73001000
+    # Push an argument, call the modeled import, then push its return value.
+    code = bytes.fromhex("6a05 ff1500000072 50 e802000000 cc cc c3")
+    with TemporaryDirectory(prefix="w2w-modeled-stdcall-") as tmp:
+        original, rebuilt = (Path(tmp) / name for name in ("original.exe", "rebuilt.exe"))
+        original.write_bytes(make_pe(code))
+        rebuilt.write_bytes(make_pe(code))
+        model = {"call": entry + 2, "slot": slot, "target": target, "arguments": [5], "eax": 9}
+        side = {"sha256": digest(original), "entry": entry, "call": entry + 9, "target": entry + 16,
+                "stdcall_returns": [model]}
+        contract = {
+            "schema": SCHEMA, "original": side, "rebuilt": side,
+            "registers": dict.fromkeys(REGISTERS, 0) | {"esp": 0x71001000, "eflags": 2},
+            "memory_inputs": [{"address": 0x71000ff8, "bytes": "0000000000000000"},
+                              {"address": slot, "bytes": "00100073"}],
+            "instruction_budget": 3,
+        }
+        result = verify(contract, original, rebuilt)
+        assert result["behavior_matches"] and result["executed_bytes"]["byte_exact"]
+        assert result["original"]["registers"]["esp"] == 0x71000ffc
+        assert result["original"]["modeled_calls"] == [{"arguments": [5], "eax": 9}]
+        assert result["inputs"]["original"]["instruction_vas"] == [entry, entry + 2, entry + 8]
+        assert [write["after"] for write in result["original"]["writes"]] == [
+            "05000000", "08104000", "09000000",
+        ]
+        rejects(lambda: verify(dict(contract, rebuilt=dict(side, stdcall_returns=[dict(model, arguments=[6])])),
+                                original, rebuilt), "unexpected arguments")
+        rejects(lambda: verify(dict(contract, rebuilt=dict(side, stdcall_returns=[dict(model, target=target+4)])),
+                                original, rebuilt), "unexpected slot value")
+        result = verify(dict(contract, rebuilt=dict(side, stdcall_returns=[dict(model, eax=10)])), original, rebuilt)
+        assert not result["behavior_matches"] and result["executed_bytes"]["byte_exact"]
+        assert result["first_difference"]["path"] == "/writes/2/after"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ctest", type=Path, default=shutil.which("ctest"))
@@ -944,6 +981,7 @@ def main():
     check_call_frontier()
     check_multirange_call_frontier()
     check_return_frontier()
+    check_modeled_stdcall()
     print("Checkpoint receipts, initializer order, cache, recipe, graph-index and labelled Verification Mode contracts passed.")
 
 

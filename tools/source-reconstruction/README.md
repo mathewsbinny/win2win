@@ -76,6 +76,17 @@ The replay executes the near return and stops at the caller, so stack
 cleanup participates in the comparison and the return bytes are reported
 separately.
 
+To cross a modeled stdcall import before the terminal instruction, give
+the image a `stdcall_returns` list. Each row names the `call`, absolute
+`slot`, resolved `target`, expected 32-bit `arguments`, and optionally
+the witnessed `eax` result. The replay checks the slot and arguments,
+executes the image's call, then uses a synthetic near return that pops
+four bytes per argument. A missing `eax` preserves the register. The
+report includes modeled calls in order and compares only image code in
+its executed-byte report. Keep the host-side effect and its provenance
+in the batch evidence. This interface models register and stack effects
+only.
+
 Both call-boundary runs stop before executing the call. Compare the ordered memory writes,
 their before and after bytes, the final register values, and the final
 snapshots. The JSON also reports the full prefix bytes, executed instruction bytes, call bytes, prefix

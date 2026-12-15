@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 from pathlib import Path
+from struct import pack
 
 from capstone import CS_ARCH_X86, CS_MODE_32, Cs
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM
@@ -59,6 +60,44 @@ def code_ranges(pe, entry, terminal, terminal_size, raw):
     return [(lo, hi, read_code(pe, lo, hi - lo, exact=True)) for lo, hi in ranges]
 
 
+
+def check_indirect_slot(instruction, slot):
+    if (instruction is None or instruction.mnemonic != "call" or len(instruction.operands) != 1):
+        raise ValueError("expected an indirect near call")
+    operand = instruction.operands[0]
+    if (type(slot) is not int or not 0 <= slot <= 0xfffffffc or operand.type != X86_OP_MEM
+            or operand.size != 4 or operand.mem.base or operand.mem.index or operand.mem.segment
+            or (operand.mem.disp & 0xffffffff) != slot):
+        raise ValueError(f"call at {instruction.address:#x} does not match its declared indirect slot")
+
+
+def stdcall_models(pe, decoder, side, terminal, regions):
+    models, stubs = {}, {}
+    for row in side.get("stdcall_returns", []):
+        call, slot, target = (row[name] for name in ("call", "slot", "target"))
+        arguments = row["arguments"]
+        if (type(call) is not int or not 0 <= call <= 0xffffffff or call in models or call == terminal
+                or type(target) is not int or not 0 <= target <= 0xfffffffd
+                or not isinstance(arguments, list) or len(arguments) > 0x3fff
+                or any(type(arg) is not int or not 0 <= arg <= 0xffffffff for arg in arguments)
+                or ("eax" in row and (type(row["eax"]) is not int or not 0 <= row["eax"] <= 0xffffffff))):
+            raise ValueError("invalid modeled stdcall return")
+        instruction = next(decoder.disasm(read_code(pe, call, 15), call, 1), None)
+        check_indirect_slot(instruction, slot)
+        resume = call + instruction.size
+        if not any(lo <= call and resume <= hi for lo, hi, _ in regions):
+            raise ValueError(f"modeled call at {call:#x} lies outside the executable ranges")
+        stub = b"\xc2" + pack("<H", 4 * len(arguments))
+        existing = stubs.get(target)
+        if existing is not None and existing != stub:
+            raise ValueError(f"conflicting stack cleanup at modeled target {target:#x}")
+        stubs[target] = stub
+        models[call] = (row, resume)
+    targets = sorted(stubs)
+    if any(left + len(stubs[left]) > right for left, right in zip(targets, targets[1:])):
+        raise ValueError("overlapping modeled stdcall stubs")
+    return models, stubs
+
 def replay(pe, side, state, spans, budget):
     is_return = "return" in side
     key = "return" if is_return else "call"
@@ -82,18 +121,23 @@ def replay(pe, side, state, spans, budget):
             if operand.type != X86_OP_IMM or (operand.imm & 0xffffffff) != target:
                 raise ValueError(f"call at {terminal:#x} does not match its declared direct target")
             read_code(pe, target, 1, exact=True)
-        elif (type(slot) is not int or not 0 <= slot <= 0xfffffffc
-              or operand.type != X86_OP_MEM or operand.size != 4
-              or operand.mem.base or operand.mem.index or operand.mem.segment
-              or (operand.mem.disp & 0xffffffff) != slot):
-            raise ValueError(f"call at {terminal:#x} does not match its declared indirect slot")
+        else:
+            check_indirect_slot(instruction, slot)
     regions = code_ranges(pe, entry, terminal, instruction.size, side.get("ranges"))
     code_pages = {at for lo, hi, _ in regions for at in range(page(lo), page(hi - 1) + PAGE, PAGE)}
+    models, stubs = stdcall_models(pe, decoder, side, terminal, regions)
+    stub_pages = {at for target, stub in stubs.items()
+                  for at in range(page(target), page(target + len(stub) - 1) + PAGE, PAGE)}
+    if code_pages & stub_pages:
+        raise ValueError("modeled stdcall target overlaps a PE code page")
+    code_pages.update(stub_pages)
     machine = Uc(UC_ARCH_X86, UC_MODE_32)
     for at in sorted(code_pages):
         machine.mem_map(at, PAGE)
     for lo, _, data in regions:
         machine.mem_write(lo, data)
+    for target, stub in stubs.items():
+        machine.mem_write(target, stub)
     for at in sorted(code_pages):
         machine.mem_protect(at, PAGE, UC_PROT_READ | UC_PROT_EXEC)
     mapped = set()
@@ -114,9 +158,32 @@ def replay(pe, side, state, spans, budget):
     instruction_vas = []
     stopped = False
     executed = bytearray()
+    pending = None
+    used_models = set()
+    modeled_calls = []
+
+    def read_words(cpu, address, count, label):
+        if any(at not in declared for at in range(address, address + 4 * count)):
+            raise ValueError(f"undeclared {label} at {address:#x}")
+        raw = bytes(cpu.mem_read(address, 4 * count)) if count else b""
+        return [int.from_bytes(raw[i:i + 4], "little") for i in range(0, len(raw), 4)]
 
     def step(cpu, address, size, _):
-        nonlocal stopped
+        nonlocal pending, stopped
+        if pending is not None:
+            row, resume = pending
+            if address != row["target"]:
+                raise ValueError(f"modeled call at {row['call']:#x} did not reach its target")
+            stack = cpu.reg_read(REGISTERS["esp"])
+            if read_words(cpu, stack, 1, "modeled return address") != [resume]:
+                raise ValueError(f"unexpected return address for modeled call at {row['call']:#x}")
+            if "eax" in row:
+                cpu.reg_write(REGISTERS["eax"], row["eax"])
+            modeled_calls.append({"arguments": row["arguments"], "eax": cpu.reg_read(REGISTERS["eax"])})
+            pending = None
+            return
+        if address in stubs:
+            raise ValueError(f"undeclared transfer to modeled target at {address:#x}")
         if address == terminal:
             stopped = True
             cpu.emu_stop()
@@ -128,6 +195,17 @@ def replay(pe, side, state, spans, budget):
                     offset = address - lo
                     instruction_vas.append(address)
                     executed.extend(data[offset:offset + size])
+                    if address in models:
+                        if address in used_models:
+                            raise ValueError(f"modeled call at {address:#x} ran more than once")
+                        row, resume = models[address]
+                        stack = cpu.reg_read(REGISTERS["esp"])
+                        if read_words(cpu, row["slot"], 1, "modeled indirect slot") != [row["target"]]:
+                            raise ValueError(f"unexpected slot value at modeled call {address:#x}")
+                        if read_words(cpu, stack, len(row["arguments"]), "modeled arguments") != row["arguments"]:
+                            raise ValueError(f"unexpected arguments at modeled call {address:#x}")
+                        pending = row, resume
+                        used_models.add(address)
                     return
             raise ValueError(f"execution left the declared executable ranges at {address:#x}")
 
@@ -141,10 +219,12 @@ def replay(pe, side, state, spans, budget):
 
     code_hook = machine.hook_add(UC_HOOK_CODE, step)
     machine.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, access)
-    machine.emu_start(entry, 0, count=budget + 1)
+    machine.emu_start(entry, 0, count=budget + len(models) + 1)
     if not stopped or (is_return and len(instruction_vas) == budget):
         raise ValueError(f"instruction budget exhausted before executing the declared {key}" if is_return
                          else "instruction budget exhausted before the declared call")
+    if used_models != models.keys():
+        raise ValueError("a declared modeled call did not execute")
     if is_return:
         stack = machine.reg_read(REGISTERS["esp"])
         if any(at not in declared for at in range(stack, stack + 4)):
@@ -166,6 +246,8 @@ def replay(pe, side, state, spans, budget):
             raise ValueError(f"indirect slot at {slot:#x} contains {resolved:#x}, expected {target:#x}")
     observation = {"registers": {name: machine.reg_read(reg) for name, reg in REGISTERS.items()},
                    "writes": writes, "memory": [bytes(machine.mem_read(at, len(data))).hex() for at, data in spans]}
+    if models:
+        observation["modeled_calls"] = modeled_calls
     prefix = bytearray()
     relocations = Counter()
     index = RelocationIndex(pe)

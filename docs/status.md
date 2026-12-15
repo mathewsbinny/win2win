@@ -136,6 +136,23 @@ from the saved stack, which the static graph records only as a return.
 The full pinned graph matched and all 22 Verification Mode tests passed.
 The allocator's lock, block acquisition, and final return remain open.
 
+The selected allocator path now reaches the empty-bin refill call at
+`0x00413e80`. Both offline replays found the size-class critical section
+initialized and unlocked. The reconstructed path executed the real x86
+calls and used the retained model's stdcall returns for
+`EnterCriticalSection` and `TlsSetValue`. This preserves the return-address
+writes, stack cleanup, and recorded result while leaving host-side lock
+and TLS behavior separately evidenced. The joined fixture matched all 81
+executed instruction bytes, the refill call bytes, and 12 ordered writes.
+It verified 28 pinned boundaries and 25 static edges. The full 33-byte
+critical-section wrapper also linked byte for byte with zero relocations.
+An independent authored Win32 fixture matched the native blocking,
+recursive, contended, and reacquisition results in ten fresh processes.
+
+The two batches preserved all six full-graph fingerprints and passed
+all 22 Verification Mode tests. The selected refill's block acquisition,
+the lock releases, and final allocation return remain open.
+
 ## Checkpoint history and next build
 
 Checkpoints 1782 and 1783 are retired. Their logs, graph pins, and differential
