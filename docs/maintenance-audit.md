@@ -375,7 +375,7 @@ outstanding requirement.
 | --- | --- | --- |
 | Monolithic runtime and compiler coupling | Partial | The CLI links the compiler core and import catalog. Five runtime modules can be omitted at build time. The rest of the dependency inventory is open. |
 | x64 host requirement | Open | The native build requires x64. A portable floating-point backend and ARM64 validation remain future work. |
-| Oversized implementation files | Partial | Process loading, threads, snapshots, and memory regions have separate owners. Core analysis, lifting, and API implementation still have large concentrations. |
+| Oversized implementation files | Partial | Process loading, threads, snapshots, and memory regions have separate owners. Heuristic seed scanning and protected trial decoding also have a dedicated compiler unit. Core analysis, lifting, and API implementation still have large concentrations. |
 | Text-based instruction lifting | Partial | Instructions carry state and fault effects, and source positions come from emission. C++ lowering still uses source strings. |
 | Duplicate emission paths | Partial | Page and function emission share branch and successor output. Mode-specific paths still need separate coverage and consolidation. |
 | Per-site and per-function generated TLS | Addressed | Indirect dispatch uses one bounded thread-local cache at the dispatcher. The frontend checks the emitted storage count. Guard bookkeeping uses shared runtime support. |
