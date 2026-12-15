@@ -4,7 +4,7 @@
 
 #define SENTINEL 0x1234u
 
-static DWORD record[32], used;
+static DWORD record[64], used;
 static HANDLE handles[3], ready;
 static DWORD worker_result, worker_error;
 
@@ -30,6 +30,53 @@ static DWORD WINAPI wait_worker(void *parameter) {
     worker_result = WaitForMultipleObjects(3, handles, FALSE, INFINITE);
     worker_error = GetLastError();
     return 0;
+}
+
+static DWORD WINAPI mutex_owner(void *parameter) {
+    HANDLE mutex = (HANDLE)parameter;
+    if (WaitForSingleObject(mutex, INFINITE) != WAIT_OBJECT_0) return 1;
+    if (WaitForSingleObject(mutex, INFINITE) != WAIT_OBJECT_0) return 2;
+    return 0;
+}
+
+static void abandon_mutex(HANDLE mutex) {
+    HANDLE thread = CreateThread(NULL, 0, mutex_owner, mutex, 0, NULL);
+    DWORD status = 1;
+    if (!thread || WaitForSingleObject(thread, INFINITE) != WAIT_OBJECT_0 ||
+        !GetExitCodeThread(thread, &status) || status)
+        ExitProcess(6);
+    CloseHandle(thread);
+}
+
+static void observe_abandoned_mutex(HANDLE event) {
+    HANDLE mutex = CreateMutexA(NULL, FALSE, NULL);
+    if (!mutex) ExitProcess(7);
+    HANDLE pair[2] = {event, mutex};
+
+    abandon_mutex(mutex);
+    SetLastError(SENTINEL);
+    observe(WaitForMultipleObjects(2, pair, FALSE, 0));
+    observe(ReleaseMutex(mutex));
+    observe(ReleaseMutex(mutex));
+
+    abandon_mutex(mutex);
+    SetEvent(event);
+    SetLastError(SENTINEL);
+    observe(WaitForMultipleObjects(2, pair, TRUE, 0));
+    observe(WaitForSingleObject(event, 0));
+    observe(ReleaseMutex(mutex));
+
+    if (FAILED(CoInitializeEx(NULL, COINIT_MULTITHREADED))) ExitProcess(8);
+    abandon_mutex(mutex);
+    SetLastError(ERROR_ACCESS_DENIED);
+    observe_com(0, 2, pair);
+    observe(ReleaseMutex(mutex));
+    abandon_mutex(mutex);
+    SetLastError(0);
+    observe_com(0, 2, pair);
+    observe(ReleaseMutex(mutex));
+    CoUninitialize();
+    CloseHandle(mutex);
 }
 
 void probe(void) {
@@ -77,6 +124,7 @@ void probe(void) {
     append(worker_result, worker_error);
     SetLastError(SENTINEL);
     observe(WaitForSingleObject(gate, 0));
+    observe_abandoned_mutex(blocker);
 
     DWORD written = 0;
     HANDLE output = CreateFileA("record.bin", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);

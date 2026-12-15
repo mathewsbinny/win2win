@@ -534,9 +534,10 @@ U32 co_wait_for_handles(Process& process) {
     const auto complete=[&process,index](U32 result) {
         process.memory.store(index,result,32);
         if(result==wait_timeout)return pending;
-        if(result==wait_failed) {
+        if(result==wait_failed || (result>=wait_abandoned && result<wait_abandoned+max_wait_handles)) {
             const auto error=process.last_error;
-            return error?0x80070000u|(error&0xffffu):0x80004005u;
+            if(error)return 0x80070000u|(error&0xffffu);
+            if(result==wait_failed)return 0x80004005u;
         }
         return 0u;
     };

@@ -36,8 +36,11 @@ objects with error 87 before consuming any signal. The fixture also
 checks the COM result index on success, timeout, failed waits, and
 an empty handle array. An archived runtime first diverged on wait-any,
 returning `WAIT_FAILED` and leaving the event signaled. The fixed runtime
-matched all 13 observations in ten fresh launches per mode, including
-a worker waiting on aliases.
+matched all 23 observations in ten fresh launches per mode. The
+abandoned-mutex cases verify the wait-any slot, wait-all status, ownership
+transfer, and release after thread exit. COM reports the abandoned slot and
+maps a nonzero saved last error to its HRESULT, while the new owner retains
+the mutex.
 
 ## Windows SDK stack signatures
 

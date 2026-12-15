@@ -22,6 +22,16 @@ EXPECTED = {
     "com_wait_empty": (0x80010120, 0),
     "worker_wait_any": (1, 0x1234),
     "worker_after_any": (258, 0x1234),
+    "abandoned_wait_any": (129, 0x1234),
+    "abandoned_release": (1, 0x1234),
+    "abandoned_release_twice": (0, 288),
+    "abandoned_wait_all": (128, 0x1234),
+    "abandoned_event_consumed": (258, 0x1234),
+    "abandoned_wait_all_release": (1, 0x1234),
+    "com_abandoned_with_last_error": (0x80070005, 129),
+    "com_abandoned_with_last_error_release": (1, 5),
+    "com_abandoned_without_last_error": (0, 129),
+    "com_abandoned_without_last_error_release": (1, 0),
 }
 
 
@@ -72,8 +82,8 @@ def main():
         assert observed == expected, {name: (expected[name], actual) for name, actual in observed.items()
                                      if actual != expected[name]}
         rows = json.loads(report.read_text(encoding="utf-8"))["api_dispatch_totals"]
-        for name, count in (("WaitForMultipleObjects", 3), ("WaitForMultipleObjectsEx", 1),
-                            ("CoWaitForMultipleHandles", 5)):
+        for name, count in (("WaitForMultipleObjects", 5), ("WaitForMultipleObjectsEx", 1),
+                            ("CoWaitForMultipleHandles", 7)):
             matches = [(row["attempted"], row["completed"]) for row in rows if row["symbol"] == name]
             assert matches == [(count, count)], (name, matches)
         print(f"{mode}: matched {len(expected)} native observations")
