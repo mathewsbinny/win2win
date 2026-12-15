@@ -410,7 +410,7 @@ outstanding requirement.
 | Snapshot integrity | Addressed | Versioned checksums, image and module binding, and staged validation reject malformed restores. Tests cover legacy formats and state preservation after rejection. |
 | Formatting and static analysis | Addressed | The repository tracks C++ formatting and clang-tidy settings. CMake can enable analysis for the compiler and runtime. |
 | Inconsistent warning controls | Addressed | Compiler and runtime use the same private warning policy, with selected MSVC diagnostics treated as errors. |
-| Heavy implementation headers | Partial | Memory region and snapshot work moved into source files. The minidump writer shares guest x86 context and stack layout helpers without importing the exception dispatcher. Inline hot paths and several private API implementation headers remain. |
+| Heavy implementation headers | Partial | Memory region and snapshot work moved into source files. DbgHelp module enumeration, stack walking, and minidumps compile in a dedicated unit. All 1,514 API registration addresses and signatures matched, and the three authored DbgHelp fixtures passed. Inline hot paths and several private API implementation headers remain. |
 | Mixed line endings | Addressed | Git attributes define normalized text and Windows script checkout behavior. The source policy checks the Git index. |
 | FP generator drift | Addressed | Both generators use shared recipes and ABI wrappers. CI compares MASM, GAS, and dispatch output for both GAS ABIs. |
 | Mixed-language tooling overlap | Addressed | Windows onboarding packages and prefers the Rust validator. CI tests command selection and batch parity. The Python command remains supported for Python-only checkouts. |
