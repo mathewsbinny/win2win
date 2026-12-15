@@ -1,4 +1,5 @@
 #include "win32_crt.hpp"
+#include "win32_crt_stream.hpp"
 #include "process_exceptions.hpp"
 #include "win32_sync.hpp"
 #include "win32_common.hpp"
@@ -59,6 +60,10 @@ void crt_stream_error(Process& process, int error) {
 }
 
 namespace {
+using detail::crt_get_stream_byte;
+using detail::crt_stream;
+using detail::crt_sync_stream_record;
+
 
 #ifdef _WIN32
 HANDLE file_handle(const Win32State::File& f) {
@@ -753,24 +758,6 @@ void crt_write_stream_record(Process& process,U32 token,U32 mode,U32 fd=UINT32_M
     process.memory.store(token+16,fd,32); // _file
 }
 
-void crt_sync_stream_record(Process& process, U32 token, std::FILE* file) {
-    constexpr U32 eof = 0x10, error = 0x20;
-    auto flags = process.memory.load(token + 12, 32) & ~(eof | error);
-    if (std::feof(file)) flags |= eof;
-    if (std::ferror(file)) flags |= error;
-    process.memory.store(token + 12, flags, 32);
-    process.memory.store(token + 4, 0, 32); // _cnt: inline macros use the slow path.
-}
-
-std::FILE* crt_stream(Process& process, U32 token) {
-    const auto& streams = process.state().crt_streams;
-    if (const auto found = streams.find(token); found != streams.end() && found->second.stream)
-        return found->second.stream.get();
-    if (!token) (void)crt_invalid_parameter(process, EINVAL);
-    else crt_stream_error(process, EBADF);
-    return nullptr;
-}
-
 struct CrtStreamMode {
     std::filesystem::path path;
     std::u16string host_mode;
@@ -997,13 +984,6 @@ U32 crt_tell_stream(Process& process, bool extended) {
         }
     }
     return extended ? crt_return_integer64(process, std::uint64_t(position)) : U32(position);
-}
-
-U32 crt_get_stream_byte(Process& process, std::FILE* file) {
-    errno = 0;
-    const int byte = std::fgetc(file);
-    if (byte == EOF && std::ferror(file)) crt_stream_error(process, errno);
-    return U32(byte);
 }
 
 U32 crt_get_stream_line(Process& process) {
@@ -1542,8 +1522,6 @@ U32 crt_print_buffer(Process& process,CrtPrintBuffer mode,bool explicit_list) {
     return U32(output.size());
 }
 
-#include "vc80_scanf.hpp"
-
 U32 crt_print_stream(Process& process,bool standard,bool explicit_list) {
     const U32 token=standard?process.state().crt_iob+crt_file_record_size:arg(process,0);
     auto* file=crt_stream(process,token);
@@ -1641,6 +1619,63 @@ U32 crt_begin_thread(Process& process, bool extended) {
 }
 
 } // namespace
+
+namespace detail {
+
+void crt_sync_stream_record(Process& process, U32 token, std::FILE* file) {
+    constexpr U32 eof = 0x10, error = 0x20;
+    auto flags = process.memory.load(token + 12, 32) & ~(eof | error);
+    if (std::feof(file)) flags |= eof;
+    if (std::ferror(file)) flags |= error;
+    process.memory.store(token + 12, flags, 32);
+    process.memory.store(token + 4, 0, 32); // _cnt: inline macros use the slow path.
+}
+
+std::FILE* crt_stream(Process& process, U32 token) {
+    const auto& streams = process.state().crt_streams;
+    if (const auto found = streams.find(token); found != streams.end() && found->second.stream)
+        return found->second.stream.get();
+    if (!token) (void)crt_invalid_parameter(process, EINVAL);
+    else crt_stream_error(process, EBADF);
+    return nullptr;
+}
+
+U32 crt_get_stream_byte(Process& process, std::FILE* file) {
+    errno = 0;
+    const int byte = std::fgetc(file);
+    if (byte == EOF && std::ferror(file)) crt_stream_error(process, errno);
+    return U32(byte);
+}
+
+#ifdef _WIN32
+std::uint64_t vc80_scan_decimal(Process& process,const std::string& token,bool wide) {
+    // Work only with private host ASCII and a typed scalar scratch.
+    using Float = int (__cdecl*)(float*,const char*,void*);
+    using Double = int (__cdecl*)(double*,const char*,void*);
+    const auto& legacy = legacy_float_runtime();
+    static const auto float_read = legacy.module ?
+        reinterpret_cast<Float>(::GetProcAddress(legacy.module,"_atoflt_l")) : nullptr;
+    static const auto double_read = legacy.module ?
+        reinterpret_cast<Double>(::GetProcAddress(legacy.module,"_atodbl_l")) : nullptr;
+    if (!legacy.locale || !legacy.errno_address || !float_read || !double_read)
+        throw GuestFault(FaultKind::unsupported,process.cpu.eip,"Windows legacy scanf decimal conversion unavailable");
+
+    int& host_errno = *legacy.errno_address();
+    const auto saved_errno = host_errno;
+    if (wide) {
+        double value = 0;
+        (void)double_read(&value, token.c_str(), legacy.locale);
+        host_errno = saved_errno;
+        return std::bit_cast<std::uint64_t>(value);
+    }
+    float value = 0;
+    (void)float_read(&value, token.c_str(), legacy.locale);
+    host_errno = saved_errno;
+    return std::bit_cast<U32>(value);
+}
+#endif
+
+} // namespace detail
 
 #include "msvcp80_istream.hpp"
 #include "guest_spawn.hpp"
@@ -1965,9 +2000,9 @@ void install_crt_module(Process& p, const char* crt_dll) {
     add_wide_print_buffer("_snwprintf_s",4,CrtPrintBuffer::secure_limit,false);
     add_wide_print_buffer("_vsnwprintf_s",5,CrtPrintBuffer::secure_limit,true);
 #ifdef _WIN32
-    p.register_api(crt_dll,"sscanf",2,[](auto& q){return vc80_scan::run(q,false,false);},true);
-    p.register_api(crt_dll,"swscanf",2,[](auto& q){return vc80_scan::run(q,true,false);},true);
-    p.register_api(crt_dll,"fscanf",2,[](auto& q){return vc80_scan::run(q,false,true);},true);
+    p.register_api(crt_dll,"sscanf",2,[](auto& q){return vc80_scanf(q,false,false);},true);
+    p.register_api(crt_dll,"swscanf",2,[](auto& q){return vc80_scanf(q,true,false);},true);
+    p.register_api(crt_dll,"fscanf",2,[](auto& q){return vc80_scanf(q,false,true);},true);
 #endif
     p.register_api(crt_dll,"printf",1,[](auto& q){return crt_print_stream(q,true,false);},true);
     p.register_api(crt_dll,"vprintf",2,[](auto& q){return crt_print_stream(q,true,true);},true);

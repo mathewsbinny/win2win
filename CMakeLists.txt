@@ -188,6 +188,7 @@ target_link_libraries(win2win_guest PUBLIC win2win_core win2win_native PRIVATE T
 if(WIN32)
   target_sources(win2win_guest PRIVATE
     src/runtime/gui_window.cpp
+    src/runtime/win32_crt_scanf.cpp
     src/runtime/gui_user32.cpp
     src/runtime/gui_opengl.cpp
     src/runtime/gui_gdi.cpp

@@ -1,5 +1,28 @@
+#include "win32_crt.hpp"
+#include "win32_crt_stream.hpp"
+
 #ifdef _WIN32
-namespace vc80_scan {
+#include "win32_common.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cerrno>
+#include <cstdio>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+#endif
+
+#ifdef _WIN32
+namespace wr {
+namespace {
+
+using detail::crt_get_stream_byte;
+using detail::crt_stream;
+using detail::crt_sync_stream_record;
+
 constexpr U32 input_limit = 1024 * 1024;
 constexpr int eof = -1;
 enum class Result { matched, mismatch, exhausted, encoding_error };
@@ -214,30 +237,8 @@ Result floating(Input& input, const Field& field, U32 output) {
     }
     if (field.suppressed) return Result::matched;
 
-    // Work only with private host ASCII and a typed scalar scratch.
-    using Float = int (__cdecl*)(float*,const char*,void*);
-    using Double = int (__cdecl*)(double*,const char*,void*);
-    const auto& legacy = legacy_float_runtime();
-    static const auto float_read = legacy.module ?
-        reinterpret_cast<Float>(::GetProcAddress(legacy.module,"_atoflt_l")) : nullptr;
-    static const auto double_read = legacy.module ?
-        reinterpret_cast<Double>(::GetProcAddress(legacy.module,"_atodbl_l")) : nullptr;
-    if (!legacy.locale || !legacy.errno_address || !float_read || !double_read)
-        throw GuestFault(FaultKind::unsupported,input.process.cpu.eip,"Windows legacy scanf decimal conversion unavailable");
-
-    int& host_errno = *legacy.errno_address();
-    const auto saved_errno = host_errno;
-    if (field.wide_scalar) {
-        double value = 0;
-        (void)double_read(&value, token.c_str(), legacy.locale);
-        host_errno = saved_errno;
-        store_scalar(input.process, output, 8, std::bit_cast<std::uint64_t>(value));
-    } else {
-        float value = 0;
-        (void)float_read(&value, token.c_str(), legacy.locale);
-        host_errno = saved_errno;
-        store_scalar(input.process, output, 4, std::bit_cast<U32>(value));
-    }
+    const auto value=detail::vc80_scan_decimal(input.process,token,field.wide_scalar);
+    store_scalar(input.process,output,field.wide_scalar?8u:4u,value);
     return Result::matched;
 }
 
@@ -284,7 +285,9 @@ Result characters(Input& input, const Field& field, U32 output) {
     return Result::matched;
 }
 
-U32 run(Process& process, bool wide, bool stream) {
+} // namespace
+
+U32 vc80_scanf(Process& process, bool wide, bool stream) {
     const auto source = process.argument(0), format_address = process.argument(1);
     const auto narrow_format = wide ? std::string{} : process.read_string(format_address);
     auto format_storage = wide ? process.read_wstring(format_address) : std::u16string{};
@@ -344,5 +347,6 @@ U32 run(Process& process, bool wide, bool stream) {
     input.finish(source);
     return (result==Result::exhausted || result==Result::encoding_error) && !conversions ? UINT32_MAX : assignments;
 }
-}
+
+} // namespace wr
 #endif
