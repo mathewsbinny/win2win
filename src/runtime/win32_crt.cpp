@@ -40,6 +40,24 @@ extern "C" void wr_x87_221_m0(void*, void*, wr::U32*);
 extern "C" void wr_x87_221_m3(void*, void*, wr::U32*);
 
 namespace wr {
+constexpr U32 crt_invalid_parameter_status = 0xc000000du;
+
+U32 crt_invalid_parameter(Process& process, U32 error) {
+    process.memory.store(process.guest_errno_address(), error, 32);
+    if (const U32 handler = process.state().crt_invalid_parameter_handler) {
+        // The release x86 VC80 runtime passes no diagnostic strings.
+        const std::array<U32, 5> arguments{};
+        (void)process.callback(handler, arguments, false);
+    } else {
+        process.exit(crt_invalid_parameter_status, false);
+    }
+    return error;
+}
+
+void crt_stream_error(Process& process, int error) {
+    if (error) process.memory.store(process.guest_errno_address(), U32(error), 32);
+}
+
 namespace {
 
 #ifdef _WIN32
@@ -134,8 +152,6 @@ void refresh_crt_environment(Process& process) {
     process.memory.store(state.crt_environ_data,state.crt_environment_table,32);
     if(prior && prior!=state.crt_environment_table)process.memory.release(prior);
 }
-
-U32 crt_invalid_parameter(Process& process, U32 error);
 
 U32 crt_getenv(Process& process) {
     const auto pointer=arg(process,0);
@@ -254,20 +270,6 @@ U32 change_crt_case(Process& process, unsigned width, bool uppercase) {
         const auto mapped = uppercase ? crt_ascii_upper(value) : crt_ascii_lower(value);
         if (mapped != value) process.memory.store(address, mapped, width);
     }
-}
-
-constexpr U32 crt_invalid_parameter_status = 0xc000000du;
-
-U32 crt_invalid_parameter(Process& process, U32 error) {
-    process.memory.store(process.guest_errno_address(), error, 32);
-    if (const U32 handler = process.state().crt_invalid_parameter_handler) {
-        // The release x86 VC80 runtime passes no diagnostic strings.
-        const std::array<U32, 5> arguments{};
-        (void)process.callback(handler, arguments, false);
-    } else {
-        process.exit(crt_invalid_parameter_status, false);
-    }
-    return error;
 }
 
 void crt_aligned_free(Process& process, U32 pointer) {
@@ -721,15 +723,8 @@ U32 crt_round(Process& process, CrtRound operation) {
     return 0;
 }
 
-void crt_stream_error(Process& process, int error) {
-    if (error) process.memory.store(process.guest_errno_address(), U32(error), 32);
-}
-
 #include "crt_path_compat.hpp"
 
-extern "C" void wr_x87_223_m5(void*,void*,std::uint32_t*);
-#include "crt_time_compat.hpp"
-#include "crt_localtime_compat.hpp"
 #include "crt_find_compat.hpp"
 
 constexpr U32 crt_file_record_size = 32;
@@ -1946,10 +1941,7 @@ void install_crt_module(Process& p, const char* crt_dll) {
 #ifdef _WIN32
     install_crt_descriptor_apis(p);
 #endif
-    crt_calendar::install(p);
-#ifdef _WIN32
-    crt_calendar::install_local(p);
-#endif
+    install_crt_time_apis(p);
     install_crt_error_apis(p);
     const auto add_print_buffer = [&](const char* name,unsigned arguments,CrtPrintBuffer mode,bool list) {
         p.register_api(crt_dll,name,arguments,[mode,list](auto& q) {

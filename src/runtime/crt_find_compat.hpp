@@ -33,9 +33,6 @@ std::int32_t find_time(Process& process,const FILETIME& value) {
         return -1;
     }
 
-    const auto normalize=crt_calendar::local_backend().mktime64;
-    if(!normalize)throw GuestFault(FaultKind::unsupported,process.cpu.eip,
-        "Windows legacy CRT file timestamp conversion unavailable");
     std::tm date{};
     date.tm_sec=fields.wSecond;
     date.tm_min=fields.wMinute;
@@ -44,7 +41,7 @@ std::int32_t find_time(Process& process,const FILETIME& value) {
     date.tm_mon=fields.wMonth-1;
     date.tm_year=fields.wYear-1900;
     date.tm_isdst=-1;
-    return crt_file_time32(process,normalize(&date),fields.wYear);
+    return crt_file_time32(process,crt_normalize_file_time(process,date),fields.wYear);
 }
 
 void write_record(Process& process,U32 output,const WIN32_FIND_DATAW& entry) {
