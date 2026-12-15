@@ -1727,6 +1727,29 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             previous=offset;
         }
     };
+    const auto local_successor_labels=[](std::size_t size,const auto& instruction_at,
+                                         const auto& contains,bool chain_calls) {
+        std::set<Address> labels;
+        const auto add=[&](Address target) {
+            if(contains(target))labels.insert(target);
+        };
+        for(std::size_t n=0;n<size;++n) {
+            const auto& pi=instruction_at(n);
+            if(pi.unsupported)continue;
+            if(pi.flow==Flow::normal || (pi.flow==Flow::call && chain_calls))add(pi.next);
+            if(!pi.target)continue;
+            if(pi.flow==Flow::jump || pi.flow==Flow::call || pi.flow==Flow::conditional)add(*pi.target);
+            if(pi.flow==Flow::conditional)add(pi.next);
+        }
+        return labels;
+    };
+    const auto emit_case_header=[&](std::ostream& out,Address pc,std::size_t index,
+                                    std::string_view byte_table,std::size_t record,bool label) {
+        out<<"case "<<number(pc)<<": ";
+        if(label)out<<label_name(pc)<<": ";
+        out<<"{ guard.before("<<number(pc)<<','<<index<<','<<byte_table<<'+'<<record
+           <<",budget,completed || !run.first_instruction_prepaid);\n";
+    };
     const auto emit_body=[&](std::ostream& out,const PageInsn& instruction) {
         const bool full_cpu=instruction.needs_full_cpu;
         if(full_cpu)out<<"{wr::FullCpuScope _fc(cpu_out,s);auto& s=cpu_out;";
@@ -1788,6 +1811,17 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         out<<"last_pc="<<number(pi.pc)<<";";
         if(contains(target))out<<"if(++completed==limit)return;goto "<<label_name(target)<<"; }\n";
         else out<<"++completed;return; }\n";
+    };
+    const auto emit_common_successor=[&](std::ostream& out,const PageInsn& pi,const auto& contains) {
+        if(pi.unsupported)return false;
+        if(pi.flow==Flow::conditional && pi.target)
+            emit_conditional_branch(out,pi,contains);
+        else if(pi.flow==Flow::normal)
+            emit_fixed_successor(out,pi,pi.next,contains);
+        else if(pi.flow==Flow::jump && pi.target)
+            emit_fixed_successor(out,pi,*pi.target,contains);
+        else return false;
+        return true;
     };
     const auto sanitize_ident=[](const std::string& raw,std::size_t max_len=56)->std::string {
         std::string out;
@@ -1924,21 +1958,9 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                 const std::string_view host_symbol=project_options.guest_symbols
                     ? std::string_view(*host_symbols.insert(sym).first) : std::string_view{};
                 const auto in_fn=[&](Address dst){const auto it=insn_owner.find(dst);return it!=insn_owner.end() && it->second==ea;};
-                std::set<Address> goto_targets;
-                for(const auto* pi:vec) {
-                    if(pi->unsupported)continue;
-                    if(pi->flow==Flow::normal) {
-                        if(in_fn(pi->next))goto_targets.insert(pi->next);
-                    } else if(pi->flow==Flow::jump && pi->target) {
-                        if(in_fn(*pi->target))goto_targets.insert(*pi->target);
-                    } else if(pi->flow==Flow::call) {
-                        if(pi->target && in_fn(*pi->target))goto_targets.insert(*pi->target);
-                        if(in_fn(pi->next))goto_targets.insert(pi->next);
-                    } else if(pi->flow==Flow::conditional && pi->target) {
-                        if(in_fn(*pi->target))goto_targets.insert(*pi->target);
-                        if(in_fn(pi->next))goto_targets.insert(pi->next);
-                    }
-                }
+                const auto instruction_at=[&](std::size_t n)->const PageInsn& {return *vec[n];};
+                const auto goto_targets=local_successor_labels(vec.size(),instruction_at,in_fn,true);
+                const auto byte_table="kBytes_"+sym;
                 const bool compact_verify=!vec.empty() && (vec.back()->pc - ea) < 65536u;
                 std::ostringstream fn_table;
                 std::vector<std::size_t> guard_records;
@@ -1967,20 +1989,11 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                     const auto& pi=*vec[fi];
                     if(project_options.guest_symbols)
                         guest_cases.push_back({pi.pc,host_symbol,std::size_t(src.tellp())});
-                    src<<"case "<<number(pi.pc)<<": ";
-                    if(goto_targets.contains(pi.pc))src<<label_name(pi.pc)<<": ";
-                    src<<"{ guard.before("<<number(pi.pc)<<','<<fi<<",kBytes_"<<sym<<'+'<<guard_records[fi]
-                       <<",budget,completed || !run.first_instruction_prepaid);\n";
-                    emit_straight_run(src,fi,vec.size(),
-                                      [&](std::size_t n)->const PageInsn& {return *vec[n];},in_fn);
+                    emit_case_header(src,pi.pc,fi,byte_table,guard_records[fi],goto_targets.contains(pi.pc));
+                    emit_straight_run(src,fi,vec.size(),instruction_at,in_fn);
                     emit_fused_branch(src,pi,in_fn);
-                    if(!pi.unsupported && pi.flow==Flow::conditional && pi.target) {
-                        emit_conditional_branch(src,pi,in_fn);
-                    } else if(!pi.unsupported && pi.flow==Flow::normal) {
-                        emit_fixed_successor(src,pi,pi.next,in_fn);
-                    } else if(!pi.unsupported && pi.flow==Flow::jump && pi.target) {
-                        emit_fixed_successor(src,pi,*pi.target,in_fn);
-                    } else if(!pi.unsupported && pi.flow==Flow::call && pi.target) {
+                    if(emit_common_successor(src,pi,in_fn))continue;
+                    if(!pi.unsupported && pi.flow==Flow::call && pi.target) {
                         emit_body(src,pi);
                         src<<"last_pc="<<number(pi.pc)<<";if(++completed==limit)return;";
                         const auto callee_it=fn_symbols.find(*pi.target);
@@ -2059,20 +2072,11 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     } else {
     page_files.reserve(page_insns.size());
     for(const auto& [page,insns]:page_insns) {
-        std::set<Address> goto_targets;
-        for(const auto& pi:insns) {
-            if(pi.unsupported)continue;
-            if(pi.flow==Flow::normal) {
-                if(in_page(page,pi.next))goto_targets.insert(pi.next);
-            } else if((pi.flow==Flow::jump || pi.flow==Flow::call) && pi.target) {
-                if(in_page(page,*pi.target))goto_targets.insert(*pi.target);
-            } else if(pi.flow==Flow::conditional && pi.target) {
-                if(in_page(page,*pi.target))goto_targets.insert(*pi.target);
-                if(in_page(page,pi.next))goto_targets.insert(pi.next);
-            }
-        }
         const auto contains=[&](Address target){return in_page(page,target);};
+        const auto instruction_at=[&](std::size_t n)->const PageInsn& {return insns[n];};
+        const auto goto_targets=local_successor_labels(insns.size(),instruction_at,contains,false);
         const auto ptag=std::to_string(page);
+        const auto byte_table="kPageBytes_"+ptag;
         const auto name="code_page_"+ptag;
         const std::string_view host_symbol=project_options.guest_symbols
             ? std::string_view(*host_symbols.insert(name+"_slice").first) : std::string_view{};
@@ -2090,18 +2094,11 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             const auto record=emit_guard_record(page_table,pi,page<<12,table_offset);
             if(project_options.guest_symbols)
                 guest_cases.push_back({pi.pc,host_symbol,std::size_t(body_stream.tellp())});
-            body_stream<<"case "<<number(pi.pc)<<": ";
-            if(goto_targets.contains(pi.pc))body_stream<<label_name(pi.pc)<<": ";
-            body_stream<<"{ guard.before("<<number(pi.pc)<<','<<pi.idx<<",kPageBytes_"<<ptag<<'+'<<record
-                       <<",budget,completed || !run.first_instruction_prepaid);\n";
-            emit_straight_run(body_stream,ii,insns.size(),
-                              [&](std::size_t n)->const PageInsn& {return insns[n];},contains);
+            emit_case_header(body_stream,pi.pc,pi.idx,byte_table,record,goto_targets.contains(pi.pc));
+            emit_straight_run(body_stream,ii,insns.size(),instruction_at,contains);
             emit_fused_branch(body_stream,pi,contains);
-            if(!pi.unsupported && pi.flow==Flow::conditional && pi.target) {
-                emit_conditional_branch(body_stream,pi,contains);
-            } else if(!pi.unsupported && pi.flow==Flow::normal) {
-                emit_fixed_successor(body_stream,pi,pi.next,contains);
-            } else if(!pi.unsupported && (pi.flow==Flow::jump || pi.flow==Flow::call) && pi.target) {
+            if(emit_common_successor(body_stream,pi,contains))continue;
+            if(!pi.unsupported && pi.flow==Flow::call && pi.target) {
                 emit_fixed_successor(body_stream,pi,*pi.target,contains);
             } else {
                 emit_body(body_stream,pi);

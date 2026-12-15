@@ -108,9 +108,10 @@ verification gate.
   aligned entries to justify it. Sparse addresses, interior instruction
   addresses, and allocation failure use the same sorted range lookup.
 
-- Page and function emission share the same conditional branch, fused
-  compare and branch, and fixed successor output. Each mode supplies the
-  addresses it can dispatch locally.
+- Page and function emission share local label selection, instruction case
+  and guard output, and conditional, fused, and fixed successors. Each mode
+  supplies the addresses it can dispatch locally. Function call returns keep
+  their own continuation labels.
 
 - Instruction lowering records when an operation or transfer observer needs
   the full guest CPU state. Page and function emitters use that decision
@@ -377,7 +378,7 @@ outstanding requirement.
 | x64 host requirement | Open | The native build requires x64. A portable floating-point backend and ARM64 validation remain future work. |
 | Oversized implementation files | Partial | Process loading, threads, snapshots, and memory regions have separate owners. Heuristic seed scanning and protected trial decoding also have a dedicated compiler unit. Core analysis, lifting, and API implementation still have large concentrations. |
 | Text-based instruction lifting | Partial | Instructions carry state and fault effects, and source positions come from emission. C++ lowering still uses source strings. |
-| Duplicate emission paths | Partial | Page and function emission share branch and successor output. Mode-specific paths still need separate coverage and consolidation. |
+| Duplicate emission paths | Partial | Page and function emission share label selection, instruction case and guard output, and branch and fixed successors. Mode-specific call and dispatch paths remain separate. |
 | Per-site and per-function generated TLS | Addressed | Indirect dispatch uses one bounded thread-local cache at the dispatcher. The frontend checks the emitted storage count. Guard bookkeeping uses shared runtime support. |
 | Fast x87 precision and cost | Partial | Verified inline paths preserve extended values and use native helpers for the remaining cases. Stack representation and performance work remain open. |
 | Hardware-fault unwind cost | Partial | Matched MSVC fixture builds quantify code and exception-directory growth. The arena translator now attributes nested and concurrent faults correctly and restores the prior thread handler. Generated BFBC2 runtime cost remains unmeasured. |
