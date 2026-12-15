@@ -193,18 +193,28 @@ def ordered_copy_replay(operations, call):
     return replay
 
 
+def fixed_data_operands(routines, *, include_published_pointers=False):
+    operands = [routine["operand"] for routine in routines if routine["kind"] in FIXED_ADDRESS_KINDS]
+    operands.extend(op for routine in routines if routine["kind"] == FIXED_STACK_STORE_KIND
+                    for op in routine["operand"]["operations"] if "store" in op)
+    if include_published_pointers:
+        operands.extend(item for routine in routines if routine["kind"] in (ARGUMENT_INIT_KIND, RECEIVER_FIELDS_INIT_KIND)
+                        for item in routine["operand"]["fixed_data_operands"])
+    return operands
+
+
+def validate_fixed_fixture_base(base):
+    if not 0x10000 <= base < 0x80000000 or base % 0x10000:
+        raise ValueError("the fixed-data fixture base must be a 64 KiB-aligned Win32 image address")
+
+
 def emit(out, routines, digest, *, fixed_data_fixture_base=None):
     declarations = ['#pragma once', '#include <cstdint>', '']
     bodies = ['#include "leaves.hpp"', '#include <cstring>', '']
-    fixed_operands = [routine["operand"] for routine in routines if routine["kind"] in FIXED_ADDRESS_KINDS]
-    fixed_operands.extend(op for routine in routines if routine["kind"] == FIXED_STACK_STORE_KIND
-                          for op in routine["operand"]["operations"] if "store" in op)
+    fixed_operands = fixed_data_operands(routines, include_published_pointers=fixed_data_fixture_base is not None)
     fixture_storage = []
     if fixed_data_fixture_base is not None:
-        fixed_operands.extend(item for routine in routines if routine["kind"] in (ARGUMENT_INIT_KIND, RECEIVER_FIELDS_INIT_KIND)
-                              for item in routine["operand"]["fixed_data_operands"])
-        if not 0x10000 <= fixed_data_fixture_base < 0x80000000 or fixed_data_fixture_base % 0x10000:
-            raise ValueError("the fixed-data fixture base must be a 64 KiB-aligned Win32 image address")
+        validate_fixed_fixture_base(fixed_data_fixture_base)
         if not fixed_operands or fixed_data_fixture_base >= min(op["target_va"] for op in fixed_operands):
             raise ValueError("the fixed-data fixture base must precede its absolute data targets")
         limit = max(op["target_va"] + op["width"] for op in fixed_operands)

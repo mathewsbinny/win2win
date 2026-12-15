@@ -15,11 +15,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/source-recon
 from capstone import CS_ARCH_X86, CS_MODE_32, Cs
 
 import assemble_recovered_project as composition
+import plan_image as source_planner
 
 from audit_trial_frontier import (UNKNOWN, attribute_blockers, explicit_return_targets, infer_flags, reach,
                                   return_slot_prefix, transfer)
 from audit_graph_index import audit as audit_graph_index, open_priority
-from fixtures import make_pe
+from fixtures import make_pe, put16
 from reconstruction_cache import digest
 from checkpoint_receipts import extend_interleaved_order, load_module_receipts, verified_initializer_prefix
 from checkpoint_recipe import (OPTIONAL_COMPOSITION_PATHS, OPTIONAL_RECIPE_PATHS,
@@ -84,6 +85,47 @@ def check_composition_arguments():
         else:
             raise AssertionError("assembly accepted a missing entry source")
         assert not out.exists()
+
+
+
+def check_fixed_batch_replay():
+    with TemporaryDirectory(prefix="w2w-fixed-replay-") as tmp:
+        work = Path(tmp)
+        image = work / "fixture.exe"
+        data = make_pe(bytes.fromhex("a100204000 c3 b801000000 c3"))
+        put16(data, 0x96, 0x103)  # Relocation-stripped PE with a readable data section.
+        image.write_bytes(data)
+        index = work / "functions.json"
+        index.write_text(json.dumps({
+            "schema": "win2win.function-index.v1", "image_sha256": digest(image),
+            "preferred_image_base": 0x400000, "image_size": 0x3000, "function_count": 2,
+            "functions": [{"rva": rva, "preferred_va": 0x400000 + rva, "translation_status": "admitted"}
+                          for rva in (0x1000, 0x1006)],
+        }), encoding="utf-8")
+        out = work / "out"
+        args = ["plan_image.py", "--input", str(image), "--index", str(index), "--out", str(out),
+                "--batch-size", "1", "--allow-fixed-addresses", "--fixed-data-fixture-base", "0x400000"]
+        with patch.object(sys, "argv", args):
+            source_planner.main()
+        result = json.loads((out / "source-plan.json").read_bytes())
+        fixed, ordinary = result["batches"]
+        assert fixed["fixed_data_fixture_base"] == 0x400000
+        assert "fixed_data_fixture_base" not in ordinary
+        manifest = json.loads((out / fixed["project"] / "source-manifest.json").read_bytes())
+        assert manifest["fixed_data_fixture_base"] == 0x400000
+
+        for batch in (fixed, ordinary):
+            (out / batch["project"] / "byte-comparison.json").write_text(
+                '{"exact": 1, "different": 0, "unresolved": 0}', encoding="utf-8")
+            with patch.object(source_planner.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                source_planner.verify_replay_batch(batch, out, image)
+            build, comparison = (call.args[0] for call in run.call_args_list)
+            if batch is fixed:
+                assert build[-2:] == ["--fixed-base", "0x400000"]
+            else:
+                assert "--fixed-base" not in build
+            assert "--fixed-base" not in comparison
 
 
 def check_receipts():
@@ -413,6 +455,7 @@ def main():
         parser.error("CTest is required")
     check_recipe()
     check_composition_arguments()
+    check_fixed_batch_replay()
     check_receipts()
     check_initializer_order()
     check_cache_dependencies()

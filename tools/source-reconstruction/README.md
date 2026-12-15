@@ -60,6 +60,14 @@ python -B "$tools/plan_image.py" --input $game --index $index --graph-pcs $pcs -
 
 Both graph arguments may be omitted when the index is the available evidence. With `--batch-size`, the planner emits a separate replay project for each batch of source-ready leaves. Each project contains C++, a replay driver and a manifest for `build_win32.py --map` and `compare_bytes.py`. The `source-plan.json` report accounts for the supplied index. Source-ready status means the exporter recognizes the routine and the supplied evidence supports its boundaries. Byte identity is established by building and checking each linked body.
 
+For fixed-address leaves from a relocation-stripped image, pass
+`--allow-fixed-addresses --fixed-data-fixture-base 0x400000` with
+`--batch-size`. Choose a 64 KiB-aligned fixture base below the original data
+targets. The planner records the base only for batches that use absolute
+data addresses, and `--verify-linked` links those fixtures at that base.
+For a manual build, pass the recorded base to `build_win32.py --fixed-base`.
+Check each replay's output separately for behavioral evidence.
+
 Unsupported instruction sequences, unadmitted entries and overlapping entries remain visible in the plan. The plan's entry point and PE directories identify integration work beyond routine recovery, including imports, relocations, initialized data and startup. The generated projects are batch replay executables.
 
 

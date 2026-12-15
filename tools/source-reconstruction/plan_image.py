@@ -15,7 +15,7 @@ import sys
 import pefile
 
 from export_leaf import recover
-from leaf_emit import emit
+from leaf_emit import emit, fixed_data_operands, validate_fixed_fixture_base
 
 
 def load_pcs(path, expected_hash):
@@ -138,6 +138,8 @@ def verify_replay_batch(batch, output, original):
     build = [sys.executable, "-B", str(tools / "build_win32.py"),
              str(project / "leaves.cpp"), str(project / "main.cpp"),
              "--out", str(rebuilt), "--map", "--deterministic"]
+    if "fixed_data_fixture_base" in batch:
+        build.extend(("--fixed-base", hex(batch["fixed_data_fixture_base"])))
     compare = [sys.executable, "-B", str(tools / "compare_bytes.py"), "--original", str(original),
                "--rebuilt", str(rebuilt), "--manifest", str(project / "source-manifest.json"),
                "--map", str(rebuilt.with_suffix(".map")), "--out", str(report)]
@@ -186,6 +188,8 @@ def main():
                         help="reuse a merged body ledger and omit those entries from new replay projects")
     parser.add_argument("--allow-fixed-addresses", action="store_true",
                         help="include opt-in fixed-address leaves from relocation-stripped input images")
+    parser.add_argument("--fixed-data-fixture-base", type=lambda value: int(value, 0),
+                        help="map fixed-address replay data in batches that use absolute operands")
     parser.add_argument("--out", required=True, type=Path, help="new output directory")
     parser.add_argument("--batch-size", type=int, default=0,
                         help="emit Win32 replay projects for source-ready leaves in batches of this size")
@@ -200,7 +204,12 @@ def main():
         parser.error("--batch-size must be between 0 and 256")
     if args.verify_linked and not args.batch_size:
         parser.error("--verify-linked requires --batch-size")
+    fixture_base = args.fixed_data_fixture_base
+    if fixture_base is not None and (not args.allow_fixed_addresses or not args.batch_size):
+        parser.error("--fixed-data-fixture-base requires --allow-fixed-addresses and --batch-size")
     try:
+        if fixture_base is not None:
+            validate_fixed_fixture_base(fixture_base)
         image, index_input = args.input.read_bytes(), args.index.read_bytes()
         image_hash = hashlib.sha256(image).hexdigest()
         index_hash = hashlib.sha256(index_input).hexdigest()
@@ -216,14 +225,21 @@ def main():
             layout = image_layout(pe)
             dispositions, candidates = plan(pe, functions, pcs, verified=verified,
                                             allow_fixed_addresses=args.allow_fixed_addresses)
+        if fixture_base is not None and any(op["target_va"] <= fixture_base for op in
+                                           fixed_data_operands(candidates, include_published_pointers=True)):
+            raise ValueError("the fixed-data fixture base must precede its absolute data targets")
         args.out.mkdir(parents=True, exist_ok=False)
         batches = []
         if args.batch_size:
             for offset in range(0, len(candidates), args.batch_size):
                 name = f"leaves-{len(batches) + 1:04d}"
                 batch = candidates[offset:offset + args.batch_size]
-                emit(args.out / name, batch, image_hash)
-                batches.append({"project": name, "routines": len(batch)})
+                project = {"project": name, "routines": len(batch)}
+                if fixture_base is not None and fixed_data_operands(batch, include_published_pointers=True):
+                    project["fixed_data_fixture_base"] = fixture_base
+                emit(args.out / name, batch, image_hash,
+                     fixed_data_fixture_base=project.get("fixed_data_fixture_base"))
+                batches.append(project)
         counts = dict(Counter(row["source_status"] for row in dispositions))
         report = {"schema": "win2win.win32-source-plan.v1", "image_sha256": image_hash,
                   "index_sha256": index_hash,

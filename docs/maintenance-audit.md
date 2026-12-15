@@ -76,7 +76,12 @@ verification gate.
   routines and writes their C++, replay driver, and manifest.
   The before-and-after emission check covered 14,078 entries in the pinned
   BFBC2 body ledger. It produced identical files for 13,778 routines and
-  preserved the generic exporter's disposition for the other 300.
+  preserved the default exporter's fixed-address opt-in requirement for 300.
+  The batch planner now links opt-in fixtures at their declared base. All 300
+  fixed-address bodies matched exactly, with no relocation differences.
+  Another 30 source-ready routines outside the prior ledger matched linked
+  bytes and behavior. The updated 98,358-row index has 14,108 verified bodies
+  and no pending entries supported by the current generic leaf exporter.
   A rebuilt 28-function cohort matched function bytes, relocation records,
   and offline behavior. The authored matching PE also remained byte-identical.
 
@@ -238,9 +243,9 @@ outstanding requirement.
 2. **Extend Win32 exporter coverage through the separated decoder and emitter.**
    Keep decoder priority explicit as new instruction families are added.
    Use the authored matching fixture and pinned body ledger to catch changes
-   in encoding, relocation handling, and source admission. Track the 300
-   pinned ledger entries outside the generic leaf exporter when comparing it
-   with specialized reconstruction tools.
+   in encoding, relocation handling, and source admission. The current
+   exporter has verified its remaining source-ready entries. Further coverage
+   depends on supported instruction and control-flow evidence.
 3. **Reduce runtime concentration at existing API boundaries.** Focus first
    on process loader, thread lifecycle and exception dispatch ownership in
    `src/runtime/process.cpp`, then on analysis-versus-emission helpers in
