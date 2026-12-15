@@ -211,6 +211,15 @@ verification gate.
   Both translated modes of the CRT and TLS fixture now complete
   `AreFileApisANSI` and reach `InterlockedFlushSList`.
 
+- The Win32 SLIST push, pop, flush, front, and depth APIs use the guest
+  eight-byte header. Header updates are interlocked and preserve the upper
+  word observed in native WoW64 exports. The PE32 fixture checks empty and
+  nonempty removal, returned entries and links, and a flush after four
+  publishers contribute 64 distinct entries.
+  Both translated modes of the larger CRT and TLS fixture pass the flush
+  during DLL teardown and reach a previously untranslated callback at
+  `0x08002560` when `FlsFree` releases the slot.
+
 - Guest threads have FLS slots with cleanup on explicit free, worker exit,
   and process exit. Native Windows observations place FLS cleanup before
   PE TLS callbacks and DllMain detach. The compiler discovers literal FLS

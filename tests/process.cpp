@@ -1758,6 +1758,32 @@ try{
         CHECK(call(modules,"GetModuleFileNameW",{0x12340000u,output,2})==0);
         CHECK(modules.last_error==126 && modules.memory.load(output,32)==0xa5a50000u);
     }
+    {
+        const auto storage=p.allocate_bytes(32);
+        const auto head=storage+8, a=storage+16, b=storage+24;
+        constexpr wr::U32 tag=0x34120000;
+        p.memory.fill(storage,32,0xa5);
+        call(p,"InitializeSListHead",{head});
+        p.memory.store(head+4,tag,32);
+        const auto first=p.resolve("ntdll.dll","RtlFirstEntrySList",false);
+        CHECK(first!=0);
+        const std::array<wr::U32,1> args{head};
+        p.set_error(123);
+        CHECK(call(p,"InterlockedPushEntrySList",{head,a})==0);
+        CHECK(call(p,"InterlockedPushEntrySList",{head,b})==a);
+        CHECK(p.callback(first,args)==b);
+        CHECK(call(p,"QueryDepthSList",{head})==2);
+        CHECK(p.memory.load(head+4,32)==(tag|2) && p.memory.load(b,32)==a);
+        CHECK(call(p,"InterlockedPopEntrySList",{head})==b);
+        CHECK(p.memory.load(b,32)==a && p.memory.load(head+4,32)==(tag|1));
+        CHECK(call(p,"InterlockedFlushSList",{head})==a);
+        CHECK(call(p,"InterlockedFlushSList",{head})==0);
+        CHECK(call(p,"InterlockedPopEntrySList",{head})==0);
+        CHECK(p.callback(first,args)==0 && call(p,"QueryDepthSList",{head})==0);
+        CHECK(p.last_error==123 && p.memory.load(head+4,32)==tag);
+        CHECK(p.memory.load(storage+4,32)==0xa5a5a5a5u);
+        CHECK(p.memory.load(b+4,32)==0xa5a5a5a5u);
+    }
     auto cs=p.allocate_bytes(24);call(p,"InitializeCriticalSection",{cs});call(p,"EnterCriticalSection",{cs});call(p,"EnterCriticalSection",{cs});CHECK(p.memory.load(cs+8,32)==2);call(p,"LeaveCriticalSection",{cs});call(p,"LeaveCriticalSection",{cs});CHECK(p.memory.load(cs+4,32)==0xffffffffu);call(p,"DeleteCriticalSection",{cs});
     {
         wr::Process locks(step);

@@ -726,11 +726,11 @@ private:
         std::uint8_t* base;
     };
 
-    std::uint8_t* flat_atomic_address(std::uint8_t* base,U32 address,unsigned bytes) {
+    std::uint8_t* flat_atomic_address(std::uint8_t* base,U32 address,unsigned bytes,unsigned access=Read|Write) {
         if(!multithreaded_ || !base || (address&(bytes-1)))return nullptr;
         const auto perm=std::atomic_ref<std::uint8_t>(flat_perms_[address>>12]).load(std::memory_order_acquire);
-        if((perm&(Read|Write))!=(Read|Write))return nullptr;
-        if(perm&Execute)bump_exec_epoch();
+        if((perm&access)!=access)return nullptr;
+        if((access&Write) && (perm&Execute))bump_exec_epoch();
         return base+address;
     }
 
@@ -772,6 +772,16 @@ public:
         expected=cur;
         return false;
     }
+    std::uint64_t atomic_load64(U32 a) {
+        const FlatAtomicAccess arena(*this);
+        if(auto* ptr=flat_atomic_address(arena.base,a,8,Read)) {
+            return std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(ptr)).load(std::memory_order_acquire);
+        }
+        auto guard=lock();
+        check(a,8,Read);
+        return std::uint64_t(load(a,32))|(std::uint64_t(load(a+4,32))<<32);
+    }
+
     bool atomic_cmpxchg64(U32 a,std::uint64_t& expected,std::uint64_t desired) {
         const FlatAtomicAccess arena(*this);
         if(auto* ptr=flat_atomic_address(arena.base,a,8)) {

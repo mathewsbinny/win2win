@@ -788,6 +788,53 @@ void install_slist_initializers(Process& p) {
     p.register_api("ntdll.dll","RtlInitializeSListHead",1,initialize);
 }
 
+namespace {
+// A PE32 header stores a 32-bit first entry and a 16-bit depth. Native
+// WoW64 exports preserve the upper 16 bits across these operations.
+constexpr std::uint64_t slist_header(std::uint64_t current,U32 first,std::uint16_t depth) {
+    return (current & 0xffff000000000000ull) | (std::uint64_t(depth)<<32) | first;
+}
+
+U32 slist_push(Process& p) {
+    const auto head=arg(p,0), entry=arg(p,1);
+    auto current=p.memory.atomic_load64(head);
+    for (;;) {
+        const auto first=U32(current);
+        p.memory.store(entry,first,32);
+        const auto updated=slist_header(current,entry,std::uint16_t((current>>32)+1));
+        if (p.memory.atomic_cmpxchg64(head,current,updated)) return first;
+    }
+}
+
+U32 slist_remove(Process& p,bool flush) {
+    const auto head=arg(p,0);
+    auto current=p.memory.atomic_load64(head);
+    while (const auto first=U32(current)) {
+        const auto next=flush?0u:p.memory.load(first,32);
+        const auto depth=flush?std::uint16_t{0}:std::uint16_t((current>>32)-1);
+        if (p.memory.atomic_cmpxchg64(head,current,slist_header(current,next,depth))) return first;
+    }
+    return 0;
+}
+} // namespace
+
+void install_slist_operations(Process& p) {
+    const auto pop=[](Process& q){return slist_remove(q,false);};
+    const auto flush=[](Process& q){return slist_remove(q,true);};
+    const auto depth=[](Process& q){return U32(std::uint16_t(q.memory.atomic_load64(arg(q,0))>>32));};
+    kernel(p,"InterlockedPushEntrySList",2,slist_push);
+    kernel(p,"InterlockedPopEntrySList",1,pop);
+    kernel(p,"InterlockedFlushSList",1,flush);
+    kernel(p,"QueryDepthSList",1,depth);
+    p.register_api("ntdll.dll","RtlInterlockedPushEntrySList",2,slist_push);
+    p.register_api("ntdll.dll","RtlInterlockedPopEntrySList",1,pop);
+    p.register_api("ntdll.dll","RtlInterlockedFlushSList",1,flush);
+    p.register_api("ntdll.dll","RtlQueryDepthSList",1,depth);
+    p.register_api("ntdll.dll","RtlFirstEntrySList",1,[](Process& q){
+        return U32(q.memory.atomic_load64(arg(q,0)));
+    });
+}
+
 void install_sync_apis(Process& p) {
     kernel(p,"InitializeCriticalSection",1,[](auto& q){initialize_critical_section(q,arg(q,0));return 0u;});
     kernel(p,"InitializeCriticalSectionAndSpinCount",2,[](auto& q){
