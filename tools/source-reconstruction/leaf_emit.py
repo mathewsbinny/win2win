@@ -30,6 +30,7 @@ from leaf_decode import (
     POINTER_PUBLICATION_KIND,
     REALIGNED_X87_COPY_KIND,
     RECEIVER_BIT_SELECT_KIND,
+    RECEIVER_BYTE_BIT_KIND,
     RECEIVER_COMPARE_KIND,
     RECEIVER_DIRTY_STATE_KIND,
     RECEIVER_FIELDS_INIT_KIND,
@@ -1319,6 +1320,15 @@ def emit(out, routines, digest, *, fixed_data_fixture_base=None):
             parameters.append("std::uint32_t value")
             arguments.append("field")
             body = ["    return value;"]
+        elif kind == RECEIVER_BYTE_BIT_KIND:
+            offset = operand["offset"]
+            parameters.append("const void* context")
+            arguments.append(f"storage + {max(-offset, 0)}")
+            replay_fits = abs(offset) <= 65536
+            replay_setup = [
+                f"        std::uint8_t storage[{abs(offset) + 1}]{{}};",
+                f"        storage[{max(offset, 0)}] = static_cast<std::uint8_t>(field);",
+            ]
         elif kind in FIELD_TYPES:
             scalar_type, width = FIELD_TYPES[kind]
             parameters.append("const void* context")
@@ -1363,6 +1373,8 @@ def emit(out, routines, digest, *, fixed_data_fixture_base=None):
                 instructions = ["        push ebp", f"        _emit 0x{frame[:2]}  // mov ebp, esp",
                                 f"        _emit 0x{frame[2:]}", f"        _emit 0x{opcode}  // xor al, al",
                                 "        _emit 0xc0", "        pop ebp"]
+            elif kind == RECEIVER_BYTE_BIT_KIND:
+                instructions = [f"        _emit {byte:#x}" for byte in bytes.fromhex(routine["x86_bytes"])[:-1]]
             else:
                 instructions = [f"        mov al, byte ptr [ecx{operand:+d}]"]
             ret = "        _emit 0xc3" if routine["x86_bytes"].endswith("c3") else f"        ret {routine['stack_bytes']}"
@@ -1395,6 +1407,13 @@ def emit(out, routines, digest, *, fixed_data_fixture_base=None):
         elif not replay_fits or ((kind in FIELD_TYPES or kind == "store_stack_value_to_field")
                                  and abs(operand) > 65536):
             case = ["        return 3;"]  # The exported function still accepts caller-supplied storage.
+        elif kind == RECEIVER_BYTE_BIT_KIND:
+            case = [
+                *replay_setup,
+                f"        const auto result = {call};",
+                f"        if (result != ((field >> {operand['shift']}) & 1u)) return 3;",
+                "        return print_result(result);",
+            ]
         elif kind == NARROW_POINTER_LOAD_KIND and operand["mode"] == "partial":
             case = [
                 *replay_setup,

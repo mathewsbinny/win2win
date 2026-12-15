@@ -21,9 +21,9 @@ import pefile
 from audit_trial_frontier import (UNKNOWN, attribute_blockers, explicit_return_targets, infer_flags, reach,
                                   return_slot_prefix, transfer)
 from audit_graph_index import audit as audit_graph_index, open_priority
-from fixtures import make_pe, put16
+from fixtures import make_pe, put16, put32
 from export_leaf import recover
-from leaf_decode import FRAMED_SSE_SHUFFLE_KIND, ORDERED_DWORD_SWAP_KIND
+from leaf_decode import FRAMED_SSE_SHUFFLE_KIND, ORDERED_DWORD_SWAP_KIND, RECEIVER_BYTE_BIT_KIND
 from reconstruction_cache import digest
 from checkpoint_receipts import extend_interleaved_order, load_module_receipts, verified_initializer_prefix
 from checkpoint_sources import emit_verified_sources
@@ -186,6 +186,45 @@ def check_framed_shuffle_recovery():
             assert "unsupported leaf instruction sequence" in str(error)
         else:
             raise AssertionError("a second XMM input needs its own calling convention evidence")
+
+
+def check_receiver_byte_bit_recovery():
+    cases = (
+        ("8a41f8 2401 c3", -8, 0),
+        ("8a01 d0e8 2401 c3", 0, 1),
+        ("8a8180010000 c0e807 2401 c3", 384, 7),
+    )
+    for text, offset, position in cases:
+        body = bytes.fromhex(text)
+        with pefile.PE(data=make_pe(body), fast_load=True) as image:
+            result = recover(image, 0x401000)
+        assert result["kind"] == RECEIVER_BYTE_BIT_KIND
+        assert result["operand"] == {"offset": offset, "shift": position}
+        assert result["x86_bytes"] == body.hex()
+        assert result["stack_bytes"] == 0 and result["return_va"] == 0x401000 + len(body) - 1
+
+    for malformed in ("8a09 2401 c3", "8a01 c0e808 2401 c3", "8a01 2403 c3", "8a01 2401 c20400"):
+        with pefile.PE(data=make_pe(bytes.fromhex(malformed)), fast_load=True) as image:
+            try:
+                result = recover(image, 0x401000)
+            except ValueError:
+                pass
+            else:
+                assert result["kind"] != RECEIVER_BYTE_BIT_KIND
+
+    # A relocation starting just before the first instruction still intersects it.
+    data = pack("<IIHH", 0x1000, 12, 0x3002, 0)
+    raw = make_pe(b"\x90" * 4 + bytes.fromhex(cases[2][0]), data)
+    directory = 0x98 + 96 + 5 * 8
+    put32(raw, directory, 0x2000)
+    put32(raw, directory + 4, len(data))
+    with pefile.PE(data=raw, fast_load=True) as image:
+        try:
+            recover(image, 0x401004, allow_fixed_addresses=True)
+        except ValueError as error:
+            assert "intersects a base relocation" in str(error)
+        else:
+            raise AssertionError("receiver bit read accepted an overlapping relocation")
 
 
 def check_fixed_batch_replay():
@@ -559,6 +598,7 @@ def main():
     check_fixed_batch_replay()
     check_ordered_swap_recovery()
     check_framed_shuffle_recovery()
+    check_receiver_byte_bit_recovery()
     check_receipts()
     check_initializer_order()
     check_cache_dependencies()

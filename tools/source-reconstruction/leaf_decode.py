@@ -85,7 +85,8 @@ STATE_LEAF_KINDS = {"atomic_increment_field", "test_field_zero"}
 IMMEDIATE_STORE_KINDS = {"store_immediate_field", "store_immediate_return_receiver", "store_immediate_stack_pointer"}
 POINTER_KINDS = {"field_address", "dereference_stack_pointer", "dereference_field_pointer"}
 SUBTRACT_SHIFT_KINDS = {"subtract_shift_stack", "subtract_shift_fields"}
-BYTE_RESULT_KINDS = {"constant_low8", "zero_low8", "field_low8", FRAME_ZERO_LOW8_KIND}
+RECEIVER_BYTE_BIT_KIND = "read_receiver_byte_bit"
+BYTE_RESULT_KINDS = {"constant_low8", "zero_low8", "field_low8", FRAME_ZERO_LOW8_KIND, RECEIVER_BYTE_BIT_KIND}
 FIELD_TYPES = {
     "field_low8": ("std::uint8_t", 1),
     "field": ("std::uint32_t", 4),
@@ -141,6 +142,26 @@ def decode_base_displacement(code, position, opcode, base):
         return None
     end = position + 2 + width
     return int.from_bytes(code[position + 2:end], "little", signed=True), end
+
+
+def decode_receiver_byte_bit_leaf(code):
+    load = decode_base_displacement(code, 0, 0x8a, 1)
+    if load is None:
+        return None
+    displacement, position = load
+    shift = 0
+    if code.startswith(b"\xd0\xe8", position):
+        shift = 1
+        position += 2
+    elif code.startswith(b"\xc0\xe8", position):
+        if len(code) <= position + 2 or not 1 <= code[position + 2] <= 7:
+            return None
+        shift = code[position + 2]
+        position += 3
+    if not code.startswith(b"\x24\x01\xc3", position):
+        return None
+    operand = {"offset": displacement, "shift": shift}
+    return RECEIVER_BYTE_BIT_KIND, operand, code[:position + 3], 0
 
 
 def decode_subtract_shift_leaf(code):
@@ -1936,8 +1957,8 @@ def decode_source_leaf(code):
     x87 = decode_x87_load_leaf(code)
     if x87 is not None:
         return x87
-    for decoder in (decode_ordered_dword_swap_leaf, decode_stack_transfer_leaf, decode_stack_sse_copy_leaf,
-                    decode_scaled_update_leaf,
+    for decoder in (decode_receiver_byte_bit_leaf, decode_ordered_dword_swap_leaf,
+                    decode_stack_transfer_leaf, decode_stack_sse_copy_leaf, decode_scaled_update_leaf,
                     decode_stack_pointer_add_leaf,
                     decode_scaled_receiver_add_leaf, decode_scalar_add_leaf):
         scalar=decoder(code)

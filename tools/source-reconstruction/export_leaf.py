@@ -48,6 +48,7 @@ from leaf_decode import (
     REALIGNED_X87_COPY_READ_LIMIT,
     RECEIVER_BIT_SELECT_KIND,
     RECEIVER_BIT_SELECT_READ_LIMIT,
+    RECEIVER_BYTE_BIT_KIND,
     RECEIVER_COMPARE_KIND,
     RECEIVER_COMPARE_READ_LIMIT,
     RECEIVER_DIRTY_STATE_KIND,
@@ -214,7 +215,8 @@ def recover(pe, entry, *, allow_fixed_addresses=False):
                 NULL_GUARDED_POINTER_KIND, REPEATED_FILL_KIND, RECEIVER_COMPARE_KIND, RECIPROCAL_DIFFERENCE_KIND,
                 ORDERED_RECEIVER_COPY_KIND, FRAMED_SSE_TRANSFER_KIND, FRAMED_SSE_SHUFFLE_KIND,
                 REALIGNED_X87_COPY_KIND, RECEIVER_BIT_SELECT_KIND,
-                RECEIVER_MASKED_LOAD_KIND, RECEIVER_DIRTY_STATE_KIND, STACK_BOOL_KIND, ORDERED_STACK_RECEIVER_KIND):
+                RECEIVER_MASKED_LOAD_KIND, RECEIVER_DIRTY_STATE_KIND, RECEIVER_BYTE_BIT_KIND,
+                STACK_BOOL_KIND, ORDERED_STACK_RECEIVER_KIND):
         sites = relocation_sites(pe)
         rva = entry - pe.OPTIONAL_HEADER.ImageBase
         extends_before_entry = kind in (INDEXED_RECEIVER_KIND, STACK_DWORD_COPY_KIND, INTERLEAVED_PAIR_KIND,
@@ -228,7 +230,7 @@ def recover(pe, entry, *, allow_fixed_addresses=False):
                                           FRAMED_SSE_TRANSFER_KIND, FRAMED_SSE_SHUFFLE_KIND,
                                           REALIGNED_X87_COPY_KIND, RECEIVER_BIT_SELECT_KIND,
                                           RECEIVER_MASKED_LOAD_KIND, RECEIVER_DIRTY_STATE_KIND,
-                                          STACK_BOOL_KIND, ORDERED_STACK_RECEIVER_KIND)
+                                          RECEIVER_BYTE_BIT_KIND, STACK_BOOL_KIND, ORDERED_STACK_RECEIVER_KIND)
         position = bisect_left(sites, rva - 3 if extends_before_entry else rva)
         if position < len(sites) and sites[position] < rva + len(code):
             raise ValueError(f"{entry:#x}: scalar leaf intersects a base relocation")
