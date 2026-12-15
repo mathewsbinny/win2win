@@ -886,7 +886,7 @@ unsigned Process::step_guest(std::optional<U32>& previous_pc,const char* failure
         record_slice();
         const auto fault_pc=(hot.completed || slice.completed)?cpu.eip:pc;
         auto& thread=*guest_thread_settings(0xfffffffeu);
-        if (!try_dispatch_stack_overflow(*this, fault, fault_pc, thread)) {
+        if (!try_dispatch_guest_fault(*this, fault, fault_pc, thread)) {
             if(options.crash_context)record_fault(fault);
             throw;
         }

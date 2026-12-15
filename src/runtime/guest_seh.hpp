@@ -144,7 +144,7 @@ bool call_vectored(Process& process, Win32State::VectoredHandlers& handlers,U32 
 
 U32 resume_exception(Process& process,const Cpu& saved,const Context& original,U32 context_address,
                      Stack active_stack,U32 initial_frame,U32 flags,bool software) {
-    if (!software || (flags&noncontinuable))
+    if (flags&noncontinuable)
         fault(process,"attempted to continue a noncontinuable exception");
     Context edited{};
     auto& memory=process.memory;
@@ -164,8 +164,10 @@ U32 resume_exception(Process& process,const Cpu& saved,const Context& original,U
     const bool moved_pc=edited[46]!=original[46], moved_stack=edited[49]!=original[49];
     if (moved_pc || moved_stack) {
         auto pc=edited[46], esp=edited[49];
-        if (!moved_pc) pc=memory.load(saved.r[ESP],32);
-        if (!moved_stack) esp=saved.r[ESP]+20; // Return address and four RaiseException arguments.
+        if (software) {
+            if (!moved_pc) pc=memory.load(saved.r[ESP],32);
+            if (!moved_stack) esp=saved.r[ESP]+20; // Return address and four RaiseException arguments.
+        }
         if (!active_stack.includes(esp,0))
             fault(process,"modified continuation context or registration chain");
         try {
@@ -173,7 +175,11 @@ U32 resume_exception(Process& process,const Cpu& saved,const Context& original,U
         } catch(const GuestFault&) {
             fault(process,"modified continuation context or registration chain");
         }
-        process.redirect_api_return(pc,esp);
+        if (software) process.redirect_api_return(pc,esp);
+        else {
+            process.cpu.eip=pc;
+            process.cpu.r[ESP]=esp;
+        }
     }
     constexpr std::array registers{EDI,ESI,EBX,EDX,ECX,EAX,EBP};
     for (std::size_t index=0; index<registers.size(); ++index)
@@ -186,7 +192,11 @@ U32 resume_exception(Process& process,const Cpu& saved,const Context& original,U
 
 #include "guest_seh4.hpp"
 
-U32 dispatch_exception(Process& process,U32 code,U32 flags,std::span<const U32> arguments,bool software=true) {
+enum class ExceptionSource { software, stack_overflow, access_violation };
+
+std::optional<U32> walk_exception_handlers(Process& process,U32 code,U32 flags,
+                                          std::span<const U32> arguments,ExceptionSource source) {
+    const bool software=source==ExceptionSource::software;
     auto& thread=*process.guest_thread_settings(guest_thread_handle);
     if(thread.seh_dispatch_active && !thread.seh_vectored_active)
         fault(process,"nested RaiseException from a frame handler is not supported");
@@ -227,7 +237,9 @@ U32 dispatch_exception(Process& process,U32 code,U32 flags,std::span<const U32> 
     memory.store(vectored_pointers+4,context_address,32);
     auto& state=process.state();
     const auto resume=[&] {
-        if (software && !(flags&noncontinuable)) {
+        if (source==ExceptionSource::stack_overflow)
+            fault(process,"attempted to continue a guest stack overflow");
+        if (!(flags&noncontinuable)) {
             (void)call_vectored(process,state.vectored_continues,vectored_pointers);
             if (process.exited()) return 0u;
         }
@@ -281,7 +293,12 @@ U32 dispatch_exception(Process& process,U32 code,U32 flags,std::span<const U32> 
         if(disposition!=continue_search)fault(process,"nested, collided, or invalid handler disposition");
         frame=next;
     }
-    if(!software)fault(process,"unhandled guest stack overflow");
+    return std::nullopt;
+}
+
+U32 dispatch_exception(Process& process,U32 code,U32 flags,std::span<const U32> arguments) {
+    if (const auto result=walk_exception_handlers(process,code,flags,arguments,ExceptionSource::software))
+        return *result;
     fault(process,"unhandled software exception "+std::to_string(code));
 }
 

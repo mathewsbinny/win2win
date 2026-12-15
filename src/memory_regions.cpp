@@ -72,17 +72,24 @@ void Memory::commit(U32 base,std::size_t size,unsigned permissions) {
         for(auto i=first;i<=last;++i) {
             if(r.pages[i].committed())continue;
             auto* addr=flat_arena_+std::size_t(r.base)+i*PAGE;
-            if(!detail::commit_flat_pages(addr,PAGE)) {
-                for(const auto idx:newly_committed)
-                    retire_arena_page(flat_arena_+std::size_t(r.base)+idx*PAGE);
-                publish_arena_retirements();
-                throw std::bad_alloc();
+            if(detail::commit_flat_pages(addr,PAGE)) {
+                newly_committed.push_back(i);
+                std::memset(addr,0,PAGE);
+#ifdef WIN2WIN_HW_FAULT_MEM
+                // Unchecked FlatMem accesses rely on host protection from the
+                // first use of the page, including a PAGE_NOACCESS allocation.
+                if(multithreaded_ || (permissions&Write) ||
+                   detail::protect_flat_pages(addr,PAGE,permissions))
+#endif
+                    continue;
             }
-            newly_committed.push_back(i);
+            for(const auto idx:newly_committed)
+                retire_arena_page(flat_arena_+std::size_t(r.base)+idx*PAGE);
+            publish_arena_retirements();
+            throw std::bad_alloc();
         }
         for(const auto i:newly_committed) {
             auto* addr=flat_arena_+std::size_t(r.base)+i*PAGE;
-            std::memset(addr,0,PAGE);
             r.pages[i].arena=addr;
             r.pages[i].permissions=permissions;
         }

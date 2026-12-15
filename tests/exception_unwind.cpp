@@ -75,6 +75,15 @@ void hardware_fault_arenas() {
     check(first.enable_flat_arena() && second.enable_flat_arena(), "could not reserve two hardware fault arenas");
     first.set_single_threaded(true);
     second.set_single_threaded(true);
+    first.map(0x60000,wr::Memory::PAGE,0);
+    first.map(0x61000,wr::Memory::PAGE,wr::Memory::Read);
+    {
+        wr::FlatMem committed(first);
+        check(has_hardware_fault(committed,0x60000,wr::Memory::Read),"new no-access page allowed a hardware read");
+        check(has_hardware_fault(committed,0x61000,wr::Memory::Write),"new read-only page allowed a hardware write");
+        first.protect(0x60000,wr::Memory::PAGE,wr::Memory::Read|wr::Memory::Write);
+        check(committed.load(0x60000,32)==0,"newly accessible page was not zero-initialized");
+    }
     const auto previous = ::_set_se_translator(test_se_translator);
     {
         auto older = std::make_unique<wr::FlatMem>(first);

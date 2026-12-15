@@ -265,14 +265,22 @@ verification gate.
   the x87 and SSE state in the extended register block. A native Win32
   fixture verifies that continuation uses the extended block when its
   flag is set, including x87 stack, control word, MXCSR, and XMM edits.
-  Frame-handler nesting, hardware continuation, checkpoints during active
-  exception dispatch, and debug and XSTATE groups remain open.
+  Guest read and write access violations reach the exception handlers on
+  the primary thread and both worker modes. A native Win32 fixture confirms
+  fault address, access type, handler order, instruction retry after a page
+  protection change, and continuation at an edited instruction pointer.
+  Frame-handler nesting, execute and arithmetic fault continuation, faults
+  during API callbacks, checkpoints during active exception dispatch, and
+  debug and XSTATE groups remain open.
 
 - Hardware-fault attribution uses the active guest arenas on the faulting
   host thread. Tests cover nested and concurrent host use, out-of-order
   retirement, and restoration of the caller's SEH translator. The same
   generated stack-guard fixture matches the native observations with
   hardware faults disabled or enabled, on primary and worker threads.
+  The data-access fixture also passes with either backend. The hardware
+  backend applies the guest protection when it first commits a page, and
+  the unwind test checks newly committed no-access and read-only pages.
   One clean MSVC Release build per mode took 80.79 seconds with
   `/EHsc` and 79.14 seconds with `/EHa`. The linked executable grew from
   5,236,224 to 5,567,488 bytes (6.33%), and the PE exception directory
@@ -357,7 +365,7 @@ outstanding requirement.
 | Hardware-fault unwind cost | Partial | Matched MSVC fixture builds quantify code and exception-directory growth. The arena translator now attributes nested and concurrent faults correctly and restores the prior thread handler. Generated BFBC2 runtime cost remains unmeasured. |
 | Unbounded retired pages | Addressed | Flat arena retirement waits for existing views to leave and then reclaims pages. Runtime tests exercise held views, concurrent access, release, and recommit. |
 | API mutex contention | Partial | The timing fixture observes a contended thunk. The callback handoff fixture proves workers can enter a thunk and preserves callback state across that handoff. BFBC2 workload profiling remains open. |
-| Cross-boundary TLS and exceptions | Partial | Focused fixtures cover startup TLS, late activation and existing-worker detach, explicit lifted DLL unload and reload, and bounded guest unwind. Quiescent checkpoints preserve active lifted DLL references, dependencies, and main-thread static TLS. Quiescent checkpoints also preserve active main-thread FLS. Vectored software exception delivery, nested vectored raises, and integer and control context edits have native fixture coverage. Quiescent checkpoints preserve vectored handler order and handles. Software exception continuations apply verified x87 and SSE context edits. Live workers, in-flight FLS cleanup, frame-handler nesting, hardware continuation, checkpoints during active exception dispatch, and debug and XSTATE groups remain open. |
+| Cross-boundary TLS and exceptions | Partial | Focused fixtures cover startup TLS, late activation and existing-worker detach, explicit lifted DLL unload and reload, and bounded guest unwind. Quiescent checkpoints preserve active lifted DLL references, dependencies, and main-thread static TLS. Quiescent checkpoints also preserve active main-thread FLS. Vectored software exception delivery, nested vectored raises, and integer and control context edits have native fixture coverage. Quiescent checkpoints preserve vectored handler order and handles. Software exception continuations apply verified x87 and SSE context edits. Guest data access violations support retry and redirected continuation on primary and worker threads. Worker checkpoints, in-flight FLS cleanup, frame-handler nesting, other hardware fault continuations, faults in API callbacks, checkpoints during active exception dispatch, and debug and XSTATE groups remain open. |
 | Snapshot integrity | Addressed | Versioned checksums, image and module binding, and staged validation reject malformed restores. Tests cover legacy formats and state preservation after rejection. |
 | Formatting and static analysis | Addressed | The repository tracks C++ formatting and clang-tidy settings. CMake can enable analysis for the compiler and runtime. |
 | Inconsistent warning controls | Addressed | Compiler and runtime use the same private warning policy, with selected MSVC diagnostics treated as errors. |

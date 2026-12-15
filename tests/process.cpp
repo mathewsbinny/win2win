@@ -622,6 +622,47 @@ try{
         std::filesystem::remove(checkpoint);
     }
     {
+        constexpr wr::U32 target=0x402100, handler=0x401040, faulting=0x401000;
+        for (const bool handled : {true,false}) {
+            const auto dispatch=[](wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&) {
+                if (cpu.eip==faulting) {
+                    CHECK(memory.load(target,32)==0x12345678u);
+                    cpu.r[wr::EAX]=0;
+                } else if (cpu.eip==handler) {
+                    const auto pointers=memory.load(cpu.r[wr::ESP]+4,32);
+                    const auto record=memory.load(pointers,32);
+                    CHECK(memory.load(record,32)==0xc0000005u);
+                    CHECK(memory.load(record+12,32)==faulting && memory.load(record+16,32)==2);
+                    CHECK(memory.load(record+20,32)==0 && memory.load(record+24,32)==target);
+                    const bool resume=memory.load(0x403100,32)!=0;
+                    if (resume) {
+                        memory.protect(0x402000,4096,wr::Memory::Read|wr::Memory::Write);
+                        memory.store(target,0x12345678u,32);
+                    }
+                    cpu.r[wr::EAX]=resume?0xffffffffu:0u;
+                    cpu.eip=wr::pop(cpu,memory);
+                    cpu.r[wr::ESP]+=4;
+                    return true;
+                } else return false;
+                cpu.eip=wr::pop(cpu,memory);
+                return true;
+            };
+            wr::Process guest(dispatch);
+            guest.load(image());
+            CHECK(call(guest,"AddVectoredExceptionHandler",{1,handler}));
+            guest.memory.store(0x403100,wr::U32(handled),32);
+            guest.memory.protect(0x402000,4096,0);
+            bool original_fault=false;
+            try {
+                CHECK(guest.run()==0);
+            } catch (const wr::GuestFault& error) {
+                CHECK(error.kind==wr::FaultKind::memory && error.address==target);
+                original_fault=true;
+            }
+            CHECK(original_fault==!handled);
+        }
+    }
+    {
         const auto branch=[](wr::Cpu& cpu,wr::Memory&,std::uint64_t&) {
             if(cpu.eip!=0x401000)return false;
             cpu.eip=0x401020;

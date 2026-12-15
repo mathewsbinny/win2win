@@ -59,27 +59,38 @@ void install_guest_exception_apis(Process& p, const char* crt_dll) {
     kernel(p,"RaiseException",4,guest_seh::raise_exception);
 }
 
-bool try_dispatch_stack_overflow(Process& process, const GuestFault& fault, U32 fault_pc,
-                                 Process::ThreadSettings& thread) {
+bool try_dispatch_guest_fault(Process& process, const GuestFault& fault, U32 fault_pc,
+                              Process::ThreadSettings& thread) {
     auto& cpu = process.cpu;
     auto& memory = process.memory;
-    const auto guard = thread.stack_guard;
-    const auto stack_pointer = cpu.r[ESP];
     const auto access = fault.memory_access;
-    if (fault.kind != FaultKind::memory || !guard || thread.stack_guard_consumed ||
-        process.state().callback_depth || thread.seh_dispatch_active || !cpu.fs_valid ||
-        !(access & (Memory::Read | Memory::Write)) || (access & Memory::Execute) ||
-        fault.address < guard || fault.address - guard >= Memory::PAGE ||
-        stack_pointer < guard || stack_pointer - guard >= 2 * Memory::PAGE)
+    if (fault.kind != FaultKind::memory || process.state().callback_depth ||
+        thread.seh_dispatch_active || !cpu.fs_valid ||
+        !(access & (Memory::Read | Memory::Write)) || (access & Memory::Execute))
         return false;
 
-    const auto emergency = guard - U32(detail::stack_emergency - Memory::PAGE);
-    memory.protect(emergency, detail::stack_emergency, Memory::Read | Memory::Write);
-    memory.store(cpu.fs_base + 8, emergency, 32);
-    thread.stack_guard_consumed = true;
-    cpu.eip = fault_pc;
+    const auto guard = thread.stack_guard;
+    const auto stack_pointer = cpu.r[ESP];
     const std::array<U32, 2> arguments{(access & Memory::Write) ? 1u : 0u, fault.address};
-    (void)guest_seh::dispatch_exception(process, 0xc00000fdu, 0, arguments, false); // STATUS_STACK_OVERFLOW
-    return true;
+    if (guard && !thread.stack_guard_consumed &&
+        fault.address >= guard && fault.address - guard < Memory::PAGE &&
+        stack_pointer >= guard && stack_pointer - guard < 2 * Memory::PAGE) {
+        const auto emergency = guard - U32(detail::stack_emergency - Memory::PAGE);
+        memory.protect(emergency, detail::stack_emergency, Memory::Read | Memory::Write);
+        memory.store(cpu.fs_base + 8, emergency, 32);
+        thread.stack_guard_consumed = true;
+        cpu.eip = fault_pc;
+        if (!guest_seh::walk_exception_handlers(process,0xc00000fdu,0,arguments,
+                                                guest_seh::ExceptionSource::stack_overflow))
+            guest_seh::fault(process,"unhandled guest stack overflow");
+        return true;
+    }
+
+    if (process.state().vectored_exceptions.entries.empty() &&
+        memory.load(cpu.fs_base,32)==guest_seh::end_of_chain)
+        return false;
+    cpu.eip = fault_pc;
+    return guest_seh::walk_exception_handlers(process,0xc0000005u,0,arguments,
+                                              guest_seh::ExceptionSource::access_violation).has_value();
 }
 }

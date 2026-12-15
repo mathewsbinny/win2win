@@ -740,9 +740,9 @@ void Process::worker_thread_main(U32 handle,Worker& worker) {
                 current_worker_=handle;
                 const auto fault_pc=slice.completed?cpu.eip:eip;
                 auto& thread=worker.settings;
-                bool stack_overflow;
+                bool fault_handled;
                 try {
-                    stack_overflow = try_dispatch_stack_overflow(*this, fault, fault_pc, thread);
+                    fault_handled = try_dispatch_guest_fault(*this, fault, fault_pc, thread);
                 } catch(GuestFault& inner) {
                     record_fault(inner);
                     current_worker_=0;
@@ -753,7 +753,7 @@ void Process::worker_thread_main(U32 handle,Worker& worker) {
                     swap_active_slot(handle);
                     throw;
                 }
-                if(stack_overflow) {
+                if(fault_handled) {
                     worker.previous_pc.reset();
                     current_worker_=0;
                     swap_active_slot(handle);
@@ -953,14 +953,14 @@ U32 Process::run_multithreaded() {
                 current_worker_=0;
                 const auto fault_pc=slice.completed?cpu.eip:eip;
                 auto& thread=main_thread_settings_;
-                bool stack_overflow;
+                bool fault_handled;
                 try {
-                    stack_overflow = try_dispatch_stack_overflow(*this, fault, fault_pc, thread);
+                    fault_handled = try_dispatch_guest_fault(*this, fault, fault_pc, thread);
                 } catch(...) {
                     swap_active_slot(0);
                     throw;
                 }
-                if(stack_overflow) {
+                if(fault_handled) {
                     previous_pc.reset();
                     swap_active_slot(0);
                     continue;
