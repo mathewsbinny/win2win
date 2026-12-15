@@ -9,7 +9,7 @@ from pathlib import Path
 from struct import pack
 
 from capstone import CS_ARCH_X86, CS_MODE_32, Cs
-from capstone.x86 import X86_OP_IMM, X86_OP_MEM
+from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 import pefile
 from unicorn import (Uc, UC_ARCH_X86, UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE,
                      UC_MEM_WRITE, UC_MODE_32, UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE)
@@ -61,29 +61,35 @@ def code_ranges(pe, entry, terminal, terminal_size, raw):
 
 
 
-def check_indirect_slot(instruction, slot):
-    if (instruction is None or instruction.mnemonic != "call" or len(instruction.operands) != 1):
+def check_indirect_slot(instruction, slot, register=None):
+    if instruction is None or instruction.mnemonic != "call" or len(instruction.operands) != 1:
         raise ValueError("expected an indirect near call")
+    if type(slot) is not int or not 0 <= slot <= 0xfffffffc:
+        raise ValueError("expected a 32-bit indirect slot address")
     operand = instruction.operands[0]
-    if (type(slot) is not int or not 0 <= slot <= 0xfffffffc or operand.type != X86_OP_MEM
-            or operand.size != 4 or operand.mem.base or operand.mem.index or operand.mem.segment
-            or (operand.mem.disp & 0xffffffff) != slot):
+    if register is not None:
+        if (type(register) is not str or register not in REGISTERS or register == "eflags"
+                or operand.type != X86_OP_REG
+                or operand.size != 4 or instruction.reg_name(operand.reg) != register):
+            raise ValueError(f"call at {instruction.address:#x} does not match its declared target register")
+    elif (operand.type != X86_OP_MEM or operand.size != 4 or operand.mem.base or operand.mem.index
+          or operand.mem.segment or (operand.mem.disp & 0xffffffff) != slot):
         raise ValueError(f"call at {instruction.address:#x} does not match its declared indirect slot")
 
 
 def stdcall_models(pe, decoder, side, terminal, regions):
-    models, stubs = {}, {}
+    models, stubs = [], {}
     for row in side.get("stdcall_returns", []):
         call, slot, target = (row[name] for name in ("call", "slot", "target"))
         arguments = row["arguments"]
-        if (type(call) is not int or not 0 <= call <= 0xffffffff or call in models or call == terminal
+        if (type(call) is not int or not 0 <= call <= 0xffffffff or call == terminal
                 or type(target) is not int or not 0 <= target <= 0xfffffffd
                 or not isinstance(arguments, list) or len(arguments) > 0x3fff
                 or any(type(arg) is not int or not 0 <= arg <= 0xffffffff for arg in arguments)
                 or ("eax" in row and (type(row["eax"]) is not int or not 0 <= row["eax"] <= 0xffffffff))):
             raise ValueError("invalid modeled stdcall return")
         instruction = next(decoder.disasm(read_code(pe, call, 15), call, 1), None)
-        check_indirect_slot(instruction, slot)
+        check_indirect_slot(instruction, slot, row.get("register"))
         resume = call + instruction.size
         if not any(lo <= call and resume <= hi for lo, hi, _ in regions):
             raise ValueError(f"modeled call at {call:#x} lies outside the executable ranges")
@@ -92,7 +98,7 @@ def stdcall_models(pe, decoder, side, terminal, regions):
         if existing is not None and existing != stub:
             raise ValueError(f"conflicting stack cleanup at modeled target {target:#x}")
         stubs[target] = stub
-        models[call] = (row, resume)
+        models.append((row, resume))
     targets = sorted(stubs)
     if any(left + len(stubs[left]) > right for left, right in zip(targets, targets[1:])):
         raise ValueError("overlapping modeled stdcall stubs")
@@ -104,12 +110,13 @@ def replay(pe, side, state, spans, budget):
     entry, terminal, target = (side[name] for name in ("entry", key, "target"))
     if not all(type(at) is int and 0 <= at <= 0xffffffff for at in (entry, terminal, target)):
         raise ValueError("expected 32-bit entry, terminal and target addresses")
-    if (is_return and ("call" in side or "slot" in side or target == terminal)) or (not is_return and entry == terminal):
+    if (is_return and ("call" in side or "slot" in side or "register" in side or target == terminal)) or (not is_return and entry == terminal):
         raise ValueError("inconsistent terminal instruction contract")
     decoder = Cs(CS_ARCH_X86, CS_MODE_32)
     decoder.detail = True
     instruction = next(decoder.disasm(read_code(pe, terminal, 15), terminal, 1), None)
     slot = side.get("slot")
+    register_target = side.get("register")
     if is_return:
         if instruction is None or instruction.bytes[0] not in (0xc2, 0xc3) or instruction.mnemonic != "ret":
             raise ValueError(f"expected an unprefixed near return at {terminal:#x}")
@@ -117,12 +124,12 @@ def replay(pe, side, state, spans, budget):
         if instruction is None or instruction.mnemonic != "call" or len(instruction.operands) != 1:
             raise ValueError(f"expected a near call at {terminal:#x}")
         operand = instruction.operands[0]
-        if slot is None:
+        if slot is None and register_target is None:
             if operand.type != X86_OP_IMM or (operand.imm & 0xffffffff) != target:
                 raise ValueError(f"call at {terminal:#x} does not match its declared direct target")
             read_code(pe, target, 1, exact=True)
         else:
-            check_indirect_slot(instruction, slot)
+            check_indirect_slot(instruction, slot, register_target)
     regions = code_ranges(pe, entry, terminal, instruction.size, side.get("ranges"))
     code_pages = {at for lo, hi, _ in regions for at in range(page(lo), page(hi - 1) + PAGE, PAGE)}
     models, stubs = stdcall_models(pe, decoder, side, terminal, regions)
@@ -140,18 +147,28 @@ def replay(pe, side, state, spans, budget):
         machine.mem_write(stub_address, stub)
     for at in sorted(code_pages):
         machine.mem_protect(at, PAGE, UC_PROT_READ | UC_PROT_EXEC)
-    mapped = set()
-    declared = set()
-    for address, data in spans:
-        addresses = set(range(address, address + len(data)))
-        if declared.intersection(addresses) or any(page(at) in code_pages for at in addresses):
-            raise ValueError("overlapping replay inputs or input overlapping executable code")
-        declared.update(addresses)
+    mapped, reserved, declared = set(), set(), set()
+    deferred = {}
+
+    def activate(address, data):
+        declared.update(range(address, address + len(data)))
         for at in range(page(address), page(address + len(data) - 1) + PAGE, PAGE):
             if at not in mapped:
                 machine.mem_map(at, PAGE, UC_PROT_READ | UC_PROT_WRITE)
                 mapped.add(at)
         machine.mem_write(address, data)
+
+    for address, data, after_model in spans:
+        addresses = set(range(address, address + len(data)))
+        if reserved.intersection(addresses) or any(page(at) in code_pages for at in addresses):
+            raise ValueError("overlapping replay inputs or input overlapping executable code")
+        reserved.update(addresses)
+        if after_model > len(models):
+            raise ValueError("memory activation refers to an undeclared modeled return")
+        if after_model:
+            deferred.setdefault(after_model, []).append((address, data))
+        else:
+            activate(address, data)
     for name, register in REGISTERS.items():
         machine.reg_write(register, state[name])
     writes = []
@@ -159,7 +176,7 @@ def replay(pe, side, state, spans, budget):
     stopped = False
     executed = bytearray()
     pending = None
-    used_models = set()
+    model_sites = {row["call"] for row, _ in models}
     modeled_calls = []
 
     def read_words(cpu, address, count, label):
@@ -181,6 +198,8 @@ def replay(pe, side, state, spans, budget):
                 cpu.reg_write(REGISTERS["eax"], row["eax"])
             modeled_calls.append({"arguments": row["arguments"], "eax": cpu.reg_read(REGISTERS["eax"])})
             pending = None
+            for at, data in deferred.get(len(modeled_calls), ()):
+                activate(at, data)
             return
         if address in stubs:
             raise ValueError(f"undeclared transfer to modeled target at {address:#x}")
@@ -195,17 +214,20 @@ def replay(pe, side, state, spans, budget):
                     offset = address - lo
                     instruction_vas.append(address)
                     executed.extend(data[offset:offset + size])
-                    if address in models:
-                        if address in used_models:
-                            raise ValueError(f"modeled call at {address:#x} ran more than once")
-                        row, resume = models[address]
+                    if address in model_sites:
+                        index = len(modeled_calls)
+                        if index == len(models) or models[index][0]["call"] != address:
+                            raise ValueError(f"modeled call at {address:#x} ran out of order")
+                        row, resume = models[index]
                         stack = cpu.reg_read(REGISTERS["esp"])
                         if read_words(cpu, row["slot"], 1, "modeled indirect slot") != [row["target"]]:
                             raise ValueError(f"unexpected slot value at modeled call {address:#x}")
+                        register = row.get("register")
+                        if register is not None and cpu.reg_read(REGISTERS[register]) != row["target"]:
+                            raise ValueError(f"unexpected target register value at modeled call {address:#x}")
                         if read_words(cpu, stack, len(row["arguments"]), "modeled arguments") != row["arguments"]:
                             raise ValueError(f"unexpected arguments at modeled call {address:#x}")
                         pending = row, resume
-                        used_models.add(address)
                     return
             raise ValueError(f"execution left the declared executable ranges at {address:#x}")
 
@@ -223,7 +245,7 @@ def replay(pe, side, state, spans, budget):
     if not stopped or (is_return and len(instruction_vas) == budget):
         raise ValueError(f"instruction budget exhausted before executing the declared {key}" if is_return
                          else "instruction budget exhausted before the declared call")
-    if used_models != models.keys():
+    if len(modeled_calls) != len(models):
         raise ValueError("a declared modeled call did not execute")
     if is_return:
         stack = machine.reg_read(REGISTERS["esp"])
@@ -244,8 +266,10 @@ def replay(pe, side, state, spans, budget):
         resolved = int.from_bytes(machine.mem_read(slot, 4), "little")
         if resolved != target:
             raise ValueError(f"indirect slot at {slot:#x} contains {resolved:#x}, expected {target:#x}")
+        if register_target is not None and machine.reg_read(REGISTERS[register_target]) != target:
+            raise ValueError(f"unexpected target register value at call {terminal:#x}")
     observation = {"registers": {name: machine.reg_read(reg) for name, reg in REGISTERS.items()},
-                   "writes": writes, "memory": [bytes(machine.mem_read(at, len(data))).hex() for at, data in spans]}
+                   "writes": writes, "memory": [bytes(machine.mem_read(at, len(data))).hex() for at, data, _ in spans]}
     if models:
         observation["modeled_calls"] = modeled_calls
     prefix = bytearray()
@@ -269,10 +293,11 @@ def verify(contract, original, rebuilt):
     if set(registers) != set(REGISTERS) or any(type(v) is not int or not 0 <= v <= 0xffffffff
                                                for v in registers.values()):
         raise ValueError("expected a complete 32-bit general register and flags input")
-    spans = [(row["address"], bytes.fromhex(row["bytes"])) for row in contract["memory_inputs"]]
+    spans = [(row["address"], bytes.fromhex(row["bytes"]), row.get("after_model", 0))
+             for row in contract["memory_inputs"]]
     if any(not data or type(at) is not int or not 0 <= at < at + len(data) <= 0x100000000
-           for at, data in spans):
-        raise ValueError("expected nonempty input bytes inside the guest address space")
+           or type(after_model) is not int or after_model < 0 for at, data, after_model in spans):
+        raise ValueError("expected nonempty input bytes with valid addresses and activation ordinals")
 
     if ("return" in contract["original"]) != ("return" in contract["rebuilt"]):
         raise ValueError("both images must use the same terminal instruction kind")

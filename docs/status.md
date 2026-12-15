@@ -62,7 +62,7 @@ and accounts for the execution budget precisely when a slice stops.
 
 ## Win32 source reconstruction
 
-The separate 98,358-row x86 source index has **14,203 byte-verified function
+The separate 98,358-row x86 source index has **14,204 byte-verified function
 bodies**. A bounded BFBC2 startup checkpoint verified behavior for **2,989 of
 2,989 non-null C++ initializer slots** in order. The standalone x86 menu,
 playable level, and whole-game PE identity remain separate open milestones.
@@ -162,6 +162,22 @@ and release. The refill batch checked 19 pinned boundaries and 17 static
 edges. All three batches passed the 22 Verification Mode tests.
 The next selected refill branch leads to `VirtualAlloc`. Its arguments,
 result, and the remaining releases and returns still need verification.
+
+The selected refill at `0x00413e80` now matches through its return to the
+allocator. Two offline replays used the retained reservation and modeled
+the 64 KiB `VirtualAlloc` commit. The rebuilt fixture matched 4,296
+executed instruction bytes and 364 ordered writes, including block-list
+construction, TLS restoration, and owner-lock release. It returned
+`0x43fe00c0` to `0x0041a1f0`. The entire 316-byte refill body matched
+with zero base relocations. The pinned source index admits this body and
+the ledger preserves all 14,203 earlier entries. A separate native Win32
+fixture checked the reserve, commit, zero-fill, block links, and release
+in ten fresh processes.
+
+The refill batch verified 74 pinned boundaries and 71 edge records. All
+six full-graph fingerprints matched and all 22 Verification Mode tests
+passed. The caller's free-list pop, block initialization, and return
+remain to be verified.
 
 ## Checkpoint history and next build
 

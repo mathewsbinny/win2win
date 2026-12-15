@@ -966,6 +966,55 @@ def check_modeled_stdcall():
         assert result["original"]["modeled_calls"] == [{"arguments": [5], "eax": 9}]
 
 
+def check_repeated_register_stdcall():
+    from verify_call_frontier import REGISTERS, SCHEMA, verify
+
+    entry, slot, target = 0x401000, 0x72000000, 0x73001000
+    # Call the same register-indirect import from a helper twice. The second
+    # return makes a result page available to the caller.
+    caller = bytes.fromhex("b901000000 e816000000 b902000000 e80c000000 a100000074 e816000000")
+    helper = bytes.fromhex("51 8b1d00000072 ffd3 c3")
+    code = caller.ljust(0x20, bytes([0xcc])) + helper
+    code = code.ljust(0x34, bytes([0xcc])) + bytes([0xc3])
+    with TemporaryDirectory(prefix="w2w-repeated-register-stdcall-") as tmp:
+        original, rebuilt = (Path(tmp) / name for name in ("original.exe", "rebuilt.exe"))
+        original.write_bytes(make_pe(code))
+        rebuilt.write_bytes(make_pe(code))
+        call = {"call": entry + 0x27, "slot": slot, "target": target, "register": "ebx"}
+        models = [dict(call, arguments=[1], eax=11), dict(call, arguments=[2], eax=22)]
+        side = {"sha256": digest(original), "entry": entry, "call": entry + 25, "target": entry + 0x34,
+                "ranges": [{"start": entry, "end": entry + len(caller)},
+                           {"start": entry + 0x20, "end": entry + 0x20 + len(helper)}],
+                "stdcall_returns": models}
+        inputs = [{"address": 0x71000ff4, "bytes": "000000000000000000000000"},
+                  {"address": slot, "bytes": "00100073"},
+                  {"address": 0x74000000, "bytes": "7b000000", "after_model": 2}]
+        contract = {"schema": SCHEMA, "original": side, "rebuilt": side,
+                    "registers": dict.fromkeys(REGISTERS, 0) | {"esp": 0x71001000, "eflags": 2},
+                    "memory_inputs": inputs}
+        result = verify(contract, original, rebuilt)
+        assert result["behavior_matches"] and result["original"]["registers"]["eax"] == 123
+        assert result["original"]["modeled_calls"] == [
+            {"arguments": [1], "eax": 11}, {"arguments": [2], "eax": 22},
+        ]
+        reversed_calls = dict(side, stdcall_returns=list(reversed(models)))
+        rejects(lambda: verify(dict(contract, rebuilt=reversed_calls), original, rebuilt),
+                "unexpected arguments")
+        wrong_register = dict(side, stdcall_returns=[dict(models[0], register="ecx"), models[1]])
+        rejects(lambda: verify(dict(contract, rebuilt=wrong_register), original, rebuilt),
+                "does not match its declared target register")
+        rejects(lambda: verify(dict(contract, memory_inputs=inputs[:2]+[dict(inputs[2], after_model=3)]),
+                               original, rebuilt), "memory activation refers to an undeclared modeled return")
+
+        # Map a neighbor on the same page so the check must enforce the
+        # activation boundary rather than relying on a page fault.
+        early_read = code[:10] + bytes.fromhex("a100000074") + code[15:]
+        rebuilt.write_bytes(make_pe(early_read))
+        rejects(lambda: verify(dict(contract, rebuilt=dict(side, sha256=digest(rebuilt)),
+                                    memory_inputs=inputs+[{"address": 0x74000010, "bytes": "00"}]),
+                               original, rebuilt), "undeclared prefix memory access at 0x74000000")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ctest", type=Path, default=shutil.which("ctest"))
@@ -994,6 +1043,7 @@ def main():
     check_multirange_call_frontier()
     check_return_frontier()
     check_modeled_stdcall()
+    check_repeated_register_stdcall()
     print("Checkpoint receipts, initializer order, cache, recipe, graph-index and labelled Verification Mode contracts passed.")
 
 

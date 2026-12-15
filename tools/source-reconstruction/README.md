@@ -84,8 +84,14 @@ executes the image's call, then uses a synthetic near return that pops
 four bytes per argument. A missing `eax` preserves the register. The
 report includes modeled calls in order and compares only image code in
 its executed-byte report. Keep the host-side effect and its provenance
-in the batch evidence. This interface models register and stack effects
-only.
+in the batch evidence. The return stub models the register and stack effects.
+
+For a call through a register loaded from the import table, declare the
+`register` along with the witnessed `slot`. The replay checks both
+values. List repeated calls in execution order, including repeated visits
+to a single instruction. A `memory_inputs` span can declare `after_model`
+to activate at a specific one-based modeled return. Use this for witnessed
+memory changes such as a newly committed block.
 
 Both call-boundary runs stop before executing the call. Compare the ordered memory writes,
 their before and after bytes, the final register values, and the final
