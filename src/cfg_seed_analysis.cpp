@@ -1,11 +1,8 @@
 #include "cfg_seed_analysis.hpp"
+#include "lift_instruction.hpp"
 #include <algorithm>
 #include <cctype>
 #include <iterator>
-
-namespace wr {
-bool can_lift_instruction(const Instruction& instruction);
-}
 
 namespace wr::cfg_seed_analysis {
 namespace {
@@ -161,7 +158,7 @@ bool validate_speculative_seeds(const Image& image,const Decoder& decoder,const 
         if(bytes.empty())return false;
         const auto decoded=decoder.decode(bytes,a);
         if(!decoded || !speculative_opcode_allowed(*decoded) ||
-           (require_liftable && !can_lift_instruction(*decoded)))return false;
+           (require_liftable && !lift_instruction::can_lower(*decoded)))return false;
         const auto end=std::uint64_t(a)+decoded->decoded.length;
         if(const auto reserved=layout.overlap(a,decoded->decoded.length))
             return overlap(reserved->pc,reserved->size,false,end);

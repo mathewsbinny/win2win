@@ -1,0 +1,29 @@
+#pragma once
+
+#include "win2win/core.hpp"
+
+namespace wr::lift_instruction {
+
+enum class BranchPredicate {
+    overflow, no_overflow, below, not_below, zero, nonzero, below_or_equal, above,
+    sign, no_sign, parity, no_parity, less, greater_or_equal, less_or_equal, greater,
+    cx_zero, ecx_zero, count_nonzero, count_nonzero_and_equal, count_nonzero_and_not_equal,
+};
+struct BranchCondition {
+    BranchPredicate predicate;
+    unsigned decrement_width{};
+};
+struct LoweredInstruction {
+    std::string code;
+    std::optional<BranchCondition> branch;
+    bool needs_full_cpu{};
+    bool may_fault{};
+    bool uses_fast_x87{};
+};
+
+LoweredInstruction lower(const Instruction& instruction, bool skip_flags = false,
+                         bool fast_x87 = false);
+
+bool can_lower(const Instruction& instruction);
+
+} // namespace wr::lift_instruction

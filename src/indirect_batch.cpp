@@ -1,4 +1,5 @@
 #include "win2win/indirect_batch.hpp"
+#include "lift_instruction.hpp"
 
 #include <algorithm>
 #include <array>
@@ -6,8 +7,6 @@
 #include <unordered_set>
 
 namespace wr {
-bool can_lift_instruction(const Instruction& instruction);
-
 namespace {
 unsigned intern(BatchStrings& strings,const std::string& text) {
     return strings.try_emplace(text,unsigned(strings.size())).first->second;
@@ -199,7 +198,7 @@ BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& t
     for(const auto& entry:after.instructions) {
         if(admitted(before,entry.pc))continue;
         ++added_boundaries;
-        if(!can_lift_instruction(trial.instructions.at(entry.pc)))unsupported.push_back(entry.pc);
+        if(!lift_instruction::can_lower(trial.instructions.at(entry.pc)))unsupported.push_back(entry.pc);
     }
     bool new_diagnostics=false;
     auto remaining=before.diagnostics;
