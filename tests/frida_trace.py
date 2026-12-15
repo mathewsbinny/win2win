@@ -83,7 +83,8 @@ class FridaTraceTests(unittest.TestCase):
                 {'sha256': sha, 'base': base, 'size': 0x4000}], 'diagnostics': []}
             (graph / 'graph-manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
             (graph / 'pcs.u32le').write_bytes(struct.pack('<3I', base+0x100, base+0x200, base+0x220))
-            (graph / 'edges.u32le').write_bytes(struct.pack('<3I', base+0x100, base+0x200, 12))
+            (graph / 'edges.u32le').write_bytes(struct.pack('<6I', base+0x100, 0, 20,
+                                                           base+0x100, base+0x200, 12))
             (graph / 'switches.u32le').write_bytes(b'')
             trace = {'schema': 'win2win.local-trace.v1', 'indirect_edges': [
                 {'image_sha256': sha, 'source_rva': source, 'target_rva': target,
@@ -95,6 +96,7 @@ class FridaTraceTests(unittest.TestCase):
                 'recorded_transfer': 1, 'unindexed_source': 1,
                 'unindexed_target': 1, 'unrecorded_transfer': 1})
             self.assertEqual(report['candidates'], [{'va': base+0x240, 'observations': 4}])
+            self.assertEqual(report['unrecorded_source_kinds'], {'matching_dynamic_edge': 1})
             self.assertEqual(report['graph_sha256']['edges.u32le'],
                              hashlib.sha256((graph / 'edges.u32le').read_bytes()).hexdigest())
 

@@ -181,6 +181,81 @@ class Frontend(unittest.TestCase):
                         'excluded_target': rejected,
                     }])
 
+    def test_pinned_trace_batch_checks_all_streams_and_combines_safe_roots(self):
+        body = bytes.fromhex('ffd0 c3').ljust(0x10, b'\xcc')
+        body += bytes.fromhex('b801000000 c3').ljust(0x10, b'\xcc')
+        body += bytes.fromhex('fa c3').ljust(0x10, b'\xcc')
+        body += bytes.fromhex('b890909090 c3')
+        image = make_pe(body)
+        pinned = self.path / 'pinned'
+        self.invoke('graph-export', image, pinned, '--entry-only', '--max-instructions', '50')
+        for stream in sorted(pinned.iterdir()):
+            with self.subTest(stream=stream.name):
+                original = stream.read_bytes()
+                stream.write_bytes((bytes([original[0] ^ 1]) + original[1:]) if original else b'\0')
+                try:
+                    error = self.invoke('verify-indirect-batch', image, '--entry-only',
+                                        '--max-instructions', '50', '--baseline-only',
+                                        '--baseline-graph', pinned, expected=1)
+                    self.assertIn(stream.name, error.stderr)
+                finally:
+                    stream.write_bytes(original)
+
+        trace = self.path / 'trace.json'
+        sha = hashlib.sha256(image).hexdigest()
+        trace.write_text(json.dumps({
+            'schema': 'win2win.local-trace.v1',
+            'indirect_targets': [
+                {'image_sha256': sha, 'target_rva': 0x1010, 'kind': 'indirect-call', 'count': 3},
+                {'image_sha256': sha, 'target_rva': 0x1020, 'kind': 'indirect-call', 'count': 2},
+            ],
+            'indirect_edges': [
+                {'image_sha256': sha, 'source_rva': 0x1000, 'target_rva': 0x1010,
+                 'kind': 'indirect-call', 'count': 2},
+            ],
+        }), encoding='utf-8')
+        script = pathlib.Path(__file__).resolve().parents[1] / 'tools/verify_trace_batch.py'
+        out = self.path / 'trace-batch'
+        command = [sys.executable, '-B', str(script), '--tool', str(EXE), '--image',
+                   str(self.path / 'input.exe'), '--graph', str(pinned), '--trace', str(trace),
+                   '--out', str(out)]
+        completed = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        self.assertEqual(completed.returncode, 3, completed.stderr)
+        report = json.loads((out / 'batch.json').read_text(encoding='utf-8'))
+        self.assertEqual(report['status'], 'partially_verified')
+        self.assertEqual(report['verified_seeds'], [0x401010])
+        self.assertEqual(report['isolated_rejections'], [0x401020])
+        self.assertEqual((out / 'verified-seeds.txt').read_text(), '0x00401010\n')
+        audit = json.loads((out / 'trace-edge-audit.json').read_text(encoding='utf-8'))
+        self.assertEqual(audit['candidates'], [{'va': 0x401010, 'observations': 3},
+                                               {'va': 0x401020, 'observations': 2}])
+
+        trace.write_text(json.dumps({
+            'schema': 'win2win.local-trace.v1',
+            'indirect_targets': [{'image_sha256': sha, 'target_rva': 0x1000, 'kind': 'indirect-call'}],
+        }), encoding='utf-8')
+        indexed = self.path / 'indexed-batch'
+        completed = subprocess.run(command[:-1] + [str(indexed)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(json.loads((indexed / 'batch.json').read_text())['status'], 'no_candidates')
+        self.assertTrue(json.loads((indexed / 'baseline.json').read_text())['matches'])
+        self.assertFalse((indexed / 'verified-seeds.txt').exists())
+
+        # The second seed starts inside the first seed's MOV immediate.
+        trace.write_text(json.dumps({
+            'schema': 'win2win.local-trace.v1',
+            'indirect_targets': [
+                {'image_sha256': sha, 'target_rva': rva, 'kind': 'indirect-call'}
+                for rva in (0x1030, 0x1031)
+            ],
+        }), encoding='utf-8')
+        conflict = self.path / 'conflicting-batch'
+        completed = subprocess.run(command[:-1] + [str(conflict)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(completed.returncode, 3, completed.stderr)
+        self.assertTrue(json.loads((conflict / 'isolation.json').read_text())['accepted'])
+        self.assertFalse(json.loads((conflict / 'combined.json').read_text())['accepted'])
+        self.assertFalse((conflict / 'verified-seeds.txt').exists())
+
     def test_full_graph_export_and_pin_gate(self):
         image = make_pe(bytes.fromhex('31c0 7401 40 c3'))
         reference = self.path / 'reference'

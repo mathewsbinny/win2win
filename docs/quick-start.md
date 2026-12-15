@@ -242,6 +242,11 @@ against one shared baseline. The JSON report includes each root and its
 individual gate result. The command exits with status 3 if any trial fails.
 Verify accepted roots together before using them in a generated project.
 
+Use `--baseline-graph directory` with an existing graph export to check
+the recreated baseline against all six archived files before any trial.
+Add `--baseline-only` to stop after that comparison. The graph's export
+settings and image inputs must match the baseline being verified.
+
 Use `--audit-flag-branches` to report constant carry or overflow witnesses
 in newly reached code. It also reports repeated or complementary conditions
 when the sole recorded incoming edge comes directly from a flag branch.

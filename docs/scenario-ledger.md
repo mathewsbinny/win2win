@@ -62,6 +62,28 @@ instruction boundary enter that list. A pair with two indexed addresses
 and no matching graph edge is a dispatch investigation. The report is
 limited to the transfers captured in the supplied traces.
 
+Run the full offline seed-batch check against an existing graph export:
+
+```sh
+python tools/verify_trace_batch.py --tool build/win2win --image local/game.exe \
+  --trace local/combined.trace.json --graph local/pinned-graph --out local/seed-trial
+```
+
+Use repeated `--frida-input` in place of `--trace` for raw captures. Supply
+the same helper DLLs as the graph export with `--module`. Target-only
+archives can propose entries and keep their observation counts. Paired
+observations also produce a separate dispatch audit. For an indexed pair
+without a recorded transfer, the audit records whether the source has an
+indirect graph edge of the matching kind. That is static evidence about
+the source site. Execution of the translated pair requires separate evidence.
+
+The command reconstructs the baseline with the archived graph settings and
+requires all six graph files to match. Each candidate is checked against the
+same baseline with instruction boundaries protected. The accepted candidates
+then undergo a combined trial before `verified-seeds.txt` is written. Use
+`--limit` to try the most frequently observed candidates first. The batch
+report lists deferred candidates and records individual rejections.
+
 For PE32 vtable evidence, run
 `python tools/audit_relocated_vtables.py --image local/game.exe --graph local/pinned-graph --out local/vtables.json`
 with `pefile` installed. The audit follows HIGHLOW relocations when present.

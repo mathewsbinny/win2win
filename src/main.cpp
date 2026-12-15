@@ -380,12 +380,29 @@ int main(int argc,char** argv) {
         std::set<std::string> com_requests;
         std::set<wr::Address> indirect_sites,defer_prologues,exclude_prologues,trial_seeds,protected_pcs;
         std::vector<std::filesystem::path> report_inputs;
+        std::filesystem::path baseline_graph_path;
         std::string observation_path;
         bool indirect_summary=false, prove_literals=false, indirect_deep=false, preserve_layout=false;
-        bool isolate_trial_seeds=false,audit_flag_branches=false;
+        bool isolate_trial_seeds=false,audit_flag_branches=false,baseline_only=false;
         bool verify_batch=command=="verify-indirect-batch";
         for(int n=3;n<argc;++n) {
             const std::string arg=argv[n];
+            if(arg=="--baseline-only") {
+                if(command!="verify-indirect-batch")
+                    throw std::runtime_error("--baseline-only requires verify-indirect-batch");
+                baseline_only=true;
+                continue;
+            }
+            if(arg=="--baseline-graph") {
+                if(command!="verify-indirect-batch")
+                    throw std::runtime_error("--baseline-graph requires verify-indirect-batch");
+                if(++n>=argc || std::string_view(argv[n]).starts_with("--"))
+                    throw std::runtime_error("option requires a value: "+arg);
+                if(!baseline_graph_path.empty())throw std::runtime_error("duplicate --baseline-graph");
+                baseline_graph_path=argv[n];
+                for(const auto name:wr::graph_export_files)report_inputs.push_back(baseline_graph_path/name);
+                continue;
+            }
             if(arg=="--audit-flag-branches") {
                 if(command!="verify-indirect-batch")
                     throw std::runtime_error("--audit-flag-branches requires verify-indirect-batch");
@@ -566,6 +583,9 @@ int main(int argc,char** argv) {
         }
         std::optional<wr::Graph> verified_graph;
         if(verify_batch) {
+            if(baseline_only && (baseline_graph_path.empty() || isolate_trial_seeds || audit_flag_branches ||
+                                !trial_seeds.empty() || !defer_prologues.empty() || !exclude_prologues.empty()))
+                throw std::runtime_error("--baseline-only requires --baseline-graph and no trial options");
             if(isolate_trial_seeds && std::ranges::all_of(trial_seeds,[&](wr::Address root){return seeds.contains(root);}))
                 throw std::runtime_error("--isolate-trial-seeds requires a new root in --trial-seed-file");
             if(!observation_path.empty()) {
@@ -577,7 +597,8 @@ int main(int argc,char** argv) {
             const bool scan_prologues=prologues || !defer_prologues.empty() || !exclude_prologues.empty();
             const auto scan=[&](const std::set<wr::Address>& roots,const std::set<wr::Address>* deferred,
                                 const std::set<wr::Address>* excluded,
-                                std::span<const wr::InstructionBoundary> layout) {
+                                std::span<const wr::InstructionBoundary> layout,
+                                std::vector<wr::CoverageImage>* image_report=nullptr) {
                 auto primary=roots;
                 for(const auto& module:modules) {
                     const auto base=module.image.base;
@@ -586,12 +607,29 @@ int main(int argc,char** argv) {
                 auto graph=wr::discover(image,entry,budget,image_roots,primary,object_tables,data_tables,rtti_tables,
                                         scan_prologues,nullptr,deferred,excluded,layout);
                 std::vector<wr::CoverageImage> analyzed_modules;
-                discover_modules(graph,modules,budget,object_tables,roots,&analyzed_modules,data_tables,rtti_tables,
+                if(image_report)image_report->push_back({wr::pe_module_name(argv[2]),wr::sha256(image.bytes),
+                                                        image.base,image.size,false,true,graph.budget_exhausted});
+                discover_modules(graph,modules,budget,object_tables,roots,image_report?image_report:&analyzed_modules,
+                                 data_tables,rtti_tables,
                                  scan_prologues,true,layout);
                 return graph;
             };
+            const auto scan_baseline=[&] {
+                std::vector<wr::CoverageImage> images;
+                auto graph=scan(seeds,nullptr,nullptr,{},baseline_graph_path.empty()?nullptr:&images);
+                if(!baseline_graph_path.empty())
+                    wr::require_graph_match(graph,images,seeds,
+                                           {budget,image_roots,object_tables,data_tables,rtti_tables,scan_prologues},
+                                           baseline_graph_path);
+                return graph;
+            };
+            if(baseline_only) {
+                (void)scan_baseline();
+                write_report(output,"{\"schema\":\"win2win.baseline-graph-check.v1\",\"matches\":true}\n");
+                return 0;
+            }
             wr::BatchStrings strings;
-            const auto baseline=wr::capture_indirect_ledger(scan(seeds,nullptr,nullptr,{}),strings);
+            const auto baseline=wr::capture_indirect_ledger(scan_baseline(),strings);
             if((preserve_layout || !exclude_prologues.empty()) && baseline.budget_exhausted)
                 throw std::runtime_error("trial safeguards require a complete baseline scan");
             trial_seeds.insert(seeds.begin(),seeds.end());

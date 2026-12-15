@@ -2,6 +2,7 @@
 #include "win2win/hash.hpp"
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -21,13 +22,12 @@ using EdgeRecord = std::array<std::uint32_t,3>;
 static_assert(std::endian::native == std::endian::little);
 static_assert(sizeof(EdgeRecord) == 3 * sizeof(std::uint32_t));
 
-template<class Record>
-void write_records(const std::filesystem::path& path, const std::vector<Record>& records) {
+void write_stream(const std::filesystem::path& path,std::span<const std::byte> bytes) {
     std::ofstream output(path, std::ios::binary);
     if (!output) throw std::runtime_error("cannot create graph stream: " + path.string());
-    if (!records.empty()) {
-        output.write(reinterpret_cast<const char*>(records.data()),
-                     static_cast<std::streamsize>(records.size() * sizeof(Record)));
+    if (!bytes.empty()) {
+        output.write(reinterpret_cast<const char*>(bytes.data()),
+                     static_cast<std::streamsize>(bytes.size()));
     }
     output.close();
     if (!output) throw std::runtime_error("cannot finish graph stream: " + path.string());
@@ -42,11 +42,9 @@ void sort_unique(std::vector<EdgeRecord>& records) {
     std::sort(records.begin(), records.end());
     records.erase(std::unique(records.begin(), records.end()), records.end());
 }
-}
 
-void export_graph(const Graph& graph, std::span<const CoverageImage> images,
-                  const std::set<Address>& seeds, const GraphExportDiscovery& discovery,
-                  const std::filesystem::path& directory) {
+void check_exportable_graph(const Graph& graph,std::span<const CoverageImage> images,
+                            const std::set<Address>& seeds) {
     if (graph.budget_exhausted) throw std::runtime_error("graph export exceeded the instruction budget");
     for (const auto seed : seeds) {
         if (!graph.instructions.contains(seed))
@@ -54,9 +52,11 @@ void export_graph(const Graph& graph, std::span<const CoverageImage> images,
     }
     if (std::ranges::any_of(images, [](const auto& image) { return !image.scanned; }))
         throw std::runtime_error("graph export could not scan one of the requested images");
-    if (!std::filesystem::create_directories(directory))
-        throw std::runtime_error("graph export requires a new output directory");
+}
 
+template<class Sink>
+void graph_streams(const Graph& graph,std::span<const CoverageImage> images,
+                   const std::set<Address>& seeds,const GraphExportDiscovery& discovery,const Sink& sink) {
     std::vector<Address> pcs;
     pcs.reserve(graph.instructions.size());
     for (const auto& entry : graph.instructions) pcs.push_back(entry.first);
@@ -92,11 +92,11 @@ void export_graph(const Graph& graph, std::span<const CoverageImage> images,
         for (const auto target : table.targets) switches.push_back({table.branch, target, 0});
     sort_unique(edges);
     sort_unique(switches);
-    write_records(directory / "pcs.u32le", pcs);
-    write_records(directory / "edges.u32le", edges);
-    write_records(directory / "switches.u32le", switches);
+    sink("pcs.u32le",std::as_bytes(std::span(pcs)));
+    sink("edges.u32le",std::as_bytes(std::span(edges)));
+    sink("switches.u32le",std::as_bytes(std::span(switches)));
     const std::vector<Address> ingress_records(ingress.begin(), ingress.end());
-    write_records(directory / "ingress.u32le", ingress_records);
+    sink("ingress.u32le",std::as_bytes(std::span(ingress_records)));
     const auto ingress_hash = digest_records(std::span<const Address>(ingress_records));
 
     std::map<std::string_view,std::uint32_t> source_kinds;
@@ -108,7 +108,7 @@ void export_graph(const Graph& graph, std::span<const CoverageImage> images,
     for (const auto& source : ingress_sources)
         provenance.push_back({source.target, source.source, source_kinds.at(source.kind)});
     sort_unique(provenance);
-    write_records(directory / "ingress-provenance.u32le", provenance);
+    sink("ingress-provenance.u32le",std::as_bytes(std::span(provenance)));
     const auto provenance_hash = digest_records(std::span<const EdgeRecord>(provenance));
 
     std::ostringstream manifest;
@@ -157,7 +157,44 @@ void export_graph(const Graph& graph, std::span<const CoverageImage> images,
         manifest << quote(diagnostic);
     }
     manifest << "]}\n";
-    // A manifest indicates that all binary streams were written.
-    write_file(directory / "graph-manifest.json", manifest.str());
+    // A manifest indicates that all binary streams were processed.
+    sink("graph-manifest.json",std::as_bytes(std::span(manifest.view())));
 }
+
+} // namespace
+
+void export_graph(const Graph& graph,std::span<const CoverageImage> images,
+                  const std::set<Address>& seeds,const GraphExportDiscovery& discovery,
+                  const std::filesystem::path& directory) {
+    check_exportable_graph(graph,images,seeds);
+    if(!std::filesystem::create_directories(directory))
+        throw std::runtime_error("graph export requires a new output directory");
+    graph_streams(graph,images,seeds,discovery,[&](std::string_view name,std::span<const std::byte> bytes) {
+        write_stream(directory/name,bytes);
+    });
+}
+
+void require_graph_match(const Graph& graph,std::span<const CoverageImage> images,
+                         const std::set<Address>& seeds,const GraphExportDiscovery& discovery,
+                         const std::filesystem::path& directory) {
+    check_exportable_graph(graph,images,seeds);
+    graph_streams(graph,images,seeds,discovery,[&](std::string_view name,std::span<const std::byte> bytes) {
+        const auto path=directory/name;
+        std::ifstream stream(path,std::ios::binary);
+        if(!stream)throw std::runtime_error("cannot read pinned baseline stream: "+path.string());
+        const auto mismatch=[&] {
+            throw std::runtime_error("baseline graph does not match pinned stream: "+path.string());
+        };
+        if(std::filesystem::file_size(path)!=bytes.size())mismatch();
+        std::array<char,64*1024> buffer;
+        while(!bytes.empty()) {
+            const auto size=std::min(bytes.size(),buffer.size());
+            if(!stream.read(buffer.data(),static_cast<std::streamsize>(size)) ||
+               std::memcmp(buffer.data(),bytes.data(),size)!=0)mismatch();
+            bytes=bytes.subspan(size);
+        }
+        if(stream.peek()!=std::char_traits<char>::eof() || stream.bad())mismatch();
+    });
+}
+
 }
