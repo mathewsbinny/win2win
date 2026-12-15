@@ -34,6 +34,8 @@ from leaf_decode import (
     INTERLEAVED_PAIR_KIND,
     NARROW_POINTER_LOAD_KIND,
     NULL_GUARDED_POINTER_KIND,
+    ORDERED_DWORD_SWAP_KIND,
+    ORDERED_DWORD_SWAP_READ_LIMIT,
     ORDERED_RECEIVER_COPY_KIND,
     ORDERED_RECEIVER_COPY_READ_LIMIT,
     ORDERED_STACK_RECEIVER_KIND,
@@ -70,6 +72,7 @@ from leaf_decode import (
     X87_LOAD_KIND,
     decode_base_displacement,
     decode_fixed_stack_store_leaf,
+    decode_ordered_dword_swap_leaf,
     decode_framed_sse_transfer_leaf,
     decode_ordered_receiver_copy_leaf,
     decode_ordered_stack_receiver_leaf,
@@ -160,6 +163,9 @@ def recover(pe, entry, *, allow_fixed_addresses=False):
             if extended is None and code.startswith(REALIGNED_FRAME + b"\xf3\x0f"):
                 extended = decode_framed_sse_transfer_leaf(read_code(pe, entry, FRAMED_SSE_READ_LIMIT))
         if extended is None and len(code) == SOURCE_READ_LIMIT:
+            if code[:3] in (b"\x8b\x44\x24", b"\x8b\x4c\x24"):
+                extended = decode_ordered_dword_swap_leaf(read_code(pe, entry, ORDERED_DWORD_SWAP_READ_LIMIT))
+        if extended is None and len(code) == SOURCE_READ_LIMIT:
             if code[:3] in (b"\x8b\x44\x24", b"\x8b\x54\x24"):
                 extended = decode_ordered_stack_receiver_leaf(read_code(pe, entry, STACK_RECEIVER_READ_LIMIT))
             elif code[:5] in (b"\x33\xc0\x38\x44\x24", b"\x31\xc0\x38\x44\x24"):
@@ -195,7 +201,7 @@ def recover(pe, entry, *, allow_fixed_addresses=False):
         position = bisect_left(sites, rva - 3)
         if position < len(sites) and sites[position] < rva + len(code):
             raise ValueError(f"{entry:#x}: immediate store intersects a base relocation")
-    if kind in (STACK_COMPARE_KIND, PAIR_STORE_KIND, STACK_SWAP_KIND, STACK_SLOT_KIND,
+    if kind in (STACK_COMPARE_KIND, PAIR_STORE_KIND, STACK_SWAP_KIND, ORDERED_DWORD_SWAP_KIND, STACK_SLOT_KIND,
                 FRAME_ZERO_LOW8_KIND, INDEXED_ADDRESS_KIND, INDEXED_RECEIVER_KIND, STACK_REMAINDER_KIND, STACK_TRANSFER_KIND,
                 SCALAR_ADD_KIND, SCALED_UPDATE_KIND, X87_LOAD_KIND, NARROW_POINTER_LOAD_KIND, STACK_DWORD_COPY_KIND,
                 POINTER_PUBLICATION_KIND, INTERLEAVED_PAIR_KIND, SCALED_RECEIVER_ADD_KIND,
@@ -205,7 +211,8 @@ def recover(pe, entry, *, allow_fixed_addresses=False):
                 RECEIVER_MASKED_LOAD_KIND, RECEIVER_DIRTY_STATE_KIND, STACK_BOOL_KIND, ORDERED_STACK_RECEIVER_KIND):
         sites = relocation_sites(pe)
         rva = entry - pe.OPTIONAL_HEADER.ImageBase
-        extends_before_entry = kind in (INDEXED_RECEIVER_KIND, STACK_DWORD_COPY_KIND, INTERLEAVED_PAIR_KIND)
+        extends_before_entry = kind in (INDEXED_RECEIVER_KIND, STACK_DWORD_COPY_KIND, INTERLEAVED_PAIR_KIND,
+                                       ORDERED_DWORD_SWAP_KIND)
         extends_before_entry |= kind == PAIR_STORE_KIND and operand.get("reversed_arguments", False)
         extends_before_entry |= kind == SCALED_RECEIVER_ADD_KIND or (
             kind == SCALED_UPDATE_KIND and "target_offset" in operand)

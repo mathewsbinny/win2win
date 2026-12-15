@@ -18,6 +18,7 @@ def decode_leaf(code):
 
 
 SOURCE_READ_LIMIT = 27
+ORDERED_DWORD_SWAP_READ_LIMIT = 65
 CONDITIONAL_SCALAR_KIND = "select_scalar_by_branch"
 NULL_GUARDED_POINTER_KIND = "load_null_guarded_pointer"
 RECIPROCAL_DIFFERENCE_KIND = "divide_signed_dword_difference"
@@ -65,6 +66,7 @@ SCALED_UPDATE_KIND = "add_scaled_index_to_pointer"
 STACK_REMAINDER_KIND = "unsigned_stack_remainder"
 PAIR_STORE_KIND = "store_two_stack_values_return_receiver"
 STACK_SWAP_KIND = "swap_stack_pointer_dwords"
+ORDERED_DWORD_SWAP_KIND = "swap_ordered_dword_ranges"
 STACK_SLOT_KIND = "return_stack_slot"
 FRAME_ZERO_LOW8_KIND = "framed_zero_low8"
 FRAMED_SSE_TRANSFER_KIND = "transfer_framed_sse_vector"
@@ -542,6 +544,52 @@ def decode_state_leaf(code):
             operand = {"offset": offset, "adjusted": start != 0}
             return "atomic_increment_field", operand, code[:length], cleanup
     return None
+
+
+def decode_ordered_dword_swap_leaf(code):
+    left = decode_stack_load(code)
+    right = decode_stack_load(code, destination=1)
+    if right is not None:
+        left = decode_stack_load(code[right[1]:])
+        # Both original left words are saved before writing either array.
+        exchange = bytes.fromhex("8b10 56 8b7004 57 8b39 8938 8b7904 897804 5f 897104 8911 5e")
+        if left is None or left[0] == right[0] or not code.startswith(exchange, right[1] + left[1]):
+            return None
+        tail = decode_near_return(code, right[1] + left[1] + len(exchange), max(left[0], right[0]))
+        operand = {"receiver": False, "left_slot": left[0], "right_slot": right[0], "offsets": [0, 4]}
+    elif left is not None:
+        # The member form exchanges one pair at a time. ESI is saved once.
+        slot, position = left
+        offsets = []
+        first = bytes.fromhex("8b11 56 8b30 8931 8910")
+        displaced_first = bytes.fromhex("8b5104 56 8b7004 897104 895004")
+        if code.startswith(first, position):
+            position += len(first)
+            offsets.append(0)
+        elif code.startswith(displaced_first, position):
+            position += len(displaced_first)
+            offsets.append(4)
+        else:
+            return None
+        for offset in range(offsets[0] + 4, 17, 4):
+            exchange = bytes((0x8b, 0x70, offset, 0x8b, 0x51, offset,
+                              0x89, 0x71, offset, 0x89, 0x50, offset))
+            if not code.startswith(exchange, position):
+                break
+            offsets.append(offset)
+            position += len(exchange)
+        if len(offsets) < 2 or not code.startswith(b"\x5e", position):
+            return None
+        tail = decode_near_return(code, position + 1, slot)
+        if tail is None or tail[1] == 0:
+            return None
+        operand = {"receiver": True, "right_slot": slot, "offsets": offsets}
+    else:
+        return None
+    if tail is None:
+        return None
+    length, cleanup = tail
+    return ORDERED_DWORD_SWAP_KIND, operand, code[:length], cleanup
 
 
 def decode_stack_compare_leaf(code):
@@ -1830,7 +1878,8 @@ def decode_source_leaf(code):
     x87 = decode_x87_load_leaf(code)
     if x87 is not None:
         return x87
-    for decoder in (decode_stack_transfer_leaf, decode_scaled_update_leaf, decode_stack_pointer_add_leaf,
+    for decoder in (decode_ordered_dword_swap_leaf, decode_stack_transfer_leaf, decode_scaled_update_leaf,
+                    decode_stack_pointer_add_leaf,
                     decode_scaled_receiver_add_leaf, decode_scalar_add_leaf):
         scalar=decoder(code)
         if scalar is not None:

@@ -21,6 +21,7 @@ from leaf_decode import (
     INTERLEAVED_PAIR_KIND,
     NARROW_POINTER_LOAD_KIND,
     NULL_GUARDED_POINTER_KIND,
+    ORDERED_DWORD_SWAP_KIND,
     ORDERED_RECEIVER_COPY_KIND,
     ORDERED_STACK_RECEIVER_KIND,
     PAIR_STORE_KIND,
@@ -152,6 +153,53 @@ def fixed_store_replay(operations, arguments, fixture_base):
         lines.append(f"        *reinterpret_cast<std::uint8_t*>({address:#x}u) = static_cast<std::uint8_t>(~{value});")
         checks.append(f"        if (*reinterpret_cast<const std::uint8_t*>({address:#x}u) != {value}) return 3;")
     return lines, checks
+
+
+def ordered_swap_replay(operand, call):
+    lines = [
+        "        const auto load = [](const unsigned char* p) {",
+        "            std::uint32_t word;",
+        "            std::memcpy(&word, p, sizeof word);",
+        "            return word;",
+        "        };",
+        "        const auto store = [](unsigned char* p, std::uint32_t word) {",
+        "            std::memcpy(p, &word, sizeof word);",
+        "        };",
+        "        const auto check = [&](std::size_t offset) {",
+        "            unsigned char actual[64], expected[64];",
+        "            for (std::size_t i = 0; i < sizeof actual; ++i)",
+        "                actual[i] = static_cast<unsigned char>((i * 137u) ^ (field >> (i % 24u)));",
+        "            std::memcpy(expected, actual, sizeof actual);",
+        "            auto* left = actual + 8;",
+        "            auto* right = actual + offset;",
+        "            auto* expected_left = expected + 8;",
+        "            auto* expected_right = expected + offset;",
+    ]
+    if operand["receiver"]:
+        for offset in operand["offsets"]:
+            lines.extend([
+                f"            const auto left_{offset} = load(expected_left + {offset});",
+                f"            const auto right_{offset} = load(expected_right + {offset});",
+                f"            store(expected_left + {offset}, right_{offset});",
+                f"            store(expected_right + {offset}, left_{offset});",
+            ])
+    else:
+        lines.extend([
+            "            const auto left_0 = load(expected_left);",
+            "            const auto left_4 = load(expected_left + 4);",
+            "            store(expected_left, load(expected_right));",
+            "            store(expected_left + 4, load(expected_right + 4));",
+            "            store(expected_right + 4, left_4);",
+            "            store(expected_right, left_0);",
+        ])
+    lines.extend([
+        f"            {call};",
+        "            return std::memcmp(actual, expected, sizeof actual) == 0;",
+        "        };",
+        "        if (!check(32) || !check(8) || !check(12) || !check(4) || !check(9)) return 3;",
+        "        return print_result(field);",
+    ])
+    return lines
 
 
 def ordered_copy_replay(operations, call):
@@ -438,6 +486,21 @@ def emit(out, routines, digest, *, fixed_data_fixture_base=None):
                 "        _emit 0xc3",
                 "    }",
             ]
+        elif kind == ORDERED_DWORD_SWAP_KIND:
+            naked = True
+            count = max(stack_slots, operand.get("left_slot", 0) // 4, operand["right_slot"] // 4)
+            parameters, arguments = ["std::uint32_t"] * count, ["0u"] * count
+            right = operand["right_slot"] // 4 - 1
+            parameters[right], arguments[right] = "void*", "right"
+            if operand["receiver"]:
+                parameters[:0], arguments[:0] = ["void*", "std::uint32_t"], ["left", "0u"]
+            else:
+                convention = "__stdcall" if stack_slots else "__cdecl"
+                left = operand["left_slot"] // 4 - 1
+                parameters[left], arguments[left] = "void*", "left"
+            stack_slots = 0
+            body = ["    __asm {", "        // Preserve the original access order for overlapping ranges.",
+                    *[f"        _emit {byte:#x}" for byte in bytes.fromhex(routine["x86_bytes"])], "    }"]
         elif kind == STACK_SLOT_KIND:
             naked = True
             convention = "__stdcall" if stack_slots else "__cdecl"
@@ -1255,7 +1318,8 @@ def emit(out, routines, digest, *, fixed_data_fixture_base=None):
         elif kind == REALIGNED_X87_COPY_KIND or (kind == FRAMED_SCALAR_KIND and operand["mode"] == "empty"):
             result_type = "void"
         else:
-            result_type = "void" if kind in ("empty", "store_immediate_field", STACK_SWAP_KIND, STACK_TRANSFER_KIND, SCALED_UPDATE_KIND) else "std::uint32_t"
+            result_type = "void" if kind in ("empty", "store_immediate_field", STACK_SWAP_KIND, ORDERED_DWORD_SWAP_KIND,
+                                             STACK_TRANSFER_KIND, SCALED_UPDATE_KIND) else "std::uint32_t"
         signature = f'{result_type} {convention} {symbol}({", ".join(parameters)})'
         declaration = f'extern "C" {signature}'
         call = f'{symbol}({", ".join(arguments)})'
@@ -1501,6 +1565,8 @@ def emit(out, routines, digest, *, fixed_data_fixture_base=None):
                 f"        if (first_value != {expected_first} || second_value != {expected_second}) return 3;",
                 "        return print_result(field);",
             ]
+        elif kind == ORDERED_DWORD_SWAP_KIND:
+            case = ordered_swap_replay(operand, call)
         elif kind == STACK_SWAP_KIND:
             case = [
                 "        std::uint32_t left = field, right = ~field;",

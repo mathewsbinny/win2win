@@ -80,8 +80,11 @@ verification gate.
   The batch planner now links opt-in fixtures at their declared base. All 300
   fixed-address bodies matched exactly, with no relocation differences.
   Another 30 source-ready routines outside the prior ledger matched linked
-  bytes and behavior. The updated 98,358-row index has 14,108 verified bodies
-  and no pending entries supported by the current generic leaf exporter.
+  bytes and behavior. The multiword swap decoder then qualified 35 more
+  routines, preserving the original access order on partially overlapping
+  buffers and the observed callee stack cleanup. The updated 98,358-row
+  index has 14,143 verified bodies and no pending entries supported by
+  the current generic leaf exporter.
   A rebuilt 28-function cohort matched function bytes, relocation records,
   and offline behavior. The authored matching PE also remained byte-identical.
 

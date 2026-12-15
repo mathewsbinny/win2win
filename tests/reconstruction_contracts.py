@@ -16,11 +16,14 @@ from capstone import CS_ARCH_X86, CS_MODE_32, Cs
 
 import assemble_recovered_project as composition
 import plan_image as source_planner
+import pefile
 
 from audit_trial_frontier import (UNKNOWN, attribute_blockers, explicit_return_targets, infer_flags, reach,
                                   return_slot_prefix, transfer)
 from audit_graph_index import audit as audit_graph_index, open_priority
 from fixtures import make_pe, put16
+from export_leaf import recover
+from leaf_decode import ORDERED_DWORD_SWAP_KIND
 from reconstruction_cache import digest
 from checkpoint_receipts import extend_interleaved_order, load_module_receipts, verified_initializer_prefix
 from checkpoint_recipe import (OPTIONAL_COMPOSITION_PATHS, OPTIONAL_RECIPE_PATHS,
@@ -86,6 +89,30 @@ def check_composition_arguments():
             raise AssertionError("assembly accepted a missing entry source")
         assert not out.exists()
 
+
+
+
+def check_ordered_swap_recovery():
+    stack = bytes.fromhex("8b4c240c 8b442408 8b10 56 8b7004 57 8b39 8938 "
+                          "8b7904 897804 5f 897104 8911 5e c3")
+    member = bytes.fromhex("8b442408 8b11 56 8b30 8931 8910 "
+                           "8b7004 8b5104 897104 895004 5e c20800")
+    for body, receiver, left, right, cleanup in ((stack, False, 8, 12, 0), (member, True, None, 8, 8)):
+        with pefile.PE(data=make_pe(body), fast_load=True) as pe:
+            routine = recover(pe, 0x401000)
+        assert routine["kind"] == ORDERED_DWORD_SWAP_KIND and routine["x86_bytes"] == body.hex()
+        assert routine["operand"]["receiver"] is receiver
+        assert routine["operand"].get("left_slot") == left and routine["operand"]["right_slot"] == right
+        assert routine["operand"]["offsets"] == [0, 4] and routine["stack_bytes"] == cleanup
+
+    unbalanced = member[:-4] + b"\x5f" + member[-3:]
+    with pefile.PE(data=make_pe(unbalanced), fast_load=True) as pe:
+        try:
+            recover(pe, 0x401000)
+        except ValueError as error:
+            assert "unsupported leaf instruction sequence" in str(error)
+        else:
+            raise AssertionError("accepted a swap with an unmatched register restore")
 
 
 def check_fixed_batch_replay():
@@ -456,6 +483,7 @@ def main():
     check_recipe()
     check_composition_arguments()
     check_fixed_batch_replay()
+    check_ordered_swap_recovery()
     check_receipts()
     check_initializer_order()
     check_cache_dependencies()
