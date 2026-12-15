@@ -15,6 +15,8 @@ struct MemoryOperand {
 using ScalarOperand = std::variant<x86_operands::Register, std::uint32_t, MemoryOperand>;
 using Destination = std::variant<x86_operands::Register, MemoryOperand>;
 
+x86_operands::EffectiveAddress lower_address(const Instruction& instruction,
+                                             const ZydisDecodedOperand& operand);
 ScalarOperand lower_read(const Instruction& instruction, const ZydisDecodedOperand& operand);
 Destination lower_write(const Instruction& instruction, const ZydisDecodedOperand& operand);
 std::string render_read(const ScalarOperand& operand);

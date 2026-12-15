@@ -15,6 +15,12 @@ Register reginfo(ZydisRegister r) {
     throw std::runtime_error("unsupported register");
 }
 
+bool scalar_memory_width(unsigned width) {
+    return width == 8 || width == 16 || width == 32;
+}
+
+} // namespace
+
 EffectiveAddress lower_address(const Instruction& instruction, const ZydisDecodedOperand& operand) {
     if (operand.type != ZYDIS_OPERAND_TYPE_MEMORY) throw std::runtime_error("expected memory operand");
     const auto width = instruction.decoded.address_width;
@@ -22,12 +28,6 @@ EffectiveAddress lower_address(const Instruction& instruction, const ZydisDecode
     if (const auto address = x86_operands::decode_address(width, operand)) return *address;
     throw std::runtime_error("unsupported register");
 }
-
-bool scalar_memory_width(unsigned width) {
-    return width == 8 || width == 16 || width == 32;
-}
-
-} // namespace
 
 ScalarOperand lower_read(const Instruction& instruction, const ZydisDecodedOperand& operand) {
     switch (operand.type) {
