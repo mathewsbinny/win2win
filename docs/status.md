@@ -62,7 +62,7 @@ and accounts for the execution budget precisely when a slice stops.
 
 ## Win32 source reconstruction
 
-The separate 98,358-row x86 source index has **14,226 byte-verified function
+The separate 98,358-row x86 source index has **14,227 byte-verified function
 bodies**. A bounded BFBC2 startup checkpoint verified behavior for **2,989 of
 2,989 non-null C++ initializer slots** in order. The standalone x86 menu,
 playable level, and whole-game PE identity remain separate open milestones.
@@ -207,7 +207,17 @@ The second owner allocation now matches through its return to
 returns `0x43fd00a0`, and stores a stride of 160. The rebuilt replay
 matched 5,483 executed bytes and 478 ordered guest writes. The batch
 checked 176 pinned boundaries and 170 edge records, and all 22
-Verification Mode tests passed. Owner publication remains open.
+Verification Mode tests passed.
+
+The selected owner now matches through publication and return to
+`0x0041afe3`. The replay matched 268 executed bytes and 37 ordered
+writes, including the secondary block links, the owner-list update, and
+the modeled TLS slot 12 publication with slot 7 restored. The entire
+368-byte owner initializer matched with zero base relocations and joined
+the verified body ledger. The publication batch checked 72 pinned
+boundaries and 66 static edge records. All 22 Verification Mode tests
+passed. The enclosing allocator's use of the published owner is the
+next startup boundary.
 
 ## Checkpoint history and next build
 
