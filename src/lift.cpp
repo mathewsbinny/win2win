@@ -1,5 +1,6 @@
 #include "win2win/core.hpp"
 #include "win2win/hash.hpp"
+#include "lift_operands.hpp"
 #include "project_output.hpp"
 #include <cctype>
 #include <sstream>
@@ -8,50 +9,11 @@
 
 namespace wr {
 namespace {
-struct Register { unsigned index,width,shift; };
-Register reginfo(ZydisRegister r) {
-    switch(r) {
-#define R(name,idx,w,s) case ZYDIS_REGISTER_##name:return {idx,w,s};
-    R(EAX,0,32,0) R(ECX,1,32,0) R(EDX,2,32,0) R(EBX,3,32,0) R(ESP,4,32,0) R(EBP,5,32,0) R(ESI,6,32,0) R(EDI,7,32,0)
-    R(AX,0,16,0) R(CX,1,16,0) R(DX,2,16,0) R(BX,3,16,0) R(SP,4,16,0) R(BP,5,16,0) R(SI,6,16,0) R(DI,7,16,0)
-    R(AL,0,8,0) R(CL,1,8,0) R(DL,2,8,0) R(BL,3,8,0) R(AH,0,8,8) R(CH,1,8,8) R(DH,2,8,8) R(BH,3,8,8)
-#undef R
-    default:throw std::runtime_error("unsupported register");
-    }
-}
-std::string number(std::uint32_t v){return hex(v)+"u";}
-std::string readreg(ZydisRegister r,const std::string& state="s") {
-    const auto x=reginfo(r);return "wr::reg("+state+","+std::to_string(x.index)+","+std::to_string(x.width)+","+std::to_string(x.shift)+")";
-}
-std::string address(const Instruction& i,const ZydisDecodedOperand& op,bool lea=false,const std::string& state="s") {
-    if(op.type!=ZYDIS_OPERAND_TYPE_MEMORY)throw std::runtime_error("expected memory operand");
-    if(i.decoded.address_width!=16 && i.decoded.address_width!=32)throw std::runtime_error("unsupported address width");
-    std::string e=number(std::uint32_t(op.mem.disp.value));
-    if(op.mem.base!=ZYDIS_REGISTER_NONE)e+="+"+readreg(op.mem.base,state);
-    if(op.mem.index!=ZYDIS_REGISTER_NONE)e+="+"+readreg(op.mem.index,state)+"*"+std::to_string(op.mem.scale)+"u";
-    auto result="(("+e+")&"+(i.decoded.address_width==16?"0xffffu":"0xffffffffu")+")";
-    if(!lea && (op.mem.segment==ZYDIS_REGISTER_FS || op.mem.segment==ZYDIS_REGISTER_GS))
-        result="wr::segment_address("+state+","+result+","+(op.mem.segment==ZYDIS_REGISTER_FS?"1":"2")+")";
-    return result;
-}
-std::string read(const Instruction& i,const ZydisDecodedOperand& op) {
-    switch(op.type) {
-    case ZYDIS_OPERAND_TYPE_REGISTER:return readreg(op.reg.value);
-    case ZYDIS_OPERAND_TYPE_IMMEDIATE:if(op.imm.is_relative)throw std::runtime_error("relative immediate used as data");return number(std::uint32_t(op.imm.value.u));
-    case ZYDIS_OPERAND_TYPE_MEMORY:
-        if(op.size!=8 && op.size!=16 && op.size!=32)throw std::runtime_error("unsupported memory operand width");
-        return "fm.load("+address(i,op)+","+std::to_string(op.size)+")";
-    default:throw std::runtime_error("unsupported operand");
-    }
-}
-std::string write(const Instruction& i,const ZydisDecodedOperand& op,const std::string& v,const std::string& state="s") {
-    if(op.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-        const auto x=reginfo(op.reg.value);
-        return "wr::set_reg("+state+","+std::to_string(x.index)+","+v+","+std::to_string(x.width)+","+std::to_string(x.shift)+");";
-    }
-    if(op.type==ZYDIS_OPERAND_TYPE_MEMORY && (op.size==8 || op.size==16 || op.size==32))return "fm.store("+address(i,op,false,state)+","+v+","+std::to_string(op.size)+");";
-    throw std::runtime_error("unsupported destination");
-}
+using lift_operands::address;
+using lift_operands::number;
+using lift_operands::read;
+using lift_operands::write;
+
 std::string fp_native_name(const Instruction& i) {
     const auto modrm=i.bytes.at(i.decoded.raw.modrm.offset);
     return "wr_x87_"+std::to_string(i.decoded.opcode)+(modrm>=0xc0?"_r"+std::to_string(modrm):"_m"+std::to_string((modrm>>3)&7u));
@@ -874,7 +836,7 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
         if(op==ZYDIS_MNEMONIC_MOVSX)value="wr::sign_extend("+value+","+std::to_string(src.size)+")";
         return "{auto value="+value+";"+write(i,d,"value")+"}";
     }
-    if(op==ZYDIS_MNEMONIC_LEA)return write(i,d,address(i,src,true));
+    if(op==ZYDIS_MNEMONIC_LEA)return write(i,d,address(i,src,lift_operands::AddressUse::effective_address));
     if(op==ZYDIS_MNEMONIC_PUSH) {
         if(i.decoded.operand_width!=16 && i.decoded.operand_width!=32)throw std::runtime_error("unsupported push width");
         return "{auto value="+read(i,d)+";wr::push(s,m,value,"+std::to_string(i.decoded.operand_width)+");}";

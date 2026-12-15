@@ -1753,10 +1753,19 @@ class Frontend(unittest.TestCase):
     def test_unsupported_does_not_clobber_output(self):
         out=self.path/'output.cpp';out.write_text('KEEP')
         self.invoke('lift',make_pe(bytes.fromhex('0f0b')),out,expected=1);self.assertEqual(out.read_text(),'KEEP')
-    def test_fs_memory_requires_runtime_segment(self):
-        out=self.path/'output.cpp'
-        self.invoke('lift',make_pe(bytes.fromhex('64a100000000c3')),out)
-        self.assertIn('segment_address',out.read_text())
+    def test_scalar_operand_addressing_preserves_width_and_segments(self):
+        out = self.path / 'output.cpp'
+        code = bytes.fromhex('648b448bfc 658b3c4d78563412 678b40fe 648d448bfc b4fe 8827 c3')
+        self.invoke('lift', make_pe(code), out)
+        text = out.read_text(encoding='utf-8')
+        indexed = '((0xfffffffcu+wr::reg(s,3,32,0)+wr::reg(s,1,32,0)*4u)&0xffffffffu)'
+        self.assertIn(f'fm.load(wr::segment_address(s,{indexed},1),32)', text)
+        self.assertIn('wr::segment_address(s,((0x12345678u+wr::reg(s,1,32,0)*2u)&0xffffffffu),2)', text)
+        self.assertIn('fm.load(((0xfffffffeu+wr::reg(s,3,16,0)+wr::reg(s,6,16,0)*1u)&0xffffu),32)', text)
+        self.assertIn(f'wr::set_reg(s,0,{indexed},32,0);', text)
+        self.assertIn('auto value=0xfffffffeu;wr::set_reg(s,0,value,8,8);', text)
+        self.assertIn('auto value=wr::reg(s,0,8,8);fm.store(((0x0u+wr::reg(s,7,32,0))&0xffffffffu),value,8);', text)
+
     def test_integer_lift(self):
         out=self.path/'output.cpp';self.invoke('lift',make_pe(bytes.fromhex('8b44240403442408c3')),out)
         self.assertIn('wr::add',out.read_text());self.assertNotIn('decode',out.read_text())
