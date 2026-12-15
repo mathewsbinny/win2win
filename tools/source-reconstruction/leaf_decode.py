@@ -70,6 +70,7 @@ ORDERED_DWORD_SWAP_KIND = "swap_ordered_dword_ranges"
 STACK_SLOT_KIND = "return_stack_slot"
 FRAME_ZERO_LOW8_KIND = "framed_zero_low8"
 FRAMED_SSE_TRANSFER_KIND = "transfer_framed_sse_vector"
+FRAMED_SSE_SHUFFLE_KIND = "shuffle_framed_sse_vector"
 FRAMED_SSE_READ_LIMIT = 32
 FRAMED_SCALAR_KIND = "framed_scalar_leaf"
 SCALAR_SUBTRACT_KIND = "subtract_scalar_dwords"
@@ -184,6 +185,33 @@ def decode_near_return(code, offset, stack_argument=0):
         if cleanup <= 128 and cleanup % 4 == 0 and (cleanup == 0 or cleanup >= stack_argument):
             return offset + 3, cleanup
     return None
+
+
+def decode_framed_sse_shuffle_leaf(code):
+    if not code.startswith(REALIGNED_FRAME):
+        return None
+    position = len(REALIGNED_FRAME)
+    if code.startswith(REALIGNED_FRAME_ARGUMENT + b"\x0f\x28\x00", position):
+        receiver, offset = False, 0
+        position += len(REALIGNED_FRAME_ARGUMENT) + 3
+    elif code.startswith(b"\x0f", position):
+        field = decode_base_displacement(code, position + 1, 0x28, 1)
+        if field is None or field[0] % 16 or not code.startswith(REALIGNED_FRAME_ARGUMENT, field[1]):
+            return None
+        receiver, offset = True, field[0]
+        position = field[1] + len(REALIGNED_FRAME_ARGUMENT)
+    else:
+        return None
+
+    if not code.startswith(b"\x0f\xc6\xc0", position) or position + 4 > len(code):
+        return None
+    control = code[position + 3]
+    position += 4
+    tail = (b"\x0f\x29\x00" + REALIGNED_FRAME_RETURN if receiver else b"\x8b\xe5\x5d\xc3")
+    if not code.startswith(tail, position):
+        return None
+    operand = {"receiver": receiver, "offset": offset, "control": control}
+    return FRAMED_SSE_SHUFFLE_KIND, operand, code[:position + len(tail)], 4 if receiver else 0
 
 
 def decode_framed_sse_transfer_leaf(code):
@@ -2010,7 +2038,7 @@ def decode_source_leaf(code):
     argument_init = decode_receiver_argument_init_leaf(code)
     if argument_init is not None:
         return argument_init
-    sse_transfer = decode_framed_sse_transfer_leaf(code)
+    sse_transfer = decode_framed_sse_transfer_leaf(code) or decode_framed_sse_shuffle_leaf(code)
     if sse_transfer is not None:
         return sse_transfer
     repeated_fill = decode_repeated_fill_leaf(code)

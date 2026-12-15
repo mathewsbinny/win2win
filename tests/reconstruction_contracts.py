@@ -23,7 +23,7 @@ from audit_trial_frontier import (UNKNOWN, attribute_blockers, explicit_return_t
 from audit_graph_index import audit as audit_graph_index, open_priority
 from fixtures import make_pe, put16
 from export_leaf import recover
-from leaf_decode import ORDERED_DWORD_SWAP_KIND
+from leaf_decode import FRAMED_SSE_SHUFFLE_KIND, ORDERED_DWORD_SWAP_KIND
 from reconstruction_cache import digest
 from checkpoint_receipts import extend_interleaved_order, load_module_receipts, verified_initializer_prefix
 from checkpoint_recipe import (OPTIONAL_COMPOSITION_PATHS, OPTIONAL_RECIPE_PATHS,
@@ -113,6 +113,31 @@ def check_ordered_swap_recovery():
             assert "unsupported leaf instruction sequence" in str(error)
         else:
             raise AssertionError("accepted a swap with an unmatched register restore")
+
+
+
+def check_framed_shuffle_recovery():
+    frame = bytes.fromhex("55 8bec 83e4f0")
+    returned = frame + bytes.fromhex("8b4508 0f2800 0fc6c093 8be5 5d c3")
+    stored = frame + bytes.fromhex("0f2881f0ffffff 8b4508 0fc6c04e 0f2900 8be5 5d c20400")
+    for body, operand, cleanup in (
+        (returned, {"receiver": False, "offset": 0, "control": 0x93}, 0),
+        (stored, {"receiver": True, "offset": -16, "control": 0x4e}, 4),
+    ):
+        with pefile.PE(data=make_pe(body), fast_load=True) as image:
+            routine = recover(image, 0x401000)
+        assert routine["kind"] == FRAMED_SSE_SHUFFLE_KIND
+        assert routine["operand"] == operand and routine["stack_bytes"] == cleanup
+        assert routine["x86_bytes"] == body.hex()
+
+    other_register = returned.replace(bytes.fromhex("0fc6c093"), bytes.fromhex("0fc6c193"))
+    with pefile.PE(data=make_pe(other_register), fast_load=True) as image:
+        try:
+            recover(image, 0x401000)
+        except ValueError as error:
+            assert "unsupported leaf instruction sequence" in str(error)
+        else:
+            raise AssertionError("a second XMM input needs its own calling convention evidence")
 
 
 def check_fixed_batch_replay():
@@ -484,6 +509,7 @@ def main():
     check_composition_arguments()
     check_fixed_batch_replay()
     check_ordered_swap_recovery()
+    check_framed_shuffle_recovery()
     check_receipts()
     check_initializer_order()
     check_cache_dependencies()

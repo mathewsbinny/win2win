@@ -12,6 +12,7 @@ from leaf_decode import (
     FIXED_DESCRIPTOR_STORE_KIND,
     FIXED_STACK_STORE_KIND,
     FRAMED_SCALAR_KIND,
+    FRAMED_SSE_SHUFFLE_KIND,
     FRAMED_SSE_TRANSFER_KIND,
     FRAME_ZERO_LOW8_KIND,
     IMMEDIATE_STORE_KINDS,
@@ -257,7 +258,11 @@ def validate_fixed_fixture_base(base):
 
 
 def emit(out, routines, digest, *, fixed_data_fixture_base=None):
-    declarations = ['#pragma once', '#include <cstdint>', '']
+    declarations = ['#pragma once', '#include <cstdint>']
+    if any(routine["kind"] == FRAMED_SSE_SHUFFLE_KIND and not routine["operand"]["receiver"]
+           for routine in routines):
+        declarations.append('#include <xmmintrin.h>')
+    declarations.append('')
     bodies = ['#include "leaves.hpp"', '#include <cstring>', '']
     fixed_operands = fixed_data_operands(routines, include_published_pointers=fixed_data_fixture_base is not None)
     fixture_storage = []
@@ -328,6 +333,34 @@ def emit(out, routines, digest, *, fixed_data_fixture_base=None):
                 "    return value;",
             ]
             replay_setup = [f"        unsigned char storage[{field_offset + context_offset + 4}]{{}};"]
+        elif kind == FRAMED_SSE_SHUFFLE_KIND:
+            naked = True
+            control = operand["control"]
+            lanes = ", ".join(f"values[{(control >> (lane * 2)) & 3}]" for lane in range(4))
+            replay_setup = [
+                "        alignas(16) const std::uint32_t values[4] = {field, field ^ 0x80000000u, ~field, field ^ 0x31415926u};",
+                f"        const std::uint32_t expected[4] = {{{lanes}}};",
+                "        alignas(16) std::uint32_t result[4]{};",
+            ]
+            if operand["receiver"]:
+                parameters = ["const void*", "std::uint32_t", "void*"]
+                arguments = ["receiver", "0u", "result"]
+                offset = operand["offset"]
+                origin, field_offset = max(-offset, 0), max(offset, 0)
+                replay_fits = abs(offset) <= 65520
+                replay_setup.extend([
+                    f"        alignas(16) unsigned char storage[{max(origin + 1, field_offset + 16)}]{{}};",
+                    f"        auto* receiver = storage + {origin};",
+                    f"        auto* vector_field = storage + {field_offset};",
+                    "        std::memcpy(vector_field, values, sizeof values);",
+                ])
+            else:
+                convention = "__cdecl"
+                parameters = ["const void*"]
+                arguments = ["values"]
+            stack_slots = 0
+            body = ["    __asm {", "        // Preserve the aligned load and original SHUFPS selector.",
+                    *[f"        _emit {byte:#x}" for byte in bytes.fromhex(routine["x86_bytes"])], "    }"]
         elif kind == FRAMED_SSE_TRANSFER_KIND:
             naked = True
             parameters = ["void*", "std::uint32_t", "void*"]
@@ -1313,6 +1346,8 @@ def emit(out, routines, digest, *, fixed_data_fixture_base=None):
             result_type = "std::uint8_t"
         elif kind == X87_LOAD_KIND or (kind == FIXED_ADDRESS_LOAD_KIND and operand["result"] == "st0"):
             result_type = "float" if operand["width"] == 4 else "double"
+        elif kind == FRAMED_SSE_SHUFFLE_KIND:
+            result_type = "std::uintptr_t" if operand["receiver"] else "__m128"
         elif kind == X87_CONSTANT_KIND:
             result_type = "double"
         elif kind == REALIGNED_X87_COPY_KIND or (kind == FRAMED_SCALAR_KIND and operand["mode"] == "empty"):
@@ -1507,6 +1542,23 @@ def emit(out, routines, digest, *, fixed_data_fixture_base=None):
                 f"        std::memcpy(&value, storage, {operand['width']});",
                 "        return print_result(value);",
             ]
+        elif kind == FRAMED_SSE_SHUFFLE_KIND:
+            case = [*replay_setup]
+            if operand["receiver"]:
+                case.extend([
+                    f"        if ({call} != reinterpret_cast<std::uintptr_t>(result)) return 3;",
+                    "        if (std::memcmp(result, expected, sizeof expected) ||",
+                    "            std::memcmp(vector_field, values, sizeof values)) return 3;",
+                    f"        if ({symbol}(receiver, 0u, vector_field) != reinterpret_cast<std::uintptr_t>(vector_field) ||",
+                    "            std::memcmp(vector_field, expected, sizeof expected)) return 3;",
+                ])
+            else:
+                case.extend([
+                    f"        const __m128 shuffled = {call};",
+                    "        std::memcpy(result, &shuffled, sizeof result);",
+                    "        if (std::memcmp(result, expected, sizeof expected)) return 3;",
+                ])
+            case.append("        return print_result(field);")
         elif kind == FRAMED_SSE_TRANSFER_KIND:
             case = [
                 *replay_setup,

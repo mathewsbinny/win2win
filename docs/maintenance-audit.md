@@ -82,9 +82,10 @@ verification gate.
   Another 30 source-ready routines outside the prior ledger matched linked
   bytes and behavior. The multiword swap decoder then qualified 35 more
   routines, preserving the original access order on partially overlapping
-  buffers and the observed callee stack cleanup. The updated 98,358-row
-  index has 14,143 verified bodies and no pending entries supported by
-  the current generic leaf exporter.
+  buffers and the observed callee stack cleanup. Aligned SSE shuffles added
+  another 34 bodies, including XMM0 returns and alias-safe memory stores.
+  The updated 98,358-row index has 14,177 verified bodies and no pending
+  entries supported by the current generic leaf exporter.
   A rebuilt 28-function cohort matched function bytes, relocation records,
   and offline behavior. The authored matching PE also remained byte-identical.
 

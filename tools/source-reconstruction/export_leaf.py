@@ -25,6 +25,7 @@ from leaf_decode import (
     FIXED_STACK_STORE_READ_LIMIT,
     FRAMED_SCALAR_KIND,
     FRAMED_SSE_READ_LIMIT,
+    FRAMED_SSE_SHUFFLE_KIND,
     FRAMED_SSE_TRANSFER_KIND,
     FRAME_ZERO_LOW8_KIND,
     IMMEDIATE_STORE_KINDS,
@@ -73,6 +74,7 @@ from leaf_decode import (
     decode_base_displacement,
     decode_fixed_stack_store_leaf,
     decode_ordered_dword_swap_leaf,
+    decode_framed_sse_shuffle_leaf,
     decode_framed_sse_transfer_leaf,
     decode_ordered_receiver_copy_leaf,
     decode_ordered_stack_receiver_leaf,
@@ -160,8 +162,9 @@ def recover(pe, entry, *, allow_fixed_addresses=False):
             if (extended is None and code.startswith(b"\x8b\x54\x24")
                     and code[4:6] in (b"\x8b\xc1", b"\x89\xc8")):
                 extended = decode_receiver_argument_init_leaf(read_code(pe, entry, ARGUMENT_INIT_READ_LIMIT))
-            if extended is None and code.startswith(REALIGNED_FRAME + b"\xf3\x0f"):
-                extended = decode_framed_sse_transfer_leaf(read_code(pe, entry, FRAMED_SSE_READ_LIMIT))
+            if extended is None and code.startswith(REALIGNED_FRAME):
+                window = read_code(pe, entry, FRAMED_SSE_READ_LIMIT)
+                extended = decode_framed_sse_transfer_leaf(window) or decode_framed_sse_shuffle_leaf(window)
         if extended is None and len(code) == SOURCE_READ_LIMIT:
             if code[:3] in (b"\x8b\x44\x24", b"\x8b\x4c\x24"):
                 extended = decode_ordered_dword_swap_leaf(read_code(pe, entry, ORDERED_DWORD_SWAP_READ_LIMIT))
@@ -207,7 +210,8 @@ def recover(pe, entry, *, allow_fixed_addresses=False):
                 POINTER_PUBLICATION_KIND, INTERLEAVED_PAIR_KIND, SCALED_RECEIVER_ADD_KIND,
                 FRAMED_SCALAR_KIND, SCALAR_SUBTRACT_KIND, X87_CONSTANT_KIND, CONDITIONAL_SCALAR_KIND,
                 NULL_GUARDED_POINTER_KIND, REPEATED_FILL_KIND, RECEIVER_COMPARE_KIND, RECIPROCAL_DIFFERENCE_KIND,
-                ORDERED_RECEIVER_COPY_KIND, FRAMED_SSE_TRANSFER_KIND, REALIGNED_X87_COPY_KIND, RECEIVER_BIT_SELECT_KIND,
+                ORDERED_RECEIVER_COPY_KIND, FRAMED_SSE_TRANSFER_KIND, FRAMED_SSE_SHUFFLE_KIND,
+                REALIGNED_X87_COPY_KIND, RECEIVER_BIT_SELECT_KIND,
                 RECEIVER_MASKED_LOAD_KIND, RECEIVER_DIRTY_STATE_KIND, STACK_BOOL_KIND, ORDERED_STACK_RECEIVER_KIND):
         sites = relocation_sites(pe)
         rva = entry - pe.OPTIONAL_HEADER.ImageBase
@@ -219,7 +223,8 @@ def recover(pe, entry, *, allow_fixed_addresses=False):
         extends_before_entry |= kind in (FRAMED_SCALAR_KIND, SCALAR_SUBTRACT_KIND, X87_CONSTANT_KIND,
                                           CONDITIONAL_SCALAR_KIND, NULL_GUARDED_POINTER_KIND, REPEATED_FILL_KIND,
                                           RECEIVER_COMPARE_KIND, RECIPROCAL_DIFFERENCE_KIND, ORDERED_RECEIVER_COPY_KIND,
-                                          FRAMED_SSE_TRANSFER_KIND, REALIGNED_X87_COPY_KIND, RECEIVER_BIT_SELECT_KIND,
+                                          FRAMED_SSE_TRANSFER_KIND, FRAMED_SSE_SHUFFLE_KIND,
+                                          REALIGNED_X87_COPY_KIND, RECEIVER_BIT_SELECT_KIND,
                                           RECEIVER_MASKED_LOAD_KIND, RECEIVER_DIRTY_STATE_KIND,
                                           STACK_BOOL_KIND, ORDERED_STACK_RECEIVER_KIND)
         position = bisect_left(sites, rva - 3 if extends_before_entry else rva)
