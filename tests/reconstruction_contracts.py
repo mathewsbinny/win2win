@@ -1015,6 +1015,48 @@ def check_repeated_register_stdcall():
                                original, rebuilt), "undeclared prefix memory access at 0x74000000")
 
 
+def check_modeled_thunk_output():
+    from verify_call_frontier import REGISTERS, SCHEMA, verify
+
+    entry, slot, target = 0x401000, 0x72000000, 0x73001000
+    output = 0x74001000
+    # The import returns without popping the argument. The caller removes it.
+    front = bytes.fromhex("6800100074 e816000000 83c404 e81e000000")
+    thunk = bytes.fromhex("ff2500000072")
+    code = front.ljust(0x20, bytes([0xcc])) + thunk
+    code = code.ljust(0x30, bytes([0xcc])) + bytes([0xc3])
+    with TemporaryDirectory(prefix="w2w-modeled-thunk-") as tmp:
+        original, rebuilt = (Path(tmp) / name for name in ("original.exe", "rebuilt.exe"))
+        original.write_bytes(make_pe(code))
+        rebuilt.write_bytes(make_pe(code))
+        effect = {"argument": 0, "before": "01020304", "after": "aabbccdd"}
+        model = {"call": entry + 5, "slot": slot, "target": target, "thunk": entry + 0x20,
+                 "cleanup": "cdecl", "arguments": [output], "eax": 1, "outputs": [effect]}
+        side = {"sha256": digest(original), "entry": entry, "call": entry + 13, "target": entry + 0x30,
+                "ranges": [{"start": entry, "end": entry + len(front)},
+                           {"start": entry + 0x20, "end": entry + 0x20 + len(thunk)}],
+                "modeled_returns": [model]}
+        contract = {"schema": SCHEMA, "original": side, "rebuilt": side,
+                    "registers": dict.fromkeys(REGISTERS, 0) | {"esp": 0x71001000, "eflags": 2},
+                    "memory_inputs": [{"address": 0x71000ff8, "bytes": "0000000000000000"},
+                                      {"address": slot, "bytes": "00100073"},
+                                      {"address": output, "bytes": "01020304"}]}
+        result = verify(contract, original, rebuilt)
+        assert result["behavior_matches"] and result["executed_bytes"]["byte_exact"]
+        assert result["inputs"]["original"]["instruction_vas"] == [entry, entry + 5, entry + 0x20, entry + 10]
+        assert result["original"]["registers"]["esp"] == 0x71001000
+        assert result["original"]["memory"][-1] == effect["after"]
+        assert result["original"]["modeled_calls"] == [
+            {"arguments": [output], "eax": 1, "outputs": [
+                {"address": output, "before": effect["before"], "after": effect["after"]}]},
+        ]
+        wrong = dict(model, outputs=[dict(effect, before="00000000")])
+        rejects(lambda: verify(dict(contract, rebuilt=dict(side, modeled_returns=[wrong])),
+                               original, rebuilt), "unexpected modeled output preimage")
+        rejects(lambda: verify(dict(contract, memory_inputs=contract["memory_inputs"][:-1]),
+                               original, rebuilt), "undeclared modeled output")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ctest", type=Path, default=shutil.which("ctest"))
@@ -1044,6 +1086,7 @@ def main():
     check_return_frontier()
     check_modeled_stdcall()
     check_repeated_register_stdcall()
+    check_modeled_thunk_output()
     print("Checkpoint receipts, initializer order, cache, recipe, graph-index and labelled Verification Mode contracts passed.")
 
 

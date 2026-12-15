@@ -62,7 +62,7 @@ and accounts for the execution budget precisely when a slice stops.
 
 ## Win32 source reconstruction
 
-The separate 98,358-row x86 source index has **14,205 byte-verified function
+The separate 98,358-row x86 source index has **14,209 byte-verified function
 bodies**. A bounded BFBC2 startup checkpoint verified behavior for **2,989 of
 2,989 non-null C++ initializer slots** in order. The standalone x86 menu,
 playable level, and whole-game PE identity remain separate open milestones.
@@ -184,6 +184,21 @@ The complete 278-byte allocator body matched with zero base relocations
 and is admitted in the body ledger. Both tail comparisons preserved
 all six graph fingerprints and passed all 22 Verification Mode tests.
 The enclosing owner's initialization and subsequent startup remain open.
+
+The rebuilt owner initialization now reaches its second allocation at
+`0x0041a67b` with matching arguments for 152 bytes and four-byte
+alignment. The offline replay matched the process and thread
+pseudo-handles, a modeled `DuplicateHandle` output, and both 76-byte
+zeroing calls via the original CRT thunk. The handle token is local to the
+replay. A separate native Win32 fixture confirmed that the duplicate
+refers to the current thread, is noninheritable, and can be closed in ten
+fresh processes. The joined replay matched 133 executed bytes and 25
+guest memory writes and checked 40 pinned boundaries and 39 edges.
+
+Four previously observed wrappers were admitted to the whole-body
+ledger after their complete linked bytes, relocations, pinned entries,
+and executed returns were independently checked. The enclosing owner's
+second allocation and publication remain open.
 
 ## Checkpoint history and next build
 

@@ -86,6 +86,14 @@ report includes modeled calls in order and compares only image code in
 its executed-byte report. Keep the host-side effect and its provenance
 in the batch evidence. The return stub models the register and stack effects.
 
+Use `modeled_returns` for new contracts. Existing `stdcall_returns`
+contracts remain supported. The optional `cleanup` field accepts `cdecl`
+when image code cleans up the arguments. For a direct call to a single
+PE jump thunk, set `thunk` to that address and include the jump in
+the executable ranges. Each `outputs` row binds its bytes to a zero-based
+pointer `argument` and requires the declared `before` bytes before writing
+`after`. Output memory must be active at the modeled return.
+
 For a call through a register loaded from the import table, declare the
 `register` along with the witnessed `slot`. The replay checks both
 values. List repeated calls in execution order, including repeated visits
