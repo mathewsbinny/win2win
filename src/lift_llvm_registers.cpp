@@ -3,6 +3,7 @@
 #include "lift_instruction.hpp"
 #include "win2win/runtime.hpp"
 
+#include <algorithm>
 #include <sstream>
 
 namespace wr::lift_llvm_registers {
@@ -80,8 +81,7 @@ struct Run : RunState {
         unknown_flags=(unknown_flags&~known)|unknown;
     }
 
-    void write_flags(const std::string& result,const std::string& left,const std::string& right,
-                     unsigned width,bool arithmetic,bool subtract,const std::string& carry) {
+    std::string sign_zero_parity(const std::string& result,unsigned width) {
         const auto zero=value("icmp eq i32 "+result+", 0");
         const auto zf=value("select i1 "+zero+", i32 64, i32 0");
         const auto sign_bit=std::to_string(U32{1}<<(width-1));
@@ -91,8 +91,14 @@ struct Run : RunState {
         const auto parity_bit=value("and i8 "+parity+", 1");
         const auto even=value("icmp eq i8 "+parity_bit+", 0");
         const auto pf=value("select i1 "+even+", i32 4, i32 0");
-        auto bits=binary("or",binary("or",zf,sf),pf);
+        return binary("or",binary("or",zf,sf),pf);
+    }
+
+    void write_flags(const std::string& result,const std::string& left,const std::string& right,
+                     unsigned width,bool arithmetic,bool subtract,const std::string& carry) {
+        auto bits=sign_zero_parity(result,width);
         if(arithmetic) {
+            const auto sign_bit=std::to_string(U32{1}<<(width-1));
             const auto changed_left=binary("xor",left,result);
             const auto changed_operand=binary("xor",subtract?left:right,subtract?right:result);
             const auto overflow=binary("and",binary("and",changed_operand,changed_left),sign_bit);
@@ -105,6 +111,43 @@ struct Run : RunState {
         const auto written=arithmetic?(carry.empty()?STATUS_FLAGS&~CF:STATUS_FLAGS):logic_mask;
         flags=binary("or",binary("and",read_flags(),std::to_string(~written)),bits);
         define_flags(written,arithmetic?0u:AF);
+    }
+
+    bool shift(const lift_bit_operations::Shift& operation) {
+        using lift_bit_operations::ShiftKind;
+        const auto* reg=std::get_if<Register>(&operation.destination);
+        const auto* immediate=std::get_if<U32>(&operation.count);
+        if(!reg || !immediate || operation.kind>ShiftKind::arithmetic_right)return false;
+        const unsigned count=*immediate&31u;
+        if(!count)return true;
+        const auto width=reg->width;
+        const bool left=operation.kind==ShiftKind::left;
+        const bool arithmetic=operation.kind==ShiftKind::arithmetic_right;
+        const auto original=read(*reg);
+        const auto input=arithmetic?extend(original,width,true):original;
+        // The IR operates on i32 and the guest count is already masked to
+        // 0-31. Narrow results are masked after computing the shift.
+        const auto result=extend(binary(left?"shl":arithmetic?"ashr":"lshr",input,std::to_string(count)),
+                                 width,false);
+        std::string carry="0";
+        if(arithmetic || count<=width) {
+            const auto bit=left?width-count:std::min(count,width)-1;
+            carry=binary("and",binary("lshr",original,std::to_string(bit)),"1");
+        }
+        auto bits=binary("or",sign_zero_parity(result,width),carry);
+        U32 written=SF|ZF|PF|CF;
+        if(count==1) {
+            if(!arithmetic) {
+                const auto sign=binary("lshr",left?result:original,std::to_string(width-1));
+                const auto overflow=left?binary("xor",sign,carry):sign;
+                bits=binary("or",bits,binary("shl",overflow,"11"));
+            }
+            written|=OF;
+        }
+        flags=binary("or",binary("and",read_flags(),std::to_string(~written)),bits);
+        const U32 unknown_carry=!arithmetic && count>=width?CF:0u;
+        define_flags(written&~unknown_carry,(STATUS_FLAGS&~written)|unknown_carry);
+        return write(operation.destination,result);
     }
 
     bool implicit(lift_scalar_misc::Implicit kind) {
@@ -158,6 +201,10 @@ struct Run : RunState {
     }
 
     bool instruction(const lift_instruction::LoweredInstruction& operation) {
+        if(operation.bit_operation) {
+            const auto* scalar_shift=std::get_if<lift_bit_operations::Shift>(&*operation.bit_operation);
+            return scalar_shift && shift(*scalar_shift);
+        }
         if(operation.scalar_misc) {
             const auto* form=std::get_if<lift_scalar_misc::Implicit>(&operation.scalar_misc->operation);
             return form && implicit(*form);
