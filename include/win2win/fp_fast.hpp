@@ -86,6 +86,24 @@ inline void f87_change_sign(State& s,Cpu& backing,X87Native native,unsigned opco
     f87_record_register(fp,s.eip,opcode,top);
 }
 
+namespace detail {
+
+// FXSAVE stores the x87 values in eight 16-byte logical slots. Copy one
+// non-overlapping slot at a time, starting at the appropriate end.
+inline void shift_x87_slots_for_push(FpState& fp) noexcept {
+    auto* const slots = fp.bytes.data();
+    for (unsigned index = 7; index > 0; --index)
+        std::memcpy(slots + f87_slot(index), slots + f87_slot(index - 1), 16);
+}
+
+inline void shift_x87_slots_for_pop(FpState& fp) noexcept {
+    auto* const slots = fp.bytes.data();
+    for (unsigned index = 0; index < 7; ++index)
+        std::memcpy(slots + f87_slot(index), slots + f87_slot(index + 1), 16);
+}
+
+} // namespace detail
+
 inline unsigned f87_pop_register(FpState& fp,unsigned top) {
     // FXSAVE numbers slots relative to TOP. Keep the popped physical
     // register value in the tail slot even though its tag is empty.
@@ -93,17 +111,14 @@ inline unsigned f87_pop_register(FpState& fp,unsigned top) {
     auto* const st0=fp.bytes.data()+f87_slot(0);
     std::array<std::uint8_t,slot_size> retired;
     std::memcpy(retired.data(),st0,slot_size);
-    std::memmove(st0,st0+slot_size,7u*slot_size);
+    detail::shift_x87_slots_for_pop(fp);
     std::memcpy(st0+7u*slot_size,retired.data(),slot_size);
     fp.bytes[4]&=std::uint8_t(~f87_tag(top,0));
     return (top+1u)&7u;
 }
 
 inline void f87_push_value(FpState& fp, unsigned next_top, X87Value value) {
-    constexpr unsigned slot_size = 16;
-    const auto slot = f87_slot(0);
-    auto* const st0 = fp.bytes.data() + slot;
-    std::memmove(st0 + slot_size, st0, 7u * slot_size);
+    detail::shift_x87_slots_for_push(fp);
     f87_write_value(fp, 0, value);
     fp.bytes[4] |= std::uint8_t(f87_tag(next_top, 0));
 }
@@ -305,7 +320,7 @@ inline void f87_square_root(State& s, Cpu& backing, X87Native native, unsigned o
 inline void f87_push(FpState& fp, double v) noexcept {
     const std::uint16_t fsw = fp.get16(2);
     const unsigned new_top = (((fsw >> 11) & 7u) - 1u) & 7u;
-    std::memmove(fp.bytes.data() + 48u, fp.bytes.data() + 32u, 7u * 16u);
+    detail::shift_x87_slots_for_push(fp);
     f87_f64_to_f80(v, fp.bytes.data() + 32u);
     fp.put16(2, std::uint16_t((fsw & ~0x3800u) | (new_top << 11)));
     fp.bytes[4] |= std::uint8_t(1u << new_top);
@@ -316,7 +331,7 @@ inline void f87_pop(FpState& fp) noexcept {
     const unsigned old_top = (fsw >> 11) & 7u;
     const unsigned new_top = (old_top + 1u) & 7u;
     fp.bytes[4] &= std::uint8_t(~(1u << old_top));
-    std::memmove(fp.bytes.data() + 32u, fp.bytes.data() + 48u, 7u * 16u);
+    detail::shift_x87_slots_for_pop(fp);
     fp.put16(2, std::uint16_t((fsw & ~0x3800u) | (new_top << 11)));
 }
 

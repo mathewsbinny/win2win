@@ -145,6 +145,50 @@ static void exact_x87_sign() {
     CHECK(cpu.fp.bytes==before);
 }
 
+static void x87_stack_slot_layout() {
+    constexpr unsigned slot_size = 16;
+    constexpr wr::X87Value value{0x8000000000000001ull, 0x3fffu};
+    for (unsigned top = 0; top < 8; ++top) {
+        wr::FpState original;
+        for (unsigned index = 0; index < original.bytes.size(); ++index)
+            original.bytes[index] = std::uint8_t(index * 117u);
+        original.put16(2, std::uint16_t((top << 11) | 0x0200u));
+        original.bytes[4] = std::uint8_t(wr::f87_tag(top, 0) | wr::f87_tag(top, 2));
+
+        const auto next_top = (top + 7u) & 7u;
+        auto expected = original;
+        auto* slots = expected.bytes.data() + wr::f87_slot(0);
+        std::memmove(slots + slot_size, slots, 7 * slot_size);
+        wr::f87_write_value(expected, 0, value);
+        expected.bytes[4] |= std::uint8_t(wr::f87_tag(next_top, 0));
+        auto actual = original;
+        wr::f87_push_value(actual, next_top, value);
+        CHECK(actual.bytes == expected.bytes);
+
+        expected.put64(wr::f87_slot(0), 0x8000000000000000ull);
+        expected.put16(2, std::uint16_t((next_top << 11) | 0x0200u));
+        actual = original;
+        wr::f87_push(actual, 1.0);
+        CHECK(actual.bytes == expected.bytes);
+
+        expected = original;
+        const auto* old_slots = original.bytes.data() + wr::f87_slot(0);
+        std::memcpy(slots, old_slots + slot_size, 7 * slot_size);
+        std::memcpy(slots + 7 * slot_size, old_slots, slot_size);
+        expected.bytes[4] &= std::uint8_t(~wr::f87_tag(top, 0));
+        actual = original;
+        CHECK(wr::f87_pop_register(actual, top) == ((top + 1u) & 7u));
+        CHECK(actual.bytes == expected.bytes);
+
+        // Old generated code leaves the final slot unchanged on pop.
+        std::memcpy(slots + 7 * slot_size, old_slots + 7 * slot_size, slot_size);
+        expected.put16(2, std::uint16_t((((top + 1u) & 7u) << 11) | 0x0200u));
+        actual = original;
+        wr::f87_pop(actual);
+        CHECK(actual.bytes == expected.bytes);
+    }
+}
+
 static void exact_x87_register_moves() {
     using wr::X87RegisterMove;
     struct Transfer {
@@ -828,6 +872,7 @@ static void mixed_mmx_sse() {
 int main(){try{
     mixed_mmx_sse();
     exact_x87_sign();
+    x87_stack_slot_layout();
     exact_x87_register_moves();
     verified_x87_arithmetic();
     exact_x87_register_comparison();
