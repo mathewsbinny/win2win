@@ -52,11 +52,18 @@ void emit_branch_counter_update(std::ostream& out,const BranchCondition& conditi
     if(condition.decrement_width)
         out<<"wr::set_reg(s,wr::ECX,wr::reg(s,wr::ECX,"<<condition.decrement_width<<")-1,"<<condition.decrement_width<<");"<<suffix;
 }
+void emit_non_branch_statement(std::ostream& out,const LoweredInstruction& lowered) {
+    if(const auto& op=lowered.string_operation) {
+        out<<"wr::string_op(s,m,"<<static_cast<unsigned>(op->kind)<<','
+           <<op->operand_width<<','<<op->address_width<<','
+           <<static_cast<unsigned>(op->repeat)<<','<<static_cast<unsigned>(op->segment)<<",budget);";
+    } else out<<lowered.code;
+}
 void emit_lowered_statement(std::ostream& out,const Instruction& i,const LoweredInstruction& lowered) {
     if(lowered.branch) {
         emit_branch_counter_update(out,*lowered.branch);
         out<<"s.eip=("<<render_branch_predicate(*lowered.branch)<<")?"<<number(*i.target)<<':'<<number(i.next())<<';';
-    } else out<<lowered.code;
+    } else emit_non_branch_statement(out,lowered);
 }
 std::set<Address> compute_dead_flags(const Graph& g) {
     std::set<Address> dead;
@@ -485,7 +492,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         const bool observes_return=!lifted_slots.empty() && i.decoded.mnemonic==ZYDIS_MNEMONIC_RET &&
             i.decoded.operand_width==32;
         if(observes_return)body<<"const auto return_stack=s.r[wr::ESP];\n";
-        if(!lowered.branch)body<<lowered.code<<'\n';
+        if(!lowered.branch){emit_non_branch_statement(body,lowered);body<<'\n';}
         const bool observes_indirect=!i.target && (i.flow==Flow::call || i.flow==Flow::jump);
         const bool observes_slot=i.absolute_slot && lifted_slots.contains(*i.absolute_slot);
         if(observes_indirect) {

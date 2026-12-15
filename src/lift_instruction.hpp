@@ -13,9 +13,21 @@ struct BranchCondition {
     BranchPredicate predicate;
     unsigned decrement_width{};
 };
+enum class StringKind { move, store, load, compare, scan };
+enum class StringRepeat { none, rep_or_repe, repne };
+enum class StringSegment { default_segment, fs, gs };
+struct StringOperation {
+    StringKind kind;
+    unsigned operand_width;
+    unsigned address_width;
+    StringRepeat repeat;
+    StringSegment segment;
+};
+
 struct LoweredInstruction {
     std::string code;
     std::optional<BranchCondition> branch;
+    std::optional<StringOperation> string_operation;
     bool needs_full_cpu{};
     bool may_fault{};
     bool uses_fast_x87{};

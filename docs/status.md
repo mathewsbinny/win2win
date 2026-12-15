@@ -56,24 +56,17 @@ legacy Winsock resolver lookups, and raises a guest protection fault for scalar
 user-mode port I/O. Generated code checks guest instruction bytes at runtime
 and accounts for the execution budget precisely when a slice stops.
 
-## Checkpoint 1783
+## Checkpoint history and next build
 
-Generation completed in both standard and fast-codegen variants. The standard
-Release build is paused at **step 161 of 258**, before linking. Its completed
-compiler outputs and timing logs are retained. Live launch and audit follow-up
-are paused with it.
+Checkpoints 1782 and 1783 are retired. Their logs, graph pins, and differential
+evidence remain archived. Checkpoint 1782 linked as a private runner.
+Checkpoint 1783 completed standard and fast-codegen emission. Its standard
+Release build stopped at step 161 of 258, before linking.
 
-The standard variant emitted **3.73 GB of C++** and the fast-codegen variant
-emitted **3.76 GB**. The archived 1782 project emitted **0.94 GB**. Both current
-variants repeat budget and byte-verification logic at instruction boundaries.
-The linked executable size, complete native build time, and controlled Aurora
-frame timings are pending for 1783.
-
-When work resumes, finish the baseline and record those measurements before
-compacting the emitted guards. Compare the compact build against the same
-pinned graph, Verification Mode tests, focused differential cases, and Aurora
-scenario. Same-architecture x86 reassembly is a design proposal for testing
-discovery and reference recovery.
+Checkpoint 1784 is planned after the current maintenance pass and the fresh
+architecture and technical debt audit. It will use the verified source and
+accepted graph available after that audit. Generation, native build, and
+Aurora measurements for 1784 have not started.
 
 ## Historical private-target milestones (2026-12-10)
 

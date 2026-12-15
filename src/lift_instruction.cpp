@@ -69,19 +69,39 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
     auto width=std::to_string(d.size);
     // String opcodes are distinguished from SSE MOVSD by instruction category.
     if(i.decoded.meta.category==ZYDIS_CATEGORY_STRINGOP || i.decoded.meta.category==ZYDIS_CATEGORY_IOSTRINGOP) {
-        unsigned kind=0,w=8;
+        StringKind kind;
+        unsigned element_width;
         switch(op) {
-        case ZYDIS_MNEMONIC_MOVSB:kind=0;w=8;break;case ZYDIS_MNEMONIC_MOVSW:kind=0;w=16;break;case ZYDIS_MNEMONIC_MOVSD:kind=0;w=32;break;
-        case ZYDIS_MNEMONIC_STOSB:kind=1;w=8;break;case ZYDIS_MNEMONIC_STOSW:kind=1;w=16;break;case ZYDIS_MNEMONIC_STOSD:kind=1;w=32;break;
-        case ZYDIS_MNEMONIC_LODSB:kind=2;w=8;break;case ZYDIS_MNEMONIC_LODSW:kind=2;w=16;break;case ZYDIS_MNEMONIC_LODSD:kind=2;w=32;break;
-        case ZYDIS_MNEMONIC_CMPSB:kind=3;w=8;break;case ZYDIS_MNEMONIC_CMPSW:kind=3;w=16;break;case ZYDIS_MNEMONIC_CMPSD:kind=3;w=32;break;
-        case ZYDIS_MNEMONIC_SCASB:kind=4;w=8;break;case ZYDIS_MNEMONIC_SCASW:kind=4;w=16;break;case ZYDIS_MNEMONIC_SCASD:kind=4;w=32;break;
+        case ZYDIS_MNEMONIC_MOVSB:kind=StringKind::move;element_width=8;break;
+        case ZYDIS_MNEMONIC_MOVSW:kind=StringKind::move;element_width=16;break;
+        case ZYDIS_MNEMONIC_MOVSD:kind=StringKind::move;element_width=32;break;
+        case ZYDIS_MNEMONIC_STOSB:kind=StringKind::store;element_width=8;break;
+        case ZYDIS_MNEMONIC_STOSW:kind=StringKind::store;element_width=16;break;
+        case ZYDIS_MNEMONIC_STOSD:kind=StringKind::store;element_width=32;break;
+        case ZYDIS_MNEMONIC_LODSB:kind=StringKind::load;element_width=8;break;
+        case ZYDIS_MNEMONIC_LODSW:kind=StringKind::load;element_width=16;break;
+        case ZYDIS_MNEMONIC_LODSD:kind=StringKind::load;element_width=32;break;
+        case ZYDIS_MNEMONIC_CMPSB:kind=StringKind::compare;element_width=8;break;
+        case ZYDIS_MNEMONIC_CMPSW:kind=StringKind::compare;element_width=16;break;
+        case ZYDIS_MNEMONIC_CMPSD:kind=StringKind::compare;element_width=32;break;
+        case ZYDIS_MNEMONIC_SCASB:kind=StringKind::scan;element_width=8;break;
+        case ZYDIS_MNEMONIC_SCASW:kind=StringKind::scan;element_width=16;break;
+        case ZYDIS_MNEMONIC_SCASD:kind=StringKind::scan;element_width=32;break;
         default:throw std::runtime_error("port I/O strings are not supported");
         }
-        const unsigned repeat=(i.decoded.attributes&ZYDIS_ATTRIB_HAS_REPNE)?2u:(i.decoded.attributes&(ZYDIS_ATTRIB_HAS_REP|ZYDIS_ATTRIB_HAS_REPE))?1u:0u;
-        unsigned segment=0;
-        for(unsigned n=0;n<i.decoded.operand_count;++n)if(i.operands[n].type==ZYDIS_OPERAND_TYPE_MEMORY){if(i.operands[n].mem.segment==ZYDIS_REGISTER_FS)segment=1;if(i.operands[n].mem.segment==ZYDIS_REGISTER_GS)segment=2;}
-        return require_full_cpu("wr::string_op(s,m,"+std::to_string(kind)+","+std::to_string(w)+","+std::to_string(i.decoded.address_width)+","+std::to_string(repeat)+","+std::to_string(segment)+",budget);",needs_full_cpu);
+        const auto attributes=i.decoded.attributes;
+        auto repeat=StringRepeat::none;
+        if(attributes&ZYDIS_ATTRIB_HAS_REPNE)repeat=StringRepeat::repne;
+        else if(attributes&(ZYDIS_ATTRIB_HAS_REP|ZYDIS_ATTRIB_HAS_REPE))repeat=StringRepeat::rep_or_repe;
+        auto segment=StringSegment::default_segment;
+        for(const auto& operand:std::span(i.operands).first(i.decoded.operand_count)) {
+            if(operand.type!=ZYDIS_OPERAND_TYPE_MEMORY)continue;
+            if(operand.mem.segment==ZYDIS_REGISTER_FS)segment=StringSegment::fs;
+            if(operand.mem.segment==ZYDIS_REGISTER_GS)segment=StringSegment::gs;
+        }
+        lowered.string_operation=StringOperation{kind,element_width,i.decoded.address_width,repeat,segment};
+        needs_full_cpu=true;
+        return {};
     }
     if(i.decoded.attributes&(ZYDIS_ATTRIB_HAS_REP|ZYDIS_ATTRIB_HAS_REPE|ZYDIS_ATTRIB_HAS_REPNE))throw std::runtime_error("unsupported repeated instruction");
     if(i.flow==Flow::conditional) {
@@ -363,7 +383,7 @@ LoweredInstruction lower(const Instruction& i,bool skip_flags,bool fast_x87) {
     result.may_fault=i.decoded.mnemonic!=ZYDIS_MNEMONIC_LEA &&
         std::ranges::any_of(operands,[](const auto& operand){return operand.type==ZYDIS_OPERAND_TYPE_MEMORY;});
     result.code=translate_unlocked(i,skip_flags,fast_x87,result);
-    if(result.branch)return result; // Conditional control transfers do not accept LOCK.
+    if(result.branch || result.string_operation)return result; // These encodings do not accept LOCK.
     if(i.decoded.mnemonic==ZYDIS_MNEMONIC_CMPXCHG8B)return result; // the helper holds the memory lock
     if(i.decoded.mnemonic==ZYDIS_MNEMONIC_XCHG && (i.operands[0].type==ZYDIS_OPERAND_TYPE_MEMORY || i.operands[1].type==ZYDIS_OPERAND_TYPE_MEMORY))
         return result; // handled via Memory::atomic_xchg
