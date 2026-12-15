@@ -1,7 +1,7 @@
 #pragma once
 #include "win2win/core.hpp"
 #include "win2win/import_catalog.hpp"
-#include "win2win/compiled.hpp"
+#include "win2win/dispatch.hpp"
 #include "win2win/hot_block.hpp"
 #include "win2win/gui.hpp"
 #include "win2win/directdraw.hpp"

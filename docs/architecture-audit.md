@@ -26,6 +26,16 @@ separate Win32 workflow builds recovered source into PE32 executables.
 
 Keep the x64 runner as the main gameplay validation path and the Win32 rebuild as a separate source-recovery track. Use the six pinned graph fingerprints and the 22 Verification Mode tests as baseline gates for changes to either track.
 
+## Runtime header follow-up
+
+Process and interpreter headers now include their direct dispatch and
+integer dependencies. The legacy compiled.hpp umbrella remains available
+for older generated sources. Ninja dependency inspection after a full MSVC
+build found no fp_fast.hpp dependency across 58 guest runtime and optional
+module objects. All 1,514 import catalog rows matched and Verification Mode
+passed. The earlier matched process-only preprocessor probe removed 31,691
+bytes from its representative translation unit.
+
 ## Generated build follow-up
 
 Generated MSVC projects now use one PGO mode for the executable and DLL

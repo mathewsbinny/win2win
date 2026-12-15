@@ -1,5 +1,5 @@
 #pragma once
-#include "win2win/compiled.hpp"
+#include "win2win/integer.hpp"
 namespace wr {
 // Decodes and executes a single x86-32 guest instruction at s.eip using Zydis
 // and the same Cpu/Memory/ALU/SSE helpers as statically lifted code.
