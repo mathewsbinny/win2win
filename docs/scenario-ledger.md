@@ -45,6 +45,30 @@ observations establish that a recorded native run targeted that location.
 An unobserved location may be outside the capture's route or instrumentation.
 Advancing from one instruction is narrower than passing the Aurora milestone.
 
+## Prioritize indirect transfers against the pinned graph
+
+Pass existing raw captures from the same executable to repeated
+`--input` arguments on `compile_frida_trace.py` to combine their observations.
+Then compare the unified source and target pairs with the verified graph export.
+
+```sh
+python tools/audit_trace_edges.py --trace local/combined.trace.json \
+  --graph local/pinned-graph --out local/trace-edge-audit.json
+```
+
+The output includes graph hashes, observed transfer counts, and a
+`candidates` list for `compile_seed_batch.py`. Only targets without a known
+instruction boundary enter that list. A pair with two indexed addresses
+and no matching graph edge is a dispatch investigation. The report is
+limited to the transfers captured in the supplied traces.
+
+For a PE32 image with HIGHLOW relocations, run
+`python tools/audit_relocated_vtables.py --image local/game.exe --graph local/pinned-graph --out local/vtables.json`
+with `pefile` installed. It retains secondary RTTI locators and initial
+relocated entries from writable and read-only tables. Candidate targets
+can go through the same isolated seed validation. A writable table may
+change after load.
+
 ## Compare observed API returns by scenario segment
 
 Record sequence bounds on both runs for each independently observed transition

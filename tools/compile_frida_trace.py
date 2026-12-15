@@ -14,6 +14,7 @@ def compile_traces(image: Path, inputs: list[Path]) -> dict:
     sha = trace_profile.file_sha256(image)
     preferred_base, image_size = trace_profile.pe32_image_layout(image)
     counts: Counter[tuple[int, str]] = Counter()
+    edges: Counter[tuple[int, int, str]] = Counter()
     observed_bases: set[int] = set()
     for path in inputs:
         saw_run = False
@@ -44,19 +45,32 @@ def compile_traces(image: Path, inputs: list[Path]) -> dict:
                         raise ValueError(f'{path}:{number}: invalid indirect target RVA')
                     if branch not in ('call', 'jmp'):
                         raise ValueError(f'{path}:{number}: invalid indirect branch kind')
-                    if rva < image_size:
-                        counts[(rva, 'indirect-call' if branch == 'call' else 'indirect-jump')] += 1
+                    if rva >= image_size:
+                        continue
+                    kind = 'indirect-call' if branch == 'call' else 'indirect-jump'
+                    counts[(rva, kind)] += 1
+                    if 'source' in row:
+                        source = row['source']
+                        source_rva = source.get('rva') if isinstance(source, dict) else None
+                        if type(source_rva) is not int or not 0 <= source_rva <= 0xffffffff:
+                            raise ValueError(f'{path}:{number}: invalid indirect source RVA')
+                        if source_rva < image_size:
+                            edges[(source_rva, rva, kind)] += 1
         if not saw_run:
             raise ValueError(f'{path}: missing run header')
     if not observed_bases:
         raise ValueError('input traces have no observed image base')
     targets = [{'image_sha256': sha, 'target_rva': rva, 'kind': kind, 'count': count}
                for (rva, kind), count in sorted(counts.items())]
+    transfers = [{'image_sha256': sha, 'source_rva': source, 'target_rva': target,
+                  'kind': kind, 'count': count}
+                 for (source, target, kind), count in sorted(edges.items())]
     return {'schema': 'win2win.local-trace.v1',
             'images': [{'role': 'primary', 'name': image.name, 'sha256': sha,
                         'image_base': preferred_base, 'image_size': image_size,
                         'observed_image_bases': sorted(observed_bases)}],
-            'indirect_targets': targets, 'loaded_modules': [], 'export_lookups': []}
+            'indirect_targets': targets, 'indirect_edges': transfers,
+            'loaded_modules': [], 'export_lookups': []}
 
 
 def main() -> int:
@@ -68,7 +82,8 @@ def main() -> int:
     result = compile_traces(args.image.resolve(strict=True),
                             [path.resolve(strict=True) for path in args.input])
     trace_profile.write_json_atomic(args.out, result)
-    print(f"neutral trace: {len(result['indirect_targets'])} unique targets")
+    print(f"neutral trace: {len(result['indirect_targets'])} unique targets, "
+          f"{len(result['indirect_edges'])} observed site-target pairs")
     return 0
 
 

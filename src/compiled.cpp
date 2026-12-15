@@ -3,6 +3,26 @@
 #include <new>
 
 namespace wr {
+namespace detail {
+
+// Keep exception object construction out of generated code, including LTO builds.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define WIN2WIN_COLD_FAULT __declspec(noinline)
+#else
+#define WIN2WIN_COLD_FAULT [[gnu::cold,gnu::noinline]]
+#endif
+
+WIN2WIN_COLD_FAULT void raise_guest_fault(FaultKind kind,U32 pc,const char* message) {
+    throw GuestFault(kind,pc,message);
+}
+
+WIN2WIN_COLD_FAULT void raise_divide_fault(DivideError error,U32 pc,const char* message) {
+    throw GuestFault(error,pc,message);
+}
+
+#undef WIN2WIN_COLD_FAULT
+
+} // namespace detail
 namespace {
 
 struct RegionKey {
@@ -68,7 +88,7 @@ LiftedCodeGuard::LiftedCodeGuard(Memory& memory, U32 region_base, std::span<cons
 }
 
 void LiftedCodeGuard::throw_budget(U32 pc) {
-    throw GuestFault(FaultKind::budget, pc, "execution budget exhausted");
+    detail::raise_guest_fault(FaultKind::budget,pc,"execution budget exhausted");
 }
 
 void LiftedCodeGuard::verify_slow(U32 pc, std::size_t index, const std::uint8_t* record) {

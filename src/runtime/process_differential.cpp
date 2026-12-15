@@ -110,6 +110,8 @@ std::vector<DiffCase> read_cases(const std::filesystem::path& spec_path) {
 void run_process_differential(Process& process,const Image& image,std::span<const LiftedImage> modules,
                               StepFunction step,PageSliceFunction slice_step,
                               const std::filesystem::path& spec_path,const std::filesystem::path& output_path) {
+    if constexpr (!track_defined_flags)
+        throw std::runtime_error("Differential replay requires WIN2WIN_TRACK_DEFINED_FLAGS=ON");
     const auto cases=read_cases(spec_path);
     process.memory.set_single_threaded(true);
     // Snapshot writable PE image sections once so each case starts with clean .data/.bss.

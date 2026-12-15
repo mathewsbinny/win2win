@@ -460,6 +460,10 @@ int main(int argc,char** argv) {
                 if(command!="project")throw std::runtime_error("--fast-codegen requires project");
                 project_options.fast_codegen=true;continue;
             }
+            if(arg=="--experimental-llvm-register-runs"){
+                if(command!="project")throw std::runtime_error("--experimental-llvm-register-runs requires project");
+                project_options.llvm_register_runs=true;continue;
+            }
             if(arg=="--incremental-layout"){
                 if(command!="project")throw std::runtime_error("--incremental-layout requires project");
                 project_options.incremental_layout=true;continue;

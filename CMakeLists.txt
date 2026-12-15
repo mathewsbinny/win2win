@@ -18,6 +18,7 @@ if(NOT WIN2WIN_TARGET_X64)
 endif()
 option(WIN2WIN_SANITIZERS "Enable AddressSanitizer (and UBSan on GCC/Clang outside MSVC mode)" OFF)
 include(cmake/MSVCAddressSanitizer.cmake)
+option(WIN2WIN_TRACK_DEFINED_FLAGS "Track defined guest status flags for differential testing" ON)
 option(WIN2WIN_HW_FAULT_MEM "Use OS VirtualProtect + SEH hardware-faulted FlatMem" OFF)
 option(WIN2WIN_RUNTIME_ONLY_CORE "Omit compiler analysis and emission from the runtime core archive" OFF)
 option(WIN2WIN_CLANG_TIDY "Run clang-tidy on Win2Win compiler and runtime sources" OFF)
@@ -82,6 +83,7 @@ set_target_properties(win2win_native PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_library(win2win_core_options INTERFACE)
 target_include_directories(win2win_core_options INTERFACE include)
 target_link_libraries(win2win_core_options INTERFACE Zydis)
+target_compile_definitions(win2win_core_options INTERFACE WIN2WIN_TRACK_DEFINED_FLAGS=$<BOOL:${WIN2WIN_TRACK_DEFINED_FLAGS}>)
 
 add_library(win2win_image_objects OBJECT
   src/pe.cpp
@@ -100,6 +102,7 @@ add_library(win2win_compiler_objects OBJECT
   src/indirect.cpp
   src/indirect_batch.cpp
   src/lift.cpp
+  src/lift_llvm_registers.cpp
   src/lift_fp.cpp
   src/lift_x87.cpp
   src/lift_sse_move.cpp
@@ -287,6 +290,9 @@ add_executable(win2win src/main.cpp src/graph_export.cpp)
 target_link_libraries(win2win PRIVATE win2win_compiler win2win_import_catalog)
 include(CTest)
 if(BUILD_TESTING)
+  if(NOT WIN2WIN_TRACK_DEFINED_FLAGS)
+    message(FATAL_ERROR "Win2Win tests require WIN2WIN_TRACK_DEFINED_FLAGS=ON")
+  endif()
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   if(WIN32)
     add_executable(win2win_directdraw_boundary tests/directdraw_boundary.cpp)

@@ -15,6 +15,9 @@ identity and RVAs rather than assuming a particular tracer or load address.
     {"image_sha256":"...", "target_rva":4660, "kind":"indirect-call", "count":7},
     {"image_sha256":"...", "target_rva":8192, "kind":"callback"}
   ],
+  "indirect_edges": [
+    {"image_sha256":"...", "source_rva":4096, "target_rva":4660, "kind":"indirect-call", "count":7}
+  ],
   "loaded_modules": [{"name":"helper.dll", "sha256":"..."}],
   "export_lookups": [{"module":"helper.dll", "symbol":"Run", "resolver":"GetProcAddress"}]
 }
@@ -24,6 +27,11 @@ Target kinds are `indirect-call`, `indirect-jump`, `callback`, and
 `thread-entry`. Adapters should deduplicate targets by image SHA-256, RVA, and
 kind and may attach a positive observation `count`. Paths are deliberately not
 required in the interchange.
+
+The optional `indirect_edges` array retains same-image source and target
+RVAs when the native collector recorded both. Its counts describe pairs.
+The `indirect_targets` counts also include observations that lack a source,
+and the seed compiler continues to consume that target list.
 
 Compile the trace only with the exact local files that supplied observed code:
 

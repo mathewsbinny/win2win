@@ -424,7 +424,7 @@ inline void f87_comi(FastCpu& s, double a, double b) noexcept {
     else if (a < b) f |= CF;
     else if (a == b) f |= ZF;
     s.flags = f;
-    s.defined_flags |= (ZF | PF | CF | OF | SF | AF);
+    update_flag_definitions(s,(ZF | PF | CF | OF | SF | AF));
 }
 
 // Compare normal values and signed zero without rounding the significands.
@@ -460,7 +460,7 @@ inline void f87_compare_register(State& s, Cpu& backing, X87Native native, unsig
     if (integer_flags) {
         const auto comparison = order < 0 ? CF : order == 0 ? ZF : 0u;
         s.flags = (s.flags & ~STATUS_FLAGS) | comparison;
-        s.defined_flags |= STATUS_FLAGS;
+        update_flag_definitions(s,STATUS_FLAGS);
     } else {
         f87_compare_status(fp, order);
     }

@@ -357,6 +357,30 @@ includes PE loading, instruction decoding, and execution support. Existing
 generated projects can select the same build with
 `-DWIN2WIN_RUNTIME_ONLY_CORE=ON`.
 
+Use a fresh build directory to compare Clang-CL and LLD against
+MSVC on the same generated project. Run this from an x64 Visual Studio
+developer shell with `clang-cl` and `lld-link` on PATH and CMake 3.29 or newer.
+
+```powershell
+cmake -S . -B build-clang -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_LINKER_TYPE=LLD -DWIN2WIN_SOURCE=C:/path/to/win2win
+cmake --build build-clang --parallel
+```
+
+For an independent register-state experiment, configure a fast function-lift
+build with `-DWIN2WIN_LOCAL_FAST_CPU=ON`. This isolates the generated
+function's integer state from guest memory pointers and synchronizes it on
+return or fault. The option defaults to off.
+
+Add `--experimental-llvm-register-runs` to a project generation command
+with `--function-lift --fast-codegen` to test direct LLVM output on
+guarded runs of supported 32-bit register instructions. Build the generated
+project with clang-cl. Set `-DWIN2WIN_LLVM_REGISTER_RUNS=OFF` at configure
+time to build the same project using C++ throughout. Other instructions and interrupted runs use the
+generated C++ path.
+
+Keep MSVC-specific PGO options off for the Clang comparison. Use identical
+unity, guard, and verification settings in the two builds.
+
 For repeated function-lift builds, add `--incremental-layout`. It groups
 functions without recovered source filenames by 16 KiB guest address ranges.
 Use `--incremental-range-kib N` to choose 4, 8, 16, 32, 64, or 128 KiB.
@@ -680,6 +704,12 @@ attempts by vector and retired fallback instructions, including per-function
 counts. Fault outcomes and returning-vector outcomes have separate totals.
 Runs that exhaust the instruction budget and unsupported oracle results
 remain skips.
+
+Generated runners accept `--log-missed-edges <file.jsonl>` with
+`--fallback-interpreter`. Each record identifies the previous guest PC
+when known and the target PC successfully executed by the interpreter.
+Join these pairs to decoded graph edges to classify indirect call sites.
+The address-only `--log-missed-seeds` file still feeds seed batches.
 
 ## 10. Parallel-agent rules
 

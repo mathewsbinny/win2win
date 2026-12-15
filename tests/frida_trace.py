@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import struct
@@ -10,6 +11,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
+import audit_trace_edges
 import compile_frida_trace as compiler
 
 
@@ -59,11 +61,81 @@ class FridaTraceTests(unittest.TestCase):
                 trace = root / f'run-{number}.jsonl'
                 trace.write_text('\n'.join(json.dumps(row) for row in (
                     {'type': 'run', 'sha256': sha, 'image_base': base},
-                    {'type': 'indirect', 'branch': 'call', 'target': {'rva': 0x120}})) + '\n')
+                    {'type': 'indirect', 'branch': 'call', 'source': {'rva': 0x200},
+                     'target': {'rva': 0x120}},
+                    {'type': 'indirect', 'branch': 'call', 'source': {'rva': 0x300 + number},
+                     'target': {'rva': 0x120}})) + '\n')
                 traces.append(trace)
             result = compiler.compile_traces(image, traces)
             self.assertEqual(result['images'][0]['observed_image_bases'], [0x700000, 0x900000])
-            self.assertEqual(result['indirect_targets'][0]['count'], 2)
+            self.assertEqual(result['indirect_targets'][0]['count'], 4)
+            self.assertEqual(result['indirect_edges'], [
+                {'image_sha256': sha, 'source_rva': source, 'target_rva': 0x120,
+                 'kind': 'indirect-call', 'count': count}
+                for source, count in [(0x200, 2), (0x300, 1), (0x301, 1)]])
+
+    def test_edge_audit_separates_graph_gaps_from_seed_candidates(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            graph = Path(temporary)
+            sha = '1' * 64
+            base = 0x400000
+            manifest = {'schema': 'win2win.graph-export.v1', 'images': [
+                {'sha256': sha, 'base': base, 'size': 0x4000}], 'diagnostics': []}
+            (graph / 'graph-manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+            (graph / 'pcs.u32le').write_bytes(struct.pack('<3I', base+0x100, base+0x200, base+0x220))
+            (graph / 'edges.u32le').write_bytes(struct.pack('<3I', base+0x100, base+0x200, 12))
+            (graph / 'switches.u32le').write_bytes(b'')
+            trace = {'schema': 'win2win.local-trace.v1', 'indirect_edges': [
+                {'image_sha256': sha, 'source_rva': source, 'target_rva': target,
+                 'kind': 'indirect-call', 'count': count}
+                for source, target, count in [(0x100, 0x200, 3), (0x100, 0x220, 2),
+                                              (0x110, 0x200, 1), (0x100, 0x240, 4)]]}
+            report = audit_trace_edges.audit(trace, graph)
+            self.assertEqual(report['summary'], {
+                'recorded_transfer': 1, 'unindexed_source': 1,
+                'unindexed_target': 1, 'unrecorded_transfer': 1})
+            self.assertEqual(report['candidates'], [{'va': base+0x240, 'observations': 4}])
+            self.assertEqual(report['graph_sha256']['edges.u32le'],
+                             hashlib.sha256((graph / 'edges.u32le').read_bytes()).hexdigest())
+
+    @unittest.skipUnless(importlib.util.find_spec('pefile'), 'optional pefile dependency')
+    def test_relocated_writable_secondary_vtable_has_candidate_provenance(self):
+        from audit_relocated_vtables import audit
+        from fixtures import make_pe, put32
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            image = root / 'fixture.exe'
+            code = bytes.fromhex('c3').ljust(0x20, b'\xcc')
+            code += bytes.fromhex('cc 83e904 c3')
+            data = bytearray(0x100)
+            for offset, value in ((0, 0x402020), (4, 0x401021), (0x24, 4),
+                                  (0x2c, 0x402040), (0x30, 0x402060), (0x68, 1)):
+                put32(data, offset, value)
+            data[0x48:0x50] = b'.?AVC@@\0'
+            struct.pack_into('<II4H', data, 0x80, 0x2000, 16, 0x3000, 0x3004, 0x302c, 0x3030)
+            pe = make_pe(code, data)
+            put32(pe, 0x98+96+5*8, 0x2080)
+            put32(pe, 0x98+100+5*8, 16)
+            image.write_bytes(pe)
+            (root / 'pcs.u32le').write_bytes(struct.pack('<I', 0x401000))
+            manifest = root / 'graph-manifest.json'
+
+            def bind():
+                sha = hashlib.sha256(image.read_bytes()).hexdigest()
+                manifest.write_text(json.dumps({'schema': 'win2win.graph-export.v1',
+                                                'images': [{'sha256': sha}]}), encoding='utf-8')
+
+            bind()
+            result = audit(image, root)
+            self.assertEqual(result['candidates'], [{'va': 0x401021}])
+            self.assertEqual(result['tables'][0]['subobject_offset'], 4)
+            self.assertTrue(result['tables'][0]['writable'])
+            self.assertEqual(result['tables'][0]['entries'][0]['slot_va'], 0x402004)
+            struct.pack_into('<H', pe, 0x400+0x8a, 0)
+            image.write_bytes(pe)
+            bind()
+            self.assertEqual(audit(image, root)['candidates'], [])
 
     def test_rejects_indirect_rows_before_header(self):
         with tempfile.TemporaryDirectory() as temporary:

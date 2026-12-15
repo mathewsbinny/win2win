@@ -1229,6 +1229,29 @@ class Frontend(unittest.TestCase):
                     emitted=(output/'code_page_1025.cpp').read_text()
                     self.assertIn('case 0x401030u:',emitted)
 
+    def test_rtti_secondary_vtable_recovers_unaligned_adjustor_thunk(self):
+        # The secondary vtable has a nonzero COL offset. Its lone entry adjusts
+        # ECX and tail-jumps to an implementation. It has no clean alignment.
+        code = bytes.fromhex('c3').ljust(0x20, b'\xcc')
+        code += bytes.fromhex('66 83e904 eb0a')
+        code = code.ljust(0x30, b'\xcc') + bytes.fromhex('8bc1 c3')
+        data = bytearray(0x90)
+        for offset, value in (
+            (0x00, 0x402020), (0x04, 0x401021),
+            (0x24, 4), (0x2c, 0x402040), (0x30, 0x402060),
+        ):
+            put32(data, offset, value)
+        data[0x48:0x50] = b'.?AVC@@\0'
+        image = make_pe(code, data)
+        put32(image, 0x178+40+36, 0x40000040)
+        ordinary = json.loads(self.invoke('cfg', image).stdout)
+        self.assertNotIn(0x401021, ordinary['function_candidates'])
+        graph = json.loads(self.invoke('cfg', image, '--discover-rtti').stdout)
+        edges = {(edge['from'], edge['to'], edge['kind']) for edge in graph['edges']}
+        self.assertIn((0x401000, 0x401021, 'rtti_vtable_candidate'), edges)
+        self.assertIn((0x401024, 0x401030, 'jump_direct'), edges)
+        self.assertEqual(graph['diagnostics'], [])
+
     def test_jump_table_with_two_taken_guards(self):
         # JBE enters the table directly or through a shared index-preserving load.
         code = bytearray.fromhex(
@@ -1927,6 +1950,36 @@ class Frontend(unittest.TestCase):
         dispatch = (project / 'dispatch.cpp').read_text(encoding='utf-8')
         self.assertEqual(dispatch.count('thread_local wr::IndirectDispatchCache'), 1)
 
+    def test_function_fast_entry_preserves_resume_and_guards_cross_block_flags(self):
+        # add eax,1; jmp target; nop; sub ecx,ecx; ret; helper: ret
+        code = bytes.fromhex('83c001 eb01 90 29c9 c3 c3')
+        project = self.path / 'guarded_fast_paths'
+        self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
+                    '--seed', '0x401009')
+        text = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        primary, helper = text.split('void fn_401009(', 1)
+        self.assertIn('if(s.eip==0x401000u)goto L_401000;', primary)
+        self.assertIn('switch(s.eip)', primary)
+        self.assertIn('case 0x401006u:', primary)
+        first = primary.split('case 0x401000u:', 1)[1].split('case 0x401003u:', 1)[0]
+        self.assertIn('guard.region_current() && completed+3u<=limit && budget>=2u', first)
+        self.assertIn('auto v=a+b;', first)
+        self.assertIn('wr::add(s,a,b,32)', first)
+        self.assertIn('if(s.eip!=0x401009u)return;', helper)
+        self.assertNotIn('switch(s.eip)', helper)
+
+    def test_experimental_llvm_register_run_keeps_step_fallback(self):
+        image = make_pe(bytes.fromhex('b801000000 83c002 83e801 c3'))
+        project = self.path / 'llvm_runs'
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs')
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        text = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('define void @wr_llvm_run_L_401000', ir)
+        self.assertIn('call i8 @llvm.ctpop.i8', ir)
+        self.assertIn('wr_llvm_run_L_401000(s.r.data(),&s.flags,', text)
+        self.assertIn('wr::add(s,a,b,32)', text)
+
     def test_function_lift_fast_codegen(self):
         # 0x401000: xor eax,eax; mov ecx, 5; loop: add eax, ecx; dec ecx; jnz loop;
         #           cmp cl, 0xff; je done; xor eax,eax; ret; done: xor eax,eax; ret
@@ -1936,18 +1989,21 @@ class Frontend(unittest.TestCase):
         self.invoke('project', image, proj, '--function-lift', '--fast-codegen')
         tu = (proj / 'fn_group_0.cpp').read_text(encoding='utf-8')
         self.assertIn('run.last_pc', tu)
+        self.assertIn('wr::LocalFastCpu local{parent_state};auto& s=local.state;', tu)
         self.assertEqual(tu.count('wr::LiftedCodeGuard guard('), 1)
         self.assertNotIn('thread_local', tu)
         self.assertIn('run.first_instruction_prepaid', tu)
         self.assertIn('guard.before(0x401000u,0,kBytes_fn_401000+2,', tu)
         self.assertNotIn('m.exec_epoch()', tu)
-        # Ensure 8-bit CMP+Jcc flag fusion masks operands to &0xffu (prevents 0xff != 0xffffffff bug)
+        # CMP must publish flags before Jcc so a slice can end at either PC.
         proj_pg = self.path / 'pg_proj'
         self.invoke('project', image, proj_pg)
         pg = (proj_pg / 'code_page_1025.cpp').read_text(encoding='utf-8')
         self.assertIn('guard.before(0x401000u,0,kPageBytes_1025+2,', pg)
         self.assertNotIn('thread_local', pg)
-        self.assertIn('&0xffu', pg)
+        cmp_case = pg.split('case 0x40100cu:', 1)[1].split('case 0x40100fu:', 1)[0]
+        self.assertIn('wr::sub(s,a,b,8)', cmp_case)
+        self.assertIn('if(++completed==limit)return;', cmp_case)
         cmake_txt = (proj_pg / 'CMakeLists.txt').read_text(encoding='utf-8')
         self.assertIn('OUTPUT_NAME "${WIN2WIN_OUTPUT_NAME}"', cmake_txt)
         self.assertIn('add_subdirectory("${WIN2WIN_SOURCE}" win2win EXCLUDE_FROM_ALL)', cmake_txt)
@@ -1956,7 +2012,7 @@ class Frontend(unittest.TestCase):
         self.assertIn('win2win_apply_codegen_options(recompiled_program)', cmake_txt)
         self.assertIn('WIN2WIN_PGO_GEN and WIN2WIN_PGO_USE are mutually exclusive', cmake_txt)
         self.assertIn('Win2Win runtime ABI mismatch', cmake_txt)
-        self.assertEqual(json.loads((proj_pg / 'manifest.json').read_text())['generated_runtime_abi'], 1)
+        self.assertEqual(json.loads((proj_pg / 'manifest.json').read_text())['generated_runtime_abi'], 2)
         self.assertRegex(cmake_txt, r'option\(WIN2WIN_UNITY_BUILD "[^"]*" ON\)')
         # Verify --fast-x87 emits the inline helpers with guarded defaults.
         x87_code = bytes.fromhex('d9e8 d9e8 dec1 d91c24 c3') # fld1; fld1; faddp; fstp [esp]; ret

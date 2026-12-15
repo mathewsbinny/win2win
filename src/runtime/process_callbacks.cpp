@@ -100,7 +100,7 @@ U32 Process::callback(U32 address,std::span<const U32> args,bool stdcall,
                                std::string_view(gf.what()).find("cannot translate")!=std::string_view::npos) {
                                 const U32 fb_pc=cpu.eip;
                                 std::uint64_t fb_budget=0;
-                                const bool ok=try_fallback_interpret(cpu,fb_pc,fb_budget,true);
+                                const bool ok=try_fallback_interpret(cpu,fb_pc,fb_budget,true,previous_pc);
                                 if(ok) {
                                     previous_pc=fb_pc;
                                     mt_record_slice(fb_pc,tid,1u);
@@ -114,7 +114,7 @@ U32 Process::callback(U32 address,std::span<const U32> args,bool stdcall,
                 if(!translated) {
                     if(options.fallback_interpreter) {
                         auto fb_budget=options.no_budget?1000ull:mt_checkout_budget(1u,start_pc);
-                        const bool ok=try_fallback_interpret(cpu,start_pc,fb_budget);
+                        const bool ok=try_fallback_interpret(cpu,start_pc,fb_budget,false,previous_pc);
                         if(!options.no_budget)mt_return_budget(fb_budget);
                         if(ok) {
                             previous_pc=start_pc;

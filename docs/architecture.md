@@ -48,6 +48,14 @@ and check the selected Win2Win checkout during configure. A checkout may
 differ by commit if it declares the required revision. When a runtime
 change breaks generated source compatibility, increment the revision in
 include/win2win/generated_runtime_abi.hpp and regenerate the project.
+Generated projects track which guest status flags are defined by default.
+Set `-DWIN2WIN_TRACK_DEFINED_FLAGS=OFF` at configure time for a release
+build without the differential diagnostics. The CPU layout, serialized
+snapshot format, and guest EFLAGS updates are identical in both modes.
+Win2Win's test suite and the generated runner's differential mode require
+tracking. The emitter's flag-state helpers require generated runtime ABI
+2. Regenerate ABI 1 projects to build with this runtime.
+
 The two MSVC PGO options are mutually exclusive. A selected PGO mode
 applies to the generated executable and every generated DLL shard.
 

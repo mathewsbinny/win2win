@@ -166,7 +166,8 @@ U32 resume_exception(Process& process,const Cpu& saved,const Context& original,U
     for (std::size_t index=0; index<registers.size(); ++index)
         process.cpu.r[registers[index]]=edited[39+index];
     process.cpu.flags=edited[48];
-    process.cpu.defined_flags=saved.defined_flags|((edited[48]^original[48])&STATUS_FLAGS);
+    if constexpr (track_defined_flags)
+        process.cpu.defined_flags=saved.defined_flags|((edited[48]^original[48])&STATUS_FLAGS);
     process.cpu.fp=restored_fp;
     return edited[44];
 }

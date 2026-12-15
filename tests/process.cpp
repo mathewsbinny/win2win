@@ -2900,6 +2900,7 @@ try{
             opts.multithreaded=mt;
             opts.fallback_interpreter=true;
             opts.missed_seeds_log=log_path;
+            opts.missed_edges_log=replay_path/("missed_edges_"+std::to_string(mt)+".jsonl");
             opts.instruction_budget=1000;
             wr::Process fp(never_step,opts);
             fp.load(fb_img);
@@ -2914,6 +2915,13 @@ try{
             std::string logged;
             std::getline(in,logged);
             CHECK(logged=="0x00401000");
+            std::ifstream edges(opts.missed_edges_log);
+            std::getline(edges,logged);
+            CHECK(logged==R"({"schema":"win2win.missed-edge.v1","previous_guest_pc":null,"target_guest_pc":4198400})");
+            std::getline(edges,logged);
+            CHECK(logged==R"({"schema":"win2win.missed-edge.v1","previous_guest_pc":4198400,"target_guest_pc":4198405})");
+            std::getline(edges,logged);
+            CHECK(logged==R"({"schema":"win2win.missed-edge.v1","previous_guest_pc":4198405,"target_guest_pc":4198408})");
             std::filesystem::remove(log_path,ec);
         }
     }

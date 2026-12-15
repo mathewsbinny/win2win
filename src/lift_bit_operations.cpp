@@ -13,8 +13,8 @@ using lift_operands::render_address;
 using lift_operands::render_read;
 using lift_operands::render_write;
 
-constexpr auto capture_flags = "wr::FlagState f{s.flags,s.defined_flags};";
-constexpr auto commit_flags = "s.flags=f.flags;s.defined_flags=f.defined_flags;";
+constexpr auto capture_flags = "auto f=wr::capture_flag_state(s);";
+constexpr auto commit_flags = "wr::commit_flag_state(s,f);";
 
 unsigned operand_width(const Destination& operand) {
     return std::visit([](const auto& value) { return value.width; }, operand);

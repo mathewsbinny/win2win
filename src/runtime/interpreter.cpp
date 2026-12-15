@@ -222,13 +222,13 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
     if(mn==ZYDIS_MNEMONIC_INT3) { throw GuestFault(FaultKind::breakpoint, pc, "int3"); }
     if(mn==ZYDIS_MNEMONIC_CLD) { s.flags&=~DF; s.eip=next_pc; return true; }
     if(mn==ZYDIS_MNEMONIC_STD) { s.flags|=DF; s.eip=next_pc; return true; }
-    if(mn==ZYDIS_MNEMONIC_CLC) { s.flags&=~CF; s.defined_flags|=CF; s.eip=next_pc; return true; }
-    if(mn==ZYDIS_MNEMONIC_STC) { s.flags|=CF; s.defined_flags|=CF; s.eip=next_pc; return true; }
-    if(mn==ZYDIS_MNEMONIC_CMC) { s.flags^=CF; s.defined_flags|=CF; s.eip=next_pc; return true; }
+    if(mn==ZYDIS_MNEMONIC_CLC) { s.flags&=~CF; update_flag_definitions(s,CF); s.eip=next_pc; return true; }
+    if(mn==ZYDIS_MNEMONIC_STC) { s.flags|=CF; update_flag_definitions(s,CF); s.eip=next_pc; return true; }
+    if(mn==ZYDIS_MNEMONIC_CMC) { s.flags^=CF; update_flag_definitions(s,CF); s.eip=next_pc; return true; }
     if(mn==ZYDIS_MNEMONIC_SAHF) {
         const U32 ah=reg(s,EAX,8,8);
         s.flags=(s.flags&~(SF|ZF|AF|PF|CF))|(ah&(SF|ZF|AF|PF|CF));
-        s.defined_flags|=(SF|ZF|AF|PF|CF);
+        update_flag_definitions(s,(SF|ZF|AF|PF|CF));
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_LAHF) {
@@ -341,13 +341,13 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
     if(mn==ZYDIS_MNEMONIC_PUSHFD) { s.r[ESP]-=4; m.store(s.r[ESP],s.flags,32); s.eip=next_pc; return true; }
     if(mn==ZYDIS_MNEMONIC_POPFD) {
         const U32 v=m.load(s.r[ESP],32); s.r[ESP]+=4;
-        s.flags=(v&0x00000dd5u)|2u; s.defined_flags|=STATUS_FLAGS;
+        s.flags=(v&0x00000dd5u)|2u; update_flag_definitions(s,STATUS_FLAGS);
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_PUSHF) { s.r[ESP]-=2; m.store(s.r[ESP],s.flags&0xffffu,16); s.eip=next_pc; return true; }
     if(mn==ZYDIS_MNEMONIC_POPF) {
         const U32 v=m.load(s.r[ESP],16); s.r[ESP]+=2;
-        s.flags=((s.flags&0xffff0000u)|(v&0x0dd5u))|2u; s.defined_flags|=STATUS_FLAGS;
+        s.flags=((s.flags&0xffff0000u)|(v&0x0dd5u))|2u; update_flag_definitions(s,STATUS_FLAGS);
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_PUSHAD) {
@@ -405,9 +405,9 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
         unsigned w=0; U32 a=0;
         if(!operands.read(op0,w,a))return false;
         U32 r=0;
-        if(mn==ZYDIS_MNEMONIC_INC) { const U32 cf=s.flags&CF; const U32 df=s.defined_flags&CF; r=add(s,a,1,w); s.flags=(s.flags&~CF)|cf; s.defined_flags=(s.defined_flags&~CF)|df; }
-        else if(mn==ZYDIS_MNEMONIC_DEC) { const U32 cf=s.flags&CF; const U32 df=s.defined_flags&CF; r=sub(s,a,1,w); s.flags=(s.flags&~CF)|cf; s.defined_flags=(s.defined_flags&~CF)|df; }
-        else if(mn==ZYDIS_MNEMONIC_NEG) { r=sub(s,0,a,w); s.flags=(s.flags&~CF)|((a&mask(w))?CF:0u); s.defined_flags|=CF; }
+        if(mn==ZYDIS_MNEMONIC_INC) r=incdec(s,a,w,false);
+        else if(mn==ZYDIS_MNEMONIC_DEC) r=incdec(s,a,w,true);
+        else if(mn==ZYDIS_MNEMONIC_NEG) { r=sub(s,0,a,w); s.flags=(s.flags&~CF)|((a&mask(w))?CF:0u); update_flag_definitions(s,CF); }
         else r=(~a)&mask(w);
         if(!operands.write(op0,r))return false;
         s.eip=next_pc; return true;
@@ -771,7 +771,7 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
         if(unordered)s.flags|=(ZF|PF|CF);
         else if(less)s.flags|=CF;
         else if(eq)s.flags|=ZF;
-        s.defined_flags|=STATUS_FLAGS;
+        update_flag_definitions(s,STATUS_FLAGS);
         s.eip=next_pc; return true;
     }
     if(mn==ZYDIS_MNEMONIC_CVTSI2SS || mn==ZYDIS_MNEMONIC_CVTSI2SD) {

@@ -14,8 +14,8 @@ using lift_operands::render_address;
 using lift_operands::render_read;
 using lift_operands::render_write;
 
-constexpr auto capture_flags = "wr::FlagState f{s.flags,s.defined_flags};";
-constexpr auto commit_flags = "s.flags=f.flags;s.defined_flags=f.defined_flags;";
+constexpr auto capture_flags = "auto f=wr::capture_flag_state(s);";
+constexpr auto commit_flags = "wr::commit_flag_state(s,f);";
 
 std::string read_destination(const Destination& operand) {
     return std::visit([](const auto& value) { return render_read(value); }, operand);
@@ -51,7 +51,7 @@ std::string render_atomic_exchange(const Exchange& exchange, const std::string& 
         read_destination(exchange.source)+";";
     if (exchange.kind == ExchangeKind::add) {
         statement += "wr::FlagState f{};auto a=fm.atomic_rmw<"+width+
-            ">(at,[&](wr::U32 cur){f={s.flags,s.defined_flags};return wr::add(f,cur,b,"+width+");});"+
+            ">(at,[&](wr::U32 cur){f=wr::capture_flag_state(s);return wr::add(f,cur,b,"+width+");});"+
             render_write(exchange.source,"a");
     } else {
         statement += "auto exp=wr::reg(s,wr::EAX,"+width+");const auto acc=exp;"

@@ -59,7 +59,7 @@ struct ProcessOptions {
     std::filesystem::path load_snapshot_path;
     std::string snapshot_before_api;
     std::map<std::string,U32> hotspot_overrides;
-    std::filesystem::path missed_seeds_log;
+    std::filesystem::path missed_seeds_log, missed_edges_log;
     std::set<std::string> trace_apis;
     std::set<U32> first_hit_addresses;
     std::set<U32> indirect_trace_sites;
@@ -317,10 +317,12 @@ private:
     void init_fast_apis();
     bool try_fast_mt_api(Cpu& context,U32 eip,U32 thread_id,std::map<U32,U32>& tls,U32& last_err);
     std::set<U32> missed_seeds_;
+    std::set<std::pair<std::optional<U32>,U32>> missed_edges_;
     std::atomic<std::uint64_t> fallback_interpreted_instructions_{};
     bool snapshot_saved_{false};
     bool large_address_aware_{false};
-    bool try_fallback_interpret(Cpu& context,U32 pc,std::uint64_t& rem_budget,bool prepaid=false);
+    bool try_fallback_interpret(Cpu& context,U32 pc,std::uint64_t& rem_budget,bool prepaid=false,
+                                std::optional<U32> previous_pc={});
     void record_guest_instruction(U32 pc);
     CrashGuestContext crash_guest_context_{};
     CrashGuestContext capture_guest_context();

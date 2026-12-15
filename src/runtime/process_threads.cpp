@@ -721,7 +721,7 @@ void Process::worker_thread_main(U32 handle,Worker& worker) {
                 }
                 if(!translated) {
                     memory.check(eip,1,Memory::Execute);
-                    if(try_fallback_interpret(worker.context,eip,local_budget)) {
+                    if(try_fallback_interpret(worker.context,eip,local_budget,false,worker.previous_pc)) {
                         translated=true;
                         slice.completed=1;
                         slice.last_pc=eip;
@@ -736,7 +736,7 @@ void Process::worker_thread_main(U32 handle,Worker& worker) {
                 if(options.fallback_interpreter && fault.kind==FaultKind::unsupported &&
                    std::string_view(fault.what()).find("cannot translate")!=std::string_view::npos) {
                     std::uint64_t fb_budget=0;
-                    const bool ok=try_fallback_interpret(worker.context,worker.context.eip,fb_budget,true);
+                    const bool ok=try_fallback_interpret(worker.context,worker.context.eip,fb_budget,true,worker.previous_pc);
                     if(ok) {
                         worker.previous_pc=fault.address;
                         mt_record_slice(fault.address,worker.id,1u);
@@ -932,7 +932,7 @@ U32 Process::run_multithreaded() {
                 }
                 if(!translated) {
                     memory.check(eip,1,Memory::Execute);
-                    if(try_fallback_interpret(main_slot_.context,eip,local_budget)) {
+                    if(try_fallback_interpret(main_slot_.context,eip,local_budget,false,previous_pc)) {
                         translated=true;
                         slice.completed=1;
                         slice.last_pc=eip;
@@ -947,7 +947,7 @@ U32 Process::run_multithreaded() {
                 if(options.fallback_interpreter && fault.kind==FaultKind::unsupported &&
                    std::string_view(fault.what()).find("cannot translate")!=std::string_view::npos) {
                     std::uint64_t fb_budget=0;
-                    const bool ok=try_fallback_interpret(main_slot_.context,main_slot_.context.eip,fb_budget,true);
+                    const bool ok=try_fallback_interpret(main_slot_.context,main_slot_.context.eip,fb_budget,true,previous_pc);
                     if(ok) {
                         previous_pc=fault.address;
                         mt_record_slice(fault.address,1u,1u);

@@ -1,8 +1,12 @@
 #pragma once
 #include "win2win/runtime.hpp"
 namespace wr {
+namespace detail {
+[[noreturn]] void raise_guest_fault(FaultKind kind,U32 pc,const char* message);
+[[noreturn]] void raise_divide_fault(DivideError error,U32 pc,const char* message);
+}
 inline void tick(std::uint64_t& budget,U32 pc) {
-    if(!budget)throw GuestFault(FaultKind::budget,pc,"execution budget exhausted");
+    if(!budget)detail::raise_guest_fault(FaultKind::budget,pc,"execution budget exhausted");
     --budget;
 }
 inline U32 crc32c(U32 crc,U32 value,unsigned width) noexcept {
@@ -23,7 +27,7 @@ inline U32 shift(State& s,U32 a,U32 count,unsigned w,unsigned kind) {
         // Only a zero MASKED count preserves OF. A nonzero count that becomes
         // zero modulo 9/17 still leaves OF undefined (RCL/RCR full cycles).
         // Preserve CF and all other flags and the destination in this case.
-        s.defined_flags&=~OF;
+        update_flag_definitions(s,0,OF);
         return a;
     }
     const U32 old=a;
@@ -33,29 +37,29 @@ inline U32 shift(State& s,U32 a,U32 count,unsigned w,unsigned kind) {
     }
     if(kind<3) {
         s.flags=(s.flags&~(SF|ZF|PF|CF))|szp(a,w)|(carry?CF:0u);
-        s.defined_flags=(s.defined_flags|SF|ZF|PF|CF)&~AF;
-        if(kind<2 && masked>=w)s.defined_flags&=~CF;
-    } else {s.flags=(s.flags&~CF)|(carry?CF:0u);s.defined_flags|=CF;}
+        update_flag_definitions(s,SF|ZF|PF|CF,AF);
+        if(kind<2 && masked>=w)update_flag_definitions(s,0,CF);
+    } else {s.flags=(s.flags&~CF)|(carry?CF:0u);update_flag_definitions(s,CF);}
     if(masked==1) {
         U32 of=0;
         if(kind==0 || kind==3 || kind==5)of=bool(a&sign)!=bool(carry)?OF:0u;
         else if(kind==1)of=(old&sign)?OF:0u;
         else if(kind==4 || kind==6)of=bool(a&sign)!=bool(a&(sign>>1))?OF:0u;
-        s.flags=(s.flags&~OF)|of;s.defined_flags|=OF;
-    }else s.defined_flags&=~OF;
+        s.flags=(s.flags&~OF)|of;update_flag_definitions(s,OF);
+    }else update_flag_definitions(s,0,OF);
     return a;
 }
 template<class State>
 inline U32 double_shift_at(State& s,U32 eip,U32 a,U32 b,U32 count,unsigned w,bool right) {
     const unsigned n=count&31u;a&=mask(w);b&=mask(w);if(!n)return a;
-    if(n>w)throw GuestFault(FaultKind::unsupported,eip,"undefined SHLD/SHRD destination");
+    if(n>w)detail::raise_guest_fault(FaultKind::unsupported,eip,"undefined SHLD/SHRD destination");
     const std::uint64_t wide=right?(std::uint64_t(b)<<w)|a:(std::uint64_t(a)<<w)|b;
     const U32 result=right?U32(wide>>n)&mask(w):U32((wide<<n)>>w)&mask(w);
     const U32 carry=right?((a>>(n-1))&1u):((a>>(w-n))&1u);
     s.flags=(s.flags&~(SF|ZF|PF|CF))|szp(result,w)|(carry?CF:0u);
-    s.defined_flags=(s.defined_flags|SF|ZF|PF|CF)&~AF;
-    if(n==1){const auto of=((a^result)&(U32(1)<<(w-1)))?OF:0u;s.flags=(s.flags&~OF)|of;s.defined_flags|=OF;}
-    else s.defined_flags&=~OF;
+    update_flag_definitions(s,SF|ZF|PF|CF,AF);
+    if(n==1){const auto of=((a^result)&(U32(1)<<(w-1)))?OF:0u;s.flags=(s.flags&~OF)|of;update_flag_definitions(s,OF);}
+    else update_flag_definitions(s,0,OF);
     return result;
 }
 template<class State>
@@ -65,7 +69,7 @@ inline U32 double_shift(State& s,U32 a,U32 b,U32 count,unsigned w,bool right) {
 template<class State>
 inline void multiply_flags(State& s,bool overflow) {
     s.flags=(s.flags&~(CF|OF))|(overflow?(CF|OF):0u);
-    s.defined_flags=(s.defined_flags&~STATUS_FLAGS)|CF|OF;
+    update_flag_definitions(s,CF|OF,STATUS_FLAGS);
 }
 template<class State>
 inline U32 imul(State& s,U32 a,U32 b,unsigned w) {
@@ -83,25 +87,25 @@ inline void multiply(State& s,U32 b,unsigned w,bool is_signed) {
 }
 template<class State>
 inline void divide(State& s,U32 divisor,unsigned w,bool is_signed) {
-    divisor&=mask(w);if(!divisor)throw GuestFault(DivideError::zero_divisor,s.eip,"division by zero");
+    divisor&=mask(w);if(!divisor)detail::raise_divide_fault(DivideError::zero_divisor,s.eip,"division by zero");
     const std::uint64_t dividend=w==8?reg(s,EAX,16):(std::uint64_t(reg(s,EDX,w))<<w)|reg(s,EAX,w);
     U32 quotient{},remainder{};
     if(is_signed) {
         const auto a=w==32?std::bit_cast<std::int64_t>(dividend):signed_value(U32(dividend),w*2);
         const auto b=signed_value(divisor,w);
-        if(a==std::numeric_limits<std::int64_t>::min() && b==-1)throw GuestFault(DivideError::quotient_overflow,s.eip,"signed division overflow");
+        if(a==std::numeric_limits<std::int64_t>::min() && b==-1)detail::raise_divide_fault(DivideError::quotient_overflow,s.eip,"signed division overflow");
         const auto q=a/b,r=a%b;
         const auto limit=std::int64_t(1)<<(w-1);
-        if(q < -limit || q>=limit)throw GuestFault(DivideError::quotient_overflow,s.eip,"division quotient overflow");
+        if(q < -limit || q>=limit)detail::raise_divide_fault(DivideError::quotient_overflow,s.eip,"division quotient overflow");
         quotient=U32(q);remainder=U32(r);
     }else {
         const auto q=dividend/divisor;
-        if(q>mask(w))throw GuestFault(DivideError::quotient_overflow,s.eip,"division quotient overflow");
+        if(q>mask(w))detail::raise_divide_fault(DivideError::quotient_overflow,s.eip,"division quotient overflow");
         quotient=U32(q);remainder=U32(dividend%divisor);
     }
     if(w==8){set_reg(s,EAX,quotient,8);set_reg(s,EAX,remainder,8,8);}
     else {set_reg(s,EAX,quotient,w);set_reg(s,EDX,remainder,w);}
-    s.defined_flags&=~STATUS_FLAGS;
+    update_flag_definitions(s,0,STATUS_FLAGS);
 }
 template<class State>
 inline bool test_condition(const State& s,unsigned cc) {
@@ -113,7 +117,7 @@ inline bool test_condition(const State& s,unsigned cc) {
 }
 template<class State>
 inline U32 scan(State& s,U32 source,U32 old,unsigned w,bool reverse) {
-    source&=mask(w);s.defined_flags=(s.defined_flags&~STATUS_FLAGS)|ZF;
+    source&=mask(w);update_flag_definitions(s,ZF,STATUS_FLAGS);
     if(!source){s.flags|=ZF;return old;}// Architecturally undefined destination retained.
     s.flags&=~ZF;return reverse?31u-unsigned(std::countl_zero(source)):unsigned(std::countr_zero(source));
 }
@@ -121,7 +125,7 @@ template<class State>
 inline U32 bit_op(State& s,U32 value,U32 bit,unsigned w,unsigned kind) {
     bit%=w;const U32 m=U32(1)<<bit;
     s.flags=(s.flags&~CF)|((value&m)?CF:0u);
-    s.defined_flags=(s.defined_flags&~(OF|SF|AF|PF))|CF;
+    update_flag_definitions(s,CF,(OF|SF|AF|PF));
     if(kind==1)return value|m;if(kind==2)return value&~m;if(kind==3)return value^m;return value;
 }
 template<class MemoryView>
@@ -134,7 +138,7 @@ inline void cmpxchg8b(Cpu& cpu, MemoryView& memory, U32 address) {
         cpu.r[EDX] = U32(expected >> 32);
     }
     cpu.flags = (cpu.flags & ~ZF) | (equal ? ZF : 0u);
-    cpu.defined_flags |= ZF;
+    update_flag_definitions(cpu,ZF);
 }
 
 inline U32 bit_address(U32 base,U32 bit,unsigned w) {

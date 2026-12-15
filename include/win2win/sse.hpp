@@ -38,7 +38,7 @@ inline FpState sse_result(const Cpu& s,X87Native native,void* operand,U32& flags
 inline void sse_execute(Cpu& s,X87Native native,void* operand,bool integer_flags=false) {
     auto flags=s.flags;
     s.fp=sse_result(s,native,operand,flags);
-    if(integer_flags){s.flags=(s.flags&~STATUS_FLAGS)|(flags&STATUS_FLAGS);s.defined_flags|=STATUS_FLAGS;}
+    if(integer_flags){s.flags=(s.flags&~STATUS_FLAGS)|(flags&STATUS_FLAGS);update_flag_definitions(s,STATUS_FLAGS);}
 }
 inline void sse_memory(Cpu& s,Memory& m,X87Native native,U32 address,unsigned size,bool store,unsigned alignment,bool integer_flags=false) {
     if(size!=4 && size!=8 && size!=16)throw GuestFault(FaultKind::unsupported,s.eip,"unsupported SSE memory width");

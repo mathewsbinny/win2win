@@ -139,6 +139,7 @@ struct SemanticFunctionInfo {
 struct EmitProjectOptions {
     bool function_lift{false};
     bool fast_codegen{false};
+    bool llvm_register_runs{false};
     bool fast_x87{false};
     std::set<Address> fast_x87_entries;
     std::string output_name;

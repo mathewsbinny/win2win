@@ -11,9 +11,19 @@
 #include <string>
 #include <vector>
 
+#ifndef WIN2WIN_TRACK_DEFINED_FLAGS
+#define WIN2WIN_TRACK_DEFINED_FLAGS 1
+#endif
+
 namespace wr {
 using U32=std::uint32_t;
 constexpr U32 CF=1, PF=4, AF=16, ZF=64, SF=128, OF=2048, STATUS_FLAGS=CF|PF|AF|ZF|SF|OF;
+inline constexpr bool track_defined_flags = WIN2WIN_TRACK_DEFINED_FLAGS != 0;
+template<class State>
+inline void update_flag_definitions(State& state, U32 defined, U32 undefined = 0) noexcept {
+    if constexpr (track_defined_flags)
+        state.defined_flags = (state.defined_flags & ~undefined) | defined;
+}
 enum RegisterIndex { EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI };
 enum SegmentIndex { SEG_ES, SEG_CS, SEG_SS, SEG_DS, SEG_FS, SEG_GS };
 enum class LiftedTransfer { call, jump, entry, returned, indirect_call, indirect_jump };
@@ -39,14 +49,38 @@ struct FastCpu {
     bool fs_valid, gs_valid;
     FpState& fp;
     explicit FastCpu(Cpu& c) noexcept
-        : r(c.r), eip(c.eip), flags(c.flags), defined_flags(c.defined_flags),
+        : r(c.r), eip(c.eip), flags(c.flags), defined_flags(track_defined_flags ? c.defined_flags : 0u),
           fs_base(c.fs_base), gs_base(c.gs_base), fs_valid(c.fs_valid), gs_valid(c.gs_valid), fp(c.fp) {}
     void flush_to(Cpu& c) const noexcept {
-        c.r=r; c.eip=eip; c.flags=flags; c.defined_flags=defined_flags;
+        c.r=r; c.eip=eip; c.flags=flags;
+        if constexpr (track_defined_flags) c.defined_flags=defined_flags;
     }
     void reload_from(const Cpu& c) noexcept {
-        r=c.r; eip=c.eip; flags=c.flags; defined_flags=c.defined_flags;
+        r=c.r; eip=c.eip; flags=c.flags;
+        if constexpr (track_defined_flags) defined_flags=c.defined_flags;
         fs_base=c.fs_base; gs_base=c.gs_base; fs_valid=c.fs_valid; gs_valid=c.gs_valid;
+    }
+};
+// Optional function-local storage isolates integer state from pointers
+// reached through guest memory. Keep the shared FPU reference and publish
+// the local state at every exit, including a guest fault.
+struct LocalFastCpu {
+    FastCpu& parent;
+    FastCpu state;
+
+    explicit LocalFastCpu(FastCpu& cpu) noexcept : parent(cpu), state(cpu) {}
+    LocalFastCpu(const LocalFastCpu&) = delete;
+    LocalFastCpu& operator=(const LocalFastCpu&) = delete;
+
+    ~LocalFastCpu() noexcept {
+        parent.r=state.r;
+        parent.eip=state.eip;
+        parent.flags=state.flags;
+        if constexpr (track_defined_flags) parent.defined_flags=state.defined_flags;
+        parent.fs_base=state.fs_base;
+        parent.gs_base=state.gs_base;
+        parent.fs_valid=state.fs_valid;
+        parent.gs_valid=state.gs_valid;
     }
 };
 struct FastCpuSync {
@@ -61,6 +95,15 @@ struct FullCpuScope {
     ~FullCpuScope() noexcept { src.reload_from(dst); }
 };
 struct FlagState { U32 flags{}, defined_flags{}; };
+template<class State>
+inline FlagState capture_flag_state(const State& s) noexcept {
+    return {s.flags, track_defined_flags ? s.defined_flags : 0u};
+}
+template<class State>
+inline void commit_flag_state(State& s, const FlagState& f) noexcept {
+    s.flags = f.flags;
+    if constexpr (track_defined_flags) s.defined_flags = f.defined_flags;
+}
 // Generated only at statically relevant control transfers and lifted exports.
 inline void observe_lifted(Cpu& cpu,LiftedTransfer kind,U32 location,U32 continuation=0) {
     if(cpu.lifted_observer)cpu.lifted_observer(cpu.lifted_observer_context,cpu,kind,location,continuation);
@@ -95,24 +138,24 @@ inline U32 add(State& s,U32 a,U32 b,unsigned width,U32 carry=0) {
     const U32 m=mask(width), sign=U32(1)<<(width-1);a&=m;b&=m;carry&=1;
     const std::uint64_t wide=std::uint64_t(a)+b+carry;const U32 r=U32(wide)&m;
     const U32 f=szp(r,width) | (wide>m?CF:0) | ((~(a^b)&(a^r)&sign)?OF:0) | ((a^b^r)&AF);
-    s.flags=(s.flags&~STATUS_FLAGS)|f;s.defined_flags|=STATUS_FLAGS;return r;
+    s.flags=(s.flags&~STATUS_FLAGS)|f;update_flag_definitions(s,STATUS_FLAGS);return r;
 }
 template<class State>
 inline U32 sub(State& s,U32 a,U32 b,unsigned width,U32 borrow=0) {
     const U32 m=mask(width), sign=U32(1)<<(width-1);a&=m;b&=m;borrow&=1;
     const std::uint64_t rhs=std::uint64_t(b)+borrow;const U32 r=U32(std::uint64_t(a)-rhs)&m;
     const U32 f=szp(r,width) | (std::uint64_t(a)<rhs?CF:0) | (((a^b)&(a^r)&sign)?OF:0) | ((a^b^r)&AF);
-    s.flags=(s.flags&~STATUS_FLAGS)|f;s.defined_flags|=STATUS_FLAGS;return r;
+    s.flags=(s.flags&~STATUS_FLAGS)|f;update_flag_definitions(s,STATUS_FLAGS);return r;
 }
 template<class State>
 inline U32 logic(State& s,U32 r,unsigned width) {
-    r&=mask(width);s.flags=(s.flags&~(CF|PF|ZF|SF|OF))|szp(r,width);s.defined_flags=(s.defined_flags|STATUS_FLAGS)&~AF;return r;
+    r&=mask(width);s.flags=(s.flags&~(CF|PF|ZF|SF|OF))|szp(r,width);update_flag_definitions(s,STATUS_FLAGS&~AF,AF);return r;
 }
 template<class State>
 inline U32 incdec(State& s,U32 a,unsigned width,bool decrement) {
-    const auto carry=s.flags&CF, defined=s.defined_flags&CF;
+    const auto carry=s.flags&CF, defined=track_defined_flags ? s.defined_flags&CF : 0u;
     const auto r=decrement?sub(s,a,1,width):add(s,a,1,width);
-    s.flags=(s.flags&~CF)|carry;s.defined_flags=(s.defined_flags&~CF)|defined;return r;
+    s.flags=(s.flags&~CF)|carry;update_flag_definitions(s,defined,CF);return r;
 }
 template<class State>
 inline void push(State& s,Memory& m,U32 v,unsigned width=32) { const auto p=s.r[ESP]-width/8;m.store(p,v,width);s.r[ESP]=p; }
@@ -130,6 +173,6 @@ inline void popfd_image(State& s,U32 value) {
     // the standard CPUID-presence probe behaves like an IA-32 user process.
     constexpr U32 mutable_user=STATUS_FLAGS|0x100u|DF|0x4000u|0x40000u|0x200000u;
     s.flags=((s.flags&~mutable_user)|(value&mutable_user)|2u)&~0x10000u;
-    s.defined_flags|=STATUS_FLAGS;
+    update_flag_definitions(s,STATUS_FLAGS);
 }
 }

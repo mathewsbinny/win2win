@@ -3,6 +3,7 @@
 #include "win2win/hash.hpp"
 #include "lift_fp.hpp"
 #include "lift_instruction.hpp"
+#include "lift_llvm_registers.hpp"
 #include "lift_operands.hpp"
 #include "project_output.hpp"
 #include <bit>
@@ -14,7 +15,6 @@
 namespace wr {
 namespace {
 using lift_operands::number;
-using lift_operands::read;
 
 using lift_instruction::BranchCondition;
 using lift_instruction::BranchPredicate;
@@ -72,7 +72,7 @@ void emit_non_branch_statement(std::ostream& out,const LoweredInstruction& lower
     else throw std::logic_error("missing typed instruction operation");
 }
 void emit_unsupported_instruction(std::ostream& out,const std::string& reason) {
-    out<<"throw wr::GuestFault(wr::FaultKind::unsupported,s.eip,"<<quote(reason)<<");";
+    out<<"wr::detail::raise_guest_fault(wr::FaultKind::unsupported,s.eip,"<<quote(reason)<<");";
 }
 void emit_lowered_statement(std::ostream& out,const Instruction& i,const LoweredInstruction& lowered) {
     if(lowered.branch) {
@@ -80,104 +80,43 @@ void emit_lowered_statement(std::ostream& out,const Instruction& i,const Lowered
         out<<"s.eip=("<<render_branch_predicate(*lowered.branch)<<")?"<<number(*i.target)<<':'<<number(i.next())<<';';
     } else emit_non_branch_statement(out,lowered);
 }
-std::set<Address> compute_dead_flags(const Graph& g) {
-    std::set<Address> dead;
-    for(const auto& [start,block]:g.blocks) {
-        (void)start;
-        bool flags_live=true;
-        for(auto it=block.instructions.rbegin();it!=block.instructions.rend();++it) {
-            const auto& i=g.instructions.at(*it);
-            const auto op=i.decoded.mnemonic;
-            const bool reads_flags=(i.decoded.cpu_flags && i.decoded.cpu_flags->tested!=0) ||
-                op==ZYDIS_MNEMONIC_PUSHFD || op==ZYDIS_MNEMONIC_PUSHF || op==ZYDIS_MNEMONIC_LAHF ||
-                op==ZYDIS_MNEMONIC_ADC || op==ZYDIS_MNEMONIC_SBB ||
-                op==ZYDIS_MNEMONIC_RCL || op==ZYDIS_MNEMONIC_RCR ||
-                op==ZYDIS_MNEMONIC_CMC || i.flow!=Flow::normal;
-            if(reads_flags) {
-                flags_live=true;
-                continue;
-            }
-            const bool full_overwrite=
-                op==ZYDIS_MNEMONIC_ADD || op==ZYDIS_MNEMONIC_SUB || op==ZYDIS_MNEMONIC_CMP ||
-                op==ZYDIS_MNEMONIC_AND || op==ZYDIS_MNEMONIC_OR || op==ZYDIS_MNEMONIC_XOR ||
-                op==ZYDIS_MNEMONIC_TEST || op==ZYDIS_MNEMONIC_NEG;
-            const bool can_elide=!(i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK) &&
-                (op==ZYDIS_MNEMONIC_ADD || op==ZYDIS_MNEMONIC_SUB || op==ZYDIS_MNEMONIC_AND ||
-                 op==ZYDIS_MNEMONIC_OR || op==ZYDIS_MNEMONIC_XOR || op==ZYDIS_MNEMONIC_NEG ||
-                 op==ZYDIS_MNEMONIC_INC || op==ZYDIS_MNEMONIC_DEC);
-            if(!flags_live && can_elide)dead.insert(*it);
-            if(full_overwrite && !(i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK))flags_live=false;
-        }
+bool overwrites_status_flags(const Instruction& instruction) {
+    if(instruction.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK)return false;
+    switch(instruction.decoded.mnemonic) {
+    case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_CMP:
+    case ZYDIS_MNEMONIC_NEG:
+        return true;
+    default:
+        return false;
     }
-    return dead;
 }
 
-std::set<Address> compute_flag_killing_blocks(const Graph& g) {
-    std::set<Address> kills;
-    for(const auto& [start,block]:g.blocks) {
-        for(const auto pc:block.instructions) {
-            const auto& i=g.instructions.at(pc);
-            const auto op=i.decoded.mnemonic;
-            const bool reads_flags=(i.decoded.cpu_flags && i.decoded.cpu_flags->tested!=0) ||
-                op==ZYDIS_MNEMONIC_PUSHFD || op==ZYDIS_MNEMONIC_PUSHF || op==ZYDIS_MNEMONIC_LAHF ||
-                op==ZYDIS_MNEMONIC_ADC || op==ZYDIS_MNEMONIC_SBB ||
-                op==ZYDIS_MNEMONIC_RCL || op==ZYDIS_MNEMONIC_RCR ||
-                op==ZYDIS_MNEMONIC_CMC;
-            if(reads_flags)break;
-            const bool full_overwrite=!(i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK) &&
-                (op==ZYDIS_MNEMONIC_ADD || op==ZYDIS_MNEMONIC_SUB || op==ZYDIS_MNEMONIC_CMP ||
-                 op==ZYDIS_MNEMONIC_AND || op==ZYDIS_MNEMONIC_OR || op==ZYDIS_MNEMONIC_XOR ||
-                 op==ZYDIS_MNEMONIC_TEST || op==ZYDIS_MNEMONIC_NEG);
-            if(full_overwrite){kills.insert(start);break;}
-            if(i.flow!=Flow::normal)break;
-        }
+bool reads_status_flags(const Instruction& instruction) {
+    // The decoded mask covers other status flag consumers such as CMOVcc.
+    if(instruction.decoded.cpu_flags && instruction.decoded.cpu_flags->tested)return true;
+    switch(instruction.decoded.mnemonic) {
+    case ZYDIS_MNEMONIC_PUSHFD: case ZYDIS_MNEMONIC_PUSHF: case ZYDIS_MNEMONIC_LAHF:
+    case ZYDIS_MNEMONIC_ADC: case ZYDIS_MNEMONIC_SBB: case ZYDIS_MNEMONIC_RCL:
+    case ZYDIS_MNEMONIC_RCR: case ZYDIS_MNEMONIC_CMC:
+        return true;
+    default:
+        return false;
     }
-    return kills;
 }
 
-std::optional<std::string> try_fuse_cmp_jcc(const Instruction& cmp_i,const Instruction& jcc_i) {
-    const auto op=cmp_i.decoded.mnemonic;
-    if(op!=ZYDIS_MNEMONIC_CMP && op!=ZYDIS_MNEMONIC_TEST)return std::nullopt;
-    if(cmp_i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK)return std::nullopt;
-    if(cmp_i.decoded.operand_count_visible<2)return std::nullopt;
-    const auto& d=cmp_i.operands[0];
-    const auto& src=cmp_i.operands[1];
-    const unsigned w=d.size;
-    if(w!=8 && w!=16 && w!=32)return std::nullopt;
-    const std::string stype=(w==32)?"std::int32_t":((w==16)?"std::int16_t":"std::int8_t");
-    const std::string msk=(w==8)?"&0xffu":((w==16)?"&0xffffu":"");
-    const auto jop=jcc_i.decoded.mnemonic;
-    std::string cond;
-    if(op==ZYDIS_MNEMONIC_CMP) {
-        switch(jop) {
-        case ZYDIS_MNEMONIC_JZ:   cond="_fa==_fb";break;
-        case ZYDIS_MNEMONIC_JNZ:  cond="_fa!=_fb";break;
-        case ZYDIS_MNEMONIC_JB:   cond="_fa<_fb";break;
-        case ZYDIS_MNEMONIC_JNB:  cond="_fa>=_fb";break;
-        case ZYDIS_MNEMONIC_JBE:  cond="_fa<=_fb";break;
-        case ZYDIS_MNEMONIC_JNBE: cond="_fa>_fb";break;
-        case ZYDIS_MNEMONIC_JL:   cond=stype+"(_fa)<"+stype+"(_fb)";break;
-        case ZYDIS_MNEMONIC_JNL:  cond=stype+"(_fa)>="+stype+"(_fb)";break;
-        case ZYDIS_MNEMONIC_JLE:  cond=stype+"(_fa)<="+stype+"(_fb)";break;
-        case ZYDIS_MNEMONIC_JNLE: cond=stype+"(_fa)>"+stype+"(_fb)";break;
-        default:return std::nullopt;
-        }
-        return "const wr::U32 _fa=("+read(cmp_i,d)+")"+msk+";const wr::U32 _fb=("+read(cmp_i,src)+")"+msk+";const bool taken=("+cond+");";
-    } else {
-        switch(jop) {
-        case ZYDIS_MNEMONIC_JZ:   cond="_fr==0u";break;
-        case ZYDIS_MNEMONIC_JNZ:  cond="_fr!=0u";break;
-        case ZYDIS_MNEMONIC_JS:   cond=stype+"(_fr)<0";break;
-        case ZYDIS_MNEMONIC_JNS:  cond=stype+"(_fr)>=0";break;
-        case ZYDIS_MNEMONIC_JL:   cond=stype+"(_fr)<0";break;
-        case ZYDIS_MNEMONIC_JNL:  cond=stype+"(_fr)>=0";break;
-        case ZYDIS_MNEMONIC_JLE:  cond=stype+"(_fr)<="+std::string("0");break;
-        case ZYDIS_MNEMONIC_JNLE: cond=stype+"(_fr)>0";break;
-        default:return std::nullopt;
-        }
-        return "const wr::U32 _fr=(("+read(cmp_i,d)+")&("+read(cmp_i,src)+"))"+msk+";const bool taken=("+cond+");";
-    }
+std::optional<std::string> omit_status_flags(const Instruction& instruction) {
+    using lift_scalar_alu::Flags;
+    if(!overwrites_status_flags(instruction) &&
+       instruction.decoded.mnemonic!=ZYDIS_MNEMONIC_INC &&
+       instruction.decoded.mnemonic!=ZYDIS_MNEMONIC_DEC &&
+       instruction.decoded.mnemonic!=ZYDIS_MNEMONIC_AND &&
+       instruction.decoded.mnemonic!=ZYDIS_MNEMONIC_OR &&
+       instruction.decoded.mnemonic!=ZYDIS_MNEMONIC_XOR)return std::nullopt;
+    const auto alu=lift_scalar_alu::lower(instruction,true);
+    if(alu.flags!=Flags::omit)return std::nullopt;
+    return lift_scalar_alu::render(alu);
 }
+
 }
 std::string emit_cpp(const Graph& g,const std::string& name,bool partial) {
     if(name.empty() || !(std::isalpha(static_cast<unsigned char>(name[0])) || name[0]=='_'))throw std::runtime_error("invalid C++ function name");
@@ -346,6 +285,8 @@ std::string coverage_json(const Graph& g,std::span<const CoverageImage> images) 
 void emit_project(const Image& image,const Graph& graph,const std::filesystem::path& output,bool partial,
                   std::span<const LiftedImage> modules,const std::set<Address>& hot_entries,
                   const EmitProjectOptions& project_options) {
+    if(project_options.llvm_register_runs && (!project_options.function_lift || !project_options.fast_codegen))
+        throw std::runtime_error("--experimental-llvm-register-runs requires --function-lift and --fast-codegen");
     if(project_options.incremental_layout && !project_options.function_lift)
         throw std::runtime_error("--incremental-layout requires --function-lift");
     constexpr std::uint32_t default_range_kib=16;
@@ -467,10 +408,6 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         std::vector<std::uint8_t> raw_bytes;
         std::string effects;
         std::optional<BranchCondition> condition;
-        std::string fused_setup;
-        Address fused_jcc_pc{};
-        Address fused_target{};
-        Address fused_next{};
         Flow flow{Flow::normal};
         std::optional<Address> target;
         Address next{};
@@ -484,15 +421,13 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         if(instruction.flow==Flow::normal)out<<"s.eip="<<number(instruction.next)<<";\n";
     };
     std::map<Address,std::vector<PageInsn>> page_insns;
-    const auto dead_flags=compute_dead_flags(graph);
-    const auto flag_killing_blocks=compute_flag_killing_blocks(graph);
     bool hot_uses_fast_x87=false;
     std::map<Address,std::set<std::string>> declarations;std::set<Address> cpu_helper_pages;
     for(const auto& [pc,i]:graph.instructions) {
         LoweredInstruction lowered;
         std::optional<std::string> unsupported_reason;
         const bool fast_x87=project_options.fast_x87 || (!fast_x87_sites.empty() && fast_x87_sites.contains(pc));
-        try{lowered=lift_instruction::lower(i,dead_flags.contains(pc),fast_x87);}catch(const std::exception& e) {
+        try{lowered=lift_instruction::lower(i,false,fast_x87);}catch(const std::exception& e) {
             const auto why="cannot translate "+hex(pc)+" ("+i.text+"): "+e.what();
             if(!partial)throw std::runtime_error(why);
             unsupported_reason=why;
@@ -529,26 +464,11 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             body<<"s.pending_lifted_thunk="<<number(*i.target)
                 <<";s.pending_lifted_continuation="<<number(i.next())<<";\n";
         }
-        PageInsn pi{pc,i.bytes,std::move(body).str(),lowered.branch,"",0,0,0,i.flow,i.target,i.next(),
+        PageInsn pi{pc,i.bytes,std::move(body).str(),lowered.branch,i.flow,i.target,i.next(),
                     unsupported,obs_entry,lowered.may_fault,
                     lowered.needs_full_cpu || obs_entry || observes_return || observes_indirect ||
                     (observes_slot && (i.flow==Flow::call || i.flow==Flow::jump)) || thunk_calls.contains(pc),
                     lowered.uses_fast_x87};
-        if(!unsupported && !obs_entry && (i.decoded.mnemonic==ZYDIS_MNEMONIC_CMP || i.decoded.mnemonic==ZYDIS_MNEMONIC_TEST)) {
-            const auto next_it=graph.instructions.find(i.next());
-            if(next_it!=graph.instructions.end() && (next_it->first>>12)==page &&
-               !lifted_entries.contains(next_it->first) &&
-               next_it->second.flow==Flow::conditional && next_it->second.target &&
-               flag_killing_blocks.contains(*next_it->second.target) &&
-               flag_killing_blocks.contains(next_it->second.next())) {
-                if(auto fused=try_fuse_cmp_jcc(i,next_it->second)) {
-                    pi.fused_setup=std::move(*fused);
-                    pi.fused_jcc_pc=next_it->first;
-                    pi.fused_target=*next_it->second.target;
-                    pi.fused_next=next_it->second.next();
-                }
-            }
-        }
         const auto hot=hot_bodies.find(pc);
         if(hot!=hot_bodies.end()) {
             hot_uses_fast_x87|=pi.uses_fast_x87;
@@ -598,6 +518,7 @@ endif()
 
 option(WIN2WIN_FAST_AVX2 "Enable AVX2 codegen on generated pages" OFF)
 option(WIN2WIN_COMPACT_CODE "Optimize generated pages for size (/Os / -Os)" OFF)
+option(WIN2WIN_LOCAL_FAST_CPU "Experiment with function-local integer CPU state in fast codegen" OFF)
 option(WIN2WIN_PGO_GEN "Build with MSVC Profile-Guided Optimization instrumentation" OFF)
 option(WIN2WIN_PGO_USE "Build with MSVC Profile-Guided Optimization profile" OFF)
 if(WIN2WIN_PGO_GEN AND WIN2WIN_PGO_USE)
@@ -616,6 +537,9 @@ if(WIN2WIN_PGO_GEN OR WIN2WIN_PGO_USE)
 endif()
 
 function(win2win_apply_codegen_options target)
+  if(WIN2WIN_LOCAL_FAST_CPU)
+    target_compile_definitions("${target}" PRIVATE WIN2WIN_LOCAL_FAST_CPU=1)
+  endif()
   if(MSVC)
     target_compile_options("${target}" PRIVATE /bigobj)
     target_link_options("${target}" PRIVATE /OPT:REF /OPT:ICF)
@@ -685,8 +609,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         return labels;
     };
     const auto emit_case_header=[&](std::ostream& out,Address pc,std::size_t index,
-                                    std::string_view byte_table,std::size_t record,bool label) {
-        out<<"case "<<number(pc)<<": ";
+                                    std::string_view byte_table,std::size_t record,bool label,bool single_case) {
+        if(!single_case)out<<"case "<<number(pc)<<": ";
         if(label)out<<label_name(pc)<<": ";
         out<<"{ guard.before("<<number(pc)<<','<<index<<','<<byte_table<<'+'<<record
            <<",budget,completed || !run.first_instruction_prepaid);\n";
@@ -698,9 +622,33 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         emit_fallthrough(out,instruction);
         if(full_cpu)out<<'}';
     };
-    const auto is_nonfaulting_straight=[](const PageInsn& pi) {
-        return !pi.unsupported && !pi.may_fault && !pi.needs_full_cpu &&
-            pi.flow==Flow::normal && pi.fused_setup.empty();
+    const auto is_nonfaulting=[](const PageInsn& pi) {
+        return !pi.unsupported && !pi.may_fault && !pi.needs_full_cpu;
+    };
+    const auto is_nonfaulting_straight=[&](const PageInsn& pi) {
+        return is_nonfaulting(pi) && pi.flow==Flow::normal;
+    };
+    const auto begin_group=[](std::ostream& out,std::size_t count) {
+        out<<"if(guard.region_current() && completed+"<<count<<"u<=limit && budget>="<<(count-1)<<"u){budget-="<<(count-1)<<"u;\n";
+    };
+    const auto end_group=[&](std::ostream& out,const PageInsn& last,std::size_t count,const auto& contains) {
+        out<<"s.eip="<<number(last.next)<<";last_pc="<<number(last.pc)<<";completed+="<<count<<"u;"
+           <<"if(completed==limit)return;"<<(contains(last.next)?"goto "+label_name(last.next)+";":"return;")<<"}\n";
+    };
+    std::ostringstream llvm_register_runs,llvm_register_declarations;
+    const auto emit_llvm_register_run=[&](std::ostream& out,std::size_t begin,std::size_t end,
+                                         const auto& instruction_at) {
+        if(!project_options.llvm_register_runs)return false;
+        std::array<const Instruction*,16> instructions{};
+        for(auto n=begin;n<end;++n)instructions[n-begin]=&graph.instructions.at(instruction_at(n).pc);
+        const auto symbol="wr_llvm_run_"+label_name(instruction_at(begin).pc);
+        const auto ir=lift_llvm_registers::emit(symbol,std::span(instructions).first(end-begin));
+        if(!ir)return false;
+        llvm_register_runs<<*ir;
+        llvm_register_declarations<<"extern \"C\" void "<<symbol<<"(wr::U32*,wr::U32*,wr::U32*);\n";
+        out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\n"<<symbol
+           <<"(s.r.data(),&s.flags,wr::track_defined_flags?&s.defined_flags:nullptr);\n#else\n";
+        return true;
     };
     const auto emit_straight_run=[&](std::ostream& out,std::size_t begin,std::size_t size,
                                       const auto& instruction_at,const auto& contains) {
@@ -720,24 +668,55 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         }
         const auto count=end-begin;
         if(count<2u)return;
-        const auto& last=instruction_at(end-1);
-        out<<"if(guard.region_current() && completed+"<<count<<"u<=limit && budget>="<<(count-1)<<"u){budget-="<<(count-1)<<"u;\n";
-        for(auto n=begin;n<end;++n)out<<instruction_at(n).effects;
-        out<<"s.eip="<<number(last.next)<<";last_pc="<<number(last.pc)<<";completed+="<<count<<"u;"
-           <<"if(completed==limit)return;"<<(contains(last.next)?"goto "+label_name(last.next)+";":"return;")<<"}\n";
+        begin_group(out,count);
+        const bool has_llvm=emit_llvm_register_run(out,begin,end,instruction_at);
+        // The last instruction's state is observable even if the next block
+        // overwrites it. Elide only flags killed inside the verified group.
+        std::array<std::optional<std::string>,16> flag_free;
+        bool flags_live=true;
+        for(auto n=end;n>begin;--n) {
+            const auto& instruction=graph.instructions.at(instruction_at(n-1).pc);
+            if(!flags_live)flag_free[n-1-begin]=omit_status_flags(instruction);
+            if(reads_status_flags(instruction))flags_live=true;
+            else if(overwrites_status_flags(instruction))flags_live=false;
+        }
+        for(auto n=begin;n<end;++n) {
+            if(const auto& effects=flag_free[n-begin])out<<*effects<<'\n';
+            else out<<instruction_at(n).effects;
+        }
+        if(has_llvm)out<<"#endif\n";
+        end_group(out,instruction_at(end-1),count,contains);
     };
     const auto emit_branch_destinations=[&](std::ostream& out,Address taken,Address fallthrough,
                                            const auto& contains) {
         out<<"if(taken){"<<(contains(taken)?"goto "+label_name(taken)+";":"return;")
            <<"}else{"<<(contains(fallthrough)?"goto "+label_name(fallthrough)+";":"return;")<<"}\n}\n";
     };
-    const auto emit_fused_branch=[&](std::ostream& out,const PageInsn& pi,const auto& contains) {
-        if(pi.fused_setup.empty() || !contains(pi.fused_jcc_pc))return;
-        out<<"if(guard.region_current() && completed+2u<=limit && budget){\n"
-           <<pi.fused_setup<<"\n--budget;\n"
-           <<"s.eip=taken?"<<number(pi.fused_target)<<':'<<number(pi.fused_next)<<";\n"
-           <<"last_pc="<<number(pi.fused_jcc_pc)<<";completed+=2u;if(completed==limit)return;\n";
-        emit_branch_destinations(out,pi.fused_target,pi.fused_next,contains);
+    const auto emit_flags_across_jump=[&](std::ostream& out,std::size_t index,std::size_t size,
+                                         const auto& instruction_at,const auto& contains) {
+        const auto& first=instruction_at(index);
+        if(!project_options.function_lift || !project_options.fast_codegen ||
+           !is_nonfaulting_straight(first) || index+1==size)return;
+        const auto& jump=instruction_at(index+1);
+        if(jump.pc!=first.next || jump.flow!=Flow::jump || !jump.target ||
+           !is_nonfaulting(jump) || !contains(*jump.target))return;
+        auto low=std::size_t{0},high=size;
+        while(low<high) {
+            const auto mid=low+(high-low)/2;
+            if(instruction_at(mid).pc<*jump.target)low=mid+1;
+            else high=mid;
+        }
+        if(low==size)return;
+        const auto& target=instruction_at(low);
+        if(target.pc!=*jump.target || !is_nonfaulting_straight(target) ||
+           !overwrites_status_flags(graph.instructions.at(target.pc)))return;
+        const auto effects=omit_status_flags(graph.instructions.at(first.pc));
+        if(!effects)return;
+        // Neither the jump nor the overwrite can fault or observe the old
+        // flags. Budget, code verification and slice limits still apply.
+        begin_group(out,3);
+        out<<*effects<<'\n'<<target.effects;
+        end_group(out,target,3,contains);
     };
     const auto emit_conditional_branch=[&](std::ostream& out,const PageInsn& pi,const auto& contains) {
         if(pi.observes_entry)
@@ -759,7 +738,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     };
     const auto emit_unhandled_case=[&](std::ostream& out,const PageInsn& pi,std::string_view outside_slice) {
         emit_case_effects(out,pi);
-        out<<"if(++completed==limit || "<<outside_slice<<")return;break; }\n";
+        out<<"if(++completed==limit || "<<outside_slice<<")return;continue; }\n";
     };
     const auto emit_call_completion=[&](std::ostream& out,const PageInsn& pi) {
         emit_case_effects(out,pi);
@@ -775,6 +754,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         std::string_view byte_table,host_symbol;
         const std::set<Address>& local_labels;
         std::vector<GuestCase>& guest_cases;
+        bool single_case{};
     };
     const auto emit_instruction_case=[&](std::ostream& out,const SliceCases& slice,
                                          std::size_t index,std::size_t size,std::size_t record,
@@ -782,9 +762,9 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         const auto& pi=instruction_at(index);
         if(project_options.guest_symbols)
             slice.guest_cases.push_back({pi.pc,slice.host_symbol,std::size_t(out.tellp())});
-        emit_case_header(out,pi.pc,index,slice.byte_table,record,slice.local_labels.contains(pi.pc));
+        emit_case_header(out,pi.pc,index,slice.byte_table,record,slice.local_labels.contains(pi.pc),slice.single_case);
         emit_straight_run(out,index,size,instruction_at,contains);
-        emit_fused_branch(out,pi,contains);
+        emit_flags_across_jump(out,index,size,instruction_at,contains);
         if(pi.unsupported)return false;
         if(pi.condition)
             emit_conditional_branch(out,pi,contains);
@@ -830,16 +810,24 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         if(!proof.empty())out<<"constinit wr::CodeRegionProof "<<proof<<";\n";
         out<<"}\n";
     };
-    const auto emit_slice_open=[](std::ostream& out,std::string_view symbol,std::string_view sync_type,
-                                   Address base,std::string_view byte_table,std::string_view proof) {
-        out<<"void "<<symbol<<"(wr::FastCpu& s,wr::Cpu& cpu_out,wr::FlatMem& fm,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n"
-           <<"unsigned completed=run.completed;wr::U32 last_pc=run.last_pc;const unsigned limit=run.limit;\n"
-           <<"struct "<<sync_type<<"{wr::PageSliceRun& r;unsigned& c;wr::U32& lp;~"<<sync_type
-           <<"() noexcept{if(c>r.completed){r.completed=c;r.last_pc=lp;}}} _ss{run,completed,last_pc};\n"
+    const auto emit_slice_open=[&](std::ostream& out,std::string_view symbol,
+                                   Address base,std::string_view byte_table,std::string_view proof,
+                                   std::optional<Address> fast_entry={},bool single_case=false,
+                                   bool local_cpu=false) {
+        out<<"void "<<symbol<<"(wr::FastCpu& "<<(local_cpu?"parent_state":"s")
+           <<",wr::Cpu& cpu_out,wr::FlatMem& fm,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n";
+        if(local_cpu)out<<"#ifdef WIN2WIN_LOCAL_FAST_CPU\nwr::LocalFastCpu local{parent_state};auto& s=local.state;\n"
+                         <<"#else\nauto& s=parent_state;\n#endif\n";
+        out<<"unsigned completed=run.completed;wr::U32 last_pc=run.last_pc;const unsigned limit=run.limit;\n"
+           <<"wr::PageSliceProgress progress{run,completed,last_pc};\n"
            <<"wr::LiftedCodeGuard guard(m,"<<number(base)<<','<<byte_table;
         if(proof.empty())out<<",false";
         else out<<",true,&"<<proof;
-        out<<");\nfor(;;) {\nswitch(s.eip) {\n";
+        out<<");\n";
+        if(fast_entry && !single_case)out<<"if(s.eip=="<<number(*fast_entry)<<")goto "<<label_name(*fast_entry)<<";\n";
+        out<<"for(;;) {\n";
+        if(single_case)out<<"if(s.eip!="<<number(*fast_entry)<<")return;\n";
+        else out<<"switch(s.eip) {\n";
     };
     constexpr std::string_view slice_epilogue="default:return;\n}}}\n";
     const auto emit_slice_dispatch=[](std::ostream& out,const auto& emit_lookup,bool uses_indirect_cache=false) {
@@ -923,6 +911,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             }
         }
         const bool sharded=file_groups.size()>shard_threshold;
+        if(sharded && project_options.llvm_register_runs)
+            throw std::runtime_error("experimental LLVM register runs require an unsharded project");
         const std::size_t files_per_shard=300; // <= 38,400 exports/DLL (well under PE 65,535 limit)
         std::map<Address,std::size_t> fn_shard;
         {
@@ -964,6 +954,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             src<<generated_headers;
             if(need_fast_x87)src<<fast_x87_header;
             src<<"#include \""<<header_name<<"\"\n";
+            if(project_options.llvm_register_runs)src<<"#include \"llvm_register_runs.hpp\"\n";
             if(need_cpuid)src<<"#include <win2win/cpuid.hpp>\n";
             for(const auto& symbol:group_decls)src<<"extern \"C\" void "<<symbol<<"(void*,void*,std::uint32_t*);\n";
             for(const auto ea:fvec) {
@@ -973,7 +964,11 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                     ? std::string_view(*host_symbols.insert(sym).first) : std::string_view{};
                 const auto in_fn=[&](Address dst){const auto it=insn_owner.find(dst);return it!=insn_owner.end() && it->second==ea;};
                 const auto instruction_at=[&](std::size_t n)->const PageInsn& {return *vec[n];};
-                const auto goto_targets=local_successor_labels(vec.size(),instruction_at,in_fn,true);
+                auto goto_targets=local_successor_labels(vec.size(),instruction_at,in_fn,true);
+                const auto fast_entry=project_options.fast_codegen && vec.front()->pc==ea
+                    ? std::optional<Address>{ea} : std::nullopt;
+                const bool single_case=fast_entry && vec.size()==1;
+                if(fast_entry && !single_case)goto_targets.insert(*fast_entry);
                 const auto byte_table="kBytes_"+sym;
                 const bool compact_verify=!vec.empty() && (vec.back()->pc - ea) < 65536u;
                 const auto proof=compact_verify?"proof_"+sym:std::string{};
@@ -991,9 +986,9 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                     if(!sem->second.source_file.empty())src<<" | Source: "<<sem->second.source_file;
                     src<<'\n';
                 }
-                emit_slice_open(src,sym,"FnSliceSync",ea,byte_table,proof);
+                emit_slice_open(src,sym,ea,byte_table,proof,fast_entry,single_case,project_options.fast_codegen);
                 const auto outside_slice="s.eip<"+number(ea)+" || s.eip>"+number(vec.back()->pc);
-                const SliceCases cases{byte_table,host_symbol,goto_targets,guest_cases};
+                const SliceCases cases{byte_table,host_symbol,goto_targets,guest_cases,single_case};
                 for(std::size_t fi=0;fi<vec.size();++fi) {
                     const auto& pi=*vec[fi];
                     if(emit_instruction_case(src,cases,fi,vec.size(),guard_records[fi],instruction_at,in_fn))continue;
@@ -1026,7 +1021,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                         emit_unhandled_case(src,pi,outside_slice);
                     }
                 }
-                src<<slice_epilogue;
+                src<<(single_case?"}}\n":slice_epilogue);
             }
             if(stable_fn_groups) {
                 std::ostringstream local_header;
@@ -1038,6 +1033,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             record_guest_locations(fname,guest_cases,0);
             page_files.push_back(fname);
         }
+        if(project_options.llvm_register_runs)
+            files["llvm_register_runs.hpp"]="#pragma once\n"+llvm_register_declarations.str();
         dispatch<<"#include \"functions.hpp\"\n";
         if(!fn_insns.empty()) {
             dispatch<<"static constexpr wr::FunctionDispatchEntry kFunctions[]={\n";
@@ -1095,7 +1092,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         if(cpu_helper_pages.contains(page))source<<"#include <win2win/cpuid.hpp>\n";
         for(const auto& symbol:declarations[page])source<<"extern \"C\" void "<<symbol<<"(void*,void*,std::uint32_t*);\n";
         emit_slice_guard_table(source,byte_table,proof,page_table.view());
-        emit_slice_open(source,slice_name,"SliceSync",page<<12,byte_table,proof);
+        emit_slice_open(source,slice_name,page<<12,byte_table,proof);
         const auto body_offset=guest_cases.empty()?0u:std::size_t(source.tellp());
         source<<body_stream.view()<<slice_epilogue
               <<"bool "<<name<<"(wr::Cpu& cpu_out,wr::Memory& m,std::uint64_t& budget) { wr::FastCpu s(cpu_out);wr::FastCpuSync _sync{cpu_out,s};wr::FlatMem fm(m);wr::PageSliceRun run{};run.limit=1;run.allow_cross_page=false;"<<slice_name<<"(s,cpu_out,fm,m,budget,run);return run.completed!=0; }\n";
@@ -1180,7 +1177,26 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         }
         if(!clean.empty())out_name=clean;
     }
-    cmake<<")\ntarget_link_libraries(recompiled_program PRIVATE win2win_guest)\n"
+    cmake<<")\n";
+    if(llvm_register_runs.tellp()>0) {
+        files["llvm_register_runs.ll"]="declare i8 @llvm.ctpop.i8(i8)\n"+llvm_register_runs.str();
+        cmake<<R"cmake(option(WIN2WIN_LLVM_REGISTER_RUNS "Compile the emitted LLVM register runs" ON)
+if(WIN2WIN_LLVM_REGISTER_RUNS)
+if(NOT WIN32 OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR NOT MSVC)
+  message(FATAL_ERROR "Experimental LLVM register runs require Windows clang-cl")
+endif()
+set(llvm_register_ir "${CMAKE_CURRENT_SOURCE_DIR}/llvm_register_runs.ll")
+set(llvm_register_obj "${CMAKE_CURRENT_BINARY_DIR}/llvm_register_runs.obj")
+add_custom_command(OUTPUT "${llvm_register_obj}"
+  COMMAND "${CMAKE_CXX_COMPILER}" /nologo /c /O2 -Wno-override-module "${llvm_register_ir}" "/Fo${llvm_register_obj}"
+  DEPENDS "${llvm_register_ir}" VERBATIM)
+set_source_files_properties("${llvm_register_obj}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+target_sources(recompiled_program PRIVATE "${llvm_register_obj}")
+target_compile_definitions(recompiled_program PRIVATE WIN2WIN_LLVM_REGISTER_RUNS=1)
+endif()
+)cmake";
+    }
+    cmake<<"target_link_libraries(recompiled_program PRIVATE win2win_guest)\n"
          <<"set(WIN2WIN_OUTPUT_NAME \""<<out_name<<"\" CACHE STRING \"Output executable base name\")\n"
          <<"set_target_properties(recompiled_program PROPERTIES OUTPUT_NAME \"${WIN2WIN_OUTPUT_NAME}\")\n"
          <<"target_precompile_headers(recompiled_program PRIVATE "<<pch_headers<<")\n"

@@ -841,7 +841,7 @@ unsigned Process::step_guest(std::optional<U32>& previous_pc,const char* failure
             slice_step_(cpu,memory,budget,slice);
             if(!slice.completed) {
                 memory.check(pc,1,Memory::Execute);
-                if(try_fallback_interpret(cpu,pc,budget,true)) {
+                if(try_fallback_interpret(cpu,pc,budget,true,previous_pc)) {
                     previous_pc=pc;
                     record_guest_instruction(pc);
                     return 1u;
@@ -856,7 +856,7 @@ unsigned Process::step_guest(std::optional<U32>& previous_pc,const char* failure
         }
         if(!step_(cpu,memory,budget)) {
             memory.check(pc,1,Memory::Execute);
-            if(try_fallback_interpret(cpu,pc,budget,true)) {
+            if(try_fallback_interpret(cpu,pc,budget,true,previous_pc)) {
                 previous_pc=pc;
                 record_guest_instruction(pc);
                 return 1u;
@@ -904,7 +904,8 @@ void Process::record_guest_instruction(U32 pc) {
     }
 }
 
-bool Process::try_fallback_interpret(Cpu& context,U32 pc,std::uint64_t& rem_budget,bool prepaid) {
+bool Process::try_fallback_interpret(Cpu& context,U32 pc,std::uint64_t& rem_budget,bool prepaid,
+                                     std::optional<U32> previous_pc) {
     if(!options.fallback_interpreter)return false;
     if(!wr::interpret_one(context,memory,rem_budget,prepaid))return false;
     std::lock_guard g(observer_mutex_);
@@ -914,6 +915,15 @@ bool Process::try_fallback_interpret(Cpu& context,U32 pc,std::uint64_t& rem_budg
         if(out) {
             out<<"0x"<<std::hex<<std::setw(8)<<std::setfill('0')<<pc<<'\n';
             out.flush();
+        }
+    }
+    if(!options.missed_edges_log.empty() && missed_edges_.emplace(previous_pc,pc).second) {
+        std::ofstream out(options.missed_edges_log,std::ios::app);
+        if(out) {
+            out<<"{\"schema\":\"win2win.missed-edge.v1\",\"previous_guest_pc\":";
+            if(previous_pc)out<<*previous_pc;
+            else out<<"null";
+            out<<",\"target_guest_pc\":"<<pc<<"}\n";
         }
     }
     return true;

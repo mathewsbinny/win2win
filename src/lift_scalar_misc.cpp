@@ -22,11 +22,11 @@ std::string render_operation(Implicit operation) {
     case Implicit::cdq: return "s.r[wr::EDX]=(s.r[wr::EAX]&0x80000000u)?0xffffffffu:0u;";
     case Implicit::lahf: return "wr::set_reg(s,wr::EAX,(s.flags&0xd5u)|2u,8,8);";
     case Implicit::sahf:
-        return "s.flags=(s.flags&~0xd5u)|(wr::reg(s,wr::EAX,8,8)&0xd5u);s.defined_flags|=0xd5u;";
+        return "s.flags=(s.flags&~0xd5u)|(wr::reg(s,wr::EAX,8,8)&0xd5u);wr::update_flag_definitions(s,0xd5u);";
     case Implicit::clear_direction: return "s.flags&=~wr::DF;";
     case Implicit::set_direction: return "s.flags|=wr::DF;";
-    case Implicit::clear_carry: return "s.flags&=~wr::CF;s.defined_flags|=wr::CF;";
-    case Implicit::set_carry: return "s.flags|=wr::CF;s.defined_flags|=wr::CF;";
+    case Implicit::clear_carry: return "s.flags&=~wr::CF;wr::update_flag_definitions(s,wr::CF);";
+    case Implicit::set_carry: return "s.flags|=wr::CF;wr::update_flag_definitions(s,wr::CF);";
     case Implicit::complement_carry: return "s.flags^=wr::CF;";
     case Implicit::push_flags16: return "wr::push(s,m,wr::pushfd_image(s)&0xffffu,16);";
     case Implicit::push_flags32: return "wr::push(s,m,wr::pushfd_image(s));";

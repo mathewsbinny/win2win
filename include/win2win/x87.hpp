@@ -33,7 +33,7 @@ inline void x87_execute(Cpu& s,X87Native native,void* operand,unsigned opcode,bo
         result.put64(16,has_memory?data_address:s.fp.get64(16));
     }
     s.fp=result;
-    if(integer_flags){s.flags=(s.flags&~STATUS_FLAGS)|(flags&STATUS_FLAGS);s.defined_flags|=STATUS_FLAGS;}
+    if(integer_flags){s.flags=(s.flags&~STATUS_FLAGS)|(flags&STATUS_FLAGS);update_flag_definitions(s,STATUS_FLAGS);}
 }
 inline void x87_memory(Cpu& s,Memory& m,X87Native native,U32 address,unsigned size,bool store,unsigned opcode,bool control=false) {
     x87_wait(s);auto guard=m.lock();

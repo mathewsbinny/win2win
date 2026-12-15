@@ -90,14 +90,14 @@ std::string render(const AluInstruction& instruction) {
         const auto& memory = std::get<lift_operands::MemoryOperand>(*instruction.destination);
         return "{auto at="+lift_operands::render_address(memory.address)+";"+right+
             "wr::FlagState f{};(void)fm.atomic_rmw<"+width+
-            ">(at,[&](wr::U32 a){f={s.flags,s.defined_flags};return "+operation+
-            ";});s.flags=f.flags;s.defined_flags=f.defined_flags;}";
+            ">(at,[&](wr::U32 a){f=wr::capture_flag_state(s);return "+operation+
+            ";});wr::commit_flag_state(s,f);}";
     }
     auto statement = "{auto a="+lift_operands::render_read(*instruction.left)+";"+right;
-    if (instruction.flags == Flags::after_store) statement += "wr::FlagState f{s.flags,s.defined_flags};";
+    if (instruction.flags == Flags::after_store) statement += "auto f=wr::capture_flag_state(s);";
     statement += "auto v="+operation+";";
     statement += instruction.destination ? lift_operands::render_write(*instruction.destination,"v") : "(void)v;";
-    if (instruction.flags == Flags::after_store) statement += "s.flags=f.flags;s.defined_flags=f.defined_flags;";
+    if (instruction.flags == Flags::after_store) statement += "wr::commit_flag_state(s,f);";
     return statement+"}";
 }
 

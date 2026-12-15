@@ -181,6 +181,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
             }
             if(n+1>=argc)throw std::runtime_error("missing option value");const std::string value=argv[++n];
             if(arg=="--guest-symbols"){guest_symbols_path=value;options.crash_context=true;}
+            else if(arg=="--log-missed-edges")options.missed_edges_log=value;
             else if(arg=="--root")options.data_root=value;else if(arg=="--profile-root")options.profile_root=value;else if(arg=="--capture-present-dir")options.capture_present_dir=value;else if(arg=="--present-timing")options.present_timing_path=value;else if(arg=="--log-missed-seeds")options.missed_seeds_log=value;else if(arg=="--report")report_path=value;else if(arg=="--command-line")options.command_line=value;else if(arg=="--save-snapshot")options.save_snapshot_path=value;else if(arg=="--load-snapshot")options.load_snapshot_path=value;else if(arg=="--snapshot-before-api")options.snapshot_before_api=value;
             else if(arg=="--hotspot") {
                 const auto eq=value.find('=');

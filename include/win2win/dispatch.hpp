@@ -4,13 +4,13 @@ namespace wr {
 inline void check_code(Memory& memory,U32 pc,std::initializer_list<std::uint8_t> expected) {
     if(expected.size()>15)throw std::runtime_error("invalid generated instruction length");
     if(!memory.verify_code(pc,std::span<const std::uint8_t>(expected.begin(),expected.size())))
-        throw GuestFault(FaultKind::unsupported,pc,"self-modified code differs from its static translation");
+        detail::raise_guest_fault(FaultKind::unsupported,pc,"self-modified code differs from its static translation");
 }
 inline bool check_code_cached(Memory& memory,U32 pc,std::span<const std::uint8_t> expected) {
     if(expected.size()>15)throw std::runtime_error("invalid generated instruction length");
     bool cacheable=false;
     if(!memory.verify_code(pc,expected,&cacheable))
-        throw GuestFault(FaultKind::unsupported,pc,"self-modified code differs from its static translation");
+        detail::raise_guest_fault(FaultKind::unsupported,pc,"self-modified code differs from its static translation");
     return cacheable;
 }
 inline bool check_code_cached(Memory& memory,U32 pc,std::initializer_list<std::uint8_t> expected) {
@@ -46,6 +46,21 @@ struct PageSliceRun {
     // instruction before entering a slice. Worker budget checkouts only reserve it.
     bool first_instruction_prepaid{true};
     IndirectDispatchCache* indirect_cache{};
+};
+
+// A slice keeps its counters in locals. Publish retired instructions on
+// both the normal return and the guest-fault unwind.
+struct PageSliceProgress {
+    PageSliceRun& run;
+    const unsigned& completed;
+    const U32& last_pc;
+
+    ~PageSliceProgress() noexcept {
+        if(completed>run.completed) {
+            run.completed=completed;
+            run.last_pc=last_pc;
+        }
+    }
 };
 
 // A proof belongs to one immutable generated region. Its first executable
