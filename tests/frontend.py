@@ -139,6 +139,16 @@ class Frontend(unittest.TestCase):
                 audit = report['flag_branch_audit']
                 self.assertEqual(len(audit['witnesses']), witnesses)
                 self.assertEqual(audit['unsupported_removed_in_projection'], removed)
+                self.assertEqual(audit['reachable_unsupported'], int(bool(extra)))
+                if extra:
+                    entry = int(extra.strip(), 16)
+                    transfers = [] if entry == 0x401018 else [
+                        {'from': 0x401012, 'to': 0x401018, 'kind': 'branch_taken'},
+                    ]
+                    self.assertEqual(audit['residual_paths'], [{
+                        'pc': 0x401018, 'entry': entry, 'path_edges': len(transfers),
+                        'omitted_transfers': 0, 'transfers': transfers,
+                    }])
                 if witnesses:
                     self.assertEqual(audit['witnesses'][0], {
                         'branch': 0x401012, 'producer': 0x401010, 'flag': 'CF', 'value': 0,

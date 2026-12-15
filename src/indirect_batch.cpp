@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <sstream>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace wr {
@@ -125,7 +126,8 @@ std::optional<unsigned> jcc_condition(const Instruction& instruction) {
 
 void write_flag_branch_audit(std::ostream& out,const BatchLedger& before,const BatchLedger& after,
                             const Graph& graph,BatchStrings& strings,const std::set<Address>& protected_pcs,
-                            const std::set<Address>& roots,std::span<const Address> unsupported) {
+                            const std::set<Address>& roots,std::span<const Address> unsupported,
+                            std::span<const std::string_view> labels) {
     struct Ingress {
         const BatchEdge* sole_edge{};
         bool multiple{},external{};
@@ -201,7 +203,8 @@ void write_flag_branch_audit(std::ostream& out,const BatchLedger& before,const B
     }
 
     enum class Exclusions { none, flags, flags_and_conditions };
-    const auto project=[&](Exclusions exclusions) {
+    using PathParents=std::unordered_map<Address,const BatchEdge*>;
+    const auto project=[&](Exclusions exclusions,PathParents* parents=nullptr) {
         std::vector<Address> work(entries.begin(),entries.end());
         std::unordered_set<Address> reached(entries.begin(),entries.end());
         for(std::size_t n=0;n<work.size();++n) {
@@ -213,14 +216,18 @@ void write_flag_branch_audit(std::ostream& out,const BatchLedger& before,const B
                    (!witness->second.predecessor_taken.has_value() || exclusions==Exclusions::flags_and_conditions) &&
                    edge->kind==witness->second.rejected_kind &&
                    *edge->to==witness->second.rejected_target)continue;
-                if(reached.insert(*edge->to).second)work.push_back(*edge->to);
+                if(reached.insert(*edge->to).second) {
+                    work.push_back(*edge->to);
+                    if(parents)parents->emplace(*edge->to,&*edge);
+                }
             }
         }
         return reached;
     };
     const auto original=project(Exclusions::none);
     const auto flags_only=project(Exclusions::flags);
-    const auto projected=project(Exclusions::flags_and_conditions);
+    PathParents parents;
+    const auto projected=project(Exclusions::flags_and_conditions,&parents);
     std::vector<Address> removed_unsupported,removed_by_conditions;
     for(const auto pc:unsupported) {
         if(original.contains(pc) && !projected.contains(pc))removed_unsupported.push_back(pc);
@@ -252,7 +259,41 @@ void write_flag_branch_audit(std::ostream& out,const BatchLedger& before,const B
            <<R"(,"predecessor_taken":)"<<(*witness.predecessor_taken?"true":"false")
            <<R"(,"excluded_target":)"<<witness.rejected_target<<'}';
     }
-    out<<"]}";
+
+    // Record one shortest path per reachable unsupported site. Keep the
+    // transfers nearest each site if the full path exceeds the report bound.
+    constexpr std::size_t max_paths=64,max_transfers=128;
+    std::size_t reachable_unsupported=0;
+    out<<R"(],"residual_paths":[)";
+    for(const auto pc:unsupported) {
+        if(!projected.contains(pc))continue;
+        if(reachable_unsupported++>=max_paths)continue;
+        if(reachable_unsupported>1)out<<',';
+        Address entry=pc;
+        std::size_t path_edges=0,omitted=0;
+        std::vector<const BatchEdge*> transfers;
+        for(auto parent=parents.find(entry);parent!=parents.end();parent=parents.find(entry)) {
+            const auto* edge=parent->second;
+            entry=edge->from;
+            ++path_edges;
+            if(edge->kind==fallthrough)continue;
+            if(transfers.size()<max_transfers)transfers.push_back(edge);
+            else ++omitted;
+        }
+        out<<R"({"pc":)"<<pc<<R"(,"entry":)"<<entry<<R"(,"path_edges":)"<<path_edges
+           <<R"(,"omitted_transfers":)"<<omitted<<R"(,"transfers":[)";
+        bool first_transfer=true;
+        for(auto it=transfers.rbegin();it!=transfers.rend();++it) {
+            if(!first_transfer)out<<',';
+            first_transfer=false;
+            const auto& edge=**it;
+            out<<R"({"from":)"<<edge.from<<R"(,"to":)"<<*edge.to
+               <<R"(,"kind":)"<<quote(std::string(labels[edge.kind]))<<'}';
+        }
+        out<<"]}";
+    }
+    out<<R"(],"reachable_unsupported":)"<<reachable_unsupported
+       <<R"(,"residual_paths_truncated":)"<<(reachable_unsupported>max_paths?"true":"false")<<'}';
 }
 }
 
@@ -487,7 +528,7 @@ BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& t
         out<<']';
     }
     if(audit_flag_branches)
-        write_flag_branch_audit(out,before,after,trial,strings,protected_pcs,requested_roots,unsupported);
+        write_flag_branch_audit(out,before,after,trial,strings,protected_pcs,requested_roots,unsupported,labels);
     out<<"}\n";
     return {accepted,out.str()};
 }

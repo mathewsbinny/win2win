@@ -247,6 +247,9 @@ in newly reached code. It also reports repeated or complementary conditions
 when the sole recorded incoming edge comes directly from a flag branch.
 The projection keeps targets reachable through other recorded ingress.
 The report lists unsupported PCs that lose reachability in this projection.
+For the first 64 unsupported sites that remain reachable, it records one
+shortest path from a recorded entry, including up to 128 control transfers
+nearest the site. Other paths can also reach the same site.
 The gate still uses the full trial graph and its ordinary checks.
 
 The verifier checks direct and indirect edges, existing switch pairs, explicit
