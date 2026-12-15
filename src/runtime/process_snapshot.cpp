@@ -1,6 +1,7 @@
 #include "../snapshot_checksum.hpp"
 #include "win2win/process.hpp"
 #include "win2win/win32_state.hpp"
+#include "win32_files.hpp"
 #include <algorithm>
 #include <bitset>
 #include <iterator>
@@ -163,8 +164,10 @@ void Process::save_snapshot(const std::filesystem::path& path) {
     if(!loaded_)throw std::runtime_error("cannot snapshot an unloaded process");
     if(has_live_guest_workers())throw std::runtime_error("cannot snapshot while guest worker threads are running");
     if (loader_owner_) throw std::runtime_error("cannot snapshot during a lifted DLL loader callback");
-    if (!fls_callbacks_.empty() || !fls_threads_.empty() || !fls_freeing_.empty())
-        throw std::runtime_error("cannot snapshot while fiber-local storage is active");
+    if (!fls_freeing_.empty() || tls_callback_state_==TlsCallbackState::detaching)
+        throw std::runtime_error("cannot snapshot while FLS cleanup is in progress");
+    if (fls_threads_.size()>fls_threads_.count(1))
+        throw std::runtime_error("cannot snapshot another thread's fiber-local storage");
     std::ofstream file(path, std::ios::binary | std::ios::trunc);
     if (!file) throw std::runtime_error("cannot open process snapshot for writing: " + path.string());
     detail::SnapshotChecksumBuffer checksummed(*file.rdbuf());
@@ -172,7 +175,11 @@ void Process::save_snapshot(const std::filesystem::path& path) {
     auto write_pod=[&](const auto& v){out.write(reinterpret_cast<const char*>(&v),sizeof(v));};
     auto& w=state();
     const bool lifted = std::ranges::any_of(modules_, [](const auto& item) { return item.second.image_size != 0; });
-    out.write(lifted ? "W2WPROC7" : w.file_apis_ansi ? "W2WPROC5" : "W2WPROC6", 8);
+    const bool fiber_locals = !fls_callbacks_.empty() || !fls_threads_.empty() ||
+        next_fls_thread_order_ || next_fls_slot_ != 1;
+    const char* version = fiber_locals ? "W2WPROC8" :
+        lifted ? "W2WPROC7" : w.file_apis_ansi ? "W2WPROC5" : "W2WPROC6";
+    out.write(version, 8);
     out.write(snapshot_image_identity_.data(), static_cast<std::streamsize>(snapshot_image_identity_.size()));
     write_pod(cpu.r);
     write_pod(cpu.eip);
@@ -189,7 +196,58 @@ void Process::save_snapshot(const std::filesystem::path& path) {
     write_pod(api_calls);
     const auto tls_state=static_cast<std::uint32_t>(tls_callback_state_);
     write_pod(tls_state);
-    if (lifted || !w.file_apis_ansi) write_pod(std::uint8_t(w.file_apis_ansi));
+    if (fiber_locals || lifted || !w.file_apis_ansi) write_pod(std::uint8_t(w.file_apis_ansi));
+    if (fiber_locals) {
+        write_pod(std::uint8_t(lifted));
+        write_pod(next_fls_slot_);
+        write_pod(next_fls_thread_order_);
+        write_pod(U32(fls_callbacks_.size()));
+        for (const auto& [slot,target] : fls_callbacks_) {
+            write_pod(slot);
+            write_pod(target);
+        }
+        const auto main_fls=fls_threads_.find(1);
+        write_pod(std::uint8_t(main_fls!=fls_threads_.end()));
+        if (main_fls!=fls_threads_.end()) {
+            write_pod(main_fls->second.order);
+            write_pod(U32(main_fls->second.values.size()));
+            for (const auto& [slot,value] : main_fls->second.values) {
+                write_pod(slot);
+                write_pod(value);
+            }
+        }
+
+        write_pod(w.stdin_handle);
+        write_pod(w.stdout_handle);
+        write_pod(w.stderr_handle);
+        const std::array streams{stdin,stdout,stderr};
+        std::vector<std::pair<U32,U32>> bindings;
+        for (const auto& [handle,binding] : w.files) {
+            const auto stream=std::ranges::find(streams,binding.stream.get());
+            if (!binding.owned && stream!=streams.end()) bindings.emplace_back(handle,U32(stream-streams.begin()));
+        }
+        write_pod(U32(bindings.size()));
+        for (const auto& [handle,stream] : bindings) {
+            write_pod(handle);
+            write_pod(stream);
+        }
+
+        write_pod(next_thread_id_);
+        write_pod(std::uint8_t(fast_cs_enabled()));
+        write_pod(U32(w.critical_sections.size()));
+        for (const auto& [address,section] : w.critical_sections) {
+            write_pod(address);
+            write_pod(section.owner);
+            write_pod(section.depth);
+        }
+        std::shared_lock fast_lock(fast_cs_mu_);
+        write_pod(U32(fast_cs_map_.size()));
+        for (const auto& [address,section] : fast_cs_map_) {
+            write_pod(address);
+            write_pod(section->owner.load(std::memory_order_relaxed));
+            write_pod(section->depth);
+        }
+    }
     if (lifted) {
         write_pod(next_module_);
         write_pod(U32(modules_.size()));
@@ -291,8 +349,8 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     if (!loaded_) throw std::runtime_error("cannot restore snapshot into an unloaded process");
     if (has_live_guest_workers()) throw std::runtime_error("cannot restore snapshot while guest worker threads are running");
     if (loader_owner_) throw std::runtime_error("cannot restore snapshot during a lifted DLL loader callback");
-    if (!fls_callbacks_.empty() || !fls_threads_.empty() || !fls_freeing_.empty())
-        throw std::runtime_error("cannot restore snapshot while fiber-local storage is active");
+    if (!fls_freeing_.empty() || tls_callback_state_==TlsCallbackState::detaching)
+        throw std::runtime_error("cannot restore snapshot while FLS cleanup is in progress");
     std::ifstream in(path, std::ios::binary);
     if (!in) throw std::runtime_error("cannot open process snapshot for reading: " + path.string());
     char magic[8]{};
@@ -304,8 +362,9 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     const bool v5 = std::memcmp(magic, "W2WPROC5", sizeof(magic)) == 0;
     const bool v6 = std::memcmp(magic, "W2WPROC6", sizeof(magic)) == 0;
     const bool v7 = std::memcmp(magic, "W2WPROC7", sizeof(magic)) == 0;
-    const bool has_checksum = v4 || v5 || v6 || v7;
-    if (!v7 && has_dynamic_lifted_modules())
+    const bool v8 = std::memcmp(magic, "W2WPROC8", sizeof(magic)) == 0;
+    const bool has_checksum = v4 || v5 || v6 || v7 || v8;
+    if (!v7 && !v8 && has_dynamic_lifted_modules())
         throw std::runtime_error("legacy snapshot cannot restore over an active late-loaded lifted DLL");
     if (!in || (!v1 && !v2 && !v3 && !has_checksum))
         throw std::runtime_error("invalid Win2Win process snapshot header");
@@ -314,7 +373,7 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     detail::SnapshotChecksumBuffer checksummed(*in.rdbuf(), header_crc);
     std::istream checked_input(&checksummed);
     const SnapshotReader reader{has_checksum ? checked_input : in};
-    if (v5 || v6 || v7) {
+    if (v5 || v6 || v7 || v8) {
         std::array<char, 64> identity{};
         reader.read_bytes(identity.data(), identity.size());
         if (std::string_view(identity.data(), identity.size()) != snapshot_image_identity_)
@@ -366,7 +425,83 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     if (tls_state > static_cast<U32>(TlsCallbackState::finished))
         throw std::runtime_error("invalid Win2Win process snapshot TLS callback state");
 
-    const bool file_apis_ansi = !(v6 || v7) || read_flag();
+    const bool file_apis_ansi = !(v6 || v7 || v8) || read_flag();
+    const bool restore_loader = v7 || (v8 && read_flag());
+    if (v8 && restore_loader!=std::ranges::any_of(modules_,[](const auto& entry) { return entry.second.image_size != 0; }))
+        throw std::runtime_error("invalid lifted DLL catalog in Win2Win process snapshot");
+    decltype(fls_callbacks_) restored_callbacks;
+    decltype(fls_threads_) restored_fls_threads;
+    U32 restored_fls_slot=1;
+    std::uint64_t restored_fls_order=0;
+    std::array<U32,3> standard_handles{};
+    std::map<U32,U32> standard_bindings;
+    U32 restored_next_thread=next_thread_id_;
+    decltype(Win32State::critical_sections) restored_critical_sections;
+    decltype(fast_cs_map_) restored_fast_sections;
+    if (v8) {
+        const auto invalid_fls = [] {
+            throw std::runtime_error("invalid fiber-local storage in Win2Win process snapshot");
+        };
+        const auto read_fls_map = [&](bool values) {
+            std::map<U32,U32> result;
+            const auto count=reader.get();
+            if (count>=fls_limit) invalid_fls();
+            for (U32 i=0; i<count; ++i) {
+                const auto slot=reader.get();
+                const auto value=reader.get();
+                if (!slot || slot>=fls_limit || (values && !value) || !result.emplace(slot,value).second)
+                    invalid_fls();
+            }
+            return result;
+        };
+        restored_fls_slot=reader.get();
+        restored_fls_order=reader.get<std::uint64_t>();
+        if (!restored_fls_slot || restored_fls_slot>fls_limit) invalid_fls();
+        restored_callbacks=read_fls_map(false);
+        if (read_flag()) {
+            const auto order=reader.get<std::uint64_t>();
+            if (order>=restored_fls_order) invalid_fls();
+            restored_fls_threads.emplace(1,FlsThread{order,read_fls_map(true)});
+        }
+
+        for (auto& handle : standard_handles) handle=reader.get();
+        const auto binding_count=reader.get();
+        for (U32 i=0; i<binding_count; ++i) {
+            const auto handle=reader.get();
+            const auto stream=reader.get();
+            if (!handle || stream>=standard_handles.size() || !standard_bindings.emplace(handle,stream).second)
+                throw std::runtime_error("invalid standard stream in Win2Win process snapshot");
+        }
+
+        restored_next_thread=reader.get();
+        const bool saved_fast_mode=read_flag();
+        const auto invalid_lock = [] {
+            throw std::runtime_error("invalid critical section in Win2Win process snapshot");
+        };
+        if (restored_next_thread<2) invalid_lock();
+        const auto read_section = [&] {
+            const auto address=reader.get();
+            const auto owner=reader.get();
+            const auto depth=reader.get();
+            if (!address || owner>=restored_next_thread || bool(owner)!=bool(depth))
+                invalid_lock();
+            if (depth && saved_fast_mode!=fast_cs_enabled())
+                throw std::runtime_error("cannot change critical section mode with an active lock in the snapshot");
+            return std::tuple{address,owner,depth};
+        };
+        for (auto count=reader.get(); count; --count) {
+            const auto [address,owner,depth]=read_section();
+            if (!restored_critical_sections.emplace(address,Win32State::CriticalSection{owner,depth}).second)
+                invalid_lock();
+        }
+        for (auto count=reader.get(); count; --count) {
+            const auto [address,owner,depth]=read_section();
+            auto section=std::make_unique<FastCS>();
+            section->owner.store(owner,std::memory_order_relaxed);
+            section->depth=depth;
+            if (!restored_fast_sections.emplace(address,std::move(section)).second) invalid_lock();
+        }
+    }
     const auto invalid_loader = [] {
         throw std::runtime_error("invalid lifted DLL state in Win2Win process snapshot");
     };
@@ -374,7 +509,7 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     std::vector<std::string> attached;
     std::vector<StaticTls> restored_static_tls;
     U32 next_module = next_module_;
-    if (v7) {
+    if (restore_loader) {
         next_module = reader.get();
         if (next_module < 0xe0000000u || next_module > 0xf0000000u || next_module%0x10000u)
             invalid_loader();
@@ -540,12 +675,25 @@ void Process::load_snapshot(const std::filesystem::path& path) {
             throw std::runtime_error("invalid Win2Win process snapshot file entry");
         file_positions.emplace(handle, offset);
     }
+    if (v8) {
+        const std::array streams{stdin,stdout,stderr};
+        for (const auto& [handle,index] : standard_bindings) {
+            auto* stream=streams[index];
+            Win32State::File file;
+            file.stream=std::shared_ptr<std::FILE>(stream,[](std::FILE*) {});
+            file.read=index==0;
+            file.write=index!=0;
+            file.type=host_stream_type(stream);
+            if (!files.emplace(handle,std::move(file)).second)
+                throw std::runtime_error("duplicate standard stream handle in Win2Win process snapshot");
+        }
+    }
     auto main_tls = tls;
     memory.load_snapshot_validated(reader.input, [&](std::span<const Memory::SnapshotRegion> regions, const auto& word) {
         if (has_checksum && !detail::verify_snapshot_checksum(in, checksummed.checksum()))
             throw std::runtime_error("invalid Win2Win process snapshot checksum or trailer");
         validate_snapshot_allocations(regions, reservations, heaps, state_fields[crt_heap_field], aligned_blocks);
-        if (v7) {
+        if (restore_loader) {
             const auto allocated = [&](U32 address, std::size_t size) {
                 const auto region = std::ranges::lower_bound(regions, address, {}, &Memory::SnapshotRegion::base);
                 return region!=regions.end() && region->base==address && region->size==size &&
@@ -615,7 +763,20 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     for (std::size_t i = 0; i < snapshot_state_fields.size(); ++i)
         w.*snapshot_state_fields[i] = state_fields[i];
     w.files = std::move(files);
-    if (v7) {
+    if (v8) {
+        w.stdin_handle=standard_handles[0];
+        w.stdout_handle=standard_handles[1];
+        w.stderr_handle=standard_handles[2];
+        next_thread_id_=restored_next_thread;
+        w.critical_sections=std::move(restored_critical_sections);
+        std::unique_lock fast_lock(fast_cs_mu_);
+        fast_cs_map_=std::move(restored_fast_sections);
+    }
+    fls_callbacks_=std::move(restored_callbacks);
+    fls_threads_=std::move(restored_fls_threads);
+    next_fls_slot_=restored_fls_slot;
+    next_fls_thread_order_=restored_fls_order;
+    if (restore_loader) {
         std::erase_if(modules_, [](const auto& item) { return !item.second.image_size; });
         for (auto& [name, saved] : loader_records) {
             if (!saved.image_size) continue;

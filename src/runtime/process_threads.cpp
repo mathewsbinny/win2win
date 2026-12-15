@@ -102,7 +102,7 @@ U32 Process::create_guest_thread(U32 address,U32 argument,U32 stack_size,bool su
         // Establish the map slot before moving ownership of allocations.
         workers_.try_emplace(handle).first->second=std::move(worker);
     }catch(const std::exception&) {
-        forget_deferred_tls_blocks(worker->id);
+        retire_worker_local_storage(worker->id);
         for(const auto base:worker->regions)memory.release(base);
         set_error(8);
         return 0;
@@ -317,9 +317,13 @@ bool Process::close_guest_thread(U32 handle) {
     return true;
 }
 
-void Process::forget_deferred_tls_blocks(U32 thread_id) {
+void Process::retire_worker_local_storage(U32 thread_id) {
     for (auto& item : static_tls_)
         if (!item.startup) item.blocks_by_thread.erase(thread_id);
+    // CRT thread detach can clear a slot after the FLS cleanup pass. That
+    // allocation bookkeeping no longer belongs to a live guest thread.
+    const auto fls=fls_threads_.find(thread_id);
+    if (fls!=fls_threads_.end() && fls->second.values.empty()) fls_threads_.erase(fls);
 }
 
 void Process::clear_guest_tls(U32 slot) {
@@ -453,7 +457,7 @@ bool Process::run_worker_slice(U32 handle,Worker& worker) {
     }
     restore_context();
     if(worker.finished) {
-        forget_deferred_tls_blocks(worker.id);
+        retire_worker_local_storage(worker.id);
         for(const auto base:worker.regions)memory.release(base);
         worker.regions.clear();
         if(!worker.handle_open && !worker.aliases)workers_.erase(handle);
@@ -826,7 +830,7 @@ void Process::worker_thread_main(U32 handle,Worker& worker) {
         worker.finished=true;
         --live_workers_;
         mt_live_workers_.fetch_sub(1,std::memory_order_acq_rel);
-        forget_deferred_tls_blocks(worker.id);
+        retire_worker_local_storage(worker.id);
         for(const auto base:worker.regions)memory.release(base);
         worker.regions.clear();
         sync_cv_.notify_all();

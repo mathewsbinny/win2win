@@ -227,7 +227,9 @@ U32 set_file_time(Process& process) {
 #endif
     return 1;
 }
-U32 stream_type(std::FILE* file) {
+} // namespace
+
+U32 host_stream_type(std::FILE* file) {
 #ifdef _WIN32
     return ::GetFileType(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file))));
 #else
@@ -236,8 +238,6 @@ U32 stream_type(std::FILE* file) {
     return S_ISCHR(st.st_mode)?2u:1u;
 #endif
 }
-
-} // namespace
 
 U32 heap_create(Process& p,U32 flags,U32 initial,U32 maximum) {
     if(flags&~0x00000001u || (maximum && initial>maximum)){p.set_error(87);return 0;}
@@ -1535,7 +1535,7 @@ void install_win32(Process& p) {
     kernel(p,"FileTimeToDosDateTime",3,filetime_to_dos_time);
     // Only explicit file handles cross the ABI; a FILE*/HANDLE is never exposed.
     auto add_file=[&](std::FILE* stream,bool rd,bool wr,U32 type){auto id=p.state().next_handle;p.state().next_handle+=16;p.state().files[id]={std::shared_ptr<std::FILE>(stream,[](std::FILE*){}),false,rd,wr,type};return id;};
-    p.state().stdin_handle=add_file(stdin,true,false,stream_type(stdin));p.state().stdout_handle=add_file(stdout,false,true,stream_type(stdout));p.state().stderr_handle=add_file(stderr,false,true,stream_type(stderr));
+    p.state().stdin_handle=add_file(stdin,true,false,host_stream_type(stdin));p.state().stdout_handle=add_file(stdout,false,true,host_stream_type(stdout));p.state().stderr_handle=add_file(stderr,false,true,host_stream_type(stderr));
     kernel(p,"GetStdHandle",1,[](auto& q){switch(arg(q,0)){case 0xfffffff6:return q.state().stdin_handle;case 0xfffffff5:return q.state().stdout_handle;case 0xfffffff4:return q.state().stderr_handle;default:q.set_error(87);return 0xffffffffu;}});
     kernel(p,"SetStdHandle",2,[](auto& q){auto at=arg(q,1);switch(arg(q,0)){case 0xfffffff6:q.state().stdin_handle=at;return 1;case 0xfffffff5:q.state().stdout_handle=at;return 1;case 0xfffffff4:q.state().stderr_handle=at;return 1;default:q.set_error(87);return 0;}});
     kernel(p,"GetFileType",1,[](auto& q){auto it=q.state().files.find(arg(q,0));if(it==q.state().files.end()){q.set_error(6);return 0u;}return it->second.type;});

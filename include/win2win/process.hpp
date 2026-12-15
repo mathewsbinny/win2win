@@ -263,7 +263,8 @@ private:
     StaticTls static_tls_template(U32 module, const TlsDirectory& directory, bool startup);
     bool install_deferred_static_tls(U32 module);
     void remove_deferred_static_tls(U32 module);
-    void forget_deferred_tls_blocks(U32 thread_id);
+    void retire_worker_local_storage(U32 thread_id);
+    static constexpr U32 fls_limit = 4080;
     struct FlsThread {
         std::uint64_t order{};
         std::map<U32,U32> values;

@@ -228,15 +228,21 @@ verification gate.
   changing the destination process. A Win32 fixture resumes before the
   first release of a shared DLL and again with an active forwarded export.
   Both checkpoints match native output and exit status in cooperative and
-  multithreaded execution. Loader callbacks, live workers, and active FLS
-  still prevent capture.
+  multithreaded execution. Loader callbacks and live workers still prevent
+  capture.
 
 - Guest threads have FLS slots with cleanup on explicit free, worker exit,
   and process exit. Native Windows observations place FLS cleanup before
   PE TLS callbacks and DllMain detach. The compiler discovers literal FLS
   callbacks supplied to `FlsAlloc`, and the PE32 fixture matched cleanup
   order, slot reuse, and output in native and both translated modes.
-  Fiber switching and snapshot persistence of active FLS state remain open.
+  Quiescent checkpoints preserve main-thread FLS values, cleanup callback
+  addresses, and the slot allocator. They also preserve the guest critical
+  sections used during CRT teardown and reconnect Win32 standard streams.
+  The Win32 CRT fixture captures after the worker joins and before unloading
+  its late-loaded helper DLLs. Ten resumed launches in each mode complete
+  four FLS frees and match the native output bytes and exit status.
+  Fiber switching and snapshot capture during FLS cleanup remain open.
 
 - Guest exception registration and stack-guard delivery live in
   `src/runtime/process_exceptions.cpp`. The primary thread and both worker
@@ -334,7 +340,7 @@ outstanding requirement.
 | Hardware-fault unwind cost | Partial | Matched MSVC fixture builds quantify code and exception-directory growth. The arena translator now attributes nested and concurrent faults correctly and restores the prior thread handler. Generated BFBC2 runtime cost remains unmeasured. |
 | Unbounded retired pages | Addressed | Flat arena retirement waits for existing views to leave and then reclaims pages. Runtime tests exercise held views, concurrent access, release, and recommit. |
 | API mutex contention | Partial | The timing fixture observes a contended thunk. The callback handoff fixture proves workers can enter a thunk and preserves callback state across that handoff. BFBC2 workload profiling remains open. |
-| Cross-boundary TLS and exceptions | Partial | Focused fixtures cover startup TLS, late activation and existing-worker detach, explicit lifted DLL unload and reload, and bounded guest unwind. Quiescent checkpoints preserve active lifted DLL references, dependencies, and main-thread static TLS. Checkpoints with live workers or active FLS, and nested, vectored, or edited-context exception paths remain open. |
+| Cross-boundary TLS and exceptions | Partial | Focused fixtures cover startup TLS, late activation and existing-worker detach, explicit lifted DLL unload and reload, and bounded guest unwind. Quiescent checkpoints preserve active lifted DLL references, dependencies, and main-thread static TLS. Quiescent checkpoints also preserve active main-thread FLS. Live workers, in-flight FLS cleanup, and nested, vectored, or edited-context exception paths remain open. |
 | Snapshot integrity | Addressed | Versioned checksums, image and module binding, and staged validation reject malformed restores. Tests cover legacy formats and state preservation after rejection. |
 | Formatting and static analysis | Addressed | The repository tracks C++ formatting and clang-tidy settings. CMake can enable analysis for the compiler and runtime. |
 | Inconsistent warning controls | Addressed | Compiler and runtime use the same private warning policy, with selected MSVC diagnostics treated as errors. |

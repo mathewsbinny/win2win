@@ -5,12 +5,8 @@
 
 namespace wr {
 namespace {
-constexpr U32 fls_limit = 4080;
 constexpr U32 fls_out_of_indexes = 0xffffffffu;
 
-bool valid_fls_index(U32 index) {
-    return index != 0 && index < fls_limit;
-}
 } // namespace
 
 void Process::install_fls_apis() {
@@ -29,7 +25,7 @@ void Process::install_fls_apis() {
     register_api("kernel32.dll","FlsGetValue",1,[](Process& p) {
         const auto index = p.argument(0);
         const auto thread = p.fls_threads_.find(p.current_guest_thread_id());
-        if (!valid_fls_index(index) || thread == p.fls_threads_.end()) {
+        if (!index || index >= fls_limit || thread == p.fls_threads_.end()) {
             p.set_error(87);
             return 0u;
         }
@@ -39,7 +35,7 @@ void Process::install_fls_apis() {
     });
     register_api("kernel32.dll","FlsSetValue",2,[](Process& p) {
         const auto index = p.argument(0), value = p.argument(1);
-        if (!valid_fls_index(index) || p.fls_freeing_.contains(index)) {
+        if (!index || index >= fls_limit || p.fls_freeing_.contains(index)) {
             p.set_error(87);
             return 0u;
         }

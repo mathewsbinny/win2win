@@ -432,19 +432,75 @@ try{
     }
     {
         constexpr wr::U32 fls_cleanup = 0x401020, recorded = 0x402100;
-        wr::Process with_fls([](wr::Cpu& cpu,wr::Memory& memory,std::uint64_t& budget) {
+        const auto fls_step=[](wr::Cpu& cpu,wr::Memory& memory,std::uint64_t& budget) {
             if (cpu.eip != fls_cleanup) return step(cpu,memory,budget);
             memory.store(recorded,memory.load(cpu.r[wr::ESP]+4,32),32);
             cpu.eip=wr::pop(cpu,memory);
             cpu.r[wr::ESP]+=4;
             return true;
-        });
+        };
+        wr::Process with_fls(fls_step);
         with_fls.load(image());
         const auto slot=call(with_fls,"FlsAlloc",{fls_cleanup});
         CHECK(slot==1);
         CHECK(call(with_fls,"FlsGetValue",{slot})==0 && with_fls.last_error==87);
         CHECK(call(with_fls,"FlsSetValue",{slot,0x12345678})==1);
         CHECK(call(with_fls,"FlsGetValue",{slot})==0x12345678 && with_fls.last_error==0);
+        {
+            const auto path=std::filesystem::temp_directory_path()/("w2w-fls-"+
+                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+            const auto malformed=std::filesystem::path(path.string()+".malformed");
+            const auto second=call(with_fls,"FlsAlloc",{0});
+            CHECK(second==2 && call(with_fls,"FlsSetValue",{second,0xabcd1234})==1);
+            const auto error_handle=call(with_fls,"GetStdHandle",{0xfffffff4u});
+            const auto error_type=call(with_fls,"GetFileType",{error_handle});
+            CHECK(call(with_fls,"SetStdHandle",{0xfffffff5u,error_handle})==1);
+            const auto lock=with_fls.allocate_bytes(24);
+            call(with_fls,"InitializeCriticalSection",{lock});
+            call(with_fls,"EnterCriticalSection",{lock});
+            with_fls.save_snapshot(path);
+            std::ifstream file(path,std::ios::binary);
+            std::string blob(std::istreambuf_iterator<char>{file},{});
+            file.close();
+            CHECK(blob.starts_with("W2WPROC8"));
+            constexpr wr::U32 saved_value=0xabcd1234;
+            const std::string bytes(reinterpret_cast<const char*>(&saved_value),sizeof(saved_value));
+            const auto value_position=blob.find(bytes);
+            CHECK(value_position>=sizeof(wr::U32) && value_position<blob.find("W2WSNAP1"));
+            blob.replace(value_position-sizeof(wr::U32),sizeof(wr::U32),sizeof(wr::U32),'\0');
+            const auto crc=wr::crc32(0,std::span(reinterpret_cast<const std::uint8_t*>(blob.data()),blob.size()-sizeof(wr::U32)));
+            blob.replace(blob.size()-sizeof(crc),sizeof(crc),reinterpret_cast<const char*>(&crc),sizeof(crc));
+            { std::ofstream out(malformed,std::ios::binary); out.write(blob.data(),std::streamsize(blob.size())); }
+
+            wr::Process restored(fls_step);
+            restored.load(image());
+            CHECK(call(restored,"FlsAlloc",{0})==1 && call(restored,"FlsSetValue",{1,0x756})==1);
+            bool rejected=false;
+            try {
+                restored.load_snapshot(malformed);
+            } catch (const std::runtime_error& error) {
+                rejected=std::string_view(error.what()).find("invalid fiber-local storage")!=std::string_view::npos;
+            }
+            CHECK(rejected && call(restored,"FlsGetValue",{1})==0x756);
+            restored.load_snapshot(path);
+            CHECK(call(restored,"FlsGetValue",{slot})==0x12345678);
+            CHECK(call(restored,"FlsGetValue",{second})==saved_value);
+            CHECK(call(restored,"GetStdHandle",{0xfffffff5u})==error_handle);
+            CHECK(call(restored,"GetFileType",{error_handle})==error_type);
+            CHECK(call(restored,"TryEnterCriticalSection",{lock})==1);
+            CHECK(restored.memory.load(lock+8,32)==2);
+            call(restored,"LeaveCriticalSection",{lock});
+            call(restored,"LeaveCriticalSection",{lock});
+            call(restored,"DeleteCriticalSection",{lock});
+            call(with_fls,"LeaveCriticalSection",{lock});
+            call(with_fls,"DeleteCriticalSection",{lock});
+            CHECK(call(restored,"FlsAlloc",{0})==3);
+            CHECK(call(restored,"FlsFree",{slot})==1 && restored.memory.load(recorded,32)==0x12345678);
+            CHECK(call(restored,"FlsAlloc",{0})==slot);
+            CHECK(call(with_fls,"FlsFree",{second})==1);
+            std::filesystem::remove(malformed);
+            std::filesystem::remove(path);
+        }
         CHECK(call(with_fls,"FlsFree",{slot})==1);
         CHECK(with_fls.memory.load(recorded,32)==0x12345678);
         CHECK(call(with_fls,"FlsGetValue",{slot})==0 && with_fls.last_error==0);
