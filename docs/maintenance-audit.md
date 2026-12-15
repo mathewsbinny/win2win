@@ -71,8 +71,14 @@ verification gate.
   inputs change.
 
 - The pure i386 leaf decoder lives in `tools/source-reconstruction/leaf_decode.py`.
-  It selects instruction shapes and retains the existing match order. The
-  export command owns PE admission, relocation policy, and source writing.
+  It selects instruction shapes in the existing match order. The export command
+  owns PE admission and relocation policy. `leaf_emit.py` consumes qualified
+  routines and writes their C++, replay driver, and manifest.
+  The before-and-after emission check covered 14,078 entries in the pinned
+  BFBC2 body ledger. It produced identical files for 13,778 routines and
+  preserved the generic exporter's disposition for the other 300.
+  A rebuilt 28-function cohort matched function bytes, relocation records,
+  and offline behavior. The authored matching PE also remained byte-identical.
 
 - The onboarding sweep uses the installed Rust seed validator when available.
   Both validators now require consistent CFG and coverage counts. Fresh
@@ -222,10 +228,12 @@ outstanding requirement.
    composition. Extract target-independent validation and ordered receipt
    handling first. Require identical manifest and generated source for the
    authored fixture before moving target-specific stages.
-2. **Split the Win32 exporter along decoding and emission boundaries.**
+2. **Extend Win32 exporter coverage through the separated decoder and emitter.**
    Keep decoder priority explicit as new instruction families are added.
    Use the authored matching fixture and pinned body ledger to catch changes
-   in encoding, relocation handling, and source admission.
+   in encoding, relocation handling, and source admission. Track the 300
+   pinned ledger entries outside the generic leaf exporter when comparing it
+   with specialized reconstruction tools.
 3. **Reduce runtime concentration at existing API boundaries.** Focus first
    on process loader, thread lifecycle and exception dispatch ownership in
    `src/runtime/process.cpp`, then on analysis-versus-emission helpers in

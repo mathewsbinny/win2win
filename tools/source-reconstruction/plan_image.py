@@ -14,7 +14,8 @@ import sys
 
 import pefile
 
-from export_leaf import emit, recover
+from export_leaf import recover
+from leaf_emit import emit
 
 
 def load_pcs(path, expected_hash):
