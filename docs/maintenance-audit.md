@@ -87,8 +87,14 @@ verification gate.
   routines, preserving the original access order on partially overlapping
   buffers and the observed callee stack cleanup. Aligned SSE shuffles added
   another 34 bodies, including XMM0 returns and alias-safe memory stores.
-  The updated 98,358-row index has 14,177 verified bodies and no pending
-  entries supported by the current generic leaf exporter.
+  Receiver-byte bit reads added 17 exact bodies. Stack-to-pointer MOVSS
+  copies added nine more, preserving the raw scalar bits, EAX return,
+  XMM0 lane clearing, and flags. Both families linked with zero base
+  relocation differences and matched offline behavior.
+  The pinned 98,358-row index now has 14,203 verified bodies. The full
+  graph manifest and all five graph streams matched the prior export byte
+  for byte. The authored matching fixture also checked the MOVSS state
+  effects across 20 native launches and retained whole-PE identity.
   A rebuilt 28-function cohort matched function bytes, relocation records,
   and offline behavior. The authored matching PE also remained byte-identical.
 
@@ -409,9 +415,9 @@ outstanding requirement.
 2. **Extend Win32 exporter coverage through the separated decoder and emitter.**
    Keep decoder priority explicit as new instruction families are added.
    Use the authored matching fixture and pinned body ledger to catch changes
-   in encoding, relocation handling, and source admission. The current
-   exporter has verified its remaining source-ready entries. Further coverage
-   depends on supported instruction and control-flow evidence.
+   in encoding, relocation handling, and source admission. Survey the
+   remaining indexed entries for independently supported instruction and
+   control-flow patterns.
 3. **Reduce runtime concentration at existing API boundaries.** Focus first
    on process loader, thread lifecycle and exception dispatch ownership in
    `src/runtime/process.cpp`, then on analysis-versus-emission helpers in
