@@ -191,7 +191,6 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
         return "throw wr::GuestFault(wr::FaultKind::breakpoint,s.eip,\"guest breakpoint\");";
     default:break;
     }
-    if(op==ZYDIS_MNEMONIC_BSWAP){if(d.size!=32)throw std::runtime_error("undefined 16-bit BSWAP");return "{auto a="+read(i,d)+";auto v=(a>>24)|((a>>8)&0xff00u)|((a<<8)&0xff0000u)|(a<<24);"+write(i,d,"v")+"}";}
     if(op==ZYDIS_MNEMONIC_XLAT) {
         lowered.may_fault=true;
         auto off=i.decoded.address_width==16?"((wr::reg(s,wr::EBX,16)+wr::reg(s,wr::EAX,8))&0xffffu)":"(s.r[wr::EBX]+wr::reg(s,wr::EAX,8))";
@@ -212,43 +211,10 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
                    "auto v=wr::imul(s,a,b,"+width+");")+
             write(i,d,"v")+(stage?"s.flags=f.flags;s.defined_flags=f.defined_flags;}":"}");
     }
-    if(op==ZYDIS_MNEMONIC_SHLD || op==ZYDIS_MNEMONIC_SHRD) {
-        const auto& count=i.operands[2];
-        // Out-of-range 16-bit counts fault in the runtime helper.
-        if(d.size==16 && (count.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || (count.imm.value.u&31u)>16))
-            lowered.may_fault=true;
-        const bool stage=d.type==ZYDIS_OPERAND_TYPE_MEMORY;
-        return "{auto a="+read(i,d)+";auto b="+read(i,src)+";auto c="+read(i,i.operands[2])+";"+
-            (stage?"wr::FlagState f{s.flags,s.defined_flags};auto v=wr::double_shift_at(f,s.eip,a,b,c,"+width+","+(op==ZYDIS_MNEMONIC_SHRD?"true":"false")+");":
-                   "auto v=wr::double_shift(s,a,b,c,"+width+","+(op==ZYDIS_MNEMONIC_SHRD?"true":"false")+");")+
-            write(i,d,"v")+(stage?"s.flags=f.flags;s.defined_flags=f.defined_flags;}":"}");
-    }
-    if(op==ZYDIS_MNEMONIC_SHL || op==ZYDIS_MNEMONIC_SHR || op==ZYDIS_MNEMONIC_SAR || op==ZYDIS_MNEMONIC_ROL || op==ZYDIS_MNEMONIC_ROR || op==ZYDIS_MNEMONIC_RCL || op==ZYDIS_MNEMONIC_RCR) {
-        const unsigned kind=op==ZYDIS_MNEMONIC_SHL?0u:op==ZYDIS_MNEMONIC_SHR?1u:op==ZYDIS_MNEMONIC_SAR?2u:op==ZYDIS_MNEMONIC_ROL?3u:op==ZYDIS_MNEMONIC_ROR?4u:op==ZYDIS_MNEMONIC_RCL?5u:6u;
-        const bool stage=d.type==ZYDIS_OPERAND_TYPE_MEMORY;
-        return "{auto a="+read(i,d)+";auto c="+read(i,src)+";"+
-            (stage?"wr::FlagState f{s.flags,s.defined_flags};auto v=wr::shift(f,a,c,"+width+","+std::to_string(kind)+");":
-                   "auto v=wr::shift(s,a,c,"+width+","+std::to_string(kind)+");")+
-            write(i,d,"v")+(stage?"s.flags=f.flags;s.defined_flags=f.defined_flags;}":"}");
-    }
-    if(op==ZYDIS_MNEMONIC_BSF || op==ZYDIS_MNEMONIC_BSR)
-        return "{auto source="+read(i,src)+";auto old="+read(i,d)+";auto v=wr::scan(s,source,old,"+width+","+(op==ZYDIS_MNEMONIC_BSR?"true":"false")+");"+write(i,d,"v")+"}";
-    if(op==ZYDIS_MNEMONIC_BT || op==ZYDIS_MNEMONIC_BTS || op==ZYDIS_MNEMONIC_BTR || op==ZYDIS_MNEMONIC_BTC) {
-        const unsigned kind=op==ZYDIS_MNEMONIC_BT?0u:op==ZYDIS_MNEMONIC_BTS?1u:op==ZYDIS_MNEMONIC_BTR?2u:3u;
-        const bool stage=d.type==ZYDIS_OPERAND_TYPE_MEMORY && kind!=0;
-        std::string result="{auto bit="+read(i,src)+";";
-        if(d.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-            result+="auto at="+address(i,d)+";";
-            if(src.type==ZYDIS_OPERAND_TYPE_REGISTER)result+="at=wr::bit_address(at,bit,"+width+");";
-            result+="auto value=fm.load(at,"+width+");";
-            result+=stage?"wr::FlagState f{s.flags,s.defined_flags};auto v=wr::bit_op(f,value,bit,"+width+","+std::to_string(kind)+");":
-                          "auto v=wr::bit_op(s,value,bit,"+width+","+std::to_string(kind)+");";
-            if(kind)result+="fm.store(at,v,"+width+");";else result+="(void)v;";
-        } else {
-            result+="auto value="+read(i,d)+";auto v=wr::bit_op(s,value,bit,"+width+","+std::to_string(kind)+");";
-            if(kind)result+=write(i,d,"v");else result+="(void)v;";
-        }
-        return result+(stage?"s.flags=f.flags;s.defined_flags=f.defined_flags;}":"}");
+    if(auto operation=lift_bit_operations::lower(i)) {
+        lowered.may_fault|=lift_bit_operations::count_may_fault(*operation);
+        lowered.bit_operation=std::move(*operation);
+        return {};
     }
     if(op==ZYDIS_MNEMONIC_CMPXCHG8B) {
         if(d.type!=ZYDIS_OPERAND_TYPE_MEMORY || d.size!=64)
@@ -313,7 +279,8 @@ LoweredInstruction lower(const Instruction& i,bool skip_flags,bool fast_x87) {
     result.may_fault=i.decoded.mnemonic!=ZYDIS_MNEMONIC_LEA &&
         std::ranges::any_of(operands,[](const auto& operand){return operand.type==ZYDIS_OPERAND_TYPE_MEMORY;});
     result.code=translate_unlocked(i,skip_flags,fast_x87,result);
-    if(result.branch || result.string_operation || result.scalar_alu || result.scalar_transfer || result.control_transfer)
+    if(result.branch || result.string_operation || result.scalar_alu || result.scalar_transfer ||
+       result.control_transfer || result.bit_operation)
         return result;
     if(i.decoded.mnemonic==ZYDIS_MNEMONIC_CMPXCHG8B)return result; // the helper holds the memory lock
     if(i.decoded.mnemonic==ZYDIS_MNEMONIC_XCHG && (i.operands[0].type==ZYDIS_OPERAND_TYPE_MEMORY || i.operands[1].type==ZYDIS_OPERAND_TYPE_MEMORY))
