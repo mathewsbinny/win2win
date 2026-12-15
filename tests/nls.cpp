@@ -24,6 +24,32 @@ void equal(const char* api,unsigned code,unsigned flags,unsigned actual,unsigned
         " flags="+wr::hex(flags)+" guest="+wr::hex(actual)+" oracle="+wr::hex(expected));
 }
 #ifdef _WIN32
+template<class Char, class Formatter>
+void check_local_format(wr::Process& process, const char* api, const Char* format, Formatter formatter) {
+    constexpr wr::U32 locale = 0x409;
+    const std::array<std::uint16_t,8> fields{2024,3,2,5,13,7,9,0};
+    const SYSTEMTIME time{fields[0],fields[1],fields[2],fields[3],fields[4],fields[5],fields[6],fields[7]};
+    const auto input = process.allocate_bytes(sizeof(fields));
+    process.memory.copy_in(input, {reinterpret_cast<const std::uint8_t*>(fields.data()),sizeof(fields)});
+    wr::U32 picture;
+    if constexpr(sizeof(Char)==1) picture=process.put_string(format);
+    else picture=process.put_wstring(std::u16string(format,format+std::char_traits<Char>::length(format)));
+
+    std::array<Char,32> expected{};
+    const auto native = formatter(locale,0,&time,format,expected.data(),int(expected.size()));
+    CHECK(native>1);
+    const auto output = process.allocate_bytes(sizeof(expected));
+    process.memory.fill(output,sizeof(expected),0xa5);
+    CHECK(call(process,api,{locale,0,input,picture,0,0})==wr::U32(native));
+    CHECK(call(process,api,{locale,0,input,picture,output,wr::U32(native-1)})==0 && process.last_error==122);
+    for(std::size_t i=0;i<sizeof(expected);++i)CHECK(process.memory.load(output+wr::U32(i),8)==0xa5);
+
+    CHECK(call(process,api,{locale,0,input,picture,output,wr::U32(native)})==wr::U32(native));
+    const auto bytes = reinterpret_cast<const std::uint8_t*>(expected.data());
+    const auto written = std::size_t(native)*sizeof(Char);
+    for(std::size_t i=0;i<written;++i)CHECK(process.memory.load(output+wr::U32(i),8)==bytes[i]);
+    CHECK(process.memory.load(output+wr::U32(written),8)==0xa5);
+}
 unsigned snapshot_differences=0;
 void drift(const char* api,unsigned code,unsigned flags,unsigned current,unsigned recorded){
     if(current==recorded)return;
@@ -70,6 +96,10 @@ int main(){try{
     CHECK(p.read_wstring(dst)==u"ABC");
     CHECK(call(p,"LCMapStringEx",{locale,0x200,word,0xffffffffu,dst,3,0,0,0})==0 && p.last_error==122);
 #ifdef _WIN32
+    check_local_format(p,"GetDateFormatA","yyyy-MM-dd",::GetDateFormatA);
+    check_local_format(p,"GetDateFormatW",L"yyyy-MM-dd",::GetDateFormatW);
+    check_local_format(p,"GetTimeFormatA","HH:mm:ss",::GetTimeFormatA);
+    check_local_format(p,"GetTimeFormatW",L"HH:mm:ss",::GetTimeFormatW);
     wchar_t output[32]{};
     const int bytes=::LCMapStringEx(L"en-US",LCMAP_SORTKEY,L"Abc",-1,output,64,nullptr,nullptr,0);
     CHECK(bytes>0 && bytes<=64);

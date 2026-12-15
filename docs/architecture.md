@@ -152,7 +152,8 @@ inventory in [manifest.md](manifest.md).
   lift admission checks used by discovery and emission.
 - `src/lift_fp.cpp`: x87, MMX, and SSE lowering and native helper declarations.
 - `src/runtime/`: modular compatibility runtime and host API backends
-  (`process.cpp`, `win32_common.hpp`, `win32.cpp`, `win32_files.cpp`,
+  (`process.cpp`, `win32_common.hpp`, `win32.cpp`, `win32_nls.cpp`,
+  `win32_files.cpp`,
   `win32_sync.cpp`, `win32_threads.cpp`, `win32_crt.cpp`, `direct3d11.cpp`,
   `d3dx_textures.cpp`, `dxgi.cpp`, `direct3d9.cpp`, `directdraw.cpp`,
   `directsound.cpp`, `directinput8.cpp`, `gui.cpp`, and networking/COM layers).
