@@ -156,7 +156,13 @@ verification gate.
   DllMain rejects activation. The independently measured native lifecycle
   has no retroactive thread attach for a pre-existing worker. Snapshots
   reject an active late-loaded TLS module until the format records that
-  loader state.
+  loader state. Real PE32 helper startup also exposed a CRT query for
+  processor feature 64 (Arm SHA-3). Win32 feature queries now report the
+  modeled x86 CPUID capabilities and return zero for unavailable features.
+  The PE32 capability probe produced identical bytes in ten launches in
+  each of native, translated cooperative, and translated multithreaded
+  modes. The larger real PE32 delay-load fixture then advanced to the
+  unimplemented CRT import `InitializeCriticalSectionEx` in both translated modes.
 
 - Guest exception registration and stack-guard delivery live in
   `src/runtime/process_exceptions.cpp`. The primary thread and both worker

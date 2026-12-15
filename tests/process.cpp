@@ -1261,6 +1261,12 @@ try{
     auto kh=p.module("kernel32.dll",true);auto feature=p.put_string("IsProcessorFeaturePresent");CHECK(call(p,"GetProcAddress",{kh,feature})==p.resolve("kernel32.dll","IsProcessorFeaturePresent"));CHECK(call(p,"IsProcessorFeaturePresent",{0})==0);
     CHECK(call(p,"GetProcAddress",{kh,feature})==p.resolve("kernel32.dll","IsProcessorFeaturePresent"));
     CHECK(p.report().find("\"symbol\":\"IsProcessorFeaturePresent\",\"resolver\":\"GetProcAddress\",\"status\":\"resolved\",\"count\":2")!=std::string::npos);
+    p.set_error(123);
+    for (const wr::U32 available : {2u, 6u, 8u, 10u})
+        CHECK(call(p, "IsProcessorFeaturePresent", {available}) == 1);
+    for (const wr::U32 unavailable : {1u, 17u, 39u, 64u, 0xffffffffu})
+        CHECK(call(p, "IsProcessorFeaturePresent", {unavailable}) == 0);
+    CHECK(p.last_error == 123);
 #ifdef _WIN32
     {
         const auto legacy=call(p,"LoadLibraryA",{p.put_string("WSOCK32.DLL")});

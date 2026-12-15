@@ -742,15 +742,19 @@ void install_thread_process_apis(Process& p) {
     kernel(p,"TlsFree",1,[](auto& q){const auto n=arg(q,0);if(!q.state().tls_used.erase(n)){q.set_error(87);return 0;}q.clear_guest_tls(n);return 1;});
     kernel(p,"IsProcessorFeaturePresent",1,[](auto& q){
         const auto feature=arg(q,0);
-        // The runtime uses native x64 x87/SSE, not an emulated processor or a
-        // pre-x64 Pentium with the FDIV erratum. Do not advertise other guest
-        // capabilities without a matching decoder/emitter/runtime contract.
-        if(feature>1)throw GuestFault(FaultKind::unsupported,q.cpu.eip,"processor feature query not modelled: "+std::to_string(feature));
-#ifdef _WIN32
-        return U32(::IsProcessorFeaturePresent(feature));
-#else
-        return 0u;
-#endif
+        // Keep instruction probes consistent with the virtual CPUID profile.
+        U32 mask;
+        switch (feature) {
+        case 2:  mask = 1u << 8;  break; // PF_COMPARE_EXCHANGE_DOUBLE
+        case 6:  mask = 1u << 25; break; // PF_XMMI_INSTRUCTIONS_AVAILABLE
+        case 8:  mask = 1u << 4;  break; // PF_RDTSC_INSTRUCTION_AVAILABLE
+        case 10: mask = 1u << 26; break; // PF_XMMI64_INSTRUCTIONS_AVAILABLE
+        default: return 0u;
+        }
+        Cpu reported{};
+        reported.r[EAX] = 1;
+        cpuid(reported);
+        return U32((reported.r[EDX] & mask) != 0);
     });
     kernel(p,"GetModuleHandleA",1,[](auto& q){auto at=arg(q,0);return at?q.module(q.read_string(at)):q.image_base;});
     kernel(p,"GetModuleHandleW",1,[](auto& q){const auto at=arg(q,0);return at?q.module(environment_narrow(q.read_wstring(at),1252)):q.image_base;});
