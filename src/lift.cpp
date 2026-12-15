@@ -1848,6 +1848,26 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         offset+=1+pi.raw_bytes.size();
         return record;
     };
+    const auto emit_slice_dispatch=[](std::ostream& out,const auto& emit_lookup,bool uses_indirect_cache=false) {
+        out<<"void compiled_step_slice(wr::Cpu& cpu_out,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n";
+        if(uses_indirect_cache) {
+            out<<"static constinit thread_local wr::IndirectDispatchCache cache(wr_lookup_fn);\n"
+               <<"wr::IndirectDispatchCache::Scope cache_scope(run,cache);\n";
+        }
+        out<<"wr::FastCpu s(cpu_out);\nwr::FastCpuSync _sync{cpu_out,s};\nwr::FlatMem fm(m);\n"
+           <<"while(run.completed<run.limit) {\n";
+        emit_lookup(out);
+        out<<"if(!fn)return;\n"
+           <<"const unsigned before=run.completed;\n"
+           <<"fn(s,cpu_out,fm,m,budget,run);\n"
+           <<"if(run.completed==before || !run.allow_cross_page)return;\n"
+           <<"}\n}\n"
+           <<"bool compiled_step(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) { wr::PageSliceRun run{};run.limit=1;run.allow_cross_page=false;compiled_step_slice(s,m,budget,run);return run.completed!=0; }\n";
+    };
+    const auto emit_empty_slice_dispatch=[](std::ostream& out) {
+        out<<"void compiled_step_slice(wr::Cpu&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&) {}\n"
+           <<"bool compiled_step(wr::Cpu&,wr::Memory&,std::uint64_t&) { return false; }\n";
+    };
     if(project_options.function_lift) {
 
         std::map<Address,std::vector<const PageInsn*>> fn_insns;
@@ -2050,24 +2070,12 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             dispatch<<"wr::FastPageSliceFunction wr_lookup_fn(wr::U32 pc) noexcept {\n"
                     <<"static const wr::FunctionDispatchIndex index(kFunctions);\n"
                     <<"return index.lookup(pc);\n}\n";
-            dispatch<<"void compiled_step_slice(wr::Cpu& cpu_out,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n";
-            if(uses_indirect_cache) {
-                dispatch<<"static constinit thread_local wr::IndirectDispatchCache cache(wr_lookup_fn);\n"
-                        <<"wr::IndirectDispatchCache::Scope cache_scope(run,cache);\n";
-            }
-            dispatch<<"wr::FastCpu s(cpu_out);\nwr::FastCpuSync _sync{cpu_out,s};\nwr::FlatMem fm(m);\n";
-            dispatch<<"while(run.completed<run.limit) {\n";
-            dispatch<<"wr::FastPageSliceFunction fn=wr_lookup_fn(s.eip);\n";
-            dispatch<<"if(!fn)return;\n";
-            dispatch<<"const unsigned before=run.completed;\n";
-            dispatch<<"fn(s,cpu_out,fm,m,budget,run);\n";
-            dispatch<<"if(run.completed==before || !run.allow_cross_page)return;\n";
-            dispatch<<"}\n}\n";
-            dispatch<<"bool compiled_step(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) { wr::PageSliceRun run{};run.limit=1;run.allow_cross_page=false;compiled_step_slice(s,m,budget,run);return run.completed!=0; }\n";
+            emit_slice_dispatch(dispatch,[](std::ostream& out) {
+                out<<"wr::FastPageSliceFunction fn=wr_lookup_fn(s.eip);\n";
+            },uses_indirect_cache);
         } else {
             dispatch<<"wr::FastPageSliceFunction wr_lookup_fn(wr::U32) noexcept { return nullptr; }\n";
-            dispatch<<"void compiled_step_slice(wr::Cpu&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&) {}\n";
-            dispatch<<"bool compiled_step(wr::Cpu&,wr::Memory&,std::uint64_t&) { return false; }\n";
+            emit_empty_slice_dispatch(dispatch);
         }
     } else {
     page_files.reserve(page_insns.size());
@@ -2142,37 +2150,27 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             else dispatch<<"nullptr,\n";
         }
         dispatch<<"};\n";
-        dispatch<<"void compiled_step_slice(wr::Cpu& cpu_out,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n";
-        dispatch<<"wr::FastCpu s(cpu_out);\n";
-        dispatch<<"wr::FastCpuSync _sync{cpu_out,s};\n";
-        dispatch<<"wr::FlatMem fm(m);\n";
-        dispatch<<"while(run.completed<run.limit) {\n";
-        dispatch<<"const wr::U32 page=s.eip>>12;\n";
-        dispatch<<"const wr::U32 idx=page-"<<min_page<<"u;\n";
-        dispatch<<"wr::FastPageSliceFunction fn=nullptr;\n";
-        dispatch<<"if(idx<"<<table_span<<"u)fn=kPrimaryPages[idx];\n";
-        bool has_overflow=false;
-        for(const auto& [page,insns]:page_insns) {
-            (void)insns;
-            if(page>=table_end){has_overflow=true;break;}
-        }
-        if(has_overflow) {
-            dispatch<<"else switch(page) {\n";
+        emit_slice_dispatch(dispatch,[&](std::ostream& out) {
+            out<<"const wr::U32 page=s.eip>>12;\n";
+            out<<"const wr::U32 idx=page-"<<min_page<<"u;\n";
+            out<<"wr::FastPageSliceFunction fn=nullptr;\n";
+            out<<"if(idx<"<<table_span<<"u)fn=kPrimaryPages[idx];\n";
+            bool has_overflow=false;
             for(const auto& [page,insns]:page_insns) {
                 (void)insns;
-                if(page>=table_end)dispatch<<"case "<<page<<":fn=&code_page_"<<page<<"_slice;break;\n";
+                if(page>=table_end){has_overflow=true;break;}
             }
-            dispatch<<"default:break;\n}\n";
-        }
-        dispatch<<"if(!fn)return;\n";
-        dispatch<<"const unsigned before=run.completed;\n";
-        dispatch<<"fn(s,cpu_out,fm,m,budget,run);\n";
-        dispatch<<"if(run.completed==before || !run.allow_cross_page)return;\n";
-        dispatch<<"}\n}\n";
-        dispatch<<"bool compiled_step(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) { wr::PageSliceRun run{};run.limit=1;run.allow_cross_page=false;compiled_step_slice(s,m,budget,run);return run.completed!=0; }\n";
+            if(has_overflow) {
+                out<<"else switch(page) {\n";
+                for(const auto& [page,insns]:page_insns) {
+                    (void)insns;
+                    if(page>=table_end)out<<"case "<<page<<":fn=&code_page_"<<page<<"_slice;break;\n";
+                }
+                out<<"default:break;\n}\n";
+            }
+        });
     } else {
-        dispatch<<"void compiled_step_slice(wr::Cpu&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&) {}\n";
-        dispatch<<"bool compiled_step(wr::Cpu&,wr::Memory&,std::uint64_t&) { return false; }\n";
+        emit_empty_slice_dispatch(dispatch);
     }
     }
     if(!hot_blocks.empty()) {
