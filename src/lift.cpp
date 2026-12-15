@@ -1520,7 +1520,6 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     }
     struct PageInsn {
         Address pc{};
-        std::size_t idx{};
         std::vector<std::uint8_t> raw_bytes;
         std::string effects;
         std::optional<BranchCondition> condition;
@@ -1542,7 +1541,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     std::map<Address,std::vector<PageInsn>> page_insns;
     const auto dead_flags=compute_dead_flags(graph);
     const auto flag_killing_blocks=compute_flag_killing_blocks(graph);
-    std::map<Address,std::size_t> page_counts;std::map<Address,std::set<std::string>> declarations;std::set<Address> cpu_helper_pages;
+    std::map<Address,std::set<std::string>> declarations;std::set<Address> cpu_helper_pages;
     for(const auto& [pc,i]:graph.instructions) {
         LoweredInstruction lowered;
         bool unsupported=false;
@@ -1560,7 +1559,6 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         if(i.decoded.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && i.decoded.opcode>=0xd8 && i.decoded.opcode<=0xdf)declarations[page].insert(fp_native_name(i));
         else if(is_mmx(i))declarations[page].insert(mmx_native_name(i));
         else if(is_sse(i) && (!try_inline_sse(i,inline_sse_needs_full_cpu) || packed_commutative_fp(i.decoded.mnemonic)) && !is_scalar_conversion(i.decoded.mnemonic) && !is_streaming_xmm_store(i.decoded.mnemonic) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVMSKPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVHLPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVLHPS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_CMPSS && i.decoded.mnemonic!=ZYDIS_MNEMONIC_HADDPS && !is_inline_xmm_immediate_shift(i) && i.decoded.mnemonic!=ZYDIS_MNEMONIC_LDMXCSR && i.decoded.mnemonic!=ZYDIS_MNEMONIC_STMXCSR)declarations[page].insert(sse_native_name(i));
-        const std::size_t idx=page_counts[page]++;
         std::ostringstream body;
         const bool obs_entry=lifted_entries.contains(pc);
         if(obs_entry)body<<"wr::observe_lifted(s,wr::LiftedTransfer::entry,"<<number(pc)<<");\n";
@@ -1586,7 +1584,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             body<<"s.pending_lifted_thunk="<<number(*i.target)
                 <<";s.pending_lifted_continuation="<<number(i.next())<<";\n";
         }
-        PageInsn pi{pc,idx,i.bytes,std::move(body).str(),lowered.branch,"",0,0,0,i.flow,i.target,i.next(),
+        PageInsn pi{pc,i.bytes,std::move(body).str(),lowered.branch,"",0,0,0,i.flow,i.target,i.next(),
                     unsupported,obs_entry,lowered.may_fault,
                     lowered.needs_full_cpu || obs_entry || observes_return || observes_indirect ||
                     (observes_slot && (i.flow==Flow::call || i.flow==Flow::jump)) || thunk_calls.contains(pc)};
@@ -1735,7 +1733,20 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         if(contains(target))out<<"if(++completed==limit)return;goto "<<label_name(target)<<"; }\n";
         else out<<"++completed;return; }\n";
     };
-    const auto emit_common_successor=[&](std::ostream& out,const PageInsn& pi,const auto& contains) {
+    struct SliceCases {
+        std::string_view byte_table,host_symbol;
+        const std::set<Address>& local_labels;
+        std::vector<GuestCase>& guest_cases;
+    };
+    const auto emit_instruction_case=[&](std::ostream& out,const SliceCases& slice,
+                                         std::size_t index,std::size_t size,std::size_t record,
+                                         const auto& instruction_at,const auto& contains) {
+        const auto& pi=instruction_at(index);
+        if(project_options.guest_symbols)
+            slice.guest_cases.push_back({pi.pc,slice.host_symbol,std::size_t(out.tellp())});
+        emit_case_header(out,pi.pc,index,slice.byte_table,record,slice.local_labels.contains(pi.pc));
+        emit_straight_run(out,index,size,instruction_at,contains);
+        emit_fused_branch(out,pi,contains);
         if(pi.unsupported)return false;
         if(pi.condition)
             emit_conditional_branch(out,pi,contains);
@@ -1928,14 +1939,10 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                    <<"wr::LiftedCodeGuard guard(m,"<<number(ea)<<",kBytes_"<<sym
                    <<(compact_verify?",true,&proof_"+sym:",false")<<");\n"
                    <<"for(;;) {\nswitch(s.eip) {\n";
+                const SliceCases cases{byte_table,host_symbol,goto_targets,guest_cases};
                 for(std::size_t fi=0;fi<vec.size();++fi) {
                     const auto& pi=*vec[fi];
-                    if(project_options.guest_symbols)
-                        guest_cases.push_back({pi.pc,host_symbol,std::size_t(src.tellp())});
-                    emit_case_header(src,pi.pc,fi,byte_table,guard_records[fi],goto_targets.contains(pi.pc));
-                    emit_straight_run(src,fi,vec.size(),instruction_at,in_fn);
-                    emit_fused_branch(src,pi,in_fn);
-                    if(emit_common_successor(src,pi,in_fn))continue;
+                    if(emit_instruction_case(src,cases,fi,vec.size(),guard_records[fi],instruction_at,in_fn))continue;
                     if(!pi.unsupported && pi.flow==Flow::call && pi.target) {
                         emit_body(src,pi);
                         src<<"last_pc="<<number(pi.pc)<<";if(++completed==limit)return;";
@@ -2015,6 +2022,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         std::ostringstream body_stream;
         std::ostringstream page_table;
         std::size_t table_offset=0;
+        const SliceCases cases{byte_table,host_symbol,goto_targets,guest_cases};
         for(std::size_t ii=0;ii<insns.size();++ii) {
             const auto& pi=insns[ii];
             if(const auto sem=project_options.semantic_index.find(pi.pc); sem!=project_options.semantic_index.end()) {
@@ -2023,12 +2031,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                 body_stream<<'\n';
             }
             const auto record=emit_guard_record(page_table,pi,page<<12,table_offset);
-            if(project_options.guest_symbols)
-                guest_cases.push_back({pi.pc,host_symbol,std::size_t(body_stream.tellp())});
-            emit_case_header(body_stream,pi.pc,pi.idx,byte_table,record,goto_targets.contains(pi.pc));
-            emit_straight_run(body_stream,ii,insns.size(),instruction_at,contains);
-            emit_fused_branch(body_stream,pi,contains);
-            if(emit_common_successor(body_stream,pi,contains))continue;
+            if(emit_instruction_case(body_stream,cases,ii,insns.size(),record,instruction_at,contains))continue;
             if(!pi.unsupported && pi.flow==Flow::call && pi.target) {
                 emit_fixed_successor(body_stream,pi,*pi.target,contains);
             } else {
