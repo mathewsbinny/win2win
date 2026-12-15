@@ -26,6 +26,7 @@ from export_leaf import recover
 from leaf_decode import FRAMED_SSE_SHUFFLE_KIND, ORDERED_DWORD_SWAP_KIND
 from reconstruction_cache import digest
 from checkpoint_receipts import extend_interleaved_order, load_module_receipts, verified_initializer_prefix
+from checkpoint_sources import emit_verified_sources
 from checkpoint_recipe import (OPTIONAL_COMPOSITION_PATHS, OPTIONAL_RECIPE_PATHS,
                                REQUIRED_COMPOSITION_PATHS, REQUIRED_RECIPE_PATHS, validate_recipe)
 from reconstruction_cache import external_argument_inputs, fingerprint, publish, restore
@@ -90,6 +91,53 @@ def check_composition_arguments():
         assert not out.exists()
 
 
+
+
+def check_checkpoint_source_emission():
+    with TemporaryDirectory(prefix="w2w-checkpoint-sources-") as tmp:
+        root = Path(tmp)
+        receipts = []
+        contents = {
+            "data_mount": {"data_mount.cpp": "superseded module"},
+            "runtime_profile_handoff": {
+                "first_runtime_owner.cpp": "superseded source",
+                "runtime_render_bridge.cpp": "retained source",
+            },
+            "post_e120_registry": {
+                "post_e120_registry_checkpoint.inc":
+                    "    if (!row.existing_receiver) return &post_e120_registry_objects[row.local_index];\n",
+            },
+        }
+        for module, sources in contents.items():
+            source = root / module
+            source.mkdir()
+            for name, body in sources.items():
+                (source / name).write_text(body, encoding="utf-8")
+            manifest = source / "manifest.json"
+            behavior = source / "behavior.json"
+            manifest.write_text('{"image_sha256": "fixture"}', encoding="utf-8")
+            behavior.write_text('{"native_matches_emulation": true}', encoding="utf-8")
+            receipts.append((module, source, tuple(sources), manifest, behavior))
+
+        out = root / "project"
+        files, evidence = emit_verified_sources(
+            out, receipts,
+            exclude=composition.superseded_sources(("local_mount_reacquire", "dxgi_adapter_continuation")),
+            transforms={("post_e120_registry", "post_e120_registry_checkpoint.inc"):
+                        composition.inherit_post_e120_receivers},
+        )
+        retained_path = "src/runtime_profile_handoff/runtime_render_bridge.cpp"
+        patched_path = "src/post_e120_registry/post_e120_registry_checkpoint.inc"
+        assert list(files) == [retained_path, patched_path]
+        assert (out / "src/data_mount").is_dir()  # CMake retains the module's include directory.
+        assert not (out / "src/runtime_profile_handoff/first_runtime_owner.cpp").exists()
+        assert "startup_registry_math_future_owner" in (out / patched_path).read_text(encoding="utf-8")
+        assert "startup_embedded_pool_owner" in (out / patched_path).read_text(encoding="utf-8")
+        assert all(files[name] == digest(out / name) for name in files)
+        assert list(evidence) == list(contents)
+        for module, _, _, manifest, behavior in receipts:
+            assert evidence[module] == {"source_manifest_sha256": digest(manifest),
+                                        "behavior_report_sha256": digest(behavior)}
 
 
 def check_ordered_swap_recovery():
@@ -507,6 +555,7 @@ def main():
         parser.error("CTest is required")
     check_recipe()
     check_composition_arguments()
+    check_checkpoint_source_emission()
     check_fixed_batch_replay()
     check_ordered_swap_recovery()
     check_framed_shuffle_recovery()

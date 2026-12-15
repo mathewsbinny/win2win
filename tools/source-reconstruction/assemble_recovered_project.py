@@ -10,6 +10,7 @@ import shutil
 from checkpoint_image_inputs import embed_image_inputs
 from checkpoint_recipe import OPTIONAL_COMPOSITION_PATHS, REQUIRED_COMPOSITION_PATHS
 from checkpoint_receipts import extend_interleaved_order, load_module_receipts, verified_initializer_prefix
+from checkpoint_sources import emit_verified_sources
 
 
 MODULES = (
@@ -21,9 +22,88 @@ MODULES = (
 )
 
 
+# A (module, None) entry omits the whole predecessor. A named entry omits
+# only the source that the later verified module replaces.
+SOURCE_REPLACEMENTS = {
+    "runtime_profile_handoff": (
+        ("game_runtime_settings", "runtime_settings.cpp"),
+        ("game_runtime_settings", "runtime_settings.hpp"),
+    ),
+    "dxgi_adapter_continuation": (
+        ("runtime_profile_handoff", "first_runtime_owner.cpp"),
+        ("runtime_profile_handoff", "first_runtime_owner.hpp"),
+        ("runtime_profile_handoff", "runtime_profile_handoff.cpp"),
+        ("runtime_profile_handoff", "runtime_profile_handoff.hpp"),
+    ),
+    "live_forced_profile": (
+        ("window_profile", None),
+        ("runtime_profile_handoff", "runtime_render_bridge.cpp"),
+        ("runtime_profile_handoff", "runtime_render_bridge.hpp"),
+    ),
+    "local_mount_reacquire": (("data_mount", None),),
+    "published_package_mount": (("local_mount_reacquire", None),),
+    "frontend_resource_prefix": (("published_package_mount", None),),
+    "primary_overlay_publication": (("frontend_resource_prefix", None),),
+    "build_overlay_continuation": (("primary_overlay_publication", None),),
+    "normal_scratch_handoff": (("build_overlay_continuation", None), ("derived_config_prefix", None)),
+    "live_game_guid": (
+        ("live_forced_profile", "render_guid.cpp"),
+        ("live_forced_profile", "render_guid.hpp"),
+        ("live_forced_profile", "live_forced_profile.cpp"),
+        ("live_forced_profile", "live_forced_profile.hpp"),
+    ),
+    "temporary_server": (("live_settings_sequence", None),),
+    "secure_scratch_handoff": (
+        ("normal_scratch_handoff", "data_mount.cpp"),
+        ("normal_scratch_handoff", "data_mount.hpp"),
+    ),
+    "startup_scratch_cleanup": (
+        ("secure_scratch_handoff", "data_mount.cpp"),
+        ("secure_scratch_handoff", "data_mount.hpp"),
+    ),
+    "ea_startup_registration": (("ea_worker_request", None), ("ea_worker_suspended", None)),
+    "resource_read_ahead_pair": (
+        ("resource_auxiliary_prefix", None),
+        ("resource_read_ahead", None),
+        ("ea_startup_registration", "ea_worker_registration.cpp"),
+        ("ea_startup_registration", "ea_worker_registration.hpp"),
+        ("ea_startup_registration", "ea_job_completion.cpp"),
+        ("ea_startup_registration", "ea_job_completion.hpp"),
+    ),
+    "resource_database_provider": (
+        ("startup_scratch_cleanup", "data_mount.cpp"),
+        ("startup_scratch_cleanup", "data_mount.hpp"),
+        ("installed_overlay_provider", "overlay_provider.cpp"),
+        ("installed_overlay_provider", "overlay_provider.hpp"),
+    ),
+    "resource_async_loader": (
+        ("resource_job_queue", "resource_job_queue.cpp"),
+        ("resource_job_queue", "resource_job_queue.hpp"),
+    ),
+}
+
+
 def digest(path):
     return sha256(path.read_bytes()).hexdigest()
 
+
+def superseded_sources(verified_modules):
+    return {source for module in verified_modules
+            for source in SOURCE_REPLACEMENTS.get(module, ())}
+
+
+def inherit_post_e120_receivers(target):
+    # Keep the original carriers when the later wrapper registers each
+    # receiver so that children attached by earlier CRT steps stay in place.
+    checkpoint = target.read_text(encoding="utf-8")
+    anchor = "    if (!row.existing_receiver) return &post_e120_registry_objects[row.local_index];"
+    if checkpoint.count(anchor) != 1:
+        raise ValueError("post-E120 inherited receiver dispatch changed")
+    inherited = (
+        "    if (row.receiver == 0x1C10E8Cu) return &startup_registry_math_future_owner;\n"
+        "    if (row.receiver == 0x1C10EC4u) return &startup_embedded_pool_owner;\n"
+    )
+    target.write_text(checkpoint.replace(anchor, inherited + anchor), encoding="utf-8")
 
 
 def validate_checkpoint_behavior(module, verification_dir, behavior):
@@ -152,7 +232,6 @@ def assemble(out, verified, platform=None, lifetime=None, shared_manager=None, c
         entry_source = Path(__file__).resolve().parent / "fixtures/recovered_project_entry.cpp"
     if not entry_source.is_file():
         raise ValueError(f"checkpoint entry source is missing: {entry_source}. Supply --entry-source.")
-    files = {}
     modules = MODULES
     if platform is not None:
         modules += (("platform", "platform-initializer-manifest.json",
@@ -4231,77 +4310,12 @@ def assemble(out, verified, platform=None, lifetime=None, shared_manager=None, c
             range_constants.extend((f"inline constexpr unsigned long long {name}_file_offset = {offset}ull;\n",
                                     f"inline constexpr unsigned {name}_size = {size}u;\n"))
     prefix, first_open = verified_initializer_prefix(slots, extra)
-    module_hashes = {}
-    out.mkdir(parents=True, exist_ok=False)
-    for module, source, sources, manifest, behavior in source_dirs:
-        destination = out / "src" / module
-        destination.mkdir(parents=True)
-        for name in sources:
-            if (runtime_profile_handoff is not None and module == "game_runtime_settings"
-                    and name in ("runtime_settings.cpp", "runtime_settings.hpp")):
-                # The newer shared runtime implementation keeps the old ABI and exposes its constructor.
-                continue
-            if (dxgi_adapter_continuation is not None and module == "runtime_profile_handoff"
-                    and name in ("first_runtime_owner.cpp", "first_runtime_owner.hpp",
-                                 "runtime_profile_handoff.cpp", "runtime_profile_handoff.hpp")):
-                continue
-            if live_forced_profile is not None and (
-                    module == "window_profile" or
-                    (module == "runtime_profile_handoff" and name in ("runtime_render_bridge.cpp", "runtime_render_bridge.hpp"))):
-                # The merged bridge passed both the legacy cold DXGI and live forced-profile comparisons.
-                continue
-            if (module == "data_mount" and local_mount_reacquire is not None
-                    or module == "local_mount_reacquire" and published_package_mount is not None
-                    or module == "published_package_mount" and frontend_resource_prefix is not None
-                    or module == "frontend_resource_prefix" and primary_overlay_publication is not None
-                    or module == "primary_overlay_publication" and build_overlay_continuation is not None
-                    or module in ("build_overlay_continuation", "derived_config_prefix") and normal_scratch_handoff is not None):
-                # The later verified mount implementation also provides and tests all earlier operations.
-                continue
-            if (module == "live_forced_profile" and live_game_guid is not None and
-                    name in ("render_guid.cpp", "render_guid.hpp", "live_forced_profile.cpp", "live_forced_profile.hpp")):
-                continue
-            if module == "live_settings_sequence" and temporary_server is not None:
-                continue
-            if (module == "normal_scratch_handoff" and secure_scratch_handoff is not None
-                    and name in ("data_mount.cpp", "data_mount.hpp")):
-                continue
-            if (module == "secure_scratch_handoff" and startup_scratch_cleanup is not None
-                    and name in ("data_mount.cpp", "data_mount.hpp")):
-                continue
-            if module in ("ea_worker_request", "ea_worker_suspended") and ea_startup_registration is not None:
-                continue
-            if resource_read_ahead_pair is not None and (
-                    module in ("resource_auxiliary_prefix", "resource_read_ahead") or
-                    module == "ea_startup_registration" and name in
-                    ("ea_worker_registration.cpp", "ea_worker_registration.hpp",
-                     "ea_job_completion.cpp", "ea_job_completion.hpp")):
-                continue
-            if resource_database_provider is not None and (
-                    module == "startup_scratch_cleanup" and name in ("data_mount.cpp", "data_mount.hpp")
-                    or module == "installed_overlay_provider" and name in ("overlay_provider.cpp", "overlay_provider.hpp")):
-                continue
-            if (resource_async_loader is not None and module == "resource_job_queue"
-                    and name in ("resource_job_queue.cpp", "resource_job_queue.hpp")):
-                continue
-            target = destination / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source / name, target)
-            if registry_original_seal is not None and module == "post_e120_registry" and name == "post_e120_registry_checkpoint.inc":
-                # These original receivers already own prior CRT children. Keep the native carrier
-                # when the later wrapper registers each receiver and preserves its child chain.
-                checkpoint = target.read_text(encoding="utf-8")
-                anchor = "    if (!row.existing_receiver) return &post_e120_registry_objects[row.local_index];"
-                if checkpoint.count(anchor) != 1:
-                    raise ValueError("post-E120 inherited receiver dispatch changed")
-                inherited = (
-                    "    if (row.receiver == 0x1C10E8Cu) return &startup_registry_math_future_owner;\n"
-                    "    if (row.receiver == 0x1C10EC4u) return &startup_embedded_pool_owner;\n"
-                )
-                target.write_text(checkpoint.replace(anchor, inherited + anchor), encoding="utf-8")
-            files[target.relative_to(out).as_posix()] = digest(target)
-        module_hashes[module] = {"source_manifest_sha256": digest(manifest),
-                                 "behavior_report_sha256": digest(behavior)}
+    source_transforms = {}
+    if registry_original_seal is not None:
+        source_transforms[("post_e120_registry", "post_e120_registry_checkpoint.inc")] = inherit_post_e120_receivers
+    files, module_hashes = emit_verified_sources(
+        out, source_dirs, exclude=superseded_sources(manifests), transforms=source_transforms)
+
 
     shim = out / "fixtures"
     shim.mkdir()

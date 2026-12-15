@@ -134,6 +134,10 @@ verification gate.
   checkpoint shim. Missing entry sources fail before project output begins.
   The authored fixture's manifest, generated source, and rebuilt PE match
   the previous assembly API byte for byte.
+  Verified source selection now computes which predecessor files a later
+  stage replaces before writing the project. The source emitter handles
+  copying, requested transforms, and digests for the selected files. It
+  preserves module evidence and include directories for replaced modules.
 
 - PE mapping, import and export registration, and lifted DLL lifecycle now
   live in `src/runtime/process_loader.cpp`. Module selection definitions
@@ -395,11 +399,12 @@ outstanding requirement.
 
 ## Priorities for the next passes
 
-1. **Separate checkpoint composition from promotion.** The assembler mixes
-   manifest validation, ordered stage selection, source emission and runtime
-   composition. Extract target-independent validation and ordered receipt
-   handling first. Require identical manifest and generated source for the
-   authored fixture before moving target-specific stages.
+1. **Separate checkpoint composition from promotion.** Receipt validation,
+   ordered initializer handling, and verified source materialization have
+   separate owners. The assembler still owns the target-specific startup
+   stage selection, dependency checks, and generated runtime configuration.
+   Require identical manifest and generated source for the authored fixture
+   before moving those stages.
 2. **Extend Win32 exporter coverage through the separated decoder and emitter.**
    Keep decoder priority explicit as new instruction families are added.
    Use the authored matching fixture and pinned body ledger to catch changes
