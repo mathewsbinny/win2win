@@ -582,6 +582,30 @@ U32 load_image_resource(Process& process) {
 
 } // namespace
 
+namespace {
+// IBM CP437, bytes 0x80 through 0xFF. Lower bytes match ASCII.
+static constexpr std::array<char16_t,128> cp437{
+    0xc7,0xfc,0xe9,0xe2,0xe4,0xe0,0xe5,0xe7,0xea,0xeb,0xe8,0xef,0xee,0xec,0xc4,0xc5,
+    0xc9,0xe6,0xc6,0xf4,0xf6,0xf2,0xfb,0xf9,0xff,0xd6,0xdc,0xa2,0xa3,0xa5,0x20a7,0x192,
+    0xe1,0xed,0xf3,0xfa,0xf1,0xd1,0xaa,0xba,0xbf,0x2310,0xac,0xbd,0xbc,0xa1,0xab,0xbb,
+    0x2591,0x2592,0x2593,0x2502,0x2524,0x2561,0x2562,0x2556,0x2555,0x2563,0x2551,0x2557,0x255d,0x255c,0x255b,0x2510,
+    0x2514,0x2534,0x252c,0x251c,0x2500,0x253c,0x255e,0x255f,0x255a,0x2554,0x2569,0x2566,0x2560,0x2550,0x256c,0x2567,
+    0x2568,0x2564,0x2565,0x2559,0x2558,0x2552,0x2553,0x256b,0x256a,0x2518,0x250c,0x2588,0x2584,0x258c,0x2590,0x2580,
+    0x3b1,0xdf,0x393,0x3c0,0x3a3,0x3c3,0xb5,0x3c4,0x3a6,0x398,0x3a9,0x3b4,0x221e,0x3c6,0x3b5,0x2229,
+    0x2261,0xb1,0x2265,0x2264,0x2320,0x2321,0xf7,0x2248,0xb0,0x2219,0xb7,0x221a,0x207f,0xb2,0x25a0,0xa0,
+};
+}
+
+std::u16string guest_file_text(Process& process,U32 pointer,bool unicode) {
+    if (unicode) return process.read_wstring(pointer,32768);
+    const auto bytes=process.read_string(pointer,32768);
+    if (process.state().file_apis_ansi) return guest_ansi_to_wide(bytes);
+    std::u16string text;
+    text.reserve(bytes.size());
+    for (unsigned char byte:bytes) text.push_back(byte<128 ? char16_t(byte) : cp437[byte-128]);
+    return text;
+}
+
 std::string environment_narrow(std::u16string_view text,unsigned code_page) {
     if(text.empty())return {};
 #ifdef _WIN32
@@ -595,17 +619,6 @@ std::string environment_narrow(std::u16string_view text,unsigned code_page) {
         throw std::runtime_error("could not encode guest environment");
     return output;
 #else
-    // IBM CP437, bytes 0x80 through 0xFF. Lower bytes match ASCII.
-    static constexpr std::array<char16_t,128> cp437{
-        0xc7,0xfc,0xe9,0xe2,0xe4,0xe0,0xe5,0xe7,0xea,0xeb,0xe8,0xef,0xee,0xec,0xc4,0xc5,
-        0xc9,0xe6,0xc6,0xf4,0xf6,0xf2,0xfb,0xf9,0xff,0xd6,0xdc,0xa2,0xa3,0xa5,0x20a7,0x192,
-        0xe1,0xed,0xf3,0xfa,0xf1,0xd1,0xaa,0xba,0xbf,0x2310,0xac,0xbd,0xbc,0xa1,0xab,0xbb,
-        0x2591,0x2592,0x2593,0x2502,0x2524,0x2561,0x2562,0x2556,0x2555,0x2563,0x2551,0x2557,0x255d,0x255c,0x255b,0x2510,
-        0x2514,0x2534,0x252c,0x251c,0x2500,0x253c,0x255e,0x255f,0x255a,0x2554,0x2569,0x2566,0x2560,0x2550,0x256c,0x2567,
-        0x2568,0x2564,0x2565,0x2559,0x2558,0x2552,0x2553,0x256b,0x256a,0x2518,0x250c,0x2588,0x2584,0x258c,0x2590,0x2580,
-        0x3b1,0xdf,0x393,0x3c0,0x3a3,0x3c3,0xb5,0x3c4,0x3a6,0x398,0x3a9,0x3b4,0x221e,0x3c6,0x3b5,0x2229,
-        0x2261,0xb1,0x2265,0x2264,0x2320,0x2321,0xf7,0x2248,0xb0,0x2219,0xb7,0x221a,0x207f,0xb2,0x25a0,0xa0,
-    };
     std::string output;
     output.reserve(text.size());
     for(auto ch:text) {
@@ -638,7 +651,7 @@ std::optional<std::basic_string<Char>> profile_text(Process& p,U32 address) {
 }
 
 std::filesystem::path profile_path(Process& p,U32 pointer,bool unicode) {
-    auto name=pointer?guest_text(p,pointer,unicode,32768):std::u16string(u"win.ini");
+    auto name=pointer?guest_file_text(p,pointer,unicode):std::u16string(u"win.ini");
     if(name.empty())name=u"win.ini";
     if(name.find(u':')==name.npos && !name.starts_with(u'/') && !name.starts_with(u'\\'))
         name=std::u16string(guest_windows_directory)+u'\\'+name;
@@ -863,13 +876,13 @@ U32 get_computer_name(Process& process,bool unicode) {
 U32 search_guest_path(Process& process,bool unicode) {
     const auto paths=arg(process,0),input=arg(process,1),extension=arg(process,2);
     if(!input){process.set_error(87);return 0;}
-    auto filename=guest_text(process,input,unicode,32768);
+    auto filename=guest_file_text(process,input,unicode);
     if(filename.empty()){process.set_error(2);return 0;}
     std::replace(filename.begin(),filename.end(),u'/',u'\\');
     const auto slash=filename.find_last_of(u'\\');
     const auto leaf=slash==filename.npos?0:slash+1;
     if(extension && filename.find(u'.',leaf)==filename.npos)
-        filename+=guest_text(process,extension,unicode,32768);
+        filename+=guest_file_text(process,extension,unicode);
     const auto candidate=[&](std::u16string_view name) -> std::optional<std::filesystem::path> {
         const auto path=path_under_data_root(process,name);
         if(!path)return {};
@@ -898,7 +911,7 @@ U32 search_guest_path(Process& process,bool unicode) {
     if(slash!=filename.npos || filename.find(u':')!=filename.npos) {
         match=candidate(filename);
     } else if(paths) {
-        match=in_path_list(guest_text(process,paths,unicode,32768));
+        match=in_path_list(guest_file_text(process,paths,unicode));
     } else {
         for(const auto dir:{guest_working_directory,guest_system_directory,guest_windows_directory}) {
             match=in_directory(dir);
@@ -1534,7 +1547,7 @@ void install_win32(Process& p) {
     kernel(p,"CreateNamedPipeA",8,create_named_pipe);
     kernel(p,"ConnectNamedPipe",2,connect_named_pipe);
     for(bool unicode:{false,true})kernel(p,unicode?"CreateFileW":"CreateFileA",7,[unicode](auto& q){
-        auto name=guest_text(q,arg(q,0),unicode,32768);
+        auto name=guest_file_text(q,arg(q,0),unicode);
         if(is_local_pipe_path(name)) {
 #ifdef _WIN32
             return open_local_pipe(q,name);
@@ -1657,7 +1670,7 @@ void install_win32(Process& p) {
         const auto position=::lseek(fileno(f.stream.get()),0,SEEK_CUR);if(position<0 || ::ftruncate(fileno(f.stream.get()),position)){q.set_error(file_error(errno));return 0;}
 #endif
         return 1;});
-    for(bool unicode:{false,true})kernel(p,unicode?"FindFirstFileW":"FindFirstFileA",2,[unicode](auto& q){auto path=guest_path(q,arg(q,0),unicode);const auto out=arg(q,1);q.memory.check(out,find_data_size(unicode),Memory::Write);
+    for(bool unicode:{false,true})kernel(p,unicode?"FindFirstFileW":"FindFirstFileA",2,[unicode](auto& q){auto path=guest_file_path(q,arg(q,0),unicode);const auto out=arg(q,1);q.memory.check(out,find_data_size(unicode),Memory::Write);
         auto state=std::make_shared<Win32State::Find>();
 #ifdef _WIN32
         WIN32_FIND_DATAW data{};const auto handle=::FindFirstFileW(path.c_str(),&data);if(handle==INVALID_HANDLE_VALUE){q.set_error(::GetLastError());return 0xffffffffu;}

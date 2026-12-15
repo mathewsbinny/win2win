@@ -128,6 +128,7 @@ struct Win32State {
     std::map<U32,CrtAlignedBlock> crt_aligned_blocks;
     std::map<U32,File> files;
     mutable std::shared_mutex files_mu;
+    bool file_apis_ansi=true;
     std::map<U32,std::shared_ptr<FileIoRequest>> pending_file_io;
     std::map<std::u16string,std::weak_ptr<std::wstring>,GuestOrdinalNameLess> pipe_names;
     struct CrtStream {

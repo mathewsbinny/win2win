@@ -45,6 +45,7 @@ inline void write_u64(Memory& memory,U32 address,std::uint64_t value) {
 }
 
 std::string environment_narrow(std::u16string_view text,unsigned code_page);
+std::u16string guest_file_text(Process& process,U32 pointer,bool unicode);
 
 inline constexpr U32 guest_heap_max_block_size = 128u * 1024 * 1024;
 U32 heap_create(Process& p,U32 flags,U32 initial,U32 maximum);
@@ -155,6 +156,10 @@ inline std::filesystem::path resolve_guest_path(Process& process,std::u16string 
 
 inline std::filesystem::path guest_path(Process& process,U32 pointer,bool unicode=false) {
     return resolve_guest_path(process,guest_text(process,pointer,unicode,32768));
+}
+
+inline std::filesystem::path guest_file_path(Process& process,U32 pointer,bool unicode=false) {
+    return resolve_guest_path(process,guest_file_text(process,pointer,unicode));
 }
 
 // Opt-in dev-only helper: when WIN2WIN_SKIP_INTRO_MOVIES=1 is set, hide

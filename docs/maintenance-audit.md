@@ -202,6 +202,15 @@ verification gate.
   modes. The larger CRT and TLS fixture completes the wide module path
   query and reaches its dynamic lookup of `AreFileApisANSI`.
 
+- The guest file API mode is process-wide. The file opens, enumeration,
+  search, and profile paths use the selected ANSI or OEM encoding for
+  narrow filename input. Native Windows still returns ANSI names from
+  `FindFirstFileA` and `SearchPathA` in OEM mode. The PE32 probe verifies that
+  the same filename bytes select different files after a mode switch and
+  that workers see the process mode. Checkpoint restore preserves OEM mode.
+  Both translated modes of the CRT and TLS fixture now complete
+  `AreFileApisANSI` and reach `InterlockedFlushSList`.
+
 - Guest threads have FLS slots with cleanup on explicit free, worker exit,
   and process exit. Native Windows observations place FLS cleanup before
   PE TLS callbacks and DllMain detach. The compiler discovers literal FLS

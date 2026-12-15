@@ -171,7 +171,8 @@ void Process::save_snapshot(const std::filesystem::path& path) {
     detail::SnapshotChecksumBuffer checksummed(*file.rdbuf());
     std::ostream out(&checksummed);
     auto write_pod=[&](const auto& v){out.write(reinterpret_cast<const char*>(&v),sizeof(v));};
-    out.write("W2WPROC5", 8);
+    auto& w=state();
+    out.write(w.file_apis_ansi ? "W2WPROC5" : "W2WPROC6", 8);
     out.write(snapshot_image_identity_.data(), static_cast<std::streamsize>(snapshot_image_identity_.size()));
     write_pod(cpu.r);
     write_pod(cpu.eip);
@@ -188,7 +189,7 @@ void Process::save_snapshot(const std::filesystem::path& path) {
     write_pod(api_calls);
     const auto tls_state=static_cast<std::uint32_t>(tls_callback_state_);
     write_pod(tls_state);
-    auto& w=state();
+    if (!w.file_apis_ansi) write_pod(std::uint8_t{0});
     const auto write_u32_map=[&](const std::map<U32,U32>& m) {
         const std::uint32_t n=std::uint32_t(m.size());write_pod(n);
         for(const auto& [k,v]:m){write_pod(k);write_pod(v);}
@@ -273,7 +274,8 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     const bool v3 = std::memcmp(magic, "W2WPROC3", sizeof(magic)) == 0;
     const bool v4 = std::memcmp(magic, "W2WPROC4", sizeof(magic)) == 0;
     const bool v5 = std::memcmp(magic, "W2WPROC5", sizeof(magic)) == 0;
-    const bool has_checksum = v4 || v5;
+    const bool v6 = std::memcmp(magic, "W2WPROC6", sizeof(magic)) == 0;
+    const bool has_checksum = v4 || v5 || v6;
     if (!in || (!v1 && !v2 && !v3 && !has_checksum))
         throw std::runtime_error("invalid Win2Win process snapshot header");
 
@@ -281,7 +283,7 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     detail::SnapshotChecksumBuffer checksummed(*in.rdbuf(), header_crc);
     std::istream checked_input(&checksummed);
     const SnapshotReader reader{has_checksum ? checked_input : in};
-    if (v5) {
+    if (v5 || v6) {
         std::array<char, 64> identity{};
         reader.read_bytes(identity.data(), identity.size());
         if (std::string_view(identity.data(), identity.size()) != snapshot_image_identity_)
@@ -333,6 +335,7 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     if (tls_state > static_cast<U32>(TlsCallbackState::finished))
         throw std::runtime_error("invalid Win2Win process snapshot TLS callback state");
 
+    const bool file_apis_ansi = !v6 || read_flag();
     auto tls = read_map();
     auto tls_used = read_set();
     auto reservations = read_set();
@@ -436,6 +439,7 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     w.heaps = std::move(heaps);
     w.crt_aligned_blocks = std::move(aligned_blocks);
     w.crt_onexit = std::move(onexit);
+    w.file_apis_ansi = file_apis_ansi;
     for (std::size_t i = 0; i < snapshot_state_fields.size(); ++i)
         w.*snapshot_state_fields[i] = state_fields[i];
     w.files = std::move(files);

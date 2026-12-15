@@ -34,7 +34,7 @@ U32 logical_drive_strings(Process& process,bool unicode) {
 
 std::filesystem::path disk_directory(Process& process,U32 pointer,bool unicode) {
     if(!pointer)return process.options.data_root;
-    auto name=guest_text(process,pointer,unicode);
+    auto name=guest_file_text(process,pointer,unicode);
     if(name.size()>=2 && name[1]==u':' && name[0]!=u'C' && name[0]!=u'c') {
         process.set_error(15);return {};
     }
@@ -74,8 +74,14 @@ U32 disk_free_space(Process& process,bool unicode,bool extended) {
 }
 }
 
+void install_file_api_modes(Process& p) {
+    kernel(p,"AreFileApisANSI",0,[](Process& q){return U32(q.state().file_apis_ansi);});
+    kernel(p,"SetFileApisToANSI",0,[](Process& q){q.state().file_apis_ansi=true;return 0u;});
+    kernel(p,"SetFileApisToOEM",0,[](Process& q){q.state().file_apis_ansi=false;return 0u;});
+}
+
 void install_file_path_apis(Process& p) {
-    for(bool unicode:{false,true})kernel(p,unicode?"CreateDirectoryW":"CreateDirectoryA",2,[unicode](auto& q){auto path=guest_path(q,arg(q,0),unicode);if(arg(q,1))throw GuestFault(FaultKind::unsupported,q.cpu.eip,"directory security descriptors not implemented");
+    for(bool unicode:{false,true})kernel(p,unicode?"CreateDirectoryW":"CreateDirectoryA",2,[unicode](auto& q){auto path=guest_file_path(q,arg(q,0),unicode);if(arg(q,1))throw GuestFault(FaultKind::unsupported,q.cpu.eip,"directory security descriptors not implemented");
         if(!guest_path_writable(q,path)){q.set_error(5);return 0;}
 #ifdef _WIN32
         if(!::CreateDirectoryW(path.c_str(),nullptr)){q.set_error(::GetLastError());return 0;}
@@ -83,14 +89,14 @@ void install_file_path_apis(Process& p) {
         std::error_code ec;const bool made=std::filesystem::create_directory(path,ec);if(!made){q.set_error(ec?file_error(ec.value()):183);return 0;}
 #endif
         return 1;});
-    for(bool unicode:{false,true})kernel(p,unicode?"RemoveDirectoryW":"RemoveDirectoryA",1,[unicode](auto& q){auto path=guest_path(q,arg(q,0),unicode);if(!guest_path_writable(q,path) || is_guest_root_path(q,path)){q.set_error(5);return 0;}
+    for(bool unicode:{false,true})kernel(p,unicode?"RemoveDirectoryW":"RemoveDirectoryA",1,[unicode](auto& q){auto path=guest_file_path(q,arg(q,0),unicode);if(!guest_path_writable(q,path) || is_guest_root_path(q,path)){q.set_error(5);return 0;}
 #ifdef _WIN32
         if(!::RemoveDirectoryW(path.c_str())){q.set_error(::GetLastError());return 0;}
 #else
         if(::rmdir(path.c_str())){q.set_error(errno==ENOTEMPTY?145:file_error(errno));return 0;}
 #endif
         return 1;});
-    for(bool unicode:{false,true})kernel(p,unicode?"DeleteFileW":"DeleteFileA",1,[unicode](auto& q){auto path=guest_path(q,arg(q,0),unicode);if(!guest_path_writable(q,path) || is_guest_root_path(q,path)){q.set_error(5);return 0;}
+    for(bool unicode:{false,true})kernel(p,unicode?"DeleteFileW":"DeleteFileA",1,[unicode](auto& q){auto path=guest_file_path(q,arg(q,0),unicode);if(!guest_path_writable(q,path) || is_guest_root_path(q,path)){q.set_error(5);return 0;}
         for(const auto& [id,old]:q.state().files){(void)id;if(old.path==path && !(old.share&4)){q.set_error(32);return 0;}}
 #ifdef _WIN32
         if(!::DeleteFileW(path.c_str())){q.set_error(::GetLastError());return 0;}
@@ -98,7 +104,7 @@ void install_file_path_apis(Process& p) {
         if(::unlink(path.c_str())){q.set_error(file_error(errno));return 0;}
 #endif
         return 1;});
-    for(bool unicode:{false,true})kernel(p,unicode?"CopyFileW":"CopyFileA",3,[unicode](auto& q){auto from=guest_path(q,arg(q,0),unicode),to=guest_path(q,arg(q,1),unicode);const bool fail_if_exists=arg(q,2)!=0;
+    for(bool unicode:{false,true})kernel(p,unicode?"CopyFileW":"CopyFileA",3,[unicode](auto& q){auto from=guest_file_path(q,arg(q,0),unicode),to=guest_file_path(q,arg(q,1),unicode);const bool fail_if_exists=arg(q,2)!=0;
         if(!guest_path_writable(q,to) || is_guest_root_path(q,from) || is_guest_root_path(q,to)){q.set_error(5);return 0;}
         for(const auto& [id,file]:q.state().files){(void)id;if((file.path==from && !(file.share&1)) || (file.path==to && !(file.share&2))){q.set_error(32);return 0;}}
 #ifdef _WIN32
@@ -108,7 +114,7 @@ void install_file_path_apis(Process& p) {
         if(!std::filesystem::copy_file(from,to,option,ec)){q.set_error(ec?file_error(ec.value()):31);return 0;}
 #endif
         return 1;});
-    kernel(p,"GetFileAttributesA",1,[](auto& q){const auto path=guest_path(q,arg(q,0));
+    kernel(p,"GetFileAttributesA",1,[](auto& q){const auto path=guest_file_path(q,arg(q,0));
         if(skip_intro_movie_path(path)){q.set_error(2);return 0xffffffffu;}
 #ifdef _WIN32
         const auto attrs=::GetFileAttributesW(path.c_str());if(attrs==INVALID_FILE_ATTRIBUTES)q.set_error(::GetLastError());return U32(attrs);
@@ -117,7 +123,7 @@ void install_file_path_apis(Process& p) {
         U32 attrs=S_ISDIR(st.st_mode)?0x10u:0u;if(!(st.st_mode&0222))attrs|=1;return attrs?attrs:0x80u;
 #endif
     });
-    kernel(p,"SetFileAttributesA",2,[](auto& q){auto path=guest_path(q,arg(q,0));const auto flags=arg(q,1);
+    kernel(p,"SetFileAttributesA",2,[](auto& q){auto path=guest_file_path(q,arg(q,0));const auto flags=arg(q,1);
         if(!guest_path_writable(q,path) || is_guest_root_path(q,path)){q.set_error(5);return 0;}
 #ifdef _WIN32
         if(!::SetFileAttributesW(path.c_str(),flags)){q.set_error(::GetLastError());return 0;}
@@ -127,7 +133,7 @@ void install_file_path_apis(Process& p) {
         const auto mode=(flags&1)?st.st_mode&~0222u:st.st_mode|0200u;if(::chmod(path.c_str(),mode)){q.set_error(file_error(errno));return 0;}
 #endif
         return 1;});
-    for(bool unicode:{false,true})kernel(p,unicode?"MoveFileW":"MoveFileA",2,[unicode](auto& q){auto from=guest_path(q,arg(q,0),unicode),to=guest_path(q,arg(q,1),unicode);
+    for(bool unicode:{false,true})kernel(p,unicode?"MoveFileW":"MoveFileA",2,[unicode](auto& q){auto from=guest_file_path(q,arg(q,0),unicode),to=guest_file_path(q,arg(q,1),unicode);
         if(!guest_path_writable(q,from) || !guest_path_writable(q,to) || is_guest_root_path(q,from) || is_guest_root_path(q,to)){q.set_error(5);return 0;}
         for(const auto& [id,file]:q.state().files){(void)id;if((file.path==from || file.path==to) && !(file.share&4)){q.set_error(32);return 0;}}
 #ifdef _WIN32
@@ -145,7 +151,7 @@ void install_file_path_apis(Process& p) {
         kernel(p,unicode?"GetDiskFreeSpaceW":"GetDiskFreeSpaceA",5,[unicode](auto& q){return disk_free_space(q,unicode,false);});
         kernel(p,unicode?"GetDiskFreeSpaceExW":"GetDiskFreeSpaceExA",4,[unicode](auto& q){return disk_free_space(q,unicode,true);});
         kernel(p,unicode?"GetDriveTypeW":"GetDriveTypeA",1,[unicode](auto& q){
-            const auto pointer=arg(q,0);if(pointer){const auto name=guest_text(q,pointer,unicode);if(name!=u"C:\\" && name!=u"C:/" && name!=u"c:\\" && name!=u"c:/")return 1u;}
+            const auto pointer=arg(q,0);if(pointer){const auto name=guest_file_text(q,pointer,unicode);if(name!=u"C:\\" && name!=u"C:/" && name!=u"c:\\" && name!=u"c:/")return 1u;}
 #ifdef _WIN32
             return U32(::GetDriveTypeW(q.options.data_root.root_path().c_str()));
 #else

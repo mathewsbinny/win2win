@@ -1911,6 +1911,50 @@ try{
     std::filesystem::create_directories(path);{std::ofstream out(path/"sample.bin",std::ios::binary);out<<"ABCDEFGHIJ";}
     wr::ProcessOptions file_options;file_options.data_root=path;wr::Process files(step,file_options);files.load(image());
     const auto filename=files.put_string("sample.bin"),file_buffer=files.allocate_bytes(128),count=files.allocate_bytes(4);
+    {
+        const auto mode_root=path/"file-mode";
+        std::filesystem::create_directories(mode_root);
+        { std::ofstream out(mode_root/u8"mode-\u201a.bin",std::ios::binary); out << 'A'; }
+        { std::ofstream out(mode_root/u8"mode-\u00e9.bin",std::ios::binary); out << 'O'; }
+        auto mode_options=file_options;
+        mode_options.data_root=mode_root;
+        wr::Process process(step,mode_options);
+        process.load(image());
+        const auto name=process.put_string("mode-\x82.bin");
+        const auto wide=process.put_wstring(u"mode-\u00e9.bin");
+        const auto output=process.allocate_bytes(4096);
+        const auto read=[&](const char* api,wr::U32 filename) {
+            const auto handle=call(process,api,{filename,0x80000000u,1,0,3,0,0});
+            CHECK(handle!=0xffffffffu);
+            CHECK(call(process,"ReadFile",{handle,output,1,output+4,0})==1);
+            CHECK(process.memory.load(output+4,32)==1);
+            CHECK(call(process,"CloseHandle",{handle})==1);
+            return process.memory.load(output,8);
+        };
+        process.set_error(123);
+        CHECK(call(process,"AreFileApisANSI")==1 && process.last_error==123);
+        CHECK(read("CreateFileA",name)=='A');
+        process.set_error(123);
+        call(process,"SetFileApisToOEM");
+        CHECK(call(process,"AreFileApisANSI")==0 && process.last_error==123);
+        CHECK(call(files,"AreFileApisANSI")==1);
+        CHECK(read("CreateFileA",name)=='O' && read("CreateFileW",wide)=='O');
+        const auto enumeration=call(process,"FindFirstFileA",{name,output});
+        CHECK(enumeration!=0xffffffffu && process.read_string(output+44)=="mode-\xe9.bin");
+        CHECK(call(process,"FindClose",{enumeration})==1);
+        const auto filename_part=output+1024;
+        CHECK(call(process,"SearchPathA",{process.put_string("."),name,0,512,output,filename_part})>0);
+        CHECK(process.read_string(process.memory.load(filename_part,32))=="mode-\xe9.bin");
+        const auto snapshot=mode_root/"mode.w2wsnap";
+        process.save_snapshot(snapshot);
+        process.set_error(123);
+        call(process,"SetFileApisToANSI");
+        CHECK(call(process,"AreFileApisANSI")==1 && process.last_error==123);
+        CHECK(read("CreateFileA",name)=='A');
+        process.load_snapshot(snapshot);
+        CHECK(call(process,"AreFileApisANSI")==0);
+        CHECK(read("CreateFileA",name)=='O');
+    }
     const auto absolute_filename=files.put_string("C:\\Win2Win\\sample.bin");
     auto absolute_handle=call(files,"CreateFileA",{absolute_filename,0x80000000u,1,0,3,0x80,0});
     CHECK(absolute_handle!=0xffffffffu);CHECK(call(files,"CloseHandle",{absolute_handle})==1);
