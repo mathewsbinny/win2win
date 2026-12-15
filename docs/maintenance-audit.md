@@ -378,8 +378,12 @@ without compiling or linking the guest runtime. CI checks the CLI target's
 dependency graph and compares every cached catalog entry against the
 configured runtime. Standard builds still generate their catalog from the
 runtime. Cross-builds without an emulator can use the prebuilt catalog or
-query the linked runtime. The checked MSVC Ninja plan goes from 88 to 48
-object files for the CLI target when reusing a catalog.
+query the linked runtime. The compiler now has a separate library that
+shares its object files with the existing core library. The CLI can
+omit all six execution-support units, covering dispatch, guest memory,
+snapshots, and SIMD fault handling. The matched MSVC Ninja plan with a
+prebuilt catalog went from 50 to 44 object compilations. The standard
+plan includes 89 object compilations through runtime catalog generation.
 Disabling DirectInput 8 removes its source, host DLL dependency,
 and guest registrations. The enabled catalog stays byte-identical.
 Snapshot image identity distinguishes Windows builds with the module disabled.
@@ -401,7 +405,7 @@ outstanding requirement.
 
 | Finding | Status | Current evidence and remaining work |
 | --- | --- | --- |
-| Monolithic runtime and compiler coupling | Partial | The CLI links the compiler core and import catalog. CI verifies that all six optional modules can be omitted together. A matching prebuilt catalog removes the guest runtime from the CLI target's dependency graph. Default catalog generation still builds the runtime, and other dependencies require review. |
+| Monolithic runtime and compiler coupling | Partial | The CLI links a compiler-only library and the import catalog. CI checks that a matching prebuilt catalog lets the CLI omit both guest runtime and execution support, and that all six optional modules can be omitted together. The existing core library retains its runtime interface. Default catalog generation still builds the guest runtime. |
 | x64 host requirement | Deferred | The current maintenance audit targets x64. A future ARM64 port will need portable x87/SSE state handling, host fault-context support, and native validation. |
 | Oversized implementation files | Partial | Process loading, threads, snapshots, and memory regions have separate owners. Heuristic seed scanning and protected trial decoding also have a dedicated compiler unit. Project publication and refresh now own their index validation and transaction separately from instruction emission. Scalar rendering has its own compiler unit. Translation and fallback interpretation share register and effective-address decoding. Analysis, opcode lowering, and API implementation still have large concentrations. |
 | Text-based instruction lifting | Partial | Conditional lowering carries typed predicates and counter widths. Scalar operand lowering represents register slices, immediates, memory access widths, and effective addresses before rendering C++. All 43 compared frontend projects emitted identical files. Source positions come from emission, and broader opcode lowering still uses C++ strings. |

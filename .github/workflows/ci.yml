@@ -111,8 +111,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $commands = ninja -C build-reduced -t commands win2win
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($commands -match 'win2win_guest|win2win_native|win2win_import_catalog_generator') {
-            throw 'The prebuilt-catalog CLI still depends on guest runtime targets'
+          if ($commands -match 'win2win_guest|win2win_native|win2win_import_catalog_generator|win2win_core[.]') {
+            throw 'The prebuilt-catalog CLI still depends on guest runtime or execution support targets'
           }
           cmake --build build-reduced --parallel 2 --target win2win win2win_verify_import_catalog
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

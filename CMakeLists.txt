@@ -78,23 +78,54 @@ else()
   add_library(win2win_native STATIC "${WR_FP_OUT}/x87_helpers.S")
 endif()
 set_target_properties(win2win_native PROPERTIES POSITION_INDEPENDENT_CODE ON)
-add_library(win2win_core src/pe.cpp src/pe_modules.cpp src/resources.cpp src/x86.cpp src/call_summary.cpp src/cfg.cpp src/cfg_seed_analysis.cpp src/indirect.cpp src/indirect_batch.cpp src/lift.cpp src/lift_operands.cpp src/project_output.cpp src/compiled.cpp src/memory_arena.cpp src/memory_bytes.cpp src/memory_regions.cpp src/memory_snapshot.cpp src/simd_fault.cpp)
-if(WIN2WIN_CLANG_TIDY)
-  set_property(TARGET win2win_core PROPERTY CXX_CLANG_TIDY "${WR_CLANG_TIDY}")
+add_library(win2win_core_options INTERFACE)
+target_include_directories(win2win_core_options INTERFACE include)
+target_link_libraries(win2win_core_options INTERFACE Zydis)
+
+add_library(win2win_compiler_objects OBJECT
+  src/pe.cpp
+  src/pe_modules.cpp
+  src/resources.cpp
+  src/x86.cpp
+  src/call_summary.cpp
+  src/cfg.cpp
+  src/cfg_seed_analysis.cpp
+  src/indirect.cpp
+  src/indirect_batch.cpp
+  src/lift.cpp
+  src/lift_operands.cpp
+  src/project_output.cpp)
+target_link_libraries(win2win_compiler_objects PRIVATE win2win_core_options)
+if(BUILD_SHARED_LIBS)
+  set_target_properties(win2win_compiler_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
 endif()
-target_include_directories(win2win_core PUBLIC include)
-target_link_libraries(win2win_core PUBLIC Zydis)
+add_library(win2win_compiler STATIC $<TARGET_OBJECTS:win2win_compiler_objects>)
+target_link_libraries(win2win_compiler PUBLIC win2win_core_options)
+
+# Keep the standalone core archive usable by existing runtime consumers.
+add_library(win2win_core
+  $<TARGET_OBJECTS:win2win_compiler_objects>
+  src/compiled.cpp
+  src/memory_arena.cpp
+  src/memory_bytes.cpp
+  src/memory_regions.cpp
+  src/memory_snapshot.cpp
+  src/simd_fault.cpp)
+target_link_libraries(win2win_core PUBLIC win2win_core_options)
+if(WIN2WIN_CLANG_TIDY)
+  set_property(TARGET win2win_core win2win_compiler_objects PROPERTY CXX_CLANG_TIDY "${WR_CLANG_TIDY}")
+endif()
 if(MSVC)
   # Correct guest faults depend on C++ stack unwinding (locks, scratch pages,
   # and callback scopes). Keep this a transitive requirement, not a default
   # CMAKE_CXX_FLAGS value that an ASan or parent-project configuration can erase.
   if(WIN2WIN_HW_FAULT_MEM)
-    target_compile_definitions(win2win_core PUBLIC WIN2WIN_HW_FAULT_MEM=1)
-    target_compile_options(win2win_core PUBLIC
+    target_compile_definitions(win2win_core_options INTERFACE WIN2WIN_HW_FAULT_MEM=1)
+    target_compile_options(win2win_core_options INTERFACE
       "$<$<COMPILE_LANGUAGE:CXX>:/EHa>"
       "$<$<COMPILE_LANGUAGE:CXX>:/we4530>")
   else()
-    target_compile_options(win2win_core PUBLIC
+    target_compile_options(win2win_core_options INTERFACE
       "$<$<COMPILE_LANGUAGE:CXX>:/EHsc>"
       "$<$<COMPILE_LANGUAGE:CXX>:/we4530>")
   endif()
@@ -105,12 +136,13 @@ else()
   set(WR_PROJECT_WARNINGS -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
 endif()
 target_compile_options(win2win_core PRIVATE ${WR_PROJECT_WARNINGS})
+target_compile_options(win2win_compiler_objects PRIVATE ${WR_PROJECT_WARNINGS})
 if(WIN2WIN_SANITIZERS)
   if(MSVC)
     set(WR_ASAN_COMPILE "$<$<COMPILE_LANGUAGE:C,CXX>:/fsanitize=address;/Zi>")
     set(WR_ASAN_LINK /INCREMENTAL:NO /DEBUG)
-    target_compile_options(win2win_core PUBLIC "${WR_ASAN_COMPILE}")
-    target_link_options(win2win_core PUBLIC ${WR_ASAN_LINK})
+    target_compile_options(win2win_core_options INTERFACE "${WR_ASAN_COMPILE}")
+    target_link_options(win2win_core_options INTERFACE ${WR_ASAN_LINK})
     foreach(decoder Zydis Zycore)
       if(TARGET ${decoder})
         get_target_property(decoder_imported ${decoder} IMPORTED)
@@ -121,8 +153,8 @@ if(WIN2WIN_SANITIZERS)
       endif()
     endforeach()
   else()
-    target_compile_options(win2win_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
-    target_link_options(win2win_core PUBLIC -fsanitize=address,undefined)
+    target_compile_options(win2win_core_options INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(win2win_core_options INTERFACE -fsanitize=address,undefined)
   endif()
 endif()
 add_library(win2win_guest src/runtime/process.cpp src/runtime/process_callbacks.cpp src/runtime/process_exceptions.cpp src/runtime/process_fls.cpp src/runtime/process_snapshot.cpp src/runtime/process_loader.cpp src/runtime/process_threads.cpp src/runtime/win32.cpp src/runtime/win32_files.cpp src/runtime/win32_sync.cpp src/runtime/win32_threads.cpp src/runtime/win32_crt.cpp src/runtime/gui.cpp src/runtime/directdraw.cpp src/runtime/direct3d9.cpp src/runtime/direct3d11.cpp src/runtime/dxgi.cpp src/runtime/registry.cpp src/runtime/winsock.cpp src/runtime/xinput.cpp src/runtime/ole.cpp src/runtime/d3dx9_math.cpp src/runtime/common_controls.cpp src/runtime/d3d_reflect.cpp src/runtime/d3dx_textures.cpp src/runtime/d3dx11_compile.cpp)
@@ -209,7 +241,7 @@ else()
 endif()
 target_include_directories(win2win_import_catalog PUBLIC include)
 add_executable(win2win src/main.cpp src/graph_export.cpp)
-target_link_libraries(win2win PRIVATE win2win_core win2win_import_catalog)
+target_link_libraries(win2win PRIVATE win2win_compiler win2win_import_catalog)
 include(CTest)
 if(BUILD_TESTING)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
