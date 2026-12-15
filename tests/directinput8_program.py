@@ -69,6 +69,7 @@ def main():
     assert expected[unacquired + 2:unacquired + 5] == [0x12345678, 0x76543210, 1]
     evidence = json.loads(report.read_text())
     assert "buffered_input" not in evidence
+    assert "boundary_profile" not in evidence
     names = {"DirectInput8Create","IDirectInput8A::EnumDevices","IDirectInput8A::CreateDevice",
              "IDirectInputDevice8A::GetDeviceState","IDirectInputDevice8A::SetDataFormat",
              "IDirectInputDevice8A::SetCooperativeLevel","IDirectInputDevice8A::Acquire",
@@ -80,9 +81,19 @@ def main():
     policy.mkdir(exist_ok=True)
     (policy / "check-policy").touch()
     run([str(runner), str(fixture), "--root", str(policy),
-         "--allow-write", "--profile-input", "--report", str(policy / "process.json")], out)
+         "--allow-write", "--profile-input", "--profile-boundaries",
+         "--report", str(policy / "process.json")], out)
     assert decode(policy / "record.bin") == expected
-    profile = json.loads((policy / "process.json").read_text())["buffered_input"]
+    policy_evidence = json.loads((policy / "process.json").read_text())
+    boundaries = {row["api"]: row for row in policy_evidence["boundary_profile"]}
+    for symbol, width, context in (("IDirectInput8A::EnumDevices", 5, 0x71),
+                                   ("IDirectInputDevice8A::EnumObjects", 4, 0x77)):
+        row = boundaries[f"dinput8.dll!{symbol}"]
+        assert (row["calls"], row["fast_calls"], row["argument_bytes"]) == (1, 0, 4 * width), row
+        assert 0 <= row["callback_ns"] <= row["service_ns"], row
+        if context in expected:
+            assert row["callback_ns"] > 0, row
+    profile = policy_evidence["buffered_input"]
     assert profile["keyboard"]["polls"] == 3, profile
     assert profile["keyboard"]["delivered_events"] == 0, profile
     assert profile["keyboard"]["count_only_polls"] == 1, profile
