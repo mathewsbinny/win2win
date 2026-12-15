@@ -145,6 +145,32 @@ class Frontend(unittest.TestCase):
                         'excluded_target': 0x401018,
                     })
 
+    def test_flag_branch_audit_tracks_taken_and_not_taken_ingress(self):
+        # JNZ fallthrough makes the following JZ true. A jump into JZ
+        # independently of JNZ must keep both outcomes.
+        complement = bytes.fromhex('75 0e 74 08 fa c3').ljust(0x0c, b'\xcc') + b'\xc3'
+        complement = complement.ljust(0x10, b'\xcc') + b'\xc3'
+        # A taken JZ makes the next JZ true even at a noncontiguous target.
+        repeat = bytes.fromhex('74 04 c3 cc cc cc 74 04 fa c3 cc cc c3')
+        for body, branch, rejected, taken in ((complement, 0x401012, 0x401014, False),
+                                              (repeat, 0x401016, 0x401018, True)):
+            for extra in ('', f'{branch:#x}\n'):
+                with self.subTest(branch=branch, extra=extra):
+                    image = make_pe(b'\xc3'.ljust(0x10, b'\xcc') + body)
+                    seeds = self.path / 'condition-audit-seeds.txt'
+                    seeds.write_text('0x401010\n' + extra, encoding='ascii')
+                    result = self.invoke('verify-indirect-batch', image, '--trial-seed-file', seeds,
+                                         '--preserve-baseline-layout', '--audit-flag-branches', expected=3)
+                    report = json.loads(result.stdout)
+                    self.assertEqual(report['unliftable_new_boundaries'], [rejected])
+                    audit = report['flag_branch_audit']
+                    self.assertEqual(audit['unsupported_removed_by_condition_witnesses'],
+                                     [] if extra else [rejected])
+                    self.assertEqual(audit['condition_witnesses'], [] if extra else [{
+                        'branch': branch, 'predecessor': 0x401010, 'predecessor_taken': taken,
+                        'excluded_target': rejected,
+                    }])
+
     def test_full_graph_export_and_pin_gate(self):
         image = make_pe(bytes.fromhex('31c0 7401 40 c3'))
         reference = self.path / 'reference'

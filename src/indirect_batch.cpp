@@ -111,6 +111,18 @@ std::string instruction_bytes(const Instruction& instruction) {
     return result;
 }
 
+std::optional<unsigned> jcc_condition(const Instruction& instruction) {
+    if(instruction.flow!=Flow::conditional || !instruction.target)return {};
+    const auto& decoded=instruction.decoded;
+    if(decoded.encoding!=ZYDIS_INSTRUCTION_ENCODING_LEGACY)return {};
+    // Classic short and near Jcc use the same condition nibble. LOOP and
+    // JCXZ are separate encodings and can depend on register state.
+    if((decoded.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && (decoded.opcode&0xf0u)==0x70u) ||
+       (decoded.opcode_map==ZYDIS_OPCODE_MAP_0F && (decoded.opcode&0xf0u)==0x80u))
+        return decoded.opcode&0xfu;
+    return {};
+}
+
 void write_flag_branch_audit(std::ostream& out,const BatchLedger& before,const BatchLedger& after,
                             const Graph& graph,BatchStrings& strings,const std::set<Address>& protected_pcs,
                             const std::set<Address>& roots,std::span<const Address> unsupported) {
@@ -134,7 +146,12 @@ void write_flag_branch_audit(std::ostream& out,const BatchLedger& before,const B
     const auto fallthrough=intern(strings,"fallthrough");
     const auto taken_kind=intern(strings,"branch_taken");
     const auto not_taken_kind=intern(strings,"branch_not_taken");
-    struct Witness { Address producer{}, rejected_target{}; unsigned rejected_kind{}; std::string_view flag; };
+    struct Witness {
+        Address producer{}, rejected_target{};
+        unsigned rejected_kind{};
+        std::string_view flag;
+        std::optional<bool> predecessor_taken;
+    };
     std::map<Address,Witness> witnesses;
     std::set<Address> entries;
     for(const auto& [pc,source]:incoming) {
@@ -142,34 +159,49 @@ void write_flag_branch_audit(std::ostream& out,const BatchLedger& before,const B
             entries.insert(pc);
             continue;
         }
-        if(graph.function_candidates.contains(pc) || source.multiple || !source.sole_edge ||
-           source.sole_edge->kind!=fallthrough)continue;
+        if(graph.function_candidates.contains(pc) || source.multiple || !source.sole_edge)continue;
         const auto& branch=graph.instructions.at(pc);
-        if(!branch.target || branch.flow!=Flow::conditional)continue;
+        const auto condition=jcc_condition(branch);
+        if(!condition)continue;
         const auto producer=graph.instructions.find(source.sole_edge->from);
-        if(producer==graph.instructions.end() || producer->second.flow!=Flow::normal ||
-           producer->second.next()!=pc)continue;
+        if(producer==graph.instructions.end())continue;
+        const auto& previous=producer->second;
+        const auto edge_kind=source.sole_edge->kind;
+        const bool previous_taken=edge_kind==taken_kind;
+        if(previous_taken || edge_kind==not_taken_kind) {
+            const auto previous_condition=jcc_condition(previous);
+            if(!previous_condition || (*previous_condition>>1)!=(*condition>>1) ||
+               (previous_taken?*previous.target:previous.next())!=pc)continue;
+            // No instruction executes between these two transfers. The
+            // predecessor's chosen edge fixes the result of this predicate.
+            const bool taken=previous_taken==(*previous_condition==*condition);
+            witnesses.emplace(pc,Witness{producer->first,taken?branch.next():*branch.target,
+                                         taken?not_taken_kind:taken_kind,{},previous_taken});
+            continue;
+        }
+        if(edge_kind!=fallthrough || previous.flow!=Flow::normal || previous.next()!=pc)continue;
         const auto mnemonic=producer->second.decoded.mnemonic;
         if(mnemonic!=ZYDIS_MNEMONIC_TEST && mnemonic!=ZYDIS_MNEMONIC_AND &&
            mnemonic!=ZYDIS_MNEMONIC_OR && mnemonic!=ZYDIS_MNEMONIC_XOR)continue;
         switch(branch.decoded.mnemonic) {
         case ZYDIS_MNEMONIC_JB:
-            witnesses.emplace(pc,Witness{producer->first,*branch.target,taken_kind,"CF"});
+            witnesses.emplace(pc,Witness{producer->first,*branch.target,taken_kind,"CF",{}});
             break;
         case ZYDIS_MNEMONIC_JNB:
-            witnesses.emplace(pc,Witness{producer->first,branch.next(),not_taken_kind,"CF"});
+            witnesses.emplace(pc,Witness{producer->first,branch.next(),not_taken_kind,"CF",{}});
             break;
         case ZYDIS_MNEMONIC_JO:
-            witnesses.emplace(pc,Witness{producer->first,*branch.target,taken_kind,"OF"});
+            witnesses.emplace(pc,Witness{producer->first,*branch.target,taken_kind,"OF",{}});
             break;
         case ZYDIS_MNEMONIC_JNO:
-            witnesses.emplace(pc,Witness{producer->first,branch.next(),not_taken_kind,"OF"});
+            witnesses.emplace(pc,Witness{producer->first,branch.next(),not_taken_kind,"OF",{}});
             break;
         default:break;
         }
     }
 
-    const auto project=[&](bool exclude) {
+    enum class Exclusions { none, flags, flags_and_conditions };
+    const auto project=[&](Exclusions exclusions) {
         std::vector<Address> work(entries.begin(),entries.end());
         std::unordered_set<Address> reached(entries.begin(),entries.end());
         for(std::size_t n=0;n<work.size();++n) {
@@ -177,29 +209,48 @@ void write_flag_branch_audit(std::ostream& out,const BatchLedger& before,const B
             const auto witness=witnesses.find(pc);
             for(auto edge=outgoing(after,pc);edge!=after.edges.end() && edge->from==pc;++edge) {
                 if(!edge->to || !incoming.contains(*edge->to))continue;
-                if(exclude && witness!=witnesses.end() && edge->kind==witness->second.rejected_kind &&
+                if(exclusions!=Exclusions::none && witness!=witnesses.end() &&
+                   (!witness->second.predecessor_taken.has_value() || exclusions==Exclusions::flags_and_conditions) &&
+                   edge->kind==witness->second.rejected_kind &&
                    *edge->to==witness->second.rejected_target)continue;
                 if(reached.insert(*edge->to).second)work.push_back(*edge->to);
             }
         }
         return reached;
     };
-    const auto original=project(false);
-    const auto projected=project(true);
-    std::vector<Address> removed_unsupported;
-    for(const auto pc:unsupported)
+    const auto original=project(Exclusions::none);
+    const auto flags_only=project(Exclusions::flags);
+    const auto projected=project(Exclusions::flags_and_conditions);
+    std::vector<Address> removed_unsupported,removed_by_conditions;
+    for(const auto pc:unsupported) {
         if(original.contains(pc) && !projected.contains(pc))removed_unsupported.push_back(pc);
+        if(flags_only.contains(pc) && !projected.contains(pc))removed_by_conditions.push_back(pc);
+    }
     out<<R"(,"flag_branch_audit":{"scope":"projection over recorded trial ingress","reachable_new_before":)"
-       <<original.size()<<R"(,"reachable_new_after":)"<<projected.size()
+       <<original.size()<<R"(,"reachable_new_after_flag_witnesses":)"<<flags_only.size()
+       <<R"(,"reachable_new_after":)"<<projected.size()
        <<R"(,"unsupported_removed_in_projection":)";
     addresses(out,removed_unsupported);
+    out<<R"(,"unsupported_removed_by_condition_witnesses":)";
+    addresses(out,removed_by_conditions);
     out<<R"(,"witnesses":[)";
     bool first=true;
     for(const auto& [pc,witness]:witnesses) {
+        if(witness.predecessor_taken.has_value())continue;
         if(!first)out<<',';
         first=false;
         out<<R"({"branch":)"<<pc<<R"(,"producer":)"<<witness.producer
            <<R"(,"flag":")"<<witness.flag<<R"(","value":0,"excluded_target":)"<<witness.rejected_target<<'}';
+    }
+    out<<R"(],"condition_witnesses":[)";
+    first=true;
+    for(const auto& [pc,witness]:witnesses) {
+        if(!witness.predecessor_taken.has_value())continue;
+        if(!first)out<<',';
+        first=false;
+        out<<R"({"branch":)"<<pc<<R"(,"predecessor":)"<<witness.producer
+           <<R"(,"predecessor_taken":)"<<(*witness.predecessor_taken?"true":"false")
+           <<R"(,"excluded_target":)"<<witness.rejected_target<<'}';
     }
     out<<"]}";
 }

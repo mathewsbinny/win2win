@@ -243,8 +243,9 @@ individual gate result. The command exits with status 3 if any trial fails.
 Verify accepted roots together before using them in a generated project.
 
 Use `--audit-flag-branches` to report constant carry or overflow witnesses
-in newly reached code. The projection requires a sole adjacent producer
-for each branch and keeps targets reachable through other recorded ingress.
+in newly reached code. It also reports repeated or complementary conditions
+when the sole recorded incoming edge comes directly from a flag branch.
+The projection keeps targets reachable through other recorded ingress.
 The report lists unsupported PCs that lose reachability in this projection.
 The gate still uses the full trial graph and its ordinary checks.
 
