@@ -402,6 +402,17 @@ time for serialized API dispatch. The `api_dispatch_lock` object reports
 acquisitions, contended acquisitions, and total and maximum wait time in
 nanoseconds, also grouped by API. It measures entry into serialized dispatch
 and leaves the normal `--play` fast paths enabled.
+
+Use `--profile-boundaries --report process.json` to rank import thunks by
+total dispatch service time. The `boundary_profile` rows include dispatch
+counts, fast-path counts, total and maximum service time, serialized mutex
+wait, time spent in guest callbacks, and the declared stack argument bytes
+for dispatches through the serialized or cooperative path. Service time
+includes guest callbacks. Mutex wait is reported separately, and time
+spent parked after a cooperative wait yields is outside the service interval.
+Use this opt-in report to find expensive boundaries before collecting
+unprofiled frame times.
+
 The report retains recent API calls. On MSVC Windows builds, single-threaded
 runs also capture main-thread access violations, illegal instructions, and
 integer divide-by-zero exceptions. Native faults report the host exception PC
