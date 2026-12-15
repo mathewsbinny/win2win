@@ -72,6 +72,8 @@ void LiftedCodeGuard::throw_budget(U32 pc) {
 }
 
 void LiftedCodeGuard::verify_slow(U32 pc, std::size_t index, const std::uint8_t* record) {
+    // Individual checks cannot re-enable grouped execution in this slice.
+    region_current_ = false;
     const std::span<const std::uint8_t> expected(record + 1, record[0]);
     if (!fast_ || records_.empty()) {
         check_code_cached(memory_, pc, expected);

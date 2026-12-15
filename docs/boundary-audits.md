@@ -144,3 +144,14 @@ targets. Ninja compiled seven new range objects and dispatch in a
 reused the two existing ranges, main, the PCH, and the runtime objects.
 The longest range compile was `fn_range_1149.cpp` at 25.4 seconds.
 The next build had no work.
+
+The guard now takes the inline path only while its whole-region proof
+matches the current executable epoch. The shared slow path invalidates
+that proof and performs the existing byte check. In alternating MSVC
+`/O2` compiles of the same two generated files without a PCH,
+`fn_range_1149.cpp` fell from a 17.71-second median to 16.01 seconds,
+and `fn_range_1123.cpp` rose from 11.13 to 11.95 seconds. Combined object
+bytes fell from 743,015 to 719,316. An authored loop executed 60,000,004
+translated guest instructions in both builds with identical process
+reports. Across 12 timed launches per build, the median was 250.0 ms
+before and 249.7 ms after, with overlapping ranges.

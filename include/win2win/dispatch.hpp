@@ -89,12 +89,8 @@ public:
             if(!budget)throw_budget(pc);
             --budget;
         }
-        const auto current_epoch=fast_?memory_.exec_epoch():0u;
-        if(slice_epoch_!=current_epoch) {
-            slice_epoch_=current_epoch;
-            region_current_=false;
-        }
-        if (!region_current_) verify_slow(pc, index, record);
+        if (region_current_ && slice_epoch_ == memory_.exec_epoch()) return;
+        verify_slow(pc, index, record);
     }
 
     bool region_current() const noexcept { return region_current_; }

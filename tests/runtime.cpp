@@ -137,6 +137,13 @@ int main(){try{
         CHECK(!sparse.region_current());
         sparse.before(base,300,first.data()+2,budget,true);
         CHECK(budget==1);
+
+        code.protect(base,Memory::PAGE,Memory::Read|Memory::Write|Memory::Execute);
+        outer.before(base,0,first.data()+2,budget,false);
+        CHECK(!outer.region_current() && budget==1);
+        code.protect(base,Memory::PAGE,Memory::Read|Memory::Execute);
+        outer.before(base,0,first.data()+2,budget,true);
+        CHECK(!outer.region_current() && budget==0);
     }
     {
         constexpr U32 base=0x50000;
