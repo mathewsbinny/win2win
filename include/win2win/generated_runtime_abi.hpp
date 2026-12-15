@@ -4,3 +4,4 @@
 // Generated CMake reads the literal value at configure time.
 #define WR_GENERATED_RUNTIME_ABI 2
 #define WR_LLVM_MEMORY_BRIDGE_ABI 1
+#define WR_LLVM_NARROW_MEMORY_BRIDGE_ABI 1

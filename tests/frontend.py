@@ -2184,6 +2184,31 @@ class Frontend(unittest.TestCase):
         self.assertIn('wr::detail::store32_with_fault_bridge(fm,', source)
         self.assertIn('s.eip=0x401002u;', source)
 
+    def test_llvm_narrow_memory_moves_keep_width_and_segment_checks(self):
+        # mov ah,[ecx]; movzx edx,word [ecx]; movsx ebx,byte [ecx];
+        # mov [edi],dx; movzx eax,byte fs:[ecx]; ret; helper: movsx ax,[ecx]; ret
+        code = bytes.fromhex('8a21 0fb711 0fbe19 668917 640fb601 c3').ljust(0x20, b'\xcc')
+        image = make_pe(code + bytes.fromhex('660fbe01 c3'))
+        project = self.path / 'llvm_narrow_memory_moves'
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves',
+                    '--seed', '0x401020')
+        manifest = json.loads((project / 'manifest.json').read_text(encoding='utf-8'))
+        llvm = manifest['llvm_register_runs']
+        self.assertEqual(llvm['narrow_memory_moves'], 5)
+        self.assertEqual(llvm['memory_groups'], 1)
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertRegex(ir, r'call i64 @wr_llvm_memory_load_small\(ptr %memory, i32 %v\d+, i32 8\)')
+        self.assertRegex(ir, r'call i64 @wr_llvm_memory_load_small\(ptr %memory, i32 %v\d+, i32 16\)')
+        self.assertRegex(ir, r'call i32 @wr_llvm_memory_store_small\(ptr %memory, i32 %v\d+, i32 %v\d+, i32 16\)')
+        self.assertIn('define i32 @wr_llvm_move_L_401020', ir)
+        self.assertNotIn('@wr_llvm_move_L_40100b', ir)
+        self.assertIn('ashr i32', ir)
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('wr::detail::load_small_with_fault_bridge', source)
+        self.assertIn('wr::detail::store_small_with_fault_bridge', source)
+        self.assertIn('wr::segment_address', source)
+
     def test_llvm_memory_run_keeps_register_and_flag_prefix(self):
         # mov eax,[ecx]; add eax,1; mov ebx,[eax]; mov [edx],ebx; ret
         image = make_pe(bytes.fromhex('8b01 83c001 8b18 891a c3'))

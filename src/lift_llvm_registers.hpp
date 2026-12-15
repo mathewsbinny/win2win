@@ -18,6 +18,7 @@ std::optional<std::string> emit_branch(std::string_view symbol,const Instruction
 struct MemoryMoveEmission {
     std::string ir;
     std::string bridged_cpp;
+    bool narrow{};
 };
 std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const Instruction& instruction);
 

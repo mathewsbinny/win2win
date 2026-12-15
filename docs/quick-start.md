@@ -405,8 +405,9 @@ use their own modules. Ninja can compile the modules in parallel and
 reuse unchanged LLVM objects after `--refresh-project`. C++ declarations
 remain local to each generated source group.
 
-Add `--experimental-llvm-memory-moves` to test 32-bit flat-memory
-`MOV` instructions in the same LLVM build. The bridge uses the runtime's
+Add `--experimental-llvm-memory-moves` to test flat-memory `MOV` with 8-,
+16-, or 32-bit operands, and flat-memory `MOVSX` and `MOVZX` loads in the
+same LLVM build. The bridge uses the runtime's
 normal guest-memory checks and returns fault status to the C++ dispatcher
 before it advances the guest PC or retires the instruction. The clang-cl C++
 fallback for these moves uses the same bridge in hardware-fault builds.

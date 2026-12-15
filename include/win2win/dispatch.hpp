@@ -6,6 +6,8 @@ namespace detail {
 // A store returns zero on success. Retrieve a failure on the same thread.
 extern "C" std::uint64_t wr_llvm_memory_load32(const FlatMem* memory,U32 address) noexcept;
 extern "C" U32 wr_llvm_memory_store32(const FlatMem* memory,U32 address,U32 value) noexcept;
+extern "C" std::uint64_t wr_llvm_memory_load_small(const FlatMem* memory,U32 address,U32 width) noexcept;
+extern "C" U32 wr_llvm_memory_store_small(const FlatMem* memory,U32 address,U32 value,U32 width) noexcept;
 [[noreturn]] void rethrow_llvm_memory_fault();
 inline U32 load32_with_fault_bridge(const FlatMem& memory,U32 address) {
     const auto result=wr_llvm_memory_load32(&memory,address);
@@ -14,6 +16,14 @@ inline U32 load32_with_fault_bridge(const FlatMem& memory,U32 address) {
 }
 inline void store32_with_fault_bridge(const FlatMem& memory,U32 address,U32 value) {
     if(wr_llvm_memory_store32(&memory,address,value))rethrow_llvm_memory_fault();
+}
+inline U32 load_small_with_fault_bridge(const FlatMem& memory,U32 address,U32 width) {
+    const auto result=wr_llvm_memory_load_small(&memory,address,width);
+    if(result>>32)rethrow_llvm_memory_fault();
+    return U32(result);
+}
+inline void store_small_with_fault_bridge(const FlatMem& memory,U32 address,U32 value,U32 width) {
+    if(wr_llvm_memory_store_small(&memory,address,value,width))rethrow_llvm_memory_fault();
 }
 }
 
