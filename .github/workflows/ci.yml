@@ -30,8 +30,18 @@ jobs:
         run: python tools/check_repository.py
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+      - name: Verify the default CLI build dependencies
+        shell: pwsh
+        run: |
+          $commands = ninja -C build -t commands win2win
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($commands -match 'win2win_guest|win2win_native|win2win_import_catalog_generator|win2win_core[.]') {
+            throw 'The default CLI still depends on guest runtime or execution support targets'
+          }
       - name: Compile
         run: cmake --build build --parallel 2
+      - name: Verify the bundled import catalog
+        run: cmake --build build --target win2win_verify_import_catalog
       - name: Compare native and cross-build FP generator outputs
         run: python -B tests/fp_generator_parity.py --native build/win2win_fp_generator.exe
       - name: Run Win2Win CLI and runtime tests
