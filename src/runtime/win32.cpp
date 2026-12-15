@@ -1,5 +1,5 @@
 #include "guest_path.hpp"
-#include "guest_context.hpp"
+#include "dbghelp.hpp"
 #include "file_overlap.hpp"
 #include "win32_files.hpp"
 #include "win32_sync.hpp"
@@ -24,7 +24,6 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
-#include <fstream>
 #include <limits>
 #include <string_view>
 #include <thread>
@@ -1456,20 +1455,12 @@ void release_stream_hglobal(Process& process,U32 handle) {
     (void)free_legacy_block(process,handle);
 }
 
-#include "dbghelp_compat.hpp"
-#include "guest_minidump.hpp"
-#include "dbghelp_stackwalk.hpp"
-
-
-
 void install_nls_extension_apis(Process& p) {
     kernel(p,"LCMapStringEx",9,map_string_ex);
 }
 
 void install_win32(Process& p) {
-    install_dbghelp(p);
-    p.register_api("dbghelp.dll","MiniDumpWriteDump",7,write_guest_minidump);
-    p.register_api("dbghelp.dll","StackWalk64",9,guest_stackwalk);
+    install_dbghelp_apis(p);
 #ifdef _WIN32
     common_dialog::install(p);
 #endif
