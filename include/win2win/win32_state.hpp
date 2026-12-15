@@ -7,6 +7,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <list>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -180,6 +181,12 @@ struct Win32State {
     std::set<U32> virtual_reservations;
     struct CriticalSection { U32 owner{},depth{}; };
     std::map<U32,CriticalSection> critical_sections;
+    struct VectoredHandler { U32 handle{},target{}; bool active{true}; };
+    struct VectoredHandlers {
+        std::list<VectoredHandler> entries;
+        unsigned dispatchers{};
+    };
+    VectoredHandlers vectored_exceptions, vectored_continues;
     // Guest-process state: do not change host-wide timer resolution.
     std::map<U32,U32> timer_periods;
     struct Mutex {

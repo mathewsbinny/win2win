@@ -251,6 +251,16 @@ verification gate.
   The VC80 conformance fixture matches native overflow and repair observations
   on primary and worker threads in both execution modes.
 
+- Win32 software exception delivery supports vectored exception and
+  continue handlers, nested raises from a vectored handler, and changes
+  to integer registers, arithmetic flags, and the continuation PC and
+  stack. The native fixture checks registration order, handler removal,
+  append during dispatch, and edited continuation state. The compiler
+  admits literal handlers and marks cached-import targets as candidates
+  when the evidence relies on the nonvolatile calling convention.
+  Frame-handler nesting, extended register edits, hardware continuation,
+  and snapshots with registered vectored handlers remain open.
+
 - Hardware-fault attribution uses the active guest arenas on the faulting
   host thread. Tests cover nested and concurrent host use, out-of-order
   retirement, and restoration of the caller's SEH translator. The same
@@ -340,7 +350,7 @@ outstanding requirement.
 | Hardware-fault unwind cost | Partial | Matched MSVC fixture builds quantify code and exception-directory growth. The arena translator now attributes nested and concurrent faults correctly and restores the prior thread handler. Generated BFBC2 runtime cost remains unmeasured. |
 | Unbounded retired pages | Addressed | Flat arena retirement waits for existing views to leave and then reclaims pages. Runtime tests exercise held views, concurrent access, release, and recommit. |
 | API mutex contention | Partial | The timing fixture observes a contended thunk. The callback handoff fixture proves workers can enter a thunk and preserves callback state across that handoff. BFBC2 workload profiling remains open. |
-| Cross-boundary TLS and exceptions | Partial | Focused fixtures cover startup TLS, late activation and existing-worker detach, explicit lifted DLL unload and reload, and bounded guest unwind. Quiescent checkpoints preserve active lifted DLL references, dependencies, and main-thread static TLS. Quiescent checkpoints also preserve active main-thread FLS. Live workers, in-flight FLS cleanup, and nested, vectored, or edited-context exception paths remain open. |
+| Cross-boundary TLS and exceptions | Partial | Focused fixtures cover startup TLS, late activation and existing-worker detach, explicit lifted DLL unload and reload, and bounded guest unwind. Quiescent checkpoints preserve active lifted DLL references, dependencies, and main-thread static TLS. Quiescent checkpoints also preserve active main-thread FLS. Vectored software exception delivery, nested vectored raises, and integer and control context edits have native fixture coverage. Live workers, in-flight FLS cleanup, frame-handler nesting, extended context edits, hardware continuation, and vectored handler checkpoint state remain open. |
 | Snapshot integrity | Addressed | Versioned checksums, image and module binding, and staged validation reject malformed restores. Tests cover legacy formats and state preservation after rejection. |
 | Formatting and static analysis | Addressed | The repository tracks C++ formatting and clang-tidy settings. CMake can enable analysis for the compiler and runtime. |
 | Inconsistent warning controls | Addressed | Compiler and runtime use the same private warning policy, with selected MSVC diagnostics treated as errors. |

@@ -510,6 +510,45 @@ try{
         CHECK(call(with_fls,"FlsFree",{slot})==1);
     }
     {
+        constexpr wr::U32 handler=0x401040, landing=0x401080, thunk=0x402150;
+        auto fixture=image();
+        fixture.imports.push_back({"kernel32.dll","RaiseException",thunk,{}});
+        wr::Process vectored([](wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&) {
+            switch(cpu.eip) {
+            case 0x401000:
+                for (const auto value : {0u,0u,0u,0xe1234567u,0x401020u}) wr::push(cpu,memory,value);
+                cpu.eip=memory.load(thunk,32);
+                return true;
+            case handler: {
+                const auto pointers=memory.load(cpu.r[wr::ESP]+4,32);
+                CHECK(memory.load(memory.load(pointers,32),32)==0xe1234567u);
+                const auto context=memory.load(pointers+4,32);
+                memory.store(context+176,0xaabbccddu,32);
+                memory.store(context+172,0x11223344u,32);
+                memory.store(context+184,landing,32);
+                memory.store(context+192,memory.load(context+192,32)|wr::CF,32);
+                cpu.r[wr::EAX]=0xffffffffu;
+                cpu.eip=wr::pop(cpu,memory);
+                cpu.r[wr::ESP]+=4;
+                return true;
+            }
+            case landing:
+                CHECK(cpu.r[wr::EAX]==0xaabbccddu && cpu.r[wr::ECX]==0x11223344u && (cpu.flags&wr::CF));
+                cpu.r[wr::EAX]=0;
+                cpu.eip=wr::pop(cpu,memory);
+                return true;
+            default:
+                return false;
+            }
+        });
+        vectored.load(fixture);
+        const auto removed=call(vectored,"AddVectoredExceptionHandler",{1,0x401020});
+        CHECK(removed && call(vectored,"RemoveVectoredExceptionHandler",{removed})==1);
+        CHECK(call(vectored,"RemoveVectoredExceptionHandler",{removed})==0);
+        CHECK(call(vectored,"AddVectoredExceptionHandler",{0,handler})!=0);
+        CHECK(vectored.run()==0);
+    }
+    {
         const auto branch=[](wr::Cpu& cpu,wr::Memory&,std::uint64_t&) {
             if(cpu.eip!=0x401000)return false;
             cpu.eip=0x401020;

@@ -164,6 +164,8 @@ void Process::save_snapshot(const std::filesystem::path& path) {
     if(!loaded_)throw std::runtime_error("cannot snapshot an unloaded process");
     if(has_live_guest_workers())throw std::runtime_error("cannot snapshot while guest worker threads are running");
     if (loader_owner_) throw std::runtime_error("cannot snapshot during a lifted DLL loader callback");
+    if (main_thread_settings_.seh_dispatch_active || !state().vectored_exceptions.entries.empty() || !state().vectored_continues.entries.empty())
+        throw std::runtime_error("cannot snapshot active exception dispatch or registered vectored handlers");
     if (!fls_freeing_.empty() || tls_callback_state_==TlsCallbackState::detaching)
         throw std::runtime_error("cannot snapshot while FLS cleanup is in progress");
     if (fls_threads_.size()>fls_threads_.count(1))
@@ -349,6 +351,8 @@ void Process::load_snapshot(const std::filesystem::path& path) {
     if (!loaded_) throw std::runtime_error("cannot restore snapshot into an unloaded process");
     if (has_live_guest_workers()) throw std::runtime_error("cannot restore snapshot while guest worker threads are running");
     if (loader_owner_) throw std::runtime_error("cannot restore snapshot during a lifted DLL loader callback");
+    if (main_thread_settings_.seh_dispatch_active || !state().vectored_exceptions.entries.empty() || !state().vectored_continues.entries.empty())
+        throw std::runtime_error("cannot restore over active exception dispatch or registered vectored handlers");
     if (!fls_freeing_.empty() || tls_callback_state_==TlsCallbackState::detaching)
         throw std::runtime_error("cannot restore snapshot while FLS cleanup is in progress");
     std::ifstream in(path, std::ios::binary);

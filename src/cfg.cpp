@@ -566,7 +566,7 @@ struct LoopImportProof {
 std::optional<LoopImportProof> loop_import(const Image& image,const Graph& graph,const ReverseTransfers& incoming,
                                           CalleeRegisterAnalysis& callees,const std::set<Address>& import_calls,
                                           const std::set<Address>& candidates,const Instruction& site,
-                                          ZydisRegister target_register) {
+                                          ZydisRegister target_register,std::size_t limit,bool allow_indirect_abi) {
     // The value must originate in an IAT load on every incoming path.
     // A register copy changes which register must be tracked on its path.
     // Import calls preserve only nonvolatile registers under the modeled ABI.
@@ -575,7 +575,6 @@ std::optional<LoopImportProof> loop_import(const Image& image,const Graph& graph
     std::set<State> visited{start};
     std::vector<State> work{start};
     LoopImportProof proof;
-    constexpr std::size_t limit=96;
     for(std::size_t n=0;n<work.size();++n) {
         const auto [pc,reg]=work[n];
         if(graph.function_candidates.contains(pc))return {};
@@ -595,7 +594,7 @@ std::optional<LoopImportProof> loop_import(const Image& image,const Graph& graph
                     if(!modified || modified->contains(reg))return {};
                 } else {
                     if(!callee_saved(reg))return {};
-                    if(!import_calls.contains(ins.address)) {
+                    if(!allow_indirect_abi && !import_calls.contains(ins.address)) {
                         if(!candidates.contains(ins.address))return {};
                         proof.required_imports.insert(ins.address);
                     }
@@ -628,22 +627,22 @@ std::optional<LoopImportProof> loop_import(const Image& image,const Graph& graph
     return proof;
 }
 
-void recover_loop_imports(const Image& image,Graph& graph) {
-    if(image.imports.empty())return;
-    std::map<Address,Edge*> candidates;
-    std::set<Address> candidate_calls,import_calls;
-    for(auto& edge:graph.edges) {
+std::map<Address,LoopImportProof> prove_register_imports(const Image& image,const Graph& graph,std::size_t limit,
+                                                       bool allow_indirect_abi=false) {
+    if(image.imports.empty())return {};
+    std::set<Address> candidates,candidate_calls,import_calls;
+    for(const auto& edge:graph.edges) {
         if(edge.kind=="call_import")import_calls.insert(edge.from);
         if(edge.kind!="call_indirect" && edge.kind!="jump_indirect")continue;
         const auto& ins=graph.instructions.at(edge.from);
         const auto& op=ins.operands[0];
         if(ins.decoded.meta.branch_type!=ZYDIS_BRANCH_TYPE_FAR &&
            op.type==ZYDIS_OPERAND_TYPE_REGISTER && op.size==32 && tracked_import_register(op.reg.value)) {
-            candidates.emplace(edge.from,&edge);
+            candidates.insert(edge.from);
             if(ins.flow==Flow::call)candidate_calls.insert(edge.from);
         }
     }
-    if(candidates.empty())return;
+    if(candidates.empty())return {};
     ReverseTransfers incoming;
     incoming.reserve(graph.edges.size());
     for(const auto& edge:graph.edges)
@@ -652,9 +651,9 @@ void recover_loop_imports(const Image& image,Graph& graph) {
     CalleeRegisterAnalysis callees(image,graph);
     std::map<Address,LoopImportProof> proofs;
     std::map<Address,std::vector<Address>> dependents;
-    for(const auto& [pc,edge]:candidates) {
+    for(const auto pc:candidates) {
         const auto& ins=graph.instructions.at(pc);
-        auto proof=loop_import(image,graph,incoming,callees,import_calls,candidate_calls,ins,ins.operands[0].reg.value);
+        auto proof=loop_import(image,graph,incoming,callees,import_calls,candidate_calls,ins,ins.operands[0].reg.value,limit,allow_indirect_abi);
         if(!proof)continue;
         for(const auto required:proof->required_imports)dependents[required].push_back(pc);
         proofs.emplace(pc,std::move(*proof));
@@ -672,10 +671,18 @@ void recover_loop_imports(const Image& image,Graph& graph) {
         for(const auto pc:branches->second)
             if(proofs.erase(pc))rejected.push_back(pc);
     }
-    for(const auto& [pc,proof]:proofs) {
-        auto* edge=candidates.at(pc);
-        edge->kind=edge->kind=="call_indirect"?"call_import":"jump_import";
-        edge->detail=proof.binding->dll+"!"+proof.binding->name;
+    return proofs;
+}
+
+void recover_loop_imports(const Image& image,Graph& graph) {
+    const auto proofs=prove_register_imports(image,graph,96);
+    if (proofs.empty()) return;
+    for (auto& edge : graph.edges) {
+        if (edge.kind!="call_indirect" && edge.kind!="jump_indirect") continue;
+        const auto proof=proofs.find(edge.from);
+        if (proof==proofs.end()) continue;
+        edge.kind=edge.kind=="call_indirect"?"call_import":"jump_import";
+        edge.detail=proof->second.binding->dll+"!"+proof->second.binding->name;
     }
 }
 
@@ -881,7 +888,7 @@ std::optional<ObjectMethod> object_method_target(const Image& image,const Graph&
 }
 
 struct CallbackImport {
-    enum class Kind { initializer, user_apc, thread_start, wave_callback, winsock_completion, invalid_parameter, winhttp_status, crt_sort, directsound_enum, dbghelp_enum, purecall, crt_signal, fls_cleanup };
+    enum class Kind { initializer, user_apc, thread_start, wave_callback, winsock_completion, invalid_parameter, winhttp_status, crt_sort, directsound_enum, dbghelp_enum, purecall, crt_signal, fls_cleanup, vectored_handler };
     const Import* symbol;
     Kind kind;
     unsigned argument{};
@@ -911,9 +918,11 @@ std::map<Address, CallbackImport> callback_imports(const Image& image) {
         const bool crt_thread = entry.name == "_beginthread" || entry.name == "_beginthreadex";
         const bool win32_thread = entry.name == "CreateThread";
         const bool fls_cleanup = entry.name == "FlsAlloc";
+        const bool vectored_handler = entry.name == "AddVectoredExceptionHandler" ||
+            entry.name == "AddVectoredContinueHandler";
         const bool waveform=entry.name=="waveOutOpen" || entry.name=="waveInOpen";
         const bool winsock=entry.name=="WSARecv" || entry.name=="WSARecvFrom" || entry.name=="WSAIoctl";
-        if(!initializer && !invalid_parameter && !purecall && !crt_signal && !crt_sort && !crt_thread && !win32_thread && !fls_cleanup && !waveform && !winsock && !winhttp_status && !dsound_enum && !dbghelp_enum && entry.name!="QueueUserAPC")continue;
+        if(!initializer && !invalid_parameter && !purecall && !crt_signal && !crt_sort && !crt_thread && !win32_thread && !fls_cleanup && !vectored_handler && !waveform && !winsock && !winhttp_status && !dsound_enum && !dbghelp_enum && entry.name!="QueueUserAPC")continue;
         auto dll = entry.dll;
         for (auto& c : dll) c = char(std::tolower(static_cast<unsigned char>(c)));
         const bool crt_dll = is_msvc_crt_dll(dll);
@@ -935,6 +944,8 @@ std::map<Address, CallbackImport> callback_imports(const Image& image) {
             imports.emplace(entry.iat,CallbackImport{&entry,Kind::dbghelp_enum,1});
         else if (fls_cleanup && dll == "kernel32.dll")
             imports.emplace(entry.iat,CallbackImport{&entry,Kind::fls_cleanup});
+        else if (vectored_handler && dll == "kernel32.dll")
+            imports.emplace(entry.iat,CallbackImport{&entry,Kind::vectored_handler,1});
         else if (entry.name == "QueueUserAPC" && dll == "kernel32.dll")
             imports.emplace(entry.iat,CallbackImport{&entry,Kind::user_apc});
         else if(winsock && dll=="ws2_32.dll")
@@ -1743,8 +1754,28 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
         edge(pc,target,kind,direct?hex(move.address):"read-only object table");
         added=true;
     }
+    std::optional<std::map<Address,LoopImportProof>> vectored_proofs;
+    const bool has_vectored_import=std::ranges::any_of(callback_slots,[](const auto& entry){
+        return entry.second.kind==CallbackImport::Kind::vectored_handler;
+    });
     for (const auto pc : callback_calls) {
-        const auto* import = called_callback_import(g, g.instructions.at(pc), callback_slots, nonlocal_entries);
+        const auto& call=g.instructions.at(pc);
+        const auto* import=called_callback_import(g,call,callback_slots,nonlocal_entries);
+        bool vectored_candidate=false;
+        if (!import && has_vectored_import && call.operands[0].type==ZYDIS_OPERAND_TYPE_REGISTER) {
+            // Preserve the actual register call. A handler can be a candidate
+            // when every predecessor agrees on the IAT load under the Win32
+            // callee-saved ABI, even if an intervening indirect call is unresolved.
+            if (!vectored_proofs) vectored_proofs=prove_register_imports(image,g,256,true);
+            const auto proof=vectored_proofs->find(pc);
+            if (proof!=vectored_proofs->end()) {
+                const auto slot=callback_slots.find(proof->second.binding->iat);
+                if (slot!=callback_slots.end() && slot->second.kind==CallbackImport::Kind::vectored_handler) {
+                    import=&slot->second;
+                    vectored_candidate=true;
+                }
+            }
+        }
         if (!import) continue;
         const auto detail=import->symbol->dll+"!"+import->symbol->name;
         if (import->kind != CallbackImport::Kind::initializer) {
@@ -1758,6 +1789,8 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
                 g.function_candidates.insert(*target);
                 const auto kind=import->kind==CallbackImport::Kind::user_apc?"user_apc_static":
                     import->kind==CallbackImport::Kind::fls_cleanup?"fls_cleanup_static":
+                    import->kind==CallbackImport::Kind::vectored_handler?
+                        (vectored_candidate?"vectored_handler_candidate":"vectored_handler_static"):
                     import->kind==CallbackImport::Kind::wave_callback?"wave_callback_static":
                     import->kind==CallbackImport::Kind::winsock_completion?"winsock_completion_static":
                     import->kind==CallbackImport::Kind::winhttp_status?"winhttp_status_static":

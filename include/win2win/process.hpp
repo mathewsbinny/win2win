@@ -96,7 +96,7 @@ public:
         U32 crt_conversion{};
         U32 crt_token_cursor{};
         U32 callback_stack{};
-        bool seh_dispatch_active{};
+        bool seh_dispatch_active{}, seh_vectored_active{};
         U32 stack_guard{};
         bool stack_guard_consumed{};
         U32 seh_callback_boundary{}, seh_catch_storage{};

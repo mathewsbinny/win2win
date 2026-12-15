@@ -72,17 +72,85 @@ std::span<const std::uint8_t> bytes(const std::array<U32,N>& input) {
     return {reinterpret_cast<const std::uint8_t*>(input.data()),sizeof(input)};
 }
 
+bool call_vectored(Process& process, Win32State::VectoredHandlers& handlers,U32 pointers) {
+    auto& thread=*process.guest_thread_settings(guest_thread_handle);
+    struct DispatchScope {
+        Win32State::VectoredHandlers& handlers;
+        bool& active;
+        bool previous;
+        ~DispatchScope(){
+            active=previous;
+            if (!--handlers.dispatchers)
+                std::erase_if(handlers.entries,[](const auto& entry){return !entry.active;});
+        }
+    } scope{handlers,thread.seh_vectored_active,std::exchange(thread.seh_vectored_active,true)};
+    ++handlers.dispatchers;
+    const std::array<U32,1> args{pointers};
+    // The list retains removed nodes until traversal finishes. Appending a
+    // handler makes it visible to this walk; prepending stays behind it.
+    for (const auto& entry : handlers.entries) {
+        if (process.exited()) break;
+        if (entry.active && process.callback(entry.target,args)==0xffffffffu)
+            return true; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    return false;
+}
+
+U32 resume_exception(Process& process,const Cpu& saved,const Context& original,U32 context_address,
+                     Stack active_stack,U32 initial_frame,U32 flags,bool software) {
+    if (!software || (flags&noncontinuable))
+        fault(process,"attempted to continue a noncontinuable exception");
+    Context edited{};
+    auto& memory=process.memory;
+    memory.copy_out(context_address,std::span(reinterpret_cast<std::uint8_t*>(edited.data()),sizeof(edited)));
+    constexpr U32 writable_flags = STATUS_FLAGS | DF;
+    auto permitted=original;
+    std::copy_n(edited.begin()+39,8,permitted.begin()+39); // GPRs and EIP.
+    permitted[48]=(original[48]&~writable_flags)|(edited[48]&writable_flags);
+    permitted[49]=edited[49]; // ESP.
+    if (edited!=permitted || memory.load(saved.fs_base,32)!=initial_frame)
+        fault(process,"modified continuation context or registration chain");
+    const bool moved_pc=edited[46]!=original[46], moved_stack=edited[49]!=original[49];
+    if (moved_pc || moved_stack) {
+        auto pc=edited[46], esp=edited[49];
+        if (!moved_pc) pc=memory.load(saved.r[ESP],32);
+        if (!moved_stack) esp=saved.r[ESP]+20; // Return address and four RaiseException arguments.
+        if (!active_stack.includes(esp,0))
+            fault(process,"modified continuation context or registration chain");
+        try {
+            memory.check(pc,1,Memory::Execute);
+        } catch(const GuestFault&) {
+            fault(process,"modified continuation context or registration chain");
+        }
+        process.redirect_api_return(pc,esp);
+    }
+    constexpr std::array registers{EDI,ESI,EBX,EDX,ECX,EAX,EBP};
+    for (std::size_t index=0; index<registers.size(); ++index)
+        process.cpu.r[registers[index]]=edited[39+index];
+    process.cpu.flags=edited[48];
+    process.cpu.defined_flags=saved.defined_flags|((edited[48]^original[48])&STATUS_FLAGS);
+    process.cpu.fp=saved.fp;
+    return edited[44];
+}
+
 #include "guest_seh4.hpp"
 
 U32 dispatch_exception(Process& process,U32 code,U32 flags,std::span<const U32> arguments,bool software=true) {
     auto& thread=*process.guest_thread_settings(guest_thread_handle);
-    if(thread.seh_dispatch_active)fault(process,"nested RaiseException is not supported");
+    if(thread.seh_dispatch_active && !thread.seh_vectored_active)
+        fault(process,"nested RaiseException from a frame handler is not supported");
     struct ResetActive {
         Process::ThreadSettings& thread;
-        ~ResetActive(){thread.seh_dispatch_active=false;thread.seh_callback_boundary=0;}
-    } reset{thread};
-    thread.seh_dispatch_active=true;
-    thread.seh_callback_boundary=thread.callback_stack;
+        bool active, vectored;
+        U32 boundary;
+        ~ResetActive(){
+            thread.seh_dispatch_active=active;
+            thread.seh_vectored_active=vectored;
+            thread.seh_callback_boundary=boundary;
+        }
+    } reset{thread,std::exchange(thread.seh_dispatch_active,true),
+            std::exchange(thread.seh_vectored_active,false),
+            std::exchange(thread.seh_callback_boundary,thread.callback_stack)};
 
     auto& memory=process.memory;
     const auto active_stack=stack(process);
@@ -96,13 +164,30 @@ U32 dispatch_exception(Process& process,U32 code,U32 flags,std::span<const U32> 
     record[4]=U32(arguments.size());
     std::copy(arguments.begin(),arguments.end(),record.begin()+5);
 
-    const Scratch scratch(process,exception_size+context_size+4);
+    const Scratch scratch(process,exception_size+context_size+12);
     const auto context_address=scratch.address+exception_size;
     const auto dispatcher=context_address+context_size;
     const auto original_context=make_context(saved_cpu);
     memory.copy_in(scratch.address,bytes(record));
     memory.copy_in(context_address,bytes(original_context));
     memory.store(dispatcher,0,32);
+    const auto vectored_pointers=dispatcher+4;
+    memory.store(vectored_pointers,scratch.address,32);
+    memory.store(vectored_pointers+4,context_address,32);
+    auto& state=process.state();
+    const auto resume=[&] {
+        if (software && !(flags&noncontinuable)) {
+            (void)call_vectored(process,state.vectored_continues,vectored_pointers);
+            if (process.exited()) return 0u;
+        }
+        return resume_exception(process,saved_cpu,original_context,context_address,
+                                active_stack,initial_frame,flags,software);
+    };
+    if (call_vectored(process,state.vectored_exceptions,vectored_pointers)) {
+        if (process.exited()) return 0;
+        return resume();
+    }
+    if (process.exited()) return 0;
 
     for(unsigned visited=0;frame!=end_of_chain;++visited) {
         if(visited==chain_limit)fault(process,"registration chain limit");
@@ -141,16 +226,7 @@ U32 dispatch_exception(Process& process,U32 code,U32 flags,std::span<const U32> 
             return 0;
         }
         if(process.exited())return 0;
-        if(disposition==continue_execution) {
-            if(!software || (flags&noncontinuable))
-                fault(process,"attempted to continue a noncontinuable exception");
-            Context edited{};
-            memory.copy_out(context_address,std::span(reinterpret_cast<std::uint8_t*>(edited.data()),sizeof(edited)));
-            if(edited!=original_context || memory.load(saved_cpu.fs_base,32)!=initial_frame)
-                fault(process,"modified continuation context or registration chain");
-            process.cpu.fp=saved_cpu.fp;
-            return saved_cpu.r[EAX];
-        }
+        if(disposition==continue_execution) return resume();
         if(disposition!=continue_search)fault(process,"nested, collided, or invalid handler disposition");
         frame=next;
     }
