@@ -77,6 +77,17 @@ uses a local stub. Whole-image identity, the alternate branch, and the
 allocator's behavior remain open. The batch verified 12 pinned instruction
 boundaries and the direct call edge, and all 22 Verification Mode tests passed.
 
+A separate linked fixture also matched the allocator wrapper through its
+inner call. The retained offline model substitutes a return at the wrapper
+entry. The comparison restored the pinned PE byte in an isolated replay,
+then restored the model's byte after the observation. Both replays matched
+the archived prefix and reached the inner call with the same three argument
+values. The linked wrapper matched all 50 prefix bytes, register and flag
+state, and four ordered writes. This prefix also has zero base relocations
+on either side. The second batch verified 22 pinned boundaries and the
+inner direct call edge, and all 22 Verification Mode tests passed. The
+inner allocator and wrapper return remain open.
+
 ## Checkpoint history and next build
 
 Checkpoints 1782 and 1783 are retired. Their logs, graph pins, and differential
