@@ -676,10 +676,28 @@ add_executable(recompiled_program main.cpp dispatch.cpp
            <<"if(completed==limit)return;"<<(contains(last.next)?"goto "+label_name(last.next)+";":"return;")<<"}\n";
     };
     std::ostringstream llvm_register_runs,llvm_register_declarations;
+    std::vector<std::string> llvm_modules;
     std::size_t llvm_straight_groups=0,llvm_branch_groups=0,llvm_memory_moves=0;
     std::size_t llvm_memory_groups=0,llvm_mixed_memory_groups=0;
     std::set<Address> llvm_memory_group_sites;
     std::vector<Address> llvm_instruction_sites;
+    const auto llvm_bridge_header=[](bool uses_memory)->std::string_view {
+        if(!uses_memory)return {};
+        return "#include <win2win/generated_runtime_abi.hpp>\n"
+               "#if (defined(WIN2WIN_LLVM_REGISTER_RUNS) || (defined(WIN2WIN_HW_FAULT_MEM) && defined(__clang__))) && WR_LLVM_MEMORY_BRIDGE_ABI != 1\n"
+               "#error Experimental LLVM memory moves require memory bridge ABI 1\n"
+               "#endif\n";
+    };
+    const auto write_llvm_module=[&](std::string stem,bool uses_memory) {
+        if(llvm_register_runs.tellp()<=0)return;
+        std::string declarations="declare i8 @llvm.ctpop.i8(i8)\n";
+        if(uses_memory)declarations+=
+            "declare i64 @wr_llvm_memory_load32(ptr, i32) nounwind\n"
+            "declare i32 @wr_llvm_memory_store32(ptr, i32, i32) nounwind\n";
+        files[stem+".ll"]=declarations+llvm_register_runs.str();
+        llvm_modules.push_back(std::move(stem));
+        llvm_register_runs.str({});
+    };
     const auto emit_llvm_register_run=[&](std::ostream& out,std::size_t begin,std::size_t end,
                                          const auto& instruction_at) {
         if(!project_options.llvm_register_runs)return false;
@@ -1129,6 +1147,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         files["functions.hpp"]=fn_header.str();
         bool uses_indirect_cache=false;
         for(const auto& [fname,fvec]:file_groups) {
+            const auto memory_moves_before=llvm_memory_moves;
             std::set<std::string> group_decls;
             std::set<Address> direct_callees;
             bool need_cpuid=false,need_fast_x87=false;
@@ -1147,7 +1166,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             src<<generated_headers;
             if(need_fast_x87)src<<fast_x87_header;
             src<<"#include \""<<header_name<<"\"\n";
-            if(project_options.llvm_register_runs)src<<"#include \"llvm_register_runs.hpp\"\n";
+            if(project_options.llvm_register_runs && !stable_fn_groups)
+                src<<"#include \"llvm_register_runs.hpp\"\n";
             if(need_cpuid)src<<"#include <win2win/cpuid.hpp>\n";
             for(const auto& symbol:group_decls)src<<"extern \"C\" void "<<symbol<<"(void*,void*,std::uint32_t*);\n";
             for(const auto ea:fvec) {
@@ -1220,20 +1240,21 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                 std::ostringstream local_header;
                 local_header<<fn_header_start;
                 for(const auto callee:direct_callees)emit_slice_declaration(local_header,fn_symbols.at(callee));
+                const bool uses_llvm_memory=llvm_memory_moves!=memory_moves_before;
+                local_header<<llvm_bridge_header(uses_llvm_memory)<<llvm_register_declarations.view();
+                llvm_register_declarations.str({});
+                write_llvm_module(std::filesystem::path(fname).stem().string(),uses_llvm_memory);
                 files[header_name]=local_header.str();
             }
             files[fname]=src.str();
             record_guest_locations(fname,guest_cases,0);
             page_files.push_back(fname);
         }
-        if(project_options.llvm_register_runs) {
+        if(project_options.llvm_register_runs && !stable_fn_groups) {
             std::string header="#pragma once\n";
-            if(llvm_memory_moves)header+=
-                "#include <win2win/generated_runtime_abi.hpp>\n"
-                "#if (defined(WIN2WIN_LLVM_REGISTER_RUNS) || (defined(WIN2WIN_HW_FAULT_MEM) && defined(__clang__))) && WR_LLVM_MEMORY_BRIDGE_ABI != 1\n"
-                "#error Experimental LLVM memory moves require memory bridge ABI 1\n"
-                "#endif\n";
+            header+=llvm_bridge_header(llvm_memory_moves!=0);
             files["llvm_register_runs.hpp"]=header+llvm_register_declarations.str();
+            write_llvm_module("llvm_register_runs",llvm_memory_moves!=0);
         }
         dispatch<<"#include \"functions.hpp\"\n";
         if(!fn_insns.empty()) {
@@ -1378,24 +1399,24 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         if(!clean.empty())out_name=clean;
     }
     cmake<<")\n";
-    if(llvm_register_runs.tellp()>0) {
-        std::string llvm_declarations="declare i8 @llvm.ctpop.i8(i8)\n";
-        if(llvm_memory_moves)llvm_declarations+=
-            "declare i64 @wr_llvm_memory_load32(ptr, i32) nounwind\n"
-            "declare i32 @wr_llvm_memory_store32(ptr, i32, i32) nounwind\n";
-        files["llvm_register_runs.ll"]=llvm_declarations+llvm_register_runs.str();
+    if(!llvm_modules.empty()) {
         cmake<<R"cmake(option(WIN2WIN_LLVM_REGISTER_RUNS "Compile the emitted LLVM register runs" ON)
 if(WIN2WIN_LLVM_REGISTER_RUNS)
 if(NOT WIN32 OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR NOT MSVC)
   message(FATAL_ERROR "Experimental LLVM register runs require Windows clang-cl")
 endif()
-set(llvm_register_ir "${CMAKE_CURRENT_SOURCE_DIR}/llvm_register_runs.ll")
-set(llvm_register_obj "${CMAKE_CURRENT_BINARY_DIR}/llvm_register_runs.obj")
+)cmake";
+        cmake<<"foreach(llvm_module IN ITEMS";
+        for(const auto& stem:llvm_modules)cmake<<" \""<<stem<<"\"";
+        cmake<<R"cmake()
+set(llvm_register_ir "${CMAKE_CURRENT_SOURCE_DIR}/${llvm_module}.ll")
+set(llvm_register_obj "${CMAKE_CURRENT_BINARY_DIR}/${llvm_module}.obj")
 add_custom_command(OUTPUT "${llvm_register_obj}"
   COMMAND "${CMAKE_CXX_COMPILER}" /nologo /c /O2 -Wno-override-module "${llvm_register_ir}" "/Fo${llvm_register_obj}"
   DEPENDS "${llvm_register_ir}" VERBATIM)
 set_source_files_properties("${llvm_register_obj}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
 target_sources(recompiled_program PRIVATE "${llvm_register_obj}")
+endforeach()
 target_compile_definitions(recompiled_program PRIVATE WIN2WIN_LLVM_REGISTER_RUNS=1)
 endif()
 )cmake";

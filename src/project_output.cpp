@@ -38,7 +38,7 @@ ProjectFiles parse_project_index(std::string contents,const std::string& identit
             file=="main.cpp" || file=="dispatch.cpp" || file=="hot_blocks.cpp" || file=="functions.hpp" || file=="guest-symbols.tsv" ||
             file=="llvm_register_runs.ll" || file=="llvm_register_runs.hpp" ||
             ((file.starts_with("fn_range_") || file.starts_with("tu_")) &&
-             (file.ends_with(".cpp") || file.ends_with(".hpp")));
+             (file.ends_with(".cpp") || file.ends_with(".hpp") || file.ends_with(".ll")));
         if(line.size()<=65 || line[64]!=' ' || line.find_first_not_of("0123456789abcdef")!=64 ||
            !known_file ||
            name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")!=std::string::npos ||

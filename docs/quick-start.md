@@ -382,6 +382,11 @@ same slice. Build the project with clang-cl. Set
 project using C++ throughout. Other instructions and interrupted runs use
 the generated C++ path.
 
+With `--incremental-layout`, LLVM runs are written to a separate `.ll` file
+for each generated source group that uses them. Ninja can compile these
+files in parallel and reuse the objects for unchanged groups after
+`--refresh-project`.
+
 Add `--experimental-llvm-memory-moves` to test 32-bit flat-memory
 `MOV` instructions in the same LLVM build. The bridge uses the runtime's
 normal guest-memory checks and returns fault status to the C++ dispatcher

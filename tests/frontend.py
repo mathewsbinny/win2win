@@ -2029,17 +2029,27 @@ class Frontend(unittest.TestCase):
         self.assertIn('icmp ult i32', ir)
 
     def test_incremental_refresh_updates_and_removes_llvm_artifacts(self):
-        image = make_pe(bytes.fromhex('b801000000 83c002 c3'))
+        code = bytes.fromhex('b801000000 83c002 c3').ljust(0x4000, b'\xcc')
+        image = make_pe(code + bytes.fromhex('b803000000 83c004 c3'))
         project = self.path / 'llvm_refresh'
         base = ('--function-lift', '--fast-codegen', '--incremental-layout')
         llvm = '--experimental-llvm-register-runs'
         self.invoke('project', image, project, *base, llvm)
-        artifacts = [project / name for name in ('llvm_register_runs.ll', 'llvm_register_runs.hpp')]
-        original = [path.read_bytes() for path in artifacts]
+        artifacts = [project / name for name in ('fn_range_256.ll', 'fn_range_256.hpp', 'fn_range_256.cpp')]
+        original = [(path.read_bytes(), path.stat().st_mtime_ns) for path in artifacts]
+        added = project / 'fn_range_257.ll'
+        self.assertFalse(added.exists())
+        self.invoke('project', image, project, *base, llvm, '--refresh-project', '--seed', '0x405000')
+        self.assertIn('define void @wr_llvm_run_L_405000', added.read_text(encoding='utf-8'))
+        cmake = (project / 'CMakeLists.txt').read_text(encoding='utf-8')
+        self.assertIn('foreach(llvm_module IN ITEMS "fn_range_256" "fn_range_257")', cmake)
+        self.assertEqual([(path.read_bytes(), path.stat().st_mtime_ns) for path in artifacts], original)
         self.invoke('project', image, project, *base, llvm, '--refresh-project')
-        self.assertEqual([path.read_bytes() for path in artifacts], original)
+        self.assertFalse(added.exists())
+        self.assertEqual([(path.read_bytes(), path.stat().st_mtime_ns) for path in artifacts], original)
         self.invoke('project', image, project, *base, '--refresh-project')
-        self.assertTrue(all(not path.exists() for path in artifacts))
+        self.assertFalse(artifacts[0].exists())
+        self.assertNotIn('wr_llvm_run_', artifacts[1].read_text(encoding='utf-8'))
 
     def test_experimental_llvm_memory_moves_use_fault_bridge(self):
         # mov eax,[ecx]; mov [edx],eax; mov eax,fs:[ecx]; ret
