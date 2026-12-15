@@ -392,7 +392,8 @@ Add `--experimental-llvm-register-runs` to a project generation command
 with `--function-lift --fast-codegen` to test direct LLVM output on
 guarded runs of supported register instructions and compare branches. The
 LLVM path supports byte, word, and dword register operands, including carry
-chains, register-only address calculations, and immediate shifts. It can take
+chains, register-only address calculations, immediate shifts, and SSE
+register moves. It can take
 either branch when both paths overwrite the comparison flags within the
 same slice. Build the project with the `windows-clang` preset. Set
 `-DWIN2WIN_LLVM_REGISTER_RUNS=OFF` at configure time to build the same
@@ -406,8 +407,8 @@ reuse unchanged LLVM objects after `--refresh-project`. C++ declarations
 remain local to each generated source group.
 
 Add `--experimental-llvm-memory-moves` to test flat-memory `MOV` with 8-,
-16-, or 32-bit operands, and flat-memory `MOVSX` and `MOVZX` loads in the
-same LLVM build. The bridge uses the runtime's
+16-, or 32-bit operands, flat-memory `MOVSX` and `MOVZX` loads, and
+flat-memory `MOVSS` loads and stores in the same LLVM build. The bridge uses the runtime's
 normal guest-memory checks and returns fault status to the C++ dispatcher
 before it advances the guest PC or retires the instruction. The clang-cl C++
 fallback for these moves uses the same bridge in hardware-fault builds.

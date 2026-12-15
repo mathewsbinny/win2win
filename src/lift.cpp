@@ -687,14 +687,16 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         std::string body;
         bool uses_memory{};
         bool uses_narrow_memory{};
+        bool uses_sse_memory{};
     };
     std::map<std::string,LlvmModule> llvm_modules;
     std::size_t llvm_straight_groups=0,llvm_branch_groups=0,llvm_memory_moves=0;
     std::size_t llvm_narrow_memory_moves=0;
+    std::size_t llvm_sse_memory_moves=0;
     std::size_t llvm_memory_groups=0,llvm_mixed_memory_groups=0;
     std::set<Address> llvm_memory_group_sites;
     std::vector<Address> llvm_instruction_sites;
-    const auto llvm_bridge_header=[](bool uses_memory,bool uses_narrow_memory)->std::string {
+    const auto llvm_bridge_header=[](bool uses_memory,bool uses_narrow_memory,bool uses_sse_memory)->std::string {
         if(!uses_memory)return {};
         std::string header="#include <win2win/generated_runtime_abi.hpp>\n"
                            "#if defined(WIN2WIN_LLVM_REGISTER_RUNS) || (defined(WIN2WIN_HW_FAULT_MEM) && defined(__clang__))\n"
@@ -705,16 +707,23 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             header+="#if WR_LLVM_NARROW_MEMORY_BRIDGE_ABI != 1\n"
                     "#error Experimental narrow LLVM memory moves require narrow memory bridge ABI 1\n"
                     "#endif\n";
+        if(uses_sse_memory)
+            header+="#if defined(WIN2WIN_LLVM_REGISTER_RUNS) && WR_LLVM_SSE_MEMORY_BRIDGE_ABI != 1\n"
+                    "#error Experimental LLVM SSE memory moves require SSE memory bridge ABI 1\n"
+                    "#endif\n";
         return header+"#endif\n";
     };
-    const auto append_llvm_module=[&](std::string stem,bool uses_memory,bool uses_narrow_memory) {
+    const auto append_llvm_module=[&](std::string stem,bool uses_memory,bool uses_narrow_memory,bool uses_sse_memory) {
         if(llvm_register_runs.tellp()<=0)return;
         auto& module=llvm_modules[std::move(stem)];
         module.body+=llvm_register_runs.view();
         module.uses_memory|=uses_memory;
         module.uses_narrow_memory|=uses_narrow_memory;
+        module.uses_sse_memory|=uses_sse_memory;
         llvm_register_runs.str({});
     };
+    const auto xmm_parameter=[](bool uses_xmm){return uses_xmm?",std::uint8_t*":"";};
+    const auto xmm_argument=[](bool uses_xmm){return uses_xmm?",s.fp.bytes.data()+wr::xmm_offset(0)":"";};
     const auto emit_llvm_register_run=[&](std::ostream& out,std::size_t begin,std::size_t end,
                                          const auto& instruction_at) {
         if(!project_options.llvm_register_runs)return false;
@@ -723,12 +732,14 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         const auto symbol="wr_llvm_run_"+label_name(instruction_at(begin).pc);
         const auto ir=lift_llvm_registers::emit(symbol,std::span(instructions).first(end-begin));
         if(!ir)return false;
-        llvm_register_runs<<*ir;
+        llvm_register_runs<<ir->ir;
         ++llvm_straight_groups;
         for(auto n=begin;n<end;++n)llvm_instruction_sites.push_back(instruction_at(n).pc);
-        llvm_register_declarations<<"extern \"C\" void "<<symbol<<"(wr::U32*,wr::U32*,wr::U32*);\n";
+        llvm_register_declarations<<"extern \"C\" void "<<symbol<<"(wr::U32*,wr::U32*,wr::U32*"
+                                  <<xmm_parameter(ir->uses_xmm)<<");\n";
         out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\n"<<symbol
-           <<"(s.r.data(),&s.flags,wr::track_defined_flags?&s.defined_flags:nullptr);\n#else\n";
+           <<"(s.r.data(),&s.flags,wr::track_defined_flags?&s.defined_flags:nullptr"
+           <<xmm_argument(ir->uses_xmm)<<");\n#else\n";
         return true;
     };
     const auto emit_straight_run=[&](std::ostream& out,std::size_t begin,std::size_t size,
@@ -834,15 +845,17 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         const auto ir=lift_llvm_registers::emit_branch(symbol,compare,condition,
                                                       instructions(taken),instructions(fallthrough));
         if(!ir)return false;
-        llvm_register_runs<<*ir;
+        llvm_register_runs<<ir->ir;
         ++llvm_branch_groups;
         llvm_instruction_sites.push_back(compare.address);
         llvm_instruction_sites.push_back(compare.next());
         for(const auto* step:taken)llvm_instruction_sites.push_back(step->pc);
         for(const auto* step:fallthrough)llvm_instruction_sites.push_back(step->pc);
-        llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol<<"(wr::U32*,wr::U32*,wr::U32*);\n";
+        llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol<<"(wr::U32*,wr::U32*,wr::U32*"
+                                  <<xmm_parameter(ir->uses_xmm)<<");\n";
         out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\nconst bool take_branch="<<symbol
-           <<"(s.r.data(),&s.flags,wr::track_defined_flags?&s.defined_flags:nullptr)!=0;\n#else\n";
+           <<"(s.r.data(),&s.flags,wr::track_defined_flags?&s.defined_flags:nullptr"
+           <<xmm_argument(ir->uses_xmm)<<")!=0;\n#else\n";
         return true;
     };
     const auto emit_flags_across_branch=[&](std::ostream& out,std::size_t index,std::size_t size,
@@ -910,11 +923,13 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         llvm_mixed_memory_groups+=emission->memory_count!=count;
         llvm_register_runs<<emission->ir;
         llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol
-                                  <<"(wr::U32*,const wr::FlatMem*,wr::U32*,wr::U32*);\n";
+                                  <<"(wr::U32*,const wr::FlatMem*,wr::U32*,wr::U32*"
+                                  <<xmm_parameter(emission->uses_xmm)<<");\n";
         out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\n";
         begin_group(out,count);
         out<<"if(const auto fault="<<symbol
-           <<"(s.r.data(),&fm,&s.flags,wr::track_defined_flags?&s.defined_flags:nullptr)){\n"
+           <<"(s.r.data(),&fm,&s.flags,wr::track_defined_flags?&s.defined_flags:nullptr"
+           <<xmm_argument(emission->uses_xmm)<<")){\n"
            <<"static constexpr wr::U32 pcs[]={";
         for(std::size_t n=0;n<count;++n) {
             const auto pc=instructions[n]->address;
@@ -939,17 +954,25 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         if(!emission)return false;
         ++llvm_memory_moves;
         llvm_narrow_memory_moves+=emission->narrow;
+        llvm_sse_memory_moves+=emission->uses_xmm;
         llvm_instruction_sites.push_back(pi.pc);
         // An interrupted group uses the ordinary instruction cases, including
         // its first instruction when the group guard cannot run it.
-        if(!llvm_memory_group_sites.contains(pi.pc)) {
+        const bool grouped=llvm_memory_group_sites.contains(pi.pc);
+        if(!grouped) {
             llvm_register_runs<<emission->ir;
-            llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol<<"(wr::U32*,const wr::FlatMem*);\n";
+            llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol<<"(wr::U32*,const wr::FlatMem*"
+                                      <<xmm_parameter(emission->uses_xmm)<<");\n";
             out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\nif("<<symbol
-               <<"(s.r.data(),&fm))wr::detail::rethrow_llvm_memory_fault();\n";
+               <<"(s.r.data(),&fm"<<xmm_argument(emission->uses_xmm)<<"))wr::detail::rethrow_llvm_memory_fault();\n";
             emit_fallthrough(out,pi);
-            out<<"#elif";
-        } else out<<"#if";
+        }
+        if(emission->uses_xmm) {
+            // Scalar SSE C++ fallback already uses checked Memory accesses.
+            if(!grouped)out<<"#else\n";
+            return !grouped;
+        }
+        out<<(grouped?"#if":"#elif");
         // Keep the host AV within a translator-enabled catch frame on clang-cl.
         out<<" defined(WIN2WIN_HW_FAULT_MEM) && defined(__clang__)\n"
            <<emission->bridged_cpp;
@@ -1178,6 +1201,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         for(const auto& [fname,fvec]:file_groups) {
             const auto memory_moves_before=llvm_memory_moves;
             const auto narrow_moves_before=llvm_narrow_memory_moves;
+            const auto sse_moves_before=llvm_sse_memory_moves;
             std::set<std::string> group_decls;
             std::set<Address> direct_callees;
             bool need_cpuid=false,need_fast_x87=false;
@@ -1287,13 +1311,15 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                 for(const auto callee:direct_callees)emit_slice_declaration(local_header,fn_symbols.at(callee));
                 const bool uses_llvm_memory=llvm_memory_moves!=memory_moves_before;
                 const bool uses_narrow_memory=llvm_narrow_memory_moves!=narrow_moves_before;
-                local_header<<llvm_bridge_header(uses_llvm_memory,uses_narrow_memory)<<llvm_register_declarations.view();
+                const bool uses_sse_memory=llvm_sse_memory_moves!=sse_moves_before;
+                local_header<<llvm_bridge_header(uses_llvm_memory,uses_narrow_memory,uses_sse_memory)
+                            <<llvm_register_declarations.view();
                 llvm_register_declarations.str({});
                 const auto range=unity_addresses.find(fname);
                 const auto module=range==unity_addresses.end()
                     ? std::filesystem::path(fname).stem().string()
                     : "llvm_range_"+std::to_string(range->second/unity_range_bytes);
-                append_llvm_module(module,uses_llvm_memory,uses_narrow_memory);
+                append_llvm_module(module,uses_llvm_memory,uses_narrow_memory,uses_sse_memory);
                 files[header_name]=local_header.str();
             }
             files[fname]=src.str();
@@ -1302,9 +1328,10 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         }
         if(project_options.llvm_register_runs && !stable_fn_groups) {
             std::string header="#pragma once\n";
-            header+=llvm_bridge_header(llvm_memory_moves!=0,llvm_narrow_memory_moves!=0);
+            header+=llvm_bridge_header(llvm_memory_moves!=0,llvm_narrow_memory_moves!=0,llvm_sse_memory_moves!=0);
             files["llvm_register_runs.hpp"]=header+llvm_register_declarations.str();
-            append_llvm_module("llvm_register_runs",llvm_memory_moves!=0,llvm_narrow_memory_moves!=0);
+            append_llvm_module("llvm_register_runs",llvm_memory_moves!=0,llvm_narrow_memory_moves!=0,
+                               llvm_sse_memory_moves!=0);
         }
         dispatch<<"#include \"functions.hpp\"\n";
         if(!fn_insns.empty()) {
@@ -1469,6 +1496,9 @@ endif()
             if(module.uses_narrow_memory)ir+=
                 "declare i64 @wr_llvm_memory_load_small(ptr, i32, i32) nounwind\n"
                 "declare i32 @wr_llvm_memory_store_small(ptr, i32, i32, i32) nounwind\n";
+            if(module.uses_sse_memory)ir+=
+                "declare i64 @wr_llvm_sse_load32(ptr, i32) nounwind\n"
+                "declare i32 @wr_llvm_sse_store32(ptr, i32, i32) nounwind\n";
             ir+=module.body;
             files[stem+".ll"]=std::move(ir);
             cmake<<" \""<<stem<<"\"";
@@ -1736,7 +1766,8 @@ endif()
         if(project_options.llvm_memory_moves)
             manifest<<",\"memory_moves\":"<<llvm_memory_moves<<",\"memory_groups\":"<<llvm_memory_groups
                     <<",\"mixed_memory_groups\":"<<llvm_mixed_memory_groups
-                    <<",\"narrow_memory_moves\":"<<llvm_narrow_memory_moves;
+                    <<",\"narrow_memory_moves\":"<<llvm_narrow_memory_moves
+                    <<",\"sse_memory_moves\":"<<llvm_sse_memory_moves;
         manifest<<",\"instruction_sites\":"
                 <<(duplicates.begin()-llvm_instruction_sites.begin())<<'}';
     }

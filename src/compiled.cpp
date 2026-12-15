@@ -29,18 +29,20 @@ thread_local std::exception_ptr llvm_memory_fault;
 
 // Use the normal guest-memory checks while keeping the IR frame nounwind.
 // A failing access transfers the original exception to its C++ caller.
-std::uint64_t memory_load(const FlatMem* memory,U32 address,U32 width) noexcept {
+template<class MemoryView>
+std::uint64_t memory_load(MemoryView& memory,U32 address,U32 width) noexcept {
     try {
-        return memory->load(address,width);
+        return memory.load(address,width);
     } catch(...) {
         llvm_memory_fault=std::current_exception();
         return std::uint64_t{1}<<32;
     }
 }
 
-U32 memory_store(const FlatMem* memory,U32 address,U32 value,U32 width) noexcept {
+template<class MemoryView>
+U32 memory_store(MemoryView& memory,U32 address,U32 value,U32 width) noexcept {
     try {
-        memory->store(address,value,width);
+        memory.store(address,value,width);
         return 0;
     } catch(...) {
         llvm_memory_fault=std::current_exception();
@@ -51,16 +53,25 @@ U32 memory_store(const FlatMem* memory,U32 address,U32 value,U32 width) noexcept
 } // namespace
 
 extern "C" std::uint64_t wr_llvm_memory_load32(const FlatMem* memory,U32 address) noexcept {
-    return memory_load(memory,address,32);
+    return memory_load(*memory,address,32);
 }
 extern "C" U32 wr_llvm_memory_store32(const FlatMem* memory,U32 address,U32 value) noexcept {
-    return memory_store(memory,address,value,32);
+    return memory_store(*memory,address,value,32);
 }
 extern "C" std::uint64_t wr_llvm_memory_load_small(const FlatMem* memory,U32 address,U32 width) noexcept {
-    return memory_load(memory,address,width);
+    return memory_load(*memory,address,width);
 }
 extern "C" U32 wr_llvm_memory_store_small(const FlatMem* memory,U32 address,U32 value,U32 width) noexcept {
-    return memory_store(memory,address,value,width);
+    return memory_store(*memory,address,value,width);
+}
+
+// MOVSS uses the same Memory path as the C++ SSE helpers, including for
+// unaligned and cross-page accesses in hardware-fault builds.
+extern "C" std::uint64_t wr_llvm_sse_load32(const FlatMem* memory,U32 address) noexcept {
+    return memory_load(memory->m,address,32);
+}
+extern "C" U32 wr_llvm_sse_store32(const FlatMem* memory,U32 address,U32 value) noexcept {
+    return memory_store(memory->m,address,value,32);
 }
 
 WIN2WIN_COLD_FAULT void rethrow_llvm_memory_fault() {

@@ -16,6 +16,9 @@ using x86_operands::Register;
 struct RunState {
     std::array<std::string,8> registers;
     std::array<bool,8> changed{};
+    std::array<std::string,8> xmm_registers;
+    std::array<bool,8> xmm_changed{};
+    bool uses_xmm{};
     std::string flags;
     U32 known_flags{},unknown_flags{};
     unsigned next_value{};
@@ -23,6 +26,15 @@ struct RunState {
 
 struct Run : RunState {
     std::ostringstream ir;
+
+    Emission function(std::string_view type,std::string_view symbol,std::string_view parameters,
+                      std::string_view xmm_parameter) const {
+        std::ostringstream result;
+        result<<"define "<<type<<" @"<<symbol<<'('<<parameters;
+        if(uses_xmm)result<<", "<<xmm_parameter;
+        result<<") nounwind {\nentry:\n"<<ir.view()<<"}\n";
+        return {std::move(result).str(),uses_xmm};
+    }
 
     std::string value(std::string_view instruction) {
         const auto name="%v"+std::to_string(next_value++);
@@ -36,6 +48,23 @@ struct Run : RunState {
 
     std::string address(unsigned index) {
         return value("getelementptr inbounds i32, ptr %regs, i32 "+std::to_string(index));
+    }
+
+    std::string xmm_address(unsigned index) {
+        return value("getelementptr inbounds <4 x i32>, ptr %xmm, i32 "+std::to_string(index));
+    }
+
+    const std::string& read_xmm(unsigned index) {
+        uses_xmm=true;
+        auto& reg=xmm_registers[index];
+        if(reg.empty())reg=value("load <4 x i32>, ptr "+xmm_address(index)+", align 16");
+        return reg;
+    }
+
+    void write_xmm(unsigned index,std::string data) {
+        uses_xmm=true;
+        xmm_registers[index]=std::move(data);
+        xmm_changed[index]=true;
     }
 
     std::string read(const ScalarOperand& operand) {
@@ -200,7 +229,41 @@ struct Run : RunState {
         write(move.destination,std::move(bits));
     }
 
+    std::string load_sse(const x86_operands::EffectiveAddress& source) {
+        const auto address=effective_address(source);
+        return value("call i64 @wr_llvm_sse_load32(ptr %memory, i32 "+address+")");
+    }
+
+    std::string store_sse(const x86_operands::EffectiveAddress& destination,unsigned source) {
+        const auto address=effective_address(destination);
+        const auto bits=value("extractelement <4 x i32> "+read_xmm(source)+", i32 0");
+        return value("call i32 @wr_llvm_sse_store32(ptr %memory, i32 "+address+", i32 "+bits+")");
+    }
+
+    void write_loaded_xmm(unsigned destination,const std::string& result) {
+        const auto bits=value("trunc i64 "+result+" to i32");
+        write_xmm(destination,value("insertelement <4 x i32> zeroinitializer, i32 "+bits+", i32 0"));
+    }
+
+    bool move_xmm(const lift_sse_move::Operation& operation) {
+        using lift_sse_move::Kind;
+        const auto* move=std::get_if<lift_sse_move::RegisterMove>(&operation.operands);
+        if(!move)return false;
+        const auto source=read_xmm(move->source);
+        if(operation.kind==Kind::scalar_single || operation.kind==Kind::scalar_double) {
+            const auto lanes=operation.kind==Kind::scalar_single?"<i32 4, i32 1, i32 2, i32 3>"
+                                                               :"<i32 4, i32 5, i32 2, i32 3>";
+            write_xmm(move->destination,
+                value("shufflevector <4 x i32> "+read_xmm(move->destination)+", <4 x i32> "+source+
+                      ", <4 x i32> "+lanes));
+        } else {
+            write_xmm(move->destination,source);
+        }
+        return true;
+    }
+
     bool instruction(const lift_instruction::LoweredInstruction& operation) {
+        if(operation.sse_move)return move_xmm(*operation.sse_move);
         if(operation.bit_operation) {
             const auto* scalar_shift=std::get_if<lift_bit_operations::Shift>(&*operation.bit_operation);
             return scalar_shift && shift(*scalar_shift);
@@ -327,6 +390,11 @@ struct Run : RunState {
             const auto ptr=address(reg);
             ir<<"  store i32 "<<registers[reg]<<", ptr "<<ptr<<", align 4\n";
         }
+        for(unsigned reg=0;reg<xmm_registers.size();++reg) {
+            if(!xmm_changed[reg])continue;
+            const auto ptr=xmm_address(reg);
+            ir<<"  store <4 x i32> "<<xmm_registers[reg]<<", ptr "<<ptr<<", align 16\n";
+        }
         if(!flags.empty())ir<<"  store i32 "<<flags<<", ptr %flags, align 4\n";
         if(known_flags || unknown_flags) {
             const auto tracking=value("icmp ne ptr %defined, null");
@@ -341,6 +409,12 @@ struct Run : RunState {
         ir<<"  ret "<<result<<'\n';
     }
 };
+
+constexpr auto register_parameters="ptr noalias nonnull align 4 %regs, ptr noalias nonnull align 4 %flags, "
+                                   "ptr noalias align 4 %defined";
+constexpr auto memory_move_parameters="ptr nonnull align 4 %regs, ptr nonnull %memory";
+constexpr auto memory_run_parameters="ptr nonnull align 4 %regs, ptr nonnull %memory, "
+                                     "ptr nonnull align 4 %flags, ptr align 4 %defined";
 
 std::optional<lift_scalar_transfer::Move> flat_memory_move(const Instruction& instruction) {
     const auto mnemonic=instruction.decoded.mnemonic;
@@ -360,6 +434,18 @@ std::optional<lift_scalar_transfer::Move> flat_memory_move(const Instruction& in
     return *move;
 }
 
+std::optional<lift_sse_move::Operation> flat_movss(const Instruction& instruction) {
+    if(instruction.flow!=Flow::normal || instruction.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVSS)
+        return std::nullopt;
+    const auto move=lift_sse_move::lower(instruction);
+    if(!move)return std::nullopt;
+    const auto* load=std::get_if<lift_sse_move::MemoryLoad>(&move->operands);
+    const auto* store=std::get_if<lift_sse_move::MemoryStore>(&move->operands);
+    if(load && load->source.segment==x86_operands::SegmentOverride::none)return move;
+    if(store && store->destination.segment==x86_operands::SegmentOverride::none)return move;
+    return std::nullopt;
+}
+
 void emit_memory_status(Run& run,const std::string& failed,std::size_t index) {
     const auto number=std::to_string(index+1);
     run.ir<<"  br i1 "<<failed<<", label %fault."<<number<<", label %access."<<number
@@ -370,28 +456,21 @@ void emit_memory_status(Run& run,const std::string& failed,std::size_t index) {
 
 } // namespace
 
-std::optional<std::string> emit(std::string_view symbol,std::span<const Instruction* const> instructions) {
+std::optional<Emission> emit(std::string_view symbol,std::span<const Instruction* const> instructions) {
     Run run;
-    run.ir<<"define void @"<<symbol
-          <<"(ptr noalias nonnull align 4 %regs, ptr noalias nonnull align 4 %flags, "
-            "ptr noalias align 4 %defined) nounwind {\nentry:\n";
     for(const auto* instruction:instructions) {
         const auto lowered=lift_instruction::lower(*instruction,false);
         if(!run.instruction(lowered))return std::nullopt;
     }
     run.finish();
-    run.ir<<"}\n";
-    return std::move(run.ir).str();
+    return run.function("void",symbol,register_parameters,"ptr noalias nonnull align 16 %xmm");
 }
 
-std::optional<std::string> emit_branch(std::string_view symbol,const Instruction& compare,
+std::optional<Emission> emit_branch(std::string_view symbol,const Instruction& compare,
                                        const lift_instruction::BranchCondition& branch,
                                        std::span<const Instruction* const> taken,
                                        std::span<const Instruction* const> fallthrough) {
     Run run;
-    run.ir<<"define i32 @"<<symbol
-          <<"(ptr noalias nonnull align 4 %regs, ptr noalias nonnull align 4 %flags, "
-            "ptr noalias align 4 %defined) nounwind {\nentry:\n";
     const auto predicate=run.predicate(compare,branch);
     if(!predicate)return std::nullopt;
     run.ir<<"  br i1 "<<*predicate<<", label %taken, label %fallthrough\n";
@@ -401,6 +480,8 @@ std::optional<std::string> emit_branch(std::string_view symbol,const Instruction
         run.ir<<name<<":\n";
         run.registers=entry_registers;
         run.changed.fill(false);
+        run.xmm_registers.fill({});
+        run.xmm_changed.fill(false);
         run.flags.clear();
         run.known_flags=0;
         run.unknown_flags=0;
@@ -413,18 +494,32 @@ std::optional<std::string> emit_branch(std::string_view symbol,const Instruction
     };
     if(!emit_arm(taken,"taken","i32 1") || !emit_arm(fallthrough,"fallthrough","i32 0"))
         return std::nullopt;
-    run.ir<<"}\n";
-    return std::move(run.ir).str();
+    return run.function("i32",symbol,register_parameters,"ptr noalias nonnull align 16 %xmm");
 }
 
 std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const Instruction& instruction) {
     const auto move=flat_memory_move(instruction);
-    if(!move)return std::nullopt;
+    Run run;
+    if(!move) {
+        const auto movss=flat_movss(instruction);
+        if(!movss)return std::nullopt;
+        if(const auto* load=std::get_if<lift_sse_move::MemoryLoad>(&movss->operands)) {
+            const auto result=run.load_sse(load->source);
+            const auto failed=run.value("icmp uge i64 "+result+", 4294967296");
+            run.ir<<"  br i1 "<<failed<<", label %fault, label %loaded\nfault:\n  ret i32 1\nloaded:\n";
+            run.write_loaded_xmm(load->destination,result);
+            run.finish({},"i32 0");
+        } else {
+            const auto& store=std::get<lift_sse_move::MemoryStore>(movss->operands);
+            const auto status=run.store_sse(store.destination,store.source);
+            run.ir<<"  ret i32 "<<status<<'\n';
+        }
+        return MemoryMoveEmission{run.function("i32",symbol,memory_move_parameters,"ptr nonnull align 16 %xmm"),
+                                  {},false};
+    }
     const auto* src=std::get_if<lift_operands::MemoryOperand>(&move->source);
     const auto& memory=src?*src:std::get<lift_operands::MemoryOperand>(move->destination);
 
-    Run run;
-    run.ir<<"define i32 @"<<symbol<<"(ptr nonnull align 4 %regs, ptr nonnull %memory) nounwind {\nentry:\n";
     const auto cpp_address=lift_operands::render_address(memory.address,lift_operands::AddressUse::memory_access);
     const bool narrow=memory.width!=32;
     const auto cpp_width=narrow?","+std::to_string(memory.width):std::string{};
@@ -449,19 +544,28 @@ std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const
         cpp=narrow?"wr::detail::store_small_with_fault_bridge(fm,":"wr::detail::store32_with_fault_bridge(fm,";
         cpp+=cpp_address+","+lift_operands::render_read(move->source)+cpp_width+");";
     }
-    run.ir<<"}\n";
-    return MemoryMoveEmission{std::move(run.ir).str(),std::move(cpp),narrow};
+    return MemoryMoveEmission{run.function("i32",symbol,memory_move_parameters,{}),std::move(cpp),narrow};
 }
 
 std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
                                                 std::span<const Instruction* const> instructions) {
     Run run;
-    run.ir<<"define i32 @"<<symbol
-          <<"(ptr nonnull align 4 %regs, ptr nonnull %memory, ptr nonnull align 4 %flags, "
-            "ptr align 4 %defined) nounwind {\nentry:\n";
     std::size_t count=0,memory_count=0;
     for(const auto* instruction:instructions) {
         if(instruction->flow!=Flow::normal)break;
+        if(const auto movss=flat_movss(*instruction)) {
+            ++memory_count;
+            if(const auto* load=std::get_if<lift_sse_move::MemoryLoad>(&movss->operands)) {
+                const auto result=run.load_sse(load->source);
+                emit_memory_status(run,run.value("icmp uge i64 "+result+", 4294967296"),count++);
+                run.write_loaded_xmm(load->destination,result);
+                continue;
+            }
+            const auto& store=std::get<lift_sse_move::MemoryStore>(movss->operands);
+            const auto status=run.store_sse(store.destination,store.source);
+            emit_memory_status(run,run.value("icmp ne i32 "+status+", 0"),count++);
+            break;
+        }
         const auto move=flat_memory_move(*instruction);
         if(!move) {
             const auto lowered=lift_instruction::lower(*instruction,false);
@@ -489,8 +593,8 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
     }
     if(count<2 || !memory_count)return std::nullopt;
     run.finish({},"i32 0");
-    run.ir<<"}\n";
-    return MemoryRunEmission{std::move(run.ir).str(),count,memory_count};
+    return MemoryRunEmission{run.function("i32",symbol,memory_run_parameters,"ptr nonnull align 16 %xmm"),
+                             count,memory_count};
 }
 
 } // namespace wr::lift_llvm_registers

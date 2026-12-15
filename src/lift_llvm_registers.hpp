@@ -6,24 +6,26 @@ namespace wr::lift_instruction { struct BranchCondition; }
 
 namespace wr::lift_llvm_registers {
 
-std::optional<std::string> emit(std::string_view symbol,std::span<const Instruction* const> instructions);
+struct Emission {
+    std::string ir;
+    bool uses_xmm{};
+};
+std::optional<Emission> emit(std::string_view symbol,std::span<const Instruction* const> instructions);
 
 // The caller proves both paths overwrite the comparison flags within the slice.
-std::optional<std::string> emit_branch(std::string_view symbol,const Instruction& compare,
+std::optional<Emission> emit_branch(std::string_view symbol,const Instruction& compare,
                                        const lift_instruction::BranchCondition& branch,
                                        std::span<const Instruction* const> taken,
                                        std::span<const Instruction* const> fallthrough);
 
 // Returns a status before the caller advances the guest instruction pointer.
-struct MemoryMoveEmission {
-    std::string ir;
+struct MemoryMoveEmission : Emission {
     std::string bridged_cpp;
     bool narrow{};
 };
 std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const Instruction& instruction);
 
-struct MemoryRunEmission {
-    std::string ir;
+struct MemoryRunEmission : Emission {
     std::size_t instruction_count{};
     std::size_t memory_count{};
 };

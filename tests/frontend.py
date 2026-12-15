@@ -2228,6 +2228,38 @@ class Frontend(unittest.TestCase):
         self.assertIn('wr::detail::store_small_with_fault_bridge', source)
         self.assertIn('wr::segment_address', source)
 
+    def test_llvm_sse_moves_keep_lane_and_memory_rules(self):
+        # movaps xmm1,xmm0; movss xmm2,xmm1; movss xmm3,[ecx];
+        # movss [edx],xmm3; movaps xmm0,[ecx]; movss xmm0,fs:[ecx]; ret
+        code = bytes.fromhex('0f28c8 f30f10d1 f30f1019 f30f111a 0f2801 64f30f1001 c3')
+        code = code.ljust(0x20, b'\xcc') + bytes.fromhex('f30f1001 c3').ljust(0x10, b'\xcc')
+        # movsd xmm0,xmm1; movaps xmm2,xmm0; ret
+        code += bytes.fromhex('f20f10c1 0f28d0 c3').ljust(0x10, b'\xcc')
+        # Two SSE register moves on separate branch paths that both replace flags.
+        image = make_pe(code + bytes.fromhex('83f800 7409 0f28c1 29c9 c3 cccccc f20f10c2 29d2 c3'))
+        project = self.path / 'llvm_sse_moves'
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves',
+                    '--seed', '0x401020', '--seed', '0x401030', '--seed', '0x401040')
+        manifest = json.loads((project / 'manifest.json').read_text(encoding='utf-8'))
+        self.assertEqual(manifest['llvm_register_runs']['sse_memory_moves'], 3)
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertIn('define i32 @wr_llvm_memory_run_L_401000', ir)
+        self.assertIn('define i32 @wr_llvm_move_L_401020', ir)
+        self.assertIn('define void @wr_llvm_run_L_401030', ir)
+        self.assertRegex(ir, r'define i32 @wr_llvm_branch_L_401040\([^\n]+%xmm\)')
+        self.assertIn('call i64 @wr_llvm_sse_load32', ir)
+        self.assertIn('call i32 @wr_llvm_sse_store32', ir)
+        self.assertIn('insertelement <4 x i32> zeroinitializer', ir)
+        self.assertIn('<i32 4, i32 1, i32 2, i32 3>', ir)
+        self.assertIn('<i32 4, i32 5, i32 2, i32 3>', ir)
+        self.assertNotIn('@wr_llvm_move_L_40100f', ir)
+        self.assertNotIn('@wr_llvm_move_L_401012', ir)
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('s.fp.bytes.data()+wr::xmm_offset(0)', source)
+        self.assertIn('wr::sse_mem_load128(m,', source)
+        self.assertIn('wr::segment_address', source)
+
     def test_llvm_memory_run_keeps_register_and_flag_prefix(self):
         # mov eax,[ecx]; add eax,1; mov ebx,[eax]; mov [edx],ebx; ret
         image = make_pe(bytes.fromhex('8b01 83c001 8b18 891a c3'))
