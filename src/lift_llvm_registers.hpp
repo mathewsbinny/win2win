@@ -24,6 +24,7 @@ std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const
 struct MemoryRunEmission {
     std::string ir;
     std::size_t instruction_count{};
+    std::size_t memory_count{};
 };
 
 // The generated function returns zero on success or a one-based fault index.

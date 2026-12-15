@@ -387,9 +387,9 @@ Add `--experimental-llvm-memory-moves` to test 32-bit flat-memory
 normal guest-memory checks and returns fault status to the C++ dispatcher
 before it advances the guest PC or retires the instruction. The clang-cl C++
 fallback for these moves uses the same bridge in hardware-fault builds.
-Consecutive moves can share one guarded LLVM run. A fault publishes the
-completed prefix and refunds budget for the instructions it did not
-attempt. Runs end at a store so the next instruction checks any changed
+Memory moves and supported register operations can share one guarded LLVM
+run. A fault publishes the completed prefix, including its register and
+flag updates, and refunds budget for instructions that did not run. Runs end at a store so the next instruction checks any changed
 executable bytes. Segment-relative moves use the existing C++ path.
 
 Keep MSVC-specific PGO options off for the Clang comparison. Use identical

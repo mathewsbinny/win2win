@@ -12,13 +12,16 @@ using lift_operands::ScalarOperand;
 using lift_scalar_alu::Operation;
 using x86_operands::Register;
 
-struct Run {
-    std::ostringstream ir;
+struct RunState {
     std::array<std::string,8> registers;
     std::array<bool,8> changed{};
     std::string flags;
     U32 known_flags{},unknown_flags{};
     unsigned next_value{};
+};
+
+struct Run : RunState {
+    std::ostringstream ir;
 
     std::string value(std::string_view instruction) {
         const auto name="%v"+std::to_string(next_value++);
@@ -206,6 +209,16 @@ struct Run {
         return !alu->destination || write(*alu->destination,result);
     }
 
+    // A failed lowering must leave the already emitted prefix intact.
+    bool append_register_instruction(const lift_instruction::LoweredInstruction& lowered) {
+        Run candidate;
+        static_cast<RunState&>(candidate)=*this;
+        if(!candidate.instruction(lowered))return false;
+        ir<<candidate.ir.view();
+        static_cast<RunState&>(*this)=std::move(candidate);
+        return true;
+    }
+
     std::optional<std::string> predicate(const Instruction& compare,
                                          const lift_instruction::BranchCondition& branch) {
         using lift_instruction::BranchPredicate;
@@ -375,11 +388,21 @@ std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const
 std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
                                                 std::span<const Instruction* const> instructions) {
     Run run;
-    run.ir<<"define i32 @"<<symbol<<"(ptr nonnull align 4 %regs, ptr nonnull %memory) nounwind {\nentry:\n";
-    std::size_t count=0;
+    run.ir<<"define i32 @"<<symbol
+          <<"(ptr nonnull align 4 %regs, ptr nonnull %memory, ptr nonnull align 4 %flags, "
+            "ptr align 4 %defined) nounwind {\nentry:\n";
+    std::size_t count=0,memory_count=0;
     for(const auto* instruction:instructions) {
+        if(instruction->flow!=Flow::normal)break;
         const auto move=flat_memory_move(*instruction);
-        if(!move)break;
+        if(!move) {
+            const auto lowered=lift_instruction::lower(*instruction,false);
+            if(lowered.may_fault || lowered.needs_full_cpu || !run.append_register_instruction(lowered))
+                break;
+            ++count;
+            continue;
+        }
+        ++memory_count;
         if(const auto* src=std::get_if<lift_operands::MemoryOperand>(&move->source)) {
             const auto address=run.effective_address(src->address);
             const auto result=run.value("call i64 @wr_llvm_memory_load32(ptr %memory, i32 "+address+")");
@@ -398,10 +421,10 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
             break;
         }
     }
-    if(count<2)return std::nullopt;
+    if(count<2 || !memory_count)return std::nullopt;
     run.finish({},"i32 0");
     run.ir<<"}\n";
-    return MemoryRunEmission{std::move(run.ir).str(),count};
+    return MemoryRunEmission{std::move(run.ir).str(),count,memory_count};
 }
 
 } // namespace wr::lift_llvm_registers

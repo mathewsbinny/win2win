@@ -676,7 +676,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
            <<"if(completed==limit)return;"<<(contains(last.next)?"goto "+label_name(last.next)+";":"return;")<<"}\n";
     };
     std::ostringstream llvm_register_runs,llvm_register_declarations;
-    std::size_t llvm_straight_groups=0,llvm_branch_groups=0,llvm_memory_moves=0,llvm_memory_groups=0;
+    std::size_t llvm_straight_groups=0,llvm_branch_groups=0,llvm_memory_moves=0;
+    std::size_t llvm_memory_groups=0,llvm_mixed_memory_groups=0;
     std::set<Address> llvm_memory_group_interiors;
     std::vector<Address> llvm_instruction_sites;
     const auto emit_llvm_register_run=[&](std::ostream& out,std::size_t begin,std::size_t end,
@@ -848,29 +849,37 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     const auto emit_llvm_memory_run=[&](std::ostream& out,std::size_t begin,std::size_t size,
                                         const auto& instruction_at,const auto& contains) {
         const auto& first=instruction_at(begin);
-        if(!project_options.llvm_memory_moves || !first.may_fault ||
-           llvm_memory_group_interiors.contains(first.pc))return;
+        if(!project_options.llvm_memory_moves || llvm_memory_group_interiors.contains(first.pc))return;
         std::array<const Instruction*,8> instructions{};
         std::size_t available=0;
+        bool has_access=false;
         for(std::size_t n=begin;n<size && available<instructions.size();++n) {
             const auto& next=instruction_at(n);
-            if(next.unsupported || next.needs_full_cpu || !next.may_fault || next.flow!=Flow::normal)break;
+            if(next.unsupported || next.needs_full_cpu || next.flow!=Flow::normal)break;
             if(n!=begin && (next.pc!=instruction_at(n-1).next || graph.blocks.contains(next.pc)))break;
-            instructions[available++]=&graph.instructions.at(next.pc);
+            const auto& instruction=graph.instructions.at(next.pc);
+            if(next.may_fault && instruction.decoded.mnemonic!=ZYDIS_MNEMONIC_MOV)break;
+            has_access|=next.may_fault;
+            instructions[available++]=&instruction;
         }
-        if(available<2)return;
+        if(available<2 || !has_access)return;
         const auto symbol="wr_llvm_memory_run_"+label_name(first.pc);
         const auto emission=lift_llvm_registers::emit_memory_run(symbol,std::span(instructions).first(available));
         if(!emission)return;
         ++llvm_memory_groups;
         const auto count=emission->instruction_count;
+        llvm_mixed_memory_groups+=emission->memory_count!=count;
         llvm_register_runs<<emission->ir;
-        llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol<<"(wr::U32*,const wr::FlatMem*);\n";
+        llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol
+                                  <<"(wr::U32*,const wr::FlatMem*,wr::U32*,wr::U32*);\n";
         out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\n";
         begin_group(out,count);
-        out<<"if(const auto fault="<<symbol<<"(s.r.data(),&fm)){\nstatic constexpr wr::U32 pcs[]={";
+        out<<"if(const auto fault="<<symbol
+           <<"(s.r.data(),&fm,&s.flags,wr::track_defined_flags?&s.defined_flags:nullptr)){\n"
+           <<"static constexpr wr::U32 pcs[]={";
         for(std::size_t n=0;n<count;++n) {
             const auto pc=instructions[n]->address;
+            llvm_instruction_sites.push_back(pc);
             if(n) {
                 out<<',';
                 llvm_memory_group_interiors.insert(pc);
@@ -948,8 +957,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         if(project_options.guest_symbols)
             slice.guest_cases.push_back({pi.pc,slice.host_symbol,std::size_t(out.tellp())});
         emit_case_header(out,pi.pc,index,slice.byte_table,record,slice.local_labels.contains(pi.pc),slice.single_case);
-        emit_straight_run(out,index,size,instruction_at,contains);
         emit_llvm_memory_run(out,index,size,instruction_at,contains);
+        emit_straight_run(out,index,size,instruction_at,contains);
         emit_flags_across_branch(out,index,size,instruction_at,contains);
         if(pi.unsupported)return false;
         if(pi.condition)
@@ -1618,7 +1627,8 @@ endif()
         manifest<<",\"llvm_register_runs\":{\"straight_groups\":"<<llvm_straight_groups
                 <<",\"branch_groups\":"<<llvm_branch_groups;
         if(project_options.llvm_memory_moves)
-            manifest<<",\"memory_moves\":"<<llvm_memory_moves<<",\"memory_groups\":"<<llvm_memory_groups;
+            manifest<<",\"memory_moves\":"<<llvm_memory_moves<<",\"memory_groups\":"<<llvm_memory_groups
+                    <<",\"mixed_memory_groups\":"<<llvm_mixed_memory_groups;
         manifest<<",\"instruction_sites\":"
                 <<(duplicates.begin()-llvm_instruction_sites.begin())<<'}';
     }

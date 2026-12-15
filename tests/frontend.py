@@ -2063,6 +2063,20 @@ class Frontend(unittest.TestCase):
         self.assertIn('wr::detail::store32_with_fault_bridge(fm,', source)
         self.assertIn('s.eip=0x401002u;', source)
 
+    def test_llvm_memory_run_keeps_register_and_flag_prefix(self):
+        # mov eax,[ecx]; add eax,1; mov ebx,[eax]; mov [edx],ebx; ret
+        image = make_pe(bytes.fromhex('8b01 83c001 8b18 891a c3'))
+        project = self.path / 'llvm_memory_flag_prefix'
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves')
+        manifest = json.loads((project / 'manifest.json').read_text(encoding='utf-8'))
+        self.assertEqual(manifest['llvm_register_runs']['mixed_memory_groups'], 1)
+        self.assertEqual(manifest['llvm_register_runs']['instruction_sites'], 4)
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        fault = ir.split('fault.3:', 1)[1].split('access.3:', 1)[0]
+        self.assertIn('ptr %flags', fault)
+        self.assertIn('ret i32 3', fault)
+
     def test_llvm_memory_run_stops_at_a_store(self):
         # Two loads, a store, then another load. The store can modify that load.
         image = make_pe(bytes.fromhex('8b01 8b11 8910 8b19 c3'))
