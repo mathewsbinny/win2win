@@ -62,7 +62,7 @@ and accounts for the execution budget precisely when a slice stops.
 
 ## Win32 source reconstruction
 
-The separate 98,358-row x86 source index has **14,204 byte-verified function
+The separate 98,358-row x86 source index has **14,205 byte-verified function
 bodies**. A bounded BFBC2 startup checkpoint verified behavior for **2,989 of
 2,989 non-null C++ initializer slots** in order. The standalone x86 menu,
 playable level, and whole-game PE identity remain separate open milestones.
@@ -174,10 +174,16 @@ the ledger preserves all 14,203 earlier entries. A separate native Win32
 fixture checked the reserve, commit, zero-fill, block links, and release
 in ten fresh processes.
 
-The refill batch verified 74 pinned boundaries and 71 edge records. All
-six full-graph fingerprints matched and all 22 Verification Mode tests
-passed. The caller's free-list pop, block initialization, and return
-remain to be verified.
+The refill batch verified 74 pinned boundaries and 71 edge records. The
+allocator at `0x0041a150` then matched the free-list pop, previous TLS
+restoration, and size-class lock release through the CRT zeroing call.
+After the modeled 180-byte zeroing, the final return matched EAX, the
+preserved registers, and the 12-byte stack cleanup at `0x0041a602`.
+The returned pointer was `0x43fe00c0` in the retained address layout.
+The complete 278-byte allocator body matched with zero base relocations
+and is admitted in the body ledger. Both tail comparisons preserved
+all six graph fingerprints and passed all 22 Verification Mode tests.
+The enclosing owner's initialization and subsequent startup remain open.
 
 ## Checkpoint history and next build
 
