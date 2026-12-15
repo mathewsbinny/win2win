@@ -60,7 +60,12 @@ verification gate.
   arithmetic, including signed integer memory operands. FSQRT inlines
   positive normal powers of four and delegates other values to native x87.
   FNOP uses the native waiting path so pending exceptions reach the correct
-  instruction boundary.
+  instruction boundary. Eleven matched runs of an authored x87 microbenchmark
+  compared 300,000 operations per sample. Median FCHS cost was 245.0 ns
+  through the native wrapper and 10.0 ns on the inline path. Exact-integer
+  FADD measured 245.4 ns and 25.5 ns. The compared guest x87 state matched at
+  the end of each run. Stack representation and mixed-workload performance
+  still need separate measurement.
 
 - Optional API lock timing reports contention at serialized multithreaded
   dispatch by thunk. The timing starts before waiting and excludes time
@@ -373,6 +378,9 @@ that catalog still builds the guest runtime. Cross-builds without an
 emulator query the linked runtime. Disabling DirectInput 8 removes its source, host DLL dependency,
 and guest registrations. The enabled catalog stays byte-identical.
 Snapshot image identity distinguishes Windows builds with the module disabled.
+An authored PE32 and its x64 translation matched all 96 DirectInput
+observations. The separate snapshot probe restored snapshots within
+each configuration and rejected transfers between configurations.
 Size and performance work should use a common generated input and record
 executable sections, object rebuild counts, and native compile time.
 The verification and indirect dispatch caches have bounded storage. Future
@@ -389,13 +397,13 @@ outstanding requirement.
 | Finding | Status | Current evidence and remaining work |
 | --- | --- | --- |
 | Monolithic runtime and compiler coupling | Partial | The CLI links the compiler core and import catalog. CI verifies that all six optional modules can be omitted together. Catalog generation still builds the guest runtime, and the other dependencies require review. |
-| x64 host requirement | Open | The native build requires x64. A portable floating-point backend and ARM64 validation remain future work. |
-| Oversized implementation files | Partial | Process loading, threads, snapshots, and memory regions have separate owners. Heuristic seed scanning and protected trial decoding also have a dedicated compiler unit. Core analysis, lifting, and API implementation still have large concentrations. |
-| Text-based instruction lifting | Partial | Instructions carry state and fault effects, and source positions come from emission. C++ lowering still uses source strings. |
-| Duplicate emission paths | Partial | Page and function emission share label selection, instruction case and guard output, and branch and fixed successors. Mode-specific call and dispatch paths remain separate. |
+| x64 host requirement | Open | CMake checks the compiler's target and rejects x86 and ARM64EC. Native ARM64 still needs portable x87/SSE state handling, host fault-context support, and execution validation. |
+| Oversized implementation files | Partial | Process loading, threads, snapshots, and memory regions have separate owners. Heuristic seed scanning and protected trial decoding also have a dedicated compiler unit. Project publication and refresh now own their index validation and transaction separately from instruction emission. Analysis, opcode lowering, and API implementation still have large concentrations. |
+| Text-based instruction lifting | Partial | Conditional lowering carries typed predicates and counter widths. Source positions come from emission, and broader opcode lowering still uses C++ strings. |
+| Duplicate emission paths | Partial | Page and function emission share the slice dispatch loop and single-step wrapper, with separate lookup policies. Remaining overlap includes per-case assembly, slice setup, and common parts of call completion. |
 | Per-site and per-function generated TLS | Addressed | Indirect dispatch uses one bounded thread-local cache at the dispatcher. The frontend checks the emitted storage count. Guard bookkeeping uses shared runtime support. |
 | Fast x87 precision and cost | Partial | Verified inline paths preserve extended values and use native helpers for the remaining cases. Stack representation and performance work remain open. |
-| Hardware-fault unwind cost | Partial | Matched MSVC fixture builds quantify code and exception-directory growth. The arena translator now attributes nested and concurrent faults correctly and restores the prior thread handler. Generated BFBC2 runtime cost remains unmeasured. |
+| Hardware-fault unwind cost | Partial | Matched MSVC fixture builds quantify code and exception-directory growth. The arena translator now attributes nested and concurrent faults correctly and restores the prior thread handler. On the authored stack-guard fixture, 12 launch-inclusive samples per mode had overlapping ranges and identical output. Generated BFBC2 runtime cost remains unmeasured. |
 | Unbounded retired pages | Addressed | Flat arena retirement waits for existing views to leave and then reclaims pages. Runtime tests exercise held views, concurrent access, release, and recommit. |
 | API mutex contention | Partial | The timing fixture observes a contended thunk. The callback handoff fixture proves workers can enter a thunk and preserves callback state across that handoff. BFBC2 workload profiling remains open. |
 | Cross-boundary TLS and exceptions | Partial | Focused fixtures cover startup TLS, late activation and existing-worker detach, explicit lifted DLL unload and reload, and bounded guest unwind. Quiescent checkpoints preserve active lifted DLL references, dependencies, and main-thread static TLS. Quiescent checkpoints also preserve active main-thread FLS. Vectored software exception delivery, nested vectored raises, and integer and control context edits have native fixture coverage. Quiescent checkpoints preserve vectored handler order and handles. Software exception continuations apply verified x87 and SSE context edits. Guest read, write, and execute access violations and integer division faults support retry and redirected continuation on primary and worker threads. MSVC Win64 builds deliver and resume verified SSE arithmetic faults. Deferred x87 faults resume at the waiting instruction or an edited continuation. Worker checkpoints, in-flight FLS cleanup, frame-handler nesting, SIMD fault delivery on other hosts, faults in API callbacks, checkpoints during active exception dispatch, and debug and XSTATE groups remain open. |
@@ -409,7 +417,7 @@ outstanding requirement.
 | Generated build weight | Partial | Compact guard, unity-size, and seed refresh measurements are recorded in the boundary audit. The matched checkpoint baseline and Aurora comparison remain open. |
 | MSVC sanitizer configuration | Addressed | CMake enables MSVC AddressSanitizer through the shared sanitizer option. Release ASan runs the verification suite. |
 | API coverage outside BFBC2 | Out of scope | The second full target was removed from this audit. |
-| Unicorn differential blind spots | Partial | Native x86 replay and boundary fixtures cover selected CPU, ABI, and lifecycle paths. A pure-function oracle alone leaves API and concurrency behavior open. |
+| Unicorn differential blind spots | Partial | Native x86 replay and boundary fixtures cover selected CPU, ABI, and lifecycle paths. The opt-in Unicorn check matches supported first read and write faults by access, address, and instruction. Fetch faults, API state, and concurrency still need separate evidence. |
 | Dirty local main and branch drift | Out of scope | Local checkout reconciliation was removed from this audit. |
 
 ## Priorities for the next passes
