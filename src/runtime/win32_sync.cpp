@@ -454,11 +454,13 @@ U32 wait_objects(Process& process,std::span<const U32> tokens,bool wait_all,bool
     for(std::size_t index=0;index<tokens.size();++index) {
         auto& object=objects[index];
         if(!resolve_wait_object(process,tokens[index],object,allow_pseudo))return finish(wait_failed);
-        const auto identity=object.identity();
-        if(!seen_tokens.insert(tokens[index]).second ||
-           (identity && !seen_objects.insert(identity).second)) {
-            process.set_error(87);
-            return finish(wait_failed);
+        if(wait_all) {
+            const auto identity=object.identity();
+            if(!seen_tokens.insert(tokens[index]).second ||
+               (identity && !seen_objects.insert(identity).second)) {
+                process.set_error(87);
+                return finish(wait_failed);
+            }
         }
     }
     const auto limit=process.options.wait_budget_ms;
@@ -521,18 +523,21 @@ U32 co_wait_for_handles(Process& process) {
     const auto handles=arg(process,3), index=arg(process,4);
     if(!index || (!handles && count) || count>max_wait_handles || (flags&~(wait_all|alertable|dispatch_calls)))
         return invalid;
-    if(!count)return no_sync;
     process.memory.check(index,4,Memory::Write);
+    if(!count) {
+        process.memory.store(index,0,32);
+        return no_sync;
+    }
     std::array<U32,max_wait_handles> tokens{};
     const auto active=std::span(tokens).first(count);
     process.memory.copy_out(handles,std::span(reinterpret_cast<std::uint8_t*>(active.data()),active.size_bytes()));
     const auto complete=[&process,index](U32 result) {
+        process.memory.store(index,result,32);
         if(result==wait_timeout)return pending;
         if(result==wait_failed) {
             const auto error=process.last_error;
             return error?0x80070000u|(error&0xffffu):0x80004005u;
         }
-        process.memory.store(index,result,32);
         return 0u;
     };
     return wait_objects(process,active,(flags&wait_all)!=0,(flags&alertable)!=0,

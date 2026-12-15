@@ -2008,7 +2008,13 @@ try{
 
         p.memory.store(handles,first,32);
         p.memory.store(handles+4,first,32);
-        CHECK(call(p,"WaitForMultipleObjects",{2,handles,0,0})==0xffffffffu && p.last_error==87);
+        CHECK(call(p,"SetEvent",{first})==1);
+        call(p,"SetLastError",{0x1234});
+        CHECK(call(p,"WaitForMultipleObjects",{2,handles,0,0})==0 && p.last_error==0x1234);
+        CHECK(call(p,"WaitForSingleObject",{first,0})==258);
+        CHECK(call(p,"SetEvent",{first})==1);
+        CHECK(call(p,"WaitForMultipleObjects",{2,handles,1,0})==0xffffffffu && p.last_error==87);
+        CHECK(call(p,"WaitForSingleObject",{first,0})==0);
         const auto current_thread=call(p,"GetCurrentThread");
         const auto current_process=call(p,"GetCurrentProcess");
         CHECK(call(p,"WaitForSingleObject",{current_thread,0})==258);

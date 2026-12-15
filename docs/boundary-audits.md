@@ -26,6 +26,19 @@ resource readback across copy, map, and unmap operations. The `wsprintfA`
 and VC80 `sscanf` fixtures compare stack cleanup and output with native PE32.
 Some fixtures require a compatible audio endpoint or the VC80 redistributable.
 
+## Synchronization wait state
+
+The optional Windows `wait_alias_program` conformance test compares
+native PE32 with cooperative and multithreaded Win2Win. Wait-any
+accepts repeated handles and aliases, returns the first ready slot,
+and consumes an auto-reset event once. Wait-all rejects repeated
+objects with error 87 before consuming any signal. The fixture also
+checks the COM result index on success, timeout, failed waits, and
+an empty handle array. An archived runtime first diverged on wait-any,
+returning `WAIT_FAILED` and leaving the event signaled. The fixed runtime
+matched all 13 observations in ten fresh launches per mode, including
+a worker waiting on aliases.
+
 ## Windows SDK stack signatures
 
 Generate an import report using the same Win2Win build being audited.

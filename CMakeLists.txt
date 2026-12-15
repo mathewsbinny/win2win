@@ -702,6 +702,10 @@ if(BUILD_TESTING AND WIN2WIN_CONFORMANCE)
       --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
       --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/wait_fault_program)
     set_tests_properties(wait_fault_program PROPERTIES TIMEOUT 360)
+    add_test(NAME wait_alias_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/wait_alias_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/wait_alias_program)
+    set_tests_properties(wait_alias_program PROPERTIES TIMEOUT 360)
     if(WIN2WIN_RUNTIME_WINHTTP)
       add_test(NAME winhttp_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/winhttp_program.py
         --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
