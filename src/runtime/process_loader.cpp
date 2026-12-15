@@ -9,6 +9,7 @@
 #include <cctype>
 #include <iterator>
 #include <limits>
+#include <set>
 #include <tuple>
 
 namespace wr {
@@ -209,9 +210,21 @@ void Process::load(const Image& image,std::span<const LiftedImage> lifted) {
     for(const auto& item:lifted)track_bindings(item.image,item.name);
     bind(image,initial_lifted_modules_,{});
     for(const auto& item:lifted)bind(item.image,modules_.at(item.name).dependencies,item.name);
+    // A helper can be a startup dependency through another imported DLL.
+    // Allocate the same TLS slots before running any of their attach callbacks.
+    std::set<std::string> startup_modules;
+    auto pending = initial_lifted_modules_;
+    while (!pending.empty()) {
+        auto name = std::move(pending.back());
+        pending.pop_back();
+        if (!startup_modules.insert(name).second) continue;
+        const auto& dependencies = modules_.at(name).dependencies;
+        pending.insert(pending.end(), dependencies.begin(), dependencies.end());
+    }
     add_static_tls(image);
-    for(const auto& item:lifted)if(item.image.tls) {
-        if(std::find(initial_lifted_modules_.begin(),initial_lifted_modules_.end(),item.name)==initial_lifted_modules_.end())
+    for (const auto& item : lifted) {
+        if (!item.image.tls) continue;
+        if (!startup_modules.contains(item.name))
             throw std::runtime_error("delay-loaded helper static TLS is unsupported: "+item.name);
         add_static_tls(item.image);
     }

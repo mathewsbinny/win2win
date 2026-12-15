@@ -144,6 +144,13 @@ verification gate.
   The worker layout stays private to the runtime. Both execution modes
   retain the same dispatch, TLS callbacks, stack guards and exit handling.
 
+- Startup TLS follows the transitive static DLL import graph. Previously,
+  a helper reachable only through another startup DLL was rejected as
+  delay-loaded. The loader now allocates its TLS before attach callbacks.
+  The runtime fixture checks initialized values, thread isolation, and
+  callback order through process detach. An independent native x86
+  startup probe reproduced the attach and worker lifecycle in ten launches.
+
 - Guest exception registration and stack-guard delivery live in
   `src/runtime/process_exceptions.cpp`. The primary thread and both worker
   modes share the same stack overflow eligibility and emergency stack setup.
@@ -240,7 +247,7 @@ outstanding requirement.
 | Hardware-fault unwind cost | Partial | Matched MSVC fixture builds quantify code and exception-directory growth. The arena translator now attributes nested and concurrent faults correctly and restores the prior thread handler. Generated BFBC2 runtime cost remains unmeasured. |
 | Unbounded retired pages | Addressed | Flat arena retirement waits for existing views to leave and then reclaims pages. Runtime tests exercise held views, concurrent access, release, and recommit. |
 | API mutex contention | Partial | The timing fixture observes a contended thunk. The callback handoff fixture proves workers can enter a thunk and preserves callback state across that handoff. BFBC2 workload profiling remains open. |
-| Cross-boundary TLS and exceptions | Partial | Focused fixtures cover TLS and bounded guest unwind. Delay-loaded lifecycle and nested, vectored, or edited-context paths remain in roadmap item R4. |
+| Cross-boundary TLS and exceptions | Partial | Focused fixtures cover direct and transitive startup TLS and bounded guest unwind. True delay-loaded lifecycle and nested, vectored, or edited-context paths remain in roadmap item R4. |
 | Snapshot integrity | Addressed | Versioned checksums, image and module binding, and staged validation reject malformed restores. Tests cover legacy formats and state preservation after rejection. |
 | Formatting and static analysis | Addressed | The repository tracks C++ formatting and clang-tidy settings. CMake can enable analysis for the compiler and runtime. |
 | Inconsistent warning controls | Addressed | Compiler and runtime use the same private warning policy, with selected MSVC diagnostics treated as errors. |

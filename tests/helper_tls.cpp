@@ -94,6 +94,27 @@ int main() try {
     CHECK(worker && process.run()==0);
     CHECK(process.memory.load(0x402110,32)==123456789);
     CHECK(process.guest_thread_signaled(worker)==true);
+    auto transitively_linked = primary;
+    transitively_linked.imports.front() = {"bridge.dll", "_bridge@0", 0x402140, {}};
+    auto bridge = image();
+    bridge.base = 0x600000;
+    bridge.entry = bridge.base;
+    bridge.dll = true;
+    bridge.imports.push_back({"helper.dll", "_touch@0", 0x602140, {}});
+    bridge.export_symbols.emplace("_bridge@0", wr::Export{0x601030, true, {}});
+    bridge.exports.insert(0x601030);
+    const std::array transitive_modules{
+        wr::LiftedImage{"bridge.dll", "fixture", std::move(bridge)},
+        wr::LiftedImage{"helper.dll", "fixture", dormant_helper},
+    };
+    wr::Process transitive(step);
+    transitive.load(transitively_linked, transitive_modules);
+    CHECK(transitive.memory.load(0x602140, 32) == 0x501030);
+    CHECK(transitive.memory.load(0x502100, 32) == 1);
+    CHECK(transitive.create_guest_thread(0x401020, 0, 0, false, 0));
+    CHECK(transitive.run() == 0);
+    CHECK(transitive.memory.load(0x402110, 32) == 123456789);
+
     bool dormant_rejected=false;
     try {
         const std::array dormant{wr::LiftedImage{"helper.dll","fixture",std::move(dormant_helper)}};
