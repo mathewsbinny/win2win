@@ -2030,25 +2030,29 @@ class Frontend(unittest.TestCase):
 
     def test_incremental_refresh_updates_and_removes_llvm_artifacts(self):
         code = bytes.fromhex('b801000000 83c002 c3').ljust(0x4000, b'\xcc')
-        image = make_pe(code + bytes.fromhex('b803000000 83c004 c3'))
+        code += bytes.fromhex('b803000000 83c004 c3')
+        code = code.ljust(0x20000, b'\xcc') + bytes.fromhex('b805000000 83c006 c3')
+        image = make_pe(code)
         project = self.path / 'llvm_refresh'
-        base = ('--function-lift', '--fast-codegen', '--incremental-layout')
+        base = ('--function-lift', '--fast-codegen', '--incremental-layout', '--seed', '0x421000')
         llvm = '--experimental-llvm-register-runs'
         self.invoke('project', image, project, *base, llvm)
-        artifacts = [project / name for name in ('fn_range_256.ll', 'fn_range_256.hpp', 'fn_range_256.cpp')]
+        artifacts = [project / name for name in ('llvm_range_33.ll', 'fn_range_256.hpp', 'fn_range_256.cpp')]
         original = [(path.read_bytes(), path.stat().st_mtime_ns) for path in artifacts]
-        added = project / 'fn_range_257.ll'
-        self.assertFalse(added.exists())
+        updated = project / 'llvm_range_32.ll'
+        self.assertNotIn('wr_llvm_run_L_405000', updated.read_text(encoding='utf-8'))
+        original_module = updated.read_bytes()
         self.invoke('project', image, project, *base, llvm, '--refresh-project', '--seed', '0x405000')
-        self.assertIn('define void @wr_llvm_run_L_405000', added.read_text(encoding='utf-8'))
+        self.assertIn('define void @wr_llvm_run_L_405000', updated.read_text(encoding='utf-8'))
         cmake = (project / 'CMakeLists.txt').read_text(encoding='utf-8')
-        self.assertIn('foreach(llvm_module IN ITEMS "fn_range_256" "fn_range_257")', cmake)
+        self.assertIn('foreach(llvm_module IN ITEMS "llvm_range_32" "llvm_range_33")', cmake)
         self.assertEqual([(path.read_bytes(), path.stat().st_mtime_ns) for path in artifacts], original)
         self.invoke('project', image, project, *base, llvm, '--refresh-project')
-        self.assertFalse(added.exists())
+        self.assertEqual(updated.read_bytes(), original_module)
         self.assertEqual([(path.read_bytes(), path.stat().st_mtime_ns) for path in artifacts], original)
         self.invoke('project', image, project, *base, '--refresh-project')
         self.assertFalse(artifacts[0].exists())
+        self.assertFalse(updated.exists())
         self.assertNotIn('wr_llvm_run_', artifacts[1].read_text(encoding='utf-8'))
 
     def test_experimental_llvm_memory_moves_use_fault_bridge(self):
