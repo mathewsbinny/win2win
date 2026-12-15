@@ -106,6 +106,21 @@ displacement differs because it points at a local fixture stub. The eight
 required pinned boundaries and eight edges matched, and all 22 Verification
 Mode tests passed. The called allocator and its return are the next gate.
 
+The Win32 verifier now follows calls across separately declared code ranges.
+The BFBC2 fixture runs from the post-TLS continuation through the allocator
+and owner helper in one replay, executing both internal calls. The fixture
+uses the original preferred addresses so both return addresses on the
+stack can be compared directly. All 76 executed bytes, the six-byte TLS
+call, and ten ordered memory writes matched. The owner helper prepared TLS
+index 12. Its modeled TLS value was zero in both offline replays.
+
+A second fixture matches the owner helper after that modeled TLS result
+through its next direct call, to `0x0041a150`. It matched all 27 prefix
+bytes, the five-byte call instruction, and five ordered writes. The two
+batches verified 40 pinned boundaries and 39 edges, and all 22 Verification
+Mode tests passed. Both code prefixes had zero base relocations. Whole-PE
+identity, both allocator returns, and the standalone game entry remain open.
+
 ## Checkpoint history and next build
 
 Checkpoints 1782 and 1783 are retired. Their logs, graph pins, and differential

@@ -62,6 +62,14 @@ registers plus EFLAGS), and list the required memory snapshots in
 insufficient. The replay uses executable bytes from the pinned images and
 rejects memory accesses outside the declared snapshots.
 
+For a path that enters another function before the stop, declare per-image
+`ranges` as half-open `start` and `end` addresses. The first range starts
+at `entry`, and the range with the terminal call ends immediately after
+that call. All earlier calls and returns execute with the actual PE
+addresses and the supplied memory. The report lists executed instruction
+addresses in order. Its prefix and relocation offsets use the concatenated
+ranges in contract order.
+
 Both runs stop before executing the call. Compare the ordered memory writes,
 their before and after bytes, the final register values, and the final
 snapshots. The JSON also reports the full prefix bytes, executed instruction bytes, call bytes, prefix

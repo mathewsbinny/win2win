@@ -1,6 +1,8 @@
 """Compare original and rebuilt PE32 prefixes at a declared call."""
 
 import argparse
+from collections import Counter
+from dataclasses import dataclass
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -28,12 +30,39 @@ def page(address):
     return address & -PAGE
 
 
+@dataclass(frozen=True)
+class Replay:
+    prefix: bytes
+    call: bytes
+    relocations: Counter
+    observation: dict
+    executed: bytes
+    instruction_vas: list[int]
+
+
+def code_ranges(pe, side, call_size):
+    entry, call = side["entry"], side["call"]
+    raw = side.get("ranges", [{"start": entry, "end": call + call_size}])
+    if not raw:
+        raise ValueError("expected at least one executable range")
+    ranges = [(row["start"], row["end"]) for row in raw]
+    if any(type(lo) is not int or type(hi) is not int or not 0 <= lo < hi <= 0x100000000
+           for lo, hi in ranges):
+        raise ValueError("expected nonempty executable ranges inside the guest address space")
+    ordered = sorted(ranges)
+    if any(a_hi > b_lo for (_, a_hi), (b_lo, _) in zip(ordered, ordered[1:])):
+        raise ValueError("overlapping executable ranges")
+    if ranges[0][0] != entry:
+        raise ValueError("the first executable range must begin at the entry")
+    if not any(lo <= call < hi == call + call_size for lo, hi in ranges):
+        raise ValueError("the terminal call must end its executable range")
+    return [(lo, hi, read_code(pe, lo, hi - lo, exact=True)) for lo, hi in ranges]
+
+
 def replay(pe, side, state, spans, budget):
     entry, call, target = (side[name] for name in ("entry", "call", "target"))
-    if not all(type(at) is int for at in (entry, call, target)) or not 0 <= entry < call <= 0xfffffffa:
-        raise ValueError("expected an ordered executable prefix ending at a call")
-    if not 0 <= target <= 0xffffffff:
-        raise ValueError("expected a 32-bit call target")
+    if not all(type(at) is int and 0 <= at <= 0xffffffff for at in (entry, call, target)) or entry == call:
+        raise ValueError("expected distinct 32-bit entry and call addresses and a 32-bit target")
     decoder = Cs(CS_ARCH_X86, CS_MODE_32)
     decoder.detail = True
     instruction = next(decoder.disasm(read_code(pe, call, 15), call, 1), None)
@@ -50,17 +79,20 @@ def replay(pe, side, state, spans, budget):
           or operand.mem.base or operand.mem.index or operand.mem.segment
           or (operand.mem.disp & 0xffffffff) != slot):
         raise ValueError(f"call at {call:#x} does not match its declared indirect slot")
-    code = read_code(pe, entry, call - entry, exact=True)
-    code_start, code_end = page(entry), page(call + instruction.size - 1) + PAGE
+    regions = code_ranges(pe, side, instruction.size)
+    code_pages = {at for lo, hi, _ in regions for at in range(page(lo), page(hi - 1) + PAGE, PAGE)}
     machine = Uc(UC_ARCH_X86, UC_MODE_32)
-    machine.mem_map(code_start, code_end - code_start)
-    machine.mem_write(entry, code + instruction.bytes)
-    machine.mem_protect(code_start, code_end - code_start, UC_PROT_READ | UC_PROT_EXEC)
+    for at in sorted(code_pages):
+        machine.mem_map(at, PAGE)
+    for lo, _, data in regions:
+        machine.mem_write(lo, data)
+    for at in sorted(code_pages):
+        machine.mem_protect(at, PAGE, UC_PROT_READ | UC_PROT_EXEC)
     mapped = set()
     declared = set()
     for address, data in spans:
         addresses = set(range(address, address + len(data)))
-        if declared.intersection(addresses) or any(code_start <= at < code_end for at in addresses):
+        if declared.intersection(addresses) or any(page(at) in code_pages for at in addresses):
             raise ValueError("overlapping replay inputs or input overlapping executable code")
         declared.update(addresses)
         for at in range(page(address), page(address + len(data) - 1) + PAGE, PAGE):
@@ -71,22 +103,25 @@ def replay(pe, side, state, spans, budget):
     for name, register in REGISTERS.items():
         machine.reg_write(register, state[name])
     writes = []
-    steps = 0
+    instruction_vas = []
     stopped = False
     executed = bytearray()
 
     def step(cpu, address, size, _):
-        nonlocal steps, stopped
+        nonlocal stopped
         if address == call:
             stopped = True
             cpu.emu_stop()
-        elif steps == budget:
+        elif len(instruction_vas) == budget:
             cpu.emu_stop()
-        elif address < entry or address + size > call:
-            raise ValueError(f"execution left the declared prefix at {address:#x}")
         else:
-            steps += 1
-            executed.extend(code[address - entry:address - entry + size])
+            for lo, hi, data in regions:
+                if lo <= address and address + size <= hi:
+                    offset = address - lo
+                    instruction_vas.append(address)
+                    executed.extend(data[offset:offset + size])
+                    return
+            raise ValueError(f"execution left the declared executable ranges at {address:#x}")
 
     def access(cpu, kind, address, size, value, _):
         if any(at not in declared for at in range(address, address + size)):
@@ -109,7 +144,15 @@ def replay(pe, side, state, spans, budget):
             raise ValueError(f"indirect slot at {slot:#x} contains {resolved:#x}, expected {target:#x}")
     observation = {"registers": {name: machine.reg_read(reg) for name, reg in REGISTERS.items()},
                    "writes": writes, "memory": [bytes(machine.mem_read(at, len(data))).hex() for at, data in spans]}
-    return code, bytes(instruction.bytes), RelocationIndex(pe).function_entries(entry, len(code)), observation, steps, bytes(executed)
+    prefix = bytearray()
+    relocations = Counter()
+    index = RelocationIndex(pe)
+    for lo, hi, data in regions:
+        length = call - lo if lo <= call < hi else hi - lo
+        relocations.update({(len(prefix) + offset, kind): count
+                            for (offset, kind), count in index.function_entries(lo, length).items()})
+        prefix.extend(data[:length])
+    return Replay(bytes(prefix), bytes(instruction.bytes), relocations, observation, bytes(executed), instruction_vas)
 
 
 def verify(contract, original, rebuilt):
@@ -140,24 +183,25 @@ def verify(contract, original, rebuilt):
             rows[name] = replay(pe, spec, registers, spans, budget)
 
     old, new = rows["original"], rows["rebuilt"]
-    original_observation, rebuilt_observation = old[3], new[3]
+    original_observation, rebuilt_observation = old.observation, new.observation
     difference = first_difference(original_observation["writes"], rebuilt_observation["writes"], "/writes")
     difference = difference or first_difference(original_observation, rebuilt_observation)
     return {
         "schema": "win2win.call-frontier-verification.v1",
         "behavior_matches": difference is None,
         "first_difference": difference,
-        "prefix_bytes": compare(old[0], new[0], contract["original"]["entry"], contract["rebuilt"]["entry"],
+        "prefix_bytes": compare(old.prefix, new.prefix, contract["original"]["entry"], contract["rebuilt"]["entry"],
                                 "prefix ending before the declared call"),
-        "executed_bytes": compare(old[5], new[5], contract["original"]["entry"], contract["rebuilt"]["entry"],
+        "executed_bytes": compare(old.executed, new.executed, contract["original"]["entry"], contract["rebuilt"]["entry"],
                                   "executed instructions before the declared call"),
-        "call_bytes": compare(old[1], new[1], contract["original"]["call"], contract["rebuilt"]["call"],
+        "call_bytes": compare(old.call, new.call, contract["original"]["call"], contract["rebuilt"]["call"],
                               "call at the stop"),
-        "relocations": compare_relocations(old[2], new[2]),
+        "relocations": compare_relocations(old.relocations, new.relocations),
         "whole_pe_identity": blobs["original"] == blobs["rebuilt"],
         "original": original_observation,
         "rebuilt": rebuilt_observation,
-        "inputs": {name: dict(contract[name], steps=rows[name][4]) for name in rows},
+        "inputs": {name: dict(contract[name], steps=len(row.instruction_vas), instruction_vas=row.instruction_vas)
+                   for name, row in rows.items()},
     }
 
 
