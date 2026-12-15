@@ -2,6 +2,7 @@
 #include "win2win/win32_state.hpp"
 
 #ifdef _WIN32
+#include "boundary_profile.hpp"
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #define DIRECTINPUT_VERSION 0x0800
@@ -365,6 +366,7 @@ class DirectInput {
             const std::array<U32,5> record{entry.dwOfs,entry.dwData,entry.dwTimeStamp,
                 entry.dwSequence,U32(entry.uAppData)};
             write(p_,output+i*width,record,width);
+            record_boundary_payload(p_,{.to_guest=width});
         }
         if(wrapped.buffered_input) {
             record_buffered_input(wrapped,status,(a[4]&DIGDD_PEEK)!=0,output!=0,std::span(entries).first(copied));
@@ -424,7 +426,10 @@ class DirectInput {
             p_.memory.check(a[2],length,Memory::Write);
             std::vector<std::uint8_t> state(std::max(1u,length));
             const auto status=native.GetDeviceState(length,state.data());
-            if(SUCCEEDED(status))p_.memory.copy_in(a[2],std::span(state).first(length));
+            if(SUCCEEDED(status)) {
+                p_.memory.copy_in(a[2],std::span(state).first(length));
+                record_boundary_payload(p_,{.to_guest=length});
+            }
             return status;
         }
         case 10:

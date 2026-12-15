@@ -7,6 +7,10 @@
 
 namespace wr {
 
+struct BoundaryPayload {
+    std::uint64_t to_guest{}, from_guest{};
+};
+
 class Process::BoundaryProfile {
     using Clock = std::chrono::steady_clock;
     static std::uint64_t elapsed(Clock::time_point since) {
@@ -16,6 +20,7 @@ class Process::BoundaryProfile {
 public:
     struct Counters {
         std::uint64_t calls{}, fast_calls{}, service_ns{}, max_service_ns{}, callback_ns{}, argument_bytes{};
+        BoundaryPayload payload;
     };
     class Callback;
     class Call {
@@ -26,9 +31,16 @@ public:
         Call* previous_{};
         Clock::time_point started_;
         std::uint64_t callback_ns_{}, argument_bytes_{};
+        BoundaryPayload payload_;
         bool fast_{};
     public:
         bool cancelled{};
+        static void record_payload(const BoundaryProfile* owner,BoundaryPayload payload) noexcept {
+            if(active_ && active_->owner_==owner) {
+                active_->payload_.to_guest+=payload.to_guest;
+                active_->payload_.from_guest+=payload.from_guest;
+            }
+        }
         Call(BoundaryProfile* owner,U32 eip,std::size_t arguments,bool fast=false)
             : owner_(owner), argument_bytes_(arguments), fast_(fast) {
             if(!owner_)return;
@@ -53,6 +65,8 @@ public:
             totals_->max_service_ns=std::max(totals_->max_service_ns,ns);
             totals_->callback_ns+=callback_ns_;
             totals_->argument_bytes+=argument_bytes_;
+            totals_->payload.to_guest+=payload_.to_guest;
+            totals_->payload.from_guest+=payload_.from_guest;
         }
     };
 
@@ -84,5 +98,10 @@ private:
     mutable std::mutex mutex_;
     std::map<U32,Counters> samples_;
 };
+
+inline void record_boundary_payload(Process& process, BoundaryPayload payload) noexcept {
+    if(process.boundary_profile_)
+        Process::BoundaryProfile::Call::record_payload(process.boundary_profile_.get(),payload);
+}
 
 } // namespace wr

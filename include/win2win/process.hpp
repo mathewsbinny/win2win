@@ -29,6 +29,7 @@ using StepFunction=bool(*)(Cpu&,Memory&,std::uint64_t&);
 constexpr U32 guest_application_address_min=0x10000u;
 constexpr U32 guest_application_address_max=0x7ffeffffu;
 struct GuestModuleRecord;
+struct BoundaryPayload;
 struct ProcessOptions {
     U32 stack_base{0x07000000},stack_size{0x00100000},teb{0x7ffde000};
     std::uint64_t instruction_budget{10000000},progress_every{};
@@ -233,6 +234,7 @@ private:
     };
     std::map<U32,ApiLockTiming> api_lock_timings_;
     class BoundaryProfile;
+    friend void record_boundary_payload(Process&, BoundaryPayload) noexcept;
     std::unique_ptr<BoundaryProfile> boundary_profile_;
     void write_boundary_profile(std::ostream&) const;
     bool run_fast_mt_api(Cpu& context,U32 eip,U32 thread_id,std::map<U32,U32>& tls,U32& last_error);

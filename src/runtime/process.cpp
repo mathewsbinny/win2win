@@ -1107,7 +1107,10 @@ void Process::write_boundary_profile(std::ostream& out) const {
            <<",\"calls\":"<<row.calls<<",\"fast_calls\":"<<row.fast_calls
            <<",\"service_ns\":"<<row.service_ns<<",\"max_service_ns\":"<<row.max_service_ns
            <<",\"mutex_ns\":"<<(wait==api_lock_timings_.end()?0:wait->second.total_wait_ns)
-           <<",\"callback_ns\":"<<row.callback_ns<<",\"argument_bytes\":"<<row.argument_bytes<<'}';
+           <<",\"callback_ns\":"<<row.callback_ns
+           <<",\"payload_to_guest_bytes\":"<<row.payload.to_guest
+           <<",\"payload_from_guest_bytes\":"<<row.payload.from_guest
+           <<",\"argument_bytes\":"<<row.argument_bytes<<'}';
     }
     out<<']';
 }

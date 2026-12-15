@@ -62,7 +62,7 @@ def main():
     run([args.cmake, "--build", str(build), "--target", "recompiled_program", "--parallel", "2"], out)
     report = translated / "process.json"
     run([str(build / f"{fixture.stem} Recompiled.exe"), str(fixture), "--root", str(translated),
-         "--allow-write", "--report", str(report)], out)
+         "--allow-write", "--profile-boundaries", "--report", str(report)], out)
     expected, actual = (list(struct.iter_unpack("<I", (base / "directsound.bin").read_bytes()))
                         for base in (native, translated))
     assert len(expected) == len(actual) and len(expected) >= 60, (len(expected), len(actual))
@@ -72,6 +72,11 @@ def main():
     stats = {entry["symbol"]: (entry["attempted"], entry["completed"])
              for entry in runtime["api_dispatch_totals"] if entry["dll"] == "dsound.dll"}
     assert all(stats[key] == (count, count) for key, count in (("#1", 4), ("#2", 3), ("#9", 3))), stats
+    boundaries = {row["api"]: row for row in runtime["boundary_profile"]}
+    for symbol, to_guest, from_guest in (("Lock", 64, 0), ("Unlock", 0, 64)):
+        row = boundaries[f"dsound.dll!IDirectSoundBuffer::{symbol}"]
+        assert (row["calls"], row["payload_to_guest_bytes"], row["payload_from_guest_bytes"]) == (
+            2, to_guest, from_guest), row
     print(f"DirectSound native PE32 and translated x64 matched {len(expected)} observations.")
     return 0
 

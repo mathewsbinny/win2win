@@ -109,6 +109,15 @@ def main():
     reads = [event for event in timeline if event["operation"] == "get_device_data"]
     assert [read["record_bytes"] for read in reads] == [20, 20, 20], reads
     assert [read["has_output"] for read in reads] == [True, False, True], reads
+    state_bytes = boundaries["dinput8.dll!IDirectInputDevice8A::GetDeviceState"]
+    assert state_bytes["calls"] == 5, state_bytes
+    assert state_bytes["payload_to_guest_bytes"] == 256 + 20, state_bytes
+    assert state_bytes["payload_from_guest_bytes"] == 0, state_bytes
+    event_bytes = boundaries["dinput8.dll!IDirectInputDevice8A::GetDeviceData"]
+    assert event_bytes["calls"] == 3, event_bytes
+    assert event_bytes["payload_to_guest_bytes"] == sum(
+        read["copied"] * read["record_bytes"] for read in reads), event_bytes
+    assert event_bytes["payload_from_guest_bytes"] == 0, event_bytes
     for event in timeline:
         for field in ("foreground_present", "foreground_process", "foreground_window", "focus_known", "focused_window"):
             assert isinstance(event[field], bool), event

@@ -2,6 +2,7 @@
 #include "win2win/win32_state.hpp"
 
 #ifdef _WIN32
+#include "boundary_profile.hpp"
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -497,6 +498,7 @@ class DirectSoundBridge {
                     std::memcpy(fb+lock.guest_first,lock.first,lock.first_size);
                 else
                     p.memory.copy_in(lock.guest_first,std::span(static_cast<const std::uint8_t*>(lock.first),lock.first_size));
+                record_boundary_payload(p,{.to_guest=lock.first_size});
             }
             if(lock.second) {
                 lock.guest_second=acquire_lock_window(lock.second_size,lock.bucket_second);
@@ -504,6 +506,7 @@ class DirectSoundBridge {
                     std::memcpy(fb+lock.guest_second,lock.second,lock.second_size);
                 else
                     p.memory.copy_in(lock.guest_second,std::span(static_cast<const std::uint8_t*>(lock.second),lock.second_size));
+                record_boundary_payload(p,{.to_guest=lock.second_size});
             }
             p.memory.store(a[3],lock.guest_first,32);
             p.memory.store(a[4],lock.first_size,32);
@@ -539,6 +542,7 @@ class DirectSoundBridge {
                 p.memory.check(lock.guest_first,a[2],Memory::Read);
                 p.memory.copy_out(lock.guest_first,std::span(static_cast<std::uint8_t*>(lock.first),a[2]));
             }
+            record_boundary_payload(p,{.from_guest=a[2]});
         }
         if(a[4]) {
             if(fb && p.memory.flat_range_readable(lock.guest_second,a[4]))
@@ -547,6 +551,7 @@ class DirectSoundBridge {
                 p.memory.check(lock.guest_second,a[4],Memory::Read);
                 p.memory.copy_out(lock.guest_second,std::span(static_cast<std::uint8_t*>(lock.second),a[4]));
             }
+            record_boundary_payload(p,{.from_guest=a[4]});
         }
         const auto hr=buffer.native->Unlock(lock.first,a[2],lock.second,a[4]);
         if(SUCCEEDED(hr)) {

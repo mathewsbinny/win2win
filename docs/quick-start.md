@@ -411,7 +411,11 @@ Use `--profile-boundaries --report process.json` to rank import thunks by
 total dispatch service time. The `boundary_profile` rows include dispatch
 counts, fast-path counts, total and maximum service time, serialized mutex
 wait, time spent in guest callbacks, and the declared stack argument bytes
-for dispatches through the serialized or cooperative path. Service time
+for dispatches through the serialized or cooperative path.
+The payload fields record bytes copied in each direction for DirectInput
+state and buffered events and DirectSound lock and unlock sample data.
+Copies are counted after they complete, including each segment of a
+wrapped DirectSound buffer. Service time
 includes guest callbacks. Mutex wait is reported separately, and time
 spent parked after a cooperative wait yields is outside the service interval.
 Use this opt-in report to find expensive boundaries before collecting
