@@ -35,7 +35,6 @@ struct StringOperation {
 };
 
 struct LoweredInstruction {
-    std::string code;
     std::optional<BranchCondition> branch;
     std::optional<StringOperation> string_operation;
     std::optional<lift_scalar_alu::AluInstruction> scalar_alu;

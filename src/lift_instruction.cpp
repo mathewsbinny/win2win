@@ -33,7 +33,7 @@ BranchCondition lower_branch_condition(const Instruction& i) {
     default:throw std::runtime_error("unsupported conditional branch");
     }
 }
-std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x87,LoweredInstruction& lowered) {
+void lower_operation(const Instruction& i,bool skip_flags,bool fast_x87,LoweredInstruction& lowered) {
     auto& needs_full_cpu=lowered.needs_full_cpu;
     if(i.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR)throw std::runtime_error("far control flow not implemented");
     const auto op=i.decoded.mnemonic;
@@ -46,7 +46,7 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
         lowered.sse_arithmetic=std::move(fp->sse_arithmetic);
         lowered.sse_direct=std::move(fp->sse_direct);
         lowered.simd_native=std::move(fp->simd_native);
-        return {};
+        return;
     }
     // String opcodes are distinguished from SSE MOVSD by instruction category.
     if(i.decoded.meta.category==ZYDIS_CATEGORY_STRINGOP || i.decoded.meta.category==ZYDIS_CATEGORY_IOSTRINGOP) {
@@ -82,7 +82,7 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
         }
         lowered.string_operation=StringOperation{kind,element_width,i.decoded.address_width,repeat,segment};
         needs_full_cpu=true;
-        return {};
+        return;
     }
     if(op!=ZYDIS_MNEMONIC_FXSAVE && op!=ZYDIS_MNEMONIC_CRC32 &&
        (i.decoded.attributes&(ZYDIS_ATTRIB_HAS_REP|ZYDIS_ATTRIB_HAS_REPE|ZYDIS_ATTRIB_HAS_REPNE)))
@@ -90,35 +90,34 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
     if(i.flow==Flow::conditional) {
         if(!i.target)throw std::runtime_error("conditional branch without a target");
         lowered.branch=lower_branch_condition(i);
-        return {};
+        return;
     }
     if(op==ZYDIS_MNEMONIC_JMP || op==ZYDIS_MNEMONIC_CALL || op==ZYDIS_MNEMONIC_RET) {
         lowered.control_transfer=lift_control_transfer::lower(i);
-        return {};
+        return;
     }
     if(auto operation=lift_scalar_misc::lower(i)) {
         needs_full_cpu=operation->needs_full_cpu;
         lowered.may_fault|=operation->may_fault;
         lowered.scalar_misc=std::move(*operation);
-        return {};
+        return;
     }
     if(auto transfer=lift_scalar_transfer::lower(i)) {
         lowered.scalar_transfer=std::move(*transfer);
-        return {};
+        return;
     }
     if(auto integer=lift_scalar_integer::lower(i)) {
         needs_full_cpu=integer->needs_full_cpu;
         lowered.may_fault|=integer->may_fault;
         lowered.scalar_integer=std::move(*integer);
-        return {};
+        return;
     }
     if(auto operation=lift_bit_operations::lower(i)) {
         lowered.may_fault|=lift_bit_operations::count_may_fault(*operation);
         lowered.bit_operation=std::move(*operation);
-        return {};
+        return;
     }
     lowered.scalar_alu=lift_scalar_alu::lower(i,skip_flags);
-    return {};
 }
 } // namespace
 
@@ -128,15 +127,7 @@ LoweredInstruction lower(const Instruction& i,bool skip_flags,bool fast_x87) {
     const auto operands=std::span(i.operands).first(i.decoded.operand_count);
     result.may_fault=i.decoded.mnemonic!=ZYDIS_MNEMONIC_LEA &&
         std::ranges::any_of(operands,[](const auto& operand){return operand.type==ZYDIS_OPERAND_TYPE_MEMORY;});
-    result.code=translate_unlocked(i,skip_flags,fast_x87,result);
-    if(result.branch || result.string_operation || result.scalar_alu || result.scalar_transfer ||
-       result.control_transfer || result.bit_operation || result.x87 || result.sse_move ||
-       result.sse_arithmetic || result.sse_direct || result.simd_native || result.scalar_integer || result.scalar_misc)
-        return result;
-    if(i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK) {
-        result.may_fault=true;
-        result.code="{auto memory_guard=m.lock();"+result.code+"}";
-    }
+    lower_operation(i,skip_flags,fast_x87,result);
     return result;
 }
 

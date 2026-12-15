@@ -68,7 +68,10 @@ void emit_non_branch_statement(std::ostream& out,const LoweredInstruction& lower
     else if(lowered.simd_native)out<<lift_simd_native::render(*lowered.simd_native);
     else if(lowered.scalar_integer)out<<lift_scalar_integer::render(*lowered.scalar_integer);
     else if(lowered.scalar_misc)out<<lift_scalar_misc::render(*lowered.scalar_misc);
-    else out<<lowered.code;
+    else throw std::logic_error("missing typed instruction operation");
+}
+void emit_unsupported_instruction(std::ostream& out,const std::string& reason) {
+    out<<"throw wr::GuestFault(wr::FaultKind::unsupported,s.eip,"<<quote(reason)<<");";
 }
 void emit_lowered_statement(std::ostream& out,const Instruction& i,const LoweredInstruction& lowered) {
     if(lowered.branch) {
@@ -197,13 +200,15 @@ std::string emit_cpp(const Graph& g,const std::string& name,bool partial) {
     out<<"void "<<name<<"(wr::Cpu& s,wr::Memory& m,wr::U32 stop,std::uint64_t budget,wr::External external=nullptr,void* user=nullptr) {\nwr::FlatMem fm(m);\nwhile(s.eip!=stop) {\nwr::tick(budget,s.eip);\nswitch(s.eip) {\n";
     for(const auto& [pc,i]:g.instructions) {
         LoweredInstruction lowered;
+        std::optional<std::string> unsupported_reason;
         try{lowered=lift_instruction::lower(i);}catch(const std::exception& e){
             const auto message="cannot lift "+hex(pc)+" ("+i.text+"): "+e.what();
             if(!partial)throw std::runtime_error(message);
-            lowered.code="throw wr::GuestFault(wr::FaultKind::unsupported,s.eip,"+quote(message)+");";
+            unsupported_reason=message;
         }
         out<<"case "<<number(pc)<<": { ";
-        emit_lowered_statement(out,i,lowered);
+        if(unsupported_reason)emit_unsupported_instruction(out,*unsupported_reason);
+        else emit_lowered_statement(out,i,lowered);
         out<<'\n';
         if(i.flow==Flow::normal)out<<"s.eip="<<number(i.next())<<";\n";
         out<<"break; }\n";
@@ -484,13 +489,12 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     std::map<Address,std::set<std::string>> declarations;std::set<Address> cpu_helper_pages;
     for(const auto& [pc,i]:graph.instructions) {
         LoweredInstruction lowered;
-        bool unsupported=false;
+        std::optional<std::string> unsupported_reason;
         const bool fast_x87=project_options.fast_x87 || (!fast_x87_sites.empty() && fast_x87_sites.contains(pc));
         try{lowered=lift_instruction::lower(i,dead_flags.contains(pc),fast_x87);}catch(const std::exception& e) {
             const auto why="cannot translate "+hex(pc)+" ("+i.text+"): "+e.what();
             if(!partial)throw std::runtime_error(why);
-            lowered.code="throw wr::GuestFault(wr::FaultKind::unsupported,s.eip,"+quote(why)+");";
-            unsupported=true;
+            unsupported_reason=why;
         }
         const auto page=pc>>12;
         if (i.decoded.mnemonic == ZYDIS_MNEMONIC_CPUID || i.decoded.mnemonic == ZYDIS_MNEMONIC_RDTSC)
@@ -503,7 +507,9 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         const bool observes_return=!lifted_slots.empty() && i.decoded.mnemonic==ZYDIS_MNEMONIC_RET &&
             i.decoded.operand_width==32;
         if(observes_return)body<<"const auto return_stack=s.r[wr::ESP];\n";
-        if(!lowered.branch){emit_non_branch_statement(body,lowered);body<<'\n';}
+        if(unsupported_reason){emit_unsupported_instruction(body,*unsupported_reason);body<<'\n';}
+        else if(!lowered.branch){emit_non_branch_statement(body,lowered);body<<'\n';}
+        const bool unsupported=unsupported_reason.has_value();
         const bool observes_indirect=!i.target && (i.flow==Flow::call || i.flow==Flow::jump);
         const bool observes_slot=i.absolute_slot && lifted_slots.contains(*i.absolute_slot);
         if(observes_indirect) {
