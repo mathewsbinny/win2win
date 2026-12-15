@@ -518,11 +518,18 @@ U32 wait_objects(Process& process,std::span<const U32> tokens,bool wait_all,bool
 
 U32 co_wait_for_handles(Process& process) {
     constexpr U32 invalid = 0x80070057u, no_sync = 0x80010120u, pending = 0x80010115u;
-    constexpr U32 wait_all = 1, alertable = 2, dispatch_calls = 8;
+    constexpr U32 not_supported = 0x80004021u;
+    constexpr U32 wait_all = 1, alertable = 2, input_available = 4, dispatch_calls = 8;
+    constexpr U32 dispatch_window_messages = 16;
+    constexpr U32 known_flags = wait_all|alertable|input_available|dispatch_calls|dispatch_window_messages;
     const auto flags=arg(process,0), requested=arg(process,1), count=arg(process,2);
     const auto handles=arg(process,3), index=arg(process,4);
-    if(!index || (!handles && count) || count>max_wait_handles || (flags&~(wait_all|alertable|dispatch_calls)))
+    if(!index || (!handles && count) || count>max_wait_handles)return invalid;
+    if(flags&~known_flags) {
+        process.memory.store(index,0,32);
         return invalid;
+    }
+    if(flags&dispatch_window_messages)return not_supported;
     process.memory.check(index,4,Memory::Write);
     if(!count) {
         process.memory.store(index,0,32);
@@ -531,12 +538,18 @@ U32 co_wait_for_handles(Process& process) {
     std::array<U32,max_wait_handles> tokens{};
     const auto active=std::span(tokens).first(count);
     process.memory.copy_out(handles,std::span(reinterpret_cast<std::uint8_t*>(active.data()),active.size_bytes()));
-    const auto complete=[&process,index](U32 result) {
+    const auto& thread=*process.guest_thread_settings(guest_thread_handle);
+    const bool sta=thread.com_initialization_count && thread.com_apartment_threaded;
+    const auto complete=[&process,index,sta](U32 result) {
+        // STA modal waits leave the index untouched when no object was acquired.
+        if(sta && (result==wait_timeout || result==wait_failed))return pending;
         process.memory.store(index,result,32);
         if(result==wait_timeout)return pending;
-        if(result==wait_failed || (result>=wait_abandoned && result<wait_abandoned+max_wait_handles)) {
+        if(sta)return 0u;
+        if(result==wait_failed || result==wait_io_completion ||
+           (result>=wait_abandoned && result<wait_abandoned+max_wait_handles)) {
             const auto error=process.last_error;
-            if(error)return 0x80070000u|(error&0xffffu);
+            if(error)return (error&0x80000000u)?error:0x80070000u|(error&0xffffu);
             if(result==wait_failed)return 0x80004005u;
         }
         return 0u;

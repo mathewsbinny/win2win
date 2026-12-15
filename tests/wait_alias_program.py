@@ -20,6 +20,17 @@ EXPECTED = {
     "com_wait_timeout": (0x80010115, 258),
     "com_wait_invalid_handle": (0x80070006, 0xffffffff),
     "com_wait_empty": (0x80010120, 0),
+    "mta_input_available": (0, 0),
+    "mta_input_available_timeout": (0x80010115, 258),
+    "mta_dispatch_window_messages": (0x80004021, 0x12345678),
+    "mta_unknown_flag": (0x80070057, 0),
+    "mta_rejected_wait_preserves_event": (0, 0x1234),
+    "mta_apc_hresult": (0x80071234, 192),
+    "mta_apc_observation": (0x1234, 0xa17),
+    "mta_apc_zero_error": (0, 192),
+    "mta_apc_zero_error_observation": (0, 0xa17),
+    "mta_apc_high_error": (0x80000006, 192),
+    "mta_apc_high_error_observation": (0x80000006, 0xa17),
     "worker_wait_any": (1, 0x1234),
     "worker_after_any": (258, 0x1234),
     "abandoned_wait_any": (129, 0x1234),
@@ -32,6 +43,16 @@ EXPECTED = {
     "com_abandoned_with_last_error_release": (1, 5),
     "com_abandoned_without_last_error": (0, 129),
     "com_abandoned_without_last_error_release": (1, 0),
+    "sta_timeout_preserves_index": (0x80010115, 0x12345678),
+    "sta_input_available": (0, 0),
+    "sta_input_available_timeout": (0x80010115, 0x12345678),
+    "sta_invalid_handle_preserves_index": (0x80010115, 0x12345678),
+    "sta_dispatch_window_messages": (0x80004021, 0x12345678),
+    "sta_unknown_flag": (0x80070057, 0),
+    "sta_apc_hresult": (0, 192),
+    "sta_apc_observation": (0x1234, 0xa17),
+    "sta_abandoned_mutex": (0, 128),
+    "sta_abandoned_mutex_release": (1, 0x1234),
 }
 
 
@@ -83,7 +104,7 @@ def main():
                                      if actual != expected[name]}
         rows = json.loads(report.read_text(encoding="utf-8"))["api_dispatch_totals"]
         for name, count in (("WaitForMultipleObjects", 5), ("WaitForMultipleObjectsEx", 1),
-                            ("CoWaitForMultipleHandles", 7)):
+                            ("CoWaitForMultipleHandles", 23)):
             matches = [(row["attempted"], row["completed"]) for row in rows if row["symbol"] == name]
             assert matches == [(count, count)], (name, matches)
         print(f"{mode}: matched {len(expected)} native observations")

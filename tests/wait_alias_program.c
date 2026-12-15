@@ -4,7 +4,8 @@
 
 #define SENTINEL 0x1234u
 
-static DWORD record[64], used;
+static DWORD record[128], used;
+static volatile DWORD apc_value;
 static HANDLE handles[3], ready;
 static DWORD worker_result, worker_error;
 
@@ -21,6 +22,61 @@ static void observe_com(DWORD flags, DWORD count, HANDLE *items) {
     DWORD index = 0x12345678u;
     HRESULT result = CoWaitForMultipleHandles(flags, 0, count, items, &index);
     append((DWORD)result, index);
+}
+
+static void CALLBACK wait_apc(ULONG_PTR argument) {
+    apc_value = (DWORD)argument;
+}
+
+static void observe_alertable_com(HANDLE event, DWORD error) {
+    apc_value = 0;
+    if (!QueueUserAPC(wait_apc, GetCurrentThread(), 0xa17)) ExitProcess(9);
+    SetLastError(error);
+    observe_com(COWAIT_ALERTABLE, 1, &event);
+    append(GetLastError(), apc_value);
+}
+
+static void observe_mta_flags(HANDLE event) {
+    SetEvent(event);
+    observe_com(COWAIT_INPUTAVAILABLE, 1, &event);
+    observe_com(COWAIT_INPUTAVAILABLE, 1, &event);
+    SetEvent(event);
+    observe_com(COWAIT_DISPATCH_WINDOW_MESSAGES, 1, &event);
+    observe_com(COWAIT_DISPATCH_WINDOW_MESSAGES | 0x80000000u, 1, &event);
+    SetLastError(SENTINEL);
+    observe(WaitForSingleObject(event, 0));
+    observe_alertable_com(event, SENTINEL);
+    observe_alertable_com(event, 0);
+    observe_alertable_com(event, 0x80000006u);
+}
+
+static void abandon_mutex(HANDLE mutex);
+
+static void observe_sta_flags(HANDLE event) {
+    HANDLE invalid = NULL;
+    DWORD index = 0;
+    if (FAILED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED))) ExitProcess(10);
+    // The native STA may initialize its wait infrastructure on the first call.
+    SetEvent(event);
+    if (FAILED(CoWaitForMultipleHandles(0, 0, 1, &event, &index))) ExitProcess(11);
+
+    SetLastError(SENTINEL);
+    observe_com(0, 1, &event);
+    SetEvent(event);
+    observe_com(COWAIT_INPUTAVAILABLE, 1, &event);
+    observe_com(COWAIT_INPUTAVAILABLE, 1, &event);
+    observe_com(0, 1, &invalid);
+    observe_com(COWAIT_DISPATCH_WINDOW_MESSAGES, 1, &event);
+    observe_com(0x80000000u, 1, &event);
+    observe_alertable_com(event, SENTINEL);
+    HANDLE mutex = CreateMutexA(NULL, FALSE, NULL);
+    if (!mutex) ExitProcess(12);
+    abandon_mutex(mutex);
+    SetLastError(SENTINEL);
+    observe_com(0, 1, &mutex);
+    observe(ReleaseMutex(mutex));
+    CloseHandle(mutex);
+    CoUninitialize();
 }
 
 static DWORD WINAPI wait_worker(void *parameter) {
@@ -115,6 +171,7 @@ void probe(void) {
     HANDLE invalid[2] = {gate, NULL};
     observe_com(0, 2, invalid);
     observe_com(0, 0, invalid);
+    observe_mta_flags(gate);
     CoUninitialize();
 
     HANDLE thread = CreateThread(NULL, 0, wait_worker, NULL, 0, NULL);
@@ -125,6 +182,7 @@ void probe(void) {
     SetLastError(SENTINEL);
     observe(WaitForSingleObject(gate, 0));
     observe_abandoned_mutex(blocker);
+    observe_sta_flags(blocker);
 
     DWORD written = 0;
     HANDLE output = CreateFileA("record.bin", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
