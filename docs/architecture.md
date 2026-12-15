@@ -148,6 +148,7 @@ inventory in [manifest.md](manifest.md).
 - `src/pe*.cpp`, `src/resources.cpp`: PE image and module validation.
 - `src/x86.cpp`, `src/cfg.cpp`: decoding and control-flow recovery.
 - `src/lift.cpp`: C++ and generated-project emission.
+- `src/lift_fp.cpp`: x87, MMX, and SSE lowering and native helper declarations.
 - `src/runtime/`: modular compatibility runtime and host API backends
   (`process.cpp`, `win32_common.hpp`, `win32.cpp`, `win32_files.cpp`,
   `win32_sync.cpp`, `win32_threads.cpp`, `win32_crt.cpp`, `direct3d11.cpp`,

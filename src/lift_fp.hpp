@@ -1,0 +1,19 @@
+#pragma once
+
+#include "win2win/core.hpp"
+
+namespace wr::lift_fp {
+
+struct Lowering {
+    std::string code;
+    bool needs_full_cpu{};
+    bool may_fault{};
+    bool uses_fast_x87{};
+};
+
+enum class Emission { standalone, generated_project };
+
+std::optional<Lowering> lower(const Instruction& instruction, bool fast_x87);
+std::optional<std::string> native_declaration(const Instruction& instruction, Emission emission);
+
+} // namespace wr::lift_fp
