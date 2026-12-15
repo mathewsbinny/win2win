@@ -30,6 +30,31 @@ bool speculative_opcode_allowed(const Instruction& ins) {
 
 } // namespace
 
+std::optional<Address> readonly_pointer(const Image& image,Address slot,const std::set<Address>& loader_slots) {
+    const auto offset=image.offset(slot,4);
+    if(!offset)return {};
+    const auto patched=loader_slots.lower_bound(slot>=3?slot-3:0);
+    if(patched!=loader_slots.end() && *patched<=std::uint64_t(slot)+3)return {};
+
+    const std::uint64_t rva=slot-image.base;
+    const auto section=std::find_if(image.sections.begin(),image.sections.end(),[&](const Section& item){
+        return rva>=item.rva && rva+4<=std::uint64_t(item.rva)+item.raw_size;
+    });
+    if(section==image.sections.end() || !(section->characteristics&0x40000000u))return {};
+    // The loader combines section permissions for sections sharing a 4 KiB page.
+    const auto page_begin=rva&~4095ull, page_end=(rva+4+4095u)&~4095ull;
+    for(const auto& item:image.sections) {
+        if((item.characteristics&0x80000000u) && item.span() && item.rva<page_end &&
+           std::uint64_t(item.rva)+item.span()>page_begin)return {};
+    }
+
+    const auto pos=*offset;
+    const auto& b=image.bytes;
+    const Address target=Address(b[pos])|(Address(b[pos+1])<<8)|(Address(b[pos+2])<<16)|(Address(b[pos+3])<<24);
+    if(image.code(target).empty())return {};
+    return target;
+}
+
 bool is_msvc_crt_dll(std::string_view dll) {
     return dll == "msvcrt.dll" || dll == "msvcr70.dll" || dll == "msvcr71.dll" ||
            dll == "msvcr80.dll" || dll == "msvcr90.dll" || dll == "msvcr100.dll" ||

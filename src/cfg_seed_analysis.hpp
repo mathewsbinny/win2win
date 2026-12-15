@@ -1,5 +1,6 @@
 #pragma once
 #include "win2win/core.hpp"
+#include <algorithm>
 #include <span>
 #include <string_view>
 
@@ -19,6 +20,21 @@ private:
     std::optional<InstructionBoundary> find_overlap(Address pc,unsigned size) const;
     std::span<const InstructionBoundary> boundaries_;
 };
+
+std::optional<Address> readonly_pointer(const Image& image, Address slot,
+                                        const std::set<Address>& loader_slots);
+
+inline bool writes_register(const ZydisDecodedOperand& operand,ZydisRegister reg) {
+    return operand.type==ZYDIS_OPERAND_TYPE_REGISTER &&
+        (operand.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&
+        ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LEGACY_32,operand.reg.value)==reg;
+}
+
+inline bool writes_register(const Instruction& instruction,ZydisRegister reg) {
+    const auto operands=std::span(instruction.operands).first(instruction.decoded.operand_count);
+    return std::any_of(operands.begin(),operands.end(),
+        [reg](const auto& operand){return writes_register(operand,reg);});
+}
 
 bool is_msvc_crt_dll(std::string_view dll);
 std::uint32_t seh_word(std::span<const std::uint8_t> bytes,std::size_t offset);

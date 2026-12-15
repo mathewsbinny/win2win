@@ -94,6 +94,8 @@ add_library(win2win_compiler_objects OBJECT
   src/call_summary.cpp
   src/cfg.cpp
   src/cfg_seed_analysis.cpp
+  src/cfg_switch.cpp
+  src/cfg_json.cpp
   src/indirect.cpp
   src/indirect_batch.cpp
   src/lift.cpp
