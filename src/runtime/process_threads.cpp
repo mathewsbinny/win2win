@@ -651,12 +651,12 @@ void Process::worker_thread_main(U32 handle,Worker& worker) {
             }
             const U32 eip=worker.context.eip;
             if(eip>=0xf0000000u && eip<next_thunk_) {
-                if(try_fast_mt_api(worker.context,eip,worker.id,worker.tls,worker.last_error)) {
+                if(run_fast_mt_api(worker.context,eip,worker.id,worker.tls,worker.last_error)) {
                     worker.previous_pc.reset();
                     continue;
                 }
                 if(!options.no_budget)(void)mt_checkout_budget(1u,eip);
-                auto lock=options.api_lock_stats?profile_api_dispatch_lock(eip):std::unique_lock(api_mutex_);
+                auto lock=(options.api_lock_stats || options.profile_boundaries)?profile_api_dispatch_lock(eip):std::unique_lock(api_mutex_);
                 if(exited_)break;
                 swap_active_slot(handle);
                 current_worker_=handle;
@@ -871,12 +871,12 @@ U32 Process::run_multithreaded() {
         while(!mt_exited_.load(std::memory_order_acquire) && main_slot_.context.eip!=PROCESS_RETURN) {
             const U32 eip=main_slot_.context.eip;
             if(eip>=0xf0000000u && eip<next_thunk_) {
-                if(try_fast_mt_api(main_slot_.context,eip,1u,main_slot_.tls,main_slot_.last_error)) {
+                if(run_fast_mt_api(main_slot_.context,eip,1u,main_slot_.tls,main_slot_.last_error)) {
                     previous_pc.reset();
                     continue;
                 }
                 if(!options.no_budget)(void)mt_checkout_budget(1u,eip);
-                auto lock=options.api_lock_stats?profile_api_dispatch_lock(eip):std::unique_lock(api_mutex_);
+                auto lock=(options.api_lock_stats || options.profile_boundaries)?profile_api_dispatch_lock(eip):std::unique_lock(api_mutex_);
                 if(exited_)break;
                 swap_active_slot(0);
                 current_worker_=0;

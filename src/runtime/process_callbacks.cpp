@@ -1,4 +1,5 @@
 #include "process_internal.hpp"
+#include "boundary_profile.hpp"
 #include "win2win/win32_state.hpp"
 #include <exception>
 
@@ -15,6 +16,7 @@ U32 Process::callback(U32 address,std::span<const U32> args,bool stdcall,
         fault.callback_depth=state().callback_depth;
         throw fault;
     }
+    BoundaryProfile::Callback profile(boundary_profile_.get());
     const auto saved=cpu;
     auto& callback_stack=guest_thread_settings(0xfffffffeu)->callback_stack;
     const auto entry_stack=saved.r[ESP]-U32((args.size()+1)*4);

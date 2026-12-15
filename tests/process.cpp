@@ -126,6 +126,7 @@ void test_callback_lock_handoff() {
     wr::ProcessOptions options;
     options.multithreaded = true;
     options.instruction_budget = 3000000;
+    options.profile_boundaries = true;
     wr::Process process(step_callback, options);
     process.load(image());
     const auto teb = process.cpu.fs_base;
@@ -149,6 +150,12 @@ void test_callback_lock_handoff() {
     process.memory.store(probe_thunk, process.resolve("fixture.dll", "Probe"), 32);
     CHECK(process.create_guest_thread(worker, 0, 0, false, 0));
     CHECK(process.run() == 42);
+    const auto report = process.report();
+    const auto invoke = report.find("\"api\":\"fixture.dll!Invoke\",\"calls\":1,\"fast_calls\":0,");
+    CHECK(invoke != std::string::npos);
+    const auto callback_time = report.find("\"callback_ns\":", invoke);
+    CHECK(callback_time < report.find('}', invoke));
+    CHECK(std::stoull(report.substr(callback_time + sizeof("\"callback_ns\":") - 1)) > 0);
 }
 
 void test_indirect_site_trace() {
@@ -160,7 +167,9 @@ void test_indirect_site_trace() {
         wr::Process untraced(indirect_trace_step);
         untraced.load(image());
         invoke(untraced,traced_target_base);
-        CHECK(untraced.report().find("indirect_site_trace")==std::string::npos);
+        const auto report=untraced.report();
+        CHECK(report.find("indirect_site_trace")==std::string::npos);
+        CHECK(report.find("boundary_profile")==std::string::npos);
     }
     wr::ProcessOptions options;
     options.indirect_trace_sites={traced_call,0x401030};
@@ -1068,6 +1077,7 @@ try{
             switch(cpu.eip) {
             case main_entry:
                 if(memory.load(ready,32)) {
+                    wr::push(cpu,memory,25);
                     wr::push(cpu,memory,main_after);
                     cpu.eip=memory.load(hold_api,32);
                 }
@@ -1104,11 +1114,13 @@ try{
         options.multithreaded=true;
         options.play_mode=true;
         options.api_lock_stats=true;
+        options.profile_boundaries=true;
         options.worker_quantum=256;
         options.instruction_budget=30000000;
         wr::Process profiled(profile_step,options);
         profiled.load(image());
-        profiled.register_api("fixture.dll","Hold",0,[=](wr::Process& p) {
+        profiled.register_api("fixture.dll","Hold",1,[=](wr::Process& p) {
+            CHECK(p.memory.load(p.cpu.r[wr::ESP]+4u,32)==25);
             p.memory.store(holding,1,32);
             const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
             while(!p.memory.load(attempting,32)) {
@@ -1128,6 +1140,16 @@ try{
         CHECK(profiled.create_guest_thread(worker_entry,0,0,false,0));
         CHECK(profiled.run()==0);
         const auto report=profiled.report();
+        CHECK(report.find("\"api\":\"kernel32.dll!GetCurrentThreadId\",\"calls\":1,\"fast_calls\":1,")!=std::string::npos);
+        const auto hold=report.find("\"api\":\"fixture.dll!Hold\",\"calls\":1,\"fast_calls\":0,");
+        CHECK(hold!=std::string::npos);
+        const auto hold_end=report.find('}',hold);
+        CHECK(report.substr(hold,hold_end-hold+1).ends_with(",\"argument_bytes\":4}"));
+        const auto probe=report.find("\"api\":\"fixture.dll!Probe\",\"calls\":1,\"fast_calls\":0,");
+        CHECK(probe!=std::string::npos);
+        const auto wait=report.find("\"mutex_ns\":",probe);
+        CHECK(wait<report.find('}',probe));
+        CHECK(std::stoull(report.substr(wait+sizeof("\"mutex_ns\":")-1))>0);
         CHECK(report.find("\"api_dispatch_lock\":{\"acquisitions\":2,\"contended\":1,")!=std::string::npos);
         CHECK(report.find("\"api\":\"fixture.dll!Probe\",\"acquisitions\":1,\"contended\":1,")!=std::string::npos);
         CHECK(report.find("\"api\":\"fixture.dll!Hold\",\"acquisitions\":1,\"contended\":0,")!=std::string::npos);

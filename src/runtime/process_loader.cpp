@@ -1,4 +1,5 @@
 #include "process_internal.hpp"
+#include "boundary_profile.hpp"
 #include "process_exceptions.hpp"
 #include "win32_sync.hpp"
 #include "win32_files.hpp"
@@ -60,6 +61,7 @@ void install_common_controls(Process& p);
 Process::Process(StepFunction step,ProcessOptions opts,HotBlockFunction hot_step,std::span<const U32> hot_entries,PageSliceFunction slice_step):
     win32_(std::make_unique<Win32State>()),step_(step),hot_step_(opts.run_hot_blocks?hot_step:nullptr),
     slice_step_(slice_step),hot_entries_(hot_entries),options(std::move(opts)),budget(options.instruction_budget) {
+    if(options.profile_boundaries)boundary_profile_=std::make_unique<BoundaryProfile>();
     if(!step_)throw std::runtime_error("missing compiled dispatch function");
     if(!budget)throw std::runtime_error("instruction budget must be nonzero");
     if(!options.wait_budget_ms || options.wait_budget_ms==std::numeric_limits<U32>::max())

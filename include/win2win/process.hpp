@@ -53,6 +53,7 @@ struct ProcessOptions {
     bool snapshot_only{false};
     bool crash_context{false};
     bool api_lock_stats{false};
+    bool profile_boundaries{false};
     std::filesystem::path save_snapshot_path;
     std::filesystem::path load_snapshot_path;
     std::string snapshot_before_api;
@@ -231,6 +232,10 @@ private:
         std::uint64_t acquisitions{},contended{},total_wait_ns{},max_wait_ns{};
     };
     std::map<U32,ApiLockTiming> api_lock_timings_;
+    class BoundaryProfile;
+    std::unique_ptr<BoundaryProfile> boundary_profile_;
+    void write_boundary_profile(std::ostream&) const;
+    bool run_fast_mt_api(Cpu& context,U32 eip,U32 thread_id,std::map<U32,U32>& tls,U32& last_error);
     std::unique_lock<std::mutex> profile_api_dispatch_lock(U32 eip);
     void write_api_lock_timings(std::ostream& out) const;
     mutable std::mutex observer_mutex_;

@@ -2,6 +2,7 @@
 #include "win2win/interpreter.hpp"
 #include "file_overlap.hpp"
 #include "process_internal.hpp"
+#include "boundary_profile.hpp"
 #include "process_exceptions.hpp"
 #include "diagnostics.hpp"
 #include "win2win/hash.hpp"
@@ -18,6 +19,7 @@
 #else
 #include <unistd.h>
 #endif
+#include <algorithm>
 #include <cstdlib>
 #include <charconv>
 #include <cstring>
@@ -144,6 +146,14 @@ bool Process::fast_cs_leave(U32 addr,U32 thread_id) {
     }
     return true;
 }
+bool Process::run_fast_mt_api(Cpu& ctx,U32 eip,U32 thread_id,std::map<U32,U32>& tls,U32& last_err) {
+    if(!boundary_profile_)return try_fast_mt_api(ctx,eip,thread_id,tls,last_err);
+    BoundaryProfile::Call sample(boundary_profile_.get(),eip,0,true);
+    const auto completed=try_fast_mt_api(ctx,eip,thread_id,tls,last_err);
+    sample.cancelled=!completed;
+    return completed;
+}
+
 bool Process::try_fast_mt_api(Cpu& ctx,U32 eip,U32 thread_id,std::map<U32,U32>& tls,U32& last_err) {
     if(!options.play_mode || options.crash_context || diagnostics_ || !options.trace_apis.empty())return false;
     auto arg=[&](unsigned i)->U32 { return memory.load(ctx.r[ESP]+4u+i*4u,32); };
@@ -569,6 +579,7 @@ bool Process::dispatch_api() {
             if(options.snapshot_only){exit(0,false);return true;}
         }
     }
+    BoundaryProfile::Call sample(boundary_profile_.get(),it->first,api.arguments*sizeof(U32));
     if(options.play_mode && !options.crash_context && !diagnostics_ && options.trace_apis.empty() && api.function) {
         const auto return_address=memory.load(cpu.r[ESP],32);
         memory.check(cpu.r[ESP],(api.arguments+1)*4,Memory::Read);
@@ -1076,6 +1087,31 @@ void Process::write_api_lock_timings(std::ostream& out) const {
     out<<"]}";
 }
 
+void Process::write_boundary_profile(std::ostream& out) const {
+    if(!boundary_profile_)return;
+    const auto samples=boundary_profile_->snapshot();
+    std::lock_guard lock(api_mutex_);
+    std::vector<U32> order;
+    for(const auto& [eip,counts]:samples)if(counts.calls)order.push_back(eip);
+    std::stable_sort(order.begin(),order.end(),[&](U32 left,U32 right) {return samples.at(left).service_ns>samples.at(right).service_ns;});
+    out<<",\"boundary_profile\":[";
+    bool first=true;
+    for(const auto eip:order) {
+        if(!first)out<<',';
+        first=false;
+        const auto& row=samples.at(eip);
+        const auto api=apis_.find(eip);
+        const auto wait=api_lock_timings_.find(eip);
+        out<<"{\"thunk_va\":"<<eip<<",\"api\":"
+           <<(api==apis_.end()?"null":quote(api->second.dll+'!'+api->second.name))
+           <<",\"calls\":"<<row.calls<<",\"fast_calls\":"<<row.fast_calls
+           <<",\"service_ns\":"<<row.service_ns<<",\"max_service_ns\":"<<row.max_service_ns
+           <<",\"mutex_ns\":"<<(wait==api_lock_timings_.end()?0:wait->second.total_wait_ns)
+           <<",\"callback_ns\":"<<row.callback_ns<<",\"argument_bytes\":"<<row.argument_bytes<<'}';
+    }
+    out<<']';
+}
+
 std::string Process::report(const char* instruction_map_sha256) const {
     std::ostringstream out;out<<"{\"schema\":\"win2win.process.v1\",\"input_sha256\":"<<quote(input_sha256);
     if(instruction_map_sha256)out<<",\"instruction_map_sha256\":"<<quote(instruction_map_sha256);
@@ -1144,6 +1180,7 @@ std::string Process::report(const char* instruction_map_sha256) const {
     if(hot_step_)out<<",\"hot_blocks\":{\"runs\":"<<hot_block_runs_
                      <<",\"instructions\":"<<hot_block_instructions_<<'}';
     if(options.api_lock_stats)write_api_lock_timings(out);
+    write_boundary_profile(out);
     if(diagnostics_)out<<",\"diagnostics\":"<<diagnostics_->snapshot();
     if(const auto& profile=win32_->buffered_input_profile) {
         const auto write_device=[&](const Win32State::BufferedInputCounters& input) {
@@ -1375,7 +1412,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
         return fault && fault->kind==FaultKind::fast_fail?std::bit_cast<int>(fast_fail_status):2;
     };
     try {
-        if(argc<2)throw std::runtime_error("usage: recompiled_program original.exe [--module helper.dll] [--root data-directory] [--profile-root profile-directory] [--capture-present-dir directory] [--capture-present-every N] [--present-timing csv-file] [--profile-input] [--api-lock-stats] [--crash-context] [--guest-symbols map.tsv] [--worker-quantum N] [--budget N] [--wait-budget-ms N] [--guest-processor-count N] [--report report.json] [--trace-api symbol] [--first-hit ADDRESS] [--trace-indirect-site ADDRESS] [--progress-every N] [--diagnostics-ms N] [--run-hot-blocks] [--allow-write] [--allow-registry-write] [--guest-child child.exe compiled-runner.exe]");
+        if(argc<2)throw std::runtime_error("usage: recompiled_program original.exe [--module helper.dll] [--root data-directory] [--profile-root profile-directory] [--capture-present-dir directory] [--capture-present-every N] [--present-timing csv-file] [--profile-input] [--profile-boundaries] [--api-lock-stats] [--crash-context] [--guest-symbols map.tsv] [--worker-quantum N] [--budget N] [--wait-budget-ms N] [--guest-processor-count N] [--report report.json] [--trace-api symbol] [--first-hit ADDRESS] [--trace-indirect-site ADDRESS] [--progress-every N] [--diagnostics-ms N] [--run-hot-blocks] [--allow-write] [--allow-registry-write] [--guest-child child.exe compiled-runner.exe]");
         ProcessOptions options;options.image_name=std::filesystem::path(argv[1]).filename().string();options.command_line='"'+std::filesystem::path(argv[1]).filename().string()+'"';
         if(const char* fb=std::getenv("WIN2WIN_FALLBACK_INTERPRETER"); fb && fb[0]=='1' && fb[1]=='\0')
             options.fallback_interpreter=true;
@@ -1387,6 +1424,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
             if(arg=="--quiet-report"){quiet_report=true;continue;}
             if(arg=="--profile-input"){profile_input=true;continue;}
             if(arg=="--crash-context"){options.crash_context=true;continue;}
+            if(arg=="--profile-boundaries"){options.profile_boundaries=true;continue;}
             if(arg=="--api-lock-stats"){options.api_lock_stats=true;continue;}
             if(arg=="--run-hot-blocks"){
                 if(!hot_step || hot_entries.empty())throw std::runtime_error("runner has no generated hot blocks");
