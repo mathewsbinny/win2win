@@ -182,6 +182,61 @@ class DiffUnicornTests(unittest.TestCase):
                     f'eip: uc={entries[1]} w2w=0',
                 ])
 
+    def test_optional_fallback_accounts_for_attempts_and_retired_instructions(self) -> None:
+        entry = 0x401000
+        fault = {'ok': False, 'entry': entry, 'eip': entry,
+                 'fault_kind': 'memory', 'fault_address': 0x402000, 'fault_access': 'execute'}
+        results = [dict(fault, fallback_attempts=1, fallback_interpreted_instructions=0)]
+
+        def run_fixture(command, **_kwargs):
+            self.assertIn('--fallback-interpreter', command)
+            Path(command[-1]).write_text(json.dumps({'cases': results}))
+            return subprocess.CompletedProcess(command, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / 'fixture.exe'
+            image.write_bytes(build_synthetic_pe32(b'\xc3'))
+            with patch.object(diff_unicorn, 'UnicornOracle') as oracle, \
+                    patch.object(diff_unicorn.subprocess, 'run', side_effect=run_fixture):
+                oracle.return_value.run_vector.return_value = fault
+                report = diff_unicorn.run_differential_test(
+                    image, image, [entry], vectors_per_fn=1, compare_memory_faults=True,
+                    fallback_interpreter=True)
+                self.assertEqual(report['memory_faults']['matched'], 1)
+                self.assertEqual(report['fallback_dispatch'], {'attempted_vectors': 1, 'retired_instructions': 0})
+                self.assertEqual(report['function_results'][0]['fallback_dispatch'], report['fallback_dispatch'])
+                results[0].pop('fallback_attempts')
+                with self.assertRaisesRegex(RuntimeError, 'missing or invalid fallback dispatch counts'):
+                    diff_unicorn.run_differential_test(
+                        image, image, [entry], vectors_per_fn=1, compare_memory_faults=True,
+                        fallback_interpreter=True)
+
+    @unittest.skipUnless(diff_unicorn.Uc is not None, 'unicorn package not installed')
+    def test_split_fetch_reports_instruction_start_and_missing_byte(self) -> None:
+        import random
+
+        base = 0x400000
+        entry = base + 0xffe
+        boundary = base + 0x1000
+        executable = diff_unicorn.UC_PROT_READ | diff_unicorn.UC_PROT_EXEC
+        for next_page_prot in (None, diff_unicorn.UC_PROT_READ, executable):
+            with self.subTest(next_page_prot=next_page_prot):
+                contents = b'\xcc' * 0xffe + bytes.fromhex('b82a')
+                protections = [executable]
+                if next_page_prot is not None:
+                    contents += bytes.fromhex('000000c3').ljust(0x1000, b'\xcc')
+                    protections.append(next_page_prot)
+                oracle = diff_unicorn.UnicornOracle(
+                    [(base, len(contents), contents, protections)], track_memory_faults=True)
+                vector = diff_unicorn.build_vector(random.Random(42), entry, 8, pointer_mode=True)
+                result = oracle.run_vector(vector)
+                if next_page_prot == executable:
+                    self.assertTrue(result['ok'])
+                    self.assertEqual(result['regs'][0], 42)
+                else:
+                    self.assertEqual((result['eip'], result['fault_address'], result['fault_access']),
+                                     (entry, boundary, 'execute'))
+
     @unittest.skipUnless(diff_unicorn.Uc is not None, 'unicorn package not installed')
     def test_unicorn_oracle_runs_arithmetic_and_sse(self) -> None:
         # 0x401000:

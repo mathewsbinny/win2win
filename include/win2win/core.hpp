@@ -78,6 +78,9 @@ class Decoder {
 public:
     Decoder();
     std::optional<Instruction> decode(std::span<const std::uint8_t> bytes, Address address) const;
+    // A short buffer may still contain a complete or invalid instruction.
+    std::optional<Instruction> decode(std::span<const std::uint8_t> bytes, Address address,
+                                      bool* needs_more_bytes) const;
 };
 struct Edge { Address from{}; std::optional<Address> to; std::string kind, detail; };
 struct Block { Address start{}, end{}; std::vector<Address> instructions; };

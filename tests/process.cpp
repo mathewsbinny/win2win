@@ -1,4 +1,5 @@
 #include "win2win/process.hpp"
+#include "win2win/interpreter.hpp"
 #include "win2win/hotspots.hpp"
 #include "win2win/win32_state.hpp"
 #include "win2win/hash.hpp"
@@ -2918,6 +2919,46 @@ try{
             process.memory.store(0x402018, 18u, 32);
             CHECK(process.run() == teb + 42u);
             CHECK(process.report().find("\"fallback_interpreted_instructions\":8") != std::string::npos);
+        }
+    }
+    {
+        constexpr wr::U32 base = 0x480000;
+        constexpr wr::U32 boundary = base + wr::Memory::PAGE;
+        constexpr wr::U32 entry = boundary - 2;
+        constexpr std::array<std::uint8_t, 2> prefix{0xb8, 42};
+        for(const unsigned permissions : {0u, unsigned(wr::Memory::Read),
+                                          unsigned(wr::Memory::Read | wr::Memory::Execute)}) {
+            wr::Memory memory;
+            memory.map(base, wr::Memory::PAGE, wr::Memory::Read | wr::Memory::Execute);
+            memory.initialize(entry, prefix);
+            if(permissions)memory.map(boundary, wr::Memory::PAGE, permissions);
+            wr::Cpu state{};
+            state.eip = entry;
+            state.r[wr::EAX] = 17;
+            std::uint64_t budget = 8;
+            if(permissions & wr::Memory::Execute) {
+                CHECK(wr::interpret_one(state, memory, budget));
+                CHECK(state.eip == entry + 5 && state.r[wr::EAX] == 42 && budget == 7);
+            } else {
+                bool caught = false;
+                try {
+                    wr::interpret_one(state, memory, budget);
+                } catch(const wr::GuestFault& fault) {
+                    CHECK(fault.kind == wr::FaultKind::memory && fault.address == boundary);
+                    CHECK(fault.memory_access == wr::Memory::Execute);
+                    caught = true;
+                }
+                CHECK(caught && state.eip == entry && state.r[wr::EAX] == 17 && budget == 8);
+
+                constexpr std::array<std::uint8_t, 2> invalid{0xf0, 0x90}; // LOCK NOP
+                memory.initialize(entry, invalid);
+                CHECK(!wr::interpret_one(state, memory, budget));
+                CHECK(state.eip == entry && budget == 8);
+                constexpr std::array<std::uint8_t, 2> complete{0x31, 0xc0}; // xor eax, eax
+                memory.initialize(entry, complete);
+                CHECK(wr::interpret_one(state, memory, budget));
+                CHECK(state.eip == boundary && state.r[wr::EAX] == 0 && budget == 7);
+            }
         }
     }
     // Verify HotspotRegistry native_adler32 / native_crc32 & --hotspot override execution

@@ -148,9 +148,9 @@ bool OperandAccess::read_xmm(const ZydisDecodedOperand& op, unsigned bytes, bool
 bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
     thread_local Decoder decoder;
     const U32 pc = s.eip;
-    // Fetch up to 15 executable bytes from guest memory (clamp at unmapped page boundary).
     std::array<std::uint8_t, 15> buf{};
     std::size_t fetched = 0;
+    std::optional<Instruction> ins;
     try {
         for(; fetched < buf.size(); ++fetched) {
             const U32 addr = pc + U32(fetched);
@@ -158,9 +158,12 @@ bool interpret_one(Cpu& s, Memory& m, std::uint64_t& budget,bool prepaid) {
         }
     } catch(const GuestFault&) {
         if(fetched == 0)throw;
+        bool needs_more_bytes=false;
+        ins=decoder.decode(std::span(buf).first(fetched),pc,&needs_more_bytes);
+        // Keep the original fetch address if the unreadable bytes are part of the instruction.
+        if(needs_more_bytes)throw;
     }
-    if(fetched == 0)return false;
-    const auto ins = decoder.decode(std::span<const std::uint8_t>(buf.data(), fetched), pc);
+    if(fetched==buf.size())ins=decoder.decode(buf,pc);
     if(!ins)return false;
     // Verify Execute permission on the full decoded instruction length.
     m.check(pc, ins->decoded.length, Memory::Execute);

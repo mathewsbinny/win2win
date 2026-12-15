@@ -481,6 +481,7 @@ def run_differential_test(
     stubs: list[tuple[int, int, int]] | None = None,
     auto_stub_callees: bool = False,
     compare_memory_faults: bool = False,
+    fallback_interpreter: bool = False,
 ) -> dict[str, Any]:
     rng = random.Random(seed)
     mapped_images: list[tuple[int, int, bytes, list[int]]] = []
@@ -529,6 +530,8 @@ def run_differential_test(
         function['oracle_skipped'] += vectors_per_fn - len(fn_vecs)
         if compare_memory_faults:
             function.setdefault('memory_faults', dict.fromkeys(fault_totals, 0))
+        if fallback_interpreter:
+            function.setdefault('fallback_dispatch', {'attempted_vectors': 0, 'retired_instructions': 0})
         if fn_vecs:
             admitted_functions += 1
             returning_functions += any(result['ok'] for result in fn_uc)
@@ -552,6 +555,8 @@ def run_differential_test(
     if compare_memory_faults:
         report['memory_faults'] = fault_totals
         fault_totals['failures'] = fault_failures
+    if fallback_interpreter:
+        report['fallback_dispatch'] = {'attempted_vectors': 0, 'retired_instructions': 0}
     if not runnable_vectors:
         return report
 
@@ -562,6 +567,8 @@ def run_differential_test(
         cmd = [str(runner), str(image)]
         for mp in module_paths:
             cmd.extend(['--module', str(mp)])
+        if fallback_interpreter:
+            cmd.append('--fallback-interpreter')
         cmd.extend(['--diff-function', str(spec_path), str(out_path)])
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0 or not out_path.is_file():
@@ -580,6 +587,14 @@ def run_differential_test(
             raise RuntimeError(
                 f"runner case {idx} entry mismatch: expected 0x{vec['entry']:08x}, got {wres.get('entry')!r}")
         function = function_results[vec['entry']]
+        if fallback_interpreter:
+            attempts = wres.get('fallback_attempts')
+            retired = wres.get('fallback_interpreted_instructions')
+            if not isinstance(attempts, int) or not isinstance(retired, int) or not 0 <= retired <= attempts:
+                raise RuntimeError(f'runner case {idx} has missing or invalid fallback dispatch counts')
+            for totals in (report['fallback_dispatch'], function['fallback_dispatch']):
+                totals['attempted_vectors'] += attempts > 0
+                totals['retired_instructions'] += retired
         untranslated = not wres.get('ok') and wres.get('fault_kind') == 'untranslated'
         if not ures['ok']:
             if untranslated:
@@ -643,6 +658,8 @@ def main() -> int:
                         help='Stub callee VA as 0xVA=0xRET[:stack_args] in both Unicorn and Win2Win')
     parser.add_argument('--auto-stub-callees', action='store_true',
                         help='Automatically stub direct CALL rel32 callees on non-leaf functions')
+    parser.add_argument('--fallback-interpreter', action='store_true',
+                        help='Allow the Win2Win fallback interpreter and report its dispatch separately')
     parser.add_argument('--compare-memory-faults', action='store_true',
                         help='Compare first unmapped/protected read, write, or execute faults separately from return state')
     parser.add_argument('--report', type=Path, help='Optional JSON report output path')
@@ -695,6 +712,7 @@ def main() -> int:
         stubs=parsed_stubs,
         auto_stub_callees=args.auto_stub_callees,
         compare_memory_faults=args.compare_memory_faults,
+        fallback_interpreter=args.fallback_interpreter,
     )
     if args.report:
         args.report.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
@@ -708,6 +726,10 @@ def main() -> int:
     )
     for fail in report['failures'][:10]:
         print(f"  MISMATCH {fail['entry']} (case {fail['case_index']}): {'; '.join(fail['diffs'])}")
+    if args.fallback_interpreter:
+        fallback = report['fallback_dispatch']
+        print(f"fallback dispatch: attempted_vectors={fallback['attempted_vectors']}, "
+              f"retired_instructions={fallback['retired_instructions']}")
     fault_failures = 0
     if args.compare_memory_faults:
         faults = report['memory_faults']

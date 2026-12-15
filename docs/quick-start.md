@@ -617,9 +617,14 @@ python tools/diff_unicorn.py \
 Add `--compare-memory-faults` to compare the first unmapped or protected
 read, write, or instruction fetch by guest EIP, access type, and fault
 address. For a jump to an unmapped or non-executable page, EIP is the
-destination of the jump. The report counts matched faults, mismatches, and
-untranslated cases separately from returning vectors. Runs that exhaust
-the instruction budget and unsupported oracle results remain skips.
+jump destination. For an instruction split across a page boundary, EIP
+is the instruction's start and the fault address is the first inaccessible
+instruction byte. Add `--fallback-interpreter` to compare untranslated
+instructions through the runtime decoder. The report counts fallback
+attempts by vector and retired fallback instructions, including per-function
+counts. Fault outcomes and returning-vector outcomes have separate totals.
+Runs that exhaust the instruction budget and unsupported oracle results
+remain skips.
 
 ## 10. Parallel-agent rules
 

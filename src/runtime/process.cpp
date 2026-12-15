@@ -1672,6 +1672,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                     });
                 }
                 std::uint64_t rem=dc.budget, executed=0;
+                std::uint64_t fallback_attempts=0, fallback_retired=0;
                 bool ok=true;
                 std::string err, fkind;
                 U32 faddr=0, access=0;
@@ -1683,10 +1684,16 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                             ++executed;
                             continue;
                         }
-                        const auto reject_untranslated = [&] {
-                            // Mirror execution's first-byte fetch check before classifying a missing step.
+                        const auto step_missing_translation = [&] {
                             const U32 pc=process->cpu.eip;
                             process->memory.check(pc,1,Memory::Execute);
+                            if(process->options.fallback_interpreter) {
+                                ++fallback_attempts;
+                                if(wr::interpret_one(process->cpu,process->memory,rem,true)) {
+                                    ++fallback_retired;
+                                    return;
+                                }
+                            }
                             throw GuestFault(FaultKind::untranslated,pc,"untranslated diff target");
                         };
                         if(slice_step) {
@@ -1702,11 +1709,14 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                                 executed+=slice.completed;
                                 throw;
                             }
-                            if(!slice.completed)reject_untranslated();
+                            if(!slice.completed) {
+                                step_missing_translation();
+                                ++slice.completed;
+                            }
                             executed+=slice.completed;
                         } else {
                             --rem;
-                            if(!step(process->cpu,process->memory,rem))reject_untranslated();
+                            if(!step(process->cpu,process->memory,rem))step_missing_translation();
                             ++executed;
                         }
                     }
@@ -1737,7 +1747,11 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                     if(i)out<<',';
                     out<<quote(to_hex(std::span(process->cpu.fp.bytes).subspan(160+i*16,16)));
                 }
-                out<<"],\"stub_calls\":[";
+                out<<']';
+                if(process->options.fallback_interpreter)
+                    out<<",\"fallback_attempts\":"<<fallback_attempts
+                       <<",\"fallback_interpreted_instructions\":"<<fallback_retired;
+                out<<",\"stub_calls\":[";
                 for(std::size_t call_index=0;call_index<stub_calls.size();++call_index) {
                     if(call_index)out<<',';
                     const auto& call=stub_calls[call_index];

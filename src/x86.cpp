@@ -7,9 +7,19 @@ Decoder::Decoder() {
         !ZYAN_SUCCESS(ZydisFormatterInit(&formatter_,ZYDIS_FORMATTER_STYLE_INTEL))) throw std::runtime_error("Zydis initialization failed");
 }
 std::optional<Instruction> Decoder::decode(std::span<const std::uint8_t> bytes, Address address) const {
-    if(bytes.empty()) return {};
+    return decode(bytes,address,nullptr);
+}
+std::optional<Instruction> Decoder::decode(std::span<const std::uint8_t> bytes, Address address,
+                                           bool* needs_more_bytes) const {
+    if(bytes.empty()) {
+        if(needs_more_bytes)*needs_more_bytes=true;
+        return {};
+    }
     Instruction i; i.address=address;
-    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder_,bytes.data(),std::min<std::size_t>(bytes.size(),15),&i.decoded,i.operands.data()))) return {};
+    const auto status=ZydisDecoderDecodeFull(&decoder_,bytes.data(),std::min<std::size_t>(bytes.size(),15),
+                                             &i.decoded,i.operands.data());
+    if(needs_more_bytes)*needs_more_bytes=status==ZYDIS_STATUS_NO_MORE_DATA;
+    if(!ZYAN_SUCCESS(status))return {};
     if (std::uint64_t(address)+i.decoded.length>0x100000000ull) return {};
     i.bytes.assign(bytes.begin(),bytes.begin()+i.decoded.length);
     char text[512]{};
