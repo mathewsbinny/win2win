@@ -123,31 +123,11 @@ private:
 
     void retire_arena_page(std::uint8_t* page) noexcept;
 
-    void reclaim_arena_pages() noexcept {
-        // The mapping lock is held and the reader gate is closed. A guest
-        // replacement at the same address now owns the host page.
-        std::ranges::sort(retired_arena_pages_);
-        std::uint64_t start=0,end=0;
-        for(const auto offset:retired_arena_pages_) {
-            if(offset<end || page_table_[offset>>12].data==flat_arena_+offset)continue;
-            if(offset!=end) {
-                if(end>start)detail::decommit_flat_pages(flat_arena_+start,end-start);
-                start=offset;
-            }
-            end=std::uint64_t(offset)+PAGE;
-        }
-        if(end>start)detail::decommit_flat_pages(flat_arena_+start,end-start);
-        retired_arena_pages_.clear();
-        arena_readers_.store(0,std::memory_order_release);
-    }
+    void reclaim_arena_pages() noexcept;
 
     void publish_arena_retirements() noexcept;
 
-    void try_reclaim_arena_pages() noexcept {
-        std::unique_lock guard(mutex_,std::try_to_lock);
-        if(guard && arena_readers_.load(std::memory_order_acquire)==ARENA_RETIRING)
-            reclaim_arena_pages();
-    }
+    void try_reclaim_arena_pages() noexcept;
 
     bool enter_arena() noexcept {
         auto state=arena_readers_.load(std::memory_order_relaxed);
@@ -169,24 +149,9 @@ private:
 
     void sync_page_table(const Region& r,std::size_t first,std::size_t last);
     void clear_page_table(U32 base,std::size_t size);
-    static void bounds(U32 a,std::size_t n,unsigned access=0) {
-        if(n>0x100000000ull || std::uint64_t(a)+n>0x100000000ull)
-            throw GuestFault(FaultKind::memory,a,"guest range wraps",access);
-    }
-    Region& region(U32 a,unsigned access=0) {
-        auto it=regions_.upper_bound(a);
-        if(it!=regions_.begin()) {
-            auto& r=std::prev(it)->second;
-            if(std::uint64_t(a)-r.base<r.size)return r;
-        }
-        throw GuestFault(FaultKind::memory,a,"unmapped guest memory",access);
-    }
-    Region& one_region(U32 a,std::size_t n) {
-        bounds(a,n);if(!n)throw GuestFault(FaultKind::memory,a,"empty page range");
-        auto& r=region(a);
-        if(n>r.size-std::size_t(a-r.base))throw GuestFault(FaultKind::memory,a,"range crosses a reservation");
-        return r;
-    }
+    static void bounds(U32 a,std::size_t n,unsigned access=0);
+    Region& region(U32 a,unsigned access=0);
+    Region& one_region(U32 a,std::size_t n);
     template<class F> void spans(U32 a,std::size_t n,F&& f,unsigned access=0) {
         bounds(a,n,access);
         std::size_t done=0;
@@ -197,16 +162,9 @@ private:
             f(page,off%PAGE,len,done,p);done+=len;
         }
     }
-    void validate(U32 a,std::size_t n,unsigned access) {
-        spans(a,n,[&](Page& p,std::size_t,std::size_t,std::size_t,U32 at){
-            if(!p.committed())throw GuestFault(FaultKind::memory,at,"uncommitted guest memory",access);
-            if((p.permissions&access)!=access)throw GuestFault(FaultKind::memory,at,"guest memory permission fault",access);
-        },access);
-    }
+    void validate(U32 a,std::size_t n,unsigned access);
     std::span<const std::uint8_t> readable_chunk(U32 address,std::size_t maximum);
-    static void width_check(unsigned w) {
-        if(w!=8 && w!=16 && w!=32)throw std::runtime_error("unsupported memory width");
-    }
+    static void width_check(unsigned w);
     static std::atomic<std::uint64_t>& local_exec_epoch_counter() noexcept {
         static std::atomic<std::uint64_t> counter{1};
         return counter;
@@ -226,29 +184,7 @@ private:
                                                   std::memory_order_relaxed)) {
         }
     }
-    bool verify_code_slow(U32 base,std::span<const std::uint8_t> expected,bool* cacheable) {
-        auto guard=lock();
-        const std::size_t n=expected.size();
-        if(n && n<=PAGE) {
-            const std::size_t off=base&(PAGE-1);
-            const auto& entry=page_table_[base>>12];
-            if(entry.data && (entry.permissions&Execute) && off+n<=entry.valid_bytes) {
-                const bool ok=std::memcmp(entry.data+off,expected.data(),n)==0;
-                if(cacheable)*cacheable=ok && entry.owned && !(entry.permissions&Write);
-                return ok;
-            }
-        }
-        std::array<std::uint8_t,15> actual{};
-        validate(base,n,Execute);
-        bool all_cacheable=true;
-        spans(base,n,[&](Page& p,std::size_t off,std::size_t len,std::size_t done,U32){
-            if(!p.owned() || (p.permissions&Write))all_cacheable=false;
-            std::copy_n(p.bytes()+off,len,actual.data()+done);
-        });
-        const bool ok=std::memcmp(actual.data(),expected.data(),n)==0;
-        if(cacheable)*cacheable=ok && all_cacheable;
-        return ok;
-    }
+    bool verify_code_slow(U32 base,std::span<const std::uint8_t> expected,bool* cacheable);
     static U32 load_atomic_bytes(std::uint8_t* address,unsigned w) {
         const auto offset=reinterpret_cast<std::uintptr_t>(address);
         if(w==32 && (offset&3u)==0)
@@ -274,42 +210,8 @@ private:
         }
     }
 
-    U32 load_slow(U32 a,unsigned w) {
-        auto guard=lock();width_check(w);
-        const unsigned bytes=w>>3;
-        const std::size_t off=a&(PAGE-1);
-        const auto& entry=page_table_[a>>12];
-        if(entry.data && (entry.permissions&Read) && off+bytes<=entry.valid_bytes) {
-            if(multithreaded_ && flat_arena_ && entry.data+off==flat_arena_+a)
-                return load_atomic_bytes(entry.data+off,w);
-            U32 v=0;
-            std::memcpy(&v,entry.data+off,bytes);
-            return v;
-        }
-        validate(a,bytes,Read);
-        U32 v=0;spans(a,bytes,[&](Page& p,std::size_t o,std::size_t n,std::size_t done,U32){for(std::size_t i=0;i<n;++i)v|=U32(p.bytes()[o+i])<<unsigned(8*(done+i));});return v;
-    }
-    void store_slow(U32 a,U32 v,unsigned w) {
-        auto guard=lock();width_check(w);
-        const unsigned bytes=w>>3;
-        const std::size_t off=a&(PAGE-1);
-        const auto& entry=page_table_[a>>12];
-        if(entry.data && (entry.permissions&Write) && off+bytes<=entry.valid_bytes) {
-            if(entry.permissions&Execute)bump_exec_epoch();
-            if(multithreaded_ && flat_arena_ && entry.data+off==flat_arena_+a)
-                store_atomic_bytes(entry.data+off,v,w);
-            else
-                std::memcpy(entry.data+off,&v,bytes);
-            return;
-        }
-        validate(a,bytes,Write);
-        bool touched_exec=false;
-        spans(a,bytes,[&](Page& p,std::size_t o,std::size_t n,std::size_t done,U32){
-            if(p.permissions&Execute)touched_exec=true;
-            for(std::size_t i=0;i<n;++i)p.bytes()[o+i]=std::uint8_t(v>>unsigned(8*(done+i)));
-        });
-        if(touched_exec)bump_exec_epoch();
-    }
+    U32 load_slow(U32 a,unsigned w);
+    void store_slow(U32 a,U32 v,unsigned w);
 public:
     Memory() = default;
     ~Memory();

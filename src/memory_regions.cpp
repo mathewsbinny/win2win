@@ -2,6 +2,58 @@
 
 namespace wr {
 
+void Memory::bounds(U32 a,std::size_t n,unsigned access) {
+    if(n>0x100000000ull || std::uint64_t(a)+n>0x100000000ull)
+        throw GuestFault(FaultKind::memory,a,"guest range wraps",access);
+}
+
+Memory::Region& Memory::region(U32 a,unsigned access) {
+    auto it=regions_.upper_bound(a);
+    if(it!=regions_.begin()) {
+        auto& r=std::prev(it)->second;
+        if(std::uint64_t(a)-r.base<r.size)return r;
+    }
+    throw GuestFault(FaultKind::memory,a,"unmapped guest memory",access);
+}
+
+Memory::Region& Memory::one_region(U32 a,std::size_t n) {
+    bounds(a,n);if(!n)throw GuestFault(FaultKind::memory,a,"empty page range");
+    auto& r=region(a);
+    if(n>r.size-std::size_t(a-r.base))throw GuestFault(FaultKind::memory,a,"range crosses a reservation");
+    return r;
+}
+
+void Memory::validate(U32 a,std::size_t n,unsigned access) {
+    spans(a,n,[&](Page& p,std::size_t,std::size_t,std::size_t,U32 at){
+        if(!p.committed())throw GuestFault(FaultKind::memory,at,"uncommitted guest memory",access);
+        if((p.permissions&access)!=access)throw GuestFault(FaultKind::memory,at,"guest memory permission fault",access);
+    },access);
+}
+
+void Memory::reclaim_arena_pages() noexcept {
+    // The mapping lock is held and the reader gate is closed. A guest
+    // replacement at the same address now owns the host page.
+    std::ranges::sort(retired_arena_pages_);
+    std::uint64_t start=0,end=0;
+    for(const auto offset:retired_arena_pages_) {
+        if(offset<end || page_table_[offset>>12].data==flat_arena_+offset)continue;
+        if(offset!=end) {
+            if(end>start)detail::decommit_flat_pages(flat_arena_+start,end-start);
+            start=offset;
+        }
+        end=std::uint64_t(offset)+PAGE;
+    }
+    if(end>start)detail::decommit_flat_pages(flat_arena_+start,end-start);
+    retired_arena_pages_.clear();
+    arena_readers_.store(0,std::memory_order_release);
+}
+
+void Memory::try_reclaim_arena_pages() noexcept {
+    std::unique_lock guard(mutex_,std::try_to_lock);
+    if(guard && arena_readers_.load(std::memory_order_acquire)==ARENA_RETIRING)
+        reclaim_arena_pages();
+}
+
 Memory::~Memory() {
     if(flat_arena_)detail::release_flat_arena(flat_arena_,FLAT_ARENA_SIZE);
 }

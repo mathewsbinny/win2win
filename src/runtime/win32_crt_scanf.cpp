@@ -1,4 +1,5 @@
 #include "win32_crt.hpp"
+#include "win32_crt_format.hpp"
 #include "win32_crt_stream.hpp"
 
 #ifdef _WIN32

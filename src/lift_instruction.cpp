@@ -66,6 +66,7 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
         lowered.uses_fast_x87=fp->uses_fast_x87;
         lowered.x87=std::move(fp->x87);
         lowered.sse_move=std::move(fp->sse_move);
+        lowered.sse_arithmetic=std::move(fp->sse_arithmetic);
         return std::move(fp->code);
     }
     // String opcodes are distinguished from SSE MOVSD by instruction category.
@@ -156,11 +157,6 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
         if(i.decoded.operand_width!=32)throw std::runtime_error("16-bit LEAVE not implemented");
         return "{auto p=s.r[wr::EBP];auto v=fm.load(p,32);s.r[wr::ESP]=p+4;s.r[wr::EBP]=v;}";
     }
-    if(i.decoded.meta.category==ZYDIS_CATEGORY_SETCC)return write(i,d,"wr::test_condition(s,"+std::to_string(i.decoded.opcode&15u)+")?1u:0u");
-    if(i.decoded.meta.category==ZYDIS_CATEGORY_CMOV) {
-        // CMOV's source load occurs even when the condition is false.
-        return "{auto value="+read(i,src)+";if(wr::test_condition(s,"+std::to_string(i.decoded.opcode&15u)+")){"+write(i,d,"value")+"}}";
-    }
     switch(op) {
     case ZYDIS_MNEMONIC_PREFETCHNTA:
     case ZYDIS_MNEMONIC_PREFETCHT0:
@@ -225,7 +221,8 @@ LoweredInstruction lower(const Instruction& i,bool skip_flags,bool fast_x87) {
         std::ranges::any_of(operands,[](const auto& operand){return operand.type==ZYDIS_OPERAND_TYPE_MEMORY;});
     result.code=translate_unlocked(i,skip_flags,fast_x87,result);
     if(result.branch || result.string_operation || result.scalar_alu || result.scalar_transfer ||
-       result.control_transfer || result.bit_operation || result.x87 || result.sse_move || result.scalar_integer)
+       result.control_transfer || result.bit_operation || result.x87 || result.sse_move ||
+       result.sse_arithmetic || result.scalar_integer)
         return result;
     if(i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK) {
         result.may_fault=true;

@@ -2,6 +2,72 @@
 
 namespace wr {
 
+void Memory::width_check(unsigned w) {
+    if(w!=8 && w!=16 && w!=32)throw std::runtime_error("unsupported memory width");
+}
+
+bool Memory::verify_code_slow(U32 base,std::span<const std::uint8_t> expected,bool* cacheable) {
+    auto guard=lock();
+    const std::size_t n=expected.size();
+    if(n && n<=PAGE) {
+        const std::size_t off=base&(PAGE-1);
+        const auto& entry=page_table_[base>>12];
+        if(entry.data && (entry.permissions&Execute) && off+n<=entry.valid_bytes) {
+            const bool ok=std::memcmp(entry.data+off,expected.data(),n)==0;
+            if(cacheable)*cacheable=ok && entry.owned && !(entry.permissions&Write);
+            return ok;
+        }
+    }
+    std::array<std::uint8_t,15> actual{};
+    validate(base,n,Execute);
+    bool all_cacheable=true;
+    spans(base,n,[&](Page& p,std::size_t off,std::size_t len,std::size_t done,U32){
+        if(!p.owned() || (p.permissions&Write))all_cacheable=false;
+        std::copy_n(p.bytes()+off,len,actual.data()+done);
+    });
+    const bool ok=std::memcmp(actual.data(),expected.data(),n)==0;
+    if(cacheable)*cacheable=ok && all_cacheable;
+    return ok;
+}
+
+Memory::U32 Memory::load_slow(U32 a,unsigned w) {
+    auto guard=lock();width_check(w);
+    const unsigned bytes=w>>3;
+    const std::size_t off=a&(PAGE-1);
+    const auto& entry=page_table_[a>>12];
+    if(entry.data && (entry.permissions&Read) && off+bytes<=entry.valid_bytes) {
+        if(multithreaded_ && flat_arena_ && entry.data+off==flat_arena_+a)
+            return load_atomic_bytes(entry.data+off,w);
+        U32 v=0;
+        std::memcpy(&v,entry.data+off,bytes);
+        return v;
+    }
+    validate(a,bytes,Read);
+    U32 v=0;spans(a,bytes,[&](Page& p,std::size_t o,std::size_t n,std::size_t done,U32){for(std::size_t i=0;i<n;++i)v|=U32(p.bytes()[o+i])<<unsigned(8*(done+i));});return v;
+}
+
+void Memory::store_slow(U32 a,U32 v,unsigned w) {
+    auto guard=lock();width_check(w);
+    const unsigned bytes=w>>3;
+    const std::size_t off=a&(PAGE-1);
+    const auto& entry=page_table_[a>>12];
+    if(entry.data && (entry.permissions&Write) && off+bytes<=entry.valid_bytes) {
+        if(entry.permissions&Execute)bump_exec_epoch();
+        if(multithreaded_ && flat_arena_ && entry.data+off==flat_arena_+a)
+            store_atomic_bytes(entry.data+off,v,w);
+        else
+            std::memcpy(entry.data+off,&v,bytes);
+        return;
+    }
+    validate(a,bytes,Write);
+    bool touched_exec=false;
+    spans(a,bytes,[&](Page& p,std::size_t o,std::size_t n,std::size_t done,U32){
+        if(p.permissions&Execute)touched_exec=true;
+        for(std::size_t i=0;i<n;++i)p.bytes()[o+i]=std::uint8_t(v>>unsigned(8*(done+i)));
+    });
+    if(touched_exec)bump_exec_epoch();
+}
+
 std::span<const std::uint8_t> Memory::readable_chunk(U32 address,std::size_t maximum) {
     const auto& r=region(address,Read);
     const auto offset=std::size_t(address-r.base);

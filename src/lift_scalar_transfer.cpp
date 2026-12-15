@@ -37,6 +37,20 @@ std::string render_operation(const Pop& op) {
     throw std::logic_error("invalid POP destination");
 }
 
+std::string render_condition(Condition condition) {
+    return "wr::test_condition(s," + std::to_string(static_cast<unsigned>(condition)) + ")";
+}
+
+std::string render_operation(const ConditionalSet& op) {
+    return lift_operands::render_write(op.destination, render_condition(op.condition) + "?1u:0u");
+}
+
+std::string render_operation(const ConditionalMove& op) {
+    // The source load can fault even when the condition is false.
+    return "{auto value=" + lift_operands::render_read(op.source) + ";if(" +
+           render_condition(op.condition) + "){" + lift_operands::render_write(op.destination, "value") + "}}";
+}
+
 } // namespace
 
 std::optional<Transfer> lower(const Instruction& instruction) {
@@ -44,6 +58,14 @@ std::optional<Transfer> lower(const Instruction& instruction) {
     const auto& source=instruction.operands[1];
     const auto mnemonic=instruction.decoded.mnemonic;
     const auto width=instruction.decoded.operand_width;
+    const auto category = instruction.decoded.meta.category;
+    if (category == ZYDIS_CATEGORY_SETCC || category == ZYDIS_CATEGORY_CMOV) {
+        const auto condition = static_cast<Condition>(instruction.decoded.opcode & 0x0fu);
+        if (category == ZYDIS_CATEGORY_SETCC)
+            return ConditionalSet{condition, lift_operands::lower_write(instruction, d)};
+        return ConditionalMove{condition, lift_operands::lower_read(instruction, source),
+                               lift_operands::lower_write(instruction, d)};
+    }
     switch (mnemonic) {
     case ZYDIS_MNEMONIC_MOV:
     case ZYDIS_MNEMONIC_MOVZX:

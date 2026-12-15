@@ -15,11 +15,8 @@ std::string require_full_cpu(std::string code,bool& needs_full_cpu) {
     return code;
 }
 
-unsigned sse_prefix(const Instruction& i) {
-    unsigned prefix=0;
-    for(unsigned n=0;n<i.decoded.raw.prefix_count;++n)if(i.decoded.raw.prefixes[n].type==ZYDIS_PREFIX_TYPE_MANDATORY)prefix=i.decoded.raw.prefixes[n].value;
-    return prefix;
-}
+using lift_sse_arithmetic::mandatory_prefix;
+
 bool mmx_register(const ZydisDecodedOperand& operand) {
     return operand.type==ZYDIS_OPERAND_TYPE_REGISTER &&
         operand.reg.value>=ZYDIS_REGISTER_MM0 && operand.reg.value<=ZYDIS_REGISTER_MM7;
@@ -160,126 +157,7 @@ std::string translate_scalar_conversion(const Instruction& i) {
 }
 std::string sse_native_name(const Instruction& i) {
     if(i.decoded.mnemonic==ZYDIS_MNEMONIC_CMPPS)return "wr_cmpps_"+std::to_string(i.operands[2].imm.value.u&7u);
-    const unsigned modrm=i.bytes.at(i.decoded.raw.modrm.offset);
-    return "wr_sse_"+std::to_string(sse_prefix(i))+"_"+std::to_string(i.decoded.opcode)+(modrm>=0xc0?"_r"+std::to_string(modrm-0xc0):"_m"+std::to_string((modrm>>3)&7));
-}
-bool packed_commutative_fp(ZydisMnemonic op) {
-    return op==ZYDIS_MNEMONIC_ADDPS || op==ZYDIS_MNEMONIC_MULPS ||
-           op==ZYDIS_MNEMONIC_ADDPD || op==ZYDIS_MNEMONIC_MULPD;
-}
-std::optional<std::string> try_inline_sse(const Instruction& i,bool& needs_full_cpu) {
-    if(i.decoded.opcode_map!=ZYDIS_OPCODE_MAP_0F || i.decoded.operand_count_visible<2)return {};
-    const auto op=i.decoded.mnemonic;
-    const auto& d=i.operands[0];
-    const auto& src=i.operands[1];
-    const auto is_xmm=[](const ZydisDecodedOperand& o){
-        return o.type==ZYDIS_OPERAND_TYPE_REGISTER && o.reg.value>=ZYDIS_REGISTER_XMM0 && o.reg.value<=ZYDIS_REGISTER_XMM7;
-    };
-    const auto xmm_i=[](const ZydisDecodedOperand& o){ return std::to_string(unsigned(o.reg.value-ZYDIS_REGISTER_XMM0)); };
-
-    if(!is_xmm(d))return {};
-    const auto di=xmm_i(d);
-    auto rhs_si=[&]()->std::optional<std::string> {
-        if(is_xmm(src))return "wr::xmm_load_si(s.fp,"+xmm_i(src)+")";
-        if(src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.size==128)return "wr::sse_mem_load128(m,"+address(i,src)+",16)";
-        return {};
-    };
-    // 3. Non-FP-exception bitwise & integer packed SIMD ops
-    const char* int_fn=nullptr;
-    switch(op) {
-    case ZYDIS_MNEMONIC_XORPS: case ZYDIS_MNEMONIC_XORPD: case ZYDIS_MNEMONIC_PXOR: int_fn="_mm_xor_si128";break;
-    case ZYDIS_MNEMONIC_ANDPS: case ZYDIS_MNEMONIC_ANDPD: case ZYDIS_MNEMONIC_PAND: int_fn="_mm_and_si128";break;
-    case ZYDIS_MNEMONIC_ANDNPS: case ZYDIS_MNEMONIC_ANDNPD: case ZYDIS_MNEMONIC_PANDN: int_fn="_mm_andnot_si128";break;
-    case ZYDIS_MNEMONIC_ORPS: case ZYDIS_MNEMONIC_ORPD: case ZYDIS_MNEMONIC_POR: int_fn="_mm_or_si128";break;
-    case ZYDIS_MNEMONIC_PADDB: int_fn="_mm_add_epi8";break;
-    case ZYDIS_MNEMONIC_PADDW: int_fn="_mm_add_epi16";break;
-    case ZYDIS_MNEMONIC_PADDD: int_fn="_mm_add_epi32";break;
-    case ZYDIS_MNEMONIC_PADDQ: int_fn="_mm_add_epi64";break;
-    case ZYDIS_MNEMONIC_PSUBB: int_fn="_mm_sub_epi8";break;
-    case ZYDIS_MNEMONIC_PSUBW: int_fn="_mm_sub_epi16";break;
-    case ZYDIS_MNEMONIC_PSUBD: int_fn="_mm_sub_epi32";break;
-    case ZYDIS_MNEMONIC_PSUBQ: int_fn="_mm_sub_epi64";break;
-    case ZYDIS_MNEMONIC_PMULLW: int_fn="_mm_mullo_epi16";break;
-    case ZYDIS_MNEMONIC_PMADDWD: int_fn="_mm_madd_epi16";break;
-    default:break;
-    }
-    if(int_fn) {
-        if(auto r=rhs_si())return "wr::xmm_store_si(s.fp,"+di+","+std::string(int_fn)+"(wr::xmm_load_si(s.fp,"+di+"),"+*r+"));";
-        return {};
-    }
-    if(op==ZYDIS_MNEMONIC_UNPCKLPS || op==ZYDIS_MNEMONIC_UNPCKHPS) {
-        if(auto r=rhs_si()) {
-            const char* fn=op==ZYDIS_MNEMONIC_UNPCKLPS?"_mm_unpacklo_ps":"_mm_unpackhi_ps";
-            return "wr::xmm_store_ps(s.fp,"+di+","+std::string(fn)+"(wr::xmm_load_ps(s.fp,"+di+"),_mm_castsi128_ps("+*r+")));";
-        }
-        return {};
-    }
-    // 4. Hot FP arithmetic ops guarded by exact inline MXCSR check/merge
-    const char* ps_fn=nullptr;
-    const char* ss_fn=nullptr;
-    const char* pd_fn=nullptr;
-    const char* sd_fn=nullptr;
-    switch(op) {
-    case ZYDIS_MNEMONIC_ADDPS: ps_fn="_mm_add_ps";break;
-    case ZYDIS_MNEMONIC_SUBPS: ps_fn="_mm_sub_ps";break;
-    case ZYDIS_MNEMONIC_MULPS: ps_fn="_mm_mul_ps";break;
-    case ZYDIS_MNEMONIC_DIVPS: ps_fn="_mm_div_ps";break;
-    case ZYDIS_MNEMONIC_MINPS: ps_fn="_mm_min_ps";break;
-    case ZYDIS_MNEMONIC_MAXPS: ps_fn="_mm_max_ps";break;
-    case ZYDIS_MNEMONIC_ADDSS: ss_fn="_mm_add_ss";break;
-    case ZYDIS_MNEMONIC_SUBSS: ss_fn="_mm_sub_ss";break;
-    case ZYDIS_MNEMONIC_MULSS: ss_fn="_mm_mul_ss";break;
-    case ZYDIS_MNEMONIC_DIVSS: ss_fn="_mm_div_ss";break;
-    case ZYDIS_MNEMONIC_MINSS: ss_fn="_mm_min_ss";break;
-    case ZYDIS_MNEMONIC_MAXSS: ss_fn="_mm_max_ss";break;
-    case ZYDIS_MNEMONIC_ADDPD: pd_fn="_mm_add_pd";break;
-    case ZYDIS_MNEMONIC_SUBPD: pd_fn="_mm_sub_pd";break;
-    case ZYDIS_MNEMONIC_MULPD: pd_fn="_mm_mul_pd";break;
-    case ZYDIS_MNEMONIC_DIVPD: pd_fn="_mm_div_pd";break;
-    case ZYDIS_MNEMONIC_ADDSD: sd_fn="_mm_add_sd";break;
-    case ZYDIS_MNEMONIC_SUBSD: sd_fn="_mm_sub_sd";break;
-    case ZYDIS_MNEMONIC_MULSD: sd_fn="_mm_mul_sd";break;
-    case ZYDIS_MNEMONIC_DIVSD: sd_fn="_mm_div_sd";break;
-    default:break;
-    }
-    if(packed_commutative_fp(op)) {
-        const auto rhs=rhs_si();
-        if(!rhs)return {};
-        const bool packed_double=pd_fn!=nullptr;
-        const std::string cast=packed_double?"_mm_castsi128_pd":"_mm_castsi128_ps";
-        const std::string lane=packed_double?"std::uint64_t":"wr::U32";
-        const std::string store=packed_double?"wr::xmm_store_pd":"wr::xmm_store_ps";
-        const std::string fn=packed_double?pd_fn:ps_fn;
-        const std::string operand=is_xmm(src)?"nullptr":"&_rhs";
-        // A compiler may commute the intrinsic operands, which can change
-        // the selected NaN payload. Execute the exact guest form in that case.
-        return require_full_cpu("{alignas(16) __m128i _rhs="+*rhs+";const auto _lhs=wr::xmm_load_si(s.fp,"+di+");"
-               "if(wr::sse_overlapping_nans<"+lane+">(_lhs,_rhs))wr::sse_execute(s,"+sse_native_name(i)+","+operand+");"
-               "else wr::sse_fp_guard(s,[&]{"+store+"(s.fp,"+di+","+fn+"("+cast+"(_lhs),"+cast+"(_rhs)));});}",needs_full_cpu);
-    }
-    if(ps_fn) {
-        if(auto r=rhs_si())
-            return require_full_cpu("{const __m128 _rhs=_mm_castsi128_ps("+*r+");wr::sse_fp_guard(s,[&]{wr::xmm_store_ps(s.fp,"+di+","+std::string(ps_fn)+"(wr::xmm_load_ps(s.fp,"+di+"),_rhs));});}",needs_full_cpu);
-    }
-    if(ss_fn) {
-        std::string r;
-        if(is_xmm(src))r="wr::xmm_load_ps(s.fp,"+xmm_i(src)+")";
-        else if(src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.size==32)r="wr::sse_mem_load32_ps(m,"+address(i,src)+")";
-        if(!r.empty())
-            return require_full_cpu("{const __m128 _rhs="+r+";wr::sse_fp_guard(s,[&]{wr::xmm_store_ps(s.fp,"+di+","+std::string(ss_fn)+"(wr::xmm_load_ps(s.fp,"+di+"),_rhs));});}",needs_full_cpu);
-    }
-    if(pd_fn) {
-        if(auto r=rhs_si())
-            return require_full_cpu("{const __m128d _rhs=_mm_castsi128_pd("+*r+");wr::sse_fp_guard(s,[&]{wr::xmm_store_pd(s.fp,"+di+","+std::string(pd_fn)+"(wr::xmm_load_pd(s.fp,"+di+"),_rhs));});}",needs_full_cpu);
-    }
-    if(sd_fn) {
-        std::string r;
-        if(is_xmm(src))r="wr::xmm_load_pd(s.fp,"+xmm_i(src)+")";
-        else if(src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.size==64)r="wr::sse_mem_load64_pd(m,"+address(i,src)+")";
-        if(!r.empty())
-            return require_full_cpu("{const __m128d _rhs="+r+";wr::sse_fp_guard(s,[&]{wr::xmm_store_pd(s.fp,"+di+","+std::string(sd_fn)+"(wr::xmm_load_pd(s.fp,"+di+"),_rhs));});}",needs_full_cpu);
-    }
-    return {};
+    return lift_sse_arithmetic::native_name(lift_sse_arithmetic::native_encoding(i));
 }
 
 std::string translate_sse(const Instruction& i,Lowering& lowered) {
@@ -372,7 +250,7 @@ std::string translate_sse(const Instruction& i,Lowering& lowered) {
         return require_full_cpu("wr::pshufd(s,"+dst+","+std::to_string(src.reg.value-ZYDIS_REGISTER_XMM0)+","+control+");",needs_full_cpu);
     }
     if(op==ZYDIS_MNEMONIC_MOVQ && i.decoded.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY) {
-        const auto prefix=sse_prefix(i);
+        const auto prefix=mandatory_prefix(i);
         const auto& destination=i.operands[0];const auto& source=i.operands[1];
         const auto xmm=[](const ZydisDecodedOperand& operand){return unsigned(operand.reg.value-ZYDIS_REGISTER_XMM0);};
         const auto is_xmm=[](const ZydisDecodedOperand& operand){return operand.type==ZYDIS_OPERAND_TYPE_REGISTER && operand.reg.value>=ZYDIS_REGISTER_XMM0 && operand.reg.value<=ZYDIS_REGISTER_XMM7;};
@@ -413,15 +291,10 @@ std::string translate_sse(const Instruction& i,Lowering& lowered) {
         }
         throw std::runtime_error("unsupported SSE packed half move form");
     }
-    if(op==ZYDIS_MNEMONIC_SHUFPS && i.decoded.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY) {
-        const auto& destination=i.operands[0];
-        const auto& source=i.operands[1];
-        const auto dst=std::to_string(unsigned(destination.reg.value-ZYDIS_REGISTER_XMM0));
-        const auto control=number(std::uint32_t(i.operands[2].imm.value.u));
-        if(source.type==ZYDIS_OPERAND_TYPE_MEMORY)
-            return require_full_cpu("wr::shufps(s,m,"+dst+","+address(i,source)+","+control+");",needs_full_cpu);
-        const auto src=std::to_string(unsigned(source.reg.value-ZYDIS_REGISTER_XMM0));
-        return require_full_cpu("wr::shufps(s,"+dst+","+src+","+control+");",needs_full_cpu);
+    if (auto arithmetic = lift_sse_arithmetic::lower(i)) {
+        needs_full_cpu = lift_sse_arithmetic::needs_full_cpu(*arithmetic);
+        lowered.sse_arithmetic = std::move(arithmetic);
+        return {};
     }
     if(op==ZYDIS_MNEMONIC_CMPSS && i.decoded.encoding==ZYDIS_INSTRUCTION_ENCODING_LEGACY) {
         lowered.may_fault=true;
@@ -449,10 +322,9 @@ std::string translate_sse(const Instruction& i,Lowering& lowered) {
         lowered.sse_move = std::move(move);
         return {};
     }
-    if(auto fast=try_inline_sse(i,needs_full_cpu))return *fast;
     needs_full_cpu=true;
     static const std::set<unsigned> recipes={0x10,0x11,0x14,0x15,0x28,0x29,0x2e,0x2f,0x51,0x52,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5a,0x5b,0x5c,0x5d,0x5e,0x5f,0x6610,0x6611,0x6628,0x6629,0x662e,0x662f,0x6651,0x6654,0x6655,0x6656,0x6657,0x6658,0x6659,0x665a,0x665b,0x665c,0x665d,0x665e,0x665f,0x6660,0x6661,0x6662,0x6663,0x6664,0x6665,0x6666,0x6667,0x6668,0x6669,0x666a,0x666b,0x666c,0x666d,0x666f,0x6674,0x6675,0x6676,0x667f,0x66d1,0x66d2,0x66d3,0x66d4,0x66d5,0x66d8,0x66d9,0x66da,0x66db,0x66dc,0x66dd,0x66de,0x66df,0x66e0,0x66e1,0x66e2,0x66e3,0x66e4,0x66e5,0x66e6,0x66e8,0x66e9,0x66ea,0x66eb,0x66ec,0x66ed,0x66ee,0x66ef,0x66f1,0x66f2,0x66f3,0x66f4,0x66f5,0x66f6,0x66f8,0x66f9,0x66fa,0x66fb,0x66fc,0x66fd,0x66fe,0xf210,0xf211,0xf251,0xf258,0xf259,0xf25a,0xf25c,0xf25d,0xf25e,0xf25f,0xf2e6,0xf310,0xf311,0xf351,0xf352,0xf353,0xf358,0xf359,0xf35a,0xf35b,0xf35c,0xf35d,0xf35e,0xf35f,0xf36f,0xf37f,0xf3e6};
-    if(!recipes.contains((sse_prefix(i)<<8)|i.decoded.opcode))throw std::runtime_error("SIMD instruction recipe not implemented");
+    if(!recipes.contains((mandatory_prefix(i)<<8)|i.decoded.opcode))throw std::runtime_error("SIMD instruction recipe not implemented");
     bool integer_flags=false;const auto name=std::string(ZydisMnemonicGetString(op));
     integer_flags=name=="comiss" || name=="comisd" || name=="ucomiss" || name=="ucomisd";
     for(unsigned n=0;n<i.decoded.operand_count_visible;++n) {
@@ -502,9 +374,9 @@ std::optional<std::string> native_declaration(const Instruction& instruction, Em
 
     const auto op = instruction.decoded.mnemonic;
     if (emission == Emission::generated_project) {
-        bool needs_full_cpu = false;
-        if (lift_sse_move::lower(instruction) ||
-            (try_inline_sse(instruction, needs_full_cpu) && !packed_commutative_fp(op)))
+        if (lift_sse_move::lower(instruction)) return std::nullopt;
+        if (const auto arithmetic = lift_sse_arithmetic::lower(instruction);
+            arithmetic && lift_sse_arithmetic::omit_generated_native_declaration(*arithmetic))
             return std::nullopt;
         if (op == ZYDIS_MNEMONIC_CMPSS || op == ZYDIS_MNEMONIC_HADDPS)
             return std::nullopt;

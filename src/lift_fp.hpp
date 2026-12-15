@@ -2,6 +2,7 @@
 
 #include "lift_x87.hpp"
 #include "lift_sse_move.hpp"
+#include "lift_sse_arithmetic.hpp"
 
 namespace wr::lift_fp {
 
@@ -9,6 +10,7 @@ struct Lowering {
     std::string code;
     std::optional<lift_x87::Operation> x87;
     std::optional<lift_sse_move::Operation> sse_move;
+    std::optional<lift_sse_arithmetic::Operation> sse_arithmetic;
     bool needs_full_cpu{};
     bool may_fault{};
     bool uses_fast_x87{};

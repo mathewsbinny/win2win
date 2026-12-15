@@ -102,6 +102,7 @@ add_library(win2win_compiler_objects OBJECT
   src/lift_fp.cpp
   src/lift_x87.cpp
   src/lift_sse_move.cpp
+  src/lift_sse_arithmetic.cpp
   src/lift_scalar_integer.cpp
   src/lift_instruction.cpp
   src/lift_operands.cpp
@@ -179,7 +180,7 @@ if(WIN2WIN_SANITIZERS)
     target_link_options(win2win_core_options INTERFACE -fsanitize=address,undefined)
   endif()
 endif()
-add_library(win2win_guest src/runtime/process.cpp src/runtime/process_callbacks.cpp src/runtime/process_exceptions.cpp src/runtime/process_fls.cpp src/runtime/process_snapshot.cpp src/runtime/process_loader.cpp src/runtime/process_threads.cpp src/runtime/win32.cpp src/runtime/win32_nls.cpp src/runtime/nls_reference.cpp src/runtime/win32_profiles.cpp src/runtime/win32_files.cpp src/runtime/win32_sync.cpp src/runtime/win32_threads.cpp src/runtime/win32_crt.cpp src/runtime/win32_crt_time.cpp src/runtime/gui.cpp src/runtime/directdraw.cpp src/runtime/direct3d9.cpp src/runtime/direct3d11.cpp src/runtime/dxgi.cpp src/runtime/registry.cpp src/runtime/winsock.cpp src/runtime/xinput.cpp src/runtime/ole.cpp src/runtime/ole_activation.cpp src/runtime/ole_apartment_streams.cpp src/runtime/ole_proxy_security.cpp src/runtime/ole_stream.cpp src/runtime/d3dx9_math.cpp src/runtime/common_controls.cpp src/runtime/d3d_reflect.cpp src/runtime/d3dx_textures.cpp src/runtime/d3dx11_compile.cpp)
+add_library(win2win_guest src/runtime/process.cpp src/runtime/process_callbacks.cpp src/runtime/process_exceptions.cpp src/runtime/process_fls.cpp src/runtime/process_snapshot.cpp src/runtime/process_loader.cpp src/runtime/process_threads.cpp src/runtime/win32.cpp src/runtime/win32_nls.cpp src/runtime/nls_reference.cpp src/runtime/win32_profiles.cpp src/runtime/win32_files.cpp src/runtime/win32_sync.cpp src/runtime/win32_threads.cpp src/runtime/win32_crt.cpp src/runtime/win32_crt_format.cpp src/runtime/win32_crt_time.cpp src/runtime/gui.cpp src/runtime/directdraw.cpp src/runtime/direct3d9.cpp src/runtime/direct3d11.cpp src/runtime/dxgi.cpp src/runtime/registry.cpp src/runtime/winsock.cpp src/runtime/xinput.cpp src/runtime/ole.cpp src/runtime/ole_activation.cpp src/runtime/ole_apartment_streams.cpp src/runtime/ole_proxy_security.cpp src/runtime/ole_stream.cpp src/runtime/d3dx9_math.cpp src/runtime/common_controls.cpp src/runtime/d3d_reflect.cpp src/runtime/d3dx_textures.cpp src/runtime/d3dx11_compile.cpp)
 find_package(Threads REQUIRED)
 target_sources(win2win_guest PRIVATE src/runtime/win32_heap.cpp src/runtime/process_runner.cpp src/runtime/process_differential.cpp src/runtime/file_overlap.cpp src/runtime/diagnostics.cpp src/runtime/dbghelp.cpp src/runtime/interpreter.cpp src/runtime/hotspots.cpp)
 if(WIN2WIN_CLANG_TIDY)

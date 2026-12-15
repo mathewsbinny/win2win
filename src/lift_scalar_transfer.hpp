@@ -27,7 +27,24 @@ struct Pop {
     PopTarget target;
 };
 
-using Transfer = std::variant<Move, LoadAddress, Push, Pop>;
+enum class Condition : unsigned {
+    overflow, not_overflow, below, not_below, equal, not_equal,
+    below_or_equal, above, sign, not_sign, parity, not_parity,
+    less, greater_or_equal, less_or_equal, greater,
+};
+
+struct ConditionalSet {
+    Condition condition;
+    lift_operands::Destination destination;
+};
+
+struct ConditionalMove {
+    Condition condition;
+    lift_operands::ScalarOperand source;
+    lift_operands::Destination destination;
+};
+
+using Transfer = std::variant<Move, LoadAddress, Push, Pop, ConditionalSet, ConditionalMove>;
 
 std::optional<Transfer> lower(const Instruction& instruction);
 std::string render(const Transfer& transfer);
