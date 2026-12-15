@@ -161,12 +161,13 @@ cover only the generated C++ objects and their precompiled header.
 The full Release MSVC build linked in 4h 4m 15s at 1,273,615,872 bytes.
 Generated C++ shrank 46.5%. The 83 comparable completed unity objects took
 35.5% fewer bytes before linking. All pinned graph records and 22 Verification
-Mode tests passed. Checkpoint 1783 remained paused at build step 161 of 258.
+Mode tests passed. The standard checkpoint 1783 build was retired before
+linking, at step 161 of 258.
 
 The compact build reached the opening Aurora boat sequence using the opt-in
 Bink hooks and foreground menu input. Over 55 seconds it recorded 49 presents
-with a 1.03s median interval and a 1.77s p99. The exact comparison awaits the
-Checkpoint 1783 build and a run of the same scene with the same settings.
+with a 1.03s median interval and a 1.77s p99. A matched original-versus-translated
+measurement is planned for the future checkpoint 1784 baseline.
 
 On eight representative generated files, compiling with unity batches of
 four took 82.9s compared with 98.6s for a batch of eight. A separate bounded

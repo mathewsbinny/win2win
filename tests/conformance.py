@@ -65,7 +65,22 @@ def run(args: list[str], **kw) -> subprocess.CompletedProcess:
     return p
 
 
-def compile_library(directory: Path, names: list[str], cxx: str) -> ct.CDLL:
+def add_runtime_link_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument('--core-lib', type=Path, help='runtime core library built with the tool')
+    parser.add_argument('--native-lib', type=Path, help='native x87 and SIMD helper library')
+    parser.add_argument('--config', default='Release', help='build configuration for the MSVC runtime')
+
+
+def compile_library(directory: Path, names: list[str], options: argparse.Namespace) -> ct.CDLL:
+    cxx = options.cxx
+    msvc = Path(cxx).name.lower() in ('cl', 'cl.exe')
+    prefix, suffix = ('', '.lib') if msvc else ('lib', '.a')
+    build_directory = options.tool.resolve().parent
+    core_lib = options.core_lib or build_directory / f'{prefix}win2win_core{suffix}'
+    native_lib = options.native_lib or build_directory / f'{prefix}win2win_native{suffix}'
+    libraries = [str(core_lib.resolve())]
+    if options.native_lib or native_lib.is_file():
+        libraries.append(str(native_lib.resolve()))
     includes='\n'.join(f'#include "{name}.cpp"' for name in names)
     dispatch='\n'.join(f'case {i}: {name}(s,m,stop,10000);break;' for i,name in enumerate(names))
     wrapper=includes+r'''
@@ -98,12 +113,15 @@ EXPORT int wr_execute(unsigned id,wr::U32* state,unsigned char* stack,std::size_
 }
 '''
     (directory/'wrapper.cpp').write_text(wrapper,encoding='utf-8')
-    if Path(cxx).name.lower() in ('cl','cl.exe'):
-        library=directory/'cases.dll'
-        run([cxx,'/nologo','/std:c++20','/EHsc','/O2','/LD',f'/I{ROOT / "include"}',str(directory/'wrapper.cpp'),f'/Fe:{library}'],cwd=directory)
+    if msvc:
+        library = directory / 'cases.dll'
+        crt = '/MDd' if options.config == 'Debug' else '/MD'
+        run([cxx, '/nologo', '/std:c++20', '/EHsc', '/O2', '/LD', crt,
+             f'/I{ROOT / "include"}', str(directory / 'wrapper.cpp'), *libraries,
+             f'/Fe:{library}'], cwd=directory)
     else:
         library=directory/('cases.dll' if os.name=='nt' else 'cases.so')
-        run([cxx,'-std=c++20','-O2','-shared','-fPIC','-I',str(ROOT/'include'),str(directory/'wrapper.cpp'),'-o',str(library)],cwd=directory)
+        run([cxx,'-std=c++20','-O2','-shared','-fPIC','-I',str(ROOT/'include'),str(directory/'wrapper.cpp'),*libraries,'-o',str(library)],cwd=directory)
     dll=ct.CDLL(str(library))
     dll.wr_execute.argtypes=[ct.c_uint,ct.POINTER(ct.c_uint32),ct.POINTER(ct.c_ubyte),ct.c_size_t,ct.POINTER(ct.c_ubyte),ct.c_size_t,ct.c_uint32,ct.c_uint32,ct.POINTER(ct.c_ubyte)]
     dll.wr_execute.restype=ct.c_int
@@ -322,6 +340,7 @@ def main():
     ap.add_argument('--function-cases',type=Path,
                     help='JSON cases with register, stack and guest memory inputs and optional per-case lift_seeds')
     ap.add_argument('--self-test-functions',action='store_true',help='test the function harness on a built-in PE32 fixture')
+    add_runtime_link_arguments(ap)
     args=ap.parse_args()
     if args.function_cases and (not args.target or args.entry or args.self_test_functions):
         ap.error('--function-cases requires --target and supplies its own entry addresses')
@@ -359,7 +378,7 @@ def main():
             run([str(args.tool),'lift',str(p),str(args.out/(name+'.cpp')),'--name',name])
             image_path=args.out/(name+'.bin');run([str(args.tool),'dump-image',str(p),str(image_path)])
             names.append(name);images.append((label,image_path.read_bytes(),0x400000,0x401000))
-    library=compile_library(args.out,names,args.cxx)
+    library=compile_library(args.out,names,args)
     results=[]
     if functions is not None:
         results=check_function_cases(library,functions,function_case_lifts,images[0][1],images[0][2])

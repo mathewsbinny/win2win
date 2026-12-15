@@ -817,7 +817,8 @@ if(BUILD_TESTING AND WIN2WIN_CONFORMANCE)
     set_tests_properties(crt_program PROPERTIES TIMEOUT 180)
   endif()
   add_test(NAME controlflow COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/controlflow.py
-    --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --out ${CMAKE_CURRENT_BINARY_DIR}/controlflow)
+    --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --out ${CMAKE_CURRENT_BINARY_DIR}/controlflow
+    --core-lib $<TARGET_FILE:win2win_core> --native-lib $<TARGET_FILE:win2win_native> --config "$<CONFIG>")
   set_target_properties(win2win_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
   add_test(NAME simd COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/floating.py
     --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --out ${CMAKE_CURRENT_BINARY_DIR}/simd
@@ -827,12 +828,14 @@ if(BUILD_TESTING AND WIN2WIN_CONFORMANCE)
     --native-lib $<TARGET_FILE:win2win_native> --core-lib $<TARGET_FILE:win2win_core> --config "$<CONFIG>" --vectors 192)
   add_test(NAME conformance COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance.py
     --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER}
-    --out ${CMAKE_CURRENT_BINARY_DIR}/conformance --vectors 256)
+    --out ${CMAKE_CURRENT_BINARY_DIR}/conformance --vectors 256
+    --core-lib $<TARGET_FILE:win2win_core> --native-lib $<TARGET_FILE:win2win_native> --config "$<CONFIG>")
   add_test(NAME hot_blocks COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/hot_blocks.py
     --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
     --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/hot_blocks_fixture)
   set_tests_properties(hot_blocks PROPERTIES TIMEOUT 360)
   add_test(NAME function_differential COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance.py
     --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER}
-    --out ${CMAKE_CURRENT_BINARY_DIR}/function_differential --self-test-functions)
+    --out ${CMAKE_CURRENT_BINARY_DIR}/function_differential --self-test-functions
+    --core-lib $<TARGET_FILE:win2win_core> --native-lib $<TARGET_FILE:win2win_native> --config "$<CONFIG>")
 endif()

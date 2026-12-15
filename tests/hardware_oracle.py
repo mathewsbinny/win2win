@@ -125,6 +125,7 @@ def main():
     ap.add_argument('--out',required=True,type=Path)
     ap.add_argument('--cxx',default='c++')
     ap.add_argument('--vectors',type=int,default=32)
+    c.add_runtime_link_arguments(ap)
     a=ap.parse_args()
     if platform.system()!='Linux' or platform.machine() not in ('x86_64','amd64'):
         print('SKIP: native i386 oracle requires Linux x86-64');return 77
@@ -135,7 +136,7 @@ def main():
         c.run([str(a.tool),'lift',str(p),str(a.out/(name+'.cpp')),'--name',name])
         mapped=a.out/(name+'.bin');c.run([str(a.tool),'dump-image',str(p),str(mapped)])
         names.append(name);images.append((label,mapped.read_bytes()))
-    dll=c.compile_library(a.out,names,a.cxx);reports=[]
+    dll=c.compile_library(a.out,names,a);reports=[]
     for case_id,(label,image) in enumerate(images):
         rows=list(c.vectors(a.vectors,case_id+8675309))
         raw=b''.join(struct.pack('<9I',*regs,flags)+bytes(mem) for regs,flags,mem in rows)

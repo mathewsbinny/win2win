@@ -7,7 +7,9 @@ import conformance as c
 from fixtures import make_pe
 
 def main():
-    ap=argparse.ArgumentParser();ap.add_argument('--tool',required=True,type=Path);ap.add_argument('--out',required=True,type=Path);ap.add_argument('--cxx',default='c++');a=ap.parse_args()
+    ap=argparse.ArgumentParser();ap.add_argument('--tool',required=True,type=Path);ap.add_argument('--out',required=True,type=Path);ap.add_argument('--cxx',default='c++')
+    c.add_runtime_link_arguments(ap)
+    a=ap.parse_args()
     a.tool=a.tool.resolve();a.out=a.out.resolve();a.out.mkdir(parents=True,exist_ok=True)
     code=bytes.fromhex('83f8027719ff248500204000b811111111c3b822222222c3b833333333c3b844444444c3')
     data=struct.pack('<III',0x40100c,0x401012,0x401018)
@@ -53,7 +55,7 @@ def main():
         c.run([str(a.tool),'lift',str(p),str(a.out/(name+'.cpp')),'--name',name,*args])
         mapped=a.out/(name+'.bin');c.run([str(a.tool),'dump-image',str(p),str(mapped)])
         names.append(name);images.append((label,mapped.read_bytes()))
-    dll=c.compile_library(a.out,names,a.cxx)
+    dll=c.compile_library(a.out,names,a)
     results=[c.check_case(dll,k,label,image,0x400000,0x401000,256) for k,(label,image) in enumerate(images)]
     result={'schema':'win2win.controlflow.v1','cases':results,'total_vectors':len(cases)*256,'negative_table_tests':negative_tests}
     (a.out/'report.json').write_text(json.dumps(result,indent=2)+'\n');print(json.dumps(result,indent=2))

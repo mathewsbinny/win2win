@@ -1,9 +1,11 @@
-# Current status (2026-12-12)
+# Current status (2026-12-15)
 
 Win2Win takes shipped PE32/i386 binaries as input and generates native Windows
-x64 projects while preserving 32-bit guest state. The latest source verified
-by the BFBC2 audit is `112f76c`. The original game, generated projects, runners,
-and raw traces are retained locally.
+x64 projects while preserving 32-bit guest state. The scoped maintenance pass
+closed at `0008f56`, with all six BFBC2 and Bink graph files preserved and all
+22 Verification Mode tests passing. The original game, generated projects,
+runners, and raw traces are retained locally. See the
+[fresh architecture audit](architecture-audit.md) for current priorities.
 
 ## BFBC2 and Bink offline audit
 
@@ -45,7 +47,9 @@ writer provenance of a cached factory object.
 
 ### Differential correctness
 
-All **22 Verification Mode tests** passed on the audited source. The offline
+All **4,981,133 pinned instruction sites** use typed lowering, with zero text
+fallbacks and zero lowering rejections. All **22 Verification Mode tests**
+passed on the audited source. The offline
 audit rechecked and dispositioned all five archived differential failures,
 including x87 and SIMD cases checked against native hardware. Four replay
 cases for the latest admitted callback matched the x86 oracle. Each result
@@ -55,6 +59,13 @@ The latest source also improves guarded byte-remapped switch recovery, models
 legacy Winsock resolver lookups, and raises a guest protection fault for scalar
 user-mode port I/O. Generated code checks guest instruction bytes at runtime
 and accounts for the execution budget precisely when a slice stops.
+
+## Win32 source reconstruction
+
+The separate 98,358-row x86 source index has **14,203 byte-verified function
+bodies**. A bounded BFBC2 startup checkpoint verified behavior for **2,989 of
+2,989 non-null C++ initializer slots** in order. The standalone x86 menu,
+playable level, and whole-game PE identity remain separate open milestones.
 
 ## Checkpoint history and next build
 
