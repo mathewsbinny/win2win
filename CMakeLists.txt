@@ -102,6 +102,7 @@ add_library(win2win_compiler_objects OBJECT
   src/lift_operands.cpp
   src/lift_scalar_alu.cpp
   src/lift_scalar_transfer.cpp
+  src/lift_control_transfer.cpp
   src/project_output.cpp)
 target_link_libraries(win2win_compiler_objects PRIVATE win2win_core_options)
 if(BUILD_SHARED_LIBS)

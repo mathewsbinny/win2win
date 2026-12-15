@@ -2,6 +2,7 @@
 
 #include "lift_scalar_alu.hpp"
 #include "lift_scalar_transfer.hpp"
+#include "lift_control_transfer.hpp"
 
 namespace wr::lift_instruction {
 
@@ -31,6 +32,7 @@ struct LoweredInstruction {
     std::optional<StringOperation> string_operation;
     std::optional<lift_scalar_alu::AluInstruction> scalar_alu;
     std::optional<lift_scalar_transfer::Transfer> scalar_transfer;
+    std::optional<lift_control_transfer::Transfer> control_transfer;
     bool needs_full_cpu{};
     bool may_fault{};
     bool uses_fast_x87{};

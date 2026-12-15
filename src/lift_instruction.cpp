@@ -109,16 +109,9 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
         lowered.branch=lower_branch_condition(i);
         return {};
     }
-    if(op==ZYDIS_MNEMONIC_JMP || op==ZYDIS_MNEMONIC_CALL) {
-        if(i.decoded.operand_width!=32)throw std::runtime_error("16-bit control transfer not implemented");
-        const auto target=i.target?number(*i.target):read(i,d);
-        return "{auto target="+target+";"+(op==ZYDIS_MNEMONIC_CALL?"wr::push(s,m,"+number(i.next())+"); ":"")+"s.eip=target;}";
-    }
-    if(op==ZYDIS_MNEMONIC_RET) {
-        if(i.decoded.operand_width!=32)throw std::runtime_error("16-bit return not implemented");
-        auto result=std::string("s.eip=wr::pop(s,m);");
-        if(i.decoded.operand_count_visible)result+="s.r[wr::ESP]+="+number(std::uint32_t(d.imm.value.u))+";";
-        return result;
+    if(op==ZYDIS_MNEMONIC_JMP || op==ZYDIS_MNEMONIC_CALL || op==ZYDIS_MNEMONIC_RET) {
+        lowered.control_transfer=lift_control_transfer::lower(i);
+        return {};
     }
     if(op==ZYDIS_MNEMONIC_IN || op==ZYDIS_MNEMONIC_OUT) {
         lowered.may_fault=true;
@@ -320,7 +313,8 @@ LoweredInstruction lower(const Instruction& i,bool skip_flags,bool fast_x87) {
     result.may_fault=i.decoded.mnemonic!=ZYDIS_MNEMONIC_LEA &&
         std::ranges::any_of(operands,[](const auto& operand){return operand.type==ZYDIS_OPERAND_TYPE_MEMORY;});
     result.code=translate_unlocked(i,skip_flags,fast_x87,result);
-    if(result.branch || result.string_operation || result.scalar_alu || result.scalar_transfer)return result;
+    if(result.branch || result.string_operation || result.scalar_alu || result.scalar_transfer || result.control_transfer)
+        return result;
     if(i.decoded.mnemonic==ZYDIS_MNEMONIC_CMPXCHG8B)return result; // the helper holds the memory lock
     if(i.decoded.mnemonic==ZYDIS_MNEMONIC_XCHG && (i.operands[0].type==ZYDIS_OPERAND_TYPE_MEMORY || i.operands[1].type==ZYDIS_OPERAND_TYPE_MEMORY))
         return result; // handled via Memory::atomic_xchg
