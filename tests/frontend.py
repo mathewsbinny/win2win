@@ -1990,6 +1990,8 @@ class Frontend(unittest.TestCase):
         self.assertTrue(manifest['incremental_layout'])
         self.assertRegex((project / 'CMakeLists.txt').read_text(encoding='utf-8'),
                          r'option\(WIN2WIN_UNITY_BUILD "[^"]*" OFF\)')
+        self.assertRegex((project / 'CMakeLists.txt').read_text(encoding='utf-8'),
+                         r'option\(WIN2WIN_RUNTIME_ONLY_CORE "[^"]*" ON\)')
         self.assertIn(0x409000, manifest['roots'])
         self.assertNotEqual(manifest['instruction_map_sha256'], old_manifest['instruction_map_sha256'])
         dispatch = (project / 'dispatch.cpp').read_text(encoding='utf-8')

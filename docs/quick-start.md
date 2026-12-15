@@ -345,6 +345,11 @@ For projects generated with `--function-lift --fast-codegen`, repeat
 The option accelerates reachable instructions within each selected function group.
 Other sites use exact x87. The whole-project `--fast-x87` option is separate.
 
+Generated runner projects default to a runtime-only core library. It
+includes PE loading, instruction decoding, and execution support. Existing
+generated projects can select the same build with
+`-DWIN2WIN_RUNTIME_ONLY_CORE=ON`.
+
 For repeated function-lift builds, add `--incremental-layout`. It groups
 functions without recovered source filenames by 16 KiB guest address ranges.
 Use `--incremental-range-kib N` to choose 4, 8, 16, 32, 64, or 128 KiB.

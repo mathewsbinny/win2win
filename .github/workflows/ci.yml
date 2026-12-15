@@ -99,6 +99,15 @@ jobs:
           cmake -S . -B build-reduced -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
           -DWIN2WIN_RUNTIME_WINHTTP=OFF -DWIN2WIN_RUNTIME_IPHELPER=OFF -DWIN2WIN_RUNTIME_NETBIOS=OFF
           -DWIN2WIN_RUNTIME_WAVEAUDIO=OFF -DWIN2WIN_RUNTIME_DIRECTINPUT8=OFF -DWIN2WIN_RUNTIME_DIRECTSOUND=OFF
+          -DWIN2WIN_RUNTIME_ONLY_CORE=ON
+      - name: Check the guest build dependencies
+        shell: pwsh
+        run: |
+          $commands = ninja -C build-reduced -t commands win2win_guest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($commands -match 'win2win_compiler_objects|win2win_compiler[.]') {
+            throw 'The guest runtime still depends on compiler analysis or emission'
+          }
       - name: Compile the CLI and process fixture
         run: cmake --build build-reduced --parallel 2 --target win2win win2win_process_tests
       - name: Verify the reduced import catalog and runtime

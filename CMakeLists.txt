@@ -19,6 +19,7 @@ endif()
 option(WIN2WIN_SANITIZERS "Enable AddressSanitizer (and UBSan on GCC/Clang outside MSVC mode)" OFF)
 include(cmake/MSVCAddressSanitizer.cmake)
 option(WIN2WIN_HW_FAULT_MEM "Use OS VirtualProtect + SEH hardware-faulted FlatMem" OFF)
+option(WIN2WIN_RUNTIME_ONLY_CORE "Omit compiler analysis and emission from the runtime core archive" OFF)
 option(WIN2WIN_CLANG_TIDY "Run clang-tidy on Win2Win compiler and runtime sources" OFF)
 if(WIN2WIN_CLANG_TIDY)
   find_program(WIN2WIN_CLANG_TIDY_EXECUTABLE NAMES clang-tidy REQUIRED)
@@ -82,11 +83,14 @@ add_library(win2win_core_options INTERFACE)
 target_include_directories(win2win_core_options INTERFACE include)
 target_link_libraries(win2win_core_options INTERFACE Zydis)
 
-add_library(win2win_compiler_objects OBJECT
+add_library(win2win_image_objects OBJECT
   src/pe.cpp
   src/pe_modules.cpp
   src/resources.cpp
-  src/x86.cpp
+  src/x86.cpp)
+target_link_libraries(win2win_image_objects PRIVATE win2win_core_options)
+
+add_library(win2win_compiler_objects OBJECT
   src/call_summary.cpp
   src/cfg.cpp
   src/cfg_seed_analysis.cpp
@@ -99,23 +103,29 @@ add_library(win2win_compiler_objects OBJECT
   src/project_output.cpp)
 target_link_libraries(win2win_compiler_objects PRIVATE win2win_core_options)
 if(BUILD_SHARED_LIBS)
-  set_target_properties(win2win_compiler_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  set_target_properties(win2win_image_objects win2win_compiler_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
 endif()
-add_library(win2win_compiler STATIC $<TARGET_OBJECTS:win2win_compiler_objects>)
+add_library(win2win_compiler STATIC
+  $<TARGET_OBJECTS:win2win_image_objects>
+  $<TARGET_OBJECTS:win2win_compiler_objects>)
 target_link_libraries(win2win_compiler PUBLIC win2win_core_options)
 
-# Keep the standalone core archive usable by existing runtime consumers.
+# Existing consumers retain the combined archive unless they select runtime-only core.
 add_library(win2win_core
-  $<TARGET_OBJECTS:win2win_compiler_objects>
+  $<TARGET_OBJECTS:win2win_image_objects>
   src/compiled.cpp
   src/memory_arena.cpp
   src/memory_bytes.cpp
   src/memory_regions.cpp
   src/memory_snapshot.cpp
   src/simd_fault.cpp)
+if(NOT WIN2WIN_RUNTIME_ONLY_CORE)
+  target_sources(win2win_core PRIVATE $<TARGET_OBJECTS:win2win_compiler_objects>)
+endif()
 target_link_libraries(win2win_core PUBLIC win2win_core_options)
 if(WIN2WIN_CLANG_TIDY)
-  set_property(TARGET win2win_core win2win_compiler_objects PROPERTY CXX_CLANG_TIDY "${WR_CLANG_TIDY}")
+  set_property(TARGET win2win_core win2win_image_objects win2win_compiler_objects
+    PROPERTY CXX_CLANG_TIDY "${WR_CLANG_TIDY}")
 endif()
 if(MSVC)
   # Correct guest faults depend on C++ stack unwinding (locks, scratch pages,
@@ -138,6 +148,7 @@ else()
   set(WR_PROJECT_WARNINGS -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
 endif()
 target_compile_options(win2win_core PRIVATE ${WR_PROJECT_WARNINGS})
+target_compile_options(win2win_image_objects PRIVATE ${WR_PROJECT_WARNINGS})
 target_compile_options(win2win_compiler_objects PRIVATE ${WR_PROJECT_WARNINGS})
 if(WIN2WIN_SANITIZERS)
   if(MSVC)
@@ -266,6 +277,9 @@ if(BUILD_TESTING)
   add_test(NAME resources COMMAND win2win_resource_tests)
   add_executable(win2win_tests tests/core.cpp)
   target_link_libraries(win2win_tests PRIVATE win2win_core)
+  if(WIN2WIN_RUNTIME_ONLY_CORE)
+    target_link_libraries(win2win_tests PRIVATE win2win_compiler)
+  endif()
   add_test(NAME core COMMAND win2win_tests)
   add_executable(win2win_fp_faults tests/fp_faults.cpp)
   target_link_libraries(win2win_fp_faults PRIVATE win2win_core win2win_native)
