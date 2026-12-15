@@ -1376,8 +1376,11 @@ def decode_fixed_stack_store_leaf(code):
 def decode_fixed_address_load_leaf(code):
     if code.startswith(b"\xa1"):
         position, result, width = 1, "eax", 4
+    elif code.startswith(b"\xa0"):
+        position, result, width = 1, "al", 1
     else:
-        encoding = {b"\x8b\x05": ("eax", 4), b"\xd9\x05": ("st0", 4), b"\xdd\x05": ("st0", 8)}.get(bytes(code[:2]))
+        encoding = {b"\x8a\x05": ("al", 1), b"\x8b\x05": ("eax", 4),
+                    b"\xd9\x05": ("st0", 4), b"\xdd\x05": ("st0", 8)}.get(bytes(code[:2]))
         if encoding is None:
             return None
         result, width = encoding

@@ -212,6 +212,18 @@ def check_delayed_zero_receiver_fields():
         "8bc1 c70001020304 33c9 33c9 894804 c3")) is None
 
 
+def check_fixed_byte_load_recovery():
+    from leaf_decode import FIXED_ADDRESS_LOAD_KIND, decode_fixed_address_load_leaf
+
+    for opcode in ("a0", "8a05"):
+        code = bytes.fromhex(opcode + "00204000c3")
+        kind, operand, body, stack_bytes = decode_fixed_address_load_leaf(code)
+        assert kind == FIXED_ADDRESS_LOAD_KIND and stack_bytes == 0
+        assert operand == {"target_va": 0x402000, "width": 1, "result": "al"}
+        assert body == code
+    assert decode_fixed_address_load_leaf(bytes.fromhex("a000204000")) is None
+
+
 def check_receiver_byte_bit_recovery():
     cases = (
         ("8a41f8 2401 c3", -8, 0),
@@ -1089,6 +1101,7 @@ def main():
     check_ordered_swap_recovery()
     check_framed_shuffle_recovery()
     check_delayed_zero_receiver_fields()
+    check_fixed_byte_load_recovery()
     check_receiver_byte_bit_recovery()
     check_receipts()
     check_initializer_order()

@@ -628,7 +628,8 @@ def emit(out, routines, digest, *, fixed_data_fixture_base=None):
             arguments = ["0u"] * stack_slots
             stack_slots = 0
             width = operand["width"]
-            bits = "field" if width == 4 else "static_cast<std::uint64_t>(field) << 32"
+            bits = {1: "static_cast<std::uint8_t>(field)", 4: "field",
+                    8: "static_cast<std::uint64_t>(field) << 32"}[width]
             replay_setup = fixed_data_replay(operand, fixed_data_fixture_base, bits)
             raw = [f"        _emit {byte:#x}" for byte in bytes.fromhex(routine["x86_bytes"])]
             body = ["    __asm {", "        // This load requires the original data virtual address.", *raw, "    }"]
@@ -1380,6 +1381,8 @@ def emit(out, routines, digest, *, fixed_data_fixture_base=None):
             ret = "        _emit 0xc3" if routine["x86_bytes"].endswith("c3") else f"        ret {routine['stack_bytes']}"
             body = ["    __asm {", *instructions, ret, "    }"]
             result_type = "std::uint8_t"
+        elif kind == FIXED_ADDRESS_LOAD_KIND and operand["result"] == "al":
+            result_type = "std::uint8_t"
         elif kind == X87_LOAD_KIND or (kind == FIXED_ADDRESS_LOAD_KIND and operand["result"] == "st0"):
             result_type = "float" if operand["width"] == 4 else "double"
         elif kind == STACK_SSE_COPY_KIND:
@@ -1504,6 +1507,13 @@ def emit(out, routines, digest, *, fixed_data_fixture_base=None):
                 f"        if ({fill_call} != field || words[0] != 1 || words[1] != field || words[2] != field ||",
                 "            words[3] != field || words[4] != 5) return 3;",
                 "        return print_result(field);",
+            ]
+        elif kind == FIXED_ADDRESS_LOAD_KIND and operand["result"] == "al":
+            case = [
+                *replay_setup,
+                f"        const auto result = {call};",
+                "        if (result != static_cast<std::uint8_t>(field)) return 3;",
+                "        return print_result(result);",
             ]
         elif kind == X87_LOAD_KIND or (kind == FIXED_ADDRESS_LOAD_KIND and operand["result"] == "st0"):
             width = operand["width"]
