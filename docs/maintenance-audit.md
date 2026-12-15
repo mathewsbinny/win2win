@@ -64,7 +64,10 @@ verification gate.
 
 - Optional API lock timing reports contention at serialized multithreaded
   dispatch by thunk. The timing starts before waiting and excludes time
-  spent inside API handlers.
+  spent inside API handlers. Guest callback dispatch lives in
+  `src/runtime/process_callbacks.cpp`. A multithreaded fixture proves that
+  a worker can service a thunk while guest callback code runs. The callback
+  then returns with the original thread, TEB, stack, and last-error state.
 
 - Reconstruction cache keys follow local C/C++ includes and hash directory
   arguments outside the batch output. A verifier now reruns when those
@@ -236,7 +239,7 @@ outstanding requirement.
 | Fast x87 precision and cost | Partial | Verified inline paths preserve extended values and use native helpers for the remaining cases. Stack representation and performance work remain open. |
 | Hardware-fault unwind cost | Partial | Matched MSVC fixture builds quantify code and exception-directory growth. The arena translator now attributes nested and concurrent faults correctly and restores the prior thread handler. Generated BFBC2 runtime cost remains unmeasured. |
 | Unbounded retired pages | Addressed | Flat arena retirement waits for existing views to leave and then reclaims pages. Runtime tests exercise held views, concurrent access, release, and recommit. |
-| API mutex contention | Partial | Timing separates wait time from handler execution by thunk. Contention and callback lock scope still need workload evidence. |
+| API mutex contention | Partial | The timing fixture observes a contended thunk. The callback handoff fixture proves workers can enter a thunk and preserves callback state across that handoff. BFBC2 workload profiling remains open. |
 | Cross-boundary TLS and exceptions | Partial | Focused fixtures cover TLS and bounded guest unwind. Delay-loaded lifecycle and nested, vectored, or edited-context paths remain in roadmap item R4. |
 | Snapshot integrity | Addressed | Versioned checksums, image and module binding, and staged validation reject malformed restores. Tests cover legacy formats and state preservation after rejection. |
 | Formatting and static analysis | Addressed | The repository tracks C++ formatting and clang-tidy settings. CMake can enable analysis for the compiler and runtime. |

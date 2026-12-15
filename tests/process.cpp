@@ -76,6 +76,80 @@ bool indirect_trace_step(wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&) {
     }
 }
 
+void test_callback_lock_handoff() {
+    constexpr wr::U32 entry = 0x401000, main_return = 0x401004;
+    constexpr wr::U32 callback = 0x401010, callback_wait = 0x401014;
+    constexpr wr::U32 worker = 0x401020, worker_return = 0x401024;
+    constexpr wr::U32 invoke_thunk = 0x402000, probe_thunk = 0x402004;
+    constexpr wr::U32 callback_started = 0x402008, worker_result = 0x40200c;
+    const auto step_callback = [](wr::Cpu& cpu, wr::Memory& memory, std::uint64_t&) {
+        switch (cpu.eip) {
+        case entry:
+            wr::push(cpu, memory, main_return);
+            cpu.eip = memory.load(invoke_thunk, 32);
+            return true;
+        case main_return:
+            cpu.eip = wr::pop(cpu, memory);
+            return true;
+        case callback:
+            CHECK(cpu.thread_id == 1 && cpu.callback_depth == 1);
+            memory.store(callback_started, 1, 32);
+            cpu.eip = callback_wait;
+            return true;
+        case callback_wait: {
+            const auto result = memory.load(worker_result, 32);
+            if (result) {
+                cpu.r[wr::EAX] = result + memory.load(cpu.r[wr::ESP] + 4, 32);
+                cpu.eip = wr::pop(cpu, memory);
+                cpu.r[wr::ESP] += 4;
+            } else {
+                std::this_thread::yield();
+            }
+            return true;
+        }
+        case worker:
+            if (memory.load(callback_started, 32)) {
+                wr::push(cpu, memory, worker_return);
+                cpu.eip = memory.load(probe_thunk, 32);
+            } else {
+                std::this_thread::yield();
+            }
+            return true;
+        case worker_return:
+            cpu.eip = wr::pop(cpu, memory);
+            return true;
+        }
+        return false;
+    };
+
+    wr::ProcessOptions options;
+    options.multithreaded = true;
+    options.instruction_budget = 3000000;
+    wr::Process process(step_callback, options);
+    process.load(image());
+    const auto teb = process.cpu.fs_base;
+    process.register_api("fixture.dll", "Invoke", 0, [=](wr::Process& p) {
+        CHECK(p.cpu.thread_id == 1 && p.cpu.fs_base == teb);
+        const auto stack = p.cpu.r[wr::ESP];
+        p.last_error = 87;
+        const std::array<wr::U32, 1> args{16};
+        const auto result = p.callback(callback, args);
+        CHECK(p.cpu.r[wr::ESP] == stack && p.cpu.callback_depth == 0);
+        CHECK(p.cpu.thread_id == 1 && p.cpu.fs_base == teb && p.last_error == 87);
+        return result;
+    });
+    process.register_api("fixture.dll", "Probe", 0, [=](wr::Process& p) {
+        CHECK(p.cpu.thread_id != 1 && p.cpu.fs_base != teb && p.cpu.callback_depth == 0);
+        p.last_error = 5;
+        p.memory.store(worker_result, 26, 32);
+        return 0u;
+    });
+    process.memory.store(invoke_thunk, process.resolve("fixture.dll", "Invoke"), 32);
+    process.memory.store(probe_thunk, process.resolve("fixture.dll", "Probe"), 32);
+    CHECK(process.create_guest_thread(worker, 0, 0, false, 0));
+    CHECK(process.run() == 42);
+}
+
 void test_indirect_site_trace() {
     const auto invoke=[](wr::Process& p,wr::U32 target) {
         const std::array args{target};
@@ -331,6 +405,7 @@ try{
     const std::string abc="abc";CHECK(wr::sha256(std::span(reinterpret_cast<const std::uint8_t*>(abc.data()),abc.size()))=="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     std::vector<std::uint8_t> million(1000000,'a');CHECK(wr::sha256(million)=="cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
     test_indirect_site_trace();
+    test_callback_lock_handoff();
     {
         const auto branch=[](wr::Cpu& cpu,wr::Memory&,std::uint64_t&) {
             if(cpu.eip!=0x401000)return false;
