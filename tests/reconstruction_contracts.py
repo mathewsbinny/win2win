@@ -32,7 +32,7 @@ from checkpoint_sources import emit_verified_sources
 from checkpoint_recipe import (OPTIONAL_COMPOSITION_PATHS, OPTIONAL_RECIPE_PATHS,
                                REQUIRED_COMPOSITION_PATHS, REQUIRED_RECIPE_PATHS, validate_recipe)
 from reconstruction_cache import external_argument_inputs, fingerprint, publish, restore
-from run_reconstruction_batch import checkpoint_command, compare_observations, run_batch
+from run_reconstruction_batch import checkpoint_command, compare_observations, expand_recipe_argument, run_batch
 from reconstruction_verification import (JUNIT_NAME, WINDOWS_CHECKPOINT_TESTS,
                                          require_checkpoint_suite, verification_suite)
 from summarize_startup_coverage import checkpoint_diff, summarize
@@ -762,7 +762,9 @@ def check_checkpoint_suite(ctest):
 
 def check_behavior_gate():
     with TemporaryDirectory(prefix="w2w-behavior-gate-") as tmp:
-        root = Path(tmp)
+        root = Path(tmp) / "workspace.{native-path}"
+        root.mkdir()
+        assert expand_recipe_argument("{{out}}/{recipe}/{literal}", {"recipe": "path/{out}"}) == "{out}/path/{out}/{literal}"
         image = root / "fixture.exe"
         image.write_bytes(make_pe(b"\xC3"))
         recipe = root / "recipe.json"

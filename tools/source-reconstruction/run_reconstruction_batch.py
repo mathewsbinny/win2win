@@ -7,6 +7,7 @@ from contextlib import ExitStack
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -25,12 +26,21 @@ from reconstruction_coverage import GraphEdges, cached_graph_edges
 from reconstruction_verification import LOG_NAME, verification_suite
 
 
+RECIPE_TOKEN = re.compile(r"\{\{|\}\}|\{(out|tool|recipe)\}")
+
+
 def write_json(path, data):
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
+def expand_recipe_argument(value, variables):
+    # Replace only recipe placeholders. Native paths can contain unrelated
+    # braces, and expanded paths must not be interpreted a second time.
+    return RECIPE_TOKEN.sub(lambda token: variables[token[1]] if token[1] else token[0][0], value)
+
+
 def resolve(value, variables):
-    return Path(value.format_map(variables)).resolve()
+    return Path(expand_recipe_argument(value, variables)).resolve()
 
 
 def verify_pins(spec, variables, *, load_pcs=True):
@@ -334,7 +344,7 @@ def run_batch(tool, recipe, out, cache_dir=None, compiler=None, planned_targets=
             if Path(verifier["script"]).name != verifier["script"] or not verifier["script"].endswith(".py"):
                 raise ValueError("verifier must name a repository Python script")
             script = Path(__file__).resolve().parent / verifier["script"]
-            args = [arg.format_map(variables) for arg in verifier.get("arguments", [])]
+            args = [expand_recipe_argument(arg, variables) for arg in verifier.get("arguments", [])]
             argv = [sys.executable, "-B", str(script), *args]
             result["verifier"] = {"script": script.name, "argv": argv}
             cache = config.get("cache") if cache_dir else None
