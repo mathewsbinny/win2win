@@ -191,3 +191,19 @@ and existing external files and directories passed as arguments.
 List other verifier inputs under `cache.inputs`. Set `coverage_baseline` in a recipe to compare its
 coverage against an older snapshot and reject lost pinned boundaries or edges.
 Failed comparisons retain a replay bundle under the batch output directory.
+
+## Summarize startup initializer coverage
+
+`summarize_startup_coverage.py` counts original non-null initializer slots backed
+by the ordered prefix of a promoted checkpoint and independent native replay
+receipts. It counts overlapping receipts once and checks the reported
+frontier against both matching native builds. For example:
+
+```powershell
+python -B "$tools/summarize_startup_coverage.py" --cpp-manifest $slotTable --checkpoint $promoted --independent-replay $batch 'receipt.json' --out $summary
+```
+
+Pass `--previous-checkpoint`, `--ordered-batch DIRECTORY MANIFEST`, and
+`--diff OUTPUT` to compare promotions. The diff checks ordering, original
+slot targets, graph pins, and the hashes of the receipts used in promotion.
+Ordered prefix coverage and independent behavior coverage are reported separately.

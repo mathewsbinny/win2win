@@ -31,6 +31,7 @@ from checkpoint_recipe import (OPTIONAL_COMPOSITION_PATHS, OPTIONAL_RECIPE_PATHS
                                REQUIRED_COMPOSITION_PATHS, REQUIRED_RECIPE_PATHS, validate_recipe)
 from reconstruction_cache import external_argument_inputs, fingerprint, publish, restore
 from run_reconstruction_batch import checkpoint_command, verification_suite
+from summarize_startup_coverage import checkpoint_diff, summarize
 
 
 def check_recipe():
@@ -565,6 +566,76 @@ def check_ingress_attribution():
 
 
 
+def check_startup_coverage():
+    image = "a" * 64
+    pins = {"pcs": "b" * 64, "edges": "c" * 64}
+    slots = [dict(slot_va=0x1000 + 4*i, target_va=target)
+             for i, target in enumerate((0x4100, 0x4200, None, 0x4300, 0x4400))]
+    plan = {"image_sha256": image, "ordered_slots": slots}
+
+    def write(path, value):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value), encoding="utf-8")
+        return digest(path)
+
+    def batch(directory, manifest):
+        source_hash = write(directory / "check/source/receipt.json", manifest)
+        behavior_hash = write(directory / "check/behavior.json",
+                              {"native_matches_emulation": True, "native_launches": 2})
+        batch_hash = write(directory / "batch-report.json", {
+            "name": directory.name, "batch_passed": True, "pinned_graph_preserved": True,
+            "images": {"original": {"sha256": image}}, "required_pinned_coverage": {"passed": True},
+            "pinned_graph": pins,
+        })
+        return batch_hash, {"source_manifest_sha256": source_hash, "behavior_report_sha256": behavior_hash}
+
+    def checkpoint(directory, covered, hashes=(), evidence=None):
+        frontier = slots[covered]
+        write(directory / "project-manifest.json",
+              {"original_image_sha256": image, "first_unresolved_initializer": frontier,
+               "verified_ordered_cpp_prefix": [row["target_va"] for row in slots[:covered]
+                                               if row["target_va"] is not None],
+               "module_evidence": evidence or {}})
+        write(directory / "promotion.json",
+              {"schema": "win2win.checkpoint-promotion.v1", "promoted": True,
+               "builds": [{"sha256": "d" * 64, "size": 1024}] * 2,
+               "verified_batches": [{"sha256": sha} for sha in hashes],
+               "launches": [{"build": name, "exit_code": 64,
+                             "observed": {"first_unresolved_initializer": frontier["target_va"]}}
+                            for name in ("first", "repeat")]})
+
+    with TemporaryDirectory(prefix="w2w-startup-coverage-") as tmp:
+        root = Path(tmp)
+        independent = root / "independent"
+        batch(independent, {"image_sha256": image, "graph_pins": pins, "independent_slots": slots[3:]})
+        ordered = root / "ordered"
+        batch_hash, module = batch(ordered, {"image_sha256": image, "graph_pins": pins,
+                                            "ordered_slots": slots[1:4], "instruction_vas": [0x4200, 0x4300],
+                                            "direct_edges": [[0x4200, 0x4300]]})
+        old, current = root / "old", root / "current"
+        checkpoint(old, 1)
+        checkpoint(current, 4, (batch_hash,), {"module": module})
+        explicit = [(independent, "receipt.json")]
+        summary = summarize(plan, current, (), explicit)
+        assert summary["ordered_prefix_slots"] == 3 and summary["independent_slots_outside_prefix"] == 1
+        diff = checkpoint_diff(plan, old, current, (), [(ordered, "receipt.json")], explicit)
+        assert diff["newly_behavior_checked"] == 1 and diff["verified_null_slots"] == [0x1008]
+        assert diff["added_slots"] == [slots[1], slots[3]] and diff["lost_slots"] == []
+        assert diff["pinned_direct_edges"] == [[0x4200, 0x4300]]
+
+        manifest = independent / "check/source/receipt.json"
+        payload = json.loads(manifest.read_bytes())
+        write(manifest, payload | {"graph_pins": {"pcs": "wrong"}})
+        for command in (lambda: summarize(plan, current, (), explicit),
+                        lambda: checkpoint_diff(plan, old, current, (), [(ordered, "../receipt.json")])):
+            try:
+                command()
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("accepted changed graph pins or a nonlocal manifest name")
+
+
 def check_ctest(ctest):
     with TemporaryDirectory(prefix="w2w-ctest-policy-") as tmp:
         build = Path(tmp)
@@ -606,6 +677,7 @@ def main():
     check_trial_flags()
     check_return_slot()
     check_ingress_attribution()
+    check_startup_coverage()
     check_ctest(args.ctest)
     print("Checkpoint receipts, initializer order, cache, recipe, graph-index and labelled Verification Mode contracts passed.")
 
