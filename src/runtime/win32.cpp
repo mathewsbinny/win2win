@@ -9,7 +9,7 @@
 #include <utility>
 #include <type_traits>
 #include "win2win/process.hpp"
-#include "win2win/x87.hpp"
+#include "win2win/sse.hpp"
 #include "win2win/hash.hpp"
 #include "win2win/cpuid.hpp"
 #include "win2win/win32_state.hpp"

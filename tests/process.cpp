@@ -517,6 +517,13 @@ try{
         const auto vectored_step=[](wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&) {
             switch(cpu.eip) {
             case 0x401000:
+                cpu.fp.put16(0,0x077f);
+                cpu.fp.put16(2,0x3800);
+                cpu.fp.bytes[4]=0x80;
+                cpu.fp.put64(32,0x8000000000000000ull);
+                cpu.fp.put16(40,0x3fff);
+                cpu.fp.put32(24,0x3f80);
+                cpu.fp.put32(272,0x89abcdef);
                 for (const auto value : {0u,0u,0u,0xe1234567u,0x401020u}) wr::push(cpu,memory,value);
                 cpu.eip=memory.load(thunk,32);
                 return true;
@@ -524,6 +531,13 @@ try{
                 const auto pointers=memory.load(cpu.r[wr::ESP]+4,32);
                 CHECK(memory.load(memory.load(pointers,32),32)==0xe1234567u);
                 const auto context=memory.load(pointers+4,32);
+                CHECK(memory.load(context,32)==0x0001002fu);
+                CHECK(memory.load(context+28,32)==0x077f && memory.load(context+36,32)==0x3fff);
+                CHECK(memory.load(context+60,32)==0x80000000u && memory.load(context+476,32)==0x89abcdefu);
+                memory.store(context+28,0x0b7f,32); // Legacy x87 view.
+                memory.store(context+204,0x0f7f,16);
+                memory.store(context+240,0xc0000000u,32);
+                memory.store(context+228,0x5f80,32);
                 memory.store(recorded,1,32);
                 memory.store(context+176,0xaabbccddu,32);
                 memory.store(context+172,0x11223344u,32);
@@ -538,6 +552,8 @@ try{
                 const auto pointers=memory.load(cpu.r[wr::ESP]+4,32);
                 const auto context=memory.load(pointers+4,32);
                 CHECK(memory.load(context+176,32)==0xaabbccddu && memory.load(recorded,32)==1);
+                CHECK(memory.load(context+228,32)==0x5f80);
+                memory.store(context+476,0x1234abcd,32);
                 memory.store(recorded,2,32);
                 cpu.r[wr::EAX]=0;
                 cpu.eip=wr::pop(cpu,memory);
@@ -547,6 +563,9 @@ try{
             case landing:
                 CHECK(cpu.r[wr::EAX]==0xaabbccddu && cpu.r[wr::ECX]==0x11223344u && (cpu.flags&wr::CF));
                 CHECK(memory.load(recorded,32)==2);
+                CHECK(cpu.fp.get16(0)==0x0f7f && cpu.fp.get16(2)==0x3800 && cpu.fp.bytes[4]==0x80);
+                CHECK(cpu.fp.get64(32)==0xc000000000000000ull && cpu.fp.get16(40)==0x3fff);
+                CHECK(cpu.fp.get32(24)==0x5f80 && cpu.fp.get32(272)==0x1234abcdu);
                 cpu.r[wr::EAX]=0;
                 cpu.eip=wr::pop(cpu,memory);
                 return true;

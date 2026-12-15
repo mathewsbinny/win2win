@@ -5,6 +5,9 @@ constexpr U32 continue_search=1;
 constexpr U32 noncontinuable=1u;
 constexpr U32 unwind_flags=0x66u;
 constexpr U32 context_full=0x00010007u;
+constexpr U32 context_floating_point=0x8u;
+constexpr U32 context_extended_registers=0x20u;
+constexpr std::size_t extended_register_offset=204;
 constexpr U32 context_size=716;
 constexpr U32 exception_size=80;
 constexpr unsigned argument_limit=15;
@@ -67,6 +70,49 @@ Context make_context(const Cpu& cpu) {
     return context;
 }
 
+Context make_exception_context(const Cpu& cpu) {
+    auto context=make_context(cpu);
+    context[0]|=context_floating_point|context_extended_registers;
+    const auto image=fxsave32_image(cpu.fp);
+    context[7]=image.get16(0);
+    context[8]=image.get16(2);
+    context[9]=cpu.fp.full_tag();
+    context[10]=image.get32(8);
+    context[11]=U32(image.get16(6))<<16;
+    context[12]=image.get32(16);
+    auto* raw=reinterpret_cast<std::uint8_t*>(context.data());
+    for(unsigned i=0;i<8;++i)
+        std::copy_n(image.bytes.data()+32+16*i,10,raw+56+10*i);
+    std::copy_n(image.bytes.begin(),288,raw+extended_register_offset);
+    return context;
+}
+
+FpState resume_exception_fp(Process& process,const FpState& saved,const Context& edited) {
+    // The Win32 x86 continuation uses the extended image when requested.
+    // FloatSave is a legacy view of the same state, with no separate restore.
+    if (!(edited[0]&context_extended_registers)) return saved;
+    const auto* raw=reinterpret_cast<const std::uint8_t*>(edited.data());
+    FpState image;
+    std::copy_n(raw+extended_register_offset,288,image.bytes.begin());
+    if (image.get16(12) || image.get16(20))
+        fault(process,"nonzero x87 continuation selectors require a segmented guest profile");
+    if (image.get32(24)&~0xffffu)
+        fault(process,"reserved MXCSR bits in continuation context");
+
+    auto restored=saved;
+    restored.put16(0,image.get16(0));
+    restored.put16(2,image.get16(2));
+    restored.bytes[4]=image.bytes[4];
+    restored.put16(6,std::uint16_t(image.get16(6)&0x7ffu));
+    restored.put64(8,image.get32(8));
+    restored.put64(16,image.get32(16));
+    restored.put32(24,image.get32(24));
+    for(unsigned i=0;i<8;++i)
+        std::copy_n(image.bytes.data()+32+16*i,10,restored.bytes.data()+32+16*i);
+    std::copy_n(image.bytes.data()+160,128,restored.bytes.data()+160);
+    return restored;
+}
+
 template<std::size_t N>
 std::span<const std::uint8_t> bytes(const std::array<U32,N>& input) {
     return {reinterpret_cast<const std::uint8_t*>(input.data()),sizeof(input)};
@@ -105,11 +151,16 @@ U32 resume_exception(Process& process,const Cpu& saved,const Context& original,U
     memory.copy_out(context_address,std::span(reinterpret_cast<std::uint8_t*>(edited.data()),sizeof(edited)));
     constexpr U32 writable_flags = STATUS_FLAGS | DF;
     auto permitted=original;
+    constexpr U32 fp_flags=context_floating_point|context_extended_registers;
+    permitted[0]=(original[0]&~fp_flags)|(edited[0]&fp_flags);
+    std::copy(edited.begin()+7,edited.begin()+35,permitted.begin()+7); // FloatSave.
+    std::copy(edited.begin()+51,edited.end(),permitted.begin()+51); // ExtendedRegisters.
     std::copy_n(edited.begin()+39,8,permitted.begin()+39); // GPRs and EIP.
     permitted[48]=(original[48]&~writable_flags)|(edited[48]&writable_flags);
     permitted[49]=edited[49]; // ESP.
     if (edited!=permitted || memory.load(saved.fs_base,32)!=initial_frame)
         fault(process,"modified continuation context or registration chain");
+    const auto restored_fp=resume_exception_fp(process,saved.fp,edited);
     const bool moved_pc=edited[46]!=original[46], moved_stack=edited[49]!=original[49];
     if (moved_pc || moved_stack) {
         auto pc=edited[46], esp=edited[49];
@@ -129,7 +180,7 @@ U32 resume_exception(Process& process,const Cpu& saved,const Context& original,U
         process.cpu.r[registers[index]]=edited[39+index];
     process.cpu.flags=edited[48];
     process.cpu.defined_flags=saved.defined_flags|((edited[48]^original[48])&STATUS_FLAGS);
-    process.cpu.fp=saved.fp;
+    process.cpu.fp=restored_fp;
     return edited[44];
 }
 
@@ -167,7 +218,7 @@ U32 dispatch_exception(Process& process,U32 code,U32 flags,std::span<const U32> 
     const Scratch scratch(process,exception_size+context_size+12);
     const auto context_address=scratch.address+exception_size;
     const auto dispatcher=context_address+context_size;
-    const auto original_context=make_context(saved_cpu);
+    const auto original_context=make_exception_context(saved_cpu);
     memory.copy_in(scratch.address,bytes(record));
     memory.copy_in(context_address,bytes(original_context));
     memory.store(dispatcher,0,32);

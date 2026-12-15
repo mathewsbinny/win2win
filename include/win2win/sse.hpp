@@ -77,8 +77,7 @@ inline bool sse_overlapping_nans(__m128i lhs,__m128i rhs) {
     return false;
 }
 
-inline void fxsave32(const FpState& fp,Memory& memory,U32 address) {
-    if(address%16)throw GuestFault(FaultKind::memory,address,"FXSAVE destination is misaligned");
+inline FpState fxsave32_image(const FpState& fp) {
     auto image=fp;
     // The internal format stores flat 64-bit pointers. The legacy guest
     // format uses their low dwords and the flat x87 model has no saved selectors.
@@ -90,6 +89,12 @@ inline void fxsave32(const FpState& fp,Memory& memory,U32 address) {
     for(unsigned i=0;i<8;++i)
         std::fill_n(image.bytes.begin()+42+16*i,6,std::uint8_t{0});
     std::fill(image.bytes.begin()+288,image.bytes.begin()+464,std::uint8_t{0});
+    return image;
+}
+
+inline void fxsave32(const FpState& fp,Memory& memory,U32 address) {
+    if(address%16)throw GuestFault(FaultKind::memory,address,"FXSAVE destination is misaligned");
+    const auto image=fxsave32_image(fp);
     // The last 48 bytes are reserved for software and FXSAVE leaves them intact.
     memory.copy_in(address,std::span(image.bytes).first(464));
 }

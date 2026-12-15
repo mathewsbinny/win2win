@@ -1,6 +1,7 @@
 #include "process_exceptions.hpp"
 #include "process_internal.hpp"
 #include "win32_common.hpp"
+#include "win2win/sse.hpp"
 
 #include <array>
 #include <bit>
