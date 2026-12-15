@@ -18,7 +18,9 @@ import tempfile
 from typing import Any
 
 try:
-    from unicorn import Uc, UC_ARCH_X86, UC_MODE_32, UC_PROT_ALL, UC_PROT_READ, UC_PROT_WRITE, UC_PROT_EXEC, UC_HOOK_MEM_WRITE, UC_HOOK_CODE, UcError
+    from unicorn import (Uc, UcError, UC_ARCH_X86, UC_MODE_32, UC_PROT_ALL, UC_PROT_READ, UC_PROT_WRITE,
+                         UC_PROT_EXEC, UC_HOOK_MEM_WRITE, UC_HOOK_CODE, UC_HOOK_MEM_READ_INVALID,
+                         UC_HOOK_MEM_WRITE_INVALID, UC_MEM_READ_PROT, UC_MEM_READ_UNMAPPED)
     from unicorn import x86_const as x86
 except ImportError:
     Uc = None  # type: ignore[assignment]
@@ -187,7 +189,8 @@ def build_vector(rng: random.Random, entry: int, budget: int, pointer_mode: bool
 class UnicornOracle:
     """Reusable Unicorn x86-32 oracle with mapped PE image(s) + scratch arenas."""
 
-    def __init__(self, images: list[tuple[int, int, bytes, list[int]]]) -> None:
+    def __init__(self, images: list[tuple[int, int, bytes, list[int]]], *,
+                 track_memory_faults: bool = False) -> None:
         if Uc is None:
             raise RuntimeError('unicorn package is not installed; run: pip install unicorn')
         self.mu = Uc(UC_ARCH_X86, UC_MODE_32)
@@ -223,6 +226,9 @@ class UnicornOracle:
 
         self._active_stubs: dict[int, tuple[int, int]] = {}
         self.mu.hook_add(UC_HOOK_MEM_WRITE, _on_mem_write)
+        self._memory_fault: dict[str, Any] = {}
+        if track_memory_faults:
+            self.mu.hook_add(UC_HOOK_MEM_READ_INVALID | UC_HOOK_MEM_WRITE_INVALID, self._on_memory_fault)
 
         def _on_code(uc: Any, address: int, _size: int, _user: Any) -> None:
             stub = self._active_stubs.get(address)
@@ -249,6 +255,16 @@ class UnicornOracle:
             x86.UC_X86_REG_FP4, x86.UC_X86_REG_FP5, x86.UC_X86_REG_FP6, x86.UC_X86_REG_FP7,
         )
 
+    def _on_memory_fault(self, _uc: Any, access: int, address: int, _size: int,
+                         _value: int, _user: Any) -> bool:
+        if not self._memory_fault:
+            self._memory_fault = {
+                'fault_kind': 'memory',
+                'fault_address': address,
+                'fault_access': 'read' if access in (UC_MEM_READ_PROT, UC_MEM_READ_UNMAPPED) else 'write',
+            }
+        return False
+
     def _restore_dirty_image_pages(self) -> None:
         if not self._dirty_image_pages:
             return
@@ -261,6 +277,7 @@ class UnicornOracle:
     def run_vector(self, vec: dict[str, Any]) -> dict[str, Any]:
         mu = self.mu
         self._restore_dirty_image_pages()
+        self._memory_fault = {}
         self._active_stubs = {va: (ret_val, nargs) for va, ret_val, nargs in vec.get('stubs', [])}
         # Reset writable scratch/stack memory
         for addr, raw in vec['mem']:
@@ -282,7 +299,7 @@ class UnicornOracle:
         except UcError as exc:
             eip = mu.reg_read(x86.UC_X86_REG_EIP)
             self._restore_dirty_image_pages()
-            return {'ok': False, 'error': str(exc), 'eip': eip}
+            return {'ok': False, 'error': str(exc), 'eip': eip, **self._memory_fault}
 
         eip = mu.reg_read(x86.UC_X86_REG_EIP)
         if eip != vec['sentinel']:
@@ -408,6 +425,14 @@ def compare_states(uc_res: dict[str, Any], w2w_res: dict[str, Any]) -> list[str]
     return diffs
 
 
+def compare_memory_fault(uc_res: dict[str, Any], w2w_res: dict[str, Any]) -> list[str]:
+    if w2w_res.get('ok') is not False:
+        return [f"expected a Win2Win fault, got ok={w2w_res.get('ok')!r}"]
+    return [f'{field}: uc={uc_res[field]!r} w2w={w2w_res.get(field)!r}'
+            for field in ('fault_kind', 'fault_access', 'fault_address', 'eip')
+            if uc_res[field] != w2w_res.get(field)]
+
+
 def discover_direct_callees(mapped_images: list[tuple[int, int, bytes, list[int]]],
                             entry: int, window: int = 0x200) -> list[tuple[int, int, int]]:
     """Scan a function's initial bytes for direct x86 CALL rel32 (0xE8) targets inside mapped code."""
@@ -447,6 +472,7 @@ def run_differential_test(
     max_verified_functions: int | None = None,
     stubs: list[tuple[int, int, int]] | None = None,
     auto_stub_callees: bool = False,
+    compare_memory_faults: bool = False,
 ) -> dict[str, Any]:
     rng = random.Random(seed)
     mapped_images: list[tuple[int, int, bytes, list[int]]] = []
@@ -458,15 +484,18 @@ def run_differential_test(
         mapped_images.append((mb, ms, mm, mp))
         module_paths.append(mod_path)
 
-    oracle = UnicornOracle(mapped_images)
+    oracle = UnicornOracle(mapped_images, track_memory_faults=compare_memory_faults)
     runnable_vectors: list[dict[str, Any]] = []
     uc_results: list[dict[str, Any]] = []
     skipped_functions = 0
-    verified_functions: list[int] = []
+    admitted_functions = 0
+    returning_functions = 0
     function_results: dict[int, dict[str, Any]] = {}
+    fault_totals: dict[str, Any] = {'matched': 0, 'failed': 0, 'untranslated': 0}
+    fault_failures: list[dict[str, Any]] = []
 
     for fn in functions:
-        if max_verified_functions is not None and len(verified_functions) >= max_verified_functions:
+        if max_verified_functions is not None and admitted_functions >= max_verified_functions:
             break
         fn_vecs: list[dict[str, Any]] = []
         fn_uc: list[dict[str, Any]] = []
@@ -482,7 +511,7 @@ def run_differential_test(
                 if auto_stubs:
                     vec['stubs'] = list(stubs or []) + auto_stubs
                     ures = oracle.run_vector(vec)
-            if ures['ok']:
+            if ures['ok'] or (compare_memory_faults and 'fault_access' in ures):
                 fn_vecs.append(vec)
                 fn_uc.append(ures)
         function = function_results.setdefault(fn, {
@@ -490,26 +519,33 @@ def run_differential_test(
             'untranslated': 0, 'oracle_skipped': 0,
         })
         function['oracle_skipped'] += vectors_per_fn - len(fn_vecs)
+        if compare_memory_faults:
+            function.setdefault('memory_faults', dict.fromkeys(fault_totals, 0))
         if fn_vecs:
-            verified_functions.append(fn)
+            admitted_functions += 1
+            returning_functions += any(result['ok'] for result in fn_uc)
             runnable_vectors.extend(fn_vecs)
             uc_results.extend(fn_uc)
         else:
             skipped_functions += 1
 
+    report = {
+        'schema': 'win2win.unicorn-diff.v1',
+        'functions_tested': returning_functions,
+        'functions_skipped': skipped_functions,
+        'functions_matched': 0,
+        'function_results': list(function_results.values()),
+        'vectors_tested': 0,
+        'vectors_untranslated': 0,
+        'passed': 0,
+        'failed': 0,
+        'failures': [],
+    }
+    if compare_memory_faults:
+        report['memory_faults'] = fault_totals
+        fault_totals['failures'] = fault_failures
     if not runnable_vectors:
-        return {
-            'schema': 'win2win.unicorn-diff.v1',
-            'functions_tested': 0,
-            'functions_skipped': skipped_functions,
-            'functions_matched': 0,
-            'function_results': list(function_results.values()),
-            'vectors_tested': 0,
-            'vectors_untranslated': 0,
-            'passed': 0,
-            'failed': 0,
-            'failures': [],
-        }
+        return report
 
     with tempfile.TemporaryDirectory() as tmp:
         spec_path = Path(tmp) / 'batch.spec'
@@ -536,7 +572,24 @@ def run_differential_test(
             raise RuntimeError(
                 f"runner case {idx} entry mismatch: expected 0x{vec['entry']:08x}, got {wres.get('entry')!r}")
         function = function_results[vec['entry']]
-        if not wres.get('ok') and wres.get('fault_kind') == 'untranslated':
+        untranslated = not wres.get('ok') and wres.get('fault_kind') == 'untranslated'
+        if not ures['ok']:
+            if untranslated:
+                disposition = 'untranslated'
+            else:
+                diffs = compare_memory_fault(ures, wres)
+                disposition = 'failed' if diffs else 'matched'
+                if diffs and len(fault_failures) < 50:
+                    fault_failures.append({
+                        'case_index': idx,
+                        'entry': function['entry'],
+                        'executed_instructions': wres.get('executed_instructions', 0),
+                        'diffs': diffs,
+                    })
+            fault_totals[disposition] += 1
+            function['memory_faults'][disposition] += 1
+            continue
+        if untranslated:
             untranslated_skipped += 1
             function['untranslated'] += 1
             continue
@@ -553,21 +606,18 @@ def run_differential_test(
                 'diffs': diffs,
             })
 
-    # An entry matches only if every oracle-runnable vector translated and matched.
+    # Returning-vector matches are independent of memory-fault outcomes.
     matched = sum(1 for item in function_results.values()
                   if item['passed'] and not (item['failed'] or item['untranslated']))
-    return {
-        'schema': 'win2win.unicorn-diff.v1',
-        'functions_tested': len(verified_functions),
-        'functions_skipped': skipped_functions,
+    report.update({
         'functions_matched': matched,
-        'function_results': list(function_results.values()),
         'vectors_tested': passed + len(failures),
         'vectors_untranslated': untranslated_skipped,
         'passed': passed,
         'failed': len(failures),
         'failures': failures[:50],
-    }
+    })
+    return report
 
 
 def main() -> int:
@@ -585,6 +635,8 @@ def main() -> int:
                         help='Stub callee VA as 0xVA=0xRET[:stack_args] in both Unicorn and Win2Win')
     parser.add_argument('--auto-stub-callees', action='store_true',
                         help='Automatically stub direct CALL rel32 callees on non-leaf functions')
+    parser.add_argument('--compare-memory-faults', action='store_true',
+                        help='Compare first unmapped/protected read and write faults separately from return state')
     parser.add_argument('--report', type=Path, help='Optional JSON report output path')
     args = parser.parse_args()
 
@@ -634,19 +686,29 @@ def main() -> int:
         max_verified_functions=args.max_functions,
         stubs=parsed_stubs,
         auto_stub_callees=args.auto_stub_callees,
+        compare_memory_faults=args.compare_memory_faults,
     )
     if args.report:
         args.report.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+    vector_kind = 'oracle-returning' if args.compare_memory_faults else 'oracle-runnable'
     print(
         f"unicorn-diff: {report['passed']}/{report['vectors_tested']} vectors passed "
         f"across {report['functions_tested']} functions "
-        f"({report['functions_matched']} matched every oracle-runnable vector) "
+        f"({report['functions_matched']} matched every {vector_kind} vector) "
         f"(failed={report['failed']}, skipped_non_leaf={report['functions_skipped']}, "
         f"untranslated={report.get('vectors_untranslated', 0)})"
     )
     for fail in report['failures'][:10]:
         print(f"  MISMATCH {fail['entry']} (case {fail['case_index']}): {'; '.join(fail['diffs'])}")
-    return 0 if report['failed'] == 0 else 1
+    fault_failures = 0
+    if args.compare_memory_faults:
+        faults = report['memory_faults']
+        fault_failures = faults['failed']
+        print(f"memory-fault diff: matched={faults['matched']}, failed={fault_failures}, "
+              f"untranslated={faults['untranslated']}")
+        for fail in faults['failures'][:10]:
+            print(f"  MISMATCH {fail['entry']} (case {fail['case_index']}): {'; '.join(fail['diffs'])}")
+    return int(bool(report['failed'] or fault_failures))
 
 
 if __name__ == '__main__':

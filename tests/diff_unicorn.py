@@ -124,6 +124,59 @@ class DiffUnicornTests(unittest.TestCase):
         })
 
     @unittest.skipUnless(diff_unicorn.Uc is not None, 'unicorn package not installed')
+    def test_memory_faults_are_compared_separately_from_returning_vectors(self) -> None:
+        # Each authored function occupies one 16-byte slot.
+        routines = (
+            bytes.fromhex('90 a1 78563412 c3'),  # nop; mov eax, [0x12345678]; ret
+            bytes.fromhex('a3 00104000 c3'),     # mov [read-only .text], eax; ret
+            bytes.fromhex('b8 78563412 ffe0'),  # jump to an unmapped address
+            bytes.fromhex('eb fe'),              # consume the instruction budget
+        )
+        instructions = b''.join(code.ljust(16, b'\xcc') for code in routines)
+        base = 0x401000
+        entries = [base + index * 16 for index in range(len(routines))]
+        read = {'entry': entries[0], 'eip': entries[0] + 1, 'ok': False, 'fault_kind': 'memory',
+                'fault_address': 0x12345678, 'fault_access': 'read'}
+        write = {'entry': entries[1], 'eip': entries[1], 'ok': False, 'fault_kind': 'memory',
+                 'fault_address': base, 'fault_access': 'write'}
+
+        def run_fixture(command, **_kwargs):
+            spec = Path(command[-2]).read_text()
+            self.assertEqual([line for line in spec.splitlines() if line.startswith('entry ')],
+                             [f'entry 0x{entry:08x}' for entry in entries[:2]])
+            Path(command[-1]).write_text(json.dumps({'cases': runner_cases}))
+            return subprocess.CompletedProcess(command, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / 'faults.exe'
+            image.write_bytes(build_synthetic_pe32(instructions))
+            defaults = diff_unicorn.run_differential_test(
+                image, image, entries, vectors_per_fn=1, budget=8)
+            self.assertEqual(defaults['functions_skipped'], 4)
+            self.assertNotIn('memory_faults', defaults)
+            runner_cases = [read, write]
+            with patch.object(diff_unicorn.subprocess, 'run', side_effect=run_fixture):
+                report = diff_unicorn.run_differential_test(
+                    image, image, entries, vectors_per_fn=1, budget=8, compare_memory_faults=True)
+                self.assertEqual(report['vectors_tested'], 0)
+                self.assertEqual(report['functions_skipped'], 2)
+                self.assertEqual(report['memory_faults'],
+                                 {'matched': 2, 'failed': 0, 'untranslated': 0, 'failures': []})
+                self.assertEqual([row['oracle_skipped'] for row in report['function_results']], [0, 0, 1, 1])
+
+                runner_cases = [dict(read, fault_kind='untranslated'),
+                                dict(write, eip=0, fault_address=0, fault_access='read')]
+                report = diff_unicorn.run_differential_test(
+                    image, image, entries, vectors_per_fn=1, budget=8, compare_memory_faults=True)
+                faults = report['memory_faults']
+                self.assertEqual((faults['matched'], faults['failed'], faults['untranslated']), (0, 1, 1))
+                self.assertEqual(faults['failures'][0]['diffs'], [
+                    "fault_access: uc='write' w2w='read'",
+                    f'fault_address: uc={base} w2w=0',
+                    f'eip: uc={entries[1]} w2w=0',
+                ])
+
+    @unittest.skipUnless(diff_unicorn.Uc is not None, 'unicorn package not installed')
     def test_unicorn_oracle_runs_arithmetic_and_sse(self) -> None:
         # 0x401000:
         #   03 c2              add eax, edx

@@ -605,6 +605,13 @@ python tools/diff_unicorn.py \
   --max-functions 100 --vectors 5
 ```
 
+Add `--compare-memory-faults` to compare the first unmapped or protected
+read or write by guest instruction address, access type, and fault address.
+The report counts matched faults, mismatches, and untranslated cases
+separately from returning vectors. Instruction-fetch faults, runs that
+exhaust the instruction budget, and other unsupported oracle results
+remain skips.
+
 ## 10. Parallel-agent rules
 
 Give each worker:
