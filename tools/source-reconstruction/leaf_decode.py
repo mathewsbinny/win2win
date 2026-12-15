@@ -46,6 +46,7 @@ STACK_BOOL_KIND = "normalize_stack_byte"
 ORDERED_STACK_RECEIVER_KIND = "copy_ordered_stack_args_to_receiver"
 STACK_RECEIVER_READ_LIMIT = 72
 STACK_TRANSFER_KIND = "store_stack_scalar_bits"
+STACK_SSE_COPY_KIND = "copy_stack_sse_scalar_to_pointer"
 X87_LOAD_KIND = "load_x87_scalar"
 X87_CONSTANT_KIND = "load_x87_constant"
 FIXED_STACK_STORE_KIND = "write_stack_values_to_fixed_data"
@@ -1055,6 +1056,35 @@ def decode_stack_transfer_leaf(code):
     return STACK_TRANSFER_KIND,operand,code[:length],cleanup
 
 
+def decode_stack_sse_copy_leaf(code):
+    # EAX returns the original pointer. MOVSS preserves the scalar's bits and
+    # clears the high XMM0 lanes when loading from memory.
+    pointer = decode_stack_load(code)
+    if pointer is None:
+        return None
+    pointer_slot, position = pointer
+    if not code.startswith(b"\xf3\x0f", position):
+        return None
+    scalar = decode_stack_load(code[position + 2:], opcode=0x10)
+    if scalar is None:
+        return None
+    source_slot, width = scalar
+    position += 2 + width
+    if source_slot == pointer_slot or not code.startswith(b"\xf3\x0f", position):
+        return None
+    store = decode_base_displacement(code, position + 2, 0x11, 0)
+    if store is None:
+        return None
+    displacement, position = store
+    ret = decode_near_return(code, position, max(pointer_slot, source_slot))
+    if ret is None:
+        return None
+    length, cleanup = ret
+    return (STACK_SSE_COPY_KIND,
+            {"pointer_slot": pointer_slot, "source_slot": source_slot, "offset": displacement},
+            code[:length], cleanup)
+
+
 def decode_pointer_publication_leaf(code):
     # First publish the stack pointer, then load through it. Those locations may alias.
     if (not code.startswith(b"\x8b\x44\x24\x04\x89\x41\x0c\x8b\x00\x89\x41\x04\x05")
@@ -1906,7 +1936,8 @@ def decode_source_leaf(code):
     x87 = decode_x87_load_leaf(code)
     if x87 is not None:
         return x87
-    for decoder in (decode_ordered_dword_swap_leaf, decode_stack_transfer_leaf, decode_scaled_update_leaf,
+    for decoder in (decode_ordered_dword_swap_leaf, decode_stack_transfer_leaf, decode_stack_sse_copy_leaf,
+                    decode_scaled_update_leaf,
                     decode_stack_pointer_add_leaf,
                     decode_scaled_receiver_add_leaf, decode_scalar_add_leaf):
         scalar=decoder(code)

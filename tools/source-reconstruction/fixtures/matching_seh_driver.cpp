@@ -87,7 +87,33 @@ extern "C" std::uint32_t __fastcall fixture_stack_boolean(void*, std::uint32_t, 
 extern "C" std::uint32_t __fastcall fixture_stack_order(
     void*, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t);
 
+extern "C" std::uintptr_t __cdecl fixture_stack_sse_copy(void*, std::uint32_t);
+
 int main() {
+    std::uint32_t scalar_cells[] = {0x11223344u, 0u, 0x55667788u};
+    const std::uint32_t scalar_bits = 0x7fa12345u;
+    std::uint32_t xmm_seed[] = {1u, 2u, 3u, 4u}, xmm_after[4];
+    std::uintptr_t scalar_pointer;
+    std::uint32_t flags_before, flags_after;
+    __asm {
+        movups xmm0, xmm_seed
+        pushfd
+        pop flags_before
+        push scalar_bits
+        lea eax, scalar_cells
+        push eax
+        call fixture_stack_sse_copy
+        mov scalar_pointer, eax
+        pushfd
+        pop flags_after
+        movups xmm_after, xmm0
+        add esp, 8
+    }
+    if (scalar_pointer != reinterpret_cast<std::uintptr_t>(scalar_cells) ||
+        scalar_cells[0] != 0x11223344u || scalar_cells[1] != scalar_bits || scalar_cells[2] != 0x55667788u ||
+        xmm_after[0] != scalar_bits || xmm_after[1] || xmm_after[2] || xmm_after[3] ||
+        ((flags_before ^ flags_after) & 0x8d5u)) return 43;
+
     std::uintptr_t stack_before, stack_after;
     __asm mov stack_before, esp
     fixture_empty_plain();

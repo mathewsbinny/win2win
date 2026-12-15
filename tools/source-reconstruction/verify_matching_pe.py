@@ -112,6 +112,7 @@ def main():
            "--named-entry", f"fixture_stack_boolean={addresses['@fixture_stack_boolean@12']:#x}",
            "--named-entry", f"fixture_stack_order={addresses['@fixture_stack_order@20']:#x}",
            "--named-entry", f"fixture_receiver_compare={addresses['@fixture_receiver_compare@4']:#x}",
+           "--named-entry", f"fixture_stack_sse_copy={addresses['_fixture_stack_sse_copy']:#x}",
            "--out", project)
     with pefile.PE(str(original), fast_load=True) as pe:
         relocated_entry = addresses["@fixture_store_relocated@4"]
@@ -143,7 +144,7 @@ def main():
         raise ValueError(f"fixture return encodings changed: {empty_bodies}")
     if [row["base_relocations"] for row in functions] != [
         {"original_count": count, "candidate_count": count, "removed": [], "added": []}
-        for count in (*([0] * 45), 4)
+        for count in (*([0] * 46), 4)
     ]:
         raise ValueError("unexpected relocation evidence for the matched fixture functions")
     left, right = original.read_bytes(), rebuilt.read_bytes()

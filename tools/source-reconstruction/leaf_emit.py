@@ -46,6 +46,7 @@ from leaf_decode import (
     STACK_REMAINDER_KIND,
     STACK_SLOT_KIND,
     STACK_SWAP_KIND,
+    STACK_SSE_COPY_KIND,
     STACK_TRANSFER_KIND,
     STATE_LEAF_KINDS,
     SUBTRACT_SHIFT_KINDS,
@@ -1014,6 +1015,29 @@ def emit(out, routines, digest, *, fixed_data_fixture_base=None):
             replay_setup.append("        const auto* receiver = reinterpret_cast<const void*>(address);")
             body = ["    __asm {", "        // Preserve the scaled expression's registers and final ADD flags.",
                     *[f"        _emit {byte:#x}" for byte in bytes.fromhex(routine["x86_bytes"])], "    }"]
+        elif kind == STACK_SSE_COPY_KIND:
+            naked = True
+            convention = "__stdcall" if stack_slots else "__cdecl"
+            count = max(stack_slots, operand["pointer_slot"] // 4, operand["source_slot"] // 4)
+            pointer_index = operand["pointer_slot"] // 4 - 1
+            source_index = operand["source_slot"] // 4 - 1
+            parameters = ["std::uint32_t"] * count
+            arguments = ["0u"] * count
+            parameters[pointer_index] = "void* destination"
+            parameters[source_index] = "std::uint32_t scalar_bits"
+            arguments[pointer_index] = "destination"
+            arguments[source_index] = "field"
+            stack_slots = 0
+            offset = operand["offset"] & 0xffffffff
+            replay_setup = [
+                "        unsigned char storage[12], expected[12];",
+                "        std::memset(storage, 0xa5, sizeof storage);",
+                "        std::memcpy(expected, storage, sizeof expected);",
+                "        std::memcpy(expected + 4, &field, sizeof field);",
+                f"        auto* destination = reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(storage + 4) - {offset:#x}u);",
+            ]
+            body = ["    __asm {",
+                    *[f"        _emit {value:#x}" for value in bytes.fromhex(routine["x86_bytes"])], "    }"]
         elif kind in (STACK_TRANSFER_KIND, SCALAR_ADD_KIND, SCALED_UPDATE_KIND):
             naked = True
             field = operand.get("field")
@@ -1346,6 +1370,8 @@ def emit(out, routines, digest, *, fixed_data_fixture_base=None):
             result_type = "std::uint8_t"
         elif kind == X87_LOAD_KIND or (kind == FIXED_ADDRESS_LOAD_KIND and operand["result"] == "st0"):
             result_type = "float" if operand["width"] == 4 else "double"
+        elif kind == STACK_SSE_COPY_KIND:
+            result_type = "std::uintptr_t"
         elif kind == FRAMED_SSE_SHUFFLE_KIND:
             result_type = "std::uintptr_t" if operand["receiver"] else "__m128"
         elif kind == X87_CONSTANT_KIND:
@@ -1532,6 +1558,13 @@ def emit(out, routines, digest, *, fixed_data_fixture_base=None):
                 *replay_setup,
                 f"        const auto result = {call};",
                 "        if (result != expected_return || actual != expected) return 3;",
+                "        return print_result(field);",
+            ]
+        elif kind == STACK_SSE_COPY_KIND:
+            case = [
+                *replay_setup,
+                f"        if ({call} != reinterpret_cast<std::uintptr_t>(destination) ||",
+                "            std::memcmp(storage, expected, sizeof storage)) return 3;",
                 "        return print_result(field);",
             ]
         elif kind == STACK_TRANSFER_KIND:

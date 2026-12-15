@@ -442,3 +442,12 @@ extern "C" __declspec(naked) std::uint32_t __fastcall fixture_stack_order(
         ret 12
     }
 }
+
+extern "C" __declspec(naked) std::uintptr_t __cdecl fixture_stack_sse_copy(void*, std::uint32_t) {
+    __asm {
+        mov eax, [esp + 4]
+        movss xmm0, dword ptr [esp + 8]
+        movss dword ptr [eax + 4], xmm0
+        _emit 0xc3
+    }
+}

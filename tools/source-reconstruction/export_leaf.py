@@ -68,6 +68,7 @@ from leaf_decode import (
     STACK_REMAINDER_KIND,
     STACK_SLOT_KIND,
     STACK_SWAP_KIND,
+    STACK_SSE_COPY_KIND,
     STACK_TRANSFER_KIND,
     X87_CONSTANT_KIND,
     X87_LOAD_KIND,
@@ -206,6 +207,7 @@ def recover(pe, entry, *, allow_fixed_addresses=False):
             raise ValueError(f"{entry:#x}: immediate store intersects a base relocation")
     if kind in (STACK_COMPARE_KIND, PAIR_STORE_KIND, STACK_SWAP_KIND, ORDERED_DWORD_SWAP_KIND, STACK_SLOT_KIND,
                 FRAME_ZERO_LOW8_KIND, INDEXED_ADDRESS_KIND, INDEXED_RECEIVER_KIND, STACK_REMAINDER_KIND, STACK_TRANSFER_KIND,
+                STACK_SSE_COPY_KIND,
                 SCALAR_ADD_KIND, SCALED_UPDATE_KIND, X87_LOAD_KIND, NARROW_POINTER_LOAD_KIND, STACK_DWORD_COPY_KIND,
                 POINTER_PUBLICATION_KIND, INTERLEAVED_PAIR_KIND, SCALED_RECEIVER_ADD_KIND,
                 FRAMED_SCALAR_KIND, SCALAR_SUBTRACT_KIND, X87_CONSTANT_KIND, CONDITIONAL_SCALAR_KIND,
@@ -216,7 +218,7 @@ def recover(pe, entry, *, allow_fixed_addresses=False):
         sites = relocation_sites(pe)
         rva = entry - pe.OPTIONAL_HEADER.ImageBase
         extends_before_entry = kind in (INDEXED_RECEIVER_KIND, STACK_DWORD_COPY_KIND, INTERLEAVED_PAIR_KIND,
-                                       ORDERED_DWORD_SWAP_KIND)
+                                       ORDERED_DWORD_SWAP_KIND, STACK_SSE_COPY_KIND)
         extends_before_entry |= kind == PAIR_STORE_KIND and operand.get("reversed_arguments", False)
         extends_before_entry |= kind == SCALED_RECEIVER_ADD_KIND or (
             kind == SCALED_UPDATE_KIND and "target_offset" in operand)
