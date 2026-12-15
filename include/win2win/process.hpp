@@ -154,6 +154,11 @@ private:
         bool thread_notifications{true};
         U32 tls_callbacks{};
         bool static_tls{};
+        enum class Transition { idle, attaching, detaching };
+        Transition transition{Transition::idle};
+        std::vector<std::string> forward_dependencies;
+        std::vector<std::uint8_t> initial_mapping;
+        std::vector<unsigned> page_permissions;
     };
     std::map<std::string,Module> modules_;
     std::map<std::string,LinkedExport> lifted_exports_;
@@ -172,7 +177,21 @@ private:
     void discard_lifted_returns();
     std::vector<std::string> initial_lifted_modules_, attached_lifted_modules_;
     bool activate_module(const std::string& name,bool static_load);
-    void detach_modules(std::size_t retain,U32 reserved);
+    void detach_modules(U32 reserved);
+    void detach_module(const std::string& name,U32 reserved);
+    void unload_unreferenced_modules();
+    bool has_dynamic_lifted_modules() const;
+    class LoaderScope {
+    public:
+        explicit LoaderScope(Process& process);
+        ~LoaderScope();
+        LoaderScope(const LoaderScope&) = delete;
+        LoaderScope& operator=(const LoaderScope&) = delete;
+    private:
+        Process& process_;
+    };
+    U32 loader_owner_{};
+    unsigned loader_depth_{};
     U32 retain_module(Module& module,bool pin);
     U32 next_thunk_{0xf0000000},next_module_{0xe0000000};
     std::uint64_t next_transfer_sequence_{};

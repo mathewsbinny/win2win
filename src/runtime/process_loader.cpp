@@ -121,12 +121,13 @@ const Image& Process::source_image() const {if(!source_image_)throw std::runtime
 
 void Process::load(const Image& image,std::span<const LiftedImage> lifted) {
     if(loaded_)throw std::runtime_error("process already has an image");
-    const auto map_image=[&](const Image& module) {
+    const auto map_image=[&](const Image& module,Module* library) {
         if(module.base%4096 || module.size%4096)
             throw std::runtime_error("runtime requires page-aligned image base and size");
         if(module.directories[14].rva)throw std::runtime_error("managed PE runtime not supported");
         memory.map(module.base,module.size,0);
-        memory.initialize(module.base,module.mapped());
+        auto baseline=module.mapped();
+        memory.initialize(module.base,baseline);
         std::vector<unsigned> permissions(module.size/4096,0);
         for(std::uint64_t p=0;p<module.headers_size;p+=4096)permissions.at(std::size_t(p/4096))|=Memory::Read;
         for(const auto& section:module.sections)if(section.span()) {
@@ -137,18 +138,29 @@ void Process::load(const Image& image,std::span<const LiftedImage> lifted) {
                 permissions.at(std::size_t(p))|=access;
         }
         for(std::size_t n=0;n<permissions.size();++n)memory.protect(module.base+U32(n*4096),4096,permissions[n]);
+        if (library) {
+            library->initial_mapping=std::move(baseline);
+            library->page_permissions=std::move(permissions);
+        }
     };
-    map_image(image);
+    map_image(image,nullptr);
     for(const auto& item:lifted) {
         const auto& module=item.image;
         if(!module.dll)
             throw std::runtime_error("invalid statically linked PE32 DLL");
-        map_image(module);
         const auto key=module_key(item.name);
         const auto entrypoint=module.entry!=module.base?module.entry:0;
-        if(!modules_.emplace(key,Module{module.base,1,true,module.size,entrypoint,false,{},true,
-                                       module.tls?module.tls->callbacks:0,bool(module.tls)}).second)
-            throw std::runtime_error("duplicate statically linked DLL: "+key);
+        auto [position,inserted]=modules_.try_emplace(key);
+        if(!inserted)throw std::runtime_error("duplicate statically linked DLL: "+key);
+        auto& library=position->second;
+        library.handle=module.base;
+        library.references=0;
+        library.image_size=module.size;
+        library.entry=entrypoint;
+        library.visible=false;
+        library.tls_callbacks=module.tls?module.tls->callbacks:0;
+        library.static_tls=bool(module.tls);
+        map_image(module,&library);
         for(const auto& [name,target]:module.export_symbols) {
             (void)target;
             lifted_exports_.emplace(key+'!'+name,resolve_lifted_export(lifted,key,name));
@@ -192,6 +204,12 @@ void Process::load(const Image& image,std::span<const LiftedImage> lifted) {
             const auto thunk=resolve(key,name,true);
             const std::array<std::uint8_t,4> bytes{std::uint8_t(thunk),std::uint8_t(thunk>>8),
                                                  std::uint8_t(thunk>>16),std::uint8_t(thunk>>24)};
+            if (!self.empty()) {
+                auto& initial=modules_.at(self).initial_mapping;
+                if (item.iat<module_image.base || std::uint64_t(item.iat-module_image.base)+bytes.size()>initial.size())
+                    throw std::runtime_error("lifted DLL import slot outside its image: "+self);
+                std::ranges::copy(bytes,initial.begin()+(item.iat-module_image.base));
+            }
             memory.initialize(item.iat,bytes);
         }
     };
@@ -224,9 +242,16 @@ void Process::load(const Image& image,std::span<const LiftedImage> lifted) {
     }
     add_static_tls(image);
     for (const auto& item : lifted) {
-        if (!item.image.tls) continue;
-        if (startup_modules.contains(item.name)) add_static_tls(item.image);
-        else deferred_static_tls_.emplace(item.image.base, *item.image.tls);
+        auto& module=modules_.at(item.name);
+        if (startup_modules.contains(item.name)) {
+            module.pinned=true;
+            std::vector<std::uint8_t>{}.swap(module.initial_mapping);
+            std::vector<unsigned>{}.swap(module.page_permissions);
+            add_static_tls(item.image);
+        } else {
+            if (item.image.tls) deferred_static_tls_.emplace(item.image.base,*item.image.tls);
+            memory.protect(module.handle,module.image_size,0);
+        }
     }
     if(!static_tls_.empty()) {
         const auto vector=allocate_bytes(1088u*4u);
@@ -459,8 +484,20 @@ U32 Process::lookup_export(ExportLookup lookup, const std::string& dll, const st
             const auto forwarded=lifted_exports_.find(module_key(dll)+'!'+name);
             bool ready=true;
             if(forwarded!=lifted_exports_.end()) {
-                for(const auto& dependency:forwarded->second.modules) {
-                    if(!activate_module(dependency,false)) {ready=false;break;}
+                LoaderScope scope(*this);
+                auto& owner=modules_.at(module_key(dll));
+                auto& targets=owner.forward_dependencies;
+                const auto saved=targets.size();
+                if (!owner.visible || owner.transition==Module::Transition::detaching) ready=false;
+                for (const auto& dependency : forwarded->second.modules) {
+                    if (!ready) break;
+                    if (dependency==module_key(dll)) continue;
+                    if (std::ranges::find(targets,dependency)==targets.end()) targets.push_back(dependency);
+                    if (!activate_module(dependency,false)) ready=false;
+                }
+                if (!ready) {
+                    targets.resize(saved);
+                    unload_unreferenced_modules();
                 }
             }
             if(ready) {
@@ -492,7 +529,10 @@ U32 Process::module(const std::string& dll,bool create) {
     const auto key=module_key(dll);
     if(loaded_ && key==module_key(options.image_name))return image_base;
     if(auto it=modules_.find(key);it!=modules_.end()) {
-        if(create || it->second.visible)return it->second.handle;
+        if(!create && it->second.image_size) {
+            LoaderScope scope(*this);
+            if(it->second.visible)return it->second.handle;
+        } else if(create || it->second.visible)return it->second.handle;
         set_error(126);
         return 0;
     }
@@ -514,8 +554,19 @@ U32 Process::retain_module(Module& module,bool pin) {
 U32 Process::load_library(const std::string& dll) {
     const auto key=module_key(dll);
     if(const auto loaded=modules_.find(key);loaded!=modules_.end()) {
-        if(!activate_module(key,false)){set_error(1114);return 0;}
-        return retain_module(loaded->second,false);
+        auto& library=loaded->second;
+        if(!library.image_size)return retain_module(library,false);
+        LoaderScope scope(*this);
+        if(library.transition==Module::Transition::detaching){set_error(1114);return 0;}
+        const auto handle=retain_module(library,false);
+        if(!handle)return 0;
+        if(!activate_module(key,false)) {
+            if(!library.pinned)--library.references;
+            unload_unreferenced_modules();
+            set_error(1114);
+            return 0;
+        }
+        return handle;
     }
     const auto prefix=key+'!';
     const auto function=api_names_.lower_bound(prefix);
@@ -531,7 +582,13 @@ bool Process::free_library(U32 handle) {
     const auto found=std::find_if(modules_.begin(),modules_.end(),[&](const auto& pair){return pair.second.visible && pair.second.handle==handle;});
     if(found==modules_.end()){set_error(handle?193u:126u);return false;}
     auto& module=found->second;
-    if(!module.pinned && --module.references==0)modules_.erase(found);
+    if (module.image_size) {
+        LoaderScope scope(*this);
+        if (!module.visible || (!module.pinned && !module.references)) {set_error(193);return false;}
+        if (!module.pinned && !--module.references) unload_unreferenced_modules();
+    } else if (!module.pinned && !--module.references) {
+        modules_.erase(found);
+    }
     return true;
 }
 bool Process::disable_module_thread_notifications(U32 handle) {
@@ -550,6 +607,7 @@ bool Process::disable_module_thread_notifications(U32 handle) {
     return true;
 }
 U32 Process::module_handle_ex(const std::string& name,std::optional<U32> address,bool unchanged,bool pin) {
+    LoaderScope scope(*this);
     std::string key;
     if(address) {
         const auto at=*address;
@@ -612,30 +670,59 @@ void Process::run_module_tls_callbacks(const Module& module,U32 reason) {
     run_tls_callbacks(module.handle,module.tls_callbacks,reason);
 }
 
+Process::LoaderScope::LoaderScope(Process& process):process_(process) {
+    const auto thread=process.current_guest_thread_id();
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(process.options.wait_budget_ms);
+    while (process.loader_owner_ && process.loader_owner_!=thread) {
+        if (!process.options.multithreaded || process.exited_ || std::chrono::steady_clock::now()>=deadline)
+            throw GuestFault(FaultKind::budget,process.cpu.eip,"waiting for the guest DLL loader");
+        process.wait_multithreaded(deadline);
+    }
+    process.loader_owner_=thread;
+    ++process.loader_depth_;
+}
+
+Process::LoaderScope::~LoaderScope() {
+    if (!--process_.loader_depth_) {
+        process_.loader_owner_=0;
+        process_.notify_sync();
+    }
+}
+
+bool Process::has_dynamic_lifted_modules() const {
+    return std::ranges::any_of(modules_,[](const auto& entry) {
+        const auto& module=entry.second;
+        return module.visible && !module.initial_mapping.empty();
+    });
+}
+
 bool Process::activate_module(const std::string& name,bool static_load) {
     auto& module=modules_.at(name);
-    if(exited_)return false;
+    if(exited_ || module.transition==Module::Transition::detaching)return false;
     if(module.visible)return true;
-    const auto retain=attached_lifted_modules_.size();
+    if (!module.initial_mapping.empty()) {
+        memory.initialize(module.handle,module.initial_mapping);
+        for (std::size_t page=0;page<module.page_permissions.size();++page)
+            memory.protect(module.handle+U32(page*Memory::PAGE),Memory::PAGE,module.page_permissions[page]);
+    }
+    module.thread_notifications=true;
+    module.transition=Module::Transition::attaching;
     module.visible=true;
-    for(const auto& dependency:module.dependencies) {
-        if(!activate_module(dependency,static_load)) {
-            module.visible=false;
-            detach_modules(retain,0);
-            return false;
-        }
-    }
-    if (!install_deferred_static_tls(module.handle)) {
-        module.visible = false;
-        detach_modules(retain, 0);
-        return false;
-    }
-    run_module_tls_callbacks(module,1);
-    if(exited_) {
+    const auto reject=[&] {
+        remove_deferred_static_tls(module.handle);
         module.visible=false;
-        detach_modules(retain,0);
+        module.transition=Module::Transition::idle;
+        module.forward_dependencies.clear();
+        if (!module.initial_mapping.empty()) memory.protect(module.handle,module.image_size,0);
         return false;
+    };
+    for(const auto& dependency:module.dependencies) {
+        if(!activate_module(dependency,static_load))return reject();
     }
+    if(!install_deferred_static_tls(module.handle))return reject();
+
+    run_module_tls_callbacks(module,1);
+    if(exited_)return reject();
     if(module.entry) {
         const std::array<U32,3> attach{module.handle,1,static_load?1u:0u};
         if(!callback(module.entry,attach) || exited_) {
@@ -644,37 +731,71 @@ bool Process::activate_module(const std::string& name,bool static_load) {
                 const std::array<U32,3> detach{module.handle,0,0};
                 if(!exited_)callback(module.entry,detach);
             }
-            remove_deferred_static_tls(module.handle);
-            module.visible=false;
-            detach_modules(retain,0);
-            return false;
+            return reject();
         }
     }
+    module.transition=Module::Transition::idle;
     attached_lifted_modules_.push_back(name);
     return true;
 }
 
-void Process::detach_modules(std::size_t retain,U32 reserved) {
-    while(attached_lifted_modules_.size()>retain && !exited_) {
-        auto name=std::move(attached_lifted_modules_.back());
-        attached_lifted_modules_.pop_back();
-        auto& module=modules_.at(name);
-        run_module_tls_callbacks(module,0);
-        if(exited_)return;
-        if(module.entry) {
-            const std::array<U32,3> detach{module.handle,0,reserved};
-            callback(module.entry,detach);
+void Process::detach_module(const std::string& name,U32 reserved) {
+    auto& module=modules_.at(name);
+    module.transition=Module::Transition::detaching;
+    std::erase(attached_lifted_modules_,name);
+    run_module_tls_callbacks(module,0);
+    if(!exited_ && module.entry) {
+        const std::array<U32,3> detach{module.handle,0,reserved};
+        callback(module.entry,detach);
+    }
+    remove_deferred_static_tls(module.handle);
+    module.visible=false;
+    module.transition=Module::Transition::idle;
+    module.forward_dependencies.clear();
+    if (!module.initial_mapping.empty()) memory.protect(module.handle,module.image_size,0);
+}
+
+void Process::detach_modules(U32 reserved) {
+    while(!attached_lifted_modules_.empty() && !exited_) {
+        const auto name=attached_lifted_modules_.back();
+        detach_module(name,reserved);
+    }
+}
+
+void Process::unload_unreferenced_modules() {
+    while(!exited_) {
+        // External references are roots. Walking dependencies also accounts
+        // for import cycles without making those cycles permanent roots.
+        std::set<std::string> reachable;
+        std::vector<std::string> pending;
+        for (const auto& [name,module] : modules_) {
+            if (module.visible && module.image_size &&
+                (module.pinned || module.references || module.transition!=Module::Transition::idle))
+                pending.push_back(name);
         }
-        remove_deferred_static_tls(module.handle);
-        module.visible=false;
+        while (!pending.empty()) {
+            auto name=std::move(pending.back());
+            pending.pop_back();
+            if (!reachable.insert(name).second) continue;
+            const auto& module=modules_.at(name);
+            pending.insert(pending.end(),module.dependencies.begin(),module.dependencies.end());
+            pending.insert(pending.end(),module.forward_dependencies.begin(),module.forward_dependencies.end());
+        }
+        const auto next=std::find_if(attached_lifted_modules_.rbegin(),attached_lifted_modules_.rend(),
+            [&](const auto& name){return !reachable.contains(name);});
+        if (next==attached_lifted_modules_.rend()) return;
+        const auto name=*next;
+        detach_module(name,0);
     }
 }
 
 void Process::run_module_callbacks(U32 reason) {
+    if(initial_lifted_modules_.empty() && attached_lifted_modules_.empty() && !loader_owner_)return;
+    LoaderScope scope(*this);
     if(reason==1) {
         for(const auto& name:initial_lifted_modules_) {
             if(!activate_module(name,true)) {
-                detach_modules(0,0);
+                detach_modules(0);
                 if(!exited_)throw std::runtime_error("lifted DLL process attach failed");
                 return;
             }
@@ -682,7 +803,7 @@ void Process::run_module_callbacks(U32 reason) {
         return;
     }
     if(reason==0) {
-        detach_modules(0,1);
+        detach_modules(1);
         return;
     }
     const auto attached = attached_lifted_modules_;

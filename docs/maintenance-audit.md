@@ -138,6 +138,14 @@ verification gate.
 - PE mapping, import and export registration, and lifted DLL lifecycle now
   live in `src/runtime/process_loader.cpp`. Module selection definitions
   reach the loader and snapshot code that consume them.
+  Lifted startup dependencies stay loaded for the process lifetime. Explicit
+  loads retain the requested DLL and its import and export-forwarder
+  dependencies. The last release detaches unreachable DLLs in reverse
+  attach order. Reload restores the mapped image, bound imports, and static
+  TLS. The generated code keeps its assigned guest addresses, so inactive
+  mappings retain their reserved addresses with access disabled.
+  Verification Mode covers last-reference unload, fresh image and TLS state
+  on reload, and loader serialization across guest worker threads.
 
 - Guest thread setup, cooperative scheduling, host worker lifetime and
   COM apartment scheduling now live in `src/runtime/process_threads.cpp`.
@@ -285,7 +293,7 @@ outstanding requirement.
 | Hardware-fault unwind cost | Partial | Matched MSVC fixture builds quantify code and exception-directory growth. The arena translator now attributes nested and concurrent faults correctly and restores the prior thread handler. Generated BFBC2 runtime cost remains unmeasured. |
 | Unbounded retired pages | Addressed | Flat arena retirement waits for existing views to leave and then reclaims pages. Runtime tests exercise held views, concurrent access, release, and recommit. |
 | API mutex contention | Partial | The timing fixture observes a contended thunk. The callback handoff fixture proves workers can enter a thunk and preserves callback state across that handoff. BFBC2 workload profiling remains open. |
-| Cross-boundary TLS and exceptions | Partial | Focused fixtures cover startup TLS, late activation and existing-worker detach, and bounded guest unwind. Explicit unload and reload of lifted helper DLLs, snapshots with active late TLS, and nested, vectored, or edited-context paths remain open. |
+| Cross-boundary TLS and exceptions | Partial | Focused fixtures cover startup TLS, late activation and existing-worker detach, explicit lifted DLL unload and reload, and bounded guest unwind. Snapshots with active late-loaded lifted DLLs and nested, vectored, or edited-context exception paths remain open. |
 | Snapshot integrity | Addressed | Versioned checksums, image and module binding, and staged validation reject malformed restores. Tests cover legacy formats and state preservation after rejection. |
 | Formatting and static analysis | Addressed | The repository tracks C++ formatting and clang-tidy settings. CMake can enable analysis for the compiler and runtime. |
 | Inconsistent warning controls | Addressed | Compiler and runtime use the same private warning policy, with selected MSVC diagnostics treated as errors. |

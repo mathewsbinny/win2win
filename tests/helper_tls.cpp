@@ -1,5 +1,6 @@
 #include "win2win/process.hpp"
 #include <array>
+#include <thread>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
@@ -90,6 +91,64 @@ bool step(wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&) {
     }
     return false;
 }
+bool concurrent_loader_step(wr::Cpu& cpu, wr::Memory& memory, std::uint64_t&) {
+    constexpr wr::U32 main_entry=0x401080, main_after=0x401084;
+    constexpr wr::U32 worker_entry=0x401090, worker_after=0x401094;
+    constexpr wr::U32 import=0x402140, dll_name=0x402194, dll_base=0x500000;
+    constexpr wr::U32 ready=0x4021b0, entered=0x4021b4, requested=0x4021b8;
+    constexpr wr::U32 initialized=0x4021bc, returned=0x4021c0;
+    const auto enter_loader=[&](wr::U32 resume) {
+        wr::push(cpu,memory,dll_name);
+        wr::push(cpu,memory,resume);
+        cpu.eip=memory.load(import,32);
+    };
+    switch(cpu.eip) {
+    case main_entry:
+        if (memory.load(ready,32)) enter_loader(main_after);
+        return true;
+    case main_after:
+        CHECK(cpu.r[wr::EAX]==dll_base && memory.load(initialized,32)==1);
+        if (memory.load(returned,32)) {
+            cpu.r[wr::EAX]=0;
+            cpu.eip=wr::pop(cpu,memory);
+        }
+        return true;
+    case worker_entry:
+        memory.store(ready,1,32);
+        if (memory.load(entered,32)) {
+            memory.store(requested,1,32);
+            enter_loader(worker_after);
+        }
+        return true;
+    case worker_after:
+        CHECK(cpu.r[wr::EAX]==dll_base && memory.load(initialized,32)==1);
+        memory.store(returned,1,32);
+        cpu.r[wr::EAX]=0;
+        cpu.eip=wr::pop(cpu,memory);
+        cpu.r[wr::ESP]+=4;
+        return true;
+    case 0x501000:
+        if (memory.load(cpu.r[wr::ESP]+8,32)==1) {
+            memory.store(entered,1,32);
+            cpu.eip=0x501004;
+            return true;
+        }
+        break;
+    case 0x501004:
+        if (!memory.load(requested,32)) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        CHECK(!memory.load(returned,32));
+        memory.store(initialized,1,32);
+        break;
+    default:
+        return false;
+    }
+    cpu.r[wr::EAX]=1;
+    cpu.eip=wr::pop(cpu,memory);
+    cpu.r[wr::ESP]+=12;
+    return true;
+}
+
 }
 
 int main() try {
@@ -170,6 +229,48 @@ int main() try {
     retry.memory.store(0x40218c, 0, 32);
     CHECK(retry.load_library("bridge.dll") == 0x600000);
     CHECK(retry.memory.load(retry_vector, 32) != 0);
+    CHECK(retry.load_library("bridge.dll")==0x600000);
+    CHECK(retry.load_library("helper.dll")==0x500000);
+    retry.memory.store(0x502000,0x0badc0de,32);
+    CHECK(retry.free_library(0x600000));
+    CHECK(retry.module("bridge.dll",false)==0x600000 && retry.module("helper.dll",false)==0x500000);
+    CHECK(retry.free_library(0x600000));
+    CHECK(!retry.module("bridge.dll",false) && retry.module("helper.dll",false)==0x500000);
+    CHECK(retry.free_library(0x500000));
+    CHECK(!retry.module("helper.dll",false));
+    CHECK(retry.memory.load(retry_vector,32)==0);
+    bool dormant_code_protected=false;
+    try {
+        retry.memory.check(0x501000,1,wr::Memory::Execute);
+    } catch(const wr::GuestFault& error) {
+        dormant_code_protected=error.kind==wr::FaultKind::memory;
+    }
+    CHECK(dormant_code_protected);
+    CHECK(retry.load_library("bridge.dll")==0x600000);
+    CHECK(retry.memory.load(0x502000,32)==0x44332211);
+    CHECK(retry.memory.load(retry.memory.load(retry_vector,32),32)==0x44332211);
+    CHECK(retry.memory.load(0x602140,32)==0x501030);
+    CHECK(retry.free_library(0x600000));
+    CHECK(!retry.module("bridge.dll",false) && !retry.module("helper.dll",false));
+
+    auto concurrent_image=image();
+    concurrent_image.entry=0x401080;
+    concurrent_image.imports.push_back({"kernel32.dll","LoadLibraryA",0x402140,{}});
+    const std::string_view concurrent_name("lock.dll");
+    std::copy(concurrent_name.begin(),concurrent_name.end(),concurrent_image.bytes.begin()+1024+0x194);
+    auto library=image();
+    library.base=0x500000;
+    library.entry=0x501000;
+    library.dll=true;
+    const std::array concurrent_modules{wr::LiftedImage{"lock.dll","fixture",std::move(library)}};
+    wr::ProcessOptions options;
+    options.multithreaded=true;
+    options.instruction_budget=30000000;
+    wr::Process concurrent(concurrent_loader_step,options);
+    concurrent.load(concurrent_image,concurrent_modules);
+    CHECK(concurrent.create_guest_thread(0x401090,0,0,false,0));
+    CHECK(concurrent.run()==0);
+    CHECK(concurrent.memory.load(0x4021c0,32)==1);
     std::cout<<"helper static TLS main/worker blocks and callback lifecycle passed\n";
     return 0;
 } catch(const std::exception& error) {
