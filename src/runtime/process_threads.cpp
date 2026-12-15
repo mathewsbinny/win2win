@@ -1,4 +1,5 @@
 #include "process_internal.hpp"
+#include "process_exceptions.hpp"
 #include "diagnostics.hpp"
 #include "win2win/win32_state.hpp"
 #include <algorithm>
@@ -724,32 +725,21 @@ void Process::worker_thread_main(U32 handle,Worker& worker) {
                 current_worker_=handle;
                 const auto fault_pc=slice.completed?cpu.eip:eip;
                 auto& thread=worker.settings;
-                const auto guard=thread.stack_guard,sp=cpu.r[ESP];
-                const auto access=fault.memory_access;
-                const bool stack_ovf=fault.kind==FaultKind::memory && guard && !thread.stack_guard_consumed &&
-                    !state().callback_depth && !thread.seh_dispatch_active && cpu.fs_valid &&
-                    (access&(Memory::Read|Memory::Write)) && !(access&Memory::Execute) &&
-                    fault.address>=guard && fault.address-guard<Memory::PAGE &&
-                    sp>=guard && sp-guard<2*Memory::PAGE;
-                if(stack_ovf) {
-                    try {
-                        const auto emergency=guard-U32(stack_emergency-Memory::PAGE);
-                        memory.protect(emergency,stack_emergency,Memory::Read|Memory::Write);
-                        memory.store(cpu.fs_base+8,emergency,32);
-                        thread.stack_guard_consumed=true;
-                        cpu.eip=fault_pc;
-                        dispatch_guest_stack_overflow(*this,fault);
-                        worker.previous_pc.reset();
-                    } catch(GuestFault& inner) {
-                        record_fault(inner);
-                        current_worker_=0;
-                        swap_active_slot(handle);
-                        throw;
-                    } catch(...) {
-                        current_worker_=0;
-                        swap_active_slot(handle);
-                        throw;
-                    }
+                bool stack_overflow;
+                try {
+                    stack_overflow = try_dispatch_stack_overflow(*this, fault, fault_pc, thread);
+                } catch(GuestFault& inner) {
+                    record_fault(inner);
+                    current_worker_=0;
+                    swap_active_slot(handle);
+                    throw;
+                } catch(...) {
+                    current_worker_=0;
+                    swap_active_slot(handle);
+                    throw;
+                }
+                if(stack_overflow) {
+                    worker.previous_pc.reset();
                     current_worker_=0;
                     swap_active_slot(handle);
                     continue;
@@ -946,26 +936,15 @@ U32 Process::run_multithreaded() {
                 current_worker_=0;
                 const auto fault_pc=slice.completed?cpu.eip:eip;
                 auto& thread=main_thread_settings_;
-                const auto guard=thread.stack_guard,sp=cpu.r[ESP];
-                const auto access=fault.memory_access;
-                const bool stack_ovf=fault.kind==FaultKind::memory && guard && !thread.stack_guard_consumed &&
-                    !state().callback_depth && !thread.seh_dispatch_active && cpu.fs_valid &&
-                    (access&(Memory::Read|Memory::Write)) && !(access&Memory::Execute) &&
-                    fault.address>=guard && fault.address-guard<Memory::PAGE &&
-                    sp>=guard && sp-guard<2*Memory::PAGE;
-                if(stack_ovf) {
-                    try {
-                        const auto emergency=guard-U32(stack_emergency-Memory::PAGE);
-                        memory.protect(emergency,stack_emergency,Memory::Read|Memory::Write);
-                        memory.store(cpu.fs_base+8,emergency,32);
-                        thread.stack_guard_consumed=true;
-                        cpu.eip=fault_pc;
-                        dispatch_guest_stack_overflow(*this,fault);
-                        previous_pc.reset();
-                    } catch(...) {
-                        swap_active_slot(0);
-                        throw;
-                    }
+                bool stack_overflow;
+                try {
+                    stack_overflow = try_dispatch_stack_overflow(*this, fault, fault_pc, thread);
+                } catch(...) {
+                    swap_active_slot(0);
+                    throw;
+                }
+                if(stack_overflow) {
+                    previous_pc.reset();
                     swap_active_slot(0);
                     continue;
                 }

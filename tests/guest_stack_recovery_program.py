@@ -12,6 +12,15 @@ def observations(folder):
     return tuple(row[0] for row in struct.iter_unpack("<I", (folder / "record.bin").read_bytes()))
 
 
+def check_reference(reference):
+    assert len(reference) == 27 and reference[0] == 1, reference
+    for start in (1, 14):
+        chunk = reference[start:start + 13]
+        assert chunk[:7] == (0xC00000FD, 0, 2, 1, 1, 1, 1), chunk
+        assert chunk[7] < 1024, chunk  # The faulting PC is inside descend.
+        assert chunk[8:] == (0xC00000FD, 1, 0, 1, 1), chunk
+
+
 def main():
     args = fixture_options()
     version = installed_vc80()
@@ -53,12 +62,7 @@ def main():
     execute = [str(build / f"{fixture.stem} Recompiled.exe"), str(fixture), "--allow-write", "--root"]
     run(execute + [str(translated), "--report", str(report)], out)
     reference = observations(native)
-    assert len(reference) == 27 and reference[0] == 1, reference
-    for start in (1, 14):
-        chunk = reference[start:start + 13]
-        assert chunk[:7] == (0xC00000FD, 0, 2, 1, 1, 1, 1), chunk
-        assert chunk[7] < 1024, chunk  # The faulting PC is inside descend.
-        assert chunk[8:] == (0xC00000FD, 1, 0, 1, 1), chunk
+    check_reference(reference)
     assert observations(translated) == reference, (reference, observations(translated))
     result = json.loads(report.read_text())
     assert result["exited"] and result["exit_code"] == 0
@@ -70,7 +74,27 @@ def main():
     run(execute + [str(scope)], out)
     first, second = reference[1:14], reference[14:27]
     assert observations(scope) == (1,) + first[:8] + (1,) + first[8:] + second[:8] + (1,) + second[8:]
-    print("Matched 27 native observations, including exact faulting PCs for two guard faults and repairs.")
+    host_main = out / "host-main"
+    host_main.mkdir(exist_ok=True)
+    (host_main / "record.bin").unlink(missing_ok=True)
+    run(execute[:-1] + ["--multithreaded", "--root", str(host_main)], out)
+    assert observations(host_main) == reference
+
+    native_worker = out / "native-worker"
+    native_worker.mkdir(exist_ok=True)
+    (native_worker / "record.bin").unlink(missing_ok=True)
+    (native_worker / "worker.flag").touch()
+    run([str(fixture)], native_worker)
+    worker_reference = observations(native_worker)
+    check_reference(worker_reference)
+    for mode, options in (("cooperative-worker", []), ("host-worker", ["--multithreaded"])):
+        folder = out / mode
+        folder.mkdir(exist_ok=True)
+        (folder / "record.bin").unlink(missing_ok=True)
+        (folder / "worker.flag").touch()
+        run(execute[:-1] + [*options, "--root", str(folder)], out)
+        assert observations(folder) == worker_reference, mode
+    print("Matched native stack recovery on the main thread and worker in both execution modes.")
     return 0
 
 

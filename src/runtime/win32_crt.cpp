@@ -1,4 +1,5 @@
 #include "win32_crt.hpp"
+#include "process_exceptions.hpp"
 #include "win32_sync.hpp"
 #include "win32_common.hpp"
 #include "win2win/x87.hpp"
@@ -418,7 +419,6 @@ U32 crt_secure_string_copy(Process& process, CrtSecureString mode) {
 #include "crt_qsort.hpp"
 #include "msvcp80_string.hpp"
 #include "crt_nonlocal.hpp"
-#include "guest_seh.hpp"
 #include "crt_fatal.hpp"
 #include "msvcr80_exception.hpp"
 
@@ -1653,11 +1653,6 @@ U32 crt_begin_thread(Process& process, bool extended) {
 #include "vc80_onexit_locks.hpp"
 #include "vc80_signal.hpp"
 
-void dispatch_guest_stack_overflow(Process& process,const GuestFault& access) {
-    const std::array<U32,2> arguments{(access.memory_access&Memory::Write)?1u:0u,access.address};
-    (void)guest_seh::dispatch_exception(process,0xc00000fdu,0,arguments,false); // STATUS_STACK_OVERFLOW
-}
-
 namespace {
 
 void install_crt_module(Process& p, const char* crt_dll) {
@@ -1914,12 +1909,7 @@ void install_crt_module(Process& p, const char* crt_dll) {
     p.register_api(crt_dll,"__p__fmode",0,[](auto& q){if(!q.state().crt_fmode)q.state().crt_fmode=q.allocate_bytes(4);return q.state().crt_fmode;},true);
     p.register_api(crt_dll,"__p__commode",0,[](auto& q){if(!q.state().crt_commode)q.state().crt_commode=q.allocate_bytes(4);return q.state().crt_commode;},true);
     p.register_api(crt_dll,"qsort",4,crt_qsort,true);
-    p.register_api(crt_dll,"_except_handler3",4,guest_seh::except_handler3,true);
-    p.register_api(crt_dll,"_except_handler4_common",6,guest_seh::seh4::dispatch,true);
-    p.register_api(crt_dll,"_resetstkoflw",0,[](auto& q){return q.reset_guest_stack_guard();},true);
-    p.register_api(crt_dll,"_CxxThrowException",2,guest_seh::vc80_cxx::throw_exception);
-    p.register_api(crt_dll,"__CxxFrameHandler3",4,guest_seh::vc80_cxx::frame_handler,true);
-    kernel(p,"RaiseException",4,guest_seh::raise_exception);
+    install_guest_exception_apis(p, crt_dll);
     p.register_api(crt_dll,"_setjmp3",2,crt_nonlocal::setjmp3,true);
     p.register_api(crt_dll,"longjmp",2,crt_nonlocal::longjmp,true);
     p.register_api(crt_dll,"_set_purecall_handler",1,[](auto& q){

@@ -128,6 +128,13 @@ verification gate.
   The worker layout stays private to the runtime. Both execution modes
   retain the same dispatch, TLS callbacks, stack guards and exit handling.
 
+- Guest exception registration and stack-guard delivery live in
+  `src/runtime/process_exceptions.cpp`. The primary thread and both worker
+  modes share the same stack overflow eligibility and emergency stack setup.
+  The CRT still registers exception imports in their original order.
+  The VC80 conformance fixture matches native overflow and repair observations
+  on primary and worker threads in both execution modes.
+
 - Git stores text with LF and checks it out with LF, with CRLF checkouts
   for Windows command scripts. The source policy checks the index so it
   also catches non-normalized text added outside the usual Git filters.

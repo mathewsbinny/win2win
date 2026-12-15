@@ -3,8 +3,6 @@
 #include <thread>
 
 namespace wr {
-void dispatch_guest_stack_overflow(Process&, const GuestFault&);
-
 namespace detail {
 std::string canonical(std::string s);
 inline constexpr U32 PROCESS_RETURN=0xffffffe0;

@@ -2,6 +2,7 @@
 #include "win2win/interpreter.hpp"
 #include "file_overlap.hpp"
 #include "process_internal.hpp"
+#include "process_exceptions.hpp"
 #include "diagnostics.hpp"
 #include "win2win/hash.hpp"
 #include "win2win/win32_state.hpp"
@@ -886,22 +887,10 @@ unsigned Process::step_guest(std::optional<U32>& previous_pc,const char* failure
         record_slice();
         const auto fault_pc=(hot.completed || slice.completed)?cpu.eip:pc;
         auto& thread=*guest_thread_settings(0xfffffffeu);
-        const auto guard=thread.stack_guard,sp=cpu.r[ESP];
-        const auto access=fault.memory_access;
-        if(fault.kind!=FaultKind::memory || !guard || thread.stack_guard_consumed ||
-           state().callback_depth || thread.seh_dispatch_active || !cpu.fs_valid ||
-           !(access&(Memory::Read|Memory::Write)) || (access&Memory::Execute) ||
-           fault.address<guard || fault.address-guard>=Memory::PAGE ||
-           sp<guard || sp-guard>=2*Memory::PAGE) {
+        if (!try_dispatch_stack_overflow(*this, fault, fault_pc, thread)) {
             if(options.crash_context)record_fault(fault);
             throw;
         }
-        const auto emergency=guard-U32(stack_emergency-Memory::PAGE);
-        memory.protect(emergency,stack_emergency,Memory::Read|Memory::Write);
-        memory.store(cpu.fs_base+8,emergency,32);
-        thread.stack_guard_consumed=true;
-        cpu.eip=fault_pc;
-        dispatch_guest_stack_overflow(*this,fault);
         previous_pc.reset();
         return 1u;
     }

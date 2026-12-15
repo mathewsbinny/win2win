@@ -83,15 +83,30 @@ static __declspec(noinline) void overflow(void) {
     }
 }
 
+static DWORD WINAPI record_overflows(void* unused) {
+    (void)unused;
+    observe(guard_present());
+    overflow();
+    overflow();
+    return 0;
+}
+
 void __cdecl probe(void) {
     HANDLE file;
     DWORD count;
     file=CreateFileA("scope.flag",GENERIC_READ,0,0,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,0);
     scope_checks=file!=INVALID_HANDLE_VALUE;
     if(scope_checks)CloseHandle(file);
-    observe(guard_present());
-    overflow();
-    overflow();
+    file=CreateFileA("worker.flag",GENERIC_READ,0,0,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,0);
+    if(file==INVALID_HANDLE_VALUE) {
+        record_overflows(NULL);
+    } else {
+        HANDLE worker;
+        CloseHandle(file);
+        worker=CreateThread(NULL,0,record_overflows,NULL,0,NULL);
+        if(!worker || WaitForSingleObject(worker,INFINITE)!=WAIT_OBJECT_0)ExitProcess(16);
+        CloseHandle(worker);
+    }
     file=CreateFileA("record.bin",GENERIC_WRITE,0,0,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,0);
     if(file==INVALID_HANDLE_VALUE ||
        !WriteFile(file,record,used*sizeof(record[0]),&count,0) ||
