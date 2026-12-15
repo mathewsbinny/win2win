@@ -251,7 +251,10 @@ static void verified_x87_arithmetic() {
         {wr_x87_216_r249,0x0f9u,0u,1u,X87BinaryOperation::reverse_divide,false},
         {wr_x87_222_r193,0x6c1u,1u,0u,X87BinaryOperation::add,true},
     };
-    constexpr double inputs[][2]{{6,3},{-9,3},{3,6},{67108863,2},{3,0},{8,-8},{0.5,3}};
+    constexpr double inputs[][2]{{6,3},{-9,3},{3,6},{67108863,2},{3,0},{8,-8},{0.5,3},
+        {1.5,2.5},{-0.375,0.5},{0.75,0.125},{1.5,0.75},{0.125,-0.125},
+        {1.0,0x1p-27},{1.0,0x1p-25},{0x1.fffffep0,0x1p-24},
+        {0x1p1000,0x1p1000},{0x1p-1000,0x1p-1000}};
     for(const auto& form:forms) {
         for(const unsigned precision:{0u,2u,3u}) {
             for(const unsigned rounding:{0u,1u,2u,3u}) {
@@ -280,6 +283,47 @@ static void verified_x87_arithmetic() {
                     }
                 }
             }
+        }
+    }
+
+    // An exact fractional result must stay in the fast path at every precision.
+    const auto unexpected_native = +[](void*, void*, wr::U32*) {
+        throw std::runtime_error("exact fractional arithmetic used native fallback");
+    };
+    for (const auto& form : forms) {
+        wr::Cpu cpu;
+        cpu.eip = 0x401007;
+        cpu.fp.put16(0,0x007fu); // 24-bit precision.
+        cpu.fp.bytes[4] = 3;
+        wr::f87_set(cpu.fp,0,0.5);
+        wr::f87_set(cpu.fp,1,2);
+        auto exact = cpu;
+        wr::x87_execute(exact,form.native,nullptr,form.opcode);
+        wr::FastCpu fast(cpu);
+        wr::f87_arithmetic_register(fast,cpu,unexpected_native,form.opcode,form.destination,
+                                    form.source,form.op,form.pop);
+        exact.fp.put32(28,cpu.fp.get32(28));
+        CHECK(cpu.fp.bytes == exact.fp.bytes && fast.flags == exact.flags);
+    }
+
+    // Include true extended-range operands beyond what a binary64 can express.
+    constexpr std::uint16_t large_exponents[][2]{
+        {1,1},{1,0x3ffe},{0x7ffd,0x4000},{0x7ffe,0x7ffe},{0x7ffe,0x3fff},
+    };
+    for (const auto& form : forms) {
+        for (const auto& exponents : large_exponents) {
+            wr::Cpu cpu;
+            cpu.eip = 0x401007;
+            cpu.fp.bytes[4] = 3;
+            wr::f87_write_value(cpu.fp,0,{0x8000000000000000ull,exponents[0]});
+            wr::f87_write_value(cpu.fp,1,{0x8000000000000000ull,exponents[1]});
+            auto exact = cpu;
+            wr::x87_execute(exact,form.native,nullptr,form.opcode);
+            wr::FastCpu fast(cpu);
+            wr::f87_arithmetic_register(fast,cpu,form.native,form.opcode,form.destination,
+                                        form.source,form.op,form.pop);
+            exact.fp.put32(28,cpu.fp.get32(28));
+            CHECK(cpu.fp.bytes == exact.fp.bytes && fast.flags == exact.flags);
         }
     }
 

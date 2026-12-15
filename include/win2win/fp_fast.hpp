@@ -239,50 +239,80 @@ inline void f87_set(FpState& fp, unsigned i, double v) noexcept {
 
 enum class X87BinaryOperation { add, subtract, reverse_subtract, multiply, divide, reverse_divide };
 
-// Nonzero integer operands with at most 26 bits bound every inline result
-// to 52 bits. Other operands, and zero results with a rounding-dependent
-// sign, go through x87.
-inline std::int64_t f87_small_integer(X87Value operand) {
+namespace detail {
+
+// Represent a normal value as a signed odd coefficient times a power of two.
+// A 26-bit coefficient bounds the product and permits aligning sums in int64_t.
+struct X87Dyadic {
+    std::int64_t coefficient{};
+    int scale{};
+};
+
+inline X87Dyadic f87_small_dyadic(X87Value operand) {
     const auto [significand, sign_exponent] = operand;
-    const int exponent=int(sign_exponent&0x7fffu)-16383;
-    if(exponent<0 || exponent>25 || !(significand>>63))return 0;
-    const auto shift=unsigned(63-exponent);
-    if(significand&((std::uint64_t{1}<<shift)-1u))return 0;
-    const auto value=std::int64_t(significand>>shift);
-    return (sign_exponent&0x8000u)?-value:value;
+    const auto exponent = sign_exponent & 0x7fffu;
+    if (!exponent || exponent == 0x7fffu || !(significand >> 63)) return {};
+    const auto shift = std::countr_zero(significand);
+    if (shift < 38) return {};
+    const auto magnitude = std::int64_t(significand >> shift);
+    return {(sign_exponent & 0x8000u) ? -magnitude : magnitude, int(exponent) - 16383 - 63 + shift};
 }
 
-inline std::int64_t f87_small_integer(const FpState& fp,unsigned top,unsigned index) {
-    if(!(fp.bytes[4]&f87_tag(top,index)))return 0;
-    return f87_small_integer(f87_value(fp,index));
+inline X87Dyadic f87_read_dyadic(const FpState& fp, unsigned top, unsigned index) {
+    if (!(fp.bytes[4] & f87_tag(top,index))) return {};
+    return f87_small_dyadic(f87_value(fp,index));
 }
 
-inline std::int64_t f87_exact_integer_result(std::int64_t left,std::int64_t right,
-                                            X87BinaryOperation operation) {
-    if(!left || !right)return 0;
-    switch(operation) {
-    case X87BinaryOperation::add:return left+right;
-    case X87BinaryOperation::subtract:return left-right;
-    case X87BinaryOperation::reverse_subtract:return right-left;
-    case X87BinaryOperation::multiply:return left*right;
-    case X87BinaryOperation::divide:return left%right?0:left/right;
-    case X87BinaryOperation::reverse_divide:return right%left?0:right/left;
+inline X87Dyadic f87_exact_dyadic_result(X87Dyadic left, X87Dyadic right,
+                                        X87BinaryOperation operation) {
+    if (!left.coefficient || !right.coefficient) return {};
+    switch (operation) {
+    case X87BinaryOperation::reverse_divide:
+        std::swap(left,right);
+        [[fallthrough]];
+    case X87BinaryOperation::divide:
+        // A normalized coefficient of one in magnitude is division by a power of two.
+        if (right.coefficient == 1) return {left.coefficient, left.scale - right.scale};
+        if (right.coefficient == -1) return {-left.coefficient, left.scale - right.scale};
+        if (left.coefficient % right.coefficient) return {};
+        return {left.coefficient / right.coefficient, left.scale - right.scale};
+    case X87BinaryOperation::multiply:
+        return {left.coefficient * right.coefficient, left.scale + right.scale};
+    case X87BinaryOperation::reverse_subtract:
+        left.coefficient = -left.coefficient;
+        break;
+    case X87BinaryOperation::subtract:
+        right.coefficient = -right.coefficient;
+        break;
+    case X87BinaryOperation::add:
+        break;
     }
-    return 0;
+
+    // Each aligned term is less than 2^52, including negative coefficients.
+    if (left.scale < right.scale) std::swap(left,right);
+    const auto shift = left.scale - right.scale;
+    if (shift > 26) return {};
+    return {left.coefficient * (std::int64_t{1} << shift) + right.coefficient, right.scale};
 }
 
-inline bool f87_write_exact_integer_result(FpState& fp, unsigned destination, std::int64_t left,
-                                            std::int64_t right, X87BinaryOperation operation) {
+inline bool f87_write_exact_result(FpState& fp, unsigned destination, X87Dyadic left,
+                                   X87Dyadic right, X87BinaryOperation operation) {
     const auto precision = (fp.get16(0) >> 8) & 3u;
     if (precision == 1u) return false;
-    const auto result = f87_exact_integer_result(left, right, operation);
-    if (!result) return false;
-    const auto magnitude = std::uint64_t(result < 0 ? -result : result);
-    if (precision == 0u && std::bit_width(magnitude >> std::countr_zero(magnitude)) > 24)
-        return false;
-    f87_write_value(fp, destination, f87_integer_value(magnitude, result < 0));
+    const auto [coefficient, scale] = f87_exact_dyadic_result(left,right,operation);
+    // Leave cancellation to native x87 because the sign of zero can depend on rounding.
+    if (!coefficient) return false;
+    const auto magnitude = std::uint64_t(coefficient < 0 ? -coefficient : coefficient);
+    const auto width = int(std::bit_width(magnitude));
+    if (precision == 0u && width - std::countr_zero(magnitude) > 24) return false;
+    const auto exponent = 16383 + scale + width - 1;
+    if (exponent <= 0 || exponent >= 0x7fff) return false;
+    f87_write_value(fp, destination, {magnitude << (64-width),
+                    std::uint16_t(exponent | (coefficient < 0 ? 0x8000u : 0u))});
     return true;
 }
+
+} // namespace detail
 
 template<class State>
 inline void f87_arithmetic_register(State& s,Cpu& backing,X87Native native,unsigned opcode,
@@ -290,8 +320,8 @@ inline void f87_arithmetic_register(State& s,Cpu& backing,X87Native native,unsig
     auto& fp=s.fp;
     auto top=fp.top();
     if(!f87_pending_exception(fp) &&
-       f87_write_exact_integer_result(fp,destination,f87_small_integer(fp,top,destination),
-                                      f87_small_integer(fp,top,source),operation)) {
+       detail::f87_write_exact_result(fp,destination,detail::f87_read_dyadic(fp,top,destination),
+                                      detail::f87_read_dyadic(fp,top,source),operation)) {
         if(pop)top=f87_pop_register(fp,top);
         f87_record_register(fp,s.eip,opcode,top);
         return;
@@ -519,8 +549,8 @@ inline void f87_arithmetic_memory(State& s, Cpu& backing, Memory& m, X87Native n
     auto& fp = s.fp;
     const auto top = fp.top();
     const auto right = f87_decode_memory_operand<Format>(operand.data());
-    if (right && f87_write_exact_integer_result(fp, 0, f87_small_integer(fp, top, 0),
-                                                f87_small_integer(*right), operation)) {
+    if (right && detail::f87_write_exact_result(fp, 0, detail::f87_read_dyadic(fp, top, 0),
+                                               detail::f87_small_dyadic(*right), operation)) {
         f87_record_register(fp, s.eip, opcode, top);
         fp.put64(16, address);
         return;
