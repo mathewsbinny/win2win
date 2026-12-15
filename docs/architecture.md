@@ -43,6 +43,14 @@ The normal project route rejects unsupported translations before creating the
 output directory. Partial mode is explicit and emits traps for unsupported or
 untranslated paths; it is not an interpreter fallback.
 
+Generated CMake projects record a runtime ABI revision in manifest.json
+and check the selected Win2Win checkout during configure. A checkout may
+differ by commit if it declares the required revision. When a runtime
+change breaks generated source compatibility, increment the revision in
+include/win2win/generated_runtime_abi.hpp and regenerate the project.
+The two MSVC PGO options are mutually exclusive. A selected PGO mode
+applies to the generated executable and every generated DLL shard.
+
 ## Generated execution model
 
 Generated code dispatches with a `wr::Cpu`, `wr::Memory`, and instruction budget.

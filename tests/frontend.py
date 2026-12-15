@@ -1953,6 +1953,10 @@ class Frontend(unittest.TestCase):
         self.assertIn('add_subdirectory("${WIN2WIN_SOURCE}" win2win EXCLUDE_FROM_ALL)', cmake_txt)
         self.assertIn('Recompiled"', cmake_txt)
         self.assertIn('/bigobj', cmake_txt)
+        self.assertIn('win2win_apply_codegen_options(recompiled_program)', cmake_txt)
+        self.assertIn('WIN2WIN_PGO_GEN and WIN2WIN_PGO_USE are mutually exclusive', cmake_txt)
+        self.assertIn('Win2Win runtime ABI mismatch', cmake_txt)
+        self.assertEqual(json.loads((proj_pg / 'manifest.json').read_text())['generated_runtime_abi'], 1)
         self.assertRegex(cmake_txt, r'option\(WIN2WIN_UNITY_BUILD "[^"]*" ON\)')
         # Verify --fast-x87 emits the inline helpers with guarded defaults.
         x87_code = bytes.fromhex('d9e8 d9e8 dec1 d91c24 c3') # fld1; fld1; faddp; fstp [esp]; ret

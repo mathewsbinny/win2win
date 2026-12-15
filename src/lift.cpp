@@ -1,4 +1,5 @@
 #include "win2win/core.hpp"
+#include "win2win/generated_runtime_abi.hpp"
 #include "win2win/hash.hpp"
 #include "lift_fp.hpp"
 #include "lift_instruction.hpp"
@@ -575,7 +576,77 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     const auto pch_headers=std::string("<win2win/dispatch.hpp> <win2win/sse.hpp>")+
         (project_options.fast_x87?" <win2win/fp_fast.hpp>":"");
     dispatch<<"#include <win2win/dispatch.hpp>\n";
-    cmake<<"cmake_minimum_required(VERSION 3.20)\nproject(RecompiledProgram LANGUAGES C CXX)\nset(CMAKE_CXX_STANDARD 20)\nset(CMAKE_CXX_STANDARD_REQUIRED ON)\nset(WIN2WIN_SOURCE \"\" CACHE PATH \"Path to the matching Win2Win checkout\")\nif(NOT EXISTS \"${WIN2WIN_SOURCE}/CMakeLists.txt\")\nmessage(FATAL_ERROR \"Set WIN2WIN_SOURCE to the Win2Win source tree\")\nendif()\nif(MSVC AND WIN2WIN_SANITIZERS)\ninclude(\"${WIN2WIN_SOURCE}/cmake/MSVCAddressSanitizer.cmake\")\nendif()\nset(BUILD_TESTING OFF CACHE BOOL \"\" FORCE)\noption(WIN2WIN_RUNTIME_ONLY_CORE \"Omit compiler analysis and emission from the runtime core archive\" ON)\nadd_subdirectory(\"${WIN2WIN_SOURCE}\" win2win EXCLUDE_FROM_ALL)\nadd_executable(recompiled_program main.cpp dispatch.cpp\n";
+    cmake<<R"cmake(cmake_minimum_required(VERSION 3.20)
+project(RecompiledProgram LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(WIN2WIN_SOURCE "" CACHE PATH "Path to a compatible Win2Win checkout")
+if(NOT EXISTS "${WIN2WIN_SOURCE}/CMakeLists.txt")
+  message(FATAL_ERROR "Set WIN2WIN_SOURCE to the Win2Win source tree")
+endif()
+set(win2win_runtime_header "${WIN2WIN_SOURCE}/include/win2win/generated_runtime_abi.hpp")
+if(NOT EXISTS "${win2win_runtime_header}")
+  message(FATAL_ERROR "WIN2WIN_SOURCE does not declare a generated runtime ABI. Use a compatible checkout or regenerate the project.")
+endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${win2win_runtime_header}")
+file(STRINGS "${win2win_runtime_header}" win2win_runtime_abi_line
+     REGEX "^#define WR_GENERATED_RUNTIME_ABI [0-9]+$")
+set(win2win_required_abi ")cmake"<<WR_GENERATED_RUNTIME_ABI<<R"cmake(")
+if(NOT win2win_runtime_abi_line STREQUAL "#define WR_GENERATED_RUNTIME_ABI ${win2win_required_abi}")
+  message(FATAL_ERROR "Win2Win runtime ABI mismatch. This project requires ABI ${win2win_required_abi}. Use a compatible checkout or regenerate the project.")
+endif()
+
+option(WIN2WIN_FAST_AVX2 "Enable AVX2 codegen on generated pages" OFF)
+option(WIN2WIN_COMPACT_CODE "Optimize generated pages for size (/Os / -Os)" OFF)
+option(WIN2WIN_PGO_GEN "Build with MSVC Profile-Guided Optimization instrumentation" OFF)
+option(WIN2WIN_PGO_USE "Build with MSVC Profile-Guided Optimization profile" OFF)
+if(WIN2WIN_PGO_GEN AND WIN2WIN_PGO_USE)
+  message(FATAL_ERROR "WIN2WIN_PGO_GEN and WIN2WIN_PGO_USE are mutually exclusive")
+endif()
+set(win2win_pgo_link_option "")
+if(WIN2WIN_PGO_GEN OR WIN2WIN_PGO_USE)
+  if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    message(FATAL_ERROR "Win2Win generated project PGO requires the Microsoft C++ compiler")
+  endif()
+  if(WIN2WIN_PGO_GEN)
+    set(win2win_pgo_link_option /LTCG:PGINSTRUMENT)
+  else()
+    set(win2win_pgo_link_option /LTCG:PGOPTIMIZE)
+  endif()
+endif()
+
+function(win2win_apply_codegen_options target)
+  if(MSVC)
+    target_compile_options("${target}" PRIVATE /bigobj)
+    target_link_options("${target}" PRIVATE /OPT:REF /OPT:ICF)
+    if(WIN2WIN_FAST_AVX2)
+      target_compile_options("${target}" PRIVATE /arch:AVX2)
+    endif()
+    if(WIN2WIN_COMPACT_CODE)
+      target_compile_options("${target}" PRIVATE /Os)
+    endif()
+    if(win2win_pgo_link_option)
+      target_compile_options("${target}" PRIVATE /GL)
+      target_link_options("${target}" PRIVATE "${win2win_pgo_link_option}")
+    endif()
+  else()
+    if(WIN2WIN_FAST_AVX2)
+      target_compile_options("${target}" PRIVATE -mavx2)
+    endif()
+    if(WIN2WIN_COMPACT_CODE)
+      target_compile_options("${target}" PRIVATE -Os)
+    endif()
+  endif()
+endfunction()
+
+if(MSVC AND WIN2WIN_SANITIZERS)
+  include("${WIN2WIN_SOURCE}/cmake/MSVCAddressSanitizer.cmake")
+endif()
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+option(WIN2WIN_RUNTIME_ONLY_CORE "Omit compiler analysis and emission from the runtime core archive" ON)
+add_subdirectory("${WIN2WIN_SOURCE}" win2win EXCLUDE_FROM_ALL)
+add_executable(recompiled_program main.cpp dispatch.cpp
+)cmake";
     std::vector<std::string> page_files;
     struct GuestCase { Address pc; std::string_view symbol; std::size_t offset; };
     struct SymbolLocation { std::string_view file,symbol; std::size_t line; };
@@ -1115,35 +1186,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
          <<"target_precompile_headers(recompiled_program PRIVATE "<<pch_headers<<")\n"
          <<"option(WIN2WIN_UNITY_BUILD \"Batch generated guest translation units for faster full builds\" "
          <<(stable_fn_groups?"OFF":"ON")<<")\n"
-         <<"option(WIN2WIN_FAST_AVX2 \"Enable AVX2 codegen on generated pages\" OFF)\n"
-         <<"option(WIN2WIN_COMPACT_CODE \"Optimize generated pages for size (/Os / -Os) to improve i-cache and reduce DLL shards\" OFF)\n"
-         <<"option(WIN2WIN_PGO_GEN \"Build with MSVC Profile-Guided Optimization instrumentation (/GL /LTCG:PGINSTRUMENT)\" OFF)\n"
-         <<"option(WIN2WIN_PGO_USE \"Build with MSVC Profile-Guided Optimization profile (/GL /LTCG:PGOPTIMIZE)\" OFF)\n"
          <<"set(WIN2WIN_UNITY_BATCH_SIZE 16 CACHE STRING \"Source files per unity batch when WIN2WIN_UNITY_BUILD=ON\")\n"
-         <<"if(MSVC)\n"
-         <<"  target_compile_options(recompiled_program PRIVATE /bigobj)\n"
-         <<"  target_link_options(recompiled_program PRIVATE /OPT:REF /OPT:ICF)\n"
-         <<"  if(WIN2WIN_FAST_AVX2)\n"
-         <<"    target_compile_options(recompiled_program PRIVATE /arch:AVX2)\n"
-         <<"  endif()\n"
-         <<"  if(WIN2WIN_COMPACT_CODE)\n"
-         <<"    target_compile_options(recompiled_program PRIVATE /Os)\n"
-         <<"  endif()\n"
-         <<"  if(WIN2WIN_PGO_GEN)\n"
-         <<"    target_compile_options(recompiled_program PRIVATE /GL)\n"
-         <<"    target_link_options(recompiled_program PRIVATE /LTCG:PGINSTRUMENT)\n"
-         <<"  elseif(WIN2WIN_PGO_USE)\n"
-         <<"    target_compile_options(recompiled_program PRIVATE /GL)\n"
-         <<"    target_link_options(recompiled_program PRIVATE /LTCG:PGOPTIMIZE)\n"
-         <<"  endif()\n"
-         <<"else()\n"
-         <<"  if(WIN2WIN_FAST_AVX2)\n"
-         <<"    target_compile_options(recompiled_program PRIVATE -mavx2)\n"
-         <<"  endif()\n"
-         <<"  if(WIN2WIN_COMPACT_CODE)\n"
-         <<"    target_compile_options(recompiled_program PRIVATE -Os)\n"
-         <<"  endif()\n"
-         <<"endif()\n"
+         <<"win2win_apply_codegen_options(recompiled_program)\n"
          <<"if(WIN2WIN_UNITY_BUILD)\n";
     if(stable_fn_groups) {
         const auto slots_per_window=unity_range_bytes/source_range_bytes;
@@ -1186,30 +1230,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                  <<"if(WIN2WIN_UNITY_BUILD)\n"
                  <<"  set_target_properties("<<sname<<" PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE \"${WIN2WIN_UNITY_BATCH_SIZE}\")\n"
                  <<"endif()\n"
-                 <<"if(MSVC)\n"
-                 <<"  target_compile_options("<<sname<<" PRIVATE /bigobj)\n"
-                 <<"  target_link_options("<<sname<<" PRIVATE /OPT:REF /OPT:ICF)\n"
-                 <<"  if(WIN2WIN_FAST_AVX2)\n"
-                 <<"    target_compile_options("<<sname<<" PRIVATE /arch:AVX2)\n"
-                 <<"  endif()\n"
-                 <<"  if(WIN2WIN_COMPACT_CODE)\n"
-                 <<"    target_compile_options("<<sname<<" PRIVATE /Os)\n"
-                 <<"  endif()\n"
-                 <<"  if(WIN2WIN_PGO_GEN)\n"
-                 <<"    target_compile_options("<<sname<<" PRIVATE /GL)\n"
-                 <<"    target_link_options("<<sname<<" PRIVATE /LTCG:PGINSTRUMENT)\n"
-                 <<"  elseif(WIN2WIN_PGO_USE)\n"
-                 <<"    target_compile_options("<<sname<<" PRIVATE /GL)\n"
-                 <<"    target_link_options("<<sname<<" PRIVATE /LTCG:PGOPTIMIZE)\n"
-                 <<"  endif()\n"
-                 <<"else()\n"
-                 <<"  if(WIN2WIN_FAST_AVX2)\n"
-                 <<"    target_compile_options("<<sname<<" PRIVATE -mavx2)\n"
-                 <<"  endif()\n"
-                 <<"  if(WIN2WIN_COMPACT_CODE)\n"
-                 <<"    target_compile_options("<<sname<<" PRIVATE -Os)\n"
-                 <<"  endif()\n"
-                 <<"endif()\n"
+                 <<"win2win_apply_codegen_options("<<sname<<")\n"
                  <<"target_link_libraries(recompiled_program PRIVATE "<<sname<<")\n";
         }
     }
@@ -1285,6 +1306,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         <<",\"fixed_image_base\":"<<image.base
         <<",\"entry\":"<<graph.entry
         <<",\"instructions\":"<<graph.instructions.size()
+        <<",\"generated_runtime_abi\":"<<WR_GENERATED_RUNTIME_ABI
         <<",\"instruction_map_sha256\":"<<quote(instruction_map_sha256)
         <<",\"modules\":[";
     bool first_module=true;

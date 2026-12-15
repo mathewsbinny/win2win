@@ -26,6 +26,19 @@ separate Win32 workflow builds recovered source into PE32 executables.
 
 Keep the x64 runner as the main gameplay validation path and the Win32 rebuild as a separate source-recovery track. Use the six pinned graph fingerprints and the 22 Verification Mode tests as baseline gates for changes to either track.
 
+## Generated build follow-up
+
+Generated MSVC projects now use one PGO mode for the executable and DLL
+shards. Conflicting requests and unsupported compiler selections fail at
+configure time. Generated manifests include a runtime ABI revision and
+configuration rejects checkouts with a missing or incompatible revision.
+An authored MSVC/Ninja matrix covered PGO off, generation, use, and
+conflict in single-executable and two-shard layouts. Missing and mismatched
+ABI fixtures also failed during configure.
+The linked single-executable fixture ran with PGO off, with instrumentation,
+and with the resulting profile. All three runs retired the same two native
+instructions and exited successfully.
+
 ## Reconstruction gate follow-up
 
 Checkpoint promotion now independently checks all 22 named Windows
