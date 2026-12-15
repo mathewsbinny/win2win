@@ -93,6 +93,7 @@ target_link_libraries(win2win_image_objects PRIVATE win2win_core_options)
 add_library(win2win_compiler_objects OBJECT
   src/call_summary.cpp
   src/cfg.cpp
+  src/cfg_callbacks.cpp
   src/cfg_seed_analysis.cpp
   src/cfg_switch.cpp
   src/cfg_json.cpp
@@ -103,11 +104,14 @@ add_library(win2win_compiler_objects OBJECT
   src/lift_x87.cpp
   src/lift_sse_move.cpp
   src/lift_sse_arithmetic.cpp
+  src/lift_sse_direct.cpp
+  src/lift_simd_native.cpp
   src/lift_scalar_integer.cpp
   src/lift_instruction.cpp
   src/lift_operands.cpp
   src/lift_scalar_alu.cpp
   src/lift_scalar_transfer.cpp
+  src/lift_scalar_misc.cpp
   src/lift_control_transfer.cpp
   src/lift_bit_operations.cpp
   src/project_output.cpp)

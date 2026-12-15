@@ -1,3 +1,4 @@
+#include "cfg_callbacks.hpp"
 #include "cfg_seed_analysis.hpp"
 #include "cfg_switch.hpp"
 #include "win2win/call_summary.hpp"
@@ -9,11 +10,17 @@
 
 namespace wr {
 namespace {
+using cfg_callbacks::CallbackImport;
+using cfg_callbacks::callback_imports;
+using cfg_callbacks::called_callback_import;
+using cfg_callbacks::initializer_targets;
+using cfg_callbacks::stack_callback_target;
 using cfg_seed_analysis::BaselineLayout;
 using cfg_seed_analysis::call_has_continuation;
 using cfg_seed_analysis::data_callback_targets;
 using cfg_seed_analysis::is_msvc_crt_dll;
 using cfg_seed_analysis::linear_prologue_targets;
+using cfg_seed_analysis::pushes_address;
 using cfg_seed_analysis::readonly_pointer;
 using cfg_seed_analysis::rtti_and_rdata_vtable_targets;
 using cfg_seed_analysis::seh_word;
@@ -559,231 +566,6 @@ std::optional<ObjectMethod> object_method_target(const Image& image,const Graph&
     return {};
 }
 
-struct CallbackImport {
-    enum class Kind { initializer, user_apc, thread_start, wave_callback, winsock_completion, invalid_parameter, winhttp_status, crt_sort, directsound_enum, dbghelp_enum, purecall, crt_signal, fls_cleanup, vectored_handler };
-    const Import* symbol;
-    Kind kind;
-    unsigned argument{};
-};
-
-std::map<Address, CallbackImport> callback_imports(const Image& image) {
-    std::map<Address, CallbackImport> imports;
-    using Kind = CallbackImport::Kind;
-    for (const auto& entry : image.imports) {
-        const bool initializer = entry.name == "_initterm" || entry.name == "_initterm_e";
-        const bool invalid_parameter = entry.name == "_set_invalid_parameter_handler";
-        const bool purecall = entry.name == "_set_purecall_handler";
-        const bool crt_signal = entry.name == "signal";
-        const bool crt_sort = entry.name == "qsort";
-        const bool dsound_enum = entry.name == "DirectSoundEnumerateA" || entry.name == "#2";
-        const bool dbghelp_enum = entry.name == "EnumerateLoadedModules" || entry.name == "EnumerateLoadedModules64";
-        const bool winhttp_status = entry.name == "WinHttpSetStatusCallback";
-        const bool crt_thread = entry.name == "_beginthread" || entry.name == "_beginthreadex";
-        const bool win32_thread = entry.name == "CreateThread";
-        const bool fls_cleanup = entry.name == "FlsAlloc";
-        const bool vectored_handler = entry.name == "AddVectoredExceptionHandler" ||
-            entry.name == "AddVectoredContinueHandler";
-        const bool waveform=entry.name=="waveOutOpen" || entry.name=="waveInOpen";
-        const bool winsock=entry.name=="WSARecv" || entry.name=="WSARecvFrom" || entry.name=="WSAIoctl";
-        if(!initializer && !invalid_parameter && !purecall && !crt_signal && !crt_sort && !crt_thread && !win32_thread && !fls_cleanup && !vectored_handler && !waveform && !winsock && !winhttp_status && !dsound_enum && !dbghelp_enum && entry.name!="QueueUserAPC")continue;
-        auto dll = entry.dll;
-        for (auto& c : dll) c = char(std::tolower(static_cast<unsigned char>(c)));
-        const bool crt_dll = is_msvc_crt_dll(dll);
-        if (initializer && crt_dll)
-            imports.emplace(entry.iat,CallbackImport{&entry,Kind::initializer});
-        else if (winhttp_status && dll == "winhttp.dll")
-            imports.emplace(entry.iat,CallbackImport{&entry,Kind::winhttp_status,1});
-        else if (invalid_parameter && crt_dll)
-            imports.emplace(entry.iat,CallbackImport{&entry,Kind::invalid_parameter});
-        else if (purecall && crt_dll)
-            imports.emplace(entry.iat,CallbackImport{&entry,Kind::purecall});
-        else if (crt_signal && crt_dll)
-            imports.emplace(entry.iat,CallbackImport{&entry,Kind::crt_signal,1});
-        else if (crt_sort && crt_dll)
-            imports.emplace(entry.iat,CallbackImport{&entry,Kind::crt_sort,3});
-        else if (dsound_enum && dll == "dsound.dll")
-            imports.emplace(entry.iat,CallbackImport{&entry,Kind::directsound_enum});
-        else if (dbghelp_enum && dll == "dbghelp.dll")
-            imports.emplace(entry.iat,CallbackImport{&entry,Kind::dbghelp_enum,1});
-        else if (fls_cleanup && dll == "kernel32.dll")
-            imports.emplace(entry.iat,CallbackImport{&entry,Kind::fls_cleanup});
-        else if (vectored_handler && dll == "kernel32.dll")
-            imports.emplace(entry.iat,CallbackImport{&entry,Kind::vectored_handler,1});
-        else if (entry.name == "QueueUserAPC" && dll == "kernel32.dll")
-            imports.emplace(entry.iat,CallbackImport{&entry,Kind::user_apc});
-        else if(winsock && dll=="ws2_32.dll")
-            imports.emplace(entry.iat,CallbackImport{&entry,Kind::winsock_completion,entry.name=="WSARecv"?6u:8u});
-        else if (waveform && dll=="winmm.dll")
-            imports.emplace(entry.iat,CallbackImport{&entry,Kind::wave_callback,3});
-        else if ((crt_thread && crt_dll) || (win32_thread && dll == "kernel32.dll"))
-            imports.emplace(entry.iat,CallbackImport{&entry,Kind::thread_start,entry.name=="_beginthread"?0u:2u});
-    }
-    return imports;
-}
-
-const CallbackImport* called_callback_import(const Graph& graph, const Instruction& call,
-                                     const std::map<Address, CallbackImport>& imports,
-                                     const std::set<Address>& nonlocal_entries) {
-    const Instruction* transfer = &call;
-    if (call.target) {
-        const auto thunk = graph.instructions.find(*call.target);
-        if (thunk == graph.instructions.end() || thunk->second.flow != Flow::jump) return nullptr;
-        transfer = &thunk->second;
-    }
-    if (transfer->operands[0].size != 32) return nullptr;
-    const auto import_at = [&](Address slot) -> const CallbackImport* {
-        const auto found = imports.find(slot);
-        return found == imports.end() ? nullptr : &found->second;
-    };
-    if (transfer->absolute_slot) return import_at(*transfer->absolute_slot);
-    if (transfer != &call || call.operands[0].type != ZYDIS_OPERAND_TYPE_REGISTER) return nullptr;
-    const auto reg = call.operands[0].reg.value;
-    if (reg != ZYDIS_REGISTER_EBX && reg != ZYDIS_REGISTER_EBP &&
-        reg != ZYDIS_REGISTER_ESI && reg != ZYDIS_REGISTER_EDI) return nullptr;
-
-    // Optimized x86 often caches an IAT slot in a callee-saved register.
-    // Follow the contiguous fallthrough chain up to its last definition.
-    auto cursor = graph.instructions.find(call.address);
-    for (unsigned scanned=0; scanned<128 && cursor!=graph.instructions.begin(); ++scanned) {
-        if (nonlocal_entries.contains(cursor->first)) return nullptr;
-        const auto previous = std::prev(cursor);
-        const auto& instruction = previous->second;
-        if (instruction.next() != cursor->first || instruction.flow==Flow::jump ||
-            instruction.flow==Flow::ret || instruction.flow==Flow::stop) return nullptr;
-        for (unsigned index=0; index<instruction.decoded.operand_count; ++index) {
-            const auto& written=instruction.operands[index];
-            if (written.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-                !(written.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) ||
-                ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LEGACY_32,written.reg.value)!=reg) continue;
-            const auto& value=instruction.operands[1];
-            if (index!=0 || instruction.decoded.mnemonic!=ZYDIS_MNEMONIC_MOV ||
-                written.reg.value!=reg || written.size!=32 || value.type!=ZYDIS_OPERAND_TYPE_MEMORY ||
-                value.size!=32 || value.mem.base!=ZYDIS_REGISTER_NONE || value.mem.index!=ZYDIS_REGISTER_NONE ||
-                value.mem.segment==ZYDIS_REGISTER_FS || value.mem.segment==ZYDIS_REGISTER_GS) return nullptr;
-            auto slot=Address(value.mem.disp.value);
-            if (instruction.decoded.address_width==16) slot&=0xffffu;
-            return import_at(slot);
-        }
-        cursor=previous;
-    }
-    return nullptr;
-}
-
-bool pushes_address(const Instruction& instruction) {
-    return instruction.decoded.mnemonic == ZYDIS_MNEMONIC_PUSH &&
-        instruction.decoded.operand_width == 32 && instruction.operands[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE;
-}
-
-std::optional<Address> pushed_callback_value(
-    const Graph& graph,std::map<Address,Instruction>::const_iterator push,
-    const std::set<Address>& nonlocal_entries
-) {
-    const auto& argument=push->second.operands[0];
-    if(pushes_address(push->second))return Address(argument.imm.value.u);
-    if(argument.type!=ZYDIS_OPERAND_TYPE_REGISTER || argument.size!=32 ||
-       argument.reg.value==ZYDIS_REGISTER_ESP)return {};
-    const auto reg=argument.reg.value;
-
-    // An optimizing compiler can materialize the callback in a register
-    // and push that register later. Only recover a same-block definition.
-    for(unsigned scanned=0;scanned<64 && push!=graph.instructions.begin();++scanned) {
-        if(nonlocal_entries.contains(push->first))return {};
-        const auto previous=std::prev(push);
-        const auto& instruction=previous->second;
-        if(instruction.next()!=push->first || instruction.flow!=Flow::normal)return {};
-        for(unsigned index=0;index<instruction.decoded.operand_count;++index) {
-            const auto& dst=instruction.operands[index];
-            if(dst.type!=ZYDIS_OPERAND_TYPE_REGISTER ||
-               !(dst.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) ||
-               ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LEGACY_32,dst.reg.value)!=reg)continue;
-            const auto& src=instruction.operands[1];
-            if(index==0 && instruction.decoded.mnemonic==ZYDIS_MNEMONIC_MOV &&
-               dst.reg.value==reg && dst.size==32 && src.type==ZYDIS_OPERAND_TYPE_IMMEDIATE &&
-               !src.imm.is_relative)return Address(src.imm.value.u);
-            return {};
-        }
-        push=previous;
-    }
-    return {};
-}
-
-std::optional<Address> stack_callback_target(const Image& image, const Graph& graph, Address pc,
-                                             unsigned argument, const std::set<Address>& nonlocal_entries,
-                                             bool require_executable=true) {
-    auto cursor=graph.instructions.find(pc);
-    std::optional<Address> target;
-    std::vector<std::pair<std::int64_t,unsigned>> frame_writes;
-    unsigned pushed=0;
-    // x86 stdcall and cdecl push arguments right to left. Frame-local stores
-    // can be interleaved; only accept them once their ranges are proved separate
-    // from the argument slot in the same straight-line EBP frame.
-    for (unsigned scanned=0;scanned<64 && cursor!=graph.instructions.begin();++scanned) {
-        if (nonlocal_entries.contains(cursor->first)) return {};
-        const auto previous=std::prev(cursor);
-        const auto& instruction=previous->second;
-        if (instruction.next()!=cursor->first || instruction.flow!=Flow::normal) return {};
-        cursor=previous;
-        if (instruction.decoded.mnemonic==ZYDIS_MNEMONIC_PUSH) {
-            if (instruction.decoded.operand_width!=32) return {};
-            const auto slot=pushed++;
-            if (!target && slot==argument) {
-                target=pushed_callback_value(graph,cursor,nonlocal_entries);
-                if(!target)return {};
-                if (require_executable && image.code(*target).empty()) return {};
-                if (frame_writes.empty()) return target;
-            }
-            continue;
-        }
-        const auto& dst=instruction.operands[0];
-        const auto& src=instruction.operands[1];
-        if (instruction.decoded.mnemonic==ZYDIS_MNEMONIC_MOV &&
-            dst.type==ZYDIS_OPERAND_TYPE_REGISTER && dst.reg.value==ZYDIS_REGISTER_EBP &&
-            src.type==ZYDIS_OPERAND_TYPE_REGISTER && src.reg.value==ZYDIS_REGISTER_ESP) {
-            if (!target) return {};
-            const auto slot=4*(std::int64_t(argument)-pushed);
-            for (const auto& [start,size]:frame_writes)
-                if (start<slot+4 && slot<start+size) return {};
-            return target;
-        }
-        for (unsigned index=0;index<instruction.decoded.operand_count;++index) {
-            const auto& operand=instruction.operands[index];
-            if (!(operand.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-            if (operand.type==ZYDIS_OPERAND_TYPE_REGISTER) {
-                const auto reg=ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LEGACY_32,operand.reg.value);
-                // Changing EBP only breaks the proof if a later store used it as a frame base.
-                if (reg==ZYDIS_REGISTER_ESP || (reg==ZYDIS_REGISTER_EBP && !frame_writes.empty())) return {};
-            } else if (operand.type==ZYDIS_OPERAND_TYPE_MEMORY) {
-                if (instruction.decoded.mnemonic!=ZYDIS_MNEMONIC_MOV || instruction.decoded.address_width!=32 ||
-                    operand.mem.index!=ZYDIS_REGISTER_NONE || !operand.size || operand.size%8) return {};
-                const auto width=operand.size/8;
-                const auto displacement=operand.mem.disp.value;
-                if(operand.mem.base==ZYDIS_REGISTER_ESP && operand.mem.segment==ZYDIS_REGISTER_SS) {
-                    // Each later push lowers ESP by four bytes by the time of the call.
-                    const auto start=displacement+4*std::int64_t(pushed);
-                    const auto slot=4*std::int64_t(argument);
-                    if(target || start>=slot+4 || slot>=start+width)continue;
-                    // An immediate store can fill a reserved outgoing slot without PUSH.
-                    if(start!=slot || width!=4 || index!=0 ||
-                       src.type!=ZYDIS_OPERAND_TYPE_IMMEDIATE || src.imm.is_relative)return {};
-                    target=Address(src.imm.value.u);
-                    if(require_executable && image.code(*target).empty())return {};
-                    if(frame_writes.empty())return target;
-                    continue;
-                }
-                if(operand.mem.base==ZYDIS_REGISTER_NONE && operand.mem.segment==ZYDIS_REGISTER_DS) {
-                    const auto address=std::uint64_t(Address(displacement));
-                    if(address>=image.base && address+width<=std::uint64_t(image.base)+image.size)continue;
-                }
-                if(operand.mem.base!=ZYDIS_REGISTER_EBP || operand.mem.segment!=ZYDIS_REGISTER_SS)return {};
-                if(!target)frame_writes.emplace_back(displacement,width);
-            }
-        }
-    }
-    return {};
-}
-
-#include "cfg_forwarded_callbacks.hpp"
-
 bool is_handler3_prolog(const Image& image,Address target) {
     // The x86 MSVC __SEH_prolog helper pushes the VC80 handler thunk,
     // copies FS:[0] to the new registration, and installs the link.
@@ -844,28 +626,6 @@ std::vector<std::pair<Address,const char*>> handler3_funclets(
 #include "cfg_seh4.hpp"
 #include "cfg_cxx_eh.hpp"
 
-std::set<Address> initializer_targets(const Image& image, const Graph& graph, Address pc,
-                                      const std::set<Address>& nonlocal_entries) {
-    // The compiler may reuse a reserved stack slot for either table bound.
-    const auto begin_value=stack_callback_target(image,graph,pc,0,nonlocal_entries,false);
-    const auto end_value=stack_callback_target(image,graph,pc,1,nonlocal_entries,false);
-    if(!begin_value || !end_value)return {};
-    const auto begin=*begin_value, end=*end_value;
-    if (begin >= end || ((begin | end) & 3u) || end - begin > 4u * 65536u) return {};
-    const auto offset = image.offset(begin, end - begin);
-    if (!offset) return {};
-
-    std::set<Address> targets;
-    for (std::size_t pos = *offset; pos < *offset + (end - begin); pos += 4) {
-        const auto& b = image.bytes;
-        const auto target = Address(b[pos]) | (Address(b[pos + 1]) << 8) |
-            (Address(b[pos + 2]) << 16) | (Address(b[pos + 3]) << 24);
-        if (!target) continue;
-        if (image.code(target).empty()) return {};
-        targets.insert(target);
-    }
-    return targets;
-}
 }
 
 Graph discover(const Image& image,Address entry,std::size_t budget,bool include_image_roots,const std::set<Address>& extra_roots,bool discover_object_tables,bool discover_data_tables,bool discover_rtti,bool discover_prologues,
@@ -1249,14 +1009,14 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
         for(const auto& [pc,instruction]:g.instructions) {
             if(candidates>=candidate_limit)break;
             if(instruction.flow!=Flow::call || !instruction.target)continue;
-            for(const auto& [argument,target]:forwarded_callbacks::arguments(image,g,pc,entries)) {
+            for(const auto& [argument,target]:cfg_callbacks::forwarded::arguments(image,g,pc,entries)) {
                 if(candidates++>=candidate_limit)break;
                 const auto upper=g.instructions.upper_bound(target);
                 if(upper!=g.instructions.begin()) {
                     const auto& previous=std::prev(upper)->second;
                     if(previous.address!=target && previous.next()>target)continue;
                 }
-                for(const auto& site:forwarded_callbacks::trace(g,*instruction.target,argument)) {
+                for(const auto& site:cfg_callbacks::forwarded::trace(g,*instruction.target,argument)) {
                     if(!proven.emplace(site.invocation,target).second)continue;
                     leaders.insert(target);
                     g.function_candidates.insert(target);

@@ -64,7 +64,10 @@ void emit_non_branch_statement(std::ostream& out,const LoweredInstruction& lower
     else if(lowered.x87)out<<lift_x87::render(*lowered.x87);
     else if(lowered.sse_move)out<<lift_sse_move::render(*lowered.sse_move);
     else if(lowered.sse_arithmetic)out<<lift_sse_arithmetic::render(*lowered.sse_arithmetic);
+    else if(lowered.sse_direct)out<<lift_sse_direct::render(*lowered.sse_direct);
+    else if(lowered.simd_native)out<<lift_simd_native::render(*lowered.simd_native);
     else if(lowered.scalar_integer)out<<lift_scalar_integer::render(*lowered.scalar_integer);
+    else if(lowered.scalar_misc)out<<lift_scalar_misc::render(*lowered.scalar_misc);
     else out<<lowered.code;
 }
 void emit_lowered_statement(std::ostream& out,const Instruction& i,const LoweredInstruction& lowered) {

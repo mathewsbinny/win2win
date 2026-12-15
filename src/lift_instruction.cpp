@@ -1,22 +1,11 @@
 #include "lift_instruction.hpp"
 #include "lift_fp.hpp"
-#include "lift_operands.hpp"
 #include <algorithm>
 #include <stdexcept>
 #include <utility>
 
 namespace wr::lift_instruction {
 namespace {
-
-using lift_operands::address;
-using lift_operands::number;
-using lift_operands::read;
-using lift_operands::write;
-
-std::string require_full_cpu(std::string code,bool& needs_full_cpu) {
-    needs_full_cpu=true;
-    return code;
-}
 
 BranchCondition lower_branch_condition(const Instruction& i) {
     switch(i.decoded.mnemonic) {
@@ -47,19 +36,7 @@ BranchCondition lower_branch_condition(const Instruction& i) {
 std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x87,LoweredInstruction& lowered) {
     auto& needs_full_cpu=lowered.needs_full_cpu;
     if(i.decoded.meta.branch_type==ZYDIS_BRANCH_TYPE_FAR)throw std::runtime_error("far control flow not implemented");
-    const auto& d=i.operands[0];const auto& src=i.operands[1];const auto op=i.decoded.mnemonic;
-    if(op==ZYDIS_MNEMONIC_FXSAVE) {
-        if(d.type!=ZYDIS_OPERAND_TYPE_MEMORY || d.size!=4096)
-            throw std::runtime_error("unsupported FXSAVE form");
-        return "wr::fxsave32(s.fp,m,"+address(i,d)+");";
-    }
-    if(op==ZYDIS_MNEMONIC_CRC32) {
-        if(d.type!=ZYDIS_OPERAND_TYPE_REGISTER || d.size!=32 ||
-           (src.type!=ZYDIS_OPERAND_TYPE_REGISTER && src.type!=ZYDIS_OPERAND_TYPE_MEMORY) ||
-           (src.size!=8 && src.size!=16 && src.size!=32))
-            throw std::runtime_error("unsupported CRC32 form");
-        return write(i,d,"wr::crc32c("+read(i,d)+","+read(i,src)+","+std::to_string(src.size)+")");
-    }
+    const auto op=i.decoded.mnemonic;
     if(auto fp=lift_fp::lower(i,fast_x87)) {
         lowered.needs_full_cpu=fp->needs_full_cpu;
         lowered.may_fault|=fp->may_fault;
@@ -67,7 +44,9 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
         lowered.x87=std::move(fp->x87);
         lowered.sse_move=std::move(fp->sse_move);
         lowered.sse_arithmetic=std::move(fp->sse_arithmetic);
-        return std::move(fp->code);
+        lowered.sse_direct=std::move(fp->sse_direct);
+        lowered.simd_native=std::move(fp->simd_native);
+        return {};
     }
     // String opcodes are distinguished from SSE MOVSD by instruction category.
     if(i.decoded.meta.category==ZYDIS_CATEGORY_STRINGOP || i.decoded.meta.category==ZYDIS_CATEGORY_IOSTRINGOP) {
@@ -105,7 +84,9 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
         needs_full_cpu=true;
         return {};
     }
-    if(i.decoded.attributes&(ZYDIS_ATTRIB_HAS_REP|ZYDIS_ATTRIB_HAS_REPE|ZYDIS_ATTRIB_HAS_REPNE))throw std::runtime_error("unsupported repeated instruction");
+    if(op!=ZYDIS_MNEMONIC_FXSAVE && op!=ZYDIS_MNEMONIC_CRC32 &&
+       (i.decoded.attributes&(ZYDIS_ATTRIB_HAS_REP|ZYDIS_ATTRIB_HAS_REPE|ZYDIS_ATTRIB_HAS_REPNE)))
+        throw std::runtime_error("unsupported repeated instruction");
     if(i.flow==Flow::conditional) {
         if(!i.target)throw std::runtime_error("conditional branch without a target");
         lowered.branch=lower_branch_condition(i);
@@ -115,84 +96,15 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
         lowered.control_transfer=lift_control_transfer::lower(i);
         return {};
     }
-    if(op==ZYDIS_MNEMONIC_IN || op==ZYDIS_MNEMONIC_OUT) {
-        lowered.may_fault=true;
-        return "throw wr::GuestFault(wr::FaultKind::privileged_instruction,s.eip,\"user-mode port I/O\");";
-    }
-    if(op==ZYDIS_MNEMONIC_NOP)return ";";
-    if(op==ZYDIS_MNEMONIC_PAUSE)return "wr::cpu_pause();";
-    if(op==ZYDIS_MNEMONIC_MOV && i.decoded.opcode_map==ZYDIS_OPCODE_MAP_DEFAULT && i.decoded.opcode==0x8c) {
-        static constexpr const char* selectors[]{"SEG_ES","SEG_CS","SEG_SS","SEG_DS","SEG_FS","SEG_GS"};
-        if(src.type!=ZYDIS_OPERAND_TYPE_REGISTER || src.reg.value<ZYDIS_REGISTER_ES || src.reg.value>ZYDIS_REGISTER_GS)
-            throw std::runtime_error("unsupported segment selector");
-        const auto selector=selectors[src.reg.value-ZYDIS_REGISTER_ES];
-        return require_full_cpu(write(i,d,std::string("s.segment_selectors[wr::")+selector+"]"),needs_full_cpu);
+    if(auto operation=lift_scalar_misc::lower(i)) {
+        needs_full_cpu=operation->needs_full_cpu;
+        lowered.may_fault|=operation->may_fault;
+        lowered.scalar_misc=std::move(*operation);
+        return {};
     }
     if(auto transfer=lift_scalar_transfer::lower(i)) {
         lowered.scalar_transfer=std::move(*transfer);
         return {};
-    }
-    if(op==ZYDIS_MNEMONIC_PUSHFD) {
-        if(i.decoded.operand_width!=32)throw std::runtime_error("unsupported PUSHFD width");
-        return "wr::push(s,m,wr::pushfd_image(s));";
-    }
-    if(op==ZYDIS_MNEMONIC_POPFD) {
-        if(i.decoded.operand_width!=32)throw std::runtime_error("unsupported POPFD width");
-        return "wr::popfd_image(s,wr::pop(s,m));";
-    }
-    if(op==ZYDIS_MNEMONIC_PUSHF) {
-        return "wr::push(s,m,wr::pushfd_image(s)&0xffffu,16);";
-    }
-    if(op==ZYDIS_MNEMONIC_POPF) {
-        return "wr::popfd_image(s,(s.flags&0xffff0000u)|(wr::pop(s,m,16)&0xffffu));";
-    }
-    if(op==ZYDIS_MNEMONIC_PUSHAD) {
-        return "{const wr::U32 _sp=s.r[wr::ESP];wr::push(s,m,s.r[wr::EAX]);wr::push(s,m,s.r[wr::ECX]);wr::push(s,m,s.r[wr::EDX]);wr::push(s,m,s.r[wr::EBX]);wr::push(s,m,_sp);wr::push(s,m,s.r[wr::EBP]);wr::push(s,m,s.r[wr::ESI]);wr::push(s,m,s.r[wr::EDI]);}";
-    }
-    if(op==ZYDIS_MNEMONIC_POPAD) {
-        return "{const wr::U32 _di=wr::pop(s,m);const wr::U32 _si=wr::pop(s,m);const wr::U32 _bp=wr::pop(s,m);(void)wr::pop(s,m);const wr::U32 _bx=wr::pop(s,m);const wr::U32 _dx=wr::pop(s,m);const wr::U32 _cx=wr::pop(s,m);const wr::U32 _ax=wr::pop(s,m);s.r[wr::EDI]=_di;s.r[wr::ESI]=_si;s.r[wr::EBP]=_bp;s.r[wr::EBX]=_bx;s.r[wr::EDX]=_dx;s.r[wr::ECX]=_cx;s.r[wr::EAX]=_ax;}";
-    }
-    if(op==ZYDIS_MNEMONIC_LEAVE) {
-        lowered.may_fault=true;
-        if(i.decoded.operand_width!=32)throw std::runtime_error("16-bit LEAVE not implemented");
-        return "{auto p=s.r[wr::EBP];auto v=fm.load(p,32);s.r[wr::ESP]=p+4;s.r[wr::EBP]=v;}";
-    }
-    switch(op) {
-    case ZYDIS_MNEMONIC_PREFETCHNTA:
-    case ZYDIS_MNEMONIC_PREFETCHT0:
-    case ZYDIS_MNEMONIC_PREFETCHT1:
-    case ZYDIS_MNEMONIC_PREFETCHT2:
-        // A cache locality hint may be ignored, including for unmapped addresses.
-        return ";";
-    case ZYDIS_MNEMONIC_LFENCE:return "_mm_lfence();";
-    case ZYDIS_MNEMONIC_MFENCE:return "_mm_mfence();";
-    case ZYDIS_MNEMONIC_SFENCE:return "_mm_sfence();";
-    case ZYDIS_MNEMONIC_CPUID:return require_full_cpu("wr::cpuid(s);",needs_full_cpu);
-    case ZYDIS_MNEMONIC_RDTSC:return require_full_cpu("wr::rdtsc(s);",needs_full_cpu);
-    case ZYDIS_MNEMONIC_CDQ:return "s.r[wr::EDX]=(s.r[wr::EAX]&0x80000000u)?0xffffffffu:0u;";
-    case ZYDIS_MNEMONIC_CWD:return "wr::set_reg(s,wr::EDX,(s.r[wr::EAX]&0x8000u)?0xffffu:0u,16);";
-    case ZYDIS_MNEMONIC_CWDE:return "s.r[wr::EAX]=wr::sign_extend(s.r[wr::EAX],16);";
-    case ZYDIS_MNEMONIC_CBW:return "wr::set_reg(s,wr::EAX,wr::sign_extend(s.r[wr::EAX],8),16);";
-    case ZYDIS_MNEMONIC_CLD:return "s.flags&=~wr::DF;";
-    case ZYDIS_MNEMONIC_STD:return "s.flags|=wr::DF;";
-    case ZYDIS_MNEMONIC_LAHF:return "wr::set_reg(s,wr::EAX,(s.flags&0xd5u)|2u,8,8);";
-    case ZYDIS_MNEMONIC_SAHF:return "s.flags=(s.flags&~0xd5u)|(wr::reg(s,wr::EAX,8,8)&0xd5u);s.defined_flags|=0xd5u;";
-    case ZYDIS_MNEMONIC_INT:
-        if(d.type==ZYDIS_OPERAND_TYPE_IMMEDIATE && d.imm.value.u==0x29) {
-            lowered.may_fault=true;
-            return "throw wr::GuestFault(wr::FaultKind::fast_fail,s.eip,\"guest Windows fast-fail reason \"+std::to_string(s.r[wr::ECX]));";
-        }
-        break;
-    case ZYDIS_MNEMONIC_INT3:
-        lowered.may_fault=true;
-        return "throw wr::GuestFault(wr::FaultKind::breakpoint,s.eip,\"guest breakpoint\");";
-    default:break;
-    }
-    if(op==ZYDIS_MNEMONIC_XLAT) {
-        lowered.may_fault=true;
-        auto off=i.decoded.address_width==16?"((wr::reg(s,wr::EBX,16)+wr::reg(s,wr::EAX,8))&0xffffu)":"(s.r[wr::EBX]+wr::reg(s,wr::EAX,8))";
-        unsigned segment=0;for(unsigned n=0;n<i.decoded.operand_count;++n)if(i.operands[n].type==ZYDIS_OPERAND_TYPE_MEMORY){if(i.operands[n].mem.segment==ZYDIS_REGISTER_FS)segment=1;if(i.operands[n].mem.segment==ZYDIS_REGISTER_GS)segment=2;}
-        return "wr::set_reg(s,wr::EAX,fm.load(wr::segment_address(s,"+std::string(off)+","+std::to_string(segment)+"),8),8);";
     }
     if(auto integer=lift_scalar_integer::lower(i)) {
         needs_full_cpu=integer->needs_full_cpu;
@@ -205,9 +117,6 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
         lowered.bit_operation=std::move(*operation);
         return {};
     }
-    if(op==ZYDIS_MNEMONIC_CLC)return "s.flags&=~wr::CF;s.defined_flags|=wr::CF;";
-    if(op==ZYDIS_MNEMONIC_STC)return "s.flags|=wr::CF;s.defined_flags|=wr::CF;";
-    if(op==ZYDIS_MNEMONIC_CMC)return "s.flags^=wr::CF;";
     lowered.scalar_alu=lift_scalar_alu::lower(i,skip_flags);
     return {};
 }
@@ -222,7 +131,7 @@ LoweredInstruction lower(const Instruction& i,bool skip_flags,bool fast_x87) {
     result.code=translate_unlocked(i,skip_flags,fast_x87,result);
     if(result.branch || result.string_operation || result.scalar_alu || result.scalar_transfer ||
        result.control_transfer || result.bit_operation || result.x87 || result.sse_move ||
-       result.sse_arithmetic || result.scalar_integer)
+       result.sse_arithmetic || result.sse_direct || result.simd_native || result.scalar_integer || result.scalar_misc)
         return result;
     if(i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK) {
         result.may_fault=true;

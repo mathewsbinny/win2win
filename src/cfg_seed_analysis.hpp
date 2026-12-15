@@ -24,6 +24,11 @@ private:
 std::optional<Address> readonly_pointer(const Image& image, Address slot,
                                         const std::set<Address>& loader_slots);
 
+inline bool pushes_address(const Instruction& instruction) {
+    return instruction.decoded.mnemonic == ZYDIS_MNEMONIC_PUSH &&
+        instruction.decoded.operand_width == 32 && instruction.operands[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE;
+}
+
 inline bool writes_register(const ZydisDecodedOperand& operand,ZydisRegister reg) {
     return operand.type==ZYDIS_OPERAND_TYPE_REGISTER &&
         (operand.actions&ZYDIS_OPERAND_ACTION_MASK_WRITE) &&

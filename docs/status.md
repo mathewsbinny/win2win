@@ -137,7 +137,7 @@ Actual private-target execution on native Windows now reaches, interactively nav
   `ID3D11Device` / `ID3D11DeviceContext` (including draw/upload/state bridges)
   out of `d3dx_textures.cpp` into `src/runtime/direct3d11.cpp`.
 - **Generalized CFG pattern recovery:** Extended `src/cfg.cpp` and
-  `src/cfg_forwarded_callbacks.hpp` to recognize `_initterm` and CRT callback
+  `src/cfg_callbacks.cpp` to recognize `_initterm` and CRT callback
   imports across standard MSVC CRT DLL names (`msvcrt.dll`, `msvcr70–120.dll`,
   `ucrtbase.dll`) and to recover direct stack-forwarded callbacks (such as
   `__ehvec_ctor`/`__ehvec_dtor` immediate callbacks, preserving stack tracking
