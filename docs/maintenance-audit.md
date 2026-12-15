@@ -273,8 +273,12 @@ verification gate.
   and worker threads. It covers retry after restoring execute permission
   and redirection from both a known function and an address with no emitted
   translation. The interpreter reads instruction bytes with execute permission.
-  Frame-handler nesting, arithmetic fault continuation, faults during API
-  callbacks, checkpoints during active dispatch, and debug and XSTATE
+  Integer DIV and IDIV faults preserve the faulting operands and distinguish
+  zero divisors from quotient overflow. Native fixtures cover 8-, 16-, and
+  32-bit operands, memory operands, retry, and control-flow redirection on
+  both primary and worker threads. The interpreter exercises the same path.
+  Frame-handler nesting, floating-point fault continuation, faults during
+  API callbacks, checkpoints during active dispatch, and debug and XSTATE
   groups remain open.
 
 - Hardware-fault attribution uses the active guest arenas on the faulting
@@ -369,7 +373,7 @@ outstanding requirement.
 | Hardware-fault unwind cost | Partial | Matched MSVC fixture builds quantify code and exception-directory growth. The arena translator now attributes nested and concurrent faults correctly and restores the prior thread handler. Generated BFBC2 runtime cost remains unmeasured. |
 | Unbounded retired pages | Addressed | Flat arena retirement waits for existing views to leave and then reclaims pages. Runtime tests exercise held views, concurrent access, release, and recommit. |
 | API mutex contention | Partial | The timing fixture observes a contended thunk. The callback handoff fixture proves workers can enter a thunk and preserves callback state across that handoff. BFBC2 workload profiling remains open. |
-| Cross-boundary TLS and exceptions | Partial | Focused fixtures cover startup TLS, late activation and existing-worker detach, explicit lifted DLL unload and reload, and bounded guest unwind. Quiescent checkpoints preserve active lifted DLL references, dependencies, and main-thread static TLS. Quiescent checkpoints also preserve active main-thread FLS. Vectored software exception delivery, nested vectored raises, and integer and control context edits have native fixture coverage. Quiescent checkpoints preserve vectored handler order and handles. Software exception continuations apply verified x87 and SSE context edits. Guest read, write, and execute access violations support retry and redirected continuation on primary and worker threads. Worker checkpoints, in-flight FLS cleanup, frame-handler nesting, arithmetic fault continuation, faults in API callbacks, checkpoints during active exception dispatch, and debug and XSTATE groups remain open. |
+| Cross-boundary TLS and exceptions | Partial | Focused fixtures cover startup TLS, late activation and existing-worker detach, explicit lifted DLL unload and reload, and bounded guest unwind. Quiescent checkpoints preserve active lifted DLL references, dependencies, and main-thread static TLS. Quiescent checkpoints also preserve active main-thread FLS. Vectored software exception delivery, nested vectored raises, and integer and control context edits have native fixture coverage. Quiescent checkpoints preserve vectored handler order and handles. Software exception continuations apply verified x87 and SSE context edits. Guest read, write, and execute access violations and integer division faults support retry and redirected continuation on primary and worker threads. Worker checkpoints, in-flight FLS cleanup, frame-handler nesting, floating-point fault continuation, faults in API callbacks, checkpoints during active exception dispatch, and debug and XSTATE groups remain open. |
 | Snapshot integrity | Addressed | Versioned checksums, image and module binding, and staged validation reject malformed restores. Tests cover legacy formats and state preservation after rejection. |
 | Formatting and static analysis | Addressed | The repository tracks C++ formatting and clang-tidy settings. CMake can enable analysis for the compiler and runtime. |
 | Inconsistent warning controls | Addressed | Compiler and runtime use the same private warning policy, with selected MSVC diagnostics treated as errors. |

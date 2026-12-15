@@ -64,9 +64,11 @@ bool try_dispatch_guest_fault(Process& process, const GuestFault& fault, U32 fau
     auto& cpu = process.cpu;
     auto& memory = process.memory;
     const auto access = fault.memory_access;
-    if (fault.kind != FaultKind::memory || process.state().callback_depth ||
-        thread.seh_dispatch_active || !cpu.fs_valid ||
-        !(access & (Memory::Read | Memory::Write | Memory::Execute)))
+    const bool access_violation=fault.kind==FaultKind::memory &&
+        (access&(Memory::Read|Memory::Write|Memory::Execute));
+    const bool integer_divide=fault.kind==FaultKind::divide && fault.divide_error.has_value();
+    if ((!access_violation && !integer_divide) || process.state().callback_depth ||
+        thread.seh_dispatch_active || !cpu.fs_valid)
         return false;
 
     const auto guard = thread.stack_guard;
@@ -74,7 +76,7 @@ bool try_dispatch_guest_fault(Process& process, const GuestFault& fault, U32 fau
     const bool fetching=(access&Memory::Execute)!=0;
     const U32 operation=fetching?8u:(access&Memory::Write)?1u:0u;
     const std::array<U32, 2> arguments{operation,fault.address};
-    if (!fetching && guard && !thread.stack_guard_consumed &&
+    if (access_violation && !fetching && guard && !thread.stack_guard_consumed &&
         fault.address >= guard && fault.address - guard < Memory::PAGE &&
         stack_pointer >= guard && stack_pointer - guard < 2 * Memory::PAGE) {
         const auto emergency = guard - U32(detail::stack_emergency - Memory::PAGE);
@@ -92,7 +94,10 @@ bool try_dispatch_guest_fault(Process& process, const GuestFault& fault, U32 fau
         memory.load(cpu.fs_base,32)==guest_seh::end_of_chain)
         return false;
     cpu.eip = fault_pc;
-    return guest_seh::walk_exception_handlers(process,0xc0000005u,0,arguments,
-                                              guest_seh::ExceptionSource::access_violation).has_value();
+    const U32 code=access_violation?0xc0000005u:
+        fault.divide_error==DivideError::zero_divisor?0xc0000094u:0xc0000095u;
+    const auto parameters=access_violation?std::span<const U32>{arguments}:std::span<const U32>{};
+    return guest_seh::walk_exception_handlers(process,code,0,parameters,
+                                              guest_seh::ExceptionSource::instruction_fault).has_value();
 }
 }

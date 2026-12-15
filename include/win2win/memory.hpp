@@ -48,11 +48,13 @@ private:
 #endif
 }
 enum class FaultKind { memory, divide, unsupported, untranslated, budget, breakpoint, floating, fast_fail, privileged_instruction };
+enum class DivideError { zero_divisor, quotient_overflow };
 class GuestFault : public std::runtime_error {
 public:
     FaultKind kind;
     std::uint32_t address;
     unsigned memory_access{};
+    std::optional<DivideError> divide_error;
     unsigned callback_depth{};
     std::uint32_t guest_pc{}, thread_id{};
     std::array<std::uint32_t,16> guest_return_addresses{};
@@ -62,6 +64,8 @@ public:
     std::string active_api;
     GuestFault(FaultKind k,std::uint32_t a,const std::string& message,unsigned access=0)
         :std::runtime_error(message+" at guest address "+std::to_string(a)),kind(k),address(a),memory_access(access){}
+    GuestFault(DivideError error,std::uint32_t a,const std::string& message)
+        :GuestFault(FaultKind::divide,a,message){divide_error=error;}
 };
 // Guest addresses never become native pointers. Reservations own sparse 4 KiB
 // pages; commits/protection changes are validated before changing any page.

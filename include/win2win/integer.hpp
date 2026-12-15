@@ -83,20 +83,20 @@ inline void multiply(State& s,U32 b,unsigned w,bool is_signed) {
 }
 template<class State>
 inline void divide(State& s,U32 divisor,unsigned w,bool is_signed) {
-    divisor&=mask(w);if(!divisor)throw GuestFault(FaultKind::divide,s.eip,"division by zero");
+    divisor&=mask(w);if(!divisor)throw GuestFault(DivideError::zero_divisor,s.eip,"division by zero");
     const std::uint64_t dividend=w==8?reg(s,EAX,16):(std::uint64_t(reg(s,EDX,w))<<w)|reg(s,EAX,w);
     U32 quotient{},remainder{};
     if(is_signed) {
         const auto a=w==32?std::bit_cast<std::int64_t>(dividend):signed_value(U32(dividend),w*2);
         const auto b=signed_value(divisor,w);
-        if(a==std::numeric_limits<std::int64_t>::min() && b==-1)throw GuestFault(FaultKind::divide,s.eip,"signed division overflow");
+        if(a==std::numeric_limits<std::int64_t>::min() && b==-1)throw GuestFault(DivideError::quotient_overflow,s.eip,"signed division overflow");
         const auto q=a/b,r=a%b;
         const auto limit=std::int64_t(1)<<(w-1);
-        if(q < -limit || q>=limit)throw GuestFault(FaultKind::divide,s.eip,"division quotient overflow");
+        if(q < -limit || q>=limit)throw GuestFault(DivideError::quotient_overflow,s.eip,"division quotient overflow");
         quotient=U32(q);remainder=U32(r);
     }else {
         const auto q=dividend/divisor;
-        if(q>mask(w))throw GuestFault(FaultKind::divide,s.eip,"division quotient overflow");
+        if(q>mask(w))throw GuestFault(DivideError::quotient_overflow,s.eip,"division quotient overflow");
         quotient=U32(q);remainder=U32(dividend%divisor);
     }
     if(w==8){set_reg(s,EAX,quotient,8);set_reg(s,EAX,remainder,8,8);}

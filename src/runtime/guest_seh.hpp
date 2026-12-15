@@ -192,7 +192,7 @@ U32 resume_exception(Process& process,const Cpu& saved,const Context& original,U
 
 #include "guest_seh4.hpp"
 
-enum class ExceptionSource { software, stack_overflow, access_violation };
+enum class ExceptionSource { software, stack_overflow, instruction_fault };
 
 std::optional<U32> walk_exception_handlers(Process& process,U32 code,U32 flags,
                                           std::span<const U32> arguments,ExceptionSource source) {

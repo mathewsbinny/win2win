@@ -699,6 +699,44 @@ try{
         }
     }
     {
+        constexpr wr::U32 division=0x401000, handler=0x401040;
+        const auto translated_handler=[](wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&) {
+            if (cpu.eip!=handler) return false;
+            const auto pointers=memory.load(cpu.r[wr::ESP]+4,32);
+            const auto record=memory.load(pointers,32), context=memory.load(pointers+4,32);
+            const auto edx=memory.load(context+168,32), ecx=memory.load(context+172,32);
+            CHECK((edx==0 && ecx==0) || (edx==1 && ecx==1));
+            CHECK(memory.load(context+176,32)==10 && memory.load(context+184,32)==division);
+            CHECK(memory.load(record,32)==(ecx?0xc0000095u:0xc0000094u));
+            CHECK(memory.load(record+12,32)==division && memory.load(record+16,32)==0);
+            memory.store(context+168,0,32);
+            memory.store(context+172,2,32);
+            cpu.r[wr::EAX]=0xffffffffu;
+            cpu.eip=wr::pop(cpu,memory);
+            cpu.r[wr::ESP]+=4;
+            return true;
+        };
+        auto fixture=image();
+        const std::uint8_t instructions[]={0xf7,0xf1,0xc3}; // div ecx; ret
+        const auto offset=fixture.offset(division,sizeof(instructions));
+        CHECK(offset);
+        std::copy(std::begin(instructions),std::end(instructions),fixture.bytes.begin()+*offset);
+        for (const bool mt : {false,true}) {
+            wr::ProcessOptions opts;
+            opts.multithreaded=mt;
+            opts.fallback_interpreter=true;
+            for (const wr::U32 divisor : {0u,1u}) {
+                wr::Process guest(translated_handler,opts);
+                guest.load(fixture);
+                CHECK(call(guest,"AddVectoredExceptionHandler",{1,handler}));
+                guest.cpu.r[wr::EAX]=10;
+                guest.cpu.r[wr::EDX]=divisor;
+                guest.cpu.r[wr::ECX]=divisor;
+                CHECK(guest.run()==5);
+            }
+        }
+    }
+    {
         const auto branch=[](wr::Cpu& cpu,wr::Memory&,std::uint64_t&) {
             if(cpu.eip!=0x401000)return false;
             cpu.eip=0x401020;
