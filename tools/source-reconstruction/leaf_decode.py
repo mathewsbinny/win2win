@@ -378,6 +378,10 @@ def decode_receiver_fields_init_leaf(code):
 
     stores = []
     while position < len(code) and len(stores) < 5:
+        if ecx == "receiver" and stores and code[position:position + 2] in (b"\x33\xc9", b"\x31\xc9"):
+            # Immediate stores may precede the first ECX-derived field write.
+            ecx, position = "zero", position + 2
+            continue
         opcode = code[position]
         if opcode == 0xc7:
             decoded = decode_base_displacement(code, position, opcode, 0)

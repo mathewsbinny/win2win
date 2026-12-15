@@ -193,6 +193,25 @@ def check_framed_shuffle_recovery():
             raise AssertionError("a second XMM input needs its own calling convention evidence")
 
 
+def check_delayed_zero_receiver_fields():
+    from leaf_decode import RECEIVER_FIELDS_INIT_KIND, decode_receiver_fields_init_leaf
+
+    # An immediate field may precede the first ECX zeroing instruction.
+    for zero in ("33c9", "31c9"):
+        code = bytes.fromhex(f"8bc1 c70001020304 {zero} 884801 894804 c3")
+        kind, operand, body, cleanup = decode_receiver_fields_init_leaf(code)
+        assert kind == RECEIVER_FIELDS_INIT_KIND and body == code and cleanup == 0
+        assert operand == {"ecx": "zero", "stack_slot": 0, "stores": [
+            {"offset": 0, "width": 4, "immediate": 0x04030201},
+            {"offset": 1, "width": 1},
+            {"offset": 4, "width": 4},
+        ]}
+    assert decode_receiver_fields_init_leaf(bytes.fromhex(
+        "8bc1 8908 c7400401020304 33c9 894808 c3")) is None
+    assert decode_receiver_fields_init_leaf(bytes.fromhex(
+        "8bc1 c70001020304 33c9 33c9 894804 c3")) is None
+
+
 def check_receiver_byte_bit_recovery():
     cases = (
         ("8a41f8 2401 c3", -8, 0),
@@ -1069,6 +1088,7 @@ def main():
     check_fixed_batch_replay()
     check_ordered_swap_recovery()
     check_framed_shuffle_recovery()
+    check_delayed_zero_receiver_fields()
     check_receiver_byte_bit_recovery()
     check_receipts()
     check_initializer_order()
