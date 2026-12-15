@@ -4,6 +4,7 @@
 #include "lift_instruction.hpp"
 #include "lift_operands.hpp"
 #include "project_output.hpp"
+#include <bit>
 #include <cctype>
 #include <sstream>
 #include <stdexcept>
@@ -323,6 +324,12 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                   const EmitProjectOptions& project_options) {
     if(project_options.incremental_layout && !project_options.function_lift)
         throw std::runtime_error("--incremental-layout requires --function-lift");
+    constexpr std::uint32_t default_range_kib=16;
+    const auto range_kib=project_options.incremental_range_kib.value_or(default_range_kib);
+    if(project_options.incremental_range_kib && !project_options.incremental_layout)
+        throw std::runtime_error("--incremental-range-kib requires --incremental-layout");
+    if(range_kib<4 || range_kib>128 || !std::has_single_bit(range_kib))
+        throw std::runtime_error("--incremental-range-kib must be 4, 8, 16, 32, 64, or 128");
     if(project_options.refresh_project && !project_options.incremental_layout)
         throw std::runtime_error("--refresh-project requires --incremental-layout");
     if(!project_options.fast_x87_entries.empty()) {
@@ -796,11 +803,13 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         }
         constexpr std::size_t shard_threshold=2000;
         if(project_options.incremental_layout) {
-            constexpr unsigned source_range_shift=14;
+            const auto source_range_bytes=range_kib*1024u;
             constexpr unsigned unity_range_shift=17;
             std::map<Address,std::vector<Address>> address_groups;
-            for(const auto ea:unnamed_fns)address_groups[ea>>source_range_shift].push_back(ea);
+            for(const auto ea:unnamed_fns)address_groups[ea/source_range_bytes].push_back(ea);
             stable_fn_groups=file_groups.size()+address_groups.size()<=shard_threshold;
+            if(!stable_fn_groups && range_kib!=default_range_kib)
+                throw std::runtime_error("incremental range size exceeds the 2000-source limit; choose a larger range");
             if(stable_fn_groups) {
                 for(auto& [range,entries]:address_groups) {
                     const std::string name="fn_range_"+std::to_string(range)+".cpp";
@@ -1326,6 +1335,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     manifest<<"],\"partial\":"<<(partial?"true":"false");
     if(project_options.incremental_layout)
         manifest<<",\"incremental_layout\":"<<(stable_fn_groups?"true":"false");
+    if(stable_fn_groups && range_kib!=default_range_kib)
+        manifest<<",\"incremental_range_kib\":"<<range_kib;
     manifest<<",\"instruction_guard\":\"compare original bytes before each translated instruction\"}\n";
     files["manifest.json"]=manifest.str();
     files["README.md"]="# Generated native program\n\nThis is private, input-derived output. Do not add it or the input executable to the Win2Win repository. Build with CMake and -DWIN2WIN_SOURCE=<matching source checkout>. Run recompiled_program <original.exe> --root <data-directory> --report <report.json>. The runtime checks the SHA-256 of the original file, then executes generated native code, not its x86 instructions. Unknown imports, unknown code targets, changed code bytes, and unsupported exceptions stop explicitly. Filesystem writes are disabled unless --allow-write is supplied. This is not an OS security sandbox; run only inputs you trust.\n";
@@ -1335,6 +1346,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     if(stable_fn_groups) {
         std::ostringstream identity;
         identity<<"win2win.generated.v1 "<<image_sha256;
+        if(range_kib!=default_range_kib)identity<<" range_kib="<<range_kib;
         for(const auto& module:modules)
             identity<<' '<<quote(module.name)<<' '<<module.sha256<<' '<<module.image.base;
         const auto project_identity=identity.str();

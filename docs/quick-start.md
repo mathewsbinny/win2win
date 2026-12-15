@@ -347,6 +347,10 @@ Other sites use exact x87. The whole-project `--fast-x87` option is separate.
 
 For repeated function-lift builds, add `--incremental-layout`. It groups
 functions without recovered source filenames by 16 KiB guest address ranges.
+Use `--incremental-range-kib N` to choose 4, 8, 16, 32, 64, or 128 KiB.
+Smaller ranges can preserve more existing objects when a new seed shares a
+range with translated code. They can also create more compile jobs. Use the
+same range size when refreshing an existing project.
 Each generated file declares the functions it calls directly. With Unity
 builds enabled, fixed 128 KiB ranges determine batch membership.
 
@@ -361,7 +365,8 @@ to replace a generated file that was edited locally.
 
 When the address layout would exceed 2,000 generated source groups, Win2Win
 keeps the usual layout and records `"incremental_layout": false` in the
-manifest. Generate a fresh project if a refresh would require that layout.
+manifest. An explicitly selected non-default size reports the limit so you can
+choose a larger range. Generate a fresh project when changing the range size.
 
 Run the compatibility preflight before project generation:
 

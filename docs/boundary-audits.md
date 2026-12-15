@@ -128,7 +128,18 @@ that an immediate follow-up build does no work. The object budget counts
 generated C++ objects in this mode. Use repeated `--base-seed` arguments
 for the existing seeds and `--unity` to measure address-grouped unity.
 The report identifies unchanged sources rebuilt inside a unity object.
+Use `--range-kib` to compare guest address range sizes on the same seed
+change and image. The receipt records the selected range size.
 The tool compiles and links the target without starting it.
+
+An authored PE32 seed update kept the dispatch object and one range compile
+in both trials. At 16 KiB, the range compile repeated the existing entry
+body. At 4 KiB, Ninja reused that object and compiled only the new range.
+With unity disabled, one matched refresh took 23.7 seconds at 16 KiB and
+1.4 seconds at 4 KiB. Both linked executables were 5,344,768 bytes, used
+the same instruction-map digest, and returned 42, matching the original
+routine in Unicorn. Both follow-up builds were idle. This measures a
+seed that lands in a separate 4 KiB range inside the same 16 KiB range.
 
 `tools/measure_unity.py` compiles one full eight-file generated unity group
 at batch sizes eight and four. It selects the group nearest the median by

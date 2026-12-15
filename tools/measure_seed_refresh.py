@@ -84,6 +84,8 @@ def main():
                         help="Measure the emitted CMake target, including PCH, reconfigure, and link")
     parser.add_argument("--unity", action="store_true",
                         help="Enable address-grouped unity for the generated build")
+    parser.add_argument("--range-kib", type=int, choices=(4, 8, 16, 32, 64, 128), default=16,
+                        help="Guest address range per generated C++ source")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--probe-entry", type=lambda value: int(value, 0),
                         help="Set the entry RVA in a private PE32 copy and restrict discovery to that entry")
@@ -128,6 +130,8 @@ def main():
     for value in dict.fromkeys(args.base_seed):
         roots += ("--seed", hex(value))
     flags = ("--function-lift", "--incremental-layout", *roots)
+    if args.range_kib != 16:
+        flags += ("--incremental-range-kib", str(args.range_kib))
     seed = hex(args.seed)
     before_graph = graph(run(args.tool, "cfg", image, *roots))
     after_graph = graph(run(args.tool, "cfg", image, *roots, "--seed", seed))
@@ -201,6 +205,7 @@ def main():
         "probe_entry": hex(args.probe_entry) if args.probe_entry is not None else None, "seed": seed,
         "measurement": "generated-build" if args.generated_build else "isolated-objects",
         "jobs": args.jobs,
+        "incremental_range_kib": args.range_kib,
         "base_seeds": [hex(seed) for seed in dict.fromkeys(args.base_seed)],
         "original_image_sha256": original_sha256,
         "effective_image_sha256": original_sha256 if image == args.image else sha256(image.read_bytes()).hexdigest(),

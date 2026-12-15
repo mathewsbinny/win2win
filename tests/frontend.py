@@ -2010,6 +2010,37 @@ class Frontend(unittest.TestCase):
         self.assertFalse((project / 'fn_range_258.cpp').exists())
         self.assertEqual(notes.read_bytes(), b'local notes')
 
+    def test_incremental_range_size_preserves_source_and_refresh_identity(self):
+        code = bytes.fromhex('b82a000000 c3').ljust(0x1000, b'\xcc') + b'\xc3'
+        image = make_pe(code)
+        options = ('--function-lift', '--incremental-layout')
+        default = self.path / 'default'
+        narrow = self.path / 'narrow'
+        self.invoke('project', image, default, *options)
+        narrow_options = (*options, '--incremental-range-kib', '4')
+        self.invoke('project', image, narrow, *narrow_options)
+        default_root = default / 'fn_range_256.cpp'
+        narrow_root = narrow / 'fn_range_1025.cpp'
+        initial = (narrow_root.stat().st_mtime_ns, narrow_root.read_bytes())
+        self.invoke('project', image, narrow, *narrow_options, '--seed', '0x402000', '--refresh-project')
+        self.invoke('project', image, default, *options, '--seed', '0x402000', '--refresh-project')
+        self.assertIn('fn_402000(', default_root.read_text(encoding='utf-8'))
+        self.assertTrue((narrow / 'fn_range_1026.cpp').is_file())
+        self.assertEqual(initial, (narrow_root.stat().st_mtime_ns, narrow_root.read_bytes()))
+        default_manifest = json.loads((default / 'manifest.json').read_text(encoding='utf-8'))
+        narrow_manifest = json.loads((narrow / 'manifest.json').read_text(encoding='utf-8'))
+        self.assertEqual(narrow_manifest.pop('incremental_range_kib'), 4)
+        self.assertEqual(default_manifest, narrow_manifest)
+
+        before = {file.name: file.read_bytes() for file in narrow.iterdir()}
+        result = self.invoke('project', image, narrow, *options, '--refresh-project', expected=1)
+        self.assertIn('different executable, module set, or incremental range size', result.stderr)
+        self.assertEqual(before, {file.name: file.read_bytes() for file in narrow.iterdir()})
+        invalid = self.path / 'invalid'
+        result = self.invoke('project', image, invalid, *options, '--incremental-range-kib', '6', expected=1)
+        self.assertIn('must be 4, 8, 16, 32, 64, or 128', result.stderr)
+        self.assertFalse(invalid.exists())
+
     def test_fast_x87_sign_operations_keep_native_fallback(self):
         project = self.path / 'fp_sign'
         self.invoke('project', make_pe(bytes.fromhex('31c0 40 d9e0 d9e1 c3')), project,

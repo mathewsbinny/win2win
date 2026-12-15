@@ -29,7 +29,7 @@ ProjectFiles parse_project_index(std::string contents,const std::string& identit
     std::istringstream input(std::move(contents));
     std::string line;
     if(!std::getline(input,line) || line!=identity)
-        throw std::runtime_error("generated project belongs to a different executable or module set");
+        throw std::runtime_error("generated project belongs to a different executable, module set, or incremental range size");
     ProjectFiles index;
     while(std::getline(input,line)) {
         const auto name=line.size()>65?line.substr(65):std::string{};
