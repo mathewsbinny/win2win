@@ -62,12 +62,16 @@ instruction boundary enter that list. A pair with two indexed addresses
 and no matching graph edge is a dispatch investigation. The report is
 limited to the transfers captured in the supplied traces.
 
-For a PE32 image with HIGHLOW relocations, run
+For PE32 vtable evidence, run
 `python tools/audit_relocated_vtables.py --image local/game.exe --graph local/pinned-graph --out local/vtables.json`
-with `pefile` installed. It retains secondary RTTI locators and initial
-relocated entries from writable and read-only tables. Candidate targets
-can go through the same isolated seed validation. A writable table may
-change after load.
+with `pefile` installed. The audit follows HIGHLOW relocations when present.
+For images without a relocation directory, it requires an MSVC type
+descriptor and a class hierarchy whose first base descriptor points to the
+same type. It scans aligned slots in `.rdata` and `.data` in that mode.
+The report keeps secondary RTTI locators, separates unindexed targets from
+indexed boundaries without function-entry evidence, and records how it
+found each table. Use isolated seed validation before admitting new
+targets. A writable table may change after load.
 
 ## Compare observed API returns by scenario segment
 

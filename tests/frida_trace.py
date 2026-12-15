@@ -137,6 +137,48 @@ class FridaTraceTests(unittest.TestCase):
             bind()
             self.assertEqual(audit(image, root)['candidates'], [])
 
+    @unittest.skipUnless(importlib.util.find_spec('pefile'), 'optional pefile dependency')
+    def test_fixed_base_secondary_table_distinguishes_entries_from_boundaries(self):
+        from audit_relocated_vtables import audit
+        from fixtures import make_pe, put32
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            image = root / 'fixture.exe'
+            code = bytes.fromhex('c3').ljust(0x21, b'\xcc') + bytes.fromhex('83e904 eb0a')
+            code = code.ljust(0x30, b'\xcc') + bytes.fromhex('c3')
+            data = bytearray(0x100)
+            for offset, value in ((0, 0x402020), (4, 0x401021), (8, 0x401000), (12, 0x401030),
+                                  (0x24, 4), (0x2c, 0x402040), (0x30, 0x402060), (0x68, 1),
+                                  (0x6c, 0x402070), (0x70, 0x402078), (0x78, 0x402040)):
+                put32(data, offset, value)
+            data[0x48:0x50] = b'.?AVC@@\0'
+            (root / 'pcs.u32le').write_bytes(struct.pack('<2I', 0x401000, 0x401030))
+            provenance = struct.pack('<3I', 0x401000, 0, 0)
+            (root / 'ingress-provenance.u32le').write_bytes(provenance)
+
+            def bind():
+                pe = make_pe(code, data)
+                image.write_bytes(pe)
+                (root / 'graph-manifest.json').write_text(json.dumps({
+                    'schema': 'win2win.graph-export.v1',
+                    'images': [{'sha256': hashlib.sha256(pe).hexdigest()}],
+                    'ingress_provenance': {'kinds': ['function_candidate'],
+                                           'sha256': hashlib.sha256(provenance).hexdigest()},
+                }), encoding='utf-8')
+
+            bind()
+            result = audit(image, root)
+            self.assertEqual(result['candidates'], [{'va': 0x401021}])
+            self.assertEqual(result['indexed_without_function_entry'], [0x401030])
+            table, = result['tables']
+            self.assertEqual(table['pointer_evidence'], 'fixed_base_rtti')
+            self.assertEqual(table['subobject_offset'], 4)
+            self.assertEqual([row['function_entry'] for row in table['entries']], [False, True, False])
+            put32(data, 0x78, 0x402048)
+            bind()
+            self.assertEqual(audit(image, root)['tables'], [])
+
     def test_rejects_indirect_rows_before_header(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary); image = root / 'game.exe'; image.write_bytes(pe32())
