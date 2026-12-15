@@ -104,6 +104,16 @@ in a private PE32 copy for bounded real-source measurements. That copy
 is used for object compilation only. `--pcs` and `--pcs-sha256` check that
 the probe's resulting PCs are members of the accepted full graph.
 
+Add `--generated-build` to build the emitted `recompiled_program` target
+and measure the real refresh. The report separates generated objects,
+PCH work, runtime objects, and links. The refresh timing includes any
+automatic CMake reconfiguration. The tool saves Ninja logs and checks
+that an immediate follow-up build does no work. The object budget counts
+generated C++ objects in this mode. Use repeated `--base-seed` arguments
+for the existing seeds and `--unity` to measure address-grouped unity.
+The report identifies unchanged sources rebuilt inside a unity object.
+The tool compiles and links the target without starting it.
+
 `tools/measure_unity.py` compiles one full eight-file generated unity group
 at batch sizes eight and four. It selects the group nearest the median by
 emitted bytes and checks that file hashes match between trials. The timings
@@ -125,3 +135,12 @@ On eight representative generated files, compiling with unity batches of
 four took 82.9s compared with 98.6s for a batch of eight. A separate bounded
 BFBC2 seed probe reused both existing function-range objects and compiled
 seven new ranges plus dispatch and main.
+
+The same bounded probe now exercises the generated CMake target with
+seed `0x11f7181`. Discovery grew from 92 to 1,392 pinned instruction
+addresses while preserving the earlier boundaries, edges, and switch
+targets. Ninja compiled seven new range objects and dispatch in a
+27.2-second refresh that included reconfiguration and one relink. It
+reused the two existing ranges, main, the PCH, and the runtime objects.
+The longest range compile was `fn_range_1149.cpp` at 25.4 seconds.
+The next build had no work.
