@@ -739,6 +739,28 @@ void install_process_startup_apis(Process& p) {
     });
 }
 
+void install_module_path_apis(Process& p) {
+    kernel(p,"GetModuleFileNameW",3,[](Process& q){
+        const auto token=arg(q,0), destination=arg(q,1), capacity=arg(q,2);
+        if (!capacity) {
+            q.set_error(122); // ERROR_INSUFFICIENT_BUFFER
+            return 0u;
+        }
+        const auto name=!token || token==q.image_base?q.options.image_name:q.module_name(token);
+        if (name.empty()) {
+            q.memory.store(destination,0,16);
+            q.set_error(126); // ERROR_MOD_NOT_FOUND
+            return 0u;
+        }
+        const auto path=guest_ansi_to_wide("C:\\Win2Win\\"+name);
+        if (capacity==1) q.memory.store(destination,0,16);
+        else copy_module_filename(q,std::u16string_view(path),destination,capacity);
+        const bool truncated=path.size()>=capacity;
+        q.set_error(truncated?122u:0u);
+        return truncated?capacity:U32(path.size());
+    });
+}
+
 void install_thread_process_apis(Process& p) {
     kernel(p,"GetCurrentProcess",0,[](auto&){return guest_process_handle;});
     kernel(p,"GetCurrentThread",0,[](auto&){return guest_thread_handle;});

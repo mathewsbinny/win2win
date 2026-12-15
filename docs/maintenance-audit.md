@@ -196,6 +196,12 @@ verification gate.
   both translated execution modes now complete this call and reach the
   next unsupported import, `GetModuleFileNameW`.
 
+- `GetModuleFileNameW` returns the existing guest module path under
+  `C:\Win2Win` as UTF-16. A native PE32 probe covers exact-fit and short
+  buffers, termination, guard bytes, and error results in both translated
+  modes. The larger CRT and TLS fixture completes the wide module path
+  query and reaches its dynamic lookup of `AreFileApisANSI`.
+
 - Guest threads have FLS slots with cleanup on explicit free, worker exit,
   and process exit. Native Windows observations place FLS cleanup before
   PE TLS callbacks and DllMain detach. The compiler discovers literal FLS

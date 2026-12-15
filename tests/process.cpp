@@ -1732,6 +1732,32 @@ try{
                 CHECK(p.memory.load(storage+offset,32)==(offset==8 || offset==12 ? 0u : 0xa5a5a5a5u));
         }
     }
+    {
+        wr::ProcessOptions options;
+        options.image_name="module-test.exe";
+        wr::Process modules(step,options);
+        modules.load(image());
+        const auto output=modules.allocate_bytes(128);
+        const std::u16string_view main=u"C:\\Win2Win\\module-test.exe";
+        const auto length=wr::U32(main.size());
+        for (const auto capacity : {0u,1u,3u,length,length+1}) {
+            modules.memory.fill(output,128,0xa5);
+            modules.set_error(123);
+            const auto result=call(modules,"GetModuleFileNameW",{0,output,capacity});
+            CHECK(result==std::min(capacity,length));
+            CHECK(modules.last_error==(capacity<=length?122u:0u));
+            if (capacity) CHECK(modules.read_wstring(output)==main.substr(0,capacity-1));
+            CHECK(modules.memory.load(output+capacity*2,16)==0xa5a5u);
+        }
+        CHECK(call(modules,"GetModuleFileNameW",{modules.image_base,output,64})==length);
+        CHECK(modules.read_wstring(output)==main);
+        const auto kernel=modules.module("kernel32.dll",true);
+        CHECK(call(modules,"GetModuleFileNameW",{kernel,output,64})==23);
+        CHECK(modules.read_wstring(output)==u"C:\\Win2Win\\kernel32.dll");
+        modules.memory.fill(output,128,0xa5);
+        CHECK(call(modules,"GetModuleFileNameW",{0x12340000u,output,2})==0);
+        CHECK(modules.last_error==126 && modules.memory.load(output,32)==0xa5a50000u);
+    }
     auto cs=p.allocate_bytes(24);call(p,"InitializeCriticalSection",{cs});call(p,"EnterCriticalSection",{cs});call(p,"EnterCriticalSection",{cs});CHECK(p.memory.load(cs+8,32)==2);call(p,"LeaveCriticalSection",{cs});call(p,"LeaveCriticalSection",{cs});CHECK(p.memory.load(cs+4,32)==0xffffffffu);call(p,"DeleteCriticalSection",{cs});
     {
         wr::Process locks(step);
