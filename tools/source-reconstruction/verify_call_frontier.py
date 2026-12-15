@@ -1,4 +1,4 @@
-"""Compare original and rebuilt PE32 prefixes at a declared direct call."""
+"""Compare original and rebuilt PE32 prefixes at a declared call."""
 
 import argparse
 from hashlib import sha256
@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from capstone import CS_ARCH_X86, CS_MODE_32, Cs
-from capstone.x86 import X86_OP_IMM
+from capstone.x86 import X86_OP_IMM, X86_OP_MEM
 import pefile
 from unicorn import (Uc, UC_ARCH_X86, UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE,
                      UC_MEM_WRITE, UC_MODE_32, UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE)
@@ -32,14 +32,24 @@ def replay(pe, side, state, spans, budget):
     entry, call, target = (side[name] for name in ("entry", "call", "target"))
     if not all(type(at) is int for at in (entry, call, target)) or not 0 <= entry < call <= 0xfffffffa:
         raise ValueError("expected an ordered executable prefix ending at a call")
+    if not 0 <= target <= 0xffffffff:
+        raise ValueError("expected a 32-bit call target")
     decoder = Cs(CS_ARCH_X86, CS_MODE_32)
     decoder.detail = True
     instruction = next(decoder.disasm(read_code(pe, call, 15), call, 1), None)
-    if (instruction is None or instruction.mnemonic != "call" or len(instruction.operands) != 1
-            or instruction.operands[0].type != X86_OP_IMM
-            or (instruction.operands[0].imm & 0xffffffff) != target):
-        raise ValueError(f"call at {call:#x} does not match its declared direct target")
-    read_code(pe, target, 1, exact=True)
+    if instruction is None or instruction.mnemonic != "call" or len(instruction.operands) != 1:
+        raise ValueError(f"expected a near call at {call:#x}")
+    operand = instruction.operands[0]
+    slot = side.get("slot")
+    if slot is None:
+        if operand.type != X86_OP_IMM or (operand.imm & 0xffffffff) != target:
+            raise ValueError(f"call at {call:#x} does not match its declared direct target")
+        read_code(pe, target, 1, exact=True)
+    elif (type(slot) is not int or not 0 <= slot <= 0xfffffffc
+          or operand.type != X86_OP_MEM or operand.size != 4
+          or operand.mem.base or operand.mem.index or operand.mem.segment
+          or (operand.mem.disp & 0xffffffff) != slot):
+        raise ValueError(f"call at {call:#x} does not match its declared indirect slot")
     code = read_code(pe, entry, call - entry, exact=True)
     code_start, code_end = page(entry), page(call + instruction.size - 1) + PAGE
     machine = Uc(UC_ARCH_X86, UC_MODE_32)
@@ -63,6 +73,7 @@ def replay(pe, side, state, spans, budget):
     writes = []
     steps = 0
     stopped = False
+    executed = bytearray()
 
     def step(cpu, address, size, _):
         nonlocal steps, stopped
@@ -75,6 +86,7 @@ def replay(pe, side, state, spans, budget):
             raise ValueError(f"execution left the declared prefix at {address:#x}")
         else:
             steps += 1
+            executed.extend(code[address - entry:address - entry + size])
 
     def access(cpu, kind, address, size, value, _):
         if any(at not in declared for at in range(address, address + size)):
@@ -89,9 +101,15 @@ def replay(pe, side, state, spans, budget):
     machine.emu_start(entry, 0, count=budget + 1)
     if not stopped:
         raise ValueError("instruction budget exhausted before the declared call")
+    if slot is not None:
+        if any(at not in declared for at in range(slot, slot + 4)):
+            raise ValueError(f"undeclared indirect slot at {slot:#x}")
+        resolved = int.from_bytes(machine.mem_read(slot, 4), "little")
+        if resolved != target:
+            raise ValueError(f"indirect slot at {slot:#x} contains {resolved:#x}, expected {target:#x}")
     observation = {"registers": {name: machine.reg_read(reg) for name, reg in REGISTERS.items()},
                    "writes": writes, "memory": [bytes(machine.mem_read(at, len(data))).hex() for at, data in spans]}
-    return code, bytes(instruction.bytes), RelocationIndex(pe).function_entries(entry, len(code)), observation, steps
+    return code, bytes(instruction.bytes), RelocationIndex(pe).function_entries(entry, len(code)), observation, steps, bytes(executed)
 
 
 def verify(contract, original, rebuilt):
@@ -131,8 +149,10 @@ def verify(contract, original, rebuilt):
         "first_difference": difference,
         "prefix_bytes": compare(old[0], new[0], contract["original"]["entry"], contract["rebuilt"]["entry"],
                                 "prefix ending before the declared call"),
+        "executed_bytes": compare(old[5], new[5], contract["original"]["entry"], contract["rebuilt"]["entry"],
+                                  "executed instructions before the declared call"),
         "call_bytes": compare(old[1], new[1], contract["original"]["call"], contract["rebuilt"]["call"],
-                              "direct call at the stop"),
+                              "call at the stop"),
         "relocations": compare_relocations(old[2], new[2]),
         "whole_pe_identity": blobs["original"] == blobs["rebuilt"],
         "original": original_observation,

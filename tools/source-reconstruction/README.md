@@ -52,7 +52,10 @@ python tools/source-reconstruction/verify_call_frontier.py --original original.e
 ```
 
 Give each image's SHA-256 and preferred virtual addresses for `entry`, `call`,
-and the direct `target`. Provide shared initial `registers` (eight general
+and the `target`. For a near call through flat absolute memory, add
+the `slot` address and include its bytes in `memory_inputs`. The comparator
+checks the slot's value at the stop. An external target may be a modeled
+address from the original replay. Provide shared initial `registers` (eight general
 registers plus EFLAGS), and list the required memory snapshots in
 `memory_inputs` as objects with an integer `address` and hex `bytes`. Set
 `instruction_budget` to bound the path when the 256-instruction default is
@@ -61,8 +64,8 @@ rejects memory accesses outside the declared snapshots.
 
 Both runs stop before executing the call. Compare the ordered memory writes,
 their before and after bytes, the final register values, and the final
-snapshots. The JSON also reports the prefix bytes, call bytes, prefix relocation
-entries, and whole-image identity separately. A reconstruction batch can use
+snapshots. The JSON also reports the full prefix bytes, executed instruction bytes, call bytes, prefix
+relocation entries, and whole-image identity separately. A reconstruction batch can use
 this command with `--report-only` as its verifier and read the paired `original` and
 `rebuilt` observations from the report. The batch can then capture its normal
 failure replay even when those observations diverge. This replay compares

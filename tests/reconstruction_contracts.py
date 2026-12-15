@@ -826,6 +826,23 @@ def check_call_frontier():
         assert result["first_difference"] == {"path": "/writes/1/after", "original": "05000000",
                                               "rebuilt": "06000000"}
 
+        # The absolute memory slot carries a modeled external target.
+        indirect = bytes.fromhex("ff1504000072")
+        original.write_bytes(make_pe(body + indirect))
+        rebuilt.write_bytes(make_pe(body + indirect, base=0x600000))
+        slot = 0x72000004
+        target = 0x73001000
+        contract["original"] = dict(side(original, 0x401000), slot=slot, target=target)
+        contract["rebuilt"] = dict(side(rebuilt, 0x601000), slot=slot, target=target)
+        rejects(lambda: verify(contract, original, rebuilt), "undeclared indirect slot")
+        contract["memory_inputs"].append({"address": slot, "bytes": "00100073"})
+        assert verify(contract, original, rebuilt)["behavior_matches"]
+        wrong_slot = dict(contract["rebuilt"], slot=slot + 4)
+        rejects(lambda: verify(dict(contract, rebuilt=wrong_slot), original, rebuilt),
+                "does not match its declared indirect slot")
+        contract["memory_inputs"][-1]["bytes"] = "00200073"
+        rejects(lambda: verify(contract, original, rebuilt), "contains 0x73002000")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

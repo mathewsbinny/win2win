@@ -88,6 +88,16 @@ on either side. The second batch verified 22 pinned boundaries and the
 inner direct call edge, and all 22 Verification Mode tests passed. The
 inner allocator and wrapper return remain open.
 
+The selected inner allocator path now matches through the next call to
+`KERNEL32.dll!TlsGetValue`. Two offline replays used the same TLS index,
+11, and the verifier checked the original import slot against the modeled
+target. The linked fixture matched all 32 executed prefix bytes, the
+six-byte call instruction, three ordered writes, and register and flag
+state. The 105-byte contiguous prefix differs in the unvisited branch.
+Neither prefix has base relocations, and whole-image identity remains
+open. The batch preserved all six graph pins and checked 11 boundaries,
+ten traversed edges, and all 22 Verification Mode tests.
+
 ## Checkpoint history and next build
 
 Checkpoints 1782 and 1783 are retired. Their logs, graph pins, and differential
