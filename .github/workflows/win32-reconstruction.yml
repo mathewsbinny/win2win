@@ -1,0 +1,87 @@
+name: Win32 reconstruction compatibility
+on:
+  push:
+    branches: [main, work/runtime-checkpoint]
+    paths:
+      - '.github/workflows/win32-reconstruction.yml'
+      - '.gitmodules'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/fixtures.py'
+      - 'tests/reconstruction_contracts.py'
+      - 'tests/reconstruction_handoff.py'
+      - 'third_party/zydis'
+      - 'tools/build_function_index.py'
+      - 'tools/compile_trace_profile.py'
+      - 'tools/generate_import_catalog.cpp'
+      - 'tools/semantic_rtti.py'
+      - 'tools/source-reconstruction/**'
+  pull_request:
+    paths:
+      - '.github/workflows/win32-reconstruction.yml'
+      - '.gitmodules'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'include/**'
+      - 'src/**'
+      - 'tests/fixtures.py'
+      - 'tests/reconstruction_contracts.py'
+      - 'tests/reconstruction_handoff.py'
+      - 'third_party/zydis'
+      - 'tools/build_function_index.py'
+      - 'tools/compile_trace_profile.py'
+      - 'tools/generate_import_catalog.cpp'
+      - 'tools/semantic_rtti.py'
+      - 'tools/source-reconstruction/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/work/runtime-checkpoint' || !contains(github.event.head_commit.message, '[source-transfer]') }}
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Initialize the production decoder dependency
+        run: git submodule update --init --recursive third_party/zydis
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Configure the host analyzer
+        run: >-
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_TRY_COMPILE_CONFIGURATION=Release -DBUILD_TESTING=OFF
+      - name: Build the host analyzer
+        run: cmake --build build --target win2win --parallel 2
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+      - name: Install reconstruction fixture dependencies
+        run: python -m pip install -r tools/source-reconstruction/requirements-verification.txt
+      - name: Verify reconstruction contracts
+        run: python -B tests/reconstruction_contracts.py
+      - name: Compare original and rebuilt Win32 fixtures
+        run: python -B tools/source-reconstruction/verify_matching_pe.py --tool build/win2win.exe --out build/win32-matching-pe
+      - name: Verify the graph and function index handoff
+        run: >-
+          python -B tests/reconstruction_handoff.py --tool build/win2win.exe
+          --original build/win32-matching-pe/original/fixture.exe
+          --rebuilt build/win32-matching-pe/rebuilt/fixture.exe --out build/win32-handoff
+      - name: Verify persisted Win32 replay
+        run: python -B tools/source-reconstruction/verify_replay_checkpoint.py --out build/win32-replay-checkpoint
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: win32-reconstruction-evidence
+          path: |
+            build/win32-matching-pe/*.json
+            build/win32-handoff/handoff.json
+            build/win32-replay-checkpoint/*.json
+          retention-days: 14
+          if-no-files-found: warn

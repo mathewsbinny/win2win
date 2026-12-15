@@ -131,6 +131,12 @@ They recover selected functions and build PE32 fixtures with an x86 MSVC
 toolchain. The regular Win2Win CLI still emits native x64 projects and
 retains its own build and runtime dependencies.
 
+The [Win32 reconstruction compatibility workflow](../.github/workflows/win32-reconstruction.yml)
+builds only the Win2Win analyzer before running the x86 fixtures. The core
+Windows workflow verifies the x64 CLI and runtime independently.
+The compatibility workflow also checks that the reconstruction consumer can
+read the analyzer's versioned function index and pinned graph streams.
+
 The Python reconstruction tools consume a PE, a hash-bound function index,
 and pinned graph streams. Exporters produce C++ and a source manifest.
 Comparison tools report linked function bytes, base relocations, behavior,
