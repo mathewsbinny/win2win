@@ -184,6 +184,14 @@ target_include_directories(win2win_guest PRIVATE "${WR_FP_OUT}")
 target_compile_options(win2win_guest PRIVATE ${WR_PROJECT_WARNINGS})
 target_link_libraries(win2win_guest PUBLIC win2win_core win2win_native PRIVATE Threads::Threads)
 if(WIN32)
+  target_sources(win2win_guest PRIVATE
+    src/runtime/gui_window.cpp
+    src/runtime/gui_user32.cpp
+    src/runtime/gui_opengl.cpp
+    src/runtime/gui_gdi.cpp
+    src/runtime/gui_gdiplus.cpp
+    src/runtime/gui_clipboard.cpp
+  )
   target_link_libraries(win2win_guest PUBLIC user32 comdlg32 gdi32 gdiplus ole32 opengl32 ddraw d3d9 dxgi dxguid uuid advapi32 ws2_32 msimg32)
 endif()
 function(win2win_add_windows_runtime target option source)

@@ -1,3 +1,11 @@
+#include "gui_runtime.hpp"
+
+#ifdef _WIN32
+#include "win2win/win32_state.hpp"
+
+namespace wr::gui_runtime {
+
+namespace {
 bool clipboard_memory_format(U32 format) {
     switch(format) {
     case CF_TEXT: case CF_OEMTEXT: case CF_UNICODETEXT: case CF_SYLK: case CF_DIF:
@@ -7,6 +15,7 @@ bool clipboard_memory_format(U32 format) {
     default:
         return false;
     }
+}
 }
 
 void Gui::release_clipboard_data(U32 handle) {
@@ -109,3 +118,6 @@ void Gui::install_clipboard() {
         return a[1];
     });
 }
+
+} // namespace wr::gui_runtime
+#endif

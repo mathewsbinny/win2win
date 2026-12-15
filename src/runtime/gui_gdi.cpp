@@ -1,3 +1,13 @@
+#include "gui_runtime.hpp"
+
+#ifdef _WIN32
+#include <algorithm>
+#include "guest_path.hpp"
+#include "win2win/win32_state.hpp"
+#include <cstring>
+
+namespace wr::gui_runtime {
+
 U32 Gui::store_gdi_object(HGDIOBJ native,bool owned,U32 dc_owner) {
     if(!native)return 0;
     const auto address=reinterpret_cast<std::uintptr_t>(native);
@@ -512,3 +522,316 @@ void Gui::install_gdi() {
     gdi("SetBkColor",2,[this](Args a){return ::SetBkColor(dc(a[0]),a[1]);},CLR_INVALID);
     gdi("SetTextColor",2,[this](Args a){return ::SetTextColor(dc(a[0]),a[1]);},CLR_INVALID);
 }
+
+// Guest fullscreen modes update guest-visible state only.
+namespace {
+constexpr DWORD display_mode_fields=DM_BITSPERPEL|DM_PELSWIDTH|DM_PELSHEIGHT|
+    DM_DISPLAYFLAGS|DM_DISPLAYFREQUENCY|DM_POSITION|DM_DISPLAYORIENTATION|DM_DISPLAYFIXEDOUTPUT;
+
+constexpr WORD legacy_display_mode_size=offsetof(DEVMODEA,dmICMMethod);
+static_assert(legacy_display_mode_size==124 && sizeof(DEVMODEA)==156);
+
+bool supported_display_mode_size(U32 size) {
+    return size==legacy_display_mode_size || size==sizeof(DEVMODEA);
+}
+
+std::optional<DEVMODEA> native_display_mode(DWORD selector,WORD size=sizeof(DEVMODEA)) {
+    DEVMODEA result{};
+    result.dmSize=size;
+    if(!::EnumDisplaySettingsA(nullptr,selector,&result))return {};
+    result.dmDriverExtra=0;
+    return result;
+}
+
+bool same_display_mode(const DEVMODEA& left,const DEVMODEA& right) {
+    return left.dmPelsWidth==right.dmPelsWidth && left.dmPelsHeight==right.dmPelsHeight &&
+        left.dmBitsPerPel==right.dmBitsPerPel && left.dmDisplayFrequency==right.dmDisplayFrequency &&
+        left.dmDisplayFlags==right.dmDisplayFlags;
+}
+}
+
+U32 Gui::change_display_settings(Args a) {
+    static_assert(sizeof(DEVMODEA)==156 && offsetof(DEVMODEA,dmSize)==36);
+    constexpr U32 supported=CDS_TEST|CDS_FULLSCREEN|CDS_RESET;
+    const auto flags=a[1];
+    if(flags&~supported)return U32(DISP_CHANGE_BADFLAGS);
+    const auto current=guest_display_mode?guest_display_mode:native_display_mode(ENUM_CURRENT_SETTINGS);
+    if(!current)return U32(DISP_CHANGE_FAILED);
+
+    std::optional<DEVMODEA> selected;
+    if(!a[0]) {
+        if(flags&CDS_TEST)return U32(::ChangeDisplaySettingsA(nullptr,CDS_TEST));
+        selected=native_display_mode(ENUM_REGISTRY_SETTINGS);
+        if(!selected)return U32(DISP_CHANGE_FAILED);
+    } else {
+        p.memory.check(a[0],40,Memory::Read);
+        const auto size=p.memory.load(a[0]+36,16);
+        if(!supported_display_mode_size(size) || p.memory.load(a[0]+38,16))
+            return U32(DISP_CHANGE_BADPARAM);
+        DEVMODEA request{};
+        p.memory.copy_out(a[0],{reinterpret_cast<std::uint8_t*>(&request),size});
+        if(request.dmFields&~display_mode_fields)return U32(DISP_CHANGE_BADPARAM);
+        if((request.dmFields&DM_POSITION) && (request.dmPosition.x!=current->dmPosition.x ||
+                                             request.dmPosition.y!=current->dmPosition.y))
+            return U32(DISP_CHANGE_BADPARAM);
+        if((request.dmFields&DM_DISPLAYORIENTATION) && request.dmDisplayOrientation!=current->dmDisplayOrientation)
+            return U32(DISP_CHANGE_BADPARAM);
+        if(flags&CDS_TEST) {
+            // CDS_TEST is the only native ChangeDisplaySettings flag used by this runtime.
+            return U32(::ChangeDisplaySettingsA(&request,CDS_TEST));
+        }
+
+        const auto width=request.dmFields&DM_PELSWIDTH?request.dmPelsWidth:current->dmPelsWidth;
+        const auto height=request.dmFields&DM_PELSHEIGHT?request.dmPelsHeight:current->dmPelsHeight;
+        const auto depth=request.dmFields&DM_BITSPERPEL?request.dmBitsPerPel:current->dmBitsPerPel;
+        const auto frequency=request.dmFields&DM_DISPLAYFREQUENCY?request.dmDisplayFrequency:0u;
+        if(!width || !height || width>0xffff || height>0xffff)return U32(DISP_CHANGE_BADMODE);
+        const auto matches=[&](const DEVMODEA& mode) {
+            return mode.dmPelsWidth==width && mode.dmPelsHeight==height && mode.dmBitsPerPel==depth &&
+                (frequency<=1 || mode.dmDisplayFrequency==frequency) &&
+                (!(request.dmFields&DM_DISPLAYFLAGS) || request.dmDisplayFlags==mode.dmDisplayFlags) &&
+                (!(request.dmFields&DM_DISPLAYFIXEDOUTPUT) ||
+                    request.dmDisplayFixedOutput==mode.dmDisplayFixedOutput) &&
+                mode.dmDisplayOrientation==current->dmDisplayOrientation;
+        };
+        if(matches(*current))selected=current;
+        for(DWORD index=0;!selected && index<4096;++index) {
+            const auto mode=native_display_mode(index);
+            if(!mode)break;
+            if(matches(*mode))selected=mode;
+        }
+        if(!selected)return U32(DISP_CHANGE_BADMODE);
+        selected->dmPosition=current->dmPosition;
+    }
+
+    const bool notify=(flags&CDS_RESET) || !same_display_mode(*current,*selected);
+    const auto physical=native_display_mode(ENUM_CURRENT_SETTINGS);
+    if(physical && same_display_mode(*physical,*selected))guest_display_mode.reset();
+    else guest_display_mode=selected;
+    if(notify) {
+        std::vector<std::shared_ptr<Window>> recipients;
+        for(const auto& [id,window]:windows) {
+            (void)id;
+            if(window->alive && !(::GetWindowLongPtrA(window->native,GWL_STYLE)&WS_CHILD))
+                recipients.push_back(window);
+        }
+        for(const auto& window:recipients) {
+            if(!window->alive || p.exited())continue;
+            ::SendMessageA(window->native,WM_DISPLAYCHANGE,selected->dmBitsPerPel,
+                           MAKELPARAM(selected->dmPelsWidth,selected->dmPelsHeight));
+            check();
+        }
+    }
+    return U32(DISP_CHANGE_SUCCESSFUL);
+}
+
+U32 Gui::enum_display_settings(Args a) {
+    if(a[0]) {
+        const auto name=p.read_string(a[0],256);
+        if(::CompareStringA(LOCALE_INVARIANT,NORM_IGNORECASE,name.c_str(),-1,"\\\\.\\DISPLAY1",-1)!=CSTR_EQUAL) {
+            p.set_error(ERROR_BAD_DEVICE);
+            return 0;
+        }
+    }
+    if(a[2])p.memory.check(a[2],40,Memory::Read);
+    const auto size=a[2]?p.memory.load(a[2]+36,16):0u;
+    if(!supported_display_mode_size(size) || p.memory.load(a[2]+38,16)) {
+        p.set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    auto mode=(a[1]==ENUM_CURRENT_SETTINGS && guest_display_mode)?guest_display_mode:
+        native_display_mode(a[1],WORD(size));
+    if(!mode)return 0;
+    mode->dmSize=WORD(std::min<U32>(size,mode->dmSize));
+    p.memory.copy_in(a[2],{reinterpret_cast<const std::uint8_t*>(&*mode),mode->dmSize});
+    return 1;
+}
+
+U32 Gui::screen_metric(int index) {
+    if(guest_display_mode) {
+        if(index==SM_CXSCREEN || (index==SM_CXVIRTUALSCREEN && ::GetSystemMetrics(SM_CMONITORS)==1))
+            return guest_display_mode->dmPelsWidth;
+        if(index==SM_CYSCREEN || (index==SM_CYVIRTUALSCREEN && ::GetSystemMetrics(SM_CMONITORS)==1))
+            return guest_display_mode->dmPelsHeight;
+    }
+    return U32(::GetSystemMetrics(index));
+}
+
+U32 Gui::display_device_capability(Args a) {
+    const auto device=dc(a[0]);
+    const int index=signed32(a[1]);
+    const auto kind=handles.at(a[0]).kind;
+    if(guest_display_mode && (kind==Kind::dc || kind==Kind::display_dc)) {
+        switch(index) {
+        case HORZRES: case DESKTOPHORZRES:return guest_display_mode->dmPelsWidth;
+        case VERTRES: case DESKTOPVERTRES:return guest_display_mode->dmPelsHeight;
+        case BITSPIXEL:return guest_display_mode->dmBitsPerPel;
+        case PLANES:return 1;
+        case VREFRESH:return guest_display_mode->dmDisplayFrequency;
+        default:break;
+        }
+    }
+    return U32(::GetDeviceCaps(device,index));
+}
+
+U32 Gui::load_image(Args a) {
+    const auto module=a[0], name_address=a[1], type=a[2], flags=a[5];
+    const auto width=signed32(a[3]),height=signed32(a[4]);
+    const bool file=(flags&LR_LOADFROMFILE)!=0, shared=(flags&LR_SHARED)!=0;
+    if(type!=IMAGE_BITMAP && type!=IMAGE_ICON && type!=IMAGE_CURSOR) {
+        p.set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+
+    HANDLE image{};
+    if(file) {
+        if(module || shared || name_address<=UINT16_MAX) {
+            p.set_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        const auto path=resolve_ansi_guest_path(p,name_address);
+        image=::LoadImageW(nullptr,path.c_str(),type,width,height,flags);
+    } else if(!module) {
+        const auto name=name_address<=UINT16_MAX?std::string{}:p.read_string(name_address);
+        image=::LoadImageA(nullptr,name_address<=UINT16_MAX?MAKEINTRESOURCEA(name_address):name.c_str(),
+                          type,width,height,flags);
+    } else if(module!=p.image_base) {
+        unsupported("LoadImageA from arbitrary guest modules is not supported");
+    }
+
+    std::optional<std::tuple<U32,U32,ResourceName>> cache_key;
+    if(module && !file) {
+        ResourceName name=std::uint16_t(name_address);
+        if(name_address>UINT16_MAX) {
+            const auto text=p.read_string(name_address,4096);
+            const auto size=::MultiByteToWideChar(CP_ACP,0,text.c_str(),-1,nullptr,0);
+            if(!size){p.set_error(::GetLastError());return 0;}
+            std::wstring wide(std::size_t(size),L'\0');
+            if(!::MultiByteToWideChar(CP_ACP,0,text.c_str(),-1,wide.data(),size)) {
+                p.set_error(::GetLastError());
+                return 0;
+            }
+            wide.pop_back();
+            name=std::u16string(wide.begin(),wide.end());
+        }
+
+        if(shared) {
+            cache_key.emplace(type,module,name);
+            if(const auto existing=shared_images.find(*cache_key);existing!=shared_images.end())
+                return existing->second;
+        }
+        image=type==IMAGE_BITMAP?load_resource_bitmap(name,width,height,flags)
+              :load_resource_icon(name,type==IMAGE_ICON,width,height,flags);
+    }
+    if(!image){p.set_error(::GetLastError());return 0;}
+
+    const bool owned=module || !shared;
+
+    const auto kind=type==IMAGE_ICON?Kind::icon:Kind::cursor;
+    U32 id{};
+    if(type==IMAGE_BITMAP)id=store_gdi_object(image,owned);
+    else {
+        try {id=token(kind,reinterpret_cast<std::uintptr_t>(image),0,owned);}
+        catch(...) {
+            if(owned) {
+                if(kind==Kind::icon)::DestroyIcon(static_cast<HICON>(image));
+                else ::DestroyCursor(static_cast<HCURSOR>(image));
+            }
+            throw;
+        }
+    }
+    if(cache_key)shared_images.emplace(std::move(*cache_key),id);
+    return id;
+}
+
+HANDLE Gui::load_resource_icon(const ResourceName& name,bool icon,int width,int height,U32 flags) {
+    constexpr U32 supported=LR_SHARED|LR_DEFAULTSIZE|LR_MONOCHROME|LR_VGACOLOR;
+    if(flags&~supported)unsupported("unsupported embedded icon or cursor creation flags");
+    const auto& image=p.source_image();
+    const auto group=find_resource(image,std::uint16_t(icon?14:12),name);
+    if(!group){::SetLastError(ERROR_RESOURCE_NAME_NOT_FOUND);return nullptr;}
+    const auto directory=resource_bytes(image,*group);
+    if(directory.size()<6)unsupported("short group icon or cursor resource");
+    const auto word=[&](unsigned at){return unsigned(directory[at])|(unsigned(directory[at+1])<<8);};
+    const auto count=word(4);
+    if(word(0) || word(2)!=(icon?1u:2u) || !count || count>256 || directory.size()!=6+std::size_t(count)*14)
+        unsupported("invalid group icon or cursor directory");
+    if(flags&LR_DEFAULTSIZE) {
+        if(!width)width=::GetSystemMetrics(icon?SM_CXICON:SM_CXCURSOR);
+        if(!height)height=::GetSystemMetrics(icon?SM_CYICON:SM_CYCURSOR);
+    }
+    std::vector<std::uint8_t> group_bytes(directory.begin(),directory.end());
+    const auto id=::LookupIconIdFromDirectoryEx(group_bytes.data(),icon,width,height,flags&~LR_SHARED);
+    const auto item=find_resource(image,std::uint16_t(icon?3:1),std::uint16_t(id),group->language);
+    if(!item){::SetLastError(ERROR_RESOURCE_NAME_NOT_FOUND);return nullptr;}
+    const auto payload=resource_bytes(image,*item);
+    if(payload.empty()){::SetLastError(ERROR_INVALID_DATA);return nullptr;}
+    std::vector<std::uint8_t> copied(payload.begin(),payload.end());
+    return ::CreateIconFromResourceEx(copied.data(),DWORD(copied.size()),icon,0x30000,width,height,flags&~LR_SHARED);
+}
+
+HBITMAP Gui::load_resource_bitmap(const ResourceName& name,int width,int height,U32 flags) {
+    if(flags&~LR_MONOCHROME)unsupported("unsupported embedded bitmap creation flags");
+    const auto& image=p.source_image();
+    const auto resource=find_resource(image,std::uint16_t(2),name);
+    if(!resource){::SetLastError(ERROR_RESOURCE_NAME_NOT_FOUND);return nullptr;}
+    const auto data=resource_bytes(image,*resource);
+    BITMAPINFOHEADER header{};
+    if(data.size()<sizeof(header)){::SetLastError(ERROR_INVALID_DATA);return nullptr;}
+    std::memcpy(&header,data.data(),sizeof(header));
+    const auto bits=header.biBitCount;
+    if(header.biSize!=sizeof(header) || header.biWidth<=0 || !header.biHeight || header.biPlanes!=1 ||
+       (bits!=1 && bits!=4 && bits!=8 && bits!=16 && bits!=24 && bits!=32) ||
+       (header.biCompression!=BI_RGB && header.biCompression!=BI_BITFIELDS) ||
+       (header.biCompression==BI_BITFIELDS && bits!=16 && bits!=32)) {
+        ::SetLastError(ERROR_INVALID_DATA);
+        return nullptr;
+    }
+
+    const auto rows=std::uint64_t(header.biHeight<0?-std::int64_t(header.biHeight):header.biHeight);
+    const auto stride=((std::uint64_t(header.biWidth)*bits+31)/32)*4;
+    const auto colors=header.biClrUsed?header.biClrUsed:bits<=8?(1u<<bits):0;
+    const unsigned masks=header.biCompression==BI_BITFIELDS?3:0;
+    const auto offset=sizeof(header)+(std::uint64_t(colors)+masks)*4;
+    if(colors>256 || (bits<=8 && colors>(1u<<bits)) || offset>data.size() ||
+       rows>(data.size()-offset)/stride) {
+        ::SetLastError(ERROR_INVALID_DATA);
+        return nullptr;
+    }
+
+    const auto device=::GetDC(nullptr);
+    if(!device)return nullptr;
+    const auto info=reinterpret_cast<const BITMAPINFO*>(data.data());
+    const auto pixels=data.data()+offset;
+    if(!width && !height && !flags) {
+        const auto bitmap=::CreateDIBitmap(device,&header,CBM_INIT,pixels,info,DIB_RGB_COLORS);
+        const auto error=::GetLastError();
+        ::ReleaseDC(nullptr,device);
+        if(!bitmap)::SetLastError(error);
+        return bitmap;
+    }
+
+    const auto target_width=width?width:header.biWidth;
+    const auto target_height=height?height:int(rows);
+    const auto bitmap=(flags&LR_MONOCHROME)?::CreateBitmap(target_width,target_height,1,1,nullptr)
+        : ::CreateCompatibleBitmap(device,target_width,target_height);
+    const auto context=bitmap?::CreateCompatibleDC(device):nullptr;
+    const auto previous=context?::SelectObject(context,bitmap):nullptr;
+    bool done=false;
+    if(previous && previous!=HGDI_ERROR) {
+        ::SetStretchBltMode(context,COLORONCOLOR);
+        const auto copied=::StretchDIBits(context,0,0,target_width,target_height,0,0,
+            header.biWidth,int(rows),pixels,info,DIB_RGB_COLORS,SRCCOPY);
+        done=copied!=0 && copied!=GDI_ERROR;
+        ::SelectObject(context,previous);
+    }
+    const auto error=::GetLastError();
+    if(context)::DeleteDC(context);
+    if(!done && bitmap)::DeleteObject(bitmap);
+    ::ReleaseDC(nullptr,device);
+    if(!done)::SetLastError(error);
+    return done?bitmap:nullptr;
+}
+
+} // namespace wr::gui_runtime
+#endif

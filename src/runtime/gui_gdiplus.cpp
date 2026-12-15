@@ -1,3 +1,12 @@
+#include "gui_runtime.hpp"
+
+#ifdef _WIN32
+#include <algorithm>
+#include <objidl.h>
+#include <gdiplus.h>
+
+namespace wr::gui_runtime {
+
 namespace {
 namespace gp = Gdiplus;
 namespace flat = Gdiplus::DllExports;
@@ -241,3 +250,6 @@ void Gui::install_gdiplus() {
     api("gdiplus.dll","GdipDisposeImage",1,[state](Args a){return state->dispose(a);});
     api("gdiplus.dll","GdipCreateHBITMAPFromBitmap",3,[state](Args a){return state->get_bitmap(a);});
 }
+
+} // namespace wr::gui_runtime
+#endif

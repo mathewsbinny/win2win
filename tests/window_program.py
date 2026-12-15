@@ -26,6 +26,8 @@ NEWTITLE, TEXT, INFO, PLACEMENT = DATA+0xdc0, DATA+0xd00, DATA+0xd10, DATA+0xd50
 DESKTOP, POINTS, COLOR, BRUSH, LOGBRUSH = DATA+0xd80, DATA+0xd90, DATA+0xda0, DATA+0xda4, DATA+0xdb0
 ATOM, MOVED_RECT = DATA+0xda8, DATA+0xde0
 MARKER = 0x13572468
+CLASS_NAME = 'Win2Win independent native window fixture'
+WINDOW_TITLE = 'Win2Win synthetic renderer acceptance'
 
 class Assembler:
     def __init__(self):
@@ -171,8 +173,8 @@ def fixture():
     b.label('default');b.emit('ff7514ff7510ff750cff7508');b.call(u,'DefWindowProcA');b.branch('return')
     b.label('nc');b.emit('8b5514813a');b.word(MARKER);b.branch('bad_create','0f85')
     b.emit('817a04');b.word(0x400000);b.branch('bad_create','0f85')
-    b.emit('8b42248138');b.word(0x526e6957);b.branch('bad_create','0f85')
-    b.emit('8b42288138');b.word(0x526e6957);b.branch('bad_create','0f85')
+    b.emit('8b42248138');b.word(int.from_bytes(WINDOW_TITLE[:4].encode('ascii'), 'little'));b.branch('bad_create','0f85')
+    b.emit('8b42288138');b.word(int.from_bytes(CLASS_NAME[:4].encode('ascii'), 'little'));b.branch('bad_create','0f85')
     b.increment(RECORD+4);b.branch('default')
     b.label('bad_create');b.emit('31c0');b.branch('return')
     b.label('create');b.increment(RECORD+8);b.branch('default')
@@ -194,7 +196,7 @@ def fixture():
             symbols[dll,name]=DATA+iat+4*n;at=(at+len(encoded)+1)&~1
     assert at<0xa00,at
     for pos,dll,name in b.calls:struct.pack_into('<I',b.code,pos,symbols[dll,name])
-    for at,text in [(CLASS,'Win2Win independent native window fixture'),(TITLE,'Win2Win synthetic renderer acceptance'),(FILENAME,'pixels.rgba'),(RECORDNAME,'window.bin'),(PACKNAME,'packed.rgba'),(NEWTITLE,'Next')]:
+    for at,text in [(CLASS,CLASS_NAME),(TITLE,WINDOW_TITLE),(FILENAME,'pixels.rgba'),(RECORDNAME,'window.bin'),(PACKNAME,'packed.rgba'),(NEWTITLE,'Next')]:
         raw=text.encode()+b'\0';data[at-DATA:at-DATA+len(raw)]=raw
     procedure=0x401000+b.labels['wndproc'];struct.pack_into('<12I',data,WC-DATA,48,0x23,procedure,0,0,0x400000,0,0,0,0,CLASS,0)
     struct.pack_into('<HHI',data,PFD-DATA,40,1,0x25);data[PFD-DATA+9]=24;data[PFD-DATA+23]=24;data[PFD-DATA+24]=8
@@ -234,7 +236,8 @@ def main():
     result=subprocess.run([str(pe)],cwd=original,capture_output=True,timeout=45)
     if result.returncode:raise RuntimeError(f'Original native PE32 failed: {result.returncode}: {failures.get(result.returncode,"OS/fixture failure")}')
     original_pixels,original_record=inspect_output(original)
-    subprocess.run(['cmake','-S',str(project),'-B',str(project/'build'),'-G','Ninja','-DCMAKE_BUILD_TYPE=Release',f'-DWIN2WIN_SOURCE={ROOT}',f'-DCMAKE_CXX_COMPILER={a.cxx}'], check=True, timeout=120)
+    subprocess.run(['cmake','-S',str(project),'-B',str(project/'build'),'-G','Ninja','-DCMAKE_BUILD_TYPE=Release','-DWIN2WIN_OUTPUT_NAME=recompiled_program',
+                    f'-DWIN2WIN_SOURCE={ROOT}',f'-DCMAKE_CXX_COMPILER={a.cxx}'], check=True, timeout=120)
     subprocess.run(['cmake','--build',str(project/'build'),'--target','recompiled_program','--parallel','4'], check=True, timeout=180)
     generated=a.out/'generated';generated.mkdir(exist_ok=True);report=a.out/'process.json'
     result=subprocess.run([str(project/'build/recompiled_program.exe'),str(pe),'--root',str(generated),'--allow-write','--report',str(report)],capture_output=True,text=True,timeout=60)
