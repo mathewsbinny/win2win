@@ -340,10 +340,10 @@ python tools/validate_target.py --tool build/win2win --exe local/target/program.
 ```
 
 Use the appropriate Windows executable path and `--cxx cl` in a developer shell.
-The real-input floating-point corpus can also be reproduced locally on Linux:
+The real-input floating-point corpus can also be reproduced locally on Linux from a build configured with WIN2WIN_CONFORMANCE=ON.
 
 ```sh
-python tests/floating.py --tool build/win2win --native-lib build/libwin2win_native.a --target local/target/program.exe --contract local/target/contract.json --out local/target-fp --vectors 384
+python tests/floating.py --tool build/win2win --native-lib build/libwin2win_native.a --core-lib build/libwin2win_core.a --target local/target/program.exe --contract local/target/contract.json --out local/target-fp --vectors 384
 ```
 
 This selects bounded original x87 sequences, not entire game functions. Generated

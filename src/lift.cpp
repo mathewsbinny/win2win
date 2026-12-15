@@ -62,6 +62,7 @@ void emit_non_branch_statement(std::ostream& out,const LoweredInstruction& lower
     else if(lowered.control_transfer)out<<lift_control_transfer::render(*lowered.control_transfer);
     else if(lowered.bit_operation)out<<lift_bit_operations::render(*lowered.bit_operation);
     else if(lowered.x87)out<<lift_x87::render(*lowered.x87);
+    else if(lowered.sse_move)out<<lift_sse_move::render(*lowered.sse_move);
     else if(lowered.scalar_integer)out<<lift_scalar_integer::render(*lowered.scalar_integer);
     else out<<lowered.code;
 }

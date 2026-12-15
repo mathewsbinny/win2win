@@ -101,6 +101,7 @@ add_library(win2win_compiler_objects OBJECT
   src/lift.cpp
   src/lift_fp.cpp
   src/lift_x87.cpp
+  src/lift_sse_move.cpp
   src/lift_scalar_integer.cpp
   src/lift_instruction.cpp
   src/lift_operands.cpp
@@ -812,12 +813,13 @@ if(BUILD_TESTING AND WIN2WIN_CONFORMANCE)
   endif()
   add_test(NAME controlflow COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/controlflow.py
     --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --out ${CMAKE_CURRENT_BINARY_DIR}/controlflow)
+  set_target_properties(win2win_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
   add_test(NAME simd COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/floating.py
     --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --out ${CMAKE_CURRENT_BINARY_DIR}/simd
-    --native-lib $<TARGET_FILE:win2win_native> --vectors 192 --simd)
+    --native-lib $<TARGET_FILE:win2win_native> --core-lib $<TARGET_FILE:win2win_core> --config "$<CONFIG>" --vectors 192 --simd)
   add_test(NAME floating COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/floating.py
     --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --out ${CMAKE_CURRENT_BINARY_DIR}/floating
-    --native-lib $<TARGET_FILE:win2win_native> --vectors 192)
+    --native-lib $<TARGET_FILE:win2win_native> --core-lib $<TARGET_FILE:win2win_core> --config "$<CONFIG>" --vectors 192)
   add_test(NAME conformance COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance.py
     --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER}
     --out ${CMAKE_CURRENT_BINARY_DIR}/conformance --vectors 256)

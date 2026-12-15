@@ -5,6 +5,7 @@
 #include "lift_scalar_transfer.hpp"
 #include "lift_control_transfer.hpp"
 #include "lift_x87.hpp"
+#include "lift_sse_move.hpp"
 #include "lift_scalar_integer.hpp"
 
 namespace wr::lift_instruction {
@@ -38,6 +39,7 @@ struct LoweredInstruction {
     std::optional<lift_control_transfer::Transfer> control_transfer;
     std::optional<lift_bit_operations::Operation> bit_operation;
     std::optional<lift_x87::Operation> x87;
+    std::optional<lift_sse_move::Operation> sse_move;
     std::optional<lift_scalar_integer::Lowering> scalar_integer;
     bool needs_full_cpu{};
     bool may_fault{};

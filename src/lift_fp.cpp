@@ -177,38 +177,6 @@ std::optional<std::string> try_inline_sse(const Instruction& i,bool& needs_full_
     };
     const auto xmm_i=[](const ZydisDecodedOperand& o){ return std::to_string(unsigned(o.reg.value-ZYDIS_REGISTER_XMM0)); };
 
-    // 1. 128-bit moves (MOVAPS/MOVUPS/MOVAPD/MOVUPD/MOVDQA/MOVDQU)
-    if(op==ZYDIS_MNEMONIC_MOVAPS || op==ZYDIS_MNEMONIC_MOVUPS ||
-       op==ZYDIS_MNEMONIC_MOVAPD || op==ZYDIS_MNEMONIC_MOVUPD ||
-       op==ZYDIS_MNEMONIC_MOVDQA || op==ZYDIS_MNEMONIC_MOVDQU) {
-        const unsigned align=(op==ZYDIS_MNEMONIC_MOVAPS || op==ZYDIS_MNEMONIC_MOVAPD || op==ZYDIS_MNEMONIC_MOVDQA)?16u:0u;
-        if(is_xmm(d) && is_xmm(src))
-            return "wr::xmm_store_si(s.fp,"+xmm_i(d)+",wr::xmm_load_si(s.fp,"+xmm_i(src)+"));";
-        if(is_xmm(d) && src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.size==128)
-            return "wr::xmm_store_si(s.fp,"+xmm_i(d)+",wr::sse_mem_load128(m,"+address(i,src)+","+std::to_string(align)+"));";
-        if(d.type==ZYDIS_OPERAND_TYPE_MEMORY && d.size==128 && is_xmm(src))
-            return "wr::sse_mem_store128(m,"+address(i,d)+","+std::to_string(align)+",wr::xmm_load_si(s.fp,"+xmm_i(src)+"));";
-        return {};
-    }
-    // 2. Scalar moves (MOVSS / MOVSD)
-    if(op==ZYDIS_MNEMONIC_MOVSS) {
-        if(is_xmm(d) && is_xmm(src))
-            return "wr::xmm_store_ps(s.fp,"+xmm_i(d)+",_mm_move_ss(wr::xmm_load_ps(s.fp,"+xmm_i(d)+"),wr::xmm_load_ps(s.fp,"+xmm_i(src)+")));";
-        if(is_xmm(d) && src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.size==32)
-            return "wr::xmm_store_ps(s.fp,"+xmm_i(d)+",wr::sse_mem_load32_ps(m,"+address(i,src)+"));";
-        if(d.type==ZYDIS_OPERAND_TYPE_MEMORY && d.size==32 && is_xmm(src))
-            return "wr::sse_mem_store32_ps(m,"+address(i,d)+",wr::xmm_load_ps(s.fp,"+xmm_i(src)+"));";
-        return {};
-    }
-    if(op==ZYDIS_MNEMONIC_MOVSD) {
-        if(is_xmm(d) && is_xmm(src))
-            return "wr::xmm_store_pd(s.fp,"+xmm_i(d)+",_mm_move_sd(wr::xmm_load_pd(s.fp,"+xmm_i(d)+"),wr::xmm_load_pd(s.fp,"+xmm_i(src)+")));";
-        if(is_xmm(d) && src.type==ZYDIS_OPERAND_TYPE_MEMORY && src.size==64)
-            return "wr::xmm_store_pd(s.fp,"+xmm_i(d)+",wr::sse_mem_load64_pd(m,"+address(i,src)+"));";
-        if(d.type==ZYDIS_OPERAND_TYPE_MEMORY && d.size==64 && is_xmm(src))
-            return "wr::sse_mem_store64_pd(m,"+address(i,d)+",wr::xmm_load_pd(s.fp,"+xmm_i(src)+"));";
-        return {};
-    }
     if(!is_xmm(d))return {};
     const auto di=xmm_i(d);
     auto rhs_si=[&]()->std::optional<std::string> {
@@ -477,6 +445,10 @@ std::string translate_sse(const Instruction& i,Lowering& lowered) {
     if(op==ZYDIS_MNEMONIC_STMXCSR)return write(i,i.operands[0],"s.fp.get32(24)");
     if(op==ZYDIS_MNEMONIC_LDMXCSR)return "{auto value="+read(i,i.operands[0])+";if(value&0xffff0000u)throw wr::GuestFault(wr::FaultKind::unsupported,s.eip,\"reserved MXCSR bits\");s.fp.put32(24,value);}";
     if(i.decoded.opcode_map!=ZYDIS_OPCODE_MAP_0F)throw std::runtime_error("SIMD opcode map not supported");
+    if (auto move = lift_sse_move::lower(i)) {
+        lowered.sse_move = std::move(move);
+        return {};
+    }
     if(auto fast=try_inline_sse(i,needs_full_cpu))return *fast;
     needs_full_cpu=true;
     static const std::set<unsigned> recipes={0x10,0x11,0x14,0x15,0x28,0x29,0x2e,0x2f,0x51,0x52,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5a,0x5b,0x5c,0x5d,0x5e,0x5f,0x6610,0x6611,0x6628,0x6629,0x662e,0x662f,0x6651,0x6654,0x6655,0x6656,0x6657,0x6658,0x6659,0x665a,0x665b,0x665c,0x665d,0x665e,0x665f,0x6660,0x6661,0x6662,0x6663,0x6664,0x6665,0x6666,0x6667,0x6668,0x6669,0x666a,0x666b,0x666c,0x666d,0x666f,0x6674,0x6675,0x6676,0x667f,0x66d1,0x66d2,0x66d3,0x66d4,0x66d5,0x66d8,0x66d9,0x66da,0x66db,0x66dc,0x66dd,0x66de,0x66df,0x66e0,0x66e1,0x66e2,0x66e3,0x66e4,0x66e5,0x66e6,0x66e8,0x66e9,0x66ea,0x66eb,0x66ec,0x66ed,0x66ee,0x66ef,0x66f1,0x66f2,0x66f3,0x66f4,0x66f5,0x66f6,0x66f8,0x66f9,0x66fa,0x66fb,0x66fc,0x66fd,0x66fe,0xf210,0xf211,0xf251,0xf258,0xf259,0xf25a,0xf25c,0xf25d,0xf25e,0xf25f,0xf2e6,0xf310,0xf311,0xf351,0xf352,0xf353,0xf358,0xf359,0xf35a,0xf35b,0xf35c,0xf35d,0xf35e,0xf35f,0xf36f,0xf37f,0xf3e6};
@@ -531,7 +503,8 @@ std::optional<std::string> native_declaration(const Instruction& instruction, Em
     const auto op = instruction.decoded.mnemonic;
     if (emission == Emission::generated_project) {
         bool needs_full_cpu = false;
-        if (try_inline_sse(instruction, needs_full_cpu) && !packed_commutative_fp(op))
+        if (lift_sse_move::lower(instruction) ||
+            (try_inline_sse(instruction, needs_full_cpu) && !packed_commutative_fp(op)))
             return std::nullopt;
         if (op == ZYDIS_MNEMONIC_CMPSS || op == ZYDIS_MNEMONIC_HADDPS)
             return std::nullopt;

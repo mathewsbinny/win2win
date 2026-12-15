@@ -20,6 +20,13 @@ def cases():
     for opcode in ['60','61','62','63','64','65','66','67','68','69','6a','6b','6c','6d','74','75','76','d1','d2','d3','d4','d5','d8','d9','da','db','dc','dd','de','df','e0','e1','e2','e3','e4','e5','e8','e9','ea','eb','ec','ed','ee','ef','f1','f2','f3','f4','f5','f6','f8','f9','fa','fb','fc','fd','fe']:
         add('packed_integer_'+opcode,'660f6f06'+'660f'+opcode+'4610','simd_integer')
     add('movdqa','660f6f06660f7f07','simd_integer');add('movdqu','f30f6f06f30f7f07','simd_integer')
+    for prefix,suffix,fmt in [('f3','ss','simd32'),('f2','sd','simd64')]:
+        # Start with nonzero upper lanes, then expose the full register after the scalar move.
+        add('mov'+suffix+'_register_preserves_upper','0f1006'+prefix+'0f104e10'+prefix+'0f10c10f1107',fmt)
+        add('mov'+suffix+'_memory_clears_upper','0f1006'+prefix+'0f1046100f1107',fmt)
+    add('movups_unaligned','0f1046010f114703')
+    add('movupd_unaligned','660f104601660f114703','simd64')
+    add('movdqu_unaligned','f30f6f4601f30f7f4703','simd_integer')
     add('movntps_sfence','0f10060f2b070faef8')
     add('movntpd_lfence','0faee8660f101e660f2b1f0faef8','simd64')
     add('movntdq_mfence','f30f6f3e660fe73f0faef0','simd_integer')

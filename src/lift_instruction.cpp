@@ -65,6 +65,7 @@ std::string translate_unlocked(const Instruction& i,bool skip_flags,bool fast_x8
         lowered.may_fault|=fp->may_fault;
         lowered.uses_fast_x87=fp->uses_fast_x87;
         lowered.x87=std::move(fp->x87);
+        lowered.sse_move=std::move(fp->sse_move);
         return std::move(fp->code);
     }
     // String opcodes are distinguished from SSE MOVSD by instruction category.
@@ -224,7 +225,7 @@ LoweredInstruction lower(const Instruction& i,bool skip_flags,bool fast_x87) {
         std::ranges::any_of(operands,[](const auto& operand){return operand.type==ZYDIS_OPERAND_TYPE_MEMORY;});
     result.code=translate_unlocked(i,skip_flags,fast_x87,result);
     if(result.branch || result.string_operation || result.scalar_alu || result.scalar_transfer ||
-       result.control_transfer || result.bit_operation || result.x87 || result.scalar_integer)
+       result.control_transfer || result.bit_operation || result.x87 || result.sse_move || result.scalar_integer)
         return result;
     if(i.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK) {
         result.may_fault=true;

@@ -66,8 +66,10 @@ def inputs(fmt,k,rng):
 
 
 def main():
-    ap=argparse.ArgumentParser();ap.add_argument('--tool',type=Path,required=True);ap.add_argument('--out',type=Path,required=True);ap.add_argument('--native-lib',type=Path,required=True);ap.add_argument('--cxx',default='c++');ap.add_argument('--vectors',type=int,default=192)
+    ap=argparse.ArgumentParser();ap.add_argument('--tool',type=Path,required=True);ap.add_argument('--out',type=Path,required=True);ap.add_argument('--native-lib',type=Path,required=True);ap.add_argument('--core-lib',type=Path);ap.add_argument('--config',default='Release');ap.add_argument('--cxx',default='c++');ap.add_argument('--vectors',type=int,default=192)
     ap.add_argument('--simd',action='store_true');ap.add_argument('--target',type=Path);ap.add_argument('--contract',type=Path);a=ap.parse_args();a.out=a.out.resolve();a.out.mkdir(parents=True,exist_ok=True);a.tool=a.tool.resolve();a.native_lib=a.native_lib.resolve()
+    core_lib = a.core_lib or a.native_lib.with_name(a.native_lib.name.replace("win2win_native", "win2win_core"))
+    runtime_libraries = [str(core_lib.resolve()), str(a.native_lib)]
     started=time.perf_counter()
     target_metadata=None
     if a.target:
@@ -122,8 +124,8 @@ try {
     cpp=a.out/'wrapper.cpp';cpp.write_text(wrapper)
     lib=a.out/('fp_cases.dll' if os.name=='nt' else 'fp_cases.so')
     if Path(a.cxx).name.lower() in ('cl','cl.exe'):
-        c.run([a.cxx,'/nologo','/std:c++20','/EHsc','/O2','/LD',f'/I{c.ROOT/"include"}',str(cpp),str(obj),str(a.native_lib),f'/Fe:{lib}'],cwd=a.out)
-    else:c.run([a.cxx,'-std=c++20','-O2','-shared','-fPIC','-I',str(c.ROOT/'include'),str(cpp),str(obj),str(a.native_lib),'-o',str(lib)],cwd=a.out)
+        c.run([a.cxx,'/nologo','/std:c++20','/EHsc','/O2','/LD','/MDd' if a.config == 'Debug' else '/MD',f'/I{c.ROOT/"include"}',str(cpp),str(obj),*runtime_libraries,f'/Fe:{lib}'],cwd=a.out)
+    else:c.run([a.cxx,'-std=c++20','-O2','-shared','-fPIC','-I',str(c.ROOT/'include'),str(cpp),str(obj),*runtime_libraries,'-o',str(lib)],cwd=a.out)
     dll=ct.CDLL(str(lib));P=ct.POINTER(ct.c_ubyte);dll.fp_run.argtypes=[ct.c_uint,P,P,P,ct.POINTER(ct.c_uint32),P,ct.c_size_t,ct.c_bool];dll.fp_run.restype=ct.c_int;dll.fp_error.restype=ct.c_char_p
     results=[]
     for k,(case,image) in enumerate(zip(items,images)):
