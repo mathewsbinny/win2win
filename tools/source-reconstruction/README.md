@@ -162,6 +162,29 @@ the format result and clock state, the insertion arguments, and the last
 witnessed TLS value. The stage ends before the first insertion lock
 acquisition. The original game remains offline throughout the verification.
 
+## Verify BFBC2 registration insertion
+
+From an **x86** MSVC developer shell, build the authored native lock probe
+and run the bounded insertion replay. Use the retained formatter output as
+`$formatterReplay` and the qualified reserve-pool batch directory as
+`$poolEvidence`.
+
+```powershell
+python -B tools/source-reconstruction/verify_registration_locks.py --out build/registration-locks
+python -B tools/source-reconstruction/verify_bfbc2_registration_insert.py --formatter $formatterReplay --pool-evidence $poolEvidence --lock-report build/registration-locks/native-lock-report.json --original $game --graph $graph --out build/bfbc2-registration-insert
+```
+
+The first five replays follow acquisition and TLS publication to the
+pool-allocation handoff. The five controlled return replays use the small
+part of the pool consumed by the selected path, after reconstructing and
+matching the archived initializer's whole backing hash. They also start
+the registry count from its PE initializer. The native probe verifies the
+logical nested-lock protocol on Windows-initialized critical sections.
+The paired replay models those API calls and compares the executed image
+bytes, the identifier write, the free-list pop, the counter update, and
+cleanup through the caller return. The live game's pool address and
+counter still require separate evidence.
+
 ## Recover and build simple leaves
 
 Install `pefile` in the Python environment. Run the following commands from the repository root in an MSVC x86 developer shell. Set `$game` to your original PE and `$replay` to a new scratch directory.

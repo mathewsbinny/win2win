@@ -126,10 +126,13 @@ boundaries and matched behavior.
   ambiguous narrowing, layout assumptions, inline assembly, and unresolved
   machine semantics for review. Exercise both accepted and rejected rewrites
   with authored fixtures.
-- [ ] **Compare the first native module with both references.** Compare against
+- [x] **Compare the first native module with both references.** Compare against
   the original Win32 and rebuilt Win32 on matched input. Check state and output
   equivalence at module boundaries, including failure and cleanup behavior.
   Keep the compatibility x64 output available as a separately tested mode.
+  The [standalone formatter gate](../tools/source-reconstruction/native_formatter/README.md)
+  matched the original offline snapshots, rebuilt Win32, and native x64
+  across five inputs, plus six shared Win32/x64 failure cases.
 - [ ] **Integrate a native x64 executable.** Expand verified modules and
   retire transition adapters as their callers migrate. Test startup, menu,
   gameplay, save/load, and the applicable full parity matrix. Run matched

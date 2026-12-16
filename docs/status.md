@@ -131,7 +131,7 @@ for storage, linked-size, and runtime measurements.
 The [reconstruction roadmap](reconstruction-roadmap.md) lists the implementation
 tasks and acceptance gates for readable C++, standalone Win32, and native ports.
 
-The separate 98,358-row x86 source index has **14,247 byte-verified function
+The separate 98,358-row x86 source index has **14,248 byte-verified function
 bodies**. A bounded BFBC2 startup checkpoint verified behavior for **2,989 of
 2,989 non-null C++ initializer slots** in order. The standalone x86 menu,
 playable level, and whole-game PE identity remain separate open milestones.
@@ -235,6 +235,32 @@ matched all ten native source cases for their fixture, and both
 compatibility x64 comparisons passed on the same vectors. This pilot
 qualifies two constructor families. Unresolved RTTI, full vtable extents,
 and native inheritance layouts remain recorded.
+
+The insertion batch follows both locks and TLS publications to the pool
+allocation at `0x004fa9b2` in five retained startup vectors. Five further
+controlled vectors reuse the verified reserve-pool initializer's backing
+hash and image-initial registry count. In each, the linked image takes the
+first node, writes the matching identifier, increments the count, restores
+TLS and releases both locks in reverse order, and returns through
+`0x0042a90f` to `0x004ba124`. The authored Win32 lock fixture passed
+ten launches and 180 worker observations. The joined replay models the
+lock and TLS APIs. The controlled return added 144–146 matching
+instruction steps and 434–442 exact executed bytes per vector. It
+fully witnessed the 107-byte insertion body and added it to the ledger.
+The ten cases preserved 1,383 required boundaries and 1,362 edges
+across all six graph pins. All 22 Verification Mode tests passed.
+The naturally allocated game pool and live counter still require evidence.
+See [the insertion verifier](../tools/source-reconstruction/README.md#verify-bfbc2-registration-insertion).
+
+The standalone native x64 formatter gate builds an AMD64 PE32+ directly
+from the recovered C++ with the static MSVC runtime. Its executable
+imports only `KERNEL32.dll` and has no delay imports. The five original
+offline and rebuilt Win32 cases matched in native x64, including clock
+state and identifier bytes. Six shared failure cases matched exit codes
+and diagnostics without partial output. The gate covers the formatter
+module. The full native x64 application and full-application unattended
+build remain open.
+See [the standalone formatter gate](../tools/source-reconstruction/native_formatter/README.md).
 
 The standalone Win32 checkout rebuilt the authored PE fixture byte for byte
 and passed 20 native launches. Its consumer accounted for all 82 indexed
