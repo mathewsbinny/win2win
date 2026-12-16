@@ -499,6 +499,9 @@ alias names, dispatch and instruction-map pins matched.
 All 296 authored cases matched on three backends with diagnostic flag
 tracking on and off. The linked LLVM fixture's virtual `.text` shrank
 by 368 bytes with tracking on and 320 bytes with tracking off.
+With identical runtime artifacts, the linked Clang/LLD sample shrank
+from 23,980,032 to 23,972,352 bytes. Virtual `.text` fell by 7,808 bytes.
+The baseline preparation and candidate rebuilt different object sets.
 
 In an authored nested CRT initializer, the throwing and deferred
 software-memory paths matched the read fault, three retired instructions
