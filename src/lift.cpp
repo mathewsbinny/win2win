@@ -85,28 +85,42 @@ constexpr ZydisAccessedFlagsMask status_flags=
     ZYDIS_CPUFLAG_CF|ZYDIS_CPUFLAG_PF|ZYDIS_CPUFLAG_AF|ZYDIS_CPUFLAG_ZF|ZYDIS_CPUFLAG_SF|ZYDIS_CPUFLAG_OF;
 constexpr auto logic_flags=status_flags&~ZYDIS_CPUFLAG_AF;
 
-ZydisAccessedFlagsMask overwritten_status_flags(const Instruction& instruction) {
-    if(instruction.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK)return 0;
+struct StatusFlagMask {
+    ZydisAccessedFlagsMask raw{}, defined{};
+
+    explicit operator bool() const { return raw || defined; }
+    bool overlaps(StatusFlagMask other) const {
+        return (raw&other.raw) || (defined&other.defined);
+    }
+    void remove(StatusFlagMask other) {
+        raw&=~other.raw;
+        defined&=~other.defined;
+    }
+    bool may_read(ZydisAccessedFlagsMask read) const { return (raw|defined)&read; }
+};
+
+constexpr StatusFlagMask all_status_flags{status_flags,status_flags};
+
+StatusFlagMask overwritten_status_flags(const Instruction& instruction) {
+    if(instruction.decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK)return {};
+    constexpr auto incdec_flags=status_flags&~ZYDIS_CPUFLAG_CF;
     switch(instruction.decoded.mnemonic) {
     case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_CMP:
     case ZYDIS_MNEMONIC_NEG: case ZYDIS_MNEMONIC_ADC: case ZYDIS_MNEMONIC_SBB:
-        return status_flags;
+        return all_status_flags;
     case ZYDIS_MNEMONIC_INC: case ZYDIS_MNEMONIC_DEC:
-        return status_flags&~ZYDIS_CPUFLAG_CF;
-    case ZYDIS_MNEMONIC_CLC: case ZYDIS_MNEMONIC_STC: case ZYDIS_MNEMONIC_CMC:
-        return ZYDIS_CPUFLAG_CF;
+        return {incdec_flags,incdec_flags};
+    case ZYDIS_MNEMONIC_CLC: case ZYDIS_MNEMONIC_STC:
+        return {ZYDIS_CPUFLAG_CF,ZYDIS_CPUFLAG_CF};
+    case ZYDIS_MNEMONIC_CMC:
+        return {ZYDIS_CPUFLAG_CF,0};
     case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_XOR:
     case ZYDIS_MNEMONIC_TEST:
-        // The runtime leaves the raw AF bit intact even when it becomes undefined.
-        return logic_flags;
+        // The runtime preserves raw AF and clears its definition.
+        return {logic_flags,status_flags};
     default:
-        return 0;
+        return {};
     }
-}
-
-ZydisAccessedFlagsMask affected_status_flags(ZydisAccessedFlagsMask overwritten) {
-    // Logical operations preserve raw AF but invalidate its definition.
-    return overwritten==logic_flags?status_flags:overwritten;
 }
 
 ZydisAccessedFlagsMask read_status_flags(const Instruction& instruction) {
@@ -903,13 +917,17 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         // The last instruction's state is observable even if the next block
         // overwrites it. Elide only flags killed inside the verified group.
         std::array<std::optional<std::string>,16> flag_free;
-        auto flags_live=status_flags;
+        auto flags_live=all_status_flags;
         for(auto n=end;n>begin;--n) {
             const auto& instruction=graph.instructions.at(instruction_at(n-1).pc);
             const auto overwritten=overwritten_status_flags(instruction);
-            if(!(flags_live&affected_status_flags(overwritten)))
+            if(!flags_live.overlaps(overwritten))
                 flag_free[n-1-begin]=omit_status_flags(instruction);
-            flags_live=(flags_live&~overwritten)|read_status_flags(instruction);
+            flags_live.remove(overwritten);
+            // Readers are conservatively live in both representations.
+            const auto read=read_status_flags(instruction);
+            flags_live.raw|=read;
+            flags_live.defined|=read;
         }
         for(auto n=begin;n<end;++n) {
             if(const auto& effects=flag_free[n-begin])out<<*effects<<'\n';
@@ -932,11 +950,11 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         std::size_t longest{};
     };
     const auto find_flag_overwrite=[&](Address start,std::size_t size,const auto& instruction_at,
-                                       const auto& contains,ZydisAccessedFlagsMask initial_flags,
+                                       const auto& contains,StatusFlagMask initial_flags,
                                        bool require_crossing) {
         constexpr std::size_t max_steps=8;
         std::size_t nodes_left=24;
-        const auto walk=[&](const auto& self,Address pc,ZydisAccessedFlagsMask remaining_flags,
+        const auto walk=[&](const auto& self,Address pc,StatusFlagMask remaining_flags,
                             std::size_t steps_left,bool crossed_block) -> std::optional<FlagOverwritePath> {
             FlagOverwritePath path;
             while(steps_left && nodes_left && contains(pc)) {
@@ -952,7 +970,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                 const auto& step=instruction_at(low);
                 if(step.pc!=pc || !is_nonfaulting(step))return std::nullopt;
                 const auto& inst=graph.instructions.at(pc);
-                if(read_status_flags(inst)&remaining_flags)return std::nullopt;
+                if(remaining_flags.may_read(read_status_flags(inst)))return std::nullopt;
                 if(step.condition && step.target) {
                     auto taken=self(self,*step.target,remaining_flags,steps_left,true);
                     if(!taken)return std::nullopt;
@@ -967,7 +985,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                 crossed_block|=graph.blocks.contains(pc);
                 path.steps.push_back(&step);
                 if(step.flow==Flow::normal) {
-                    remaining_flags&=~overwritten_status_flags(inst);
+                    remaining_flags.remove(overwritten_status_flags(inst));
                     if(!remaining_flags) {
                         if(require_crossing && !crossed_block)return std::nullopt;
                         path.longest=path.steps.size();
@@ -982,6 +1000,18 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             return std::nullopt;
         };
         return walk(walk,start,initial_flags,max_steps,false);
+    };
+    const auto find_preferred_flag_overwrite=[&](Address start,std::size_t size,const auto& instruction_at,
+                                                  const auto& contains,StatusFlagMask affected,
+                                                  bool require_crossing) {
+        if(affected.defined&~affected.raw) {
+            // Preserve an existing longer group when modelling definitions
+            // separately would exit it early and reintroduce dispatch guards.
+            const StatusFlagMask conservative{affected.raw|affected.defined,0};
+            if(auto path=find_flag_overwrite(start,size,instruction_at,contains,conservative,require_crossing))
+                return path;
+        }
+        return find_flag_overwrite(start,size,instruction_at,contains,affected,require_crossing);
     };
     const auto emit_flag_overwrite_path=[&](const auto& self,std::ostream& out,
                                             const FlagOverwritePath& path,const auto& contains,
@@ -1042,13 +1072,13 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         if(!project_options.function_lift || !project_options.fast_codegen ||
            !is_nonfaulting_straight(first) || index+1==size)return;
         const auto& inst=graph.instructions.at(first.pc);
-        const auto affected=affected_status_flags(overwritten_status_flags(inst));
+        const auto affected=overwritten_status_flags(inst);
         if(!affected)return;
         const auto effects=omit_status_flags(inst);
         if(!effects)return;
         const auto& branch=instruction_at(index+1);
         if(branch.pc!=first.next || !branch.condition) {
-            const auto path=find_flag_overwrite(first.next,size,instruction_at,contains,affected,true);
+            const auto path=find_preferred_flag_overwrite(first.next,size,instruction_at,contains,affected,true);
             if(!path)return;
             ++cross_block_flag_groups;
             out<<"if(guard.region_current() && completed+"<<path->longest+1
@@ -1060,9 +1090,9 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         }
         if(!branch.target || !is_nonfaulting(branch))return;
         const auto comparison=compare_predicate(inst,*branch.condition);
-        if(!comparison && (read_status_flags(graph.instructions.at(branch.pc))&affected))return;
-        const auto taken=find_flag_overwrite(*branch.target,size,instruction_at,contains,affected,false);
-        const auto fallthrough=find_flag_overwrite(branch.next,size,instruction_at,contains,affected,false);
+        if(!comparison && affected.may_read(read_status_flags(graph.instructions.at(branch.pc))))return;
+        const auto taken=find_preferred_flag_overwrite(*branch.target,size,instruction_at,contains,affected,false);
+        const auto fallthrough=find_preferred_flag_overwrite(branch.next,size,instruction_at,contains,affected,false);
         if(!taken || !fallthrough)return;
         ++cross_block_flag_groups;
         const auto max_path=std::max(taken->longest,fallthrough->longest);

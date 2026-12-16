@@ -207,6 +207,27 @@ remains a size-focused opt-in. Exact Clang -O2 saved 4,608 bytes in the
 same sample and had overlapping rebuild and authored loop timing ranges
 with the standard optimization level.
 
+Guarded liveness tracks raw EFLAGS and the diagnostic flag mask separately.
+A logical overwrite can kill a previous logical instruction's flag updates
+while preserving raw AF. Arithmetic AF remains live when a later logical
+instruction leaves its value intact. The liveness search keeps the existing
+longer guarded group when the more precise rule would shorten it. The
+alternating branch loop's medians were 35.29 and 35.82 ms with overlapping
+ranges. A separate loop that repeatedly called a newly eligible logical
+branch improved from 130.76 to 119.50 ms with matching final state.
+
+The paired BFBC2 and Bink sample gained 38 guarded cross-block groups and
+43 LLVM sites, reaching 33,881 of 45,964. Its instruction map and dispatcher
+matched. The smaller call-heavy sample linked at 13,697,024 bytes before
+and 13,700,608 after. This batch establishes linked size from matched build
+settings. The build timing samples were collected under different load.
+
+C++ and LLVM matched all 7,344 authored snapshots with flag tracking on
+and again with tracking off, including short budgets, interior entries,
+faults, and code invalidation. Guest state matched between tracking modes.
+The x86 oracle agreed on defined state for the 4,563 unmodified, nonfaulting
+snapshots. All six full graph pins and 22 Verification Mode tests passed.
+
 The C++ register-residency probe matched local-copy and default snapshots in
 both flag tracking configurations. The opt-in local copy increased
 stack traffic and executable size in both memory modes of the release probe.

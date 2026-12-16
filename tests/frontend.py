@@ -2502,6 +2502,56 @@ class Frontend(unittest.TestCase):
         self.assertIn('auto v=a+b;', first)
         self.assertIn('wr::add(s,a,b,32)', first)
 
+    def test_guarded_logical_overwrite_preserves_raw_auxiliary_carry(self):
+        for label, producer, taken, optimized in (
+            ('logical_overwrite', '85c0', '09d2', True),
+            ('arithmetic_auxiliary_carry', '39c8', '09d2', False),
+            ('observe_auxiliary_carry', '85c0', '9f 09d2', False),
+            ('fault_before_overwrite', '85c0', '8b1a 09d2', False),
+        ):
+            with self.subTest(label=label):
+                # TEST EAX,EAX or CMP EAX,ECX; JZ taken; XOR ECX,ECX;
+                # RET; taken: optionally observe or fault; OR EDX,EDX; RET.
+                project = self.path / label
+                code = bytes.fromhex(f'{producer} 7403 31c9 c3 {taken} c3')
+                self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
+                            '--experimental-llvm-register-runs')
+                manifest = json.loads((project / 'manifest.json').read_text(encoding='utf-8'))
+                self.assertEqual(manifest['cross_block_flag_groups'], int(optimized))
+                self.assertEqual(manifest['llvm_register_runs']['branch_groups'], int(optimized))
+                text = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+                prefix = text.split('case 0x401000u:', 1)[1].split('case 0x401002u:', 1)[0]
+                self.assertIn('case 0x401007u:', text)
+                self.assertIn('wr::logic(s,a&b,32)' if producer == '85c0' else 'wr::sub(s,a,b,32)',
+                              prefix)
+                guard = 'guard.region_current() && completed+3u<=limit && budget>=2u'
+                self.assertEqual(guard in prefix, optimized)
+                if optimized:
+                    self.assertIn('if(take_branch)', prefix)
+                    self.assertLess(prefix.index(guard), prefix.index('wr::logic(s,a&b,32)'))
+
+        # An adjacent logical pair can skip its first flag update only when
+        # the region proof and retirement budget cover both instructions.
+        project = self.path / 'straight_logical_overwrite'
+        code = bytes.fromhex('21c8 09d2 c3')  # AND EAX,ECX; OR EDX,EDX; RET.
+        self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen')
+        text = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        prefix = text.split('{ if(!guard.before_deferred(0x401000u,', 1)[1].split(
+            '{ if(!guard.before_deferred(0x401002u,', 1)[0]
+        guard = 'guard.region_current() && completed+2u<=limit && budget>=1u'
+        self.assertIn(guard, prefix)
+        self.assertIn('auto v=a&b;', prefix)
+        self.assertLess(prefix.index('auto v=a&b;'), prefix.index('wr::logic(s,a&b,32)'))
+
+    def test_logical_flag_proof_keeps_a_longer_guarded_loop_group(self):
+        # XOR EAX,1; TEST EAX,EAX; JZ taken; AND EDX,0x7f; JMP join;
+        # taken: XOR EDX,EDX; join: DEC ECX; JNZ loop; RET.
+        code = bytes.fromhex('83f001 85c0 7405 83e27f eb02 31d2 49 75ef c3')
+        project = self.path / 'preserve_flag_group'
+        self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen')
+        text = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('guard.region_current() && completed+6u<=limit && budget>=5u', text)
+
     def test_experimental_llvm_splits_register_runs_at_cpp_instructions(self):
         # add ebx,1; adc eax,edx; bswap eax; sbb eax,ecx; xor eax,0x10; ret.
         image = make_pe(bytes.fromhex('83c301 11d0 0fc8 19c8 83f010 c3'))
