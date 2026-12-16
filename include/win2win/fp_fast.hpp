@@ -564,7 +564,7 @@ inline void f87_load_memory(State& s, Cpu& backing, Memory& m, X87Native native,
     x87_wait(s.fp, s.eip);
     auto guard = m.lock();
     alignas(16) std::array<std::uint8_t, f87_operand_size<Format>> operand{};
-    m.check(address, operand.size(), Memory::Read);
+    // copy_out checks the complete read span before any x87 state changes.
     m.copy_out(address, operand);
     const auto value = f87_decode_memory_operand<Format>(operand.data());
 

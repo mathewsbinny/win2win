@@ -570,6 +570,18 @@ static void verify_x87_memory_load(wr::X87Native native, unsigned opcode,
     auto before = cpu.fp.bytes;
     fault(read, wr::FaultKind::memory);
     CHECK(cpu.fp.bytes == before);
+
+    memory.protect(0x11000, 4096, wr::Memory::Write);
+    bool denied = false;
+    try {
+        wr::f87_load_memory<Format>(fast, cpu, memory, native, opcode, address);
+    } catch (const wr::GuestFault& ex) {
+        CHECK(ex.kind == wr::FaultKind::memory && ex.address == 0x11000u);
+        CHECK(ex.memory_access == wr::Memory::Read);
+        denied = true;
+    }
+    CHECK(denied && cpu.fp.bytes == before);
+
     cpu.fp.put16(0, 0x037eu);
     cpu.fp.put16(2, 1u);
     before = cpu.fp.bytes;

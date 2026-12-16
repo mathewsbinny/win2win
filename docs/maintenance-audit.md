@@ -57,7 +57,14 @@ verification gate.
   values and signed zero across single, double, and extended formats, and
   convert all signed 16-, 32-, and 64-bit integers exactly. FLD1 and FLDZ
   preserve the stack tags and instruction position. Faulting stack and
-  operand cases use native x87.
+  operand cases use native x87. FLD and FILD use the checked read directly.
+  A matched MSVC microbenchmark ran 13 samples per build with one million
+  single-precision load/pop pairs per sample. The normal operand median
+  fell from 20.3 ns to 18.7 ns in single-threaded flat memory and from
+  32.4 ns to 26.8 ns in multithreaded flat memory. A page-crossing read
+  fell from 107.1 ns to 79.7 ns. The quiet NaN control, which uses native
+  x87, measured 174.9 ns and 174.7 ns. These figures cover the helper and
+  stack pop on authored inputs. Game-level cost remains unmeasured.
   FST and FIST write inline when the value is exactly representable in the
   destination. Native stores handle rounding, subnormal destinations, and
   exceptional values. Both paths check write permissions for the full
