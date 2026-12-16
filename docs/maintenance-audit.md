@@ -67,8 +67,16 @@ verification gate.
   stack pop on authored inputs. Game-level cost remains unmeasured.
   FST and FIST write inline when the value is exactly representable in the
   destination. Native stores handle rounding, subnormal destinations, and
-  exceptional values. Both paths check write permissions for the full
-  destination before committing x87 state.
+  exceptional values. The exact path uses the checked copy before updating
+  x87 state. The native path checks permissions before execution because an
+  unmasked invalid store can change exception state while suppressing the
+  write. An i386 fixture confirmed that a pending exception takes priority
+  over a write fault, while a protected destination takes priority over
+  a new invalid store exception. Over 13 paired samples, the median for
+  one million normal single-precision store and stack-reset pairs fell
+  from 20.5 ns to 17.3 ns per pair in single-threaded flat memory, and from
+  119.9 ns to 97.8 ns across a page boundary. The rounded and invalid
+  fallback controls had mixed results.
   Memory arithmetic now uses the same exact integer result check as register
   arithmetic, including signed integer memory operands. Comparisons and
   arithmetic validate their operands through the memory copy. In 13 paired

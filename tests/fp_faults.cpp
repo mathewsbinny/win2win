@@ -729,18 +729,49 @@ static void verify_x87_memory_store(wr::X87Native native, unsigned opcode, bool 
     cpu.eip = 0x401007u;
     wr::FastCpu fast(cpu);
     constexpr wr::U32 protected_boundary = 0x11fffu;
-    memory.store(protected_boundary, sentinel.front(), 8);
+    memory.initialize(protected_boundary - 1, sentinel);
     const auto blocked = [&] {
         wr::f87_store_memory<Format>(fast, cpu, memory, native, opcode, protected_boundary, pop);
     };
-    auto before = cpu.fp.bytes;
-    fault(blocked, wr::FaultKind::memory);
-    CHECK(cpu.fp.bytes == before && memory.load(protected_boundary, 8) == sentinel.front());
+    const auto check_unchanged = [&](const auto& before) {
+        std::array<std::uint8_t, size + 2> actual{};
+        memory.copy_out(protected_boundary - 1, actual);
+        CHECK(cpu.fp.bytes == before && actual == sentinel);
+    };
     cpu.fp.put16(0, 0x037eu);
-    cpu.fp.put16(2, 1);
-    before = cpu.fp.bytes;
+    cpu.fp.put16(2, 0x3800u);
+    cpu.fp.bytes[4] = 0x80;
+    cpu.fp.put64(32, 0x8000000000000000ull);
+    for (const auto exponent : {0x3fffu, 0x7fffu}) { // Exact 1 or native fallback for infinity.
+        cpu.fp.put16(40, std::uint16_t(exponent));
+        const auto before = cpu.fp.bytes;
+        bool denied = false;
+        try {
+            blocked();
+        } catch (const wr::GuestFault& ex) {
+            CHECK(ex.kind == wr::FaultKind::memory && ex.address == 0x12000u);
+            CHECK(ex.memory_access == wr::Memory::Write);
+            denied = true;
+        }
+        CHECK(denied);
+        check_unchanged(before);
+    }
+    cpu.fp.put16(2, 0x3801u);
+    const auto pending = cpu.fp.bytes;
     fault(blocked, wr::FaultKind::floating);
-    CHECK(cpu.fp.bytes == before && memory.load(protected_boundary, 8) == sentinel.front());
+    check_unchanged(pending);
+
+    if constexpr (Format == wr::X87MemoryFormat::int16 || Format == wr::X87MemoryFormat::int32 ||
+                  Format == wr::X87MemoryFormat::int64) {
+        cpu.fp.put16(2, 0x3800u);
+        memory.copy_in(address - 1, sentinel);
+        wr::f87_store_memory<Format>(fast, cpu, memory, native, opcode, address, pop);
+        std::array<std::uint8_t, size + 2> actual{};
+        memory.copy_out(address - 1, actual);
+        CHECK(actual == sentinel && cpu.fp.top() == 7 && cpu.fp.bytes[4] == 0x80u);
+        CHECK(wr::x87_pending_flags(cpu.fp) == 1u);
+        fault([&] { wr::x87_wait(cpu.fp, cpu.eip); }, wr::FaultKind::floating);
+    }
 }
 
 static void exact_x87_stores() {

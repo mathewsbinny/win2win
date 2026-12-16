@@ -631,16 +631,18 @@ inline void f87_store_memory(State& s, Cpu& backing, Memory& m, X87Native native
     x87_wait(s.fp, s.eip);
     auto guard = m.lock();
     alignas(16) std::array<std::uint8_t, f87_operand_size<Format>> operand{};
-    m.check(address, operand.size(), Memory::Write);
 
     auto& fp = s.fp;
     auto top = fp.top();
     if (!f87_has_fast_value(fp, top, 0) ||
         !f87_encode_exact_store<Format>(f87_value(fp, 0), operand.data())) {
+        // Native execution can update x87 state even when it suppresses the write.
+        m.check(address, operand.size(), Memory::Write);
         f87_execute_native(s, backing, native, opcode, false, operand.data(), address);
         if (x87_store_completed(fp))m.copy_in(address, operand);
         return;
     }
+    // The checked copy validates the full span before committing the exact store.
     m.copy_in(address, operand);
     if (pop) top = f87_pop_register(fp, top);
     f87_record_register(fp, s.eip, opcode, top);
