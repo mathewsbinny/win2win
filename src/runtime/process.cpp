@@ -410,11 +410,22 @@ bool Process::try_fast_mt_api(Cpu& ctx,U32 eip,U32 thread_id,std::map<U32,U32>& 
                 rcache->pos_valid=true;
                 pos=rcache->logical_pos;
                 ok=true;
-            } else if(method==1u && rcache->pos_valid &&
-                      (distance>=0 || std::uint64_t(-distance)<=rcache->logical_pos)) {
-                rcache->logical_pos=std::uint64_t(std::int64_t(rcache->logical_pos)+distance);
-                pos=rcache->logical_pos;
-                ok=true;
+            } else if(method==1u && rcache->pos_valid) {
+                // Read-ahead moves the OS cursor independently of the guest cursor.
+                const auto current=rcache->logical_pos;
+                constexpr auto max_pos=std::uint64_t(std::numeric_limits<std::int64_t>::max());
+                const auto delta=std::uint64_t(distance);
+                // Unsigned subtraction gives the magnitude even for INT64_MIN.
+                const bool valid=distance<0 ? 0u-delta<=current
+                                           : current<=max_pos && delta<=max_pos-current;
+                if(valid) {
+                    pos=current+delta;
+                    rcache->logical_pos=pos;
+                    ok=true;
+                } else {
+                    last_err=131u; // ERROR_NEGATIVE_SEEK
+                    if(ctx.fs_valid)memory.store(ctx.fs_base+0x34u,last_err,32);
+                }
             } else {
 #ifdef _WIN32
                 LARGE_INTEGER li{}, out_li{};

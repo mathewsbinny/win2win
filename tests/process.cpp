@@ -327,6 +327,86 @@ wr::U32 call(wr::Process& p,const std::string& name,std::initializer_list<wr::U3
     CHECK(p.cpu.eip!=0);CHECK(p.dispatch_api());if(dll=="msvcr80.dll")p.cpu.r[wr::ESP]+=wr::U32(args.size()*4);CHECK(p.cpu.r[wr::ESP]==sp);CHECK(p.cpu.eip==pc);
     for(auto r:{wr::EBX,wr::ESI,wr::EDI,wr::EBP})CHECK(p.cpu.r[r]==nonvolatile[r]);return p.cpu.r[wr::EAX];
 }
+void test_cached_file_seek(const std::filesystem::path& root) {
+    constexpr wr::U32 entry=0x401000, returned=0x401004;
+    constexpr wr::U32 file=0x402000, read=0x402004, seek=0x402008;
+    constexpr wr::U32 output=0x402010, transferred=0x402018;
+    constexpr std::uint64_t unchanged=0xaabbccdd11223344ull;
+    constexpr auto min_pos=std::numeric_limits<std::int64_t>::min();
+    constexpr auto max_pos=std::numeric_limits<std::int64_t>::max();
+    struct Operation {
+        bool read;
+        std::int64_t distance;
+        wr::U32 origin;
+        wr::U32 expected_success;
+        std::uint64_t expected_output;
+    };
+    static constexpr Operation operations[]{
+        {true, 4, 0, 1, 0x44434241}, // Fill the read-ahead cache with ABCDEFGHIJ.
+        {false, -5, 1, 0, unchanged},
+        {false, min_pos, 1, 0, unchanged},
+        {false, 0, 1, 1, 4},
+        {true, 1, 0, 1, 'E'}, // Failed seeks preserve the logical cursor.
+        {false, 1, 1, 1, 6},
+        {false, -6, 1, 1, 0},
+        {false, max_pos, 0, 1, std::uint64_t(max_pos)},
+        {false, 1, 1, 0, unchanged},
+        {false, 0, 1, 1, std::uint64_t(max_pos)},
+        {false, -1, 1, 1, std::uint64_t(max_pos)-1},
+    };
+    const auto fixture_step=[](wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&) {
+        const auto index=cpu.r[wr::EDI];
+        if(cpu.eip==returned) {
+            const auto& op=operations[index];
+            CHECK(cpu.r[wr::EAX]==op.expected_success);
+            if(op.read) {
+                CHECK(memory.load(transferred,32)==op.distance);
+                CHECK(memory.load(output,op.distance==1 ? 8 : 32)==op.expected_output);
+            } else {
+                const auto value=std::uint64_t(memory.load(output,32))|
+                                 (std::uint64_t(memory.load(output+4,32))<<32);
+                CHECK(value==op.expected_output);
+                if(!op.expected_success)CHECK(memory.load(cpu.fs_base+0x34,32)==131u);
+            }
+            if(++cpu.r[wr::EDI]==std::size(operations)) {
+                cpu.r[wr::EAX]=0;
+                cpu.eip=wr::pop(cpu,memory);
+            } else cpu.eip=entry;
+            return true;
+        }
+        if(cpu.eip!=entry)return false;
+        const auto& op=operations[index];
+        const auto distance=std::uint64_t(op.distance);
+        const auto handle=memory.load(file,32);
+        memory.store(output,wr::U32(unchanged),32);
+        memory.store(output+4,wr::U32(unchanged>>32),32);
+        const std::array<wr::U32,5> args=op.read
+            ? std::array<wr::U32,5>{handle,output,wr::U32(distance),transferred,0}
+            : std::array<wr::U32,5>{handle,wr::U32(distance),wr::U32(distance>>32),output,op.origin};
+        for(auto it=args.rbegin();it!=args.rend();++it)wr::push(cpu,memory,*it);
+        wr::push(cpu,memory,returned);
+        cpu.eip=memory.load(op.read?read:seek,32);
+        return true;
+    };
+    wr::ProcessOptions options;
+    options.data_root=root;
+    options.multithreaded=true;
+    options.play_mode=true;
+    options.profile_boundaries=true;
+    wr::Process process(fixture_step,options);
+    process.load(image());
+    const auto name=process.put_string("sample.bin");
+    const auto handle=call(process,"CreateFileA",{name,0x80000000u,1,0,3,0,0});
+    CHECK(handle!=0xffffffffu);
+    process.cpu.r[wr::EDI]=0;
+    process.memory.store(file,handle,32);
+    process.memory.store(read,process.resolve("kernel32.dll","ReadFile"),32);
+    process.memory.store(seek,process.resolve("kernel32.dll","SetFilePointerEx"),32);
+    CHECK(process.run()==0);
+    const auto report=process.report();
+    CHECK(report.find("\"api\":\"kernel32.dll!ReadFile\",\"calls\":2,\"fast_calls\":2,")!=std::string::npos);
+    CHECK(report.find("\"api\":\"kernel32.dll!SetFilePointerEx\",\"calls\":9,\"fast_calls\":9,")!=std::string::npos);
+}
 template<class F> void fault(F&& f,wr::FaultKind kind){bool caught=false;try{f();}catch(const wr::GuestFault& e){caught=true;CHECK(e.kind==kind);}CHECK(caught);}
 }
 int main(){
@@ -2401,6 +2481,7 @@ try{
     }
     auto path=std::filesystem::temp_directory_path()/("win2win-process-"+std::to_string(std::random_device{}())+"-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(path);{std::ofstream out(path/"sample.bin",std::ios::binary);out<<"ABCDEFGHIJ";}
+    test_cached_file_seek(path);
     wr::ProcessOptions file_options;file_options.data_root=path;wr::Process files(step,file_options);files.load(image());
     const auto filename=files.put_string("sample.bin"),file_buffer=files.allocate_bytes(128),count=files.allocate_bytes(4);
     {
