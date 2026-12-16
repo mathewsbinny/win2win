@@ -166,7 +166,7 @@ silently promoting trace consensus to a closed-world target claim.
 win2win graph-export input.exe fresh-graph --seed-file seeds.txt \
   --discover-data-tables --discover-rtti --discover-prologues \
   --max-instructions 6500000 --module helper.dll
-python tools/source-reconstruction/verify_graph_export.py graph-pins.json fresh-graph
+python tools/verify_graph_export.py graph-pins.json fresh-graph
 ```
 
 Use the original seed list, discovery flags, instruction budget, and module list.

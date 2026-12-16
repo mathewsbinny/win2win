@@ -701,13 +701,18 @@ class Frontend(unittest.TestCase):
             'directory': reference.name,
             'sha256': {name: hashlib.sha256((reference / name).read_bytes()).hexdigest() for name in names},
         }), encoding='utf-8')
-        verifier = pathlib.Path(__file__).resolve().parents[1] / 'tools/source-reconstruction/verify_graph_export.py'
-        def verify(path):
-            return subprocess.run([sys.executable, '-B', str(verifier), str(pins), str(path)],
+        root = pathlib.Path(__file__).resolve().parents[1]
+        verifier = root / 'tools/verify_graph_export.py'
+        legacy = root / 'tools/source-reconstruction/verify_graph_export.py'
+        def verify(path, command=verifier):
+            return subprocess.run([sys.executable, '-B', str(command), str(pins), str(path)],
                                   capture_output=True, text=True, timeout=20)
         report = verify(candidate)
         self.assertEqual(report.returncode, 0, report.stderr)
         self.assertTrue(json.loads(report.stdout)['matches'])
+        compatibility = verify(candidate, legacy)
+        self.assertEqual((compatibility.returncode, compatibility.stdout, compatibility.stderr),
+                         (report.returncode, report.stdout, report.stderr))
 
         different_image = self.path / 'different-image'
         self.invoke('graph-export', make_pe(bytes.fromhex('31c0 7401 40 c3'), b'changed'), different_image)
