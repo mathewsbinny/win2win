@@ -89,18 +89,33 @@ NARROW_INT_TYPES: frozenset[str] = frozenset(
 # ---------------------------------------------------------------------------
 
 
+def _parse_clang_major_minor(clang: Path) -> tuple[int, int]:
+    ver = get_clang_version(clang)
+    m = re.search(r"clang version (\d+)\.(\d+)", ver)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
 def find_clang(explicit: Path | None = None) -> Path | None:
-    """Discover a local clang / clang++ / clang-cl installation."""
+    """Discover the newest local clang++ / clang / clang-cl installation."""
     if explicit is not None:
         resolved = explicit.resolve()
         return resolved if resolved.is_file() else None
 
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    def add(p: Path) -> None:
+        if p.is_file():
+            r = p.resolve()
+            if r not in seen:
+                seen.add(r)
+                candidates.append(r)
+
     for name in ("clang++", "clang", "clang-cl"):
         located = shutil.which(name)
         if located is not None:
-            return Path(located).resolve()
+            add(Path(located))
 
-    candidates: list[Path] = []
     program_dirs: list[Path] = []
     for env_var in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
         val = os.environ.get(env_var)
@@ -115,7 +130,7 @@ def find_clang(explicit: Path | None = None) -> Path | None:
     # Standard LLVM install
     for pf in program_dirs:
         for exe in ("clang++.exe", "clang.exe", "clang-cl.exe"):
-            candidates.append(pf / "LLVM" / "bin" / exe)
+            add(pf / "LLVM" / "bin" / exe)
 
     # Visual Studio 18 (and earlier 2022/2019 as fallback)
     for pf in program_dirs:
@@ -129,12 +144,17 @@ def find_clang(explicit: Path | None = None) -> Path | None:
             for edition in sorted(year_dir.iterdir()):
                 llvm_bin = edition / "VC" / "Tools" / "Llvm" / "x64" / "bin"
                 for exe in ("clang++.exe", "clang.exe", "clang-cl.exe"):
-                    candidates.append(llvm_bin / exe)
+                    add(llvm_bin / exe)
 
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate.resolve()
-    return None
+    if not candidates:
+        return None
+
+    def rank(p: Path) -> tuple[int, int, int]:
+        maj, minor = _parse_clang_major_minor(p)
+        pref = 2 if p.stem.lower() == "clang++" else (1 if p.stem.lower() == "clang" else 0)
+        return (maj, minor, pref)
+
+    return max(candidates, key=rank)
 
 
 def _version_sort_key(path: Path) -> tuple[int, ...]:

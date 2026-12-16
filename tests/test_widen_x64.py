@@ -68,7 +68,11 @@ class TestWidenX64(unittest.TestCase):
                 text=True,
                 check=False,
             )
-            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            report_path = out_tht / "widening-report.json"
+            diag = proc.stdout + proc.stderr
+            if report_path.is_file():
+                diag += "\n" + report_path.read_text(encoding="utf-8")
+            self.assertEqual(proc.returncode, 0, msg=diag)
 
             report = json.loads(
                 (out_tht / "widening-report.json").read_text(encoding="utf-8")
