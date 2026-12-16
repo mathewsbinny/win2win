@@ -60,12 +60,44 @@ legacy Winsock resolver lookups, and raises a guest protection fault for scalar
 user-mode port I/O. Generated code checks guest instruction bytes at runtime
 and accounts for the execution budget precisely when a slice stops.
 
+### Offline compiler and runtime measurements
+
+The experimental LLVM backend now reports emitted sites by mnemonic. In an
+8,269-instruction BFBC2 sample, the aligned packed memory moves and optional
+terminal returns increased LLVM emission from 5,518 to 5,742 sites. The sample
+instruction and dispatcher hashes matched across the comparisons. The packed
+move change reduced linked size by 19,968 bytes. Enabling terminal returns then
+added 34,816 bytes. Native fixture comparisons cover exact resume behavior,
+guest flags, byte guards, alignment and stack faults. These measurements cover
+the selected sample and authored fixtures.
+
+The C++ register-residency probe matched local-copy and default snapshots in
+both flag tracking configurations. The opt-in local copy increased
+stack traffic and executable size in both memory modes of the release probe.
+The default remains off. The x87 fast path uses one checked copy for the
+verified load, comparison, arithmetic and exact-store cases. Native i386
+fixtures check fault ordering and the resulting x87 state. Opt-in API lock
+reports identify the initial holder when it can be attributed. Actual BFBC2
+contention and gameplay performance remain pending.
+
+The per-root seed trial cache reduced warm median time from 5.74 seconds to
+1.80 seconds in an authored eight-candidate batch. The combined pinned layout
+trial still runs against current inputs before publishing verified seeds.
+
 ## Win32 source reconstruction
 
 The separate 98,358-row x86 source index has **14,239 byte-verified function
 bodies**. A bounded BFBC2 startup checkpoint verified behavior for **2,989 of
 2,989 non-null C++ initializer slots** in order. The standalone x86 menu,
 playable level, and whole-game PE identity remain separate open milestones.
+
+The standalone Win32 checkout rebuilt the authored PE fixture byte for byte
+and passed 20 native launches. Its consumer accounted for all 82 indexed
+entries and verified all six graph artifacts from the reconstructed fixture.
+Core CI has a producer-only smoke check in addition to the full compatibility
+workflow. A failed bundle validation leaves its destination available for a
+retry. Hosted standalone CI remains unverified because that checkout has no
+remote.
 
 The Win32 reconstruction batch now verifies the observed resource-loader path
 up to its first allocator call. Two offline replays each matched 162,420
