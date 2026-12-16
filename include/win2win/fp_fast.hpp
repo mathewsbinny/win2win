@@ -220,27 +220,46 @@ constexpr Word f87_route_sign(Word word) noexcept {
     return word;
 }
 
-template<X87RegisterEdit... Edits>
-inline void f87_apply_register_routes(FpState& fp) noexcept {
-    constexpr auto routes=f87_register_route_plan(std::array{Edits...});
-    const auto commit=[&]<std::size_t... Lanes>(std::index_sequence<Lanes...>) {
-        // Capture moved values before writing any destination, including cycles.
-        const std::array incoming{
-            (routes[Lanes].source==Lanes?X87Value{}:f87_value(fp,routes[Lanes].source))...};
-        const auto write_lane=[&]<std::size_t Lane>() {
-            constexpr auto route=routes[Lane];
-            if constexpr(route.source!=Lane) {
-                auto value=incoming[Lane];
-                value.sign_exponent=f87_route_sign<route.sign,0x8000u>(value.sign_exponent);
-                f87_write_value(fp,Lane,value);
-            } else if constexpr(route.sign!=X87Sign::identity) {
-                auto& high_byte=fp.bytes[f87_slot(Lane)+9];
-                high_byte=f87_route_sign<route.sign,0x80u>(high_byte);
-            }
-        };
-        (write_lane.template operator()<Lanes>(),...);
-    };
-    commit(std::make_index_sequence<routes.size()>{});
+template<auto Routes>
+inline constexpr bool x87_routes_move_value=[] {
+    for(unsigned lane=0;lane<Routes.size();++lane) {
+        if(Routes[lane].source!=lane)return true;
+    }
+    return false;
+}();
+
+template<unsigned Touched,std::size_t Lane>
+inline X87Value f87_capture_register_lane(const FpState& fp) noexcept {
+    if constexpr(Touched&(1u<<Lane))return f87_value(fp,Lane);
+    return {};
+}
+
+inline bool f87_captured_value_is_fast(X87Value value) noexcept {
+    const auto exponent=value.sign_exponent&0x7fffu;
+    if(exponent==0)return value.significand==0;
+    return exponent!=0x7fffu && (value.significand>>63);
+}
+
+template<X87LaneRoute Route,std::size_t Lane,bool Captured>
+inline void f87_apply_register_route(FpState& fp,const std::array<X87Value,8>* inputs) noexcept {
+    if constexpr(Route.source!=Lane) {
+        static_assert(Captured);
+        auto value=(*inputs)[Route.source];
+        value.sign_exponent=f87_route_sign<Route.sign,0x8000u>(value.sign_exponent);
+        f87_write_value(fp,Lane,value);
+    } else if constexpr(Route.sign!=X87Sign::identity) {
+        auto& high_byte=fp.bytes[f87_slot(Lane)+9];
+        if constexpr(Captured) {
+            const auto input=std::uint8_t((*inputs)[Lane].sign_exponent>>8);
+            high_byte=f87_route_sign<Route.sign,0x80u>(input);
+        } else high_byte=f87_route_sign<Route.sign,0x80u>(high_byte);
+    }
+}
+
+template<auto Routes,bool Captured,std::size_t... Lanes>
+inline void f87_apply_register_routes(FpState& fp,const std::array<X87Value,8>* inputs,
+                                      std::index_sequence<Lanes...>) noexcept {
+    (f87_apply_register_route<Routes[Lanes],Lanes,Captured>(fp,inputs),...);
 }
 
 } // namespace detail
@@ -256,12 +275,39 @@ inline bool f87_try_register_group(FpState& fp,U32 last_pc,unsigned last_opcode)
     const auto status=fp.get16(2);
     if(status&~fp.get16(0)&0x3fu)return false;
     const auto top=(status>>11)&7u;
-    const auto valid=[&]<unsigned... Slots>(std::integer_sequence<unsigned,Slots...>) {
-        return ((!(touched&(1u<<Slots)) || f87_has_fast_value(fp,top,Slots)) && ...);
-    };
-    if(!valid(std::make_integer_sequence<unsigned,8>{}))return false;
-
-    detail::f87_apply_register_routes<Edits...>(fp);
+    constexpr auto routes=detail::f87_register_route_plan(std::array{Edits...});
+    constexpr auto lanes=std::make_index_sequence<routes.size()>{};
+    if constexpr(detail::x87_routes_move_value<routes>) {
+        // The abridged FXSAVE tag is physical, while the route uses logical lanes.
+        const auto logical_tags=std::rotr(fp.bytes[4],int(top));
+        if((logical_tags&touched)!=touched)return false;
+        // All route sources belong to the touched lanes. Keep the exact
+        // validated values until every check succeeds, then write the routes.
+        const auto st0=detail::f87_capture_register_lane<touched,0>(fp);
+        if(!detail::f87_captured_value_is_fast(st0))return false;
+        const auto st1=detail::f87_capture_register_lane<touched,1>(fp);
+        if(!detail::f87_captured_value_is_fast(st1))return false;
+        const auto st2=detail::f87_capture_register_lane<touched,2>(fp);
+        if(!detail::f87_captured_value_is_fast(st2))return false;
+        const auto st3=detail::f87_capture_register_lane<touched,3>(fp);
+        if(!detail::f87_captured_value_is_fast(st3))return false;
+        const auto st4=detail::f87_capture_register_lane<touched,4>(fp);
+        if(!detail::f87_captured_value_is_fast(st4))return false;
+        const auto st5=detail::f87_capture_register_lane<touched,5>(fp);
+        if(!detail::f87_captured_value_is_fast(st5))return false;
+        const auto st6=detail::f87_capture_register_lane<touched,6>(fp);
+        if(!detail::f87_captured_value_is_fast(st6))return false;
+        const auto st7=detail::f87_capture_register_lane<touched,7>(fp);
+        if(!detail::f87_captured_value_is_fast(st7))return false;
+        const std::array inputs{st0,st1,st2,st3,st4,st5,st6,st7};
+        detail::f87_apply_register_routes<routes,true>(fp,&inputs,lanes);
+    } else {
+        const auto valid=[&]<std::size_t... Slots>(std::index_sequence<Slots...>) {
+            return ((!(touched&(1u<<Slots)) || f87_has_fast_value(fp,top,Slots)) && ...);
+        };
+        if(!valid(lanes))return false;
+        detail::f87_apply_register_routes<routes,false>(fp,nullptr,lanes);
+    }
     fp.put16(2,std::uint16_t(status&~0x0200u));
     fp.put16(6,std::uint16_t(last_opcode&0x7ffu));
     fp.put64(8,last_pc);

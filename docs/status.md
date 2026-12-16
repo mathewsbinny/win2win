@@ -699,6 +699,18 @@ paired median, with the three-operation all-NaN case slower. All 120
 untimed observations matched. Two authored executables shrank by
 512 bytes and three kept the same size.
 
+Groups that move x87 values now validate all touched physical tags
+with one mask check and reuse the exact values loaded for validation.
+The isolated Clang probe for the five-lane exchange went from 20 to
+10 reads of the x87 value fields. In ten paired normal-input runs of
+8 million iterations, elapsed time fell 11.9% for the two-operation
+loop and 18.6% for the five-lane exchange. The sign-only control's
+loaded PE sections matched and its paired median stayed within 1%.
+Both exchange fixture executables shrank by 512 bytes. All 48 short
+comparisons matched, including NaN fallback and pending fault resumes.
+MSVC also emitted fewer x87 state reads in the isolated probe and
+used stack temporaries. The timing results cover Clang.
+
 A register-only multiply trial increased C++ status-only eligibility from
 161 to 162 slices on the same 8,269-instruction sample. The newly eligible
 slice already linked without a language exception handler. Both builds had
