@@ -54,7 +54,7 @@ def verify_producer(original, index, graph, out):
     manifest = bundle / "handoff-manifest.json"
     hashes = {name: digest(graph / name) for name in STREAMS + PROVENANCE}
     pins = bundle / "graph-pins.json"
-    expected_pins = {"directory": "graph", "sha256": {name: hashes[name] for name in STREAMS}}
+    expected_pins = {"directory": "graph", "sha256": hashes}
     expected_files = {f"graph/{name}": value for name, value in hashes.items()}
     expected_files.update({"function-index.json": digest(index), pins.name: digest(pins)})
     expected_manifest = {"schema": "win2win.reconstruction-handoff.v1", "image_sha256": digest(original),
@@ -145,6 +145,8 @@ def verify(tool, original, rebuilt, consumer, out):
     audit = (sys.executable, "-B", consumer / "audit_graph_index.py", "--image", rebuilt)
     run(*audit, "--handoff", bundle, "--out", accounting, "--require-reviewed")
     result = load(accounting / "index-accounting.json")
+    if not result["full_graph_pins"] or result["graph_pins"] != summary["graph_sha256"]:
+        raise ValueError("consumer did not account for the complete pinned graph")
     if not result["indexed_entries"] or result["graph_unadmitted"]:
         raise ValueError("expected every indexed fixture entry in the rebuilt graph")
     if (result["image_sha256"], result["index_sha256"]) != (summary["image_sha256"], summary["index_sha256"]):

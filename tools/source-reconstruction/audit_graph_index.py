@@ -17,7 +17,7 @@ from export_leaf import read_code
 from plan_image import indexed_functions, load_pcs
 from reconstruction_cache import digest
 from reconstruction_coverage import GraphEdges
-from verify_graph_export import compare as verify_export, read_json
+from verify_graph_export import RECORDS, compare as verify_export, read_json
 
 
 HANDOFF_GRAPH_FILES = ("graph-manifest.json", "pcs.u32le", "edges.u32le", "switches.u32le",
@@ -55,12 +55,14 @@ def index_rows(path, image_hash, pe, raw_sha256):
 
 def load_review(path, image_hash, index_hash, graph_hashes, unadmitted):
     if path is None:
-        return {}, None
+        return {}, None, None
     raw = path.read_bytes()
     review = json.loads(raw)
-    identity = (review.get("schema"), review.get("image_sha256"), review.get("index_sha256"),
-                review.get("graph_pins"))
-    if identity != (REVIEW_SCHEMA, image_hash, index_hash, graph_hashes):
+    identity = (review.get("schema"), review.get("image_sha256"), review.get("index_sha256"))
+    legacy_pins = {name: graph_hashes[name] for name in RECORDS}
+    review_pins = review.get("graph_pins")
+    if (identity != (REVIEW_SCHEMA, image_hash, index_hash)
+            or review_pins not in (graph_hashes, legacy_pins)):
         raise ValueError("entry review belongs to a different image, index, or pinned graph")
     evidence_hashes = {}
     reviews = {}
@@ -87,7 +89,7 @@ def load_review(path, image_hash, index_hash, graph_hashes, unadmitted):
             if item["sha256"] != evidence_hashes[reference]:
                 raise ValueError(f"review evidence digest changed: {reference}")
         reviews[entry] = record
-    return reviews, sha256(raw).hexdigest()
+    return reviews, sha256(raw).hexdigest(), review_pins
 
 
 def instruction_at(pe, decoder, entry):
@@ -132,12 +134,14 @@ def audit(image, index, raw_sha256, pins, graph, review, output):
                for item in graph_report["candidate_images"]):
         raise ValueError("indexed image identity does not match the graph export")
     graph_hashes = {name: record["actual"] for name, record in graph_report["streams"].items()}
+    if graph_report["full_graph_pins"]:
+        graph_hashes["graph-manifest.json"] = graph_report["manifest_file"]["actual"]
     functions, index_hash = index_rows(index, image_hash, pe, raw_sha256)
     pcs = load_pcs(graph / "pcs.u32le", graph_hashes["pcs.u32le"])
     positions = {row["preferred_va"]: bisect_left(pcs, row["preferred_va"]) for row in functions}
     unadmitted = {entry for entry, position in positions.items()
                   if position == len(pcs) or pcs[position] != entry}
-    reviews, review_hash = load_review(review, image_hash, index_hash, graph_hashes, unadmitted)
+    reviews, review_hash, review_pins = load_review(review, image_hash, index_hash, graph_hashes, unadmitted)
     edges = GraphEdges(graph / "edges.u32le", graph_hashes["edges.u32le"], unadmitted)
     incoming_edges = edges.incoming_for(unadmitted)
     decoder = Cs(CS_ARCH_X86, CS_MODE_32)
@@ -193,7 +197,9 @@ def audit(image, index, raw_sha256, pins, graph, review, output):
                "open_unreviewed", "open_review_conflict")}
     summary = {"schema": "win2win.graph-index-accounting.v1", "image_sha256": image_hash,
                "index_sha256": index_hash, "graph_pins": graph_hashes,
-               "review_sha256": review_hash, "indexed_entries": len(functions),
+               "full_graph_pins": graph_report["full_graph_pins"],
+               "review_sha256": review_hash, "review_graph_pins": review_pins,
+               "indexed_entries": len(functions),
                "graph_unadmitted": len(unadmitted), "dispositions": counts,
                "all_unadmitted_reviewed": counts["open_unreviewed"] == counts["open_review_conflict"] == 0,
                "open_priorities": dict(sorted(priorities.items())),
@@ -219,10 +225,12 @@ def handoff_inputs(directory, image):
         if not path.resolve(strict=True).is_relative_to(directory) or digest(path) != sha:
             raise ValueError(f"handoff artifact changed or points outside the bundle: {name}")
     pins = directory / "graph-pins.json"
-    if read_json(pins) != {
-        "directory": "graph",
-        "sha256": {name: files[f"graph/{name}"] for name in ("pcs.u32le", "edges.u32le", "switches.u32le")},
-    }:
+    supplied_pins = read_json(pins)
+    full_pins = {"directory": "graph", "sha256": {
+        name: files[f"graph/{name}"] for name in HANDOFF_GRAPH_FILES}}
+    legacy_pins = {"directory": "graph", "sha256": {
+        name: full_pins["sha256"][name] for name in RECORDS}}
+    if supplied_pins not in (full_pins, legacy_pins):
         raise ValueError("graph pins disagree with the handoff manifest")
     return directory / "function-index.json", pins, directory / "graph"
 

@@ -67,7 +67,7 @@ def write_bundle(image: Path, index: Path, graph: Path, out: Path) -> dict:
 
     pins = out / 'graph-pins.json'
     write_json_atomic(pins, {'directory': 'graph',
-                             'sha256': {name: files[f'graph/{name}'] for name in STREAM_WIDTHS}})
+                             'sha256': {name: files[f'graph/{name}'] for name in GRAPH_FILES}})
     files[pins.name] = file_sha256(pins)
     receipt = {'schema': 'win2win.reconstruction-handoff.v1', 'image_sha256': image_hash, 'files': files}
     write_json_atomic(out / 'handoff-manifest.json', receipt)

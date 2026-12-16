@@ -310,5 +310,9 @@ object keyed by `graph-manifest.json`, `pcs.u32le`, `edges.u32le`,
 `switches.u32le`, `ingress.u32le`, and `ingress-provenance.u32le`.
 Take those digests from the accepted reference. Full verification checks
 the manifest bytes, all five streams, and the ingress metadata. Older
-three-stream pins still work and report `full_graph_pins: false`.
+three-stream pins still work and report `full_graph_pins: false`. New
+portable handoffs write all six digests into `graph-pins.json`. Use a
+consumer with full graph pin support for these handoffs. An existing
+entry review can still accompany a full handoff when its historical
+three digests match. Accounting reports retain the review's own pin set.
 Ordered prefix coverage and independent behavior coverage are reported separately.
