@@ -107,6 +107,9 @@ add_library(win2win_compiler_objects OBJECT
   src/indirect_batch.cpp
   src/lift.cpp
   src/lift_llvm_registers.cpp
+  src/lift_llvm_register_memory.cpp
+  src/lift_llvm_register_module.cpp
+  src/lift_llvm_register_simd.cpp
   src/lift_fp.cpp
   src/lift_x87.cpp
   src/lift_sse_move.cpp
