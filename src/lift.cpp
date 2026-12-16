@@ -422,6 +422,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         throw std::runtime_error("--experimental-llvm-fold-defined-null requires --experimental-llvm-register-runs");
     if(project_options.llvm_mixed_register_runs && !project_options.llvm_register_runs)
         throw std::runtime_error("--experimental-llvm-mixed-register-runs requires --experimental-llvm-register-runs");
+    if(project_options.llvm_packed_memory_runs && !project_options.llvm_memory_moves)
+        throw std::runtime_error("--experimental-llvm-packed-memory-runs requires --experimental-llvm-memory-moves");
     if(project_options.llvm_terminal_calls && !project_options.llvm_memory_moves)
         throw std::runtime_error("--experimental-llvm-terminal-calls requires --experimental-llvm-memory-moves");
     if(project_options.llvm_terminal_returns && !project_options.llvm_memory_moves)
@@ -912,6 +914,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     std::size_t llvm_straight_groups=0,llvm_mixed_register_groups=0,llvm_branch_groups=0,llvm_memory_moves=0;
     std::size_t llvm_narrow_memory_moves=0;
     std::size_t llvm_sse_memory_moves=0,llvm_packed_sse_memory_moves=0,llvm_unaligned_sse_memory_moves=0;
+    std::size_t llvm_packed_sse_memory_groups=0,llvm_packed_sse_memory_group_sites=0;
+    std::size_t llvm_unaligned_sse_memory_group_sites=0;
     std::size_t llvm_memory_groups=0,llvm_mixed_memory_groups=0,llvm_cross_block_memory_groups=0;
     std::size_t llvm_terminal_returns=0,llvm_terminal_jcc=0,llvm_terminal_calls=0,llvm_terminal_jumps=0;
     std::size_t llvm_terminal_register_jcc=0,llvm_mixed_terminal_register_jcc=0;
@@ -1329,21 +1333,26 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         if(!has_access)return;
         const auto symbol="wr_llvm_memory_run_"+label_name(first.pc);
         const auto inputs=std::span(instructions).first(available);
-        auto emission=lift_llvm_registers::emit_memory_run(symbol,inputs,cross_block_at);
+        const bool allow_packed=project_options.llvm_packed_memory_runs;
+        auto emission=lift_llvm_registers::emit_memory_run(symbol,inputs,cross_block_at,allow_packed);
         if(emission && emission->instruction_count>cross_block_at && !emission->fallthrough_uses_address) {
             // The successor keeps its original entry. Avoid duplicating its
             // memory code if that entry can lower every instruction in the tail.
             const auto tail=inputs.subspan(cross_block_at,emission->instruction_count-cross_block_at);
-            const auto standalone=lift_llvm_registers::emit_memory_run(symbol,tail,tail.size());
+            const auto standalone=lift_llvm_registers::emit_memory_run(symbol,tail,tail.size(),allow_packed);
             if((standalone && standalone->instruction_count==tail.size()) ||
                (tail.size()==1 && lift_llvm_registers::emit_memory_move(symbol,*tail.front()))) {
-                auto prefix=lift_llvm_registers::emit_memory_run(symbol,inputs.first(cross_block_at),cross_block_at);
+                auto prefix=lift_llvm_registers::emit_memory_run(symbol,inputs.first(cross_block_at),
+                                                               cross_block_at,allow_packed);
                 if(prefix && prefix->instruction_count==cross_block_at)emission=std::move(prefix);
                 else if(cross_block_at==1 && lift_llvm_registers::emit_memory_move(symbol,*inputs.front()))return;
             }
         }
         if(!emission)return;
         ++llvm_memory_groups;
+        llvm_packed_sse_memory_groups+=emission->packed_sse_count!=0;
+        llvm_packed_sse_memory_group_sites+=emission->packed_sse_count;
+        llvm_unaligned_sse_memory_group_sites+=emission->unaligned_sse_count;
         llvm_scalar_memory_alu+=emission->scalar_memory_alu_count;
         llvm_scalar_memory_alu_writes+=emission->scalar_memory_alu_writes;
         llvm_stack_ops+=emission->stack_count;
@@ -1775,6 +1784,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             const auto sse_moves_before=llvm_sse_memory_moves;
             const auto packed_sse_moves_before=llvm_packed_sse_memory_moves;
             const auto unaligned_sse_moves_before=llvm_unaligned_sse_memory_moves;
+            const auto packed_sse_sites_before=llvm_packed_sse_memory_group_sites;
+            const auto unaligned_sse_sites_before=llvm_unaligned_sse_memory_group_sites;
             std::set<std::string> group_decls;
             std::set<Address> direct_callees;
             bool need_cpuid=false,need_fast_x87=false;
@@ -1936,8 +1947,10 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                     llvm_narrow_memory_alu_groups!=narrow_alu_groups_before;
                 const bool uses_sse_memory=llvm_sse_memory_moves!=sse_moves_before;
                 const bool uses_stack_memory=llvm_stack_ops!=stack_ops_before;
-                const bool uses_packed_sse_memory=llvm_packed_sse_memory_moves!=packed_sse_moves_before;
-                const bool uses_unaligned_sse_memory=llvm_unaligned_sse_memory_moves!=unaligned_sse_moves_before;
+                const bool uses_packed_sse_memory=llvm_packed_sse_memory_moves!=packed_sse_moves_before ||
+                    llvm_packed_sse_memory_group_sites!=packed_sse_sites_before;
+                const bool uses_unaligned_sse_memory=llvm_unaligned_sse_memory_moves!=unaligned_sse_moves_before ||
+                    llvm_unaligned_sse_memory_group_sites!=unaligned_sse_sites_before;
                 local_header<<llvm_bridge_header(uses_llvm_memory,uses_narrow_memory,uses_sse_memory,
                                                  uses_packed_sse_memory,uses_unaligned_sse_memory,uses_stack_memory)
                             <<llvm_register_declarations.view();
@@ -1958,11 +1971,13 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             std::string header="#pragma once\n";
             const bool uses_memory=llvm_memory_moves!=0 || llvm_memory_groups!=0;
             const bool uses_narrow_memory=llvm_narrow_memory_moves!=0 || llvm_narrow_memory_alu_groups!=0;
+            const bool uses_packed_sse_memory=llvm_packed_sse_memory_moves!=0 || llvm_packed_sse_memory_group_sites!=0;
+            const bool uses_unaligned_sse_memory=llvm_unaligned_sse_memory_moves!=0 || llvm_unaligned_sse_memory_group_sites!=0;
             header+=llvm_bridge_header(uses_memory,uses_narrow_memory,llvm_sse_memory_moves!=0,
-                                       llvm_packed_sse_memory_moves!=0,llvm_unaligned_sse_memory_moves!=0,llvm_stack_ops!=0);
+                                       uses_packed_sse_memory,uses_unaligned_sse_memory,llvm_stack_ops!=0);
             files["llvm_register_runs.hpp"]=header+llvm_register_declarations.str();
             append_llvm_module("llvm_register_runs",uses_memory,uses_narrow_memory,
-                               llvm_sse_memory_moves!=0,llvm_packed_sse_memory_moves!=0,llvm_unaligned_sse_memory_moves!=0,llvm_stack_ops!=0);
+                               llvm_sse_memory_moves!=0,uses_packed_sse_memory,uses_unaligned_sse_memory,llvm_stack_ops!=0);
         }
         dispatch<<"#include \"functions.hpp\"\n";
         if(!fn_insns.empty()) {
@@ -2506,6 +2521,10 @@ endif()
                     <<",\"scalar_memory_alu\":"<<llvm_scalar_memory_alu
                     <<",\"scalar_memory_alu_writes\":"<<llvm_scalar_memory_alu_writes
                     <<",\"stack_ops\":"<<llvm_stack_ops;
+        if(project_options.llvm_packed_memory_runs)
+            manifest<<",\"packed_sse_memory_groups\":"<<llvm_packed_sse_memory_groups
+                    <<",\"packed_sse_memory_group_sites\":"<<llvm_packed_sse_memory_group_sites
+                    <<",\"unaligned_sse_memory_group_sites\":"<<llvm_unaligned_sse_memory_group_sites;
         if(project_options.llvm_terminal_calls)
             manifest<<",\"terminal_calls\":"<<llvm_terminal_calls;
         if(project_options.llvm_terminal_returns)

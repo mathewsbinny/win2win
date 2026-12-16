@@ -522,6 +522,10 @@ int main(int argc,char** argv) {
                 if(command!="project")throw std::runtime_error("--experimental-llvm-memory-moves requires project");
                 project_options.llvm_memory_moves=true;continue;
             }
+            if(arg=="--experimental-llvm-packed-memory-runs"){
+                if(command!="project")throw std::runtime_error("--experimental-llvm-packed-memory-runs requires project");
+                project_options.llvm_packed_memory_runs=true;continue;
+            }
             if(arg=="--experimental-llvm-terminal-calls"){
                 if(command!="project")throw std::runtime_error("--experimental-llvm-terminal-calls requires project");
                 project_options.llvm_terminal_calls=true;continue;

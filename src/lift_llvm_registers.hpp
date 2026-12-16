@@ -106,11 +106,13 @@ struct MemoryRunEmission : Emission {
     MemoryRunExit exit{};
     // One-based index shared by every fault exit, when there is only one.
     std::optional<std::size_t> single_fault_ordinal;
+    std::size_t packed_sse_count{};
+    std::size_t unaligned_sse_count{};
 };
 
 // The generated function returns zero on success or a one-based fault index.
 std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
                                                 std::span<const Instruction* const> instructions,
-                                                std::size_t fallthrough_at);
+                                                std::size_t fallthrough_at,bool allow_packed);
 
 } // namespace wr::lift_llvm_registers

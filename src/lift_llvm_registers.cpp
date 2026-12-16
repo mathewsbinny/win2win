@@ -860,6 +860,11 @@ std::optional<lift_sse_move::Operation> flat_sse_memory(const Instruction& instr
     return std::nullopt;
 }
 
+bool supports_packed_memory_run(ZydisMnemonic mnemonic) {
+    return mnemonic==ZYDIS_MNEMONIC_MOVAPS || mnemonic==ZYDIS_MNEMONIC_MOVUPS ||
+           mnemonic==ZYDIS_MNEMONIC_MOVDQA || mnemonic==ZYDIS_MNEMONIC_MOVDQU;
+}
+
 void emit_memory_status(Run& run,const std::string& failed,std::size_t index,std::string_view phase={}) {
     const auto ordinal=index+1;
     if(!run.first_fault_ordinal)run.first_fault_ordinal=ordinal;
@@ -1098,13 +1103,16 @@ std::optional<TerminalBranchTest> terminal_branch_test(const lift_instruction::B
 
 std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
                                                 std::span<const Instruction* const> instructions,
-                                                std::size_t fallthrough_at) {
+                                                std::size_t fallthrough_at,bool allow_packed) {
     Run run;
     std::size_t count=0,memory_count=0,scalar_memory_alu_count=0,scalar_memory_alu_writes=0,stack_count=0;
+    std::size_t packed_sse_count=0,unaligned_sse_count=0;
     bool uses_narrow_alu_load=false,fallthrough_uses_address=false;
-    std::string next_eip;
+    std::string next_eip,packed_value;
     auto exit=MemoryRunExit::sequential;
     for(const auto* instruction:instructions) {
+        // A packed run must stay within the entry's own block.
+        if(count==fallthrough_at && packed_sse_count)break;
         const bool carries_stack_pointer=count==fallthrough_at && run.changed[ESP];
         if(count==fallthrough_at)
             fallthrough_uses_address=instruction->decoded.mnemonic!=ZYDIS_MNEMONIC_LEA &&
@@ -1171,17 +1179,40 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
             break;
         }
         if(instruction->flow!=Flow::normal)break;
-        // Keep packed accesses in standalone cases. A packed load directly
-        // commits all lanes only after success, without changing grouped state.
-        if(const auto movss=flat_sse_memory(*instruction,false)) {
+        const bool packed_fit=allow_packed && count<fallthrough_at &&
+                              supports_packed_memory_run(instruction->decoded.mnemonic);
+        if(const auto sse=flat_sse_memory(*instruction,packed_fit)) {
+            if(sse->kind!=lift_sse_move::Kind::scalar_single) {
+                const auto* load=std::get_if<lift_sse_move::MemoryLoad>(&sse->operands);
+                const auto* store=std::get_if<lift_sse_move::MemoryStore>(&sse->operands);
+                const auto address=run.effective_address(load?load->source:store->destination);
+                // The bridge sees a local vector. A failed load cannot modify the
+                // architectural destination or overwrite a cached prefix value.
+                if(packed_value.empty())packed_value=run.value("alloca <4 x i32>, align 16");
+                if(store) {
+                    const auto& value=run.read_xmm(store->source);
+                    run.ir<<"  store <4 x i32> "<<value<<", ptr "<<packed_value<<", align 16\n";
+                }
+                const auto bridge=lift_sse_move::packed_memory_bridge(sse->kind,load!=nullptr);
+                const auto status=run.value("call i32 @"+std::string(bridge)+
+                    "(ptr %memory, i32 "+address+", ptr "+packed_value+")");
+                emit_memory_status(run,run.value("icmp ne i32 "+status+", 0"),count++);
+                ++memory_count;
+                ++packed_sse_count;
+                unaligned_sse_count+=sse->kind==lift_sse_move::Kind::packed;
+                // A successful store may advance the executable epoch.
+                if(store)break;
+                run.write_xmm(load->destination,run.value("load <4 x i32>, ptr "+packed_value+", align 16"));
+                continue;
+            }
             ++memory_count;
-            if(const auto* load=std::get_if<lift_sse_move::MemoryLoad>(&movss->operands)) {
+            if(const auto* load=std::get_if<lift_sse_move::MemoryLoad>(&sse->operands)) {
                 const auto result=run.load_sse(load->source);
                 emit_memory_status(run,run.value("icmp uge i64 "+result+", 4294967296"),count++);
                 run.write_loaded_xmm(load->destination,result);
                 continue;
             }
-            const auto& store=std::get<lift_sse_move::MemoryStore>(movss->operands);
+            const auto& store=std::get<lift_sse_move::MemoryStore>(sse->operands);
             const auto status=run.store_sse(store.destination,store.source);
             emit_memory_status(run,run.value("icmp ne i32 "+status+", 0"),count++);
             break;
@@ -1275,7 +1306,7 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
                                                      false,eip_parameter),
                              count,memory_count,scalar_memory_alu_count,scalar_memory_alu_writes,
                              stack_count,uses_narrow_alu_load,fallthrough_uses_address,exit,
-                             single_fault_ordinal};
+                             single_fault_ordinal,packed_sse_count,unaligned_sse_count};
 }
 
 namespace {

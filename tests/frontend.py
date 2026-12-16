@@ -3628,6 +3628,37 @@ class Frontend(unittest.TestCase):
         self.assertEqual(manifest['llvm_register_runs']['packed_sse_memory_moves'], 7)
         self.assertEqual(manifest['llvm_register_runs']['unaligned_sse_memory_moves'], 4)
 
+    def test_llvm_packed_sse_memory_run_publishes_exact_fault_prefix(self):
+        # MOVAPS XMM0,XMM2; aligned load to XMM0; XORPS; unaligned store; INC; RET.
+        code = bytes.fromhex('0f28c2 0f2801 0f57c1 0f1102 40 c3')
+        image = make_pe(code)
+        baseline = self.path / 'llvm_packed_memory_standalone'
+        candidate = self.path / 'llvm_packed_memory_run'
+        flags = ('--entry-only', '--function-lift', '--fast-codegen',
+                 '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves')
+        self.invoke('project', image, baseline, *flags)
+        self.invoke('project', image, candidate, *flags, '--experimental-llvm-packed-memory-runs')
+        manifest = json.loads((candidate / 'manifest.json').read_bytes())
+        before = json.loads((baseline / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['llvm_register_runs']['packed_sse_memory_groups'], 1)
+        self.assertEqual(manifest['instruction_map_sha256'], before['instruction_map_sha256'])
+        self.assertEqual((candidate / 'dispatch.cpp').read_bytes(), (baseline / 'dispatch.cpp').read_bytes())
+        ir = (candidate / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        group = ir.split('define i32 @wr_llvm_memory_run_L_401000(', 1)[1].split('\n}', 1)[0]
+        self.assertIn('call i32 @wr_llvm_sse_load_aligned128', group)
+        self.assertIn('call i32 @wr_llvm_sse_store_unaligned128', group)
+        self.assertEqual(group.count('alloca <4 x i32>, align 16'), 1)
+        self.assertRegex(group, r'access\.2:\n  %v[0-9]+ = load <4 x i32>, ptr %v[0-9]+, align 16')
+        self.assertIn('ret i32 2', group)
+        self.assertIn('ret i32 4', group)
+        self.assertIn('xor <4 x i32>', group)
+        self.assertNotIn('llvm.ctpop', group)  # INC comes after a potentially code-writing store.
+        cpp = (candidate / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('pcs[]={0x401000u,0x401003u,0x401006u,0x401009u}', cpp)
+        self.assertIn('budget+=4u-fault;', cpp)
+        for pc in ('401003', '401006', '401009', '40100c'):
+            self.assertIn(f'case 0x{pc}u:', cpp)
+
     def test_llvm_memory_run_keeps_register_and_flag_prefix(self):
         # mov eax,[ecx]; add eax,1; mov ebx,[eax]; mov [edx],ebx; ret
         image = make_pe(bytes.fromhex('8b01 83c001 8b18 891a c3'))

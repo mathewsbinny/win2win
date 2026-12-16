@@ -536,6 +536,16 @@ Flat aligned 128-bit `MOVAPS`, `MOVAPD`, and `MOVDQA` memory operations use
 individual LLVM instruction cases. These check SSE alignment before access
 permissions and publish all 128 XMM bits only after a successful load.
 The manifest counts them under `packed_sse_memory_moves`.
+
+With LLVM memory moves enabled, add
+`--experimental-llvm-packed-memory-runs` to group eligible flat
+`MOVAPS`, `MOVUPS`, `MOVDQA`, and `MOVDQU` within a basic block. The
+existing checked bridges load into a local vector and commit the
+destination only after success. A store ends the group so the next
+instruction checks the code epoch. The manifest reports group count
+under `packed_sse_memory_groups` and the included packed moves under
+`packed_sse_memory_group_sites`.
+
 Memory moves and supported register operations can share one guarded LLVM
 run. A fault publishes the completed prefix, including its register and
 flag updates, and refunds budget for instructions that did not run. The

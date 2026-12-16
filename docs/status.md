@@ -172,6 +172,25 @@ medians were 11.37 and 11.44 seconds. The linked executable grew by
 and 21.55 ms with overlapping ranges, and memory-prefix medians were
 28.03 and 21.24 ms over ten matched pairs with identical guest state.
 
+Opt-in packed SSE memory runs reuse the existing aligned and
+unaligned bridges within one basic block. The pinned sample emitted
+30 groups containing 75 packed operations and gained 10 exact LLVM
+sites, reaching 35,742 of 45,964. It lost no LLVM sites. Dispatch, the
+instruction map and all six full graph pins matched. With the group
+option off, all 865 files matched, including the exact PC stream.
+Generated C++ and headers shrank by 4,322 bytes while LLVM IR grew
+by 38,826 bytes. All 150 authored executions matched across three
+runners and two slice modes. Cases include alignment and cross-page
+faults, a cached XMM value before a fault, and a store overwriting the
+immediately following guest instruction. All 22 Verification Mode
+tests passed.
+
+Across ten paired authored runs of 8 million iterations, grouping
+reduced paired median elapsed time by 14.0% for a checked load,
+PXOR and store, and by 17.0% for two consecutive checked loads, PXOR
+and store. The linked fixture sizes were unchanged and 512 bytes
+smaller, respectively. Guest state matched in every pair.
+
 The separate terminal-call option can end an LLVM group with a checked
 near call and reuse the normal C++ continuation. The BFBC2 and Bink
 sample gained 853 LLVM sites, including 512 direct calls, reaching 33,584
