@@ -1,15 +1,42 @@
 #pragma once
 
 #include "win2win/core.hpp"
+#include <compare>
 
 namespace wr::lift_instruction { struct BranchCondition; }
 
 namespace wr::lift_llvm_registers {
 
+enum class ReturnType { none, i32 };
+enum class PointerSlot { regs, memory, flags, defined, next_eip, xmm };
+
+struct PointerParameter {
+    PointerSlot slot{};
+    unsigned alignment{};
+    bool noalias{}, nonnull{};
+    auto operator<=>(const PointerParameter&) const = default;
+};
+
+struct Signature {
+    ReturnType result{};
+    std::array<PointerParameter,6> parameters{};
+    std::size_t parameter_count{};
+    auto operator<=>(const Signature&) const = default;
+};
+
+struct Definition {
+    std::string symbol;
+    Signature signature;
+    std::string body;
+};
+
 struct Emission {
-    std::string ir;
+    Definition definition;
     bool uses_xmm{};
 };
+
+std::string render_module(std::span<const Definition> definitions, bool exact_aliases,
+                          std::size_t& alias_count);
 struct RegisterRunEmission : Emission {
     std::size_t instruction_count{};
 };

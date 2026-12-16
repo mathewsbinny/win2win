@@ -2900,6 +2900,52 @@ class Frontend(unittest.TestCase):
         self.assertIn('or i1', ir)
         self.assertIn('icmp ult i32', ir)
 
+    def test_experimental_llvm_exact_aliases_preserve_shards_and_refresh(self):
+        duplicate = bytes.fromhex('b801000000 83c002 c3')
+        different = bytes.fromhex('b801000000 83c003 c3')
+        code = duplicate.ljust(0x40, b'\xcc') + duplicate
+        code = code.ljust(0x80, b'\xcc') + different
+        code = code.ljust(0xc0, b'\xcc') + duplicate
+        image = make_pe(code.ljust(0x20000, b'\xcc') + duplicate)
+        baseline = self.path / 'llvm_alias_control'
+        project = self.path / 'llvm_aliases'
+        flags = ('--entry-only', '--function-lift', '--fast-codegen', '--incremental-layout',
+                 '--incremental-range-kib', '4', '--seed', '0x401040', '--seed', '0x401080',
+                 '--seed', '0x421000')
+        llvm = '--experimental-llvm-register-runs'
+        aliases = '--experimental-llvm-exact-aliases'
+        error = self.invoke('project', image, project, *flags, aliases, expected=1)
+        self.assertIn('--experimental-llvm-exact-aliases requires --experimental-llvm-register-runs',
+                      error.stderr)
+        self.invoke('project', image, baseline, *flags, llvm)
+        self.invoke('project', image, project, *flags, llvm, aliases)
+        original_manifest = json.loads((baseline / 'manifest.json').read_bytes())
+        manifest = json.loads((project / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['llvm_register_runs'].pop('exact_body_aliases'), 1)
+        self.assertEqual(manifest, original_manifest)
+        for source in baseline.iterdir():
+            if source.suffix in ('.cpp', '.hpp') or source.name in ('llvm-backend-coverage.json', 'CMakeLists.txt'):
+                self.assertEqual((project / source.name).read_bytes(), source.read_bytes(), source.name)
+
+        same_shard = project / 'llvm_range_32.ll'
+        other_shard = project / 'llvm_range_33.ll'
+        original = same_shard.read_bytes()
+        untouched = (other_shard.read_bytes(), other_shard.stat().st_mtime_ns)
+        self.assertIn(b'@wr_llvm_run_L_401040 = alias void (ptr, ptr, ptr), ptr @wr_llvm_run_L_401000',
+                      original)
+        self.assertIn(b'define void @wr_llvm_run_L_401080(', original)
+        self.assertIn(b'define void @wr_llvm_run_L_421000(', untouched[0])
+        self.assertEqual(untouched[0], (baseline / other_shard.name).read_bytes())
+
+        refresh = (*flags, llvm, aliases, '--refresh-project')
+        self.invoke('project', image, project, *refresh, '--seed', '0x4010c0')
+        self.assertIn(b'@wr_llvm_run_L_4010c0 = alias void (ptr, ptr, ptr), ptr @wr_llvm_run_L_401000',
+                      same_shard.read_bytes())
+        self.assertEqual((other_shard.read_bytes(), other_shard.stat().st_mtime_ns), untouched)
+        self.invoke('project', image, project, *refresh)
+        self.assertEqual(same_shard.read_bytes(), original)
+        self.assertEqual((other_shard.read_bytes(), other_shard.stat().st_mtime_ns), untouched)
+
     def test_incremental_refresh_updates_and_removes_llvm_artifacts(self):
         code = bytes.fromhex('b801000000 83c002 c3').ljust(0x4000, b'\xcc')
         code += bytes.fromhex('b803000000 83c004 c3')

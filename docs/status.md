@@ -345,8 +345,9 @@ instructions and made four API calls with zero interpreter fallback.
 The sample already links with `/OPT:ICF`. Authored probes confirmed that
 LLD folds identical IR functions from separate objects, including functions
 that call the same native bridge. Explicit function sections and COMDAT
-produced the same folded addresses. A scratch prototype replaced 4,288
-exact duplicate definitions with aliases within their original shards.
+produced the same folded addresses. The opt-in
+`--experimental-llvm-exact-aliases` option replaced 4,288 exact duplicate
+definitions with aliases within their original shards.
 That reduced LLVM IR from 25,592,283 to 21,274,080 bytes and preserved all
 369 generated C++ files. The authored native probe preserved success and
 fault behavior and every public entry name. The aliases share native
@@ -355,8 +356,21 @@ canonical symbol.
 For the five shards with the largest IR reductions, three alternating
 compile-only trials per variant gave aggregate medians of 15.66 and
 12.33 seconds. Combined COFF object size fell from 2,638,446 to
-2,111,020 bytes, with all 10,167 LLVM entry names preserved. The prototype
-still needs a matched full-sample relink and differential qualification.
+2,111,020 bytes, with all 10,167 LLVM entry names preserved.
+
+With all 121 IR objects rebuilt and the same C++ and runtime objects
+cached, two alternating trials per variant gave rebuild-and-relink
+medians of 13.57 and 10.89 seconds. Combined IR object size fell from
+4,243,274 to 3,515,387 bytes. The linked executable measured 24,145,408
+bytes in every trial.
+
+The integrated emitter reproduced the benchmark IR and kept the pinned
+sample's generated C++, dispatcher, and LLVM coverage hash. With the
+option omitted, all generated files matched the previous compiler byte
+for byte. Both native versions matched Unicorn on 51 authored cases
+covering checked read and write faults, branch and interior resumes,
+and budget stops. Linker maps confirmed seven fixture aliases with
+identical code folding disabled.
 
 The existing Clang compact-code option reduced the sample executable to
 8,667,648 bytes. All 104 cached runtime objects and libraries matched.

@@ -468,6 +468,14 @@ same slice. Build the project with the `windows-clang` preset. Set
 project using C++ throughout. Other instructions and interrupted runs use
 the generated C++ path.
 
+Add `--experimental-llvm-exact-aliases` alongside
+`--experimental-llvm-register-runs` to share identical definitions within
+each emitted LLVM shard. Win2Win preserves guest instruction addresses,
+dispatch, and public LLVM names. The project manifest reports the number
+of aliases in `llvm_register_runs.exact_body_aliases`. Aliases share a
+native address, so a host profiler can attribute identical bodies to the
+first symbol emitted in that shard.
+
 Fast function lifting can omit flag updates across a local branch when every
 path through the guarded region overwrites those flags before any read.
 The proof follows a bounded number of intervening instructions and

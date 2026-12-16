@@ -8,6 +8,7 @@
 #include "project_output.hpp"
 #include <bit>
 #include <cctype>
+#include <iterator>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -404,6 +405,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                   const EmitProjectOptions& project_options) {
     if(project_options.deferred_cpp_stack && (!project_options.function_lift || !project_options.fast_codegen))
         throw std::runtime_error("--experimental-deferred-cpp-stack requires --function-lift and --fast-codegen");
+    if(project_options.llvm_exact_aliases && !project_options.llvm_register_runs)
+        throw std::runtime_error("--experimental-llvm-exact-aliases requires --experimental-llvm-register-runs");
     if(project_options.llvm_mixed_register_runs && !project_options.llvm_register_runs)
         throw std::runtime_error("--experimental-llvm-mixed-register-runs requires --experimental-llvm-register-runs");
     if(project_options.llvm_terminal_calls && !project_options.llvm_memory_moves)
@@ -820,9 +823,10 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         out<<"s.eip="<<number(last.next)<<";last_pc="<<number(last.pc)<<";completed+="<<count<<"u;"
            <<"if(completed==limit)return;"<<(contains(last.next)?"goto "+label_name(last.next)+";":"return;")<<"}\n";
     };
-    std::ostringstream llvm_register_runs,llvm_register_declarations;
+    std::ostringstream llvm_register_declarations;
+    std::vector<lift_llvm_registers::Definition> llvm_register_runs;
     struct LlvmModule {
-        std::string body;
+        std::vector<lift_llvm_registers::Definition> definitions;
         bool uses_memory{};
         bool uses_narrow_memory{};
         bool uses_sse_memory{};
@@ -831,6 +835,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         bool uses_stack_memory{};
     };
     std::map<std::string,LlvmModule> llvm_modules;
+    std::size_t llvm_exact_alias_count=0;
     std::size_t llvm_straight_groups=0,llvm_mixed_register_groups=0,llvm_branch_groups=0,llvm_memory_moves=0;
     std::size_t llvm_narrow_memory_moves=0;
     std::size_t llvm_sse_memory_moves=0,llvm_packed_sse_memory_moves=0,llvm_unaligned_sse_memory_moves=0;
@@ -873,16 +878,17 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     const auto append_llvm_module=[&](std::string stem,bool uses_memory,bool uses_narrow_memory,bool uses_sse_memory,
                                       bool uses_packed_sse_memory,bool uses_unaligned_sse_memory,
                                       bool uses_stack_memory) {
-        if(llvm_register_runs.tellp()<=0)return;
+        if(llvm_register_runs.empty())return;
         auto& module=llvm_modules[std::move(stem)];
-        module.body+=llvm_register_runs.view();
+        module.definitions.insert(module.definitions.end(),std::make_move_iterator(llvm_register_runs.begin()),
+                                  std::make_move_iterator(llvm_register_runs.end()));
         module.uses_memory|=uses_memory;
         module.uses_narrow_memory|=uses_narrow_memory;
         module.uses_sse_memory|=uses_sse_memory;
         module.uses_packed_sse_memory|=uses_packed_sse_memory;
         module.uses_unaligned_sse_memory|=uses_unaligned_sse_memory;
         module.uses_stack_memory|=uses_stack_memory;
-        llvm_register_runs.str({});
+        llvm_register_runs.clear();
     };
     const auto xmm_parameter=[](bool uses_xmm){return uses_xmm?",std::uint8_t*":"";};
     const auto xmm_argument=[](bool uses_xmm){return uses_xmm?",s.fp.bytes.data()+wr::xmm_offset(0)":"";};
@@ -896,11 +902,11 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         bool emitted=false,mixed=false;
         for(std::size_t offset=0;offset<inputs.size();) {
             const auto symbol="wr_llvm_run_"+label_name(inputs[offset]->address);
-            const auto ir=lift_llvm_registers::emit_register_prefix(symbol,inputs.subspan(offset));
+            auto ir=lift_llvm_registers::emit_register_prefix(symbol,inputs.subspan(offset));
             if(!project_options.llvm_mixed_register_runs && (!ir || ir->instruction_count!=inputs.size()))
                 return false;
             if(ir) {
-                llvm_register_runs<<ir->ir;
+                llvm_register_runs.push_back(std::move(ir->definition));
                 ++llvm_straight_groups;
                 for(const auto* instruction:inputs.subspan(offset,ir->instruction_count))
                     llvm_instruction_sites.push_back(instruction->address);
@@ -1078,10 +1084,10 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             return result;
         };
         const auto symbol="wr_llvm_branch_"+label_name(compare.address);
-        const auto ir=lift_llvm_registers::emit_branch(symbol,compare,condition,
+        auto ir=lift_llvm_registers::emit_branch(symbol,compare,condition,
                                                       instructions(taken),instructions(fallthrough));
         if(!ir)return false;
-        llvm_register_runs<<ir->ir;
+        llvm_register_runs.push_back(std::move(ir->definition));
         ++llvm_branch_groups;
         llvm_instruction_sites.push_back(compare.address);
         llvm_instruction_sites.push_back(compare.next());
@@ -1214,7 +1220,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         llvm_terminal_jcc+=emission->exit==MemoryRunExit::conditional;
         llvm_terminal_calls+=emission->exit==MemoryRunExit::direct_call;
         const bool dynamic_eip=emission->exit==MemoryRunExit::near_return || emission->exit==MemoryRunExit::conditional;
-        llvm_register_runs<<emission->ir;
+        llvm_register_runs.push_back(std::move(emission->definition));
         llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol
                                   <<"(wr::U32*,const wr::FlatMem*,wr::U32*,wr::U32*";
         if(dynamic_eip)llvm_register_declarations<<",wr::U32*";
@@ -1259,7 +1265,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         if(!project_options.llvm_memory_moves || pi.unsupported || !pi.may_fault || pi.needs_full_cpu)
             return false;
         const auto symbol="wr_llvm_move_"+label_name(pi.pc);
-        const auto emission=lift_llvm_registers::emit_memory_move(symbol,graph.instructions.at(pi.pc));
+        auto emission=lift_llvm_registers::emit_memory_move(symbol,graph.instructions.at(pi.pc));
         if(!emission)return false;
         ++llvm_memory_moves;
         llvm_narrow_memory_moves+=emission->narrow;
@@ -1271,7 +1277,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         // its first instruction when the group guard cannot run it.
         const bool grouped=llvm_memory_group_sites.contains(pi.pc);
         if(!grouped) {
-            llvm_register_runs<<emission->ir;
+            llvm_register_runs.push_back(std::move(emission->definition));
             llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol<<"(wr::U32*,const wr::FlatMem*"
                                       <<xmm_parameter(emission->uses_xmm)<<");\n";
             out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\nif("<<symbol
@@ -1945,7 +1951,8 @@ endif()
             if(module.uses_stack_memory)ir+=
                 "declare i64 @wr_llvm_stack_load(ptr, i32, i32) nounwind\n"
                 "declare i32 @wr_llvm_stack_store(ptr, i32, i32, i32) nounwind\n";
-            ir+=module.body;
+            ir+=lift_llvm_registers::render_module(module.definitions,project_options.llvm_exact_aliases,
+                                                   llvm_exact_alias_count);
             files[stem+".ll"]=std::move(ir);
             cmake<<" \""<<stem<<"\"";
         }
@@ -2245,6 +2252,8 @@ endif()
             manifest<<",\"terminal_returns\":"<<llvm_terminal_returns;
         if(project_options.llvm_terminal_jcc)
             manifest<<",\"terminal_jcc\":"<<llvm_terminal_jcc;
+        if(project_options.llvm_exact_aliases)
+            manifest<<",\"exact_body_aliases\":"<<llvm_exact_alias_count;
         manifest<<",\"instruction_sites\":"
                 <<llvm_instruction_sites.size()<<'}';
     }

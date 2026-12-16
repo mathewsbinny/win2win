@@ -154,6 +154,7 @@ struct EmitProjectOptions {
     bool refresh_project{false};
     bool guest_symbols{false};
     std::optional<std::uint32_t> incremental_range_kib;
+    bool llvm_exact_aliases{false};
 };
 std::string coverage_json(const Graph& graph,std::span<const CoverageImage> images={});
 void emit_project(const Image& image,const Graph& graph,const std::filesystem::path& output,bool partial=false,

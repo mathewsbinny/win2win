@@ -29,13 +29,16 @@ struct RunState {
 struct Run : RunState {
     std::ostringstream ir;
 
-    Emission function(std::string_view type,std::string_view symbol,std::string_view parameters,
-                      std::string_view xmm_parameter) const {
-        std::ostringstream result;
-        result<<"define "<<type<<" @"<<symbol<<'('<<parameters;
-        if(uses_xmm)result<<", "<<xmm_parameter;
-        result<<") nounwind {\nentry:\n"<<ir.view()<<"}\n";
-        return {std::move(result).str(),uses_xmm};
+    Emission function(ReturnType type,std::string_view symbol,std::span<const PointerParameter> parameters,
+                      bool xmm_noalias=false,std::optional<PointerParameter> before_xmm={}) && {
+        Signature signature{};
+        signature.result=type;
+        for(const auto& parameter:parameters)
+            signature.parameters.at(signature.parameter_count++)=parameter;
+        if(before_xmm)signature.parameters.at(signature.parameter_count++)=*before_xmm;
+        if(uses_xmm)
+            signature.parameters.at(signature.parameter_count++)={PointerSlot::xmm,16,xmm_noalias,true};
+        return {{std::string(symbol),signature,std::move(ir).str()},uses_xmm};
     }
 
     std::string value(std::string_view instruction) {
@@ -702,11 +705,20 @@ struct Run : RunState {
     }
 };
 
-constexpr auto register_parameters="ptr noalias nonnull align 4 %regs, ptr noalias nonnull align 4 %flags, "
-                                   "ptr noalias align 4 %defined";
-constexpr auto memory_move_parameters="ptr nonnull align 4 %regs, ptr nonnull %memory";
-constexpr auto memory_run_parameters="ptr nonnull align 4 %regs, ptr nonnull %memory, "
-                                     "ptr nonnull align 4 %flags, ptr align 4 %defined";
+constexpr std::array register_parameters{
+    PointerParameter{.slot=PointerSlot::regs,.alignment=4,.noalias=true,.nonnull=true},
+    PointerParameter{.slot=PointerSlot::flags,.alignment=4,.noalias=true,.nonnull=true},
+    PointerParameter{.slot=PointerSlot::defined,.alignment=4,.noalias=true},
+};
+constexpr std::array memory_move_parameters{
+    PointerParameter{.slot=PointerSlot::regs,.alignment=4,.nonnull=true},
+    PointerParameter{.slot=PointerSlot::memory,.nonnull=true},
+};
+constexpr std::array memory_run_parameters{
+    memory_move_parameters[0],memory_move_parameters[1],
+    PointerParameter{.slot=PointerSlot::flags,.alignment=4,.nonnull=true},
+    PointerParameter{.slot=PointerSlot::defined,.alignment=4},
+};
 
 std::optional<lift_scalar_transfer::Move> flat_memory_move(const Instruction& instruction) {
     const auto mnemonic=instruction.decoded.mnemonic;
@@ -820,7 +832,7 @@ std::optional<RegisterRunEmission> emit_register_prefix(std::string_view symbol,
     if(count<2)return std::nullopt;
     run.finish();
     return RegisterRunEmission{
-        run.function("void",symbol,register_parameters,"ptr noalias nonnull align 16 %xmm"),count};
+        std::move(run).function(ReturnType::none,symbol,register_parameters,true),count};
 }
 
 std::optional<Emission> emit_branch(std::string_view symbol,const Instruction& compare,
@@ -853,7 +865,7 @@ std::optional<Emission> emit_branch(std::string_view symbol,const Instruction& c
     };
     if(!emit_arm(taken,"taken","i32 1") || !emit_arm(fallthrough,"fallthrough","i32 0"))
         return std::nullopt;
-    return run.function("i32",symbol,register_parameters,"ptr noalias nonnull align 16 %xmm");
+    return std::move(run).function(ReturnType::i32,symbol,register_parameters,true);
 }
 
 std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const Instruction& instruction) {
@@ -872,7 +884,7 @@ std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const
             const auto bridge=lift_sse_move::packed_memory_bridge(sse->kind,load!=nullptr);
             const auto status=run.value("call i32 @"+std::string(bridge)+"(ptr %memory, i32 "+address+", ptr "+xmm+")");
             run.ir<<"  ret i32 "<<status<<'\n';
-            return MemoryMoveEmission{run.function("i32",symbol,memory_move_parameters,"ptr nonnull align 16 %xmm"),
+            return MemoryMoveEmission{std::move(run).function(ReturnType::i32,symbol,memory_move_parameters),
                                       false,true,unaligned};
         }
         if(const auto* load=std::get_if<lift_sse_move::MemoryLoad>(&sse->operands)) {
@@ -886,8 +898,7 @@ std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const
             const auto status=run.store_sse(store.destination,store.source);
             run.ir<<"  ret i32 "<<status<<'\n';
         }
-        return MemoryMoveEmission{run.function("i32",symbol,memory_move_parameters,"ptr nonnull align 16 %xmm"),
-                                  false};
+        return MemoryMoveEmission{std::move(run).function(ReturnType::i32,symbol,memory_move_parameters),false};
     }
     const auto* src=std::get_if<lift_operands::MemoryOperand>(&move->source);
     const auto& memory=src?*src:std::get<lift_operands::MemoryOperand>(move->destination);
@@ -906,7 +917,7 @@ std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const
         const auto status=run.store_memory(address,memory.width,bits);
         run.ir<<"  ret i32 "<<status<<'\n';
     }
-    return MemoryMoveEmission{run.function("i32",symbol,memory_move_parameters,{}),narrow};
+    return MemoryMoveEmission{std::move(run).function(ReturnType::i32,symbol,memory_move_parameters),narrow};
 }
 
 std::optional<TerminalBranchTest> terminal_branch_test(const lift_instruction::BranchCondition& condition) noexcept {
@@ -1088,15 +1099,53 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
         }
     }
     if(!memory_count || (count<2 && !stack_count))return std::nullopt;
-    auto parameters=std::string(memory_run_parameters);
+    std::optional<PointerParameter> eip_parameter;
     if(exit==MemoryRunExit::near_return || exit==MemoryRunExit::conditional) {
-        parameters+=", ptr nonnull align 4 %next_eip";
+        eip_parameter=PointerParameter{.slot=PointerSlot::next_eip,.alignment=4,.nonnull=true};
         run.ir<<"  store i32 "<<next_eip<<", ptr %next_eip, align 4\n";
     }
     run.finish({},"i32 0");
-    return MemoryRunEmission{run.function("i32",symbol,parameters,"ptr nonnull align 16 %xmm"),
+    return MemoryRunEmission{std::move(run).function(ReturnType::i32,symbol,memory_run_parameters,
+                                                     false,eip_parameter),
                              count,memory_count,scalar_memory_alu_count,scalar_memory_alu_writes,
                              stack_count,uses_narrow_alu_load,fallthrough_uses_address,exit};
+}
+
+std::string render_module(std::span<const Definition> definitions,bool exact_aliases,
+                          std::size_t& alias_count) {
+    static constexpr std::array names={"regs","memory","flags","defined","next_eip","xmm"};
+    // The keys borrow bodies from this module's immutable definitions.
+    std::map<std::pair<Signature,std::string_view>,std::string_view> canonical;
+    std::ostringstream out;
+    for(const auto& definition:definitions) {
+        const auto& signature=definition.signature;
+        const auto type=signature.result==ReturnType::none?"void":"i32";
+        const auto parameters=std::span(signature.parameters).first(signature.parameter_count);
+        if(exact_aliases) {
+            const auto key=std::pair{signature,std::string_view(definition.body)};
+            const auto [it,inserted]=canonical.try_emplace(key,definition.symbol);
+            if(!inserted) {
+                out<<'@'<<definition.symbol<<" = alias "<<type<<" (";
+                for(std::size_t n=0;n<parameters.size();++n)
+                    out<<(n?", ptr":"ptr");
+                out<<"), ptr @"<<it->second<<'\n';
+                ++alias_count;
+                continue;
+            }
+        }
+        out<<"define "<<type<<" @"<<definition.symbol<<'(';
+        for(std::size_t n=0;n<parameters.size();++n) {
+            const auto& parameter=parameters[n];
+            if(n)out<<", ";
+            out<<"ptr";
+            if(parameter.noalias)out<<" noalias";
+            if(parameter.nonnull)out<<" nonnull";
+            if(parameter.alignment)out<<" align "<<parameter.alignment;
+            out<<" %"<<names.at(static_cast<std::size_t>(parameter.slot));
+        }
+        out<<") nounwind {\nentry:\n"<<definition.body<<"}\n";
+    }
+    return std::move(out).str();
 }
 
 } // namespace wr::lift_llvm_registers
