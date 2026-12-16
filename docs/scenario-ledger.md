@@ -146,10 +146,13 @@ python tools/verify_trace_batch.py --tool build/win2win --image local/game.exe \
   --graph local/pinned-graph --vtable-audit local/vtables.json --out local/vtable-trial
 ```
 
-The batch report retains the contributing slots for each target and records
-which entries the graph already contains, which references carry only stored
-data, and which trials hit protected instruction boundaries. Only seeds that
-pass both the isolated trial and a combined trial enter `verified-seeds.txt`.
+Before starting a trial or reading cached results, the verifier rescans the
+pinned PE32 image and checks the target, slot, and reference kind against
+the saved inventory. The batch report uses the fresh scan's table and
+locator metadata. It records which entries the graph already contains,
+which references carry only stored data, and which trials hit protected
+instruction boundaries. Only seeds that pass both the isolated trial and
+a combined trial enter `verified-seeds.txt`.
 
 Add `--combined-conflict-probes N` to check a rejected combination without
 choosing between competing roots. The verifier reserves one trial for each
@@ -158,6 +161,9 @@ makes the original combination pass, the verifier holds all such roots
 and tests the remaining roots together against the original pins.
 Only a passing remainder is published. The report keeps every omission
 and any held roots visible for review. This also works for trace batches.
+With `--limit`, a passing subset is still written to `verified-seeds.txt`.
+If the limit leaves any candidates untried, the batch reports
+`partially_verified` and exits with status 3.
 
 ## Compare observed API returns by scenario segment
 

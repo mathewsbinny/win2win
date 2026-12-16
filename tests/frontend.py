@@ -232,6 +232,17 @@ class Frontend(unittest.TestCase):
         self.assertEqual(audit['candidates'], [{'va': 0x401010, 'observations': 3},
                                                {'va': 0x401020, 'observations': 2}])
 
+        limited = self.path / 'trace-limited'
+        completed = subprocess.run(command[:-1] + [str(limited), '--limit', '1'],
+                                   capture_output=True, text=True, timeout=30)
+        self.assertEqual(completed.returncode, 3, completed.stderr)
+        limited_report = json.loads((limited / 'batch.json').read_bytes())
+        self.assertEqual(limited_report['status'], 'partially_verified')
+        self.assertEqual(limited_report['verified_seeds'], [0x401010])
+        self.assertEqual(limited_report['deferred'], [0x401020])
+        self.assertEqual(limited_report['isolated_rejections'], [])
+        self.assertEqual((limited / 'verified-seeds.txt').read_text(), '0x00401010\n')
+
         trace.write_text(json.dumps({
             'schema': 'win2win.local-trace.v1',
             'indirect_targets': [{'image_sha256': sha, 'target_rva': 0x1000, 'kind': 'indirect-call'}],
@@ -424,6 +435,19 @@ class Frontend(unittest.TestCase):
         self.assertEqual(completed.returncode, 1, completed.stderr)
         self.assertIn('vtable candidate list disagrees with unindexed RTTI references', completed.stderr)
         self.assertFalse(rejected.exists())
+
+        # The image hashes and candidate ledger can agree while a stale
+        # inventory misclassifies a real data relocation as an RTTI slot.
+        for row in source['target_references']:
+            if row['va'] == 0x401050:
+                row['references'][0]['kind'] = 'rtti_vtable_slot'
+        inconsistent = self.path / 'vtable-relocation-misclassified'
+        inventory.write_text(json.dumps(source), encoding='utf-8')
+        completed = subprocess.run(cached_command + ['--out', str(inconsistent)],
+                                   capture_output=True, text=True, timeout=30)
+        self.assertEqual(completed.returncode, 1, completed.stderr)
+        self.assertIn('vtable references disagree with the pinned PE32 scan', completed.stderr)
+        self.assertFalse(inconsistent.exists())
 
     @unittest.skipUnless(all(importlib.util.find_spec(name) for name in ('capstone', 'unicorn')),
                          'offline dispatch replay requires Capstone and Unicorn')

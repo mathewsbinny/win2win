@@ -165,7 +165,8 @@ def verify_candidates(tool: Path, image: Path, out: Path, args: list[str],
     if combined_passed:
         write_addresses(out / 'verified-seeds.txt', accepted)
         report['verified_seeds'] = accepted
-        report['status'] = 'partially_verified' if report['isolated_rejections'] or held else 'verified'
+        remaining = report['isolated_rejections'] or held or report['deferred']
+        report['status'] = 'partially_verified' if remaining else 'verified'
     return report, (0 if report['status'] == 'verified' else 3), results
 
 
@@ -232,8 +233,30 @@ def verify_vtable_batch(tool: Path, image: Path, modules: list[Path], vtable_aud
     if candidates != expected:
         raise ValueError('vtable candidate list disagrees with unindexed RTTI references')
 
+    # Matching hashes tie the receipt to the inputs. The local scan must
+    # also agree on which PE slots support each target before trial staging.
+    try:
+        import pefile
+        from audit_relocated_vtables import audit as audit_vtables
+    except ImportError as error:
+        raise ValueError('vtable verification requires pefile') from error
+    try:
+        checked_audit = audit_vtables(image, graph)
+    except pefile.PEFormatError as error:
+        raise ValueError(str(error)) from error
+    checked_rows = {row['va']: row for row in checked_audit['target_references']}
+
+    def slots(row: dict) -> list[tuple[int, str]]:
+        return sorted((uint32(ref['slot_va'], 'vtable source slot'), ref['kind'])
+                      for ref in row['references'])
+
+    if rows.keys() != checked_rows.keys() or any(
+            slots(row) != slots(checked_rows[target]) for target, row in rows.items()):
+        raise ValueError('vtable references disagree with the pinned PE32 scan')
+    rows = checked_rows
+
     args, manifest = trial_args(image, modules, graph, out, indexed, 'protected-vtable-pcs.txt')
-    write_json_atomic(out / 'vtable-audit.json', vtable_audit)
+    write_json_atomic(out / 'vtable-audit.json', checked_audit)
     cache = (IsolationCache(cache_dir, tool, [image, *modules], graph, graph_hashes, manifest, indexed)
              if cache_dir and candidates else None)
     outcome, status, trials = verify_candidates(tool, image, out, args, candidates, limit, cache, conflict_probes)
