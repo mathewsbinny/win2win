@@ -464,6 +464,10 @@ bringing the total to 35,622. The dispatcher and instruction map
 matched. Three build variants each matched 30 authored x86 snapshots,
 including same-register operands, NaN payloads, short budgets and
 interior entry. The linked fixture stayed at 100,352 bytes.
+In a matched Clang and LLD link, the pinned sample executable stayed
+at 23,972,352 bytes and virtual `.text` grew by 208 bytes. Each warm
+build rebuilt one C++ unity object and one LLVM object, then linked
+with the same runtime. The single pair took 1.23 and 1.27 seconds.
 
 The opt-in `--experimental-llvm-terminal-register-jcc` option added 1,389
 unique LLVM sites to the 45,964-site BFBC2 and Bink sample, reaching
