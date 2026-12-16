@@ -391,7 +391,21 @@ cmake --build --preset windows-clang --parallel
 For an independent register-state experiment, configure a fast function-lift
 build with `-DWIN2WIN_LOCAL_FAST_CPU=ON`. This isolates the generated
 function's integer state from guest memory pointers and synchronizes it on
-return or fault. The option defaults to off.
+return or fault. The option defaults to off. The default C++ path can already
+keep guest arithmetic values in host registers. Measure before enabling the
+function-local copy on another workload.
+
+From an x64 Visual Studio developer shell, run the native comparison with
+Ninja, clang-cl, LLD, and llvm-objdump available.
+
+```powershell
+python tools/measure_fast_cpu_residency.py --tool path/to/win2win.exe --clang-cl path/to/clang-cl.exe --objdump path/to/llvm-objdump.exe --out path/to/new-probe-output
+```
+
+The probe builds the same generated C++ with the option off and on under both
+software and hardware memory-fault handling. The report includes the exact
+input and snapshot hashes, generated and linked byte counts, entry-slice
+disassembly, and repeated timings for the fixture.
 
 Add `--experimental-llvm-register-runs` to a project generation command
 with `--function-lift --fast-codegen` to test direct LLVM output on
