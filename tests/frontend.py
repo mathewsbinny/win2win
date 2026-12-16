@@ -3177,6 +3177,35 @@ class Frontend(unittest.TestCase):
                 self.assertIn('ptr %flags', fault)
                 self.assertIn('ret i32 3', fault)
 
+    def test_llvm_fallthrough_preserves_an_implicit_stack_address(self):
+        for name, code, side_entry, crosses in (
+            # JNZ to POP EBX; POP EAX; POP EBX; RET.
+            ('stack_dword', '7501 58 5b c3', 3, True),
+            # The pair uses independent 16-bit stack loads and partial writes.
+            ('stack_word', '7502 6658 665b c3', 4, True),
+            # The MOV prefix can lower independently and does not write ESP.
+            ('unchanged_stack', '7502 8b01 5b c3', 4, False),
+        ):
+            with self.subTest(name=name):
+                project = self.path / name
+                self.invoke('project', make_pe(bytes.fromhex(code)), project, '--function-lift',
+                            '--fast-codegen', '--experimental-llvm-register-runs',
+                            '--experimental-llvm-memory-moves')
+                manifest = json.loads((project / 'manifest.json').read_text(encoding='utf-8'))
+                self.assertEqual(manifest['llvm_register_runs']['cross_block_memory_groups'], int(crosses))
+                pc = f'{0x401000 + side_entry:x}'
+                source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+                self.assertIn(f'guard.before_deferred(0x{pc}u,', source)
+                self.assertIn(f'goto L_{pc};', source)
+                ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+                self.assertIn(f'define i32 @wr_llvm_memory_run_L_{pc}(', ir)
+                if crosses:
+                    self.assertIn(f'pcs[]={{0x401002u,0x{pc}u}}', source)
+                    group = ir.split('define i32 @wr_llvm_memory_run_L_401002(', 1)[1].split('\n}', 1)[0]
+                    fault = group.split('fault.2:', 1)[1].split('access.2:', 1)[0]
+                    self.assertRegex(fault, r'getelementptr inbounds i32, ptr %regs, i32 4\b')
+                    self.assertIn('ret i32 2', fault)
+
     def test_llvm_memory_run_keeps_single_memory_compare_prefix(self):
         # JNZ to MOV; CMP [ECX],EAX; MOV EBX,[EDX]; RET.
         # The standalone MOV is supported, while the single memory CMP

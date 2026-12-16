@@ -895,6 +895,7 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
     std::string next_eip;
     auto exit=MemoryRunExit::sequential;
     for(const auto* instruction:instructions) {
+        const bool carries_stack_pointer=count==fallthrough_at && run.changed[ESP];
         if(count==fallthrough_at)
             fallthrough_uses_address=instruction->decoded.mnemonic!=ZYDIS_MNEMONIC_LEA &&
                                      run.carries_memory_address(*instruction);
@@ -970,6 +971,10 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
             if(lowered.needs_full_cpu)break;
             if(lowered.scalar_transfer) {
                 if(const auto stack=emit_stack_access(run,*lowered.scalar_transfer,count)) {
+                    // A supported register POP reads its implicit address from ESP.
+                    // Test the prefix state before POP writes ESP itself.
+                    if(*stack==StackAccess::load && carries_stack_pointer)
+                        fallthrough_uses_address=true;
                     ++count;
                     ++memory_count;
                     ++stack_count;

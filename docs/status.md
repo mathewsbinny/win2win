@@ -247,6 +247,16 @@ The authored loop emitted identical C++ and LLVM IR. The three native
 snapshot configurations, checked return and stale-code probes, all six
 graph pins, and all 22 Verification Mode tests passed.
 
+A subsequent check retains eligible crossings when a register POP uses
+an ESP written by the prefix. The paired sample kept the same 34,033
+LLVM sites and used 153 crossing groups. The call-heavy linked sample
+grew by 6,144 bytes, leaving it 23,040 bytes below the initial broad
+grouping. Eight Unicorn-backed snapshots matched, including faults on
+the second word and dword stack reads and an exhausted budget. An
+authored 21,000,002-instruction POP loop fell from 94.67 to 84.03 ms
+median across 12 alternating pairs. All six graph pins matched and all
+22 Verification Mode tests passed.
+
 An isolated observed-return prototype moved 981 lifted-Bink returns to
 LLVM with matching state and observation counts. A warmed authored loop
 ran in 0.734 seconds before and 0.807 seconds with fusion. The prototype
@@ -478,6 +488,12 @@ bodies and the relocation control, passed 20 native launches, and matched
 the original PE and all six graph files. The resumed checkpoint matches the
 full replay's observations and guest state. Hosted dispatch remains
 unverified because the standalone checkout has no remote.
+
+Standalone commit `28c199d` binds the portable entry ledger and the four
+native matching reports to their verification receipts. The offline
+transport check accepted the copied authored reports and rejected changed
+ledger and behavior bytes. A fresh native fixture matched 47 function
+bodies, the relocation control, all 20 launches, and the whole PE.
 
 The Win32 reconstruction batch now verifies the observed resource-loader path
 up to its first allocator call. Two offline replays each matched 162,420
