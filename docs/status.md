@@ -396,18 +396,30 @@ A second declarative profile,
 advances the ordered prefix through slot `0x01405b6c` (`0x0137e1a0`,
 `SingleMgr32` process-wide singleton registry acquire/alloc/release/cleanup
 across five code regions and 14 pinned Win32/CRT imports), matching six
-scenarios across ten fresh native Win32 launches. The next ordered slot is
-`0x01405b70`, target `0x0137e1c0` (`jmp 0x00fb3f90`, RDTSC/QPC timer
-calibration).
+scenarios across ten fresh native Win32 launches.
+
+A third declarative profile,
+[profiles/startup_slots_01405b74/profile.json](../tools/source-reconstruction/profiles/startup_slots_01405b74/profile.json),
+recovers and verifies the contiguous 3-slot block `0x01405b74` (`ATL::_AtlBaseModule`),
+`0x01405b78` (`ATL::_AtlWinModule`), and `0x01405b7c` (`Vec4f32` `1.0e9f`
+broadcast) across 16 linked functions, matching six scenarios across ten fresh
+native Win32 launches. Intervening slot `0x01405b70` (`0x0137e1c0` ->
+`0x00fb3f90`, RDTSC/QPC timer calibration) and `0x01405b80` (`0x0136ec20` ->
+`0x00411d80`, x87 `_CIsin`/`_CIcos` trig table) await deterministic `rdtsc` and
+x87 math stub support in `run_profile.py`.
 
 In parallel, Stage S2 landed the in-process Win32 x86 hybrid detour and
 telemetry harness (`tools/source-reconstruction/hybrid_loader/`, verified on
 an authored `/MD` host + `/MT` isolated DLL with fail-closed prefix-mismatch
 rejection and `win2win.hybrid-telemetry.v1` reporting, plus a pinned BFBC2 hook
-manifest), and Stage S3 landed the generalized Ghidra bulk module adapter
-(`ghidra/RecoverModule.java` + `recover_module.py` + `tests/test_recover_module.py`,
-7/7 passing) supporting persistent Ghidra project reuse, multi-struct layouts,
-and arbitrary calling conventions.
+manifest); Stage S3 landed the generalized Ghidra bulk module adapter
+(`ghidra/RecoverModule.java` + `recover_module.py` + `export_module_plan.py` +
+`tests/test_recover_module.py`, 7/7 passing) supporting persistent Ghidra
+project reuse, multi-struct layouts, and arbitrary calling conventions; and
+Stage S5 landed the generalized Clang AST x86→x64 widening and verification
+tool (`widen_x64.py` + `tests/test_widen_x64.py`, 5/5 passing with Clang 23.1.7
+on real recovered BFBC2 headers). All three test gates are now wired into
+`.github/workflows/win32-reconstruction.yml`.
 
 The standalone Win32 checkout rebuilt the authored PE fixture byte for byte
 and passed 20 native launches. Its consumer accounted for all 82 indexed

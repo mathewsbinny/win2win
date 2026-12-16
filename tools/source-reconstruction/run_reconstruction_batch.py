@@ -319,7 +319,8 @@ def replay_bundle(out, recipe, config, variables, result):
 
 def run_batch(tool, recipe, out, cache_dir=None, compiler=None, planned_targets=None):
     out.mkdir()
-    variables = {"out": str(out), "tool": str(tool), "recipe": str(recipe.parent)}
+    out = out.resolve()
+    variables = {"out": str(out), "tool": str(tool), "recipe": str(recipe.parent.resolve())}
     config = {}
     result = {"schema": "win2win.reconstruction-batch.v1", "name": recipe.stem}
     cached_payload = None
