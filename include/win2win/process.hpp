@@ -23,6 +23,7 @@
 #include <iosfwd>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <set>
 namespace wr {
 using StepFunction=bool(*)(Cpu&,Memory&,std::uint64_t&);
@@ -230,10 +231,19 @@ private:
     ThreadSlot main_slot_;
     mutable std::mutex api_mutex_;
     struct ApiLockTiming {
+        U32 thunk_va{};
         std::uint64_t acquisitions{},contended{},total_wait_ns{},max_wait_ns{};
         std::uint64_t hold_segments{},total_hold_ns{},max_hold_segment_ns{};
     };
+    struct ApiLockWaits {
+        std::uint64_t count{},total_wait_ns{};
+    };
     std::map<U32,ApiLockTiming> api_lock_timings_;
+    std::map<std::pair<U32,U32>,ApiLockWaits> api_lock_wait_pairs_;
+    U32 api_lock_hold_generation_{};
+    // Each timed hold segment publishes a new generation and its outer thunk.
+    // Zero means no profiled dispatch currently advertises the mutex.
+    std::atomic<std::uint64_t> api_lock_sampled_owner_{};
     // Accessed only while api_mutex_ is held. Temporary releases save the
     // timing row on the caller's stack until it owns the mutex again.
     ApiLockTiming* active_api_lock_timing_{};

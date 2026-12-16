@@ -1071,7 +1071,25 @@ void Process::write_api_lock_timings(std::ostream& out) const {
         write(timing);
         out<<'}';
     }
-    out<<"]}";
+    out<<"],\"by_wait_pair\":[";
+    first=true;
+    ApiLockWaits attributed;
+    const auto api_name=[&](U32 thunk) {
+        const auto api=apis_.find(thunk);
+        return api==apis_.end()?"null":quote(api->second.dll+'!'+api->second.name);
+    };
+    for(const auto& [pair,waits]:api_lock_wait_pairs_) {
+        if(!first)out<<',';
+        first=false;
+        const auto [waiter,holder]=pair;
+        out<<"{\"waiter_thunk_va\":"<<waiter<<",\"waiter_api\":"<<api_name(waiter)
+           <<",\"initial_holder_thunk_va\":"<<holder<<",\"initial_holder_api\":"<<api_name(holder)
+           <<",\"contended\":"<<waits.count<<",\"total_wait_ns\":"<<waits.total_wait_ns<<'}';
+        attributed.count+=waits.count;
+        attributed.total_wait_ns+=waits.total_wait_ns;
+    }
+    out<<"],\"unattributed_contended\":"<<total.contended-attributed.count
+       <<",\"unattributed_wait_ns\":"<<total.total_wait_ns-attributed.total_wait_ns<<'}';
 }
 
 void Process::write_boundary_profile(std::ostream& out) const {

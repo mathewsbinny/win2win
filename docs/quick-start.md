@@ -539,7 +539,13 @@ reports acquisition counts, total and maximum entry wait, total hold time,
 and the count and maximum duration of uninterrupted hold segments. All
 times are in nanoseconds and are also grouped by the outer dispatch thunk.
 Hold time excludes intervals when dispatch releases the mutex for a wait
-or a guest callback. The normal `--play` fast paths stay enabled.
+or a guest callback. The normal `--play` fast paths stay enabled. The
+`by_wait_pair` rows group entry waits by the waiting thunk and the initial
+holder when the same profiled hold segment was visible on both sides of
+the failed acquisition attempt. A row gives the waiting thunk's full entry
+wait, which can span later acquisitions by other threads. Waits without a
+stable profiled holder and waits beyond the 4,096-pair limit contribute to
+`unattributed_contended` and `unattributed_wait_ns`.
 
 Use `--profile-boundaries --report process.json` to rank import thunks by
 total dispatch service time. The `boundary_profile` rows include dispatch

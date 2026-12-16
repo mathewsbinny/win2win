@@ -609,15 +609,29 @@ Process::ApiDispatchLock::ApiDispatchLock(Process& process,U32 eip)
         lock_.lock();
         return;
     }
+    const bool sample_owner=process.options.api_lock_stats;
+    const auto owner=sample_owner?process.api_lock_sampled_owner_.load():0;
     const bool contended=!lock_.try_lock();
     std::uint64_t wait_ns=0;
     if(contended) {
         const auto started=std::chrono::steady_clock::now();
+        const bool stable_owner=owner && owner==process.api_lock_sampled_owner_.load();
         lock_.lock();
         wait_ns=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now()-started).count());
+        if(stable_owner) {
+            constexpr std::size_t max_wait_pairs=4096;
+            auto& pairs=process.api_lock_wait_pairs_;
+            const std::pair key{eip,U32(owner)};
+            auto pair=pairs.find(key);
+            if(pair==pairs.end() && pairs.size()<max_wait_pairs)pair=pairs.try_emplace(key).first;
+            if(pair!=pairs.end()) {
+                ++pair->second.count;
+                pair->second.total_wait_ns+=wait_ns;
+            }
+        }
     }
-    auto& timing=process.api_lock_timings_[eip];
+    auto& timing=process.api_lock_timings_.try_emplace(eip,ApiLockTiming{eip}).first->second;
     ++timing.acquisitions;
     if(contended)++timing.contended;
     timing.total_wait_ns+=wait_ns;
@@ -632,6 +646,7 @@ Process::ApiDispatchLock::~ApiDispatchLock() {
 Process::ApiLockTiming* Process::pause_api_lock_hold() noexcept {
     auto* timing=active_api_lock_timing_;
     if(timing) {
+        if(options.api_lock_stats)api_lock_sampled_owner_.store(0);
         const auto hold_ns=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now()-api_lock_held_since_).count());
         ++timing->hold_segments;
@@ -646,6 +661,10 @@ void Process::resume_api_lock_hold(ApiLockTiming* timing) noexcept {
     if(timing) {
         api_lock_held_since_=std::chrono::steady_clock::now();
         active_api_lock_timing_=timing;
+        if(options.api_lock_stats) {
+            const auto generation=std::uint64_t(++api_lock_hold_generation_);
+            api_lock_sampled_owner_.store((generation<<32)|timing->thunk_va);
+        }
     }
 }
 

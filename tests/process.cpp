@@ -1173,6 +1173,13 @@ try{
         CHECK(std::stoull(report.substr(wait+sizeof("\"mutex_ns\":")-1))>0);
         CHECK(report.find("\"api_dispatch_lock\":{\"acquisitions\":3,\"contended\":1,")!=std::string::npos);
         CHECK(report.find("\"api\":\"fixture.dll!Probe\",\"acquisitions\":1,\"contended\":1,")!=std::string::npos);
+        const auto wait_pair=report.find("\"waiter_api\":\"fixture.dll!Probe\",");
+        CHECK(wait_pair!=std::string::npos);
+        const auto pair_profile=std::string_view(report).substr(wait_pair,report.find('}',wait_pair)-wait_pair);
+        CHECK(pair_profile.find("\"initial_holder_api\":\"fixture.dll!Hold\",")!=std::string::npos);
+        CHECK(metric(pair_profile,"\"contended\":")==1);
+        CHECK(metric(pair_profile,"\"total_wait_ns\":")==metric(std::string_view(report).substr(wait),"\"mutex_ns\":"));
+        CHECK(report.find("\"unattributed_contended\":0,\"unattributed_wait_ns\":0")!=std::string::npos);
         const auto lock_hold=report.find("\"api\":\"fixture.dll!Hold\",\"acquisitions\":1,\"contended\":0,");
         CHECK(lock_hold!=std::string::npos);
         CHECK(metric(std::string_view(report).substr(lock_hold,report.find('}',lock_hold)-lock_hold),
