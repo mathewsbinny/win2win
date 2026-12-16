@@ -64,7 +64,7 @@ def main():
     run([args.cmake, "-S", str(project), "-B", str(build), "-G", "Ninja",
          "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_TRY_COMPILE_CONFIGURATION=Release",
          f"-DCMAKE_CXX_COMPILER={args.cxx}", f"-DCMAKE_MAKE_PROGRAM={args.ninja}",
-         f"-DWIN2WIN_SOURCE={source.parents[1]}"], out)
+         f"-DWIN2WIN_SOURCE={source.parents[1]}", "-DWIN2WIN_OUTPUT_NAME=recompiled_program"], out)
     run([args.cmake, "--build", str(build), "--target", "recompiled_program", "--parallel", "2"], out)
 
     executable = build / "recompiled_program.exe"
@@ -82,6 +82,14 @@ def main():
     entries = {row["symbol"]: row for row in evidence["api_dispatch_totals"]}
     for symbol, count in {"CreateNamedPipeA": 2, "ConnectNamedPipe": 7}.items():
         assert entries[symbol]["attempted"] == entries[symbol]["completed"] == count, entries[symbol]
+    workers = out / "workers"
+    workers.mkdir(exist_ok=True)
+    run([str(executable), str(fixture), "--root", str(workers), "--allow-write",
+         "--multithreaded", "--play", "--report", str(workers / "process.json")], workers)
+    worker_bytes = (workers / "record.bin").read_bytes()
+    assert native_bytes == worker_bytes, (unpack(native_bytes), unpack(worker_bytes))
+    worker_report = json.loads((workers / "process.json").read_text())
+    assert worker_report["exited"] and worker_report["exit_code"] == 0, worker_report
     verify_isolation(executable, fixture, out)
     print(f"Matched {len(native_bytes)//4} native and translated records plus host namespace isolation.")
     return 0

@@ -414,6 +414,45 @@ FunctionDispatchIndex::FunctionDispatchIndex(std::span<const FunctionDispatchEnt
         }
     }
 
+#if defined(WIN2WIN_EXPERIMENTAL_DISPATCH_PAGE_HEADS)
+    if(range_window_count_) {
+        constexpr U32 min_page_heads=64;
+        U32 pages_with_heads=0;
+        for(U32 window=0;window<range_window_count_;++window) {
+            const auto count=range_cuts_[window+1u]-range_cuts_[window];
+            pages_with_heads+=count>=min_page_heads && count<=missing_head_slot;
+        }
+        if(pages_with_heads && pages_with_heads<missing_page_head) {
+            std::unique_ptr<std::uint16_t[]> pages(new(std::nothrow) std::uint16_t[range_window_count_]);
+            const auto slot_count=static_cast<std::size_t>(pages_with_heads)*page_head_slots;
+            std::unique_ptr<std::uint8_t[]> slots(new(std::nothrow) std::uint8_t[slot_count]);
+            if(pages && slots) {
+                std::fill_n(pages.get(),range_window_count_,missing_page_head);
+                std::fill_n(slots.get(),slot_count,missing_head_slot);
+                std::uint16_t group=0;
+                for(U32 window=0;window<range_window_count_;++window) {
+                    const auto begin=range_cuts_[window];
+                    const auto count=range_cuts_[window+1u]-begin;
+                    if(count<min_page_heads || count>missing_head_slot)continue;
+                    pages[window]=group;
+                    const auto slot_base=static_cast<std::size_t>(group)*page_head_slots;
+                    for(U32 local=0;local<count;++local) {
+                        const auto& entry=entries[begin+local];
+                        if(entry.start&15u)continue;
+                        const auto slot=(entry.start&((1u<<range_window_shift)-1u))>>4;
+                        // Later duplicate heads take precedence, even when empty.
+                        slots[slot_base+slot]=entry.start<entry.end
+                            ?static_cast<std::uint8_t>(local):missing_head_slot;
+                    }
+                    ++group;
+                }
+                page_heads_=std::move(pages);
+                head_slots_=std::move(slots);
+            }
+        }
+    }
+#endif
+
     // A sparse suffix should neither inflate the table nor displace the
     // dense prefix. Bound the allocation by four slots per indexed entry.
     base_=entries.front().start & ~15u;
@@ -447,6 +486,16 @@ FastPageSliceFunction FunctionDispatchIndex::find_range(U32 pc) const noexcept {
         const auto window=(pc-range_base_)>>range_window_shift;
         if(window<range_window_count_) {
             const auto lower=range_cuts_[window];
+#if defined(WIN2WIN_EXPERIMENTAL_DISPATCH_PAGE_HEADS)
+            if((pc&15u)==0u && page_heads_) {
+                const auto offset=page_heads_[window];
+                if(offset!=missing_page_head) {
+                    const auto slot=(pc&((1u<<range_window_shift)-1u))>>4;
+                    const auto local=head_slots_[static_cast<std::size_t>(offset)*page_head_slots+slot];
+                    if(local!=missing_head_slot)return entries_[lower+local].function;
+                }
+            }
+#endif
             // An owner can start in an earlier window and extend into this one.
             first+=lower ? lower-1u : 0u;
             last=entries_.begin()+range_cuts_[window+1u];

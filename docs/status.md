@@ -792,6 +792,12 @@ both locks were held. The two shared-cursor reads waited for their file
 cache lock and later returned the expected bytes. The slow control
 serialized all three reads on the process lock and attributed all
 waits to the holder. This verifies the existing eligible fast read tier.
+In a second authored fixture, all 72 synchronous writes used the process
+lock, including independent handles. Pipe handle publication now takes
+the file-table lock used by fast readers. The blocking named-pipe path
+releases the process lock while a native worker can complete the operation.
+The authored test reproduced the prior connection wait-budget fault,
+and now matches native output in cooperative and multithreaded play.
 Gameplay contention measurements remain deferred.
 
 Fast x87 arithmetic now keeps eligible signed-zero cases in the exact
@@ -989,8 +995,16 @@ finder cut fallback head lookup time by 45.12% and the authored dispatch
 loop by 5.58% by paired median. Other lookup categories showed
 roughly 2% to 3% slower times. The prototype added 246,792 heap bytes
 and 1,024 linked bytes in the authored fixture. Index construction
-medians were 0.53 and 0.77 ms. The candidate remains in scratch
-pending an opt-in integration.
+medians were 0.53 and 0.77 ms.
+
+The integrated index is available with
+`-DWIN2WIN_EXPERIMENTAL_DISPATCH_PAGE_HEADS=ON`. It is disabled by default.
+Both settings passed the full pinned owner sweep and matched the authored
+dispatch loop's 8,000,872 retired instructions and final state. Boundary
+tests cover pages with 255 and 256 range starts and duplicate starts
+whose last entry is empty. All 866 emitted files in the pinned sample
+matched with the option off and on. All six graph pins and all 22
+Verification Mode tests passed in the qualified builds.
 
 In the archived-address lookup benchmark, main-image fallback heads
 went from 148.44 to 87.87 ns median, interior PCs from 137.92 to 80.08 ns,

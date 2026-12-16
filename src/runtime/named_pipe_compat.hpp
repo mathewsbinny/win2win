@@ -28,7 +28,11 @@ U32 add_local_pipe(Process& process,HANDLE native,bool read,bool write,bool bloc
         Win32State::PipeEnd{std::move(owner),std::move(server_name),blocking});
     auto& state=process.state();
     const auto token=state.next_handle;
-    state.files.emplace(token,std::move(file));
+    {
+        // Fast file readers take files_mu without the process API lock.
+        std::unique_lock files_lock(state.files_mu);
+        state.files.emplace(token,std::move(file));
+    }
     state.next_handle+=16;
     if(inherit)state.handle_flags.emplace(token,inherit_flag);
     return token;
@@ -54,6 +58,12 @@ U32 complete_pipe_operation(Process& process,std::function<std::optional<U32>()>
         return 0;
     }
     while(!process.exited()) {
+        if(process.is_multithreaded()) {
+            if(const auto complete=bounded())return *complete;
+            process.wait_multithreaded(std::min(deadline,
+                std::chrono::steady_clock::now()+std::chrono::milliseconds(1)));
+            continue;
+        }
         if(process.schedule_guest_worker()) {
             if(const auto complete=bounded())return *complete;
             continue;

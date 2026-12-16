@@ -38,6 +38,29 @@ int main(){try{
         const FunctionDispatchIndex empty({});
         CHECK(empty.lookup(0x401000)==nullptr);
 
+#if defined(WIN2WIN_EXPERIMENTAL_DISPATCH_PAGE_HEADS)
+        // The leading gap puts all populated windows beyond the legacy dense prefix.
+        constexpr U32 dense_base=0x00500000u;
+        std::vector<FunctionDispatchEntry> dense{{0x00400000u,0x00400008u,first}};
+        // The first populated page has 255 rows including a duplicate.
+        for(U32 page=0;page<5u;++page) {
+            const U32 count=page==0u?254u:256u;
+            for(U32 slot=0;slot<count;++slot) {
+                const U32 start=dense_base+page*0x1000u+slot*16u;
+                // The later duplicate is empty and must hide the earlier owner.
+                if(page==0u && slot==7u)dense.push_back({start,start+4u,first});
+                dense.push_back({start,start+(page==0u && slot==7u?0u:5u),second});
+            }
+        }
+        const FunctionDispatchIndex page_heads(dense);
+        CHECK(page_heads.lookup(dense_base)==second);
+        CHECK(page_heads.lookup(dense_base+7u*16u)==nullptr);
+        CHECK(page_heads.lookup(dense_base+7u*16u+1u)==nullptr);
+        CHECK(page_heads.lookup(dense_base+8u*16u+4u)==second);
+        CHECK(page_heads.lookup(dense_base+8u*16u+5u)==nullptr);
+        CHECK(page_heads.lookup(dense_base+0x1000u+255u*16u)==second);
+#endif
+
         // Exercise the bounded lookup, a function spanning an empty window,
         // unaligned heads, holes, the sparse suffix and the 32-bit limit.
         for(const U32 base:{0x00400000u,0xfffc0000u}) {

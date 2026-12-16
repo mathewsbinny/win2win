@@ -20,6 +20,7 @@ option(WIN2WIN_SANITIZERS "Enable AddressSanitizer (and UBSan on GCC/Clang outsi
 include(cmake/MSVCAddressSanitizer.cmake)
 option(WIN2WIN_TRACK_DEFINED_FLAGS "Track defined guest status flags for differential testing" ON)
 option(WIN2WIN_HW_FAULT_MEM "Use OS VirtualProtect + SEH hardware-faulted FlatMem" OFF)
+option(WIN2WIN_EXPERIMENTAL_DISPATCH_PAGE_HEADS "Index aligned function heads in dense dispatch pages" OFF)
 option(WIN2WIN_RUNTIME_ONLY_CORE "Omit compiler analysis and emission from the runtime core archive" OFF)
 option(WIN2WIN_CLANG_TIDY "Run clang-tidy on Win2Win compiler and runtime sources" OFF)
 if(WIN2WIN_CLANG_TIDY)
@@ -84,6 +85,9 @@ add_library(win2win_core_options INTERFACE)
 target_include_directories(win2win_core_options INTERFACE include)
 target_link_libraries(win2win_core_options INTERFACE Zydis)
 target_compile_definitions(win2win_core_options INTERFACE WIN2WIN_TRACK_DEFINED_FLAGS=$<BOOL:${WIN2WIN_TRACK_DEFINED_FLAGS}>)
+if(WIN2WIN_EXPERIMENTAL_DISPATCH_PAGE_HEADS)
+  target_compile_definitions(win2win_core_options INTERFACE WIN2WIN_EXPERIMENTAL_DISPATCH_PAGE_HEADS=1)
+endif()
 
 add_library(win2win_image_objects OBJECT
   src/pe.cpp

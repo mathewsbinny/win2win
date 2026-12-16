@@ -261,6 +261,13 @@ private:
     U32 range_base_{};
     U32 range_window_count_{};
     std::unique_ptr<U32[]> range_cuts_;
+#if defined(WIN2WIN_EXPERIMENTAL_DISPATCH_PAGE_HEADS)
+    static constexpr std::uint16_t missing_page_head=std::numeric_limits<std::uint16_t>::max();
+    static constexpr std::uint8_t missing_head_slot=std::numeric_limits<std::uint8_t>::max();
+    static constexpr unsigned page_head_slots=1u<<(range_window_shift-4u);
+    std::unique_ptr<std::uint16_t[]> page_heads_;
+    std::unique_ptr<std::uint8_t[]> head_slots_;
+#endif
 };
 
 // The resolver belongs to one generated image and uses its immutable dispatch

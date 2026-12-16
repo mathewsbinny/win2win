@@ -652,6 +652,12 @@ The same path serves short straight-line functions ending in a direct
 jump to another slice. These are counted separately under
 `linear_tail_jump_resume_functions`.
 
+To test an additional exact-head lookup in the generated runtime, configure
+with `-DWIN2WIN_EXPERIMENTAL_DISPATCH_PAGE_HEADS=ON`. It indexes aligned
+function starts in selected dense 4 KiB windows. Other PCs use the existing
+range lookup. The option defaults to OFF. Rebuild the runtime and generated
+objects together when switching this option.
+
 For repeated function-lift builds, add `--incremental-layout`. It groups
 functions without recovered source filenames by 16 KiB guest address ranges.
 Use `--incremental-range-kib N` to choose 4, 8, 16, 32, 64, or 128 KiB.
