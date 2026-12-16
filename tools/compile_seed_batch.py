@@ -24,6 +24,8 @@ def address(value: object) -> int:
 
 def candidates(path: Path) -> list[dict]:
     text = path.read_text(encoding='utf-8')
+    if path.suffix.lower() == '.jsonl':
+        return missed_edge_candidates(text, path)
     if path.suffix.lower() == '.json':
         document = json.loads(text)
         rows = document.get('candidates') if isinstance(document, dict) else document
@@ -49,6 +51,30 @@ def candidates(path: Path) -> list[dict]:
             except ValueError as error:
                 raise ValueError(f'{path}:{number}: {error}') from error
     return result
+
+
+def missed_edge_candidates(text: str, path: Path) -> list[dict]:
+    predecessors: dict[int, set[int | None]] = {}
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+            if not isinstance(row, dict) or row.get('schema') != 'win2win.missed-edge.v1':
+                raise ValueError('expected win2win.missed-edge.v1 record')
+            target, source = row.get('target_guest_pc'), row.get('previous_guest_pc')
+            if type(target) is not int or 'previous_guest_pc' not in row:
+                raise ValueError('missing or invalid target_guest_pc or previous_guest_pc')
+            if source is not None and type(source) is not int:
+                raise ValueError('previous_guest_pc must be uint32 or null')
+            predecessors.setdefault(address(target), set()).add(None if source is None else address(source))
+        except ValueError as error:
+            raise ValueError(f'{path}:{number}: {error}') from error
+    return [
+        {'va': target, 'observed_previous_guest_pcs': sorted(pc for pc in sources if pc is not None),
+         'observed_without_previous_guest_pc': None in sources}
+        for target, sources in sorted(predecessors.items())
+    ]
 
 
 def image_rows(paths: list[Path]) -> list[dict]:
@@ -165,6 +191,9 @@ def compile_batch(primary: Path, modules: list[Path], rows: list[dict], profile:
         unique[row['va']] = row
     for va, row in sorted(unique.items()):
         result = {'va': va, 'va_hex': f'0x{va:08X}'}
+        for field in ('observed_previous_guest_pcs', 'observed_without_previous_guest_pc'):
+            if field in row:
+                result[field] = row[field]
         try:
             image = owner(images, va)
             result.update(image=image['name'], image_sha256=image['sha256'])

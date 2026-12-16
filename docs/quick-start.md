@@ -818,7 +818,14 @@ Generated runners accept `--log-missed-edges <file.jsonl>` with
 `--fallback-interpreter`. Each record identifies the previous guest PC
 when known and the target PC successfully executed by the interpreter.
 Join these pairs to decoded graph edges to classify indirect call sites.
-The address-only `--log-missed-seeds` file still feeds seed batches.
+Pass the JSONL output to `--candidates` in `win2win-seed-batch` or
+`tools/compile_seed_batch.py` to validate each unique target once and keep
+all distinct predecessor PCs in the batch report. The report also marks
+observations with no predecessor. Keep each input log scoped to its original
+image and profile. A logged observation still needs the normal isolated CFG
+and instruction coverage checks, and any proposed seed needs a pinned graph
+comparison before profile promotion. The address-only `--log-missed-seeds`
+file also feeds seed batches.
 
 ## 10. Parallel-agent rules
 

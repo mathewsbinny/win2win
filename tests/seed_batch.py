@@ -24,6 +24,12 @@ def pe32(base: int, size: int, marker: bytes) -> bytes:
     data[-len(marker):] = marker; return bytes(data)
 
 
+def missed_edge_log(rows) -> str:
+    return ''.join(json.dumps({'schema': 'win2win.missed-edge.v1',
+                               'previous_guest_pc': source, 'target_guest_pc': target}) + '\n'
+                   for source, target in rows)
+
+
 class SeedBatchTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(); self.root = Path(self.temp.name)
@@ -72,6 +78,23 @@ class SeedBatchTests(unittest.TestCase):
         self.assertEqual([row['va'] for row in compiler.candidates(text)], [0x401000, 4198656])
         data = self.root / 'batch.json'; data.write_text(json.dumps({'candidates': ['0x401000', {'va': 0x401100}]}))
         self.assertEqual([row['va'] for row in compiler.candidates(data)], [0x401000, 0x401100])
+
+    def test_missed_edges_preserve_pairs_even_when_the_seed_is_rejected(self):
+        path = self.root / 'observations.jsonl'
+        path.write_text(missed_edge_log([(0x401300, 0x401000), (0x401200, 0x401000),
+                                        (0x401300, 0x401000), (None, 0x401000)]))
+        profile = {'schema': 'win2win.runtime-profile.v1', 'sha256': self.sha, 'seeds': []}
+        proposed, report = compiler.compile_batch(
+            self.image, [], compiler.candidates(path), profile, self.evidence, None, 100)
+        self.assertEqual(proposed['seeds'], [])
+        self.assertEqual(report['candidate_count'], 1)
+        decision = report['results'][0]
+        self.assertEqual(decision['status'], 'rejected')
+        self.assertEqual(decision['observed_previous_guest_pcs'], [0x401200, 0x401300])
+        self.assertTrue(decision['observed_without_previous_guest_pc'])
+        path.write_text(path.read_text() + '{"schema":"win2win.missed-edge.v1","target_guest_pc":0}\n')
+        with self.assertRaisesRegex(ValueError, 'observations.jsonl:5:'):
+            compiler.candidates(path)
 
     def test_rejects_overlapping_images_and_conflicting_duplicate_candidates(self):
         overlap = self.root / 'overlap.dll'
@@ -172,8 +195,12 @@ def verify_packaged_validator(win2win: Path) -> None:
             'sha256': hashlib.sha256(image.read_bytes()).hexdigest(),
             'seeds': [0x401100],
         }), encoding='utf-8')
-        candidates = root / 'candidates.txt'
-        candidates.write_text('0x401000\n0x401100\n0x401200\n0x90000000\n', encoding='utf-8')
+        candidates = root / 'candidates.jsonl'
+        candidates.write_text(missed_edge_log([
+            (0x401002, 0x401000), (None, 0x401000), (0x401002, 0x401000),
+            (0x401003, 0x401000), (0x401000, 0x401100), (None, 0x401200),
+            (0x401100, 0x90000000),
+        ]), encoding='utf-8')
         evidence = root / 'evidence'
         evidence.mkdir()
         for va, supported in ((0x401000, 1), (0x401200, 0)):
@@ -197,12 +224,15 @@ def verify_packaged_validator(win2win: Path) -> None:
             ], check=True)
             proposed_profile = json.loads(proposed.read_text(encoding='utf-8'))
             decision_report = json.loads(report.read_text(encoding='utf-8'))
-            decisions = [(row['va'], row['status'], row.get('reasons', [])) for row in decision_report['results']]
+            decisions = [(row['va'], row['status'], row.get('reasons', []),
+                          row['observed_previous_guest_pcs'], row['observed_without_previous_guest_pc'])
+                         for row in decision_report['results']]
             outcomes.append((proposed_profile, decisions))
         assert outcomes[0] == outcomes[1], outcomes
         assert outcomes[0][0]['seeds'] == [0x401000, 0x401100], outcomes[0]
         assert [row[1] for row in outcomes[0][1]] == ['accepted', 'already-present', 'rejected', 'rejected']
-        print('Packaged and legacy validators agree on profile, decisions, and rejection reasons.')
+        assert outcomes[0][1][0][3:] == ([0x401002, 0x401003], True)
+        print('Packaged and legacy validators agree on profile, decisions, and predecessor evidence.')
 
 
 if __name__ == '__main__':

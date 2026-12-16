@@ -114,12 +114,58 @@ fn address(value: &Value) -> Result<u32> {
         })
 }
 
+fn missed_edge_candidates(path: &Path) -> Result<BTreeMap<u32, Value>> {
+    let mut predecessors = BTreeMap::<u32, BTreeSet<Option<u32>>>::new();
+    for (index, line) in fs::read_to_string(path)?.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parse = || -> Result<(u32, Option<u32>)> {
+            let row: Value = serde_json::from_str(line)?;
+            if row["schema"] != "win2win.missed-edge.v1" {
+                return Err("expected win2win.missed-edge.v1 record".into());
+            }
+            let pc = |value: &Value| -> Result<u32> {
+                value
+                    .as_u64()
+                    .and_then(|number| u32::try_from(number).ok())
+                    .ok_or_else(|| "guest PC must be uint32".into())
+            };
+            let target = pc(&row["target_guest_pc"])?;
+            let source = row
+                .get("previous_guest_pc")
+                .ok_or("missing previous_guest_pc")?;
+            Ok((target, (!source.is_null()).then(|| pc(source)).transpose()?))
+        };
+        let (target, source) =
+            parse().map_err(|error| format!("{}:{}: {error}", path.display(), index + 1))?;
+        predecessors.entry(target).or_default().insert(source);
+    }
+    Ok(predecessors
+        .into_iter()
+        .map(|(va, sources)| {
+            let observed_pcs: Vec<_> = sources.iter().flatten().copied().collect();
+            (
+                va,
+                json!({
+                    "va": va,
+                    "observed_previous_guest_pcs": observed_pcs,
+                    "observed_without_previous_guest_pc": sources.contains(&None),
+                }),
+            )
+        })
+        .collect())
+}
+
 fn load_candidates(path: &Path) -> Result<BTreeMap<u32, Value>> {
-    let rows = if path
+    let extension = path
         .extension()
         .and_then(|value| value.to_str())
-        .is_some_and(|value| value.eq_ignore_ascii_case("json"))
-    {
+        .unwrap_or_default();
+    if extension.eq_ignore_ascii_case("jsonl") {
+        return missed_edge_candidates(path);
+    }
+    let rows = if extension.eq_ignore_ascii_case("json") {
         let input = read_json(path)?;
         let rows = if input.is_object() {
             &input["candidates"]
@@ -471,6 +517,14 @@ fn compile(mut args: Args) -> Result<()> {
     let mut results = Vec::new();
     for (va, row) in candidates {
         let mut result = json!({"va": va, "va_hex": format!("0x{va:08X}")});
+        for field in [
+            "observed_previous_guest_pcs",
+            "observed_without_previous_guest_pc",
+        ] {
+            if let Some(observations) = row.get(field) {
+                result[field] = observations.clone();
+            }
+        }
         let image = images
             .iter()
             .find(|image| (image.base..image.base + image.size).contains(&u64::from(va)));
