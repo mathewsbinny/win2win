@@ -3001,8 +3001,11 @@ class Frontend(unittest.TestCase):
         body = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
         self.assertIn('pcs[]={0x401000u,0x401002u}', body)
         fused = body.split('s.eip=0x401020u;last_pc=0x401002u;completed+=2u;', 1)[1].split('#endif', 1)[0]
-        self.assertIn('fn_401020(s,cpu_out,fm,m,budget,run);', fused)
-        self.assertIn('if(s.eip==0x401007u && completed<limit)goto L_401007;', fused)
+        self.assertIn('goto call_tail_L_401002;', fused)
+        tail = body.split('call_tail_L_401002:', 1)[1]
+        self.assertIn('fn_401020(s,cpu_out,fm,m,budget,run);', tail)
+        self.assertEqual(body.count('fn_401020(s,cpu_out,fm,m,budget,run);'), 1)
+        self.assertIn('if(s.eip==0x401007u && completed<limit)goto L_401007;', tail)
         manifest = json.loads((project / 'manifest.json').read_bytes())
         self.assertEqual(manifest['llvm_register_runs']['terminal_calls'], 1)
 

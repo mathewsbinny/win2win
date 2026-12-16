@@ -143,6 +143,17 @@ Clang and LLD build medians were 27.04 and 27.27 seconds.
 The linked size changed from 13,623,808 to 13,752,320 bytes (+128,512 bytes).
 All 22 Verification Mode tests passed.
 
+Sharing the ordinary and fused direct-call continuation removed 83,593
+generated C++ bytes in the call-heavy BFBC2 sample and 137,793 in the
+BFBC2 and Bink sample. All 33,584 LLVM sites, 121 LLVM modules, instruction
+maps, and dispatch entries matched in the paired sample. The call-heavy
+linked size went from 13,752,320 to 13,697,024 bytes.
+Warm build medians were 27.90 and 27.25 seconds.
+The authored nested-call loop medians were 77.14 and 74.89 ms, with
+overlapping timing ranges. All 13 authored call cases passed with LLVM
+enabled and disabled, including recursive entry after the last budget unit.
+All six graph pins and 22 Verification Mode tests passed.
+
 An isolated observed-return prototype moved 981 lifted-Bink returns to
 LLVM with matching state and observation counts. A warmed authored loop
 ran in 0.734 seconds before and 0.807 seconds with fusion. The prototype
