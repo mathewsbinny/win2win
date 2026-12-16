@@ -72,6 +72,7 @@ def source_dependencies(script):
 
 
 def external_argument_inputs(arguments, output):
+    output = Path(output).resolve()
     inputs = []
     for argument in arguments:
         if argument.startswith("--") and "=" in argument:

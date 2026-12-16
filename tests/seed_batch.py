@@ -267,7 +267,7 @@ class SeedBatchTests(unittest.TestCase):
         with patch('onboard_target.shutil.which', return_value=str(companion)) as which:
             self.assertEqual(seed_batch_command(None, win2win=win2win), [str(companion)])
             which.assert_called_once()
-            self.assertEqual(Path(which.call_args.args[0]), companion)
+            self.assertEqual(Path(which.call_args.args[0]).resolve(), companion.resolve())
         with patch('onboard_target.shutil.which', side_effect=[None, 'installed-validator']):
             self.assertEqual(seed_batch_command(None, win2win=win2win), ['installed-validator'])
         with patch('onboard_target.shutil.which', return_value=None):

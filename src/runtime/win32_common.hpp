@@ -113,15 +113,19 @@ inline U32 file_error(int value) {
 
 inline bool is_under_root(const std::filesystem::path& path,const std::filesystem::path& root) {
     if(root.empty())return false;
-    auto r=root.begin(),p=path.begin();
-    for(;r!=root.end();++r,++p)
-        if(p==path.end() || *p!=*r)return false;
+    const auto canonical_root=std::filesystem::weakly_canonical(root);
+    const auto canonical_path=std::filesystem::weakly_canonical(path);
+    auto r=canonical_root.begin(),p=canonical_path.begin();
+    for(;r!=canonical_root.end();++r,++p)
+        if(p==canonical_path.end() || *p!=*r)return false;
     return true;
 }
 
 inline bool is_guest_root_path(const Process& process,const std::filesystem::path& path) {
-    return path==process.options.data_root ||
-        (!process.options.profile_root.empty() && path==process.options.profile_root);
+    const auto canonical_path=std::filesystem::weakly_canonical(path);
+    return canonical_path==std::filesystem::weakly_canonical(process.options.data_root) ||
+        (!process.options.profile_root.empty() &&
+         canonical_path==std::filesystem::weakly_canonical(process.options.profile_root));
 }
 
 inline bool guest_path_writable(const Process& process,const std::filesystem::path& path) {
