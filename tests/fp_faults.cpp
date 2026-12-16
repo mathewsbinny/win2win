@@ -207,6 +207,35 @@ static void exact_x87_register_group() {
             }
         }
     }
+
+    wr::Cpu input;
+    constexpr unsigned top=7;
+    input.fp.put16(2,std::uint16_t((top<<11)|0x0200u));
+    input.fp.bytes[4]=0xff;
+    for(unsigned index=0;index<8;++index) {
+        wr::f87_write_value(input.fp,index,{0x8000000000000000ull+index,std::uint16_t(0x3fffu+index)});
+        input.fp.bytes[wr::f87_slot(index)+10]=std::uint8_t(0xf0u+index);
+    }
+    constexpr auto last_pc=start+6;
+    auto expected=input.fp;
+    for(const auto& [destination,source]:std::array<std::pair<unsigned,unsigned>,4>{
+        std::pair{0u,4u},{2u,5u},{4u,0u},{5u,2u}}) {
+        wr::f87_write_value(expected,destination,wr::f87_value(input.fp,source));
+    }
+    wr::f87_record_register(expected,last_pc,0x1ccu,top);
+    auto moved=input.fp;
+    const bool used_cycles=wr::f87_try_register_group<
+        wr::f87_exchange_edit(2),wr::f87_exchange_edit(5),
+        wr::f87_exchange_edit(2),wr::f87_exchange_edit(4)>(moved,last_pc,0x1ccu);
+    CHECK(used_cycles && moved.bytes==expected.bytes);
+
+    expected=input.fp;
+    wr::f87_record_register(expected,last_pc,fchs,top);
+    auto cancelled=input.fp;
+    const bool used_cancelled=wr::f87_try_register_group<
+        exchange,exchange,Edit::negate,Edit::negate>(cancelled,last_pc,fchs);
+    CHECK(used_cancelled && cancelled.bytes==expected.bytes);
+
 }
 
 

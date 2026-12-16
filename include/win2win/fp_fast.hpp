@@ -183,15 +183,64 @@ template<X87RegisterEdit Edit>
 inline constexpr unsigned x87_edit_slot=Edit==X87RegisterEdit::negate || Edit==X87RegisterEdit::absolute
     ? 0u : static_cast<unsigned>(Edit)-static_cast<unsigned>(X87RegisterEdit::exchange0);
 
-template<X87RegisterEdit Edit>
-inline void f87_apply_register_edit(FpState& fp) noexcept {
-    if constexpr(Edit==X87RegisterEdit::negate)fp.bytes[f87_slot(0)+9]^=0x80u;
-    else if constexpr(Edit==X87RegisterEdit::absolute)fp.bytes[f87_slot(0)+9]&=0x7fu;
-    else if constexpr(x87_edit_slot<Edit>!=0) {
-        auto* const st0=fp.bytes.data()+f87_slot(0);
-        auto* const target=fp.bytes.data()+f87_slot(x87_edit_slot<Edit>);
-        std::swap_ranges(st0,st0+10,target);
+enum class X87Sign : unsigned {
+    absolute=0, negate=1, identity=2, negative_absolute=3,
+};
+
+constexpr X87Sign f87_negate_routed_sign(X87Sign sign) noexcept {
+    // In X87Sign order: positive constant, inverted input, input, negative constant.
+    constexpr std::array opposite{X87Sign::negative_absolute,X87Sign::identity,
+                                  X87Sign::negate,X87Sign::absolute};
+    return opposite[unsigned(sign)];
+}
+
+struct X87LaneRoute {
+    unsigned source;
+    X87Sign sign;
+};
+
+template<std::size_t Count>
+constexpr auto f87_register_route_plan(const std::array<X87RegisterEdit,Count>& edits) noexcept {
+    std::array<X87LaneRoute,8> routes{};
+    for(unsigned i=0;i<routes.size();++i)routes[i]={i,X87Sign::identity};
+    for(const auto edit:edits) {
+        auto& sign=routes[0].sign;
+        if(edit==X87RegisterEdit::negate)sign=f87_negate_routed_sign(sign);
+        else if(edit==X87RegisterEdit::absolute)sign=X87Sign::absolute;
+        else std::swap(routes[0],routes[unsigned(edit)-unsigned(X87RegisterEdit::exchange0)]);
     }
+    return routes;
+}
+
+template<X87Sign Sign,unsigned Mask,class Word>
+constexpr Word f87_route_sign(Word word) noexcept {
+    if constexpr(Sign==X87Sign::negate)return Word(word^Mask);
+    if constexpr(Sign==X87Sign::absolute)return Word(word&~Mask);
+    if constexpr(Sign==X87Sign::negative_absolute)return Word(word|Mask);
+    return word;
+}
+
+template<X87RegisterEdit... Edits>
+inline void f87_apply_register_routes(FpState& fp) noexcept {
+    constexpr auto routes=f87_register_route_plan(std::array{Edits...});
+    const auto commit=[&]<std::size_t... Lanes>(std::index_sequence<Lanes...>) {
+        // Capture moved values before writing any destination, including cycles.
+        const std::array incoming{
+            (routes[Lanes].source==Lanes?X87Value{}:f87_value(fp,routes[Lanes].source))...};
+        const auto write_lane=[&]<std::size_t Lane>() {
+            constexpr auto route=routes[Lane];
+            if constexpr(route.source!=Lane) {
+                auto value=incoming[Lane];
+                value.sign_exponent=f87_route_sign<route.sign,0x8000u>(value.sign_exponent);
+                f87_write_value(fp,Lane,value);
+            } else if constexpr(route.sign!=X87Sign::identity) {
+                auto& high_byte=fp.bytes[f87_slot(Lane)+9];
+                high_byte=f87_route_sign<route.sign,0x80u>(high_byte);
+            }
+        };
+        (write_lane.template operator()<Lanes>(),...);
+    };
+    commit(std::make_index_sequence<routes.size()>{});
 }
 
 } // namespace detail
@@ -212,7 +261,7 @@ inline bool f87_try_register_group(FpState& fp,U32 last_pc,unsigned last_opcode)
     };
     if(!valid(std::make_integer_sequence<unsigned,8>{}))return false;
 
-    (detail::f87_apply_register_edit<Edits>(fp),...);
+    detail::f87_apply_register_routes<Edits...>(fp);
     fp.put16(2,std::uint16_t(status&~0x0200u));
     fp.put16(6,std::uint16_t(last_opcode&0x7ffu));
     fp.put64(8,last_pc);

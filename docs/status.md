@@ -685,6 +685,20 @@ pending exceptions. The two- and three-operation fixture executables
 grew by 512 bytes each. The four-operation size matched. All 22
 Verification Mode tests passed.
 
+The register group helper now computes the final lane routing and sign
+changes at compile time and reads each moved value before writing its
+destination. Across the 14 pinned sample groups, the edit sequences
+call for 45 final 80-bit value stores instead of 78 sequential value
+stores plus three sign-byte updates. These counts precede host
+optimization.
+
+Five authored normal-input loops took 26.2% to 39.8% less time based on
+eight paired runs per loop. The representative four-exchange loop
+took 12.45 and 8.20 ms. NaN fallback timings varied within 1.6% by
+paired median, with the three-operation all-NaN case slower. All 120
+untimed observations matched. Two authored executables shrank by
+512 bytes and three kept the same size.
+
 A register-only multiply trial increased C++ status-only eligibility from
 161 to 162 slices on the same 8,269-instruction sample. The newly eligible
 slice already linked without a language exception handler. Both builds had
