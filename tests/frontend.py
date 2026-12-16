@@ -2986,6 +2986,51 @@ class Frontend(unittest.TestCase):
         manifest = json.loads((project / 'manifest.json').read_bytes())
         self.assertEqual(manifest['llvm_register_runs']['terminal_jcc'], 1)
 
+    def test_llvm_terminal_direct_call_preserves_chained_continuation(self):
+        # Load EAX; call local emitted function; inc EDX; return.
+        code = bytes.fromhex('8b01 e819000000 42 c3').ljust(0x20, b'\xcc') + bytes.fromhex('43 c3')
+        project = self.path / 'llvm_terminal_direct_call'
+        self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves',
+                    '--experimental-llvm-terminal-calls')
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertIn('call i32 @wr_llvm_stack_store(ptr %memory, i32 ', ir)
+        self.assertIn(', i32 4198407, i32 32)', ir)
+        self.assertIn('ret i32 2', ir)
+        self.assertNotIn('%next_eip', ir)
+        body = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('pcs[]={0x401000u,0x401002u}', body)
+        fused = body.split('s.eip=0x401020u;last_pc=0x401002u;completed+=2u;', 1)[1].split('#endif', 1)[0]
+        self.assertIn('fn_401020(s,cpu_out,fm,m,budget,run);', fused)
+        self.assertIn('if(s.eip==0x401007u && completed<limit)goto L_401007;', fused)
+        manifest = json.loads((project / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['llvm_register_runs']['terminal_calls'], 1)
+
+    def test_llvm_terminal_calls_leave_lifted_import_thunks_observable(self):
+        code = bytes.fromhex('8b01 e819000000 c3').ljust(0x20, b'\xcc')
+        image = with_imports(code + bytes.fromhex('ff25a0204000'))
+        exports = bytearray(0x100)
+        for offset, value in ((16, 42), (20, 1), (24, 1), (28, 0x2040), (32, 0x2044), (36, 0x2048),
+                              (0x40, 0x1000), (0x44, 0x2060)):
+            put32(exports, offset, value)
+        exports[0x60:0x66] = b'Thing\0'
+        module = make_pe(b'\xc3', exports, base=0x500000)
+        put16(module, 0x96, 0x2102)
+        put32(module, 0xa8, 0)
+        put32(module, 0xf8, 0x2000)
+        put32(module, 0xfc, 0x100)
+        helper = self.path / 'fake.dll'
+        helper.write_bytes(module)
+        project = self.path / 'llvm_terminal_observed_thunk'
+        self.invoke('project', image, project, '--module', helper, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves',
+                    '--experimental-llvm-terminal-calls')
+        generated = ''.join(file.read_text(encoding='utf-8') for file in project.glob('fn_group_*.cpp'))
+        self.assertIn('s.pending_lifted_thunk=0x401020u;', generated)
+        self.assertIn('s.pending_lifted_continuation=0x401007u;', generated)
+        manifest = json.loads((project / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['llvm_register_runs']['terminal_calls'], 0)
+
     def test_experimental_llvm_memory_run_finishes_with_unsigned_branch(self):
         for opcode,mask,compare in ((0x72, 1, 'ne'), (0x73, 1, 'eq'),
                                     (0x76, 65, 'ne'), (0x77, 65, 'eq')):

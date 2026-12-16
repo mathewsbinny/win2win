@@ -388,6 +388,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         throw std::runtime_error("--experimental-deferred-cpp-stack requires --function-lift and --fast-codegen");
     if(project_options.llvm_mixed_register_runs && !project_options.llvm_register_runs)
         throw std::runtime_error("--experimental-llvm-mixed-register-runs requires --experimental-llvm-register-runs");
+    if(project_options.llvm_terminal_calls && !project_options.llvm_memory_moves)
+        throw std::runtime_error("--experimental-llvm-terminal-calls requires --experimental-llvm-memory-moves");
     if(project_options.llvm_terminal_returns && !project_options.llvm_memory_moves)
         throw std::runtime_error("--experimental-llvm-terminal-returns requires --experimental-llvm-memory-moves");
     if(project_options.llvm_terminal_jcc && !project_options.llvm_memory_moves)
@@ -797,7 +799,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     std::size_t llvm_straight_groups=0,llvm_mixed_register_groups=0,llvm_branch_groups=0,llvm_memory_moves=0;
     std::size_t llvm_narrow_memory_moves=0;
     std::size_t llvm_sse_memory_moves=0,llvm_packed_sse_memory_moves=0;
-    std::size_t llvm_memory_groups=0,llvm_mixed_memory_groups=0,llvm_terminal_returns=0,llvm_terminal_jcc=0;
+    std::size_t llvm_memory_groups=0,llvm_mixed_memory_groups=0,llvm_terminal_returns=0,llvm_terminal_jcc=0,llvm_terminal_calls=0;
     std::size_t llvm_scalar_memory_alu=0,llvm_scalar_memory_alu_writes=0,llvm_narrow_memory_alu_groups=0,llvm_stack_ops=0;
     std::set<Address> llvm_memory_group_sites;
     std::vector<Address> llvm_instruction_sites;
@@ -1091,7 +1093,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         emit_branch_destinations(out,*pi.target,pi.next,contains);
     };
     const auto emit_llvm_memory_run=[&](std::ostream& out,std::size_t begin,std::size_t size,
-                                        const auto& instruction_at,const auto& contains,std::string_view outside_slice) {
+                                        const auto& instruction_at,const auto& contains,std::string_view outside_slice,
+                                        const auto& complete_direct_call) {
         const auto& first=instruction_at(begin);
         if(!project_options.llvm_memory_moves || llvm_memory_group_sites.contains(first.pc))return;
         std::array<const Instruction*,8> instructions{};
@@ -1102,7 +1105,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             const bool append_return=project_options.llvm_terminal_returns && next.flow==Flow::ret;
             const bool append_jcc=project_options.llvm_terminal_jcc && next.condition && next.target &&
                 lift_llvm_registers::terminal_branch_test(*next.condition).has_value();
-            const bool terminal=n>begin && (append_return || append_jcc);
+            const bool append_call=project_options.llvm_terminal_calls && next.flow==Flow::call && next.target;
+            const bool terminal=n>begin && (append_return || append_jcc || append_call);
             if(next.unsupported || next.needs_full_cpu || (next.flow!=Flow::normal && !terminal))break;
             if(n!=begin && (next.pc!=instruction_at(n-1).next || graph.blocks.contains(next.pc)))break;
             const auto& instruction=graph.instructions.at(next.pc);
@@ -1124,7 +1128,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         using lift_llvm_registers::MemoryRunExit;
         llvm_terminal_returns+=emission->exit==MemoryRunExit::near_return;
         llvm_terminal_jcc+=emission->exit==MemoryRunExit::conditional;
-        const bool dynamic_eip=emission->exit!=MemoryRunExit::sequential;
+        llvm_terminal_calls+=emission->exit==MemoryRunExit::direct_call;
+        const bool dynamic_eip=emission->exit==MemoryRunExit::near_return || emission->exit==MemoryRunExit::conditional;
         llvm_register_runs<<emission->ir;
         llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol
                                   <<"(wr::U32*,const wr::FlatMem*,wr::U32*,wr::U32*";
@@ -1159,6 +1164,10 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             out<<"last_pc="<<number(last.pc)<<";completed+="<<count<<"u;"
                <<"if(completed==limit)return;const bool taken=s.eip=="<<number(*last.target)<<";";
             emit_branch_destinations(out,*last.target,last.next,contains);
+        } else if(emission->exit==MemoryRunExit::direct_call) {
+            out<<"s.eip="<<number(*last.target)<<";last_pc="<<number(last.pc)<<";completed+="<<count
+               <<"u;if(completed==limit)return;";
+            complete_direct_call(out,last);
         } else end_group(out,last,count,contains);
         out<<"#endif\n";
     };
@@ -1247,12 +1256,13 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     };
     const auto emit_instruction_case=[&](std::ostream& out,const SliceCases& slice,
                                          std::size_t index,std::size_t size,std::size_t record,
-                                         const auto& instruction_at,const auto& contains,std::string_view outside_slice) {
+                                         const auto& instruction_at,const auto& contains,std::string_view outside_slice,
+                                         const auto& complete_direct_call) {
         const auto& pi=instruction_at(index);
         if(project_options.guest_symbols)
             slice.guest_cases.push_back({pi.pc,slice.host_symbol,std::size_t(out.tellp())});
         emit_case_header(out,pi.pc,index,slice.byte_table,record,slice.local_labels.contains(pi.pc),slice.without_switch);
-        emit_llvm_memory_run(out,index,size,instruction_at,contains,outside_slice);
+        emit_llvm_memory_run(out,index,size,instruction_at,contains,outside_slice,complete_direct_call);
         emit_cross_block_flags(out,index,size,instruction_at,contains);
         emit_straight_run(out,index,size,instruction_at,contains);
         if(pi.unsupported)return false;
@@ -1571,26 +1581,28 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                                 status_only_functions.contains(ea));
                 const auto outside_slice="s.eip<"+number(ea)+" || s.eip>"+number(vec.back()->pc);
                 const SliceCases cases{byte_table,host_symbol,goto_targets,guest_cases,without_switch};
+                const auto complete_direct_call=[&](std::ostream& out,const PageInsn& call) {
+                    if(in_fn(*call.target)) {
+                        out<<"goto "<<label_name(*call.target)<<"; }\n";
+                        return;
+                    }
+                    const auto callee_it=fn_symbols.find(*call.target);
+                    if(callee_it!=fn_symbols.end() && *call.target!=ea &&
+                       fn_shard.at(*call.target)==fn_shard.at(ea) && in_fn(call.next)) {
+                        if(stable_fn_groups)direct_callees.insert(*call.target);
+                        out<<"if(run.allow_cross_page && run.call_depth<64u){";
+                        emit_chained_call(out,callee_it->second,call.next);
+                        out<<'}';
+                    }
+                    out<<"return; }\n";
+                };
                 for(std::size_t fi=0;fi<vec.size();++fi) {
                     const auto& pi=*vec[fi];
-                    if(emit_instruction_case(src,cases,fi,vec.size(),guard_records[fi],instruction_at,in_fn,outside_slice))continue;
+                    if(emit_instruction_case(src,cases,fi,vec.size(),guard_records[fi],instruction_at,in_fn,
+                                             outside_slice,complete_direct_call))continue;
                     if(!pi.unsupported && pi.flow==Flow::call && pi.target) {
-                        if(in_fn(*pi.target)) {
-                            emit_fixed_successor(src,pi,*pi.target,in_fn);
-                            continue;
-                        }
                         emit_call_completion(src,pi);
-                        const auto callee_it=fn_symbols.find(*pi.target);
-                        const bool direct_call_ok=callee_it!=fn_symbols.end() && *pi.target!=ea &&
-                            fn_shard.at(*pi.target)==fn_shard.at(ea) && in_fn(pi.next);
-                        if(direct_call_ok) {
-                            if(stable_fn_groups)direct_callees.insert(*pi.target);
-                            src<<"if(run.allow_cross_page && run.call_depth<64u){";
-                            emit_chained_call(src,callee_it->second,pi.next);
-                            src<<"}return; }\n";
-                        } else {
-                            src<<"return; }\n";
-                        }
+                        complete_direct_call(src,pi);
                     } else if(project_options.fast_codegen && !pi.unsupported && pi.flow==Flow::call &&
                               !pi.target && in_fn(pi.next)) {
                         uses_indirect_cache=true;
@@ -1684,6 +1696,10 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         std::ostringstream page_table;
         std::size_t table_offset=0;
         const SliceCases cases{byte_table,host_symbol,goto_targets,guest_cases};
+        const auto complete_direct_call=[&](std::ostream& out,const PageInsn& call) {
+            if(contains(*call.target))out<<"goto "<<label_name(*call.target)<<"; }\n";
+            else out<<"return; }\n";
+        };
         for(std::size_t ii=0;ii<insns.size();++ii) {
             const auto& pi=insns[ii];
             if(const auto sem=project_options.semantic_index.find(pi.pc); sem!=project_options.semantic_index.end()) {
@@ -1692,7 +1708,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                 body_stream<<'\n';
             }
             const auto record=emit_guard_record(page_table,pi,page<<12,table_offset);
-            if(emit_instruction_case(body_stream,cases,ii,insns.size(),record,instruction_at,contains,outside_slice))continue;
+            if(emit_instruction_case(body_stream,cases,ii,insns.size(),record,instruction_at,contains,
+                                     outside_slice,complete_direct_call))continue;
             if(!pi.unsupported && pi.flow==Flow::call && pi.target) {
                 emit_fixed_successor(body_stream,pi,*pi.target,contains);
             } else {
@@ -2112,6 +2129,8 @@ endif()
                     <<",\"scalar_memory_alu\":"<<llvm_scalar_memory_alu
                     <<",\"scalar_memory_alu_writes\":"<<llvm_scalar_memory_alu_writes
                     <<",\"stack_ops\":"<<llvm_stack_ops;
+        if(project_options.llvm_terminal_calls)
+            manifest<<",\"terminal_calls\":"<<llvm_terminal_calls;
         if(project_options.llvm_terminal_returns)
             manifest<<",\"terminal_returns\":"<<llvm_terminal_returns;
         if(project_options.llvm_terminal_jcc)

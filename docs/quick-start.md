@@ -495,6 +495,11 @@ the checked stack-memory bridge. A fault leaves ESP at its pre-instruction
 value. Add `--experimental-llvm-terminal-returns` with the LLVM memory moves
 option to complete a checked 32-bit near return at the end of an existing
 LLVM memory run. The manifest records these sites under `terminal_returns`.
+Add `--experimental-llvm-terminal-calls` to finish a group with a checked
+relative near call. Win2Win pushes the guest return address before
+publishing ESP or chaining into the callee. Calls that need a transfer
+observer use their original instruction case. The manifest counts the
+LLVM calls under `terminal_calls`.
 Add `--experimental-llvm-terminal-jcc` with the same memory moves option to
 select the next guest PC for any EFLAGS-only conditional jump after a
 checked load or at the end of a longer LLVM memory run. Signed comparisons

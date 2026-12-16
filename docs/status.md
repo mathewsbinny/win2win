@@ -127,6 +127,22 @@ medians were 11.37 and 11.44 seconds. The linked executable grew by
 and 21.55 ms with overlapping ranges, and memory-prefix medians were
 28.03 and 21.24 ms over ten matched pairs with identical guest state.
 
+The separate terminal-call option can end an LLVM group with a checked
+near call and reuse the normal C++ continuation. The BFBC2 and Bink
+sample gained 853 LLVM sites, including 512 direct calls, reaching 33,584
+of 45,964 sites. Both instruction maps and dispatch hashes matched, and
+all six full graph pins matched. A disabled-option comparison matched
+all 661 generated source files in the smaller sample.
+
+The authored call fixture passed 12 cases in each memory and CPU storage
+configuration, including stack-push faults, faults in the callee, and
+budget stops around CALL. The authored nested-call loop retired 10,000,001
+instructions in both variants. Its median moved from 75.77 to 77.28 ms
+with overlapping ranges. In the 20,536-site call-heavy sample, warmed
+Clang and LLD build medians were 27.04 and 27.27 seconds.
+The linked size changed from 13,623,808 to 13,752,320 bytes (+128,512 bytes).
+All 22 Verification Mode tests passed.
+
 An isolated observed-return prototype moved 981 lifted-Bink returns to
 LLVM with matching state and observation counts. A warmed authored loop
 ran in 0.734 seconds before and 0.807 seconds with fusion. The prototype

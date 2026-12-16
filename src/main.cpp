@@ -506,6 +506,10 @@ int main(int argc,char** argv) {
                 if(command!="project")throw std::runtime_error("--experimental-llvm-memory-moves requires project");
                 project_options.llvm_memory_moves=true;continue;
             }
+            if(arg=="--experimental-llvm-terminal-calls"){
+                if(command!="project")throw std::runtime_error("--experimental-llvm-terminal-calls requires project");
+                project_options.llvm_terminal_calls=true;continue;
+            }
             if(arg=="--experimental-llvm-terminal-returns"){
                 if(command!="project")throw std::runtime_error("--experimental-llvm-terminal-returns requires project");
                 project_options.llvm_terminal_returns=true;continue;

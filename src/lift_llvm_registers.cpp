@@ -758,6 +758,21 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
     std::string next_eip;
     auto exit=MemoryRunExit::sequential;
     for(const auto* instruction:instructions) {
+        if(instruction->flow==Flow::call) {
+            const auto& decoded=instruction->decoded;
+            if(!count || !instruction->target || decoded.operand_width!=32 ||
+               decoded.opcode_map!=ZYDIS_OPCODE_MAP_DEFAULT || decoded.opcode!=0xe8)break;
+            constexpr Register esp{ESP,32,0};
+            const auto next_sp=run.binary("sub",run.read(esp),"4");
+            const auto status=run.value("call i32 @wr_llvm_stack_store(ptr %memory, i32 "+next_sp+
+                                        ", i32 "+std::to_string(instruction->next())+", i32 32)");
+            emit_memory_status(run,run.value("icmp ne i32 "+status+", 0"),count++);
+            run.write(esp,next_sp);
+            ++memory_count;
+            ++stack_count;
+            exit=MemoryRunExit::direct_call;
+            break;
+        }
         if(instruction->flow==Flow::ret) {
             // An existing memory prefix can retire together with a checked
             // near return. Entering the return alone uses its ordinary case.
@@ -893,7 +908,7 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
     }
     if(!memory_count || (count<2 && !stack_count))return std::nullopt;
     auto parameters=std::string(memory_run_parameters);
-    if(exit!=MemoryRunExit::sequential) {
+    if(exit==MemoryRunExit::near_return || exit==MemoryRunExit::conditional) {
         parameters+=", ptr nonnull align 4 %next_eip";
         run.ir<<"  store i32 "<<next_eip<<", ptr %next_eip, align 4\n";
     }
