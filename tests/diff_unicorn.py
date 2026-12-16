@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import random
 from pathlib import Path
 import struct
 import subprocess
@@ -203,6 +205,64 @@ class DiffUnicornTests(unittest.TestCase):
                     self.assertEqual(report['coverage']['vector_outcomes'][disposition], 2)
                     self.assertEqual(sum(report['coverage']['vector_outcomes'].values()), 2)
                     self.assertEqual(diff_unicorn.result_exit(report, True), status)
+
+    @unittest.skipUnless(diff_unicorn.Uc is not None, 'unicorn package not installed')
+    def test_normalized_oracle_zeros_unseeded_stack_and_scratch_on_each_case(self) -> None:
+        # Store to an otherwise unseeded byte in each arena, then read both.
+        writer = bytes.fromhex('c60500f00028aa c605f0000029bb c3')
+        reader = bytes.fromhex('0fb60500f00028 0fb60df0000029 c3')
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / 'arena.exe'
+            image.write_bytes(build_synthetic_pe32(writer.ljust(0x20, b'\xcc') + reader))
+            mapping = diff_unicorn.parse_pe32_mapped(image)
+            rng = random.Random(1337)
+            vectors = [diff_unicorn.build_vector(rng, entry, 30, False) for entry in (0x401000, 0x401020)]
+            for vector in vectors:
+                vector['mem'] = vector['mem'][:1]
+            for normalized, expected in ((False, [0xaa, 0xbb]), (True, [0, 0])):
+                with self.subTest(normalized=normalized):
+                    oracle = diff_unicorn.UnicornOracle([mapping], normalize_generated_arenas=normalized)
+                    self.assertTrue(oracle.run_vector(vectors[0])['ok'])
+                    read = oracle.run_vector(vectors[1])
+                    self.assertTrue(read['ok'])
+                    self.assertEqual(read['regs'][:2], expected)
+
+    def test_generated_arena_protocol_is_compact_and_required_from_runner(self) -> None:
+        entry = 0x401000
+        same = {'ok': True, 'eip': diff_unicorn.SENTINEL, 'regs': [0] * 8, 'flags': 0,
+                'xmm': ['00' * 16] * 8, 'dumps': [], 'entry': entry}
+        fixture = b'entry 0x00401000\nsentinel 0xdeadf00d\nbudget 5\nregs ' + b' '.join([b'0x00000000']*10) + b'\n'
+        fixture += b''.join(b'xmm' + str(index).encode() + b' ' + b'00'*16 + b'\n' for index in range(8))
+        vector = {'entry': entry, 'sentinel': diff_unicorn.SENTINEL, 'budget': 5, 'regs': [0]*8, 'flags': 0,
+                  'mxcsr': 0, 'xmm': [bytes(16)]*8, 'mem': [], 'dumps': []}
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / 'leaf.exe'
+            image.write_bytes(build_synthetic_pe32(b'\xc3'))
+            spec = Path(tmp) / 'authored.spec'
+            diff_unicorn.write_diff_spec(spec, [vector])
+            self.assertEqual(spec.read_bytes(), fixture.replace(b'\n', os.linesep.encode()))
+            diff_unicorn.write_diff_spec(spec, [vector], normalize_generated_arenas=True)
+            self.assertEqual(spec.read_text(), 'generated-arenas-v1\n' + fixture.decode())
+
+            for echo in (None, 'different-policy', diff_unicorn.GENERATED_ARENA_POLICY):
+                with self.subTest(echo=echo):
+                    def run_fixture(command, **_):
+                        self.assertEqual(Path(command[-2]).read_text().splitlines()[0], 'generated-arenas-v1')
+                        receipt = {'cases': [same]}
+                        if echo is not None:
+                            receipt['generated_arena_policy'] = echo
+                        Path(command[-1]).write_text(json.dumps(receipt))
+                        return subprocess.CompletedProcess(command, 0)
+                    with patch.object(diff_unicorn, 'UnicornOracle') as oracle, \
+                            patch.object(diff_unicorn.subprocess, 'run', side_effect=run_fixture):
+                        oracle.return_value.run_vector.return_value = same
+                        report = diff_unicorn.run_differential_test(
+                            image, image, [entry], vectors_per_fn=1, normalize_generated_arenas=True)
+                    correct = echo == diff_unicorn.GENERATED_ARENA_POLICY
+                    self.assertEqual(diff_unicorn.result_exit(report, False), 0 if correct else 1)
+                    self.assertEqual(report['coverage']['vector_outcomes']['runner_missing'], 0 if correct else 1)
+                    self.assertEqual(report['provenance']['request']['generated_arena_policy'],
+                                     diff_unicorn.GENERATED_ARENA_POLICY)
 
     @unittest.skipUnless(diff_unicorn.Uc is not None, 'unicorn package not installed')
     def test_memory_faults_are_compared_separately_from_returning_vectors(self) -> None:

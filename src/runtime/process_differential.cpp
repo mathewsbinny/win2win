@@ -36,6 +36,13 @@ std::string to_hex(std::span<const std::uint8_t> bytes) {
     return s;
 }
 
+// The optional generated-vector policy owns only these two RW scratch
+// ranges. Its stable layout is shared with tools/diff_unicorn.py.
+constexpr std::array generated_arenas{
+    std::pair<U32,U32>{0x28000000u,0x10000u},
+    std::pair<U32,U32>{0x29000000u,0x1000u},
+};
+
 struct DiffCase {
     U32 entry{}, sentinel{0xdeadf00du}, flags{0x202u}, mxcsr{0x1f80u};
     std::uint64_t budget{100000};
@@ -52,7 +59,7 @@ struct DiffCase {
     bool active{};
 };
 
-std::vector<DiffCase> read_cases(const std::filesystem::path& spec_path) {
+std::vector<DiffCase> read_cases(const std::filesystem::path& spec_path,bool& normalize_arenas) {
     std::ifstream in(spec_path);
     if(!in)throw std::runtime_error("cannot open diff spec: "+spec_path.string());
     std::vector<DiffCase> cases;
@@ -64,6 +71,13 @@ std::vector<DiffCase> read_cases(const std::filesystem::path& spec_path) {
         if(line=="---"){if(cur.active){cases.push_back(std::move(cur));cur=DiffCase{};}continue;}
         std::istringstream ls(line);
         std::string key;ls>>key;
+        if(key=="generated-arenas-v1") {
+            std::string trailing;
+            if(normalize_arenas || cur.active || !cases.empty() || ls>>trailing)
+                throw std::runtime_error("generated-arenas-v1 must appear once before all cases");
+            normalize_arenas=true;
+            continue;
+        }
         cur.active=true;
         if(key=="entry"){std::string v;ls>>v;cur.entry=U32(std::stoull(v,nullptr,0));}
         else if(key=="sentinel"){std::string v;ls>>v;cur.sentinel=U32(std::stoull(v,nullptr,0));}
@@ -112,8 +126,16 @@ void run_process_differential(Process& process,const Image& image,std::span<cons
                               const std::filesystem::path& spec_path,const std::filesystem::path& output_path) {
     if constexpr (!track_defined_flags)
         throw std::runtime_error("Differential replay requires WIN2WIN_TRACK_DEFINED_FLAGS=ON");
-    const auto cases=read_cases(spec_path);
+    bool normalize_arenas=false;
+    const auto cases=read_cases(spec_path,normalize_arenas);
     process.memory.set_single_threaded(true);
+    if(normalize_arenas) {
+        for(const auto& [base,size]:generated_arenas)
+            if(!process.memory.available(base,size))
+                throw std::runtime_error("generated differential arena overlaps a guest memory reservation");
+        for(const auto& [base,size]:generated_arenas)
+            process.memory.map(base,size,Memory::Read|Memory::Write);
+    }
     // Snapshot writable PE image sections once so each case starts with clean .data/.bss.
     struct SectionSnapshot { U32 va; std::vector<std::uint8_t> bytes; };
     std::vector<SectionSnapshot> writable_snapshots;
@@ -130,7 +152,10 @@ void run_process_differential(Process& process,const Image& image,std::span<cons
     snapshot_writable(image);
     for(const auto& mod:modules)snapshot_writable(mod.image);
     std::ostringstream out;
-    out<<"{\"schema\":\"win2win.diff-results.v1\",\"cases\":[";
+    out<<"{\"schema\":\"win2win.diff-results.v1\"";
+    if(normalize_arenas)
+        out<<",\"generated_arena_policy\":\"win2win.diff-generated-arenas.v1\"";
+    out<<",\"cases\":[";
     for(std::size_t ci=0;ci<cases.size();++ci) {
         if(ci) {
             out<<',';
@@ -138,13 +163,24 @@ void run_process_differential(Process& process,const Image& image,std::span<cons
                 process.memory.copy_in(snap.va,snap.bytes);
         }
         const auto& dc=cases[ci];
+        if(normalize_arenas)
+            for(const auto& [base,size]:generated_arenas)process.memory.fill(base,size,0);
         for(const auto& [addr,bytes]:dc.mem) {
             if(bytes.empty())continue;
-            const U32 start_page=addr&~4095u;
-            const U32 end_page=U32(((std::uint64_t(addr)+bytes.size()+4095ull)&~4095ull));
-            for(U32 p=start_page;p<end_page;p+=4096u) {
-                if(process.memory.available(p,4096u))
-                    process.memory.map(p,4096u,Memory::Read|Memory::Write);
+            if(normalize_arenas) {
+                const auto in_arena=[&](const auto& arena) {
+                    return addr>=arena.first &&
+                        std::uint64_t(addr)+bytes.size()<=std::uint64_t(arena.first)+arena.second;
+                };
+                if(!std::ranges::any_of(generated_arenas,in_arena))
+                    throw std::runtime_error("generated differential input bytes are outside the normalized arenas");
+            } else {
+                const U32 start_page=addr&~4095u;
+                const U32 end_page=U32(((std::uint64_t(addr)+bytes.size()+4095ull)&~4095ull));
+                for(U32 p=start_page;p<end_page;p+=4096u) {
+                    if(process.memory.available(p,4096u))
+                        process.memory.map(p,4096u,Memory::Read|Memory::Write);
+                }
             }
             process.memory.copy_in(addr,bytes);
         }

@@ -950,6 +950,14 @@ receipt. Exit code 3 indicates incomplete verification. A mismatch, an
 unavailable requested arithmetic or call comparison, or an invalid runner
 receipt returns 1.
 
+Add `--normalize-generated-arenas` to give generated vectors the same
+zero-initialized stack and scratch ranges in Unicorn and in the translated
+runner. Both reset the ranges before applying each vector's input bytes.
+Use this mode when comparing accesses outside the initialized stack
+window or checking that results are independent of case order. The
+runner must acknowledge the arena policy in its report. Earlier specs
+keep their original memory setup.
+
 Generated runners accept `--log-missed-edges <file.jsonl>` with
 `--fallback-interpreter`. Each record identifies the previous guest PC
 when known and the target PC successfully executed by the interpreter.

@@ -61,6 +61,32 @@ def verify_output_path_protection(executable: Path, pe: Path, out: Path) -> None
         assert log.read_bytes() == b'existing log\n'
 
 
+def verify_generated_diff_arenas(executable: Path, image: Path, output: Path, writer: int, reader: int) -> None:
+    def replay(name, normalize):
+        spec = output / f"diff-arenas-{name}.spec"
+        report = output / f"diff-arenas-{name}.json"
+        cases = []
+        for entry in (writer, reader):
+            lines = [f"entry 0x{entry:x}", "regs 0 0 0 0 0x28008000 0 0 0 0x202 0x1f80",
+                     "mem 0x28008000 0df0adde"]
+            if not normalize and entry == writer:
+                lines.extend(("mem 0x2800f000 00", "mem 0x290000f0 00"))
+            cases.append("\n".join(lines))
+        header = "generated-arenas-v1\n" if normalize else ""
+        spec.write_text(header + "\n---\n".join(cases) + "\n", encoding="ascii")
+        run([str(executable), str(image), "--diff-function", str(spec), str(report)])
+        return json.loads(report.read_bytes())
+
+    legacy = replay("legacy", False)
+    reset = replay("reset", True)
+    assert "generated_arena_policy" not in legacy
+    assert reset["generated_arena_policy"] == "win2win.diff-generated-arenas.v1"
+    assert len(legacy["cases"]) == len(reset["cases"]) == 2
+    assert all(case["ok"] for batch in (legacy, reset) for case in batch["cases"])
+    assert legacy["cases"][1]["regs"][:2] == [0xaa, 0xbb], legacy
+    assert reset["cases"][1]["regs"][:2] == [0, 0], reset
+
+
 def main():
     ap=argparse.ArgumentParser();ap.add_argument('--tool',type=Path,required=True);ap.add_argument('--out',type=Path,required=True);ap.add_argument('--cxx',default='c++');a=ap.parse_args();a.tool=a.tool.resolve();a.out=a.out.resolve();a.out.mkdir(parents=True,exist_ok=True)
     # This PE is also executed by the real Windows loader on Windows CI. It
@@ -99,6 +125,10 @@ def main():
     push(0);call('ExitProcess');emit('c3')
     failure=len(code);push(99);call('ExitProcess');emit('c3')
     for position in failures:struct.pack_into('<i',code,position,failure-position-4)
+    arena_writer = 0x401000 + len(code)
+    emit("c60500f00028aa c605f0000029bb c3")
+    arena_reader = 0x401000 + len(code)
+    emit("0fb60500f00028 0fb60df0000029 c3")
     raw=imports(code,names)
     # Complete OS/subsystem and stack/heap fields for the native Windows loader.
     for offset,value in [(4,(len(code)+511)&~511),(8,4096),(20,0x1000),(24,0x2000),
@@ -118,7 +148,7 @@ def main():
                          'oracle':'original PE32 executed by Windows, not Unicorn or the Win2Win runtime'}
     cfg=json.loads(run([str(a.tool),'cfg',str(pe)]).stdout);assert not cfg['diagnostics']
     project=a.out/'project';shutil.rmtree(project,ignore_errors=True)
-    run([str(a.tool),'project',str(pe),str(project)])
+    run([str(a.tool),'project',str(pe),str(project),'--seed',hex(arena_writer),'--seed',hex(arena_reader)])
     manifest=json.loads((project/'manifest.json').read_text());assert manifest['sha256']==hashlib.sha256(pe.read_bytes()).hexdigest()
     run(['cmake','-S',str(project),'-B',str(project/'build'),'-G','Ninja','-DCMAKE_BUILD_TYPE=Release',f'-DWIN2WIN_SOURCE={ROOT}', '-DWIN2WIN_OUTPUT_NAME=recompiled_program', f'-DCMAKE_CXX_COMPILER={a.cxx}'])
     run(['cmake','--build',str(project/'build'),'--target','recompiled_program','--parallel','2'], timeout=360)
@@ -129,6 +159,7 @@ def main():
     if os.name=='nt':assert (guest_root/'result.bin').read_bytes()==(native_root/'result.bin').read_bytes()
     evidence=json.loads(report.read_text());assert evidence['exited'] and evidence['exit_code']==0 and evidence['api_calls']==15,evidence
     assert evidence['instruction_map_sha256']==manifest['instruction_map_sha256'],evidence
+    verify_generated_diff_arenas(executable, pe, a.out, arena_writer, arena_reader)
     # A real input and generated program exercise typed failure telemetry. The
     # original error/process fields remain present for existing report readers.
     budget_report=a.out/'budget-fault.json'

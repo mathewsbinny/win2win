@@ -36,6 +36,8 @@ STACK_INIT_ESP = STACK_BASE + 0x8000
 SCRATCH_BASE = 0x29000000
 SCRATCH_SIZE = 0x1000
 SCRATCH_DUMP_LEN = 0x1000
+GENERATED_ARENA_POLICY = 'win2win.diff-generated-arenas.v1'
+GENERATED_ARENA_DIRECTIVE = 'generated-arenas-v1'
 STACK_DUMP_BEFORE = 256
 STACK_DUMP_AFTER = 256
 STATUS_FLAGS_MASK = 0x8D5  # CF|PF|AF|ZF|SF|OF
@@ -216,7 +218,7 @@ class UnicornOracle:
     """Reusable Unicorn x86-32 oracle with mapped PE image(s) + scratch arenas."""
 
     def __init__(self, images: list[tuple[int, int, bytes, list[int]]], *,
-                 track_memory_faults: bool = False) -> None:
+                 track_memory_faults: bool = False, normalize_generated_arenas: bool = False) -> None:
         if Uc is None:
             raise RuntimeError('unicorn package is not installed; run: pip install unicorn')
         self.mu = Uc(UC_ARCH_X86, UC_MODE_32)
@@ -238,6 +240,9 @@ class UnicornOracle:
             self._image_ranges.append((idx, base, base + size))
         self.mu.mem_map(STACK_BASE, STACK_SIZE, UC_PROT_READ | UC_PROT_WRITE)
         self.mu.mem_map(SCRATCH_BASE, SCRATCH_SIZE, UC_PROT_READ | UC_PROT_WRITE)
+        self._arena_resets = ()
+        if normalize_generated_arenas:
+            self._arena_resets = ((STACK_BASE, bytes(STACK_SIZE)), (SCRATCH_BASE, bytes(SCRATCH_SIZE)))
 
         def _on_mem_write(_uc: Any, _access: int, address: int, size: int, _value: int, _user: Any) -> None:
             lo_page = address & ~0xFFF
@@ -325,7 +330,9 @@ class UnicornOracle:
         self._memory_fault = {}
         self._active_stubs = {stub[0]: stub for stub in vec.get('stubs', [])}
         self._stub_calls = []
-        # Reset writable scratch/stack memory
+        for addr, zeroes in self._arena_resets:
+            mu.mem_write(addr, zeroes)
+        # Overlay the explicitly initialized bytes after any arena reset.
         for addr, raw in vec['mem']:
             mu.mem_write(addr, raw)
         for reg_id, val in zip(self._gpr_ids, vec['regs']):
@@ -392,8 +399,8 @@ class UnicornOracle:
         }
 
 
-def write_diff_spec(path: Path, vectors: list[dict[str, Any]]) -> None:
-    lines: list[str] = []
+def write_diff_spec(path: Path, vectors: list[dict[str, Any]], *, normalize_generated_arenas: bool = False) -> None:
+    lines = [GENERATED_ARENA_DIRECTIVE] if normalize_generated_arenas else []
     for idx, vec in enumerate(vectors):
         if idx:
             lines.append('---')
@@ -628,6 +635,7 @@ def run_differential_test(
     fallback_interpreter: bool = False,
     compare_arithmetic_status: bool = False,
     require_complete: bool = False,
+    normalize_generated_arenas: bool = False,
 ) -> dict[str, Any]:
     rng = random.Random(seed)
     requested_vectors = max(0, vectors_per_fn)
@@ -644,6 +652,8 @@ def run_differential_test(
         'auto_stub_callees': auto_stub_callees, 'fallback_interpreter': fallback_interpreter,
         'compare_memory_faults': compare_memory_faults, 'compare_arithmetic_status': compare_arithmetic_status,
     }
+    if normalize_generated_arenas:
+        request['generated_arena_policy'] = GENERATED_ARENA_POLICY
     mapped_images: list[tuple[int, int, bytes, list[int]]] = []
     base, size, mapped, prots = parse_pe32_mapped(image)
     request['image_base'] = base
@@ -660,7 +670,8 @@ def run_differential_test(
 
     provenance = {'request': request,
                   'request_sha256': sha256(json.dumps(request, separators=(',', ':'), sort_keys=True).encode()).hexdigest()}
-    oracle = UnicornOracle(mapped_images, track_memory_faults=compare_memory_faults)
+    oracle = UnicornOracle(mapped_images, track_memory_faults=compare_memory_faults,
+                           normalize_generated_arenas=normalize_generated_arenas)
     runnable_requests: list[tuple[dict[str, Any], int]] = []
     runnable_vectors: list[dict[str, Any]] = []
     uc_results: list[dict[str, Any]] = []
@@ -760,7 +771,7 @@ def run_differential_test(
             with tempfile.TemporaryDirectory() as tmp:
                 spec_path = Path(tmp) / 'batch.spec'
                 out_path = Path(tmp) / 'batch.json'
-                write_diff_spec(spec_path, runnable_vectors)
+                write_diff_spec(spec_path, runnable_vectors, normalize_generated_arenas=normalize_generated_arenas)
                 provenance['runner_spec_sha256'] = file_digest(spec_path)
                 cmd = [str(runner), str(image)]
                 for mp in module_paths:
@@ -773,7 +784,10 @@ def run_differential_test(
                     raise RuntimeError(f'Win2Win diff runner failed (rc={proc.returncode}): {proc.stderr.strip()}')
                 raw = out_path.read_bytes()
                 provenance['runner_receipt_sha256'] = sha256(raw).hexdigest()
-                w2w_cases = json.loads(raw.decode('utf-8'))['cases']
+                runner_report = json.loads(raw.decode('utf-8'))
+                if normalize_generated_arenas and runner_report.get('generated_arena_policy') != GENERATED_ARENA_POLICY:
+                    raise RuntimeError('Win2Win diff runner did not acknowledge the generated arena reset policy')
+                w2w_cases = runner_report['cases']
         if len(w2w_cases) != len(uc_results):
             raise RuntimeError(f'case count mismatch: uc={len(uc_results)} w2w={len(w2w_cases)}')
         if any(file_digest(path) != expected for path, expected in input_files):
@@ -798,7 +812,7 @@ def run_differential_test(
                 if not isinstance(attempts, int) or not isinstance(retired, int) or not 0 <= retired <= attempts:
                     raise RuntimeError(f'runner case {idx} has missing or invalid fallback dispatch counts')
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError) as error:
-        if not require_complete:
+        if not (require_complete or normalize_generated_arenas):
             raise
         # A partial positional receipt cannot prove which requests returned
         # results, particularly when several vectors share an entry address.
@@ -932,6 +946,8 @@ def main() -> int:
                         help='Compare first unmapped/protected read, write, or execute faults separately from return state')
     parser.add_argument('--compare-arithmetic-status', action='store_true',
                         help='Compare MXCSR and x87 status on returning vectors in a separate report')
+    parser.add_argument('--normalize-generated-arenas', action='store_true',
+                        help='Reset the same generated stack and scratch pages in both engines before each vector')
     parser.add_argument('--require-complete', action='store_true',
                         help='Exit 3 if any requested work was deferred, skipped, or untranslated without a mismatch')
     parser.add_argument('--report', type=Path, help='Optional JSON report output path')
@@ -979,6 +995,7 @@ def main() -> int:
         fallback_interpreter=args.fallback_interpreter,
         compare_arithmetic_status=args.compare_arithmetic_status,
         require_complete=args.require_complete,
+        normalize_generated_arenas=args.normalize_generated_arenas,
     )
     if args.report:
         args.report.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
@@ -1024,8 +1041,8 @@ def main() -> int:
         coverage = report['coverage']
         print(f"differential coverage: {coverage['status']} "
               f"({coverage['requested_functions']} function requests, {coverage['requested_vectors']} vectors)")
-        if 'runner_error' in report['provenance']:
-            print(f"  RUNNER {report['provenance']['runner_error']}")
+    if 'runner_error' in report['provenance']:
+        print(f"  RUNNER {report['provenance']['runner_error']}")
     return result_exit(report, args.require_complete)
 
 
