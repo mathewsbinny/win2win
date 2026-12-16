@@ -68,8 +68,22 @@ terminal returns increased LLVM emission from 5,518 to 5,742 sites. The sample
 instruction and dispatcher hashes matched across the comparisons. The packed
 move change reduced linked size by 19,968 bytes. Enabling terminal returns then
 added 34,816 bytes. Native fixture comparisons cover exact resume behavior,
-guest flags, byte guards, alignment and stack faults. These measurements cover
-the selected sample and authored fixtures.
+guest flags, byte guards, alignment and stack faults. A separate opt-in JZ/JNZ
+pass brought the same sample to 5,951 LLVM sites. Re-adding one known seed to
+the terminal-return sample rebuilt two C++ objects and one LLVM object in
+each of three trials and restored all 660 generated source hashes.
+
+The `windows-clang-release` preset uses a separate build directory and
+disables differential flag metadata. The diagnostic preset keeps that
+tracking. Both presets produced the same guest-observed EFLAGS and matched
+the authored stop, resume and fault behavior. The release executable was
+38,400 bytes smaller in that comparison.
+
+The matched compiler comparison rebuilt 110 generated objects and relinked
+with cached runtime objects. With identical Unity inputs, eight jobs and
+flag tracking disabled, the warm medians were 43.22 seconds with MSVC and
+10.49 seconds with clang-cl and LLD. The linked sizes were 7,268,864 and
+9,409,536 bytes, respectively.
 
 The C++ register-residency probe matched local-copy and default snapshots in
 both flag tracking configurations. The opt-in local copy increased
