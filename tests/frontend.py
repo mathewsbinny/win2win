@@ -2965,6 +2965,14 @@ class Frontend(unittest.TestCase):
         self.assertEqual(clang['cacheVariables']['CMAKE_CXX_COMPILER'], 'clang-cl')
         self.assertEqual(clang['cacheVariables']['CMAKE_LINKER_TYPE'], 'LLD')
         self.assertEqual(presets['buildPresets'][0]['configurePreset'], clang['name'])
+        self.assertNotIn('WIN2WIN_TRACK_DEFINED_FLAGS', clang['cacheVariables'])
+        release = presets['configurePresets'][1]
+        self.assertEqual(release['name'], 'windows-clang-release')
+        self.assertEqual(release['inherits'], clang['name'])
+        self.assertEqual(release['binaryDir'], '${sourceDir}/build-clang-release')
+        self.assertNotEqual(release['binaryDir'], clang['binaryDir'])
+        self.assertIs(release['cacheVariables']['WIN2WIN_TRACK_DEFINED_FLAGS'], False)
+        self.assertEqual(presets['buildPresets'][1]['configurePreset'], release['name'])
         previous_preset = (preset_file.stat().st_mtime_ns, preset_bytes)
         main = project / 'main.cpp'
         previous_main = (main.stat().st_mtime_ns, main.read_bytes())

@@ -1888,10 +1888,20 @@ endif()
         "CMAKE_CXX_COMPILER": "clang-cl",
         "CMAKE_LINKER_TYPE": "LLD"
       }
+    },
+    {
+      "name": "windows-clang-release",
+      "displayName": "Windows production (clang-cl and LLD)",
+      "inherits": "windows-clang",
+      "binaryDir": "${sourceDir}/build-clang-release",
+      "cacheVariables": {
+        "WIN2WIN_TRACK_DEFINED_FLAGS": false
+      }
     }
   ],
   "buildPresets": [
-    { "name": "windows-clang", "configurePreset": "windows-clang" }
+    { "name": "windows-clang", "configurePreset": "windows-clang" },
+    { "name": "windows-clang-release", "configurePreset": "windows-clang-release" }
   ]
 }
 )json";
@@ -2095,7 +2105,9 @@ endif()
         "```powershell\n"
         "cmake --preset windows-clang -DWIN2WIN_SOURCE=C:/path/to/win2win\n"
         "cmake --build --preset windows-clang --parallel\n"
-        "```\n";
+        "```\n"
+        "\nThe `windows-clang-release` preset builds in `build-clang-release` with "
+        "`WIN2WIN_TRACK_DEFINED_FLAGS=OFF`. Use `windows-clang` for differential runs.\n";
     if(!modules.empty())files["README.md"]+=
         "\nThis bundle also requires one --module <original.dll> per DLL listed in manifest.json. "
         "Win2Win verifies each original SHA-256 before loading the statically linked guest bundle.\n";

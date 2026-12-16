@@ -388,6 +388,16 @@ cmake --preset windows-clang -DWIN2WIN_SOURCE=C:/path/to/win2win
 cmake --build --preset windows-clang --parallel
 ```
 
+For a production build, `windows-clang-release` selects
+`WIN2WIN_TRACK_DEFINED_FLAGS=OFF` in its own `build-clang-release` directory.
+Guest EFLAGS still follow the instruction semantics. Use `windows-clang`
+when collecting differential status-flag evidence.
+
+```powershell
+cmake --preset windows-clang-release -DWIN2WIN_SOURCE=C:/path/to/win2win
+cmake --build --preset windows-clang-release --parallel
+```
+
 For an independent register-state experiment, configure a fast function-lift
 build with `-DWIN2WIN_LOCAL_FAST_CPU=ON`. This isolates the generated
 function's integer state from guest memory pointers and synchronizes it on
