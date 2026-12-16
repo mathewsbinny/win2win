@@ -257,6 +257,79 @@ class Frontend(unittest.TestCase):
         self.assertFalse(json.loads((conflict / 'combined.json').read_text())['accepted'])
         self.assertFalse((conflict / 'verified-seeds.txt').exists())
 
+    @unittest.skipUnless(importlib.util.find_spec('pefile'), 'offline vtable audit requires pefile')
+    def test_vtable_inventory_trials_preserve_slot_provenance(self):
+        # The entry jumps back to the baseline MOV through a later block.
+        # A seed inside the MOV's immediate decodes first in the trial.
+        code = bytes.fromhex('e92b000000').ljust(0x10, b'\xcc')
+        code += bytes.fromhex('b8c3000000 c3')
+        code = code.ljust(0x30, b'\xcc') + bytes.fromhex('e9dbffffff')
+        code = code.ljust(0x40, b'\xcc') + bytes.fromhex('83e904 c3')
+        code = code.ljust(0x50, b'\xcc') + bytes.fromhex('33c0 c3')
+        data = bytearray(0x100)
+        for offset, value in ((0, 0x402040), (4, 0x401010), (8, 0x401040), (12, 0x401011),
+                              (0x18, 0x402040), (0x1c, 0x401040), (0x44, 4),
+                              (0x4c, 0x402060), (0x50, 0x402080), (0x88, 1), (0xa0, 0x401050)):
+            put32(data, offset, value)
+        data[0x68:0x70] = b'.?AVC@@\0'
+        struct.pack_into('<II10H', data, 0xb0, 0x2000, 28, 0x3000, 0x3004, 0x3008, 0x300c,
+                         0x3018, 0x301c, 0x304c, 0x3050, 0x30a0, 0)
+        image = make_pe(code, data)
+        put32(image, 0x98+96+5*8, 0x20b0)
+        put32(image, 0x98+100+5*8, 28)
+        graph = self.path / 'vtable-baseline'
+        self.invoke('graph-export', image, graph, '--entry-only', '--max-instructions', '50')
+        pins = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in graph.iterdir()}
+        root = pathlib.Path(__file__).resolve().parents[1]
+        inventory = self.path / 'vtable-inventory.json'
+        result = subprocess.run(
+            [sys.executable, '-B', str(root / 'tools/audit_relocated_vtables.py'),
+             '--image', str(self.path / 'input.exe'), '--graph', str(graph), '--out', str(inventory)],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        source = json.loads(inventory.read_bytes())
+        self.assertEqual(source['candidates'], [{'va': 0x401011}, {'va': 0x401040}])
+
+        command = [sys.executable, '-B', str(root / 'tools/verify_trace_batch.py'),
+                   '--tool', str(EXE), '--image', str(self.path / 'input.exe'), '--graph', str(graph),
+                   '--vtable-audit', str(inventory)]
+        out = self.path / 'vtable-seed-batch'
+        completed = subprocess.run(command + ['--out', str(out)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(completed.returncode, 3, completed.stderr)
+        batch = json.loads((out / 'batch.json').read_bytes())
+        self.assertEqual(batch['status'], 'partially_verified')
+        self.assertEqual(batch['graph_sha256'], pins)
+        self.assertEqual(batch['verified_seeds'], [0x401040])
+        self.assertEqual(batch['isolated_rejections'], [0x401011])
+        self.assertEqual((out / 'verified-seeds.txt').read_text(), '0x00401040\n')
+        self.assertEqual((out / 'protected-vtable-pcs.txt').read_text(), '0x00401010\n')
+        decisions = {row['va']: row for row in batch['results']}
+        self.assertEqual({va: row['status'] for va, row in decisions.items()}, {
+            0x401010: 'already_indexed', 0x401011: 'layout_sensitive',
+            0x401040: 'verified', 0x401050: 'reference_only',
+        })
+        self.assertEqual(decisions[0x401011]['layout_conflict_count'], 1)
+        self.assertTrue(decisions[0x401011]['unadmitted_trial_root'])
+        self.assertEqual([ref['slot_va'] for ref in decisions[0x401040]['references']],
+                         [0x402008, 0x40201c])
+        self.assertTrue(decisions[0x401050]['references'][0]['mapped_writable'])
+
+        limited = self.path / 'vtable-limited'
+        completed = subprocess.run(command + ['--out', str(limited), '--limit', '1'],
+                                   capture_output=True, text=True, timeout=30)
+        self.assertEqual(completed.returncode, 3, completed.stderr)
+        decisions = json.loads((limited / 'batch.json').read_bytes())['results']
+        self.assertEqual(decisions[2]['status'], 'deferred')
+        self.assertFalse((limited / 'verified-seeds.txt').exists())
+
+        source['candidates'].append({'va': 0x401050})
+        inventory.write_text(json.dumps(source), encoding='utf-8')
+        rejected = self.path / 'vtable-invalid-input'
+        completed = subprocess.run(command + ['--out', str(rejected)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(completed.returncode, 1, completed.stderr)
+        self.assertIn('vtable candidate list disagrees with unindexed RTTI references', completed.stderr)
+        self.assertFalse(rejected.exists())
+
     @unittest.skipUnless(all(importlib.util.find_spec(name) for name in ('capstone', 'unicorn')),
                          'offline dispatch replay requires Capstone and Unicorn')
     def test_trace_dispatch_replay_keeps_pre_push_operand_and_reports_skips(self):

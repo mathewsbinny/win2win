@@ -1,4 +1,4 @@
-"""Turn archived trace observations into a pinned, verified seed batch."""
+"""Validate trace or relocation-backed RTTI candidates against a pinned graph."""
 
 from __future__ import annotations
 
@@ -9,9 +9,9 @@ import struct
 import subprocess
 import sys
 
-from audit_trace_edges import GRAPH_FILES, audit
+from audit_trace_edges import GRAPH_FILES, audit, select_records
 from compile_frida_trace import compile_traces
-from compile_trace_profile import file_sha256, write_json_atomic
+from compile_trace_profile import file_sha256, uint32, write_json_atomic
 
 
 def read_json(path: Path) -> dict:
@@ -39,29 +39,27 @@ def discovery_args(discovery: dict, out: Path) -> list[str]:
     return args + ['--seed-file', str(seeds)]
 
 
-def verify_batch(tool: Path, image: Path, modules: list[Path], trace: dict,
-                 graph: Path, out: Path, limit: int | None) -> tuple[dict, int]:
+def trial_args(image: Path, modules: list[Path], graph: Path, out: Path,
+               addresses: set[int], protected_filename: str) -> list[str]:
     manifest = read_json(graph / 'graph-manifest.json')
-    trace_audit = audit(trace, graph)
-    if set(trace_audit['graph_sha256']) != set(GRAPH_FILES):
-        raise ValueError('pinned baseline must have all six graph files')
+    if manifest.get('schema') != 'win2win.graph-export.v1' or manifest.get('diagnostics'):
+        raise ValueError('expected a diagnostic-free graph export')
     images = [file_sha256(path) for path in [image, *modules]]
     if images != [row['sha256'] for row in manifest['images']]:
         raise ValueError('supplied image and modules differ from the ordered pinned graph images')
-    candidates = [row['va'] for row in trace_audit['candidates']]
-    selected = candidates[:limit]
     out.mkdir(parents=True, exist_ok=False)
-    write_json_atomic(out / 'trace-edge-audit.json', trace_audit)
     args = discovery_args(manifest['discovery'], out)
     for module in modules:
         args.extend(['--module', str(module)])
-    protected = out / 'protected-trace-pcs.txt'
-    addresses = {row['va'] for row in trace_audit['targets']}
-    addresses.update(row['source_va'] for row in trace_audit['edges'])
+    protected = out / protected_filename
     write_addresses(protected, sorted(addresses))
-    args.extend(['--baseline-graph', str(graph), '--preserve-baseline-layout',
-                 '--protected-pc-file', str(protected)])
+    return args + ['--baseline-graph', str(graph), '--preserve-baseline-layout',
+                   '--protected-pc-file', str(protected)]
 
+
+def verify_candidates(tool: Path, image: Path, out: Path, args: list[str],
+                      candidates: list[int], limit: int | None) -> tuple[dict, int, list[dict]]:
+    selected = candidates[:limit]
     def stage(name: str, schema: str, *options: str) -> tuple[dict, int]:
         report = out / f'{name}.json'
         log = out / f'{name}.log'
@@ -77,17 +75,14 @@ def verify_batch(tool: Path, image: Path, modules: list[Path], trace: dict,
             raise ValueError(f'unexpected report schema in {report}')
         return result, status
 
-    report = {'schema': 'win2win.trace-seed-batch.v1', 'graph_sha256': trace_audit['graph_sha256'],
-              'edge_summary': trace_audit['summary'], 'target_count': len(trace_audit['targets']),
-              'unrecorded_source_kinds': trace_audit['unrecorded_source_kinds'],
-              'selected': selected, 'deferred': candidates[len(selected):],
+    report = {'selected': selected, 'deferred': candidates[len(selected):],
               'isolated_rejections': [], 'verified_seeds': []}
     if not selected:
         baseline, status = stage('baseline', 'win2win.baseline-graph-check.v1', '--baseline-only')
         if status or baseline.get('matches') is not True:
             raise ValueError('baseline check did not establish a match')
         report['status'] = 'no_candidates'
-        return report, 0
+        return report, 0, []
 
     trials = out / 'trial-seeds.txt'
     write_addresses(trials, selected)
@@ -112,7 +107,94 @@ def verify_batch(tool: Path, image: Path, modules: list[Path], trace: dict,
             write_addresses(out / 'verified-seeds.txt', accepted)
             report['verified_seeds'] = accepted
             report['status'] = 'partially_verified' if report['isolated_rejections'] else 'verified'
-    return report, 0 if report['status'] == 'verified' else 3
+    return report, (0 if report['status'] == 'verified' else 3), results
+
+
+def verify_batch(tool: Path, image: Path, modules: list[Path], trace: dict,
+                 graph: Path, out: Path, limit: int | None) -> tuple[dict, int]:
+    trace_audit = audit(trace, graph)
+    if set(trace_audit['graph_sha256']) != set(GRAPH_FILES):
+        raise ValueError('pinned baseline must have all six graph files')
+    addresses = {row['va'] for row in trace_audit['targets']}
+    addresses.update(row['source_va'] for row in trace_audit['edges'])
+    args = trial_args(image, modules, graph, out, addresses, 'protected-trace-pcs.txt')
+    write_json_atomic(out / 'trace-edge-audit.json', trace_audit)
+    outcome, status, _ = verify_candidates(tool, image, out, args,
+                                           [row['va'] for row in trace_audit['candidates']], limit)
+    return ({'schema': 'win2win.trace-seed-batch.v1', 'graph_sha256': trace_audit['graph_sha256'],
+             'edge_summary': trace_audit['summary'], 'target_count': len(trace_audit['targets']),
+             'unrecorded_source_kinds': trace_audit['unrecorded_source_kinds']} | outcome, status)
+
+
+def verify_vtable_batch(tool: Path, image: Path, modules: list[Path], vtable_audit: dict,
+                        graph: Path, out: Path, limit: int | None) -> tuple[dict, int]:
+    if vtable_audit.get('schema') != 'win2win.relocated-vtable-audit.v1':
+        raise ValueError('unsupported vtable audit schema')
+    image_sha = file_sha256(image)
+    if vtable_audit.get('image_sha256') != image_sha:
+        raise ValueError('vtable audit does not describe the supplied primary image')
+    graph_hashes = {name: file_sha256(graph / name) for name in GRAPH_FILES}
+    source_pins = {'manifest': 'graph-manifest.json', 'pcs': 'pcs.u32le'}
+    supplied_pins = vtable_audit['graph_sha256']
+    if not isinstance(supplied_pins, dict):
+        raise ValueError('vtable graph hashes must be an object')
+    if 'ingress_provenance' in supplied_pins:
+        source_pins['ingress_provenance'] = 'ingress-provenance.u32le'
+    if any(supplied_pins.get(key) != graph_hashes[name] for key, name in source_pins.items()):
+        raise ValueError('vtable audit does not describe the supplied graph')
+
+    inventory = vtable_audit.get('target_references')
+    if not isinstance(inventory, list):
+        raise ValueError('vtable audit needs target_references from audit_relocated_vtables.py')
+    primary = read_json(graph / 'graph-manifest.json')['images'][0]
+    lo, hi = primary['base'], primary['base'] + primary['size']
+    rows = {}
+    rtti = set()
+    for row in inventory:
+        target = uint32(row['va'], 'vtable target')
+        if target in rows or not isinstance(row['references'], list) or not row['references']:
+            raise ValueError('vtable references must have one nonempty record per target')
+        if not lo <= target < hi or any(
+                not lo <= uint32(reference['slot_va'], 'vtable source slot') < hi
+                for reference in row['references']):
+            raise ValueError('vtable targets and reference slots must belong to the primary image')
+        rows[target] = row
+        if any(reference['kind'] == 'rtti_vtable_slot' for reference in row['references']):
+            rtti.add(target)
+    indexed = {pc for pc, in select_records(graph / 'pcs.u32le', struct.Struct('<I'), set(rows))}
+    if any(row['indexed'] is not (va in indexed) for va, row in rows.items()):
+        raise ValueError('vtable audit disagrees with pinned instruction boundaries')
+    expected = sorted(rtti - indexed)
+    candidates = sorted(uint32(row['va'], 'vtable candidate') for row in vtable_audit['candidates'])
+    if candidates != expected:
+        raise ValueError('vtable candidate list disagrees with unindexed RTTI references')
+
+    args = trial_args(image, modules, graph, out, indexed, 'protected-vtable-pcs.txt')
+    write_json_atomic(out / 'vtable-audit.json', vtable_audit)
+    outcome, status, trials = verify_candidates(tool, image, out, args, candidates, limit)
+    isolated = {row['root']: row['report'] for row in trials}
+    verified = set(outcome['verified_seeds'])
+    results = []
+    for target, row in sorted(rows.items()):
+        decision = dict(row)
+        if target in indexed:
+            decision['status'] = 'already_indexed'
+        elif target not in rtti:
+            decision['status'] = 'reference_only'
+        elif target not in isolated:
+            decision['status'] = 'deferred'
+        elif target in verified:
+            decision['status'] = 'verified'
+        elif not isolated[target]['accepted']:
+            conflicts = isolated[target].get('layout_conflicts', [])
+            decision['status'] = 'layout_sensitive' if conflicts else 'isolated_rejected'
+            decision['layout_conflict_count'] = len(conflicts)
+            decision['unadmitted_trial_root'] = target in isolated[target]['unadmitted_trial_roots']
+        else:
+            decision['status'] = 'combined_rejected'
+        results.append(decision)
+    return ({'schema': 'win2win.vtable-seed-batch.v1', 'image_sha256': image_sha,
+             'graph_sha256': graph_hashes, 'results': results} | outcome, status)
 
 
 def main() -> int:
@@ -122,15 +204,20 @@ def main() -> int:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument('--trace', type=Path)
     source.add_argument('--frida-input', type=Path, action='append')
+    source.add_argument('--vtable-audit', type=Path)
     parser.add_argument('--module', type=Path, action='append', default=[])
     parser.add_argument('--limit', type=int)
     args = parser.parse_args()
     if args.limit is not None and args.limit < 1:
         parser.error('--limit must be positive')
     try:
-        trace = read_json(args.trace) if args.trace else compile_traces(args.image, args.frida_input)
-        report, status = verify_batch(args.tool.resolve(strict=True), args.image, args.module,
-                                      trace, args.graph, args.out, args.limit)
+        tool = args.tool.resolve(strict=True)
+        if args.vtable_audit:
+            report, status = verify_vtable_batch(tool, args.image, args.module, read_json(args.vtable_audit),
+                                                 args.graph, args.out, args.limit)
+        else:
+            trace = read_json(args.trace) if args.trace else compile_traces(args.image, args.frida_input)
+            report, status = verify_batch(tool, args.image, args.module, trace, args.graph, args.out, args.limit)
         write_json_atomic(args.out / 'batch.json', report)
     except (OSError, ValueError, KeyError, TypeError, struct.error) as error:
         print(f'verify_trace_batch: {error}', file=sys.stderr)

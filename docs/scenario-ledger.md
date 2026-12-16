@@ -130,8 +130,18 @@ records HIGHLOW-backed executable addresses in ordinary initialized data.
 Ordinary references give the stored pointer value. The candidate list uses
 RTTI-backed references. Each reference records
 whether its guest page is writable, including when sections share a page.
-Use isolated seed validation before admitting targets. A writable table may
-change after load.
+A writable table may change after load. Pass the audit report directly to
+the pinned seed verifier with the same graph and helper DLLs.
+
+```sh
+python tools/verify_trace_batch.py --tool build/win2win --image local/game.exe \
+  --graph local/pinned-graph --vtable-audit local/vtables.json --out local/vtable-trial
+```
+
+The batch report retains the contributing slots for each target and records
+which entries the graph already contains, which references carry only stored
+data, and which trials hit protected instruction boundaries. Only seeds that
+pass both the isolated trial and the combined trial enter `verified-seeds.txt`.
 
 ## Compare observed API returns by scenario segment
 
