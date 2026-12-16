@@ -503,6 +503,16 @@ instructions, and gives the first C++-only guest PC for each mnemonic. The
 LLVM counts reflect the selected project and backend options. They measure
 static emission, while runtime dispatch and behavior require separate checks.
 
+Compare two LLVM-enabled exports of the same image and instruction map
+with `tools/compare_llvm_coverage.py`. It checks dispatcher identity and
+reports mnemonic counts, LLVM group totals, changed files and emitted
+byte differences. The site digests identify the LLVM membership in
+each export.
+
+```powershell
+python -B tools/compare_llvm_coverage.py --baseline path/to/base --candidate path/to/next --out path/to/llvm-comparison.json
+```
+
 Add `--experimental-llvm-memory-moves` to test flat-memory `MOV` with 8-,
 16-, or 32-bit operands, flat-memory `MOVSX` and `MOVZX` loads, and
 flat-memory `MOVSS` loads and stores in the same LLVM build. The bridge uses the
