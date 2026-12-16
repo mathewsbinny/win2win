@@ -534,6 +534,10 @@ int main(int argc,char** argv) {
                 if(command!="project")throw std::runtime_error("--experimental-llvm-terminal-register-jcc requires project");
                 project_options.llvm_terminal_register_jcc=true;continue;
             }
+            if(arg=="--experimental-llvm-shared-terminal-flags"){
+                if(command!="project")throw std::runtime_error("--experimental-llvm-shared-terminal-flags requires project");
+                project_options.llvm_shared_terminal_flags=true;continue;
+            }
             if(arg=="--experimental-llvm-terminal-jumps"){
                 if(command!="project")throw std::runtime_error("--experimental-llvm-terminal-jumps requires project");
                 project_options.llvm_terminal_jumps=true;continue;

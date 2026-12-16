@@ -24,10 +24,23 @@ struct Signature {
     auto operator<=>(const Signature&) const = default;
 };
 
+struct FlagBitsHelper {
+    unsigned width;
+    bool compare;
+    auto operator<=>(const FlagBitsHelper&) const = default;
+};
+
+struct SharedFlagBody {
+    FlagBitsHelper helper;
+    std::string body;
+};
+
 struct Definition {
     std::string symbol;
     Signature signature;
+    // Keep the original body as the key for exact aliases.
     std::string body;
+    std::optional<SharedFlagBody> shared_flags{};
 };
 
 struct Emission {
@@ -46,7 +59,8 @@ std::optional<RegisterRunEmission> emit_register_prefix(std::string_view symbol,
 // The caller retains the branch targets and the original single-step entry cases.
 std::optional<Emission> emit_register_branch(std::string_view symbol,
                                              std::span<const Instruction* const> instructions,
-                                             const lift_instruction::BranchCondition& branch);
+                                             const lift_instruction::BranchCondition& branch,
+                                             bool share_flags);
 
 // The caller proves both paths overwrite the comparison flags within the slice.
 std::optional<Emission> emit_branch(std::string_view symbol,const Instruction& compare,

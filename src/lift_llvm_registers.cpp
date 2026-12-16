@@ -14,6 +14,11 @@ using lift_operands::ScalarOperand;
 using lift_scalar_alu::Operation;
 using x86_operands::Register;
 
+std::string flag_bits_helper_name(FlagBitsHelper helper) {
+    return std::string(helper.compare?"wr_llvm_terminal_cmp_flags":"wr_llvm_terminal_test_flags")+
+           std::to_string(helper.width);
+}
+
 struct RunState {
     std::array<std::string,8> registers;
     std::array<bool,8> changed{};
@@ -172,8 +177,8 @@ struct Run : RunState {
         return binary("or",binary("or",zf,sf),pf);
     }
 
-    void write_flags(const std::string& result,const std::string& left,const std::string& right,
-                     unsigned width,bool arithmetic,bool subtract,const std::string& carry) {
+    std::string flag_bits(const std::string& result,const std::string& left,const std::string& right,
+                          unsigned width,bool arithmetic,bool subtract,const std::string& carry) {
         auto bits=sign_zero_parity(result,width);
         if(arithmetic) {
             const auto sign_bit=std::to_string(U32{1}<<(width-1));
@@ -185,6 +190,15 @@ struct Run : RunState {
             bits=binary("or",binary("or",bits,af),of);
             if(!carry.empty())bits=binary("or",bits,carry);
         }
+        return bits;
+    }
+
+    void write_flags(const std::string& result,const std::string& left,const std::string& right,
+                     unsigned width,bool arithmetic,bool subtract,const std::string& carry,bool share_bits) {
+        const auto bits=share_bits
+            ? value("call i32 @"+flag_bits_helper_name({width,arithmetic})+"(i32 "+result+
+                    (arithmetic?", i32 "+left+", i32 "+right+", i32 "+carry:"")+")")
+            : flag_bits(result,left,right,width,arithmetic,subtract,carry);
         constexpr auto logic_mask=STATUS_FLAGS&~AF;
         const auto written=arithmetic?(carry.empty()?STATUS_FLAGS&~CF:STATUS_FLAGS):logic_mask;
         flags=binary("or",binary("and",read_flags(),std::to_string(~written)),bits);
@@ -595,7 +609,7 @@ struct Run : RunState {
 
     template<class ReadOperand,class Store=std::nullptr_t>
     bool scalar_alu(const lift_scalar_alu::AluInstruction& alu,const ReadOperand& read_operand,
-                    const Store& store_before_flags=nullptr) {
+                    const Store& store_before_flags=nullptr,bool share_bits=false) {
         using lift_scalar_alu::Flags;
         constexpr bool deferred_store=!std::is_same_v<Store,std::nullptr_t>;
         if(alu.atomic || !alu.left || alu.flags!=(deferred_store?Flags::after_store:Flags::update))
@@ -645,7 +659,7 @@ struct Run : RunState {
             carry=value("zext i1 "+carry_bit+" to i32");
         }
         if constexpr(deferred_store)store_before_flags(result);
-        write_flags(result,a,b,width,arithmetic,subtract,carry);
+        write_flags(result,a,b,width,arithmetic,subtract,carry,share_bits);
         if constexpr(deferred_store)return true;
         return !alu.destination || write(*alu.destination,result);
     }
@@ -860,21 +874,43 @@ std::optional<RegisterRunEmission> emit_register_prefix(std::string_view symbol,
 
 std::optional<Emission> emit_register_branch(std::string_view symbol,
                                              std::span<const Instruction* const> instructions,
-                                             const lift_instruction::BranchCondition& branch) {
+                                             const lift_instruction::BranchCondition& branch,
+                                             bool share_flags) {
     const auto test=terminal_branch_test(branch);
     if(!test || instructions.empty())return std::nullopt;
     const auto mnemonic=instructions.back()->decoded.mnemonic;
     if(mnemonic!=ZYDIS_MNEMONIC_CMP && mnemonic!=ZYDIS_MNEMONIC_TEST)return std::nullopt;
 
     Run run;
-    for(const auto* instruction:instructions) {
+    for(const auto* instruction:instructions.first(instructions.size()-1)) {
         const auto lowered=lift_instruction::lower(*instruction,false);
         if(lowered.may_fault || lowered.needs_full_cpu || !run.append_register_instruction(lowered))
             return std::nullopt;
     }
-    const auto taken=run.value("zext i1 "+run.test_flags(*test)+" to i32");
-    run.finish({},"i32 "+taken);
-    return std::move(run).function(ReturnType::i32,symbol,register_parameters,true);
+    const auto terminal=lift_instruction::lower(*instructions.back(),false);
+    if(terminal.may_fault || terminal.needs_full_cpu)return std::nullopt;
+    const auto finish=[&](Run& body) {
+        const auto taken=body.value("zext i1 "+body.test_flags(*test)+" to i32");
+        body.finish({},"i32 "+taken);
+    };
+    std::optional<SharedFlagBody> shared;
+    if(share_flags && terminal.scalar_alu) {
+        const auto& alu=*terminal.scalar_alu;
+        if(alu.operation==Operation::compare || alu.operation==Operation::test) {
+            Run compact;
+            static_cast<RunState&>(compact)=run;
+            compact.ir<<run.ir.view();
+            if(compact.scalar_alu(alu,[&](const auto& operand){return compact.read(operand);},nullptr,true)) {
+                finish(compact);
+                shared=SharedFlagBody{{alu.width,alu.operation==Operation::compare},std::move(compact.ir).str()};
+            }
+        }
+    }
+    if(!run.append_register_instruction(terminal))return std::nullopt;
+    finish(run);
+    auto emitted=std::move(run).function(ReturnType::i32,symbol,register_parameters,true);
+    emitted.definition.shared_flags=std::move(shared);
+    return emitted;
 }
 
 std::optional<Emission> emit_branch(std::string_view symbol,const Instruction& compare,
@@ -1168,11 +1204,45 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
                              single_fault_ordinal};
 }
 
+namespace {
+std::string render_flag_bits_helper(FlagBitsHelper helper) {
+    Run run;
+    const auto result=run.flag_bits("%result","%left","%right",helper.width,helper.compare,helper.compare,
+                                    helper.compare?"%carry":"");
+    std::ostringstream body;
+    body<<"define internal i32 @"<<flag_bits_helper_name(helper)<<"(i32 %result"
+        <<(helper.compare?", i32 %left, i32 %right, i32 %carry":"")
+        <<") nounwind alwaysinline memory(none) {\nentry:\n"<<run.ir.view()<<"  ret i32 "<<result<<"\n}\n";
+    return std::move(body).str();
+}
+
+std::map<FlagBitsHelper,std::string> choose_flag_bits_helpers(std::span<const Definition> definitions,
+                                                             bool exact_aliases) {
+    std::map<FlagBitsHelper,std::string> helpers;
+    if(std::ranges::none_of(definitions,[](const Definition& def){return def.shared_flags.has_value();}))
+        return helpers;
+
+    std::set<std::pair<Signature,std::string_view>> unique_bodies;
+    std::map<FlagBitsHelper,std::size_t> savings;
+    for(const auto& def:definitions) {
+        if(exact_aliases && !unique_bodies.emplace(def.signature,std::string_view(def.body)).second)continue;
+        if(def.shared_flags && def.shared_flags->body.size()<def.body.size())
+            savings[def.shared_flags->helper]+=def.body.size()-def.shared_flags->body.size();
+    }
+    for(const auto& [helper,saved]:savings) {
+        auto body=render_flag_bits_helper(helper);
+        if(saved>body.size())helpers.emplace(helper,std::move(body));
+    }
+    return helpers;
+}
+} // namespace
+
 std::string render_module(std::span<const Definition> definitions,bool exact_aliases,
                           std::size_t& alias_count) {
     static constexpr std::array names={"regs","memory","flags","defined","next_eip","xmm"};
     // The keys borrow bodies from this module's immutable definitions.
     std::map<std::pair<Signature,std::string_view>,std::string_view> canonical;
+    const auto helpers=choose_flag_bits_helpers(definitions,exact_aliases);
     std::ostringstream out;
     for(const auto& definition:definitions) {
         const auto& signature=definition.signature;
@@ -1200,8 +1270,11 @@ std::string render_module(std::span<const Definition> definitions,bool exact_ali
             if(parameter.alignment)out<<" align "<<parameter.alignment;
             out<<" %"<<names.at(static_cast<std::size_t>(parameter.slot));
         }
-        out<<") nounwind {\nentry:\n"<<definition.body<<"}\n";
+        const auto& shared=definition.shared_flags;
+        const bool compact=shared && helpers.contains(shared->helper) && shared->body.size()<definition.body.size();
+        out<<") nounwind {\nentry:\n"<<(compact?shared->body:definition.body)<<"}\n";
     }
+    for(const auto& [helper,body]:helpers)out<<body;
     return std::move(out).str();
 }
 

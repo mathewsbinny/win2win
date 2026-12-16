@@ -3862,6 +3862,37 @@ class Frontend(unittest.TestCase):
         self.assertEqual(re.findall(r'^\s*ret i32 ([1-9]\d*)$', group, re.MULTILINE), ['1', '2', '3'])
         self.assertIn('define i32 @wr_llvm_move_L_401006', ir)
 
+    def test_llvm_shared_terminal_flags_preserve_aliases_and_pins(self):
+        first = bytes.fromhex('83f8ff 7406 b801000000 c3 b802000000 c3')
+        second = bytes.fromhex('83f901 7506 b803000000 c3 b804000000 c3')
+        code = first.ljust(0x20, b'\xcc') + second
+        image = make_pe(code.ljust(0x40, b'\xcc') + first)
+        baseline = self.path / 'inline_terminal_flags'
+        shared = self.path / 'shared_terminal_flags'
+        flags = ('--entry-only', '--seed', '0x401020', '--seed', '0x401040',
+                 '--function-lift', '--fast-codegen', '--experimental-llvm-register-runs',
+                 '--experimental-llvm-exact-aliases')
+        terminal = '--experimental-llvm-terminal-register-jcc'
+        option = '--experimental-llvm-shared-terminal-flags'
+        error = self.invoke('project', image, shared, *flags, option, expected=1)
+        self.assertIn(f'{option} requires {terminal}', error.stderr)
+        self.invoke('project', image, baseline, *flags, terminal)
+        self.invoke('project', image, shared, *flags, terminal, option)
+        for name in ('manifest.json', 'dispatch.cpp', 'llvm-backend-coverage.json', 'fn_group_0.cpp',
+                     'llvm_register_runs.hpp'):
+            self.assertEqual((shared / name).read_bytes(), (baseline / name).read_bytes())
+        name = 'llvm_register_runs.ll'
+        before, after = ((project / name).read_text() for project in (baseline, shared))
+        helper = '@wr_llvm_terminal_cmp_flags32'
+        self.assertNotIn(helper, before)
+        self.assertIn(f'define internal i32 {helper}(', after)
+        self.assertEqual(after.count(f'call i32 {helper}('), 2)
+        alias = '@wr_llvm_register_jcc_L_401040 = alias i32 (ptr, ptr, ptr), ptr @wr_llvm_register_jcc_L_401000'
+        self.assertIn(alias, before)
+        self.assertIn(alias, after)
+        self.assertEqual(after.count('ptr %defined, null'), before.count('ptr %defined, null'))
+        self.assertLess(len(after), len(before))
+
     def test_llvm_register_terminal_jcc_keeps_flags_and_side_entry(self):
         # MOV ECX, EAX; CMP ECX, -1; JL, with the flags live on both paths.
         code = bytes.fromhex('8bc8 83f9ff 7c06 b804000000 c3 b805000000 c3')

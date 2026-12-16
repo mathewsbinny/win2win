@@ -421,6 +421,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         throw std::runtime_error("--experimental-llvm-terminal-jcc requires --experimental-llvm-memory-moves");
     if(project_options.llvm_terminal_register_jcc && !project_options.llvm_register_runs)
         throw std::runtime_error("--experimental-llvm-terminal-register-jcc requires --experimental-llvm-register-runs");
+    if(project_options.llvm_shared_terminal_flags && !project_options.llvm_terminal_register_jcc)
+        throw std::runtime_error("--experimental-llvm-shared-terminal-flags requires --experimental-llvm-terminal-register-jcc");
     if(project_options.llvm_terminal_jumps && !project_options.llvm_memory_moves)
         throw std::runtime_error("--experimental-llvm-terminal-jumps requires --experimental-llvm-memory-moves");
     if(project_options.llvm_memory_moves && !project_options.llvm_register_runs)
@@ -968,7 +970,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         for(auto n=begin;n<end;++n)prefix[n-begin]=&graph.instructions.at(instruction_at(n).pc);
         const auto instructions=std::span(prefix).first(end-begin);
         const auto symbol="wr_llvm_register_jcc_"+label_name(instructions.front()->address);
-        auto ir=lift_llvm_registers::emit_register_branch(symbol,instructions,*branch.condition);
+        auto ir=lift_llvm_registers::emit_register_branch(
+            symbol,instructions,*branch.condition,project_options.llvm_shared_terminal_flags);
         if(!ir)return false;
 
         llvm_register_runs.push_back(std::move(ir->definition));

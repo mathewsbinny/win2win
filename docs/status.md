@@ -479,6 +479,13 @@ including an equal-target branch, short budgets and slice exits. Its
 virtual `.text` shrank by 176 bytes with tracking on and by 192 bytes
 with tracking off.
 
+Sharing terminal `CMP` and `TEST` flag calculations saved 191,154
+LLVM IR bytes across 41 shards of the pinned sample. The opt-in kept
+all 35,621 LLVM sites, exact aliases and dispatch output. All 107
+authored cases matched baseline LLVM, candidate LLVM and candidate C++
+with diagnostic flag tracking on and off. The linked test fixture's
+virtual `.text` shrank by 32 bytes in each mode. Its PE size matched.
+
 In an authored nested CRT initializer, the throwing and deferred
 software-memory paths matched the read fault, three retired instructions
 in the inner callback, guest registers and flags, and the remaining

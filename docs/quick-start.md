@@ -547,6 +547,10 @@ conditional jump. LLVM commits the guest flags and returns the branch
 decision. The generated wrapper publishes the guest target and retains
 the ordinary entry and short-budget paths. The manifest counts these
 branches under `terminal_register_jcc`.
+Add `--experimental-llvm-shared-terminal-flags` with register terminal Jcc
+to factor repeated `CMP` and `TEST` flag calculations into helper IR
+within each shard where it reduces emitted text. The linked native
+fixtures inline the helpers and preserve flag writes and branch decisions.
 Add `--experimental-llvm-terminal-jumps` to finish a checked memory run
 with a 32-bit relative near or short jump. The generated C++ wrapper
 publishes the decoded destination after the LLVM prefix succeeds.
