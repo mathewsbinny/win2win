@@ -2660,6 +2660,8 @@ class Frontend(unittest.TestCase):
         sites = {row['mnemonic']: row['llvm_sites'] for row in report['mnemonics']}
         self.assertEqual({name: sites[name] for name in ('cbw', 'cwd', 'cwde', 'cdq')},
                          {'cbw': 1, 'cwd': 1, 'cwde': 1, 'cdq': 1})
+        site_bytes = struct.pack('<4I', 0x401000, 0x401002, 0x401004, 0x401005)
+        self.assertEqual(report['llvm_site_sha256'], hashlib.sha256(site_bytes).hexdigest())
         ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
         self.assertRegex(ir, r'ashr i32 %v\d+, 24')
         self.assertEqual(len(re.findall(r'ashr i32 %v\d+, 16\b', ir)), 2)
@@ -3135,6 +3137,14 @@ class Frontend(unittest.TestCase):
         for name, code, optimized in (
             # JNZ 7; MOV EAX,[ECX]; ADD EAX,1; side entry: MOV EBX,[EAX]; RET.
             ('read_prefix', '7505 8b01 83c001 8b18 c3', True),
+            # The same split with a second read through unchanged EDX.
+            ('independent_read', '7505 8b01 83c001 8b1a c3', False),
+            # A carried register feeds the SIB index, even with an unrelated base.
+            ('dependent_index', '7505 8b01 83c001 8b1c42 c3', True),
+            ('dependent_addr16', '7505 8b19 83c301 678b00 c3', True),
+            ('dependent_store_value', '7505 8b01 83c001 8902 c3', False),
+            # A single register instruction still needs the crossing for LLVM emission.
+            ('register_suffix', '7505 8b01 83c001 8d18 c3', True),
             # JNZ 8; MOV EAX,[ECX]; MOV [EAX],EDX; MOV EAX,EAX; side entry: MOV EBX,[EAX]; RET.
             ('store_barrier', '7506 8b01 8910 8bc0 8b18 c3', False),
         ):
@@ -3153,9 +3163,25 @@ class Frontend(unittest.TestCase):
                 self.assertIn('goto L_401007;', source)
                 ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
                 group = ir.split('define i32 @wr_llvm_memory_run_L_401002', 1)[1].split('\n}', 1)[0]
+                if name == 'register_suffix':
+                    self.assertNotIn('fault.3:', group)
+                    continue
                 fault = group.split('fault.3:', 1)[1].split('access.3:', 1)[0]
                 self.assertIn('ptr %flags', fault)
                 self.assertIn('ret i32 3', fault)
+
+    def test_llvm_memory_run_keeps_single_memory_compare_prefix(self):
+        # JNZ to MOV; CMP [ECX],EAX; MOV EBX,[EDX]; RET.
+        # The standalone MOV is supported, while the single memory CMP
+        # needs the cross-block group to stay on the LLVM path.
+        code = bytes.fromhex('7502 3901 8b1a c3')
+        project = self.path / 'cross_block_single_compare'
+        self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves')
+        manifest = json.loads((project / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['llvm_register_runs']['cross_block_memory_groups'], 1)
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('pcs[]={0x401002u,0x401004u}', source)
 
     def test_experimental_llvm_memory_run_finishes_with_near_return(self):
         # movaps xmm1,[ecx]; movss xmm3,[ecx]; mov eax,[esp+4]; add eax,1; ret 8.

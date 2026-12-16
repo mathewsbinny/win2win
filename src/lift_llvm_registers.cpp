@@ -353,6 +353,17 @@ struct Run : RunState {
         }
     }
 
+    bool carries_memory_address(const Instruction& instruction) const {
+        const auto depends_on_prefix=[&](const auto& operand) {
+            const auto address=x86_operands::decode_address(instruction.decoded.address_width,operand);
+            return address && address->segment==x86_operands::SegmentOverride::none &&
+                ((address->base && changed[address->base->index]) ||
+                 (address->index && changed[address->index->reg.index]));
+        };
+        return std::ranges::any_of(std::span(instruction.operands).first(
+                                      instruction.decoded.operand_count_visible),depends_on_prefix);
+    }
+
     std::string effective_address(const x86_operands::EffectiveAddress& address) {
         auto offset=std::to_string(address.displacement);
         if(address.base)offset=binary("add",offset,read(*address.base));
@@ -876,13 +887,17 @@ std::optional<TerminalBranchTest> terminal_branch_test(const lift_instruction::B
 }
 
 std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
-                                                std::span<const Instruction* const> instructions) {
+                                                std::span<const Instruction* const> instructions,
+                                                std::size_t fallthrough_at) {
     Run run;
     std::size_t count=0,memory_count=0,scalar_memory_alu_count=0,scalar_memory_alu_writes=0,stack_count=0;
-    bool uses_narrow_alu_load=false;
+    bool uses_narrow_alu_load=false,fallthrough_uses_address=false;
     std::string next_eip;
     auto exit=MemoryRunExit::sequential;
     for(const auto* instruction:instructions) {
+        if(count==fallthrough_at)
+            fallthrough_uses_address=instruction->decoded.mnemonic!=ZYDIS_MNEMONIC_LEA &&
+                                     run.carries_memory_address(*instruction);
         if(instruction->flow==Flow::call) {
             const auto& decoded=instruction->decoded;
             if(!count || !instruction->target || decoded.operand_width!=32 ||
@@ -1029,7 +1044,7 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
     run.finish({},"i32 0");
     return MemoryRunEmission{run.function("i32",symbol,parameters,"ptr nonnull align 16 %xmm"),
                              count,memory_count,scalar_memory_alu_count,scalar_memory_alu_writes,
-                             stack_count,uses_narrow_alu_load,exit};
+                             stack_count,uses_narrow_alu_load,fallthrough_uses_address,exit};
 }
 
 } // namespace wr::lift_llvm_registers

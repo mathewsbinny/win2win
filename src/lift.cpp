@@ -236,6 +236,9 @@ std::string llvm_backend_coverage_json(const Graph& graph,std::span<const Addres
         std::size_t llvm{},cpp_only{},unsupported{};
         std::optional<Address> first_cpp_only;
     };
+    // Address is a little-endian 32-bit word, as in the graph export.
+    const auto llvm_site_sha256=sha256({reinterpret_cast<const std::uint8_t*>(llvm_sites.data()),
+                                        llvm_sites.size_bytes()});
     std::map<ZydisMnemonic,Counts> by_mnemonic;
     for(const auto& [pc,inst]:graph.instructions) {
         auto& counts=by_mnemonic[inst.decoded.mnemonic];
@@ -254,7 +257,8 @@ std::string llvm_backend_coverage_json(const Graph& graph,std::span<const Addres
         throw std::logic_error("LLVM backend coverage site outside its expected partition");
     std::ostringstream out;
     out<<"{\"schema\":\"win2win.llvm-backend-coverage.v1\",\"admitted_sites\":"
-       <<graph.instructions.size()<<",\"mnemonics\":[";
+       <<graph.instructions.size()<<",\"llvm_site_sha256\":"<<quote(llvm_site_sha256)
+       <<",\"mnemonics\":[";
     bool first=true;
     for(const auto& [mnemonic,counts]:by_mnemonic) {
         if(!first)out<<',';
@@ -1160,7 +1164,20 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         }
         if(!has_access)return;
         const auto symbol="wr_llvm_memory_run_"+label_name(first.pc);
-        const auto emission=lift_llvm_registers::emit_memory_run(symbol,std::span(instructions).first(available));
+        const auto inputs=std::span(instructions).first(available);
+        auto emission=lift_llvm_registers::emit_memory_run(symbol,inputs,cross_block_at);
+        if(emission && emission->instruction_count>cross_block_at && !emission->fallthrough_uses_address) {
+            // The successor keeps its original entry. Avoid duplicating its
+            // memory code if that entry can lower every instruction in the tail.
+            const auto tail=inputs.subspan(cross_block_at,emission->instruction_count-cross_block_at);
+            const auto standalone=lift_llvm_registers::emit_memory_run(symbol,tail,tail.size());
+            if((standalone && standalone->instruction_count==tail.size()) ||
+               (tail.size()==1 && lift_llvm_registers::emit_memory_move(symbol,*tail.front()))) {
+                auto prefix=lift_llvm_registers::emit_memory_run(symbol,inputs.first(cross_block_at),cross_block_at);
+                if(prefix && prefix->instruction_count==cross_block_at)emission=std::move(prefix);
+                else if(cross_block_at==1 && lift_llvm_registers::emit_memory_move(symbol,*inputs.front()))return;
+            }
+        }
         if(!emission)return;
         ++llvm_memory_groups;
         llvm_scalar_memory_alu+=emission->scalar_memory_alu_count;

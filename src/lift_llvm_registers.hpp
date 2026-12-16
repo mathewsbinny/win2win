@@ -45,11 +45,13 @@ struct MemoryRunEmission : Emission {
     std::size_t scalar_memory_alu_writes{};
     std::size_t stack_count{};
     bool uses_narrow_alu_load{};
+    bool fallthrough_uses_address{};
     MemoryRunExit exit{};
 };
 
 // The generated function returns zero on success or a one-based fault index.
 std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
-                                                std::span<const Instruction* const> instructions);
+                                                std::span<const Instruction* const> instructions,
+                                                std::size_t fallthrough_at);
 
 } // namespace wr::lift_llvm_registers
