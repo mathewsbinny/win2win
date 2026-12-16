@@ -79,11 +79,22 @@ tracking. Both presets produced the same guest-observed EFLAGS and matched
 the authored stop, resume and fault behavior. The release executable was
 38,400 bytes smaller in that comparison.
 
+The combined LLVM SSE, return and conditional-branch paths matched all 933
+authored software-memory snapshots across flag tracking modes after omitting
+the diagnostic defined-flag field. That includes guest EFLAGS and PUSHFD
+stack bytes, faults, resumes and code invalidation.
+
 The matched compiler comparison rebuilt 110 generated objects and relinked
 with cached runtime objects. With identical Unity inputs, eight jobs and
 flag tracking disabled, the warm medians were 43.22 seconds with MSVC and
 10.49 seconds with clang-cl and LLD. The linked sizes were 7,268,864 and
 9,409,536 bytes, respectively.
+
+The existing Clang compact-code option reduced the sample executable to
+8,667,648 bytes. All 104 cached runtime objects and libraries matched.
+Warm rebuild times overlapped. The authored register loop took 51.52 ms
+with standard flags and 82.62 ms with the compact option. That option
+remains a size-focused opt-in.
 
 The C++ register-residency probe matched local-copy and default snapshots in
 both flag tracking configurations. The opt-in local copy increased
