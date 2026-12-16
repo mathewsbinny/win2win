@@ -119,6 +119,16 @@ Verification binds the plan, fresh runner receipt, and runner executable
 with SHA-256 hashes. It checks that each returned case belongs to its
 requested source and records skipped and mismatched pairs separately.
 
+To avoid rebuilding verified pairs, repeat `--reuse-receipt PATH SHA256`
+on `prepare`. Supply the SHA-256 recorded for each verification report.
+The planner checks each receipt's graph, image, plan, fixture, vectors,
+oracle and translated result. It writes `reuse.json` before preparing any
+remaining pairs. With `--original-target`, only original-instruction
+receipts qualify. A batch covered entirely by receipts emits the reuse
+report and requires no runner build. Reused rows retain their original
+runner hashes. The fresh verification counts cover only the cases
+executed by the current runner.
+
 Add `--original-target` to replay the first original instruction at each
 target. The fixture copies both instructions at their observed addresses.
 For a target that reads data, the plan records the initial stack or memory

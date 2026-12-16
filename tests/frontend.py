@@ -569,6 +569,34 @@ class Frontend(unittest.TestCase):
         self.assertEqual(verified['translated_sha256'],
                          hashlib.sha256((out / 'translated.json').read_bytes()).hexdigest())
 
+        receipt = out / 'verification.json'
+        pin = hashlib.sha256(receipt.read_bytes()).hexdigest()
+        reused_out = self.path / 'reuse-transfer'
+        with self.assertRaisesRegex(ValueError, 'no supported transfer contexts'):
+            replay_trace_dispatch.prepare(self.path / 'input.exe', graph, audit, reused_out,
+                                          reuse_receipts=[(receipt, pin), (receipt, pin)])
+        reuse = json.loads((reused_out / 'reuse.json').read_bytes())
+        self.assertEqual((len(reuse['reused_pairs']), reuse['pending_pairs']), (1, 1))
+        self.assertEqual(reuse['reused_pairs'][0]['receipt_sha256'], pin)
+        reject_out = self.path / 'reuse-wrong-digest'
+        with self.assertRaisesRegex(ValueError, 'receipt SHA-256 mismatch'):
+            replay_trace_dispatch.prepare(self.path / 'input.exe', graph, audit, reject_out,
+                                          reuse_receipts=[(receipt, '0' * 64)])
+        self.assertFalse(reject_out.exists())
+        inconsistent = out / 'inconsistent.json'
+        inconsistent.write_text(json.dumps(dict(verified, target_code='original_first_instruction')),
+                                encoding='utf-8')
+        inconsistent_pin = hashlib.sha256(inconsistent.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(ValueError, 'metadata disagrees with its plan'):
+            replay_trace_dispatch.prepare(self.path / 'input.exe', graph, audit, reject_out, True,
+                                          reuse_receipts=[(inconsistent, inconsistent_pin)])
+        wrong_pairs = [dict(verified['pairs'][0], target_va=0x401024), verified['pairs'][1]]
+        inconsistent.write_text(json.dumps(dict(verified, pairs=wrong_pairs)), encoding='utf-8')
+        inconsistent_pin = hashlib.sha256(inconsistent.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(ValueError, 'pair disagrees with its plan'):
+            replay_trace_dispatch.prepare(self.path / 'input.exe', graph, audit, reject_out,
+                                          reuse_receipts=[(inconsistent, inconsistent_pin)])
+
         # An empty success from the runner cannot reuse the previously published receipt.
         with patch.object(replay_trace_dispatch.subprocess, 'run'), self.assertRaises(FileNotFoundError):
             replay_trace_dispatch.verify(out, runner)
@@ -589,6 +617,14 @@ class Frontend(unittest.TestCase):
         transfer, returned = json.loads((real_target / 'oracle.json').read_bytes())['cases']
         self.assertEqual(returned['eip'], 0x401004)
         self.assertEqual(returned['regs'][4], transfer['regs'][4]+4)
+        stronger = self.path / 'reuse-original-target'
+        self.assertEqual(replay_trace_dispatch.prepare(self.path / 'input.exe', graph, audit, stronger, True,
+                                                       reuse_receipts=[(receipt, pin)]), (1, 2))
+        reuse = json.loads((stronger / 'reuse.json').read_bytes())
+        self.assertFalse(reuse['receipts'][0]['eligible'])
+        self.assertEqual(reuse['reused_pairs'], [])
+        self.assertEqual(json.loads((stronger / 'plan.json').read_bytes())['reuse_sha256'],
+                         hashlib.sha256((stronger / 'reuse.json').read_bytes()).hexdigest())
 
     @unittest.skipUnless(all(importlib.util.find_spec(name) for name in ('capstone', 'unicorn')),
                          'offline dispatch replay requires Capstone and Unicorn')

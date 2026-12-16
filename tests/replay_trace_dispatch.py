@@ -144,14 +144,61 @@ def allocate_slots(rows: list[dict]) -> tuple[dict[int, bytes], set[int]]:
     return slots, conflicts
 
 
-def prepare(image: Path, graph: Path, audit: Path, out: Path, original_target: bool = False) -> tuple[int, int]:
-    if diff.Uc is None:
-        raise ValueError('Unicorn is required to replay archived transfers')
-    try:
-        import capstone
-        from capstone import x86_const as capstone_x86
-    except ImportError as error:
-        raise ValueError('Capstone is required to decode archived transfer operands') from error
+def replay_key(row: dict) -> tuple[int, int, str]:
+    return row['source_va'], row['target_va'], row['kind']
+
+
+def reusable_receipts(receipts, pins, image_hash, original_target):
+    covered = {}
+    reviewed = []
+    for receipt_path, pinned_sha in receipts:
+        path = Path(receipt_path)
+        raw = path.read_bytes()
+        digest = sha256(raw).hexdigest()
+        if digest != pinned_sha:
+            raise ValueError(f'replay receipt SHA-256 mismatch: {path}')
+        receipt = json.loads(raw)
+        if (not isinstance(receipt, dict) or receipt.get('schema') != 'win2win.trace-dispatch-replay.v1'
+                or receipt.get('graph_sha256') != pins or receipt.get('image_sha256') != image_hash):
+            raise ValueError(f'replay receipt does not match the pinned graph and image: {path}')
+        plan_raw = (path.parent / 'plan.json').read_bytes()
+        if sha256(plan_raw).hexdigest() != receipt.get('plan_sha256'):
+            raise ValueError(f'replay receipt plan SHA-256 mismatch: {path}')
+        plan = json.loads(plan_raw)
+        stage = receipt.get('target_code', 'synthetic_marker')
+        if (stage not in ('original_first_instruction', 'synthetic_marker')
+                or stage != plan.get('target_code', 'synthetic_marker')
+                or any(receipt.get(key) != value for key, value in plan.items() if key != 'pairs')):
+            raise ValueError(f'replay receipt metadata disagrees with its plan: {path}')
+        artifacts = [('translated.json', 'translated_sha256'), ('dispatch-fixture.exe', 'fixture_sha256'),
+                     ('vectors.diff', 'spec_sha256'), ('oracle.json', 'oracle_sha256')]
+        if 'reuse_sha256' in plan:
+            artifacts.append(('reuse.json', 'reuse_sha256'))
+        for name, field in artifacts:
+            if file_sha256(path.parent / name) != receipt.get(field):
+                raise ValueError(f'replay receipt has a missing or changed artifact: {name}')
+        matched = set()
+        outcomes = {'verification_status', 'transfer', 'target_dispatch'}
+        for planned, row in zip(plan['pairs'], receipt['pairs'], strict=True):
+            if planned != {key: value for key, value in row.items() if key not in outcomes}:
+                raise ValueError(f'replay receipt pair disagrees with its plan: {path}')
+            if (type(planned.get('vector')) is int and row.get('verification_status') == 'matched'
+                    and row.get('transfer') == [] and row.get('target_dispatch') == []):
+                matched.add(replay_key(row))
+        if len(matched) != receipt['matched_pairs']:
+            raise ValueError(f'replay receipt has inconsistent matched pair counts: {path}')
+        eligible = not original_target or stage == 'original_first_instruction'
+        reviewed.append({'receipt_sha256': digest, 'runner_sha256': receipt['runner_sha256'],
+                         'target_code': stage, 'eligible': eligible,
+                         'matched_pairs': len(matched)})
+        if eligible:
+            for key in matched:
+                covered.setdefault(key, digest)
+    return covered, reviewed
+
+
+def prepare(image: Path, graph: Path, audit: Path, out: Path, original_target: bool = False, *,
+            reuse_receipts=()) -> tuple[int, int]:
     evidence = json.loads(audit.read_bytes())
     pins = {name: file_sha256(graph / name) for name in GRAPH_FILES}
     if evidence.get('schema') != 'win2win.trace-edge-audit.v1' or evidence.get('graph_sha256') != pins:
@@ -164,6 +211,33 @@ def prepare(image: Path, graph: Path, audit: Path, out: Path, original_target: b
     if (image_hash, base, size) != (primary['sha256'], primary['base'], primary['size']):
         raise ValueError('image does not match the pinned primary PE32 image')
     rows = [dict(row) for row in evidence['edges'] if row['status'] == 'unrecorded_transfer']
+    target_code = 'original_first_instruction' if original_target else 'synthetic_marker'
+    reuse = None
+    if reuse_receipts:
+        covered, reviewed = reusable_receipts(reuse_receipts, pins, image_hash, original_target)
+        reused = []
+        pending = []
+        for row in rows:
+            digest = covered.get(replay_key(row)) if row['image_sha256'] == image_hash else None
+            if digest is not None:
+                reused.append(dict(row, receipt_sha256=digest))
+            else:
+                pending.append(row)
+        rows = pending
+        reuse = {'schema': 'win2win.trace-dispatch-reuse.v1', 'image_sha256': image_hash,
+                 'graph_sha256': pins, 'audit_sha256': file_sha256(audit),
+                 'target_code': target_code, 'receipts': reviewed, 'reused_pairs': reused, 'pending_pairs': len(rows)}
+        out.mkdir(parents=True, exist_ok=False)
+        write_json_atomic(out / 'reuse.json', reuse)
+        if not rows:
+            return 0, 0
+    if diff.Uc is None:
+        raise ValueError('Unicorn is required to replay archived transfers')
+    try:
+        import capstone
+        from capstone import x86_const as capstone_x86
+    except ImportError as error:
+        raise ValueError('Capstone is required to decode archived transfer operands') from error
     requested = {row[k] for row in rows for k in ('source_va', 'target_va')}
     indexed = {pc for pc, in select_records(graph / 'pcs.u32le', struct.Struct('<I'), requested)}
     decoder = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
@@ -211,12 +285,12 @@ def prepare(image: Path, graph: Path, audit: Path, out: Path, original_target: b
         if row['source_va'] in conflicts or row['target_va'] in conflicts:
             row['skipped'] = 'fixture instruction ranges overlap at the observed addresses'
     slots, _ = allocate_slots([row for row in rows if 'skipped' not in row])
-    if not slots:
+    if reuse is None:
         out.mkdir(parents=True, exist_ok=False)
+    if not slots:
         write_json_atomic(out / 'plan.json', {'image_sha256': image_hash, 'graph_sha256': pins, 'pairs': rows})
         raise ValueError('no supported transfer contexts, see plan.json')
 
-    out.mkdir(parents=True, exist_ok=False)
     text = bytearray(b'\xcc' * (max(va+len(body) for va, body in slots.items()) - base - CODE_PAGE))
     text[0] = 0xc3
     for va, body in slots.items():
@@ -267,13 +341,17 @@ def prepare(image: Path, graph: Path, audit: Path, out: Path, original_target: b
     diff.write_diff_spec(spec, vectors)
     oracle = out / 'oracle.json'
     write_json_atomic(oracle, {'cases': expected})
-    write_json_atomic(out / 'plan.json', {
+    plan = {
         'schema': 'win2win.trace-dispatch-replay.v1', 'image_sha256': image_hash,
         'graph_sha256': pins, 'audit_sha256': file_sha256(audit), 'pairs': rows,
-        'target_code': 'original_first_instruction' if original_target else 'synthetic_marker',
+        'target_code': target_code,
         'fixture_sha256': file_sha256(fixture), 'spec_sha256': file_sha256(spec),
         'oracle_sha256': file_sha256(oracle),
-    })
+    }
+    if reuse is not None:
+        plan['reuse_sha256'] = file_sha256(out / 'reuse.json')
+        plan['reused_pair_count'] = len(reuse['reused_pairs'])
+    write_json_atomic(out / 'plan.json', plan)
     return len(vectors)//2, len(rows)
 
 
@@ -287,9 +365,12 @@ def verify(out: Path, runner: Path) -> tuple[int, int]:
     fixture, spec, oracle = [out / name for name in ('dispatch-fixture.exe', 'vectors.diff', 'oracle.json')]
     runner = runner.resolve(strict=True)
     runner_sha = file_sha256(runner)
-    inputs = [(fixture, plan['fixture_sha256']), (spec, plan['spec_sha256']),
-              (oracle, plan['oracle_sha256']), (plan_path, plan_sha), (runner, runner_sha)]
-    for path, expected_sha in inputs[:3]:
+    prepared = [(fixture, plan['fixture_sha256']), (spec, plan['spec_sha256']),
+                (oracle, plan['oracle_sha256'])]
+    if 'reuse_sha256' in plan:
+        prepared.append((out / 'reuse.json', plan['reuse_sha256']))
+    inputs = [*prepared, (plan_path, plan_sha), (runner, runner_sha)]
+    for path, expected_sha in prepared:
         if file_sha256(path) != expected_sha:
             raise ValueError(f'{path.name} changed after preparing the replay')
 
@@ -373,10 +454,16 @@ def main() -> int:
             sub.add_argument(f'--{name}', required=True, type=Path)
         if mode == 'prepare':
             sub.add_argument('--original-target', action='store_true')
+            sub.add_argument('--reuse-receipt', nargs=2, metavar=('PATH', 'SHA256'), action='append',
+                             help='Reuse matching pairs from a SHA-256-pinned verification receipt')
     args = parser.parse_args()
     try:
         if args.mode == 'prepare':
-            matched, total = prepare(args.image, args.graph, args.audit, args.out, args.original_target)
+            matched, total = prepare(args.image, args.graph, args.audit, args.out, args.original_target,
+                                     reuse_receipts=args.reuse_receipt)
+            if args.reuse_receipt:
+                reuse = json.loads((args.out / 'reuse.json').read_bytes())
+                print(f"reuse: {len(reuse['reused_pairs'])} pairs; {reuse['pending_pairs']} pending")
         else:
             matched, total = verify(args.out, args.runner)
     except (OSError, ValueError, KeyError, TypeError, struct.error, subprocess.SubprocessError) as error:
