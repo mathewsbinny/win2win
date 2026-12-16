@@ -77,85 +77,29 @@ def rebuilt_source_units(build, objects):
     return units
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("tool", "cmake", "ninja", "source", "image", "out"):
-        parser.add_argument(f"--{name}", type=Path, required=True)
-    parser.add_argument("--seed", required=True, type=lambda value: int(value, 0))
-    parser.add_argument("--base-seed", action="append", default=[], type=lambda value: int(value, 0),
-                        help="Existing seed to include in both builds; may be repeated")
-    parser.add_argument("--generated-build", action="store_true",
-                        help="Measure the emitted CMake target, including PCH, reconfigure, and link")
-    parser.add_argument("--unity", action="store_true",
-                        help="Enable address-grouped unity for the generated build")
-    parser.add_argument("--unity-batch-size", type=int,
-                        help="Set the maximum number of sources per generated unity object")
-    parser.add_argument("--range-kib", type=int, choices=(4, 8, 16, 32, 64, 128), default=16,
-                        help="Guest address range per generated C++ source")
-    parser.add_argument("--jobs", type=int, default=2)
-    parser.add_argument("--probe-entry", type=lambda value: int(value, 0),
-                        help="Set the entry RVA in a private PE32 copy and restrict discovery to that entry")
-    parser.add_argument("--pcs", type=Path, help="Pinned little-endian full-graph instruction addresses")
-    parser.add_argument("--pcs-sha256")
-    parser.add_argument("--max-rebuilt-cpp-objects", type=int)
-    args = parser.parse_args()
-    if args.unity and not args.generated_build:
-        parser.error("--unity requires --generated-build")
-    if args.unity_batch_size is not None and (not args.unity or args.unity_batch_size < 0):
-        parser.error("--unity-batch-size requires --unity and a nonnegative value")
-    if args.jobs < 1:
-        parser.error("--jobs must be positive")
-    if not 0 <= args.seed <= 0xffffffff or any(not 0 <= seed <= 0xffffffff for seed in args.base_seed):
-        parser.error("seeds must be unsigned 32-bit virtual addresses")
-    if bool(args.pcs) != bool(args.pcs_sha256):
-        parser.error("--pcs and --pcs-sha256 must be used together")
-    if args.max_rebuilt_cpp_objects is not None and args.max_rebuilt_cpp_objects < 0:
-        parser.error("expected a nonnegative object rebuild budget")
-    out = args.out.resolve()
-    out.mkdir(parents=True, exist_ok=False)
+def code_inventory_sha256(project):
+    inputs = {path.name: sha256(path.read_bytes()).hexdigest() for path in project.iterdir()
+              if path.is_file() and path.suffix in (".cpp", ".hpp", ".h", ".ll")}
+    return sha256(json.dumps(inputs, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def source_bytes(project, names):
+    return sum((project / name).stat().st_size for name in names)
+
+
+def compiled_unity_ranges(objects):
+    ranges = set()
+    for obj in objects:
+        match = re.fullmatch(r"unity_range_([0-9]+)(?:_[0-9]+)?_cxx\.cxx", Path(obj).stem)
+        if match:
+            ranges.add(int(match[1]))
+    return sorted(ranges)
+
+
+def measure(args, out, image, flags, seed, standalone_ranges):
+    out.mkdir(parents=True, exist_ok=True)
     generated = out / "generated"
     build = out / "build"
-    image = args.image
-    roots = ()
-    original_sha256 = sha256(args.image.read_bytes()).hexdigest()
-    if args.probe_entry is not None:
-        import pefile
-
-        data = bytearray(args.image.read_bytes())
-        pe = pefile.PE(data=bytes(data), fast_load=True)
-        if pe.FILE_HEADER.Machine != 0x14c or pe.OPTIONAL_HEADER.Magic != 0x10b:
-            parser.error("--probe-entry requires PE32/i386")
-        rva = args.probe_entry - pe.OPTIONAL_HEADER.ImageBase
-        section = pe.get_section_by_rva(rva)
-        if section is None or not section.Characteristics & 0x20000000:
-            parser.error("--probe-entry must point into an executable section")
-        offset = pe.OPTIONAL_HEADER.get_field_absolute_offset("AddressOfEntryPoint")
-        pe.close()
-        struct.pack_into("<I", data, offset, rva)
-        image = out / ("probe-" + args.image.name)
-        image.write_bytes(data)
-        roots = ("--entry-only",)
-    for value in dict.fromkeys(args.base_seed):
-        roots += ("--seed", hex(value))
-    flags = ("--function-lift", "--incremental-layout", *roots)
-    if args.range_kib != 16:
-        flags += ("--incremental-range-kib", str(args.range_kib))
-    seed = hex(args.seed)
-    before_graph = graph(run(args.tool, "cfg", image, *roots))
-    after_graph = graph(run(args.tool, "cfg", image, *roots, "--seed", seed))
-    if args.seed in before_graph[0] or args.seed not in after_graph[0]:
-        raise RuntimeError("expected the seed to add a new instruction boundary")
-    if any(not before <= after for before, after in zip(before_graph, after_graph)):
-        raise RuntimeError("seed change removed an existing boundary, edge, or switch target")
-    if args.pcs:
-        raw = args.pcs.read_bytes()
-        if sha256(raw).hexdigest() != args.pcs_sha256:
-            raise RuntimeError("full graph PC pin differs from the audit input")
-        pcs = array("I", raw)
-        for address in after_graph[0]:
-            index = bisect_left(pcs, address)
-            if index >= len(pcs) or pcs[index] != address:
-                raise RuntimeError(f"probe decoded an address outside the full graph: {address:#x}")
     run(args.tool, "project", image, generated, *flags)
 
     cmake_src = generated
@@ -167,6 +111,9 @@ def main():
             cmake_options.append("-DWIN2WIN_UNITY_BUILD=ON")
         if args.unity_batch_size is not None:
             cmake_options.append(f"-DWIN2WIN_UNITY_BATCH_SIZE={args.unity_batch_size}")
+        if standalone_ranges:
+            ranges = ";".join(map(str, standalone_ranges))
+            cmake_options.append(f"-DWIN2WIN_UNITY_STANDALONE_RANGES={ranges}")
         ninja_target.append("recompiled_program")
     else:
         # Keep the isolated object measurement available for quick checks.
@@ -192,6 +139,8 @@ def main():
     initial = run(*build_command)
     initial_seconds = perf_counter() - started
     first = inventory(generated)
+    if args.standalone_unity_range:
+        first_code = code_inventory_sha256(generated)
     run(args.tool, "project", image, generated, *flags, "--refresh-project", "--seed", seed)
     second = inventory(generated)
     manifest = json.loads((generated / "manifest.json").read_bytes())
@@ -212,16 +161,7 @@ def main():
                                   for value, sources in units.items() if not set(sources).isdisjoint(unchanged)}
     within_budget = args.max_rebuilt_cpp_objects is None or len(compiled) <= args.max_rebuilt_cpp_objects
     report = {
-        "probe_entry": hex(args.probe_entry) if args.probe_entry is not None else None, "seed": seed,
         "measurement": "generated-build" if args.generated_build else "isolated-objects",
-        "jobs": args.jobs,
-        "incremental_range_kib": args.range_kib,
-        "base_seeds": [hex(seed) for seed in dict.fromkeys(args.base_seed)],
-        "original_image_sha256": original_sha256,
-        "effective_image_sha256": original_sha256 if image == args.image else sha256(image.read_bytes()).hexdigest(),
-        "tool_sha256": sha256(args.tool.read_bytes()).hexdigest(),
-        "before_pcs": len(before_graph[0]), "after_pcs": len(after_graph[0]),
-        "pc_pin_sha256": args.pcs_sha256, "preserved_baseline_graph": True,
         "initial_cpp_objects": initial_compiled,
         "rebuilt_cpp_objects": compiled,
         "initial_ninja_seconds": initial_seconds,
@@ -244,11 +184,144 @@ def main():
         report.update(initial_build=initial_actions, refresh_build=refresh_actions,
                       followup_build_idle=idle, observed_dispatch_and_link=observed_rebuild,
                       unity=args.unity, unity_batch_size=args.unity_batch_size)
+        if args.standalone_unity_range:
+            report.update(
+                compiled_unity_ranges=compiled_unity_ranges(initial_compiled + compiled),
+                before_emitted_code_sha256=first_code,
+                after_emitted_code_sha256=code_inventory_sha256(generated),
+                after_instruction_map_sha256=manifest["instruction_map_sha256"],
+                rebuilt_source_bytes=source_bytes(generated, set().union(*units.values())),
+                rebuilt_unchanged_source_bytes=source_bytes(
+                    generated, set().union(*unchanged_in_rebuilt_units.values())),
+            )
         for label, output in (("initial", initial), ("refresh", rebuild), ("followup", no_op)):
             (out / f"ninja-{label}.log").write_text(output, encoding="utf-8")
+    return report, within_budget and idle and observed_rebuild
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("tool", "cmake", "ninja", "source", "image", "out"):
+        parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--seed", required=True, type=lambda value: int(value, 0))
+    parser.add_argument("--base-seed", action="append", default=[], type=lambda value: int(value, 0),
+                        help="Existing seed to include in both builds; may be repeated")
+    parser.add_argument("--generated-build", action="store_true",
+                        help="Measure the emitted CMake target, including PCH, reconfigure, and link")
+    parser.add_argument("--unity", action="store_true",
+                        help="Enable address-grouped unity for the generated build")
+    parser.add_argument("--unity-batch-size", type=int,
+                        help="Set the maximum number of sources per generated unity object")
+    parser.add_argument("--standalone-unity-range", action="append", type=int, default=[],
+                        help="Compare standard unity with this decimal address group split into individual objects")
+    parser.add_argument("--range-kib", type=int, choices=(4, 8, 16, 32, 64, 128), default=16,
+                        help="Guest address range per generated C++ source")
+    parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--probe-entry", type=lambda value: int(value, 0),
+                        help="Set the entry RVA in a private PE32 copy and restrict discovery to that entry")
+    parser.add_argument("--pcs", type=Path, help="Pinned little-endian full-graph instruction addresses")
+    parser.add_argument("--pcs-sha256")
+    parser.add_argument("--max-rebuilt-cpp-objects", type=int)
+    args = parser.parse_args()
+    if args.unity and not args.generated_build:
+        parser.error("--unity requires --generated-build")
+    if args.unity_batch_size is not None and (not args.unity or args.unity_batch_size < 0):
+        parser.error("--unity-batch-size requires --unity and a nonnegative value")
+    standalone_ranges = sorted(set(args.standalone_unity_range))
+    if standalone_ranges and (not args.unity or standalone_ranges[0] < 0):
+        parser.error("--standalone-unity-range requires --unity and nonnegative decimal group IDs")
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    if not 0 <= args.seed <= 0xffffffff or any(not 0 <= seed <= 0xffffffff for seed in args.base_seed):
+        parser.error("seeds must be unsigned 32-bit virtual addresses")
+    if bool(args.pcs) != bool(args.pcs_sha256):
+        parser.error("--pcs and --pcs-sha256 must be used together")
+    if args.max_rebuilt_cpp_objects is not None and args.max_rebuilt_cpp_objects < 0:
+        parser.error("expected a nonnegative object rebuild budget")
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    image = args.image
+    roots = ()
+    original_sha256 = sha256(args.image.read_bytes()).hexdigest()
+    if args.probe_entry is not None:
+        import pefile
+
+        data = bytearray(args.image.read_bytes())
+        pe = pefile.PE(data=bytes(data), fast_load=True)
+        if pe.FILE_HEADER.Machine != 0x14c or pe.OPTIONAL_HEADER.Magic != 0x10b:
+            parser.error("--probe-entry requires PE32/i386")
+        rva = args.probe_entry - pe.OPTIONAL_HEADER.ImageBase
+        section = pe.get_section_by_rva(rva)
+        if section is None or not section.Characteristics & 0x20000000:
+            parser.error("--probe-entry must point into an executable section")
+        offset = pe.OPTIONAL_HEADER.get_field_absolute_offset("AddressOfEntryPoint")
+        pe.close()
+        struct.pack_into("<I", data, offset, rva)
+        image = out / ("probe-" + args.image.name)
+        image.write_bytes(data)
+        roots = ("--entry-only",)
+    for value in dict.fromkeys(args.base_seed):
+        roots += ("--seed", hex(value))
+    flags = ("--function-lift", "--incremental-layout", *roots)
+    if args.range_kib != 16:
+        flags += ("--incremental-range-kib", str(args.range_kib))
+    if standalone_ranges:
+        flags += ("--experimental-unity-standalone-ranges",)
+    seed = hex(args.seed)
+    before_graph = graph(run(args.tool, "cfg", image, *roots))
+    after_graph = graph(run(args.tool, "cfg", image, *roots, "--seed", seed))
+    if args.seed in before_graph[0] or args.seed not in after_graph[0]:
+        raise RuntimeError("expected the seed to add a new instruction boundary")
+    if any(not before <= after for before, after in zip(before_graph, after_graph)):
+        raise RuntimeError("seed change removed an existing boundary, edge, or switch target")
+    if args.pcs:
+        raw = args.pcs.read_bytes()
+        if sha256(raw).hexdigest() != args.pcs_sha256:
+            raise RuntimeError("full graph PC pin differs from the audit input")
+        pcs = array("I", raw)
+        for address in after_graph[0]:
+            index = bisect_left(pcs, address)
+            if index >= len(pcs) or pcs[index] != address:
+                raise RuntimeError(f"probe decoded an address outside the full graph: {address:#x}")
+    common = {
+        "probe_entry": hex(args.probe_entry) if args.probe_entry is not None else None, "seed": seed,
+        "jobs": args.jobs,
+        "incremental_range_kib": args.range_kib,
+        "base_seeds": [hex(seed) for seed in dict.fromkeys(args.base_seed)],
+        "original_image_sha256": original_sha256,
+        "effective_image_sha256": original_sha256 if image == args.image else sha256(image.read_bytes()).hexdigest(),
+        "tool_sha256": sha256(args.tool.read_bytes()).hexdigest(),
+        "before_pcs": len(before_graph[0]), "after_pcs": len(after_graph[0]),
+        "pc_pin_sha256": args.pcs_sha256, "preserved_baseline_graph": True,
+    }
+    if standalone_ranges:
+        unity, unity_passed = measure(args, out / "unity", image, flags, seed, [])
+        split, split_passed = measure(args, out / "standalone", image, flags, seed, standalone_ranges)
+        shared_fields = ("before_emitted_code_sha256", "after_emitted_code_sha256",
+                         "after_instruction_map_sha256", "added_sources", "changed_sources")
+        identity_matches = all(unity[field] == split[field] for field in shared_fields)
+        missing_ranges = sorted(set(standalone_ranges) - set(unity["compiled_unity_ranges"]))
+        still_unified_ranges = sorted(set(standalone_ranges) & set(split["compiled_unity_ranges"]))
+        report = {
+            **common,
+            "measurement": "paired-standalone-unity",
+            "standalone_unity_ranges": standalone_ranges,
+            "emitted_inputs_match": identity_matches,
+            "requested_ranges_missing_in_unity": missing_ranges,
+            "requested_ranges_still_unified_in_standalone": still_unified_ranges,
+            "unity": unity,
+            "standalone": split,
+            "saved_rebuilt_unchanged_source_bytes": (
+                unity["rebuilt_unchanged_source_bytes"] - split["rebuilt_unchanged_source_bytes"]),
+            "saved_refresh_ninja_seconds": unity["refresh_ninja_seconds"] - split["refresh_ninja_seconds"],
+        }
+        passed = identity_matches and not missing_ranges and not still_unified_ranges and unity_passed and split_passed
+    else:
+        lane, passed = measure(args, out, image, flags, seed, [])
+        report = {**common, **lane}
     (out / "seed-refresh.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2))
-    return 0 if within_budget and idle and observed_rebuild else 1
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

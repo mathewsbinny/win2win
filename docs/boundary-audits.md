@@ -133,6 +133,15 @@ change and image. With `--unity`, `--unity-batch-size` sets the cap for the
 same generated target. The receipt records the range size and any
 explicit unity cap. CMake's address-grouped build uses fixed source slots
 to enforce the cap without renumbering existing groups on refresh.
+Add `--standalone-unity-range N` to run a paired measurement that
+compiles the selected address group as individual objects in the second
+build. Use `--generated-build --unity` and repeat the option for more than
+one group. The decimal group ID is the guest address divided by 131,072,
+rounded down. Both builds start with the same seeds and run the same
+refresh. The receipt checks emitted code, the refreshed instruction map,
+and actual Ninja group changes. It reports how many bytes of unchanged
+C++ each build recompiled alongside the warm refresh timings. Both builds
+must link and then produce an idle follow-up build.
 The tool compiles and links the target without starting it.
 
 An authored PE32 seed update kept the dispatch object and one range compile
@@ -150,6 +159,14 @@ refreshes included dispatch and a relink. The cap of two compiled a new
 unity object and reused the existing object. The generated sources,
 instruction-map digest, executable size, and fixture result matched.
 Both follow-up builds were idle.
+
+In an authored PE32 comparison, each mode rebuilt two objects and
+linked once. The ordinary unity build recompiled two unchanged sources
+in the same address group. The standalone build avoided all 2,226 bytes
+of that source. The refreshed code and instruction map matched, and
+both follow-up builds were idle. This pair took 1.29 seconds in unity
+and 1.22 seconds with the selected range split, including CMake
+reconfiguration and linking.
 
 `tools/measure_unity.py` compiles one full eight-file generated unity group
 at batch sizes eight and four. It selects the group nearest the median by
