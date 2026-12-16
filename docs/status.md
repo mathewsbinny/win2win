@@ -81,6 +81,11 @@ returns. With Bink lifted, the paired 45,964-site sample went from
 the C++ path in that variant. Both option comparisons preserved their
 instruction-map and dispatch hashes.
 
+An isolated observed-return prototype moved 981 lifted-Bink returns to
+LLVM with matching state and observation counts. A warmed authored loop
+ran in 0.734 seconds before and 0.807 seconds with fusion. The prototype
+remains isolated from the integrated backend.
+
 The `windows-clang-release` preset uses a separate build directory and
 disables differential flag metadata. The diagnostic preset keeps that
 tracking. Both presets produced the same guest-observed EFLAGS and matched
@@ -112,8 +117,11 @@ stack traffic and executable size in both memory modes of the release probe.
 The default remains off. The x87 fast path uses one checked copy for the
 verified load, comparison, arithmetic and exact-store cases. Native i386
 fixtures check fault ordering and the resulting x87 state. Opt-in API lock
-reports identify the initial holder when it can be attributed. Actual BFBC2
-contention and gameplay performance remain pending.
+reports identify the initial holder when it can be attributed and record
+bounded latency distributions for waits and hold segments. The offline
+[report analyzer](../tools/summarize_api_lock.py) validates counts and
+reports percentile bounds. Actual BFBC2 contention and gameplay
+performance remain pending.
 
 A register-only multiply trial increased C++ status-only eligibility from
 161 to 162 slices on the same 8,269-instruction sample. The newly eligible
