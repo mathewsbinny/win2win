@@ -567,7 +567,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                 else if(lowered.control_transfer)
                     deferred_effect=lift_control_transfer::render_deferred(*lowered.control_transfer);
                 else if(lowered.scalar_alu)
-                    deferred_effect=lift_scalar_alu::render_deferred_read(*lowered.scalar_alu);
+                    deferred_effect=lift_scalar_alu::render_deferred(*lowered.scalar_alu);
             }
         }
         if(unsupported_reason){emit_unsupported_instruction(body,*unsupported_reason);body<<'\n';}
@@ -1350,7 +1350,9 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                <<"#error Deferred DIV and IDIV require division fault ABI 1\n#endif\n";
         if(project_options.deferred_cpp_stack)
             out<<"#if WR_DEFERRED_CPP_STACK_ABI != 1\n"
-               <<"#error Experimental deferred C++ stack lowering requires stack fault ABI 1\n#endif\n";
+               <<"#error Experimental deferred C++ stack lowering requires stack fault ABI 1\n#endif\n"
+               <<"#if defined(WIN2WIN_HW_FAULT_MEM) && WR_HW_CHECKED_MEMORY_SPAN_ABI != 1\n"
+               <<"#error Deferred C++ hardware memory faults require checked memory spans ABI 1\n#endif\n";
         if(project_options.llvm_memory_moves)
             out<<"#if defined(WIN2WIN_LLVM_REGISTER_RUNS) && WR_LLVM_DEFERRED_MEMORY_FAULT_ABI != 1\n"
                <<"#error Experimental LLVM memory moves require deferred fault ABI 1\n#endif\n";

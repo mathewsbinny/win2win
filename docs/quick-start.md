@@ -531,6 +531,8 @@ experimental path publishes ESP only after the memory accesses succeed
 and reads an indirect call's target before pushing the return address.
 Flat read-only scalar arithmetic and comparisons return through the checked
 memory path before committing flags or destination registers when a read fails.
+Non-atomic scalar updates to flat memory check the read and store separately
+and publish flags only after the store succeeds.
 With this option, C++ slices proven to exit through statuses publish their
 progress and local CPU state explicitly. The manifest reports their count
 under `status_only_slices`.

@@ -126,6 +126,28 @@ int main(){try{
         CHECK(budget==0);
     }
     {
+        constexpr U32 base=0x36000, second=base+Memory::PAGE;
+        Memory memory;
+        memory.set_single_threaded(true);
+        CHECK(memory.enable_flat_arena());
+        memory.map(base,2*Memory::PAGE,Memory::Read|Memory::Write);
+        memory.store(second-1,0x44332211u,32);
+        FlatMem flat(memory);
+        memory.protect(second,Memory::PAGE,Memory::Read);
+        const auto read_only_epoch=memory.exec_epoch();
+        fault(FaultKind::memory,[&]{flat.store(second-1,0xaabbccddu,32);});
+        CHECK(memory.load(second-1,32)==0x44332211u && memory.exec_epoch()==read_only_epoch);
+
+        memory.protect(second,Memory::PAGE,Memory::Read|Memory::Write|Memory::Execute);
+        const auto code_epoch=memory.exec_epoch();
+        flat.store(second-1,0xaabbccddu,32);
+        CHECK(memory.load(second-1,32)==0xaabbccddu && memory.exec_epoch()>code_epoch);
+
+        memory.protect(second,Memory::PAGE,Memory::Write);
+        fault(FaultKind::memory,[&]{(void)flat.load(second,8);});
+        fault(FaultKind::memory,[&]{(void)flat.load(second-1,32);});
+    }
+    {
         constexpr U32 base=0x40000;
         constexpr std::array<std::uint8_t,4> first{0,0,1,0x90}, mismatch{0,0,1,0xcc};
         Memory code;

@@ -200,6 +200,22 @@ The fixture checked cross-page failures, prepaid instruction budgets,
 flags and partial-register writes. All six full graph pins and 22
 Verification Mode tests passed.
 
+Non-atomic scalar updates to flat memory now defer both read and write
+faults, and commit flags after the store succeeds. The 8,269-site
+Clang and LLD sample rose from 192 to 216 status-only slices.
+Handler-bearing unwind records fell from 1,610 to 1,581, and the linked
+executable shrank by 3,072 bytes. Its instruction map and dispatch
+entries matched. Hardware flat accesses send cross-page stores through
+the checked memory path, including stores that touch executable pages.
+The generated hardware configuration checks for that runtime capability.
+
+The 120 authored read-fault, write-fault, and retry vectors matched
+in each software and hardware fault configuration. They checked flags,
+destination bytes, adjacent bytes, and guest instruction progress.
+The hardware runtime suite verified executable invalidation and
+cross-page permissions. All six graph pins and 22 Verification Mode
+tests passed.
+
 The status-only direct-call census covered 558 caller slices in a bounded
 20,536-instruction BFBC2 sample. Of the 79 callers whose statically
 chained callees already used status-only exits and whose own operations

@@ -2725,9 +2725,9 @@ class Frontend(unittest.TestCase):
 
     def test_status_only_slice_defers_read_only_scalar_alu_faults(self):
         # cmp byte [ecx],0; test word [ecx],dx; adc eax,[ecx]; sbb eax,[ecx]; ret.
-        # The second function has segmented and read-modify-write accesses.
+        # The second function has segmented and locked accesses.
         code = bytes.fromhex('803900 668511 1301 1b01 c3').ljust(0x20, b'\xcc')
-        code += bytes.fromhex('640301 0101 c3')
+        code += bytes.fromhex('640301 f00101 c3')
         project = self.path / 'deferred_read_only_alu'
         self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
                     '--experimental-deferred-cpp-stack', '--seed', '0x401020')
@@ -2739,6 +2739,26 @@ class Frontend(unittest.TestCase):
         self.assertIn('wr::add(s,a,b,32,s.flags&wr::CF)', readonly)
         self.assertNotIn('wr::detail::load_flat_deferred(', other)
         self.assertIn('PageSliceProgress', other)
+        self.assertEqual(json.loads((project / 'manifest.json').read_bytes())['status_only_slices'], 1)
+
+    def test_status_only_slice_commits_memory_alu_flags_after_the_store(self):
+        # adc byte [ecx],ah; inc word [ecx]; ret. Keep LOCK outside the status-only slice.
+        code = bytes.fromhex('1021 66ff01 c3').ljust(0x20, b'\xcc') + bytes.fromhex('f00101 c3')
+        project = self.path / 'deferred_memory_alu_store'
+        self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
+                    '--experimental-deferred-cpp-stack', '--seed', '0x401020')
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        ordinary, locked = source.split('void fn_401020(', 1)
+        self.assertIn('PageSliceRun& run) noexcept', ordinary)
+        self.assertEqual(ordinary.count('wr::detail::load_flat_deferred(fm,at,'), 2)
+        self.assertRegex(ordinary, r'wr::add\(f,a,b,8,s.flags&wr::CF\);'
+                         r'if\(!wr::detail::store_flat_deferred\(fm,at,v,8\)\)'
+                         r'\{run.llvm_memory_fault_pending=true;return;\}wr::commit_flag_state\(s,f\);')
+        self.assertIn('wr::detail::store_flat_deferred(fm,at,v,16)', ordinary)
+        dispatcher = (project / 'dispatch.cpp').read_text(encoding='utf-8')
+        self.assertIn('defined(WIN2WIN_HW_FAULT_MEM) && WR_HW_CHECKED_MEMORY_SPAN_ABI != 1', dispatcher)
+        self.assertIn('fm.atomic_rmw<32>', locked)
+        self.assertIn('PageSliceProgress', locked)
         self.assertEqual(json.loads((project / 'manifest.json').read_bytes())['status_only_slices'], 1)
 
     def test_fast_cpp_division_status_reaches_dispatcher(self):

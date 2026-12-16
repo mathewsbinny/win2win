@@ -61,12 +61,17 @@ std::string render_value(const AluInstruction& instruction, const std::string& w
     throw std::logic_error("invalid scalar operation");
 }
 
+bool supported_deferred_operand(const lift_operands::MemoryOperand& memory, unsigned width) {
+    return memory.address.segment == x86_operands::SegmentOverride::none && memory.width == width &&
+           (width == 8 || width == 16 || width == 32);
+}
+
 std::string render_plain(const AluInstruction& instruction, const std::string& operation,
-                         std::string operands) {
+                         std::string operands, const std::string& write) {
     auto statement = "{" + std::move(operands);
     if (instruction.flags == Flags::after_store) statement += "auto f=wr::capture_flag_state(s);";
     statement += "auto v="+operation+";";
-    statement += instruction.destination ? lift_operands::render_write(*instruction.destination,"v") : "(void)v;";
+    statement += write;
     if (instruction.flags == Flags::after_store) statement += "wr::commit_flag_state(s,f);";
     return statement+"}";
 }
@@ -103,27 +108,36 @@ std::string render(const AluInstruction& instruction) {
             ">(at,[&](wr::U32 a){f=wr::capture_flag_state(s);return "+operation+
             ";});wr::commit_flag_state(s,f);}";
     }
-    return render_plain(instruction, operation, "auto a="+lift_operands::render_read(*instruction.left)+";"+right);
+    const auto write = instruction.destination ? lift_operands::render_write(*instruction.destination,"v") : "(void)v;";
+    return render_plain(instruction, operation, "auto a="+lift_operands::render_read(*instruction.left)+";"+right, write);
 }
 
-std::optional<std::string> render_deferred_read(const AluInstruction& instruction) {
+std::optional<std::string> render_deferred(const AluInstruction& instruction) {
     using lift_operands::MemoryOperand;
-    if (instruction.atomic || instruction.flags != Flags::update ||
-        !instruction.left || !instruction.right ||
-        (instruction.destination && std::holds_alternative<MemoryOperand>(*instruction.destination)))
-        return std::nullopt;
+    if (instruction.atomic || !instruction.left) return std::nullopt;
     const auto* left = std::get_if<MemoryOperand>(&*instruction.left);
-    const auto* right = std::get_if<MemoryOperand>(&*instruction.right);
-    if (bool(left) == bool(right)) return std::nullopt;
-    const auto& read = left ? *left : *right;
-    if (read.address.segment != x86_operands::SegmentOverride::none || read.width != instruction.width ||
-        (read.width != 8 && read.width != 16 && read.width != 32))
+    const auto* right = instruction.right ? std::get_if<MemoryOperand>(&*instruction.right) : nullptr;
+    const auto* destination = instruction.destination ? std::get_if<MemoryOperand>(&*instruction.destination) : nullptr;
+    if (instruction.flags == Flags::after_store && left && !right && destination &&
+        supported_deferred_operand(*destination, instruction.width)) {
+        const auto width = std::to_string(instruction.width);
+        // Both accesses use the address of the same x86 operand. The pending
+        // flag state is committed only once the whole write succeeds.
+        auto operands = "const auto at="+lift_operands::render_address(destination->address)+
+            ";wr::U32 a;if(!wr::detail::load_flat_deferred(fm,at,"+width+",a"+lift_operands::defer_memory_failure;
+        if (instruction.right) operands += lift_operands::render_deferred_read(*instruction.right, "b");
+        const auto write = "if(!wr::detail::store_flat_deferred(fm,at,v,"+width+lift_operands::defer_memory_failure;
+        return render_plain(instruction, render_value(instruction,width), std::move(operands), write);
+    }
+    if (instruction.flags != Flags::update || destination || !instruction.right || bool(left) == bool(right))
         return std::nullopt;
+    if (!supported_deferred_operand(left ? *left : *right, instruction.width)) return std::nullopt;
 
     // Read the operand before committing flags or a partial register write.
+    const auto write = instruction.destination ? lift_operands::render_write(*instruction.destination,"v") : "(void)v;";
     return render_plain(instruction, render_value(instruction, std::to_string(instruction.width)),
                         lift_operands::render_deferred_read(*instruction.left, "a") +
-                        lift_operands::render_deferred_read(*instruction.right, "b"));
+                        lift_operands::render_deferred_read(*instruction.right, "b"), write);
 }
 
 } // namespace wr::lift_scalar_alu

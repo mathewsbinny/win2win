@@ -670,14 +670,20 @@ public:
     }
     Memory::U32 load(Memory::U32 a,unsigned w) const {
 #ifdef WIN2WIN_HW_FAULT_MEM
-        if(base && !m.is_multithreaded())return load_flat_bytes(a,w);
+        if(base && !m.is_multithreaded() && (a&(Memory::PAGE-1))+(w>>3)<=Memory::PAGE) {
+            const std::uint8_t perm=std::atomic_ref<std::uint8_t>(perms[a>>12]).load(std::memory_order_relaxed);
+            // The host can read write-only or execute-only guest pages.
+            if((perm&Memory::Read) || !(perm&(Memory::Write|Memory::Execute)))return load_flat_bytes(a,w);
+        }
 #endif
         Memory::U32 value{};
         return try_load_flat(a,w,value)?value:m.load(a,w);
     }
     void store(Memory::U32 a,Memory::U32 value,unsigned w) const {
 #ifdef WIN2WIN_HW_FAULT_MEM
-        if(base && !m.is_multithreaded()) {
+        // Use the checked store for a span crossing a page, which can
+        // include an executable page even when the first page is data.
+        if(base && !m.is_multithreaded() && (a&(Memory::PAGE-1))+(w>>3)<=Memory::PAGE) {
             const std::uint8_t perm=std::atomic_ref<std::uint8_t>(perms[a>>12]).load(std::memory_order_relaxed);
             if(!(perm&Memory::Execute)) {
                 store_flat_bytes(a,value,w);
