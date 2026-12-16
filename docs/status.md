@@ -198,6 +198,15 @@ remained at 2,409. One warm build pair took 105.46 and 104.37
 seconds with six jobs, rebuilding the same six C++ unity objects,
 six LLVM objects and one link. Both used the same runtime and PCH.
 
+A direct packed-load trial wrote successful loads into saved XMM
+state and removed 20 vector stack allocations. It matched all 186
+authored executions and preserved the exact LLVM site set, instruction
+map and dispatcher. Emitted IR fell by 17,423 bytes and the sample
+linked PE shrank by 1,536 bytes. In ten paired runs per loop, elapsed
+time rose 5.85% for load, XOR and store and 9.54% for consecutive
+loads, XOR and store. The load-only loop showed no clear change. The
+compiler retains staged packed loads.
+
 The separate terminal-call option can end an LLVM group with a checked
 near call and reuse the normal C++ continuation. The BFBC2 and Bink
 sample gained 853 LLVM sites, including 512 direct calls, reaching 33,584
