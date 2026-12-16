@@ -51,6 +51,7 @@ struct Lowering {
 
 std::optional<Lowering> lower(const Instruction& instruction);
 std::string render(const Lowering& lowering);
+std::optional<std::string> render_deferred_multiply(const Lowering& lowering);
 std::optional<std::string> render_deferred_division(const Lowering& lowering);
 
 } // namespace wr::lift_scalar_integer

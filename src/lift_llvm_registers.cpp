@@ -299,6 +299,17 @@ struct Run : RunState {
         using lift_scalar_misc::Implicit;
         switch(kind) {
         case Implicit::nop:return true;
+        case Implicit::cbw:
+        case Implicit::cwde: {
+            const unsigned width=kind==Implicit::cbw?8:16;
+            return write(Register{EAX,width*2,0},extend(read(Register{EAX,32,0}),width,true));
+        }
+        case Implicit::cwd:
+        case Implicit::cdq: {
+            const unsigned width=kind==Implicit::cwd?16:32;
+            const auto source=extend(read(Register{EAX,32,0}),width,true);
+            return write(Register{EDX,width,0},binary("ashr",source,"31"));
+        }
         case Implicit::clear_carry:
             flags=binary("and",read_flags(),std::to_string(~CF));
             define_flags(CF);

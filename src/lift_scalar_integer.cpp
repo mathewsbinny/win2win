@@ -21,21 +21,29 @@ std::string read_destination(const Destination& operand) {
     return std::visit([](const auto& value) { return render_read(value); }, operand);
 }
 
-std::string render_operation(const ImplicitArithmetic& arithmetic) {
+std::string render_implicit_arithmetic(const ImplicitArithmetic& arithmetic,const std::string& operand) {
     const std::string helper = arithmetic.kind == ImplicitArithmeticKind::divide ? "divide" : "multiply";
-    return "wr::"+helper+"(s,"+render_read(arithmetic.source)+","+std::to_string(arithmetic.width)+
+    return "wr::"+helper+"(s,"+operand+","+std::to_string(arithmetic.width)+
         ","+(arithmetic.signed_arithmetic ? "true" : "false")+");";
 }
 
-std::string render_operation(const TruncatedMultiply& multiply) {
+std::string render_operation(const ImplicitArithmetic& arithmetic) {
+    return render_implicit_arithmetic(arithmetic,render_read(arithmetic.source));
+}
+
+std::string render_truncated_multiply(const TruncatedMultiply& multiply,std::string statement) {
     const auto width = std::to_string(multiply.width);
     const bool stage_flags = std::holds_alternative<MemoryOperand>(multiply.destination);
-    auto statement = "{auto a="+render_read(multiply.left)+";auto b="+render_read(multiply.right)+";";
     if (stage_flags) statement += capture_flags;
     statement += std::string(stage_flags ? "auto v=wr::imul(f," : "auto v=wr::imul(s,")+"a,b,"+width+");";
     statement += render_write(multiply.destination,"v");
     if (stage_flags) statement += commit_flags;
     return statement+"}";
+}
+
+std::string render_operation(const TruncatedMultiply& multiply) {
+    return render_truncated_multiply(multiply,
+        "{auto a="+render_read(multiply.left)+";auto b="+render_read(multiply.right)+";");
 }
 
 std::string render_atomic_exchange(const Exchange& exchange, const std::string& width) {
@@ -164,6 +172,29 @@ std::string render(const Lowering& lowering) {
                                 lowering.operation);
     if (lowering.memory_guard) return "{auto memory_guard=m.lock();"+statement+"}";
     return statement;
+}
+
+std::optional<std::string> render_deferred_multiply(const Lowering& lowering) {
+    using lift_operands::render_deferred_read;
+    if(lowering.memory_guard)return std::nullopt;
+    const auto checked_memory=[](const MemoryOperand* memory,unsigned width) {
+        return memory && memory->width==width && (width==8 || width==16 || width==32) &&
+            memory->address.segment==x86_operands::SegmentOverride::none;
+    };
+    if(const auto* op=std::get_if<ImplicitArithmetic>(&lowering.operation)) {
+        if(op->kind!=ImplicitArithmeticKind::multiply ||
+           !checked_memory(std::get_if<MemoryOperand>(&op->source),op->width))return std::nullopt;
+        return "{"+render_deferred_read(op->source,"operand")+
+            render_implicit_arithmetic(*op,"operand")+"}";
+    }
+    const auto* op=std::get_if<TruncatedMultiply>(&lowering.operation);
+    if(!op || !std::holds_alternative<x86_operands::Register>(op->destination))return std::nullopt;
+    const auto* left=std::get_if<MemoryOperand>(&op->left);
+    const auto* right=std::get_if<MemoryOperand>(&op->right);
+    if(bool(left)==bool(right) || !checked_memory(left ? left : right,op->width))return std::nullopt;
+    // Do not commit destination registers or flags before the operand load succeeds.
+    return render_truncated_multiply(*op,
+        "{"+render_deferred_read(op->left,"a")+render_deferred_read(op->right,"b"));
 }
 
 std::optional<std::string> render_deferred_division(const Lowering& lowering) {

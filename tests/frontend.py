@@ -2647,6 +2647,32 @@ class Frontend(unittest.TestCase):
         self.assertEqual(stats['instruction_sites'], 5)
         self.assertEqual(stats['mixed_register_groups'], 0)
 
+    def test_experimental_llvm_register_run_extends_implicit_operands(self):
+        # CBW; CWD; CWDE; CDQ; RET. CWD only updates DX, CBW only updates AX.
+        image = make_pe(bytes.fromhex('6698 6699 98 99 c3'))
+        project = self.path / 'llvm_implicit_sign_extension'
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs')
+        manifest = json.loads((project / 'manifest.json').read_text(encoding='utf-8'))
+        self.assertEqual(manifest['llvm_register_runs']['instruction_sites'], 4)
+        self.assertEqual(manifest['llvm_register_runs']['straight_groups'], 1)
+        report = json.loads((project / 'llvm-backend-coverage.json').read_text(encoding='utf-8'))
+        sites = {row['mnemonic']: row['llvm_sites'] for row in report['mnemonics']}
+        self.assertEqual({name: sites[name] for name in ('cbw', 'cwd', 'cwde', 'cdq')},
+                         {'cbw': 1, 'cwd': 1, 'cwde': 1, 'cdq': 1})
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertRegex(ir, r'ashr i32 %v\d+, 24')
+        self.assertEqual(len(re.findall(r'ashr i32 %v\d+, 16\b', ir)), 2)
+        self.assertEqual(len(re.findall(r'ashr i32 %v\d+, 31\b', ir)), 2)
+        self.assertGreaterEqual(len(re.findall(r'and i32 %v\d+, 4294901760\b', ir)), 2)
+        self.assertNotRegex(ir, r', ptr %(?:flags|defined)\b')
+        body = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('wr_llvm_run_L_401000(', body)
+        self.assertIn('wr::sign_extend(s.r[wr::EAX],8)', body)
+        self.assertIn('wr::sign_extend(s.r[wr::EAX],16)', body)
+        self.assertIn('(s.r[wr::EAX]&0x8000u)', body)
+        self.assertIn('(s.r[wr::EAX]&0x80000000u)', body)
+
     def test_experimental_llvm_register_run_lowers_integer_multiply(self):
         # imul eax,ecx,-7; mul edx; imul ah; imul ax,cx; ret.
         image = make_pe(bytes.fromhex('6bc1f9 f7e2 f6ec 660fafc1 c3'))
@@ -2883,6 +2909,37 @@ class Frontend(unittest.TestCase):
         self.assertIn('fm.atomic_rmw<32>', locked)
         self.assertIn('PageSliceProgress', locked)
         self.assertEqual(json.loads((project / 'manifest.json').read_bytes())['status_only_slices'], 1)
+
+    def test_status_only_slice_defers_flat_memory_multiply(self):
+        # MUL byte [ECX]; IMUL word [ECX]; IMUL EDX,[ECX]; IMUL BX,word [ECX],-3; RET.
+        code = bytes.fromhex('f621 66f729 0faf11 666b19fd c3').ljust(0x20, b'\xcc')
+        code += bytes.fromhex('640faf11 c3').ljust(0x20, b'\xcc')
+        code += bytes.fromhex('0fafd1 c3')
+        image = make_pe(code)
+        project = self.path / 'deferred_memory_multiply'
+        flags = ('--function-lift', '--fast-codegen', '--seed', '0x401020', '--seed', '0x401040')
+        self.invoke('project', image, project, *flags, '--experimental-deferred-cpp-stack')
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        flat, rest = source.split('void fn_401020(', 1)
+        segmented, registers = rest.split('void fn_401040(', 1)
+        self.assertIn('PageSliceRun& run) noexcept', flat)
+        loads = re.findall(r'load_flat_deferred\(fm,[^\n]+?,(8|16|32),(operand|a|b)\)\)', flat)
+        self.assertEqual(loads, [('8', 'operand'), ('16', 'operand'), ('32', 'b'), ('16', 'a')])
+        self.assertIn('run.llvm_memory_fault_pending=true;return;}wr::multiply(s,operand,8,false)', flat)
+        self.assertIn('run.llvm_memory_fault_pending=true;return;}wr::multiply(s,operand,16,true)', flat)
+        self.assertIn('run.llvm_memory_fault_pending=true;return;}auto v=wr::imul(s,a,b,32)', flat)
+        self.assertIn('auto v=wr::imul(s,a,b,16);wr::set_reg(s,3,v,16,0);', flat)
+        self.assertIn('wr::segment_address(', segmented)
+        for fallback in (segmented, registers):
+            self.assertNotIn('load_flat_deferred', fallback)
+            self.assertIn('PageSliceProgress', fallback)
+        self.assertEqual(json.loads((project / 'manifest.json').read_bytes())['status_only_slices'], 1)
+
+        baseline = self.path / 'ordinary_memory_multiply'
+        self.invoke('project', image, baseline, *flags)
+        ordinary = (baseline / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertNotIn('load_flat_deferred', ordinary)
+        self.assertIn('wr::multiply(s,fm.load(', ordinary)
 
     def test_fast_cpp_division_status_reaches_dispatcher(self):
         # idiv ecx; div word [eax]; ret.

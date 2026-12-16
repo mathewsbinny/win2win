@@ -577,6 +577,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             if(lowered.scalar_integer) {
                 deferred_effect=lift_scalar_integer::render_deferred_division(*lowered.scalar_integer);
                 uses_deferred_division|=deferred_effect.has_value();
+                if(!deferred_effect && project_options.deferred_cpp_stack)
+                    deferred_effect=lift_scalar_integer::render_deferred_multiply(*lowered.scalar_integer);
             } else if(project_options.deferred_cpp_stack) {
                 if(lowered.scalar_transfer)
                     deferred_effect=lift_scalar_transfer::render_deferred_stack(*lowered.scalar_transfer);

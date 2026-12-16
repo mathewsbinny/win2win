@@ -182,6 +182,14 @@ instructions with matching final state. Median times were 42.54 ms
 before and 25.39 ms after across 12 runs per build. This measures the
 authored loop.
 
+CBW, CWDE, CWD, and CDQ now lower in LLVM register and checked-memory
+groups. The paired BFBC2 and Bink sample gained 45 LLVM sites, including
+36 CDQ sites, reaching 33,926 of 45,964. The instruction map and dispatcher
+matched. The smaller call-heavy sample linked at 13,702,144 bytes, up
+1,536 bytes. Generated C++ and LLVM matched 36,608 authored snapshots
+per flag-tracking setting, including side entries, budget stops, and
+checked memory faults after sign extension.
+
 An isolated observed-return prototype moved 981 lifted-Bink returns to
 LLVM with matching state and observation counts. A warmed authored loop
 ran in 0.734 seconds before and 0.807 seconds with fusion. The prototype
@@ -322,6 +330,19 @@ Clang and LLD. Lifting Bink eliminated this cohort in the paired sample.
 The return observer blocked 77 callers, and the remaining two depended
 on callees that needed the existing unwind path. This trial ended at
 feasibility.
+
+Experimental deferred C++ stack mode now checks flat memory-source
+MUL and IMUL before writing the result or flags. Eight authored fault
+and retry vectors passed with ordinary and deferred code, with software
+and hardware memory faults, and with shared and local CPU state. The
+8,269-instruction linked sample had one fewer handler-bearing unwind
+record and grew by 1,024 bytes. The 45,964-instruction C++ sample moved
+55 memory multiply sites to checked reads. Its handler count stayed
+at 2,395 and its executable shrank by 5,120 bytes. The instruction map
+and dispatcher matched in both samples. With both experimental changes
+disabled, all 721 generated source and header hashes matched in the
+call-heavy sample. All six full graph pins and 22 Verification Mode
+tests passed.
 
 The exact-resume prototype for short branched functions matched 1,344
 authored x86 snapshots across both branch outcomes, interior entry, budget
