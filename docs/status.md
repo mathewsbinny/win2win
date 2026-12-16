@@ -257,6 +257,30 @@ Clang and LLD build medians were 27.04 and 27.27 seconds.
 The linked size changed from 13,623,808 to 13,752,320 bytes (+128,512 bytes).
 All 22 Verification Mode tests passed.
 
+The same option now also lowers standalone 32-bit relative CALLs
+through the checked stack push and shared C++ continuation. The pinned
+BFBC2 and Bink sample gained 681 CALL sites and lost none, reaching
+36,624 LLVM sites out of 45,964. The number of LLVM calls rose from
+512 to 1,193. The instruction map and dispatcher matched, and with
+terminal calls disabled all 865 generated files matched byte for byte.
+
+The six full graph pins and all 22 Verification Mode tests passed.
+Six native runners matched 18 authored observations each. These include
+a cross-page stack fault and retry, a callee memory fault, short and
+prepaid budgets, nested returns, and a return-address push that changes
+the callee's executable bytes. Indirect calls and observed import
+thunks kept their C++ paths.
+
+In ten paired runs of the authored nested-call loop, standalone LLVM
+calls took 3.43% longer by paired median with overlapping timings.
+Both lanes retired 32,000,001 guest instructions with identical state.
+
+The linked sample grew from 23,955,968 to 23,989,248 bytes. One
+matched Clang and LLD warm build pair took 114.89 and 114.04 seconds
+with six jobs. Both rebuilt 103 C++ unity objects and 103 LLVM
+objects before linking, with identical runtime and PCH artifacts
+and unchanged unwind counts.
+
 Sharing the ordinary and fused direct-call continuation removed 83,593
 generated C++ bytes in the call-heavy BFBC2 sample and 137,793 in the
 BFBC2 and Bink sample. All 33,584 LLVM sites, 121 LLVM modules, instruction

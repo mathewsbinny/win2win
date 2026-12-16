@@ -1120,7 +1120,7 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
                                      run.carries_memory_address(*instruction);
         if(instruction->flow==Flow::call) {
             const auto& decoded=instruction->decoded;
-            if(!count || !instruction->target || decoded.operand_width!=32 ||
+            if(!instruction->target || decoded.operand_width!=32 ||
                decoded.opcode_map!=ZYDIS_OPCODE_MAP_DEFAULT || decoded.opcode!=0xe8)break;
             constexpr Register esp{ESP,32,0};
             const auto next_sp=run.binary("sub",run.read(esp),"4");

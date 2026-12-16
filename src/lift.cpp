@@ -1312,7 +1312,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                 lift_llvm_registers::terminal_branch_test(*next.condition).has_value();
             const bool append_call=project_options.llvm_terminal_calls && next.flow==Flow::call && next.target;
             const bool append_jump=project_options.llvm_terminal_jumps && next.flow==Flow::jump && next.target;
-            const bool terminal=n>begin && (append_return || append_jcc || append_call || append_jump);
+            const bool terminal=append_call || (n>begin && (append_return || append_jcc || append_jump));
             if(next.unsupported || next.needs_full_cpu || (next.flow!=Flow::normal && !terminal))break;
             if(n!=begin) {
                 if(next.pc!=instruction_at(n-1).next)break;
@@ -1909,8 +1909,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                     if(emit_instruction_case(src,cases,fi,vec.size(),guard_records[fi],instruction_at,in_fn,
                                              outside_slice))continue;
                     if(!pi.unsupported && pi.flow==Flow::call && pi.target) {
-                        // Fused calls arrive after guarding and charging both
-                        // instructions and pushing the return address. Keep
+                        // LLVM calls arrive after the case or group guard
+                        // and the checked push of the return address. Keep
                         // fallback locals out of the shared label's scope.
                         const bool shared_tail=llvm_memory_group_sites.contains(pi.pc);
                         if(shared_tail)src<<'{';

@@ -3864,6 +3864,28 @@ class Frontend(unittest.TestCase):
         manifest = json.loads((project / 'manifest.json').read_bytes())
         self.assertEqual(manifest['llvm_register_runs']['terminal_calls'], 1)
 
+    def test_llvm_standalone_direct_call_uses_the_checked_stack_store(self):
+        # Call at function entry; inc EDX; ret. A second entry calls EAX.
+        code = bytes.fromhex('e81b000000 42 c3').ljust(0x20, b'\xcc')
+        code += bytes.fromhex('43 c3').ljust(0x20, b'\xcc') + bytes.fromhex('ffd0 c3')
+        project = self.path / 'llvm_standalone_call'
+        self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves',
+                    '--experimental-llvm-terminal-calls', '--seed', '0x401040')
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertIn('define i32 @wr_llvm_memory_run_L_401000', ir)
+        self.assertIn(', i32 4198405, i32 32)', ir)
+        self.assertIn('ret i32 1', ir)
+        self.assertNotIn('@wr_llvm_memory_run_L_401040', ir)
+        body = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertRegex(body, r'if\(wr_llvm_memory_run_L_401000\([^\n]*\)\)\{\n'
+                         r's\.eip=0x401000u;run\.llvm_memory_fault_pending=true;return;\}')
+        self.assertIn('s.eip=0x401020u;last_pc=0x401000u;completed+=1u;'
+                      'if(completed==limit)return;goto call_tail_L_401000;', body)
+        self.assertEqual(body.count('fn_401020(s,cpu_out,fm,m,budget,run);'), 1)
+        manifest = json.loads((project / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['llvm_register_runs']['terminal_calls'], 1)
+
     def test_llvm_terminal_calls_leave_lifted_import_thunks_observable(self):
         code = bytes.fromhex('8b01 e819000000 c3').ljust(0x20, b'\xcc')
         image = with_imports(code + bytes.fromhex('ff25a0204000'))
