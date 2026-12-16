@@ -11,6 +11,7 @@ from winsock_program import run
 
 
 SUCCESS = 42
+CONTROL_WORD_VECTORS = 68
 
 
 def main():
@@ -58,13 +59,13 @@ def main():
     if reports[0] != reports[1] or evidence["fallback_interpreted_instructions"]:
         raise RuntimeError("Exact and fast dispatch reports differ or include interpreter fallback")
     summary = {"fixture_sha256": sha256(image.read_bytes()).hexdigest(),
-               "control_word_vectors": 60, "sticky_precision_transition_matched": True,
+               "control_word_vectors": CONTROL_WORD_VECTORS, "sticky_precision_transition_matched": True,
                "native_exit": SUCCESS, "exact_exit": SUCCESS, "fast_exit": SUCCESS,
                "translated_report_sha256": sha256(reports[0]).hexdigest(),
                "guest_instructions": evidence["guest_instructions"],
                "fallback_interpreted_instructions": 0}
     (out / "precision-parity.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    print("Native, exact, and fast x87 passed all 60 control-word vectors and the sticky flag transition.")
+    print(f"Native, exact, and fast x87 passed all {CONTROL_WORD_VECTORS} vectors and the sticky flag transition.")
     return 0
 
 

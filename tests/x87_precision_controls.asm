@@ -3,8 +3,8 @@
 
 ; Each row holds FCW, operation, binary64 source, raw 80-bit result and
 ; FSW masked to TOP, C1 and the precision exception bit.
-CHECK_ROW MACRO control, subtract, operand, significand, sign_exponent, status
-    WORD control, subtract
+CHECK_ROW MACRO control, operation, operand, significand, sign_exponent, status
+    WORD control, operation
     QWORD operand, significand
     WORD sign_exponent, status
 ENDM
@@ -84,6 +84,15 @@ rows_begin LABEL BYTE
     CHECK_ROW 0F7Fh, 00h, 03CA0000000000000h, 08000000000000400h, 03FFFh, 03800h ; 1 + 2^-53
     CHECK_ROW 0F7Fh, 00h, 03BF0000000000000h, 08000000000000000h, 03FFFh, 03820h ; 1 + 2^-64
     CHECK_ROW 0F7Fh, 01h, 03FF0000000000000h, 00h, 00h, 03800h ; 1 - 1
+    ; Exact signed-zero operands, including multiplication and reverse division.
+    CHECK_ROW 07Fh, 00h, 00h, 08000000000000000h, 03FFFh, 03800h
+    CHECK_ROW 047Fh, 00h, 08000000000000000h, 08000000000000000h, 03FFFh, 03800h
+    CHECK_ROW 0A7Fh, 01h, 00h, 08000000000000000h, 03FFFh, 03800h
+    CHECK_ROW 0F7Fh, 01h, 08000000000000000h, 08000000000000000h, 03FFFh, 03800h
+    CHECK_ROW 027Fh, 02h, 00h, 00h, 00h, 03800h
+    CHECK_ROW 077Fh, 02h, 08000000000000000h, 00h, 08000h, 03800h
+    CHECK_ROW 087Fh, 03h, 00h, 00h, 00h, 03800h
+    CHECK_ROW 0E7Fh, 03h, 08000000000000000h, 00h, 08000h, 03800h
 rows_end LABEL BYTE
 row_bytes EQU 24
 single_nearest WORD 007Fh
@@ -112,12 +121,23 @@ next_case:
     jne case_failed
 
     fld1
-    cmp WORD PTR [esi+2], 0
-    jne subtract_one
+    movzx eax, WORD PTR [esi+2]
+    cmp eax, 1
+    je subtract_one
+    cmp eax, 2
+    je multiply_one
+    cmp eax, 3
+    je divide_by_one
     fadd QWORD PTR [esi+4]
     jmp observe
 subtract_one:
     fsub QWORD PTR [esi+4]
+    jmp observe
+multiply_one:
+    fmul QWORD PTR [esi+4]
+    jmp observe
+divide_by_one:
+    fdivr QWORD PTR [esi+4]
 observe:
     fnstsw ax
     and eax, 3A20h

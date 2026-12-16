@@ -145,6 +145,22 @@ bounded latency distributions for waits and hold segments. The offline
 reports percentile bounds. Actual BFBC2 contention and gameplay
 performance remain pending.
 
+Fast x87 arithmetic now keeps eligible signed-zero cases in the exact
+C++ helper. Addition and subtraction require the surviving normal
+operand to fit the selected x87 precision. Multiplication and division
+with a zero numerator preserve the signed zero, and other cases use the
+existing native helper. The native i386 fixture and both x64 modes passed
+68 control-word vectors and the sticky precision transition. All six
+graph pins matched and all 22 Verification Mode tests passed.
+
+In an emitted load, add, and store loop, the previous and revised fast
+helpers took 165.15 and 39.92 ms for positive zero, and 166.78 and
+40.08 ms for negative zero. The normal, subnormal, and quiet-NaN
+scenarios kept similar medians, and each scenario matched guest state
+across the native-helper and both fast builds. The revised fast loop
+executable grew by 512 bytes. These medians cover 11 runs per variant
+and input.
+
 A register-only multiply trial increased C++ status-only eligibility from
 161 to 162 slices on the same 8,269-instruction sample. The newly eligible
 slice already linked without a language exception handler. Both builds had

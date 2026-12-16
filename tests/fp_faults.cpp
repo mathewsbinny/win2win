@@ -252,6 +252,8 @@ static void verified_x87_arithmetic() {
         {wr_x87_222_r193,0x6c1u,1u,0u,X87BinaryOperation::add,true},
     };
     constexpr double inputs[][2]{{6,3},{-9,3},{3,6},{67108863,2},{3,0},{8,-8},{0.5,3},
+        {-0.0,3},{-0.0,-3},{3,-0.0},{-3,-0.0},{0,-0.0},{-0.0,-0.0},
+        {0x1.000002p0,-0.0},{0x1.0000000000001p0,0},{0,0x1.0000000000001p0},
         {1.5,2.5},{-0.375,0.5},{0.75,0.125},{1.5,0.75},{0.125,-0.125},
         {1.0,0x1p-27},{1.0,0x1p-25},{0x1.fffffep0,0x1p-24},
         {0x1p1000,0x1p1000},{0x1p-1000,0x1p-1000}};
@@ -304,6 +306,29 @@ static void verified_x87_arithmetic() {
                                     form.source,form.op,form.pop);
         exact.fp.put32(28,cpu.fp.get32(28));
         CHECK(cpu.fp.bytes == exact.fp.bytes && fast.flags == exact.flags);
+    }
+
+    const auto unexpected_zero_fallback = +[](void*, void*, wr::U32*) {
+        throw std::runtime_error("exact zero-operand arithmetic used native fallback");
+    };
+    for (const auto& form : forms) {
+        for (unsigned zero_slot : {0u, 1u}) {
+            if ((form.op == X87BinaryOperation::divide && zero_slot != form.destination) ||
+                (form.op == X87BinaryOperation::reverse_divide && zero_slot != form.source)) continue;
+            wr::Cpu cpu;
+            cpu.eip = 0x401007;
+            cpu.fp.bytes[4] = 3;
+            wr::f87_set(cpu.fp,0,-3);
+            wr::f87_set(cpu.fp,1,3);
+            wr::f87_set(cpu.fp,zero_slot,-0.0);
+            auto exact = cpu;
+            wr::x87_execute(exact,form.native,nullptr,form.opcode);
+            wr::FastCpu fast(cpu);
+            wr::f87_arithmetic_register(fast,cpu,unexpected_zero_fallback,form.opcode,form.destination,
+                                        form.source,form.op,form.pop);
+            exact.fp.put32(28,cpu.fp.get32(28));
+            CHECK(cpu.fp.bytes == exact.fp.bytes && fast.flags == exact.flags);
+        }
     }
 
     // Include true extended-range operands beyond what a binary64 can express.
@@ -852,9 +877,9 @@ static void verify_x87_memory_arithmetic(const std::array<wr::X87Native, 6>& hel
 
 static void exact_x87_memory_arithmetic() {
     using wr::X87MemoryFormat;
-    constexpr std::uint64_t f32[]{0, 1, 0x3f800000, 0x3fc00000, 0xbf800000, 0x40000000, 0x4b800001, 0x7f800000};
+    constexpr std::uint64_t f32[]{0, 0x80000000, 1, 0x3f800000, 0x3fc00000, 0xbf800000, 0x40000000, 0x4b800001, 0x7f800000};
     constexpr std::uint64_t f64[]{
-        0, 1, 0x3ff0000000000000ull, 0x3ff8000000000000ull, 0xbff0000000000000ull,
+        0, 0x8000000000000000ull, 1, 0x3ff0000000000000ull, 0x3ff8000000000000ull, 0xbff0000000000000ull,
         0x4000000000000000ull, 0x4170000010000000ull, 0x7ff8000000000000ull,
     };
     constexpr std::uint64_t i16[]{0, 1, 3, 4, 0x7fff, 0x8000, 0xffff};

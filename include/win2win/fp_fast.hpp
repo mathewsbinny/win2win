@@ -312,6 +312,47 @@ inline bool f87_write_exact_result(FpState& fp, unsigned destination, X87Dyadic 
     return true;
 }
 
+inline bool f87_write_exact_zero_operand(FpState& fp, unsigned destination, X87Value left,
+                                        X87Value right, X87BinaryOperation operation) {
+    const auto is_zero = [](X87Value value) {
+        return !value.significand && !(value.sign_exponent & 0x7fffu);
+    };
+    const bool left_zero = is_zero(left), right_zero = is_zero(right);
+    if (!left_zero && !right_zero) return false;
+
+    auto nonzero = left_zero ? right : left;
+    if (left_zero != right_zero) {
+        const auto exponent = nonzero.sign_exponent & 0x7fffu;
+        if (!exponent || exponent == 0x7fffu || !(nonzero.significand >> 63)) return false;
+    }
+    const auto precision = (fp.get16(0) >> 8) & 3u;
+    if (precision == 1u) return false;
+
+    switch (operation) {
+    case X87BinaryOperation::divide:
+    case X87BinaryOperation::reverse_divide:
+        if (left_zero == right_zero || left_zero != (operation == X87BinaryOperation::divide)) return false;
+        [[fallthrough]];
+    case X87BinaryOperation::multiply:
+        f87_write_value(fp, destination, {0, std::uint16_t((left.sign_exponent ^ right.sign_exponent) & 0x8000u)});
+        return true;
+    case X87BinaryOperation::add:
+    case X87BinaryOperation::subtract:
+    case X87BinaryOperation::reverse_subtract:
+        // Two zeros can depend on both operand signs and the rounding mode.
+        if (left_zero && right_zero) return false;
+        // A surviving nonzero operand still rounds at the selected precision.
+        const int discarded = precision == 0u ? 40 : precision == 2u ? 11 : 0;
+        if (std::countr_zero(nonzero.significand) < discarded) return false;
+        if ((operation == X87BinaryOperation::subtract && left_zero) ||
+            (operation == X87BinaryOperation::reverse_subtract && right_zero))
+            nonzero.sign_exponent ^= 0x8000u;
+        f87_write_value(fp, destination, nonzero);
+        return true;
+    }
+    return false;
+}
+
 } // namespace detail
 
 template<class State>
@@ -319,9 +360,12 @@ inline void f87_arithmetic_register(State& s,Cpu& backing,X87Native native,unsig
                                     unsigned destination,unsigned source,X87BinaryOperation operation,bool pop) {
     auto& fp=s.fp;
     auto top=fp.top();
+    const auto operand_tags=f87_tag(top,destination)|f87_tag(top,source);
     if(!f87_pending_exception(fp) &&
-       detail::f87_write_exact_result(fp,destination,detail::f87_read_dyadic(fp,top,destination),
-                                      detail::f87_read_dyadic(fp,top,source),operation)) {
+       (detail::f87_write_exact_result(fp,destination,detail::f87_read_dyadic(fp,top,destination),
+                                       detail::f87_read_dyadic(fp,top,source),operation) ||
+        ((fp.bytes[4]&operand_tags)==operand_tags &&
+         detail::f87_write_exact_zero_operand(fp,destination,f87_value(fp,destination),f87_value(fp,source),operation)))) {
         if(pop)top=f87_pop_register(fp,top);
         f87_record_register(fp,s.eip,opcode,top);
         return;
@@ -547,8 +591,10 @@ inline void f87_arithmetic_memory(State& s, Cpu& backing, Memory& m, X87Native n
     auto& fp = s.fp;
     const auto top = fp.top();
     const auto right = f87_decode_memory_operand<Format>(operand.data());
-    if (right && detail::f87_write_exact_result(fp, 0, detail::f87_read_dyadic(fp, top, 0),
-                                               detail::f87_small_dyadic(*right), operation)) {
+    if (right && (detail::f87_write_exact_result(fp, 0, detail::f87_read_dyadic(fp, top, 0),
+                                                detail::f87_small_dyadic(*right), operation) ||
+                  ((fp.bytes[4]&f87_tag(top,0)) &&
+                   detail::f87_write_exact_zero_operand(fp,0,f87_value(fp,0),*right,operation)))) {
         f87_record_register(fp, s.eip, opcode, top);
         fp.put64(16, address);
         return;
