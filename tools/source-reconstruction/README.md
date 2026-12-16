@@ -436,6 +436,28 @@ whole-PE comparisons to separate reports. Whole-PE comparisons are
 between the authored reference and recovered fixture. BFBC2 supplies
 offline evidence and only the fixture images are launched.
 
+## Verify the three BFBC2 C initializers
+
+Run the C initializer verifier from the same MSVC x86 developer shell.
+Give it the same local PE and the freshly verified lock manifest. Keep
+the generated guard and lock sources beside that manifest.
+
+```powershell
+python -B "$tools/verify_c_initializers.py" --image $game --startup "$lockReplay/source/startup-lock-manifest.json" --out $cInitReplay
+```
+
+The verifier confirms the original initializer table and recovers CRT
+configuration, the CPU and SSE2 probe, and registration of the
+unhandled C++ exception filter. The Win32 executable enters through
+its PE entry point and calls the three bodies through the recovered
+startup lock. It compares output bytes, callback order, and written
+state against offline original replay. The fixtures control the
+legacy CRT calls and C++ initializer handoff.
+
+The reports separate behavior, exact function bytes, relocation sites,
+and whole-PE identity. The wrong-import control checks that the
+exporter rejects a changed CRT binding. Only the fixture is launched.
+
 ## Resolve supported Win32 imports
 
 The program exporter can resolve an absolute indirect call followed by `ret`, or an indirect tail jump, through the original PE's import address table. It verifies the named import and emits the corresponding Windows API call. The supported signatures are currently `kernel32.dll!GetACP` and `kernel32.dll!GetOEMCP`. Other IAT slots are rejected.

@@ -333,8 +333,21 @@ fixture launches. The reference and recovered function bytes and
 whole-PE bytes differed for both fixtures. The guard fixtures had
 three matching relative function relocation sites and the lock
 fixtures had zero. The lock gates the handoff to the C and C++
-initializer callbacks. Integrating the actual initializer bodies
-remains open.
+initializer callbacks.
+
+The [C initializer gate](../tools/source-reconstruction/README.md#verify-the-three-bfbc2-c-initializers)
+runs the three recovered original C initializer bodies in table order
+through the recovered startup lock, starting at the authored Win32 PE
+entry point. Four original offline cases matched ten fresh native
+launches. The fixture checks the CRT configuration, the guarded SSE2
+probe, the installed exception filter, and callback and state order.
+All six full-graph hashes matched. The recovered scope contains 174 pinned
+instruction boundaries plus 20 in explicitly seeded callback CFGs.
+All three recovered bodies differ byte for byte and the native fixture
+differs from the original PE. The original bodies contained no
+relocation sites in the compared spans. The rebuilt bodies contained
+one, zero, and two respectively. Legacy CRT calls and the C++
+initializer handoff still use fixture callbacks.
 
 The standalone Win32 checkout rebuilt the authored PE fixture byte for byte
 and passed 20 native launches. Its consumer accounted for all 82 indexed
