@@ -567,6 +567,10 @@ int main(int argc,char** argv) {
                 if(command!="project")throw std::runtime_error("--refresh-project requires project");
                 project_options.refresh_project=true;continue;
             }
+            if(arg=="--experimental-fast-x87-register-groups"){
+                if(command!="project")throw std::runtime_error("--experimental-fast-x87-register-groups requires project");
+                project_options.fast_x87_register_groups=true;continue;
+            }
             if(arg=="--fast-x87"){
                 if(command!="project")throw std::runtime_error("--fast-x87 requires project");
                 project_options.fast_x87=true;continue;

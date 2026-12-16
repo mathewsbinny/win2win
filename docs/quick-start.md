@@ -372,6 +372,13 @@ For projects generated with `--function-lift --fast-codegen`, repeat
 The option accelerates reachable instructions within each selected function group.
 Other sites use exact x87. The whole-project `--fast-x87` option is separate.
 
+Add `--experimental-fast-x87-register-groups` to either fast-x87
+configuration with `--function-lift --fast-codegen` to try grouping two
+to four adjacent FCHS, FABS, or FXCH operations. The group shares code,
+budget, and x87 state checks. Unsupported state and short slices use the
+ordinary instruction cases, including entry at each interior address.
+The manifest reports the number of emitted groups.
+
 Generated runner projects default to a runtime-only core library. It
 includes PE loading, instruction decoding, and execution support. Existing
 generated projects can select the same build with

@@ -162,6 +162,7 @@ struct EmitProjectOptions {
     bool llvm_shared_terminal_flags{false};
     bool unity_standalone_ranges{false};
     bool llvm_coverage_pcs{false};
+    bool fast_x87_register_groups{false};
 };
 std::string coverage_json(const Graph& graph,std::span<const CoverageImage> images={});
 void emit_project(const Image& image,const Graph& graph,const std::filesystem::path& output,bool partial=false,

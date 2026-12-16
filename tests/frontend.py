@@ -4400,6 +4400,33 @@ class Frontend(unittest.TestCase):
         self.assertEqual(source.count('wr::f87_move_register('), 4)
         self.assertNotIn('wr::f87_get(', source)
 
+    def test_fast_x87_register_groups_keep_exact_fallback(self):
+        # FCHS; FXCH ST1; FABS; RET. The other sequences cross a faulting
+        # FLD or a separately seeded instruction boundary.
+        code = bytes.fromhex('d9e0 d9c9 d9e1 c3')
+        code = code.ljust(0x20, b'\xcc') + bytes.fromhex('d9e0 d901 d9e1 c3')
+        code = code.ljust(0x40, b'\xcc') + bytes.fromhex('d9e0 d9e1 c3')
+        image = make_pe(code)
+        baseline = self.path / 'fp_register_groups_base'
+        candidate = self.path / 'fp_register_groups'
+        flags = ('--entry-only', '--function-lift', '--fast-codegen', '--fast-x87',
+                 '--seed', '0x401020', '--seed', '0x401040', '--seed', '0x401042')
+        self.invoke('project', image, baseline, *flags)
+        self.invoke('project', image, candidate, *flags, '--experimental-fast-x87-register-groups')
+        manifest = json.loads((candidate / 'manifest.json').read_bytes())
+        before = json.loads((baseline / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['fast_x87_register_groups'], 1)
+        self.assertEqual(manifest['instruction_map_sha256'], before['instruction_map_sha256'])
+        self.assertEqual((candidate / 'dispatch.cpp').read_bytes(), (baseline / 'dispatch.cpp').read_bytes())
+        source = (candidate / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('completed+3u<=limit && budget>=2u && wr::f87_try_register_group<'
+                      'wr::X87RegisterEdit::negate,wr::f87_exchange_edit(1),'
+                      'wr::X87RegisterEdit::absolute>(s.fp,0x401004u,481)){budget-=2u;', source)
+        for fallback in ('wr::f87_change_sign(s,cpu_out,wr_x87_217_r224,480,false);',
+                         'wr::f87_change_sign(s,cpu_out,wr_x87_217_r225,481,true);',
+                         'wr::X87RegisterMove::exchange);'):
+            self.assertIn(fallback, source)
+
     def test_fast_x87_register_comparison_forms(self):
         project = self.path / 'fp_register_comparison'
         code = bytes.fromhex('d0c8 d8d1 d8da dae9 ded9 dbe9 dbf2 dfe9 dff2 c3')

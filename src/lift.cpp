@@ -456,6 +456,10 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         if(!project_options.function_lift || !project_options.fast_codegen)
             throw std::runtime_error("--fast-x87-entry requires --function-lift and --fast-codegen");
     }
+    if(project_options.fast_x87_register_groups &&
+       ((!project_options.fast_x87 && project_options.fast_x87_entries.empty()) ||
+        !project_options.function_lift || !project_options.fast_codegen))
+        throw std::runtime_error("--experimental-fast-x87-register-groups requires fast x87, --function-lift and --fast-codegen");
     if(!hot_entries.empty() && partial)throw std::runtime_error("hot blocks require strict project generation");
     if(graph.entry!=image.entry)throw std::runtime_error("program project requires the original PE entry point");
     if(graph.budget_exhausted || !graph.diagnostics.empty())throw std::runtime_error("project generation requires a complete, diagnostic-free graph");
@@ -583,6 +587,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         bool unaligned;
     };
     std::map<Address,PackedSseStatusEffect> packed_sse_status_effects;
+    std::map<Address,lift_x87::RegisterEdit> x87_register_edits;
     bool uses_deferred_packed_sse=false,uses_deferred_unaligned_sse=false;
     std::vector<Address> unsupported_llvm_project_sites;
     std::map<Address,std::set<std::string>> declarations;std::set<Address> cpu_helper_pages;
@@ -679,6 +684,11 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                     lowered.uses_fast_x87,status_only,
                     project_options.llvm_terminal_register_jcc &&
                     lift_llvm_registers::is_register_branch_producer(lowered)};
+        if(project_options.fast_x87_register_groups && lowered.x87 && !pi.needs_full_cpu &&
+           !pi.unsupported && pi.flow==Flow::normal && hot==hot_bodies.end()) {
+            if(auto edit=lift_x87::register_edit(*lowered.x87))
+                x87_register_edits.emplace(pc,std::move(*edit));
+        }
         if(hot!=hot_bodies.end()) {
             hot_uses_fast_x87|=pi.uses_fast_x87;
             std::ostringstream source;
@@ -858,6 +868,33 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         }
         out<<"s.eip="<<number(last.next)<<";last_pc="<<number(last.pc)<<";completed+="<<count<<"u;"
            <<"if(completed==limit)return;"<<(contains(last.next)?"goto "+label_name(last.next)+";":"return;")<<"}\n";
+    };
+    std::size_t fast_x87_register_group_count=0;
+    std::set<Address> x87_register_group_interiors;
+    const auto emit_x87_register_group=[&](std::ostream& out,std::size_t begin,std::size_t size,
+                                         const auto& instruction_at,const auto& contains,
+                                         std::set<Address>* pending_tails) {
+        const auto& first=instruction_at(begin);
+        const auto edit=x87_register_edits.find(first.pc);
+        if(edit==x87_register_edits.end() || x87_register_group_interiors.contains(first.pc))return;
+        std::array<const lift_x87::RegisterEdit*,4> edits{&edit->second};
+        std::size_t count=1;
+        for(;count<edits.size() && begin+count<size;++count) {
+            const auto& next=instruction_at(begin+count);
+            if(instruction_at(begin+count-1).next!=next.pc || graph.blocks.contains(next.pc))break;
+            const auto next_edit=x87_register_edits.find(next.pc);
+            if(next_edit==x87_register_edits.end())break;
+            edits[count]=&next_edit->second;
+        }
+        if(count<2)return;
+        for(std::size_t n=1;n<count;++n)x87_register_group_interiors.insert(instruction_at(begin+n).pc);
+        const auto& last=instruction_at(begin+count-1);
+        out<<"if(guard.region_current() && completed+"<<count<<"u<=limit && budget>="<<(count-1)
+           <<"u && wr::f87_try_register_group<";
+        for(std::size_t n=0;n<count;++n)out<<(n?",":"")<<edits[n]->expression;
+        out<<">(s.fp,"<<number(last.pc)<<','<<edits[count-1]->opcode<<")){budget-="<<(count-1)<<"u;\n";
+        end_group(out,last,count,contains,pending_tails);
+        ++fast_x87_register_group_count;
     };
     std::ostringstream llvm_register_declarations;
     std::vector<lift_llvm_registers::Definition> llvm_register_runs;
@@ -1477,6 +1514,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         if(project_options.guest_symbols)
             slice.guest_cases.push_back({pi.pc,slice.host_symbol,std::size_t(out.tellp())});
         emit_case_header(out,pi.pc,index,slice.byte_table,record,slice.local_labels.contains(pi.pc),slice.without_switch);
+        if(project_options.fast_x87_register_groups && pi.uses_fast_x87)
+            emit_x87_register_group(out,index,size,instruction_at,contains,slice.pending_retirement_tails);
         emit_llvm_memory_run(out,index,size,instruction_at,contains,outside_slice,slice.pending_retirement_tails);
         const bool cross_block_group=emit_cross_block_flags(out,index,size,instruction_at,contains);
         emit_straight_run(out,index,size,instruction_at,contains,slice.pending_retirement_tails,cross_block_group,
@@ -2351,6 +2390,8 @@ endif()
                 <<",\"fixed_image_base\":"<<module.image.base<<'}';
     }
     manifest<<']';
+    if(project_options.fast_x87_register_groups)
+        manifest<<",\"fast_x87_register_groups\":"<<fast_x87_register_group_count;
     if(!project_options.fast_x87_entries.empty()) {
         manifest<<",\"fast_x87_entries\":[";
         bool first=true;

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <utility>
 
 namespace wr {
 
@@ -168,6 +169,56 @@ inline void f87_move_register(State& s,Cpu& backing,X87Native native,unsigned op
     }
     f87_record_register(fp,s.eip,opcode,top);
 }
+
+enum class X87RegisterEdit : unsigned { negate, absolute, exchange0, exchange7=exchange0+7, invalid };
+
+constexpr X87RegisterEdit f87_exchange_edit(unsigned index) noexcept {
+    if(index>=8)return X87RegisterEdit::invalid;
+    return static_cast<X87RegisterEdit>(static_cast<unsigned>(X87RegisterEdit::exchange0)+index);
+}
+
+namespace detail {
+
+template<X87RegisterEdit Edit>
+inline constexpr unsigned x87_edit_slot=Edit==X87RegisterEdit::negate || Edit==X87RegisterEdit::absolute
+    ? 0u : static_cast<unsigned>(Edit)-static_cast<unsigned>(X87RegisterEdit::exchange0);
+
+template<X87RegisterEdit Edit>
+inline void f87_apply_register_edit(FpState& fp) noexcept {
+    if constexpr(Edit==X87RegisterEdit::negate)fp.bytes[f87_slot(0)+9]^=0x80u;
+    else if constexpr(Edit==X87RegisterEdit::absolute)fp.bytes[f87_slot(0)+9]&=0x7fu;
+    else if constexpr(x87_edit_slot<Edit>!=0) {
+        auto* const st0=fp.bytes.data()+f87_slot(0);
+        auto* const target=fp.bytes.data()+f87_slot(x87_edit_slot<Edit>);
+        std::swap_ranges(st0,st0+10,target);
+    }
+}
+
+} // namespace detail
+
+// All admitted operations preserve TOP, tags, value classes, and exception bits.
+// Check each distinct logical slot before mutating state, so the caller can run
+// the original instruction sequence after any failed check.
+template<X87RegisterEdit... Edits>
+inline bool f87_try_register_group(FpState& fp,U32 last_pc,unsigned last_opcode) noexcept {
+    static_assert(sizeof...(Edits)>=2 && sizeof...(Edits)<=4);
+    static_assert(((Edits<=X87RegisterEdit::exchange7) && ...));
+    constexpr auto touched=(1u | ... | (1u<<detail::x87_edit_slot<Edits>));
+    const auto status=fp.get16(2);
+    if(status&~fp.get16(0)&0x3fu)return false;
+    const auto top=(status>>11)&7u;
+    const auto valid=[&]<unsigned... Slots>(std::integer_sequence<unsigned,Slots...>) {
+        return ((!(touched&(1u<<Slots)) || f87_has_fast_value(fp,top,Slots)) && ...);
+    };
+    if(!valid(std::make_integer_sequence<unsigned,8>{}))return false;
+
+    (detail::f87_apply_register_edit<Edits>(fp),...);
+    fp.put16(2,std::uint16_t(status&~0x0200u));
+    fp.put16(6,std::uint16_t(last_opcode&0x7ffu));
+    fp.put64(8,last_pc);
+    return true;
+}
+
 
 inline double f87_f80_to_f64(const std::uint8_t* p) noexcept {
     std::uint64_t sig{};

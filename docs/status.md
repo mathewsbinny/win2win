@@ -668,6 +668,23 @@ across the native-helper and both fast builds. The revised fast loop
 executable grew by 512 bytes. These medians cover 11 runs per variant
 and input.
 
+The opt-in x87 register grouping pass shares the state check and
+retirement path across two to four adjacent FCHS, FABS, or FXCH
+instructions. The pinned sample emitted 14 groups covering 42
+instructions and added 3,929 bytes of C++. The instruction map,
+dispatcher, LLVM coverage and all six graph pins matched. With the
+option off, all 864 generated files matched.
+
+In 400,000-iteration authored loops with normal inputs, the existing and
+grouped paths took 10.49 and 8.90 ms for two operations, 12.08 and
+7.09 ms for three, and 17.94 and 11.48 ms for four. These are medians of
+nine samples per configuration. The NaN fallback cases had mixed
+results. The three-operation all-NaN case rose from 279.50 to 284.73 ms.
+All 72 untimed observations matched, including interior resumes and
+pending exceptions. The two- and three-operation fixture executables
+grew by 512 bytes each. The four-operation size matched. All 22
+Verification Mode tests passed.
+
 A register-only multiply trial increased C++ status-only eligibility from
 161 to 162 slices on the same 8,269-instruction sample. The newly eligible
 slice already linked without a language exception handler. Both builds had

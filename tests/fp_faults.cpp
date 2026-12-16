@@ -145,6 +145,71 @@ static void exact_x87_sign() {
     CHECK(cpu.fp.bytes==before);
 }
 
+static void exact_x87_register_group() {
+    using Edit=wr::X87RegisterEdit;
+    constexpr auto exchange=wr::f87_exchange_edit(1);
+    constexpr wr::U32 start=0x401010;
+    constexpr unsigned fchs=0x1e0u,fxch=0x1c9u,fabs=0x1e1u;
+    for(const unsigned top:{0u,5u,7u}) {
+        for(const bool zero:{false,true}) {
+            wr::Cpu reference;
+            reference.fp.put16(2,std::uint16_t((top<<11)|0x0220u)); // masked sticky precision
+            reference.fp.bytes[4]=std::uint8_t(wr::f87_tag(top,0)|wr::f87_tag(top,1));
+            wr::f87_write_value(reference.fp,0,zero?wr::X87Value{0,0x8000u}
+                :wr::X87Value{0x8000000000000001ull,0x8001u});
+            wr::f87_write_value(reference.fp,1,{0xfedcba9876543210ull,0xfffeu});
+            reference.fp.bytes[42]=0x12; // Distinguish slot padding during FXCH.
+            reference.fp.bytes[58]=0x34;
+            reference.fp.put64(16,0x402000);
+            auto grouped=reference;
+            auto exact=reference;
+            reference.eip=exact.eip=start;
+            wr::f87_change_sign(reference,reference,wr_x87_217_r224,fchs,false);
+            wr::x87_execute(exact,wr_x87_217_r224,nullptr,fchs);
+            reference.eip+=2;
+            exact.eip+=2;
+            wr::f87_move_register(reference,reference,wr_x87_217_r201,fxch,1,wr::X87RegisterMove::exchange);
+            wr::x87_execute(exact,wr_x87_217_r201,nullptr,fxch);
+            reference.eip+=2;
+            exact.eip+=2;
+            wr::f87_change_sign(reference,reference,wr_x87_217_r225,fabs,true);
+            wr::x87_execute(exact,wr_x87_217_r225,nullptr,fabs);
+            const bool used=wr::f87_try_register_group<Edit::negate,exchange,Edit::absolute>(
+                grouped.fp,start+4,fabs);
+            CHECK(used && grouped.fp.bytes==reference.fp.bytes);
+            CHECK(grouped.fp.get16(2)==exact.fp.get16(2) && grouped.fp.bytes[4]==exact.fp.bytes[4]);
+            CHECK(grouped.fp.get16(6)==exact.fp.get16(6) && grouped.fp.get64(8)==exact.fp.get64(8));
+            CHECK(grouped.fp.get64(16)==exact.fp.get64(16));
+            for(unsigned index=0;index<8;++index) {
+                const auto slot=wr::f87_slot(index);
+                CHECK(grouped.fp.get64(slot)==exact.fp.get64(slot));
+                CHECK(grouped.fp.get16(slot+8)==exact.fp.get16(slot+8));
+            }
+
+            auto no_exchange=grouped;
+            no_exchange.fp.bytes[4]=std::uint8_t(wr::f87_tag(top,0));
+            const auto lane0=wr::f87_value(no_exchange.fp,0);
+            const bool used_self=wr::f87_try_register_group<wr::f87_exchange_edit(0),Edit::negate>(
+                no_exchange.fp,start+2,fchs);
+            CHECK(used_self && no_exchange.fp.get64(wr::f87_slot(0))==lane0.significand);
+            CHECK(no_exchange.fp.get16(wr::f87_slot(0)+8)==(lane0.sign_exponent^0x8000u));
+
+            for(unsigned failure=0;failure<4;++failure) {
+                auto refused=grouped.fp;
+                if(failure==0)refused.bytes[4]&=std::uint8_t(~wr::f87_tag(top,1));
+                if(failure==1)wr::f87_write_value(refused,1,{0x8000000000000001ull,0x7fffu});
+                if(failure==2)wr::f87_write_value(refused,1,{1,0});
+                if(failure==3)refused.put16(0,0x035fu); // unmask the pending precision bit
+                const auto before=refused.bytes;
+                const bool used_failed=wr::f87_try_register_group<Edit::negate,exchange,Edit::absolute>(
+                    refused,start+4,fabs);
+                CHECK(!used_failed && refused.bytes==before);
+            }
+        }
+    }
+}
+
+
 static void x87_stack_slot_layout() {
     constexpr unsigned slot_size = 16;
     constexpr wr::X87Value value{0x8000000000000001ull, 0x3fffu};
@@ -1006,6 +1071,7 @@ int main(){try{
     exact_x87_sign();
     x87_stack_slot_layout();
     exact_x87_register_moves();
+    exact_x87_register_group();
     verified_x87_arithmetic();
     exact_x87_register_comparison();
     exact_x87_memory_comparison();

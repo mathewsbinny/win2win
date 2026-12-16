@@ -89,7 +89,13 @@ struct Lowering {
     bool uses_fast_x87{};
 };
 
+struct RegisterEdit {
+    std::string expression;
+    unsigned opcode;
+};
+
 Lowering lower(const Instruction& instruction, bool fast_x87);
+std::optional<RegisterEdit> register_edit(const Operation& operation);
 std::string render(const Operation& operation);
 std::string native_declaration(const Instruction& instruction);
 

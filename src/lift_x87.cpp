@@ -341,6 +341,19 @@ std::string render(const Operation& operation) {
     return std::visit([](const auto& value){return render_operation(value);},operation);
 }
 
+std::optional<RegisterEdit> register_edit(const Operation& operation) {
+    if(const auto* unary=std::get_if<FastUnary>(&operation)) {
+        if(unary->kind==Unary::negate)
+            return RegisterEdit{"wr::X87RegisterEdit::negate",encoded_opcode(unary->encoding)};
+        if(unary->kind==Unary::absolute)
+            return RegisterEdit{"wr::X87RegisterEdit::absolute",encoded_opcode(unary->encoding)};
+    }
+    if(const auto* move=std::get_if<FastMove>(&operation);move && move->kind==Move::exchange)
+        return RegisterEdit{"wr::f87_exchange_edit("+std::to_string(move->index)+")",
+                            encoded_opcode(move->encoding)};
+    return std::nullopt;
+}
+
 std::string native_declaration(const Instruction& instruction) {
     return native_name(encoding_of(instruction));
 }
