@@ -30,6 +30,16 @@
         "writes": [
           5178996,
           20471821
+        ],
+        "symbol_writes": [
+          {
+            "site": 5178996,
+            "symbol": "ResourceBase32::guest_vtable"
+          },
+          {
+            "site": 20471821,
+            "symbol": "ResourceObject32::guest_vtable"
+          }
         ]
       },
       {
@@ -77,6 +87,34 @@
       }
     ]
   },
+  "vtable_symbols": {
+    "ResourceBase32::guest_vtable": {
+      "class": "ResourceBase32",
+      "address": 21041968,
+      "slot_targets": [
+        5159616,
+        5220496,
+        5131904,
+        5159584,
+        5131936,
+        5160256,
+        5132016
+      ]
+    },
+    "ResourceObject32::guest_vtable": {
+      "class": "ResourceObject32",
+      "address": 21048608,
+      "slot_targets": [
+        5159616,
+        5220496,
+        20471888,
+        5341008,
+        20471904,
+        5160256,
+        5132016
+      ]
+    }
+  },
   "bodies": [
     {
       "entry": 20471808,
@@ -105,7 +143,8 @@
   "imports": [],
   "unresolved": [
     "Semantic names of the opaque and zeroed fields.",
-    "The full lifetime, allocation ownership, and subsequent registration behavior."
+    "The full lifetime, allocation ownership, and subsequent registration behavior.",
+    "Original RTTI class names, full vtable extents, and the native inheritance layout remain unproved."
   ],
   "cases": [
     {

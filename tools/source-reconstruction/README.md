@@ -27,8 +27,14 @@ The first named-layout example is
 [`fixtures/resource_object`](fixtures/resource_object). Its recovery record
 binds a non-leaf i386 constructor, its base constructor, and the object layout
 to the original executable and six graph pins. The vtable field stores a
-32-bit guest address and the unknown fields retain evidence-based names.
-The native probe checks the caller contract and all object bytes. The
+32-bit guest address. The record binds the two constructor stores to
+`ResourceBase32::guest_vtable` and `ResourceObject32::guest_vtable`, and
+the verifier checks their original write values, read-only table bytes, and
+the seven recorded executable slot targets per table against the pins.
+The class labels describe recovered layouts. Original class names, full
+table extents, and the native inheritance layout remain open. Win32 offset
+assertions run in the x86 lane, and the same source compiles in the x64 lane.
+Unknown fields retain evidence-based names. The native probe checks the caller contract and all object bytes. The
 source-level result, exact linked bytes, and relocations are reported separately.
 
 Build the native probe in an **x86** MSVC developer shell from a scratch
@@ -80,6 +86,25 @@ The output records the compiler toolset version, PE hashes, CRT imports,
 graph pins, and observed results in `hybrid-report.json` and
 `source-report.json`. The fixture uses modern MSVC CRTs. A BFBC2 hybrid
 run with the original `MSVCR80.dll` binding remains a separate gate.
+
+## Verify an original VC80 activation context
+
+Run the native probe from an **x86** MSVC developer shell. Supply a local
+i386 PE with a VC80 process manifest, the required `MSVCR80.dll` imports,
+and an installed x86 VC80 CRT. The probe reads the original manifest as an
+activation context and loads the selected CRT in its own process.
+
+```powershell
+python -B tools/source-reconstruction/verify_legacy_crt.py --original $game --out build/vc80-receipt
+```
+
+The receipt distinguishes the requested assembly versions from the DLL
+Windows selected, and records the manifest and DLL hashes, import slots,
+and native `srand`/`rand` observations. Two independent launches must agree.
+Each checks cdecl stack balance, independent `errno` storage, and a buffer
+allocated and released by VC80. Repeat `--seed` with specific values to
+supply results for an offline replay. The original game is read as a PE
+file and its entry point stays unexecuted.
 
 ## Recover and build simple leaves
 

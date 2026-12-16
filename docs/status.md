@@ -162,6 +162,26 @@ authored fixture uses modern MSVC toolchains and leaves BFBC2's
 `MSVCR80.dll` integration open.
 See [the hybrid fixture](../tools/source-reconstruction/README.md#verify-the-independent-win32-hybrid-boundary).
 
+The resource-object record now binds each guest vtable write to a scoped
+symbol. Verification checked seven original slots for each table and
+ten distinct pinned executable addresses. All ten constructor inputs still
+matched, and a native x64 smoke test compiled and ran the same source with
+the Win32 layout assertions guarded. Native vtable lowering remains open.
+
+The private BFBC2 PE records linker version 8.0, 225 imports from
+`MSVCR80.dll`, and 30 from `MSVCP80.dll`. Its two x86 VC80 manifest requests
+resolve on the audited host to `MSVCR80.dll` file version 8.0.50727.9680.
+An authored native probe checked eight seed inputs twice, cdecl stack
+cleanup, separate `errno` storage, and VC80-owned allocation and release.
+Three of those native random results drove the next offline registration
+batch with controlled FILETIME inputs. Original and rebuilt prefixes
+matched through `srand` and `rand` and the store of the random word, adding
+17 instructions, 68 exact executed bytes, and eight ordered guest writes
+per input. All six pins matched. Replay stops just before the call at
+`0x004f3f2d` to `0x004eec70`. The cold path after that handoff and the
+full BFBC2 hybrid integration remain open.
+See [the VC80 activation probe](../tools/source-reconstruction/README.md#verify-an-original-vc80-activation-context).
+
 The standalone Win32 checkout rebuilt the authored PE fixture byte for byte
 and passed 20 native launches. Its consumer accounted for all 82 indexed
 entries and verified all six graph artifacts from the reconstructed fixture.

@@ -4,7 +4,7 @@ import argparse
 from hashlib import sha256
 import json
 from pathlib import Path
-from struct import iter_unpack, pack
+from struct import iter_unpack, pack, unpack
 import subprocess
 
 from capstone import Cs, CS_ARCH_X86, CS_MODE_32, CS_GRP_JUMP, CS_GRP_RET
@@ -37,6 +37,28 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def inspect_vtables(pe, symbols):
+    targets = set()
+    for name, table in symbols.items():
+        require(name.startswith(table["class"] + "::") and bool(table["slot_targets"]),
+                f"invalid guest vtable symbol: {name}")
+        address = table["address"]
+        rva = address - pe.OPTIONAL_HEADER.ImageBase
+        size = 4 * len(table["slot_targets"])
+        section = pe.get_section_by_rva(rva)
+        require(address % 4 == 0 and section is not None
+                and section.Characteristics & 0x40000000
+                and not section.Characteristics & 0xA0000000
+                and rva + size <= section.VirtualAddress + min(section.SizeOfRawData, section.Misc_VirtualSize),
+                f"guest vtable {name} needs file-backed read-only data at {address:#x}")
+        slots = list(unpack(f"<{len(table['slot_targets'])}I", pe.get_data(rva, size)))
+        require(slots == table["slot_targets"], f"guest vtable slots differ: {name}")
+        targets.update(slots)
+    for address in targets:
+        read_code(pe, address, 1, exact=True)
+    return targets
+
+
 def inspect_source(pe, record, graph):
     pins = record["graph_pins"]
     require(set(pins) == GRAPH_FILES, "expected all six graph pins")
@@ -59,9 +81,10 @@ def inspect_source(pe, record, graph):
         ranges.append({"start": entry, "end": entry + size})
         byte_evidence.append({**body, "relocations": sum(relocations.function_entries(entry, size).values())})
 
-    needed = set(instructions)
+    vtable_symbols = record.get("vtable_symbols", {})
+    needed = set(instructions) | inspect_vtables(pe, vtable_symbols)
     pinned = {pc for pc, in iter_unpack("<I", (graph / "pcs.u32le").read_bytes()) if pc in needed}
-    require(pinned == needed, "decoded bodies contain an unpinned instruction")
+    require(pinned == needed, "decoded bodies or guest vtables reference an unpinned instruction")
     edges = GraphEdges(graph / "edges.u32le", pins["edges.u32le"])
     call_sites = {call["source"]: call["target"] for call in record["direct_calls"]}
     require(set(call_sites) == {at for at, op in instructions.items() if op.mnemonic == "call"},
@@ -70,6 +93,7 @@ def inspect_source(pe, record, graph):
     require(edges.matching_records(call_edges) == set(call_edges), "a declared call edge is absent")
     size = record["object"]["size"]
     covered, field_writers = set(), {}
+    symbol_writers, used_symbols = {}, set()
     for field in record["object"]["fields"]:
         extent = set(range(field["offset"], field["offset"] + field["size"]))
         require(extent and not covered & extent, "object fields are empty or overlap")
@@ -77,8 +101,20 @@ def inspect_source(pe, record, graph):
         for site in field["writes"]:
             require(site in instructions and site not in field_writers, "invalid field writer")
             field_writers[site] = (OBJECT + field["offset"], field["size"])
+        bindings = field.get("symbol_writes", [])
+        if bindings:
+            sites = [row["site"] for row in bindings]
+            require(field["kind"] == "guest_address" and field["size"] == 4
+                    and len(sites) == len(field["writes"]) and set(sites) == set(field["writes"]),
+                    f"symbol bindings must cover every guest address write: {field['name']}")
+            for binding in bindings:
+                symbol = binding["symbol"]
+                require(symbol in vtable_symbols, f"unknown guest vtable symbol: {symbol}")
+                symbol_writers[binding["site"]] = vtable_symbols[symbol]["address"]
+                used_symbols.add(symbol)
+    require(used_symbols == vtable_symbols.keys(), "guest vtable symbols require constructor write evidence")
     require(covered == set(range(size)), "object field layout has gaps or extends past the object")
-    return ranges, byte_evidence, edges, instructions, field_writers
+    return ranges, byte_evidence, edges, instructions, field_writers, symbol_writers
 
 
 def compare_linked_bodies(original, probe, map_file, bodies):
@@ -121,7 +157,7 @@ def compare_linked_bodies(original, probe, map_file, bodies):
 
 
 def compare_cases(pe, record, probe, evidence):
-    ranges, _, edges, instructions, field_writers = evidence
+    ranges, _, edges, instructions, field_writers, symbol_writers = evidence
     entry = record["bodies"][0]["entry"]
     stop = record["bodies"][0]["return"]
     object_size = record["object"]["size"]
@@ -150,10 +186,15 @@ def compare_cases(pe, record, probe, evidence):
                     "preserves_nonvolatile": all(after[name] == value for name, value in NONVOLATILE.items()),
                     "object": observed["memory"][1]}
         require(all(expected[key] for key in expected if key != "object"), "original violates the ABI record")
-        expected_writes = [field_writers[pc] for pc in steps if pc in field_writers]
-        object_writes = [(row["address"], len(bytes.fromhex(row["after"]))) for row in observed["writes"]
-                         if OBJECT <= row["address"] < OBJECT + object_size]
-        require(object_writes == expected_writes, "original object write order differs from declared fields")
+        writer_sites = [pc for pc in steps if pc in field_writers]
+        object_writes = [row for row in observed["writes"] if OBJECT <= row["address"] < OBJECT + object_size]
+        locations = [(row["address"], len(row["after"]) // 2) for row in object_writes]
+        require(locations == [field_writers[pc] for pc in writer_sites],
+                "original object write order differs from declared fields")
+        for pc, write in zip(writer_sites, object_writes, strict=True):
+            if pc in symbol_writers:
+                require(bytes.fromhex(write["after"]) == pack("<I", symbol_writers[pc]),
+                        f"constructor write at {pc:#x} differs from its guest vtable symbol")
         native = subprocess.run([str(probe.resolve()), f"{argument:x}", f"{prefill:x}"],
                                 capture_output=True, text=True, timeout=10)
         actual = json.loads(native.stdout) if native.returncode == 0 else {
@@ -193,7 +234,7 @@ def main():
               "native_probe_sha256": digest(args.probe.read_bytes()),
               "probe_map_sha256": digest(args.probe_map.read_bytes()), "graph_pins": record["graph_pins"],
               "pinned_instructions": len(evidence[3]), "original_bodies": evidence[1],
-              "linked_body_comparisons": comparisons,
+              "linked_body_comparisons": comparisons, "vtable_symbols": record.get("vtable_symbols", {}),
               "whole_pe_identity": False, "cases": results}
     args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     args.compatibility_cases.write_text(json.dumps(cases, indent=2) + "\n", encoding="utf-8")

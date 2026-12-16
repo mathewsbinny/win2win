@@ -77,8 +77,10 @@ adapter and hybrid harness can then develop against the same record and fixture.
   it C++98-compatible and build it with both. Verify allocation ownership,
   preserved registers and stack cleanup in both directions, callback lifetime,
   and failure cleanup on an authored native Win32 fixture before hybrid BFBC2
-  integration. The authored modern-CRT fixture passed. BFBC2's original
-  CRT/ABI qualification remains open.
+  integration. The authored modern-CRT fixture passed. The
+  [VC80 activation probe](../tools/source-reconstruction/README.md#verify-an-original-vc80-activation-context)
+  resolved BFBC2's manifest and verified the selected CRT calls in isolation.
+  The in-process BFBC2 hybrid boundary remains open.
 - [ ] **Demonstrate hybrid Win32 integration on an authored fixture.** Run
   recovered C++ alongside original code and exercise calls in both
   directions. Record ABI, layout, import, relocation, and TLS dependencies.
