@@ -15,10 +15,10 @@ from unicorn.x86_const import UC_X86_REG_EAX, UC_X86_REG_EBP, UC_X86_REG_EIP, UC
 
 from compare_bytes import compare, link_symbols
 from compare_pe import compare as compare_pe
-from export_call_chain import read_relocations
 from export_leaf import read_code
 from export_startup_guard import STARTUP_INFO_SIZE, recover
 from inspect_seh4_frame import EPILOGUE, recover as recover_frame
+from reconstruction_runner import relocations, report
 
 
 def emulate(pe, proof, scenario):
@@ -105,16 +105,6 @@ def linked_body(executable, pe):
     entry = symbols["_recovered_startup_guard"]
     end = min(address for address in symbols.values() if address > entry)
     return entry, read_code(pe, entry, end - entry, exact=True).rstrip(b"\xcc")
-
-
-def relocations(pe, bounds):
-    base = pe.OPTIONAL_HEADER.ImageBase
-    return [{"va": rva + base, "type": kind} for rva, kind in read_relocations(pe)
-            if any(begin <= rva + base < end for begin, end in bounds)]
-
-
-def report(path, value):
-    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
 
 
 def main():

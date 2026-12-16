@@ -18,7 +18,7 @@ from compare_bytes import compare, link_symbols
 from compare_pe import compare as compare_pe
 from export_leaf import read_code
 from export_startup_lock import recover
-from verify_startup_guard import relocations, report
+from reconstruction_runner import relocations, report
 
 
 CASES = (

@@ -407,30 +407,45 @@ native Win32 launches.
 
 A fourth declarative profile,
 [profiles/startup_slots_01405b80/profile.json](../tools/source-reconstruction/profiles/startup_slots_01405b80/profile.json),
-uses `run_profile.py`'s new in-emulator x87 `fsin`/`fcos` (`code_hex` +
+uses `run_profile.py`'s in-emulator x87 `fsin`/`fcos` (`code_hex` +
 `preserve_eax`) and `data_regions` support (unit-tested in
 `tests/test_run_profile.py`) to recover and verify slots `0x01405b80`
 (`SinCosTable91` 91-entry sin/cos lookup table at `0x015493b8`, matching all
 182 float bit-patterns 100% bit-for-bit), `0x01405b84` (`atexit` vtable reset),
 and `0x01405b88` (`atexit` conditional `TlsFree`), matching three scenarios
-across ten fresh native Win32 launches. Intervening slot `0x01405b70`
-(`0x0137e1c0` -> `0x00fb3f90`, RDTSC/QPC timer calibration) now has `rdtsc` and
-`out_u64` support ready in `run_profile.py`; the next forward slot is
-`0x01405b8c` (`0x0136ec50`).
+across ten fresh native Win32 launches.
 
-In parallel, Stage S2 landed both the in-process Win32 x86 hybrid detour and
-telemetry harness (`tools/source-reconstruction/hybrid_loader/`) and the real
-`/MT`-isolated BFBC2 hybrid DLL (`bfbc2_hybrid_dll.cpp` +
-`verify_bfbc2_hybrid_dll.py`, importing only `kernel32.dll`, linking our
-recovered BFBC2 modules with 10 verified exact 5-byte prefixes against
-`BFBC2Game.exe`); Stage S3 landed the generalized Ghidra bulk module adapter
-(`ghidra/RecoverModule.java` + `recover_module.py` + `export_module_plan.py` +
-`tests/test_recover_module.py`, 7/7 passing) supporting persistent Ghidra
-project reuse, multi-struct layouts, and arbitrary calling conventions; and
-Stage S5 landed the generalized Clang AST x86→x64 widening and verification
-tool (`widen_x64.py` + `tests/test_widen_x64.py`, 5/5 passing on real recovered
-BFBC2 headers). All gates are wired into
-`.github/workflows/win32-reconstruction.yml`.
+Two additional declarative profiles close the sole intervening gap and advance
+further down the table:
+[profiles/startup_slot_01405b70/profile.json](../tools/source-reconstruction/profiles/startup_slot_01405b70/profile.json)
+recovers and verifies slot `0x01405b70` (`0x0137e1c0` -> `0x00fb3f90`,
+RDTSC/QPC timer calibration fast/slow paths and 8-iteration call overhead across
+all five `rdtsc` sites), and
+[profiles/startup_slots_01405b8c/profile.json](../tools/source-reconstruction/profiles/startup_slots_01405b8c/profile.json)
+recovers and verifies slots `0x01405b8c`–`0x01405b98` (19+1 lock array +
+allocator dtor, vtable reset, conditional `TlsFree`, and hashtable bucket
+teardown), each matching three scenarios across ten fresh native Win32 launches.
+The ordered BFBC2 C++ initializer prefix is now **100% unbroken from
+`0x01405b58` through `0x01405b98`** (17 consecutive slots; next slot
+`0x01405b9c`).
+
+In parallel, Stage S2 landed the in-process Win32 x86 hybrid detour and
+telemetry harness (`tools/source-reconstruction/hybrid_loader/`), the
+`CREATE_SUSPENDED` remote-injection launcher (`bfbc2_hybrid_launcher.cpp` +
+`verify_hybrid_launcher.py`), and the real `/MT`-isolated BFBC2 hybrid DLL
+(`bfbc2_hybrid_dll.cpp` + `verify_bfbc2_hybrid_dll.py`, importing only
+`kernel32.dll`, linking our recovered BFBC2 modules with 10 verified exact
+5-byte prefixes against `BFBC2Game.exe`); Stage S3 landed the generalized
+Ghidra bulk module adapter (`ghidra/RecoverModule.java` + `recover_module.py` +
+`export_module_plan.py` + `plan_from_cfg.py` + `tests/test_recover_module.py` +
+`tests/test_plan_from_cfg.py`) and manifest-driven `generate_checkpoint_cmake.py`
+(building all six declarative BFBC2 profiles into `win2win_recovered_modules.lib`);
+and Stage S5 landed both the generalized Clang AST x86→x64 widener
+(`widen_x64.py` + `tests/test_widen_x64.py`, 5/5 passing) and the end-to-end
+native AMD64 PE32+ compilation and 1:1 parity verifier
+(`verify_native_x64_profile.py` + `tests/test_native_x64_profile.py`, 10/10 fresh
+native Win64 launches passing on real recovered BFBC2 modules). All gates are
+wired into `.github/workflows/win32-reconstruction.yml`.
 
 The standalone Win32 checkout rebuilt the authored PE fixture byte for byte
 and passed 20 native launches. Its consumer accounted for all 82 indexed

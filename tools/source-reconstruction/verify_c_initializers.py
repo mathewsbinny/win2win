@@ -17,7 +17,7 @@ from unicorn.x86_const import (UC_X86_REG_EAX, UC_X86_REG_EBP, UC_X86_REG_EBX, U
 from compare_bytes import compare, link_symbols
 from export_c_initializers import recover
 from export_leaf import read_code
-from verify_startup_guard import relocations, report
+from reconstruction_runner import relocations, report, require
 
 
 def emulate(pe, proof, scenario):
@@ -84,7 +84,7 @@ def emulate(pe, proof, scenario):
                    if cpuid_bytes[offset:offset + 2] == b"\x0f\xa2"}
     sse = proof["sse2_probe_va"]
     sse_instruction = sse + 16
-    assert read_code(pe, sse_instruction, 4, exact=True) == b"\x66\x0f\x28\xc1"
+    require(read_code(pe, sse_instruction, 4, exact=True) == b"\x66\x0f\x28\xc1", "unexpected SSE2 instruction bytes")
     finished_exception_filter = False
 
     def hook(machine, address, _size, _context):
@@ -113,23 +113,23 @@ def emulate(pe, proof, scenario):
             args = machine.reg_read(UC_X86_REG_ESP) + 4
             result = 0
             if name == "app_type":
-                assert read(args) == 2
+                require(read(args) == 2, "unexpected __set_app_type argument")
             elif name == "encode":
-                assert read(args) == 0xffffffff
+                require(read(args) == 0xffffffff, "unexpected _encode_pointer argument")
                 result = 0x12345678
             elif name == "fmode_ptr":
                 result = storage
             elif name == "commode_ptr":
                 result = storage + 4
             elif name == "set_math":
-                assert spans["math callback"][0] == read(args)
+                require(spans["math callback"][0] == read(args), "unexpected math callback argument")
             elif name == "control":
-                assert read(args, 3) == (0, 0x10000, 0x30000)
+                require(read(args, 3) == (0, 0x10000, 0x30000), "unexpected _controlfp_s arguments")
                 result = int(scenario == 1)
             elif name == "watson":
-                assert read(args, 5) == (0, 0, 0, 0, 0)
+                require(read(args, 5) == (0, 0, 0, 0, 0), "unexpected watson arguments")
             elif name == "locale":
-                assert read(args) == 0xffffffff
+                require(read(args) == 0xffffffff, "unexpected locale argument")
             elif name == "install":
                 callback = read(args)
             trace.append(number)

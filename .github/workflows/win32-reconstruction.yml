@@ -121,12 +121,16 @@ jobs:
         run: python -B tools/source-reconstruction/verify_registration_locks.py --out build/win32-registration-locks
       - name: Verify Stage S2 Win32 hybrid detour and telemetry harness
         run: python -B tools/source-reconstruction/hybrid_loader/verify_hybrid_loader.py --out build/win32-hybrid-loader
+      - name: Verify Stage S2 suspended-process hybrid launcher
+        run: python -B tools/source-reconstruction/hybrid_loader/verify_hybrid_launcher.py --out build/win32-hybrid-launcher
       - name: Verify Stage S2 BFBC2 hybrid DLL isolation and self-test
         run: python -B tools/source-reconstruction/hybrid_loader/verify_bfbc2_hybrid_dll.py --out build/win32-bfbc2-hybrid-dll
       - name: Verify declarative profile runner primitives
         run: python -B tests/test_run_profile.py -v
       - name: Verify Stage S3 Ghidra bulk module adapter contracts
         run: python -B tests/test_recover_module.py -v
+      - name: Verify Stage S3 CFG+RTTI bulk module planner
+        run: python -B tests/test_plan_from_cfg.py -v
       - name: Verify Stage S5 Clang x64 widening contracts
         run: python -B tests/test_widen_x64.py -v
       - name: Verify persisted Win32 replay
@@ -134,6 +138,8 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+      - name: Verify Stage S5 end-to-end native x64 compilation and parity
+        run: python -B tests/test_native_x64_profile.py -v
       - name: Compare the original, Win32 rebuild, and compatibility x64
         run: >-
           python -B tools/source-reconstruction/verify_three_way_object.py
