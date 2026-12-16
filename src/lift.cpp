@@ -1178,7 +1178,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                                    Address base,std::string_view byte_table,std::string_view proof,
                                    std::optional<Address> fast_entry={},bool single_case=false,
                                    bool local_cpu=false,bool packed_guards=false,
-                                   std::span<const PageInsn* const> linear_resume={}) {
+                                   std::span<const PageInsn* const> compact_resume={}) {
         out<<"void "<<symbol<<"(wr::FastCpu& "<<(local_cpu?"parent_state":"s")
            <<",wr::Cpu& cpu_out,wr::FlatMem& fm,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n";
         if(local_cpu)out<<"#ifdef WIN2WIN_LOCAL_FAST_CPU\nwr::LocalFastCpu local{parent_state};auto& s=local.state;\n"
@@ -1190,13 +1190,13 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         else if(packed_guards)out<<",wr::CodeGuardRecords::contiguous,&"<<proof;
         else out<<",true,&"<<proof;
         out<<");\n";
-        if(fast_entry && !single_case && linear_resume.empty())
+        if(fast_entry && !single_case && compact_resume.empty())
             out<<"if(s.eip=="<<number(*fast_entry)<<")goto "<<label_name(*fast_entry)<<";\n";
         out<<"for(;;) {\n";
         if(single_case)out<<"if(s.eip!="<<number(*fast_entry)<<")return;\n";
-        else if(!linear_resume.empty()) {
+        else if(!compact_resume.empty()) {
             out<<"if(s.eip!="<<number(*fast_entry)<<"){\n";
-            for(const auto* pi:linear_resume)
+            for(const auto* pi:compact_resume)
                 out<<"if(s.eip=="<<number(pi->pc)<<")goto "<<label_name(pi->pc)<<";\n";
             out<<"return;\n}\n";
         } else out<<"switch(s.eip) {\n";
@@ -1242,7 +1242,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         out<<"void compiled_step_slice(wr::Cpu&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&) {}\n"
            <<"bool compiled_step(wr::Cpu&,wr::Memory&,std::uint64_t&) { return false; }\n";
     };
-    std::size_t linear_resume_functions=0;
+    std::size_t compact_resume_functions=0,linear_resume_functions=0;
     if(project_options.function_lift) {
 
         std::map<Address,std::vector<const PageInsn*>> fn_insns;
@@ -1368,20 +1368,24 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                 const auto fast_entry=project_options.fast_codegen && vec.front()->pc==ea
                     ? std::optional<Address>{ea} : std::nullopt;
                 const bool single_case=fast_entry && vec.size()==1;
-                // Short straight-line leaves can enter the first instruction directly.
-                // Keep a bounded, exact-address resume path for slice limits and RET.
-                std::span<const PageInsn* const> linear_resume;
-                if(fast_entry && !single_case && vec.size()<=4 &&
-                   !vec.back()->unsupported && vec.back()->flow==Flow::ret) {
-                    bool straight=true;
-                    for(std::size_t n=0;n+1<vec.size();++n) {
-                        const auto& pi=*vec[n];
-                        straight &= !pi.unsupported && pi.flow==Flow::normal && pi.next==vec[n+1]->pc;
-                    }
-                    if(straight)linear_resume=std::span(vec).subspan(1);
+                // A short function with decoded direct transfers can fall through at
+                // entry and dispatch resumed execution by exact instruction address.
+                // Bound the cost of the uncommon resume path to seven comparisons.
+                std::span<const PageInsn* const> compact_resume;
+                if(fast_entry && !single_case && vec.size()<=8 &&
+                   std::ranges::all_of(vec,[](const PageInsn* pi) {
+                       return !pi->unsupported && (pi->flow==Flow::normal || pi->flow==Flow::ret ||
+                           (pi->target && (pi->flow==Flow::call || pi->flow==Flow::jump || pi->condition)));
+                   })) {
+                    compact_resume=std::span(vec).subspan(1);
+                    for(const auto* pi:compact_resume)goto_targets.insert(pi->pc);
+                    ++compact_resume_functions;
+                    bool straight=vec.back()->flow==Flow::ret;
+                    for(std::size_t n=0;n+1<vec.size();++n)
+                        straight &= vec[n]->flow==Flow::normal && vec[n]->next==vec[n+1]->pc;
+                    linear_resume_functions+=straight;
                 }
-                const bool without_switch=single_case || !linear_resume.empty();
-                linear_resume_functions+=!linear_resume.empty();
+                const bool without_switch=single_case || !compact_resume.empty();
                 if(fast_entry && !without_switch)goto_targets.insert(*fast_entry);
                 const auto byte_table="kBytes_"+sym;
                 const bool compact_verify=!vec.empty() && (vec.back()->pc - ea) < 65536u;
@@ -1415,7 +1419,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                     src<<'\n';
                 }
                 emit_slice_open(src,sym,ea,byte_table,proof,fast_entry,single_case,
-                                project_options.fast_codegen,packed_guards,linear_resume);
+                                project_options.fast_codegen,packed_guards,compact_resume);
                 const auto outside_slice="s.eip<"+number(ea)+" || s.eip>"+number(vec.back()->pc);
                 const SliceCases cases{byte_table,host_symbol,goto_targets,guest_cases,without_switch};
                 for(std::size_t fi=0;fi<vec.size();++fi) {
@@ -1915,7 +1919,8 @@ endif()
         manifest<<",\"incremental_range_kib\":"<<range_kib;
     if(project_options.function_lift && project_options.fast_codegen)
         manifest<<",\"cross_block_flag_groups\":"<<cross_block_flag_groups
-                <<",\"linear_resume_functions\":"<<linear_resume_functions;
+                <<",\"linear_resume_functions\":"<<linear_resume_functions
+                <<",\"compact_resume_functions\":"<<compact_resume_functions;
     if(project_options.llvm_register_runs) {
         std::ranges::sort(llvm_instruction_sites);
         const auto duplicates=std::ranges::unique(llvm_instruction_sites);

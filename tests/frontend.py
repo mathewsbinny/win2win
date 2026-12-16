@@ -2161,12 +2161,13 @@ class Frontend(unittest.TestCase):
                     '--seed', '0x401009')
         text = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
         primary, helper = text.split('void fn_401009(', 1)
-        self.assertIn('if(s.eip==0x401000u)goto L_401000;', primary)
-        self.assertIn('switch(s.eip)', primary)
-        self.assertIn('case 0x401006u:', primary)
+        self.assertIn('if(s.eip!=0x401000u){', primary)
+        self.assertNotIn('switch(s.eip)', primary)
+        self.assertIn('if(s.eip==0x401006u)goto L_401006;', primary)
+        self.assertNotIn('if(s.eip==0x401005u)', primary)
         self.assertIn('[]={3,131,192,1,2,235,1,0,6,0,2,41,201,1,195,};', primary)
         self.assertIn('guard.before_deferred(0x401006u,2,kBytes_fn_401000+10,', primary)
-        first = primary.split('case 0x401000u:', 1)[1].split('case 0x401003u:', 1)[0]
+        first = primary.split('guard.before_deferred(0x401000u,', 1)[1].split('guard.before_deferred(0x401003u,', 1)[0]
         self.assertIn('guard.region_current() && completed+3u<=limit && budget>=2u', first)
         self.assertIn('auto v=a+b;', first)
         self.assertIn('wr::add(s,a,b,32)', first)
@@ -2187,6 +2188,32 @@ class Frontend(unittest.TestCase):
         self.assertIn('if(++completed==limit)return;goto L_401003;', text)
         manifest = json.loads((project / 'manifest.json').read_bytes())
         self.assertEqual(manifest['linear_resume_functions'], 1)
+        self.assertEqual(manifest['compact_resume_functions'], 1)
+
+    def test_fast_compact_function_resumes_branch_and_call_continuations(self):
+        # test eax,eax; jz done; call helper; inc eax; done: ret.
+        code = bytes.fromhex('85c0 7406 e803000000 40 c3 90') + b'\xc3'
+        project = self.path / 'compact_branch_call'
+        self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
+                    '--seed', '0x40100c')
+        text = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertNotIn('switch(s.eip)', text)
+        for offset in (2, 4, 9, 10):
+            pc = hex(0x401000 + offset)
+            self.assertIn(f'if(s.eip=={pc}u)goto L_{pc[2:]};', text)
+            self.assertIn(f'L_{pc[2:]}: {{ if(!guard.before_deferred({pc}u,', text)
+        self.assertNotIn('if(s.eip==0x401008u)', text)
+        manifest = json.loads((project / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['linear_resume_functions'], 0)
+        self.assertEqual(manifest['compact_resume_functions'], 1)
+
+    def test_fast_large_function_keeps_switch_resume(self):
+        project = self.path / 'large_resume'
+        self.invoke('project', make_pe(b'\x40'*8 + b'\xc3'), project, '--function-lift', '--fast-codegen')
+        text = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('if(s.eip==0x401000u)goto L_401000;', text)
+        self.assertIn('switch(s.eip)', text)
+        self.assertIn('case 0x401008u:', text)
 
     def test_cross_block_flag_proof_follows_transfers_and_keeps_flag_readers(self):
         # add eax,1; mov ecx,eax; jmp target; padding; sub edx,edx; ret.
@@ -2194,7 +2221,7 @@ class Frontend(unittest.TestCase):
         image = make_pe(bytes.fromhex('83c001 89c1 eb01 90 29d2 c3'))
         self.invoke('project', image, project, '--function-lift', '--fast-codegen')
         text = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
-        first = text.split('case 0x401000u:', 1)[1].split('case 0x401003u:', 1)[0]
+        first = text.split('guard.before_deferred(0x401000u,', 1)[1].split('guard.before_deferred(0x401003u,', 1)[0]
         self.assertIn('completed+4u<=limit && budget>=3u', first)
         self.assertIn('auto v=a+b;', first)
         self.assertIn('wr::add(s,a,b,32)', first)
@@ -2216,7 +2243,7 @@ class Frontend(unittest.TestCase):
                 self.invoke('project', make_pe(bytes.fromhex(f'40 {condition}02 49 c3 42 c3')),
                             project, '--function-lift', '--fast-codegen')
                 text = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
-                first = text.split('case 0x401000u:', 1)[1].split('case 0x401001u:', 1)[0]
+                first = text.split('guard.before_deferred(0x401000u,', 1)[1].split('guard.before_deferred(0x401001u,', 1)[0]
                 self.assertEqual('completed+3u<=limit && budget>=2u' in first, optimized)
                 if optimized:
                     self.assertIn('if((s.flags&wr::CF)!=0)', first)
@@ -2228,7 +2255,7 @@ class Frontend(unittest.TestCase):
                 self.invoke('project', make_pe(bytes.fromhex(f'83c001 {condition}03 29d2 c3 29db c3')),
                             project, '--function-lift', '--fast-codegen')
                 text = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
-                first = text.split('case 0x401000u:', 1)[1].split('case 0x401003u:', 1)[0]
+                first = text.split('guard.before_deferred(0x401000u,', 1)[1].split('guard.before_deferred(0x401003u,', 1)[0]
                 self.assertEqual('completed+3u<=limit && budget>=2u' in first, optimized)
                 if optimized:
                     self.assertIn('wr::set_reg(s,wr::ECX,wr::reg(s,wr::ECX,32)-1,32);', first)
@@ -2241,7 +2268,7 @@ class Frontend(unittest.TestCase):
                 code = bytes.fromhex(f'3cff 7404 90 29c9 c3 {taken} c3')
                 self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen')
                 text = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
-                compare = text.split('case 0x401000u:', 1)[1].split('case 0x401002u:', 1)[0]
+                compare = text.split('guard.before_deferred(0x401000u,', 1)[1].split('guard.before_deferred(0x401002u,', 1)[0]
                 self.assertIn('wr::sub(s,a,b,8)', compare)
                 if label == 'overwrite':
                     self.assertIn('completed+4u<=limit && budget>=3u', compare)
@@ -2284,7 +2311,7 @@ class Frontend(unittest.TestCase):
                 manifest = json.loads((project / 'manifest.json').read_text(encoding='utf-8'))
                 self.assertEqual(manifest['llvm_register_runs']['branch_groups'], int(optimized))
                 text = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
-                compare = text.split('case 0x401000u:', 1)[1].split('case 0x401002u:', 1)[0]
+                compare = text.split('guard.before_deferred(0x401000u,', 1)[1].split('guard.before_deferred(0x401002u,', 1)[0]
                 self.assertIn('wr::sub(s,a,b,8)', compare)
                 self.assertEqual('completed+4u<=limit && budget>=3u' in compare, optimized)
 

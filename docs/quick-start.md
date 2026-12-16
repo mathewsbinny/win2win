@@ -467,10 +467,13 @@ Add `--experimental-deferred-cpp-stack` to a fast function project to
 measure deferred faults from pushes, pops, calls, and returns. The
 experimental path publishes ESP only after the memory accesses succeed
 and reads an indirect call's target before pushing the return address.
-Short straight-line functions ending in a return can enter directly without
-an instruction switch. Resuming at an interior instruction still checks its
-exact address. The manifest counts these functions under
-`linear_resume_functions`.
+Fast-codegen functions of up to eight supported guest instructions can enter
+directly when their control flow uses fallthrough, direct transfers, or returns.
+The dispatcher matches the exact address of an interior instruction when
+execution resumes there. The manifest reports the total under
+`compact_resume_functions` and its straight-line return subset under
+`linear_resume_functions`. Single-instruction functions use their own direct
+entry check.
 
 For repeated function-lift builds, add `--incremental-layout`. It groups
 functions without recovered source filenames by 16 KiB guest address ranges.
