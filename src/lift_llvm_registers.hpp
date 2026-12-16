@@ -64,7 +64,7 @@ struct TerminalBranchTest {
 };
 std::optional<TerminalBranchTest> terminal_branch_test(const lift_instruction::BranchCondition& condition) noexcept;
 
-enum class MemoryRunExit { sequential, near_return, conditional, direct_call };
+enum class MemoryRunExit { sequential, near_return, conditional, direct_call, direct_jump };
 
 struct MemoryRunEmission : Emission {
     std::size_t instruction_count{};

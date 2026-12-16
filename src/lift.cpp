@@ -417,6 +417,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         throw std::runtime_error("--experimental-llvm-terminal-returns requires --experimental-llvm-memory-moves");
     if(project_options.llvm_terminal_jcc && !project_options.llvm_memory_moves)
         throw std::runtime_error("--experimental-llvm-terminal-jcc requires --experimental-llvm-memory-moves");
+    if(project_options.llvm_terminal_jumps && !project_options.llvm_memory_moves)
+        throw std::runtime_error("--experimental-llvm-terminal-jumps requires --experimental-llvm-memory-moves");
     if(project_options.llvm_memory_moves && !project_options.llvm_register_runs)
         throw std::runtime_error("--experimental-llvm-memory-moves requires --experimental-llvm-register-runs");
     if(project_options.llvm_register_runs && (!project_options.function_lift || !project_options.fast_codegen))
@@ -853,7 +855,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     std::size_t llvm_narrow_memory_moves=0;
     std::size_t llvm_sse_memory_moves=0,llvm_packed_sse_memory_moves=0,llvm_unaligned_sse_memory_moves=0;
     std::size_t llvm_memory_groups=0,llvm_mixed_memory_groups=0,llvm_cross_block_memory_groups=0;
-    std::size_t llvm_terminal_returns=0,llvm_terminal_jcc=0,llvm_terminal_calls=0;
+    std::size_t llvm_terminal_returns=0,llvm_terminal_jcc=0,llvm_terminal_calls=0,llvm_terminal_jumps=0;
     std::size_t llvm_scalar_memory_alu=0,llvm_scalar_memory_alu_writes=0,llvm_narrow_memory_alu_groups=0,llvm_stack_ops=0;
     std::set<Address> llvm_memory_group_sites;
     std::vector<Address> llvm_instruction_sites;
@@ -1187,7 +1189,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             const bool append_jcc=project_options.llvm_terminal_jcc && next.condition && next.target &&
                 lift_llvm_registers::terminal_branch_test(*next.condition).has_value();
             const bool append_call=project_options.llvm_terminal_calls && next.flow==Flow::call && next.target;
-            const bool terminal=n>begin && (append_return || append_jcc || append_call);
+            const bool append_jump=project_options.llvm_terminal_jumps && next.flow==Flow::jump && next.target;
+            const bool terminal=n>begin && (append_return || append_jcc || append_call || append_jump);
             if(next.unsupported || next.needs_full_cpu || (next.flow!=Flow::normal && !terminal))break;
             if(n!=begin) {
                 if(next.pc!=instruction_at(n-1).next)break;
@@ -1234,6 +1237,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         llvm_terminal_returns+=emission->exit==MemoryRunExit::near_return;
         llvm_terminal_jcc+=emission->exit==MemoryRunExit::conditional;
         llvm_terminal_calls+=emission->exit==MemoryRunExit::direct_call;
+        llvm_terminal_jumps+=emission->exit==MemoryRunExit::direct_jump;
         const bool dynamic_eip=emission->exit==MemoryRunExit::near_return || emission->exit==MemoryRunExit::conditional;
         llvm_register_runs.push_back(std::move(emission->definition));
         llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol
@@ -1285,6 +1289,10 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         } else if(emission->exit==MemoryRunExit::direct_call) {
             out<<"s.eip="<<number(*last.target)<<";last_pc="<<number(last.pc)<<";completed+="<<count
                <<"u;if(completed==limit)return;goto "<<direct_call_tail(last.pc)<<";}\n";
+        } else if(emission->exit==MemoryRunExit::direct_jump) {
+            out<<"s.eip="<<number(*last.target)<<";last_pc="<<number(last.pc)<<";completed+="<<count<<"u;";
+            if(contains(*last.target))out<<"if(completed==limit)return;goto "<<label_name(*last.target)<<";}\n";
+            else out<<"return;}\n";
         } else end_group(out,last,count,contains,pending_tails);
         out<<"#endif\n";
     };
@@ -2292,6 +2300,8 @@ endif()
             manifest<<",\"terminal_returns\":"<<llvm_terminal_returns;
         if(project_options.llvm_terminal_jcc)
             manifest<<",\"terminal_jcc\":"<<llvm_terminal_jcc;
+        if(project_options.llvm_terminal_jumps)
+            manifest<<",\"terminal_jumps\":"<<llvm_terminal_jumps;
         if(project_options.llvm_exact_aliases)
             manifest<<",\"exact_body_aliases\":"<<llvm_exact_alias_count;
         manifest<<",\"instruction_sites\":"

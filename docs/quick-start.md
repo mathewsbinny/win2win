@@ -541,6 +541,11 @@ Add `--experimental-llvm-terminal-jcc` with the same memory moves option to
 select the next guest PC for any EFLAGS-only conditional jump after a
 checked load or at the end of a longer LLVM memory run. Signed comparisons
 use SF XOR OF. The manifest counts these branches under `terminal_jcc`.
+Add `--experimental-llvm-terminal-jumps` to finish a checked memory run
+with a 32-bit relative near or short jump. The generated C++ wrapper
+publishes the decoded destination after the LLVM prefix succeeds.
+An independent entry at the jump still uses its original byte check.
+The manifest counts grouped jumps under `terminal_jumps`.
 Standalone and observed returns continue through their own instruction
 cases. A successful push ends the group so the next instruction rechecks
 the executable epoch. The manifest counts these instructions under
@@ -933,6 +938,17 @@ attempts by vector and retired fallback instructions, including per-function
 counts. Fault outcomes and returning-vector outcomes have separate totals.
 Runs that exhaust the instruction budget and unsupported oracle results
 remain skips.
+
+Use `--require-complete --report coverage.json` to require a disposition
+for each requested function and a match for each vector. The report retains
+duplicate requests and counts matched returns, matched faults, mismatches,
+oracle skips, untranslated cases, missing runner results, and work deferred
+by the function cap. Skip and untranslated details include the vector index,
+reason, and stop PC when available. Provenance records hashes of the image,
+runner, modules, ordered request, submitted vector spec, and any runner
+receipt. Exit code 3 indicates incomplete verification. A mismatch, an
+unavailable requested arithmetic or call comparison, or an invalid runner
+receipt returns 1.
 
 Generated runners accept `--log-missed-edges <file.jsonl>` with
 `--fallback-interpreter`. Each record identifies the previous guest PC

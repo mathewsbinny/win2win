@@ -3558,6 +3558,39 @@ class Frontend(unittest.TestCase):
                 self.assertEqual(manifest['llvm_register_runs']['terminal_jcc'], 1)
                 self.assertEqual(manifest['llvm_register_runs']['scalar_memory_alu'], int(width != 32))
 
+    def test_llvm_memory_run_keeps_independent_direct_jump_entry(self):
+        options = ('--entry-only', '--function-lift', '--fast-codegen',
+                   '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves')
+        jumps = '--experimental-llvm-terminal-jumps'
+        for encoding, target_options in (('eb04', ()), ('e901000000', ('--seed', '0x401008'))):
+            with self.subTest(encoding=encoding):
+                prefix = bytes.fromhex('8b01 ' + encoding)
+                image = make_pe(prefix.ljust(8, b'\xcc') + b'\xc3')
+                baseline = self.path / (encoding + '_control')
+                candidate = self.path / (encoding + '_jump')
+                self.invoke('project', image, baseline, *options, *target_options)
+                self.invoke('project', image, candidate, *options, *target_options, jumps)
+                self.assertEqual((baseline / 'dispatch.cpp').read_bytes(),
+                                 (candidate / 'dispatch.cpp').read_bytes())
+                source = (candidate / 'fn_group_0.cpp').read_text(encoding='utf-8')
+                manifest = json.loads((candidate / 'manifest.json').read_bytes())
+                self.assertEqual(manifest['llvm_register_runs']['terminal_jumps'], 1)
+                self.assertEqual(manifest['llvm_register_runs']['instruction_sites'], 2)
+                self.assertIn('budget+=1u;s.eip=0x401000u;run.llvm_memory_fault_pending=true;', source)
+                self.assertIn('s.eip=0x401008u;last_pc=0x401002u;completed+=2u;', source)
+                self.assertIn('guard.before_deferred(0x401002u,', source)
+                report = json.loads((candidate / 'llvm-backend-coverage.json').read_bytes())
+                jump = next(row for row in report['mnemonics'] if row['mnemonic'] == 'jmp')
+                self.assertEqual(jump['llvm_sites'], 1)
+        indirect = self.path / 'indirect_jump'
+        self.invoke('project', make_pe(bytes.fromhex('8b01 ffe0')), indirect, *options, jumps)
+        manifest = json.loads((indirect / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['llvm_register_runs']['terminal_jumps'], 0)
+        store = self.path / 'jump_after_store'
+        self.invoke('project', make_pe(bytes.fromhex('8901 eb04 cccccccc c3')), store, *options, jumps)
+        manifest = json.loads((store / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['llvm_register_runs']['terminal_jumps'], 0)
+
     def test_llvm_memory_run_refunds_after_a_single_late_fault(self):
         # INC EDX; MOV EAX,[ECX]; LEA EBX,[EDX+4]; RET.
         # Only the middle instruction can fault, after INC retires and before LEA.

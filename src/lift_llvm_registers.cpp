@@ -1012,6 +1012,17 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
             ++count;
             break;
         }
+        if(instruction->flow==Flow::jump) {
+            const auto& decoded=instruction->decoded;
+            if(!memory_count || !instruction->target || decoded.operand_width!=32 ||
+               decoded.mnemonic!=ZYDIS_MNEMONIC_JMP || decoded.opcode_map!=ZYDIS_OPCODE_MAP_DEFAULT ||
+               (decoded.opcode!=0xe9 && decoded.opcode!=0xeb))break;
+            // The generated C++ tail publishes the constant guest target only
+            // after the checked LLVM prefix completes successfully.
+            exit=MemoryRunExit::direct_jump;
+            ++count;
+            break;
+        }
         if(instruction->flow!=Flow::normal)break;
         // Keep packed accesses in standalone cases. A packed load directly
         // commits all lanes only after success, without changing grouped state.

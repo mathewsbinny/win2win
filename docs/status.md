@@ -408,6 +408,24 @@ with the option omitted. The enabled and baseline runners matched Unicorn
 on 66 authored cases in both the hybrid LLVM and C++ builds, across grouped
 and one-instruction slices with prepaid and unprepaid entries.
 
+The opt-in `--experimental-llvm-terminal-jumps` option lets a checked LLVM
+memory group end at a relative direct jump. The C++ wrapper publishes the
+decoded target after the prefix succeeds. The pinned 45,964-site BFBC2 and
+Bink sample gained 153 LLVM-grouped instructions, from 34,066 to 34,219.
+The instruction map and dispatcher matched. Generated C++ and headers grew
+by 14,263 bytes and LLVM IR grew by 4,146 bytes. Omitting the option
+reproduced the earlier generated project byte for byte.
+With the same Clang/LLD runtime and optimization settings, the linked
+sample shrank from 23,862,272 to 23,857,664 bytes. The measurement covers
+this sample's executable size.
+
+The baseline LLVM, candidate C++, and candidate LLVM runners matched 58
+authored observations. They cover short and near jumps, independently
+entered targets, stale executable bytes, budget cutoffs, and read faults
+before a jump. These checks used software memory and tracked defined flags.
+All six full BFBC2 and Bink graph pins matched, and all 22 Verification
+Mode tests passed.
+
 In an authored nested CRT initializer, the throwing and deferred
 software-memory paths matched the read fault, three retired instructions
 in the inner callback, guest registers and flags, and the remaining
