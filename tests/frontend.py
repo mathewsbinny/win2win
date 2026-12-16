@@ -2485,6 +2485,19 @@ class Frontend(unittest.TestCase):
         self.assertIn('wr::detail::store_flat_deferred(fm,', source)
         self.assertIn('s.eip=0x401002u;', source)
 
+    def test_fast_cpp_division_status_reaches_dispatcher(self):
+        # idiv ecx; div word [eax]; ret.
+        image = make_pe(bytes.fromhex('f7f9 66f730 c3'))
+        project = self.path / 'deferred_division'
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen')
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('wr::try_divide<32,true>(s,divisor)', source)
+        self.assertIn('wr::try_divide<16,false>(s,divisor)', source)
+        self.assertIn('wr::detail::load_flat_deferred(fm,', source)
+        self.assertEqual(source.count('wr::detail::defer_division_fault('), 2)
+        dispatcher = (project / 'dispatch.cpp').read_text(encoding='utf-8')
+        self.assertEqual(dispatcher.count('wr::detail::rethrow_deferred_instruction_fault();'), 1)
+
     def test_fast_cpp_defers_stack_and_indirect_target_faults(self):
         # push [esp]; pop [esp+4]; call [esp]; jmp [esp]; ret 8
         image = make_pe(bytes.fromhex('ff3424 8f442404 ff1424 ff2424').ljust(0x20, b'\xcc') +

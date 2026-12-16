@@ -460,7 +460,9 @@ Fast function slices return budget and verification failure statuses to
 the dispatcher, which reports the fault with the original guest PC and
 retirement state. Fast C++ scalar moves can also return memory faults
 through the dispatcher. With software memory checks, successful same-page
-accesses still use the inline permission-checked path.
+accesses still use the inline permission-checked path. DIV and IDIV also
+report zero divisors and quotient overflow through the dispatcher, with
+registers and flags still at the faulting instruction's state.
 Add `--experimental-deferred-cpp-stack` to a fast function project to
 measure deferred faults from pushes, pops, calls, and returns. The
 experimental path publishes ESP only after the memory accesses succeed

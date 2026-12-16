@@ -1,9 +1,11 @@
 #pragma once
 #include "win2win/runtime.hpp"
 namespace wr {
+enum class DivisionStatus : std::uint8_t { none,zero_divisor,quotient_overflow,signed_overflow };
 namespace detail {
 [[noreturn]] void raise_guest_fault(FaultKind kind,U32 pc,const char* message);
 [[noreturn]] void raise_divide_fault(DivideError error,U32 pc,const char* message);
+[[noreturn]] void raise_division_status(DivisionStatus status,U32 pc);
 }
 inline void tick(std::uint64_t& budget,U32 pc) {
     if(!budget)detail::raise_guest_fault(FaultKind::budget,pc,"execution budget exhausted");
@@ -85,27 +87,50 @@ inline void multiply(State& s,U32 b,unsigned w,bool is_signed) {
     if(w==8)set_reg(s,EAX,U32(product),16);else {set_reg(s,EAX,low,w);set_reg(s,EDX,high,w);}
     multiply_flags(s,overflow);
 }
-template<class State>
-inline void divide(State& s,U32 divisor,unsigned w,bool is_signed) {
-    divisor&=mask(w);if(!divisor)detail::raise_divide_fault(DivideError::zero_divisor,s.eip,"division by zero");
-    const std::uint64_t dividend=w==8?reg(s,EAX,16):(std::uint64_t(reg(s,EDX,w))<<w)|reg(s,EAX,w);
+template<unsigned Width,bool Signed,class State>
+DivisionStatus try_divide(State& s,U32 divisor) noexcept {
+    static_assert(Width==8 || Width==16 || Width==32);
+    constexpr U32 part_mask=U32((std::uint64_t{1}<<Width)-1);
+    divisor&=part_mask;
+    if(!divisor)return DivisionStatus::zero_divisor;
+    const std::uint64_t dividend=Width==8?s.r[EAX]&0xffffu:
+        (std::uint64_t(s.r[EDX]&part_mask)<<Width)|(s.r[EAX]&part_mask);
+
     U32 quotient{},remainder{};
-    if(is_signed) {
-        const auto a=w==32?std::bit_cast<std::int64_t>(dividend):signed_value(U32(dividend),w*2);
-        const auto b=signed_value(divisor,w);
-        if(a==std::numeric_limits<std::int64_t>::min() && b==-1)detail::raise_divide_fault(DivideError::quotient_overflow,s.eip,"signed division overflow");
-        const auto q=a/b,r=a%b;
-        const auto limit=std::int64_t(1)<<(w-1);
-        if(q < -limit || q>=limit)detail::raise_divide_fault(DivideError::quotient_overflow,s.eip,"division quotient overflow");
-        quotient=U32(q);remainder=U32(r);
-    }else {
+    if constexpr(Signed) {
+        const auto a=Width==32?std::bit_cast<std::int64_t>(dividend):signed_value(U32(dividend),Width*2);
+        const auto b=signed_value(divisor,Width);
+        if(a==std::numeric_limits<std::int64_t>::min() && b==-1)return DivisionStatus::signed_overflow;
+        const auto q=a/b;
+        constexpr auto limit=std::int64_t{1}<<(Width-1);
+        if(q < -limit || q>=limit)return DivisionStatus::quotient_overflow;
+        quotient=U32(q);remainder=U32(a%b);
+    } else {
         const auto q=dividend/divisor;
-        if(q>mask(w))detail::raise_divide_fault(DivideError::quotient_overflow,s.eip,"division quotient overflow");
+        if(q>part_mask)return DivisionStatus::quotient_overflow;
         quotient=U32(q);remainder=U32(dividend%divisor);
     }
-    if(w==8){set_reg(s,EAX,quotient,8);set_reg(s,EAX,remainder,8,8);}
-    else {set_reg(s,EAX,quotient,w);set_reg(s,EDX,remainder,w);}
+
+    if constexpr(Width==8) {
+        s.r[EAX]=(s.r[EAX]&0xffff0000u)|((remainder&0xffu)<<8)|(quotient&0xffu);
+    } else {
+        s.r[EAX]=(s.r[EAX]&~part_mask)|(quotient&part_mask);
+        s.r[EDX]=(s.r[EDX]&~part_mask)|(remainder&part_mask);
+    }
     update_flag_definitions(s,0,STATUS_FLAGS);
+    return DivisionStatus::none;
+}
+
+template<class State>
+inline void divide(State& s,U32 divisor,unsigned w,bool is_signed) {
+    DivisionStatus status{};
+    switch(w) {
+    case 8: status=is_signed?try_divide<8,true>(s,divisor):try_divide<8,false>(s,divisor);break;
+    case 16:status=is_signed?try_divide<16,true>(s,divisor):try_divide<16,false>(s,divisor);break;
+    case 32:status=is_signed?try_divide<32,true>(s,divisor):try_divide<32,false>(s,divisor);break;
+    default:throw std::runtime_error("unsupported integer width");
+    }
+    if(status!=DivisionStatus::none)detail::raise_division_status(status,s.eip);
 }
 template<class State>
 inline bool test_condition(const State& s,unsigned cc) {

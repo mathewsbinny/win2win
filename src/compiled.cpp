@@ -23,14 +23,34 @@ WIN2WIN_COLD_FAULT void raise_divide_fault(DivideError error,U32 pc,const char* 
     throw GuestFault(error,pc,message);
 }
 
+void raise_division_status(DivisionStatus status,U32 pc) {
+    switch(status) {
+    case DivisionStatus::zero_divisor:raise_divide_fault(DivideError::zero_divisor,pc,"division by zero");
+    case DivisionStatus::quotient_overflow:raise_divide_fault(DivideError::quotient_overflow,pc,"division quotient overflow");
+    case DivisionStatus::signed_overflow:raise_divide_fault(DivideError::quotient_overflow,pc,"signed division overflow");
+    case DivisionStatus::none:throw std::logic_error("Missing deferred division status");
+    }
+    throw std::logic_error("Invalid deferred division status");
+}
+
 namespace {
 
-thread_local std::exception_ptr slice_exception;
+struct DeferredSliceFault {
+    std::exception_ptr exception;
+    DivisionStatus division{};
+    U32 pc{};
+};
+thread_local DeferredSliceFault slice_fault;
+
+void save_slice_exception() noexcept {
+    slice_fault={std::current_exception(),DivisionStatus::none,0};
+}
 
 [[noreturn]] void rethrow_slice_exception() {
-    auto fault=std::exchange(slice_exception,{});
-    if(!fault)throw std::logic_error("Deferred slice fault has no saved exception");
-    std::rethrow_exception(fault);
+    auto fault=std::exchange(slice_fault,{});
+    if(fault.division!=DivisionStatus::none)raise_division_status(fault.division,fault.pc);
+    if(!fault.exception)throw std::logic_error("Deferred slice fault has no saved exception");
+    std::rethrow_exception(fault.exception);
 }
 
 // Use the normal guest-memory checks while keeping the IR frame nounwind.
@@ -40,7 +60,7 @@ std::uint64_t memory_load(MemoryView& memory,U32 address,U32 width) noexcept {
     try {
         return memory.load(address,width);
     } catch(...) {
-        slice_exception=std::current_exception();
+        save_slice_exception();
         return std::uint64_t{1}<<32;
     }
 }
@@ -51,7 +71,7 @@ U32 memory_store(MemoryView& memory,U32 address,U32 value,U32 width) noexcept {
         memory.store(address,value,width);
         return 0;
     } catch(...) {
-        slice_exception=std::current_exception();
+        save_slice_exception();
         return 1;
     }
 }
@@ -87,12 +107,20 @@ extern "C" U32 wr_llvm_stack_store(const FlatMem* memory,U32 address,U32 value,U
     return memory_store(memory->m,address,value,width);
 }
 
-WIN2WIN_COLD_FAULT void rethrow_deferred_memory_fault() {
+void defer_division_fault(DivisionStatus status,U32 pc) noexcept {
+    slice_fault={{},status,pc};
+}
+
+WIN2WIN_COLD_FAULT void rethrow_deferred_instruction_fault() {
     rethrow_slice_exception();
 }
 
+void rethrow_deferred_memory_fault() {
+    rethrow_deferred_instruction_fault();
+}
+
 void rethrow_llvm_memory_fault() {
-    rethrow_deferred_memory_fault();
+    rethrow_deferred_instruction_fault();
 }
 
 #undef WIN2WIN_COLD_FAULT
@@ -247,7 +275,7 @@ bool LiftedCodeGuard::verify_slow_deferred(U32 pc,std::size_t index,const std::u
         verify_slow(pc,index,record);
         return true;
     } catch(...) {
-        detail::slice_exception=std::current_exception();
+        detail::save_slice_exception();
         fault=CodeGuardFault::verification;
         return false;
     }

@@ -14,6 +14,8 @@ extern "C" std::uint64_t wr_llvm_stack_load(const FlatMem* memory,U32 address,U3
 extern "C" U32 wr_llvm_stack_store(const FlatMem* memory,U32 address,U32 value,U32 width) noexcept;
 [[noreturn]] void rethrow_llvm_memory_fault();
 [[noreturn]] void rethrow_deferred_memory_fault();
+[[noreturn]] void rethrow_deferred_instruction_fault();
+void defer_division_fault(DivisionStatus status,U32 pc) noexcept;
 inline bool load_flat_deferred(const FlatMem& memory,U32 address,unsigned width,U32& value) noexcept {
 #ifndef WIN2WIN_HW_FAULT_MEM
     if(memory.try_load_flat(address,width,value))return true;
@@ -119,7 +121,7 @@ struct PageSliceRun {
     // instruction before entering a slice. Worker budget checkouts only reserve it.
     bool first_instruction_prepaid{true};
     IndirectDispatchCache* indirect_cache{};
-    // The generated memory bridge recorded an exception on this thread.
+    // An instruction recorded a deferred memory or divide fault on this thread.
     // Keep the original member name for older LLVM-generated projects.
     bool llvm_memory_fault_pending{};
     CodeGuardFault code_guard_fault{};

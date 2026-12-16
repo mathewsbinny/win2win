@@ -166,4 +166,13 @@ std::string render(const Lowering& lowering) {
     return statement;
 }
 
+std::optional<std::string> render_deferred_division(const Lowering& lowering) {
+    const auto* op=std::get_if<ImplicitArithmetic>(&lowering.operation);
+    if(!op || op->kind!=ImplicitArithmeticKind::divide || lowering.memory_guard)return std::nullopt;
+    return "{"+lift_operands::render_deferred_read(op->source,"divisor")+
+        "if(const auto fault=wr::try_divide<"+std::to_string(op->width)+","+
+        (op->signed_arithmetic?"true":"false")+">(s,divisor);fault!=wr::DivisionStatus::none){"
+        "wr::detail::defer_division_fault(fault,s.eip);run.llvm_memory_fault_pending=true;return;}}";
+}
+
 } // namespace wr::lift_scalar_integer

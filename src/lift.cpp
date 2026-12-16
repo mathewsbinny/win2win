@@ -485,7 +485,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     };
     const bool defer_code_guard_faults=project_options.function_lift && project_options.fast_codegen;
     std::map<Address,std::vector<PageInsn>> page_insns;
-    bool hot_uses_fast_x87=false;
+    bool hot_uses_fast_x87=false,uses_deferred_division=false;
     std::map<Address,std::set<std::string>> declarations;std::set<Address> cpu_helper_pages;
     for(const auto& [pc,i]:graph.instructions) {
         LoweredInstruction lowered;
@@ -507,16 +507,21 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         const bool observes_return=!lifted_slots.empty() && i.decoded.mnemonic==ZYDIS_MNEMONIC_RET &&
             i.decoded.operand_width==32;
         if(observes_return)body<<"const auto return_stack=s.r[wr::ESP];\n";
-        std::optional<std::string> deferred_stack;
+        std::optional<std::string> deferred_effect;
         const auto hot=hot_bodies.find(pc);
-        if(project_options.deferred_cpp_stack && hot==hot_bodies.end() && !unsupported_reason) {
-            if(lowered.scalar_transfer)
-                deferred_stack=lift_scalar_transfer::render_deferred_stack(*lowered.scalar_transfer);
-            else if(lowered.control_transfer)
-                deferred_stack=lift_control_transfer::render_deferred(*lowered.control_transfer);
+        if(defer_code_guard_faults && hot==hot_bodies.end() && !unsupported_reason) {
+            if(lowered.scalar_integer) {
+                deferred_effect=lift_scalar_integer::render_deferred_division(*lowered.scalar_integer);
+                uses_deferred_division|=deferred_effect.has_value();
+            } else if(project_options.deferred_cpp_stack) {
+                if(lowered.scalar_transfer)
+                    deferred_effect=lift_scalar_transfer::render_deferred_stack(*lowered.scalar_transfer);
+                else if(lowered.control_transfer)
+                    deferred_effect=lift_control_transfer::render_deferred(*lowered.control_transfer);
+            }
         }
         if(unsupported_reason){emit_unsupported_instruction(body,*unsupported_reason);body<<'\n';}
-        else if(deferred_stack)body<<*deferred_stack<<'\n';
+        else if(deferred_effect)body<<*deferred_effect<<'\n';
         else if(!lowered.branch){emit_non_branch_statement(body,lowered);body<<'\n';}
         const bool unsupported=unsupported_reason.has_value();
         const bool observes_indirect=!i.target && (i.flow==Flow::call || i.flow==Flow::jump);
@@ -1202,6 +1207,9 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             out<<"#include <win2win/generated_runtime_abi.hpp>\n"
                <<"#if WR_DEFERRED_CODE_GUARD_ABI != 1 || WR_DEFERRED_CPP_MEMORY_ABI != 1\n"
                <<"#error Fast function slices require deferred code guard and C++ memory ABI 1\n#endif\n";
+        if(uses_deferred_division)
+            out<<"#if WR_DEFERRED_DIVISION_ABI != 1\n"
+               <<"#error Deferred DIV and IDIV require division fault ABI 1\n#endif\n";
         if(project_options.deferred_cpp_stack)
             out<<"#if WR_DEFERRED_CPP_STACK_ABI != 1\n"
                <<"#error Experimental deferred C++ stack lowering requires stack fault ABI 1\n#endif\n";
@@ -1223,8 +1231,9 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             out<<"if(const auto fault=run.code_guard_fault;fault!=wr::CodeGuardFault::none){"
                <<"run.code_guard_fault=wr::CodeGuardFault::none;wr::LiftedCodeGuard::rethrow_deferred(fault,s.eip);}\n";
         if(defer_code_guard_faults)
-            out<<"if(run.llvm_memory_fault_pending){"
-               <<"run.llvm_memory_fault_pending=false;wr::detail::rethrow_deferred_memory_fault();}\n";
+            out<<"if(run.llvm_memory_fault_pending){run.llvm_memory_fault_pending=false;wr::detail::"
+               <<(uses_deferred_division?"rethrow_deferred_instruction_fault":"rethrow_deferred_memory_fault")
+               <<"();}\n";
         out<<"if(run.completed==before || !run.allow_cross_page)return;\n"
            <<"}\n}\n"
            <<"bool compiled_step(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) { wr::PageSliceRun run{};run.limit=1;run.allow_cross_page=false;compiled_step_slice(s,m,budget,run);return run.completed!=0; }\n";
