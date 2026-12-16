@@ -2640,19 +2640,27 @@ class Frontend(unittest.TestCase):
     def test_llvm_register_run_handles_immediate_shifts(self):
         # shl eax,1; sar dx,16; shr ah,8; shr ecx,32; ret
         code = bytes.fromhex('d1e0 66c1fa10 c0ec08 c1e920 c3').ljust(0x20, b'\xcc')
-        # shl eax,cl; rol eax,1; ret
-        image = make_pe(code + bytes.fromhex('d3e0 d1c0 c3'))
+        # shl eax,cl; rol eax,cl; ret. Variable rotates still use C++.
+        code += bytes.fromhex('d3e0 d3c0 c3')
+        code = code.ljust(0x40, b'\xcc')
+        # shl eax,cl; shr ah,cl; sar dx,cl; inc ebx; ret.
+        image = make_pe(code + bytes.fromhex('d3e0 d2ec 66d3fa 43 c3'))
         project = self.path / 'llvm_register_shifts'
         self.invoke('project', image, project, '--function-lift', '--fast-codegen',
-                    '--experimental-llvm-register-runs', '--seed', '0x401020')
+                    '--experimental-llvm-register-runs', '--seed', '0x401020', '--seed', '0x401040')
         ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
         manifest = json.loads((project / 'manifest.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['llvm_register_runs']['instruction_sites'], 4)
+        self.assertEqual(manifest['llvm_register_runs']['instruction_sites'], 8)
         self.assertRegex(ir, r'shl i32 %v\d+, 1')
         self.assertRegex(ir, r'ashr i32 %v\d+, 16')
         self.assertRegex(ir, r'lshr i32 %v\d+, 8')
         self.assertNotRegex(ir, r'(shl|ashr|lshr) i32 %v\d+, 32')
         self.assertNotIn('@wr_llvm_run_L_401020', ir)
+        variable = ir.split('@wr_llvm_run_L_401040(', 1)[1]
+        self.assertRegex(variable, r'shl i32 %v\d+, %v\d+')
+        self.assertRegex(variable, r'lshr i32 %v\d+, %v\d+')
+        self.assertRegex(variable, r'ashr i32 %v\d+, %v\d+')
+        self.assertIn('icmp ne ptr %defined, null', variable)
         source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
         self.assertIn('wr::shift(s,', source)
 

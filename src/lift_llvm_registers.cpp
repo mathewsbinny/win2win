@@ -22,6 +22,7 @@ struct RunState {
     bool uses_xmm{};
     std::string flags;
     U32 known_flags{},unknown_flags{};
+    std::string dynamic_known_flags,dynamic_cleared_flags;
     unsigned next_value{};
 };
 
@@ -111,6 +112,20 @@ struct Run : RunState {
         unknown_flags=(unknown_flags&~known)|unknown;
     }
 
+    void define_variable_flags(const std::string& known,const std::string& cleared) {
+        // Compose updates as (initial & ~cleared) | known. Constant writes
+        // after the last variable update are tracked until the next one.
+        auto prior_known=dynamic_known_flags.empty()?"0":dynamic_known_flags;
+        auto prior_cleared=dynamic_cleared_flags.empty()?"0":dynamic_cleared_flags;
+        if(unknown_flags)prior_known=binary("and",prior_known,std::to_string(~unknown_flags));
+        if(known_flags)prior_known=binary("or",prior_known,std::to_string(known_flags));
+        if(unknown_flags)prior_cleared=binary("or",prior_cleared,std::to_string(unknown_flags));
+        dynamic_known_flags=binary("or",binary("and",prior_known,binary("xor",cleared,"-1")),known);
+        dynamic_cleared_flags=binary("or",prior_cleared,cleared);
+        known_flags=0;
+        unknown_flags=0;
+    }
+
     std::string sign_zero_parity(const std::string& result,unsigned width) {
         const auto zero=value("icmp eq i32 "+result+", 0");
         const auto zf=value("select i1 "+zero+", i32 64, i32 0");
@@ -193,11 +208,60 @@ struct Run : RunState {
         return write(operation.destination,result);
     }
 
+    bool variable_shift(const lift_bit_operations::Shift& operation,const Register& reg) {
+        using lift_bit_operations::ShiftKind;
+        if(operation.kind>ShiftKind::arithmetic_right)return false;
+        const auto raw=read(operation.count);
+        if(raw.empty())return false;
+        const auto count=binary("and",raw,"31");
+        const auto zero=value("icmp eq i32 "+count+", 0");
+        const auto one=value("icmp eq i32 "+count+", 1");
+        const auto width=reg.width;
+        const bool left=operation.kind==ShiftKind::left;
+        const bool arithmetic=operation.kind==ShiftKind::arithmetic_right;
+        const auto original=read(reg);
+        const auto input=arithmetic?extend(original,width,true):original;
+        const auto result=extend(binary(left?"shl":arithmetic?"ashr":"lshr",input,count),width,false);
+
+        // The carry-producing bit is outside the input for some narrow
+        // counts. Mask the IR shift itself so even the unused arm is valid.
+        const auto in_range=value("icmp ule i32 "+count+", "+std::to_string(width));
+        const auto effective=arithmetic
+            ?value("select i1 "+in_range+", i32 "+count+", i32 "+std::to_string(width)):count;
+        const auto bit=left?binary("sub",std::to_string(width),effective):binary("sub",effective,"1");
+        auto carry=binary("and",binary("lshr",original,binary("and",bit,"31")),"1");
+        if(!arithmetic)carry=value("select i1 "+in_range+", i32 "+carry+", i32 0");
+        auto bits=binary("or",sign_zero_parity(result,width),carry);
+        if(!arithmetic) {
+            const auto sign=binary("lshr",left?result:original,std::to_string(width-1));
+            const auto overflow=binary("shl",left?binary("xor",sign,carry):sign,"11");
+            bits=binary("or",bits,value("select i1 "+one+", i32 "+overflow+", i32 0"));
+        }
+
+        constexpr auto written=SF|ZF|PF|CF;
+        const auto preserve=value("select i1 "+one+", i32 "+std::to_string(~(written|OF))+
+                                  ", i32 "+std::to_string(~written));
+        const auto before=read_flags();
+        const auto updated=binary("or",binary("and",before,preserve),bits);
+        flags=value("select i1 "+zero+", i32 "+before+", i32 "+updated);
+        auto known=value("select i1 "+one+", i32 "+std::to_string(written|OF)+
+                         ", i32 "+std::to_string(written));
+        if(!arithmetic) {
+            const auto carry_defined=value("icmp ult i32 "+count+", "+std::to_string(width));
+            known=value("select i1 "+carry_defined+", i32 "+known+", i32 "+
+                        binary("and",known,std::to_string(~CF)));
+        }
+        define_variable_flags(value("select i1 "+zero+", i32 0, i32 "+known),
+                              value("select i1 "+zero+", i32 0, i32 "+std::to_string(STATUS_FLAGS)));
+        return write(operation.destination,result);
+    }
+
     bool shift(const lift_bit_operations::Shift& operation) {
         using lift_bit_operations::ShiftKind;
         const auto* reg=std::get_if<Register>(&operation.destination);
         const auto* immediate=std::get_if<U32>(&operation.count);
-        if(!reg || !immediate)return false;
+        if(!reg)return false;
+        if(!immediate)return variable_shift(operation,*reg);
         const unsigned count=*immediate&31u;
         if(!count)return true;
         if(operation.kind>ShiftKind::arithmetic_right)return rotate(operation,*reg,count);
@@ -509,12 +573,16 @@ struct Run : RunState {
             ir<<"  store <4 x i32> "<<xmm_registers[reg]<<", ptr "<<ptr<<", align 16\n";
         }
         if(!flags.empty())ir<<"  store i32 "<<flags<<", ptr %flags, align 4\n";
-        if(known_flags || unknown_flags) {
+        if(known_flags || unknown_flags || !dynamic_cleared_flags.empty()) {
             const auto tracking=value("icmp ne ptr %defined, null");
             ir<<"  br i1 "<<tracking<<", label %track"<<label_suffix<<", label %done"<<label_suffix
                <<"\ntrack"<<label_suffix<<":\n";
             const auto before=value("load i32, ptr %defined, align 4");
-            const auto remaining=unknown_flags?binary("and",before,std::to_string(~unknown_flags)):before;
+            auto remaining=before;
+            if(!dynamic_cleared_flags.empty())
+                remaining=binary("or",binary("and",remaining,binary("xor",dynamic_cleared_flags,"-1")),
+                                 dynamic_known_flags);
+            if(unknown_flags)remaining=binary("and",remaining,std::to_string(~unknown_flags));
             const auto new_flags=known_flags?binary("or",remaining,std::to_string(known_flags)):remaining;
             ir<<"  store i32 "<<new_flags<<", ptr %defined, align 4\n"
               <<"  br label %done"<<label_suffix<<"\ndone"<<label_suffix<<":\n";
@@ -662,6 +730,8 @@ std::optional<Emission> emit_branch(std::string_view symbol,const Instruction& c
         run.flags.clear();
         run.known_flags=0;
         run.unknown_flags=0;
+        run.dynamic_known_flags.clear();
+        run.dynamic_cleared_flags.clear();
         for(const auto* instruction:path) {
             if(instruction->flow==Flow::jump && instruction->target)continue;
             if(!run.instruction(lift_instruction::lower(*instruction,false)))return false;

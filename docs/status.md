@@ -154,6 +154,29 @@ overlapping timing ranges. All 13 authored call cases passed with LLVM
 enabled and disabled, including recursive entry after the last budget unit.
 All six graph pins and 22 Verification Mode tests passed.
 
+LLVM now lowers register-count SHL, SHR, and SAR, including narrow
+registers, zero masked counts, and the runtime's defined-flag rules.
+The paired BFBC2 and Bink sample advanced from 33,584 to 33,838 LLVM
+sites out of 45,964. New shift coverage includes 71 SHL, 118 SHR, and
+two SAR sites. The other newly emitted sites came from adjacent
+instructions entering LLVM groups. Both sample instruction maps and
+dispatch hashes matched. With LLVM disabled, all 721 generated C++
+and header hashes matched in the call-heavy sample.
+
+All 4,536 authored snapshots matched between C++, LLVM, and the x86
+oracle for the architecturally defined state. C++ and LLVM also agreed
+on raw flags and the diagnostic flag mask. Seven additional software
+memory cases verified the register and flag state when the instruction
+after the shift faults. The six full graph pins and all 22 Verification
+Mode tests passed.
+
+The call-heavy Clang and LLD builds linked at 13,697,024 bytes before
+and 13,696,512 after. Two warm builds per variant had overlapping
+times. A synthetic variable-shift loop retired 18,000,002 guest
+instructions with matching final state. Median times were 42.54 ms
+before and 25.39 ms after across 12 runs per build. This measures the
+authored loop.
+
 An isolated observed-return prototype moved 981 lifted-Bink returns to
 LLVM with matching state and observation counts. A warmed authored loop
 ran in 0.734 seconds before and 0.807 seconds with fusion. The prototype
