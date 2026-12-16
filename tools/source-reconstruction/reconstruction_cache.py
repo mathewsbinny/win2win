@@ -36,6 +36,7 @@ VERIFIER_SUFFIXES = SOURCE_SUFFIXES | {".py", ".asm"}
 
 
 def source_dependencies(script):
+    script = Path(script).resolve()
     root = script.parent
     files = set()
     pending = [script]

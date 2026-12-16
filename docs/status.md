@@ -389,8 +389,25 @@ advances the ordered C++ initializer prefix across three consecutive slots:
 of `0x015661bc`). Three original emulation scenarios matched ten fresh native
 Win32 launches (including live Win32 `CRITICAL_SECTION` and `TlsAlloc`/`TlsFree`
 checks), with all five code regions, seven IAT bindings, and three table slots
-cryptographically pinned. The next ordered slot is `0x01405b6c`, target
-`0x0137e1a0`.
+cryptographically pinned.
+
+A second declarative profile,
+[profiles/startup_slots_01405b6c/profile.json](../tools/source-reconstruction/profiles/startup_slots_01405b6c/profile.json),
+advances the ordered prefix through slot `0x01405b6c` (`0x0137e1a0`,
+`SingleMgr32` process-wide singleton registry acquire/alloc/release/cleanup
+across five code regions and 14 pinned Win32/CRT imports), matching six
+scenarios across ten fresh native Win32 launches. The next ordered slot is
+`0x01405b70`, target `0x0137e1c0` (`jmp 0x00fb3f90`, RDTSC/QPC timer
+calibration).
+
+In parallel, Stage S2 landed the in-process Win32 x86 hybrid detour and
+telemetry harness (`tools/source-reconstruction/hybrid_loader/`, verified on
+an authored `/MD` host + `/MT` isolated DLL with fail-closed prefix-mismatch
+rejection and `win2win.hybrid-telemetry.v1` reporting, plus a pinned BFBC2 hook
+manifest), and Stage S3 landed the generalized Ghidra bulk module adapter
+(`ghidra/RecoverModule.java` + `recover_module.py` + `tests/test_recover_module.py`,
+7/7 passing) supporting persistent Ghidra project reuse, multi-struct layouts,
+and arbitrary calling conventions.
 
 The standalone Win32 checkout rebuilt the authored PE fixture byte for byte
 and passed 20 native launches. Its consumer accounted for all 82 indexed
