@@ -427,7 +427,10 @@ fallback for these moves uses the same bridge in hardware-fault builds.
 Memory moves and supported register operations can share one guarded LLVM
 run. A fault publishes the completed prefix, including its register and
 flag updates, and refunds budget for instructions that did not run. Runs end at a store so the next instruction checks any changed
-executable bytes. Segment-relative moves use the existing C++ path.
+executable bytes. Flat memory reads used by integer arithmetic and comparisons can also
+join these groups. A failed read leaves the faulting instruction's
+destination and flags untouched. The manifest counts these sites under
+`scalar_memory_alu`. Segment-relative accesses use the existing C++ path.
 
 Keep MSVC-specific PGO options off for the Clang comparison. Use identical
 unity, guard, and verification settings in the two builds.

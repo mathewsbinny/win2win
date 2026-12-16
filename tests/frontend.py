@@ -2298,6 +2298,22 @@ class Frontend(unittest.TestCase):
         self.assertIn('auto v=a+b;', first)
         self.assertIn('wr::add(s,a,b,32)', first)
 
+    def test_experimental_llvm_groups_read_only_memory_alu(self):
+        # add eax,1; cmp eax,[ecx]; add ax,[ebx]; test byte [edx+1],0x10; ret
+        image = make_pe(bytes.fromhex('83c001 3b01 660303 f6420110 c3'))
+        project = self.path / 'memory_alu'
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves')
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertIn('define i32 @wr_llvm_memory_run_L_401000(', ir)
+        self.assertEqual(ir.count('call i64 @wr_llvm_memory_load32('), 1)
+        self.assertEqual(ir.count('call i64 @wr_llvm_memory_load_small('), 2)
+        self.assertIn('fault.4:', ir)
+        self.assertIn('ret i32 4', ir)
+        manifest = json.loads((project / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['llvm_register_runs']['scalar_memory_alu'], 3)
+        self.assertEqual(manifest['llvm_register_runs']['memory_moves'], 0)
+
     def test_experimental_llvm_register_run_supports_partial_registers(self):
         project = self.path / 'llvm_partial_regs'
         # mov cl,ah; add ah,0x7f; sub cl,1; neg ax; ret

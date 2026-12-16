@@ -706,6 +706,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     std::size_t llvm_narrow_memory_moves=0;
     std::size_t llvm_sse_memory_moves=0;
     std::size_t llvm_memory_groups=0,llvm_mixed_memory_groups=0;
+    std::size_t llvm_scalar_memory_alu=0,llvm_narrow_memory_alu_groups=0;
     std::set<Address> llvm_memory_group_sites;
     std::vector<Address> llvm_instruction_sites;
     const auto llvm_bridge_header=[](bool uses_memory,bool uses_narrow_memory,bool uses_sse_memory)->std::string {
@@ -950,6 +951,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         const auto emission=lift_llvm_registers::emit_memory_run(symbol,std::span(instructions).first(available));
         if(!emission)return;
         ++llvm_memory_groups;
+        llvm_scalar_memory_alu+=emission->scalar_memory_alu_count;
+        llvm_narrow_memory_alu_groups+=emission->uses_narrow_alu_load;
         const auto count=emission->instruction_count;
         llvm_mixed_memory_groups+=emission->memory_count!=count;
         llvm_register_runs<<emission->ir;
@@ -1239,6 +1242,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         bool uses_indirect_cache=false;
         for(const auto& [fname,fvec]:file_groups) {
             const auto memory_moves_before=llvm_memory_moves;
+            const auto memory_groups_before=llvm_memory_groups;
+            const auto narrow_alu_groups_before=llvm_narrow_memory_alu_groups;
             const auto narrow_moves_before=llvm_narrow_memory_moves;
             const auto sse_moves_before=llvm_sse_memory_moves;
             std::set<std::string> group_decls;
@@ -1362,8 +1367,10 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                 std::ostringstream local_header;
                 local_header<<fn_header_start;
                 for(const auto callee:direct_callees)emit_slice_declaration(local_header,fn_symbols.at(callee));
-                const bool uses_llvm_memory=llvm_memory_moves!=memory_moves_before;
-                const bool uses_narrow_memory=llvm_narrow_memory_moves!=narrow_moves_before;
+                const bool uses_llvm_memory=llvm_memory_moves!=memory_moves_before ||
+                    llvm_memory_groups!=memory_groups_before;
+                const bool uses_narrow_memory=llvm_narrow_memory_moves!=narrow_moves_before ||
+                    llvm_narrow_memory_alu_groups!=narrow_alu_groups_before;
                 const bool uses_sse_memory=llvm_sse_memory_moves!=sse_moves_before;
                 local_header<<llvm_bridge_header(uses_llvm_memory,uses_narrow_memory,uses_sse_memory)
                             <<llvm_register_declarations.view();
@@ -1381,9 +1388,11 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         }
         if(project_options.llvm_register_runs && !stable_fn_groups) {
             std::string header="#pragma once\n";
-            header+=llvm_bridge_header(llvm_memory_moves!=0,llvm_narrow_memory_moves!=0,llvm_sse_memory_moves!=0);
+            const bool uses_memory=llvm_memory_moves!=0 || llvm_memory_groups!=0;
+            const bool uses_narrow_memory=llvm_narrow_memory_moves!=0 || llvm_narrow_memory_alu_groups!=0;
+            header+=llvm_bridge_header(uses_memory,uses_narrow_memory,llvm_sse_memory_moves!=0);
             files["llvm_register_runs.hpp"]=header+llvm_register_declarations.str();
-            append_llvm_module("llvm_register_runs",llvm_memory_moves!=0,llvm_narrow_memory_moves!=0,
+            append_llvm_module("llvm_register_runs",uses_memory,uses_narrow_memory,
                                llvm_sse_memory_moves!=0);
         }
         dispatch<<"#include \"functions.hpp\"\n";
@@ -1823,7 +1832,8 @@ endif()
             manifest<<",\"memory_moves\":"<<llvm_memory_moves<<",\"memory_groups\":"<<llvm_memory_groups
                     <<",\"mixed_memory_groups\":"<<llvm_mixed_memory_groups
                     <<",\"narrow_memory_moves\":"<<llvm_narrow_memory_moves
-                    <<",\"sse_memory_moves\":"<<llvm_sse_memory_moves;
+                    <<",\"sse_memory_moves\":"<<llvm_sse_memory_moves
+                    <<",\"scalar_memory_alu\":"<<llvm_scalar_memory_alu;
         manifest<<",\"instruction_sites\":"
                 <<(duplicates.begin()-llvm_instruction_sites.begin())<<'}';
     }
