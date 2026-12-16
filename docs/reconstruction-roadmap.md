@@ -125,7 +125,9 @@ boundaries and matched behavior.
   calling-convention, and Windows API changes for the first module. Flag
   ambiguous narrowing, layout assumptions, inline assembly, and unresolved
   machine semantics for review. Exercise both accepted and rejected rewrites
-  with authored fixtures.
+  with authored fixtures. The authored [Clang width gate](../tools/source-reconstruction/README.md#verify-native-address-rewriting-with-clang)
+  passes the host-address rewrite and rejects fixed-width narrowing and
+  layout changes. Applying it to a recovered module remains open.
 - [x] **Compare the first native module with both references.** Compare against
   the original Win32 and rebuilt Win32 on matched input. Check state and output
   equivalence at module boundaries, including failure and cleanup behavior.
@@ -144,7 +146,10 @@ boundaries and matched behavior.
   executable and run its required verification checks with zero agent
   steering or manual edits. Capture any recovery decisions in the profile
   before the run. Emit a verification report and fail the workflow if a
-  required check fails.
+  required check fails. The
+  [formatter profile](../tools/source-reconstruction/native_formatter_profile/README.md)
+  proves the unattended command at module scope. The full-application
+  profile and executable remain open.
 - [ ] **Qualify Windows ARM64 later.** Reuse the proven shapes and verification
   inputs. Add ARM64 ABI, layout, callback, unwind, and native fixture evidence
   before claiming target support.

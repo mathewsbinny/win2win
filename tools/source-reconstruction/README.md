@@ -185,6 +185,22 @@ bytes, the identifier write, the free-list pop, the counter update, and
 cleanup through the caller return. The live game's pool address and
 counter still require separate evidence.
 
+## Verify native address rewriting with Clang
+
+The authored fixture checks an explicitly annotated host-address return
+using Clang's AST. Its generated x86 version preserves the original
+behavior and symbol. The AMD64 version preserves high address bits. Two
+controls cover a fixed guest-word narrowing diagnostic and a guest
+layout whose pointer field moves between architectures.
+
+```powershell
+python -B tools/source-reconstruction/verify_native_address_rewrite.py --out build/native-address-rewrite
+```
+
+Use `--clang` to select an existing LLVM installation. The verifier
+builds and runs only the authored probes. Real recovered modules need
+their own evidence for pointer semantics and layout consumers.
+
 ## Recover and build simple leaves
 
 Install `pefile` in the Python environment. Run the following commands from the repository root in an MSVC x86 developer shell. Set `$game` to your original PE and `$replay` to a new scratch directory.

@@ -131,7 +131,7 @@ for storage, linked-size, and runtime measurements.
 The [reconstruction roadmap](reconstruction-roadmap.md) lists the implementation
 tasks and acceptance gates for readable C++, standalone Win32, and native ports.
 
-The separate 98,358-row x86 source index has **14,248 byte-verified function
+The separate 98,358-row x86 source index has **14,249 byte-verified function
 bodies**. A bounded BFBC2 startup checkpoint verified behavior for **2,989 of
 2,989 non-null C++ initializer slots** in order. The standalone x86 menu,
 playable level, and whole-game PE identity remain separate open milestones.
@@ -261,6 +261,34 @@ and diagnostics without partial output. The gate covers the formatter
 module. The full native x64 application and full-application unattended
 build remain open.
 See [the standalone formatter gate](../tools/source-reconstruction/native_formatter/README.md).
+
+The settings continuation resumed the controlled insertion return at
+`0x004ba124`, carried the retained `ResourceManager` key and owner through
+the this-adjusting thunk, and matched hash `0xdc72241c`. A projection of the
+archived bucket table limited the comparison to bucket 18, its observed
+`Monitoring` node, and the miss sentinel. The projection uses a controlled
+address for the node's key bytes. The original and rebuilt lookup both
+missed and reached `0x004fd688` before settings-cell creation. Five vectors
+matched 290 additional instruction steps, 759 exact executed bytes, and 40
+ordered writes each. They preserved 1,503 required pinned boundaries and
+1,481 edges. The 53-byte hash function entered the exact-body ledger. All
+six graph hashes and 22 Verification Mode tests passed. Settings-cell
+creation and publication remain open.
+
+The [unattended formatter profile](../tools/source-reconstruction/native_formatter_profile/README.md)
+takes a local original PE and its six graph pins, runs fresh bounded
+offline original-function replay, and builds fresh Win32 and AMD64
+executables from the checked-in C++ in one command. All five matched
+inputs and six shared failure cases passed. Three wrong-input controls
+failed before the build. The profile gate covers the formatter module.
+
+The authored Clang width gate uses an AST-backed host-address annotation
+to authorize two type edits. The original and rewritten Win32 behavior
+matched, and the native AMD64 probe retained a value above the 32-bit
+range. The gate rejected a pointer cast into a fixed guest word and a
+guest layout whose pointer offset would change. Applying width rewrites
+to recovered modules still requires evidence for their address semantics
+and layout consumers.
 
 The standalone Win32 checkout rebuilt the authored PE fixture byte for byte
 and passed 20 native launches. Its consumer accounted for all 82 indexed
