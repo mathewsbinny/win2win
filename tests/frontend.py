@@ -256,6 +256,16 @@ class Frontend(unittest.TestCase):
         self.assertTrue(json.loads((conflict / 'isolation.json').read_text())['accepted'])
         self.assertFalse(json.loads((conflict / 'combined.json').read_text())['accepted'])
         self.assertFalse((conflict / 'verified-seeds.txt').exists())
+        cache_dir = str(self.path / 'trace-isolation-cache')
+        for name, expected_hits in (('conflict-cold', []), ('conflict-warm', [0x401030, 0x401031])):
+            cached = self.path / name
+            completed = subprocess.run(command[:-1] + [str(cached), '--cache-dir', cache_dir],
+                                       capture_output=True, text=True, timeout=30)
+            self.assertEqual(completed.returncode, 3, completed.stderr)
+            record = json.loads((cached / 'batch.json').read_bytes())
+            self.assertEqual(record['isolation_cache']['hits'], expected_hits)
+            self.assertFalse(json.loads((cached / 'combined.json').read_bytes())['accepted'])
+            self.assertFalse((cached / 'verified-seeds.txt').exists())
 
     @unittest.skipUnless(importlib.util.find_spec('pefile'), 'offline vtable audit requires pefile')
     def test_vtable_inventory_trials_preserve_slot_provenance(self):
@@ -313,6 +323,57 @@ class Frontend(unittest.TestCase):
         self.assertEqual([ref['slot_va'] for ref in decisions[0x401040]['references']],
                          [0x402008, 0x40201c])
         self.assertTrue(decisions[0x401050]['references'][0]['mapped_writable'])
+
+        cache_dir = self.path / 'vtable-isolation-cache'
+        cached_command = command + ['--cache-dir', str(cache_dir)]
+
+        def cached_batch(name, *options):
+            destination = self.path / name
+            completed = subprocess.run(cached_command + ['--out', str(destination), *options],
+                                       capture_output=True, text=True, timeout=30)
+            self.assertEqual(completed.returncode, 3, completed.stderr)
+            return destination, json.loads((destination / 'batch.json').read_bytes())
+
+        cold, cold_batch = cached_batch('cache-cold', '--limit', '1')
+        self.assertEqual(cold_batch['isolation_cache']['misses'], [0x401011])
+        self.assertTrue((cold / 'isolation.log').is_file())
+        warm_rejected, warm_rejected_batch = cached_batch('cache-warm-rejected', '--limit', '1')
+        self.assertEqual(warm_rejected_batch['isolation_cache']['hits'], [0x401011])
+        self.assertTrue(json.loads((warm_rejected / 'baseline.json').read_bytes())['matches'])
+        self.assertFalse((warm_rejected / 'isolation.log').exists())
+        partial, partial_batch = cached_batch('cache-partial')
+        self.assertEqual(partial_batch['isolation_cache']['hits'], [0x401011])
+        self.assertEqual(partial_batch['isolation_cache']['misses'], [0x401040])
+        self.assertEqual((partial / 'trial-seed-misses.txt').read_text(), '0x00401040\n')
+        fully_warm, warm_batch = cached_batch('cache-warm')
+        self.assertEqual(warm_batch['isolation_cache']['hits'], [0x401011, 0x401040])
+        self.assertEqual(warm_batch['verified_seeds'], [0x401040])
+        self.assertEqual(json.loads((fully_warm / 'isolation.json').read_bytes()),
+                         json.loads((out / 'isolation.json').read_bytes()))
+        self.assertTrue((fully_warm / 'combined.log').is_file())
+        self.assertFalse((fully_warm / 'isolation.log').exists())
+
+        receipt, = cache_dir.glob('*/00401040.json')
+        altered = json.loads(receipt.read_bytes())
+        altered['trial']['report']['accepted'] = False
+        receipt.write_text(json.dumps(altered), encoding='utf-8')
+        recomputed, recomputed_batch = cached_batch('cache-recomputed')
+        self.assertEqual(recomputed_batch['isolation_cache']['invalid'], [0x401040])
+        self.assertTrue((recomputed / 'isolation-misses.log').is_file())
+        self.assertEqual(recomputed_batch['verified_seeds'], [0x401040])
+
+        stream = graph / 'edges.u32le'
+        original = stream.read_bytes()
+        stream.write_bytes(original + b'\0')
+        try:
+            altered_out = self.path / 'cache-altered-graph'
+            completed = subprocess.run(cached_command + ['--out', str(altered_out)],
+                                       capture_output=True, text=True, timeout=30)
+            self.assertEqual(completed.returncode, 1, completed.stderr)
+            self.assertFalse((altered_out / 'verified-seeds.txt').exists())
+            self.assertIn('edges.u32le', (altered_out / 'isolation.log').read_text())
+        finally:
+            stream.write_bytes(original)
 
         limited = self.path / 'vtable-limited'
         completed = subprocess.run(command + ['--out', str(limited), '--limit', '1'],

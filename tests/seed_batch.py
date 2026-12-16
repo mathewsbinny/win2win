@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 import compile_seed_batch as compiler
 from onboard_target import seed_batch_command
+from seed_trial_cache import GRAPH_FILES, IsolationCache
 
 
 def pe32(base: int, size: int, marker: bytes) -> bytes:
@@ -149,6 +150,45 @@ class SeedBatchTests(unittest.TestCase):
                     self.image, [], [{'va': va}], profile, self.evidence, None, 100)
                 self.assertEqual(proposed['seeds'], [])
                 self.assertIn(reason, report['results'][0]['reasons'])
+
+    def test_isolated_cache_binds_tool_images_discovery_and_protected_pcs(self):
+        graph = self.root / 'graph'
+        graph.mkdir()
+        pins = {}
+        for name in GRAPH_FILES:
+            (graph / name).write_bytes(name.encode())
+            pins[name] = hashlib.sha256(name.encode()).hexdigest()
+        tool = self.root / 'verifier'
+        tool.write_bytes(b'verifier')
+        module_sha = hashlib.sha256(self.module.read_bytes()).hexdigest()
+        manifest = {'images': [{'sha256': self.sha}, {'sha256': module_sha}], 'discovery': {'budget': 100}}
+        candidate = 0x401010
+
+        def cache(context=manifest, protected=None):
+            return IsolationCache(self.root / 'cache', tool, [self.image, self.module], graph, pins,
+                                  context, {0x401000} if protected is None else protected)
+
+        original = cache()
+        result = {'root': candidate, 'report': {
+            'schema': 'win2win.indirect-batch.v1', 'input_sha256': self.sha,
+            'accepted': True, 'preserve_baseline_layout': True,
+        }}
+        original.finish([result])
+        self.assertEqual(cache().load([candidate]), {candidate: result})
+        self.assertEqual(cache().load([candidate+1]), {})
+        self.assertEqual(cache(protected={0x401000, 0x401004}).load([candidate]), {})
+        changed = manifest | {'discovery': {'budget': 101}}
+        self.assertEqual(cache(context=changed).load([candidate]), {})
+
+        self.module.write_bytes(self.module.read_bytes() + b'mutated')
+        changed = manifest | {'images': [manifest['images'][0], {
+            'sha256': hashlib.sha256(self.module.read_bytes()).hexdigest(),
+        }]}
+        self.assertEqual(cache(context=changed).load([candidate]), {})
+        with self.assertRaisesRegex(ValueError, 'inputs changed'):
+            original.finish([])
+        tool.write_bytes(b'changed verifier')
+        self.assertEqual(cache().load([candidate]), {})
 
     def test_onboarding_selects_seed_validator(self):
         explicit = self.root / 'seed validator.exe'

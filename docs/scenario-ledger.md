@@ -84,6 +84,14 @@ then undergo a combined trial before `verified-seeds.txt` is written. Use
 `--limit` to try the most frequently observed candidates first. The batch
 report lists deferred candidates and records individual rejections.
 
+Add `--cache-dir local/seed-isolation-cache` to reuse completed per-root
+trials in trace and vtable batches. The cache binds each result to the
+Win2Win executable, ordered images, discovery settings, protected PCs,
+candidate address, and all six pinned graph files. Unreadable or mismatched
+receipts are rerun in the same native isolation command as new roots.
+Each batch still runs the combined trial for the accepted set. When a batch
+has only cached rejections, the current baseline is verified independently.
+
 ### Replay archived indirect dispatch
 
 Use the pair audit with Capstone and Unicorn to prepare a private fixture:

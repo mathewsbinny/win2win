@@ -12,6 +12,7 @@ import sys
 from audit_trace_edges import GRAPH_FILES, audit, select_records
 from compile_frida_trace import compile_traces
 from compile_trace_profile import file_sha256, uint32, write_json_atomic
+from seed_trial_cache import IsolationCache, matches_trial
 
 
 def read_json(path: Path) -> dict:
@@ -40,7 +41,7 @@ def discovery_args(discovery: dict, out: Path) -> list[str]:
 
 
 def trial_args(image: Path, modules: list[Path], graph: Path, out: Path,
-               addresses: set[int], protected_filename: str) -> list[str]:
+               addresses: set[int], protected_filename: str) -> tuple[list[str], dict]:
     manifest = read_json(graph / 'graph-manifest.json')
     if manifest.get('schema') != 'win2win.graph-export.v1' or manifest.get('diagnostics'):
         raise ValueError('expected a diagnostic-free graph export')
@@ -53,12 +54,13 @@ def trial_args(image: Path, modules: list[Path], graph: Path, out: Path,
         args.extend(['--module', str(module)])
     protected = out / protected_filename
     write_addresses(protected, sorted(addresses))
-    return args + ['--baseline-graph', str(graph), '--preserve-baseline-layout',
-                   '--protected-pc-file', str(protected)]
+    return (args + ['--baseline-graph', str(graph), '--preserve-baseline-layout',
+                    '--protected-pc-file', str(protected)], manifest)
 
 
 def verify_candidates(tool: Path, image: Path, out: Path, args: list[str],
-                      candidates: list[int], limit: int | None) -> tuple[dict, int, list[dict]]:
+                      candidates: list[int], limit: int | None,
+                      cache: IsolationCache | None) -> tuple[dict, int, list[dict]]:
     selected = candidates[:limit]
     def stage(name: str, schema: str, *options: str) -> tuple[dict, int]:
         report = out / f'{name}.json'
@@ -75,59 +77,93 @@ def verify_candidates(tool: Path, image: Path, out: Path, args: list[str],
             raise ValueError(f'unexpected report schema in {report}')
         return result, status
 
-    report = {'selected': selected, 'deferred': candidates[len(selected):],
-              'isolated_rejections': [], 'verified_seeds': []}
-    if not selected:
+    def check_baseline() -> None:
         baseline, status = stage('baseline', 'win2win.baseline-graph-check.v1', '--baseline-only')
         if status or baseline.get('matches') is not True:
             raise ValueError('baseline check did not establish a match')
+
+    report = {'selected': selected, 'deferred': candidates[len(selected):],
+              'isolated_rejections': [], 'verified_seeds': []}
+    if not selected:
+        check_baseline()
         report['status'] = 'no_candidates'
         return report, 0, []
 
+    ready = cache.load(selected) if cache else {}
+    pending = [root for root in selected if root not in ready]
     trials = out / 'trial-seeds.txt'
     write_addresses(trials, selected)
-    isolation, status = stage('isolation', 'win2win.indirect-seed-isolation.v1',
-                              '--trial-seed-file', str(trials), '--isolate-trial-seeds')
-    results = isolation['trials']
-    by_root = {row['root']: row['report']['accepted'] for row in results}
-    if (len(results) != len(selected) or set(by_root) != set(selected) or
-            any(type(passed) is not bool for passed in by_root.values()) or
-            (status == 0) != all(by_root.values())):
-        raise ValueError('incomplete or inconsistent isolated trial results')
-    accepted = sorted(root for root, passed in by_root.items() if passed)
+    fresh = []
+    if pending:
+        stage_name = 'isolation'
+        if ready:
+            stage_name = 'isolation-misses'
+            trials = out / 'trial-seed-misses.txt'
+            write_addresses(trials, pending)
+        isolation, status = stage(stage_name, 'win2win.indirect-seed-isolation.v1',
+                                  '--trial-seed-file', str(trials), '--isolate-trial-seeds')
+        fresh = isolation['trials']
+        by_root = {row['root']: row for row in fresh}
+        input_sha = cache.input_sha if cache else isolation['input_sha256']
+        if (len(fresh) != len(pending) or set(by_root) != set(pending)
+                or isolation['input_sha256'] != input_sha
+                or any(not matches_trial(row, root, input_sha) for root, row in by_root.items())
+                or (status == 0) != all(row['report']['accepted'] for row in fresh)):
+            raise ValueError('incomplete or inconsistent isolated trial results')
+        ready.update(by_root)
+    results = [ready[root] for root in sorted(ready)]
+    accepted = [row['root'] for row in results if row['report']['accepted']]
+    if cache and cache.activity['hits']:
+        write_json_atomic(out / 'isolation.json', {
+            'schema': 'win2win.indirect-seed-isolation.v1', 'input_sha256': cache.input_sha,
+            'accepted': len(accepted) == len(selected), 'trials': results,
+        })
     report['isolated_rejections'] = sorted(set(selected) - set(accepted))
     report['status'] = 'rejected'
+    combined_passed = False
     if accepted:
         proposed = out / 'isolated-accepted-seeds.txt'
         write_addresses(proposed, accepted)
         combined, status = stage('combined', 'win2win.indirect-batch.v1', '--trial-seed-file', str(proposed))
         if combined.get('accepted') is not (status == 0):
             raise ValueError('combined trial disagrees with the verifier exit status')
-        if status == 0:
-            write_addresses(out / 'verified-seeds.txt', accepted)
-            report['verified_seeds'] = accepted
-            report['status'] = 'partially_verified' if report['isolated_rejections'] else 'verified'
+        combined_passed = status == 0
+    elif not pending:
+        # Warm rejected entries still need a native check of this pinned baseline.
+        check_baseline()
+
+    if cache:
+        cache.finish(fresh)
+        report['isolation_cache'] = cache.activity
+    if combined_passed:
+        write_addresses(out / 'verified-seeds.txt', accepted)
+        report['verified_seeds'] = accepted
+        report['status'] = 'partially_verified' if report['isolated_rejections'] else 'verified'
     return report, (0 if report['status'] == 'verified' else 3), results
 
 
 def verify_batch(tool: Path, image: Path, modules: list[Path], trace: dict,
-                 graph: Path, out: Path, limit: int | None) -> tuple[dict, int]:
+                 graph: Path, out: Path, limit: int | None,
+                 cache_dir: Path | None = None) -> tuple[dict, int]:
     trace_audit = audit(trace, graph)
     if set(trace_audit['graph_sha256']) != set(GRAPH_FILES):
         raise ValueError('pinned baseline must have all six graph files')
     addresses = {row['va'] for row in trace_audit['targets']}
     addresses.update(row['source_va'] for row in trace_audit['edges'])
-    args = trial_args(image, modules, graph, out, addresses, 'protected-trace-pcs.txt')
+    args, manifest = trial_args(image, modules, graph, out, addresses, 'protected-trace-pcs.txt')
     write_json_atomic(out / 'trace-edge-audit.json', trace_audit)
-    outcome, status, _ = verify_candidates(tool, image, out, args,
-                                           [row['va'] for row in trace_audit['candidates']], limit)
+    candidates = [row['va'] for row in trace_audit['candidates']]
+    cache = (IsolationCache(cache_dir, tool, [image, *modules], graph, trace_audit['graph_sha256'],
+                            manifest, addresses) if cache_dir and candidates else None)
+    outcome, status, _ = verify_candidates(tool, image, out, args, candidates, limit, cache)
     return ({'schema': 'win2win.trace-seed-batch.v1', 'graph_sha256': trace_audit['graph_sha256'],
              'edge_summary': trace_audit['summary'], 'target_count': len(trace_audit['targets']),
              'unrecorded_source_kinds': trace_audit['unrecorded_source_kinds']} | outcome, status)
 
 
 def verify_vtable_batch(tool: Path, image: Path, modules: list[Path], vtable_audit: dict,
-                        graph: Path, out: Path, limit: int | None) -> tuple[dict, int]:
+                        graph: Path, out: Path, limit: int | None,
+                        cache_dir: Path | None = None) -> tuple[dict, int]:
     if vtable_audit.get('schema') != 'win2win.relocated-vtable-audit.v1':
         raise ValueError('unsupported vtable audit schema')
     image_sha = file_sha256(image)
@@ -169,9 +205,11 @@ def verify_vtable_batch(tool: Path, image: Path, modules: list[Path], vtable_aud
     if candidates != expected:
         raise ValueError('vtable candidate list disagrees with unindexed RTTI references')
 
-    args = trial_args(image, modules, graph, out, indexed, 'protected-vtable-pcs.txt')
+    args, manifest = trial_args(image, modules, graph, out, indexed, 'protected-vtable-pcs.txt')
     write_json_atomic(out / 'vtable-audit.json', vtable_audit)
-    outcome, status, trials = verify_candidates(tool, image, out, args, candidates, limit)
+    cache = (IsolationCache(cache_dir, tool, [image, *modules], graph, graph_hashes, manifest, indexed)
+             if cache_dir and candidates else None)
+    outcome, status, trials = verify_candidates(tool, image, out, args, candidates, limit, cache)
     isolated = {row['root']: row['report'] for row in trials}
     verified = set(outcome['verified_seeds'])
     results = []
@@ -207,6 +245,7 @@ def main() -> int:
     source.add_argument('--vtable-audit', type=Path)
     parser.add_argument('--module', type=Path, action='append', default=[])
     parser.add_argument('--limit', type=int)
+    parser.add_argument('--cache-dir', type=Path, help='reuse pinned isolated trial results')
     args = parser.parse_args()
     if args.limit is not None and args.limit < 1:
         parser.error('--limit must be positive')
@@ -214,10 +253,10 @@ def main() -> int:
         tool = args.tool.resolve(strict=True)
         if args.vtable_audit:
             report, status = verify_vtable_batch(tool, args.image, args.module, read_json(args.vtable_audit),
-                                                 args.graph, args.out, args.limit)
+                                                 args.graph, args.out, args.limit, args.cache_dir)
         else:
             trace = read_json(args.trace) if args.trace else compile_traces(args.image, args.frida_input)
-            report, status = verify_batch(tool, args.image, args.module, trace, args.graph, args.out, args.limit)
+            report, status = verify_batch(tool, args.image, args.module, trace, args.graph, args.out, args.limit, args.cache_dir)
         write_json_atomic(args.out / 'batch.json', report)
     except (OSError, ValueError, KeyError, TypeError, struct.error) as error:
         print(f'verify_trace_batch: {error}', file=sys.stderr)
