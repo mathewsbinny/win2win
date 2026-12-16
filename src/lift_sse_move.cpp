@@ -87,4 +87,23 @@ std::string render(const Operation& operation) {
            load_xmm(suffix, store.source) + ");";
 }
 
+const char* packed_memory_bridge(Kind kind,bool load) {
+    if(kind==Kind::packed_aligned)
+        return load?"wr_llvm_sse_load_aligned128":"wr_llvm_sse_store_aligned128";
+    return load?"wr_llvm_sse_load_unaligned128":"wr_llvm_sse_store_unaligned128";
+}
+
+std::optional<std::string> render_deferred_packed(const Operation& operation) {
+    if(operation.kind!=Kind::packed && operation.kind!=Kind::packed_aligned)return std::nullopt;
+    const auto* load=std::get_if<MemoryLoad>(&operation.operands);
+    const auto* store=std::get_if<MemoryStore>(&operation.operands);
+    if(!load && !store)return std::nullopt;
+    const auto& address=load?load->source:store->destination;
+    if(address.segment!=x86_operands::SegmentOverride::none)return std::nullopt;
+    const auto xmm=load?load->destination:store->source;
+    return std::string("if(wr::detail::")+packed_memory_bridge(operation.kind,load)+
+        "(&fm,"+lift_operands::render_address(address)+",s.fp.bytes.data()+wr::xmm_offset("+
+        std::to_string(xmm)+")"+lift_operands::defer_memory_failure;
+}
+
 } // namespace wr::lift_sse_move

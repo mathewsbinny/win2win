@@ -3013,6 +3013,38 @@ class Frontend(unittest.TestCase):
         self.assertNotIn('load_flat_deferred', ordinary)
         self.assertIn('wr::multiply(s,fm.load(', ordinary)
 
+    def test_status_only_slice_defers_flat_packed_sse_moves(self):
+        # MOVUPS XMM0,[ECX]; MOVAPS [EDX],XMM0; RET.
+        code = bytes.fromhex('0f1001 0f2902 c3').ljust(0x20, b'\xcc')
+        code += bytes.fromhex('640f1001 c3').ljust(0x20, b'\xcc')
+        code += bytes.fromhex('0f1001 d9e8 c3')
+        image = make_pe(code)
+        flags = ('--function-lift', '--fast-codegen', '--seed', '0x401020', '--seed', '0x401040')
+        project = self.path / 'deferred_cpp_packed_sse'
+        self.invoke('project', image, project, *flags, '--experimental-deferred-cpp-stack')
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        flat, rest = source.split('void fn_401020(', 1)
+        segmented, mixed = rest.split('void fn_401040(', 1)
+        self.assertIn('PageSliceRun& run) noexcept', flat)
+        self.assertIn('wr::detail::wr_llvm_sse_load_unaligned128(&fm,', flat)
+        self.assertIn('wr::detail::wr_llvm_sse_store_aligned128(&fm,', flat)
+        self.assertIn('run.llvm_memory_fault_pending=true;return;', flat)
+        self.assertIn('PageSliceProgress', segmented)
+        self.assertIn('sse_mem_load128(m,wr::segment_address', segmented)
+        self.assertNotIn('wr_llvm_sse_load_unaligned128', segmented)
+        self.assertIn('PageSliceProgress', mixed)
+        self.assertIn('wr::sse_mem_load128', mixed)
+        self.assertNotIn('wr_llvm_sse_load_unaligned128', mixed)
+        dispatcher = (project / 'dispatch.cpp').read_text(encoding='utf-8')
+        self.assertIn('WR_LLVM_UNALIGNED_SSE_MEMORY_BRIDGE_ABI != 1', dispatcher)
+        self.assertIn('WR_LLVM_PACKED_SSE_MEMORY_BRIDGE_ABI != 1', dispatcher)
+
+        ordinary = self.path / 'ordinary_cpp_packed_sse'
+        self.invoke('project', image, ordinary, *flags)
+        cpp = (ordinary / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('wr::sse_mem_store128', cpp)
+        self.assertNotIn('wr_llvm_sse_store_aligned128', cpp)
+
     def test_fast_cpp_division_status_reaches_dispatcher(self):
         # idiv ecx; div word [eax]; ret.
         image = make_pe(bytes.fromhex('f7f9 66f730 c3'))

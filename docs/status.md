@@ -368,6 +368,17 @@ slice already linked without a language exception handler. Both builds had
 1,658 handler-bearing unwind records and a 9,413,632-byte executable. The
 trial ended without an eligibility change in the compiler.
 
+Flat packed SSE memory moves now use the checked status bridge in C++
+slices whose other operations also support a status-only exit. In the
+8,269-site sample, four translated function bodies lost their language
+unwind handlers, and linked size fell from 9,409,536 to 9,404,928 bytes.
+The linked image gained six handler-bearing runtime entries in shared
+memory fault bridges, for a net gain of two handler-bearing entries.
+All 742 files from the larger BFBC2 and Bink control export matched
+byte for byte. Native baseline and candidate matched 101 authored
+snapshots in both memory modes with shared and local FastCpu state.
+All six graph pins and all 22 Verification Mode tests passed.
+
 A broader status-only trial for nonfaulting register operations increased
 eligible slices from 216 to 260 in the same sample. The linked executable
 grew by 22,016 bytes, and handler-bearing unwind records increased from

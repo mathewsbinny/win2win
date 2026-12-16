@@ -869,9 +869,8 @@ std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const
             const auto address=run.effective_address(load?load->source:store->destination);
             const auto xmm=run.xmm_address(load?load->destination:store->source);
             run.uses_xmm=true;
-            const auto operation=load?"wr_llvm_sse_load_":"wr_llvm_sse_store_";
-            const auto bridge=std::string(operation)+(unaligned?"unaligned128":"aligned128");
-            const auto status=run.value("call i32 @"+bridge+"(ptr %memory, i32 "+address+", ptr "+xmm+")");
+            const auto bridge=lift_sse_move::packed_memory_bridge(sse->kind,load!=nullptr);
+            const auto status=run.value("call i32 @"+std::string(bridge)+"(ptr %memory, i32 "+address+", ptr "+xmm+")");
             run.ir<<"  ret i32 "<<status<<'\n';
             return MemoryMoveEmission{run.function("i32",symbol,memory_move_parameters,"ptr nonnull align 16 %xmm"),
                                       false,true,unaligned};

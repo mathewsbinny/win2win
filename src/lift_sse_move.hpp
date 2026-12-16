@@ -25,5 +25,7 @@ struct Operation {
 
 std::optional<Operation> lower(const Instruction& instruction);
 std::string render(const Operation& operation);
+const char* packed_memory_bridge(Kind kind,bool load);
+std::optional<std::string> render_deferred_packed(const Operation& operation);
 
 } // namespace wr::lift_sse_move

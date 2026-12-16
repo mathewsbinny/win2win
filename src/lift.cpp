@@ -553,6 +553,12 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     const bool defer_code_guard_faults=project_options.function_lift && project_options.fast_codegen;
     std::map<Address,std::vector<PageInsn>> page_insns;
     bool hot_uses_fast_x87=false,uses_deferred_division=false;
+    struct PackedSseStatusEffect {
+        std::string body;
+        bool unaligned;
+    };
+    std::map<Address,PackedSseStatusEffect> packed_sse_status_effects;
+    bool uses_deferred_packed_sse=false,uses_deferred_unaligned_sse=false;
     std::vector<Address> unsupported_llvm_project_sites;
     std::map<Address,std::set<std::string>> declarations;std::set<Address> cpu_helper_pages;
     for(const auto& [pc,i]:graph.instructions) {
@@ -576,6 +582,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             i.decoded.operand_width==32;
         if(observes_return)body<<"const auto return_stack=s.r[wr::ESP];\n";
         std::optional<std::string> deferred_effect;
+        bool can_defer_packed_sse=false;
         const auto hot=hot_bodies.find(pc);
         if(defer_code_guard_faults && hot==hot_bodies.end() && !unsupported_reason) {
             if(lowered.scalar_integer) {
@@ -590,6 +597,13 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                     deferred_effect=lift_control_transfer::render_deferred(*lowered.control_transfer);
                 else if(lowered.scalar_alu)
                     deferred_effect=lift_scalar_alu::render_deferred(*lowered.scalar_alu);
+                else if(lowered.sse_move && !project_options.llvm_register_runs) {
+                    if(auto effect=lift_sse_move::render_deferred_packed(*lowered.sse_move)) {
+                        packed_sse_status_effects.emplace(pc,PackedSseStatusEffect{
+                            std::move(*effect),lowered.sse_move->kind==lift_sse_move::Kind::packed});
+                        can_defer_packed_sse=true;
+                    }
+                }
             }
         }
         if(unsupported_reason){emit_unsupported_instruction(body,*unsupported_reason);body<<'\n';}
@@ -631,7 +645,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
              std::holds_alternative<lift_operands::MemoryOperand>(move->destination));
         const bool status_only=project_options.deferred_cpp_stack && !project_options.llvm_register_runs &&
             !segmented && i.flow!=Flow::call &&
-            (deferred_effect || cpp_memory_move || (i.flow==Flow::jump && i.target) ||
+            (deferred_effect || can_defer_packed_sse || cpp_memory_move || (i.flow==Flow::jump && i.target) ||
              (!lowered.may_fault && (lowered.scalar_transfer || lowered.scalar_alu || lowered.branch)));
         PageInsn pi{pc,i.bytes,std::move(body).str(),lowered.branch,i.flow,i.target,i.next(),
                     unsupported,obs_entry,lowered.may_fault,
@@ -1434,6 +1448,12 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                <<"#error Experimental deferred C++ stack lowering requires stack fault ABI 1\n#endif\n"
                <<"#if defined(WIN2WIN_HW_FAULT_MEM) && WR_HW_CHECKED_MEMORY_SPAN_ABI != 1\n"
                <<"#error Deferred C++ hardware memory faults require checked memory spans ABI 1\n#endif\n";
+        if(uses_deferred_packed_sse)
+            out<<"#if WR_LLVM_PACKED_SSE_MEMORY_BRIDGE_ABI != 1\n"
+               <<"#error Deferred C++ packed SSE moves require packed SSE memory bridge ABI 1\n#endif\n";
+        if(uses_deferred_unaligned_sse)
+            out<<"#if WR_LLVM_UNALIGNED_SSE_MEMORY_BRIDGE_ABI != 1\n"
+               <<"#error Deferred C++ unaligned SSE moves require unaligned SSE memory bridge ABI 1\n#endif\n";
         if(project_options.llvm_memory_moves)
             out<<"#if defined(WIN2WIN_LLVM_REGISTER_RUNS) && WR_LLVM_DEFERRED_MEMORY_FAULT_ABI != 1\n"
                <<"#error Experimental LLVM memory moves require deferred fault ABI 1\n#endif\n";
@@ -1486,6 +1506,16 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                 if(std::ranges::all_of(insns,[](const auto* pi) {
                     return !pi->unsupported && !pi->needs_full_cpu && pi->supports_status_only_exit;
                 }))status_only_functions.insert(entry);
+        }
+        // Fall back to the ordinary packed helper in slices that still
+        // require unwinding for another instruction or a return observer.
+        for(auto& [pc,effect]:packed_sse_status_effects) {
+            if(!status_only_functions.contains(insn_owner.at(pc)))continue;
+            auto& page=page_insns.at(pc>>12);
+            auto instruction=std::ranges::lower_bound(page,pc,{},&PageInsn::pc);
+            instruction->effects=std::move(effect.body)+'\n';
+            uses_deferred_packed_sse=true;
+            uses_deferred_unaligned_sse|=effect.unaligned;
         }
         status_only_slices=status_only_functions.size();
         std::map<Address,std::string> fn_symbols;
