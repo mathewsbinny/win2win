@@ -390,6 +390,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         throw std::runtime_error("--experimental-llvm-mixed-register-runs requires --experimental-llvm-register-runs");
     if(project_options.llvm_terminal_returns && !project_options.llvm_memory_moves)
         throw std::runtime_error("--experimental-llvm-terminal-returns requires --experimental-llvm-memory-moves");
+    if(project_options.llvm_terminal_jcc && !project_options.llvm_memory_moves)
+        throw std::runtime_error("--experimental-llvm-terminal-jcc requires --experimental-llvm-memory-moves");
     if(project_options.llvm_memory_moves && !project_options.llvm_register_runs)
         throw std::runtime_error("--experimental-llvm-memory-moves requires --experimental-llvm-register-runs");
     if(project_options.llvm_register_runs && (!project_options.function_lift || !project_options.fast_codegen))
@@ -793,7 +795,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     std::size_t llvm_straight_groups=0,llvm_mixed_register_groups=0,llvm_branch_groups=0,llvm_memory_moves=0;
     std::size_t llvm_narrow_memory_moves=0;
     std::size_t llvm_sse_memory_moves=0,llvm_packed_sse_memory_moves=0;
-    std::size_t llvm_memory_groups=0,llvm_mixed_memory_groups=0,llvm_terminal_returns=0;
+    std::size_t llvm_memory_groups=0,llvm_mixed_memory_groups=0,llvm_terminal_returns=0,llvm_terminal_jcc=0;
     std::size_t llvm_scalar_memory_alu=0,llvm_narrow_memory_alu_groups=0,llvm_stack_ops=0;
     std::set<Address> llvm_memory_group_sites;
     std::vector<Address> llvm_instruction_sites;
@@ -1095,13 +1097,16 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         bool has_access=false;
         for(std::size_t n=begin;n<size && available<instructions.size();++n) {
             const auto& next=instruction_at(n);
-            const bool append_return=project_options.llvm_terminal_returns && n>begin && next.flow==Flow::ret;
-            if(next.unsupported || next.needs_full_cpu || (next.flow!=Flow::normal && !append_return))break;
+            const bool append_return=project_options.llvm_terminal_returns && next.flow==Flow::ret;
+            const bool append_jcc=project_options.llvm_terminal_jcc && next.condition && next.target &&
+                (next.condition->predicate==BranchPredicate::zero || next.condition->predicate==BranchPredicate::nonzero);
+            const bool terminal=n>begin && (append_return || append_jcc);
+            if(next.unsupported || next.needs_full_cpu || (next.flow!=Flow::normal && !terminal))break;
             if(n!=begin && (next.pc!=instruction_at(n-1).next || graph.blocks.contains(next.pc)))break;
             const auto& instruction=graph.instructions.at(next.pc);
             has_access|=next.may_fault;
             instructions[available++]=&instruction;
-            if(append_return)break;
+            if(terminal)break;
         }
         if(!has_access)return;
         const auto symbol="wr_llvm_memory_run_"+label_name(first.pc);
@@ -1113,11 +1118,14 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         llvm_narrow_memory_alu_groups+=emission->uses_narrow_alu_load;
         const auto count=emission->instruction_count;
         llvm_mixed_memory_groups+=emission->memory_count!=count;
-        llvm_terminal_returns+=emission->terminal_return;
+        using lift_llvm_registers::MemoryRunExit;
+        llvm_terminal_returns+=emission->exit==MemoryRunExit::near_return;
+        llvm_terminal_jcc+=emission->exit==MemoryRunExit::conditional;
+        const bool dynamic_eip=emission->exit!=MemoryRunExit::sequential;
         llvm_register_runs<<emission->ir;
         llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol
                                   <<"(wr::U32*,const wr::FlatMem*,wr::U32*,wr::U32*";
-        if(emission->terminal_return)llvm_register_declarations<<",wr::U32*";
+        if(dynamic_eip)llvm_register_declarations<<",wr::U32*";
         llvm_register_declarations<<xmm_parameter(emission->uses_xmm)<<");\n";
         out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\n";
         // The case guard already checked the bytes of a standalone stack operation.
@@ -1125,7 +1133,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         else begin_group(out,count);
         out<<"if(const auto fault="<<symbol
            <<"(s.r.data(),&fm,&s.flags,wr::track_defined_flags?&s.defined_flags:nullptr";
-        if(emission->terminal_return)out<<",&s.eip";
+        if(dynamic_eip)out<<",&s.eip";
         out<<xmm_argument(emission->uses_xmm)<<")){\n"
            <<"static constexpr wr::U32 pcs[]={";
         for(std::size_t n=0;n<count;++n) {
@@ -1141,10 +1149,14 @@ add_executable(recompiled_program main.cpp dispatch.cpp
            <<"s.eip=pcs[retired];if(retired)last_pc=pcs[retired-1u];completed+=retired;"
            <<"run.llvm_memory_fault_pending=true;return;}\n";
         const auto& last=instruction_at(begin+count-1);
-        if(emission->terminal_return)
+        if(emission->exit==MemoryRunExit::near_return) {
             out<<"last_pc="<<number(last.pc)<<";completed+="<<count<<"u;"
                <<"if(completed==limit || "<<outside_slice<<")return;continue;}\n";
-        else end_group(out,last,count,contains);
+        } else if(emission->exit==MemoryRunExit::conditional) {
+            out<<"last_pc="<<number(last.pc)<<";completed+="<<count<<"u;"
+               <<"if(completed==limit)return;const bool taken=s.eip=="<<number(*last.target)<<";";
+            emit_branch_destinations(out,*last.target,last.next,contains);
+        } else end_group(out,last,count,contains);
         out<<"#endif\n";
     };
     const auto emit_llvm_memory_move=[&](std::ostream& out,const PageInsn& pi) {
@@ -2093,6 +2105,8 @@ endif()
                     <<",\"stack_ops\":"<<llvm_stack_ops;
         if(project_options.llvm_terminal_returns)
             manifest<<",\"terminal_returns\":"<<llvm_terminal_returns;
+        if(project_options.llvm_terminal_jcc)
+            manifest<<",\"terminal_jcc\":"<<llvm_terminal_jcc;
         manifest<<",\"instruction_sites\":"
                 <<llvm_instruction_sites.size()<<'}';
     }

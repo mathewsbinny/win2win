@@ -510,6 +510,10 @@ int main(int argc,char** argv) {
                 if(command!="project")throw std::runtime_error("--experimental-llvm-terminal-returns requires project");
                 project_options.llvm_terminal_returns=true;continue;
             }
+            if(arg=="--experimental-llvm-terminal-jcc"){
+                if(command!="project")throw std::runtime_error("--experimental-llvm-terminal-jcc requires project");
+                project_options.llvm_terminal_jcc=true;continue;
+            }
             if(arg=="--incremental-layout"){
                 if(command!="project")throw std::runtime_error("--incremental-layout requires project");
                 project_options.incremental_layout=true;continue;

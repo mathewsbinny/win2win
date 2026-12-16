@@ -709,7 +709,8 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
     Run run;
     std::size_t count=0,memory_count=0,scalar_memory_alu_count=0,stack_count=0;
     bool uses_narrow_alu_load=false;
-    std::string return_target;
+    std::string next_eip;
+    auto exit=MemoryRunExit::sequential;
     for(const auto* instruction:instructions) {
         if(instruction->flow==Flow::ret) {
             // An existing memory prefix can retire together with a checked
@@ -724,10 +725,30 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
             const auto sp=run.read(esp);
             const auto result=run.value("call i64 @wr_llvm_stack_load(ptr %memory, i32 "+sp+", i32 32)");
             emit_memory_status(run,run.value("icmp uge i64 "+result+", 4294967296"),count++);
-            return_target=run.value("trunc i64 "+result+" to i32");
+            exit=MemoryRunExit::near_return;
+            next_eip=run.value("trunc i64 "+result+" to i32");
             run.write(esp,run.binary("add",sp,std::to_string(4u+adjust)));
             ++memory_count;
             ++stack_count;
+            break;
+        }
+        if(instruction->flow==Flow::conditional) {
+            // Only extend an existing memory group. Preserve committed flags;
+            // the branch consumes ZF without changing its definition.
+            using lift_instruction::BranchPredicate;
+            if(!memory_count || (count<2 && !stack_count) || !instruction->target)break;
+            const auto condition=lift_instruction::lower(*instruction,false).branch;
+            if(!condition || condition->decrement_width ||
+               (condition->predicate!=BranchPredicate::zero && condition->predicate!=BranchPredicate::nonzero))
+                break;
+            const auto flags=run.flags.empty()?run.value("load i32, ptr %flags, align 4"):run.flags;
+            const auto zero=run.binary("and",flags,std::to_string(ZF));
+            const std::string compare=condition->predicate==BranchPredicate::zero?"icmp ne i32 ":"icmp eq i32 ";
+            const auto taken=run.value(compare+zero+", 0");
+            next_eip=run.value("select i1 "+taken+", i32 "+std::to_string(*instruction->target)+
+                               ", i32 "+std::to_string(instruction->next()));
+            exit=MemoryRunExit::conditional;
+            ++count;
             break;
         }
         if(instruction->flow!=Flow::normal)break;
@@ -796,15 +817,14 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
         }
     }
     if(!memory_count || (count<2 && !stack_count))return std::nullopt;
-    const bool terminal_return=!return_target.empty();
     auto parameters=std::string(memory_run_parameters);
-    if(terminal_return) {
+    if(exit!=MemoryRunExit::sequential) {
         parameters+=", ptr nonnull align 4 %next_eip";
-        run.ir<<"  store i32 "<<return_target<<", ptr %next_eip, align 4\n";
+        run.ir<<"  store i32 "<<next_eip<<", ptr %next_eip, align 4\n";
     }
     run.finish({},"i32 0");
     return MemoryRunEmission{run.function("i32",symbol,parameters,"ptr nonnull align 16 %xmm"),
-                             count,memory_count,scalar_memory_alu_count,stack_count,uses_narrow_alu_load,terminal_return};
+                             count,memory_count,scalar_memory_alu_count,stack_count,uses_narrow_alu_load,exit};
 }
 
 } // namespace wr::lift_llvm_registers

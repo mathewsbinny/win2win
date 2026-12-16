@@ -29,13 +29,15 @@ struct MemoryMoveEmission : Emission {
 };
 std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const Instruction& instruction);
 
+enum class MemoryRunExit { sequential, near_return, conditional };
+
 struct MemoryRunEmission : Emission {
     std::size_t instruction_count{};
     std::size_t memory_count{};
     std::size_t scalar_memory_alu_count{};
     std::size_t stack_count{};
     bool uses_narrow_alu_load{};
-    bool terminal_return{};
+    MemoryRunExit exit{};
 };
 
 // The generated function returns zero on success or a one-based fault index.

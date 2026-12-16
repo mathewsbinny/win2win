@@ -2872,6 +2872,25 @@ class Frontend(unittest.TestCase):
         self.assertEqual(manifest['llvm_register_runs']['packed_sse_memory_moves'], 1)
         self.assertEqual(manifest['llvm_register_runs']['terminal_returns'], 1)
 
+    def test_experimental_llvm_memory_run_finishes_with_zero_branch(self):
+        # mov eax,[ecx]; cmp eax,1; jz target; xor edx,edx; ret; target: inc edx; ret.
+        image = make_pe(bytes.fromhex('8b01 83f801 7403 31d2 c3 42 c3'))
+        project = self.path / 'llvm_terminal_jcc'
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves',
+                    '--experimental-llvm-terminal-jcc')
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('pcs[]={0x401000u,0x401002u,0x401005u}', source)
+        self.assertIn('last_pc=0x401005u;completed+=3u;', source)
+        self.assertIn('const bool taken=s.eip==0x40100au;', source)
+        self.assertIn('guard.before_deferred(0x401005u,', source)
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertIn('ptr nonnull align 4 %next_eip', ir)
+        self.assertIn('select i1', ir)
+        self.assertIn(', i32 4198410, i32 4198407', ir)
+        manifest = json.loads((project / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['llvm_register_runs']['terminal_jcc'], 1)
+
     def test_llvm_memory_run_stops_at_a_store(self):
         # Two loads, a store, then another load. The store can modify that load.
         image = make_pe(bytes.fromhex('8b01 8b11 8910 8b19 c3'))
