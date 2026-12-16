@@ -58,10 +58,25 @@ def verify(tool, original, rebuilt, consumer, out):
                               capture_output=True, text=True, timeout=60)
     if rejected.returncode != 2 or stream.name not in rejected.stderr:
         raise ValueError("consumer accepted a modified ingress provenance stream")
+    retry = out / "producer-retry"
+    package = (sys.executable, "-B", ROOT / "tools/package_reconstruction_handoff.py",
+               "--image", original, "--index", index, "--out", retry, "--graph")
+    refused = subprocess.run([*map(str, package), str(tampered / "graph")],
+                             capture_output=True, text=True, timeout=60)
+    if refused.returncode != 1 or stream.name not in refused.stderr or retry.exists():
+        raise ValueError("producer left an invalid handoff at the requested output path")
+    run(*package, candidate)
+    if digest(retry / "handoff-manifest.json") != digest(bundle / "handoff-manifest.json"):
+        raise ValueError("producer retry did not publish the original verified handoff")
+    occupied = subprocess.run([*map(str, package), str(candidate)],
+                              capture_output=True, text=True, timeout=60)
+    if occupied.returncode != 1 or digest(retry / "handoff-manifest.json") != digest(bundle / "handoff-manifest.json"):
+        raise ValueError("producer replaced an existing handoff")
     summary = {"fixture_indexed_entries": result["indexed_entries"], "graph_sha256": hashes,
                "image_sha256": result["image_sha256"], "index_sha256": result["index_sha256"],
                "bundle_sha256": digest(bundle / "handoff-manifest.json"),
-               "tampered_ingress_rejected": True}
+               "tampered_ingress_rejected": True, "producer_retry_verified": True,
+               "existing_bundle_preserved": True}
     (out / "handoff.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(f"Reconstruction consumer accounted for {result['indexed_entries']} indexed entries and six graph files")
 

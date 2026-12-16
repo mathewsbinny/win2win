@@ -43,8 +43,10 @@ python tools/package_reconstruction_handoff.py --image game.exe \
 
 The `win2win.reconstruction-handoff.v1` manifest records the image hash and
 the SHA-256 of the index, graph pins, and all six graph files. The bundle
-uses relative paths and contains no PE input. Alongside the separately held
-original image, it can be read by the standalone Win32 checkout:
+uses relative paths and contains no PE input. The packager checks the
+artifacts before it publishes the output directory. A failed validation
+leaves the output path available for a retry. The standalone Win32 checkout
+reads the bundle alongside the separately held original image.
 
 ```sh
 python tools/source-reconstruction/audit_graph_index.py --image game.exe \

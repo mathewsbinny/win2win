@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import shutil
 import sys
+from tempfile import TemporaryDirectory
 
 from audit_trace_edges import GRAPH_FILES
 from compile_trace_profile import file_sha256, pe32_image_layout, write_json_atomic
@@ -16,6 +17,20 @@ STREAM_WIDTHS = {'pcs.u32le': 4, 'edges.u32le': 12, 'switches.u32le': 12}
 
 
 def package(image: Path, index: Path, graph: Path, out: Path) -> dict:
+    if out.exists() or out.is_symlink():
+        raise FileExistsError(f'handoff output already exists: {out}')
+    out.parent.mkdir(parents=True, exist_ok=True)
+    # Stage on the destination filesystem, and publish only the checked bundle.
+    with TemporaryDirectory(prefix='.win2win-handoff-', dir=out.parent) as temporary:
+        staged = Path(temporary) / 'bundle'
+        receipt = write_bundle(image, index, graph, staged)
+        if out.exists() or out.is_symlink():
+            raise FileExistsError(f'handoff output already exists: {out}')
+        staged.rename(out)
+    return receipt
+
+
+def write_bundle(image: Path, index: Path, graph: Path, out: Path) -> dict:
     image_hash = file_sha256(image)
     base, size = pe32_image_layout(image)
     out.mkdir(parents=True, exist_ok=False)
