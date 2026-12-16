@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <functional>
 #include <list>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -104,6 +105,19 @@ struct Win32State {
             std::uint64_t logical_pos{};
             bool pos_valid{false};
             std::vector<std::uint8_t> buf;
+
+            // Requires mu and a valid logical cursor.
+            std::optional<std::uint64_t> relative_position(std::int64_t distance) const noexcept {
+                constexpr auto max_pos=std::uint64_t(std::numeric_limits<std::int64_t>::max());
+                const auto delta=std::uint64_t(distance);
+                if(distance<0) {
+                    const auto magnitude=0u-delta; // Includes INT64_MIN.
+                    if(magnitude<=logical_pos)return logical_pos-magnitude;
+                } else if(logical_pos<=max_pos && delta<=max_pos-logical_pos) {
+                    return logical_pos+delta;
+                }
+                return {};
+            }
         };
         std::shared_ptr<std::FILE> stream;
         bool owned{},read{},write{};

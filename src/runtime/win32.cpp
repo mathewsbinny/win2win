@@ -85,7 +85,7 @@ std::optional<std::uint64_t> file_size(Process& process,const Win32State::File& 
     if(length<0){process.set_error(87);return {};}
     return std::uint64_t(length);
 }
-std::optional<std::uint64_t> seek_file(Process& process,const Win32State::File& file,std::int64_t distance,U32 method) {
+std::optional<std::uint64_t> seek_native_file(Process& process,const Win32State::File& file,std::int64_t distance,U32 method) {
 #ifdef _WIN32
     LARGE_INTEGER move{},where{};move.QuadPart=distance;
     if(!::SetFilePointerEx(file_handle(file),move,&where,method)){process.set_error(::GetLastError());return {};}
@@ -98,6 +98,18 @@ std::optional<std::uint64_t> seek_file(Process& process,const Win32State::File& 
 #endif
     if(position<0){process.set_error(6);return {};}
     return std::uint64_t(position);
+}
+
+std::optional<std::uint64_t> seek_file(Process& process,const Win32State::File& file,std::int64_t distance,U32 method) {
+    const auto& cache=file.read_cache;
+    if(!cache)return seek_native_file(process,file,distance,method);
+    std::lock_guard lock(cache->mu);
+    if(!cache->pos_valid)return seek_native_file(process,file,distance,method);
+    const auto position=method==1u ? cache->relative_position(distance)
+                                  : seek_native_file(process,file,distance,method);
+    if(position)cache->logical_pos=*position;
+    else if(method==1u)process.set_error(131u); // ERROR_NEGATIVE_SEEK
+    return position;
 }
 
 #ifdef _WIN32
@@ -890,14 +902,37 @@ void install_win32(Process& p) {
 #ifdef _WIN32
         if(f.pipe)return local_pipe_file_io(q,write,arg(q,0),pointer,size,transferred,f.pipe);
 #endif
-        std::vector<std::uint8_t> data(size);if(write)q.memory.copy_out(pointer,data);U32 done=0;bool success;
+        std::vector<std::uint8_t> data(size);
+        if(write)q.memory.copy_out(pointer,data);
+        U32 done=0;
+        bool success=false;
+        {
+            const auto& cache=f.read_cache;
+            std::unique_lock<std::mutex> lock;
+            if(cache)lock=std::unique_lock(cache->mu);
+            // Read-ahead can leave the host cursor beyond the next guest byte.
+            const bool cached_position=cache && cache->pos_valid;
+            if(!cached_position || !size || seek_native_file(q,f,std::int64_t(cache->logical_pos),0u)) {
 #ifdef _WIN32
-        DWORD count=0;const auto h=file_handle(f);success=(write?::WriteFile(h,data.data(),size,&count,nullptr) : ::ReadFile(h,data.data(),size,&count,nullptr))!=FALSE;
-        done=count;if(!success)q.set_error(::GetLastError());
+                DWORD count=0;
+                const auto h=file_handle(f);
+                success=(write ? ::WriteFile(h,data.data(),size,&count,nullptr)
+                               : ::ReadFile(h,data.data(),size,&count,nullptr))!=FALSE;
+                done=count;
+                if(!success)q.set_error(::GetLastError());
 #else
-        ssize_t count;do{count=write?::write(fileno(f.stream.get()),data.data(),size) : ::read(fileno(f.stream.get()),data.data(),size);}while(count<0 && errno==EINTR);
-        success=count>=0;if(success)done=U32(count);else q.set_error(file_error(errno));
+                ssize_t count;
+                do {
+                    count=write ? ::write(fileno(f.stream.get()),data.data(),size)
+                                : ::read(fileno(f.stream.get()),data.data(),size);
+                } while(count<0 && errno==EINTR);
+                success=count>=0;
+                if(success)done=U32(count);
+                else q.set_error(file_error(errno));
 #endif
+                if(success && cached_position)cache->logical_pos+=done;
+            }
+        }
         if(!write && done)q.memory.copy_in(pointer,std::span(data.data(),done));q.memory.store(transferred,done,32);return success?1:0;});
     kernel(p,"GetOverlappedResult",4,get_overlapped_result);
     kernel(p,"DeviceIoControl",8,file_device_metadata);

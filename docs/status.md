@@ -489,7 +489,10 @@ fixtures check fault ordering and the resulting x87 state. Opt-in API lock
 reports identify the initial holder when it can be attributed and record
 bounded latency distributions for waits and hold segments. The offline
 [report analyzer](../tools/summarize_api_lock.py) validates counts and
-reports percentile bounds. Actual BFBC2 contention and gameplay
+reports percentile bounds. Fast dispatch and nested callback reads share
+the same cached logical cursor across duplicate file handles. An authored
+fixture checked reads, relative seeks, and Win32 error handling across
+both paths. Actual BFBC2 contention and gameplay
 performance remain pending.
 
 Fast x87 arithmetic now keeps eligible signed-zero cases in the exact

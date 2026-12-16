@@ -407,6 +407,85 @@ void test_cached_file_seek(const std::filesystem::path& root) {
     CHECK(report.find("\"api\":\"kernel32.dll!ReadFile\",\"calls\":2,\"fast_calls\":2,")!=std::string::npos);
     CHECK(report.find("\"api\":\"kernel32.dll!SetFilePointerEx\",\"calls\":9,\"fast_calls\":9,")!=std::string::npos);
 }
+void test_mixed_file_cursor(const std::filesystem::path& root) {
+    constexpr wr::U32 entry=0x401000, width=8, callback_entry=entry+4*width;
+    constexpr wr::U32 file=0x402000, alias=0x402004, read=0x402008, seek=0x40200c, invoke=0x402010;
+    constexpr wr::U32 output=0x402018, transferred=0x402020;
+    constexpr wr::U32 untouched=0x12345678;
+    struct Operation {
+        wr::U32 thunk, handle;
+        std::int32_t amount;
+        wr::U32 expected_data;
+        bool success;
+    };
+    static constexpr Operation operations[]{
+        {read, file, 4, 0x44434241, true}, // Fast read leaves the host cursor at EOF.
+        {invoke, 0, 0, 1, true},
+        {read, file, 1, 'D', true},
+        {seek, file, 0, 4, true},
+        {read, alias, 1, 'E', true}, // Slow callback read through a duplicate handle.
+        {seek, alias, -2, 3, true},
+        {seek, alias, -4, untouched, false},
+    };
+    const auto fixture_step=[](wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&) {
+        if(cpu.eip<entry || cpu.eip>=entry+std::size(operations)*width)return false;
+        const auto index=(cpu.eip-entry)/width;
+        const auto& op=operations[index];
+        if((cpu.eip-entry)%width==4u) {
+            CHECK(cpu.r[wr::EAX]==(op.success?1u:0u));
+            if(op.thunk==read) {
+                CHECK(memory.load(transferred,32)==wr::U32(op.amount));
+                CHECK(memory.load(output,op.amount==1?8:32)==op.expected_data);
+            } else if(op.thunk==seek) {
+                CHECK(memory.load(output,32)==op.expected_data);
+                CHECK(memory.load(output+4,32)==(op.success?0u:untouched));
+                if(!op.success)CHECK(memory.load(cpu.fs_base+0x34,32)==131u);
+            }
+            if(index==3 || index==std::size(operations)-1) {
+                cpu.r[wr::EAX]=index==3?0u:1u;
+                cpu.eip=wr::pop(cpu,memory);
+            } else cpu.eip=entry+(index+1)*width;
+            return true;
+        }
+        if(op.thunk!=invoke) {
+            const auto handle=memory.load(op.handle,32);
+            memory.store(output,untouched,32);
+            memory.store(output+4,untouched,32);
+            const auto low=wr::U32(op.amount);
+            const auto high=op.amount<0?0xffffffffu:0u;
+            const std::array<wr::U32,5> args=op.thunk==read
+                ? std::array<wr::U32,5>{handle,output,low,transferred,0}
+                : std::array<wr::U32,5>{handle,low,high,output,1};
+            for(auto it=args.rbegin();it!=args.rend();++it)wr::push(cpu,memory,*it);
+        }
+        wr::push(cpu,memory,cpu.eip+4u);
+        cpu.eip=memory.load(op.thunk,32);
+        return true;
+    };
+    wr::ProcessOptions options;
+    options.data_root=root;
+    options.multithreaded=true;
+    options.play_mode=true;
+    options.profile_boundaries=true;
+    wr::Process process(fixture_step,options);
+    process.load(image());
+    const auto name=process.put_string("sample.bin");
+    const auto handle=call(process,"CreateFileA",{name,0x80000000u,1,0,3,0,0});
+    CHECK(handle!=0xffffffffu);
+    const auto self=call(process,"GetCurrentProcess");
+    CHECK(call(process,"DuplicateHandle",{self,handle,self,alias,0,0,2})==1);
+    process.register_api("fixture.dll","Invoke",0,[](wr::Process& p){return p.callback(callback_entry,{});});
+    process.memory.store(file,handle,32);
+    process.memory.store(read,process.resolve("kernel32.dll","ReadFile"),32);
+    process.memory.store(seek,process.resolve("kernel32.dll","SetFilePointerEx"),32);
+    process.memory.store(invoke,process.resolve("fixture.dll","Invoke"),32);
+    CHECK(process.run()==0);
+    const auto report=process.report();
+    CHECK(report.find("\"api\":\"kernel32.dll!ReadFile\",\"calls\":3,\"fast_calls\":2,")!=std::string::npos);
+    CHECK(report.find("\"api\":\"kernel32.dll!SetFilePointerEx\",\"calls\":3,\"fast_calls\":1,")!=std::string::npos);
+}
+
+
 template<class F> void fault(F&& f,wr::FaultKind kind){bool caught=false;try{f();}catch(const wr::GuestFault& e){caught=true;CHECK(e.kind==kind);}CHECK(caught);}
 }
 int main(){
@@ -2482,6 +2561,7 @@ try{
     auto path=std::filesystem::temp_directory_path()/("win2win-process-"+std::to_string(std::random_device{}())+"-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(path);{std::ofstream out(path/"sample.bin",std::ios::binary);out<<"ABCDEFGHIJ";}
     test_cached_file_seek(path);
+    test_mixed_file_cursor(path);
     wr::ProcessOptions file_options;file_options.data_root=path;wr::Process files(step,file_options);files.load(image());
     const auto filename=files.put_string("sample.bin"),file_buffer=files.allocate_bytes(128),count=files.allocate_bytes(4);
     {
