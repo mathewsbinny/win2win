@@ -476,6 +476,13 @@ of aliases in `llvm_register_runs.exact_body_aliases`. Aliases share a
 native address, so a host profiler can attribute identical bodies to the
 first symbol emitted in that shard.
 
+Add `--experimental-shared-retirement-tails` with
+`--function-lift --fast-codegen` to share the final retirement bookkeeping
+between a successful sequential group and its last ordinary instruction.
+An independent entry still checks and executes that instruction. Group
+success reaches the common tail after the group has checked its budget and
+run its effects.
+
 Fast function lifting can omit flag updates across a local branch when every
 path through the guarded region overwrites those flags before any read.
 The proof follows a bounded number of intervening instructions and

@@ -3575,6 +3575,31 @@ class Frontend(unittest.TestCase):
         group = ir.split('define i32 @wr_llvm_memory_run_L_401000(', 1)[1].split('\n}', 1)[0]
         self.assertEqual(re.findall(r'^\s*ret i32 ([1-9]\d*)$', group, re.MULTILINE), ['2'])
 
+    def test_shared_retirement_tails_are_opt_in_and_keep_the_guarded_fallback(self):
+        # INC EDX; MOV EAX,[ECX]; LEA EBX,[EDX+4]; RET.
+        image = make_pe(bytes.fromhex('42 8b01 8d5a04 c3'))
+        baseline = self.path / 'retire_before'
+        shared = self.path / 'retire_shared'
+        options = ('--function-lift', '--fast-codegen', '--experimental-llvm-register-runs',
+                   '--experimental-llvm-memory-moves')
+        error = self.invoke('project', image, shared, '--experimental-shared-retirement-tails', expected=1)
+        self.assertIn('--experimental-shared-retirement-tails requires --function-lift and --fast-codegen',
+                      error.stderr)
+        self.invoke('project', image, baseline, *options)
+        self.invoke('project', image, shared, *options, '--experimental-shared-retirement-tails')
+        before = (baseline / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        after = (shared / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertNotIn('retire_L_', before)
+        self.assertIn('s.eip=0x401006u;last_pc=0x401003u;completed+=3u;', before)
+        self.assertIn('s.eip=0x401006u;completed+=2u;goto retire_L_401003;', after)
+        self.assertIn('guard.before_deferred(0x401003u,', after)
+        self.assertEqual(after.count('retire_L_401003:'), 1)
+        self.assertRegex(after, r'\}\nretire_L_401003:\nlast_pc=0x401003u;'
+                         r'if\(\+\+completed==limit\)return;goto L_401006;')
+        for name in ('manifest.json', 'dispatch.cpp', 'llvm-backend-coverage.json',
+                     'llvm_register_runs.ll'):
+            self.assertEqual((shared / name).read_bytes(), (baseline / name).read_bytes())
+
     def test_llvm_memory_run_stops_at_a_store(self):
         # Two loads, a store, then another load. The store can modify that load.
         image = make_pe(bytes.fromhex('8b01 8b11 8910 8b19 c3'))

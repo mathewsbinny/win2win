@@ -396,6 +396,25 @@ instruction, and distinct read and write faults at one guest PC.
 All six BFBC2 and Bink graph pins matched, and all 22 Verification Mode
 tests passed.
 
+The opt-in `--experimental-shared-retirement-tails` option shares the
+retirement and successor code when a successful sequential group reaches
+the same tail as an ordinary instruction in its function. The pinned
+45,964-site sample shared 11,631 exits through 11,423 tails and emitted
+242,333 fewer C++ bytes. All 121 LLVM modules, the dispatcher, and coverage
+matched. With the same Clang/LLD runtime and cached LLVM objects, the linked
+executable shrank from 24,011,264 to 23,862,272 bytes. The reduction came
+from `.text`. Generated files matched the previous compiler byte for byte
+with the option omitted. The enabled and baseline runners matched Unicorn
+on 66 authored cases in both the hybrid LLVM and C++ builds, across grouped
+and one-instruction slices with prepaid and unprepaid entries.
+
+In an authored nested CRT initializer, the throwing and deferred
+software-memory paths matched the read fault, three retired instructions
+in the inner callback, guest registers and flags, and the remaining
+budget. Both attributed the failure to the inner API call at callback
+depth two. Hardware parity for this nested fixture remains unverified
+after the throwing baseline exited with Windows status `0xC0000005`.
+
 The existing Clang compact-code option reduced the sample executable to
 8,667,648 bytes. All 104 cached runtime objects and libraries matched.
 Warm rebuild times overlapped. The authored register loop took 51.52 ms

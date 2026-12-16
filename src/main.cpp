@@ -502,6 +502,10 @@ int main(int argc,char** argv) {
                 if(command!="project")throw std::runtime_error("--experimental-llvm-mixed-register-runs requires project");
                 project_options.llvm_mixed_register_runs=true;continue;
             }
+            if(arg=="--experimental-shared-retirement-tails"){
+                if(command!="project")throw std::runtime_error("--experimental-shared-retirement-tails requires project");
+                project_options.shared_retirement_tails=true;continue;
+            }
             if(arg=="--experimental-deferred-cpp-stack"){
                 if(command!="project")throw std::runtime_error("--experimental-deferred-cpp-stack requires project");
                 project_options.deferred_cpp_stack=true;continue;

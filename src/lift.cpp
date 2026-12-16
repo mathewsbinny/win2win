@@ -405,6 +405,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                   const EmitProjectOptions& project_options) {
     if(project_options.deferred_cpp_stack && (!project_options.function_lift || !project_options.fast_codegen))
         throw std::runtime_error("--experimental-deferred-cpp-stack requires --function-lift and --fast-codegen");
+    if(project_options.shared_retirement_tails && (!project_options.function_lift || !project_options.fast_codegen))
+        throw std::runtime_error("--experimental-shared-retirement-tails requires --function-lift and --fast-codegen");
     if(project_options.llvm_exact_aliases && !project_options.llvm_register_runs)
         throw std::runtime_error("--experimental-llvm-exact-aliases requires --experimental-llvm-register-runs");
     if(project_options.llvm_mixed_register_runs && !project_options.llvm_register_runs)
@@ -819,7 +821,18 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     const auto begin_group=[](std::ostream& out,std::size_t count) {
         out<<"if(guard.region_current() && completed+"<<count<<"u<=limit && budget>="<<(count-1)<<"u){budget-="<<(count-1)<<"u;\n";
     };
-    const auto end_group=[&](std::ostream& out,const PageInsn& last,std::size_t count,const auto& contains) {
+    const auto retirement_label=[&](Address pc){return "retire_"+label_name(pc);};
+    const auto end_group=[&](std::ostream& out,const PageInsn& last,std::size_t count,const auto& contains,
+                             std::set<Address>* pending_tails) {
+        // An ordinary entry must still guard and execute its own instruction.
+        // Only a successful group can jump directly to that instruction's retirement.
+        if(pending_tails && last.flow==Flow::normal && !last.condition && !last.unsupported && contains(last.next)) {
+            pending_tails->insert(last.pc);
+            out<<"s.eip="<<number(last.next)<<';';
+            if(count>1u)out<<"completed+="<<count-1u<<"u;";
+            out<<"goto "<<retirement_label(last.pc)<<";}\n";
+            return;
+        }
         out<<"s.eip="<<number(last.next)<<";last_pc="<<number(last.pc)<<";completed+="<<count<<"u;"
            <<"if(completed==limit)return;"<<(contains(last.next)?"goto "+label_name(last.next)+";":"return;")<<"}\n";
     };
@@ -930,7 +943,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         return true;
     };
     const auto emit_straight_run=[&](std::ostream& out,std::size_t begin,std::size_t size,
-                                      const auto& instruction_at,const auto& contains) {
+                                      const auto& instruction_at,const auto& contains,
+                                      std::set<Address>* pending_tails) {
         const auto& first=instruction_at(begin);
         if(!is_nonfaulting_straight(first))return;
         if(begin>0 && !graph.blocks.contains(first.pc)) {
@@ -969,7 +983,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             else out<<instruction_at(n).effects;
         }
         if(has_llvm)out<<"#endif\n";
-        end_group(out,instruction_at(end-1),count,contains);
+        end_group(out,instruction_at(end-1),count,contains,pending_tails);
     };
     const auto emit_branch_destinations=[&](std::ostream& out,Address taken,Address fallthrough,
                                            const auto& contains) {
@@ -1159,7 +1173,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     };
     const auto direct_call_tail=[&label_name](Address pc) {return "call_tail_"+label_name(pc);};
     const auto emit_llvm_memory_run=[&](std::ostream& out,std::size_t begin,std::size_t size,
-                                        const auto& instruction_at,const auto& contains,std::string_view outside_slice) {
+                                        const auto& instruction_at,const auto& contains,std::string_view outside_slice,
+                                        std::set<Address>* pending_tails) {
         const auto& first=instruction_at(begin);
         if(!project_options.llvm_memory_moves || llvm_memory_group_sites.contains(first.pc))return;
         std::array<const Instruction*,8> instructions{};
@@ -1270,7 +1285,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         } else if(emission->exit==MemoryRunExit::direct_call) {
             out<<"s.eip="<<number(*last.target)<<";last_pc="<<number(last.pc)<<";completed+="<<count
                <<"u;if(completed==limit)return;goto "<<direct_call_tail(last.pc)<<";}\n";
-        } else end_group(out,last,count,contains);
+        } else end_group(out,last,count,contains,pending_tails);
         out<<"#endif\n";
     };
     const auto emit_llvm_memory_move=[&](std::ostream& out,const PageInsn& pi) {
@@ -1324,14 +1339,21 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         emit_fallthrough(out,pi);
         return true;
     };
-    const auto emit_case_effects=[&](std::ostream& out,const PageInsn& pi) {
+    const auto emit_case_effects=[&](std::ostream& out,const PageInsn& pi,bool publish_last_pc=true) {
         const bool has_llvm=emit_llvm_memory_move(out,pi);
         if(!emit_deferred_move(out,pi))emit_body(out,pi);
         if(has_llvm)out<<"#endif\n";
-        out<<"last_pc="<<number(pi.pc)<<";";
+        if(publish_last_pc)out<<"last_pc="<<number(pi.pc)<<";";
     };
-    const auto emit_fixed_successor=[&](std::ostream& out,const PageInsn& pi,Address target,const auto& contains) {
-        emit_case_effects(out,pi);
+    const auto emit_fixed_successor=[&](std::ostream& out,const PageInsn& pi,Address target,
+                                        const auto& contains,bool shared_retirement=false) {
+        if(shared_retirement) {
+            // Put fallback declarations in an inner scope. Grouped execution
+            // enters the common tail only after that scope has ended.
+            out<<"{\n";
+            emit_case_effects(out,pi,false);
+            out<<"}\n"<<retirement_label(pi.pc)<<":\nlast_pc="<<number(pi.pc)<<';';
+        } else emit_case_effects(out,pi);
         if(contains(target))out<<"if(++completed==limit)return;goto "<<label_name(target)<<"; }\n";
         else out<<"++completed;return; }\n";
     };
@@ -1356,6 +1378,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         const std::set<Address>& local_labels;
         std::vector<GuestCase>& guest_cases;
         bool without_switch{};
+        std::set<Address>* pending_retirement_tails{};
     };
     const auto emit_instruction_case=[&](std::ostream& out,const SliceCases& slice,
                                          std::size_t index,std::size_t size,std::size_t record,
@@ -1364,15 +1387,16 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         if(project_options.guest_symbols)
             slice.guest_cases.push_back({pi.pc,slice.host_symbol,std::size_t(out.tellp())});
         emit_case_header(out,pi.pc,index,slice.byte_table,record,slice.local_labels.contains(pi.pc),slice.without_switch);
-        emit_llvm_memory_run(out,index,size,instruction_at,contains,outside_slice);
+        emit_llvm_memory_run(out,index,size,instruction_at,contains,outside_slice,slice.pending_retirement_tails);
         emit_cross_block_flags(out,index,size,instruction_at,contains);
-        emit_straight_run(out,index,size,instruction_at,contains);
+        emit_straight_run(out,index,size,instruction_at,contains,slice.pending_retirement_tails);
         if(pi.unsupported)return false;
         if(pi.condition)
             emit_conditional_branch(out,pi,contains);
-        else if(pi.flow==Flow::normal)
-            emit_fixed_successor(out,pi,pi.next,contains);
-        else if(pi.flow==Flow::jump && pi.target)
+        else if(pi.flow==Flow::normal) {
+            const bool shared=slice.pending_retirement_tails && slice.pending_retirement_tails->erase(pi.pc)!=0;
+            emit_fixed_successor(out,pi,pi.next,contains,shared);
+        } else if(pi.flow==Flow::jump && pi.target)
             emit_fixed_successor(out,pi,*pi.target,contains);
         else return false;
         return true;
@@ -1699,7 +1723,9 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                                 project_options.fast_codegen,packed_guards,linear_resume,
                                 status_only_functions.contains(ea));
                 const auto outside_slice="s.eip<"+number(ea)+" || s.eip>"+number(vec.back()->pc);
-                const SliceCases cases{byte_table,host_symbol,goto_targets,guest_cases,without_switch};
+                std::set<Address> pending_retirement_tails;
+                const SliceCases cases{byte_table,host_symbol,goto_targets,guest_cases,without_switch,
+                                       project_options.shared_retirement_tails?&pending_retirement_tails:nullptr};
                 const auto complete_direct_call=[&](std::ostream& out,const PageInsn& call) {
                     if(in_fn(*call.target)) {
                         out<<"goto "<<label_name(*call.target)<<"; }\n";
@@ -1741,6 +1767,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                         emit_unhandled_case(src,pi,outside_slice);
                     }
                 }
+                if(!pending_retirement_tails.empty())
+                    throw std::logic_error("missing shared retirement tail for a grouped instruction");
                 if(status_only_functions.contains(ea)) {
                     src<<(without_switch?"}\n":"default:return;\n}}\n")
                        <<"}();\n"
