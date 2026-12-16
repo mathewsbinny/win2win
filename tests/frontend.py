@@ -588,6 +588,40 @@ class Frontend(unittest.TestCase):
         partial = self.path / 'partial'
         self.invoke('graph-export', image, partial, '--max-instructions', '1', expected=1)
         self.assertFalse(partial.exists())
+
+        full_names = (*names, 'graph-manifest.json', 'ingress.u32le', 'ingress-provenance.u32le')
+        pins.write_text(json.dumps({
+            'directory': reference.name,
+            'sha256': {name: hashlib.sha256((reference / name).read_bytes()).hexdigest() for name in full_names},
+        }), encoding='utf-8')
+        report = verify(candidate)
+        self.assertEqual(report.returncode, 0, report.stderr)
+        result = json.loads(report.stdout)
+        self.assertTrue(result['full_graph_pins'])
+        self.assertTrue(result['manifest_file']['matches'])
+        self.assertEqual(set(result['streams']), set(full_names) - {'graph-manifest.json'})
+
+        # A self-consistent ingress-only difference still fails the pin check.
+        path = candidate / 'ingress.u32le'
+        earlier = path.read_bytes()
+        ingress_with_extra_boundary = earlier + struct.pack('<I', 0x401100)
+        path.write_bytes(ingress_with_extra_boundary)
+        manifest_path = candidate / 'graph-manifest.json'
+        manifest['ingress']['records'] += 1
+        manifest['ingress']['sha256'] = hashlib.sha256(ingress_with_extra_boundary).hexdigest()
+        manifest_path.write_text(json.dumps(manifest), encoding='utf-8')
+        report = verify(candidate)
+        self.assertEqual(report.returncode, 3, report.stderr)
+        result = json.loads(report.stdout)
+        self.assertEqual(result['manifest_mismatches'], ['ingress'])
+        self.assertEqual(result['streams']['ingress.u32le']['added_sample'], [[0x401100]])
+        self.assertTrue(result['streams']['pcs.u32le']['matches'])
+        self.assertFalse(result['manifest_file']['matches'])
+        path.write_bytes(earlier)
+        report = verify(candidate)
+        self.assertEqual(report.returncode, 2, report.stderr)
+        self.assertIn('ingress stream disagrees with its manifest', report.stderr)
+
         missing = self.path / 'missing'
         self.invoke('graph-export', image, missing, '--seed', '0x400000', expected=1)
         self.assertFalse(missing.exists())

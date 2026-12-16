@@ -297,4 +297,18 @@ python -B "$tools/summarize_startup_coverage.py" --cpp-manifest $slotTable --che
 Pass `--previous-checkpoint`, `--ordered-batch DIRECTORY MANIFEST`, and
 `--diff OUTPUT` to compare promotions. The diff checks ordering, original
 slot targets, graph pins, and the hashes of the receipts used in promotion.
+
+For an explicit comparison against a pinned graph export, pass the pins
+JSON and the newly exported directory.
+
+```powershell
+python -B tools/source-reconstruction/verify_graph_export.py full-graph-pins.json fresh-graph
+```
+
+Use a `directory` field pointing to the reference export and a `sha256`
+object keyed by `graph-manifest.json`, `pcs.u32le`, `edges.u32le`,
+`switches.u32le`, `ingress.u32le`, and `ingress-provenance.u32le`.
+Take those digests from the accepted reference. Full verification checks
+the manifest bytes, all five streams, and the ingress metadata. Older
+three-stream pins still work and report `full_graph_pins: false`.
 Ordered prefix coverage and independent behavior coverage are reported separately.
