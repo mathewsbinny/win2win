@@ -144,6 +144,24 @@ allocated and released by VC80. Repeat `--seed` with specific values to
 supply results for an offline replay. The original game is read as a PE
 file and its entry point stays unexecuted.
 
+## Verify the BFBC2 registration formatter
+
+Run the bounded reconstruction from an **x86** MSVC developer shell. Use
+the pinned BFBC2 image, the six-file graph, and the prior cold-registration
+checkpoint directory. That directory includes
+`reconstructed-registration-return.asm`, `summary.json`, and its joined
+contracts and comparison reports.
+
+```powershell
+python -B tools/source-reconstruction/verify_bfbc2_registration_format.py --original $game --prior $checkpoint --graph $graph --out build/bfbc2-registration-format
+```
+
+The driver creates a local linked fixture and builds the readable formatter
+probe. Five controlled clock cases compare exact executed bytes, writes,
+the format result and clock state, the insertion arguments, and the last
+witnessed TLS value. The stage ends before the first insertion lock
+acquisition. The original game remains offline throughout the verification.
+
 ## Recover and build simple leaves
 
 Install `pefile` in the Python environment. Run the following commands from the repository root in an MSVC x86 developer shell. Set `$game` to your original PE and `$replay` to a new scratch directory.

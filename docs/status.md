@@ -131,7 +131,7 @@ for storage, linked-size, and runtime measurements.
 The [reconstruction roadmap](reconstruction-roadmap.md) lists the implementation
 tasks and acceptance gates for readable C++, standalone Win32, and native ports.
 
-The separate 98,358-row x86 source index has **14,246 byte-verified function
+The separate 98,358-row x86 source index has **14,247 byte-verified function
 bodies**. A bounded BFBC2 startup checkpoint verified behavior for **2,989 of
 2,989 non-null C++ initializer slots** in order. The standalone x86 menu,
 playable level, and whole-game PE identity remain separate open milestones.
@@ -204,7 +204,22 @@ boundaries and 1,140 graph edges. All six graph hashes and all 22
 Verification Mode tests passed. Three fully witnessed exact bodies
 entered the ledger. Three other bodies linked exactly and retain
 unexecuted paths. Replay stops at `0x004fe15d` before its call to
-`0x004eec00`. Formatting and insertion remain open.
+`0x004eec00`. That batch left formatting and insertion open.
+
+The registration formatter now reaches the insertion lock handoff at
+`0x004fc69d` to `0x00508f50`. Five offline cases cover the cold advance,
+same-tick and backward-clock retries, and restored clock state with
+equal or earlier readings. Each produced the same 16-byte record in the
+original, exact Win32 replay, and readable C++ probe. The same source
+compiled as native x64 and matched those records. The original and rebuilt
+replays matched 100–128 additional instruction steps, 314–429 exact
+executed bytes, and 35–45 ordered writes per vector. They preserved 1,283
+required pinned boundaries and 1,267 edges across the vectors and restored
+the previously witnessed TLS slot 7 value before entering the lock.
+The 99-byte formatter earned a ledger entry. The clock and insertion
+bodies also linked exactly and retain unexecuted paths. All six graph
+hashes and all 22 Verification Mode tests passed.
+See [the registration formatter verifier](../tools/source-reconstruction/README.md#verify-the-bfbc2-registration-formatter).
 
 The consolidated source comparison gate accepted the authored Win32
 fixture and the bounded BFBC2 resource constructor with ten matched
