@@ -3744,6 +3744,41 @@ class Frontend(unittest.TestCase):
         self.assertEqual(re.findall(r'^\s*ret i32 ([1-9]\d*)$', group, re.MULTILINE), ['1', '2', '3'])
         self.assertIn('define i32 @wr_llvm_move_L_401006', ir)
 
+    def test_llvm_register_terminal_jcc_keeps_flags_and_side_entry(self):
+        # MOV ECX, EAX; CMP ECX, -1; JL, with the flags live on both paths.
+        code = bytes.fromhex('8bc8 83f9ff 7c06 b804000000 c3 b805000000 c3')
+        # TEST AH, AH; JB gets an independent entry and must stay separately dispatched.
+        code = code.ljust(0x20, b'\xcc') + bytes.fromhex('84e4 7206 b806000000 c3 b807000000 c3')
+        # TEST EAX, EAX; JNP consumes parity without changing the other flags.
+        code = code.ljust(0x40, b'\xcc') + bytes.fromhex('85c0 7b06 b808000000 c3 b809000000 c3')
+        image = make_pe(code)
+        base, candidate = self.path / 'register_jcc_base', self.path / 'register_jcc_candidate'
+        flags = ('--entry-only', '--function-lift', '--fast-codegen',
+                 '--seed', '0x401020', '--seed', '0x401022', '--seed', '0x401040')
+        option = '--experimental-llvm-terminal-register-jcc'
+        error = self.invoke('project', image, candidate, *flags, option, expected=1)
+        self.assertIn(f'{option} requires --experimental-llvm-register-runs', error.stderr)
+        flags = (*flags, '--experimental-llvm-register-runs')
+        self.invoke('project', image, base, *flags)
+        self.invoke('project', image, candidate, *flags, option)
+        base_manifest = json.loads((base / 'manifest.json').read_bytes())
+        manifest = json.loads((candidate / 'manifest.json').read_bytes())
+        self.assertNotIn('terminal_register_jcc', base_manifest['llvm_register_runs'])
+        self.assertEqual(manifest['llvm_register_runs']['terminal_register_jcc'], 2)
+        self.assertEqual(manifest['instruction_map_sha256'], base_manifest['instruction_map_sha256'])
+        self.assertEqual((candidate / 'dispatch.cpp').read_bytes(), (base / 'dispatch.cpp').read_bytes())
+        ir = (candidate / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertIn('define i32 @wr_llvm_register_jcc_L_401000', ir)
+        self.assertNotIn('@wr_llvm_run_L_401000', ir)
+        self.assertNotIn('@wr_llvm_register_jcc_L_401020', ir)
+        self.assertIn('define i32 @wr_llvm_register_jcc_L_401040', ir)
+        self.assertRegex(ir, r'zext i1 %v\d+ to i32')
+        self.assertRegex(ir, r'store i32 %v\d+, ptr %flags')
+        self.assertRegex(ir, r'store i32 %v\d+, ptr %defined')
+        cpp = (candidate / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('completed+3u<=limit && budget>=2u', cpp)
+        self.assertIn('case 0x401005u:', cpp)
+
     def test_experimental_llvm_register_run_keeps_step_fallback(self):
         image = make_pe(bytes.fromhex('b801000000 83c002 83e801 c3'))
         project = self.path / 'llvm_runs'

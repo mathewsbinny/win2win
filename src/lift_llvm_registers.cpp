@@ -858,6 +858,25 @@ std::optional<RegisterRunEmission> emit_register_prefix(std::string_view symbol,
         std::move(run).function(ReturnType::none,symbol,register_parameters,true),count};
 }
 
+std::optional<Emission> emit_register_branch(std::string_view symbol,
+                                             std::span<const Instruction* const> instructions,
+                                             const lift_instruction::BranchCondition& branch) {
+    const auto test=terminal_branch_test(branch);
+    if(!test || instructions.empty())return std::nullopt;
+    const auto mnemonic=instructions.back()->decoded.mnemonic;
+    if(mnemonic!=ZYDIS_MNEMONIC_CMP && mnemonic!=ZYDIS_MNEMONIC_TEST)return std::nullopt;
+
+    Run run;
+    for(const auto* instruction:instructions) {
+        const auto lowered=lift_instruction::lower(*instruction,false);
+        if(lowered.may_fault || lowered.needs_full_cpu || !run.append_register_instruction(lowered))
+            return std::nullopt;
+    }
+    const auto taken=run.value("zext i1 "+run.test_flags(*test)+" to i32");
+    run.finish({},"i32 "+taken);
+    return std::move(run).function(ReturnType::i32,symbol,register_parameters,true);
+}
+
 std::optional<Emission> emit_branch(std::string_view symbol,const Instruction& compare,
                                        const lift_instruction::BranchCondition& branch,
                                        std::span<const Instruction* const> taken,

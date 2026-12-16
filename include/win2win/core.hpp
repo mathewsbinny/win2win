@@ -158,6 +158,7 @@ struct EmitProjectOptions {
     bool shared_retirement_tails{false};
     bool llvm_terminal_jumps{false};
     bool llvm_fold_defined_null{false};
+    bool llvm_terminal_register_jcc{false};
 };
 std::string coverage_json(const Graph& graph,std::span<const CoverageImage> images={});
 void emit_project(const Image& image,const Graph& graph,const std::filesystem::path& output,bool partial=false,

@@ -444,6 +444,20 @@ to 23,857,664 bytes. The two builds rebuilt the same two C++ objects and
 two LLVM objects before linking. The measured virtual `.text` size fell
 by 80 bytes.
 
+The opt-in `--experimental-llvm-terminal-register-jcc` option added 1,389
+unique LLVM sites to the 45,964-site BFBC2 and Bink sample, reaching
+35,621. That includes 517 new `CMP` or `TEST` sites and 872 conditional
+branches. LLVM computes the branch decision and commits guest flags
+before the C++ wrapper publishes the successor PC. The instruction map,
+dispatcher and all generated files with the option off matched.
+
+The baseline LLVM, candidate C++, and candidate LLVM runners matched 65
+authored cases with diagnostic flag tracking enabled and again with it
+disabled. Those cases include overflow, parity, entry at the branch,
+slice exits and partial budgets. The authored LLVM executable grew by
+512 bytes in both tracking modes. On the pinned sample, generated C++,
+headers and IR grew by 884,483 bytes. The option remains experimental.
+
 In an authored nested CRT initializer, the throwing and deferred
 software-memory paths matched the read fault, three retired instructions
 in the inner callback, guest registers and flags, and the remaining

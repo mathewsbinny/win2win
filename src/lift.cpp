@@ -419,6 +419,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         throw std::runtime_error("--experimental-llvm-terminal-returns requires --experimental-llvm-memory-moves");
     if(project_options.llvm_terminal_jcc && !project_options.llvm_memory_moves)
         throw std::runtime_error("--experimental-llvm-terminal-jcc requires --experimental-llvm-memory-moves");
+    if(project_options.llvm_terminal_register_jcc && !project_options.llvm_register_runs)
+        throw std::runtime_error("--experimental-llvm-terminal-register-jcc requires --experimental-llvm-register-runs");
     if(project_options.llvm_terminal_jumps && !project_options.llvm_memory_moves)
         throw std::runtime_error("--experimental-llvm-terminal-jumps requires --experimental-llvm-memory-moves");
     if(project_options.llvm_memory_moves && !project_options.llvm_register_runs)
@@ -858,6 +860,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     std::size_t llvm_sse_memory_moves=0,llvm_packed_sse_memory_moves=0,llvm_unaligned_sse_memory_moves=0;
     std::size_t llvm_memory_groups=0,llvm_mixed_memory_groups=0,llvm_cross_block_memory_groups=0;
     std::size_t llvm_terminal_returns=0,llvm_terminal_jcc=0,llvm_terminal_calls=0,llvm_terminal_jumps=0;
+    std::size_t llvm_terminal_register_jcc=0;
     std::size_t llvm_scalar_memory_alu=0,llvm_scalar_memory_alu_writes=0,llvm_narrow_memory_alu_groups=0,llvm_stack_ops=0;
     std::set<Address> llvm_memory_group_sites;
     std::vector<Address> llvm_instruction_sites;
@@ -946,9 +949,48 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\n"<<body.view()<<"#else\n";
         return true;
     };
+    const auto emit_branch_destinations=[&](std::ostream& out,Address taken,Address fallthrough,
+                                           const auto& contains) {
+        out<<"if(taken){"<<(contains(taken)?"goto "+label_name(taken)+";":"return;")
+           <<"}else{"<<(contains(fallthrough)?"goto "+label_name(fallthrough)+";":"return;")<<"}\n}\n";
+    };
+    const auto emit_llvm_terminal_register_jcc=[&](std::ostream& out,std::size_t begin,
+                                                      std::size_t end,const auto& instruction_at,
+                                                      const auto& contains) {
+        const auto& last=instruction_at(end-1);
+        const auto& branch=instruction_at(end);
+        if(branch.pc!=last.next || !branch.condition || !branch.target || !is_nonfaulting(branch) ||
+           graph.blocks.contains(branch.pc) || llvm_memory_group_sites.contains(branch.pc) ||
+           llvm_memory_group_sites.contains(last.pc))return false;
+
+        std::array<const Instruction*,16> prefix{};
+        for(auto n=begin;n<end;++n)prefix[n-begin]=&graph.instructions.at(instruction_at(n).pc);
+        const auto instructions=std::span(prefix).first(end-begin);
+        const auto symbol="wr_llvm_register_jcc_"+label_name(instructions.front()->address);
+        auto ir=lift_llvm_registers::emit_register_branch(symbol,instructions,*branch.condition);
+        if(!ir)return false;
+
+        llvm_register_runs.push_back(std::move(ir->definition));
+        ++llvm_terminal_register_jcc;
+        for(const auto* instruction:instructions)llvm_instruction_sites.push_back(instruction->address);
+        llvm_instruction_sites.push_back(branch.pc);
+        llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol<<"(wr::U32*,wr::U32*,wr::U32*"
+                                  <<xmm_parameter(ir->uses_xmm)<<");\n";
+        out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\n";
+        const auto count=instructions.size()+1u;
+        begin_group(out,count);
+        out<<"const bool taken="<<symbol<<"(s.r.data(),&s.flags,wr::track_defined_flags?&s.defined_flags:nullptr"
+           <<xmm_argument(ir->uses_xmm)<<")!=0;"
+           <<"s.eip=taken?"<<number(*branch.target)<<':'<<number(branch.next)<<';'
+           <<"last_pc="<<number(branch.pc)<<";completed+="<<count<<"u;if(completed==limit)return;";
+        emit_branch_destinations(out,*branch.target,branch.next,contains);
+        out<<"#endif\n";
+        return true;
+    };
+
     const auto emit_straight_run=[&](std::ostream& out,std::size_t begin,std::size_t size,
                                       const auto& instruction_at,const auto& contains,
-                                      std::set<Address>* pending_tails) {
+                                      std::set<Address>* pending_tails,bool cross_block_group) {
         const auto& first=instruction_at(begin);
         if(!is_nonfaulting_straight(first))return;
         if(begin>0 && !graph.blocks.contains(first.pc)) {
@@ -964,9 +1006,11 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             ++end;
         }
         const auto count=end-begin;
+        const bool terminal_jcc=project_options.llvm_terminal_register_jcc && !cross_block_group &&
+            count<16u && end<size && emit_llvm_terminal_register_jcc(out,begin,end,instruction_at,contains);
         if(count<2u)return;
         begin_group(out,count);
-        const bool has_llvm=emit_llvm_register_run(out,begin,end,instruction_at);
+        const bool has_llvm=!terminal_jcc && emit_llvm_register_run(out,begin,end,instruction_at);
         // The last instruction's state is observable even if the next block
         // overwrites it. Elide only flags killed inside the verified group.
         std::array<std::optional<std::string>,16> flag_free;
@@ -988,11 +1032,6 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         }
         if(has_llvm)out<<"#endif\n";
         end_group(out,instruction_at(end-1),count,contains,pending_tails);
-    };
-    const auto emit_branch_destinations=[&](std::ostream& out,Address taken,Address fallthrough,
-                                           const auto& contains) {
-        out<<"if(taken){"<<(contains(taken)?"goto "+label_name(taken)+";":"return;")
-           <<"}else{"<<(contains(fallthrough)?"goto "+label_name(fallthrough)+";":"return;")<<"}\n}\n";
     };
     // Bound both the longest path and total emitted code. Any path that can
     // leave the slice or read unmaterialized flags invalidates the whole proof.
@@ -1123,30 +1162,30 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                                            const auto& instruction_at,const auto& contains) {
         const auto& first=instruction_at(index);
         if(!project_options.function_lift || !project_options.fast_codegen ||
-           !is_nonfaulting_straight(first) || index+1==size)return;
+           !is_nonfaulting_straight(first) || index+1==size)return false;
         const auto& inst=graph.instructions.at(first.pc);
         const auto affected=overwritten_status_flags(inst);
-        if(!affected)return;
+        if(!affected)return false;
         const auto effects=omit_status_flags(inst);
-        if(!effects)return;
+        if(!effects)return false;
         const auto& branch=instruction_at(index+1);
         if(branch.pc!=first.next || !branch.condition) {
             const auto path=find_preferred_flag_overwrite(first.next,size,instruction_at,contains,affected,true);
-            if(!path)return;
+            if(!path)return false;
             ++cross_block_flag_groups;
             out<<"if(guard.region_current() && completed+"<<path->longest+1
                <<"u<=limit && budget>="<<path->longest<<"u){\n";
             out<<*effects<<'\n';
             emit_flag_overwrite_path(emit_flag_overwrite_path,out,*path,contains,1);
             out<<"}\n";
-            return;
+            return true;
         }
-        if(!branch.target || !is_nonfaulting(branch))return;
+        if(!branch.target || !is_nonfaulting(branch))return false;
         const auto comparison=compare_predicate(inst,*branch.condition);
-        if(!comparison && affected.may_read(read_status_flags(graph.instructions.at(branch.pc))))return;
+        if(!comparison && affected.may_read(read_status_flags(graph.instructions.at(branch.pc))))return false;
         const auto taken=find_preferred_flag_overwrite(*branch.target,size,instruction_at,contains,affected,false);
         const auto fallthrough=find_preferred_flag_overwrite(branch.next,size,instruction_at,contains,affected,false);
-        if(!taken || !fallthrough)return;
+        if(!taken || !fallthrough)return false;
         ++cross_block_flag_groups;
         const auto max_path=std::max(taken->longest,fallthrough->longest);
         out<<"if(guard.region_current() && completed+"<<max_path+2<<"u<=limit && budget>="<<max_path+1<<"u){\n";
@@ -1165,6 +1204,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         out<<"}else{";
         emit_flag_overwrite_path(emit_flag_overwrite_path,out,*fallthrough,contains,2,has_llvm);
         out<<"}}\n";
+        return true;
     };
     const auto emit_conditional_branch=[&](std::ostream& out,const PageInsn& pi,const auto& contains) {
         if(pi.observes_entry)
@@ -1398,8 +1438,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             slice.guest_cases.push_back({pi.pc,slice.host_symbol,std::size_t(out.tellp())});
         emit_case_header(out,pi.pc,index,slice.byte_table,record,slice.local_labels.contains(pi.pc),slice.without_switch);
         emit_llvm_memory_run(out,index,size,instruction_at,contains,outside_slice,slice.pending_retirement_tails);
-        emit_cross_block_flags(out,index,size,instruction_at,contains);
-        emit_straight_run(out,index,size,instruction_at,contains,slice.pending_retirement_tails);
+        const bool cross_block_group=emit_cross_block_flags(out,index,size,instruction_at,contains);
+        emit_straight_run(out,index,size,instruction_at,contains,slice.pending_retirement_tails,cross_block_group);
         if(pi.unsupported)return false;
         if(pi.condition)
             emit_conditional_branch(out,pi,contains);
@@ -2348,6 +2388,8 @@ endif()
             manifest<<",\"terminal_jcc\":"<<llvm_terminal_jcc;
         if(project_options.llvm_terminal_jumps)
             manifest<<",\"terminal_jumps\":"<<llvm_terminal_jumps;
+        if(project_options.llvm_terminal_register_jcc)
+            manifest<<",\"terminal_register_jcc\":"<<llvm_terminal_register_jcc;
         if(project_options.llvm_exact_aliases)
             manifest<<",\"exact_body_aliases\":"<<llvm_exact_alias_count;
         manifest<<",\"instruction_sites\":"
