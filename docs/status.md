@@ -1040,6 +1040,14 @@ A fresh local transfer verified producer `bc9e775` with standalone
 consumer `8b95d50`. Both receipts bound the same analyzer. The native
 fixture matched all six graph files and the whole PE across 20 launches.
 
+A second local ZIP transfer verified producer `f403f29` and standalone
+consumer `8b95d50` using independent receipt and analyzer hashes. The
+portable fixture accounted for both entries and all four boundaries.
+The native fixture matched 47 function bodies, the relocation control,
+all six graph files, the whole PE, and 20 fresh launches. The resumed
+replay matched the full replay across 450,035 instructions and
+rejected both mismatched and corrupt checkpoints.
+
 The Win32 reconstruction batch now verifies the observed resource-loader path
 up to its first allocator call. Two offline replays each matched 162,420
 archived trace records. The linked fixture matched the original across the 11
@@ -1198,6 +1206,20 @@ checked 267 pinned instruction boundaries and 264 edge records, and
 passed all 22 Verification Mode tests. Three complete linked bodies
 matched byte for byte with zero base relocations. The earlier replay
 supplies the enclosing allocator's entry through owner initialization.
+
+The successful allocation path now executes both enclosing returns,
+from `0x00420c14` through `0x00420ee7` back to the resource loader at
+`0x004ba0f6`. The prior stack capture ended before the saved ESI and
+outer return address. The pinned push and call, together with two
+matching prior call observations, recover those two words. The linked
+fixture matched all 12 bytes of the eight newly executed instructions
+with zero base relocations and no additional writes. The joined replay
+matched 122,379 executed bytes and 10,214 ordered writes, including the
+returned pointer and restored stack and ESI. The automated batch checked
+279 pinned boundaries and 272 static edge records with all six graph
+pins preserved. The alternate allocation branch, the loader's next
+call at `0x004ba10f`, whole-PE identity, and standalone gameplay remain
+open.
 
 The fixed-address byte-load cohort adds nine byte-exact bodies. Its
 independent checks matched 27 native fixture runs, 27 paired offline
