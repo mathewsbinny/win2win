@@ -12,12 +12,14 @@ on:
       - 'tests/fixtures.py'
       - 'tests/reconstruction_contracts.py'
       - 'tests/reconstruction_handoff.py'
+      - 'tests/reconstruction_producer.py'
       - 'third_party/zydis'
       - 'tools/build_function_index.py'
       - 'tools/package_reconstruction_handoff.py'
       - 'tools/audit_trace_edges.py'
       - 'tools/compile_trace_profile.py'
       - 'tools/generate_import_catalog.cpp'
+      - 'tools/graph_export_verification.py'
       - 'tools/semantic_rtti.py'
       - 'tools/source-reconstruction/**'
   pull_request:
@@ -31,12 +33,14 @@ on:
       - 'tests/fixtures.py'
       - 'tests/reconstruction_contracts.py'
       - 'tests/reconstruction_handoff.py'
+      - 'tests/reconstruction_producer.py'
       - 'third_party/zydis'
       - 'tools/build_function_index.py'
       - 'tools/package_reconstruction_handoff.py'
       - 'tools/audit_trace_edges.py'
       - 'tools/compile_trace_profile.py'
       - 'tools/generate_import_catalog.cpp'
+      - 'tools/graph_export_verification.py'
       - 'tools/semantic_rtti.py'
       - 'tools/source-reconstruction/**'
   workflow_dispatch:
@@ -76,7 +80,8 @@ jobs:
         run: >-
           python -B tests/reconstruction_handoff.py --tool build/win2win.exe
           --original build/win32-matching-pe/original/fixture.exe
-          --rebuilt build/win32-matching-pe/rebuilt/fixture.exe --out build/win32-handoff
+          --rebuilt build/win32-matching-pe/rebuilt/fixture.exe
+          --consumer-tools tools/source-reconstruction --out build/win32-handoff
       - name: Verify persisted Win32 replay
         run: python -B tools/source-reconstruction/verify_replay_checkpoint.py --out build/win32-replay-checkpoint
       - uses: actions/upload-artifact@v6

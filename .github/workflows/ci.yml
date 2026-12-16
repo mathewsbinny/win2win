@@ -42,7 +42,7 @@ jobs:
         run: cmake --build build --parallel 2
       - name: Verify the reconstruction handoff producer
         run: >-
-          python -B tests/reconstruction_handoff.py --producer-only
+          python -B tests/reconstruction_producer.py
           --tool build/win2win.exe --out build/win32-handoff-producer
           --producer-revision "$env:GITHUB_SHA" --bind-producer-analyzer
       - name: Publish the authored reconstruction fixture

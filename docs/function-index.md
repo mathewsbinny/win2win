@@ -59,13 +59,17 @@ bound to a module must use the same preferred address as its graph record.
 Run the core producer gate with an authored PE32 fixture:
 
 ```sh
-python -B tests/reconstruction_handoff.py --producer-only \
+python -B tests/reconstruction_producer.py \
   --tool build/win2win.exe --out build/win32-handoff-producer
 ```
 
 This check uses the host analyzer and Python to build the index, export the
 graph, and verify the package. The Win32 compatibility workflow separately
 compares the graphs of original and rebuilt fixtures and runs the consumer.
+To check the handoff against a separate reconstruction checkout, pass
+its `tools/source-reconstruction` directory through `--consumer-tools`
+when running `tests/reconstruction_handoff.py` with the original and rebuilt
+PE32 files.
 
 Core Windows CI also passes `--producer-revision` with the full source
 commit SHA. This publishes the authored PE32 sample, verified handoff
