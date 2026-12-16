@@ -982,6 +982,16 @@ pinned PCs and at four probes per archived range. All 858 emitted C++,
 header, and LLVM IR files in the paired sample matched, including the
 dispatcher. All six graph pins and 22 Verification Mode tests passed.
 
+A scratch 4 KiB-window exact-head index preserved the resolved owner
+at all 4,981,133 pinned PCs and four probes per 179,202 ranges. In
+12 matched pairs, placing the optional lookup inside the existing range
+finder cut fallback head lookup time by 45.12% and the authored dispatch
+loop by 5.58% by paired median. Other lookup categories showed
+roughly 2% to 3% slower times. The prototype added 246,792 heap bytes
+and 1,024 linked bytes in the authored fixture. Index construction
+medians were 0.53 and 0.77 ms. The candidate remains in scratch
+pending an opt-in integration.
+
 In the archived-address lookup benchmark, main-image fallback heads
 went from 148.44 to 87.87 ns median, interior PCs from 137.92 to 80.08 ns,
 and gap misses from 155.18 to 86.96 ns. Dense-head timing ranges overlapped.
