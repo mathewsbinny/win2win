@@ -149,6 +149,19 @@ differences. This batch establishes bounded source-level equivalence.
 The exact-byte ledger and whole-game coverage are tracked separately.
 See [the resource object fixture](../tools/source-reconstruction/README.md#verify-the-named-resource-object).
 
+The independent authored Win32 PE reused the recovery record and verifier
+with ten matching inputs in both Win32 and compatibility x64, 12 constructor
+instruction boundaries, and two identical exports of all six graph pins. Its two original functions were
+20 and 21 bytes and the recovered bodies linked at 29 and 23 bytes. Both
+pairs had zero relocation differences. The native hybrid run linked the
+original assembly into a dynamic-CRT host, called a static-CRT DLL, and
+received callbacks across the C ABI. It passed the stack, register,
+ownership, callback lifetime, and failure cleanup checks, including retry.
+A shared-CRT control failed the CRT isolation check as intended. The
+authored fixture uses modern MSVC toolchains and leaves BFBC2's
+`MSVCR80.dll` integration open.
+See [the hybrid fixture](../tools/source-reconstruction/README.md#verify-the-independent-win32-hybrid-boundary).
+
 The standalone Win32 checkout rebuilt the authored PE fixture byte for byte
 and passed 20 native launches. Its consumer accounted for all 82 indexed
 entries and verified all six graph artifacts from the reconstructed fixture.

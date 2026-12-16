@@ -109,6 +109,10 @@ jobs:
           --original build/win32-paired/native/matching/original/fixture.exe
           --rebuilt build/win32-paired/native/matching/rebuilt/fixture.exe
           --consumer-tools tools/source-reconstruction --out build/win32-handoff
+      - name: Verify independent recovery and hybrid Win32 CRT isolation
+        run: >-
+          python -B tools/source-reconstruction/verify_hybrid_win32.py
+          --tool build/win2win.exe --out build/win32-hybrid
       - name: Verify persisted Win32 replay
         run: python -B tools/source-reconstruction/verify_replay_checkpoint.py --out build/win32-replay-checkpoint
       - uses: actions/upload-artifact@v6
@@ -124,5 +128,6 @@ jobs:
             build/win32-handoff/handoff.json
             build/win32-handoff/bundle/
             build/win32-replay-checkpoint/*.json
+            build/win32-hybrid/*.json
           retention-days: 14
           if-no-files-found: warn

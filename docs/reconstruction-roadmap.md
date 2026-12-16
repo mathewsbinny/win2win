@@ -35,11 +35,13 @@ adapter and hybrid harness can then develop against the same record and fixture.
 
 ## Phase 1 — Readable source and Win32 reconstruction
 
-- [ ] **Define the shared recovery record.** Bind each function and type to
+- [x] **Define the shared recovery record.** Bind each function and type to
   the input image hash, graph revision, original addresses, and supporting
   evidence. Record entries, alternate entries, direct and indirect targets,
   ABI details, relocations, data references, and unresolved assumptions. Prove
-  that a second authored PE can use the same format.
+  that a second authored PE can use the same format. The
+  [independent hybrid fixture](../tools/source-reconstruction/README.md#verify-the-independent-win32-hybrid-boundary)
+  reuses the record and verifier.
 - [x] **Build a named layout for one allocator or resource-loader object.**
   Give verified fields names and preserve size, alignment, and offset
   assertions for Win32. Use evidence-backed placeholder names or opaque fields
@@ -75,13 +77,14 @@ adapter and hybrid harness can then develop against the same record and fixture.
   it C++98-compatible and build it with both. Verify allocation ownership,
   preserved registers and stack cleanup in both directions, callback lifetime,
   and failure cleanup on an authored native Win32 fixture before hybrid BFBC2
-  integration.
+  integration. The authored modern-CRT fixture passed. BFBC2's original
+  CRT/ABI qualification remains open.
 - [ ] **Demonstrate hybrid Win32 integration on an authored fixture.** Run
   recovered C++ alongside original code and exercise calls in both
   directions. Record ABI, layout, import, relocation, and TLS dependencies.
   Report whether the recovered body ran and where execution returned to
-  original code. Repeat offline against a bounded BFBC2 module using the
-  locally supplied image.
+  original code. The authored fixture passed. Repeat offline against a
+  bounded BFBC2 module using the locally supplied image.
 - [ ] **Replace original code subsystem by subsystem.** Prioritize startup
   and allocator/resource dependencies on the verified path, then engine
   initialization, rendering, and gameplay. Measure source that builds,

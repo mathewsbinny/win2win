@@ -51,6 +51,36 @@ runtime libraries beside it.
 python -B "$repo/tests/conformance.py" --tool $win2win --cxx cl --target $game --function-cases compatibility-cases.json --out compatibility
 ```
 
+## Verify the independent Win32 hybrid boundary
+
+Run this gate in an **x86** MSVC developer shell with the reconstruction
+verification dependencies installed. Set `$win2win` to the built analyzer.
+Use a new output directory.
+
+```powershell
+python -B tools/source-reconstruction/verify_hybrid_win32.py --tool $win2win --out build/win32-hybrid
+```
+
+The driver builds an independently authored PE32 with a real entry point
+and two assembly functions. It verifies the entry point natively, exports
+and rechecks all six graph pins, and derives a recovery record from the
+linked addresses. The same source verifier used by the BFBC2 resource
+fixture checks ten inputs against the separately rebuilt C++ routines.
+It reports behavior, linked function bytes, and relocations separately.
+
+For the hybrid run, the original assembly is linked into an `/MD` Win32
+host. The host calls a recovered `/MT` DLL through a C header with an opaque
+handle, fixed-width arguments, and a caller-owned buffer. The DLL calls
+back into the host. The test checks stack cleanup and nonvolatile registers
+in both directions, isolated CRT `errno`, allocation ownership, callback
+lifetime, failure cleanup, and a successful retry. A DLL rebuilt with
+`/MD` is the negative control and must fail the CRT isolation check.
+
+The output records the compiler toolset version, PE hashes, CRT imports,
+graph pins, and observed results in `hybrid-report.json` and
+`source-report.json`. The fixture uses modern MSVC CRTs. A BFBC2 hybrid
+run with the original `MSVCR80.dll` binding remains a separate gate.
+
 ## Recover and build simple leaves
 
 Install `pefile` in the Python environment. Run the following commands from the repository root in an MSVC x86 developer shell. Set `$game` to your original PE and `$replay` to a new scratch directory.
