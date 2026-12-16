@@ -93,7 +93,7 @@ def write_summary(out, summary):
     (out / "handoff.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
 
-def publish_fixture(out, original, bundle, revision, pcs, functions, summary):
+def publish_fixture(out, original, bundle, revision, pcs, functions, summary, analyzer_sha256=None):
     artifact = out / "portable"
     artifact.mkdir()
     shutil.copyfile(original, artifact / "fixture.exe")
@@ -106,13 +106,16 @@ def publish_fixture(out, original, bundle, revision, pcs, functions, summary):
         "instruction_boundaries": pcs,
         "indexed_entries": functions,
     }
+    if analyzer_sha256 is not None:
+        receipt.update(schema="win2win.reconstruction-fixture.v2", analyzer_sha256=analyzer_sha256)
     path = artifact / "receipt.json"
     path.write_bytes((json.dumps(receipt, indent=2) + "\n").encode("utf-8"))
     print(f"Portable fixture producer revision: {revision}")
     print(f"Portable fixture receipt SHA-256: {digest(path)}")
 
 
-def verify_producer_only(tool, out, revision):
+def verify_producer_only(tool, out, revision, bind_analyzer=False):
+    analyzer_sha256 = digest(tool) if bind_analyzer else None
     out.mkdir(parents=True, exist_ok=False)
     original = out / "fixture.exe"
     # call 0x401010; ret. The direct callee returns zero.
@@ -124,8 +127,10 @@ def verify_producer_only(tool, out, revision):
     if pcs != [0x401000, 0x401005, 0x401010, 0x401012] or functions != [0x401000, 0x401010]:
         raise ValueError("producer did not recover the authored fixture boundaries and entries")
     bundle, _, summary = verify_producer(original, index, graph, out)
+    if analyzer_sha256 is not None and digest(tool) != analyzer_sha256:
+        raise ValueError("producer analyzer changed while generating the fixture")
     if revision is not None:
-        publish_fixture(out, original, bundle, revision, pcs, functions, summary)
+        publish_fixture(out, original, bundle, revision, pcs, functions, summary, analyzer_sha256)
     write_summary(out, summary | {"producer_only": True, "fixture_indexed_entries": len(functions),
                                   "fixture_instruction_boundaries": len(pcs)})
     print(f"Reconstruction producer packaged {len(functions)} indexed entries and six graph files")
@@ -167,7 +172,11 @@ if __name__ == "__main__":
     parser.add_argument("--consumer-tools", type=Path, default=ROOT / "tools/source-reconstruction")
     parser.add_argument("--producer-only", action="store_true")
     parser.add_argument("--producer-revision", help="full source commit SHA for the portable authored fixture")
+    parser.add_argument("--bind-producer-analyzer", action="store_true",
+                        help="emit fixture receipt v2 with the analyzer SHA-256")
     args = parser.parse_args()
+    if args.bind_producer_analyzer and not args.producer_revision:
+        parser.error("--bind-producer-analyzer requires --producer-revision")
     if args.producer_revision is not None and (
         not args.producer_only or not re.fullmatch(r"[0-9a-f]{40}", args.producer_revision)
     ):
@@ -175,7 +184,7 @@ if __name__ == "__main__":
     if args.producer_only:
         if args.original or args.rebuilt:
             parser.error("--producer-only supplies its own authored image")
-        verify_producer_only(args.tool, args.out, args.producer_revision)
+        verify_producer_only(args.tool, args.out, args.producer_revision, args.bind_producer_analyzer)
     else:
         if not args.original or not args.rebuilt:
             parser.error("--original and --rebuilt are required for reconstruction compatibility")

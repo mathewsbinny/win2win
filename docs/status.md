@@ -656,6 +656,16 @@ transport check accepted the copied authored reports and rejected changed
 ledger and behavior bytes. A fresh native fixture matched 47 function
 bodies, the relocation control, all 20 launches, and the whole PE.
 
+The producer can opt in to a v2 portable receipt with
+`--bind-producer-analyzer`. It records the SHA-256 of the analyzer that
+produced the bundle. The standalone verifier then checks independently
+pinned portable and native receipts against the same analyzer hash and
+the expected portable producer revision. An offline ZIP transfer passed
+the pair check for the two-entry portable fixture and the native matching
+fixture. The check rejected a separately valid native receipt from a
+different analyzer. Default producer output remains v1. Hosted
+verification still requires the producer and consumer Actions run IDs.
+
 The Win32 reconstruction batch now verifies the observed resource-loader path
 up to its first allocator call. Two offline replays each matched 162,420
 archived trace records. The linked fixture matched the original across the 11
