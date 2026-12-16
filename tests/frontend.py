@@ -3131,6 +3131,32 @@ class Frontend(unittest.TestCase):
         self.assertIn('ptr %flags', fault)
         self.assertIn('ret i32 3', fault)
 
+    def test_llvm_memory_run_carries_registers_through_one_fallthrough_boundary(self):
+        for name, code, optimized in (
+            # JNZ 7; MOV EAX,[ECX]; ADD EAX,1; side entry: MOV EBX,[EAX]; RET.
+            ('read_prefix', '7505 8b01 83c001 8b18 c3', True),
+            # JNZ 8; MOV EAX,[ECX]; MOV [EAX],EDX; MOV EAX,EAX; side entry: MOV EBX,[EAX]; RET.
+            ('store_barrier', '7506 8b01 8910 8bc0 8b18 c3', False),
+        ):
+            with self.subTest(name=name):
+                project = self.path / name
+                self.invoke('project', make_pe(bytes.fromhex(code)), project, '--function-lift',
+                            '--fast-codegen', '--experimental-llvm-register-runs',
+                            '--experimental-llvm-memory-moves')
+                manifest = json.loads((project / 'manifest.json').read_text(encoding='utf-8'))
+                self.assertEqual(manifest['llvm_register_runs']['cross_block_memory_groups'], int(optimized))
+                if not optimized:
+                    continue
+                source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+                self.assertIn('pcs[]={0x401002u,0x401004u,0x401007u}', source)
+                self.assertIn('guard.before_deferred(0x401007u,', source)
+                self.assertIn('goto L_401007;', source)
+                ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+                group = ir.split('define i32 @wr_llvm_memory_run_L_401002', 1)[1].split('\n}', 1)[0]
+                fault = group.split('fault.3:', 1)[1].split('access.3:', 1)[0]
+                self.assertIn('ptr %flags', fault)
+                self.assertIn('ret i32 3', fault)
+
     def test_experimental_llvm_memory_run_finishes_with_near_return(self):
         # movaps xmm1,[ecx]; movss xmm3,[ecx]; mov eax,[esp+4]; add eax,1; ret 8.
         code = bytes.fromhex('0f2809 f30f1019 8b442404 83c001 c20800')

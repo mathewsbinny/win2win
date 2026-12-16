@@ -207,6 +207,27 @@ retired 18,000,004 instructions with matched final state. Its medians
 were 29.73 and 27.48 ms across 12 runs per variant, with overlapping
 ranges. All six graph pins and 22 Verification Mode tests passed.
 
+An existing checked LLVM memory group can now carry guest registers
+across one contiguous basic-block fallthrough in the same slice. The
+successor keeps its checked entry for branches and resumes. Store
+boundaries still stop the group. A fault after the fallthrough commits
+only the retired prefix.
+
+The paired BFBC2 and Bink sample emitted 270 cross-block memory groups
+and gained 48 LLVM sites, reaching 34,033 of 45,964. Both instruction maps
+and dispatch hashes matched. The call-heavy sample grew by 41,472 linked
+bytes. With LLVM memory lowering disabled, all 822 generated source and
+header hashes matched.
+
+The baseline and candidate matched 2,520 authored snapshots in each of
+three runtime configurations, including direct entry, branch entry,
+cross-page loads, limits and budgets, and both read faults. A separate
+code mutation check rejected stale bytes on fallthrough and side entry.
+An authored guest loop retired 21,000,002 instructions with matching
+state. Its median fell from 73.10 to 64.01 ms across ten runs per variant.
+The separate short-call probe had overlapping timing ranges in all three
+configurations. All six graph pins and 22 Verification Mode tests passed.
+
 An isolated observed-return prototype moved 981 lifted-Bink returns to
 LLVM with matching state and observation counts. A warmed authored loop
 ran in 0.734 seconds before and 0.807 seconds with fusion. The prototype

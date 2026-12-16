@@ -815,7 +815,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     std::size_t llvm_straight_groups=0,llvm_mixed_register_groups=0,llvm_branch_groups=0,llvm_memory_moves=0;
     std::size_t llvm_narrow_memory_moves=0;
     std::size_t llvm_sse_memory_moves=0,llvm_packed_sse_memory_moves=0;
-    std::size_t llvm_memory_groups=0,llvm_mixed_memory_groups=0,llvm_terminal_returns=0,llvm_terminal_jcc=0,llvm_terminal_calls=0;
+    std::size_t llvm_memory_groups=0,llvm_mixed_memory_groups=0,llvm_cross_block_memory_groups=0;
+    std::size_t llvm_terminal_returns=0,llvm_terminal_jcc=0,llvm_terminal_calls=0;
     std::size_t llvm_scalar_memory_alu=0,llvm_scalar_memory_alu_writes=0,llvm_narrow_memory_alu_groups=0,llvm_stack_ops=0;
     std::set<Address> llvm_memory_group_sites;
     std::vector<Address> llvm_instruction_sites;
@@ -1131,6 +1132,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         if(!project_options.llvm_memory_moves || llvm_memory_group_sites.contains(first.pc))return;
         std::array<const Instruction*,8> instructions{};
         std::size_t available=0;
+        auto cross_block_at=instructions.size();
         bool has_access=false;
         for(std::size_t n=begin;n<size && available<instructions.size();++n) {
             const auto& next=instruction_at(n);
@@ -1140,7 +1142,17 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             const bool append_call=project_options.llvm_terminal_calls && next.flow==Flow::call && next.target;
             const bool terminal=n>begin && (append_return || append_jcc || append_call);
             if(next.unsupported || next.needs_full_cpu || (next.flow!=Flow::normal && !terminal))break;
-            if(n!=begin && (next.pc!=instruction_at(n-1).next || graph.blocks.contains(next.pc)))break;
+            if(n!=begin) {
+                if(next.pc!=instruction_at(n-1).next)break;
+                if(terminal && cross_block_at!=instructions.size())break;
+                if(graph.blocks.contains(next.pc)) {
+                    // Keep the target's normal entry. Only the checked prefix may
+                    // carry state into one contiguous, non-observed successor.
+                    if(!project_options.function_lift || !project_options.fast_codegen ||
+                       !has_access || terminal || cross_block_at!=instructions.size())break;
+                    cross_block_at=available;
+                }
+            }
             const auto& instruction=graph.instructions.at(next.pc);
             has_access|=next.may_fault;
             instructions[available++]=&instruction;
@@ -1156,6 +1168,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         llvm_stack_ops+=emission->stack_count;
         llvm_narrow_memory_alu_groups+=emission->uses_narrow_alu_load;
         const auto count=emission->instruction_count;
+        llvm_cross_block_memory_groups+=count>cross_block_at;
         llvm_mixed_memory_groups+=emission->memory_count!=count;
         using lift_llvm_registers::MemoryRunExit;
         llvm_terminal_returns+=emission->exit==MemoryRunExit::near_return;
@@ -1179,7 +1192,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         for(std::size_t n=0;n<count;++n) {
             const auto pc=instructions[n]->address;
             llvm_instruction_sites.push_back(pc);
-            llvm_memory_group_sites.insert(pc);
+            // Side entries retain their independent LLVM groups and fallbacks.
+            if(n<cross_block_at)llvm_memory_group_sites.insert(pc);
             if(n)out<<',';
             out<<number(pc);
         }
@@ -2156,6 +2170,7 @@ endif()
         if(project_options.llvm_memory_moves)
             manifest<<",\"memory_moves\":"<<llvm_memory_moves<<",\"memory_groups\":"<<llvm_memory_groups
                     <<",\"mixed_memory_groups\":"<<llvm_mixed_memory_groups
+                    <<",\"cross_block_memory_groups\":"<<llvm_cross_block_memory_groups
                     <<",\"narrow_memory_moves\":"<<llvm_narrow_memory_moves
                     <<",\"sse_memory_moves\":"<<llvm_sse_memory_moves
                     <<",\"packed_sse_memory_moves\":"<<llvm_packed_sse_memory_moves
