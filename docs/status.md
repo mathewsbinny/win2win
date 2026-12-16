@@ -241,6 +241,16 @@ time rose 5.85% for load, XOR and store and 9.54% for consecutive
 loads, XOR and store. The load-only loop showed no clear change. The
 compiler retains staged packed loads.
 
+Checked flat memory-source truncated IMUL now lowers through LLVM
+for 16-bit and 32-bit operands. A failed read publishes the earlier
+retired state and leaves the multiply destination and flags intact.
+The BFBC2 and Bink sample gained 71 LLVM sites, including 53 IMUL
+sites, reaching 36,695 of 45,964. It lost no sites. Both generated
+option-off comparisons matched all 1,596 files across both
+configurations. Six native runners matched 336 authored vectors each, including
+cross-page read faults and same-PC retry. The full graph, dispatch,
+and Verification Mode checks passed.
+
 The separate terminal-call option can end an LLVM group with a checked
 near call and reuse the normal C++ continuation. The BFBC2 and Bink
 sample gained 853 LLVM sites, including 512 direct calls, reaching 33,584
@@ -738,6 +748,16 @@ observations matched the x86 oracle. The fixture added one guarded
 group and checked short budgets, faults and stale code. The pinned
 45,964-site sample reproduced all 864 emitted files byte for byte.
 
+Guarded flag liveness recognizes immediate register shifts whose
+masked count is one. These replace CF, PF, ZF, SF, and OF and clear
+the diagnostic definition of AF while retaining raw AF. Authored
+branch and short-budget tests cover the newly eligible proofs and
+the zero-count, count-two, CL, and memory controls. The pinned sample
+kept 227 cross-block flag groups and reproduced all 861 emitted
+C++, header, and LLVM IR files byte for byte. The 1,440-case native matrix matched
+across both analyzers, both flag-tracking modes, and grouped and
+single-instruction execution.
+
 The paired BFBC2 and Bink sample gained 38 guarded cross-block groups and
 43 LLVM sites, reaching 33,881 of 45,964. Its instruction map and dispatcher
 matched. The smaller call-heavy sample linked at 13,697,024 bytes before
@@ -764,6 +784,15 @@ the same cached logical cursor across duplicate file handles. An authored
 fixture checked reads, relative seeks, and Win32 error handling across
 both paths. Actual BFBC2 contention and gameplay
 performance remain pending.
+
+A fixture with an authored lock holder exercised real ReadFile dispatch
+on a read-only file, its duplicate, and an independent file. In 12
+matched fresh-process pairs, the independent fast read completed while
+both locks were held. The two shared-cursor reads waited for their file
+cache lock and later returned the expected bytes. The slow control
+serialized all three reads on the process lock and attributed all
+waits to the holder. This verifies the existing eligible fast read tier.
+Gameplay contention measurements remain deferred.
 
 Fast x87 arithmetic now keeps eligible signed-zero cases in the exact
 C++ helper. Addition and subtraction require the surviving normal
@@ -1047,6 +1076,14 @@ The native fixture matched 47 function bodies, the relocation control,
 all six graph files, the whole PE, and 20 fresh launches. The resumed
 replay matched the full replay across 450,035 instructions and
 rejected both mismatched and corrupt checkpoints.
+
+Standalone commit `c041160` qualifies the portable fixture and native
+rebuild with one command. It publishes their paired receipt only after
+both checks pass. Local qualification reproduced the previous paired
+receipt byte for byte. A wrong analyzer or fixture pin left no published
+output. The native fixture matched all 47 function bodies, the relocation
+control, and the whole PE across 20 launches. Hosted verification remains
+open.
 
 The Win32 reconstruction batch now verifies the observed resource-loader path
 up to its first allocator call. Two offline replays each matched 162,420

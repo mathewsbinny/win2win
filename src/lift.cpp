@@ -122,6 +122,15 @@ StatusFlagMask overwritten_status_flags(const Instruction& instruction) {
     case ZYDIS_MNEMONIC_TEST:
         // The runtime preserves raw AF and clears its definition.
         return {logic_flags,status_flags};
+    case ZYDIS_MNEMONIC_SHL: case ZYDIS_MNEMONIC_SHR: case ZYDIS_MNEMONIC_SAR: {
+        const auto operation=lift_bit_operations::lower(instruction);
+        const auto* shift=operation?std::get_if<lift_bit_operations::Shift>(&*operation):nullptr;
+        if(!shift || !std::holds_alternative<x86_operands::Register>(shift->destination))return {};
+        const auto* count=std::get_if<std::uint32_t>(&shift->count);
+        // Only a masked count of one also replaces raw OF. Raw AF survives.
+        if(count && (*count&31u)==1u)return {logic_flags,status_flags};
+        return {};
+    }
     default:
         return {};
     }
@@ -184,8 +193,15 @@ std::optional<std::string> compare_predicate(const Instruction& instruction,
 
 std::optional<std::string> omit_status_flags(const Instruction& instruction) {
     using lift_scalar_alu::Flags;
-    if(!overwritten_status_flags(instruction) || instruction.decoded.mnemonic==ZYDIS_MNEMONIC_SAHF)
+    switch(instruction.decoded.mnemonic) {
+    case ZYDIS_MNEMONIC_SAHF:
+    case ZYDIS_MNEMONIC_SHL: case ZYDIS_MNEMONIC_SHR: case ZYDIS_MNEMONIC_SAR:
+        // These instructions contribute kills, but use their typed emission.
         return std::nullopt;
+    default:
+        break;
+    }
+    if(!overwritten_status_flags(instruction))return std::nullopt;
     if(instruction.decoded.mnemonic==ZYDIS_MNEMONIC_CMP ||
        instruction.decoded.mnemonic==ZYDIS_MNEMONIC_TEST ||
        instruction.decoded.mnemonic==ZYDIS_MNEMONIC_CLC ||

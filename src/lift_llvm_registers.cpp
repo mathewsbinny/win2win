@@ -569,16 +569,21 @@ struct Run : RunState {
         return {product,low};
     }
 
+    template<class ReadOperand>
+    bool truncated_multiply(const lift_scalar_integer::TruncatedMultiply& multiply,
+                            const ReadOperand& read_operand) {
+        const auto left=read_operand(multiply.left);
+        const auto right=read_operand(multiply.right);
+        if(left.empty() || right.empty() ||
+           (multiply.width!=16 && multiply.width!=32))return false;
+        auto product=multiply_with_flags(left,right,multiply.width,true);
+        return write(multiply.destination,std::move(product.low));
+    }
+
     bool scalar_integer(const lift_scalar_integer::Operation& operation) {
         using namespace lift_scalar_integer;
-        if(const auto* multiply=std::get_if<TruncatedMultiply>(&operation)) {
-            const auto left=read(multiply->left);
-            const auto right=read(multiply->right);
-            if(left.empty() || right.empty() ||
-               (multiply->width!=16 && multiply->width!=32))return false;
-            auto product=multiply_with_flags(left,right,multiply->width,true);
-            return write(multiply->destination,std::move(product.low));
-        }
+        if(const auto* multiply=std::get_if<TruncatedMultiply>(&operation))
+            return truncated_multiply(*multiply,[&](const auto& operand){return read(operand);});
         if(const auto* multiply=std::get_if<ImplicitArithmetic>(&operation)) {
             const auto width=multiply->width;
             if(multiply->kind!=ImplicitArithmeticKind::multiply ||
@@ -844,6 +849,17 @@ const lift_operands::MemoryOperand* flat_alu_load(const lift_scalar_alu::AluInst
     if(bool(left)==bool(right))return nullptr;
     const auto* source=left?left:right;
     return supported_flat_alu_operand(*source,alu.width)?source:nullptr;
+}
+
+const lift_operands::MemoryOperand* flat_multiply_load(const lift_scalar_integer::TruncatedMultiply& multiply) {
+    using lift_operands::MemoryOperand;
+    if((multiply.width!=16 && multiply.width!=32) || !std::holds_alternative<Register>(multiply.destination))
+        return nullptr;
+    const auto* left=std::get_if<MemoryOperand>(&multiply.left);
+    const auto* right=std::get_if<MemoryOperand>(&multiply.right);
+    if(bool(left)==bool(right))return nullptr;
+    const auto* source=left?left:right;
+    return supported_flat_alu_operand(*source,multiply.width)?source:nullptr;
 }
 
 std::optional<lift_sse_move::Operation> flat_sse_memory(const Instruction& instruction,bool allow_packed) {
@@ -1295,6 +1311,23 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
                     ++scalar_memory_alu_count;
                     uses_narrow_alu_load|=source->width!=32;
                     continue;
+                }
+            }
+            if(lowered.scalar_integer && !(instruction->decoded.attributes&ZYDIS_ATTRIB_HAS_LOCK)) {
+                const auto* multiply=std::get_if<lift_scalar_integer::TruncatedMultiply>(&lowered.scalar_integer->operation);
+                if(multiply) {
+                    if(const auto* source=flat_multiply_load(*multiply)) {
+                        const auto result=run.load_memory(*source);
+                        emit_memory_status(run,run.value("icmp uge i64 "+result+", 4294967296"),count++);
+                        const auto bits=run.value("trunc i64 "+result+" to i32");
+                        if(!run.truncated_multiply(*multiply,[&](const auto& operand) {
+                            return std::holds_alternative<lift_operands::MemoryOperand>(operand)?bits:run.read(operand);
+                        }))return std::nullopt;
+                        ++memory_count;
+                        ++scalar_memory_alu_count;
+                        uses_narrow_alu_load|=source->width!=32;
+                        continue;
+                    }
                 }
             }
             if(lowered.may_fault || !run.append_register_instruction(lowered))break;

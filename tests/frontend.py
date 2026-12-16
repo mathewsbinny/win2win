@@ -2838,6 +2838,28 @@ class Frontend(unittest.TestCase):
         self.assertIn('auto v=a&b;', prefix)
         self.assertLess(prefix.index('auto v=a&b;'), prefix.index('wr::logic(s,a&b,32)'))
 
+    def test_guarded_count_one_shift_overwrites_status_except_raw_af(self):
+        for label, producer, shift, optimized in (
+            ('shl_1', '85c0', 'd1e2', True),
+            ('shr_1', '85c0', 'd1ea', True),
+            ('sar_1', '85c0', 'd1fa', True),
+            ('masked_1', '85c0', 'c1ea21', True),
+            ('cmp_raw_af', '39c8', 'd1ea', False),
+            ('zero_count', '85c0', 'c1ea00', False),
+            ('count_two_of', '85c0', 'c1ea02', False),
+            ('cl_count', '85c0', 'd3ea', False),
+            ('memory_fault', '85c0', 'd12a', False),
+        ):
+            with self.subTest(label=label):
+                # TEST/CMP; JZ taken; SHL ECX,1; RET; taken: shift; RET.
+                project = self.path / label
+                code = bytes.fromhex(f'{producer} 7403 d1e1 c3 {shift} c3')
+                self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
+                            '--experimental-llvm-register-runs')
+                runs = json.loads((project / 'manifest.json').read_bytes())
+                self.assertEqual(runs['cross_block_flag_groups'], int(optimized))
+                self.assertEqual(runs['llvm_register_runs']['branch_groups'], int(optimized))
+
     def test_logical_flag_proof_keeps_a_longer_guarded_loop_group(self):
         # XOR EAX,1; TEST EAX,EAX; JZ taken; AND EDX,0x7f; JMP join;
         # taken: XOR EDX,EDX; join: DEC ECX; JNZ loop; RET.
@@ -3356,6 +3378,34 @@ class Frontend(unittest.TestCase):
         self.assertIn('fm.atomic_rmw<32>', locked)
         self.assertIn('PageSliceProgress', locked)
         self.assertEqual(json.loads((project / 'manifest.json').read_bytes())['status_only_slices'], 1)
+
+    def test_llvm_flat_memory_imul_uses_checked_read(self):
+        # Standalone IMUL EAX,[ECX] and a grouped word IMUL writing its address register.
+        code = bytes.fromhex('0faf01 c3').ljust(0x20, b'\xcc')
+        code += bytes.fromhex('83c001 666b09fd c3').ljust(0x20, b'\xcc')
+        code += bytes.fromhex('640faf01 c3').ljust(0x20, b'\xcc')  # FS override stays in C++.
+        code += bytes.fromhex('f729 c3')  # Implicit-result memory IMUL stays in C++.
+        project = self.path / 'llvm_memory_imul'
+        self.invoke('project', make_pe(code), project, '--entry-only', '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves',
+                    '--seed', '0x401020', '--seed', '0x401040', '--seed', '0x401060')
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        for pc, ordinal, bridge in (('401000', 1, 'load32'), ('401020', 2, 'load_small')):
+            group = ir.split(f'define i32 @wr_llvm_memory_run_L_{pc}(', 1)[1].split('\n}', 1)[0]
+            self.assertIn(f'call i64 @wr_llvm_memory_{bridge}', group)
+            before_multiply, multiply = group.split(f'access.{ordinal}:', 1)
+            self.assertIn(f'ret i32 {ordinal}', before_multiply)
+            self.assertNotIn('mul i64', before_multiply)
+            self.assertIn('mul i64', multiply)
+            self.assertRegex(multiply, r'store i32 %v\d+, ptr %flags')
+            self.assertRegex(multiply, r'store i32 %v\d+, ptr %defined')
+        self.assertNotIn('@wr_llvm_memory_run_L_401040', ir)
+        self.assertNotIn('@wr_llvm_memory_run_L_401060', ir)
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('s.eip=0x401000u;run.llvm_memory_fault_pending=true;return;', source)
+        self.assertIn('s.eip=0x401023u;last_pc=0x401020u;completed+=1u;', source)
+        manifest = json.loads((project / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['llvm_register_runs']['scalar_memory_alu'], 2)
 
     def test_status_only_slice_defers_flat_memory_multiply(self):
         # MUL byte [ECX]; IMUL word [ECX]; IMUL EDX,[ECX]; IMUL BX,word [ECX],-3; RET.
