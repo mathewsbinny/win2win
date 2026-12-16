@@ -2936,6 +2936,30 @@ class Frontend(unittest.TestCase):
                 manifest = json.loads((project / 'manifest.json').read_bytes())
                 self.assertEqual(manifest['llvm_register_runs']['terminal_jcc'], 1)
 
+    def test_experimental_llvm_memory_run_fuses_a_single_checked_read_and_branch(self):
+        # Memory CMP, memory TEST, and MOV with incoming flags.
+        for prefix, branch, width in (('803901', '7c', 8), ('66f7010080', '75', 16),
+                                      ('8b01', '74', 32)):
+            with self.subTest(prefix=prefix):
+                code = bytes.fromhex(f'{prefix} {branch}03 31d2 c3 42 c3')
+                project = self.path / f'llvm_single_read_jcc_{width}'
+                self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
+                            '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves',
+                            '--experimental-llvm-terminal-jcc')
+                branch_pc = 0x401000 + len(bytes.fromhex(prefix))
+                source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+                self.assertIn(f'pcs[]={{0x401000u,{branch_pc:#x}u}}', source)
+                self.assertIn(f'guard.before_deferred({branch_pc:#x}u,', source)
+                self.assertIn('budget+=2u-fault;', source)
+                ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+                if width == 32:
+                    self.assertRegex(ir, r'call i64 @wr_llvm_memory_load32\(ptr %memory, i32 %v\d+\)')
+                else:
+                    self.assertRegex(ir, rf'call i64 @wr_llvm_memory_load_small\(ptr %memory, i32 %v\d+, i32 {width}\)')
+                manifest = json.loads((project / 'manifest.json').read_bytes())
+                self.assertEqual(manifest['llvm_register_runs']['terminal_jcc'], 1)
+                self.assertEqual(manifest['llvm_register_runs']['scalar_memory_alu'], int(width != 32))
+
     def test_llvm_memory_run_stops_at_a_store(self):
         # Two loads, a store, then another load. The store can modify that load.
         image = make_pe(bytes.fromhex('8b01 8b11 8910 8b19 c3'))

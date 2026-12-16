@@ -492,9 +492,9 @@ value. Add `--experimental-llvm-terminal-returns` with the LLVM memory moves
 option to complete a checked 32-bit near return at the end of an existing
 LLVM memory run. The manifest records these sites under `terminal_returns`.
 Add `--experimental-llvm-terminal-jcc` with the same memory moves option to
-select the next guest PC for any EFLAGS-only conditional jump at the end
-of an existing LLVM memory run. Signed comparisons use SF XOR OF. The
-manifest counts these branches under `terminal_jcc`.
+select the next guest PC for any EFLAGS-only conditional jump after a
+checked load or at the end of a longer LLVM memory run. Signed comparisons
+use SF XOR OF. The manifest counts these branches under `terminal_jcc`.
 Standalone and observed returns continue through their own instruction
 cases. A successful push ends the group so the next instruction rechecks
 the executable epoch. The manifest counts these instructions under

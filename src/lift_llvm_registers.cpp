@@ -757,9 +757,9 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
             break;
         }
         if(instruction->flow==Flow::conditional) {
-            // Only extend an existing memory group. The branch reads the
-            // prefix flags without changing their value or defined-bit mask.
-            if(!memory_count || (count<2 && !stack_count) || !instruction->target)break;
+            // A checked read and its branch already form a two-instruction
+            // group. The branch does not change the prefix flags or their mask.
+            if(!memory_count || !instruction->target)break;
             const auto condition=lift_instruction::lower(*instruction,false).branch;
             if(!condition)break;
             const auto test=terminal_branch_test(*condition);

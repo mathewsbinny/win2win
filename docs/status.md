@@ -89,6 +89,20 @@ dispatch hashes. The authored software-memory comparison matched 1,340
 C++ and LLVM snapshots, including 20 prefix faults. The 1,320 successful
 snapshots also matched the x86 oracle. All six full graph pins matched.
 
+Grouping one checked read with its conditional jump raised LLVM emission
+from 31,629 to 32,527 sites in the 45,964-site BFBC2 and Bink sample. Both
+sample dispatchers and instruction maps matched, and disabling terminal
+branch fusion produced identical generated C++, headers, and LLVM IR.
+All 4,192 authored C++ and LLVM snapshots matched, including 64 load faults.
+All six full graph pins and 22 Verification Mode tests passed.
+
+In the 8,269-instruction sample, the matched Clang and LLD warm build
+medians were 11.38 and 11.23 seconds. The executable grew by 13,824 bytes.
+The authored load-and-branch loop retired 12,000,002 instructions in both
+variants. The baseline and fused median times were 54.23 and 51.75 ms
+respectively, with overlapping ranges across ten alternating pairs. The
+loop exercises a single comparison and branch pattern.
+
 An isolated observed-return prototype moved 981 lifted-Bink returns to
 LLVM with matching state and observation counts. A warmed authored loop
 ran in 0.734 seconds before and 0.807 seconds with fusion. The prototype
