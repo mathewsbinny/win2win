@@ -1,0 +1,152 @@
+{
+  "schema": "win2win.source-recovery-object.v1",
+  "image_sha256": "c603f686b2ea9cc7ec84e8548fddf3b2e8e0be5a62f3f4860148e543906b0162",
+  "graph_pins": {
+    "edges.u32le": "df943211a8baa93f1cc36d779eae5e99291d1f556b7f6b2eb2987242f0eb16f1",
+    "graph-manifest.json": "db92f78f4341017c3fa8918166a7a730c5e49f7860d9aee8933e905c776f8476",
+    "ingress-provenance.u32le": "36c6a842ab57f8666b1d9ca0468802a44a665b4a6a63033cf062abe0a924413c",
+    "ingress.u32le": "ab971b36704752a5f233bf57edcf830ba8f4edc2f45225414b1637fcdbc96589",
+    "pcs.u32le": "93281b27326be90f42e72cffea5676bef78d3437272784cb5b2c1c319f46447c",
+    "switches.u32le": "8af20377de19442ca0ab2927e27811ad7c9e78db1e5ea3a6d355deaf5bbecb5b"
+  },
+  "abi": {
+    "machine": "i386",
+    "calling_convention": "thiscall",
+    "this_register": "ecx",
+    "argument_words": 1,
+    "stack_cleanup_bytes": 4,
+    "returns": "this_in_eax"
+  },
+  "object": {
+    "name": "ResourceObject32",
+    "size": 16,
+    "alignment": 4,
+    "fields": [
+      {
+        "name": "vtable_address",
+        "offset": 0,
+        "size": 4,
+        "kind": "guest_address",
+        "writes": [
+          5178996,
+          20471821
+        ]
+      },
+      {
+        "name": "cleared_word",
+        "offset": 4,
+        "size": 4,
+        "kind": "zeroed_unknown",
+        "writes": [
+          5178980
+        ]
+      },
+      {
+        "name": "cleared_halfword",
+        "offset": 8,
+        "size": 2,
+        "kind": "zeroed_unknown",
+        "writes": [
+          5178983
+        ]
+      },
+      {
+        "name": "constructor_argument",
+        "offset": 10,
+        "size": 2,
+        "kind": "uint16",
+        "writes": [
+          5178992
+        ]
+      },
+      {
+        "name": "cleared_byte",
+        "offset": 12,
+        "size": 1,
+        "kind": "zeroed_unknown",
+        "writes": [
+          20471827
+        ]
+      },
+      {
+        "name": "opaque_tail",
+        "offset": 13,
+        "size": 3,
+        "kind": "opaque",
+        "writes": []
+      }
+    ]
+  },
+  "bodies": [
+    {
+      "entry": 20471808,
+      "bytes": 29,
+      "body_sha256": "184df2d43c5c4e22da1883beae1db287c50d3f47ce7fe7a39be9eff8e4726dab",
+      "return": 20471834,
+      "probe_symbol": "?initialize@ResourceObject32@recovered@win2win@@QAEPAU123@I@Z",
+      "alternate_entries": []
+    },
+    {
+      "entry": 5178976,
+      "bytes": 29,
+      "body_sha256": "3bbf479f41603660d7c5b7b12e84b34ce086fcabe24102fe349a7ce107e83e94",
+      "return": 5179002,
+      "probe_symbol": "?initialize@ResourceBase32@recovered@win2win@@QAEPAU123@I@Z",
+      "alternate_entries": []
+    }
+  ],
+  "direct_calls": [
+    {
+      "source": 20471816,
+      "target": 5178976,
+      "continuation": 20471821
+    }
+  ],
+  "imports": [],
+  "unresolved": [
+    "Semantic names of the opaque and zeroed fields.",
+    "The full lifetime, allocation ownership, and subsequent registration behavior."
+  ],
+  "cases": [
+    {
+      "argument": 0,
+      "prefill": 0
+    },
+    {
+      "argument": 0,
+      "prefill": 165
+    },
+    {
+      "argument": 1,
+      "prefill": 0
+    },
+    {
+      "argument": 1,
+      "prefill": 165
+    },
+    {
+      "argument": 65535,
+      "prefill": 0
+    },
+    {
+      "argument": 65535,
+      "prefill": 165
+    },
+    {
+      "argument": 305419896,
+      "prefill": 0
+    },
+    {
+      "argument": 305419896,
+      "prefill": 165
+    },
+    {
+      "argument": 4294967295,
+      "prefill": 0
+    },
+    {
+      "argument": 4294967295,
+      "prefill": 165
+    }
+  ]
+}

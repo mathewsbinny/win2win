@@ -21,6 +21,36 @@ commit and both SHA-256 pins from the trusted producer record.
 python -B tests/native_handoff.py --artifact PORTABLE_FIXTURE --producer-revision COMMIT --receipt-sha256 RECEIPT_SHA256 --tool WIN2WIN_EXE --tool-sha256 ANALYZER_SHA256 --out NEW_OUTPUT_DIRECTORY
 ```
 
+## Verify the named resource object
+
+The first named-layout example is
+[`fixtures/resource_object`](fixtures/resource_object). Its recovery record
+binds a non-leaf i386 constructor, its base constructor, and the object layout
+to the original executable and six graph pins. The vtable field stores a
+32-bit guest address and the unknown fields retain evidence-based names.
+The native probe checks the caller contract and all object bytes. The
+source-level result, exact linked bytes, and relocations are reported separately.
+
+Build the native probe in an **x86** MSVC developer shell from a scratch
+directory. Supply `$repo`, the local pinned `$game`, and the pinned
+`$graph` directory. Install the reconstruction verification requirements.
+The probe uses its own CRT for the test harness.
+
+```powershell
+$tools = Join-Path $repo 'tools/source-reconstruction'
+$fixture = Join-Path $tools 'fixtures/resource_object'
+cl /nologo /std:c++17 /O2 /Oy- /EHsc /MT "$fixture/resource_object.cpp" "$fixture/native_resource_probe.cpp" /Fenative_resource_probe.exe /link /MAP:native_resource_probe.map
+python -B "$tools/verify_source_object.py" --record "$fixture/resource_object.json" --original $game --graph $graph --probe native_resource_probe.exe --probe-map native_resource_probe.map --report source-report.json --compatibility-cases compatibility-cases.json
+```
+
+Use the emitted cases in an **x64** MSVC developer shell with the existing
+compatibility conformance harness. Set `$win2win` to the built tool with its
+runtime libraries beside it.
+
+```powershell
+python -B "$repo/tests/conformance.py" --tool $win2win --cxx cl --target $game --function-cases compatibility-cases.json --out compatibility
+```
+
 ## Recover and build simple leaves
 
 Install `pefile` in the Python environment. Run the following commands from the repository root in an MSVC x86 developer shell. Set `$game` to your original PE and `$replay` to a new scratch directory.

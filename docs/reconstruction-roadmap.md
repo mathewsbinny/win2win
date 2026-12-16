@@ -40,11 +40,12 @@ adapter and hybrid harness can then develop against the same record and fixture.
   evidence. Record entries, alternate entries, direct and indirect targets,
   ABI details, relocations, data references, and unresolved assumptions. Prove
   that a second authored PE can use the same format.
-- [ ] **Build a named layout for one allocator or resource-loader object.**
+- [x] **Build a named layout for one allocator or resource-loader object.**
   Give verified fields names and preserve size, alignment, and offset
   assertions for Win32. Use evidence-backed placeholder names or opaque fields
   for uncertain data. Include a non-leaf caller that exercises the object
-  across a calling-convention boundary.
+  across a calling-convention boundary. The first example is the
+  [resource object fixture](../tools/source-reconstruction/README.md#verify-the-named-resource-object).
 - [ ] **Add a source-level differential gate.** Compare return values,
   calling convention, stack cleanup, preserved registers, observable memory
   changes, and relevant callback and exception order. Exercise normal and
@@ -60,6 +61,21 @@ adapter and hybrid harness can then develop against the same record and fixture.
   evidence. Import candidate bodies, types, and unresolved claims. Record
   acceptance, rejection, and manual corrections against the same verifier.
   Use the results to select the next function families.
+- [ ] **Pin the hybrid Win32 compiler and CRT boundary.** Record the
+  original compiler and CRT evidence from the PE imports, toolchain and
+  runtime metadata, and the recovered call sites. For BFBC2, verify the
+  MSVC 8.0 ABI wherever the boundary depends on it and record the
+  `MSVCR80.dll` binding. Record the compiler, CRT, packing, calling convention,
+  and relevant compiler switches for each rebuilt module. A matching legacy
+  toolchain is an optional reference lane. If the versions differ or remain
+  uncertain, isolate them behind an explicit C ABI with fixed-width POD
+  arguments, opaque handles, and caller-provided buffers. Keep allocation
+  and free, STL and CRT objects, TLS, RTTI, and C++ exception unwinding within
+  their owning module. If both toolchains need a shared `w2w_compat.h`, keep
+  it C++98-compatible and build it with both. Verify allocation ownership,
+  preserved registers and stack cleanup in both directions, callback lifetime,
+  and failure cleanup on an authored native Win32 fixture before hybrid BFBC2
+  integration.
 - [ ] **Demonstrate hybrid Win32 integration on an authored fixture.** Run
   recovered C++ alongside original code and exercise calls in both
   directions. Record ABI, layout, import, relocation, and TLS dependencies.
