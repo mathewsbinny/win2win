@@ -31,6 +31,36 @@ def imports(code,names):
         struct.pack_into('<I',data,0x80+4*k,base+pos);struct.pack_into('<I',data,0x180+4*k,base+pos);pos=(pos+len(encoded)+1)&~1
     result=make_pe(code,data);put32(result,0x98+104,0x2000);put32(result,0x98+108,40);return result
 
+def verify_output_path_protection(executable: Path, pe: Path, out: Path) -> None:
+    # Reports must never clobber inputs, including on argument errors.
+    original=pe.read_bytes()
+    for suffix in [[],['--unknown']]:
+        failure=subprocess.run([str(executable),str(pe),'--report',str(pe),*suffix],capture_output=True,text=True,timeout=30)
+        assert failure.returncode==2 and pe.read_bytes()==original
+    alias=out/'input-hardlink.exe'
+    if alias.exists():alias.unlink()
+    os.link(pe,alias)
+    failure=subprocess.run([str(executable),str(pe),'--report',str(alias)],capture_output=True,text=True,timeout=30)
+    assert failure.returncode==2 and alias.read_bytes()==original
+    for option in ('--log-missed-seeds', '--log-missed-edges'):
+        for destination in (pe, alias):
+            failure = subprocess.run([str(executable), str(pe), '--fallback-interpreter', option, str(destination)],
+                                     capture_output=True, text=True, timeout=30)
+            assert failure.returncode == 2 and 'must not modify a protected input' in failure.stderr
+            assert destination.read_bytes() == original
+    alias.unlink()
+    log = out / 'protected-missed-edges.jsonl'
+    log.write_bytes(b'existing log\n')
+    for second, suffix, diagnosis in (('--report', [], 'require separate files'),
+                                        ('--report', ['--unknown', 'ignored'], 'unknown runtime option'),
+                                        ('--log-missed-seeds', [], 'require separate files')):
+        failure = subprocess.run([str(executable), str(pe), '--fallback-interpreter',
+                                  '--log-missed-edges', str(log), second, str(log), *suffix],
+                                 capture_output=True, text=True, timeout=30)
+        assert failure.returncode == 2 and diagnosis in failure.stderr
+        assert log.read_bytes() == b'existing log\n'
+
+
 def main():
     ap=argparse.ArgumentParser();ap.add_argument('--tool',type=Path,required=True);ap.add_argument('--out',type=Path,required=True);ap.add_argument('--cxx',default='c++');a=ap.parse_args();a.tool=a.tool.resolve();a.out=a.out.resolve();a.out.mkdir(parents=True,exist_ok=True)
     # This PE is also executed by the real Windows loader on Windows CI. It
@@ -90,7 +120,7 @@ def main():
     project=a.out/'project';shutil.rmtree(project,ignore_errors=True)
     run([str(a.tool),'project',str(pe),str(project)])
     manifest=json.loads((project/'manifest.json').read_text());assert manifest['sha256']==hashlib.sha256(pe.read_bytes()).hexdigest()
-    run(['cmake','-S',str(project),'-B',str(project/'build'),'-G','Ninja','-DCMAKE_BUILD_TYPE=Release',f'-DWIN2WIN_SOURCE={ROOT}',f'-DCMAKE_CXX_COMPILER={a.cxx}'])
+    run(['cmake','-S',str(project),'-B',str(project/'build'),'-G','Ninja','-DCMAKE_BUILD_TYPE=Release',f'-DWIN2WIN_SOURCE={ROOT}', '-DWIN2WIN_OUTPUT_NAME=recompiled_program', f'-DCMAKE_CXX_COMPILER={a.cxx}'])
     run(['cmake','--build',str(project/'build'),'--target','recompiled_program','--parallel','2'], timeout=360)
     executable=project/'build'/('recompiled_program.exe' if os.name=='nt' else 'recompiled_program');report=a.out/'report.json'
     guest_root=a.out/'generated';guest_root.mkdir(exist_ok=True)
@@ -118,7 +148,7 @@ def main():
             raise ValueError(f'Missing import project is outside the test output: {missing_project}')
         shutil.rmtree(missing_project)
     run([str(a.tool),'project',str(missing_pe),str(missing_project)])
-    run(['cmake','-S',str(missing_project),'-B',str(missing_project/'build'),'-G','Ninja','-DCMAKE_BUILD_TYPE=Release',f'-DWIN2WIN_SOURCE={ROOT}',f'-DCMAKE_CXX_COMPILER={a.cxx}'])
+    run(['cmake','-S',str(missing_project),'-B',str(missing_project/'build'),'-G','Ninja','-DCMAKE_BUILD_TYPE=Release',f'-DWIN2WIN_SOURCE={ROOT}', '-DWIN2WIN_OUTPUT_NAME=recompiled_program', f'-DCMAKE_CXX_COMPILER={a.cxx}'])
     run(['cmake','--build',str(missing_project/'build'),'--target','recompiled_program','--parallel','2'], timeout=360)
     missing_executable=missing_project/'build'/('recompiled_program.exe' if os.name=='nt' else 'recompiled_program')
     missing_report=a.out/'missing-import-fault.json'
@@ -151,7 +181,7 @@ def main():
         callback_build = callback_project/'build'
         run([str(a.tool),'project',str(callback_pe),str(callback_project)])
         run(['cmake','-S',str(callback_project),'-B',str(callback_build),'-G','Ninja',
-               '-DCMAKE_BUILD_TYPE=Release',f'-DWIN2WIN_SOURCE={ROOT}',f'-DCMAKE_CXX_COMPILER={a.cxx}'])
+               '-DCMAKE_BUILD_TYPE=Release',f'-DWIN2WIN_SOURCE={ROOT}', '-DWIN2WIN_OUTPUT_NAME=recompiled_program', f'-DCMAKE_CXX_COMPILER={a.cxx}'])
         run(['cmake','--build',str(callback_build),'--target','recompiled_program','--parallel','2'], timeout=360)
         callback_executable = callback_build/executable.name
         callback_failure = subprocess.run(
@@ -188,17 +218,7 @@ def main():
     altered=a.out/'wrong.exe';raw=bytearray(pe.read_bytes());raw[-1]^=1;altered.write_bytes(raw)
     failure=subprocess.run([str(executable),str(altered)],capture_output=True,text=True,timeout=30);assert failure.returncode==2 and 'SHA-256' in failure.stderr
     failure=subprocess.run([str(a.tool),'project',str(pe),str(project)],capture_output=True,text=True,timeout=30);assert failure.returncode and 'already exists' in failure.stderr
-    # Reports must never clobber their input, including on argument errors.
-    original=pe.read_bytes()
-    for suffix in [[],['--unknown']]:
-        failure=subprocess.run([str(executable),str(pe),'--report',str(pe),*suffix],capture_output=True,text=True,timeout=30)
-        assert failure.returncode==2 and pe.read_bytes()==original
-    alias=a.out/'input-hardlink.exe'
-    if alias.exists():alias.unlink()
-    os.link(pe,alias)
-    failure=subprocess.run([str(executable),str(pe),'--report',str(alias)],capture_output=True,text=True,timeout=30)
-    assert failure.returncode==2 and alias.read_bytes()==original
-    alias.unlink()
-    (a.out/'acceptance.json').write_text(json.dumps({'schema':'win2win.program-test.v2','native_original':native_original,'output_sha256':hashlib.sha256(expected).hexdigest(),'native_pointer_bits':ctypes.sizeof(ctypes.c_void_p)*8,'program':evidence,'guest_fault_telemetry':{'budget':budget['fault'],'unsupported_dispatch':missing['fault'],'untranslated_callback':callback_fault},'wrong_input_rejected':True,'existing_output_preserved':True,'input_report_collision_rejected':True},indent=2)+'\n')
+    verify_output_path_protection(executable, pe, a.out)
+    (a.out/'acceptance.json').write_text(json.dumps({'schema':'win2win.program-test.v2','native_original':native_original,'output_sha256':hashlib.sha256(expected).hexdigest(),'native_pointer_bits':ctypes.sizeof(ctypes.c_void_p)*8,'program':evidence,'guest_fault_telemetry':{'budget':budget['fault'],'unsupported_dispatch':missing['fault'],'untranslated_callback':callback_fault},'wrong_input_rejected':True,'existing_output_preserved':True,'input_report_collision_rejected':True,'missed_log_collision_rejected':True},indent=2)+'\n')
     print(f'Generated native EXE: heap, memory, last-error, file record and exit passed; native Windows comparison: {native_original["status"]}')
 if __name__=='__main__':main()

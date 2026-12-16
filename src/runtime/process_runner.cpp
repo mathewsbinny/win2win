@@ -87,25 +87,33 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
     std::unique_ptr<Process> process;std::string report_path;
     std::vector<std::filesystem::path> input_paths;
     if(argc>1)input_paths.emplace_back(argv[1]);
-    std::vector<std::filesystem::path> protected_paths=input_paths;
-    for(int n=2;n+1<argc;++n)
-        if(std::string_view(argv[n])=="--module" || std::string_view(argv[n])=="--guest-symbols")protected_paths.emplace_back(argv[n+1]);
-    const auto report_aliases_input=[&] {
-        const auto output=std::filesystem::weakly_canonical(report_path);
-        return std::any_of(protected_paths.begin(),protected_paths.end(),[&](const auto& path){
-            const auto input=std::filesystem::weakly_canonical(path);
-            return input==output || (std::filesystem::exists(input) && std::filesystem::exists(output) &&
-                                     std::filesystem::equivalent(input,output));
-        });
+    std::vector<std::filesystem::path> protected_paths=input_paths, requested_fallback_logs;
+    for(int n=2;n+1<argc;++n) {
+        const std::string_view option=argv[n];
+        if(option=="--module" || option=="--guest-symbols")protected_paths.emplace_back(argv[n+1]);
+        if(option=="--log-missed-seeds" || option=="--log-missed-edges")requested_fallback_logs.emplace_back(argv[n+1]);
+    }
+    const auto paths_alias=[](const std::filesystem::path& first,const std::filesystem::path& second) {
+        if(first.empty() || second.empty())return false;
+        const auto a=std::filesystem::weakly_canonical(first);
+        const auto b=std::filesystem::weakly_canonical(second);
+        return a==b || (std::filesystem::exists(a) && std::filesystem::exists(b) &&
+                        std::filesystem::equivalent(a,b));
+    };
+    const auto output_aliases_input=[&](const std::filesystem::path& output) {
+        return !output.empty() && std::any_of(protected_paths.begin(),protected_paths.end(),
+            [&](const auto& input){return paths_alias(input,output);});
     };
     std::filesystem::path guest_symbols_path;
     bool running=false;
     const auto fail=[&](const std::exception& error,const GuestFault* fault) {
-        // Even failures during option parsing must never turn the diagnostic
-        // path into permission to overwrite the input (including hard links).
-
-        try{if(!report_path.empty() && report_aliases_input())report_path.clear();}
-        catch(...){report_path.clear();}
+        // Errors during option parsing also preserve inputs and requested logs.
+        try {
+            if(output_aliases_input(report_path) ||
+               std::any_of(requested_fallback_logs.begin(),requested_fallback_logs.end(),
+                   [&](const auto& log){return paths_alias(log,report_path);}))
+                report_path.clear();
+        } catch(...){report_path.clear();}
         if(process)process->finish_diagnostics();
         auto report=std::string("{\"error\":")+quote(error.what())+",\"process\":"+(process?process->report(instruction_map_sha256):"null");
         if(fault) {
@@ -262,10 +270,18 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
             }
             else throw std::runtime_error("unknown runtime option: "+arg);
         }
-        if(!report_path.empty() && report_aliases_input()) {
+        if(output_aliases_input(report_path)) {
             report_path.clear();
             throw std::runtime_error("report must not overwrite an input PE");
         }
+        if(paths_alias(report_path,options.missed_seeds_log) || paths_alias(report_path,options.missed_edges_log)) {
+            report_path.clear();
+            throw std::runtime_error("the report and missed instruction logs require separate files");
+        }
+        if(output_aliases_input(options.missed_seeds_log) || output_aliases_input(options.missed_edges_log))
+            throw std::runtime_error("missed instruction logs must not modify a protected input file");
+        if(paths_alias(options.missed_seeds_log,options.missed_edges_log))
+            throw std::runtime_error("the missed seed and edge logs require separate files");
         const auto image=Image::load(argv[1]);
         if(sha256(image.bytes)!=expected_sha256)
             throw std::runtime_error("input SHA-256 does not match statically translated image");
@@ -333,7 +349,7 @@ int run_program(int argc,char** argv,StepFunction step,const char* expected_sha2
                 }
                 crash<<"]}\n";
                 const auto message=crash.str();
-                try{if(!report_path.empty() && !report_aliases_input())write_file(report_path,message);}catch(const std::exception&){}
+                try{if(!report_path.empty() && !output_aliases_input(report_path))write_file(report_path,message);}catch(const std::exception&){}
                 std::cerr<<message<<std::flush;
                 std::_Exit(std::bit_cast<std::int32_t>(fault.code));
             }

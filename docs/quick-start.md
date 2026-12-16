@@ -837,6 +837,7 @@ remain skips.
 Generated runners accept `--log-missed-edges <file.jsonl>` with
 `--fallback-interpreter`. Each record identifies the previous guest PC
 when known and the target PC successfully executed by the interpreter.
+Use a separate output path for the report and for each fallback log.
 Join these pairs to decoded graph edges to classify indirect call sites.
 Pass the JSONL output to `--candidates` in `win2win-seed-batch` or
 `tools/compile_seed_batch.py` to validate each unique target once and keep
