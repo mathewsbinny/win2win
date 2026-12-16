@@ -669,12 +669,16 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         }
         return labels;
     };
+    const bool defer_code_guard_faults=project_options.function_lift && project_options.fast_codegen;
     const auto emit_case_header=[&](std::ostream& out,Address pc,std::size_t index,
                                     std::string_view byte_table,std::size_t record,bool label,bool without_switch) {
         if(!without_switch)out<<"case "<<number(pc)<<": ";
         if(label)out<<label_name(pc)<<": ";
-        out<<"{ guard.before("<<number(pc)<<','<<index<<','<<byte_table<<'+'<<record
-           <<",budget,completed || !run.first_instruction_prepaid);\n";
+        out<<(defer_code_guard_faults?"{ if(!guard.before_deferred(":"{ guard.before(")
+           <<number(pc)<<','<<index<<','<<byte_table<<'+'<<record
+           <<",budget,completed || !run.first_instruction_prepaid";
+        if(defer_code_guard_faults)out<<",run.code_guard_fault))return;\n";
+        else out<<");\n";
     };
     const auto emit_body=[&](std::ostream& out,const PageInsn& instruction) {
         const bool full_cpu=instruction.needs_full_cpu;
@@ -1069,6 +1073,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         out<<"run.completed=completed;run.last_pc=last_pc;++run.call_depth;"
            <<callee<<"(s,cpu_out,fm,m,budget,run);"
            <<"--run.call_depth;completed=run.completed;last_pc=run.last_pc;";
+        if(defer_code_guard_faults)out<<"if(run.code_guard_fault!=wr::CodeGuardFault::none)return;";
         if(project_options.llvm_memory_moves)
             out<<"\n#ifdef WIN2WIN_LLVM_REGISTER_RUNS\nif(run.llvm_memory_fault_pending)return;\n#endif\n";
         out<<"if(s.eip=="<<number(continuation)<<" && completed<limit)goto "<<label_name(continuation)<<";";
@@ -1169,9 +1174,12 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     };
     constexpr std::string_view slice_epilogue="default:return;\n}}}\n";
     const auto emit_slice_dispatch=[&](std::ostream& out,const auto& emit_lookup,bool uses_indirect_cache=false) {
-        if(project_options.llvm_memory_moves)
+        if(defer_code_guard_faults)
             out<<"#include <win2win/generated_runtime_abi.hpp>\n"
-               <<"#if defined(WIN2WIN_LLVM_REGISTER_RUNS) && WR_LLVM_DEFERRED_MEMORY_FAULT_ABI != 1\n"
+               <<"#if WR_DEFERRED_CODE_GUARD_ABI != 1\n"
+               <<"#error Fast function slices require deferred code guard ABI 1\n#endif\n";
+        if(project_options.llvm_memory_moves)
+            out<<"#if defined(WIN2WIN_LLVM_REGISTER_RUNS) && WR_LLVM_DEFERRED_MEMORY_FAULT_ABI != 1\n"
                <<"#error Experimental LLVM memory moves require deferred fault ABI 1\n#endif\n";
         out<<"void compiled_step_slice(wr::Cpu& cpu_out,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n";
         if(uses_indirect_cache) {
@@ -1184,6 +1192,9 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         out<<"if(!fn)return;\n"
            <<"const unsigned before=run.completed;\n"
            <<"fn(s,cpu_out,fm,m,budget,run);\n";
+        if(defer_code_guard_faults)
+            out<<"if(const auto fault=run.code_guard_fault;fault!=wr::CodeGuardFault::none){"
+               <<"run.code_guard_fault=wr::CodeGuardFault::none;wr::LiftedCodeGuard::rethrow_deferred(fault,s.eip);}\n";
         if(project_options.llvm_memory_moves)
             out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\nif(run.llvm_memory_fault_pending){"
                <<"run.llvm_memory_fault_pending=false;wr::detail::rethrow_llvm_memory_fault();}\n#endif\n";

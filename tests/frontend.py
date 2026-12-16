@@ -1002,7 +1002,7 @@ class Frontend(unittest.TestCase):
                     self.assertTrue(symbol)
                     source = (project / file).read_text().splitlines()
                     self.assertRegex(source[int(line_number) - 1],
-                                     rf'^(?:case {pc}u: )?(?:L_{pc[2:]}: )?{{ guard\.before\({pc}u,')
+                                     rf'^(?:case {pc}u: )?(?:L_{pc[2:]}: )?{{ (?:guard\.before|if\(!guard\.before_deferred)\({pc}u,')
 
     def test_import_termination(self):
         b=with_imports(b'\xc3');put32(b,0x98+100+8,20);self.invoke('analyze',b,expected=1)
@@ -2165,7 +2165,7 @@ class Frontend(unittest.TestCase):
         self.assertIn('switch(s.eip)', primary)
         self.assertIn('case 0x401006u:', primary)
         self.assertIn('[]={3,131,192,1,2,235,1,0,6,0,2,41,201,1,195,};', primary)
-        self.assertIn('guard.before(0x401006u,2,kBytes_fn_401000+10,', primary)
+        self.assertIn('guard.before_deferred(0x401006u,2,kBytes_fn_401000+10,', primary)
         first = primary.split('case 0x401000u:', 1)[1].split('case 0x401003u:', 1)[0]
         self.assertIn('guard.region_current() && completed+3u<=limit && budget>=2u', first)
         self.assertIn('auto v=a+b;', first)
@@ -2294,7 +2294,7 @@ class Frontend(unittest.TestCase):
         project = self.path / 'partial_flag_straight'
         self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen')
         text = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
-        first = text.split('{ guard.before(0x401000u,', 1)[1].split('{ guard.before(0x401003u,', 1)[0]
+        first = text.split('{ if(!guard.before_deferred(0x401000u,', 1)[1].split('{ if(!guard.before_deferred(0x401003u,', 1)[0]
         self.assertIn('auto v=a+b;', first)
         self.assertIn('wr::add(s,a,b,32)', first)
 
@@ -2485,6 +2485,19 @@ class Frontend(unittest.TestCase):
         self.assertIn('wr::detail::store32_with_fault_bridge(fm,', source)
         self.assertIn('s.eip=0x401002u;', source)
 
+    def test_fast_function_code_guard_status_reaches_dispatcher(self):
+        image = make_pe(bytes.fromhex('e81b000000 43 c3').ljust(0x20, b'\xcc') + b'\xc3')
+        project = self.path / 'deferred_code_guard'
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen')
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        call = source.split('fn_401020(s,cpu_out,fm,m,budget,run);', 1)[1]
+        self.assertIn('if(run.code_guard_fault!=wr::CodeGuardFault::none)return;',
+                      call.split('goto L_401005;', 1)[0])
+        self.assertIn('run.code_guard_fault))return;', source)
+        self.assertNotIn('rethrow_deferred(', source)
+        dispatcher = (project / 'dispatch.cpp').read_text(encoding='utf-8')
+        self.assertEqual(dispatcher.count('wr::LiftedCodeGuard::rethrow_deferred('), 1)
+
     def test_llvm_memory_fault_status_stops_chained_call(self):
         # call helper; inc ebx; ret; ... helper: add eax,1; mov eax,[ecx]; ret
         code = bytes.fromhex('e81b000000 43 c3').ljust(0x20, b'\xcc')
@@ -2607,7 +2620,7 @@ class Frontend(unittest.TestCase):
         self.assertNotIn('thread_local', tu)
         self.assertIn('run.first_instruction_prepaid', tu)
         self.assertIn('wr::CodeGuardRecords::contiguous', tu)
-        self.assertIn('guard.before(0x401000u,0,kBytes_fn_401000+0,', tu)
+        self.assertIn('guard.before_deferred(0x401000u,0,kBytes_fn_401000+0,', tu)
         self.assertNotIn('m.exec_epoch()', tu)
         # CMP must publish flags before Jcc so a slice can end at either PC.
         proj_pg = self.path / 'pg_proj'

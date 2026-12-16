@@ -25,7 +25,13 @@ WIN2WIN_COLD_FAULT void raise_divide_fault(DivideError error,U32 pc,const char* 
 
 namespace {
 
-thread_local std::exception_ptr llvm_memory_fault;
+thread_local std::exception_ptr slice_exception;
+
+[[noreturn]] void rethrow_slice_exception() {
+    auto fault=std::exchange(slice_exception,{});
+    if(!fault)throw std::logic_error("Deferred slice fault has no saved exception");
+    std::rethrow_exception(fault);
+}
 
 // Use the normal guest-memory checks while keeping the IR frame nounwind.
 // A failing access transfers the original exception to its C++ caller.
@@ -34,7 +40,7 @@ std::uint64_t memory_load(MemoryView& memory,U32 address,U32 width) noexcept {
     try {
         return memory.load(address,width);
     } catch(...) {
-        llvm_memory_fault=std::current_exception();
+        slice_exception=std::current_exception();
         return std::uint64_t{1}<<32;
     }
 }
@@ -45,7 +51,7 @@ U32 memory_store(MemoryView& memory,U32 address,U32 value,U32 width) noexcept {
         memory.store(address,value,width);
         return 0;
     } catch(...) {
-        llvm_memory_fault=std::current_exception();
+        slice_exception=std::current_exception();
         return 1;
     }
 }
@@ -82,9 +88,7 @@ extern "C" U32 wr_llvm_stack_store(const FlatMem* memory,U32 address,U32 value,U
 }
 
 WIN2WIN_COLD_FAULT void rethrow_llvm_memory_fault() {
-    auto fault=std::exchange(llvm_memory_fault,{});
-    if(!fault)throw std::logic_error("LLVM memory bridge reported a fault without an exception");
-    std::rethrow_exception(fault);
+    rethrow_slice_exception();
 }
 
 #undef WIN2WIN_COLD_FAULT
@@ -231,6 +235,23 @@ void LiftedCodeGuard::verify_slow(U32 pc, std::size_t index, const std::uint8_t*
     if (check_code_cached(memory_, pc, expected) && can_record) {
         entry.checked[word] |= mask;
     }
+}
+
+bool LiftedCodeGuard::verify_slow_deferred(U32 pc,std::size_t index,const std::uint8_t* record,
+                                         CodeGuardFault& fault) noexcept {
+    try {
+        verify_slow(pc,index,record);
+        return true;
+    } catch(...) {
+        detail::slice_exception=std::current_exception();
+        fault=CodeGuardFault::verification;
+        return false;
+    }
+}
+
+void LiftedCodeGuard::rethrow_deferred(CodeGuardFault fault,U32 pc) {
+    if(fault==CodeGuardFault::budget)throw_budget(pc);
+    detail::rethrow_slice_exception();
 }
 
 FunctionDispatchIndex::FunctionDispatchIndex(std::span<const FunctionDispatchEntry> entries) noexcept

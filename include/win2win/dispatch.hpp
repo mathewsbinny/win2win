@@ -67,6 +67,8 @@ inline bool verify_page_bytes(Memory& memory,U32 page_base,const std::uint8_t* t
 }
 class IndirectDispatchCache;
 
+enum class CodeGuardFault : std::uint8_t { none, budget, verification };
+
 struct PageSliceRun {
     U32 last_pc{};
     unsigned limit{},completed{};
@@ -79,6 +81,7 @@ struct PageSliceRun {
     // A generated LLVM memory bridge recorded an exception on this thread.
     // Propagate the status through slices to the dispatcher's rethrow point.
     bool llvm_memory_fault_pending{};
+    CodeGuardFault code_guard_fault{};
 };
 
 // A slice keeps its counters in locals. Publish retired instructions on
@@ -145,11 +148,26 @@ public:
         verify_slow(pc, index, record);
     }
 
+    bool before_deferred(U32 pc,std::size_t index,const std::uint8_t* record,
+                         std::uint64_t& budget,bool charge,CodeGuardFault& fault) noexcept {
+        if(charge) {
+            if(!budget) {
+                fault=CodeGuardFault::budget;
+                return false;
+            }
+            --budget;
+        }
+        if(region_current_ && slice_epoch_==memory_.exec_epoch())return true;
+        return verify_slow_deferred(pc,index,record,fault);
+    }
+
+    [[noreturn]] static void rethrow_deferred(CodeGuardFault fault,U32 pc);
     bool region_current() const noexcept { return region_current_; }
 
 private:
     [[noreturn]] static void throw_budget(U32 pc);
     void verify_slow(U32 pc, std::size_t index, const std::uint8_t* record);
+    bool verify_slow_deferred(U32 pc,std::size_t index,const std::uint8_t* record,CodeGuardFault& fault) noexcept;
 
     Memory& memory_;
     U32 region_base_;
