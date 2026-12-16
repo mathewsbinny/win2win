@@ -1237,7 +1237,6 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
             }
             if(const auto* alu=lowered.scalar_alu?&*lowered.scalar_alu:nullptr) {
                 if(const auto* destination=flat_alu_store(*alu)) {
-                    if(!count)break;
                     const auto address=run.effective_address(destination->address);
                     const auto result=run.load_memory(address,destination->width);
                     emit_memory_status(run,run.value("icmp uge i64 "+result+", 4294967296"),count,".read");
@@ -1292,7 +1291,7 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
             break;
         }
     }
-    if(!memory_count || (count<2 && !stack_count))return std::nullopt;
+    if(!memory_count || (count<2 && !stack_count && !scalar_memory_alu_writes))return std::nullopt;
     std::optional<PointerParameter> eip_parameter;
     if(exit==MemoryRunExit::near_return || exit==MemoryRunExit::conditional) {
         eip_parameter=PointerParameter{.slot=PointerSlot::next_eip,.alignment=4,.nonnull=true};

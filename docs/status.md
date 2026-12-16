@@ -172,6 +172,27 @@ medians were 11.37 and 11.44 seconds. The linked executable grew by
 and 21.55 ms with overlapping ranges, and memory-prefix medians were
 28.03 and 21.24 ms over ten matched pairs with identical guest state.
 
+The experimental LLVM memory path also handles standalone flat,
+non-atomic memory-destination arithmetic. The instruction guard charges it
+once. A read or write fault keeps the faulting PC and the original flags.
+A successful write commits the flags before the next instruction guard.
+The pinned BFBC2 and Bink sample gained 186 LLVM sites and lost none,
+reaching 35,928 of 45,964. All six full graph pins matched, the
+instruction map and dispatch table were identical, and all 742 files
+matched with LLVM disabled.
+
+The authored arithmetic fixture matched 182 observations in each of six
+runners, including narrow writes, same-PC fault retries, and a store
+invalidating the next instruction's bytes. All 22 Verification Mode tests
+passed. In ten paired runs of an authored ADD loop, elapsed time fell
+11.29% by paired median. Both lanes retired 24,000,001 guest instructions
+with identical state.
+
+A matched warm Clang and LLD build reduced the linked sample from
+24,006,144 to 23,945,728 bytes, including 59,968 fewer virtual bytes in
+`.text`. One pair took 113.02 and 113.21 seconds with six jobs, rebuilding
+32 C++ unity objects and 32 LLVM objects before each link.
+
 Opt-in packed SSE memory runs reuse the existing aligned and
 unaligned bridges within one basic block. The pinned sample emitted
 30 groups containing 75 packed operations and gained 10 exact LLVM

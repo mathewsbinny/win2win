@@ -1372,7 +1372,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         if(dynamic_eip)llvm_register_declarations<<",wr::U32*";
         llvm_register_declarations<<xmm_parameter(emission->uses_xmm)<<");\n";
         out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\n";
-        // The case guard already checked the bytes of a standalone stack operation.
+        // The case guard already checked the bytes of a standalone instruction.
         if(count==1)out<<"{\n";
         else begin_group(out,count);
         for(std::size_t n=0;n<count;++n) {

@@ -3016,6 +3016,28 @@ class Frontend(unittest.TestCase):
         manifest = json.loads((project / 'manifest.json').read_bytes())
         self.assertEqual(manifest['llvm_register_runs']['scalar_memory_alu_writes'], 1)
 
+    def test_llvm_standalone_memory_alu_store_uses_the_case_guard(self):
+        # adc byte [ecx],al; ret. LOCK and FS versions stay on the C++ path.
+        code = bytes.fromhex('1001 c3').ljust(0x20, b'\xcc')
+        code += bytes.fromhex('f01001 c3').ljust(0x20, b'\xcc')
+        code += bytes.fromhex('641001 c3')
+        project = self.path / 'llvm_standalone_alu_write'
+        self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves',
+                    '--seed', '0x401020', '--seed', '0x401040')
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertIn('define i32 @wr_llvm_memory_run_L_401000', ir)
+        self.assertIn('fault.1.read:', ir)
+        self.assertIn('fault.1:', ir)
+        self.assertEqual(ir.count('ret i32 1'), 2)
+        self.assertNotIn('@wr_llvm_memory_run_L_401020', ir)
+        self.assertNotIn('@wr_llvm_memory_run_L_401040', ir)
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertRegex(source, r'if\(wr_llvm_memory_run_L_401000\([^\n]*\)\)\{\n'
+                         r's\.eip=0x401000u;run\.llvm_memory_fault_pending=true;return;\}')
+        manifest = json.loads((project / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['llvm_register_runs']['scalar_memory_alu_writes'], 1)
+
     def test_experimental_llvm_register_run_supports_partial_registers(self):
         project = self.path / 'llvm_partial_regs'
         # mov cl,ah; add ah,0x7f; sub cl,1; neg ax; ret
