@@ -193,6 +193,19 @@ A matched warm Clang and LLD build reduced the linked sample from
 `.text`. One pair took 113.02 and 113.21 seconds with six jobs, rebuilding
 32 C++ unity objects and 32 LLVM objects before each link.
 
+Standalone flat read-only arithmetic now uses the same checked LLVM
+memory path. This added 15 exact sites to the pinned BFBC2 and Bink
+sample, including 12 ADD, two CMP, and one SUB, reaching 35,943 of
+45,964. The 148 cross-block memory groups kept their existing grouping
+rule. The instruction map and dispatcher matched, and all 742 files
+matched with LLVM disabled.
+
+The six full graph pins and 22 Verification Mode tests passed. Six
+native runners matched 192 authored observations each, including 96
+read faults with same-PC retries. In ten paired runs of the authored
+ADD loop, elapsed time fell 1.71% by paired median with overlapping
+samples and identical guest state.
+
 Opt-in packed SSE memory runs reuse the existing aligned and
 unaligned bridges within one basic block. The pinned sample emitted
 30 groups containing 75 packed operations and gained 10 exact LLVM

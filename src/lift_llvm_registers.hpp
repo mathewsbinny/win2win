@@ -113,6 +113,7 @@ struct MemoryRunEmission : Emission {
 // The generated function returns zero on success or a one-based fault index.
 std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
                                                 std::span<const Instruction* const> instructions,
-                                                std::size_t fallthrough_at,bool allow_packed);
+                                                std::size_t fallthrough_at,bool allow_packed,
+                                                bool allow_standalone_alu_read=true);
 
 } // namespace wr::lift_llvm_registers

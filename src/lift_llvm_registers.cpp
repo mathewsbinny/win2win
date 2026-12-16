@@ -1103,7 +1103,8 @@ std::optional<TerminalBranchTest> terminal_branch_test(const lift_instruction::B
 
 std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
                                                 std::span<const Instruction* const> instructions,
-                                                std::size_t fallthrough_at,bool allow_packed) {
+                                                std::size_t fallthrough_at,bool allow_packed,
+                                                bool allow_standalone_alu_read) {
     Run run;
     std::size_t count=0,memory_count=0,scalar_memory_alu_count=0,scalar_memory_alu_writes=0,stack_count=0;
     std::size_t packed_sse_count=0,unaligned_sse_count=0;
@@ -1291,7 +1292,8 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
             break;
         }
     }
-    if(!memory_count || (count<2 && !stack_count && !scalar_memory_alu_writes))return std::nullopt;
+    const bool standalone_alu=scalar_memory_alu_writes || (allow_standalone_alu_read && scalar_memory_alu_count);
+    if(!memory_count || (count<2 && !stack_count && !standalone_alu))return std::nullopt;
     std::optional<PointerParameter> eip_parameter;
     if(exit==MemoryRunExit::near_return || exit==MemoryRunExit::conditional) {
         eip_parameter=PointerParameter{.slot=PointerSlot::next_eip,.alignment=4,.nonnull=true};

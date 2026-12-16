@@ -551,9 +551,9 @@ run. A fault publishes the completed prefix, including its register and
 flag updates, and refunds budget for instructions that did not run. The
 slice returns that status through chained calls and the dispatcher rethrows
 the original fault after the retired state has been published. Runs end at a store so the next instruction checks any changed
-executable bytes. Flat memory reads used by integer arithmetic and comparisons can also
-join these groups. A failed read leaves the faulting instruction's
-destination and flags untouched. The manifest counts these sites under
+executable bytes. Flat memory reads used by integer arithmetic and
+comparisons can run on their own or join these groups. A failed read
+leaves the faulting instruction's destination and flags untouched. The manifest counts these sites under
 `scalar_memory_alu`. A flat non-atomic scalar memory update can run
 on its own or end a group after a verified prefix. Read and write faults
 identify the same guest instruction. The instruction commits its flags

@@ -1338,12 +1338,15 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         if(emission && emission->instruction_count>cross_block_at && !emission->fallthrough_uses_address) {
             // The successor keeps its original entry. Avoid duplicating its
             // memory code if that entry can lower every instruction in the tail.
+            // Keep established cross-block groups when a lone ALU read is the only new alternative.
+            constexpr bool allow_standalone_alu_read=false;
             const auto tail=inputs.subspan(cross_block_at,emission->instruction_count-cross_block_at);
-            const auto standalone=lift_llvm_registers::emit_memory_run(symbol,tail,tail.size(),allow_packed);
+            const auto standalone=lift_llvm_registers::emit_memory_run(symbol,tail,tail.size(),allow_packed,
+                                                                       allow_standalone_alu_read);
             if((standalone && standalone->instruction_count==tail.size()) ||
                (tail.size()==1 && lift_llvm_registers::emit_memory_move(symbol,*tail.front()))) {
                 auto prefix=lift_llvm_registers::emit_memory_run(symbol,inputs.first(cross_block_at),
-                                                               cross_block_at,allow_packed);
+                                                               cross_block_at,allow_packed,allow_standalone_alu_read);
                 if(prefix && prefix->instruction_count==cross_block_at)emission=std::move(prefix);
                 else if(cross_block_at==1 && lift_llvm_registers::emit_memory_move(symbol,*inputs.front()))return;
             }

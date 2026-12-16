@@ -3038,6 +3038,28 @@ class Frontend(unittest.TestCase):
         manifest = json.loads((project / 'manifest.json').read_bytes())
         self.assertEqual(manifest['llvm_register_runs']['scalar_memory_alu_writes'], 1)
 
+    def test_llvm_standalone_memory_alu_read_preserves_the_fault_pc(self):
+        # cmp byte [ecx],al; ret. GS word CMP remains on the C++ path.
+        code = bytes.fromhex('3801 c3').ljust(0x20, b'\xcc')
+        code += bytes.fromhex('65663901 c3')
+        project = self.path / 'llvm_standalone_alu_read'
+        self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves',
+                    '--seed', '0x401020')
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertIn('define i32 @wr_llvm_memory_run_L_401000', ir)
+        self.assertIn('call i64 @wr_llvm_memory_load_small(', ir)
+        self.assertIn('fault.1:', ir)
+        self.assertEqual(ir.count('ret i32 1'), 1)
+        self.assertNotIn('@wr_llvm_memory_run_L_401020', ir)
+        self.assertNotIn('call i32 @wr_llvm_memory_store', ir)
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertRegex(source, r'if\(wr_llvm_memory_run_L_401000\([^\n]*\)\)\{\n'
+                         r's\.eip=0x401000u;run\.llvm_memory_fault_pending=true;return;\}')
+        manifest = json.loads((project / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['llvm_register_runs']['scalar_memory_alu'], 1)
+        self.assertEqual(manifest['llvm_register_runs']['scalar_memory_alu_writes'], 0)
+
     def test_experimental_llvm_register_run_supports_partial_registers(self):
         project = self.path / 'llvm_partial_regs'
         # mov cl,ah; add ah,0x7f; sub cl,1; neg ax; ret
@@ -3767,8 +3789,8 @@ class Frontend(unittest.TestCase):
 
     def test_llvm_memory_run_keeps_single_memory_compare_prefix(self):
         # JNZ to MOV; CMP [ECX],EAX; MOV EBX,[EDX]; RET.
-        # The standalone MOV is supported, while the single memory CMP
-        # needs the cross-block group to stay on the LLVM path.
+        # Keep the existing combined path through CMP and MOV even though
+        # each instruction can now lower independently.
         code = bytes.fromhex('7502 3901 8b1a c3')
         project = self.path / 'cross_block_single_compare'
         self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
