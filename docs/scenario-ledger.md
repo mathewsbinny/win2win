@@ -84,6 +84,30 @@ then undergo a combined trial before `verified-seeds.txt` is written. Use
 `--limit` to try the most frequently observed candidates first. The batch
 report lists deferred candidates and records individual rejections.
 
+### Replay archived indirect dispatch
+
+Use the pair audit with Capstone and Unicorn to prepare a private fixture:
+
+```sh
+python tests/replay_trace_dispatch.py prepare --image local/game.exe \
+  --graph local/pinned-graph --audit local/seed-trial/trace-edge-audit.json \
+  --out local/dispatch-replay
+win2win project local/dispatch-replay/dispatch-fixture.exe local/dispatch-project \
+  --entry-only --seed-file local/dispatch-replay/seeds.txt --function-lift --fast-codegen
+python tests/replay_trace_dispatch.py verify --out local/dispatch-replay \
+  --runner "local/dispatch-project/build/dispatch-fixture Recompiled.exe"
+```
+
+Build the generated project before running `verify`. The replay uses
+synthetic registers and stack values to select the observed target. Unicorn
+executes one original branch and stops at that address. The fixture keeps
+the original source bytes and address, then uses a marker instruction at the
+target address to test that the translated dispatcher reaches it. The reports
+separate the transfer and target-marker results and retain skipped operands
+or overlapping fixture addresses. The evidence covers those explicit inputs.
+Original target behavior and live guest state require separate verification.
+Keep the generated fixture private because it contains input-derived bytes.
+
 For PE32 vtable evidence, run
 `python tools/audit_relocated_vtables.py --image local/game.exe --graph local/pinned-graph --out local/vtables.json`
 with `pefile` installed. The audit follows HIGHLOW relocations when present.

@@ -2,6 +2,7 @@ from __future__ import annotations
 import json
 import os
 import hashlib
+import importlib.util
 import pathlib
 import struct
 import subprocess
@@ -255,6 +256,45 @@ class Frontend(unittest.TestCase):
         self.assertTrue(json.loads((conflict / 'isolation.json').read_text())['accepted'])
         self.assertFalse(json.loads((conflict / 'combined.json').read_text())['accepted'])
         self.assertFalse((conflict / 'verified-seeds.txt').exists())
+
+    @unittest.skipUnless(all(importlib.util.find_spec(name) for name in ('capstone', 'unicorn')),
+                         'offline dispatch replay requires Capstone and Unicorn')
+    def test_trace_dispatch_replay_keeps_pre_push_operand_and_reports_skips(self):
+        # call [esp-4]; ret. The return address overwrites the input pointer.
+        code = bytes.fromhex('ff5424fc c3').ljust(0x10, b'\xcc')
+        code += bytes.fromhex('ffe4').ljust(0x10, b'\xcc') + bytes.fromhex('c3')
+        image = make_pe(code)
+        graph = self.path / 'dispatch-graph'
+        self.invoke('graph-export', image, graph, '--entry-only',
+                    '--seed', '0x401010', '--seed', '0x401020')
+        sha = hashlib.sha256(image).hexdigest()
+        trace = self.path / 'dispatch-trace.json'
+        trace.write_text(json.dumps({'schema': 'win2win.local-trace.v1', 'indirect_edges': [
+            {'image_sha256': sha, 'source_rva': rva, 'target_rva': 0x1020, 'kind': kind}
+            for rva, kind in ((0x1000, 'indirect-call'), (0x1010, 'indirect-jump'))
+        ]}), encoding='utf-8')
+        root = pathlib.Path(__file__).resolve().parents[1]
+        audit = self.path / 'dispatch-audit.json'
+        result = subprocess.run([sys.executable, '-B', str(root / 'tools/audit_trace_edges.py'),
+                                 '--trace', str(trace), '--graph', str(graph), '--out', str(audit)],
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = self.path / 'dispatch-replay'
+        result = subprocess.run([sys.executable, '-B', str(root / 'tests/replay_trace_dispatch.py'),
+                                 'prepare', '--image', str(self.path / 'input.exe'), '--graph', str(graph),
+                                 '--audit', str(audit), '--out', str(out)],
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        plan = json.loads((out / 'plan.json').read_bytes())
+        accepted, skipped = plan['pairs']
+        self.assertEqual(accepted['bytes'], 'ff5424fc')
+        self.assertEqual(accepted['vector'], 0)
+        self.assertIn('unsupported stack context', skipped['skipped'])
+        transfer, dispatch = json.loads((out / 'oracle.json').read_bytes())['cases']
+        self.assertEqual(transfer['eip'], 0x401020)
+        self.assertEqual(transfer['dumps'][0]['hex'], '04104000a5a5a5a5')
+        self.assertEqual(dispatch['eip'], 0x401021)
+        self.assertEqual(dispatch['regs'][6], transfer['regs'][6]+1)
 
     def test_full_graph_export_and_pin_gate(self):
         image = make_pe(bytes.fromhex('31c0 7401 40 c3'))
