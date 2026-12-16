@@ -403,7 +403,8 @@ python tools/measure_fast_cpu_residency.py --tool path/to/win2win.exe --clang-cl
 ```
 
 The probe builds the same generated C++ with the option off and on under both
-software and hardware memory-fault handling. The report includes the exact
+software and hardware memory-fault handling. Pass `--no-track-defined-flags`
+to measure the release flag configuration. The report includes the exact
 input and snapshot hashes, generated and linked byte counts, entry-slice
 disassembly, and repeated timings for the fixture.
 

@@ -39,7 +39,6 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(WIN2WIN_RUNTIME_ONLY_CORE ON CACHE BOOL "" FORCE)
-set(WIN2WIN_TRACK_DEFINED_FLAGS ON CACHE BOOL "" FORCE)
 add_subdirectory("@ROOT@" win2win)
 foreach(variant IN ITEMS baseline local)
   add_executable(${variant} "@FIXTURE@" "@GROUP@" "@DISPATCH@")
@@ -57,7 +56,8 @@ target_compile_definitions(local PRIVATE WIN2WIN_LOCAL_FAST_CPU=1)
         subprocess.run([args.cmake, "-G", "Ninja", "-S", build, "-B", build / "build",
                         "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_C_COMPILER={args.clang_cl}",
                         f"-DCMAKE_CXX_COMPILER={args.clang_cl}", "-DCMAKE_LINKER_TYPE=LLD",
-                        f"-DWIN2WIN_HW_FAULT_MEM={'ON' if hardware else 'OFF'}"],
+                        f"-DWIN2WIN_HW_FAULT_MEM={'ON' if hardware else 'OFF'}",
+                        f"-DWIN2WIN_TRACK_DEFINED_FLAGS={'ON' if args.track_defined_flags else 'OFF'}"],
                        check=True, stdout=log, stderr=subprocess.STDOUT)
         subprocess.run([args.cmake, "--build", build / "build", "--parallel", str(args.jobs), "--target", "baseline", "local"],
                        check=True, stdout=log, stderr=subprocess.STDOUT)
@@ -124,6 +124,8 @@ def main():
     parser.add_argument("--cmake", default="cmake")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--repetitions", type=int, default=8)
+    parser.add_argument("--track-defined-flags", action=argparse.BooleanOptionalAction, default=True,
+                        help="include differential flag metadata in the compiled probe")
     args = parser.parse_args()
     if args.repetitions < 2:
         parser.error("--repetitions must be at least two")
@@ -146,7 +148,7 @@ def main():
     shared_source = {path.name: {"bytes": path.stat().st_size, "sha256": digest(path)}
                      for path in sorted(generated.glob("*.cpp"))}
     report = {"fixture_sha256": digest(image), "compiler": run([args.clang_cl, "--version"]).decode().strip(),
-              "generated_source": shared_source, "modes": {}}
+              "track_defined_flags": args.track_defined_flags, "generated_source": shared_source, "modes": {}}
     snapshot = None
     for hardware in (False, True):
         mode = build_pair(args, base, generated, hardware)
