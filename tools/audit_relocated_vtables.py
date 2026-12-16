@@ -20,6 +20,7 @@ LOCATOR = Struct('<5I')
 CLASS_HIERARCHY = Struct('<4I')
 INGRESS = Struct('<III')
 HIGHLOW = 3
+PAGE_SIZE = 4096
 EXECUTE = 0x20000000
 WRITE = 0x80000000
 INITIALIZED_DATA = 0x00000040
@@ -57,7 +58,22 @@ def hierarchy_matches_type(pe: pefile.PE, hierarchy: tuple[int, ...], descriptor
     return len(base_descriptor) == POINTER.size and POINTER.unpack(base_descriptor)[0] == descriptor
 
 
-def scan(image: Path) -> list[dict]:
+def mapped_writable(pe: pefile.PE, slot: int) -> bool:
+    lo = slot // PAGE_SIZE * PAGE_SIZE
+    hi = (slot + POINTER.size + PAGE_SIZE - 1) // PAGE_SIZE * PAGE_SIZE
+    return any(section.Characteristics & WRITE and
+               section.VirtualAddress < hi and
+               section.VirtualAddress + max(section.Misc_VirtualSize, section.SizeOfRawData) > lo
+               for section in pe.sections
+               if section.Misc_VirtualSize or section.SizeOfRawData)
+
+
+def executable_backed(pe: pefile.PE, rva: int) -> bool:
+    section = pe.get_section_by_rva(rva)
+    return bool(section is not None and section.Characteristics & EXECUTE and read(pe, rva, 1))
+
+
+def scan(image: Path) -> tuple[list[dict], dict[int, list[dict]]]:
     with pefile.PE(str(image), fast_load=True) as pe:
         if pe.FILE_HEADER.Machine != 0x14c or pe.OPTIONAL_HEADER.Magic != 0x10b:
             raise ValueError('expected an i386 PE32 image')
@@ -69,10 +85,12 @@ def scan(image: Path) -> list[dict]:
         if not fixed_base:
             pe.parse_data_directories(directories=[reloc_index])
         relocations = {item.rva for page in getattr(pe, 'DIRECTORY_ENTRY_BASERELOC', [])
-                       for item in page.entries if item.type == HIGHLOW and not item.rva % 4}
+                       for item in page.entries if item.type == HIGHLOW}
 
         tables = []
-        slots = fixed_base_slots(pe) if fixed_base else sorted(relocations)
+        references: dict[int, list[dict]] = {}
+        table_slots: set[int] = set()
+        slots = fixed_base_slots(pe) if fixed_base else sorted(slot for slot in relocations if not slot % 4)
         for slot in slots:
             section = pe.get_section_by_rva(slot)
             data = read(pe, slot, POINTER.size)
@@ -108,18 +126,42 @@ def scan(image: Path) -> list[dict]:
                 if len(data) != POINTER.size:
                     break
                 target = POINTER.unpack(data)[0]
-                target_rva = target-base
-                target_section = pe.get_section_by_rva(target_rva)
-                if target_section is None or not target_section.Characteristics & EXECUTE or not read(pe, target_rva, 1):
+                if not executable_backed(pe, target-base):
                     break
                 entries.append({'slot_va': base+table_slot, 'target_va': target})
+                references.setdefault(target, []).append({
+                    'kind': 'rtti_vtable_slot', 'slot_va': base+table_slot,
+                    'table_va': base+slot+POINTER.size, 'locator_va': base+locator,
+                    'subobject_offset': subobject_offset,
+                    'section': section.Name.rstrip(b'\0').decode('ascii', errors='replace'),
+                    'mapped_writable': mapped_writable(pe, table_slot),
+                    'relocation': 'HIGHLOW' if not fixed_base else None,
+                })
+                table_slots.add(table_slot)
                 table_slot += POINTER.size
             if entries:
                 tables.append({'table_va': base+slot+4, 'locator_va': base+locator,
                                'subobject_offset': subobject_offset,
                                'pointer_evidence': 'fixed_base_rtti' if fixed_base else 'highlow_rtti',
                                'writable': bool(section.Characteristics & WRITE), 'entries': entries})
-        return tables
+        # Keep ordinary relocation-backed values outside the RTTI candidate list.
+        # A HIGHLOW slot records an image value, without proving dispatch or entry.
+        for slot in sorted(relocations - table_slots):
+            section = pe.get_section_by_rva(slot)
+            if (section is None or section.Characteristics & EXECUTE
+                    or not section.Characteristics & INITIALIZED_DATA):
+                continue
+            data = read(pe, slot, POINTER.size)
+            if len(data) != POINTER.size:
+                continue
+            target = POINTER.unpack(data)[0]
+            if executable_backed(pe, target-base):
+                references.setdefault(target, []).append({
+                    'kind': 'highlow_data_slot', 'slot_va': base+slot,
+                    'section': section.Name.rstrip(b'\0').decode('ascii', errors='replace'),
+                    'mapped_writable': mapped_writable(pe, slot), 'relocation': 'HIGHLOW',
+                })
+        return tables, references
 
 
 def audit(image: Path, graph: Path) -> dict:
@@ -129,10 +171,10 @@ def audit(image: Path, graph: Path) -> dict:
     if (metadata.get('schema') != 'win2win.graph-export.v1' or metadata.get('diagnostics')
             or not any(row['sha256'] == image_sha for row in metadata['images'])):
         raise ValueError('graph does not describe this PE32 image')
-    tables = scan(image)
+    tables, references = scan(image)
     targets = {entry['target_va'] for table in tables for entry in table['entries']}
     pcs_path = graph / 'pcs.u32le'
-    indexed = {pc for pc, in select_records(pcs_path, POINTER, targets)}
+    indexed = {pc for pc, in select_records(pcs_path, POINTER, set(references))}
     graph_hashes = {'manifest': file_sha256(manifest), 'pcs': file_sha256(pcs_path)}
     provenance = metadata.get('ingress_provenance', {})
     kinds = provenance.get('kinds', [])
@@ -150,9 +192,16 @@ def audit(image: Path, graph: Path) -> dict:
             entry['function_entry'] = None if function_entries is None else entry['target_va'] in function_entries
     return {'schema': 'win2win.relocated-vtable-audit.v1', 'image_sha256': image_sha,
             'graph_sha256': graph_hashes,
-            'tables': tables, 'target_count': len(targets), 'indexed_count': len(indexed),
+            'tables': tables, 'target_count': len(targets), 'indexed_count': len(indexed & targets),
             'candidates': [{'va': target} for target in sorted(targets-indexed)],
-            'indexed_without_function_entry': (None if function_entries is None else sorted(indexed-function_entries))}
+            'indexed_without_function_entry': (None if function_entries is None
+                                               else sorted((indexed & targets)-function_entries)),
+            'target_references': [
+                {'va': target, 'indexed': target in indexed,
+                 'function_entry': None if function_entries is None else target in function_entries,
+                 'references': sorted(rows, key=lambda row: (row['slot_va'], row.get('table_va', 0)))}
+                for target, rows in sorted(references.items())
+            ]}
 
 
 def main() -> int:

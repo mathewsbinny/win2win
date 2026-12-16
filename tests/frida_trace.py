@@ -111,14 +111,17 @@ class FridaTraceTests(unittest.TestCase):
             code = bytes.fromhex('c3').ljust(0x20, b'\xcc')
             code += bytes.fromhex('cc 83e904 c3')
             data = bytearray(0x100)
-            for offset, value in ((0, 0x402020), (4, 0x401021), (0x24, 4),
-                                  (0x2c, 0x402040), (0x30, 0x402060), (0x68, 1)):
+            for offset, value in ((0, 0x402020), (4, 0x401021),
+                                  (0x10, 0x402020), (0x14, 0x401021),
+                                  (0x24, 4), (0x2c, 0x402040), (0x30, 0x402060), (0x68, 1),
+                                  (0x71, 0x401000), (0x76, 0x401024)):
                 put32(data, offset, value)
             data[0x48:0x50] = b'.?AVC@@\0'
-            struct.pack_into('<II4H', data, 0x80, 0x2000, 16, 0x3000, 0x3004, 0x302c, 0x3030)
+            struct.pack_into('<II8H', data, 0x80, 0x2000, 24, 0x3000, 0x3004, 0x3010,
+                             0x3014, 0x302c, 0x3030, 0x3071, 0x3076)
             pe = make_pe(code, data)
             put32(pe, 0x98+96+5*8, 0x2080)
-            put32(pe, 0x98+100+5*8, 16)
+            put32(pe, 0x98+100+5*8, 24)
             image.write_bytes(pe)
             (root / 'pcs.u32le').write_bytes(struct.pack('<I', 0x401000))
             manifest = root / 'graph-manifest.json'
@@ -134,10 +137,55 @@ class FridaTraceTests(unittest.TestCase):
             self.assertEqual(result['tables'][0]['subobject_offset'], 4)
             self.assertTrue(result['tables'][0]['writable'])
             self.assertEqual(result['tables'][0]['entries'][0]['slot_va'], 0x402004)
-            struct.pack_into('<H', pe, 0x400+0x8a, 0)
+            self.assertEqual(result['target_count'], 1)
+            self.assertEqual(result['indexed_count'], 0)
+            generic, adjustor, separate = result['target_references']
+            self.assertTrue(generic['indexed'])
+            self.assertEqual(generic['references'], [
+                {'kind': 'highlow_data_slot', 'slot_va': 0x402071, 'section': '.data',
+                 'mapped_writable': True, 'relocation': 'HIGHLOW'},
+            ])
+            self.assertEqual(adjustor['va'], 0x401021)
+            self.assertEqual(adjustor['references'], [
+                {'kind': 'rtti_vtable_slot', 'slot_va': slot, 'table_va': slot, 'locator_va': 0x402020,
+                 'subobject_offset': 4, 'section': '.data', 'mapped_writable': True, 'relocation': 'HIGHLOW'}
+                for slot in (0x402004, 0x402014)
+            ])
+            self.assertEqual(separate['va'], 0x401024)
+            self.assertFalse(separate['indexed'])
+            self.assertEqual(separate['references'][0]['kind'], 'highlow_data_slot')
+
+            # Section flags and page writability are different when two
+            # PE sections share a page. A low section alignment permits this.
+            data_section = 0x178 + 40
+            put32(pe, data_section+8, 0x200)
+            put32(pe, data_section+36, 0x40000040)
             image.write_bytes(pe)
             bind()
-            self.assertEqual(audit(image, root)['candidates'], [])
+            self.assertFalse(audit(image, root)['target_references'][1]['references'][0]['mapped_writable'])
+            struct.pack_into('<H', pe, 0x86, 3)
+            put32(pe, 0x98+32, 0x200)
+            adjacent_section = data_section + 40
+            pe[adjacent_section:adjacent_section+8] = b'.shared\0'
+            for offset, value in ((8, 0x200), (12, 0x2200), (16, 0x200),
+                                  (20, len(pe)), (36, 0xc0000040)):
+                put32(pe, adjacent_section+offset, value)
+            pe.extend(b'\0'*0x200)
+            image.write_bytes(pe)
+            bind()
+            shared = audit(image, root)
+            self.assertFalse(shared['tables'][0]['writable'])
+            self.assertTrue(shared['target_references'][1]['references'][0]['mapped_writable'])
+
+            # Without the relocations on both RTTI entry slots, neither is
+            # admitted to the candidate list, even with unchanged raw values.
+            struct.pack_into('<H', pe, 0x400+0x8a, 0x0004)
+            struct.pack_into('<H', pe, 0x400+0x8e, 0x0014)
+            image.write_bytes(pe)
+            bind()
+            stripped = audit(image, root)
+            self.assertEqual(stripped['candidates'], [])
+            self.assertEqual([row['va'] for row in stripped['target_references']], [0x401000, 0x401024])
 
     @unittest.skipUnless(importlib.util.find_spec('pefile'), 'optional pefile dependency')
     def test_fixed_base_secondary_table_distinguishes_entries_from_boundaries(self):
@@ -177,6 +225,8 @@ class FridaTraceTests(unittest.TestCase):
             self.assertEqual(table['pointer_evidence'], 'fixed_base_rtti')
             self.assertEqual(table['subobject_offset'], 4)
             self.assertEqual([row['function_entry'] for row in table['entries']], [False, True, False])
+            self.assertTrue(all(reference['relocation'] is None for row in result['target_references']
+                                for reference in row['references']))
             put32(data, 0x78, 0x402048)
             bind()
             self.assertEqual(audit(image, root)['tables'], [])

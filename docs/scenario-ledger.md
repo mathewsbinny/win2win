@@ -124,8 +124,14 @@ descriptor and a class hierarchy whose first base descriptor points to the
 same type. It scans aligned slots in `.rdata` and `.data` in that mode.
 The report keeps secondary RTTI locators, separates unindexed targets from
 indexed boundaries without function-entry evidence, and records how it
-found each table. Use isolated seed validation before admitting new
-targets. A writable table may change after load.
+found each table. The `target_references` list preserves all contributing
+slots, including duplicate pointers to one secondary-table entry. It also
+records HIGHLOW-backed executable addresses in ordinary initialized data.
+Ordinary references give the stored pointer value. The candidate list uses
+RTTI-backed references. Each reference records
+whether its guest page is writable, including when sections share a page.
+Use isolated seed validation before admitting targets. A writable table may
+change after load.
 
 ## Compare observed API returns by scenario segment
 
