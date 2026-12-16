@@ -1,4 +1,5 @@
 #include "win2win/dispatch.hpp"
+#include "win2win/sse.hpp"
 
 #include <cstring>
 #include <exception>
@@ -98,6 +99,29 @@ extern "C" std::uint64_t wr_llvm_sse_load32(const FlatMem* memory,U32 address) n
 }
 extern "C" U32 wr_llvm_sse_store32(const FlatMem* memory,U32 address,U32 value) noexcept {
     return memory_store(memory->m,address,value,32);
+}
+
+extern "C" U32 wr_llvm_sse_load_aligned128(const FlatMem* memory,U32 address,std::uint8_t* output) noexcept {
+    try {
+        const auto value=sse_mem_load128(memory->m,address,16);
+        std::memcpy(output,&value,sizeof(value));
+        return 0;
+    } catch(...) {
+        save_slice_exception();
+        return 1;
+    }
+}
+
+extern "C" U32 wr_llvm_sse_store_aligned128(const FlatMem* memory,U32 address,const std::uint8_t* source) noexcept {
+    __m128i value;
+    std::memcpy(&value,source,sizeof(value));
+    try {
+        sse_mem_store128(memory->m,address,16,value);
+        return 0;
+    } catch(...) {
+        save_slice_exception();
+        return 1;
+    }
 }
 
 extern "C" std::uint64_t wr_llvm_stack_load(const FlatMem* memory,U32 address,U32 width) noexcept {

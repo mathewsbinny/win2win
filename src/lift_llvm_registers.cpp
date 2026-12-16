@@ -552,11 +552,12 @@ const lift_operands::MemoryOperand* flat_alu_load(const lift_scalar_alu::AluInst
     return source;
 }
 
-std::optional<lift_sse_move::Operation> flat_movss(const Instruction& instruction) {
-    if(instruction.flow!=Flow::normal || instruction.decoded.mnemonic!=ZYDIS_MNEMONIC_MOVSS)
-        return std::nullopt;
+std::optional<lift_sse_move::Operation> flat_sse_memory(const Instruction& instruction,bool allow_packed) {
+    using lift_sse_move::Kind;
+    if(instruction.flow!=Flow::normal)return std::nullopt;
     const auto move=lift_sse_move::lower(instruction);
-    if(!move)return std::nullopt;
+    if(!move || (move->kind!=Kind::scalar_single && !(allow_packed && move->kind==Kind::packed_aligned)))
+        return std::nullopt;
     const auto* load=std::get_if<lift_sse_move::MemoryLoad>(&move->operands);
     const auto* store=std::get_if<lift_sse_move::MemoryStore>(&move->operands);
     if(load && load->source.segment==x86_operands::SegmentOverride::none)return move;
@@ -655,16 +656,28 @@ std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const
     const auto move=flat_memory_move(instruction);
     Run run;
     if(!move) {
-        const auto movss=flat_movss(instruction);
-        if(!movss)return std::nullopt;
-        if(const auto* load=std::get_if<lift_sse_move::MemoryLoad>(&movss->operands)) {
+        const auto sse=flat_sse_memory(instruction,true);
+        if(!sse)return std::nullopt;
+        if(sse->kind==lift_sse_move::Kind::packed_aligned) {
+            const auto* load=std::get_if<lift_sse_move::MemoryLoad>(&sse->operands);
+            const auto* store=std::get_if<lift_sse_move::MemoryStore>(&sse->operands);
+            const auto address=run.effective_address(load?load->source:store->destination);
+            const auto xmm=run.xmm_address(load?load->destination:store->source);
+            run.uses_xmm=true;
+            const auto bridge=load?"wr_llvm_sse_load_aligned128":"wr_llvm_sse_store_aligned128";
+            const auto status=run.value("call i32 @"+std::string(bridge)+"(ptr %memory, i32 "+address+", ptr "+xmm+")");
+            run.ir<<"  ret i32 "<<status<<'\n';
+            return MemoryMoveEmission{run.function("i32",symbol,memory_move_parameters,"ptr nonnull align 16 %xmm"),
+                                      false,true};
+        }
+        if(const auto* load=std::get_if<lift_sse_move::MemoryLoad>(&sse->operands)) {
             const auto result=run.load_sse(load->source);
             const auto failed=run.value("icmp uge i64 "+result+", 4294967296");
             run.ir<<"  br i1 "<<failed<<", label %fault, label %loaded\nfault:\n  ret i32 1\nloaded:\n";
             run.write_loaded_xmm(load->destination,result);
             run.finish({},"i32 0");
         } else {
-            const auto& store=std::get<lift_sse_move::MemoryStore>(movss->operands);
+            const auto& store=std::get<lift_sse_move::MemoryStore>(sse->operands);
             const auto status=run.store_sse(store.destination,store.source);
             run.ir<<"  ret i32 "<<status<<'\n';
         }
@@ -698,7 +711,9 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
     bool uses_narrow_alu_load=false;
     for(const auto* instruction:instructions) {
         if(instruction->flow!=Flow::normal)break;
-        if(const auto movss=flat_movss(*instruction)) {
+        // Keep packed accesses in standalone cases. A packed load directly
+        // commits all lanes only after success, without changing grouped state.
+        if(const auto movss=flat_sse_memory(*instruction,false)) {
             ++memory_count;
             if(const auto* load=std::get_if<lift_sse_move::MemoryLoad>(&movss->operands)) {
                 const auto result=run.load_sse(load->source);

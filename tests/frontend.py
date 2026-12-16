@@ -2663,7 +2663,8 @@ class Frontend(unittest.TestCase):
                     '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves',
                     '--seed', '0x401020', '--seed', '0x401030', '--seed', '0x401040')
         manifest = json.loads((project / 'manifest.json').read_text(encoding='utf-8'))
-        self.assertEqual(manifest['llvm_register_runs']['sse_memory_moves'], 3)
+        self.assertEqual(manifest['llvm_register_runs']['sse_memory_moves'], 4)
+        self.assertEqual(manifest['llvm_register_runs']['packed_sse_memory_moves'], 1)
         ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
         self.assertIn('define i32 @wr_llvm_memory_run_L_401000', ir)
         self.assertIn('define i32 @wr_llvm_move_L_401020', ir)
@@ -2674,12 +2675,32 @@ class Frontend(unittest.TestCase):
         self.assertIn('insertelement <4 x i32> zeroinitializer', ir)
         self.assertIn('<i32 4, i32 1, i32 2, i32 3>', ir)
         self.assertIn('<i32 4, i32 5, i32 2, i32 3>', ir)
-        self.assertNotIn('@wr_llvm_move_L_40100f', ir)
+        self.assertIn('define i32 @wr_llvm_move_L_40100f', ir)
+        self.assertIn('call i32 @wr_llvm_sse_load_aligned128', ir)
         self.assertNotIn('@wr_llvm_move_L_401012', ir)
         source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
         self.assertIn('s.fp.bytes.data()+wr::xmm_offset(0)', source)
         self.assertIn('wr::sse_mem_load128(m,', source)
         self.assertIn('wr::segment_address', source)
+
+    def test_llvm_aligned_packed_sse_keeps_instruction_cases(self):
+        # movaps xmm1,[ecx]; movapd [edx],xmm1; movdqa xmm4,[ecx];
+        # movaps fs:[edx],xmm1; movups xmm0,[ecx]; ret.
+        code = bytes.fromhex('0f2809 660f290a 660f6f21 640f290a 0f1001 c3')
+        project = self.path / 'llvm_sse_aligned_packed'
+        self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves')
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertIn('define i32 @wr_llvm_move_L_401000', ir)
+        self.assertIn('define i32 @wr_llvm_move_L_401003', ir)
+        self.assertIn('define i32 @wr_llvm_move_L_401007', ir)
+        self.assertEqual(ir.count('call i32 @wr_llvm_sse_load_aligned128'), 2)
+        self.assertEqual(ir.count('call i32 @wr_llvm_sse_store_aligned128'), 1)
+        self.assertNotIn('@wr_llvm_move_L_40100b', ir)
+        self.assertNotIn('@wr_llvm_move_L_40100f', ir)
+        self.assertNotIn('@wr_llvm_memory_run_', ir)
+        manifest = json.loads((project / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['llvm_register_runs']['packed_sse_memory_moves'], 3)
 
     def test_llvm_memory_run_keeps_register_and_flag_prefix(self):
         # mov eax,[ecx]; add eax,1; mov ebx,[eax]; mov [edx],ebx; ret

@@ -441,10 +441,16 @@ static emission, while runtime dispatch and behavior require separate checks.
 
 Add `--experimental-llvm-memory-moves` to test flat-memory `MOV` with 8-,
 16-, or 32-bit operands, flat-memory `MOVSX` and `MOVZX` loads, and
-flat-memory `MOVSS` loads and stores in the same LLVM build. The bridge uses the runtime's
-normal guest-memory checks and returns fault status to the C++ dispatcher
-before it advances the guest PC or retires the instruction. The clang-cl C++
-fallback for these moves uses the same bridge in hardware-fault builds.
+flat-memory `MOVSS` loads and stores in the same LLVM build. The bridge uses the
+runtime's normal guest-memory checks and returns fault status to the C++
+dispatcher before it advances the guest PC or retires the instruction. In
+clang-cl hardware-fault builds, the scalar integer C++ fallback also uses
+a checked bridge.
+
+Flat aligned 128-bit `MOVAPS`, `MOVAPD`, and `MOVDQA` memory operations use
+individual LLVM instruction cases. These check SSE alignment before access
+permissions and publish all 128 XMM bits only after a successful load.
+The manifest counts them under `packed_sse_memory_moves`.
 Memory moves and supported register operations can share one guarded LLVM
 run. A fault publishes the completed prefix, including its register and
 flag updates, and refunds budget for instructions that did not run. The
