@@ -611,6 +611,12 @@ sample count by the desired fraction and round up. The first bucket
 whose cumulative count reaches that rank bounds the observed percentile.
 An empty distribution has no percentile.
 
+Run `python -B tools/summarize_api_lock.py process.json` to validate a
+saved report and get p50, p95, and p99 bounds plus wait pairs ranked by
+total wait. When a historical report has aggregate counts only, the
+analyzer reports the counts and marks the missing distributions
+unavailable.
+
 Use `--profile-boundaries --report process.json` to rank import thunks by
 total dispatch service time. The `boundary_profile` rows include dispatch
 counts, fast-path counts, total and maximum service time, serialized mutex
