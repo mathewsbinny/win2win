@@ -30,6 +30,15 @@ rejected the batch with 585 unliftable new boundaries and 313 newly open
 indirect sites. Its 257 recorded edge losses were prologue and RTTI candidate
 edges, which the pinned edge stream excludes. The callback remains open.
 
+The optional combined seed conflict probe holds competing roots and
+rechecks their remainder against the full pins. In an authored PE with
+three HIGHLOW-backed vtable candidates, two overlapped and the independent
+candidate passed the remainder trial. The latest BFBC2 ledger still
+records RTTI candidates `0x01161450` and `0x011749b0` as rejected. Their
+shared expansion needs trusted continuation evidence. The initialized
+table target `0x012b2ac0` likewise needs a trusted dispatch route through
+its unpinned wrapper and direct dependency.
+
 ### Dispatch
 
 The ledger accounts for **79,156 indirect sites**.

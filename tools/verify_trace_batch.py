@@ -60,7 +60,7 @@ def trial_args(image: Path, modules: list[Path], graph: Path, out: Path,
 
 def verify_candidates(tool: Path, image: Path, out: Path, args: list[str],
                       candidates: list[int], limit: int | None,
-                      cache: IsolationCache | None) -> tuple[dict, int, list[dict]]:
+                      cache: IsolationCache | None, conflict_probes: int = 0) -> tuple[dict, int, list[dict]]:
     selected = candidates[:limit]
     def stage(name: str, schema: str, *options: str) -> tuple[dict, int]:
         report = out / f'{name}.json'
@@ -81,6 +81,13 @@ def verify_candidates(tool: Path, image: Path, out: Path, args: list[str],
         baseline, status = stage('baseline', 'win2win.baseline-graph-check.v1', '--baseline-only')
         if status or baseline.get('matches') is not True:
             raise ValueError('baseline check did not establish a match')
+
+    def verify_combination(name: str, proposed: Path, roots: list[int]) -> bool:
+        write_addresses(proposed, roots)
+        result, status = stage(name, 'win2win.indirect-batch.v1', '--trial-seed-file', str(proposed))
+        if result.get('accepted') is not (status == 0):
+            raise ValueError(f'{name} disagrees with the verifier exit status')
+        return status == 0
 
     report = {'selected': selected, 'deferred': candidates[len(selected):],
               'isolated_rejections': [], 'verified_seeds': []}
@@ -121,13 +128,33 @@ def verify_candidates(tool: Path, image: Path, out: Path, args: list[str],
     report['isolated_rejections'] = sorted(set(selected) - set(accepted))
     report['status'] = 'rejected'
     combined_passed = False
+    held = []
     if accepted:
-        proposed = out / 'isolated-accepted-seeds.txt'
-        write_addresses(proposed, accepted)
-        combined, status = stage('combined', 'win2win.indirect-batch.v1', '--trial-seed-file', str(proposed))
-        if combined.get('accepted') is not (status == 0):
-            raise ValueError('combined trial disagrees with the verifier exit status')
-        combined_passed = status == 0
+        combined_passed = verify_combination('combined', out / 'isolated-accepted-seeds.txt', accepted)
+        if not combined_passed and conflict_probes and len(accepted) > 1:
+            required = len(accepted) + 1  # One omission per root, plus a fresh remainder trial.
+            conflict_report = {'probe_budget': conflict_probes, 'required_budget': required,
+                               'omissions': [], 'held_roots': [], 'status': 'insufficient_budget'}
+            report['combined_conflicts'] = conflict_report
+            if conflict_probes >= required:
+                passing_omissions = set()
+                for root in accepted:
+                    name = f'combined-without-{root:08x}'
+                    subset = [candidate for candidate in accepted if candidate != root]
+                    passes = verify_combination(name, out / f'{name}-seeds.txt', subset)
+                    conflict_report['omissions'].append({'root': root, 'accepted': passes, 'report': f'{name}.json'})
+                    if passes:
+                        passing_omissions.add(root)
+                remainder = [root for root in accepted if root not in passing_omissions]
+                conflict_report['status'] = 'no_unambiguous_remainder'
+                if len(passing_omissions) > 1 and remainder:
+                    combined_passed = verify_combination('combined-remainder', out / 'combined-remainder-seeds.txt',
+                                                          remainder)
+                    conflict_report['status'] = 'remainder_verified' if combined_passed else 'remainder_rejected'
+                    if combined_passed:
+                        held = sorted(passing_omissions)
+                        conflict_report['held_roots'] = held
+                        accepted = remainder
     elif not pending:
         # Warm rejected entries still need a native check of this pinned baseline.
         check_baseline()
@@ -138,13 +165,13 @@ def verify_candidates(tool: Path, image: Path, out: Path, args: list[str],
     if combined_passed:
         write_addresses(out / 'verified-seeds.txt', accepted)
         report['verified_seeds'] = accepted
-        report['status'] = 'partially_verified' if report['isolated_rejections'] else 'verified'
+        report['status'] = 'partially_verified' if report['isolated_rejections'] or held else 'verified'
     return report, (0 if report['status'] == 'verified' else 3), results
 
 
 def verify_batch(tool: Path, image: Path, modules: list[Path], trace: dict,
                  graph: Path, out: Path, limit: int | None,
-                 cache_dir: Path | None = None) -> tuple[dict, int]:
+                 cache_dir: Path | None = None, conflict_probes: int = 0) -> tuple[dict, int]:
     trace_audit = audit(trace, graph)
     if set(trace_audit['graph_sha256']) != set(GRAPH_FILES):
         raise ValueError('pinned baseline must have all six graph files')
@@ -155,7 +182,7 @@ def verify_batch(tool: Path, image: Path, modules: list[Path], trace: dict,
     candidates = [row['va'] for row in trace_audit['candidates']]
     cache = (IsolationCache(cache_dir, tool, [image, *modules], graph, trace_audit['graph_sha256'],
                             manifest, addresses) if cache_dir and candidates else None)
-    outcome, status, _ = verify_candidates(tool, image, out, args, candidates, limit, cache)
+    outcome, status, _ = verify_candidates(tool, image, out, args, candidates, limit, cache, conflict_probes)
     return ({'schema': 'win2win.trace-seed-batch.v1', 'graph_sha256': trace_audit['graph_sha256'],
              'edge_summary': trace_audit['summary'], 'target_count': len(trace_audit['targets']),
              'unrecorded_source_kinds': trace_audit['unrecorded_source_kinds']} | outcome, status)
@@ -163,7 +190,7 @@ def verify_batch(tool: Path, image: Path, modules: list[Path], trace: dict,
 
 def verify_vtable_batch(tool: Path, image: Path, modules: list[Path], vtable_audit: dict,
                         graph: Path, out: Path, limit: int | None,
-                        cache_dir: Path | None = None) -> tuple[dict, int]:
+                        cache_dir: Path | None = None, conflict_probes: int = 0) -> tuple[dict, int]:
     if vtable_audit.get('schema') != 'win2win.relocated-vtable-audit.v1':
         raise ValueError('unsupported vtable audit schema')
     image_sha = file_sha256(image)
@@ -209,9 +236,10 @@ def verify_vtable_batch(tool: Path, image: Path, modules: list[Path], vtable_aud
     write_json_atomic(out / 'vtable-audit.json', vtable_audit)
     cache = (IsolationCache(cache_dir, tool, [image, *modules], graph, graph_hashes, manifest, indexed)
              if cache_dir and candidates else None)
-    outcome, status, trials = verify_candidates(tool, image, out, args, candidates, limit, cache)
+    outcome, status, trials = verify_candidates(tool, image, out, args, candidates, limit, cache, conflict_probes)
     isolated = {row['root']: row['report'] for row in trials}
     verified = set(outcome['verified_seeds'])
+    held = set(outcome.get('combined_conflicts', {}).get('held_roots', []))
     results = []
     for target, row in sorted(rows.items()):
         decision = dict(row)
@@ -223,6 +251,8 @@ def verify_vtable_batch(tool: Path, image: Path, modules: list[Path], vtable_aud
             decision['status'] = 'deferred'
         elif target in verified:
             decision['status'] = 'verified'
+        elif target in held:
+            decision['status'] = 'combined_conflict'
         elif not isolated[target]['accepted']:
             conflicts = isolated[target].get('layout_conflicts', [])
             decision['status'] = 'layout_sensitive' if conflicts else 'isolated_rejected'
@@ -246,17 +276,23 @@ def main() -> int:
     parser.add_argument('--module', type=Path, action='append', default=[])
     parser.add_argument('--limit', type=int)
     parser.add_argument('--cache-dir', type=Path, help='reuse pinned isolated trial results')
+    parser.add_argument('--combined-conflict-probes', type=int, default=0,
+                        help='maximum extra native trials to isolate conflicts in an otherwise rejected batch')
     args = parser.parse_args()
+    if args.combined_conflict_probes < 0:
+        parser.error('--combined-conflict-probes cannot be negative')
     if args.limit is not None and args.limit < 1:
         parser.error('--limit must be positive')
     try:
         tool = args.tool.resolve(strict=True)
         if args.vtable_audit:
             report, status = verify_vtable_batch(tool, args.image, args.module, read_json(args.vtable_audit),
-                                                 args.graph, args.out, args.limit, args.cache_dir)
+                                                 args.graph, args.out, args.limit, args.cache_dir,
+                                                 args.combined_conflict_probes)
         else:
             trace = read_json(args.trace) if args.trace else compile_traces(args.image, args.frida_input)
-            report, status = verify_batch(tool, args.image, args.module, trace, args.graph, args.out, args.limit, args.cache_dir)
+            report, status = verify_batch(tool, args.image, args.module, trace, args.graph, args.out,
+                                          args.limit, args.cache_dir, args.combined_conflict_probes)
         write_json_atomic(args.out / 'batch.json', report)
     except (OSError, ValueError, KeyError, TypeError, struct.error) as error:
         print(f'verify_trace_batch: {error}', file=sys.stderr)

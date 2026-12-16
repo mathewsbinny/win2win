@@ -149,7 +149,15 @@ python tools/verify_trace_batch.py --tool build/win2win --image local/game.exe \
 The batch report retains the contributing slots for each target and records
 which entries the graph already contains, which references carry only stored
 data, and which trials hit protected instruction boundaries. Only seeds that
-pass both the isolated trial and the combined trial enter `verified-seeds.txt`.
+pass both the isolated trial and a combined trial enter `verified-seeds.txt`.
+
+Add `--combined-conflict-probes N` to check a rejected combination without
+choosing between competing roots. The verifier reserves one trial for each
+omission and one for the remainder. If omitting either of several roots
+makes the original combination pass, the verifier holds all such roots
+and tests the remaining roots together against the original pins.
+Only a passing remainder is published. The report keeps every omission
+and any held roots visible for review. This also works for trace batches.
 
 ## Compare observed API returns by scenario segment
 

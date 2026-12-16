@@ -268,6 +268,39 @@ class Frontend(unittest.TestCase):
             self.assertFalse(json.loads((cached / 'combined.json').read_bytes())['accepted'])
             self.assertFalse((cached / 'verified-seeds.txt').exists())
 
+        # One independent root can survive without choosing between the conflicting entries.
+        trace.write_text(json.dumps({
+            'schema': 'win2win.local-trace.v1',
+            'indirect_targets': [
+                {'image_sha256': sha, 'target_rva': rva, 'kind': 'indirect-call'}
+                for rva in (0x1010, 0x1030, 0x1031)
+            ],
+        }), encoding='utf-8')
+        for budget in (3, 4):
+            with self.subTest(conflict_probe_budget=budget):
+                destination = self.path / f'conflict-probes-{budget}'
+                completed = subprocess.run(command[:-1] + [str(destination), '--cache-dir', cache_dir,
+                                           '--combined-conflict-probes', str(budget)],
+                                           capture_output=True, text=True, timeout=30)
+                self.assertEqual(completed.returncode, 3, completed.stderr)
+                batch = json.loads((destination / 'batch.json').read_bytes())
+                probes = batch['combined_conflicts']
+                self.assertFalse(json.loads((destination / 'combined.json').read_bytes())['accepted'])
+                self.assertEqual(probes['required_budget'], 4)
+                if budget == 3:
+                    self.assertEqual(probes['status'], 'insufficient_budget')
+                    self.assertFalse(probes['omissions'])
+                    self.assertFalse((destination / 'verified-seeds.txt').exists())
+                    continue
+                self.assertEqual(batch['status'], 'partially_verified')
+                self.assertEqual(batch['verified_seeds'], [0x401010])
+                self.assertEqual(probes['status'], 'remainder_verified')
+                self.assertEqual(probes['held_roots'], [0x401030, 0x401031])
+                self.assertEqual([(row['root'], row['accepted']) for row in probes['omissions']],
+                                 [(0x401010, False), (0x401030, True), (0x401031, True)])
+                self.assertTrue(json.loads((destination / 'combined-remainder.json').read_bytes())['accepted'])
+                self.assertEqual((destination / 'verified-seeds.txt').read_text(), '0x00401010\n')
+
     @unittest.skipUnless(importlib.util.find_spec('pefile'), 'offline vtable audit requires pefile')
     def test_vtable_inventory_trials_preserve_slot_provenance(self):
         # The entry jumps back to the baseline MOV through a later block.
