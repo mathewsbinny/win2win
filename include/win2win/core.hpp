@@ -144,6 +144,7 @@ struct EmitProjectOptions {
     bool deferred_cpp_stack{false};
     bool llvm_memory_moves{false};
     bool llvm_terminal_returns{false};
+    bool llvm_observed_returns{false};
     bool llvm_terminal_jcc{false};
     bool fast_x87{false};
     std::set<Address> fast_x87_entries;

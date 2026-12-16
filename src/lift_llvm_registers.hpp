@@ -35,7 +35,7 @@ struct TerminalBranchTest {
 };
 std::optional<TerminalBranchTest> terminal_branch_test(const lift_instruction::BranchCondition& condition) noexcept;
 
-enum class MemoryRunExit { sequential, near_return, conditional };
+enum class MemoryRunExit { sequential, near_return, observed_return, conditional };
 
 struct MemoryRunEmission : Emission {
     std::size_t instruction_count{};
@@ -48,6 +48,7 @@ struct MemoryRunEmission : Emission {
 
 // The generated function returns zero on success or a one-based fault index.
 std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
-                                                std::span<const Instruction* const> instructions);
+                                                std::span<const Instruction* const> instructions,
+                                                bool observe_return);
 
 } // namespace wr::lift_llvm_registers

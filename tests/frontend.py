@@ -2873,6 +2873,47 @@ class Frontend(unittest.TestCase):
         self.assertEqual(manifest['llvm_register_runs']['packed_sse_memory_moves'], 1)
         self.assertEqual(manifest['llvm_register_runs']['terminal_returns'], 1)
 
+    def test_experimental_llvm_memory_run_observes_successful_return(self):
+        # A dormant lifted import enables return observations. The fixture
+        # calls only its local routine directly.
+        main = with_imports(bytes.fromhex('e81b000000 c3').ljust(0x20, b'\xcc') +
+                            bytes.fromhex('8b442404 83c001 c20800'))
+        exports = bytearray(0x100)
+        struct.pack_into('<IIHHIIIIIII', exports, 0, 0, 0, 0, 0, 0x2060, 42, 1, 1,
+                         0x2040, 0x2048, 0x2050)
+        put32(exports, 0x40, 0x1000)
+        put32(exports, 0x48, 0x2070)
+        exports[0x60:0x69] = b'fake.dll\0'
+        exports[0x70:0x76] = b'Thing\0'
+        module = make_pe(b'\xc3', exports, base=0x700000)
+        put16(module, 0x96, 0x2102)
+        put32(module, 0x98 + 16, 0)
+        put32(module, 0x98 + 96, 0x2000)
+        put32(module, 0x98 + 100, len(exports))
+        helper = self.path / 'fake.dll'
+        helper.write_bytes(module)
+        flags = ('--function-lift', '--fast-codegen', '--experimental-llvm-register-runs',
+                 '--experimental-llvm-memory-moves', '--experimental-llvm-terminal-returns',
+                 '--module', helper)
+        for enabled in (False, True):
+            project = self.path / f'llvm_observed_return_{enabled}'
+            self.invoke('project', main, project, *flags, *(
+                ('--experimental-llvm-observed-returns',) if enabled else ()))
+            source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+            self.assertIn('observe_lifted(s,wr::LiftedTransfer::returned,return_stack)', source)
+            ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+            manifest = json.loads((project / 'manifest.json').read_bytes())['llvm_register_runs']
+            if enabled:
+                self.assertIn('pcs[]={0x401020u,0x401024u,0x401027u}', source)
+                self.assertIn('completed+=2u;last_pc=0x401024u;', source)
+                self.assertIn('observe_lifted(cpu_out,wr::LiftedTransfer::returned,return_stack)', source)
+                self.assertIn('last_pc=0x401027u;if(++completed==limit', source)
+                self.assertIn('ptr nonnull align 4 %return_stack', ir)
+                self.assertEqual(manifest['observed_returns'], 1)
+            else:
+                self.assertNotIn('ptr nonnull align 4 %return_stack', ir)
+                self.assertNotIn('observed_returns', manifest)
+
     def test_experimental_llvm_memory_run_finishes_with_zero_branch(self):
         # mov eax,[ecx]; cmp eax,1; jz target; xor edx,edx; ret; target: inc edx; ret.
         image = make_pe(bytes.fromhex('8b01 83f801 7403 31d2 c3 42 c3'))

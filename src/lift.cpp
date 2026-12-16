@@ -390,6 +390,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         throw std::runtime_error("--experimental-llvm-mixed-register-runs requires --experimental-llvm-register-runs");
     if(project_options.llvm_terminal_returns && !project_options.llvm_memory_moves)
         throw std::runtime_error("--experimental-llvm-terminal-returns requires --experimental-llvm-memory-moves");
+    if(project_options.llvm_observed_returns && !project_options.llvm_terminal_returns)
+        throw std::runtime_error("--experimental-llvm-observed-returns requires --experimental-llvm-terminal-returns");
     if(project_options.llvm_terminal_jcc && !project_options.llvm_memory_moves)
         throw std::runtime_error("--experimental-llvm-terminal-jcc requires --experimental-llvm-memory-moves");
     if(project_options.llvm_memory_moves && !project_options.llvm_register_runs)
@@ -526,6 +528,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         bool needs_full_cpu{false};
         bool uses_fast_x87{false};
         bool supports_status_only_exit{false};
+        bool only_return_observer_needs_full_cpu{false};
     };
     const auto emit_fallthrough=[](std::ostream& out,const PageInsn& instruction) {
         if(instruction.flow==Flow::normal)out<<"s.eip="<<number(instruction.next)<<";\n";
@@ -609,11 +612,11 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             !segmented && i.flow!=Flow::call &&
             (deferred_effect || cpp_memory_move || (i.flow==Flow::jump && i.target) ||
              (!lowered.may_fault && (lowered.scalar_transfer || lowered.scalar_alu || lowered.branch)));
+        const bool needs_full_cpu_without_return=lowered.needs_full_cpu || obs_entry || observes_indirect ||
+            (observes_slot && (i.flow==Flow::call || i.flow==Flow::jump)) || thunk_calls.contains(pc);
         PageInsn pi{pc,i.bytes,std::move(body).str(),lowered.branch,i.flow,i.target,i.next(),
-                    unsupported,obs_entry,lowered.may_fault,
-                    lowered.needs_full_cpu || obs_entry || observes_return || observes_indirect ||
-                    (observes_slot && (i.flow==Flow::call || i.flow==Flow::jump)) || thunk_calls.contains(pc),
-                    lowered.uses_fast_x87,status_only};
+                    unsupported,obs_entry,lowered.may_fault,needs_full_cpu_without_return || observes_return,
+                    lowered.uses_fast_x87,status_only,observes_return && !needs_full_cpu_without_return};
         if(hot!=hot_bodies.end()) {
             hot_uses_fast_x87|=pi.uses_fast_x87;
             std::ostringstream source;
@@ -796,6 +799,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     std::size_t llvm_narrow_memory_moves=0;
     std::size_t llvm_sse_memory_moves=0,llvm_packed_sse_memory_moves=0;
     std::size_t llvm_memory_groups=0,llvm_mixed_memory_groups=0,llvm_terminal_returns=0,llvm_terminal_jcc=0;
+    std::size_t llvm_observed_returns=0;
     std::size_t llvm_scalar_memory_alu=0,llvm_narrow_memory_alu_groups=0,llvm_stack_ops=0;
     std::set<Address> llvm_memory_group_sites;
     std::vector<Address> llvm_instruction_sites;
@@ -1094,23 +1098,30 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         if(!project_options.llvm_memory_moves || llvm_memory_group_sites.contains(first.pc))return;
         std::array<const Instruction*,8> instructions{};
         std::size_t available=0;
-        bool has_access=false;
+        bool has_access=false,observe_terminal_return=false;
         for(std::size_t n=begin;n<size && available<instructions.size();++n) {
             const auto& next=instruction_at(n);
             const bool append_return=project_options.llvm_terminal_returns && next.flow==Flow::ret;
             const bool append_jcc=project_options.llvm_terminal_jcc && next.condition && next.target &&
                 lift_llvm_registers::terminal_branch_test(*next.condition).has_value();
             const bool terminal=n>begin && (append_return || append_jcc);
-            if(next.unsupported || next.needs_full_cpu || (next.flow!=Flow::normal && !terminal))break;
+            const bool observe_return=terminal && append_return && project_options.llvm_observed_returns &&
+                next.only_return_observer_needs_full_cpu;
+            if(next.unsupported || (next.needs_full_cpu && !observe_return) || (next.flow!=Flow::normal && !terminal))
+                break;
             if(n!=begin && (next.pc!=instruction_at(n-1).next || graph.blocks.contains(next.pc)))break;
             const auto& instruction=graph.instructions.at(next.pc);
             has_access|=next.may_fault;
             instructions[available++]=&instruction;
-            if(terminal)break;
+            if(terminal) {
+                observe_terminal_return=observe_return;
+                break;
+            }
         }
         if(!has_access)return;
         const auto symbol="wr_llvm_memory_run_"+label_name(first.pc);
-        const auto emission=lift_llvm_registers::emit_memory_run(symbol,std::span(instructions).first(available));
+        const auto emission=lift_llvm_registers::emit_memory_run(symbol,std::span(instructions).first(available),
+                                                               observe_terminal_return);
         if(!emission)return;
         ++llvm_memory_groups;
         llvm_scalar_memory_alu+=emission->scalar_memory_alu_count;
@@ -1119,21 +1130,26 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         const auto count=emission->instruction_count;
         llvm_mixed_memory_groups+=emission->memory_count!=count;
         using lift_llvm_registers::MemoryRunExit;
-        llvm_terminal_returns+=emission->exit==MemoryRunExit::near_return;
+        const bool observed_return=emission->exit==MemoryRunExit::observed_return;
+        llvm_terminal_returns+=emission->exit==MemoryRunExit::near_return || observed_return;
+        llvm_observed_returns+=observed_return;
         llvm_terminal_jcc+=emission->exit==MemoryRunExit::conditional;
         const bool dynamic_eip=emission->exit!=MemoryRunExit::sequential;
         llvm_register_runs<<emission->ir;
         llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol
                                   <<"(wr::U32*,const wr::FlatMem*,wr::U32*,wr::U32*";
         if(dynamic_eip)llvm_register_declarations<<",wr::U32*";
+        if(observed_return)llvm_register_declarations<<",wr::U32*";
         llvm_register_declarations<<xmm_parameter(emission->uses_xmm)<<");\n";
         out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\n";
         // The case guard already checked the bytes of a standalone stack operation.
         if(count==1)out<<"{\n";
         else begin_group(out,count);
+        if(observed_return)out<<"wr::U32 return_stack;\n";
         out<<"if(const auto fault="<<symbol
            <<"(s.r.data(),&fm,&s.flags,wr::track_defined_flags?&s.defined_flags:nullptr";
         if(dynamic_eip)out<<",&s.eip";
+        if(observed_return)out<<",&return_stack";
         out<<xmm_argument(emission->uses_xmm)<<")){\n"
            <<"static constexpr wr::U32 pcs[]={";
         for(std::size_t n=0;n<count;++n) {
@@ -1149,7 +1165,16 @@ add_executable(recompiled_program main.cpp dispatch.cpp
            <<"s.eip=pcs[retired];if(retired)last_pc=pcs[retired-1u];completed+=retired;"
            <<"run.llvm_memory_fault_pending=true;return;}\n";
         const auto& last=instruction_at(begin+count-1);
-        if(emission->exit==MemoryRunExit::near_return) {
+        if(observed_return) {
+            // A throwing observer must leave the prefix retired, the
+            // checked pop committed, and the RET itself unretired.
+            const auto& previous=instruction_at(begin+count-2);
+            out<<"completed+="<<count-1<<"u;last_pc="<<number(previous.pc)<<";"
+               <<"{wr::FullCpuScope _fc(cpu_out,s);"
+               <<"wr::observe_lifted(cpu_out,wr::LiftedTransfer::returned,return_stack);}"
+               <<"last_pc="<<number(last.pc)<<";"
+               <<"if(++completed==limit || "<<outside_slice<<")return;continue;}\n";
+        } else if(emission->exit==MemoryRunExit::near_return) {
             out<<"last_pc="<<number(last.pc)<<";completed+="<<count<<"u;"
                <<"if(completed==limit || "<<outside_slice<<")return;continue;}\n";
         } else if(emission->exit==MemoryRunExit::conditional) {
@@ -2105,6 +2130,8 @@ endif()
                     <<",\"stack_ops\":"<<llvm_stack_ops;
         if(project_options.llvm_terminal_returns)
             manifest<<",\"terminal_returns\":"<<llvm_terminal_returns;
+        if(project_options.llvm_observed_returns)
+            manifest<<",\"observed_returns\":"<<llvm_observed_returns;
         if(project_options.llvm_terminal_jcc)
             manifest<<",\"terminal_jcc\":"<<llvm_terminal_jcc;
         manifest<<",\"instruction_sites\":"

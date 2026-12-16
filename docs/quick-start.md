@@ -479,8 +479,11 @@ Add `--experimental-llvm-terminal-jcc` with the same memory moves option to
 select the next guest PC for `JZ`, `JNZ`, `JB`, `JAE`, `JBE`, and `JA` at
 the end of existing LLVM memory runs. The manifest counts these branches
 under `terminal_jcc`.
-Standalone and observed returns continue through their own instruction
-cases. A successful push ends the group so the next instruction rechecks
+Add `--experimental-llvm-observed-returns` with terminal LLVM returns
+to include near returns whose only full CPU requirement is the return
+observation. A successful pop reports the original stack pointer and
+committed target, then retires the return. The manifest counts this subset
+under `observed_returns`. Standalone returns use their own instruction case. A successful push ends the group so the next instruction rechecks
 the executable epoch. The manifest counts these instructions under
 `stack_ops`. Register and immediate integer multiplies use LLVM in
 eligible register groups. To measure partial lowering, add
