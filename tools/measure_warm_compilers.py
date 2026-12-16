@@ -45,8 +45,18 @@ def resolve_objects(build: Path, objects: list[str]) -> list[Path]:
     return paths
 
 
-def check_warm_actions(actions: dict, objects: list[str], links: list[str]) -> None:
+def resolve_llvm_objects(build: Path, objects: list[str], sources: dict[str, str]) -> list[Path]:
+    if sorted(objects) != sorted(sources):
+        raise ValueError("LLVM build did not compile exactly the emitted IR modules")
+    paths = [(build / name).resolve(strict=True) for name in objects]
+    if any(path != build.resolve() / name or not path.is_file() for name, path in zip(objects, paths)):
+        raise ValueError("expected LLVM objects at the build root")
+    return paths
+
+
+def check_warm_actions(actions: dict, objects: list[str], links: list[str], llvm_objects=()) -> None:
     if (sorted(actions["cpp_objects"]) != sorted(objects) or actions["links"] != links
+            or sorted(actions["llvm_objects"]) != sorted(llvm_objects)
             or actions["runtime_objects"] or actions["pch_objects"] or actions["reconfigured"]):
         raise ValueError("warm rebuild did not compile exactly the same generated objects and relink")
 
@@ -172,6 +182,13 @@ def measure(args):
     if not isinstance(manifest.get("instructions"), int) or manifest["instructions"] < 1:
         raise ValueError("expected an instruction count in the generated manifest")
 
+    llvm_comparison = args.comparison == "clang-llvm"
+    ir_sources = {str(Path(name).with_suffix(".obj")): name for name in before if name.endswith(".ll")}
+    if llvm_comparison:
+        llvm = manifest.get("llvm_register_runs", {})
+        if not ir_sources or not isinstance(llvm, dict) or type(llvm.get("instruction_sites")) is not int or llvm["instruction_sites"] < 1:
+            raise ValueError("clang-llvm requires emitted LLVM IR and a nonempty manifest site count")
+
     fixture = args.fixture.resolve(strict=True) if args.fixture else None
     fixture_sha256 = file_sha256(fixture) if fixture else None
     if fixture and manifest.get("sha256") != fixture_sha256:
@@ -198,6 +215,8 @@ def measure(args):
         "WIN2WIN_COMPACT_CODE": "OFF", "WIN2WIN_PGO_GEN": "OFF", "WIN2WIN_PGO_USE": "OFF",
         "WIN2WIN_LLVM_REGISTER_RUNS": "OFF",
     }
+    if llvm_comparison:
+        del settings["WIN2WIN_LLVM_REGISTER_RUNS"]
     builds = {}
     expected_units = None
     for label, (compiler_id, linker, compiler) in toolchains.items():
@@ -217,6 +236,9 @@ def measure(args):
         if label == "clang-os":
             flag = "/Os"
             options["WIN2WIN_COMPACT_CODE"] = "ON"
+        llvm_sources = ir_sources if label == "clang-llvm" else {}
+        if llvm_comparison:
+            options["WIN2WIN_LLVM_REGISTER_RUNS"] = "ON" if llvm_sources else "OFF"
         run(out / f"{label}-configure.log", cmake, "-G", "Ninja", "-S", project, "-B", build,
             *(f"-D{key}={value}" for key, value in options.items()),
             f"-DCMAKE_C_COMPILER={compiler}", f"-DCMAKE_CXX_COMPILER={compiler}")
@@ -232,7 +254,9 @@ def measure(args):
         actions = generated_build_actions(output)
         objects = actions["cpp_objects"]
         paths = resolve_objects(build, objects)
-        if flag and optimized_commands != len(paths) + len(actions["pch_objects"]):
+        llvm_objects = actions["llvm_objects"]
+        paths.extend(resolve_llvm_objects(build, llvm_objects, llvm_sources))
+        if flag and optimized_commands != len(objects) + len(actions["pch_objects"]):
             raise ValueError("optimization must cover every generated compile and its PCH")
         units = rebuilt_source_units(build, sorted(objects))
         if expected_units is None:
@@ -245,27 +269,33 @@ def measure(args):
         if len(links) != 1:
             raise ValueError(f"did not find the link action for {runner}")
         target = build / "CMakeFiles/recompiled_program.dir"
+        result = {"toolchain": toolchain, "initial_build_seconds": cold, "warm_rebuilds": [],
+                  "generated_optimization": flag, "commands_with_optimization": optimized_commands}
+        if llvm_comparison:
+            result.update(llvm_register_runs=bool(llvm_sources), generated_llvm_object_sources=llvm_sources)
         builds[label] = (command, objects, paths, links, runner, protected_artifacts(build, target),
-                         {"toolchain": toolchain, "initial_build_seconds": cold, "warm_rebuilds": [],
-                          "generated_optimization": flag, "commands_with_optimization": optimized_commands})
+                         result, llvm_objects)
 
     order = tuple(builds)
     for index in range(args.repetitions):
         for label in (order if index % 2 == 0 else order[::-1]):
-            command, objects, paths, links, runner, _, result = builds[label]
+            command, objects, paths, links, runner, _, result, llvm_objects = builds[label]
             for path in paths:
                 path.unlink()
             elapsed, output = run(out / f"{label}-warm-{index+1}.log", *command)
-            check_warm_actions(generated_build_actions(output), objects, links)
+            check_warm_actions(generated_build_actions(output), objects, links, llvm_objects)
             result["warm_rebuilds"].append({"seconds": elapsed, "linked_bytes": runner.stat().st_size,
                                             "linked_sha256": file_sha256(runner)})
 
     results = {}
-    for label, (_, objects, _, _, runner, protected, result) in builds.items():
+    for label, (_, objects, _, _, runner, protected, result, llvm_objects) in builds.items():
         target = runner.parent / "CMakeFiles/recompiled_program.dir"
         if protected_artifacts(runner.parent, target) != protected:
             raise ValueError(f"{label} runtime or PCH artifacts changed during the warm trials")
-        result.update(generated_objects_per_rebuild=len(objects),
+        if llvm_comparison:
+            result.update(generated_cpp_objects_per_rebuild=len(objects),
+                          generated_llvm_objects_per_rebuild=len(llvm_objects))
+        result.update(generated_objects_per_rebuild=len(objects) + len(llvm_objects),
                       warm_rebuild_median_seconds=statistics.median(row["seconds"] for row in result["warm_rebuilds"]),
                       cached_runtime_and_pch_sha256=protected)
         results[label] = result
@@ -295,8 +325,8 @@ def main():
     parser.add_argument("--ninja", default="ninja")
     parser.add_argument("--msvc", default="cl")
     parser.add_argument("--clang-cl", default="clang-cl")
-    parser.add_argument("--comparison", choices=("toolchains", "clang-o2", "clang-os"),
-                        default="toolchains", help="toolchain pair or Clang-only generated optimization")
+    parser.add_argument("--comparison", choices=("toolchains", "clang-o2", "clang-os", "clang-llvm"),
+                        default="toolchains", help="toolchain pair, Clang optimization, or Clang C++/LLVM")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--repetitions", type=int, default=4)
     parser.add_argument("--unity", action=argparse.BooleanOptionalAction, default=True)

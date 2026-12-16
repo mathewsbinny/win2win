@@ -1,4 +1,4 @@
-# Current status (2026-12-15)
+# Current status (2026-12-16)
 
 Win2Win takes shipped PE32/i386 binaries as input and generates native Windows
 x64 projects while preserving 32-bit guest state. The scoped maintenance pass
@@ -63,7 +63,12 @@ sites, respectively. The report gives shortest recorded paths for all
 Two newly inferred switch targets from the baseline indirect jump at
 `0x01245364` start the shortest recorded paths to 26 of the 33 unliftable
 boundaries. The archived table evidence maps selector values 0 and 9
-to those cases. Whether execution supplies either value remains open.
+to those cases. A bounded decode of both predecessors verifies that the
+taken branch at `0x0124530c` tests the same 16-bit word the switch reloads.
+That route selects case 0 if the word remains stable across the reload.
+The branch at `0x01245343` tests a register value before the reload and
+leaves the selector unconstrained. Archived traces contain neither
+source-to-target pair.
 The trial gate still rejects the seed with 123 recorded edge losses.
 
 ### Dispatch
@@ -320,6 +325,28 @@ with cached runtime objects. With identical Unity inputs, eight jobs and
 flag tracking disabled, the warm medians were 43.22 seconds with MSVC and
 10.49 seconds with clang-cl and LLD. The linked sizes were 7,268,864 and
 9,409,536 bytes, respectively.
+
+The same-Clang `clang-llvm` comparison rebuilt and relinked the pinned
+45,964-site BFBC2 and Bink sample twice per mode with six jobs and cached
+runtime objects. Both modes rebuilt 124 C++ objects. The hybrid mode also
+rebuilt 121 LLVM objects covering 34,066 sites. Linked size grew from
+21,664,768 to 24,145,408 bytes. The warm median rose from 90.19 to
+126.88 seconds, and the clean build rose from 141.24 to 167.10 seconds.
+The executable's `.text` section accounted for 2,369,536 of the added
+bytes, while its x64 exception directory held 85 fewer records.
+The instruction map and generated dispatcher shared the same source
+hashes across the two modes. An authored PE32 matched in both modes,
+retiring 11 guest instructions natively with zero interpreter fallback.
+A second authored Win32 fixture wrote the same eight output bytes as the
+original native PE. Both translated runners retired 53 native guest
+instructions and made four API calls with zero interpreter fallback.
+
+The sample already links with `/OPT:ICF`. Authored probes confirmed that
+LLD folds identical IR functions from separate objects, including functions
+that call the same native bridge. Explicit function sections and COMDAT
+produced the same folded addresses. The retained sample has 4,288 exact
+duplicate IR definitions within individual shards, where source sharing
+could reduce compiler input before linking.
 
 The existing Clang compact-code option reduced the sample executable to
 8,667,648 bytes. All 104 cached runtime objects and libraries matched.

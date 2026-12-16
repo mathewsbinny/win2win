@@ -414,6 +414,13 @@ or `--comparison clang-os` to compare Clang's usual mode with exact LLVM
 `-O2` or the generated size option. Each build warms its matching
 precompiled header before the timed runs.
 
+For a project emitted with `--experimental-llvm-register-runs`, use
+`--comparison clang-llvm` to compare Clang/LLD with the generated LLVM lane
+off and on. Both builds use the same project and C++ optimization flags.
+The LLVM build checks and rebuilds one object per emitted IR module in
+addition to the generated C++ objects. The receipt counts both sets and
+records the executable size after each rebuild.
+
 To qualify both linked runners on an authored fixture, pass the PE32 used to
 generate the project. The image hash must match the project manifest. Pass
 extra runner arguments individually.

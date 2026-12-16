@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from compile_trace_profile import file_sha256
 from measure_seed_refresh import generated_build_actions
 from measure_warm_compilers import (check_generated_optimization, check_warm_actions, measure,
-                                    protected_artifacts, qualify_fixture, resolve_objects)
+                                    protected_artifacts, qualify_fixture, resolve_llvm_objects, resolve_objects)
 
 
 class WarmCompilerMeasurementTests(unittest.TestCase):
@@ -26,10 +26,83 @@ class WarmCompilerMeasurementTests(unittest.TestCase):
                            expected_objects, expected_links)
         for extra in ("[3/3] Building CXX object win2win\\CMakeFiles\\runtime.dir\\part.cpp.obj",
                       "[3/3] Building CXX object CMakeFiles\\recompiled_program.dir\\cmake_pch.cxx.obj",
-                      "Re-running CMake...", "[3/3] Linking CXX shared library unexpected.dll"):
+                      "Re-running CMake...", "[3/3] Linking CXX shared library unexpected.dll",
+                      "[3/3] Generating llvm_range_240.obj"):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 check_warm_actions(generated_build_actions("\n".join((compile_action, link_action, extra))),
                                    expected_objects, expected_links)
+
+    def test_llvm_object_actions_match_every_emitted_ir_module(self):
+        with TemporaryDirectory() as temporary:
+            build = Path(temporary).resolve()
+            llvm_sources = {"llvm_range_240.obj": "llvm_range_240.ll", "fn_group_0.obj": "fn_group_0.ll"}
+            for name in llvm_sources:
+                (build / name).touch()
+            link = 'CXX executable "fixture Recompiled.exe"'
+            lines = ["[1/4] Building CXX object CMakeFiles/recompiled_program.dir/main.cpp.obj",
+                     "[2/4] Generating llvm_range_240.obj", '[3/4] Generating "fn_group_0.obj"',
+                     f"[4/4] Linking {link}"]
+            actions = generated_build_actions("\n".join(lines))
+            self.assertCountEqual(resolve_llvm_objects(build, actions["llvm_objects"], llvm_sources),
+                                  [build / name for name in llvm_sources])
+            check_warm_actions(actions, actions["cpp_objects"], [link], llvm_sources)
+            for lines in (lines[:2] + lines[3:], lines + [lines[2]], lines + ["Generating unexpected.obj"]):
+                with self.subTest(lines=lines), self.assertRaises(ValueError):
+                    bad = generated_build_actions("\n".join(lines))
+                    resolve_llvm_objects(build, bad["llvm_objects"], llvm_sources)
+
+    def test_clang_llvm_mode_rebuilds_cpp_and_ir_sources(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = root / "generated"
+            project.mkdir()
+            (project / "manifest.json").write_text(json.dumps(
+                {"instructions": 2, "instruction_map_sha256": "map", "llvm_register_runs": {"instruction_sites": 2}}))
+            (project / "CMakeLists.txt").touch()
+            (project / "llvm_register_runs.ll").write_text("; emitted IR")
+            args = Namespace(project=project, win2win_source=root, out=root / "measure", cmake="cmake",
+                             ninja="ninja", msvc="cl", clang_cl="clang-cl", comparison="clang-llvm", fixture=None,
+                             jobs=2, repetitions=2, track_defined_flags=False, unity=False, unity_batch_size=16)
+            cpp = "CMakeFiles/recompiled_program.dir/main.cpp.obj"
+            ir = "llvm_register_runs.obj"
+
+            def run(log, *command):
+                if "-B" in command:
+                    build = command[command.index("-B") + 1]
+                    build.mkdir()
+                    expected = "ON" if build.name == "clang-llvm" else "OFF"
+                    self.assertIn(f"-DWIN2WIN_LLVM_REGISTER_RUNS={expected}", command)
+                    self.assertIn("-DCMAKE_CXX_COMPILER=clang-cl", command)
+                    self.assertIn("-DCMAKE_LINKER_TYPE=LLD", command)
+                    return 0, ""
+                build = command[command.index("-C") + 1]
+                compiled = [cpp, ir] if build.name == "clang-llvm" else [cpp]
+                for obj in compiled:
+                    path = build / obj
+                    self.assertFalse(path.exists(), obj)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.touch()
+                runtime = build / "win2win"
+                runtime.mkdir(exist_ok=True)
+                (runtime / "runtime.lib").touch()
+                (build / "sample.exe").write_bytes(build.name.encode())
+                lines = [f"Building CXX object {cpp}", "Linking CXX executable sample.exe"]
+                if ir in compiled:
+                    lines.append(f"Generating {ir}")
+                return 1, "\n".join(lines)
+
+            with patch("measure_warm_compilers.tool_path", side_effect=str), \
+                 patch("measure_warm_compilers.check_settings"), \
+                 patch("measure_warm_compilers.compiler_info", return_value={"COMPILER_ID": "Clang"}), \
+                 patch("measure_warm_compilers.run", side_effect=run) as execute:
+                receipt = json.loads(measure(args).read_bytes())
+            self.assertEqual(execute.call_count, 8)
+            self.assertEqual(receipt["generated_object_sources"], {cpp: ["main.cpp"]})
+            results = receipt["results"]
+            self.assertEqual(results["clang"]["generated_objects_per_rebuild"], 1)
+            self.assertEqual(results["clang-llvm"]["generated_objects_per_rebuild"], 2)
+            self.assertEqual(results["clang-llvm"]["generated_llvm_object_sources"], {ir: "llvm_register_runs.ll"})
+            self.assertEqual(len(results["clang-llvm"]["warm_rebuilds"]), 2)
 
     def test_objects_and_protected_artifacts_stay_in_the_scratch_build(self):
         with TemporaryDirectory() as temporary:

@@ -39,13 +39,17 @@ def cpp_actions(output):
 
 
 def generated_build_actions(output):
-    actions = {"cpp_objects": [], "pch_objects": [], "runtime_objects": [], "links": [],
-               "reconfigured": False}
+    actions = {"cpp_objects": [], "llvm_objects": [], "pch_objects": [], "runtime_objects": [],
+               "links": [], "reconfigured": False}
     for line in output.splitlines():
         if "Re-running CMake..." in line:
             actions["reconfigured"] = True
         if "Linking " in line:
             actions["links"].append(line.split("Linking ", 1)[1])
+        custom = re.match(r'(?:\[\d+/\d+\]\s+)?Generating "?([^"]+\.obj)"?$', line, re.IGNORECASE)
+        if custom:
+            actions["llvm_objects"].append(custom[1].replace("\\", "/"))
+            continue
         match = re.search(r"Building (?:CXX|C|ASM(?:_MASM)?) object (.+)$", line)
         if match is None:
             continue
