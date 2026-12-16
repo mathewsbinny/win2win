@@ -1239,6 +1239,18 @@ batch verified 296 pinned boundaries and 288 static edge records. All
 six graph pins and 22 Verification Mode tests passed. The next helper
 at `0x0042a8e0` and the standalone game entry remain open.
 
+The resource helper at `0x0042a8e0` now matches through its nested
+16-byte allocation request and up to the allocator's
+`TlsGetValue(11)` call at `0x00420bf9`. The joined replay matched
+43 additional instructions, 120 executed bytes, and 16 ordered writes.
+Across the joined path, 122,540 executed bytes and 10,241 writes matched.
+Both allocation wrappers linked byte for byte across 18 and 66 bytes,
+with zero base relocations. Their returns were outside this run, so the
+whole-body ledger count stays at 14,239. The automated batch checked
+338 pinned boundaries and 330 static edge records. All six graph pins
+and all 22 Verification Mode tests passed. The TLS return and object
+construction remain open.
+
 The fixed-address byte-load cohort adds nine byte-exact bodies. Its
 independent checks matched 27 native fixture runs, 27 paired offline
 valid states, and nine paired unmapped-read faults. The linked fixtures
