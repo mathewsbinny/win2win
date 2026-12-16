@@ -81,6 +81,14 @@ returns. With Bink lifted, the paired 45,964-site sample went from
 the C++ path in that variant. Both option comparisons preserved their
 instruction-map and dispatch hashes.
 
+Extending terminal branches to every EFLAGS-only condition raised the
+call-heavy sample to 16,070 LLVM sites and the paired BFBC2 and Bink sample
+to 31,629 sites. In the paired sample, JL, JLE, JGE, JG, JS, and JNS account
+for the 111 additional sites. Both samples kept their instruction and
+dispatch hashes. The authored software-memory comparison matched 1,340
+C++ and LLVM snapshots, including 20 prefix faults. The 1,320 successful
+snapshots also matched the x86 oracle. All six full graph pins matched.
+
 An isolated observed-return prototype moved 981 lifted-Bink returns to
 LLVM with matching state and observation counts. A warmed authored loop
 ran in 0.734 seconds before and 0.807 seconds with fusion. The prototype

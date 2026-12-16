@@ -32,6 +32,7 @@ std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const
 struct TerminalBranchTest {
     std::uint32_t mask;
     bool branch_when_set;
+    bool xor_overflow_into_sign{};
 };
 std::optional<TerminalBranchTest> terminal_branch_test(const lift_instruction::BranchCondition& condition) noexcept;
 

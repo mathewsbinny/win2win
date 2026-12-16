@@ -708,6 +708,16 @@ std::optional<TerminalBranchTest> terminal_branch_test(const lift_instruction::B
     using lift_instruction::BranchPredicate;
     if(condition.decrement_width)return std::nullopt;
     switch(condition.predicate) {
+    case BranchPredicate::overflow:return TerminalBranchTest{OF,true};
+    case BranchPredicate::no_overflow:return TerminalBranchTest{OF,false};
+    case BranchPredicate::sign:return TerminalBranchTest{SF,true};
+    case BranchPredicate::no_sign:return TerminalBranchTest{SF,false};
+    case BranchPredicate::parity:return TerminalBranchTest{PF,true};
+    case BranchPredicate::no_parity:return TerminalBranchTest{PF,false};
+    case BranchPredicate::less:return TerminalBranchTest{SF,true,true};
+    case BranchPredicate::greater_or_equal:return TerminalBranchTest{SF,false,true};
+    case BranchPredicate::less_or_equal:return TerminalBranchTest{SF|ZF,true,true};
+    case BranchPredicate::greater:return TerminalBranchTest{SF|ZF,false,true};
     case BranchPredicate::zero:return TerminalBranchTest{ZF,true};
     case BranchPredicate::nonzero:return TerminalBranchTest{ZF,false};
     case BranchPredicate::below:return TerminalBranchTest{CF,true};
@@ -755,7 +765,15 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
             const auto test=terminal_branch_test(*condition);
             if(!test)break;
             const auto flags=run.flags.empty()?run.value("load i32, ptr %flags, align 4"):run.flags;
-            const auto masked=run.binary("and",flags,std::to_string(test->mask));
+            auto tested_flags=flags;
+            if(test->xor_overflow_into_sign) {
+                // The signed predicate tests SF != OF. Fold OF from bit 11
+                // into bit 7 without changing ZF or the committed flags.
+                const auto overflow=run.binary("and",flags,std::to_string(OF));
+                const auto overflow_at_sign=run.binary("lshr",overflow,"4");
+                tested_flags=run.binary("xor",flags,overflow_at_sign);
+            }
+            const auto masked=run.binary("and",tested_flags,std::to_string(test->mask));
             const std::string compare=test->branch_when_set?"icmp ne i32 ":"icmp eq i32 ";
             const auto taken=run.value(compare+masked+", 0");
             next_eip=run.value("select i1 "+taken+", i32 "+std::to_string(*instruction->target)+

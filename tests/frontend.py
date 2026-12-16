@@ -2913,6 +2913,29 @@ class Frontend(unittest.TestCase):
                 manifest = json.loads((project / 'manifest.json').read_bytes())
                 self.assertEqual(manifest['llvm_register_runs']['terminal_jcc'], 1)
 
+    def test_experimental_llvm_memory_run_finishes_with_signed_and_flag_branches(self):
+        for opcode, mask, compare in ((0x70, 2048, 'ne'), (0x71, 2048, 'eq'),
+                                      (0x78, 128, 'ne'), (0x79, 128, 'eq'),
+                                      (0x7a, 4, 'ne'), (0x7b, 4, 'eq'),
+                                      (0x7c, 128, 'ne'), (0x7d, 128, 'eq'),
+                                      (0x7e, 192, 'ne'), (0x7f, 192, 'eq')):
+            with self.subTest(opcode=hex(opcode)):
+                code = bytes.fromhex(f'8b01 83f801 {opcode:02x}03 31d2 c3 42 c3')
+                project = self.path / f'llvm_flag_jcc_{opcode:02x}'
+                self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
+                            '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves',
+                            '--experimental-llvm-terminal-jcc')
+                ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+                self.assertRegex(ir, rf'(%v\d+) = and i32 %v\d+, {mask}\n'
+                                     rf'  %v\d+ = icmp {compare} i32 \1, 0')
+                if opcode >= 0x7c:
+                    self.assertRegex(ir, r'(%v\d+) = and i32 (%v\d+), 2048\n'
+                                         r'  (%v\d+) = lshr i32 \1, 4\n'
+                                         r'  %v\d+ = xor i32 \2, \3')
+                self.assertIn(', i32 4198410, i32 4198407', ir)
+                manifest = json.loads((project / 'manifest.json').read_bytes())
+                self.assertEqual(manifest['llvm_register_runs']['terminal_jcc'], 1)
+
     def test_llvm_memory_run_stops_at_a_store(self):
         # Two loads, a store, then another load. The store can modify that load.
         image = make_pe(bytes.fromhex('8b01 8b11 8910 8b19 c3'))
