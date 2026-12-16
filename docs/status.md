@@ -86,6 +86,15 @@ set requires independent proof. Remaining work includes the initialization
 paths for six legacy Winsock resolver slots, covering 21 callsites, and the
 writer provenance of a cached factory object.
 
+Offline fixtures have checked dispatch for 3,314 of 3,361 distinct archived
+source/target pairs. The latest batch matched the transfer and the first
+original target instruction for 2,909 new pairs. A follow-up matched 33
+additional transfers to synthetic target markers. Their original target
+behavior remains open. Of the 47 pairs without a checked fixture, 25 need
+an absolute-memory operand context, 21 need a module fixture, and one has
+separate static evidence. All six graph pins matched and the replay batch
+admitted zero new roots or static target sets.
+
 ### Differential correctness
 
 All **4,981,133 pinned instruction sites** use typed lowering, with zero text
