@@ -1,16 +1,27 @@
 # Architecture
 
-Win2Win is a static PE32/i386-to-native-x64 recompiler plus a bounded Windows
-compatibility runtime. Its product path is:
+Win2Win combines two tightly coupled layers serving a two-phase mission
+(see [goal-alignment-audit.md](goal-alignment-audit.md) and
+[reconstruction-roadmap.md](reconstruction-roadmap.md)):
 
-`PE32 bytes -> validated image -> decoded instructions -> conservative CFG ->
-generated C++ -> native x64 executable -> guest state and marshalled host APIs`
+1. **Analyzer & Compatibility x64 Oracle (`src/`, `include/`, `src/runtime/`):**
+   A static PE32/i386-to-x64 analyzer, CFG/RTTI/switch-table extractor, and
+   32-bit-guest compatibility recompiler (C++ and opt-in LLVM IR). Its path is:
 
-The original executable is input data, not a process that Win2Win launches. A
-generated program verifies its input hash, maps the original image into the guest
-address space, and executes statically compiled host code for admitted x86
-instructions. The image remains necessary for data, resources, loader metadata,
-and per-instruction byte guards.
+   `PE32 bytes -> validated image -> decoded instructions -> conservative CFG ->
+   generated C++/LLVM -> compatibility x64 executable -> guest state and marshalled host APIs`
+
+2. **Source Reconstruction & Native x64 Port Pipeline (`tools/source-reconstruction/`):**
+   Consumes the analyzer's pinned graphs, RTTI, and recovery records to recover
+   readable, named-layout C++ source for a **standalone 1:1 Win32 x86 executable**
+   (Phase 1), and then runs type-driven Clang AST widening to produce **compilable
+   native x64 C++ source and a native x64 executable at ≥1:1 performance** (Phase 2).
+
+In the compatibility oracle, the original executable is input data, not a
+process that Win2Win launches. A generated program verifies its input hash, maps
+the original image into the guest address space, and executes statically compiled
+host code for admitted x86 instructions. The image remains necessary for data,
+resources, loader metadata, and per-instruction byte guards.
 
 ## Analysis and generation
 
@@ -138,12 +149,14 @@ The compatibility workflow also checks that the reconstruction consumer can
 read the analyzer's versioned function index and pinned graph streams.
 
 The Python reconstruction tools consume a PE, a hash-bound function index,
-and pinned graph streams. Exporters produce C++ and a source manifest.
-Comparison tools report linked function bytes, base relocations, behavior,
-and whole-file identity separately. The batch runner verifies these receipts
-and runs the labelled Verification Mode suite. Checkpoint assembly takes
-verified module inputs and keeps startup implementation and promotion
-evidence together.
+and pinned graph streams. Shared emulation, Win32 fixture builds, and receipt
+generation live in `reconstruction_runner.py`, and new modules are verified
+declaratively through `run_profile.py` (`win2win.reconstruction-profile.v1`)
+rather than bespoke per-stage scripts. Comparison tools report linked function
+bytes, base relocations, behavior, and whole-file identity separately. The batch
+runner verifies these receipts and runs the labelled Verification Mode suite.
+Checkpoint assembly takes verified module inputs and keeps startup
+implementation and promotion evidence together.
 
 Offline replay checkpoints are local verification artifacts. Each replay
 driver declares the input identities, CPU registers, memory mappings and

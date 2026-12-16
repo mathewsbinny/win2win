@@ -618,6 +618,27 @@ them before using them as promotion inputs. A generic run without
 --checkpoint can select a different nonempty labelled suite and still
 records individual outcomes.
 
+## Verify a declarative reconstruction profile
+
+Use `run_profile.py` (backed by shared helpers in `reconstruction_runner.py`) to
+verify new recovered C++ modules from a `win2win.reconstruction-profile.v1` JSON
+profile without adding per-stage `export_*.py` / `verify_*.py` scripts. From an
+MSVC x86 developer shell:
+
+```powershell
+python -B "$tools/run_profile.py" `
+  --profile "$tools/profiles/thread_handle_table/profile.json" `
+  --image $game --out $check
+```
+
+The runner checks the target PE SHA-256, optional six-file graph pins, ordered
+table slots, IAT imports, and code-region hashes; emulates all declared
+scenarios on the original PE bytes; compiles and links the recovered Win32 C++
+fixture deterministically; runs 10 fresh native launches; and writes
+`profile-report.json`, `behavior.json`, `bytes.json`, `relocations.json`, and
+`whole-pe.json`. Pass `--emulate-only` to run only the PE binding checks and
+original x86 emulation without invoking MSVC.
+
 ## Summarize startup initializer coverage
 
 `summarize_startup_coverage.py` counts original non-null initializer slots backed

@@ -4,41 +4,52 @@ New users and continuation agents should start with
 [`docs/quick-start.md`](docs/quick-start.md). It gives the build, evidence,
 iteration, batching, differential-testing, and handoff order of operations.
 
-Win2Win reconstructs and recompiles **PE32/i386 Windows programs**. The
-current Windows x64 compatibility backend preserves 32-bit guest registers,
-pointers, flags, and addresses. The
-[reconstruction roadmap](docs/reconstruction-roadmap.md) tracks readable C++,
-standalone Win32, compatibility x64, native x64, and later Windows ARM64.
+Win2Win is a two-phase reverse-engineering, source-reconstruction, and native-porting
+platform for **PE32/i386 Windows programs** (with *Battlefield: Bad Company 2* as
+the first full-scale target):
+
+1. **Phase 1 — 99–100% x86 Source Reconstruction:** Recover readable, buildable
+   C++ source with named layouts and behavioral parity, proven **1:1** by a
+   playable standalone Win32 x86 executable.
+2. **Phase 2 — Automated Native x64 Widening & Port:** Run an automated,
+   type-driven Clang/AST widening pipeline over confirmed Phase 1 source to remap
+   pointers, registers, calling conventions, and Win32 APIs into **compilable
+   native x64 C++ source** and a **playable native x64 executable at 1:1 or
+   better performance** (with Windows ARM64 as a later backend).
+
+Win2Win's C++ core (`win2win` CLI + compatibility x64 recompiler/runtime) serves
+as the **ground-truth PE/CFG/RTTI analyzer and 3-way differential reference
+oracle** (original Win32 vs. rebuilt Win32 vs. compatibility x64). See the
+[goal-alignment audit](docs/goal-alignment-audit.md) for the keep/freeze/retire
+boundaries and scaling plan, and the
+[reconstruction roadmap](docs/reconstruction-roadmap.md) for active milestones.
 
 ## What exists now
 
-The December 9 [full-parity audit](docs/roadmap.md) records **13 of 33 checks
-passed (35/100)**. Full acceptance requires 1:1 parity across the complete
-singleplayer campaign, multiplayer, and all DLC.
-
-The 0.2 runtime generates complete CMake/x64 projects for a bounded
-PE32 profile, as well as individual translated slices. It has a Zydis-backed
-analyzer, guarded switch recovery, broad tested integer execution, 80-bit x87
-and SSE/SSE2 helpers, sparse guest memory, fixed-image loading, checked import
-marshalling, heap/file/text APIs and compiled guest callbacks.
-
-The Windows host now has a tested, bounded USER32/GDI/WGL backend: native window
-creation, compiled window callbacks, checked icon resources and an OpenGL
-bootstrap. An author-written original PE32 and its generated x64 version create
-real windows and produce identical triangle framebuffers. Windows, Linux and
-native Windows GUI AddressSanitizer checks passed. See `docs/windowing.md` and
-`verification/windowing-ci.json` for the exact source and acceptance evidence.
-
-Earlier private Windows x64 runs played both recompiled Bink intros, presented
-the interactive main menu, persisted settings, and reached live 3D rendering in
-Operation Aurora. The current BFBC2 and Bink audit pins 4,981,133 instruction
-boundaries and admits 97,530 of 98,100 reviewed function entries. All 22
-Verification Mode tests passed on the audited source.
-
-Checkpoints 1782 and 1783 are retired. Checkpoint 1784 is planned after the
-maintenance pass and fresh audit. See [current status](docs/status.md) for
-checkpoint history and separate discovery, dispatch, correctness, and
-gameplay results.
+* **Shared RE & verification foundation:** The BFBC2 and Bink audit pins
+  **4,981,133 instruction boundaries** and admits **97,530 of 98,100** reviewed
+  function entries (**99.42%**). All 22 Verification Mode tests pass.
+* **Phase 1 (Win32 source reconstruction):** All five First-Implementation-Batch
+  gates are complete (shared recovery record, named BFBC2 resource object,
+  source-level behavioral differential gate, 3-way verification, and Ghidra
+  non-leaf pilot), alongside 14,243 byte-verified leaf bodies, verified VC80
+  SxS activation (`MSVCR80.dll`), hybrid C-ABI CRT isolation, and the new
+  declarative profile runner (`run_profile.py` + `reconstruction_runner.py`)
+  advancing the ordered BFBC2 C++ initializer prefix through slot `0x01405b68`.
+* **Phase 2 (Native x64 widening pilots):** First native AMD64 module verified
+  against both original Win32 snapshots and rebuilt Win32 (`native_formatter`),
+  unattended profile-driven native x64 module build (`native_formatter_profile`),
+  and Clang AST width/narrowing gates (`verify_native_address_rewrite.py`,
+  `audit_recovered_types.py`).
+* **Compatibility x64 oracle (`src/`, `src/runtime/`):** Generates CMake/x64
+  projects (C++ and opt-in LLVM IR) with checked guest memory, 80-bit x87 /
+  SSE2 helpers, and Win32/D3D11/DXGI/USER32/WGL bridges. Earlier private runs
+  played both Bink intros, navigated the main menu, and rendered live 3D
+  Operation Aurora (`35/100` on the [full-parity audit](docs/roadmap.md)). Under
+  the [goal-alignment audit](docs/goal-alignment-audit.md), the compatibility x64
+  backend is kept green as the analyzer and 3-way reference oracle rather than
+  the final native x64 target. See [current status](docs/status.md) for full
+  metrics.
 
 ## Build
 

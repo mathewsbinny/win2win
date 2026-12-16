@@ -14,11 +14,20 @@ Both backends should consume the same recovery evidence as the source exporter.
 
 ## Starting point
 
+The [goal-alignment audit](goal-alignment-audit.md) defines the keep/freeze/retire
+boundaries across the repository: the compatibility x64 backend serves as the
+analyzer and 3-way reference oracle, while new reconstruction work routes through
+the shared runner (`reconstruction_runner.py`) and declarative profile engine
+(`run_profile.py`, schema `win2win.reconstruction-profile.v1`) rather than
+per-stage `export_*.py` / `verify_*.py` scripts.
+
 The [current status](status.md#win32-source-reconstruction) records 14,243
-byte-verified bodies out of 98,358 indexed Win32 entries and a bounded startup
-checkpoint with 2,989 non-null C++ initializer slots verified in order. These
-numbers describe function-byte and startup evidence. Readable source coverage
-and standalone gameplay parity still need their own measurements.
+byte-verified bodies out of 98,358 indexed Win32 entries, a bounded startup
+checkpoint with 2,989 non-null C++ initializer slots verified in order, and
+declarative profile verification advancing the ordered BFBC2 C++ initializer
+prefix through slot `0x01405b68` (`profiles/thread_handle_table/profile.json`).
+These numbers describe function-byte and startup evidence. Readable source
+coverage and standalone gameplay parity still need their own measurements.
 
 The [reconstruction tools](../tools/source-reconstruction/README.md) already
 provide pinned graph checks, native Win32 fixtures, paired replay, and
@@ -136,10 +145,12 @@ boundaries and matched behavior.
   matched the original offline snapshots, rebuilt Win32, and native x64
   across five inputs, plus six shared Win32/x64 failure cases.
 - [ ] **Integrate a native x64 executable.** Expand verified modules and
-  retire transition adapters as their callers migrate. Test startup, menu,
-  gameplay, save/load, and the applicable full parity matrix. Run matched
-  performance measurements after the behavior gates pass and live testing
-  resumes.
+  retire transition adapters (`RuntimeOps` tables, heap-copying 32↔64 bridges,
+  and 32-on-64 Win32/D3D11 marshalling) as their callers migrate so hot paths
+  call native 64-bit Win32/D3D11/SSE2 directly. Test startup, menu, gameplay,
+  save/load, and the applicable full parity matrix. Verify **1:1 or better**
+  frame rate and frame-pacing performance against the original Win32 executable
+  under matched settings once live testing resumes.
 - [ ] **Prove an autonomous native x64 build.** For a supported binary,
   run a clean build from the original 32-bit executable and a checked-in
   profile. A single unattended workflow must produce the native x64

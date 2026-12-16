@@ -370,9 +370,27 @@ TLS intact and matches the original one-byte return. The all-six-pin
 check accounted for 81 instruction boundaries and 102 scoped edge
 records. The composed platform body has one rebuilt relocation site and
 the original regions have none. The fixture PE differs from BFBC2.
-The next ordered slot is `0x01405b60`, target `0x0136f990`. The original
-CRT registration backend and five registry descriptor routines remain
-outside this gate.
+The next ordered slot after the platform initializer is `0x01405b60`, target
+`0x0136f990`. The original CRT registration backend and five registry
+descriptor routines remain outside that gate.
+
+The [declarative profile runner](../tools/source-reconstruction/README.md#verify-a-declarative-reconstruction-profile)
+(`reconstruction_runner.py` + `run_profile.py`, schema `win2win.reconstruction-profile.v1`)
+now consolidates shared x86 Unicorn emulation, Win32 fixture builds, map-symbol
+extraction, and 10-launch behavioral reporting across reconstruction gates
+(`verify_cpp_initializers.py` and `verify_platform_initializer.py` migrated onto
+the shared runner). Using a declarative profile with zero per-stage scripts,
+[profiles/thread_handle_table/profile.json](../tools/source-reconstruction/profiles/thread_handle_table/profile.json)
+advances the ordered C++ initializer prefix across three consecutive slots:
+`0x01405b60` (`0x0136f990`, `ThreadHandleTable32` critical section init and
+`atexit` registration for `0x01381850` -> `0x00518210` `close_all` +
+`DeleteCriticalSection`), `0x01405b64` (`0x0136f9b0`, lazy `TlsAlloc` for
+`0x01502e10`), and `0x01405b68` (`0x0136f9d0`, `InterlockedExchange` zero-reset
+of `0x015661bc`). Three original emulation scenarios matched ten fresh native
+Win32 launches (including live Win32 `CRITICAL_SECTION` and `TlsAlloc`/`TlsFree`
+checks), with all five code regions, seven IAT bindings, and three table slots
+cryptographically pinned. The next ordered slot is `0x01405b6c`, target
+`0x0137e1a0`.
 
 The standalone Win32 checkout rebuilt the authored PE fixture byte for byte
 and passed 20 native launches. Its consumer accounted for all 82 indexed
