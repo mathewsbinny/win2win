@@ -80,6 +80,12 @@ fixtures check fault ordering and the resulting x87 state. Opt-in API lock
 reports identify the initial holder when it can be attributed. Actual BFBC2
 contention and gameplay performance remain pending.
 
+A register-only multiply trial increased C++ status-only eligibility from
+161 to 162 slices on the same 8,269-instruction sample. The newly eligible
+slice already linked without a language exception handler. Both builds had
+1,658 handler-bearing unwind records and a 9,413,632-byte executable. The
+trial ended without an eligibility change in the compiler.
+
 The per-root seed trial cache reduced warm median time from 5.74 seconds to
 1.80 seconds in an authored eight-candidate batch. The combined pinned layout
 trial still runs against current inputs before publishing verified seeds.
