@@ -68,6 +68,11 @@ jobs:
           Copy-Item build/seed-batch/release/win2win-seed-batch.exe build/win2win-seed-batch.exe
           python -B tests/seed_batch.py --packaged-tool build/win2win.exe
           exit $LASTEXITCODE
+      - name: Record the analyzer pin for standalone verification
+        shell: pwsh
+        run: |
+          $digest = (Get-FileHash build/win2win.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Output "Win32 matching-PE analyzer SHA-256: $digest"
       - uses: actions/upload-artifact@v6
         with:
           name: windows-x64-onboarding-tools
