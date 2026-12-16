@@ -503,6 +503,13 @@ With identical runtime artifacts, the linked Clang/LLD sample shrank
 from 23,980,032 to 23,972,352 bytes. Virtual `.text` fell by 7,808 bytes.
 The baseline preparation and candidate rebuilt different object sets.
 
+Short straight-line slices ending in an external direct jump can reuse
+the switch-free resume path. Each instruction retains its exact entry
+address and guard. The pinned sample gained 22 such slices, emitted
+944 fewer C++ bytes, and preserved all LLVM shards, the dispatcher and
+the instruction map. The native fixture matched 18,720 observations
+across baseline and candidate builds.
+
 In an authored nested CRT initializer, the throwing and deferred
 software-memory paths matched the read fault, three retired instructions
 in the inner callback, guest registers and flags, and the remaining

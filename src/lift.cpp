@@ -1601,7 +1601,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         out<<"void compiled_step_slice(wr::Cpu&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&) {}\n"
            <<"bool compiled_step(wr::Cpu&,wr::Memory&,std::uint64_t&) { return false; }\n";
     };
-    std::size_t linear_resume_functions=0,status_only_slices=0;
+    std::size_t linear_resume_functions=0,linear_tail_jump_resume_functions=0,status_only_slices=0;
     if(project_options.function_lift) {
 
         std::map<Address,std::vector<const PageInsn*>> fn_insns;
@@ -1746,11 +1746,13 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                 const auto fast_entry=project_options.fast_codegen && vec.front()->pc==ea
                     ? std::optional<Address>{ea} : std::nullopt;
                 const bool single_case=fast_entry && vec.size()==1;
-                // Short straight-line leaves can enter the first instruction directly.
-                // Keep a bounded, exact-address resume path for slice limits and RET.
+                // Short straight-line leaves retain exact-address resume for every
+                // instruction. A direct tail jump may exit to another slice.
+                const auto& tail=*vec.back();
+                const bool external_tail_jump=tail.flow==Flow::jump && tail.target && !in_fn(*tail.target);
                 std::span<const PageInsn* const> linear_resume;
                 if(fast_entry && !single_case && vec.size()<=4 &&
-                   !vec.back()->unsupported && vec.back()->flow==Flow::ret) {
+                   !tail.unsupported && (tail.flow==Flow::ret || external_tail_jump)) {
                     bool straight=true;
                     for(std::size_t n=0;n+1<vec.size();++n) {
                         const auto& pi=*vec[n];
@@ -1759,7 +1761,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                     if(straight)linear_resume=std::span(vec).subspan(1);
                 }
                 const bool without_switch=single_case || !linear_resume.empty();
-                linear_resume_functions+=!linear_resume.empty();
+                linear_resume_functions+=!linear_resume.empty() && !external_tail_jump;
+                linear_tail_jump_resume_functions+=!linear_resume.empty() && external_tail_jump;
                 if(fast_entry && !without_switch)goto_targets.insert(*fast_entry);
                 const auto byte_table="kBytes_"+sym;
                 const bool compact_verify=!vec.empty() && (vec.back()->pc - ea) < 65536u;
@@ -2393,6 +2396,8 @@ endif()
     if(project_options.function_lift && project_options.fast_codegen)
         manifest<<",\"cross_block_flag_groups\":"<<cross_block_flag_groups
                 <<",\"linear_resume_functions\":"<<linear_resume_functions;
+    if(linear_tail_jump_resume_functions)
+        manifest<<",\"linear_tail_jump_resume_functions\":"<<linear_tail_jump_resume_functions;
     if(project_options.deferred_cpp_stack)
         manifest<<",\"status_only_slices\":"<<status_only_slices;
     if(project_options.llvm_register_runs) {

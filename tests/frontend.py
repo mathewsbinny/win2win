@@ -2597,6 +2597,34 @@ class Frontend(unittest.TestCase):
         manifest = json.loads((project / 'manifest.json').read_bytes())
         self.assertEqual(manifest['linear_resume_functions'], 1)
 
+    def test_fast_linear_tail_jump_keeps_exact_resume(self):
+        # mov ecx,eax; jmp separate target; target: ret.
+        code = bytes.fromhex('89c1 eb0c').ljust(0x10, b'\xcc') + b'\xc3'
+        project = self.path / 'linear_tail'
+        options = ('--function-lift', '--fast-codegen')
+        self.invoke('project', make_pe(code), project, *options, '--seed', '0x401010')
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        primary, _ = source.split('void fn_401010(', 1)
+        self.assertNotIn('switch(s.eip)', primary)
+        self.assertIn('if(s.eip!=0x401000u){', primary)
+        self.assertIn('if(s.eip==0x401002u)goto L_401002;', primary)
+        self.assertNotIn('if(s.eip==0x401001u)', primary)
+        self.assertIn('guard.before_deferred(0x401000u,0,', primary)
+        self.assertIn('guard.before_deferred(0x401002u,1,', primary)
+        self.assertIn('if(++completed==limit)return;goto L_401002;', primary)
+        self.assertIn('s.eip=target;', primary)
+        self.assertIn('last_pc=0x401002u;++completed;return;', primary)
+        manifest = json.loads((project / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['linear_resume_functions'], 0)
+        self.assertEqual(manifest['linear_tail_jump_resume_functions'], 1)
+
+        # The same shape with a local backward edge keeps its existing switch.
+        loop = self.path / 'linear_loop'
+        self.invoke('project', make_pe(bytes.fromhex('89c1 ebfc')), loop, *options)
+        self.assertIn('switch(s.eip)', (loop / 'fn_group_0.cpp').read_text(encoding='utf-8'))
+        manifest = json.loads((loop / 'manifest.json').read_bytes())
+        self.assertNotIn('linear_tail_jump_resume_functions', manifest)
+
     def test_cross_block_flag_proof_follows_transfers_and_keeps_flag_readers(self):
         # add eax,1; mov ecx,eax; jmp target; padding; sub edx,edx; ret.
         project = self.path / 'add_jump'

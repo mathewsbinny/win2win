@@ -611,6 +611,9 @@ Short straight-line functions ending in a return can enter directly without
 an instruction switch. Resuming at an interior instruction still checks its
 exact address. The manifest counts these functions under
 `linear_resume_functions`.
+The same path serves short straight-line functions ending in a direct
+jump to another slice. These are counted separately under
+`linear_tail_jump_resume_functions`.
 
 For repeated function-lift builds, add `--incremental-layout`. It groups
 functions without recovered source filenames by 16 KiB guest address ranges.
