@@ -650,75 +650,76 @@ public:
           , hardware_fault_arena_(mem.is_multithreaded() ? nullptr : base)
 #endif
     {}
-    Memory::U32 load(Memory::U32 a,unsigned w) const {
-        if(base) [[likely]] {
-#ifdef WIN2WIN_HW_FAULT_MEM
-            if(!m.is_multithreaded()) {
-                if(w==32) {
-                    if((a&3u)==0) [[likely]] return std::atomic_ref<Memory::U32>(*reinterpret_cast<Memory::U32*>(base+a)).load(std::memory_order_relaxed);
-                    Memory::U32 v;std::memcpy(&v,base+a,4);return v;
-                }
-                if(w==16) {
-                    if((a&1u)==0) [[likely]] return std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(base+a)).load(std::memory_order_relaxed);
-                    std::uint16_t v;std::memcpy(&v,base+a,2);return v;
-                }
-                return std::atomic_ref<std::uint8_t>(base[a]).load(std::memory_order_relaxed);
-            }
-#endif
-            const unsigned bytes=w>>3;
-            const std::uint8_t perm=std::atomic_ref<std::uint8_t>(perms[a>>12]).load(std::memory_order_acquire);
-            if((perm&Memory::Read) && ((a&(Memory::PAGE-1))+bytes<=Memory::PAGE)) [[likely]] {
-                if(w==32) {
-                    if((a&3u)==0) [[likely]] return std::atomic_ref<Memory::U32>(*reinterpret_cast<Memory::U32*>(base+a)).load(std::memory_order_relaxed);
-                    Memory::U32 v;std::memcpy(&v,base+a,4);return v;
-                }
-                if(w==16) {
-                    if((a&1u)==0) [[likely]] return std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(base+a)).load(std::memory_order_relaxed);
-                    std::uint16_t v;std::memcpy(&v,base+a,2);return v;
-                }
-                return std::atomic_ref<std::uint8_t>(base[a]).load(std::memory_order_relaxed);
-            }
-        }
-        return m.load(a,w);
+    // These paths never take a host page fault intentionally. Deferred
+    // accesses use them before entering the checked cold fault bridge.
+    bool try_load_flat(Memory::U32 a,unsigned w,Memory::U32& value) const {
+        if(!base)return false;
+        const unsigned bytes=w>>3;
+        const std::uint8_t perm=std::atomic_ref<std::uint8_t>(perms[a>>12]).load(std::memory_order_acquire);
+        if(!(perm&Memory::Read) || (a&(Memory::PAGE-1))+bytes>Memory::PAGE)return false;
+        value=load_flat_bytes(a,w);
+        return true;
     }
-    void store(Memory::U32 a,Memory::U32 v,unsigned w) const {
-        if(base) [[likely]] {
-            const unsigned bytes=w>>3;
+    bool try_store_flat(Memory::U32 a,Memory::U32 value,unsigned w) const {
+        if(!base)return false;
+        const unsigned bytes=w>>3;
+        const std::uint8_t perm=std::atomic_ref<std::uint8_t>(perms[a>>12]).load(std::memory_order_acquire);
+        if(!(perm&Memory::FLAT_WRITABLE) || (a&(Memory::PAGE-1))+bytes>Memory::PAGE)return false;
+        store_flat_bytes(a,value,w);
+        return true;
+    }
+    Memory::U32 load(Memory::U32 a,unsigned w) const {
 #ifdef WIN2WIN_HW_FAULT_MEM
-            if(!m.is_multithreaded()) {
-                const std::uint8_t perm=std::atomic_ref<std::uint8_t>(perms[a>>12]).load(std::memory_order_relaxed);
-                if(!(perm&Memory::Execute)) [[likely]] {
-                    if(w==32) {
-                        if((a&3u)==0) [[likely]] { std::atomic_ref<Memory::U32>(*reinterpret_cast<Memory::U32*>(base+a)).store(v,std::memory_order_relaxed); return; }
-                        std::memcpy(base+a,&v,4);return;
-                    }
-                    if(w==16) {
-                        if((a&1u)==0) [[likely]] { std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(base+a)).store(std::uint16_t(v),std::memory_order_relaxed); return; }
-                        const auto v16=std::uint16_t(v);std::memcpy(base+a,&v16,2);return;
-                    }
-                    std::atomic_ref<std::uint8_t>(base[a]).store(std::uint8_t(v),std::memory_order_relaxed);
-                    return;
-                }
-                (void)bytes;
-            }
+        if(base && !m.is_multithreaded())return load_flat_bytes(a,w);
 #endif
-            const std::uint8_t perm=std::atomic_ref<std::uint8_t>(perms[a>>12]).load(std::memory_order_acquire);
-            if((perm&Memory::FLAT_WRITABLE) && ((a&(Memory::PAGE-1))+bytes<=Memory::PAGE)) [[likely]] {
-                if(w==32) {
-                    if((a&3u)==0) [[likely]] { std::atomic_ref<Memory::U32>(*reinterpret_cast<Memory::U32*>(base+a)).store(v,std::memory_order_relaxed); return; }
-                    std::memcpy(base+a,&v,4);return;
-                }
-                if(w==16) {
-                    if((a&1u)==0) [[likely]] { std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(base+a)).store(std::uint16_t(v),std::memory_order_relaxed); return; }
-                    const auto v16=std::uint16_t(v);std::memcpy(base+a,&v16,2);return;
-                }
-                std::atomic_ref<std::uint8_t>(base[a]).store(std::uint8_t(v),std::memory_order_relaxed);
+        Memory::U32 value{};
+        return try_load_flat(a,w,value)?value:m.load(a,w);
+    }
+    void store(Memory::U32 a,Memory::U32 value,unsigned w) const {
+#ifdef WIN2WIN_HW_FAULT_MEM
+        if(base && !m.is_multithreaded()) {
+            const std::uint8_t perm=std::atomic_ref<std::uint8_t>(perms[a>>12]).load(std::memory_order_relaxed);
+            if(!(perm&Memory::Execute)) {
+                store_flat_bytes(a,value,w);
                 return;
             }
         }
-        m.store(a,v,w);
+#endif
+        if(!try_store_flat(a,value,w))m.store(a,value,w);
     }
 
+private:
+    Memory::U32 load_flat_bytes(Memory::U32 a,unsigned w) const {
+        if(w==32) {
+            if((a&3u)==0) [[likely]]
+                return std::atomic_ref<Memory::U32>(*reinterpret_cast<Memory::U32*>(base+a)).load(std::memory_order_relaxed);
+            Memory::U32 v;std::memcpy(&v,base+a,4);return v;
+        }
+        if(w==16) {
+            if((a&1u)==0) [[likely]]
+                return std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(base+a)).load(std::memory_order_relaxed);
+            std::uint16_t v;std::memcpy(&v,base+a,2);return v;
+        }
+        return std::atomic_ref<std::uint8_t>(base[a]).load(std::memory_order_relaxed);
+    }
+    void store_flat_bytes(Memory::U32 a,Memory::U32 value,unsigned w) const {
+        if(w==32) {
+            if((a&3u)==0) [[likely]]
+                std::atomic_ref<Memory::U32>(*reinterpret_cast<Memory::U32*>(base+a)).store(value,std::memory_order_relaxed);
+            else std::memcpy(base+a,&value,4);
+            return;
+        }
+        if(w==16) {
+            const auto v16=std::uint16_t(value);
+            if((a&1u)==0) [[likely]]
+                std::atomic_ref<std::uint16_t>(*reinterpret_cast<std::uint16_t*>(base+a)).store(v16,std::memory_order_relaxed);
+            else std::memcpy(base+a,&v16,2);
+            return;
+        }
+        std::atomic_ref<std::uint8_t>(base[a]).store(std::uint8_t(value),std::memory_order_relaxed);
+    }
+
+public:
     template<unsigned Width>
     Memory::U32 atomic_xchg(Memory::U32 address,Memory::U32 desired) const {
         if(auto* cell=atomic_cell<Width>(address)) {

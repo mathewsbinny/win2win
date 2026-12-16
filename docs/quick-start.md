@@ -458,7 +458,9 @@ within a page. The generated slice still checks the original bytes at each
 instruction when its whole-region proof is unavailable or invalidated.
 Fast function slices return budget and verification failure statuses to
 the dispatcher, which reports the fault with the original guest PC and
-retirement state.
+retirement state. Fast C++ scalar moves can also return memory faults
+through the dispatcher. With software memory checks, successful same-page
+accesses still use the inline permission-checked path.
 Short straight-line functions ending in a return can enter directly without
 an instruction switch. Resuming at an interior instruction still checks its
 exact address. The manifest counts these functions under

@@ -1037,22 +1037,37 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                <<"(s.r.data(),&fm"<<xmm_argument(emission->uses_xmm)<<")){run.llvm_memory_fault_pending=true;return;}\n";
             emit_fallthrough(out,pi);
         }
-        if(emission->uses_xmm) {
-            // Scalar SSE C++ fallback already uses checked Memory accesses.
-            if(!grouped)out<<"#else\n";
-            return !grouped;
+        if(!grouped)out<<"#else\n";
+        return !grouped;
+    };
+    const auto emit_deferred_move=[&](std::ostream& out,const PageInsn& pi) {
+        if(!defer_code_guard_faults || pi.unsupported || !pi.may_fault || pi.needs_full_cpu)return false;
+        const auto transfer=lift_scalar_transfer::lower(graph.instructions.at(pi.pc));
+        const auto* move=transfer?std::get_if<lift_scalar_transfer::Move>(&*transfer):nullptr;
+        if(!move)return false;
+        const auto* from=std::get_if<lift_operands::MemoryOperand>(&move->source);
+        const auto* to=std::get_if<lift_operands::MemoryOperand>(&move->destination);
+        if(bool(from)==bool(to))return false;
+        const auto& memory=from?*from:*to;
+        if(memory.width!=8 && memory.width!=16 && memory.width!=32)return false;
+        const auto address=lift_operands::render_address(memory.address);
+        const auto width=std::to_string(memory.width);
+        constexpr auto fault=")){run.llvm_memory_fault_pending=true;return;}";
+        if(from) {
+            out<<"{wr::U32 value;if(!wr::detail::load_flat_deferred(fm,"<<address<<','<<width<<",value"<<fault;
+            const auto value=move->sign_extend_width
+                ?"wr::sign_extend(value,"+std::to_string(move->sign_extend_width)+")":"value";
+            out<<lift_operands::render_write(move->destination,value)<<'}';
+        } else {
+            out<<"if(!wr::detail::store_flat_deferred(fm,"<<address<<','
+               <<lift_operands::render_read(move->source)<<','<<width<<fault;
         }
-        out<<(grouped?"#if":"#elif");
-        // Keep the host AV within a translator-enabled catch frame on clang-cl.
-        out<<" defined(WIN2WIN_HW_FAULT_MEM) && defined(__clang__)\n"
-           <<emission->bridged_cpp;
         emit_fallthrough(out,pi);
-        out<<"#else\n";
         return true;
     };
     const auto emit_case_effects=[&](std::ostream& out,const PageInsn& pi) {
         const bool has_llvm=emit_llvm_memory_move(out,pi);
-        emit_body(out,pi);
+        if(!emit_deferred_move(out,pi))emit_body(out,pi);
         if(has_llvm)out<<"#endif\n";
         out<<"last_pc="<<number(pi.pc)<<";";
     };
@@ -1073,9 +1088,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         out<<"run.completed=completed;run.last_pc=last_pc;++run.call_depth;"
            <<callee<<"(s,cpu_out,fm,m,budget,run);"
            <<"--run.call_depth;completed=run.completed;last_pc=run.last_pc;";
-        if(defer_code_guard_faults)out<<"if(run.code_guard_fault!=wr::CodeGuardFault::none)return;";
-        if(project_options.llvm_memory_moves)
-            out<<"\n#ifdef WIN2WIN_LLVM_REGISTER_RUNS\nif(run.llvm_memory_fault_pending)return;\n#endif\n";
+        if(defer_code_guard_faults)
+            out<<"if(run.llvm_memory_fault_pending || run.code_guard_fault!=wr::CodeGuardFault::none)return;";
         out<<"if(s.eip=="<<number(continuation)<<" && completed<limit)goto "<<label_name(continuation)<<";";
     };
     struct SliceCases {
@@ -1176,8 +1190,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     const auto emit_slice_dispatch=[&](std::ostream& out,const auto& emit_lookup,bool uses_indirect_cache=false) {
         if(defer_code_guard_faults)
             out<<"#include <win2win/generated_runtime_abi.hpp>\n"
-               <<"#if WR_DEFERRED_CODE_GUARD_ABI != 1\n"
-               <<"#error Fast function slices require deferred code guard ABI 1\n#endif\n";
+               <<"#if WR_DEFERRED_CODE_GUARD_ABI != 1 || WR_DEFERRED_CPP_MEMORY_ABI != 1\n"
+               <<"#error Fast function slices require deferred code guard and C++ memory ABI 1\n#endif\n";
         if(project_options.llvm_memory_moves)
             out<<"#if defined(WIN2WIN_LLVM_REGISTER_RUNS) && WR_LLVM_DEFERRED_MEMORY_FAULT_ABI != 1\n"
                <<"#error Experimental LLVM memory moves require deferred fault ABI 1\n#endif\n";
@@ -1195,9 +1209,9 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         if(defer_code_guard_faults)
             out<<"if(const auto fault=run.code_guard_fault;fault!=wr::CodeGuardFault::none){"
                <<"run.code_guard_fault=wr::CodeGuardFault::none;wr::LiftedCodeGuard::rethrow_deferred(fault,s.eip);}\n";
-        if(project_options.llvm_memory_moves)
-            out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\nif(run.llvm_memory_fault_pending){"
-               <<"run.llvm_memory_fault_pending=false;wr::detail::rethrow_llvm_memory_fault();}\n#endif\n";
+        if(defer_code_guard_faults)
+            out<<"if(run.llvm_memory_fault_pending){"
+               <<"run.llvm_memory_fault_pending=false;wr::detail::rethrow_deferred_memory_fault();}\n";
         out<<"if(run.completed==before || !run.allow_cross_page)return;\n"
            <<"}\n}\n"
            <<"bool compiled_step(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) { wr::PageSliceRun run{};run.limit=1;run.allow_cross_page=false;compiled_step_slice(s,m,budget,run);return run.completed!=0; }\n";

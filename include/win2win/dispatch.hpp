@@ -13,6 +13,22 @@ extern "C" U32 wr_llvm_sse_store32(const FlatMem* memory,U32 address,U32 value) 
 extern "C" std::uint64_t wr_llvm_stack_load(const FlatMem* memory,U32 address,U32 width) noexcept;
 extern "C" U32 wr_llvm_stack_store(const FlatMem* memory,U32 address,U32 value,U32 width) noexcept;
 [[noreturn]] void rethrow_llvm_memory_fault();
+[[noreturn]] void rethrow_deferred_memory_fault();
+inline bool load_flat_deferred(const FlatMem& memory,U32 address,unsigned width,U32& value) noexcept {
+#ifndef WIN2WIN_HW_FAULT_MEM
+    if(memory.try_load_flat(address,width,value))return true;
+#endif
+    const auto result=wr_llvm_memory_load_small(&memory,address,width);
+    if(result>>32)return false;
+    value=U32(result);
+    return true;
+}
+inline bool store_flat_deferred(const FlatMem& memory,U32 address,U32 value,unsigned width) noexcept {
+#ifndef WIN2WIN_HW_FAULT_MEM
+    if(memory.try_store_flat(address,value,width))return true;
+#endif
+    return !wr_llvm_memory_store_small(&memory,address,value,width);
+}
 inline U32 load32_with_fault_bridge(const FlatMem& memory,U32 address) {
     const auto result=wr_llvm_memory_load32(&memory,address);
     if(result>>32)rethrow_llvm_memory_fault();
@@ -78,8 +94,8 @@ struct PageSliceRun {
     // instruction before entering a slice. Worker budget checkouts only reserve it.
     bool first_instruction_prepaid{true};
     IndirectDispatchCache* indirect_cache{};
-    // A generated LLVM memory bridge recorded an exception on this thread.
-    // Propagate the status through slices to the dispatcher's rethrow point.
+    // The generated memory bridge recorded an exception on this thread.
+    // Keep the original member name for older LLVM-generated projects.
     bool llvm_memory_fault_pending{};
     CodeGuardFault code_guard_fault{};
 };

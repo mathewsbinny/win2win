@@ -24,7 +24,6 @@ std::optional<Emission> emit_branch(std::string_view symbol,const Instruction& c
 
 // Returns a status before the caller advances the guest instruction pointer.
 struct MemoryMoveEmission : Emission {
-    std::string bridged_cpp;
     bool narrow{};
 };
 std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const Instruction& instruction);

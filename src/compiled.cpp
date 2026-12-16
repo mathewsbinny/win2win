@@ -87,8 +87,12 @@ extern "C" U32 wr_llvm_stack_store(const FlatMem* memory,U32 address,U32 value,U
     return memory_store(memory->m,address,value,width);
 }
 
-WIN2WIN_COLD_FAULT void rethrow_llvm_memory_fault() {
+WIN2WIN_COLD_FAULT void rethrow_deferred_memory_fault() {
     rethrow_slice_exception();
+}
+
+void rethrow_llvm_memory_fault() {
+    rethrow_deferred_memory_fault();
 }
 
 #undef WIN2WIN_COLD_FAULT

@@ -2476,14 +2476,27 @@ class Frontend(unittest.TestCase):
         self.assertIn('call i32 @wr_llvm_memory_store32', ir)
         self.assertIn('label %fault.1, label %access.1', ir)
         source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
-        self.assertNotIn('wr::detail::rethrow_llvm_memory_fault();', source)
+        self.assertNotIn('wr::detail::rethrow_deferred_memory_fault();', source)
         self.assertIn('run.llvm_memory_fault_pending=true;return;', source)
         dispatcher = (project / 'dispatch.cpp').read_text(encoding='utf-8')
-        self.assertEqual(dispatcher.count('wr::detail::rethrow_llvm_memory_fault();'), 1)
+        self.assertEqual(dispatcher.count('wr::detail::rethrow_deferred_memory_fault();'), 1)
         self.assertIn('if(run.llvm_memory_fault_pending)', dispatcher)
-        self.assertIn('wr::detail::load32_with_fault_bridge(fm,', source)
-        self.assertIn('wr::detail::store32_with_fault_bridge(fm,', source)
+        self.assertIn('wr::detail::load_flat_deferred(fm,', source)
+        self.assertIn('wr::detail::store_flat_deferred(fm,', source)
         self.assertIn('s.eip=0x401002u;', source)
+
+    def test_fast_cpp_memory_move_fault_status_reaches_dispatcher(self):
+        # mov ah,[ecx]; movsx edx,word [ebx]; mov [eax],edx; ret
+        image = make_pe(bytes.fromhex('8a21 0fbf13 8910 c3'))
+        project = self.path / 'deferred_cpp_memory'
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen')
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertEqual(source.count('wr::detail::load_flat_deferred('), 2)
+        self.assertEqual(source.count('wr::detail::store_flat_deferred('), 1)
+        self.assertIn('wr::sign_extend(value,16)', source)
+        self.assertNotIn('rethrow_deferred_memory_fault', source)
+        dispatcher = (project / 'dispatch.cpp').read_text(encoding='utf-8')
+        self.assertEqual(dispatcher.count('wr::detail::rethrow_deferred_memory_fault();'), 1)
 
     def test_fast_function_code_guard_status_reaches_dispatcher(self):
         image = make_pe(bytes.fromhex('e81b000000 43 c3').ljust(0x20, b'\xcc') + b'\xc3')
@@ -2491,7 +2504,7 @@ class Frontend(unittest.TestCase):
         self.invoke('project', image, project, '--function-lift', '--fast-codegen')
         source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
         call = source.split('fn_401020(s,cpu_out,fm,m,budget,run);', 1)[1]
-        self.assertIn('if(run.code_guard_fault!=wr::CodeGuardFault::none)return;',
+        self.assertIn('if(run.llvm_memory_fault_pending || run.code_guard_fault!=wr::CodeGuardFault::none)return;',
                       call.split('goto L_401005;', 1)[0])
         self.assertIn('run.code_guard_fault))return;', source)
         self.assertNotIn('rethrow_deferred(', source)
@@ -2507,7 +2520,8 @@ class Frontend(unittest.TestCase):
                     '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves')
         source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
         call = source.split('fn_401020(s,cpu_out,fm,m,budget,run);', 1)[1]
-        self.assertIn('if(run.llvm_memory_fault_pending)return;', call.split('goto L_401005;', 1)[0])
+        self.assertIn('if(run.llvm_memory_fault_pending || run.code_guard_fault!=wr::CodeGuardFault::none)return;',
+                      call.split('goto L_401005;', 1)[0])
         self.assertIn('run.llvm_memory_fault_pending=true;return;', source)
 
     def test_llvm_narrow_memory_moves_keep_width_and_segment_checks(self):
@@ -2531,8 +2545,8 @@ class Frontend(unittest.TestCase):
         self.assertNotIn('@wr_llvm_move_L_40100b', ir)
         self.assertIn('ashr i32', ir)
         source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
-        self.assertIn('wr::detail::load_small_with_fault_bridge', source)
-        self.assertIn('wr::detail::store_small_with_fault_bridge', source)
+        self.assertIn('wr::detail::load_flat_deferred', source)
+        self.assertIn('wr::detail::store_flat_deferred', source)
         self.assertIn('wr::segment_address', source)
 
     def test_llvm_sse_moves_keep_lane_and_memory_rules(self):

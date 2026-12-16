@@ -669,36 +669,26 @@ std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const
             run.ir<<"  ret i32 "<<status<<'\n';
         }
         return MemoryMoveEmission{run.function("i32",symbol,memory_move_parameters,"ptr nonnull align 16 %xmm"),
-                                  {},false};
+                                  false};
     }
     const auto* src=std::get_if<lift_operands::MemoryOperand>(&move->source);
     const auto& memory=src?*src:std::get<lift_operands::MemoryOperand>(move->destination);
 
-    const auto cpp_address=lift_operands::render_address(memory.address,lift_operands::AddressUse::memory_access);
     const bool narrow=memory.width!=32;
-    const auto cpp_width=narrow?","+std::to_string(memory.width):std::string{};
-    std::string cpp;
     if(src) {
         const auto result=run.load_memory(*src);
         const auto failed=run.value("icmp uge i64 "+result+", 4294967296");
         run.ir<<"  br i1 "<<failed<<", label %fault, label %loaded\nfault:\n  ret i32 1\nloaded:\n";
         run.write_loaded(*move,result);
         run.finish({},"i32 0");
-        std::string read=narrow?"wr::detail::load_small_with_fault_bridge(fm,":"wr::detail::load32_with_fault_bridge(fm,";
-        read+=cpp_address+cpp_width+")";
-        if(move->sign_extend_width)
-            read="wr::sign_extend("+read+","+std::to_string(move->sign_extend_width)+")";
-        cpp=lift_operands::render_write(move->destination,read);
     } else {
         const auto address=run.effective_address(memory.address);
         const auto bits=run.read(move->source);
         if(bits.empty())return std::nullopt;
         const auto status=run.store_memory(address,memory.width,bits);
         run.ir<<"  ret i32 "<<status<<'\n';
-        cpp=narrow?"wr::detail::store_small_with_fault_bridge(fm,":"wr::detail::store32_with_fault_bridge(fm,";
-        cpp+=cpp_address+","+lift_operands::render_read(move->source)+cpp_width+");";
     }
-    return MemoryMoveEmission{run.function("i32",symbol,memory_move_parameters,{}),std::move(cpp),narrow};
+    return MemoryMoveEmission{run.function("i32",symbol,memory_move_parameters,{}),narrow};
 }
 
 std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
