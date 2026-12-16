@@ -3497,6 +3497,28 @@ class Frontend(unittest.TestCase):
         self.assertIn('wr::shufps(s.fp,0,1,0x1bu);', cpp)
         self.assertIn('wr::shufps(s,m,0,', cpp)
 
+    def test_llvm_unpack_singles_only_admits_register_sources(self):
+        # MOVAPS; UNPCKLPS across two registers; UNPCKHPS with the same register.
+        code = bytes.fromhex('0f28c2 0f14c1 0f15c0 c3')
+        code = code.ljust(0x20, b'\xcc') + bytes.fromhex('0f28c2 0f1401 0f1501 c3')
+        project = self.path / 'llvm_unpack_singles'
+        self.invoke('project', make_pe(code), project, '--entry-only', '--seed', '0x401020',
+                    '--function-lift', '--fast-codegen', '--experimental-llvm-register-runs',
+                    '--experimental-llvm-memory-moves')
+        coverage = json.loads((project / 'llvm-backend-coverage.json').read_bytes())
+        rows = {row['mnemonic']: row for row in coverage['mnemonics']}
+        for mnemonic, pc in (('unpcklps', 0x401023), ('unpckhps', 0x401026)):
+            row = rows[mnemonic]
+            self.assertEqual((row['llvm_sites'], row['cpp_only_sites']), (1, 1))
+            self.assertEqual(row['first_cpp_only_pc'], pc)
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertIn('<i32 0, i32 4, i32 1, i32 5>', ir)
+        self.assertIn('<i32 2, i32 6, i32 3, i32 7>', ir)
+        cpp = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('_mm_unpacklo_ps', cpp)
+        self.assertIn('_mm_unpackhi_ps', cpp)
+        self.assertIn('wr::sse_mem_load128(m,', cpp)
+
     def test_llvm_packed_integer_instructions_keep_xmm_lanes(self):
         # Bitwise XMM operations, lane-wise wrapping arithmetic and PMULLW.
         code = bytes.fromhex(

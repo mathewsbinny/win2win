@@ -457,6 +457,14 @@ to 23,857,664 bytes. The two builds rebuilt the same two C++ objects and
 two LLVM objects before linking. The measured virtual `.text` size fell
 by 80 bytes.
 
+The LLVM backend now lowers register-source UNPCKLPS and UNPCKHPS as
+integer lane shuffles. Memory operands still use the checked C++ path.
+The pinned 45,964-site sample moved its one UNPCKLPS site into LLVM,
+bringing the total to 35,622. The dispatcher and instruction map
+matched. Three build variants each matched 30 authored x86 snapshots,
+including same-register operands, NaN payloads, short budgets and
+interior entry. The linked fixture stayed at 100,352 bytes.
+
 The opt-in `--experimental-llvm-terminal-register-jcc` option added 1,389
 unique LLVM sites to the 45,964-site BFBC2 and Bink sample, reaching
 35,621. That includes 517 new `CMP` or `TEST` sites and 872 conditional
