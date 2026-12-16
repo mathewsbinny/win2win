@@ -529,7 +529,10 @@ All 864 files matched with mixed register runs off. The 397 authored
 cases matched Unicorn in six configurations, including stale code,
 interior entry and short budgets. The linked fixture was unchanged
 with flag tracking enabled and grew by 512 bytes with it disabled.
-All 22 Verification Mode tests passed.
+All 22 Verification Mode tests passed. Both matched sample links were
+23,977,472 bytes. Virtual `.text` grew by 192 bytes. One warm pair
+rebuilt the same C++ and LLVM objects and linked in 1.36 and 1.16
+seconds, with unchanged runtime and precompiled headers.
 
 Enabling shared retirement tails together with register terminal Jcc
 reuses the original branch's successor and retirement code at 890 sites.
