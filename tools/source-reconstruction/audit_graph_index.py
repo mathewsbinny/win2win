@@ -20,6 +20,8 @@ from reconstruction_coverage import GraphEdges
 from verify_graph_export import compare as verify_export, read_json
 
 
+HANDOFF_GRAPH_FILES = ("graph-manifest.json", "pcs.u32le", "edges.u32le", "switches.u32le",
+                       "ingress.u32le", "ingress-provenance.u32le")
 REVIEW_SCHEMA = "win2win.graph-index-review.v1"
 REVIEW_STATES = {"historical_exclusion", "explained", "open"}
 
@@ -200,20 +202,53 @@ def audit(image, index, raw_sha256, pins, graph, review, output):
     return summary
 
 
+def handoff_inputs(directory, image):
+    directory = directory.resolve(strict=True)
+    receipt = read_json(directory / "handoff-manifest.json")
+    if not isinstance(receipt, dict) or receipt.get("schema") != "win2win.reconstruction-handoff.v1":
+        raise ValueError("unsupported reconstruction handoff schema")
+    if receipt["image_sha256"] != digest(image):
+        raise ValueError("handoff belongs to a different PE32 image")
+    expected = {"function-index.json", "graph-pins.json"}
+    expected.update(f"graph/{name}" for name in HANDOFF_GRAPH_FILES)
+    files = receipt["files"]
+    if not isinstance(files, dict) or files.keys() != expected:
+        raise ValueError("handoff must bind the index, pins, and all six graph files")
+    for name, sha in files.items():
+        path = directory / name
+        if not path.resolve(strict=True).is_relative_to(directory) or digest(path) != sha:
+            raise ValueError(f"handoff artifact changed or points outside the bundle: {name}")
+    pins = directory / "graph-pins.json"
+    if read_json(pins) != {
+        "directory": "graph",
+        "sha256": {name: files[f"graph/{name}"] for name in ("pcs.u32le", "edges.u32le", "switches.u32le")},
+    }:
+        raise ValueError("graph pins disagree with the handoff manifest")
+    return directory / "function-index.json", pins, directory / "graph"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path, required=True)
-    parser.add_argument("--index", type=Path, required=True)
+    parser.add_argument("--handoff", type=Path, help="portable reconstruction evidence bundle")
+    parser.add_argument("--index", type=Path)
     parser.add_argument("--raw-index-sha256", help="required for a CSV with a pc column")
-    parser.add_argument("--pins", type=Path, required=True)
-    parser.add_argument("--graph", type=Path, required=True, help="fresh graph-export directory")
+    parser.add_argument("--pins", type=Path)
+    parser.add_argument("--graph", type=Path, help="fresh graph-export directory")
     parser.add_argument("--reviews", type=Path, help="SHA-bound entry review JSON")
     parser.add_argument("--out", type=Path, required=True, help="new output directory")
     parser.add_argument("--require-reviewed", action="store_true",
                         help="return 3 for missing reviews or conflicting pinned edges")
     args = parser.parse_args()
+    explicit = (args.index, args.pins, args.graph)
+    if args.handoff:
+        if any(explicit) or args.raw_index_sha256:
+            parser.error("--handoff cannot be combined with explicit graph or index inputs")
+    elif not all(explicit):
+        parser.error("provide --handoff or all of --index, --pins, and --graph")
     try:
-        report = audit(args.image, args.index, args.raw_index_sha256, args.pins, args.graph,
+        index, pins, graph = handoff_inputs(args.handoff, args.image) if args.handoff else explicit
+        report = audit(args.image, index, args.raw_index_sha256, pins, graph,
                        args.reviews, args.out)
     except (OSError, ValueError, KeyError, TypeError, pefile.PEFormatError) as error:
         parser.exit(2, f"function index audit failed: {error}\n")

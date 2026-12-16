@@ -32,6 +32,28 @@ Run the command once per executable or DLL. Image SHA-256 and preferred PE base
 keep rows stable across ASLR-relocated native traces; downstream tooling can
 join module indexes by `(image_sha256, rva)`.
 
+## Hand off evidence to the standalone Win32 consumer
+
+Package an index and its graph export from the analyzer checkout:
+
+```sh
+python tools/package_reconstruction_handoff.py --image game.exe \
+  --index game.function-index.json --graph pinned-graph --out win32-handoff
+```
+
+The `win2win.reconstruction-handoff.v1` manifest records the image hash and
+the SHA-256 of the index, graph pins, and all six graph files. The bundle
+uses relative paths and contains no PE input. Alongside the separately held
+original image, it can be read by the standalone Win32 checkout:
+
+```sh
+python tools/source-reconstruction/audit_graph_index.py --image game.exe \
+  --handoff win32-handoff --out index-audit
+```
+
+The consumer checks each artifact before accounting for entries. An index
+bound to a module must use the same preferred address as its graph record.
+
 ## Account for indexed entries against a pinned graph
 
 Run the full pin comparison workflow from [Quick start](quick-start.md#verify-a-full-pinned-graph),

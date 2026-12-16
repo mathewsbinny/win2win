@@ -14,6 +14,8 @@ on:
       - 'tests/reconstruction_handoff.py'
       - 'third_party/zydis'
       - 'tools/build_function_index.py'
+      - 'tools/package_reconstruction_handoff.py'
+      - 'tools/audit_trace_edges.py'
       - 'tools/compile_trace_profile.py'
       - 'tools/generate_import_catalog.cpp'
       - 'tools/semantic_rtti.py'
@@ -31,6 +33,8 @@ on:
       - 'tests/reconstruction_handoff.py'
       - 'third_party/zydis'
       - 'tools/build_function_index.py'
+      - 'tools/package_reconstruction_handoff.py'
+      - 'tools/audit_trace_edges.py'
       - 'tools/compile_trace_profile.py'
       - 'tools/generate_import_catalog.cpp'
       - 'tools/semantic_rtti.py'
@@ -82,6 +86,7 @@ jobs:
           path: |
             build/win32-matching-pe/*.json
             build/win32-handoff/handoff.json
+            build/win32-handoff/bundle/
             build/win32-replay-checkpoint/*.json
           retention-days: 14
           if-no-files-found: warn
