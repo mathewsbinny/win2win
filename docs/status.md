@@ -1050,7 +1050,7 @@ handled four API calls, and recorded zero interpreter fallback. The
 
 ## Win32 source reconstruction
 
-The separate 98,358-row x86 source index has **14,239 byte-verified function
+The separate 98,358-row x86 source index has **14,243 byte-verified function
 bodies**. A bounded BFBC2 startup checkpoint verified behavior for **2,989 of
 2,989 non-null C++ initializer slots** in order. The standalone x86 menu,
 playable level, and whole-game PE identity remain separate open milestones.
@@ -1311,6 +1311,22 @@ whole-body ledger count stays at 14,239. The automated batch checked
 338 pinned boundaries and 330 static edge records. All six graph pins
 and all 22 Verification Mode tests passed. The TLS return and object
 construction remain open.
+
+The resource helper now reuses the cached owner after the modeled
+TLS lookups, takes the warm free-list path, and returns through both
+allocation wrappers. The linked fixture executes the two resource
+constructors and stops before registration at `0x0042a907`. The
+joined replay matched 150 more instructions, 397 more executed bytes,
+and 32 more ordered writes. It preserved the earlier resource name
+and matched the constructed object's bytes, returned pointer, and
+stack. Both wrappers and both constructors matched their full body
+bytes and executed returns, with zero base relocations. All four
+were admitted to the byte-verified body ledger.
+
+The automated batch checked 410 pinned boundaries and 398 static
+edge records. All six graph pins and all 22 Verification Mode tests
+passed. The registration call, subsequent startup, and whole-game
+PE identity remain open.
 
 The fixed-address byte-load cohort adds nine byte-exact bodies. Its
 independent checks matched 27 native fixture runs, 27 paired offline
