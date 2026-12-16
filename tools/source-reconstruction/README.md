@@ -458,6 +458,28 @@ The reports separate behavior, exact function bytes, relocation sites,
 and whole-PE identity. The wrong-import control checks that the
 exporter rejects a changed CRT binding. Only the fixture is launched.
 
+## Verify the first BFBC2 C++ initializer and later copies
+
+Run from the MSVC x86 developer shell with the same local PE and
+fresh startup-lock manifest.
+
+```powershell
+python -B "$tools/verify_cpp_initializers.py" --image $game --startup "$lockReplay/source/startup-lock-manifest.json" --out $cppInitReplay
+```
+
+The authored PE runs the first non-null C++ initializer through the
+recovered startup lock with a controlled C runner and legacy CRT
+bindings. Success and argument-preparation failure are compared
+with offline x86 replay, including callback order, argument output,
+and fatal error dispatch. The verifier also checks 31 later dword
+copies in isolation. The first unsupported ordered slot and each
+remaining slot disposition are recorded in `coverage.json`.
+
+The reports distinguish behavior, first-initializer function bytes,
+relocation sites, and whole-PE equality. The copy fixture uses a
+shared recovered implementation. Only the authored Win32 fixture
+is launched.
+
 ## Resolve supported Win32 imports
 
 The program exporter can resolve an absolute indirect call followed by `ret`, or an indirect tail jump, through the original PE's import address table. It verifies the named import and emits the corresponding Windows API call. The supported signatures are currently `kernel32.dll!GetACP` and `kernel32.dll!GetOEMCP`. Other IAT slots are rejected.

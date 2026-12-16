@@ -349,6 +349,17 @@ relocation sites in the compared spans. The rebuilt bodies contained
 one, zero, and two respectively. Legacy CRT calls and the C++
 initializer handoff still use fixture callbacks.
 
+The [C++ initializer gate](../tools/source-reconstruction/README.md#verify-the-first-bfbc2-c-initializer-and-later-copies)
+runs the first non-null C++ initializer through the recovered lock and
+compares 31 later dword-copy routines in isolation. Both offline
+original vectors matched ten fresh Win32 fixture launches. All six
+graph pins and all 2,989 non-null table slots checked against the
+pinned graph. The first initializer's 75 original bytes differ from
+the 70 linked fixture bytes. It has zero original relocation sites
+and one rebuilt site. The whole fixture PE differs from BFBC2.
+The ordered pass stops at slot `0x01405c5c`, target `0x0136f970`.
+The C runner and legacy CRT operations in this fixture are controlled.
+
 The standalone Win32 checkout rebuilt the authored PE fixture byte for byte
 and passed 20 native launches. Its consumer accounted for all 82 indexed
 entries and verified all six graph artifacts from the reconstructed fixture.
