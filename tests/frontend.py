@@ -1001,7 +1001,8 @@ class Frontend(unittest.TestCase):
                     self.assertEqual(entry, hex(0x401000))
                     self.assertTrue(symbol)
                     source = (project / file).read_text().splitlines()
-                    self.assertTrue(source[int(line_number) - 1].startswith(f'case {pc}u:'))
+                    self.assertRegex(source[int(line_number) - 1],
+                                     rf'^(?:case {pc}u: )?(?:L_{pc[2:]}: )?{{ guard\.before\({pc}u,')
 
     def test_import_termination(self):
         b=with_imports(b'\xc3');put32(b,0x98+100+8,20);self.invoke('analyze',b,expected=1)
@@ -2172,6 +2173,21 @@ class Frontend(unittest.TestCase):
         self.assertIn('if(s.eip!=0x401009u)return;', helper)
         self.assertNotIn('switch(s.eip)', helper)
 
+    def test_fast_linear_leaf_has_exact_resume_without_switch(self):
+        # add eax,1; mov ecx,eax; ret. The immediate and ModRM bytes are gaps.
+        project = self.path / 'linear_leaf'
+        image = make_pe(bytes.fromhex('83c001 89c1 c3'))
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen')
+        text = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertNotIn('switch(s.eip)', text)
+        self.assertIn('if(s.eip!=0x401000u){', text)
+        self.assertIn('if(s.eip==0x401003u)goto L_401003;', text)
+        self.assertIn('if(s.eip==0x401005u)goto L_401005;', text)
+        self.assertNotIn('if(s.eip==0x401001u)', text)
+        self.assertIn('if(++completed==limit)return;goto L_401003;', text)
+        manifest = json.loads((project / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['linear_resume_functions'], 1)
+
     def test_cross_block_flag_proof_follows_transfers_and_keeps_flag_readers(self):
         # add eax,1; mov ecx,eax; jmp target; padding; sub edx,edx; ret.
         project = self.path / 'add_jump'
@@ -2278,7 +2294,7 @@ class Frontend(unittest.TestCase):
         project = self.path / 'partial_flag_straight'
         self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen')
         text = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
-        first = text.split('case 0x401000u:', 1)[1].split('case 0x401003u:', 1)[0]
+        first = text.split('{ guard.before(0x401000u,', 1)[1].split('{ guard.before(0x401003u,', 1)[0]
         self.assertIn('auto v=a+b;', first)
         self.assertIn('wr::add(s,a,b,32)', first)
 

@@ -668,8 +668,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         return labels;
     };
     const auto emit_case_header=[&](std::ostream& out,Address pc,std::size_t index,
-                                    std::string_view byte_table,std::size_t record,bool label,bool single_case) {
-        if(!single_case)out<<"case "<<number(pc)<<": ";
+                                    std::string_view byte_table,std::size_t record,bool label,bool without_switch) {
+        if(!without_switch)out<<"case "<<number(pc)<<": ";
         if(label)out<<label_name(pc)<<": ";
         out<<"{ guard.before("<<number(pc)<<','<<index<<','<<byte_table<<'+'<<record
            <<",budget,completed || !run.first_instruction_prepaid);\n";
@@ -1040,7 +1040,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         std::string_view byte_table,host_symbol;
         const std::set<Address>& local_labels;
         std::vector<GuestCase>& guest_cases;
-        bool single_case{};
+        bool without_switch{};
     };
     const auto emit_instruction_case=[&](std::ostream& out,const SliceCases& slice,
                                          std::size_t index,std::size_t size,std::size_t record,
@@ -1048,7 +1048,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         const auto& pi=instruction_at(index);
         if(project_options.guest_symbols)
             slice.guest_cases.push_back({pi.pc,slice.host_symbol,std::size_t(out.tellp())});
-        emit_case_header(out,pi.pc,index,slice.byte_table,record,slice.local_labels.contains(pi.pc),slice.single_case);
+        emit_case_header(out,pi.pc,index,slice.byte_table,record,slice.local_labels.contains(pi.pc),slice.without_switch);
         emit_llvm_memory_run(out,index,size,instruction_at,contains);
         emit_cross_block_flags(out,index,size,instruction_at,contains);
         emit_straight_run(out,index,size,instruction_at,contains);
@@ -1106,7 +1106,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     const auto emit_slice_open=[&](std::ostream& out,std::string_view symbol,
                                    Address base,std::string_view byte_table,std::string_view proof,
                                    std::optional<Address> fast_entry={},bool single_case=false,
-                                   bool local_cpu=false,bool packed_guards=false) {
+                                   bool local_cpu=false,bool packed_guards=false,
+                                   std::span<const PageInsn* const> linear_resume={}) {
         out<<"void "<<symbol<<"(wr::FastCpu& "<<(local_cpu?"parent_state":"s")
            <<",wr::Cpu& cpu_out,wr::FlatMem& fm,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n";
         if(local_cpu)out<<"#ifdef WIN2WIN_LOCAL_FAST_CPU\nwr::LocalFastCpu local{parent_state};auto& s=local.state;\n"
@@ -1118,10 +1119,16 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         else if(packed_guards)out<<",wr::CodeGuardRecords::contiguous,&"<<proof;
         else out<<",true,&"<<proof;
         out<<");\n";
-        if(fast_entry && !single_case)out<<"if(s.eip=="<<number(*fast_entry)<<")goto "<<label_name(*fast_entry)<<";\n";
+        if(fast_entry && !single_case && linear_resume.empty())
+            out<<"if(s.eip=="<<number(*fast_entry)<<")goto "<<label_name(*fast_entry)<<";\n";
         out<<"for(;;) {\n";
         if(single_case)out<<"if(s.eip!="<<number(*fast_entry)<<")return;\n";
-        else out<<"switch(s.eip) {\n";
+        else if(!linear_resume.empty()) {
+            out<<"if(s.eip!="<<number(*fast_entry)<<"){\n";
+            for(const auto* pi:linear_resume)
+                out<<"if(s.eip=="<<number(pi->pc)<<")goto "<<label_name(pi->pc)<<";\n";
+            out<<"return;\n}\n";
+        } else out<<"switch(s.eip) {\n";
     };
     constexpr std::string_view slice_epilogue="default:return;\n}}}\n";
     const auto emit_slice_dispatch=[](std::ostream& out,const auto& emit_lookup,bool uses_indirect_cache=false) {
@@ -1144,6 +1151,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         out<<"void compiled_step_slice(wr::Cpu&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&) {}\n"
            <<"bool compiled_step(wr::Cpu&,wr::Memory&,std::uint64_t&) { return false; }\n";
     };
+    std::size_t linear_resume_functions=0;
     if(project_options.function_lift) {
 
         std::map<Address,std::vector<const PageInsn*>> fn_insns;
@@ -1266,7 +1274,21 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                 const auto fast_entry=project_options.fast_codegen && vec.front()->pc==ea
                     ? std::optional<Address>{ea} : std::nullopt;
                 const bool single_case=fast_entry && vec.size()==1;
-                if(fast_entry && !single_case)goto_targets.insert(*fast_entry);
+                // Short straight-line leaves can enter the first instruction directly.
+                // Keep a bounded, exact-address resume path for slice limits and RET.
+                std::span<const PageInsn* const> linear_resume;
+                if(fast_entry && !single_case && vec.size()<=4 &&
+                   !vec.back()->unsupported && vec.back()->flow==Flow::ret) {
+                    bool straight=true;
+                    for(std::size_t n=0;n+1<vec.size();++n) {
+                        const auto& pi=*vec[n];
+                        straight &= !pi.unsupported && pi.flow==Flow::normal && pi.next==vec[n+1]->pc;
+                    }
+                    if(straight)linear_resume=std::span(vec).subspan(1);
+                }
+                const bool without_switch=single_case || !linear_resume.empty();
+                linear_resume_functions+=!linear_resume.empty();
+                if(fast_entry && !without_switch)goto_targets.insert(*fast_entry);
                 const auto byte_table="kBytes_"+sym;
                 const bool compact_verify=!vec.empty() && (vec.back()->pc - ea) < 65536u;
                 const auto proof=compact_verify?"proof_"+sym:std::string{};
@@ -1299,9 +1321,9 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                     src<<'\n';
                 }
                 emit_slice_open(src,sym,ea,byte_table,proof,fast_entry,single_case,
-                                project_options.fast_codegen,packed_guards);
+                                project_options.fast_codegen,packed_guards,linear_resume);
                 const auto outside_slice="s.eip<"+number(ea)+" || s.eip>"+number(vec.back()->pc);
-                const SliceCases cases{byte_table,host_symbol,goto_targets,guest_cases,single_case};
+                const SliceCases cases{byte_table,host_symbol,goto_targets,guest_cases,without_switch};
                 for(std::size_t fi=0;fi<vec.size();++fi) {
                     const auto& pi=*vec[fi];
                     if(emit_instruction_case(src,cases,fi,vec.size(),guard_records[fi],instruction_at,in_fn))continue;
@@ -1334,7 +1356,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                         emit_unhandled_case(src,pi,outside_slice);
                     }
                 }
-                src<<(single_case?"}}\n":slice_epilogue);
+                src<<(without_switch?"}}\n":slice_epilogue);
             }
             if(stable_fn_groups) {
                 std::ostringstream local_header;
@@ -1790,7 +1812,8 @@ endif()
     if(stable_fn_groups && range_kib!=default_range_kib)
         manifest<<",\"incremental_range_kib\":"<<range_kib;
     if(project_options.function_lift && project_options.fast_codegen)
-        manifest<<",\"cross_block_flag_groups\":"<<cross_block_flag_groups;
+        manifest<<",\"cross_block_flag_groups\":"<<cross_block_flag_groups
+                <<",\"linear_resume_functions\":"<<linear_resume_functions;
     if(project_options.llvm_register_runs) {
         std::ranges::sort(llvm_instruction_sites);
         const auto duplicates=std::ranges::unique(llvm_instruction_sites);

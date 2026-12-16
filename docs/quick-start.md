@@ -437,6 +437,10 @@ consecutive instruction lengths reconstruct more guest offsets than the gap
 markers cost. Whole-region verification checks contiguous bytes in batches
 within a page. The generated slice still checks the original bytes at each
 instruction when its whole-region proof is unavailable or invalidated.
+Short straight-line functions ending in a return can enter directly without
+an instruction switch. Resuming at an interior instruction still checks its
+exact address. The manifest counts these functions under
+`linear_resume_functions`.
 
 For repeated function-lift builds, add `--incremental-layout`. It groups
 functions without recovered source filenames by 16 KiB guest address ranges.
