@@ -1221,6 +1221,24 @@ pins preserved. The alternate allocation branch, the loader's next
 call at `0x004ba10f`, whole-PE identity, and standalone gameplay remain
 open.
 
+The resource loader now matches through its CRT copy and up to the
+direct call at `0x004ba11f`. Two offline replays each matched 162,420
+archived trace records and captured the caller stack. The pinned IAT
+load and both replays identify the register call at `0x004ba10f` as
+`MSVCR80.dll!memmove`. The fixture models its cdecl return and the
+15-byte copy of `ResourceManager`, then executes the original caller
+stack adjustment and terminating byte store. An independent Win32 CRT
+fixture passed the copy, overlapping moves, return pointer, and caller
+stack checks in ten fresh processes.
+
+The linked replay matched 41 new executed bytes, the five-byte next
+call instruction, 11 new ordered guest writes, and the modeled output
+bytes. The joined comparison matched 122,420 executed bytes and
+10,225 ordered guest writes with zero base relocations. The automated
+batch verified 296 pinned boundaries and 288 static edge records. All
+six graph pins and 22 Verification Mode tests passed. The next helper
+at `0x0042a8e0` and the standalone game entry remain open.
+
 The fixed-address byte-load cohort adds nine byte-exact bodies. Its
 independent checks matched 27 native fixture runs, 27 paired offline
 valid states, and nine paired unmapped-read faults. The linked fixtures
