@@ -426,6 +426,13 @@ before a jump. These checks used software memory and tracked defined flags.
 All six full BFBC2 and Bink graph pins matched, and all 22 Verification
 Mode tests passed.
 
+With diagnostic flag tracking disabled, folding constant-null flag
+guards removed 9,074 checks from 117 of 121 LLVM shards. The matched
+Clang/LLD sample shrank from 23,857,664 to 23,705,088 bytes, all from
+`.text`. The runtime, dispatcher and instruction map matched. All 24
+authored observations agreed across the original LLVM, folded LLVM,
+C++ and Unicorn, including raw EFLAGS, read faults and budget cutoffs.
+
 In an authored nested CRT initializer, the throwing and deferred
 software-memory paths matched the read fault, three retired instructions
 in the inner callback, guest registers and flags, and the remaining

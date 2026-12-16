@@ -409,6 +409,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         throw std::runtime_error("--experimental-shared-retirement-tails requires --function-lift and --fast-codegen");
     if(project_options.llvm_exact_aliases && !project_options.llvm_register_runs)
         throw std::runtime_error("--experimental-llvm-exact-aliases requires --experimental-llvm-register-runs");
+    if(project_options.llvm_fold_defined_null && !project_options.llvm_register_runs)
+        throw std::runtime_error("--experimental-llvm-fold-defined-null requires --experimental-llvm-register-runs");
     if(project_options.llvm_mixed_register_runs && !project_options.llvm_register_runs)
         throw std::runtime_error("--experimental-llvm-mixed-register-runs requires --experimental-llvm-register-runs");
     if(project_options.llvm_terminal_calls && !project_options.llvm_memory_moves)
@@ -1969,7 +1971,35 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     cmake<<")\n";
     if(!llvm_modules.empty()) {
         cmake<<R"cmake(option(WIN2WIN_LLVM_REGISTER_RUNS "Compile the emitted LLVM register runs" ON)
-if(WIN2WIN_LLVM_REGISTER_RUNS)
+)cmake";
+        if(project_options.llvm_fold_defined_null) {
+            files["fold_llvm_defined_null.cmake"]=R"cmake(cmake_minimum_required(VERSION 3.20)
+if(NOT DEFINED TRACK_DEFINED_FLAGS OR TRACK_DEFINED_FLAGS)
+  message(FATAL_ERROR "LLVM diagnostic null folding requires WIN2WIN_TRACK_DEFINED_FLAGS=OFF")
+endif()
+if(NOT DEFINED INPUT OR NOT DEFINED OUTPUT OR "${INPUT}" STREQUAL "${OUTPUT}")
+  message(FATAL_ERROR "LLVM diagnostic null folding requires distinct input and output paths")
+endif()
+file(READ "${INPUT}" llvm_ir)
+# The diagnostic guard is followed by its conditional branch in emitted IR.
+string(REGEX REPLACE "(^|\n)(  %v[0-9]+ = icmp ne ptr )%defined(, null\n)"
+  "\\1\\2null\\3" llvm_ir "${llvm_ir}")
+# CONFIGURE adds one final newline to its template and writes LF on Windows.
+string(REGEX REPLACE "\n$" "" llvm_ir "${llvm_ir}")
+file(CONFIGURE OUTPUT "${OUTPUT}" CONTENT "@llvm_ir@" @ONLY NEWLINE_STYLE UNIX)
+)cmake";
+            cmake<<R"cmake(option(WIN2WIN_LLVM_FOLD_DEFINED_NULL "Fold LLVM diagnostic flag guards" OFF)
+if(WIN2WIN_LLVM_FOLD_DEFINED_NULL)
+  if(NOT WIN2WIN_LLVM_REGISTER_RUNS)
+    message(FATAL_ERROR "LLVM diagnostic null folding requires WIN2WIN_LLVM_REGISTER_RUNS=ON")
+  endif()
+  if(NOT DEFINED WIN2WIN_TRACK_DEFINED_FLAGS OR WIN2WIN_TRACK_DEFINED_FLAGS)
+    message(FATAL_ERROR "LLVM diagnostic null folding requires WIN2WIN_TRACK_DEFINED_FLAGS=OFF")
+  endif()
+endif()
+)cmake";
+        }
+        cmake<<R"cmake(if(WIN2WIN_LLVM_REGISTER_RUNS)
 if(NOT WIN32 OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang" OR NOT MSVC)
   message(FATAL_ERROR "Experimental LLVM register runs require Windows clang-cl")
 endif()
@@ -2007,10 +2037,26 @@ endif()
         cmake<<R"cmake()
 set(llvm_register_ir "${CMAKE_CURRENT_SOURCE_DIR}/${llvm_module}.ll")
 set(llvm_register_obj "${CMAKE_CURRENT_BINARY_DIR}/${llvm_module}.obj")
+)cmake";
+        if(project_options.llvm_fold_defined_null)
+            cmake<<R"cmake(if(WIN2WIN_LLVM_FOLD_DEFINED_NULL)
+set(llvm_folded_ir "${CMAKE_CURRENT_BINARY_DIR}/${llvm_module}.defined-null.ll")
+set(llvm_fold_script "${CMAKE_CURRENT_SOURCE_DIR}/fold_llvm_defined_null.cmake")
 add_custom_command(OUTPUT "${llvm_register_obj}"
+  BYPRODUCTS "${llvm_folded_ir}"
+  COMMAND "${CMAKE_COMMAND}" "-DINPUT=${llvm_register_ir}" "-DOUTPUT=${llvm_folded_ir}"
+          "-DTRACK_DEFINED_FLAGS=${WIN2WIN_TRACK_DEFINED_FLAGS}" -P "${llvm_fold_script}"
+  COMMAND "${CMAKE_CXX_COMPILER}" /nologo /c /O2 -Wno-override-module "${llvm_folded_ir}" "/Fo${llvm_register_obj}"
+  DEPENDS "${llvm_register_ir}" "${CMAKE_CXX_COMPILER}" "${llvm_fold_script}"
+  VERBATIM ${llvm_explicit_dependencies})
+else()
+)cmake";
+        cmake<<R"cmake(add_custom_command(OUTPUT "${llvm_register_obj}"
   COMMAND "${CMAKE_CXX_COMPILER}" /nologo /c /O2 -Wno-override-module "${llvm_register_ir}" "/Fo${llvm_register_obj}"
   DEPENDS "${llvm_register_ir}" "${CMAKE_CXX_COMPILER}" VERBATIM ${llvm_explicit_dependencies})
-set_source_files_properties("${llvm_register_obj}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+)cmake";
+        if(project_options.llvm_fold_defined_null)cmake<<"endif()\n";
+        cmake<<R"cmake(set_source_files_properties("${llvm_register_obj}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
 target_sources(recompiled_program PRIVATE "${llvm_register_obj}")
 endforeach()
 target_compile_definitions(recompiled_program PRIVATE WIN2WIN_LLVM_REGISTER_RUNS=1)
@@ -2319,6 +2365,10 @@ endif()
         "```\n"
         "\nThe `windows-clang-release` preset builds in `build-clang-release` with "
         "`WIN2WIN_TRACK_DEFINED_FLAGS=OFF`. Use `windows-clang` for differential runs.\n";
+    if(project_options.llvm_fold_defined_null && !llvm_modules.empty())files["README.md"]+=
+        "\nThe optional `WIN2WIN_LLVM_FOLD_DEFINED_NULL=ON` build setting specializes LLVM shards "
+        "when using the `windows-clang-release` preset. It requires "
+        "`WIN2WIN_TRACK_DEFINED_FLAGS=OFF` and `WIN2WIN_LLVM_REGISTER_RUNS=ON`.\n";
     if(!modules.empty())files["README.md"]+=
         "\nThis bundle also requires one --module <original.dll> per DLL listed in manifest.json. "
         "Win2Win verifies each original SHA-256 before loading the statically linked guest bundle.\n";

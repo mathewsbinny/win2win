@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import pathlib
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -2902,6 +2903,49 @@ class Frontend(unittest.TestCase):
         self.assertIn('mul i32', ir)
         self.assertIn('or i1', ir)
         self.assertIn('icmp ult i32', ir)
+
+    def test_experimental_llvm_fold_defined_null_preserves_emission(self):
+        image = make_pe(bytes.fromhex('b801000000 83c002 c3'))
+        baseline = self.path / 'llvm_fold_control'
+        project = self.path / 'llvm_fold_candidate'
+        flags = ('--entry-only', '--function-lift', '--fast-codegen')
+        llvm = '--experimental-llvm-register-runs'
+        fold = '--experimental-llvm-fold-defined-null'
+        error = self.invoke('project', image, project, *flags, fold, expected=1)
+        self.assertIn(f'{fold} requires {llvm}', error.stderr)
+        self.invoke('project', image, baseline, *flags, llvm)
+        self.invoke('project', image, project, *flags, llvm, fold)
+
+        helper = project / 'fold_llvm_defined_null.cmake'
+        self.assertFalse((baseline / helper.name).exists())
+        self.assertNotIn('WIN2WIN_LLVM_FOLD_DEFINED_NULL', (baseline / 'CMakeLists.txt').read_text())
+        cmake = (project / 'CMakeLists.txt').read_text()
+        self.assertIn('option(WIN2WIN_LLVM_FOLD_DEFINED_NULL "Fold LLVM diagnostic flag guards" OFF)', cmake)
+        self.assertIn('LLVM diagnostic null folding requires WIN2WIN_TRACK_DEFINED_FLAGS=OFF', cmake)
+        self.assertIn('LLVM diagnostic null folding requires WIN2WIN_LLVM_REGISTER_RUNS=ON', cmake)
+        self.assertIn('BYPRODUCTS "${llvm_folded_ir}"', cmake)
+        self.assertIn('DEPENDS "${llvm_register_ir}" "${CMAKE_CXX_COMPILER}" "${llvm_fold_script}"', cmake)
+        self.assertIn('"-DTRACK_DEFINED_FLAGS=${WIN2WIN_TRACK_DEFINED_FLAGS}" -P "${llvm_fold_script}"', cmake)
+        self.assertIn(' -Wno-override-module "${llvm_folded_ir}" "/Fo${llvm_register_obj}"', cmake)
+        for source in baseline.iterdir():
+            if source.suffix in ('.ll', '.cpp', '.hpp', '.json'):
+                self.assertEqual((project / source.name).read_bytes(), source.read_bytes(), source.name)
+
+        if cmake_exe := shutil.which('cmake'):
+            original, = project.glob('llvm_*.ll')
+            before = original.read_bytes()
+            self.assertIn(b'icmp ne ptr %defined, null', before)
+            folded = self.path / 'folded.ll'
+            command = [cmake_exe, f'-DINPUT={original}', f'-DOUTPUT={folded}']
+            tracked = subprocess.run([*command, '-DTRACK_DEFINED_FLAGS=ON', '-P', str(helper)],
+                                     capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(tracked.returncode, 0)
+            self.assertIn('requires WIN2WIN_TRACK_DEFINED_FLAGS=OFF', tracked.stderr)
+            self.assertFalse(folded.exists())
+            subprocess.run([*command, '-DTRACK_DEFINED_FLAGS=OFF', '-P', str(helper)],
+                           check=True, capture_output=True, text=True, timeout=20)
+            self.assertEqual(folded.read_bytes(),
+                             before.replace(b'icmp ne ptr %defined, null', b'icmp ne ptr null, null'))
 
     def test_experimental_llvm_exact_aliases_preserve_shards_and_refresh(self):
         duplicate = bytes.fromhex('b801000000 83c002 c3')

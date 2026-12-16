@@ -561,6 +561,13 @@ Immediate register rotates, including rotate-through-carry, can stay in
 a single LLVM group with surrounding instructions.
 Segment-relative accesses use the existing C++ path.
 
+Generate with `--experimental-llvm-fold-defined-null` alongside the LLVM
+register-runs option to make diagnostic flag guard folding available. To
+enable it, configure with
+`--preset windows-clang-release -DWIN2WIN_LLVM_FOLD_DEFINED_NULL=ON`.
+The setting requires `WIN2WIN_TRACK_DEFINED_FLAGS=OFF` and preserves raw
+guest EFLAGS. Each LLVM object rebuilds from its own IR shard.
+
 Keep MSVC-specific PGO options off for the Clang comparison. Use identical
 unity, guard, and verification settings in the two builds.
 

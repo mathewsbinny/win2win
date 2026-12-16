@@ -498,6 +498,10 @@ int main(int argc,char** argv) {
                 if(command!="project")throw std::runtime_error("--experimental-llvm-exact-aliases requires project");
                 project_options.llvm_exact_aliases=true;continue;
             }
+            if(arg=="--experimental-llvm-fold-defined-null"){
+                if(command!="project")throw std::runtime_error("--experimental-llvm-fold-defined-null requires project");
+                project_options.llvm_fold_defined_null=true;continue;
+            }
             if(arg=="--experimental-llvm-mixed-register-runs"){
                 if(command!="project")throw std::runtime_error("--experimental-llvm-mixed-register-runs requires project");
                 project_options.llvm_mixed_register_runs=true;continue;
