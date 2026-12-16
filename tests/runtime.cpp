@@ -1,9 +1,12 @@
 #include "win2win/compiled.hpp"
 #include "win2win/cpuid.hpp"
 #include "win2win/sse.hpp"
+#include <algorithm>
 #include <emmintrin.h>
 #include <iostream>
+#include <iterator>
 #include <thread>
+#include <vector>
 
 #ifdef _WIN32
 extern "C" __declspec(dllimport) void write_executable_byte(wr::Memory&, wr::U32, std::uint8_t);
@@ -34,6 +37,48 @@ int main(){try{
         CHECK(index.lookup(0x43fff04)==nullptr);
         const FunctionDispatchIndex empty({});
         CHECK(empty.lookup(0x401000)==nullptr);
+
+        // Exercise the bounded lookup, a function spanning an empty window,
+        // unaligned heads, holes, the sparse suffix and the 32-bit limit.
+        for(const U32 base:{0x00400000u,0xfffc0000u}) {
+            std::vector<FunctionDispatchEntry> ranges;
+            for(U32 i=0;i<1152;++i) {
+                const auto start=base+i*48u+(i/384u)*0x8000u+(i%2u?3u:0u);
+                const auto extent=i==383u ? 0x6000u : 9u+i%7u;
+                ranges.push_back({start,start+extent,i%2u?first:second});
+            }
+            const auto contiguous_end=ranges.back().end;
+            constexpr U32 directory_limit=0x04400000u;
+            if(base==0x00400000u)
+                ranges.push_back({directory_limit-0x11u,directory_limit+0x10u,second});
+            const U32 suffix=base==0x00400000u ? 0x08000003u : 0xffffff00u;
+            ranges.push_back({suffix,suffix+0xffu,first});
+            const FunctionDispatchIndex bounded(ranges);
+            const auto reference=[&](U32 pc) -> FastPageSliceFunction {
+                const auto owner=std::upper_bound(ranges.begin(),ranges.end(),pc,
+                    [](U32 address,const FunctionDispatchEntry& entry){return address<entry.start;});
+                if(owner==ranges.begin())return nullptr;
+                const auto& candidate=*std::prev(owner);
+                return pc<candidate.end ? candidate.function : nullptr;
+            };
+            for(auto pc=base-8u;pc<contiguous_end+8u;++pc)
+                CHECK(bounded.lookup(pc)==reference(pc));
+            for(const U32 pc:{0u,suffix-1u,suffix,suffix+0xfeu,suffix+0xffu,0xffffffffu})
+                CHECK(bounded.lookup(pc)==reference(pc));
+            if(base==0x00400000u) {
+                for(const U32 pc:{directory_limit-0x12u,directory_limit-0x11u,directory_limit-1u,
+                                  directory_limit,directory_limit+0x0fu,directory_limit+0x10u})
+                    CHECK(bounded.lookup(pc)==reference(pc));
+                auto exact_limit=ranges;
+                exact_limit[exact_limit.size()-2].end=directory_limit;
+                exact_limit.insert(std::prev(exact_limit.end()),{directory_limit,directory_limit+0x10u,first});
+                const FunctionDispatchIndex exact(exact_limit);
+                CHECK(exact.lookup(directory_limit-1u)==second);
+                CHECK(exact.lookup(directory_limit)==first);
+                CHECK(exact.lookup(directory_limit+0x0fu)==first);
+                CHECK(exact.lookup(directory_limit+0x10u)==nullptr);
+            }
+        }
     }
     Memory m;m.reserve(0x10000,0x3000);
     fault(FaultKind::memory,[&]{m.load(0x10000,8);});

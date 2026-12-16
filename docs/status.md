@@ -307,6 +307,25 @@ of them, and its instruction map, dispatch, and emitted C++ matched. Normal
 entry already uses a direct prologue path. Keep the existing exact resume
 switch for branched functions until representative evidence shows a benefit.
 
+The runtime now bounds fallback dispatch lookup to a 16 KiB guest-address
+window and its possible predecessor. Exact aligned heads still use the
+existing dense index. The archived BFBC2 and Bink dispatcher needed 4,108
+bytes for the new directory and kept the whole-table search for its sparse
+suffix. Both runtime variants returned the same owner at all 4,981,133
+pinned PCs and at four probes per archived range. All 858 emitted C++,
+header, and LLVM IR files in the paired sample matched, including the
+dispatcher. All six graph pins and 22 Verification Mode tests passed.
+
+In the archived-address lookup benchmark, main-image fallback heads
+went from 148.44 to 87.87 ns median, interior PCs from 137.92 to 80.08 ns,
+and gap misses from 155.18 to 86.96 ns. Dense-head timing ranges overlapped.
+Index construction took 0.26 ms before and 0.39 ms after. The authored PE32
+indirect-call loop retired 8,000,872 instructions in both variants with
+matching final state. Its median fell from 195.61 to 183.35 ms across
+eight runs per variant. The linked fixture grew by 512 bytes. Rebuild
+generated objects and the runtime library together because the dispatch
+index's in-memory layout changed.
+
 The per-root seed trial cache reduced warm median time from 5.74 seconds to
 1.80 seconds in an authored eight-candidate batch. The combined pinned layout
 trial still runs against current inputs before publishing verified seeds.

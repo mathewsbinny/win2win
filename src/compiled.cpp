@@ -1,8 +1,10 @@
 #include "win2win/dispatch.hpp"
 #include "win2win/sse.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <exception>
+#include <iterator>
 #include <new>
 #include <utility>
 
@@ -314,9 +316,34 @@ FunctionDispatchIndex::FunctionDispatchIndex(std::span<const FunctionDispatchEnt
     : entries_(entries) {
     if(entries.empty() || entries.size()>missing_slot)return;
 
+    constexpr U32 max_indexed_span=64u<<20;
+    constexpr std::size_t min_indexed_entries=1024;
+    constexpr U32 range_window_size=1u<<range_window_shift;
+    if(entries.size()>=min_indexed_entries) {
+        range_base_=entries.front().start & ~(range_window_size-1u);
+        const auto limit=std::uint64_t{range_base_}+max_indexed_span;
+        const auto indexed_end=std::lower_bound(entries.begin(),entries.end(),limit,
+            [](const FunctionDispatchEntry& entry,std::uint64_t address){return entry.start<address;});
+        if(static_cast<std::size_t>(indexed_end-entries.begin())>=min_indexed_entries) {
+            const auto last=std::prev(indexed_end)->start-range_base_;
+            const auto window_count=(last>>range_window_shift)+1u;
+            if(window_count>1u) {
+                range_cuts_.reset(new(std::nothrow) U32[window_count+1u]);
+                if(range_cuts_) {
+                    auto entry=entries.begin();
+                    for(U32 window=0;window<=window_count;++window) {
+                        const auto boundary=window<<range_window_shift;
+                        while(entry!=indexed_end && entry->start-range_base_<boundary)++entry;
+                        range_cuts_[window]=U32(entry-entries.begin());
+                    }
+                    range_window_count_=window_count;
+                }
+            }
+        }
+    }
+
     // A sparse suffix should neither inflate the table nor displace the
     // dense prefix. Bound the allocation by four slots per indexed entry.
-    constexpr U32 max_indexed_span=64u<<20;
     base_=entries.front().start & ~15u;
     U32 aligned_entries=0;
     U32 dense_slots=0;
@@ -342,9 +369,20 @@ FunctionDispatchIndex::FunctionDispatchIndex(std::span<const FunctionDispatchEnt
 }
 
 FastPageSliceFunction FunctionDispatchIndex::find_range(U32 pc) const noexcept {
-    const auto it=std::upper_bound(entries_.begin(),entries_.end(),pc,
+    auto first=entries_.begin();
+    auto last=entries_.end();
+    if(pc>=range_base_) {
+        const auto window=(pc-range_base_)>>range_window_shift;
+        if(window<range_window_count_) {
+            const auto lower=range_cuts_[window];
+            // An owner can start in an earlier window and extend into this one.
+            first+=lower ? lower-1u : 0u;
+            last=entries_.begin()+range_cuts_[window+1u];
+        }
+    }
+    const auto it=std::upper_bound(first,last,pc,
         [](U32 address,const FunctionDispatchEntry& entry){return address<entry.start;});
-    if(it==entries_.begin())return nullptr;
+    if(it==first)return nullptr;
     const auto& candidate=*std::prev(it);
     return pc<candidate.end?candidate.function:nullptr;
 }

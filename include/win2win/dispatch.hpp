@@ -251,10 +251,14 @@ public:
 private:
     FastPageSliceFunction find_range(U32 pc) const noexcept;
     static constexpr U32 missing_slot=std::numeric_limits<U32>::max();
+    static constexpr unsigned range_window_shift=14;
     std::span<const FunctionDispatchEntry> entries_;
     U32 base_{};
     U32 slot_count_{};
     std::unique_ptr<U32[]> slots_;
+    U32 range_base_{};
+    U32 range_window_count_{};
+    std::unique_ptr<U32[]> range_cuts_;
 };
 
 // The resolver belongs to one generated image and uses its immutable dispatch
