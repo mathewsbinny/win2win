@@ -439,6 +439,10 @@ all seven `SHUFPS` sites and six adjacent `MOVAPS` sites moved into LLVM
 groups. The dispatcher and instruction map matched. All 14 authored
 observations agreed across baseline LLVM, candidate C++, candidate LLVM and
 Unicorn, including NaN payloads, same-register shuffles and budget resumes.
+With the same Clang/LLD runtime, the linked sample shrank from 23,858,176
+to 23,857,664 bytes. The two builds rebuilt the same two C++ objects and
+two LLVM objects before linking. The measured virtual `.text` size fell
+by 80 bytes.
 
 In an authored nested CRT initializer, the throwing and deferred
 software-memory paths matched the read fault, three retired instructions
