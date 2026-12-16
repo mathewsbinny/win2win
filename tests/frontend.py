@@ -2298,6 +2298,22 @@ class Frontend(unittest.TestCase):
         self.assertIn('auto v=a+b;', first)
         self.assertIn('wr::add(s,a,b,32)', first)
 
+    def test_experimental_llvm_uses_checked_stack_operations(self):
+        # push esp; pop eax; pop sp; ret.
+        image = make_pe(bytes.fromhex('54 58 665c c3'))
+        project = self.path / 'llvm_stack'
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves')
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertIn('define i32 @wr_llvm_memory_run_L_401000(', ir)
+        self.assertIn('define i32 @wr_llvm_memory_run_L_401001(', ir)
+        self.assertEqual(ir.count('call i32 @wr_llvm_stack_store('), 1)
+        self.assertEqual(ir.count('call i64 @wr_llvm_stack_load('), 2)
+        self.assertIn('fault.2:', ir)
+        self.assertIn('ret i32 2', ir)
+        manifest = json.loads((project / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['llvm_register_runs']['stack_ops'], 3)
+
     def test_experimental_llvm_groups_read_only_memory_alu(self):
         # add eax,1; cmp eax,[ecx]; add ax,[ebx]; test byte [edx+1],0x10; ret
         image = make_pe(bytes.fromhex('83c001 3b01 660303 f6420110 c3'))

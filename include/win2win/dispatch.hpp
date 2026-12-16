@@ -10,6 +10,8 @@ extern "C" std::uint64_t wr_llvm_memory_load_small(const FlatMem* memory,U32 add
 extern "C" U32 wr_llvm_memory_store_small(const FlatMem* memory,U32 address,U32 value,U32 width) noexcept;
 extern "C" std::uint64_t wr_llvm_sse_load32(const FlatMem* memory,U32 address) noexcept;
 extern "C" U32 wr_llvm_sse_store32(const FlatMem* memory,U32 address,U32 value) noexcept;
+extern "C" std::uint64_t wr_llvm_stack_load(const FlatMem* memory,U32 address,U32 width) noexcept;
+extern "C" U32 wr_llvm_stack_store(const FlatMem* memory,U32 address,U32 value,U32 width) noexcept;
 [[noreturn]] void rethrow_llvm_memory_fault();
 inline U32 load32_with_fault_bridge(const FlatMem& memory,U32 address) {
     const auto result=wr_llvm_memory_load32(&memory,address);

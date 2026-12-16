@@ -74,6 +74,13 @@ extern "C" U32 wr_llvm_sse_store32(const FlatMem* memory,U32 address,U32 value) 
     return memory_store(memory->m,address,value,32);
 }
 
+extern "C" std::uint64_t wr_llvm_stack_load(const FlatMem* memory,U32 address,U32 width) noexcept {
+    return memory_load(memory->m,address,width);
+}
+extern "C" U32 wr_llvm_stack_store(const FlatMem* memory,U32 address,U32 value,U32 width) noexcept {
+    return memory_store(memory->m,address,value,width);
+}
+
 WIN2WIN_COLD_FAULT void rethrow_llvm_memory_fault() {
     auto fault=std::exchange(llvm_memory_fault,{});
     if(!fault)throw std::logic_error("LLVM memory bridge reported a fault without an exception");

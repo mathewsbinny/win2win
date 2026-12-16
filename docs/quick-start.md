@@ -430,7 +430,11 @@ flag updates, and refunds budget for instructions that did not run. Runs end at 
 executable bytes. Flat memory reads used by integer arithmetic and comparisons can also
 join these groups. A failed read leaves the faulting instruction's
 destination and flags untouched. The manifest counts these sites under
-`scalar_memory_alu`. Segment-relative accesses use the existing C++ path.
+`scalar_memory_alu`. Register and immediate pushes and register pops use
+the checked stack-memory bridge. A fault leaves ESP at its pre-instruction
+value. A successful push ends the group so the next instruction rechecks
+the executable epoch. The manifest counts these instructions under
+`stack_ops`. Segment-relative accesses use the existing C++ path.
 
 Keep MSVC-specific PGO options off for the Clang comparison. Use identical
 unity, guard, and verification settings in the two builds.

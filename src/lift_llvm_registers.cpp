@@ -474,6 +474,38 @@ void emit_memory_status(Run& run,const std::string& failed,std::size_t index) {
     run.ir<<"access."<<number<<":\n";
 }
 
+enum class StackAccess { load, store };
+
+std::optional<StackAccess> emit_stack_access(Run& run,const lift_scalar_transfer::Transfer& transfer,
+                                            std::size_t index) {
+    using lift_scalar_transfer::Pop;
+    using lift_scalar_transfer::PopTarget;
+    using lift_scalar_transfer::Push;
+    constexpr Register esp{ESP,32,0};
+    if(const auto* push=std::get_if<Push>(&transfer)) {
+        // Read the original ESP for PUSH ESP and compute the new one separately.
+        const auto bits=run.read(push->source);
+        if(bits.empty())return std::nullopt;
+        const auto next=run.binary("sub",run.read(esp),std::to_string(push->width/8));
+        const auto status=run.value("call i32 @wr_llvm_stack_store(ptr %memory, i32 "+next+
+                                    ", i32 "+bits+", i32 "+std::to_string(push->width)+")");
+        emit_memory_status(run,run.value("icmp ne i32 "+status+", 0"),index);
+        run.write(esp,next);
+        return StackAccess::store;
+    }
+    const auto* pop=std::get_if<Pop>(&transfer);
+    if(!pop || pop->target!=PopTarget::reg || !std::holds_alternative<Register>(pop->destination) ||
+       (pop->width!=16 && pop->width!=32))return std::nullopt;
+    const auto sp=run.read(esp);
+    const auto result=run.value("call i64 @wr_llvm_stack_load(ptr %memory, i32 "+sp+
+                                ", i32 "+std::to_string(pop->width)+")");
+    emit_memory_status(run,run.value("icmp uge i64 "+result+", 4294967296"),index);
+    // POP SP merges the loaded low word into the already incremented ESP.
+    run.write(esp,run.binary("add",sp,std::to_string(pop->width/8)));
+    run.write(pop->destination,run.value("trunc i64 "+result+" to i32"));
+    return StackAccess::load;
+}
+
 } // namespace
 
 std::optional<Emission> emit(std::string_view symbol,std::span<const Instruction* const> instructions) {
@@ -570,7 +602,7 @@ std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const
 std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
                                                 std::span<const Instruction* const> instructions) {
     Run run;
-    std::size_t count=0,memory_count=0,scalar_memory_alu_count=0;
+    std::size_t count=0,memory_count=0,scalar_memory_alu_count=0,stack_count=0;
     bool uses_narrow_alu_load=false;
     for(const auto* instruction:instructions) {
         if(instruction->flow!=Flow::normal)break;
@@ -591,6 +623,16 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
         if(!move) {
             const auto lowered=lift_instruction::lower(*instruction,false);
             if(lowered.needs_full_cpu)break;
+            if(lowered.scalar_transfer) {
+                if(const auto stack=emit_stack_access(run,*lowered.scalar_transfer,count)) {
+                    ++count;
+                    ++memory_count;
+                    ++stack_count;
+                    // PUSH may have changed the executable epoch like any store.
+                    if(*stack==StackAccess::store)break;
+                    continue;
+                }
+            }
             if(const auto* alu=lowered.scalar_alu?&*lowered.scalar_alu:nullptr) {
                 if(const auto* source=flat_alu_load(*alu)) {
                     const auto result=run.load_memory(*source);
@@ -626,10 +668,10 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
             break;
         }
     }
-    if(count<2 || !memory_count)return std::nullopt;
+    if(!memory_count || (count<2 && !stack_count))return std::nullopt;
     run.finish({},"i32 0");
     return MemoryRunEmission{run.function("i32",symbol,memory_run_parameters,"ptr nonnull align 16 %xmm"),
-                             count,memory_count,scalar_memory_alu_count,uses_narrow_alu_load};
+                             count,memory_count,scalar_memory_alu_count,stack_count,uses_narrow_alu_load};
 }
 
 } // namespace wr::lift_llvm_registers
