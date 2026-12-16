@@ -33,11 +33,16 @@ edges, which the pinned edge stream excludes. The callback remains open.
 The optional combined seed conflict probe holds competing roots and
 rechecks their remainder against the full pins. In an authored PE with
 three HIGHLOW-backed vtable candidates, two overlapped and the independent
-candidate passed the remainder trial. The latest BFBC2 ledger still
-records RTTI candidates `0x01161450` and `0x011749b0` as rejected. Their
-shared expansion needs trusted continuation evidence. The initialized
-table target `0x012b2ac0` likewise needs a trusted dispatch route through
-its unpinned wrapper and direct dependency.
+candidate passed the remainder trial. A fresh scan of the pinned BFBC2
+image found 282 RTTI tables and 468 distinct targets. Of the 464 targets
+already on instruction boundaries, two lack function-entry evidence.
+All four unindexed candidates (`0x011460f0`, `0x0114df80`, `0x01161450`,
+and `0x011749b0`) failed isolated layout-preserving trials. Each reached
+the same 585 unliftable boundaries and 313 newly open indirect sites.
+The trials lost no pinned instructions, roots, or switch pairs. Their
+edge losses and unresolved expansion prevent seed promotion. The
+initialized table target `0x012b2ac0` still needs a trusted dispatch
+route through its unpinned wrapper and direct dependency.
 
 ### Dispatch
 
