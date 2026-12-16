@@ -1102,6 +1102,7 @@ def check_modeled_memory_operations():
         for operation, value, count, expected in (
             ("memcpy", source, 4, "aabbccdd"),
             ("memset", 0x1a5, 4, "a5a5a5a5"),
+            ("memmove", destination + 1, 4, "020304aa"),
             ("memcpy", source, 0, "01020304"),
         ):
             front = (bytes([0x6a, count, 0x68]) + pack("<I", value) + b"\x68" + pack("<I", destination)
@@ -1114,9 +1115,10 @@ def check_modeled_memory_operations():
             side = {"sha256": digest(image), "entry": entry, "call": terminal, "target": end,
                     "ranges": [{"start": entry, "end": terminal + 5}, {"start": thunk, "end": thunk + 6}],
                     "modeled_returns": [model]}
+            tail = "aa" if operation == "memmove" else ""
             inputs = [{"address": stack - 16, "bytes": "00" * 16},
                       {"address": slot, "bytes": pack("<I", target).hex()},
-                      {"address": destination, "bytes": "01020304"}]
+                      {"address": destination, "bytes": "01020304" + tail}]
             if operation == "memcpy" and count:
                 inputs.append({"address": source, "bytes": "aabbccdd"})
             contract = {"schema": SCHEMA, "original": side, "rebuilt": side, "memory_inputs": inputs,
@@ -1124,7 +1126,7 @@ def check_modeled_memory_operations():
             result = verify(contract, image, image)
             assert result["behavior_matches"] and result["executed_bytes"]["byte_exact"]
             original = result["original"]
-            assert original["memory"][2] == expected and original["registers"]["esp"] == stack
+            assert original["memory"][2] == expected + tail and original["registers"]["esp"] == stack
             recorded = original["modeled_calls"][0]
             assert recorded["eax"] == destination and recorded["memory_operation"] == operation
             if count:

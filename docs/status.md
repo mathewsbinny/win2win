@@ -272,8 +272,20 @@ missed and reached `0x004fd688` before settings-cell creation. Five vectors
 matched 290 additional instruction steps, 759 exact executed bytes, and 40
 ordered writes each. They preserved 1,503 required pinned boundaries and
 1,481 edges. The 53-byte hash function entered the exact-body ledger. All
-six graph hashes and 22 Verification Mode tests passed. Settings-cell
-creation and publication remain open.
+six graph hashes and 22 Verification Mode tests passed.
+
+The next controlled Win32 replay followed settings-cell creation through
+the temporary key copy and the call requesting a 24-byte settings node
+at `0x004f92b3` → `0x00420eb0`. Across five vectors, the original and
+rebuilt image matched 726 additional instruction steps, 1,875 exact
+executed bytes, and 115 ordered writes per vector. Discovery checked 382
+additional pinned boundaries. Dispatch checked 373 pinned edges per
+vector and recorded return and modeled-import continuations separately.
+All six full-graph hashes matched. Six copied code ranges matched
+byte for byte with zero relocation rows in either image. The controlled
+table used the archived occupancy of 15 and growth threshold of 23.
+Node allocation and publication, whole-PE identity, and standalone
+startup remain open.
 
 The [unattended formatter profile](../tools/source-reconstruction/native_formatter_profile/README.md)
 takes a local original PE and its six graph pins, runs fresh bounded
@@ -289,6 +301,18 @@ range. The gate rejected a pointer cast into a fixed guest word and a
 guest layout whose pointer offset would change. Applying width rewrites
 to recovered modules still requires evidence for their address semantics
 and layout consumers.
+
+The [native AMD64 resource consumer](../tools/source-reconstruction/native_resource_object/README.md)
+matched all ten pinned original, freshly rebuilt Win32, and native AMD64
+16-byte snapshots. Two additional opaque-tail vectors matched fresh
+original replay, and three malformed-input and six ownership and buffer
+controls passed. The bridge keeps native ownership behind an opaque handle
+and serializes the guest vtable tag as a 32-bit value. The
+[Clang type audit](../tools/source-reconstruction/recovered_type_audit/README.md)
+confirmed the resource and formatter widths on i686 and AMD64, verified
+the method ABI from emitted IR, and rejected three unsafe widening or
+narrowing cases. Native virtual layout and original caller lifetime remain
+open.
 
 The standalone Win32 checkout rebuilt the authored PE fixture byte for byte
 and passed 20 native launches. Its consumer accounted for all 82 indexed

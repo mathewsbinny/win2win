@@ -95,7 +95,7 @@ def import_models(pe, decoder, side, terminal, regions):
             raise ValueError("expected stdcall or cdecl modeled cleanup")
         if "memory_operation" in row:
             operation = row["memory_operation"]
-            if (operation not in ("memcpy", "memset") or cleanup != "cdecl" or len(arguments) != 3
+            if (operation not in ("memcpy", "memmove", "memset") or cleanup != "cdecl" or len(arguments) != 3
                     or arguments[2] > 0x10000 or "outputs" in row or "eax" in row):
                 raise ValueError(f"invalid modeled memory operation at {call:#x}")
             destination, source, count = arguments
@@ -227,8 +227,8 @@ def replay(pe, side, state, spans, budget):
         if not count:
             return []
         before = read_declared(cpu, destination, count, "modeled output")
-        if operation == "memcpy":
-            after = read_declared(cpu, source, count, "modeled memcpy source")
+        if operation in ("memcpy", "memmove"):
+            after = read_declared(cpu, source, count, f"modeled {operation} source")
         else:
             after = bytes([source & 0xff]) * count
         return [(destination, before, after)]

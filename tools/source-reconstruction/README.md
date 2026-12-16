@@ -201,6 +201,14 @@ Use `--clang` to select an existing LLVM installation. The verifier
 builds and runs only the authored probes. Real recovered modules need
 their own evidence for pointer semantics and layout consumers.
 
+## Verify the native AMD64 resource boundary
+
+The [native AMD64 resource consumer](native_resource_object/README.md)
+compares a native owned resource record with pinned original and freshly
+rebuilt Win32 constructor outputs. The [Clang type audit](recovered_type_audit/README.md)
+checks recovered resource and formatter layouts and the corresponding
+method ABI on both targets.
+
 ## Recover and build simple leaves
 
 Install `pefile` in the Python environment. Run the following commands from the repository root in an MSVC x86 developer shell. Set `$game` to your original PE and `$replay` to a new scratch directory.
@@ -293,12 +301,13 @@ the executable ranges. Each `outputs` row binds its bytes to a zero-based
 pointer `argument` and requires the declared `before` bytes before writing
 `after`. Output memory must be active at the modeled return.
 
-For a verified cdecl `memcpy` or `memset` boundary, set `memory_operation`
+For a verified cdecl `memcpy`, `memmove`, or `memset` boundary, set `memory_operation`
 to the import's name and declare all three expected arguments. Each lane
 uses its own active guest memory to compute the write, records the before
 and after bytes, and returns the destination in EAX. The model accepts
 up to 64 KiB per call and rejects overlapping `memcpy` spans. A zero-length
-operation returns the destination without accessing either span. Keep
+operation returns the destination without accessing either span. The
+`memmove` model snapshots the source before writing to support overlap. Keep
 the import identity and calling convention in the batch evidence.
 
 For a call through a register loaded from the import table, declare the
