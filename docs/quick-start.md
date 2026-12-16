@@ -398,6 +398,22 @@ cmake --preset windows-clang-release -DWIN2WIN_SOURCE=C:/path/to/win2win
 cmake --build --preset windows-clang-release --parallel
 ```
 
+To compare MSVC and clang-cl on an existing unsharded generated C++ project,
+run the warm measurement tool from an x64 Visual Studio developer shell with
+both toolchains and Ninja available.
+
+```powershell
+python -B tools/measure_warm_compilers.py --project path/to/generated --win2win-source . --out path/to/new-scratch --jobs 4
+```
+
+The tool creates fresh builds and alternates the same generated-object
+rebuild and relink across them. Its report records each timing and linked
+size, along with the common source hashes, unity group membership, and
+cached runtime and precompiled-header hashes. Use `--comparison clang-o2`
+or `--comparison clang-os` to compare Clang's usual mode with exact LLVM
+`-O2` or the generated size option. Each build warms its matching
+precompiled header before the timed runs.
+
 For an independent register-state experiment, configure a fast function-lift
 build with `-DWIN2WIN_LOCAL_FAST_CPU=ON`. This isolates the generated
 function's integer state from guest memory pointers and synchronizes it on
