@@ -73,6 +73,13 @@ pass brought the same sample to 5,951 LLVM sites. Re-adding one known seed to
 the terminal-return sample rebuilt two C++ objects and one LLVM object in
 each of three trials and restored all 660 generated source hashes.
 
+On a call-heavy sample with 20,536 pinned sites, the terminal options
+increased LLVM emission from 14,745 to 15,911 sites, including 703
+returns. With Bink lifted, the paired 45,964-site sample went from
+30,583 to 31,329 LLVM sites. Return observation keeps all 1,367 returns in
+the C++ path in that variant. Both option comparisons preserved their
+instruction-map and dispatch hashes.
+
 The `windows-clang-release` preset uses a separate build directory and
 disables differential flag metadata. The diagnostic preset keeps that
 tracking. Both presets produced the same guest-observed EFLAGS and matched
