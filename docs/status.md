@@ -94,7 +94,8 @@ for 24 of them. It also verified that instruction for 32 pairs that
 previously had synthetic marker evidence. The two remaining marker
 cases in these batches reach a second indirect transfer whose runtime
 target needs more evidence. Of the 22 pairs without a checked fixture,
-21 need a module fixture and one has separate static evidence. All six
+21 need a module fixture and one matches a pinned switch edge at
+`0x0056a6f1` to `0x0056a798`. All six
 graph pins matched and the batches admitted zero new roots or static
 target sets.
 
@@ -485,6 +486,10 @@ all 35,621 LLVM sites, exact aliases and dispatch output. All 107
 authored cases matched baseline LLVM, candidate LLVM and candidate C++
 with diagnostic flag tracking on and off. The linked test fixture's
 virtual `.text` shrank by 32 bytes in each mode. Its PE size matched.
+In a separate matched Clang/LLD build of the pinned sample, the opt-in
+increased the linked PE from 23,979,008 to 23,980,032 bytes. Both variants
+rebuilt 41 LLVM objects and used identical runtime artifacts. One warm
+pair took 11.97 and 12.04 seconds, respectively.
 
 In an authored nested CRT initializer, the throwing and deferred
 software-memory paths matched the read fault, three retired instructions
