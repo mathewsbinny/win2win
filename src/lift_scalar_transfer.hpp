@@ -48,5 +48,6 @@ using Transfer = std::variant<Move, LoadAddress, Push, Pop, ConditionalSet, Cond
 
 std::optional<Transfer> lower(const Instruction& instruction);
 std::string render(const Transfer& transfer);
+std::optional<std::string> render_deferred_stack(const Transfer& transfer);
 
 } // namespace wr::lift_scalar_transfer

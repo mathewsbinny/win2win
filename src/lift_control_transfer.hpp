@@ -18,5 +18,6 @@ using Transfer = std::variant<Jump, Call, Return>;
 
 Transfer lower(const Instruction& instruction);
 std::string render(const Transfer& transfer);
+std::optional<std::string> render_deferred(const Transfer& transfer);
 
 } // namespace wr::lift_control_transfer

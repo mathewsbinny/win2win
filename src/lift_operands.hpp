@@ -20,6 +20,8 @@ x86_operands::EffectiveAddress lower_address(const Instruction& instruction,
 ScalarOperand lower_read(const Instruction& instruction, const ZydisDecodedOperand& operand);
 Destination lower_write(const Instruction& instruction, const ZydisDecodedOperand& operand);
 std::string render_read(const ScalarOperand& operand);
+inline constexpr auto defer_memory_failure=")){run.llvm_memory_fault_pending=true;return;}";
+std::string render_deferred_read(const ScalarOperand& operand,std::string_view variable);
 std::string render_write(const Destination& operand, const std::string& value,
                          const std::string& state = "s");
 std::string render_address(const x86_operands::EffectiveAddress& address,

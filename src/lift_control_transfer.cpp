@@ -48,4 +48,22 @@ std::string render(const Transfer& transfer) {
     return std::visit([](const auto& instruction){return render_operation(instruction);},transfer);
 }
 
+std::optional<std::string> render_deferred(const Transfer& transfer) {
+    using lift_operands::defer_memory_failure;
+    using lift_operands::render_deferred_read;
+    if(const auto* call=std::get_if<Call>(&transfer))
+        return "{"+render_deferred_read(call->target,"target")+
+            "if(!wr::detail::push_stack_deferred(s,fm,"+lift_operands::number(call->return_address)+
+            defer_memory_failure+"s.eip=target;}";
+    if(const auto* ret=std::get_if<Return>(&transfer)) {
+        std::string body="{const auto target=wr::detail::pop_stack_deferred(s,fm);"
+            "if(target>>32) [[unlikely]] {run.llvm_memory_fault_pending=true;return;}s.eip=wr::U32(target);";
+        if(ret->stack_adjustment)body+="s.r[wr::ESP]+="+lift_operands::number(*ret->stack_adjustment)+";";
+        return body+"}";
+    }
+    const auto& jump=std::get<Jump>(transfer);
+    if(!std::holds_alternative<lift_operands::MemoryOperand>(jump.target))return std::nullopt;
+    return "{"+render_deferred_read(jump.target,"target")+"s.eip=target;}";
+}
+
 } // namespace wr::lift_control_transfer

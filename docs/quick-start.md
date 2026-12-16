@@ -461,6 +461,10 @@ the dispatcher, which reports the fault with the original guest PC and
 retirement state. Fast C++ scalar moves can also return memory faults
 through the dispatcher. With software memory checks, successful same-page
 accesses still use the inline permission-checked path.
+Add `--experimental-deferred-cpp-stack` to a fast function project to
+measure deferred faults from pushes, pops, calls, and returns. The
+experimental path publishes ESP only after the memory accesses succeed
+and reads an indirect call's target before pushing the return address.
 Short straight-line functions ending in a return can enter directly without
 an instruction switch. Resuming at an interior instruction still checks its
 exact address. The manifest counts these functions under

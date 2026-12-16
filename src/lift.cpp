@@ -342,6 +342,8 @@ std::string coverage_json(const Graph& g,std::span<const CoverageImage> images) 
 void emit_project(const Image& image,const Graph& graph,const std::filesystem::path& output,bool partial,
                   std::span<const LiftedImage> modules,const std::set<Address>& hot_entries,
                   const EmitProjectOptions& project_options) {
+    if(project_options.deferred_cpp_stack && (!project_options.function_lift || !project_options.fast_codegen))
+        throw std::runtime_error("--experimental-deferred-cpp-stack requires --function-lift and --fast-codegen");
     if(project_options.llvm_mixed_register_runs && !project_options.llvm_register_runs)
         throw std::runtime_error("--experimental-llvm-mixed-register-runs requires --experimental-llvm-register-runs");
     if(project_options.llvm_memory_moves && !project_options.llvm_register_runs)
@@ -481,6 +483,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     const auto emit_fallthrough=[](std::ostream& out,const PageInsn& instruction) {
         if(instruction.flow==Flow::normal)out<<"s.eip="<<number(instruction.next)<<";\n";
     };
+    const bool defer_code_guard_faults=project_options.function_lift && project_options.fast_codegen;
     std::map<Address,std::vector<PageInsn>> page_insns;
     bool hot_uses_fast_x87=false;
     std::map<Address,std::set<std::string>> declarations;std::set<Address> cpu_helper_pages;
@@ -504,7 +507,16 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         const bool observes_return=!lifted_slots.empty() && i.decoded.mnemonic==ZYDIS_MNEMONIC_RET &&
             i.decoded.operand_width==32;
         if(observes_return)body<<"const auto return_stack=s.r[wr::ESP];\n";
+        std::optional<std::string> deferred_stack;
+        const auto hot=hot_bodies.find(pc);
+        if(project_options.deferred_cpp_stack && hot==hot_bodies.end() && !unsupported_reason) {
+            if(lowered.scalar_transfer)
+                deferred_stack=lift_scalar_transfer::render_deferred_stack(*lowered.scalar_transfer);
+            else if(lowered.control_transfer)
+                deferred_stack=lift_control_transfer::render_deferred(*lowered.control_transfer);
+        }
         if(unsupported_reason){emit_unsupported_instruction(body,*unsupported_reason);body<<'\n';}
+        else if(deferred_stack)body<<*deferred_stack<<'\n';
         else if(!lowered.branch){emit_non_branch_statement(body,lowered);body<<'\n';}
         const bool unsupported=unsupported_reason.has_value();
         const bool observes_indirect=!i.target && (i.flow==Flow::call || i.flow==Flow::jump);
@@ -530,7 +542,6 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                     lowered.needs_full_cpu || obs_entry || observes_return || observes_indirect ||
                     (observes_slot && (i.flow==Flow::call || i.flow==Flow::jump)) || thunk_calls.contains(pc),
                     lowered.uses_fast_x87};
-        const auto hot=hot_bodies.find(pc);
         if(hot!=hot_bodies.end()) {
             hot_uses_fast_x87|=pi.uses_fast_x87;
             std::ostringstream source;
@@ -669,7 +680,6 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         }
         return labels;
     };
-    const bool defer_code_guard_faults=project_options.function_lift && project_options.fast_codegen;
     const auto emit_case_header=[&](std::ostream& out,Address pc,std::size_t index,
                                     std::string_view byte_table,std::size_t record,bool label,bool without_switch) {
         if(!without_switch)out<<"case "<<number(pc)<<": ";
@@ -1052,7 +1062,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         if(memory.width!=8 && memory.width!=16 && memory.width!=32)return false;
         const auto address=lift_operands::render_address(memory.address);
         const auto width=std::to_string(memory.width);
-        constexpr auto fault=")){run.llvm_memory_fault_pending=true;return;}";
+        constexpr auto fault=lift_operands::defer_memory_failure;
         if(from) {
             out<<"{wr::U32 value;if(!wr::detail::load_flat_deferred(fm,"<<address<<','<<width<<",value"<<fault;
             const auto value=move->sign_extend_width
@@ -1192,6 +1202,9 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             out<<"#include <win2win/generated_runtime_abi.hpp>\n"
                <<"#if WR_DEFERRED_CODE_GUARD_ABI != 1 || WR_DEFERRED_CPP_MEMORY_ABI != 1\n"
                <<"#error Fast function slices require deferred code guard and C++ memory ABI 1\n#endif\n";
+        if(project_options.deferred_cpp_stack)
+            out<<"#if WR_DEFERRED_CPP_STACK_ABI != 1\n"
+               <<"#error Experimental deferred C++ stack lowering requires stack fault ABI 1\n#endif\n";
         if(project_options.llvm_memory_moves)
             out<<"#if defined(WIN2WIN_LLVM_REGISTER_RUNS) && WR_LLVM_DEFERRED_MEMORY_FAULT_ABI != 1\n"
                <<"#error Experimental LLVM memory moves require deferred fault ABI 1\n#endif\n";

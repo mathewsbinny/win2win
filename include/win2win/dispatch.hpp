@@ -29,6 +29,31 @@ inline bool store_flat_deferred(const FlatMem& memory,U32 address,U32 value,unsi
 #endif
     return !wr_llvm_memory_store_small(&memory,address,value,width);
 }
+inline std::uint64_t load_stack_deferred(const FlatMem& memory,U32 address,unsigned width) noexcept {
+#ifndef WIN2WIN_HW_FAULT_MEM
+    U32 value{};
+    if(memory.try_load_flat(address,width,value))return value;
+#endif
+    return wr_llvm_stack_load(&memory,address,width);
+}
+template<class State>
+bool push_stack_deferred(State& state,const FlatMem& memory,U32 value,unsigned width=32) noexcept {
+    const U32 next=state.r[ESP]-width/8;
+#ifndef WIN2WIN_HW_FAULT_MEM
+    if(!memory.try_store_flat(next,value,width) && wr_llvm_stack_store(&memory,next,value,width))return false;
+#else
+    if(wr_llvm_stack_store(&memory,next,value,width))return false;
+#endif
+    state.r[ESP]=next;
+    return true;
+}
+template<class State>
+std::uint64_t pop_stack_deferred(State& state,const FlatMem& memory,unsigned width=32) noexcept {
+    const auto result=load_stack_deferred(memory,state.r[ESP],width);
+    if(result>>32) [[unlikely]] return result;
+    state.r[ESP]+=width/8;
+    return result;
+}
 inline U32 load32_with_fault_bridge(const FlatMem& memory,U32 address) {
     const auto result=wr_llvm_memory_load32(&memory,address);
     if(result>>32)rethrow_llvm_memory_fault();

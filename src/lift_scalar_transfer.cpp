@@ -99,4 +99,38 @@ std::string render(const Transfer& transfer) {
     return std::visit([](const auto& instruction){return render_operation(instruction);},transfer);
 }
 
+std::optional<std::string> render_deferred_stack(const Transfer& transfer) {
+    using lift_operands::defer_memory_failure;
+    if(const auto* push=std::get_if<Push>(&transfer))
+        return "{"+lift_operands::render_deferred_read(push->source,"value")+
+            "if(!wr::detail::push_stack_deferred(s,fm,value,"+std::to_string(push->width)+
+            defer_memory_failure+"}";
+    const auto* pop=std::get_if<Pop>(&transfer);
+    if(!pop)return std::nullopt;
+    const auto width=std::to_string(pop->width);
+    if(pop->target==PopTarget::reg)
+        return "{const auto value=wr::detail::pop_stack_deferred(s,fm,"+width+
+            ");if(value>>32) [[unlikely]] {run.llvm_memory_fault_pending=true;return;}"+
+            lift_operands::render_write(pop->destination,"wr::U32(value)")+"}";
+
+    auto address=std::get<lift_operands::MemoryOperand>(pop->destination).address;
+    const bool stack_relative=pop->target==PopTarget::stack_relative_memory;
+    const auto bytes=pop->width/8;
+    if(stack_relative) {
+        // Evaluate the destination with incremented ESP without committing ESP
+        // before the store. The address renderer applies guest-width wrapping.
+        const auto esp=x86_operands::decode_register(ZYDIS_REGISTER_ESP)->index;
+        if(address.base && address.base->index==esp)address.displacement+=bytes;
+        if(address.index && address.index->reg.index==esp)
+            address.displacement+=bytes*address.index->scale;
+    }
+    const auto load=stack_relative
+        ? "{const auto loaded=wr::detail::load_stack_deferred(fm,s.r[wr::ESP],"+width+
+          ");if(loaded>>32) [[unlikely]] {run.llvm_memory_fault_pending=true;return;}const auto value=wr::U32(loaded);"
+        : "{wr::U32 value;if(!wr::detail::load_flat_deferred(fm,s.r[wr::ESP],"+width+",value"+defer_memory_failure;
+    return load+"if(!wr::detail::store_flat_deferred(fm,"+
+        lift_operands::render_address(address)+",value,"+width+defer_memory_failure+
+        "s.r[wr::ESP]+="+std::to_string(bytes)+";}";
+}
+
 } // namespace wr::lift_scalar_transfer

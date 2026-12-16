@@ -85,6 +85,15 @@ std::string render_read(const ScalarOperand& lowered) {
         std::to_string(memory.width) + ")";
 }
 
+std::string render_deferred_read(const ScalarOperand& operand,std::string_view variable) {
+    const std::string name(variable);
+    if(const auto* memory=std::get_if<MemoryOperand>(&operand))
+        return "wr::U32 "+name+";if(!wr::detail::load_flat_deferred(fm,"+
+            render_address(memory->address)+","+std::to_string(memory->width)+","+
+            name+defer_memory_failure;
+    return "const auto "+name+"="+render_read(operand)+";";
+}
+
 std::string write(const Instruction& instruction, const ZydisDecodedOperand& operand,
                   const std::string& value, const std::string& state) {
     return render_write(lower_write(instruction, operand), value, state);

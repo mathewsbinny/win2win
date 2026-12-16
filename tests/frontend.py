@@ -2485,6 +2485,23 @@ class Frontend(unittest.TestCase):
         self.assertIn('wr::detail::store_flat_deferred(fm,', source)
         self.assertIn('s.eip=0x401002u;', source)
 
+    def test_fast_cpp_defers_stack_and_indirect_target_faults(self):
+        # push [esp]; pop [esp+4]; call [esp]; jmp [esp]; ret 8
+        image = make_pe(bytes.fromhex('ff3424 8f442404 ff1424 ff2424').ljust(0x20, b'\xcc') +
+                        bytes.fromhex('c20800'))
+        project = self.path / 'deferred_cpp_stack'
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen',
+                    '--experimental-deferred-cpp-stack', '--seed', '0x401020')
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertEqual(source.count('wr::detail::push_stack_deferred('), 2)
+        self.assertEqual(source.count('wr::detail::load_flat_deferred('), 3)
+        self.assertEqual(source.count('wr::detail::load_stack_deferred('), 1)
+        self.assertEqual(source.count('wr::detail::pop_stack_deferred('), 1)
+        self.assertIn('0x8u+wr::reg(s,4,32,0)', source)
+        self.assertIn('s.r[wr::ESP]+=0x8u;', source)
+        self.assertIn('wr::LiftedTransfer::indirect_call', source)
+        self.assertIn('wr::LiftedTransfer::indirect_jump', source)
+
     def test_fast_cpp_memory_move_fault_status_reaches_dispatcher(self):
         # mov ah,[ecx]; movsx edx,word [ebx]; mov [eax],edx; ret
         image = make_pe(bytes.fromhex('8a21 0fbf13 8910 c3'))
