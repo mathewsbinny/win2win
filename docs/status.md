@@ -281,6 +281,26 @@ with six jobs. Both rebuilt 103 C++ unity objects and 103 LLVM
 objects before linking, with identical runtime and PCH artifacts
 and unchanged unwind counts.
 
+Standalone calls now pass their return PC to one generated LLVM
+helper. The pinned sample replaced 681 per-site definitions, reducing
+emitted IR by 376,423 bytes and C++ and headers by 79,138 bytes.
+The exact LLVM site stream, all six graph pins, instruction map, and
+dispatcher matched. All 865 files matched with terminal calls disabled.
+All 22 Verification Mode tests and the six-runner call fixture passed,
+including the fault and retry observations. A checked-load-prefix
+CALL fixture kept its LLVM body byte for byte.
+
+The authored 48-call-site loop linked 3,584 bytes smaller and took
+3.67% less time by paired median over ten pairs, with overlapping
+samples and identical guest state. The authored nested-call timing
+was inconclusive, and its linked size matched.
+
+The matched Clang and LLD sample shrank from 23,989,248 to
+23,936,512 bytes with unchanged unwind counts. One warm build pair
+took 114.71 and 114.72 seconds. Both rebuilt 103 C++ unity objects
+and 103 common LLVM objects before linking. The candidate built one
+additional LLVM helper object. Runtime and PCH artifacts matched.
+
 Sharing the ordinary and fused direct-call continuation removed 83,593
 generated C++ bytes in the call-heavy BFBC2 sample and 137,793 in the
 BFBC2 and Bink sample. All 33,584 LLVM sites, 121 LLVM modules, instruction

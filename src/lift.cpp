@@ -908,8 +908,10 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         bool uses_packed_sse_memory{};
         bool uses_unaligned_sse_memory{};
         bool uses_stack_memory{};
+        bool standalone_call{};
     };
     std::map<std::string,LlvmModule> llvm_modules;
+    bool uses_standalone_call=false,shared_call_declared=false;
     std::size_t llvm_exact_alias_count=0;
     std::size_t llvm_straight_groups=0,llvm_mixed_register_groups=0,llvm_branch_groups=0,llvm_memory_moves=0;
     std::size_t llvm_narrow_memory_moves=0;
@@ -1369,11 +1371,21 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         llvm_terminal_calls+=emission->exit==MemoryRunExit::direct_call;
         llvm_terminal_jumps+=emission->exit==MemoryRunExit::direct_jump;
         const bool dynamic_eip=emission->exit==MemoryRunExit::near_return || emission->exit==MemoryRunExit::conditional;
-        llvm_register_runs.push_back(std::move(emission->definition));
-        llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol
-                                  <<"(wr::U32*,const wr::FlatMem*,wr::U32*,wr::U32*";
-        if(dynamic_eip)llvm_register_declarations<<",wr::U32*";
-        llvm_register_declarations<<xmm_parameter(emission->uses_xmm)<<");\n";
+        const bool standalone_call=count==1 && emission->exit==MemoryRunExit::direct_call;
+        if(standalone_call) {
+            uses_standalone_call=true;
+            if(!shared_call_declared) {
+                llvm_register_declarations<<"extern \"C\" wr::U32 wr_llvm_standalone_call("
+                                            "wr::U32*,const wr::FlatMem*,wr::U32) noexcept;\n";
+                shared_call_declared=true;
+            }
+        } else {
+            llvm_register_runs.push_back(std::move(emission->definition));
+            llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol
+                                      <<"(wr::U32*,const wr::FlatMem*,wr::U32*,wr::U32*";
+            if(dynamic_eip)llvm_register_declarations<<",wr::U32*";
+            llvm_register_declarations<<xmm_parameter(emission->uses_xmm)<<");\n";
+        }
         out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\n";
         // The case guard already checked the bytes of a standalone instruction.
         if(count==1)out<<"{\n";
@@ -1387,9 +1399,13 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         const auto fixed_fault=emission->single_fault_ordinal;
         out<<"if(";
         if(!fixed_fault)out<<"const auto fault=";
-        out<<symbol<<"(s.r.data(),&fm,&s.flags,wr::track_defined_flags?&s.defined_flags:nullptr";
-        if(dynamic_eip)out<<",&s.eip";
-        out<<xmm_argument(emission->uses_xmm)<<")){\n";
+        if(standalone_call)out<<"wr_llvm_standalone_call(&s.r[wr::ESP],&fm,"<<number(first.next);
+        else {
+            out<<symbol<<"(s.r.data(),&fm,&s.flags,wr::track_defined_flags?&s.defined_flags:nullptr";
+            if(dynamic_eip)out<<",&s.eip";
+            out<<xmm_argument(emission->uses_xmm);
+        }
+        out<<")){\n";
         // The first instruction was charged by the caller or the normal guard.
         // Refund the rest of the prepaid group after the faulting instruction.
         if(fixed_fault) {
@@ -1958,6 +1974,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                                                  uses_packed_sse_memory,uses_unaligned_sse_memory,uses_stack_memory)
                             <<llvm_register_declarations.view();
                 llvm_register_declarations.str({});
+                shared_call_declared=false;
                 const auto range=unity_addresses.find(fname);
                 const auto module=range==unity_addresses.end()
                     ? std::filesystem::path(fname).stem().string()
@@ -2126,6 +2143,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         if(!clean.empty())out_name=clean;
     }
     cmake<<")\n";
+    if(uses_standalone_call)
+        llvm_modules["llvm_standalone_call"]={.uses_stack_memory=true,.standalone_call=true};
     if(!llvm_modules.empty()) {
         cmake<<R"cmake(option(WIN2WIN_LLVM_REGISTER_RUNS "Compile the emitted LLVM register runs" ON)
 )cmake";
@@ -2186,6 +2205,7 @@ endif()
             if(module.uses_stack_memory)ir+=
                 "declare i64 @wr_llvm_stack_load(ptr, i32, i32) nounwind\n"
                 "declare i32 @wr_llvm_stack_store(ptr, i32, i32, i32) nounwind\n";
+            if(module.standalone_call)ir+=lift_llvm_registers::render_standalone_call();
             ir+=lift_llvm_registers::render_module(module.definitions,project_options.llvm_exact_aliases,
                                                    llvm_exact_alias_count);
             files[stem+".ll"]=std::move(ir);

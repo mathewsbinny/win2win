@@ -3872,13 +3872,15 @@ class Frontend(unittest.TestCase):
         self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
                     '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves',
                     '--experimental-llvm-terminal-calls', '--seed', '0x401040')
-        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
-        self.assertIn('define i32 @wr_llvm_memory_run_L_401000', ir)
-        self.assertIn(', i32 4198405, i32 32)', ir)
-        self.assertIn('ret i32 1', ir)
+        ir = ''.join(path.read_text(encoding='utf-8') for path in project.glob('*.ll'))
+        shared = (project / 'llvm_standalone_call.ll').read_text(encoding='utf-8')
+        self.assertIn('define i32 @wr_llvm_standalone_call(', shared)
+        self.assertIn('i32 %new_sp, i32 %return_pc, i32 32)', shared)
+        self.assertIn('ret i32 1', shared)
+        self.assertNotIn('@wr_llvm_memory_run_L_401000', ir)
         self.assertNotIn('@wr_llvm_memory_run_L_401040', ir)
         body = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
-        self.assertRegex(body, r'if\(wr_llvm_memory_run_L_401000\([^\n]*\)\)\{\n'
+        self.assertRegex(body, r'if\(wr_llvm_standalone_call\(&s\.r\[wr::ESP\],&fm,0x401005u\)\)\{\n'
                          r's\.eip=0x401000u;run\.llvm_memory_fault_pending=true;return;\}')
         self.assertIn('s.eip=0x401020u;last_pc=0x401000u;completed+=1u;'
                       'if(completed==limit)return;goto call_tail_L_401000;', body)

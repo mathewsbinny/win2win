@@ -1101,6 +1101,24 @@ std::optional<TerminalBranchTest> terminal_branch_test(const lift_instruction::B
     }
 }
 
+std::string_view render_standalone_call() noexcept {
+    // The C++ case owns EIP and retirement. Only a successful push changes ESP.
+    return R"llvm(define i32 @wr_llvm_standalone_call(ptr nonnull align 4 %esp, ptr nonnull %memory, i32 %return_pc) nounwind {
+entry:
+  %old_sp = load i32, ptr %esp, align 4
+  %new_sp = sub i32 %old_sp, 4
+  %status = call i32 @wr_llvm_stack_store(ptr %memory, i32 %new_sp, i32 %return_pc, i32 32)
+  %failed = icmp ne i32 %status, 0
+  br i1 %failed, label %fault, label %retire
+fault:
+  ret i32 1
+retire:
+  store i32 %new_sp, ptr %esp, align 4
+  ret i32 0
+}
+)llvm";
+}
+
 std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
                                                 std::span<const Instruction* const> instructions,
                                                 std::size_t fallthrough_at,bool allow_packed,
@@ -1122,6 +1140,14 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
             const auto& decoded=instruction->decoded;
             if(!instruction->target || decoded.operand_width!=32 ||
                decoded.opcode_map!=ZYDIS_OPCODE_MAP_DEFAULT || decoded.opcode!=0xe8)break;
+            if(!count) {
+                // The caller uses the shared body and supplies this call's return PC.
+                MemoryRunEmission shared;
+                shared.instruction_count=shared.memory_count=shared.stack_count=1;
+                shared.exit=MemoryRunExit::direct_call;
+                shared.single_fault_ordinal=1;
+                return shared;
+            }
             constexpr Register esp{ESP,32,0};
             const auto next_sp=run.binary("sub",run.read(esp),"4");
             const auto status=run.value("call i32 @wr_llvm_stack_store(ptr %memory, i32 "+next_sp+

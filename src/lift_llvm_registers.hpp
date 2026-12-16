@@ -93,6 +93,8 @@ struct TerminalBranchTest {
 };
 std::optional<TerminalBranchTest> terminal_branch_test(const lift_instruction::BranchCondition& condition) noexcept;
 
+std::string_view render_standalone_call() noexcept;
+
 enum class MemoryRunExit { sequential, near_return, conditional, direct_call, direct_jump };
 
 struct MemoryRunEmission : Emission {
