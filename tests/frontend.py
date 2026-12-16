@@ -296,6 +296,19 @@ class Frontend(unittest.TestCase):
         self.assertEqual(dispatch['eip'], 0x401021)
         self.assertEqual(dispatch['regs'][6], transfer['regs'][6]+1)
 
+        real_target = self.path / 'original-target-replay'
+        result = subprocess.run([sys.executable, '-B', str(root / 'tests/replay_trace_dispatch.py'),
+                                 'prepare', '--image', str(self.path / 'input.exe'), '--graph', str(graph),
+                                 '--audit', str(audit), '--out', str(real_target), '--original-target'],
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        plan = json.loads((real_target / 'plan.json').read_bytes())
+        self.assertEqual(plan['target_code'], 'original_first_instruction')
+        self.assertEqual(plan['pairs'][0]['target_bytes'], 'c3')
+        transfer, returned = json.loads((real_target / 'oracle.json').read_bytes())['cases']
+        self.assertEqual(returned['eip'], 0x401004)
+        self.assertEqual(returned['regs'][4], transfer['regs'][4]+4)
+
     def test_full_graph_export_and_pin_gate(self):
         image = make_pe(bytes.fromhex('31c0 7401 40 c3'))
         reference = self.path / 'reference'

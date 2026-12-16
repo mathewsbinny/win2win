@@ -20,6 +20,7 @@ import diff_unicorn as diff
 
 TARGET_MARKER = b'\x46\xc3'  # Synthetic target body: inc esi; ret.
 CODE_PAGE = 0x1000
+TARGET_OPERATIONS = {'add', 'cmp', 'fld', 'lea', 'mov', 'movzx', 'push', 'ret', 'sub', 'xor'}
 
 
 def operand_context(instruction, target: int, capstone_x86) -> tuple[list[int], list[tuple[int, bytes]]]:
@@ -43,13 +44,59 @@ def operand_context(instruction, target: int, capstone_x86) -> tuple[list[int], 
     return reg, stack
 
 
+def target_context(source, target, reg: list[int], memory: list[tuple[int, bytes]],
+                   base: int, mapped: bytes, capstone, x86) -> int:
+    if target.mnemonic not in TARGET_OPERATIONS:
+        raise ValueError('first target instruction needs an unsupported replay context')
+    esp = reg[4]
+    memory[0] = (esp - 8, b'\xa5' * 16)
+    return_pc = source.address + source.size
+    if target.mnemonic == 'ret':
+        if source.mnemonic == 'jmp':
+            memory.append((esp, struct.pack('<I', return_pc)))
+        return return_pc
+    if target.mnemonic == 'lea':
+        return target.address + target.size
+    bound = source.operands[0]
+    source_reg = bound.reg if bound.type == x86.X86_OP_REG else None
+    for operand in target.operands:
+        if operand.type != x86.X86_OP_MEM:
+            continue
+        addr = operand.mem
+        if target.addr_size != 4 or addr.index or addr.segment or not 1 <= operand.size <= 8:
+            raise ValueError('target memory operand needs a different addressing context')
+        data = bytes.fromhex('0000803f7f55aacc')[:operand.size]
+        if addr.base == x86.X86_REG_ESP:
+            address = esp + addr.disp - (4 if source.mnemonic == 'call' else 0)
+            if not diff.STACK_BASE <= address <= diff.STACK_BASE + diff.STACK_SIZE - operand.size:
+                raise ValueError('target stack operand lies outside the replay stack')
+            for start, contents in memory[1:]:
+                if address < start + len(contents) and start < address + operand.size:
+                    raise ValueError('target stack input overlaps the branch operand')
+        elif addr.base:
+            name = target.reg_name(addr.base)
+            if name not in diff.GPR_NAMES or addr.base == source_reg:
+                raise ValueError('target memory base is unavailable after binding the branch operand')
+            address = diff.SCRATCH_BASE + 0x100
+            reg[diff.GPR_NAMES.index(name)] = (address - addr.disp) & 0xffffffff
+        else:
+            address = addr.disp & 0xffffffff
+            offset = address - base
+            if operand.access & capstone.CS_AC_WRITE or not 0 <= offset <= len(mapped) - operand.size:
+                raise ValueError('target uses an unsupported absolute memory operand')
+            data = mapped[offset:offset+operand.size]
+        memory.append((address, data))
+    return target.address + target.size
+
+
 def allocate_slots(rows: list[dict]) -> tuple[dict[int, bytes], set[int]]:
     slots: dict[int, bytes] = {}
     conflicts: set[int] = set()
     occupied: dict[int, int] = {}
     for row in rows:
         source, target = row['source_va'], row['target_va']
-        for start, body in ((source, bytes.fromhex(row['bytes']) + b'\xc3'), (target, TARGET_MARKER)):
+        target_body = bytes.fromhex(row['target_bytes']) + b'\xc3' if 'target_bytes' in row else TARGET_MARKER
+        for start, body in ((source, bytes.fromhex(row['bytes']) + b'\xc3'), (target, target_body)):
             if start in slots and slots[start] != body:
                 conflicts.add(start)
             slots[start] = body
@@ -60,7 +107,7 @@ def allocate_slots(rows: list[dict]) -> tuple[dict[int, bytes], set[int]]:
     return slots, conflicts
 
 
-def prepare(image: Path, graph: Path, audit: Path, out: Path) -> tuple[int, int]:
+def prepare(image: Path, graph: Path, audit: Path, out: Path, original_target: bool = False) -> tuple[int, int]:
     if diff.Uc is None:
         raise ValueError('Unicorn is required to replay archived transfers')
     try:
@@ -99,6 +146,14 @@ def prepare(image: Path, graph: Path, audit: Path, out: Path) -> tuple[int, int]
             if ins is None or ins.mnemonic != mnemonic or len(ins.operands) != 1 or ins.operands[0].size != 4:
                 raise ValueError('source does not decode as the recorded 32-bit near transfer')
             reg, stack = operand_context(ins, target, capstone_x86)
+            if original_target:
+                target_ins = next(decoder.disasm(mapped[target-base:target-base+15], target, count=1), None)
+                if target_ins is None:
+                    raise ValueError('first target instruction could not be decoded')
+                row.update(target_bytes=target_ins.bytes.hex(), target_mnemonic=target_ins.mnemonic,
+                           target_operand=target_ins.op_str)
+                row['target_stop'] = target_context(ins, target_ins, reg, stack, base, mapped,
+                                                   capstone, capstone_x86)
             row.update(bytes=ins.bytes.hex(), operand=ins.op_str, registers=reg,
                        memory=[(address, data.hex()) for address, data in stack])
         except ValueError as error:
@@ -123,7 +178,8 @@ def prepare(image: Path, graph: Path, audit: Path, out: Path) -> tuple[int, int]
     fixture.write_bytes(make_pe(text, base=base))
     (out / 'seeds.txt').write_text(''.join(f'{va:#x}\n' for va in sorted(slots)), encoding='ascii')
     original = diff.UnicornOracle([(base, size, mapped, permissions)])
-    synthetic = diff.UnicornOracle([diff.parse_pe32_mapped(fixture)])
+    fixture_image = diff.parse_pe32_mapped(fixture)
+    dispatch_oracle = original if original_target else diff.UnicornOracle([fixture_image])
     vectors, expected = [], []
     rng = random.Random(0)
     for row in rows:
@@ -132,10 +188,13 @@ def prepare(image: Path, graph: Path, audit: Path, out: Path) -> tuple[int, int]
         target = row['target_va']
         vector = diff.build_vector(rng, row['source_va'], 1, False)
         memory = [(address, bytes.fromhex(data)) for address, data in row['memory']]
+        if any(address < base + fixture_image[1] and address + len(data) > base for address, data in memory):
+            row['skipped'] = 'replay input would overwrite the synthetic image'
+            continue
         vector.update(regs=row['registers'], sentinel=target,
                       mem=memory, dumps=[(address, len(data)) for address, data in memory])
-        dispatch = dict(vector, budget=2, sentinel=target+1)
-        outcomes = [original.run_vector(vector), synthetic.run_vector(dispatch)]
+        dispatch = dict(vector, budget=2, sentinel=row.get('target_stop', target+1))
+        outcomes = [original.run_vector(vector), dispatch_oracle.run_vector(dispatch)]
         if not all(observation['ok'] for observation in outcomes):
             row['skipped'] = 'x86 oracle did not reach the expected stop address'
             row['oracle_errors'] = outcomes
@@ -150,6 +209,7 @@ def prepare(image: Path, graph: Path, audit: Path, out: Path) -> tuple[int, int]
     write_json_atomic(out / 'plan.json', {
         'schema': 'win2win.trace-dispatch-replay.v1', 'image_sha256': image_hash,
         'graph_sha256': pins, 'audit_sha256': file_sha256(audit), 'pairs': rows,
+        'target_code': 'original_first_instruction' if original_target else 'synthetic_marker',
         'fixture_sha256': file_sha256(fixture), 'spec_sha256': file_sha256(spec),
         'oracle_sha256': file_sha256(oracle),
     })
@@ -180,8 +240,13 @@ def verify(out: Path, runner: Path) -> tuple[int, int]:
         for offset, phase in enumerate(('transfer', 'target_dispatch')):
             case = translated[start+offset]
             differences = diff.compare_states(expected[start+offset], case)
-            if case.get('defined_flags', 0) & diff.STATUS_FLAGS_MASK != diff.STATUS_FLAGS_MASK:
-                differences.append('expected all six status flags to remain defined')
+            expected_mask = diff.STATUS_FLAGS_MASK
+            if offset and row.get('target_mnemonic') == 'xor':
+                expected_mask &= ~0x10  # AF is architecturally undefined after XOR.
+            if case.get('defined_flags', 0) & diff.STATUS_FLAGS_MASK != expected_mask:
+                differences.append(f'expected defined status flags {expected_mask:#x}')
+            for observation in diff.compare_fp_status(expected[start+offset], case):
+                differences.append(f"floating-point status differs: {observation['field']}")
             if case.get('executed_instructions') != offset+1:
                 differences.append(f'expected {offset+1} retired instructions')
             row[phase] = differences
@@ -202,10 +267,12 @@ def main() -> int:
         sub = modes.add_parser(mode)
         for name in paths:
             sub.add_argument(f'--{name}', required=True, type=Path)
+        if mode == 'prepare':
+            sub.add_argument('--original-target', action='store_true')
     args = parser.parse_args()
     try:
         if args.mode == 'prepare':
-            matched, total = prepare(args.image, args.graph, args.audit, args.out)
+            matched, total = prepare(args.image, args.graph, args.audit, args.out, args.original_target)
         else:
             matched, total = verify(args.out, args.runner)
     except (OSError, ValueError, KeyError, TypeError, struct.error, subprocess.SubprocessError) as error:

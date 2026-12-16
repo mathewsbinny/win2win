@@ -108,6 +108,14 @@ or overlapping fixture addresses. The evidence covers those explicit inputs.
 Original target behavior and live guest state require separate verification.
 Keep the generated fixture private because it contains input-derived bytes.
 
+Add `--original-target` to replay the first original instruction at each
+target. The fixture copies both instructions at their observed addresses.
+For a target that reads data, the plan records the initial stack or memory
+bytes. A target that immediately returns is checked against the return
+address and stack adjustment. The report also compares defined status flags
+and floating-point status. The replay stops after the first target
+instruction.
+
 For PE32 vtable evidence, run
 `python tools/audit_relocated_vtables.py --image local/game.exe --graph local/pinned-graph --out local/vtables.json`
 with `pefile` installed. The audit follows HIGHLOW relocations when present.
