@@ -2732,6 +2732,41 @@ class Frontend(unittest.TestCase):
         self.assertIn('if(take_branch)', text)
         self.assertIn('wr::sub(s,a,b,8)', text)
 
+    def test_sahf_lahf_overwrite_proof_keeps_observable_overflow(self):
+        options = ('--function-lift', '--fast-codegen')
+        cases = (
+            # ADD; JMP over padding; SAHF; LAHF; SUB replaces OF; RET.
+            ('all_replaced', '83c001 eb01 90 9e 9f 29d2 c3', True),
+            # JO reads the incoming OF after SAHF replaced the other five flags.
+            ('reads_overflow', '83c001 eb01 90 9e 7002 29d2 c3', False),
+            # Without SAHF the LAHF reads arithmetic flags written by ADD.
+            ('reads_low_flags', '83c001 eb01 90 9f 29d2 c3', False),
+            # A faulting load can leave the slice before OF is overwritten.
+            ('fault_before_overwrite', '83c001 eb01 90 9e 9f 8b11 29d2 c3', False),
+        )
+        for name, code, grouped in cases:
+            with self.subTest(name=name):
+                project = self.path / name
+                self.invoke('project', make_pe(bytes.fromhex(code)), project, *options)
+                manifest = json.loads((project / 'manifest.json').read_bytes())
+                self.assertEqual(manifest['cross_block_flag_groups'], int(grouped))
+                source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+                first = source.split('case 0x401000u:', 1)[1].split('case 0x401003u:', 1)[0]
+                self.assertIn('wr::add(s,a,b,32)', first)
+                if grouped:
+                    self.assertIn('completed+5u<=limit && budget>=4u', first)
+                    self.assertIn('auto v=a+b;', first)
+                    self.assertIn('wr::update_flag_definitions(s,0xd5u);', first)
+                    self.assertIn('wr::set_reg(s,wr::EAX,(s.flags&0xd5u)|2u,8,8);', first)
+                else:
+                    self.assertNotIn('auto v=a+b;', first)
+
+        # SAHF has a scalar-misc renderer even when all its writes are dead.
+        project = self.path / 'sahf_then_full_overwrite'
+        self.invoke('project', make_pe(bytes.fromhex('9e 31c0 c3')), project, *options)
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('wr::update_flag_definitions(s,0xd5u);', source)
+
     def test_partial_flag_writes_must_collectively_replace_prior_flags(self):
         # TEST clears CF and preserves raw AF. INC replaces AF and preserves CF.
         for label, taken, optimized in (

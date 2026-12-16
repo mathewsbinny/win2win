@@ -525,7 +525,11 @@ and 36.51 seconds as separate objects. Both executables were
 23,972,352 bytes and had 32,650 unwind records. Virtual `.text` grew
 by 176 bytes with separate objects. The runtime, PCHs, 121 LLVM
 objects, and 124 unrelated C++ objects matched. The timing covers
-one range and excludes cache preparation.
+one range and excludes cache preparation. On an authored Win32 PE,
+the native original and both Unity configurations matched process
+exit, stdout, and a 12-byte result file. Selecting one group rebuilt
+two C++ objects and linked once with the same dispatch, instruction
+map, and cached runtime.
 
 In an authored nested CRT initializer, the throwing and deferred
 software-memory paths matched the read fault, three retired instructions
@@ -550,6 +554,13 @@ longer guarded group when the more precise rule would shorten it. The
 alternating branch loop's medians were 35.29 and 35.82 ms with overlapping
 ranges. A separate loop that repeatedly called a newly eligible logical
 branch improved from 130.76 to 119.50 ms with matching final state.
+
+Guarded liveness now tracks the five status bits read by LAHF and
+overwritten by SAHF. Overflow remains live until a later instruction
+overwrites it. Across both flag tracking modes, 696 authored native
+observations matched the x86 oracle. The fixture added one guarded
+group and checked short budgets, faults and stale code. The pinned
+45,964-site sample reproduced all 864 emitted files byte for byte.
 
 The paired BFBC2 and Bink sample gained 38 guarded cross-block groups and
 43 LLVM sites, reaching 33,881 of 45,964. Its instruction map and dispatcher

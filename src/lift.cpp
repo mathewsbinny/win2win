@@ -85,6 +85,7 @@ void emit_lowered_statement(std::ostream& out,const Instruction& i,const Lowered
 constexpr ZydisAccessedFlagsMask status_flags=
     ZYDIS_CPUFLAG_CF|ZYDIS_CPUFLAG_PF|ZYDIS_CPUFLAG_AF|ZYDIS_CPUFLAG_ZF|ZYDIS_CPUFLAG_SF|ZYDIS_CPUFLAG_OF;
 constexpr auto logic_flags=status_flags&~ZYDIS_CPUFLAG_AF;
+constexpr auto ah_status_flags=status_flags&~ZYDIS_CPUFLAG_OF;
 
 struct StatusFlagMask {
     ZydisAccessedFlagsMask raw{}, defined{};
@@ -115,6 +116,8 @@ StatusFlagMask overwritten_status_flags(const Instruction& instruction) {
         return {ZYDIS_CPUFLAG_CF,ZYDIS_CPUFLAG_CF};
     case ZYDIS_MNEMONIC_CMC:
         return {ZYDIS_CPUFLAG_CF,0};
+    case ZYDIS_MNEMONIC_SAHF:
+        return {ah_status_flags,ah_status_flags};
     case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_XOR:
     case ZYDIS_MNEMONIC_TEST:
         // The runtime preserves raw AF and clears its definition.
@@ -127,8 +130,10 @@ StatusFlagMask overwritten_status_flags(const Instruction& instruction) {
 ZydisAccessedFlagsMask read_status_flags(const Instruction& instruction) {
     const auto tested=instruction.decoded.cpu_flags?instruction.decoded.cpu_flags->tested&status_flags:0u;
     switch(instruction.decoded.mnemonic) {
-    case ZYDIS_MNEMONIC_PUSHFD: case ZYDIS_MNEMONIC_PUSHF: case ZYDIS_MNEMONIC_LAHF:
+    case ZYDIS_MNEMONIC_PUSHFD: case ZYDIS_MNEMONIC_PUSHF:
         return status_flags;
+    case ZYDIS_MNEMONIC_LAHF:
+        return ah_status_flags;
     case ZYDIS_MNEMONIC_ADC: case ZYDIS_MNEMONIC_SBB: case ZYDIS_MNEMONIC_RCL:
     case ZYDIS_MNEMONIC_RCR: case ZYDIS_MNEMONIC_CMC:
         return tested|ZYDIS_CPUFLAG_CF;
@@ -179,7 +184,8 @@ std::optional<std::string> compare_predicate(const Instruction& instruction,
 
 std::optional<std::string> omit_status_flags(const Instruction& instruction) {
     using lift_scalar_alu::Flags;
-    if(!overwritten_status_flags(instruction))return std::nullopt;
+    if(!overwritten_status_flags(instruction) || instruction.decoded.mnemonic==ZYDIS_MNEMONIC_SAHF)
+        return std::nullopt;
     if(instruction.decoded.mnemonic==ZYDIS_MNEMONIC_CMP ||
        instruction.decoded.mnemonic==ZYDIS_MNEMONIC_TEST ||
        instruction.decoded.mnemonic==ZYDIS_MNEMONIC_CLC ||
