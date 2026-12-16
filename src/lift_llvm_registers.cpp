@@ -431,6 +431,47 @@ struct Run : RunState {
         return true;
     }
 
+    bool packed_integer(const lift_sse_arithmetic::PackedInteger& operation) {
+        const auto* source=std::get_if<unsigned>(&operation.operands.source);
+        if(!source)return false;
+
+        using lift_sse_arithmetic::IntegerKind;
+        std::string_view opcode;
+        unsigned lane_width=32;
+        switch(operation.kind) {
+        case IntegerKind::bit_xor: opcode="xor"; break;
+        case IntegerKind::bit_and:
+        case IntegerKind::bit_and_not: opcode="and"; break;
+        case IntegerKind::bit_or: opcode="or"; break;
+        case IntegerKind::add_bytes: opcode="add"; lane_width=8; break;
+        case IntegerKind::add_words: opcode="add"; lane_width=16; break;
+        case IntegerKind::add_dwords: opcode="add"; break;
+        case IntegerKind::add_qwords: opcode="add"; lane_width=64; break;
+        case IntegerKind::subtract_bytes: opcode="sub"; lane_width=8; break;
+        case IntegerKind::subtract_words: opcode="sub"; lane_width=16; break;
+        case IntegerKind::subtract_dwords: opcode="sub"; break;
+        case IntegerKind::subtract_qwords: opcode="sub"; lane_width=64; break;
+        case IntegerKind::multiply_words: opcode="mul"; lane_width=16; break;
+        case IntegerKind::multiply_add_words: return false;
+        }
+
+        const auto destination=operation.operands.destination;
+        auto left=read_xmm(destination);
+        auto right=read_xmm(*source);
+        if(operation.kind==IntegerKind::bit_and_not)
+            left=value("xor <4 x i32> "+left+", <i32 -1, i32 -1, i32 -1, i32 -1>");
+
+        const auto lanes="<"+std::to_string(128/lane_width)+" x i"+std::to_string(lane_width)+">";
+        if(lane_width!=32) {
+            left=value("bitcast <4 x i32> "+left+" to "+lanes);
+            right=value("bitcast <4 x i32> "+right+" to "+lanes);
+        }
+        auto result=value(std::string(opcode)+" "+lanes+" "+left+", "+right);
+        if(lane_width!=32)result=value("bitcast "+lanes+" "+result+" to <4 x i32>");
+        write_xmm(destination,std::move(result));
+        return true;
+    }
+
     struct Product {
         std::string wide,low;
     };
@@ -485,6 +526,10 @@ struct Run : RunState {
 
     bool instruction(const lift_instruction::LoweredInstruction& operation) {
         if(operation.sse_move)return move_xmm(*operation.sse_move);
+        if(operation.sse_arithmetic) {
+            const auto* packed=std::get_if<lift_sse_arithmetic::PackedInteger>(&*operation.sse_arithmetic);
+            return packed && packed_integer(*packed);
+        }
         if(operation.bit_operation) {
             const auto* scalar_shift=std::get_if<lift_bit_operations::Shift>(&*operation.bit_operation);
             return scalar_shift && shift(*scalar_shift);

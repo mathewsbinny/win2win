@@ -257,6 +257,21 @@ authored 21,000,002-instruction POP loop fell from 94.67 to 84.03 ms
 median across 12 alternating pairs. All six graph pins matched and all
 22 Verification Mode tests passed.
 
+The LLVM backend now lowers register-only XMM bitwise operations,
+wrapping packed adds and subtracts, and packed low-word multiply. The
+paired BFBC2 and Bink sample gained 17 LLVM sites, reaching 34,050 of
+45,964. Those additions include 14 XORPS sites, one PSUBW, and two
+adjacent moves. Instruction maps, dispatcher hashes, and all six graph
+pins matched. The call-heavy executable grew by 1,024 bytes. With LLVM
+emission disabled, all 737 generated source and header hashes matched.
+
+The previous LLVM and candidate C++ and LLVM runners matched all 44
+Unicorn-backed snapshots in each flag mode, including a checked read
+fault and budget-limited execution. On the authored 18,000,002-instruction
+loop, the release median fell from 36.71 to 26.07 ms and the diagnostic
+median fell from 35.87 to 27.27 ms over 12 alternating pairs per mode.
+Final guest state matched. All 22 Verification Mode tests passed.
+
 An isolated observed-return prototype moved 981 lifted-Bink returns to
 LLVM with matching state and observation counts. A warmed authored loop
 ran in 0.734 seconds before and 0.807 seconds with fusion. The prototype

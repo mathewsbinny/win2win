@@ -3141,6 +3141,30 @@ class Frontend(unittest.TestCase):
         self.assertIn('wr::sse_mem_load128(m,', source)
         self.assertIn('wr::segment_address', source)
 
+    def test_llvm_packed_integer_instructions_keep_xmm_lanes(self):
+        # Bitwise XMM operations, lane-wise wrapping arithmetic and PMULLW.
+        code = bytes.fromhex(
+            '0f57c0 0f54c1 0f55c2 0f56c3 660ffcc1 660ffdc2 660ffec3 660fd4c4 '
+            '660ff8c5 660ff9c6 660ffac7 660ffbc1 660fd5c2 c3')
+        # The memory-source XORPS and register PMADDWD still use their C++ paths.
+        code = code.ljust(0x40, b'\xcc') + bytes.fromhex('0f5701 660ff5c1 c3')
+        project = self.path / 'llvm_packed_integer'
+        self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves',
+                    '--seed', '0x401040')
+        report = json.loads((project / 'llvm-backend-coverage.json').read_text(encoding='utf-8'))
+        rows = {row['mnemonic']: row for row in report['mnemonics']}
+        for mnemonic in ('xorps', 'andps', 'andnps', 'orps', 'paddb', 'paddw', 'paddd',
+                         'paddq', 'psubb', 'psubw', 'psubd', 'psubq', 'pmullw'):
+            self.assertEqual(rows[mnemonic]['llvm_sites'], 1, mnemonic)
+        self.assertEqual(rows['pmaddwd']['llvm_sites'], 0)
+        self.assertEqual(rows['xorps']['cpp_only_sites'], 1)
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        for fragment in ('xor <4 x i32>', 'and <4 x i32>', 'or <4 x i32>', 'add <16 x i8>',
+                         'sub <8 x i16>', 'add <2 x i64>', 'mul <8 x i16>'):
+            self.assertIn(fragment, ir)
+        self.assertNotIn('store i32', ir)
+
     def test_llvm_aligned_packed_sse_keeps_instruction_cases(self):
         # movaps xmm1,[ecx]; movapd [edx],xmm1; movdqa xmm4,[ecx];
         # movaps fs:[edx],xmm1; movups xmm0,[ecx]; ret.
