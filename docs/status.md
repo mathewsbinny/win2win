@@ -502,13 +502,25 @@ generated objects and the runtime library together because the dispatch
 index's in-memory layout changed.
 
 Past the final directory window, fallback dispatch now searches the
-sparse suffix and the final indexed predecessor. The existing directory
-still uses 4,108 bytes on the pinned BFBC2 and Bink table. The baseline
+sparse suffix and the final indexed predecessor. The 16 KiB directory
+used 4,108 bytes on the pinned BFBC2 and Bink table. The baseline
 and candidate matched owners at 4,981,133 pinned PCs and four probes per
 each of 179,202 ranges. Across 12 paired runs, suffix heads, interior
 addresses, and gap misses had 21%, 24%, and 20% lower median paired
 lookup costs respectively. The probe linked at the same size. All six
 full graph pins and all 22 Verification Mode tests passed.
+
+The dispatch index now uses 4 KiB windows. On the archived paired
+table this raises directory storage from 4,108 to 16,404 bytes.
+Against the 16 KiB suffix implementation, median paired lookup costs
+fell about 20% for main-image fallback heads and gaps and 25% for
+main-image interior PCs. The same three runtime variants matched
+the complete pinned-PC and ownership sweep. The authored indirect
+call loop through 384 sparse targets retired 8,002,608 instructions
+with identical final state. The combined change lowered median
+paired loop time 5.9% against the original runtime. The timing
+ranges for 16 KiB and 4 KiB overlapped on this suffix loop, and neither
+probe grew on disk. All six graph pins and 22 verification tests passed.
 
 The per-root seed trial cache reduced warm median time from 5.74 seconds to
 1.80 seconds in an authored eight-candidate batch. The combined pinned layout

@@ -253,7 +253,7 @@ public:
 private:
     FastPageSliceFunction find_range(U32 pc) const noexcept;
     static constexpr U32 missing_slot=std::numeric_limits<U32>::max();
-    static constexpr unsigned range_window_shift=14;
+    static constexpr unsigned range_window_shift=12;
     std::span<const FunctionDispatchEntry> entries_;
     U32 base_{};
     U32 slot_count_{};
