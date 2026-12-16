@@ -93,6 +93,14 @@ def import_models(pe, decoder, side, terminal, regions):
         cleanup = row.get("cleanup", "stdcall")
         if cleanup not in ("stdcall", "cdecl"):
             raise ValueError("expected stdcall or cdecl modeled cleanup")
+        if "memory_operation" in row:
+            operation = row["memory_operation"]
+            if (operation not in ("memcpy", "memset") or cleanup != "cdecl" or len(arguments) != 3
+                    or arguments[2] > 0x10000 or "outputs" in row or "eax" in row):
+                raise ValueError(f"invalid modeled memory operation at {call:#x}")
+            destination, source, count = arguments
+            if operation == "memcpy" and count and max(destination, source) < min(destination, source) + count:
+                raise ValueError(f"overlapping modeled memcpy at {call:#x}")
         instruction = next(decoder.disasm(read_code(pe, call, 15), call, 1), None)
         thunk_address = row.get("thunk")
         thunk = None
@@ -205,11 +213,25 @@ def replay(pe, side, state, spans, budget):
     model_sites = {row["call"] for row, _, _, _ in models}
     modeled_calls = []
 
-    def read_words(cpu, address, count, label):
-        if any(at not in declared for at in range(address, address + 4 * count)):
+    def read_declared(cpu, address, size, label):
+        if any(at not in declared for at in range(address, address + size)):
             raise ValueError(f"undeclared {label} at {address:#x}")
-        raw = bytes(cpu.mem_read(address, 4 * count)) if count else b""
+        return bytes(cpu.mem_read(address, size)) if size else b""
+
+    def read_words(cpu, address, count, label):
+        raw = read_declared(cpu, address, count * 4, label)
         return [int.from_bytes(raw[i:i + 4], "little") for i in range(0, len(raw), 4)]
+
+    def memory_effect(cpu, operation, arguments):
+        destination, source, count = arguments
+        if not count:
+            return []
+        before = read_declared(cpu, destination, count, "modeled output")
+        if operation == "memcpy":
+            after = read_declared(cpu, source, count, "modeled memcpy source")
+        else:
+            after = bytes([source & 0xff]) * count
+        return [(destination, before, after)]
 
     def step(cpu, address, size, _):
         nonlocal pending, stopped
@@ -227,15 +249,19 @@ def replay(pe, side, state, spans, budget):
             stack = cpu.reg_read(REGISTERS["esp"])
             if read_words(cpu, stack, 1, "modeled return address") != [resume]:
                 raise ValueError(f"unexpected return address for modeled call at {row['call']:#x}")
-            if "eax" in row:
+            operation = row.get("memory_operation")
+            if operation:
+                outputs = memory_effect(cpu, operation, row["arguments"])
+                cpu.reg_write(REGISTERS["eax"], row["arguments"][0])
+            elif "eax" in row:
                 cpu.reg_write(REGISTERS["eax"], row["eax"])
             event = {"arguments": row["arguments"], "eax": cpu.reg_read(REGISTERS["eax"])}
+            if operation:
+                event["memory_operation"] = operation
             if outputs:
                 event["outputs"] = []
                 for at, before, after in outputs:
-                    if any(byte not in declared for byte in range(at, at + len(before))):
-                        raise ValueError(f"undeclared modeled output at {at:#x}")
-                    if bytes(cpu.mem_read(at, len(before))) != before:
+                    if read_declared(cpu, at, len(before), "modeled output") != before:
                         raise ValueError(f"unexpected modeled output preimage at {at:#x}")
                     cpu.mem_write(at, after)
                     event["outputs"].append({"address": at, "before": before.hex(), "after": after.hex()})

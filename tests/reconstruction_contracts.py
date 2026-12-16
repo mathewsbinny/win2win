@@ -1090,6 +1090,58 @@ def check_modeled_thunk_output():
                                original, rebuilt), "undeclared modeled output")
 
 
+def check_modeled_memory_operations():
+    from struct import pack
+    from verify_call_frontier import REGISTERS, SCHEMA, verify
+
+    entry, slot, target = 0x401000, 0x72000000, 0x73001000
+    stack, destination, source = 0x71001000, 0x74001000, 0x74002000
+    call, terminal, thunk, end = entry + 12, entry + 20, entry + 0x30, entry + 0x40
+    with TemporaryDirectory(prefix="w2w-modeled-memory-") as tmp:
+        image = Path(tmp) / "fixture.exe"
+        for operation, value, count, expected in (
+            ("memcpy", source, 4, "aabbccdd"),
+            ("memset", 0x1a5, 4, "a5a5a5a5"),
+            ("memcpy", source, 0, "01020304"),
+        ):
+            front = (bytes([0x6a, count, 0x68]) + pack("<I", value) + b"\x68" + pack("<I", destination)
+                     + b"\xe8" + pack("<i", thunk - call - 5) + bytes.fromhex("83c40c")
+                     + b"\xe8" + pack("<i", end - terminal - 5))
+            code = front.ljust(0x30, b"\xcc") + b"\xff\x25" + pack("<I", slot)
+            image.write_bytes(make_pe(code.ljust(0x40, b"\xcc") + b"\xc3"))
+            model = {"call": call, "slot": slot, "target": target, "thunk": thunk, "cleanup": "cdecl",
+                     "arguments": [destination, value, count], "memory_operation": operation}
+            side = {"sha256": digest(image), "entry": entry, "call": terminal, "target": end,
+                    "ranges": [{"start": entry, "end": terminal + 5}, {"start": thunk, "end": thunk + 6}],
+                    "modeled_returns": [model]}
+            inputs = [{"address": stack - 16, "bytes": "00" * 16},
+                      {"address": slot, "bytes": pack("<I", target).hex()},
+                      {"address": destination, "bytes": "01020304"}]
+            if operation == "memcpy" and count:
+                inputs.append({"address": source, "bytes": "aabbccdd"})
+            contract = {"schema": SCHEMA, "original": side, "rebuilt": side, "memory_inputs": inputs,
+                        "registers": dict.fromkeys(REGISTERS, 0) | {"esp": stack, "eflags": 2}}
+            result = verify(contract, image, image)
+            assert result["behavior_matches"] and result["executed_bytes"]["byte_exact"]
+            original = result["original"]
+            assert original["memory"][2] == expected and original["registers"]["esp"] == stack
+            recorded = original["modeled_calls"][0]
+            assert recorded["eax"] == destination and recorded["memory_operation"] == operation
+            if count:
+                assert recorded["outputs"] == [{"address": destination, "before": "01020304", "after": expected}]
+            else:
+                assert "outputs" not in recorded
+            if operation == "memcpy" and count:
+                rejects(lambda: verify(dict(contract, memory_inputs=inputs[:-1]), image, image),
+                        "undeclared modeled memcpy source")
+                overlap = dict(model, arguments=[destination, destination + 1, count])
+                rejects(lambda: verify(dict(contract, original=dict(side, modeled_returns=[overlap])),
+                                       image, image), "overlapping modeled memcpy")
+            conflicting = dict(model, eax=0)
+            rejects(lambda: verify(dict(contract, original=dict(side, modeled_returns=[conflicting])),
+                                   image, image), "invalid modeled memory operation")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ctest", type=Path, default=shutil.which("ctest"))
@@ -1122,6 +1174,7 @@ def main():
     check_modeled_stdcall()
     check_repeated_register_stdcall()
     check_modeled_thunk_output()
+    check_modeled_memory_operations()
     print("Checkpoint receipts, initializer order, cache, recipe, graph-index and labelled Verification Mode contracts passed.")
 
 

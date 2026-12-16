@@ -236,6 +236,14 @@ the executable ranges. Each `outputs` row binds its bytes to a zero-based
 pointer `argument` and requires the declared `before` bytes before writing
 `after`. Output memory must be active at the modeled return.
 
+For a verified cdecl `memcpy` or `memset` boundary, set `memory_operation`
+to the import's name and declare all three expected arguments. Each lane
+uses its own active guest memory to compute the write, records the before
+and after bytes, and returns the destination in EAX. The model accepts
+up to 64 KiB per call and rejects overlapping `memcpy` spans. A zero-length
+operation returns the destination without accessing either span. Keep
+the import identity and calling convention in the batch evidence.
+
 For a call through a register loaded from the import table, declare the
 `register` along with the witnessed `slot`. The replay checks both
 values. List repeated calls in execution order, including repeated visits

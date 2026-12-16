@@ -131,7 +131,7 @@ for storage, linked-size, and runtime measurements.
 The [reconstruction roadmap](reconstruction-roadmap.md) lists the implementation
 tasks and acceptance gates for readable C++, standalone Win32, and native ports.
 
-The separate 98,358-row x86 source index has **14,243 byte-verified function
+The separate 98,358-row x86 source index has **14,246 byte-verified function
 bodies**. A bounded BFBC2 startup checkpoint verified behavior for **2,989 of
 2,989 non-null C++ initializer slots** in order. The standalone x86 menu,
 playable level, and whole-game PE identity remain separate open milestones.
@@ -191,7 +191,20 @@ rebuilt paths formed the same 112-byte hash input and reached
 `0x004eed0c` to call the hash update. A separate bounded replay of the
 original update, compression, and finalization routines matched 21
 independent MD5 vectors, including split inputs and padding boundaries.
-The exact startup replay still ends before the hash update call.
+That replay stopped before the hash update call.
+
+The cold registration replay now runs the exact linked MD5 update,
+compression, and finalization code, returns through the seed helper, and
+publishes the initialized flag. Two checked cdecl memory operations model
+VC80 `memcpy` and `memset`, using each image's own guest memory. Across
+three startup vectors, the rebuilt and original paths matched 1,277
+additional instruction steps, 3,668 executed bytes, and 110 ordered guest
+writes per vector. The paired batch preserved 1,159 required pinned
+boundaries and 1,140 graph edges. All six graph hashes and all 22
+Verification Mode tests passed. Three fully witnessed exact bodies
+entered the ledger. Three other bodies linked exactly and retain
+unexecuted paths. Replay stops at `0x004fe15d` before its call to
+`0x004eec00`. Formatting and insertion remain open.
 
 The consolidated source comparison gate accepted the authored Win32
 fixture and the bounded BFBC2 resource constructor with ten matched
