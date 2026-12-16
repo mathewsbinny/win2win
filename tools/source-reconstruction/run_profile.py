@@ -15,7 +15,7 @@ import struct
 import sys
 
 import pefile
-from unicorn.x86_const import UC_X86_REG_EAX, UC_X86_REG_ESP
+from unicorn.x86_const import UC_X86_REG_EAX, UC_X86_REG_EDX, UC_X86_REG_EIP, UC_X86_REG_ESP
 
 from compare_bytes import compare, link_symbols
 from export_leaf import read_code
@@ -86,6 +86,12 @@ def emulate_scenario(pe: pefile.PE, profile: dict, scenario: dict) -> list[int]:
         end = parse_int(spec["end"])
         emu.install_code(pe, start, end - start)
 
+    base = pe.OPTIONAL_HEADER.ImageBase
+    for spec in profile.get("data_regions", {}).values():
+        start = parse_int(spec["start"])
+        end = parse_int(spec["end"])
+        emu.install(start, pe.get_data(start - base, end - start))
+
     globals_map: dict[str, tuple[int, int]] = {}
     for name, spec in profile.get("globals", {}).items():
         va = parse_int(spec["va"])
@@ -115,20 +121,47 @@ def emulate_scenario(pe: pefile.PE, profile: dict, scenario: dict) -> list[int]:
     next_stub = STUB_BASE
     for name, spec in profile.get("stubs", {}).items():
         stdcall = int(spec.get("stdcall_bytes", 0))
+        code_hex = spec.get("code_hex")
         if "address" in spec:
             stub_va = parse_int(spec["address"])
-            emu.install_stub(stub_va, None, stdcall)
+            if code_hex:
+                emu.install(stub_va, bytes.fromhex(code_hex))
+            else:
+                emu.install_stub(stub_va, None, stdcall)
         else:
             iat_va = parse_int(profile["imports"][spec["import"]]["iat_va"])
             stub_va = next_stub
             next_stub += 16
-            emu.install_stub(stub_va, iat_va, stdcall)
+            if code_hex:
+                emu.install(stub_va, bytes.fromhex(code_hex))
+                emu.write_u32(iat_va, stub_va)
+            else:
+                emu.install_stub(stub_va, iat_va, stdcall)
         call_counts[name] = 0
         stub_actions[stub_va] = (name, spec)
+
+    rdtsc_spec = scenario.get("rdtsc", profile.get("rdtsc"))
+    rdtsc_sites: set[int] = set()
+    rdtsc_values: list[int] = []
+    rdtsc_index = 0
+    if rdtsc_spec:
+        for site_raw in rdtsc_spec.get("sites", ()):
+            site = parse_int(site_raw)
+            require(emu.read_bytes(site, 2) == b"\x0f\x31", f"expected rdtsc at {site:#x}")
+            rdtsc_sites.add(site)
+        rdtsc_values = [parse_int(v) for v in rdtsc_spec.get("values", (0,))]
 
     scenario_stubs = scenario.get("stubs", {})
 
     def hook(machine, address, _size, _context):
+        nonlocal rdtsc_index
+        if address in rdtsc_sites:
+            val = rdtsc_values[rdtsc_index] if rdtsc_index < len(rdtsc_values) else rdtsc_values[-1]
+            rdtsc_index += 1
+            machine.reg_write(UC_X86_REG_EAX, val & 0xFFFFFFFF)
+            machine.reg_write(UC_X86_REG_EDX, (val >> 32) & 0xFFFFFFFF)
+            machine.reg_write(UC_X86_REG_EIP, address + 2)
+            return
         entry = stub_actions.get(address)
         if entry is None:
             return
@@ -155,6 +188,24 @@ def emulate_scenario(pe: pefile.PE, profile: dict, scenario: dict) -> list[int]:
             val = parse_int(values[idx] if idx < len(values) else values[-1])
             emu.write_u32(out_ptr, val)
 
+        out_writes64 = override.get("out_u64", spec.get("out_u64"))
+        if out_writes64 is not None:
+            arg_idx = int(out_writes64["arg_index"])
+            out_ptr = emu.read_u32(args_base + 4 * arg_idx)
+            values = out_writes64["values"]
+            val = parse_int(values[idx] if idx < len(values) else values[-1])
+            emu.install(out_ptr, struct.pack("<Q", val & 0xFFFFFFFFFFFFFFFF))
+
+        out_bytes = override.get("out_bytes", spec.get("out_bytes"))
+        if out_bytes is not None:
+            arg_idx = int(out_bytes["arg_index"])
+            out_ptr = emu.read_u32(args_base + 4 * arg_idx)
+            blobs = out_bytes["values"]
+            blob_hex = blobs[idx] if idx < len(blobs) else blobs[-1]
+            emu.install(out_ptr, bytes.fromhex(blob_hex))
+
+        if spec.get("preserve_eax"):
+            return
         if "returns" in override:
             seq = override["returns"]
             ret_val = parse_int(seq[idx] if idx < len(seq) else seq[-1])

@@ -217,8 +217,9 @@ class X86Emulator:
                 self._mapped.add(page)
 
     def install(self, address: int, data: bytes) -> None:
-        self.ensure_mapped(address, len(data))
-        self.uc.mem_write(address, data)
+        raw = bytes(data)
+        self.ensure_mapped(address, len(raw))
+        self.uc.mem_write(address, raw)
 
     def install_code(self, pe: pefile.PE, address: int, size: int) -> bytes:
         raw = read_code(pe, address, size, exact=True)

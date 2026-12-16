@@ -1,0 +1,260 @@
+"""Build and verify the Stage S2 BFBC2 Win32 x86 hybrid DLL (bfbc2_hybrid.dll)."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+
+import pefile
+
+HERE = Path(__file__).resolve().parent
+RECON_ROOT = HERE.parent
+COMPILER = ["cl", "/nologo", "/std:c++17", "/O2", "/Oy-", "/W4", "/WX", "/wd4324", "/EHsc"]
+
+DYNAMIC_CRT_PREFIXES = (
+    "vcruntime",
+    "ucrtbase",
+    "api-ms-win-crt-",
+    "msvcr",
+    "msvcp",
+)
+
+EXPECTED_EXPORTS = (
+    "w2w_bfbc2_hook_count",
+    "w2w_bfbc2_install_hooks",
+    "w2w_bfbc2_uninstall_hooks",
+    "w2w_bfbc2_self_test",
+)
+
+RUNNER_SRC = r"""#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include <cstdint>
+#include <cstdio>
+
+using HookCountFn = int(__cdecl*)();
+using InstallFn = int(__cdecl*)(std::uintptr_t);
+using UninstallFn = int(__cdecl*)(const char*);
+using SelfTestFn = int(__cdecl*)();
+
+int main(int argc, char** argv) {
+    if (argc < 3) {
+        std::fprintf(stderr, "usage: runner.exe <bfbc2_hybrid.dll> <telemetry.json>\n");
+        return 2;
+    }
+    HMODULE mod = LoadLibraryA(argv[1]);
+    if (!mod) {
+        std::fprintf(stderr, "LoadLibraryA failed (%lu)\n", GetLastError());
+        return 3;
+    }
+    auto hook_count = reinterpret_cast<HookCountFn>(GetProcAddress(mod, "w2w_bfbc2_hook_count"));
+    auto install = reinterpret_cast<InstallFn>(GetProcAddress(mod, "w2w_bfbc2_install_hooks"));
+    auto uninstall = reinterpret_cast<UninstallFn>(GetProcAddress(mod, "w2w_bfbc2_uninstall_hooks"));
+    auto self_test = reinterpret_cast<SelfTestFn>(GetProcAddress(mod, "w2w_bfbc2_self_test"));
+    if (!hook_count || !install || !uninstall || !self_test) {
+        std::fprintf(stderr, "missing required BFBC2 hybrid exports\n");
+        FreeLibrary(mod);
+        return 4;
+    }
+
+    const int count = hook_count();
+    if (count <= 0) {
+        std::fprintf(stderr, "invalid hook count: %d\n", count);
+        FreeLibrary(mod);
+        return 5;
+    }
+
+    const int st = self_test();
+    if (st != 0) {
+        std::fprintf(stderr, "w2w_bfbc2_self_test failed: %d\n", st);
+        FreeLibrary(mod);
+        return 6;
+    }
+
+    // Fail-closed check: image_base == 0 must be rejected.
+    if (install(0u) == 0) {
+        std::fprintf(stderr, "w2w_bfbc2_install_hooks(0) unexpectedly succeeded\n");
+        FreeLibrary(mod);
+        return 7;
+    }
+
+    if (uninstall(argv[2]) != 0) {
+        std::fprintf(stderr, "w2w_bfbc2_uninstall_hooks failed\n");
+        FreeLibrary(mod);
+        return 8;
+    }
+
+    FreeLibrary(mod);
+    std::printf("OK hook_count=%d self_test=%d\n", count, st);
+    return 0;
+}
+"""
+
+
+def run(cwd: Path, *args: object) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(
+        [str(a) for a in args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"command failed ({result.returncode}): {' '.join(str(a) for a in args)}\n"
+            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        )
+    return result
+
+
+def verify_dll_pe(dll_path: Path) -> list[str]:
+    pe = pefile.PE(str(dll_path))
+    try:
+        if pe.FILE_HEADER.Machine != 0x014C:
+            raise ValueError(f"expected i386 (0x014c), got 0x{pe.FILE_HEADER.Machine:04x}")
+        if pe.OPTIONAL_HEADER.Magic != 0x010B:
+            raise ValueError(f"expected PE32 (0x010b), got 0x{pe.OPTIONAL_HEADER.Magic:04x}")
+
+        imported_dlls: list[str] = []
+        if hasattr(pe, "DIRECTORY_ENTRY_IMPORT"):
+            for entry in pe.DIRECTORY_ENTRY_IMPORT:
+                dll_name = entry.dll.decode("ascii", errors="replace").lower()
+                imported_dlls.append(dll_name)
+                if any(dll_name.startswith(prefix) for prefix in DYNAMIC_CRT_PREFIXES):
+                    raise ValueError(f"bfbc2_hybrid.dll has dynamic CRT import: {dll_name}")
+
+        exported_names: set[str] = set()
+        if hasattr(pe, "DIRECTORY_ENTRY_EXPORT"):
+            for sym in pe.DIRECTORY_ENTRY_EXPORT.symbols:
+                if sym.name:
+                    exported_names.add(sym.name.decode("ascii", errors="replace"))
+        missing = [name for name in EXPECTED_EXPORTS if name not in exported_names]
+        if missing:
+            raise ValueError(f"bfbc2_hybrid.dll missing expected exports: {missing}")
+        return imported_dlls
+    finally:
+        pe.close()
+
+
+def verify_manifest_against_image(manifest: dict, image_path: Path) -> None:
+    actual_sha = hashlib.sha256(image_path.read_bytes()).hexdigest()
+    expected_sha = manifest["image_sha256"].lower()
+    if actual_sha != expected_sha:
+        raise ValueError(
+            f"image sha256 mismatch: expected {expected_sha}, got {actual_sha}"
+        )
+
+    pe = pefile.PE(str(image_path), fast_load=True)
+    try:
+        preferred_base = int(manifest["preferred_image_base"], 16)
+        if pe.OPTIONAL_HEADER.ImageBase != preferred_base:
+            raise ValueError(
+                f"ImageBase mismatch: manifest=0x{preferred_base:08x}, "
+                f"pe=0x{pe.OPTIONAL_HEADER.ImageBase:08x}"
+            )
+        for hook in manifest["hooks"]:
+            va = int(hook["target_va"], 16)
+            expected_hex = hook["expected_prefix_hex"].lower()
+            expected_bytes = bytes.fromhex(expected_hex)
+            if len(expected_bytes) != 5:
+                raise ValueError(
+                    f"hook {hook['name']} prefix must be 5 bytes, got {len(expected_bytes)}"
+                )
+            rva = va - preferred_base
+            actual_bytes = pe.get_data(rva, len(expected_bytes))
+            if actual_bytes != expected_bytes:
+                raise ValueError(
+                    f"hook {hook['name']} at 0x{va:08x} prefix mismatch: "
+                    f"expected {expected_hex}, got {actual_bytes.hex()}"
+                )
+    finally:
+        pe.close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--image", type=Path, default=None)
+    args = parser.parse_args()
+
+    out = args.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+
+    manifest_path = HERE / "bfbc2_hooks.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("schema") != "win2win.hybrid-hook-manifest.v1":
+        raise ValueError(f"unexpected manifest schema: {manifest.get('schema')}")
+    expected_hook_count = len(manifest["hooks"])
+    if expected_hook_count <= 0:
+        raise ValueError("bfbc2_hooks.json has no hooks")
+
+    if args.image is not None:
+        verify_manifest_against_image(manifest, args.image.resolve())
+
+    dll_path = out / "bfbc2_hybrid.dll"
+    run(
+        out,
+        *COMPILER,
+        "/MT",
+        "/LD",
+        f"/I{HERE}",
+        f"/I{RECON_ROOT / 'profiles' / 'thread_handle_table'}",
+        f"/I{RECON_ROOT / 'profiles' / 'startup_slots_01405b6c'}",
+        f"/I{RECON_ROOT / 'profiles' / 'startup_slots_01405b74'}",
+        f"/I{RECON_ROOT / 'fixtures' / 'resource_object'}",
+        HERE / "hybrid_detour.cpp",
+        HERE / "bfbc2_hybrid_dll.cpp",
+        RECON_ROOT / "profiles" / "thread_handle_table" / "thread_handle_table.cpp",
+        RECON_ROOT / "profiles" / "startup_slots_01405b6c" / "single_mgr.cpp",
+        RECON_ROOT / "profiles" / "startup_slots_01405b74" / "startup_slots_01405b74.cpp",
+        RECON_ROOT / "fixtures" / "resource_object" / "resource_object.cpp",
+        f"/Fe{dll_path}",
+        "/link",
+        "/MACHINE:X86",
+        "/Brepro",
+    )
+
+    imported_dlls = verify_dll_pe(dll_path)
+
+    runner_cpp = out / "bfbc2_hybrid_runner.cpp"
+    runner_exe = out / "bfbc2_hybrid_runner.exe"
+    telemetry_path = out / "bfbc2_hybrid_telemetry.json"
+    runner_cpp.write_text(RUNNER_SRC, encoding="utf-8")
+
+    run(
+        out,
+        *COMPILER,
+        "/MD",
+        runner_cpp,
+        f"/Fe{runner_exe}",
+        "/link",
+        "/MACHINE:X86",
+        "/Brepro",
+    )
+
+    runner_res = run(out, runner_exe, dll_path, telemetry_path)
+    stdout = runner_res.stdout.strip()
+    expected_token = f"hook_count={expected_hook_count} self_test=0"
+    if expected_token not in stdout:
+        raise ValueError(f"unexpected runner output: {stdout!r} (expected {expected_token!r})")
+
+    telemetry = json.loads(telemetry_path.read_text(encoding="utf-8"))
+    if telemetry.get("schema") != "win2win.hybrid-telemetry.v1":
+        raise ValueError(f"unexpected telemetry schema: {telemetry}")
+
+    image_note = (
+        f", verified {expected_hook_count} BFBC2 prefixes"
+        if args.image is not None
+        else ""
+    )
+    print(
+        f"BFBC2 hybrid DLL verification passed ({stdout}, "
+        f"imports={imported_dlls}{image_note})."
+    )
+
+
+if __name__ == "__main__":
+    main()
