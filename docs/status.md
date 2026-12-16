@@ -519,6 +519,14 @@ replaced one Unity object with seven standalone objects. The other 124
 C++ object targets and all 121 LLVM targets matched. The emitted code,
 instruction map and dispatcher also matched.
 
+In one warm Clang and LLD pair with six build jobs, rebuilding and
+linking after touching all seven sources took 103.37 seconds in Unity
+and 36.51 seconds as separate objects. Both executables were
+23,972,352 bytes and had 32,650 unwind records. Virtual `.text` grew
+by 176 bytes with separate objects. The runtime, PCHs, 121 LLVM
+objects, and 124 unrelated C++ objects matched. The timing covers
+one range and excludes cache preparation.
+
 In an authored nested CRT initializer, the throwing and deferred
 software-memory paths matched the read fault, three retired instructions
 in the inner callback, guest registers and flags, and the remaining
