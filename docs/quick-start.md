@@ -462,7 +462,11 @@ join these groups. A failed read leaves the faulting instruction's
 destination and flags untouched. The manifest counts these sites under
 `scalar_memory_alu`. Register and immediate pushes and register pops use
 the checked stack-memory bridge. A fault leaves ESP at its pre-instruction
-value. A successful push ends the group so the next instruction rechecks
+value. Add `--experimental-llvm-terminal-returns` with the LLVM memory moves
+option to complete a checked 32-bit near return at the end of an existing
+LLVM memory run. The manifest records these sites under `terminal_returns`.
+Standalone and observed returns continue through their own instruction
+cases. A successful push ends the group so the next instruction rechecks
 the executable epoch. The manifest counts these instructions under
 `stack_ops`. Register and immediate integer multiplies use LLVM in
 eligible register groups. To measure partial lowering, add

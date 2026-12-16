@@ -2850,6 +2850,28 @@ class Frontend(unittest.TestCase):
         self.assertIn('ptr %flags', fault)
         self.assertIn('ret i32 3', fault)
 
+    def test_experimental_llvm_memory_run_finishes_with_near_return(self):
+        # movaps xmm1,[ecx]; movss xmm3,[ecx]; mov eax,[esp+4]; add eax,1; ret 8.
+        code = bytes.fromhex('0f2809 f30f1019 8b442404 83c001 c20800')
+        project = self.path / 'llvm_terminal_return'
+        self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves',
+                    '--experimental-llvm-terminal-returns')
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('pcs[]={0x401003u,0x401007u,0x40100bu,0x40100eu}', source)
+        self.assertIn('last_pc=0x40100eu;completed+=4u;', source)
+        self.assertIn('guard.before_deferred(0x40100eu,', source)
+        self.assertIn('&s.eip,s.fp.bytes.data()+wr::xmm_offset(0)', source)
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertIn('ptr nonnull align 4 %next_eip, ptr nonnull align 16 %xmm', ir)
+        self.assertIn('call i32 @wr_llvm_sse_load_aligned128', ir)
+        self.assertIn('call i64 @wr_llvm_stack_load', ir)
+        self.assertIn(', 12\n', ir)
+        self.assertIn('ret i32 4', ir)
+        manifest = json.loads((project / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['llvm_register_runs']['packed_sse_memory_moves'], 1)
+        self.assertEqual(manifest['llvm_register_runs']['terminal_returns'], 1)
+
     def test_llvm_memory_run_stops_at_a_store(self):
         # Two loads, a store, then another load. The store can modify that load.
         image = make_pe(bytes.fromhex('8b01 8b11 8910 8b19 c3'))

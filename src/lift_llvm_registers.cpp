@@ -709,7 +709,27 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
     Run run;
     std::size_t count=0,memory_count=0,scalar_memory_alu_count=0,stack_count=0;
     bool uses_narrow_alu_load=false;
+    std::string return_target;
     for(const auto* instruction:instructions) {
+        if(instruction->flow==Flow::ret) {
+            // An existing memory prefix can retire together with a checked
+            // near return. Entering the return alone uses its ordinary case.
+            const auto& decoded=instruction->decoded;
+            if(!memory_count || (count<2 && !stack_count) || decoded.operand_width!=32 ||
+               decoded.opcode_map!=ZYDIS_OPCODE_MAP_DEFAULT || (decoded.opcode!=0xc2 && decoded.opcode!=0xc3))
+                break;
+            const auto transfer=lift_control_transfer::lower(*instruction);
+            const auto adjust=std::get<lift_control_transfer::Return>(transfer).stack_adjustment.value_or(0);
+            constexpr Register esp{ESP,32,0};
+            const auto sp=run.read(esp);
+            const auto result=run.value("call i64 @wr_llvm_stack_load(ptr %memory, i32 "+sp+", i32 32)");
+            emit_memory_status(run,run.value("icmp uge i64 "+result+", 4294967296"),count++);
+            return_target=run.value("trunc i64 "+result+" to i32");
+            run.write(esp,run.binary("add",sp,std::to_string(4u+adjust)));
+            ++memory_count;
+            ++stack_count;
+            break;
+        }
         if(instruction->flow!=Flow::normal)break;
         // Keep packed accesses in standalone cases. A packed load directly
         // commits all lanes only after success, without changing grouped state.
@@ -776,9 +796,15 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
         }
     }
     if(!memory_count || (count<2 && !stack_count))return std::nullopt;
+    const bool terminal_return=!return_target.empty();
+    auto parameters=std::string(memory_run_parameters);
+    if(terminal_return) {
+        parameters+=", ptr nonnull align 4 %next_eip";
+        run.ir<<"  store i32 "<<return_target<<", ptr %next_eip, align 4\n";
+    }
     run.finish({},"i32 0");
-    return MemoryRunEmission{run.function("i32",symbol,memory_run_parameters,"ptr nonnull align 16 %xmm"),
-                             count,memory_count,scalar_memory_alu_count,stack_count,uses_narrow_alu_load};
+    return MemoryRunEmission{run.function("i32",symbol,parameters,"ptr nonnull align 16 %xmm"),
+                             count,memory_count,scalar_memory_alu_count,stack_count,uses_narrow_alu_load,terminal_return};
 }
 
 } // namespace wr::lift_llvm_registers
