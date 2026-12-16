@@ -4112,6 +4112,35 @@ class Frontend(unittest.TestCase):
         self.assertFalse((project / 'fn_range_258.cpp').exists())
         self.assertEqual(notes.read_bytes(), b'local notes')
 
+    def test_incremental_unity_standalone_ranges_are_opt_in(self):
+        body = bytes.fromhex('b82a000000 c3')
+        code = body.ljust(0x4000, b'\xcc') + body
+        code = code.ljust(0x20000, b'\xcc') + body
+        image = make_pe(code)
+        baseline, capable = self.path / 'unity_baseline', self.path / 'unity_capable'
+        flag = '--experimental-unity-standalone-ranges'
+        options = ('--entry-only', '--seed', '0x405000', '--seed', '0x421000',
+                   '--function-lift', '--fast-codegen')
+        error = self.invoke('project', image, capable, *options, flag, expected=1)
+        self.assertIn(f'{flag} requires --incremental-layout', error.stderr)
+        options = (*options, '--incremental-layout')
+        self.invoke('project', image, baseline, *options)
+        self.invoke('project', image, capable, *options, flag)
+        changed = {file.name for file in baseline.iterdir()
+                   if file.read_bytes() != (capable / file.name).read_bytes()}
+        self.assertEqual(changed, {'CMakeLists.txt', '.win2win-generated', 'README.md'})
+        self.assertEqual({file.name for file in baseline.iterdir()}, {file.name for file in capable.iterdir()})
+        before, after = ((project / 'CMakeLists.txt').read_text() for project in (baseline, capable))
+        self.assertNotIn('WIN2WIN_UNITY_STANDALONE_RANGES', before)
+        self.assertIn('set(WIN2WIN_UNITY_STANDALONE_RANGES "" CACHE STRING', after)
+        self.assertIn('if(group IN_LIST win2win_standalone_groups)', after)
+        self.assertIn('set_source_files_properties("${source}" PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)', after)
+        for assignment in ('win2win_group_range(fn_range_256.cpp range_32 0)',
+                           'win2win_group_range(fn_range_257.cpp range_32 1)',
+                           'win2win_group_range(fn_range_264.cpp range_33 0)'):
+            self.assertIn(assignment, after)
+        self.assertIn('BATCH_SIZE LESS 8', after)
+
     def test_incremental_range_size_preserves_source_and_refresh_identity(self):
         code = bytes.fromhex('b82a000000 c3').ljust(0x1000, b'\xcc') + b'\xc3'
         image = make_pe(code)

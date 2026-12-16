@@ -546,6 +546,10 @@ int main(int argc,char** argv) {
                 if(command!="project")throw std::runtime_error("--incremental-layout requires project");
                 project_options.incremental_layout=true;continue;
             }
+            if(arg=="--experimental-unity-standalone-ranges"){
+                if(command!="project")throw std::runtime_error("--experimental-unity-standalone-ranges requires project");
+                project_options.unity_standalone_ranges=true;continue;
+            }
             if(arg=="--incremental-range-kib"){
                 if(command!="project" || n+1>=argc)
                     throw std::runtime_error("--incremental-range-kib requires project and a value");

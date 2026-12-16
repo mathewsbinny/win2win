@@ -509,6 +509,15 @@ address and guard. The pinned sample gained 22 such slices, emitted
 944 fewer C++ bytes, and preserved all LLVM shards, the dispatcher and
 the instruction map. The native fixture matched 18,720 observations
 across baseline and candidate builds.
+The matched sample links were both 23,972,352 bytes. The candidate
+rebuilt four C++ unity objects and linked with the same runtime and
+LLVM objects.
+
+Incremental projects can opt in to compiling selected Unity ranges as
+standalone C++ objects. In the pinned sample, selecting range 1024
+replaced one Unity object with seven standalone objects. The other 124
+C++ object targets and all 121 LLVM targets matched. The emitted code,
+instruction map and dispatcher also matched.
 
 In an authored nested CRT initializer, the throwing and deferred
 software-memory paths matched the read fault, three retired instructions

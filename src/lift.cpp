@@ -431,6 +431,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         throw std::runtime_error("--experimental-llvm-register-runs requires --function-lift and --fast-codegen");
     if(project_options.incremental_layout && !project_options.function_lift)
         throw std::runtime_error("--incremental-layout requires --function-lift");
+    if(project_options.unity_standalone_ranges && !project_options.incremental_layout)
+        throw std::runtime_error("--experimental-unity-standalone-ranges requires --incremental-layout");
     constexpr std::uint32_t default_range_kib=16;
     const auto range_kib=project_options.incremental_range_kib.value_or(default_range_kib);
     if(project_options.incremental_range_kib && !project_options.incremental_layout)
@@ -1661,6 +1663,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             std::map<Address,std::vector<Address>> address_groups;
             for(const auto ea:unnamed_fns)address_groups[ea/source_range_bytes].push_back(ea);
             stable_fn_groups=file_groups.size()+address_groups.size()<=shard_threshold;
+            if(!stable_fn_groups && project_options.unity_standalone_ranges)
+                throw std::runtime_error("standalone unity ranges require incremental address groups within the 2000-source limit");
             if(!stable_fn_groups && range_kib!=default_range_kib)
                 throw std::runtime_error("incremental range size exceeds the 2000-source limit; choose a larger range");
             if(stable_fn_groups) {
@@ -2148,8 +2152,11 @@ endif()
          <<"option(WIN2WIN_UNITY_BUILD \"Batch generated guest translation units for faster full builds\" "
          <<(stable_fn_groups?"OFF":"ON")<<")\n"
          <<"set(WIN2WIN_UNITY_BATCH_SIZE 16 CACHE STRING \"Source files per unity batch when WIN2WIN_UNITY_BUILD=ON\")\n"
-         <<"win2win_apply_codegen_options(recompiled_program)\n"
-         <<"if(WIN2WIN_UNITY_BUILD)\n";
+         <<"win2win_apply_codegen_options(recompiled_program)\n";
+    if(project_options.unity_standalone_ranges)
+        cmake<<R"cmake(set(WIN2WIN_UNITY_STANDALONE_RANGES "" CACHE STRING "Semicolon-separated address ranges to compile outside unity")
+)cmake";
+    cmake<<"if(WIN2WIN_UNITY_BUILD)\n";
     if(stable_fn_groups) {
         const auto slots_per_window=unity_range_bytes/source_range_bytes;
         // GROUP mode ignores CMake's batch size. Use address slots so adding a
@@ -2157,9 +2164,24 @@ endif()
         cmake<<"  set_target_properties(recompiled_program PROPERTIES UNITY_BUILD ON UNITY_BUILD_MODE GROUP)\n"
              <<"  if(NOT WIN2WIN_UNITY_BATCH_SIZE MATCHES \"^(0|[1-9][0-9]*)$\")\n"
              <<"    message(FATAL_ERROR \"WIN2WIN_UNITY_BATCH_SIZE must be a nonnegative integer\")\n"
-             <<"  endif()\n"
-             <<"  function(win2win_group_range source group slot)\n"
-             <<"    if(WIN2WIN_UNITY_BATCH_SIZE GREATER 0 AND WIN2WIN_UNITY_BATCH_SIZE LESS "<<slots_per_window<<")\n"
+             <<"  endif()\n";
+        if(project_options.unity_standalone_ranges)
+            cmake<<R"cmake(  set(win2win_standalone_groups)
+  foreach(range_id IN LISTS WIN2WIN_UNITY_STANDALONE_RANGES)
+    if(NOT range_id MATCHES "^(0|[1-9][0-9]*)$")
+      message(FATAL_ERROR "WIN2WIN_UNITY_STANDALONE_RANGES must contain decimal range IDs")
+    endif()
+    list(APPEND win2win_standalone_groups "range_${range_id}")
+  endforeach()
+)cmake";
+        cmake<<"  function(win2win_group_range source group slot)\n";
+        if(project_options.unity_standalone_ranges)
+            cmake<<R"cmake(    if(group IN_LIST win2win_standalone_groups)
+      set_source_files_properties("${source}" PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+      return()
+    endif()
+)cmake";
+        cmake<<"    if(WIN2WIN_UNITY_BATCH_SIZE GREATER 0 AND WIN2WIN_UNITY_BATCH_SIZE LESS "<<slots_per_window<<")\n"
              <<"      math(EXPR chunk \"${slot} / ${WIN2WIN_UNITY_BATCH_SIZE}\")\n"
              <<"      string(APPEND group \"_${chunk}\")\n"
              <<"    endif()\n"
@@ -2451,6 +2473,10 @@ endif()
         "\nThe optional `WIN2WIN_LLVM_FOLD_DEFINED_NULL=ON` build setting specializes LLVM shards "
         "when using the `windows-clang-release` preset. It requires "
         "`WIN2WIN_TRACK_DEFINED_FLAGS=OFF` and `WIN2WIN_LLVM_REGISTER_RUNS=ON`.\n";
+    if(project_options.unity_standalone_ranges)files["README.md"]+=
+        "\nWith `WIN2WIN_UNITY_BUILD=ON`, set `WIN2WIN_UNITY_STANDALONE_RANGES` to a "
+        "semicolon-separated list of decimal IDs from the `range_N` groups in `CMakeLists.txt`. "
+        "Sources in those ranges compile separately. An empty list keeps all unity groups.\n";
     if(!modules.empty())files["README.md"]+=
         "\nThis bundle also requires one --module <original.dll> per DLL listed in manifest.json. "
         "Win2Win verifies each original SHA-256 before loading the statically linked guest bundle.\n";

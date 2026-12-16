@@ -628,6 +628,13 @@ object. Incremental builds split each 128 KiB range at fixed source slots
 so that adding a seed leaves existing group names stable. A value of 0
 keeps each 128 KiB group together.
 
+To compile a specific address range separately, generate with
+`--experimental-unity-standalone-ranges` and configure with
+`-DWIN2WIN_UNITY_STANDALONE_RANGES=N` while Unity is enabled. Use the
+decimal ID from the corresponding `range_N` group in `CMakeLists.txt`.
+The setting accepts a semicolon-separated list. An empty list keeps the
+standard unity groups.
+
 Repeat the original project command with the updated seed list and
 `--refresh-project` to update an existing project created with refresh support.
 Keep the same Ninja build directory so it can reuse objects for unchanged
