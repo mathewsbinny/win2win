@@ -218,6 +218,13 @@ slice already linked without a language exception handler. Both builds had
 1,658 handler-bearing unwind records and a 9,413,632-byte executable. The
 trial ended without an eligibility change in the compiler.
 
+A broader status-only trial for nonfaulting register operations increased
+eligible slices from 216 to 260 in the same sample. The linked executable
+grew by 22,016 bytes, and handler-bearing unwind records increased from
+1,581 to 1,582. The instruction map, dispatcher, and all six graph pins
+matched, and all 22 Verification Mode tests passed. The trial patch was
+left out of the compiler based on the linked result.
+
 A selective register-residency trial held loop grouping and guest memory
 checks fixed. Nine short loop-carried candidates appeared in the 8,269-site
 sample. Four shared the tested pointer-chasing pattern. Both authored
