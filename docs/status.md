@@ -323,8 +323,15 @@ and passed 20 native launches. Its consumer accounted for all 82 indexed
 entries and verified all six graph artifacts from the reconstructed fixture.
 Core CI has a producer-only smoke check in addition to the full compatibility
 workflow. A failed bundle validation leaves its destination available for a
-retry. Hosted standalone CI remains unverified because that checkout has no
-remote.
+retry. Standalone commit `0758460` adds a manually dispatched job that downloads
+the authored fixture for a specified Win2Win run, verifies the producer
+revision and independent receipt digest, and publishes its accounting report.
+The local transport test produced and ZIP-extracted a fresh fixture from
+Win2Win `1f78c5b`. The consumer reproduced its two indexed entries and four
+instruction boundaries against all six graph files. The standalone matching
+PE fixture still passes 20 native launches, and the resumed checkpoint
+matches the full replay's observations and guest state. Hosted dispatch
+remains unverified because the standalone checkout has no remote.
 
 The Win32 reconstruction batch now verifies the observed resource-loader path
 up to its first allocator call. Two offline replays each matched 162,420
