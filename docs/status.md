@@ -69,14 +69,15 @@ instruction and dispatcher hashes matched across the comparisons. The packed
 move change reduced linked size by 19,968 bytes. Enabling terminal returns then
 added 34,816 bytes. Native fixture comparisons cover exact resume behavior,
 guest flags, byte guards, alignment and stack faults. A separate opt-in JZ/JNZ
-pass brought the same sample to 5,951 LLVM sites. Re-adding one known seed to
+pass brought the same sample to 5,951 LLVM sites. A follow-up for unsigned
+conditions raised that count to 5,983. Re-adding one known seed to
 the terminal-return sample rebuilt two C++ objects and one LLVM object in
 each of three trials and restored all 660 generated source hashes.
 
 On a call-heavy sample with 20,536 pinned sites, the terminal options
-increased LLVM emission from 14,745 to 15,911 sites, including 703
+increased LLVM emission from 14,745 to 16,007 sites, including 703
 returns. With Bink lifted, the paired 45,964-site sample went from
-30,583 to 31,329 LLVM sites. Return observation keeps all 1,367 returns in
+30,583 to 31,518 LLVM sites. Return observation keeps all 1,367 returns in
 the C++ path in that variant. Both option comparisons preserved their
 instruction-map and dispatch hashes.
 
@@ -101,7 +102,9 @@ The existing Clang compact-code option reduced the sample executable to
 8,667,648 bytes. All 104 cached runtime objects and libraries matched.
 Warm rebuild times overlapped. The authored register loop took 51.52 ms
 with standard flags and 82.62 ms with the compact option. That option
-remains a size-focused opt-in.
+remains a size-focused opt-in. Exact Clang -O2 saved 4,608 bytes in the
+same sample and had overlapping rebuild and authored loop timing ranges
+with the standard optimization level.
 
 The C++ register-residency probe matched local-copy and default snapshots in
 both flag tracking configurations. The opt-in local copy increased
