@@ -872,12 +872,14 @@ std::optional<RegisterRunEmission> emit_register_prefix(std::string_view symbol,
         std::move(run).function(ReturnType::none,symbol,register_parameters,true),count};
 }
 
-std::optional<Emission> emit_register_branch(std::string_view symbol,
-                                             std::span<const Instruction* const> instructions,
-                                             const lift_instruction::BranchCondition& branch,
-                                             bool share_flags) {
-    const auto test=terminal_branch_test(branch);
+std::optional<RegisterBranchEmission> emit_register_branch(std::string_view symbol,
+    std::span<const Instruction* const> instructions,const lift_instruction::BranchCondition& branch,
+    bool share_flags,bool exact_aliases) {
+    auto test=terminal_branch_test(branch);
     if(!test || instructions.empty())return std::nullopt;
+    // Inverse conditions share the same flag test and differ only at the C++ caller.
+    const bool taken_when_zero=exact_aliases && !test->branch_when_set;
+    if(taken_when_zero)test->branch_when_set=true;
     const auto mnemonic=instructions.back()->decoded.mnemonic;
     if(mnemonic!=ZYDIS_MNEMONIC_CMP && mnemonic!=ZYDIS_MNEMONIC_TEST)return std::nullopt;
 
@@ -910,7 +912,7 @@ std::optional<Emission> emit_register_branch(std::string_view symbol,
     finish(run);
     auto emitted=std::move(run).function(ReturnType::i32,symbol,register_parameters,true);
     emitted.definition.shared_flags=std::move(shared);
-    return emitted;
+    return RegisterBranchEmission{std::move(emitted),taken_when_zero};
 }
 
 std::optional<Emission> emit_branch(std::string_view symbol,const Instruction& compare,

@@ -970,8 +970,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         for(auto n=begin;n<end;++n)prefix[n-begin]=&graph.instructions.at(instruction_at(n).pc);
         const auto instructions=std::span(prefix).first(end-begin);
         const auto symbol="wr_llvm_register_jcc_"+label_name(instructions.front()->address);
-        auto ir=lift_llvm_registers::emit_register_branch(
-            symbol,instructions,*branch.condition,project_options.llvm_shared_terminal_flags);
+        auto ir=lift_llvm_registers::emit_register_branch(symbol,instructions,*branch.condition,
+            project_options.llvm_shared_terminal_flags,project_options.llvm_exact_aliases);
         if(!ir)return false;
 
         llvm_register_runs.push_back(std::move(ir->definition));
@@ -986,7 +986,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         begin_group(out,count);
         out<<(shared?"shared_jcc_taken=":"const bool taken=")
            <<symbol<<"(s.r.data(),&s.flags,wr::track_defined_flags?&s.defined_flags:nullptr"
-           <<xmm_argument(ir->uses_xmm)<<")!=0;";
+           <<xmm_argument(ir->uses_xmm)<<(ir->taken_when_zero?")==0;":")!=0;");
         if(shared) {
             pending_jcc_tails->insert(branch.pc);
             // The proof and prepaid group already covered this branch.

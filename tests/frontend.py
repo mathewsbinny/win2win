@@ -3862,6 +3862,38 @@ class Frontend(unittest.TestCase):
         self.assertEqual(re.findall(r'^\s*ret i32 ([1-9]\d*)$', group, re.MULTILINE), ['1', '2', '3'])
         self.assertIn('define i32 @wr_llvm_move_L_401006', ir)
 
+    def test_llvm_terminal_register_jcc_aliases_inverse_predicates(self):
+        # Equal destinations still use distinct logical outcomes. Include a
+        # prior exact duplicate of JNZ and inverse sign and parity pairs.
+        forms = ('83f800 7400', '83f800 7500', '83f800 7500',
+                 '85c0 7800', '85c0 7900', '85c0 7a00', '85c0 7b00')
+        code = b''.join((bytes.fromhex(form + ' ba01000000 c3')).ljust(0x20, b'\xcc') for form in forms)
+        image = make_pe(code)
+        plain, aliases = self.path / 'terminal_predicates', self.path / 'terminal_predicate_aliases'
+        seeds = tuple(arg for i in range(1, len(forms)) for arg in ('--seed', hex(0x401000 + i * 0x20)))
+        flags = ('--entry-only', *seeds, '--function-lift', '--fast-codegen',
+                 '--experimental-llvm-register-runs', '--experimental-llvm-terminal-register-jcc',
+                 '--experimental-shared-retirement-tails')
+        self.invoke('project', image, plain, *flags)
+        self.invoke('project', image, aliases, *flags, '--experimental-llvm-exact-aliases')
+        baseline = (plain / 'llvm_register_runs.ll').read_text()
+        ir = (aliases / 'llvm_register_runs.ll').read_text()
+        cpp = (aliases / 'fn_group_0.cpp').read_text()
+        self.assertNotIn(' = alias ', baseline)
+        for address, canonical in ((0x401020, 0x401000), (0x401040, 0x401000),
+                                   (0x401080, 0x401060), (0x4010c0, 0x4010a0)):
+            self.assertIn(f'@wr_llvm_register_jcc_L_{address:x} = alias i32 (ptr, ptr, ptr), '
+                          f'ptr @wr_llvm_register_jcc_L_{canonical:x}', ir)
+            self.assertRegex(cpp, rf'wr_llvm_register_jcc_L_{address:x}\([^;]+\)==0;')
+        for address in (0x401000, 0x401060, 0x4010a0):
+            self.assertRegex(cpp, rf'wr_llvm_register_jcc_L_{address:x}\([^;]+\)!=0;')
+        self.assertIn('s.eip=shared_jcc_taken?0x401025u:0x401025u;', cpp)
+        for name in ('dispatch.cpp', 'llvm-backend-coverage.json'):
+            self.assertEqual((plain / name).read_bytes(), (aliases / name).read_bytes())
+        manifest = json.loads((aliases / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['llvm_register_runs']['terminal_register_jcc'], len(forms))
+        self.assertEqual(manifest['llvm_register_runs']['exact_body_aliases'], 4)
+
     def test_llvm_shared_terminal_flags_preserve_aliases_and_pins(self):
         first = bytes.fromhex('83f8ff 7406 b801000000 c3 b802000000 c3')
         second = bytes.fromhex('83f901 7506 b803000000 c3 b804000000 c3')

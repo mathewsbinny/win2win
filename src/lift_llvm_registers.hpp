@@ -56,11 +56,14 @@ struct RegisterRunEmission : Emission {
 std::optional<RegisterRunEmission> emit_register_prefix(std::string_view symbol,
                                                         std::span<const Instruction* const> instructions);
 
+struct RegisterBranchEmission : Emission {
+    bool taken_when_zero{};
+};
+
 // The caller retains the branch targets and the original single-step entry cases.
-std::optional<Emission> emit_register_branch(std::string_view symbol,
-                                             std::span<const Instruction* const> instructions,
-                                             const lift_instruction::BranchCondition& branch,
-                                             bool share_flags);
+std::optional<RegisterBranchEmission> emit_register_branch(std::string_view symbol,
+    std::span<const Instruction* const> instructions,const lift_instruction::BranchCondition& branch,
+    bool share_flags,bool exact_aliases);
 
 // The caller proves both paths overwrite the comparison flags within the slice.
 std::optional<Emission> emit_branch(std::string_view symbol,const Instruction& compare,

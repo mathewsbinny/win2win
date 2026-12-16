@@ -491,6 +491,15 @@ increased the linked PE from 23,979,008 to 23,980,032 bytes. Both variants
 rebuilt 41 LLVM objects and used identical runtime artifacts. One warm
 pair took 11.97 and 12.04 seconds, respectively.
 
+With exact LLVM aliases enabled, inverse terminal branch conditions can
+share the same mask test. Each generated caller applies its own sense
+of that test. The pinned sample gained 39 aliases and emitted 33,635
+fewer IR bytes. All 35,621 LLVM sites, 890 terminal branch groups, prior
+alias names, dispatch and instruction-map pins matched.
+All 296 authored cases matched on three backends with diagnostic flag
+tracking on and off. The linked LLVM fixture's virtual `.text` shrank
+by 368 bytes with tracking on and 320 bytes with tracking off.
+
 In an authored nested CRT initializer, the throwing and deferred
 software-memory paths matched the read fault, three retired instructions
 in the inner callback, guest registers and flags, and the remaining
