@@ -40,6 +40,10 @@ jobs:
           }
       - name: Compile
         run: cmake --build build --parallel 2
+      - name: Verify the reconstruction handoff producer
+        run: >-
+          python -B tests/reconstruction_handoff.py --producer-only
+          --tool build/win2win.exe --out build/win32-handoff-producer
       - name: Verify the bundled import catalog
         run: cmake --build build --target win2win_verify_import_catalog
       - name: Compare native and cross-build FP generator outputs

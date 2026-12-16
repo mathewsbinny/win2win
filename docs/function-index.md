@@ -56,6 +56,17 @@ python tools/source-reconstruction/audit_graph_index.py --image game.exe \
 The consumer checks each artifact before accounting for entries. An index
 bound to a module must use the same preferred address as its graph record.
 
+Run the core producer gate with an authored PE32 fixture:
+
+```sh
+python -B tests/reconstruction_handoff.py --producer-only \
+  --tool build/win2win.exe --out build/win32-handoff-producer
+```
+
+This check uses the host analyzer and Python to build the index, export the
+graph, and verify the package. The Win32 compatibility workflow separately
+compares the graphs of original and rebuilt fixtures and runs the consumer.
+
 ## Account for indexed entries against a pinned graph
 
 Run the full pin comparison workflow from [Quick start](quick-start.md#verify-a-full-pinned-graph),
