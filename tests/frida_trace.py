@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 import audit_trace_edges
 import compile_frida_trace as compiler
+from verify_trace_batch import summarize_vtable_trials
 
 
 def pe32(base: int = 0x400000, size: int = 0x4000) -> bytes:
@@ -24,6 +25,52 @@ def pe32(base: int = 0x400000, size: int = 0x4000) -> bytes:
 
 
 class FridaTraceTests(unittest.TestCase):
+    def test_vtable_trial_summary_groups_exact_downstream_frontiers(self):
+        def result(root, unliftable, new_open, edge_kinds, accepted=False):
+            return {'root': root, 'report': {
+                'accepted': accepted,
+                'unliftable_new_boundaries': unliftable,
+                'new_open_sites': new_open,
+                'lost_edges': len(edge_kinds),
+                'lost_edge_details': [{'kind': kind} for kind in edge_kinds],
+            }}
+
+        summary = summarize_vtable_trials([
+            result(0x401030, [0x401140, 0x401150], [0x401160], ['linear_prologue_candidate']),
+            result(0x401010, [0x401120, 0x401110], [0x401130],
+                   ['forwarded_callback_static', 'linear_prologue_candidate']),
+            result(0x401020, [0x401110, 0x401120], [0x401130], ['linear_prologue_candidate']),
+            result(0x401040, [], [0x401160], [], accepted=True),
+            result(0x401050, [], [], [], accepted=True),
+        ])
+        rows = summary['isolated_trial_evidence']
+        group, = summary['shared_downstream_frontiers']
+        self.assertEqual(group['roots'], [0x401010, 0x401020])
+        self.assertEqual(group['unliftable_new_boundary_count'], 2)
+        self.assertEqual(group['new_open_site_count'], 1)
+        self.assertEqual(rows[0]['downstream_frontier_sha256'], group['sha256'])
+        self.assertEqual(rows[1]['downstream_frontier_sha256'], group['sha256'])
+        self.assertNotEqual(rows[2]['downstream_frontier_sha256'], group['sha256'])
+        self.assertEqual(rows[0]['lost_edge_kinds'],
+                         {'forwarded_callback_static': 1, 'linear_prologue_candidate': 1})
+        self.assertEqual(rows[1]['lost_edge_kinds'], {'linear_prologue_candidate': 1})
+        self.assertTrue(rows[3]['accepted'])  # A new open site is expansion, not a gate failure.
+        self.assertIsNone(rows[4]['downstream_frontier_sha256'])
+
+    def test_vtable_trial_summary_rejects_malformed_addresses(self):
+        report = {'accepted': False, 'unliftable_new_boundaries': [], 'new_open_sites': [],
+                  'lost_edges': 0, 'lost_edge_details': []}
+        for field in ('unliftable_new_boundaries', 'new_open_sites'):
+            for invalid in ([1, 1], ['0x401000'], [True], [1.0], [-1], [2**32]):
+                with self.subTest(field=field, invalid=invalid):
+                    with self.assertRaisesRegex(ValueError, field):
+                        summarize_vtable_trials([{'root': 0x401010, 'report': report | {field: invalid}}])
+        row = {'root': 0x401010, 'report': report}
+        with self.assertRaisesRegex(ValueError, 'distinct numeric uint32 roots'):
+            summarize_vtable_trials([row, row])
+        with self.assertRaisesRegex(ValueError, 'distinct numeric uint32 roots'):
+            summarize_vtable_trials([row | {'root': True}])
+
     def test_compiles_and_counts_in_image_indirect_targets(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary); image = root / 'game.exe'; image.write_bytes(pe32())

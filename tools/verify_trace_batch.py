@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import json
 from pathlib import Path
 import struct
@@ -12,7 +13,7 @@ import sys
 from audit_trace_edges import GRAPH_FILES, audit, select_records
 from compile_frida_trace import compile_traces
 from compile_trace_profile import file_sha256, uint32, write_json_atomic
-from seed_trial_cache import IsolationCache, graph_digest, matches_batch, matches_trial
+from seed_trial_cache import IsolationCache, content_hash, graph_digest, matches_batch, matches_trial
 
 
 def read_json(path: Path) -> dict:
@@ -201,6 +202,69 @@ def verify_batch(tool: Path, image: Path, modules: list[Path], trace: dict,
              'unrecorded_source_kinds': trace_audit['unrecorded_source_kinds']} | outcome, status)
 
 
+def summarize_vtable_trials(trials: list[dict]) -> dict:
+    """Summarize evidence from checked trials without changing their decisions."""
+    def address(value: object) -> bool:
+        return type(value) is int and 0 <= value <= 0xffffffff
+
+    def addresses(report: dict, name: str) -> list[int]:
+        values = report.get(name)
+        if not isinstance(values, list) or any(not address(value) for value in values):
+            raise ValueError(f'{name} must contain numeric uint32 addresses')
+        if len(values) != len(set(values)):
+            raise ValueError(f'{name} contains duplicate addresses')
+        return sorted(values)
+
+    summaries = {}
+    frontiers = {}
+    for trial in trials:
+        root = trial.get('root')
+        if not address(root) or root in summaries:
+            raise ValueError('trial evidence requires distinct numeric uint32 roots')
+        report = trial['report']
+        unliftable = addresses(report, 'unliftable_new_boundaries')
+        new_open = addresses(report, 'new_open_sites')
+        losses = report.get('lost_edge_details')
+        lost_count = report.get('lost_edges')
+        if (not isinstance(losses, list) or type(lost_count) is not int or
+                lost_count != len(losses) or
+                any(not isinstance(edge, dict) or not isinstance(edge.get('kind'), str)
+                    or not edge['kind'] for edge in losses)):
+            raise ValueError('trial evidence has inconsistent lost edge details')
+
+        summary = {
+            'root': root,
+            'accepted': report['accepted'],
+            'unliftable_new_boundary_count': len(unliftable),
+            'new_open_site_count': len(new_open),
+            'lost_edge_kinds': dict(sorted(Counter(edge['kind'] for edge in losses).items())),
+            'downstream_frontier_sha256': None,
+        }
+        if unliftable or new_open:
+            # These two sets identify a shared triage frontier. Per-root edge
+            # losses and native acceptance remain separate evidence.
+            key = content_hash([unliftable, new_open])
+            summary['downstream_frontier_sha256'] = key
+            group = frontiers.setdefault(key, {
+                'sha256': key,
+                'unliftable_new_boundary_count': len(unliftable),
+                'new_open_site_count': len(new_open),
+                'roots': [],
+            })
+            group['roots'].append(root)
+        summaries[root] = summary
+
+    shared = []
+    for key, group in sorted(frontiers.items()):
+        if len(group['roots']) > 1:
+            group['roots'].sort()
+            shared.append(group)
+    return {
+        'isolated_trial_evidence': [summaries[root] for root in sorted(summaries)],
+        'shared_downstream_frontiers': shared,
+    }
+
+
 def verify_vtable_batch(tool: Path, image: Path, modules: list[Path], vtable_audit: dict,
                         graph: Path, out: Path, limit: int | None,
                         cache_dir: Path | None = None, conflict_probes: int = 0) -> tuple[dict, int]:
@@ -298,7 +362,8 @@ def verify_vtable_batch(tool: Path, image: Path, modules: list[Path], vtable_aud
             decision['status'] = 'combined_rejected'
         results.append(decision)
     return ({'schema': 'win2win.vtable-seed-batch.v1', 'image_sha256': image_sha,
-             'graph_sha256': graph_hashes, 'results': results} | outcome, status)
+             'graph_sha256': graph_hashes, 'results': results} |
+            outcome | summarize_vtable_trials(trials), status)
 
 
 def main() -> int:

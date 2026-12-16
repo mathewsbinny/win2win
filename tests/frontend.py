@@ -386,6 +386,11 @@ class Frontend(unittest.TestCase):
         self.assertEqual([ref['slot_va'] for ref in decisions[0x401040]['references']],
                          [0x402008, 0x40201c])
         self.assertTrue(decisions[0x401050]['references'][0]['mapped_writable'])
+        trial_evidence = {row['root']: row for row in batch['isolated_trial_evidence']}
+        self.assertEqual(set(trial_evidence), {0x401011, 0x401040})
+        self.assertFalse(trial_evidence[0x401011]['accepted'])
+        self.assertTrue(trial_evidence[0x401040]['accepted'])
+        self.assertEqual(batch['shared_downstream_frontiers'], [])
 
         cache_dir = self.path / 'vtable-isolation-cache'
         cached_command = command + ['--cache-dir', str(cache_dir)]
@@ -411,6 +416,7 @@ class Frontend(unittest.TestCase):
         fully_warm, warm_batch = cached_batch('cache-warm')
         self.assertEqual(warm_batch['isolation_cache']['hits'], [0x401011, 0x401040])
         self.assertEqual(warm_batch['verified_seeds'], [0x401040])
+        self.assertEqual(warm_batch['isolated_trial_evidence'], batch['isolated_trial_evidence'])
         self.assertEqual(json.loads((fully_warm / 'isolation.json').read_bytes()),
                          json.loads((out / 'isolation.json').read_bytes()))
         self.assertTrue((fully_warm / 'combined.log').is_file())
@@ -442,8 +448,9 @@ class Frontend(unittest.TestCase):
         completed = subprocess.run(command + ['--out', str(limited), '--limit', '1'],
                                    capture_output=True, text=True, timeout=30)
         self.assertEqual(completed.returncode, 3, completed.stderr)
-        decisions = json.loads((limited / 'batch.json').read_bytes())['results']
-        self.assertEqual(decisions[2]['status'], 'deferred')
+        limited_batch = json.loads((limited / 'batch.json').read_bytes())
+        self.assertEqual(limited_batch['results'][2]['status'], 'deferred')
+        self.assertEqual(limited_batch['isolated_trial_evidence'], [trial_evidence[0x401011]])
         self.assertFalse((limited / 'verified-seeds.txt').exists())
 
         source['candidates'].append({'va': 0x401050})

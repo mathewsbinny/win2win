@@ -44,6 +44,12 @@ edge losses and unresolved expansion prevent seed promotion. The
 initialized table target `0x012b2ac0` still needs a trusted dispatch
 route through its unpinned wrapper and direct dependency.
 
+The batch report groups isolated trials by the exact sets of unliftable
+boundaries and newly open indirect sites. The four archived RTTI candidates
+share one such set. The per-root records preserve their different losses,
+including one forwarded callback edge lost only by `0x011460f0`. All four
+trials remain rejected.
+
 ### Dispatch
 
 The ledger accounts for **79,156 indirect sites**.
