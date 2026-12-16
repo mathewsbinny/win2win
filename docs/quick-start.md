@@ -476,8 +476,9 @@ value. Add `--experimental-llvm-terminal-returns` with the LLVM memory moves
 option to complete a checked 32-bit near return at the end of an existing
 LLVM memory run. The manifest records these sites under `terminal_returns`.
 Add `--experimental-llvm-terminal-jcc` with the same memory moves option to
-select the next guest PC for `JZ` and `JNZ` at the end of existing LLVM memory
-runs. The manifest counts these branches under `terminal_jcc`.
+select the next guest PC for `JZ`, `JNZ`, `JB`, `JAE`, `JBE`, and `JA` at
+the end of existing LLVM memory runs. The manifest counts these branches
+under `terminal_jcc`.
 Standalone and observed returns continue through their own instruction
 cases. A successful push ends the group so the next instruction rechecks
 the executable epoch. The manifest counts these instructions under

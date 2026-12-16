@@ -29,6 +29,12 @@ struct MemoryMoveEmission : Emission {
 };
 std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const Instruction& instruction);
 
+struct TerminalBranchTest {
+    std::uint32_t mask;
+    bool branch_when_set;
+};
+std::optional<TerminalBranchTest> terminal_branch_test(const lift_instruction::BranchCondition& condition) noexcept;
+
 enum class MemoryRunExit { sequential, near_return, conditional };
 
 struct MemoryRunEmission : Emission {

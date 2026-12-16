@@ -704,6 +704,20 @@ std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const
     return MemoryMoveEmission{run.function("i32",symbol,memory_move_parameters,{}),narrow};
 }
 
+std::optional<TerminalBranchTest> terminal_branch_test(const lift_instruction::BranchCondition& condition) noexcept {
+    using lift_instruction::BranchPredicate;
+    if(condition.decrement_width)return std::nullopt;
+    switch(condition.predicate) {
+    case BranchPredicate::zero:return TerminalBranchTest{ZF,true};
+    case BranchPredicate::nonzero:return TerminalBranchTest{ZF,false};
+    case BranchPredicate::below:return TerminalBranchTest{CF,true};
+    case BranchPredicate::not_below:return TerminalBranchTest{CF,false};
+    case BranchPredicate::below_or_equal:return TerminalBranchTest{CF|ZF,true};
+    case BranchPredicate::above:return TerminalBranchTest{CF|ZF,false};
+    default:return std::nullopt;
+    }
+}
+
 std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
                                                 std::span<const Instruction* const> instructions) {
     Run run;
@@ -733,18 +747,17 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
             break;
         }
         if(instruction->flow==Flow::conditional) {
-            // Only extend an existing memory group. Preserve committed flags;
-            // the branch consumes ZF without changing its definition.
-            using lift_instruction::BranchPredicate;
+            // Only extend an existing memory group. The branch reads the
+            // prefix flags without changing their value or defined-bit mask.
             if(!memory_count || (count<2 && !stack_count) || !instruction->target)break;
             const auto condition=lift_instruction::lower(*instruction,false).branch;
-            if(!condition || condition->decrement_width ||
-               (condition->predicate!=BranchPredicate::zero && condition->predicate!=BranchPredicate::nonzero))
-                break;
+            if(!condition)break;
+            const auto test=terminal_branch_test(*condition);
+            if(!test)break;
             const auto flags=run.flags.empty()?run.value("load i32, ptr %flags, align 4"):run.flags;
-            const auto zero=run.binary("and",flags,std::to_string(ZF));
-            const std::string compare=condition->predicate==BranchPredicate::zero?"icmp ne i32 ":"icmp eq i32 ";
-            const auto taken=run.value(compare+zero+", 0");
+            const auto masked=run.binary("and",flags,std::to_string(test->mask));
+            const std::string compare=test->branch_when_set?"icmp ne i32 ":"icmp eq i32 ";
+            const auto taken=run.value(compare+masked+", 0");
             next_eip=run.value("select i1 "+taken+", i32 "+std::to_string(*instruction->target)+
                                ", i32 "+std::to_string(instruction->next()));
             exit=MemoryRunExit::conditional;

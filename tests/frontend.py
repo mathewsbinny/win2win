@@ -4,6 +4,7 @@ import os
 import hashlib
 import importlib.util
 import pathlib
+import re
 import struct
 import subprocess
 import sys
@@ -2890,6 +2891,27 @@ class Frontend(unittest.TestCase):
         self.assertIn(', i32 4198410, i32 4198407', ir)
         manifest = json.loads((project / 'manifest.json').read_bytes())
         self.assertEqual(manifest['llvm_register_runs']['terminal_jcc'], 1)
+
+    def test_experimental_llvm_memory_run_finishes_with_unsigned_branch(self):
+        for opcode,mask,compare in ((0x72, 1, 'ne'), (0x73, 1, 'eq'),
+                                    (0x76, 65, 'ne'), (0x77, 65, 'eq')):
+            with self.subTest(opcode=hex(opcode)):
+                # mov eax,[ecx]; cmp eax,1; jcc target; xor edx,edx; ret; target: inc edx; ret.
+                code = bytes.fromhex(f'8b01 83f801 {opcode:02x}03 31d2 c3 42 c3')
+                project = self.path / f'llvm_unsigned_jcc_{opcode:02x}'
+                self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
+                            '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves',
+                            '--experimental-llvm-terminal-jcc')
+                ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+                selected = re.search(rf'(%v\d+) = and i32 %v\d+, {mask}\n'
+                                     rf'  %v\d+ = icmp {compare} i32 \1, 0', ir)
+                self.assertIsNotNone(selected)
+                self.assertIn(', i32 4198410, i32 4198407', ir)
+                source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+                self.assertIn('pcs[]={0x401000u,0x401002u,0x401005u}', source)
+                self.assertIn('guard.before_deferred(0x401005u,', source)
+                manifest = json.loads((project / 'manifest.json').read_bytes())
+                self.assertEqual(manifest['llvm_register_runs']['terminal_jcc'], 1)
 
     def test_llvm_memory_run_stops_at_a_store(self):
         # Two loads, a store, then another load. The store can modify that load.
