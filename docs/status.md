@@ -499,6 +499,18 @@ slice exits and partial budgets. The authored LLVM executable grew by
 512 bytes in both tracking modes. On the pinned sample, generated C++,
 headers and IR grew by 884,483 bytes. The option remains experimental.
 
+The same opt-in now covers register SUB and DEC before a terminal
+conditional jump. The pinned sample gained 69 terminal groups, from
+890 to 959, and 96 LLVM sites, reaching 35,728 of 45,964. The instruction
+map and dispatcher matched. Generated C++, headers and IR grew by
+54,490 bytes. All 864 files matched when terminal register Jcc was off.
+The 279 authored cases matched Unicorn in six variants and covered
+incoming carry, signed overflow, partial-width arithmetic, short
+budgets, independently entered branches, and memory faults. The linked
+fixture grew by 1,024 bytes with diagnostic flag tracking enabled and
+512 bytes with it disabled. The full graph pins and all 22 Verification
+Mode tests passed.
+
 Enabling shared retirement tails together with register terminal Jcc
 reuses the original branch's successor and retirement code at 890 sites.
 Generated C++ shrank by 8,924 bytes on the pinned sample. All 121 LLVM

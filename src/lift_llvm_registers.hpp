@@ -3,7 +3,10 @@
 #include "win2win/core.hpp"
 #include <compare>
 
-namespace wr::lift_instruction { struct BranchCondition; }
+namespace wr::lift_instruction {
+struct BranchCondition;
+struct LoweredInstruction;
+}
 
 namespace wr::lift_llvm_registers {
 
@@ -59,6 +62,8 @@ std::optional<RegisterRunEmission> emit_register_prefix(std::string_view symbol,
 struct RegisterBranchEmission : Emission {
     bool taken_when_zero{};
 };
+
+bool is_register_branch_producer(const lift_instruction::LoweredInstruction& instruction) noexcept;
 
 // The caller retains the branch targets and the original single-step entry cases.
 std::optional<RegisterBranchEmission> emit_register_branch(std::string_view symbol,

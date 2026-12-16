@@ -542,8 +542,9 @@ select the next guest PC for any EFLAGS-only conditional jump after a
 checked load or at the end of a longer LLVM memory run. Signed comparisons
 use SF XOR OF. The manifest counts these branches under `terminal_jcc`.
 Add `--experimental-llvm-terminal-register-jcc` with LLVM register runs to
-end an eligible register-only `CMP` or `TEST` group at its EFLAGS-based
-conditional jump. LLVM commits the guest flags and returns the branch
+end an eligible group with register-only `CMP`, `TEST`, `SUB`, or `DEC`
+followed by an EFLAGS-based jump. `DEC` preserves carry. LLVM commits
+the guest flags and returns the branch
 decision. The generated wrapper publishes the guest target and retains
 the ordinary entry and short-budget paths. The manifest counts these
 branches under `terminal_register_jcc`.

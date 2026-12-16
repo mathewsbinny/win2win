@@ -4092,6 +4092,53 @@ class Frontend(unittest.TestCase):
         self.assertIn('completed+3u<=limit && budget>=2u', cpp)
         self.assertIn('case 0x401005u:', cpp)
 
+    def test_llvm_register_terminal_jcc_sub_and_dec(self):
+        # SUB/JG uses the signed result. DEC/JB reads the incoming carry.
+        tail = bytes.fromhex('b804000000 c3 b805000000 c3')
+        code = bytes.fromhex('83e801 7f06') + tail
+        for offset, prefix in (
+            (0x20, '49 7206'),         # DEC ECX; JB
+            (0x40, '2b01 7f06'),       # SUB EAX, [ECX]; JG, with a faulting source
+            (0x60, 'fc 83e801 7f06'),  # CLD before SUB; the register run cannot lower CLD
+            (0x80, '83c001 7f06'),    # ADD is outside this producer family
+            (0xa0, '83e801 7f06'),    # An independently reachable JG stays separate
+        ):
+            code = code.ljust(offset, b'\xcc') + bytes.fromhex(prefix) + tail
+        image = make_pe(code)
+        base, candidate = self.path / 'register_alu_base', self.path / 'register_alu_jcc'
+        flags = ('--entry-only', '--function-lift', '--fast-codegen',
+                 '--experimental-llvm-register-runs', '--experimental-shared-retirement-tails')
+        seeds = ('0x401020', '0x401040', '0x401060', '0x401080', '0x4010a0', '0x4010a3')
+        flags = (*flags, *(part for seed in seeds for part in ('--seed', seed)))
+        self.invoke('project', image, base, *flags)
+        self.invoke('project', image, candidate, *flags, '--experimental-llvm-terminal-register-jcc',
+                    '--experimental-llvm-shared-terminal-flags')
+        base_manifest = json.loads((base / 'manifest.json').read_bytes())
+        manifest = json.loads((candidate / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['llvm_register_runs']['terminal_register_jcc'], 2)
+        self.assertEqual(manifest['instruction_map_sha256'], base_manifest['instruction_map_sha256'])
+        self.assertEqual((candidate / 'dispatch.cpp').read_bytes(), (base / 'dispatch.cpp').read_bytes())
+        ir = (candidate / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertCountEqual(re.findall(r'define i32 @wr_llvm_register_jcc_L_([0-9a-f]+)', ir),
+                              ['401000', '401020'])
+        self.assertNotIn('@wr_llvm_terminal_cmp_flags', ir)
+        dec = ir.split('define i32 @wr_llvm_register_jcc_L_401020(', 1)[1].split('\n}', 1)[0]
+        carry = 1
+        dec_status_flags = 4 | 16 | 64 | 128 | 2048
+        # Read the old flags, clear only the flags DEC writes, and test CF.
+        self.assertIn('load i32, ptr %flags, align 4', dec)
+        self.assertRegex(dec, rf'and i32 %v\d+, {0xffffffff ^ dec_status_flags}\b')
+        self.assertRegex(dec, rf'and i32 %v\d+, {carry}\b')
+        self.assertRegex(dec, rf'or i32 %v\d+, {dec_status_flags}\b')
+        self.assertIn('store i32', dec)
+        self.assertIn('ptr %defined', dec)
+        cpp = (candidate / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('completed+2u<=limit && budget>=1u', cpp)
+        self.assertIn('completed+=1u;goto rj_L_401003;', cpp)
+        self.assertIn('completed+=1u;goto rj_L_401021;', cpp)
+        for pc in ('401003', '401021', '4010a3'):
+            self.assertIn(f'case 0x{pc}u:', cpp)
+
     def test_experimental_llvm_register_run_keeps_step_fallback(self):
         image = make_pe(bytes.fromhex('b801000000 83c002 83e801 c3'))
         project = self.path / 'llvm_runs'

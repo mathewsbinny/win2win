@@ -567,6 +567,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         bool needs_full_cpu{false};
         bool uses_fast_x87{false};
         bool supports_status_only_exit{false};
+        bool register_branch_producer{false};
     };
     const auto emit_fallthrough=[](std::ostream& out,const PageInsn& instruction) {
         if(instruction.flow==Flow::normal)out<<"s.eip="<<number(instruction.next)<<";\n";
@@ -672,7 +673,9 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                     unsupported,obs_entry,lowered.may_fault,
                     lowered.needs_full_cpu || obs_entry || observes_return || observes_indirect ||
                     (observes_slot && (i.flow==Flow::call || i.flow==Flow::jump)) || thunk_calls.contains(pc),
-                    lowered.uses_fast_x87,status_only};
+                    lowered.uses_fast_x87,status_only,
+                    project_options.llvm_terminal_register_jcc &&
+                    lift_llvm_registers::is_register_branch_producer(lowered)};
         if(hot!=hot_bodies.end()) {
             hot_uses_fast_x87|=pi.uses_fast_x87;
             std::ostringstream source;
@@ -970,7 +973,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                                                       const auto& contains,std::set<Address>* pending_jcc_tails) {
         const auto& last=instruction_at(end-1);
         const auto& branch=instruction_at(end);
-        if(branch.pc!=last.next || !branch.condition || !branch.target || !is_nonfaulting(branch) ||
+        if(!last.register_branch_producer || branch.pc!=last.next || !branch.condition ||
+           !branch.target || !is_nonfaulting(branch) ||
            graph.blocks.contains(branch.pc) || llvm_memory_group_sites.contains(branch.pc) ||
            llvm_memory_group_sites.contains(last.pc))return false;
 
@@ -1809,12 +1813,11 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                 // predecessors can set it without entering another variable's scope.
                 const bool shared_register_jcc=project_options.shared_retirement_tails &&
                     project_options.llvm_terminal_register_jcc && !without_switch &&
-                    std::ranges::adjacent_find(vec,[&](const PageInsn* compare,const PageInsn* branch) {
-                        if(compare->next!=branch->pc || !is_nonfaulting_straight(*compare) ||
-                           !branch->condition || !branch->target || !is_nonfaulting(*branch) ||
-                           graph.blocks.contains(branch->pc))return false;
-                        const auto mnemonic=graph.instructions.at(compare->pc).decoded.mnemonic;
-                        return mnemonic==ZYDIS_MNEMONIC_CMP || mnemonic==ZYDIS_MNEMONIC_TEST;
+                    std::ranges::adjacent_find(vec,[&](const PageInsn* producer,const PageInsn* branch) {
+                        return producer->register_branch_producer && producer->next==branch->pc &&
+                            is_nonfaulting_straight(*producer) && branch->condition && branch->target &&
+                            is_nonfaulting(*branch) && !graph.blocks.contains(branch->pc) &&
+                            lift_llvm_registers::terminal_branch_test(*branch->condition).has_value();
                     })!=vec.end();
                 emit_slice_open(src,sym,ea,byte_table,proof,fast_entry,single_case,
                                 project_options.fast_codegen,packed_guards,linear_resume,

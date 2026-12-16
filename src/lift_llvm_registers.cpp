@@ -920,6 +920,27 @@ std::optional<RegisterRunEmission> emit_register_prefix(std::string_view symbol,
         std::move(run).function(ReturnType::none,symbol,register_parameters,true),count};
 }
 
+bool is_register_branch_producer(const lift_instruction::LoweredInstruction& instruction) noexcept {
+    if(instruction.may_fault || instruction.needs_full_cpu || !instruction.scalar_alu)return false;
+    const auto& alu=*instruction.scalar_alu;
+    if(alu.atomic || alu.flags!=lift_scalar_alu::Flags::update ||
+       (alu.width!=8 && alu.width!=16 && alu.width!=32) ||
+       !alu.left || !std::holds_alternative<Register>(*alu.left))return false;
+    switch(alu.operation) {
+    case Operation::compare:
+    case Operation::test:
+        break;
+    case Operation::sub:
+    case Operation::decrement:
+        if(!alu.destination || !std::holds_alternative<Register>(*alu.destination))return false;
+        break;
+    default:
+        return false;
+    }
+    return alu.operation==Operation::decrement ||
+        (alu.right && !std::holds_alternative<lift_operands::MemoryOperand>(*alu.right));
+}
+
 std::optional<RegisterBranchEmission> emit_register_branch(std::string_view symbol,
     std::span<const Instruction* const> instructions,const lift_instruction::BranchCondition& branch,
     bool share_flags,bool exact_aliases) {
@@ -928,8 +949,8 @@ std::optional<RegisterBranchEmission> emit_register_branch(std::string_view symb
     // Inverse conditions share the same flag test and differ only at the C++ caller.
     const bool taken_when_zero=exact_aliases && !test->branch_when_set;
     if(taken_when_zero)test->branch_when_set=true;
-    const auto mnemonic=instructions.back()->decoded.mnemonic;
-    if(mnemonic!=ZYDIS_MNEMONIC_CMP && mnemonic!=ZYDIS_MNEMONIC_TEST)return std::nullopt;
+    const auto terminal=lift_instruction::lower(*instructions.back(),false);
+    if(!is_register_branch_producer(terminal))return std::nullopt;
 
     Run run;
     for(const auto* instruction:instructions.first(instructions.size()-1)) {
@@ -937,8 +958,6 @@ std::optional<RegisterBranchEmission> emit_register_branch(std::string_view symb
         if(lowered.may_fault || lowered.needs_full_cpu || !run.append_register_instruction(lowered))
             return std::nullopt;
     }
-    const auto terminal=lift_instruction::lower(*instructions.back(),false);
-    if(terminal.may_fault || terminal.needs_full_cpu)return std::nullopt;
     const auto finish=[&](Run& body) {
         const auto taken=body.value("zext i1 "+body.test_flags(*test)+" to i32");
         body.finish({},"i32 "+taken);
