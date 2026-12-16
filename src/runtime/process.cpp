@@ -1091,7 +1091,25 @@ void Process::write_api_lock_timings(std::ostream& out) const {
         attributed.total_wait_ns+=waits.total_wait_ns;
     }
     out<<"],\"unattributed_contended\":"<<total.contended-attributed.count
-       <<",\"unattributed_wait_ns\":"<<total.total_wait_ns-attributed.total_wait_ns<<'}';
+       <<",\"unattributed_wait_ns\":"<<total.total_wait_ns-attributed.total_wait_ns;
+    const auto write_histogram=[&](std::string_view name,const ApiLockHistogram& histogram) {
+        out<<','<<quote(std::string(name))<<":[";
+        bool first_bucket=true;
+        for(std::size_t width=0;width<histogram.size();++width) {
+            if(!histogram[width])continue;
+            if(!first_bucket)out<<',';
+            first_bucket=false;
+            const auto lower=width==0?0u:std::uint64_t{1}<<(width-1);
+            const auto upper=width+1==histogram.size()?std::numeric_limits<std::uint64_t>::max()
+                                                      :(std::uint64_t{1}<<width)-1;
+            out<<"{\"lower_ns\":"<<lower<<",\"upper_ns\":"<<upper
+               <<",\"count\":"<<histogram[width]<<'}';
+        }
+        out<<']';
+    };
+    write_histogram("contended_wait_ns_histogram",api_lock_contended_waits_);
+    write_histogram("hold_segment_ns_histogram",api_lock_hold_segments_);
+    out<<'}';
 }
 
 void Process::write_boundary_profile(std::ostream& out) const {

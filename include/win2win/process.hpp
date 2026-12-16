@@ -240,6 +240,9 @@ private:
     };
     std::map<U32,ApiLockTiming> api_lock_timings_;
     std::map<std::pair<U32,U32>,ApiLockWaits> api_lock_wait_pairs_;
+    // Bucket zero records zero nanoseconds. The others use the observed bit width.
+    using ApiLockHistogram=std::array<std::uint64_t,65>;
+    ApiLockHistogram api_lock_contended_waits_{},api_lock_hold_segments_{};
     U32 api_lock_hold_generation_{};
     // Each timed hold segment publishes a new generation and its outer thunk.
     // Zero means no profiled dispatch currently advertises the mutex.

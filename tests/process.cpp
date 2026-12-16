@@ -1180,6 +1180,36 @@ try{
         CHECK(metric(pair_profile,"\"contended\":")==1);
         CHECK(metric(pair_profile,"\"total_wait_ns\":")==metric(std::string_view(report).substr(wait),"\"mutex_ns\":"));
         CHECK(report.find("\"unattributed_contended\":0,\"unattributed_wait_ns\":0")!=std::string::npos);
+        const auto histogram_count=[&](std::string_view name,std::optional<std::uint64_t> sample={}) {
+            const auto start=report.find(name);
+            CHECK(start!=std::string::npos);
+            const auto finish=report.find(']',start);
+            CHECK(finish!=std::string::npos);
+            std::uint64_t total=0, previous_upper=0;
+            bool includes_sample=!sample;
+            auto bucket=report.find('{',start);
+            while(bucket<finish) {
+                const auto end=report.find('}',bucket);
+                CHECK(end<finish);
+                const auto row=std::string_view(report).substr(bucket,end-bucket);
+                const auto lower=metric(row,"\"lower_ns\":");
+                const auto upper=metric(row,"\"upper_ns\":");
+                CHECK(lower<=upper && (!total || lower>previous_upper));
+                CHECK(lower==0 ? upper==0 : (lower&(lower-1))==0 && upper-lower==lower-1);
+                if(sample && lower<=*sample && *sample<=upper)includes_sample=true;
+                const auto count=metric(row,"\"count\":");
+                CHECK(count>0);
+                total+=count;
+                previous_upper=upper;
+                bucket=report.find('{',end+1);
+            }
+            CHECK(includes_sample);
+            return total;
+        };
+        CHECK(histogram_count("\"contended_wait_ns_histogram\":[",metric(pair_profile,"\"total_wait_ns\":"))==1);
+        const auto lock_profile=std::string_view(report).substr(report.find("\"api_dispatch_lock\":{"));
+        CHECK(histogram_count("\"hold_segment_ns_histogram\":[",metric(lock_profile,"\"max_hold_segment_ns\":"))==
+              metric(lock_profile,"\"hold_segments\":"));
         const auto lock_hold=report.find("\"api\":\"fixture.dll!Hold\",\"acquisitions\":1,\"contended\":0,");
         CHECK(lock_hold!=std::string::npos);
         CHECK(metric(std::string_view(report).substr(lock_hold,report.find('}',lock_hold)-lock_hold),

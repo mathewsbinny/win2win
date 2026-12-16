@@ -584,7 +584,16 @@ holder when the same profiled hold segment was visible on both sides of
 the failed acquisition attempt. A row gives the waiting thunk's full entry
 wait, which can span later acquisitions by other threads. Waits without a
 stable profiled holder and waits beyond the 4,096-pair limit contribute to
-`unattributed_contended` and `unattributed_wait_ns`.
+`unattributed_contended` and `unattributed_wait_ns`. The process-wide
+`contended_wait_ns_histogram` includes every contended entry wait,
+including unattributed waits. The `hold_segment_ns_histogram` counts
+each uninterrupted hold segment, including segments after a resumed
+callback or wait. The report includes only nonempty buckets. Bounds
+are inclusive integer nanoseconds, with a separate zero bucket and
+power-of-two ranges starting at 1 ns. For a percentile, multiply the
+sample count by the desired fraction and round up. The first bucket
+whose cumulative count reaches that rank bounds the observed percentile.
+An empty distribution has no percentile.
 
 Use `--profile-boundaries --report process.json` to rank import thunks by
 total dispatch service time. The `boundary_profile` rows include dispatch

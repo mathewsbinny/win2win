@@ -3,6 +3,7 @@
 #include "diagnostics.hpp"
 #include "win2win/win32_state.hpp"
 #include <algorithm>
+#include <bit>
 #include <iostream>
 #include <limits>
 #include <sstream>
@@ -609,8 +610,8 @@ Process::ApiDispatchLock::ApiDispatchLock(Process& process,U32 eip)
         lock_.lock();
         return;
     }
-    const bool sample_owner=process.options.api_lock_stats;
-    const auto owner=sample_owner?process.api_lock_sampled_owner_.load():0;
+    const bool sample_lock_stats=process.options.api_lock_stats;
+    const auto owner=sample_lock_stats?process.api_lock_sampled_owner_.load():0;
     const bool contended=!lock_.try_lock();
     std::uint64_t wait_ns=0;
     if(contended) {
@@ -619,6 +620,7 @@ Process::ApiDispatchLock::ApiDispatchLock(Process& process,U32 eip)
         lock_.lock();
         wait_ns=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now()-started).count());
+        if(sample_lock_stats)++process.api_lock_contended_waits_[std::size_t(std::bit_width(wait_ns))];
         if(stable_owner) {
             constexpr std::size_t max_wait_pairs=4096;
             auto& pairs=process.api_lock_wait_pairs_;
@@ -649,6 +651,7 @@ Process::ApiLockTiming* Process::pause_api_lock_hold() noexcept {
         if(options.api_lock_stats)api_lock_sampled_owner_.store(0);
         const auto hold_ns=std::uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now()-api_lock_held_since_).count());
+        if(options.api_lock_stats)++api_lock_hold_segments_[std::size_t(std::bit_width(hold_ns))];
         ++timing->hold_segments;
         timing->total_hold_ns+=hold_ns;
         timing->max_hold_segment_ns=std::max(timing->max_hold_segment_ns,hold_ns);
