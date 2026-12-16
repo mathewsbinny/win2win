@@ -418,6 +418,12 @@ use their own modules. Ninja can compile the modules in parallel and
 reuse unchanged LLVM objects after `--refresh-project`. C++ declarations
 remain local to each generated source group.
 
+LLVM-enabled exports write `llvm-backend-coverage.json`. It counts unique
+admitted sites by mnemonic across emitted LLVM, C++-only and unsupported
+instructions, and gives the first C++-only guest PC for each mnemonic. The
+LLVM counts reflect the selected project and backend options. They measure
+static emission, while runtime dispatch and behavior require separate checks.
+
 Add `--experimental-llvm-memory-moves` to test flat-memory `MOV` with 8-,
 16-, or 32-bit operands, flat-memory `MOVSX` and `MOVZX` loads, and
 flat-memory `MOVSS` loads and stores in the same LLVM build. The bridge uses the runtime's

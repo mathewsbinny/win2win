@@ -213,6 +213,47 @@ std::string emit_cpp(const Graph& g,const std::string& name,bool partial) {
     out<<"default:if(external && external(s,m,user))break;throw wr::GuestFault(wr::FaultKind::untranslated,s.eip,\"untranslated guest target\");\n}\n}\n}\n";return out.str();
 }
 namespace {
+// The site lists are sorted and unique. Walk them together with the
+// admitted instruction map so a site appearing in multiple groups counts once.
+std::string llvm_backend_coverage_json(const Graph& graph,std::span<const Address> llvm_sites,
+                                       std::span<const Address> unsupported_sites) {
+    struct Counts {
+        std::size_t llvm{},cpp_only{},unsupported{};
+        std::optional<Address> first_cpp_only;
+    };
+    std::map<ZydisMnemonic,Counts> by_mnemonic;
+    for(const auto& [pc,inst]:graph.instructions) {
+        auto& counts=by_mnemonic[inst.decoded.mnemonic];
+        if(!llvm_sites.empty() && llvm_sites.front()==pc) {
+            ++counts.llvm;
+            llvm_sites=llvm_sites.subspan(1);
+        } else if(!unsupported_sites.empty() && unsupported_sites.front()==pc) {
+            ++counts.unsupported;
+            unsupported_sites=unsupported_sites.subspan(1);
+        } else {
+            ++counts.cpp_only;
+            if(!counts.first_cpp_only)counts.first_cpp_only=pc;
+        }
+    }
+    if(!llvm_sites.empty() || !unsupported_sites.empty())
+        throw std::logic_error("LLVM backend coverage site outside its expected partition");
+    std::ostringstream out;
+    out<<"{\"schema\":\"win2win.llvm-backend-coverage.v1\",\"admitted_sites\":"
+       <<graph.instructions.size()<<",\"mnemonics\":[";
+    bool first=true;
+    for(const auto& [mnemonic,counts]:by_mnemonic) {
+        if(!first)out<<',';
+        first=false;
+        out<<"{\"mnemonic\":"<<quote(ZydisMnemonicGetString(mnemonic))
+           <<",\"llvm_sites\":"<<counts.llvm<<",\"cpp_only_sites\":"<<counts.cpp_only
+           <<",\"unsupported_sites\":"<<counts.unsupported;
+        if(counts.first_cpp_only)out<<",\"first_cpp_only_pc\":"<<*counts.first_cpp_only;
+        out<<'}';
+    }
+    out<<"]}\n";
+    return out.str();
+}
+
 std::string coverage_form(const Instruction& instruction) {
     const auto& decoded = instruction.decoded;
     std::ostringstream form;
@@ -487,6 +528,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     const bool defer_code_guard_faults=project_options.function_lift && project_options.fast_codegen;
     std::map<Address,std::vector<PageInsn>> page_insns;
     bool hot_uses_fast_x87=false,uses_deferred_division=false;
+    std::vector<Address> unsupported_llvm_project_sites;
     std::map<Address,std::set<std::string>> declarations;std::set<Address> cpu_helper_pages;
     for(const auto& [pc,i]:graph.instructions) {
         LoweredInstruction lowered;
@@ -525,6 +567,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         else if(deferred_effect)body<<*deferred_effect<<'\n';
         else if(!lowered.branch){emit_non_branch_statement(body,lowered);body<<'\n';}
         const bool unsupported=unsupported_reason.has_value();
+        if(unsupported && project_options.llvm_register_runs)
+            unsupported_llvm_project_sites.push_back(pc);
         const bool observes_indirect=!i.target && (i.flow==Flow::call || i.flow==Flow::jump);
         const bool observes_slot=i.absolute_slot && lifted_slots.contains(*i.absolute_slot);
         if(observes_indirect) {
@@ -1960,6 +2004,9 @@ endif()
     if(project_options.llvm_register_runs) {
         std::ranges::sort(llvm_instruction_sites);
         const auto duplicates=std::ranges::unique(llvm_instruction_sites);
+        llvm_instruction_sites.erase(duplicates.begin(),duplicates.end());
+        files["llvm-backend-coverage.json"]=llvm_backend_coverage_json(
+            graph,llvm_instruction_sites,unsupported_llvm_project_sites);
         manifest<<",\"llvm_register_runs\":{\"straight_groups\":"<<llvm_straight_groups
                 <<",\"mixed_register_groups\":"<<llvm_mixed_register_groups
                 <<",\"branch_groups\":"<<llvm_branch_groups;
@@ -1971,7 +2018,7 @@ endif()
                     <<",\"scalar_memory_alu\":"<<llvm_scalar_memory_alu
                     <<",\"stack_ops\":"<<llvm_stack_ops;
         manifest<<",\"instruction_sites\":"
-                <<(duplicates.begin()-llvm_instruction_sites.begin())<<'}';
+                <<llvm_instruction_sites.size()<<'}';
     }
     manifest<<",\"instruction_guard\":\"compare original bytes before each translated instruction\"}\n";
     files["manifest.json"]=manifest.str();

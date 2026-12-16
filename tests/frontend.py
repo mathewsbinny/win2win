@@ -1823,6 +1823,15 @@ class Frontend(unittest.TestCase):
         self.assertEqual(memory['sites'][0]['address'], 0x401008)
         limited = json.loads(self.invoke('coverage', image, '--max-instructions', '1', expected=3).stdout)
         self.assertTrue(limited['budget_exhausted'])
+        project = self.path / 'llvm_partial'
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs', '--trap-unsupported')
+        backend = json.loads((project / 'llvm-backend-coverage.json').read_bytes())
+        rows = {row['mnemonic']: row for row in backend['mnemonics']}
+        self.assertEqual(rows['cvtsi2sd'], {
+            'mnemonic': 'cvtsi2sd', 'llvm_sites': 0, 'cpp_only_sites': 0, 'unsupported_sites': 3,
+        })
+
     def test_port_io_emits_guest_privilege_faults(self):
         # Scalar register-port and immediate-port forms in a user-mode image.
         image = make_pe(bytes.fromhex('ec ee 66ed 66ef e480 e680 c3'))
@@ -2323,6 +2332,17 @@ class Frontend(unittest.TestCase):
         self.assertEqual(manifest['llvm_register_runs']['instruction_sites'], 4)
         self.assertEqual(manifest['llvm_register_runs']['mixed_register_groups'], 1)
 
+        coverage = json.loads((project / 'llvm-backend-coverage.json').read_bytes())
+        self.assertEqual(coverage['schema'], 'win2win.llvm-backend-coverage.v1')
+        self.assertEqual(coverage['admitted_sites'], 6)
+        by_mnemonic = {row['mnemonic']: row for row in coverage['mnemonics']}
+        self.assertEqual(sum(row['llvm_sites'] for row in by_mnemonic.values()), 4)
+        self.assertEqual(by_mnemonic['bswap'], {
+            'mnemonic': 'bswap', 'llvm_sites': 0, 'cpp_only_sites': 1,
+            'unsupported_sites': 0, 'first_cpp_only_pc': 0x401005,
+        })
+        self.assertEqual(by_mnemonic['ret']['cpp_only_sites'], 1)
+
     def test_experimental_llvm_lowers_immediate_rotates_into_one_group(self):
         # rol eax,7; rcl ah,9; rcr ax,1; ror eax,32; adc edx,eax; ret.
         image = make_pe(bytes.fromhex('c1c007 c0d409 66d1d8 c1c820 11c2 c3'))
@@ -2445,17 +2465,23 @@ class Frontend(unittest.TestCase):
         updated = project / 'llvm_range_32.ll'
         self.assertNotIn('wr_llvm_run_L_405000', updated.read_text(encoding='utf-8'))
         original_module = updated.read_bytes()
+        coverage = project / 'llvm-backend-coverage.json'
+        original_coverage = coverage.read_bytes()
         self.invoke('project', image, project, *base, llvm, '--refresh-project', '--seed', '0x405000')
+        self.assertEqual(json.loads(coverage.read_bytes())['admitted_sites'],
+                         json.loads(original_coverage)['admitted_sites'] + 3)
         self.assertIn('define void @wr_llvm_run_L_405000', updated.read_text(encoding='utf-8'))
         cmake = (project / 'CMakeLists.txt').read_text(encoding='utf-8')
         self.assertIn('foreach(llvm_module IN ITEMS "llvm_range_32" "llvm_range_33")', cmake)
         self.assertEqual([(path.read_bytes(), path.stat().st_mtime_ns) for path in artifacts], original)
         self.invoke('project', image, project, *base, llvm, '--refresh-project')
         self.assertEqual(updated.read_bytes(), original_module)
+        self.assertEqual(coverage.read_bytes(), original_coverage)
         self.assertEqual([(path.read_bytes(), path.stat().st_mtime_ns) for path in artifacts], original)
         self.invoke('project', image, project, *base, '--refresh-project')
         self.assertFalse(artifacts[0].exists())
         self.assertFalse(updated.exists())
+        self.assertFalse(coverage.exists())
         self.assertNotIn('wr_llvm_run_', artifacts[1].read_text(encoding='utf-8'))
 
     def test_experimental_llvm_memory_moves_use_fault_bridge(self):
