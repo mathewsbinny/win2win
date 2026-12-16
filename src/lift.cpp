@@ -813,19 +813,21 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         bool uses_narrow_memory{};
         bool uses_sse_memory{};
         bool uses_packed_sse_memory{};
+        bool uses_unaligned_sse_memory{};
         bool uses_stack_memory{};
     };
     std::map<std::string,LlvmModule> llvm_modules;
     std::size_t llvm_straight_groups=0,llvm_mixed_register_groups=0,llvm_branch_groups=0,llvm_memory_moves=0;
     std::size_t llvm_narrow_memory_moves=0;
-    std::size_t llvm_sse_memory_moves=0,llvm_packed_sse_memory_moves=0;
+    std::size_t llvm_sse_memory_moves=0,llvm_packed_sse_memory_moves=0,llvm_unaligned_sse_memory_moves=0;
     std::size_t llvm_memory_groups=0,llvm_mixed_memory_groups=0,llvm_cross_block_memory_groups=0;
     std::size_t llvm_terminal_returns=0,llvm_terminal_jcc=0,llvm_terminal_calls=0;
     std::size_t llvm_scalar_memory_alu=0,llvm_scalar_memory_alu_writes=0,llvm_narrow_memory_alu_groups=0,llvm_stack_ops=0;
     std::set<Address> llvm_memory_group_sites;
     std::vector<Address> llvm_instruction_sites;
     const auto llvm_bridge_header=[](bool uses_memory,bool uses_narrow_memory,bool uses_sse_memory,
-                                    bool uses_packed_sse_memory,bool uses_stack_memory)->std::string {
+                                    bool uses_packed_sse_memory,bool uses_unaligned_sse_memory,
+                                    bool uses_stack_memory)->std::string {
         if(!uses_memory)return {};
         std::string header="#include <win2win/generated_runtime_abi.hpp>\n"
                            "#if defined(WIN2WIN_LLVM_REGISTER_RUNS) || (defined(WIN2WIN_HW_FAULT_MEM) && defined(__clang__))\n"
@@ -844,6 +846,10 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             header+="#if defined(WIN2WIN_LLVM_REGISTER_RUNS) && WR_LLVM_PACKED_SSE_MEMORY_BRIDGE_ABI != 1\n"
                     "#error Experimental LLVM packed SSE memory moves require packed SSE memory bridge ABI 1\n"
                     "#endif\n";
+        if(uses_unaligned_sse_memory)
+            header+="#if defined(WIN2WIN_LLVM_REGISTER_RUNS) && WR_LLVM_UNALIGNED_SSE_MEMORY_BRIDGE_ABI != 1\n"
+                    "#error Experimental LLVM unaligned SSE memory moves require unaligned SSE memory bridge ABI 1\n"
+                    "#endif\n";
         if(uses_stack_memory)
             header+="#if defined(WIN2WIN_LLVM_REGISTER_RUNS) && WR_LLVM_STACK_MEMORY_BRIDGE_ABI != 1\n"
                     "#error Experimental LLVM stack operations require stack memory bridge ABI 1\n"
@@ -851,7 +857,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         return header+"#endif\n";
     };
     const auto append_llvm_module=[&](std::string stem,bool uses_memory,bool uses_narrow_memory,bool uses_sse_memory,
-                                      bool uses_packed_sse_memory,bool uses_stack_memory) {
+                                      bool uses_packed_sse_memory,bool uses_unaligned_sse_memory,
+                                      bool uses_stack_memory) {
         if(llvm_register_runs.tellp()<=0)return;
         auto& module=llvm_modules[std::move(stem)];
         module.body+=llvm_register_runs.view();
@@ -859,6 +866,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         module.uses_narrow_memory|=uses_narrow_memory;
         module.uses_sse_memory|=uses_sse_memory;
         module.uses_packed_sse_memory|=uses_packed_sse_memory;
+        module.uses_unaligned_sse_memory|=uses_unaligned_sse_memory;
         module.uses_stack_memory|=uses_stack_memory;
         llvm_register_runs.str({});
     };
@@ -1243,6 +1251,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         llvm_narrow_memory_moves+=emission->narrow;
         llvm_sse_memory_moves+=emission->uses_xmm;
         llvm_packed_sse_memory_moves+=emission->packed_sse;
+        llvm_unaligned_sse_memory_moves+=emission->unaligned_sse;
         llvm_instruction_sites.push_back(pi.pc);
         // An interrupted group uses the ordinary instruction cases, including
         // its first instruction when the group guard cannot run it.
@@ -1558,6 +1567,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             const auto narrow_moves_before=llvm_narrow_memory_moves;
             const auto sse_moves_before=llvm_sse_memory_moves;
             const auto packed_sse_moves_before=llvm_packed_sse_memory_moves;
+            const auto unaligned_sse_moves_before=llvm_unaligned_sse_memory_moves;
             std::set<std::string> group_decls;
             std::set<Address> direct_callees;
             bool need_cpuid=false,need_fast_x87=false;
@@ -1702,8 +1712,9 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                 const bool uses_sse_memory=llvm_sse_memory_moves!=sse_moves_before;
                 const bool uses_stack_memory=llvm_stack_ops!=stack_ops_before;
                 const bool uses_packed_sse_memory=llvm_packed_sse_memory_moves!=packed_sse_moves_before;
+                const bool uses_unaligned_sse_memory=llvm_unaligned_sse_memory_moves!=unaligned_sse_moves_before;
                 local_header<<llvm_bridge_header(uses_llvm_memory,uses_narrow_memory,uses_sse_memory,
-                                                 uses_packed_sse_memory,uses_stack_memory)
+                                                 uses_packed_sse_memory,uses_unaligned_sse_memory,uses_stack_memory)
                             <<llvm_register_declarations.view();
                 llvm_register_declarations.str({});
                 const auto range=unity_addresses.find(fname);
@@ -1711,7 +1722,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                     ? std::filesystem::path(fname).stem().string()
                     : "llvm_range_"+std::to_string(range->second/unity_range_bytes);
                 append_llvm_module(module,uses_llvm_memory,uses_narrow_memory,uses_sse_memory,
-                                   uses_packed_sse_memory,uses_stack_memory);
+                                   uses_packed_sse_memory,uses_unaligned_sse_memory,uses_stack_memory);
                 files[header_name]=local_header.str();
             }
             files[fname]=src.str();
@@ -1723,10 +1734,10 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             const bool uses_memory=llvm_memory_moves!=0 || llvm_memory_groups!=0;
             const bool uses_narrow_memory=llvm_narrow_memory_moves!=0 || llvm_narrow_memory_alu_groups!=0;
             header+=llvm_bridge_header(uses_memory,uses_narrow_memory,llvm_sse_memory_moves!=0,
-                                       llvm_packed_sse_memory_moves!=0,llvm_stack_ops!=0);
+                                       llvm_packed_sse_memory_moves!=0,llvm_unaligned_sse_memory_moves!=0,llvm_stack_ops!=0);
             files["llvm_register_runs.hpp"]=header+llvm_register_declarations.str();
             append_llvm_module("llvm_register_runs",uses_memory,uses_narrow_memory,
-                               llvm_sse_memory_moves!=0,llvm_packed_sse_memory_moves!=0,llvm_stack_ops!=0);
+                               llvm_sse_memory_moves!=0,llvm_packed_sse_memory_moves!=0,llvm_unaligned_sse_memory_moves!=0,llvm_stack_ops!=0);
         }
         dispatch<<"#include \"functions.hpp\"\n";
         if(!fn_insns.empty()) {
@@ -1898,6 +1909,9 @@ endif()
             if(module.uses_packed_sse_memory)ir+=
                 "declare i32 @wr_llvm_sse_load_aligned128(ptr, i32, ptr) nounwind\n"
                 "declare i32 @wr_llvm_sse_store_aligned128(ptr, i32, ptr) nounwind\n";
+            if(module.uses_unaligned_sse_memory)ir+=
+                "declare i32 @wr_llvm_sse_load_unaligned128(ptr, i32, ptr) nounwind\n"
+                "declare i32 @wr_llvm_sse_store_unaligned128(ptr, i32, ptr) nounwind\n";
             if(module.uses_stack_memory)ir+=
                 "declare i64 @wr_llvm_stack_load(ptr, i32, i32) nounwind\n"
                 "declare i32 @wr_llvm_stack_store(ptr, i32, i32, i32) nounwind\n";
@@ -2191,6 +2205,7 @@ endif()
                     <<",\"narrow_memory_moves\":"<<llvm_narrow_memory_moves
                     <<",\"sse_memory_moves\":"<<llvm_sse_memory_moves
                     <<",\"packed_sse_memory_moves\":"<<llvm_packed_sse_memory_moves
+                    <<",\"unaligned_sse_memory_moves\":"<<llvm_unaligned_sse_memory_moves
                     <<",\"scalar_memory_alu\":"<<llvm_scalar_memory_alu
                     <<",\"scalar_memory_alu_writes\":"<<llvm_scalar_memory_alu_writes
                     <<",\"stack_ops\":"<<llvm_stack_ops;

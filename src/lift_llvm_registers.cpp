@@ -756,7 +756,8 @@ std::optional<lift_sse_move::Operation> flat_sse_memory(const Instruction& instr
     using lift_sse_move::Kind;
     if(instruction.flow!=Flow::normal)return std::nullopt;
     const auto move=lift_sse_move::lower(instruction);
-    if(!move || (move->kind!=Kind::scalar_single && !(allow_packed && move->kind==Kind::packed_aligned)))
+    if(!move || (move->kind!=Kind::scalar_single &&
+                 !(allow_packed && (move->kind==Kind::packed_aligned || move->kind==Kind::packed))))
         return std::nullopt;
     const auto* load=std::get_if<lift_sse_move::MemoryLoad>(&move->operands);
     const auto* store=std::get_if<lift_sse_move::MemoryStore>(&move->operands);
@@ -861,17 +862,19 @@ std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const
     if(!move) {
         const auto sse=flat_sse_memory(instruction,true);
         if(!sse)return std::nullopt;
-        if(sse->kind==lift_sse_move::Kind::packed_aligned) {
+        const bool unaligned=sse->kind==lift_sse_move::Kind::packed;
+        if(unaligned || sse->kind==lift_sse_move::Kind::packed_aligned) {
             const auto* load=std::get_if<lift_sse_move::MemoryLoad>(&sse->operands);
             const auto* store=std::get_if<lift_sse_move::MemoryStore>(&sse->operands);
             const auto address=run.effective_address(load?load->source:store->destination);
             const auto xmm=run.xmm_address(load?load->destination:store->source);
             run.uses_xmm=true;
-            const auto bridge=load?"wr_llvm_sse_load_aligned128":"wr_llvm_sse_store_aligned128";
-            const auto status=run.value("call i32 @"+std::string(bridge)+"(ptr %memory, i32 "+address+", ptr "+xmm+")");
+            const auto operation=load?"wr_llvm_sse_load_":"wr_llvm_sse_store_";
+            const auto bridge=std::string(operation)+(unaligned?"unaligned128":"aligned128");
+            const auto status=run.value("call i32 @"+bridge+"(ptr %memory, i32 "+address+", ptr "+xmm+")");
             run.ir<<"  ret i32 "<<status<<'\n';
             return MemoryMoveEmission{run.function("i32",symbol,memory_move_parameters,"ptr nonnull align 16 %xmm"),
-                                      false,true};
+                                      false,true,unaligned};
         }
         if(const auto* load=std::get_if<lift_sse_move::MemoryLoad>(&sse->operands)) {
             const auto result=run.load_sse(load->source);

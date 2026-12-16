@@ -272,6 +272,17 @@ loop, the release median fell from 36.71 to 26.07 ms and the diagnostic
 median fell from 35.87 to 27.27 ms over 12 alternating pairs per mode.
 Final guest state matched. All 22 Verification Mode tests passed.
 
+The LLVM backend also emits standalone checked MOVUPS, MOVUPD, and
+MOVDQU memory cases. It uses the existing checked span for reads and
+writes and keeps segment-relative forms in C++. This adds 16 MOVUPS
+sites in the paired sample, reaching 34,066 of 45,964 LLVM sites.
+Instruction maps and dispatcher hashes matched, as did the six full
+graph pins. Native baseline, candidate C++, and candidate LLVM
+matched all 56 authored snapshots in both software and hardware
+memory configurations. Nine cases use the native Win2Win baseline
+for page permissions or partial writes where Unicorn differs.
+All 22 Verification Mode tests passed after rebuilding the runtime.
+
 An isolated observed-return prototype moved 981 lifted-Bink returns to
 LLVM with matching state and observation counts. A warmed authored loop
 ran in 0.734 seconds before and 0.807 seconds with fusion. The prototype

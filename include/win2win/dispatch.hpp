@@ -13,6 +13,8 @@ extern "C" U32 wr_llvm_sse_store32(const FlatMem* memory,U32 address,U32 value) 
 // Packed operands require guest 16-byte alignment and transfer all lanes.
 extern "C" U32 wr_llvm_sse_load_aligned128(const FlatMem* memory,U32 address,std::uint8_t* output) noexcept;
 extern "C" U32 wr_llvm_sse_store_aligned128(const FlatMem* memory,U32 address,const std::uint8_t* source) noexcept;
+extern "C" U32 wr_llvm_sse_load_unaligned128(const FlatMem* memory,U32 address,std::uint8_t* output) noexcept;
+extern "C" U32 wr_llvm_sse_store_unaligned128(const FlatMem* memory,U32 address,const std::uint8_t* source) noexcept;
 extern "C" std::uint64_t wr_llvm_stack_load(const FlatMem* memory,U32 address,U32 width) noexcept;
 extern "C" U32 wr_llvm_stack_store(const FlatMem* memory,U32 address,U32 value,U32 width) noexcept;
 [[noreturn]] void rethrow_llvm_memory_fault();

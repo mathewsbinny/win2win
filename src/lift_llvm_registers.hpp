@@ -26,6 +26,7 @@ std::optional<Emission> emit_branch(std::string_view symbol,const Instruction& c
 struct MemoryMoveEmission : Emission {
     bool narrow{};
     bool packed_sse{};
+    bool unaligned_sse{};
 };
 std::optional<MemoryMoveEmission> emit_memory_move(std::string_view symbol,const Instruction& instruction);
 

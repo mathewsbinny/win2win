@@ -3165,10 +3165,12 @@ class Frontend(unittest.TestCase):
             self.assertIn(fragment, ir)
         self.assertNotIn('store i32', ir)
 
-    def test_llvm_aligned_packed_sse_keeps_instruction_cases(self):
-        # movaps xmm1,[ecx]; movapd [edx],xmm1; movdqa xmm4,[ecx];
-        # movaps fs:[edx],xmm1; movups xmm0,[ecx]; ret.
-        code = bytes.fromhex('0f2809 660f290a 660f6f21 640f290a 0f1001 c3')
+    def test_llvm_packed_sse_memory_moves_keep_alignment_and_segment_rules(self):
+        # Aligned moves, MOVUPS load, MOVUPD store, and MOVDQU in both
+        # directions. Both FS-relative stores and loads remain C++ cases.
+        code = bytes.fromhex(
+            '0f2809 660f290a 660f6f21 640f290a 0f1001 '
+            '660f1102 f30f6f11 f30f7f12 64f30f6f11 c3')
         project = self.path / 'llvm_sse_aligned_packed'
         self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
                     '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves')
@@ -3179,10 +3181,15 @@ class Frontend(unittest.TestCase):
         self.assertEqual(ir.count('call i32 @wr_llvm_sse_load_aligned128'), 2)
         self.assertEqual(ir.count('call i32 @wr_llvm_sse_store_aligned128'), 1)
         self.assertNotIn('@wr_llvm_move_L_40100b', ir)
-        self.assertNotIn('@wr_llvm_move_L_40100f', ir)
+        self.assertNotIn('@wr_llvm_move_L_40101e', ir)
+        self.assertEqual(ir.count('call i32 @wr_llvm_sse_load_unaligned128'), 2)
+        self.assertEqual(ir.count('call i32 @wr_llvm_sse_store_unaligned128'), 2)
         self.assertNotIn('@wr_llvm_memory_run_', ir)
+        header = (project / 'llvm_register_runs.hpp').read_text(encoding='utf-8')
+        self.assertIn('WR_LLVM_UNALIGNED_SSE_MEMORY_BRIDGE_ABI != 1', header)
         manifest = json.loads((project / 'manifest.json').read_bytes())
-        self.assertEqual(manifest['llvm_register_runs']['packed_sse_memory_moves'], 3)
+        self.assertEqual(manifest['llvm_register_runs']['packed_sse_memory_moves'], 7)
+        self.assertEqual(manifest['llvm_register_runs']['unaligned_sse_memory_moves'], 4)
 
     def test_llvm_memory_run_keeps_register_and_flag_prefix(self):
         # mov eax,[ecx]; add eax,1; mov ebx,[eax]; mov [edx],ebx; ret

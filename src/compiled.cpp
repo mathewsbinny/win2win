@@ -103,9 +103,12 @@ extern "C" U32 wr_llvm_sse_store32(const FlatMem* memory,U32 address,U32 value) 
     return memory_store(memory->m,address,value,32);
 }
 
-extern "C" U32 wr_llvm_sse_load_aligned128(const FlatMem* memory,U32 address,std::uint8_t* output) noexcept {
+namespace {
+
+template<unsigned Alignment>
+U32 llvm_sse_load128(const FlatMem* memory,U32 address,std::uint8_t* output) noexcept {
     try {
-        const auto value=sse_mem_load128(memory->m,address,16);
+        const auto value=sse_mem_load128(memory->m,address,Alignment);
         std::memcpy(output,&value,sizeof(value));
         return 0;
     } catch(...) {
@@ -114,16 +117,32 @@ extern "C" U32 wr_llvm_sse_load_aligned128(const FlatMem* memory,U32 address,std
     }
 }
 
-extern "C" U32 wr_llvm_sse_store_aligned128(const FlatMem* memory,U32 address,const std::uint8_t* source) noexcept {
+template<unsigned Alignment>
+U32 llvm_sse_store128(const FlatMem* memory,U32 address,const std::uint8_t* source) noexcept {
     __m128i value;
     std::memcpy(&value,source,sizeof(value));
     try {
-        sse_mem_store128(memory->m,address,16,value);
+        sse_mem_store128(memory->m,address,Alignment,value);
         return 0;
     } catch(...) {
         save_slice_exception();
         return 1;
     }
+}
+
+} // namespace
+
+extern "C" U32 wr_llvm_sse_load_aligned128(const FlatMem* memory,U32 address,std::uint8_t* output) noexcept {
+    return llvm_sse_load128<16>(memory,address,output);
+}
+extern "C" U32 wr_llvm_sse_store_aligned128(const FlatMem* memory,U32 address,const std::uint8_t* source) noexcept {
+    return llvm_sse_store128<16>(memory,address,source);
+}
+extern "C" U32 wr_llvm_sse_load_unaligned128(const FlatMem* memory,U32 address,std::uint8_t* output) noexcept {
+    return llvm_sse_load128<0>(memory,address,output);
+}
+extern "C" U32 wr_llvm_sse_store_unaligned128(const FlatMem* memory,U32 address,const std::uint8_t* source) noexcept {
+    return llvm_sse_store128<0>(memory,address,source);
 }
 
 extern "C" std::uint64_t wr_llvm_stack_load(const FlatMem* memory,U32 address,U32 width) noexcept {
