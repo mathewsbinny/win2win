@@ -1,8 +1,13 @@
 Checks: >
   -*,
+  bugprone-branch-clone,
   bugprone-dangling-handle,
   bugprone-infinite-loop,
+  bugprone-signed-char-misuse,
   bugprone-sizeof-expression,
   bugprone-suspicious-semicolon,
-  bugprone-use-after-move
+  bugprone-use-after-move,
+  performance-for-range-copy,
+  performance-inefficient-vector-operation,
+  performance-unnecessary-copy-initialization
 HeaderFilterRegex: '(^|[/\\])(include[/\\]win2win|src)[/\\]'

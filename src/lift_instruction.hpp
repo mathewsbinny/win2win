@@ -56,6 +56,11 @@ struct LoweredInstruction {
 LoweredInstruction lower(const Instruction& instruction, bool skip_flags = false,
                          bool fast_x87 = false);
 
+std::optional<LoweredInstruction> try_lower(const Instruction& instruction,
+                                            bool skip_flags = false,
+                                            bool fast_x87 = false,
+                                            std::string* reason = nullptr);
+
 bool can_lower(const Instruction& instruction);
 
 } // namespace wr::lift_instruction

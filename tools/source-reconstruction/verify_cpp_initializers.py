@@ -19,6 +19,7 @@ from reconstruction_runner import (
     linked_body,
     relocations,
     report,
+    require,
     run_native_u32_launches,
     run_python,
     write_whole_pe_report,
@@ -47,19 +48,23 @@ def emulate(pe, first, copies, scenario):
 
     def hook(machine, address, _size, _context):
         if address == first["onexit_body_va"]:
-            assert emu.read_u32(machine.reg_read(UC_X86_REG_ESP) + 4) == first["empty_cleanup_va"]
+            require(emu.read_u32(machine.reg_read(UC_X86_REG_ESP) + 4) == first["empty_cleanup_va"],
+                    "unexpected onexit cleanup argument")
             result[0] = 1
             machine.reg_write(UC_X86_REG_EAX, int(scenario == 0))
         elif address == args_stub:
             actual = emu.read_u32(machine.reg_read(UC_X86_REG_ESP) + 4, 5)
-            assert actual == (data["argc"], data["argv"], data["envp"], scenario, data["startup"])
-            assert emu.read_u32(data["startup"]) == 17 and result[0] == 1
+            require(actual == (data["argc"], data["argv"], data["envp"], scenario, data["startup"]),
+                    "unexpected __getmainargs arguments")
+            require(emu.read_u32(data["startup"]) == 17 and result[0] == 1,
+                    "unexpected startup mode or onexit ordering")
             result[1] = 2
             for name, value in (("argc", 3), ("argv", 0x31102000), ("envp", 0x31102100), ("startup", 19)):
                 emu.write_u32(data[name], value)
             machine.reg_write(UC_X86_REG_EAX, expected_status)
         elif address == fatal_stub:
-            assert emu.read_u32(data["status"]) == expected_status and result[1] == 2
+            require(emu.read_u32(data["status"]) == expected_status and result[1] == 2,
+                    "unexpected fatal status or call ordering")
             result[2] = emu.read_u32(machine.reg_read(UC_X86_REG_ESP) + 4)
 
     emu.add_code_hook(hook)

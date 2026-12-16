@@ -823,7 +823,7 @@ void write_conflict(std::ostream& out,const Graph& graph,const Incoming& incomin
         out<<",\"incumbent_discovery\":";
         write_discovery(out,graph,incoming,conflict.incumbent);
         if(admitted!=graph.instructions.end())
-            out<<",\"incumbent_instruction\":"<<quote(admitted->second.text);
+            out<<",\"incumbent_instruction\":"<<quote(admitted->second.format());
     }
     out<<'}';
 }
@@ -832,7 +832,7 @@ void write_result(std::ostream& out,const Graph& graph,const Result& result) {
     out<<"{\"blocker\":"<<quote(std::string(result.blocker))<<",\"at\":"<<result.at;
     const auto blocker_instruction=graph.instructions.find(result.at);
     if(blocker_instruction!=graph.instructions.end())
-        out<<",\"stopping_instruction\":"<<quote(blocker_instruction->second.text);
+        out<<",\"stopping_instruction\":"<<quote(blocker_instruction->second.format());
     if(result.path.value.reg!=ZYDIS_REGISTER_NONE)
         out<<",\"remaining_value\":"<<quote(ZydisRegisterGetString(result.path.value.reg));
     if(result.path.value.stack)out<<",\"stack_displacement\":"<<*result.path.value.stack;
@@ -862,7 +862,7 @@ void write_result(std::ostream& out,const Graph& graph,const Result& result) {
         first=false;
         out<<"{\"pc\":"<<def.pc<<",\"role\":"<<quote(std::string(def.role))
            <<",\"operation\":"<<quote(std::string(def.operation))
-           <<",\"instruction\":"<<quote(graph.instructions.at(def.pc).text)<<'}';
+           <<",\"instruction\":"<<quote(graph.instructions.at(def.pc).format())<<'}';
     }
     out<<']';
     if(const auto& evidence=result.path.table_evidence) {
@@ -1043,7 +1043,7 @@ std::string indirect_report(const Image& image,const Graph& graph,const std::set
         first_site=false;
         out<<"{\"site\":"<<pc;
         if(it!=graph.instructions.end()) {
-            out<<",\"instruction\":"<<quote(it->second.text)
+            out<<",\"instruction\":"<<quote(it->second.format())
                <<",\"instruction_end\":"<<std::uint64_t(pc)+it->second.decoded.length
                <<",\"discovery\":";
             write_discovery(out,graph,incoming,pc);

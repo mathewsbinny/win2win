@@ -534,7 +534,7 @@ BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& t
         first_unsupported=false;
         const auto& instruction=trial.instructions.at(pc);
         out<<"{\"address\":"<<pc<<",\"bytes\":"<<quote(instruction_bytes(instruction))
-           <<",\"instruction\":"<<quote(instruction.text)<<'}';
+           <<",\"instruction\":"<<quote(instruction.format())<<'}';
     }
     out<<']';
     if(!excluded_prologues.empty()) {

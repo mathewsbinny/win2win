@@ -237,7 +237,7 @@ std::string emit_cpp(const Graph& g,const std::string& name,bool partial) {
         LoweredInstruction lowered;
         std::optional<std::string> unsupported_reason;
         try{lowered=lift_instruction::lower(i);}catch(const std::exception& e){
-            const auto message="cannot lift "+hex(pc)+" ("+i.text+"): "+e.what();
+            const auto message="cannot lift "+hex(pc)+" ("+i.format()+"): "+e.what();
             if(!partial)throw std::runtime_error(message);
             unsupported_reason=message;
         }
@@ -359,13 +359,13 @@ std::string coverage_json(const Graph& g,std::span<const CoverageImage> images) 
             counts=&per_image[index];
             ++counts->admitted;
         }
-        try {
-            (void)lift_instruction::lower(instruction);
+        std::string lower_error;
+        if (lift_instruction::try_lower(instruction, false, false, &lower_error)) {
             ++supported;
-            if(counts)++counts->supported;
-        } catch (const std::exception& error) {
+            if (counts) ++counts->supported;
+        } else {
             const auto reason = std::string(ZydisMnemonicGetString(instruction.decoded.mnemonic))
-                + ": " + error.what();
+                + ": " + lower_error;
             ++failures[reason];
             forms[{coverage_form(instruction), reason}].push_back(&instruction);
         }
@@ -391,7 +391,7 @@ std::string coverage_json(const Graph& g,std::span<const CoverageImage> images) 
         for (const auto* instruction : occurrences) {
             if (!first_site) out << ',';
             first_site = false;
-            out << "{\"address\":" << instruction->address << ",\"text\":" << quote(instruction->text)
+            out << "{\"address\":" << instruction->address << ",\"text\":" << quote(instruction->format())
                 << ",\"bytes\":[";
             for (std::size_t n = 0; n < instruction->bytes.size(); ++n) {
                 if (n) out << ',';
@@ -580,7 +580,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
     }
     struct PageInsn {
         Address pc{};
-        std::vector<std::uint8_t> raw_bytes;
+        InstructionBytes raw_bytes;
         std::string effects;
         std::optional<BranchCondition> condition;
         Flow flow{Flow::normal};
@@ -614,7 +614,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         std::optional<std::string> unsupported_reason;
         const bool fast_x87=project_options.fast_x87 || (!fast_x87_sites.empty() && fast_x87_sites.contains(pc));
         try{lowered=lift_instruction::lower(i,false,fast_x87);}catch(const std::exception& e) {
-            const auto why="cannot translate "+hex(pc)+" ("+i.text+"): "+e.what();
+            const auto why="cannot translate "+hex(pc)+" ("+i.format()+"): "+e.what();
             if(!partial)throw std::runtime_error(why);
             unsupported_reason=why;
         }

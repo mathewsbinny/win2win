@@ -71,7 +71,7 @@ class Direct3D11 final : public D3d11Host {
     d3d11_transfer::Transfers transfers;
     DxgiAdapterLookup find_adapter;
     std::array<U32,count> tables{};
-    std::map<U32,Object> objects;
+    std::unordered_map<U32,Object> objects;
     struct NativeKey {
         void* ptr{};
         Kind kind{};

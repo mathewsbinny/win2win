@@ -19,6 +19,7 @@ from reconstruction_runner import (
     linked_body,
     relocations,
     report,
+    require,
     run_native_u32_launches,
     run_python,
     write_whole_pe_report,
@@ -53,8 +54,10 @@ def emulate(pe, proof, scenario):
         args = machine.reg_read(UC_X86_REG_ESP) + 4
         if address == reserve:
             base, size, mode, protection = emu.read_u32(args, 4)
-            assert (base, mode, protection) == (0, 0x2000, 4) and emu.read_u32(state["reserve_size"]) == size
-            assert emu.read_u8(state["reserve_started"]) == 1 and emu.read_u32(state["reserve_used"]) == 0
+            require((base, mode, protection) == (0, 0x2000, 4) and emu.read_u32(state["reserve_size"]) == size,
+                    "unexpected VirtualAlloc arguments or reserve_size")
+            require(emu.read_u8(state["reserve_started"]) == 1 and emu.read_u32(state["reserve_used"]) == 0,
+                    "unexpected reserve_started or reserve_used state")
             trace.append(size)
             allocations += 1
             result = 0 if scenario == 4 or (scenario == 1 and allocations <= 3) else 0x32000000
@@ -63,11 +66,11 @@ def emulate(pe, proof, scenario):
             tls_calls += 1
             result = 0xffffffff if scenario == 2 and tls_calls == 2 else 100 + tls_calls
         elif address == diagnostic:
-            assert emu.read_u32(args) == proof["message_va"]
+            require(emu.read_u32(args) == proof["message_va"], "unexpected diagnostic message pointer")
             trace.append(0xf0000002)
             result = 0
         elif address == onexit:
-            assert emu.read_u32(args) == proof["cleanup_va"]
+            require(emu.read_u32(args) == proof["cleanup_va"], "unexpected onexit cleanup pointer")
             trace.append(0xf0000003)
             registrations += 1
             result = 0 if scenario == 2 else 1

@@ -300,9 +300,15 @@ void Process::save_snapshot(const std::filesystem::path& path) {
     {
         const std::uint32_t nh=std::uint32_t(w.heaps.size());write_pod(nh);
         for(const auto& [h,heap]:w.heaps) {
-            write_pod(h);write_pod(heap.maximum);write_u32_map(heap.blocks);
-            const std::uint32_t nb=std::uint32_t(heap.block_buckets.size());write_pod(nb);
-            for(const auto& [ptr,b]:heap.block_buckets){write_pod(ptr);write_pod(b);}
+            write_pod(h);write_pod(heap.maximum);
+            std::vector<std::pair<U32,U32>> sorted_blocks(heap.blocks.begin(),heap.blocks.end());
+            std::sort(sorted_blocks.begin(),sorted_blocks.end());
+            const std::uint32_t nblk=std::uint32_t(sorted_blocks.size());write_pod(nblk);
+            for(const auto& [k,v]:sorted_blocks){write_pod(k);write_pod(v);}
+            std::vector<std::pair<U32,std::uint8_t>> sorted_buckets(heap.block_buckets.begin(),heap.block_buckets.end());
+            std::sort(sorted_buckets.begin(),sorted_buckets.end());
+            const std::uint32_t nb=std::uint32_t(sorted_buckets.size());write_pod(nb);
+            for(const auto& [ptr,b]:sorted_buckets){write_pod(ptr);write_pod(b);}
             for(const auto& fl:heap.free_lists) {
                 const std::uint32_t nfl=std::uint32_t(fl.size());write_pod(nfl);
                 for(const auto ptr:fl)write_pod(ptr);
@@ -644,7 +650,9 @@ void Process::load_snapshot(const std::filesystem::path& path) {
         const auto handle = reader.get();
         Win32State::Heap heap;
         heap.maximum = reader.get();
-        heap.blocks = read_map();
+        const auto loaded_blocks = read_map();
+        heap.blocks.reserve(loaded_blocks.size());
+        for (const auto& [addr, sz] : loaded_blocks) heap.blocks.emplace(addr, sz);
         if (!v1) {
             for (auto buckets = reader.get(); buckets != 0; --buckets) {
                 const auto address = reader.get();

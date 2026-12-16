@@ -701,11 +701,11 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
             const auto snext=si.next();
             if(si.flow==Flow::normal){edge(sa,snext,"fallthrough");continue;}
             if(si.flow==Flow::ret){edge(sa,{},"return");continue;}
-            if(si.flow==Flow::stop){edge(sa,{},"stop",si.text);continue;}
+            if(si.flow==Flow::stop){edge(sa,{},"stop",si.format());continue;}
             if((si.flow==Flow::call && call_has_continuation(image,si)) || si.flow==Flow::conditional){leaders.insert(snext);edge(sa,snext,si.flow==Flow::call?"call_continuation":"branch_not_taken");}
             if(si.target){leaders.insert(*si.target);edge(sa,si.target,si.flow==Flow::call?"call_direct":si.flow==Flow::conditional?"branch_taken":"jump_direct");if(si.flow==Flow::call && !image.code(*si.target).empty())g.function_candidates.insert(*si.target);}
             else {
-                edge(sa,{},si.flow==Flow::call?"call_indirect":"jump_indirect",si.text);
+                edge(sa,{},si.flow==Flow::call?"call_indirect":"jump_indirect",si.format());
                 record_jump_table_candidate(si,true);
             }
         }
@@ -755,7 +755,7 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
             continue;
         }
         if(i.flow==Flow::ret){edge(a,{},"return");continue;}
-        if(i.flow==Flow::stop){edge(a,{},"stop",i.text);continue;}
+        if(i.flow==Flow::stop){edge(a,{},"stop",i.format());continue;}
         if (!callback_slots.empty() && i.flow == Flow::call) callback_calls.push_back(a);
         if(i.flow==Flow::call && i.target) {
             if(is_handler3_prolog(image,*i.target))seh_calls.push_back(a);
@@ -793,7 +793,7 @@ Graph discover(const Image& image,Address entry,std::size_t budget,bool include_
                         }
                     } else if(operand.type==ZYDIS_OPERAND_TYPE_REGISTER)register_transfers.push_back(a);
                 }
-                edge(a,{},i.flow==Flow::call?"call_indirect":"jump_indirect",i.text);
+                edge(a,{},i.flow==Flow::call?"call_indirect":"jump_indirect",i.format());
                 record_jump_table_candidate(i,false);
             }
         }

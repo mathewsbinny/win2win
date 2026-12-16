@@ -1,8 +1,9 @@
 # Win2Win
 
 New users and continuation agents should start with
-[`docs/quick-start.md`](docs/quick-start.md). It gives the build, evidence,
-iteration, batching, differential-testing, and handoff order of operations.
+[`GOALS.md`](GOALS.md) (formal two-phase mission) and
+[`docs/quick-start.md`](docs/quick-start.md) (build, evidence, iteration,
+batching, differential-testing, and handoff order of operations).
 
 Win2Win is a two-phase reverse-engineering, source-reconstruction, and native-porting
 platform for **PE32/i386 Windows programs** (with *Battlefield: Bad Company 2* as

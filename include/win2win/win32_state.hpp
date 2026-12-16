@@ -15,6 +15,7 @@
 #include <set>
 #include <shared_mutex>
 #include <string_view>
+#include <unordered_map>
 namespace wr {
 inline constexpr U32 guest_handle_protect_flag = 2;
 struct GuestOrdinalNameLess {
@@ -37,8 +38,8 @@ struct Win32State {
         static constexpr U32 slab_size = 65536;
         static constexpr U32 slot_size(std::uint8_t bucket) { return 16u << bucket; }
         U32 maximum{};
-        std::map<U32,U32> blocks;
-        std::map<U32,std::uint8_t> block_buckets;
+        std::unordered_map<U32,U32> blocks;
+        std::unordered_map<U32,std::uint8_t> block_buckets;
         std::array<std::vector<U32>,11> free_lists;
         std::vector<U32> slabs;
     };

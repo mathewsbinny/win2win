@@ -7,6 +7,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -62,19 +63,40 @@ LinkedExport resolve_lifted_export(std::span<const LiftedImage> modules,std::str
 std::vector<LiftedImage> plan_module_images(const Image& primary,
                                             std::span<const std::filesystem::path> paths,bool validate_bindings=true);
 enum class Flow { normal, call, jump, conditional, ret, stop };
+struct InstructionBytes {
+    static constexpr std::size_t max_length = 15;
+    std::array<std::uint8_t, max_length> storage{};
+    std::uint8_t count{};
+
+    std::size_t size() const noexcept { return count; }
+    bool empty() const noexcept { return count == 0; }
+    const std::uint8_t* data() const noexcept { return storage.data(); }
+    const std::uint8_t* begin() const noexcept { return storage.data(); }
+    const std::uint8_t* end() const noexcept { return storage.data() + count; }
+    std::uint8_t operator[](std::size_t index) const noexcept { return storage[index]; }
+    std::uint8_t at(std::size_t index) const {
+        if (index >= count) throw std::out_of_range("instruction byte index out of range");
+        return storage[index];
+    }
+    void assign(const std::uint8_t* first, std::size_t length) {
+        if (length > max_length) throw std::out_of_range("x86 instruction exceeds 15 bytes");
+        count = static_cast<std::uint8_t>(length);
+        for (std::size_t i = 0; i < length; ++i) storage[i] = first[i];
+    }
+    operator std::span<const std::uint8_t>() const noexcept { return {storage.data(), count}; }
+};
 struct Instruction {
     Address address{};
     ZydisDecodedInstruction decoded{};
     std::array<ZydisDecodedOperand,ZYDIS_MAX_OPERAND_COUNT> operands{};
-    std::vector<std::uint8_t> bytes;
-    std::string text;
+    InstructionBytes bytes;
     Flow flow{Flow::normal};
     std::optional<Address> target, absolute_slot;
     Address next() const { return address + decoded.length; }
+    std::string format() const;
 };
 class Decoder {
     ZydisDecoder decoder_{};
-    ZydisFormatter formatter_{};
 public:
     Decoder();
     std::optional<Instruction> decode(std::span<const std::uint8_t> bytes, Address address) const;
