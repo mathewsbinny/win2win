@@ -177,6 +177,17 @@ trial. Shared addresses reproduce without the additional root. Addresses
 unique to a trial identify a difference worth investigating. The
 comparison does not trace a path to the address or change seed admission.
 
+Run a native `verify-indirect-batch` trial with `--audit-flag-branches` to
+trace reachability from recorded entry points after applying the flag and
+adjacent branch witnesses. The report gives separate address lists for
+unliftable instructions and newly open indirect sites excluded by the
+projection. It retains newly open sites at baseline instruction boundaries
+and sites outside the unfiltered projection. A shortest path is sampled
+for up to 64 surviving sites in each category. The sampled entries include
+root and protection status, plus trial incoming edges grouped by whether
+their source instruction existed in the baseline. The raw gate still
+evaluates all recorded boundaries, edges, and open sites.
+
 ## Compare observed API returns by scenario segment
 
 Record sequence bounds on both runs for each independently observed transition

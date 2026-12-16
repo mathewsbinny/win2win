@@ -127,7 +127,7 @@ class Frontend(unittest.TestCase):
     def test_flag_branch_audit_preserves_independent_ingress(self):
         # TEST clears CF, so JB cannot take its edge through this predecessor.
         code = bytes.fromhex('c3').ljust(0x10, b'\xcc') + bytes.fromhex('85c0 7204 c3')
-        image = make_pe(code.ljust(0x18, b'\xcc') + bytes.fromhex('fa c3'))
+        image = make_pe(code.ljust(0x18, b'\xcc') + bytes.fromhex('fa ffe0'))
         seeds = self.path / 'flag-audit-seeds.txt'
         for extra, witnesses, removed in (
             ('', 1, [0x401018]),
@@ -141,10 +141,16 @@ class Frontend(unittest.TestCase):
                 report = json.loads(result.stdout)
                 self.assertFalse(report['accepted'])
                 self.assertEqual(report['unliftable_new_boundaries'], [0x401018])
+                self.assertEqual(report['new_open_sites'], [0x401019])
                 audit = report['flag_branch_audit']
                 self.assertEqual(len(audit['witnesses']), witnesses)
                 self.assertEqual(audit['unsupported_removed_in_projection'], removed)
                 self.assertEqual(audit['reachable_unsupported'], int(bool(extra)))
+                self.assertEqual(audit['open_sites_removed_in_projection'], [] if extra else [0x401019])
+                self.assertEqual(audit['reachable_new_open_sites'], [0x401019] if extra else [])
+                self.assertEqual(audit['reachable_new_open'], int(bool(extra)))
+                self.assertEqual(audit['previously_admitted_new_open_sites'], [])
+                self.assertEqual(audit['new_open_sites_outside_recorded_reach'], [])
                 if extra:
                     entry = int(extra.strip(), 16)
                     transfers = [] if entry == 0x401018 else [
@@ -154,6 +160,18 @@ class Frontend(unittest.TestCase):
                         'pc': 0x401018, 'entry': entry, 'path_edges': len(transfers),
                         'omitted_transfers': 0, 'transfers': transfers,
                     }])
+                    self.assertEqual(audit['residual_open_paths'], [{
+                        'pc': 0x401019, 'entry': entry, 'path_edges': len(transfers) + 1,
+                        'omitted_transfers': 0, 'transfers': transfers,
+                    }])
+                    self.assertEqual([row['pc'] for row in audit['residual_ingress']], [entry])
+                    ingress = audit['residual_ingress'][0]
+                    self.assertTrue(ingress['requested_root'])
+                    self.assertEqual(ingress['baseline_source_edge_count'], 0)
+                    self.assertIsNone(ingress['sample_baseline_source_edge'])
+                else:
+                    self.assertEqual(audit['residual_open_paths'], [])
+                    self.assertEqual(audit['residual_ingress'], [])
                 if witnesses:
                     self.assertEqual(audit['witnesses'][0], {
                         'branch': 0x401012, 'producer': 0x401010, 'flag': 'CF', 'value': 0,
@@ -163,10 +181,10 @@ class Frontend(unittest.TestCase):
     def test_flag_branch_audit_tracks_taken_and_not_taken_ingress(self):
         # JNZ fallthrough makes the following JZ true. A jump into JZ
         # independently of JNZ must keep both outcomes.
-        complement = bytes.fromhex('75 0e 74 08 fa c3').ljust(0x0c, b'\xcc') + b'\xc3'
+        complement = bytes.fromhex('75 0e 74 08 fa ffe0').ljust(0x0c, b'\xcc') + b'\xc3'
         complement = complement.ljust(0x10, b'\xcc') + b'\xc3'
         # A taken JZ makes the next JZ true even at a noncontiguous target.
-        repeat = bytes.fromhex('74 04 c3 cc cc cc 74 04 fa c3 cc cc c3')
+        repeat = bytes.fromhex('74 04 c3 cc cc cc 74 04 fa ffe0 cc c3')
         for body, branch, rejected, taken in ((complement, 0x401012, 0x401014, False),
                                               (repeat, 0x401016, 0x401018, True)):
             for extra in ('', f'{branch:#x}\n'):
@@ -181,6 +199,9 @@ class Frontend(unittest.TestCase):
                     audit = report['flag_branch_audit']
                     self.assertEqual(audit['unsupported_removed_by_condition_witnesses'],
                                      [] if extra else [rejected])
+                    self.assertEqual(report['new_open_sites'], [rejected + 1])
+                    self.assertEqual(audit['open_sites_removed_by_condition_witnesses'],
+                                     [] if extra else [rejected + 1])
                     self.assertEqual(audit['condition_witnesses'], [] if extra else [{
                         'branch': branch, 'predecessor': 0x401010, 'predecessor_taken': taken,
                         'excluded_target': rejected,

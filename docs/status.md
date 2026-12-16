@@ -55,6 +55,17 @@ none of the 585 unliftable boundaries or 313 open sites shared by the
 four archived trials. The seed batch can repeat this comparison with
 `--audit-layout-control` and record exact per-root address differences.
 
+The native branch projection for `0x011460f0` excluded paths to 552 of
+the 585 unliftable boundaries and 259 of the 313 newly open indirect
+sites. Adjacent branch conditions accounted for 195 and 77 of those
+sites, respectively. The report gives shortest recorded paths for all
+33 surviving unliftable boundaries and all 54 surviving open sites.
+Two newly inferred switch targets from the baseline indirect jump at
+`0x01245364` start the shortest recorded paths to 26 of the 33 unliftable
+boundaries. The archived table evidence maps selector values 0 and 9
+to those cases. Whether execution supplies either value remains open.
+The trial gate still rejects the seed with 123 recorded edge losses.
+
 ### Dispatch
 
 The ledger accounts for **79,156 indirect sites**.

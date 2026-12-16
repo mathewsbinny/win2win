@@ -127,10 +127,14 @@ std::optional<unsigned> jcc_condition(const Instruction& instruction) {
 void write_flag_branch_audit(std::ostream& out,const BatchLedger& before,const BatchLedger& after,
                             const Graph& graph,BatchStrings& strings,const std::set<Address>& protected_pcs,
                             const std::set<Address>& roots,std::span<const Address> unsupported,
+                            std::span<const Address> new_open,
                             std::span<const std::string_view> labels) {
     struct Ingress {
         const BatchEdge* sole_edge{};
-        bool multiple{},external{};
+        const BatchEdge* baseline_source_edge{};
+        const BatchEdge* other_outside_edge{};
+        std::size_t baseline_source_count{},other_outside_count{};
+        bool multiple{};
     };
     std::map<Address,Ingress> incoming;
     for(const auto& ins:after.instructions)
@@ -142,7 +146,14 @@ void write_flag_branch_audit(std::ostream& out,const BatchLedger& before,const B
         auto& row=destination->second;
         row.multiple|=row.sole_edge!=nullptr;
         row.sole_edge=&edge;
-        row.external|=!incoming.contains(edge.from);
+        if(incoming.contains(edge.from))continue;
+        if(admitted(before,edge.from)) {
+            if(!row.baseline_source_edge)row.baseline_source_edge=&edge;
+            ++row.baseline_source_count;
+        } else {
+            if(!row.other_outside_edge)row.other_outside_edge=&edge;
+            ++row.other_outside_count;
+        }
     }
 
     const auto fallthrough=intern(strings,"fallthrough");
@@ -157,7 +168,8 @@ void write_flag_branch_audit(std::ostream& out,const BatchLedger& before,const B
     std::map<Address,Witness> witnesses;
     std::set<Address> entries;
     for(const auto& [pc,source]:incoming) {
-        if(source.external || graph.roots.contains(pc) || roots.contains(pc) || protected_pcs.contains(pc)) {
+        if(source.baseline_source_edge || source.other_outside_edge || graph.roots.contains(pc) ||
+           roots.contains(pc) || protected_pcs.contains(pc)) {
             entries.insert(pc);
             continue;
         }
@@ -228,18 +240,32 @@ void write_flag_branch_audit(std::ostream& out,const BatchLedger& before,const B
     const auto flags_only=project(Exclusions::flags);
     PathParents parents;
     const auto projected=project(Exclusions::flags_and_conditions,&parents);
-    std::vector<Address> removed_unsupported,removed_by_conditions;
-    for(const auto pc:unsupported) {
-        if(original.contains(pc) && !projected.contains(pc))removed_unsupported.push_back(pc);
-        if(flags_only.contains(pc) && !projected.contains(pc))removed_by_conditions.push_back(pc);
-    }
+    const auto removed=[&](std::span<const Address> sites,const auto& reached) {
+        std::vector<Address> result;
+        for(const auto pc:sites)
+            if(reached.contains(pc) && !projected.contains(pc))result.push_back(pc);
+        return result;
+    };
     out<<R"(,"flag_branch_audit":{"scope":"projection over recorded trial ingress","reachable_new_before":)"
        <<original.size()<<R"(,"reachable_new_after_flag_witnesses":)"<<flags_only.size()
        <<R"(,"reachable_new_after":)"<<projected.size()
        <<R"(,"unsupported_removed_in_projection":)";
-    addresses(out,removed_unsupported);
+    addresses(out,removed(unsupported,original));
     out<<R"(,"unsupported_removed_by_condition_witnesses":)";
-    addresses(out,removed_by_conditions);
+    addresses(out,removed(unsupported,flags_only));
+    out<<R"(,"open_sites_removed_in_projection":)";
+    addresses(out,removed(new_open,original));
+    out<<R"(,"open_sites_removed_by_condition_witnesses":)";
+    addresses(out,removed(new_open,flags_only));
+    std::vector<Address> previously_admitted_open,open_outside_recorded_reach;
+    for(const auto pc:new_open) {
+        if(admitted(before,pc))previously_admitted_open.push_back(pc);
+        else if(!original.contains(pc))open_outside_recorded_reach.push_back(pc);
+    }
+    out<<R"(,"previously_admitted_new_open_sites":)";
+    addresses(out,previously_admitted_open);
+    out<<R"(,"new_open_sites_outside_recorded_reach":)";
+    addresses(out,open_outside_recorded_reach);
     out<<R"(,"witnesses":[)";
     bool first=true;
     for(const auto& [pc,witness]:witnesses) {
@@ -260,40 +286,79 @@ void write_flag_branch_audit(std::ostream& out,const BatchLedger& before,const B
            <<R"(,"excluded_target":)"<<witness.rejected_target<<'}';
     }
 
-    // Record one shortest path per reachable unsupported site. Keep the
+    // Record one shortest path per sampled reachable site. Keep the
     // transfers nearest each site if the full path exceeds the report bound.
     constexpr std::size_t max_paths=64,max_transfers=128;
-    std::size_t reachable_unsupported=0;
+    std::set<Address> sampled_entries;
+    const auto write_paths=[&](std::span<const Address> sites) {
+        std::size_t reachable=0;
+        for(const auto pc:sites) {
+            if(!projected.contains(pc))continue;
+            if(reachable++>=max_paths)continue;
+            if(reachable>1)out<<',';
+            Address entry=pc;
+            std::size_t path_edges=0,omitted=0;
+            std::vector<const BatchEdge*> transfers;
+            for(auto parent=parents.find(entry);parent!=parents.end();parent=parents.find(entry)) {
+                const auto* edge=parent->second;
+                entry=edge->from;
+                ++path_edges;
+                if(edge->kind==fallthrough)continue;
+                if(transfers.size()<max_transfers)transfers.push_back(edge);
+                else ++omitted;
+            }
+            sampled_entries.insert(entry);
+            out<<R"({"pc":)"<<pc<<R"(,"entry":)"<<entry<<R"(,"path_edges":)"<<path_edges
+               <<R"(,"omitted_transfers":)"<<omitted<<R"(,"transfers":[)";
+            bool first_transfer=true;
+            for(auto it=transfers.rbegin();it!=transfers.rend();++it) {
+                if(!first_transfer)out<<',';
+                first_transfer=false;
+                const auto& edge=**it;
+                out<<R"({"from":)"<<edge.from<<R"(,"to":)"<<*edge.to
+                   <<R"(,"kind":)"<<quote(std::string(labels[edge.kind]))<<'}';
+            }
+            out<<"]}";
+        }
+        return reachable;
+    };
     out<<R"(],"residual_paths":[)";
-    for(const auto pc:unsupported) {
-        if(!projected.contains(pc))continue;
-        if(reachable_unsupported++>=max_paths)continue;
-        if(reachable_unsupported>1)out<<',';
-        Address entry=pc;
-        std::size_t path_edges=0,omitted=0;
-        std::vector<const BatchEdge*> transfers;
-        for(auto parent=parents.find(entry);parent!=parents.end();parent=parents.find(entry)) {
-            const auto* edge=parent->second;
-            entry=edge->from;
-            ++path_edges;
-            if(edge->kind==fallthrough)continue;
-            if(transfers.size()<max_transfers)transfers.push_back(edge);
-            else ++omitted;
-        }
-        out<<R"({"pc":)"<<pc<<R"(,"entry":)"<<entry<<R"(,"path_edges":)"<<path_edges
-           <<R"(,"omitted_transfers":)"<<omitted<<R"(,"transfers":[)";
-        bool first_transfer=true;
-        for(auto it=transfers.rbegin();it!=transfers.rend();++it) {
-            if(!first_transfer)out<<',';
-            first_transfer=false;
-            const auto& edge=**it;
-            out<<R"({"from":)"<<edge.from<<R"(,"to":)"<<*edge.to
-               <<R"(,"kind":)"<<quote(std::string(labels[edge.kind]))<<'}';
-        }
-        out<<"]}";
-    }
+    const auto reachable_unsupported=write_paths(unsupported);
     out<<R"(],"reachable_unsupported":)"<<reachable_unsupported
-       <<R"(,"residual_paths_truncated":)"<<(reachable_unsupported>max_paths?"true":"false")<<'}';
+       <<R"(,"residual_paths_truncated":)"<<(reachable_unsupported>max_paths?"true":"false")
+       <<R"(,"residual_open_paths":[)";
+    const auto reachable_open=write_paths(new_open);
+    out<<R"(],"reachable_new_open":)"<<reachable_open
+       <<R"(,"residual_open_paths_truncated":)"<<(reachable_open>max_paths?"true":"false")
+       <<R"(,"reachable_new_open_sites":)";
+    std::vector<Address> reachable_open_sites;
+    for(const auto pc:new_open)
+        if(projected.contains(pc))reachable_open_sites.push_back(pc);
+    addresses(out,reachable_open_sites);
+    const auto write_predecessor=[&](const BatchEdge* edge) {
+        if(!edge)out<<"null";
+        else out<<R"({"from":)"<<edge->from
+                <<R"(,"kind":)"<<quote(std::string(labels[edge->kind]))<<'}';
+    };
+    out<<R"(,"residual_ingress":[)";
+    first=true;
+    for(const auto pc:sampled_entries) {
+        if(!first)out<<',';
+        first=false;
+        const auto& source=incoming.at(pc);
+        out<<R"({"pc":)"<<pc<<R"(,"requested_root":)"<<(roots.contains(pc)?"true":"false")
+           <<R"(,"graph_root":)"<<(graph.roots.contains(pc)?"true":"false")
+           <<R"(,"protected_pc":)"<<(protected_pcs.contains(pc)?"true":"false")
+           <<R"(,"function_candidate":)"<<(graph.function_candidates.contains(pc)?"true":"false")
+           <<R"(,"baseline_source_edge_count":)"<<source.baseline_source_count
+           <<R"(,"other_outside_edge_count":)"<<source.other_outside_count
+           <<R"(,"sample_baseline_source_edge":)";
+        write_predecessor(source.baseline_source_edge);
+        out<<R"(,"sample_other_outside_edge":)";
+        write_predecessor(source.other_outside_edge);
+        out<<'}';
+    }
+    out<<"]}";
 }
 }
 
@@ -531,7 +596,7 @@ BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& t
         out<<']';
     }
     if(audit_flag_branches)
-        write_flag_branch_audit(out,before,after,trial,strings,protected_pcs,requested_roots,unsupported,labels);
+        write_flag_branch_audit(out,before,after,trial,strings,protected_pcs,requested_roots,unsupported,new_open,labels);
     out<<"}\n";
     return {accepted,out.str()};
 }
