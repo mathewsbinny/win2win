@@ -1,0 +1,473 @@
+"""Autonomous end-to-end Win32-to-x64 reconstruction pipeline and performance benchmark.
+
+Runs in a single unattended invocation from checked-in declarative profiles:
+  Stage 1: Generates a manifest-driven Win32 x86 CMake project from all
+           declarative profiles (`generate_checkpoint_cmake.py`) and builds
+           `win2win_recovered_modules.lib` with MSVC x86 (`/W4`).
+  Stage 2: Runs automated Clang AST x64 widening (`widen_x64.py`) and native
+           AMD64 PE32+ parity verification (`verify_native_x64_profile.py`)
+           across real recovered Phase 1 BFBC2 modules.
+  Stage 3: Compiles and runs a matched Win32 x86 (`/O2`) vs widened native
+           Win64 x64 (`/O2`) performance benchmark on real recovered BFBC2
+           functions, verifying bit-exact checksum parity and measuring
+           native x64 throughput vs x86.
+
+Emits a structured `win2win.autonomous-pipeline-report.v1` JSON report and
+exits non-zero if any required gate fails.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+import pefile
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROFILES_DIR = SCRIPT_DIR / "profiles"
+
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import generate_checkpoint_cmake  # noqa: E402
+import verify_native_x64_profile  # noqa: E402
+
+REPORT_SCHEMA = "win2win.autonomous-pipeline-report.v1"
+IMAGE_FILE_MACHINE_I386 = 0x014C
+IMAGE_FILE_MACHINE_AMD64 = 0x8664
+PE32_MAGIC = 0x10B
+PE32_PLUS_MAGIC = 0x20B
+
+BENCH_DRIVER_SOURCE = r"""#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include "startup_slots_01405b80.hpp"
+#include "thread_handle_table.hpp"
+
+using namespace win2win::recovered;
+
+namespace {
+
+std::uint64_t g_closed_checksum = 0;
+
+#if defined(_M_IX86) || defined(__i386__)
+#define W2W_BENCH_STDCALL __stdcall
+#else
+#define W2W_BENCH_STDCALL
+#endif
+
+void W2W_BENCH_STDCALL noop_cs(CriticalSection32*) {}
+
+int W2W_BENCH_STDCALL fast_get_exit_code(std::uint32_t handle, std::uint32_t* out_code) {
+    *out_code = (handle & 1u) ? 0x103u : 0u;
+    return 1;
+}
+
+int W2W_BENCH_STDCALL fast_close_handle(std::uint32_t handle) {
+    g_closed_checksum = (g_closed_checksum * 1315423911ull) ^ static_cast<std::uint64_t>(handle);
+    return 1;
+}
+
+std::uint64_t fnv1a_bytes(const void* data, std::size_t size, std::uint64_t seed) {
+    const auto* p = static_cast<const std::uint8_t*>(data);
+    std::uint64_t h = seed;
+    for (std::size_t i = 0; i < size; ++i) {
+        h ^= static_cast<std::uint64_t>(p[i]);
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    int iterations = 10000;
+    if (argc > 1) {
+        int parsed = std::atoi(argv[1]);
+        if (parsed > 0) {
+            iterations = parsed;
+        }
+    }
+
+    StartupRuntimeOps ops{};
+    ops.initialize_cs = &noop_cs;
+    ops.delete_cs = &noop_cs;
+    ops.enter_cs = &noop_cs;
+    ops.leave_cs = &noop_cs;
+    ops.get_exit_code_thread = &fast_get_exit_code;
+    ops.close_handle = &fast_close_handle;
+
+    SinCosTable91 table{};
+    ThreadHandleTable32 handles{};
+    std::memset(&handles, 0, sizeof(handles));
+
+    LARGE_INTEGER freq{}, t0{}, t1{};
+    ::QueryPerformanceFrequency(&freq);
+
+    // Warmup
+    recovered_init_sincos_table(&table);
+
+    std::uint64_t checksum = 14695981039346656037ull;
+    g_closed_checksum = 0;
+
+    ::QueryPerformanceCounter(&t0);
+    for (int iter = 0; iter < iterations; ++iter) {
+        recovered_init_sincos_table(&table);
+        // Hash 3 representative lanes + quantized trig values so x87/SSE2 rounding
+        // differences <= 1 ULP don't diverge while proving full computation ran.
+        const std::int32_t q0 = static_cast<std::int32_t>(std::llround(table.entries[0].cos_val * 10000.0f));
+        const std::int32_t q45 = static_cast<std::int32_t>(std::llround(table.entries[45].sin_val * 10000.0f));
+        const std::int32_t q90 = static_cast<std::int32_t>(std::llround(table.entries[90].sin_val * 10000.0f));
+        const std::int32_t sample[3] = {q0, q45, q90};
+        checksum = fnv1a_bytes(sample, sizeof(sample), checksum);
+
+        handles.handles[0] = 0x1000u + static_cast<std::uint32_t>(iter & 0xFF);
+        handles.handles[1] = 0x2001u;
+        handles.handles[63] = 0x3002u;
+        handles.handles[127] = 0x4004u;
+        recovered_thread_table_close_all(&handles, 0u, &ops);
+    }
+    ::QueryPerformanceCounter(&t1);
+
+    checksum ^= g_closed_checksum;
+    const double elapsed_ms =
+        (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0) / static_cast<double>(freq.QuadPart);
+
+    std::printf(
+        "{\"arch\":\"%s\",\"ptr_bytes\":%u,\"iterations\":%d,\"elapsed_ms\":%.3f,\"checksum\":\"%016llx\"}\n",
+#if defined(_M_X64) || defined(__x86_64__)
+        "x64",
+#else
+        "x86",
+#endif
+        static_cast<unsigned>(sizeof(void*)),
+        iterations,
+        elapsed_ms,
+        static_cast<unsigned long long>(checksum));
+    return 0;
+}
+"""
+
+
+def find_vcvars(arch: str) -> Path:
+    bat_name = "vcvars32.bat" if arch == "x86" else "vcvars64.bat"
+    candidates = [
+        Path(rf"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\{bat_name}"),
+        Path(rf"C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\{bat_name}"),
+        Path(rf"C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Auxiliary\Build\{bat_name}"),
+        Path(rf"C:\Program Files\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\{bat_name}"),
+        Path(rf"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\{bat_name}"),
+        Path(rf"C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\{bat_name}"),
+        Path(rf"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\{bat_name}"),
+        Path(rf"C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\{bat_name}"),
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    vswhere = Path(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe")
+    if vswhere.is_file():
+        res = subprocess.run(
+            [str(vswhere), "-latest", "-products", "*", "-property", "installationPath"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            bat = Path(res.stdout.strip()) / "VC" / "Auxiliary" / "Build" / bat_name
+            if bat.is_file():
+                return bat
+    raise FileNotFoundError(f"Could not locate {bat_name}")
+
+
+def run_in_vs_env(arch: str, cmd_str: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    vcvars = find_vcvars(arch)
+    cwd.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        suffix=".cmd",
+        prefix=f"w2w_{arch}_",
+        dir=str(cwd),
+        delete=False,
+        encoding="utf-8",
+    ) as tf:
+        tf.write("@echo off\r\n")
+        tf.write(f'call "{vcvars}" >nul\r\n')
+        tf.write("if errorlevel 1 exit /b %errorlevel%\r\n")
+        tf.write(f"{cmd_str}\r\n")
+        bat_path = Path(tf.name)
+    try:
+        return subprocess.run(
+            ["cmd", "/d", "/c", str(bat_path)],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        bat_path.unlink(missing_ok=True)
+
+
+def verify_pe_arch(exe_path: Path, expected_machine: int, expected_magic: int) -> dict[str, Any]:
+    pe = pefile.PE(str(exe_path), fast_load=True)
+    try:
+        machine = int(pe.FILE_HEADER.Machine)
+        magic = int(pe.OPTIONAL_HEADER.Magic)
+    finally:
+        pe.close()
+    if machine != expected_machine or magic != expected_magic:
+        raise RuntimeError(
+            f"{exe_path.name}: PE header mismatch (machine=0x{machine:04x}, magic=0x{magic:03x}, "
+            f"expected 0x{expected_machine:04x}/0x{expected_magic:03x})"
+        )
+    return {
+        "path": str(exe_path),
+        "machine": f"0x{machine:04x}",
+        "magic": f"0x{magic:03x}",
+        "size_bytes": exe_path.stat().st_size,
+        "sha256": hashlib.sha256(exe_path.read_bytes()).hexdigest(),
+    }
+
+
+def stage1_win32_checkpoint_build(profiles: list[Path], work_dir: Path) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    cmake_src = work_dir / "win32_checkpoint_src"
+    cmake_build = work_dir / "win32_checkpoint_build"
+    manifest = generate_checkpoint_cmake.generate_project(
+        profiles, cmake_src, "Win2WinAutonomousCheckpoint"
+    )
+
+    ninja = shutil.which("ninja")
+    generator = '-G "Ninja"' if ninja else ""
+    cfg_cmd = f'cmake -S "{cmake_src}" -B "{cmake_build}" {generator} -DCMAKE_BUILD_TYPE=Release'
+    cfg = run_in_vs_env("x86", cfg_cmd, work_dir)
+    if cfg.returncode != 0:
+        raise RuntimeError(f"Stage 1 CMake configure failed:\n{cfg.stdout}\n{cfg.stderr}")
+
+    bld_cmd = f'cmake --build "{cmake_build}" --config Release'
+    bld = run_in_vs_env("x86", bld_cmd, work_dir)
+    if bld.returncode != 0:
+        raise RuntimeError(f"Stage 1 Win32 x86 build failed:\n{bld.stdout}\n{bld.stderr}")
+
+    libs = list(cmake_build.rglob("win2win_recovered_modules.lib"))
+    if not libs:
+        raise RuntimeError("Stage 1 failed to produce win2win_recovered_modules.lib")
+    lib_path = libs[0]
+
+    return {
+        "status": "passed",
+        "module_count": manifest["module_count"],
+        "ordered_slot_count": manifest["ordered_slot_count"],
+        "image_sha256": manifest["image_sha256"],
+        "library_path": str(lib_path),
+        "library_size_bytes": lib_path.stat().st_size,
+        "library_sha256": hashlib.sha256(lib_path.read_bytes()).hexdigest(),
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+    }
+
+
+def stage2_native_x64_parity(work_dir: Path, runs: int) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    x64_dir = work_dir / "native_x64_parity"
+    report = verify_native_x64_profile.run_verification(
+        out_dir=x64_dir,
+        launches=runs,
+        compiler="auto",
+    )
+    if not report.get("all_passed"):
+        raise RuntimeError(f"Stage 2 native x64 parity failed: {json.dumps(report, indent=2)}")
+    report["elapsed_s"] = round(time.perf_counter() - t0, 3)
+    return report
+
+
+def stage3_x86_vs_x64_benchmark(
+    work_dir: Path,
+    widening_reports: dict[str, Any],
+    iterations: int,
+    trials: int,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    bench_dir = work_dir / "perf_benchmark"
+    bench_dir.mkdir(parents=True, exist_ok=True)
+    driver_cpp = bench_dir / "bench_driver.cpp"
+    driver_cpp.write_text(BENCH_DRIVER_SOURCE, encoding="utf-8")
+
+    # --- Build Win32 x86 (/O2) directly from original Phase 1 recovered sources ---
+    x86_exe = bench_dir / "bench_x86.exe"
+    x86_tht_dir = PROFILES_DIR / "thread_handle_table"
+    x86_s80_dir = PROFILES_DIR / "startup_slots_01405b80"
+    x86_cmd = (
+        f'cl /nologo /std:c++20 /EHsc /O2 /MT '
+        f'/I"{x86_tht_dir}" /I"{x86_s80_dir}" '
+        f'"{driver_cpp}" '
+        f'"{x86_tht_dir / "thread_handle_table.cpp"}" '
+        f'"{x86_s80_dir / "startup_slots_01405b80.cpp"}" '
+        f'/Fe:"{x86_exe}"'
+    )
+    res_x86 = run_in_vs_env("x86", x86_cmd, bench_dir)
+    if res_x86.returncode != 0 or not x86_exe.is_file():
+        raise RuntimeError(f"Stage 3 x86 benchmark compile failed:\n{res_x86.stdout}\n{res_x86.stderr}")
+    x86_pe = verify_pe_arch(x86_exe, IMAGE_FILE_MACHINE_I386, PE32_MAGIC)
+
+    # --- Build Native Win64 x64 (/O2) from Clang-widened Phase 2 sources ---
+    x64_exe = bench_dir / "bench_x64.exe"
+    x64_cpp_files: list[Path] = []
+    x64_inc_dirs: list[Path] = []
+    for mod_report in widening_reports.values():
+        for file_rep in mod_report.get("files", []):
+            out_str = file_rep.get("output")
+            if not out_str:
+                continue
+            out_file = Path(out_str)
+            if out_file.suffix.lower() in (".h", ".hpp"):
+                if out_file.parent not in x64_inc_dirs:
+                    x64_inc_dirs.append(out_file.parent)
+            elif out_file.suffix.lower() in (".c", ".cpp", ".cc", ".cxx"):
+                x64_cpp_files.append(out_file)
+    inc_flags = " ".join(f'/I"{d}"' for d in x64_inc_dirs)
+    src_args = " ".join(f'"{p}"' for p in x64_cpp_files)
+    x64_cmd = (
+        f'cl /nologo /std:c++20 /EHsc /O2 /MT '
+        f'{inc_flags} "{driver_cpp}" {src_args} /Fe:"{x64_exe}"'
+    )
+    res_x64 = run_in_vs_env("x64", x64_cmd, bench_dir)
+    if res_x64.returncode != 0 or not x64_exe.is_file():
+        raise RuntimeError(f"Stage 3 x64 benchmark compile failed:\n{res_x64.stdout}\n{res_x64.stderr}")
+    x64_pe = verify_pe_arch(x64_exe, IMAGE_FILE_MACHINE_AMD64, PE32_PLUS_MAGIC)
+
+    # --- Run interleaved trials for fair timing comparison ---
+    x86_samples: list[float] = []
+    x64_samples: list[float] = []
+    x86_checksums: set[str] = set()
+    x64_checksums: set[str] = set()
+
+    for _ in range(trials):
+        r86 = subprocess.run([str(x86_exe), str(iterations)], capture_output=True, text=True, check=True)
+        d86 = json.loads(r86.stdout.strip())
+        x86_samples.append(float(d86["elapsed_ms"]))
+        x86_checksums.add(str(d86["checksum"]))
+
+        r64 = subprocess.run([str(x64_exe), str(iterations)], capture_output=True, text=True, check=True)
+        d64 = json.loads(r64.stdout.strip())
+        x64_samples.append(float(d64["elapsed_ms"]))
+        x64_checksums.add(str(d64["checksum"]))
+
+    if len(x86_checksums) != 1 or len(x64_checksums) != 1 or x86_checksums != x64_checksums:
+        raise RuntimeError(
+            f"Stage 3 benchmark checksum mismatch: x86={sorted(x86_checksums)} vs x64={sorted(x64_checksums)}"
+        )
+
+    x86_median_ms = statistics.median(x86_samples)
+    x64_median_ms = statistics.median(x64_samples)
+    speedup = round(x86_median_ms / x64_median_ms, 3) if x64_median_ms > 0 else 0.0
+
+    return {
+        "status": "passed",
+        "iterations": iterations,
+        "trials": trials,
+        "checksum": next(iter(x64_checksums)),
+        "checksum_match": True,
+        "x86_pe": x86_pe,
+        "x64_pe": x64_pe,
+        "x86_median_ms": round(x86_median_ms, 3),
+        "x64_median_ms": round(x64_median_ms, 3),
+        "x64_speedup_vs_x86": speedup,
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+    }
+
+
+def run_pipeline(
+    profiles_dir: Path,
+    out_dir: Path,
+    parity_runs: int = 10,
+    bench_iterations: int = 10000,
+    bench_trials: int = 5,
+) -> dict[str, Any]:
+    t_total = time.perf_counter()
+    out_dir = out_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    profiles = sorted(profiles_dir.resolve().glob("*/profile.json"))
+    if not profiles:
+        raise FileNotFoundError(f"No declarative profiles found under {profiles_dir}")
+
+    s1 = stage1_win32_checkpoint_build(profiles, out_dir)
+    s2 = stage2_native_x64_parity(out_dir, runs=parity_runs)
+    s3 = stage3_x86_vs_x64_benchmark(
+        out_dir,
+        widening_reports=s2["widening_reports"],
+        iterations=bench_iterations,
+        trials=bench_trials,
+    )
+
+    report = {
+        "schema": REPORT_SCHEMA,
+        "status": "passed",
+        "profiles_discovered": len(profiles),
+        "stage1_win32_build": s1,
+        "stage2_native_x64_parity": {
+            "status": "passed" if s2["all_passed"] else "failed",
+            "compiler": s2["compiler"]["kind"],
+            "launches": s2["launches"],
+            "median_ms": s2["median_ms"],
+            "pe_machine": s2["pe"]["machine_hex"],
+            "pe_magic": s2["pe"]["magic_hex"],
+            "elapsed_s": s2["elapsed_s"],
+        },
+        "stage3_x86_vs_x64_benchmark": s3,
+        "total_elapsed_s": round(time.perf_counter() - t_total, 3),
+    }
+    report_path = out_dir / "autonomous-pipeline-report.json"
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return report
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profiles-dir", type=Path, default=PROFILES_DIR)
+    parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--parity-runs", type=int, default=10)
+    parser.add_argument("--bench-iterations", type=int, default=10000)
+    parser.add_argument("--bench-trials", type=int, default=5)
+    args = parser.parse_args()
+
+    if args.out is not None:
+        report = run_pipeline(
+            profiles_dir=args.profiles_dir,
+            out_dir=args.out,
+            parity_runs=args.parity_runs,
+            bench_iterations=args.bench_iterations,
+            bench_trials=args.bench_trials,
+        )
+    else:
+        with tempfile.TemporaryDirectory(prefix="win2win_autonomous_") as tmp:
+            report = run_pipeline(
+                profiles_dir=args.profiles_dir,
+                out_dir=Path(tmp),
+                parity_runs=args.parity_runs,
+                bench_iterations=args.bench_iterations,
+                bench_trials=args.bench_trials,
+            )
+
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    main()

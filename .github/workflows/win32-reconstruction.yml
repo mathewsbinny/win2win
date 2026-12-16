@@ -123,6 +123,8 @@ jobs:
         run: python -B tools/source-reconstruction/hybrid_loader/verify_hybrid_loader.py --out build/win32-hybrid-loader
       - name: Verify Stage S2 suspended-process hybrid launcher
         run: python -B tools/source-reconstruction/hybrid_loader/verify_hybrid_launcher.py --out build/win32-hybrid-launcher
+      - name: Verify Stage S2 end-to-end launcher + bfbc2_hybrid.dll integration
+        run: python -B tools/source-reconstruction/hybrid_loader/verify_hybrid_end_to_end.py --out build/win32-hybrid-e2e
       - name: Verify Stage S2 BFBC2 hybrid DLL isolation and self-test
         run: python -B tools/source-reconstruction/hybrid_loader/verify_bfbc2_hybrid_dll.py --out build/win32-bfbc2-hybrid-dll
       - name: Verify declarative profile runner primitives
@@ -140,6 +142,8 @@ jobs:
           arch: x64
       - name: Verify Stage S5 end-to-end native x64 compilation and parity
         run: python -B tests/test_native_x64_profile.py -v
+      - name: Verify autonomous Win32-to-x64 pipeline and performance benchmark
+        run: python -B tests/test_autonomous_pipeline.py -v
       - name: Compare the original, Win32 rebuild, and compatibility x64
         run: >-
           python -B tools/source-reconstruction/verify_three_way_object.py

@@ -5,6 +5,7 @@ from __future__ import annotations
 from hashlib import sha256
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -321,6 +322,230 @@ class TestPlanFromCfg(unittest.TestCase):
                 counted_functions += mod["function_count"]
 
             self.assertEqual(counted_functions, 150)
+
+    @staticmethod
+    def _build_synthetic_pe32() -> bytes:
+        """Synthesize a minimal valid Win32 PE32/i386 executable with MSVC RTTI + call rel32."""
+        image_base = 0x00400000
+        file_align = 0x200
+        sec_align = 0x1000
+
+        # .text (RVA 0x1000, VA 0x00401000, size 0x200)
+        text = bytearray(b"\xCC" * file_align)
+        # Vtable methods for fb::SyntheticActor (0x00401000, 0x00401010)
+        text[0x00:0x04] = b"\x55\x8B\xEC\xC3"
+        text[0x10:0x13] = b"\x33\xC0\xC3"
+        # Vtable methods for Game::SyntheticItem (0x00401020, 0x00401030)
+        text[0x20:0x24] = b"\x55\x8B\xEC\xC3"
+        text[0x30:0x36] = b"\xB8\x01\x00\x00\x00\xC3"
+        # Caller stub at 0x00401040 invoking free functions at 0x00401080 and 0x004010A0
+        rel_a = 0x00401080 - (0x00401040 + 5)
+        rel_b = 0x004010A0 - (0x00401045 + 5)
+        text[0x40:0x4B] = b"\xE8" + struct.pack("<i", rel_a) + b"\xE8" + struct.pack("<i", rel_b) + b"\xC3"
+        # Free functions at 0x00401080 and 0x004010A0
+        text[0x80:0x84] = b"\x55\x8B\xEC\xC3"
+        text[0xA0:0xA4] = b"\x55\x8B\xEC\xC3"
+
+        # .data (RVA 0x3000, VA 0x00403000, size 0x200): MSVC TypeDescriptors
+        data = bytearray(file_align)
+        # TypeDescriptor #1 at 0x00403000
+        td1_name = b".?AVSyntheticActor@fb@@\x00"
+        struct.pack_into("<II", data, 0x00, 0x00402000, 0)
+        data[0x08 : 0x08 + len(td1_name)] = td1_name
+        # TypeDescriptor #2 at 0x00403040
+        td2_name = b".?AUSyntheticItem@Game@@\x00"
+        struct.pack_into("<II", data, 0x40, 0x00402000, 0)
+        data[0x48 : 0x48 + len(td2_name)] = td2_name
+
+        # .rdata (RVA 0x2000, VA 0x00402000, size 0x200): CHD + COLs + vtables
+        rdata = bytearray(file_align)
+        chd_va = 0x00402000  # 16-byte dummy RTTIClassHierarchyDescriptor at offset 0x00
+        # COL #1 at 0x00402020 -> TD #1 (0x00403000)
+        struct.pack_into("<IIIII", rdata, 0x20, 0, 0, 0, 0x00403000, chd_va)
+        # COL #2 at 0x00402040 -> TD #2 (0x00403040)
+        struct.pack_into("<IIIII", rdata, 0x40, 0, 0, 0, 0x00403040, chd_va)
+        # Vtable #1: meta-pointer at 0x00402100 -> COL #1, vtable starts at 0x00402104
+        struct.pack_into("<IIII", rdata, 0x100, 0x00402020, 0x00401000, 0x00401010, 0)
+        # Vtable #2: meta-pointer at 0x00402120 -> COL #2, vtable starts at 0x00402124
+        struct.pack_into("<IIII", rdata, 0x120, 0x00402040, 0x00401020, 0x00401030, 0)
+
+        # Build PE headers (total size = 0x200)
+        dos = bytearray(0x80)
+        dos[0:2] = b"MZ"
+        struct.pack_into("<I", dos, 0x3C, 0x80)  # e_lfanew
+
+        pe_sig = b"PE\x00\x00"
+        coff = struct.pack(
+            "<HHIIIHH",
+            0x014C,  # Machine: i386
+            3,       # NumberOfSections
+            0,       # TimeDateStamp
+            0,       # PointerToSymbolTable
+            0,       # NumberOfSymbols
+            0xE0,    # SizeOfOptionalHeader
+            0x0102,  # Characteristics: EXECUTABLE_IMAGE | 32BIT_MACHINE
+        )
+        opt = struct.pack(
+            "<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII",
+            0x010B,       # Magic: PE32
+            14, 0,        # Major/MinorLinkerVersion
+            file_align,   # SizeOfCode
+            file_align * 2,  # SizeOfInitializedData
+            0,            # SizeOfUninitializedData
+            0x1000,       # AddressOfEntryPoint
+            0x1000,       # BaseOfCode
+            0x2000,       # BaseOfData
+            image_base,   # ImageBase
+            sec_align,    # SectionAlignment
+            file_align,   # FileAlignment
+            6, 0,         # Major/MinorOSVersion
+            0, 0,         # Major/MinorImageVersion
+            6, 0,         # Major/MinorSubsystemVersion
+            0,            # Win32VersionValue
+            0x4000,       # SizeOfImage
+            file_align,   # SizeOfHeaders
+            0,            # CheckSum
+            3,            # Subsystem: CUI
+            0,            # DllCharacteristics
+            0x100000, 0x1000,  # Stack reserve/commit
+            0x100000, 0x1000,  # Heap reserve/commit
+            0,            # LoaderFlags
+            16,           # NumberOfRvaAndSizes
+        ) + (b"\x00" * (16 * 8))
+
+        def section_hdr(name: bytes, vsize: int, rva: int, raw_size: int, raw_ptr: int, chars: int) -> bytes:
+            return struct.pack(
+                "<8sIIIIIIHHI",
+                name.ljust(8, b"\x00")[:8],
+                vsize,
+                rva,
+                raw_size,
+                raw_ptr,
+                0, 0, 0, 0,
+                chars,
+            )
+
+        sec_headers = (
+            section_hdr(b".text", file_align, 0x1000, file_align, 0x200, 0x60000020)
+            + section_hdr(b".rdata", file_align, 0x2000, file_align, 0x400, 0x40000040)
+            + section_hdr(b".data", file_align, 0x3000, file_align, 0x600, 0xC0000040)
+        )
+
+        headers = bytearray(dos + pe_sig + coff + opt + sec_headers)
+        assert len(headers) <= file_align
+        headers.extend(b"\x00" * (file_align - len(headers)))
+        return bytes(headers + text + rdata + data)
+
+    def test_pe_mode_extracts_rtti_vtables_and_direct_calls(self) -> None:
+        pe_bytes = self._build_synthetic_pe32()
+        expected_sha = sha256(pe_bytes).hexdigest()
+        script_path = SRC_RECON_DIR / "plan_from_cfg.py"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_file = tmp_path / "synthetic.exe"
+            pe_file.write_bytes(pe_bytes)
+            out_dir = tmp_path / "plans"
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(script_path),
+                    "--pe",
+                    str(pe_file),
+                    "--out",
+                    str(out_dir),
+                    "--emit-headers",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
+
+            summary = json.loads((out_dir / "plan-index.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["schema"], "win2win.module-plan-index.v1")
+            self.assertEqual(summary["image_sha256"], expected_sha)
+            self.assertEqual(summary["module_count"], 3)
+            self.assertEqual(summary["total_functions"], 6)
+
+            by_module = {}
+            for mod in summary["modules"]:
+                loaded = json.loads((out_dir / mod["plan_file"]).read_text(encoding="utf-8"))
+                recover_module.validate_plan(loaded)
+                by_module[loaded["module"]] = loaded
+                header_text = (out_dir / mod["header_file"]).read_text(encoding="utf-8")
+                self.assertEqual(header_text, recover_module.generate_header(loaded))
+
+            self.assertIn("fb_SyntheticActor", by_module)
+            self.assertIn("Game_SyntheticItem", by_module)
+
+            actor_plan = by_module["fb_SyntheticActor"]
+            self.assertEqual([fn["entry"] for fn in actor_plan["functions"]], [0x00401000, 0x00401010])
+            self.assertEqual(actor_plan["vtable_symbols"][0]["address"], 0x00402104)
+            for fn in actor_plan["functions"]:
+                self.assertEqual(fn["calling_convention"], "__thiscall")
+
+            item_plan = by_module["Game_SyntheticItem"]
+            self.assertEqual([fn["entry"] for fn in item_plan["functions"]], [0x00401020, 0x00401030])
+            self.assertEqual(item_plan["vtable_symbols"][0]["address"], 0x00402124)
+
+            free_mods = [p for name, p in by_module.items() if name.startswith("free_")]
+            self.assertEqual(len(free_mods), 1)
+            self.assertEqual([fn["entry"] for fn in free_mods[0]["functions"]], [0x00401080, 0x004010A0])
+            for fn in free_mods[0]["functions"]:
+                self.assertEqual(fn["calling_convention"], "__cdecl")
+
+    def test_pe_mode_max_functions_address_window_and_rtti_merge(self) -> None:
+        pe_bytes = self._build_synthetic_pe32()
+        expected_sha = sha256(pe_bytes).hexdigest()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_file = tmp_path / "synthetic.exe"
+            pe_file.write_bytes(pe_bytes)
+
+            # 1. --max-functions caps total extracted functions
+            capped_idx = plan_from_cfg.extract_pe_index(pe_file, max_functions=3)
+            plans_capped, summary_capped = plan_from_cfg.generate_plans(capped_idx)
+            self.assertEqual(summary_capped["total_functions"], 3)
+            for plan in plans_capped:
+                recover_module.validate_plan(plan)
+
+            # 2. --address-window restricts extraction to [0x00401000, 0x00401020)
+            win = plan_from_cfg.parse_address_window("0x00401000:0x00401020")
+            win_idx = plan_from_cfg.extract_pe_index(pe_file, address_window=win)
+            plans_win, summary_win = plan_from_cfg.generate_plans(win_idx)
+            self.assertEqual(summary_win["module_count"], 1)
+            self.assertEqual(summary_win["total_functions"], 2)
+            self.assertEqual(plans_win[0]["module"], "fb_SyntheticActor")
+            recover_module.validate_plan(plans_win[0])
+
+            # 3. Combining --pe with external --rtti struct_layouts enriches struct declaration
+            external_rtti = {
+                "schema": "win2win.semantic-rtti.v1",
+                "image_sha256": expected_sha,
+                "vtables": [],
+                "struct_layouts": [
+                    {
+                        "class_name": "fb::SyntheticActor",
+                        "size": 0x10,
+                        "alignment": 4,
+                        "fields": [
+                            {"name": "health", "type": "float", "offset": 0x04},
+                            {"name": "flags", "type": "uint32_t", "offset": 0x08},
+                        ],
+                    }
+                ],
+            }
+            plans_merged, _ = plan_from_cfg.generate_plans(win_idx, rtti_data=external_rtti)
+            recover_module.validate_plan(plans_merged[0])
+            self.assertEqual(plans_merged[0]["structs"][0]["size"], 0x10)
+            self.assertEqual(
+                [f["name"] for f in plans_merged[0]["structs"][0]["fields"]],
+                ["vftable", "health", "flags"],
+            )
 
 
 if __name__ == "__main__":

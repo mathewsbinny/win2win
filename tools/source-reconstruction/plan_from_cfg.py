@@ -1,9 +1,14 @@
-"""Bulk CFG + RTTI module-plan generator for Stage S3 source reconstruction.
+"""Bulk CFG + RTTI + PE32 module-plan generator for Stage S3 source reconstruction.
 
-Reads a `win2win.function-index.v1` JSON (plus optional `win2win.semantic-rtti.v1`
-JSON), groups functions by recovered class (emitting class-named modules with
-inferred `__thiscall` signatures and struct declarations) and chunks ungrouped
-free functions into deterministic `--batch-size` address-window modules.
+Reads either a `win2win.function-index.v1` JSON (`--index`/`--cfg`, plus optional
+`win2win.semantic-rtti.v1` JSON via `--rtti`) or directly parses a Win32 PE32/i386
+executable (`--pe`, optionally combined with `--rtti`) to extract MSVC x86 RTTI
+(`TypeDescriptor`, `RTTICompleteObjectLocator`, vtable method pointers) and direct
+`call rel32` targets.
+
+Groups functions by recovered class (emitting class-named modules with inferred
+`__thiscall` signatures and struct declarations) and chunks ungrouped free functions
+into deterministic `--batch-size` address-window modules.
 
 Every emitted plan is validated via `recover_module.validate_plan()` before being
 written to `<out-dir>/<module>.plan.json` (with optional `<module>.hpp` headers)
@@ -13,10 +18,13 @@ and summarized in `<out-dir>/plan-index.json` (`win2win.module-plan-index.v1`).
 from __future__ import annotations
 
 import argparse
+from array import array
+from bisect import bisect_right
 from hashlib import sha256
 import json
 from pathlib import Path
 import re
+import struct
 import sys
 from typing import Any
 
@@ -660,11 +668,385 @@ def write_plans(
     return final_index
 
 
+IMAGE_SCN_CNT_CODE = 0x00000020
+IMAGE_SCN_MEM_EXECUTE = 0x20000000
+IMAGE_SCN_MEM_READ = 0x40000000
+PE32_MAGIC = 0x10B
+IMAGE_FILE_MACHINE_I386 = 0x014C
+
+MSVC_RTTI_NAME_RE = re.compile(rb"\.\?A[VU][^\x00]{1,256}\x00")
+MAX_VTABLE_SLOTS = 1024
+MAX_CLASS_NAME_LEN = 80
+MAX_ESTIMATED_FN_BYTES = 0x4000
+
+
+def parse_address_window(raw: str | None) -> tuple[int, int] | None:
+    """Parse an address window like '0x00401000:0x00410000' or '0x00401000-0x00410000'."""
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    for sep in (":", "-", ","):
+        if sep in text:
+            parts = [part.strip() for part in text.split(sep)]
+            if len(parts) != 2 or not parts[0] or not parts[1]:
+                raise ValueError(f"invalid --address-window {raw!r}; expected LO:HI")
+            lo = parse_int(parts[0])
+            hi = parse_int(parts[1])
+            if lo < 0 or hi <= lo:
+                raise ValueError(f"invalid --address-window {raw!r}; require 0 <= LO < HI")
+            return lo, hi
+    raise ValueError(f"invalid --address-window {raw!r}; expected LO:HI or LO-HI")
+
+
+def demangle_msvc_rtti_name(mangled: str) -> tuple[str, str]:
+    """Convert an MSVC RTTI TypeDescriptor name ('.?AVFoo@ns@@') into (class_name, namespace)."""
+    text = mangled.strip()
+    if text.startswith(".?AV") or text.startswith(".?AU"):
+        body = text[4:]
+    else:
+        body = text
+    while body.endswith("@"):
+        body = body[:-1]
+
+    parts: list[str] = []
+    for seg in body.split("@"):
+        cleaned = seg.strip()
+        if not cleaned:
+            continue
+        if cleaned.startswith("?$"):
+            cleaned = cleaned[2:]
+        if cleaned:
+            parts.append(cleaned)
+
+    if not parts:
+        return "RecoveredClass", ""
+
+    # MSVC encodes innermost class first, outer namespaces last (e.g. ClientSoldier@fb).
+    if "?$" not in text:
+        parts.reverse()
+        class_name = "::".join(parts)
+        namespace = "::".join(parts[:-1]) if len(parts) > 1 else ""
+    else:
+        # For templates, keep deterministic readable name and avoid oversized filenames.
+        outer = parts[-1] if len(parts) > 1 and parts[-1].isidentifier() else ""
+        if outer:
+            reordered = [outer] + parts[:-1]
+            namespace = outer
+        else:
+            reordered = parts
+            namespace = ""
+        class_name = "::".join(reordered)
+
+    if len(class_name) > MAX_CLASS_NAME_LEN:
+        digest_suffix = sha256(mangled.encode("utf-8", errors="ignore")).hexdigest()[:8]
+        class_name = f"{class_name[: MAX_CLASS_NAME_LEN - 9]}_{digest_suffix}"
+
+    return class_name, namespace
+
+
+def _in_sorted_ranges(va: int, starts: list[int], ends: list[int]) -> int:
+    """Return section index if `va` falls in [starts[i], ends[i]), else -1."""
+    idx = bisect_right(starts, va) - 1
+    if idx >= 0 and va < ends[idx]:
+        return idx
+    return -1
+
+
+def extract_pe_index(
+    pe_path: Path,
+    *,
+    max_functions: int | None = None,
+    address_window: tuple[int, int] | None = None,
+) -> dict[str, Any]:
+    """Parse a Win32 PE32/i386 executable and synthesize a `win2win.function-index.v1` dict."""
+    try:
+        import pefile
+    except ImportError as exc:
+        raise RuntimeError("pefile is required for --pe mode (install with `pip install pefile`)") from exc
+
+    if max_functions is not None and max_functions <= 0:
+        raise ValueError(f"--max-functions must be positive, got {max_functions}")
+
+    pe_bytes = pe_path.read_bytes()
+    image_sha = sha256(pe_bytes).hexdigest()
+
+    try:
+        pe = pefile.PE(data=pe_bytes, fast_load=True)
+    except Exception as exc:  # pragma: no cover - pefile raises PEFormatError
+        raise ValueError(f"failed to parse PE file {pe_path}: {exc}") from exc
+
+    try:
+        machine = getattr(pe.FILE_HEADER, "Machine", 0)
+        magic = getattr(pe.OPTIONAL_HEADER, "Magic", 0)
+        if machine != IMAGE_FILE_MACHINE_I386 or magic != PE32_MAGIC:
+            raise ValueError(
+                f"expected Win32 PE32/i386 executable (machine=0x14c, magic=0x10b), "
+                f"got machine={machine:#x}, magic={magic:#x}"
+            )
+
+        image_base = int(pe.OPTIONAL_HEADER.ImageBase)
+        image_size = int(pe.OPTIONAL_HEADER.SizeOfImage)
+
+        code_sections: list[tuple[int, int, bytes]] = []
+        data_sections: list[tuple[int, int, bytes]] = []
+        all_sections: list[tuple[int, int, bytes]] = []
+
+        for sec in pe.sections:
+            raw = sec.get_data()
+            if not raw:
+                continue
+            va_start = image_base + int(sec.VirtualAddress)
+            va_end = va_start + len(raw)
+            chars = int(sec.Characteristics)
+            is_exec = bool(chars & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE))
+            is_read = bool(chars & IMAGE_SCN_MEM_READ)
+            entry = (va_start, va_end, raw)
+            all_sections.append(entry)
+            if is_exec:
+                code_sections.append(entry)
+            elif is_read:
+                data_sections.append(entry)
+    finally:
+        pe.close()
+
+    code_sections.sort(key=lambda item: item[0])
+    data_sections.sort(key=lambda item: item[0])
+    all_sections.sort(key=lambda item: item[0])
+
+    if not code_sections:
+        raise ValueError(f"PE image {pe_path} contains no executable code sections")
+
+    # Fallback: if a minimal synthetic PE omitted READ flags on data sections, scan non-exec sections.
+    rtti_scan_sections = data_sections if data_sections else [s for s in all_sections if s not in code_sections]
+
+    code_starts = [s[0] for s in code_sections]
+    code_ends = [s[1] for s in code_sections]
+    data_starts = [s[0] for s in rtti_scan_sections]
+    data_ends = [s[1] for s in rtti_scan_sections]
+
+    def code_byte_at(va: int) -> int | None:
+        idx = _in_sorted_ranges(va, code_starts, code_ends)
+        if idx < 0:
+            return None
+        return code_sections[idx][2][va - code_starts[idx]]
+
+    # 1. Scan readable data sections for MSVC RTTI TypeDescriptor strings (".?AV..." / ".?AU...")
+    type_descriptors: dict[int, str] = {}
+    for sec_va, _sec_end, raw in rtti_scan_sections:
+        for match in MSVC_RTTI_NAME_RE.finditer(raw):
+            td_off = match.start() - 8
+            if td_off < 0:
+                continue
+            mangled_bytes = match.group(0)[:-1]  # strip trailing NUL
+            if not mangled_bytes.endswith(b"@@"):
+                continue
+            try:
+                mangled = mangled_bytes.decode("ascii")
+            except UnicodeDecodeError:
+                continue
+            td_va = sec_va + td_off
+            type_descriptors[td_va] = mangled
+
+    # 2. Scan 4-byte aligned DWORDs for RTTICompleteObjectLocator records pointing to TypeDescriptors
+    col_map: dict[int, dict[str, Any]] = {}
+    section_dwords: list[tuple[int, array]] = []
+    if type_descriptors:
+        td_va_set = set(type_descriptors)
+        for sec_va, _sec_end, raw in rtti_scan_sections:
+            aligned_len = len(raw) & ~3
+            if aligned_len < 20:
+                continue
+            dwords = array("I")
+            dwords.frombytes(raw[:aligned_len])
+            if sys.byteorder != "little":  # pragma: no cover
+                dwords.byteswap()
+            section_dwords.append((sec_va, dwords))
+
+            n_dwords = len(dwords)
+            for idx in range(3, n_dwords - 1):
+                td_va = dwords[idx]
+                if td_va not in td_va_set:
+                    continue
+                signature = dwords[idx - 3]
+                offset = dwords[idx - 2]
+                cd_offset = dwords[idx - 1]
+                chd_va = dwords[idx + 1]
+                if signature != 0:
+                    continue
+                if offset >= 0x100000 or (offset & 3) != 0 or cd_offset >= 0x100000:
+                    continue
+                if _in_sorted_ranges(chd_va, data_starts, data_ends) < 0:
+                    continue
+                col_va = sec_va + (idx - 3) * 4
+                mangled = type_descriptors[td_va]
+                class_name, namespace = demangle_msvc_rtti_name(mangled)
+                col_map[col_va] = {
+                    "class_name": class_name,
+                    "mangled_name": mangled,
+                    "namespace": namespace,
+                    "offset": int(offset),
+                    "td_va": td_va,
+                }
+
+    # 3. Scan for vtable meta-pointers (col_ptr = vtable_va - 4) and extract executable method pointers
+    rtti_vtables: list[dict[str, Any]] = []
+    rtti_method_vas: set[int] = set()
+    if col_map:
+        col_va_set = set(col_map)
+        for sec_va, dwords in section_dwords:
+            n_dwords = len(dwords)
+            for idx in range(n_dwords - 1):
+                col_va = dwords[idx]
+                if col_va not in col_va_set:
+                    continue
+                vtable_va = sec_va + (idx + 1) * 4
+                methods: list[dict[str, Any]] = []
+                slot = 0
+                cur = idx + 1
+                while cur < n_dwords and slot < MAX_VTABLE_SLOTS:
+                    fn_va = int(dwords[cur])
+                    first_byte = code_byte_at(fn_va)
+                    if first_byte is None:
+                        break
+                    if address_window is None or (address_window[0] <= fn_va < address_window[1]):
+                        methods.append(
+                            {
+                                "slot": slot,
+                                "preferred_va": fn_va,
+                                "rva": fn_va - image_base,
+                            }
+                        )
+                        rtti_method_vas.add(fn_va)
+                    slot += 1
+                    cur += 1
+                if methods:
+                    meta = col_map[col_va]
+                    rtti_vtables.append(
+                        {
+                            "class_name": meta["class_name"],
+                            "mangled_name": meta["mangled_name"],
+                            "namespace": meta["namespace"],
+                            "vtable_va": vtable_va,
+                            "vtable_rva": vtable_va - image_base,
+                            "locator_va": col_va,
+                            "offset": meta["offset"],
+                            "base_classes": [],
+                            "method_count": len(methods),
+                            "methods": methods,
+                        }
+                    )
+
+    rtti_vtables.sort(key=lambda vt: (vt["class_name"], vt["vtable_va"]))
+
+    # 4. Extract direct `call rel32` (0xE8) targets in executable sections
+    call_targets: set[int] = set()
+    need_call_scan = max_functions is None or len(rtti_method_vas) < max_functions
+    if need_call_scan:
+        unpack_i32 = struct.Struct("<i").unpack_from
+        remaining_budget = None if max_functions is None else max(0, max_functions - len(rtti_method_vas))
+        for sec_va, sec_end, raw in code_sections:
+            if address_window is not None:
+                if sec_end <= address_window[0] or sec_va >= address_window[1]:
+                    continue
+                scan_start = max(0, address_window[0] - sec_va)
+                scan_end = min(len(raw), address_window[1] - sec_va)
+            else:
+                scan_start = 0
+                scan_end = len(raw)
+
+            limit = scan_end - 4
+            if limit <= scan_start:
+                continue
+
+            pos = raw.find(b"\xe8", scan_start, limit)
+            while pos != -1:
+                rel32 = unpack_i32(raw, pos + 1)[0]
+                target_va = (sec_va + pos + 5 + rel32) & 0xFFFFFFFF
+                if address_window is None or (address_window[0] <= target_va < address_window[1]):
+                    first_byte = code_byte_at(target_va)
+                    if first_byte is not None and first_byte not in (0xCC, 0x90, 0x00):
+                        if target_va not in rtti_method_vas and target_va not in call_targets:
+                            call_targets.add(target_va)
+                            if remaining_budget is not None and len(call_targets) >= remaining_budget:
+                                break
+                pos = raw.find(b"\xe8", pos + 1, limit)
+            if remaining_budget is not None and len(call_targets) >= remaining_budget:
+                break
+
+    # 5. Merge and bound discovered function VAs deterministically
+    sorted_rtti = sorted(rtti_method_vas)
+    sorted_calls = sorted(call_targets)
+    if max_functions is not None:
+        selected_rtti = sorted_rtti[:max_functions]
+        rem = max_functions - len(selected_rtti)
+        selected_calls = sorted_calls[:rem] if rem > 0 else []
+    else:
+        selected_rtti = sorted_rtti
+        selected_calls = sorted_calls
+
+    rtti_set = set(selected_rtti)
+    call_set = set(selected_calls)
+    all_vas = sorted(rtti_set | call_set)
+
+    # Estimate function byte ranges from sorted entry boundaries within the same code section
+    functions: list[dict[str, Any]] = []
+    for idx, va in enumerate(all_vas):
+        sec_idx = _in_sorted_ranges(va, code_starts, code_ends)
+        sec_end = code_ends[sec_idx] if sec_idx >= 0 else va + 1
+        next_va = all_vas[idx + 1] if idx + 1 < len(all_vas) and all_vas[idx + 1] < sec_end else sec_end
+        est_bytes = max(1, min(next_va - va, MAX_ESTIMATED_FN_BYTES))
+        sources: list[str] = []
+        if va in rtti_set:
+            sources.append("rtti")
+        if va in call_set:
+            sources.append("pe-call")
+        functions.append(
+            {
+                "rva": va - image_base,
+                "preferred_va": va,
+                "sources": sources,
+                "trace_hits": 0,
+                "callers": [],
+                "range_end": va + est_bytes,
+                "admitted_instructions": 0,
+                "translation_status": "admitted",
+                "blocking_forms": [],
+            }
+        )
+
+    return {
+        "schema": INDEX_SCHEMA,
+        "image_sha256": image_sha,
+        "preferred_image_base": image_base,
+        "image_size": image_size,
+        "function_count": len(functions),
+        "functions": functions,
+        "rtti_vtables": rtti_vtables,
+        "trace_entry_count": 0,
+        "trace_entries": [],
+        "range_note": f"Extracted directly from PE32 image {pe_path.name}.",
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--index", required=True, type=Path, help="Path to win2win.function-index.v1 JSON")
-    parser.add_argument("--out-dir", required=True, type=Path, help="Output directory for module plans")
+    src_group = parser.add_mutually_exclusive_group(required=True)
+    src_group.add_argument("--index", "--cfg", dest="index", type=Path, help="Path to win2win.function-index.v1 JSON")
+    src_group.add_argument(
+        "--pe",
+        type=Path,
+        help="Path to Win32 PE32/i386 executable for direct RTTI + call-target plan generation",
+    )
+    parser.add_argument("--out-dir", "--out", dest="out_dir", required=True, type=Path, help="Output directory for module plans")
     parser.add_argument("--rtti", type=Path, help="Optional path to win2win.semantic-rtti.v1 JSON")
+    parser.add_argument("--max-functions", type=int, default=None, help="Optional max function count in --pe mode")
+    parser.add_argument(
+        "--address-window",
+        default=None,
+        help="Optional VA range 'LO:HI' (or 'LO-HI') restricting --pe extraction",
+    )
     parser.add_argument("--module-prefix", default="", help="Optional identifier prefix for generated modules")
     parser.add_argument("--batch-size", type=int, default=64, help="Max functions per address-window batch (default: 64)")
     parser.add_argument("--class-filter", default=None, help="Optional regex selecting recovered class modules")
@@ -677,7 +1059,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--emit-headers", action="store_true", help="Also emit <module>.hpp via generate_header()")
     args = parser.parse_args(argv)
 
-    index_data = json.loads(args.index.read_text(encoding="utf-8"))
+    if args.pe is not None:
+        window = parse_address_window(args.address_window)
+        index_data = extract_pe_index(
+            args.pe,
+            max_functions=args.max_functions,
+            address_window=window,
+        )
+        source_label = args.pe.name
+    else:
+        index_data = json.loads(args.index.read_text(encoding="utf-8"))
+        source_label = args.index.name
+
     rtti_data = json.loads(args.rtti.read_text(encoding="utf-8")) if args.rtti else None
 
     plans, plan_index = generate_plans(
@@ -688,7 +1081,7 @@ def main(argv: list[str] | None = None) -> int:
         class_filter=args.class_filter,
         status_filter=args.status_filter,
         namespace=args.namespace,
-        source_index_label=args.index.name,
+        source_index_label=source_label,
     )
     final_index = write_plans(args.out_dir, plans, plan_index, emit_headers=args.emit_headers)
     print(
@@ -701,6 +1094,6 @@ def main(argv: list[str] | None = None) -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (OSError, ValueError, json.JSONDecodeError, re.error) as error:
+    except (OSError, ValueError, RuntimeError, json.JSONDecodeError, re.error) as error:
         print(f"plan_from_cfg: {error}", file=sys.stderr)
         raise SystemExit(1)

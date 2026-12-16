@@ -16,6 +16,7 @@ from unicorn import Uc, UC_ARCH_X86, UC_MODE_32, UC_HOOK_CODE, UC_PROT_READ, UC_
 from unicorn import x86_const as x86
 
 from compare_bytes import link_symbols
+from reconstruction_runner import require
 from replay_checkpoint import checkpoint_identity, read_checkpoint, write_checkpoint
 from verify_read_only_file_trace import verify_file_trace
 
@@ -44,7 +45,7 @@ def execute(folder, mode):
         base = pe.OPTIONAL_HEADER.ImageBase
         entry = base + pe.OPTIONAL_HEADER.AddressOfEntryPoint
         image = pe.get_memory_mapped_image()
-        assert entry == sym["_checkpoint_entry"]
+        require(entry == sym["_checkpoint_entry"], "fixture entry point mismatch")
         text = next(sec for sec in pe.sections if sec.Name.rstrip(b"\0") == b".text")
         code_start = base + text.VirtualAddress
         code_end = code_start + ((max(text.Misc_VirtualSize, text.SizeOfRawData) + 0xfff) & ~0xfff)
@@ -67,9 +68,11 @@ def execute(folder, mode):
     cache = folder / "checkpoint.zip"
     started = perf_counter()
     if mode == "resume":
-        assert not any(start <= HOST_HEAP <= end for start, end, _ in cpu.mem_regions())
+        require(not any(start <= HOST_HEAP <= end for start, end, _ in cpu.mem_regions()),
+                "dynamic heap mapped before checkpoint resume")
         state, observations = read_checkpoint(cache, cpu, REGS, identity, allow_dynamic_memory=True)
-        assert any(start <= HOST_HEAP <= end for start, end, _ in cpu.mem_regions())
+        require(any(start <= HOST_HEAP <= end for start, end, _ in cpu.mem_regions()),
+                "dynamic heap not restored after checkpoint resume")
     initial_instructions = state["instructions"]
     trace_chain = bytes.fromhex(state["trace_chain"])
     trace_tail = bytearray.fromhex(state["trace_tail"])
@@ -96,7 +99,7 @@ def execute(folder, mode):
             allocated = state["heap_cursor"]
             if allocated == HOST_HEAP:
                 machine.mem_map(HOST_HEAP, 0x1000, UC_PROT_READ | UC_PROT_WRITE)
-            assert allocated + length <= HOST_HEAP + 0x1000
+            require(allocated + length <= HOST_HEAP + 0x1000, "dynamic heap overflow")
             state["heap_cursor"] += length
             state["allocations"].append([allocated, length])
             ret(sp, 4, allocated)
@@ -124,21 +127,26 @@ def execute(folder, mode):
     cpu.emu_start(cpu.reg_read(x86.UC_X86_REG_EIP), STOP, count=1_000_000)
     state["trace_chain"], state["trace_tail"] = trace_chain.hex(), trace_tail.hex()
     if mode == "capture":
-        assert cpu.reg_read(x86.UC_X86_REG_EIP) == sym["_checkpoint_boundary"]
-        assert len(observations["read_calls"]) == 1 and state["heap_cursor"] == HOST_HEAP + 16
+        require(cpu.reg_read(x86.UC_X86_REG_EIP) == sym["_checkpoint_boundary"],
+                "capture did not stop at checkpoint boundary")
+        require(len(observations["read_calls"]) == 1 and state["heap_cursor"] == HOST_HEAP + 16,
+                "unexpected capture read count or heap cursor")
         write_checkpoint(cache, cpu, REGS, identity, model_state=state, observations=observations)
         return {"instructions": state["instructions"], "seconds": perf_counter() - started}
-    assert cpu.reg_read(x86.UC_X86_REG_EIP) == STOP
+    require(cpu.reg_read(x86.UC_X86_REG_EIP) == STOP, "replay did not reach STOP")
     trace_digest = sha256(trace_chain + trace_tail).hexdigest()
-    assert state["allocations"] == [[HOST_HEAP, 16], [HOST_HEAP + 16, 8]]
-    assert bytes(cpu.mem_read(HOST_HEAP + 16, 4)) == bytes.fromhex("01dec0de")
+    require(state["allocations"] == [[HOST_HEAP, 16], [HOST_HEAP + 16, 8]], "unexpected heap allocations")
+    require(bytes(cpu.mem_read(HOST_HEAP + 16, 4)) == bytes.fromhex("01dec0de"), "unexpected heap marker")
     report = verify_file_trace(storage, len(data), digest(data), observations["file_events"],
                                logical_reads=observations["read_calls"])
-    assert [row["physical_reads"] for row in report["logical_reads"]] == [True, False, True]
-    assert [row["returned"] for row in report["logical_reads"]] == [12, 3, 5]
+    require([row["physical_reads"] for row in report["logical_reads"]] == [True, False, True],
+            "unexpected physical read pattern")
+    require([row["returned"] for row in report["logical_reads"]] == [12, 3, 5],
+            "unexpected logical read sizes")
     result = {region: bytes(cpu.mem_read(sym[region], size)).hex() for region, size in outputs.items()}
     expected = ((150000 * 150001 // 2) & 0xffffffff) ^ 20
-    assert int.from_bytes(bytes.fromhex(result["checkpoint_result"]), "little") == expected
+    require(int.from_bytes(bytes.fromhex(result["checkpoint_result"]), "little") == expected,
+            "checkpoint result mismatch")
     return {"model": state, "observations": observations, "result": result, "file_verification": report,
             "instruction_trace_sha256": trace_digest,
             "executed_instructions": state["instructions"] - initial_instructions, "seconds": perf_counter() - started}
@@ -177,8 +185,9 @@ def test_rejected_checkpoint(out):
                 raise
         else:
             raise AssertionError(f"corrupt or stale checkpoint accepted: {saved}")
-        assert cpu.reg_read(x86.UC_X86_REG_EIP) == 0
-        assert not any(start <= HOST_HEAP <= end for start, end, _ in cpu.mem_regions())
+        require(cpu.reg_read(x86.UC_X86_REG_EIP) == 0, "rejected checkpoint modified EIP")
+        require(not any(start <= HOST_HEAP <= end for start, end, _ in cpu.mem_regions()),
+                "rejected checkpoint leaked dynamic heap mapping")
 
 
 def main():
@@ -201,8 +210,10 @@ def main():
         subprocess.run([*argv, worker], check=True, timeout=120)
     full, capture, resume = (json.loads((out / (mode + ".json")).read_bytes())
                              for mode in ("full", "capture", "resume"))
-    assert all(full[key] == resume[key] for key in ("model", "observations", "result", "file_verification", "instruction_trace_sha256"))
-    assert full["executed_instructions"] == capture["instructions"] + resume["executed_instructions"]
+    require(all(full[key] == resume[key] for key in ("model", "observations", "result", "file_verification", "instruction_trace_sha256")),
+            "full and resumed replay outputs differ")
+    require(full["executed_instructions"] == capture["instructions"] + resume["executed_instructions"],
+            "instruction count mismatch between full and checkpointed replay")
     test_rejected_checkpoint(out)
 
     result = {"whole_replay_instructions": full["executed_instructions"],

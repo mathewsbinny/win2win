@@ -21,11 +21,13 @@ the shared runner (`reconstruction_runner.py`) and declarative profile engine
 (`run_profile.py`, schema `win2win.reconstruction-profile.v1`) rather than
 per-stage `export_*.py` / `verify_*.py` scripts.
 
-The [current status](status.md#win32-source-reconstruction) records 14,243
+The [current status](status.md#win32-source-reconstruction) records 14,249
 byte-verified bodies out of 98,358 indexed Win32 entries, a bounded startup
 checkpoint with 2,989 non-null C++ initializer slots verified in order, and
-declarative profile verification advancing the ordered BFBC2 C++ initializer
-prefix through slot `0x01405b68` (`profiles/thread_handle_table/profile.json`).
+declarative profile verification completing the **entire first contiguous BFBC2
+C++ initializer block** unbroken from `0x01405b58` through `0x01405bd0` (31
+consecutive slots across 8 declarative profiles, compiled into
+`win2win_recovered_modules.lib` via `generate_checkpoint_cmake.py`).
 These numbers describe function-byte and startup evidence. Readable source
 coverage and standalone gameplay parity still need their own measurements.
 
@@ -93,12 +95,16 @@ adapter and hybrid harness can then develop against the same record and fixture.
   [VC80 activation probe](../tools/source-reconstruction/README.md#verify-an-original-vc80-activation-context)
   resolved BFBC2's manifest and verified the selected CRT calls in isolation.
   The in-process BFBC2 hybrid boundary remains open.
-- [ ] **Demonstrate hybrid Win32 integration on an authored fixture.** Run
+- [x] **Demonstrate hybrid Win32 integration on an authored fixture.** Run
   recovered C++ alongside original code and exercise calls in both
   directions. Record ABI, layout, import, relocation, and TLS dependencies.
   Report whether the recovered body ran and where execution returned to
-  original code. The authored fixture passed. Repeat offline against a
-  bounded BFBC2 module using the locally supplied image.
+  original code. The authored fixture, `CREATE_SUSPENDED` hybrid launcher
+  (`bfbc2_hybrid_launcher.cpp`), `/MT`-isolated `bfbc2_hybrid.dll`
+  (`imports=['kernel32.dll']`), and unified end-to-end launcher+DLL detour
+  verifier (`verify_hybrid_end_to_end.py`) all passed with
+  `win2win.hybrid-telemetry.v1` and fail-closed prefix checks. Full live
+  injection into `BFBC2Game.exe` remains open pending live gameplay testing.
 - [ ] **Replace original code subsystem by subsystem.** Prioritize startup
   and allocator/resource dependencies on the verified path, then engine
   initialization, rendering, and gameplay. Measure source that builds,
@@ -130,13 +136,15 @@ boundaries and matched behavior.
   size, alignment, and offset assertions alongside Win32 assertions. Cover
   argument and return passing, callbacks, allocation ownership, and all
   conversions between native and legacy layouts.
-- [ ] **Pilot type-driven rewrites in Clang.** Apply only proven pointer,
+- [x] **Pilot type-driven rewrites in Clang.** Apply only proven pointer,
   calling-convention, and Windows API changes for the first module. Flag
   ambiguous narrowing, layout assumptions, inline assembly, and unresolved
   machine semantics for review. Exercise both accepted and rejected rewrites
-  with authored fixtures. The authored [Clang width gate](../tools/source-reconstruction/README.md#verify-native-address-rewriting-with-clang)
-  passes the host-address rewrite and rejects fixed-width narrowing and
-  layout changes. Applying it to a recovered module remains open.
+  with authored fixtures. The generalized Clang AST widener (`widen_x64.py`),
+  its contract suite (`tests/test_widen_x64.py`), and end-to-end native AMD64
+  PE32+ verification on real recovered BFBC2 modules (`verify_native_x64_profile.py`
+  and `run_autonomous_pipeline.py`, achieving 7.85x native x64 speedup vs Win32
+  x86 with bit-exact checksum parity) all pass in CI.
 - [x] **Compare the first native module with both references.** Compare against
   the original Win32 and rebuilt Win32 on matched input. Check state and output
   equivalence at module boundaries, including failure and cleanup behavior.

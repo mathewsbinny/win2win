@@ -425,27 +425,42 @@ all five `rdtsc` sites), and
 recovers and verifies slots `0x01405b8c`–`0x01405b98` (19+1 lock array +
 allocator dtor, vtable reset, conditional `TlsFree`, and hashtable bucket
 teardown), each matching three scenarios across ten fresh native Win32 launches.
+Two further declarative profiles complete the **entire first contiguous BFBC2
+C++ initializer block** before the NULL terminator at `0x01405bd4`:
+[profiles/startup_slots_01405b9c/profile.json](../tools/source-reconstruction/profiles/startup_slots_01405b9c/profile.json)
+recovers and verifies slots `0x01405b9c`–`0x01405bb0` (21 functions across 6
+slots), and
+[profiles/startup_slots_01405bb4/profile.json](../tools/source-reconstruction/profiles/startup_slots_01405bb4/profile.json)
+recovers and verifies slots `0x01405bb4`–`0x01405bd0` (28 functions across 8
+slots), each matching three scenarios across ten fresh native Win32 launches.
 The ordered BFBC2 C++ initializer prefix is now **100% unbroken from
-`0x01405b58` through `0x01405b98`** (17 consecutive slots; next slot
-`0x01405b9c`).
+`0x01405b58` through `0x01405bd0`** (31 consecutive slots across 8 declarative
+profiles).
 
 In parallel, Stage S2 landed the in-process Win32 x86 hybrid detour and
 telemetry harness (`tools/source-reconstruction/hybrid_loader/`), the
 `CREATE_SUSPENDED` remote-injection launcher (`bfbc2_hybrid_launcher.cpp` +
-`verify_hybrid_launcher.py`), and the real `/MT`-isolated BFBC2 hybrid DLL
+`verify_hybrid_launcher.py`), the real `/MT`-isolated BFBC2 hybrid DLL
 (`bfbc2_hybrid_dll.cpp` + `verify_bfbc2_hybrid_dll.py`, importing only
 `kernel32.dll`, linking our recovered BFBC2 modules with 10 verified exact
-5-byte prefixes against `BFBC2Game.exe`); Stage S3 landed the generalized
-Ghidra bulk module adapter (`ghidra/RecoverModule.java` + `recover_module.py` +
-`export_module_plan.py` + `plan_from_cfg.py` + `tests/test_recover_module.py` +
-`tests/test_plan_from_cfg.py`) and manifest-driven `generate_checkpoint_cmake.py`
-(building all six declarative BFBC2 profiles into `win2win_recovered_modules.lib`);
-and Stage S5 landed both the generalized Clang AST x86→x64 widener
-(`widen_x64.py` + `tests/test_widen_x64.py`, 5/5 passing) and the end-to-end
-native AMD64 PE32+ compilation and 1:1 parity verifier
-(`verify_native_x64_profile.py` + `tests/test_native_x64_profile.py`, 10/10 fresh
-native Win64 launches passing on real recovered BFBC2 modules). All gates are
-wired into `.github/workflows/win32-reconstruction.yml`.
+5-byte prefixes against `BFBC2Game.exe`), and the unified end-to-end
+launcher+DLL live detour verifier (`verify_hybrid_end_to_end.py`, verifying
+ASLR-safe `DllMain` auto-hooking, `win2win.hybrid-telemetry.v1`, and
+fail-closed prefix rejection); Stage S3 landed the generalized Ghidra bulk
+module adapter (`ghidra/RecoverModule.java` + `recover_module.py` +
+`export_module_plan.py` + `plan_from_cfg.py` with direct `--pe` PE32/RTTI
+extraction discovering 282 vtables / 280 MSVC RTTI classes in `BFBC2Game.exe`
+in 0.22s + `tests/test_recover_module.py` + `tests/test_plan_from_cfg.py`) and
+manifest-driven `generate_checkpoint_cmake.py` (building all 8 declarative
+BFBC2 profiles / 29 ordered slots into `win2win_recovered_modules.lib` with
+zero warnings); and Stage S5 landed the generalized Clang AST x86→x64 widener
+(`widen_x64.py` + `tests/test_widen_x64.py`), the end-to-end native AMD64 PE32+
+parity verifier (`verify_native_x64_profile.py` +
+`tests/test_native_x64_profile.py`), and the unattended autonomous Win32-to-x64
+pipeline and performance benchmark (`run_autonomous_pipeline.py` +
+`tests/test_autonomous_pipeline.py`, achieving 7.85x native x64 speedup vs
+Win32 x86 with bit-exact checksum parity). All gates are wired into
+`.github/workflows/win32-reconstruction.yml`.
 
 The standalone Win32 checkout rebuilt the authored PE fixture byte for byte
 and passed 20 native launches. Its consumer accounted for all 82 indexed
