@@ -191,6 +191,13 @@ PXOR and store, and by 17.0% for two consecutive checked loads, PXOR
 and store. The linked fixture sizes were unchanged and 512 bytes
 smaller, respectively. Guest state matched in every pair.
 
+The matched Clang and LLD sample link grew from 23,977,472 to
+24,006,144 bytes. Virtual `.text` grew by 24,976 bytes and unwind
+records increased from 32,650 to 32,709. Language-handler records
+remained at 2,409. One warm build pair took 105.46 and 104.37
+seconds with six jobs, rebuilding the same six C++ unity objects,
+six LLVM objects and one link. Both used the same runtime and PCH.
+
 The separate terminal-call option can end an LLVM group with a checked
 near call and reuse the normal C++ continuation. The BFBC2 and Bink
 sample gained 853 LLVM sites, including 512 direct calls, reaching 33,584
@@ -942,6 +949,9 @@ the pair check for the two-entry portable fixture and the native matching
 fixture. The check rejected a separately valid native receipt from a
 different analyzer. Default producer output remains v1. Hosted
 verification still requires the producer and consumer Actions run IDs.
+A fresh local transfer verified producer `bc9e775` with standalone
+consumer `8b95d50`. Both receipts bound the same analyzer. The native
+fixture matched all six graph files and the whole PE across 20 launches.
 
 The Win32 reconstruction batch now verifies the observed resource-loader path
 up to its first allocator call. Two offline replays each matched 162,420
