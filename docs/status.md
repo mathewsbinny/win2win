@@ -100,6 +100,15 @@ slice already linked without a language exception handler. Both builds had
 1,658 handler-bearing unwind records and a 9,413,632-byte executable. The
 trial ended without an eligibility change in the compiler.
 
+The status-only direct-call census covered 558 caller slices in a bounded
+20,536-instruction BFBC2 sample. Of the 79 callers whose statically
+chained callees already used status-only exits and whose own operations
+passed the same checks, one linked with an unwind handler under
+Clang and LLD. Lifting Bink eliminated this cohort in the paired sample.
+The return observer blocked 77 callers, and the remaining two depended
+on callees that needed the existing unwind path. This trial ended at
+feasibility.
+
 The per-root seed trial cache reduced warm median time from 5.74 seconds to
 1.80 seconds in an authored eight-candidate batch. The combined pinned layout
 trial still runs against current inputs before publishing verified seeds.
