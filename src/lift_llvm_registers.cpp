@@ -428,9 +428,35 @@ struct Run : RunState {
         return value("call i32 @wr_llvm_sse_store32(ptr %memory, i32 "+address+", i32 "+bits+")");
     }
 
-    void write_loaded_xmm(unsigned destination,const std::string& result) {
-        const auto bits=value("trunc i64 "+result+" to i32");
+    void write_xmm_dword(unsigned destination,const std::string& bits) {
         write_xmm(destination,value("insertelement <4 x i32> zeroinitializer, i32 "+bits+", i32 0"));
+    }
+
+    void write_loaded_xmm(unsigned destination,const std::string& result) {
+        write_xmm_dword(destination,value("trunc i64 "+result+" to i32"));
+    }
+
+    bool move_sse_register(const lift_sse_direct::Operation& operation) {
+        using namespace lift_sse_direct;
+        if(const auto* move=std::get_if<MoveQwordIn>(&operation)) {
+            const auto* source=std::get_if<unsigned>(&move->source);
+            if(!source)return false;
+            write_xmm(move->destination,value("shufflevector <4 x i32> "+read_xmm(*source)+
+                ", <4 x i32> zeroinitializer, <4 x i32> <i32 0, i32 1, i32 4, i32 5>"));
+            return true;
+        }
+        if(const auto* move=std::get_if<MoveDwordIn>(&operation)) {
+            const auto* source=std::get_if<Register>(&move->source);
+            if(!source || source->width!=32 || source->shift)return false;
+            write_xmm_dword(move->destination,read(*source));
+            return true;
+        }
+        if(const auto* move=std::get_if<MoveDwordOut>(&operation)) {
+            const auto* destination=std::get_if<Register>(&move->destination);
+            if(!destination || destination->width!=32 || destination->shift)return false;
+            return write(*destination,value("extractelement <4 x i32> "+read_xmm(move->source)+", i32 0"));
+        }
+        return false;
     }
 
     bool move_xmm(const lift_sse_move::Operation& operation) {
@@ -574,6 +600,7 @@ struct Run : RunState {
 
     bool instruction(const lift_instruction::LoweredInstruction& operation) {
         if(operation.sse_move)return move_xmm(*operation.sse_move);
+        if(operation.sse_direct)return move_sse_register(*operation.sse_direct);
         if(operation.sse_arithmetic) {
             if(const auto* packed=std::get_if<lift_sse_arithmetic::PackedInteger>(&*operation.sse_arithmetic))
                 return packed_integer(*packed);
@@ -584,7 +611,13 @@ struct Run : RunState {
         }
         if(operation.bit_operation) {
             const auto* scalar_shift=std::get_if<lift_bit_operations::Shift>(&*operation.bit_operation);
-            return scalar_shift && shift(*scalar_shift);
+            if(scalar_shift)return shift(*scalar_shift);
+            if(const auto* swap=std::get_if<lift_bit_operations::ByteSwap>(&*operation.bit_operation)) {
+                const auto* destination=std::get_if<Register>(&swap->destination);
+                return destination && destination->width==32 &&
+                    write(*destination,value("call i32 @llvm.bswap.i32(i32 "+read(*destination)+")"));
+            }
+            return false;
         }
         if(operation.scalar_misc) {
             const auto* form=std::get_if<lift_scalar_misc::Implicit>(&operation.scalar_misc->operation);
@@ -1292,6 +1325,8 @@ std::string render_module(std::span<const Definition> definitions,bool exact_ali
         out<<") nounwind {\nentry:\n"<<(compact?shared->body:definition.body)<<"}\n";
     }
     for(const auto& [helper,body]:helpers)out<<body;
+    if(out.view().find("call i32 @llvm.bswap.i32(")!=std::string_view::npos)
+        out<<"declare i32 @llvm.bswap.i32(i32)\n";
     return std::move(out).str();
 }
 

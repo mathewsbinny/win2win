@@ -2848,8 +2848,8 @@ class Frontend(unittest.TestCase):
         self.assertIn('guard.region_current() && completed+6u<=limit && budget>=5u', text)
 
     def test_experimental_llvm_splits_register_runs_at_cpp_instructions(self):
-        # add ebx,1; adc eax,edx; bswap eax; sbb eax,ecx; xor eax,0x10; ret.
-        image = make_pe(bytes.fromhex('83c301 11d0 0fc8 19c8 83f010 c3'))
+        # add ebx,1; adc eax,edx; bt eax,ecx; sbb eax,ecx; xor eax,0x10; ret.
+        image = make_pe(bytes.fromhex('83c301 11d0 0fa3c8 19c8 83f010 c3'))
         baseline = self.path / 'llvm_no_mixed_register'
         self.invoke('project', image, baseline, '--function-lift', '--fast-codegen',
                     '--experimental-llvm-register-runs')
@@ -2861,13 +2861,13 @@ class Frontend(unittest.TestCase):
                     '--experimental-llvm-register-runs', '--experimental-llvm-mixed-register-runs')
         ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
         self.assertIn('define void @wr_llvm_run_L_401000(', ir)
-        self.assertIn('define void @wr_llvm_run_L_401007(', ir)
+        self.assertIn('define void @wr_llvm_run_L_401008(', ir)
         self.assertNotIn('define void @wr_llvm_run_L_401005(', ir)
         body = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
         group = body.split('#ifdef WIN2WIN_LLVM_REGISTER_RUNS', 1)[1].split('#else', 1)[0]
         first = group.index('wr_llvm_run_L_401000(')
-        second = group.index('wr_llvm_run_L_401007(')
-        self.assertIn('(a>>24)', group[first:second])
+        second = group.index('wr_llvm_run_L_401008(')
+        self.assertIn('wr::bit_op(s,', group[first:second])
         manifest = json.loads((project / 'manifest.json').read_bytes())
         self.assertEqual(manifest['llvm_register_runs']['instruction_sites'], 4)
         self.assertEqual(manifest['llvm_register_runs']['mixed_register_groups'], 1)
@@ -2877,11 +2877,26 @@ class Frontend(unittest.TestCase):
         self.assertEqual(coverage['admitted_sites'], 6)
         by_mnemonic = {row['mnemonic']: row for row in coverage['mnemonics']}
         self.assertEqual(sum(row['llvm_sites'] for row in by_mnemonic.values()), 4)
-        self.assertEqual(by_mnemonic['bswap'], {
-            'mnemonic': 'bswap', 'llvm_sites': 0, 'cpp_only_sites': 1,
+        self.assertEqual(by_mnemonic['bt'], {
+            'mnemonic': 'bt', 'llvm_sites': 0, 'cpp_only_sites': 1,
             'unsupported_sites': 0, 'first_cpp_only_pc': 0x401005,
         })
         self.assertEqual(by_mnemonic['ret']['cpp_only_sites'], 1)
+
+    def test_llvm_lowers_bswap_without_reading_or_writing_flags(self):
+        # BSWAP EAX; BSWAP EDI; RET.
+        project = self.path / 'llvm_bswap'
+        self.invoke('project', make_pe(bytes.fromhex('0fc8 0fcf c3')), project,
+                    '--function-lift', '--fast-codegen', '--experimental-llvm-register-runs')
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertEqual(ir.count('call i32 @llvm.bswap.i32('), 2)
+        self.assertEqual(ir.count('declare i32 @llvm.bswap.i32(i32)'), 1)
+        self.assertNotRegex(ir, r'load i32, ptr %flags|store i32 [^,]*, ptr %(flags|defined)')
+        coverage = json.loads((project / 'llvm-backend-coverage.json').read_bytes())
+        row, = (row for row in coverage['mnemonics'] if row['mnemonic'] == 'bswap')
+        self.assertEqual((row['llvm_sites'], row['cpp_only_sites']), (2, 0))
+        cpp = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('((a<<8)&0xff0000u)', cpp)
 
     def test_experimental_llvm_lowers_immediate_rotates_into_one_group(self):
         # rol eax,7; rcl ah,9; rcr ax,1; ror eax,32; adc edx,eax; ret.
@@ -3518,6 +3533,38 @@ class Frontend(unittest.TestCase):
         self.assertIn('_mm_unpacklo_ps', cpp)
         self.assertIn('_mm_unpackhi_ps', cpp)
         self.assertIn('wr::sse_mem_load128(m,', cpp)
+
+    def test_llvm_sse_register_movq_and_movd_zero_unused_lanes(self):
+        # Both legacy MOVQ encodings and a same-register copy, then MOVD in and out.
+        code = bytes.fromhex('f30f7ec1 660fd6c1 f30f7ec0 660f6ed1 660f7ed2 c3')
+        # Keep both memory directions for each width on the existing C++ path.
+        code = code.ljust(0x40, b'\xcc') + bytes.fromhex('f30f7e06 660fd607 660f6e06 660f7e07 c3')
+        # The identical mnemonic in the MMX family still uses the MMX/x87 path.
+        code = code.ljust(0x80, b'\xcc') + bytes.fromhex('0f6fc1 0f7f07 0f6ec1 0f7ec1 0f77 c3')
+        project = self.path / 'llvm_sse_register_transfers'
+        self.invoke('project', make_pe(code), project, '--entry-only', '--seed', '0x401040', '--seed', '0x401080',
+                    '--function-lift', '--fast-codegen', '--experimental-llvm-register-runs',
+                    '--experimental-llvm-memory-moves')
+        coverage = json.loads((project / 'llvm-backend-coverage.json').read_bytes())
+        rows = {row['mnemonic']: row for row in coverage['mnemonics']}
+        for mnemonic, count, pc in (('movq', 3, 0x401040), ('movd', 2, 0x401048)):
+            row = rows[mnemonic]
+            self.assertEqual((row['llvm_sites'], row['cpp_only_sites'], row['unsupported_sites']), (count, 4, 0))
+            self.assertEqual(row['first_cpp_only_pc'], pc)
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertEqual(ir.count('<4 x i32> zeroinitializer, <4 x i32> <i32 0, i32 1, i32 4, i32 5>'), 3)
+        self.assertIn('insertelement <4 x i32> zeroinitializer, i32', ir)
+        self.assertIn('extractelement <4 x i32>', ir)
+        self.assertNotRegex(ir, r'store i32 .*ptr %(?:flags|defined)')
+        cpp = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('wr::sse_movq_to_xmm(s.fp,0,s.fp.get64(wr::xmm_offset(1)))', cpp)
+        self.assertIn('wr::sse_movq_to_xmm(s.fp,2,wr::reg(s,1,32,0))', cpp)
+        self.assertIn('auto& s=cpu_out;wr::sse_movq_to_xmm(s,0,wr::sse_scalar_load(m,', cpp)
+        self.assertIn('auto& s=cpu_out;wr::sse_movq_to_xmm(s,0,fm.load(', cpp)
+        self.assertIn('auto& s=cpu_out;wr::sse_movq_to_memory(m,', cpp)
+        self.assertIn('wr_mmx_111_r1', cpp)
+        self.assertIn('wr::mmx_movd_in(', cpp)
+        self.assertIn('wr::mmx_movd_out(', cpp)
 
     def test_llvm_packed_integer_instructions_keep_xmm_lanes(self):
         # Bitwise XMM operations, lane-wise wrapping arithmetic and PMULLW.

@@ -469,6 +469,22 @@ at 23,972,352 bytes and virtual `.text` grew by 208 bytes. Each warm
 build rebuilt one C++ unity object and one LLVM object, then linked
 with the same runtime. The single pair took 1.23 and 1.27 seconds.
 
+The LLVM backend now emits 32-bit BSWAP without touching guest flags.
+All eight BSWAP sites in the pinned sample moved to LLVM. Fifty-two
+authored states matched Unicorn in each of three native variants,
+including all eight registers, exact resume, short budgets, and a
+fault after BSWAP retired.
+
+Legacy register-only MOVD and MOVQ now use the saved XMM state directly.
+The LLVM path zeroes unused XMM lanes and writes the full destination
+GPR when copying out of XMM. Memory forms and MMX use their existing
+paths. In the pinned sample, one MOVD and one adjacent MOV joined LLVM,
+bringing the total to 35,632 of 45,964. All 25 sampled MOVQ sites stayed
+on C++. Eighty-eight authored states matched Unicorn in each of three
+native variants, covering lane zeroing, flags, short budgets and memory
+bytes. Both batches preserved the dispatcher, instruction map and full
+graph pins. All 22 Verification Mode tests passed.
+
 The opt-in `--experimental-llvm-terminal-register-jcc` option added 1,389
 unique LLVM sites to the 45,964-site BFBC2 and Bink sample, reaching
 35,621. That includes 517 new `CMP` or `TEST` sites and 872 conditional

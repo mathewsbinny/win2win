@@ -263,10 +263,14 @@ inline void sse_store_xmm_half(const Cpu& cpu,Memory& memory,U32 address,unsigne
     memory.copy_in(address,std::span(bytes,8));
 }
 
-inline void sse_movq_to_xmm(Cpu& cpu,unsigned destination,std::uint64_t source) {
+inline void sse_movq_to_xmm(FpState& fp,unsigned destination,std::uint64_t source) {
     const auto offset=xmm_offset(destination);
-    cpu.fp.put64(offset,source);
-    cpu.fp.put64(offset+8,0);
+    fp.put64(offset,source);
+    fp.put64(offset+8,0);
+}
+
+inline void sse_movq_to_xmm(Cpu& cpu,unsigned destination,std::uint64_t source) {
+    sse_movq_to_xmm(cpu.fp,destination,source);
 }
 
 inline void sse_movq_to_memory(Memory& memory,U32 address,std::uint64_t source) {

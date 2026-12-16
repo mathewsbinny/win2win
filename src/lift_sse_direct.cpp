@@ -109,12 +109,14 @@ std::string render_op(const ShuffleDwords& op) {
            "," + control + ");";
 }
 
-std::string render_movq_to_xmm(unsigned destination, const std::string& source) {
-    return "wr::sse_movq_to_xmm(s," + to_string(destination) + "," + source + ");";
+std::string render_movq_to_xmm(unsigned destination, const std::string& source, bool register_source) {
+    return std::string(register_source ? "wr::sse_movq_to_xmm(s.fp," : "wr::sse_movq_to_xmm(s,") +
+           to_string(destination) + "," + source + ");";
 }
 
 std::string render_op(const MoveDwordIn& op) {
-    return render_movq_to_xmm(op.destination, render_read(op.source));
+    return render_movq_to_xmm(op.destination, render_read(op.source),
+                              std::holds_alternative<x86_operands::Register>(op.source));
 }
 
 std::string render_op(const MoveDwordOut& op) {
@@ -122,7 +124,8 @@ std::string render_op(const MoveDwordOut& op) {
 }
 
 std::string render_op(const MoveQwordIn& op) {
-    return render_movq_to_xmm(op.destination, scalar_bits(op.source, 8));
+    return render_movq_to_xmm(op.destination, scalar_bits(op.source, 8),
+                              std::holds_alternative<unsigned>(op.source));
 }
 
 std::string render_op(const MoveQwordOut& op) {
@@ -233,7 +236,7 @@ std::optional<Lowering> lower(const Instruction& i) {
     case ZYDIS_MNEMONIC_MOVLHPS: return Lowering{LaneCopy{xmm(dst), xmm(src), Lane::high, Lane::low}};
     case ZYDIS_MNEMONIC_MOVD:
         if (is_xmm(dst) && src.size == 32)
-            return Lowering{MoveDwordIn{xmm(dst), lower_read(i, src)}, true};
+            return Lowering{MoveDwordIn{xmm(dst), lower_read(i, src)}, src.type != ZYDIS_OPERAND_TYPE_REGISTER};
         if (is_xmm(src) && dst.size == 32)
             return Lowering{MoveDwordOut{lower_write(i, dst), xmm(src)}};
         throw std::runtime_error("unsupported SSE2 MOVD form");
@@ -243,10 +246,10 @@ std::optional<Lowering> lower(const Instruction& i) {
         const auto prefix = lift_sse_arithmetic::mandatory_prefix(i);
         if (prefix == 0xf3 && i.decoded.opcode == 0x7e && is_xmm(dst) && src.size == 64 &&
             (src.type == ZYDIS_OPERAND_TYPE_MEMORY || is_xmm(src)))
-            return Lowering{MoveQwordIn{xmm(dst), lower_source(i, src)}, true};
+            return Lowering{MoveQwordIn{xmm(dst), lower_source(i, src)}, !is_xmm(src)};
         if (prefix == 0x66 && i.decoded.opcode == 0xd6 && is_xmm(src)) {
             if (is_memory(dst, 64)) return Lowering{MoveQwordOut{lower_address(i, dst), xmm(src)}, true};
-            if (is_xmm(dst)) return Lowering{MoveQwordIn{xmm(dst), xmm(src)}, true};
+            if (is_xmm(dst)) return Lowering{MoveQwordIn{xmm(dst), xmm(src)}};
         }
         throw std::runtime_error("unsupported SSE2 MOVQ form");
     }
