@@ -328,6 +328,18 @@ of them, and its instruction map, dispatch, and emitted C++ matched. Normal
 entry already uses a direct prologue path. Keep the existing exact resume
 switch for branched functions until representative evidence shows a benefit.
 
+The five-instruction straight-line resume trial selected 512 BFBC2
+functions and reproduced all 2,560 of their pinned instruction boundaries.
+The instruction map and dispatcher matched. The linked Clang and LLD
+sample grew from 7,018,496 to 7,020,032 bytes. Two warm builds per variant
+had medians of 5.66 and 5.88 seconds. The authored fixture matched 3,168
+snapshots across both CPU storage modes, including all interior starts,
+byte gaps, budget stops, faults, and code invalidation. Its head-entry
+medians were 398.81 and 409.68 ms. Its interior-resume medians were 294.36
+and 278.62 ms. The timing ranges overlapped, and all six graph pins and
+22 Verification Mode tests passed. The compiler keeps the existing
+four-instruction limit.
+
 The runtime now bounds fallback dispatch lookup to a 16 KiB guest-address
 window and its possible predecessor. Exact aligned heads still use the
 existing dense index. The archived BFBC2 and Bink dispatcher needed 4,108
