@@ -450,6 +450,10 @@ FastPageSliceFunction FunctionDispatchIndex::find_range(U32 pc) const noexcept {
             // An owner can start in an earlier window and extend into this one.
             first+=lower ? lower-1u : 0u;
             last=entries_.begin()+range_cuts_[window+1u];
+        } else if(range_window_count_) {
+            // Past the indexed range, only the final indexed owner can
+            // overlap the suffix. Keep it alongside the suffix entries.
+            first+=range_cuts_[range_window_count_]-1u;
         }
     }
     const auto it=std::upper_bound(first,last,pc,

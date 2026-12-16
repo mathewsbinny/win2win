@@ -48,6 +48,16 @@ int main(){try{
                 ranges.push_back({start,start+extent,i%2u?first:second});
             }
             const auto contiguous_end=ranges.back().end;
+            {
+                // The directory ends at the window containing the last
+                // start even when that function extends past the window.
+                auto without_suffix=ranges;
+                without_suffix.back().end=base+0x24000u;
+                const FunctionDispatchIndex tail(without_suffix);
+                CHECK(tail.lookup(base+0x23fffu)==without_suffix.back().function);
+                CHECK(tail.lookup(base+0x24000u)==nullptr);
+                CHECK(tail.lookup(0xffffffffu)==nullptr);
+            }
             constexpr U32 directory_limit=0x04400000u;
             if(base==0x00400000u)
                 ranges.push_back({directory_limit-0x11u,directory_limit+0x10u,second});

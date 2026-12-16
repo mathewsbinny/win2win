@@ -501,6 +501,15 @@ eight runs per variant. The linked fixture grew by 512 bytes. Rebuild
 generated objects and the runtime library together because the dispatch
 index's in-memory layout changed.
 
+Past the final directory window, fallback dispatch now searches the
+sparse suffix and the final indexed predecessor. The existing directory
+still uses 4,108 bytes on the pinned BFBC2 and Bink table. The baseline
+and candidate matched owners at 4,981,133 pinned PCs and four probes per
+each of 179,202 ranges. Across 12 paired runs, suffix heads, interior
+addresses, and gap misses had 21%, 24%, and 20% lower median paired
+lookup costs respectively. The probe linked at the same size. All six
+full graph pins and all 22 Verification Mode tests passed.
+
 The per-root seed trial cache reduced warm median time from 5.74 seconds to
 1.80 seconds in an authored eight-candidate batch. The combined pinned layout
 trial still runs against current inputs before publishing verified seeds.
