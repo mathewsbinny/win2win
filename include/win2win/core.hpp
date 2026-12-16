@@ -142,6 +142,7 @@ struct EmitProjectOptions {
     bool llvm_register_runs{false};
     bool llvm_mixed_register_runs{false};
     bool deferred_cpp_stack{false};
+    bool experimental_compact_resume{false};
     bool llvm_memory_moves{false};
     bool fast_x87{false};
     std::set<Address> fast_x87_entries;

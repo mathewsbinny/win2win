@@ -502,6 +502,10 @@ int main(int argc,char** argv) {
                 if(command!="project")throw std::runtime_error("--experimental-deferred-cpp-stack requires project");
                 project_options.deferred_cpp_stack=true;continue;
             }
+            if(arg=="--experimental-compact-resume"){
+                if(command!="project")throw std::runtime_error("--experimental-compact-resume requires project");
+                project_options.experimental_compact_resume=true;continue;
+            }
             if(arg=="--experimental-llvm-memory-moves"){
                 if(command!="project")throw std::runtime_error("--experimental-llvm-memory-moves requires project");
                 project_options.llvm_memory_moves=true;continue;

@@ -342,6 +342,8 @@ std::string coverage_json(const Graph& g,std::span<const CoverageImage> images) 
 void emit_project(const Image& image,const Graph& graph,const std::filesystem::path& output,bool partial,
                   std::span<const LiftedImage> modules,const std::set<Address>& hot_entries,
                   const EmitProjectOptions& project_options) {
+    if(project_options.experimental_compact_resume && (!project_options.function_lift || !project_options.fast_codegen))
+        throw std::runtime_error("--experimental-compact-resume requires --function-lift and --fast-codegen");
     if(project_options.deferred_cpp_stack && (!project_options.function_lift || !project_options.fast_codegen))
         throw std::runtime_error("--experimental-deferred-cpp-stack requires --function-lift and --fast-codegen");
     if(project_options.llvm_mixed_register_runs && !project_options.llvm_register_runs)
@@ -1372,18 +1374,25 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                 // entry and dispatch resumed execution by exact instruction address.
                 // Bound the cost of the uncommon resume path to seven comparisons.
                 std::span<const PageInsn* const> compact_resume;
-                if(fast_entry && !single_case && vec.size()<=8 &&
-                   std::ranges::all_of(vec,[](const PageInsn* pi) {
-                       return !pi->unsupported && (pi->flow==Flow::normal || pi->flow==Flow::ret ||
-                           (pi->target && (pi->flow==Flow::call || pi->flow==Flow::jump || pi->condition)));
-                   })) {
-                    compact_resume=std::span(vec).subspan(1);
-                    for(const auto* pi:compact_resume)goto_targets.insert(pi->pc);
-                    ++compact_resume_functions;
-                    bool straight=vec.back()->flow==Flow::ret;
-                    for(std::size_t n=0;n+1<vec.size();++n)
-                        straight &= vec[n]->flow==Flow::normal && vec[n]->next==vec[n+1]->pc;
-                    linear_resume_functions+=straight;
+                if(fast_entry && !single_case && vec.size()<=8) {
+                    bool straight=!vec.back()->unsupported && vec.back()->flow==Flow::ret;
+                    for(std::size_t n=0;n+1<vec.size();++n) {
+                        const auto& pi=*vec[n];
+                        straight &= !pi.unsupported && pi.flow==Flow::normal && pi.next==vec[n+1]->pc;
+                    }
+                    const bool linear_resume=vec.size()<=4 && straight;
+                    const bool use_experimental=project_options.experimental_compact_resume &&
+                        std::ranges::all_of(vec,[](const PageInsn* pi) {
+                            return !pi->unsupported && (pi->flow==Flow::normal || pi->flow==Flow::ret ||
+                                (pi->target && (pi->flow==Flow::call || pi->flow==Flow::jump || pi->condition)));
+                        });
+                    if(linear_resume || use_experimental) {
+                        compact_resume=std::span(vec).subspan(1);
+                        if(use_experimental)
+                            for(const auto* pi:compact_resume)goto_targets.insert(pi->pc);
+                        ++compact_resume_functions;
+                        linear_resume_functions+=straight;
+                    }
                 }
                 const bool without_switch=single_case || !compact_resume.empty();
                 if(fast_entry && !without_switch)goto_targets.insert(*fast_entry);
@@ -1919,8 +1928,9 @@ endif()
         manifest<<",\"incremental_range_kib\":"<<range_kib;
     if(project_options.function_lift && project_options.fast_codegen)
         manifest<<",\"cross_block_flag_groups\":"<<cross_block_flag_groups
-                <<",\"linear_resume_functions\":"<<linear_resume_functions
-                <<",\"compact_resume_functions\":"<<compact_resume_functions;
+                <<",\"linear_resume_functions\":"<<linear_resume_functions;
+    if(project_options.experimental_compact_resume)
+        manifest<<",\"compact_resume_functions\":"<<compact_resume_functions;
     if(project_options.llvm_register_runs) {
         std::ranges::sort(llvm_instruction_sites);
         const auto duplicates=std::ranges::unique(llvm_instruction_sites);
