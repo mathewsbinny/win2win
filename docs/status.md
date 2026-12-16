@@ -357,8 +357,22 @@ graph pins and all 2,989 non-null table slots checked against the
 pinned graph. The first initializer's 75 original bytes differ from
 the 70 linked fixture bytes. It has zero original relocation sites
 and one rebuilt site. The whole fixture PE differs from BFBC2.
-The ordered pass stops at slot `0x01405c5c`, target `0x0136f970`.
 The C runner and legacy CRT operations in this fixture are controlled.
+
+The [platform initializer gate](../tools/source-reconstruction/README.md#verify-the-bfbc2-platform-initializer-and-cleanup)
+advances the ordered prefix through slot `0x01405b5c`, target `0x0136f970`.
+The six platform callees cover reservation retries and exhaustion,
+registry publication, and TLS allocation. Five offline original cases
+matched ten native launches. The fixture executes the first two C++
+initializers through the recovered lock and exercises real Win32
+reservation and TLS calls. Deferred cleanup leaves the reservation and
+TLS intact and matches the original one-byte return. The all-six-pin
+check accounted for 81 instruction boundaries and 102 scoped edge
+records. The composed platform body has one rebuilt relocation site and
+the original regions have none. The fixture PE differs from BFBC2.
+The next ordered slot is `0x01405b60`, target `0x0136f990`. The original
+CRT registration backend and five registry descriptor routines remain
+outside this gate.
 
 The standalone Win32 checkout rebuilt the authored PE fixture byte for byte
 and passed 20 native launches. Its consumer accounted for all 82 indexed

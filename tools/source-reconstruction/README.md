@@ -480,6 +480,29 @@ relocation sites, and whole-PE equality. The copy fixture uses a
 shared recovered implementation. Only the authored Win32 fixture
 is launched.
 
+## Verify the BFBC2 platform initializer and cleanup
+
+Use the same local PE, startup lock manifest, and C++ initializer
+manifest from the preceding gates. Keep their generated sources beside
+the manifests and run in an MSVC x86 developer shell.
+
+```powershell
+python -B "$tools/verify_platform_initializer.py" --image $game --startup "$lockReplay/source/startup-lock-manifest.json" --cpp-manifest "$cppInitReplay/source/cpp-initializer-manifest.json" --out $platformReplay
+```
+
+The verifier compares five original offline cases with a native
+fixture. Cases cover initial and repeated setup, reservation retries,
+allocation and registration failure, and reservation exhaustion.
+The native PE also runs the first two ordered C++ initializers through
+the recovered lock with real Win32 virtual reservation and TLS,
+then verifies those resources remain valid after the registered cleanup.
+The fixture controls the C initializer runner and CRT registration
+backend. It does not invoke the published registry descriptor methods.
+
+The cleanup return has a direct byte comparison. Function
+composition, relocation sites, whole-PE identity, and observations are
+reported separately. Only the authored Win32 fixture is launched.
+
 ## Resolve supported Win32 imports
 
 The program exporter can resolve an absolute indirect call followed by `ret`, or an indirect tail jump, through the original PE's import address table. It verifies the named import and emits the corresponding Windows API call. The supported signatures are currently `kernel32.dll!GetACP` and `kernel32.dll!GetOEMCP`. Other IAT slots are rejected.
