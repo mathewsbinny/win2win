@@ -77,6 +77,13 @@ verification gate.
   from 20.5 ns to 17.3 ns per pair in single-threaded flat memory, and from
   119.9 ns to 97.8 ns across a page boundary. The rounded and invalid
   fallback controls had mixed results.
+  The Windows MSVC conformance fixture runs the same PE32 natively and
+  in both exact and fast x87 builds. It checks 60 additions and
+  cancellations across 24-, 53-, and 64-bit precision and all four
+  rounding directions. It compares the raw 80-bit result, TOP, C1,
+  sticky precision, and control-word readback. It also checks that
+  FLDCW retains the precision flag when changing to a mode that can
+  represent the same addition exactly.
   Memory arithmetic now uses the same exact integer result check as register
   arithmetic, including signed integer memory operands. Comparisons and
   arithmetic validate their operands through the memory copy. In 13 paired

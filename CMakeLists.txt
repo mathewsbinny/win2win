@@ -630,6 +630,10 @@ if(BUILD_TESTING AND WIN2WIN_CONFORMANCE)
       --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
       --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/guest_seh_program)
     set_tests_properties(guest_seh_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME x87_precision_controls COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/x87_precision_controls.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/x87_precision_controls)
+    set_tests_properties(x87_precision_controls PROPERTIES TIMEOUT 360)
     add_test(NAME forwarded_callback_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/forwarded_callback_program.py
       --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
       --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/forwarded_callback_program)
