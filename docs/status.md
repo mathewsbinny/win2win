@@ -182,6 +182,32 @@ per input. All six pins matched. Replay stops just before the call at
 full BFBC2 hybrid integration remain open.
 See [the VC80 activation probe](../tools/source-reconstruction/README.md#verify-an-original-vc80-activation-context).
 
+The next registration batch emitted the 186-byte helper at `0x004eec70`
+exactly and matched 34 additional instructions, 161 executed bytes, and 24
+ordered writes per input through six modeled Win32 API calls. The native
+probe supplied the API observations. The computer-name payload was
+redacted while preserving its length and terminator. The original and
+rebuilt paths formed the same 112-byte hash input and reached
+`0x004eed0c` to call the hash update. A separate bounded replay of the
+original update, compression, and finalization routines matched 21
+independent MD5 vectors, including split inputs and padding boundaries.
+The exact startup replay still ends before the hash update call.
+
+The consolidated source comparison gate accepted the authored Win32
+fixture and the bounded BFBC2 resource constructor with ten matched
+inputs each. It binds all three results to the original image and vector
+digests, includes the authored hybrid failure and retry checks, and lists
+linked body byte and relocation differences separately.
+
+The Ghidra 12.2 pilot recovered both non-leaf constructors and their
+direct callees after importing the pinned boundaries, calling convention,
+field layout, and guest vtable evidence. The restricted source emitter
+produced C++ from all four candidates. Both generated Win32 probes
+matched all ten native source cases for their fixture, and both
+compatibility x64 comparisons passed on the same vectors. This pilot
+qualifies two constructor families. Unresolved RTTI, full vtable extents,
+and native inheritance layouts remain recorded.
+
 The standalone Win32 checkout rebuilt the authored PE fixture byte for byte
 and passed 20 native launches. Its consumer accounted for all 82 indexed
 entries and verified all six graph artifacts from the reconstructed fixture.

@@ -49,13 +49,18 @@ cl /nologo /std:c++17 /O2 /Oy- /EHsc /MT "$fixture/resource_object.cpp" "$fixtur
 python -B "$tools/verify_source_object.py" --record "$fixture/resource_object.json" --original $game --graph $graph --probe native_resource_probe.exe --probe-map native_resource_probe.map --report source-report.json --compatibility-cases compatibility-cases.json
 ```
 
-Use the emitted cases in an **x64** MSVC developer shell with the existing
-compatibility conformance harness. Set `$win2win` to the built tool with its
-runtime libraries beside it.
+Use the same cases in an **x64** MSVC developer shell. Set `$win2win` to the
+built tool with its runtime libraries beside it.
 
 ```powershell
-python -B "$repo/tests/conformance.py" --tool $win2win --cxx cl --target $game --function-cases compatibility-cases.json --out compatibility
+python -B "$tools/verify_three_way_object.py" --tool $win2win --original $game --source-report source-report.json --compatibility-cases compatibility-cases.json --out three-way
 ```
+
+The consolidated report binds the original image, native probe, and x64
+compatibility result to the same input hash. It preserves the separate
+linked byte, relocation, and whole-PE results. The Win32 source gate checks
+the preserved ABI and visible object state. The x64 machine-level run also
+compares the guest registers, selected flags, and mapped memory.
 
 ## Verify the independent Win32 hybrid boundary
 
@@ -86,6 +91,39 @@ The output records the compiler toolset version, PE hashes, CRT imports,
 graph pins, and observed results in `hybrid-report.json` and
 `source-report.json`. The fixture uses modern MSVC CRTs. A BFBC2 hybrid
 run with the original `MSVCR80.dll` binding remains a separate gate.
+
+To run the authored three-way gate, use an **x64** MSVC developer shell
+after the native fixture build. The optional hybrid report adds the verified
+callback, buffer rejection, exception cleanup, and retry evidence.
+
+```powershell
+python -B tools/source-reconstruction/verify_three_way_object.py --tool $win2win --original build/win32-hybrid/original.exe --source-report build/win32-hybrid/source-report.json --compatibility-cases build/win32-hybrid/compatibility-cases.json --hybrid-report build/win32-hybrid/hybrid-report.json --out build/win32-three-way
+```
+
+## Pilot Ghidra on pinned non-leaf constructors
+
+Pass the local Ghidra headless launcher as `$headless` and point `$original`,
+`$record`, and `$graph` at either fixture's qualified inputs. Use a new
+output directory and an **x86** MSVC shell for `--verify-win32`.
+
+```powershell
+python -B tools/source-reconstruction/pilot_ghidra.py --headless $headless --original $original --record $record --graph $graph --out build/constructor-pilot --verify-win32
+```
+
+The adapter verifies the PE and six graph pins before applying the original
+body boundaries, the `thiscall` register and stack contract, known direct
+calls, the field layout, and any guest vtable symbols to Ghidra. It keeps
+the raw candidate C in `decompiler.json` and unresolved claims in
+`pilot-report.json`.
+
+The source emitter covers the currently verified constructor patterns in
+`Packet32` and `ResourceObject32`. The emitter maps their known fields
+and helper calls to the source-owned C++ types. Unsupported signatures,
+expressions, and transfers get a review disposition. With
+`--verify-win32`, the generated C++ builds with the same native probe and
+goes through the source differential gate. Pass
+`candidate-source-report.json` and `candidate-compatibility-cases.json`
+to the three-way verifier to run compatibility x64 on those same inputs.
 
 ## Verify an original VC80 activation context
 

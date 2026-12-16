@@ -354,7 +354,8 @@ def main():
         args.target, description = function_fixture(args.out)
         functions = description["functions"]
     elif args.function_cases:
-        functions = json.loads(args.function_cases.read_bytes())["functions"]
+        case_bytes = args.function_cases.read_bytes()
+        functions = json.loads(case_bytes)["functions"]
     if functions is not None:
         if not isinstance(functions, list) or not functions:
             ap.error('expected at least one function in the case file')
@@ -391,6 +392,8 @@ def main():
             'compared':'8 GPRs, EIP, defined status flags, complete 64 KiB stack','elapsed_seconds':round(time.perf_counter()-started,3)}
     if functions is not None:
         report['compared']='8 GPRs, EIP, selected EFLAGS, complete 64 KiB stack and mapped PE image'
+    if args.function_cases:
+        report['function_cases_sha256'] = hashlib.sha256(case_bytes).hexdigest()
     if args.target:report['target_sha256']=hashlib.sha256(args.target.read_bytes()).hexdigest()
     (args.out/'report.json').write_text(json.dumps(report,indent=2)+'\n')
     print(json.dumps({k:v for k,v in report.items() if k!='cases'},indent=2))

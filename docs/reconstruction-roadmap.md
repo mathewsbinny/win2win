@@ -48,21 +48,24 @@ adapter and hybrid harness can then develop against the same record and fixture.
   for uncertain data. Include a non-leaf caller that exercises the object
   across a calling-convention boundary. The first example is the
   [resource object fixture](../tools/source-reconstruction/README.md#verify-the-named-resource-object).
-- [ ] **Add a source-level differential gate.** Compare return values,
+- [x] **Add a source-level differential gate.** Compare return values,
   calling convention, stack cleanup, preserved registers, observable memory
   changes, and relevant callback and exception order. Exercise normal and
   failure paths. Keep instruction traces, scratch registers, and exact writes
   available as diagnostics and as separate gates for machine-level rebuilds.
-- [ ] **Emit a readable project and verify it three ways.** Produce buildable
+- [x] **Emit a readable project and verify it three ways.** Produce buildable
   modules, headers, functions, and types, with a manifest mapping them to the
   original image. Compare the original, rebuilt Win32, and compatibility x64
   under the same inputs. Begin with the authored fixture and repeat on the
-  bounded BFBC2 object and caller.
-- [ ] **Pilot one decompiler adapter on non-leaf code.** Feed it pinned
+  bounded BFBC2 object and caller. The consolidated gate passed ten matching
+  inputs for each fixture.
+- [x] **Pilot one decompiler adapter on non-leaf code.** Feed it pinned
   function boundaries, known call targets, and verified RTTI and layout
   evidence. Import candidate bodies, types, and unresolved claims. Record
   acceptance, rejection, and manual corrections against the same verifier.
-  Use the results to select the next function families.
+  The [Ghidra pilot](../tools/source-reconstruction/README.md#pilot-ghidra-on-pinned-non-leaf-constructors)
+  recovered both non-leaf callers and their helpers, and the generated
+  C++ passed the same three-way cases. Broader function shapes remain open.
 - [ ] **Pin the hybrid Win32 compiler and CRT boundary.** Record the
   original compiler and CRT evidence from the PE imports, toolchain and
   runtime metadata, and the recovered call sites. For BFBC2, verify the

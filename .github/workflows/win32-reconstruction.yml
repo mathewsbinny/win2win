@@ -115,6 +115,16 @@ jobs:
           --tool build/win2win.exe --out build/win32-hybrid
       - name: Verify persisted Win32 replay
         run: python -B tools/source-reconstruction/verify_replay_checkpoint.py --out build/win32-replay-checkpoint
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Compare the original, Win32 rebuild, and compatibility x64
+        run: >-
+          python -B tools/source-reconstruction/verify_three_way_object.py
+          --tool build/win2win.exe --original build/win32-hybrid/original.exe
+          --source-report build/win32-hybrid/source-report.json
+          --compatibility-cases build/win32-hybrid/compatibility-cases.json
+          --hybrid-report build/win32-hybrid/hybrid-report.json --out build/win32-three-way
       - uses: actions/upload-artifact@v6
         if: always()
         with:
@@ -129,5 +139,6 @@ jobs:
             build/win32-handoff/bundle/
             build/win32-replay-checkpoint/*.json
             build/win32-hybrid/*.json
+            build/win32-three-way/three-way-report.json
           retention-days: 14
           if-no-files-found: warn

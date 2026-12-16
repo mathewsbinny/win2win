@@ -228,6 +228,7 @@ def main():
                     "expected a PE32/i386 native probe")
             comparisons = compare_linked_bodies(pe, probe, args.probe_map, record["bodies"])
         results, cases = compare_cases(pe, record, args.probe, evidence)
+    case_bytes = (json.dumps(cases, indent=2) + "\n").encode()
     passed = all(row["first_difference"] is None for row in results)
     report = {"schema": "win2win.source-recovery-verification.v1", "behavior_matches": passed,
               "record_sha256": digest(raw_record), "original_sha256": record["image_sha256"],
@@ -235,9 +236,10 @@ def main():
               "probe_map_sha256": digest(args.probe_map.read_bytes()), "graph_pins": record["graph_pins"],
               "pinned_instructions": len(evidence[3]), "original_bodies": evidence[1],
               "linked_body_comparisons": comparisons, "vtable_symbols": record.get("vtable_symbols", {}),
+              "compatibility_cases_sha256": digest(case_bytes),
               "whole_pe_identity": False, "cases": results}
     args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    args.compatibility_cases.write_text(json.dumps(cases, indent=2) + "\n", encoding="utf-8")
+    args.compatibility_cases.write_bytes(case_bytes)
     return int(not passed)
 
 
