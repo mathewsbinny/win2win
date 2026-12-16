@@ -18,6 +18,8 @@ U32 Process::callback(U32 address,std::span<const U32> args,bool stdcall,
     }
     BoundaryProfile::Callback profile(boundary_profile_.get());
     const auto saved=cpu;
+    const CallbackStep callback_step{
+        address, !options.multithreaded && saved.eip>=0xf0000000u && apis_.contains(saved.eip)};
     auto& callback_stack=guest_thread_settings(0xfffffffeu)->callback_stack;
     const auto entry_stack=saved.r[ESP]-U32((args.size()+1)*4);
     const auto previous_stack=std::exchange(callback_stack,entry_stack);
@@ -135,7 +137,7 @@ U32 Process::callback(U32 address,std::span<const U32> args,bool stdcall,
                 else if(has_guest_hooks_.load(std::memory_order_relaxed) && dispatch_guest_hook()) {
                     previous_pc.reset();
                     ++executed_instructions;
-                } else step_guest(previous_pc,"untranslated callback instruction",address);
+                } else step_guest(previous_pc,"untranslated callback instruction",callback_step);
             }
         }
         if(!exited_ && cpu.r[ESP]!=saved.r[ESP]-(stdcall?0u:U32(args.size()*4)))throw GuestFault(FaultKind::unsupported,cpu.eip,"callback ABI stack cleanup mismatch");

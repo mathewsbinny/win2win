@@ -637,6 +637,10 @@ if(BUILD_TESTING AND WIN2WIN_CONFORMANCE)
       --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
       --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/guest_seh_program)
     set_tests_properties(guest_seh_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME nested_callback_fault COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/nested_callback_fault.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/nested_callback_fault)
+    set_tests_properties(nested_callback_fault PROPERTIES TIMEOUT 600)
     add_test(NAME x87_precision_controls COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/x87_precision_controls.py
       --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
       --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/x87_precision_controls)
@@ -669,6 +673,10 @@ if(BUILD_TESTING AND WIN2WIN_CONFORMANCE)
       --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
       --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/guest_stack_recovery_program)
     set_tests_properties(guest_stack_recovery_program PROPERTIES TIMEOUT 360 SKIP_RETURN_CODE 77)
+    add_test(NAME guest_callback_fault_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/guest_callback_fault_program.py
+      --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
+      --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/guest_callback_fault_program)
+    set_tests_properties(guest_callback_fault_program PROPERTIES TIMEOUT 360)
     add_test(NAME crt_nonlocal_program COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/crt_nonlocal_program.py
       --tool $<TARGET_FILE:win2win> --cxx ${CMAKE_CXX_COMPILER} --cmake ${CMAKE_COMMAND}
       --ninja ${WIN2WIN_TEST_NINJA} --out ${CMAKE_CURRENT_BINARY_DIR}/crt_nonlocal_program)

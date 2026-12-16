@@ -384,6 +384,28 @@ Both fixture programs exit with 37. The `_fixture_cycle` symbol supplies a negat
 The exporter also supports a conditional branch that tests a recovered call's return value for zero and jumps to either of two recovered routines. To test it, build `fixtures/branch.cpp` with `--map`, then export `_branch_zero` and `_branch_nonzero` separately using their original virtual addresses. The fixture accepts `zero` or `nonzero` on its command line. The corresponding rebuilt programs exit with 17 and 43, respectively. Both branch destinations must be recoverable before the exporter writes a project.
 
 
+## Verify recovery from a real PE entry point
+
+Run the authored PE32 startup fixture from an MSVC x86 developer shell after
+installing `requirements-verification.txt`. Supply an existing Win2Win CLI and
+choose a fresh output directory.
+
+```powershell
+python -B "$tools/verify_pe_startup.py" --tool $win2win --out $replay
+```
+
+The gate recovers the startup path from the linked image's PE entry point and
+checks the fixture's recovered control flow against Win2Win's CFG. The fixture
+exercises a backward handoff, stack arguments and cleanup, Win32 imports,
+globals, a relocated pointer, static TLS, and a process-attach TLS callback.
+The original, rebuilt, and rebuilt-at-a-different-preferred-base executables
+must each exit with code 36 over ten fresh launches. Three negative cases
+require rejection before source emission.
+
+The report in `verification.json` records launch results, exact function
+bytes, relocation differences, and whole-PE equality. The verifier launches
+only the authored fixture and its rebuilt variants.
+
 ## Resolve supported Win32 imports
 
 The program exporter can resolve an absolute indirect call followed by `ret`, or an indirect tail jump, through the original PE's import address table. It verifies the named import and emits the corresponding Windows API call. The supported signatures are currently `kernel32.dll!GetACP` and `kernel32.dll!GetOEMCP`. Other IAT slots are rejected.

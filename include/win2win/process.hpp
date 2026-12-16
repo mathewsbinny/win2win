@@ -321,8 +321,9 @@ private:
     void finish_api(Api& api,std::uint64_t sequence,U32 stack,U32 return_address,U32 value,
                     std::optional<ApiContinuation> continuation={});
     void record_fault(GuestFault& fault,const Api* api=nullptr,std::uint64_t sequence=0);
+    struct CallbackStep { U32 entry; bool suspended_api; };
     unsigned step_guest(std::optional<U32>& previous_pc,const char* failure,
-                        std::optional<U32> callback_entry={},bool allow_hot_block=false,unsigned max_steps=1);
+                        std::optional<CallbackStep> callback={},bool allow_hot_block=false,unsigned max_steps=1);
     struct FastApis {
         U32 memcpy_fn{}, memmove_fn{}, memset_fn{};
         U32 get_current_thread_id{}, get_tick_count{}, qpc{};

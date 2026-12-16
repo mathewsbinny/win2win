@@ -314,6 +314,16 @@ the method ABI from emitted IR, and rejected three unsafe widening or
 narrowing cases. Native virtual layout and original caller lifetime remain
 open.
 
+The authored Win32 startup gate enters through the original PE entry
+point and checks eight recovered routines and one TLS callback against
+the Win2Win graph. The original, rebuilt, and alternate-base images
+matched across 30 native launches. Three malformed cases were rejected
+before emission. Exact function bytes matched for five of nine routines
+at the original base and zero of nine at the alternate base. Each
+rebuilt image added 21 relocation sites and removed 21 original sites.
+Both whole PE comparisons differed.
+See [the PE startup gate](../tools/source-reconstruction/README.md#verify-recovery-from-a-real-pe-entry-point).
+
 The standalone Win32 checkout rebuilt the authored PE fixture byte for byte
 and passed 20 native launches. Its consumer accounted for all 82 indexed
 entries and verified all six graph artifacts from the reconstructed fixture.

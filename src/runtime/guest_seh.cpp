@@ -123,8 +123,10 @@ bool call_vectored(Process& process, Win32State::VectoredHandlers& handlers,U32 
     return false;
 }
 
+enum class ExceptionSource { software, stack_overflow, instruction_fault, callback_retry };
+
 U32 resume_exception(Process& process,const Cpu& saved,const Context& original,U32 context_address,
-                     StackBounds active_stack,U32 initial_frame,U32 flags,bool software) {
+                     StackBounds active_stack,U32 initial_frame,U32 flags,ExceptionSource source) {
     if (flags&noncontinuable)
         fault(process,"attempted to continue a noncontinuable exception");
     Context edited{};
@@ -141,10 +143,15 @@ U32 resume_exception(Process& process,const Cpu& saved,const Context& original,U
     permitted[49]=edited[49]; // ESP.
     if (edited!=permitted || memory.load(saved.fs_base,32)!=initial_frame)
         fault(process,"modified continuation context or registration chain");
+    // The suspended API expects the callback to return through its original frame.
+    if (source==ExceptionSource::callback_retry &&
+        (edited[45]!=original[45] || edited[46]!=original[46] || edited[49]!=original[49]))
+        fault(process,"callback fault continuation must retry at the original instruction and stack frame");
     const auto restored_fp=resume_exception_fp(process,saved.fp,edited);
     const bool moved_pc=edited[46]!=original[46], moved_stack=edited[49]!=original[49];
     if (moved_pc || moved_stack) {
         auto pc=edited[46], esp=edited[49];
+        const bool software=source==ExceptionSource::software;
         if (software) {
             if (!moved_pc) pc=memory.load(saved.r[ESP],32);
             if (!moved_stack) esp=saved.r[ESP]+20; // Return address and four RaiseException arguments.
@@ -337,8 +344,6 @@ U32 dispatch(Process& process) {
 }
 } // namespace seh4
 
-enum class ExceptionSource { software, stack_overflow, instruction_fault };
-
 std::optional<U32> walk_exception_handlers(Process& process,U32 code,U32 flags,
                                           std::span<const U32> arguments,ExceptionSource source) {
     const bool software=source==ExceptionSource::software;
@@ -389,13 +394,14 @@ std::optional<U32> walk_exception_handlers(Process& process,U32 code,U32 flags,
             if (process.exited()) return 0u;
         }
         return resume_exception(process,saved_cpu,original_context,context_address,
-                                active_stack,initial_frame,flags,software);
+                                active_stack,initial_frame,flags,source);
     };
     if (call_vectored(process,state.vectored_exceptions,vectored_pointers)) {
         if (process.exited()) return 0;
         return resume();
     }
     if (process.exited()) return 0;
+    if (source==ExceptionSource::callback_retry) return std::nullopt;
 
     for(unsigned visited=0;frame!=end_of_chain;++visited) {
         if(visited==chain_limit)fault(process,"registration chain limit");
@@ -786,7 +792,7 @@ void install_guest_exception_apis(Process& p, const char* crt_dll) {
 }
 
 bool try_dispatch_guest_fault(Process& process, const GuestFault& fault, U32 fault_pc,
-                              Process::ThreadSettings& thread) {
+                              Process::ThreadSettings& thread, bool callback_retry) {
     auto& cpu = process.cpu;
     auto& memory = process.memory;
     const auto access = fault.memory_access;
@@ -795,17 +801,19 @@ bool try_dispatch_guest_fault(Process& process, const GuestFault& fault, U32 fau
     const bool integer_divide=fault.kind==FaultKind::divide && fault.divide_error.has_value();
     const bool simd_fault=fault.kind==FaultKind::floating && fault.simd_fault_mxcsr.has_value();
     const bool x87_fault=fault.kind==FaultKind::floating && fault.x87_pending_status.has_value();
-    if ((!access_violation && !integer_divide && !simd_fault && !x87_fault) || process.state().callback_depth ||
-        thread.seh_dispatch_active || !cpu.fs_valid)
+    if ((!access_violation && !integer_divide && !simd_fault && !x87_fault) ||
+        (process.state().callback_depth && !callback_retry) || thread.seh_dispatch_active || !cpu.fs_valid)
         return false;
 
     const auto guard = thread.stack_guard;
+    const bool guard_access=guard && fault.address >= guard && fault.address - guard < Memory::PAGE;
     const auto stack_pointer = cpu.r[ESP];
     const bool fetching=(access&Memory::Execute)!=0;
+    if (callback_retry && (!access_violation || fetching || guard_access))
+        return false;
     const U32 operation=fetching?8u:(access&Memory::Write)?1u:0u;
     const std::array<U32, 2> arguments{operation,fault.address};
-    if (access_violation && !fetching && guard && !thread.stack_guard_consumed &&
-        fault.address >= guard && fault.address - guard < Memory::PAGE &&
+    if (access_violation && !fetching && guard_access && !thread.stack_guard_consumed &&
         stack_pointer >= guard && stack_pointer - guard < 2 * Memory::PAGE) {
         const auto emergency = guard - U32(detail::stack_emergency - Memory::PAGE);
         memory.protect(emergency, detail::stack_emergency, Memory::Read | Memory::Write);
@@ -819,7 +827,7 @@ bool try_dispatch_guest_fault(Process& process, const GuestFault& fault, U32 fau
     }
 
     if (process.state().vectored_exceptions.entries.empty() &&
-        memory.load(cpu.fs_base,32)==guest_seh::end_of_chain)
+        (callback_retry || memory.load(cpu.fs_base,32)==guest_seh::end_of_chain))
         return false;
     cpu.eip = fault_pc;
     if (simd_fault) {
@@ -842,7 +850,8 @@ bool try_dispatch_guest_fault(Process& process, const GuestFault& fault, U32 fau
     const U32 code=access_violation?0xc0000005u:
         fault.divide_error==DivideError::zero_divisor?0xc0000094u:0xc0000095u;
     const auto parameters=access_violation?std::span<const U32>{arguments}:std::span<const U32>{};
-    return guest_seh::walk_exception_handlers(process,code,0,parameters,
-                                              guest_seh::ExceptionSource::instruction_fault).has_value();
+    const auto source=callback_retry?guest_seh::ExceptionSource::callback_retry:
+        guest_seh::ExceptionSource::instruction_fault;
+    return guest_seh::walk_exception_handlers(process,code,0,parameters,source).has_value();
 }
 }

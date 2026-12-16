@@ -113,6 +113,10 @@ jobs:
         run: >-
           python -B tools/source-reconstruction/verify_hybrid_win32.py
           --tool build/win2win.exe --out build/win32-hybrid
+      - name: Compare original, rebuilt, and rebased Win32 startup
+        run: >-
+          python -B tools/source-reconstruction/verify_pe_startup.py
+          --tool build/win2win.exe --out build/win32-pe-startup
       - name: Verify native Win32 insertion lock and TLS protocol
         run: python -B tools/source-reconstruction/verify_registration_locks.py --out build/win32-registration-locks
       - name: Verify persisted Win32 replay

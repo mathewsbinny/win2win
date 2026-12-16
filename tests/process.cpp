@@ -488,6 +488,94 @@ void test_mixed_file_cursor(const std::filesystem::path& root) {
 
 template<class F> void fault(F&& f,wr::FaultKind kind){bool caught=false;try{f();}catch(const wr::GuestFault& e){caught=true;CHECK(e.kind==kind);}CHECK(caught);}
 }
+void test_callback_fault_retry() {
+    enum Mode : wr::U32 { read, write, decline, redirect, move_stack, move_frame, nested, execute };
+    constexpr wr::U32 entry=0x401000, api_return=0x401004, callback=0x401010;
+    constexpr wr::U32 handler=0x401020, frame_handler=0x401030;
+    constexpr wr::U32 page=0x402000, target=page+0x100, value=0x12345678;
+    constexpr wr::U32 thunk=0x403100, test_mode=0x403104, handler_count=0x403108;
+    const auto guest_step=[](wr::Cpu& cpu,wr::Memory& memory,std::uint64_t&) {
+        const auto mode=memory.load(test_mode,32);
+        switch(cpu.eip) {
+        case entry:
+            if(mode==decline) {
+                wr::push(cpu,memory,frame_handler);
+                wr::push(cpu,memory,memory.load(cpu.fs_base,32));
+                memory.store(cpu.fs_base,cpu.r[wr::ESP],32);
+            }
+            wr::push(cpu,memory,api_return);
+            cpu.eip=memory.load(thunk,32);
+            return true;
+        case api_return:
+            cpu.eip=wr::pop(cpu,memory);
+            return true;
+        case callback:
+            CHECK(cpu.callback_depth==1);
+            if(mode==write)memory.store(target,value,32);
+            else if(mode==execute)memory.check(target,1,wr::Memory::Execute);
+            cpu.r[wr::EAX]=memory.load(target,32);
+            cpu.eip=wr::pop(cpu,memory);
+            return true;
+        case handler: {
+            CHECK(cpu.callback_depth==2);
+            memory.store(handler_count,memory.load(handler_count,32)+1,32);
+            const auto pointers=memory.load(cpu.r[wr::ESP]+4,32);
+            const auto record=memory.load(pointers,32);
+            const auto context=memory.load(pointers+4,32);
+            CHECK(memory.load(record,32)==0xc0000005u);
+            CHECK(memory.load(record+12,32)==callback && memory.load(record+16,32)==2);
+            CHECK(memory.load(record+20,32)==(mode==write?1u:0u) && memory.load(record+24,32)==target);
+            CHECK(memory.load(context+184,32)==callback);
+            if(mode==nested)(void)memory.load(target,32);
+            if(mode==redirect)memory.store(context+184,api_return,32);
+            if(mode==move_stack)memory.store(context+196,memory.load(context+196,32)+4,32);
+            if(mode==move_frame)memory.store(context+180,memory.load(context+180,32)+4,32);
+            if(mode==read || mode==write)memory.protect(page,4096,wr::Memory::Read|wr::Memory::Write);
+            cpu.r[wr::EAX]=mode==decline?0u:0xffffffffu;
+            cpu.eip=wr::pop(cpu,memory);
+            cpu.r[wr::ESP]+=4;
+            return true;
+        }
+        case frame_handler:
+            throw std::logic_error("a callback instruction fault dispatched a frame handler");
+        }
+        return false;
+    };
+
+    for(const Mode mode : {read,write,decline,redirect,move_stack,move_frame,nested,execute}) {
+        wr::Process process(guest_step);
+        process.load(image());
+        const auto teb=process.cpu.fs_base;
+        process.register_api("fixture.dll","InvokeCallback",0,[=](wr::Process& guest) {
+            const auto esp=guest.cpu.r[wr::ESP];
+            const auto result=guest.callback(callback,{});
+            CHECK(guest.cpu.r[wr::ESP]==esp && guest.cpu.fs_base==teb);
+            CHECK(guest.cpu.callback_depth==0 && guest.cpu.thread_id==1);
+            return result;
+        });
+        process.memory.store(thunk,process.resolve("fixture.dll","InvokeCallback"),32);
+        process.memory.store(test_mode,mode,32);
+        process.memory.store(target,mode==write?0u:value,32);
+        process.memory.protect(page,4096,0);
+        CHECK(call(process,"AddVectoredExceptionHandler",{1,handler}));
+        try {
+            CHECK(process.run()==value);
+            CHECK(mode==read || mode==write);
+        } catch(const wr::GuestFault& fault) {
+            CHECK(mode!=read && mode!=write);
+            if(mode==redirect || mode==move_stack || mode==move_frame) {
+                CHECK(fault.kind==wr::FaultKind::unsupported);
+                CHECK(std::string_view(fault.what()).find("must retry at the original instruction")!=std::string_view::npos);
+            } else {
+                CHECK(fault.kind==wr::FaultKind::memory && fault.address==target);
+                CHECK(fault.memory_access==(mode==execute?wr::Memory::Execute:wr::Memory::Read));
+            }
+        }
+        CHECK(process.memory.load(handler_count,32)==(mode==execute?0u:1u));
+        CHECK(process.cpu.callback_depth==0);
+    }
+}
+
 int main(){
 #ifdef _WIN32
     SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX);
@@ -575,6 +663,7 @@ try{
     std::vector<std::uint8_t> million(1000000,'a');CHECK(wr::sha256(million)=="cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
     test_indirect_site_trace();
     test_callback_lock_handoff();
+    test_callback_fault_retry();
     {
         wr::Process startup(step);
         startup.load(image());

@@ -789,7 +789,7 @@ void Process::write_first_hit(std::ostream& out,const FirstHit& event) {
 }
 
 unsigned Process::step_guest(std::optional<U32>& previous_pc,const char* failure,
-                             std::optional<U32> callback_entry,bool allow_hot_block,unsigned max_steps) {
+                             std::optional<CallbackStep> callback,bool allow_hot_block,unsigned max_steps) {
     if(options.crash_context && !options.multithreaded)crash_guest_context_=capture_guest_context();
     const auto pc=cpu.eip;
     HotBlockRun hot{};
@@ -853,7 +853,7 @@ unsigned Process::step_guest(std::optional<U32>& previous_pc,const char* failure
                 }
                 GuestFault fault(FaultKind::untranslated,pc,failure);
                 fault.previous_guest_pc=previous_pc;
-                fault.callback_entry=callback_entry;
+                if(callback)fault.callback_entry=callback->entry;
                 throw fault;
             }
             record_slice();
@@ -868,7 +868,7 @@ unsigned Process::step_guest(std::optional<U32>& previous_pc,const char* failure
             }
             GuestFault fault(FaultKind::untranslated,pc,failure);
             fault.previous_guest_pc=previous_pc;
-            fault.callback_entry=callback_entry;
+            if(callback)fault.callback_entry=callback->entry;
             throw fault;
         }
     } catch(GuestFault& fault) {
@@ -876,7 +876,7 @@ unsigned Process::step_guest(std::optional<U32>& previous_pc,const char* failure
         record_slice();
         const auto fault_pc=(hot.completed || slice.completed)?cpu.eip:pc;
         auto& thread=*guest_thread_settings(0xfffffffeu);
-        if (!try_dispatch_guest_fault(*this, fault, fault_pc, thread)) {
+        if (!try_dispatch_guest_fault(*this, fault, fault_pc, thread, callback && callback->suspended_api)) {
             if(options.crash_context)record_fault(fault);
             throw;
         }
