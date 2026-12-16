@@ -1,5 +1,9 @@
 # BFBC2 full-parity roadmap and acceptance audit
 
+This document defines the BFBC2 gameplay acceptance matrix. The
+[reconstruction roadmap](reconstruction-roadmap.md) tracks source recovery,
+standalone Win32, and native ports against their own milestones.
+
 ## Current audit (2026-12-09)
 
 **35/100 across 13 of 33 accepted checks.** Win2Win reaches the BFBC2 menu

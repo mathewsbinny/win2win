@@ -4,9 +4,11 @@ New users and continuation agents should start with
 [`docs/quick-start.md`](docs/quick-start.md). It gives the build, evidence,
 iteration, batching, differential-testing, and handoff order of operations.
 
-A developing static-recompilation tool for **PE32/i386 Windows programs**, with
-**native Windows x64** as the first intended game host. Guest registers, pointers,
-flags and addresses remain 32-bit; they are not widened into host pointers.
+Win2Win reconstructs and recompiles **PE32/i386 Windows programs**. The
+current Windows x64 compatibility backend preserves 32-bit guest registers,
+pointers, flags, and addresses. The
+[reconstruction roadmap](docs/reconstruction-roadmap.md) tracks readable C++,
+standalone Win32, compatibility x64, native x64, and later Windows ARM64.
 
 ## What exists now
 
@@ -33,10 +35,10 @@ Operation Aurora. The current BFBC2 and Bink audit pins 4,981,133 instruction
 boundaries and admits 97,530 of 98,100 reviewed function entries. All 22
 Verification Mode tests passed on the audited source.
 
-Checkpoint 1783 generated the pinned instruction map with complete emission.
-Its native build is paused before linking, with Aurora frame timing still
-pending. See [current status](docs/status.md) for separate discovery, dispatch,
-correctness, and gameplay results.
+Checkpoints 1782 and 1783 are retired. Checkpoint 1784 is planned after the
+maintenance pass and fresh audit. See [current status](docs/status.md) for
+checkpoint history and separate discovery, dispatch, correctness, and
+gameplay results.
 
 ## Build
 

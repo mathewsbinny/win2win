@@ -1,0 +1,126 @@
+# Win2Win reconstruction and native port roadmap
+
+Win2Win should recover a readable, buildable C++ source tree from a Windows
+PE32/i386 executable. The project should also be able to emit a standalone
+Win32 executable, a compatibility x64 executable, and a native x64 executable as
+the recovered program becomes portable. BFBC2 is the first target. Windows
+ARM64 is a later backend. AMD64 is the Windows x64 target.
+
+The original Win32 program is the reference for behavioral comparisons.
+The existing compatibility x64 backend preserves guest x86 state and layouts
+and can run while source recovery is incomplete. The native x64 backend uses
+the Windows x64 ABI and host-width pointers where the evidence supports them.
+Both backends should consume the same recovery evidence as the source exporter.
+
+## Starting point
+
+The [current status](status.md#win32-source-reconstruction) records 14,243
+byte-verified bodies out of 98,358 indexed Win32 entries and a bounded startup
+checkpoint with 2,989 non-null C++ initializer slots verified in order. These
+numbers describe function-byte and startup evidence. Readable source coverage
+and standalone gameplay parity still need their own measurements.
+
+The [reconstruction tools](../tools/source-reconstruction/README.md) already
+provide pinned graph checks, native Win32 fixtures, paired replay, and
+reproducible checkpoint receipts. Reuse these gates as broader C++ recovery
+and the executable backends come online. Live BFBC2 gameplay is deferred.
+Start with offline evidence and authored native fixtures.
+
+## First implementation batch
+
+Do the shared record, named layout, and source-level differential gate
+together on one object and non-leaf caller. Carry that same case into the
+three-way build before expanding to more BFBC2 functions. The decompiler
+adapter and hybrid harness can then develop against the same record and fixture.
+
+## Phase 1 — Readable source and Win32 reconstruction
+
+- [ ] **Define the shared recovery record.** Bind each function and type to
+  the input image hash, graph revision, original addresses, and supporting
+  evidence. Record entries, alternate entries, direct and indirect targets,
+  ABI details, relocations, data references, and unresolved assumptions. Prove
+  that a second authored PE can use the same format.
+- [ ] **Build a named layout for one allocator or resource-loader object.**
+  Give verified fields names and preserve size, alignment, and offset
+  assertions for Win32. Use evidence-backed placeholder names or opaque fields
+  for uncertain data. Include a non-leaf caller that exercises the object
+  across a calling-convention boundary.
+- [ ] **Add a source-level differential gate.** Compare return values,
+  calling convention, stack cleanup, preserved registers, observable memory
+  changes, and relevant callback and exception order. Exercise normal and
+  failure paths. Keep instruction traces, scratch registers, and exact writes
+  available as diagnostics and as separate gates for machine-level rebuilds.
+- [ ] **Emit a readable project and verify it three ways.** Produce buildable
+  modules, headers, functions, and types, with a manifest mapping them to the
+  original image. Compare the original, rebuilt Win32, and compatibility x64
+  under the same inputs. Begin with the authored fixture and repeat on the
+  bounded BFBC2 object and caller.
+- [ ] **Pilot one decompiler adapter on non-leaf code.** Feed it pinned
+  function boundaries, known call targets, and verified RTTI and layout
+  evidence. Import candidate bodies, types, and unresolved claims. Record
+  acceptance, rejection, and manual corrections against the same verifier.
+  Use the results to select the next function families.
+- [ ] **Demonstrate hybrid Win32 integration on an authored fixture.** Run
+  recovered C++ alongside original code and exercise calls in both
+  directions. Record ABI, layout, import, relocation, and TLS dependencies.
+  Report whether the recovered body ran and where execution returned to
+  original code. Repeat offline against a bounded BFBC2 module using the
+  locally supplied image.
+- [ ] **Replace original code subsystem by subsystem.** Prioritize startup
+  and allocator/resource dependencies on the verified path, then engine
+  initialization, rendering, and gameplay. Measure source that builds,
+  recovered code that actually executes, and fallback use independently.
+  Mark every unresolved entry or target with the evidence still needed.
+- [ ] **Prove standalone Win32 startup and playability.** Reconstruct the
+  real PE entry path, imports, TLS, C and C++ initializers, and subsequent game
+  entry. Once live testing resumes, compare startup, menu, a playable level,
+  and save/load using the same installed assets and matched inputs. Standalone
+  acceptance requires a build that executes no original-code fallback.
+- [ ] **Expand the Win32 parity matrix.** Use the
+  relevant scenarios in the [BFBC2 parity audit](roadmap.md) for full gameplay
+  coverage. Report the result against the standalone build.
+- [ ] **Qualify exact PE reproduction.** Use a separate reproducible build lane
+  that tracks code, relocations, data, sections, and linker metadata. Record
+  the file hash and any differences independently of source acceptance.
+
+## Phase 2 — Native x64 and later ARM64
+
+Verified Phase 1 modules can enter Phase 2 while Win32 reconstruction continues.
+The first native x64 milestone is one evidence-backed module with working
+boundaries and matched behavior.
+
+- [ ] **Classify values before widening.** Distinguish native pointers,
+  guest addresses, relative offsets, handles, and fixed-width scalars. Track
+  data ownership and all known layout consumers. Keep file formats, guest
+  memory layouts, and legacy DLL contracts at their documented widths.
+- [ ] **Specify native layouts and boundary adapters.** Add architecture-specific
+  size, alignment, and offset assertions alongside Win32 assertions. Cover
+  argument and return passing, callbacks, allocation ownership, and all
+  conversions between native and legacy layouts.
+- [ ] **Pilot type-driven rewrites in Clang.** Apply only proven pointer,
+  calling-convention, and Windows API changes for the first module. Flag
+  ambiguous narrowing, layout assumptions, inline assembly, and unresolved
+  machine semantics for review. Exercise both accepted and rejected rewrites
+  with authored fixtures.
+- [ ] **Compare the first native module with both references.** Compare against
+  the original Win32 and rebuilt Win32 on matched input. Check state and output
+  equivalence at module boundaries, including failure and cleanup behavior.
+  Keep the compatibility x64 output available as a separately tested mode.
+- [ ] **Integrate a native x64 executable.** Expand verified modules and
+  retire transition adapters as their callers migrate. Test startup, menu,
+  gameplay, save/load, and the applicable full parity matrix. Run matched
+  performance measurements after the behavior gates pass and live testing
+  resumes.
+- [ ] **Qualify Windows ARM64 later.** Reuse the proven shapes and verification
+  inputs. Add ARM64 ABI, layout, callback, unwind, and native fixture evidence
+  before claiming target support.
+
+## Evidence required for each batch
+
+Record the executable and toolchain identities, preserve the pinned BFBC2
+graph and known valid boundaries and targets, and run the relevant native
+fixtures plus all 22 Verification Mode tests. Store failure inputs and the
+first reproducible divergence. Keep discovery, dispatch, and behavioral
+correctness separate in the report. Track readable source coverage, executed
+fallback, exact function bytes, relocation differences, whole-PE identity,
+and live gameplay scenarios as independent measures.

@@ -1,5 +1,9 @@
 # Win32 source reconstruction
 
+See the [reconstruction roadmap](../../docs/reconstruction-roadmap.md) for
+the planned source, executable, and native port milestones and their acceptance
+gates.
+
 The source exporter recovers selected i386 PE leaf routines as C++. It accepts original virtual addresses and writes a source manifest with the original image hash and verified instruction bytes. The generated replay executable calls the recovered functions using Win32.
 
 The optional [Win32 compatibility workflow](../../.github/workflows/win32-reconstruction.yml)

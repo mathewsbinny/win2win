@@ -1050,6 +1050,9 @@ handled four API calls, and recorded zero interpreter fallback. The
 
 ## Win32 source reconstruction
 
+The [reconstruction roadmap](reconstruction-roadmap.md) lists the implementation
+tasks and acceptance gates for readable C++, standalone Win32, and native ports.
+
 The separate 98,358-row x86 source index has **14,243 byte-verified function
 bodies**. A bounded BFBC2 startup checkpoint verified behavior for **2,989 of
 2,989 non-null C++ initializer slots** in order. The standalone x86 menu,
