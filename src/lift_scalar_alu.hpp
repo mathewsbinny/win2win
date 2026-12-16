@@ -19,5 +19,6 @@ struct AluInstruction {
 
 AluInstruction lower(const Instruction& instruction, bool skip_flags);
 std::string render(const AluInstruction& instruction);
+std::optional<std::string> render_deferred_read(const AluInstruction& instruction);
 
 } // namespace wr::lift_scalar_alu

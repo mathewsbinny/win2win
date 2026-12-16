@@ -529,6 +529,8 @@ Add `--experimental-deferred-cpp-stack` to a fast function project to
 measure deferred faults from pushes, pops, calls, and returns. The
 experimental path publishes ESP only after the memory accesses succeed
 and reads an indirect call's target before pushing the return address.
+Flat read-only scalar arithmetic and comparisons return through the checked
+memory path before committing flags or destination registers when a read fails.
 With this option, C++ slices proven to exit through statuses publish their
 progress and local CPU state explicitly. The manifest reports their count
 under `status_only_slices`.

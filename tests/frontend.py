@@ -2723,6 +2723,24 @@ class Frontend(unittest.TestCase):
         manifest = json.loads((project / 'manifest.json').read_bytes())
         self.assertEqual(manifest['status_only_slices'], 1)
 
+    def test_status_only_slice_defers_read_only_scalar_alu_faults(self):
+        # cmp byte [ecx],0; test word [ecx],dx; adc eax,[ecx]; sbb eax,[ecx]; ret.
+        # The second function has segmented and read-modify-write accesses.
+        code = bytes.fromhex('803900 668511 1301 1b01 c3').ljust(0x20, b'\xcc')
+        code += bytes.fromhex('640301 0101 c3')
+        project = self.path / 'deferred_read_only_alu'
+        self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
+                    '--experimental-deferred-cpp-stack', '--seed', '0x401020')
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        readonly, other = source.split('void fn_401020(', 1)
+        self.assertIn('PageSliceRun& run) noexcept', readonly)
+        self.assertEqual(readonly.count('wr::detail::load_flat_deferred('), 4)
+        self.assertIn('wr::sub(s,a,b,32,s.flags&wr::CF)', readonly)
+        self.assertIn('wr::add(s,a,b,32,s.flags&wr::CF)', readonly)
+        self.assertNotIn('wr::detail::load_flat_deferred(', other)
+        self.assertIn('PageSliceProgress', other)
+        self.assertEqual(json.loads((project / 'manifest.json').read_bytes())['status_only_slices'], 1)
+
     def test_fast_cpp_division_status_reaches_dispatcher(self):
         # idiv ecx; div word [eax]; ret.
         image = make_pe(bytes.fromhex('f7f9 66f730 c3'))

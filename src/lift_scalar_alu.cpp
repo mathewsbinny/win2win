@@ -61,6 +61,16 @@ std::string render_value(const AluInstruction& instruction, const std::string& w
     throw std::logic_error("invalid scalar operation");
 }
 
+std::string render_plain(const AluInstruction& instruction, const std::string& operation,
+                         std::string operands) {
+    auto statement = "{" + std::move(operands);
+    if (instruction.flags == Flags::after_store) statement += "auto f=wr::capture_flag_state(s);";
+    statement += "auto v="+operation+";";
+    statement += instruction.destination ? lift_operands::render_write(*instruction.destination,"v") : "(void)v;";
+    if (instruction.flags == Flags::after_store) statement += "wr::commit_flag_state(s,f);";
+    return statement+"}";
+}
+
 } // namespace
 
 AluInstruction lower(const Instruction& instruction, bool skip_flags) {
@@ -93,12 +103,27 @@ std::string render(const AluInstruction& instruction) {
             ">(at,[&](wr::U32 a){f=wr::capture_flag_state(s);return "+operation+
             ";});wr::commit_flag_state(s,f);}";
     }
-    auto statement = "{auto a="+lift_operands::render_read(*instruction.left)+";"+right;
-    if (instruction.flags == Flags::after_store) statement += "auto f=wr::capture_flag_state(s);";
-    statement += "auto v="+operation+";";
-    statement += instruction.destination ? lift_operands::render_write(*instruction.destination,"v") : "(void)v;";
-    if (instruction.flags == Flags::after_store) statement += "wr::commit_flag_state(s,f);";
-    return statement+"}";
+    return render_plain(instruction, operation, "auto a="+lift_operands::render_read(*instruction.left)+";"+right);
+}
+
+std::optional<std::string> render_deferred_read(const AluInstruction& instruction) {
+    using lift_operands::MemoryOperand;
+    if (instruction.atomic || instruction.flags != Flags::update ||
+        !instruction.left || !instruction.right ||
+        (instruction.destination && std::holds_alternative<MemoryOperand>(*instruction.destination)))
+        return std::nullopt;
+    const auto* left = std::get_if<MemoryOperand>(&*instruction.left);
+    const auto* right = std::get_if<MemoryOperand>(&*instruction.right);
+    if (bool(left) == bool(right)) return std::nullopt;
+    const auto& read = left ? *left : *right;
+    if (read.address.segment != x86_operands::SegmentOverride::none || read.width != instruction.width ||
+        (read.width != 8 && read.width != 16 && read.width != 32))
+        return std::nullopt;
+
+    // Read the operand before committing flags or a partial register write.
+    return render_plain(instruction, render_value(instruction, std::to_string(instruction.width)),
+                        lift_operands::render_deferred_read(*instruction.left, "a") +
+                        lift_operands::render_deferred_read(*instruction.right, "b"));
 }
 
 } // namespace wr::lift_scalar_alu

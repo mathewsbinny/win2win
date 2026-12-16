@@ -566,6 +566,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
                     deferred_effect=lift_scalar_transfer::render_deferred_stack(*lowered.scalar_transfer);
                 else if(lowered.control_transfer)
                     deferred_effect=lift_control_transfer::render_deferred(*lowered.control_transfer);
+                else if(lowered.scalar_alu)
+                    deferred_effect=lift_scalar_alu::render_deferred_read(*lowered.scalar_alu);
             }
         }
         if(unsupported_reason){emit_unsupported_instruction(body,*unsupported_reason);body<<'\n';}

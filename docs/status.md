@@ -186,6 +186,20 @@ alternating runs, the state-backed and local variants took 118.74 ms and
 123.71 ms median respectively, with overlapping ranges. The local variant
 was left in the scratch experiment.
 
+With deferred C++ stack faults enabled, flat read-only scalar ALU
+instructions now send memory failures through the dispatcher before
+updating guest flags or registers. The 8,269-site Clang and LLD sample
+increased from 161 to 192 status-only slices. Handler-bearing unwind
+records fell from 1,659 to 1,610, and the executable shrank by
+6,144 bytes. The instruction map and dispatch hashes matched. With the
+option disabled, all 555 generated C++ source and header hashes matched.
+
+The 60 authored fault and retry vectors passed on each compiler variant
+with software and hardware memory faults and with both CPU storage modes.
+The fixture checked cross-page failures, prepaid instruction budgets,
+flags and partial-register writes. All six full graph pins and 22
+Verification Mode tests passed.
+
 The status-only direct-call census covered 558 caller slices in a bounded
 20,536-instruction BFBC2 sample. Of the 79 callers whose statically
 chained callees already used status-only exits and whose own operations
