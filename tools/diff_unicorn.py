@@ -9,6 +9,7 @@ stubs can also be compared by call order and input arguments.
 from __future__ import annotations
 
 import argparse
+from hashlib import sha256
 import json
 from pathlib import Path
 import random
@@ -556,6 +557,62 @@ def discover_direct_callees(mapped_images: list[tuple[int, int, bytes, list[int]
     return []
 
 
+VECTOR_OUTCOMES = (
+    'return_matched', 'return_failed', 'memory_fault_matched', 'memory_fault_failed',
+    'oracle_skipped', 'untranslated', 'runner_missing', 'deferred',
+)
+
+
+def file_digest(path: Path) -> str:
+    content = sha256()
+    with path.open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            content.update(chunk)
+    return content.hexdigest()
+
+
+def optional_comparison_failed(report: dict[str, Any]) -> bool:
+    return any(report[kind]['totals']['different'] or report[kind]['totals']['unavailable']
+               for kind in ('arithmetic_status', 'stub_calls') if kind in report)
+
+
+def record_coverage(report: dict[str, Any], provenance: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
+    vectors = dict.fromkeys(VECTOR_OUTCOMES, 0)
+    dispositions = dict.fromkeys(('matched', 'failed', 'incomplete', 'deferred'), 0)
+    requested = 0
+    for row in rows:
+        outcomes = row['vector_outcomes']
+        if sum(outcomes.values()) != row['vectors_requested']:
+            raise RuntimeError(f"differential vector accounting mismatch for request {row['request_index']}")
+        requested += row['vectors_requested']
+        for name, count in outcomes.items():
+            vectors[name] += count
+        matched = outcomes['return_matched'] + outcomes['memory_fault_matched']
+        if outcomes['return_failed'] or outcomes['memory_fault_failed']:
+            disposition = 'failed'
+        elif outcomes['deferred']:
+            disposition = 'deferred'
+        elif matched and matched == row['vectors_requested']:
+            disposition = 'matched'
+        else:
+            disposition = 'incomplete'
+        row['disposition'] = disposition
+        dispositions[disposition] += 1
+    status = 'incomplete'
+    if dispositions['failed'] or 'runner_error' in provenance or optional_comparison_failed(report):
+        status = 'failed'
+    elif rows and dispositions['matched'] == len(rows):
+        status = 'complete'
+    report['coverage'] = {
+        'status': status,
+        'requested_functions': len(rows), 'unique_entries': len({row['entry'] for row in rows}),
+        'requested_vectors': requested, 'function_dispositions': dispositions,
+        'vector_outcomes': vectors, 'requests': rows,
+    }
+    report['provenance'] = provenance
+    return report
+
+
 def run_differential_test(
     image: Path,
     runner: Path,
@@ -570,18 +627,41 @@ def run_differential_test(
     compare_memory_faults: bool = False,
     fallback_interpreter: bool = False,
     compare_arithmetic_status: bool = False,
+    require_complete: bool = False,
 ) -> dict[str, Any]:
     rng = random.Random(seed)
+    requested_vectors = max(0, vectors_per_fn)
+    coverage_rows = [
+        {'request_index': i, 'entry': f'0x{entry:08x}', 'vectors_requested': requested_vectors,
+         'vector_outcomes': dict.fromkeys(VECTOR_OUTCOMES, 0) | {'deferred': requested_vectors}}
+        for i, entry in enumerate(functions)
+    ]
+    input_files = [(image, file_digest(image)), (runner, file_digest(runner))]
+    request = {
+        'image_sha256': input_files[0][1], 'runner_sha256': input_files[1][1], 'modules': [],
+        'functions': functions, 'vectors_per_function': vectors_per_fn, 'seed': seed, 'budget': budget,
+        'max_verified_functions': max_verified_functions, 'stubs': stubs or [],
+        'auto_stub_callees': auto_stub_callees, 'fallback_interpreter': fallback_interpreter,
+        'compare_memory_faults': compare_memory_faults, 'compare_arithmetic_status': compare_arithmetic_status,
+    }
     mapped_images: list[tuple[int, int, bytes, list[int]]] = []
     base, size, mapped, prots = parse_pe32_mapped(image)
+    request['image_base'] = base
     mapped_images.append((base, size, mapped, prots))
     module_paths: list[Path] = []
     for mod_path, mod_base in (modules or []):
+        mod_sha = file_digest(mod_path)
+        input_files.append((mod_path, mod_sha))
         mb, ms, mm, mp = parse_pe32_mapped(mod_path, rebase_to=mod_base)
+        request['modules'].append({'name': mod_path.name, 'sha256': mod_sha,
+                                   'requested_base': mod_base, 'effective_base': mb})
         mapped_images.append((mb, ms, mm, mp))
         module_paths.append(mod_path)
 
+    provenance = {'request': request,
+                  'request_sha256': sha256(json.dumps(request, separators=(',', ':'), sort_keys=True).encode()).hexdigest()}
     oracle = UnicornOracle(mapped_images, track_memory_faults=compare_memory_faults)
+    runnable_requests: list[tuple[dict[str, Any], int]] = []
     runnable_vectors: list[dict[str, Any]] = []
     uc_results: list[dict[str, Any]] = []
     skipped_functions = 0
@@ -597,9 +677,11 @@ def run_differential_test(
     stub_totals = {'matched': 0, 'different': 0, 'unavailable': 0, 'matched_calls': 0}
     stub_observations: list[dict[str, Any]] = []
 
-    for fn in functions:
+    for fn, coverage in zip(functions, coverage_rows):
         if max_verified_functions is not None and admitted_functions >= max_verified_functions:
             break
+        outcomes = coverage['vector_outcomes']
+        outcomes['deferred'] = 0
         fn_vecs: list[dict[str, Any]] = []
         fn_uc: list[dict[str, Any]] = []
         auto_stubs: list[tuple[int, int, int]] | None = None
@@ -618,11 +700,19 @@ def run_differential_test(
             if ures['ok'] or (compare_memory_faults and 'fault_access' in ures):
                 fn_vecs.append(vec)
                 fn_uc.append(ures)
+                runnable_requests.append((coverage, vi))
+            else:
+                coverage.setdefault('gaps', []).append({
+                    'vector_index': vi, 'outcome': 'oracle_skipped',
+                    'reason': ures.get('error', 'oracle did not produce a comparable result'),
+                    'stop_pc': ures.get('eip'),
+                })
         function = function_results.setdefault(fn, {
             'entry': f'0x{fn:08x}', 'passed': 0, 'failed': 0,
             'untranslated': 0, 'oracle_skipped': 0,
         })
         function['oracle_skipped'] += vectors_per_fn - len(fn_vecs)
+        outcomes['oracle_skipped'] = requested_vectors - len(fn_vecs)
         if compare_memory_faults:
             function.setdefault('memory_faults', dict.fromkeys(fault_totals, 0))
         if fallback_interpreter:
@@ -664,45 +754,77 @@ def run_differential_test(
         }
     if trace_stubs:
         report['stub_calls'] = {'totals': stub_totals, 'observations': stub_observations}
-    if not runnable_vectors:
-        return report
-
-    with tempfile.TemporaryDirectory() as tmp:
-        spec_path = Path(tmp) / 'batch.spec'
-        out_path = Path(tmp) / 'batch.json'
-        write_diff_spec(spec_path, runnable_vectors)
-        cmd = [str(runner), str(image)]
-        for mp in module_paths:
-            cmd.extend(['--module', str(mp)])
-        if fallback_interpreter:
-            cmd.append('--fallback-interpreter')
-        cmd.extend(['--diff-function', str(spec_path), str(out_path)])
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if proc.returncode != 0 or not out_path.is_file():
-            raise RuntimeError(f'Win2Win diff runner failed (rc={proc.returncode}): {proc.stderr.strip()}')
-        w2w_batch = json.loads(out_path.read_text(encoding='utf-8'))
-
-    w2w_cases = w2w_batch['cases']
-    if len(w2w_cases) != len(uc_results):
-        raise RuntimeError(f'case count mismatch: uc={len(uc_results)} w2w={len(w2w_cases)}')
+    try:
+        w2w_cases = []
+        if runnable_vectors:
+            with tempfile.TemporaryDirectory() as tmp:
+                spec_path = Path(tmp) / 'batch.spec'
+                out_path = Path(tmp) / 'batch.json'
+                write_diff_spec(spec_path, runnable_vectors)
+                provenance['runner_spec_sha256'] = file_digest(spec_path)
+                cmd = [str(runner), str(image)]
+                for mp in module_paths:
+                    cmd.extend(['--module', str(mp)])
+                if fallback_interpreter:
+                    cmd.append('--fallback-interpreter')
+                cmd.extend(['--diff-function', str(spec_path), str(out_path)])
+                proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                if proc.returncode != 0 or not out_path.is_file():
+                    raise RuntimeError(f'Win2Win diff runner failed (rc={proc.returncode}): {proc.stderr.strip()}')
+                raw = out_path.read_bytes()
+                provenance['runner_receipt_sha256'] = sha256(raw).hexdigest()
+                w2w_cases = json.loads(raw.decode('utf-8'))['cases']
+        if len(w2w_cases) != len(uc_results):
+            raise RuntimeError(f'case count mismatch: uc={len(uc_results)} w2w={len(w2w_cases)}')
+        if any(file_digest(path) != expected for path, expected in input_files):
+            raise RuntimeError('differential image, runner, or module input changed during verification')
+        for idx, (vec, result) in enumerate(zip(runnable_vectors, w2w_cases)):
+            if result.get('entry') != vec['entry']:
+                raise RuntimeError(
+                    f"runner case {idx} entry mismatch: expected 0x{vec['entry']:08x}, got {result.get('entry')!r}")
+            if require_complete and type(result.get('ok')) is not bool:
+                raise RuntimeError(f'runner case {idx} has missing or invalid completion status')
+            if require_complete and result['ok']:
+                for field in ('eip', 'flags'):
+                    if type(result.get(field)) is not int:
+                        raise RuntimeError(f'runner case {idx} has missing or invalid {field}')
+                if 'defined_flags' in result and type(result['defined_flags']) is not int:
+                    raise RuntimeError(f'runner case {idx} has invalid defined_flags')
+                if isinstance(result.get('regs'), list) and any(type(reg) is not int for reg in result['regs']):
+                    raise RuntimeError(f'runner case {idx} has invalid register values')
+            if fallback_interpreter:
+                attempts = result.get('fallback_attempts')
+                retired = result.get('fallback_interpreted_instructions')
+                if not isinstance(attempts, int) or not isinstance(retired, int) or not 0 <= retired <= attempts:
+                    raise RuntimeError(f'runner case {idx} has missing or invalid fallback dispatch counts')
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError) as error:
+        if not require_complete:
+            raise
+        # A partial positional receipt cannot prove which requests returned
+        # results, particularly when several vectors share an entry address.
+        provenance['runner_error'] = str(error)
+        for coverage, vector_index in runnable_requests:
+            coverage['vector_outcomes']['runner_missing'] += 1
+            coverage.setdefault('gaps', []).append({'vector_index': vector_index, 'outcome': 'runner_missing'})
+        return record_coverage(report, provenance, coverage_rows)
 
     passed = 0
     failures: list[dict[str, Any]] = []
     untranslated_skipped = 0
-    for idx, (vec, ures, wres) in enumerate(zip(runnable_vectors, uc_results, w2w_cases)):
-        if wres.get('entry') != vec['entry']:
-            raise RuntimeError(
-                f"runner case {idx} entry mismatch: expected 0x{vec['entry']:08x}, got {wres.get('entry')!r}")
+    for idx, (vec, ures, wres, request) in enumerate(zip(runnable_vectors, uc_results, w2w_cases, runnable_requests)):
+        coverage, vector_index = request
+        outcomes = coverage['vector_outcomes']
         function = function_results[vec['entry']]
         if fallback_interpreter:
-            attempts = wres.get('fallback_attempts')
-            retired = wres.get('fallback_interpreted_instructions')
-            if not isinstance(attempts, int) or not isinstance(retired, int) or not 0 <= retired <= attempts:
-                raise RuntimeError(f'runner case {idx} has missing or invalid fallback dispatch counts')
             for totals in (report['fallback_dispatch'], function['fallback_dispatch']):
-                totals['attempted_vectors'] += attempts > 0
-                totals['retired_instructions'] += retired
+                totals['attempted_vectors'] += wres['fallback_attempts'] > 0
+                totals['retired_instructions'] += wres['fallback_interpreted_instructions']
         untranslated = not wres.get('ok') and wres.get('fault_kind') == 'untranslated'
+        if untranslated:
+            coverage.setdefault('gaps', []).append({
+                'vector_index': vector_index, 'outcome': 'untranslated',
+                'reason': wres.get('error'), 'stop_pc': wres.get('eip'),
+            })
         fault_diffs = compare_memory_fault(ures, wres) if not ures['ok'] and not untranslated else []
         if trace_stubs:
             same_boundary = ures['ok'] == wres.get('ok') and ures['eip'] == wres.get('eip')
@@ -731,10 +853,12 @@ def run_differential_test(
                     })
             fault_totals[disposition] += 1
             function['memory_faults'][disposition] += 1
+            outcomes['untranslated' if untranslated else f'memory_fault_{disposition}'] += 1
             continue
         if untranslated:
             untranslated_skipped += 1
             function['untranslated'] += 1
+            outcomes['untranslated'] += 1
             continue
         if compare_arithmetic_status and wres.get('ok'):
             observations = compare_fp_status(ures, wres)
@@ -753,8 +877,10 @@ def run_differential_test(
         if not diffs:
             passed += 1
             function['passed'] += 1
+            outcomes['return_matched'] += 1
         else:
             function['failed'] += 1
+            outcomes['return_failed'] += 1
             failures.append({
                 'case_index': idx,
                 'entry': f"0x{vec['entry']:08x}",
@@ -773,7 +899,15 @@ def run_differential_test(
         'failed': len(failures),
         'failures': failures[:50],
     })
-    return report
+    return record_coverage(report, provenance, coverage_rows)
+
+
+def result_exit(report: dict[str, Any], require_complete: bool) -> int:
+    if (report['failed'] or report.get('memory_faults', {}).get('failed')
+            or optional_comparison_failed(report)
+            or 'runner_error' in report['provenance']):
+        return 1
+    return 3 if require_complete and report['coverage']['status'] != 'complete' else 0
 
 
 def main() -> int:
@@ -798,8 +932,12 @@ def main() -> int:
                         help='Compare first unmapped/protected read, write, or execute faults separately from return state')
     parser.add_argument('--compare-arithmetic-status', action='store_true',
                         help='Compare MXCSR and x87 status on returning vectors in a separate report')
+    parser.add_argument('--require-complete', action='store_true',
+                        help='Exit 3 if any requested work was deferred, skipped, or untranslated without a mismatch')
     parser.add_argument('--report', type=Path, help='Optional JSON report output path')
     args = parser.parse_args()
+    if args.require_complete and (args.vectors < 1 or args.budget < 1 or args.max_functions < 0):
+        parser.error('--require-complete requires positive vectors and budget and a nonnegative cap')
 
     modules: list[tuple[Path, int | None]] = []
     manifest = args.runner.parent.parent / 'generated' / 'manifest.json'
@@ -840,6 +978,7 @@ def main() -> int:
         compare_memory_faults=args.compare_memory_faults,
         fallback_interpreter=args.fallback_interpreter,
         compare_arithmetic_status=args.compare_arithmetic_status,
+        require_complete=args.require_complete,
     )
     if args.report:
         args.report.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
@@ -865,27 +1004,29 @@ def main() -> int:
               f"untranslated={faults['untranslated']}")
         for fail in faults['failures'][:10]:
             print(f"  MISMATCH {fail['entry']} (case {fail['case_index']}): {'; '.join(fail['diffs'])}")
-    status_issues = 0
     if args.compare_arithmetic_status:
         status = report['arithmetic_status']
         totals = status['totals']
-        status_issues = totals['different'] + totals['unavailable']
         print(f"arithmetic-status diff: matched={totals['matched']}, different={totals['different']}, "
               f"unavailable={totals['unavailable']}")
         for vector in status['observations'][:10]:
             for item in vector['observations']:
                 print(f"  STATUS {vector['entry']} (case {vector['case_index']}): {item['field']} "
                       f"{item['state']}, uc={item['unicorn']!r}, w2w={item['win2win']!r}")
-    stub_issues = 0
     if 'stub_calls' in report:
         calls = report['stub_calls']
         totals = calls['totals']
-        stub_issues = totals['different'] + totals['unavailable']
         print(f"stub-call diff: matched={totals['matched']}, different={totals['different']}, "
               f"unavailable={totals['unavailable']}, matched_calls={totals['matched_calls']}")
         for vector in calls['observations'][:10]:
             print(f"  STUB {vector['entry']} (case {vector['case_index']}): {vector}")
-    return int(bool(report['failed'] or fault_failures or status_issues or stub_issues))
+    if args.require_complete:
+        coverage = report['coverage']
+        print(f"differential coverage: {coverage['status']} "
+              f"({coverage['requested_functions']} function requests, {coverage['requested_vectors']} vectors)")
+        if 'runner_error' in report['provenance']:
+            print(f"  RUNNER {report['provenance']['runner_error']}")
+    return result_exit(report, args.require_complete)
 
 
 if __name__ == '__main__':

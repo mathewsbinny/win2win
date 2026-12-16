@@ -124,6 +124,86 @@ class DiffUnicornTests(unittest.TestCase):
             '0x00401008': (0, 0, 0, 2), '0x0040100c': (1, 1, 0, 0),
         })
 
+    def test_coverage_partitions_duplicate_requests_partial_vectors_and_cap(self) -> None:
+        entry = 0x401000
+        same = {'ok': True, 'eip': diff_unicorn.SENTINEL, 'regs': [0] * 8,
+                'flags': 0, 'xmm': ['00' * 16] * 8, 'dumps': []}
+        memory_fault = {'ok': False, 'fault_kind': 'memory', 'fault_access': 'read',
+                        'fault_address': 0x500000, 'eip': entry}
+        oracle_results = [same, {'ok': False}, memory_fault, same]
+        runner_results = [same, memory_fault, {'ok': False, 'fault_kind': 'untranslated'}]
+
+        def run_fixture(command, **_):
+            Path(command[-1]).write_text(json.dumps({'cases': [dict(result, entry=entry) for result in runner_results]}))
+            return subprocess.CompletedProcess(command, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / 'leaf.exe'
+            module = Path(tmp) / 'helper.dll'
+            image.write_bytes(build_synthetic_pe32(b'\xc3'))
+            module.write_bytes(build_synthetic_pe32(b'\x90\xc3'))
+            with patch.object(diff_unicorn, 'UnicornOracle') as oracle, \
+                    patch.object(diff_unicorn.subprocess, 'run', side_effect=run_fixture):
+                oracle.return_value.run_vector.side_effect = oracle_results
+                report = diff_unicorn.run_differential_test(
+                    image, image, [entry, entry, entry + 0x10], modules=[(module, 0x500000)],
+                    vectors_per_fn=2, max_verified_functions=2, compare_memory_faults=True, require_complete=True)
+
+        coverage = report['coverage']
+        self.assertEqual((coverage['requested_functions'], coverage['unique_entries'], coverage['requested_vectors']),
+                         (3, 2, 6))
+        self.assertEqual(coverage['function_dispositions'], {'matched': 0, 'failed': 0, 'incomplete': 2, 'deferred': 1})
+        self.assertEqual(coverage['vector_outcomes'], {
+            'return_matched': 1, 'return_failed': 0, 'memory_fault_matched': 1, 'memory_fault_failed': 0,
+            'oracle_skipped': 1, 'untranslated': 1, 'runner_missing': 0, 'deferred': 2,
+        })
+        self.assertEqual([row['request_index'] for row in coverage['requests']], [0, 1, 2])
+        self.assertEqual([row['entry'] for row in coverage['requests']], ['0x00401000', '0x00401000', '0x00401010'])
+        self.assertEqual(coverage['requests'][0]['gaps'][0]['vector_index'], 1)
+        self.assertEqual(coverage['requests'][0]['gaps'][0]['outcome'], 'oracle_skipped')
+        self.assertEqual(coverage['requests'][1]['gaps'][0]['outcome'], 'untranslated')
+        request = report['provenance']['request']
+        self.assertEqual(request['modules'][0]['requested_base'], 0x500000)
+        self.assertEqual(request['modules'][0]['effective_base'], 0x500000)
+        self.assertNotEqual(request['image_sha256'], request['modules'][0]['sha256'])
+        self.assertEqual(len(report['provenance']['request_sha256']), 64)
+        self.assertEqual(len(report['provenance']['runner_spec_sha256']), 64)
+        self.assertEqual(len(report['provenance']['runner_receipt_sha256']), 64)
+        self.assertEqual(diff_unicorn.result_exit(report, False), 0)
+        self.assertEqual(diff_unicorn.result_exit(report, True), 3)
+
+    def test_strict_coverage_exit_distinguishes_incomplete_and_protocol_failure(self) -> None:
+        entry = 0x401000
+        same = {'ok': True, 'eip': diff_unicorn.SENTINEL, 'regs': [0] * 8,
+                'flags': 0, 'xmm': ['00' * 16] * 8, 'dumps': []}
+        cases = (
+            ('matched', [same, same], [same, same], 0, 'return_matched'),
+            ('oracle skipped', [{'ok': False}, {'ok': False}], [], 3, 'oracle_skipped'),
+            ('untranslated', [same, same], [{'ok': False, 'fault_kind': 'untranslated'}] * 2, 3, 'untranslated'),
+            ('mismatch', [same, same], [dict(same, regs=[1] * 8), dict(same, regs=[1] * 8)], 1, 'return_failed'),
+            ('runner short receipt', [same, same], [same], 1, 'runner_missing'),
+            ('runner malformed receipt', [same, same], [same, dict(same, flags=None)], 1, 'runner_missing'),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / 'leaf.exe'
+            image.write_bytes(build_synthetic_pe32(b'\xc3'))
+            for name, oracle_results, runner_results, status, disposition in cases:
+                with self.subTest(name=name):
+                    def run_fixture(command, **_):
+                        Path(command[-1]).write_text(json.dumps({
+                            'cases': [dict(result, entry=entry) for result in runner_results],
+                        }))
+                        return subprocess.CompletedProcess(command, 0)
+                    with patch.object(diff_unicorn, 'UnicornOracle') as oracle, \
+                            patch.object(diff_unicorn.subprocess, 'run', side_effect=run_fixture) as runner:
+                        oracle.return_value.run_vector.side_effect = oracle_results
+                        report = diff_unicorn.run_differential_test(
+                            image, image, [entry], vectors_per_fn=2, require_complete=True)
+                        self.assertEqual(runner.call_count, int(name != 'oracle skipped'))
+                    self.assertEqual(report['coverage']['vector_outcomes'][disposition], 2)
+                    self.assertEqual(sum(report['coverage']['vector_outcomes'].values()), 2)
+                    self.assertEqual(diff_unicorn.result_exit(report, True), status)
+
     @unittest.skipUnless(diff_unicorn.Uc is not None, 'unicorn package not installed')
     def test_memory_faults_are_compared_separately_from_returning_vectors(self) -> None:
         # Each authored function occupies one 16-byte slot.
