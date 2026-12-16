@@ -405,6 +405,13 @@ same slice. Build the project with the `windows-clang` preset. Set
 project using C++ throughout. Other instructions and interrupted runs use
 the generated C++ path.
 
+Fast function lifting can omit flag updates across a local branch when the
+guarded path overwrites those flags before any read. This includes
+deterministic paths through intervening instructions and branches that
+read flags the producer preserves. A short slice or stale code proof uses
+the normal path and preserves the flags observable at that stop. The project manifest counts
+the emitted proofs in `cross_block_flag_groups`.
+
 With `--incremental-layout`, LLVM runs from unnamed functions are grouped
 in `.ll` files by 128 KiB guest address ranges. Recovered source groups
 use their own modules. Ninja can compile the modules in parallel and

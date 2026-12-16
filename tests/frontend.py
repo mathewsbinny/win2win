@@ -2172,6 +2172,51 @@ class Frontend(unittest.TestCase):
         self.assertIn('if(s.eip!=0x401009u)return;', helper)
         self.assertNotIn('switch(s.eip)', helper)
 
+    def test_cross_block_flag_proof_follows_transfers_and_keeps_flag_readers(self):
+        # add eax,1; mov ecx,eax; jmp target; padding; sub edx,edx; ret.
+        project = self.path / 'add_jump'
+        image = make_pe(bytes.fromhex('83c001 89c1 eb01 90 29d2 c3'))
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen')
+        text = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        first = text.split('case 0x401000u:', 1)[1].split('case 0x401003u:', 1)[0]
+        self.assertIn('completed+4u<=limit && budget>=3u', first)
+        self.assertIn('auto v=a+b;', first)
+        self.assertIn('wr::add(s,a,b,32)', first)
+        manifest = json.loads((project / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['cross_block_flag_groups'], 1)
+
+        # A faulting load before the overwrite makes the producer flags observable.
+        project = self.path / 'fault_before_overwrite'
+        image = make_pe(bytes.fromhex('83c001 eb01 90 8b11 29db c3'))
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen')
+        manifest = json.loads((project / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['cross_block_flag_groups'], 0)
+
+        # INC preserves CF, so JB may read it while JZ must see INC's flags.
+        # Both arms replace the flags written by INC and preserve CF.
+        for label, condition, optimized in (('carry', '72', True), ('zero', '74', False)):
+            with self.subTest(condition=label):
+                project = self.path / label
+                self.invoke('project', make_pe(bytes.fromhex(f'40 {condition}02 49 c3 42 c3')),
+                            project, '--function-lift', '--fast-codegen')
+                text = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+                first = text.split('case 0x401000u:', 1)[1].split('case 0x401001u:', 1)[0]
+                self.assertEqual('completed+3u<=limit && budget>=2u' in first, optimized)
+                if optimized:
+                    self.assertIn('if((s.flags&wr::CF)!=0)', first)
+
+        # LOOP consumes ECX. LOOPE also depends on the producer's ZF.
+        for label, condition, optimized in (('loop', 'e2', True), ('loope', 'e1', False)):
+            with self.subTest(condition=label):
+                project = self.path / label
+                self.invoke('project', make_pe(bytes.fromhex(f'83c001 {condition}03 29d2 c3 29db c3')),
+                            project, '--function-lift', '--fast-codegen')
+                text = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+                first = text.split('case 0x401000u:', 1)[1].split('case 0x401003u:', 1)[0]
+                self.assertEqual('completed+3u<=limit && budget>=2u' in first, optimized)
+                if optimized:
+                    self.assertIn('wr::set_reg(s,wr::ECX,wr::reg(s,wr::ECX,32)-1,32);', first)
+
     def test_compare_branch_elides_flags_only_when_both_paths_overwrite(self):
         # cmp al, -1; je taken; nop; sub ecx,ecx; ret; taken: sub edx,edx; ret
         for label, taken in (('overwrite', '29d2'), ('reads_flags', '11d2')):

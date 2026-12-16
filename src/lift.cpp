@@ -92,6 +92,8 @@ ZydisAccessedFlagsMask overwritten_status_flags(const Instruction& instruction) 
         return status_flags;
     case ZYDIS_MNEMONIC_INC: case ZYDIS_MNEMONIC_DEC:
         return status_flags&~ZYDIS_CPUFLAG_CF;
+    case ZYDIS_MNEMONIC_CLC: case ZYDIS_MNEMONIC_STC: case ZYDIS_MNEMONIC_CMC:
+        return ZYDIS_CPUFLAG_CF;
     case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_XOR:
     case ZYDIS_MNEMONIC_TEST:
         // The runtime leaves the raw AF bit intact even when it becomes undefined.
@@ -99,6 +101,11 @@ ZydisAccessedFlagsMask overwritten_status_flags(const Instruction& instruction) 
     default:
         return 0;
     }
+}
+
+ZydisAccessedFlagsMask affected_status_flags(ZydisAccessedFlagsMask overwritten) {
+    // Logical operations preserve raw AF but invalidate its definition.
+    return overwritten==logic_flags?status_flags:overwritten;
 }
 
 ZydisAccessedFlagsMask read_status_flags(const Instruction& instruction) {
@@ -109,6 +116,8 @@ ZydisAccessedFlagsMask read_status_flags(const Instruction& instruction) {
     case ZYDIS_MNEMONIC_ADC: case ZYDIS_MNEMONIC_SBB: case ZYDIS_MNEMONIC_RCL:
     case ZYDIS_MNEMONIC_RCR: case ZYDIS_MNEMONIC_CMC:
         return tested|ZYDIS_CPUFLAG_CF;
+    case ZYDIS_MNEMONIC_LOOPE: case ZYDIS_MNEMONIC_LOOPNE:
+        return tested|ZYDIS_CPUFLAG_ZF;
     default:
         return tested;
     }
@@ -156,7 +165,10 @@ std::optional<std::string> omit_status_flags(const Instruction& instruction) {
     using lift_scalar_alu::Flags;
     if(!overwritten_status_flags(instruction))return std::nullopt;
     if(instruction.decoded.mnemonic==ZYDIS_MNEMONIC_CMP ||
-       instruction.decoded.mnemonic==ZYDIS_MNEMONIC_TEST)return std::string{};
+       instruction.decoded.mnemonic==ZYDIS_MNEMONIC_TEST ||
+       instruction.decoded.mnemonic==ZYDIS_MNEMONIC_CLC ||
+       instruction.decoded.mnemonic==ZYDIS_MNEMONIC_STC ||
+       instruction.decoded.mnemonic==ZYDIS_MNEMONIC_CMC)return std::string{};
     const auto alu=lift_scalar_alu::lower(instruction,true);
     if(alu.flags!=Flags::omit)return std::nullopt;
     return lift_scalar_alu::render(alu);
@@ -769,9 +781,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         for(auto n=end;n>begin;--n) {
             const auto& instruction=graph.instructions.at(instruction_at(n-1).pc);
             const auto overwritten=overwritten_status_flags(instruction);
-            // Logical operations also invalidate the definition of AF.
-            const auto affected=overwritten==logic_flags?status_flags:overwritten;
-            if(!(flags_live&affected))flag_free[n-1-begin]=omit_status_flags(instruction);
+            if(!(flags_live&affected_status_flags(overwritten)))
+                flag_free[n-1-begin]=omit_status_flags(instruction);
             flags_live=(flags_live&~overwritten)|read_status_flags(instruction);
         }
         for(auto n=begin;n<end;++n) {
@@ -791,10 +802,11 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     // A bounded proof keeps loop handling and generated code size predictable.
     using FlagOverwritePath=std::vector<const PageInsn*>;
     const auto find_flag_overwrite=[&](Address pc,std::size_t size,const auto& instruction_at,
-                                       const auto& contains) -> FlagOverwritePath {
+                                       const auto& contains,ZydisAccessedFlagsMask remaining_flags,
+                                       bool require_crossing) -> FlagOverwritePath {
         FlagOverwritePath path;
-        auto remaining_flags=status_flags;
-        constexpr std::size_t max_steps=4;
+        bool crossed_block=false;
+        constexpr std::size_t max_steps=8;
         while(path.size()<max_steps && contains(pc)) {
             std::size_t low=0,high=size;
             while(low<high) {
@@ -807,19 +819,23 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             if(step.pc!=pc || !is_nonfaulting(step))return {};
             const auto& inst=graph.instructions.at(pc);
             if(read_status_flags(inst)&remaining_flags)return {};
+            crossed_block|=graph.blocks.contains(pc);
             path.push_back(&step);
             if(step.flow==Flow::normal) {
                 remaining_flags&=~overwritten_status_flags(inst);
-                if(!remaining_flags)return path;
+                if(!remaining_flags)
+                    return !require_crossing || crossed_block?std::move(path):FlagOverwritePath{};
                 pc=step.next;
             } else if(step.flow==Flow::jump && step.target) {
+                crossed_block=true;
                 pc=*step.target;
             } else return {};
         }
         return {};
     };
     const auto emit_flag_overwrite_path=[&](std::ostream& out,const FlagOverwritePath& path,
-                                            const auto& contains,bool llvm_has_effects=false) {
+                                            const auto& contains,std::size_t prefix_count,
+                                            bool llvm_has_effects=false) {
         if(llvm_has_effects)out<<"\n#ifndef WIN2WIN_LLVM_REGISTER_RUNS\n";
         for(const auto* step:path) {
             out<<"s.eip="<<number(step->pc)<<";";
@@ -827,7 +843,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         }
         if(llvm_has_effects)out<<"\n#endif\n";
         const auto& last=*path.back();
-        out<<"s.eip="<<number(last.next)<<";last_pc="<<number(last.pc)<<";completed+="<<path.size()+2
+        out<<"s.eip="<<number(last.next)<<";last_pc="<<number(last.pc)<<";completed+="<<path.size()+prefix_count
            <<"u;if(completed==limit)return;"
            <<(contains(last.next)?"goto "+label_name(last.next)+";":"return;");
     };
@@ -858,36 +874,51 @@ add_executable(recompiled_program main.cpp dispatch.cpp
            <<xmm_argument(ir->uses_xmm)<<")!=0;\n#else\n";
         return true;
     };
-    const auto emit_flags_across_branch=[&](std::ostream& out,std::size_t index,std::size_t size,
+    std::size_t cross_block_flag_groups=0;
+    const auto emit_cross_block_flags=[&](std::ostream& out,std::size_t index,std::size_t size,
                                            const auto& instruction_at,const auto& contains) {
         const auto& first=instruction_at(index);
         if(!project_options.function_lift || !project_options.fast_codegen ||
            !is_nonfaulting_straight(first) || index+1==size)return;
-        const auto& branch=instruction_at(index+1);
-        if(branch.pc!=first.next || !branch.target || !is_nonfaulting(branch) ||
-           (branch.flow!=Flow::jump && !branch.condition))return;
         const auto& inst=graph.instructions.at(first.pc);
-        const auto effects=branch.condition?compare_predicate(inst,*branch.condition):omit_status_flags(inst);
+        const auto affected=affected_status_flags(overwritten_status_flags(inst));
+        if(!affected)return;
+        const auto effects=omit_status_flags(inst);
         if(!effects)return;
-        const auto taken=find_flag_overwrite(*branch.target,size,instruction_at,contains);
-        if(taken.empty())return;
-        if(!branch.condition) {
-            begin_group(out,taken.size()+2);
+        const auto& branch=instruction_at(index+1);
+        if(branch.pc!=first.next || !branch.condition) {
+            const auto path=find_flag_overwrite(first.next,size,instruction_at,contains,affected,true);
+            if(path.empty())return;
+            ++cross_block_flag_groups;
+            begin_group(out,path.size()+1);
             out<<*effects<<'\n';
-            emit_flag_overwrite_path(out,taken,contains);
+            emit_flag_overwrite_path(out,path,contains,1);
             out<<"}\n";
             return;
         }
-        const auto fallthrough=find_flag_overwrite(branch.next,size,instruction_at,contains);
-        if(fallthrough.empty())return;
+        if(!branch.target || !is_nonfaulting(branch))return;
+        const auto comparison=compare_predicate(inst,*branch.condition);
+        if(!comparison && (read_status_flags(graph.instructions.at(branch.pc))&affected))return;
+        const auto taken=find_flag_overwrite(*branch.target,size,instruction_at,contains,affected,false);
+        const auto fallthrough=find_flag_overwrite(branch.next,size,instruction_at,contains,affected,false);
+        if(taken.empty() || fallthrough.empty())return;
+        ++cross_block_flag_groups;
         const auto max_path=std::max(taken.size(),fallthrough.size());
         out<<"if(guard.region_current() && completed+"<<max_path+2<<"u<=limit && budget>="<<max_path+1<<"u){\n";
-        const bool has_llvm=emit_llvm_branch(out,inst,*branch.condition,taken,fallthrough);
-        if(has_llvm)out<<"const bool take_branch=("<<*effects<<");\n#endif\n";
-        out<<"if("<<(has_llvm?"take_branch":*effects)<<"){budget-="<<taken.size()+1<<"u;";
-        emit_flag_overwrite_path(out,taken,contains,has_llvm);
+        const bool has_llvm=comparison && emit_llvm_branch(out,inst,*branch.condition,taken,fallthrough);
+        std::string predicate;
+        if(comparison) {
+            predicate=*comparison;
+        } else {
+            out<<*effects<<'\n';
+            emit_branch_counter_update(out,*branch.condition,"\n");
+            predicate=render_branch_predicate(*branch.condition);
+        }
+        if(has_llvm)out<<"const bool take_branch=("<<predicate<<");\n#endif\n";
+        out<<"if("<<(has_llvm?"take_branch":predicate)<<"){budget-="<<taken.size()+1<<"u;";
+        emit_flag_overwrite_path(out,taken,contains,2,has_llvm);
         out<<"}else{budget-="<<fallthrough.size()+1<<"u;";
-        emit_flag_overwrite_path(out,fallthrough,contains,has_llvm);
+        emit_flag_overwrite_path(out,fallthrough,contains,2,has_llvm);
         out<<"}}\n";
     };
     const auto emit_conditional_branch=[&](std::ostream& out,const PageInsn& pi,const auto& contains) {
@@ -1019,8 +1050,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             slice.guest_cases.push_back({pi.pc,slice.host_symbol,std::size_t(out.tellp())});
         emit_case_header(out,pi.pc,index,slice.byte_table,record,slice.local_labels.contains(pi.pc),slice.single_case);
         emit_llvm_memory_run(out,index,size,instruction_at,contains);
+        emit_cross_block_flags(out,index,size,instruction_at,contains);
         emit_straight_run(out,index,size,instruction_at,contains);
-        emit_flags_across_branch(out,index,size,instruction_at,contains);
         if(pi.unsupported)return false;
         if(pi.condition)
             emit_conditional_branch(out,pi,contains);
@@ -1758,6 +1789,8 @@ endif()
         manifest<<",\"incremental_layout\":"<<(stable_fn_groups?"true":"false");
     if(stable_fn_groups && range_kib!=default_range_kib)
         manifest<<",\"incremental_range_kib\":"<<range_kib;
+    if(project_options.function_lift && project_options.fast_codegen)
+        manifest<<",\"cross_block_flag_groups\":"<<cross_block_flag_groups;
     if(project_options.llvm_register_runs) {
         std::ranges::sort(llvm_instruction_sites);
         const auto duplicates=std::ranges::unique(llvm_instruction_sites);
