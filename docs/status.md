@@ -324,6 +324,18 @@ rebuilt image added 21 relocation sites and removed 21 original sites.
 Both whole PE comparisons differed.
 See [the PE startup gate](../tools/source-reconstruction/README.md#verify-recovery-from-a-real-pe-entry-point).
 
+The [BFBC2 CRT startup guard and lock](../tools/source-reconstruction/README.md#verify-the-bfbc2-crt-startup-guard-and-lock)
+now have native fixture gates. The batch checked all six graph pins,
+62 ordinary instruction boundaries, 72 direct edges, four import
+sites, and four static SEH ingress records. Three guard cases and
+eight lock cases matched original offline emulation across 40 native
+fixture launches. The reference and recovered function bytes and
+whole-PE bytes differed for both fixtures. The guard fixtures had
+three matching relative function relocation sites and the lock
+fixtures had zero. The lock gates the handoff to the C and C++
+initializer callbacks. Integrating the actual initializer bodies
+remains open.
+
 The standalone Win32 checkout rebuilt the authored PE fixture byte for byte
 and passed 20 native launches. Its consumer accounted for all 82 indexed
 entries and verified all six graph artifacts from the reconstructed fixture.

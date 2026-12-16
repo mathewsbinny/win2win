@@ -406,6 +406,36 @@ The report in `verification.json` records launch results, exact function
 bytes, relocation differences, and whole-PE equality. The verifier launches
 only the authored fixture and its rebuilt variants.
 
+## Verify the BFBC2 CRT startup guard and lock
+
+Supply the local BFBC2 PE and a bounded CFG rooted at the CRT startup
+routine. Run from an MSVC x86 developer shell with the reconstruction
+verification requirements installed.
+
+```powershell
+& $win2win cfg $game $startupCfg --entry-only --entry 0xc51e80 --max-instructions 12000
+python -B "$tools/verify_startup_guard.py" --image $game --cfg $startupCfg --caller 0xc51e80 --end 0xc52029 --epilogue 0xc52b1d --out $guardReplay
+python -B "$tools/verify_startup_lock.py" --image $game --cfg $startupCfg --caller 0xc51e80 --end 0xc52029 --epilogue 0xc52b1d --out $lockReplay
+```
+
+The bounded CFG can exit with status 3 after writing its output at the
+instruction limit. The exporters require complete evidence for their
+specific ranges before emitting either fixture. Verify the CFG ranges
+against the accepted full graph for the same image.
+
+The guard compares normal execution and exceptions before and after a
+partial output write. The original replay enters the scope filter and
+action explicitly. The authored and recovered Win32 fixtures exercise
+native exception dispatch through their PE entry points. The lock
+compares atomic acquisition, retries, re-entry, initializer dispatch,
+and release. Wait, fatal-error, and initializer calls use controlled
+callbacks.
+
+Each verifier writes behavior, function bytes, relocation sites, and
+whole-PE comparisons to separate reports. Whole-PE comparisons are
+between the authored reference and recovered fixture. BFBC2 supplies
+offline evidence and only the fixture images are launched.
+
 ## Resolve supported Win32 imports
 
 The program exporter can resolve an absolute indirect call followed by `ret`, or an indirect tail jump, through the original PE's import address table. It verifies the named import and emits the corresponding Windows API call. The supported signatures are currently `kernel32.dll!GetACP` and `kernel32.dll!GetOEMCP`. Other IAT slots are rejected.
