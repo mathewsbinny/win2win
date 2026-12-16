@@ -28,6 +28,8 @@ struct RunState {
 
 struct Run : RunState {
     std::ostringstream ir;
+    std::size_t first_fault_ordinal{};
+    bool multiple_fault_ordinals{};
 
     Emission function(ReturnType type,std::string_view symbol,std::span<const PointerParameter> parameters,
                       bool xmm_noalias=false,std::optional<PointerParameter> before_xmm={}) && {
@@ -779,7 +781,10 @@ std::optional<lift_sse_move::Operation> flat_sse_memory(const Instruction& instr
 }
 
 void emit_memory_status(Run& run,const std::string& failed,std::size_t index,std::string_view phase={}) {
-    const auto number=std::to_string(index+1);
+    const auto ordinal=index+1;
+    if(!run.first_fault_ordinal)run.first_fault_ordinal=ordinal;
+    else if(run.first_fault_ordinal!=ordinal)run.multiple_fault_ordinals=true;
+    const auto number=std::to_string(ordinal);
     const auto label=number+std::string(phase);
     run.ir<<"  br i1 "<<failed<<", label %fault."<<label<<", label %access."<<label
           <<"\nfault."<<label<<":\n";
@@ -1105,10 +1110,14 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
         run.ir<<"  store i32 "<<next_eip<<", ptr %next_eip, align 4\n";
     }
     run.finish({},"i32 0");
+    std::optional<std::size_t> single_fault_ordinal;
+    if(run.first_fault_ordinal && !run.multiple_fault_ordinals)
+        single_fault_ordinal=run.first_fault_ordinal;
     return MemoryRunEmission{std::move(run).function(ReturnType::i32,symbol,memory_run_parameters,
                                                      false,eip_parameter),
                              count,memory_count,scalar_memory_alu_count,scalar_memory_alu_writes,
-                             stack_count,uses_narrow_alu_load,fallthrough_uses_address,exit};
+                             stack_count,uses_narrow_alu_load,fallthrough_uses_address,exit,
+                             single_fault_ordinal};
 }
 
 std::string render_module(std::span<const Definition> definitions,bool exact_aliases,

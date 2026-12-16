@@ -75,6 +75,8 @@ struct MemoryRunEmission : Emission {
     bool uses_narrow_alu_load{};
     bool fallthrough_uses_address{};
     MemoryRunExit exit{};
+    // One-based index shared by every fault exit, when there is only one.
+    std::optional<std::size_t> single_fault_ordinal;
 };
 
 // The generated function returns zero on success or a one-based fault index.

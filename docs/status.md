@@ -372,6 +372,30 @@ covering checked read and write faults, branch and interior resumes,
 and budget stops. Linker maps confirmed seven fixture aliases with
 identical code folding disabled.
 
+Checked LLVM groups with one possible fault position now emit constant
+fault bookkeeping. This covers a single instruction as well as a
+faulting instruction after a retired prefix. The wrapper reports the
+exact faulting PC, publishes earlier retired instructions, and refunds
+prepaid slots after the fault. Groups with several possible fault
+positions keep their indexed PC tables.
+
+The pinned 45,964-site sample contains 6,506 groups with one possible
+fault position and 4,775 with several. The generated LLVM modules,
+dispatcher, and backend coverage report stayed byte-identical. Generated
+C++ shrank by 1,035,813 bytes, and the Clang/LLD executable shrank from
+24,145,408 to 24,011,264 bytes.
+In a separate linked experiment, adding `noexcept` to the generated LLVM
+declarations produced the same executable size and exception-record
+count as the baseline.
+
+Both software and hardware memory variants matched Unicorn on 62
+authored cases. Each native runner agreed across grouped and
+one-instruction dispatch with prepaid and unprepaid entry. The cases
+include a fault after a retired prefix, a refund for an unattempted
+instruction, and distinct read and write faults at one guest PC.
+All six BFBC2 and Bink graph pins matched, and all 22 Verification Mode
+tests passed.
+
 The existing Clang compact-code option reduced the sample executable to
 8,667,648 bytes. All 104 cached runtime objects and libraries matched.
 Warm rebuild times overlapped. The authored register loop took 51.52 ms

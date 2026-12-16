@@ -2811,7 +2811,10 @@ class Frontend(unittest.TestCase):
         self.assertEqual(first.count('call i32 @wr_llvm_memory_store_small'), 1)
         self.assertNotIn('@wr_llvm_memory_load32', first)
         source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
-        self.assertIn('pcs[]={0x401000u,0x401001u}', source)
+        self.assertRegex(source, r'if\(wr_llvm_memory_run_L_401000\([^\n]*\)\)\{\n'
+                         r's\.eip=0x401001u;last_pc=0x401000u;completed\+=1u;'
+                         r'run\.llvm_memory_fault_pending=true;return;\}')
+        self.assertNotIn('pcs[]={0x401000u,0x401001u}', source)
         self.assertIn('guard.before_deferred(0x401003u,', source)
         self.assertIn('fm.atomic_rmw<32>', source)
         dispatcher = (project / 'dispatch.cpp').read_text(encoding='utf-8')
@@ -3341,7 +3344,11 @@ class Frontend(unittest.TestCase):
                 if not optimized:
                     continue
                 source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
-                self.assertIn('pcs[]={0x401002u,0x401004u,0x401007u}', source)
+                if name == 'register_suffix':
+                    self.assertIn('budget+=2u;s.eip=0x401002u;run.llvm_memory_fault_pending=true;', source)
+                    self.assertNotIn('pcs[]={0x401002u,0x401004u,0x401007u}', source)
+                else:
+                    self.assertIn('pcs[]={0x401002u,0x401004u,0x401007u}', source)
                 self.assertIn('guard.before_deferred(0x401007u,', source)
                 self.assertIn('goto L_401007;', source)
                 ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
@@ -3425,7 +3432,7 @@ class Frontend(unittest.TestCase):
                     '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves',
                     '--experimental-llvm-terminal-jcc')
         source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
-        self.assertIn('pcs[]={0x401000u,0x401002u,0x401005u}', source)
+        self.assertIn('budget+=2u;s.eip=0x401000u;run.llvm_memory_fault_pending=true;', source)
         self.assertIn('last_pc=0x401005u;completed+=3u;', source)
         self.assertIn('const bool taken=s.eip==0x40100au;', source)
         self.assertIn('guard.before_deferred(0x401005u,', source)
@@ -3500,7 +3507,7 @@ class Frontend(unittest.TestCase):
                 self.assertIsNotNone(selected)
                 self.assertIn(', i32 4198410, i32 4198407', ir)
                 source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
-                self.assertIn('pcs[]={0x401000u,0x401002u,0x401005u}', source)
+                self.assertIn('budget+=2u;s.eip=0x401000u;run.llvm_memory_fault_pending=true;', source)
                 self.assertIn('guard.before_deferred(0x401005u,', source)
                 manifest = json.loads((project / 'manifest.json').read_bytes())
                 self.assertEqual(manifest['llvm_register_runs']['terminal_jcc'], 1)
@@ -3540,9 +3547,8 @@ class Frontend(unittest.TestCase):
                             '--experimental-llvm-terminal-jcc')
                 branch_pc = 0x401000 + len(bytes.fromhex(prefix))
                 source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
-                self.assertIn(f'pcs[]={{0x401000u,{branch_pc:#x}u}}', source)
+                self.assertIn('budget+=1u;s.eip=0x401000u;run.llvm_memory_fault_pending=true;', source)
                 self.assertIn(f'guard.before_deferred({branch_pc:#x}u,', source)
-                self.assertIn('budget+=2u-fault;', source)
                 ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
                 if width == 32:
                     self.assertRegex(ir, r'call i64 @wr_llvm_memory_load32\(ptr %memory, i32 %v\d+\)')
@@ -3552,6 +3558,23 @@ class Frontend(unittest.TestCase):
                 self.assertEqual(manifest['llvm_register_runs']['terminal_jcc'], 1)
                 self.assertEqual(manifest['llvm_register_runs']['scalar_memory_alu'], int(width != 32))
 
+    def test_llvm_memory_run_refunds_after_a_single_late_fault(self):
+        # INC EDX; MOV EAX,[ECX]; LEA EBX,[EDX+4]; RET.
+        # Only the middle instruction can fault, after INC retires and before LEA.
+        image = make_pe(bytes.fromhex('42 8b01 8d5a04 c3'))
+        project = self.path / 'llvm_single_late_fault'
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves')
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertRegex(source, r'if\(wr_llvm_memory_run_L_401000\([^\n]*\)\)\{\n'
+                         r'budget\+=1u;s\.eip=0x401001u;last_pc=0x401000u;completed\+=1u;'
+                         r'run\.llvm_memory_fault_pending=true;return;\}')
+        self.assertIn('s.eip=0x401006u;last_pc=0x401003u;completed+=3u;', source)
+        self.assertNotIn('pcs[]={0x401000u,0x401001u,0x401003u}', source)
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        group = ir.split('define i32 @wr_llvm_memory_run_L_401000(', 1)[1].split('\n}', 1)[0]
+        self.assertEqual(re.findall(r'^\s*ret i32 ([1-9]\d*)$', group, re.MULTILINE), ['2'])
+
     def test_llvm_memory_run_stops_at_a_store(self):
         # Two loads, a store, then another load. The store can modify that load.
         image = make_pe(bytes.fromhex('8b01 8b11 8910 8b19 c3'))
@@ -3560,9 +3583,13 @@ class Frontend(unittest.TestCase):
                     '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves')
         source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
         self.assertIn('pcs[]={0x401000u,0x401002u,0x401004u}', source)
-        self.assertIn('budget+=3u-fault', source)
+        self.assertIn('if(const auto fault=wr_llvm_memory_run_L_401000(', source)
+        self.assertIn('const auto retired=fault-1u;budget+=3u-fault;', source)
+        self.assertIn('s.eip=pcs[retired];if(retired)last_pc=pcs[retired-1u];completed+=retired;', source)
         self.assertIn('s.eip=0x401006u;last_pc=0x401004u;completed+=3u;', source)
         ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        group = ir.split('define i32 @wr_llvm_memory_run_L_401000(', 1)[1].split('\n}', 1)[0]
+        self.assertEqual(re.findall(r'^\s*ret i32 ([1-9]\d*)$', group, re.MULTILINE), ['1', '2', '3'])
         self.assertIn('define i32 @wr_llvm_move_L_401006', ir)
 
     def test_experimental_llvm_register_run_keeps_step_fallback(self):

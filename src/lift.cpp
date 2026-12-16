@@ -1229,24 +1229,36 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         // The case guard already checked the bytes of a standalone stack operation.
         if(count==1)out<<"{\n";
         else begin_group(out,count);
-        out<<"if(const auto fault="<<symbol
-           <<"(s.r.data(),&fm,&s.flags,wr::track_defined_flags?&s.defined_flags:nullptr";
-        if(dynamic_eip)out<<",&s.eip";
-        out<<xmm_argument(emission->uses_xmm)<<")){\n"
-           <<"static constexpr wr::U32 pcs[]={";
         for(std::size_t n=0;n<count;++n) {
             const auto pc=instructions[n]->address;
             llvm_instruction_sites.push_back(pc);
             // Side entries retain their independent LLVM groups and fallbacks.
             if(n<cross_block_at)llvm_memory_group_sites.insert(pc);
-            if(n)out<<',';
-            out<<number(pc);
         }
+        const auto fixed_fault=emission->single_fault_ordinal;
+        out<<"if(";
+        if(!fixed_fault)out<<"const auto fault=";
+        out<<symbol<<"(s.r.data(),&fm,&s.flags,wr::track_defined_flags?&s.defined_flags:nullptr";
+        if(dynamic_eip)out<<",&s.eip";
+        out<<xmm_argument(emission->uses_xmm)<<")){\n";
         // The first instruction was charged by the caller or the normal guard.
         // Refund the rest of the prepaid group after the faulting instruction.
-        out<<"};\nconst auto retired=fault-1u;budget+="<<count<<"u-fault;"
-           <<"s.eip=pcs[retired];if(retired)last_pc=pcs[retired-1u];completed+=retired;"
-           <<"run.llvm_memory_fault_pending=true;return;}\n";
+        if(fixed_fault) {
+            const auto retired=*fixed_fault-1u;
+            if(const auto refund=count-*fixed_fault)out<<"budget+="<<refund<<"u;";
+            out<<"s.eip="<<number(instructions[retired]->address)<<';';
+            if(retired)out<<"last_pc="<<number(instructions[retired-1]->address)
+                          <<";completed+="<<retired<<"u;";
+        } else {
+            out<<"static constexpr wr::U32 pcs[]={";
+            for(std::size_t n=0;n<count;++n) {
+                if(n)out<<',';
+                out<<number(instructions[n]->address);
+            }
+            out<<"};\nconst auto retired=fault-1u;budget+="<<count<<"u-fault;"
+               <<"s.eip=pcs[retired];if(retired)last_pc=pcs[retired-1u];completed+=retired;";
+        }
+        out<<"run.llvm_memory_fault_pending=true;return;}\n";
         const auto& last=instruction_at(begin+count-1);
         if(emission->exit==MemoryRunExit::near_return) {
             out<<"last_pc="<<number(last.pc)<<";completed+="<<count<<"u;"
