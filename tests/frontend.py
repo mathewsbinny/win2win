@@ -547,6 +547,36 @@ class Frontend(unittest.TestCase):
         self.assertEqual(dispatch['eip'], 0x401021)
         self.assertEqual(dispatch['regs'][6], transfer['regs'][6]+1)
 
+        import replay_trace_dispatch
+        from unittest.mock import patch
+
+        runner = self.path / 'authored-runner.exe'
+        runner.write_bytes(b'runner hash fixture')
+        cases = [dict(case, entry=0x401000, defined_flags=replay_trace_dispatch.diff.STATUS_FLAGS_MASK,
+                      executed_instructions=index + 1) for index, case in enumerate((transfer, dispatch))]
+        document = {'schema': 'win2win.diff-results.v1', 'cases': cases}
+
+        def write_runner_receipt(command, **_):
+            pathlib.Path(command[4]).write_text(json.dumps(document), encoding='utf-8')
+
+        with patch.object(replay_trace_dispatch.subprocess, 'run', side_effect=write_runner_receipt):
+            self.assertEqual(replay_trace_dispatch.verify(out, runner), (1, 2))
+        verified = json.loads((out / 'verification.json').read_bytes())
+        self.assertEqual((verified['matched_transfers'], verified['matched_target_dispatch'],
+                          verified['skipped_pairs'], verified['mismatched_pairs']), (1, 1, 1, 0))
+        self.assertEqual([row['verification_status'] for row in verified['pairs']], ['matched', 'skipped'])
+        self.assertEqual(verified['plan_sha256'], hashlib.sha256((out / 'plan.json').read_bytes()).hexdigest())
+        self.assertEqual(verified['translated_sha256'],
+                         hashlib.sha256((out / 'translated.json').read_bytes()).hexdigest())
+
+        # An empty success from the runner cannot reuse the previously published receipt.
+        with patch.object(replay_trace_dispatch.subprocess, 'run'), self.assertRaises(FileNotFoundError):
+            replay_trace_dispatch.verify(out, runner)
+        cases[1]['entry'] = 0x401010
+        with patch.object(replay_trace_dispatch.subprocess, 'run', side_effect=write_runner_receipt):
+            with self.assertRaisesRegex(ValueError, 'case 1 does not identify'):
+                replay_trace_dispatch.verify(out, runner)
+
         real_target = self.path / 'original-target-replay'
         result = subprocess.run([sys.executable, '-B', str(root / 'tests/replay_trace_dispatch.py'),
                                  'prepare', '--image', str(self.path / 'input.exe'), '--graph', str(graph),

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+from hashlib import sha256
 import json
 from pathlib import Path
 import random
 import struct
 import subprocess
 import sys
+import tempfile
 
 from fixtures import make_pe
 
@@ -217,24 +219,62 @@ def prepare(image: Path, graph: Path, audit: Path, out: Path, original_target: b
 
 
 def verify(out: Path, runner: Path) -> tuple[int, int]:
-    plan = json.loads((out / 'plan.json').read_bytes())
-    if plan.get('schema') != 'win2win.trace-dispatch-replay.v1':
+    plan_path = out / 'plan.json'
+    plan_raw = plan_path.read_bytes()
+    plan_sha = sha256(plan_raw).hexdigest()
+    plan = json.loads(plan_raw)
+    if not isinstance(plan, dict) or plan.get('schema') != 'win2win.trace-dispatch-replay.v1':
         raise ValueError('unsupported replay plan schema')
     fixture, spec, oracle = [out / name for name in ('dispatch-fixture.exe', 'vectors.diff', 'oracle.json')]
-    for label, path in [('fixture', fixture), ('spec', spec), ('oracle', oracle)]:
-        if file_sha256(path) != plan[label+'_sha256']:
-            raise ValueError(f'{label} changed after preparing the replay')
-    actual = out / 'translated.json'
-    command = [str(runner.resolve(strict=True)), str(fixture.resolve()), '--diff-function',
-               str(spec.resolve()), str(actual.resolve()), '--root', str(out.resolve())]
-    subprocess.run(command, check=True, timeout=180)
-    translated = json.loads(actual.read_bytes())['cases']
+    runner = runner.resolve(strict=True)
+    runner_sha = file_sha256(runner)
+    inputs = [(fixture, plan['fixture_sha256']), (spec, plan['spec_sha256']),
+              (oracle, plan['oracle_sha256']), (plan_path, plan_sha), (runner, runner_sha)]
+    for path, expected_sha in inputs[:3]:
+        if file_sha256(path) != expected_sha:
+            raise ValueError(f'{path.name} changed after preparing the replay')
+
     expected = json.loads(oracle.read_bytes())['cases']
-    if len(translated) != len(expected):
-        raise ValueError('runner returned the wrong number of cases')
+    entries = []
+    for index, row in enumerate(plan['pairs']):
+        if 'skipped' in row:
+            if not row['skipped'] or 'vector' in row:
+                raise ValueError(f'invalid skipped pair at index {index}')
+        else:
+            if type(row.get('vector')) is not int or row['vector'] != len(entries):
+                raise ValueError(f'invalid vector offset for pair {index}')
+            entries.extend([row['source_va']] * 2)
+    if len(entries) != len(expected):
+        raise ValueError('replay plan and x86 oracle have different case counts')
+
+    # A runner must produce a fresh receipt for this invocation.
+    with tempfile.TemporaryDirectory(prefix='replay-', dir=out) as staging:
+        actual = Path(staging) / 'translated.json'
+        command = [str(runner), str(fixture.resolve()), '--diff-function',
+                   str(spec.resolve()), str(actual.resolve()), '--root', str(out.resolve())]
+        subprocess.run(command, check=True, timeout=180)
+        receipt = actual.read_bytes()
+        result = json.loads(receipt)
+        if not isinstance(result, dict) or result.get('schema') != 'win2win.diff-results.v1':
+            raise ValueError('unexpected replay runner receipt schema')
+        translated = result['cases']
+        if not isinstance(translated, list) or len(translated) != len(entries):
+            raise ValueError('runner returned the wrong number of cases')
+        for index, (entry, case) in enumerate(zip(entries, translated)):
+            if (not isinstance(case, dict) or case.get('entry') != entry
+                    or type(case.get('ok')) is not bool):
+                raise ValueError(f'runner case {index} does not identify the requested replay')
+        for path, expected_sha in inputs:
+            if file_sha256(path) != expected_sha:
+                raise ValueError(f'{path.name} changed while verifying the replay')
+        actual.replace(out / 'translated.json')
+
     passed = transfer_passed = dispatch_passed = 0
+    skipped = mismatched = 0
     for row in plan['pairs']:
         if 'vector' not in row:
+            row['verification_status'] = 'skipped'
+            skipped += 1
             continue
         start = row['vector']
         for offset, phase in enumerate(('transfer', 'target_dispatch')):
@@ -250,13 +290,18 @@ def verify(out: Path, runner: Path) -> tuple[int, int]:
             if case.get('executed_instructions') != offset+1:
                 differences.append(f'expected {offset+1} retired instructions')
             row[phase] = differences
-        passed += not row['transfer'] and not row['target_dispatch']
+        matched = not row['transfer'] and not row['target_dispatch']
+        row['verification_status'] = 'matched' if matched else 'mismatch'
+        passed += matched
+        mismatched += not matched
         transfer_passed += not row['transfer']
         dispatch_passed += not row['target_dispatch']
     write_json_atomic(out / 'verification.json',
                       dict(plan, matched_pairs=passed, total_pairs=len(plan['pairs']),
                            matched_transfers=transfer_passed, matched_target_dispatch=dispatch_passed,
-                           runner_sha256=file_sha256(runner), command=command))
+                           skipped_pairs=skipped, mismatched_pairs=mismatched, plan_sha256=plan_sha,
+                           translated_sha256=sha256(receipt).hexdigest(), runner_sha256=runner_sha,
+                           command=command))
     return passed, len(plan['pairs'])
 
 

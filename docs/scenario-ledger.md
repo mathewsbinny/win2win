@@ -115,6 +115,9 @@ separate the transfer and target-marker results and retain skipped operands
 or overlapping fixture addresses. The evidence covers those explicit inputs.
 Original target behavior and live guest state require separate verification.
 Keep the generated fixture private because it contains input-derived bytes.
+Verification binds the plan, fresh runner receipt, and runner executable
+with SHA-256 hashes. It checks that each returned case belongs to its
+requested source and records skipped and mismatched pairs separately.
 
 Add `--original-target` to replay the first original instruction at each
 target. The fixture copies both instructions at their observed addresses.
