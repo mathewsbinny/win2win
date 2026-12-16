@@ -10,7 +10,11 @@ struct Emission {
     std::string ir;
     bool uses_xmm{};
 };
-std::optional<Emission> emit(std::string_view symbol,std::span<const Instruction* const> instructions);
+struct RegisterRunEmission : Emission {
+    std::size_t instruction_count{};
+};
+std::optional<RegisterRunEmission> emit_register_prefix(std::string_view symbol,
+                                                        std::span<const Instruction* const> instructions);
 
 // The caller proves both paths overwrite the comparison flags within the slice.
 std::optional<Emission> emit_branch(std::string_view symbol,const Instruction& compare,

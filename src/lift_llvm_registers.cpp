@@ -555,14 +555,18 @@ std::optional<StackAccess> emit_stack_access(Run& run,const lift_scalar_transfer
 
 } // namespace
 
-std::optional<Emission> emit(std::string_view symbol,std::span<const Instruction* const> instructions) {
+std::optional<RegisterRunEmission> emit_register_prefix(std::string_view symbol,
+                                                        std::span<const Instruction* const> instructions) {
     Run run;
+    std::size_t count=0;
     for(const auto* instruction:instructions) {
-        const auto lowered=lift_instruction::lower(*instruction,false);
-        if(!run.instruction(lowered))return std::nullopt;
+        if(!run.append_register_instruction(lift_instruction::lower(*instruction,false)))break;
+        ++count;
     }
+    if(count<2)return std::nullopt;
     run.finish();
-    return run.function("void",symbol,register_parameters,"ptr noalias nonnull align 16 %xmm");
+    return RegisterRunEmission{
+        run.function("void",symbol,register_parameters,"ptr noalias nonnull align 16 %xmm"),count};
 }
 
 std::optional<Emission> emit_branch(std::string_view symbol,const Instruction& compare,

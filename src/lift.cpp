@@ -342,6 +342,8 @@ std::string coverage_json(const Graph& g,std::span<const CoverageImage> images) 
 void emit_project(const Image& image,const Graph& graph,const std::filesystem::path& output,bool partial,
                   std::span<const LiftedImage> modules,const std::set<Address>& hot_entries,
                   const EmitProjectOptions& project_options) {
+    if(project_options.llvm_mixed_register_runs && !project_options.llvm_register_runs)
+        throw std::runtime_error("--experimental-llvm-mixed-register-runs requires --experimental-llvm-register-runs");
     if(project_options.llvm_memory_moves && !project_options.llvm_register_runs)
         throw std::runtime_error("--experimental-llvm-memory-moves requires --experimental-llvm-register-runs");
     if(project_options.llvm_register_runs && (!project_options.function_lift || !project_options.fast_codegen))
@@ -703,7 +705,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         bool uses_stack_memory{};
     };
     std::map<std::string,LlvmModule> llvm_modules;
-    std::size_t llvm_straight_groups=0,llvm_branch_groups=0,llvm_memory_moves=0;
+    std::size_t llvm_straight_groups=0,llvm_mixed_register_groups=0,llvm_branch_groups=0,llvm_memory_moves=0;
     std::size_t llvm_narrow_memory_moves=0;
     std::size_t llvm_sse_memory_moves=0;
     std::size_t llvm_memory_groups=0,llvm_mixed_memory_groups=0;
@@ -750,17 +752,36 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         if(!project_options.llvm_register_runs)return false;
         std::array<const Instruction*,16> instructions{};
         for(auto n=begin;n<end;++n)instructions[n-begin]=&graph.instructions.at(instruction_at(n).pc);
-        const auto symbol="wr_llvm_run_"+label_name(instruction_at(begin).pc);
-        const auto ir=lift_llvm_registers::emit(symbol,std::span(instructions).first(end-begin));
-        if(!ir)return false;
-        llvm_register_runs<<ir->ir;
-        ++llvm_straight_groups;
-        for(auto n=begin;n<end;++n)llvm_instruction_sites.push_back(instruction_at(n).pc);
-        llvm_register_declarations<<"extern \"C\" void "<<symbol<<"(wr::U32*,wr::U32*,wr::U32*"
-                                  <<xmm_parameter(ir->uses_xmm)<<");\n";
-        out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\n"<<symbol
-           <<"(s.r.data(),&s.flags,wr::track_defined_flags?&s.defined_flags:nullptr"
-           <<xmm_argument(ir->uses_xmm)<<");\n#else\n";
+        const auto inputs=std::span(instructions).first(end-begin);
+        std::ostringstream body;
+        bool emitted=false,mixed=false;
+        for(std::size_t offset=0;offset<inputs.size();) {
+            const auto symbol="wr_llvm_run_"+label_name(inputs[offset]->address);
+            const auto ir=lift_llvm_registers::emit_register_prefix(symbol,inputs.subspan(offset));
+            if(!project_options.llvm_mixed_register_runs && (!ir || ir->instruction_count!=inputs.size()))
+                return false;
+            if(ir) {
+                llvm_register_runs<<ir->ir;
+                ++llvm_straight_groups;
+                for(const auto* instruction:inputs.subspan(offset,ir->instruction_count))
+                    llvm_instruction_sites.push_back(instruction->address);
+                llvm_register_declarations<<"extern \"C\" void "<<symbol<<"(wr::U32*,wr::U32*,wr::U32*"
+                                          <<xmm_parameter(ir->uses_xmm)<<");\n";
+                body<<symbol<<"(s.r.data(),&s.flags,wr::track_defined_flags?&s.defined_flags:nullptr"
+                    <<xmm_argument(ir->uses_xmm)<<");\n";
+                offset+=ir->instruction_count;
+                emitted=true;
+            } else {
+                // The surrounding guard already proved this instruction cannot fault.
+                // Publish its ordinary C++ effects before entering another LLVM run.
+                body<<instruction_at(begin+offset).effects<<'\n';
+                ++offset;
+                mixed=true;
+            }
+        }
+        if(!emitted)return false;
+        llvm_mixed_register_groups+=mixed;
+        out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\n"<<body.view()<<"#else\n";
         return true;
     };
     const auto emit_straight_run=[&](std::ostream& out,std::size_t begin,std::size_t size,
@@ -1843,6 +1864,7 @@ endif()
         std::ranges::sort(llvm_instruction_sites);
         const auto duplicates=std::ranges::unique(llvm_instruction_sites);
         manifest<<",\"llvm_register_runs\":{\"straight_groups\":"<<llvm_straight_groups
+                <<",\"mixed_register_groups\":"<<llvm_mixed_register_groups
                 <<",\"branch_groups\":"<<llvm_branch_groups;
         if(project_options.llvm_memory_moves)
             manifest<<",\"memory_moves\":"<<llvm_memory_moves<<",\"memory_groups\":"<<llvm_memory_groups

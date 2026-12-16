@@ -435,7 +435,12 @@ the checked stack-memory bridge. A fault leaves ESP at its pre-instruction
 value. A successful push ends the group so the next instruction rechecks
 the executable epoch. The manifest counts these instructions under
 `stack_ops`. Register and immediate integer multiplies use LLVM in
-eligible register groups. These include the implicit AX and DX:AX or
+eligible register groups. To measure partial lowering, add
+`--experimental-llvm-mixed-register-runs` with `--experimental-llvm-register-runs`.
+Verified groups can then call LLVM for supported instruction sequences and
+use C++ for the instructions between them. These extra calls can cost more
+than the C++ group. The manifest counts them under `mixed_register_groups`.
+Integer multiplies include implicit AX and DX:AX or
 EDX:EAX results and the signed and unsigned overflow rules.
 Segment-relative accesses use the existing C++ path.
 
