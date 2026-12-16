@@ -576,6 +576,10 @@ eligible register groups. To measure partial lowering, add
 Verified groups can then call LLVM for supported instruction sequences and
 use C++ for the instructions between them. These extra calls can cost more
 than the C++ group. The manifest counts them under `mixed_register_groups`.
+With register terminal Jcc also enabled, an eligible nonfaulting C++
+instruction at the start of the group can precede the LLVM branch
+sequence under the same code and budget guard. The manifest counts
+those groups under `mixed_terminal_register_jcc`.
 Integer multiplies include implicit AX and DX:AX or
 EDX:EAX results and the signed and unsigned overflow rules.
 Immediate register rotates, including rotate-through-carry, can stay in

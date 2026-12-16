@@ -943,7 +943,7 @@ bool is_register_branch_producer(const lift_instruction::LoweredInstruction& ins
 
 std::optional<RegisterBranchEmission> emit_register_branch(std::string_view symbol,
     std::span<const Instruction* const> instructions,const lift_instruction::BranchCondition& branch,
-    bool share_flags,bool exact_aliases) {
+    bool share_flags,bool exact_aliases,bool allow_cpp_head) {
     auto test=terminal_branch_test(branch);
     if(!test || instructions.empty())return std::nullopt;
     // Inverse conditions share the same flag test and differ only at the C++ caller.
@@ -953,10 +953,15 @@ std::optional<RegisterBranchEmission> emit_register_branch(std::string_view symb
     if(!is_register_branch_producer(terminal))return std::nullopt;
 
     Run run;
-    for(const auto* instruction:instructions.first(instructions.size()-1)) {
-        const auto lowered=lift_instruction::lower(*instruction,false);
-        if(lowered.may_fault || lowered.needs_full_cpu || !run.append_register_instruction(lowered))
-            return std::nullopt;
+    bool cpp_head=false;
+    const auto prefix=instructions.first(instructions.size()-1);
+    for(std::size_t n=0;n<prefix.size();++n) {
+        const auto lowered=lift_instruction::lower(*prefix[n],false);
+        if(lowered.may_fault || lowered.needs_full_cpu)return std::nullopt;
+        if(run.append_register_instruction(lowered))continue;
+        // Preserve the emitter's existing LLVM islands. Only fall back at the head.
+        if(!allow_cpp_head || n!=0)return std::nullopt;
+        cpp_head=true;
     }
     const auto finish=[&](Run& body) {
         const auto taken=body.value("zext i1 "+body.test_flags(*test)+" to i32");
@@ -979,7 +984,7 @@ std::optional<RegisterBranchEmission> emit_register_branch(std::string_view symb
     finish(run);
     auto emitted=std::move(run).function(ReturnType::i32,symbol,register_parameters,true);
     emitted.definition.shared_flags=std::move(shared);
-    return RegisterBranchEmission{std::move(emitted),taken_when_zero};
+    return RegisterBranchEmission{std::move(emitted),taken_when_zero,cpp_head};
 }
 
 std::optional<Emission> emit_branch(std::string_view symbol,const Instruction& compare,

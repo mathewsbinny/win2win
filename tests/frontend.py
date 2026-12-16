@@ -4139,6 +4139,45 @@ class Frontend(unittest.TestCase):
         for pc in ('401003', '401021', '4010a3'):
             self.assertIn(f'case 0x{pc}u:', cpp)
 
+    def test_llvm_register_terminal_jcc_mixed_head(self):
+        tail = bytes.fromhex('b804000000 c3 b805000000 c3')
+        code = bytes.fromhex('fc 83e801 7f06') + tail
+        for offset, prefix in (
+            (0x20, 'fc 2b01 7f06'),       # Memory SUB keeps its ordinary fault boundary.
+            (0x40, 'fc 83e801 7f06'),     # The branch has a separate seed.
+            (0x60, '8bc8 fc 83e801 7f06'),# An unlowered interior operation still splits the run.
+            (0x80, 'fc fd 83e801 7f06'),  # Only one C++ instruction may head the group.
+        ):
+            code = code.ljust(offset, b'\xcc') + bytes.fromhex(prefix) + tail
+        image = make_pe(code)
+        base, candidate = self.path / 'register_terminal_only', self.path / 'register_terminal_mixed'
+        flags = ('--entry-only', '--function-lift', '--fast-codegen', '--guest-symbols',
+                 '--experimental-llvm-register-runs', '--experimental-llvm-terminal-register-jcc',
+                 '--experimental-shared-retirement-tails')
+        seeds = ('0x401020', '0x401040', '0x401044', '0x401060', '0x401080')
+        flags = (*flags, *(part for seed in seeds for part in ('--seed', seed)))
+        self.invoke('project', image, base, *flags)
+        self.invoke('project', image, candidate, *flags, '--experimental-llvm-mixed-register-runs')
+        base_manifest = json.loads((base / 'manifest.json').read_bytes())
+        manifest = json.loads((candidate / 'manifest.json').read_bytes())
+        self.assertEqual(base_manifest['llvm_register_runs']['terminal_register_jcc'], 0)
+        self.assertEqual(manifest['llvm_register_runs']['terminal_register_jcc'], 1)
+        self.assertEqual(manifest['llvm_register_runs']['mixed_terminal_register_jcc'], 1)
+        self.assertEqual(manifest['instruction_map_sha256'], base_manifest['instruction_map_sha256'])
+        self.assertEqual((candidate / 'dispatch.cpp').read_bytes(), (base / 'dispatch.cpp').read_bytes())
+        coverage = json.loads((candidate / 'llvm-backend-coverage.json').read_bytes())
+        counts = {row['mnemonic']: row['llvm_sites'] for row in coverage['mnemonics']}
+        self.assertEqual({op: counts[op] for op in ('cld', 'sub', 'jnle')}, {'cld': 0, 'sub': 1, 'jnle': 1})
+        ir = (candidate / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertEqual(re.findall(r'define i32 @wr_llvm_register_jcc_L_([0-9a-f]+)', ir), ['401000'])
+        cpp = (candidate / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertRegex(cpp, r'if\(guard\.region_current\(\) && completed\+3u<=limit && budget>=2u\)'
+                         r'\{budget-=2u;\n'
+                         r's\.flags&=~wr::DF;\nshared_jcc_taken=wr_llvm_register_jcc_L_401000\(')
+        self.assertIn('completed+=2u;goto rj_L_401004;', cpp)
+        for pc in ('401001', '401004', '401044'):
+            self.assertIn(f'case 0x{pc}u:', cpp)
+
     def test_experimental_llvm_register_run_keeps_step_fallback(self):
         image = make_pe(bytes.fromhex('b801000000 83c002 83e801 c3'))
         project = self.path / 'llvm_runs'

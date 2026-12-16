@@ -61,14 +61,16 @@ std::optional<RegisterRunEmission> emit_register_prefix(std::string_view symbol,
 
 struct RegisterBranchEmission : Emission {
     bool taken_when_zero{};
+    bool cpp_head{};
 };
 
 bool is_register_branch_producer(const lift_instruction::LoweredInstruction& instruction) noexcept;
 
 // The caller retains the branch targets and the original single-step entry cases.
+// With a C++ head, the caller runs instruction zero under the same group guard.
 std::optional<RegisterBranchEmission> emit_register_branch(std::string_view symbol,
     std::span<const Instruction* const> instructions,const lift_instruction::BranchCondition& branch,
-    bool share_flags,bool exact_aliases);
+    bool share_flags,bool exact_aliases,bool allow_cpp_head);
 
 // The caller proves both paths overwrite the comparison flags within the slice.
 std::optional<Emission> emit_branch(std::string_view symbol,const Instruction& compare,

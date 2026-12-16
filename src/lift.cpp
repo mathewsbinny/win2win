@@ -874,7 +874,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     std::size_t llvm_sse_memory_moves=0,llvm_packed_sse_memory_moves=0,llvm_unaligned_sse_memory_moves=0;
     std::size_t llvm_memory_groups=0,llvm_mixed_memory_groups=0,llvm_cross_block_memory_groups=0;
     std::size_t llvm_terminal_returns=0,llvm_terminal_jcc=0,llvm_terminal_calls=0,llvm_terminal_jumps=0;
-    std::size_t llvm_terminal_register_jcc=0;
+    std::size_t llvm_terminal_register_jcc=0,llvm_mixed_terminal_register_jcc=0;
     std::size_t llvm_scalar_memory_alu=0,llvm_scalar_memory_alu_writes=0,llvm_narrow_memory_alu_groups=0,llvm_stack_ops=0;
     std::set<Address> llvm_memory_group_sites;
     std::vector<Address> llvm_instruction_sites;
@@ -971,6 +971,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     const auto emit_llvm_terminal_register_jcc=[&](std::ostream& out,std::size_t begin,
                                                       std::size_t end,const auto& instruction_at,
                                                       const auto& contains,std::set<Address>* pending_jcc_tails) {
+        const auto& first=instruction_at(begin);
         const auto& last=instruction_at(end-1);
         const auto& branch=instruction_at(end);
         if(!last.register_branch_producer || branch.pc!=last.next || !branch.condition ||
@@ -982,13 +983,17 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         for(auto n=begin;n<end;++n)prefix[n-begin]=&graph.instructions.at(instruction_at(n).pc);
         const auto instructions=std::span(prefix).first(end-begin);
         const auto symbol="wr_llvm_register_jcc_"+label_name(instructions.front()->address);
+        const bool allow_cpp_head=project_options.llvm_mixed_register_runs &&
+            !llvm_memory_group_sites.contains(first.pc);
         auto ir=lift_llvm_registers::emit_register_branch(symbol,instructions,*branch.condition,
-            project_options.llvm_shared_terminal_flags,project_options.llvm_exact_aliases);
+            project_options.llvm_shared_terminal_flags,project_options.llvm_exact_aliases,allow_cpp_head);
         if(!ir)return false;
 
         llvm_register_runs.push_back(std::move(ir->definition));
         ++llvm_terminal_register_jcc;
-        for(const auto* instruction:instructions)llvm_instruction_sites.push_back(instruction->address);
+        llvm_mixed_terminal_register_jcc+=ir->cpp_head;
+        for(const auto* instruction:instructions.subspan(ir->cpp_head?1u:0u))
+            llvm_instruction_sites.push_back(instruction->address);
         llvm_instruction_sites.push_back(branch.pc);
         llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol<<"(wr::U32*,wr::U32*,wr::U32*"
                                   <<xmm_parameter(ir->uses_xmm)<<");\n";
@@ -996,6 +1001,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         const auto count=instructions.size()+1u;
         const bool shared=pending_jcc_tails && contains(branch.pc);
         begin_group(out,count);
+        if(ir->cpp_head)out<<first.effects;
         out<<(shared?"shared_jcc_taken=":"const bool taken=")
            <<symbol<<"(s.r.data(),&s.flags,wr::track_defined_flags?&s.defined_flags:nullptr"
            <<xmm_argument(ir->uses_xmm)<<(ir->taken_when_zero?")==0;":")!=0;");
@@ -2459,8 +2465,11 @@ endif()
             manifest<<",\"terminal_jcc\":"<<llvm_terminal_jcc;
         if(project_options.llvm_terminal_jumps)
             manifest<<",\"terminal_jumps\":"<<llvm_terminal_jumps;
-        if(project_options.llvm_terminal_register_jcc)
+        if(project_options.llvm_terminal_register_jcc) {
             manifest<<",\"terminal_register_jcc\":"<<llvm_terminal_register_jcc;
+            if(project_options.llvm_mixed_register_runs)
+                manifest<<",\"mixed_terminal_register_jcc\":"<<llvm_mixed_terminal_register_jcc;
+        }
         if(project_options.llvm_exact_aliases)
             manifest<<",\"exact_body_aliases\":"<<llvm_exact_alias_count;
         manifest<<",\"instruction_sites\":"

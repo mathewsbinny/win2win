@@ -520,6 +520,17 @@ runtime and precompiled header, rebuilt 11 C++ unity and 11 LLVM
 objects, and linked once at six jobs. One warm pair took 108.68 and
 108.39 seconds. The 111.56-second cache rebase was timed separately.
 
+With both mixed register runs and terminal register branches enabled,
+one nonfaulting C++ instruction can precede the LLVM branch group under
+the existing guard and retirement rules. Two pinned groups kept their
+LAHF heads in C++ and moved four TEST and JP sites to LLVM, bringing the
+sample to 35,732 of 45,964. Dispatch and the full graph pins matched.
+All 864 files matched with mixed register runs off. The 397 authored
+cases matched Unicorn in six configurations, including stale code,
+interior entry and short budgets. The linked fixture was unchanged
+with flag tracking enabled and grew by 512 bytes with it disabled.
+All 22 Verification Mode tests passed.
+
 Enabling shared retirement tails together with register terminal Jcc
 reuses the original branch's successor and retirement code at 890 sites.
 Generated C++ shrank by 8,924 bytes on the pinned sample. All 121 LLVM
