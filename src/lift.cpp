@@ -798,7 +798,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     std::size_t llvm_narrow_memory_moves=0;
     std::size_t llvm_sse_memory_moves=0,llvm_packed_sse_memory_moves=0;
     std::size_t llvm_memory_groups=0,llvm_mixed_memory_groups=0,llvm_terminal_returns=0,llvm_terminal_jcc=0;
-    std::size_t llvm_scalar_memory_alu=0,llvm_narrow_memory_alu_groups=0,llvm_stack_ops=0;
+    std::size_t llvm_scalar_memory_alu=0,llvm_scalar_memory_alu_writes=0,llvm_narrow_memory_alu_groups=0,llvm_stack_ops=0;
     std::set<Address> llvm_memory_group_sites;
     std::vector<Address> llvm_instruction_sites;
     const auto llvm_bridge_header=[](bool uses_memory,bool uses_narrow_memory,bool uses_sse_memory,
@@ -1116,6 +1116,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         if(!emission)return;
         ++llvm_memory_groups;
         llvm_scalar_memory_alu+=emission->scalar_memory_alu_count;
+        llvm_scalar_memory_alu_writes+=emission->scalar_memory_alu_writes;
         llvm_stack_ops+=emission->stack_count;
         llvm_narrow_memory_alu_groups+=emission->uses_narrow_alu_load;
         const auto count=emission->instruction_count;
@@ -1356,6 +1357,9 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         if(project_options.llvm_memory_moves)
             out<<"#if defined(WIN2WIN_LLVM_REGISTER_RUNS) && WR_LLVM_DEFERRED_MEMORY_FAULT_ABI != 1\n"
                <<"#error Experimental LLVM memory moves require deferred fault ABI 1\n#endif\n";
+        if(llvm_scalar_memory_alu_writes)
+            out<<"#if defined(WIN2WIN_LLVM_REGISTER_RUNS) && defined(WIN2WIN_HW_FAULT_MEM) && WR_HW_CHECKED_MEMORY_SPAN_ABI != 1\n"
+               <<"#error LLVM memory arithmetic stores require checked memory spans ABI 1\n#endif\n";
         out<<"void compiled_step_slice(wr::Cpu& cpu_out,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n";
         if(uses_indirect_cache) {
             out<<"static constinit thread_local wr::IndirectDispatchCache cache(wr_lookup_fn);\n"
@@ -2106,6 +2110,7 @@ endif()
                     <<",\"sse_memory_moves\":"<<llvm_sse_memory_moves
                     <<",\"packed_sse_memory_moves\":"<<llvm_packed_sse_memory_moves
                     <<",\"scalar_memory_alu\":"<<llvm_scalar_memory_alu
+                    <<",\"scalar_memory_alu_writes\":"<<llvm_scalar_memory_alu_writes
                     <<",\"stack_ops\":"<<llvm_stack_ops;
         if(project_options.llvm_terminal_returns)
             manifest<<",\"terminal_returns\":"<<llvm_terminal_returns;

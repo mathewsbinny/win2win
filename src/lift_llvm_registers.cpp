@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <sstream>
+#include <type_traits>
 
 namespace wr::lift_llvm_registers {
 namespace {
@@ -260,11 +261,14 @@ struct Run : RunState {
         return extend(offset,address.width==x86_operands::AddressWidth::bits16?16:32,false);
     }
 
-    std::string load_memory(const lift_operands::MemoryOperand& source) {
-        const auto address=effective_address(source.address);
-        if(source.width==32)return value("call i64 @wr_llvm_memory_load32(ptr %memory, i32 "+address+")");
+    std::string load_memory(const std::string& address,unsigned width) {
+        if(width==32)return value("call i64 @wr_llvm_memory_load32(ptr %memory, i32 "+address+")");
         return value("call i64 @wr_llvm_memory_load_small(ptr %memory, i32 "+address+
-                     ", i32 "+std::to_string(source.width)+")");
+                     ", i32 "+std::to_string(width)+")");
+    }
+
+    std::string load_memory(const lift_operands::MemoryOperand& source) {
+        return load_memory(effective_address(source.address),source.width);
     }
 
     std::string store_memory(const std::string& address,unsigned width,const std::string& bits) {
@@ -391,8 +395,12 @@ struct Run : RunState {
         });
     }
 
-    bool scalar_alu(const lift_scalar_alu::AluInstruction& alu,const auto& read_operand) {
-        if(alu.atomic || !alu.left || alu.flags!=lift_scalar_alu::Flags::update)
+    template<class ReadOperand,class Store=std::nullptr_t>
+    bool scalar_alu(const lift_scalar_alu::AluInstruction& alu,const ReadOperand& read_operand,
+                    const Store& store_before_flags=nullptr) {
+        using lift_scalar_alu::Flags;
+        constexpr bool deferred_store=!std::is_same_v<Store,std::nullptr_t>;
+        if(alu.atomic || !alu.left || alu.flags!=(deferred_store?Flags::after_store:Flags::update))
             return false;
         const auto width=alu.width;
         if(width!=8 && width!=16 && width!=32)return false;
@@ -438,7 +446,9 @@ struct Run : RunState {
             }
             carry=value("zext i1 "+carry_bit+" to i32");
         }
+        if constexpr(deferred_store)store_before_flags(result);
         write_flags(result,a,b,width,arithmetic,subtract,carry);
+        if constexpr(deferred_store)return true;
         return !alu.destination || write(*alu.destination,result);
     }
 
@@ -537,6 +547,20 @@ std::optional<lift_scalar_transfer::Move> flat_memory_move(const Instruction& in
     return *move;
 }
 
+bool supported_flat_alu_operand(const lift_operands::MemoryOperand& operand,unsigned width) {
+    return operand.address.segment==x86_operands::SegmentOverride::none &&
+        operand.width==width && (width==8 || width==16 || width==32);
+}
+
+const lift_operands::MemoryOperand* flat_alu_store(const lift_scalar_alu::AluInstruction& alu) {
+    using lift_operands::MemoryOperand;
+    if(alu.atomic || alu.flags!=lift_scalar_alu::Flags::after_store || !alu.left || !alu.destination ||
+       !std::holds_alternative<MemoryOperand>(*alu.left) ||
+       (alu.right && std::holds_alternative<MemoryOperand>(*alu.right)))return nullptr;
+    const auto* destination=std::get_if<MemoryOperand>(&*alu.destination);
+    return destination && supported_flat_alu_operand(*destination,alu.width)?destination:nullptr;
+}
+
 const lift_operands::MemoryOperand* flat_alu_load(const lift_scalar_alu::AluInstruction& alu) {
     using lift_operands::MemoryOperand;
     if(alu.atomic || !alu.left || !alu.right || alu.flags!=lift_scalar_alu::Flags::update ||
@@ -546,10 +570,7 @@ const lift_operands::MemoryOperand* flat_alu_load(const lift_scalar_alu::AluInst
     const auto* right=std::get_if<MemoryOperand>(&*alu.right);
     if(bool(left)==bool(right))return nullptr;
     const auto* source=left?left:right;
-    if(source->address.segment!=x86_operands::SegmentOverride::none ||
-       source->width!=alu.width || (alu.width!=8 && alu.width!=16 && alu.width!=32))
-        return nullptr;
-    return source;
+    return supported_flat_alu_operand(*source,alu.width)?source:nullptr;
 }
 
 std::optional<lift_sse_move::Operation> flat_sse_memory(const Instruction& instruction,bool allow_packed) {
@@ -565,12 +586,13 @@ std::optional<lift_sse_move::Operation> flat_sse_memory(const Instruction& instr
     return std::nullopt;
 }
 
-void emit_memory_status(Run& run,const std::string& failed,std::size_t index) {
+void emit_memory_status(Run& run,const std::string& failed,std::size_t index,std::string_view phase={}) {
     const auto number=std::to_string(index+1);
-    run.ir<<"  br i1 "<<failed<<", label %fault."<<number<<", label %access."<<number
-          <<"\nfault."<<number<<":\n";
-    run.finish(".memory."+number,"i32 "+number);
-    run.ir<<"access."<<number<<":\n";
+    const auto label=number+std::string(phase);
+    run.ir<<"  br i1 "<<failed<<", label %fault."<<label<<", label %access."<<label
+          <<"\nfault."<<label<<":\n";
+    run.finish(".memory."+label,"i32 "+number);
+    run.ir<<"access."<<label<<":\n";
 }
 
 enum class StackAccess { load, store };
@@ -731,7 +753,7 @@ std::optional<TerminalBranchTest> terminal_branch_test(const lift_instruction::B
 std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
                                                 std::span<const Instruction* const> instructions) {
     Run run;
-    std::size_t count=0,memory_count=0,scalar_memory_alu_count=0,stack_count=0;
+    std::size_t count=0,memory_count=0,scalar_memory_alu_count=0,scalar_memory_alu_writes=0,stack_count=0;
     bool uses_narrow_alu_load=false;
     std::string next_eip;
     auto exit=MemoryRunExit::sequential;
@@ -813,6 +835,28 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
                 }
             }
             if(const auto* alu=lowered.scalar_alu?&*lowered.scalar_alu:nullptr) {
+                if(const auto* destination=flat_alu_store(*alu)) {
+                    if(!count)break;
+                    const auto address=run.effective_address(destination->address);
+                    const auto result=run.load_memory(address,destination->width);
+                    emit_memory_status(run,run.value("icmp uge i64 "+result+", 4294967296"),count,".read");
+                    const auto bits=run.value("trunc i64 "+result+" to i32");
+                    const auto read=[&](const auto& operand) {
+                        return std::holds_alternative<lift_operands::MemoryOperand>(operand)?bits:run.read(operand);
+                    };
+                    const auto store=[&](const std::string& value) {
+                        const auto status=run.store_memory(address,destination->width,value);
+                        emit_memory_status(run,run.value("icmp ne i32 "+status+", 0"),count);
+                    };
+                    if(!run.scalar_alu(*alu,read,store))return std::nullopt;
+                    ++count;
+                    ++memory_count;
+                    ++scalar_memory_alu_count;
+                    ++scalar_memory_alu_writes;
+                    uses_narrow_alu_load|=destination->width!=32;
+                    // A successful write can change code. End before the next guard.
+                    break;
+                }
                 if(const auto* source=flat_alu_load(*alu)) {
                     const auto result=run.load_memory(*source);
                     emit_memory_status(run,run.value("icmp uge i64 "+result+", 4294967296"),count++);
@@ -855,7 +899,8 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
     }
     run.finish({},"i32 0");
     return MemoryRunEmission{run.function("i32",symbol,parameters,"ptr nonnull align 16 %xmm"),
-                             count,memory_count,scalar_memory_alu_count,stack_count,uses_narrow_alu_load,exit};
+                             count,memory_count,scalar_memory_alu_count,scalar_memory_alu_writes,
+                             stack_count,uses_narrow_alu_load,exit};
 }
 
 } // namespace wr::lift_llvm_registers

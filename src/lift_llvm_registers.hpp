@@ -42,6 +42,7 @@ struct MemoryRunEmission : Emission {
     std::size_t instruction_count{};
     std::size_t memory_count{};
     std::size_t scalar_memory_alu_count{};
+    std::size_t scalar_memory_alu_writes{};
     std::size_t stack_count{};
     bool uses_narrow_alu_load{};
     MemoryRunExit exit{};

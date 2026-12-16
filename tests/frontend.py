@@ -2602,6 +2602,29 @@ class Frontend(unittest.TestCase):
         self.assertEqual(manifest['llvm_register_runs']['scalar_memory_alu'], 3)
         self.assertEqual(manifest['llvm_register_runs']['memory_moves'], 0)
 
+    def test_llvm_memory_alu_store_faults_retire_only_the_prefix(self):
+        # inc edx; adc byte [ecx],al; mov ebx,[ecx]; add ebx,1; ret.
+        code = bytes.fromhex('42 1001 8b19 83c301 c3').ljust(0x20, b'\xcc')
+        code += bytes.fromhex('42 f00101 c3')
+        project = self.path / 'llvm_memory_alu_write'
+        self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves', '--seed', '0x401020')
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        first = ir.split('define i32 @wr_llvm_memory_run_L_401000', 1)[1].split('\n}', 1)[0]
+        self.assertIn('fault.2.read:', first)
+        self.assertIn('fault.2:', first)
+        self.assertEqual(first.count('ret i32 2'), 2)
+        self.assertEqual(first.count('call i32 @wr_llvm_memory_store_small'), 1)
+        self.assertNotIn('@wr_llvm_memory_load32', first)
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('pcs[]={0x401000u,0x401001u}', source)
+        self.assertIn('guard.before_deferred(0x401003u,', source)
+        self.assertIn('fm.atomic_rmw<32>', source)
+        dispatcher = (project / 'dispatch.cpp').read_text(encoding='utf-8')
+        self.assertIn('LLVM memory arithmetic stores require checked memory spans ABI 1', dispatcher)
+        manifest = json.loads((project / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['llvm_register_runs']['scalar_memory_alu_writes'], 1)
+
     def test_experimental_llvm_register_run_supports_partial_registers(self):
         project = self.path / 'llvm_partial_regs'
         # mov cl,ah; add ah,0x7f; sub cl,1; neg ax; ret

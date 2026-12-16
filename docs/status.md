@@ -112,6 +112,21 @@ variants. The baseline and fused median times were 54.23 and 51.75 ms
 respectively, with overlapping ranges across ten alternating pairs. The
 loop exercises a single comparison and branch pattern.
 
+LLVM memory groups now end with eligible non-atomic scalar memory updates.
+The read and write failures both publish the retired prefix and leave the
+faulting instruction's flags untouched. A successful store commits the
+flags and returns control to the next instruction guard. This raised the
+BFBC2 and Bink sample from 32,527 to 32,731 LLVM sites, including 161
+memory updates. Instruction maps and dispatch entries matched. All 120
+authored fault-and-retry cases passed in each tested configuration, along
+with all six graph pins and all 22 Verification Mode tests.
+
+On the 8,269-instruction sample, matched Clang and LLD warm rebuild
+medians were 11.37 and 11.44 seconds. The linked executable grew by
+5,120 bytes. In two authored loops, register-prefix medians were 22.76
+and 21.55 ms with overlapping ranges, and memory-prefix medians were
+28.03 and 21.24 ms over ten matched pairs with identical guest state.
+
 An isolated observed-return prototype moved 981 lifted-Bink returns to
 LLVM with matching state and observation counts. A warmed authored loop
 ran in 0.734 seconds before and 0.807 seconds with fusion. The prototype

@@ -486,7 +486,11 @@ the original fault after the retired state has been published. Runs end at a sto
 executable bytes. Flat memory reads used by integer arithmetic and comparisons can also
 join these groups. A failed read leaves the faulting instruction's
 destination and flags untouched. The manifest counts these sites under
-`scalar_memory_alu`. Register and immediate pushes and register pops use
+`scalar_memory_alu`. A flat non-atomic scalar memory update can end a
+group after a verified prefix. Both halves return the same guest fault
+index and commit the instruction's flags after the store. The manifest
+counts this subset under `scalar_memory_alu_writes`.
+Register and immediate pushes and register pops use
 the checked stack-memory bridge. A fault leaves ESP at its pre-instruction
 value. Add `--experimental-llvm-terminal-returns` with the LLVM memory moves
 option to complete a checked 32-bit near return at the end of an existing
