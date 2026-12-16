@@ -2755,6 +2755,35 @@ class Frontend(unittest.TestCase):
         self.assertIn('4294902015', ir)
         self.assertIn('65535', ir)
 
+    def test_llvm_register_run_lowers_register_conditional_transfers(self):
+        # CMP EAX,ECX; SETG AH; SETBE DL; CMOVB DX,CX; CMOVNZ EAX,EBX; RET.
+        # The other functions exercise memory-source CMOVZ and memory-destination SETZ.
+        code = bytes.fromhex('39c8 0f9fc4 0f96c2 660f42d1 0f45c3 c3')
+        code = code.ljust(0x20, b'\xcc') + bytes.fromhex('90 0f4403 90 c3')
+        code = code.ljust(0x40, b'\xcc') + bytes.fromhex('90 0f9403 90 c3')
+        project = self.path / 'llvm_conditional_transfers'
+        self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs', '--seed', '0x401020', '--seed', '0x401040')
+        manifest = json.loads((project / 'manifest.json').read_text(encoding='utf-8'))
+        self.assertEqual(manifest['llvm_register_runs']['instruction_sites'], 5)
+        self.assertEqual(manifest['llvm_register_runs']['straight_groups'], 1)
+        report = json.loads((project / 'llvm-backend-coverage.json').read_text(encoding='utf-8'))
+        sites = {row['mnemonic']: row for row in report['mnemonics']}
+        for mnemonic in ('setnle', 'setbe', 'cmovb', 'cmovnz'):
+            self.assertEqual(sites[mnemonic]['llvm_sites'], 1)
+        for mnemonic in ('cmovz', 'setz'):
+            self.assertEqual(sites[mnemonic]['cpp_only_sites'], 1)
+            self.assertEqual(sites[mnemonic]['llvm_sites'], 0)
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertIn('define void @wr_llvm_run_L_401000(', ir)
+        self.assertRegex(ir, r'lshr i32 %v\d+, 4\b')
+        self.assertRegex(ir, r'and i32 %v\d+, 4294901760\b')
+        self.assertRegex(ir, r'shl i32 %v\d+, 8\b')
+        self.assertRegex(ir, r'select i1 %v\d+, i32 %v\d+, i32 %v\d+')
+        body = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('wr::test_condition(s,15)', body)
+        self.assertIn('wr::test_condition(s,4)', body)
+
     def test_llvm_register_run_handles_immediate_shifts(self):
         # shl eax,1; sar dx,16; shr ah,8; shr ecx,32; ret
         code = bytes.fromhex('d1e0 66c1fa10 c0ec08 c1e920 c3').ljust(0x20, b'\xcc')

@@ -190,6 +190,23 @@ matched. The smaller call-heavy sample linked at 13,702,144 bytes, up
 per flag-tracking setting, including side entries, budget stops, and
 checked memory faults after sign extension.
 
+LLVM now lowers register SETcc and register-to-register CMOVcc using
+the same flag predicates as terminal conditional jumps. Memory forms
+keep their checked C++ accesses, including a false CMOV whose source
+read can still fault. The paired BFBC2 and Bink sample gained 59 LLVM
+sites and reached 33,985 of 45,964. The gains include 42 SETcc and four
+CMOVcc instructions. The instruction map and dispatcher matched. With
+LLVM disabled, all 721 generated source and header hashes matched in
+the call-heavy sample.
+
+Generated C++ and LLVM matched the x86 oracle for 6,432 authored cases
+per flag-tracking mode, including short budgets, side entries, faulting
+memory forms, and a register SETcc followed by a faulting read. The
+call-heavy sample grew by 2,560 linked bytes. A separate authored loop
+retired 18,000,004 instructions with matched final state. Its medians
+were 29.73 and 27.48 ms across 12 runs per variant, with overlapping
+ranges. All six graph pins and 22 Verification Mode tests passed.
+
 An isolated observed-return prototype moved 981 lifted-Bink returns to
 LLVM with matching state and observation counts. A warmed authored loop
 ran in 0.734 seconds before and 0.807 seconds with fusion. The prototype

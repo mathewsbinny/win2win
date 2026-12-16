@@ -107,6 +107,34 @@ struct Run : RunState {
         return flags;
     }
 
+    std::string test_flags(const TerminalBranchTest& test) {
+        auto tested=flags.empty()?value("load i32, ptr %flags, align 4"):flags;
+        if(test.xor_overflow_into_sign) {
+            // Fold OF into SF so one mask can test SF != OF and ZF together.
+            const auto overflow=binary("and",tested,std::to_string(OF));
+            const auto overflow_at_sign=binary("lshr",overflow,"4");
+            tested=binary("xor",tested,overflow_at_sign);
+        }
+        const auto masked=binary("and",tested,std::to_string(test.mask));
+        const std::string compare=test.branch_when_set?"icmp ne i32 ":"icmp eq i32 ";
+        return value(compare+masked+", 0");
+    }
+
+    std::string test_condition(lift_scalar_transfer::Condition condition) {
+        using lift_instruction::BranchPredicate;
+        // The typed SETcc and CMOVcc conditions follow the opcode nibble.
+        constexpr std::array predicates{
+            BranchPredicate::overflow,BranchPredicate::no_overflow,BranchPredicate::below,
+            BranchPredicate::not_below,BranchPredicate::zero,BranchPredicate::nonzero,
+            BranchPredicate::below_or_equal,BranchPredicate::above,BranchPredicate::sign,
+            BranchPredicate::no_sign,BranchPredicate::parity,BranchPredicate::no_parity,
+            BranchPredicate::less,BranchPredicate::greater_or_equal,
+            BranchPredicate::less_or_equal,BranchPredicate::greater
+        };
+        const auto predicate=predicates[static_cast<unsigned>(condition)];
+        return test_flags(terminal_branch_test({predicate}).value());
+    }
+
     void define_flags(U32 known,U32 unknown=0) {
         known_flags=(known_flags&~unknown)|known;
         unknown_flags=(unknown_flags&~known)|unknown;
@@ -458,6 +486,22 @@ struct Run : RunState {
         if(operation.scalar_transfer) {
             if(const auto* lea=std::get_if<lift_scalar_transfer::LoadAddress>(&*operation.scalar_transfer))
                 return write(lea->destination,effective_address(lea->address));
+            if(const auto* set=std::get_if<lift_scalar_transfer::ConditionalSet>(&*operation.scalar_transfer)) {
+                if(!std::holds_alternative<Register>(set->destination))return false;
+                const auto selected=test_condition(set->condition);
+                return write(set->destination,value("zext i1 "+selected+" to i32"));
+            }
+            if(const auto* conditional=std::get_if<lift_scalar_transfer::ConditionalMove>(&*operation.scalar_transfer)) {
+                const auto* destination=std::get_if<Register>(&conditional->destination);
+                const auto* source=std::get_if<Register>(&conditional->source);
+                // A memory source must still be checked when the condition is false.
+                if(!destination || !source)return false;
+                const auto selected=test_condition(conditional->condition);
+                const auto from=read(*source);
+                const auto previous=read(*destination);
+                return write(conditional->destination,
+                             value("select i1 "+selected+", i32 "+from+", i32 "+previous));
+            }
             const auto* move=std::get_if<lift_scalar_transfer::Move>(&*operation.scalar_transfer);
             if(!move)return false;
             auto from=read(move->source);
@@ -882,18 +926,7 @@ std::optional<MemoryRunEmission> emit_memory_run(std::string_view symbol,
             if(!condition)break;
             const auto test=terminal_branch_test(*condition);
             if(!test)break;
-            const auto flags=run.flags.empty()?run.value("load i32, ptr %flags, align 4"):run.flags;
-            auto tested_flags=flags;
-            if(test->xor_overflow_into_sign) {
-                // The signed predicate tests SF != OF. Fold OF from bit 11
-                // into bit 7 without changing ZF or the committed flags.
-                const auto overflow=run.binary("and",flags,std::to_string(OF));
-                const auto overflow_at_sign=run.binary("lshr",overflow,"4");
-                tested_flags=run.binary("xor",flags,overflow_at_sign);
-            }
-            const auto masked=run.binary("and",tested_flags,std::to_string(test->mask));
-            const std::string compare=test->branch_when_set?"icmp ne i32 ":"icmp eq i32 ";
-            const auto taken=run.value(compare+masked+", 0");
+            const auto taken=run.test_flags(*test);
             next_eip=run.value("select i1 "+taken+", i32 "+std::to_string(*instruction->target)+
                                ", i32 "+std::to_string(instruction->next()));
             exit=MemoryRunExit::conditional;
