@@ -1099,7 +1099,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             const auto& next=instruction_at(n);
             const bool append_return=project_options.llvm_terminal_returns && next.flow==Flow::ret;
             const bool append_jcc=project_options.llvm_terminal_jcc && next.condition && next.target &&
-                (next.condition->predicate==BranchPredicate::zero || next.condition->predicate==BranchPredicate::nonzero);
+                lift_llvm_registers::terminal_branch_test(*next.condition).has_value();
             const bool terminal=n>begin && (append_return || append_jcc);
             if(next.unsupported || next.needs_full_cpu || (next.flow!=Flow::normal && !terminal))break;
             if(n!=begin && (next.pc!=instruction_at(n-1).next || graph.blocks.contains(next.pc)))break;
