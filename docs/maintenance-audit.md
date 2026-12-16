@@ -70,7 +70,13 @@ verification gate.
   exceptional values. Both paths check write permissions for the full
   destination before committing x87 state.
   Memory arithmetic now uses the same exact integer result check as register
-  arithmetic, including signed integer memory operands. FSQRT inlines
+  arithmetic, including signed integer memory operands. Comparisons and
+  arithmetic validate their operands through the memory copy. In 13 paired
+  samples of one million single-precision operations, the median page-crossing
+  comparison fell from 121.9 ns to 79.0 ns and the median addition fell from
+  130.8 ns to 98.7 ns. The single-threaded flat-memory addition measured
+  49.0 ns and 50.3 ns. Native fallback controls had mixed results.
+  FSQRT inlines
   positive normal powers of four and delegates other values to native x87.
   FNOP uses the native waiting path so pending exceptions reach the correct
   instruction boundary. Eleven matched runs of an authored x87 microbenchmark

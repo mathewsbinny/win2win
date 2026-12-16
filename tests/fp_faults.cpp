@@ -424,6 +424,48 @@ static void exact_x87_register_comparison() {
     }
 }
 
+template<class Read>
+static void verify_x87_memory_read_faults(wr::Memory& memory, Read read) {
+    wr::Cpu cpu;
+    cpu.eip = 0x401007u;
+    cpu.fp.put16(2, 0x3800u);
+    cpu.fp.bytes[4] = 0x80;
+    cpu.fp.put64(32, 0x8000000000000000ull);
+    cpu.fp.put16(40, 0x3fffu);
+    wr::FastCpu fast(cpu);
+    const auto before = cpu.fp.bytes;
+    const auto check = [&](wr::U32 address, wr::U32 first_invalid_byte) {
+        bool raised = false;
+        try {
+            read(fast, cpu, address);
+        } catch (const wr::GuestFault& ex) {
+            CHECK(ex.kind == wr::FaultKind::memory && ex.address == first_invalid_byte);
+            CHECK(ex.memory_access == wr::Memory::Read);
+            raised = true;
+        }
+        CHECK(raised && cpu.fp.bytes == before);
+    };
+    check(0x11fffu, 0x12000u);
+    const auto permissions = memory.protect(0x11000u, 4096, wr::Memory::Write);
+    check(0x10fffu, 0x11000u);
+
+    cpu.fp.put16(0, 0x037eu);
+    cpu.fp.put16(2, 0x3801u);
+    const auto pending = cpu.fp.bytes;
+    for (auto address : {0x10fffu, 0x11fffu}) {
+        bool raised = false;
+        try {
+            read(fast, cpu, address);
+        } catch (const wr::GuestFault& ex) {
+            CHECK(ex.kind == wr::FaultKind::floating && ex.address == cpu.eip);
+            CHECK(ex.x87_pending_status == 1u);
+            raised = true;
+        }
+        CHECK(raised && cpu.fp.bytes == pending);
+    }
+    memory.protect(0x11000u, 4096, permissions);
+}
+
 template<wr::X87CompareOperand Format, std::size_t Count>
 static void verify_x87_memory_comparison(wr::X87Native compare, wr::X87Native compare_pop,
                                           unsigned opcode, unsigned size,
@@ -471,20 +513,9 @@ static void verify_x87_memory_comparison(wr::X87Native compare, wr::X87Native co
             }
         }
 
-        wr::Cpu cpu;
-        cpu.eip = 0x401007u;
-        wr::FastCpu fast(cpu);
-        const auto compare_unmapped = [&] {
-            wr::f87_compare_memory<Format>(fast, cpu, memory, native, operation, 0x11fffu, pop);
-        };
-        auto before = cpu.fp.bytes;
-        fault(compare_unmapped, wr::FaultKind::memory);
-        CHECK(cpu.fp.bytes == before);
-        cpu.fp.put16(0, 0x037eu);
-        cpu.fp.put16(2, 1);
-        before = cpu.fp.bytes;
-        fault(compare_unmapped, wr::FaultKind::floating);
-        CHECK(cpu.fp.bytes == before);
+        verify_x87_memory_read_faults(memory, [&](wr::FastCpu& fast, wr::Cpu& cpu, wr::U32 address) {
+            wr::f87_compare_memory<Format>(fast, cpu, memory, native, operation, address, pop);
+        });
     }
 }
 
@@ -783,20 +814,9 @@ static void verify_x87_memory_arithmetic(const std::array<wr::X87Native, 6>& hel
         }
     }
 
-    wr::Cpu cpu;
-    cpu.eip = 0x401007u;
-    wr::FastCpu fast(cpu);
-    const auto blocked = [&] {
-        wr::f87_arithmetic_memory<Format>(fast, cpu, memory, helpers[0], opcode, 0x11fffu, X87BinaryOperation::add);
-    };
-    auto before = cpu.fp.bytes;
-    fault(blocked, wr::FaultKind::memory);
-    CHECK(cpu.fp.bytes == before);
-    cpu.fp.put16(0, 0x037eu);
-    cpu.fp.put16(2, 1);
-    before = cpu.fp.bytes;
-    fault(blocked, wr::FaultKind::floating);
-    CHECK(cpu.fp.bytes == before);
+    verify_x87_memory_read_faults(memory, [&](wr::FastCpu& fast, wr::Cpu& cpu, wr::U32 address) {
+        wr::f87_arithmetic_memory<Format>(fast, cpu, memory, helpers[0], opcode, address, X87BinaryOperation::add);
+    });
 }
 
 static void exact_x87_memory_arithmetic() {

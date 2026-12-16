@@ -522,7 +522,6 @@ inline void f87_compare_memory(State& s, Cpu& backing, Memory& m, X87Native nati
     x87_wait(s.fp, s.eip);
     auto guard = m.lock();
     alignas(16) std::array<std::uint8_t, f87_operand_size<Format>> operand{};
-    m.check(address, operand.size(), Memory::Read);
     m.copy_out(address, operand);
     const auto right = f87_decode_memory_operand<Format>(operand.data());
     auto& fp = s.fp;
@@ -544,7 +543,6 @@ inline void f87_arithmetic_memory(State& s, Cpu& backing, Memory& m, X87Native n
     x87_wait(s.fp, s.eip);
     auto guard = m.lock();
     alignas(16) std::array<std::uint8_t, f87_operand_size<Format>> operand{};
-    m.check(address, operand.size(), Memory::Read);
     m.copy_out(address, operand);
     auto& fp = s.fp;
     const auto top = fp.top();
