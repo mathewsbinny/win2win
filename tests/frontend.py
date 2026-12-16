@@ -2259,7 +2259,7 @@ class Frontend(unittest.TestCase):
         source = self.path / 'slice.cpp'
         self.invoke('lift', image, source)
         text = source.read_text()
-        self.assertIn('wr::shufps(s,0,1,0x1bu);', text)
+        self.assertIn('wr::shufps(s.fp,0,1,0x1bu);', text)
         self.assertIn('wr::shufps(s,m,0,', text)
         for name in ('ES', 'CS', 'SS', 'DS', 'FS', 'GS'):
             self.assertIn(f's.segment_selectors[wr::SEG_{name}]', text)
@@ -3298,6 +3298,26 @@ class Frontend(unittest.TestCase):
         self.assertIn('s.fp.bytes.data()+wr::xmm_offset(0)', source)
         self.assertIn('wr::sse_mem_load128(m,', source)
         self.assertIn('wr::segment_address', source)
+
+    def test_llvm_shufps_only_admits_register_sources(self):
+        # MOVAPS; SHUFPS with different sources, then the same source and destination.
+        code = bytes.fromhex('0f28c2 0fc6c11b 0fc6c0b4 c3')
+        code = code.ljust(0x20, b'\xcc') + bytes.fromhex('0f28c2 0fc601e4 c3')
+        project = self.path / 'llvm_shufps'
+        self.invoke('project', make_pe(code), project, '--entry-only', '--seed', '0x401020',
+                    '--function-lift', '--fast-codegen', '--experimental-llvm-register-runs',
+                    '--experimental-llvm-memory-moves')
+        coverage = json.loads((project / 'llvm-backend-coverage.json').read_bytes())
+        row, = (row for row in coverage['mnemonics'] if row['mnemonic'] == 'shufps')
+        self.assertEqual((row['llvm_sites'], row['cpp_only_sites']), (2, 1))
+        self.assertEqual(row['first_cpp_only_pc'], 0x401023)
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertIn('<i32 3, i32 2, i32 5, i32 4>', ir)
+        self.assertIn('<i32 0, i32 1, i32 7, i32 6>', ir)
+        self.assertNotIn('store i32', ir)
+        cpp = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertIn('wr::shufps(s.fp,0,1,0x1bu);', cpp)
+        self.assertIn('wr::shufps(s,m,0,', cpp)
 
     def test_llvm_packed_integer_instructions_keep_xmm_lanes(self):
         # Bitwise XMM operations, lane-wise wrapping arithmetic and PMULLW.

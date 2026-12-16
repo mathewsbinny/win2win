@@ -234,10 +234,14 @@ inline void shufps_lanes(FpState& fp,unsigned destination,U32 high0,U32 high1,un
     fp.put32(offset+12,high1);
 }
 
-inline void shufps(Cpu& cpu,unsigned destination,unsigned source,unsigned control) {
+inline void shufps(FpState& fp,unsigned destination,unsigned source,unsigned control) {
     const auto offset=xmm_offset(source);
-    shufps_lanes(cpu.fp,destination,cpu.fp.get32(offset+4*((control>>4)&3u)),
-                 cpu.fp.get32(offset+4*((control>>6)&3u)),control);
+    shufps_lanes(fp,destination,fp.get32(offset+4*((control>>4)&3u)),
+                 fp.get32(offset+4*((control>>6)&3u)),control);
+}
+
+inline void shufps(Cpu& cpu,unsigned destination,unsigned source,unsigned control) {
+    shufps(cpu.fp,destination,source,control);
 }
 
 inline void shufps(Cpu& cpu,Memory& memory,unsigned destination,U32 address,unsigned control) {

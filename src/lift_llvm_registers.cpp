@@ -436,6 +436,22 @@ struct Run : RunState {
         return true;
     }
 
+    bool shuffle_singles(const lift_sse_arithmetic::ShuffleSingles& operation) {
+        const auto* source=std::get_if<unsigned>(&operation.operands.source);
+        if(!source)return false;
+
+        const auto destination=operation.operands.destination;
+        const auto left=read_xmm(destination);
+        const auto right=read_xmm(*source);
+        const auto control=operation.control;
+        const auto lane=[control](unsigned shift,unsigned base) {
+            return std::to_string(base+((control>>shift)&3u));
+        };
+        write_xmm(destination,value("shufflevector <4 x i32> "+left+", <4 x i32> "+right+
+            ", <4 x i32> <i32 "+lane(0,0)+", i32 "+lane(2,0)+", i32 "+lane(4,4)+", i32 "+lane(6,4)+">"));
+        return true;
+    }
+
     bool packed_integer(const lift_sse_arithmetic::PackedInteger& operation) {
         const auto* source=std::get_if<unsigned>(&operation.operands.source);
         if(!source)return false;
@@ -532,8 +548,10 @@ struct Run : RunState {
     bool instruction(const lift_instruction::LoweredInstruction& operation) {
         if(operation.sse_move)return move_xmm(*operation.sse_move);
         if(operation.sse_arithmetic) {
-            const auto* packed=std::get_if<lift_sse_arithmetic::PackedInteger>(&*operation.sse_arithmetic);
-            return packed && packed_integer(*packed);
+            if(const auto* packed=std::get_if<lift_sse_arithmetic::PackedInteger>(&*operation.sse_arithmetic))
+                return packed_integer(*packed);
+            const auto* shuffle=std::get_if<lift_sse_arithmetic::ShuffleSingles>(&*operation.sse_arithmetic);
+            return shuffle && shuffle_singles(*shuffle);
         }
         if(operation.bit_operation) {
             const auto* scalar_shift=std::get_if<lift_bit_operations::Shift>(&*operation.bit_operation);

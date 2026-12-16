@@ -138,7 +138,7 @@ std::string render_operation(const ShuffleSingles& operation) {
     const auto dst = std::to_string(operation.operands.destination);
     const auto control = lift_operands::number(operation.control);
     if (const auto* reg = std::get_if<unsigned>(&operation.operands.source))
-        return "wr::shufps(s,"+dst+","+std::to_string(*reg)+","+control+");";
+        return "wr::shufps(s.fp,"+dst+","+std::to_string(*reg)+","+control+");";
     return "wr::shufps(s,m,"+dst+","+
         lift_operands::render_address(std::get<x86_operands::EffectiveAddress>(operation.operands.source))+
         ","+control+");";
@@ -226,8 +226,9 @@ std::optional<Operation> lower(const Instruction& instruction) {
 }
 
 bool needs_full_cpu(const Operation& operation) {
-    return std::holds_alternative<ShuffleSingles>(operation) ||
-           std::holds_alternative<FloatArithmetic>(operation);
+    if (const auto* shuffle = std::get_if<ShuffleSingles>(&operation))
+        return !std::holds_alternative<unsigned>(shuffle->operands.source);
+    return std::holds_alternative<FloatArithmetic>(operation);
 }
 
 bool omit_generated_native_declaration(const Operation& operation) {

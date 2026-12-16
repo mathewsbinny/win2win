@@ -559,6 +559,9 @@ Integer multiplies include implicit AX and DX:AX or
 EDX:EAX results and the signed and unsigned overflow rules.
 Immediate register rotates, including rotate-through-carry, can stay in
 a single LLVM group with surrounding instructions.
+Register-source `SHUFPS` can also join those groups. It selects lanes by
+their exact 32-bit values and preserves flags and MXCSR. Memory-source
+`SHUFPS` continues through the checked C++ helper.
 Segment-relative accesses use the existing C++ path.
 
 Generate with `--experimental-llvm-fold-defined-null` alongside the LLVM

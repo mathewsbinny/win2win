@@ -433,6 +433,13 @@ Clang/LLD sample shrank from 23,857,664 to 23,705,088 bytes, all from
 authored observations agreed across the original LLVM, folded LLVM,
 C++ and Unicorn, including raw EFLAGS, read faults and budget cutoffs.
 
+Register-source `SHUFPS` now uses the saved XMM state directly in C++ and
+lowers to an LLVM vector shuffle. On the 45,964-site BFBC2 and Bink sample,
+all seven `SHUFPS` sites and six adjacent `MOVAPS` sites moved into LLVM
+groups. The dispatcher and instruction map matched. All 14 authored
+observations agreed across baseline LLVM, candidate C++, candidate LLVM and
+Unicorn, including NaN payloads, same-register shuffles and budget resumes.
+
 In an authored nested CRT initializer, the throwing and deferred
 software-memory paths matched the read fault, three retired instructions
 in the inner callback, guest registers and flags, and the remaining
