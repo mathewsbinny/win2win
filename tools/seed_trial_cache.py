@@ -18,13 +18,28 @@ def content_hash(value: object) -> str:
     return sha256(data.encode('utf-8')).hexdigest()
 
 
-def matches_trial(row: dict, root: int, input_sha256: str) -> bool:
-    if not isinstance(row, dict) or type(row.get('root')) is not int or row['root'] != root:
+def graph_digest(graph_hashes: dict[str, str]) -> str:
+    return sha256(''.join(graph_hashes[name] for name in sorted(GRAPH_FILES)).encode('ascii')).hexdigest()
+
+
+def matches_batch(report: object, input_sha256: str, baseline_sha256: str,
+                  requested_roots: set[int]) -> bool:
+    if not isinstance(report, dict):
         return False
-    report = row.get('report')
-    return (isinstance(report, dict) and report.get('schema') == 'win2win.indirect-batch.v1'
-            and report.get('input_sha256') == input_sha256 and type(report.get('accepted')) is bool
-            and report.get('preserve_baseline_layout') is True)
+    roots = report.get('requested_trial_roots')
+    return (report.get('schema') == 'win2win.indirect-batch.v1'
+            and report.get('input_sha256') == input_sha256
+            and report.get('baseline_graph_sha256') == baseline_sha256
+            and type(report.get('accepted')) is bool
+            and report.get('preserve_baseline_layout') is True
+            and isinstance(roots, list) and all(type(root) is int for root in roots)
+            and roots == sorted(requested_roots))
+
+
+def matches_trial(row: dict, root: int, input_sha256: str, baseline_sha256: str,
+                  baseline_roots: set[int]) -> bool:
+    return (isinstance(row, dict) and type(row.get('root')) is int and row['root'] == root
+            and matches_batch(row.get('report'), input_sha256, baseline_sha256, baseline_roots | {root}))
 
 
 class IsolationCache:
@@ -34,6 +49,8 @@ class IsolationCache:
             raise ValueError('isolation cache requires all six graph pins')
         tool_sha = file_sha256(tool)
         self.input_sha = manifest['images'][0]['sha256']
+        self.baseline_roots = set(manifest['discovery']['seeds'])
+        self.baseline_sha = graph_digest(graph_hashes)
         scope = {'schema': SCHEMA, 'tool_sha256': tool_sha, 'images': manifest['images'],
                  'discovery': manifest['discovery'], 'graph_sha256': graph_hashes,
                  'protected_pcs': sorted(protected_pcs), 'preserve_baseline_layout': True}
@@ -55,7 +72,7 @@ class IsolationCache:
                 row = receipt['trial']
                 if (receipt['schema'] != SCHEMA or receipt['scope_sha256'] != self.scope_sha
                         or receipt['trial_sha256'] != content_hash(row)
-                        or not matches_trial(row, root, self.input_sha)):
+                        or not matches_trial(row, root, self.input_sha, self.baseline_sha, self.baseline_roots)):
                     raise ValueError('cached trial did not match its receipt')
             except FileNotFoundError:
                 self.activity['misses'].append(root)

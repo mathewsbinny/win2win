@@ -15,7 +15,7 @@ struct GraphExportDiscovery {
 void export_graph(const Graph& graph, std::span<const CoverageImage> images,
                   const std::set<Address>& seeds, const GraphExportDiscovery& discovery,
                   const std::filesystem::path& directory);
-void require_graph_match(const Graph& graph, std::span<const CoverageImage> images,
+std::string require_graph_match(const Graph& graph, std::span<const CoverageImage> images,
                          const std::set<Address>& seeds, const GraphExportDiscovery& discovery,
                          const std::filesystem::path& directory);
 }

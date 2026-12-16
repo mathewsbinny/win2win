@@ -174,11 +174,13 @@ void export_graph(const Graph& graph,std::span<const CoverageImage> images,
     });
 }
 
-void require_graph_match(const Graph& graph,std::span<const CoverageImage> images,
+std::string require_graph_match(const Graph& graph,std::span<const CoverageImage> images,
                          const std::set<Address>& seeds,const GraphExportDiscovery& discovery,
                          const std::filesystem::path& directory) {
     check_exportable_graph(graph,images,seeds);
+    std::map<std::string_view,std::string> hashes;
     graph_streams(graph,images,seeds,discovery,[&](std::string_view name,std::span<const std::byte> bytes) {
+        const auto original=bytes;
         const auto path=directory/name;
         std::ifstream stream(path,std::ios::binary);
         if(!stream)throw std::runtime_error("cannot read pinned baseline stream: "+path.string());
@@ -194,7 +196,13 @@ void require_graph_match(const Graph& graph,std::span<const CoverageImage> image
             bytes=bytes.subspan(size);
         }
         if(stream.peek()!=std::char_traits<char>::eof() || stream.bad())mismatch();
+        hashes.emplace(name,digest_records(original));
     });
+    // Both producer and consumer concatenate the fixed-width, lowercase
+    // stream hashes in filename order before hashing the result.
+    std::string combined;
+    for(const auto& [name,digest]:hashes)combined+=digest;
+    return digest_records(std::span<const char>{combined.data(),combined.size()});
 }
 
 }

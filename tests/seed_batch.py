@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 import compile_seed_batch as compiler
 from onboard_target import seed_batch_command
-from seed_trial_cache import GRAPH_FILES, IsolationCache
+from seed_trial_cache import GRAPH_FILES, IsolationCache, graph_digest
+from verify_trace_batch import verify_candidates
 
 
 def pe32(base: int, size: int, marker: bytes) -> bytes:
@@ -161,7 +162,9 @@ class SeedBatchTests(unittest.TestCase):
         tool = self.root / 'verifier'
         tool.write_bytes(b'verifier')
         module_sha = hashlib.sha256(self.module.read_bytes()).hexdigest()
-        manifest = {'images': [{'sha256': self.sha}, {'sha256': module_sha}], 'discovery': {'budget': 100}}
+        baseline = 0x401000
+        manifest = {'images': [{'sha256': self.sha}, {'sha256': module_sha}],
+                    'discovery': {'budget': 100, 'seeds': [baseline]}}
         candidate = 0x401010
 
         def cache(context=manifest, protected=None):
@@ -172,13 +175,20 @@ class SeedBatchTests(unittest.TestCase):
         result = {'root': candidate, 'report': {
             'schema': 'win2win.indirect-batch.v1', 'input_sha256': self.sha,
             'accepted': True, 'preserve_baseline_layout': True,
+            'requested_trial_roots': [baseline, candidate], 'baseline_graph_sha256': graph_digest(pins),
         }}
         original.finish([result])
         self.assertEqual(cache().load([candidate]), {candidate: result})
         self.assertEqual(cache().load([candidate+1]), {})
         self.assertEqual(cache(protected={0x401000, 0x401004}).load([candidate]), {})
-        changed = manifest | {'discovery': {'budget': 101}}
+        changed = manifest | {'discovery': {'budget': 101, 'seeds': [baseline]}}
         self.assertEqual(cache(context=changed).load([candidate]), {})
+        for mismatch in ({'requested_trial_roots': [candidate]}, {'baseline_graph_sha256': '0' * 64}):
+            wrong = result | {'report': result['report'] | mismatch}
+            original.finish([wrong])
+            reread = cache()
+            self.assertEqual(reread.load([candidate]), {})
+            self.assertEqual(reread.activity['invalid'], [candidate])
 
         self.module.write_bytes(self.module.read_bytes() + b'mutated')
         changed = manifest | {'images': [manifest['images'][0], {
@@ -189,6 +199,60 @@ class SeedBatchTests(unittest.TestCase):
             original.finish([])
         tool.write_bytes(b'changed verifier')
         self.assertEqual(cache().load([candidate]), {})
+
+    def test_native_receipts_match_the_pinned_graph_image_layout_and_roots(self):
+        baseline, candidate = 0x401000, 0x401010
+        pins = {name: hashlib.sha256(name.encode()).hexdigest() for name in GRAPH_FILES}
+        pinned_sha = graph_digest(pins)
+        manifest = {'images': [{'sha256': self.sha}], 'discovery': {'seeds': [baseline]}}
+        accepted = {
+            'schema': 'win2win.indirect-batch.v1', 'input_sha256': self.sha,
+            'accepted': True, 'preserve_baseline_layout': True,
+            'requested_trial_roots': [baseline, candidate], 'baseline_graph_sha256': pinned_sha,
+        }
+        cases = (
+            ('wrong-isolation-image', {'input_sha256': '0' * 64},
+             {'input_sha256': '0' * 64}, {}, 'inconsistent isolated'),
+            ('wrong-isolation-status', {'accepted': False}, {}, {}, 'inconsistent isolated'),
+            ('wrong-isolation-graph', {'baseline_graph_sha256': '0' * 64}, {}, {}, 'inconsistent isolated'),
+            ('wrong-isolated-graph', {}, {'baseline_graph_sha256': '0' * 64}, {}, 'inconsistent isolated'),
+            ('wrong-isolated-roots', {}, {'requested_trial_roots': [candidate]},
+             {}, 'inconsistent isolated'),
+            ('wrong-combined-image', {}, {}, {'input_sha256': '0' * 64}, 'combined does not match'),
+            ('wrong-combined-layout', {}, {}, {'preserve_baseline_layout': False}, 'combined does not match'),
+            ('wrong-combined-graph', {}, {}, {'baseline_graph_sha256': '0' * 64}, 'combined does not match'),
+            ('wrong-combined-roots', {}, {}, {'requested_trial_roots': [baseline]}, 'combined does not match'),
+            ('matching', {}, {}, {}, None),
+        )
+        for name, outer, isolated, combined, error in cases:
+            with self.subTest(name=name):
+                out = self.root / name
+                out.mkdir()
+
+                def run(command, **_):
+                    report = Path(command[3])
+                    if '--isolate-trial-seeds' in command:
+                        value = {
+                            'schema': 'win2win.indirect-seed-isolation.v1', 'input_sha256': self.sha,
+                            'accepted': True, 'baseline_graph_sha256': pinned_sha,
+                            'trials': [{'root': candidate, 'report': accepted | isolated}],
+                        } | outer
+                    else:
+                        value = accepted | combined
+                    report.write_text(json.dumps(value), encoding='utf-8')
+                    return subprocess.CompletedProcess(command, 0)
+
+                with patch('verify_trace_batch.subprocess.run', side_effect=run):
+                    if error:
+                        with self.assertRaisesRegex(ValueError, error):
+                            verify_candidates(self.root / 'tool', self.image, out, [], manifest,
+                                              pins, [candidate], None, None)
+                        self.assertFalse((out / 'verified-seeds.txt').exists())
+                    else:
+                        summary, status, _ = verify_candidates(self.root / 'tool', self.image, out, [],
+                                                               manifest, pins, [candidate], None, None)
+                        self.assertEqual((summary['verified_seeds'], status), ([candidate], 0))
+                        self.assertEqual((out / 'verified-seeds.txt').read_text(), '0x00401010\n')
 
     def test_onboarding_selects_seed_validator(self):
         explicit = self.root / 'seed validator.exe'

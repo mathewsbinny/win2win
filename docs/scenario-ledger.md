@@ -151,8 +151,12 @@ pinned PE32 image and checks the target, slot, and reference kind against
 the saved inventory. The batch report uses the fresh scan's table and
 locator metadata. It records which entries the graph already contains,
 which references carry only stored data, and which trials hit protected
-instruction boundaries. Only seeds that pass both the isolated trial and
-a combined trial enter `verified-seeds.txt`.
+instruction boundaries. Native receipts identify the primary image and the
+six-file baseline they checked. Trial receipts also record layout mode and
+the complete explicit seed set, including the original baseline seeds.
+The verifier checks those fields for fresh and cached results. Only seeds
+that pass both the isolated trial and a combined trial enter
+`verified-seeds.txt`.
 
 Add `--combined-conflict-probes N` to check a rejected combination without
 choosing between competing roots. The verifier reserves one trial for each

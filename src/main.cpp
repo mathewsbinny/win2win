@@ -634,18 +634,23 @@ int main(int argc,char** argv) {
                                  scan_prologues,true,layout);
                 return graph;
             };
+            std::string baseline_graph_sha;
             const auto scan_baseline=[&] {
                 std::vector<wr::CoverageImage> images;
                 auto graph=scan(seeds,nullptr,nullptr,{},baseline_graph_path.empty()?nullptr:&images);
                 if(!baseline_graph_path.empty())
-                    wr::require_graph_match(graph,images,seeds,
+                    baseline_graph_sha=wr::require_graph_match(graph,images,seeds,
                                            {budget,image_roots,object_tables,data_tables,rtti_tables,scan_prologues},
                                            baseline_graph_path);
                 return graph;
             };
             if(baseline_only) {
                 (void)scan_baseline();
-                write_report(output,"{\"schema\":\"win2win.baseline-graph-check.v1\",\"matches\":true}\n");
+                std::ostringstream report;
+                report<<R"({"schema":"win2win.baseline-graph-check.v1","matches":true,"input_sha256":)"
+                      <<wr::quote(wr::sha256(image.bytes))<<R"(,"baseline_graph_sha256":)"
+                      <<wr::quote(baseline_graph_sha)<<"}\n";
+                write_report(output,report.view());
                 return 0;
             }
             wr::BatchStrings strings;
@@ -675,7 +680,8 @@ int main(int argc,char** argv) {
                     roots.insert(root);
                     const auto trial=scan(roots,&defer_prologues,&exclude_prologues,layout);
                     const auto result=wr::verify_indirect_batch(baseline,trial,strings,protected_pcs,roots,
-                                                               image_sha,exclude_prologues,preserve_layout,audit_flag_branches);
+                                                               image_sha,exclude_prologues,preserve_layout,audit_flag_branches,
+                                                               baseline_graph_sha);
                     roots.erase(root);
                     if(!first)results<<',';
                     first=false;
@@ -684,14 +690,16 @@ int main(int argc,char** argv) {
                     std::cerr<<"Isolated trial root "<<wr::hex(root)<<(result.accepted?" accepted\n":" rejected\n");
                 }
                 std::ostringstream report;
-                report<<"{\"schema\":\"win2win.indirect-seed-isolation.v1\",\"input_sha256\":\""<<image_sha
-                      <<"\",\"accepted\":"<<(all_accepted?"true":"false")<<",\"trials\":["<<results.view()<<"]}\n";
+                report<<R"({"schema":"win2win.indirect-seed-isolation.v1","input_sha256":)"<<wr::quote(image_sha);
+                if(!baseline_graph_sha.empty())report<<R"(,"baseline_graph_sha256":)"<<wr::quote(baseline_graph_sha);
+                report<<",\"accepted\":"<<(all_accepted?"true":"false")<<",\"trials\":["<<results.view()<<"]}\n";
                 write_report(output,report.view());
                 return all_accepted?0:3;
             }
             auto trial=scan(trial_seeds,&defer_prologues,&exclude_prologues,layout);
             const auto report=wr::verify_indirect_batch(baseline,trial,strings,protected_pcs,trial_seeds,
-                                                         image_sha,exclude_prologues,preserve_layout,audit_flag_branches);
+                                                         image_sha,exclude_prologues,preserve_layout,audit_flag_branches,
+                                                         baseline_graph_sha);
             if(command=="verify-indirect-batch") {
                 write_report(output,report.report);
                 return report.accepted?0:3;

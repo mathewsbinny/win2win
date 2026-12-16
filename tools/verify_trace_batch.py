@@ -12,7 +12,7 @@ import sys
 from audit_trace_edges import GRAPH_FILES, audit, select_records
 from compile_frida_trace import compile_traces
 from compile_trace_profile import file_sha256, uint32, write_json_atomic
-from seed_trial_cache import IsolationCache, matches_trial
+from seed_trial_cache import IsolationCache, graph_digest, matches_batch, matches_trial
 
 
 def read_json(path: Path) -> dict:
@@ -59,9 +59,13 @@ def trial_args(image: Path, modules: list[Path], graph: Path, out: Path,
 
 
 def verify_candidates(tool: Path, image: Path, out: Path, args: list[str],
-                      candidates: list[int], limit: int | None,
+                      manifest: dict, graph_hashes: dict[str, str], candidates: list[int], limit: int | None,
                       cache: IsolationCache | None, conflict_probes: int = 0) -> tuple[dict, int, list[dict]]:
     selected = candidates[:limit]
+    input_sha = manifest['images'][0]['sha256']
+    baseline_sha = graph_digest(graph_hashes)
+    baseline_roots = set(manifest['discovery']['seeds'])
+
     def stage(name: str, schema: str, *options: str) -> tuple[dict, int]:
         report = out / f'{name}.json'
         log = out / f'{name}.log'
@@ -79,13 +83,17 @@ def verify_candidates(tool: Path, image: Path, out: Path, args: list[str],
 
     def check_baseline() -> None:
         baseline, status = stage('baseline', 'win2win.baseline-graph-check.v1', '--baseline-only')
-        if status or baseline.get('matches') is not True:
+        if (status or baseline.get('matches') is not True
+                or baseline.get('input_sha256') != input_sha
+                or baseline.get('baseline_graph_sha256') != baseline_sha):
             raise ValueError('baseline check did not establish a match')
 
     def verify_combination(name: str, proposed: Path, roots: list[int]) -> bool:
         write_addresses(proposed, roots)
         result, status = stage(name, 'win2win.indirect-batch.v1', '--trial-seed-file', str(proposed))
-        if result.get('accepted') is not (status == 0):
+        if not matches_batch(result, input_sha, baseline_sha, baseline_roots.union(roots)):
+            raise ValueError(f'{name} does not match the pinned image, graph, layout mode, or requested roots')
+        if result['accepted'] is not (status == 0):
             raise ValueError(f'{name} disagrees with the verifier exit status')
         return status == 0
 
@@ -111,10 +119,12 @@ def verify_candidates(tool: Path, image: Path, out: Path, args: list[str],
                                   '--trial-seed-file', str(trials), '--isolate-trial-seeds')
         fresh = isolation['trials']
         by_root = {row['root']: row for row in fresh}
-        input_sha = cache.input_sha if cache else isolation['input_sha256']
         if (len(fresh) != len(pending) or set(by_root) != set(pending)
-                or isolation['input_sha256'] != input_sha
-                or any(not matches_trial(row, root, input_sha) for root, row in by_root.items())
+                or isolation.get('input_sha256') != input_sha
+                or isolation.get('baseline_graph_sha256') != baseline_sha
+                or isolation.get('accepted') is not (status == 0)
+                or any(not matches_trial(row, root, input_sha, baseline_sha, baseline_roots)
+                       for root, row in by_root.items())
                 or (status == 0) != all(row['report']['accepted'] for row in fresh)):
             raise ValueError('incomplete or inconsistent isolated trial results')
         ready.update(by_root)
@@ -122,7 +132,8 @@ def verify_candidates(tool: Path, image: Path, out: Path, args: list[str],
     accepted = [row['root'] for row in results if row['report']['accepted']]
     if cache and cache.activity['hits']:
         write_json_atomic(out / 'isolation.json', {
-            'schema': 'win2win.indirect-seed-isolation.v1', 'input_sha256': cache.input_sha,
+            'schema': 'win2win.indirect-seed-isolation.v1', 'input_sha256': input_sha,
+            'baseline_graph_sha256': baseline_sha,
             'accepted': len(accepted) == len(selected), 'trials': results,
         })
     report['isolated_rejections'] = sorted(set(selected) - set(accepted))
@@ -183,7 +194,8 @@ def verify_batch(tool: Path, image: Path, modules: list[Path], trace: dict,
     candidates = [row['va'] for row in trace_audit['candidates']]
     cache = (IsolationCache(cache_dir, tool, [image, *modules], graph, trace_audit['graph_sha256'],
                             manifest, addresses) if cache_dir and candidates else None)
-    outcome, status, _ = verify_candidates(tool, image, out, args, candidates, limit, cache, conflict_probes)
+    outcome, status, _ = verify_candidates(tool, image, out, args, manifest, trace_audit['graph_sha256'],
+                                           candidates, limit, cache, conflict_probes)
     return ({'schema': 'win2win.trace-seed-batch.v1', 'graph_sha256': trace_audit['graph_sha256'],
              'edge_summary': trace_audit['summary'], 'target_count': len(trace_audit['targets']),
              'unrecorded_source_kinds': trace_audit['unrecorded_source_kinds']} | outcome, status)
@@ -259,7 +271,8 @@ def verify_vtable_batch(tool: Path, image: Path, modules: list[Path], vtable_aud
     write_json_atomic(out / 'vtable-audit.json', checked_audit)
     cache = (IsolationCache(cache_dir, tool, [image, *modules], graph, graph_hashes, manifest, indexed)
              if cache_dir and candidates else None)
-    outcome, status, trials = verify_candidates(tool, image, out, args, candidates, limit, cache, conflict_probes)
+    outcome, status, trials = verify_candidates(tool, image, out, args, manifest, graph_hashes,
+                                                candidates, limit, cache, conflict_probes)
     isolated = {row['root']: row['report'] for row in trials}
     verified = set(outcome['verified_seeds'])
     held = set(outcome.get('combined_conflicts', {}).get('held_roots', []))

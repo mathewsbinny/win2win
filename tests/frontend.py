@@ -75,6 +75,7 @@ class Frontend(unittest.TestCase):
         self.assertTrue(report['preserve_baseline_layout'])
         self.assertEqual(report['lost_boundaries'], [])
         self.assertEqual(report['lost_edges'], 0)
+        self.assertEqual(report['requested_trial_roots'], [0x40100f, 0x401012])
         self.assertEqual(sorted(report['unadmitted_trial_roots']), [0x40100f, 0x401012])
         original_jump = {'from': 0x401030, 'to': 0x401010, 'kind': 'jump_direct', 'detail': ''}
         self.assertEqual(report['layout_conflicts'], [
@@ -113,7 +114,9 @@ class Frontend(unittest.TestCase):
         self.assertFalse(matrix['accepted'])
         rejected, accepted = matrix['trials']
         self.assertEqual(rejected['root'], 0x401012)
+        self.assertEqual(rejected['report']['requested_trial_roots'], [0x401012])
         self.assertEqual(rejected['report']['unadmitted_trial_roots'], [0x401012])
+        self.assertEqual(report['requested_trial_roots'], [0x401040])
         self.assertEqual(accepted, {'root': 0x401040, 'report': report})
         self.invoke('verify-indirect-batch', make_pe(usable), '--isolate-trial-seeds', expected=1)
 
@@ -228,6 +231,18 @@ class Frontend(unittest.TestCase):
         self.assertEqual(report['verified_seeds'], [0x401010])
         self.assertEqual(report['isolated_rejections'], [0x401020])
         self.assertEqual((out / 'verified-seeds.txt').read_text(), '0x00401010\n')
+        baseline_sha = hashlib.sha256(''.join(
+            hashlib.sha256(file.read_bytes()).hexdigest() for file in sorted(pinned.iterdir())
+        ).encode('ascii')).hexdigest()
+        isolated = json.loads((out / 'isolation.json').read_bytes())
+        self.assertEqual(isolated['baseline_graph_sha256'], baseline_sha)
+        self.assertEqual(isolated['input_sha256'], sha)
+        for trial in isolated['trials']:
+            self.assertEqual(trial['report']['requested_trial_roots'], [trial['root']])
+            self.assertEqual(trial['report']['baseline_graph_sha256'], baseline_sha)
+        combined = json.loads((out / 'combined.json').read_bytes())
+        self.assertEqual(combined['baseline_graph_sha256'], baseline_sha)
+        self.assertEqual(combined['requested_trial_roots'], [0x401010])
         audit = json.loads((out / 'trace-edge-audit.json').read_text(encoding='utf-8'))
         self.assertEqual(audit['candidates'], [{'va': 0x401010, 'observations': 3},
                                                {'va': 0x401020, 'observations': 2}])
@@ -251,7 +266,10 @@ class Frontend(unittest.TestCase):
         completed = subprocess.run(command[:-1] + [str(indexed)], capture_output=True, text=True, timeout=30)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(json.loads((indexed / 'batch.json').read_text())['status'], 'no_candidates')
-        self.assertTrue(json.loads((indexed / 'baseline.json').read_text())['matches'])
+        checked = json.loads((indexed / 'baseline.json').read_bytes())
+        self.assertTrue(checked['matches'])
+        self.assertEqual(checked['input_sha256'], sha)
+        self.assertEqual(checked['baseline_graph_sha256'], baseline_sha)
         self.assertFalse((indexed / 'verified-seeds.txt').exists())
 
         # The second seed starts inside the first seed's MOV immediate.

@@ -323,7 +323,7 @@ BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& t
                                        BatchStrings& strings,const std::set<Address>& protected_pcs,
                                        const std::set<Address>& requested_roots,std::string_view input_sha256,
                                        const std::set<Address>& excluded_prologues,bool preserve_layout,
-                                       bool audit_flag_branches) {
+                                       bool audit_flag_branches,std::string_view baseline_graph_sha256) {
     const auto after=capture_indirect_ledger(trial,strings);
     const auto prologue=intern(strings,"linear_prologue_candidate");
     const auto call_indirect=intern(strings,"call_indirect");
@@ -403,8 +403,9 @@ BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& t
         unsupported.empty() && unadmitted_roots.empty();
     std::ostringstream out;
     out<<"{\"schema\":\"win2win.indirect-batch.v1\",\"accepted\":"<<(accepted?"true":"false")
-       <<",\"input_sha256\":"<<quote(std::string(input_sha256))
-       <<",\"prior_boundaries\":"<<before.instructions.size()<<",\"trial_boundaries\":"<<after.instructions.size()
+       <<",\"input_sha256\":"<<quote(std::string(input_sha256));
+    if(!baseline_graph_sha256.empty())out<<",\"baseline_graph_sha256\":"<<quote(std::string(baseline_graph_sha256));
+    out<<",\"prior_boundaries\":"<<before.instructions.size()<<",\"trial_boundaries\":"<<after.instructions.size()
        <<",\"added_boundaries\":"<<added_boundaries<<",\"added_switch_pairs\":"<<added_switches.size()
        <<",\"lost_switch_pairs\":"<<lost_switches.size()<<",\"lost_edges\":"<<lost_edges.size()
        <<",\"budget_exhausted\":"<<(before.budget_exhausted || after.budget_exhausted?"true":"false")
@@ -455,6 +456,8 @@ BatchVerification verify_indirect_batch(const BatchLedger& before,const Graph& t
     addresses(out,lost_boundaries);
     out<<",\"lost_roots\":";
     addresses(out,lost_roots);
+    out<<",\"requested_trial_roots\":";
+    addresses(out,requested_roots);
     out<<",\"unadmitted_trial_roots\":";
     addresses(out,unadmitted_roots);
     out<<",\"unliftable_new_boundaries\":";
