@@ -105,6 +105,8 @@ extern "C" U32 wr_llvm_sse_store32(const FlatMem* memory,U32 address,U32 value) 
 
 namespace {
 
+#ifdef WIN2WIN_HW_FAULT_MEM
+// Keep the hardware-memory compiler's aligned and unaligned specializations.
 template<unsigned Alignment>
 U32 llvm_sse_load128(const FlatMem* memory,U32 address,std::uint8_t* output) noexcept {
     try {
@@ -129,6 +131,57 @@ U32 llvm_sse_store128(const FlatMem* memory,U32 address,const std::uint8_t* sour
         return 1;
     }
 }
+#else
+#if defined(_MSC_VER)
+#define WIN2WIN_SOFTWARE_SSE_NOINLINE __declspec(noinline)
+#else
+#define WIN2WIN_SOFTWARE_SSE_NOINLINE [[gnu::noinline]]
+#endif
+
+void check_packed_sse_alignment(U32 address,U32 alignment_mask) {
+    if(address&alignment_mask)
+        raise_guest_fault(FaultKind::memory,address,"SSE aligned operand is misaligned");
+}
+
+// The aligned and unaligned entry points share one exception scope per
+// direction. Keep these out of line even when compiling with LTO.
+WIN2WIN_SOFTWARE_SSE_NOINLINE U32 llvm_sse_load128(const FlatMem* memory,U32 address,std::uint8_t* output,
+                                    U32 alignment_mask) noexcept {
+    try {
+        check_packed_sse_alignment(address,alignment_mask);
+        const auto value=sse_mem_load128(memory->m,address,0);
+        std::memcpy(output,&value,sizeof(value));
+        return 0;
+    } catch(...) {
+        save_slice_exception();
+        return 1;
+    }
+}
+
+WIN2WIN_SOFTWARE_SSE_NOINLINE U32 llvm_sse_store128(const FlatMem* memory,U32 address,const std::uint8_t* source,
+                                     U32 alignment_mask) noexcept {
+    try {
+        check_packed_sse_alignment(address,alignment_mask);
+        __m128i value;
+        std::memcpy(&value,source,sizeof(value));
+        sse_mem_store128(memory->m,address,0,value);
+        return 0;
+    } catch(...) {
+        save_slice_exception();
+        return 1;
+    }
+}
+
+template<unsigned Alignment>
+U32 llvm_sse_load128(const FlatMem* memory,U32 address,std::uint8_t* output) noexcept {
+    return llvm_sse_load128(memory,address,output,Alignment?Alignment-1u:0u);
+}
+template<unsigned Alignment>
+U32 llvm_sse_store128(const FlatMem* memory,U32 address,const std::uint8_t* source) noexcept {
+    return llvm_sse_store128(memory,address,source,Alignment?Alignment-1u:0u);
+}
+#undef WIN2WIN_SOFTWARE_SSE_NOINLINE
+#endif
 
 } // namespace
 

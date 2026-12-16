@@ -379,6 +379,18 @@ byte for byte. Native baseline and candidate matched 101 authored
 snapshots in both memory modes with shared and local FastCpu state.
 All six graph pins and all 22 Verification Mode tests passed.
 
+In the software-memory runtime, aligned and unaligned packed SSE
+bridges now share one exception scope per direction. The same linked
+sample shrank by another 1,024 bytes, and handler-bearing runtime
+entries fell from 1,587 to 1,585. Sharing was restricted to software
+after an aligned-load regression in the hardware-memory microbenchmark.
+The final hardware probe has byte-identical machine code with either
+runtime library. The software probe ran 12 alternating pairs for each
+access mode. Median paired cost fell 18.0% for aligned loads and 8.5%
+for unaligned loads. Stores and cross-page operations stayed within
+3%. All native packed-move cases, the six graph pins, and all 22
+Verification Mode tests passed.
+
 A broader status-only trial for nonfaulting register operations increased
 eligible slices from 216 to 260 in the same sample. The linked executable
 grew by 22,016 bytes, and handler-bearing unwind records increased from
