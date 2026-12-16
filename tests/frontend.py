@@ -2242,6 +2242,33 @@ class Frontend(unittest.TestCase):
                 if optimized:
                     self.assertIn('wr::set_reg(s,wr::ECX,wr::reg(s,wr::ECX,32)-1,32);', first)
 
+    def test_cross_block_flag_proof_follows_conditional_subgraphs(self):
+        for label, branch, expected in (('carry', '72', 1), ('zero', '74', 0)):
+            # inc eax; mov edx,eax; Jcc taken; dec ecx; ret; taken: inc ebx; ret
+            with self.subTest(branch=label):
+                project = self.path / label
+                image = make_pe(bytes.fromhex(f'40 89c2 {branch}02 49 c3 43 c3'))
+                self.invoke('project', image, project, '--function-lift', '--fast-codegen')
+                manifest = json.loads((project / 'manifest.json').read_bytes())
+                self.assertEqual(manifest['cross_block_flag_groups'], expected)
+                if expected:
+                    text = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+                    first = text.split('case 0x401000u:', 1)[1].split('case 0x401001u:', 1)[0]
+                    self.assertIn('completed+4u<=limit && budget>=3u', first)
+                    self.assertIn('if((s.flags&wr::CF)!=0)', first)
+
+        # The CMP's JE can test its operands directly. Only JECXZ, not JB,
+        # lets the nested branch run before the pending flags are overwritten.
+        for name, nested, expected in (('jecxz', 'e3', 1), ('jb', '72', 0)):
+            with self.subTest(nested=name):
+                project = self.path / name
+                code = bytes.fromhex(f'39c8 7403 29db c3 {nested}03 29d2 c3 29c9 c3')
+                self.invoke('project', make_pe(code), project, '--function-lift', '--fast-codegen',
+                            '--experimental-llvm-register-runs')
+                manifest = json.loads((project / 'manifest.json').read_bytes())
+                self.assertEqual(manifest['cross_block_flag_groups'], expected)
+                self.assertEqual(manifest['llvm_register_runs']['branch_groups'], 0)
+
     def test_compare_branch_elides_flags_only_when_both_paths_overwrite(self):
         # cmp al, -1; je taken; nop; sub ecx,ecx; ret; taken: sub edx,edx; ret
         for label, taken in (('overwrite', '29d2'), ('reads_flags', '11d2')):

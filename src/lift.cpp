@@ -8,6 +8,7 @@
 #include "project_output.hpp"
 #include <bit>
 #include <cctype>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
@@ -908,64 +909,99 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         out<<"if(taken){"<<(contains(taken)?"goto "+label_name(taken)+";":"return;")
            <<"}else{"<<(contains(fallthrough)?"goto "+label_name(fallthrough)+";":"return;")<<"}\n}\n";
     };
-    // Walk the local CFG through nonfaulting instructions that cannot read
-    // any of the flags still awaiting an overwrite.
-    // A bounded proof keeps loop handling and generated code size predictable.
-    using FlagOverwritePath=std::vector<const PageInsn*>;
-    const auto find_flag_overwrite=[&](Address pc,std::size_t size,const auto& instruction_at,
-                                       const auto& contains,ZydisAccessedFlagsMask remaining_flags,
-                                       bool require_crossing) -> FlagOverwritePath {
-        FlagOverwritePath path;
-        bool crossed_block=false;
-        constexpr std::size_t max_steps=8;
-        while(path.size()<max_steps && contains(pc)) {
-            std::size_t low=0,high=size;
-            while(low<high) {
-                const auto mid=low+(high-low)/2;
-                if(instruction_at(mid).pc<pc)low=mid+1;
-                else high=mid;
-            }
-            if(low==size)return {};
-            const auto& step=instruction_at(low);
-            if(step.pc!=pc || !is_nonfaulting(step))return {};
-            const auto& inst=graph.instructions.at(pc);
-            if(read_status_flags(inst)&remaining_flags)return {};
-            crossed_block|=graph.blocks.contains(pc);
-            path.push_back(&step);
-            if(step.flow==Flow::normal) {
-                remaining_flags&=~overwritten_status_flags(inst);
-                if(!remaining_flags)
-                    return !require_crossing || crossed_block?std::move(path):FlagOverwritePath{};
-                pc=step.next;
-            } else if(step.flow==Flow::jump && step.target) {
-                crossed_block=true;
-                pc=*step.target;
-            } else return {};
-        }
-        return {};
+    // Bound both the longest path and total emitted code. Any path that can
+    // leave the slice or read unmaterialized flags invalidates the whole proof.
+    struct FlagOverwritePath {
+        std::vector<const PageInsn*> steps;
+        const PageInsn* branch{};
+        std::unique_ptr<FlagOverwritePath> taken,fallthrough;
+        std::size_t longest{};
     };
-    const auto emit_flag_overwrite_path=[&](std::ostream& out,const FlagOverwritePath& path,
-                                            const auto& contains,std::size_t prefix_count,
-                                            bool llvm_has_effects=false) {
+    const auto find_flag_overwrite=[&](Address start,std::size_t size,const auto& instruction_at,
+                                       const auto& contains,ZydisAccessedFlagsMask initial_flags,
+                                       bool require_crossing) {
+        constexpr std::size_t max_steps=8;
+        std::size_t nodes_left=24;
+        const auto walk=[&](const auto& self,Address pc,ZydisAccessedFlagsMask remaining_flags,
+                            std::size_t steps_left,bool crossed_block) -> std::optional<FlagOverwritePath> {
+            FlagOverwritePath path;
+            while(steps_left && nodes_left && contains(pc)) {
+                --steps_left;
+                --nodes_left;
+                std::size_t low=0,high=size;
+                while(low<high) {
+                    const auto mid=low+(high-low)/2;
+                    if(instruction_at(mid).pc<pc)low=mid+1;
+                    else high=mid;
+                }
+                if(low==size)return std::nullopt;
+                const auto& step=instruction_at(low);
+                if(step.pc!=pc || !is_nonfaulting(step))return std::nullopt;
+                const auto& inst=graph.instructions.at(pc);
+                if(read_status_flags(inst)&remaining_flags)return std::nullopt;
+                if(step.condition && step.target) {
+                    auto taken=self(self,*step.target,remaining_flags,steps_left,true);
+                    if(!taken)return std::nullopt;
+                    auto fallthrough=self(self,step.next,remaining_flags,steps_left,true);
+                    if(!fallthrough)return std::nullopt;
+                    path.branch=&step;
+                    path.longest=path.steps.size()+1+std::max(taken->longest,fallthrough->longest);
+                    path.taken=std::make_unique<FlagOverwritePath>(std::move(*taken));
+                    path.fallthrough=std::make_unique<FlagOverwritePath>(std::move(*fallthrough));
+                    return path;
+                }
+                crossed_block|=graph.blocks.contains(pc);
+                path.steps.push_back(&step);
+                if(step.flow==Flow::normal) {
+                    remaining_flags&=~overwritten_status_flags(inst);
+                    if(!remaining_flags) {
+                        if(require_crossing && !crossed_block)return std::nullopt;
+                        path.longest=path.steps.size();
+                        return path;
+                    }
+                    pc=step.next;
+                } else if(step.flow==Flow::jump && step.target) {
+                    crossed_block=true;
+                    pc=*step.target;
+                } else return std::nullopt;
+            }
+            return std::nullopt;
+        };
+        return walk(walk,start,initial_flags,max_steps,false);
+    };
+    const auto emit_flag_overwrite_path=[&](const auto& self,std::ostream& out,
+                                            const FlagOverwritePath& path,const auto& contains,
+                                            std::size_t prefix_count,bool llvm_has_effects=false) -> void {
         if(llvm_has_effects)out<<"\n#ifndef WIN2WIN_LLVM_REGISTER_RUNS\n";
-        for(const auto* step:path) {
+        for(const auto* step:path.steps) {
             out<<"s.eip="<<number(step->pc)<<";";
             out<<step->effects;
         }
         if(llvm_has_effects)out<<"\n#endif\n";
-        const auto& last=*path.back();
-        out<<"s.eip="<<number(last.next)<<";last_pc="<<number(last.pc)<<";completed+="<<path.size()+prefix_count
-           <<"u;if(completed==limit)return;"
+        const auto retired=prefix_count+path.steps.size();
+        if(path.branch) {
+            const auto& condition=*path.branch->condition;
+            emit_branch_counter_update(out,condition);
+            out<<"if("<<render_branch_predicate(condition)<<"){";
+            self(self,out,*path.taken,contains,retired+1);
+            out<<"}else{";
+            self(self,out,*path.fallthrough,contains,retired+1);
+            out<<'}';
+            return;
+        }
+        const auto& last=*path.steps.back();
+        out<<"budget-="<<retired-1<<"u;s.eip="<<number(last.next)<<";last_pc="<<number(last.pc)
+           <<";completed+="<<retired<<"u;if(completed==limit)return;"
            <<(contains(last.next)?"goto "+label_name(last.next)+";":"return;");
     };
     const auto emit_llvm_branch=[&](std::ostream& out,const Instruction& compare,
                                     const BranchCondition& condition,const FlagOverwritePath& taken,
                                     const FlagOverwritePath& fallthrough) {
-        if(!project_options.llvm_register_runs)return false;
+        if(!project_options.llvm_register_runs || taken.branch || fallthrough.branch)return false;
         const auto instructions=[&](const FlagOverwritePath& path) {
             std::vector<const Instruction*> result;
-            result.reserve(path.size());
-            for(const auto* step:path)result.push_back(&graph.instructions.at(step->pc));
+            result.reserve(path.steps.size());
+            for(const auto* step:path.steps)result.push_back(&graph.instructions.at(step->pc));
             return result;
         };
         const auto symbol="wr_llvm_branch_"+label_name(compare.address);
@@ -976,8 +1012,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         ++llvm_branch_groups;
         llvm_instruction_sites.push_back(compare.address);
         llvm_instruction_sites.push_back(compare.next());
-        for(const auto* step:taken)llvm_instruction_sites.push_back(step->pc);
-        for(const auto* step:fallthrough)llvm_instruction_sites.push_back(step->pc);
+        for(const auto* step:taken.steps)llvm_instruction_sites.push_back(step->pc);
+        for(const auto* step:fallthrough.steps)llvm_instruction_sites.push_back(step->pc);
         llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol<<"(wr::U32*,wr::U32*,wr::U32*"
                                   <<xmm_parameter(ir->uses_xmm)<<");\n";
         out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\nconst bool take_branch="<<symbol
@@ -999,11 +1035,12 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         const auto& branch=instruction_at(index+1);
         if(branch.pc!=first.next || !branch.condition) {
             const auto path=find_flag_overwrite(first.next,size,instruction_at,contains,affected,true);
-            if(path.empty())return;
+            if(!path)return;
             ++cross_block_flag_groups;
-            begin_group(out,path.size()+1);
+            out<<"if(guard.region_current() && completed+"<<path->longest+1
+               <<"u<=limit && budget>="<<path->longest<<"u){\n";
             out<<*effects<<'\n';
-            emit_flag_overwrite_path(out,path,contains,1);
+            emit_flag_overwrite_path(emit_flag_overwrite_path,out,*path,contains,1);
             out<<"}\n";
             return;
         }
@@ -1012,11 +1049,11 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         if(!comparison && (read_status_flags(graph.instructions.at(branch.pc))&affected))return;
         const auto taken=find_flag_overwrite(*branch.target,size,instruction_at,contains,affected,false);
         const auto fallthrough=find_flag_overwrite(branch.next,size,instruction_at,contains,affected,false);
-        if(taken.empty() || fallthrough.empty())return;
+        if(!taken || !fallthrough)return;
         ++cross_block_flag_groups;
-        const auto max_path=std::max(taken.size(),fallthrough.size());
+        const auto max_path=std::max(taken->longest,fallthrough->longest);
         out<<"if(guard.region_current() && completed+"<<max_path+2<<"u<=limit && budget>="<<max_path+1<<"u){\n";
-        const bool has_llvm=comparison && emit_llvm_branch(out,inst,*branch.condition,taken,fallthrough);
+        const bool has_llvm=comparison && emit_llvm_branch(out,inst,*branch.condition,*taken,*fallthrough);
         std::string predicate;
         if(comparison) {
             predicate=*comparison;
@@ -1026,10 +1063,10 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             predicate=render_branch_predicate(*branch.condition);
         }
         if(has_llvm)out<<"const bool take_branch=("<<predicate<<");\n#endif\n";
-        out<<"if("<<(has_llvm?"take_branch":predicate)<<"){budget-="<<taken.size()+1<<"u;";
-        emit_flag_overwrite_path(out,taken,contains,2,has_llvm);
-        out<<"}else{budget-="<<fallthrough.size()+1<<"u;";
-        emit_flag_overwrite_path(out,fallthrough,contains,2,has_llvm);
+        out<<"if("<<(has_llvm?"take_branch":predicate)<<"){";
+        emit_flag_overwrite_path(emit_flag_overwrite_path,out,*taken,contains,2,has_llvm);
+        out<<"}else{";
+        emit_flag_overwrite_path(emit_flag_overwrite_path,out,*fallthrough,contains,2,has_llvm);
         out<<"}}\n";
     };
     const auto emit_conditional_branch=[&](std::ostream& out,const PageInsn& pi,const auto& contains) {
