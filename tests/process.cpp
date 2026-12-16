@@ -2951,12 +2951,14 @@ try{
             std::getline(in,logged);
             CHECK(logged=="0x00401000");
             std::ifstream edges(opts.missed_edges_log);
+            const auto identity=",\"input_sha256\":\""+fp.input_sha256+"\"}";
+            CHECK(fp.input_sha256==wr::sha256(fb_img.bytes));
             std::getline(edges,logged);
-            CHECK(logged==R"({"schema":"win2win.missed-edge.v1","previous_guest_pc":null,"target_guest_pc":4198400})");
+            CHECK(logged==R"({"schema":"win2win.missed-edge.v1","previous_guest_pc":null,"target_guest_pc":4198400)"+identity);
             std::getline(edges,logged);
-            CHECK(logged==R"({"schema":"win2win.missed-edge.v1","previous_guest_pc":4198400,"target_guest_pc":4198405})");
+            CHECK(logged==R"({"schema":"win2win.missed-edge.v1","previous_guest_pc":4198400,"target_guest_pc":4198405)"+identity);
             std::getline(edges,logged);
-            CHECK(logged==R"({"schema":"win2win.missed-edge.v1","previous_guest_pc":4198405,"target_guest_pc":4198408})");
+            CHECK(logged==R"({"schema":"win2win.missed-edge.v1","previous_guest_pc":4198405,"target_guest_pc":4198408)"+identity);
             std::filesystem::remove(log_path,ec);
         }
     }

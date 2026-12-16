@@ -92,7 +92,15 @@ class SeedBatchTests(unittest.TestCase):
         self.assertEqual(decision['status'], 'rejected')
         self.assertEqual(decision['observed_previous_guest_pcs'], [0x401200, 0x401300])
         self.assertTrue(decision['observed_without_previous_guest_pc'])
-        path.write_text(path.read_text() + '{"schema":"win2win.missed-edge.v1","target_guest_pc":0}\n')
+        old_log = path.read_text()
+        header = {'schema': 'win2win.missed-edge.v1', 'target_guest_pc': 0x401000,
+                  'previous_guest_pc': None}
+        path.write_text(old_log + json.dumps(header | {'input_sha256': self.sha}) + '\n')
+        self.assertEqual(len(compiler.candidates(path, self.sha)), 1)
+        path.write_text(old_log + json.dumps(header | {'input_sha256': '0' * 64}) + '\n')
+        with self.assertRaisesRegex(ValueError, 'observations.jsonl:5:.*SHA-256 mismatch'):
+            compiler.candidates(path, self.sha)
+        path.write_text(old_log + '{"schema":"win2win.missed-edge.v1","target_guest_pc":0}\n')
         with self.assertRaisesRegex(ValueError, 'observations.jsonl:5:'):
             compiler.candidates(path)
 
@@ -232,7 +240,20 @@ def verify_packaged_validator(win2win: Path) -> None:
         assert outcomes[0][0]['seeds'] == [0x401000, 0x401100], outcomes[0]
         assert [row[1] for row in outcomes[0][1]] == ['accepted', 'already-present', 'rejected', 'rejected']
         assert outcomes[0][1][0][3:] == ([0x401002, 0x401003], True)
+        candidates.write_text(candidates.read_text(encoding='utf-8') + json.dumps({
+            'schema': 'win2win.missed-edge.v1', 'previous_guest_pc': None,
+            'target_guest_pc': 0x401000, 'input_sha256': '0' * 64,
+        }) + '\n', encoding='utf-8')
+        for name, validator in (('packaged', command),
+                                ('legacy', [sys.executable, str(ROOT / 'tools/compile_seed_batch.py')])):
+            proposed, report = root / f'{name}-bad-profile.json', root / f'{name}-bad-report.json'
+            failed = subprocess.run([
+                *validator, *arguments, '--out-profile', str(proposed), '--report', str(report),
+            ], capture_output=True, text=True)
+            assert failed.returncode != 0 and 'SHA-256 mismatch' in failed.stderr, failed
+            assert not proposed.exists() and not report.exists(), failed
         print('Packaged and legacy validators agree on profile, decisions, and predecessor evidence.')
+        print('Both reject mismatched fingerprints before writing a proposal or report.')
 
 
 if __name__ == '__main__':

@@ -821,8 +821,10 @@ Join these pairs to decoded graph edges to classify indirect call sites.
 Pass the JSONL output to `--candidates` in `win2win-seed-batch` or
 `tools/compile_seed_batch.py` to validate each unique target once and keep
 all distinct predecessor PCs in the batch report. The report also marks
-observations with no predecessor. Keep each input log scoped to its original
-image and profile. A logged observation still needs the normal isolated CFG
+observations with no predecessor. New logs record the primary input PE's
+SHA-256, which the validators compare with the supplied profile and image.
+Keep older logs without the fingerprint scoped to their original input and
+profile. A logged observation still needs the normal isolated CFG
 and instruction coverage checks, and any proposed seed needs a pinned graph
 comparison before profile promotion. The address-only `--log-missed-seeds`
 file also feeds seed batches.

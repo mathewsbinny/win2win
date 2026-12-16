@@ -114,7 +114,7 @@ fn address(value: &Value) -> Result<u32> {
         })
 }
 
-fn missed_edge_candidates(path: &Path) -> Result<BTreeMap<u32, Value>> {
+fn missed_edge_candidates(path: &Path, primary_sha: &str) -> Result<BTreeMap<u32, Value>> {
     let mut predecessors = BTreeMap::<u32, BTreeSet<Option<u32>>>::new();
     for (index, line) in fs::read_to_string(path)?.lines().enumerate() {
         if line.trim().is_empty() {
@@ -124,6 +124,20 @@ fn missed_edge_candidates(path: &Path) -> Result<BTreeMap<u32, Value>> {
             let row: Value = serde_json::from_str(line)?;
             if row["schema"] != "win2win.missed-edge.v1" {
                 return Err("expected win2win.missed-edge.v1 record".into());
+            }
+            if let Some(digest) = row.get("input_sha256") {
+                let sha = digest
+                    .as_str()
+                    .filter(|text| {
+                        text.len() == 64
+                            && text
+                                .bytes()
+                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    })
+                    .ok_or("invalid missed-edge input SHA-256")?;
+                if sha != primary_sha {
+                    return Err("missed-edge input SHA-256 mismatch".into());
+                }
             }
             let pc = |value: &Value| -> Result<u32> {
                 value
@@ -157,13 +171,13 @@ fn missed_edge_candidates(path: &Path) -> Result<BTreeMap<u32, Value>> {
         .collect())
 }
 
-fn load_candidates(path: &Path) -> Result<BTreeMap<u32, Value>> {
+fn load_candidates(path: &Path, primary_sha: &str) -> Result<BTreeMap<u32, Value>> {
     let extension = path
         .extension()
         .and_then(|value| value.to_str())
         .unwrap_or_default();
     if extension.eq_ignore_ascii_case("jsonl") {
-        return missed_edge_candidates(path);
+        return missed_edge_candidates(path, primary_sha);
     }
     let rows = if extension.eq_ignore_ascii_case("json") {
         let input = read_json(path)?;
@@ -480,7 +494,7 @@ fn compile(mut args: Args) -> Result<()> {
                 .ok_or(bad_seed)
         })
         .collect::<std::result::Result<_, _>>()?;
-    let candidates = load_candidates(&args.candidates)?;
+    let candidates = load_candidates(&args.candidates, primary_sha)?;
 
     for output in [&args.out_profile, &args.report] {
         if !destinations.insert(path_key(output)) {

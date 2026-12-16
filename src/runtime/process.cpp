@@ -923,7 +923,9 @@ bool Process::try_fallback_interpret(Cpu& context,U32 pc,std::uint64_t& rem_budg
             out<<"{\"schema\":\"win2win.missed-edge.v1\",\"previous_guest_pc\":";
             if(previous_pc)out<<*previous_pc;
             else out<<"null";
-            out<<",\"target_guest_pc\":"<<pc<<"}\n";
+            out<<",\"target_guest_pc\":"<<pc;
+            if(!input_sha256.empty())out<<",\"input_sha256\":"<<quote(input_sha256);
+            out<<"}\n";
         }
     }
     return true;

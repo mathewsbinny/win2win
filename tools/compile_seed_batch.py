@@ -22,10 +22,10 @@ def address(value: object) -> int:
     return result
 
 
-def candidates(path: Path) -> list[dict]:
+def candidates(path: Path, expected_image_sha256: str | None = None) -> list[dict]:
     text = path.read_text(encoding='utf-8')
     if path.suffix.lower() == '.jsonl':
-        return missed_edge_candidates(text, path)
+        return missed_edge_candidates(text, path, expected_image_sha256)
     if path.suffix.lower() == '.json':
         document = json.loads(text)
         rows = document.get('candidates') if isinstance(document, dict) else document
@@ -53,7 +53,7 @@ def candidates(path: Path) -> list[dict]:
     return result
 
 
-def missed_edge_candidates(text: str, path: Path) -> list[dict]:
+def missed_edge_candidates(text: str, path: Path, expected_image_sha256: str | None) -> list[dict]:
     predecessors: dict[int, set[int | None]] = {}
     for number, line in enumerate(text.splitlines(), 1):
         if not line.strip():
@@ -62,6 +62,12 @@ def missed_edge_candidates(text: str, path: Path) -> list[dict]:
             row = json.loads(line)
             if not isinstance(row, dict) or row.get('schema') != 'win2win.missed-edge.v1':
                 raise ValueError('expected win2win.missed-edge.v1 record')
+            if 'input_sha256' in row:
+                digest = row['input_sha256']
+                if not isinstance(digest, str) or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
+                    raise ValueError('invalid missed-edge input SHA-256')
+                if expected_image_sha256 is not None and digest != expected_image_sha256:
+                    raise ValueError('missed-edge input SHA-256 mismatch')
             target, source = row.get('target_guest_pc'), row.get('previous_guest_pc')
             if type(target) is not int or 'previous_guest_pc' not in row:
                 raise ValueError('missing or invalid target_guest_pc or previous_guest_pc')
@@ -242,8 +248,9 @@ def main() -> int:
     primary = args.image.resolve(strict=True); modules = [path.resolve(strict=True) for path in args.module]
     tool = args.tool.resolve(strict=True) if args.tool else None
     profile = json.loads(args.profile.resolve(strict=True).read_text(encoding='utf-8'))
-    proposed, report = compile_batch(primary, modules, candidates(args.candidates.resolve(strict=True)),
-                                     profile, args.evidence_dir.resolve(), tool, args.max_instructions)
+    rows = candidates(args.candidates.resolve(strict=True), profile.get('sha256'))
+    proposed, report = compile_batch(primary, modules, rows, profile, args.evidence_dir.resolve(),
+                                     tool, args.max_instructions)
     for path, document in ((args.out_profile, proposed), (args.report, report)):
         path.parent.mkdir(parents=True, exist_ok=True)
         trace_profile.write_json_atomic(path, document)
