@@ -137,6 +137,16 @@ slice already linked without a language exception handler. Both builds had
 1,658 handler-bearing unwind records and a 9,413,632-byte executable. The
 trial ended without an eligibility change in the compiler.
 
+A selective register-residency trial held loop grouping and guest memory
+checks fixed. Nine short loop-carried candidates appeared in the 8,269-site
+sample. Four shared the tested pointer-chasing pattern. Both authored
+variants matched 50,688 snapshots each, including side entries, stale
+epochs, and software memory faults. Keeping two GPRs in locals moved their
+writes out of the loop and produced the same linked size. Across 17
+alternating runs, the state-backed and local variants took 118.74 ms and
+123.71 ms median respectively, with overlapping ranges. The local variant
+was left in the scratch experiment.
+
 The status-only direct-call census covered 558 caller slices in a bounded
 20,536-instruction BFBC2 sample. Of the 79 callers whose statically
 chained callees already used status-only exits and whose own operations
