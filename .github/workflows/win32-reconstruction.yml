@@ -10,6 +10,10 @@ on:
       - 'include/**'
       - 'src/**'
       - 'tests/fixtures.py'
+      - 'tests/fixtures/portable-handoff.json'
+      - 'tests/handoff_receipts.py'
+      - 'tests/native_handoff.py'
+      - 'tests/portable_handoff.py'
       - 'tests/reconstruction_contracts.py'
       - 'tests/reconstruction_handoff.py'
       - 'tests/reconstruction_producer.py'
@@ -31,6 +35,10 @@ on:
       - 'include/**'
       - 'src/**'
       - 'tests/fixtures.py'
+      - 'tests/fixtures/portable-handoff.json'
+      - 'tests/handoff_receipts.py'
+      - 'tests/native_handoff.py'
+      - 'tests/portable_handoff.py'
       - 'tests/reconstruction_contracts.py'
       - 'tests/reconstruction_handoff.py'
       - 'tests/reconstruction_producer.py'
@@ -74,13 +82,32 @@ jobs:
         run: python -m pip install -r tools/source-reconstruction/requirements-verification.txt
       - name: Verify reconstruction contracts
         run: python -B tests/reconstruction_contracts.py
-      - name: Compare original and rebuilt Win32 fixtures
-        run: python -B tools/source-reconstruction/verify_matching_pe.py --tool build/win2win.exe --out build/win32-matching-pe
+      - name: Verify portable handoff and receipt contracts
+        run: python -B tests/portable_handoff.py
+      - name: Produce the authored handoff and record its pins
+        id: producer
+        shell: pwsh
+        run: |
+          $toolHash = (Get-FileHash -Algorithm SHA256 build/win2win.exe).Hash.ToLowerInvariant()
+          python -B tests/reconstruction_producer.py --tool build/win2win.exe --out build/win32-producer --producer-revision $env:GITHUB_SHA --bind-producer-analyzer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $receiptHash = (Get-FileHash -Algorithm SHA256 build/win32-producer/portable/receipt.json).Hash.ToLowerInvariant()
+          "tool_sha256=$toolHash" >> $env:GITHUB_OUTPUT
+          "receipt_sha256=$receiptHash" >> $env:GITHUB_OUTPUT
+      - name: Verify the pinned portable handoff and native Win32 rebuild
+        env:
+          WIN2WIN_ANALYZER_SHA256: ${{ steps.producer.outputs.tool_sha256 }}
+          WIN2WIN_RECEIPT_SHA256: ${{ steps.producer.outputs.receipt_sha256 }}
+        run: >-
+          python -B tests/native_handoff.py --tool build/win2win.exe
+          --tool-sha256 "$env:WIN2WIN_ANALYZER_SHA256"
+          --artifact build/win32-producer/portable --producer-revision "$env:GITHUB_SHA"
+          --receipt-sha256 "$env:WIN2WIN_RECEIPT_SHA256" --out build/win32-paired
       - name: Verify the graph and function index handoff
         run: >-
           python -B tests/reconstruction_handoff.py --tool build/win2win.exe
-          --original build/win32-matching-pe/original/fixture.exe
-          --rebuilt build/win32-matching-pe/rebuilt/fixture.exe
+          --original build/win32-paired/native/matching/original/fixture.exe
+          --rebuilt build/win32-paired/native/matching/rebuilt/fixture.exe
           --consumer-tools tools/source-reconstruction --out build/win32-handoff
       - name: Verify persisted Win32 replay
         run: python -B tools/source-reconstruction/verify_replay_checkpoint.py --out build/win32-replay-checkpoint
@@ -89,7 +116,11 @@ jobs:
         with:
           name: win32-reconstruction-evidence
           path: |
-            build/win32-matching-pe/*.json
+            build/win32-producer/portable/receipt.json
+            build/win32-paired/handoff-pair.json
+            build/win32-paired/portable/
+            build/win32-paired/native/native-handoff.json
+            build/win32-paired/native/matching/*.json
             build/win32-handoff/handoff.json
             build/win32-handoff/bundle/
             build/win32-replay-checkpoint/*.json

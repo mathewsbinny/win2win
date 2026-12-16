@@ -2,6 +2,21 @@
 
 The source exporter recovers selected i386 PE leaf routines as C++. It accepts original virtual addresses and writes a source manifest with the original image hash and verified instruction bytes. The generated replay executable calls the recovered functions using Win32.
 
+The optional [Win32 compatibility workflow](../../.github/workflows/win32-reconstruction.yml)
+qualifies the portable handoff and native rebuild in one Win2Win checkout.
+It records the producer revision, the v2 fixture receipt digest, and the
+analyzer digest, then publishes a paired receipt after both checks pass.
+The workflow also verifies the full function-index handoff and persisted
+checkpoint replay. It uses authored Win32 fixtures and requires no game assets.
+
+To qualify a transported v2 artifact locally, use the x86 MSVC developer
+environment and install `requirements-verification.txt`. Supply the producer
+commit and both SHA-256 pins from the trusted producer record.
+
+```text
+python -B tests/native_handoff.py --artifact PORTABLE_FIXTURE --producer-revision COMMIT --receipt-sha256 RECEIPT_SHA256 --tool WIN2WIN_EXE --tool-sha256 ANALYZER_SHA256 --out NEW_OUTPUT_DIRECTORY
+```
+
 ## Recover and build simple leaves
 
 Install `pefile` in the Python environment. Run the following commands from the repository root in an MSVC x86 developer shell. Set `$game` to your original PE and `$replay` to a new scratch directory.

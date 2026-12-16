@@ -232,7 +232,20 @@ def handoff_inputs(directory, image):
         name: full_pins["sha256"][name] for name in RECORDS}}
     if supplied_pins not in (full_pins, legacy_pins):
         raise ValueError("graph pins disagree with the handoff manifest")
-    return directory / "function-index.json", pins, directory / "graph"
+    graph = directory / "graph"
+    manifest = read_json(graph / "graph-manifest.json")
+    if not isinstance(manifest, dict) or manifest.get("schema") != "win2win.graph-export.v1":
+        raise ValueError("unsupported handoff graph schema")
+    if manifest.get("diagnostics") != []:
+        raise ValueError("handoff graph manifest contains diagnostics or omits the diagnostics list")
+    for key, name, width in (("ingress", "ingress.u32le", 4),
+                             ("ingress_provenance", "ingress-provenance.u32le", 12)):
+        metadata = manifest.get(key)
+        count = metadata.get("records") if isinstance(metadata, dict) else None
+        if (type(count) is not int or count < 0 or (graph / name).stat().st_size != width * count
+                or metadata.get("sha256") != files[f"graph/{name}"]):
+            raise ValueError(f"graph stream does not match the handoff graph manifest: {name}")
+    return directory / "function-index.json", pins, graph
 
 
 def main():

@@ -1109,6 +1109,11 @@ output. The native fixture matched all 47 function bodies, the relocation
 control, and the whole PE across 20 launches. Hosted verification remains
 open.
 
+The Win2Win repository now carries the paired verifier in its optional
+Win32 reconstruction workflow. The job produces an authored v2 handoff and
+qualifies it against the same pinned analyzer before publishing the paired
+receipt. A separate checkout is no longer required.
+
 The Win32 reconstruction batch now verifies the observed resource-loader path
 up to its first allocator call. Two offline replays each matched 162,420
 archived trace records. The linked fixture matched the original across the 11
