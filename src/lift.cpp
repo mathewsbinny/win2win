@@ -1008,7 +1008,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         // Refund the rest of the prepaid group after the faulting instruction.
         out<<"};\nconst auto retired=fault-1u;budget+="<<count<<"u-fault;"
            <<"s.eip=pcs[retired];if(retired)last_pc=pcs[retired-1u];completed+=retired;"
-           <<"wr::detail::rethrow_llvm_memory_fault();}\n";
+           <<"run.llvm_memory_fault_pending=true;return;}\n";
         end_group(out,instruction_at(begin+count-1),count,contains);
         out<<"#endif\n";
     };
@@ -1030,7 +1030,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             llvm_register_declarations<<"extern \"C\" wr::U32 "<<symbol<<"(wr::U32*,const wr::FlatMem*"
                                       <<xmm_parameter(emission->uses_xmm)<<");\n";
             out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\nif("<<symbol
-               <<"(s.r.data(),&fm"<<xmm_argument(emission->uses_xmm)<<"))wr::detail::rethrow_llvm_memory_fault();\n";
+               <<"(s.r.data(),&fm"<<xmm_argument(emission->uses_xmm)<<")){run.llvm_memory_fault_pending=true;return;}\n";
             emit_fallthrough(out,pi);
         }
         if(emission->uses_xmm) {
@@ -1068,8 +1068,10 @@ add_executable(recompiled_program main.cpp dispatch.cpp
     const auto emit_chained_call=[&](std::ostream& out,std::string_view callee,Address continuation) {
         out<<"run.completed=completed;run.last_pc=last_pc;++run.call_depth;"
            <<callee<<"(s,cpu_out,fm,m,budget,run);"
-           <<"--run.call_depth;completed=run.completed;last_pc=run.last_pc;"
-           <<"if(s.eip=="<<number(continuation)<<" && completed<limit)goto "<<label_name(continuation)<<";";
+           <<"--run.call_depth;completed=run.completed;last_pc=run.last_pc;";
+        if(project_options.llvm_memory_moves)
+            out<<"\n#ifdef WIN2WIN_LLVM_REGISTER_RUNS\nif(run.llvm_memory_fault_pending)return;\n#endif\n";
+        out<<"if(s.eip=="<<number(continuation)<<" && completed<limit)goto "<<label_name(continuation)<<";";
     };
     struct SliceCases {
         std::string_view byte_table,host_symbol;
@@ -1166,7 +1168,11 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         } else out<<"switch(s.eip) {\n";
     };
     constexpr std::string_view slice_epilogue="default:return;\n}}}\n";
-    const auto emit_slice_dispatch=[](std::ostream& out,const auto& emit_lookup,bool uses_indirect_cache=false) {
+    const auto emit_slice_dispatch=[&](std::ostream& out,const auto& emit_lookup,bool uses_indirect_cache=false) {
+        if(project_options.llvm_memory_moves)
+            out<<"#include <win2win/generated_runtime_abi.hpp>\n"
+               <<"#if defined(WIN2WIN_LLVM_REGISTER_RUNS) && WR_LLVM_DEFERRED_MEMORY_FAULT_ABI != 1\n"
+               <<"#error Experimental LLVM memory moves require deferred fault ABI 1\n#endif\n";
         out<<"void compiled_step_slice(wr::Cpu& cpu_out,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n";
         if(uses_indirect_cache) {
             out<<"static constinit thread_local wr::IndirectDispatchCache cache(wr_lookup_fn);\n"
@@ -1177,8 +1183,11 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         emit_lookup(out);
         out<<"if(!fn)return;\n"
            <<"const unsigned before=run.completed;\n"
-           <<"fn(s,cpu_out,fm,m,budget,run);\n"
-           <<"if(run.completed==before || !run.allow_cross_page)return;\n"
+           <<"fn(s,cpu_out,fm,m,budget,run);\n";
+        if(project_options.llvm_memory_moves)
+            out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\nif(run.llvm_memory_fault_pending){"
+               <<"run.llvm_memory_fault_pending=false;wr::detail::rethrow_llvm_memory_fault();}\n#endif\n";
+        out<<"if(run.completed==before || !run.allow_cross_page)return;\n"
            <<"}\n}\n"
            <<"bool compiled_step(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) { wr::PageSliceRun run{};run.limit=1;run.allow_cross_page=false;compiled_step_slice(s,m,budget,run);return run.completed!=0; }\n";
     };

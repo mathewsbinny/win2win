@@ -426,7 +426,9 @@ before it advances the guest PC or retires the instruction. The clang-cl C++
 fallback for these moves uses the same bridge in hardware-fault builds.
 Memory moves and supported register operations can share one guarded LLVM
 run. A fault publishes the completed prefix, including its register and
-flag updates, and refunds budget for instructions that did not run. Runs end at a store so the next instruction checks any changed
+flag updates, and refunds budget for instructions that did not run. The
+slice returns that status through chained calls and the dispatcher rethrows
+the original fault after the retired state has been published. Runs end at a store so the next instruction checks any changed
 executable bytes. Flat memory reads used by integer arithmetic and comparisons can also
 join these groups. A failed read leaves the faulting instruction's
 destination and flags untouched. The manifest counts these sites under

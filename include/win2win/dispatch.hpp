@@ -76,6 +76,9 @@ struct PageSliceRun {
     // instruction before entering a slice. Worker budget checkouts only reserve it.
     bool first_instruction_prepaid{true};
     IndirectDispatchCache* indirect_cache{};
+    // A generated LLVM memory bridge recorded an exception on this thread.
+    // Propagate the status through slices to the dispatcher's rethrow point.
+    bool llvm_memory_fault_pending{};
 };
 
 // A slice keeps its counters in locals. Publish retired instructions on

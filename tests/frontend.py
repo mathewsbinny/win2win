@@ -2476,10 +2476,26 @@ class Frontend(unittest.TestCase):
         self.assertIn('call i32 @wr_llvm_memory_store32', ir)
         self.assertIn('label %fault.1, label %access.1', ir)
         source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
-        self.assertIn('wr::detail::rethrow_llvm_memory_fault();', source)
+        self.assertNotIn('wr::detail::rethrow_llvm_memory_fault();', source)
+        self.assertIn('run.llvm_memory_fault_pending=true;return;', source)
+        dispatcher = (project / 'dispatch.cpp').read_text(encoding='utf-8')
+        self.assertEqual(dispatcher.count('wr::detail::rethrow_llvm_memory_fault();'), 1)
+        self.assertIn('if(run.llvm_memory_fault_pending)', dispatcher)
         self.assertIn('wr::detail::load32_with_fault_bridge(fm,', source)
         self.assertIn('wr::detail::store32_with_fault_bridge(fm,', source)
         self.assertIn('s.eip=0x401002u;', source)
+
+    def test_llvm_memory_fault_status_stops_chained_call(self):
+        # call helper; inc ebx; ret; ... helper: add eax,1; mov eax,[ecx]; ret
+        code = bytes.fromhex('e81b000000 43 c3').ljust(0x20, b'\xcc')
+        image = make_pe(code + bytes.fromhex('83c001 8b01 c3'))
+        project = self.path / 'llvm_deferred_fault'
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs', '--experimental-llvm-memory-moves')
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        call = source.split('fn_401020(s,cpu_out,fm,m,budget,run);', 1)[1]
+        self.assertIn('if(run.llvm_memory_fault_pending)return;', call.split('goto L_401005;', 1)[0])
+        self.assertIn('run.llvm_memory_fault_pending=true;return;', source)
 
     def test_llvm_narrow_memory_moves_keep_width_and_segment_checks(self):
         # mov ah,[ecx]; movzx edx,word [ecx]; movsx ebx,byte [ecx];
