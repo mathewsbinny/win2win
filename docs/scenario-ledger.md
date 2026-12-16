@@ -127,6 +127,11 @@ address and stack adjustment. The report also compares defined status flags
 and floating-point status. The replay stops after the first target
 instruction.
 
+Absolute branch operands can bind a pointer in a readable, non-executable
+page of the original image. The saved plan identifies the pointer slot and
+the synthetic input it receives. If the first target instruction is a
+direct relative call or jump, the replay stops at its pinned destination.
+
 For PE32 vtable evidence, run
 `python tools/audit_relocated_vtables.py --image local/game.exe --graph local/pinned-graph --out local/vtables.json`
 with `pefile` installed. The audit follows HIGHLOW relocations when present.

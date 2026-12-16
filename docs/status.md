@@ -86,14 +86,17 @@ set requires independent proof. Remaining work includes the initialization
 paths for six legacy Winsock resolver slots, covering 21 callsites, and the
 writer provenance of a cached factory object.
 
-Offline fixtures have checked dispatch for 3,314 of 3,361 distinct archived
-source/target pairs. The latest batch matched the transfer and the first
-original target instruction for 2,909 new pairs. A follow-up matched 33
-additional transfers to synthetic target markers. Their original target
-behavior remains open. Of the 47 pairs without a checked fixture, 25 need
-an absolute-memory operand context, 21 need a module fixture, and one has
-separate static evidence. All six graph pins matched and the replay batch
-admitted zero new roots or static target sets.
+Offline fixtures have checked dispatch for 3,339 of 3,361 distinct archived
+source/target pairs. An initial batch matched the transfer and the first
+original target instruction for 2,909 new pairs. The latest batch checked
+all 25 absolute-pointer pairs, including the first original instruction
+for 24 of them. It also verified that instruction for 32 pairs that
+previously had synthetic marker evidence. The two remaining marker
+cases in these batches reach a second indirect transfer whose runtime
+target needs more evidence. Of the 22 pairs without a checked fixture,
+21 need a module fixture and one has separate static evidence. All six
+graph pins matched and the batches admitted zero new roots or static
+target sets.
 
 ### Differential correctness
 

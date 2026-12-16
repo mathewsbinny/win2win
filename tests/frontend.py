@@ -590,6 +590,50 @@ class Frontend(unittest.TestCase):
         self.assertEqual(returned['eip'], 0x401004)
         self.assertEqual(returned['regs'][4], transfer['regs'][4]+4)
 
+    @unittest.skipUnless(all(importlib.util.find_spec(name) for name in ('capstone', 'unicorn')),
+                         'offline dispatch replay requires Capstone and Unicorn')
+    def test_trace_dispatch_replay_binds_absolute_pointer_in_data(self):
+        import replay_trace_dispatch as replay
+
+        # CALL [0x404020]; RET; a possible target reads that same pointer slot.
+        code = bytes.fromhex('ff1520404000 c3').ljust(0x20, b'\xcc')
+        code += bytes.fromhex('a120404000 c3')
+        # A second target is a direct jump to a pinned return.
+        code = code.ljust(0x40, b'\xcc') + bytes.fromhex('eb0e')
+        code = code.ljust(0x50, b'\xcc') + b'\xc3'
+        code = code.ljust(0x60, b'\xcc') + bytes.fromhex('e80b000000 c3')
+        code = code.ljust(0x70, b'\xcc') + b'\xc3'
+        image = make_pe(code.ljust(0x3000, b'\xcc'))
+        graph = self.path / 'absolute-graph'
+        self.invoke('graph-export', image, graph, '--entry-only',
+                    '--seed', '0x401020', '--seed', '0x401040', '--seed', '0x401060')
+        digest = hashlib.sha256(image).hexdigest()
+        audit = self.path / 'absolute-audit.json'
+        audit.write_text(json.dumps({'schema': 'win2win.trace-edge-audit.v1',
+                                     'graph_sha256': {name: replay.file_sha256(graph / name)
+                                                      for name in replay.GRAPH_FILES},
+                                     'edges': [{'status': 'unrecorded_transfer', 'image_sha256': digest,
+                                                'source_va': 0x401000, 'target_va': va,
+                                                'kind': 'indirect-call'} for va in (0x401020, 0x401040, 0x401060)]}),
+                         encoding='utf-8')
+        for original_target in (False, True):
+            out = self.path / f'absolute-{original_target}'
+            self.assertEqual(replay.prepare(self.path / 'input.exe', graph, audit, out, original_target), (3, 3))
+            plan = json.loads((out / 'plan.json').read_bytes())
+            self.assertEqual(plan['pairs'][0]['source_pointer_slot'], 0x404020)
+            transfer, target, jump_in, jump_out, call_in, call_out = json.loads((out / 'oracle.json').read_bytes())['cases']
+            self.assertEqual(transfer['eip'], 0x401020)
+            self.assertEqual(transfer['dumps'][1]['hex'], '20104000')
+            self.assertEqual(jump_in['eip'], 0x401040)
+            self.assertEqual(jump_in['dumps'][1]['hex'], '40104000')
+            if original_target:
+                self.assertEqual(target['regs'][0], 0x401020)
+                self.assertEqual(jump_out['eip'], 0x401050)
+                self.assertEqual(call_out['eip'], 0x401070)
+                self.assertEqual(call_out['regs'][4], call_in['regs'][4] - 4)
+            else:
+                self.assertEqual(target['regs'][6], transfer['regs'][6] + 1)
+
     def test_full_graph_export_and_pin_gate(self):
         image = make_pe(bytes.fromhex('31c0 7401 40 c3'))
         reference = self.path / 'reference'

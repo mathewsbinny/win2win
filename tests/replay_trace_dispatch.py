@@ -22,10 +22,22 @@ import diff_unicorn as diff
 
 TARGET_MARKER = b'\x46\xc3'  # Synthetic target body: inc esi; ret.
 CODE_PAGE = 0x1000
-TARGET_OPERATIONS = {'add', 'cmp', 'fld', 'lea', 'mov', 'movzx', 'push', 'ret', 'sub', 'xor'}
+TARGET_OPERATIONS = {
+    'add', 'call', 'cmp', 'fld', 'fldz', 'jmp', 'lea', 'mov', 'movss', 'movzx',
+    'push', 'ret', 'sub', 'test', 'xor', 'xorps',
+}
 
 
-def operand_context(instruction, target: int, capstone_x86) -> tuple[list[int], list[tuple[int, bytes]]]:
+def absolute_pointer_slot(instruction, x86) -> int | None:
+    operand = instruction.operands[0]
+    if (operand.type == x86.X86_OP_MEM and operand.size == 4 and instruction.addr_size == 4
+            and not (operand.mem.base or operand.mem.index or operand.mem.segment)):
+        return operand.mem.disp & 0xffffffff
+    return None
+
+
+def operand_context(instruction, target: int, capstone_x86, *,
+                    image=None) -> tuple[list[int], list[tuple[int, bytes]]]:
     reg = [0x10203040 + i * 0x100 for i in range(8)]
     reg[4] = diff.STACK_INIT_ESP
     stack = [(reg[4] - 4, b'\xa5' * 8)]
@@ -41,8 +53,16 @@ def operand_context(instruction, target: int, capstone_x86) -> tuple[list[int], 
         if not diff.STACK_BASE <= address <= diff.STACK_BASE + diff.STACK_SIZE - 4:
             raise ValueError('indirect operand lies outside the replay stack arena')
         stack.append((address, struct.pack('<I', target)))
+    elif image is not None and (address := absolute_pointer_slot(instruction, capstone_x86)) is not None:
+        base, size, _, permissions = image
+        offset = address - base
+        if not 0 <= offset <= size - 4 or any(
+                not permissions[page] & diff.UC_PROT_READ or permissions[page] & diff.UC_PROT_EXEC
+                for page in range(offset // CODE_PAGE, (offset + 3) // CODE_PAGE + 1)):
+            raise ValueError('absolute branch pointer must lie in readable non-executable image memory')
+        stack.append((address, struct.pack('<I', target)))
     else:
-        raise ValueError('expected an indirect register or a flat ESP-relative operand')
+        raise ValueError('expected an indirect register, flat ESP-relative operand, or mapped absolute pointer')
     return reg, stack
 
 
@@ -57,6 +77,14 @@ def target_context(source, target, reg: list[int], memory: list[tuple[int, bytes
         if source.mnemonic == 'jmp':
             memory.append((esp, struct.pack('<I', return_pc)))
         return return_pc
+    if target.mnemonic in ('call', 'jmp'):
+        op = target.operands[0]
+        if op.type != x86.X86_OP_IMM or target.bytes[0] not in (0xe8, 0xe9, 0xeb):
+            raise ValueError('first target transfer needs a direct relative destination')
+        destination = op.imm & 0xffffffff
+        if destination in (source.address, target.address):
+            raise ValueError('first target transfer destination overlaps a replay entry')
+        return destination
     if target.mnemonic == 'lea':
         return target.address + target.size
     bound = source.operands[0]
@@ -86,6 +114,13 @@ def target_context(source, target, reg: list[int], memory: list[tuple[int, bytes
             offset = address - base
             if operand.access & capstone.CS_AC_WRITE or not 0 <= offset <= len(mapped) - operand.size:
                 raise ValueError('target uses an unsupported absolute memory operand')
+            binding = next(((start, raw) for start, raw in memory[1:]
+                            if address < start + len(raw) and start < address + operand.size), None)
+            if binding:
+                start, raw = binding
+                if start <= address and address + operand.size <= start + len(raw):
+                    continue  # The target reads the already bound pointer bytes.
+                raise ValueError('target only partially overlaps a supplied absolute input')
             data = mapped[offset:offset+operand.size]
         memory.append((address, data))
     return target.address + target.size
@@ -123,7 +158,8 @@ def prepare(image: Path, graph: Path, audit: Path, out: Path, original_target: b
         raise ValueError('edge audit does not match the six pinned graph files')
     manifest = json.loads((graph / 'graph-manifest.json').read_bytes())
     image_hash = file_sha256(image)
-    base, size, mapped, permissions = diff.parse_pe32_mapped(image)
+    mapped_image = diff.parse_pe32_mapped(image)
+    base, size, mapped, permissions = mapped_image
     primary = manifest['images'][0]
     if (image_hash, base, size) != (primary['sha256'], primary['base'], primary['size']):
         raise ValueError('image does not match the pinned primary PE32 image')
@@ -147,7 +183,9 @@ def prepare(image: Path, graph: Path, audit: Path, out: Path, original_target: b
             mnemonic = {'indirect-call': 'call', 'indirect-jump': 'jmp'}[row['kind']]
             if ins is None or ins.mnemonic != mnemonic or len(ins.operands) != 1 or ins.operands[0].size != 4:
                 raise ValueError('source does not decode as the recorded 32-bit near transfer')
-            reg, stack = operand_context(ins, target, capstone_x86)
+            reg, stack = operand_context(ins, target, capstone_x86, image=mapped_image)
+            if (slot := absolute_pointer_slot(ins, capstone_x86)) is not None:
+                row['source_pointer_slot'] = slot
             if original_target:
                 target_ins = next(decoder.disasm(mapped[target-base:target-base+15], target, count=1), None)
                 if target_ins is None:
@@ -160,6 +198,14 @@ def prepare(image: Path, graph: Path, audit: Path, out: Path, original_target: b
                        memory=[(address, data.hex()) for address, data in stack])
         except ValueError as error:
             row['skipped'] = str(error)
+    transfer_rows = [row for row in rows
+                     if row.get('target_mnemonic') in ('call', 'jmp') and 'skipped' not in row]
+    if transfer_rows:
+        destinations = {row['target_stop'] for row in transfer_rows}
+        pinned_stops = {pc for pc, in select_records(graph / 'pcs.u32le', struct.Struct('<I'), destinations)}
+        for row in transfer_rows:
+            if row['target_stop'] not in pinned_stops:
+                row['skipped'] = 'first target transfer destination lacks a pinned instruction boundary'
     _, conflicts = allocate_slots([row for row in rows if 'skipped' not in row])
     for row in rows:
         if row['source_va'] in conflicts or row['target_va'] in conflicts:
@@ -179,9 +225,18 @@ def prepare(image: Path, graph: Path, audit: Path, out: Path, original_target: b
     fixture = out / 'dispatch-fixture.exe'
     fixture.write_bytes(make_pe(text, base=base))
     (out / 'seeds.txt').write_text(''.join(f'{va:#x}\n' for va in sorted(slots)), encoding='ascii')
-    original = diff.UnicornOracle([(base, size, mapped, permissions)])
+    original = diff.UnicornOracle([mapped_image])
     fixture_image = diff.parse_pe32_mapped(fixture)
-    dispatch_oracle = original if original_target else diff.UnicornOracle([fixture_image])
+    extra_pages = {
+        page for row in rows if 'skipped' not in row and 'source_pointer_slot' in row
+        and row['source_pointer_slot'] >= base + fixture_image[1]
+        for page in range(row['source_pointer_slot'] & ~(CODE_PAGE - 1),
+                          ((row['source_pointer_slot'] + 3) & ~(CODE_PAGE - 1)) + CODE_PAGE,
+                          CODE_PAGE)
+    }
+    extra_images = [(page, CODE_PAGE, bytes(CODE_PAGE), [diff.UC_PROT_READ | diff.UC_PROT_WRITE])
+                    for page in sorted(extra_pages)]
+    dispatch_oracle = original if original_target else diff.UnicornOracle([fixture_image, *extra_images])
     vectors, expected = [], []
     rng = random.Random(0)
     for row in rows:
@@ -196,7 +251,11 @@ def prepare(image: Path, graph: Path, audit: Path, out: Path, original_target: b
         vector.update(regs=row['registers'], sentinel=target,
                       mem=memory, dumps=[(address, len(data)) for address, data in memory])
         dispatch = dict(vector, budget=2, sentinel=row.get('target_stop', target+1))
-        outcomes = [original.run_vector(vector), dispatch_oracle.run_vector(dispatch)]
+        try:
+            outcomes = [original.run_vector(vector), dispatch_oracle.run_vector(dispatch)]
+        finally:
+            if (slot := row.get('source_pointer_slot')) is not None:
+                original.mu.mem_write(slot, mapped[slot-base:slot-base+4])
         if not all(observation['ok'] for observation in outcomes):
             row['skipped'] = 'x86 oracle did not reach the expected stop address'
             row['oracle_errors'] = outcomes
@@ -281,8 +340,8 @@ def verify(out: Path, runner: Path) -> tuple[int, int]:
             case = translated[start+offset]
             differences = diff.compare_states(expected[start+offset], case)
             expected_mask = diff.STATUS_FLAGS_MASK
-            if offset and row.get('target_mnemonic') == 'xor':
-                expected_mask &= ~0x10  # AF is architecturally undefined after XOR.
+            if offset and row.get('target_mnemonic') in ('test', 'xor'):
+                expected_mask &= ~0x10  # AF is undefined after these logical instructions.
             if case.get('defined_flags', 0) & diff.STATUS_FLAGS_MASK != expected_mask:
                 differences.append(f'expected defined status flags {expected_mask:#x}')
             for observation in diff.compare_fp_status(expected[start+offset], case):
