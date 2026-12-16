@@ -135,6 +135,13 @@ boundaries and matched behavior.
   gameplay, save/load, and the applicable full parity matrix. Run matched
   performance measurements after the behavior gates pass and live testing
   resumes.
+- [ ] **Prove an autonomous native x64 build.** For a supported binary,
+  run a clean build from the original 32-bit executable and a checked-in
+  profile. A single unattended workflow must produce the native x64
+  executable and run its required verification checks with zero agent
+  steering or manual edits. Capture any recovery decisions in the profile
+  before the run. Emit a verification report and fail the workflow if a
+  required check fails.
 - [ ] **Qualify Windows ARM64 later.** Reuse the proven shapes and verification
   inputs. Add ARM64 ABI, layout, callback, unwind, and native fixture evidence
   before claiming target support.
