@@ -385,10 +385,14 @@ the authored fixture for a specified Win2Win run, verifies the producer
 revision and independent receipt digest, and publishes its accounting report.
 The local transport test produced and ZIP-extracted a fresh fixture from
 Win2Win `1f78c5b`. The consumer reproduced its two indexed entries and four
-instruction boundaries against all six graph files. The standalone matching
-PE fixture still passes 20 native launches, and the resumed checkpoint
-matches the full replay's observations and guest state. Hosted dispatch
-remains unverified because the standalone checkout has no remote.
+instruction boundaries against all six graph files. Standalone commit
+`47be61e` can also qualify a producer analyzer using its independent CI
+digest. The local check rejected an incorrect digest before creating output.
+With the correct digest, the authored fixture matched all 47 function
+bodies and the relocation control, passed 20 native launches, and matched
+the original PE and all six graph files. The resumed checkpoint matches the
+full replay's observations and guest state. Hosted dispatch remains
+unverified because the standalone checkout has no remote.
 
 The Win32 reconstruction batch now verifies the observed resource-loader path
 up to its first allocator call. Two offline replays each matched 162,420
