@@ -3771,6 +3771,39 @@ class Frontend(unittest.TestCase):
                      'llvm_register_runs.ll'):
             self.assertEqual((shared / name).read_bytes(), (baseline / name).read_bytes())
 
+    def test_llvm_register_jcc_shares_guarded_retirement(self):
+        # Taken and fallthrough resolve to exactly the same guest PC.
+        code = bytes.fromhex('83f800 7400 ba99999999 c3')
+        # A separate straight-line leaf retains its direct and interior entries.
+        image = make_pe(code.ljust(0x20, b'\xcc') + bytes.fromhex('8bc1 83c001 c3'))
+        plain, shared, no_jcc = (self.path / label for label in ('separate_jcc', 'shared_jcc', 'no_jcc'))
+        flags = ('--entry-only', '--seed', '0x401020', '--function-lift', '--fast-codegen',
+                 '--guest-symbols', '--experimental-llvm-register-runs')
+        terminal = '--experimental-llvm-terminal-register-jcc'
+        retirement = '--experimental-shared-retirement-tails'
+        self.invoke('project', image, plain, *flags, terminal)
+        self.invoke('project', image, shared, *flags, terminal, retirement)
+        self.invoke('project', image, no_jcc, *flags, retirement)
+        before = (plain / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        after = (shared / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        self.assertNotIn('shared_jcc_taken', before)
+        self.assertNotIn('shared_jcc_taken', (no_jcc / 'fn_group_0.cpp').read_text(encoding='utf-8'))
+        self.assertEqual(after.count('bool shared_jcc_taken'), 1)
+        self.assertIn('completed+=1u;goto rj_L_401003;', after)
+        self.assertRegex(after, r'guard\.before_deferred\(0x401003u,[^\n]+\n'
+                         r'shared_jcc_taken=\(\(s.flags&wr::ZF\)!=0\);\n'
+                         r'#ifdef WIN2WIN_LLVM_REGISTER_RUNS\nrj_L_401003:\n#endif\n'
+                         r's.eip=shared_jcc_taken\?0x401005u:0x401005u;\n'
+                         r'last_pc=0x401003u;if\(\+\+completed==limit\)return;\n'
+                         r'if\(shared_jcc_taken\)\{goto L_401005;\}else\{goto L_401005;\}')
+        for name in ('manifest.json', 'dispatch.cpp', 'llvm-backend-coverage.json', 'llvm_register_runs.ll'):
+            self.assertEqual((shared / name).read_bytes(), (plain / name).read_bytes())
+        rows = (shared / 'guest-symbols.tsv').read_text().splitlines()[2:]
+        for row in rows:
+            pc, _, _, filename, line = row.split('\t')
+            source = (shared / filename).read_text().splitlines()[int(line) - 1]
+            self.assertIn(f'guard.before_deferred({pc}u,', source)
+
     def test_llvm_memory_run_stops_at_a_store(self):
         # Two loads, a store, then another load. The store can modify that load.
         image = make_pe(bytes.fromhex('8b01 8b11 8910 8b19 c3'))

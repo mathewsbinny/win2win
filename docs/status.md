@@ -470,6 +470,15 @@ slice exits and partial budgets. The authored LLVM executable grew by
 512 bytes in both tracking modes. On the pinned sample, generated C++,
 headers and IR grew by 884,483 bytes. The option remains experimental.
 
+Enabling shared retirement tails together with register terminal Jcc
+reuses the original branch's successor and retirement code at 890 sites.
+Generated C++ shrank by 8,924 bytes on the pinned sample. All 121 LLVM
+shards, the manifest, the dispatcher and the instruction map matched.
+The native fixture matched 86 cases in each build and tracking mode,
+including an equal-target branch, short budgets and slice exits. Its
+virtual `.text` shrank by 176 bytes with tracking on and by 192 bytes
+with tracking off.
+
 In an authored nested CRT initializer, the throwing and deferred
 software-memory paths matched the read fault, three retired instructions
 in the inner callback, guest registers and flags, and the remaining

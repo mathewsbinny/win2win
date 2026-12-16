@@ -828,6 +828,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         out<<"if(guard.region_current() && completed+"<<count<<"u<=limit && budget>="<<(count-1)<<"u){budget-="<<(count-1)<<"u;\n";
     };
     const auto retirement_label=[&](Address pc){return "retire_"+label_name(pc);};
+    const auto register_jcc_tail_label=[&](Address pc){return "rj_"+label_name(pc);};
     const auto end_group=[&](std::ostream& out,const PageInsn& last,std::size_t count,const auto& contains,
                              std::set<Address>* pending_tails) {
         // An ordinary entry must still guard and execute its own instruction.
@@ -950,13 +951,13 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         return true;
     };
     const auto emit_branch_destinations=[&](std::ostream& out,Address taken,Address fallthrough,
-                                           const auto& contains) {
-        out<<"if(taken){"<<(contains(taken)?"goto "+label_name(taken)+";":"return;")
+                                           const auto& contains,std::string_view decision="taken") {
+        out<<"if("<<decision<<"){"<<(contains(taken)?"goto "+label_name(taken)+";":"return;")
            <<"}else{"<<(contains(fallthrough)?"goto "+label_name(fallthrough)+";":"return;")<<"}\n}\n";
     };
     const auto emit_llvm_terminal_register_jcc=[&](std::ostream& out,std::size_t begin,
                                                       std::size_t end,const auto& instruction_at,
-                                                      const auto& contains) {
+                                                      const auto& contains,std::set<Address>* pending_jcc_tails) {
         const auto& last=instruction_at(end-1);
         const auto& branch=instruction_at(end);
         if(branch.pc!=last.next || !branch.condition || !branch.target || !is_nonfaulting(branch) ||
@@ -978,19 +979,28 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                                   <<xmm_parameter(ir->uses_xmm)<<");\n";
         out<<"#ifdef WIN2WIN_LLVM_REGISTER_RUNS\n";
         const auto count=instructions.size()+1u;
+        const bool shared=pending_jcc_tails && contains(branch.pc);
         begin_group(out,count);
-        out<<"const bool taken="<<symbol<<"(s.r.data(),&s.flags,wr::track_defined_flags?&s.defined_flags:nullptr"
-           <<xmm_argument(ir->uses_xmm)<<")!=0;"
-           <<"s.eip=taken?"<<number(*branch.target)<<':'<<number(branch.next)<<';'
-           <<"last_pc="<<number(branch.pc)<<";completed+="<<count<<"u;if(completed==limit)return;";
-        emit_branch_destinations(out,*branch.target,branch.next,contains);
+        out<<(shared?"shared_jcc_taken=":"const bool taken=")
+           <<symbol<<"(s.r.data(),&s.flags,wr::track_defined_flags?&s.defined_flags:nullptr"
+           <<xmm_argument(ir->uses_xmm)<<")!=0;";
+        if(shared) {
+            pending_jcc_tails->insert(branch.pc);
+            // The proof and prepaid group already covered this branch.
+            out<<"completed+="<<instructions.size()<<"u;goto "<<register_jcc_tail_label(branch.pc)<<";}\n";
+        } else {
+            out<<"s.eip=taken?"<<number(*branch.target)<<':'<<number(branch.next)<<';'
+               <<"last_pc="<<number(branch.pc)<<";completed+="<<count<<"u;if(completed==limit)return;";
+            emit_branch_destinations(out,*branch.target,branch.next,contains);
+        }
         out<<"#endif\n";
         return true;
     };
 
     const auto emit_straight_run=[&](std::ostream& out,std::size_t begin,std::size_t size,
                                       const auto& instruction_at,const auto& contains,
-                                      std::set<Address>* pending_tails,bool cross_block_group) {
+                                      std::set<Address>* pending_tails,bool cross_block_group,
+                                      std::set<Address>* pending_jcc_tails) {
         const auto& first=instruction_at(begin);
         if(!is_nonfaulting_straight(first))return;
         if(begin>0 && !graph.blocks.contains(first.pc)) {
@@ -1007,7 +1017,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         }
         const auto count=end-begin;
         const bool terminal_jcc=project_options.llvm_terminal_register_jcc && !cross_block_group &&
-            count<16u && end<size && emit_llvm_terminal_register_jcc(out,begin,end,instruction_at,contains);
+            count<16u && end<size &&
+            emit_llvm_terminal_register_jcc(out,begin,end,instruction_at,contains,pending_jcc_tails);
         if(count<2u)return;
         begin_group(out,count);
         const bool has_llvm=!terminal_jcc && emit_llvm_register_run(out,begin,end,instruction_at);
@@ -1206,14 +1217,18 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         out<<"}}\n";
         return true;
     };
-    const auto emit_conditional_branch=[&](std::ostream& out,const PageInsn& pi,const auto& contains) {
+    const auto emit_conditional_branch=[&](std::ostream& out,const PageInsn& pi,const auto& contains,bool shared) {
         if(pi.observes_entry)
             out<<"{wr::FullCpuScope _fc(cpu_out,s);wr::observe_lifted(cpu_out,wr::LiftedTransfer::entry,"<<number(pi.pc)<<");}\n";
         const auto& condition=*pi.condition;
         emit_branch_counter_update(out,condition,"\n");
-        out<<"const bool taken=("<<render_branch_predicate(condition)<<");s.eip=taken?"<<number(*pi.target)<<':'<<number(pi.next)<<";\n"
+        const std::string_view decision=shared?"shared_jcc_taken":"taken";
+        if(!shared)out<<"const bool ";
+        out<<decision<<"=("<<render_branch_predicate(condition)<<");";
+        if(shared)out<<"\n#ifdef WIN2WIN_LLVM_REGISTER_RUNS\n"<<register_jcc_tail_label(pi.pc)<<":\n#endif\n";
+        out<<"s.eip="<<decision<<'?'<<number(*pi.target)<<':'<<number(pi.next)<<";\n"
            <<"last_pc="<<number(pi.pc)<<";if(++completed==limit)return;\n";
-        emit_branch_destinations(out,*pi.target,pi.next,contains);
+        emit_branch_destinations(out,*pi.target,pi.next,contains,decision);
     };
     const auto direct_call_tail=[&label_name](Address pc) {return "call_tail_"+label_name(pc);};
     const auto emit_llvm_memory_run=[&](std::ostream& out,std::size_t begin,std::size_t size,
@@ -1429,6 +1444,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         std::vector<GuestCase>& guest_cases;
         bool without_switch{};
         std::set<Address>* pending_retirement_tails{};
+        std::set<Address>* pending_register_jcc_tails{};
     };
     const auto emit_instruction_case=[&](std::ostream& out,const SliceCases& slice,
                                          std::size_t index,std::size_t size,std::size_t record,
@@ -1439,11 +1455,13 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         emit_case_header(out,pi.pc,index,slice.byte_table,record,slice.local_labels.contains(pi.pc),slice.without_switch);
         emit_llvm_memory_run(out,index,size,instruction_at,contains,outside_slice,slice.pending_retirement_tails);
         const bool cross_block_group=emit_cross_block_flags(out,index,size,instruction_at,contains);
-        emit_straight_run(out,index,size,instruction_at,contains,slice.pending_retirement_tails,cross_block_group);
+        emit_straight_run(out,index,size,instruction_at,contains,slice.pending_retirement_tails,cross_block_group,
+                          slice.pending_register_jcc_tails);
         if(pi.unsupported)return false;
-        if(pi.condition)
-            emit_conditional_branch(out,pi,contains);
-        else if(pi.flow==Flow::normal) {
+        if(pi.condition) {
+            const bool shared=slice.pending_register_jcc_tails && slice.pending_register_jcc_tails->erase(pi.pc)!=0;
+            emit_conditional_branch(out,pi,contains,shared);
+        } else if(pi.flow==Flow::normal) {
             const bool shared=slice.pending_retirement_tails && slice.pending_retirement_tails->erase(pi.pc)!=0;
             emit_fixed_successor(out,pi,pi.next,contains,shared);
         } else if(pi.flow==Flow::jump && pi.target)
@@ -1497,7 +1515,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                                    Address base,std::string_view byte_table,std::string_view proof,
                                    std::optional<Address> fast_entry={},bool single_case=false,
                                    bool local_cpu=false,bool packed_guards=false,
-                                   std::span<const PageInsn* const> linear_resume={},bool status_only=false) {
+                                   std::span<const PageInsn* const> linear_resume={},bool status_only=false,
+                                   bool shared_register_jcc=false) {
         out<<"void "<<symbol<<"(wr::FastCpu& "<<(local_cpu?"parent_state":"s")
            <<",wr::Cpu& cpu_out,wr::FlatMem& fm,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run)"
            <<(status_only?" noexcept":"")<<" {\n";
@@ -1508,6 +1527,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
             out<<"#else\nauto& s=parent_state;\n#endif\n";
         }
         out<<"unsigned completed=run.completed;wr::U32 last_pc=run.last_pc;const unsigned limit=run.limit;\n";
+        if(shared_register_jcc)out<<"[[maybe_unused]] bool shared_jcc_taken{};\n";
         if(!status_only)out<<"wr::PageSliceProgress progress{run,completed,last_pc};\n";
         out<<"wr::LiftedCodeGuard guard(m,"<<number(base)<<','<<byte_table;
         if(proof.empty())out<<",false";
@@ -1769,13 +1789,25 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                     if(!sem->second.source_file.empty())src<<" | Source: "<<sem->second.source_file;
                     src<<'\n';
                 }
+                // Reserve a function-local result before emitting case labels so both
+                // predecessors can set it without entering another variable's scope.
+                const bool shared_register_jcc=project_options.shared_retirement_tails &&
+                    project_options.llvm_terminal_register_jcc && !without_switch &&
+                    std::ranges::adjacent_find(vec,[&](const PageInsn* compare,const PageInsn* branch) {
+                        if(compare->next!=branch->pc || !is_nonfaulting_straight(*compare) ||
+                           !branch->condition || !branch->target || !is_nonfaulting(*branch) ||
+                           graph.blocks.contains(branch->pc))return false;
+                        const auto mnemonic=graph.instructions.at(compare->pc).decoded.mnemonic;
+                        return mnemonic==ZYDIS_MNEMONIC_CMP || mnemonic==ZYDIS_MNEMONIC_TEST;
+                    })!=vec.end();
                 emit_slice_open(src,sym,ea,byte_table,proof,fast_entry,single_case,
                                 project_options.fast_codegen,packed_guards,linear_resume,
-                                status_only_functions.contains(ea));
+                                status_only_functions.contains(ea),shared_register_jcc);
                 const auto outside_slice="s.eip<"+number(ea)+" || s.eip>"+number(vec.back()->pc);
-                std::set<Address> pending_retirement_tails;
+                std::set<Address> pending_retirement_tails,pending_register_jcc_tails;
                 const SliceCases cases{byte_table,host_symbol,goto_targets,guest_cases,without_switch,
-                                       project_options.shared_retirement_tails?&pending_retirement_tails:nullptr};
+                                       project_options.shared_retirement_tails?&pending_retirement_tails:nullptr,
+                                       shared_register_jcc?&pending_register_jcc_tails:nullptr};
                 const auto complete_direct_call=[&](std::ostream& out,const PageInsn& call) {
                     if(in_fn(*call.target)) {
                         out<<"goto "<<label_name(*call.target)<<"; }\n";
@@ -1817,7 +1849,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                         emit_unhandled_case(src,pi,outside_slice);
                     }
                 }
-                if(!pending_retirement_tails.empty())
+                if(!pending_retirement_tails.empty() || !pending_register_jcc_tails.empty())
                     throw std::logic_error("missing shared retirement tail for a grouped instruction");
                 if(status_only_functions.contains(ea)) {
                     src<<(without_switch?"}\n":"default:return;\n}}\n")
