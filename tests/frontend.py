@@ -2485,6 +2485,23 @@ class Frontend(unittest.TestCase):
         self.assertIn('wr::detail::store_flat_deferred(fm,', source)
         self.assertIn('s.eip=0x401002u;', source)
 
+    def test_deferred_cpp_stack_uses_explicit_progress_for_safe_leaf(self):
+        # mov eax,[ecx]; add eax,1; ret, then an indirect call in another slice.
+        image = make_pe(bytes.fromhex('8b01 83c001 c3').ljust(0x20, b'\xcc') +
+                        bytes.fromhex('ffd0 c3'))
+        project = self.path / 'status_only_leaf'
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen',
+                    '--experimental-deferred-cpp-stack', '--seed', '0x401020')
+        source = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
+        leaf, call = source.split('void fn_401020(', 1)
+        self.assertIn('PageSliceRun& run) noexcept', leaf)
+        self.assertNotIn('PageSliceProgress', leaf)
+        self.assertIn('run.completed=completed;run.last_pc=last_pc;', leaf)
+        self.assertIn('s.flush_to(parent_state);', leaf)
+        self.assertIn('PageSliceProgress', call)
+        manifest = json.loads((project / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['status_only_slices'], 1)
+
     def test_fast_cpp_division_status_reaches_dispatcher(self):
         # idiv ecx; div word [eax]; ret.
         image = make_pe(bytes.fromhex('f7f9 66f730 c3'))

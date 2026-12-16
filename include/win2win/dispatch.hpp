@@ -171,9 +171,9 @@ enum class CodeGuardRecords : std::uint8_t { individual, offsets, contiguous };
 class LiftedCodeGuard {
 public:
     LiftedCodeGuard(Memory& memory, U32 region_base, std::span<const std::uint8_t> records,
-                    bool compact_records = true, CodeRegionProof* shared_proof = nullptr);
+                    bool compact_records = true, CodeRegionProof* shared_proof = nullptr) noexcept;
     LiftedCodeGuard(Memory& memory, U32 region_base, std::span<const std::uint8_t> records,
-                    CodeGuardRecords format, CodeRegionProof* shared_proof);
+                    CodeGuardRecords format, CodeRegionProof* shared_proof) noexcept;
 
     // Older generated projects pass their own TLS state. Accept those calls
     // while using the bounded cache when a whole-region table is available.

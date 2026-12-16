@@ -55,6 +55,12 @@ struct FastCpu {
         c.r=r; c.eip=eip; c.flags=flags;
         if constexpr (track_defined_flags) c.defined_flags=defined_flags;
     }
+    void flush_to(FastCpu& parent) const noexcept {
+        parent.r=r; parent.eip=eip; parent.flags=flags;
+        if constexpr (track_defined_flags) parent.defined_flags=defined_flags;
+        parent.fs_base=fs_base; parent.gs_base=gs_base;
+        parent.fs_valid=fs_valid; parent.gs_valid=gs_valid;
+    }
     void reload_from(const Cpu& c) noexcept {
         r=c.r; eip=c.eip; flags=c.flags;
         if constexpr (track_defined_flags) defined_flags=c.defined_flags;
@@ -72,16 +78,7 @@ struct LocalFastCpu {
     LocalFastCpu(const LocalFastCpu&) = delete;
     LocalFastCpu& operator=(const LocalFastCpu&) = delete;
 
-    ~LocalFastCpu() noexcept {
-        parent.r=state.r;
-        parent.eip=state.eip;
-        parent.flags=state.flags;
-        if constexpr (track_defined_flags) parent.defined_flags=state.defined_flags;
-        parent.fs_base=state.fs_base;
-        parent.gs_base=state.gs_base;
-        parent.fs_valid=state.fs_valid;
-        parent.gs_valid=state.gs_valid;
-    }
+    ~LocalFastCpu() noexcept { state.flush_to(parent); }
 };
 struct FastCpuSync {
     Cpu& dst;

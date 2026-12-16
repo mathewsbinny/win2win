@@ -479,6 +479,7 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         bool may_fault{false};
         bool needs_full_cpu{false};
         bool uses_fast_x87{false};
+        bool supports_status_only_exit{false};
     };
     const auto emit_fallthrough=[](std::ostream& out,const PageInsn& instruction) {
         if(instruction.flow==Flow::normal)out<<"s.eip="<<number(instruction.next)<<";\n";
@@ -542,11 +543,28 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
             body<<"s.pending_lifted_thunk="<<number(*i.target)
                 <<";s.pending_lifted_continuation="<<number(i.next())<<";\n";
         }
+        // A status-only slice may run only typed operations whose guest
+        // failures return before committing state. Exclude segmented addresses
+        // because their runtime address calculation can itself throw.
+        const auto operands=std::span(i.operands).first(i.decoded.operand_count);
+        const bool segmented=std::ranges::any_of(operands,[](const auto& operand) {
+            return operand.type==ZYDIS_OPERAND_TYPE_MEMORY &&
+                   (operand.mem.segment==ZYDIS_REGISTER_FS || operand.mem.segment==ZYDIS_REGISTER_GS);
+        });
+        const auto* move=lowered.scalar_transfer
+            ? std::get_if<lift_scalar_transfer::Move>(&*lowered.scalar_transfer) : nullptr;
+        const bool cpp_memory_move=move &&
+            (std::holds_alternative<lift_operands::MemoryOperand>(move->source)!=
+             std::holds_alternative<lift_operands::MemoryOperand>(move->destination));
+        const bool status_only=project_options.deferred_cpp_stack && !project_options.llvm_register_runs &&
+            !segmented && i.flow!=Flow::call &&
+            (deferred_effect || cpp_memory_move || (i.flow==Flow::jump && i.target) ||
+             (!lowered.may_fault && (lowered.scalar_transfer || lowered.scalar_alu || lowered.branch)));
         PageInsn pi{pc,i.bytes,std::move(body).str(),lowered.branch,i.flow,i.target,i.next(),
                     unsupported,obs_entry,lowered.may_fault,
                     lowered.needs_full_cpu || obs_entry || observes_return || observes_indirect ||
                     (observes_slot && (i.flow==Flow::call || i.flow==Flow::jump)) || thunk_calls.contains(pc),
-                    lowered.uses_fast_x87};
+                    lowered.uses_fast_x87,status_only};
         if(hot!=hot_bodies.end()) {
             hot_uses_fast_x87|=pi.uses_fast_x87;
             std::ostringstream source;
@@ -1164,8 +1182,9 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         if(contiguous_pc)*contiguous_pc=std::uint64_t(pi.pc)+pi.raw_bytes.size();
         return record;
     };
-    const auto emit_slice_declaration=[](std::ostream& out,std::string_view symbol) {
-        out<<"void "<<symbol<<"(wr::FastCpu&,wr::Cpu&,wr::FlatMem&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&);\n";
+    const auto emit_slice_declaration=[](std::ostream& out,std::string_view symbol,bool status_only=false) {
+        out<<"void "<<symbol<<"(wr::FastCpu&,wr::Cpu&,wr::FlatMem&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&)"
+           <<(status_only?" noexcept":"")<<";\n";
     };
     const auto emit_slice_guard_table=[](std::ostream& out,std::string_view byte_table,std::string_view proof,
                                          std::string_view records) {
@@ -1178,18 +1197,24 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                                    Address base,std::string_view byte_table,std::string_view proof,
                                    std::optional<Address> fast_entry={},bool single_case=false,
                                    bool local_cpu=false,bool packed_guards=false,
-                                   std::span<const PageInsn* const> linear_resume={}) {
+                                   std::span<const PageInsn* const> linear_resume={},bool status_only=false) {
         out<<"void "<<symbol<<"(wr::FastCpu& "<<(local_cpu?"parent_state":"s")
-           <<",wr::Cpu& cpu_out,wr::FlatMem& fm,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run) {\n";
-        if(local_cpu)out<<"#ifdef WIN2WIN_LOCAL_FAST_CPU\nwr::LocalFastCpu local{parent_state};auto& s=local.state;\n"
-                         <<"#else\nauto& s=parent_state;\n#endif\n";
-        out<<"unsigned completed=run.completed;wr::U32 last_pc=run.last_pc;const unsigned limit=run.limit;\n"
-           <<"wr::PageSliceProgress progress{run,completed,last_pc};\n"
-           <<"wr::LiftedCodeGuard guard(m,"<<number(base)<<','<<byte_table;
+           <<",wr::Cpu& cpu_out,wr::FlatMem& fm,wr::Memory& m,std::uint64_t& budget,wr::PageSliceRun& run)"
+           <<(status_only?" noexcept":"")<<" {\n";
+        if(local_cpu) {
+            out<<"#ifdef WIN2WIN_LOCAL_FAST_CPU\n";
+            if(status_only)out<<"wr::FastCpu s(parent_state);\n";
+            else out<<"wr::LocalFastCpu local{parent_state};auto& s=local.state;\n";
+            out<<"#else\nauto& s=parent_state;\n#endif\n";
+        }
+        out<<"unsigned completed=run.completed;wr::U32 last_pc=run.last_pc;const unsigned limit=run.limit;\n";
+        if(!status_only)out<<"wr::PageSliceProgress progress{run,completed,last_pc};\n";
+        out<<"wr::LiftedCodeGuard guard(m,"<<number(base)<<','<<byte_table;
         if(proof.empty())out<<",false";
         else if(packed_guards)out<<",wr::CodeGuardRecords::contiguous,&"<<proof;
         else out<<",true,&"<<proof;
         out<<");\n";
+        if(status_only)out<<"[&]() noexcept {\n";
         if(fast_entry && !single_case && linear_resume.empty())
             out<<"if(s.eip=="<<number(*fast_entry)<<")goto "<<label_name(*fast_entry)<<";\n";
         out<<"for(;;) {\n";
@@ -1242,7 +1267,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         out<<"void compiled_step_slice(wr::Cpu&,wr::Memory&,std::uint64_t&,wr::PageSliceRun&) {}\n"
            <<"bool compiled_step(wr::Cpu&,wr::Memory&,std::uint64_t&) { return false; }\n";
     };
-    std::size_t linear_resume_functions=0;
+    std::size_t linear_resume_functions=0,status_only_slices=0;
     if(project_options.function_lift) {
 
         std::map<Address,std::vector<const PageInsn*>> fn_insns;
@@ -1256,6 +1281,14 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                 insn_owner[pi.pc]=owner;
             }
         }
+        std::set<Address> status_only_functions;
+        if(project_options.deferred_cpp_stack && !project_options.llvm_register_runs) {
+            for(const auto& [entry,insns]:fn_insns)
+                if(std::ranges::all_of(insns,[](const auto* pi) {
+                    return !pi->unsupported && !pi->needs_full_cpu && pi->supports_status_only_exit;
+                }))status_only_functions.insert(entry);
+        }
+        status_only_slices=status_only_functions.size();
         std::map<Address,std::string> fn_symbols;
         for(const auto& [entry_va,vec]:fn_insns) {
             (void)vec;
@@ -1323,8 +1356,7 @@ add_executable(recompiled_program main.cpp dispatch.cpp
         std::ostringstream fn_header;
         fn_header<<fn_header_start;
         for(const auto& [entry_va,sym]:fn_symbols) {
-            (void)entry_va;
-            emit_slice_declaration(fn_header,sym);
+            emit_slice_declaration(fn_header,sym,status_only_functions.contains(entry_va));
         }
         files["functions.hpp"]=fn_header.str();
         bool uses_indirect_cache=false;
@@ -1415,7 +1447,8 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                     src<<'\n';
                 }
                 emit_slice_open(src,sym,ea,byte_table,proof,fast_entry,single_case,
-                                project_options.fast_codegen,packed_guards,linear_resume);
+                                project_options.fast_codegen,packed_guards,linear_resume,
+                                status_only_functions.contains(ea));
                 const auto outside_slice="s.eip<"+number(ea)+" || s.eip>"+number(vec.back()->pc);
                 const SliceCases cases{byte_table,host_symbol,goto_targets,guest_cases,without_switch};
                 for(std::size_t fi=0;fi<vec.size();++fi) {
@@ -1450,12 +1483,18 @@ add_executable(recompiled_program main.cpp dispatch.cpp
                         emit_unhandled_case(src,pi,outside_slice);
                     }
                 }
-                src<<(without_switch?"}}\n":slice_epilogue);
+                if(status_only_functions.contains(ea)) {
+                    src<<(without_switch?"}\n":"default:return;\n}}\n")
+                       <<"}();\n"
+                       <<"if(completed>run.completed){run.completed=completed;run.last_pc=last_pc;}\n"
+                       <<"#ifdef WIN2WIN_LOCAL_FAST_CPU\ns.flush_to(parent_state);\n#endif\n}\n";
+                } else src<<(without_switch?"}}\n":slice_epilogue);
             }
             if(stable_fn_groups) {
                 std::ostringstream local_header;
                 local_header<<fn_header_start;
-                for(const auto callee:direct_callees)emit_slice_declaration(local_header,fn_symbols.at(callee));
+                for(const auto callee:direct_callees)
+                    emit_slice_declaration(local_header,fn_symbols.at(callee),status_only_functions.contains(callee));
                 const bool uses_llvm_memory=llvm_memory_moves!=memory_moves_before ||
                     llvm_memory_groups!=memory_groups_before;
                 const bool uses_narrow_memory=llvm_narrow_memory_moves!=narrow_moves_before ||
@@ -1916,6 +1955,8 @@ endif()
     if(project_options.function_lift && project_options.fast_codegen)
         manifest<<",\"cross_block_flag_groups\":"<<cross_block_flag_groups
                 <<",\"linear_resume_functions\":"<<linear_resume_functions;
+    if(project_options.deferred_cpp_stack)
+        manifest<<",\"status_only_slices\":"<<status_only_slices;
     if(project_options.llvm_register_runs) {
         std::ranges::sort(llvm_instruction_sites);
         const auto duplicates=std::ranges::unique(llvm_instruction_sites);

@@ -216,12 +216,12 @@ bool verify_contiguous_records(Memory& memory,U32 base,std::span<const std::uint
 } // namespace
 
 LiftedCodeGuard::LiftedCodeGuard(Memory& memory, U32 region_base, std::span<const std::uint8_t> records,
-                                 bool compact_records, CodeRegionProof* shared_proof)
+                                 bool compact_records, CodeRegionProof* shared_proof) noexcept
     : LiftedCodeGuard(memory,region_base,records,
                       compact_records?CodeGuardRecords::offsets:CodeGuardRecords::individual,shared_proof) {}
 
 LiftedCodeGuard::LiftedCodeGuard(Memory& memory,U32 region_base,std::span<const std::uint8_t> records,
-                                 CodeGuardRecords format,CodeRegionProof* shared_proof)
+                                 CodeGuardRecords format,CodeRegionProof* shared_proof) noexcept
     : memory_(memory), region_base_(region_base), records_(records), format_(format),
       fast_(memory.is_fast_page_table()), slice_epoch_(fast_ ? memory.exec_epoch() : 0u) {
     if (!fast_ || format_==CodeGuardRecords::individual || records_.empty()) return;
