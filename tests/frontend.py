@@ -2299,8 +2299,8 @@ class Frontend(unittest.TestCase):
         self.assertIn('wr::add(s,a,b,32)', first)
 
     def test_experimental_llvm_splits_register_runs_at_cpp_instructions(self):
-        # add ebx,1; adc eax,edx; rol eax,7; sbb eax,ecx; xor eax,0x10; ret.
-        image = make_pe(bytes.fromhex('83c301 11d0 c1c007 19c8 83f010 c3'))
+        # add ebx,1; adc eax,edx; bswap eax; sbb eax,ecx; xor eax,0x10; ret.
+        image = make_pe(bytes.fromhex('83c301 11d0 0fc8 19c8 83f010 c3'))
         baseline = self.path / 'llvm_no_mixed_register'
         self.invoke('project', image, baseline, '--function-lift', '--fast-codegen',
                     '--experimental-llvm-register-runs')
@@ -2312,16 +2312,33 @@ class Frontend(unittest.TestCase):
                     '--experimental-llvm-register-runs', '--experimental-llvm-mixed-register-runs')
         ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
         self.assertIn('define void @wr_llvm_run_L_401000(', ir)
-        self.assertIn('define void @wr_llvm_run_L_401008(', ir)
+        self.assertIn('define void @wr_llvm_run_L_401007(', ir)
         self.assertNotIn('define void @wr_llvm_run_L_401005(', ir)
         body = (project / 'fn_group_0.cpp').read_text(encoding='utf-8')
         group = body.split('#ifdef WIN2WIN_LLVM_REGISTER_RUNS', 1)[1].split('#else', 1)[0]
         first = group.index('wr_llvm_run_L_401000(')
-        second = group.index('wr_llvm_run_L_401008(')
-        self.assertIn('wr::shift(', group[first:second])
+        second = group.index('wr_llvm_run_L_401007(')
+        self.assertIn('(a>>24)', group[first:second])
         manifest = json.loads((project / 'manifest.json').read_bytes())
         self.assertEqual(manifest['llvm_register_runs']['instruction_sites'], 4)
         self.assertEqual(manifest['llvm_register_runs']['mixed_register_groups'], 1)
+
+    def test_experimental_llvm_lowers_immediate_rotates_into_one_group(self):
+        # rol eax,7; rcl ah,9; rcr ax,1; ror eax,32; adc edx,eax; ret.
+        image = make_pe(bytes.fromhex('c1c007 c0d409 66d1d8 c1c820 11c2 c3'))
+        project = self.path / 'llvm_rotates'
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs')
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertEqual(ir.count('define void @wr_llvm_run_'), 1)
+        self.assertIn('define void @wr_llvm_run_L_401000(', ir)
+        self.assertIn(' = shl i64 ', ir)
+        self.assertIn(' = lshr i64 ', ir)
+        self.assertFalse(any(('shl i32' in line or 'lshr i32' in line) and line.endswith(', 32')
+                             for line in ir.splitlines()))
+        stats = json.loads((project / 'manifest.json').read_bytes())['llvm_register_runs']
+        self.assertEqual(stats['instruction_sites'], 5)
+        self.assertEqual(stats['mixed_register_groups'], 0)
 
     def test_experimental_llvm_register_run_lowers_integer_multiply(self):
         # imul eax,ecx,-7; mul edx; imul ah; imul ax,cx; ret.

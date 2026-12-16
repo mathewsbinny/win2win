@@ -142,13 +142,64 @@ struct Run : RunState {
         define_flags(written,arithmetic?0u:AF);
     }
 
+    bool rotate(const lift_bit_operations::Shift& operation,const Register& reg,unsigned count) {
+        using lift_bit_operations::ShiftKind;
+        const auto width=reg.width;
+        const bool through_carry=operation.kind>=ShiftKind::carry_left;
+        const bool left=operation.kind==ShiftKind::rotate_left || operation.kind==ShiftKind::carry_left;
+        const auto ring_width=width+unsigned(through_carry);
+        const auto amount=count%ring_width;
+        if(through_carry && !amount) {
+            // A full carry cycle preserves the result and CF, but OF is undefined.
+            define_flags(0,OF);
+            return true;
+        }
+        const auto original=read(reg);
+        std::string result,carry;
+        if(through_carry) {
+            // Pack CF below the operand, then rotate the width+1-bit ring.
+            const auto wide=value("zext i32 "+original+" to i64");
+            const auto shifted=value("shl i64 "+wide+", 1");
+            const auto low=value("zext i32 "+binary("and",read_flags(),std::to_string(CF))+" to i64");
+            const auto ring=value("or i64 "+shifted+", "+low);
+            const auto left_bits=value("shl i64 "+ring+", "+std::to_string(left?amount:ring_width-amount));
+            const auto right_bits=value("lshr i64 "+ring+", "+std::to_string(left?ring_width-amount:amount));
+            const auto combined=value("or i64 "+left_bits+", "+right_bits);
+            const auto word=value("lshr i64 "+combined+", 1");
+            result=extend(value("trunc i64 "+word+" to i32"),width,false);
+            carry=binary("and",value("trunc i64 "+combined+" to i32"),"1");
+        } else {
+            result=original;
+            // Avoid an LLVM shift by the full width for an identity rotate.
+            if(amount) {
+                const auto a=binary("shl",original,std::to_string(left?amount:width-amount));
+                const auto b=binary("lshr",original,std::to_string(left?width-amount:amount));
+                result=extend(binary("or",a,b),width,false);
+            }
+            carry=left?binary("and",result,"1"):binary("lshr",result,std::to_string(width-1));
+        }
+        U32 written=CF;
+        auto bits=carry;
+        if(count==1) {
+            const auto most=binary("lshr",result,std::to_string(width-1));
+            const auto other=left?carry:
+                binary("and",binary("lshr",result,std::to_string(width-2)),"1");
+            bits=binary("or",bits,binary("shl",binary("xor",most,other),"11"));
+            written|=OF;
+        }
+        flags=binary("or",binary("and",read_flags(),std::to_string(~written)),bits);
+        define_flags(written,count==1?0u:OF);
+        return write(operation.destination,result);
+    }
+
     bool shift(const lift_bit_operations::Shift& operation) {
         using lift_bit_operations::ShiftKind;
         const auto* reg=std::get_if<Register>(&operation.destination);
         const auto* immediate=std::get_if<U32>(&operation.count);
-        if(!reg || !immediate || operation.kind>ShiftKind::arithmetic_right)return false;
+        if(!reg || !immediate)return false;
         const unsigned count=*immediate&31u;
         if(!count)return true;
+        if(operation.kind>ShiftKind::arithmetic_right)return rotate(operation,*reg,count);
         const auto width=reg->width;
         const bool left=operation.kind==ShiftKind::left;
         const bool arithmetic=operation.kind==ShiftKind::arithmetic_right;

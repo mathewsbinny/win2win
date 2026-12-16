@@ -442,6 +442,8 @@ use C++ for the instructions between them. These extra calls can cost more
 than the C++ group. The manifest counts them under `mixed_register_groups`.
 Integer multiplies include implicit AX and DX:AX or
 EDX:EAX results and the signed and unsigned overflow rules.
+Immediate register rotates, including rotate-through-carry, can stay in
+a single LLVM group with surrounding instructions.
 Segment-relative accesses use the existing C++ path.
 
 Keep MSVC-specific PGO options off for the Clang comparison. Use identical
