@@ -2298,6 +2298,21 @@ class Frontend(unittest.TestCase):
         self.assertIn('auto v=a+b;', first)
         self.assertIn('wr::add(s,a,b,32)', first)
 
+    def test_experimental_llvm_register_run_lowers_integer_multiply(self):
+        # imul eax,ecx,-7; mul edx; imul ah; imul ax,cx; ret.
+        image = make_pe(bytes.fromhex('6bc1f9 f7e2 f6ec 660fafc1 c3'))
+        project = self.path / 'llvm_integer_multiply'
+        self.invoke('project', image, project, '--function-lift', '--fast-codegen',
+                    '--experimental-llvm-register-runs')
+        ir = (project / 'llvm_register_runs.ll').read_text(encoding='utf-8')
+        self.assertIn('define void @wr_llvm_run_L_401000(', ir)
+        self.assertEqual(ir.count(' = mul i64 '), 4)
+        self.assertIn(' = zext i32 ', ir)
+        self.assertIn(' = sext i32 ', ir)
+        self.assertIn(' = lshr i64 ', ir)
+        manifest = json.loads((project / 'manifest.json').read_bytes())
+        self.assertEqual(manifest['llvm_register_runs']['instruction_sites'], 4)
+
     def test_experimental_llvm_uses_checked_stack_operations(self):
         # push esp; pop eax; pop sp; ret.
         image = make_pe(bytes.fromhex('54 58 665c c3'))

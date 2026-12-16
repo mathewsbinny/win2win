@@ -434,7 +434,10 @@ destination and flags untouched. The manifest counts these sites under
 the checked stack-memory bridge. A fault leaves ESP at its pre-instruction
 value. A successful push ends the group so the next instruction rechecks
 the executable epoch. The manifest counts these instructions under
-`stack_ops`. Segment-relative accesses use the existing C++ path.
+`stack_ops`. Register and immediate integer multiplies use LLVM in
+eligible register groups. These include the implicit AX and DX:AX or
+EDX:EAX results and the signed and unsigned overflow rules.
+Segment-relative accesses use the existing C++ path.
 
 Keep MSVC-specific PGO options off for the Clang comparison. Use identical
 unity, guard, and verification settings in the two builds.

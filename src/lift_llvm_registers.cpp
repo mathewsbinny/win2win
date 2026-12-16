@@ -262,6 +262,58 @@ struct Run : RunState {
         return true;
     }
 
+    struct Product {
+        std::string wide,low;
+    };
+
+    Product multiply_with_flags(const std::string& left,const std::string& right,
+                                unsigned width,bool signed_arithmetic) {
+        const auto widen=[&](const std::string& bits) {
+            return value(std::string(signed_arithmetic?"sext":"zext")+" i32 "+
+                         extend(bits,width,signed_arithmetic)+" to i64");
+        };
+        const auto a=widen(left);
+        const auto b=widen(right);
+        const auto product=value("mul i64 "+a+", "+b);
+        const auto low=value("trunc i64 "+product+" to i32");
+        const auto restored=widen(low);
+        const auto overflow=value("icmp ne i64 "+product+", "+restored);
+        constexpr auto written=CF|OF;
+        const auto bits=value("select i1 "+overflow+", i32 "+std::to_string(written)+", i32 0");
+        flags=binary("or",binary("and",read_flags(),std::to_string(~written)),bits);
+        define_flags(written,STATUS_FLAGS&~written);
+        return {product,low};
+    }
+
+    bool scalar_integer(const lift_scalar_integer::Operation& operation) {
+        using namespace lift_scalar_integer;
+        if(const auto* multiply=std::get_if<TruncatedMultiply>(&operation)) {
+            const auto left=read(multiply->left);
+            const auto right=read(multiply->right);
+            if(left.empty() || right.empty() ||
+               (multiply->width!=16 && multiply->width!=32))return false;
+            auto product=multiply_with_flags(left,right,multiply->width,true);
+            return write(multiply->destination,std::move(product.low));
+        }
+        if(const auto* multiply=std::get_if<ImplicitArithmetic>(&operation)) {
+            const auto width=multiply->width;
+            if(multiply->kind!=ImplicitArithmeticKind::multiply ||
+               (width!=8 && width!=16 && width!=32))return false;
+            const auto source=read(multiply->source);
+            if(source.empty())return false;
+            auto product=multiply_with_flags(read(Register{EAX,width,0}),source,width,
+                                             multiply->signed_arithmetic);
+            if(width==8)return write(Register{EAX,16,0},std::move(product.low));
+            const auto upper=value("lshr i64 "+product.wide+", "+std::to_string(width));
+            write(Register{EAX,width,0},std::move(product.low));
+            return write(Register{EDX,width,0},value("trunc i64 "+upper+" to i32"));
+        }
+        const auto* op=std::get_if<Complement>(&operation);
+        if(!op || op->atomic)return false;
+        const auto* reg=std::get_if<Register>(&op->destination);
+        return reg && write(op->destination,binary("xor",read(*reg),std::to_string(mask(op->width))));
+    }
+
     bool instruction(const lift_instruction::LoweredInstruction& operation) {
         if(operation.sse_move)return move_xmm(*operation.sse_move);
         if(operation.bit_operation) {
@@ -272,12 +324,7 @@ struct Run : RunState {
             const auto* form=std::get_if<lift_scalar_misc::Implicit>(&operation.scalar_misc->operation);
             return form && implicit(*form);
         }
-        if(operation.scalar_integer) {
-            const auto* op=std::get_if<lift_scalar_integer::Complement>(&operation.scalar_integer->operation);
-            if(!op || op->atomic)return false;
-            const auto* reg=std::get_if<Register>(&op->destination);
-            return reg && write(op->destination,binary("xor",read(*reg),std::to_string(mask(op->width))));
-        }
+        if(operation.scalar_integer)return scalar_integer(operation.scalar_integer->operation);
         if(operation.scalar_transfer) {
             if(const auto* lea=std::get_if<lift_scalar_transfer::LoadAddress>(&*operation.scalar_transfer))
                 return write(lea->destination,effective_address(lea->address));
