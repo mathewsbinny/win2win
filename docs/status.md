@@ -138,6 +138,16 @@ The return observer blocked 77 callers, and the remaining two depended
 on callees that needed the existing unwind path. This trial ended at
 feasibility.
 
+The exact-resume prototype for short branched functions matched 1,344
+authored x86 snapshots across both branch outcomes, interior entry, budget
+stops, and returns to an interior PC. The linked fixture had the same size
+with and without the prototype. A census of the 4,981,133 pinned instruction
+boundaries against the checkpoint dispatcher found 13 structurally eligible
+ranges, all in BFBC2. The 8,269-instruction compiler sample exercised none
+of them, and its instruction map, dispatch, and emitted C++ matched. Normal
+entry already uses a direct prologue path. Keep the existing exact resume
+switch for branched functions until representative evidence shows a benefit.
+
 The per-root seed trial cache reduced warm median time from 5.74 seconds to
 1.80 seconds in an authored eight-candidate batch. The combined pinned layout
 trial still runs against current inputs before publishing verified seeds.
