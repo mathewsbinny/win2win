@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+from hashlib import sha256
 import json
 from pathlib import Path
+import struct
 
 from compile_trace_profile import file_sha256, write_json_atomic
 from measure_warm_compilers import generated_inputs
@@ -14,6 +16,7 @@ CATEGORIES = ("llvm_sites", "cpp_only_sites", "unsupported_sites")
 LAYOUT_FIELDS = ("sha256", "fixed_image_base", "entry", "instructions",
                  "instruction_map_sha256", "modules", "generated_runtime_abi")
 SUFFIXES = (".cpp", ".hpp", ".h", ".ll")
+SITE_STREAM = "llvm-sites.u32le"
 
 
 def read_export(project: Path) -> tuple[dict, dict, dict, dict]:
@@ -35,6 +38,44 @@ def read_export(project: Path) -> tuple[dict, dict, dict, dict]:
     return manifest, coverage, rows, totals
 
 
+def read_site_stream(project: Path, expected_count: int, expected_hash: str) -> bytes | None:
+    stream = project / SITE_STREAM
+    try:
+        data = stream.read_bytes()
+    except FileNotFoundError:
+        return None
+    if len(data) % 4:
+        raise ValueError(f"invalid uint32 stream length in {stream}")
+    if len(data) // 4 != expected_count:
+        raise ValueError(f"LLVM site stream count does not match instruction_sites in {stream}")
+    if sha256(data).hexdigest() != expected_hash:
+        raise ValueError(f"LLVM site stream SHA-256 does not match llvm_site_sha256 in {stream}")
+    previous = -1
+    for (pc,) in struct.iter_unpack("<I", data):
+        if pc <= previous:
+            raise ValueError(f"LLVM site stream must contain sorted unique PCs in {stream}")
+        previous = pc
+    return data
+
+
+def diff_site_streams(old: bytes, new: bytes) -> dict:
+    old_pcs = (pc for (pc,) in struct.iter_unpack("<I", old))
+    new_pcs = (pc for (pc,) in struct.iter_unpack("<I", new))
+    end = 1 << 32
+    old_pc, new_pc = next(old_pcs, end), next(new_pcs, end)
+    added, removed = [], []
+    while old_pc != end or new_pc != end:
+        if old_pc < new_pc:
+            removed.append(hex(old_pc))
+            old_pc = next(old_pcs, end)
+        elif new_pc < old_pc:
+            added.append(hex(new_pc))
+            new_pc = next(new_pcs, end)
+        else:
+            old_pc, new_pc = next(old_pcs, end), next(new_pcs, end)
+    return {"added_count": len(added), "removed_count": len(removed), "added": added, "removed": removed}
+
+
 def compare(baseline: Path, candidate: Path) -> dict:
     old, old_report, old_rows, old_totals = read_export(baseline)
     new, new_report, new_rows, new_totals = read_export(candidate)
@@ -50,7 +91,12 @@ def compare(baseline: Path, candidate: Path) -> dict:
     if "dispatch.cpp" not in old_files or old_files["dispatch.cpp"] != new_files.get("dispatch.cpp"):
         raise ValueError("exports do not share the same dispatcher")
     changed = sorted(name for name in old_files.keys() & new_files.keys() if old_files[name] != new_files[name])
-    return {
+    old_sites = read_site_stream(baseline, old_totals["llvm_sites"], old_report["llvm_site_sha256"])
+    new_sites = read_site_stream(candidate, new_totals["llvm_sites"], new_report["llvm_site_sha256"])
+    if (old_sites is None) != (new_sites is None):
+        missing = baseline if old_sites is None else candidate
+        raise ValueError(f"{SITE_STREAM} must be present in both exports or neither (missing in {missing})")
+    report = {
         "schema": "win2win.llvm-backend-comparison.v1",
         "baseline": str(baseline),
         "candidate": str(candidate),
@@ -82,6 +128,10 @@ def compare(baseline: Path, candidate: Path) -> dict:
             },
         },
     }
+
+    if old_sites is not None and new_sites is not None:
+        report["exact_llvm_sites"] = diff_site_streams(old_sites, new_sites)
+    return report
 
 
 def main() -> int:

@@ -243,7 +243,8 @@ std::string llvm_backend_coverage_json(const Graph& graph,std::span<const Addres
         std::size_t llvm{},cpp_only{},unsupported{};
         std::optional<Address> first_cpp_only;
     };
-    // Address is a little-endian 32-bit word, as in the graph export.
+    // Hash the on-disk word layout used by the optional stream and graph exports.
+    static_assert(sizeof(Address)==4 && std::endian::native==std::endian::little);
     const auto llvm_site_sha256=sha256({reinterpret_cast<const std::uint8_t*>(llvm_sites.data()),
                                         llvm_sites.size_bytes()});
     std::map<ZydisMnemonic,Counts> by_mnemonic;
@@ -413,6 +414,8 @@ void emit_project(const Image& image,const Graph& graph,const std::filesystem::p
         throw std::runtime_error("--experimental-deferred-cpp-stack requires --function-lift and --fast-codegen");
     if(project_options.shared_retirement_tails && (!project_options.function_lift || !project_options.fast_codegen))
         throw std::runtime_error("--experimental-shared-retirement-tails requires --function-lift and --fast-codegen");
+    if(project_options.llvm_coverage_pcs && !project_options.llvm_register_runs)
+        throw std::runtime_error("--llvm-coverage-pcs requires --experimental-llvm-register-runs");
     if(project_options.llvm_exact_aliases && !project_options.llvm_register_runs)
         throw std::runtime_error("--experimental-llvm-exact-aliases requires --experimental-llvm-register-runs");
     if(project_options.llvm_fold_defined_null && !project_options.llvm_register_runs)
@@ -2443,6 +2446,11 @@ endif()
         llvm_instruction_sites.erase(duplicates.begin(),duplicates.end());
         files["llvm-backend-coverage.json"]=llvm_backend_coverage_json(
             graph,llvm_instruction_sites,unsupported_llvm_project_sites);
+        if(project_options.llvm_coverage_pcs) {
+            const auto sites=std::as_bytes(std::span(llvm_instruction_sites));
+            files["llvm-sites.u32le"]=sites.empty()?std::string{}:
+                std::string(reinterpret_cast<const char*>(sites.data()),sites.size());
+        }
         manifest<<",\"llvm_register_runs\":{\"straight_groups\":"<<llvm_straight_groups
                 <<",\"mixed_register_groups\":"<<llvm_mixed_register_groups
                 <<",\"branch_groups\":"<<llvm_branch_groups;

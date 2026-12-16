@@ -506,8 +506,12 @@ static emission, while runtime dispatch and behavior require separate checks.
 Compare two LLVM-enabled exports of the same image and instruction map
 with `tools/compare_llvm_coverage.py`. It checks dispatcher identity and
 reports mnemonic counts, LLVM group totals, changed files and emitted
-byte differences. The site digests identify the LLVM membership in
-each export.
+byte differences. Add `--llvm-coverage-pcs` to both project exports to
+write `llvm-sites.u32le`, a sorted list of unique guest virtual addresses
+as little-endian 32-bit words. The comparison validates both lists
+against their coverage counts and digests and reports exact added and
+removed LLVM addresses. It can also compare older exports that both
+omit the list.
 
 ```powershell
 python -B tools/compare_llvm_coverage.py --baseline path/to/base --candidate path/to/next --out path/to/llvm-comparison.json

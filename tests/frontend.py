@@ -3202,7 +3202,18 @@ class Frontend(unittest.TestCase):
         original_module = updated.read_bytes()
         coverage = project / 'llvm-backend-coverage.json'
         original_coverage = coverage.read_bytes()
-        self.invoke('project', image, project, *base, llvm, '--refresh-project', '--seed', '0x405000')
+        sites = project / 'llvm-sites.u32le'
+        self.assertFalse(sites.exists())
+        export_sites = '--llvm-coverage-pcs'
+        self.invoke('project', image, project, *base, llvm, export_sites, '--refresh-project')
+        original_sites = struct.pack('<4I', 0x401000, 0x401005, 0x421000, 0x421005)
+        self.assertEqual(sites.read_bytes(), original_sites)
+        self.assertEqual(coverage.read_bytes(), original_coverage)
+        self.invoke('project', image, project, *base, llvm, export_sites, '--refresh-project', '--seed', '0x405000')
+        expected_sites = struct.pack('<6I', 0x401000, 0x401005, 0x405000, 0x405005, 0x421000, 0x421005)
+        self.assertEqual(sites.read_bytes(), expected_sites)
+        self.assertEqual(json.loads(coverage.read_bytes())['llvm_site_sha256'],
+                         hashlib.sha256(expected_sites).hexdigest())
         self.assertEqual(json.loads(coverage.read_bytes())['admitted_sites'],
                          json.loads(original_coverage)['admitted_sites'] + 3)
         self.assertIn('define void @wr_llvm_run_L_405000', updated.read_text(encoding='utf-8'))
@@ -3212,6 +3223,7 @@ class Frontend(unittest.TestCase):
         self.invoke('project', image, project, *base, llvm, '--refresh-project')
         self.assertEqual(updated.read_bytes(), original_module)
         self.assertEqual(coverage.read_bytes(), original_coverage)
+        self.assertFalse(sites.exists())
         self.assertEqual([(path.read_bytes(), path.stat().st_mtime_ns) for path in artifacts], original)
         self.invoke('project', image, project, *base, '--refresh-project')
         self.assertFalse(artifacts[0].exists())

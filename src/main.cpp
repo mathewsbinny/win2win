@@ -494,6 +494,10 @@ int main(int argc,char** argv) {
                 if(command!="project")throw std::runtime_error("--experimental-llvm-register-runs requires project");
                 project_options.llvm_register_runs=true;continue;
             }
+            if(arg=="--llvm-coverage-pcs"){
+                if(command!="project")throw std::runtime_error("--llvm-coverage-pcs requires project");
+                project_options.llvm_coverage_pcs=true;continue;
+            }
             if(arg=="--experimental-llvm-exact-aliases"){
                 if(command!="project")throw std::runtime_error("--experimental-llvm-exact-aliases requires project");
                 project_options.llvm_exact_aliases=true;continue;
