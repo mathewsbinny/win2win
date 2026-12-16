@@ -511,6 +511,15 @@ fixture grew by 1,024 bytes with diagnostic flag tracking enabled and
 512 bytes with it disabled. The full graph pins and all 22 Verification
 Mode tests passed.
 
+A matched Clang and LLD build measured the cumulative BSWAP, register
+transfer, and SUB/DEC branch changes against the earlier unpack build.
+The pinned sample moved 106 sites from C++ into LLVM. The linked PE grew
+from 23,972,352 to 23,977,472 bytes, with 4,496 more virtual `.text`
+bytes and the same unwind record count. Both warm builds used the same
+runtime and precompiled header, rebuilt 11 C++ unity and 11 LLVM
+objects, and linked once at six jobs. One warm pair took 108.68 and
+108.39 seconds. The 111.56-second cache rebase was timed separately.
+
 Enabling shared retirement tails together with register terminal Jcc
 reuses the original branch's successor and retirement code at 890 sites.
 Generated C++ shrank by 8,924 bytes on the pinned sample. All 121 LLVM
