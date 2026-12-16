@@ -48,7 +48,12 @@ The batch report groups isolated trials by the exact sets of unliftable
 boundaries and newly open indirect sites. The four archived RTTI candidates
 share one such set. The per-root records preserve their different losses,
 including one forwarded callback edge lost only by `0x011460f0`. All four
-trials remain rejected.
+trials remain rejected. A fresh layout-preserving control with only the
+5,058 baseline seeds added no boundaries, switch pairs, or open sites
+and preserved every pinned boundary, root, and edge. It reproduced
+none of the 585 unliftable boundaries or 313 open sites shared by the
+four archived trials. The seed batch can repeat this comparison with
+`--audit-layout-control` and record exact per-root address differences.
 
 ### Dispatch
 

@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 import audit_trace_edges
 import compile_frida_trace as compiler
-from verify_trace_batch import summarize_vtable_trials
+from verify_trace_batch import compare_frontier, frontier_addresses, summarize_vtable_trials
 
 
 def pe32(base: int = 0x400000, size: int = 0x4000) -> bytes:
@@ -25,6 +25,18 @@ def pe32(base: int = 0x400000, size: int = 0x4000) -> bytes:
 
 
 class FridaTraceTests(unittest.TestCase):
+    def test_layout_control_compares_addresses_instead_of_counts(self):
+        ambient = frontier_addresses({'unliftable_new_boundaries': [0x401010, 0x401020],
+                                      'new_open_sites': [0x401030]})
+        trial = frontier_addresses({'unliftable_new_boundaries': [0x401020, 0x401040],
+                                     'new_open_sites': [0x401050]})
+        self.assertEqual(compare_frontier(ambient, trial), {
+            'unliftable_new_boundaries': {'shared_count': 1, 'control_only': [0x401010],
+                                         'trial_only': [0x401040]},
+            'new_open_sites': {'shared_count': 0, 'control_only': [0x401030],
+                               'trial_only': [0x401050]},
+        })
+
     def test_vtable_trial_summary_groups_exact_downstream_frontiers(self):
         def result(root, unliftable, new_open, edge_kinds, accepted=False):
             return {'root': root, 'report': {

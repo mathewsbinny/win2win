@@ -169,6 +169,14 @@ With `--limit`, a passing subset is still written to `verified-seeds.txt`.
 If the limit leaves any candidates untried, the batch reports
 `partially_verified` and exits with status 3.
 
+Add `--audit-layout-control` to a trace or vtable batch to run the same
+pinned, layout-preserving scan with the baseline seeds alone. The batch
+records the control receipt hash and compares the exact unliftable
+boundary and newly open indirect-site addresses for every isolated
+trial. Shared addresses reproduce without the additional root. Addresses
+unique to a trial identify a difference worth investigating. The
+comparison does not trace a path to the address or change seed admission.
+
 ## Compare observed API returns by scenario segment
 
 Record sequence bounds on both runs for each independently observed transition

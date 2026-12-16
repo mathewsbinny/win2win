@@ -61,7 +61,8 @@ def trial_args(image: Path, modules: list[Path], graph: Path, out: Path,
 
 def verify_candidates(tool: Path, image: Path, out: Path, args: list[str],
                       manifest: dict, graph_hashes: dict[str, str], candidates: list[int], limit: int | None,
-                      cache: IsolationCache | None, conflict_probes: int = 0) -> tuple[dict, int, list[dict]]:
+                      cache: IsolationCache | None, conflict_probes: int = 0,
+                      audit_layout_control: bool = False) -> tuple[dict, int, list[dict]]:
     selected = candidates[:limit]
     input_sha = manifest['images'][0]['sha256']
     baseline_sha = graph_digest(graph_hashes)
@@ -89,19 +90,33 @@ def verify_candidates(tool: Path, image: Path, out: Path, args: list[str],
                 or baseline.get('baseline_graph_sha256') != baseline_sha):
             raise ValueError('baseline check did not establish a match')
 
-    def verify_combination(name: str, proposed: Path, roots: list[int]) -> bool:
-        write_addresses(proposed, roots)
-        result, status = stage(name, 'win2win.indirect-batch.v1', '--trial-seed-file', str(proposed))
-        if not matches_batch(result, input_sha, baseline_sha, baseline_roots.union(roots)):
+    def check_trial_receipt(name: str, result: dict, status: int, roots: set[int]) -> None:
+        if not matches_batch(result, input_sha, baseline_sha, roots):
             raise ValueError(f'{name} does not match the pinned image, graph, layout mode, or requested roots')
         if result['accepted'] is not (status == 0):
             raise ValueError(f'{name} disagrees with the verifier exit status')
+
+    def verify_combination(name: str, proposed: Path, roots: list[int]) -> bool:
+        write_addresses(proposed, roots)
+        result, status = stage(name, 'win2win.indirect-batch.v1', '--trial-seed-file', str(proposed))
+        check_trial_receipt(name, result, status, baseline_roots.union(roots))
         return status == 0
+
+    control = None
+    if audit_layout_control:
+        report_name = 'layout-control.json'
+        ambient, status = stage('layout-control', 'win2win.indirect-batch.v1')
+        check_trial_receipt('layout-control', ambient, status, baseline_roots)
+        control = {'report': report_name, 'report_sha256': file_sha256(out / report_name),
+                   'accepted': ambient['accepted'], 'address_sets': frontier_addresses(ambient)}
 
     report = {'selected': selected, 'deferred': candidates[len(selected):],
               'isolated_rejections': [], 'verified_seeds': []}
     if not selected:
-        check_baseline()
+        if control is None:
+            check_baseline()
+        else:
+            report['layout_control'] = control | {'isolated_trial_deltas': []}
         report['status'] = 'no_candidates'
         return report, 0, []
 
@@ -167,9 +182,18 @@ def verify_candidates(tool: Path, image: Path, out: Path, args: list[str],
                         held = sorted(passing_omissions)
                         conflict_report['held_roots'] = held
                         accepted = remainder
-    elif not pending:
+    elif not pending and control is None:
         # Warm rejected entries still need a native check of this pinned baseline.
         check_baseline()
+
+    if control is not None:
+        report['layout_control'] = control | {
+            'isolated_trial_deltas': [
+                {'root': row['root'], 'address_deltas': compare_frontier(
+                    control['address_sets'], frontier_addresses(row['report']))}
+                for row in results
+            ],
+        }
 
     if cache:
         cache.finish(fresh)
@@ -184,7 +208,8 @@ def verify_candidates(tool: Path, image: Path, out: Path, args: list[str],
 
 def verify_batch(tool: Path, image: Path, modules: list[Path], trace: dict,
                  graph: Path, out: Path, limit: int | None,
-                 cache_dir: Path | None = None, conflict_probes: int = 0) -> tuple[dict, int]:
+                 cache_dir: Path | None = None, conflict_probes: int = 0,
+                 audit_layout_control: bool = False) -> tuple[dict, int]:
     trace_audit = audit(trace, graph)
     if set(trace_audit['graph_sha256']) != set(GRAPH_FILES):
         raise ValueError('pinned baseline must have all six graph files')
@@ -196,34 +221,51 @@ def verify_batch(tool: Path, image: Path, modules: list[Path], trace: dict,
     cache = (IsolationCache(cache_dir, tool, [image, *modules], graph, trace_audit['graph_sha256'],
                             manifest, addresses) if cache_dir and candidates else None)
     outcome, status, _ = verify_candidates(tool, image, out, args, manifest, trace_audit['graph_sha256'],
-                                           candidates, limit, cache, conflict_probes)
+                                           candidates, limit, cache, conflict_probes, audit_layout_control)
     return ({'schema': 'win2win.trace-seed-batch.v1', 'graph_sha256': trace_audit['graph_sha256'],
              'edge_summary': trace_audit['summary'], 'target_count': len(trace_audit['targets']),
              'unrecorded_source_kinds': trace_audit['unrecorded_source_kinds']} | outcome, status)
 
 
-def summarize_vtable_trials(trials: list[dict]) -> dict:
-    """Summarize evidence from checked trials without changing their decisions."""
-    def address(value: object) -> bool:
-        return type(value) is int and 0 <= value <= 0xffffffff
+def is_address(value: object) -> bool:
+    return type(value) is int and 0 <= value <= 0xffffffff
 
-    def addresses(report: dict, name: str) -> list[int]:
+
+def frontier_addresses(report: dict) -> dict[str, list[int]]:
+    result = {}
+    for name in ('unliftable_new_boundaries', 'new_open_sites'):
         values = report.get(name)
-        if not isinstance(values, list) or any(not address(value) for value in values):
+        if not isinstance(values, list) or any(not is_address(value) for value in values):
             raise ValueError(f'{name} must contain numeric uint32 addresses')
         if len(values) != len(set(values)):
             raise ValueError(f'{name} contains duplicate addresses')
-        return sorted(values)
+        result[name] = sorted(values)
+    return result
 
+
+def compare_frontier(control: dict[str, list[int]], trial: dict[str, list[int]]) -> dict:
+    result = {}
+    for name, addresses in control.items():
+        ambient = set(addresses)
+        observed = set(trial[name])
+        result[name] = {'shared_count': len(ambient & observed),
+                        'control_only': sorted(ambient - observed),
+                        'trial_only': sorted(observed - ambient)}
+    return result
+
+
+def summarize_vtable_trials(trials: list[dict]) -> dict:
+    """Summarize evidence from checked trials without changing their decisions."""
     summaries = {}
     frontiers = {}
     for trial in trials:
         root = trial.get('root')
-        if not address(root) or root in summaries:
+        if not is_address(root) or root in summaries:
             raise ValueError('trial evidence requires distinct numeric uint32 roots')
         report = trial['report']
-        unliftable = addresses(report, 'unliftable_new_boundaries')
-        new_open = addresses(report, 'new_open_sites')
+        frontier = frontier_addresses(report)
+        unliftable = frontier['unliftable_new_boundaries']
+        new_open = frontier['new_open_sites']
         losses = report.get('lost_edge_details')
         lost_count = report.get('lost_edges')
         if (not isinstance(losses, list) or type(lost_count) is not int or
@@ -267,7 +309,8 @@ def summarize_vtable_trials(trials: list[dict]) -> dict:
 
 def verify_vtable_batch(tool: Path, image: Path, modules: list[Path], vtable_audit: dict,
                         graph: Path, out: Path, limit: int | None,
-                        cache_dir: Path | None = None, conflict_probes: int = 0) -> tuple[dict, int]:
+                        cache_dir: Path | None = None, conflict_probes: int = 0,
+                        audit_layout_control: bool = False) -> tuple[dict, int]:
     if vtable_audit.get('schema') != 'win2win.relocated-vtable-audit.v1':
         raise ValueError('unsupported vtable audit schema')
     image_sha = file_sha256(image)
@@ -336,7 +379,7 @@ def verify_vtable_batch(tool: Path, image: Path, modules: list[Path], vtable_aud
     cache = (IsolationCache(cache_dir, tool, [image, *modules], graph, graph_hashes, manifest, indexed)
              if cache_dir and candidates else None)
     outcome, status, trials = verify_candidates(tool, image, out, args, manifest, graph_hashes,
-                                                candidates, limit, cache, conflict_probes)
+                                                candidates, limit, cache, conflict_probes, audit_layout_control)
     isolated = {row['root']: row['report'] for row in trials}
     verified = set(outcome['verified_seeds'])
     held = set(outcome.get('combined_conflicts', {}).get('held_roots', []))
@@ -376,6 +419,8 @@ def main() -> int:
     source.add_argument('--vtable-audit', type=Path)
     parser.add_argument('--module', type=Path, action='append', default=[])
     parser.add_argument('--limit', type=int)
+    parser.add_argument('--audit-layout-control', action='store_true',
+                        help='repeat the pinned layout scan with no new seeds and compare exact frontier addresses')
     parser.add_argument('--cache-dir', type=Path, help='reuse pinned isolated trial results')
     parser.add_argument('--combined-conflict-probes', type=int, default=0,
                         help='maximum extra native trials to isolate conflicts in an otherwise rejected batch')
@@ -389,11 +434,12 @@ def main() -> int:
         if args.vtable_audit:
             report, status = verify_vtable_batch(tool, args.image, args.module, read_json(args.vtable_audit),
                                                  args.graph, args.out, args.limit, args.cache_dir,
-                                                 args.combined_conflict_probes)
+                                                 args.combined_conflict_probes, args.audit_layout_control)
         else:
             trace = read_json(args.trace) if args.trace else compile_traces(args.image, args.frida_input)
             report, status = verify_batch(tool, args.image, args.module, trace, args.graph, args.out,
-                                          args.limit, args.cache_dir, args.combined_conflict_probes)
+                                          args.limit, args.cache_dir, args.combined_conflict_probes,
+                                          args.audit_layout_control)
         write_json_atomic(args.out / 'batch.json', report)
     except (OSError, ValueError, KeyError, TypeError, struct.error) as error:
         print(f'verify_trace_batch: {error}', file=sys.stderr)

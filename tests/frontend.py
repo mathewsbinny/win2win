@@ -422,6 +422,18 @@ class Frontend(unittest.TestCase):
         self.assertTrue((fully_warm / 'combined.log').is_file())
         self.assertFalse((fully_warm / 'isolation.log').exists())
 
+        with_control, control_batch = cached_batch('cache-warm-with-layout-control', '--audit-layout-control')
+        control = control_batch['layout_control']
+        self.assertTrue(control['accepted'])
+        self.assertEqual(control_batch['verified_seeds'], batch['verified_seeds'])
+        self.assertEqual(control_batch['isolated_rejections'], batch['isolated_rejections'])
+        self.assertEqual(control['address_sets'], {'unliftable_new_boundaries': [], 'new_open_sites': []})
+        self.assertEqual([row['root'] for row in control['isolated_trial_deltas']], [0x401011, 0x401040])
+        control_report = with_control / control['report']
+        self.assertEqual(control['report_sha256'], hashlib.sha256(control_report.read_bytes()).hexdigest())
+        control_command = json.loads((with_control / 'layout-control.log').read_text().splitlines()[0])
+        self.assertNotIn('--trial-seed-file', control_command)
+
         receipt, = cache_dir.glob('*/00401040.json')
         altered = json.loads(receipt.read_bytes())
         altered['trial']['report']['accepted'] = False
