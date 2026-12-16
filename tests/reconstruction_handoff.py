@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -92,7 +93,26 @@ def write_summary(out, summary):
     (out / "handoff.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 
 
-def verify_producer_only(tool, out):
+def publish_fixture(out, original, bundle, revision, pcs, functions, summary):
+    artifact = out / "portable"
+    artifact.mkdir()
+    shutil.copyfile(original, artifact / "fixture.exe")
+    shutil.copytree(bundle, artifact / "bundle")
+    receipt = {
+        "schema": "win2win.reconstruction-fixture.v1",
+        "producer_revision": revision,
+        "image_sha256": summary["image_sha256"],
+        "bundle_manifest_sha256": summary["bundle_sha256"],
+        "instruction_boundaries": pcs,
+        "indexed_entries": functions,
+    }
+    path = artifact / "receipt.json"
+    path.write_bytes((json.dumps(receipt, indent=2) + "\n").encode("utf-8"))
+    print(f"Portable fixture producer revision: {revision}")
+    print(f"Portable fixture receipt SHA-256: {digest(path)}")
+
+
+def verify_producer_only(tool, out, revision):
     out.mkdir(parents=True, exist_ok=False)
     original = out / "fixture.exe"
     # call 0x401010; ret. The direct callee returns zero.
@@ -103,7 +123,9 @@ def verify_producer_only(tool, out):
     functions = [row["preferred_va"] for row in load(index)["functions"]]
     if pcs != [0x401000, 0x401005, 0x401010, 0x401012] or functions != [0x401000, 0x401010]:
         raise ValueError("producer did not recover the authored fixture boundaries and entries")
-    _, _, summary = verify_producer(original, index, graph, out)
+    bundle, _, summary = verify_producer(original, index, graph, out)
+    if revision is not None:
+        publish_fixture(out, original, bundle, revision, pcs, functions, summary)
     write_summary(out, summary | {"producer_only": True, "fixture_indexed_entries": len(functions),
                                   "fixture_instruction_boundaries": len(pcs)})
     print(f"Reconstruction producer packaged {len(functions)} indexed entries and six graph files")
@@ -142,11 +164,16 @@ if __name__ == "__main__":
     parser.add_argument("--rebuilt", type=Path)
     parser.add_argument("--consumer-tools", type=Path, default=ROOT / "tools/source-reconstruction")
     parser.add_argument("--producer-only", action="store_true")
+    parser.add_argument("--producer-revision", help="full source commit SHA for the portable authored fixture")
     args = parser.parse_args()
+    if args.producer_revision is not None and (
+        not args.producer_only or not re.fullmatch(r"[0-9a-f]{40}", args.producer_revision)
+    ):
+        parser.error("--producer-revision requires --producer-only and a 40-character lowercase commit SHA")
     if args.producer_only:
         if args.original or args.rebuilt:
             parser.error("--producer-only supplies its own authored image")
-        verify_producer_only(args.tool, args.out)
+        verify_producer_only(args.tool, args.out, args.producer_revision)
     else:
         if not args.original or not args.rebuilt:
             parser.error("--original and --rebuilt are required for reconstruction compatibility")

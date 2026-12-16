@@ -67,6 +67,24 @@ This check uses the host analyzer and Python to build the index, export the
 graph, and verify the package. The Win32 compatibility workflow separately
 compares the graphs of original and rebuilt fixtures and runs the consumer.
 
+Core Windows CI also passes `--producer-revision` with the full source
+commit SHA. This publishes the authored PE32 sample, verified handoff
+bundle, and `receipt.json` under the `win32-reconstruction-fixture`
+artifact. The producer step logs the revision and the receipt SHA-256.
+Use those values from the expected run when checking the artifact in the
+standalone checkout:
+
+```sh
+python -B tests/portable_handoff.py --artifact path/to/extracted-artifact \
+  --producer-revision FULL_COMMIT_SHA --receipt-sha256 RECEIPT_SHA256 \
+  --out build/portable-handoff-accounting
+```
+
+The receipt binds the revision, fixture, and handoff manifest to the
+expected run. This upload contains only the authored fixture and its
+evidence. Game images and their evidence continue through the separate
+local handoff.
+
 ## Account for indexed entries against a pinned graph
 
 Run the full pin comparison workflow from [Quick start](quick-start.md#verify-a-full-pinned-graph),
