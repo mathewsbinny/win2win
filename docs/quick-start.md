@@ -414,6 +414,21 @@ or `--comparison clang-os` to compare Clang's usual mode with exact LLVM
 `-O2` or the generated size option. Each build warms its matching
 precompiled header before the timed runs.
 
+To qualify both linked runners on an authored fixture, pass the PE32 used to
+generate the project. The image hash must match the project manifest. Pass
+extra runner arguments individually.
+
+```powershell
+python -B tools/measure_warm_compilers.py --project path/to/generated --win2win-source . --out path/to/new-scratch --fixture path/to/fixture.exe --fixture-arg=--budget --fixture-arg=10000
+```
+
+The fixture runs after timing in separate temporary run roots. Both runners
+must exit successfully with identical guest stdout and runtime work counters,
+a matching instruction map, and zero interpreter fallback. For a fixture
+that writes a guest file, pass `--fixture-output result.bin` to enable writes
+and compare that file. The qualification receipt records commands and
+fingerprints, with raw stdout, stderr, and runtime reports retained per run.
+
 For an independent register-state experiment, configure a fast function-lift
 build with `-DWIN2WIN_LOCAL_FAST_CPU=ON`. This isolates the generated
 function's integer state from guest memory pointers and synchronizes it on

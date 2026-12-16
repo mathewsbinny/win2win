@@ -96,6 +96,72 @@ def tool_path(name: str) -> str:
     return Path(path).resolve().as_posix()
 
 
+def qualify_fixture(out: Path, runners: dict[str, Path], image: Path, image_sha256: str,
+                    instruction_map_sha256: str, args: list[str], expected_output: Path | None) -> Path:
+    receipt_path = out / "fixture-qualification.json"
+    runs = {}
+    observations = {}
+    for label, runner in runners.items():
+        run_dir = out / f"{label}-fixture"
+        root = run_dir / "root"
+        root.mkdir(parents=True)
+        report = run_dir / "report.json"
+        stdout = run_dir / "stdout.bin"
+        stderr = run_dir / "stderr.bin"
+        command = [str(runner), str(image), "--quiet-report", "--full-exit-code", "--report", str(report),
+                   "--root", str(root), "--offline", *args]
+        if expected_output is not None:
+            command.append("--allow-write")
+        run = {"argv": command, "cwd": str(root), "runner_sha256": file_sha256(runner),
+               "stdout": str(stdout), "stderr": str(stderr), "report": str(report)}
+        runs[label] = run
+        try:
+            with stdout.open("wb") as output, stderr.open("wb") as errors:
+                status = subprocess.run(command, cwd=root, stdout=output, stderr=errors, timeout=60).returncode
+            run["exit_code"] = status
+            if status != 0:
+                raise ValueError(f"unexpected runner exit code {status}")
+            runtime = json.loads(report.read_bytes())
+            if (not isinstance(runtime, dict) or runtime.get("schema") != "win2win.process.v1"
+                    or runtime.get("input_sha256") != image_sha256
+                    or runtime.get("instruction_map_sha256") != instruction_map_sha256):
+                raise ValueError("runner report does not match the expected image and instruction map")
+            if runtime.get("exited") is not True or type(runtime.get("exit_code")) is not int or runtime["exit_code"] != 0:
+                raise ValueError("runner report does not show a successful fixture exit")
+            counters = {key: runtime.get(key) for key in (
+                "guest_instructions", "native_instructions", "fallback_interpreted_instructions", "api_calls")}
+            if (any(type(value) is not int or value < 0 for value in counters.values())
+                    or not counters["native_instructions"] or counters["fallback_interpreted_instructions"]
+                    or counters["native_instructions"] != counters["guest_instructions"]):
+                raise ValueError("runner did not report translated fixture work without interpreter fallback")
+            observation = {"stdout_sha256": file_sha256(stdout), "counters": counters}
+            if expected_output is not None:
+                guest_output = (root / expected_output).resolve(strict=True)
+                if not guest_output.is_relative_to(root) or not guest_output.is_file():
+                    raise ValueError("expected a fixture output file under the run root")
+                observation["guest_output_sha256"] = file_sha256(guest_output)
+                run["guest_output"] = str(guest_output)
+            observations[label] = observation
+            run["observations"] = observation
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            run["error"] = str(error)
+        if report.is_file():
+            run["report_sha256"] = file_sha256(report)
+
+    unchanged = image.is_file() and file_sha256(image) == image_sha256
+    expected = next(iter(observations.values()), None)
+    passed = unchanged and len(observations) == len(runners) and all(
+        observation == expected for observation in observations.values())
+    write_json_atomic(receipt_path, {
+        "schema": "win2win.warm-compiler-fixture.v1", "passed": passed, "image": str(image),
+        "image_sha256": image_sha256, "input_unchanged": unchanged,
+        "instruction_map_sha256": instruction_map_sha256, "runs": runs,
+    })
+    if not passed:
+        raise ValueError(f"compiled fixture qualification failed. See {receipt_path}")
+    return receipt_path
+
+
 def measure(args):
     project = args.project.resolve(strict=True)
     source = args.win2win_source.resolve(strict=True)
@@ -105,6 +171,11 @@ def measure(args):
     manifest = json.loads((project / "manifest.json").read_bytes())
     if not isinstance(manifest.get("instructions"), int) or manifest["instructions"] < 1:
         raise ValueError("expected an instruction count in the generated manifest")
+
+    fixture = args.fixture.resolve(strict=True) if args.fixture else None
+    fixture_sha256 = file_sha256(fixture) if fixture else None
+    if fixture and manifest.get("sha256") != fixture_sha256:
+        raise ValueError("fixture image differs from the generated project input")
 
     cmake, ninja = (tool_path(name) for name in (args.cmake, args.ninja))
     clang = ("Clang", "lld-link.exe", tool_path(args.clang_cl))
@@ -200,13 +271,19 @@ def measure(args):
         results[label] = result
     if generated_inputs(project) != before:
         raise ValueError("generated project inputs changed during verification")
-    write_json_atomic(out / "comparison.json", {
+    comparison = {
         "schema": "win2win.warm-compiler-comparison.v1", "project": str(project), "jobs": args.jobs,
         "comparison": args.comparison,
         "instruction_sites": manifest["instructions"], "instruction_map_sha256": manifest["instruction_map_sha256"],
         "settings": settings, "generated_source_sha256": before, "generated_object_sources": expected_units,
         "results": results,
-    })
+    }
+    if fixture:
+        runners = {label: build[4] for label, build in builds.items()}
+        receipt = qualify_fixture(out, runners, fixture, fixture_sha256, manifest["instruction_map_sha256"],
+                                  args.fixture_arg, args.fixture_output)
+        comparison["fixture_qualification"] = {"receipt": receipt.name, "sha256": file_sha256(receipt)}
+    write_json_atomic(out / "comparison.json", comparison)
     return out / "comparison.json"
 
 
@@ -225,7 +302,20 @@ def main():
     parser.add_argument("--unity", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--unity-batch-size", type=int, default=16)
     parser.add_argument("--track-defined-flags", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--fixture", type=Path, help="authored PE32 input to qualify both linked runners")
+    parser.add_argument("--fixture-arg", action="append", default=[], help="additional runner argument, repeatable")
+    parser.add_argument("--fixture-output", type=Path, help="relative guest output file to compare")
     args = parser.parse_args()
+    if not args.fixture and (args.fixture_arg or args.fixture_output):
+        parser.error("--fixture-arg and --fixture-output require --fixture")
+    if args.fixture_output and (args.fixture_output == Path(".") or args.fixture_output.anchor
+                                or ".." in args.fixture_output.parts
+                                or any(":" in part for part in args.fixture_output.parts)):
+        parser.error("--fixture-output must be a relative guest file path")
+    reserved = {"--root", "--report", "--quiet-report", "--offline", "--allow-write", "--full-exit-code",
+                "--fallback-interpreter"}
+    if any(arg.split("=", 1)[0] in reserved for arg in args.fixture_arg):
+        parser.error("fixture arguments cannot override qualification options")
     if args.jobs < 1 or args.repetitions < 2 or args.unity_batch_size < 0:
         parser.error("use positive jobs, at least two repetitions, and a nonnegative unity batch size")
     try:
