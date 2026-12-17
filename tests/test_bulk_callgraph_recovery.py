@@ -291,10 +291,48 @@ def build_synthetic_callgraph_pe32() -> tuple[bytes, dict[str, int]]:
     code += b"\xc3"
     func_specs.append(("call_ctor_sse_passthrough", bytes(code)))
 
-    # 27: other (leaf function: xor eax, eax ; ret)
+    # 27: atomic_refcount_release (Frostbite smart-pointer Release: lock xadd [eax+0x20], -1)
+    #   mov eax, [ecx] ; test eax, eax ; je done ; lea ecx, [eax+0x20] ; or edx, -1 ;
+    #   lock xadd [ecx], edx ; jne done ; push eax ; call callee4 ; add esp, 4 ; done: ret
+    va = slot_va(27)
+    code = bytearray(b"\x8b\x01\x85\xc0")
+    je_pos = len(code)
+    code += b"\x74\x00"
+    code += b"\x8d\x48\x20\x83\xca\xff\xf0\x0f\xc1\x11"
+    jne_pos = len(code)
+    code += b"\x75\x00"
+    code += b"\x50"
+    code += b"\xe8" + _rel32(va + len(code), callee4_va)
+    code += b"\x83\xc4\x04"
+    done_pos = len(code)
+    code[je_pos + 1] = done_pos - (je_pos + 2)
+    code[jne_pos + 1] = done_pos - (jne_pos + 2)
+    code += b"\xc3"
+    func_specs.append(("atomic_refcount_release", bytes(code)))
+
+    # 28: ptr_deref_call (arg0 pointer read/write + neg dl; sbb edx, edx + fld1 + call)
+    #   mov eax, [esp+4] ; mov dl, byte ptr [eax+4] ; neg dl ; sbb edx, edx ;
+    #   mov dword ptr [eax+8], edx ; fld1 ; push ecx ; fstp dword ptr [esp] ;
+    #   call callee1 ; add esp, 4 ; ret 4
+    va = slot_va(28)
+    code = bytearray(b"\x8b\x44\x24\x04\x8a\x50\x04\xf6\xda\x1b\xd2\x89\x50\x08\xd9\xe8\x51\xd9\x1c\x24")
+    code += b"\xe8" + _rel32(va + len(code), callee1_va)
+    code += b"\x83\xc4\x04\xc2\x04\x00"
+    func_specs.append(("ptr_deref_call", bytes(code)))
+
+    # 29: call_ctor_init_fields with rep stosd + movaps zero-init
+    #   push edi ; mov edi, ecx ; xor eax, eax ; mov ecx, 4 ; rep stosd ;
+    #   xorps xmm0, xmm0 ; movups [edi], xmm0 ; call callee0 ; pop edi ; ret
+    va = slot_va(29)
+    code = bytearray(b"\x57\x8b\xf9\x31\xc0\xb9\x04\x00\x00\x00\xf3\xab\x0f\x57\xc0\x0f\x11\x07")
+    code += b"\xe8" + _rel32(va + len(code), callee0_va)
+    code += b"\x5f\xc3"
+    func_specs.append(("call_ctor_rep_stosd_movups", bytes(code)))
+
+    # 30: other (leaf function: xor eax, eax ; ret)
     func_specs.append(("other_leaf", b"\x31\xc0\xc3"))
 
-    # 28: other (rdtsc ; ret)
+    # 31: other (rdtsc ; ret)
     func_specs.append(("other_rdtsc", b"\x0f\x31\xc3"))
 
     func_vas: dict[str, int] = {}
@@ -383,7 +421,7 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
             self.assertEqual(census["schema"], "win2win.callgraph-census.v1")
             self.assertEqual(census["image_sha256"], sha256(pe_bytes).hexdigest())
             self.assertEqual(census["already_recovered"], 0)
-            self.assertEqual(census["auto_emittable_functions"], 27)
+            self.assertEqual(census["auto_emittable_functions"], 30)
 
             fc = census["family_counts"]
             self.assertEqual(fc["tail_jmp_direct"], 1)
@@ -396,6 +434,8 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
             self.assertEqual(fc["vcall_forward"], 1)
             self.assertEqual(fc["vcall_member_forward"], 1)
             self.assertEqual(fc["call_vcall_sequence"], 1)
+            self.assertEqual(fc["atomic_refcount_release"], 1)
+            self.assertEqual(fc["ptr_deref_call"], 1)
             self.assertEqual(fc["scalar_deleting_dtor"], 1)
             self.assertEqual(fc["static_singleton_init"], 1)
             self.assertEqual(fc["guarded_array_dtor"], 1)
@@ -403,7 +443,7 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
             self.assertEqual(fc["call_with_const_arg"], 1)
             self.assertEqual(fc["call_global_this"], 1)
             self.assertEqual(fc["call_ctor_set_vtable"], 2)
-            self.assertEqual(fc["call_ctor_init_fields"], 1)
+            self.assertEqual(fc["call_ctor_init_fields"], 2)
             self.assertEqual(fc["call_and_return_const"], 1)
             self.assertEqual(fc["guarded_null_call"], 1)
             self.assertEqual(fc["call_pair_sequence"], 2)
@@ -431,7 +471,7 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
                 exclude_ranges=[(func_vas["call_single_forward"], func_vas["call_single_forward"] + 1)],
             )
             self.assertEqual(census_ex["already_recovered"], 2)
-            self.assertEqual(census_ex["auto_emittable_functions"], 25)
+            self.assertEqual(census_ex["auto_emittable_functions"], 28)
 
     def test_sharding_emit_emulate_and_classify_widths(self) -> None:
         pe_bytes, _func_vas = build_synthetic_callgraph_pe32()
@@ -495,7 +535,7 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
             width_report = classify_widths.classify_files([prof_full / "synth_cg_full.hpp"])
             self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
             self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
-            self.assertEqual(width_report["summary"]["function_count"], 27)
+            self.assertEqual(width_report["summary"]["function_count"], 30)
 
 
 if __name__ == "__main__":
