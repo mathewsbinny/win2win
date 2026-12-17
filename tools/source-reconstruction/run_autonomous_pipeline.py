@@ -10,7 +10,7 @@ Runs in a single unattended invocation from checked-in declarative profiles:
              both MSVC x86 (`vcvars32.bat`) and MSVC x64 (`vcvars64.bat`).
   Stage 2:   Runs automated Clang AST x64 widening (`widen_x64.py`) and native
              AMD64 PE32+ parity verification (`verify_native_x64_profile.py`)
-             across all 20 recovered BFBC2 modules.
+             across all 23 recovered BFBC2 modules.
   Stage 3:   Compiles and runs a matched Win32 x86 (`/O2`) vs widened native
              Win64 x64 (`/O2`) performance benchmark on real recovered BFBC2
              functions, verifying bit-exact checksum parity and measuring

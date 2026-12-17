@@ -1,6 +1,6 @@
 """Stage S5 end-to-end native x64 compilation and 1:1 behavioral parity verifier.
 
-Widens ALL 20 recovered BFBC2 C++ profiles
+Widens ALL 23 recovered BFBC2 C++ profiles
 (`thread_handle_table`, `startup_slots_01405b6c`, `startup_slot_01405b70`,
 `startup_slots_01405b74`, `startup_slots_01405b80`, `startup_slots_01405b8c`,
 `startup_slots_01405b9c`, `startup_slots_01405bb4`, `startup_bulk_auto`,
@@ -8,13 +8,14 @@ Widens ALL 20 recovered BFBC2 C++ profiles
 `startup_bulk_typeinfo_4arg_0`, `startup_bulk_typeinfo_4arg_1`,
 `startup_bulk_typeinfo_4arg_2`, `startup_bulk_typeinfo_4arg_3`,
 `startup_bulk_ctors`, `rtti_bulk_methods`, `havok_core_classes`,
-`engine_bulk_leaves_0`) with `widen_x64.py`, guards x86-only layout assertions
+`engine_bulk_leaves_0`, `frostbite_core_rtti`, `engine_bulk_leaves_1`,
+`engine_bulk_leaves_2`) with `widen_x64.py`, guards x86-only layout assertions
 and shared struct definitions in the staged / widened output copies (leaving
 Phase 1 profile sources untouched), lowers x86-only inline x87 asm fallbacks
-to `<cmath>`, compiles all 20 widened modules together with a native Win64
+to `<cmath>`, compiles all 23 widened modules together with a native Win64
 parity driver into a real AMD64 PE32+ executable (`native_x64_parity.exe`),
 verifies the PE header with `pefile` (`Machine == 0x8664`, `Magic == 0x20B`),
-and executes N fresh native x64 runs verifying behavioral parity across all 20
+and executes N fresh native x64 runs verifying behavioral parity across all 23
 recovered modules and real Win64
 `InitializeCriticalSection`/`DeleteCriticalSection` and `TlsAlloc`/`TlsFree`.
 """
@@ -244,6 +245,47 @@ TARGET_MODULES: tuple[dict[str, Any], ...] = (
         ],
         "fixed_wire_structs": ["EngineBulkLeaves0Object"],
     },
+    {
+        "module": "frostbite_core_rtti",
+        "sources": [
+            PROFILES_DIR / "frostbite_core_rtti" / "frostbite_core_rtti.hpp",
+            PROFILES_DIR / "frostbite_core_rtti" / "frostbite_core_rtti.cpp",
+        ],
+        "fixed_wire_structs": [
+            "FrostbiteRttiVec3",
+            "FrostbiteRttiPosRecord32",
+            "FrostbiteRttiGraphVertex32",
+            "FrostbiteRttiNavGraph32",
+            "FrostbiteRttiEdgeRef32",
+            "FrostbiteRttiObject32",
+            "FrostbiteRttiSphereConstraint32",
+            "FrostbiteRttiBaseService32",
+            "FrostbiteRttiVarRestorerU8_32",
+            "FrostbiteRttiUdgAlts32",
+            "FrostbiteRttiPathObjectEdgeConfig32",
+            "FrostbiteRttiAABox32",
+            "FrostbiteRttiPathObjectGraphConfig32",
+            "FrostbiteRttiMapBuilder32",
+            "FrostbiteRttiMpdBFolder32",
+            "FrostbiteRttiCacheCell32",
+        ],
+    },
+    {
+        "module": "engine_bulk_leaves_1",
+        "sources": [
+            PROFILES_DIR / "engine_bulk_leaves_1" / "engine_bulk_leaves_1.hpp",
+            PROFILES_DIR / "engine_bulk_leaves_1" / "engine_bulk_leaves_1.cpp",
+        ],
+        "fixed_wire_structs": ["EngineBulkLeaves1Object"],
+    },
+    {
+        "module": "engine_bulk_leaves_2",
+        "sources": [
+            PROFILES_DIR / "engine_bulk_leaves_2" / "engine_bulk_leaves_2.hpp",
+            PROFILES_DIR / "engine_bulk_leaves_2" / "engine_bulk_leaves_2.cpp",
+        ],
+        "fixed_wire_structs": ["EngineBulkLeaves2Object"],
+    },
 )
 
 PARITY_DRIVER_SOURCE = r"""#include <cmath>
@@ -277,6 +319,9 @@ PARITY_DRIVER_SOURCE = r"""#include <cmath>
 #include "rtti_bulk_methods.hpp"
 #include "havok_core_classes.hpp"
 #include "engine_bulk_leaves_0.hpp"
+#include "frostbite_core_rtti.hpp"
+#include "engine_bulk_leaves_1.hpp"
+#include "engine_bulk_leaves_2.hpp"
 
 using namespace win2win::recovered;
 
@@ -2283,6 +2328,379 @@ bool check_engine_bulk_leaves_0() {
             obj.words[782u] == 0x87654321u);
 }
 
+// ---------------------------------------------------------------------------
+// Module 21: frostbite_core_rtti (16 Kaim AI & NavMesh RTTI classes / 29 methods)
+// ---------------------------------------------------------------------------
+
+struct FrostbiteRttiMock {
+    FrostbiteRttiNavGraph32 graph_with_costs{};
+    FrostbiteRttiNavGraph32 graph_no_costs{};
+    FrostbiteRttiGraphVertex32 vertices[3] = {};
+    std::uint32_t edge_starts[2] = {0u, 1u};
+    std::uint32_t edge_ends[2] = {1u, 2u};
+    float edge_costs[2] = {12.5f, 99.0f};
+
+    std::uint32_t udg_lvl0[2] = {0x6100u, 0x6104u};
+    std::uint32_t udg_lvl1[2] = {0x6200u, 0x6204u};
+    std::uint32_t udg_lvl2[2] = {0x6300u, 0x6304u};
+    std::uint32_t udg_lvl3[3] = {11u, 22u, 33u};
+
+    std::uint32_t folder_children[2] = {0x7001u, 0x7002u};
+    std::uint8_t restored_target = 0xAAu;
+
+    int free_calls = 0;
+    void* last_freed = nullptr;
+    int folder_dispatch_calls = 0;
+    std::uint32_t folder_dispatch_sum = 0u;
+    int cell_dtor_calls = 0;
+    std::uint32_t last_cell_payload = 0u;
+};
+
+FrostbiteRttiMock g_fb_rtti;
+
+void fb_kaim_free(void* obj) {
+    ++g_fb_rtti.free_calls;
+    g_fb_rtti.last_freed = obj;
+}
+
+const FrostbiteRttiNavGraph32* fb_resolve_graph(std::uint32_t va) {
+    if (va == 0x5001u) {
+        return &g_fb_rtti.graph_with_costs;
+    }
+    if (va == 0x5002u) {
+        return &g_fb_rtti.graph_no_costs;
+    }
+    return nullptr;
+}
+
+const FrostbiteRttiGraphVertex32* fb_resolve_vertices(std::uint32_t va) {
+    return (va == 0x5100u) ? g_fb_rtti.vertices : nullptr;
+}
+
+const std::uint32_t* fb_resolve_u32_table(std::uint32_t va) {
+    switch (va) {
+        case 0x5200u: return g_fb_rtti.edge_starts;
+        case 0x5204u: return g_fb_rtti.edge_ends;
+        case 0x6000u: return g_fb_rtti.udg_lvl0;
+        case 0x6104u: return g_fb_rtti.udg_lvl1;
+        case 0x6200u: return g_fb_rtti.udg_lvl2;
+        case 0x6304u: return g_fb_rtti.udg_lvl3;
+        case 0x7000u: return g_fb_rtti.folder_children;
+        default: return nullptr;
+    }
+}
+
+const float* fb_resolve_f32_table(std::uint32_t va) {
+    return (va == 0x5300u) ? g_fb_rtti.edge_costs : nullptr;
+}
+
+const char* fb_resolve_cstr(std::uint32_t va) {
+    if (va == 0x8001u) {
+        return "_InternalNavService";
+    }
+    if (va == 0x8002u) {
+        return "PublicPathService";
+    }
+    return "";
+}
+
+std::uint8_t* fb_resolve_u8_mut(std::uint32_t va) {
+    return (va == 0x9001u) ? &g_fb_rtti.restored_target : nullptr;
+}
+
+void fb_dispatch_folder_child(std::uint32_t child_va, std::uint32_t arg0, std::uint32_t arg1) {
+    ++g_fb_rtti.folder_dispatch_calls;
+    g_fb_rtti.folder_dispatch_sum += child_va + arg0 + arg1;
+}
+
+void fb_dispatch_cell_payload_dtor(std::uint32_t payload_va, std::uint32_t delete_flags) {
+    if (delete_flags == 1u) {
+        ++g_fb_rtti.cell_dtor_calls;
+        g_fb_rtti.last_cell_payload = payload_va;
+    }
+}
+
+bool check_frostbite_core_rtti() {
+    g_fb_rtti = FrostbiteRttiMock{};
+    g_fb_rtti.vertices[0].pos = {0.0f, 0.0f, 0.0f};
+    g_fb_rtti.vertices[1].pos = {3.0f, 4.0f, 0.0f};
+    g_fb_rtti.vertices[2].pos = {3.0f, 4.0f, 12.0f};
+
+    g_fb_rtti.graph_with_costs.vertices_va = 0x5100u;
+    g_fb_rtti.graph_with_costs.edge_start_va = 0x5200u;
+    g_fb_rtti.graph_with_costs.edge_end_va = 0x5204u;
+    g_fb_rtti.graph_with_costs.edge_costs_va = 0x5300u;
+
+    g_fb_rtti.graph_no_costs = g_fb_rtti.graph_with_costs;
+    g_fb_rtti.graph_no_costs.edge_costs_va = 0u;
+
+    FrostbiteRttiRuntimeOps ops{};
+    ops.kaim_free = &fb_kaim_free;
+    ops.resolve_graph = &fb_resolve_graph;
+    ops.resolve_vertices = &fb_resolve_vertices;
+    ops.resolve_u32_table = &fb_resolve_u32_table;
+    ops.resolve_f32_table = &fb_resolve_f32_table;
+    ops.resolve_cstr = &fb_resolve_cstr;
+    ops.resolve_u8_mut = &fb_resolve_u8_mut;
+    ops.dispatch_folder_child = &fb_dispatch_folder_child;
+    ops.dispatch_cell_payload_dtor = &fb_dispatch_cell_payload_dtor;
+
+    // 1. Kaim::CHeuristicEuclidianDistance (forward / reverse SSE _mm_sqrt_ss)
+    FrostbiteRttiObject32 heur{kFrostbiteRttiHeuristicEuclidianVtableVa};
+    FrostbiteRttiPosRecord32 p0{0u, {1.0f, 2.0f, 3.0f}};
+    FrostbiteRttiPosRecord32 p1{0u, {4.0f, 6.0f, 15.0f}}; // dx=3, dy=4, dz=12 => dist=13.0
+    float fwd_cost = 0.0f;
+    float rev_cost = 0.0f;
+    if (!recovered_kaim_heuristic_euclidian_cost_forward(&heur, 0u, &p0, &p1, &fwd_cost) ||
+        !recovered_kaim_heuristic_euclidian_cost_reverse(&heur, 0u, &p0, &p1, &rev_cost) ||
+        !approx_eq(fwd_cost, 13.0f) || !approx_eq(rev_cost, 13.0f)) {
+        return false;
+    }
+
+    // 2. Kaim::CConstraintShortestPath (direct + graph edge cost with/without table)
+    FrostbiteRttiObject32 sp{kFrostbiteRttiConstraintShortestPathVtableVa};
+    float direct_cost = 0.0f;
+    if (!recovered_kaim_constraint_shortest_path_cost_direct(&sp, 0u, &p0, &p1, &direct_cost) ||
+        !approx_eq(direct_cost, 13.0f)) {
+        return false;
+    }
+    FrostbiteRttiEdgeRef32 edge_with_table{0u, 0x5001u};
+    FrostbiteRttiEdgeRef32 edge_no_table{0u, 0x5002u};
+    float edge_cost_a = 0.0f;
+    float edge_cost_b = 0.0f;
+    if (!recovered_kaim_constraint_shortest_path_edge_cost(&sp, 0u, &edge_with_table, &edge_cost_a, &ops) ||
+        !approx_eq(edge_cost_a, 12.5f) ||
+        !recovered_kaim_constraint_shortest_path_edge_cost(&sp, 0u, &edge_no_table, &edge_cost_b, &ops) ||
+        !approx_eq(edge_cost_b, 5.0f)) {
+        return false;
+    }
+
+    // 3. Kaim::CSphereConstraint & CMySphereConstraint
+    FrostbiteRttiSphereConstraint32 sphere{};
+    sphere.vtable_va = kFrostbiteRttiMySphereConstraintVtableVa;
+    sphere.center = {0.0f, 0.0f, 0.0f};
+    sphere.radius = 6.0f;
+    sphere.excluded_edge_va = 0x4444u;
+    float sph_cost = 0.0f;
+    // vertex[1] is at dist 5 <= 6 (accepted), vertex[2] is at dist 13 > 6 (rejected)
+    if (!recovered_kaim_sphere_constraint_edge_cost(&sphere, 0u, &edge_no_table, &sph_cost, &ops) ||
+        !approx_eq(sph_cost, 5.0f)) {
+        return false;
+    }
+    FrostbiteRttiEdgeRef32 edge_far{1u, 0x5002u};
+    if (recovered_kaim_sphere_constraint_edge_cost(&sphere, 0u, &edge_far, &sph_cost, &ops)) {
+        return false;
+    }
+    if (recovered_kaim_my_sphere_constraint_edge_cost(&sphere, 0u, 0x4444u, &edge_no_table, &sph_cost, &ops)) {
+        return false;
+    }
+    FrostbiteRttiPosRecord32 p_near{0u, {3.0f, 4.0f, 0.0f}};
+    if (!recovered_kaim_my_sphere_constraint_cost_direct(&sphere, 0u, &p0, &p_near, &sph_cost) ||
+        recovered_kaim_my_sphere_constraint_cost_direct(&sphere, 0u, &p0, &p1, &sph_cost)) {
+        return false;
+    }
+
+    // 4. Kaim::CUdgAlts 4D jagged table lookup
+    FrostbiteRttiUdgAlts32 udg{};
+    udg.vtable_va = kFrostbiteRttiUdgAltsVtableVa;
+    udg.alt_counts_va = 0x6000u;
+    if (recovered_kaim_udg_alts_get_count(&udg, 1u, 0u, 1u, 2u, &ops) != 33u) {
+        return false;
+    }
+
+    // 5. Kaim::CPathObjectEdgeConfig & CPathObjectGraphConfig resets
+    FrostbiteRttiPathObjectEdgeConfig32 edge_cfg{};
+    edge_cfg.vtable_va = kFrostbiteRttiPathObjectEdgeConfigVtableVa;
+    edge_cfg.bounds[0] = 1.0f;
+    edge_cfg.flag_1c = 1u;
+    edge_cfg.flag_1d = 1u;
+    edge_cfg.flag_1e = 1u;
+    recovered_kaim_path_object_edge_config_scalar_dtor(&edge_cfg, 1u, &ops);
+    if (edge_cfg.vtable_va != kFrostbiteRttiCObjectVtableVa ||
+        edge_cfg.bounds[0] != kFrostbiteRttiFltMax ||
+        edge_cfg.bounds[5] != kFrostbiteRttiFltMax ||
+        edge_cfg.flag_1c != 0u || edge_cfg.flag_1d != 0u || edge_cfg.flag_1e != 0u ||
+        g_fb_rtti.free_calls != 1 || g_fb_rtti.last_freed != &edge_cfg) {
+        return false;
+    }
+
+    FrostbiteRttiPathObjectGraphConfig32 graph_cfg{};
+    graph_cfg.enabled_flag = 1u;
+    graph_cfg.counter_104 = 99u;
+    graph_cfg.counter_114 = 77u;
+    const FrostbiteRttiVec3 def_vec{-1.0f, -2.0f, -3.0f};
+    recovered_kaim_path_object_graph_config_reset(&graph_cfg, &def_vec);
+    if (graph_cfg.enabled_flag != 0u || graph_cfg.counter_104 != 0u || graph_cfg.counter_114 != 0u ||
+        graph_cfg.bounds_box.min_pt.x != -1.0f || graph_cfg.bounds_box.max_pt.z != -3.0f ||
+        graph_cfg.flag_130 != 1u || graph_cfg.flag_131 != 1u || graph_cfg.flag_132 != 1u) {
+        return false;
+    }
+
+    // 6. Kaim::CMapBuilder mode flag dispatch
+    FrostbiteRttiMapBuilder32 builder{};
+    builder.mode0_flag = 0x11u;
+    builder.mode1_flag = 0x22u;
+    builder.mode_default_flag = 0x33u;
+    builder.build_mode = 0u;
+    if (recovered_kaim_map_builder_get_mode_flag(&builder) != 0x11u) {
+        return false;
+    }
+    builder.build_mode = 1u;
+    if (recovered_kaim_map_builder_get_mode_flag(&builder) != 0x22u) {
+        return false;
+    }
+    builder.build_mode = 5u;
+    if (recovered_kaim_map_builder_get_mode_flag(&builder) != 0x33u) {
+        return false;
+    }
+
+    // 7. Kaim::CVarRestorer<uint8_t>
+    FrostbiteRttiVarRestorerU8_32 restorer{};
+    restorer.vtable_va = kFrostbiteRttiVarRestorerU8VtableVa;
+    restorer.target_va = 0x9001u;
+    restorer.saved_value = 0x5Cu;
+    recovered_kaim_var_restorer_u8_scalar_dtor(&restorer, 1u, &ops);
+    if (g_fb_rtti.restored_target != 0x5Cu ||
+        restorer.vtable_va != kFrostbiteRttiCObjectVtableVa ||
+        g_fb_rtti.free_calls != 2) {
+        return false;
+    }
+
+    // 8. Kaim::CBaseService
+    FrostbiteRttiBaseService32 svc_self{};
+    FrostbiteRttiBaseService32 svc_int{};
+    FrostbiteRttiBaseService32 svc_pub{};
+    svc_int.name_va = 0x8001u;
+    svc_pub.name_va = 0x8002u;
+    if (!recovered_kaim_base_service_is_internal(&svc_self, &svc_int, &ops) ||
+        recovered_kaim_base_service_is_internal(&svc_self, &svc_pub, &ops) ||
+        recovered_kaim_base_service_is_internal(&svc_self, nullptr, &ops)) {
+        return false;
+    }
+
+    // 9. Kaim::CMpdBFolder foreach dispatch & ICacheCell release
+    FrostbiteRttiMpdBFolder32 folder{};
+    folder.children_va = 0x7000u;
+    folder.child_count = 2u;
+    recovered_kaim_mpdb_folder_foreach_dispatch(&folder, 10u, 20u, &ops);
+    FrostbiteRttiCacheCell32 cell{kFrostbiteRttiCacheCellL0VtableVa, 0u, 0x8888u, 1u, {}};
+    recovered_kaim_cache_cell_l0_release(&cell, &ops);
+    return (g_fb_rtti.folder_dispatch_calls == 2 &&
+            g_fb_rtti.folder_dispatch_sum == (0x7001u + 0x7002u + 60u) &&
+            g_fb_rtti.cell_dtor_calls == 1 &&
+            g_fb_rtti.last_cell_payload == 0x8888u);
+}
+
+// ---------------------------------------------------------------------------
+// Modules 22 & 23: engine_bulk_leaves_1 & engine_bulk_leaves_2 (1000 functions)
+// ---------------------------------------------------------------------------
+
+bool check_engine_bulk_leaves_1_and_2() {
+    // --- engine_bulk_leaves_1 ---
+    EngineBulkLeaves1Object obj1{};
+    std::memset(&obj1, 0, sizeof(obj1));
+    obj1.words[0u] = 0x11223344u;
+    obj1.words[3u] = 0xAABBCC00u;
+    obj1.words[17u] = 0x00005E00u;
+    obj1.words[22u] = 0u;
+    obj1.words[136u] = 0x1000u;
+    obj1.words[137u] = 0x1140u; // diff = 0x140 = 320, 320 >> 5 = 10
+
+    // init_this_fields_ret_this
+    if (bulk_leaf_0040bc10(&obj1, 0xCAFEBABEu, 0x77u) != &obj1 ||
+        obj1.words[0u] != 0u || obj1.words[1u] != 0u ||
+        obj1.words[2u] != 0xCAFEBABEu || obj1.words[3u] != 0xAABBCC77u) {
+        return false;
+    }
+
+    // chain_this_ptr_field_u32 & chain_this_ptr_field_u8 (64-bit pointer chain!)
+    obj1.words[0u] = 0xDEADBEEFu;
+    EngineBulkLeaves1ChainHost host1{};
+    std::memset(&host1, 0, sizeof(host1));
+    host1.ptrs[0u] = &obj1;
+    host1.ptrs[4u] = &obj1;
+    if (bulk_leaf_0043cf90(&host1) != 0xDEADBEEFu ||
+        bulk_leaf_00534440(&host1) != 0x5Eu) {
+        return false;
+    }
+
+    // set_this_field_f32
+    bulk_leaf_005343b0(&obj1, 0x3F800000u);
+    if (obj1.words[72u] != 0x3F800000u) {
+        return false;
+    }
+
+    // cmp_this_field_bool
+    if (bulk_leaf_0042d570(&obj1) != 0u) {
+        return false;
+    }
+    obj1.words[22u] = 1u;
+    if (bulk_leaf_0042d570(&obj1) != 1u) {
+        return false;
+    }
+
+    // return_this_field_diff_shr
+    if (bulk_leaf_004c4410(&obj1) != 10u) {
+        return false;
+    }
+
+    // set_global_u32 & set_global_u8
+    std::uint32_t g1_u32 = 0u;
+    std::uint8_t g1_u8 = 0u;
+    bulk_leaf_004bcfd0(&g1_u32, 0x13579BDFu);
+    bulk_leaf_0042c7a0(&g1_u8, 0xABu);
+    if (g1_u32 != 0x13579BDFu || g1_u8 != 0xABu) {
+        return false;
+    }
+
+    // --- engine_bulk_leaves_2 ---
+    EngineBulkLeaves2Object obj2{};
+    std::memset(&obj2, 0, sizeof(obj2));
+    obj2.words[1u] = 0x0000BEEFu;
+    obj2.words[7u] = 0x87654321u;
+    obj2.words[270u] = 0x000000C3u;
+
+    // init_this_fields_ret_this
+    if (bulk_leaf_00cd2160(&obj2, 0xFEEDFACEu) != &obj2 ||
+        obj2.words[0u] != 0x0148e6b8u ||
+        obj2.words[1u] != 0x0001BEEFu ||
+        obj2.words[2u] != 0xFEEDFACEu) {
+        return false;
+    }
+
+    // chain_this_ptr_field_u32 & chain_this_ptr_field_u8 (64-bit pointer chain!)
+    EngineBulkLeaves2ChainHost host2{};
+    std::memset(&host2, 0, sizeof(host2));
+    host2.ptrs[268u] = &obj2;
+    host2.ptrs[1u] = &obj2;
+    if (bulk_leaf_00e749b0(&host2) != 0x87654321u ||
+        bulk_leaf_00e70030(&host2) != 0xC3u) {
+        return false;
+    }
+
+    // set_this_field_f32
+    bulk_leaf_00f7c340(&obj2, 0x40490FDBu);
+    if (obj2.words[35u] != 0x40490FDBu) {
+        return false;
+    }
+
+    // cmp_this_field_bool
+    if (bulk_leaf_00dc6c50(&obj2) != 0u) {
+        return false;
+    }
+    obj2.words[8u] = 42u;
+    if (bulk_leaf_00dc6c50(&obj2) != 1u) {
+        return false;
+    }
+
+    // set_global_u32 & set_global_u8
+    std::uint32_t g2_u32 = 0u;
+    std::uint8_t g2_u8 = 0u;
+    bulk_leaf_00e312c0(&g2_u32, 0x2468ACE0u);
+    bulk_leaf_00fc4e30(&g2_u8, 0x5Au);
+    return (g2_u32 == 0x2468ACE0u && g2_u8 == 0x5Au);
+}
+
 } // namespace
 
 int main() {
@@ -2306,11 +2724,14 @@ int main() {
     const bool ok_rtti_bulk = check_rtti_bulk_methods();
     const bool ok_havok_core = check_havok_core_classes();
     const bool ok_engine_leaves = check_engine_bulk_leaves_0();
+    const bool ok_frostbite_rtti = check_frostbite_core_rtti();
+    const bool ok_engine_leaves_1_2 = check_engine_bulk_leaves_1_and_2();
     const bool all_ok = is_64bit && ok_tht && ok_tls_atomic && ok_sincos && ok_vtable &&
                         ok_single_mgr && ok_timer && ok_atl_vec4 && ok_locks_ht &&
                         ok_type_cls && ok_pod_stream && ok_bulk_auto &&
                         ok_bulk_cs && ok_bulk_typeinfo && ok_havok_mopp && ok_bulk_ti4 &&
-                        ok_bulk_ctors && ok_rtti_bulk && ok_havok_core && ok_engine_leaves;
+                        ok_bulk_ctors && ok_rtti_bulk && ok_havok_core && ok_engine_leaves &&
+                        ok_frostbite_rtti && ok_engine_leaves_1_2;
 
     std::printf(
         "{\"is_64bit\":%s,\"thread_handle_table\":%s,\"tls_and_atomic\":%s,"
@@ -2322,6 +2743,7 @@ int main() {
         "\"havok_mopp_assembler\":%s,\"startup_bulk_typeinfo_4arg\":%s,"
         "\"startup_bulk_ctors\":%s,\"rtti_bulk_methods\":%s,"
         "\"havok_core_classes\":%s,\"engine_bulk_leaves_0\":%s,"
+        "\"frostbite_core_rtti\":%s,\"engine_bulk_leaves_1_and_2\":%s,"
         "\"all_passed\":%s,"
         "\"win64_cs_init\":%d,\"win64_cs_delete\":%d,"
         "\"win64_tls_alloc\":%d,\"win64_tls_free\":%d}\n",
@@ -2345,6 +2767,8 @@ int main() {
         ok_rtti_bulk ? "true" : "false",
         ok_havok_core ? "true" : "false",
         ok_engine_leaves ? "true" : "false",
+        ok_frostbite_rtti ? "true" : "false",
+        ok_engine_leaves_1_2 ? "true" : "false",
         all_ok ? "true" : "false",
         g_rt.cs_init_calls,
         g_rt.cs_delete_calls,
@@ -2961,7 +3385,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Stage S5 native x64 widening, compilation, PE32+ verification, "
-            "and multi-launch behavioral parity verifier across all 20 BFBC2 profiles."
+            "and multi-launch behavioral parity verifier across all 23 BFBC2 profiles."
         )
     )
     parser.add_argument(

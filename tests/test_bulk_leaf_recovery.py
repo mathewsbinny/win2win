@@ -27,8 +27,8 @@ def build_synthetic_leaf_pe32() -> tuple[bytes, list[int]]:
     file_align = 0x200
     data_va = image_base + 0x2000  # 0x00402000 (.data)
 
-    # 39 target functions at 0x20-byte intervals starting at RVA 0x1200 (VA 0x00401200):
-    # Covers every single auto-emittable family (all 30) + EBP-frame normalization + `other`.
+    # 70 target functions at 0x28-byte intervals starting at RVA 0x1200 (VA 0x00401200):
+    # Covers every single auto-emittable family (all 59) + EBP-frame normalization + `other`.
     funcs_code: list[bytes] = [
         b"\xc2\x08\x00",                                      # 00: ret 8 (nop_ret)
         b"\x31\xc0\xc3",                                      # 01: xor eax, eax ; ret (return_zero, 32-bit)
@@ -51,7 +51,7 @@ def build_synthetic_leaf_pe32() -> tuple[bytes, list[int]]:
         b"\x83\x69\x10\x03\xc3",                              # 18: sub dword ptr [ecx+0x10], 3 ; ret (inc_dec_this_field_u32, -3)
         b"\x8b\x44\x24\x04\x8b\x40\x0c\xc3",                  # 19: mov eax,[esp+4]; mov eax,[eax+0xc]; ret (return_arg0_field_u32)
         b"\xa1" + struct.pack("<I", data_va + 0x10) + b"\xc3",# 20: mov eax, [0x00402010] ; ret (return_global_u32)
-        # Wave 2A new families:
+        # Wave 2A families:
         b"\xa0" + struct.pack("<I", data_va + 0x15) + b"\xc3",# 21: mov al, [0x00402015] ; ret (return_global_u8)
         b"\x8a\x41\x05\xc0\xe8\x02\x24\x03\xc3",              # 22: mov al,[ecx+5]; shr al,2; and al,3; ret (return_this_bitfield_u8)
         b"\x8b\x44\x24\x08\xc2\x08\x00",                      # 23: mov eax,[esp+8]; ret 8 (return_arg_u32)
@@ -70,23 +70,54 @@ def build_synthetic_leaf_pe32() -> tuple[bytes, list[int]]:
         b"\x8a\x44\x24\x04\xa2" + struct.pack("<I", data_va + 0x25) + b"\xc2\x04\x00",  # 36: set_global_u8
         b"\xc7\x05" + struct.pack("<II", data_va + 0x28, 0x11223344) + b"\xc3",         # 37: set_global_const_u32
         b"\xc6\x05" + struct.pack("<IB", data_va + 0x2D, 0x7F) + b"\xc3",               # 38: set_global_const_u8
-        b"\x53\x31\xc0\x5b\xc3",                              # 39: push ebx; xor eax,eax; pop ebx; ret (other)
+        # Wave 3 families:
+        b"\x8a\x41\x05\x24\x03\xc3",                          # 39: return_this_field_and_u8
+        b"\x8b\x44\x24\x04\x8a\x40\x05\xc3",                  # 40: return_arg0_field_u8
+        b"\x8b\x41\x04\x85\xc0\x0f\x95\xc0\xc3",              # 41: test_this_field_bool
+        b"\x80\x79\x05\x00\x75\x03\x30\xc0\xc3\xb0\x01\xc3",  # 42: branch_cmp_return_u8
+        b"\x8b\x4c\x24\x04\x66\x8b\x41\x06\xc3",              # 43: return_arg0_field_u16
+        b"\x8b\x41\x04\x83\xe0\x07\xc3",                      # 44: return_this_field_and_u32
+        b"\x8b\x41\x08\x83\xc0\x10\xc3",                      # 45: return_this_field_add_imm
+        b"\x8b\x41\x08\x2b\x41\x04\xc3",                      # 46: return_this_field_diff
+        b"\x8b\x51\x08\x2b\x51\x04\xb8\xab\xaa\xaa\x2a\xf7\xea\xc1\xfa\x01\x89\xd0\xc1\xe8\x1f\x01\xd0\xc3",  # 47: return_this_field_diff_div
+        b"\x8b\x44\x24\x04\x8b\x49\x04\x8d\x04\x81\xc2\x04\x00",  # 48: return_this_indexed_ptr
+        b"\x8b\x41\x04\x31\xd2\x3b\x41\x08\x0f\x95\xc2\x88\xd0\xc3",  # 49: cmp_this_two_fields_bool
+        b"\x8b\x41\x04\x03\x41\x08\x83\xf0\x55\xc3",          # 50: return_pure_expr_u32
+        b"\x83\x79\x04\x00\x74\x04\x8b\x41\x08\xc3\x31\xc0\xc3",  # 51: branch_cmp_return_u32
+        b"\x8b\x41\x04\x8b\x48\x08\x8b\x41\x0c\xc3",          # 52: chain2_this_ptr_field_u32
+        b"\x8b\x41\x04\x8b\x40\x08\x0f\xb6\x40\x05\xc3",      # 53: chain2_this_ptr_field_u8
+        b"\x8b\x41\x04\x85\xc0\x74\x04\x8b\x40\x08\xc3\x31\xc0\xc3",  # 54: null_check_chain_u32
+        b"\x8b\x41\x04\x8b\x51\x08\x39\xd0\x8b\x49\x0c\x75\x09\x83\xe9\x04\x8b\x09\x8d\x41\x10\xc3\x83\xc0\xfc\xc3",  # 55: eastl_deque_prev_ptr
+        b"\x8a\x44\x24\x04\x88\x41\x05\xc2\x04\x00",          # 56: set_this_field_u8
+        b"\x66\x8b\x44\x24\x04\x66\x89\x41\x06\xc2\x04\x00",  # 57: set_this_field_u16
+        b"\x83\x49\x04\x08\xc3",                              # 58: bitop_this_field_const
+        b"\x8b\x44\x24\x04\x01\x41\x04\xc2\x04\x00",          # 59: add_this_field_u32
+        b"\x8b\x41\x04\x8b\x54\x24\x04\x89\x50\x08\xc2\x04\x00",  # 60: chain_this_ptr_set_u32
+        b"\x8b\x41\x04\xf3\x0f\x10\x44\x24\x04\xf3\x0f\x11\x40\x08\xc2\x04\x00",  # 61: chain_this_ptr_set_f32
+        b"\x8b\x4c\x24\x04\x8b\x11\x8b\x44\x24\x08\x89\x10\xc7\x40\x04\x09\x00\x00\x00\xc2\x08\x00",  # 62: init_arg1_fields
+        b"\x8b\x44\x24\x04\x8b\x4c\x24\x08\x39\xc8\x74\x11\x8b\x54\x24\x0c\x56\x8b\x32\x89\x30\x83\xc0\x04\x39\xc8\x75\xf5\x5e\xc3",  # 63: eastl_fill_u32_loop
+        b"\x8b\x4c\x24\x04\x8b\x54\x24\x08\x39\xd1\x8b\x44\x24\x0c\x74\x10\x56\x8b\x31\x89\x30\x83\xc1\x04\x83\xc0\x04\x39\xd1\x75\xf2\x5e\xc3",  # 64: eastl_copy_u32_loop
+        b"\x8b\x4c\x24\x08\x8b\x54\x24\x04\x39\xd1\x8b\x44\x24\x0c\x74\x11\x56\x8b\x71\xfc\x83\xe9\x04\x83\xe8\x04\x39\xd1\x89\x30\x75\xf1\x5e\xc3",  # 65: eastl_copy_backward_u32_loop
+        b"\x80\x79\x05\x00\x75\x07\xc7\x41\x08\x03\x00\x00\x00\xc3",  # 66: branch_guard_mutate_this
+        b"\x80\x7c\x24\x08\x00\x8b\x44\x24\x04\x74\x05\x83\x48\x04\x02\xc3\x83\x60\x04\xfd\xc3",  # 67: branch_guard_mutate_arg0
+        b"\xf3\x0f\x10\x44\x24\x04\xf3\x0f\x11\x05" + struct.pack("<I", data_va + 0x30) + b"\xc2\x04\x00",  # 68: set_global_f32
+        b"\x53\x31\xc0\x5b\xc3",                              # 69: push ebx; xor eax,eax; pop ebx; ret (other)
     ]
 
-    text_size = 0x800
+    text_size = 0x1000
     text = bytearray(b"\x90" * text_size)
 
-    # Place functions starting at offset 0x200 in .text (VA 0x00401200), 0x20 bytes apart
+    # Place functions starting at offset 0x200 in .text (VA 0x00401200), 0x28 bytes apart
     func_vas: list[int] = []
     for idx, code in enumerate(funcs_code):
-        off = 0x200 + idx * 0x20
+        off = 0x200 + idx * 0x28
         text[off : off + len(code)] = code
         func_vas.append(image_base + 0x1000 + off)
 
     # Emit direct `call rel32` (`0xE8`) instructions at offset 0x000 in .text
     # targeting every function above, plus one call to padding (0xCC) which must be filtered out.
-    text[0x7F0] = 0xCC
-    call_targets = [*func_vas, image_base + 0x1000 + 0x7F0]
+    text[0xFF0] = 0xCC
+    call_targets = [*func_vas, image_base + 0x1000 + 0xFF0]
     cursor = 0
     for target_va in call_targets:
         caller_next_va = image_base + 0x1000 + cursor + 5
@@ -166,9 +197,9 @@ class TestBulkLeafRecovery(unittest.TestCase):
             census = bulk_leaf_recovery.scan_leaf_functions(pe_path)
             self.assertEqual(census["schema"], "win2win.leaf-function-census.v1")
             self.assertEqual(census["image_sha256"], sha256(pe_bytes).hexdigest())
-            self.assertEqual(census["total_candidates"], 40)
-            self.assertEqual(census["classified_functions"], 39)
-            self.assertEqual(census["auto_emittable_functions"], 39)
+            self.assertEqual(census["total_candidates"], 70)
+            self.assertEqual(census["classified_functions"], 69)
+            self.assertEqual(census["auto_emittable_functions"], 69)
 
             expected_counts = {
                 "nop_ret": 1,
@@ -201,6 +232,37 @@ class TestBulkLeafRecovery(unittest.TestCase):
                 "set_global_u8": 1,
                 "set_global_const_u32": 1,
                 "set_global_const_u8": 1,
+                # Wave 3 families:
+                "return_this_field_and_u8": 1,
+                "return_arg0_field_u8": 1,
+                "test_this_field_bool": 1,
+                "branch_cmp_return_u8": 1,
+                "return_arg0_field_u16": 1,
+                "return_this_field_and_u32": 1,
+                "return_this_field_add_imm": 1,
+                "return_this_field_diff": 1,
+                "return_this_field_diff_div": 1,
+                "return_this_indexed_ptr": 1,
+                "cmp_this_two_fields_bool": 1,
+                "return_pure_expr_u32": 1,
+                "branch_cmp_return_u32": 1,
+                "chain2_this_ptr_field_u32": 1,
+                "chain2_this_ptr_field_u8": 1,
+                "null_check_chain_u32": 1,
+                "eastl_deque_prev_ptr": 1,
+                "set_this_field_u8": 1,
+                "set_this_field_u16": 1,
+                "bitop_this_field_const": 1,
+                "add_this_field_u32": 1,
+                "chain_this_ptr_set_u32": 1,
+                "chain_this_ptr_set_f32": 1,
+                "init_arg1_fields": 1,
+                "eastl_fill_u32_loop": 1,
+                "eastl_copy_u32_loop": 1,
+                "eastl_copy_backward_u32_loop": 1,
+                "branch_guard_mutate_this": 1,
+                "branch_guard_mutate_arg0": 1,
+                "set_global_f32": 1,
                 "other": 1,
             }
             self.assertEqual(census["family_counts"], expected_counts)
@@ -223,8 +285,8 @@ class TestBulkLeafRecovery(unittest.TestCase):
             census_ex = bulk_leaf_recovery.scan_leaf_functions(
                 pe_path, exclude_ranges=[(func_vas[0], func_vas[5])]
             )
-            self.assertEqual(census_ex["total_candidates"], 35)
-            self.assertEqual(census_ex["classified_functions"], 34)
+            self.assertEqual(census_ex["total_candidates"], 65)
+            self.assertEqual(census_ex["classified_functions"], 64)
             found_vas = {int(f["va"], 16) for f in census_ex["functions"]}
             for excluded_va in func_vas[:5]:
                 self.assertNotIn(excluded_va, found_vas)
@@ -236,17 +298,17 @@ class TestBulkLeafRecovery(unittest.TestCase):
                 out_dir=tmp_path / "shard_0",
                 profile_name="shard_0",
                 offset=0,
-                limit=15,
+                limit=25,
             )
             s1 = bulk_leaf_recovery.emit_declarative_profile(
                 full_census,
                 out_dir=tmp_path / "shard_1",
                 profile_name="shard_1",
-                offset=15,
-                limit=15,
+                offset=25,
+                limit=25,
             )
-            self.assertEqual(s0["function_count"], 15)
-            self.assertEqual(s1["function_count"], 15)
+            self.assertEqual(s0["function_count"], 25)
+            self.assertEqual(s1["function_count"], 25)
             p0_path = tmp_path / "shard_0" / "profile.json"
             p1_path = tmp_path / "shard_1" / "profile.json"
             p0 = json.loads(p0_path.read_text(encoding="utf-8"))
@@ -255,7 +317,7 @@ class TestBulkLeafRecovery(unittest.TestCase):
             r1 = {v["start"] for v in p1["regions"].values()}
             self.assertEqual(len(r0 & r1), 0)
 
-            # Excluding both shard_0 and shard_1 via load_profile_region_vas must yield the remaining 9 functions.
+            # Excluding both shard_0 and shard_1 via load_profile_region_vas must yield the remaining 19 functions.
             excluded = (
                 bulk_leaf_recovery.load_profile_region_vas(p0_path)
                 | bulk_leaf_recovery.load_profile_region_vas(p1_path)
@@ -265,15 +327,15 @@ class TestBulkLeafRecovery(unittest.TestCase):
                 out_dir=tmp_path / "shard_2",
                 profile_name="shard_2",
                 offset=0,
-                limit=50,
+                limit=100,
                 exclude_vas=excluded,
             )
-            self.assertEqual(s2["function_count"], 9)
+            self.assertEqual(s2["function_count"], 19)
             p2 = json.loads((tmp_path / "shard_2" / "profile.json").read_text(encoding="utf-8"))
             r2 = {v["start"] for v in p2["regions"].values()}
             self.assertEqual(len(r2 & r0), 0)
             self.assertEqual(len(r2 & r1), 0)
-            self.assertEqual(len(r0 | r1 | r2), 39)
+            self.assertEqual(len(r0 | r1 | r2), 69)
 
             with self.assertRaises(ValueError):
                 bulk_leaf_recovery.emit_declarative_profile(
@@ -316,7 +378,7 @@ class TestBulkLeafRecovery(unittest.TestCase):
                     "--offset",
                     "0",
                     "--limit",
-                    "50",
+                    "100",
                 ],
                 capture_output=True,
                 text=True,
@@ -377,7 +439,7 @@ class TestBulkLeafRecovery(unittest.TestCase):
                     "--offset",
                     "0",
                     "--limit",
-                    "50",
+                    "100",
                 ],
                 capture_output=True,
                 text=True,
@@ -387,7 +449,7 @@ class TestBulkLeafRecovery(unittest.TestCase):
             seed_prof = json.loads((seed_dir / "profile.json").read_text(encoding="utf-8"))
             ex_prof = json.loads((profile_ex_dir / "profile.json").read_text(encoding="utf-8"))
             self.assertEqual(len(seed_prof["regions"]), 10)
-            self.assertEqual(len(ex_prof["regions"]), 29)
+            self.assertEqual(len(ex_prof["regions"]), 59)
             self.assertEqual(
                 len(
                     {v["start"] for v in seed_prof["regions"].values()}
@@ -400,7 +462,7 @@ class TestBulkLeafRecovery(unittest.TestCase):
             report = classify_widths.classify_files([hpp_path])
             self.assertEqual(report["summary"]["field_counts"].get("unknown", 0), 0)
             self.assertEqual(report["summary"]["param_and_return_counts"].get("unknown", 0), 0)
-            self.assertEqual(report["summary"]["function_count"], 39)
+            self.assertEqual(report["summary"]["function_count"], 69)
 
             # Unicorn emulation via run_profile.py --emulate-only must succeed cleanly.
             emu_proc = subprocess.run(
@@ -428,7 +490,7 @@ class TestBulkLeafRecovery(unittest.TestCase):
             emu_data = json.loads((emu_out / "emulation.json").read_text(encoding="utf-8"))
             self.assertEqual(len(emu_data["scenarios"]), 3)
             prof_data = json.loads(prof_path.read_text(encoding="utf-8"))
-            expected_extract_len = len(prof_data["extract"])
+            expected_extract_len = sum(int(item.get("count", 1)) for item in prof_data["extract"])
             for sc in emu_data["scenarios"]:
                 self.assertEqual(len(sc), expected_extract_len)
             self.assertNotEqual(emu_data["scenarios"][0], emu_data["scenarios"][1])
