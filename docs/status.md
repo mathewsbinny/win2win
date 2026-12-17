@@ -450,7 +450,7 @@ four sharded `4arg_atexit` `ClassInfo` profiles
 1,442 `4arg_atexit` slots / 2,908 regions**), and
 [profiles/startup_bulk_ctors/profile.json](../tools/source-reconstruction/profiles/startup_bulk_ctors/profile.json)
 (**581 slots / 1,169 regions**: 511 `typeinfo_1arg_atexit` + 70
-`descriptor_quad_init`), plus ten real non-initializer BFBC2 engine/Frostbite/Havok/Kaim profiles —
+`descriptor_quad_init`), plus thirteen real non-initializer BFBC2 engine/Frostbite/Havok/Kaim profiles —
 [profiles/havok_mopp_assembler/profile.json](../tools/source-reconstruction/profiles/havok_mopp_assembler/profile.json)
 (`hkpMoppDefaultAssembler`, 5 recovered functions),
 [profiles/havok_core_classes/profile.json](../tools/source-reconstruction/profiles/havok_core_classes/profile.json)
@@ -466,38 +466,49 @@ SSE `_mm_sqrt_ss` Euclidean heuristics, sphere-bounded nav-graph constraints,
 `BitStream`, `dice::BitArray`, LEB128 VarInt, Fletcher-16, `TypeInfo`
 comparators, `CorePoolFree` intrusive freelist, `StringBuilder`,
 `HashTable::load_factor`, and EASTL string helpers),
+[profiles/frostbite_math_and_io/profile.json](../tools/source-reconstruction/profiles/frostbite_math_and_io/profile.json)
+(**38 core Frostbite math, geometry, hashing & archive I/O functions**,
+including SSE `Mat4` transpose, `LinearTransform`, `Vec3`/`Vec4`/`AABB`,
+DJB2-XOR/FNV-1a/IEEE 802.3 CRC32, RefPack/FBQ header parser, big-endian `GUID`
+and `BitStream` readers/writers),
 [profiles/rtti_bulk_methods/profile.json](../tools/source-reconstruction/profiles/rtti_bulk_methods/profile.json)
 from [bulk_rtti_recovery.py](../tools/source-reconstruction/bulk_rtti_recovery.py)
 (**48 unique non-initializer RTTI virtual methods across 34 distinct BFBC2
-engine/Havok RTTI classes**), and five disjoint 500-function shards
-(`profiles/engine_bulk_leaves_{0,1,2,3,4}/profile.json`) from
+engine/Havok RTTI classes**), and seven disjoint shards
+(`profiles/engine_bulk_leaves_{0..6}/profile.json`) from
 [bulk_leaf_recovery.py](../tools/source-reconstruction/bulk_leaf_recovery.py)
-(**2,500 distinct non-initializer `.text` engine/game functions** across 59
-MSVC 8.0 families including SSA expression lifting, EASTL word-stride loops,
-and guarded null-check branches out of 38,519 scanned `call rel32` targets,
-0 overlap) — each verified across 10 fresh native Win32 launches.
-`generate_checkpoint_cmake.py` now builds all **26 declarative BFBC2 profiles
-(2,530 ordered slots, 7,235 functions, 124 structs, 0 unknown fields)** into
+(**3,480 distinct non-initializer `.text` engine/game functions** across 79
+MSVC 8.0 families — including EASTL RB-tree/hash-table/binary-search/copy/fill
+loops, x87 f32 getters, SSA expression & mutator lifters, and guarded
+null-check branches — out of 38,519 scanned `call rel32` targets, 0 overlap) —
+each verified across 10 fresh native Win32 launches.
+`generate_checkpoint_cmake.py` now builds all **29 declarative BFBC2 profiles
+(2,530 ordered slots, 8,253 functions, 143 structs, 0 unknown fields)** into
 `win2win_recovered_modules.lib` under MSVC `/W4` with zero warnings.
 
-In parallel, Stage S2 expanded `bfbc2_hybrid.dll` to **3,994 unique verified
-BFBC2 hooks** (`imports == ['kernel32.dll']` only, all 3,994 exact 5-byte
+In parallel, Stage S2 expanded `bfbc2_hybrid.dll` to **5,003 unique verified
+BFBC2 hooks** (`imports == ['kernel32.dll']` only, all 5,003 exact 5-byte
 prefixes verified against `BFBC2Game.exe`, 0 overlaps, 0 unpadded `<5`-byte
 hooks) and proved live `CREATE_SUSPENDED` hybrid execution inside real
-`BFBC2Game.exe` across **3,932 installed detours** and **2,886 live recovered
-hits** (`host_module_base = 0x00400000`, 0 fallbacks, `launcher_exit = 0`,
-including **49 unique non-initializer engine functions firing 522 times live**
-during game startup, `win2win.hybrid-telemetry.v1` emitted); Stage S3 proved
-live headless Ghidra 12.1.4 bulk recovery (`plan_from_cfg.py --pe` →
-`recover_module.py`) across Havok physics, Kaim AI, and Frostbite core memory
-& stream subsystems; and Stage S5 wired `classify_widths.py --emit-layout-asserts`
-into `run_autonomous_pipeline.py` as Stage 1.5 (classifying all 26 declarative
-profile headers with 0 unknown fields and compile-checking dual-arch
-`#if defined(_M_X64)` layout assertions under both MSVC x86 and MSVC x64) and
-expanded `verify_native_x64_profile.py` to **23 recovered BFBC2 modules**
-(adding `frostbite_core_rtti`, `engine_bulk_leaves_1`, and `engine_bulk_leaves_2`)
-in a single native AMD64 PE32+ executable (`10/10` fresh Win64 launches,
-**7.76x** native x64 speedup vs Win32 x86 with bit-exact checksum parity).
+`BFBC2Game.exe` across **4,941 installed detours** and **2,775,004 live
+recovered C++ calls** across **2,625 distinct recovered functions**
+(`host_module_base = 0x00400000`, 0 crashes, 0 fallbacks, including **261
+distinct non-initializer engine functions firing 2,772,644 times live** —
+including `fb_strbuilder_append_cstr` [2,263 hits], `fb_strbuilder_append_range`
+[1,568 hits], `fb_eastl_str_norm_slashes` [8 hits], and `bulk_leaf_00a30450`
+[2,718,510 hits], `win2win.hybrid-telemetry.v1` emitted); Stage S3 proved live
+headless Ghidra 12.1.4 bulk recovery (`plan_from_cfg.py --pe` →
+`recover_module.py`) across Havok physics, Kaim AI, and Frostbite core
+memory/math/stream/archive subsystems; and Stage S5 wired
+`classify_widths.py --emit-layout-asserts` into `run_autonomous_pipeline.py` as
+Stage 1.5 (classifying all 29 declarative profile headers with 0 unknown fields
+and compile-checking dual-arch `#if defined(_M_X64)` layout assertions under
+both MSVC x86 and MSVC x64 in parallel) and expanded
+`verify_native_x64_profile.py` to **26 recovered BFBC2 modules** (adding
+`frostbite_memory_and_streams`, `engine_bulk_leaves_3`, and
+`engine_bulk_leaves_4`, with 8-worker parallel `widen_x64.py` completing all 26
+modules + AMD64 PE32+ build + `10/10` fresh Win64 launches in ~22.4s, **7.76x**
+native x64 speedup vs Win32 x86 with bit-exact checksum parity).
 
 In parallel, Stage S2 landed the in-process Win32 x86 hybrid detour and
 telemetry harness (`tools/source-reconstruction/hybrid_loader/`), the

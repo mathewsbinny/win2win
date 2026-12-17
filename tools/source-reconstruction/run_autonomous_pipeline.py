@@ -10,7 +10,7 @@ Runs in a single unattended invocation from checked-in declarative profiles:
              both MSVC x86 (`vcvars32.bat`) and MSVC x64 (`vcvars64.bat`).
   Stage 2:   Runs automated Clang AST x64 widening (`widen_x64.py`) and native
              AMD64 PE32+ parity verification (`verify_native_x64_profile.py`)
-             across all 23 recovered BFBC2 modules.
+             across all 26 recovered BFBC2 modules.
   Stage 3:   Compiles and runs a matched Win32 x86 (`/O2`) vs widened native
              Win64 x64 (`/O2`) performance benchmark on real recovered BFBC2
              functions, verifying bit-exact checksum parity and measuring
@@ -23,6 +23,7 @@ exits non-zero if any required gate fails.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -421,15 +422,19 @@ def stage1_5_width_classification_gate(profiles: list[Path], work_dir: Path) -> 
         x64_obj = stage_dir / "check_dual_arch_x64.obj"
 
         x86_cmd = f'cl /nologo /std:c++20 /W4 /c {inc_flags} "{check_cpp}" /Fo:"{x86_obj}"'
-        res_x86 = run_in_vs_env("x86", x86_cmd, stage_dir)
+        x64_cmd = f'cl /nologo /std:c++20 /W4 /c {inc_flags} "{check_cpp}" /Fo:"{x64_obj}"'
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            fut_x86 = pool.submit(run_in_vs_env, "x86", x86_cmd, stage_dir)
+            fut_x64 = pool.submit(run_in_vs_env, "x64", x64_cmd, stage_dir)
+            res_x86 = fut_x86.result()
+            res_x64 = fut_x64.result()
+
         if res_x86.returncode != 0 or not x86_obj.is_file():
             raise RuntimeError(
                 f"Stage 1.5 MSVC x86 dual-arch layout compile-check failed:\n"
                 f"{res_x86.stdout}\n{res_x86.stderr}"
             )
-
-        x64_cmd = f'cl /nologo /std:c++20 /W4 /c {inc_flags} "{check_cpp}" /Fo:"{x64_obj}"'
-        res_x64 = run_in_vs_env("x64", x64_cmd, stage_dir)
         if res_x64.returncode != 0 or not x64_obj.is_file():
             raise RuntimeError(
                 f"Stage 1.5 MSVC x64 dual-arch layout compile-check failed:\n"

@@ -44,6 +44,10 @@ from capstone.x86 import (
     X86_REG_ESI,
     X86_REG_ESP,
     X86_REG_INVALID,
+    X86_REG_ST0,
+    X86_REG_ST1,
+    X86_REG_ST2,
+    X86_REG_ST3,
     X86_REG_XMM0,
     X86_REG_XMM1,
     X86_REG_XMM2,
@@ -84,6 +88,7 @@ AUTO_EMITTABLE_FAMILIES: tuple[str, ...] = (
     "return_this_field_diff_div",
     "return_this_offset",
     "return_this_indexed_ptr",
+    "return_this_indexed_field_u32",
     "return_arg0_field_u32",
     "return_arg_u32",
     "return_arg0_add_imm",
@@ -91,13 +96,21 @@ AUTO_EMITTABLE_FAMILIES: tuple[str, ...] = (
     "cmp_this_two_fields_bool",
     "return_pure_expr_u32",
     "branch_cmp_return_u32",
+    "branch_ssa_return_u32",
     "return_global_u32",
+    "return_this_field_f32",
+    "return_arg0_field_f32",
     "chain_this_ptr_field_u32",
+    "chain_this_ptr_field_f32",
     "chain_this_ptr_field_u8",
     "chain2_this_ptr_field_u32",
+    "chain2_this_ptr_field_f32",
     "chain2_this_ptr_field_u8",
     "null_check_chain_u32",
     "eastl_deque_prev_ptr",
+    "eastl_bsearch_u32_loop",
+    "eastl_rbtree_find_u32",
+    "eastl_hashtable_find_u32",
     "nop_ret",
     "set_this_field_u32",
     "set_this_field_f32",
@@ -110,13 +123,22 @@ AUTO_EMITTABLE_FAMILIES: tuple[str, ...] = (
     "add_this_field_u32",
     "chain_this_ptr_set_u32",
     "chain_this_ptr_set_f32",
+    "chain_this_ptr_set_u8",
+    "chain_this_ptr_set_const",
     "init_this_fields_ret_this",
     "init_this_fields_void",
     "init_arg0_fields",
     "init_arg1_fields",
+    "mutate_this_ssa",
+    "mutate_arg0_ssa",
     "eastl_fill_u32_loop",
     "eastl_copy_u32_loop",
     "eastl_copy_backward_u32_loop",
+    "eastl_uninit_copy_u32_loop",
+    "eastl_uninit_copy_out_u32_loop",
+    "eastl_uninit_fill_n_u32_loop",
+    "eastl_remove_copy_u32_loop",
+    "eastl_vector_erase_u32_loop",
     "branch_guard_mutate_this",
     "branch_guard_mutate_arg0",
     "set_global_u32",
@@ -124,6 +146,7 @@ AUTO_EMITTABLE_FAMILIES: tuple[str, ...] = (
     "set_global_u8",
     "set_global_const_u32",
     "set_global_const_u8",
+    "set_globals_multi",
 )
 
 MUTATING_FAMILIES: frozenset[str] = frozenset(
@@ -139,13 +162,24 @@ MUTATING_FAMILIES: frozenset[str] = frozenset(
         "add_this_field_u32",
         "chain_this_ptr_set_u32",
         "chain_this_ptr_set_f32",
+        "chain_this_ptr_set_u8",
+        "chain_this_ptr_set_const",
         "init_this_fields_ret_this",
         "init_this_fields_void",
         "init_arg0_fields",
         "init_arg1_fields",
+        "mutate_this_ssa",
+        "mutate_arg0_ssa",
         "eastl_fill_u32_loop",
         "eastl_copy_u32_loop",
         "eastl_copy_backward_u32_loop",
+        "eastl_uninit_copy_u32_loop",
+        "eastl_uninit_copy_out_u32_loop",
+        "eastl_uninit_fill_n_u32_loop",
+        "eastl_remove_copy_u32_loop",
+        "eastl_vector_erase_u32_loop",
+        "eastl_rbtree_find_u32",
+        "eastl_hashtable_find_u32",
         "branch_guard_mutate_this",
         "branch_guard_mutate_arg0",
     }
@@ -168,9 +202,25 @@ GLOBAL_WRITE_FAMILIES: frozenset[str] = frozenset(
     }
 )
 
+MULTI_GLOBAL_WRITE_FAMILIES: frozenset[str] = frozenset(
+    {
+        "set_globals_multi",
+    }
+)
+
+F32_TRAMPOLINE_FAMILIES: frozenset[str] = frozenset(
+    {
+        "return_this_field_f32",
+        "return_arg0_field_f32",
+        "chain_this_ptr_field_f32",
+        "chain2_this_ptr_field_f32",
+    }
+)
+
 CHAIN_READ_FAMILIES: frozenset[str] = frozenset(
     {
         "chain_this_ptr_field_u32",
+        "chain_this_ptr_field_f32",
         "chain_this_ptr_field_u8",
     }
 )
@@ -178,6 +228,7 @@ CHAIN_READ_FAMILIES: frozenset[str] = frozenset(
 CHAIN2_READ_FAMILIES: frozenset[str] = frozenset(
     {
         "chain2_this_ptr_field_u32",
+        "chain2_this_ptr_field_f32",
         "chain2_this_ptr_field_u8",
     }
 )
@@ -232,6 +283,9 @@ CALLEE_SAVED_GROUPS: frozenset[str] = frozenset({"ebx", "esi", "edi"})
 
 MAX_STACK_CLEANUP = 0x40
 MAX_FIELD_OFFSET = 0x4000
+F32_TRAMPOLINE_BASE_VA = 0x20010000
+RBTREE_BASE_VA = 0x20020000
+HTABLE_BASE_VA = 0x20021000
 THIS_BASE_VA = 0x30000000
 CHAIN_HOST_BASE_VA = 0x30008000
 CHAIN_HOST2_BASE_VA = 0x30010000
@@ -444,14 +498,16 @@ def _disasm_from_text(
     max_tgt = va
     branch_budget_ok = True
     for ins in md.disasm(chunk, va):
-        insns.append(ins)
         m = ins.mnemonic
-        if m == "call" or m == "loop" or m == "int3":
+        if m == "int3":
+            break
+        insns.append(ins)
+        if m == "call" or m == "loop":
             branch_budget_ok = False
         elif m.startswith("j"):
             if len(ins.operands) == 1 and ins.operands[0].type == X86_OP_IMM:
                 tgt = ins.operands[0].imm & 0xFFFFFFFF
-                if ins.address < tgt < va + len(chunk):
+                if va <= tgt < va + len(chunk):
                     if tgt > max_tgt:
                         max_tgt = tgt
                 else:
@@ -763,8 +819,47 @@ def _match_init_fields(
                             return None
                 regs["ecx"] = ("const", 0)
                 regs["edi"] = (target_tag, dst_base + n * 4)
-                regs["esi"] = None
+                if src[0] == "arg":
+                    regs["esi"] = ("ptr_arg_base", src[1], n * 4)
+                elif src[0] == "ptr_arg_base":
+                    regs["esi"] = ("ptr_arg_base", src[1], src[2] + n * 4)
+                elif src[0] == "this":
+                    regs["esi"] = ("this", src[1] + n * 4)
+                else:
+                    regs["esi"] = None
                 continue
+            return None
+
+        if m in ("movsb", "movsw") and len(ops) == 0:
+            step = 1 if m == "movsb" else 2
+            src = regs["esi"]
+            dst = regs["edi"]
+            if (
+                dst is not None
+                and dst[0] == target_tag
+                and src is not None
+                and src[0] in ("arg", "this", "ptr_arg_base")
+            ):
+                doff = dst[1]
+                if doff <= MAX_FIELD_OFFSET and (doff % step) == 0:
+                    if src[0] == "arg" and src[2] == 4:
+                        ptr_args.add(src[1])
+                        if _emit_val_store(doff, step, ("ptr_arg_field", src[1], 0, step)):
+                            regs["edi"] = (target_tag, doff + step)
+                            regs["esi"] = ("ptr_arg_base", src[1], step)
+                            continue
+                    elif src[0] == "ptr_arg_base" and src[2] <= MAX_FIELD_OFFSET and (src[2] % step) == 0:
+                        ptr_args.add(src[1])
+                        if _emit_val_store(doff, step, ("ptr_arg_field", src[1], src[2], step)):
+                            regs["edi"] = (target_tag, doff + step)
+                            regs["esi"] = ("ptr_arg_base", src[1], src[2] + step)
+                            continue
+                    elif src[0] == "this" and src[1] <= MAX_FIELD_OFFSET and (src[1] % step) == 0:
+                        reads_this = True
+                        if _emit_val_store(doff, step, ("this_field", src[1], step)):
+                            regs["edi"] = (target_tag, doff + step)
+                            regs["esi"] = ("this", src[1] + step)
+                            continue
             return None
 
         if m == "rep stosd" and len(ops) == 0:
@@ -857,6 +952,27 @@ def _match_init_fields(
             return None
 
         if m in ("and", "or", "add", "sub"):
+            if (
+                m in ("add", "sub")
+                and op0.type == X86_OP_REG
+                and op0.reg in REG32_GROUP
+                and REG_SIZE[op0.reg] == 4
+                and _can_write_gpr(op0.reg)
+                and op1.type == X86_OP_IMM
+            ):
+                g0 = REG32_GROUP[op0.reg]
+                bv = regs[g0]
+                delta = int(op1.imm) if m == "add" else -int(op1.imm)
+                if bv is not None and bv[0] in ("this", "arg0_ptr", "arg1_ptr"):
+                    off = bv[1] + delta
+                    if 0 <= off <= MAX_FIELD_OFFSET:
+                        regs[g0] = (bv[0], off)
+                        continue
+                if bv is not None and bv[0] == "ptr_arg_base":
+                    off = bv[2] + delta
+                    if 0 <= off <= MAX_FIELD_OFFSET:
+                        regs[g0] = ("ptr_arg_base", bv[1], off)
+                        continue
             if (
                 op0.type == X86_OP_MEM
                 and op0.mem.index == X86_REG_INVALID
@@ -2306,6 +2422,1943 @@ def _match_eastl_loop(insns: list[Any]) -> dict[str, Any] | None:
     return None
 
 
+def _is_nop_pad(ins: Any) -> bool:
+    """Return True for MSVC 8.0 alignment padding instructions (`nop`, `lea r, [r]`, `mov edi, edi`)."""
+    m = ins.mnemonic
+    ops = ins.operands
+    if m == "nop":
+        return True
+    if m == "mov" and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG and ops[0].reg == ops[1].reg:
+        return True
+    if (
+        m == "lea"
+        and len(ops) == 2
+        and ops[0].type == X86_OP_REG
+        and ops[1].type == X86_OP_MEM
+        and ops[1].mem.segment == X86_REG_INVALID
+        and ops[1].mem.base == ops[0].reg
+        and ops[1].mem.index == X86_REG_INVALID
+        and int(ops[1].mem.disp) == 0
+    ):
+        return True
+    return False
+
+
+def _strip_ebp_frame_with_ret(insns: list[Any]) -> tuple[list[Any], bool, int] | None:
+    """Strip optional `push ebp; mov ebp, esp; [and esp, -16] ... [mov esp, ebp]; pop ebp` + final `ret [N]`."""
+    if not insns:
+        return None
+    ret_imm = _ret_imm(insns[-1])
+    if ret_imm is None:
+        return None
+    body = insns[:-1]
+    has_ebp_frame = False
+    if (
+        len(body) >= 3
+        and body[0].mnemonic == "push"
+        and len(body[0].operands) == 1
+        and _is_reg(body[0].operands[0], X86_REG_EBP) is not None
+        and body[1].mnemonic == "mov"
+        and len(body[1].operands) == 2
+        and _is_reg(body[1].operands[0], X86_REG_EBP) is not None
+        and _is_reg(body[1].operands[1], X86_REG_ESP) is not None
+        and body[-1].mnemonic == "pop"
+        and len(body[-1].operands) == 1
+        and _is_reg(body[-1].operands[0], X86_REG_EBP) is not None
+    ):
+        has_ebp_frame = True
+        body = body[2:-1]
+        if (
+            len(body) >= 2
+            and body[0].mnemonic == "and"
+            and len(body[0].operands) == 2
+            and _is_reg(body[0].operands[0], X86_REG_ESP) is not None
+            and _is_imm(body[0].operands[1]) is not None
+            and body[-1].mnemonic == "mov"
+            and len(body[-1].operands) == 2
+            and _is_reg(body[-1].operands[0], X86_REG_ESP) is not None
+            and _is_reg(body[-1].operands[1], X86_REG_EBP) is not None
+        ):
+            body = body[1:-1]
+            # MSVC 8.0 often emits a dummy `push ecx` (or `sub esp, N`) right after `and esp, -16`
+            # that is discarded by `mov esp, ebp`.
+            if (
+                len(body) >= 1
+                and body[0].mnemonic == "push"
+                and len(body[0].operands) == 1
+                and _is_reg(body[0].operands[0], X86_REG_ECX) is not None
+            ):
+                body = body[1:]
+    return body, has_ebp_frame, ret_imm
+
+
+def _parse_loop_word_copies(
+    slice_ins: list[Any],
+    ptr_delta: dict[int, int],
+    *,
+    extra_base_off: dict[int, tuple[int, int]] | None = None,
+    sub_pair: tuple[int, int] | None = None,
+) -> tuple[list[tuple[int, int, int, int]], bool] | None:
+    """Parse word copies (`mov`, `fld`/`fstp`, `rep movsd`) + pointer updates + loop cmp in a loop body.
+
+    `extra_base_off` maps alias reg -> `(canonical_ptr_reg, extra_disp)`.
+    `sub_pair` if `(r_diff, r_dst)` means `[r_diff + r_dst + disp]` reads from `(r_diff, ptr_delta[r_dst] + disp)`.
+    Returns `(copies, saw_loop_cmp)` where each copy is `(src_reg, src_off, dst_reg, dst_off)`.
+    """
+    alias = dict(extra_base_off or {})
+    tmp_regs: dict[int, tuple[int, int] | None] = {}
+    fpu: list[tuple[int, int]] = []
+    copies: list[tuple[int, int, int, int]] = []
+    zero_stores: list[tuple[int, int]] = []
+    rep_cnt: int | None = None
+    rep_esi: tuple[int, int] | None = None
+    rep_edi: tuple[int, int] | None = None
+    saw_cmp = False
+    lea_check_reg: int | None = None
+
+    def _resolve_mem_ptr(op: Any) -> tuple[int, int] | None:
+        if op.type != X86_OP_MEM or op.size != 4 or op.mem.segment != X86_REG_INVALID:
+            return None
+        b = op.mem.base
+        idx = op.mem.index
+        disp = int(op.mem.disp)
+        if idx == X86_REG_INVALID:
+            if b in ptr_delta:
+                return (b, ptr_delta[b] + disp)
+            if b in alias:
+                cb, co = alias[b]
+                return (cb, co + disp)
+            return None
+        if sub_pair is not None and op.mem.scale == 1:
+            rdiff, rdst = sub_pair
+            if {b, idx} == {rdiff, rdst}:
+                return (rdiff, ptr_delta[rdst] + disp)
+        return None
+
+    for ins in slice_ins:
+        m = ins.mnemonic
+        ops = ins.operands
+        if _is_nop_pad(ins):
+            continue
+        if m == "rep movsd":
+            if rep_cnt is None or rep_esi is None or rep_edi is None or not (1 <= rep_cnt <= 256):
+                return None
+            sr, so = rep_esi
+            dr, do = rep_edi
+            for k in range(rep_cnt):
+                copies.append((sr, so + k * 4, dr, do + k * 4))
+            rep_cnt = None
+            rep_esi = None
+            rep_edi = None
+            continue
+        if m in ("add", "sub") and len(ops) == 2 and ops[0].type == X86_OP_REG:
+            r = ops[0].reg
+            imm = _is_imm(ops[1])
+            if imm is None or imm == 0 or (imm % 4) != 0 or imm > 1024:
+                return None
+            delta = imm if m == "add" else -imm
+            if r in ptr_delta:
+                ptr_delta[r] += delta
+                continue
+            if r in alias:
+                cb, co = alias[r]
+                alias[r] = (cb, co + delta)
+                continue
+            return None
+        if m == "lea" and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_MEM and sub_pair is not None:
+            rdiff, rdst = sub_pair
+            if ops[1].mem.segment == X86_REG_INVALID and ops[1].mem.scale == 1 and int(ops[1].mem.disp) == 0 and {ops[1].mem.base, ops[1].mem.index} == {rdiff, rdst}:
+                lea_check_reg = ops[0].reg
+                continue
+            return None
+        if m == "cmp" and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG:
+            saw_cmp = True
+            continue
+        if m == "test" and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG and ops[0].reg == ops[1].reg:
+            saw_cmp = True
+            continue
+        if m == "fld" and len(ops) == 1:
+            mp = _resolve_mem_ptr(ops[0])
+            if mp is not None:
+                fpu.append(mp)
+                continue
+            return None
+        if m == "fstp" and len(ops) == 1 and fpu:
+            mp = _resolve_mem_ptr(ops[0])
+            if mp is not None:
+                sr, so = fpu.pop()
+                copies.append((sr, so, mp[0], mp[1]))
+                continue
+            return None
+        if m == "mov" and len(ops) == 2:
+            op0, op1 = ops
+            if op0.type == X86_OP_REG and op0.reg == X86_REG_ECX and op1.type == X86_OP_IMM and X86_REG_ECX not in ptr_delta:
+                rep_cnt = int(op1.imm) & 0xFFFFFFFF
+                continue
+            if op0.type == X86_OP_REG and op1.type == X86_OP_REG and op1.reg in ptr_delta:
+                if op0.reg == X86_REG_ESI and X86_REG_ESI not in ptr_delta:
+                    rep_esi = (op1.reg, ptr_delta[op1.reg])
+                    continue
+                if op0.reg == X86_REG_EDI and X86_REG_EDI not in ptr_delta:
+                    rep_edi = (op1.reg, ptr_delta[op1.reg])
+                    continue
+            if op0.type == X86_OP_REG and op0.reg not in ptr_delta and op0.reg not in alias:
+                mp = _resolve_mem_ptr(op1)
+                if mp is not None:
+                    tmp_regs[op0.reg] = mp
+                    continue
+            if op1.type == X86_OP_REG and op1.reg in tmp_regs and tmp_regs[op1.reg] is not None:
+                mp = _resolve_mem_ptr(op0)
+                if mp is not None:
+                    sr, so = tmp_regs[op1.reg]  # type: ignore[misc]
+                    copies.append((sr, so, mp[0], mp[1]))
+                    continue
+            if op1.type == X86_OP_IMM and int(op1.imm) == 0:
+                mp = _resolve_mem_ptr(op0)
+                if mp is not None:
+                    zero_stores.append(mp)
+                    continue
+        return None
+
+    if fpu or not copies:
+        return None
+    if zero_stores:
+        copied_dsts = {(c[2], c[3]) for c in copies}
+        if any(zs not in copied_dsts for zs in zero_stores):
+            return None
+    _ = lea_check_reg
+    return copies, saw_cmp
+
+
+def _match_eastl_loops_v2(insns: list[Any]) -> dict[str, Any] | None:
+    """Match extended MSVC 8.0 EASTL loops: EBP-framed copy/fill/copy_backward, rep-movsd loops,
+    uninitialized_copy, uninitialized_copy_out, uninitialized_fill_n, vector::erase, binary search, remove_copy."""
+    if not (10 <= len(insns) <= 96):
+        return None
+    if any(i.mnemonic in ("call", "loop", "int3") for i in insns):
+        return None
+    stripped = _strip_ebp_frame_with_ret(insns)
+    if stripped is None:
+        return None
+    body, has_ebp, ret_imm = stripped
+    arg_base_reg = X86_REG_EBP if has_ebp else X86_REG_ESP
+    arg_base_off = 8 if has_ebp else 4
+    addr_to_idx = {ins.address: idx for idx, ins in enumerate(body)}
+    exit_addr = insns[len(insns) - 1].address if not has_ebp else insns[-2].address
+    # For EBP-framed functions, jumps to epilogue land on `mov esp, ebp` or `pop ebp`.
+    epilogue_addrs = {insns[-1].address}
+    if has_ebp:
+        epilogue_addrs.add(insns[-2].address)
+        if len(insns) >= 3 and insns[-3].mnemonic == "mov" and _is_reg(insns[-3].operands[0], X86_REG_ESP) is not None:
+            epilogue_addrs.add(insns[-3].address)
+
+    def _tgt_idx(jins: Any) -> int | None:
+        if len(jins.operands) != 1 or jins.operands[0].type != X86_OP_IMM:
+            return None
+        tgt = jins.operands[0].imm & 0xFFFFFFFF
+        if tgt in epilogue_addrs:
+            return len(body)
+        return addr_to_idx.get(tgt)
+
+    j_indices = [idx for idx, i in enumerate(body) if i.mnemonic.startswith("j")]
+    if not j_indices:
+        return None
+
+    # --- Family A: 2-jump copy / copy_backward / fill (EBP-framed, rep movsd, or partial word offsets) ---
+    if len(j_indices) == 2:
+        j0_idx, j1_idx = j_indices
+        j0, j1 = body[j0_idx], body[j1_idx]
+        t0, t1 = _tgt_idx(j0), _tgt_idx(j1)
+        if (
+            j0.mnemonic in ("je", "jz")
+            and j1.mnemonic in ("jne", "jnz")
+            and t0 is not None
+            and t1 is not None
+            and j0_idx < t1 < j1_idx
+            and t0 >= j1_idx + 1
+        ):
+            # Pops between j1 and end
+            saved_before_j0: list[int] = []
+            saved_after_j0: list[int] = []
+            arg_reg: dict[int, int] = {}
+            alias_a: dict[int, tuple[int, int]] = {}
+            cmp_regs: tuple[int, int] | None = None
+            esp_d = 0
+            ok_hdr = True
+            for idx in range(0, t1):
+                if idx == j0_idx:
+                    continue
+                ins = body[idx]
+                if _is_nop_pad(ins):
+                    continue
+                m, ops = ins.mnemonic, ins.operands
+                if m == "push" and len(ops) == 1 and ops[0].type == X86_OP_REG and ops[0].reg in (X86_REG_EBX, X86_REG_ESI, X86_REG_EDI, X86_REG_EBP):
+                    if idx < j0_idx:
+                        saved_before_j0.append(ops[0].reg)
+                    else:
+                        saved_after_j0.append(ops[0].reg)
+                    if not has_ebp:
+                        esp_d += 4
+                    continue
+                if m == "mov" and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg in (X86_REG_EAX, X86_REG_ECX, X86_REG_EDX, X86_REG_EBX, X86_REG_ESI, X86_REG_EDI):
+                    aidx = _arg_slot_index(ops[1], arg_base_reg, arg_base_off + esp_d, 4)
+                    if aidx in (0, 1, 2) and aidx not in arg_reg:
+                        arg_reg[aidx] = ops[0].reg
+                        continue
+                if m == "cmp" and len(ops) == 2 and idx < j0_idx and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG:
+                    cmp_regs = (ops[0].reg, ops[1].reg)
+                    continue
+                if m == "lea" and len(ops) == 2 and idx > j0_idx and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_MEM and ops[1].mem.index == X86_REG_INVALID and ops[1].mem.segment == X86_REG_INVALID:
+                    alias_a[ops[0].reg] = (ops[1].mem.base, int(ops[1].mem.disp))
+                    continue
+                if has_ebp and m == "sub" and len(ops) == 2 and _is_reg(ops[0], X86_REG_ESP) is not None and _is_imm(ops[1]) is not None:
+                    continue
+                ok_hdr = False
+                break
+            # Check tail pops match saved_after_j0 (between j1 and t0) and saved_before_j0 (between t0 and len(body))
+            pops_mid = [ins.operands[0].reg for ins in body[j1_idx + 1 : t0] if ins.mnemonic == "pop" and len(ins.operands) == 1 and ins.operands[0].type == X86_OP_REG]
+            pops_end = [ins.operands[0].reg for ins in body[t0:] if ins.mnemonic == "pop" and len(ins.operands) == 1 and ins.operands[0].type == X86_OP_REG]
+            if (
+                ok_hdr
+                and len(pops_mid) == len(body[j1_idx + 1 : t0])
+                and len(pops_end) == len(body[t0:])
+                and pops_mid == list(reversed(saved_after_j0))
+                and pops_end == list(reversed(saved_before_j0))
+                and set(arg_reg.keys()) == {0, 1, 2}
+                and cmp_regs is not None
+            ):
+                r0, r1, r2 = arg_reg[0], arg_reg[1], arg_reg[2]
+                if len({r0, r1, r2}) == 3 and set(cmp_regs) == {r0, r1}:
+                    ptr_delta = {r0: 0, r1: 0, r2: 0}
+                    res = _parse_loop_word_copies(body[t1:j1_idx], ptr_delta, extra_base_off=alias_a)
+                    if res is not None and res[1]:
+                        copies, _ = res
+                        d0, d1, d2 = ptr_delta[r0], ptr_delta[r1], ptr_delta[r2]
+                        if d0 > 0 and d1 == 0 and d2 == 0:
+                            offs = sorted(c[3] for c in copies)
+                            if all(c[0] == r2 and c[2] == r0 and c[1] == c[3] and 0 <= c[3] < d0 and (c[3] % 4) == 0 for c in copies) and len(set(offs)) == len(offs):
+                                return {
+                                    "family": "eastl_fill_u32_loop",
+                                    "stride": d0,
+                                    "word_offsets": offs,
+                                    "arg_count": max(ret_imm // 4, 3),
+                                    "stack_cleanup": ret_imm,
+                                }
+                        if d0 > 0 and d1 == 0 and d2 == d0:
+                            offs = sorted(c[3] for c in copies)
+                            if all(c[0] == r0 and c[2] == r2 and c[1] == c[3] and 0 <= c[3] < d0 and (c[3] % 4) == 0 for c in copies) and len(set(offs)) == len(offs):
+                                return {
+                                    "family": "eastl_copy_u32_loop",
+                                    "stride": d0,
+                                    "word_offsets": offs,
+                                    "arg_count": max(ret_imm // 4, 3),
+                                    "stack_cleanup": ret_imm,
+                                }
+                        if d0 == 0 and d1 < 0 and d2 == d1:
+                            stride = -d1
+                            offs = sorted(c[3] + stride for c in copies)
+                            if all(c[0] == r1 and c[2] == r2 and c[1] == c[3] and -stride <= c[3] < 0 and ((c[3] + stride) % 4) == 0 for c in copies) and len(set(offs)) == len(offs):
+                                return {
+                                    "family": "eastl_copy_backward_u32_loop",
+                                    "stride": stride,
+                                    "word_offsets": offs,
+                                    "arg_count": max(ret_imm // 4, 3),
+                                    "stack_cleanup": ret_imm,
+                                }
+
+    # --- Family B: 3-jump uninitialized_copy (`0x0041a9b0`: sub ecx, eax; test eax, eax; je skip; copy; add eax, stride; lea esi, [ecx+eax]; cmp esi, edx; jne loop) ---
+    if len(j_indices) == 3:
+        j0_idx, j1_idx, j2_idx = j_indices
+        j0, j1, j2 = body[j0_idx], body[j1_idx], body[j2_idx]
+        t0, t1, t2 = _tgt_idx(j0), _tgt_idx(j1), _tgt_idx(j2)
+        if (
+            j0.mnemonic in ("je", "jz")
+            and j1.mnemonic in ("je", "jz")
+            and j2.mnemonic in ("jne", "jnz")
+            and t0 is not None
+            and t1 is not None
+            and t2 is not None
+            and j0_idx < t2 < j1_idx < t1 < j2_idx
+            and t0 >= j2_idx + 1
+        ):
+            # Case B1: 3-arg `eastl_uninit_copy_u32_loop(first, last, dst)` with `sub r_first, r_dst`
+            arg_reg = {}
+            saved_before_j0 = []
+            saved_after_j0 = []
+            cmp_regs = None
+            sub_pair = None
+            esp_d = 0
+            ok_hdr = True
+            for idx in range(0, t2):
+                if idx == j0_idx:
+                    continue
+                ins = body[idx]
+                if _is_nop_pad(ins):
+                    continue
+                m, ops = ins.mnemonic, ins.operands
+                if m == "push" and len(ops) == 1 and ops[0].type == X86_OP_REG and ops[0].reg in (X86_REG_EBX, X86_REG_ESI, X86_REG_EDI, X86_REG_EBP):
+                    if idx < j0_idx:
+                        saved_before_j0.append(ops[0].reg)
+                    else:
+                        saved_after_j0.append(ops[0].reg)
+                    if not has_ebp:
+                        esp_d += 4
+                    continue
+                if has_ebp and m == "sub" and len(ops) == 2 and _is_reg(ops[0], X86_REG_ESP) is not None and _is_imm(ops[1]) is not None:
+                    continue
+                if m == "mov" and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg in (X86_REG_EAX, X86_REG_ECX, X86_REG_EDX, X86_REG_EBX, X86_REG_ESI, X86_REG_EDI):
+                    aidx = _arg_slot_index(ops[1], arg_base_reg, arg_base_off + esp_d, 4)
+                    if aidx in (0, 1, 2) and aidx not in arg_reg:
+                        arg_reg[aidx] = ops[0].reg
+                        continue
+                if m == "cmp" and len(ops) == 2 and idx < j0_idx and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG:
+                    cmp_regs = (ops[0].reg, ops[1].reg)
+                    continue
+                if m == "sub" and len(ops) == 2 and idx > j0_idx and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG:
+                    sub_pair = (ops[0].reg, ops[1].reg)
+                    continue
+                ok_hdr = False
+                break
+            pops_mid = [ins.operands[0].reg for ins in body[j2_idx + 1 : t0] if ins.mnemonic == "pop" and len(ins.operands) == 1 and ins.operands[0].type == X86_OP_REG]
+            pops_end = [ins.operands[0].reg for ins in body[t0:] if ins.mnemonic == "pop" and len(ins.operands) == 1 and ins.operands[0].type == X86_OP_REG]
+            if (
+                ok_hdr
+                and len(pops_mid) == len(body[j2_idx + 1 : t0])
+                and len(pops_end) == len(body[t0:])
+                and pops_mid == list(reversed(saved_after_j0))
+                and pops_end == list(reversed(saved_before_j0))
+                and set(arg_reg.keys()) == {0, 1, 2}
+                and cmp_regs is not None
+                and sub_pair is not None
+            ):
+                r0, r1, r2 = arg_reg[0], arg_reg[1], arg_reg[2]
+                if (
+                    len({r0, r1, r2}) == 3
+                    and set(cmp_regs) == {r0, r1}
+                    and sub_pair == (r0, r2)
+                    and t2 == j1_idx - 1
+                    and body[t2].mnemonic == "test"
+                    and len(body[t2].operands) == 2
+                    and _is_reg(body[t2].operands[0], r2) is not None
+                    and _is_reg(body[t2].operands[1], r2) is not None
+                ):
+                    ptr_delta = {r0: 0, r1: 0, r2: 0}
+                    res = _parse_loop_word_copies(body[j1_idx + 1 : j2_idx], ptr_delta, sub_pair=(r0, r2))
+                    if res is not None and res[1] and ptr_delta[r2] > 0 and ptr_delta[r0] == 0 and ptr_delta[r1] == 0:
+                        copies, _ = res
+                        stride = ptr_delta[r2]
+                        offs = sorted(c[3] for c in copies)
+                        if all(c[0] == r0 and c[2] == r2 and c[1] == c[3] and 0 <= c[3] < stride and (c[3] % 4) == 0 for c in copies) and len(set(offs)) == len(offs):
+                            return {
+                                "family": "eastl_uninit_copy_u32_loop",
+                                "stride": stride,
+                                "word_offsets": offs,
+                                "arg_count": max(ret_imm // 4, 3),
+                                "stack_cleanup": ret_imm,
+                            }
+
+            # Case B2: 4-arg `eastl_uninit_copy_out_u32_loop(out_end, first, last, dst)` (`0x004461a0`, `0x004461f0`, `0x00414b40`, `0x004c80c0`)
+            arg_reg4: dict[int, int] = {}
+            saved_b: list[int] = []
+            saved_a: list[int] = []
+            alias_map: dict[int, tuple[int, int]] = {}
+            cmp_regs4: tuple[int, int] | None = None
+            init_out_store: tuple[int, int] | None = None
+            esp_d = 0
+            ok_h4 = True
+            for idx in range(0, t2):
+                if idx == j0_idx:
+                    continue
+                ins = body[idx]
+                if _is_nop_pad(ins):
+                    continue
+                m, ops = ins.mnemonic, ins.operands
+                if m == "push" and len(ops) == 1 and ops[0].type == X86_OP_REG and ops[0].reg in (X86_REG_EBX, X86_REG_ESI, X86_REG_EDI, X86_REG_EBP):
+                    if idx < j0_idx:
+                        saved_b.append(ops[0].reg)
+                    else:
+                        saved_a.append(ops[0].reg)
+                    if not has_ebp:
+                        esp_d += 4
+                    continue
+                if has_ebp and m == "sub" and len(ops) == 2 and _is_reg(ops[0], X86_REG_ESP) is not None and _is_imm(ops[1]) is not None:
+                    continue
+                if m == "mov" and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg in (X86_REG_EAX, X86_REG_ECX, X86_REG_EDX, X86_REG_EBX, X86_REG_ESI, X86_REG_EDI, X86_REG_EBP):
+                    aidx = _arg_slot_index(ops[1], arg_base_reg, arg_base_off + esp_d, 4)
+                    if aidx in (0, 1, 2, 3) and aidx not in arg_reg4:
+                        arg_reg4[aidx] = ops[0].reg
+                        continue
+                if m == "mov" and len(ops) == 2 and ops[0].type == X86_OP_MEM and ops[0].size == 4 and ops[0].mem.index == X86_REG_INVALID and ops[0].mem.segment == X86_REG_INVALID and int(ops[0].mem.disp) == 0 and ops[1].type == X86_OP_REG:
+                    init_out_store = (ops[0].mem.base, ops[1].reg)
+                    continue
+                if m == "cmp" and len(ops) == 2 and idx < j0_idx and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG:
+                    cmp_regs4 = (ops[0].reg, ops[1].reg)
+                    continue
+                if m == "lea" and len(ops) == 2 and idx > j0_idx and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_MEM and ops[1].mem.index == X86_REG_INVALID and ops[1].mem.segment == X86_REG_INVALID:
+                    alias_map[ops[0].reg] = (ops[1].mem.base, int(ops[1].mem.disp))
+                    continue
+                ok_h4 = False
+                break
+
+            if (
+                ok_h4
+                and set(arg_reg4.keys()) == {0, 1, 2, 3}
+                and cmp_regs4 is not None
+                and init_out_store is not None
+            ):
+                r_out, r_f, r_l, r_d = arg_reg4[0], arg_reg4[1], arg_reg4[2], arg_reg4[3]
+                if (
+                    len({r_out, r_f, r_l, r_d}) == 4
+                    and set(cmp_regs4) == {r_f, r_l}
+                    and init_out_store == (r_out, r_d)
+                    and t2 == j1_idx - 1
+                    and body[t2].mnemonic == "test"
+                    and len(body[t2].operands) == 2
+                    and _is_reg(body[t2].operands[0], r_d) is not None
+                    and _is_reg(body[t2].operands[1], r_d) is not None
+                ):
+                    # Check tail between j2 and t0: must contain `mov [r_out], r_d` + pops of saved_a
+                    saw_final_out = False
+                    pops_m4: list[int] = []
+                    ok_tail4 = True
+                    for ins in body[j2_idx + 1 : t0]:
+                        if ins.mnemonic == "pop" and len(ins.operands) == 1 and ins.operands[0].type == X86_OP_REG:
+                            pops_m4.append(ins.operands[0].reg)
+                        elif (
+                            ins.mnemonic == "mov"
+                            and len(ins.operands) == 2
+                            and _is_base_disp_mem(ins.operands[0], r_out, 4) == 0
+                            and _is_reg(ins.operands[1], r_d) is not None
+                        ):
+                            saw_final_out = True
+                        else:
+                            ok_tail4 = False
+                            break
+                    pops_e4 = [ins.operands[0].reg for ins in body[t0:] if ins.mnemonic == "pop" and len(ins.operands) == 1 and ins.operands[0].type == X86_OP_REG]
+                    if (
+                        ok_tail4
+                        and saw_final_out
+                        and len(pops_e4) == len(body[t0:])
+                        and pops_m4 == list(reversed(saved_a))
+                        and pops_e4 == list(reversed(saved_b))
+                    ):
+                        ptr_delta = {r_f: 0, r_l: 0, r_d: 0}
+                        res = _parse_loop_word_copies(body[j1_idx + 1 : j2_idx], ptr_delta, extra_base_off=alias_map)
+                        if res is not None and res[1] and ptr_delta[r_f] > 0 and ptr_delta[r_d] == ptr_delta[r_f] and ptr_delta[r_l] == 0:
+                            copies, _ = res
+                            stride = ptr_delta[r_f]
+                            offs = sorted(c[3] for c in copies)
+                            if all(c[0] == r_f and c[2] == r_d and c[1] == c[3] and 0 <= c[3] < stride and (c[3] % 4) == 0 for c in copies) and len(set(offs)) == len(offs):
+                                return {
+                                    "family": "eastl_uninit_copy_out_u32_loop",
+                                    "stride": stride,
+                                    "word_offsets": offs,
+                                    "arg_count": max(ret_imm // 4, 4),
+                                    "stack_cleanup": ret_imm,
+                                }
+
+        # Case B3: 3-arg `eastl_uninit_fill_n_u32_loop(first, n, val_ptr)` (`0x0041a9e0`, `0x00439a50`, `0x004474c0`, `0x00590e00`)
+        if (
+            j0.mnemonic in ("jbe", "jle", "je", "jz")
+            and j1.mnemonic in ("je", "jz")
+            and j2.mnemonic in ("ja", "jg", "jne", "jnz")
+            and t0 is not None
+            and t1 is not None
+            and t2 is not None
+            and j0_idx < t2 < j1_idx < t1 < j2_idx
+            and t0 >= j2_idx + 1
+        ):
+            arg_reg = {}
+            saved_b = []
+            saved_a = []
+            esp_d = 0
+            ok_hf = True
+            test_n_reg: int | None = None
+            dst_pre_shift = 0
+            for idx in range(0, t2):
+                if idx == j0_idx:
+                    continue
+                ins = body[idx]
+                if _is_nop_pad(ins):
+                    continue
+                m, ops = ins.mnemonic, ins.operands
+                if m == "push" and len(ops) == 1 and ops[0].type == X86_OP_REG and ops[0].reg in (X86_REG_EBX, X86_REG_ESI, X86_REG_EDI, X86_REG_EBP):
+                    if idx < j0_idx:
+                        saved_b.append(ops[0].reg)
+                    else:
+                        saved_a.append(ops[0].reg)
+                    if not has_ebp:
+                        esp_d += 4
+                    continue
+                if has_ebp and m == "sub" and len(ops) == 2 and _is_reg(ops[0], X86_REG_ESP) is not None and _is_imm(ops[1]) is not None:
+                    continue
+                if m == "mov" and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg in (X86_REG_EAX, X86_REG_ECX, X86_REG_EDX, X86_REG_EBX, X86_REG_ESI, X86_REG_EDI):
+                    aidx = _arg_slot_index(ops[1], arg_base_reg, arg_base_off + esp_d, 4)
+                    if aidx in (0, 1, 2) and aidx not in arg_reg:
+                        arg_reg[aidx] = ops[0].reg
+                        continue
+                if m == "test" and len(ops) == 2 and idx < j0_idx and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG and ops[0].reg == ops[1].reg:
+                    test_n_reg = ops[0].reg
+                    continue
+                if m == "add" and len(ops) == 2 and idx > j0_idx and 0 in arg_reg and _is_reg(ops[0], arg_reg[0]) is not None:
+                    sh = _is_imm(ops[1])
+                    if sh is not None and 0 < sh <= 256 and (sh % 4) == 0 and dst_pre_shift == 0:
+                        dst_pre_shift = sh
+                        continue
+                ok_hf = False
+                break
+            pops_mf = [ins.operands[0].reg for ins in body[j2_idx + 1 : t0] if ins.mnemonic == "pop" and len(ins.operands) == 1 and ins.operands[0].type == X86_OP_REG]
+            pops_ef = [ins.operands[0].reg for ins in body[t0:] if ins.mnemonic == "pop" and len(ins.operands) == 1 and ins.operands[0].type == X86_OP_REG]
+            if (
+                ok_hf
+                and len(pops_mf) == len(body[j2_idx + 1 : t0])
+                and len(pops_ef) == len(body[t0:])
+                and pops_mf == list(reversed(saved_a))
+                and pops_ef == list(reversed(saved_b))
+                and set(arg_reg.keys()) == {0, 1, 2}
+                and test_n_reg == arg_reg[1]
+            ):
+                r_dst, r_n, r_val = arg_reg[0], arg_reg[1], arg_reg[2]
+                null_chk_ok = False
+                if len({r_dst, r_n, r_val}) == 3:
+                    if (
+                        dst_pre_shift == 0
+                        and t2 == j1_idx - 1
+                        and body[t2].mnemonic == "test"
+                        and len(body[t2].operands) == 2
+                        and _is_reg(body[t2].operands[0], r_dst) is not None
+                        and _is_reg(body[t2].operands[1], r_dst) is not None
+                    ):
+                        null_chk_ok = True
+                    elif (
+                        dst_pre_shift > 0
+                        and t2 == j1_idx - 2
+                        and body[t2].mnemonic == "lea"
+                        and len(body[t2].operands) == 2
+                        and body[t2].operands[0].type == X86_OP_REG
+                        and _is_base_disp_mem(body[t2].operands[1], r_dst) == -dst_pre_shift
+                        and body[t2 + 1].mnemonic == "test"
+                        and len(body[t2 + 1].operands) == 2
+                        and _is_reg(body[t2 + 1].operands[0], body[t2].operands[0].reg) is not None
+                        and _is_reg(body[t2 + 1].operands[1], body[t2].operands[0].reg) is not None
+                    ):
+                        null_chk_ok = True
+                if null_chk_ok:
+                    # Filter out `sub r_n, 1` / `dec r_n` and `test r_n, r_n` from the tail of loop body
+                    loop_ins = body[j1_idx + 1 : j2_idx]
+                    saw_dec = False
+                    saw_test = False
+                    copy_ins: list[Any] = []
+                    ok_fn = True
+                    for ins in loop_ins:
+                        if ins.mnemonic == "sub" and len(ins.operands) == 2 and _is_reg(ins.operands[0], r_n) is not None and _is_imm(ins.operands[1]) == 1:
+                            saw_dec = True
+                        elif ins.mnemonic == "dec" and len(ins.operands) == 1 and _is_reg(ins.operands[0], r_n) is not None:
+                            saw_dec = True
+                        elif ins.mnemonic == "test" and len(ins.operands) == 2 and _is_reg(ins.operands[0], r_n) is not None and _is_reg(ins.operands[1], r_n) is not None:
+                            saw_test = True
+                        else:
+                            copy_ins.append(ins)
+                    if ok_fn and saw_dec and saw_test:
+                        ptr_delta = {r_dst: dst_pre_shift, r_val: 0}
+                        res = _parse_loop_word_copies(copy_ins, ptr_delta)
+                        if res is not None and ptr_delta[r_dst] > dst_pre_shift and ptr_delta[r_val] == 0:
+                            copies, _ = res
+                            stride = ptr_delta[r_dst] - dst_pre_shift
+                            offs = sorted(c[3] for c in copies)
+                            if all(c[0] == r_val and c[2] == r_dst and c[1] == c[3] and 0 <= c[3] < stride and (c[3] % 4) == 0 for c in copies) and len(set(offs)) == len(offs):
+                                return {
+                                    "family": "eastl_uninit_fill_n_u32_loop",
+                                    "stride": stride,
+                                    "word_offsets": offs,
+                                    "arg_count": max(ret_imm // 4, 3),
+                                    "stack_cleanup": ret_imm,
+                                }
+
+        # Case B4: `eastl_remove_copy_u32_loop(first, last, dst, val_ptr)` (`0x00583740`)
+        if (
+            j0.mnemonic in ("je", "jz")
+            and j1.mnemonic in ("je", "jz")
+            and j2.mnemonic in ("jne", "jnz")
+            and t0 is not None
+            and t1 is not None
+            and t2 is not None
+            and j0_idx < t2 < j1_idx < t1 < j2_idx
+            and t0 >= j2_idx + 1
+            and len(body) <= 24
+        ):
+            # Look for: mov r_tmp, [r_f] ; cmp r_tmp, [r_val] ; je skip ; mov [r_d], r_tmp ; add r_d, 4 ; skip: add r_f, 4 ; cmp r_f, r_l ; jne loop
+            arg_reg4 = {}
+            saved_b = []
+            saved_a = []
+            cmp_regs4 = None
+            esp_d = 0
+            ok_hr = True
+            for idx in range(0, t2):
+                if idx == j0_idx:
+                    continue
+                ins = body[idx]
+                if _is_nop_pad(ins):
+                    continue
+                m, ops = ins.mnemonic, ins.operands
+                if m == "push" and len(ops) == 1 and ops[0].type == X86_OP_REG and ops[0].reg in (X86_REG_EBX, X86_REG_ESI, X86_REG_EDI):
+                    if idx < j0_idx:
+                        saved_b.append(ops[0].reg)
+                    else:
+                        saved_a.append(ops[0].reg)
+                    esp_d += 4
+                    continue
+                if m == "mov" and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg in (X86_REG_EAX, X86_REG_ECX, X86_REG_EDX, X86_REG_EBX, X86_REG_ESI, X86_REG_EDI):
+                    aidx = _arg_slot_index(ops[1], X86_REG_ESP, 4 + esp_d, 4)
+                    if aidx in (0, 1, 2, 3) and aidx not in arg_reg4:
+                        arg_reg4[aidx] = ops[0].reg
+                        continue
+                if m == "cmp" and len(ops) == 2 and idx < j0_idx and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG:
+                    cmp_regs4 = (ops[0].reg, ops[1].reg)
+                    continue
+                ok_hr = False
+                break
+            pops_mr = [ins.operands[0].reg for ins in body[j2_idx + 1 : t0] if ins.mnemonic == "pop" and len(ins.operands) == 1 and ins.operands[0].type == X86_OP_REG]
+            pops_er = [ins.operands[0].reg for ins in body[t0:] if ins.mnemonic == "pop" and len(ins.operands) == 1 and ins.operands[0].type == X86_OP_REG]
+            if (
+                ok_hr
+                and len(pops_mr) == len(body[j2_idx + 1 : t0])
+                and len(pops_er) == len(body[t0:])
+                and pops_mr == list(reversed(saved_a))
+                and pops_er == list(reversed(saved_b))
+                and set(arg_reg4.keys()) == {0, 1, 2, 3}
+                and cmp_regs4 is not None
+            ):
+                r_f, r_l, r_d, r_v = arg_reg4[0], arg_reg4[1], arg_reg4[2], arg_reg4[3]
+                if len({r_f, r_l, r_d, r_v}) == 4 and set(cmp_regs4) == {r_f, r_l} and r_d == X86_REG_EAX:
+                    # Check exact body: [t2..j1] = mov r_tmp,[r_f]; cmp r_tmp,[r_v] ; [j1+1..t1] = mov [r_d],r_tmp; add r_d,4 ; [t1..j2] = add r_f,4; cmp r_f,r_l
+                    b1 = body[t2:j1_idx]
+                    b2 = body[j1_idx + 1 : t1]
+                    b3 = body[t1:j2_idx]
+                    if (
+                        len(b1) == 2
+                        and len(b2) == 2
+                        and len(b3) == 2
+                        and b1[0].mnemonic == "mov"
+                        and b1[1].mnemonic == "cmp"
+                        and b2[0].mnemonic == "mov"
+                        and b2[1].mnemonic == "add"
+                        and b3[0].mnemonic == "add"
+                        and b3[1].mnemonic == "cmp"
+                        and b1[0].operands[0].type == X86_OP_REG
+                        and _is_base_disp_mem(b1[0].operands[1], r_f, 4) == 0
+                        and _is_reg(b1[1].operands[0], b1[0].operands[0].reg) is not None
+                        and _is_base_disp_mem(b1[1].operands[1], r_v, 4) == 0
+                        and _is_base_disp_mem(b2[0].operands[0], r_d, 4) == 0
+                        and _is_reg(b2[0].operands[1], b1[0].operands[0].reg) is not None
+                        and _is_reg(b2[1].operands[0], r_d) is not None
+                        and _is_imm(b2[1].operands[1]) == 4
+                        and _is_reg(b3[0].operands[0], r_f) is not None
+                        and _is_imm(b3[0].operands[1]) == 4
+                        and b3[1].operands[0].type == X86_OP_REG
+                        and b3[1].operands[1].type == X86_OP_REG
+                        and set((b3[1].operands[0].reg, b3[1].operands[1].reg)) == {r_f, r_l}
+                    ):
+                        return {
+                            "family": "eastl_remove_copy_u32_loop",
+                            "arg_count": max(ret_imm // 4, 4),
+                            "stack_cleanup": ret_imm,
+                        }
+
+    # --- Family C: `eastl_bsearch_u32_loop` (`0x0044c2d0`: upper_bound / lower_bound on u32 array) ---
+    if len(j_indices) == 4 and not has_ebp and len(body) <= 28:
+        j0_idx, j1_idx, j2_idx, j3_idx = j_indices
+        j0, j1, j2, j3 = body[j0_idx], body[j1_idx], body[j2_idx], body[j3_idx]
+        t0, t1, t2, t3 = _tgt_idx(j0), _tgt_idx(j1), _tgt_idx(j2), _tgt_idx(j3)
+        if (
+            j0.mnemonic == "jle"
+            and j1.mnemonic in ("jb", "jbe", "jl", "jle", "ja", "jae", "jg", "jge")
+            and j2.mnemonic == "jmp"
+            and j3.mnemonic == "jg"
+            and t0 == len(body)
+            and t3 is not None
+            and t1 is not None
+            and t2 is not None
+            and j0_idx < t3 < j1_idx < j2_idx < t1 < t2 < j3_idx
+        ):
+            # Verify `mov edx,[esp+8]; mov eax,[esp+4]; sub edx,eax; sar edx,2|3; test edx,edx; jle end`
+            sar_shift = _is_imm(body[3].operands[1]) if j0_idx == 5 and body[3].mnemonic == "sar" and len(body[3].operands) == 2 else None
+            if (
+                j0_idx == 5
+                and sar_shift in (2, 3)
+                and body[0].mnemonic == "mov"
+                and body[1].mnemonic == "mov"
+                and body[2].mnemonic == "sub"
+                and body[3].mnemonic == "sar"
+                and body[4].mnemonic == "test"
+                and _is_reg(body[0].operands[0], X86_REG_EDX) is not None
+                and _arg_slot_index(body[0].operands[1], X86_REG_ESP, 4, 4) == 1
+                and _is_reg(body[1].operands[0], X86_REG_EAX) is not None
+                and _arg_slot_index(body[1].operands[1], X86_REG_ESP, 4, 4) == 0
+                and _is_reg(body[2].operands[0], X86_REG_EDX) is not None
+                and _is_reg(body[2].operands[1], X86_REG_EAX) is not None
+                and _is_reg(body[3].operands[0], X86_REG_EDX) is not None
+                and _is_reg(body[4].operands[0], X86_REG_EDX) is not None
+                and _is_reg(body[4].operands[1], X86_REG_EDX) is not None
+            ):
+                bsearch_stride = 1 << sar_shift
+                # Check the cmp instruction right before j1: `cmp esi, [eax + ecx*stride]` or `cmp [eax + ecx*stride], esi`
+                cmp_ins = body[j1_idx - 1]
+                if cmp_ins.mnemonic == "cmp" and len(cmp_ins.operands) == 2:
+                    op0, op1 = cmp_ins.operands
+                    val_on_left = (
+                        op0.type == X86_OP_REG
+                        and op0.reg == X86_REG_ESI
+                        and op1.type == X86_OP_MEM
+                        and op1.size == 4
+                        and op1.mem.base == X86_REG_EAX
+                        and op1.mem.index == X86_REG_ECX
+                        and op1.mem.scale == bsearch_stride
+                        and int(op1.mem.disp) == 0
+                    )
+                    val_on_right = (
+                        op1.type == X86_OP_REG
+                        and op1.reg == X86_REG_ESI
+                        and op0.type == X86_OP_MEM
+                        and op0.size == 4
+                        and op0.mem.base == X86_REG_EAX
+                        and op0.mem.index == X86_REG_ECX
+                        and op0.mem.scale == bsearch_stride
+                        and int(op0.mem.disp) == 0
+                    )
+                    if (val_on_left or val_on_right) and t1 == j2_idx + 1 and t2 == t1 + 1 and body[t1].mnemonic == "mov" and _is_reg(body[t1].operands[0], X86_REG_EDX) is not None and _is_reg(body[t1].operands[1], X86_REG_ECX) is not None:
+                        # Check header loads arg2 into ecx, mov esi, [ecx]
+                        hdr2 = [ins for ins in body[j0_idx + 1 : t3] if not _is_nop_pad(ins)]
+                        if (
+                            len(hdr2) == 4
+                            and hdr2[0].mnemonic == "mov"
+                            and _is_reg(hdr2[0].operands[0], X86_REG_ECX) is not None
+                            and _arg_slot_index(hdr2[0].operands[1], X86_REG_ESP, 4, 4) == 2
+                            and hdr2[1].mnemonic == "push"
+                            and _is_reg(hdr2[1].operands[0], X86_REG_ESI) is not None
+                            and hdr2[2].mnemonic == "mov"
+                            and _is_reg(hdr2[2].operands[0], X86_REG_ESI) is not None
+                            and _is_base_disp_mem(hdr2[2].operands[1], X86_REG_ECX, 4) == 0
+                            and hdr2[3].mnemonic == "push"
+                            and _is_reg(hdr2[3].operands[0], X86_REG_EDI) is not None
+                        ):
+                            return {
+                                "family": "eastl_bsearch_u32_loop",
+                                "jcc": j1.mnemonic,
+                                "val_on_left": val_on_left,
+                                "stride": bsearch_stride,
+                                "arg_count": max(ret_imm // 4, 3),
+                                "stack_cleanup": ret_imm,
+                            }
+
+    # --- Family D: `eastl_vector_erase_u32_loop(this, first, last)` (`0x0041bd00`, `0x00468e00`) ---
+    if len(j_indices) == 2 and not has_ebp and ret_imm == 8:
+        j0_idx, j1_idx = j_indices
+        j0, j1 = body[j0_idx], body[j1_idx]
+        t0, t1 = _tgt_idx(j0), _tgt_idx(j1)
+        if (
+            j0.mnemonic in ("je", "jz")
+            and j1.mnemonic in ("jne", "jnz")
+            and t0 is not None
+            and t1 is not None
+            and j0_idx < t1 < j1_idx < t0 < len(body)
+        ):
+            # Look for `add dword ptr [this_reg + end_off], r_delta` in the tail [t0..end]
+            end_off: int | None = None
+            r_this_tail: int | None = None
+            r_delta_tail: int | None = None
+            for ins in body[t0:]:
+                if (
+                    ins.mnemonic == "add"
+                    and len(ins.operands) == 2
+                    and ins.operands[0].type == X86_OP_MEM
+                    and ins.operands[0].size == 4
+                    and ins.operands[0].mem.index == X86_REG_INVALID
+                    and ins.operands[0].mem.segment == X86_REG_INVALID
+                    and ins.operands[1].type == X86_OP_REG
+                ):
+                    d_end = int(ins.operands[0].mem.disp)
+                    if 0 <= d_end <= 16 and (d_end % 4) == 0:
+                        end_off = d_end
+                        r_this_tail = ins.operands[0].mem.base
+                        r_delta_tail = ins.operands[1].reg
+                        break
+            if end_off is not None and r_this_tail == X86_REG_ECX and r_delta_tail is not None:
+                # Parse header [0..t1) for mEnd = [ecx + end_off], arg0 (first), arg1 (last), and loop cursor copies
+                esp_d = 0
+                r_first: int | None = None
+                r_last: int | None = None
+                r_end: int | None = None
+                r_dst_cur: int | None = None
+                r_src_cur: int | None = None
+                cmp_end: tuple[int, int] | None = None
+                ok_ve = True
+                for idx in range(0, t1):
+                    if idx == j0_idx:
+                        continue
+                    ins = body[idx]
+                    if _is_nop_pad(ins):
+                        continue
+                    m, ops = ins.mnemonic, ins.operands
+                    if m == "push" and len(ops) == 1 and ops[0].type == X86_OP_REG:
+                        esp_d += 4
+                        continue
+                    if m == "mov" and len(ops) == 2:
+                        op0, op1 = ops
+                        # Spill of ecx to local stack slot (`mov [esp + k], ecx`)
+                        if op0.type == X86_OP_MEM and op0.mem.base == X86_REG_ESP and _is_reg(op1, X86_REG_ECX) is not None:
+                            continue
+                        if op0.type == X86_OP_REG:
+                            if _is_base_disp_mem(op1, X86_REG_ECX, 4) == end_off and r_end is None:
+                                r_end = op0.reg
+                                continue
+                            aidx = _arg_slot_index(op1, X86_REG_ESP, 4 + esp_d, 4)
+                            if aidx == 0 and r_first is None:
+                                r_first = op0.reg
+                                r_dst_cur = op0.reg
+                                continue
+                            if aidx == 1 and r_last is None:
+                                r_last = op0.reg
+                                r_src_cur = op0.reg
+                                continue
+                            if op1.type == X86_OP_REG:
+                                if op1.reg == r_first:
+                                    r_dst_cur = op0.reg
+                                    continue
+                                if op1.reg == r_last:
+                                    r_src_cur = op0.reg
+                                    continue
+                    if m == "cmp" and len(ops) == 2 and idx < j0_idx and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG:
+                        cmp_end = (ops[0].reg, ops[1].reg)
+                        continue
+                    ok_ve = False
+                    break
+                if (
+                    ok_ve
+                    and r_first is not None
+                    and r_last is not None
+                    and r_end is not None
+                    and r_dst_cur is not None
+                    and r_src_cur is not None
+                    and cmp_end is not None
+                    and set(cmp_end) == {r_last, r_end}
+                    and r_dst_cur != r_src_cur
+                ):
+                    # Verify tail computes `r_delta_tail = -((r_last - r_first))` (power-of-2 sar/shl OR magic imul division) and returns `r_first` in eax
+                    tail_ins = body[t0:]
+                    has_sub_last_first = any(
+                        ins.mnemonic == "sub"
+                        and len(ins.operands) == 2
+                        and _is_reg(ins.operands[0], r_last) is not None
+                        and _is_reg(ins.operands[1], r_first) is not None
+                        for ins in tail_ins
+                    )
+                    has_neg_or_imul = any(
+                        (ins.mnemonic == "neg" and len(ins.operands) == 1)
+                        or (ins.mnemonic == "imul" and len(ins.operands) == 1 and _is_reg(ins.operands[0], r_last) is not None)
+                        for ins in tail_ins
+                    )
+                    ret_first_ok = r_first == X86_REG_EAX or any(
+                        ins.mnemonic == "mov"
+                        and len(ins.operands) == 2
+                        and _is_reg(ins.operands[0], X86_REG_EAX) is not None
+                        and _is_reg(ins.operands[1], r_first) is not None
+                        for ins in tail_ins
+                    )
+                    if has_sub_last_first and has_neg_or_imul and ret_first_ok:
+                        ptr_delta = {r_src_cur: 0, r_dst_cur: 0, r_end: 0}
+                        res = _parse_loop_word_copies(body[t1:j1_idx], ptr_delta)
+                        if res is not None and res[1] and ptr_delta[r_src_cur] > 0 and ptr_delta[r_dst_cur] == ptr_delta[r_src_cur] and ptr_delta[r_end] == 0:
+                            copies, _ = res
+                            stride = ptr_delta[r_src_cur]
+                            offs = sorted(c[3] for c in copies)
+                            if all(c[0] == r_src_cur and c[2] == r_dst_cur and c[1] == c[3] and 0 <= c[3] < stride and (c[3] % 4) == 0 for c in copies) and len(set(offs)) == len(offs):
+                                return {
+                                    "family": "eastl_vector_erase_u32_loop",
+                                    "end_offset": end_off,
+                                    "stride": stride,
+                                    "word_offsets": offs,
+                                    "arg_count": 2,
+                                    "stack_cleanup": 8,
+                                }
+
+    return None
+
+
+def _match_eastl_rbtree_find(insns: list[Any]) -> dict[str, Any] | None:
+    """Match MSVC 8.0 `eastl::rbtree<u32>::find(out_iter, key_ptr)` (`0x004149c0`)."""
+    body = [ins for ins in insns if not _is_nop_pad(ins)]
+    if len(body) != 31:
+        return None
+    if any(i.mnemonic in ("call", "loop", "int3") for i in body):
+        return None
+    if _ret_imm(body[26]) != 8 or _ret_imm(body[30]) != 8:
+        return None
+    # Check exact structure of 0x004149c0
+    if not (
+        body[0].mnemonic == "mov"
+        and _is_reg(body[0].operands[0], X86_REG_EAX) is not None
+        and _is_base_disp_mem(body[0].operands[1], X86_REG_ECX, 4) == 0xC
+        and body[1].mnemonic == "test"
+        and _is_reg(body[1].operands[0], X86_REG_EAX) is not None
+        and _is_reg(body[1].operands[1], X86_REG_EAX) is not None
+        and body[2].mnemonic == "lea"
+        and _is_reg(body[2].operands[0], X86_REG_EDX) is not None
+        and _is_base_disp_mem(body[2].operands[1], X86_REG_ECX) == 4
+        and body[3].mnemonic == "push"
+        and _is_reg(body[3].operands[0], X86_REG_EDI) is not None
+        and body[4].mnemonic == "mov"
+        and _is_reg(body[4].operands[0], X86_REG_EDI) is not None
+        and _arg_slot_index(body[4].operands[1], X86_REG_ESP, 8, 4) == 1
+        and body[5].mnemonic == "mov"
+        and _is_reg(body[5].operands[0], X86_REG_ECX) is not None
+        and _is_reg(body[5].operands[1], X86_REG_EDX) is not None
+        and body[6].mnemonic in ("je", "jz")
+        and body[6].operands[0].type == X86_OP_IMM
+        and (body[6].operands[0].imm & 0xFFFFFFFF) == body[18].address
+        and body[7].mnemonic == "push"
+        and _is_reg(body[7].operands[0], X86_REG_ESI) is not None
+        and body[8].mnemonic == "mov"
+        and _is_reg(body[8].operands[0], X86_REG_ESI) is not None
+        and _is_base_disp_mem(body[8].operands[1], X86_REG_EDI, 4) == 0
+        and body[9].mnemonic == "cmp"
+        and len(body[9].operands) == 2
+        and body[10].mnemonic in ("jb", "jl", "ja", "jg")
+        and body[10].operands[0].type == X86_OP_IMM
+        and (body[10].operands[0].imm & 0xFFFFFFFF) == body[14].address
+        and body[11].mnemonic == "mov"
+        and _is_reg(body[11].operands[0], X86_REG_ECX) is not None
+        and _is_reg(body[11].operands[1], X86_REG_EAX) is not None
+        and body[12].mnemonic == "mov"
+        and _is_reg(body[12].operands[0], X86_REG_EAX) is not None
+        and _is_base_disp_mem(body[12].operands[1], X86_REG_EAX, 4) == 4
+        and body[13].mnemonic == "jmp"
+        and body[13].operands[0].type == X86_OP_IMM
+        and (body[13].operands[0].imm & 0xFFFFFFFF) == body[15].address
+        and body[14].mnemonic == "mov"
+        and _is_reg(body[14].operands[0], X86_REG_EAX) is not None
+        and _is_base_disp_mem(body[14].operands[1], X86_REG_EAX, 4) == 0
+        and body[15].mnemonic == "test"
+        and _is_reg(body[15].operands[0], X86_REG_EAX) is not None
+        and _is_reg(body[15].operands[1], X86_REG_EAX) is not None
+        and body[16].mnemonic in ("jne", "jnz")
+        and body[16].operands[0].type == X86_OP_IMM
+        and (body[16].operands[0].imm & 0xFFFFFFFF) == body[9].address
+        and body[17].mnemonic == "pop"
+        and _is_reg(body[17].operands[0], X86_REG_ESI) is not None
+        and body[18].mnemonic == "cmp"
+        and _is_reg(body[18].operands[0], X86_REG_ECX) is not None
+        and _is_reg(body[18].operands[1], X86_REG_EDX) is not None
+        and body[19].mnemonic in ("je", "jz")
+        and body[19].operands[0].type == X86_OP_IMM
+        and (body[19].operands[0].imm & 0xFFFFFFFF) == body[27].address
+        and body[20].mnemonic == "mov"
+        and _is_reg(body[20].operands[0], X86_REG_EAX) is not None
+        and _is_base_disp_mem(body[20].operands[1], X86_REG_EDI, 4) == 0
+        and body[21].mnemonic == "cmp"
+        and len(body[21].operands) == 2
+        and body[22].mnemonic == body[10].mnemonic
+        and body[22].operands[0].type == X86_OP_IMM
+        and (body[22].operands[0].imm & 0xFFFFFFFF) == body[27].address
+        and body[23].mnemonic == "mov"
+        and _is_reg(body[23].operands[0], X86_REG_EAX) is not None
+        and _arg_slot_index(body[23].operands[1], X86_REG_ESP, 8, 4) == 0
+        and body[24].mnemonic == "mov"
+        and _is_base_disp_mem(body[24].operands[0], X86_REG_EAX, 4) == 0
+        and _is_reg(body[24].operands[1], X86_REG_ECX) is not None
+        and body[25].mnemonic == "pop"
+        and _is_reg(body[25].operands[0], X86_REG_EDI) is not None
+        and body[27].mnemonic == "mov"
+        and _is_reg(body[27].operands[0], X86_REG_EAX) is not None
+        and _arg_slot_index(body[27].operands[1], X86_REG_ESP, 8, 4) == 0
+        and body[28].mnemonic == "mov"
+        and _is_base_disp_mem(body[28].operands[0], X86_REG_EAX, 4) == 0
+        and _is_reg(body[28].operands[1], X86_REG_EDX) is not None
+        and body[29].mnemonic == "pop"
+        and _is_reg(body[29].operands[0], X86_REG_EDI) is not None
+    ):
+        return None
+    # Verify key offset in body[9] (`cmp [eax+key_off], esi`) and body[21] (`cmp eax, [ecx+key_off]`)
+    key_off1 = _is_base_disp_mem(body[9].operands[0], X86_REG_EAX, 4)
+    key_off2 = _is_base_disp_mem(body[21].operands[1], X86_REG_ECX, 4)
+    if (
+        key_off1 is None
+        or key_off2 is None
+        or key_off1 != key_off2
+        or _is_reg(body[9].operands[1], X86_REG_ESI) is None
+        or _is_reg(body[21].operands[0], X86_REG_EAX) is None
+        or not (8 <= key_off1 <= 256 and (key_off1 % 4) == 0)
+    ):
+        return None
+    return {
+        "family": "eastl_rbtree_find_u32",
+        "key_offset": key_off1,
+        "jcc": body[10].mnemonic,
+        "arg_count": 2,
+        "stack_cleanup": 8,
+    }
+
+
+def _match_eastl_hashtable_find(insns: list[Any]) -> dict[str, Any] | None:
+    """Match MSVC 8.0 `eastl::hashtable<u32>::find(out_iter, key_ptr)` (`0x0041b340`)."""
+    body = [ins for ins in insns if not _is_nop_pad(ins)]
+    if len(body) != 36:
+        return None
+    if any(i.mnemonic in ("call", "loop", "int3") for i in body):
+        return None
+    if _ret_imm(body[32]) != 8:
+        return None
+    if not (
+        body[0].mnemonic == "mov"
+        and _is_reg(body[0].operands[0], X86_REG_EAX) is not None
+        and _arg_slot_index(body[0].operands[1], X86_REG_ESP, 4, 4) == 1
+        and body[1].mnemonic == "sub"
+        and _is_reg(body[1].operands[0], X86_REG_ESP) is not None
+        and _is_imm(body[1].operands[1]) == 8
+        and body[2].mnemonic == "push"
+        and _is_reg(body[2].operands[0], X86_REG_ESI) is not None
+        and body[3].mnemonic == "mov"
+        and _is_reg(body[3].operands[0], X86_REG_ESI) is not None
+        and _is_base_disp_mem(body[3].operands[1], X86_REG_EAX, 4) == 0
+        and body[4].mnemonic == "xor"
+        and _is_reg(body[4].operands[0], X86_REG_EDX) is not None
+        and _is_reg(body[4].operands[1], X86_REG_EDX) is not None
+        and body[5].mnemonic == "push"
+        and _is_reg(body[5].operands[0], X86_REG_EDI) is not None
+        and body[6].mnemonic == "mov"
+        and _is_reg(body[6].operands[0], X86_REG_EDI) is not None
+        and _is_base_disp_mem(body[6].operands[1], X86_REG_ECX, 4) == 8
+        and body[7].mnemonic == "mov"
+        and _is_reg(body[7].operands[0], X86_REG_EAX) is not None
+        and _is_reg(body[7].operands[1], X86_REG_ESI) is not None
+        and body[8].mnemonic == "div"
+        and len(body[8].operands) == 1
+        and _is_reg(body[8].operands[0], X86_REG_EDI) is not None
+        and body[9].mnemonic == "mov"
+        and _is_reg(body[9].operands[0], X86_REG_ECX) is not None
+        and _is_base_disp_mem(body[9].operands[1], X86_REG_ECX, 4) == 4
+        and body[10].mnemonic == "mov"
+        and _is_reg(body[10].operands[0], X86_REG_EAX) is not None
+        and body[10].operands[1].type == X86_OP_MEM
+        and body[10].operands[1].size == 4
+        and body[10].operands[1].mem.base == X86_REG_ECX
+        and body[10].operands[1].mem.index == X86_REG_EDX
+        and body[10].operands[1].mem.scale == 4
+        and int(body[10].operands[1].mem.disp) == 0
+        and body[11].mnemonic == "test"
+        and _is_reg(body[11].operands[0], X86_REG_EAX) is not None
+        and _is_reg(body[11].operands[1], X86_REG_EAX) is not None
+        and body[12].mnemonic == "lea"
+        and _is_reg(body[12].operands[0], X86_REG_EDX) is not None
+        and body[13].mnemonic in ("je", "jz")
+        and (body[13].operands[0].imm & 0xFFFFFFFF) == body[19].address
+        and body[14].mnemonic == "cmp"
+        and _is_reg(body[14].operands[0], X86_REG_ESI) is not None
+        and _is_base_disp_mem(body[14].operands[1], X86_REG_EAX, 4) == 0
+        and body[15].mnemonic in ("je", "jz")
+        and (body[15].operands[0].imm & 0xFFFFFFFF) == body[33].address
+        and body[16].mnemonic == "mov"
+        and _is_reg(body[16].operands[0], X86_REG_EAX) is not None
+        and body[17].mnemonic == "test"
+        and _is_reg(body[17].operands[0], X86_REG_EAX) is not None
+        and _is_reg(body[17].operands[1], X86_REG_EAX) is not None
+        and body[18].mnemonic in ("jne", "jnz")
+        and (body[18].operands[0].imm & 0xFFFFFFFF) == body[14].address
+        and body[19].mnemonic == "lea"
+        and _is_reg(body[19].operands[0], X86_REG_EAX) is not None
+        and body[23].mnemonic == "mov"
+        and _is_reg(body[23].operands[0], X86_REG_EAX) is not None
+        and _arg_slot_index(body[23].operands[1], X86_REG_ESP, 20, 4) == 0
+        and body[28].mnemonic == "mov"
+        and _is_base_disp_mem(body[28].operands[0], X86_REG_EAX, 4) == 0
+        and body[29].mnemonic == "mov"
+        and _is_base_disp_mem(body[29].operands[0], X86_REG_EAX, 4) == 4
+        and body[35].mnemonic == "jmp"
+        and (body[35].operands[0].imm & 0xFFFFFFFF) == body[23].address
+    ):
+        return None
+    next_off = _is_base_disp_mem(body[16].operands[1], X86_REG_EAX, 4)
+    if next_off is None or not (4 <= next_off <= 128 and (next_off % 4) == 0):
+        return None
+    return {
+        "family": "eastl_hashtable_find_u32",
+        "next_offset": next_off,
+        "arg_count": 2,
+        "stack_cleanup": 8,
+    }
+
+
+def _match_mutate_ssa(
+    body: list[Any],
+    *,
+    target_mode: str,
+    arg_base_reg: int,
+    arg_base_off: int,
+    ret_imm: int,
+    has_ebp_frame: bool,
+    rdata_secs: list[tuple[int, int, bytes]] | tuple[tuple[int, int, bytes], ...],
+) -> dict[str, Any] | None:
+    """Symbolically lift a straight-line integer/float32 SSA mutator storing to `[ecx+d]` or `[arg0+d]`."""
+    if not (2 <= len(body) <= 48):
+        return None
+    if target_mode == "this":
+        target_tag = "this_ptr"
+        target_arg_idx: int | None = None
+    elif target_mode == "arg0":
+        target_tag = "arg0_ptr"
+        target_arg_idx = 0
+    else:
+        return None
+
+    regs: dict[str, Any] = {
+        "eax": None,
+        "ecx": ("this_ptr", 0),
+        "edx": None,
+        "ebx": None,
+        "esi": None,
+        "edi": None,
+        "xmm0": None,
+        "xmm1": None,
+        "xmm2": None,
+        "xmm3": None,
+        "xmm4": None,
+        "xmm5": None,
+        "xmm6": None,
+        "xmm7": None,
+    }
+    fpu_stack: list[Any] = []
+    saved_regs: list[int] = []
+    esp_delta = 0
+    ops_out: list[dict[str, Any]] = []
+    stores_out: list[dict[str, Any]] = []
+    next_tmp = 0
+    max_arg_idx = -1
+    ptr_args: set[int] = set()
+    scalar_args: set[int] = set()
+    rdata_vas: set[int] = set()
+    reads_this = False
+    max_this_off = 0
+    max_target_off = 0
+    max_ptr_arg_off = 0
+    has_float_ops = False
+
+    def _new_tmp() -> str:
+        nonlocal next_tmp
+        t = f"t{next_tmp}"
+        next_tmp += 1
+        return t
+
+    def _can_write_gpr(reg_id: int) -> bool:
+        g = REG32_GROUP.get(reg_id)
+        if g is None:
+            return False
+        if g in CALLEE_SAVED_GROUPS:
+            reg32 = {"ebx": X86_REG_EBX, "esi": X86_REG_ESI, "edi": X86_REG_EDI}[g]
+            return reg32 in saved_regs
+        return True
+
+    def _as_u32_var(val: Any) -> str | None:
+        if val is None:
+            return None
+        if val[0] == "var":
+            return val[1]
+        if val[0] == "const":
+            t = _new_tmp()
+            ops_out.append({"dst": t, "op": "const", "val": val[1] & 0xFFFFFFFF})
+            return t
+        if val[0] == "arg":
+            scalar_args.add(val[1])
+            t = _new_tmp()
+            ops_out.append({"dst": t, "op": "arg", "index": val[1]})
+            return t
+        return None
+
+    def _read_op(op: Any, sz: int, signed: bool = False) -> Any:
+        nonlocal max_arg_idx, max_this_off, max_target_off, max_ptr_arg_off, reads_this
+        if op.type == X86_OP_IMM:
+            imm = op.imm
+            if signed and sz == 1:
+                imm = (imm & 0xFF) - 0x100 if (imm & 0x80) else (imm & 0xFF)
+            elif signed and sz == 2:
+                imm = (imm & 0xFFFF) - 0x10000 if (imm & 0x8000) else (imm & 0xFFFF)
+            return ("const", imm & 0xFFFFFFFF)
+        if op.type == X86_OP_REG and op.reg in REG32_GROUP and REG_SIZE[op.reg] == sz:
+            v = regs[REG32_GROUP[op.reg]]
+            if v is None:
+                return None
+            if sz == 4:
+                return v
+            u = _as_u32_var(v)
+            if u is None:
+                return None
+            t = _new_tmp()
+            ops_out.append({"dst": t, "op": "sext" if signed else "zext", "a": u, "bits": sz * 8})
+            return ("var", t)
+        if op.type == X86_OP_MEM and op.size == sz:
+            aidx = _arg_slot_index(op, arg_base_reg, arg_base_off + esp_delta, sz)
+            if aidx is not None:
+                max_arg_idx = max(max_arg_idx, aidx)
+                if target_arg_idx is not None and aidx == target_arg_idx:
+                    return (target_tag, 0) if sz == 4 else None
+                if sz == 4:
+                    return ("arg", aidx)
+                scalar_args.add(aidx)
+                t = _new_tmp()
+                ops_out.append({"dst": t, "op": "arg_ext", "index": aidx, "bits": sz * 8, "signed": signed})
+                return ("var", t)
+            ava = _is_abs_mem(op, sz)
+            if ava is not None:
+                rv = _read_rdata_int(rdata_secs, ava, sz)
+                if rv is not None:
+                    rdata_vas.add(ava & ~3)
+                    return ("const", rv & 0xFFFFFFFF)
+                return None
+            if op.mem.index == X86_REG_INVALID and op.mem.segment == X86_REG_INVALID and op.mem.base in REG32_GROUP:
+                bv = regs[REG32_GROUP[op.mem.base]]
+                disp = int(op.mem.disp)
+                if bv is not None and bv[0] == target_tag:
+                    off = bv[1] + disp
+                    if 0 <= off <= MAX_FIELD_OFFSET and (off % sz) == 0:
+                        max_target_off = max(max_target_off, off + sz)
+                        t = _new_tmp()
+                        ops_out.append({"dst": t, "op": "load_target", "offset": off, "size": sz, "signed": signed})
+                        return ("var", t)
+                if bv is not None and bv[0] == "this_ptr" and target_tag != "this_ptr":
+                    off = bv[1] + disp
+                    if 0 <= off <= MAX_FIELD_OFFSET and (off % sz) == 0:
+                        reads_this = True
+                        max_this_off = max(max_this_off, off + sz)
+                        t = _new_tmp()
+                        ops_out.append({"dst": t, "op": "load_this", "offset": off, "size": sz, "signed": signed})
+                        return ("var", t)
+                if bv is not None and bv[0] == "arg":
+                    if 0 <= disp <= MAX_FIELD_OFFSET and (disp % sz) == 0:
+                        ptr_args.add(bv[1])
+                        max_ptr_arg_off = max(max_ptr_arg_off, disp + sz)
+                        t = _new_tmp()
+                        ops_out.append({"dst": t, "op": "load_ptr_arg", "index": bv[1], "offset": disp, "size": sz, "signed": signed})
+                        return ("var", t)
+        return None
+
+    def _target_mem_off(op: Any) -> tuple[int, int] | None:
+        if (
+            op.type == X86_OP_MEM
+            and op.mem.index == X86_REG_INVALID
+            and op.mem.segment == X86_REG_INVALID
+            and op.mem.base in REG32_GROUP
+        ):
+            bv = regs[REG32_GROUP[op.mem.base]]
+            if bv is not None and bv[0] == target_tag:
+                off = bv[1] + int(op.mem.disp)
+                sz = op.size
+                if 0 <= off <= MAX_FIELD_OFFSET and sz in (1, 2, 4) and (off % sz) == 0:
+                    return (off, sz)
+        return None
+
+    def _emit_ssa_store(off: int, sz: int, var_name: str) -> None:
+        nonlocal max_target_off
+        max_target_off = max(max_target_off, off + sz)
+        ops_out.append({"op": "store_target", "offset": off, "size": sz, "val": var_name})
+        stores_out.append({"offset": off, "size": sz})
+
+    for ins in body:
+        m = ins.mnemonic
+        ops = ins.operands
+        if _is_nop_pad(ins):
+            continue
+
+        if m == "push" and len(ops) == 1 and ops[0].type == X86_OP_REG and ops[0].reg in CALLEE_SAVED_REGS:
+            if ops[0].reg in saved_regs:
+                return None
+            saved_regs.append(ops[0].reg)
+            if not has_ebp_frame:
+                esp_delta += 4
+            continue
+        if m == "pop" and len(ops) == 1 and ops[0].type == X86_OP_REG and saved_regs and ops[0].reg == saved_regs[-1]:
+            saved_regs.pop()
+            if not has_ebp_frame:
+                esp_delta -= 4
+            continue
+
+        # x87 stack ops
+        if m == "fldz" and len(ops) == 0:
+            fpu_stack.append(("const", 0))
+            has_float_ops = True
+            continue
+        if m == "fld1" and len(ops) == 0:
+            fpu_stack.append(("const", 0x3F800000))
+            has_float_ops = True
+            continue
+        if m == "fld" and len(ops) == 1:
+            if ops[0].type == X86_OP_REG and ops[0].reg in (X86_REG_ST0, X86_REG_ST1, X86_REG_ST2, X86_REG_ST3):
+                idx_st = {X86_REG_ST0: 0, X86_REG_ST1: 1, X86_REG_ST2: 2, X86_REG_ST3: 3}[ops[0].reg]
+                if idx_st >= len(fpu_stack):
+                    return None
+                fpu_stack.append(fpu_stack[-1 - idx_st])
+                has_float_ops = True
+                continue
+            val = _read_op(ops[0], 4)
+            if val is None or val[0] in ("this_ptr", "arg0_ptr"):
+                return None
+            fpu_stack.append(val)
+            has_float_ops = True
+            continue
+        if m == "fchs" and len(ops) == 0 and fpu_stack:
+            av = _as_u32_var(fpu_stack[-1])
+            if av is None:
+                return None
+            t = _new_tmp()
+            ops_out.append({"dst": t, "op": "f32_neg", "a": av})
+            fpu_stack[-1] = ("var", t)
+            has_float_ops = True
+            continue
+        if m == "fabs" and len(ops) == 0 and fpu_stack:
+            av = _as_u32_var(fpu_stack[-1])
+            if av is None:
+                return None
+            t = _new_tmp()
+            ops_out.append({"dst": t, "op": "f32_abs", "a": av})
+            fpu_stack[-1] = ("var", t)
+            has_float_ops = True
+            continue
+        if m == "fxch" and len(fpu_stack) >= 2:
+            if len(ops) == 0 or (len(ops) == 1 and ops[0].type == X86_OP_REG and ops[0].reg == X86_REG_ST1):
+                fpu_stack[-1], fpu_stack[-2] = fpu_stack[-2], fpu_stack[-1]
+                continue
+            return None
+        if m in ("fadd", "fsub", "fsubr", "fmul") and len(ops) == 1 and fpu_stack:
+            v1 = _as_u32_var(_read_op(ops[0], 4))
+            v0 = _as_u32_var(fpu_stack[-1])
+            if v0 is None or v1 is None:
+                return None
+            t = _new_tmp()
+            if m == "fsubr":
+                ops_out.append({"dst": t, "op": "f32_sub", "a": v1, "b": v0})
+            else:
+                ops_out.append({"dst": t, "op": f"f32_{m[1:]}", "a": v0, "b": v1})
+            fpu_stack[-1] = ("var", t)
+            has_float_ops = True
+            continue
+        if m in ("faddp", "fsubp", "fsubrp", "fmulp") and len(fpu_stack) >= 2:
+            ok_st1 = len(ops) == 0 or (len(ops) == 1 and ops[0].type == X86_OP_REG and ops[0].reg == X86_REG_ST1) or (len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg == X86_REG_ST1 and ops[1].type == X86_OP_REG and ops[1].reg == X86_REG_ST0)
+            if not ok_st1:
+                return None
+            st0 = _as_u32_var(fpu_stack.pop())
+            st1 = _as_u32_var(fpu_stack[-1])
+            if st0 is None or st1 is None:
+                return None
+            t = _new_tmp()
+            if m == "faddp":
+                ops_out.append({"dst": t, "op": "f32_add", "a": st1, "b": st0})
+            elif m == "fmulp":
+                ops_out.append({"dst": t, "op": "f32_mul", "a": st1, "b": st0})
+            elif m == "fsubp":
+                ops_out.append({"dst": t, "op": "f32_sub", "a": st1, "b": st0})
+            else:
+                ops_out.append({"dst": t, "op": "f32_sub", "a": st0, "b": st1})
+            fpu_stack[-1] = ("var", t)
+            has_float_ops = True
+            continue
+        if m == "fstp" and len(ops) == 1 and fpu_stack:
+            val = fpu_stack.pop()
+            if ops[0].type == X86_OP_REG and ops[0].reg == X86_REG_ST0:
+                continue
+            tm = _target_mem_off(ops[0])
+            if tm is not None and tm[1] == 4:
+                uv = _as_u32_var(val)
+                if uv is not None:
+                    _emit_ssa_store(tm[0], 4, uv)
+                    continue
+            return None
+
+        if m in ("neg", "not") and len(ops) == 1 and ops[0].type == X86_OP_REG and ops[0].reg in REG32_GROUP and REG_SIZE[ops[0].reg] == 4 and _can_write_gpr(ops[0].reg):
+            g = REG32_GROUP[ops[0].reg]
+            av = _as_u32_var(regs[g])
+            if av is None:
+                return None
+            t = _new_tmp()
+            ops_out.append({"dst": t, "op": m, "a": av})
+            regs[g] = ("var", t)
+            continue
+
+        if len(ops) != 2:
+            return None
+        op0, op1 = ops
+
+        # SSE scalar float32 ops
+        if m == "xorps" and op0.type == X86_OP_REG and op1.type == X86_OP_REG and op0.reg in XMM_REG_NAMES and op0.reg == op1.reg:
+            regs[XMM_REG_NAMES[op0.reg]] = ("const", 0)
+            has_float_ops = True
+            continue
+        if m == "movss":
+            if op0.type == X86_OP_REG and op0.reg in XMM_REG_NAMES:
+                xm = XMM_REG_NAMES[op0.reg]
+                if op1.type == X86_OP_REG and op1.reg in XMM_REG_NAMES:
+                    sv = regs[XMM_REG_NAMES[op1.reg]]
+                    if sv is None:
+                        return None
+                    regs[xm] = sv
+                    continue
+                val = _read_op(op1, 4)
+                if val is not None and val[0] not in ("this_ptr", "arg0_ptr"):
+                    regs[xm] = val
+                    has_float_ops = True
+                    continue
+                return None
+            if op1.type == X86_OP_REG and op1.reg in XMM_REG_NAMES:
+                sv = _as_u32_var(regs[XMM_REG_NAMES[op1.reg]])
+                tm = _target_mem_off(op0)
+                if sv is not None and tm is not None and tm[1] == 4:
+                    _emit_ssa_store(tm[0], 4, sv)
+                    has_float_ops = True
+                    continue
+            return None
+        if m in ("addss", "subss", "mulss"):
+            if op0.type == X86_OP_REG and op0.reg in XMM_REG_NAMES:
+                xm = XMM_REG_NAMES[op0.reg]
+                v0 = _as_u32_var(regs[xm])
+                if op1.type == X86_OP_REG and op1.reg in XMM_REG_NAMES:
+                    v1 = _as_u32_var(regs[XMM_REG_NAMES[op1.reg]])
+                else:
+                    v1 = _as_u32_var(_read_op(op1, 4))
+                if v0 is not None and v1 is not None:
+                    t = _new_tmp()
+                    ops_out.append({"dst": t, "op": f"f32_{m[:-2]}", "a": v0, "b": v1})
+                    regs[xm] = ("var", t)
+                    has_float_ops = True
+                    continue
+            return None
+
+        if m == "mov":
+            if op0.type == X86_OP_REG and op0.reg in REG32_GROUP and _can_write_gpr(op0.reg):
+                g0 = REG32_GROUP[op0.reg]
+                sz0 = REG_SIZE[op0.reg]
+                val = _read_op(op1, sz0)
+                if val is None:
+                    return None
+                regs[g0] = val
+                continue
+            tm = _target_mem_off(op0)
+            if tm is not None:
+                off, sz = tm
+                val = _read_op(op1, sz)
+                uv = _as_u32_var(val)
+                if uv is not None:
+                    _emit_ssa_store(off, sz, uv)
+                    continue
+            return None
+
+        if m in ("movzx", "movsx"):
+            if op0.type == X86_OP_REG and op0.reg in REG32_GROUP and REG_SIZE[op0.reg] == 4 and _can_write_gpr(op0.reg) and op1.size in (1, 2):
+                val = _read_op(op1, op1.size, signed=(m == "movsx"))
+                if val is not None:
+                    regs[REG32_GROUP[op0.reg]] = val
+                    continue
+            return None
+
+        if m in ("xor", "and", "or", "add", "sub", "shl", "shr", "sar", "imul"):
+            if op0.type == X86_OP_REG and op0.reg in REG32_GROUP and REG_SIZE[op0.reg] == 4 and _can_write_gpr(op0.reg):
+                g0 = REG32_GROUP[op0.reg]
+                if m == "xor" and op1.type == X86_OP_REG and op1.reg == op0.reg:
+                    regs[g0] = ("const", 0)
+                    continue
+                v0 = _as_u32_var(regs[g0])
+                v1_raw = _read_op(op1, 1 if m in ("shl", "shr", "sar") and op1.type == X86_OP_REG else 4)
+                if m in ("shl", "shr", "sar") and op1.type == X86_OP_IMM:
+                    v1_raw = ("const", op1.imm & 0x1F)
+                v1 = _as_u32_var(v1_raw)
+                if v0 is not None and v1 is not None:
+                    t = _new_tmp()
+                    ops_out.append({"dst": t, "op": "mul" if m == "imul" else m, "a": v0, "b": v1})
+                    regs[g0] = ("var", t)
+                    continue
+            tm = _target_mem_off(op0)
+            if tm is not None and m in ("xor", "and", "or", "add", "sub"):
+                off, sz = tm
+                if sz == 4 or m in ("and", "or", "xor"):
+                    t_ld = _new_tmp()
+                    ops_out.append({"dst": t_ld, "op": "load_target", "offset": off, "size": sz, "signed": False})
+                    v1 = _as_u32_var(_read_op(op1, sz))
+                    if v1 is not None:
+                        t_res = _new_tmp()
+                        ops_out.append({"dst": t_res, "op": m, "a": t_ld, "b": v1})
+                        _emit_ssa_store(off, sz, t_res)
+                        continue
+            return None
+
+        return None
+
+    if saved_regs or fpu_stack or not stores_out:
+        return None
+    if ptr_args & scalar_args:
+        return None
+    if target_arg_idx is not None and target_arg_idx in ptr_args:
+        return None
+
+    extra: dict[str, Any] = {}
+    if ptr_args:
+        extra["ptr_args"] = sorted(ptr_args)
+    if rdata_vas:
+        extra["rdata_vas"] = [hex32(v) for v in sorted(rdata_vas)]
+    if has_float_ops:
+        extra["has_float_ops"] = True
+    if target_mode == "arg0" and reads_this:
+        extra["reads_this"] = True
+    return {
+        "family": "mutate_this_ssa" if target_mode == "this" else "mutate_arg0_ssa",
+        "ops": ops_out,
+        "stores": stores_out,
+        "max_this_bytes": max(max_this_off, max_target_off) if target_mode == "this" else max_this_off,
+        "max_target_bytes": max_target_off,
+        "max_ptr_arg_bytes": max_ptr_arg_off,
+        "arg_count": max(ret_imm // 4, max_arg_idx + 1, 1 if target_mode == "arg0" else 0),
+        "stack_cleanup": ret_imm,
+        **extra,
+    }
+
+
+def _match_set_globals_multi(
+    body: list[Any],
+    *,
+    arg_base_reg: int,
+    arg_base_off: int,
+    ret_imm: int,
+    data_ranges: list[tuple[int, int]] | tuple[tuple[int, int], ...],
+) -> dict[str, Any] | None:
+    """Match straight-line writes of args/consts to 2+ global u32/u8 addresses."""
+    if not (2 <= len(body) <= 20):
+        return None
+    regs: dict[str, Any] = {"eax": None, "ecx": None, "edx": None}
+    writes: list[dict[str, Any]] = []
+    max_arg_idx = -1
+
+    for ins in body:
+        m, ops = ins.mnemonic, ins.operands
+        if len(ops) != 2:
+            return None
+        op0, op1 = ops
+        if m == "xor" and op0.type == X86_OP_REG and op1.type == X86_OP_REG and op0.reg == op1.reg and op0.reg in (X86_REG_EAX, X86_REG_ECX, X86_REG_EDX):
+            regs[REG32_GROUP[op0.reg]] = ("const", 0, 4)
+            continue
+        if m == "mov":
+            if op0.type == X86_OP_REG and op0.reg in (X86_REG_EAX, X86_REG_ECX, X86_REG_EDX, X86_REG_AL, X86_REG_CL, X86_REG_DL):
+                g0 = REG32_GROUP[op0.reg]
+                sz0 = REG_SIZE[op0.reg]
+                if op1.type == X86_OP_IMM:
+                    regs[g0] = ("const", op1.imm & ((1 << (sz0 * 8)) - 1), sz0)
+                    continue
+                aidx = _arg_slot_index(op1, arg_base_reg, arg_base_off, sz0)
+                if aidx is not None:
+                    max_arg_idx = max(max_arg_idx, aidx)
+                    regs[g0] = ("arg", aidx, sz0)
+                    continue
+                return None
+            ava4 = _is_abs_mem(op0, 4)
+            ava1 = _is_abs_mem(op0, 1)
+            if ava4 is not None and _valid_data_va(ava4, data_ranges, align=4):
+                if op1.type == X86_OP_IMM:
+                    writes.append({"global_va": hex32(ava4), "width": 4, "kind": "const", "value": op1.imm & 0xFFFFFFFF})
+                    continue
+                if op1.type == X86_OP_REG and op1.reg in (X86_REG_EAX, X86_REG_ECX, X86_REG_EDX):
+                    v = regs[REG32_GROUP[op1.reg]]
+                    if v is not None and v[2] == 4:
+                        if v[0] == "const":
+                            writes.append({"global_va": hex32(ava4), "width": 4, "kind": "const", "value": v[1]})
+                        else:
+                            writes.append({"global_va": hex32(ava4), "width": 4, "kind": "arg", "arg_index": v[1]})
+                        continue
+            if ava1 is not None and _valid_data_va(ava1, data_ranges, align=1):
+                if op1.type == X86_OP_IMM:
+                    writes.append({"global_va": hex32(ava1), "width": 1, "kind": "const", "value": op1.imm & 0xFF})
+                    continue
+                if op1.type == X86_OP_REG and op1.reg in (X86_REG_AL, X86_REG_CL, X86_REG_DL):
+                    v = regs[REG32_GROUP[op1.reg]]
+                    if v is not None and v[2] == 1:
+                        if v[0] == "const":
+                            writes.append({"global_va": hex32(ava1), "width": 1, "kind": "const", "value": v[1]})
+                        else:
+                            writes.append({"global_va": hex32(ava1), "width": 1, "kind": "arg", "arg_index": v[1]})
+                        continue
+        return None
+
+    if len(writes) < 2:
+        return None
+    return {
+        "family": "set_globals_multi",
+        "writes": writes,
+        "arg_count": max(ret_imm // 4, max_arg_idx + 1),
+        "stack_cleanup": ret_imm,
+    }
+
+
+def _match_branch_ssa_return(
+    insns: list[Any],
+    *,
+    rdata_secs: list[tuple[int, int, bytes]] | tuple[tuple[int, int, bytes], ...] = (),
+) -> dict[str, Any] | None:
+    """Lift a 1-forward-branch 2-way conditional return with arbitrary straight-line SSA expressions."""
+    if not (5 <= len(insns) <= 28):
+        return None
+    if any(i.mnemonic in ("call", "loop", "int3") for i in insns):
+        return None
+    j_indices = [idx for idx, i in enumerate(insns) if i.mnemonic.startswith("j")]
+    if len(j_indices) != 1:
+        return None
+    j_idx = j_indices[0]
+    j_ins = insns[j_idx]
+    j_mnem = j_ins.mnemonic
+    if j_mnem not in ("je", "jz", "jne", "jnz", "ja", "jae", "jb", "jbe", "jg", "jge", "jl", "jle"):
+        return None
+    if len(j_ins.operands) != 1 or j_ins.operands[0].type != X86_OP_IMM:
+        return None
+    addr_to_idx = {ins.address: idx for idx, ins in enumerate(insns)}
+    l1_idx = addr_to_idx.get(j_ins.operands[0].imm & 0xFFFFFFFF)
+    if l1_idx is None or l1_idx <= j_idx:
+        return None
+
+    # Split into prefix [0..j_idx-1], fall [j_idx+1..l1_idx-1], taken [l1_idx..end]
+    # Support two-exit (fall ends with ret, taken ends with ret) or single-exit (l1_idx == len(insns)-1, ret at end).
+    ret_taken = _ret_imm(insns[-1])
+    if ret_taken is None:
+        return None
+    if l1_idx == len(insns) - 1:
+        fall_body = insns[j_idx + 1 : l1_idx]
+        taken_body: list[Any] = []
+        ret_imm = ret_taken
+    else:
+        if l1_idx <= j_idx + 1:
+            return None
+        ret_fall = _ret_imm(insns[l1_idx - 1])
+        if ret_fall != ret_taken:
+            return None
+        fall_body = insns[j_idx + 1 : l1_idx - 1]
+        taken_body = insns[l1_idx : len(insns) - 1]
+        ret_imm = ret_taken
+
+    prefix_body = insns[:j_idx]
+    if not prefix_body:
+        return None
+
+    # Shared SSA state builder for prefix, then fork into fall and taken!
+    next_tmp = 0
+    max_arg_idx = -1
+    ptr_args: set[int] = set()
+    scalar_args: set[int] = set()
+    rdata_vas: set[int] = set()
+    max_this_off = 0
+    max_ptr_arg_off = 0
+
+    def _run_slice(
+        slice_ins: list[Any],
+        init_regs: dict[str, Any],
+    ) -> tuple[list[dict[str, Any]], dict[str, Any], tuple[str, str, str] | None] | None:
+        nonlocal next_tmp, max_arg_idx, max_this_off, max_ptr_arg_off
+        regs = dict(init_regs)
+        ops_out: list[dict[str, Any]] = []
+        flags_cmp: tuple[str, str, str] | None = None
+
+        def _nt() -> str:
+            nonlocal next_tmp
+            t = f"t{next_tmp}"
+            next_tmp += 1
+            return t
+
+        def _as_u32(val: Any) -> str | None:
+            if val is None:
+                return None
+            if val[0] == "var":
+                return val[1]
+            if val[0] == "const":
+                t = _nt()
+                ops_out.append({"dst": t, "op": "const", "val": val[1] & 0xFFFFFFFF})
+                return t
+            if val[0] == "arg":
+                scalar_args.add(val[1])
+                t = _nt()
+                ops_out.append({"dst": t, "op": "arg", "index": val[1]})
+                return t
+            return None
+
+        def _rop(op: Any, sz: int, signed: bool = False) -> Any:
+            nonlocal max_arg_idx, max_this_off, max_ptr_arg_off
+            if op.type == X86_OP_IMM:
+                imm = op.imm
+                if signed and sz == 1:
+                    imm = (imm & 0xFF) - 0x100 if (imm & 0x80) else (imm & 0xFF)
+                elif signed and sz == 2:
+                    imm = (imm & 0xFFFF) - 0x10000 if (imm & 0x8000) else (imm & 0xFFFF)
+                return ("const", imm & 0xFFFFFFFF)
+            if op.type == X86_OP_REG and op.reg in REG32_GROUP and REG_SIZE[op.reg] == sz and REG32_GROUP[op.reg] in regs:
+                v = regs[REG32_GROUP[op.reg]]
+                if v is None:
+                    return None
+                if sz == 4:
+                    return v
+                u = _as_u32(v)
+                if u is None:
+                    return None
+                t = _nt()
+                ops_out.append({"dst": t, "op": "sext" if signed else "zext", "a": u, "bits": sz * 8})
+                return ("var", t)
+            if op.type == X86_OP_MEM and op.size == sz:
+                aidx = _arg_slot_index(op, X86_REG_ESP, 4, sz)
+                if aidx is not None:
+                    max_arg_idx = max(max_arg_idx, aidx)
+                    if sz == 4:
+                        return ("arg", aidx)
+                    scalar_args.add(aidx)
+                    t = _nt()
+                    ops_out.append({"dst": t, "op": "arg_ext", "index": aidx, "bits": sz * 8, "signed": signed})
+                    return ("var", t)
+                ava = _is_abs_mem(op, sz)
+                if ava is not None:
+                    rv = _read_rdata_int(rdata_secs, ava, sz)
+                    if rv is not None:
+                        rdata_vas.add(ava & ~3)
+                        return ("const", rv & 0xFFFFFFFF)
+                    return None
+                if op.mem.index == X86_REG_INVALID and op.mem.segment == X86_REG_INVALID and op.mem.base in REG32_GROUP and REG32_GROUP[op.mem.base] in regs:
+                    bv = regs[REG32_GROUP[op.mem.base]]
+                    disp = int(op.mem.disp)
+                    if bv is not None and bv[0] == "this_ptr":
+                        off = bv[1] + disp
+                        if 0 <= off <= MAX_FIELD_OFFSET and (off % sz) == 0:
+                            max_this_off = max(max_this_off, off + sz)
+                            t = _nt()
+                            ops_out.append({"dst": t, "op": "load_this", "offset": off, "size": sz, "signed": signed})
+                            return ("var", t)
+                    if bv is not None and bv[0] == "arg":
+                        if 0 <= disp <= MAX_FIELD_OFFSET and (disp % sz) == 0:
+                            ptr_args.add(bv[1])
+                            max_ptr_arg_off = max(max_ptr_arg_off, disp + sz)
+                            t = _nt()
+                            ops_out.append({"dst": t, "op": "load_ptr_arg", "index": bv[1], "offset": disp, "size": sz, "signed": signed})
+                            return ("var", t)
+            return None
+
+        for ins in slice_ins:
+            m, ops = ins.mnemonic, ins.operands
+            if _is_nop_pad(ins):
+                continue
+            if m in ("neg", "not") and len(ops) == 1 and ops[0].type == X86_OP_REG and ops[0].reg in (X86_REG_EAX, X86_REG_ECX, X86_REG_EDX):
+                g = REG32_GROUP[ops[0].reg]
+                av = _as_u32(regs[g])
+                if av is None:
+                    return None
+                t = _nt()
+                ops_out.append({"dst": t, "op": m, "a": av})
+                regs[g] = ("var", t)
+                flags_cmp = None
+                continue
+            if len(ops) != 2:
+                return None
+            op0, op1 = ops
+            if m == "mov" and op0.type == X86_OP_REG and op0.reg in (X86_REG_EAX, X86_REG_ECX, X86_REG_EDX):
+                val = _rop(op1, 4)
+                if val is None:
+                    return None
+                regs[REG32_GROUP[op0.reg]] = val
+                continue
+            if m in ("movzx", "movsx") and op0.type == X86_OP_REG and op0.reg in (X86_REG_EAX, X86_REG_ECX, X86_REG_EDX) and op1.size in (1, 2):
+                val = _rop(op1, op1.size, signed=(m == "movsx"))
+                if val is None:
+                    return None
+                regs[REG32_GROUP[op0.reg]] = val
+                continue
+            if m in ("xor", "and", "or", "add", "sub", "shl", "shr", "sar", "imul") and op0.type == X86_OP_REG and op0.reg in (X86_REG_EAX, X86_REG_ECX, X86_REG_EDX):
+                g0 = REG32_GROUP[op0.reg]
+                if m == "xor" and op1.type == X86_OP_REG and op1.reg == op0.reg:
+                    regs[g0] = ("const", 0)
+                    flags_cmp = None
+                    continue
+                v0 = _as_u32(regs[g0])
+                v1_raw = _rop(op1, 1 if m in ("shl", "shr", "sar") and op1.type == X86_OP_REG else 4)
+                if m in ("shl", "shr", "sar") and op1.type == X86_OP_IMM:
+                    v1_raw = ("const", op1.imm & 0x1F)
+                v1 = _as_u32(v1_raw)
+                if v0 is None or v1 is None:
+                    return None
+                t = _nt()
+                ops_out.append({"dst": t, "op": "mul" if m == "imul" else m, "a": v0, "b": v1})
+                regs[g0] = ("var", t)
+                flags_cmp = None
+                continue
+            if m in ("cmp", "test") and op0.size in (1, 2, 4):
+                v0 = _as_u32(_rop(op0, op0.size))
+                v1 = _as_u32(_rop(op1, op0.size))
+                if v0 is None or v1 is None:
+                    return None
+                flags_cmp = (m, v0, v1)
+                continue
+            return None
+
+        return ops_out, regs, flags_cmp
+
+    p_res = _run_slice(prefix_body, {"eax": None, "ecx": ("this_ptr", 0), "edx": None})
+    if p_res is None:
+        return None
+    prefix_ops, p_regs, flags_cmp = p_res
+    if flags_cmp is None:
+        return None
+
+    f_res = _run_slice(fall_body, p_regs)
+    t_res = _run_slice(taken_body, p_regs)
+    if f_res is None or t_res is None:
+        return None
+    fall_ops, f_regs, _ = f_res
+    taken_ops, t_regs, _ = t_res
+
+    def _finalize_ret(arm_ops: list[dict[str, Any]], arm_regs: dict[str, Any]) -> str | None:
+        nonlocal next_tmp
+        av = arm_regs.get("eax")
+        if av is None:
+            return None
+        if av[0] == "var":
+            return av[1]
+        if av[0] == "const":
+            t = f"t{next_tmp}"
+            next_tmp += 1
+            arm_ops.append({"dst": t, "op": "const", "val": av[1] & 0xFFFFFFFF})
+            return t
+        if av[0] == "arg":
+            scalar_args.add(av[1])
+            t = f"t{next_tmp}"
+            next_tmp += 1
+            arm_ops.append({"dst": t, "op": "arg", "index": av[1]})
+            return t
+        return None
+
+    fall_ret = _finalize_ret(fall_ops, f_regs)
+    taken_ret = _finalize_ret(taken_ops, t_regs)
+    if fall_ret is None or taken_ret is None:
+        return None
+    if ptr_args & scalar_args:
+        return None
+
+    extra: dict[str, Any] = {}
+    if ptr_args:
+        extra["ptr_args"] = sorted(ptr_args)
+    if rdata_vas:
+        extra["rdata_vas"] = [hex32(v) for v in sorted(rdata_vas)]
+    return {
+        "family": "branch_ssa_return_u32",
+        "prefix_ops": prefix_ops,
+        "cmp_kind": flags_cmp[0],
+        "cmp_a": flags_cmp[1],
+        "cmp_b": flags_cmp[2],
+        "jcc": j_mnem,
+        "fall_ops": fall_ops,
+        "fall_ret": fall_ret,
+        "taken_ops": taken_ops,
+        "taken_ret": taken_ret,
+        "max_this_bytes": max_this_off,
+        "max_ptr_arg_bytes": max_ptr_arg_off,
+        "arg_count": max(ret_imm // 4, max_arg_idx + 1),
+        "stack_cleanup": ret_imm,
+        **extra,
+    }
+
+
 def classify_leaf_function(
     insns: list[Any],
     *,
@@ -2324,6 +4377,18 @@ def classify_leaf_function(
         eloop = _match_eastl_loop(insns)
         if eloop is not None:
             return eloop
+        eloop2 = _match_eastl_loops_v2(insns)
+        if eloop2 is not None:
+            return eloop2
+        rbt = _match_eastl_rbtree_find(insns)
+        if rbt is not None:
+            return rbt
+        ht = _match_eastl_hashtable_find(insns)
+        if ht is not None:
+            return ht
+        br_ssa = _match_branch_ssa_return(insns, rdata_secs=rdata_secs)
+        if br_ssa is not None:
+            return br_ssa
         return {
             "family": "other",
             "mnemonic_signature": " ; ".join(ins.mnemonic for ins in insns[:8]),
@@ -2366,6 +4431,15 @@ def classify_leaf_function(
             and _is_reg(body[-1].operands[1], X86_REG_EBP) is not None
         ):
             body = body[1:-1]
+            # MSVC 8.0 often emits a dummy `push ecx` (or `sub esp, N`) right after `and esp, -16`
+            # that is discarded by `mov esp, ebp`.
+            if (
+                len(body) >= 1
+                and body[0].mnemonic == "push"
+                and len(body[0].operands) == 1
+                and _is_reg(body[0].operands[0], X86_REG_ECX) is not None
+            ):
+                body = body[1:]
 
     arg_base_reg = X86_REG_EBP if has_ebp_frame else X86_REG_ESP
     arg_base_off = 8 if has_ebp_frame else 4
@@ -2381,7 +4455,15 @@ def classify_leaf_function(
     if len(body) == 1:
         i0 = body[0]
 
-        # Single-operand forms: `inc/dec dword ptr [ecx + disp] ; ret [N]`
+        # Single-operand forms: `inc/dec dword ptr [ecx + disp] ; ret [N]` and `fld dword ptr [ecx + disp] ; ret [N]`
+        if len(i0.operands) == 1 and i0.mnemonic == "fld":
+            disp = _is_base_disp_mem(i0.operands[0], X86_REG_ECX, 4)
+            if disp is not None and 0 <= disp <= MAX_FIELD_OFFSET and (disp % 4) == 0:
+                return {
+                    "family": "return_this_field_f32",
+                    "field_offset": disp,
+                    "stack_cleanup": ret_imm,
+                }
         if len(i0.operands) == 1 and i0.mnemonic in ("inc", "dec"):
             disp = _is_base_disp_mem(i0.operands[0], X86_REG_ECX, 4)
             if disp is not None and 0 <= disp <= MAX_FIELD_OFFSET and (disp % 4) == 0:
@@ -2609,6 +4691,35 @@ def classify_leaf_function(
     # 2-instruction body forms
     if len(body) == 2:
         i0, i1 = body[0], body[1]
+        # 2a. f32 getters: `mov r, [esp+4]; fld dword ptr [r+d]` and `mov r, [ecx+d1]; fld dword ptr [r+d2]`
+        if (
+            i0.mnemonic == "mov"
+            and i1.mnemonic == "fld"
+            and len(i0.operands) == 2
+            and len(i1.operands) == 1
+            and _is_reg(i0.operands[0]) in (X86_REG_EAX, X86_REG_ECX, X86_REG_EDX)
+        ):
+            r_ptr = _is_reg(i0.operands[0])
+            if _arg_slot_index(i0.operands[1], arg_base_reg, arg_base_off, 4) == 0:
+                d_f32 = _is_base_disp_mem(i1.operands[0], r_ptr, 4)
+                if d_f32 is not None and 0 <= d_f32 <= MAX_FIELD_OFFSET and (d_f32 % 4) == 0:
+                    return {
+                        "family": "return_arg0_field_f32",
+                        "field_offset": d_f32,
+                        "arg_count": max(ret_imm // 4, 1),
+                        "stack_cleanup": ret_imm,
+                    }
+            d1_f32 = _is_base_disp_mem(i0.operands[1], X86_REG_ECX, 4)
+            if d1_f32 is not None and 0 <= d1_f32 <= MAX_FIELD_OFFSET and (d1_f32 % 4) == 0:
+                d2_f32 = _is_base_disp_mem(i1.operands[0], r_ptr, 4)
+                if d2_f32 is not None and 0 <= d2_f32 <= MAX_FIELD_OFFSET and (d2_f32 % 4) == 0:
+                    return {
+                        "family": "chain_this_ptr_field_f32",
+                        "ptr_offset": d1_f32,
+                        "field_offset": d2_f32,
+                        "stack_cleanup": ret_imm,
+                    }
+
         if len(i0.operands) == 2 and len(i1.operands) == 2:
             if i0.mnemonic == "mov" and i1.mnemonic == "mov":
                 reg = _is_reg(i0.operands[0])
@@ -2747,12 +4858,13 @@ def classify_leaf_function(
                             "stack_cleanup": ret_imm,
                         }
 
-            # 18. chain_this_ptr_field_u32 / chain_this_ptr_field_u8
-            if i0.mnemonic == "mov" and _is_reg(i0.operands[0], X86_REG_EAX) is not None:
+            # 18. chain_this_ptr_field_u32 / chain_this_ptr_field_u8 / chain_this_ptr_set_const
+            if i0.mnemonic == "mov" and _is_reg(i0.operands[0]) in (X86_REG_EAX, X86_REG_ECX, X86_REG_EDX):
+                r_ch = _is_reg(i0.operands[0])
                 d1 = _is_base_disp_mem(i0.operands[1], X86_REG_ECX, 4)
                 if d1 is not None and 0 <= d1 <= MAX_FIELD_OFFSET and (d1 % 4) == 0:
                     if i1.mnemonic == "mov" and _is_reg(i1.operands[0], X86_REG_EAX) is not None:
-                        d2 = _is_base_disp_mem(i1.operands[1], X86_REG_EAX, 4)
+                        d2 = _is_base_disp_mem(i1.operands[1], r_ch, 4)
                         if d2 is not None and 0 <= d2 <= MAX_FIELD_OFFSET and (d2 % 4) == 0:
                             return {
                                 "family": "chain_this_ptr_field_u32",
@@ -2761,10 +4873,10 @@ def classify_leaf_function(
                                 "stack_cleanup": ret_imm,
                             }
                     if (
-                        (i1.mnemonic == "mov" and _is_reg(i1.operands[0], X86_REG_AL) is not None)
+                        (i1.mnemonic == "mov" and _is_reg(i1.operands[0], X86_REG_AL) is not None and r_ch == X86_REG_EAX)
                         or (i1.mnemonic == "movzx" and _is_reg(i1.operands[0], X86_REG_EAX) is not None)
                     ):
-                        d2 = _is_base_disp_mem(i1.operands[1], X86_REG_EAX, 1)
+                        d2 = _is_base_disp_mem(i1.operands[1], r_ch, 1)
                         if d2 is not None and 0 <= d2 <= MAX_FIELD_OFFSET:
                             return {
                                 "family": "chain_this_ptr_field_u8",
@@ -2773,6 +4885,53 @@ def classify_leaf_function(
                                 "zero_extend": i1.mnemonic == "movzx",
                                 "stack_cleanup": ret_imm,
                             }
+                    if i1.mnemonic == "mov":
+                        imm_c = _is_imm(i1.operands[1])
+                        if imm_c is not None:
+                            d2_4 = _is_base_disp_mem(i1.operands[0], r_ch, 4)
+                            if d2_4 is not None and 0 <= d2_4 <= MAX_FIELD_OFFSET and (d2_4 % 4) == 0:
+                                return {
+                                    "family": "chain_this_ptr_set_const",
+                                    "ptr_offset": d1,
+                                    "field_offset": d2_4,
+                                    "field_width": 4,
+                                    "value": imm_c & 0xFFFFFFFF,
+                                    "stack_cleanup": ret_imm,
+                                }
+                            d2_1 = _is_base_disp_mem(i1.operands[0], r_ch, 1)
+                            if d2_1 is not None and 0 <= d2_1 <= MAX_FIELD_OFFSET:
+                                return {
+                                    "family": "chain_this_ptr_set_const",
+                                    "ptr_offset": d1,
+                                    "field_offset": d2_1,
+                                    "field_width": 1,
+                                    "value": imm_c & 0xFF,
+                                    "stack_cleanup": ret_imm,
+                                }
+
+            # 18b. return_this_indexed_field_u32: `mov r_idx, [esp+4] ; mov eax, [ecx + r_idx*4 + disp]`
+            if (
+                i0.mnemonic == "mov"
+                and i1.mnemonic == "mov"
+                and _is_reg(i0.operands[0]) in (X86_REG_EAX, X86_REG_EDX)
+                and _arg_slot_index(i0.operands[1], arg_base_reg, arg_base_off, 4) == 0
+                and _is_reg(i1.operands[0], X86_REG_EAX) is not None
+                and i1.operands[1].type == X86_OP_MEM
+                and i1.operands[1].size == 4
+                and i1.operands[1].mem.segment == X86_REG_INVALID
+                and i1.operands[1].mem.base == X86_REG_ECX
+                and i1.operands[1].mem.index == _is_reg(i0.operands[0])
+                and i1.operands[1].mem.scale in (4, 8)
+            ):
+                disp_ix = int(i1.operands[1].mem.disp)
+                if 0 <= disp_ix <= MAX_FIELD_OFFSET and (disp_ix % 4) == 0:
+                    return {
+                        "family": "return_this_indexed_field_u32",
+                        "field_offset": disp_ix,
+                        "stride": int(i1.operands[1].mem.scale),
+                        "arg_count": max(ret_imm // 4, 1),
+                        "stack_cleanup": ret_imm,
+                    }
 
             # 19. set_this_field_f32 / set_global_f32
             if i0.mnemonic == "movss" and i1.mnemonic == "movss":
@@ -3115,7 +5274,36 @@ def classify_leaf_function(
                                 "stack_cleanup": ret_imm,
                             }
 
-        # 23c. chain_this_ptr_set_f32 / chain_this_ptr_set_u32
+        # 23b2. chain2_this_ptr_field_f32: `mov r1, [ecx+d1]; mov r2, [r1+d2]; fld dword ptr [r2+d3]`
+        if (
+            i0.mnemonic == "mov"
+            and i1.mnemonic == "mov"
+            and i2.mnemonic == "fld"
+            and len(i0.operands) == 2
+            and len(i1.operands) == 2
+            and len(i2.operands) == 1
+        ):
+            r1 = _is_reg(i0.operands[0])
+            r2 = _is_reg(i1.operands[0])
+            if r1 in (X86_REG_EAX, X86_REG_ECX, X86_REG_EDX) and r2 in (X86_REG_EAX, X86_REG_ECX, X86_REG_EDX):
+                d1 = _is_base_disp_mem(i0.operands[1], X86_REG_ECX, 4)
+                d2 = _is_base_disp_mem(i1.operands[1], r1, 4)
+                d3 = _is_base_disp_mem(i2.operands[0], r2, 4)
+                if (
+                    d1 is not None and d2 is not None and d3 is not None
+                    and 0 <= d1 <= MAX_FIELD_OFFSET and (d1 % 4) == 0
+                    and 0 <= d2 <= MAX_FIELD_OFFSET and (d2 % 4) == 0
+                    and 0 <= d3 <= MAX_FIELD_OFFSET and (d3 % 4) == 0
+                ):
+                    return {
+                        "family": "chain2_this_ptr_field_f32",
+                        "ptr1_offset": d1,
+                        "ptr2_offset": d2,
+                        "field_offset": d3,
+                        "stack_cleanup": ret_imm,
+                    }
+
+        # 23c. chain_this_ptr_set_f32 / chain_this_ptr_set_u32 / chain_this_ptr_set_u8
         if (
             i0.mnemonic == "mov"
             and len(i0.operands) == 2
@@ -3156,6 +5344,21 @@ def classify_leaf_function(
                                 "family": "chain_this_ptr_set_u32",
                                 "ptr_offset": d1,
                                 "field_offset": d2,
+                                "arg_count": max(ret_imm // 4, 1),
+                                "stack_cleanup": ret_imm,
+                            }
+                    if (
+                        r_val in (X86_REG_AL, X86_REG_CL, X86_REG_DL)
+                        and REG32_GROUP[r_val] != REG32_GROUP[r_ptr]
+                        and _arg_slot_index(i1.operands[1], arg_base_reg, arg_base_off, 1) == 0
+                        and _is_reg(i2.operands[1], r_val) is not None
+                    ):
+                        d2_1 = _is_base_disp_mem(i2.operands[0], r_ptr, 1)
+                        if d2_1 is not None and 0 <= d2_1 <= MAX_FIELD_OFFSET:
+                            return {
+                                "family": "chain_this_ptr_set_u8",
+                                "ptr_offset": d1,
+                                "field_offset": d2_1,
                                 "arg_count": max(ret_imm // 4, 1),
                                 "stack_cleanup": ret_imm,
                             }
@@ -3383,6 +5586,42 @@ def classify_leaf_function(
     )
     if pure_expr is not None:
         return pure_expr
+
+    # 26. Straight-line integer/float32 SSA mutators on `this` or `arg0`
+    mut_this_ssa = _match_mutate_ssa(
+        body,
+        target_mode="this",
+        arg_base_reg=arg_base_reg,
+        arg_base_off=arg_base_off,
+        ret_imm=ret_imm,
+        has_ebp_frame=has_ebp_frame,
+        rdata_secs=rdata_secs,
+    )
+    if mut_this_ssa is not None:
+        return mut_this_ssa
+
+    mut_arg0_ssa = _match_mutate_ssa(
+        body,
+        target_mode="arg0",
+        arg_base_reg=arg_base_reg,
+        arg_base_off=arg_base_off,
+        ret_imm=ret_imm,
+        has_ebp_frame=has_ebp_frame,
+        rdata_secs=rdata_secs,
+    )
+    if mut_arg0_ssa is not None:
+        return mut_arg0_ssa
+
+    # 27. Multi-global straight-line writers
+    multi_glob = _match_set_globals_multi(
+        body,
+        arg_base_reg=arg_base_reg,
+        arg_base_off=arg_base_off,
+        ret_imm=ret_imm,
+        data_ranges=data_ranges,
+    )
+    if multi_glob is not None:
+        return multi_glob
 
     return {
         "family": "other",
@@ -3711,6 +5950,88 @@ def _emit_pure_expr_lines(ops: list[dict[str, Any]], live: set[str] | None = Non
     return lines
 
 
+def _build_f32_trampoline_hex(tramp_va: int, target_va: int, arg_count: int, stack_cleanup: int) -> str:
+    """Assemble a tiny x86 trampoline: forwards args, calls `target_va`, pops x87 ST(0) as f32 bits into EAX."""
+    code = bytearray()
+    for _ in range(arg_count):
+        disp = 4 * arg_count
+        code.extend((0xFF, 0x74, 0x24, disp & 0xFF))  # push dword ptr [esp + 4*arg_count]
+    call_next_va = tramp_va + len(code) + 5
+    rel32 = (target_va - call_next_va) & 0xFFFFFFFF
+    code.append(0xE8)
+    code.extend(struct.pack("<I", rel32))
+    rem_clean = 4 * arg_count - stack_cleanup
+    if rem_clean > 0:
+        code.extend((0x83, 0xC4, rem_clean & 0xFF))  # add esp, rem_clean
+    code.extend((0x83, 0xEC, 0x04))  # sub esp, 4
+    code.extend((0xD9, 0x1C, 0x24))  # fstp dword ptr [esp]
+    code.append(0x58)                # pop eax
+    if stack_cleanup == 0:
+        code.append(0xC3)            # ret
+    else:
+        code.append(0xC2)            # ret imm16
+        code.extend(struct.pack("<H", stack_cleanup))
+    return code.hex()
+
+
+def _prune_ssa_ops(ops: list[dict[str, Any]], roots: set[str]) -> tuple[list[dict[str, Any]], set[str]]:
+    """Backward-prune dead SSA ops given a set of live root temp names (always keeping `store_target`)."""
+    live: set[str] = set(roots)
+    kept_rev: list[dict[str, Any]] = []
+    for op in reversed(ops):
+        k = op["op"]
+        if k == "store_target":
+            kept_rev.append(op)
+            live.add(op["val"])
+            continue
+        if op.get("dst") in live:
+            kept_rev.append(op)
+            for rk in ("a", "b", "hi", "lo"):
+                if rk in op:
+                    live.add(op[rk])
+    kept_rev.reverse()
+    return kept_rev, live
+
+
+def _emit_ssa_mutator_lines(ops: list[dict[str, Any]], target_expr: str, indent: str = "    ") -> list[str]:
+    """Emit C++ statements for SSA mutator / branch SSA ops (integer + float32 + stores)."""
+    lines: list[str] = []
+    for op in ops:
+        k = op["op"]
+        if k == "store_target":
+            off = int(op["offset"])
+            sz = int(op["size"])
+            w = off // 4
+            shift = (off % 4) * 8
+            v = op["val"]
+            if sz == 4:
+                lines.append(f"{indent}{target_expr}->words[{w}u] = {v};")
+            elif sz == 2:
+                msk = (~(0xFFFF << shift)) & 0xFFFFFFFF
+                rhs = f"({v} & 0xFFFFu)" if shift == 0 else f"(({v} & 0xFFFFu) << {shift}u)"
+                lines.append(f"{indent}{target_expr}->words[{w}u] = ({target_expr}->words[{w}u] & {hex32(msk)}u) | {rhs};")
+            else:
+                msk = (~(0xFF << shift)) & 0xFFFFFFFF
+                rhs = f"({v} & 0xFFu)" if shift == 0 else f"(({v} & 0xFFu) << {shift}u)"
+                lines.append(f"{indent}{target_expr}->words[{w}u] = ({target_expr}->words[{w}u] & {hex32(msk)}u) | {rhs};")
+            continue
+        dst = op["dst"]
+        if k == "load_target":
+            expr = _emit_read_field_expr(target_expr, int(op["offset"]), int(op["size"]), bool(op.get("signed", False)))
+            lines.append(f"{indent}const std::uint32_t {dst} = {expr};")
+        elif k == "f32_neg":
+            lines.append(f"{indent}const std::uint32_t {dst} = {op['a']} ^ 0x80000000u;")
+        elif k == "f32_abs":
+            lines.append(f"{indent}const std::uint32_t {dst} = {op['a']} & 0x7FFFFFFFu;")
+        elif k in ("f32_add", "f32_sub", "f32_mul"):
+            cop = {"f32_add": "+", "f32_sub": "-", "f32_mul": "*"}[k]
+            lines.append(f"{indent}const std::uint32_t {dst} = f32_to_u32(u32_to_f32({op['a']}) {cop} u32_to_f32({op['b']}));")
+        else:
+            for ln in _emit_pure_expr_lines([op]):
+                lines.append(indent + ln.lstrip())
+    return lines
+
+
 def emit_declarative_profile(
     census: dict[str, Any],
     *,
@@ -3762,10 +6083,12 @@ def emit_declarative_profile(
         fam = f["family"]
         if fam in (
             "return_this_field_u32",
+            "return_this_field_f32",
             "return_this_field_and_u32",
             "return_this_field_add_imm",
             "return_this_indexed_ptr",
             "return_arg0_field_u32",
+            "return_arg0_field_f32",
             "set_this_field_u32",
             "set_this_field_f32",
             "set_this_field_const_u32",
@@ -3773,6 +6096,8 @@ def emit_declarative_profile(
             "add_this_field_u32",
         ):
             max_needed_bytes = max(max_needed_bytes, int(f["field_offset"]) + 4)
+        elif fam == "return_this_indexed_field_u32":
+            max_needed_bytes = max(max_needed_bytes, int(f["field_offset"]) + int(f["stride"]) * 4)
         elif fam in ("return_this_field_u16", "return_arg0_field_u16", "set_this_field_u16"):
             max_needed_bytes = max(max_needed_bytes, int(f["field_offset"]) + 2)
         elif fam in (
@@ -3800,10 +6125,11 @@ def emit_declarative_profile(
             max_needed_bytes = max(
                 max_needed_bytes, int(f["field1_offset"]) + 4, int(f["field2_offset"]) + 4
             )
-        elif fam == "return_pure_expr_u32":
+        elif fam in ("return_pure_expr_u32", "branch_ssa_return_u32", "mutate_this_ssa", "mutate_arg0_ssa"):
             max_needed_bytes = max(
                 max_needed_bytes,
                 int(f.get("max_this_bytes", 0)),
+                int(f.get("max_target_bytes", 0)),
                 int(f.get("max_ptr_arg_bytes", 0)),
             )
         elif fam == "eastl_deque_prev_ptr":
@@ -3813,23 +6139,36 @@ def emit_declarative_profile(
                 int(f["beg_offset"]) + 4,
                 int(f["node_offset"]) + 4,
             )
-        elif fam in ("eastl_fill_u32_loop", "eastl_copy_u32_loop", "eastl_copy_backward_u32_loop"):
+        elif fam in (
+            "eastl_fill_u32_loop",
+            "eastl_copy_u32_loop",
+            "eastl_copy_backward_u32_loop",
+            "eastl_uninit_copy_u32_loop",
+            "eastl_uninit_fill_n_u32_loop",
+        ):
             max_needed_bytes = max(max_needed_bytes, int(f["stride"]) * 3)
-        elif fam == "chain_this_ptr_field_u32":
+        elif fam == "eastl_uninit_copy_out_u32_loop":
+            max_needed_bytes = max(max_needed_bytes, int(f["stride"]) * 3 + 4)
+        elif fam == "eastl_vector_erase_u32_loop":
+            max_needed_bytes = max(max_needed_bytes, 16 + int(f["stride"]) * 3)
+        elif fam == "eastl_bsearch_u32_loop":
+            max_needed_bytes = max(max_needed_bytes, int(f.get("stride", 4)) * 4)
+        elif fam in ("chain_this_ptr_field_u32", "chain_this_ptr_field_f32"):
             max_chain_host_bytes = max(max_chain_host_bytes, int(f["ptr_offset"]) + 4)
             max_needed_bytes = max(max_needed_bytes, int(f["field_offset"]) + 4)
         elif fam == "chain_this_ptr_field_u8":
             max_chain_host_bytes = max(max_chain_host_bytes, int(f["ptr_offset"]) + 4)
             max_needed_bytes = max(max_needed_bytes, int(f["field_offset"]) + 1)
-        elif fam in ("chain2_this_ptr_field_u32", "chain2_this_ptr_field_u8"):
+        elif fam in ("chain2_this_ptr_field_u32", "chain2_this_ptr_field_f32", "chain2_this_ptr_field_u8"):
             max_chain_host2_bytes = max(max_chain_host2_bytes, int(f["ptr1_offset"]) + 4)
             max_chain_host_bytes = max(max_chain_host_bytes, int(f["ptr2_offset"]) + 4)
             max_needed_bytes = max(
-                max_needed_bytes, int(f["field_offset"]) + (4 if fam.endswith("u32") else 1)
+                max_needed_bytes, int(f["field_offset"]) + (1 if fam.endswith("u8") else 4)
             )
-        elif fam in ("chain_this_ptr_set_u32", "chain_this_ptr_set_f32"):
+        elif fam in ("chain_this_ptr_set_u32", "chain_this_ptr_set_f32", "chain_this_ptr_set_u8", "chain_this_ptr_set_const"):
             max_chain_mut_host_bytes = max(max_chain_mut_host_bytes, int(f["ptr_offset"]) + 4)
-            max_needed_bytes = max(max_needed_bytes, int(f["field_offset"]) + 4)
+            fw = int(f.get("field_width", 1 if fam.endswith("u8") else 4))
+            max_needed_bytes = max(max_needed_bytes, int(f["field_offset"]) + fw)
         elif fam == "null_check_chain_u32":
             mode = f["mode"]
             offs = f["offsets"]
@@ -3924,6 +6263,7 @@ def emit_declarative_profile(
             "add_this_field_u32",
             "chain_this_ptr_set_u32",
             "chain_this_ptr_set_f32",
+            "chain_this_ptr_set_u8",
         ):
             arg_count = max(arg_count, 1)
         plan: dict[str, Any] = {
@@ -3946,7 +6286,7 @@ def emit_declarative_profile(
             plan["buf_name"] = f"obj_mut_{mut_idx}"
             plan["buf_va"] = MUT_BASE_VA + mut_idx * mut_stride
             mut_idx += 1
-        if fam in ("chain_this_ptr_set_u32", "chain_this_ptr_set_f32"):
+        if fam in ("chain_this_ptr_set_u32", "chain_this_ptr_set_f32", "chain_this_ptr_set_u8", "chain_this_ptr_set_const"):
             plan["chain_mut_idx"] = chain_mut_idx
             plan["chain_mut_buf_name"] = f"obj_chain_mut_{chain_mut_idx}"
             plan["chain_mut_buf_va"] = CHAIN_MUT_HOST_BASE_VA + chain_mut_idx * chain_mut_stride
@@ -3959,6 +6299,15 @@ def emit_declarative_profile(
             if fam in GLOBAL_WRITE_FAMILIES and gidx not in written_global_set:
                 written_global_set.add(gidx)
                 written_global_indices.append(gidx)
+        if fam in MULTI_GLOBAL_WRITE_FAMILIES:
+            mg_entries: list[dict[str, Any]] = []
+            for w_spec in f["writes"]:
+                gidx, byte_off = _register_global(parse_int(w_spec["global_va"]))
+                if gidx not in written_global_set:
+                    written_global_set.add(gidx)
+                    written_global_indices.append(gidx)
+                mg_entries.append({**w_spec, "global_idx": gidx, "global_byte_off": byte_off})
+            plan["multi_global_writes"] = mg_entries
         if fam in CHAIN_READ_FAMILIES:
             chain_ptr_offsets.add(int(f["ptr_offset"]))
         if fam in CHAIN2_READ_FAMILIES:
@@ -3993,6 +6342,22 @@ def emit_declarative_profile(
     has_chain = len(chain_ptr_offsets) > 0
     has_chain2 = len(chain2_ptr_offsets) > 0
     has_chain_mut = chain_mut_idx > 0
+    has_rbtree = any(p["family"] == "eastl_rbtree_find_u32" for p in plans)
+    has_htable = any(p["family"] == "eastl_hashtable_find_u32" for p in plans)
+    stubs_spec: dict[str, dict[str, Any]] = {}
+    tramp_idx = 0
+    for p in plans:
+        if p["family"] in F32_TRAMPOLINE_FAMILIES:
+            t_va = F32_TRAMPOLINE_BASE_VA + tramp_idx * 32
+            tramp_idx += 1
+            p["tramp_va"] = t_va
+            stubs_spec[f"f32_tramp_{p['index']}"] = {
+                "address": hex32(t_va),
+                "code_hex": _build_f32_trampoline_hex(
+                    t_va, parse_int(p["va"]), int(p["arg_count"]), int(p.get("stack_cleanup", 0))
+                ),
+                "preserve_eax": True,
+            }
     buffers: dict[str, dict[str, Any]] = {
         "obj_read": {
             "va": hex32(THIS_BASE_VA),
@@ -4000,6 +6365,18 @@ def emit_declarative_profile(
             "fill": 0,
         }
     }
+    if has_rbtree:
+        buffers["obj_rbtree"] = {
+            "va": hex32(RBTREE_BASE_VA),
+            "size": 1024,
+            "fill": 0,
+        }
+    if has_htable:
+        buffers["obj_htable"] = {
+            "va": hex32(HTABLE_BASE_VA),
+            "size": 1024,
+            "fill": 0,
+        }
     if has_chain:
         buffers["obj_chain_host"] = {
             "va": hex32(CHAIN_HOST_BASE_VA),
@@ -4112,6 +6489,71 @@ def emit_declarative_profile(
                         "value": hex32(p["buf_va"]),
                     }
                 )
+            if p["family"] == "eastl_vector_erase_u32_loop":
+                stride_ve = int(p["stride"])
+                mem_writes.append(
+                    {
+                        "va": hex32(p["buf_va"] + int(p["end_offset"])),
+                        "width": 4,
+                        "value": hex32(p["buf_va"] + 16 + stride_ve * 3),
+                    }
+                )
+                for kw in range((stride_ve // 4) * 3):
+                    mem_writes.append(
+                        {
+                            "va": hex32(p["buf_va"] + 16 + kw * 4),
+                            "width": 4,
+                            "value": hex32(read_words[kw]),
+                        }
+                    )
+        if has_rbtree:
+            key_lo = (0x20000000 + sc_idx * 0x1000) & 0xFFFFFFFF
+            key_mid = (0x50000000 + sc_idx * 0x1000) & 0xFFFFFFFF
+            key_hi = (0x80000000 + sc_idx * 0x1000) & 0xFFFFFFFF
+            rbt_writes: list[tuple[int, int]] = [
+                (0x0C, RBTREE_BASE_VA + 64),
+                (0x10, key_lo),
+                (0x14, key_hi),
+                (0x18, key_mid + 1),
+                (64 + 0, RBTREE_BASE_VA + 704),
+                (64 + 4, RBTREE_BASE_VA + 384),
+                (384 + 0, 0),
+                (384 + 4, 0),
+                (704 + 0, 0),
+                (704 + 4, 0),
+            ]
+            for ko in range(8, 260, 4):
+                rbt_writes.append((64 + ko, key_mid))
+                rbt_writes.append((384 + ko, key_lo))
+                rbt_writes.append((704 + ko, key_hi))
+            for roff, rval in rbt_writes:
+                mem_writes.append({"va": hex32(RBTREE_BASE_VA + roff), "width": 4, "value": hex32(rval)})
+        if has_htable:
+            k0 = (0x00000100 + sc_idx * 4) & 0xFFFFFFFF
+            k1 = (0x00000202 + sc_idx * 4) & 0xFFFFFFFF
+            k2 = (0x00000300 + sc_idx * 4) & 0xFFFFFFFF
+            kmiss = (0x00000101 + sc_idx * 4) & 0xFFFFFFFF
+            ht_writes: list[tuple[int, int]] = [
+                (4, HTABLE_BASE_VA + 32),
+                (8, 4),
+                (16, k2),
+                (20, k1),
+                (24, kmiss),
+                (32, HTABLE_BASE_VA + 128),
+                (36, 0),
+                (40, HTABLE_BASE_VA + 384),
+                (44, 0),
+                (48, 0xDEADBEEF),
+                (128, k0),
+                (384, k1),
+                (640, k2),
+            ]
+            for noff in range(4, 132, 4):
+                ht_writes.append((128 + noff, HTABLE_BASE_VA + 640))
+                ht_writes.append((384 + noff, 0))
+                ht_writes.append((640 + noff, 0))
+            for hoff, hval in ht_writes:
+                mem_writes.append({"va": hex32(HTABLE_BASE_VA + hoff), "width": 4, "value": hex32(hval)})
 
         sc_globals: dict[str, str] = {}
         for gidx, (gname, _gva) in enumerate(unique_globals):
@@ -4136,13 +6578,22 @@ def emit_declarative_profile(
                         "expected_cleanup": cleanup,
                     }
                 )
-            elif fam in ("chain_this_ptr_set_u32", "chain_this_ptr_set_f32"):
+            elif fam in ("chain_this_ptr_set_u32", "chain_this_ptr_set_f32", "chain_this_ptr_set_u8"):
                 args_list = [hex32(_scenario_arg_val(sc_idx, fidx, a)) for a in range(acount)]
                 calls.append(
                     {
                         "entry": p["va"],
                         "ecx": hex32(p["chain_mut_buf_va"]),
                         "args": args_list,
+                        "expected_cleanup": cleanup,
+                    }
+                )
+            elif fam == "chain_this_ptr_set_const":
+                calls.append(
+                    {
+                        "entry": p["va"],
+                        "ecx": hex32(p["chain_mut_buf_va"]),
+                        "args": [0] * acount,
                         "expected_cleanup": cleanup,
                     }
                 )
@@ -4160,7 +6611,7 @@ def emit_declarative_profile(
                         "expected_cleanup": cleanup,
                     }
                 )
-            elif fam in ("init_this_fields_ret_this", "init_this_fields_void", "branch_guard_mutate_this"):
+            elif fam in ("init_this_fields_ret_this", "init_this_fields_void", "branch_guard_mutate_this", "mutate_this_ssa"):
                 args_list = [
                     hex32(THIS_BASE_VA) if a in ptr_arg_set else hex32(_scenario_arg_val(sc_idx, fidx, a))
                     for a in range(acount)
@@ -4173,7 +6624,7 @@ def emit_declarative_profile(
                         "expected_cleanup": cleanup,
                     }
                 )
-            elif fam in ("init_arg0_fields", "branch_guard_mutate_arg0"):
+            elif fam in ("init_arg0_fields", "branch_guard_mutate_arg0", "mutate_arg0_ssa"):
                 args_list = [hex32(p["buf_va"])] + [
                     hex32(THIS_BASE_VA) if a in ptr_arg_set else hex32(_scenario_arg_val(sc_idx, fidx, a))
                     for a in range(1, acount)
@@ -4214,7 +6665,7 @@ def emit_declarative_profile(
                         "expected_cleanup": cleanup,
                     }
                 )
-            elif fam == "eastl_copy_u32_loop":
+            elif fam in ("eastl_copy_u32_loop", "eastl_uninit_copy_u32_loop"):
                 span = int(p["stride"]) * 3
                 extra = max(0, acount - 3)
                 calls.append(
@@ -4222,6 +6673,76 @@ def emit_declarative_profile(
                         "entry": p["va"],
                         "ecx": hex32(THIS_BASE_VA),
                         "args": [hex32(THIS_BASE_VA), hex32(THIS_BASE_VA + span), hex32(p["buf_va"])] + [0] * extra,
+                        "expected_cleanup": cleanup,
+                    }
+                )
+            elif fam == "eastl_uninit_copy_out_u32_loop":
+                span = int(p["stride"]) * 3
+                extra = max(0, acount - 4)
+                calls.append(
+                    {
+                        "entry": p["va"],
+                        "ecx": hex32(THIS_BASE_VA),
+                        "args": [hex32(p["buf_va"] + span), hex32(THIS_BASE_VA), hex32(THIS_BASE_VA + span), hex32(p["buf_va"])] + [0] * extra,
+                        "expected_cleanup": cleanup,
+                    }
+                )
+            elif fam == "eastl_uninit_fill_n_u32_loop":
+                extra = max(0, acount - 3)
+                calls.append(
+                    {
+                        "entry": p["va"],
+                        "ecx": hex32(THIS_BASE_VA),
+                        "args": [hex32(p["buf_va"]), hex32(sc_idx + 1), hex32(THIS_BASE_VA)] + [0] * extra,
+                        "expected_cleanup": cleanup,
+                    }
+                )
+            elif fam == "eastl_remove_copy_u32_loop":
+                extra = max(0, acount - 4)
+                calls.append(
+                    {
+                        "entry": p["va"],
+                        "ecx": hex32(THIS_BASE_VA),
+                        "args": [hex32(THIS_BASE_VA), hex32(THIS_BASE_VA + 16), hex32(p["buf_va"]), hex32(THIS_BASE_VA + (sc_idx % 4) * 4)] + [0] * extra,
+                        "expected_cleanup": cleanup,
+                    }
+                )
+            elif fam == "eastl_vector_erase_u32_loop":
+                stride_ve = int(p["stride"])
+                calls.append(
+                    {
+                        "entry": p["va"],
+                        "ecx": hex32(p["buf_va"]),
+                        "args": [hex32(p["buf_va"] + 16), hex32(p["buf_va"] + 16 + stride_ve)],
+                        "expected_cleanup": cleanup,
+                    }
+                )
+            elif fam == "eastl_bsearch_u32_loop":
+                stride_bs = int(p.get("stride", 4))
+                extra = max(0, acount - 3)
+                calls.append(
+                    {
+                        "entry": p["va"],
+                        "ecx": hex32(THIS_BASE_VA),
+                        "args": [hex32(THIS_BASE_VA), hex32(THIS_BASE_VA + stride_bs * 4), hex32(THIS_BASE_VA + (sc_idx % 4) * stride_bs)] + [0] * extra,
+                        "expected_cleanup": cleanup,
+                    }
+                )
+            elif fam == "eastl_rbtree_find_u32":
+                calls.append(
+                    {
+                        "entry": p["va"],
+                        "ecx": hex32(RBTREE_BASE_VA),
+                        "args": [hex32(p["buf_va"]), hex32(RBTREE_BASE_VA + 16 + sc_idx * 4)],
+                        "expected_cleanup": cleanup,
+                    }
+                )
+            elif fam == "eastl_hashtable_find_u32":
+                calls.append(
+                    {
+                        "entry": p["va"],
+                        "ecx": hex32(HTABLE_BASE_VA),
+                        "args": [hex32(p["buf_va"]), hex32(HTABLE_BASE_VA + 16 + sc_idx * 4)],
                         "expected_cleanup": cleanup,
                     }
                 )
@@ -4236,13 +6757,23 @@ def emit_declarative_profile(
                         "expected_cleanup": cleanup,
                     }
                 )
-            elif fam in ("return_arg0_field_u32", "return_arg0_field_u8", "return_arg0_field_u16"):
+            elif fam in ("return_arg0_field_u32", "return_arg0_field_u8", "return_arg0_field_u16", "return_arg0_field_f32"):
+                extra = max(0, acount - 1)
+                calls.append(
+                    {
+                        "entry": hex32(p["tramp_va"]) if fam in F32_TRAMPOLINE_FAMILIES else p["va"],
+                        "ecx": hex32(THIS_BASE_VA),
+                        "args": [hex32(THIS_BASE_VA)] + [0] * extra,
+                        "expected_cleanup": cleanup,
+                    }
+                )
+            elif fam == "return_this_indexed_field_u32":
                 extra = max(0, acount - 1)
                 calls.append(
                     {
                         "entry": p["va"],
                         "ecx": hex32(THIS_BASE_VA),
-                        "args": [hex32(THIS_BASE_VA)] + [0] * extra,
+                        "args": [hex32((sc_idx + fidx) & 3)] + [0] * extra,
                         "expected_cleanup": cleanup,
                     }
                 )
@@ -4253,6 +6784,7 @@ def emit_declarative_profile(
                 "set_global_u32",
                 "set_global_f32",
                 "set_global_u8",
+                "set_globals_multi",
             ):
                 args_list = [hex32(_scenario_arg_val(sc_idx, fidx, a)) for a in range(acount)]
                 calls.append(
@@ -4263,7 +6795,7 @@ def emit_declarative_profile(
                         "expected_cleanup": cleanup,
                     }
                 )
-            elif fam == "return_pure_expr_u32":
+            elif fam in ("return_pure_expr_u32", "branch_ssa_return_u32"):
                 args_list = [
                     hex32(THIS_BASE_VA) if a in ptr_arg_set else hex32(_scenario_arg_val(sc_idx, fidx, a))
                     for a in range(acount)
@@ -4293,7 +6825,7 @@ def emit_declarative_profile(
             elif fam in CHAIN_READ_FAMILIES:
                 calls.append(
                     {
-                        "entry": p["va"],
+                        "entry": hex32(p["tramp_va"]) if fam in F32_TRAMPOLINE_FAMILIES else p["va"],
                         "ecx": hex32(CHAIN_HOST_BASE_VA),
                         "args": [0] * acount,
                         "expected_cleanup": cleanup,
@@ -4302,7 +6834,7 @@ def emit_declarative_profile(
             elif fam in CHAIN2_READ_FAMILIES:
                 calls.append(
                     {
-                        "entry": p["va"],
+                        "entry": hex32(p["tramp_va"]) if fam in F32_TRAMPOLINE_FAMILIES else p["va"],
                         "ecx": hex32(CHAIN_HOST2_BASE_VA),
                         "args": [0] * acount,
                         "expected_cleanup": cleanup,
@@ -4351,7 +6883,7 @@ def emit_declarative_profile(
             else:
                 calls.append(
                     {
-                        "entry": p["va"],
+                        "entry": hex32(p["tramp_va"]) if fam in F32_TRAMPOLINE_FAMILIES else p["va"],
                         "ecx": hex32(THIS_BASE_VA),
                         "args": [0] * acount,
                         "expected_cleanup": cleanup,
@@ -4389,6 +6921,7 @@ def emit_declarative_profile(
             "return_this_field_diff_div",
             "return_this_offset",
             "return_this_indexed_ptr",
+            "return_this_indexed_field_u32",
             "return_arg0_field_u32",
             "return_arg_u32",
             "return_arg0_add_imm",
@@ -4396,13 +6929,19 @@ def emit_declarative_profile(
             "cmp_this_two_fields_bool",
             "return_pure_expr_u32",
             "branch_cmp_return_u32",
+            "branch_ssa_return_u32",
             "return_global_u32",
+            "return_this_field_f32",
+            "return_arg0_field_f32",
             "chain_this_ptr_field_u32",
+            "chain_this_ptr_field_f32",
             "chain_this_ptr_field_u8",
             "chain2_this_ptr_field_u32",
+            "chain2_this_ptr_field_f32",
             "chain2_this_ptr_field_u8",
             "null_check_chain_u32",
             "eastl_deque_prev_ptr",
+            "eastl_bsearch_u32_loop",
         }
     )
 
@@ -4433,6 +6972,8 @@ def emit_declarative_profile(
             "set_this_field_u8",
             "set_this_field_u16",
             "bitop_this_field_const",
+            "chain_this_ptr_set_u8",
+            "chain_this_ptr_set_const",
         ):
             aligned_off = (int(p["field_offset"]) // 4) * 4
             extract.append(
@@ -4459,6 +7000,8 @@ def emit_declarative_profile(
             "init_arg0_fields",
             "init_arg1_fields",
             "branch_guard_mutate_this",
+            "mutate_this_ssa",
+            "mutate_arg0_ssa",
         ):
             for w in sorted({int(s["offset"]) // 4 for s in p["stores"]}):
                 extract.append(
@@ -4489,7 +7032,13 @@ def emit_declarative_profile(
                             "count": 1,
                         }
                     )
-        elif fam in ("eastl_fill_u32_loop", "eastl_copy_u32_loop", "eastl_copy_backward_u32_loop"):
+        elif fam in (
+            "eastl_fill_u32_loop",
+            "eastl_copy_u32_loop",
+            "eastl_copy_backward_u32_loop",
+            "eastl_uninit_copy_u32_loop",
+            "eastl_uninit_fill_n_u32_loop",
+        ):
             word_count = (int(p["stride"]) // 4) * 3
             extract.append(
                 {
@@ -4497,6 +7046,65 @@ def emit_declarative_profile(
                     "name": p["buf_name"],
                     "offset": 0,
                     "count": word_count,
+                }
+            )
+        elif fam == "eastl_uninit_copy_out_u32_loop":
+            word_count = (int(p["stride"]) // 4) * 3
+            extract.append(
+                {
+                    "kind": "buffer_u32",
+                    "name": p["buf_name"],
+                    "offset": 0,
+                    "count": word_count + 1,
+                }
+            )
+        elif fam == "eastl_remove_copy_u32_loop":
+            extract.append({"kind": "call_return", "index": p["index"]})
+            extract.append(
+                {
+                    "kind": "buffer_u32",
+                    "name": p["buf_name"],
+                    "offset": 0,
+                    "count": 4,
+                }
+            )
+        elif fam == "eastl_vector_erase_u32_loop":
+            word_count = (int(p["stride"]) // 4) * 3
+            extract.append({"kind": "call_return", "index": p["index"]})
+            extract.append(
+                {
+                    "kind": "buffer_u32",
+                    "name": p["buf_name"],
+                    "offset": int(p["end_offset"]),
+                    "count": 1,
+                }
+            )
+            extract.append(
+                {
+                    "kind": "buffer_u32",
+                    "name": p["buf_name"],
+                    "offset": 16,
+                    "count": word_count,
+                }
+            )
+        elif fam == "eastl_rbtree_find_u32":
+            extract.append({"kind": "call_return", "index": p["index"]})
+            extract.append(
+                {
+                    "kind": "buffer_u32",
+                    "name": p["buf_name"],
+                    "offset": 0,
+                    "count": 1,
+                }
+            )
+        elif fam == "eastl_hashtable_find_u32":
+            extract.append({"kind": "call_return", "index": p["index"]})
+            extract.append(
+                {
+                    "kind": "buffer_u32",
+                    "name": p["buf_name"],
+                    "offset": 0,
+                    "count": 2,
                 }
             )
 
@@ -4528,6 +7136,8 @@ def emit_declarative_profile(
         profile_obj["globals"] = globals_spec
     if data_regions:
         profile_obj["data_regions"] = data_regions
+    if stubs_spec:
+        profile_obj["stubs"] = stubs_spec
 
     # --- Emit <profile_name>.hpp ---
     hpp_lines = [
@@ -4586,6 +7196,21 @@ def emit_declarative_profile(
     def _global_read_params(p: dict[str, Any]) -> list[str]:
         return [f"const std::uint32_t* g{i}" for i in range(len(p.get("global_read_vas", ())))]
 
+    def _multi_global_params(p: dict[str, Any]) -> tuple[list[str], dict[str, str]]:
+        params_out: list[str] = []
+        va_to_param: dict[str, str] = {}
+        for w in p.get("multi_global_writes", ()):
+            gva_s = w["global_va"]
+            if gva_s in va_to_param:
+                continue
+            pname = f"g{len(params_out)}"
+            va_to_param[gva_s] = pname
+            if int(w["width"]) == 1:
+                params_out.append(f"std::uint8_t* {pname}")
+            else:
+                params_out.append(f"std::uint32_t* {pname}")
+        return params_out, va_to_param
+
     for p in plans:
         fam = p["family"]
         sym = p["sym_name"]
@@ -4613,15 +7238,18 @@ def emit_declarative_profile(
             "return_zero",
             "return_const_i32",
             "return_this_field_u32",
+            "return_this_field_f32",
             "return_this_field_and_u32",
             "return_this_field_add_imm",
             "return_this_field_diff",
             "return_this_field_diff_shr",
             "return_this_field_diff_div",
             "return_this_indexed_ptr",
+            "return_this_indexed_field_u32",
             "return_arg_u32",
             "return_arg0_add_imm",
             "return_pure_expr_u32",
+            "branch_ssa_return_u32",
             "eastl_deque_prev_ptr",
         ):
             params = ", ".join([f"const {struct_name}* self", *extra_args])
@@ -4636,7 +7264,7 @@ def emit_declarative_profile(
         elif fam == "return_this_offset":
             params = ", ".join([f"const {struct_name}* self", *extra_args])
             hpp_lines.append(f"const std::uint8_t* __cdecl {sym}({params});")
-        elif fam == "return_arg0_field_u32":
+        elif fam in ("return_arg0_field_u32", "return_arg0_field_f32"):
             extra_after_arg0 = [f"std::uint32_t arg{i}" for i in range(1, max(1, p["arg_count"]))]
             params = ", ".join([f"const {struct_name}* arg0", *extra_after_arg0])
             hpp_lines.append(f"std::uint32_t __cdecl {sym}({params});")
@@ -4651,13 +7279,13 @@ def emit_declarative_profile(
         elif fam == "return_global_u32":
             params = ", ".join(["const std::uint32_t* global_slot", *extra_args])
             hpp_lines.append(f"std::uint32_t __cdecl {sym}({params});")
-        elif fam == "chain_this_ptr_field_u32":
+        elif fam in ("chain_this_ptr_field_u32", "chain_this_ptr_field_f32"):
             params = ", ".join([f"const {chain_struct_name}* self", *extra_args])
             hpp_lines.append(f"std::uint32_t __cdecl {sym}({params});")
         elif fam == "chain_this_ptr_field_u8":
             params = ", ".join([f"const {chain_struct_name}* self", *extra_args])
             hpp_lines.append(f"std::uint8_t __cdecl {sym}({params});")
-        elif fam == "chain2_this_ptr_field_u32":
+        elif fam in ("chain2_this_ptr_field_u32", "chain2_this_ptr_field_f32"):
             params = ", ".join([f"const {chain2_struct_name}* self", *extra_args])
             hpp_lines.append(f"std::uint32_t __cdecl {sym}({params});")
         elif fam == "chain2_this_ptr_field_u8":
@@ -4690,7 +7318,7 @@ def emit_declarative_profile(
         elif fam in ("set_this_field_u8", "set_this_field_u16", "add_this_field_u32"):
             params = ", ".join([f"{struct_name}* self", *extra_args])
             hpp_lines.append(f"void __cdecl {sym}({params});")
-        elif fam in ("chain_this_ptr_set_u32", "chain_this_ptr_set_f32"):
+        elif fam in ("chain_this_ptr_set_u32", "chain_this_ptr_set_f32", "chain_this_ptr_set_u8", "chain_this_ptr_set_const"):
             params = ", ".join([f"{chain_mut_struct_name}* self", *extra_args])
             hpp_lines.append(f"void __cdecl {sym}({params});")
         elif fam in (
@@ -4700,13 +7328,14 @@ def emit_declarative_profile(
             "inc_dec_this_field_u32",
             "init_this_fields_void",
             "branch_guard_mutate_this",
+            "mutate_this_ssa",
         ):
             params = ", ".join([f"{struct_name}* self", *extra_args, *g_params])
             hpp_lines.append(f"void __cdecl {sym}({params});")
         elif fam == "init_this_fields_ret_this":
             params = ", ".join([f"{struct_name}* self", *extra_args, *g_params])
             hpp_lines.append(f"{struct_name}* __cdecl {sym}({params});")
-        elif fam in ("init_arg0_fields", "branch_guard_mutate_arg0"):
+        elif fam in ("init_arg0_fields", "branch_guard_mutate_arg0", "mutate_arg0_ssa"):
             extra_after_arg0 = _typed_args(p, 1)
             head = [f"const {struct_name}* self", f"{struct_name}* arg0"] if p.get("reads_this") else [f"{struct_name}* arg0"]
             params = ", ".join([*head, *extra_after_arg0, *g_params])
@@ -4726,26 +7355,62 @@ def emit_declarative_profile(
             hpp_lines.append(f"void __cdecl {sym}({params});")
         elif fam == "eastl_fill_u32_loop":
             hpp_lines.append(f"void __cdecl {sym}(std::uint32_t* first, std::uint32_t* last, const std::uint32_t* val);")
-        elif fam in ("eastl_copy_u32_loop", "eastl_copy_backward_u32_loop"):
+        elif fam in ("eastl_copy_u32_loop", "eastl_copy_backward_u32_loop", "eastl_uninit_copy_u32_loop"):
             hpp_lines.append(f"void __cdecl {sym}(const std::uint32_t* first, const std::uint32_t* last, std::uint32_t* dst);")
+        elif fam == "eastl_uninit_copy_out_u32_loop":
+            hpp_lines.append(f"void __cdecl {sym}(std::uint32_t** out_end, const std::uint32_t* first, const std::uint32_t* last, std::uint32_t* dst);")
+        elif fam == "eastl_uninit_fill_n_u32_loop":
+            hpp_lines.append(f"void __cdecl {sym}(std::uint32_t* first, std::uint32_t n, const std::uint32_t* val);")
+        elif fam == "eastl_remove_copy_u32_loop":
+            hpp_lines.append(f"std::uint32_t* __cdecl {sym}(const std::uint32_t* first, const std::uint32_t* last, std::uint32_t* dst, const std::uint32_t* val);")
+        elif fam == "eastl_vector_erase_u32_loop":
+            hpp_lines.append(f"std::uint32_t* __cdecl {sym}({struct_name}* self, std::uint32_t* first, std::uint32_t* last);")
+        elif fam == "eastl_bsearch_u32_loop":
+            hpp_lines.append(f"const std::uint32_t* __cdecl {sym}(const std::uint32_t* first, const std::uint32_t* last, const std::uint32_t* val);")
+        elif fam == "eastl_rbtree_find_u32":
+            hpp_lines.append(f"std::uint32_t* __cdecl {sym}(const std::uint32_t* tree, std::uint32_t* out_iter, const std::uint32_t* key);")
+        elif fam == "eastl_hashtable_find_u32":
+            hpp_lines.append(f"std::uint32_t* __cdecl {sym}(const std::uint32_t* htable, std::uint32_t* out_iter, const std::uint32_t* key);")
         elif fam in ("set_global_u32", "set_global_f32", "set_global_const_u32"):
             params = ", ".join(["std::uint32_t* global_slot", *extra_args])
             hpp_lines.append(f"void __cdecl {sym}({params});")
         elif fam in ("set_global_u8", "set_global_const_u8"):
             params = ", ".join(["std::uint8_t* global_slot", *extra_args])
             hpp_lines.append(f"void __cdecl {sym}({params});")
+        elif fam == "set_globals_multi":
+            mg_params, _ = _multi_global_params(p)
+            params = ", ".join([*mg_params, *extra_args])
+            hpp_lines.append(f"void __cdecl {sym}({params});")
 
     hpp_lines.extend(["", '} // extern "C"', "", "} // namespace win2win::recovered", ""])
 
     # --- Emit <profile_name>.cpp ---
+    has_ssa_float = any(p.get("has_float_ops") for p in plans)
     cpp_lines = [
         f'#include "{profile_name}.hpp"',
         "",
         "namespace win2win::recovered {",
         "",
-        'extern "C" {',
-        "",
     ]
+    if has_ssa_float:
+        cpp_lines.extend(
+            [
+                "namespace {",
+                "inline float u32_to_f32(std::uint32_t u) {",
+                "    union { std::uint32_t u; float f; } c;",
+                "    c.u = u;",
+                "    return c.f;",
+                "}",
+                "inline std::uint32_t f32_to_u32(float f) {",
+                "    union { std::uint32_t u; float f; } c;",
+                "    c.f = f;",
+                "    return c.u;",
+                "}",
+                "} // namespace",
+                "",
+            ]
+        )
+    cpp_lines.extend(['extern "C" {', ""])
 
     def _emit_branch_arm_expr(arm: dict[str, Any], is_u8: bool) -> str:
         k = arm["kind"]
@@ -4866,7 +7531,7 @@ def emit_declarative_profile(
             cpp_lines.extend(void_extras)
             cpp_lines.append(f"    return {hex32(int(p['value']))}u;")
             cpp_lines.extend(["}", ""])
-        elif fam == "return_this_field_u32":
+        elif fam in ("return_this_field_u32", "return_this_field_f32"):
             word_idx = int(p["field_offset"]) // 4
             params = ", ".join([f"const {struct_name}* self", *extra_args])
             cpp_lines.append(f"__declspec(noinline) std::uint32_t __cdecl {sym}({params}) {{")
@@ -4919,7 +7584,16 @@ def emit_declarative_profile(
                 cpp_lines.append(f"    (void)arg{i};")
             cpp_lines.append(f"    return self->words[{word_idx}u] + arg0 * {stride}u + {hex32(disp)}u;")
             cpp_lines.extend(["}", ""])
-        elif fam == "return_arg0_field_u32":
+        elif fam == "return_this_indexed_field_u32":
+            base_w = int(p["field_offset"]) // 4
+            stride_w = int(p["stride"]) // 4
+            params = ", ".join([f"const {struct_name}* self", *extra_args])
+            cpp_lines.append(f"__declspec(noinline) std::uint32_t __cdecl {sym}({params}) {{")
+            for i in range(1, p["arg_count"]):
+                cpp_lines.append(f"    (void)arg{i};")
+            cpp_lines.append(f"    return self->words[{base_w}u + arg0 * {stride_w}u];")
+            cpp_lines.extend(["}", ""])
+        elif fam in ("return_arg0_field_u32", "return_arg0_field_f32"):
             word_idx = int(p["field_offset"]) // 4
             extra_after_arg0 = [f"std::uint32_t arg{i}" for i in range(1, max(1, p["arg_count"]))]
             void_after_arg0 = [f"    (void)arg{i};" for i in range(1, max(1, p["arg_count"]))]
@@ -5078,13 +7752,40 @@ def emit_declarative_profile(
             cpp_lines.append("    }")
             cpp_lines.append(f"    return {_emit_branch_arm_expr(p['fall_expr'], is_u8)};")
             cpp_lines.extend(["}", ""])
+        elif fam == "branch_ssa_return_u32":
+            params = ", ".join([f"const {struct_name}* self", *extra_args])
+            f_ops, f_live = _prune_ssa_ops(p["fall_ops"], {p["fall_ret"]})
+            t_ops, t_live = _prune_ssa_ops(p["taken_ops"], {p["taken_ret"]})
+            p_roots = {p["cmp_a"], p["cmp_b"]} | f_live | t_live
+            p_ops, _ = _prune_ssa_ops(p["prefix_ops"], p_roots)
+            all_live = p_ops + f_ops + t_ops
+            used_self = any(op["op"] == "load_this" for op in all_live)
+            used_args = {int(op["index"]) for op in all_live if op["op"] in ("arg", "arg_ext", "load_ptr_arg")}
+            cpp_lines.append(f"__declspec(noinline) std::uint32_t __cdecl {sym}({params}) {{")
+            if not used_self:
+                cpp_lines.append("    (void)self;")
+            for i in range(p["arg_count"]):
+                if i not in used_args:
+                    cpp_lines.append(f"    (void)arg{i};")
+            cpp_lines.extend(_emit_ssa_mutator_lines(p_ops, "self"))
+            if p["cmp_kind"] == "test":
+                cond = _jcc_to_cpp_cond(p["jcc"], f"({p['cmp_a']} & {p['cmp_b']})", "0u")
+            else:
+                cond = _jcc_to_cpp_cond(p["jcc"], p["cmp_a"], p["cmp_b"])
+            cpp_lines.append(f"    if ({cond}) {{")
+            cpp_lines.extend(_emit_ssa_mutator_lines(t_ops, "self", indent="        "))
+            cpp_lines.append(f"        return {p['taken_ret']};")
+            cpp_lines.append("    }")
+            cpp_lines.extend(_emit_ssa_mutator_lines(f_ops, "self"))
+            cpp_lines.append(f"    return {p['fall_ret']};")
+            cpp_lines.extend(["}", ""])
         elif fam == "return_global_u32":
             params = ", ".join(["const std::uint32_t* global_slot", *extra_args])
             cpp_lines.append(f"__declspec(noinline) std::uint32_t __cdecl {sym}({params}) {{")
             cpp_lines.extend(void_extras)
             cpp_lines.append("    return *global_slot;")
             cpp_lines.extend(["}", ""])
-        elif fam == "chain_this_ptr_field_u32":
+        elif fam in ("chain_this_ptr_field_u32", "chain_this_ptr_field_f32"):
             ptr_w = int(p["ptr_offset"]) // 4
             field_w = int(p["field_offset"]) // 4
             params = ", ".join([f"const {chain_struct_name}* self", *extra_args])
@@ -5102,7 +7803,7 @@ def emit_declarative_profile(
                 f"    return static_cast<std::uint8_t>({_emit_read_field_expr(f'self->ptrs[{ptr_w}u]', off, 1)});"
             )
             cpp_lines.extend(["}", ""])
-        elif fam == "chain2_this_ptr_field_u32":
+        elif fam in ("chain2_this_ptr_field_u32", "chain2_this_ptr_field_f32"):
             p1 = int(p["ptr1_offset"]) // 4
             p2 = int(p["ptr2_offset"]) // 4
             fw = int(p["field_offset"]) // 4
@@ -5291,6 +7992,41 @@ def emit_declarative_profile(
                 cpp_lines.append(f"    (void)arg{i};")
             cpp_lines.append(f"    self->ptrs[{ptr_w}u]->words[{field_w}u] = arg0;")
             cpp_lines.extend(["}", ""])
+        elif fam == "chain_this_ptr_set_u8":
+            ptr_w = int(p["ptr_offset"]) // 4
+            off = int(p["field_offset"])
+            word_idx = off // 4
+            shift = (off % 4) * 8
+            mask = (~(0xFF << shift)) & 0xFFFFFFFF
+            rhs = "(arg0 & 0xFFu)" if shift == 0 else f"((arg0 & 0xFFu) << {shift}u)"
+            params = ", ".join([f"{chain_mut_struct_name}* self", *extra_args])
+            cpp_lines.append(f"__declspec(noinline) void __cdecl {sym}({params}) {{")
+            for i in range(1, p["arg_count"]):
+                cpp_lines.append(f"    (void)arg{i};")
+            cpp_lines.append(
+                f"    self->ptrs[{ptr_w}u]->words[{word_idx}u] = "
+                f"(self->ptrs[{ptr_w}u]->words[{word_idx}u] & {hex32(mask)}u) | {rhs};"
+            )
+            cpp_lines.extend(["}", ""])
+        elif fam == "chain_this_ptr_set_const":
+            ptr_w = int(p["ptr_offset"]) // 4
+            off = int(p["field_offset"])
+            fw = int(p["field_width"])
+            val = int(p["value"])
+            params = ", ".join([f"{chain_mut_struct_name}* self", *extra_args])
+            cpp_lines.append(f"__declspec(noinline) void __cdecl {sym}({params}) {{")
+            cpp_lines.extend(void_extras)
+            if fw == 4:
+                cpp_lines.append(f"    self->ptrs[{ptr_w}u]->words[{off // 4}u] = {hex32(val)}u;")
+            else:
+                word_idx = off // 4
+                shift = (off % 4) * 8
+                mask = (~(0xFF << shift)) & 0xFFFFFFFF
+                cpp_lines.append(
+                    f"    self->ptrs[{ptr_w}u]->words[{word_idx}u] = "
+                    f"(self->ptrs[{ptr_w}u]->words[{word_idx}u] & {hex32(mask)}u) | {hex32((val & 0xFF) << shift)}u;"
+                )
+            cpp_lines.extend(["}", ""])
         elif fam in ("init_this_fields_ret_this", "init_this_fields_void"):
             ret_t = f"{struct_name}*" if fam == "init_this_fields_ret_this" else "void"
             used_a = {int(s["arg_index"]) for s in p["stores"] if s["kind"] in ("arg", "ptr_arg_field")}
@@ -5374,32 +8110,178 @@ def emit_declarative_profile(
                 for s in p["stores"]:
                     cpp_lines.append(_emit_store_stmt("arg0", s, global_va_to_param=g_va_map))
             cpp_lines.extend(["}", ""])
+        elif fam == "mutate_this_ssa":
+            params = ", ".join([f"{struct_name}* self", *extra_args, *g_params])
+            live_ops, _ = _prune_ssa_ops(p["ops"], set())
+            used_args = {int(op["index"]) for op in live_ops if op["op"] in ("arg", "arg_ext", "load_ptr_arg")}
+            cpp_lines.append(f"__declspec(noinline) void __cdecl {sym}({params}) {{")
+            for i in range(p["arg_count"]):
+                if i not in used_args:
+                    cpp_lines.append(f"    (void)arg{i};")
+            cpp_lines.extend(_emit_ssa_mutator_lines(live_ops, "self"))
+            cpp_lines.extend(["}", ""])
+        elif fam == "mutate_arg0_ssa":
+            extra_after_arg0 = _typed_args(p, 1)
+            head = [f"const {struct_name}* self", f"{struct_name}* arg0"] if p.get("reads_this") else [f"{struct_name}* arg0"]
+            params = ", ".join([*head, *extra_after_arg0, *g_params])
+            live_ops, _ = _prune_ssa_ops(p["ops"], set())
+            used_self = any(op["op"] == "load_this" for op in live_ops)
+            used_args = {int(op["index"]) for op in live_ops if op["op"] in ("arg", "arg_ext", "load_ptr_arg")}
+            cpp_lines.append(f"__declspec(noinline) void __cdecl {sym}({params}) {{")
+            if p.get("reads_this") and not used_self:
+                cpp_lines.append("    (void)self;")
+            for i in range(1, max(1, p["arg_count"])):
+                if i not in used_args:
+                    cpp_lines.append(f"    (void)arg{i};")
+            cpp_lines.extend(_emit_ssa_mutator_lines(live_ops, "arg0"))
+            cpp_lines.extend(["}", ""])
         elif fam == "eastl_fill_u32_loop":
             words_per = int(p["stride"]) // 4
+            w_offs = [off // 4 for off in p["word_offsets"]] if "word_offsets" in p else list(range(words_per))
             cpp_lines.append(f"__declspec(noinline) void __cdecl {sym}(std::uint32_t* first, std::uint32_t* last, const std::uint32_t* val) {{")
             cpp_lines.append(f"    for (std::uint32_t* p = first; p != last; p += {words_per}u) {{")
-            for k in range(words_per):
+            for k in w_offs:
                 cpp_lines.append(f"        p[{k}u] = val[{k}u];")
             cpp_lines.append("    }")
             cpp_lines.extend(["}", ""])
-        elif fam == "eastl_copy_u32_loop":
+        elif fam in ("eastl_copy_u32_loop", "eastl_uninit_copy_u32_loop"):
             words_per = int(p["stride"]) // 4
+            w_offs = [off // 4 for off in p["word_offsets"]] if "word_offsets" in p else list(range(words_per))
             cpp_lines.append(f"__declspec(noinline) void __cdecl {sym}(const std::uint32_t* first, const std::uint32_t* last, std::uint32_t* dst) {{")
             cpp_lines.append(f"    for (const std::uint32_t* p = first; p != last; p += {words_per}u, dst += {words_per}u) {{")
-            for k in range(words_per):
+            for k in w_offs:
                 cpp_lines.append(f"        dst[{k}u] = p[{k}u];")
             cpp_lines.append("    }")
             cpp_lines.extend(["}", ""])
         elif fam == "eastl_copy_backward_u32_loop":
             words_per = int(p["stride"]) // 4
+            w_offs = [off // 4 for off in p["word_offsets"]] if "word_offsets" in p else list(range(words_per))
             cpp_lines.append(f"__declspec(noinline) void __cdecl {sym}(const std::uint32_t* first, const std::uint32_t* last, std::uint32_t* dst) {{")
             cpp_lines.append("    const std::uint32_t* p = last;")
             cpp_lines.append("    while (p != first) {")
             cpp_lines.append(f"        p -= {words_per}u;")
             cpp_lines.append(f"        dst -= {words_per}u;")
-            for k in range(words_per):
+            for k in w_offs:
                 cpp_lines.append(f"        dst[{k}u] = p[{k}u];")
             cpp_lines.append("    }")
+            cpp_lines.extend(["}", ""])
+        elif fam == "eastl_uninit_copy_out_u32_loop":
+            words_per = int(p["stride"]) // 4
+            w_offs = [off // 4 for off in p["word_offsets"]] if "word_offsets" in p else list(range(words_per))
+            cpp_lines.append(f"__declspec(noinline) void __cdecl {sym}(std::uint32_t** out_end, const std::uint32_t* first, const std::uint32_t* last, std::uint32_t* dst) {{")
+            cpp_lines.append("    *out_end = dst;")
+            cpp_lines.append(f"    for (const std::uint32_t* p = first; p != last; p += {words_per}u, dst += {words_per}u) {{")
+            cpp_lines.append("        if (dst != nullptr) {")
+            for k in w_offs:
+                cpp_lines.append(f"            dst[{k}u] = p[{k}u];")
+            cpp_lines.append("        }")
+            cpp_lines.append("    }")
+            cpp_lines.append("    *out_end = dst;")
+            cpp_lines.extend(["}", ""])
+        elif fam == "eastl_uninit_fill_n_u32_loop":
+            words_per = int(p["stride"]) // 4
+            w_offs = [off // 4 for off in p["word_offsets"]] if "word_offsets" in p else list(range(words_per))
+            cpp_lines.append(f"__declspec(noinline) void __cdecl {sym}(std::uint32_t* first, std::uint32_t n, const std::uint32_t* val) {{")
+            cpp_lines.append(f"    for (std::uint32_t i = 0u; i < n; ++i, first += {words_per}u) {{")
+            cpp_lines.append("        if (first != nullptr) {")
+            for k in w_offs:
+                cpp_lines.append(f"            first[{k}u] = val[{k}u];")
+            cpp_lines.append("        }")
+            cpp_lines.append("    }")
+            cpp_lines.extend(["}", ""])
+        elif fam == "eastl_remove_copy_u32_loop":
+            cpp_lines.append(f"__declspec(noinline) std::uint32_t* __cdecl {sym}(const std::uint32_t* first, const std::uint32_t* last, std::uint32_t* dst, const std::uint32_t* val) {{")
+            cpp_lines.append("    for (const std::uint32_t* p = first; p != last; ++p) {")
+            cpp_lines.append("        if (*p != *val) {")
+            cpp_lines.append("            *dst = *p;")
+            cpp_lines.append("            ++dst;")
+            cpp_lines.append("        }")
+            cpp_lines.append("    }")
+            cpp_lines.append("    return dst;")
+            cpp_lines.extend(["}", ""])
+        elif fam == "eastl_vector_erase_u32_loop":
+            words_per = int(p["stride"]) // 4
+            w_offs = [off // 4 for off in p["word_offsets"]] if "word_offsets" in p else list(range(words_per))
+            end_w = int(p["end_offset"]) // 4
+            cpp_lines.append(f"__declspec(noinline) std::uint32_t* __cdecl {sym}({struct_name}* self, std::uint32_t* first, std::uint32_t* last) {{")
+            cpp_lines.append(f"    auto* end_ptr = reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(self->words[{end_w}u]));")
+            cpp_lines.append("    std::uint32_t* dst = first;")
+            cpp_lines.append(f"    for (std::uint32_t* src = last; src != end_ptr; src += {words_per}u, dst += {words_per}u) {{")
+            for k in w_offs:
+                cpp_lines.append(f"        dst[{k}u] = src[{k}u];")
+            cpp_lines.append("    }")
+            cpp_lines.append("    const std::ptrdiff_t diff_bytes = reinterpret_cast<const std::uint8_t*>(last) - reinterpret_cast<const std::uint8_t*>(first);")
+            cpp_lines.append(f"    self->words[{end_w}u] -= static_cast<std::uint32_t>(diff_bytes);")
+            cpp_lines.append("    return first;")
+            cpp_lines.extend(["}", ""])
+        elif fam == "eastl_bsearch_u32_loop":
+            stride_w = int(p.get("stride", 4)) // 4
+            val_on_left = bool(p["val_on_left"])
+            jcc = p["jcc"]
+            lhs_expr = "key" if val_on_left else f"first[static_cast<std::size_t>(half) * {stride_w}u]"
+            rhs_expr = f"first[static_cast<std::size_t>(half) * {stride_w}u]" if val_on_left else "key"
+            cond_shrink = _jcc_to_cpp_cond(jcc, lhs_expr, rhs_expr)
+            cpp_lines.append(f"__declspec(noinline) const std::uint32_t* __cdecl {sym}(const std::uint32_t* first, const std::uint32_t* last, const std::uint32_t* val) {{")
+            cpp_lines.append(f"    std::int32_t len = static_cast<std::int32_t>((last - first) / {stride_w});")
+            cpp_lines.append("    if (len <= 0) return first;")
+            cpp_lines.append("    const std::uint32_t key = *val;")
+            cpp_lines.append("    while (len > 0) {")
+            cpp_lines.append("        const std::int32_t half = len >> 1;")
+            cpp_lines.append(f"        if ({cond_shrink}) {{")
+            cpp_lines.append("            len = half;")
+            cpp_lines.append("        } else {")
+            cpp_lines.append(f"            first += static_cast<std::size_t>(half + 1) * {stride_w}u;")
+            cpp_lines.append("            len -= half + 1;")
+            cpp_lines.append("        }")
+            cpp_lines.append("    }")
+            cpp_lines.append("    return first;")
+            cpp_lines.extend(["}", ""])
+        elif fam == "eastl_rbtree_find_u32":
+            kw = int(p["key_offset"]) // 4
+            jcc = p["jcc"]
+            cond1 = _jcc_to_cpp_cond(jcc, f"cur[{kw}u]", "k")
+            cond2 = _jcc_to_cpp_cond(jcc, "k", f"best[{kw}u]")
+            cpp_lines.append(f"__declspec(noinline) std::uint32_t* __cdecl {sym}(const std::uint32_t* tree, std::uint32_t* out_iter, const std::uint32_t* key) {{")
+            cpp_lines.append("    const auto* sentinel = tree + 1u;")
+            cpp_lines.append("    const auto* best = sentinel;")
+            cpp_lines.append("    const auto* cur = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(tree[3u]));")
+            cpp_lines.append("    const std::uint32_t k = *key;")
+            cpp_lines.append("    while (cur != nullptr) {")
+            cpp_lines.append(f"        if ({cond1}) {{")
+            cpp_lines.append("            cur = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(cur[0u]));")
+            cpp_lines.append("        } else {")
+            cpp_lines.append("            best = cur;")
+            cpp_lines.append("            cur = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(cur[1u]));")
+            cpp_lines.append("        }")
+            cpp_lines.append("    }")
+            cpp_lines.append(f"    if (best == sentinel || {cond2}) {{")
+            cpp_lines.append("        *out_iter = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(sentinel));")
+            cpp_lines.append("    } else {")
+            cpp_lines.append("        *out_iter = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(best));")
+            cpp_lines.append("    }")
+            cpp_lines.append("    return out_iter;")
+            cpp_lines.extend(["}", ""])
+        elif fam == "eastl_hashtable_find_u32":
+            nw = int(p["next_offset"]) // 4
+            cpp_lines.append(f"__declspec(noinline) std::uint32_t* __cdecl {sym}(const std::uint32_t* htable, std::uint32_t* out_iter, const std::uint32_t* key) {{")
+            cpp_lines.append("    const std::uint32_t k = *key;")
+            cpp_lines.append("    const std::uint32_t bcount = htable[2u];")
+            cpp_lines.append("    const auto* buckets = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(htable[1u]));")
+            cpp_lines.append("    const std::uint32_t bidx = k % bcount;")
+            cpp_lines.append("    const auto* bptr = buckets + bidx;")
+            cpp_lines.append("    const auto* node = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(*bptr));")
+            cpp_lines.append("    while (node != nullptr) {")
+            cpp_lines.append("        if (node[0u] == k) {")
+            cpp_lines.append("            out_iter[0u] = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(node));")
+            cpp_lines.append("            out_iter[1u] = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(bptr));")
+            cpp_lines.append("            return out_iter;")
+            cpp_lines.append("        }")
+            cpp_lines.append(f"        node = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(node[{nw}u]));")
+            cpp_lines.append("    }")
+            cpp_lines.append("    const auto* end_b = buckets + bcount;")
+            cpp_lines.append("    out_iter[0u] = *end_b;")
+            cpp_lines.append("    out_iter[1u] = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(end_b));")
+            cpp_lines.append("    return out_iter;")
             cpp_lines.extend(["}", ""])
         elif fam in ("set_global_u32", "set_global_f32"):
             params = ", ".join(["std::uint32_t* global_slot", *extra_args])
@@ -5427,12 +8309,33 @@ def emit_declarative_profile(
             cpp_lines.extend(void_extras)
             cpp_lines.append(f"    *global_slot = static_cast<std::uint8_t>({int(p['value']) & 0xFF}u);")
             cpp_lines.extend(["}", ""])
+        elif fam == "set_globals_multi":
+            mg_params, va_to_p = _multi_global_params(p)
+            params = ", ".join([*mg_params, *extra_args])
+            used_a = {int(w["arg_index"]) for w in p["multi_global_writes"] if w["kind"] == "arg"}
+            cpp_lines.append(f"__declspec(noinline) void __cdecl {sym}({params}) {{")
+            for i in range(p["arg_count"]):
+                if i not in used_a:
+                    cpp_lines.append(f"    (void)arg{i};")
+            for w in p["multi_global_writes"]:
+                gp = va_to_p[w["global_va"]]
+                if int(w["width"]) == 1:
+                    if w["kind"] == "const":
+                        cpp_lines.append(f"    *{gp} = static_cast<std::uint8_t>({int(w['value']) & 0xFF}u);")
+                    else:
+                        cpp_lines.append(f"    *{gp} = static_cast<std::uint8_t>(arg{int(w['arg_index'])} & 0xFFu);")
+                else:
+                    if w["kind"] == "const":
+                        cpp_lines.append(f"    *{gp} = {hex32(int(w['value']))}u;")
+                    else:
+                        cpp_lines.append(f"    *{gp} = arg{int(w['arg_index'])};")
+            cpp_lines.extend(["}", ""])
 
     cpp_lines.extend(['} // extern "C"', "", "} // namespace win2win::recovered", ""])
 
     # --- Emit CRT-less Win32 fixture_entry.cpp ---
     has_this_offset = any(
-        p["family"] == "return_this_offset"
+        p["family"] in ("return_this_offset", "eastl_bsearch_u32_loop")
         or (p["family"] == "null_check_chain_u32" and p["mode"] == "this_2_ptr")
         for p in plans
     )
@@ -5442,7 +8345,17 @@ def emit_declarative_profile(
         for p in plans
     )
     has_ret_this = any(p["family"] == "init_this_fields_ret_this" for p in plans)
-    has_self_ptr_words = any(bool(p.get("self_ptr_words")) for p in plans)
+    has_self_ptr_words = any(
+        bool(p.get("self_ptr_words"))
+        or p["family"] in (
+            "eastl_uninit_copy_out_u32_loop",
+            "eastl_remove_copy_u32_loop",
+            "eastl_vector_erase_u32_loop",
+            "eastl_rbtree_find_u32",
+            "eastl_hashtable_find_u32",
+        )
+        for p in plans
+    )
     has_mut = mut_idx > 0
     has_globals = len(unique_globals) > 0
     has_scenario_arg = any(
@@ -5455,6 +8368,7 @@ def emit_declarative_profile(
             "add_this_field_u32",
             "chain_this_ptr_set_u32",
             "chain_this_ptr_set_f32",
+            "chain_this_ptr_set_u8",
             "return_arg_u32",
             "return_arg0_add_imm",
             "return_this_indexed_ptr",
@@ -5462,8 +8376,8 @@ def emit_declarative_profile(
             "set_global_f32",
             "set_global_u8",
         )
-        or (p["family"] in ("init_this_fields_ret_this", "init_this_fields_void", "branch_guard_mutate_this", "return_pure_expr_u32", "branch_cmp_return_u32", "branch_cmp_return_u8") and p["arg_count"] > 0)
-        or (p["family"] in ("init_arg0_fields", "branch_guard_mutate_arg0") and p["arg_count"] > 1)
+        or (p["family"] in ("init_this_fields_ret_this", "init_this_fields_void", "branch_guard_mutate_this", "mutate_this_ssa", "return_pure_expr_u32", "branch_cmp_return_u32", "branch_cmp_return_u8", "branch_ssa_return_u32", "set_globals_multi") and p["arg_count"] > 0)
+        or (p["family"] in ("init_arg0_fields", "branch_guard_mutate_arg0", "mutate_arg0_ssa") and p["arg_count"] > 1)
         or (p["family"] == "init_arg1_fields" and p["arg_count"] > 0)
         for p in plans
     )
@@ -5497,6 +8411,10 @@ def emit_declarative_profile(
         fix_lines.append(f"constexpr std::uint32_t kMutStride = {hex32(mut_stride)}u;")
     if has_globals:
         fix_lines.append(f"constexpr std::size_t kGlobalCount = {len(unique_globals)}u;")
+    if has_rbtree:
+        fix_lines.append(f"constexpr std::uint32_t kRbtreeBaseVa = {hex32(RBTREE_BASE_VA)}u;")
+    if has_htable:
+        fix_lines.append(f"constexpr std::uint32_t kHtableBaseVa = {hex32(HTABLE_BASE_VA)}u;")
 
     fix_lines.extend(
         [
@@ -5515,6 +8433,10 @@ def emit_declarative_profile(
         fix_lines.append(f"    {struct_name} obj_mut[kMutCount];")
     if has_globals:
         fix_lines.append("    std::uint32_t globals[kGlobalCount];")
+    if has_rbtree:
+        fix_lines.append("    std::uint32_t obj_rbtree[256u];")
+    if has_htable:
+        fix_lines.append("    std::uint32_t obj_htable[256u];")
     fix_lines.extend(
         [
             "};",
@@ -5579,6 +8501,28 @@ def emit_declarative_profile(
                 "        reinterpret_cast<std::uintptr_t>(&g_state.obj_mut[mut_idx]));",
                 "    const std::uint32_t virt_base = kMutBaseVa + static_cast<std::uint32_t>(mut_idx) * kMutStride;",
                 "    return virt_base + (raw_ptr - host_base);",
+                "}",
+                "",
+            ]
+        )
+    if has_rbtree:
+        fix_lines.extend(
+            [
+                "std::uint32_t to_virtual_rbtree_u32(std::uint32_t raw_ptr) {",
+                "    const std::uint32_t host_base = static_cast<std::uint32_t>(",
+                "        reinterpret_cast<std::uintptr_t>(g_state.obj_rbtree));",
+                "    return kRbtreeBaseVa + (raw_ptr - host_base);",
+                "}",
+                "",
+            ]
+        )
+    if has_htable:
+        fix_lines.extend(
+            [
+                "std::uint32_t to_virtual_htable_u32(std::uint32_t raw_ptr) {",
+                "    const std::uint32_t host_base = static_cast<std::uint32_t>(",
+                "        reinterpret_cast<std::uintptr_t>(g_state.obj_htable));",
+                "    return kHtableBaseVa + (raw_ptr - host_base);",
                 "}",
                 "",
             ]
@@ -5651,6 +8595,76 @@ def emit_declarative_profile(
                 "    }",
             ]
         )
+    if has_rbtree:
+        fix_lines.extend(
+            [
+                "    {",
+                "        const std::uint32_t rbase = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(g_state.obj_rbtree));",
+                "        const std::uint32_t sc_u = static_cast<std::uint32_t>(scenario);",
+                "        const std::uint32_t key_lo = 0x20000000u + sc_u * 0x1000u;",
+                "        const std::uint32_t key_mid = 0x50000000u + sc_u * 0x1000u;",
+                "        const std::uint32_t key_hi = 0x80000000u + sc_u * 0x1000u;",
+                "        g_state.obj_rbtree[3u] = rbase + 64u;",
+                "        g_state.obj_rbtree[4u] = key_lo;",
+                "        g_state.obj_rbtree[5u] = key_hi;",
+                "        g_state.obj_rbtree[6u] = key_mid + 1u;",
+                "        g_state.obj_rbtree[16u] = rbase + 704u;",
+                "        g_state.obj_rbtree[17u] = rbase + 384u;",
+                "        g_state.obj_rbtree[96u] = 0u;",
+                "        g_state.obj_rbtree[97u] = 0u;",
+                "        g_state.obj_rbtree[176u] = 0u;",
+                "        g_state.obj_rbtree[177u] = 0u;",
+                "        for (std::size_t kw = 2u; kw < 65u; ++kw) {",
+                "            g_state.obj_rbtree[16u + kw] = key_mid;",
+                "            g_state.obj_rbtree[96u + kw] = key_lo;",
+                "            g_state.obj_rbtree[176u + kw] = key_hi;",
+                "        }",
+                "    }",
+            ]
+        )
+    if has_htable:
+        fix_lines.extend(
+            [
+                "    {",
+                "        const std::uint32_t hbase = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(g_state.obj_htable));",
+                "        const std::uint32_t sc_u = static_cast<std::uint32_t>(scenario);",
+                "        const std::uint32_t k0 = 0x00000100u + sc_u * 4u;",
+                "        const std::uint32_t k1 = 0x00000202u + sc_u * 4u;",
+                "        const std::uint32_t k2 = 0x00000300u + sc_u * 4u;",
+                "        const std::uint32_t kmiss = 0x00000101u + sc_u * 4u;",
+                "        g_state.obj_htable[1u] = hbase + 32u;",
+                "        g_state.obj_htable[2u] = 4u;",
+                "        g_state.obj_htable[4u] = k2;",
+                "        g_state.obj_htable[5u] = k1;",
+                "        g_state.obj_htable[6u] = kmiss;",
+                "        g_state.obj_htable[8u] = hbase + 128u;",
+                "        g_state.obj_htable[9u] = 0u;",
+                "        g_state.obj_htable[10u] = hbase + 384u;",
+                "        g_state.obj_htable[11u] = 0u;",
+                "        g_state.obj_htable[12u] = 0xDEADBEEFu;",
+                "        g_state.obj_htable[32u] = k0;",
+                "        g_state.obj_htable[96u] = k1;",
+                "        g_state.obj_htable[160u] = k2;",
+                "        for (std::size_t nw = 1u; nw < 33u; ++nw) {",
+                "            g_state.obj_htable[32u + nw] = hbase + 640u;",
+                "            g_state.obj_htable[96u + nw] = 0u;",
+                "            g_state.obj_htable[160u + nw] = 0u;",
+                "        }",
+                "    }",
+            ]
+        )
+    for p in plans:
+        if p["family"] == "eastl_vector_erase_u32_loop":
+            stride_ve = int(p["stride"])
+            end_w = int(p["end_offset"]) // 4
+            total_w = (stride_ve // 4) * 3
+            mi = p["mut_idx"]
+            fix_lines.append(
+                f"    g_state.obj_mut[{mi}u].words[{end_w}u] = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(g_state.obj_mut[{mi}u].words + 4u + {total_w}u));"
+            )
+            fix_lines.append(
+                f"    for (std::size_t kw = 0u; kw < {total_w}u; ++kw) g_state.obj_mut[{mi}u].words[4u + kw] = g_state.obj_read.words[kw];"
+            )
     fix_lines.extend(
         [
             "",
@@ -5717,6 +8731,7 @@ def emit_declarative_profile(
             "return_zero",
             "return_const_i32",
             "return_this_field_u32",
+            "return_this_field_f32",
             "return_this_field_and_u32",
             "return_this_field_add_imm",
             "return_this_field_diff",
@@ -5729,7 +8744,11 @@ def emit_declarative_profile(
             fix_lines.append(
                 f"    g_record[out_idx++] = to_virtual_this({sym}({zero_args}), &g_state.obj_read);"
             )
-        elif fam == "return_arg0_field_u32":
+        elif fam == "return_this_indexed_field_u32":
+            extra = max(0, acount - 1)
+            idx_call = ", ".join(["&g_state.obj_read", f"((static_cast<std::uint32_t>(scenario) + {fidx}u) & 3u)"] + ["0u"] * extra)
+            fix_lines.append(f"    g_record[out_idx++] = {sym}({idx_call});")
+        elif fam in ("return_arg0_field_u32", "return_arg0_field_f32"):
             extra = max(0, acount - 1)
             arg0_call = ", ".join(["&g_state.obj_read"] + ["0u"] * extra)
             fix_lines.append(f"    g_record[out_idx++] = {sym}({arg0_call});")
@@ -5750,7 +8769,7 @@ def emit_declarative_profile(
             fix_lines.append(
                 f"    g_record[out_idx++] = static_cast<std::uint32_t>({sym}({arg0_call}));"
             )
-        elif fam in ("return_arg_u32", "return_arg0_add_imm", "return_this_indexed_ptr", "return_pure_expr_u32"):
+        elif fam in ("return_arg_u32", "return_arg0_add_imm", "return_this_indexed_ptr", "return_pure_expr_u32", "branch_ssa_return_u32"):
             arg_exprs = _call_arg_exprs(p, fidx, 0)
             call_args = ", ".join(["&g_state.obj_read", *arg_exprs])
             fix_lines.append(f"    g_record[out_idx++] = {sym}({call_args});")
@@ -5770,7 +8789,7 @@ def emit_declarative_profile(
         elif fam == "return_global_u32":
             gcall = ", ".join([f"&g_state.globals[{p['global_idx']}u]"] + ["0u"] * acount)
             fix_lines.append(f"    g_record[out_idx++] = {sym}({gcall});")
-        elif fam == "chain_this_ptr_field_u32":
+        elif fam in ("chain_this_ptr_field_u32", "chain_this_ptr_field_f32"):
             ccall = ", ".join(["&g_state.chain_host"] + ["0u"] * acount)
             fix_lines.append(f"    g_record[out_idx++] = {sym}({ccall});")
         elif fam == "chain_this_ptr_field_u8":
@@ -5783,7 +8802,7 @@ def emit_declarative_profile(
                 fix_lines.append(
                     f"    g_record[out_idx++] = (kThisBaseVa & 0xFFFFFF00u) | static_cast<std::uint32_t>({sym}({ccall}));"
                 )
-        elif fam == "chain2_this_ptr_field_u32":
+        elif fam in ("chain2_this_ptr_field_u32", "chain2_this_ptr_field_f32"):
             ccall = ", ".join(["&g_state.chain_host2"] + ["0u"] * acount)
             fix_lines.append(f"    g_record[out_idx++] = {sym}({ccall});")
         elif fam == "chain2_this_ptr_field_u8":
@@ -5836,10 +8855,17 @@ def emit_declarative_profile(
             fix_lines.append(
                 f"    g_record[out_idx++] = g_state.obj_mut[{p['mut_idx']}u].words[{word_idx}u];"
             )
-        elif fam in ("chain_this_ptr_set_u32", "chain_this_ptr_set_f32"):
+        elif fam in ("chain_this_ptr_set_u32", "chain_this_ptr_set_f32", "chain_this_ptr_set_u8"):
             word_idx = int(p["field_offset"]) // 4
             arg_exprs = _call_arg_exprs(p, fidx, 0)
             cm_args = ", ".join([f"&g_state.chain_mut_host[{p['chain_mut_idx']}u]", *arg_exprs])
+            fix_lines.append(f"    {sym}({cm_args});")
+            fix_lines.append(
+                f"    g_record[out_idx++] = g_state.obj_mut[{p['mut_idx']}u].words[{word_idx}u];"
+            )
+        elif fam == "chain_this_ptr_set_const":
+            word_idx = int(p["field_offset"]) // 4
+            cm_args = ", ".join([f"&g_state.chain_mut_host[{p['chain_mut_idx']}u]"] + ["0u"] * acount)
             fix_lines.append(f"    {sym}({cm_args});")
             fix_lines.append(
                 f"    g_record[out_idx++] = g_state.obj_mut[{p['mut_idx']}u].words[{word_idx}u];"
@@ -5872,7 +8898,7 @@ def emit_declarative_profile(
                     fix_lines.append(
                         f"    g_record[out_idx++] = g_state.obj_mut[{p['mut_idx']}u].words[{w}u];"
                     )
-        elif fam in ("init_this_fields_void", "branch_guard_mutate_this"):
+        elif fam in ("init_this_fields_void", "branch_guard_mutate_this", "mutate_this_ssa"):
             arg_exprs = _call_arg_exprs(p, fidx, 0)
             g_exprs = _global_read_arg_exprs(p)
             mut_args = ", ".join([f"&g_state.obj_mut[{p['mut_idx']}u]", *arg_exprs, *g_exprs])
@@ -5886,7 +8912,7 @@ def emit_declarative_profile(
                     fix_lines.append(
                         f"    g_record[out_idx++] = g_state.obj_mut[{p['mut_idx']}u].words[{w}u];"
                     )
-        elif fam in ("init_arg0_fields", "branch_guard_mutate_arg0"):
+        elif fam in ("init_arg0_fields", "branch_guard_mutate_arg0", "mutate_arg0_ssa"):
             arg_exprs = _call_arg_exprs(p, fidx, 1)
             g_exprs = _global_read_arg_exprs(p)
             head = ["&g_state.obj_read", f"&g_state.obj_mut[{p['mut_idx']}u]"] if p.get("reads_this") else [f"&g_state.obj_mut[{p['mut_idx']}u]"]
@@ -5936,7 +8962,7 @@ def emit_declarative_profile(
                 f"    {sym}(g_state.obj_mut[{p['mut_idx']}u].words, g_state.obj_mut[{p['mut_idx']}u].words + {total_w}u, g_state.obj_read.words);"
             )
             fix_lines.append(f"    for (std::size_t k = 0u; k < {total_w}u; ++k) g_record[out_idx++] = g_state.obj_mut[{p['mut_idx']}u].words[k];")
-        elif fam == "eastl_copy_u32_loop":
+        elif fam in ("eastl_copy_u32_loop", "eastl_uninit_copy_u32_loop"):
             total_w = (int(p["stride"]) // 4) * 3
             fix_lines.append(
                 f"    {sym}(g_state.obj_read.words, g_state.obj_read.words + {total_w}u, g_state.obj_mut[{p['mut_idx']}u].words);"
@@ -5948,6 +8974,60 @@ def emit_declarative_profile(
                 f"    {sym}(g_state.obj_read.words, g_state.obj_read.words + {total_w}u, g_state.obj_mut[{p['mut_idx']}u].words + {total_w}u);"
             )
             fix_lines.append(f"    for (std::size_t k = 0u; k < {total_w}u; ++k) g_record[out_idx++] = g_state.obj_mut[{p['mut_idx']}u].words[k];")
+        elif fam == "eastl_uninit_copy_out_u32_loop":
+            total_w = (int(p["stride"]) // 4) * 3
+            mi = p["mut_idx"]
+            fix_lines.append(f"    {{ std::uint32_t* out_end_ptr = nullptr; {sym}(&out_end_ptr, g_state.obj_read.words, g_state.obj_read.words + {total_w}u, g_state.obj_mut[{mi}u].words); g_state.obj_mut[{mi}u].words[{total_w}u] = to_virtual_mut_u32(static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(out_end_ptr)), {mi}u); }}")
+            fix_lines.append(f"    for (std::size_t k = 0u; k < {total_w + 1}u; ++k) g_record[out_idx++] = g_state.obj_mut[{mi}u].words[k];")
+        elif fam == "eastl_uninit_fill_n_u32_loop":
+            total_w = (int(p["stride"]) // 4) * 3
+            mi = p["mut_idx"]
+            fix_lines.append(
+                f"    {sym}(g_state.obj_mut[{mi}u].words, static_cast<std::uint32_t>(scenario + 1), g_state.obj_read.words);"
+            )
+            fix_lines.append(f"    for (std::size_t k = 0u; k < {total_w}u; ++k) g_record[out_idx++] = g_state.obj_mut[{mi}u].words[k];")
+        elif fam == "eastl_remove_copy_u32_loop":
+            mi = p["mut_idx"]
+            fix_lines.append(
+                f"    g_record[out_idx++] = to_virtual_mut_u32(static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>({sym}(g_state.obj_read.words, g_state.obj_read.words + 4u, g_state.obj_mut[{mi}u].words, g_state.obj_read.words + static_cast<std::size_t>(scenario & 3)))), {mi}u);"
+            )
+            fix_lines.append(f"    for (std::size_t k = 0u; k < 4u; ++k) g_record[out_idx++] = g_state.obj_mut[{mi}u].words[k];")
+        elif fam == "eastl_vector_erase_u32_loop":
+            stride_w = int(p["stride"]) // 4
+            total_w = stride_w * 3
+            end_w = int(p["end_offset"]) // 4
+            mi = p["mut_idx"]
+            fix_lines.append(
+                f"    g_record[out_idx++] = to_virtual_mut_u32(static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>({sym}(&g_state.obj_mut[{mi}u], g_state.obj_mut[{mi}u].words + 4u, g_state.obj_mut[{mi}u].words + 4u + {stride_w}u))), {mi}u);"
+            )
+            fix_lines.append(
+                f"    g_record[out_idx++] = to_virtual_mut_u32(g_state.obj_mut[{mi}u].words[{end_w}u], {mi}u);"
+            )
+            fix_lines.append(f"    for (std::size_t k = 0u; k < {total_w}u; ++k) g_record[out_idx++] = g_state.obj_mut[{mi}u].words[4u + k];")
+        elif fam == "eastl_bsearch_u32_loop":
+            stride_w = int(p.get("stride", 4)) // 4
+            fix_lines.append(
+                f"    g_record[out_idx++] = to_virtual_this(reinterpret_cast<const std::uint8_t*>({sym}(g_state.obj_read.words, g_state.obj_read.words + {stride_w * 4}u, g_state.obj_read.words + static_cast<std::size_t>(scenario & 3) * {stride_w}u)), &g_state.obj_read);"
+            )
+        elif fam == "eastl_rbtree_find_u32":
+            mi = p["mut_idx"]
+            fix_lines.append(
+                f"    g_record[out_idx++] = to_virtual_mut_u32(static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>({sym}(g_state.obj_rbtree, g_state.obj_mut[{mi}u].words, g_state.obj_rbtree + 4u + static_cast<std::size_t>(scenario)))), {mi}u);"
+            )
+            fix_lines.append(
+                f"    g_record[out_idx++] = to_virtual_rbtree_u32(g_state.obj_mut[{mi}u].words[0u]);"
+            )
+        elif fam == "eastl_hashtable_find_u32":
+            mi = p["mut_idx"]
+            fix_lines.append(
+                f"    g_record[out_idx++] = to_virtual_mut_u32(static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>({sym}(g_state.obj_htable, g_state.obj_mut[{mi}u].words, g_state.obj_htable + 4u + static_cast<std::size_t>(scenario)))), {mi}u);"
+            )
+            fix_lines.append(
+                f"    g_record[out_idx++] = (g_state.obj_mut[{mi}u].words[0u] == 0xDEADBEEFu) ? 0xDEADBEEFu : to_virtual_htable_u32(g_state.obj_mut[{mi}u].words[0u]);"
+            )
+            fix_lines.append(
+                f"    g_record[out_idx++] = to_virtual_htable_u32(g_state.obj_mut[{mi}u].words[1u]);"
+            )
         elif fam in ("set_global_u32", "set_global_f32"):
             arg_exprs = [f"scenario_arg(scenario, {fidx}u, {a}u)" for a in range(acount)]
             gcall = ", ".join([f"&g_state.globals[{p['global_idx']}u]", *arg_exprs])
@@ -5973,6 +9053,25 @@ def emit_declarative_profile(
                 else f"reinterpret_cast<std::uint8_t*>(&g_state.globals[{p['global_idx']}u]) + {boff}u"
             )
             gcall = ", ".join([ptr_expr] + ["0u"] * acount)
+            fix_lines.append(f"    {sym}({gcall});")
+        elif fam == "set_globals_multi":
+            mg_exprs: list[str] = []
+            seen_gvas: set[str] = set()
+            for w in p["multi_global_writes"]:
+                if w["global_va"] in seen_gvas:
+                    continue
+                seen_gvas.add(w["global_va"])
+                gidx = int(w["global_idx"])
+                boff = int(w["global_byte_off"])
+                if int(w["width"]) == 1:
+                    if boff == 0:
+                        mg_exprs.append(f"reinterpret_cast<std::uint8_t*>(&g_state.globals[{gidx}u])")
+                    else:
+                        mg_exprs.append(f"reinterpret_cast<std::uint8_t*>(&g_state.globals[{gidx}u]) + {boff}u")
+                else:
+                    mg_exprs.append(f"&g_state.globals[{gidx}u]")
+            arg_exprs = [f"scenario_arg(scenario, {fidx}u, {a}u)" for a in range(acount)]
+            gcall = ", ".join([*mg_exprs, *arg_exprs])
             fix_lines.append(f"    {sym}({gcall});")
 
     for gidx in written_global_indices:

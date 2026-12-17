@@ -1,6 +1,6 @@
 """Stage S5 end-to-end native x64 compilation and 1:1 behavioral parity verifier.
 
-Widens ALL 23 recovered BFBC2 C++ profiles
+Widens ALL 26 recovered BFBC2 C++ profiles
 (`thread_handle_table`, `startup_slots_01405b6c`, `startup_slot_01405b70`,
 `startup_slots_01405b74`, `startup_slots_01405b80`, `startup_slots_01405b8c`,
 `startup_slots_01405b9c`, `startup_slots_01405bb4`, `startup_bulk_auto`,
@@ -9,14 +9,15 @@ Widens ALL 23 recovered BFBC2 C++ profiles
 `startup_bulk_typeinfo_4arg_2`, `startup_bulk_typeinfo_4arg_3`,
 `startup_bulk_ctors`, `rtti_bulk_methods`, `havok_core_classes`,
 `engine_bulk_leaves_0`, `frostbite_core_rtti`, `engine_bulk_leaves_1`,
-`engine_bulk_leaves_2`) with `widen_x64.py`, guards x86-only layout assertions
-and shared struct definitions in the staged / widened output copies (leaving
-Phase 1 profile sources untouched), lowers x86-only inline x87 asm fallbacks
-to `<cmath>`, compiles all 23 widened modules together with a native Win64
-parity driver into a real AMD64 PE32+ executable (`native_x64_parity.exe`),
-verifies the PE header with `pefile` (`Machine == 0x8664`, `Magic == 0x20B`),
-and executes N fresh native x64 runs verifying behavioral parity across all 23
-recovered modules and real Win64
+`engine_bulk_leaves_2`, `frostbite_memory_and_streams`, `engine_bulk_leaves_3`,
+`engine_bulk_leaves_4`) with `widen_x64.py` (parallelized across modules),
+guards x86-only layout assertions and shared struct definitions in the staged /
+widened output copies (leaving Phase 1 profile sources untouched), lowers
+x86-only inline x87 asm fallbacks to `<cmath>`, compiles all 26 widened modules
+together with a native Win64 parity driver into a real AMD64 PE32+ executable
+(`native_x64_parity.exe`), verifies the PE header with `pefile`
+(`Machine == 0x8664`, `Magic == 0x20B`), and executes N fresh native x64 runs
+verifying behavioral parity across all 26 recovered modules and real Win64
 `InitializeCriticalSection`/`DeleteCriticalSection` and `TlsAlloc`/`TlsFree`.
 """
 
@@ -286,6 +287,43 @@ TARGET_MODULES: tuple[dict[str, Any], ...] = (
         ],
         "fixed_wire_structs": ["EngineBulkLeaves2Object"],
     },
+    {
+        "module": "frostbite_memory_and_streams",
+        "sources": [
+            PROFILES_DIR / "frostbite_memory_and_streams" / "frostbite_memory_and_streams.hpp",
+            PROFILES_DIR / "frostbite_memory_and_streams" / "frostbite_memory_and_streams.cpp",
+        ],
+        "fixed_wire_structs": [
+            "FrostbiteCoreFixedBuffer32",
+            "FrostbiteCoreIdOwner32",
+            "FrostbiteCoreUniqueIdSet64_32",
+            "FrostbiteCoreBitArray32",
+            "FrostbiteCorePoolHeader32",
+            "FrostbiteCorePoolState32",
+            "FrostbiteCoreFieldKey13_32",
+            "FrostbiteCoreStringBuilder32",
+            "FrostbiteCoreBitStream32",
+            "FrostbiteCoreBitStreamHandle32",
+            "FrostbiteCoreHashTable32",
+            "FrostbiteCoreStringRange32",
+        ],
+    },
+    {
+        "module": "engine_bulk_leaves_3",
+        "sources": [
+            PROFILES_DIR / "engine_bulk_leaves_3" / "engine_bulk_leaves_3.hpp",
+            PROFILES_DIR / "engine_bulk_leaves_3" / "engine_bulk_leaves_3.cpp",
+        ],
+        "fixed_wire_structs": ["EngineBulkLeaves3Object"],
+    },
+    {
+        "module": "engine_bulk_leaves_4",
+        "sources": [
+            PROFILES_DIR / "engine_bulk_leaves_4" / "engine_bulk_leaves_4.hpp",
+            PROFILES_DIR / "engine_bulk_leaves_4" / "engine_bulk_leaves_4.cpp",
+        ],
+        "fixed_wire_structs": ["EngineBulkLeaves4Object"],
+    },
 )
 
 PARITY_DRIVER_SOURCE = r"""#include <cmath>
@@ -322,6 +360,9 @@ PARITY_DRIVER_SOURCE = r"""#include <cmath>
 #include "frostbite_core_rtti.hpp"
 #include "engine_bulk_leaves_1.hpp"
 #include "engine_bulk_leaves_2.hpp"
+#include "frostbite_memory_and_streams.hpp"
+#include "engine_bulk_leaves_3.hpp"
+#include "engine_bulk_leaves_4.hpp"
 
 using namespace win2win::recovered;
 
@@ -2701,6 +2742,433 @@ bool check_engine_bulk_leaves_1_and_2() {
     return (g2_u32 == 0x2468ACE0u && g2_u8 == 0x5Au);
 }
 
+// ---------------------------------------------------------------------------
+// Module 24: frostbite_memory_and_streams (28 core Frostbite functions)
+// ---------------------------------------------------------------------------
+
+constexpr std::uint32_t kFbGuestBaseVa = 0x10000u;
+constexpr std::uint32_t kFbGuestSize = 0x1000u;
+
+struct FrostbiteCoreMockState {
+    std::uint8_t ram[kFbGuestSize];
+    int fallback_free_calls;
+    std::uint32_t last_fallback_va;
+};
+
+FrostbiteCoreMockState g_fb_core{};
+
+std::uint8_t fb_mock_read_u8(std::uint32_t va) {
+    if (va < kFbGuestBaseVa || (va - kFbGuestBaseVa) >= kFbGuestSize) {
+        return 0u;
+    }
+    return g_fb_core.ram[va - kFbGuestBaseVa];
+}
+
+void fb_mock_write_u8(std::uint32_t va, std::uint8_t value) {
+    if (va >= kFbGuestBaseVa && (va - kFbGuestBaseVa) < kFbGuestSize) {
+        g_fb_core.ram[va - kFbGuestBaseVa] = value;
+    }
+}
+
+std::uint32_t fb_mock_read_u32(std::uint32_t va) {
+    if (va < kFbGuestBaseVa || (va - kFbGuestBaseVa + 4u) > kFbGuestSize) {
+        return 0u;
+    }
+    std::uint32_t out = 0u;
+    std::memcpy(&out, &g_fb_core.ram[va - kFbGuestBaseVa], sizeof(out));
+    return out;
+}
+
+void fb_mock_write_u32(std::uint32_t va, std::uint32_t value) {
+    if (va >= kFbGuestBaseVa && (va - kFbGuestBaseVa + 4u) <= kFbGuestSize) {
+        std::memcpy(&g_fb_core.ram[va - kFbGuestBaseVa], &value, sizeof(value));
+    }
+}
+
+void fb_mock_fallback_free(std::uint32_t ptr_va) {
+    ++g_fb_core.fallback_free_calls;
+    g_fb_core.last_fallback_va = ptr_va;
+}
+
+void fb_mock_write_cstr(std::uint32_t va, const char* s) {
+    for (std::size_t i = 0;; ++i) {
+        fb_mock_write_u8(va + static_cast<std::uint32_t>(i), static_cast<std::uint8_t>(s[i]));
+        if (s[i] == '\0') {
+            break;
+        }
+    }
+}
+
+bool check_frostbite_memory_and_streams() {
+    std::memset(&g_fb_core, 0, sizeof(g_fb_core));
+    FrostbiteCoreRuntimeOps ops{};
+    ops.read_u8 = &fb_mock_read_u8;
+    ops.write_u8 = &fb_mock_write_u8;
+    ops.read_u32 = &fb_mock_read_u32;
+    ops.write_u32 = &fb_mock_write_u32;
+    ops.fallback_free = &fb_mock_fallback_free;
+
+    // 1. Fletcher-16 & hex byte parse
+    const std::uint8_t sample_bytes[4] = {0x01u, 0x02u, 0x03u, 0x04u};
+    if (recovered_fb_compute_fletcher16(4u, sample_bytes) != 0xE114u ||
+        recovered_fb_compute_fletcher16(0u, sample_bytes) != 0xFF00u) {
+        return false;
+    }
+    if (recovered_fb_parse_hex_byte("7F") != 0x7Fu ||
+        recovered_fb_parse_hex_byte("a9") != 0xA9u ||
+        recovered_fb_parse_hex_byte("00") != 0x00u) {
+        return false;
+    }
+
+    // 2. LEB128 VarInt round-trip
+    const std::uint32_t varints[5] = {0u, 127u, 128u, 300u, 0x12345678u};
+    std::uint32_t w_cur = kFbGuestBaseVa + 0x000u;
+    for (std::uint32_t v : varints) {
+        recovered_fb_write_var_uint32(&w_cur, v, &ops);
+    }
+    std::uint32_t r_cur = kFbGuestBaseVa + 0x000u;
+    for (std::uint32_t expected : varints) {
+        if (recovered_fb_read_var_uint32(&r_cur, &ops) != expected) {
+            return false;
+        }
+    }
+    if (r_cur != w_cur) {
+        return false;
+    }
+
+    // 3. FixedBuffer equality & UniqueIdSet64 deduplicating insert
+    FrostbiteCoreFixedBuffer32 fb1{};
+    FrostbiteCoreFixedBuffer32 fb2{};
+    fb1.length = 4u;
+    fb2.length = 4u;
+    std::memcpy(fb1.data, "BFBC", 4u);
+    std::memcpy(fb2.data, "BFBC", 4u);
+    if (recovered_fb_fixed_buffer_equals(&fb1, &fb2) != 1u) {
+        return false;
+    }
+    fb2.data[3] = '2';
+    if (recovered_fb_fixed_buffer_equals(&fb1, &fb2) != 0u) {
+        return false;
+    }
+
+    FrostbiteCoreUniqueIdSet64_32 id_set{};
+    FrostbiteCoreIdOwner32 owner{};
+    owner.id_value = 0x1111u;
+    recovered_fb_unique_id_set64_insert(&owner, &id_set);
+    owner.id_value = 0x2222u;
+    recovered_fb_unique_id_set64_insert(&owner, &id_set);
+    owner.id_value = 0x1111u;
+    recovered_fb_unique_id_set64_insert(&owner, &id_set);
+    if (id_set.count != 2u || id_set.entries[0] != 0x1111u || id_set.entries[1] != 0x2222u) {
+        return false;
+    }
+
+    // 4. dice::BitArray (popcount, is_empty, find_first_zero/one, collect_diff/set/set_from, or)
+    const std::uint32_t ba_words_va = kFbGuestBaseVa + 0x100u;
+    const std::uint32_t mask_words_va = kFbGuestBaseVa + 0x110u;
+    const std::uint32_t empty_words_va = kFbGuestBaseVa + 0x120u;
+    const std::uint32_t diff_out_va = kFbGuestBaseVa + 0x140u;
+    const std::uint32_t set_out_va = kFbGuestBaseVa + 0x160u;
+    const std::uint32_t from_out_va = kFbGuestBaseVa + 0x180u;
+
+    fb_mock_write_u32(ba_words_va + 0u, 0x0000000Du); // bits 0, 2, 3
+    fb_mock_write_u32(ba_words_va + 4u, 0x00000005u); // bits 32, 34
+    fb_mock_write_u32(mask_words_va + 0u, 0x00000005u); // bits 0, 2
+    fb_mock_write_u32(mask_words_va + 4u, 0x00000001u); // bit 32
+
+    FrostbiteCoreBitArray32 ba{0u, ba_words_va, 0u, 64u, 2u};
+    FrostbiteCoreBitArray32 ba_mask{0u, mask_words_va, 0u, 64u, 2u};
+    FrostbiteCoreBitArray32 ba_empty{0u, empty_words_va, 0u, 64u, 2u};
+
+    if (recovered_fb_bitarray_popcount(&ba, &ops) != 5u ||
+        recovered_fb_bitarray_is_empty(&ba, &ops) != 0u ||
+        recovered_fb_bitarray_is_empty(&ba_empty, &ops) != 1u ||
+        recovered_fb_bitarray_find_first_zero(&ba, &ops) != 1u ||
+        recovered_fb_bitarray_find_first_one(&ba, &ops) != 0u) {
+        return false;
+    }
+
+    if (recovered_fb_bitarray_collect_diff(&ba, &ba_mask, diff_out_va, &ops) != 2u ||
+        fb_mock_read_u32(diff_out_va + 0u) != 3u ||
+        fb_mock_read_u32(diff_out_va + 4u) != 34u) {
+        return false;
+    }
+
+    if (recovered_fb_bitarray_collect_set(&ba, set_out_va, 3u, &ops) != 3u ||
+        fb_mock_read_u32(set_out_va + 0u) != 0u ||
+        fb_mock_read_u32(set_out_va + 4u) != 2u ||
+        fb_mock_read_u32(set_out_va + 8u) != 3u) {
+        return false;
+    }
+
+    if (recovered_fb_bitarray_collect_set_from(&ba, 3u, from_out_va, 4u, &ops) != 3u ||
+        fb_mock_read_u32(from_out_va + 0u) != 3u ||
+        fb_mock_read_u32(from_out_va + 4u) != 32u ||
+        fb_mock_read_u32(from_out_va + 8u) != 34u) {
+        return false;
+    }
+
+    fb_mock_write_u32(mask_words_va + 0u, 0x00000002u);
+    fb_mock_write_u32(mask_words_va + 4u, 0x00000000u);
+    recovered_fb_bitarray_or(&ba, &ba_mask, &ops);
+    if (recovered_fb_bitarray_find_first_zero(&ba, &ops) != 4u) {
+        return false;
+    }
+
+    // 5. TypeInfo string / f32 / f64 comparators & FieldKey13
+    const std::uint32_t s1_va = kFbGuestBaseVa + 0x200u;
+    const std::uint32_t s2_va = kFbGuestBaseVa + 0x220u;
+    const std::uint32_t s3_va = kFbGuestBaseVa + 0x240u;
+    const std::uint32_t p1_va = kFbGuestBaseVa + 0x280u;
+    const std::uint32_t p2_va = kFbGuestBaseVa + 0x284u;
+    const std::uint32_t p3_va = kFbGuestBaseVa + 0x288u;
+    fb_mock_write_cstr(s1_va, "Frostbite");
+    fb_mock_write_cstr(s2_va, "Frostbite");
+    fb_mock_write_cstr(s3_va, "Havok");
+    fb_mock_write_u32(p1_va, s1_va);
+    fb_mock_write_u32(p2_va, s2_va);
+    fb_mock_write_u32(p3_va, s3_va);
+
+    if (recovered_fb_typeinfo_str_equals(s1_va, p2_va, 0u, &ops) != 1u ||
+        recovered_fb_typeinfo_str_equals(s1_va, p3_va, 0u, &ops) != 0u ||
+        recovered_fb_typeinfo_cstr_compare(p1_va, p2_va, &ops) != 0 ||
+        recovered_fb_typeinfo_cstr_compare(p1_va, p3_va, &ops) != -1 ||
+        recovered_fb_typeinfo_cstr_compare(p3_va, p1_va, &ops) != 1) {
+        return false;
+    }
+
+    const float f_lo = 1.5f;
+    const float f_hi = 2.5f;
+    const double d_lo = -1.25;
+    const double d_hi = 4.5;
+    if (recovered_fb_typeinfo_f32_compare_ctx(&f_lo, &f_hi, 0u, 0u) != -1 ||
+        recovered_fb_typeinfo_f32_compare_ctx(&f_hi, &f_hi, 0u, 0u) != 0 ||
+        recovered_fb_typeinfo_f32_compare_ctx(&f_hi, &f_lo, 0u, 0u) != 1 ||
+        recovered_fb_typeinfo_f64_compare(&d_lo, &d_hi) != -1 ||
+        recovered_fb_typeinfo_f64_compare(&d_hi, &d_hi) != 0 ||
+        recovered_fb_typeinfo_f64_compare_ctx(&d_hi, &d_lo, 0u, 0u) != 1) {
+        return false;
+    }
+
+    const FrostbiteCoreFieldKey13_32 fk1{0x11u, 0x22u, 0x33u, 0x44u, {}};
+    const FrostbiteCoreFieldKey13_32 fk2{0x11u, 0x22u, 0x33u, 0x44u, {}};
+    const FrostbiteCoreFieldKey13_32 fk3{0x11u, 0x22u, 0x33u, 0x55u, {}};
+    if (recovered_fb_field_key13_equals(&fk1, &fk2) != 1u ||
+        recovered_fb_field_key13_equals(&fk1, &fk3) != 0u) {
+        return false;
+    }
+
+    // 6. CorePoolFree freelist push + fallback
+    const std::uint32_t pool_hdr_va = kFbGuestBaseVa + 0x300u;
+    const std::uint32_t pool_start_va = kFbGuestBaseVa + 0x400u;
+    const std::uint32_t pool_end_va = kFbGuestBaseVa + 0x500u;
+    const std::uint32_t prev_head_va = kFbGuestBaseVa + 0x480u;
+    const std::uint32_t in_pool_ptr = kFbGuestBaseVa + 0x420u;
+    const std::uint32_t ext_ptr = kFbGuestBaseVa + 0x900u;
+    fb_mock_write_u32(pool_hdr_va + 0x10u, prev_head_va);
+    const FrostbiteCorePoolState32 pool_state{pool_hdr_va, pool_start_va, pool_end_va};
+
+    recovered_fb_core_pool_free(in_pool_ptr, &pool_state, &ops);
+    if (fb_mock_read_u32(pool_hdr_va + 0x10u) != in_pool_ptr ||
+        fb_mock_read_u32(in_pool_ptr) != prev_head_va ||
+        g_fb_core.fallback_free_calls != 0) {
+        return false;
+    }
+    recovered_fb_core_pool_free(ext_ptr, &pool_state, &ops);
+    if (g_fb_core.fallback_free_calls != 1 || g_fb_core.last_fallback_va != ext_ptr) {
+        return false;
+    }
+
+    // 7. BitStream init & seek
+    const std::uint32_t bs_buf_va = kFbGuestBaseVa + 0x600u;
+    const std::uint32_t bs_obj_va = kFbGuestBaseVa + 0x620u;
+    fb_mock_write_u32(bs_buf_va + 0u, 0x78563412u);
+    fb_mock_write_u32(bs_buf_va + 4u, 0xEFCDAB89u);
+    FrostbiteCoreBitStream32 bs{};
+    recovered_fb_bitstream_init_write(&bs, bs_buf_va, 8u, 0u, &ops);
+    if (bs.bit_capacity != 64u || bs.current_word != 0x12345678u || bs.bit_pos != 0u) {
+        return false;
+    }
+    bs.current_word = 0xCAFEBABEu;
+    std::memcpy(&g_fb_core.ram[bs_obj_va - kFbGuestBaseVa], &bs, sizeof(bs));
+    const FrostbiteCoreBitStreamHandle32 bs_handle{0u, bs_obj_va};
+    recovered_fb_bitstream_seek_bit(&bs_handle, 32u, &ops);
+    if (fb_mock_read_u32(bs_buf_va + 0u) != 0xBEBAFECAu ||
+        fb_mock_read_u32(bs_obj_va + 0x14u) != bs_buf_va + 4u ||
+        fb_mock_read_u32(bs_obj_va + 0x18u) != 32u ||
+        fb_mock_read_u32(bs_obj_va + 0x10u) != 0x89ABCDEFu) {
+        return false;
+    }
+
+    // 8. StringBuilder append (cstr + range)
+    const std::uint32_t sb_buf_va = kFbGuestBaseVa + 0x700u;
+    const std::uint32_t sb_src1_va = kFbGuestBaseVa + 0x780u;
+    const std::uint32_t sb_src2_va = kFbGuestBaseVa + 0x790u;
+    fb_mock_write_cstr(sb_src1_va, "BFBC2");
+    fb_mock_write_cstr(sb_src2_va, ":x64!");
+    FrostbiteCoreStringBuilder32 sb{sb_buf_va, sb_buf_va};
+    recovered_fb_strbuilder_append_cstr(&sb, sb_src1_va, &ops);
+    recovered_fb_strbuilder_append_range(&sb, sb_src2_va, sb_src2_va + 4u, &ops);
+    if (sb.cursor_va != sb_buf_va + 9u ||
+        std::strcmp(reinterpret_cast<const char*>(&g_fb_core.ram[sb_buf_va - kFbGuestBaseVa]),
+                    "BFBC2:x64") != 0) {
+        return false;
+    }
+
+    // 9. HashTable::load_factor
+    FrostbiteCoreHashTable32 ht{};
+    ht.buckets_begin_va = 0x20000u;
+    ht.buckets_end_va = 0x20040u; // 16 buckets
+    ht.element_count = 12u;
+    const float lf = recovered_fb_hashtable_load_factor(&ht);
+    if (std::fabs(lf - 0.75f) > 1e-6f) {
+        return false;
+    }
+
+    // 10. EASTL tolower & norm_slashes
+    const std::uint32_t path_va = kFbGuestBaseVa + 0x800u;
+    const char* raw_path = "Data/Levels\\MP_001/Level.FBRB";
+    const std::uint32_t path_len = static_cast<std::uint32_t>(std::strlen(raw_path));
+    fb_mock_write_cstr(path_va, raw_path);
+    const FrostbiteCoreStringRange32 path_range{path_va, path_va + path_len};
+    recovered_fb_eastl_str_tolower(&path_range, &ops);
+    recovered_fb_eastl_str_norm_slashes(&path_range, static_cast<std::uint8_t>('/'), &ops);
+    return std::strcmp(
+               reinterpret_cast<const char*>(&g_fb_core.ram[path_va - kFbGuestBaseVa]),
+               "data/levels/mp_001/level.fbrb") == 0;
+}
+
+// ---------------------------------------------------------------------------
+// Modules 25 & 26: engine_bulk_leaves_3 & engine_bulk_leaves_4 (1000 functions)
+// ---------------------------------------------------------------------------
+
+bool check_engine_bulk_leaves_3_and_4() {
+    // --- engine_bulk_leaves_3 ---
+    EngineBulkLeaves3Object obj3{};
+    EngineBulkLeaves3Object src3{};
+    std::memset(&obj3, 0, sizeof(obj3));
+    std::memset(&src3, 0, sizeof(src3));
+
+    // SSA expression (return_pure_expr_u32: branchless min(words[6], words[5] - 1))
+    obj3.words[5u] = 10u;
+    obj3.words[6u] = 4u;
+    if (bulk_leaf_00505d90(&obj3) != 4u) {
+        return false;
+    }
+    obj3.words[6u] = 20u;
+    if (bulk_leaf_00505d90(&obj3) != 9u) {
+        return false;
+    }
+
+    // Field initializer (init_this_fields_void)
+    src3.words[0u] = 0x11223344u;
+    src3.words[1u] = 0x55667788u;
+    obj3.words[6u] = 0xAA00BBCCu;
+    bulk_leaf_0098d640(&obj3, &src3);
+    if (obj3.words[14u] != 0x11223344u ||
+        obj3.words[15u] != 0x55667788u ||
+        obj3.words[6u] != 0xAA01BBCCu) {
+        return false;
+    }
+
+    // Guarded null-check branches (1-level and 2-level 64-bit pointer chains)
+    obj3.words[0u] = 0xCAFE1234u;
+    EngineBulkLeaves3ChainHost host3{};
+    EngineBulkLeaves3ChainHost2 host3_2{};
+    std::memset(&host3, 0, sizeof(host3));
+    std::memset(&host3_2, 0, sizeof(host3_2));
+    if (bulk_leaf_0061d290(&host3) != 0u || bulk_leaf_0054a4c0(&host3_2) != nullptr) {
+        return false;
+    }
+    host3.ptrs[0u] = &obj3;
+    host3_2.ptrs[0u] = &host3;
+    if (bulk_leaf_0061d290(&host3) != 0xCAFE1234u ||
+        bulk_leaf_0054a4c0(&host3_2) != &obj3) {
+        return false;
+    }
+
+    // EASTL fill & copy loops (3-word fill, 4-word copy)
+    const std::uint32_t fill3_val[3] = {0xAAu, 0xBBu, 0xCCu};
+    std::uint32_t fill3_buf[6] = {};
+    bulk_leaf_004ee770(fill3_buf, fill3_buf + 6, fill3_val);
+    if (fill3_buf[0] != 0xAAu || fill3_buf[2] != 0xCCu ||
+        fill3_buf[3] != 0xAAu || fill3_buf[5] != 0xCCu) {
+        return false;
+    }
+    const std::uint32_t copy3_src[8] = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u};
+    std::uint32_t copy3_dst[8] = {};
+    bulk_leaf_005c5130(copy3_src, copy3_src + 8, copy3_dst);
+    if (std::memcmp(copy3_src, copy3_dst, sizeof(copy3_src)) != 0) {
+        return false;
+    }
+
+    // --- engine_bulk_leaves_4 ---
+    EngineBulkLeaves4Object obj4{};
+    std::memset(&obj4, 0, sizeof(obj4));
+
+    // SSA expression (return_pure_expr_u32: ((arg0 + 5) & ~3) * 4 + 0x38)
+    if (bulk_leaf_00a8f8c0(&obj4, 10u) != 104u) {
+        return false;
+    }
+
+    // Guarded branch_cmp_return_u8
+    obj4.words[5u] = 0x00000100u; // byte0 == 0 -> false
+    if (bulk_leaf_010c8a80(&obj4) != 0u) {
+        return false;
+    }
+    obj4.words[5u] = 0x00000101u; // byte0 != 0 && byte1 != 0 -> true
+    if (bulk_leaf_010c8a80(&obj4) != 1u) {
+        return false;
+    }
+
+    // Field initializer (init_this_fields_ret_this)
+    obj4.words[6u] = 0xFFFFFFFFu;
+    obj4.words[12u] = 0xFF000000u;
+    if (bulk_leaf_00ad0360(&obj4) != &obj4 ||
+        obj4.words[0u] != 0x01456114u ||
+        obj4.words[6u] != 0xFFFFFFFEu ||
+        obj4.words[12u] != 0xFF000001u) {
+        return false;
+    }
+
+    // Guarded 2-level null-check pointer chain
+    obj4.words[2u] = 0x98765432u;
+    EngineBulkLeaves4ChainHost host4{};
+    EngineBulkLeaves4ChainHost2 host4_2{};
+    std::memset(&host4, 0, sizeof(host4));
+    std::memset(&host4_2, 0, sizeof(host4_2));
+    if (bulk_leaf_01077a00(&host4_2) != 0u) {
+        return false;
+    }
+    host4_2.ptrs[70u] = &host4;
+    if (bulk_leaf_01077a00(&host4_2) != 0u) {
+        return false;
+    }
+    host4.ptrs[2u] = &obj4;
+    if (bulk_leaf_01077a00(&host4_2) != 0x98765432u) {
+        return false;
+    }
+
+    // EASTL fill, copy, and copy-backward loops
+    const std::uint32_t fill4_val[2] = {0x1357u, 0x2468u};
+    std::uint32_t fill4_buf[6] = {};
+    bulk_leaf_0106f290(fill4_buf, fill4_buf + 6, fill4_val);
+    if (fill4_buf[0] != 0x1357u || fill4_buf[1] != 0x2468u ||
+        fill4_buf[4] != 0x1357u || fill4_buf[5] != 0x2468u) {
+        return false;
+    }
+    const std::uint32_t copy4_src[8] = {10u, 20u, 30u, 40u, 50u, 60u, 70u, 80u};
+    std::uint32_t copy4_dst[8] = {};
+    bulk_leaf_00b3b060(copy4_src, copy4_src + 8, copy4_dst);
+    if (std::memcmp(copy4_src, copy4_dst, sizeof(copy4_src)) != 0) {
+        return false;
+    }
+    std::uint32_t bwd_buf[6] = {100u, 200u, 300u, 400u, 0u, 0u};
+    bulk_leaf_00c45190(bwd_buf, bwd_buf + 4, bwd_buf + 6);
+    return (bwd_buf[2] == 100u && bwd_buf[3] == 200u &&
+            bwd_buf[4] == 300u && bwd_buf[5] == 400u);
+}
+
 } // namespace
 
 int main() {
@@ -2726,12 +3194,15 @@ int main() {
     const bool ok_engine_leaves = check_engine_bulk_leaves_0();
     const bool ok_frostbite_rtti = check_frostbite_core_rtti();
     const bool ok_engine_leaves_1_2 = check_engine_bulk_leaves_1_and_2();
+    const bool ok_fb_mem_streams = check_frostbite_memory_and_streams();
+    const bool ok_engine_leaves_3_4 = check_engine_bulk_leaves_3_and_4();
     const bool all_ok = is_64bit && ok_tht && ok_tls_atomic && ok_sincos && ok_vtable &&
                         ok_single_mgr && ok_timer && ok_atl_vec4 && ok_locks_ht &&
                         ok_type_cls && ok_pod_stream && ok_bulk_auto &&
                         ok_bulk_cs && ok_bulk_typeinfo && ok_havok_mopp && ok_bulk_ti4 &&
                         ok_bulk_ctors && ok_rtti_bulk && ok_havok_core && ok_engine_leaves &&
-                        ok_frostbite_rtti && ok_engine_leaves_1_2;
+                        ok_frostbite_rtti && ok_engine_leaves_1_2 && ok_fb_mem_streams &&
+                        ok_engine_leaves_3_4;
 
     std::printf(
         "{\"is_64bit\":%s,\"thread_handle_table\":%s,\"tls_and_atomic\":%s,"
@@ -2744,6 +3215,7 @@ int main() {
         "\"startup_bulk_ctors\":%s,\"rtti_bulk_methods\":%s,"
         "\"havok_core_classes\":%s,\"engine_bulk_leaves_0\":%s,"
         "\"frostbite_core_rtti\":%s,\"engine_bulk_leaves_1_and_2\":%s,"
+        "\"frostbite_memory_and_streams\":%s,\"engine_bulk_leaves_3_and_4\":%s,"
         "\"all_passed\":%s,"
         "\"win64_cs_init\":%d,\"win64_cs_delete\":%d,"
         "\"win64_tls_alloc\":%d,\"win64_tls_free\":%d}\n",
@@ -2769,6 +3241,8 @@ int main() {
         ok_engine_leaves ? "true" : "false",
         ok_frostbite_rtti ? "true" : "false",
         ok_engine_leaves_1_2 ? "true" : "false",
+        ok_fb_mem_streams ? "true" : "false",
+        ok_engine_leaves_3_4 ? "true" : "false",
         all_ok ? "true" : "false",
         g_rt.cs_init_calls,
         g_rt.cs_delete_calls,
@@ -3219,9 +3693,15 @@ def run_verification(
     staging_adjustments: list[dict[str, str]] = []
     widening_all_passed = True
 
-    for mod in TARGET_MODULES:
+    t_widen_start = time.perf_counter()
+    clang_for_widening = widen_x64.find_clang()
+
+    def _widen_one_module(
+        mod: dict[str, Any],
+    ) -> tuple[str, dict[str, Any], list[dict[str, str]]]:
         mod_name = mod["module"]
         guard_structs: list[str] = list(mod.get("guard_x86_static_assert_structs", []))
+        mod_staging_adjustments: list[dict[str, str]] = []
 
         input_sources: list[Path] = []
         if guard_structs:
@@ -3231,7 +3711,7 @@ def run_verification(
                 dst = mod_staged / src.name
                 shutil.copy2(src, dst)
                 if dst.suffix.lower() in (".h", ".hpp"):
-                    staging_adjustments.extend(
+                    mod_staging_adjustments.extend(
                         guard_x86_static_asserts_for_staging(dst, guard_structs)
                     )
                 input_sources.append(dst.resolve())
@@ -3252,7 +3732,18 @@ def run_verification(
         )
 
         mod_out = widened_root / mod_name
-        w_report = widen_x64.run_widening(manifest_path, mod_out)
+        w_report = widen_x64.run_widening(
+            manifest_path, mod_out, clang_path=clang_for_widening
+        )
+        return mod_name, w_report, mod_staging_adjustments
+
+    max_widen_workers = max(1, min(8, os.cpu_count() or 4, len(TARGET_MODULES)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_widen_workers) as pool:
+        widen_futures = [pool.submit(_widen_one_module, mod) for mod in TARGET_MODULES]
+        widen_results = [fut.result() for fut in widen_futures]
+
+    for mod_name, w_report, mod_staging_adjustments in widen_results:
+        staging_adjustments.extend(mod_staging_adjustments)
         widening_reports[mod_name] = w_report
 
         if w_report.get("status") != "passed":
@@ -3271,6 +3762,8 @@ def run_verification(
             elif out_file.suffix.lower() in (".c", ".cpp", ".cc", ".cxx"):
                 lowering_records.extend(lower_x86_inline_asm_for_x64(out_file))
                 widened_cpp_files.append(out_file)
+
+    widening_elapsed_s = round(time.perf_counter() - t_widen_start, 3)
 
     if not widening_all_passed:
         failed = [m for m, r in widening_reports.items() if r.get("status") != "passed"]
@@ -3365,6 +3858,8 @@ def run_verification(
             "command": compile_cmd,
         },
         "modules": [m["module"] for m in TARGET_MODULES],
+        "widening_elapsed_s": widening_elapsed_s,
+        "widening_workers": max_widen_workers,
         "widening_reports": widening_reports,
         "x64_staging_adjustments": staging_adjustments,
         "x64_inline_asm_lowering": lowering_records,
@@ -3385,7 +3880,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Stage S5 native x64 widening, compilation, PE32+ verification, "
-            "and multi-launch behavioral parity verifier across all 23 BFBC2 profiles."
+            "and multi-launch behavioral parity verifier across all 26 BFBC2 profiles."
         )
     )
     parser.add_argument(

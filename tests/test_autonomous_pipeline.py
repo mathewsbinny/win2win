@@ -30,17 +30,17 @@ class TestAutonomousPipeline(unittest.TestCase):
 
             self.assertEqual(report["schema"], run_autonomous_pipeline.REPORT_SCHEMA)
             self.assertEqual(report["status"], "passed")
-            self.assertGreaterEqual(report["profiles_discovered"], 23)
+            self.assertGreaterEqual(report["profiles_discovered"], 26)
 
             s1 = report["stage1_win32_build"]
             self.assertEqual(s1["status"], "passed")
-            self.assertGreaterEqual(s1["module_count"], 23)
+            self.assertGreaterEqual(s1["module_count"], 26)
             self.assertGreater(s1["library_size_bytes"], 0)
 
             s1_5 = report["stage1_5_width_classification_gate"]
             self.assertEqual(s1_5["status"], "passed")
-            self.assertGreaterEqual(s1_5["files_classified"], 23)
-            self.assertGreaterEqual(s1_5["struct_count"], 52)
+            self.assertGreaterEqual(s1_5["files_classified"], 26)
+            self.assertGreaterEqual(s1_5["struct_count"], 72)
             self.assertEqual(s1_5["unknown_fields"], 0)
             self.assertEqual(s1_5["field_categories"]["unknown"], 0)
             self.assertEqual(s1_5["msvc_x86_compile_check"], "passed")
@@ -51,7 +51,7 @@ class TestAutonomousPipeline(unittest.TestCase):
 
             s2 = report["stage2_native_x64_parity"]
             self.assertEqual(s2["status"], "passed")
-            self.assertEqual(s2["modules_verified"], 23)
+            self.assertEqual(s2["modules_verified"], 26)
             self.assertIn("startup_bulk_auto", s2["modules"])
             self.assertIn("startup_bulk_cs", s2["modules"])
             self.assertIn("startup_bulk_typeinfo", s2["modules"])
@@ -67,6 +67,9 @@ class TestAutonomousPipeline(unittest.TestCase):
             self.assertIn("frostbite_core_rtti", s2["modules"])
             self.assertIn("engine_bulk_leaves_1", s2["modules"])
             self.assertIn("engine_bulk_leaves_2", s2["modules"])
+            self.assertIn("frostbite_memory_and_streams", s2["modules"])
+            self.assertIn("engine_bulk_leaves_3", s2["modules"])
+            self.assertIn("engine_bulk_leaves_4", s2["modules"])
             self.assertEqual(s2["launches"], 5)
             self.assertEqual(s2["pe_machine"].lower(), "0x8664")
             self.assertEqual(s2["pe_magic"].lower(), "0x20b")
