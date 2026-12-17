@@ -65,13 +65,18 @@ AUTO_EMITTABLE_FAMILIES: tuple[str, ...] = (
     "tail_jmp_with_const_arg",
     "guarded_null_tail_jmp",
     "scalar_deleting_dtor",
+    "static_singleton_init",
+    "guarded_array_dtor",
     "call_single_forward",
     "call_with_const_arg",
     "call_global_this",
     "call_ctor_set_vtable",
+    "call_ctor_init_fields",
     "call_and_return_const",
     "guarded_null_call",
     "call_pair_sequence",
+    "call_multi_sequence",
+    "guarded_multi_call",
 )
 
 # Virtual memory layout for Unicorn emulation & C++ virtual pointer mapping.
@@ -80,20 +85,23 @@ OBJ_READ_THIS_OFFSET = 0x100  # Allows negative `this` adjustments down to -0x10
 OBJ_READ_THIS_VA = OBJ_READ_VA + OBJ_READ_THIS_OFFSET
 OBJ_READ_SIZE = 0x1000  # 1024 u32 words (0x000..0xEFF accessible from OBJ_READ_THIS_VA)
 OBJ_MUT_BASE_VA = 0x30010000
-OBJ_MUT_STRIDE = 0x100  # 64 u32 words per mutating function (offsets 0..0xFC)
-CALL_LOG_IDX_VA = 0x3003F000
-CALL_LOG_VA = 0x30040000
-CALL_LOG_SIZE = 0x20000  # 32,768 u32 words
+OBJ_MUT_STRIDE = 0x400  # 256 u32 words per mutating function (offsets 0..0x3FC)
+CALL_LOG_IDX_VA = 0x30100000
+CALL_LOG_VA = 0x30110000
+CALL_LOG_SIZE = 0x40000  # 65,536 u32 words
 TRAMP_BASE_VA = 0x20010000
-TRAMP_STRIDE = 0x80
+TRAMP_STRIDE = 0x100
 
-MAX_INSNS = 24
-MAX_BYTES = 96
+MAX_INSNS = 48
+MAX_BYTES = 200
 MAX_THIS_READ_OFFSET = 0xEFC
 MIN_THIS_ADJUST = -0x100
 MAX_THIS_ADJUST = 0xEFC
-MAX_MUT_OFFSET = 0xFC
-MAX_CALL_ARGS = 4
+MAX_MUT_OFFSET = 0x3FC
+MAX_CALL_ARGS = 8
+MAX_CALLS = 8
+MAX_BRANCHES = 4
+MAX_FUNC_ARGS = 8
 
 REG32_NAME: dict[int, str] = {
     X86_REG_EAX: "eax",
@@ -211,32 +219,42 @@ def is_valid_value_for_emit(v: SymVal) -> bool:
     if v.kind == "this":
         return MIN_THIS_ADJUST <= v.a <= MAX_THIS_ADJUST
     if v.kind == "this_field":
-        # a = byte offset, b = width (4)
+        # a = byte offset (4-byte aligned), b = width (4)
         return v.b == 4 and 0 <= v.a <= MAX_THIS_READ_OFFSET and (v.a % 4) == 0
     if v.kind == "arg":
-        return 0 <= v.a < 6
+        return 0 <= v.a < MAX_FUNC_ARGS
     if v.kind == "global":
-        # a = va, b = width (4)
-        return v.b == 4
+        # a = va (4-byte aligned), b = width (4)
+        return v.b == 4 and (v.a % 4) == 0
     if v.kind == "call_ret":
-        return 0 <= v.a <= 1
-    if v.kind == "snap":
+        return 0 <= v.a < MAX_CALLS
+    if v.kind in ("snap", "tmp"):
         return v.a >= 0
     return False
 
 
 @dataclass
 class SymCond:
-    kind: str  # is_zero | is_nonzero | bit_zero | bit_nonzero
+    kind: str  # is_zero | is_nonzero | bit_zero | bit_nonzero | eq | ne | slt | sle | sgt | sge | ult | ule | ugt | uge
     lhs: SymVal
     mask: int = 0
+    rhs: SymVal | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {"kind": self.kind, "lhs": self.lhs.to_dict(), "mask": self.mask}
+        d: dict[str, Any] = {"kind": self.kind, "lhs": self.lhs.to_dict(), "mask": self.mask}
+        if self.rhs is not None:
+            d["rhs"] = self.rhs.to_dict()
+        return d
 
     @staticmethod
     def from_dict(d: dict[str, Any]) -> "SymCond":
-        return SymCond(d["kind"], SymVal.from_dict(d["lhs"]), int(d.get("mask", 0)))
+        rhs_d = d.get("rhs")
+        return SymCond(
+            d["kind"],
+            SymVal.from_dict(d["lhs"]),
+            int(d.get("mask", 0)),
+            SymVal.from_dict(rhs_d) if rhs_d is not None else None,
+        )
 
 
 def negate_cond(c: SymCond) -> SymCond:
@@ -245,8 +263,18 @@ def negate_cond(c: SymCond) -> SymCond:
         "is_nonzero": "is_zero",
         "bit_zero": "bit_nonzero",
         "bit_nonzero": "bit_zero",
+        "eq": "ne",
+        "ne": "eq",
+        "slt": "sge",
+        "sge": "slt",
+        "sle": "sgt",
+        "sgt": "sle",
+        "ult": "uge",
+        "uge": "ult",
+        "ule": "ugt",
+        "ugt": "ule",
     }
-    return SymCond(inv[c.kind], c.lhs, c.mask)
+    return SymCond(inv[c.kind], c.lhs, c.mask, c.rhs)
 
 
 # ---------------------------------------------------------------------------
@@ -266,6 +294,8 @@ class _SymState:
             "ebp": SymVal("saved", s="ebp"),
         }
         self.sp: int = 0  # delta relative to initial ESP
+        self.local_sp_floor: int = 0  # lowest SP used by locals / pending cdecl args
+        self.pending_cdecl_bytes: int = 0
         self.stack: dict[int, SymVal] = {}
         self.flags: tuple[str, SymVal, SymVal] | None = None
         self.steps: list[dict[str, Any]] = []
@@ -275,6 +305,7 @@ class _SymState:
         self.max_arg_index: int = -1
         self.eax_width: int = 0  # 0=unknown, 32=full, 8=al-only
         self.next_snap_id: int = 0
+        self.next_tmp_id: int = 0
         self.this_mem: dict[int, SymVal] = {}
         self.global_mem: dict[int, SymVal] = {}
 
@@ -282,6 +313,8 @@ class _SymState:
         s = _SymState()
         s.regs = dict(self.regs)
         s.sp = self.sp
+        s.local_sp_floor = self.local_sp_floor
+        s.pending_cdecl_bytes = self.pending_cdecl_bytes
         s.stack = dict(self.stack)
         s.flags = self.flags
         s.steps = list(self.steps)
@@ -291,9 +324,132 @@ class _SymState:
         s.max_arg_index = self.max_arg_index
         s.eax_width = self.eax_width
         s.next_snap_id = self.next_snap_id
+        s.next_tmp_id = self.next_tmp_id
         s.this_mem = dict(self.this_mem)
         s.global_mem = dict(self.global_mem)
         return s
+
+    def emit_tmp(self, binop: str, lhs: SymVal, rhs: SymVal | None = None) -> SymVal:
+        # Constant fold when possible
+        if lhs.kind == "const" and (rhs is None or rhs.kind == "const"):
+            a = u32(lhs.a)
+            b = u32(rhs.a) if rhs is not None else 0
+            if binop == "add":
+                return SymVal("const", u32(a + b))
+            if binop == "sub":
+                return SymVal("const", u32(a - b))
+            if binop == "and":
+                return SymVal("const", u32(a & b))
+            if binop == "or":
+                return SymVal("const", u32(a | b))
+            if binop == "xor":
+                return SymVal("const", u32(a ^ b))
+            if binop == "shl":
+                return SymVal("const", u32(a << (b & 31)))
+            if binop == "shr":
+                return SymVal("const", u32(a >> (b & 31)))
+            if binop == "sar":
+                return SymVal("const", u32(s32(a) >> (b & 31)))
+            if binop == "imul":
+                return SymVal("const", u32(a * b))
+            if binop == "neg":
+                return SymVal("const", u32(-a))
+            if binop == "sext8":
+                v8 = a & 0xFF
+                return SymVal("const", u32(v8 - 0x100 if v8 >= 0x80 else v8))
+            if binop == "sext16":
+                v16 = a & 0xFFFF
+                return SymVal("const", u32(v16 - 0x10000 if v16 >= 0x8000 else v16))
+        if lhs.kind in ("this", "this_field"):
+            self.used_this = True
+        if rhs is not None and rhs.kind in ("this", "this_field"):
+            self.used_this = True
+        tid = self.next_tmp_id
+        self.next_tmp_id += 1
+        step: dict[str, Any] = {"op": "tmp", "id": tid, "binop": binop, "lhs": lhs.to_dict()}
+        if rhs is not None:
+            step["rhs"] = rhs.to_dict()
+        self.steps.append(step)
+        return SymVal("tmp", tid)
+
+    def read_this_sub(self, off: int, size: int, *, signed: bool = False) -> SymVal | None:
+        if off < 0 or (off & 3) + size > 4:
+            return None
+        w_off = off & ~3
+        if w_off > MAX_THIS_READ_OFFSET:
+            return None
+        self.used_this = True
+        w = self.this_mem.get(w_off, SymVal("this_field", w_off, 4))
+        if size == 4:
+            return w
+        shift = (off & 3) * 8
+        v = self.emit_tmp("shr", w, SymVal("const", shift)) if shift else w
+        if size == 1:
+            return self.emit_tmp("sext8", v) if signed else self.emit_tmp("and", v, SymVal("const", 0xFF))
+        if size == 2:
+            return self.emit_tmp("sext16", v) if signed else self.emit_tmp("and", v, SymVal("const", 0xFFFF))
+        return None
+
+    def read_global_sub(self, va: int, size: int, *, signed: bool = False) -> SymVal | None:
+        if (va & 3) + size > 4:
+            return None
+        w_va = va & ~3
+        w = self.global_mem.get(w_va, SymVal("global", w_va, 4))
+        if size == 4:
+            return w
+        shift = (va & 3) * 8
+        v = self.emit_tmp("shr", w, SymVal("const", shift)) if shift else w
+        if size == 1:
+            return self.emit_tmp("sext8", v) if signed else self.emit_tmp("and", v, SymVal("const", 0xFF))
+        if size == 2:
+            return self.emit_tmp("sext16", v) if signed else self.emit_tmp("and", v, SymVal("const", 0xFFFF))
+        return None
+
+    def write_this_sub(self, off: int, size: int, sval: SymVal) -> bool:
+        if off < 0 or (off & 3) + size > 4:
+            return False
+        w_off = off & ~3
+        if w_off > MAX_MUT_OFFSET:
+            return False
+        self.used_this = True
+        self.mutates_this = True
+        self.snapshot_if_live(SymVal("this_field", w_off, 4))
+        if size == 4:
+            new_w = sval
+        else:
+            shift = (off & 3) * 8
+            lo_mask = 0xFF if size == 1 else 0xFFFF
+            clr_mask = u32(~(lo_mask << shift))
+            old_w = self.this_mem.get(w_off, SymVal("this_field", w_off, 4))
+            cleared = self.emit_tmp("and", old_w, SymVal("const", clr_mask))
+            part = self.emit_tmp("and", sval, SymVal("const", lo_mask))
+            if shift:
+                part = self.emit_tmp("shl", part, SymVal("const", shift))
+            new_w = self.emit_tmp("or", cleared, part)
+        self.this_mem[w_off] = new_w
+        self.steps.append({"op": "store_this", "offset": w_off, "width": 4, "val": new_w.to_dict()})
+        return True
+
+    def write_global_sub(self, va: int, size: int, sval: SymVal) -> bool:
+        if (va & 3) + size > 4:
+            return False
+        w_va = va & ~3
+        self.snapshot_if_live(SymVal("global", w_va, 4))
+        if size == 4:
+            new_w = sval
+        else:
+            shift = (va & 3) * 8
+            lo_mask = 0xFF if size == 1 else 0xFFFF
+            clr_mask = u32(~(lo_mask << shift))
+            old_w = self.global_mem.get(w_va, SymVal("global", w_va, 4))
+            cleared = self.emit_tmp("and", old_w, SymVal("const", clr_mask))
+            part = self.emit_tmp("and", sval, SymVal("const", lo_mask))
+            if shift:
+                part = self.emit_tmp("shl", part, SymVal("const", shift))
+            new_w = self.emit_tmp("or", cleared, part)
+        self.global_mem[w_va] = new_w
+        self.steps.append({"op": "store_global", "va": w_va, "width": 4, "val": new_w.to_dict()})
+        return True
 
     def snapshot_if_live(self, target: SymVal) -> None:
         """If `target` is held in any register, stack slot, or flags, snapshot it before a store."""
@@ -327,7 +483,7 @@ class _SymState:
             return self.stack[sp_off]
         if sp_off >= 4 and (sp_off - 4) % 4 == 0:
             idx = (sp_off - 4) // 4
-            if idx < 6:
+            if idx < MAX_FUNC_ARGS:
                 self.max_arg_index = max(self.max_arg_index, idx)
                 return SymVal("arg", idx)
         return VAL_UNKNOWN
@@ -339,6 +495,8 @@ class _SymState:
     def pop(self) -> SymVal:
         val = self.stack.pop(self.sp, VAL_UNKNOWN)
         self.sp += 4
+        if self.local_sp_floor < self.sp:
+            self.local_sp_floor = self.sp
         return val
 
 
@@ -410,8 +568,12 @@ def _eval_mem_addr(
         base_val = state.regs[REG32_NAME[mem.base]]
         if base_val.kind == "this":
             return ("this", base_val.a + disp)
-        if base_val.kind == "saved" and base_val.s == "ebp":
-            return None
+        if base_val.kind == "sp_ref":
+            return ("stack", base_val.a + disp)
+        if base_val.kind == "const":
+            va = u32(base_val.a + disp)
+            if _is_in_ranges(va, readable_ranges) or _is_in_ranges(va, writable_ranges):
+                return ("global", va)
     return None
 
 
@@ -426,6 +588,10 @@ def _eval_cond(flags: tuple[str, SymVal, SymVal] | None, jcc: str) -> SymCond | 
                 return SymCond("is_zero", a)
             if jcc in ("jne", "jnz"):
                 return SymCond("is_nonzero", a)
+            if jcc == "js":
+                return SymCond("bit_nonzero", a, 0x80000000)
+            if jcc == "jns":
+                return SymCond("bit_zero", a, 0x80000000)
         # test val, const_mask
         if is_valid_value_for_emit(a) and b.kind == "const" and b.a != 0:
             if jcc in ("je", "jz"):
@@ -433,7 +599,28 @@ def _eval_cond(flags: tuple[str, SymVal, SymVal] | None, jcc: str) -> SymCond | 
             if jcc in ("jne", "jnz"):
                 return SymCond("bit_nonzero", a, b.a)
     elif op == "cmp":
-        if is_valid_value_for_emit(a) and b.kind == "const" and b.a == 0:
+        if is_valid_value_for_emit(a) and is_valid_value_for_emit(b):
+            if b.kind == "const" and b.a == 0:
+                if jcc in ("je", "jz"):
+                    return SymCond("is_zero", a)
+                if jcc in ("jne", "jnz"):
+                    return SymCond("is_nonzero", a)
+            cmp_map = {
+                "je": "eq", "jz": "eq",
+                "jne": "ne", "jnz": "ne",
+                "jl": "slt", "jnge": "slt",
+                "jle": "sle", "jng": "sle",
+                "jg": "sgt", "jnle": "sgt",
+                "jge": "sge", "jnl": "sge",
+                "jb": "ult", "jnae": "ult", "jc": "ult",
+                "jbe": "ule", "jna": "ule",
+                "ja": "ugt", "jnbe": "ugt",
+                "jae": "uge", "jnb": "uge", "jnc": "uge",
+            }
+            if jcc in cmp_map:
+                return SymCond(cmp_map[jcc], a, 0, b)
+    elif op == "zero":
+        if is_valid_value_for_emit(a):
             if jcc in ("je", "jz"):
                 return SymCond("is_zero", a)
             if jcc in ("jne", "jnz"):
@@ -450,8 +637,8 @@ def _peek_post_call_cleanup(
     """Infer (argc, callee_stdcall_bytes) for a `call` at insns[idx].
 
     `saved_sp_floor` is the SP delta of the deepest callee-saved register push
-    currently on the stack (0 if none). Any bytes pushed below `saved_sp_floor`
-    are candidate stack arguments for the call.
+    or local stack frame / pending cdecl floor (0 if none). Any bytes pushed
+    below `saved_sp_floor` are candidate stack arguments for the call.
     """
     pushed_bytes = saved_sp_floor - state.sp
     if pushed_bytes < 0 or (pushed_bytes % 4) != 0:
@@ -462,10 +649,12 @@ def _peek_post_call_cleanup(
     if argc == 0:
         return (0, 0)
 
-    # Check if caller cleans up the pushed args via `add esp, K` or dummy `pop reg`
-    # before any subsequent call/branch/ret.
+    # 1. Check immediate post-call cleanup (`add esp, K`, dummy `pop ecx/edx`, or `mov esp, ebp`)
+    #    as well as MSVC deferred `add esp, K` across consecutive cdecl calls!
     cleaned = 0
-    for j in range(idx + 1, min(len(insns), idx + 6)):
+    extra_pushed = 0
+    seen_next_call = False
+    for j in range(idx + 1, min(len(insns), idx + 20)):
         nxt = insns[j]
         if nxt.mnemonic == "add" and len(nxt.operands) == 2:
             if (
@@ -474,9 +663,21 @@ def _peek_post_call_cleanup(
                 and nxt.operands[1].type == X86_OP_IMM
             ):
                 k = nxt.operands[1].imm
-                if k == pushed_bytes:
+                if (
+                    k == pushed_bytes + extra_pushed
+                    or k == state.pending_cdecl_bytes + pushed_bytes + extra_pushed
+                ):
                     return (argc, 0)
-        if nxt.mnemonic == "pop" and len(nxt.operands) == 1 and nxt.operands[0].type == X86_OP_REG:
+        if nxt.mnemonic == "mov" and len(nxt.operands) == 2:
+            if (
+                nxt.operands[0].type == X86_OP_REG
+                and nxt.operands[0].reg == X86_REG_ESP
+                and nxt.operands[1].type == X86_OP_REG
+                and nxt.operands[1].reg == X86_REG_EBP
+                and state.regs["ebp"].kind == "sp_ref"
+            ):
+                return (argc, 0)
+        if not seen_next_call and nxt.mnemonic == "pop" and len(nxt.operands) == 1 and nxt.operands[0].type == X86_OP_REG:
             reg_id = nxt.operands[0].reg
             if reg_id in (X86_REG_ECX, X86_REG_EDX):
                 # Dummy pop used by MSVC instead of `add esp, 4`
@@ -486,7 +687,13 @@ def _peek_post_call_cleanup(
                 continue
             # Popping a callee-saved register means callee must have cleaned up!
             break
-        if nxt.mnemonic in ("call", "jmp", "ret", "retn") or nxt.mnemonic.startswith("j"):
+        if nxt.mnemonic == "push":
+            extra_pushed += 4
+            continue
+        if nxt.mnemonic == "call":
+            seen_next_call = True
+            continue
+        if nxt.mnemonic in ("jmp", "ret", "retn") or nxt.mnemonic.startswith("j"):
             break
 
     # Otherwise, callee cleans up all pushed_bytes (__thiscall / __stdcall)
@@ -494,9 +701,60 @@ def _peek_post_call_cleanup(
 
 
 def _saved_sp_floor(state: _SymState) -> int:
-    """Return the lowest sp offset holding a saved register (or 0 if none)."""
-    saved_offsets = [off for off, val in state.stack.items() if val.kind == "saved"]
-    return min(saved_offsets) if saved_offsets else 0
+    """Return the lowest sp offset holding a saved register or local/pending-cdecl floor."""
+    candidates = [state.local_sp_floor]
+    for off, val in state.stack.items():
+        if val.kind == "saved":
+            candidates.append(off)
+    return min(candidates)
+
+
+def _read_operand_val(
+    state: _SymState,
+    op: Any,
+    writable_ranges: list[tuple[int, int]],
+    readable_ranges: list[tuple[int, int]],
+    *,
+    signed_sub: bool = False,
+) -> SymVal | None:
+    if op.type == X86_OP_REG:
+        if op.reg in REG32_NAME and op.reg != X86_REG_ESP:
+            return state.regs[REG32_NAME[op.reg]]
+        if op.reg in REG8_PARENT:
+            parent = state.regs[REG8_PARENT[op.reg]]
+            if not is_valid_value_for_emit(parent):
+                return None
+            return state.emit_tmp("sext8", parent) if signed_sub else state.emit_tmp("and", parent, SymVal("const", 0xFF))
+        if op.reg in REG16_PARENT:
+            parent = state.regs[REG16_PARENT[op.reg]]
+            if not is_valid_value_for_emit(parent):
+                return None
+            return state.emit_tmp("sext16", parent) if signed_sub else state.emit_tmp("and", parent, SymVal("const", 0xFFFF))
+        return None
+    if op.type == X86_OP_IMM:
+        return SymVal("const", u32(op.imm))
+    if op.type == X86_OP_MEM and op.size in (1, 2, 4):
+        loc = _eval_mem_addr(state, op.mem, writable_ranges, readable_ranges)
+        if loc is None:
+            return None
+        if loc[0] == "stack":
+            if op.size == 4:
+                return state.read_stack(loc[1])
+            if (loc[1] & 3) + op.size <= 4:
+                w = state.read_stack(loc[1] & ~3)
+                if not is_valid_value_for_emit(w):
+                    return None
+                shift = (loc[1] & 3) * 8
+                v = state.emit_tmp("shr", w, SymVal("const", shift)) if shift else w
+                if op.size == 1:
+                    return state.emit_tmp("sext8", v) if signed_sub else state.emit_tmp("and", v, SymVal("const", 0xFF))
+                return state.emit_tmp("sext16", v) if signed_sub else state.emit_tmp("and", v, SymVal("const", 0xFFFF))
+            return None
+        if loc[0] == "this":
+            return state.read_this_sub(loc[1], op.size, signed=signed_sub)
+        if loc[0] == "global":
+            return state.read_global_sub(loc[1], op.size, signed=signed_sub)
+    return None
 
 
 def _exec_path(
@@ -509,11 +767,11 @@ def _exec_path(
     func_va: int,
     writable_ranges: list[tuple[int, int]],
     readable_ranges: list[tuple[int, int]],
-    allow_branch: bool,
+    branch_budget: int,
 ) -> dict[str, Any] | None:
     """Symbolically execute from `start_idx` to termination (`ret` or tail `jmp`)."""
     idx = start_idx
-    steps_budget = MAX_INSNS + 4
+    steps_budget = MAX_INSNS + 8
     while idx < len(insns) and steps_budget > 0:
         steps_budget -= 1
         ins = insns[idx]
@@ -558,7 +816,7 @@ def _exec_path(
             for r in CALLEE_SAVED_REGS:
                 if state.regs[r] != SymVal("saved", s=r):
                     return None
-            if state.call_count >= 2:
+            if state.call_count >= MAX_CALLS:
                 return None
             this_val = state.regs["ecx"]
             if not is_valid_value_for_emit(this_val):
@@ -588,9 +846,9 @@ def _exec_path(
                 "call_count": state.call_count,
             }
 
-        # --- Conditional jump (at most 1 branch per function) ---
+        # --- Conditional jump (up to branch_budget nested branches) ---
         if mnem.startswith("j"):
-            if not allow_branch:
+            if branch_budget <= 0:
                 return None
             if len(ops) != 1 or ops[0].type != X86_OP_IMM:
                 return None
@@ -602,6 +860,8 @@ def _exec_path(
                 return None
             if cond.lhs.kind in ("this", "this_field"):
                 state.used_this = True
+            if cond.rhs is not None and cond.rhs.kind in ("this", "this_field"):
+                state.used_this = True
             prefix_steps = list(state.steps)
             taken_state = state.clone()
             taken_state.steps = []
@@ -610,11 +870,11 @@ def _exec_path(
 
             taken_res = _exec_path(
                 insns, addr_to_idx, addr_to_idx[tgt], taken_state,
-                tstart, tend, func_va, writable_ranges, readable_ranges, False,
+                tstart, tend, func_va, writable_ranges, readable_ranges, branch_budget - 1,
             )
             fall_res = _exec_path(
                 insns, addr_to_idx, idx + 1, fall_state,
-                tstart, tend, func_va, writable_ranges, readable_ranges, False,
+                tstart, tend, func_va, writable_ranges, readable_ranges, branch_budget - 1,
             )
             if taken_res is None or fall_res is None:
                 return None
@@ -640,7 +900,7 @@ def _exec_path(
             tgt = ops[0].imm
             if not (tstart <= tgt < tend) or tgt == func_va:
                 return None
-            if state.call_count >= 2:
+            if state.call_count >= MAX_CALLS:
                 return None
             floor = _saved_sp_floor(state)
             inferred = _peek_post_call_cleanup(insns, idx, state, floor)
@@ -657,8 +917,6 @@ def _exec_path(
                 args.append(av)
             this_val = state.regs["ecx"]
             if not is_valid_value_for_emit(this_val):
-                # For cdecl/free calls where ECX wasn't explicitly set after a prior call,
-                # if ecx is unknown we can't guarantee matching Unicorn ECX — reject!
                 return None
             if this_val.kind in ("this", "this_field"):
                 state.used_this = True
@@ -676,11 +934,14 @@ def _exec_path(
                 for off_pop in range(0, stdcall_bytes, 4):
                     state.stack.pop(state.sp + off_pop, None)
                 state.sp += stdcall_bytes
+                if state.local_sp_floor < state.sp:
+                    state.local_sp_floor = state.sp
+            elif argc > 0:
+                # cdecl call: pushed args remain on stack until `add esp` / `pop`
+                state.pending_cdecl_bytes += argc * 4
+                state.local_sp_floor = min(state.local_sp_floor, state.sp)
             state.regs["eax"] = SymVal("call_ret", state.call_count)
             state.eax_width = 32
-            # Our Unicorn stub preserves ecx unless caller overwrites it — wait:
-            # Our stub does NOT modify ecx! (Only eax and edx are modified by our stub!)
-            # Mark edx unknown, keep ecx as-is!
             state.regs["edx"] = VAL_UNKNOWN
             state.flags = None
             state.call_count += 1
@@ -695,18 +956,10 @@ def _exec_path(
             elif op0.type == X86_OP_IMM:
                 state.push(SymVal("const", u32(op0.imm)))
             elif op0.type == X86_OP_MEM and op0.size == 4:
-                loc = _eval_mem_addr(state, op0.mem, writable_ranges, readable_ranges)
-                if loc is None:
+                val = _read_operand_val(state, op0, writable_ranges, readable_ranges)
+                if val is None:
                     return None
-                if loc[0] == "stack":
-                    state.push(state.read_stack(loc[1]))
-                elif loc[0] == "this":
-                    if not (0 <= loc[1] <= MAX_THIS_READ_OFFSET and loc[1] % 4 == 0):
-                        return None
-                    state.used_this = True
-                    state.push(state.this_mem.get(loc[1], SymVal("this_field", loc[1], 4)))
-                elif loc[0] == "global":
-                    state.push(state.global_mem.get(loc[1], SymVal("global", loc[1], 4)))
+                state.push(val)
             else:
                 return None
             idx += 1
@@ -718,6 +971,8 @@ def _exec_path(
             if op0.type == X86_OP_REG and op0.reg in REG32_NAME and op0.reg != X86_REG_ESP:
                 rname = REG32_NAME[op0.reg]
                 state.regs[rname] = state.pop()
+                if state.pending_cdecl_bytes >= 4:
+                    state.pending_cdecl_bytes -= 4
                 if rname == "eax":
                     state.eax_width = 32
                 idx += 1
@@ -727,29 +982,31 @@ def _exec_path(
         # --- mov ---
         if mnem == "mov" and len(ops) == 2:
             dst, src = ops[0], ops[1]
+            # mov ebp, esp (standard stack frame setup)
+            if dst.type == X86_OP_REG and dst.reg == X86_REG_EBP and src.type == X86_OP_REG and src.reg == X86_REG_ESP:
+                state.regs["ebp"] = SymVal("sp_ref", state.sp)
+                state.local_sp_floor = min(state.local_sp_floor, state.sp)
+                idx += 1
+                continue
+            # mov esp, ebp (standard stack frame teardown)
+            if dst.type == X86_OP_REG and dst.reg == X86_REG_ESP and src.type == X86_OP_REG and src.reg == X86_REG_EBP:
+                ebp_val = state.regs["ebp"]
+                if ebp_val.kind == "sp_ref":
+                    new_sp = ebp_val.a
+                    for k in [k for k in state.stack if k < new_sp]:
+                        state.stack.pop(k, None)
+                    state.sp = new_sp
+                    state.pending_cdecl_bytes = 0
+                    if state.local_sp_floor < state.sp:
+                        state.local_sp_floor = state.sp
+                    idx += 1
+                    continue
+                return None
             # mov reg32, ...
             if dst.type == X86_OP_REG and dst.reg in REG32_NAME and dst.reg != X86_REG_ESP:
                 rname = REG32_NAME[dst.reg]
-                if src.type == X86_OP_REG and src.reg in REG32_NAME and src.reg != X86_REG_ESP:
-                    val = state.regs[REG32_NAME[src.reg]]
-                elif src.type == X86_OP_IMM:
-                    val = SymVal("const", u32(src.imm))
-                elif src.type == X86_OP_MEM and src.size == 4:
-                    loc = _eval_mem_addr(state, src.mem, writable_ranges, readable_ranges)
-                    if loc is None:
-                        return None
-                    if loc[0] == "stack":
-                        val = state.read_stack(loc[1])
-                    elif loc[0] == "this":
-                        if not (0 <= loc[1] <= MAX_THIS_READ_OFFSET and loc[1] % 4 == 0):
-                            return None
-                        state.used_this = True
-                        val = state.this_mem.get(loc[1], SymVal("this_field", loc[1], 4))
-                    elif loc[0] == "global":
-                        val = state.global_mem.get(loc[1], SymVal("global", loc[1], 4))
-                    else:
-                        return None
-                else:
+                val = _read_operand_val(state, src, writable_ranges, readable_ranges)
+                if val is None:
                     return None
                 state.regs[rname] = val
                 if rname == "eax":
@@ -757,47 +1014,50 @@ def _exec_path(
                 idx += 1
                 continue
 
-            # mov [mem], reg32 / imm (dword store)
-            if dst.type == X86_OP_MEM and dst.size == 4:
+            # mov [mem], reg / imm (size 1, 2, or 4)
+            if dst.type == X86_OP_MEM and dst.size in (1, 2, 4):
                 loc = _eval_mem_addr(state, dst.mem, writable_ranges, readable_ranges)
                 if loc is None:
                     return None
-                if src.type == X86_OP_REG and src.reg in REG32_NAME and src.reg != X86_REG_ESP:
-                    sval = state.regs[REG32_NAME[src.reg]]
-                elif src.type == X86_OP_IMM:
-                    sval = SymVal("const", u32(src.imm))
-                else:
-                    return None
-                if not is_valid_value_for_emit(sval):
+                sval = _read_operand_val(state, src, writable_ranges, readable_ranges)
+                if sval is None or not is_valid_value_for_emit(sval):
                     return None
                 if sval.kind in ("this", "this_field"):
                     state.used_this = True
                 if loc[0] == "this":
-                    if not (0 <= loc[1] <= MAX_MUT_OFFSET and loc[1] % 4 == 0):
+                    if not state.write_this_sub(loc[1], dst.size, sval):
                         return None
-                    state.used_this = True
-                    state.mutates_this = True
-                    state.snapshot_if_live(SymVal("this_field", loc[1], 4))
-                    state.this_mem[loc[1]] = sval
-                    state.steps.append(
-                        {"op": "store_this", "offset": loc[1], "width": 4, "val": sval.to_dict()}
-                    )
                     idx += 1
                     continue
                 if loc[0] == "global" and _is_in_ranges(loc[1], writable_ranges):
-                    state.snapshot_if_live(SymVal("global", loc[1], 4))
-                    state.global_mem[loc[1]] = sval
-                    state.steps.append(
-                        {"op": "store_global", "va": loc[1], "width": 4, "val": sval.to_dict()}
-                    )
+                    if not state.write_global_sub(loc[1], dst.size, sval):
+                        return None
                     idx += 1
                     continue
-                if loc[0] == "stack" and loc[1] >= 4:
-                    # Tail-call argument rewrite: e.g. `mov [esp+4], imm ; jmp target`
+                if loc[0] == "stack" and loc[1] < 0 and dst.size == 4:
+                    # Local stack variable write (e.g. `mov [ebp-4], ecx` or `mov [esp+4], eax`)
                     state.stack[loc[1]] = sval
-                    # Reject stack-arg mutation for tail calls for now (keeps tail calls pure)
-                    return None
+                    state.local_sp_floor = min(state.local_sp_floor, loc[1])
+                    idx += 1
+                    continue
                 return None
+            return None
+
+        # --- movzx / movsx ---
+        if mnem in ("movzx", "movsx") and len(ops) == 2:
+            dst, src = ops[0], ops[1]
+            if dst.type == X86_OP_REG and dst.reg in REG32_NAME and dst.reg != X86_REG_ESP:
+                rname = REG32_NAME[dst.reg]
+                val = _read_operand_val(
+                    state, src, writable_ranges, readable_ranges, signed_sub=(mnem == "movsx")
+                )
+                if val is None or not is_valid_value_for_emit(val):
+                    return None
+                state.regs[rname] = val
+                if rname == "eax":
+                    state.eax_width = 32
+                idx += 1
+                continue
             return None
 
         # --- add / sub ---
@@ -809,32 +1069,156 @@ def _exec_path(
                     for off_pop in range(0, delta, 4):
                         state.stack.pop(state.sp + off_pop, None)
                     state.sp += delta
+                    state.pending_cdecl_bytes = max(0, state.pending_cdecl_bytes - delta)
+                    if state.local_sp_floor < state.sp:
+                        state.local_sp_floor = state.sp
+                    state.flags = None
+                    idx += 1
+                    continue
+                if delta < 0 and ((-delta) % 4) == 0 and (-delta) <= 0x100:
+                    state.sp += delta
+                    state.local_sp_floor = min(state.local_sp_floor, state.sp)
                     state.flags = None
                     idx += 1
                     continue
                 return None
-            if dst.type == X86_OP_REG and dst.reg in REG32_NAME and src.type == X86_OP_IMM:
+            if dst.type == X86_OP_REG and dst.reg in REG32_NAME and dst.reg != X86_REG_ESP:
                 rname = REG32_NAME[dst.reg]
                 cur = state.regs[rname]
-                imm = s32(src.imm) if mnem == "add" else -s32(src.imm)
-                if cur.kind == "this":
-                    new_off = cur.a + imm
-                    if MIN_THIS_ADJUST <= new_off <= MAX_THIS_ADJUST:
-                        state.regs[rname] = SymVal("this", new_off)
-                        state.used_this = True
-                        state.flags = None
-                        if rname == "eax":
-                            state.eax_width = 32
-                        idx += 1
-                        continue
-                elif cur.kind == "const":
-                    state.regs[rname] = SymVal("const", u32(cur.a + imm))
-                    state.flags = None
+                if src.type == X86_OP_IMM:
+                    imm = s32(src.imm) if mnem == "add" else -s32(src.imm)
+                    if cur.kind == "this":
+                        new_off = cur.a + imm
+                        if MIN_THIS_ADJUST <= new_off <= MAX_THIS_ADJUST:
+                            state.regs[rname] = SymVal("this", new_off)
+                            state.used_this = True
+                            state.flags = None
+                            if rname == "eax":
+                                state.eax_width = 32
+                            idx += 1
+                            continue
+                rhs = _read_operand_val(state, src, writable_ranges, readable_ranges)
+                if rhs is not None and is_valid_value_for_emit(cur) and is_valid_value_for_emit(rhs):
+                    res = state.emit_tmp(mnem, cur, rhs)
+                    state.regs[rname] = res
+                    state.flags = ("zero", res, SymVal("const", 0))
                     if rname == "eax":
                         state.eax_width = 32
                     idx += 1
                     continue
                 return None
+            return None
+
+        # --- and / or / xor ---
+        if mnem in ("and", "or", "xor") and len(ops) == 2:
+            dst, src = ops[0], ops[1]
+            # xor reg, reg -> 0 (works even if reg was unknown!)
+            if mnem == "xor" and dst.type == X86_OP_REG and src.type == X86_OP_REG and dst.reg == src.reg:
+                if dst.reg in REG32_NAME and dst.reg != X86_REG_ESP:
+                    rname = REG32_NAME[dst.reg]
+                    state.regs[rname] = SymVal("const", 0)
+                    if rname == "eax":
+                        state.eax_width = 32
+                    state.flags = ("zero", SymVal("const", 0), SymVal("const", 0))
+                    idx += 1
+                    continue
+            if dst.type == X86_OP_REG and dst.reg in REG32_NAME and dst.reg != X86_REG_ESP:
+                rname = REG32_NAME[dst.reg]
+                cur = state.regs[rname]
+                rhs = _read_operand_val(state, src, writable_ranges, readable_ranges)
+                if rhs is not None and is_valid_value_for_emit(cur) and is_valid_value_for_emit(rhs):
+                    res = state.emit_tmp(mnem, cur, rhs)
+                    state.regs[rname] = res
+                    state.flags = ("zero", res, SymVal("const", 0))
+                    if rname == "eax":
+                        state.eax_width = 32
+                    idx += 1
+                    continue
+                return None
+            if dst.type == X86_OP_MEM and dst.size in (1, 2, 4):
+                loc = _eval_mem_addr(state, dst.mem, writable_ranges, readable_ranges)
+                rhs = _read_operand_val(state, src, writable_ranges, readable_ranges)
+                if loc is None or rhs is None or not is_valid_value_for_emit(rhs):
+                    return None
+                if loc[0] == "global" and _is_in_ranges(loc[1], writable_ranges):
+                    cur = state.read_global_sub(loc[1], dst.size)
+                    if cur is None:
+                        return None
+                    res = state.emit_tmp(mnem, cur, rhs)
+                    if not state.write_global_sub(loc[1], dst.size, res):
+                        return None
+                    state.flags = ("zero", res, SymVal("const", 0))
+                    idx += 1
+                    continue
+                if loc[0] == "this":
+                    cur = state.read_this_sub(loc[1], dst.size)
+                    if cur is None:
+                        return None
+                    res = state.emit_tmp(mnem, cur, rhs)
+                    if not state.write_this_sub(loc[1], dst.size, res):
+                        return None
+                    state.flags = ("zero", res, SymVal("const", 0))
+                    idx += 1
+                    continue
+                return None
+            return None
+
+        # --- shl / shr / sar ---
+        if mnem in ("shl", "shr", "sar") and len(ops) == 2:
+            dst, src = ops[0], ops[1]
+            if dst.type == X86_OP_REG and dst.reg in REG32_NAME and dst.reg != X86_REG_ESP and src.type == X86_OP_IMM:
+                rname = REG32_NAME[dst.reg]
+                cur = state.regs[rname]
+                if is_valid_value_for_emit(cur):
+                    res = state.emit_tmp(mnem, cur, SymVal("const", src.imm & 31))
+                    state.regs[rname] = res
+                    state.flags = ("zero", res, SymVal("const", 0))
+                    if rname == "eax":
+                        state.eax_width = 32
+                    idx += 1
+                    continue
+            return None
+
+        # --- inc / dec / neg ---
+        if mnem in ("inc", "dec", "neg") and len(ops) == 1:
+            dst = ops[0]
+            if dst.type == X86_OP_REG and dst.reg in REG32_NAME and dst.reg != X86_REG_ESP:
+                rname = REG32_NAME[dst.reg]
+                cur = state.regs[rname]
+                if is_valid_value_for_emit(cur):
+                    if mnem == "inc":
+                        res = state.emit_tmp("add", cur, SymVal("const", 1))
+                    elif mnem == "dec":
+                        res = state.emit_tmp("sub", cur, SymVal("const", 1))
+                    else:
+                        res = state.emit_tmp("neg", cur)
+                    state.regs[rname] = res
+                    state.flags = ("zero", res, SymVal("const", 0))
+                    if rname == "eax":
+                        state.eax_width = 32
+                    idx += 1
+                    continue
+            return None
+
+        # --- imul ---
+        if mnem == "imul" and len(ops) in (2, 3):
+            dst = ops[0]
+            if dst.type == X86_OP_REG and dst.reg in REG32_NAME and dst.reg != X86_REG_ESP:
+                rname = REG32_NAME[dst.reg]
+                if len(ops) == 2:
+                    lhs = state.regs[rname]
+                    rhs = _read_operand_val(state, ops[1], writable_ranges, readable_ranges)
+                else:
+                    lhs = _read_operand_val(state, ops[1], writable_ranges, readable_ranges)
+                    rhs = _read_operand_val(state, ops[2], writable_ranges, readable_ranges)
+                if lhs is not None and rhs is not None and is_valid_value_for_emit(lhs) and is_valid_value_for_emit(rhs):
+                    res = state.emit_tmp("imul", lhs, rhs)
+                    state.regs[rname] = res
+                    state.flags = None
+                    if rname == "eax":
+                        state.eax_width = 32
+                    idx += 1
+                    continue
             return None
 
         # --- lea ---
@@ -845,35 +1229,55 @@ def _exec_path(
                 and dst.reg in REG32_NAME
                 and dst.reg != X86_REG_ESP
                 and src.type == X86_OP_MEM
-                and src.mem.index == X86_REG_INVALID
-                and src.mem.base in REG32_NAME
-                and src.mem.base != X86_REG_ESP
             ):
-                base_val = state.regs[REG32_NAME[src.mem.base]]
-                if base_val.kind == "this":
-                    new_off = base_val.a + s32(src.mem.disp)
-                    if MIN_THIS_ADJUST <= new_off <= MAX_THIS_ADJUST:
-                        rname = REG32_NAME[dst.reg]
-                        state.regs[rname] = SymVal("this", new_off)
-                        state.used_this = True
-                        if rname == "eax":
-                            state.eax_width = 32
-                        idx += 1
-                        continue
-            return None
-
-        # --- xor reg, reg ---
-        if mnem == "xor" and len(ops) == 2:
-            dst, src = ops[0], ops[1]
-            if dst.type == X86_OP_REG and src.type == X86_OP_REG and dst.reg == src.reg:
-                if dst.reg in REG32_NAME and dst.reg != X86_REG_ESP:
-                    rname = REG32_NAME[dst.reg]
-                    state.regs[rname] = SymVal("const", 0)
-                    if rname == "eax":
-                        state.eax_width = 32
-                    state.flags = None
-                    idx += 1
-                    continue
+                rname = REG32_NAME[dst.reg]
+                mem = src.mem
+                disp = s32(mem.disp)
+                # Fast path: [this + disp]
+                if mem.index == X86_REG_INVALID and mem.base in REG32_NAME and mem.base != X86_REG_ESP:
+                    base_val = state.regs[REG32_NAME[mem.base]]
+                    if base_val.kind == "this":
+                        new_off = base_val.a + disp
+                        if MIN_THIS_ADJUST <= new_off <= MAX_THIS_ADJUST:
+                            state.regs[rname] = SymVal("this", new_off)
+                            state.used_this = True
+                            if rname == "eax":
+                                state.eax_width = 32
+                            idx += 1
+                            continue
+                # General arithmetic LEA: [base + index*scale + disp] (no ESP base!)
+                if mem.base != X86_REG_ESP and mem.index != X86_REG_ESP:
+                    acc: SymVal | None = None
+                    ok_lea = True
+                    if mem.base != X86_REG_INVALID:
+                        if mem.base in REG32_NAME:
+                            bv = state.regs[REG32_NAME[mem.base]]
+                            if is_valid_value_for_emit(bv):
+                                acc = bv
+                            else:
+                                ok_lea = False
+                        else:
+                            ok_lea = False
+                    if ok_lea and mem.index != X86_REG_INVALID:
+                        if mem.index in REG32_NAME:
+                            iv = state.regs[REG32_NAME[mem.index]]
+                            if is_valid_value_for_emit(iv):
+                                scaled = state.emit_tmp("imul", iv, SymVal("const", mem.scale)) if mem.scale > 1 else iv
+                                acc = scaled if acc is None else state.emit_tmp("add", acc, scaled)
+                            else:
+                                ok_lea = False
+                        else:
+                            ok_lea = False
+                    if ok_lea:
+                        if disp != 0 or acc is None:
+                            dv = SymVal("const", u32(disp))
+                            acc = dv if acc is None else state.emit_tmp("add", acc, dv)
+                        if acc is not None and is_valid_value_for_emit(acc):
+                            state.regs[rname] = acc
+                            if rname == "eax":
+                                state.eax_width = 32
+                            idx += 1
+                            continue
             return None
 
         # --- test ---
@@ -885,18 +1289,22 @@ def _exec_path(
                     state.flags = ("test", v, v)
                     idx += 1
                     continue
-            if op0.type == X86_OP_MEM and op0.size in (1, 4) and op1.type == X86_OP_IMM:
-                loc = _eval_mem_addr(state, op0.mem, writable_ranges, readable_ranges)
-                if loc is not None and loc[0] == "stack":
-                    v = state.read_stack(loc[1])
-                    mask = (op1.imm & 0xFF) if op0.size == 1 else u32(op1.imm)
-                    state.flags = ("test", v, SymVal("const", mask))
-                    idx += 1
-                    continue
-                if loc is not None and loc[0] == "this" and op0.size == 4 and 0 <= loc[1] <= MAX_THIS_READ_OFFSET and loc[1] % 4 == 0:
-                    state.used_this = True
-                    v = SymVal("this_field", loc[1], 4)
-                    state.flags = ("test", v, SymVal("const", u32(op1.imm)))
+                if op0.reg in REG8_PARENT:
+                    v = state.regs[REG8_PARENT[op0.reg]]
+                    if is_valid_value_for_emit(v):
+                        state.flags = ("test", v, SymVal("const", 0xFF))
+                        idx += 1
+                        continue
+            if op0.type == X86_OP_MEM and op0.size in (1, 2, 4):
+                v = _read_operand_val(state, op0, writable_ranges, readable_ranges)
+                rhs = _read_operand_val(state, op1, writable_ranges, readable_ranges)
+                if v is not None and rhs is not None and is_valid_value_for_emit(v) and is_valid_value_for_emit(rhs):
+                    if rhs.kind == "const":
+                        mask = u32(rhs.a) & ((1 << (op0.size * 8)) - 1)
+                        state.flags = ("test", v, SymVal("const", mask))
+                    else:
+                        masked = state.emit_tmp("and", v, rhs)
+                        state.flags = ("zero", masked, SymVal("const", 0))
                     idx += 1
                     continue
             if op0.type == X86_OP_REG and op0.reg in REG32_NAME and op1.type == X86_OP_IMM:
@@ -914,24 +1322,14 @@ def _exec_path(
         # --- cmp ---
         if mnem == "cmp" and len(ops) == 2:
             op0, op1 = ops[0], ops[1]
-            if op0.type == X86_OP_MEM and op0.size == 4 and op1.type == X86_OP_IMM and op1.imm == 0:
-                loc = _eval_mem_addr(state, op0.mem, writable_ranges, readable_ranges)
-                if loc is not None:
-                    if loc[0] == "this" and 0 <= loc[1] <= MAX_THIS_READ_OFFSET and loc[1] % 4 == 0:
-                        state.used_this = True
-                        state.flags = ("cmp", SymVal("this_field", loc[1], 4), SymVal("const", 0))
-                        idx += 1
-                        continue
-                    if loc[0] == "global":
-                        state.flags = ("cmp", SymVal("global", loc[1], 4), SymVal("const", 0))
-                        idx += 1
-                        continue
-                    if loc[0] == "stack":
-                        state.flags = ("cmp", state.read_stack(loc[1]), SymVal("const", 0))
-                        idx += 1
-                        continue
-            if op0.type == X86_OP_REG and op0.reg in REG32_NAME and op1.type == X86_OP_IMM and op1.imm == 0:
-                state.flags = ("cmp", state.regs[REG32_NAME[op0.reg]], SymVal("const", 0))
+            lhs = _read_operand_val(state, op0, writable_ranges, readable_ranges)
+            rhs = _read_operand_val(state, op1, writable_ranges, readable_ranges)
+            if lhs is not None and rhs is not None and is_valid_value_for_emit(lhs) and is_valid_value_for_emit(rhs):
+                if op0.size == 1 and rhs.kind == "const":
+                    rhs = SymVal("const", rhs.a & 0xFF)
+                elif op0.size == 2 and rhs.kind == "const":
+                    rhs = SymVal("const", rhs.a & 0xFFFF)
+                state.flags = ("cmp", lhs, rhs)
                 idx += 1
                 continue
             return None
@@ -969,11 +1367,46 @@ def _collect_stores(ir: dict[str, Any]) -> list[dict[str, Any]]:
     return stores
 
 
+def _collect_this_read_offsets(ir: dict[str, Any]) -> set[int]:
+    offs: set[int] = set()
+
+    def visit_val(vd: dict[str, Any] | None) -> None:
+        if vd and vd["kind"] == "this_field":
+            offs.add(int(vd["a"]))
+
+    def visit_steps(steps: list[dict[str, Any]]) -> None:
+        for st in steps:
+            op = st["op"]
+            if op == "call":
+                visit_val(st["this_val"])
+                for a in st["args"]:
+                    visit_val(a)
+            elif op in ("store_this", "store_global", "snap"):
+                visit_val(st["val"])
+            elif op == "tmp":
+                visit_val(st["lhs"])
+                visit_val(st.get("rhs"))
+
+    if ir["kind"] == "leaf_end":
+        visit_steps(ir["steps"])
+        rv = ir["ret_val"]
+        visit_val(rv.to_dict() if isinstance(rv, SymVal) else rv)
+    else:
+        visit_steps(ir["prefix_steps"])
+        visit_val(ir["cond"]["lhs"])
+        visit_val(ir["cond"].get("rhs"))
+        offs |= _collect_this_read_offsets(ir["taken"])
+        offs |= _collect_this_read_offsets(ir["fall"])
+    return offs
+
+
 def _classify_ir(ir: dict[str, Any]) -> str | None:
     calls = _collect_calls(ir)
     if not calls:
         return None  # Leaf function (belongs to bulk_leaf_recovery.py)
     stores = _collect_stores(ir)
+    this_stores = [s for s in stores if s["op"] == "store_this"]
+    global_stores = [s for s in stores if s["op"] == "store_global"]
 
     # Guarded / branched patterns
     if ir["kind"] == "branch_end":
@@ -982,16 +1415,28 @@ def _classify_ir(ir: dict[str, Any]) -> str | None:
         fall_calls = _collect_calls(ir["fall"])
         prefix_calls = [s for s in ir["prefix_steps"] if s["op"] == "call"]
 
-        # Scalar deleting destructor: prefix has 1 call (dtor), cond tests arg0 bit 0,
-        # one branch calls free(this) and the other does nothing, returns this.
+        # Scalar deleting destructor: prefix has >=1 call (dtor), cond tests arg0 bit 0
+        # (possibly via tmp/and), one branch calls free(this) and the other does nothing.
         if (
-            len(prefix_calls) == 1
+            len(prefix_calls) >= 1
             and cond.kind in ("bit_zero", "bit_nonzero")
-            and cond.lhs == SymVal("arg", 0)
+            and (cond.lhs == SymVal("arg", 0) or ir["max_arg_index"] == 0)
             and (cond.mask & 1) == 1
             and (len(taken_calls) + len(fall_calls) == 1)
         ):
             return "scalar_deleting_dtor"
+
+        # Function-local static singleton initializer: tests global guard bit/byte,
+        # sets global guard, calls ctor (+ optional atexit).
+        if global_stores and (cond.lhs.kind in ("global", "tmp")) and (
+            (len(taken_calls) == 0 and len(fall_calls) >= 1)
+            or (len(fall_calls) == 0 and len(taken_calls) >= 1)
+        ):
+            return "static_singleton_init"
+
+        # Guarded array / buffer destructor: uses signed/unsigned comparison on buffer bounds
+        if cond.kind in ("slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"):
+            return "guarded_array_dtor"
 
         # Guarded null tail-jmp: 0 prefix calls, 1 tail-jmp on one branch, 0 calls on other
         if len(prefix_calls) == 0 and (len(taken_calls) + len(fall_calls) == 1):
@@ -1003,6 +1448,9 @@ def _classify_ir(ir: dict[str, Any]) -> str | None:
         # 2-call guarded sequence (e.g. singleton destroy or alloc+ctor)
         if len(calls) == 2:
             return "call_pair_sequence"
+
+        if len(calls) >= 3:
+            return "guarded_multi_call"
 
         return "guarded_null_call"
 
@@ -1018,12 +1466,14 @@ def _classify_ir(ir: dict[str, Any]) -> str | None:
                 return "tail_jmp_direct"
             if not stores and this_v.kind in ("global", "const"):
                 return "tail_jmp_global_this"
-            if this_v.kind in ("this", "this_field") or any(s["op"] == "store_this" for s in stores):
+            if this_v.kind in ("this", "this_field") or this_stores:
                 return "tail_jmp_this_adjust"
             return "tail_jmp_with_const_arg"
 
         # Non-tail single call
-        if any(s["op"] == "store_this" for s in stores):
+        if len(this_stores) >= 2:
+            return "call_ctor_init_fields"
+        if len(this_stores) == 1:
             return "call_ctor_set_vtable"
         if this_v.kind in ("global", "const"):
             return "call_global_this"
@@ -1034,7 +1484,14 @@ def _classify_ir(ir: dict[str, Any]) -> str | None:
         return "call_single_forward"
 
     if len(calls) == 2:
+        if len(this_stores) >= 2:
+            return "call_ctor_init_fields"
         return "call_pair_sequence"
+
+    if len(calls) >= 3:
+        if len(this_stores) >= 2:
+            return "call_ctor_init_fields"
+        return "call_multi_sequence"
 
     return None
 
@@ -1127,11 +1584,18 @@ def scan_callgraph_functions(
             va,
             writable_ranges,
             readable_ranges,
-            True,
+            MAX_BRANCHES,
         )
         if ir is None:
             family_counts["other"] += 1
             continue
+        # If the function mutates `this`, it runs on `obj_mut` (size OBJ_MUT_STRIDE),
+        # so all `this_field` reads must also fit within [0, MAX_MUT_OFFSET].
+        if ir["mutates_this"]:
+            read_offs = _collect_this_read_offsets(ir)
+            if any(off > MAX_MUT_OFFSET for off in read_offs):
+                family_counts["other"] += 1
+                continue
         fam = _classify_ir(ir)
         if fam is None:
             family_counts["other"] += 1
@@ -1237,17 +1701,21 @@ def _collect_ir_globals(ir: dict[str, Any]) -> tuple[set[int], set[int]]:
 
     def visit_steps(steps: list[dict[str, Any]]) -> None:
         for st in steps:
-            if st["op"] == "call":
+            op = st["op"]
+            if op == "call":
                 visit_val(st["this_val"])
                 for a in st["args"]:
                     visit_val(a)
-            elif st["op"] == "store_this":
+            elif op == "store_this":
                 visit_val(st["val"])
-            elif st["op"] == "store_global":
+            elif op == "store_global":
                 writes.add(int(st["va"]))
                 visit_val(st["val"])
-            elif st["op"] == "snap":
+            elif op == "snap":
                 visit_val(st["val"])
+            elif op == "tmp":
+                visit_val(st["lhs"])
+                visit_val(st.get("rhs"))
 
     if ir["kind"] == "leaf_end":
         visit_steps(ir["steps"])
@@ -1255,6 +1723,7 @@ def _collect_ir_globals(ir: dict[str, Any]) -> tuple[set[int], set[int]]:
     else:
         visit_steps(ir["prefix_steps"])
         visit_val(ir["cond"]["lhs"])
+        visit_val(ir["cond"].get("rhs"))
         r1, w1 = _collect_ir_globals(ir["taken"])
         r2, w2 = _collect_ir_globals(ir["fall"])
         reads |= r1 | r2
@@ -1302,6 +1771,8 @@ def _cpp_expr(
         return f"call_ret_{a}"
     if kind == "snap":
         return f"snap_{a}"
+    if kind == "tmp":
+        return f"tmp_{a}"
     raise ValueError(f"unexpected SymVal kind in C++ emission: {vd!r}")
 
 
@@ -1317,7 +1788,59 @@ def _cpp_cond(cond_d: dict[str, Any], *, global_var_map: dict[int, str]) -> str:
         return f"(({lhs} & 0x{u32(mask):X}u) == 0u)"
     if kind == "bit_nonzero":
         return f"(({lhs} & 0x{u32(mask):X}u) != 0u)"
+    rhs = _cpp_expr(cond_d["rhs"], global_var_map=global_var_map)
+    if kind == "eq":
+        return f"({lhs} == {rhs})"
+    if kind == "ne":
+        return f"({lhs} != {rhs})"
+    if kind == "ult":
+        return f"({lhs} < {rhs})"
+    if kind == "ule":
+        return f"({lhs} <= {rhs})"
+    if kind == "ugt":
+        return f"({lhs} > {rhs})"
+    if kind == "uge":
+        return f"({lhs} >= {rhs})"
+    if kind == "slt":
+        return f"(static_cast<std::int32_t>({lhs}) < static_cast<std::int32_t>({rhs}))"
+    if kind == "sle":
+        return f"(static_cast<std::int32_t>({lhs}) <= static_cast<std::int32_t>({rhs}))"
+    if kind == "sgt":
+        return f"(static_cast<std::int32_t>({lhs}) > static_cast<std::int32_t>({rhs}))"
+    if kind == "sge":
+        return f"(static_cast<std::int32_t>({lhs}) >= static_cast<std::int32_t>({rhs}))"
     raise ValueError(f"unexpected SymCond kind: {kind!r}")
+
+
+def _cpp_tmp_expr(st: dict[str, Any], *, global_var_map: dict[int, str]) -> str:
+    op = st["binop"]
+    lhs = _cpp_expr(st["lhs"], global_var_map=global_var_map)
+    if op == "neg":
+        return f"static_cast<std::uint32_t>(0u - {lhs})"
+    if op == "sext8":
+        return f"static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int8_t>({lhs} & 0xFFu)))"
+    if op == "sext16":
+        return f"static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>({lhs} & 0xFFFFu)))"
+    rhs = _cpp_expr(st["rhs"], global_var_map=global_var_map)
+    if op == "add":
+        return f"static_cast<std::uint32_t>({lhs} + {rhs})"
+    if op == "sub":
+        return f"static_cast<std::uint32_t>({lhs} - {rhs})"
+    if op == "and":
+        return f"static_cast<std::uint32_t>({lhs} & {rhs})"
+    if op == "or":
+        return f"static_cast<std::uint32_t>({lhs} | {rhs})"
+    if op == "xor":
+        return f"static_cast<std::uint32_t>({lhs} ^ {rhs})"
+    if op == "shl":
+        return f"static_cast<std::uint32_t>({lhs} << ({rhs} & 31u))"
+    if op == "shr":
+        return f"static_cast<std::uint32_t>({lhs} >> ({rhs} & 31u))"
+    if op == "sar":
+        return f"static_cast<std::uint32_t>(static_cast<std::int32_t>({lhs}) >> ({rhs} & 31u))"
+    if op == "imul":
+        return f"static_cast<std::uint32_t>({lhs} * {rhs})"
+    raise ValueError(f"unexpected tmp binop: {op!r}")
 
 
 def _emit_cpp_steps(
@@ -1335,6 +1858,11 @@ def _emit_cpp_steps(
             val_e = _cpp_expr(st["val"], global_var_map=global_var_map)
             lines.append(f"{indent}const std::uint32_t snap_{sid} = {val_e};")
             lines.append(f"{indent}(void)snap_{sid};")
+        elif op == "tmp":
+            tid = int(st["id"])
+            expr = _cpp_tmp_expr(st, global_var_map=global_var_map)
+            lines.append(f"{indent}const std::uint32_t tmp_{tid} = {expr};")
+            lines.append(f"{indent}(void)tmp_{tid};")
         elif op == "store_this":
             w = int(st["offset"]) // 4
             val_e = _cpp_expr(st["val"], global_var_map=global_var_map)
@@ -1349,11 +1877,12 @@ def _emit_cpp_steps(
             this_e = _cpp_expr(st["this_val"], global_var_map=global_var_map)
             arg_es = [_cpp_expr(a, global_var_map=global_var_map) for a in st["args"]]
             argc = len(arg_es)
-            while len(arg_es) < 4:
+            while len(arg_es) < MAX_CALL_ARGS:
                 arg_es.append("0u")
             call_str = (
                 f"ops->invoke_callee(0x{cva:08X}u, {this_e}, {argc}u, "
-                f"{arg_es[0]}, {arg_es[1]}, {arg_es[2]}, {arg_es[3]})"
+                + ", ".join(arg_es)
+                + ")"
             )
             if cidx not in declared_rets:
                 declared_rets.add(cidx)
@@ -1361,6 +1890,55 @@ def _emit_cpp_steps(
                 lines.append(f"{indent}(void)call_ret_{cidx};")
             else:
                 lines.append(f"{indent}call_ret_{cidx} = {call_str};")
+    return lines
+
+
+def _emit_cpp_ir(
+    ir: dict[str, Any],
+    indent: str,
+    *,
+    has_ret: bool,
+    global_var_map: dict[int, str],
+    declared_rets: set[int],
+) -> list[str]:
+    lines: list[str] = []
+    if ir["kind"] == "leaf_end":
+        lines.extend(
+            _emit_cpp_steps(
+                ir["steps"], indent, global_var_map=global_var_map, declared_rets=declared_rets
+            )
+        )
+        if has_ret:
+            lines.append(f"{indent}return {_cpp_expr(ir['ret_val'], global_var_map=global_var_map)};")
+        return lines
+
+    lines.extend(
+        _emit_cpp_steps(
+            ir["prefix_steps"], indent, global_var_map=global_var_map, declared_rets=declared_rets
+        )
+    )
+    cond_expr = _cpp_cond(ir["cond"], global_var_map=global_var_map)
+    lines.append(f"{indent}if ({cond_expr}) {{")
+    lines.extend(
+        _emit_cpp_ir(
+            ir["taken"],
+            indent + "    ",
+            has_ret=has_ret,
+            global_var_map=global_var_map,
+            declared_rets=set(declared_rets),
+        )
+    )
+    lines.append(f"{indent}}} else {{")
+    lines.extend(
+        _emit_cpp_ir(
+            ir["fall"],
+            indent + "    ",
+            has_ret=has_ret,
+            global_var_map=global_var_map,
+            declared_rets=set(declared_rets),
+        )
+    )
+    lines.append(f"{indent}}}")
     return lines
 
 
@@ -1587,29 +2165,9 @@ def emit_declarative_profile(
     # Build per-scenario calls and memory writes
     # Collect which obj_read word offsets are actually read so memory_writes stays compact
     read_word_indices: set[int] = set()
-    def _collect_read_words(ir: dict[str, Any]) -> None:
-        def v(vd: dict[str, Any] | None) -> None:
-            if vd and vd["kind"] == "this_field":
-                read_word_indices.add((OBJ_READ_THIS_OFFSET + int(vd["a"])) // 4)
-        def vs(steps: list[dict[str, Any]]) -> None:
-            for st in steps:
-                if st["op"] == "call":
-                    v(st["this_val"])
-                    for a in st["args"]:
-                        v(a)
-                elif st["op"] in ("store_this", "store_global", "snap"):
-                    v(st["val"])
-        if ir["kind"] == "leaf_end":
-            vs(ir["steps"])
-            v(ir["ret_val"])
-        else:
-            vs(ir["prefix_steps"])
-            v(ir["cond"]["lhs"])
-            _collect_read_words(ir["taken"])
-            _collect_read_words(ir["fall"])
-
     for fn in selected:
-        _collect_read_words(fn["ir"])
+        for off in _collect_this_read_offsets(fn["ir"]):
+            read_word_indices.add((OBJ_READ_THIS_OFFSET + off) // 4)
     sorted_read_words = sorted(read_word_indices)
 
     scenarios: list[dict[str, Any]] = []
@@ -1721,7 +2279,11 @@ def emit_declarative_profile(
         "        std::uint32_t arg0,",
         "        std::uint32_t arg1,",
         "        std::uint32_t arg2,",
-        "        std::uint32_t arg3);",
+        "        std::uint32_t arg3,",
+        "        std::uint32_t arg4,",
+        "        std::uint32_t arg5,",
+        "        std::uint32_t arg6,",
+        "        std::uint32_t arg7);",
         "};",
         "",
         'extern "C" {',
@@ -1769,48 +2331,15 @@ def emit_declarative_profile(
             cpp_lines.append(f"    (void)g_{gva:08x};")
 
         declared_rets: set[int] = set()
-        if ir["kind"] == "leaf_end":
-            cpp_lines.extend(
-                _emit_cpp_steps(
-                    ir["steps"], "    ", global_var_map=global_var_map, declared_rets=declared_rets
-                )
+        cpp_lines.extend(
+            _emit_cpp_ir(
+                ir,
+                "    ",
+                has_ret=has_ret,
+                global_var_map=global_var_map,
+                declared_rets=declared_rets,
             )
-            if has_ret:
-                cpp_lines.append(f"    return {_cpp_expr(ir['ret_val'], global_var_map=global_var_map)};")
-        else:
-            cpp_lines.extend(
-                _emit_cpp_steps(
-                    ir["prefix_steps"], "    ", global_var_map=global_var_map, declared_rets=declared_rets
-                )
-            )
-            cond_expr = _cpp_cond(ir["cond"], global_var_map=global_var_map)
-            cpp_lines.append(f"    if ({cond_expr}) {{")
-            cpp_lines.extend(
-                _emit_cpp_steps(
-                    ir["taken"]["steps"],
-                    "        ",
-                    global_var_map=global_var_map,
-                    declared_rets=set(declared_rets),
-                )
-            )
-            if has_ret:
-                cpp_lines.append(
-                    f"        return {_cpp_expr(ir['taken']['ret_val'], global_var_map=global_var_map)};"
-                )
-            cpp_lines.append("    } else {")
-            cpp_lines.extend(
-                _emit_cpp_steps(
-                    ir["fall"]["steps"],
-                    "        ",
-                    global_var_map=global_var_map,
-                    declared_rets=set(declared_rets),
-                )
-            )
-            if has_ret:
-                cpp_lines.append(
-                    f"        return {_cpp_expr(ir['fall']['ret_val'], global_var_map=global_var_map)};"
-                )
-            cpp_lines.append("    }")
+        )
 
         cpp_lines.append("}")
         cpp_lines.append("")
@@ -1939,7 +2468,11 @@ def emit_declarative_profile(
             "    std::uint32_t arg0,",
             "    std::uint32_t arg1,",
             "    std::uint32_t arg2,",
-            "    std::uint32_t arg3) {",
+            "    std::uint32_t arg3,",
+            "    std::uint32_t arg4,",
+            "    std::uint32_t arg5,",
+            "    std::uint32_t arg6,",
+            "    std::uint32_t arg7) {",
             "    std::uint32_t idx = g_state.call_log_idx;",
             "    g_state.call_log[idx++] = callee_va;",
             "    g_state.call_log[idx++] = this_va;",
@@ -1947,6 +2480,10 @@ def emit_declarative_profile(
             "    if (arg_count > 1u) g_state.call_log[idx++] = arg1;",
             "    if (arg_count > 2u) g_state.call_log[idx++] = arg2;",
             "    if (arg_count > 3u) g_state.call_log[idx++] = arg3;",
+            "    if (arg_count > 4u) g_state.call_log[idx++] = arg4;",
+            "    if (arg_count > 5u) g_state.call_log[idx++] = arg5;",
+            "    if (arg_count > 6u) g_state.call_log[idx++] = arg6;",
+            "    if (arg_count > 7u) g_state.call_log[idx++] = arg7;",
             "    g_state.call_log_idx = idx;",
             "    return lookup_callee_ret(callee_va);",
             "}",

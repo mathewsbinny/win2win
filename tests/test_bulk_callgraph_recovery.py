@@ -47,6 +47,7 @@ def build_synthetic_callgraph_pe32() -> tuple[bytes, dict[str, int]]:
     callee2_va = text_va + 0x2880  # 1-arg stdcall/thiscall (ret 4)
     callee3_va = text_va + 0x28C0  # second 0-arg callee (ret)
     callee4_va = text_va + 0x2900  # free(ptr) 1-arg cdecl (ret)
+    callee5_va = text_va + 0x2940  # 6-arg cdecl allocator (ret)
 
     for cva, body in (
         (callee0_va, b"\xc3"),
@@ -54,12 +55,15 @@ def build_synthetic_callgraph_pe32() -> tuple[bytes, dict[str, int]]:
         (callee2_va, b"\xc2\x04\x00"),
         (callee3_va, b"\xc3"),
         (callee4_va, b"\xc3"),
+        (callee5_va, b"\xc3"),
     ):
         off = cva - text_va
         text[off : off + len(body)] = body
         text[off + len(body)] = 0xCC
 
     g_ptr_va = data_va + 0x10
+    g_guard_va = data_va + 0x20
+    g_singleton_va = data_va + 0x40
 
     # Helper to place a candidate function at slot `idx` (0x200 + idx * 0x80)
     def slot_va(idx: int) -> int:
@@ -175,10 +179,85 @@ def build_synthetic_callgraph_pe32() -> tuple[bytes, dict[str, int]]:
     code += b"\x83\xc4\x04\x5f\x8b\xc6\x5e\xc2\x04\x00"
     func_specs.append(("call_pair_war_alias", bytes(code)))
 
-    # 16: other (leaf function: xor eax, eax ; ret)
+    # 16: static_singleton_init (test byte [g_guard_va], al; jne done; or [g_guard_va], eax; mov ecx, g_singleton_va; call callee0; push 0x401234; call callee1; add esp, 4; done: mov eax, g_singleton_va; ret)
+    va = slot_va(16)
+    code = bytearray(b"\xb8\x01\x00\x00\x00")  # mov eax, 1
+    code += b"\x84\x05" + struct.pack("<I", g_guard_va)  # test byte ptr [g_guard_va], al
+    jne_pos = len(code)
+    code += b"\x75\x00"  # jne done (patched below)
+    code += b"\x09\x05" + struct.pack("<I", g_guard_va)  # or dword ptr [g_guard_va], eax
+    code += b"\xb9" + struct.pack("<I", g_singleton_va)  # mov ecx, g_singleton_va
+    code += b"\xe8" + _rel32(va + len(code), callee0_va)
+    code += b"\x68" + struct.pack("<I", 0x00401234)  # push 0x401234
+    code += b"\xe8" + _rel32(va + len(code), callee1_va)
+    code += b"\x83\xc4\x04"  # add esp, 4
+    done_pos = len(code)
+    code[jne_pos + 1] = done_pos - (jne_pos + 2)
+    code += b"\xb8" + struct.pack("<I", g_singleton_va) + b"\xc3"  # mov eax, g_singleton_va ; ret
+    func_specs.append(("static_singleton_init", bytes(code)))
+
+    # 17: guarded_array_dtor (mov eax, [ecx]; mov ecx, [ecx+8]; sub ecx, eax; cmp ecx, 1; jle done; test eax, eax; je done; push eax; call callee4; pop ecx; done: ret)
+    va = slot_va(17)
+    code = bytearray(b"\x8b\x01\x8b\x49\x08\x2b\xc8\x83\xf9\x01")
+    jle_pos = len(code)
+    code += b"\x7e\x00"  # jle done
+    code += b"\x85\xc0"  # test eax, eax
+    je_pos = len(code)
+    code += b"\x74\x00"  # je done
+    code += b"\x50"  # push eax
+    code += b"\xe8" + _rel32(va + len(code), callee4_va)
+    code += b"\x59"  # pop ecx
+    done_pos = len(code)
+    code[jle_pos + 1] = done_pos - (jle_pos + 2)
+    code[je_pos + 1] = done_pos - (je_pos + 2)
+    code += b"\xc3"
+    func_specs.append(("guarded_array_dtor", bytes(code)))
+
+    # 18: call_ctor_init_fields (push esi; mov esi, ecx; call callee0; mov [esi], 0x140f1b8; mov [esi+4], 0; mov byte [esi+8], 1; mov eax, esi; pop esi; ret)
+    va = slot_va(18)
+    code = bytearray(b"\x56\x8b\xf1")
+    code += b"\xe8" + _rel32(va + len(code), callee0_va)
+    code += b"\xc7\x06" + struct.pack("<I", 0x0140F1B8)
+    code += b"\xc7\x46\x04\x00\x00\x00\x00"
+    code += b"\xc6\x46\x08\x01"
+    code += b"\x8b\xc6\x5e\xc3"
+    func_specs.append(("call_ctor_init_fields", bytes(code)))
+
+    # 19: call_multi_sequence (3 calls with MSVC deferred `add esp, 8`: push esi; mov esi, ecx; push 1; call callee1; push eax; call callee4; add esp, 8; mov ecx, esi; call callee3; pop esi; ret)
+    va = slot_va(19)
+    code = bytearray(b"\x56\x8b\xf1\x6a\x01")
+    code += b"\xe8" + _rel32(va + len(code), callee1_va)
+    code += b"\x50"
+    code += b"\xe8" + _rel32(va + len(code), callee4_va)
+    code += b"\x83\xc4\x08\x8b\xce"
+    code += b"\xe8" + _rel32(va + len(code), callee3_va)
+    code += b"\x5e\xc3"
+    func_specs.append(("call_multi_sequence", bytes(code)))
+
+    # 20: guarded_multi_call (EBP frame + nested branches + 6-arg call)
+    va = slot_va(20)
+    code = bytearray(b"\x55\x8b\xec\x56\x8b\x75\x08\x85\xf6")  # push ebp; mov ebp, esp; push esi; mov esi, [ebp+8]; test esi, esi
+    je1_pos = len(code)
+    code += b"\x74\x00"  # je done
+    code += b"\x56"  # push esi
+    code += b"\xe8" + _rel32(va + len(code), callee1_va)
+    code += b"\x83\xc4\x04\x85\xc0"  # add esp, 4; test eax, eax
+    jne_pos = len(code)
+    code += b"\x75\x00"  # jne done
+    code += b"\x6a\x06\x6a\x05\x6a\x04\x6a\x03\x6a\x02\x6a\x01"  # push 6..1
+    code += b"\xe8" + _rel32(va + len(code), callee5_va)
+    code += b"\x83\xc4\x18"  # add esp, 0x18
+    code += b"\xe8" + _rel32(va + len(code), callee3_va)
+    done_pos = len(code)
+    code[je1_pos + 1] = done_pos - (je1_pos + 2)
+    code[jne_pos + 1] = done_pos - (jne_pos + 2)
+    code += b"\x5e\x8b\xe5\x5d\xc2\x04\x00"  # pop esi; mov esp, ebp; pop ebp; ret 4
+    func_specs.append(("guarded_multi_call", bytes(code)))
+
+    # 21: other (leaf function: xor eax, eax ; ret)
     func_specs.append(("other_leaf", b"\x31\xc0\xc3"))
 
-    # 17: other (rdtsc ; ret)
+    # 22: other (rdtsc ; ret)
     func_specs.append(("other_rdtsc", b"\x0f\x31\xc3"))
 
     func_vas: dict[str, int] = {}
@@ -267,7 +346,7 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
             self.assertEqual(census["schema"], "win2win.callgraph-census.v1")
             self.assertEqual(census["image_sha256"], sha256(pe_bytes).hexdigest())
             self.assertEqual(census["already_recovered"], 0)
-            self.assertEqual(census["auto_emittable_functions"], 16)
+            self.assertEqual(census["auto_emittable_functions"], 21)
 
             fc = census["family_counts"]
             self.assertEqual(fc["tail_jmp_direct"], 1)
@@ -276,13 +355,18 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
             self.assertEqual(fc["tail_jmp_with_const_arg"], 1)
             self.assertEqual(fc["guarded_null_tail_jmp"], 1)
             self.assertEqual(fc["scalar_deleting_dtor"], 1)
+            self.assertEqual(fc["static_singleton_init"], 1)
+            self.assertEqual(fc["guarded_array_dtor"], 1)
             self.assertEqual(fc["call_single_forward"], 1)
             self.assertEqual(fc["call_with_const_arg"], 1)
             self.assertEqual(fc["call_global_this"], 1)
             self.assertEqual(fc["call_ctor_set_vtable"], 1)
+            self.assertEqual(fc["call_ctor_init_fields"], 1)
             self.assertEqual(fc["call_and_return_const"], 1)
             self.assertEqual(fc["guarded_null_call"], 1)
             self.assertEqual(fc["call_pair_sequence"], 2)
+            self.assertEqual(fc["call_multi_sequence"], 1)
+            self.assertEqual(fc["guarded_multi_call"], 1)
 
             # Verify --exclude-profiles-dir & --exclude-range exclude already recovered VAs
             profiles_dir = Path(tmp) / "profiles"
@@ -305,7 +389,7 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
                 exclude_ranges=[(func_vas["call_single_forward"], func_vas["call_single_forward"] + 1)],
             )
             self.assertEqual(census_ex["already_recovered"], 2)
-            self.assertEqual(census_ex["auto_emittable_functions"], 14)
+            self.assertEqual(census_ex["auto_emittable_functions"], 19)
 
     def test_sharding_emit_emulate_and_classify_widths(self) -> None:
         pe_bytes, _func_vas = build_synthetic_callgraph_pe32()
@@ -369,7 +453,7 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
             width_report = classify_widths.classify_files([prof_full / "synth_cg_full.hpp"])
             self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
             self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
-            self.assertEqual(width_report["summary"]["function_count"], 16)
+            self.assertEqual(width_report["summary"]["function_count"], 21)
 
 
 if __name__ == "__main__":
