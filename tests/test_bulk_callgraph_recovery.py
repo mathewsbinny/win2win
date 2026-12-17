@@ -410,10 +410,62 @@ def build_synthetic_callgraph_pe32() -> tuple[bytes, dict[str, int]]:
     code += b"\xc2\x04\x00"
     func_specs.append(("tail_jmp_ret4_cmov_bswap", bytes(code)))
 
-    # 38: other (leaf function: xor eax, eax ; ret)
+    # 38: sse_float_call (`movss` + `addss` + `comiss` + `cvttss2si` + `call callee1`)
+    #   movss xmm0, [ecx] ; addss xmm0, [ecx+4] ; comiss xmm0, [ecx+8] ; jbe skip ;
+    #   cvttss2si eax, xmm0 ; push eax ; call callee1 ; add esp, 4 ; skip: ret
+    va = slot_va(38)
+    code = bytearray(b"\xf3\x0f\x10\x01\xf3\x0f\x58\x41\x04\x0f\x2f\x41\x08")
+    jbe_pos = len(code)
+    code += b"\x76\x00"  # jbe skip
+    code += b"\xf3\x0f\x2c\xc0\x50"  # cvttss2si eax, xmm0 ; push eax
+    code += b"\xe8" + _rel32(va + len(code), callee1_va)
+    code += b"\x83\xc4\x04"  # add esp, 4
+    code[jbe_pos + 1] = len(code) - (jbe_pos + 2)
+    code += b"\xc3"
+    func_specs.append(("sse_float_call", bytes(code)))
+
+    # 39: seh_wrapper_call (MSVC 8.0 SEH `fs:[0]` prologue & epilogue around `call callee0`)
+    #   push ebp ; mov ebp, esp ; push -1 ; mov eax, fs:[0] ; push eax ; mov fs:[0], esp ;
+    #   call callee0 ; mov ecx, [ebp-8] ; mov fs:[0], ecx ; mov esp, ebp ; pop ebp ; ret
+    va = slot_va(39)
+    code = bytearray(b"\x55\x8b\xec\x6a\xff\x64\xa1\x00\x00\x00\x00\x50\x64\x89\x25\x00\x00\x00\x00")
+    code += b"\xe8" + _rel32(va + len(code), callee0_va)
+    code += b"\x8b\x4d\xf8\x64\x89\x0d\x00\x00\x00\x00\x8b\xe5\x5d\xc3"
+    func_specs.append(("seh_wrapper_call", bytes(code)))
+
+    # 40: fnptr_call (indirect function pointer loaded from `[ecx+0x14]`)
+    #   mov eax, [ecx+0x14] ; test eax, eax ; je done ; push 7 ; call eax ; add esp, 4 ; done: ret
+    va = slot_va(40)
+    code = bytearray(b"\x8b\x41\x14\x85\xc0\x74\x07\x6a\x07\xff\xd0\x83\xc4\x04\xc3")
+    func_specs.append(("fnptr_call", bytes(code)))
+
+    # 41: imul_hi + mul + seto (EASTL vector division + operator new[] overflow check)
+    #   mov eax, 0x2aaaaaab ; imul dword ptr [ecx] ; sar edx, 2 ; mov eax, edx ;
+    #   mov edx, 4 ; mul edx ; seto cl ; movzx ecx, cl ; push ecx ; call callee1 ; add esp, 4 ; ret
+    va = slot_va(41)
+    code = bytearray(b"\xb8\xab\xaa\xaa\x2a\xf7\x29\xc1\xfa\x02\x8b\xc2\xba\x04\x00\x00\x00\xf7\xe2\x0f\x90\xc1\x0f\xb6\xc9\x51")
+    code += b"\xe8" + _rel32(va + len(code), callee1_va)
+    code += b"\x83\xc4\x04\xc3"
+    func_specs.append(("imul_hi_mul_seto", bytes(code)))
+
+    # 42: bit ops (`bsr` + `rol` + `bt` + `jc`)
+    #   mov eax, [esp+4] ; bsr edx, eax ; rol edx, 3 ; bt eax, 1 ; jc skip ;
+    #   push edx ; call callee1 ; add esp, 4 ; skip: ret 4
+    va = slot_va(42)
+    code = bytearray(b"\x8b\x44\x24\x04\x0f\xbd\xd0\xc1\xc2\x03\x0f\xba\xe0\x01")
+    jc_pos = len(code)
+    code += b"\x72\x00"  # jc skip
+    code += b"\x52"  # push edx
+    code += b"\xe8" + _rel32(va + len(code), callee1_va)
+    code += b"\x83\xc4\x04"  # add esp, 4
+    code[jc_pos + 1] = len(code) - (jc_pos + 2)
+    code += b"\xc2\x04\x00"
+    func_specs.append(("bit_ops_bsr_rol_bt", bytes(code)))
+
+    # 43: other (leaf function: xor eax, eax ; ret)
     func_specs.append(("other_leaf", b"\x31\xc0\xc3"))
 
-    # 39: other (rdtsc ; ret)
+    # 44: other (rdtsc ; ret)
     func_specs.append(("other_rdtsc", b"\x0f\x31\xc3"))
 
     func_vas: dict[str, int] = {}
@@ -502,7 +554,7 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
             self.assertEqual(census["schema"], "win2win.callgraph-census.v1")
             self.assertEqual(census["image_sha256"], sha256(pe_bytes).hexdigest())
             self.assertEqual(census["already_recovered"], 0)
-            self.assertEqual(census["auto_emittable_functions"], 38)
+            self.assertEqual(census["auto_emittable_functions"], 43)
 
             fc = census["family_counts"]
             self.assertEqual(fc["tail_jmp_direct"], 1)
@@ -519,16 +571,19 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
             self.assertEqual(fc["ptr_deref_call"], 1)
             self.assertEqual(fc["ptr2_deref_call"], 1)
             self.assertEqual(fc["loop_call_unrolled"], 1)
+            self.assertEqual(fc["sse_float_call"], 1)
+            self.assertEqual(fc["seh_wrapper_call"], 1)
+            self.assertEqual(fc["fnptr_call"], 1)
             self.assertEqual(fc["scalar_deleting_dtor"], 1)
             self.assertEqual(fc["static_singleton_init"], 1)
             self.assertEqual(fc["guarded_array_dtor"], 2)
-            self.assertEqual(fc["call_single_forward"], 4)
+            self.assertEqual(fc["call_single_forward"], 5)
             self.assertEqual(fc["call_with_const_arg"], 1)
             self.assertEqual(fc["call_global_this"], 1)
             self.assertEqual(fc["call_ctor_set_vtable"], 2)
             self.assertEqual(fc["call_ctor_init_fields"], 2)
             self.assertEqual(fc["call_and_return_const"], 1)
-            self.assertEqual(fc["guarded_null_call"], 1)
+            self.assertEqual(fc["guarded_null_call"], 2)
             self.assertEqual(fc["call_pair_sequence"], 2)
             self.assertEqual(fc["call_multi_sequence"], 1)
             self.assertEqual(fc["guarded_multi_call"], 1)
@@ -554,7 +609,7 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
                 exclude_ranges=[(func_vas["call_single_forward"], func_vas["call_single_forward"] + 1)],
             )
             self.assertEqual(census_ex["already_recovered"], 2)
-            self.assertEqual(census_ex["auto_emittable_functions"], 36)
+            self.assertEqual(census_ex["auto_emittable_functions"], 41)
 
     def test_sharding_emit_emulate_and_classify_widths(self) -> None:
         pe_bytes, _func_vas = build_synthetic_callgraph_pe32()
@@ -618,7 +673,7 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
             width_report = classify_widths.classify_files([prof_full / "synth_cg_full.hpp"])
             self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
             self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
-            self.assertEqual(width_report["summary"]["function_count"], 38)
+            self.assertEqual(width_report["summary"]["function_count"], 43)
 
 
 if __name__ == "__main__":
