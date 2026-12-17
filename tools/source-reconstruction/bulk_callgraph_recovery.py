@@ -92,7 +92,9 @@ AUTO_EMITTABLE_FAMILIES: tuple[str, ...] = (
     "atomic_refcount_release",
     "ptr_deref_call",
     "ptr2_deref_call",
+    "ptr3_deref_call",
     "loop_call_unrolled",
+    "loop_call_structured",
     "sse_float_call",
     "seh_wrapper_call",
     "fnptr_call",
@@ -115,12 +117,12 @@ AUTO_EMITTABLE_FAMILIES: tuple[str, ...] = (
 OBJ_READ_VA = 0x30000000
 OBJ_READ_THIS_OFFSET = 0x100  # Allows negative `this` adjustments down to -0x100
 OBJ_READ_THIS_VA = OBJ_READ_VA + OBJ_READ_THIS_OFFSET
-OBJ_READ_SIZE = 0x1000  # 1024 u32 words (0x000..0xEFF accessible from OBJ_READ_THIS_VA)
+OBJ_READ_SIZE = 0x2000  # 2048 u32 words (0x000..0x1EFC accessible from OBJ_READ_THIS_VA)
 OBJ_MUT_BASE_VA = 0x30400000
-OBJ_MUT_STRIDE = 0x1000  # 1024 u32 words per mutating function (offsets 0..0xFFC)
+OBJ_MUT_STRIDE = 0x2000  # 2048 u32 words per mutating function (offsets 0..0x1FFC)
 AUX_READ_VA = 0x30800000
 AUX_BASE_OFFSET = 0x100  # Allows negative ptr displacements down to -0x100
-AUX_STRIDE = 0x800  # 512 u32 words per auxiliary pointed-to object (-0x100..+0x6FC)
+AUX_STRIDE = 0x1000  # 1024 u32 words per auxiliary pointed-to object (-0x100..+0xEFC)
 AUX_READ_PTR_VA = AUX_READ_VA + AUX_BASE_OFFSET
 AUX_MUT_BASE_VA = 0x30900000
 MIN_AUX_OFFSET = -AUX_BASE_OFFSET
@@ -130,6 +132,11 @@ AUX2_BASE_OFFSET = 0x100
 AUX2_STRIDE = 0x400  # 256 u32 words per level-2 pointed-to object (-0x100..+0x2FC)
 MIN_AUX2_OFFSET = -AUX2_BASE_OFFSET
 MAX_AUX2_OFFSET = AUX2_STRIDE - AUX2_BASE_OFFSET - 4
+AUX3_BASE_VA = 0x30D80000
+AUX3_BASE_OFFSET = 0x100
+AUX3_STRIDE = 0x400  # 256 u32 words per level-3 pointed-to object (-0x100..+0x2FC)
+MIN_AUX3_OFFSET = -AUX3_BASE_OFFSET
+MAX_AUX3_OFFSET = AUX3_STRIDE - AUX3_BASE_OFFSET - 4
 CALL_LOG_IDX_VA = 0x30100000
 CALL_LOG_VA = 0x30110000
 CALL_LOG_SIZE = 0x40000  # 65,536 u32 words
@@ -146,17 +153,17 @@ STACK_TOP_VA = 0x31003F00  # Matches run_profile.py STACK_TOP (16-byte aligned)
 
 MAX_INSNS = 500
 MAX_BYTES = 2400
-MAX_THIS_READ_OFFSET = 0xEFC
+MAX_THIS_READ_OFFSET = 0x1EFC
 MIN_THIS_ADJUST = -0x100
-MAX_THIS_ADJUST = 0xEFC
+MAX_THIS_ADJUST = 0x1EFC
 MAX_MUT_OFFSET = OBJ_MUT_STRIDE - 4
 MAX_CALL_ARGS = 8
-MAX_CALLS = 48
-MAX_BRANCHES = 20
-MAX_EXEC_NODES = 1024
+MAX_CALLS = 64
+MAX_BRANCHES = 48
+MAX_EXEC_NODES = 2048
 MAX_FUNC_ARGS = 8
-MIN_SP_REF_OFFSET = -0x800
-MAX_SP_REF_OFFSET = 0x100
+MIN_SP_REF_OFFSET = -0xC00
+MAX_SP_REF_OFFSET = 0x200
 
 REG32_NAME: dict[int, str] = {
     X86_REG_EAX: "eax",
@@ -345,6 +352,8 @@ def is_valid_value_for_emit(v: SymVal) -> bool:
         return v.a >= 0
     if v.kind == "sp_ref":
         return MIN_SP_REF_OFFSET <= v.a <= MAX_SP_REF_OFFSET
+    if v.kind == "loop_var":
+        return v.a >= 0
     return False
 
 
@@ -446,6 +455,7 @@ class _SymState:
         self.xmm: dict[int, SymVal] = {}
         self.xmm_vec: dict[int, tuple[SymVal, ...]] = {}
         self.fpu_stack: list[SymVal | tuple[SymVal, SymVal]] = []
+        self.x87_arith_tmps: set[int] = set()
         self.deref_table: dict[int, tuple[str, SymVal, int]] = {}
         self.unconsumed_derefs: set[int] = set()
         self.snap_origins: dict[int, SymVal] = {}
@@ -454,6 +464,9 @@ class _SymState:
         self.vptr_loads: dict[int, tuple[SymVal, SymVal]] = {}
         self.globals_read: set[int] = set()
         self.unrolled_loops: int = 0
+        self.has_structured_loop: bool = False
+        self.next_loop_id: int = 0
+        self.loop_ptr_origins: dict[int, SymVal] = {}
 
     def clone(self) -> "_SymState":
         s = _SymState()
@@ -488,6 +501,7 @@ class _SymState:
         s.xmm = dict(self.xmm)
         s.xmm_vec = dict(self.xmm_vec)
         s.fpu_stack = list(self.fpu_stack)
+        s.x87_arith_tmps = set(self.x87_arith_tmps)
         s.deref_table = dict(self.deref_table)
         s.unconsumed_derefs = set(self.unconsumed_derefs)
         s.snap_origins = dict(self.snap_origins)
@@ -496,6 +510,9 @@ class _SymState:
         s.vptr_loads = dict(self.vptr_loads)
         s.globals_read = set(self.globals_read)
         s.unrolled_loops = self.unrolled_loops
+        s.has_structured_loop = self.has_structured_loop
+        s.next_loop_id = self.next_loop_id
+        s.loop_ptr_origins = dict(self.loop_ptr_origins)
         return s
 
     def set_reg(self, rname: str, val: SymVal) -> None:
@@ -602,6 +619,8 @@ class _SymState:
         level-1 `ptr_read` tmp -> `ptr2`) or a constant offset from one (`tmp` in `ptr_offsets`),
         return `(base_val, origin, offset)`.
         """
+        if val.kind == "loop_var" and val.a in self.loop_ptr_origins:
+            return (val, self.loop_ptr_origins[val.a], 0)
         if val.kind == "tmp" and val.a in self.ptr_offsets:
             orig_base, off = self.ptr_offsets[val.a]
             if orig_base.kind == "tmp" and orig_base.a in self.ptr_loads:
@@ -625,35 +644,54 @@ class _SymState:
         size: int,
         *,
         signed: bool = False,
+        idx_val: SymVal | None = None,
+        idx_scale: int = 0,
     ) -> SymVal | None:
         if (disp & 3) + size > 4:
             return None
         w_disp = disp & ~3
-        if origin.kind == "ptr2":
+        if idx_val is not None:
+            if size != 4 or (disp % 4) != 0 or idx_val.kind != "loop_var" or idx_scale not in (1, 2, 4, 8):
+                return None
+            if origin.kind in ("ptr2", "ptr3"):
+                return None
+            if not (MIN_AUX_OFFSET <= w_disp <= MAX_AUX_OFFSET - 32):
+                return None
+        elif origin.kind == "ptr2":
             if not (MIN_AUX2_OFFSET <= w_disp <= MAX_AUX2_OFFSET):
+                return None
+        elif origin.kind == "ptr3":
+            if not (MIN_AUX3_OFFSET <= w_disp <= MAX_AUX3_OFFSET):
                 return None
         elif not (MIN_AUX_OFFSET <= w_disp <= MAX_AUX_OFFSET):
             return None
         if base_val.kind in ("this", "this_field") or origin.kind == "this_field" or (
             origin.kind == "ptr2" and origin.s == "this_field"
+        ) or (
+            origin.kind == "ptr3" and origin.s.startswith("this_field:")
         ):
             self.used_this = True
         tid = self.next_tmp_id
         self.next_tmp_id += 1
-        self.steps.append(
-            {
-                "op": "ptr_read",
-                "id": tid,
-                "base": base_val.to_dict(),
-                "origin": origin.to_dict(),
-                "disp": w_disp,
-            }
-        )
+        step_d: dict[str, Any] = {
+            "op": "ptr_read",
+            "id": tid,
+            "base": base_val.to_dict(),
+            "origin": origin.to_dict(),
+            "disp": w_disp,
+        }
+        if idx_val is not None:
+            step_d["idx"] = idx_val.to_dict()
+            step_d["scale"] = idx_scale
+        self.steps.append(step_d)
         w = SymVal("tmp", tid)
-        if size == 4 and w_disp == 0:
-            self.vptr_loads[tid] = (base_val, origin)
-        if size == 4 and origin.kind in ("this_field", "global", "arg", "call_ret"):
-            self.ptr_loads[tid] = SymVal("ptr2", origin.a, w_disp, origin.kind)
+        if idx_val is None:
+            if size == 4 and w_disp == 0:
+                self.vptr_loads[tid] = (base_val, origin)
+            if size == 4 and origin.kind in ("this_field", "global", "arg", "call_ret"):
+                self.ptr_loads[tid] = SymVal("ptr2", origin.a, w_disp, origin.kind)
+            elif size == 4 and origin.kind == "ptr2":
+                self.ptr_loads[tid] = SymVal("ptr3", origin.b, w_disp, f"{origin.s}:{origin.a}")
         if size == 4:
             return w
         shift = (disp & 3) * 8
@@ -678,14 +716,28 @@ class _SymState:
         if origin.kind == "ptr2":
             if not (MIN_AUX2_OFFSET <= w_disp <= MAX_AUX2_OFFSET):
                 return False
+        elif origin.kind == "ptr3":
+            if not (MIN_AUX3_OFFSET <= w_disp <= MAX_AUX3_OFFSET):
+                return False
         elif not (MIN_AUX_OFFSET <= w_disp <= MAX_AUX_OFFSET):
             return False
         if base_val.kind in ("this", "this_field") or origin.kind == "this_field" or (
             origin.kind == "ptr2" and origin.s == "this_field"
+        ) or (
+            origin.kind == "ptr3" and origin.s.startswith("this_field:")
         ):
             self.used_this = True
         if self.unconsumed_derefs:
-            return False
+            # Materialize any non-vptr (disp != 0) lazy derefs before writing so read-before-write order is exact;
+            # reject if writing offset 0 while a disp==0 vptr deref is still unconsumed.
+            for did in list(self.unconsumed_derefs):
+                dk, _, dd = self.deref_table[did]
+                if dd == 0 and w_disp == 0:
+                    return False
+                if dd != 0:
+                    self.materialize_val(SymVal(dk, did))
+            if w_disp == 0 and any(self.deref_table[d][2] == 0 for d in self.unconsumed_derefs):
+                return False
         if size == 4:
             new_w = sval
         else:
@@ -775,6 +827,14 @@ class _SymState:
                 return SymVal("const", a.bit_length() - 1)
             if binop == "bsf" and a != 0:
                 return SymVal("const", (a & -a).bit_length() - 1)
+            if binop == "fchs":
+                return SymVal("const", u32(a ^ 0x80000000))
+            if binop == "fabs":
+                return SymVal("const", u32(a & 0x7FFFFFFF))
+            if binop in ("f32_to_f64_lo", "f32_to_f64_hi"):
+                f_val = struct.unpack("<f", struct.pack("<I", a))[0]
+                d_lo, d_hi = struct.unpack("<II", struct.pack("<d", f_val))
+                return SymVal("const", d_lo if binop == "f32_to_f64_lo" else d_hi)
         if lhs.kind in ("this", "this_field"):
             self.used_this = True
         if rhs is not None and rhs.kind in ("this", "this_field"):
@@ -792,8 +852,8 @@ class _SymState:
             if ptr_info is not None:
                 orig_base, p_orig, cur_off = ptr_info
                 new_off = cur_off + delta
-                lo_lim = MIN_AUX2_OFFSET if p_orig.kind == "ptr2" else MIN_AUX_OFFSET
-                hi_lim = MAX_AUX2_OFFSET if p_orig.kind == "ptr2" else MAX_AUX_OFFSET
+                lo_lim = MIN_AUX3_OFFSET if p_orig.kind == "ptr3" else (MIN_AUX2_OFFSET if p_orig.kind == "ptr2" else MIN_AUX_OFFSET)
+                hi_lim = MAX_AUX3_OFFSET if p_orig.kind == "ptr3" else (MAX_AUX2_OFFSET if p_orig.kind == "ptr2" else MAX_AUX_OFFSET)
                 if lo_lim <= new_off <= hi_lim:
                     self.ptr_offsets[tid] = (orig_base, new_off)
         return SymVal("tmp", tid)
@@ -1097,7 +1157,22 @@ def _eval_mem_addr(
 
 
 def _eval_const_cond(cond: SymCond) -> bool | None:
-    """If `cond` depends only on constants, evaluate it statically."""
+    """If `cond` depends only on constants (or two `this` offsets), evaluate it statically."""
+    if cond.lhs.kind == "this" and cond.rhs is not None and cond.rhs.kind == "this":
+        a, b = cond.lhs.a, cond.rhs.a
+        if cond.kind == "eq":
+            return a == b
+        if cond.kind == "ne":
+            return a != b
+        if cond.kind in ("ult", "slt"):
+            return a < b
+        if cond.kind in ("ule", "sle"):
+            return a <= b
+        if cond.kind in ("ugt", "sgt"):
+            return a > b
+        if cond.kind in ("uge", "sge"):
+            return a >= b
+        return None
     if cond.lhs.kind != "const":
         return None
     a = u32(cond.lhs.a)
@@ -1174,12 +1249,24 @@ def _eval_cond(
                 return SymCond("sgt", a, 0, SymVal("const", 0))
             if jcc in ("jge", "jnl"):
                 return SymCond("sge", a, 0, SymVal("const", 0))
+            if jcc in ("jbe", "jna"):
+                return SymCond("is_zero", a)
+            if jcc in ("ja", "jnbe"):
+                return SymCond("is_nonzero", a)
+            if jcc in ("jb", "jc", "jnae"):
+                return SymCond("eq", SymVal("const", 0), 0, SymVal("const", 1))
+            if jcc in ("jae", "jnb", "jnc"):
+                return SymCond("eq", SymVal("const", 0), 0, SymVal("const", 0))
         # test val, const_mask
         if is_valid_value_for_emit(a) and b.kind == "const" and b.a != 0:
-            if jcc in ("je", "jz"):
+            if jcc in ("je", "jz", "jbe", "jna"):
                 return SymCond("bit_zero", a, b.a)
-            if jcc in ("jne", "jnz"):
+            if jcc in ("jne", "jnz", "ja", "jnbe"):
                 return SymCond("bit_nonzero", a, b.a)
+            if jcc in ("jb", "jc", "jnae"):
+                return SymCond("eq", SymVal("const", 0), 0, SymVal("const", 1))
+            if jcc in ("jae", "jnb", "jnc"):
+                return SymCond("eq", SymVal("const", 0), 0, SymVal("const", 0))
     elif op == "cmp":
         if is_valid_value_for_emit(a) and is_valid_value_for_emit(b):
             if b.kind == "const" and b.a == 0:
@@ -1270,6 +1357,28 @@ def _peek_post_call_cleanup(
                 and nxt.operands[1].type == X86_OP_IMM
             ):
                 k = nxt.operands[1].imm
+                # Check if this `add esp, k` is immediately followed by epilogue pops + ret:
+                # disambiguates combined `add esp, frame + args` (cdecl) vs `add esp, frame` (stdcall).
+                ep_pops = 0
+                hits_ret = False
+                for j2 in range(j + 1, min(len(insns), j + 12)):
+                    m2 = insns[j2].mnemonic
+                    if m2 == "pop":
+                        ep_pops += 1
+                        continue
+                    if m2 in ("ret", "retn"):
+                        hits_ret = True
+                        break
+                    if m2 in ("mov", "xor", "lea", "fld", "fstp", "movss", "setne", "sete", "movzx", "or", "and"):
+                        # epilogue return-value / cleanup instructions that don't touch esp
+                        if not (insns[j2].operands and insns[j2].operands[0].type == X86_OP_REG and insns[j2].operands[0].reg == X86_REG_ESP):
+                            continue
+                    break
+                if hits_ret:
+                    if state.sp - extra_pushed + k + ep_pops * 4 == 0:
+                        return (argc, 0)
+                    if extra_pushed == 0 and state.sp + k + ep_pops * 4 + pushed_bytes == 0:
+                        return (argc, pushed_bytes)
                 if (
                     k == pushed_bytes + extra_pushed
                     or k == state.pending_cdecl_bytes + pushed_bytes + extra_pushed
@@ -1359,7 +1468,7 @@ def _read_operand_val(
         if op.reg in REG8_PARENT:
             pname = REG8_PARENT[op.reg]
             parent = state.regs[pname]
-            if parent.kind == "deref1":
+            if parent.kind in ("deref1", "deref2"):
                 parent = state.materialize_val(parent, reg_hint=pname)
             if is_valid_value_for_emit(parent):
                 return state.emit_tmp("sext8", parent) if signed_sub else state.emit_tmp("and", parent, SymVal("const", 0xFF))
@@ -1370,7 +1479,7 @@ def _read_operand_val(
         if op.reg in REG16_PARENT:
             pname = REG16_PARENT[op.reg]
             parent = state.regs[pname]
-            if parent.kind == "deref1":
+            if parent.kind in ("deref1", "deref2"):
                 parent = state.materialize_val(parent, reg_hint=pname)
             if is_valid_value_for_emit(parent):
                 return state.emit_tmp("sext16", parent) if signed_sub else state.emit_tmp("and", parent, SymVal("const", 0xFFFF))
@@ -1438,10 +1547,30 @@ def _read_operand_val(
                         orig_base, _origin = state.vptr_loads[base_val.a]
                         return state.add_deref("deref2", orig_base, disp)
                 # General 1-level / 2-level pointer dereference (arg / this_field / global / call_ret / ptr2 / ptr+off)
+                if base_val.kind == "deref1":
+                    base_val = state.materialize_val(base_val, reg_hint=REG32_NAME[base_reg])
                 ptr_info = state.resolve_ptr_origin(base_val)
                 if ptr_info is not None:
                     p_base, p_orig, p_off = ptr_info
                     return state.read_ptr_sub(p_base, p_orig, p_off + disp, op.size, signed=signed_sub)
+        elif (
+            op.size == 4
+            and op.mem.base in REG32_NAME
+            and op.mem.base != X86_REG_ESP
+            and op.mem.index in REG32_NAME
+            and op.mem.index != X86_REG_ESP
+        ):
+            iv = state.regs[REG32_NAME[op.mem.index]]
+            if iv.kind == "loop_var" and int(op.mem.scale) in (1, 2, 4, 8):
+                base_val = state.regs[REG32_NAME[op.mem.base]]
+                if base_val.kind in ("deref1", "deref2"):
+                    base_val = state.materialize_val(base_val, reg_hint=REG32_NAME[op.mem.base])
+                ptr_info = state.resolve_ptr_origin(base_val)
+                if ptr_info is not None:
+                    p_base, p_orig, p_off = ptr_info
+                    return state.read_ptr_sub(
+                        p_base, p_orig, p_off + s32(op.mem.disp), 4, idx_val=iv, idx_scale=int(op.mem.scale)
+                    )
     return None
 
 
@@ -1452,6 +1581,8 @@ def _resolve_vcall_origin(state: _SymState, val: SymVal, *, allow_arg_or_ret: bo
     for _ in range(8):
         if cur.kind in allowed:
             return cur
+        if allow_arg_or_ret and cur.kind == "loop_var" and cur.a in state.loop_ptr_origins:
+            return state.loop_ptr_origins[cur.a]
         if allow_arg_or_ret and cur.kind == "tmp" and cur.a in state.ptr_loads:
             return state.ptr_loads[cur.a]
         if cur.kind == "snap" and cur.a in state.snap_origins:
@@ -1511,6 +1642,7 @@ def _resolve_indirect_target(
     if op.type == X86_OP_REG and op.reg in REG32_NAME and op.reg != X86_REG_ESP:
         rv = state.regs[REG32_NAME[op.reg]]
         if rv.kind == "global" and rv.b == 4 and (rv.a % 4) == 0:
+            state.globals_read.discard(rv.a)
             return ("iat", rv.a, 0, None)
         if rv.kind == "deref1" and rv.a in state.deref_table:
             _, base_val, disp = state.deref_table[rv.a]
@@ -1546,6 +1678,10 @@ def _exec_path(
     readable_ranges: list[tuple[int, int]],
     branch_budget: int,
     nodes_budget: list[int] | None = None,
+    *,
+    back_edges: dict[int, int] | None = None,
+    stop_at_idx: int | None = None,
+    in_loop: bool = False,
 ) -> dict[str, Any] | None:
     """Symbolically execute from `start_idx` to termination (`ret` or tail `jmp`)."""
     if nodes_budget is None:
@@ -1553,23 +1689,348 @@ def _exec_path(
     nodes_budget[0] -= 1
     if nodes_budget[0] < 0:
         return None
+    if back_edges is None:
+        raw_be: dict[int, list[int]] = {}
+        for i_bt, ins_bt in enumerate(insns):
+            if ins_bt.mnemonic.startswith("j") and len(ins_bt.operands) == 1 and ins_bt.operands[0].type == X86_OP_IMM:
+                t_bt = ins_bt.operands[0].imm
+                if t_bt in addr_to_idx and addr_to_idx[t_bt] <= i_bt:
+                    raw_be.setdefault(addr_to_idx[t_bt], []).append(i_bt)
+        back_edges = {hdr: latches[0] for hdr, latches in raw_be.items() if len(latches) == 1}
     idx = start_idx
     steps_budget = MAX_INSNS * 4 + 32
     loop_budget = 40
+    tried_headers: set[int] = set()
     while idx < len(insns) and steps_budget > 0:
         steps_budget -= 1
+        if stop_at_idx is None and not in_loop and idx in back_edges and idx not in tried_headers:
+            tried_headers.add(idx)
+            latch_idx = back_edges[idx]
+            entry_state = state.clone()
+            trial_res = _exec_path(
+                insns, addr_to_idx, idx, entry_state.clone(),
+                tstart, tend, func_va, writable_ranges, readable_ranges,
+                min(branch_budget, 8), nodes_budget,
+                back_edges=back_edges, stop_at_idx=latch_idx, in_loop=True,
+            )
+            if trial_res is not None:
+                # Pick first latch leaf to detect induction register & loop pattern
+                first_latch: dict[str, Any] | None = None
+                cur_n = trial_res
+                while cur_n is not None:
+                    if cur_n["kind"] == "loop_latch":
+                        first_latch = cur_n
+                        break
+                    cur_n = cur_n.get("fall") or cur_n.get("taken")
+                if first_latch is not None:
+                    t_state: _SymState = first_latch["end_state"]
+                    t_cond = SymCond.from_dict(first_latch["back_cond"])
+                    if _eval_const_cond(t_cond) is None and t_state.sp == entry_state.sp:
+                        lifted_spec: tuple[str, str, SymVal, dict[str, Any]] | None = None
+                        for cand_reg in ("esi", "edi", "ebx", "ebp", "eax", "ecx", "edx"):
+                            ev = entry_state.regs[cand_reg]
+                            cv = t_state.regs[cand_reg]
+                            if ev == cv or not is_valid_value_for_emit(ev) or not is_valid_value_for_emit(cv):
+                                continue
+                            prod_st = None
+                            if cv.kind == "tmp":
+                                for st_p in reversed(t_state.steps):
+                                    if st_p.get("id") == cv.a:
+                                        prod_st = st_p
+                                        break
+                            if prod_st is None:
+                                # Handle constant-folded count-up step `ev = const 0`, `add r, step` -> `cv = const step`!
+                                if ev.kind == "const" and cv.kind == "const" and 0 <= ev.a <= 16:
+                                    step_c = s32(cv.a - ev.a)
+                                    if step_c in (1, 2, 4, 8, 12, 16):
+                                        nk_c, nr_c = t_cond.kind, t_cond.rhs
+                                        if t_cond.lhs == cv:
+                                            pass
+                                        elif t_cond.rhs == cv:
+                                            fm_c = {"ne": "ne", "eq": "eq", "ult": "ugt", "ule": "uge", "ugt": "ult", "uge": "ule", "slt": "sgt", "sle": "sge", "sgt": "slt", "sge": "sle"}
+                                            nk_c = fm_c.get(t_cond.kind, "")
+                                            nr_c = t_cond.lhs
+                                        else:
+                                            nk_c = ""
+                                        if nk_c in ("ult", "ule", "slt", "sle", "ne") and nr_c is not None and nr_c.kind in ("this_field", "arg", "global"):
+                                            lifted_spec = (cand_reg, "counted", ev, {"stride": step_c, "bound": nr_c, "dir": "up"})
+                                            break
+                                continue
+                            # Pattern 1: Linked-list chase `r = *(r + next_off); while (r != 0)` or sentinel `while (r != this + s_off)`
+                            if prod_st["op"] == "ptr_read" and prod_st.get("idx") is None and SymVal.from_dict(prod_st["base"]) == ev:
+                                sent_off: int | None = None
+                                is_ll_cond = False
+                                if t_cond.kind == "is_nonzero" and t_cond.lhs == cv:
+                                    is_ll_cond = True
+                                elif t_cond.kind == "ne" and t_cond.lhs == cv and t_cond.rhs is not None and t_cond.rhs.kind == "this":
+                                    is_ll_cond = True
+                                    sent_off = t_cond.rhs.a
+                                elif t_cond.kind == "ne" and t_cond.rhs == cv and t_cond.lhs.kind == "this":
+                                    is_ll_cond = True
+                                    sent_off = t_cond.lhs.a
+                                if is_ll_cond:
+                                    p_info = entry_state.resolve_ptr_origin(ev)
+                                    if p_info is not None and p_info[2] == 0 and p_info[1].kind in ("this_field", "global", "arg", "call_ret"):
+                                        next_off = int(prod_st["disp"])
+                                        if MIN_AUX_OFFSET <= next_off <= MAX_AUX_OFFSET:
+                                            if sent_off is None:
+                                                lifted_spec = (cand_reg, "linked_list", ev, {"next_off": next_off, "ptr_origin": p_info[1]})
+                                                break
+                                            if p_info[1].kind == "this_field" and 0 <= sent_off <= MAX_MUT_OFFSET:
+                                                lifted_spec = (
+                                                    cand_reg, "linked_list", ev,
+                                                    {"next_off": next_off, "ptr_origin": p_info[1], "sentinel_off": sent_off},
+                                                )
+                                                break
+                            # Pattern 2 & 3: Additive/subtractive step `r = r +/- k`
+                            if prod_st["op"] == "tmp" and prod_st["binop"] in ("add", "sub"):
+                                plhs = SymVal.from_dict(prod_st["lhs"])
+                                prhs = SymVal.from_dict(prod_st["rhs"])
+                                if plhs == ev and prhs.kind == "const":
+                                    step = s32(prhs.a) if prod_st["binop"] == "add" else -s32(prhs.a)
+                                    norm_kind = t_cond.kind
+                                    norm_rhs = t_cond.rhs
+                                    if t_cond.lhs == cv:
+                                        pass
+                                    elif t_cond.rhs == cv:
+                                        flip_map = {
+                                            "ne": "ne", "eq": "eq",
+                                            "ult": "ugt", "ule": "uge", "ugt": "ult", "uge": "ule",
+                                            "slt": "sgt", "sle": "sge", "sgt": "slt", "sge": "sle",
+                                        }
+                                        if t_cond.kind in flip_map:
+                                            norm_kind = flip_map[t_cond.kind]
+                                            norm_rhs = t_cond.lhs
+                                        else:
+                                            norm_kind = ""
+                                    else:
+                                        norm_kind = ""
+
+                                    def _match_vec_size_bound(bv: SymVal) -> tuple[SymVal, SymVal, int] | None:
+                                        if bv.kind != "tmp":
+                                            return None
+                                        sh_st = None
+                                        for s_k in reversed(entry_state.steps):
+                                            if s_k.get("id") == bv.a:
+                                                sh_st = s_k
+                                                break
+                                        if sh_st is None or sh_st.get("op") != "tmp" or sh_st.get("binop") not in ("sar", "shr"):
+                                            return None
+                                        sh_rhs = SymVal.from_dict(sh_st["rhs"])
+                                        if sh_rhs.kind != "const" or not (1 <= sh_rhs.a <= 8):
+                                            return None
+                                        sh_lhs = SymVal.from_dict(sh_st["lhs"])
+                                        if sh_lhs.kind != "tmp":
+                                            return None
+                                        sub_st = None
+                                        for s_k in reversed(entry_state.steps):
+                                            if s_k.get("id") == sh_lhs.a:
+                                                sub_st = s_k
+                                                break
+                                        if sub_st is None or sub_st.get("op") != "tmp" or sub_st.get("binop") != "sub":
+                                            return None
+                                        end_v = SymVal.from_dict(sub_st["lhs"])
+                                        beg_v = SymVal.from_dict(sub_st["rhs"])
+                                        if (
+                                            end_v.kind in ("this_field", "arg", "global")
+                                            and beg_v.kind in ("this_field", "arg", "global")
+                                            and end_v != beg_v
+                                        ):
+                                            return (beg_v, end_v, 1 << sh_rhs.a)
+                                        return None
+
+                                    if (
+                                        (4 <= step <= 512 and (step % 4) == 0)
+                                        and ev.kind in ("this_field", "arg", "global")
+                                        and norm_kind in ("ne", "ult", "ule", "slt", "sle")
+                                        and norm_rhs is not None
+                                        and norm_rhs.kind in ("this_field", "arg", "global")
+                                        and norm_rhs != ev
+                                    ):
+                                        lifted_spec = (cand_reg, "ptr_range", ev, {"stride": step, "bound": norm_rhs, "ptr_origin": ev})
+                                        break
+                                    if (
+                                        step in (1, 2, 4, 8, 12, 16)
+                                        and ev.kind == "const"
+                                        and 0 <= ev.a <= 16
+                                        and norm_kind in ("ult", "ule", "slt", "sle", "ne")
+                                        and norm_rhs is not None
+                                    ):
+                                        if norm_rhs.kind in ("this_field", "arg", "global"):
+                                            lifted_spec = (cand_reg, "counted", ev, {"stride": step, "bound": norm_rhs, "dir": "up"})
+                                            break
+                                        vec_b = _match_vec_size_bound(norm_rhs)
+                                        if vec_b is not None and step == 1:
+                                            beg_v, end_v, elem_sz = vec_b
+                                            lifted_spec = (cand_reg, "ptr_range", ev, {"stride": elem_sz, "bound": end_v, "ptr_origin": beg_v})
+                                            break
+                                    if (
+                                        step == -1
+                                        and ev.kind in ("this_field", "arg", "global")
+                                        and (
+                                            (norm_kind == "is_nonzero")
+                                            or (norm_kind in ("ne", "sgt", "sge") and norm_rhs == SymVal("const", 0))
+                                        )
+                                    ):
+                                        lifted_spec = (cand_reg, "counted", ev, {"stride": 1, "bound": ev, "dir": "down"})
+                                        break
+                                    if (
+                                        step == -1
+                                        and ev.kind == "tmp"
+                                        and (
+                                            (norm_kind == "is_nonzero")
+                                            or (norm_kind in ("ne", "sgt", "sge") and norm_rhs == SymVal("const", 0))
+                                            or (t_cond.kind == "bit_zero" and t_cond.lhs == cv and t_cond.mask == 0x80000000)
+                                        )
+                                    ):
+                                        for s_k in reversed(entry_state.steps):
+                                            if s_k.get("id") == ev.a and s_k.get("op") == "tmp" and s_k.get("binop") in ("sub", "add"):
+                                                sl = SymVal.from_dict(s_k["lhs"])
+                                                sr = SymVal.from_dict(s_k["rhs"])
+                                                d_init = -s32(sr.a) if s_k["binop"] == "sub" else s32(sr.a)
+                                                if sr.kind == "const" and d_init == -1 and sl.kind in ("this_field", "arg", "global"):
+                                                    lifted_spec = (cand_reg, "counted", ev, {"stride": 1, "bound": sl, "dir": "down"})
+                                                    break
+                                        if lifted_spec is not None:
+                                            break
+                        if lifted_spec is not None:
+                            ind_reg, lp_kind, init_val, lp_meta = lifted_spec
+                            loop_id = entry_state.next_loop_id
+                            loop_var = SymVal("loop_var", loop_id)
+                            lstate = entry_state.clone()
+                            lstate.steps = []
+                            lstate.next_loop_id = loop_id + 1
+                            lstate.regs[ind_reg] = loop_var
+                            for r_mod in ("eax", "ecx", "edx", "ebx", "esi", "edi", "ebp"):
+                                if r_mod != ind_reg and t_state.regs[r_mod] != entry_state.regs[r_mod]:
+                                    lstate.regs[r_mod] = VAL_UNKNOWN
+                                    lstate.reg8_lo.pop(r_mod, None)
+                                    lstate.reg16_lo.pop(r_mod, None)
+                            if lp_kind in ("linked_list", "ptr_range") and "ptr_origin" in lp_meta and init_val.kind != "const":
+                                lstate.loop_ptr_origins[loop_id] = lp_meta["ptr_origin"]
+                            body_res = _exec_path(
+                                insns, addr_to_idx, idx, lstate,
+                                tstart, tend, func_va, writable_ranges, readable_ranges,
+                                min(branch_budget, 4), nodes_budget,
+                                back_edges=back_edges, stop_at_idx=latch_idx, in_loop=True,
+                            )
+                            if body_res is not None:
+                                latch_states: list[_SymState] = []
+
+                                def _finalize_loop_body(node: dict[str, Any]) -> dict[str, Any] | None:
+                                    if node["kind"] == "loop_latch":
+                                        es: _SymState = node["end_state"]
+                                        if es.sp != entry_state.sp or es.unconsumed_derefs:
+                                            return None
+                                        nv = es.regs[ind_reg]
+                                        if not is_valid_value_for_emit(nv):
+                                            return None
+                                        for r_cs in CALLEE_SAVED_REGS:
+                                            if r_cs != ind_reg and es.regs[r_cs] != entry_state.regs[r_cs]:
+                                                if entry_state.regs[r_cs] != SymVal("saved", s=r_cs):
+                                                    return None
+                                        latch_states.append(es)
+                                        return {
+                                            "kind": "loop_latch",
+                                            "steps": node["steps"],
+                                            "next_val": nv.to_dict(),
+                                            "back_cond": node["back_cond"],
+                                        }
+                                    if node["kind"] == "loop_branch":
+                                        tk = _finalize_loop_body(node["taken"])
+                                        fl = _finalize_loop_body(node["fall"])
+                                        if tk is None or fl is None:
+                                            return None
+                                        return {
+                                            "kind": "loop_branch",
+                                            "prefix_steps": node["prefix_steps"],
+                                            "cond": node["cond"],
+                                            "taken": tk,
+                                            "fall": fl,
+                                        }
+                                    return None
+
+                                clean_body = _finalize_loop_body(body_res)
+                                if clean_body is not None and latch_states:
+                                    if lp_kind == "linked_list":
+                                        all_noffs: set[int] = {int(lp_meta["next_off"])}
+                                        ll_valid = True
+                                        for es in latch_states:
+                                            nv_l = es.regs[ind_reg]
+                                            if nv_l.kind == "tmp":
+                                                found_pr = False
+                                                for st_p in reversed(es.steps):
+                                                    if st_p.get("id") == nv_l.a and st_p.get("op") == "ptr_read" and st_p.get("idx") is None:
+                                                        all_noffs.add(int(st_p["disp"]))
+                                                        found_pr = True
+                                                        break
+                                                if not found_pr:
+                                                    ll_valid = False
+                                                    break
+                                        if not ll_valid:
+                                            continue
+                                        lp_meta["next_offs"] = sorted(all_noffs)
+                                    meta_json: dict[str, Any] = {}
+                                    for mk, mv in lp_meta.items():
+                                        meta_json[mk] = mv.to_dict() if isinstance(mv, SymVal) else mv
+                                    loop_step = {
+                                        "op": "loop_do_while",
+                                        "loop_id": loop_id,
+                                        "loop_kind": lp_kind,
+                                        "init_val": init_val.to_dict(),
+                                        "body": clean_body,
+                                        "meta": meta_json,
+                                    }
+                                    post = entry_state.clone()
+                                    post.steps.append(loop_step)
+                                    post.next_loop_id = loop_id + 1
+                                    post.next_tmp_id = max(es.next_tmp_id for es in latch_states)
+                                    post.next_snap_id = max(es.next_snap_id for es in latch_states)
+                                    post.call_count = max(es.call_count for es in latch_states)
+                                    post.max_arg_index = max([post.max_arg_index] + [es.max_arg_index for es in latch_states])
+                                    post.used_this = post.used_this or any(es.used_this for es in latch_states)
+                                    post.mutates_this = post.mutates_this or any(es.mutates_this for es in latch_states)
+                                    post.has_xadd = post.has_xadd or any(es.has_xadd for es in latch_states)
+                                    post.has_sse_float = post.has_sse_float or any(es.has_sse_float for es in latch_states)
+                                    post.has_seh = post.has_seh or any(es.has_seh for es in latch_states)
+                                    post.has_structured_loop = True
+                                    for es in latch_states:
+                                        post.globals_read |= es.globals_read
+                                    post.regs[ind_reg] = loop_var
+                                    for r_scr in ("eax", "ecx", "edx", "ebx", "esi", "edi", "ebp"):
+                                        if r_scr != ind_reg and any(es.regs[r_scr] != entry_state.regs[r_scr] for es in latch_states):
+                                            post.regs[r_scr] = VAL_UNKNOWN
+                                            post.reg8_lo.pop(r_scr, None)
+                                            post.reg16_lo.pop(r_scr, None)
+                                            if r_scr == "eax":
+                                                post.eax_width = 0
+                                    post.flags = None
+                                    post.flags_res = None
+                                    post.cf_cond = None
+                                    post.of_cond = None
+                                    state = post
+                                    idx = latch_idx + 1
+                                    continue
         ins = insns[idx]
         mnem = ins.mnemonic
         ops = ins.operands
 
         # --- Terminator: ret / retn ---
         if mnem in ("ret", "retn"):
+            if stop_at_idx is not None:
+                return None
             ret_imm = 0
             if len(ops) == 1 and ops[0].type == X86_OP_IMM:
                 ret_imm = ops[0].imm
             if state.regs["eax"].kind in ("deref1", "deref2"):
                 state.materialize_val(state.regs["eax"], reg_hint="eax")
-            if state.sp != 0 or state.fpu_stack or state.unconsumed_derefs or state.fs0 != SymVal("const", 0):
+            if (
+                state.sp != 0
+                or len(state.fpu_stack) > 1
+                or (len(state.fpu_stack) == 1 and not isinstance(state.fpu_stack[0], SymVal))
+                or state.unconsumed_derefs
+                or state.fs0 != SymVal("const", 0)
+            ):
                 return None
             for r in CALLEE_SAVED_REGS:
                 if state.regs[r] != SymVal("saved", s=r):
@@ -1586,6 +2047,7 @@ def _exec_path(
                 "has_sse_float": state.has_sse_float,
                 "has_seh": state.has_seh,
                 "unrolled_loops": state.unrolled_loops,
+                "has_structured_loop": state.has_structured_loop,
                 "max_arg_index": max(state.max_arg_index, (ret_imm // 4) - 1),
                 "call_count": state.call_count,
                 "globals_read": sorted(state.globals_read),
@@ -1611,7 +2073,7 @@ def _exec_path(
                 # External direct tail-call!
                 if not (tstart <= tgt < tend) or tgt == func_va:
                     return None
-                if state.regs["ecx"].kind == "deref1":
+                if state.regs["ecx"].kind in ("deref1", "deref2"):
                     state.materialize_val(state.regs["ecx"], reg_hint="ecx")
                 if state.sp != 0 or state.fpu_stack or state.unconsumed_derefs or state.mutated_arg_slots or state.fs0 != SymVal("const", 0):
                     return None
@@ -1647,7 +2109,7 @@ def _exec_path(
                 resolved = _resolve_indirect_target(state, ops[0], writable_ranges, readable_ranges)
                 if resolved is None:
                     return None
-                if state.regs["ecx"].kind == "deref1":
+                if state.regs["ecx"].kind in ("deref1", "deref2"):
                     state.materialize_val(state.regs["ecx"], reg_hint="ecx")
                 if state.unconsumed_derefs:
                     return None
@@ -1744,6 +2206,17 @@ def _exec_path(
             cond = _eval_cond(state.flags, mnem, state.flags_res, state.of_cond, state.cf_cond)
             if cond is None:
                 return None
+            if stop_at_idx is not None and idx == stop_at_idx:
+                if tgt_idx > idx:
+                    return None
+                return {
+                    "kind": "loop_latch",
+                    "steps": state.steps,
+                    "back_cond": cond.to_dict(),
+                    "end_state": state,
+                }
+            if stop_at_idx is not None and tgt_idx > stop_at_idx:
+                return None
             const_dir = _eval_const_cond(cond)
             if const_dir is not None:
                 if const_dir:
@@ -1771,13 +2244,23 @@ def _exec_path(
             taken_res = _exec_path(
                 insns, addr_to_idx, addr_to_idx[tgt], taken_state,
                 tstart, tend, func_va, writable_ranges, readable_ranges, branch_budget - 1, nodes_budget,
+                back_edges=back_edges, stop_at_idx=stop_at_idx, in_loop=in_loop,
             )
             fall_res = _exec_path(
                 insns, addr_to_idx, idx + 1, fall_state,
                 tstart, tend, func_va, writable_ranges, readable_ranges, branch_budget - 1, nodes_budget,
+                back_edges=back_edges, stop_at_idx=stop_at_idx, in_loop=in_loop,
             )
             if taken_res is None or fall_res is None:
                 return None
+            if stop_at_idx is not None:
+                return {
+                    "kind": "loop_branch",
+                    "prefix_steps": prefix_steps,
+                    "cond": cond.to_dict(),
+                    "taken": taken_res,
+                    "fall": fall_res,
+                }
             if taken_res["ret_cleanup"] != fall_res["ret_cleanup"]:
                 # Reconcile tail-jmp branch with `ret N` sibling branch: the tail-called callee
                 # inherits the caller's stdcall cleanup `N` and receives `arg0..arg_{N/4-1}`.
@@ -1818,6 +2301,7 @@ def _exec_path(
                 "has_sse_float": state.has_sse_float or taken_res.get("has_sse_float", False) or fall_res.get("has_sse_float", False),
                 "has_seh": state.has_seh or taken_res.get("has_seh", False) or fall_res.get("has_seh", False),
                 "unrolled_loops": state.unrolled_loops + max(taken_res.get("unrolled_loops", 0), fall_res.get("unrolled_loops", 0)),
+                "has_structured_loop": state.has_structured_loop or taken_res.get("has_structured_loop", False) or fall_res.get("has_structured_loop", False),
                 "max_arg_index": max(state.max_arg_index, taken_res["max_arg_index"], fall_res["max_arg_index"]),
                 "call_count": max(taken_res["call_count"], fall_res["call_count"]),
                 "globals_read": sorted(
@@ -1839,7 +2323,7 @@ def _exec_path(
             args: list[SymVal] = []
             for a_i in range(argc):
                 av = state.read_stack(state.sp + 4 * a_i)
-                if av.kind == "deref1":
+                if av.kind in ("deref1", "deref2"):
                     av = state.materialize_val(av)
                 if not is_valid_value_for_emit(av):
                     return None
@@ -1847,7 +2331,7 @@ def _exec_path(
                     state.used_this = True
                 args.append(av)
             if ops[0].type == X86_OP_IMM:
-                if state.regs["ecx"].kind == "deref1":
+                if state.regs["ecx"].kind in ("deref1", "deref2"):
                     state.materialize_val(state.regs["ecx"], reg_hint="ecx")
                 this_val = state.regs["ecx"]
                 if not is_valid_value_for_emit(this_val):
@@ -1871,7 +2355,7 @@ def _exec_path(
                 resolved = _resolve_indirect_target(state, ops[0], writable_ranges, readable_ranges)
                 if resolved is None:
                     return None
-                if state.regs["ecx"].kind == "deref1":
+                if state.regs["ecx"].kind in ("deref1", "deref2"):
                     state.materialize_val(state.regs["ecx"], reg_hint="ecx")
                 this_val = state.regs["ecx"]
                 if not is_valid_value_for_emit(this_val):
@@ -2201,6 +2685,8 @@ def _exec_path(
                 bd = _resolve_mem_base_disp(state, dst.mem)
                 if bd is not None and bd[0] in REG32_NAME and bd[0] != X86_REG_ESP:
                     base_val = state.regs[REG32_NAME[bd[0]]]
+                    if base_val.kind in ("deref1", "deref2"):
+                        base_val = state.materialize_val(base_val, reg_hint=REG32_NAME[bd[0]])
                     ptr_info = state.resolve_ptr_origin(base_val)
                     if ptr_info is not None:
                         p_base, p_orig, p_off = ptr_info
@@ -2253,7 +2739,7 @@ def _exec_path(
             if dst.type == X86_OP_REG and dst.reg in REG32_NAME and dst.reg != X86_REG_ESP:
                 rname = REG32_NAME[dst.reg]
                 cur = state.regs[rname]
-                if cur.kind == "deref1":
+                if cur.kind in ("deref1", "deref2"):
                     cur = state.materialize_val(cur, reg_hint=rname)
                 if src.type == X86_OP_IMM:
                     imm = s32(src.imm) if mnem == "add" else -s32(src.imm)
@@ -2375,7 +2861,7 @@ def _exec_path(
             if dst.type == X86_OP_REG and dst.reg in REG32_NAME and dst.reg != X86_REG_ESP:
                 rname = REG32_NAME[dst.reg]
                 cur = state.regs[rname]
-                if cur.kind == "deref1":
+                if cur.kind in ("deref1", "deref2"):
                     cur = state.materialize_val(cur, reg_hint=rname)
                 rhs = _read_operand_val(state, src, writable_ranges, readable_ranges)
                 # `or reg, 0xffffffff` -> 0xFFFFFFFF and `and reg, 0` -> 0 even if `cur` is unknown!
@@ -2473,7 +2959,7 @@ def _exec_path(
             if amt_val is not None and dst.type == X86_OP_REG and dst.reg in REG32_NAME and dst.reg != X86_REG_ESP:
                 rname = REG32_NAME[dst.reg]
                 cur = state.regs[rname]
-                if cur.kind == "deref1":
+                if cur.kind in ("deref1", "deref2"):
                     cur = state.materialize_val(cur, reg_hint=rname)
                 if is_valid_value_for_emit(cur):
                     state.set_reg(rname, state.emit_tmp(mnem, cur, amt_val))
@@ -2551,7 +3037,7 @@ def _exec_path(
             if dst.type == X86_OP_REG and dst.reg in REG32_NAME and dst.reg != X86_REG_ESP:
                 rname = REG32_NAME[dst.reg]
                 cur = state.regs[rname]
-                if cur.kind == "deref1":
+                if cur.kind in ("deref1", "deref2"):
                     cur = state.materialize_val(cur, reg_hint=rname)
                 if is_valid_value_for_emit(cur):
                     if mnem == "inc":
@@ -2730,7 +3216,7 @@ def _exec_path(
             if dst.type == X86_OP_REG and dst.reg in REG32_NAME and dst.reg != X86_REG_ESP:
                 rname = REG32_NAME[dst.reg]
                 cur = state.regs[rname]
-                if cur.kind == "deref1":
+                if cur.kind in ("deref1", "deref2"):
                     cur = state.materialize_val(cur, reg_hint=rname)
                 sval = _read_operand_val(state, src, writable_ranges, readable_ranges)
                 cond = _eval_cond(state.flags, CMOVCC_TO_JCC[mnem], state.flags_res, state.of_cond, state.cf_cond)
@@ -2769,7 +3255,7 @@ def _exec_path(
             if op0.type == X86_OP_REG and op0.reg in REG32_NAME and op0.reg != X86_REG_ESP:
                 rname = REG32_NAME[op0.reg]
                 cur = state.regs[rname]
-                if cur.kind == "deref1":
+                if cur.kind in ("deref1", "deref2"):
                     cur = state.materialize_val(cur, reg_hint=rname)
                 if is_valid_value_for_emit(cur):
                     state.set_reg(rname, state.emit_tmp("bswap", cur))
@@ -2783,7 +3269,7 @@ def _exec_path(
             if dst.type == X86_OP_REG and dst.reg in REG32_NAME and dst.reg != X86_REG_ESP:
                 rname = REG32_NAME[dst.reg]
                 cur = state.regs[rname]
-                if cur.kind == "deref1":
+                if cur.kind in ("deref1", "deref2"):
                     cur = state.materialize_val(cur, reg_hint=rname)
                 rhs = _read_operand_val(state, src, writable_ranges, readable_ranges)
                 if rhs is not None and is_valid_value_for_emit(cur) and is_valid_value_for_emit(rhs):
@@ -3203,6 +3689,146 @@ def _exec_path(
                         continue
             return None
 
+        if mnem == "fld" and len(ops) == 1 and ops[0].type == X86_OP_REG and ops[0].reg in ST_REG_INDEX:
+            st_i = ST_REG_INDEX[ops[0].reg]
+            if len(state.fpu_stack) >= 8 or st_i >= len(state.fpu_stack):
+                return None
+            state.fpu_stack.append(state.fpu_stack[-1 - st_i])
+            idx += 1
+            continue
+
+        if mnem == "fxch":
+            st_i = 1
+            if len(ops) == 1 and ops[0].type == X86_OP_REG and ops[0].reg in ST_REG_INDEX:
+                st_i = ST_REG_INDEX[ops[0].reg]
+            elif len(ops) != 0:
+                return None
+            if st_i >= len(state.fpu_stack) or len(state.fpu_stack) < 2:
+                return None
+            state.fpu_stack[-1], state.fpu_stack[-1 - st_i] = state.fpu_stack[-1 - st_i], state.fpu_stack[-1]
+            idx += 1
+            continue
+
+        if mnem in ("fchs", "fabs") and len(ops) == 0:
+            if not state.fpu_stack or not isinstance(state.fpu_stack[-1], SymVal):
+                return None
+            top_v = state.fpu_stack[-1]
+            if not is_valid_value_for_emit(top_v):
+                return None
+            state.fpu_stack[-1] = state.emit_tmp(mnem, top_v)
+            state.has_sse_float = True
+            idx += 1
+            continue
+
+        if mnem == "fild" and len(ops) == 1 and ops[0].type == X86_OP_MEM and ops[0].size == 4:
+            if len(state.fpu_stack) >= 8:
+                return None
+            val = _read_operand_val(state, ops[0], writable_ranges, readable_ranges)
+            if val is None or not is_valid_value_for_emit(val):
+                return None
+            state.fpu_stack.append(state.emit_tmp("i2f", val))
+            state.has_sse_float = True
+            idx += 1
+            continue
+
+        if mnem in (
+            "fadd", "fsub", "fmul", "fdiv", "fsubr", "fdivr",
+            "faddp", "fsubp", "fmulp", "fdivp", "fsubrp", "fdivrp",
+        ):
+            is_pop = mnem.endswith("p")
+            base_fop = mnem[:-1] if is_pop else mnem
+            rev = base_fop.endswith("r")
+            f_binop = base_fop[:-1] if rev else base_fop  # fadd | fsub | fmul | fdiv
+            if len(ops) == 1 and ops[0].type == X86_OP_MEM and ops[0].size == 4 and not is_pop:
+                if not state.fpu_stack or not isinstance(state.fpu_stack[-1], SymVal):
+                    return None
+                lhs = state.fpu_stack[-1]
+                rhs = _read_operand_val(state, ops[0], writable_ranges, readable_ranges)
+                if rhs is None or not is_valid_value_for_emit(lhs) or not is_valid_value_for_emit(rhs):
+                    return None
+                if (lhs.kind == "tmp" and lhs.a in state.x87_arith_tmps) or (rhs.kind == "tmp" and rhs.a in state.x87_arith_tmps):
+                    return None
+                a_v, b_v = (rhs, lhs) if rev else (lhs, rhs)
+                res_f = state.emit_tmp(f_binop, a_v, b_v)
+                if res_f.kind == "tmp":
+                    state.x87_arith_tmps.add(res_f.a)
+                state.fpu_stack[-1] = res_f
+                state.has_sse_float = True
+                idx += 1
+                continue
+            if len(ops) == 0 and is_pop:
+                if len(state.fpu_stack) < 2:
+                    return None
+                st0, st1 = state.fpu_stack[-1], state.fpu_stack[-2]
+                if not isinstance(st0, SymVal) or not isinstance(st1, SymVal):
+                    return None
+                if not is_valid_value_for_emit(st0) or not is_valid_value_for_emit(st1):
+                    return None
+                if (st0.kind == "tmp" and st0.a in state.x87_arith_tmps) or (st1.kind == "tmp" and st1.a in state.x87_arith_tmps):
+                    return None
+                a_v, b_v = (st0, st1) if rev else (st1, st0)
+                res_f = state.emit_tmp(f_binop, a_v, b_v)
+                if res_f.kind == "tmp":
+                    state.x87_arith_tmps.add(res_f.a)
+                state.fpu_stack[-2] = res_f
+                state.fpu_stack.pop()
+                state.has_sse_float = True
+                idx += 1
+                continue
+            if len(ops) == 1 and ops[0].type == X86_OP_REG and ops[0].reg in ST_REG_INDEX:
+                st_i = ST_REG_INDEX[ops[0].reg]
+                if st_i >= len(state.fpu_stack) or len(state.fpu_stack) < 2:
+                    return None
+                st0, sti = state.fpu_stack[-1], state.fpu_stack[-1 - st_i]
+                if not isinstance(st0, SymVal) or not isinstance(sti, SymVal):
+                    return None
+                if not is_valid_value_for_emit(st0) or not is_valid_value_for_emit(sti):
+                    return None
+                if (st0.kind == "tmp" and st0.a in state.x87_arith_tmps) or (sti.kind == "tmp" and sti.a in state.x87_arith_tmps):
+                    return None
+                if is_pop:
+                    # faddp st(i) -> st(i) = st(i) op st(0); pop
+                    a_v, b_v = (st0, sti) if rev else (sti, st0)
+                    res_f = state.emit_tmp(f_binop, a_v, b_v)
+                    if res_f.kind == "tmp":
+                        state.x87_arith_tmps.add(res_f.a)
+                    state.fpu_stack[-1 - st_i] = res_f
+                    state.fpu_stack.pop()
+                else:
+                    # fadd st(i) -> st(0) = st(0) op st(i)
+                    a_v, b_v = (sti, st0) if rev else (st0, sti)
+                    res_f = state.emit_tmp(f_binop, a_v, b_v)
+                    if res_f.kind == "tmp":
+                        state.x87_arith_tmps.add(res_f.a)
+                    state.fpu_stack[-1] = res_f
+                state.has_sse_float = True
+                idx += 1
+                continue
+            if len(ops) == 2 and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG:
+                if ops[0].reg in ST_REG_INDEX and ops[1].reg in ST_REG_INDEX:
+                    d_i = ST_REG_INDEX[ops[0].reg]
+                    s_i = ST_REG_INDEX[ops[1].reg]
+                    if d_i >= len(state.fpu_stack) or s_i >= len(state.fpu_stack):
+                        return None
+                    dst_v, src_v = state.fpu_stack[-1 - d_i], state.fpu_stack[-1 - s_i]
+                    if not isinstance(dst_v, SymVal) or not isinstance(src_v, SymVal):
+                        return None
+                    if not is_valid_value_for_emit(dst_v) or not is_valid_value_for_emit(src_v):
+                        return None
+                    if (dst_v.kind == "tmp" and dst_v.a in state.x87_arith_tmps) or (src_v.kind == "tmp" and src_v.a in state.x87_arith_tmps):
+                        return None
+                    a_v, b_v = (src_v, dst_v) if rev else (dst_v, src_v)
+                    res_f = state.emit_tmp(f_binop, a_v, b_v)
+                    if res_f.kind == "tmp":
+                        state.x87_arith_tmps.add(res_f.a)
+                    state.fpu_stack[-1 - d_i] = res_f
+                    if is_pop:
+                        state.fpu_stack.pop()
+                    state.has_sse_float = True
+                    idx += 1
+                    continue
+            return None
+
         if mnem == "fld" and len(ops) == 1 and ops[0].type == X86_OP_MEM and ops[0].size in (4, 8):
             if len(state.fpu_stack) >= 8:
                 return None
@@ -3252,6 +3878,10 @@ def _exec_path(
                     w0, w1 = SymVal("const", 0x00000000), SymVal("const", 0x00000000)
                 elif raw_sv == SymVal("const", 0x3F800000):
                     w0, w1 = SymVal("const", 0x00000000), SymVal("const", 0x3FF00000)
+                elif isinstance(raw_sv, SymVal) and is_valid_value_for_emit(raw_sv):
+                    w0 = state.emit_tmp("f32_to_f64_lo", raw_sv)
+                    w1 = state.emit_tmp("f32_to_f64_hi", raw_sv)
+                    state.has_sse_float = True
                 else:
                     return None
                 loc = _eval_mem_addr(state, ops[0].mem, writable_ranges, readable_ranges)
@@ -3475,7 +4105,7 @@ def _exec_path(
                     if mem.base != X86_REG_INVALID:
                         if mem.base in REG32_NAME:
                             bv = state.regs[REG32_NAME[mem.base]]
-                            if bv.kind == "deref1":
+                            if bv.kind in ("deref1", "deref2"):
                                 bv = state.materialize_val(bv, reg_hint=REG32_NAME[mem.base])
                             if is_valid_value_for_emit(bv):
                                 acc = bv
@@ -3486,7 +4116,7 @@ def _exec_path(
                     if ok_lea and mem.index != X86_REG_INVALID:
                         if mem.index in REG32_NAME:
                             iv = state.regs[REG32_NAME[mem.index]]
-                            if iv.kind == "deref1":
+                            if iv.kind in ("deref1", "deref2"):
                                 iv = state.materialize_val(iv, reg_hint=REG32_NAME[mem.index])
                             if is_valid_value_for_emit(iv):
                                 scaled = state.emit_tmp("imul", iv, SymVal("const", mem.scale)) if mem.scale > 1 else iv
@@ -3512,7 +4142,7 @@ def _exec_path(
                 if op0.reg in REG32_NAME and op0.reg != X86_REG_ESP:
                     rname = REG32_NAME[op0.reg]
                     v = state.regs[rname]
-                    if v.kind == "deref1":
+                    if v.kind in ("deref1", "deref2"):
                         v = state.materialize_val(v, reg_hint=rname)
                     state.flags = ("test", v, v)
                     state.cf_cond = None
@@ -3521,7 +4151,7 @@ def _exec_path(
                 if op0.reg in REG16_PARENT:
                     pname = REG16_PARENT[op0.reg]
                     v = state.regs[pname]
-                    if v.kind == "deref1":
+                    if v.kind in ("deref1", "deref2"):
                         v = state.materialize_val(v, reg_hint=pname)
                     if is_valid_value_for_emit(v):
                         state.flags = ("test", v, SymVal("const", 0xFFFF))
@@ -3536,7 +4166,7 @@ def _exec_path(
                 if op0.reg in REG8_PARENT:
                     pname = REG8_PARENT[op0.reg]
                     v = state.regs[pname]
-                    if v.kind == "deref1":
+                    if v.kind in ("deref1", "deref2"):
                         v = state.materialize_val(v, reg_hint=pname)
                     if is_valid_value_for_emit(v):
                         state.flags = ("test", v, SymVal("const", 0xFF))
@@ -3574,7 +4204,7 @@ def _exec_path(
             if op0.type == X86_OP_REG and op0.reg in REG32_NAME and op1.type == X86_OP_IMM:
                 rname = REG32_NAME[op0.reg]
                 v = state.regs[rname]
-                if v.kind == "deref1":
+                if v.kind in ("deref1", "deref2"):
                     v = state.materialize_val(v, reg_hint=rname)
                 state.flags = ("test", v, SymVal("const", u32(op1.imm)))
                 state.cf_cond = None
@@ -3583,7 +4213,7 @@ def _exec_path(
             if op0.type == X86_OP_REG and op0.reg in REG8_PARENT and op1.type == X86_OP_IMM:
                 pname = REG8_PARENT[op0.reg]
                 v = state.regs[pname]
-                if v.kind == "deref1":
+                if v.kind in ("deref1", "deref2"):
                     v = state.materialize_val(v, reg_hint=pname)
                 if is_valid_value_for_emit(v):
                     state.flags = ("test", v, SymVal("const", op1.imm & 0xFF))
@@ -3624,12 +4254,40 @@ def _exec_path(
     return None
 
 
+def _walk_steps_all(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Flatten steps including any nested `loop_do_while` body steps."""
+    out: list[dict[str, Any]] = []
+    for st in steps:
+        out.append(st)
+        if st["op"] == "loop_do_while":
+            def _walk_lb(node: dict[str, Any]) -> None:
+                if node["kind"] == "loop_latch":
+                    out.extend(_walk_steps_all(node["steps"]))
+                else:
+                    out.extend(_walk_steps_all(node["prefix_steps"]))
+                    _walk_lb(node["taken"])
+                    _walk_lb(node["fall"])
+            _walk_lb(st["body"])
+    return out
+
+
+def _collect_ir_loops(ir: dict[str, Any]) -> list[dict[str, Any]]:
+    loops: list[dict[str, Any]] = []
+    if ir["kind"] == "leaf_end":
+        loops.extend(s for s in ir["steps"] if s["op"] == "loop_do_while")
+    else:
+        loops.extend(s for s in ir["prefix_steps"] if s["op"] == "loop_do_while")
+        loops.extend(_collect_ir_loops(ir["taken"]))
+        loops.extend(_collect_ir_loops(ir["fall"]))
+    return loops
+
+
 def _collect_calls(ir: dict[str, Any]) -> list[dict[str, Any]]:
     calls: list[dict[str, Any]] = []
     if ir["kind"] == "leaf_end":
-        calls.extend(s for s in ir["steps"] if s["op"] == "call")
+        calls.extend(s for s in _walk_steps_all(ir["steps"]) if s["op"] == "call")
     else:
-        calls.extend(s for s in ir["prefix_steps"] if s["op"] == "call")
+        calls.extend(s for s in _walk_steps_all(ir["prefix_steps"]) if s["op"] == "call")
         calls.extend(_collect_calls(ir["taken"]))
         calls.extend(_collect_calls(ir["fall"]))
     return calls
@@ -3638,9 +4296,9 @@ def _collect_calls(ir: dict[str, Any]) -> list[dict[str, Any]]:
 def _collect_stores(ir: dict[str, Any]) -> list[dict[str, Any]]:
     stores: list[dict[str, Any]] = []
     if ir["kind"] == "leaf_end":
-        stores.extend(s for s in ir["steps"] if s["op"] in ("store_this", "store_global"))
+        stores.extend(s for s in _walk_steps_all(ir["steps"]) if s["op"] in ("store_this", "store_global"))
     else:
-        stores.extend(s for s in ir["prefix_steps"] if s["op"] in ("store_this", "store_global"))
+        stores.extend(s for s in _walk_steps_all(ir["prefix_steps"]) if s["op"] in ("store_this", "store_global"))
         stores.extend(_collect_stores(ir["taken"]))
         stores.extend(_collect_stores(ir["fall"]))
     return stores
@@ -3656,6 +4314,8 @@ def _collect_this_read_offsets(ir: dict[str, Any]) -> set[int]:
             offs.add(int(vd["a"]))
         elif vd["kind"] == "ptr2" and vd.get("s") == "this_field":
             offs.add(int(vd["a"]))
+        elif vd["kind"] == "ptr3" and str(vd.get("s", "")).startswith("this_field:"):
+            offs.add(int(str(vd["s"]).split(":", 1)[1]))
 
     def visit_steps(steps: list[dict[str, Any]]) -> None:
         for st in steps:
@@ -3682,6 +4342,26 @@ def _collect_this_read_offsets(ir: dict[str, Any]) -> set[int]:
                 visit_val(st["base"])
                 visit_val(st["origin"])
                 visit_val(st["val"])
+            elif op == "loop_do_while":
+                visit_val(st["init_val"])
+                meta = st.get("meta", {})
+                if isinstance(meta.get("bound"), dict):
+                    visit_val(meta["bound"])
+                if isinstance(meta.get("ptr_origin"), dict):
+                    visit_val(meta["ptr_origin"])
+                def _visit_lb(node: dict[str, Any]) -> None:
+                    if node["kind"] == "loop_latch":
+                        visit_steps(node["steps"])
+                        visit_val(node["next_val"])
+                        visit_val(node["back_cond"]["lhs"])
+                        visit_val(node["back_cond"].get("rhs"))
+                    else:
+                        visit_steps(node["prefix_steps"])
+                        visit_val(node["cond"]["lhs"])
+                        visit_val(node["cond"].get("rhs"))
+                        _visit_lb(node["taken"])
+                        _visit_lb(node["fall"])
+                _visit_lb(st["body"])
 
     if ir["kind"] == "leaf_end":
         visit_steps(ir["steps"])
@@ -3702,10 +4382,15 @@ def _collect_ptr_accesses(ir: dict[str, Any]) -> tuple[list[tuple[dict[str, Any]
     writes: list[tuple[dict[str, Any], int]] = []
 
     def visit_steps(steps: list[dict[str, Any]]) -> None:
-        for st in steps:
+        for st in _walk_steps_all(steps):
             op = st["op"]
             if op == "ptr_read":
-                reads.append((st["origin"], int(st["disp"])))
+                if "scale" in st:
+                    sc_i = int(st["scale"])
+                    for k_i in range(4):
+                        reads.append((st["origin"], int(st["disp"]) + k_i * sc_i))
+                else:
+                    reads.append((st["origin"], int(st["disp"])))
             elif op == "ptr_write":
                 writes.append((st["origin"], int(st["disp"])))
 
@@ -3734,6 +4419,10 @@ def _classify_ir(ir: dict[str, Any]) -> str | None:
     call_kinds = [c.get("call_kind", "direct") for c in calls]
     vcalls = [c for c in calls if c.get("call_kind", "direct") in ("vcall_direct", "vcall_member")]
     iat_calls = [c for c in calls if c.get("call_kind", "direct") == "iat"]
+
+    # Structured do-while call loops (linked-list / pointer-range / counted)
+    if ir.get("has_structured_loop"):
+        return "loop_call_structured"
 
     # Constant-count unrolled call loops (e.g. `for (i = 0; i < N; ++i) fn(...)`)
     if ir.get("unrolled_loops", 0) > 0:
@@ -3771,6 +4460,8 @@ def _classify_ir(ir: dict[str, Any]) -> str | None:
 
     # Pointer-dereference wrapper / mutator patterns (`arg` / `this_field` / `global` / `call_ret` / `ptr2` derefs)
     if ptr_reads or ptr_writes:
+        if any(o["kind"] == "ptr3" for o, _ in ptr_reads) or any(o["kind"] == "ptr3" for o, _ in ptr_writes):
+            return "ptr3_deref_call"
         if any(o["kind"] == "ptr2" for o, _ in ptr_reads) or any(o["kind"] == "ptr2" for o, _ in ptr_writes):
             return "ptr2_deref_call"
         return "ptr_deref_call"
@@ -3959,10 +4650,15 @@ def scan_callgraph_functions(
         # If the function mutates `this` (or needs a private `obj_mut` slice for `ptr_write`
         # through `this_field`), all `this_field` reads must fit within [0, MAX_MUT_OFFSET].
         _ptr_reads, _ptr_writes = _collect_ptr_accesses(ir)
-        has_ptr2_ir = any(o["kind"] == "ptr2" for o, _ in _ptr_reads) or any(o["kind"] == "ptr2" for o, _ in _ptr_writes)
+        has_ptr2_ir = any(o["kind"] in ("ptr2", "ptr3") for o, _ in _ptr_reads) or any(o["kind"] in ("ptr2", "ptr3") for o, _ in _ptr_writes)
         needs_priv_this = (
             ir["mutates_this"]
-            or any(o["kind"] == "this_field" or (o["kind"] == "ptr2" and o.get("s") == "this_field") for o, _ in _ptr_writes)
+            or any(
+                o["kind"] == "this_field"
+                or (o["kind"] == "ptr2" and o.get("s") == "this_field")
+                or (o["kind"] == "ptr3" and str(o.get("s", "")).startswith("this_field:"))
+                for o, _ in _ptr_writes
+            )
             or (has_ptr2_ir and any(o["kind"] == "this_field" for o, _ in _ptr_reads))
         )
         if needs_priv_this:
@@ -4103,6 +4799,26 @@ def _collect_ir_globals(ir: dict[str, Any]) -> tuple[set[int], set[int]]:
                 visit_val(st["base"])
                 visit_val(st["origin"])
                 visit_val(st["val"])
+            elif op == "loop_do_while":
+                visit_val(st["init_val"])
+                meta = st.get("meta", {})
+                if isinstance(meta.get("bound"), dict):
+                    visit_val(meta["bound"])
+                if isinstance(meta.get("ptr_origin"), dict):
+                    visit_val(meta["ptr_origin"])
+                def _visit_lb(node: dict[str, Any]) -> None:
+                    if node["kind"] == "loop_latch":
+                        visit_steps(node["steps"])
+                        visit_val(node["next_val"])
+                        visit_val(node["back_cond"]["lhs"])
+                        visit_val(node["back_cond"].get("rhs"))
+                    else:
+                        visit_steps(node["prefix_steps"])
+                        visit_val(node["cond"]["lhs"])
+                        visit_val(node["cond"].get("rhs"))
+                        _visit_lb(node["taken"])
+                        _visit_lb(node["fall"])
+                _visit_lb(st["body"])
 
     for gva in ir.get("globals_read", ()):
         reads.add(int(gva))
@@ -4168,6 +4884,8 @@ def _cpp_expr(
         if a > 0:
             return f"static_cast<std::uint32_t>(ops->stack_base_va() + 0x{a:X}u)"
         return f"static_cast<std::uint32_t>(ops->stack_base_va() - 0x{-a:X}u)"
+    if kind == "loop_var":
+        return f"lv_{a}"
     raise ValueError(f"unexpected SymVal kind in C++ emission: {vd!r}")
 
 
@@ -4247,6 +4965,14 @@ def _cpp_tmp_expr(st: dict[str, Any], *, global_var_map: dict[int, str]) -> str:
         return f"bsr_u32({lhs})"
     if op == "bsf":
         return f"bsf_u32({lhs})"
+    if op == "fchs":
+        return f"static_cast<std::uint32_t>({lhs} ^ 0x80000000u)"
+    if op == "fabs":
+        return f"static_cast<std::uint32_t>({lhs} & 0x7FFFFFFFu)"
+    if op == "f32_to_f64_lo":
+        return f"static_cast<std::uint32_t>(std::bit_cast<std::uint64_t>(static_cast<double>(u32_to_f32({lhs}))) & 0xFFFFFFFFull)"
+    if op == "f32_to_f64_hi":
+        return f"static_cast<std::uint32_t>(std::bit_cast<std::uint64_t>(static_cast<double>(u32_to_f32({lhs}))) >> 32u)"
     rhs = _cpp_expr(st["rhs"], global_var_map=global_var_map)
     if op == "rol":
         return f"std::rotl({lhs}, static_cast<int>({rhs} & 31u))"
@@ -4340,7 +5066,17 @@ def _emit_cpp_steps(
             tid = int(st["id"])
             base_e = _cpp_expr(st["base"], global_var_map=global_var_map)
             disp = int(st["disp"])
-            if disp == 0:
+            if "idx" in st:
+                idx_e = _cpp_expr(st["idx"], global_var_map=global_var_map)
+                sc_i = int(st["scale"])
+                scaled_e = f"({idx_e} * {sc_i}u)" if sc_i > 1 else idx_e
+                if disp == 0:
+                    addr_e = f"static_cast<std::uint32_t>({base_e} + {scaled_e})"
+                elif disp > 0:
+                    addr_e = f"static_cast<std::uint32_t>({base_e} + {scaled_e} + 0x{disp:X}u)"
+                else:
+                    addr_e = f"static_cast<std::uint32_t>({base_e} + {scaled_e} - 0x{-disp:X}u)"
+            elif disp == 0:
                 addr_e = base_e
             elif disp > 0:
                 addr_e = f"static_cast<std::uint32_t>({base_e} + 0x{disp:X}u)"
@@ -4399,10 +5135,51 @@ def _emit_cpp_steps(
                 )
             if cidx not in declared_rets:
                 declared_rets.add(cidx)
-                lines.append(f"{indent}const std::uint32_t call_ret_{cidx} = {call_str};")
+                lines.append(f"{indent}std::uint32_t call_ret_{cidx} = {call_str};")
                 lines.append(f"{indent}(void)call_ret_{cidx};")
             else:
                 lines.append(f"{indent}call_ret_{cidx} = {call_str};")
+        elif op == "loop_do_while":
+            lid = int(st["loop_id"])
+            init_e = _cpp_expr(st["init_val"], global_var_map=global_var_map)
+            lines.append(f"{indent}std::uint32_t lv_{lid} = {init_e};")
+            lines.append(f"{indent}bool lp_cont_{lid} = false;")
+            lines.append(f"{indent}do {{")
+
+            def _emit_lb(node: dict[str, Any], ind: str, decl: set[int]) -> None:
+                if node["kind"] == "loop_latch":
+                    lines.extend(
+                        _emit_cpp_steps(
+                            node["steps"],
+                            ind,
+                            global_var_map=global_var_map,
+                            declared_rets=set(decl),
+                        )
+                    )
+                    next_e = _cpp_expr(node["next_val"], global_var_map=global_var_map)
+                    cond_e = _cpp_cond(node["back_cond"], global_var_map=global_var_map)
+                    lines.append(f"{ind}lp_cont_{lid} = ({cond_e});")
+                    lines.append(f"{ind}lv_{lid} = {next_e};")
+                else:
+                    loc_decl = set(decl)
+                    lines.extend(
+                        _emit_cpp_steps(
+                            node["prefix_steps"],
+                            ind,
+                            global_var_map=global_var_map,
+                            declared_rets=loc_decl,
+                        )
+                    )
+                    ce = _cpp_cond(node["cond"], global_var_map=global_var_map)
+                    lines.append(f"{ind}if ({ce}) {{")
+                    _emit_lb(node["taken"], ind + "    ", set(loc_decl))
+                    lines.append(f"{ind}}} else {{")
+                    _emit_lb(node["fall"], ind + "    ", set(loc_decl))
+                    lines.append(f"{ind}}}")
+
+            _emit_lb(st["body"], indent + "    ", set(declared_rets))
+            lines.append(f"{indent}}} while (lp_cont_{lid});")
+            lines.append(f"{indent}(void)lv_{lid};")
     return lines
 
 
@@ -4489,9 +5266,11 @@ def emit_declarative_profile(
     callee_ret_va: dict[int, int] = {}  # direct/iat callee_va -> fixed synthetic VA
     vslot_ret_va: dict[tuple[int, int], int] = {}  # (gid, slot_off) -> fixed synthetic VA
     fn_vcall_meta: dict[int, dict[str, Any]] = {}  # selected_idx -> {gid, vptr_this_offs, member_this_offs, member_args, ptr_this_offs, ptr_args, aux_ptr_va}
+    fn_loop_meta: dict[int, dict[str, Any]] = {}  # selected_idx -> {this_bounds, arg_bounds, aux_ptr_va}
     fn_priv_this_set: set[int] = set()  # selected_idx needing private obj_mut slice
     aux_mut_plans: list[list[Any]] = []  # [fidxs, sorted_write_disps, has_xadd, vtable_va, ptr2_inits]
-    aux2_plans: list[list[Any]] = []  # [fidxs, sorted_write_disps, has_xadd, vtable_va]
+    aux2_plans: list[list[Any]] = []  # [fidxs, sorted_write_disps, has_xadd, vtable_va, ptr3_inits]
+    aux3_plans: list[list[Any]] = []  # [fidxs, sorted_write_disps, has_xadd, vtable_va]
     fn_aux_mut_idx: dict[int, int] = {}
     uses_aux_read = False
     aux_read_disps: set[int] = set()
@@ -4539,12 +5318,20 @@ def emit_declarative_profile(
         fn_ptr2_read_disps: set[int] = set()
         fn_ptr2_write_disps: set[int] = set()
         fn_ptr2_vcall = False
+        fn_ptr3_parent_disps: set[int] = set()
+        fn_ptr3_read_disps: set[int] = set()
+        fn_ptr3_write_disps: set[int] = set()
+        fn_ptr3_vcall = False
         ptr_ok = True
         for origin, disp in ptr_reads:
             okind, oa = origin["kind"], int(origin["a"])
             if okind == "ptr2":
                 fn_ptr2_parent_disps.add(int(origin["b"]))
                 fn_ptr2_read_disps.add(disp)
+            elif okind == "ptr3":
+                fn_ptr2_parent_disps.add(int(origin["a"]))
+                fn_ptr3_parent_disps.add(int(origin["b"]))
+                fn_ptr3_read_disps.add(disp)
             else:
                 fn_ptr_read_disps.add(disp)
                 if okind == "this_field":
@@ -4564,6 +5351,10 @@ def emit_declarative_profile(
                 if okind == "ptr2":
                     fn_ptr2_parent_disps.add(int(origin["b"]))
                     fn_ptr2_write_disps.add(disp)
+                elif okind == "ptr3":
+                    fn_ptr2_parent_disps.add(int(origin["a"]))
+                    fn_ptr3_parent_disps.add(int(origin["b"]))
+                    fn_ptr3_write_disps.add(disp)
                 else:
                     fn_ptr_write_disps.add(disp)
                     if okind == "this_field":
@@ -4578,6 +5369,126 @@ def emit_declarative_profile(
                         ptr_ok = False
                         break
         if not ptr_ok:
+            continue
+
+        # Collect structured do-while loop constraints (linked_list / ptr_range / counted)
+        ir_loops = _collect_ir_loops(ir)
+        fn_loop_zero_aux_disps: set[int] = set()
+        fn_loop_sentinel_aux_disps: dict[int, int] = {}  # next_off -> sentinel_off (relative to priv this_va)
+        fn_loop_sentinel_this_offs: dict[int, int] = {}  # head_this_off -> sentinel_off
+        fn_loop_ptr_range_strides: set[int] = set()
+        fn_loop_this_bounds: dict[int, tuple[str, int]] = {}
+        fn_loop_arg_bounds: dict[int, tuple[str, int]] = {}
+        fn_loop_global_bounds: dict[int, tuple[str, int]] = {}
+        loop_ok = True
+        for lp in ir_loops:
+            lkind = lp["loop_kind"]
+            meta = lp.get("meta", {})
+            if lkind == "linked_list":
+                noffs = [int(x) for x in meta.get("next_offs", [meta["next_off"]])]
+                po = meta.get("ptr_origin")
+                sent_off = meta.get("sentinel_off")
+                if sent_off is not None:
+                    for noff in noffs:
+                        if noff in fn_loop_sentinel_aux_disps and fn_loop_sentinel_aux_disps[noff] != int(sent_off):
+                            loop_ok = False
+                            break
+                        fn_loop_sentinel_aux_disps[noff] = int(sent_off)
+                    if not loop_ok:
+                        break
+                    if po and po["kind"] == "this_field":
+                        if int(po["a"]) in fn_loop_sentinel_this_offs and fn_loop_sentinel_this_offs[int(po["a"])] != int(sent_off):
+                            loop_ok = False
+                            break
+                        fn_loop_sentinel_this_offs[int(po["a"])] = int(sent_off)
+                    else:
+                        loop_ok = False
+                        break
+                else:
+                    fn_loop_zero_aux_disps.update(noffs)
+                if po:
+                    has_ptr = True
+                    pok, poa = po["kind"], int(po["a"])
+                    if pok == "this_field":
+                        fn_ptr_this_offs.add(poa)
+                    elif pok == "global":
+                        fn_ptr_globals.add(poa)
+                    elif pok == "arg":
+                        fn_ptr_args.add(poa)
+                    elif pok == "call_ret":
+                        fn_ptr_ret_indices.add(poa)
+                    else:
+                        loop_ok = False
+                        break
+            elif lkind == "ptr_range":
+                stride = int(meta["stride"])
+                fn_loop_ptr_range_strides.add(stride)
+                po = meta.get("ptr_origin")
+                bnd = meta.get("bound")
+                if not po or not bnd:
+                    loop_ok = False
+                    break
+                has_ptr = True
+                pok, poa = po["kind"], int(po["a"])
+                if pok == "this_field":
+                    fn_ptr_this_offs.add(poa)
+                elif pok == "global":
+                    fn_ptr_globals.add(poa)
+                elif pok == "arg":
+                    fn_ptr_args.add(poa)
+                else:
+                    loop_ok = False
+                    break
+                bk, ba = bnd["kind"], int(bnd["a"])
+                if bk == "this_field":
+                    if ba in fn_loop_this_bounds and fn_loop_this_bounds[ba] != ("ptr_range", stride):
+                        loop_ok = False; break
+                    fn_loop_this_bounds[ba] = ("ptr_range", stride)
+                elif bk == "arg":
+                    if ba in fn_loop_arg_bounds and fn_loop_arg_bounds[ba] != ("ptr_range", stride):
+                        loop_ok = False; break
+                    fn_loop_arg_bounds[ba] = ("ptr_range", stride)
+                elif bk == "global":
+                    if ba in fn_loop_global_bounds and fn_loop_global_bounds[ba] != ("ptr_range", stride):
+                        loop_ok = False; break
+                    fn_loop_global_bounds[ba] = ("ptr_range", stride)
+                else:
+                    loop_ok = False
+                    break
+            elif lkind == "counted":
+                stride = int(meta.get("stride", 1))
+                bnd = meta.get("bound")
+                if not bnd:
+                    loop_ok = False
+                    break
+                bk, ba = bnd["kind"], int(bnd["a"])
+                if bk == "this_field":
+                    if ba in fn_loop_this_bounds and fn_loop_this_bounds[ba] != ("counted", stride):
+                        loop_ok = False; break
+                    fn_loop_this_bounds[ba] = ("counted", stride)
+                elif bk == "arg":
+                    if ba in fn_loop_arg_bounds and fn_loop_arg_bounds[ba] != ("counted", stride):
+                        loop_ok = False; break
+                    fn_loop_arg_bounds[ba] = ("counted", stride)
+                elif bk == "global":
+                    if ba in fn_loop_global_bounds and fn_loop_global_bounds[ba] != ("counted", stride):
+                        loop_ok = False; break
+                    fn_loop_global_bounds[ba] = ("counted", stride)
+                else:
+                    loop_ok = False
+                    break
+        if not loop_ok:
+            continue
+        all_loop_aux_disps = fn_loop_zero_aux_disps | fn_loop_sentinel_aux_disps.keys()
+        if all_loop_aux_disps & (fn_ptr2_parent_disps | fn_ptr_write_disps):
+            continue
+        if fn_loop_zero_aux_disps & fn_loop_sentinel_aux_disps.keys():
+            continue
+        if fn_loop_this_bounds.keys() & fn_ptr_this_offs:
+            continue
+        if fn_loop_arg_bounds.keys() & fn_ptr_args:
+            continue
+        if fn_loop_global_bounds.keys() & (fn_ptr_globals | g_writes | data_global_writes):
             continue
 
         # Check direct & IAT callees for consistency and non-overlap
@@ -4686,6 +5597,10 @@ def emit_declarative_profile(
                     elif okind == "ptr2":
                         fn_ptr2_parent_disps.add(int(origin["b"]))
                         fn_ptr2_vcall = True
+                    elif okind == "ptr3":
+                        fn_ptr2_parent_disps.add(int(origin["a"]))
+                        fn_ptr3_parent_disps.add(int(origin["b"]))
+                        fn_ptr3_vcall = True
                     else:
                         ok = False
                         break
@@ -4757,7 +5672,7 @@ def emit_declarative_profile(
         vcall_ret_prods: list[dict[str, Any]] = []
         ptr_ret_prods: list[dict[str, Any]] = []
         fnptr_ret_prods: list[tuple[dict[str, Any], int]] = []
-        if has_vcall or has_ptr or has_fnptr:
+        if has_vcall or has_ptr or has_fnptr or fn_loop_global_bounds:
             for ridx in fn_ret_vcall_indices:
                 prods = [c for c in calls if int(c["call_idx"]) == ridx]
                 if not prods:
@@ -4780,6 +5695,28 @@ def emit_declarative_profile(
             if not ok:
                 continue
 
+        # For ptr_range loops with ptr2 or fnptr or vcall on aux, expand parent disps across 3 iterations (k=0,1,2)
+        if fn_loop_ptr_range_strides:
+            if len(fn_loop_ptr_range_strides) > 1:
+                continue
+            pr_st = next(iter(fn_loop_ptr_range_strides))
+            if any(d + 2 * pr_st > MAX_AUX_OFFSET for d in (fn_ptr_read_disps | fn_ptr_write_disps | fn_ptr2_parent_disps)):
+                continue
+            if fn_ptr2_parent_disps:
+                exp_p2: set[int] = set()
+                for d1 in fn_ptr2_parent_disps:
+                    for k_it in range(3):
+                        exp_p2.add(d1 + k_it * pr_st)
+                if exp_p2 & fn_ptr_write_disps:
+                    continue
+                fn_ptr2_parent_disps = exp_p2
+            if fn_fnptr_aux_disps:
+                exp_fp = dict(fn_fnptr_aux_disps)
+                for d1, ftva in list(fn_fnptr_aux_disps.items()):
+                    for k_it in (1, 2):
+                        exp_fp[d1 + k_it * pr_st] = ftva
+                fn_fnptr_aux_disps = exp_fp
+
         has_ptr2 = bool(fn_ptr2_parent_disps)
         if fn_fnptr_aux_disps:
             if not has_ptr:
@@ -4793,15 +5730,53 @@ def emit_declarative_profile(
                 continue
             if overlap_vcall_ptr and (0 in fn_ptr2_parent_disps):
                 continue
-            if fn_ptr2_parent_disps & fn_ptr_write_disps:
+            ov_p2_wr = fn_ptr2_parent_disps & fn_ptr_write_disps
+            if ov_p2_wr:
+                # Allow writing `aux[+d1]` AFTER all `ptr2` accesses through `d1` (e.g. `p->child->Release(); p->child = 0;`)
+                def _writes_before_ptr2(node: dict[str, Any], written: set[int]) -> bool:
+                    cur_w = set(written)
+                    st_list = node["steps"] if node["kind"] == "leaf_end" else node["prefix_steps"]
+                    for st in st_list:
+                        op = st["op"]
+                        if op == "ptr_read":
+                            o = st["origin"]
+                            if o["kind"] == "ptr2" and int(o["b"]) in cur_w:
+                                return True
+                        elif op == "ptr_write":
+                            o = st["origin"]
+                            if o["kind"] == "ptr2":
+                                if int(o["b"]) in cur_w:
+                                    return True
+                            elif int(st["disp"]) in ov_p2_wr:
+                                cur_w.add(int(st["disp"]))
+                        elif op == "call" and st.get("call_kind") == "vcall_member":
+                            o = st.get("obj_origin")
+                            if o and o["kind"] == "ptr2" and int(o["b"]) in cur_w:
+                                return True
+                    if node["kind"] == "branch_end":
+                        return _writes_before_ptr2(node["taken"], cur_w) or _writes_before_ptr2(node["fall"], cur_w)
+                    return False
+
+                if _writes_before_ptr2(ir, set()):
+                    continue
+            if len(aux2_plans) >= 500:
                 continue
-            if len(aux2_plans) >= 700:
+        has_ptr3 = bool(fn_ptr3_parent_disps)
+        if has_ptr3:
+            if fn_ptr3_vcall and (0 in fn_ptr3_write_disps):
+                continue
+            if fn_ptr2_vcall and (0 in fn_ptr3_parent_disps):
+                continue
+            if fn_ptr3_parent_disps & fn_ptr2_write_disps:
+                continue
+            if len(aux3_plans) >= 500:
                 continue
 
-        needs_aux_mut = has_ptr and (bool(ptr_writes) or overlap_vcall_ptr or has_ptr2 or bool(fn_fnptr_aux_disps))
+        needs_aux_mut = has_ptr and (bool(ptr_writes) or overlap_vcall_ptr or has_ptr2 or has_ptr3 or bool(fn_fnptr_aux_disps) or bool(fn_loop_zero_aux_disps) or bool(fn_loop_sentinel_aux_disps) or bool(fn_loop_ptr_range_strides))
         aux_ptr_va: int | None = None
         reuse_am_idx: int | None = None
         reuse_am2_idx: int | None = None
+        reuse_am3_idx: int | None = None
         if has_ptr:
             # Check if any pointer global or direct/IAT call_ret producer already maps to an aux_mut slice.
             existing_aux_vas: set[int] = set()
@@ -4862,8 +5837,27 @@ def emit_declarative_profile(
                             ex_a2 = aux2_plans[cand_a2_idx]
                             if (0 in fn_ptr2_write_disps) and ex_a2[3] is not None:
                                 continue
-                            if fn_ptr2_vcall and (0 in ex_a2[1]):
+                            if fn_ptr2_vcall and ((0 in ex_a2[1]) or (0 in ex_a2[4])):
                                 continue
+                            if fn_ptr2_write_disps & ex_a2[4].keys():
+                                continue
+                            if fn_ptr3_parent_disps & set(ex_a2[1]):
+                                continue
+                            if has_ptr3:
+                                existing_a3_vas = {ex_a2[4][d2] for d2 in fn_ptr3_parent_disps if d2 in ex_a2[4]}
+                                if len(existing_a3_vas) > 1:
+                                    continue
+                                if len(existing_a3_vas) == 1:
+                                    a3_va = next(iter(existing_a3_vas))
+                                    cand_a3_idx = (a3_va - AUX3_BASE_OFFSET - AUX3_BASE_VA) // AUX3_STRIDE
+                                    if not (0 <= cand_a3_idx < len(aux3_plans)):
+                                        continue
+                                    ex_a3 = aux3_plans[cand_a3_idx]
+                                    if (0 in fn_ptr3_write_disps) and ex_a3[3] is not None:
+                                        continue
+                                    if fn_ptr3_vcall and (0 in ex_a3[1]):
+                                        continue
+                                    reuse_am3_idx = cand_a3_idx
                             reuse_am2_idx = cand_a2_idx
                     aux_ptr_va = cand_va
                     reuse_am_idx = cand_am_idx
@@ -4871,13 +5865,13 @@ def emit_declarative_profile(
                 else:
                     continue
             elif needs_aux_mut:
-                if len(aux_mut_plans) >= 1500:
+                if len(aux_mut_plans) >= 768:
                     continue
                 aux_ptr_va = AUX_MUT_BASE_VA + len(aux_mut_plans) * AUX_STRIDE + AUX_BASE_OFFSET
             else:
                 aux_ptr_va = AUX_READ_PTR_VA
 
-        needs_priv_this = bool(ir["mutates_this"]) or (needs_aux_mut and bool(fn_ptr_this_offs)) or bool(fn_fnptr_this_offs)
+        needs_priv_this = bool(ir["mutates_this"]) or (needs_aux_mut and bool(fn_ptr_this_offs)) or bool(fn_fnptr_this_offs) or bool(fn_loop_this_bounds) or bool(fn_loop_sentinel_this_offs)
         if needs_priv_this:
             if any(off > MAX_MUT_OFFSET for off in _collect_this_read_offsets(ir)):
                 continue
@@ -4888,7 +5882,7 @@ def emit_declarative_profile(
         new_callee_ret: dict[int, int] = {}
         new_vslot_ret: dict[tuple[int, int], int] = {}
 
-        if has_vcall or has_ptr or has_fnptr:
+        if has_vcall or has_ptr or has_fnptr or fn_loop_global_bounds:
             if fn_vptr_this_offs & (fn_member_this_offs | fn_ptr_this_offs | fn_fnptr_this_offs.keys()):
                 continue
             if fn_fnptr_this_offs.keys() & (fn_member_this_offs | fn_ptr_this_offs):
@@ -4912,6 +5906,10 @@ def emit_declarative_profile(
                 if reuse_am2_idx is not None and fn_ptr2_vcall:
                     existing_vt2 = aux2_plans[reuse_am2_idx][3]
                     if existing_vt2 is not None and existing_vt2 != vt_va:
+                        return (False, {}, {}, {})
+                if reuse_am3_idx is not None and fn_ptr3_vcall:
+                    existing_vt3 = aux3_plans[reuse_am3_idx][3]
+                    if existing_vt3 is not None and existing_vt3 != vt_va:
                         return (False, {}, {}, {})
                 if grp is not None:
                     for soff, ssig in fn_vslots.items():
@@ -4942,6 +5940,11 @@ def emit_declarative_profile(
                     if (gva in global_override_va and global_override_va[gva] != ftva) or (gva in loc_gov and loc_gov[gva] != ftva):
                         return (False, {}, {}, {})
                     loc_gov[gva] = ftva
+                for gva, (lb_kind, lb_stride) in fn_loop_global_bounds.items():
+                    lb_val = u32((aux_ptr_va or 0) + 2 * lb_stride) if lb_kind == "ptr_range" else 2
+                    if (gva in global_override_va and global_override_va[gva] != lb_val) or (gva in loc_gov and loc_gov[gva] != lb_val):
+                        return (False, {}, {}, {})
+                    loc_gov[gva] = lb_val
                 loc_cr: dict[int, int] = {}
                 loc_vr: dict[tuple[int, int], int] = {}
                 for prod, target_va in (
@@ -4972,7 +5975,7 @@ def emit_declarative_profile(
                         new_global_ov, new_callee_ret, new_vslot_ret = loc_gov, loc_cr, loc_vr
                         break
                 if chosen_gid is None:
-                    if len(vtable_groups) >= 200:
+                    if len(vtable_groups) >= 128:
                         continue
                     new_gid = len(vtable_groups)
                     g_ok, loc_gov, loc_cr, loc_vr = try_group(new_gid, None)
@@ -5012,6 +6015,21 @@ def emit_declarative_profile(
                 vt_for_aux = (VTABLE_BASE_VA + chosen_gid * VTABLE_STRIDE) if (overlap_vcall_ptr and chosen_gid is not None) else None
                 aux2_ptr_va: int | None = None
                 if has_ptr2:
+                    aux3_ptr_va: int | None = None
+                    if has_ptr3:
+                        vt_for_aux3 = (VTABLE_BASE_VA + chosen_gid * VTABLE_STRIDE) if (fn_ptr3_vcall and chosen_gid is not None) else None
+                        if reuse_am3_idx is not None:
+                            plan3 = aux3_plans[reuse_am3_idx]
+                            plan3[0].append(sel_idx)
+                            plan3[1] = sorted(set(plan3[1]) | fn_ptr3_write_disps)
+                            plan3[2] = bool(plan3[2] or ir.get("has_xadd"))
+                            if vt_for_aux3 is not None:
+                                plan3[3] = vt_for_aux3
+                            aux3_ptr_va = AUX3_BASE_VA + reuse_am3_idx * AUX3_STRIDE + AUX3_BASE_OFFSET
+                        else:
+                            am3_idx = len(aux3_plans)
+                            aux3_plans.append([[sel_idx], sorted(fn_ptr3_write_disps), bool(ir.get("has_xadd")), vt_for_aux3])
+                            aux3_ptr_va = AUX3_BASE_VA + am3_idx * AUX3_STRIDE + AUX3_BASE_OFFSET
                     vt_for_aux2 = (VTABLE_BASE_VA + chosen_gid * VTABLE_STRIDE) if (fn_ptr2_vcall and chosen_gid is not None) else None
                     if reuse_am2_idx is not None:
                         plan2 = aux2_plans[reuse_am2_idx]
@@ -5020,10 +6038,14 @@ def emit_declarative_profile(
                         plan2[2] = bool(plan2[2] or ir.get("has_xadd"))
                         if vt_for_aux2 is not None:
                             plan2[3] = vt_for_aux2
+                        if aux3_ptr_va is not None:
+                            for d2 in fn_ptr3_parent_disps:
+                                plan2[4][d2] = aux3_ptr_va
                         aux2_ptr_va = AUX2_BASE_VA + reuse_am2_idx * AUX2_STRIDE + AUX2_BASE_OFFSET
                     else:
                         am2_idx = len(aux2_plans)
-                        aux2_plans.append([[sel_idx], sorted(fn_ptr2_write_disps), bool(ir.get("has_xadd")), vt_for_aux2])
+                        p3_inits = {d2: aux3_ptr_va for d2 in fn_ptr3_parent_disps} if aux3_ptr_va is not None else {}
+                        aux2_plans.append([[sel_idx], sorted(fn_ptr2_write_disps), bool(ir.get("has_xadd")), vt_for_aux2, p3_inits])
                         aux2_ptr_va = AUX2_BASE_VA + am2_idx * AUX2_STRIDE + AUX2_BASE_OFFSET
                 if reuse_am_idx is not None:
                     fn_aux_mut_idx[sel_idx] = reuse_am_idx
@@ -5038,11 +6060,15 @@ def emit_declarative_profile(
                             plan[4][d1] = aux2_ptr_va
                     for d1, ftva in fn_fnptr_aux_disps.items():
                         plan[4][d1] = ftva
+                    for d1 in fn_loop_zero_aux_disps:
+                        plan[4][d1] = 0
                 else:
                     fn_aux_mut_idx[sel_idx] = len(aux_mut_plans)
                     p2_inits = {d1: aux2_ptr_va for d1 in fn_ptr2_parent_disps} if aux2_ptr_va is not None else {}
                     for d1, ftva in fn_fnptr_aux_disps.items():
                         p2_inits[d1] = ftva
+                    for d1 in fn_loop_zero_aux_disps:
+                        p2_inits[d1] = 0
                     aux_mut_plans.append([[sel_idx], sorted(fn_ptr_write_disps), bool(ir.get("has_xadd")), vt_for_aux, p2_inits])
             else:
                 uses_aux_read = True
@@ -5069,7 +6095,7 @@ def emit_declarative_profile(
                 for off in _collect_this_read_offsets(ir):
                     grp["read_words"].add((OBJ_READ_THIS_OFFSET + off) // 4)
 
-        if has_vcall or has_ptr or has_fnptr:
+        if has_vcall or has_ptr or has_fnptr or fn_loop_global_bounds:
             fn_vcall_meta[sel_idx] = {
                 "gid": chosen_gid,
                 "vptr_this_offs": sorted(fn_vptr_this_offs),
@@ -5080,6 +6106,16 @@ def emit_declarative_profile(
                 "aux_ptr_va": aux_ptr_va,
                 "fnptr_this_offs": dict(fn_fnptr_this_offs),
                 "fnptr_args": dict(fn_fnptr_args),
+            }
+
+        if fn_loop_this_bounds or fn_loop_arg_bounds or fn_loop_sentinel_aux_disps or fn_loop_sentinel_this_offs or fn_loop_ptr_range_strides:
+            fn_loop_meta[sel_idx] = {
+                "this_bounds": dict(fn_loop_this_bounds),
+                "arg_bounds": dict(fn_loop_arg_bounds),
+                "sentinel_aux_disps": dict(fn_loop_sentinel_aux_disps),
+                "sentinel_this_offs": dict(fn_loop_sentinel_this_offs),
+                "ptr_range_strides": sorted(fn_loop_ptr_range_strides),
+                "aux_ptr_va": aux_ptr_va,
             }
 
         if limit is not None and len(selected) >= limit:
@@ -5191,8 +6227,9 @@ def emit_declarative_profile(
     # Compute worst-case call_log word count per scenario
     max_log_words = 0
     for fn in selected:
+        mult = 4 if fn["ir"].get("has_structured_loop") else 1
         for c in _collect_calls(fn["ir"]):
-            max_log_words += 2 + len(c["args"])
+            max_log_words += (2 + len(c["args"])) * mult
     max_log_words = max(max_log_words, 1)
     if max_log_words * 4 > CALL_LOG_SIZE:
         raise ValueError(f"call_log overflow: need {max_log_words * 4} bytes, cap is {CALL_LOG_SIZE}")
@@ -5202,6 +6239,7 @@ def emit_declarative_profile(
     mut_words = OBJ_MUT_STRIDE // 4  # 512 words = 0x800 bytes
     aux_words = AUX_STRIDE // 4  # 512 words = 0x800 bytes
     aux2_words = AUX2_STRIDE // 4  # 256 words = 0x400 bytes
+    aux3_words = AUX3_STRIDE // 4  # 256 words = 0x400 bytes
 
     # 3 deterministic scenarios:
     #   Scenario 0: non-zero fields & globals, arg0 has bit 0 set (1) -> exercises non-null & delete paths
@@ -5210,6 +6248,16 @@ def emit_declarative_profile(
     num_scenarios = 3
 
     def scenario_arg_val(sc: int, fidx: int, aidx: int) -> int:
+        if fidx in fn_loop_meta:
+            lm = fn_loop_meta[fidx]
+            if aidx in lm["arg_bounds"]:
+                lb_kind, lb_stride = lm["arg_bounds"][aidx]
+                if sc == 1:
+                    return u32(lm["aux_ptr_va"] or 0) if lb_kind == "ptr_range" else 0
+                iters = 2 if sc == 0 else 3
+                if lb_kind == "ptr_range":
+                    return u32((lm["aux_ptr_va"] or 0) + iters * lb_stride)
+                return u32(iters * lb_stride)
         if fidx in fn_vcall_meta:
             vm = fn_vcall_meta[fidx]
             if aidx in vm["fnptr_args"]:
@@ -5330,6 +6378,12 @@ def emit_declarative_profile(
             "size": f"0x{len(aux2_plans) * AUX2_STRIDE:x}",
             "fill": 0,
         }
+    if aux3_plans:
+        buffers["aux3"] = {
+            "va": f"0x{AUX3_BASE_VA:08x}",
+            "size": f"0x{len(aux3_plans) * AUX3_STRIDE:x}",
+            "fill": 0,
+        }
 
     stubs: dict[str, dict[str, Any]] = {}
     for cva in sorted_direct_callees:
@@ -5421,9 +6475,14 @@ def emit_declarative_profile(
             acc_words_set: set[int] = set()
             for fidx in fidxs:
                 pr, pw = _collect_ptr_accesses(selected[fidx]["ir"])
+                pr_strides = fn_loop_meta[fidx]["ptr_range_strides"] if fidx in fn_loop_meta else []
                 for o, d in pr + pw:
-                    if o["kind"] != "ptr2":
+                    if o["kind"] not in ("ptr2", "ptr3"):
                         acc_words_set.add((AUX_BASE_OFFSET + d) // 4)
+                        for st_s in pr_strides:
+                            for k_it in (1, 2):
+                                if d + k_it * st_s <= MAX_AUX_OFFSET:
+                                    acc_words_set.add((AUX_BASE_OFFSET + d + k_it * st_s) // 4)
             acc_words = sorted(acc_words_set)
             if sc != 1 or has_xadd:
                 for widx in acc_words:
@@ -5436,11 +6495,21 @@ def emit_declarative_profile(
                     )
             if vt_for_aux is not None:
                 mem_writes.append({"va": f"0x{am_base + AUX_BASE_OFFSET:08x}", "width": 4, "value": vt_for_aux})
+                for fidx in fidxs:
+                    for st_s in (fn_loop_meta[fidx]["ptr_range_strides"] if fidx in fn_loop_meta else []):
+                        for k_it in (1, 2):
+                            if k_it * st_s <= MAX_AUX_OFFSET:
+                                mem_writes.append({"va": f"0x{am_base + AUX_BASE_OFFSET + k_it * st_s:08x}", "width": 4, "value": vt_for_aux})
             for d1, a2_va in sorted(ptr2_inits.items()):
                 mem_writes.append({"va": f"0x{am_base + AUX_BASE_OFFSET + d1:08x}", "width": 4, "value": a2_va})
+            for fidx in fidxs:
+                if fidx in fn_loop_meta and fn_loop_meta[fidx]["sentinel_aux_disps"] and fidx in fn_mut_idx:
+                    this_m_va = OBJ_MUT_BASE_VA + fn_mut_idx[fidx] * OBJ_MUT_STRIDE
+                    for noff, soff in sorted(fn_loop_meta[fidx]["sentinel_aux_disps"].items()):
+                        mem_writes.append({"va": f"0x{am_base + AUX_BASE_OFFSET + noff:08x}", "width": 4, "value": u32(this_m_va + soff)})
 
         # Initialize aux2 slices (level-2 pointed-to objects)
-        for am2_idx, (fidxs2, _wdisps2, has_xadd2, vt_for_aux2) in enumerate(aux2_plans):
+        for am2_idx, (fidxs2, _wdisps2, has_xadd2, vt_for_aux2, ptr3_inits) in enumerate(aux2_plans):
             am2_base = AUX2_BASE_VA + am2_idx * AUX2_STRIDE
             acc2_words_set: set[int] = set()
             for fidx in fidxs2:
@@ -5460,6 +6529,30 @@ def emit_declarative_profile(
                     )
             if vt_for_aux2 is not None:
                 mem_writes.append({"va": f"0x{am2_base + AUX2_BASE_OFFSET:08x}", "width": 4, "value": vt_for_aux2})
+            for d2, a3_va in sorted(ptr3_inits.items()):
+                mem_writes.append({"va": f"0x{am2_base + AUX2_BASE_OFFSET + d2:08x}", "width": 4, "value": a3_va})
+
+        # Initialize aux3 slices (level-3 pointed-to objects)
+        for am3_idx, (fidxs3, _wdisps3, has_xadd3, vt_for_aux3) in enumerate(aux3_plans):
+            am3_base = AUX3_BASE_VA + am3_idx * AUX3_STRIDE
+            acc3_words_set: set[int] = set()
+            for fidx in fidxs3:
+                pr, pw = _collect_ptr_accesses(selected[fidx]["ir"])
+                for o, d in pr + pw:
+                    if o["kind"] == "ptr3":
+                        acc3_words_set.add((AUX3_BASE_OFFSET + d) // 4)
+            acc3_words = sorted(acc3_words_set)
+            if sc != 1 or has_xadd3:
+                for widx in acc3_words:
+                    mem_writes.append(
+                        {
+                            "va": f"0x{am3_base + widx * 4:08x}",
+                            "width": 4,
+                            "value": scenario_aux_word(sc, widx, has_xadd3),
+                        }
+                    )
+            if vt_for_aux3 is not None:
+                mem_writes.append({"va": f"0x{am3_base + AUX3_BASE_OFFSET:08x}", "width": 4, "value": vt_for_aux3})
 
         # Initialize synthetic vtables, member objects, and obj_vcall slices
         for gid, grp in enumerate(vtable_groups):
@@ -5526,6 +6619,19 @@ def emit_declarative_profile(
                         mem_writes.append({"va": f"0x{mut_va + off:08x}", "width": 4, "value": vmeta["aux_ptr_va"]})
                 for off, ftva in sorted(vmeta["fnptr_this_offs"].items()):
                     mem_writes.append({"va": f"0x{mut_va + off:08x}", "width": 4, "value": ftva})
+            if fidx in fn_loop_meta:
+                lm = fn_loop_meta[fidx]
+                mut_va = OBJ_MUT_BASE_VA + m_idx * OBJ_MUT_STRIDE
+                for off, (lb_kind, lb_stride) in sorted(lm["this_bounds"].items()):
+                    if sc == 1:
+                        lb_val = u32(lm["aux_ptr_va"] or 0) if lb_kind == "ptr_range" else 0
+                    else:
+                        iters = 2 if sc == 0 else 3
+                        lb_val = u32((lm["aux_ptr_va"] or 0) + iters * lb_stride) if lb_kind == "ptr_range" else u32(iters * lb_stride)
+                    mem_writes.append({"va": f"0x{mut_va + off:08x}", "width": 4, "value": lb_val})
+                if sc == 1:
+                    for hoff, soff in sorted(lm["sentinel_this_offs"].items()):
+                        mem_writes.append({"va": f"0x{mut_va + hoff:08x}", "width": 4, "value": u32(mut_va + soff)})
 
         sc_calls: list[dict[str, Any]] = []
         for fidx, fn in enumerate(selected):
@@ -5585,13 +6691,23 @@ def emit_declarative_profile(
                     "count": 1,
                 }
             )
-    for am2_idx, (_fidx2, wdisps2, _has_xadd2, _vt2) in enumerate(aux2_plans):
+    for am2_idx, (_fidx2, wdisps2, _has_xadd2, _vt2, _p3) in enumerate(aux2_plans):
         for disp in wdisps2:
             extract.append(
                 {
                     "kind": "buffer_u32",
                     "name": "aux2",
                     "offset": am2_idx * AUX2_STRIDE + AUX2_BASE_OFFSET + disp,
+                    "count": 1,
+                }
+            )
+    for am3_idx, (_fidx3, wdisps3, _has_xadd3, _vt3) in enumerate(aux3_plans):
+        for disp in wdisps3:
+            extract.append(
+                {
+                    "kind": "buffer_u32",
+                    "name": "aux3",
+                    "offset": am3_idx * AUX3_STRIDE + AUX3_BASE_OFFSET + disp,
                     "count": 1,
                 }
             )
@@ -5784,7 +6900,8 @@ def emit_declarative_profile(
         + len(extracted_return_indices)
         + sum(len(moffs) for _, moffs in mut_plans)
         + sum(len(wdisps) for _, wdisps, _, _, _ in aux_mut_plans)
-        + sum(len(wdisps2) for _, wdisps2, _, _ in aux2_plans)
+        + sum(len(wdisps2) for _, wdisps2, _, _, _ in aux2_plans)
+        + sum(len(wdisps3) for _, wdisps3, _, _ in aux3_plans)
         + len(sorted_written_globals)
     )
 
@@ -5852,14 +6969,23 @@ def emit_declarative_profile(
         m_va = MEMBER_OBJ_BASE_VA + gid * MEMBER_OBJ_STRIDE
         vt_va = VTABLE_BASE_VA + gid * VTABLE_STRIDE
         member_obj_vptr_pairs.append((m_va, vt_va))
-    for am_idx, (_fidx, _wdisps, _has_xadd, vt_for_aux, _p2) in enumerate(aux_mut_plans):
+    for am_idx, (fidxs, _wdisps, _has_xadd, vt_for_aux, _p2) in enumerate(aux_mut_plans):
         if vt_for_aux is not None:
             a_va = AUX_MUT_BASE_VA + am_idx * AUX_STRIDE + AUX_BASE_OFFSET
             member_obj_vptr_pairs.append((a_va, vt_for_aux))
-    for am2_idx, (_fidx2, _wdisps2, _has_xadd2, vt_for_aux2) in enumerate(aux2_plans):
+            for fidx in fidxs:
+                for st_s in (fn_loop_meta[fidx]["ptr_range_strides"] if fidx in fn_loop_meta else []):
+                    for k_it in (1, 2):
+                        if k_it * st_s <= MAX_AUX_OFFSET:
+                            member_obj_vptr_pairs.append((u32(a_va + k_it * st_s), vt_for_aux))
+    for am2_idx, (_fidx2, _wdisps2, _has_xadd2, vt_for_aux2, _p3) in enumerate(aux2_plans):
         if vt_for_aux2 is not None:
             a2_va = AUX2_BASE_VA + am2_idx * AUX2_STRIDE + AUX2_BASE_OFFSET
             member_obj_vptr_pairs.append((a2_va, vt_for_aux2))
+    for am3_idx, (_fidx3, _wdisps3, _has_xadd3, vt_for_aux3) in enumerate(aux3_plans):
+        if vt_for_aux3 is not None:
+            a3_va = AUX3_BASE_VA + am3_idx * AUX3_STRIDE + AUX3_BASE_OFFSET
+            member_obj_vptr_pairs.append((a3_va, vt_for_aux3))
     member_obj_vptr_pairs.sort(key=lambda x: x[0])
     if member_obj_vptr_pairs:
         for m_va, vt_va in member_obj_vptr_pairs:
@@ -5872,6 +6998,7 @@ def emit_declarative_profile(
             f"constexpr std::size_t kMemberObjVptrCount = {len(member_obj_vptr_pairs)}u;",
             f"constexpr std::uint32_t kAuxMutCount = {len(aux_mut_plans)}u;",
             f"constexpr std::uint32_t kAux2Count = {len(aux2_plans)}u;",
+            f"constexpr std::uint32_t kAux3Count = {len(aux3_plans)}u;",
             "",
             "struct FixtureState {",
             f"    {obj_type} obj_read;",
@@ -5880,6 +7007,7 @@ def emit_declarative_profile(
             f"    std::uint32_t aux_read[{aux_words}u];",
             f"    std::uint32_t aux_mut[{max(len(aux_mut_plans), 1)}u][{aux_words}u];",
             f"    std::uint32_t aux2[{max(len(aux2_plans), 1)}u][{aux2_words}u];",
+            f"    std::uint32_t aux3[{max(len(aux3_plans), 1)}u][{aux3_words}u];",
             f"    std::uint32_t globals[{max(len(sorted_globals), 1)}u];",
             f"    std::uint32_t call_log[{max_log_words}u];",
             "    std::uint32_t call_log_idx;",
@@ -5953,6 +7081,10 @@ def emit_declarative_profile(
             f"        const std::uint32_t rel = va - 0x{AUX2_BASE_VA:08X}u;",
             f"        return g_state.aux2[rel / 0x{AUX2_STRIDE:X}u][(rel % 0x{AUX2_STRIDE:X}u) / 4u];",
             "    }",
+            f"    if (kAux3Count > 0u && va >= 0x{AUX3_BASE_VA:08X}u && va < 0x{AUX3_BASE_VA:08X}u + kAux3Count * 0x{AUX3_STRIDE:X}u) {{",
+            f"        const std::uint32_t rel = va - 0x{AUX3_BASE_VA:08X}u;",
+            f"        return g_state.aux3[rel / 0x{AUX3_STRIDE:X}u][(rel % 0x{AUX3_STRIDE:X}u) / 4u];",
+            "    }",
             "    return fixture_read_vptr(va);",
             "}",
             "",
@@ -5964,6 +7096,10 @@ def emit_declarative_profile(
             f"    if (kAux2Count > 0u && va >= 0x{AUX2_BASE_VA:08X}u && va < 0x{AUX2_BASE_VA:08X}u + kAux2Count * 0x{AUX2_STRIDE:X}u) {{",
             f"        const std::uint32_t rel = va - 0x{AUX2_BASE_VA:08X}u;",
             f"        g_state.aux2[rel / 0x{AUX2_STRIDE:X}u][(rel % 0x{AUX2_STRIDE:X}u) / 4u] = val;",
+            "    }",
+            f"    if (kAux3Count > 0u && va >= 0x{AUX3_BASE_VA:08X}u && va < 0x{AUX3_BASE_VA:08X}u + kAux3Count * 0x{AUX3_STRIDE:X}u) {{",
+            f"        const std::uint32_t rel = va - 0x{AUX3_BASE_VA:08X}u;",
+            f"        g_state.aux3[rel / 0x{AUX3_STRIDE:X}u][(rel % 0x{AUX3_STRIDE:X}u) / 4u] = val;",
             "    }",
             "}",
             "",
@@ -6060,11 +7196,23 @@ def emit_declarative_profile(
             for am_idx in xadd_am_indices:
                 fix_lines.append(f"        for (std::uint32_t w = 0u; w < {aux_words}u; ++w) {{ g_state.aux_mut[{am_idx}u][w] = 1u; }}")
             fix_lines.append("    }")
-        for am_idx, (_fidx, _wdisps, _has_xadd, vt_for_aux, ptr2_inits) in enumerate(aux_mut_plans):
+        for am_idx, (fidxs, _wdisps, _has_xadd, vt_for_aux, ptr2_inits) in enumerate(aux_mut_plans):
             if vt_for_aux is not None:
                 fix_lines.append(f"    g_state.aux_mut[{am_idx}u][{AUX_BASE_OFFSET // 4}u] = 0x{vt_for_aux:08X}u;")
+                for fidx in fidxs:
+                    for st_s in (fn_loop_meta[fidx]["ptr_range_strides"] if fidx in fn_loop_meta else []):
+                        for k_it in (1, 2):
+                            if k_it * st_s <= MAX_AUX_OFFSET:
+                                fix_lines.append(f"    g_state.aux_mut[{am_idx}u][{(AUX_BASE_OFFSET + k_it * st_s) // 4}u] = 0x{vt_for_aux:08X}u;")
             for d1, a2_va in sorted(ptr2_inits.items()):
                 fix_lines.append(f"    g_state.aux_mut[{am_idx}u][{(AUX_BASE_OFFSET + d1) // 4}u] = 0x{a2_va:08X}u;")
+            for fidx in fidxs:
+                if fidx in fn_loop_meta and fn_loop_meta[fidx]["sentinel_aux_disps"] and fidx in fn_mut_idx:
+                    this_m_va = OBJ_MUT_BASE_VA + fn_mut_idx[fidx] * OBJ_MUT_STRIDE
+                    for noff, soff in sorted(fn_loop_meta[fidx]["sentinel_aux_disps"].items()):
+                        fix_lines.append(
+                            f"    g_state.aux_mut[{am_idx}u][{(AUX_BASE_OFFSET + noff) // 4}u] = 0x{u32(this_m_va + soff):08X}u;"
+                        )
     # Initialize aux2 slices
     if aux2_plans:
         fix_lines.append("    if (sc != 1) {")
@@ -6074,15 +7222,35 @@ def emit_declarative_profile(
         fix_lines.append("            }")
         fix_lines.append("        }")
         fix_lines.append("    }")
-        xadd_am2_indices = [am2_idx for am2_idx, (_f2, _w2, has_xadd2, _vt2) in enumerate(aux2_plans) if has_xadd2]
+        xadd_am2_indices = [am2_idx for am2_idx, (_f2, _w2, has_xadd2, _vt2, _p3) in enumerate(aux2_plans) if has_xadd2]
         if xadd_am2_indices:
             fix_lines.append("    if (sc == 1) {")
             for am2_idx in xadd_am2_indices:
                 fix_lines.append(f"        for (std::uint32_t w = 0u; w < {aux2_words}u; ++w) {{ g_state.aux2[{am2_idx}u][w] = 1u; }}")
             fix_lines.append("    }")
-        for am2_idx, (_f2, _w2, _hx2, vt_for_aux2) in enumerate(aux2_plans):
+        for am2_idx, (_f2, _w2, _hx2, vt_for_aux2, ptr3_inits) in enumerate(aux2_plans):
             if vt_for_aux2 is not None:
                 fix_lines.append(f"    g_state.aux2[{am2_idx}u][{AUX2_BASE_OFFSET // 4}u] = 0x{vt_for_aux2:08X}u;")
+            for d2, a3_va in sorted(ptr3_inits.items()):
+                fix_lines.append(f"    g_state.aux2[{am2_idx}u][{(AUX2_BASE_OFFSET + d2) // 4}u] = 0x{a3_va:08X}u;")
+    # Initialize aux3 slices
+    if aux3_plans:
+        fix_lines.append("    if (sc != 1) {")
+        fix_lines.append(f"        for (std::uint32_t am3 = 0u; am3 < {len(aux3_plans)}u; ++am3) {{")
+        fix_lines.append(f"            for (std::uint32_t w = 0u; w < {aux3_words}u; ++w) {{")
+        fix_lines.append("                g_state.aux3[am3][w] = 0x30810000u + static_cast<std::uint32_t>(sc) * 0x1000u + w * 4u;")
+        fix_lines.append("            }")
+        fix_lines.append("        }")
+        fix_lines.append("    }")
+        xadd_am3_indices = [am3_idx for am3_idx, (_f3, _w3, has_xadd3, _vt3) in enumerate(aux3_plans) if has_xadd3]
+        if xadd_am3_indices:
+            fix_lines.append("    if (sc == 1) {")
+            for am3_idx in xadd_am3_indices:
+                fix_lines.append(f"        for (std::uint32_t w = 0u; w < {aux3_words}u; ++w) {{ g_state.aux3[{am3_idx}u][w] = 1u; }}")
+            fix_lines.append("    }")
+        for am3_idx, (_f3, _w3, _hx3, vt_for_aux3) in enumerate(aux3_plans):
+            if vt_for_aux3 is not None:
+                fix_lines.append(f"    g_state.aux3[{am3_idx}u][{AUX3_BASE_OFFSET // 4}u] = 0x{vt_for_aux3:08X}u;")
     # Apply global pointer overrides (all scenarios)
     for gva, val in sorted(global_override_va.items()):
         if gva in global_idx_map:
@@ -6125,6 +7293,25 @@ def emit_declarative_profile(
                     fix_lines.append(f"    g_state.obj_mut[{m_idx}u][{off // 4}u] = 0x{vmeta['aux_ptr_va']:08X}u;")
             for off, ftva in sorted(vmeta["fnptr_this_offs"].items()):
                 fix_lines.append(f"    g_state.obj_mut[{m_idx}u][{off // 4}u] = 0x{ftva:08X}u;")
+        if fidx in fn_loop_meta:
+            lm = fn_loop_meta[fidx]
+            mut_va = OBJ_MUT_BASE_VA + m_idx * OBJ_MUT_STRIDE
+            for off, (lb_kind, lb_stride) in sorted(lm["this_bounds"].items()):
+                if lb_kind == "ptr_range":
+                    v1 = u32(lm["aux_ptr_va"] or 0)
+                    v0 = u32((lm["aux_ptr_va"] or 0) + 2 * lb_stride)
+                    v2 = u32((lm["aux_ptr_va"] or 0) + 3 * lb_stride)
+                else:
+                    v1 = 0
+                    v0 = u32(2 * lb_stride)
+                    v2 = u32(3 * lb_stride)
+                fix_lines.append(
+                    f"    g_state.obj_mut[{m_idx}u][{off // 4}u] = (sc == 1) ? 0x{v1:08X}u : ((sc == 0) ? 0x{v0:08X}u : 0x{v2:08X}u);"
+                )
+            for hoff, soff in sorted(lm["sentinel_this_offs"].items()):
+                fix_lines.append(
+                    f"    if (sc == 1) {{ g_state.obj_mut[{m_idx}u][{hoff // 4}u] = 0x{u32(mut_va + soff):08X}u; }}"
+                )
 
     fix_lines.extend(
         [
@@ -6155,9 +7342,22 @@ def emit_declarative_profile(
         member_args_set = set(vmeta["member_args"]) if vmeta is not None else set()
         ptr_args_set = set(vmeta["ptr_args"]) if vmeta is not None else set()
         fnptr_args_map = vmeta["fnptr_args"] if vmeta is not None else {}
+        loop_args_map = fn_loop_meta[fidx]["arg_bounds"] if fidx in fn_loop_meta else {}
+        loop_aux_va = fn_loop_meta[fidx]["aux_ptr_va"] if fidx in fn_loop_meta else 0
         call_args = [self_ptr_e, self_va_e]
         for a in range(meta["n_args"]):
-            if a in fnptr_args_map:
+            if a in loop_args_map:
+                lb_kind, lb_stride = loop_args_map[a]
+                if lb_kind == "ptr_range":
+                    v1 = u32(loop_aux_va or 0)
+                    v0 = u32((loop_aux_va or 0) + 2 * lb_stride)
+                    v2 = u32((loop_aux_va or 0) + 3 * lb_stride)
+                else:
+                    v1 = 0
+                    v0 = u32(2 * lb_stride)
+                    v2 = u32(3 * lb_stride)
+                call_args.append(f"((sc == 1) ? 0x{v1:08X}u : ((sc == 0) ? 0x{v0:08X}u : 0x{v2:08X}u))")
+            elif a in fnptr_args_map:
                 call_args.append(f"0x{fnptr_args_map[a]:08X}u")
             elif a in ptr_args_set and vmeta is not None and vmeta["aux_ptr_va"] is not None:
                 call_args.append(f"0x{vmeta['aux_ptr_va']:08X}u")
@@ -6193,9 +7393,12 @@ def emit_declarative_profile(
     for am_idx, (_fidx, wdisps, _has_xadd, _vt, _p2) in enumerate(aux_mut_plans):
         for disp in wdisps:
             fix_lines.append(f"    g_record[out_idx++] = g_state.aux_mut[{am_idx}u][{(AUX_BASE_OFFSET + disp) // 4}u];")
-    for am2_idx, (_f2, wdisps2, _hx2, _vt2) in enumerate(aux2_plans):
+    for am2_idx, (_f2, wdisps2, _hx2, _vt2, _p3) in enumerate(aux2_plans):
         for disp in wdisps2:
             fix_lines.append(f"    g_record[out_idx++] = g_state.aux2[{am2_idx}u][{(AUX2_BASE_OFFSET + disp) // 4}u];")
+    for am3_idx, (_f3, wdisps3, _hx3, _vt3) in enumerate(aux3_plans):
+        for disp in wdisps3:
+            fix_lines.append(f"    g_record[out_idx++] = g_state.aux3[{am3_idx}u][{(AUX3_BASE_OFFSET + disp) // 4}u];")
     for gva in sorted_written_globals:
         fix_lines.append(f"    g_record[out_idx++] = g_state.globals[{global_idx_map[gva]}u];")
 

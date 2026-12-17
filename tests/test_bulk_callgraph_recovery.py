@@ -462,10 +462,70 @@ def build_synthetic_callgraph_pe32() -> tuple[bytes, dict[str, int]]:
     code += b"\xc2\x04\x00"
     func_specs.append(("bit_ops_bsr_rol_bt", bytes(code)))
 
-    # 43: other (leaf function: xor eax, eax ; ret)
+    # 43: ptr3_deref_call (mov eax, [ecx+4]; mov eax, [eax+8]; mov eax, [eax+0xc]; mov ecx, [eax+4]; call callee0; ret)
+    va = slot_va(43)
+    code = bytearray(b"\x8b\x41\x04\x8b\x40\x08\x8b\x40\x0c\x8b\x48\x04")
+    code += b"\xe8" + _rel32(va + len(code), callee0_va)
+    code += b"\xc3"
+    func_specs.append(("ptr3_deref_call", bytes(code)))
+
+    # 44: loop_call_structured (linked-list: while (p) { callee1(p); p = p->next; })
+    va = slot_va(44)
+    code = bytearray(b"\x56\x8b\x71\x0c\x85\xf6")  # push esi; mov esi, [ecx+0xc]; test esi, esi
+    je_pos = len(code)
+    code += b"\x74\x00"  # je done
+    loop_pos = len(code)
+    code += b"\x33\xc9\x56"  # xor ecx, ecx; push esi
+    code += b"\xe8" + _rel32(va + len(code), callee1_va)
+    code += b"\x83\xc4\x04\x8b\x36\x85\xf6"  # add esp, 4; mov esi, [esi]; test esi, esi
+    jne_rel = loop_pos - (len(code) + 2)
+    code += struct.pack("<Bb", 0x75, jne_rel)  # jne loop
+    code[je_pos + 1] = len(code) - (je_pos + 2)
+    code += b"\x5e\xc3"  # pop esi; ret
+    func_specs.append(("loop_structured_linked_list", bytes(code)))
+
+    # 45: loop_call_structured (ptr_range: for (p = this->begin; p != this->end; p += 4) callee0(p))
+    va = slot_va(45)
+    code = bytearray(b"\x56\x57\x8b\x71\x10\x8b\x79\x14\x3b\xf7")  # push esi; push edi; mov esi,[ecx+0x10]; mov edi,[ecx+0x14]; cmp esi,edi
+    je_pos = len(code)
+    code += b"\x74\x00"  # je done
+    loop_pos = len(code)
+    code += b"\x8b\xce"  # mov ecx, esi
+    code += b"\xe8" + _rel32(va + len(code), callee0_va)
+    code += b"\x83\xc6\x04\x3b\xf7"  # add esi, 4; cmp esi, edi
+    jne_rel = loop_pos - (len(code) + 2)
+    code += struct.pack("<Bb", 0x75, jne_rel)  # jne loop
+    code[je_pos + 1] = len(code) - (je_pos + 2)
+    code += b"\x5f\x5e\xc3"  # pop edi; pop esi; ret
+    func_specs.append(("loop_structured_ptr_range", bytes(code)))
+
+    # 46: loop_call_structured (counted + `test edi, edi; jbe done`)
+    va = slot_va(46)
+    code = bytearray(b"\x56\x57\x8b\x79\x18\x85\xff")  # push esi; push edi; mov edi,[ecx+0x18]; test edi, edi
+    jbe_pos = len(code)
+    code += b"\x76\x00"  # jbe done
+    code += b"\x33\xf6"  # xor esi, esi
+    loop_pos = len(code)
+    code += b"\x33\xc9\x56"  # xor ecx, ecx; push esi
+    code += b"\xe8" + _rel32(va + len(code), callee1_va)
+    code += b"\x83\xc4\x04\x83\xc6\x01\x3b\xf7"  # add esp, 4; add esi, 1; cmp esi, edi
+    jb_rel = loop_pos - (len(code) + 2)
+    code += struct.pack("<Bb", 0x72, jb_rel)  # jb loop
+    code[jbe_pos + 1] = len(code) - (jbe_pos + 2)
+    code += b"\x5f\x5e\xc3"  # pop edi; pop esi; ret
+    func_specs.append(("loop_structured_counted", bytes(code)))
+
+    # 47: sse_float_call (x87 fld + fchs + fstp qword [esp] + call callee0 + add esp, 8 + ret)
+    va = slot_va(47)
+    code = bytearray(b"\x83\xec\x08\xd9\x41\x04\xd9\xe0\xdd\x1c\x24")  # sub esp, 8; fld dword [ecx+4]; fchs; fstp qword [esp]
+    code += b"\xe8" + _rel32(va + len(code), callee0_va)
+    code += b"\x83\xc4\x08\xc3"  # add esp, 8; ret
+    func_specs.append(("x87_fchs_fstp_qword", bytes(code)))
+
+    # 48: other (leaf function: xor eax, eax ; ret)
     func_specs.append(("other_leaf", b"\x31\xc0\xc3"))
 
-    # 44: other (rdtsc ; ret)
+    # 49: other (rdtsc ; ret)
     func_specs.append(("other_rdtsc", b"\x0f\x31\xc3"))
 
     func_vas: dict[str, int] = {}
@@ -554,7 +614,7 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
             self.assertEqual(census["schema"], "win2win.callgraph-census.v1")
             self.assertEqual(census["image_sha256"], sha256(pe_bytes).hexdigest())
             self.assertEqual(census["already_recovered"], 0)
-            self.assertEqual(census["auto_emittable_functions"], 43)
+            self.assertEqual(census["auto_emittable_functions"], 48)
 
             fc = census["family_counts"]
             self.assertEqual(fc["tail_jmp_direct"], 1)
@@ -570,8 +630,10 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
             self.assertEqual(fc["atomic_refcount_release"], 2)
             self.assertEqual(fc["ptr_deref_call"], 1)
             self.assertEqual(fc["ptr2_deref_call"], 1)
+            self.assertEqual(fc["ptr3_deref_call"], 1)
             self.assertEqual(fc["loop_call_unrolled"], 1)
-            self.assertEqual(fc["sse_float_call"], 1)
+            self.assertEqual(fc["loop_call_structured"], 3)
+            self.assertEqual(fc["sse_float_call"], 2)
             self.assertEqual(fc["seh_wrapper_call"], 1)
             self.assertEqual(fc["fnptr_call"], 1)
             self.assertEqual(fc["scalar_deleting_dtor"], 1)
@@ -609,7 +671,7 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
                 exclude_ranges=[(func_vas["call_single_forward"], func_vas["call_single_forward"] + 1)],
             )
             self.assertEqual(census_ex["already_recovered"], 2)
-            self.assertEqual(census_ex["auto_emittable_functions"], 41)
+            self.assertEqual(census_ex["auto_emittable_functions"], 46)
 
     def test_sharding_emit_emulate_and_classify_widths(self) -> None:
         pe_bytes, _func_vas = build_synthetic_callgraph_pe32()
@@ -673,7 +735,7 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
             width_report = classify_widths.classify_files([prof_full / "synth_cg_full.hpp"])
             self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
             self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
-            self.assertEqual(width_report["summary"]["function_count"], 43)
+            self.assertEqual(width_report["summary"]["function_count"], 48)
 
 
 if __name__ == "__main__":
