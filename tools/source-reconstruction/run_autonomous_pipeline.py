@@ -10,7 +10,7 @@ Runs in a single unattended invocation from checked-in declarative profiles:
              both MSVC x86 (`vcvars32.bat`) and MSVC x64 (`vcvars64.bat`).
   Stage 2:   Runs automated Clang AST x64 widening (`widen_x64.py`) and native
              AMD64 PE32+ parity verification (`verify_native_x64_profile.py`)
-             across all 11 recovered Phase 1 BFBC2 modules.
+             across all 16 recovered BFBC2 modules.
   Stage 3:   Compiles and runs a matched Win32 x86 (`/O2`) vs widened native
              Win64 x64 (`/O2`) performance benchmark on real recovered BFBC2
              functions, verifying bit-exact checksum parity and measuring
@@ -543,7 +543,9 @@ def stage3_x86_vs_x64_benchmark(
     x64_exe = bench_dir / "bench_x64.exe"
     x64_cpp_files: list[Path] = []
     x64_inc_dirs: list[Path] = []
-    for mod_report in widening_reports.values():
+    bench_modules = ("thread_handle_table", "startup_slots_01405b80")
+    for mod_name in bench_modules:
+        mod_report = widening_reports.get(mod_name, {})
         for file_rep in mod_report.get("files", []):
             out_str = file_rep.get("output")
             if not out_str:

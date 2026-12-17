@@ -1,17 +1,19 @@
 """Stage S5 end-to-end native x64 compilation and 1:1 behavioral parity verifier.
 
-Widens ALL 11 recovered Phase 1 BFBC2 C++ startup profiles
+Widens ALL 16 recovered BFBC2 C++ profiles
 (`thread_handle_table`, `startup_slots_01405b6c`, `startup_slot_01405b70`,
 `startup_slots_01405b74`, `startup_slots_01405b80`, `startup_slots_01405b8c`,
 `startup_slots_01405b9c`, `startup_slots_01405bb4`, `startup_bulk_auto`,
-`startup_bulk_cs`, `startup_bulk_typeinfo`) with
+`startup_bulk_cs`, `startup_bulk_typeinfo`, `havok_mopp_assembler`,
+`startup_bulk_typeinfo_4arg_0`, `startup_bulk_typeinfo_4arg_1`,
+`startup_bulk_typeinfo_4arg_2`, `startup_bulk_typeinfo_4arg_3`) with
 `widen_x64.py`, guards x86-only layout assertions and shared struct definitions
 in the staged / widened output copies (leaving Phase 1 profile sources
 untouched), lowers x86-only inline x87 asm fallbacks to `<cmath>`, compiles all
-11 widened modules together with a native Win64 parity driver into a real AMD64
+16 widened modules together with a native Win64 parity driver into a real AMD64
 PE32+ executable (`native_x64_parity.exe`), verifies the PE header with
 `pefile` (`Machine == 0x8664`, `Magic == 0x20B`), and executes N fresh native
-x64 runs verifying behavioral parity across all 11 recovered modules and real
+x64 runs verifying behavioral parity across all 16 recovered modules and real
 Win64 `InitializeCriticalSection`/`DeleteCriticalSection` and `TlsAlloc`/`TlsFree`.
 """
 
@@ -146,6 +148,50 @@ TARGET_MODULES: tuple[dict[str, Any], ...] = (
         ],
         "fixed_wire_structs": ["StartupBulkTypeinfoTypeInfoStatic12Storage32"],
     },
+    {
+        "module": "havok_mopp_assembler",
+        "sources": [
+            PROFILES_DIR / "havok_mopp_assembler" / "havok_mopp_assembler.hpp",
+            PROFILES_DIR / "havok_mopp_assembler" / "havok_mopp_assembler.cpp",
+        ],
+        "fixed_wire_structs": [
+            "MoppCodeInfo32",
+            "MoppNodeBounds32",
+            "HkpMoppDefaultAssembler32",
+        ],
+    },
+    {
+        "module": "startup_bulk_typeinfo_4arg_0",
+        "sources": [
+            PROFILES_DIR / "startup_bulk_typeinfo_4arg_0" / "startup_bulk_typeinfo_4arg_0.hpp",
+            PROFILES_DIR / "startup_bulk_typeinfo_4arg_0" / "startup_bulk_typeinfo_4arg_0.cpp",
+        ],
+        "fixed_wire_structs": [],
+    },
+    {
+        "module": "startup_bulk_typeinfo_4arg_1",
+        "sources": [
+            PROFILES_DIR / "startup_bulk_typeinfo_4arg_1" / "startup_bulk_typeinfo_4arg_1.hpp",
+            PROFILES_DIR / "startup_bulk_typeinfo_4arg_1" / "startup_bulk_typeinfo_4arg_1.cpp",
+        ],
+        "fixed_wire_structs": [],
+    },
+    {
+        "module": "startup_bulk_typeinfo_4arg_2",
+        "sources": [
+            PROFILES_DIR / "startup_bulk_typeinfo_4arg_2" / "startup_bulk_typeinfo_4arg_2.hpp",
+            PROFILES_DIR / "startup_bulk_typeinfo_4arg_2" / "startup_bulk_typeinfo_4arg_2.cpp",
+        ],
+        "fixed_wire_structs": [],
+    },
+    {
+        "module": "startup_bulk_typeinfo_4arg_3",
+        "sources": [
+            PROFILES_DIR / "startup_bulk_typeinfo_4arg_3" / "startup_bulk_typeinfo_4arg_3.hpp",
+            PROFILES_DIR / "startup_bulk_typeinfo_4arg_3" / "startup_bulk_typeinfo_4arg_3.cpp",
+        ],
+        "fixed_wire_structs": [],
+    },
 )
 
 PARITY_DRIVER_SOURCE = r"""#include <cmath>
@@ -170,6 +216,11 @@ PARITY_DRIVER_SOURCE = r"""#include <cmath>
 #include "startup_bulk_auto.hpp"
 #include "startup_bulk_cs.hpp"
 #include "startup_bulk_typeinfo.hpp"
+#include "havok_mopp_assembler.hpp"
+#include "startup_bulk_typeinfo_4arg_0.hpp"
+#include "startup_bulk_typeinfo_4arg_1.hpp"
+#include "startup_bulk_typeinfo_4arg_2.hpp"
+#include "startup_bulk_typeinfo_4arg_3.hpp"
 
 using namespace win2win::recovered;
 
@@ -1451,6 +1502,247 @@ bool check_startup_bulk_typeinfo() {
     return check_typeinfo_words(obj, exp_0137b7a0);
 }
 
+// ---------------------------------------------------------------------------
+// Module 12: havok_mopp_assembler (Havok hkpMoppDefaultAssembler RTTI class)
+// ---------------------------------------------------------------------------
+
+struct HavokMoppMock {
+    int tls_get_calls = 0;
+    int dealloc_calls = 0;
+    std::uint32_t last_mgr_va = 0u;
+    HkpMoppDefaultAssembler32* last_obj = nullptr;
+    std::uint32_t last_num_bytes = 0u;
+    std::uint32_t last_mem_class = 0u;
+};
+
+HavokMoppMock g_mopp;
+
+std::uint32_t mopp_tls_get_value(std::uint32_t idx) {
+    ++g_mopp.tls_get_calls;
+    void* val = ::TlsGetValue(static_cast<DWORD>(idx));
+    return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(val));
+}
+
+void mopp_deallocate_chunk(
+    std::uint32_t memory_mgr_va,
+    HkpMoppDefaultAssembler32* obj,
+    std::uint32_t num_bytes,
+    std::uint32_t mem_class) {
+    ++g_mopp.dealloc_calls;
+    g_mopp.last_mgr_va = memory_mgr_va;
+    g_mopp.last_obj = obj;
+    g_mopp.last_num_bytes = num_bytes;
+    g_mopp.last_mem_class = mem_class;
+}
+
+bool check_havok_mopp_assembler() {
+    g_mopp = HavokMoppMock{};
+
+    HkpMoppDefaultAssembler32 asm_obj{};
+    std::memset(&asm_obj, 0, sizeof(asm_obj));
+    asm_obj.vtable_va = kHkpMoppDefaultAssemblerVtableVa;
+    asm_obj.mem_size_and_flags = 0x0064u;
+    asm_obj.reference_count = 1u;
+
+    // 1. getNumSplitDirections + getSplitDirections
+    if (recovered_mopp_default_assembler_get_num_splits(&asm_obj) != 13u ||
+        recovered_mopp_default_assembler_get_split_dirs_va(&asm_obj) != 0x0187E3B0u) {
+        return false;
+    }
+
+    // 2. calcCodeInfo: X-dominant, Y-dominant, and Z-dominant MOPP quantization
+    constexpr double kQuantRange = 254.0;
+    constexpr double kScaleMult = 65536.0;
+
+    // X-dominant (dx=100, dy=10, dz=20)
+    MoppNodeBounds32 bx{0u, 0u, 0u, -10.0f, 90.0f, 2.0f, 12.0f, -5.0f, 15.0f};
+    MoppCodeInfo32 out_x{};
+    recovered_mopp_default_assembler_calc_code_info(&asm_obj, &bx, &out_x);
+    const float exp_scale_x = static_cast<float>((kQuantRange / 100.0) * kScaleMult);
+    if (out_x.offset[0] != -10.0f || out_x.offset[1] != 2.0f ||
+        out_x.offset[2] != -5.0f || !approx_eq(out_x.offset[3], exp_scale_x, 1e-2f)) {
+        return false;
+    }
+
+    // Y-dominant (dx=5, dy=80, dz=10)
+    MoppNodeBounds32 by{0u, 0u, 0u, 1.0f, 6.0f, -20.0f, 60.0f, 3.0f, 13.0f};
+    MoppCodeInfo32 out_y{};
+    recovered_mopp_default_assembler_calc_code_info(&asm_obj, &by, &out_y);
+    const float exp_scale_y = static_cast<float>((kQuantRange / 80.0) * kScaleMult);
+    if (out_y.offset[0] != 1.0f || out_y.offset[1] != -20.0f ||
+        out_y.offset[2] != 3.0f || !approx_eq(out_y.offset[3], exp_scale_y, 1e-2f)) {
+        return false;
+    }
+
+    // Z-dominant (dx=2, dy=3, dz=250)
+    MoppNodeBounds32 bz{0u, 0u, 0u, 0.5f, 2.5f, 1.5f, 4.5f, -50.0f, 200.0f};
+    MoppCodeInfo32 out_z{};
+    recovered_mopp_default_assembler_calc_code_info(&asm_obj, &bz, &out_z);
+    const float exp_scale_z = static_cast<float>((kQuantRange / 250.0) * kScaleMult);
+    if (out_z.offset[0] != 0.5f || out_z.offset[1] != 1.5f ||
+        out_z.offset[2] != -50.0f || !approx_eq(out_z.offset[3], exp_scale_z, 1e-2f)) {
+        return false;
+    }
+
+    // 3. Non-deleting dtor (flags=0)
+    HavokMoppRuntimeOps ops{};
+    ops.tls_get_value = &mopp_tls_get_value;
+    ops.deallocate_chunk = &mopp_deallocate_chunk;
+
+    asm_obj.vtable_va = kHkpMoppDefaultAssemblerVtableVa;
+    HkpMoppDefaultAssembler32* ret0 =
+        recovered_mopp_default_assembler_scalar_dtor(&asm_obj, 0u, 0u, &ops);
+    if (ret0 != &asm_obj || asm_obj.vtable_va != kHkBaseObjectVtableVa ||
+        g_mopp.tls_get_calls != 0 || g_mopp.dealloc_calls != 0) {
+        return false;
+    }
+
+    // 4. Deleting dtor (flags=1) with real Win64 TlsAlloc/TlsSetValue/TlsGetValue/TlsFree
+    const DWORD tls_slot = ::TlsAlloc();
+    if (tls_slot == TLS_OUT_OF_INDEXES) {
+        return false;
+    }
+    constexpr std::uint32_t kSentinelMgrVa = 0x01A2B3C4u;
+    if (::TlsSetValue(tls_slot, reinterpret_cast<LPVOID>(static_cast<std::uintptr_t>(kSentinelMgrVa))) == 0) {
+        ::TlsFree(tls_slot);
+        return false;
+    }
+
+    asm_obj.vtable_va = kHkpMoppDefaultAssemblerVtableVa;
+    asm_obj.mem_size_and_flags = 0x0064u;
+    HkpMoppDefaultAssembler32* ret1 = recovered_mopp_default_assembler_scalar_dtor(
+        &asm_obj, 1u, static_cast<std::uint32_t>(tls_slot), &ops);
+    const BOOL tls_freed = ::TlsFree(tls_slot);
+
+    return (tls_freed != 0 &&
+            ret1 == &asm_obj &&
+            asm_obj.vtable_va == kHkBaseObjectVtableVa &&
+            g_mopp.tls_get_calls == 1 &&
+            g_mopp.dealloc_calls == 1 &&
+            g_mopp.last_mgr_va == kSentinelMgrVa &&
+            g_mopp.last_obj == &asm_obj &&
+            g_mopp.last_num_bytes == 0x0064u &&
+            g_mopp.last_mem_class == kHkMemoryClassCdinfo);
+}
+
+// ---------------------------------------------------------------------------
+// Modules 13-16: startup_bulk_typeinfo_4arg_{0,1,2,3} (4arg_atexit ClassInfo)
+// ---------------------------------------------------------------------------
+
+template <typename NodeT>
+struct Ti4ShardCounters {
+    int base_ctor_calls = 0;
+};
+
+Ti4ShardCounters<StartupBulkTypeinfo4arg0ClassInfoNode32> g_ti4_0;
+Ti4ShardCounters<StartupBulkTypeinfo4arg1ClassInfoNode32> g_ti4_1;
+Ti4ShardCounters<StartupBulkTypeinfo4arg2ClassInfoNode32> g_ti4_2;
+Ti4ShardCounters<StartupBulkTypeinfo4arg3ClassInfoNode32> g_ti4_3;
+
+void ti4_0_base_ctor(StartupBulkTypeinfo4arg0ClassInfoNode32* node, std::uint32_t info_ptr) {
+    ++g_ti4_0.base_ctor_calls;
+    node->info_ptr = info_ptr;
+}
+void ti4_1_base_ctor(StartupBulkTypeinfo4arg1ClassInfoNode32* node, std::uint32_t info_ptr) {
+    ++g_ti4_1.base_ctor_calls;
+    node->info_ptr = info_ptr;
+}
+void ti4_2_base_ctor(StartupBulkTypeinfo4arg2ClassInfoNode32* node, std::uint32_t info_ptr) {
+    ++g_ti4_2.base_ctor_calls;
+    node->info_ptr = info_ptr;
+}
+void ti4_3_base_ctor(StartupBulkTypeinfo4arg3ClassInfoNode32* node, std::uint32_t info_ptr) {
+    ++g_ti4_3.base_ctor_calls;
+    node->info_ptr = info_ptr;
+}
+
+template <typename NodeT, typename OpsT, typename InitFnA, typename CleanupFnA,
+          typename InitFnB, typename CleanupFnB>
+bool exercise_ti4_shard(
+    const OpsT& ops,
+    int& base_ctor_calls,
+    InitFnA init_a,
+    CleanupFnA cleanup_a,
+    InitFnB init_b,
+    CleanupFnB cleanup_b) {
+    constexpr std::uint32_t kDtorVtable = 0x0140c5f4u;
+    base_ctor_calls = 0;
+
+    NodeT node_a{};
+    NodeT node_b{};
+    std::uint8_t init_flag = 0u;
+    NodeT* list_head = nullptr;
+
+    const int atexit_before = g_rt.atexit_calls;
+    init_a(&node_a, &node_a, &init_flag, &list_head, &ops, &dummy_cleanup_a);
+    if (init_flag != 1u || list_head != &node_a || node_a.next_registered != nullptr ||
+        node_a.info_ptr == 0u || g_rt.atexit_calls != atexit_before + 1 ||
+        g_rt.last_atexit_fn != &dummy_cleanup_a) {
+        return false;
+    }
+
+    init_b(&node_b, &node_a, &init_flag, &list_head, &ops, &dummy_cleanup_b);
+    if (list_head != &node_b || node_b.next_registered != &node_a ||
+        node_b.parent != &node_a || node_a.first_child != &node_b ||
+        node_b.info_ptr == 0u || g_rt.atexit_calls != atexit_before + 2 ||
+        g_rt.last_atexit_fn != &dummy_cleanup_b) {
+        return false;
+    }
+
+    // LIFO unlink: cleanup_b first, then cleanup_a
+    cleanup_b(&node_b, &list_head);
+    if (list_head != &node_a || node_b.vtable != kDtorVtable) {
+        return false;
+    }
+
+    cleanup_a(&node_a, &list_head);
+    return (list_head == nullptr && node_a.vtable == kDtorVtable && base_ctor_calls == 2);
+}
+
+bool check_startup_bulk_typeinfo_4arg() {
+    StartupBulkTypeinfo4arg0Ops ops0{&bridge_register_atexit, &ti4_0_base_ctor};
+    if (!exercise_ti4_shard<StartupBulkTypeinfo4arg0ClassInfoNode32>(
+            ops0,
+            g_ti4_0.base_ctor_calls,
+            &recovered_init_typeinfo_register_0136eeb0,
+            &recovered_cleanup_ti4_01380ff0,
+            &recovered_init_typeinfo_register_0136eee0,
+            &recovered_cleanup_ti4_01381000)) {
+        return false;
+    }
+
+    StartupBulkTypeinfo4arg1Ops ops1{&bridge_register_atexit, &ti4_1_base_ctor};
+    if (!exercise_ti4_shard<StartupBulkTypeinfo4arg1ClassInfoNode32>(
+            ops1,
+            g_ti4_1.base_ctor_calls,
+            &recovered_init_typeinfo_register_0138d6b0,
+            &recovered_cleanup_ti4_0138d740,
+            &recovered_init_typeinfo_register_0138dc10,
+            &recovered_cleanup_ti4_0138dc60)) {
+        return false;
+    }
+
+    StartupBulkTypeinfo4arg2Ops ops2{&bridge_register_atexit, &ti4_2_base_ctor};
+    if (!exercise_ti4_shard<StartupBulkTypeinfo4arg2ClassInfoNode32>(
+            ops2,
+            g_ti4_2.base_ctor_calls,
+            &recovered_init_typeinfo_register_013ba920,
+            &recovered_cleanup_ti4_013baa30,
+            &recovered_init_typeinfo_register_013ba950,
+            &recovered_cleanup_ti4_013baa40)) {
+        return false;
+    }
+
+    StartupBulkTypeinfo4arg3Ops ops3{&bridge_register_atexit, &ti4_3_base_ctor};
+    return exercise_ti4_shard<StartupBulkTypeinfo4arg3ClassInfoNode32>(
+        ops3,
+        g_ti4_3.base_ctor_calls,
+        &recovered_init_typeinfo_register_0137d340,
+        &recovered_cleanup_ti4_01384680,
+        &recovered_init_typeinfo_register_0137d370,
+        &recovered_cleanup_ti4_01384690);
+}
+
 } // namespace
 
 int main() {
@@ -1468,10 +1760,12 @@ int main() {
     const bool ok_bulk_auto = check_startup_bulk_auto();
     const bool ok_bulk_cs = check_startup_bulk_cs();
     const bool ok_bulk_typeinfo = check_startup_bulk_typeinfo();
+    const bool ok_havok_mopp = check_havok_mopp_assembler();
+    const bool ok_bulk_ti4 = check_startup_bulk_typeinfo_4arg();
     const bool all_ok = is_64bit && ok_tht && ok_tls_atomic && ok_sincos && ok_vtable &&
                         ok_single_mgr && ok_timer && ok_atl_vec4 && ok_locks_ht &&
                         ok_type_cls && ok_pod_stream && ok_bulk_auto &&
-                        ok_bulk_cs && ok_bulk_typeinfo;
+                        ok_bulk_cs && ok_bulk_typeinfo && ok_havok_mopp && ok_bulk_ti4;
 
     std::printf(
         "{\"is_64bit\":%s,\"thread_handle_table\":%s,\"tls_and_atomic\":%s,"
@@ -1480,6 +1774,7 @@ int main() {
         "\"atl_and_vec4_01405b74\":%s,\"locks_and_hashtable_01405b8c\":%s,"
         "\"type_reg_and_classinfo_01405b9c\":%s,\"pod_copies_and_stream_01405bb4\":%s,"
         "\"startup_bulk_auto\":%s,\"startup_bulk_cs\":%s,\"startup_bulk_typeinfo\":%s,"
+        "\"havok_mopp_assembler\":%s,\"startup_bulk_typeinfo_4arg\":%s,"
         "\"all_passed\":%s,"
         "\"win64_cs_init\":%d,\"win64_cs_delete\":%d,"
         "\"win64_tls_alloc\":%d,\"win64_tls_free\":%d}\n",
@@ -1497,6 +1792,8 @@ int main() {
         ok_bulk_auto ? "true" : "false",
         ok_bulk_cs ? "true" : "false",
         ok_bulk_typeinfo ? "true" : "false",
+        ok_havok_mopp ? "true" : "false",
+        ok_bulk_ti4 ? "true" : "false",
         all_ok ? "true" : "false",
         g_rt.cs_init_calls,
         g_rt.cs_delete_calls,
@@ -1798,6 +2095,7 @@ def compile_native_x64_exe(
         cmd = [
             str(compiler_path),
             "/nologo",
+            "/MP",
             "/std:c++17",
             "/EHsc",
             "/O2",
@@ -2074,7 +2372,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Stage S5 native x64 widening, compilation, PE32+ verification, "
-            "and multi-launch behavioral parity verifier across all 11 BFBC2 profiles."
+            "and multi-launch behavioral parity verifier across all 16 BFBC2 profiles."
         )
     )
     parser.add_argument(

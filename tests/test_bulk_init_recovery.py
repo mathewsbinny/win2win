@@ -870,6 +870,243 @@ class TestBulkInitRecovery(unittest.TestCase):
                     offset=99,
                 )
 
+    def test_typeinfo_1arg_atexit_and_descriptor_quad_init(self) -> None:
+        base = 0x00400000
+        text_va = base + 0x1000
+        data_va = base + 0x2000
+
+        code = bytearray(0x600)
+
+        def place_fn(offset: int, body: bytes) -> int:
+            va = text_va + offset
+            code[offset : offset + len(body)] = body
+            return va
+
+        atexit_va = place_fn(0x000, b"\xc3")
+        ti_base_ctor_va = place_fn(0x008, b"\xc2\x04\x00")
+
+        list_head_va = data_va + 0x0100
+        node20_va = data_va + 0x0120
+        node24_va = data_va + 0x0140
+        quad_dst_va = data_va + 0x0180
+
+        inline_vtable = 0x0140B700
+        helper_vtable = 0x01411878
+        dtor_vtable = 0x0140C5F4
+
+        # Base dtor (0x004e5f70 shape): mov dword ptr [ecx], dtor_vtable ; ret
+        base_dtor_va = place_fn(0x020, b"\xc7\x01" + struct.pack("<I", dtor_vtable) + b"\xc3")
+
+        # Inline dtor (0x00429ba0 shape)
+        idtor_off = 0x040
+        idtor_va = text_va + idtor_off
+        id_p1 = (
+            b"\xc7\x01" + struct.pack("<I", inline_vtable)  # +00 (6)
+            + b"\xa1" + struct.pack("<I", list_head_va)  # +06 (5)
+            + b"\x33\xd2"  # +0b (2) xor edx, edx
+            + b"\x85\xc0"  # +0d (2) test eax, eax
+            + b"\x74\x26"  # +0f (2) je +0x26 -> +0x37 (55)
+            + b"\x3b\xc1"  # +11 (2) cmp eax, ecx
+            + b"\x74\x0e"  # +13 (2) je +0x0e -> +0x23 (35)
+            + b"\x8b\xd0"  # +15 (2) mov edx, eax
+            + b"\x8b\x40\x08"  # +17 (3) mov eax, [eax+8]
+            + b"\x85\xc0"  # +1a (2) test eax, eax
+            + b"\x75\xf3"  # +1c (2) jne -13 -> +0x11 (17)
+        )
+        id_p2 = (
+            id_p1
+            + b"\xe9" + _rel32(idtor_va + len(id_p1), 5, base_dtor_va)  # +1e (5)
+            + b"\x85\xd2"  # +23 (2) test edx, edx
+            + b"\x8b\x41\x08"  # +25 (3) mov eax, [ecx+8]
+            + b"\x75\x0a"  # +28 (2) jne +0x0a -> +0x34 (52)
+            + b"\xa3" + struct.pack("<I", list_head_va)  # +2a (5)
+        )
+        id_p3 = (
+            id_p2
+            + b"\xe9" + _rel32(idtor_va + len(id_p2), 5, base_dtor_va)  # +2f (5)
+            + b"\x89\x42\x08"  # +34 (3) mov [edx+8], eax
+        )
+        inline_dtor_va = place_fn(
+            idtor_off,
+            id_p3 + b"\xe9" + _rel32(idtor_va + len(id_p3), 5, base_dtor_va),
+        )
+
+        # Inline ctor (0x0043c390 shape)
+        ictor_off = 0x0A0
+        ictor_va = text_va + ictor_off
+        ic_p1 = b"\x8b\x44\x24\x04\x56\x50\x8b\xf1"
+        inline_ctor_va = place_fn(
+            ictor_off,
+            ic_p1
+            + b"\xe8" + _rel32(ictor_va + len(ic_p1), 5, ti_base_ctor_va)
+            + b"\xc7\x06" + struct.pack("<I", inline_vtable)
+            + b"\xc7\x46\x10\x00\x00\x00\x00"
+            + b"\x8b\x0d" + struct.pack("<I", list_head_va)
+            + b"\x89\x4e\x08"
+            + b"\x89\x35" + struct.pack("<I", list_head_va)
+            + b"\x8b\xc6\x5e\xc2\x04\x00",
+        )
+
+        # Helper prepend (0x004293f0 shape) & unlink (0x00429410 shape)
+        prepend_va = place_fn(
+            0x0F0,
+            b"\x8b\x44\x24\x04"
+            + b"\x8b\x0d" + struct.pack("<I", list_head_va)
+            + b"\x89\x48\x08"
+            + b"\xa3" + struct.pack("<I", list_head_va)
+            + b"\xc3",
+        )
+        unlink_va = place_fn(
+            0x110,
+            b"\xa1" + struct.pack("<I", list_head_va)
+            + b"\x33\xc9\x85\xc0\x74\x26\x8b\x54\x24\x04\x90"
+            + b"\x3b\xc2\x74\x0a\x8b\xc8\x8b\x40\x08\x85\xc0\x75\xf3\xc3"
+            + b"\x85\xc9\x75\x09\x8b\x42\x08"
+            + b"\xa3" + struct.pack("<I", list_head_va)
+            + b"\xc3\x8b\x52\x08\x89\x51\x08\xc3",
+        )
+
+        # Helper ctor (0x005008e0 shape)
+        hctor_off = 0x160
+        hctor_va = text_va + hctor_off
+        hc_p1 = b"\x8b\x44\x24\x04\x56\x50\x8b\xf1"
+        hc_p2 = (
+            hc_p1
+            + b"\xe8" + _rel32(hctor_va + len(hc_p1), 5, ti_base_ctor_va)
+            + b"\x33\xc0\x56"
+            + b"\xc7\x06" + struct.pack("<I", helper_vtable)
+            + b"\x89\x46\x10\x89\x46\x14"
+        )
+        helper_ctor_va = place_fn(
+            hctor_off,
+            hc_p2
+            + b"\xe8" + _rel32(hctor_va + len(hc_p2), 5, prepend_va)
+            + b"\x83\xc4\x04\x8b\xc6\x5e\xc2\x04\x00",
+        )
+
+        # Helper dtor (0x004ebda0 shape)
+        hdtor_off = 0x1B0
+        hdtor_va = text_va + hdtor_off
+        hd_p1 = b"\x56\x8b\xf1\x56\xc7\x06" + struct.pack("<I", helper_vtable)
+        helper_dtor_va = place_fn(
+            hdtor_off,
+            hd_p1
+            + b"\xe8" + _rel32(hdtor_va + len(hd_p1), 5, unlink_va)
+            + b"\x83\xc4\x04\xc7\x06" + struct.pack("<I", dtor_vtable)
+            + b"\x5e\xc3",
+        )
+
+        # Cleanups
+        c1_off = 0x1E0
+        cleanup1_va = place_fn(
+            c1_off,
+            b"\xb9" + struct.pack("<I", node20_va)
+            + b"\xe9" + _rel32(text_va + c1_off + 5, 5, inline_dtor_va),
+        )
+        c2_off = 0x1F0
+        cleanup2_va = place_fn(
+            c2_off,
+            b"\xb9" + struct.pack("<I", node24_va)
+            + b"\xe9" + _rel32(text_va + c2_off + 5, 5, helper_dtor_va),
+        )
+
+        # Pure-leaf imm32 getter (0x00c5b790 shape)
+        getter_va = place_fn(0x200, b"\xb8" + struct.pack("<I", 0x0148EBA4) + b"\xc3")
+
+        slots: list[int] = []
+
+        # Slot 1: typeinfo_1arg_atexit (1arg_inline)
+        off = 0x220
+        fn_va = text_va + off
+        p1 = b"\x68" + struct.pack("<I", 0x01BF0638) + b"\xb9" + struct.pack("<I", node20_va)
+        p2 = p1 + b"\xe8" + _rel32(fn_va + len(p1), 5, inline_ctor_va) + b"\x68" + struct.pack("<I", cleanup1_va)
+        slots.append(place_fn(off, p2 + b"\xe8" + _rel32(fn_va + len(p2), 5, atexit_va) + b"\x59\xc3"))
+
+        # Slot 2: typeinfo_1arg_atexit (1arg_helper)
+        off = 0x250
+        fn_va = text_va + off
+        p1 = b"\x68" + struct.pack("<I", 0x01BF05EC) + b"\xb9" + struct.pack("<I", node24_va)
+        p2 = p1 + b"\xe8" + _rel32(fn_va + len(p1), 5, helper_ctor_va) + b"\x68" + struct.pack("<I", cleanup2_va)
+        slots.append(place_fn(off, p2 + b"\xe8" + _rel32(fn_va + len(p2), 5, atexit_va) + b"\x59\xc3"))
+
+        # Slot 3: descriptor_quad_init
+        off = 0x280
+        fn_va = text_va + off
+        slots.append(
+            place_fn(
+                off,
+                b"\xe8" + _rel32(fn_va, 5, getter_va)
+                + b"\xc7\x05" + struct.pack("<II", quad_dst_va + 0, 0x01480FC0)
+                + b"\xc7\x05" + struct.pack("<II", quad_dst_va + 4, 0x00C5B760)
+                + b"\xc7\x05" + struct.pack("<II", quad_dst_va + 8, 0x00C5B780)
+                + b"\xa3" + struct.pack("<I", quad_dst_va + 12)
+                + b"\xc3",
+            )
+        )
+
+        data = bytearray(0x300)
+        table_off = 0x020
+        for i, target in enumerate(slots):
+            struct.pack_into("<I", data, table_off + i * 4, target)
+
+        pe_bytes = bytes(make_pe(bytes(code), bytes(data), base=base))
+        table_start = data_va + table_off
+        table_end = table_start + len(slots) * 4
+
+        with TemporaryDirectory(prefix="w2w-bulk-ctors-test-") as tmp:
+            tmp_dir = Path(tmp)
+            pe_path = tmp_dir / "synthetic_ctors.exe"
+            pe_path.write_bytes(pe_bytes)
+            census = scan_initializer_table(pe_path, table_start=table_start, table_end=table_end)
+
+            self.assertEqual(census["non_null_slots"], 3)
+            self.assertEqual(census["auto_emittable_slots"], 3)
+            self.assertEqual(
+                census["family_counts"],
+                {"typeinfo_1arg_atexit": 2, "descriptor_quad_init": 1},
+            )
+            ti1_slots = [s for s in census["slots"] if s["family"] == "typeinfo_1arg_atexit"]
+            self.assertEqual([s["details"]["variant"] for s in ti1_slots], ["1arg_inline", "1arg_helper"])
+
+            prof_dir = tmp_dir / "synth_bulk_ctors"
+            summary = emit_declarative_profile(
+                census,
+                out_dir=prof_dir,
+                profile_name="synth_bulk_ctors",
+                families=["typeinfo_1arg_atexit", "descriptor_quad_init"],
+            )
+            self.assertEqual(summary["slot_count"], 3)
+            self.assertEqual(summary["region_count"], 13)
+
+            hpp = (prof_dir / "synth_bulk_ctors.hpp").read_text(encoding="utf-8")
+            self.assertIn("struct SynthBulkCtorsTypeInfo1ArgNode32", hpp)
+            self.assertIn("struct SynthBulkCtorsTypeInfo1ArgNode24_32", hpp)
+            self.assertIn("struct SynthBulkCtorsDescriptorQuad32", hpp)
+
+            profile = json.loads((prof_dir / "profile.json").read_bytes())
+            with pefile.PE(data=pe_bytes, fast_load=True) as pe:
+                verify_pe_bindings(pe, profile, None)
+                outputs = [emulate_scenario(pe, profile, sc) for sc in profile["scenarios"]]
+
+            # Extract order:
+            #   [0] list_head
+            #   [1..3] node20 (vtable, next_registered, field_10)
+            #   [4..7] node24 (vtable, next_registered, field_10, field_14)
+            #   [8..11] quad (words[0..3])
+            #   [12] base_ctor_count, [13] cleanup_count, ...
+            # Scenario 0 & 1 run LIFO cleanups -> list_head == 0, both vtables == dtor_vtable
+            self.assertEqual(outputs[0][0], 0)
+            self.assertEqual(outputs[0][1], dtor_vtable)
+            self.assertEqual(outputs[0][4], dtor_vtable)
+            self.assertEqual(outputs[0][8:12], [0x01480FC0, 0x00C5B760, 0x00C5B780, 0x0148EBA4])
+            self.assertEqual(outputs[0][12:14], [2, 2])
+
+            # Scenario 2 skips cleanups -> list_head == node24_va, node24.next == node20_va, node20.next == 0
+            self.assertEqual(outputs[2][0], node24_va)
+            self.assertEqual(outputs[2][1:4], [inline_vtable, 0, 0])
+            self.assertEqual(outputs[2][4:8], [helper_vtable, node20_va, 0, 0])
+            self.assertEqual(outputs[2][8:12], [0x01480FC0, 0x00C5B760, 0x00C5B780, 0x0148EBA4])
+
 
 if __name__ == "__main__":
     unittest.main()

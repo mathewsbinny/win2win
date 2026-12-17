@@ -135,6 +135,8 @@ jobs:
         run: python -B tests/test_plan_from_cfg.py -v
       - name: Verify Stage S3 bulk C++ initializer classifier and auto-emitter
         run: python -B tests/test_bulk_init_recovery.py -v
+      - name: Verify Stage S3 bulk non-initializer RTTI method classifier and auto-emitter
+        run: python -B tests/test_bulk_rtti_recovery.py -v
       - name: Verify Stage S5 Phase 2 value-width and layout classifier
         run: python -B tests/test_classify_widths.py -v
       - name: Verify Stage S5 Clang x64 widening contracts

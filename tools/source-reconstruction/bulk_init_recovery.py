@@ -46,6 +46,8 @@ AUTO_EMITTABLE_FAMILIES = (
     "atexit_only",
     "cs_init_atexit",
     "typeinfo_register",
+    "typeinfo_1arg_atexit",
+    "descriptor_quad_init",
 )
 
 GPR32_NAMES = {"eax", "ecx", "edx", "ebx", "esi", "edi"}
@@ -893,6 +895,362 @@ def _inspect_class_info_cleanup(
     return None
 
 
+def _inspect_ti1_base_dtor(
+    pe: pefile.PE,
+    md: Cs,
+    base_dtor_va: int,
+    cache: dict[tuple[str, int], Any] | None = None,
+) -> dict[str, Any] | None:
+    """Verify `mov dword ptr [ecx], dtor_vtable_va ; ret` (`0x004e5f70` shape)."""
+    key = ("ti1_base_dtor", base_dtor_va)
+    if cache is not None and key in cache:
+        return cache[key]
+
+    insns, end_va, raw = _disasm_function(pe, md, base_dtor_va, max_bytes=16, max_insns=4)
+    result: dict[str, Any] | None = None
+    if (
+        len(insns) == 2
+        and insns[0].mnemonic == "mov"
+        and len(insns[0].operands) == 2
+        and _is_base_disp_mem(insns[0].operands[0], X86_REG_ECX, 4) == 0
+        and _is_ret(insns[1])
+    ):
+        dtor_vtable_va = _is_imm(insns[0].operands[1])
+        if dtor_vtable_va is not None:
+            result = {
+                "base_dtor_va": hex32(base_dtor_va),
+                "base_dtor_end_va": hex32(end_va),
+                "base_dtor_size": len(raw),
+                "base_dtor_sha256": sha256_hex(raw),
+                "dtor_vtable_va": hex32(dtor_vtable_va),
+            }
+
+    if cache is not None:
+        cache[key] = result
+    return result
+
+
+def _inspect_ti1_inline_dtor(
+    pe: pefile.PE,
+    md: Cs,
+    dtor_va: int,
+    expected_vtable_va: int,
+    expected_list_head_va: int,
+    cache: dict[tuple[str, int], Any] | None = None,
+) -> dict[str, Any] | None:
+    """Verify 1-arg TypeInfo inline-unlink destructor (`0x00429ba0` shape)."""
+    key = ("ti1_inline_dtor", dtor_va)
+    if cache is not None and key in cache:
+        return cache[key]
+
+    insns, raw = _disasm_bytes(pe, md, dtor_va, max_bytes=80)
+    result: dict[str, Any] | None = None
+    core = [i for i in insns[:22] if i.mnemonic != "nop"]
+    if len(core) >= 19:
+        jmp1 = _is_imm(core[11].operands[0]) if core[11].mnemonic == "jmp" and len(core[11].operands) == 1 else None
+        jmp2 = _is_imm(core[16].operands[0]) if core[16].mnemonic == "jmp" and len(core[16].operands) == 1 else None
+        jmp3 = _is_imm(core[18].operands[0]) if core[18].mnemonic == "jmp" and len(core[18].operands) == 1 else None
+        ok = (
+            jmp1 is not None
+            and jmp1 == jmp2 == jmp3
+            and core[0].mnemonic == "mov"
+            and _is_base_disp_mem(core[0].operands[0], X86_REG_ECX, 4) == 0
+            and _is_imm(core[0].operands[1]) == expected_vtable_va
+            and core[1].mnemonic == "mov"
+            and _is_reg(core[1].operands[0], X86_REG_EAX) is not None
+            and _is_abs_mem(core[1].operands[1], 4) == expected_list_head_va
+            and core[2].mnemonic == "xor"
+            and _is_reg(core[2].operands[0], X86_REG_EDX) is not None
+            and _is_reg(core[2].operands[1], X86_REG_EDX) is not None
+            and core[3].mnemonic == "test"
+            and _is_reg(core[3].operands[0], X86_REG_EAX) is not None
+            and _is_reg(core[3].operands[1], X86_REG_EAX) is not None
+            and core[4].mnemonic == "je"
+            and _is_imm(core[4].operands[0]) == core[18].address
+            and core[5].mnemonic == "cmp"
+            and _is_reg(core[5].operands[0], X86_REG_EAX) is not None
+            and _is_reg(core[5].operands[1], X86_REG_ECX) is not None
+            and core[6].mnemonic == "je"
+            and _is_imm(core[6].operands[0]) == core[12].address
+            and core[7].mnemonic == "mov"
+            and _is_reg(core[7].operands[0], X86_REG_EDX) is not None
+            and _is_reg(core[7].operands[1], X86_REG_EAX) is not None
+            and core[8].mnemonic == "mov"
+            and _is_reg(core[8].operands[0], X86_REG_EAX) is not None
+            and _is_base_disp_mem(core[8].operands[1], X86_REG_EAX, 4) == 8
+            and core[9].mnemonic == "test"
+            and _is_reg(core[9].operands[0], X86_REG_EAX) is not None
+            and _is_reg(core[9].operands[1], X86_REG_EAX) is not None
+            and core[10].mnemonic == "jne"
+            and _is_imm(core[10].operands[0]) == core[5].address
+            and core[12].mnemonic == "test"
+            and _is_reg(core[12].operands[0], X86_REG_EDX) is not None
+            and _is_reg(core[12].operands[1], X86_REG_EDX) is not None
+            and core[13].mnemonic == "mov"
+            and _is_reg(core[13].operands[0], X86_REG_EAX) is not None
+            and _is_base_disp_mem(core[13].operands[1], X86_REG_ECX, 4) == 8
+            and core[14].mnemonic == "jne"
+            and _is_imm(core[14].operands[0]) == core[17].address
+            and core[15].mnemonic == "mov"
+            and _is_abs_mem(core[15].operands[0], 4) == expected_list_head_va
+            and _is_reg(core[15].operands[1], X86_REG_EAX) is not None
+            and core[17].mnemonic == "mov"
+            and _is_base_disp_mem(core[17].operands[0], X86_REG_EDX, 4) == 8
+            and _is_reg(core[17].operands[1], X86_REG_EAX) is not None
+        )
+        if ok:
+            base_dtor_info = _inspect_ti1_base_dtor(pe, md, jmp1, cache)
+            if base_dtor_info is not None:
+                end_va = core[18].address + core[18].size
+                fn_raw = raw[: end_va - dtor_va]
+                result = {
+                    "dtor_va": hex32(dtor_va),
+                    "dtor_end_va": hex32(end_va),
+                    "dtor_size": len(fn_raw),
+                    "dtor_sha256": sha256_hex(fn_raw),
+                    **base_dtor_info,
+                }
+
+    if cache is not None:
+        cache[key] = result
+    return result
+
+
+def _inspect_ti1_inline_ctor(
+    pe: pefile.PE,
+    md: Cs,
+    ctor_va: int,
+    cache: dict[tuple[str, int], Any] | None = None,
+) -> dict[str, Any] | None:
+    """Verify 1-arg TypeInfo inline-prepend constructor (`0x0043c390` shape)."""
+    key = ("ti1_inline_ctor", ctor_va)
+    if cache is not None and key in cache:
+        return cache[key]
+
+    insns, end_va, raw = _disasm_function(pe, md, ctor_va, max_bytes=64, max_insns=16)
+    result: dict[str, Any] | None = None
+    if len(insns) == 13 and _is_ret_imm(insns[12], 4):
+        base_ctor_va = (
+            _is_imm(insns[4].operands[0])
+            if insns[4].mnemonic == "call" and len(insns[4].operands) == 1
+            else None
+        )
+        vtable_va = (
+            _is_imm(insns[5].operands[1])
+            if insns[5].mnemonic == "mov" and len(insns[5].operands) == 2
+            else None
+        )
+        head1 = (
+            _is_abs_mem(insns[7].operands[1], 4)
+            if insns[7].mnemonic == "mov" and len(insns[7].operands) == 2
+            else None
+        )
+        head2 = (
+            _is_abs_mem(insns[9].operands[0], 4)
+            if insns[9].mnemonic == "mov" and len(insns[9].operands) == 2
+            else None
+        )
+        ok = (
+            base_ctor_va is not None
+            and vtable_va is not None
+            and head1 is not None
+            and head1 == head2
+            and insns[0].mnemonic == "mov"
+            and _is_reg(insns[0].operands[0], X86_REG_EAX) is not None
+            and _is_base_disp_mem(insns[0].operands[1], X86_REG_ESP, 4) == 4
+            and insns[1].mnemonic == "push"
+            and _is_reg(insns[1].operands[0], X86_REG_ESI) is not None
+            and insns[2].mnemonic == "push"
+            and _is_reg(insns[2].operands[0], X86_REG_EAX) is not None
+            and insns[3].mnemonic == "mov"
+            and _is_reg(insns[3].operands[0], X86_REG_ESI) is not None
+            and _is_reg(insns[3].operands[1], X86_REG_ECX) is not None
+            and _is_base_disp_mem(insns[5].operands[0], X86_REG_ESI, 4) == 0
+            and insns[6].mnemonic == "mov"
+            and _is_base_disp_mem(insns[6].operands[0], X86_REG_ESI, 4) == 0x10
+            and _is_imm(insns[6].operands[1]) == 0
+            and _is_reg(insns[7].operands[0], X86_REG_ECX) is not None
+            and insns[8].mnemonic == "mov"
+            and _is_base_disp_mem(insns[8].operands[0], X86_REG_ESI, 4) == 8
+            and _is_reg(insns[8].operands[1], X86_REG_ECX) is not None
+            and _is_reg(insns[9].operands[1], X86_REG_ESI) is not None
+            and insns[10].mnemonic == "mov"
+            and _is_reg(insns[10].operands[0], X86_REG_EAX) is not None
+            and _is_reg(insns[10].operands[1], X86_REG_ESI) is not None
+            and insns[11].mnemonic == "pop"
+            and _is_reg(insns[11].operands[0], X86_REG_ESI) is not None
+        )
+        if ok:
+            result = {
+                "variant": "1arg_inline",
+                "ctor_va": hex32(ctor_va),
+                "ctor_end_va": hex32(end_va),
+                "ctor_size": len(raw),
+                "ctor_sha256": sha256_hex(raw),
+                "base_ctor_va": hex32(base_ctor_va),
+                "vtable_va": hex32(vtable_va),
+                "list_head_va": hex32(head1),
+                "node_size": 0x14,
+            }
+
+    if cache is not None:
+        cache[key] = result
+    return result
+
+
+def _inspect_ti1_inline_cleanup(
+    pe: pefile.PE,
+    md: Cs,
+    cleanup_va: int,
+    obj_va: int,
+    expected_vtable_va: int,
+    expected_list_head_va: int,
+    cache: dict[tuple[str, int], Any] | None = None,
+) -> dict[str, Any] | None:
+    """Verify `mov ecx, obj_va ; jmp ti1_inline_dtor`."""
+    insns, end_va, raw = _disasm_function(pe, md, cleanup_va, max_bytes=32, max_insns=8)
+    if (
+        len(insns) == 2
+        and insns[0].mnemonic == "mov"
+        and len(insns[0].operands) == 2
+        and _is_reg(insns[0].operands[0], X86_REG_ECX) is not None
+        and _is_imm(insns[0].operands[1]) == obj_va
+        and insns[1].mnemonic == "jmp"
+        and len(insns[1].operands) == 1
+    ):
+        dtor_va = _is_imm(insns[1].operands[0])
+        if dtor_va is not None:
+            dtor_info = _inspect_ti1_inline_dtor(
+                pe, md, dtor_va, expected_vtable_va, expected_list_head_va, cache
+            )
+            if dtor_info is not None:
+                return {
+                    "cleanup_va": hex32(cleanup_va),
+                    "cleanup_end_va": hex32(end_va),
+                    "cleanup_size": len(raw),
+                    "cleanup_sha256": sha256_hex(raw),
+                    **dtor_info,
+                }
+    return None
+
+
+def _inspect_ti1_helper_ctor(
+    pe: pefile.PE,
+    md: Cs,
+    ctor_va: int,
+    cache: dict[tuple[str, int], Any] | None = None,
+) -> dict[str, Any] | None:
+    """Verify 1-arg TypeInfo helper-prepend constructor (`0x005008e0` shape)."""
+    key = ("ti1_helper_ctor", ctor_va)
+    if cache is not None and key in cache:
+        return cache[key]
+
+    insns, end_va, raw = _disasm_function(pe, md, ctor_va, max_bytes=64, max_insns=20)
+    result: dict[str, Any] | None = None
+    if len(insns) == 15 and _is_ret_imm(insns[14], 4):
+        base_ctor_va = (
+            _is_imm(insns[4].operands[0])
+            if insns[4].mnemonic == "call" and len(insns[4].operands) == 1
+            else None
+        )
+        vtable_va = (
+            _is_imm(insns[7].operands[1])
+            if insns[7].mnemonic == "mov" and len(insns[7].operands) == 2
+            else None
+        )
+        prepend_va = (
+            _is_imm(insns[10].operands[0])
+            if insns[10].mnemonic == "call" and len(insns[10].operands) == 1
+            else None
+        )
+        ok = (
+            base_ctor_va is not None
+            and vtable_va is not None
+            and prepend_va is not None
+            and insns[0].mnemonic == "mov"
+            and _is_reg(insns[0].operands[0], X86_REG_EAX) is not None
+            and _is_base_disp_mem(insns[0].operands[1], X86_REG_ESP, 4) == 4
+            and insns[1].mnemonic == "push"
+            and _is_reg(insns[1].operands[0], X86_REG_ESI) is not None
+            and insns[2].mnemonic == "push"
+            and _is_reg(insns[2].operands[0], X86_REG_EAX) is not None
+            and insns[3].mnemonic == "mov"
+            and _is_reg(insns[3].operands[0], X86_REG_ESI) is not None
+            and _is_reg(insns[3].operands[1], X86_REG_ECX) is not None
+            and insns[5].mnemonic == "xor"
+            and _is_reg(insns[5].operands[0], X86_REG_EAX) is not None
+            and _is_reg(insns[5].operands[1], X86_REG_EAX) is not None
+            and insns[6].mnemonic == "push"
+            and _is_reg(insns[6].operands[0], X86_REG_ESI) is not None
+            and _is_base_disp_mem(insns[7].operands[0], X86_REG_ESI, 4) == 0
+            and insns[8].mnemonic == "mov"
+            and _is_base_disp_mem(insns[8].operands[0], X86_REG_ESI, 4) == 0x10
+            and _is_reg(insns[8].operands[1], X86_REG_EAX) is not None
+            and insns[9].mnemonic == "mov"
+            and _is_base_disp_mem(insns[9].operands[0], X86_REG_ESI, 4) == 0x14
+            and _is_reg(insns[9].operands[1], X86_REG_EAX) is not None
+            and _is_stack_pop4(insns[11])
+            and insns[12].mnemonic == "mov"
+            and _is_reg(insns[12].operands[0], X86_REG_EAX) is not None
+            and _is_reg(insns[12].operands[1], X86_REG_ESI) is not None
+            and insns[13].mnemonic == "pop"
+            and _is_reg(insns[13].operands[0], X86_REG_ESI) is not None
+        )
+        if ok:
+            prepend_info = _inspect_class_info_list_prepend(pe, md, prepend_va, cache)
+            if prepend_info is not None:
+                result = {
+                    "variant": "1arg_helper",
+                    "ctor_va": hex32(ctor_va),
+                    "ctor_end_va": hex32(end_va),
+                    "ctor_size": len(raw),
+                    "ctor_sha256": sha256_hex(raw),
+                    "base_ctor_va": hex32(base_ctor_va),
+                    "vtable_va": hex32(vtable_va),
+                    "node_size": 0x18,
+                    **prepend_info,
+                }
+
+    if cache is not None:
+        cache[key] = result
+    return result
+
+
+def _inspect_imm32_getter(
+    pe: pefile.PE,
+    md: Cs,
+    getter_va: int,
+    cache: dict[tuple[str, int], Any] | None = None,
+) -> dict[str, Any] | None:
+    """Verify pure leaf `mov eax, imm32 ; ret` getter (`0x00c5b790` shape)."""
+    key = ("imm32_getter", getter_va)
+    if cache is not None and key in cache:
+        return cache[key]
+
+    insns, end_va, raw = _disasm_function(pe, md, getter_va, max_bytes=16, max_insns=4)
+    result: dict[str, Any] | None = None
+    if (
+        len(insns) == 2
+        and insns[0].mnemonic == "mov"
+        and len(insns[0].operands) == 2
+        and _is_reg(insns[0].operands[0], X86_REG_EAX) is not None
+        and _is_ret(insns[1])
+    ):
+        ret_val = _is_imm(insns[0].operands[1])
+        if ret_val is not None:
+            result = {
+                "getter_va": hex32(getter_va),
+                "getter_end_va": hex32(end_va),
+                "getter_size": len(raw),
+                "getter_sha256": sha256_hex(raw),
+                "getter_ret_val": hex32(ret_val),
+            }
+
+    if cache is not None:
+        cache[key] = result
+    return result
+
+
 def classify_slot(
     pe: pefile.PE,
     md: Cs,
@@ -1133,6 +1491,38 @@ def classify_slot(
                             base_entry["auto_emittable"] = True
                             details.update(ctor_info)
                             details.update(cleanup_info)
+                elif k == 1:
+                    ctor_info = _inspect_ti1_inline_ctor(pe, md, ctor_va, inspect_cache)
+                    cleanup_info = None
+                    if ctor_info is not None:
+                        cleanup_info = _inspect_ti1_inline_cleanup(
+                            pe,
+                            md,
+                            cleanup_va,
+                            obj_va,
+                            parse_int(ctor_info["vtable_va"]),
+                            parse_int(ctor_info["list_head_va"]),
+                            inspect_cache,
+                        )
+                    else:
+                        ctor_info = _inspect_ti1_helper_ctor(pe, md, ctor_va, inspect_cache)
+                        if ctor_info is not None:
+                            cleanup_info = _inspect_class_info_cleanup(
+                                pe,
+                                md,
+                                cleanup_va,
+                                obj_va,
+                                parse_int(ctor_info["vtable_va"]),
+                                parse_int(ctor_info["list_head_va"]),
+                                inspect_cache,
+                            )
+                    if ctor_info is not None and cleanup_info is not None:
+                        base_entry["family"] = "typeinfo_1arg_atexit"
+                        base_entry["auto_emittable"] = True
+                        details.update(ctor_info)
+                        details.update(cleanup_info)
+                    else:
+                        base_entry["family"] = "thiscall_ctor_atexit"
                 else:
                     base_entry["family"] = "thiscall_ctor_atexit"
                 base_entry["details"] = details
@@ -1176,6 +1566,47 @@ def classify_slot(
                 ti12_details.update(ctor_info)
             base_entry["details"] = ti12_details
             return base_entry
+
+    # 8. Pure-leaf descriptor quad initializer:
+    #   call getter_va (mov eax, imm32 ; ret)
+    #   mov dword ptr [dst+0], imm0 ; mov [dst+4], imm1 ; mov [dst+8], imm2 ; mov [dst+12], eax ; ret
+    if (
+        n == 6
+        and insns[0].mnemonic == "call"
+        and len(insns[0].operands) == 1
+        and all(insns[i].mnemonic == "mov" and len(insns[i].operands) == 2 for i in range(1, 5))
+    ):
+        getter_va = _is_imm(insns[0].operands[0])
+        dst0 = _is_abs_mem(insns[1].operands[0], 4)
+        dst1 = _is_abs_mem(insns[2].operands[0], 4)
+        dst2 = _is_abs_mem(insns[3].operands[0], 4)
+        dst3 = _is_abs_mem(insns[4].operands[0], 4)
+        imm0 = _is_imm(insns[1].operands[1])
+        imm1 = _is_imm(insns[2].operands[1])
+        imm2 = _is_imm(insns[3].operands[1])
+        if (
+            getter_va is not None
+            and dst0 is not None
+            and dst1 == dst0 + 4
+            and dst2 == dst0 + 8
+            and dst3 == dst0 + 12
+            and imm0 is not None
+            and imm1 is not None
+            and imm2 is not None
+            and _is_reg(insns[4].operands[1], X86_REG_EAX) is not None
+        ):
+            getter_info = _inspect_imm32_getter(pe, md, getter_va, inspect_cache)
+            if getter_info is not None:
+                base_entry["family"] = "descriptor_quad_init"
+                base_entry["auto_emittable"] = True
+                base_entry["details"] = {
+                    "dst_va": hex32(dst0),
+                    "imm0": hex32(imm0),
+                    "imm1": hex32(imm1),
+                    "imm2": hex32(imm2),
+                    **getter_info,
+                }
+                return base_entry
 
     return base_entry
 
@@ -1274,6 +1705,8 @@ def _select_emittable_slots(
     ti4_base_ctor_seen: int | None = None
     ti4_init_flag_seen: int | None = None
     ti4_list_head_seen: int | None = None
+    ti1_base_ctor_seen: int | None = None
+    ti1_list_head_seen: int | None = None
 
     for slot in census["slots"]:
         fam = slot["family"]
@@ -1292,7 +1725,7 @@ def _select_emittable_slots(
         if fam == "atexit_only" and not explicit_atexit_only and d.get("cleanup_kind") != "noop":
             continue
 
-        uses_atexit = fam in ("tls_alloc_atexit", "atexit_only", "cs_init_atexit") or (
+        uses_atexit = fam in ("tls_alloc_atexit", "atexit_only", "cs_init_atexit", "typeinfo_1arg_atexit") or (
             fam == "typeinfo_register" and d.get("variant") == "4arg_atexit"
         )
         # Ensure a single consistent atexit VA across the batch.
@@ -1317,6 +1750,14 @@ def _select_emittable_slots(
             if ti4_list_head_seen is not None and lhv != ti4_list_head_seen:
                 continue
 
+        if fam == "typeinfo_1arg_atexit":
+            bcv = parse_int(d["base_ctor_va"])
+            lhv = parse_int(d["list_head_va"])
+            if ti1_base_ctor_seen is not None and bcv != ti1_base_ctor_seen:
+                continue
+            if ti1_list_head_seen is not None and lhv != ti1_list_head_seen:
+                continue
+
         # Check global VA width compatibility.
         needed_globals: list[tuple[int, int]] = []
         if fam == "flag_zero":
@@ -1335,6 +1776,8 @@ def _select_emittable_slots(
             needed_globals.append((parse_int(d["free_cmp_va"]), 4))
         elif fam == "typeinfo_register" and d.get("variant") == "4arg_atexit":
             needed_globals.append((parse_int(d["init_flag_va"]), 1))
+            needed_globals.append((parse_int(d["list_head_va"]), 4))
+        elif fam == "typeinfo_1arg_atexit":
             needed_globals.append((parse_int(d["list_head_va"]), 4))
 
         conflict = False
@@ -1355,6 +1798,9 @@ def _select_emittable_slots(
             ti4_base_ctor_seen = parse_int(d["base_ctor_va"])
             ti4_init_flag_seen = parse_int(d["init_flag_va"])
             ti4_list_head_seen = parse_int(d["list_head_va"])
+        if fam == "typeinfo_1arg_atexit":
+            ti1_base_ctor_seen = parse_int(d["base_ctor_va"])
+            ti1_list_head_seen = parse_int(d["list_head_va"])
         seen_targets.add(slot["target_va"])
         selected.append(slot)
 
@@ -1411,12 +1857,27 @@ def emit_declarative_profile(
         s["family"] == "typeinfo_register" and s["details"].get("variant") == "4arg_atexit"
         for s in selected
     )
+    has_ti1 = any(s["family"] == "typeinfo_1arg_atexit" for s in selected)
+    has_ti1_inline = any(
+        s["family"] == "typeinfo_1arg_atexit" and s["details"].get("variant") == "1arg_inline"
+        for s in selected
+    )
+    has_ti1_helper = any(
+        s["family"] == "typeinfo_1arg_atexit" and s["details"].get("variant") == "1arg_helper"
+        for s in selected
+    )
+    has_dq = any(s["family"] == "descriptor_quad_init" for s in selected)
+    if has_ti4 and has_ti1:
+        raise ValueError(
+            "typeinfo_register (4arg_atexit) and typeinfo_1arg_atexit share list_head_va; "
+            "emit them in separate profiles"
+        )
     has_atexit = any(
-        s["family"] in ("tls_alloc_atexit", "atexit_only", "cs_init_atexit")
+        s["family"] in ("tls_alloc_atexit", "atexit_only", "cs_init_atexit", "typeinfo_1arg_atexit")
         or (s["family"] == "typeinfo_register" and s["details"].get("variant") == "4arg_atexit")
         for s in selected
     )
-    has_ops = has_atexit or has_tls or has_cs or has_ti4
+    has_ops = has_atexit or has_tls or has_cs or has_ti4 or has_ti1
     all_cleanups_emittable = all(
         s["details"].get("cleanup_kind") == "noop"
         for s in selected
@@ -1471,6 +1932,20 @@ def emit_declarative_profile(
     ti4_va_to_idx: dict[str, int] = {}
     ti4_va_to_buf: dict[str, str] = {}
 
+    ti1_inline_ctors: dict[str, dict[str, Any]] = {}
+    ti1_inline_dtors: dict[str, dict[str, Any]] = {}
+    ti1_base_dtors: dict[str, dict[str, Any]] = {}
+    ti1_helper_ctors: dict[str, dict[str, Any]] = {}
+    ti1_helper_dtors: dict[str, dict[str, Any]] = {}
+    ti1_prepends: dict[str, dict[str, Any]] = {}
+    ti1_unlinks: dict[str, dict[str, Any]] = {}
+    ti1_20_vas: list[str] = []
+    ti1_20_va_to_idx: dict[str, int] = {}
+    ti1_24_vas: list[str] = []
+    ti1_24_va_to_idx: dict[str, int] = {}
+    dq_getters: dict[str, dict[str, Any]] = {}
+    dq_buf_names: list[str] = []
+
     def ensure_ti4_node(va_hex: str) -> int:
         if va_hex not in ti4_va_to_idx:
             idx = len(ti4_virtual_vas)
@@ -1495,6 +1970,8 @@ def emit_declarative_profile(
     ti4_base_ctor_va: str | None = None
     ti4_init_flag_global: str | None = None
     ti4_list_head_global: str | None = None
+    ti1_base_ctor_va: str | None = None
+    ti1_list_head_global: str | None = None
     atexit_va: str | None = None
 
     for idx, slot in enumerate(selected):
@@ -1783,6 +2260,193 @@ def emit_declarative_profile(
             plan["node_idx"] = ensure_ti4_node(d["obj_va"])
             plan["parent_idx"] = ensure_ti4_node(d["args"][2])
             plan["buf_name"] = ti4_va_to_buf[d["obj_va"]]
+        elif fam == "typeinfo_1arg_atexit":
+            variant = d["variant"]
+            plan["variant"] = variant
+            atexit_va = d["atexit_va"]
+            ti1_base_ctor_va = d["base_ctor_va"]
+            ti1_list_head_global = ensure_global(d["list_head_va"], 4, is_output=True)
+            plan["info_ptr"] = parse_int(d["args"][0])
+            obj_va_hex = d["obj_va"]
+            plan["obj_va"] = obj_va_hex
+
+            if variant == "1arg_inline":
+                if obj_va_hex not in ti1_20_va_to_idx:
+                    ti1_20_va_to_idx[obj_va_hex] = len(ti1_20_vas)
+                    ti1_20_vas.append(obj_va_hex)
+                plan["node_idx"] = ti1_20_va_to_idx[obj_va_hex]
+                bname = f"buf_ti1_{parse_int(obj_va_hex):08x}"
+                buffers_meta[bname] = {"va": obj_va_hex, "size": "0x14", "fill": 0}
+                plan["buf_name"] = bname
+
+                bd_va_hex = d["base_dtor_va"]
+                if bd_va_hex not in ti1_base_dtors:
+                    bdva = parse_int(bd_va_hex)
+                    bd_reg = f"ti1_base_dtor_{bdva:08x}"
+                    bd_sym = f"recovered_{profile_name}_ti1_base_dtor_{bdva:08x}"
+                    ti1_base_dtors[bd_va_hex] = {
+                        "reg": bd_reg,
+                        "sym": bd_sym,
+                        "dtor_vtable_va": parse_int(d["dtor_vtable_va"]),
+                    }
+                    regions[bd_reg] = {
+                        "start": d["base_dtor_va"],
+                        "end": d["base_dtor_end_va"],
+                        "sha256": d["base_dtor_sha256"],
+                    }
+                    linked_checks.append({"region": bd_reg, "symbol": f"_{bd_sym}"})
+
+                c_va_hex = d["ctor_va"]
+                if c_va_hex not in ti1_inline_ctors:
+                    cva = parse_int(c_va_hex)
+                    c_reg = f"ti1_inline_ctor_{cva:08x}"
+                    c_sym = f"recovered_{profile_name}_ti1_inline_ctor_{cva:08x}"
+                    ti1_inline_ctors[c_va_hex] = {
+                        "reg": c_reg,
+                        "sym": c_sym,
+                        "vtable_va": parse_int(d["vtable_va"]),
+                    }
+                    regions[c_reg] = {
+                        "start": d["ctor_va"],
+                        "end": d["ctor_end_va"],
+                        "sha256": d["ctor_sha256"],
+                    }
+                    linked_checks.append({"region": c_reg, "symbol": f"_{c_sym}"})
+                plan["ctor_sym"] = ti1_inline_ctors[c_va_hex]["sym"]
+
+                dt_va_hex = d["dtor_va"]
+                if dt_va_hex not in ti1_inline_dtors:
+                    dtva = parse_int(dt_va_hex)
+                    dt_reg = f"ti1_inline_dtor_{dtva:08x}"
+                    dt_sym = f"recovered_{profile_name}_ti1_inline_dtor_{dtva:08x}"
+                    ti1_inline_dtors[dt_va_hex] = {
+                        "reg": dt_reg,
+                        "sym": dt_sym,
+                        "vtable_va": parse_int(d["vtable_va"]),
+                        "base_dtor_sym": ti1_base_dtors[bd_va_hex]["sym"],
+                    }
+                    regions[dt_reg] = {
+                        "start": d["dtor_va"],
+                        "end": d["dtor_end_va"],
+                        "sha256": d["dtor_sha256"],
+                    }
+                    linked_checks.append({"region": dt_reg, "symbol": f"_{dt_sym}"})
+                plan["dtor_sym"] = ti1_inline_dtors[dt_va_hex]["sym"]
+            else:
+                if obj_va_hex not in ti1_24_va_to_idx:
+                    ti1_24_va_to_idx[obj_va_hex] = len(ti1_24_vas)
+                    ti1_24_vas.append(obj_va_hex)
+                plan["node_idx"] = ti1_24_va_to_idx[obj_va_hex]
+                bname = f"buf_ti1_{parse_int(obj_va_hex):08x}"
+                buffers_meta[bname] = {"va": obj_va_hex, "size": "0x18", "fill": 0}
+                plan["buf_name"] = bname
+
+                p_va_hex = d["prepend_va"]
+                if p_va_hex not in ti1_prepends:
+                    pva = parse_int(p_va_hex)
+                    p_reg = f"ti1_prepend_{pva:08x}"
+                    p_sym = f"recovered_{profile_name}_ti1_prepend_{pva:08x}"
+                    ti1_prepends[p_va_hex] = {"reg": p_reg, "sym": p_sym}
+                    regions[p_reg] = {
+                        "start": d["prepend_va"],
+                        "end": d["prepend_end_va"],
+                        "sha256": d["prepend_sha256"],
+                    }
+                    linked_checks.append({"region": p_reg, "symbol": f"_{p_sym}"})
+
+                u_va_hex = d["unlink_va"]
+                if u_va_hex not in ti1_unlinks:
+                    uva = parse_int(u_va_hex)
+                    u_reg = f"ti1_unlink_{uva:08x}"
+                    u_sym = f"recovered_{profile_name}_ti1_unlink_{uva:08x}"
+                    ti1_unlinks[u_va_hex] = {"reg": u_reg, "sym": u_sym}
+                    regions[u_reg] = {
+                        "start": d["unlink_va"],
+                        "end": d["unlink_end_va"],
+                        "sha256": d["unlink_sha256"],
+                    }
+                    linked_checks.append({"region": u_reg, "symbol": f"_{u_sym}"})
+
+                c_va_hex = d["ctor_va"]
+                if c_va_hex not in ti1_helper_ctors:
+                    cva = parse_int(c_va_hex)
+                    c_reg = f"ti1_helper_ctor_{cva:08x}"
+                    c_sym = f"recovered_{profile_name}_ti1_helper_ctor_{cva:08x}"
+                    ti1_helper_ctors[c_va_hex] = {
+                        "reg": c_reg,
+                        "sym": c_sym,
+                        "vtable_va": parse_int(d["vtable_va"]),
+                        "prepend_sym": ti1_prepends[p_va_hex]["sym"],
+                    }
+                    regions[c_reg] = {
+                        "start": d["ctor_va"],
+                        "end": d["ctor_end_va"],
+                        "sha256": d["ctor_sha256"],
+                    }
+                    linked_checks.append({"region": c_reg, "symbol": f"_{c_sym}"})
+                plan["ctor_sym"] = ti1_helper_ctors[c_va_hex]["sym"]
+
+                dt_va_hex = d["dtor_va"]
+                if dt_va_hex not in ti1_helper_dtors:
+                    dtva = parse_int(dt_va_hex)
+                    dt_reg = f"ti1_helper_dtor_{dtva:08x}"
+                    dt_sym = f"recovered_{profile_name}_ti1_helper_dtor_{dtva:08x}"
+                    ti1_helper_dtors[dt_va_hex] = {
+                        "reg": dt_reg,
+                        "sym": dt_sym,
+                        "vtable_va": parse_int(d["vtable_va"]),
+                        "dtor_vtable_va": parse_int(d["dtor_vtable_va"]),
+                        "unlink_sym": ti1_unlinks[u_va_hex]["sym"],
+                    }
+                    regions[dt_reg] = {
+                        "start": d["dtor_va"],
+                        "end": d["dtor_end_va"],
+                        "sha256": d["dtor_sha256"],
+                    }
+                    linked_checks.append({"region": dt_reg, "symbol": f"_{dt_sym}"})
+                plan["dtor_sym"] = ti1_helper_dtors[dt_va_hex]["sym"]
+
+            clva = parse_int(d["cleanup_va"])
+            cl_reg = f"cleanup_ti1_{clva:08x}"
+            cl_sym = f"recovered_{cl_reg}"
+            plan["cleanup_va"] = d["cleanup_va"]
+            plan["cleanup_reg"] = cl_reg
+            plan["cleanup_sym"] = cl_sym
+            if cl_reg not in regions:
+                regions[cl_reg] = {
+                    "start": d["cleanup_va"],
+                    "end": d["cleanup_end_va"],
+                    "sha256": d["cleanup_sha256"],
+                }
+                linked_checks.append({"region": cl_reg, "symbol": f"_{cl_sym}"})
+        elif fam == "descriptor_quad_init":
+            g_va_hex = d["getter_va"]
+            if g_va_hex not in dq_getters:
+                gva = parse_int(g_va_hex)
+                g_reg = f"getter_imm32_{gva:08x}"
+                g_sym = f"recovered_{profile_name}_getter_{gva:08x}"
+                dq_getters[g_va_hex] = {
+                    "reg": g_reg,
+                    "sym": g_sym,
+                    "ret_val": parse_int(d["getter_ret_val"]),
+                }
+                regions[g_reg] = {
+                    "start": d["getter_va"],
+                    "end": d["getter_end_va"],
+                    "sha256": d["getter_sha256"],
+                }
+                linked_checks.append({"region": g_reg, "symbol": f"_{g_sym}"})
+            plan["getter_sym"] = dq_getters[g_va_hex]["sym"]
+            plan["imm0"] = parse_int(d["imm0"])
+            plan["imm1"] = parse_int(d["imm1"])
+            plan["imm2"] = parse_int(d["imm2"])
+            dst_va_hex = d["dst_va"]
+            bname = f"buf_quad_{parse_int(dst_va_hex):08x}"
+            buffers_meta[bname] = {"va": dst_va_hex, "size": "0x10", "fill": 0xAA}
+            plan["buf_name"] = bname
+            plan["dst_va"] = dst_va_hex
+            plan["dq_idx"] = len(dq_buf_names)
+            dq_buf_names.append(bname)
 
         slot_plans.append(plan)
 
@@ -1850,10 +2514,11 @@ def emit_declarative_profile(
             "trace_args": [0],
             "return": 0,
         }
-    if has_ti4:
-        assert ti4_base_ctor_va is not None
+    if has_ti4 or has_ti1:
+        bc_va = ti4_base_ctor_va if has_ti4 else ti1_base_ctor_va
+        assert bc_va is not None
         stubs_dict["type_info_base_ctor"] = {
-            "address": ti4_base_ctor_va,
+            "address": bc_va,
             "stdcall_bytes": 4,
             "event_id": "0xf0000030",
             "trace_args": [0],
@@ -1865,13 +2530,17 @@ def emit_declarative_profile(
     cs_count = sum(1 for p in slot_plans if p["family"] == "cs_init_atexit")
     ti12_count = sum(1 for p in slot_plans if p["family"] == "typeinfo_register" and p.get("variant") == "12arg_static")
     ti4_count = sum(1 for p in slot_plans if p["family"] == "typeinfo_register" and p.get("variant") == "4arg_atexit")
+    ti1_inline_count = sum(1 for p in slot_plans if p["family"] == "typeinfo_1arg_atexit" and p.get("variant") == "1arg_inline")
+    ti1_helper_count = sum(1 for p in slot_plans if p["family"] == "typeinfo_1arg_atexit" and p.get("variant") == "1arg_helper")
+    ti1_count = ti1_inline_count + ti1_helper_count
+    dq_count = sum(1 for p in slot_plans if p["family"] == "descriptor_quad_init")
     atexit_count = sum(
         1
         for p in slot_plans
-        if p["family"] in ("tls_alloc_atexit", "atexit_only", "cs_init_atexit")
+        if p["family"] in ("tls_alloc_atexit", "atexit_only", "cs_init_atexit", "typeinfo_1arg_atexit")
         or (p["family"] == "typeinfo_register" and p.get("variant") == "4arg_atexit")
     )
-    max_trace = max(32, tls_count * 4 + cs_count * 8 + ti4_count * 4 + atexit_count * 2 + 16)
+    max_trace = max(32, tls_count * 4 + cs_count * 8 + (ti4_count + ti1_count) * 4 + atexit_count * 2 + 16)
 
     extract: list[dict[str, Any]] = [
         {"kind": "global", "name": gname} for gname in output_global_names
@@ -1883,6 +2552,16 @@ def emit_declarative_profile(
             extract.append({"kind": "buffer_u32", "name": p["buf_name"], "offset": 0, "count": 1})
             extract.append({"kind": "buffer_u32", "name": p["buf_name"], "offset": "0x14", "count": 1})
             extract.append({"kind": "buffer_u32", "name": p["buf_name"], "offset": "0x28", "count": 2})
+        elif p["family"] == "typeinfo_1arg_atexit" and p.get("variant") == "1arg_inline":
+            extract.append({"kind": "buffer_u32", "name": p["buf_name"], "offset": 0, "count": 1})
+            extract.append({"kind": "buffer_u32", "name": p["buf_name"], "offset": "0x08", "count": 1})
+            extract.append({"kind": "buffer_u32", "name": p["buf_name"], "offset": "0x10", "count": 1})
+        elif p["family"] == "typeinfo_1arg_atexit" and p.get("variant") == "1arg_helper":
+            extract.append({"kind": "buffer_u32", "name": p["buf_name"], "offset": 0, "count": 1})
+            extract.append({"kind": "buffer_u32", "name": p["buf_name"], "offset": "0x08", "count": 1})
+            extract.append({"kind": "buffer_u32", "name": p["buf_name"], "offset": "0x10", "count": 2})
+        elif p["family"] == "descriptor_quad_init":
+            extract.append({"kind": "buffer_u32", "name": p["buf_name"], "offset": 0, "count": 4})
     if has_tls:
         extract.append({"kind": "call_count", "name": "tls_alloc"})
         extract.append({"kind": "call_count", "name": "tls_free"})
@@ -1892,7 +2571,7 @@ def emit_declarative_profile(
         extract.append({"kind": "call_count", "name": "delete_cs"})
     if has_cs_free:
         extract.append({"kind": "call_count", "name": "free_memory"})
-    if has_ti4:
+    if has_ti4 or has_ti1:
         extract.append({"kind": "call_count", "name": "type_info_base_ctor"})
     if has_atexit:
         extract.append({"kind": "cleanup_count"})
@@ -1926,7 +2605,7 @@ def emit_declarative_profile(
                 val = 1 if sc_idx == 1 else 0
                 sc_globals[gname] = val
                 init_ints[gname] = val
-            elif gname == ti4_list_head_global:
+            elif gname in (ti4_list_head_global, ti1_list_head_global):
                 val = 0
                 sc_globals[gname] = hex32(val)
                 init_ints[gname] = val
@@ -1952,12 +2631,21 @@ def emit_declarative_profile(
             "calls": calls_list,
             "run_registered_cleanups": do_cleanup,
         }
+        mem_writes: list[dict[str, Any]] = []
         if has_ti12:
             first_ti12 = next(p for p in slot_plans if p["family"] == "typeinfo_register" and p.get("variant") == "12arg_static")
             first_va = parse_int(first_ti12["obj_va"])
-            sc_obj["memory_writes"] = [
+            mem_writes.append(
                 {"va": hex32(first_va + 0x2C), "width": 4, "value": hex32(scenario_ti12_seeds[sc_idx])}
-            ]
+            )
+        if has_dq:
+            first_dq = next(p for p in slot_plans if p["family"] == "descriptor_quad_init")
+            first_dq_va = parse_int(first_dq["dst_va"])
+            mem_writes.append(
+                {"va": hex32(first_dq_va + 0x0C), "width": 4, "value": hex32(scenario_ti12_seeds[sc_idx])}
+            )
+        if mem_writes:
+            sc_obj["memory_writes"] = mem_writes
         if has_tls:
             rets = [tls_base + i for i in range(tls_count)]
             scenario_tls_returns.append(rets)
@@ -1994,6 +2682,9 @@ def emit_declarative_profile(
     cs_storage_type = f"{ops_struct_name[:-3]}CriticalSectionStorage32"
     ti12_storage_type = f"{ops_struct_name[:-3]}TypeInfoStatic12Storage32"
     ti4_node_type = f"{ops_struct_name[:-3]}ClassInfoNode32"
+    ti1_node20_type = f"{ops_struct_name[:-3]}TypeInfo1ArgNode32"
+    ti1_node24_type = f"{ops_struct_name[:-3]}TypeInfo1ArgNode24_32"
+    dq_storage_type = f"{ops_struct_name[:-3]}DescriptorQuad32"
 
     hpp_lines = [
         "#pragma once",
@@ -2061,6 +2752,56 @@ def emit_declarative_profile(
                 "",
             ]
         )
+    if has_ti1:
+        hpp_lines.extend(
+            [
+                f"struct {ti1_node20_type} {{",
+                "    std::uint32_t vtable;",
+                "    std::uint32_t info_ptr;",
+                f"    {ti1_node20_type}* next_registered;",
+                "    std::uint32_t field_0c;",
+                "    std::uint32_t field_10;",
+                "};",
+                "",
+                "#if defined(_M_IX86) || defined(__i386__)",
+                f"static_assert(sizeof({ti1_node20_type}) == 0x14 && alignof({ti1_node20_type}) == 4);",
+                f"static_assert(offsetof({ti1_node20_type}, next_registered) == 0x08);",
+                "#endif",
+                "",
+            ]
+        )
+    if has_ti1_helper:
+        hpp_lines.extend(
+            [
+                f"struct {ti1_node24_type} {{",
+                "    std::uint32_t vtable;",
+                "    std::uint32_t info_ptr;",
+                f"    {ti1_node20_type}* next_registered;",
+                "    std::uint32_t field_0c;",
+                "    std::uint32_t field_10;",
+                "    std::uint32_t field_14;",
+                "};",
+                "",
+                "#if defined(_M_IX86) || defined(__i386__)",
+                f"static_assert(sizeof({ti1_node24_type}) == 0x18 && alignof({ti1_node24_type}) == 4);",
+                f"static_assert(offsetof({ti1_node24_type}, next_registered) == 0x08);",
+                "#endif",
+                "",
+            ]
+        )
+    if has_dq:
+        hpp_lines.extend(
+            [
+                f"struct {dq_storage_type} {{",
+                "    std::uint32_t words[4];",
+                "};",
+                "",
+                "#if defined(_M_IX86) || defined(__i386__)",
+                f"static_assert(sizeof({dq_storage_type}) == 0x10 && alignof({dq_storage_type}) == 4);",
+                "#endif",
+                "",
+            ]
+        )
     if has_ops:
         hpp_lines.append(f"struct {ops_struct_name} {{")
         if has_tls:
@@ -2076,6 +2817,8 @@ def emit_declarative_profile(
             hpp_lines.append("    void(__cdecl* free_memory)(std::uint32_t ptr_val);")
         if has_ti4:
             hpp_lines.append(f"    void(__cdecl* type_info_base_ctor)({ti4_node_type}* node, std::uint32_t info_ptr);")
+        if has_ti1:
+            hpp_lines.append(f"    void(__cdecl* type_info_base_ctor)({ti1_node20_type}* node, std::uint32_t info_ptr);")
         hpp_lines.append("};")
         hpp_lines.append("")
 
@@ -2112,6 +2855,30 @@ def emit_declarative_profile(
         )
     for info in ti4_dtors.values():
         hpp_lines.append(f"void __cdecl {info['sym']}({ti4_node_type}* node, {ti4_node_type}** list_head);")
+    for info in ti1_base_dtors.values():
+        hpp_lines.append(f"void __cdecl {info['sym']}({ti1_node20_type}* node);")
+    for info in ti1_inline_ctors.values():
+        hpp_lines.append(
+            f"{ti1_node20_type}* __cdecl {info['sym']}("
+            f"{ti1_node20_type}* node, std::uint32_t info_ptr, "
+            f"{ti1_node20_type}** list_head, const {ops_struct_name}* ops);"
+        )
+    for info in ti1_inline_dtors.values():
+        hpp_lines.append(f"void __cdecl {info['sym']}({ti1_node20_type}* node, {ti1_node20_type}** list_head);")
+    for info in ti1_prepends.values():
+        hpp_lines.append(f"void __cdecl {info['sym']}({ti1_node20_type}** list_head, {ti1_node20_type}* node);")
+    for info in ti1_unlinks.values():
+        hpp_lines.append(f"void __cdecl {info['sym']}({ti1_node20_type}** list_head, {ti1_node20_type}* node);")
+    for info in ti1_helper_ctors.values():
+        hpp_lines.append(
+            f"{ti1_node24_type}* __cdecl {info['sym']}("
+            f"{ti1_node24_type}* node, std::uint32_t info_ptr, "
+            f"{ti1_node20_type}** list_head, const {ops_struct_name}* ops);"
+        )
+    for info in ti1_helper_dtors.values():
+        hpp_lines.append(f"void __cdecl {info['sym']}({ti1_node24_type}* node, {ti1_node20_type}** list_head);")
+    for info in dq_getters.values():
+        hpp_lines.append(f"std::uint32_t __cdecl {info['sym']}();")
 
     emitted_cleanups: set[str] = set()
     for p in slot_plans:
@@ -2177,6 +2944,28 @@ def emit_declarative_profile(
                 hpp_lines.append(
                     f"void __cdecl {p['cleanup_sym']}({ti4_node_type}* node, {ti4_node_type}** list_head);"
                 )
+        elif fam == "typeinfo_1arg_atexit" and p.get("variant") == "1arg_inline":
+            hpp_lines.append(
+                f"void __cdecl {sym}({ti1_node20_type}* node, {ti1_node20_type}** list_head, "
+                f"const {ops_struct_name}* ops, void(__cdecl* cleanup)());"
+            )
+            if p["cleanup_sym"] not in emitted_cleanups:
+                emitted_cleanups.add(p["cleanup_sym"])
+                hpp_lines.append(
+                    f"void __cdecl {p['cleanup_sym']}({ti1_node20_type}* node, {ti1_node20_type}** list_head);"
+                )
+        elif fam == "typeinfo_1arg_atexit" and p.get("variant") == "1arg_helper":
+            hpp_lines.append(
+                f"void __cdecl {sym}({ti1_node24_type}* node, {ti1_node20_type}** list_head, "
+                f"const {ops_struct_name}* ops, void(__cdecl* cleanup)());"
+            )
+            if p["cleanup_sym"] not in emitted_cleanups:
+                emitted_cleanups.add(p["cleanup_sym"])
+                hpp_lines.append(
+                    f"void __cdecl {p['cleanup_sym']}({ti1_node24_type}* node, {ti1_node20_type}** list_head);"
+                )
+        elif fam == "descriptor_quad_init":
+            hpp_lines.append(f"void __cdecl {sym}({dq_storage_type}* dst);")
     hpp_lines.extend(["}", "", "} // namespace win2win::recovered", ""])
 
     # Emit C++ implementation (<profile_name>.cpp).
@@ -2326,6 +3115,127 @@ def emit_declarative_profile(
                 f"    node->vtable = 0x{info['vtable_va']:08x}u;",
                 f"    {info['unlink_sym']}(list_head, node);",
                 f"    node->vtable = 0x{info['dtor_vtable_va']:08x}u;",
+                "}",
+                "",
+            ]
+        )
+    for info in ti1_base_dtors.values():
+        cpp_lines.extend(
+            [
+                f"__declspec(noinline) void __cdecl {info['sym']}({ti1_node20_type}* node) {{",
+                f"    node->vtable = 0x{info['dtor_vtable_va']:08x}u;",
+                "}",
+                "",
+            ]
+        )
+    for info in ti1_inline_ctors.values():
+        cpp_lines.extend(
+            [
+                f"__declspec(noinline) {ti1_node20_type}* __cdecl {info['sym']}(",
+                f"    {ti1_node20_type}* node,",
+                "    std::uint32_t info_ptr,",
+                f"    {ti1_node20_type}** list_head,",
+                f"    const {ops_struct_name}* ops) {{",
+                "    ops->type_info_base_ctor(node, info_ptr);",
+                f"    node->vtable = 0x{info['vtable_va']:08x}u;",
+                "    node->field_10 = 0u;",
+                "    node->next_registered = *list_head;",
+                "    *list_head = node;",
+                "    return node;",
+                "}",
+                "",
+            ]
+        )
+    for info in ti1_inline_dtors.values():
+        cpp_lines.extend(
+            [
+                f"__declspec(noinline) void __cdecl {info['sym']}({ti1_node20_type}* node, {ti1_node20_type}** list_head) {{",
+                f"    node->vtable = 0x{info['vtable_va']:08x}u;",
+                f"    {ti1_node20_type}* cur = *list_head;",
+                f"    {ti1_node20_type}* prev = nullptr;",
+                "    while (cur != nullptr) {",
+                "        if (cur == node) {",
+                "            if (prev == nullptr) {",
+                "                *list_head = node->next_registered;",
+                "            } else {",
+                "                prev->next_registered = node->next_registered;",
+                "            }",
+                "            break;",
+                "        }",
+                "        prev = cur;",
+                "        cur = cur->next_registered;",
+                "    }",
+                f"    {info['base_dtor_sym']}(node);",
+                "}",
+                "",
+            ]
+        )
+    for info in ti1_prepends.values():
+        cpp_lines.extend(
+            [
+                f"__declspec(noinline) void __cdecl {info['sym']}({ti1_node20_type}** list_head, {ti1_node20_type}* node) {{",
+                "    node->next_registered = *list_head;",
+                "    *list_head = node;",
+                "}",
+                "",
+            ]
+        )
+    for info in ti1_unlinks.values():
+        cpp_lines.extend(
+            [
+                f"__declspec(noinline) void __cdecl {info['sym']}({ti1_node20_type}** list_head, {ti1_node20_type}* node) {{",
+                f"    {ti1_node20_type}* cur = *list_head;",
+                f"    {ti1_node20_type}* prev = nullptr;",
+                "    while (cur != nullptr) {",
+                "        if (cur == node) {",
+                "            if (prev == nullptr) {",
+                "                *list_head = node->next_registered;",
+                "            } else {",
+                "                prev->next_registered = node->next_registered;",
+                "            }",
+                "            return;",
+                "        }",
+                "        prev = cur;",
+                "        cur = cur->next_registered;",
+                "    }",
+                "}",
+                "",
+            ]
+        )
+    for info in ti1_helper_ctors.values():
+        cpp_lines.extend(
+            [
+                f"__declspec(noinline) {ti1_node24_type}* __cdecl {info['sym']}(",
+                f"    {ti1_node24_type}* node,",
+                "    std::uint32_t info_ptr,",
+                f"    {ti1_node20_type}** list_head,",
+                f"    const {ops_struct_name}* ops) {{",
+                f"    ops->type_info_base_ctor(reinterpret_cast<{ti1_node20_type}*>(node), info_ptr);",
+                f"    node->vtable = 0x{info['vtable_va']:08x}u;",
+                "    node->field_10 = 0u;",
+                "    node->field_14 = 0u;",
+                f"    {info['prepend_sym']}(list_head, reinterpret_cast<{ti1_node20_type}*>(node));",
+                "    return node;",
+                "}",
+                "",
+            ]
+        )
+    for info in ti1_helper_dtors.values():
+        cpp_lines.extend(
+            [
+                f"__declspec(noinline) void __cdecl {info['sym']}({ti1_node24_type}* node, {ti1_node20_type}** list_head) {{",
+                f"    node->vtable = 0x{info['vtable_va']:08x}u;",
+                f"    {info['unlink_sym']}(list_head, reinterpret_cast<{ti1_node20_type}*>(node));",
+                f"    node->vtable = 0x{info['dtor_vtable_va']:08x}u;",
+                "}",
+                "",
+            ]
+        )
+    for info in dq_getters.values():
+        cpp_lines.extend(
+            [
+                f"__declspec(noinline) std::uint32_t __cdecl {info['sym']}() {{",
+                f"    return 0x{info['ret_val']:08x}u;",
                 "}",
                 "",
             ]
@@ -2505,17 +3415,85 @@ def emit_declarative_profile(
                         "",
                     ]
                 )
+        elif fam == "typeinfo_1arg_atexit" and p.get("variant") == "1arg_inline":
+            cpp_lines.extend(
+                [
+                    f"__declspec(noinline) void __cdecl {sym}(",
+                    f"    {ti1_node20_type}* node,",
+                    f"    {ti1_node20_type}** list_head,",
+                    f"    const {ops_struct_name}* ops,",
+                    "    void(__cdecl* cleanup)()) {",
+                    f"    {p['ctor_sym']}(node, 0x{p['info_ptr']:08x}u, list_head, ops);",
+                    "    ops->register_atexit(cleanup);",
+                    "}",
+                    "",
+                ]
+            )
+            if p["cleanup_sym"] not in emitted_cleanups:
+                emitted_cleanups.add(p["cleanup_sym"])
+                cpp_lines.extend(
+                    [
+                        f"__declspec(noinline) void __cdecl {p['cleanup_sym']}({ti1_node20_type}* node, {ti1_node20_type}** list_head) {{",
+                        f"    {p['dtor_sym']}(node, list_head);",
+                        "}",
+                        "",
+                    ]
+                )
+        elif fam == "typeinfo_1arg_atexit" and p.get("variant") == "1arg_helper":
+            cpp_lines.extend(
+                [
+                    f"__declspec(noinline) void __cdecl {sym}(",
+                    f"    {ti1_node24_type}* node,",
+                    f"    {ti1_node20_type}** list_head,",
+                    f"    const {ops_struct_name}* ops,",
+                    "    void(__cdecl* cleanup)()) {",
+                    f"    {p['ctor_sym']}(node, 0x{p['info_ptr']:08x}u, list_head, ops);",
+                    "    ops->register_atexit(cleanup);",
+                    "}",
+                    "",
+                ]
+            )
+            if p["cleanup_sym"] not in emitted_cleanups:
+                emitted_cleanups.add(p["cleanup_sym"])
+                cpp_lines.extend(
+                    [
+                        f"__declspec(noinline) void __cdecl {p['cleanup_sym']}({ti1_node24_type}* node, {ti1_node20_type}** list_head) {{",
+                        f"    {p['dtor_sym']}(node, list_head);",
+                        "}",
+                        "",
+                    ]
+                )
+        elif fam == "descriptor_quad_init":
+            cpp_lines.extend(
+                [
+                    f"__declspec(noinline) void __cdecl {sym}({dq_storage_type}* dst) {{",
+                    f"    const std::uint32_t w3 = {p['getter_sym']}();",
+                    f"    dst->words[0] = 0x{p['imm0']:08x}u;",
+                    f"    dst->words[1] = 0x{p['imm1']:08x}u;",
+                    f"    dst->words[2] = 0x{p['imm2']:08x}u;",
+                    "    dst->words[3] = w3;",
+                    "}",
+                    "",
+                ]
+            )
     cpp_lines.extend(['} // extern "C"', "", "} // namespace win2win::recovered", ""])
 
     # Emit CRT-less Win32 fixture (`fixture_entry.cpp`).
-    record_len = len(output_global_names) + ti12_count * 12 + ti4_count * 4
+    record_len = (
+        len(output_global_names)
+        + ti12_count * 12
+        + ti4_count * 4
+        + ti1_inline_count * 3
+        + ti1_helper_count * 4
+        + dq_count * 4
+    )
     if has_tls:
         record_len += 2
     if has_cs:
         record_len += 3
     if has_cs_free:
         record_len += 1
-    if has_ti4:
+    if has_ti4 or has_ti1:
         record_len += 1
     if has_atexit:
         record_len += 2 + max_trace
@@ -2554,11 +3532,23 @@ def emit_declarative_profile(
         fix_lines.append(f"constexpr std::size_t kTi4NodeCount = {len(ti4_virtual_vas)}u;")
         va_list = ", ".join(f"{parse_int(v):#010x}u" for v in ti4_virtual_vas)
         fix_lines.append(f"constexpr std::uint32_t kTi4VirtualVAs[kTi4NodeCount] = {{ {va_list} }};")
+    if has_ti1:
+        fix_lines.append("constexpr std::uint32_t kEvTypeInfoBaseCtor = 0xF0000030u;")
+        if has_ti1_inline:
+            fix_lines.append(f"constexpr std::size_t kTi1_20Count = {len(ti1_20_vas)}u;")
+            va_list = ", ".join(f"{parse_int(v):#010x}u" for v in ti1_20_vas)
+            fix_lines.append(f"constexpr std::uint32_t kTi1_20VirtualVAs[kTi1_20Count] = {{ {va_list} }};")
+        if has_ti1_helper:
+            fix_lines.append(f"constexpr std::size_t kTi1_24Count = {len(ti1_24_vas)}u;")
+            va_list = ", ".join(f"{parse_int(v):#010x}u" for v in ti1_24_vas)
+            fix_lines.append(f"constexpr std::uint32_t kTi1_24VirtualVAs[kTi1_24Count] = {{ {va_list} }};")
 
     fix_lines.extend(["", "struct ScenarioState {"])
     for gname, gspec in globals_meta.items():
         if gname == ti4_list_head_global:
             fix_lines.append(f"    {ti4_node_type}* {gname};")
+        elif gname == ti1_list_head_global:
+            fix_lines.append(f"    {ti1_node20_type}* {gname};")
         else:
             ctype = "std::uint8_t" if gspec["width"] == 1 else "std::uint32_t"
             fix_lines.append(f"    {ctype} {gname};")
@@ -2578,6 +3568,14 @@ def emit_declarative_profile(
     if has_ti4:
         fix_lines.append(f"    {ti4_node_type} ti4_nodes[kTi4NodeCount];")
         fix_lines.append("    std::uint32_t base_ctor_count;")
+    if has_ti1:
+        if has_ti1_inline:
+            fix_lines.append(f"    {ti1_node20_type} ti1_20_nodes[kTi1_20Count];")
+        if has_ti1_helper:
+            fix_lines.append(f"    {ti1_node24_type} ti1_24_nodes[kTi1_24Count];")
+        fix_lines.append("    std::uint32_t base_ctor_count;")
+    if has_dq:
+        fix_lines.append(f"    {dq_storage_type} dq_objs[{dq_count}];")
     if has_atexit:
         fix_lines.append("    std::uint32_t trace[kMaxTrace];")
         fix_lines.append("    std::uint32_t trace_len;")
@@ -2632,6 +3630,34 @@ def emit_declarative_profile(
                 "",
             ]
         )
+    if has_ti1:
+        fix_lines.extend(
+            [
+                f"std::uint32_t to_virtual_ti1(const {ti1_node20_type}* ptr) {{",
+                "    if (ptr == nullptr) {",
+                "        return 0u;",
+                "    }",
+            ]
+        )
+        if has_ti1_inline:
+            fix_lines.extend(
+                [
+                    "    if (ptr >= &g_state.ti1_20_nodes[0] && ptr < &g_state.ti1_20_nodes[kTi1_20Count]) {",
+                    "        return kTi1_20VirtualVAs[static_cast<std::size_t>(ptr - &g_state.ti1_20_nodes[0])];",
+                    "    }",
+                ]
+            )
+        if has_ti1_helper:
+            fix_lines.extend(
+                [
+                    "    for (std::size_t i = 0u; i < kTi1_24Count; ++i) {",
+                    f"        if (ptr == reinterpret_cast<const {ti1_node20_type}*>(&g_state.ti1_24_nodes[i])) {{",
+                    "            return kTi1_24VirtualVAs[i];",
+                    "        }",
+                    "    }",
+                ]
+            )
+        fix_lines.extend(["    return 0u;", "}", ""])
     if has_tls:
         fix_lines.extend(
             [
@@ -2712,6 +3738,17 @@ def emit_declarative_profile(
                 "",
             ]
         )
+    if has_ti1:
+        fix_lines.extend(
+            [
+                f"void __cdecl mock_type_info_base_ctor({ti1_node20_type}*, std::uint32_t info_ptr) {{",
+                "    push_trace(kEvTypeInfoBaseCtor);",
+                "    push_trace(info_ptr);",
+                "    ++g_state.base_ctor_count;",
+                "}",
+                "",
+            ]
+        )
     if has_ops:
         fix_lines.append(f"const {ops_struct_name} g_ops = {{")
         if has_tls:
@@ -2725,7 +3762,7 @@ def emit_declarative_profile(
             fix_lines.append("    mock_atexit,")
         if has_cs_free:
             fix_lines.append("    mock_free_memory,")
-        if has_ti4:
+        if has_ti4 or has_ti1:
             fix_lines.append("    mock_type_info_base_ctor,")
         fix_lines.extend(["};", ""])
 
@@ -2807,6 +3844,19 @@ def emit_declarative_profile(
                     "",
                 ]
             )
+        elif fam == "typeinfo_1arg_atexit":
+            cb = f"cleanup_cb_{p['index']}"
+            p["cb_name"] = cb
+            assert ti1_list_head_global is not None
+            arr = "ti1_20_nodes" if p["variant"] == "1arg_inline" else "ti1_24_nodes"
+            fix_lines.extend(
+                [
+                    f"void __cdecl {cb}() {{",
+                    f"    {p['cleanup_sym']}(&g_state.{arr}[{p['node_idx']}], &g_state.{ti1_list_head_global});",
+                    "}",
+                    "",
+                ]
+            )
 
     fix_lines.extend(
         [
@@ -2848,9 +3898,11 @@ def emit_declarative_profile(
     )
     if has_ti12:
         fix_lines.append("    fill_memory(g_state.ti12_objs, 0xAAu, sizeof(g_state.ti12_objs));")
+    if has_dq:
+        fix_lines.append("    fill_memory(g_state.dq_objs, 0xAAu, sizeof(g_state.dq_objs));")
     fix_lines.append("")
 
-    has_scenario_init = bool(globals_meta) or has_tls or has_ti12
+    has_scenario_init = bool(globals_meta) or has_tls or has_ti12 or has_dq
     if has_scenario_init:
         for sc_idx in range(len(scenarios)):
             branch = (
@@ -2860,7 +3912,7 @@ def emit_declarative_profile(
             )
             fix_lines.append(f"    {branch}")
             for gname, val in scenario_init_maps[sc_idx].items():
-                if gname == ti4_list_head_global:
+                if gname in (ti4_list_head_global, ti1_list_head_global):
                     fix_lines.append(f"        g_state.{gname} = nullptr;")
                 else:
                     fix_lines.append(f"        g_state.{gname} = {val:#x}u;")
@@ -2869,6 +3921,8 @@ def emit_declarative_profile(
                     fix_lines.append(f"        g_state.tls_alloc_returns[{r_i}] = {r_val}u;")
             if has_ti12:
                 fix_lines.append(f"        g_state.ti12_objs[0].words[11] = {scenario_ti12_seeds[sc_idx]:#x}u;")
+            if has_dq:
+                fix_lines.append(f"        g_state.dq_objs[0].words[3] = {scenario_ti12_seeds[sc_idx]:#x}u;")
         fix_lines.extend(["    }", ""])
     else:
         fix_lines.extend(["    (void)scenario;", ""])
@@ -2901,6 +3955,14 @@ def emit_declarative_profile(
                 f"    {sym}(&g_state.ti4_nodes[{p['node_idx']}], &g_state.ti4_nodes[{p['parent_idx']}], "
                 f"&g_state.{ti4_init_flag_global}, &g_state.{ti4_list_head_global}, &g_ops, {p['cb_name']});"
             )
+        elif fam == "typeinfo_1arg_atexit":
+            assert ti1_list_head_global is not None
+            arr = "ti1_20_nodes" if p["variant"] == "1arg_inline" else "ti1_24_nodes"
+            fix_lines.append(
+                f"    {sym}(&g_state.{arr}[{p['node_idx']}], &g_state.{ti1_list_head_global}, &g_ops, {p['cb_name']});"
+            )
+        elif fam == "descriptor_quad_init":
+            fix_lines.append(f"    {sym}(&g_state.dq_objs[{p['dq_idx']}]);")
 
     fix_lines.append("")
     if run_cleanups:
@@ -2919,6 +3981,8 @@ def emit_declarative_profile(
     for gname in output_global_names:
         if gname == ti4_list_head_global:
             fix_lines.append(f"    g_record[out_idx++] = to_virtual_ti4(g_state.{gname});")
+        elif gname == ti1_list_head_global:
+            fix_lines.append(f"    g_record[out_idx++] = to_virtual_ti1(g_state.{gname});")
         else:
             fix_lines.append(f"    g_record[out_idx++] = g_state.{gname};")
     for p in slot_plans:
@@ -2932,6 +3996,21 @@ def emit_declarative_profile(
             fix_lines.append(f"    g_record[out_idx++] = to_virtual_ti4({n_expr}.parent);")
             fix_lines.append(f"    g_record[out_idx++] = to_virtual_ti4({n_expr}.first_child);")
             fix_lines.append(f"    g_record[out_idx++] = to_virtual_ti4({n_expr}.next_sibling);")
+        elif p["family"] == "typeinfo_1arg_atexit" and p.get("variant") == "1arg_inline":
+            n_expr = f"g_state.ti1_20_nodes[{p['node_idx']}]"
+            fix_lines.append(f"    g_record[out_idx++] = {n_expr}.vtable;")
+            fix_lines.append(f"    g_record[out_idx++] = to_virtual_ti1({n_expr}.next_registered);")
+            fix_lines.append(f"    g_record[out_idx++] = {n_expr}.field_10;")
+        elif p["family"] == "typeinfo_1arg_atexit" and p.get("variant") == "1arg_helper":
+            n_expr = f"g_state.ti1_24_nodes[{p['node_idx']}]"
+            fix_lines.append(f"    g_record[out_idx++] = {n_expr}.vtable;")
+            fix_lines.append(f"    g_record[out_idx++] = to_virtual_ti1({n_expr}.next_registered);")
+            fix_lines.append(f"    g_record[out_idx++] = {n_expr}.field_10;")
+            fix_lines.append(f"    g_record[out_idx++] = {n_expr}.field_14;")
+        elif p["family"] == "descriptor_quad_init":
+            fix_lines.append("    for (std::size_t w = 0u; w < 4u; ++w) {")
+            fix_lines.append(f"        g_record[out_idx++] = g_state.dq_objs[{p['dq_idx']}].words[w];")
+            fix_lines.append("    }")
     if has_tls:
         fix_lines.append("    g_record[out_idx++] = g_state.tls_alloc_count;")
         fix_lines.append("    g_record[out_idx++] = g_state.tls_free_count;")
@@ -2941,7 +4020,7 @@ def emit_declarative_profile(
         fix_lines.append("    g_record[out_idx++] = g_state.delete_cs_count;")
     if has_cs_free:
         fix_lines.append("    g_record[out_idx++] = g_state.free_mem_count;")
-    if has_ti4:
+    if has_ti4 or has_ti1:
         fix_lines.append("    g_record[out_idx++] = g_state.base_ctor_count;")
     if has_atexit:
         fix_lines.append("    g_record[out_idx++] = g_state.cleanup_count;")
