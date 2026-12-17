@@ -10,11 +10,12 @@ Runs in a single unattended invocation from checked-in declarative profiles:
              both MSVC x86 (`vcvars32.bat`) and MSVC x64 (`vcvars64.bat`).
   Stage 2:   Runs automated Clang AST x64 widening (`widen_x64.py`) and native
              AMD64 PE32+ parity verification (`verify_native_x64_profile.py`)
-             across all 26 recovered BFBC2 modules.
+             across all 29 recovered BFBC2 modules.
   Stage 3:   Compiles and runs a matched Win32 x86 (`/O2`) vs widened native
              Win64 x64 (`/O2`) performance benchmark on real recovered BFBC2
-             functions, verifying bit-exact checksum parity and measuring
-             native x64 throughput vs x86.
+             functions (trig/handle-table + Frostbite 3D math & hashing from
+             `frostbite_math_and_io`), verifying bit-exact checksum parity and
+             measuring native x64 throughput vs x86.
 
 Emits a structured `win2win.autonomous-pipeline-report.v1` JSON report and
 exits non-zero if any required gate fails.
@@ -66,6 +67,7 @@ BENCH_DRIVER_SOURCE = r"""#include <cmath>
 
 #include "startup_slots_01405b80.hpp"
 #include "thread_handle_table.hpp"
+#include "frostbite_math_and_io.hpp"
 
 using namespace win2win::recovered;
 
@@ -75,9 +77,41 @@ std::uint64_t g_closed_checksum = 0;
 
 #if defined(_M_IX86) || defined(__i386__)
 #define W2W_BENCH_STDCALL __stdcall
+#define W2W_BENCH_CDECL __cdecl
 #else
 #define W2W_BENCH_STDCALL
+#define W2W_BENCH_CDECL
 #endif
+
+constexpr std::uint32_t kBenchCrcBaseVa = 0x00100000u;
+std::uint32_t g_bench_crc_table[256] = {};
+
+std::uint8_t W2W_BENCH_CDECL bench_read_u8(std::uint32_t va) {
+    const std::uint32_t off = va - kBenchCrcBaseVa;
+    if (off >= sizeof(g_bench_crc_table)) {
+        return 0u;
+    }
+    return reinterpret_cast<const std::uint8_t*>(g_bench_crc_table)[off];
+}
+
+void W2W_BENCH_CDECL bench_write_u8(std::uint32_t va, std::uint8_t value) {
+    const std::uint32_t off = va - kBenchCrcBaseVa;
+    if (off < sizeof(g_bench_crc_table)) {
+        reinterpret_cast<std::uint8_t*>(g_bench_crc_table)[off] = value;
+    }
+}
+
+std::uint32_t W2W_BENCH_CDECL bench_read_u32(std::uint32_t va) {
+    const std::uint32_t idx = (va - kBenchCrcBaseVa) >> 2u;
+    return (idx < 256u) ? g_bench_crc_table[idx] : 0u;
+}
+
+void W2W_BENCH_CDECL bench_write_u32(std::uint32_t va, std::uint32_t value) {
+    const std::uint32_t idx = (va - kBenchCrcBaseVa) >> 2u;
+    if (idx < 256u) {
+        g_bench_crc_table[idx] = value;
+    }
+}
 
 void W2W_BENCH_STDCALL noop_cs(CriticalSection32*) {}
 
@@ -124,11 +158,38 @@ int main(int argc, char** argv) {
     ThreadHandleTable32 handles{};
     std::memset(&handles, 0, sizeof(handles));
 
-    LARGE_INTEGER freq{}, t0{}, t1{};
+    FrostbiteMathIoRuntimeOps mio_ops{};
+    mio_ops.read_u8 = &bench_read_u8;
+    mio_ops.write_u8 = &bench_write_u8;
+    mio_ops.read_u32 = &bench_read_u32;
+    mio_ops.write_u32 = &bench_write_u32;
+
+    FrostbiteMathIoMat4 mat_a{};
+    mat_a.rows[0] = {1.0f, 2.0f, 3.0f, 4.0f};
+    mat_a.rows[1] = {5.0f, 6.0f, 7.0f, 8.0f};
+    mat_a.rows[2] = {9.0f, 10.0f, 11.0f, 12.0f};
+    mat_a.rows[3] = {13.0f, 14.0f, 15.0f, 16.0f};
+    FrostbiteMathIoMat4 mat_t{};
+
+    FrostbiteMathIoLinearTransform xform{};
+    xform.left = {1.5f, 0.25f, -0.5f, 0.0f};
+    xform.up = {-0.25f, 1.25f, 0.5f, 0.0f};
+    xform.forward = {0.5f, -0.5f, 1.5f, 0.0f};
+    xform.trans = {10.0f, -20.0f, 30.0f, 0.0f};
+
+    static const char* kHashInputs[4] = {
+        "levels/mp_001/terrain/heightfield.fbrb",
+        "gameplay/vehicles/m1a2_abrams/chassis",
+        "sound/weapons/an94/fire_loop_stereo",
+        "shaders/frostbite/deferred_lighting_ps30",
+    };
+
+    LARGE_INTEGER freq{}, t0{}, t1{}, tm0{}, tm1{};
     ::QueryPerformanceFrequency(&freq);
 
     // Warmup
     recovered_init_sincos_table(&table);
+    recovered_fb_crc32_init_table(0x1u, kBenchCrcBaseVa, &mio_ops);
 
     std::uint64_t checksum = 14695981039346656037ull;
     g_closed_checksum = 0;
@@ -150,14 +211,58 @@ int main(int argc, char** argv) {
         handles.handles[127] = 0x4004u;
         recovered_thread_table_close_all(&handles, 0u, &ops);
     }
+
+    // Real Frostbite 3D math & hashing workload (frostbite_math_and_io)
+    std::uint64_t fb_math_checksum = 14695981039346656037ull;
+    ::QueryPerformanceCounter(&tm0);
+    for (int iter = 0; iter < iterations; ++iter) {
+        FrostbiteMathIoAxisAlignedBox box{};
+        box.min_pt = {0.0f, 0.0f, 0.0f, 0.0f};
+        box.max_pt = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        for (int k = 0; k < 4; ++k) {
+            recovered_fb_mat4_transpose_sse(
+                &mat_t.rows[0], &mat_t.rows[1], &mat_t.rows[2], &mat_t.rows[3],
+                &mat_a.rows[0], &mat_a.rows[1], &mat_a.rows[2], &mat_a.rows[3]);
+
+            const float fidx = static_cast<float>((iter + k) & 15) * 0.25f;
+            const FrostbiteMathIoVec3 pt{fidx, fidx - 1.5f, 2.0f - fidx, 0.0f};
+            FrostbiteMathIoVec3 pt_xf{};
+            recovered_fb_linear_transform_point(&pt_xf, &pt, &xform);
+            recovered_fb_aabb_add_point_sse(&box, &pt_xf);
+
+            FrostbiteMathIoVec4 lerped{};
+            recovered_fb_vec4_lerp(&lerped, &mat_t.rows[k], &mat_a.rows[k], 0.25f);
+
+            const std::uint32_t h = recovered_fb_hash_fnv1a_cstr(kHashInputs[k]);
+            const std::int32_t lanes[4] = {
+                static_cast<std::int32_t>(std::llround(pt_xf.x * 16.0f)),
+                static_cast<std::int32_t>(std::llround(lerped.w * 16.0f)),
+                static_cast<std::int32_t>(std::llround((box.max_pt.x - box.min_pt.x) * 16.0f)),
+                static_cast<std::int32_t>(h),
+            };
+            fb_math_checksum = fnv1a_bytes(lanes, sizeof(lanes), fb_math_checksum);
+        }
+
+        if ((iter & 63) == 0) {
+            recovered_fb_crc32_init_table(static_cast<std::uint32_t>(iter), kBenchCrcBaseVa, &mio_ops);
+            const std::uint32_t crc_sample = g_bench_crc_table[iter & 255];
+            fb_math_checksum = fnv1a_bytes(&crc_sample, sizeof(crc_sample), fb_math_checksum);
+        }
+    }
+    ::QueryPerformanceCounter(&tm1);
     ::QueryPerformanceCounter(&t1);
 
-    checksum ^= g_closed_checksum;
+    checksum ^= g_closed_checksum ^ fb_math_checksum;
     const double elapsed_ms =
         (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0) / static_cast<double>(freq.QuadPart);
+    const double fb_math_elapsed_ms =
+        (static_cast<double>(tm1.QuadPart - tm0.QuadPart) * 1000.0) / static_cast<double>(freq.QuadPart);
 
     std::printf(
-        "{\"arch\":\"%s\",\"ptr_bytes\":%u,\"iterations\":%d,\"elapsed_ms\":%.3f,\"checksum\":\"%016llx\"}\n",
+        "{\"arch\":\"%s\",\"ptr_bytes\":%u,\"iterations\":%d,\"elapsed_ms\":%.3f,"
+        "\"checksum\":\"%016llx\",\"frostbite_math_elapsed_ms\":%.3f,"
+        "\"frostbite_math_checksum\":\"%016llx\"}\n",
 #if defined(_M_X64) || defined(__x86_64__)
         "x64",
 #else
@@ -166,7 +271,9 @@ int main(int argc, char** argv) {
         static_cast<unsigned>(sizeof(void*)),
         iterations,
         elapsed_ms,
-        static_cast<unsigned long long>(checksum));
+        static_cast<unsigned long long>(checksum),
+        fb_math_elapsed_ms,
+        static_cast<unsigned long long>(fb_math_checksum));
     return 0;
 }
 """
@@ -531,12 +638,14 @@ def stage3_x86_vs_x64_benchmark(
     x86_exe = bench_dir / "bench_x86.exe"
     x86_tht_dir = PROFILES_DIR / "thread_handle_table"
     x86_s80_dir = PROFILES_DIR / "startup_slots_01405b80"
+    x86_fbm_dir = PROFILES_DIR / "frostbite_math_and_io"
     x86_cmd = (
         f'cl /nologo /std:c++20 /EHsc /O2 /MT '
-        f'/I"{x86_tht_dir}" /I"{x86_s80_dir}" '
+        f'/I"{x86_tht_dir}" /I"{x86_s80_dir}" /I"{x86_fbm_dir}" '
         f'"{driver_cpp}" '
         f'"{x86_tht_dir / "thread_handle_table.cpp"}" '
         f'"{x86_s80_dir / "startup_slots_01405b80.cpp"}" '
+        f'"{x86_fbm_dir / "frostbite_math_and_io.cpp"}" '
         f'/Fe:"{x86_exe}"'
     )
     res_x86 = run_in_vs_env("x86", x86_cmd, bench_dir)
@@ -548,7 +657,7 @@ def stage3_x86_vs_x64_benchmark(
     x64_exe = bench_dir / "bench_x64.exe"
     x64_cpp_files: list[Path] = []
     x64_inc_dirs: list[Path] = []
-    bench_modules = ("thread_handle_table", "startup_slots_01405b80")
+    bench_modules = ("thread_handle_table", "startup_slots_01405b80", "frostbite_math_and_io")
     for mod_name in bench_modules:
         mod_report = widening_reports.get(mod_name, {})
         for file_rep in mod_report.get("files", []):
@@ -577,29 +686,55 @@ def stage3_x86_vs_x64_benchmark(
     x64_samples: list[float] = []
     x86_checksums: set[str] = set()
     x64_checksums: set[str] = set()
+    x86_fb_math_samples: list[float] = []
+    x64_fb_math_samples: list[float] = []
+    x86_fb_math_checksums: set[str] = set()
+    x64_fb_math_checksums: set[str] = set()
 
     for _ in range(trials):
         r86 = subprocess.run([str(x86_exe), str(iterations)], capture_output=True, text=True, check=True)
         d86 = json.loads(r86.stdout.strip())
         x86_samples.append(float(d86["elapsed_ms"]))
         x86_checksums.add(str(d86["checksum"]))
+        x86_fb_math_samples.append(float(d86["frostbite_math_elapsed_ms"]))
+        x86_fb_math_checksums.add(str(d86["frostbite_math_checksum"]))
 
         r64 = subprocess.run([str(x64_exe), str(iterations)], capture_output=True, text=True, check=True)
         d64 = json.loads(r64.stdout.strip())
         x64_samples.append(float(d64["elapsed_ms"]))
         x64_checksums.add(str(d64["checksum"]))
+        x64_fb_math_samples.append(float(d64["frostbite_math_elapsed_ms"]))
+        x64_fb_math_checksums.add(str(d64["frostbite_math_checksum"]))
 
     if len(x86_checksums) != 1 or len(x64_checksums) != 1 or x86_checksums != x64_checksums:
         raise RuntimeError(
             f"Stage 3 benchmark checksum mismatch: x86={sorted(x86_checksums)} vs x64={sorted(x64_checksums)}"
+        )
+    if (
+        len(x86_fb_math_checksums) != 1
+        or len(x64_fb_math_checksums) != 1
+        or x86_fb_math_checksums != x64_fb_math_checksums
+    ):
+        raise RuntimeError(
+            f"Stage 3 Frostbite math checksum mismatch: "
+            f"x86={sorted(x86_fb_math_checksums)} vs x64={sorted(x64_fb_math_checksums)}"
         )
 
     x86_median_ms = statistics.median(x86_samples)
     x64_median_ms = statistics.median(x64_samples)
     speedup = round(x86_median_ms / x64_median_ms, 3) if x64_median_ms > 0 else 0.0
 
+    x86_fb_math_median_ms = statistics.median(x86_fb_math_samples)
+    x64_fb_math_median_ms = statistics.median(x64_fb_math_samples)
+    fb_math_speedup = (
+        round(x86_fb_math_median_ms / x64_fb_math_median_ms, 3)
+        if x64_fb_math_median_ms > 0
+        else 0.0
+    )
+
     return {
         "status": "passed",
+        "bench_modules": list(bench_modules),
         "iterations": iterations,
         "trials": trials,
         "checksum": next(iter(x64_checksums)),
@@ -609,6 +744,21 @@ def stage3_x86_vs_x64_benchmark(
         "x86_median_ms": round(x86_median_ms, 3),
         "x64_median_ms": round(x64_median_ms, 3),
         "x64_speedup_vs_x86": speedup,
+        "frostbite_math_benchmark": {
+            "functions": [
+                "fb_mat4_transpose_sse",
+                "fb_linear_transform_point",
+                "fb_vec4_lerp",
+                "fb_aabb_add_point_sse",
+                "fb_hash_fnv1a_cstr",
+                "fb_crc32_init_table",
+            ],
+            "checksum": next(iter(x64_fb_math_checksums)),
+            "checksum_match": True,
+            "x86_median_ms": round(x86_fb_math_median_ms, 3),
+            "x64_median_ms": round(x64_fb_math_median_ms, 3),
+            "x64_speedup_vs_x86": fb_math_speedup,
+        },
         "elapsed_s": round(time.perf_counter() - t0, 3),
     }
 

@@ -1,6 +1,6 @@
 """Stage S5 end-to-end native x64 compilation and 1:1 behavioral parity verifier.
 
-Widens ALL 26 recovered BFBC2 C++ profiles
+Widens ALL 29 recovered BFBC2 C++ profiles
 (`thread_handle_table`, `startup_slots_01405b6c`, `startup_slot_01405b70`,
 `startup_slots_01405b74`, `startup_slots_01405b80`, `startup_slots_01405b8c`,
 `startup_slots_01405b9c`, `startup_slots_01405bb4`, `startup_bulk_auto`,
@@ -10,14 +10,15 @@ Widens ALL 26 recovered BFBC2 C++ profiles
 `startup_bulk_ctors`, `rtti_bulk_methods`, `havok_core_classes`,
 `engine_bulk_leaves_0`, `frostbite_core_rtti`, `engine_bulk_leaves_1`,
 `engine_bulk_leaves_2`, `frostbite_memory_and_streams`, `engine_bulk_leaves_3`,
-`engine_bulk_leaves_4`) with `widen_x64.py` (parallelized across modules),
+`engine_bulk_leaves_4`, `frostbite_math_and_io`, `engine_bulk_leaves_5`,
+`engine_bulk_leaves_6`) with `widen_x64.py` (parallelized across modules),
 guards x86-only layout assertions and shared struct definitions in the staged /
 widened output copies (leaving Phase 1 profile sources untouched), lowers
-x86-only inline x87 asm fallbacks to `<cmath>`, compiles all 26 widened modules
+x86-only inline x87 asm fallbacks to `<cmath>`, compiles all 29 widened modules
 together with a native Win64 parity driver into a real AMD64 PE32+ executable
 (`native_x64_parity.exe`), verifies the PE header with `pefile`
 (`Machine == 0x8664`, `Magic == 0x20B`), and executes N fresh native x64 runs
-verifying behavioral parity across all 26 recovered modules and real Win64
+verifying behavioral parity across all 29 recovered modules and real Win64
 `InitializeCriticalSection`/`DeleteCriticalSection` and `TlsAlloc`/`TlsFree`.
 """
 
@@ -324,6 +325,43 @@ TARGET_MODULES: tuple[dict[str, Any], ...] = (
         ],
         "fixed_wire_structs": ["EngineBulkLeaves4Object"],
     },
+    {
+        "module": "frostbite_math_and_io",
+        "sources": [
+            PROFILES_DIR / "frostbite_math_and_io" / "frostbite_math_and_io.hpp",
+            PROFILES_DIR / "frostbite_math_and_io" / "frostbite_math_and_io.cpp",
+        ],
+        "fixed_wire_structs": [
+            "FrostbiteMathIoVec3",
+            "FrostbiteMathIoVec4",
+            "FrostbiteMathIoMat4",
+            "FrostbiteMathIoMat3x4",
+            "FrostbiteMathIoLinearTransform",
+            "FrostbiteMathIoAxisAlignedBox",
+            "FrostbiteMathIoCStringSlot32",
+            "FrostbiteMathIoHashResult32",
+            "FrostbiteMathIoGuid32",
+            "FrostbiteMathIoGuidStream32",
+            "FrostbiteMathIoBitStream32",
+            "FrostbiteMathIoBitStreamHandle32",
+        ],
+    },
+    {
+        "module": "engine_bulk_leaves_5",
+        "sources": [
+            PROFILES_DIR / "engine_bulk_leaves_5" / "engine_bulk_leaves_5.hpp",
+            PROFILES_DIR / "engine_bulk_leaves_5" / "engine_bulk_leaves_5.cpp",
+        ],
+        "fixed_wire_structs": ["EngineBulkLeaves5Object"],
+    },
+    {
+        "module": "engine_bulk_leaves_6",
+        "sources": [
+            PROFILES_DIR / "engine_bulk_leaves_6" / "engine_bulk_leaves_6.hpp",
+            PROFILES_DIR / "engine_bulk_leaves_6" / "engine_bulk_leaves_6.cpp",
+        ],
+        "fixed_wire_structs": ["EngineBulkLeaves6Object"],
+    },
 )
 
 PARITY_DRIVER_SOURCE = r"""#include <cmath>
@@ -363,6 +401,9 @@ PARITY_DRIVER_SOURCE = r"""#include <cmath>
 #include "frostbite_memory_and_streams.hpp"
 #include "engine_bulk_leaves_3.hpp"
 #include "engine_bulk_leaves_4.hpp"
+#include "frostbite_math_and_io.hpp"
+#include "engine_bulk_leaves_5.hpp"
+#include "engine_bulk_leaves_6.hpp"
 
 using namespace win2win::recovered;
 
@@ -3169,6 +3210,573 @@ bool check_engine_bulk_leaves_3_and_4() {
             bwd_buf[4] == 300u && bwd_buf[5] == 400u);
 }
 
+// ---------------------------------------------------------------------------
+// Module 27: frostbite_math_and_io (38 core math, hashing & archive/bitstream functions)
+// ---------------------------------------------------------------------------
+
+constexpr std::uint32_t kFbMathIoBaseVa = 0x00200000u;
+constexpr std::size_t kFbMathIoRamSize = 8192u;
+
+struct FbMathIoMockState {
+    std::uint8_t ram[kFbMathIoRamSize] = {};
+};
+
+FbMathIoMockState g_fb_math_io;
+
+std::uint8_t fb_mio_read_u8(std::uint32_t va) {
+    if (va < kFbMathIoBaseVa || (va - kFbMathIoBaseVa) >= kFbMathIoRamSize) {
+        return 0u;
+    }
+    return g_fb_math_io.ram[va - kFbMathIoBaseVa];
+}
+
+void fb_mio_write_u8(std::uint32_t va, std::uint8_t value) {
+    if (va >= kFbMathIoBaseVa && (va - kFbMathIoBaseVa) < kFbMathIoRamSize) {
+        g_fb_math_io.ram[va - kFbMathIoBaseVa] = value;
+    }
+}
+
+std::uint32_t fb_mio_read_u32(std::uint32_t va) {
+    if (va < kFbMathIoBaseVa || (va - kFbMathIoBaseVa + 4u) > kFbMathIoRamSize) {
+        return 0u;
+    }
+    std::uint32_t v = 0u;
+    std::memcpy(&v, &g_fb_math_io.ram[va - kFbMathIoBaseVa], sizeof(v));
+    return v;
+}
+
+void fb_mio_write_u32(std::uint32_t va, std::uint32_t value) {
+    if (va >= kFbMathIoBaseVa && (va - kFbMathIoBaseVa + 4u) <= kFbMathIoRamSize) {
+        std::memcpy(&g_fb_math_io.ram[va - kFbMathIoBaseVa], &value, sizeof(value));
+    }
+}
+
+void fb_mio_write_cstr(std::uint32_t va, const char* s) {
+    const std::size_t n = std::strlen(s) + 1u;
+    if (va >= kFbMathIoBaseVa && (va - kFbMathIoBaseVa + n) <= kFbMathIoRamSize) {
+        std::memcpy(&g_fb_math_io.ram[va - kFbMathIoBaseVa], s, n);
+    }
+}
+
+bool check_frostbite_math_and_io() {
+    std::memset(&g_fb_math_io, 0, sizeof(g_fb_math_io));
+
+    FrostbiteMathIoRuntimeOps ops{};
+    ops.read_u8 = &fb_mio_read_u8;
+    ops.write_u8 = &fb_mio_write_u8;
+    ops.read_u32 = &fb_mio_read_u32;
+    ops.write_u32 = &fb_mio_write_u32;
+
+    // 1. Float select & Vec3 operations
+    if (!approx_eq(recovered_fb_math_select_f32(1.0f, 10.0f, -5.0f), 10.0f) ||
+        !approx_eq(recovered_fb_math_select_f32(-0.5f, 10.0f, -5.0f), -5.0f)) {
+        return false;
+    }
+    const FrostbiteMathIoVec3 va{1.0f, -2.0f, 3.0f, 0.0f};
+    const FrostbiteMathIoVec3 vb{4.0f, 5.0f, -6.0f, 0.0f};
+    FrostbiteMathIoVec3 vneg{};
+    recovered_fb_vec3_negate(&va, &vneg);
+    if (!approx_eq(vneg.x, -1.0f) || !approx_eq(vneg.y, 2.0f) || !approx_eq(vneg.z, -3.0f)) {
+        return false;
+    }
+    if (recovered_fb_vec3_equals(&va, &va) != 1u ||
+        recovered_fb_vec3_equals(&va, &vb) != 0u ||
+        recovered_fb_vec3_not_equals(&va, &vb) != 1u ||
+        recovered_fb_vec3_not_equals(&va, &va) != 0u) {
+        return false;
+    }
+    if (!approx_eq(recovered_fb_vec3_dot(&va, &vb), -24.0f)) {
+        return false;
+    }
+    FrostbiteMathIoVec3 vcross{};
+    recovered_fb_vec3_cross(&vcross, &va, &vb);
+    if (!approx_eq(vcross.x, -3.0f) || !approx_eq(vcross.y, 18.0f) || !approx_eq(vcross.z, 13.0f)) {
+        return false;
+    }
+
+    // 2. Vec4 & Mat4 transpose
+    const FrostbiteMathIoVec4 r0{1.0f, 2.0f, 3.0f, 4.0f};
+    const FrostbiteMathIoVec4 r1{5.0f, 6.0f, 7.0f, 8.0f};
+    const FrostbiteMathIoVec4 r2{9.0f, 10.0f, 11.0f, 12.0f};
+    const FrostbiteMathIoVec4 r3{13.0f, 14.0f, 15.0f, 16.0f};
+    FrostbiteMathIoMat4 mat{};
+    recovered_fb_mat4_init(&mat, &r0, &r1, &r2, &r3);
+    FrostbiteMathIoMat4 mt{};
+    recovered_fb_mat4_transpose_sse(
+        &mt.rows[0], &mt.rows[1], &mt.rows[2], &mt.rows[3],
+        &mat.rows[0], &mat.rows[1], &mat.rows[2], &mat.rows[3]);
+    if (!approx_eq(mt.rows[0].x, 1.0f) || !approx_eq(mt.rows[0].y, 5.0f) ||
+        !approx_eq(mt.rows[0].z, 9.0f) || !approx_eq(mt.rows[0].w, 13.0f) ||
+        !approx_eq(mt.rows[3].x, 4.0f) || !approx_eq(mt.rows[3].w, 16.0f)) {
+        return false;
+    }
+
+    FrostbiteMathIoVec4 v4add{}, v4sub{}, v4sc{}, v4lerp{};
+    recovered_fb_vec4_add(&r0, &v4add, &r1);
+    recovered_fb_vec4_sub(&r1, &v4sub, &r0);
+    recovered_fb_vec4_scale(&r0, &v4sc, 2.0f);
+    recovered_fb_vec4_scale_in_place(&v4sc, 0.5f);
+    recovered_fb_vec4_lerp(&v4lerp, &r0, &r1, 0.25f);
+    if (!approx_eq(v4add.x, 6.0f) || !approx_eq(v4add.w, 12.0f) ||
+        !approx_eq(v4sub.x, 4.0f) || !approx_eq(v4sub.w, 4.0f) ||
+        !approx_eq(v4sc.x, 1.0f) || !approx_eq(v4sc.w, 4.0f) ||
+        !approx_eq(recovered_fb_vec4_dot(&r0, &r1), 70.0f) ||
+        !approx_eq(v4lerp.x, 2.0f) || !approx_eq(v4lerp.w, 5.0f)) {
+        return false;
+    }
+
+    // 3. LinearTransform & AxisAlignedBox
+    const FrostbiteMathIoVec3 lt_left{2.0f, 0.0f, 0.0f, 0.0f};
+    const FrostbiteMathIoVec3 lt_up{0.0f, 3.0f, 0.0f, 0.0f};
+    const FrostbiteMathIoVec3 lt_fwd{0.0f, 0.0f, 4.0f, 0.0f};
+    const FrostbiteMathIoVec3 lt_trans{10.0f, 20.0f, 30.0f, 0.0f};
+    FrostbiteMathIoLinearTransform xf{};
+    recovered_fb_linear_transform_init(&xf, &lt_left, &lt_up, &lt_fwd, &lt_trans);
+
+    const FrostbiteMathIoVec3 pt{1.0f, 2.0f, 3.0f, 0.0f};
+    FrostbiteMathIoVec3 pt_out{}, dir_out{};
+    recovered_fb_linear_transform_point(&pt_out, &pt, &xf);
+    recovered_fb_linear_transform_normal(&dir_out, &pt, &xf);
+    if (!approx_eq(pt_out.x, 12.0f) || !approx_eq(pt_out.y, 26.0f) || !approx_eq(pt_out.z, 42.0f) ||
+        !approx_eq(dir_out.x, 2.0f) || !approx_eq(dir_out.y, 6.0f) || !approx_eq(dir_out.z, 12.0f)) {
+        return false;
+    }
+
+    FrostbiteMathIoMat3x4 m34{};
+    recovered_fb_linear_transform_transpose_3x4(&xf, &m34);
+    if (!approx_eq(m34.rows[0].x, 2.0f) || !approx_eq(m34.rows[0].w, 10.0f) ||
+        !approx_eq(m34.rows[1].y, 3.0f) || !approx_eq(m34.rows[1].w, 20.0f) ||
+        !approx_eq(m34.rows[2].z, 4.0f) || !approx_eq(m34.rows[2].w, 30.0f)) {
+        return false;
+    }
+
+    const FrostbiteMathIoVec3 box_min{-1.0f, -2.0f, -3.0f, 0.0f};
+    const FrostbiteMathIoVec3 box_max{1.0f, 2.0f, 3.0f, 0.0f};
+    const FrostbiteMathIoVec3 box_pt{5.0f, -4.0f, 2.0f, 0.0f};
+    FrostbiteMathIoAxisAlignedBox box{};
+    recovered_fb_aabb_init(&box, &box_min, &box_max);
+    recovered_fb_aabb_add_point_sse(&box, &box_pt);
+    FrostbiteMathIoVec3 box_sz{};
+    recovered_fb_aabb_size(&box, &box_sz);
+    if (!approx_eq(box.min_pt.y, -4.0f) || !approx_eq(box.max_pt.x, 5.0f) ||
+        !approx_eq(box_sz.x, 6.0f) || !approx_eq(box_sz.y, 6.0f) || !approx_eq(box_sz.z, 6.0f)) {
+        return false;
+    }
+
+    // 4. Hashing (DJB2-XOR, CI, slot, FNV-1a) & IEEE 802.3 CRC32 table
+    const std::uint32_t h_lo = recovered_fb_hash_djb2_xor("frostbite");
+    const std::uint32_t h_ci = recovered_fb_hash_djb2_xor_ci("FROSTBITE");
+    if (h_lo == 0u || h_lo != h_ci) {
+        return false;
+    }
+    FrostbiteMathIoHashResult32 hres{};
+    recovered_fb_hash_ci_store(&hres, "FrostBite");
+    if (hres.hash_value != h_lo) {
+        return false;
+    }
+
+    const std::uint32_t str_va = kFbMathIoBaseVa + 0x100u;
+    fb_mio_write_cstr(str_va, "frostbite");
+    const FrostbiteMathIoCStringSlot32 cslot{str_va};
+    if (recovered_fb_hash_cstr_slot_djb2(&cslot, &ops) != h_lo ||
+        recovered_fb_hash_cstr_slot_bucket(&cslot, 64u, &ops) != (h_lo % 64u)) {
+        return false;
+    }
+
+    const std::uint32_t fnv_a = recovered_fb_hash_fnv1a_cstr("BFBC2");
+    const std::uint32_t fnv_b = recovered_fb_hash_fnv1a_cstr("BFBC2");
+    const std::uint32_t fnv_c = recovered_fb_hash_fnv1a_cstr("BFBC3");
+    if (fnv_a == 0u || fnv_a != fnv_b || fnv_a == fnv_c) {
+        return false;
+    }
+
+    const std::uint32_t crc_table_va = kFbMathIoBaseVa + 0x400u;
+    if (recovered_fb_crc32_init_table(0xCAFE0001u, crc_table_va, &ops) != 0xCAFE0001u ||
+        fb_mio_read_u32(crc_table_va + 0u * 4u) != 0x00000000u ||
+        fb_mio_read_u32(crc_table_va + 1u * 4u) != 0x77073096u ||
+        fb_mio_read_u32(crc_table_va + 255u * 4u) != 0x2D02EF8Du) {
+        return false;
+    }
+
+    // 5. u64 endian swap
+    const std::uint32_t swap_va = kFbMathIoBaseVa + 0x900u;
+    fb_mio_write_u32(swap_va + 0u, 0x11223344u);
+    fb_mio_write_u32(swap_va + 4u, 0x55667788u);
+    fb_mio_write_u32(swap_va + 8u, 0xAABBCCDDu);
+    fb_mio_write_u32(swap_va + 12u, 0x01020304u);
+    recovered_fb_endian_swap_u64_array(swap_va, 2u, &ops);
+    if (fb_mio_read_u32(swap_va + 0u) != 0x88776655u ||
+        fb_mio_read_u32(swap_va + 4u) != 0x44332211u ||
+        fb_mio_read_u32(swap_va + 8u) != 0x04030201u ||
+        fb_mio_read_u32(swap_va + 12u) != 0xDDCCBBAAu) {
+        return false;
+    }
+
+    // 6. RefPack big-endian header size parser (3-byte & 4-byte variants)
+    const std::uint32_t rp3_va = kFbMathIoBaseVa + 0x940u;
+    const std::uint8_t rp3_bytes[5] = {0x10u, 0xFBu, 0x01u, 0x23u, 0x45u};
+    for (std::uint32_t i = 0u; i < 5u; ++i) {
+        fb_mio_write_u8(rp3_va + i, rp3_bytes[i]);
+    }
+    if (recovered_fb_archive_read_be_header_size(rp3_va, &ops) != 0x012345u) {
+        return false;
+    }
+    const std::uint32_t rp4_va = kFbMathIoBaseVa + 0x960u;
+    const std::uint8_t rp4_bytes[10] = {
+        0x91u, 0xFBu, 0x00u, 0x00u, 0x00u, 0x00u, 0x12u, 0x34u, 0x56u, 0x78u};
+    for (std::uint32_t i = 0u; i < 10u; ++i) {
+        fb_mio_write_u8(rp4_va + i, rp4_bytes[i]);
+    }
+    if (recovered_fb_archive_read_be_header_size(rp4_va, &ops) != 0x12345678u) {
+        return false;
+    }
+
+    // 7. Big-endian GUID reader
+    const std::uint32_t guid_va = kFbMathIoBaseVa + 0x980u;
+    const std::uint8_t guid_be[16] = {
+        0x12u, 0x34u, 0x56u, 0x78u,
+        0x9Au, 0xBCu, 0xDEu, 0xF0u,
+        0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u, 0x07u, 0x08u};
+    for (std::uint32_t i = 0u; i < 16u; ++i) {
+        fb_mio_write_u8(guid_va + i, guid_be[i]);
+    }
+    FrostbiteMathIoGuidStream32 gstream{};
+    gstream.cursor_va = guid_va;
+    FrostbiteMathIoGuid32 guid{};
+    recovered_fb_guid_read_be(&gstream, &guid, &ops);
+    if (guid.data1 != 0x12345678u || guid.data2 != 0x9ABCu || guid.data3 != 0xDEF0u ||
+        guid.data4[0] != 0x01u || guid.data4[7] != 0x08u) {
+        return false;
+    }
+
+    // 8. Big-endian BitStream init, read across word boundary, advance, handle skip/seek, write seek
+    const std::uint32_t bs_buf_va = kFbMathIoBaseVa + 0xA00u;
+    const std::uint32_t bs_obj_va = kFbMathIoBaseVa + 0xA40u;
+    // Big-endian words: 0xABCDEF12, 0x3456789A (stored little-endian in guest RAM)
+    fb_mio_write_u32(bs_buf_va + 0u, 0x12EFCDABu);
+    fb_mio_write_u32(bs_buf_va + 4u, 0x9A785634u);
+    FrostbiteMathIoBitStream32 bs{};
+    recovered_fb_bitstream_init_read(&bs, bs_buf_va, 64u, &ops);
+    if (bs.current_word != 0xABCDEF12u || bs.bit_pos != 0u || bs.flags != 0u) {
+        return false;
+    }
+    const std::uint32_t b1 = recovered_fb_bitstream_read_bits(&bs, 12u, &ops);
+    const std::uint32_t b2 = recovered_fb_bitstream_read_bits(&bs, 24u, &ops); // crosses 32-bit boundary!
+    if (b1 != 0xABCu || b2 != 0xDEF123u || bs.bit_pos != 36u) {
+        return false;
+    }
+    recovered_fb_bitstream_advance_bits(&bs, 4u, &ops); // now at bit 40 -> byte 0x56
+    if (bs.bit_pos != 40u || (bs.current_word >> 24u) != 0x56u) {
+        return false;
+    }
+
+    std::memcpy(&g_fb_math_io.ram[bs_obj_va - kFbMathIoBaseVa], &bs, sizeof(bs));
+    const FrostbiteMathIoBitStreamHandle32 bsh{0u, bs_obj_va};
+    if (recovered_fb_bitstream_handle_skip_bits(&bsh, 8u, &ops) != 1u ||
+        fb_mio_read_u32(bs_obj_va + 0x18u) != 48u) {
+        return false;
+    }
+    recovered_fb_bitstream_handle_seek_read(&bsh, 16u, &ops);
+    if (fb_mio_read_u32(bs_obj_va + 0x18u) != 16u ||
+        (fb_mio_read_u32(bs_obj_va + 0x10u) >> 16u) != 0xEF12u) {
+        return false;
+    }
+
+    bs.word_cursor_va = bs_buf_va;
+    bs.current_word = 0xDEADBEEFu;
+    recovered_fb_bitstream_write_seek(&bs, 32u, &ops);
+    if (fb_mio_read_u32(bs_buf_va) != 0xEFBEADDEu ||
+        bs.word_cursor_va != bs_buf_va + 4u ||
+        bs.current_word != 0x3456789Au) {
+        return false;
+    }
+
+    // 9. Path slash normalization
+    char norm_path[64] = "Data/Levels\\MP_001/Level.FBRB";
+    recovered_fb_path_normalize_slashes(norm_path, '/');
+    return std::strcmp(norm_path, "Data/Levels/MP_001/Level.FBRB") == 0;
+}
+
+// ---------------------------------------------------------------------------
+// Modules 28 & 29: engine_bulk_leaves_5 & engine_bulk_leaves_6 (980 functions)
+// ---------------------------------------------------------------------------
+
+struct Low4GArena {
+    std::uint8_t* base = nullptr;
+    std::size_t size = 0;
+
+    explicit Low4GArena(std::size_t sz) : size(sz) {
+        for (std::uintptr_t addr = 0x10000000ull; addr < 0x70000000ull; addr += 0x00100000ull) {
+            void* p = ::VirtualAlloc(
+                reinterpret_cast<LPVOID>(addr),
+                sz,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE);
+            if (p != nullptr && reinterpret_cast<std::uintptr_t>(p) + sz <= 0xFFFFFFFFull) {
+                base = static_cast<std::uint8_t*>(p);
+                std::memset(base, 0, sz);
+                break;
+            }
+            if (p != nullptr) {
+                ::VirtualFree(p, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    ~Low4GArena() {
+        if (base != nullptr) {
+            ::VirtualFree(base, 0, MEM_RELEASE);
+        }
+    }
+};
+
+inline std::uint32_t ptr_to_u32(const void* p) {
+    return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(p));
+}
+
+bool check_engine_bulk_leaves_5_and_6() {
+    Low4GArena arena(65536u);
+    if (arena.base == nullptr) {
+        return false;
+    }
+
+    // --- engine_bulk_leaves_5 ---
+    EngineBulkLeaves5Object obj5{};
+    std::memset(&obj5, 0, sizeof(obj5));
+    obj5.words[3u] = 0xCAFEBABEu;
+    obj5.words[41u] = 0x3F800000u; // 1.0f
+    obj5.words[131u] = 0x40400000u; // 3.0f
+    obj5.words[21u] = 0x40A00000u; // 5.0f
+
+    // Indexed getter, branch SSA u32, x87 f32 getter, pointer chain f32 getters
+    if (bulk_leaf_006ca310(&obj5, 3u) != 0xCAFEBABEu ||
+        bulk_leaf_00409d60(&obj5, 0u) != 0x10u ||
+        bulk_leaf_00409d60(&obj5, 0x20u) != 0x30u ||
+        bulk_leaf_00531410(&obj5) != 0x3F800000u) {
+        return false;
+    }
+
+    EngineBulkLeaves5ChainHost host5{};
+    EngineBulkLeaves5ChainHost2 host5_2{};
+    std::memset(&host5, 0, sizeof(host5));
+    std::memset(&host5_2, 0, sizeof(host5_2));
+    host5.ptrs[25u] = &obj5;
+    host5.ptrs[16u] = &obj5;
+    host5_2.ptrs[2u] = &host5;
+    if (bulk_leaf_0053ee10(&host5) != 0x40400000u ||
+        bulk_leaf_006cd680(&host5_2) != 0x40A00000u) {
+        return false;
+    }
+
+    // SSA mutator (mutate_this_ssa)
+    obj5.words[6u] = 0x11223344u;
+    bulk_leaf_0042bfd0(&obj5, 0x11112222u, 0xABu, 0x00123456u);
+    if (obj5.words[5u] != 0x11112222u || obj5.words[6u] != 0xAB123456u) {
+        return false;
+    }
+
+    // EASTL binary search (upper_bound u32)
+    const std::uint32_t bs5_arr[5] = {10u, 20u, 30u, 40u, 50u};
+    const std::uint32_t bs5_key = 30u;
+    if (bulk_leaf_0044c2d0(bs5_arr, bs5_arr + 5, &bs5_key) != bs5_arr + 3) {
+        return false;
+    }
+
+    // EASTL RB-tree find (in low-4GB arena: tree[3]=root, node[0]=right, node[1]=left, node[4]=key)
+    auto* rb5_tree = reinterpret_cast<std::uint32_t*>(arena.base + 0x0100u);
+    auto* rb5_root = reinterpret_cast<std::uint32_t*>(arena.base + 0x0140u);
+    auto* rb5_left = reinterpret_cast<std::uint32_t*>(arena.base + 0x0180u);
+    auto* rb5_right = reinterpret_cast<std::uint32_t*>(arena.base + 0x01C0u);
+    rb5_root[0u] = ptr_to_u32(rb5_right);
+    rb5_root[1u] = ptr_to_u32(rb5_left);
+    rb5_root[4u] = 20u;
+    rb5_left[4u] = 10u;
+    rb5_right[4u] = 30u;
+    rb5_tree[3u] = ptr_to_u32(rb5_root);
+
+    std::uint32_t rb5_out = 0u;
+    const std::uint32_t rb5_k_hit = 30u;
+    const std::uint32_t rb5_k_miss = 25u;
+    if (bulk_leaf_004149c0(rb5_tree, &rb5_out, &rb5_k_hit) != &rb5_out ||
+        rb5_out != ptr_to_u32(rb5_right)) {
+        return false;
+    }
+    bulk_leaf_004149c0(rb5_tree, &rb5_out, &rb5_k_miss);
+    if (rb5_out != ptr_to_u32(rb5_tree + 1u)) {
+        return false;
+    }
+
+    // EASTL hash-table find (in low-4GB arena: htable[1]=buckets, htable[2]=bcount, node[0]=key, node[2]=next)
+    auto* ht5 = reinterpret_cast<std::uint32_t*>(arena.base + 0x0200u);
+    auto* ht5_buckets = reinterpret_cast<std::uint32_t*>(arena.base + 0x0240u);
+    auto* ht5_n1 = reinterpret_cast<std::uint32_t*>(arena.base + 0x0280u);
+    auto* ht5_n2 = reinterpret_cast<std::uint32_t*>(arena.base + 0x02C0u);
+    ht5_n1[0u] = 5u;
+    ht5_n1[2u] = ptr_to_u32(ht5_n2);
+    ht5_n2[0u] = 9u;
+    ht5_n2[2u] = 0u;
+    ht5_buckets[1u] = ptr_to_u32(ht5_n1); // 5 % 4 == 1, 9 % 4 == 1
+    ht5_buckets[4u] = 0x11111111u;        // end bucket sentinel
+    ht5[1u] = ptr_to_u32(ht5_buckets);
+    ht5[2u] = 4u;
+
+    std::uint32_t ht5_out[2] = {};
+    const std::uint32_t ht5_k_hit = 9u;
+    const std::uint32_t ht5_k_miss = 13u;
+    if (bulk_leaf_0041b340(ht5, ht5_out, &ht5_k_hit) != ht5_out ||
+        ht5_out[0u] != ptr_to_u32(ht5_n2) ||
+        ht5_out[1u] != ptr_to_u32(ht5_buckets + 1u)) {
+        return false;
+    }
+    bulk_leaf_0041b340(ht5, ht5_out, &ht5_k_miss);
+    if (ht5_out[0u] != 0x11111111u || ht5_out[1u] != ptr_to_u32(ht5_buckets + 4u)) {
+        return false;
+    }
+
+    // EASTL uninit copy, uninit copy out, uninit fill_n, remove_copy
+    const std::uint32_t u5_src[4] = {1u, 2u, 3u, 4u};
+    std::uint32_t u5_dst[4] = {};
+    bulk_leaf_0041a9b0(u5_src, u5_src + 4, u5_dst);
+    if (std::memcmp(u5_src, u5_dst, sizeof(u5_src)) != 0) {
+        return false;
+    }
+    std::uint32_t* u5_out_end = nullptr;
+    std::uint32_t u5_dst2[4] = {};
+    bulk_leaf_00414b40(&u5_out_end, u5_src, u5_src + 4, u5_dst2);
+    if (u5_out_end != u5_dst2 + 4 || std::memcmp(u5_src, u5_dst2, sizeof(u5_src)) != 0) {
+        return false;
+    }
+    const std::uint32_t fill5_val[2] = {0xAAu, 0xBBu};
+    std::uint32_t fill5_buf[6] = {};
+    bulk_leaf_0041a9e0(fill5_buf, 3u, fill5_val);
+    if (fill5_buf[0] != 0xAAu || fill5_buf[1] != 0xBBu ||
+        fill5_buf[4] != 0xAAu || fill5_buf[5] != 0xBBu) {
+        return false;
+    }
+    const std::uint32_t rm5_src[5] = {1u, 7u, 2u, 7u, 3u};
+    const std::uint32_t rm5_val = 7u;
+    std::uint32_t rm5_dst[5] = {};
+    std::uint32_t* rm5_end = bulk_leaf_00583740(rm5_src, rm5_src + 5, rm5_dst, &rm5_val);
+    if (rm5_end != rm5_dst + 3 || rm5_dst[0] != 1u || rm5_dst[1] != 2u || rm5_dst[2] != 3u) {
+        return false;
+    }
+
+    // EASTL vector erase (in low-4GB arena: 4 elements of 2 u32s, erase index [1..2))
+    auto* vec5_buf = reinterpret_cast<std::uint32_t*>(arena.base + 0x0400u);
+    for (std::uint32_t i = 0u; i < 8u; ++i) {
+        vec5_buf[i] = 100u + i;
+    }
+    obj5.words[1u] = ptr_to_u32(vec5_buf + 8u);
+    if (bulk_leaf_0041bd00(&obj5, vec5_buf + 2u, vec5_buf + 4u) != vec5_buf + 2u ||
+        obj5.words[1u] != ptr_to_u32(vec5_buf + 6u) ||
+        vec5_buf[2u] != 104u || vec5_buf[3u] != 105u ||
+        vec5_buf[4u] != 106u || vec5_buf[5u] != 107u) {
+        return false;
+    }
+
+    // --- engine_bulk_leaves_6 ---
+    EngineBulkLeaves6Object obj6{};
+    std::memset(&obj6, 0, sizeof(obj6));
+    obj6.words[4u] = 0xDEADC0DEu;
+    obj6.words[5u] = 0x41200000u; // 10.0f
+    obj6.words[138u] = 0x40000000u; // 2.0f
+
+    if (bulk_leaf_00d4de20(&obj6, 2u) != 0xDEADC0DEu ||
+        bulk_leaf_00c799b0(&obj6, 10u, 20u) != 10u ||
+        bulk_leaf_00c799b0(&obj6, 30u, 20u) != 20u ||
+        bulk_leaf_00c101d0(&obj6) != 0x40000000u) {
+        return false;
+    }
+
+    EngineBulkLeaves6ChainHost host6{};
+    std::memset(&host6, 0, sizeof(host6));
+    host6.ptrs[2u] = &obj6;
+    if (bulk_leaf_00cb1bd0(&host6) != 0x41200000u) {
+        return false;
+    }
+
+    // Field initializer / mutator
+    obj6.words[5u] = 0x12340001u;
+    obj6.words[6u] = 0x12340002u;
+    obj6.words[14u] = 0xAABBCCFFu;
+    bulk_leaf_013355b0(&obj6, 0x55667788u);
+    if (obj6.words[8u] != 0x12340001u ||
+        obj6.words[13u] != 0x12340002u ||
+        obj6.words[9u] != 0u ||
+        obj6.words[10u] != 0x55667788u ||
+        obj6.words[14u] != 0xAABBCC00u) {
+        return false;
+    }
+
+    // EASTL binary search (lower_bound on 2-word stride)
+    const std::uint32_t bs6_arr[8] = {10u, 1u, 20u, 2u, 30u, 3u, 40u, 4u};
+    const std::uint32_t bs6_key = 30u;
+    if (bulk_leaf_00b26100(bs6_arr, bs6_arr + 8, &bs6_key) != bs6_arr + 4) {
+        return false;
+    }
+
+    // EASTL RB-tree find in shard 6
+    std::uint32_t rb6_out = 0u;
+    const std::uint32_t rb6_k_hit = 10u;
+    if (bulk_leaf_00b24240(rb5_tree, &rb6_out, &rb6_k_hit) != &rb6_out ||
+        rb6_out != ptr_to_u32(rb5_left)) {
+        return false;
+    }
+
+    // EASTL hash-table find in shard 6 (node[5u] = next)
+    auto* ht6 = reinterpret_cast<std::uint32_t*>(arena.base + 0x0600u);
+    auto* ht6_buckets = reinterpret_cast<std::uint32_t*>(arena.base + 0x0640u);
+    auto* ht6_n1 = reinterpret_cast<std::uint32_t*>(arena.base + 0x0680u);
+    auto* ht6_n2 = reinterpret_cast<std::uint32_t*>(arena.base + 0x06C0u);
+    ht6_n1[0u] = 2u;
+    ht6_n1[5u] = ptr_to_u32(ht6_n2);
+    ht6_n2[0u] = 6u;
+    ht6_n2[5u] = 0u;
+    ht6_buckets[2u] = ptr_to_u32(ht6_n1);
+    ht6_buckets[4u] = 0x22222222u;
+    ht6[1u] = ptr_to_u32(ht6_buckets);
+    ht6[2u] = 4u;
+
+    std::uint32_t ht6_out[2] = {};
+    const std::uint32_t ht6_k_hit = 6u;
+    if (bulk_leaf_00b28030(ht6, ht6_out, &ht6_k_hit) != ht6_out ||
+        ht6_out[0u] != ptr_to_u32(ht6_n2) ||
+        ht6_out[1u] != ptr_to_u32(ht6_buckets + 2u)) {
+        return false;
+    }
+
+    // EASTL uninit copy, uninit copy out, remove_copy, vector erase in shard 6
+    const std::uint32_t u6_src[4] = {11u, 22u, 33u, 44u};
+    std::uint32_t u6_dst[4] = {};
+    bulk_leaf_00b263f0(u6_src, u6_src + 4, u6_dst);
+    if (std::memcmp(u6_src, u6_dst, sizeof(u6_src)) != 0) {
+        return false;
+    }
+    std::uint32_t* u6_out_end = nullptr;
+    std::uint32_t u6_dst2[4] = {};
+    bulk_leaf_00b36fc0(&u6_out_end, u6_src, u6_src + 4, u6_dst2);
+    if (u6_out_end != u6_dst2 + 4 || std::memcmp(u6_src, u6_dst2, sizeof(u6_src)) != 0) {
+        return false;
+    }
+    const std::uint32_t rm6_src[4] = {5u, 9u, 6u, 9u};
+    const std::uint32_t rm6_val = 9u;
+    std::uint32_t rm6_dst[4] = {};
+    std::uint32_t* rm6_end = bulk_leaf_00e231d0(rm6_src, rm6_src + 4, rm6_dst, &rm6_val);
+    if (rm6_end != rm6_dst + 2 || rm6_dst[0] != 5u || rm6_dst[1] != 6u) {
+        return false;
+    }
+
+    auto* vec6_buf = reinterpret_cast<std::uint32_t*>(arena.base + 0x0800u);
+    for (std::uint32_t i = 0u; i < 6u; ++i) {
+        vec6_buf[i] = 200u + i;
+    }
+    obj6.words[1u] = ptr_to_u32(vec6_buf + 6u);
+    return (bulk_leaf_00b182f0(&obj6, vec6_buf, vec6_buf + 2u) == vec6_buf &&
+            obj6.words[1u] == ptr_to_u32(vec6_buf + 4u) &&
+            vec6_buf[0u] == 202u && vec6_buf[1u] == 203u &&
+            vec6_buf[2u] == 204u && vec6_buf[3u] == 205u);
+}
+
 } // namespace
 
 int main() {
@@ -3196,13 +3804,15 @@ int main() {
     const bool ok_engine_leaves_1_2 = check_engine_bulk_leaves_1_and_2();
     const bool ok_fb_mem_streams = check_frostbite_memory_and_streams();
     const bool ok_engine_leaves_3_4 = check_engine_bulk_leaves_3_and_4();
+    const bool ok_fb_math_io = check_frostbite_math_and_io();
+    const bool ok_engine_leaves_5_6 = check_engine_bulk_leaves_5_and_6();
     const bool all_ok = is_64bit && ok_tht && ok_tls_atomic && ok_sincos && ok_vtable &&
                         ok_single_mgr && ok_timer && ok_atl_vec4 && ok_locks_ht &&
                         ok_type_cls && ok_pod_stream && ok_bulk_auto &&
                         ok_bulk_cs && ok_bulk_typeinfo && ok_havok_mopp && ok_bulk_ti4 &&
                         ok_bulk_ctors && ok_rtti_bulk && ok_havok_core && ok_engine_leaves &&
                         ok_frostbite_rtti && ok_engine_leaves_1_2 && ok_fb_mem_streams &&
-                        ok_engine_leaves_3_4;
+                        ok_engine_leaves_3_4 && ok_fb_math_io && ok_engine_leaves_5_6;
 
     std::printf(
         "{\"is_64bit\":%s,\"thread_handle_table\":%s,\"tls_and_atomic\":%s,"
@@ -3216,6 +3826,7 @@ int main() {
         "\"havok_core_classes\":%s,\"engine_bulk_leaves_0\":%s,"
         "\"frostbite_core_rtti\":%s,\"engine_bulk_leaves_1_and_2\":%s,"
         "\"frostbite_memory_and_streams\":%s,\"engine_bulk_leaves_3_and_4\":%s,"
+        "\"frostbite_math_and_io\":%s,\"engine_bulk_leaves_5_and_6\":%s,"
         "\"all_passed\":%s,"
         "\"win64_cs_init\":%d,\"win64_cs_delete\":%d,"
         "\"win64_tls_alloc\":%d,\"win64_tls_free\":%d}\n",
@@ -3243,6 +3854,8 @@ int main() {
         ok_engine_leaves_1_2 ? "true" : "false",
         ok_fb_mem_streams ? "true" : "false",
         ok_engine_leaves_3_4 ? "true" : "false",
+        ok_fb_math_io ? "true" : "false",
+        ok_engine_leaves_5_6 ? "true" : "false",
         all_ok ? "true" : "false",
         g_rt.cs_init_calls,
         g_rt.cs_delete_calls,
@@ -3880,7 +4493,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Stage S5 native x64 widening, compilation, PE32+ verification, "
-            "and multi-launch behavioral parity verifier across all 26 BFBC2 profiles."
+            "and multi-launch behavioral parity verifier across all 29 BFBC2 profiles."
         )
     )
     parser.add_argument(

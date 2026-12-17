@@ -139,6 +139,8 @@ jobs:
         run: python -B tests/test_bulk_rtti_recovery.py -v
       - name: Verify Stage S3 whole-PE bulk leaf/accessor recovery engine
         run: python -B tests/test_bulk_leaf_recovery.py -v
+      - name: Verify Stage S3 bottom-up call-graph & tail-call bulk lifter
+        run: python -B tests/test_bulk_callgraph_recovery.py -v
       - name: Verify Stage S5 Phase 2 value-width and layout classifier
         run: python -B tests/test_classify_widths.py -v
       - name: Verify Stage S5 Clang x64 widening contracts

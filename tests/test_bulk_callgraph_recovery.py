@@ -1,0 +1,376 @@
+"""Portable CI unit tests for bottom-up call-graph & tail-call bulk recovery (`bulk_callgraph_recovery.py`)."""
+
+from __future__ import annotations
+
+from hashlib import sha256
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SRC_RECON_DIR = REPO_ROOT / "tools" / "source-reconstruction"
+if str(SRC_RECON_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_RECON_DIR))
+
+import bulk_callgraph_recovery  # noqa: E402
+import classify_widths  # noqa: E402
+
+
+def _rel32(from_va: int, to_va: int) -> bytes:
+    return struct.pack("<i", to_va - (from_va + 5))
+
+
+def build_synthetic_callgraph_pe32() -> tuple[bytes, dict[str, int]]:
+    """Synthesize a minimal Win32 PE32/i386 image covering all call-graph families + `other`."""
+    image_base = 0x00400000
+    sec_align = 0x1000
+    file_align = 0x200
+    text_rva = 0x1000
+    text_va = image_base + text_rva  # 0x00401000
+    data_rva = 0x4000
+    data_va = image_base + data_rva  # 0x00404000
+    text_size = 0x3000
+
+    text = bytearray(b"\x90" * text_size)
+
+    # Place external callee targets at high offsets in .text (0x2800+) so they are
+    # never called as candidates from the top-level dispatcher (only called/jumped
+    # from the candidate wrapper functions — wait: our scanner scans all E8 in .text,
+    # so external callees reached by E8 will also be discovered as leaf `other`!).
+    # Each callee is `ret` (0xC3) or `ret 4` (0xC2 04 00) padded with 0xCC.
+    callee0_va = text_va + 0x2800  # 0-arg cdecl/thiscall (ret)
+    callee1_va = text_va + 0x2840  # 1-arg cdecl (ret)
+    callee2_va = text_va + 0x2880  # 1-arg stdcall/thiscall (ret 4)
+    callee3_va = text_va + 0x28C0  # second 0-arg callee (ret)
+    callee4_va = text_va + 0x2900  # free(ptr) 1-arg cdecl (ret)
+
+    for cva, body in (
+        (callee0_va, b"\xc3"),
+        (callee1_va, b"\xc3"),
+        (callee2_va, b"\xc2\x04\x00"),
+        (callee3_va, b"\xc3"),
+        (callee4_va, b"\xc3"),
+    ):
+        off = cva - text_va
+        text[off : off + len(body)] = body
+        text[off + len(body)] = 0xCC
+
+    g_ptr_va = data_va + 0x10
+
+    # Helper to place a candidate function at slot `idx` (0x200 + idx * 0x80)
+    def slot_va(idx: int) -> int:
+        return text_va + 0x200 + idx * 0x80
+
+    func_specs: list[tuple[str, bytes]] = []
+
+    # 00: tail_jmp_direct: jmp callee0
+    va = slot_va(0)
+    func_specs.append(("tail_jmp_direct", b"\xe9" + _rel32(va, callee0_va)))
+
+    # 01: tail_jmp_this_adjust (add ecx, 0x10 ; jmp callee0)
+    va = slot_va(1)
+    func_specs.append(("tail_jmp_this_adjust_add", b"\x83\xc1\x10\xe9" + _rel32(va + 3, callee0_va)))
+
+    # 02: tail_jmp_this_adjust (mov ecx, [ecx+4] ; jmp callee0)
+    va = slot_va(2)
+    func_specs.append(("tail_jmp_this_adjust_deref", b"\x8b\x49\x04\xe9" + _rel32(va + 3, callee0_va)))
+
+    # 03: tail_jmp_this_adjust (mov dword ptr [ecx], 0x1412564 ; jmp callee0)
+    va = slot_va(3)
+    code = b"\xc7\x01" + struct.pack("<I", 0x01412564)
+    func_specs.append(("tail_jmp_this_adjust_vtable", code + b"\xe9" + _rel32(va + len(code), callee0_va)))
+
+    # 04: tail_jmp_global_this (mov ecx, [g_ptr_va] ; jmp callee0)
+    va = slot_va(4)
+    code = b"\x8b\x0d" + struct.pack("<I", g_ptr_va)
+    func_specs.append(("tail_jmp_global_this", code + b"\xe9" + _rel32(va + len(code), callee0_va)))
+
+    # 05: tail_jmp_with_const_arg (mov ecx, [esp+4] ; jmp callee0)
+    va = slot_va(5)
+    code = b"\x8b\x4c\x24\x04"
+    func_specs.append(("tail_jmp_with_const_arg", code + b"\xe9" + _rel32(va + len(code), callee0_va)))
+
+    # 06: guarded_null_tail_jmp (mov ecx, [ecx+8] ; test ecx, ecx ; je +5 ; jmp callee0 ; ret)
+    va = slot_va(6)
+    code = b"\x8b\x49\x08\x85\xc9\x74\x05"
+    code += b"\xe9" + _rel32(va + len(code), callee0_va)
+    code += b"\xc3"
+    func_specs.append(("guarded_null_tail_jmp", code))
+
+    # 07: scalar_deleting_dtor:
+    #   push esi ; mov esi, ecx ; call callee0 ; test byte ptr [esp+8], 1 ; je +9 ;
+    #   push esi ; call callee4 ; add esp, 4 ; mov eax, esi ; pop esi ; ret 4
+    va = slot_va(7)
+    code = bytearray(b"\x56\x8b\xf1")
+    code += b"\xe8" + _rel32(va + len(code), callee0_va)
+    code += b"\xf6\x44\x24\x08\x01\x74\x09"
+    code += b"\x56"
+    code += b"\xe8" + _rel32(va + len(code), callee4_va)
+    code += b"\x83\xc4\x04"
+    code += b"\x8b\xc6\x5e\xc2\x04\x00"
+    func_specs.append(("scalar_deleting_dtor", bytes(code)))
+
+    # 08: call_single_forward (mov eax, [esp+4] ; push eax ; call callee1 ; add esp, 4 ; ret 4)
+    va = slot_va(8)
+    code = bytearray(b"\x8b\x44\x24\x04\x50")
+    code += b"\xe8" + _rel32(va + len(code), callee1_va)
+    code += b"\x83\xc4\x04\xc2\x04\x00"
+    func_specs.append(("call_single_forward", bytes(code)))
+
+    # 09: call_with_const_arg (push 0x42 ; call callee1 ; add esp, 4 ; ret)
+    va = slot_va(9)
+    code = bytearray(b"\x6a\x42")
+    code += b"\xe8" + _rel32(va + len(code), callee1_va)
+    code += b"\x83\xc4\x04\xc3"
+    func_specs.append(("call_with_const_arg", bytes(code)))
+
+    # 10: call_global_this (mov ecx, [g_ptr_va] ; call callee0 ; ret)
+    va = slot_va(10)
+    code = bytearray(b"\x8b\x0d" + struct.pack("<I", g_ptr_va))
+    code += b"\xe8" + _rel32(va + len(code), callee0_va)
+    code += b"\xc3"
+    func_specs.append(("call_global_this", bytes(code)))
+
+    # 11: call_ctor_set_vtable (push esi ; mov esi, ecx ; call callee0 ; mov [esi], 0x140f1b8 ; mov eax, esi ; pop esi ; ret)
+    va = slot_va(11)
+    code = bytearray(b"\x56\x8b\xf1")
+    code += b"\xe8" + _rel32(va + len(code), callee0_va)
+    code += b"\xc7\x06" + struct.pack("<I", 0x0140F1B8)
+    code += b"\x8b\xc6\x5e\xc3"
+    func_specs.append(("call_ctor_set_vtable", bytes(code)))
+
+    # 12: call_and_return_const (call callee0 ; mov eax, 0x1234 ; ret)
+    va = slot_va(12)
+    code = bytearray()
+    code += b"\xe8" + _rel32(va + len(code), callee0_va)
+    code += b"\xb8" + struct.pack("<I", 0x1234) + b"\xc3"
+    func_specs.append(("call_and_return_const", bytes(code)))
+
+    # 13: guarded_null_call (test ecx, ecx ; je +5 ; call callee0 ; ret)
+    va = slot_va(13)
+    code = bytearray(b"\x85\xc9\x74\x05")
+    code += b"\xe8" + _rel32(va + len(code), callee0_va)
+    code += b"\xc3"
+    func_specs.append(("guarded_null_call", bytes(code)))
+
+    # 14: call_pair_sequence (push esi ; mov esi, ecx ; call callee0 ; mov ecx, esi ; call callee3 ; pop esi ; ret)
+    va = slot_va(14)
+    code = bytearray(b"\x56\x8b\xf1")
+    code += b"\xe8" + _rel32(va + len(code), callee0_va)
+    code += b"\x8b\xce"
+    code += b"\xe8" + _rel32(va + len(code), callee3_va)
+    code += b"\x5e\xc3"
+    func_specs.append(("call_pair_sequence", bytes(code)))
+
+    # 15: call_pair_sequence with WAR aliasing (reset smart ptr: mov edi, [esi]; test edi, edi; mov [esi], eax; je done; ...)
+    va = slot_va(15)
+    code = bytearray(b"\x8b\x44\x24\x04\x56\x8b\xf1\x57\x8b\x3e\x85\xff\x89\x06\x74\x10\x8b\xcf")
+    code += b"\xe8" + _rel32(va + len(code), callee0_va)
+    code += b"\x57"
+    code += b"\xe8" + _rel32(va + len(code), callee4_va)
+    code += b"\x83\xc4\x04\x5f\x8b\xc6\x5e\xc2\x04\x00"
+    func_specs.append(("call_pair_war_alias", bytes(code)))
+
+    # 16: other (leaf function: xor eax, eax ; ret)
+    func_specs.append(("other_leaf", b"\x31\xc0\xc3"))
+
+    # 17: other (rdtsc ; ret)
+    func_specs.append(("other_rdtsc", b"\x0f\x31\xc3"))
+
+    func_vas: dict[str, int] = {}
+    for idx, (label, fbytes) in enumerate(func_specs):
+        fva = slot_va(idx)
+        off = fva - text_va
+        text[off : off + len(fbytes)] = fbytes
+        text[off + len(fbytes)] = 0xCC
+        func_vas[label] = fva
+
+    # Emit direct `call rel32` dispatcher at offset 0x000 in .text targeting every candidate
+    cursor = 0
+    for _label, fva in func_vas.items():
+        text[cursor] = 0xE8
+        struct.pack_into("<i", text, cursor + 1, fva - (text_va + cursor + 5))
+        cursor += 5
+    text[cursor] = 0xC3
+
+    data = bytearray(file_align)
+    struct.pack_into("<I", data, 0x10, 0x30020000)
+
+    dos = bytearray(0x80)
+    dos[0:2] = b"MZ"
+    struct.pack_into("<I", dos, 0x3C, 0x80)
+
+    pe_sig = b"PE\x00\x00"
+    coff = struct.pack("<HHIIIHH", 0x014C, 2, 0, 0, 0, 0xE0, 0x0102)
+    opt = struct.pack(
+        "<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII",
+        0x010B,
+        14, 0,
+        text_size,
+        file_align,
+        0,
+        text_rva,
+        text_rva,
+        data_rva,
+        image_base,
+        sec_align,
+        file_align,
+        6, 0,
+        0, 0,
+        6, 0,
+        0,
+        0x5000,
+        file_align,
+        0,
+        3,
+        0,
+        0x100000, 0x1000,
+        0x100000, 0x1000,
+        0,
+        16,
+    ) + (b"\x00" * (16 * 8))
+
+    def section_hdr(name: bytes, vsize: int, rva: int, raw_size: int, raw_ptr: int, chars: int) -> bytes:
+        return struct.pack(
+            "<8sIIIIIIHHI",
+            name.ljust(8, b"\x00")[:8],
+            vsize,
+            rva,
+            raw_size,
+            raw_ptr,
+            0, 0, 0, 0,
+            chars,
+        )
+
+    sec_headers = (
+        section_hdr(b".text", text_size, text_rva, text_size, 0x200, 0x60000020)
+        + section_hdr(b".data", file_align, data_rva, file_align, 0x200 + text_size, 0xC0000040)
+    )
+
+    headers = bytearray(dos + pe_sig + coff + opt + sec_headers)
+    headers.extend(b"\x00" * (file_align - len(headers)))
+    return bytes(headers + text + data), func_vas
+
+
+class TestBulkCallgraphRecovery(unittest.TestCase):
+    def test_scan_classifies_all_callgraph_families_and_exclusions(self) -> None:
+        pe_bytes, func_vas = build_synthetic_callgraph_pe32()
+        with tempfile.TemporaryDirectory() as tmp:
+            pe_path = Path(tmp) / "synthetic_cg.exe"
+            pe_path.write_bytes(pe_bytes)
+
+            census = bulk_callgraph_recovery.scan_callgraph_functions(pe_path)
+            self.assertEqual(census["schema"], "win2win.callgraph-census.v1")
+            self.assertEqual(census["image_sha256"], sha256(pe_bytes).hexdigest())
+            self.assertEqual(census["already_recovered"], 0)
+            self.assertEqual(census["auto_emittable_functions"], 16)
+
+            fc = census["family_counts"]
+            self.assertEqual(fc["tail_jmp_direct"], 1)
+            self.assertEqual(fc["tail_jmp_this_adjust"], 3)
+            self.assertEqual(fc["tail_jmp_global_this"], 1)
+            self.assertEqual(fc["tail_jmp_with_const_arg"], 1)
+            self.assertEqual(fc["guarded_null_tail_jmp"], 1)
+            self.assertEqual(fc["scalar_deleting_dtor"], 1)
+            self.assertEqual(fc["call_single_forward"], 1)
+            self.assertEqual(fc["call_with_const_arg"], 1)
+            self.assertEqual(fc["call_global_this"], 1)
+            self.assertEqual(fc["call_ctor_set_vtable"], 1)
+            self.assertEqual(fc["call_and_return_const"], 1)
+            self.assertEqual(fc["guarded_null_call"], 1)
+            self.assertEqual(fc["call_pair_sequence"], 2)
+
+            # Verify --exclude-profiles-dir & --exclude-range exclude already recovered VAs
+            profiles_dir = Path(tmp) / "profiles"
+            existing_dir = profiles_dir / "existing_prof"
+            existing_dir.mkdir(parents=True)
+            (existing_dir / "profile.json").write_text(
+                json.dumps(
+                    {
+                        "regions": {
+                            "r0": {"start": f"0x{func_vas['tail_jmp_direct']:08x}", "end": f"0x{func_vas['tail_jmp_direct'] + 5:08x}"}
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ex_vas = bulk_callgraph_recovery.load_profiles_dir_vas(profiles_dir)
+            census_ex = bulk_callgraph_recovery.scan_callgraph_functions(
+                pe_path,
+                exclude_vas=ex_vas,
+                exclude_ranges=[(func_vas["call_single_forward"], func_vas["call_single_forward"] + 1)],
+            )
+            self.assertEqual(census_ex["already_recovered"], 2)
+            self.assertEqual(census_ex["auto_emittable_functions"], 14)
+
+    def test_sharding_emit_emulate_and_classify_widths(self) -> None:
+        pe_bytes, _func_vas = build_synthetic_callgraph_pe32()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synthetic_cg.exe"
+            pe_path.write_bytes(pe_bytes)
+            census_path = tmp_path / "census.json"
+            prof_full = tmp_path / "synth_cg_full"
+            prof_shard = tmp_path / "synth_cg_shard"
+
+            # Run CLI end-to-end for full profile
+            rc = bulk_callgraph_recovery.main(
+                [
+                    "--pe", str(pe_path),
+                    "--census", str(census_path),
+                    "--emit-profile", str(prof_full),
+                    "--name", "synth_cg_full",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(census_path.exists())
+            for fname in ("synth_cg_full.hpp", "synth_cg_full.cpp", "fixture_entry.cpp", "profile.json"):
+                self.assertTrue((prof_full / fname).exists(), f"missing {fname}")
+
+            # Verify sharding with --offset and --limit
+            rc_shard = bulk_callgraph_recovery.main(
+                [
+                    "--pe", str(pe_path),
+                    "--emit-profile", str(prof_shard),
+                    "--offset", "4",
+                    "--limit", "5",
+                ]
+            )
+            self.assertEqual(rc_shard, 0)
+            shard_json = json.loads((prof_shard / "profile.json").read_bytes())
+            self.assertEqual(len(shard_json["regions"]), 5)
+
+            # Verify Unicorn emulation via run_profile.py --emulate-only
+            emu_out = tmp_path / "emu_out"
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SRC_RECON_DIR / "run_profile.py"),
+                    "--profile", str(prof_full / "profile.json"),
+                    "--image", str(pe_path),
+                    "--out", str(emu_out),
+                    "--emulate-only",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            emu_report = json.loads((emu_out / "emulation.json").read_bytes())
+            self.assertEqual(len(emu_report["scenarios"]), 3)
+            # Scenario 0 & 2 should record more call_log words than Scenario 1 (which skips guarded null & free)
+            self.assertGreater(emu_report["scenarios"][0][0], emu_report["scenarios"][1][0])
+
+            # Verify classify_widths.py reports 0 unknown fields and params/returns
+            width_report = classify_widths.classify_files([prof_full / "synth_cg_full.hpp"])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["function_count"], 16)
+
+
+if __name__ == "__main__":
+    unittest.main()
