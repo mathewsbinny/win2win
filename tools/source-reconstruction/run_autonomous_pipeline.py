@@ -1,16 +1,20 @@
 """Autonomous end-to-end Win32-to-x64 reconstruction pipeline and performance benchmark.
 
 Runs in a single unattended invocation from checked-in declarative profiles:
-  Stage 1: Generates a manifest-driven Win32 x86 CMake project from all
-           declarative profiles (`generate_checkpoint_cmake.py`) and builds
-           `win2win_recovered_modules.lib` with MSVC x86 (`/W4`).
-  Stage 2: Runs automated Clang AST x64 widening (`widen_x64.py`) and native
-           AMD64 PE32+ parity verification (`verify_native_x64_profile.py`)
-           across real recovered Phase 1 BFBC2 modules.
-  Stage 3: Compiles and runs a matched Win32 x86 (`/O2`) vs widened native
-           Win64 x64 (`/O2`) performance benchmark on real recovered BFBC2
-           functions, verifying bit-exact checksum parity and measuring
-           native x64 throughput vs x86.
+  Stage 1:   Generates a manifest-driven Win32 x86 CMake project from all
+             declarative profiles (`generate_checkpoint_cmake.py`) and builds
+             `win2win_recovered_modules.lib` with MSVC x86 (`/W4`).
+  Stage 1.5: Runs `classify_widths.py --emit-layout-asserts` across all
+             recovered BFBC2 profile headers, fails if any `unknown` field is
+             detected, and compile-checks `dual_arch_layout_asserts.hpp` under
+             both MSVC x86 (`vcvars32.bat`) and MSVC x64 (`vcvars64.bat`).
+  Stage 2:   Runs automated Clang AST x64 widening (`widen_x64.py`) and native
+             AMD64 PE32+ parity verification (`verify_native_x64_profile.py`)
+             across all 9 recovered Phase 1 BFBC2 modules.
+  Stage 3:   Compiles and runs a matched Win32 x86 (`/O2`) vs widened native
+             Win64 x64 (`/O2`) performance benchmark on real recovered BFBC2
+             functions, verifying bit-exact checksum parity and measuring
+             native x64 throughput vs x86.
 
 Emits a structured `win2win.autonomous-pipeline-report.v1` JSON report and
 exits non-zero if any required gate fails.
@@ -283,6 +287,145 @@ def stage1_win32_checkpoint_build(profiles: list[Path], work_dir: Path) -> dict[
     }
 
 
+def stage1_5_width_classification_gate(profiles: list[Path], work_dir: Path) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    stage_dir = work_dir / "width_classification"
+    staged_headers_dir = stage_dir / "staged_headers"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    staged_headers_dir.mkdir(parents=True, exist_ok=True)
+
+    headers: list[Path] = []
+    seen_headers: set[Path] = set()
+    for prof in profiles:
+        for hpp in sorted(prof.parent.glob("*.hpp")):
+            resolved = hpp.resolve()
+            if resolved not in seen_headers:
+                seen_headers.add(resolved)
+                headers.append(resolved)
+
+    if not headers:
+        raise FileNotFoundError("Stage 1.5 found no recovered profile headers (.hpp) to classify")
+
+    report_json = stage_dir / "width-classification-report.json"
+    asserts_hpp = stage_dir / "dual_arch_layout_asserts.hpp"
+    classifier_script = SCRIPT_DIR / "classify_widths.py"
+
+    cls_cmd = [
+        sys.executable,
+        "-B",
+        str(classifier_script),
+        *(str(h) for h in headers),
+        "--out",
+        str(report_json),
+        "--emit-layout-asserts",
+        str(asserts_hpp),
+    ]
+    cls_proc = subprocess.run(
+        cls_cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=180,
+    )
+    if cls_proc.returncode != 0 or not report_json.is_file() or not asserts_hpp.is_file():
+        raise RuntimeError(
+            f"Stage 1.5 classify_widths.py failed (rc={cls_proc.returncode}):\n"
+            f"STDOUT:\n{cls_proc.stdout}\nSTDERR:\n{cls_proc.stderr}"
+        )
+
+    cls_report = json.loads(report_json.read_text(encoding="utf-8"))
+    summary = cls_report.get("summary", {})
+    field_categories = dict(summary.get("field_counts", {}))
+    unknown_fields = int(field_categories.get("unknown", 0))
+    if unknown_fields > 0:
+        raise RuntimeError(
+            f"Stage 1.5 width classification gate failed: {unknown_fields} unknown field(s) detected "
+            f"(field_categories={field_categories})"
+        )
+
+    asserts_text = asserts_hpp.read_text(encoding="utf-8")
+    if "#if defined(_M_X64)" not in asserts_text or "static_assert(" not in asserts_text:
+        raise RuntimeError(
+            f"Stage 1.5 emitted layout assertion header {asserts_hpp} is missing dual-arch static_assert guards"
+        )
+
+    # Stage header copies so CriticalSection32 is deduplicated across headers and
+    # x86-only static_asserts on widening structs are guarded for x64 compilation
+    # while remaining active on x86.
+    widening_structs = sorted(
+        {
+            s["name"]
+            for frep in cls_report.get("files", [])
+            for s in frep.get("structs", [])
+            if s.get("widens_on_x64")
+        }
+    )
+    include_dirs: list[Path] = [stage_dir]
+    include_names: list[str] = []
+    for hpp in headers:
+        mod_dir = staged_headers_dir / hpp.parent.name
+        mod_dir.mkdir(parents=True, exist_ok=True)
+        dst = mod_dir / hpp.name
+        shutil.copy2(hpp, dst)
+        verify_native_x64_profile.deduplicate_shared_structs_in_header(dst)
+        verify_native_x64_profile.guard_x86_static_asserts_for_staging(dst, widening_structs)
+        if mod_dir not in include_dirs:
+            include_dirs.append(mod_dir)
+        include_names.append(hpp.name)
+
+    check_cpp = stage_dir / "check_dual_arch_layout.cpp"
+    check_lines = [
+        "// Auto-generated Stage 1.5 dual-arch layout assertion compile-check",
+        *(f'#include "{name}"' for name in include_names),
+        f'#include "{asserts_hpp.name}"',
+        "",
+        "int w2w_stage1_5_layout_anchor() {",
+        "    return static_cast<int>(sizeof(void*));",
+        "}",
+        "",
+    ]
+    check_cpp.write_text("\n".join(check_lines), encoding="utf-8")
+
+    inc_flags = " ".join(f'/I"{d}"' for d in include_dirs)
+    x86_obj = stage_dir / "check_dual_arch_x86.obj"
+    x64_obj = stage_dir / "check_dual_arch_x64.obj"
+
+    x86_cmd = f'cl /nologo /std:c++20 /W4 /c {inc_flags} "{check_cpp}" /Fo:"{x86_obj}"'
+    res_x86 = run_in_vs_env("x86", x86_cmd, stage_dir)
+    if res_x86.returncode != 0 or not x86_obj.is_file():
+        raise RuntimeError(
+            f"Stage 1.5 MSVC x86 dual-arch layout compile-check failed:\n"
+            f"{res_x86.stdout}\n{res_x86.stderr}"
+        )
+
+    x64_cmd = f'cl /nologo /std:c++20 /W4 /c {inc_flags} "{check_cpp}" /Fo:"{x64_obj}"'
+    res_x64 = run_in_vs_env("x64", x64_cmd, stage_dir)
+    if res_x64.returncode != 0 or not x64_obj.is_file():
+        raise RuntimeError(
+            f"Stage 1.5 MSVC x64 dual-arch layout compile-check failed:\n"
+            f"{res_x64.stdout}\n{res_x64.stderr}"
+        )
+
+    return {
+        "status": "passed",
+        "files_classified": summary.get("file_count", len(headers)),
+        "struct_count": summary.get("struct_count", 0),
+        "fixed_wire_struct_count": summary.get("fixed_wire_struct_count", 0),
+        "invariant_fixed_wire_count": summary.get("invariant_fixed_wire_count", 0),
+        "widening_fixed_wire_count": summary.get("widening_fixed_wire_count", 0),
+        "host_struct_count": summary.get("host_struct_count", 0),
+        "function_count": summary.get("function_count", 0),
+        "field_categories": field_categories,
+        "unknown_fields": unknown_fields,
+        "backends_used": cls_report.get("backends_used", []),
+        "layout_asserts_header": str(asserts_hpp),
+        "report_path": str(report_json),
+        "msvc_x86_compile_check": "passed",
+        "msvc_x64_compile_check": "passed",
+        "elapsed_s": round(time.perf_counter() - t0, 3),
+    }
+
+
 def stage2_native_x64_parity(work_dir: Path, runs: int) -> dict[str, Any]:
     t0 = time.perf_counter()
     x64_dir = work_dir / "native_x64_parity"
@@ -409,6 +552,7 @@ def run_pipeline(
         raise FileNotFoundError(f"No declarative profiles found under {profiles_dir}")
 
     s1 = stage1_win32_checkpoint_build(profiles, out_dir)
+    s1_5 = stage1_5_width_classification_gate(profiles, out_dir)
     s2 = stage2_native_x64_parity(out_dir, runs=parity_runs)
     s3 = stage3_x86_vs_x64_benchmark(
         out_dir,
@@ -422,9 +566,12 @@ def run_pipeline(
         "status": "passed",
         "profiles_discovered": len(profiles),
         "stage1_win32_build": s1,
+        "stage1_5_width_classification_gate": s1_5,
         "stage2_native_x64_parity": {
             "status": "passed" if s2["all_passed"] else "failed",
             "compiler": s2["compiler"]["kind"],
+            "modules_verified": len(s2["modules"]),
+            "modules": s2["modules"],
             "launches": s2["launches"],
             "median_ms": s2["median_ms"],
             "pe_machine": s2["pe"]["machine_hex"],

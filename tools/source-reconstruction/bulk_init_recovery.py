@@ -19,7 +19,17 @@ import struct
 from typing import Any
 
 from capstone import CS_ARCH_X86, CS_MODE_32, Cs
-from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_EAX, X86_REG_ECX, X86_REG_ESP, X86_REG_INVALID
+from capstone.x86 import (
+    X86_OP_IMM,
+    X86_OP_MEM,
+    X86_OP_REG,
+    X86_REG_EAX,
+    X86_REG_ECX,
+    X86_REG_EDX,
+    X86_REG_ESI,
+    X86_REG_ESP,
+    X86_REG_INVALID,
+)
 import pefile
 
 CENSUS_SCHEMA = "win2win.initializer-census.v1"
@@ -34,6 +44,8 @@ AUTO_EMITTABLE_FAMILIES = (
     "pod_copy_dword",
     "tls_alloc_atexit",
     "atexit_only",
+    "cs_init_atexit",
+    "typeinfo_register",
 )
 
 GPR32_NAMES = {"eax", "ecx", "edx", "ebx", "esi", "edi"}
@@ -95,6 +107,40 @@ def _is_reg(op: Any, reg_id: int | None = None) -> int | None:
 
 def _is_ret(ins: Any) -> bool:
     return ins.mnemonic in ("ret", "retn") and len(ins.operands) == 0
+
+
+def _is_ret_imm(ins: Any, imm_val: int) -> bool:
+    return (
+        ins.mnemonic in ("ret", "retn")
+        and len(ins.operands) == 1
+        and _is_imm(ins.operands[0]) == imm_val
+    )
+
+
+def _is_base_disp_mem(op: Any, base_reg: int, size: int | None = None) -> int | None:
+    """If operand is `[base_reg + disp]` with no index register, return disp."""
+    if op.type != X86_OP_MEM:
+        return None
+    if op.mem.base != base_reg or op.mem.index != X86_REG_INVALID:
+        return None
+    if size is not None and op.size != size:
+        return None
+    return int(op.mem.disp)
+
+
+def _disasm_bytes(pe: pefile.PE, md: Cs, va: int, max_bytes: int = 128) -> tuple[list[Any], bytes]:
+    """Disassemble up to `max_bytes` starting at `va` without stopping at the first `ret`."""
+    base = pe.OPTIONAL_HEADER.ImageBase
+    rva = va - base
+    if rva < 0:
+        return [], b""
+    try:
+        raw = pe.get_data(rva, max_bytes)
+    except Exception:
+        return [], b""
+    if not raw:
+        return [], b""
+    return list(md.disasm(raw, va)), raw
 
 
 def _is_stack_pop4(ins: Any) -> bool:
@@ -218,12 +264,642 @@ def _inspect_tls_cleanup(
     }
 
 
+def _inspect_cs_init(
+    pe: pefile.PE,
+    md: Cs,
+    iat_map: dict[int, str],
+    ctor_va: int,
+    cache: dict[tuple[str, int], Any] | None = None,
+) -> dict[str, Any] | None:
+    """Verify a CRITICAL_SECTION initializer with optional spin count (2-branch ret 8)."""
+    key = ("cs_init", ctor_va)
+    if cache is not None and key in cache:
+        return cache[key]
+
+    insns, raw = _disasm_bytes(pe, md, ctor_va, max_bytes=64)
+    result: dict[str, Any] | None = None
+    if len(insns) >= 16:
+        # 0: mov eax, [esp+8] ; 1: test eax, eax ; 2: push esi ; 3: mov esi, ecx ; 4: je <no_spin>
+        # 5: push eax ; 6: push esi ; 7: call [init_cs_spin_iat] ; 8: mov eax, esi ; 9: pop esi ; 10: ret 8
+        # 11: push esi ; 12: call [init_cs_iat] ; 13: mov eax, esi ; 14: pop esi ; 15: ret 8
+        ok = (
+            insns[0].mnemonic == "mov"
+            and len(insns[0].operands) == 2
+            and _is_reg(insns[0].operands[0], X86_REG_EAX) is not None
+            and _is_base_disp_mem(insns[0].operands[1], X86_REG_ESP, 4) == 8
+            and insns[1].mnemonic == "test"
+            and len(insns[1].operands) == 2
+            and _is_reg(insns[1].operands[0], X86_REG_EAX) is not None
+            and _is_reg(insns[1].operands[1], X86_REG_EAX) is not None
+            and insns[2].mnemonic == "push"
+            and len(insns[2].operands) == 1
+            and _is_reg(insns[2].operands[0], X86_REG_ESI) is not None
+            and insns[3].mnemonic == "mov"
+            and len(insns[3].operands) == 2
+            and _is_reg(insns[3].operands[0], X86_REG_ESI) is not None
+            and _is_reg(insns[3].operands[1], X86_REG_ECX) is not None
+            and insns[4].mnemonic == "je"
+            and len(insns[4].operands) == 1
+            and _is_imm(insns[4].operands[0]) == insns[11].address
+            and insns[5].mnemonic == "push"
+            and len(insns[5].operands) == 1
+            and _is_reg(insns[5].operands[0], X86_REG_EAX) is not None
+            and insns[6].mnemonic == "push"
+            and len(insns[6].operands) == 1
+            and _is_reg(insns[6].operands[0], X86_REG_ESI) is not None
+            and insns[7].mnemonic == "call"
+            and len(insns[7].operands) == 1
+            and insns[8].mnemonic == "mov"
+            and len(insns[8].operands) == 2
+            and _is_reg(insns[8].operands[0], X86_REG_EAX) is not None
+            and _is_reg(insns[8].operands[1], X86_REG_ESI) is not None
+            and insns[9].mnemonic == "pop"
+            and len(insns[9].operands) == 1
+            and _is_reg(insns[9].operands[0], X86_REG_ESI) is not None
+            and _is_ret_imm(insns[10], 8)
+            and insns[11].mnemonic == "push"
+            and len(insns[11].operands) == 1
+            and _is_reg(insns[11].operands[0], X86_REG_ESI) is not None
+            and insns[12].mnemonic == "call"
+            and len(insns[12].operands) == 1
+            and insns[13].mnemonic == "mov"
+            and len(insns[13].operands) == 2
+            and _is_reg(insns[13].operands[0], X86_REG_EAX) is not None
+            and _is_reg(insns[13].operands[1], X86_REG_ESI) is not None
+            and insns[14].mnemonic == "pop"
+            and len(insns[14].operands) == 1
+            and _is_reg(insns[14].operands[0], X86_REG_ESI) is not None
+            and _is_ret_imm(insns[15], 8)
+        )
+        if ok:
+            spin_iat = _is_abs_mem(insns[7].operands[0], 4)
+            init_iat = _is_abs_mem(insns[12].operands[0], 4)
+            if (
+                spin_iat is not None
+                and init_iat is not None
+                and (not iat_map or _iat_symbol_matches(iat_map, spin_iat, "InitializeCriticalSectionAndSpinCount"))
+                and (not iat_map or _iat_symbol_matches(iat_map, init_iat, "InitializeCriticalSection"))
+            ):
+                end_va = insns[15].address + insns[15].size
+                fn_raw = raw[: end_va - ctor_va]
+                result = {
+                    "ctor_va": hex32(ctor_va),
+                    "ctor_end_va": hex32(end_va),
+                    "ctor_size": len(fn_raw),
+                    "ctor_sha256": sha256_hex(fn_raw),
+                    "init_cs_iat": hex32(init_iat),
+                    "init_cs_symbol": iat_map.get(init_iat, "KERNEL32.dll!InitializeCriticalSection"),
+                    "init_cs_spin_iat": hex32(spin_iat),
+                    "init_cs_spin_symbol": iat_map.get(
+                        spin_iat, "KERNEL32.dll!InitializeCriticalSectionAndSpinCount"
+                    ),
+                }
+
+    if cache is not None:
+        cache[key] = result
+    return result
+
+
+def _inspect_cs_delete(
+    pe: pefile.PE,
+    md: Cs,
+    iat_map: dict[int, str],
+    dtor_va: int,
+    cache: dict[tuple[str, int], Any] | None = None,
+) -> dict[str, Any] | None:
+    """Verify `push ecx ; call [DeleteCriticalSection] ; ret`."""
+    key = ("cs_delete", dtor_va)
+    if cache is not None and key in cache:
+        return cache[key]
+
+    insns, end_va, raw = _disasm_function(pe, md, dtor_va, max_bytes=32, max_insns=8)
+    result: dict[str, Any] | None = None
+    if (
+        len(insns) == 3
+        and insns[0].mnemonic == "push"
+        and len(insns[0].operands) == 1
+        and _is_reg(insns[0].operands[0], X86_REG_ECX) is not None
+        and insns[1].mnemonic == "call"
+        and len(insns[1].operands) == 1
+        and _is_ret(insns[2])
+    ):
+        del_iat = _is_abs_mem(insns[1].operands[0], 4)
+        if del_iat is not None and (not iat_map or _iat_symbol_matches(iat_map, del_iat, "DeleteCriticalSection")):
+            result = {
+                "dtor_va": hex32(dtor_va),
+                "dtor_end_va": hex32(end_va),
+                "dtor_size": len(raw),
+                "dtor_sha256": sha256_hex(raw),
+                "delete_cs_iat": hex32(del_iat),
+                "delete_cs_symbol": iat_map.get(del_iat, "KERNEL32.dll!DeleteCriticalSection"),
+            }
+
+    if cache is not None:
+        cache[key] = result
+    return result
+
+
+def _inspect_cs_cleanup(
+    pe: pefile.PE,
+    md: Cs,
+    iat_map: dict[int, str],
+    cleanup_va: int,
+    obj_va: int,
+    cache: dict[tuple[str, int], Any] | None = None,
+) -> dict[str, Any] | None:
+    """Verify a CRITICAL_SECTION atexit cleanup (simple tail-jmp or delete + conditional free)."""
+    insns, end_va, raw = _disasm_function(pe, md, cleanup_va, max_bytes=64, max_insns=16)
+    if not insns:
+        return None
+
+    # Pattern 1: mov ecx, obj_va ; jmp cs_delete
+    if (
+        len(insns) == 2
+        and insns[0].mnemonic == "mov"
+        and len(insns[0].operands) == 2
+        and _is_reg(insns[0].operands[0], X86_REG_ECX) is not None
+        and _is_imm(insns[0].operands[1]) == obj_va
+        and insns[1].mnemonic == "jmp"
+        and len(insns[1].operands) == 1
+    ):
+        dtor_va = _is_imm(insns[1].operands[0])
+        if dtor_va is not None:
+            dtor_info = _inspect_cs_delete(pe, md, iat_map, dtor_va, cache)
+            if dtor_info is not None:
+                return {
+                    "cleanup_kind": "simple_delete",
+                    "cleanup_va": hex32(cleanup_va),
+                    "cleanup_end_va": hex32(end_va),
+                    "cleanup_size": len(raw),
+                    "cleanup_sha256": sha256_hex(raw),
+                    **dtor_info,
+                }
+
+    # Pattern 2: mov ecx, obj_va ; call cs_delete ; mov reg, [ptr_va] ; test reg, reg ;
+    #            je ret ; cmp reg, [cmp_va] ; je ret ; push reg ; call free_va ; pop4 ; ret
+    if (
+        len(insns) == 11
+        and insns[0].mnemonic == "mov"
+        and len(insns[0].operands) == 2
+        and _is_reg(insns[0].operands[0], X86_REG_ECX) is not None
+        and _is_imm(insns[0].operands[1]) == obj_va
+        and insns[1].mnemonic == "call"
+        and len(insns[1].operands) == 1
+        and insns[2].mnemonic == "mov"
+        and len(insns[2].operands) == 2
+        and insns[3].mnemonic == "test"
+        and len(insns[3].operands) == 2
+        and insns[4].mnemonic == "je"
+        and len(insns[4].operands) == 1
+        and insns[5].mnemonic == "cmp"
+        and len(insns[5].operands) == 2
+        and insns[6].mnemonic == "je"
+        and len(insns[6].operands) == 1
+        and insns[7].mnemonic == "push"
+        and len(insns[7].operands) == 1
+        and insns[8].mnemonic == "call"
+        and len(insns[8].operands) == 1
+        and _is_stack_pop4(insns[9])
+        and _is_ret(insns[10])
+    ):
+        dtor_va = _is_imm(insns[1].operands[0])
+        reg = _is_reg(insns[2].operands[0])
+        ptr_va = _is_abs_mem(insns[2].operands[1], 4)
+        cmp_va = _is_abs_mem(insns[5].operands[1], 4)
+        free_va = _is_imm(insns[8].operands[0])
+        ret_va = insns[10].address
+        if (
+            dtor_va is not None
+            and reg is not None
+            and ptr_va is not None
+            and cmp_va is not None
+            and free_va is not None
+            and _is_reg(insns[3].operands[0], reg) is not None
+            and _is_reg(insns[3].operands[1], reg) is not None
+            and _is_imm(insns[4].operands[0]) == ret_va
+            and _is_reg(insns[5].operands[0], reg) is not None
+            and _is_imm(insns[6].operands[0]) == ret_va
+            and _is_reg(insns[7].operands[0], reg) is not None
+        ):
+            dtor_info = _inspect_cs_delete(pe, md, iat_map, dtor_va, cache)
+            if dtor_info is not None:
+                return {
+                    "cleanup_kind": "delete_and_free_if_ne",
+                    "cleanup_va": hex32(cleanup_va),
+                    "cleanup_end_va": hex32(end_va),
+                    "cleanup_size": len(raw),
+                    "cleanup_sha256": sha256_hex(raw),
+                    "free_ptr_va": hex32(ptr_va),
+                    "free_cmp_va": hex32(cmp_va),
+                    "free_va": hex32(free_va),
+                    **dtor_info,
+                }
+
+    return None
+
+
+def _inspect_typeinfo_12arg_ctor(
+    pe: pefile.PE,
+    md: Cs,
+    ctor_va: int,
+    cache: dict[tuple[str, int], Any] | None = None,
+) -> dict[str, Any] | None:
+    """Verify a pure leaf 12-arg __thiscall struct initializer (`ret 0x30`) and extract field map."""
+    key = ("ti12_ctor", ctor_va)
+    if cache is not None and key in cache:
+        return cache[key]
+
+    insns, end_va, raw = _disasm_function(pe, md, ctor_va, max_bytes=128, max_insns=36)
+    result: dict[str, Any] | None = None
+    if insns and _is_ret_imm(insns[-1], 0x30):
+        regs: dict[int, tuple[str, int]] = {X86_REG_ECX: ("this", 0)}
+        stores: dict[int, list[Any]] = {}
+        ok = True
+        for ins in insns[:-1]:
+            if ins.mnemonic != "mov" or len(ins.operands) != 2:
+                ok = False
+                break
+            dst, src = ins.operands
+            dst_reg = _is_reg(dst)
+            if dst_reg is not None:
+                src_reg = _is_reg(src)
+                if src_reg is not None:
+                    if src_reg not in regs:
+                        ok = False
+                        break
+                    regs[dst_reg] = regs[src_reg]
+                else:
+                    disp = _is_base_disp_mem(src, X86_REG_ESP, 4)
+                    if disp is None or disp < 4 or disp > 0x30 or (disp % 4) != 0:
+                        ok = False
+                        break
+                    regs[dst_reg] = ("arg", (disp // 4) - 1)
+            elif dst.type == X86_OP_MEM and dst.mem.index == X86_REG_INVALID and dst.size == 4:
+                base_reg = dst.mem.base
+                if regs.get(base_reg) != ("this", 0):
+                    ok = False
+                    break
+                off = int(dst.mem.disp)
+                if off < 0 or off >= 0x30 or (off % 4) != 0:
+                    ok = False
+                    break
+                src_reg = _is_reg(src)
+                src_imm = _is_imm(src)
+                if src_reg is not None:
+                    if src_reg not in regs or regs[src_reg][0] != "arg":
+                        ok = False
+                        break
+                    stores[off // 4] = ["arg", regs[src_reg][1]]
+                elif src_imm is not None:
+                    stores[off // 4] = ["imm", src_imm]
+                else:
+                    ok = False
+                    break
+            else:
+                ok = False
+                break
+
+        if ok and len(stores) == 12 and all(i in stores for i in range(12)) and regs.get(X86_REG_EAX) == ("this", 0):
+            result = {
+                "ctor_va": hex32(ctor_va),
+                "ctor_end_va": hex32(end_va),
+                "ctor_size": len(raw),
+                "ctor_sha256": sha256_hex(raw),
+                "field_sources": [stores[i] for i in range(12)],
+            }
+
+    if cache is not None:
+        cache[key] = result
+    return result
+
+
+def _inspect_class_info_list_prepend(
+    pe: pefile.PE,
+    md: Cs,
+    prepend_va: int,
+    cache: dict[tuple[str, int], Any] | None = None,
+) -> dict[str, Any] | None:
+    """Verify `mov eax, [esp+4] ; mov ecx, [head] ; mov [eax+8], ecx ; mov [head], eax ; ret`."""
+    key = ("ti4_prepend", prepend_va)
+    if cache is not None and key in cache:
+        return cache[key]
+
+    insns, end_va, raw = _disasm_function(pe, md, prepend_va, max_bytes=32, max_insns=8)
+    result: dict[str, Any] | None = None
+    if (
+        len(insns) == 5
+        and insns[0].mnemonic == "mov"
+        and _is_reg(insns[0].operands[0], X86_REG_EAX) is not None
+        and _is_base_disp_mem(insns[0].operands[1], X86_REG_ESP, 4) == 4
+        and insns[1].mnemonic == "mov"
+        and _is_reg(insns[1].operands[0], X86_REG_ECX) is not None
+        and insns[2].mnemonic == "mov"
+        and _is_base_disp_mem(insns[2].operands[0], X86_REG_EAX, 4) == 8
+        and _is_reg(insns[2].operands[1], X86_REG_ECX) is not None
+        and insns[3].mnemonic == "mov"
+        and _is_reg(insns[3].operands[1], X86_REG_EAX) is not None
+        and _is_ret(insns[4])
+    ):
+        head1 = _is_abs_mem(insns[1].operands[1], 4)
+        head2 = _is_abs_mem(insns[3].operands[0], 4)
+        if head1 is not None and head1 == head2:
+            result = {
+                "prepend_va": hex32(prepend_va),
+                "prepend_end_va": hex32(end_va),
+                "prepend_size": len(raw),
+                "prepend_sha256": sha256_hex(raw),
+                "list_head_va": hex32(head1),
+            }
+
+    if cache is not None:
+        cache[key] = result
+    return result
+
+
+def _inspect_class_info_list_unlink(
+    pe: pefile.PE,
+    md: Cs,
+    unlink_va: int,
+    expected_list_head_va: int,
+    cache: dict[tuple[str, int], Any] | None = None,
+) -> dict[str, Any] | None:
+    """Verify the singly-linked ClassInfo unlink routine (`0x00429410` shape)."""
+    key = ("ti4_unlink", unlink_va)
+    if cache is not None and key in cache:
+        return cache[key]
+
+    insns, raw = _disasm_bytes(pe, md, unlink_va, max_bytes=64)
+    result: dict[str, Any] | None = None
+    # Strip optional alignment NOP(s) when matching indices.
+    core = [i for i in insns[:22] if i.mnemonic != "nop"]
+    if len(core) >= 20:
+        ok = (
+            core[0].mnemonic == "mov"
+            and _is_reg(core[0].operands[0], X86_REG_EAX) is not None
+            and _is_abs_mem(core[0].operands[1], 4) == expected_list_head_va
+            and core[1].mnemonic == "xor"
+            and _is_reg(core[1].operands[0], X86_REG_ECX) is not None
+            and _is_reg(core[1].operands[1], X86_REG_ECX) is not None
+            and core[2].mnemonic == "test"
+            and _is_reg(core[2].operands[0], X86_REG_EAX) is not None
+            and _is_reg(core[2].operands[1], X86_REG_EAX) is not None
+            and core[3].mnemonic == "je"
+            and _is_imm(core[3].operands[0]) == core[19].address
+            and core[4].mnemonic == "mov"
+            and _is_reg(core[4].operands[0], X86_REG_EDX) is not None
+            and _is_base_disp_mem(core[4].operands[1], X86_REG_ESP, 4) == 4
+            and core[5].mnemonic == "cmp"
+            and _is_reg(core[5].operands[0], X86_REG_EAX) is not None
+            and _is_reg(core[5].operands[1], X86_REG_EDX) is not None
+            and core[6].mnemonic == "je"
+            and _is_imm(core[6].operands[0]) == core[12].address
+            and core[7].mnemonic == "mov"
+            and _is_reg(core[7].operands[0], X86_REG_ECX) is not None
+            and _is_reg(core[7].operands[1], X86_REG_EAX) is not None
+            and core[8].mnemonic == "mov"
+            and _is_reg(core[8].operands[0], X86_REG_EAX) is not None
+            and _is_base_disp_mem(core[8].operands[1], X86_REG_EAX, 4) == 8
+            and core[9].mnemonic == "test"
+            and _is_reg(core[9].operands[0], X86_REG_EAX) is not None
+            and _is_reg(core[9].operands[1], X86_REG_EAX) is not None
+            and core[10].mnemonic == "jne"
+            and _is_imm(core[10].operands[0]) == core[5].address
+            and _is_ret(core[11])
+            and core[12].mnemonic == "test"
+            and _is_reg(core[12].operands[0], X86_REG_ECX) is not None
+            and _is_reg(core[12].operands[1], X86_REG_ECX) is not None
+            and core[13].mnemonic == "jne"
+            and _is_imm(core[13].operands[0]) == core[17].address
+            and core[14].mnemonic == "mov"
+            and _is_reg(core[14].operands[0], X86_REG_EAX) is not None
+            and _is_base_disp_mem(core[14].operands[1], X86_REG_EDX, 4) == 8
+            and core[15].mnemonic == "mov"
+            and _is_abs_mem(core[15].operands[0], 4) == expected_list_head_va
+            and _is_reg(core[15].operands[1], X86_REG_EAX) is not None
+            and _is_ret(core[16])
+            and core[17].mnemonic == "mov"
+            and _is_reg(core[17].operands[0], X86_REG_EDX) is not None
+            and _is_base_disp_mem(core[17].operands[1], X86_REG_EDX, 4) == 8
+            and core[18].mnemonic == "mov"
+            and _is_base_disp_mem(core[18].operands[0], X86_REG_ECX, 4) == 8
+            and _is_reg(core[18].operands[1], X86_REG_EDX) is not None
+            and _is_ret(core[19])
+        )
+        if ok:
+            end_va = core[19].address + core[19].size
+            fn_raw = raw[: end_va - unlink_va]
+            result = {
+                "unlink_va": hex32(unlink_va),
+                "unlink_end_va": hex32(end_va),
+                "unlink_size": len(fn_raw),
+                "unlink_sha256": sha256_hex(fn_raw),
+            }
+
+    if cache is not None:
+        cache[key] = result
+    return result
+
+
+def _inspect_class_info_ctor(
+    pe: pefile.PE,
+    md: Cs,
+    ctor_va: int,
+    cache: dict[tuple[str, int], Any] | None = None,
+) -> dict[str, Any] | None:
+    """Verify the base Frostbite ClassInfo 4-arg __thiscall constructor (`0x00500660` shape)."""
+    key = ("ti4_ctor", ctor_va)
+    if cache is not None and key in cache:
+        return cache[key]
+
+    insns, end_va, raw = _disasm_function(pe, md, ctor_va, max_bytes=160, max_insns=48)
+    result: dict[str, Any] | None = None
+    if len(insns) == 36 and _is_ret_imm(insns[35], 0x10):
+        base_ctor_va = _is_imm(insns[4].operands[0]) if insns[4].mnemonic == "call" else None
+        init_flag_va = _is_abs_mem(insns[10].operands[0], 1) if insns[10].mnemonic == "cmp" else None
+        vtable_va = _is_imm(insns[11].operands[1]) if insns[11].mnemonic == "mov" else None
+        init_flag_set = _is_abs_mem(insns[22].operands[0], 1) if insns[22].mnemonic == "mov" else None
+        prepend_va = _is_imm(insns[31].operands[0]) if insns[31].mnemonic == "call" else None
+        if (
+            base_ctor_va is not None
+            and init_flag_va is not None
+            and init_flag_va == init_flag_set
+            and vtable_va is not None
+            and prepend_va is not None
+            and insns[0].mnemonic == "mov"
+            and _is_base_disp_mem(insns[0].operands[1], X86_REG_ESP, 4) == 4
+            and insns[3].mnemonic == "mov"
+            and _is_reg(insns[3].operands[0], X86_REG_ESI) is not None
+            and _is_reg(insns[3].operands[1], X86_REG_ECX) is not None
+            and _is_base_disp_mem(insns[11].operands[0], X86_REG_ESI, 4) == 0
+            and insns[22].mnemonic == "mov"
+            and _is_imm(insns[22].operands[1]) == 1
+            and insns[33].mnemonic == "mov"
+            and _is_reg(insns[33].operands[0], X86_REG_EAX) is not None
+            and _is_reg(insns[33].operands[1], X86_REG_ESI) is not None
+        ):
+            prepend_info = _inspect_class_info_list_prepend(pe, md, prepend_va, cache)
+            if prepend_info is not None:
+                result = {
+                    "ctor_kind": "base",
+                    "ctor_va": hex32(ctor_va),
+                    "ctor_end_va": hex32(end_va),
+                    "ctor_size": len(raw),
+                    "ctor_sha256": sha256_hex(raw),
+                    "base_ctor_va": hex32(base_ctor_va),
+                    "vtable_va": hex32(vtable_va),
+                    "init_flag_va": hex32(init_flag_va),
+                    **prepend_info,
+                }
+
+    if cache is not None:
+        cache[key] = result
+    return result
+
+
+def _inspect_class_info_subclass_ctor(
+    pe: pefile.PE,
+    md: Cs,
+    ctor_va: int,
+    cache: dict[tuple[str, int], Any] | None = None,
+) -> dict[str, Any] | None:
+    """Verify a subclass ClassInfo 4-arg ctor that forwards to base ctor and sets vtable (`0x00500880`)."""
+    key = ("ti4_subctor", ctor_va)
+    if cache is not None and key in cache:
+        return cache[key]
+
+    insns, end_va, raw = _disasm_function(pe, md, ctor_va, max_bytes=64, max_insns=24)
+    result: dict[str, Any] | None = None
+    if len(insns) == 16 and _is_ret_imm(insns[15], 0x10):
+        inner_ctor_va = _is_imm(insns[11].operands[0]) if insns[11].mnemonic == "call" else None
+        sub_vtable_va = (
+            _is_imm(insns[12].operands[1])
+            if insns[12].mnemonic == "mov" and _is_base_disp_mem(insns[12].operands[0], X86_REG_ESI, 4) == 0
+            else None
+        )
+        if (
+            inner_ctor_va is not None
+            and sub_vtable_va is not None
+            and insns[13].mnemonic == "mov"
+            and _is_reg(insns[13].operands[0], X86_REG_EAX) is not None
+            and _is_reg(insns[13].operands[1], X86_REG_ESI) is not None
+            and insns[14].mnemonic == "pop"
+            and _is_reg(insns[14].operands[0], X86_REG_ESI) is not None
+        ):
+            inner_info = _inspect_class_info_ctor(pe, md, inner_ctor_va, cache)
+            if inner_info is not None:
+                result = {
+                    **inner_info,
+                    "ctor_kind": "subclass",
+                    "sub_ctor_va": hex32(ctor_va),
+                    "sub_ctor_end_va": hex32(end_va),
+                    "sub_ctor_size": len(raw),
+                    "sub_ctor_sha256": sha256_hex(raw),
+                    "sub_vtable_va": hex32(sub_vtable_va),
+                }
+
+    if cache is not None:
+        cache[key] = result
+    return result
+
+
+def _inspect_class_info_dtor(
+    pe: pefile.PE,
+    md: Cs,
+    dtor_va: int,
+    expected_vtable_va: int,
+    expected_list_head_va: int,
+    cache: dict[tuple[str, int], Any] | None = None,
+) -> dict[str, Any] | None:
+    """Verify ClassInfo destructor (`0x004eb070` / `0x004ebd50` shape)."""
+    key = ("ti4_dtor", dtor_va)
+    if cache is not None and key in cache:
+        return cache[key]
+
+    insns, end_va, raw = _disasm_function(pe, md, dtor_va, max_bytes=48, max_insns=16)
+    result: dict[str, Any] | None = None
+    if (
+        len(insns) == 9
+        and insns[0].mnemonic == "push"
+        and _is_reg(insns[0].operands[0], X86_REG_ESI) is not None
+        and insns[1].mnemonic == "mov"
+        and _is_reg(insns[1].operands[0], X86_REG_ESI) is not None
+        and _is_reg(insns[1].operands[1], X86_REG_ECX) is not None
+        and insns[2].mnemonic == "push"
+        and _is_reg(insns[2].operands[0], X86_REG_ESI) is not None
+        and insns[3].mnemonic == "mov"
+        and _is_base_disp_mem(insns[3].operands[0], X86_REG_ESI, 4) == 0
+        and _is_imm(insns[3].operands[1]) == expected_vtable_va
+        and insns[4].mnemonic == "call"
+        and len(insns[4].operands) == 1
+        and _is_stack_pop4(insns[5])
+        and insns[6].mnemonic == "mov"
+        and _is_base_disp_mem(insns[6].operands[0], X86_REG_ESI, 4) == 0
+        and insns[7].mnemonic == "pop"
+        and _is_reg(insns[7].operands[0], X86_REG_ESI) is not None
+        and _is_ret(insns[8])
+    ):
+        unlink_va = _is_imm(insns[4].operands[0])
+        dtor_vtable_va = _is_imm(insns[6].operands[1])
+        if unlink_va is not None and dtor_vtable_va is not None:
+            unlink_info = _inspect_class_info_list_unlink(pe, md, unlink_va, expected_list_head_va, cache)
+            if unlink_info is not None:
+                result = {
+                    "dtor_va": hex32(dtor_va),
+                    "dtor_end_va": hex32(end_va),
+                    "dtor_size": len(raw),
+                    "dtor_sha256": sha256_hex(raw),
+                    "dtor_vtable_va": hex32(dtor_vtable_va),
+                    **unlink_info,
+                }
+
+    if cache is not None:
+        cache[key] = result
+    return result
+
+
+def _inspect_class_info_cleanup(
+    pe: pefile.PE,
+    md: Cs,
+    cleanup_va: int,
+    obj_va: int,
+    expected_vtable_va: int,
+    expected_list_head_va: int,
+    cache: dict[tuple[str, int], Any] | None = None,
+) -> dict[str, Any] | None:
+    """Verify `mov ecx, obj_va ; jmp class_info_dtor`."""
+    insns, end_va, raw = _disasm_function(pe, md, cleanup_va, max_bytes=32, max_insns=8)
+    if (
+        len(insns) == 2
+        and insns[0].mnemonic == "mov"
+        and len(insns[0].operands) == 2
+        and _is_reg(insns[0].operands[0], X86_REG_ECX) is not None
+        and _is_imm(insns[0].operands[1]) == obj_va
+        and insns[1].mnemonic == "jmp"
+        and len(insns[1].operands) == 1
+    ):
+        dtor_va = _is_imm(insns[1].operands[0])
+        if dtor_va is not None:
+            dtor_info = _inspect_class_info_dtor(
+                pe, md, dtor_va, expected_vtable_va, expected_list_head_va, cache
+            )
+            if dtor_info is not None:
+                return {
+                    "cleanup_va": hex32(cleanup_va),
+                    "cleanup_end_va": hex32(end_va),
+                    "cleanup_size": len(raw),
+                    "cleanup_sha256": sha256_hex(raw),
+                    **dtor_info,
+                }
+    return None
+
+
 def classify_slot(
     pe: pefile.PE,
     md: Cs,
     iat_map: dict[int, str],
     slot_va: int,
     target_va: int,
+    inspect_cache: dict[tuple[str, int], Any] | None = None,
 ) -> dict[str, Any]:
     """Disassemble and classify a single initializer slot."""
     insns, end_va, raw = _disasm_function(pe, md, target_va)
@@ -425,9 +1101,38 @@ def classify_slot(
                 }
                 if k == 2 and push_imms[0] <= 0x10000:
                     base_entry["family"] = "cs_init_atexit"
+                    ctor_info = _inspect_cs_init(pe, md, iat_map, ctor_va, inspect_cache)
+                    cleanup_info = (
+                        _inspect_cs_cleanup(pe, md, iat_map, cleanup_va, obj_va, inspect_cache)
+                        if ctor_info is not None
+                        else None
+                    )
+                    if ctor_info is not None and cleanup_info is not None:
+                        base_entry["auto_emittable"] = True
+                        details.update(ctor_info)
+                        details.update(cleanup_info)
+                        details["spin_count"] = push_imms[0]
+                        details["name_va"] = hex32(push_imms[1])
                 elif k == 4:
                     base_entry["family"] = "typeinfo_register"
                     details["variant"] = "4arg_atexit"
+                    ctor_info = _inspect_class_info_ctor(pe, md, ctor_va, inspect_cache)
+                    if ctor_info is None:
+                        ctor_info = _inspect_class_info_subclass_ctor(pe, md, ctor_va, inspect_cache)
+                    if ctor_info is not None:
+                        cleanup_info = _inspect_class_info_cleanup(
+                            pe,
+                            md,
+                            cleanup_va,
+                            obj_va,
+                            parse_int(ctor_info["vtable_va"]),
+                            parse_int(ctor_info["list_head_va"]),
+                            inspect_cache,
+                        )
+                        if cleanup_info is not None:
+                            base_entry["auto_emittable"] = True
+                            details.update(ctor_info)
+                            details.update(cleanup_info)
                 else:
                     base_entry["family"] = "thiscall_ctor_atexit"
                 base_entry["details"] = details
@@ -458,12 +1163,18 @@ def classify_slot(
             and ctor_va is not None
         ):
             base_entry["family"] = "typeinfo_register"
-            base_entry["details"] = {
+            ti12_details: dict[str, Any] = {
                 "variant": "12arg_static",
                 "arg_count": 12,
+                "args": [hex32(v) for v in push_imms],
                 "obj_va": hex32(obj_va),
                 "ctor_va": hex32(ctor_va),
             }
+            ctor_info = _inspect_typeinfo_12arg_ctor(pe, md, ctor_va, inspect_cache)
+            if ctor_info is not None:
+                base_entry["auto_emittable"] = True
+                ti12_details.update(ctor_info)
+            base_entry["details"] = ti12_details
             return base_entry
 
     return base_entry
@@ -491,13 +1202,14 @@ def scan_initializer_table(
         family_counts: Counter[str] = Counter()
         other_sigs: Counter[str] = Counter()
         other_examples: dict[str, tuple[str, str]] = {}
+        inspect_cache: dict[tuple[str, int], Any] = {}
 
         for off in range(0, total_entries * 4, 4):
             target_va = struct.unpack_from("<I", table_raw, off)[0]
             if target_va == 0:
                 continue
             slot_va = table_start + off
-            entry = classify_slot(pe, md, iat_map, slot_va, target_va)
+            entry = classify_slot(pe, md, iat_map, slot_va, target_va, inspect_cache=inspect_cache)
             slots.append(entry)
             fam = entry["family"]
             family_counts[fam] += 1
@@ -542,6 +1254,7 @@ def _select_emittable_slots(
     census: dict[str, Any],
     families: list[str],
     limit: int | None,
+    typeinfo_variant: str = "all",
 ) -> list[dict[str, Any]]:
     """Select compatible auto-emittable slots for profile emission."""
     fam_set = set(families)
@@ -552,6 +1265,10 @@ def _select_emittable_slots(
     # Track VA byte ownership to prevent conflicting widths on the same global VA.
     va_widths: dict[int, int] = {}
     atexit_va_seen: int | None = None
+    free_va_seen: int | None = None
+    ti4_base_ctor_seen: int | None = None
+    ti4_init_flag_seen: int | None = None
+    ti4_list_head_seen: int | None = None
 
     for slot in census["slots"]:
         fam = slot["family"]
@@ -561,15 +1278,38 @@ def _select_emittable_slots(
             continue
 
         d = slot["details"]
+        if fam == "typeinfo_register" and typeinfo_variant != "all":
+            if d.get("variant") != typeinfo_variant:
+                continue
+
         # When combining families, prefer atexit_only slots with noop cleanups so
         # run_registered_cleanups=true can verify every single cleanup end-to-end.
         if fam == "atexit_only" and not explicit_atexit_only and d.get("cleanup_kind") != "noop":
             continue
 
+        uses_atexit = fam in ("tls_alloc_atexit", "atexit_only", "cs_init_atexit") or (
+            fam == "typeinfo_register" and d.get("variant") == "4arg_atexit"
+        )
         # Ensure a single consistent atexit VA across the batch.
-        if fam in ("tls_alloc_atexit", "atexit_only"):
+        if uses_atexit:
             av = parse_int(d["atexit_va"])
             if atexit_va_seen is not None and av != atexit_va_seen:
+                continue
+
+        if fam == "cs_init_atexit" and d.get("cleanup_kind") == "delete_and_free_if_ne":
+            fv = parse_int(d["free_va"])
+            if free_va_seen is not None and fv != free_va_seen:
+                continue
+
+        if fam == "typeinfo_register" and d.get("variant") == "4arg_atexit":
+            bcv = parse_int(d["base_ctor_va"])
+            ifv = parse_int(d["init_flag_va"])
+            lhv = parse_int(d["list_head_va"])
+            if ti4_base_ctor_seen is not None and bcv != ti4_base_ctor_seen:
+                continue
+            if ti4_init_flag_seen is not None and ifv != ti4_init_flag_seen:
+                continue
+            if ti4_list_head_seen is not None and lhv != ti4_list_head_seen:
                 continue
 
         # Check global VA width compatibility.
@@ -585,6 +1325,12 @@ def _select_emittable_slots(
             needed_globals.append((parse_int(d["slot_va"]), 4))
             if d.get("flag_va") is not None:
                 needed_globals.append((parse_int(d["flag_va"]), 1))
+        elif fam == "cs_init_atexit" and d.get("cleanup_kind") == "delete_and_free_if_ne":
+            needed_globals.append((parse_int(d["free_ptr_va"]), 4))
+            needed_globals.append((parse_int(d["free_cmp_va"]), 4))
+        elif fam == "typeinfo_register" and d.get("variant") == "4arg_atexit":
+            needed_globals.append((parse_int(d["init_flag_va"]), 1))
+            needed_globals.append((parse_int(d["list_head_va"]), 4))
 
         conflict = False
         for gva, gw in needed_globals:
@@ -596,8 +1342,14 @@ def _select_emittable_slots(
 
         for gva, gw in needed_globals:
             va_widths[gva] = gw
-        if fam in ("tls_alloc_atexit", "atexit_only"):
+        if uses_atexit:
             atexit_va_seen = parse_int(d["atexit_va"])
+        if fam == "cs_init_atexit" and d.get("cleanup_kind") == "delete_and_free_if_ne":
+            free_va_seen = parse_int(d["free_va"])
+        if fam == "typeinfo_register" and d.get("variant") == "4arg_atexit":
+            ti4_base_ctor_seen = parse_int(d["base_ctor_va"])
+            ti4_init_flag_seen = parse_int(d["init_flag_va"])
+            ti4_list_head_seen = parse_int(d["list_head_va"])
         seen_targets.add(slot["target_va"])
         selected.append(slot)
         if limit is not None and len(selected) >= limit:
@@ -606,15 +1358,23 @@ def _select_emittable_slots(
     return selected
 
 
+def _camel_ops_name(profile_name: str) -> str:
+    parts = [p for p in profile_name.replace("-", "_").split("_") if p]
+    if not parts:
+        return "BulkAutoOps"
+    return "".join(p[:1].upper() + p[1:] for p in parts) + "Ops"
+
+
 def emit_declarative_profile(
     census: dict[str, Any],
     out_dir: Path,
     profile_name: str,
     families: list[str],
     limit: int | None = None,
+    typeinfo_variant: str = "all",
 ) -> dict[str, Any]:
     """Emit `<profile_name>.hpp`, `<profile_name>.cpp`, `fixture_entry.cpp`, and `profile.json`."""
-    selected = _select_emittable_slots(census, families, limit)
+    selected = _select_emittable_slots(census, families, limit, typeinfo_variant=typeinfo_variant)
     if not selected:
         raise ValueError(f"no auto-emittable slots matched families={families}")
 
@@ -622,7 +1382,25 @@ def emit_declarative_profile(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     has_tls = any(s["family"] == "tls_alloc_atexit" for s in selected)
-    has_atexit = any(s["family"] in ("tls_alloc_atexit", "atexit_only") for s in selected)
+    has_cs = any(s["family"] == "cs_init_atexit" for s in selected)
+    has_cs_free = any(
+        s["family"] == "cs_init_atexit" and s["details"].get("cleanup_kind") == "delete_and_free_if_ne"
+        for s in selected
+    )
+    has_ti12 = any(
+        s["family"] == "typeinfo_register" and s["details"].get("variant") == "12arg_static"
+        for s in selected
+    )
+    has_ti4 = any(
+        s["family"] == "typeinfo_register" and s["details"].get("variant") == "4arg_atexit"
+        for s in selected
+    )
+    has_atexit = any(
+        s["family"] in ("tls_alloc_atexit", "atexit_only", "cs_init_atexit")
+        or (s["family"] == "typeinfo_register" and s["details"].get("variant") == "4arg_atexit")
+        for s in selected
+    )
+    has_ops = has_atexit or has_tls or has_cs or has_ti4
     all_cleanups_emittable = all(
         s["details"].get("cleanup_kind") == "noop"
         for s in selected
@@ -656,12 +1434,51 @@ def emit_declarative_profile(
     ordered_slots: list[dict[str, Any]] = []
     regions: dict[str, dict[str, Any]] = {}
     linked_checks: list[dict[str, str]] = []
+    buffers_meta: dict[str, dict[str, Any]] = {}
     slot_plans: list[dict[str, Any]] = []
+
+    # Shared helper registries (deduplicated per VA, uniquely named per profile to avoid CMake ODR collisions).
+    cs_init_helpers: dict[str, dict[str, Any]] = {}
+    cs_delete_helpers: dict[str, dict[str, Any]] = {}
+    cs_virtual_vas: list[str] = []
+    cs_va_to_idx: dict[str, int] = {}
+
+    ti12_ctors: dict[str, dict[str, Any]] = {}
+    ti12_buf_names: list[str] = []
+
+    ti4_prepends: dict[str, dict[str, Any]] = {}
+    ti4_unlinks: dict[str, dict[str, Any]] = {}
+    ti4_base_ctors: dict[str, dict[str, Any]] = {}
+    ti4_sub_ctors: dict[str, dict[str, Any]] = {}
+    ti4_dtors: dict[str, dict[str, Any]] = {}
+    ti4_virtual_vas: list[str] = []
+    ti4_va_to_idx: dict[str, int] = {}
+    ti4_va_to_buf: dict[str, str] = {}
+
+    def ensure_ti4_node(va_hex: str) -> int:
+        if va_hex not in ti4_va_to_idx:
+            idx = len(ti4_virtual_vas)
+            ti4_va_to_idx[va_hex] = idx
+            ti4_virtual_vas.append(va_hex)
+            bname = f"buf_ti4_{parse_int(va_hex):08x}"
+            ti4_va_to_buf[va_hex] = bname
+            buffers_meta[bname] = {"va": va_hex, "size": "0x38", "fill": 0}
+        return ti4_va_to_idx[va_hex]
 
     tls_alloc_iat: str | None = None
     tls_alloc_sym: str | None = None
     tls_free_iat: str | None = None
     tls_free_sym: str | None = None
+    init_cs_iat: str | None = None
+    init_cs_sym: str | None = None
+    init_cs_spin_iat: str | None = None
+    init_cs_spin_sym: str | None = None
+    delete_cs_iat: str | None = None
+    delete_cs_sym: str | None = None
+    free_va: str | None = None
+    ti4_base_ctor_va: str | None = None
+    ti4_init_flag_global: str | None = None
+    ti4_list_head_global: str | None = None
     atexit_va: str | None = None
 
     for idx, slot in enumerate(selected):
@@ -742,6 +1559,214 @@ def emit_declarative_profile(
                         "sha256": d["cleanup_sha256"],
                     }
                     linked_checks.append({"region": c_reg, "symbol": f"_{c_sym}"})
+        elif fam == "cs_init_atexit":
+            atexit_va = d["atexit_va"]
+            init_cs_iat = d["init_cs_iat"]
+            init_cs_sym = d["init_cs_symbol"]
+            init_cs_spin_iat = d["init_cs_spin_iat"]
+            init_cs_spin_sym = d["init_cs_spin_symbol"]
+            delete_cs_iat = d["delete_cs_iat"]
+            delete_cs_sym = d["delete_cs_symbol"]
+
+            obj_va_hex = d["obj_va"]
+            if obj_va_hex not in cs_va_to_idx:
+                cs_va_to_idx[obj_va_hex] = len(cs_virtual_vas)
+                cs_virtual_vas.append(obj_va_hex)
+            plan["cs_idx"] = cs_va_to_idx[obj_va_hex]
+            plan["obj_va"] = obj_va_hex
+            plan["spin_count"] = int(d["spin_count"])
+
+            ctor_va_hex = d["ctor_va"]
+            if ctor_va_hex not in cs_init_helpers:
+                ci_va = parse_int(ctor_va_hex)
+                ci_reg = f"cs_init_{ci_va:08x}"
+                ci_sym = f"recovered_{profile_name}_cs_init_{ci_va:08x}"
+                cs_init_helpers[ctor_va_hex] = {"reg": ci_reg, "sym": ci_sym}
+                regions[ci_reg] = {
+                    "start": d["ctor_va"],
+                    "end": d["ctor_end_va"],
+                    "sha256": d["ctor_sha256"],
+                }
+                linked_checks.append({"region": ci_reg, "symbol": f"_{ci_sym}"})
+            plan["cs_init_sym"] = cs_init_helpers[ctor_va_hex]["sym"]
+
+            dtor_va_hex = d["dtor_va"]
+            if dtor_va_hex not in cs_delete_helpers:
+                cd_va = parse_int(dtor_va_hex)
+                cd_reg = f"cs_delete_{cd_va:08x}"
+                cd_sym = f"recovered_{profile_name}_cs_delete_{cd_va:08x}"
+                cs_delete_helpers[dtor_va_hex] = {"reg": cd_reg, "sym": cd_sym}
+                regions[cd_reg] = {
+                    "start": d["dtor_va"],
+                    "end": d["dtor_end_va"],
+                    "sha256": d["dtor_sha256"],
+                }
+                linked_checks.append({"region": cd_reg, "symbol": f"_{cd_sym}"})
+            plan["cs_delete_sym"] = cs_delete_helpers[dtor_va_hex]["sym"]
+
+            cva = parse_int(d["cleanup_va"])
+            c_reg = f"cleanup_cs_{cva:08x}"
+            c_sym = f"recovered_{c_reg}"
+            plan["cleanup_va"] = d["cleanup_va"]
+            plan["cleanup_reg"] = c_reg
+            plan["cleanup_sym"] = c_sym
+            plan["cleanup_kind"] = d["cleanup_kind"]
+            if c_reg not in regions:
+                regions[c_reg] = {
+                    "start": d["cleanup_va"],
+                    "end": d["cleanup_end_va"],
+                    "sha256": d["cleanup_sha256"],
+                }
+                linked_checks.append({"region": c_reg, "symbol": f"_{c_sym}"})
+            if d["cleanup_kind"] == "delete_and_free_if_ne":
+                free_va = d["free_va"]
+                plan["free_ptr_global"] = ensure_global(d["free_ptr_va"], 4, is_output=False)
+                plan["free_cmp_global"] = ensure_global(d["free_cmp_va"], 4, is_output=False)
+        elif fam == "typeinfo_register" and d.get("variant") == "12arg_static":
+            plan["variant"] = "12arg_static"
+            ctor_va_hex = d["ctor_va"]
+            if ctor_va_hex not in ti12_ctors:
+                c_va = parse_int(ctor_va_hex)
+                c_reg = f"typeinfo_12arg_ctor_{c_va:08x}"
+                c_sym = f"recovered_{profile_name}_ti12_ctor_{c_va:08x}"
+                ti12_ctors[ctor_va_hex] = {
+                    "reg": c_reg,
+                    "sym": c_sym,
+                    "field_sources": d["field_sources"],
+                }
+                regions[c_reg] = {
+                    "start": d["ctor_va"],
+                    "end": d["ctor_end_va"],
+                    "sha256": d["ctor_sha256"],
+                }
+                linked_checks.append({"region": c_reg, "symbol": f"_{c_sym}"})
+            plan["ctor_sym"] = ti12_ctors[ctor_va_hex]["sym"]
+            # Reverse push_imms (right-to-left stack push order -> arg0..arg11).
+            plan["call_args"] = [parse_int(v) for v in reversed(d["args"])]
+            obj_va_hex = d["obj_va"]
+            bname = f"buf_ti12_{parse_int(obj_va_hex):08x}"
+            buffers_meta[bname] = {"va": obj_va_hex, "size": "0x30", "fill": 0xAA}
+            plan["buf_name"] = bname
+            plan["obj_va"] = obj_va_hex
+            plan["ti12_idx"] = len(ti12_buf_names)
+            ti12_buf_names.append(bname)
+        elif fam == "typeinfo_register" and d.get("variant") == "4arg_atexit":
+            plan["variant"] = "4arg_atexit"
+            atexit_va = d["atexit_va"]
+            ti4_base_ctor_va = d["base_ctor_va"]
+            ti4_init_flag_global = ensure_global(d["init_flag_va"], 1, is_output=True)
+            ti4_list_head_global = ensure_global(d["list_head_va"], 4, is_output=True)
+
+            # Register prepend, unlink, base ctor, optional subclass ctor, dtor.
+            p_va_hex = d["prepend_va"]
+            if p_va_hex not in ti4_prepends:
+                pva = parse_int(p_va_hex)
+                p_reg = f"ti4_prepend_{pva:08x}"
+                p_sym = f"recovered_{profile_name}_ti4_prepend_{pva:08x}"
+                ti4_prepends[p_va_hex] = {"reg": p_reg, "sym": p_sym}
+                regions[p_reg] = {
+                    "start": d["prepend_va"],
+                    "end": d["prepend_end_va"],
+                    "sha256": d["prepend_sha256"],
+                }
+                linked_checks.append({"region": p_reg, "symbol": f"_{p_sym}"})
+
+            u_va_hex = d["unlink_va"]
+            if u_va_hex not in ti4_unlinks:
+                uva = parse_int(u_va_hex)
+                u_reg = f"ti4_unlink_{uva:08x}"
+                u_sym = f"recovered_{profile_name}_ti4_unlink_{uva:08x}"
+                ti4_unlinks[u_va_hex] = {"reg": u_reg, "sym": u_sym}
+                regions[u_reg] = {
+                    "start": d["unlink_va"],
+                    "end": d["unlink_end_va"],
+                    "sha256": d["unlink_sha256"],
+                }
+                linked_checks.append({"region": u_reg, "symbol": f"_{u_sym}"})
+
+            bc_va_hex = d["ctor_va"]
+            if bc_va_hex not in ti4_base_ctors:
+                bcva = parse_int(bc_va_hex)
+                bc_reg = f"ti4_ctor_{bcva:08x}"
+                bc_sym = f"recovered_{profile_name}_ti4_ctor_{bcva:08x}"
+                ti4_base_ctors[bc_va_hex] = {
+                    "reg": bc_reg,
+                    "sym": bc_sym,
+                    "vtable_va": parse_int(d["vtable_va"]),
+                    "prepend_sym": ti4_prepends[p_va_hex]["sym"],
+                }
+                regions[bc_reg] = {
+                    "start": d["ctor_va"],
+                    "end": d["ctor_end_va"],
+                    "sha256": d["ctor_sha256"],
+                }
+                linked_checks.append({"region": bc_reg, "symbol": f"_{bc_sym}"})
+
+            if d["ctor_kind"] == "subclass":
+                sc_va_hex = d["sub_ctor_va"]
+                if sc_va_hex not in ti4_sub_ctors:
+                    scva = parse_int(sc_va_hex)
+                    sc_reg = f"ti4_subctor_{scva:08x}"
+                    sc_sym = f"recovered_{profile_name}_ti4_subctor_{scva:08x}"
+                    ti4_sub_ctors[sc_va_hex] = {
+                        "reg": sc_reg,
+                        "sym": sc_sym,
+                        "base_sym": ti4_base_ctors[bc_va_hex]["sym"],
+                        "sub_vtable_va": parse_int(d["sub_vtable_va"]),
+                    }
+                    regions[sc_reg] = {
+                        "start": d["sub_ctor_va"],
+                        "end": d["sub_ctor_end_va"],
+                        "sha256": d["sub_ctor_sha256"],
+                    }
+                    linked_checks.append({"region": sc_reg, "symbol": f"_{sc_sym}"})
+                plan["ctor_sym"] = ti4_sub_ctors[sc_va_hex]["sym"]
+            else:
+                plan["ctor_sym"] = ti4_base_ctors[bc_va_hex]["sym"]
+
+            dt_va_hex = d["dtor_va"]
+            if dt_va_hex not in ti4_dtors:
+                dtva = parse_int(dt_va_hex)
+                dt_reg = f"ti4_dtor_{dtva:08x}"
+                dt_sym = f"recovered_{profile_name}_ti4_dtor_{dtva:08x}"
+                ti4_dtors[dt_va_hex] = {
+                    "reg": dt_reg,
+                    "sym": dt_sym,
+                    "vtable_va": parse_int(d["vtable_va"]),
+                    "dtor_vtable_va": parse_int(d["dtor_vtable_va"]),
+                    "unlink_sym": ti4_unlinks[u_va_hex]["sym"],
+                }
+                regions[dt_reg] = {
+                    "start": d["dtor_va"],
+                    "end": d["dtor_end_va"],
+                    "sha256": d["dtor_sha256"],
+                }
+                linked_checks.append({"region": dt_reg, "symbol": f"_{dt_sym}"})
+            plan["dtor_sym"] = ti4_dtors[dt_va_hex]["sym"]
+
+            cva = parse_int(d["cleanup_va"])
+            c_reg = f"cleanup_ti4_{cva:08x}"
+            c_sym = f"recovered_{c_reg}"
+            plan["cleanup_va"] = d["cleanup_va"]
+            plan["cleanup_reg"] = c_reg
+            plan["cleanup_sym"] = c_sym
+            if c_reg not in regions:
+                regions[c_reg] = {
+                    "start": d["cleanup_va"],
+                    "end": d["cleanup_end_va"],
+                    "sha256": d["cleanup_sha256"],
+                }
+                linked_checks.append({"region": c_reg, "symbol": f"_{c_sym}"})
+
+            # args push order: [arg4, arg3, parent_va, info_ptr_va]
+            plan["arg4"] = parse_int(d["args"][0])
+            plan["arg3"] = parse_int(d["args"][1])
+            plan["parent_va"] = d["args"][2]
+            plan["info_ptr"] = parse_int(d["args"][3])
+            plan["obj_va"] = d["obj_va"]
+            plan["node_idx"] = ensure_ti4_node(d["obj_va"])
+            plan["parent_idx"] = ensure_ti4_node(d["args"][2])
+            plan["buf_name"] = ti4_va_to_buf[d["obj_va"]]
 
         slot_plans.append(plan)
 
@@ -765,6 +1790,32 @@ def emit_declarative_profile(
             "trace_args": [0],
             "return": 1,
         }
+    if has_cs:
+        assert init_cs_iat and init_cs_sym and init_cs_spin_iat and init_cs_spin_sym and delete_cs_iat and delete_cs_sym
+        imports_dict["init_cs"] = {"iat_va": init_cs_iat, "symbol": init_cs_sym}
+        imports_dict["init_cs_spin"] = {"iat_va": init_cs_spin_iat, "symbol": init_cs_spin_sym}
+        imports_dict["delete_cs"] = {"iat_va": delete_cs_iat, "symbol": delete_cs_sym}
+        stubs_dict["init_cs"] = {
+            "import": "init_cs",
+            "stdcall_bytes": 4,
+            "event_id": "0xf0000003",
+            "trace_args": [0],
+            "return": 0,
+        }
+        stubs_dict["init_cs_spin"] = {
+            "import": "init_cs_spin",
+            "stdcall_bytes": 8,
+            "event_id": "0xf0000004",
+            "trace_args": [0, 1],
+            "return": 1,
+        }
+        stubs_dict["delete_cs"] = {
+            "import": "delete_cs",
+            "stdcall_bytes": 4,
+            "event_id": "0xf0000005",
+            "trace_args": [0],
+            "return": 0,
+        }
     if has_atexit:
         assert atexit_va is not None
         stubs_dict["atexit"] = {
@@ -774,18 +1825,59 @@ def emit_declarative_profile(
             "register_cleanup_arg": 0,
             "return": 0,
         }
+    if has_cs_free:
+        assert free_va is not None
+        stubs_dict["free_memory"] = {
+            "address": free_va,
+            "stdcall_bytes": 0,
+            "event_id": "0xf0000020",
+            "trace_args": [0],
+            "return": 0,
+        }
+    if has_ti4:
+        assert ti4_base_ctor_va is not None
+        stubs_dict["type_info_base_ctor"] = {
+            "address": ti4_base_ctor_va,
+            "stdcall_bytes": 4,
+            "event_id": "0xf0000030",
+            "trace_args": [0],
+            "return": 0,
+        }
 
     # Build extract list.
     tls_count = sum(1 for p in slot_plans if p["family"] == "tls_alloc_atexit")
-    atexit_count = sum(1 for p in slot_plans if p["family"] in ("tls_alloc_atexit", "atexit_only"))
-    max_trace = max(32, tls_count * 4 + atexit_count * 2 + 16)
+    cs_count = sum(1 for p in slot_plans if p["family"] == "cs_init_atexit")
+    ti12_count = sum(1 for p in slot_plans if p["family"] == "typeinfo_register" and p.get("variant") == "12arg_static")
+    ti4_count = sum(1 for p in slot_plans if p["family"] == "typeinfo_register" and p.get("variant") == "4arg_atexit")
+    atexit_count = sum(
+        1
+        for p in slot_plans
+        if p["family"] in ("tls_alloc_atexit", "atexit_only", "cs_init_atexit")
+        or (p["family"] == "typeinfo_register" and p.get("variant") == "4arg_atexit")
+    )
+    max_trace = max(32, tls_count * 4 + cs_count * 8 + ti4_count * 4 + atexit_count * 2 + 16)
 
     extract: list[dict[str, Any]] = [
         {"kind": "global", "name": gname} for gname in output_global_names
     ]
+    for p in slot_plans:
+        if p["family"] == "typeinfo_register" and p.get("variant") == "12arg_static":
+            extract.append({"kind": "buffer_u32", "name": p["buf_name"], "offset": 0, "count": 12})
+        elif p["family"] == "typeinfo_register" and p.get("variant") == "4arg_atexit":
+            extract.append({"kind": "buffer_u32", "name": p["buf_name"], "offset": 0, "count": 1})
+            extract.append({"kind": "buffer_u32", "name": p["buf_name"], "offset": "0x14", "count": 1})
+            extract.append({"kind": "buffer_u32", "name": p["buf_name"], "offset": "0x28", "count": 2})
     if has_tls:
         extract.append({"kind": "call_count", "name": "tls_alloc"})
         extract.append({"kind": "call_count", "name": "tls_free"})
+    if has_cs:
+        extract.append({"kind": "call_count", "name": "init_cs"})
+        extract.append({"kind": "call_count", "name": "init_cs_spin"})
+        extract.append({"kind": "call_count", "name": "delete_cs"})
+    if has_cs_free:
+        extract.append({"kind": "call_count", "name": "free_memory"})
+    if has_ti4:
+        extract.append({"kind": "call_count", "name": "type_info_base_ctor"})
     if has_atexit:
         extract.append({"kind": "cleanup_count"})
         extract.append({"kind": "trace_padded", "max_len": max_trace})
@@ -800,13 +1892,29 @@ def emit_declarative_profile(
     scenarios: list[dict[str, Any]] = []
     scenario_init_maps: list[dict[str, int]] = []
     scenario_tls_returns: list[list[int]] = []
+    scenario_ti12_seeds: list[int] = [0x11111111, 0x22222222, 0x33333333]
+
+    # Track any delete_and_free_if_ne global pairs so scenario 0 exercises free and scenario 1 skips free.
+    cs_free_pairs = [
+        (p["free_ptr_global"], p["free_cmp_global"])
+        for p in slot_plans
+        if p["family"] == "cs_init_atexit" and p.get("cleanup_kind") == "delete_and_free_if_ne"
+    ]
 
     for sc_idx, (sc_name, seed_base, tls_base, do_cleanup) in enumerate(scenario_specs):
         sc_globals: dict[str, int | str] = {}
         init_ints: dict[str, int] = {}
         for g_idx, (gname, gspec) in enumerate(globals_meta.items()):
             w = gspec["width"]
-            if w == 1:
+            if gname == ti4_init_flag_global:
+                val = 1 if sc_idx == 1 else 0
+                sc_globals[gname] = val
+                init_ints[gname] = val
+            elif gname == ti4_list_head_global:
+                val = 0
+                sc_globals[gname] = hex32(val)
+                init_ints[gname] = val
+            elif w == 1:
                 val = ((sc_idx * 37 + g_idx * 13 + 1) & 0x7F) | 1
                 sc_globals[gname] = val
                 init_ints[gname] = val
@@ -814,6 +1922,12 @@ def emit_declarative_profile(
                 val = (seed_base + (g_idx + 1) * 0x010103 + sc_idx * 0x1111) & 0xFFFFFFFF
                 sc_globals[gname] = hex32(val)
                 init_ints[gname] = val
+        # In scenario 1, set free_ptr == free_cmp so conditional free branch is skipped.
+        if sc_idx == 1:
+            for ptr_g, cmp_g in cs_free_pairs:
+                same_val = init_ints[cmp_g]
+                sc_globals[ptr_g] = hex32(same_val)
+                init_ints[ptr_g] = same_val
         scenario_init_maps.append(init_ints)
 
         sc_obj: dict[str, Any] = {
@@ -822,6 +1936,12 @@ def emit_declarative_profile(
             "calls": calls_list,
             "run_registered_cleanups": do_cleanup,
         }
+        if has_ti12:
+            first_ti12 = next(p for p in slot_plans if p["family"] == "typeinfo_register" and p.get("variant") == "12arg_static")
+            first_va = parse_int(first_ti12["obj_va"])
+            sc_obj["memory_writes"] = [
+                {"va": hex32(first_va + 0x2C), "width": 4, "value": hex32(scenario_ti12_seeds[sc_idx])}
+            ]
         if has_tls:
             rets = [tls_base + i for i in range(tls_count)]
             scenario_tls_returns.append(rets)
@@ -841,6 +1961,8 @@ def emit_declarative_profile(
         profile_obj["imports"] = imports_dict
     profile_obj["regions"] = regions
     profile_obj["globals"] = globals_meta
+    if buffers_meta:
+        profile_obj["buffers"] = buffers_meta
     if stubs_dict:
         profile_obj["stubs"] = stubs_dict
     profile_obj["build"] = {
@@ -852,7 +1974,11 @@ def emit_declarative_profile(
     profile_obj["scenarios"] = scenarios
 
     # Emit C++ header (<profile_name>.hpp).
-    ops_struct_name = "BulkAutoOps"
+    ops_struct_name = _camel_ops_name(profile_name)
+    cs_storage_type = f"{ops_struct_name[:-3]}CriticalSectionStorage32"
+    ti12_storage_type = f"{ops_struct_name[:-3]}TypeInfoStatic12Storage32"
+    ti4_node_type = f"{ops_struct_name[:-3]}ClassInfoNode32"
+
     hpp_lines = [
         "#pragma once",
         "",
@@ -862,17 +1988,115 @@ def emit_declarative_profile(
         "namespace win2win::recovered {",
         "",
     ]
-    if has_atexit or has_tls:
+    if has_cs:
+        hpp_lines.extend(
+            [
+                f"struct {cs_storage_type} {{",
+                "    std::uint32_t words[6];",
+                "};",
+                "",
+                "#if defined(_M_IX86) || defined(__i386__)",
+                f"static_assert(sizeof({cs_storage_type}) == 0x18 && alignof({cs_storage_type}) == 4);",
+                "#endif",
+                "",
+            ]
+        )
+    if has_ti12:
+        hpp_lines.extend(
+            [
+                f"struct {ti12_storage_type} {{",
+                "    std::uint32_t words[12];",
+                "};",
+                "",
+                "#if defined(_M_IX86) || defined(__i386__)",
+                f"static_assert(sizeof({ti12_storage_type}) == 0x30 && alignof({ti12_storage_type}) == 4);",
+                "#endif",
+                "",
+            ]
+        )
+    if has_ti4:
+        hpp_lines.extend(
+            [
+                f"struct {ti4_node_type} {{",
+                "    std::uint32_t vtable;",
+                "    std::uint32_t info_ptr;",
+                f"    {ti4_node_type}* next_registered;",
+                "    std::uint32_t field_0c;",
+                "    std::uint32_t field_10;",
+                f"    {ti4_node_type}* parent;",
+                "    std::uint32_t field_18;",
+                "    std::uint16_t field_1c;",
+                "    std::uint16_t field_1e;",
+                "    std::uint32_t field_20;",
+                "    std::uint32_t field_24;",
+                f"    {ti4_node_type}* first_child;",
+                f"    {ti4_node_type}* next_sibling;",
+                "    std::uint32_t field_30;",
+                "    std::uint32_t field_34;",
+                "};",
+                "",
+                "#if defined(_M_IX86) || defined(__i386__)",
+                f"static_assert(sizeof({ti4_node_type}) == 0x38 && alignof({ti4_node_type}) == 4);",
+                f"static_assert(offsetof({ti4_node_type}, next_registered) == 0x08);",
+                f"static_assert(offsetof({ti4_node_type}, parent) == 0x14);",
+                f"static_assert(offsetof({ti4_node_type}, first_child) == 0x28);",
+                f"static_assert(offsetof({ti4_node_type}, next_sibling) == 0x2C);",
+                "#endif",
+                "",
+            ]
+        )
+    if has_ops:
         hpp_lines.append(f"struct {ops_struct_name} {{")
         if has_tls:
             hpp_lines.append("    std::uint32_t(__stdcall* tls_alloc)();")
             hpp_lines.append("    int(__stdcall* tls_free)(std::uint32_t);")
+        if has_cs:
+            hpp_lines.append("    void(__stdcall* init_cs)(void* cs);")
+            hpp_lines.append("    int(__stdcall* init_cs_spin)(void* cs, std::uint32_t spin_count);")
+            hpp_lines.append("    void(__stdcall* delete_cs)(void* cs);")
         if has_atexit:
             hpp_lines.append("    int(__cdecl* register_atexit)(void(__cdecl*)());")
+        if has_cs_free:
+            hpp_lines.append("    void(__cdecl* free_memory)(std::uint32_t ptr_val);")
+        if has_ti4:
+            hpp_lines.append(f"    void(__cdecl* type_info_base_ctor)({ti4_node_type}* node, std::uint32_t info_ptr);")
         hpp_lines.append("};")
         hpp_lines.append("")
 
     hpp_lines.append('extern "C" {')
+    for info in cs_init_helpers.values():
+        hpp_lines.append(
+            f"{cs_storage_type}* __cdecl {info['sym']}("
+            f"{cs_storage_type}* cs, const char* name, std::uint32_t spin_count, const {ops_struct_name}* ops);"
+        )
+    for info in cs_delete_helpers.values():
+        hpp_lines.append(
+            f"void __cdecl {info['sym']}({cs_storage_type}* cs, const {ops_struct_name}* ops);"
+        )
+    for info in ti12_ctors.values():
+        arg_decls = ", ".join(f"std::uint32_t a{i}" for i in range(12))
+        hpp_lines.append(f"{ti12_storage_type}* __cdecl {info['sym']}({ti12_storage_type}* obj, {arg_decls});")
+    for info in ti4_prepends.values():
+        hpp_lines.append(f"void __cdecl {info['sym']}({ti4_node_type}** list_head, {ti4_node_type}* node);")
+    for info in ti4_unlinks.values():
+        hpp_lines.append(f"void __cdecl {info['sym']}({ti4_node_type}** list_head, {ti4_node_type}* node);")
+    for info in ti4_base_ctors.values():
+        hpp_lines.append(
+            f"{ti4_node_type}* __cdecl {info['sym']}("
+            f"{ti4_node_type}* node, std::uint32_t info_ptr, {ti4_node_type}* parent, "
+            f"std::uint32_t arg3, std::uint32_t arg4, std::uint8_t* init_flag, "
+            f"{ti4_node_type}** list_head, const {ops_struct_name}* ops);"
+        )
+    for info in ti4_sub_ctors.values():
+        hpp_lines.append(
+            f"{ti4_node_type}* __cdecl {info['sym']}("
+            f"{ti4_node_type}* node, std::uint32_t info_ptr, {ti4_node_type}* parent, "
+            f"std::uint32_t arg3, std::uint32_t arg4, std::uint8_t* init_flag, "
+            f"{ti4_node_type}** list_head, const {ops_struct_name}* ops);"
+        )
+    for info in ti4_dtors.values():
+        hpp_lines.append(f"void __cdecl {info['sym']}({ti4_node_type}* node, {ti4_node_type}** list_head);")
+
     emitted_cleanups: set[str] = set()
     for p in slot_plans:
         fam = p["family"]
@@ -909,6 +2133,34 @@ def emit_declarative_profile(
             if p.get("cleanup_sym") and p["cleanup_sym"] not in emitted_cleanups:
                 emitted_cleanups.add(p["cleanup_sym"])
                 hpp_lines.append(f"void __cdecl {p['cleanup_sym']}();")
+        elif fam == "cs_init_atexit":
+            hpp_lines.append(
+                f"void __cdecl {sym}({cs_storage_type}* cs, const {ops_struct_name}* ops, void(__cdecl* cleanup)());"
+            )
+            if p["cleanup_sym"] not in emitted_cleanups:
+                emitted_cleanups.add(p["cleanup_sym"])
+                if p["cleanup_kind"] == "delete_and_free_if_ne":
+                    hpp_lines.append(
+                        f"void __cdecl {p['cleanup_sym']}({cs_storage_type}* cs, "
+                        f"const std::uint32_t* free_ptr, const std::uint32_t* cmp_ptr, const {ops_struct_name}* ops);"
+                    )
+                else:
+                    hpp_lines.append(
+                        f"void __cdecl {p['cleanup_sym']}({cs_storage_type}* cs, const {ops_struct_name}* ops);"
+                    )
+        elif fam == "typeinfo_register" and p.get("variant") == "12arg_static":
+            hpp_lines.append(f"void __cdecl {sym}({ti12_storage_type}* obj);")
+        elif fam == "typeinfo_register" and p.get("variant") == "4arg_atexit":
+            hpp_lines.append(
+                f"void __cdecl {sym}({ti4_node_type}* node, {ti4_node_type}* parent, "
+                f"std::uint8_t* init_flag, {ti4_node_type}** list_head, "
+                f"const {ops_struct_name}* ops, void(__cdecl* cleanup)());"
+            )
+            if p["cleanup_sym"] not in emitted_cleanups:
+                emitted_cleanups.add(p["cleanup_sym"])
+                hpp_lines.append(
+                    f"void __cdecl {p['cleanup_sym']}({ti4_node_type}* node, {ti4_node_type}** list_head);"
+                )
     hpp_lines.extend(["}", "", "} // namespace win2win::recovered", ""])
 
     # Emit C++ implementation (<profile_name>.cpp).
@@ -920,6 +2172,149 @@ def emit_declarative_profile(
         'extern "C" {',
         "",
     ]
+    for info in cs_init_helpers.values():
+        cpp_lines.extend(
+            [
+                f"__declspec(noinline) {cs_storage_type}* __cdecl {info['sym']}(",
+                f"    {cs_storage_type}* cs,",
+                "    const char*,",
+                "    std::uint32_t spin_count,",
+                f"    const {ops_struct_name}* ops) {{",
+                "    if (spin_count != 0u) {",
+                "        ops->init_cs_spin(cs, spin_count);",
+                "    } else {",
+                "        ops->init_cs(cs);",
+                "    }",
+                "    return cs;",
+                "}",
+                "",
+            ]
+        )
+    for info in cs_delete_helpers.values():
+        cpp_lines.extend(
+            [
+                f"__declspec(noinline) void __cdecl {info['sym']}(",
+                f"    {cs_storage_type}* cs,",
+                f"    const {ops_struct_name}* ops) {{",
+                "    ops->delete_cs(cs);",
+                "}",
+                "",
+            ]
+        )
+    for info in ti12_ctors.values():
+        arg_decls = ", ".join(f"std::uint32_t a{i}" for i in range(12))
+        used_args = {src[1] for src in info["field_sources"] if src[0] == "arg"}
+        cpp_lines.append(f"__declspec(noinline) {ti12_storage_type}* __cdecl {info['sym']}(")
+        cpp_lines.append(f"    {ti12_storage_type}* obj, {arg_decls}) {{")
+        for i in range(12):
+            if i not in used_args:
+                cpp_lines.append(f"    (void)a{i};")
+        for w_idx, (kind, val) in enumerate(info["field_sources"]):
+            rhs = f"a{val}" if kind == "arg" else f"0x{val:08x}u"
+            cpp_lines.append(f"    obj->words[{w_idx}] = {rhs};")
+        cpp_lines.extend(["    return obj;", "}", ""])
+    for info in ti4_prepends.values():
+        cpp_lines.extend(
+            [
+                f"__declspec(noinline) void __cdecl {info['sym']}({ti4_node_type}** list_head, {ti4_node_type}* node) {{",
+                "    node->next_registered = *list_head;",
+                "    *list_head = node;",
+                "}",
+                "",
+            ]
+        )
+    for info in ti4_unlinks.values():
+        cpp_lines.extend(
+            [
+                f"__declspec(noinline) void __cdecl {info['sym']}({ti4_node_type}** list_head, {ti4_node_type}* node) {{",
+                f"    {ti4_node_type}* cur = *list_head;",
+                f"    {ti4_node_type}* prev = nullptr;",
+                "    while (cur != nullptr) {",
+                "        if (cur == node) {",
+                "            if (prev == nullptr) {",
+                "                *list_head = node->next_registered;",
+                "            } else {",
+                "                prev->next_registered = node->next_registered;",
+                "            }",
+                "            return;",
+                "        }",
+                "        prev = cur;",
+                "        cur = cur->next_registered;",
+                "    }",
+                "}",
+                "",
+            ]
+        )
+    for info in ti4_base_ctors.values():
+        cpp_lines.extend(
+            [
+                f"__declspec(noinline) {ti4_node_type}* __cdecl {info['sym']}(",
+                f"    {ti4_node_type}* node,",
+                "    std::uint32_t info_ptr,",
+                f"    {ti4_node_type}* parent,",
+                "    std::uint32_t arg3,",
+                "    std::uint32_t arg4,",
+                "    std::uint8_t* init_flag,",
+                f"    {ti4_node_type}** list_head,",
+                f"    const {ops_struct_name}* ops) {{",
+                "    ops->type_info_base_ctor(node, info_ptr);",
+                "    node->field_10 = arg3;",
+                f"    node->vtable = 0x{info['vtable_va']:08x}u;",
+                "    node->parent = parent;",
+                "    node->field_18 = 0u;",
+                "    node->field_1c = 0u;",
+                "    node->field_1e = 0u;",
+                "    node->field_20 = 0u;",
+                "    node->field_24 = arg4;",
+                "    node->next_sibling = nullptr;",
+                "    node->field_30 = 0u;",
+                "    node->field_34 = 0u;",
+                "    if (*init_flag == 0u) {",
+                "        *init_flag = 1u;",
+                "    }",
+                "    if (parent != node) {",
+                "        if (parent->first_child != nullptr) {",
+                "            node->next_sibling = parent->first_child;",
+                "        }",
+                "        parent->first_child = node;",
+                "    }",
+                f"    {info['prepend_sym']}(list_head, node);",
+                "    return node;",
+                "}",
+                "",
+            ]
+        )
+    for info in ti4_sub_ctors.values():
+        cpp_lines.extend(
+            [
+                f"__declspec(noinline) {ti4_node_type}* __cdecl {info['sym']}(",
+                f"    {ti4_node_type}* node,",
+                "    std::uint32_t info_ptr,",
+                f"    {ti4_node_type}* parent,",
+                "    std::uint32_t arg3,",
+                "    std::uint32_t arg4,",
+                "    std::uint8_t* init_flag,",
+                f"    {ti4_node_type}** list_head,",
+                f"    const {ops_struct_name}* ops) {{",
+                f"    {info['base_sym']}(node, info_ptr, parent, arg3, arg4, init_flag, list_head, ops);",
+                f"    node->vtable = 0x{info['sub_vtable_va']:08x}u;",
+                "    return node;",
+                "}",
+                "",
+            ]
+        )
+    for info in ti4_dtors.values():
+        cpp_lines.extend(
+            [
+                f"__declspec(noinline) void __cdecl {info['sym']}({ti4_node_type}* node, {ti4_node_type}** list_head) {{",
+                f"    node->vtable = 0x{info['vtable_va']:08x}u;",
+                f"    {info['unlink_sym']}(list_head, node);",
+                f"    node->vtable = 0x{info['dtor_vtable_va']:08x}u;",
+                "}",
+                "",
+            ]
+        )
+
     emitted_cleanups.clear()
     for p in slot_plans:
         fam = p["family"]
@@ -1015,12 +2410,97 @@ def emit_declarative_profile(
                         "",
                     ]
                 )
+        elif fam == "cs_init_atexit":
+            cpp_lines.extend(
+                [
+                    f"__declspec(noinline) void __cdecl {sym}(",
+                    f"    {cs_storage_type}* cs,",
+                    f"    const {ops_struct_name}* ops,",
+                    "    void(__cdecl* cleanup)()) {",
+                    f"    {p['cs_init_sym']}(cs, nullptr, {p['spin_count']}u, ops);",
+                    "    ops->register_atexit(cleanup);",
+                    "}",
+                    "",
+                ]
+            )
+            if p["cleanup_sym"] not in emitted_cleanups:
+                emitted_cleanups.add(p["cleanup_sym"])
+                if p["cleanup_kind"] == "delete_and_free_if_ne":
+                    cpp_lines.extend(
+                        [
+                            f"__declspec(noinline) void __cdecl {p['cleanup_sym']}(",
+                            f"    {cs_storage_type}* cs,",
+                            "    const std::uint32_t* free_ptr,",
+                            "    const std::uint32_t* cmp_ptr,",
+                            f"    const {ops_struct_name}* ops) {{",
+                            f"    {p['cs_delete_sym']}(cs, ops);",
+                            "    const std::uint32_t ptr_val = *free_ptr;",
+                            "    if (ptr_val != 0u && ptr_val != *cmp_ptr) {",
+                            "        ops->free_memory(ptr_val);",
+                            "    }",
+                            "}",
+                            "",
+                        ]
+                    )
+                else:
+                    cpp_lines.extend(
+                        [
+                            f"__declspec(noinline) void __cdecl {p['cleanup_sym']}(",
+                            f"    {cs_storage_type}* cs,",
+                            f"    const {ops_struct_name}* ops) {{",
+                            f"    {p['cs_delete_sym']}(cs, ops);",
+                            "}",
+                            "",
+                        ]
+                    )
+        elif fam == "typeinfo_register" and p.get("variant") == "12arg_static":
+            args_lit = ", ".join(f"0x{v:08x}u" for v in p["call_args"])
+            cpp_lines.extend(
+                [
+                    f"__declspec(noinline) void __cdecl {sym}({ti12_storage_type}* obj) {{",
+                    f"    {p['ctor_sym']}(obj, {args_lit});",
+                    "}",
+                    "",
+                ]
+            )
+        elif fam == "typeinfo_register" and p.get("variant") == "4arg_atexit":
+            cpp_lines.extend(
+                [
+                    f"__declspec(noinline) void __cdecl {sym}(",
+                    f"    {ti4_node_type}* node,",
+                    f"    {ti4_node_type}* parent,",
+                    "    std::uint8_t* init_flag,",
+                    f"    {ti4_node_type}** list_head,",
+                    f"    const {ops_struct_name}* ops,",
+                    "    void(__cdecl* cleanup)()) {",
+                    f"    {p['ctor_sym']}(node, 0x{p['info_ptr']:08x}u, parent, 0x{p['arg3']:08x}u, 0x{p['arg4']:08x}u, init_flag, list_head, ops);",
+                    "    ops->register_atexit(cleanup);",
+                    "}",
+                    "",
+                ]
+            )
+            if p["cleanup_sym"] not in emitted_cleanups:
+                emitted_cleanups.add(p["cleanup_sym"])
+                cpp_lines.extend(
+                    [
+                        f"__declspec(noinline) void __cdecl {p['cleanup_sym']}({ti4_node_type}* node, {ti4_node_type}** list_head) {{",
+                        f"    {p['dtor_sym']}(node, list_head);",
+                        "}",
+                        "",
+                    ]
+                )
     cpp_lines.extend(['} // extern "C"', "", "} // namespace win2win::recovered", ""])
 
     # Emit CRT-less Win32 fixture (`fixture_entry.cpp`).
-    record_len = len(output_global_names)
+    record_len = len(output_global_names) + ti12_count * 12 + ti4_count * 4
     if has_tls:
         record_len += 2
+    if has_cs:
+        record_len += 3
+    if has_cs_free:
+        record_len += 1
+    if has_ti4:
+        record_len += 1
     if has_atexit:
         record_len += 2 + max_trace
     max_cleanups = max(8, atexit_count + 4)
@@ -1042,16 +2522,46 @@ def emit_declarative_profile(
     if has_tls:
         fix_lines.append("constexpr std::uint32_t kEvTlsAlloc = 0xF0000001u;")
         fix_lines.append("constexpr std::uint32_t kEvTlsFree = 0xF0000002u;")
+    if has_cs:
+        fix_lines.append("constexpr std::uint32_t kEvInitCs = 0xF0000003u;")
+        fix_lines.append("constexpr std::uint32_t kEvInitCsSpin = 0xF0000004u;")
+        fix_lines.append("constexpr std::uint32_t kEvDeleteCs = 0xF0000005u;")
+        fix_lines.append(f"constexpr std::size_t kCsCount = {len(cs_virtual_vas)}u;")
+        va_list = ", ".join(f"{parse_int(v):#010x}u" for v in cs_virtual_vas)
+        fix_lines.append(f"constexpr std::uint32_t kCsVirtualVAs[kCsCount] = {{ {va_list} }};")
     if has_atexit:
         fix_lines.append("constexpr std::uint32_t kEvAtexit = 0xF0000010u;")
+    if has_cs_free:
+        fix_lines.append("constexpr std::uint32_t kEvFreeMem = 0xF0000020u;")
+    if has_ti4:
+        fix_lines.append("constexpr std::uint32_t kEvTypeInfoBaseCtor = 0xF0000030u;")
+        fix_lines.append(f"constexpr std::size_t kTi4NodeCount = {len(ti4_virtual_vas)}u;")
+        va_list = ", ".join(f"{parse_int(v):#010x}u" for v in ti4_virtual_vas)
+        fix_lines.append(f"constexpr std::uint32_t kTi4VirtualVAs[kTi4NodeCount] = {{ {va_list} }};")
+
     fix_lines.extend(["", "struct ScenarioState {"])
     for gname, gspec in globals_meta.items():
-        ctype = "std::uint8_t" if gspec["width"] == 1 else "std::uint32_t"
-        fix_lines.append(f"    {ctype} {gname};")
+        if gname == ti4_list_head_global:
+            fix_lines.append(f"    {ti4_node_type}* {gname};")
+        else:
+            ctype = "std::uint8_t" if gspec["width"] == 1 else "std::uint32_t"
+            fix_lines.append(f"    {ctype} {gname};")
     if has_tls:
         fix_lines.append(f"    std::uint32_t tls_alloc_returns[{max(1, tls_count)}];")
         fix_lines.append("    std::uint32_t tls_alloc_count;")
         fix_lines.append("    std::uint32_t tls_free_count;")
+    if has_cs:
+        fix_lines.append(f"    {cs_storage_type} cs_storage[kCsCount];")
+        fix_lines.append("    std::uint32_t init_cs_count;")
+        fix_lines.append("    std::uint32_t init_cs_spin_count;")
+        fix_lines.append("    std::uint32_t delete_cs_count;")
+    if has_cs_free:
+        fix_lines.append("    std::uint32_t free_mem_count;")
+    if has_ti12:
+        fix_lines.append(f"    {ti12_storage_type} ti12_objs[{ti12_count}];")
+    if has_ti4:
+        fix_lines.append(f"    {ti4_node_type} ti4_nodes[kTi4NodeCount];")
+        fix_lines.append("    std::uint32_t base_ctor_count;")
     if has_atexit:
         fix_lines.append("    std::uint32_t trace[kMaxTrace];")
         fix_lines.append("    std::uint32_t trace_len;")
@@ -1078,6 +2588,34 @@ def emit_declarative_profile(
                 "",
             ]
         )
+    if has_cs:
+        fix_lines.extend(
+            [
+                "std::uint32_t to_virtual_cs(void* cs) {",
+                f"    const auto* p = static_cast<const {cs_storage_type}*>(cs);",
+                "    if (p >= &g_state.cs_storage[0] && p < &g_state.cs_storage[kCsCount]) {",
+                "        return kCsVirtualVAs[static_cast<std::size_t>(p - &g_state.cs_storage[0])];",
+                "    }",
+                "    return 0u;",
+                "}",
+                "",
+            ]
+        )
+    if has_ti4:
+        fix_lines.extend(
+            [
+                f"std::uint32_t to_virtual_ti4(const {ti4_node_type}* ptr) {{",
+                "    if (ptr == nullptr) {",
+                "        return 0u;",
+                "    }",
+                "    if (ptr >= &g_state.ti4_nodes[0] && ptr < &g_state.ti4_nodes[kTi4NodeCount]) {",
+                "        return kTi4VirtualVAs[static_cast<std::size_t>(ptr - &g_state.ti4_nodes[0])];",
+                "    }",
+                "    return 0u;",
+                "}",
+                "",
+            ]
+        )
     if has_tls:
         fix_lines.extend(
             [
@@ -1098,6 +2636,31 @@ def emit_declarative_profile(
                 "",
             ]
         )
+    if has_cs:
+        fix_lines.extend(
+            [
+                "void __stdcall mock_init_cs(void* cs) {",
+                "    push_trace(kEvInitCs);",
+                "    push_trace(to_virtual_cs(cs));",
+                "    ++g_state.init_cs_count;",
+                "}",
+                "",
+                "int __stdcall mock_init_cs_spin(void* cs, std::uint32_t spin_count) {",
+                "    push_trace(kEvInitCsSpin);",
+                "    push_trace(to_virtual_cs(cs));",
+                "    push_trace(spin_count);",
+                "    ++g_state.init_cs_spin_count;",
+                "    return 1;",
+                "}",
+                "",
+                "void __stdcall mock_delete_cs(void* cs) {",
+                "    push_trace(kEvDeleteCs);",
+                "    push_trace(to_virtual_cs(cs));",
+                "    ++g_state.delete_cs_count;",
+                "}",
+                "",
+            ]
+        )
     if has_atexit:
         fix_lines.extend(
             [
@@ -1111,13 +2674,43 @@ def emit_declarative_profile(
                 "",
             ]
         )
-    if has_atexit or has_tls:
+    if has_cs_free:
+        fix_lines.extend(
+            [
+                "void __cdecl mock_free_memory(std::uint32_t ptr_val) {",
+                "    push_trace(kEvFreeMem);",
+                "    push_trace(ptr_val);",
+                "    ++g_state.free_mem_count;",
+                "}",
+                "",
+            ]
+        )
+    if has_ti4:
+        fix_lines.extend(
+            [
+                f"void __cdecl mock_type_info_base_ctor({ti4_node_type}*, std::uint32_t info_ptr) {{",
+                "    push_trace(kEvTypeInfoBaseCtor);",
+                "    push_trace(info_ptr);",
+                "    ++g_state.base_ctor_count;",
+                "}",
+                "",
+            ]
+        )
+    if has_ops:
         fix_lines.append(f"const {ops_struct_name} g_ops = {{")
         if has_tls:
             fix_lines.append("    mock_tls_alloc,")
             fix_lines.append("    mock_tls_free,")
+        if has_cs:
+            fix_lines.append("    mock_init_cs,")
+            fix_lines.append("    mock_init_cs_spin,")
+            fix_lines.append("    mock_delete_cs,")
         if has_atexit:
             fix_lines.append("    mock_atexit,")
+        if has_cs_free:
+            fix_lines.append("    mock_free_memory,")
+        if has_ti4:
+            fix_lines.append("    mock_type_info_base_ctor,")
         fix_lines.extend(["};", ""])
 
     # Cleanup callback thunks.
@@ -1164,13 +2757,47 @@ def emit_declarative_profile(
                         "",
                     ]
                 )
+        elif fam == "cs_init_atexit":
+            cb = f"cleanup_cb_{p['index']}"
+            p["cb_name"] = cb
+            if p["cleanup_kind"] == "delete_and_free_if_ne":
+                fix_lines.extend(
+                    [
+                        f"void __cdecl {cb}() {{",
+                        f"    {p['cleanup_sym']}(&g_state.cs_storage[{p['cs_idx']}], "
+                        f"&g_state.{p['free_ptr_global']}, &g_state.{p['free_cmp_global']}, &g_ops);",
+                        "}",
+                        "",
+                    ]
+                )
+            else:
+                fix_lines.extend(
+                    [
+                        f"void __cdecl {cb}() {{",
+                        f"    {p['cleanup_sym']}(&g_state.cs_storage[{p['cs_idx']}], &g_ops);",
+                        "}",
+                        "",
+                    ]
+                )
+        elif fam == "typeinfo_register" and p.get("variant") == "4arg_atexit":
+            cb = f"cleanup_cb_{p['index']}"
+            p["cb_name"] = cb
+            assert ti4_list_head_global is not None
+            fix_lines.extend(
+                [
+                    f"void __cdecl {cb}() {{",
+                    f"    {p['cleanup_sym']}(&g_state.ti4_nodes[{p['node_idx']}], &g_state.{ti4_list_head_global});",
+                    "}",
+                    "",
+                ]
+            )
 
     fix_lines.extend(
         [
-            "void zero_memory(void* ptr, std::size_t bytes) {",
+            "void fill_memory(void* ptr, std::uint8_t value, std::size_t bytes) {",
             "    auto* p = static_cast<volatile std::uint8_t*>(ptr);",
             "    for (std::size_t i = 0; i < bytes; ++i) {",
-            "        p[i] = 0u;",
+            "        p[i] = value;",
             "    }",
             "}",
             "",
@@ -1182,22 +2809,53 @@ def emit_declarative_profile(
             "    }",
             "}",
             "",
-            "void run_scenario(HANDLE out, int scenario) {",
-            "    zero_memory(&g_state, sizeof(g_state));",
-            "    zero_memory(g_record, sizeof(g_record));",
-            "",
         ]
     )
+    if has_cs:
+        fix_lines.extend(
+            [
+                "void verify_real_win32_cs() {",
+                "    CRITICAL_SECTION cs;",
+                "    InitializeCriticalSection(&cs);",
+                "    DeleteCriticalSection(&cs);",
+                "}",
+                "",
+            ]
+        )
 
-    for sc_idx in range(len(scenarios)):
-        branch = "if (scenario == 0) {" if sc_idx == 0 else (f"}} else if (scenario == {sc_idx}) {{" if sc_idx < len(scenarios) - 1 else "} else {")
-        fix_lines.append(f"    {branch}")
-        for gname, val in scenario_init_maps[sc_idx].items():
-            fix_lines.append(f"        g_state.{gname} = {val:#x}u;")
-        if has_tls:
-            for r_i, r_val in enumerate(scenario_tls_returns[sc_idx]):
-                fix_lines.append(f"        g_state.tls_alloc_returns[{r_i}] = {r_val}u;")
-    fix_lines.extend(["    }", ""])
+    fix_lines.extend(
+        [
+            "void run_scenario(HANDLE out, int scenario) {",
+            "    fill_memory(&g_state, 0u, sizeof(g_state));",
+            "    fill_memory(g_record, 0u, sizeof(g_record));",
+        ]
+    )
+    if has_ti12:
+        fix_lines.append("    fill_memory(g_state.ti12_objs, 0xAAu, sizeof(g_state.ti12_objs));")
+    fix_lines.append("")
+
+    has_scenario_init = bool(globals_meta) or has_tls or has_ti12
+    if has_scenario_init:
+        for sc_idx in range(len(scenarios)):
+            branch = (
+                "if (scenario == 0) {"
+                if sc_idx == 0
+                else (f"}} else if (scenario == {sc_idx}) {{" if sc_idx < len(scenarios) - 1 else "} else {")
+            )
+            fix_lines.append(f"    {branch}")
+            for gname, val in scenario_init_maps[sc_idx].items():
+                if gname == ti4_list_head_global:
+                    fix_lines.append(f"        g_state.{gname} = nullptr;")
+                else:
+                    fix_lines.append(f"        g_state.{gname} = {val:#x}u;")
+            if has_tls:
+                for r_i, r_val in enumerate(scenario_tls_returns[sc_idx]):
+                    fix_lines.append(f"        g_state.tls_alloc_returns[{r_i}] = {r_val}u;")
+            if has_ti12:
+                fix_lines.append(f"        g_state.ti12_objs[0].words[11] = {scenario_ti12_seeds[sc_idx]:#x}u;")
+        fix_lines.extend(["    }", ""])
+    else:
+        fix_lines.extend(["    (void)scenario;", ""])
 
     for p in slot_plans:
         fam = p["family"]
@@ -1217,6 +2875,16 @@ def emit_declarative_profile(
                 fix_lines.append(f"    {sym}(&g_state.{p['slot_global']}, &g_ops, {p['cb_name']});")
         elif fam == "atexit_only":
             fix_lines.append(f"    {sym}(&g_ops, {p['cb_name']});")
+        elif fam == "cs_init_atexit":
+            fix_lines.append(f"    {sym}(&g_state.cs_storage[{p['cs_idx']}], &g_ops, {p['cb_name']});")
+        elif fam == "typeinfo_register" and p.get("variant") == "12arg_static":
+            fix_lines.append(f"    {sym}(&g_state.ti12_objs[{p['ti12_idx']}]);")
+        elif fam == "typeinfo_register" and p.get("variant") == "4arg_atexit":
+            assert ti4_init_flag_global is not None and ti4_list_head_global is not None
+            fix_lines.append(
+                f"    {sym}(&g_state.ti4_nodes[{p['node_idx']}], &g_state.ti4_nodes[{p['parent_idx']}], "
+                f"&g_state.{ti4_init_flag_global}, &g_state.{ti4_list_head_global}, &g_ops, {p['cb_name']});"
+            )
 
     fix_lines.append("")
     if run_cleanups:
@@ -1233,10 +2901,32 @@ def emit_declarative_profile(
 
     fix_lines.append("    std::size_t out_idx = 0u;")
     for gname in output_global_names:
-        fix_lines.append(f"    g_record[out_idx++] = g_state.{gname};")
+        if gname == ti4_list_head_global:
+            fix_lines.append(f"    g_record[out_idx++] = to_virtual_ti4(g_state.{gname});")
+        else:
+            fix_lines.append(f"    g_record[out_idx++] = g_state.{gname};")
+    for p in slot_plans:
+        if p["family"] == "typeinfo_register" and p.get("variant") == "12arg_static":
+            fix_lines.append(f"    for (std::size_t w = 0u; w < 12u; ++w) {{")
+            fix_lines.append(f"        g_record[out_idx++] = g_state.ti12_objs[{p['ti12_idx']}].words[w];")
+            fix_lines.append("    }")
+        elif p["family"] == "typeinfo_register" and p.get("variant") == "4arg_atexit":
+            n_expr = f"g_state.ti4_nodes[{p['node_idx']}]"
+            fix_lines.append(f"    g_record[out_idx++] = {n_expr}.vtable;")
+            fix_lines.append(f"    g_record[out_idx++] = to_virtual_ti4({n_expr}.parent);")
+            fix_lines.append(f"    g_record[out_idx++] = to_virtual_ti4({n_expr}.first_child);")
+            fix_lines.append(f"    g_record[out_idx++] = to_virtual_ti4({n_expr}.next_sibling);")
     if has_tls:
         fix_lines.append("    g_record[out_idx++] = g_state.tls_alloc_count;")
         fix_lines.append("    g_record[out_idx++] = g_state.tls_free_count;")
+    if has_cs:
+        fix_lines.append("    g_record[out_idx++] = g_state.init_cs_count;")
+        fix_lines.append("    g_record[out_idx++] = g_state.init_cs_spin_count;")
+        fix_lines.append("    g_record[out_idx++] = g_state.delete_cs_count;")
+    if has_cs_free:
+        fix_lines.append("    g_record[out_idx++] = g_state.free_mem_count;")
+    if has_ti4:
+        fix_lines.append("    g_record[out_idx++] = g_state.base_ctor_count;")
     if has_atexit:
         fix_lines.append("    g_record[out_idx++] = g_state.cleanup_count;")
         fix_lines.append("    g_record[out_idx++] = g_state.trace_len;")
@@ -1255,6 +2945,12 @@ def emit_declarative_profile(
             "} // namespace",
             "",
             'extern "C" void __cdecl fixture_start() {',
+        ]
+    )
+    if has_cs:
+        fix_lines.append("    verify_real_win32_cs();")
+    fix_lines.extend(
+        [
             "    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);",
             f"    for (int scenario = 0; scenario < {len(scenarios)}; ++scenario) {{",
             "        run_scenario(out, scenario);",
@@ -1300,6 +2996,12 @@ def main() -> None:
         default="all",
         help="Auto-emittable family name, comma-separated list, or 'all'",
     )
+    parser.add_argument(
+        "--typeinfo-variant",
+        choices=("all", "12arg_static", "4arg_atexit"),
+        default="all",
+        help="Optional sub-variant filter when emitting typeinfo_register slots",
+    )
     parser.add_argument("--limit", type=int, default=None, help="Maximum number of slots to emit")
     args = parser.parse_args()
 
@@ -1340,6 +3042,7 @@ def main() -> None:
             profile_name=profile_name,
             families=families,
             limit=args.limit,
+            typeinfo_variant=args.typeinfo_variant,
         )
         print(
             f"Emitted profile '{summary['profile_name']}' to {summary['out_dir']}: "

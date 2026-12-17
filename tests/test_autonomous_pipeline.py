@@ -30,15 +30,29 @@ class TestAutonomousPipeline(unittest.TestCase):
 
             self.assertEqual(report["schema"], run_autonomous_pipeline.REPORT_SCHEMA)
             self.assertEqual(report["status"], "passed")
-            self.assertGreaterEqual(report["profiles_discovered"], 6)
+            self.assertGreaterEqual(report["profiles_discovered"], 9)
 
             s1 = report["stage1_win32_build"]
             self.assertEqual(s1["status"], "passed")
-            self.assertGreaterEqual(s1["module_count"], 6)
+            self.assertGreaterEqual(s1["module_count"], 9)
             self.assertGreater(s1["library_size_bytes"], 0)
+
+            s1_5 = report["stage1_5_width_classification_gate"]
+            self.assertEqual(s1_5["status"], "passed")
+            self.assertGreaterEqual(s1_5["files_classified"], 9)
+            self.assertGreaterEqual(s1_5["struct_count"], 44)
+            self.assertEqual(s1_5["unknown_fields"], 0)
+            self.assertEqual(s1_5["field_categories"]["unknown"], 0)
+            self.assertEqual(s1_5["msvc_x86_compile_check"], "passed")
+            self.assertEqual(s1_5["msvc_x64_compile_check"], "passed")
+            asserts_hdr = Path(s1_5["layout_asserts_header"])
+            self.assertTrue(asserts_hdr.is_file())
+            self.assertIn("#if defined(_M_X64)", asserts_hdr.read_text(encoding="utf-8"))
 
             s2 = report["stage2_native_x64_parity"]
             self.assertEqual(s2["status"], "passed")
+            self.assertEqual(s2["modules_verified"], 9)
+            self.assertIn("startup_bulk_auto", s2["modules"])
             self.assertEqual(s2["launches"], 5)
             self.assertEqual(s2["pe_machine"].lower(), "0x8664")
             self.assertEqual(s2["pe_magic"].lower(), "0x20b")

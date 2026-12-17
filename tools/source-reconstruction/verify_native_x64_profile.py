@@ -1,17 +1,17 @@
 """Stage S5 end-to-end native x64 compilation and 1:1 behavioral parity verifier.
 
-Widens ALL 8 recovered Phase 1 BFBC2 C++ startup profiles
+Widens ALL 9 recovered Phase 1 BFBC2 C++ startup profiles
 (`thread_handle_table`, `startup_slots_01405b6c`, `startup_slot_01405b70`,
 `startup_slots_01405b74`, `startup_slots_01405b80`, `startup_slots_01405b8c`,
-`startup_slots_01405b9c`, `startup_slots_01405bb4`) with `widen_x64.py`,
-guards x86-only layout assertions and shared struct definitions in the staged /
-widened output copies (leaving Phase 1 profile sources untouched), lowers
-x86-only inline x87 asm fallbacks to `<cmath>`, compiles all 8 widened modules
-together with a native Win64 parity driver into a real AMD64 PE32+ executable
-(`native_x64_parity.exe`), verifies the PE header with `pefile`
-(`Machine == 0x8664`, `Magic == 0x20B`), and executes N fresh native x64 runs
-verifying behavioral parity across all 8 recovered modules and real Win64
-`InitializeCriticalSection`/`DeleteCriticalSection` and `TlsAlloc`/`TlsFree`.
+`startup_slots_01405b9c`, `startup_slots_01405bb4`, `startup_bulk_auto`) with
+`widen_x64.py`, guards x86-only layout assertions and shared struct definitions
+in the staged / widened output copies (leaving Phase 1 profile sources
+untouched), lowers x86-only inline x87 asm fallbacks to `<cmath>`, compiles all
+9 widened modules together with a native Win64 parity driver into a real AMD64
+PE32+ executable (`native_x64_parity.exe`), verifies the PE header with
+`pefile` (`Machine == 0x8664`, `Magic == 0x20B`), and executes N fresh native
+x64 runs verifying behavioral parity across all 9 recovered modules and real
+Win64 `InitializeCriticalSection`/`DeleteCriticalSection` and `TlsAlloc`/`TlsFree`.
 """
 
 from __future__ import annotations
@@ -121,6 +121,14 @@ TARGET_MODULES: tuple[dict[str, Any], ...] = (
             "PodCopiesState32",
         ],
     },
+    {
+        "module": "startup_bulk_auto",
+        "sources": [
+            PROFILES_DIR / "startup_bulk_auto" / "startup_bulk_auto.hpp",
+            PROFILES_DIR / "startup_bulk_auto" / "startup_bulk_auto.cpp",
+        ],
+        "fixed_wire_structs": [],
+    },
 )
 
 PARITY_DRIVER_SOURCE = r"""#include <cmath>
@@ -142,6 +150,7 @@ PARITY_DRIVER_SOURCE = r"""#include <cmath>
 #include "startup_slots_01405b8c.hpp"
 #include "startup_slots_01405b9c.hpp"
 #include "startup_slots_01405bb4.hpp"
+#include "startup_bulk_auto.hpp"
 
 using namespace win2win::recovered;
 
@@ -1101,6 +1110,98 @@ bool check_pod_copies_and_stream_01405bb4() {
     return (g_bb4.free_calls == 3);
 }
 
+// ---------------------------------------------------------------------------
+// Module 9: startup_bulk_auto (52-slot bulk-recovered BFBC2 startup profile)
+// ---------------------------------------------------------------------------
+
+struct BulkAutoMock {
+    int tls_alloc_calls = 0;
+    int tls_free_calls = 0;
+    std::uint32_t next_tls = 123u;
+    std::uint32_t last_tls_freed = 0xFFFFFFFFu;
+};
+
+BulkAutoMock g_bulk;
+
+std::uint32_t bulk_tls_alloc() {
+    ++g_bulk.tls_alloc_calls;
+    return g_bulk.next_tls++;
+}
+
+int bulk_tls_free(std::uint32_t idx) {
+    ++g_bulk.tls_free_calls;
+    g_bulk.last_tls_freed = idx;
+    return 1;
+}
+
+bool check_startup_bulk_auto() {
+    g_bulk = BulkAutoMock{};
+    BulkAutoOps ops{};
+    ops.tls_alloc = &bulk_tls_alloc;
+    ops.tls_free = &bulk_tls_free;
+    ops.register_atexit = &bridge_register_atexit;
+
+    // 1. atexit_only + noop cleanup
+    const int atexit_before = g_rt.atexit_calls;
+    recovered_init_atexit_only_0136ef70(&ops, &recovered_cleanup_noop_01381030);
+    recovered_cleanup_noop_01381030();
+    if (g_rt.atexit_calls != atexit_before + 1 ||
+        g_rt.last_atexit_fn != &recovered_cleanup_noop_01381030) {
+        return false;
+    }
+    recovered_init_atexit_only_0137e830(&ops, &recovered_cleanup_noop_01384cf0);
+    recovered_cleanup_noop_01384cf0();
+    if (g_rt.atexit_calls != atexit_before + 2 ||
+        g_rt.last_atexit_fn != &recovered_cleanup_noop_01384cf0) {
+        return false;
+    }
+
+    // 2. flag_zero
+    std::uint8_t flag_a = 0xAAu;
+    std::uint8_t flag_b = 0x55u;
+    recovered_init_flag_zero_013700d0(&flag_a);
+    recovered_init_flag_zero_01373de0(&flag_b);
+    if (flag_a != 0u || flag_b != 0u) {
+        return false;
+    }
+
+    // 3. pod_copy_dword
+    const std::uint32_t src_a = 0xCAFEBABEu;
+    const std::uint32_t src_b = 0x13579BDFu;
+    std::uint32_t dst_a = 0u;
+    std::uint32_t dst_b = 0u;
+    recovered_init_pod_copy_dword_01376b40(&src_a, &dst_a);
+    recovered_init_pod_copy_dword_0137c090(&src_b, &dst_b);
+    if (dst_a != src_a || dst_b != src_b) {
+        return false;
+    }
+
+    // 4. tls_alloc_atexit (guarded skip_free variant + unguarded variant)
+    std::uint32_t slot_a = 0xFFFFFFFFu;
+    std::uint8_t skip_a = 0xFFu;
+    recovered_init_tls_alloc_atexit_013700e0(&slot_a, &skip_a, &ops, &dummy_cleanup_a);
+    if (slot_a != 123u || skip_a != 0u || g_bulk.tls_alloc_calls != 1 ||
+        g_rt.last_atexit_fn != &dummy_cleanup_a) {
+        return false;
+    }
+    skip_a = 1u;
+    recovered_cleanup_tls_01381b30(&slot_a, &skip_a, &ops);
+    if (g_bulk.tls_free_calls != 0) {
+        return false;
+    }
+    skip_a = 0u;
+    recovered_cleanup_tls_01381b30(&slot_a, &skip_a, &ops);
+    if (g_bulk.tls_free_calls != 1 || g_bulk.last_tls_freed != 123u) {
+        return false;
+    }
+
+    std::uint32_t slot_b = 0xFFFFFFFFu;
+    recovered_init_tls_alloc_atexit_01376970(&slot_b, &ops, &dummy_cleanup_b);
+    recovered_cleanup_tls_01383e90(&slot_b, &ops);
+    return (slot_b == 124u && g_bulk.tls_alloc_calls == 2 &&
+            g_bulk.tls_free_calls == 2 && g_bulk.last_tls_freed == 124u);
+}
+
 } // namespace
 
 int main() {
@@ -1115,9 +1216,10 @@ int main() {
     const bool ok_locks_ht = check_locks_and_hashtable_01405b8c();
     const bool ok_type_cls = check_type_reg_and_classinfo_01405b9c();
     const bool ok_pod_stream = check_pod_copies_and_stream_01405bb4();
+    const bool ok_bulk_auto = check_startup_bulk_auto();
     const bool all_ok = is_64bit && ok_tht && ok_tls_atomic && ok_sincos && ok_vtable &&
                         ok_single_mgr && ok_timer && ok_atl_vec4 && ok_locks_ht &&
-                        ok_type_cls && ok_pod_stream;
+                        ok_type_cls && ok_pod_stream && ok_bulk_auto;
 
     std::printf(
         "{\"is_64bit\":%s,\"thread_handle_table\":%s,\"tls_and_atomic\":%s,"
@@ -1125,7 +1227,7 @@ int main() {
         "\"single_mgr_01405b6c\":%s,\"timer_calibration_01405b70\":%s,"
         "\"atl_and_vec4_01405b74\":%s,\"locks_and_hashtable_01405b8c\":%s,"
         "\"type_reg_and_classinfo_01405b9c\":%s,\"pod_copies_and_stream_01405bb4\":%s,"
-        "\"all_passed\":%s,"
+        "\"startup_bulk_auto\":%s,\"all_passed\":%s,"
         "\"win64_cs_init\":%d,\"win64_cs_delete\":%d,"
         "\"win64_tls_alloc\":%d,\"win64_tls_free\":%d}\n",
         is_64bit ? "true" : "false",
@@ -1139,6 +1241,7 @@ int main() {
         ok_locks_ht ? "true" : "false",
         ok_type_cls ? "true" : "false",
         ok_pod_stream ? "true" : "false",
+        ok_bulk_auto ? "true" : "false",
         all_ok ? "true" : "false",
         g_rt.cs_init_calls,
         g_rt.cs_delete_calls,
@@ -1663,7 +1766,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Stage S5 native x64 widening, compilation, PE32+ verification, "
-            "and multi-launch behavioral parity verifier across all 8 BFBC2 profiles."
+            "and multi-launch behavioral parity verifier across all 9 BFBC2 profiles."
         )
     )
     parser.add_argument(
