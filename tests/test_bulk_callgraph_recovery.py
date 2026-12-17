@@ -64,6 +64,10 @@ def build_synthetic_callgraph_pe32() -> tuple[bytes, dict[str, int]]:
     g_ptr_va = data_va + 0x10
     g_guard_va = data_va + 0x20
     g_singleton_va = data_va + 0x40
+    g_iat0_va = data_va + 0x60
+    g_iat1_va = data_va + 0x64
+    g_flt_src_va = data_va + 0x70
+    g_flt_dst_va = data_va + 0x74
 
     # Helper to place a candidate function at slot `idx` (0x200 + idx * 0x80)
     def slot_va(idx: int) -> int:
@@ -254,10 +258,43 @@ def build_synthetic_callgraph_pe32() -> tuple[bytes, dict[str, int]]:
     code += b"\x5e\x8b\xe5\x5d\xc2\x04\x00"  # pop esi; mov esp, ebp; pop ebp; ret 4
     func_specs.append(("guarded_multi_call", bytes(code)))
 
-    # 21: other (leaf function: xor eax, eax ; ret)
+    # 21: iat_tail_jmp (jmp dword ptr [g_iat0_va])
+    func_specs.append(("iat_tail_jmp", b"\xff\x25" + struct.pack("<I", g_iat0_va)))
+
+    # 22: iat_call_wrapper (push 0x10 ; call dword ptr [g_iat1_va] ; add esp, 4 ; ret)
+    code = b"\x6a\x10\xff\x15" + struct.pack("<I", g_iat1_va) + b"\x83\xc4\x04\xc3"
+    func_specs.append(("iat_call_wrapper", code))
+
+    # 23: vcall_forward (mov eax, [ecx] ; mov edx, [eax+4] ; call edx ; ret)
+    func_specs.append(("vcall_forward", b"\x8b\x01\x8b\x50\x04\xff\xd2\xc3"))
+
+    # 24: vcall_member_forward (mov ecx, [ecx+8] ; mov eax, [ecx] ; mov edx, [eax+0x10] ; call edx ; ret)
+    func_specs.append(("vcall_member_forward", b"\x8b\x49\x08\x8b\x01\x8b\x50\x10\xff\xd2\xc3"))
+
+    # 25: call_vcall_sequence (push esi ; mov esi, ecx ; call callee0 ; mov eax, [esi] ; mov edx, [eax+4] ; mov ecx, esi ; call edx ; pop esi ; ret)
+    va = slot_va(25)
+    code = bytearray(b"\x56\x8b\xf1")
+    code += b"\xe8" + _rel32(va + len(code), callee0_va)
+    code += b"\x8b\x06\x8b\x50\x04\x8b\xce\xff\xd2\x5e\xc3"
+    func_specs.append(("call_vcall_sequence", bytes(code)))
+
+    # 26: call_single_forward with SSE movss + xorps pass-through
+    #   movss xmm0, dword ptr [g_flt_src_va] ; movss dword ptr [g_flt_dst_va], xmm0 ;
+    #   xorps xmm1, xmm1 ; movss dword ptr [ecx+0x10], xmm1 ; call callee0 ; ret
+    va = slot_va(26)
+    code = bytearray()
+    code += b"\xf3\x0f\x10\x05" + struct.pack("<I", g_flt_src_va)
+    code += b"\xf3\x0f\x11\x05" + struct.pack("<I", g_flt_dst_va)
+    code += b"\x0f\x57\xc9"
+    code += b"\xf3\x0f\x11\x49\x10"
+    code += b"\xe8" + _rel32(va + len(code), callee0_va)
+    code += b"\xc3"
+    func_specs.append(("call_ctor_sse_passthrough", bytes(code)))
+
+    # 27: other (leaf function: xor eax, eax ; ret)
     func_specs.append(("other_leaf", b"\x31\xc0\xc3"))
 
-    # 22: other (rdtsc ; ret)
+    # 28: other (rdtsc ; ret)
     func_specs.append(("other_rdtsc", b"\x0f\x31\xc3"))
 
     func_vas: dict[str, int] = {}
@@ -346,7 +383,7 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
             self.assertEqual(census["schema"], "win2win.callgraph-census.v1")
             self.assertEqual(census["image_sha256"], sha256(pe_bytes).hexdigest())
             self.assertEqual(census["already_recovered"], 0)
-            self.assertEqual(census["auto_emittable_functions"], 21)
+            self.assertEqual(census["auto_emittable_functions"], 27)
 
             fc = census["family_counts"]
             self.assertEqual(fc["tail_jmp_direct"], 1)
@@ -354,13 +391,18 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
             self.assertEqual(fc["tail_jmp_global_this"], 1)
             self.assertEqual(fc["tail_jmp_with_const_arg"], 1)
             self.assertEqual(fc["guarded_null_tail_jmp"], 1)
+            self.assertEqual(fc["iat_tail_jmp"], 1)
+            self.assertEqual(fc["iat_call_wrapper"], 1)
+            self.assertEqual(fc["vcall_forward"], 1)
+            self.assertEqual(fc["vcall_member_forward"], 1)
+            self.assertEqual(fc["call_vcall_sequence"], 1)
             self.assertEqual(fc["scalar_deleting_dtor"], 1)
             self.assertEqual(fc["static_singleton_init"], 1)
             self.assertEqual(fc["guarded_array_dtor"], 1)
             self.assertEqual(fc["call_single_forward"], 1)
             self.assertEqual(fc["call_with_const_arg"], 1)
             self.assertEqual(fc["call_global_this"], 1)
-            self.assertEqual(fc["call_ctor_set_vtable"], 1)
+            self.assertEqual(fc["call_ctor_set_vtable"], 2)
             self.assertEqual(fc["call_ctor_init_fields"], 1)
             self.assertEqual(fc["call_and_return_const"], 1)
             self.assertEqual(fc["guarded_null_call"], 1)
@@ -389,7 +431,7 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
                 exclude_ranges=[(func_vas["call_single_forward"], func_vas["call_single_forward"] + 1)],
             )
             self.assertEqual(census_ex["already_recovered"], 2)
-            self.assertEqual(census_ex["auto_emittable_functions"], 19)
+            self.assertEqual(census_ex["auto_emittable_functions"], 25)
 
     def test_sharding_emit_emulate_and_classify_widths(self) -> None:
         pe_bytes, _func_vas = build_synthetic_callgraph_pe32()
@@ -453,7 +495,7 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
             width_report = classify_widths.classify_files([prof_full / "synth_cg_full.hpp"])
             self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
             self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
-            self.assertEqual(width_report["summary"]["function_count"], 21)
+            self.assertEqual(width_report["summary"]["function_count"], 27)
 
 
 if __name__ == "__main__":

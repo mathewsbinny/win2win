@@ -52,6 +52,14 @@ from capstone.x86 import (
     X86_REG_ESI,
     X86_REG_ESP,
     X86_REG_INVALID,
+    X86_REG_XMM0,
+    X86_REG_XMM1,
+    X86_REG_XMM2,
+    X86_REG_XMM3,
+    X86_REG_XMM4,
+    X86_REG_XMM5,
+    X86_REG_XMM6,
+    X86_REG_XMM7,
 )
 import pefile
 
@@ -64,6 +72,11 @@ AUTO_EMITTABLE_FAMILIES: tuple[str, ...] = (
     "tail_jmp_global_this",
     "tail_jmp_with_const_arg",
     "guarded_null_tail_jmp",
+    "iat_tail_jmp",
+    "iat_call_wrapper",
+    "vcall_forward",
+    "vcall_member_forward",
+    "call_vcall_sequence",
     "scalar_deleting_dtor",
     "static_singleton_init",
     "guarded_array_dtor",
@@ -84,23 +97,29 @@ OBJ_READ_VA = 0x30000000
 OBJ_READ_THIS_OFFSET = 0x100  # Allows negative `this` adjustments down to -0x100
 OBJ_READ_THIS_VA = OBJ_READ_VA + OBJ_READ_THIS_OFFSET
 OBJ_READ_SIZE = 0x1000  # 1024 u32 words (0x000..0xEFF accessible from OBJ_READ_THIS_VA)
-OBJ_MUT_BASE_VA = 0x30010000
+OBJ_MUT_BASE_VA = 0x30400000
 OBJ_MUT_STRIDE = 0x400  # 256 u32 words per mutating function (offsets 0..0x3FC)
 CALL_LOG_IDX_VA = 0x30100000
 CALL_LOG_VA = 0x30110000
 CALL_LOG_SIZE = 0x40000  # 65,536 u32 words
+VTABLE_BASE_VA = 0x30200000
+VTABLE_STRIDE = 0x400  # 256 u32 vtable slots per synthetic vtable (offsets 0..0x3FC)
+MAX_VTABLE_OFFSET = VTABLE_STRIDE - 4
+MEMBER_OBJ_BASE_VA = 0x30280000
+MEMBER_OBJ_STRIDE = 0x10
+OBJ_VCALL_BASE_VA = 0x30300000
 TRAMP_BASE_VA = 0x20010000
 TRAMP_STRIDE = 0x100
 
-MAX_INSNS = 48
-MAX_BYTES = 200
+MAX_INSNS = 80
+MAX_BYTES = 320
 MAX_THIS_READ_OFFSET = 0xEFC
 MIN_THIS_ADJUST = -0x100
 MAX_THIS_ADJUST = 0xEFC
 MAX_MUT_OFFSET = 0x3FC
 MAX_CALL_ARGS = 8
-MAX_CALLS = 8
-MAX_BRANCHES = 4
+MAX_CALLS = 16
+MAX_BRANCHES = 6
 MAX_FUNC_ARGS = 8
 
 REG32_NAME: dict[int, str] = {
@@ -129,6 +148,33 @@ REG16_PARENT: dict[int, str] = {
 }
 
 CALLEE_SAVED_REGS: tuple[str, ...] = ("ebx", "esi", "edi", "ebp")
+
+XMM_REGS: frozenset[int] = frozenset(
+    {
+        X86_REG_XMM0,
+        X86_REG_XMM1,
+        X86_REG_XMM2,
+        X86_REG_XMM3,
+        X86_REG_XMM4,
+        X86_REG_XMM5,
+        X86_REG_XMM6,
+        X86_REG_XMM7,
+    }
+)
+
+SETCC_TO_JCC: dict[str, str] = {
+    "sete": "je", "setz": "jz",
+    "setne": "jne", "setnz": "jnz",
+    "setl": "jl", "setnge": "jnge",
+    "setle": "jle", "setng": "jng",
+    "setg": "jg", "setnle": "jnle",
+    "setge": "jge", "setnl": "jnl",
+    "setb": "jb", "setnae": "jnae", "setc": "jc",
+    "setbe": "jbe", "setna": "jna",
+    "seta": "ja", "setnbe": "jnbe",
+    "setae": "jae", "setnb": "jnb", "setnc": "jnc",
+    "sets": "js", "setns": "jns",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -308,6 +354,11 @@ class _SymState:
         self.next_tmp_id: int = 0
         self.this_mem: dict[int, SymVal] = {}
         self.global_mem: dict[int, SymVal] = {}
+        self.xmm: dict[int, SymVal] = {}
+        self.fpu_stack: list[SymVal] = []
+        self.deref_table: dict[int, tuple[str, SymVal, int]] = {}
+        self.unconsumed_derefs: set[int] = set()
+        self.snap_origins: dict[int, SymVal] = {}
 
     def clone(self) -> "_SymState":
         s = _SymState()
@@ -327,7 +378,66 @@ class _SymState:
         s.next_tmp_id = self.next_tmp_id
         s.this_mem = dict(self.this_mem)
         s.global_mem = dict(self.global_mem)
+        s.xmm = dict(self.xmm)
+        s.fpu_stack = list(self.fpu_stack)
+        s.deref_table = dict(self.deref_table)
+        s.unconsumed_derefs = set(self.unconsumed_derefs)
+        s.snap_origins = dict(self.snap_origins)
         return s
+
+    def add_deref(self, kind: str, base_val: SymVal, disp: int) -> SymVal:
+        did = len(self.deref_table)
+        self.deref_table[did] = (kind, base_val, disp)
+        self.unconsumed_derefs.add(did)
+        return SymVal(kind, did)
+
+    def consume_deref(self, did: int) -> None:
+        self.unconsumed_derefs.discard(did)
+
+    def emit_cond_tmp(self, cond: SymCond) -> SymVal:
+        if cond.lhs.kind in ("this", "this_field"):
+            self.used_this = True
+        if cond.rhs is not None and cond.rhs.kind in ("this", "this_field"):
+            self.used_this = True
+        tid = self.next_tmp_id
+        self.next_tmp_id += 1
+        self.steps.append({"op": "tmp_cond", "id": tid, "cond": cond.to_dict()})
+        return SymVal("tmp", tid)
+
+    def write_reg8(self, parent: str, val8: SymVal) -> bool:
+        if not is_valid_value_for_emit(val8):
+            return False
+        cur = self.regs[parent]
+        if is_valid_value_for_emit(cur):
+            lo = self.emit_tmp("and", val8, SymVal("const", 0xFF))
+            hi = self.emit_tmp("and", cur, SymVal("const", 0xFFFFFF00))
+            self.regs[parent] = self.emit_tmp("or", hi, lo)
+            if parent == "eax":
+                self.eax_width = 32
+            return True
+        if parent == "eax":
+            # Upper 24 bits of EAX are unknown: record al-only width so return is not claimed as u32
+            self.regs["eax"] = VAL_UNKNOWN
+            self.eax_width = 8
+            return True
+        return False
+
+    def write_reg16(self, parent: str, val16: SymVal) -> bool:
+        if not is_valid_value_for_emit(val16):
+            return False
+        cur = self.regs[parent]
+        if is_valid_value_for_emit(cur):
+            lo = self.emit_tmp("and", val16, SymVal("const", 0xFFFF))
+            hi = self.emit_tmp("and", cur, SymVal("const", 0xFFFF0000))
+            self.regs[parent] = self.emit_tmp("or", hi, lo)
+            if parent == "eax":
+                self.eax_width = 32
+            return True
+        if parent == "eax":
+            self.regs["eax"] = VAL_UNKNOWN
+            self.eax_width = 16
+            return True
+        return False
 
     def emit_tmp(self, binop: str, lhs: SymVal, rhs: SymVal | None = None) -> SymVal:
         # Constant fold when possible
@@ -354,6 +464,8 @@ class _SymState:
                 return SymVal("const", u32(a * b))
             if binop == "neg":
                 return SymVal("const", u32(-a))
+            if binop == "not":
+                return SymVal("const", u32(~a))
             if binop == "sext8":
                 v8 = a & 0xFF
                 return SymVal("const", u32(v8 - 0x100 if v8 >= 0x80 else v8))
@@ -452,10 +564,13 @@ class _SymState:
         return True
 
     def snapshot_if_live(self, target: SymVal) -> None:
-        """If `target` is held in any register, stack slot, or flags, snapshot it before a store."""
+        """If `target` is held in any register, stack slot, xmm, fpu, deref, or flags, snapshot it before a store."""
         live = (
             any(v == target for v in self.regs.values())
             or any(v == target for v in self.stack.values())
+            or any(v == target for v in self.xmm.values())
+            or any(v == target for v in self.fpu_stack)
+            or any(bv == target for _, bv, _ in self.deref_table.values())
             or (self.flags is not None and (self.flags[1] == target or self.flags[2] == target))
         )
         if not live:
@@ -463,6 +578,7 @@ class _SymState:
         sid = self.next_snap_id
         self.next_snap_id += 1
         snap_val = SymVal("snap", sid)
+        self.snap_origins[sid] = self.snap_origins.get(target.a, target) if target.kind == "snap" else target
         self.steps.append({"op": "snap", "id": sid, "val": target.to_dict()})
         for k, v in self.regs.items():
             if v == target:
@@ -470,6 +586,13 @@ class _SymState:
         for k, v in self.stack.items():
             if v == target:
                 self.stack[k] = snap_val
+        for k, v in self.xmm.items():
+            if v == target:
+                self.xmm[k] = snap_val
+        self.fpu_stack = [snap_val if v == target else v for v in self.fpu_stack]
+        for k, (dk, bv, dd) in list(self.deref_table.items()):
+            if bv == target:
+                self.deref_table[k] = (dk, snap_val, dd)
         if self.flags is not None:
             op, a, b = self.flags
             self.flags = (
@@ -519,9 +642,21 @@ def _extract_function_insns(
         if mnem in ("int3", "ud2", "hlt"):
             return None
         if mnem.startswith("j"):
-            if len(ins.operands) != 1 or ins.operands[0].type != X86_OP_IMM:
+            if len(ops := ins.operands) != 1:
                 return None
-            tgt = ins.operands[0].imm
+            op0 = ops[0]
+            if mnem == "jmp" and op0.type != X86_OP_IMM:
+                # Allow indirect tail-jump (vcall or IAT): `jmp reg32` or `jmp dword ptr [base + disp]` / `[iat_va]`
+                if ins.address < max_branch:
+                    return None
+                if op0.type == X86_OP_REG and op0.reg in REG32_NAME and op0.reg != X86_REG_ESP:
+                    return insns, ins.address + ins.size
+                if op0.type == X86_OP_MEM and op0.size == 4 and op0.mem.index == X86_REG_INVALID:
+                    return insns, ins.address + ins.size
+                return None
+            if op0.type != X86_OP_IMM:
+                return None
+            tgt = op0.imm
             if mnem == "jmp":
                 if va < tgt < va + MAX_BYTES:
                     max_branch = max(max_branch, tgt)
@@ -735,25 +870,110 @@ def _read_operand_val(
         return SymVal("const", u32(op.imm))
     if op.type == X86_OP_MEM and op.size in (1, 2, 4):
         loc = _eval_mem_addr(state, op.mem, writable_ranges, readable_ranges)
-        if loc is None:
+        if loc is not None:
+            if loc[0] == "stack":
+                if op.size == 4:
+                    return state.read_stack(loc[1])
+                if (loc[1] & 3) + op.size <= 4:
+                    w = state.read_stack(loc[1] & ~3)
+                    if not is_valid_value_for_emit(w):
+                        return None
+                    shift = (loc[1] & 3) * 8
+                    v = state.emit_tmp("shr", w, SymVal("const", shift)) if shift else w
+                    if op.size == 1:
+                        return state.emit_tmp("sext8", v) if signed_sub else state.emit_tmp("and", v, SymVal("const", 0xFF))
+                    return state.emit_tmp("sext16", v) if signed_sub else state.emit_tmp("and", v, SymVal("const", 0xFFFF))
+                return None
+            if loc[0] == "this":
+                return state.read_this_sub(loc[1], op.size, signed=signed_sub)
+            if loc[0] == "global":
+                return state.read_global_sub(loc[1], op.size, signed=signed_sub)
+    if op.type == X86_OP_MEM and op.size == 4 and op.mem.index == X86_REG_INVALID and op.mem.base in REG32_NAME and op.mem.base != X86_REG_ESP:
+        # Lazy vtable / member-vptr dereference tracking:
+        #   deref1: *(u32*)(base_val + disp) where base_val is this_field / global / snap
+        #   deref2: *(u32*)(deref1(d1=0) + disp) -> member/global vtable slot load
+        disp = s32(op.mem.disp)
+        if 0 <= disp <= MAX_VTABLE_OFFSET and (disp % 4) == 0:
+            base_val = state.regs[REG32_NAME[op.mem.base]]
+            if base_val.kind in ("this_field", "global", "snap"):
+                return state.add_deref("deref1", base_val, disp)
+            if disp == 0 and base_val.kind in ("arg", "call_ret"):
+                return state.add_deref("deref1", base_val, 0)
+            if base_val.kind == "deref1" and base_val.a in state.deref_table:
+                _, orig_base, d1 = state.deref_table[base_val.a]
+                if d1 == 0:
+                    state.consume_deref(base_val.a)
+                    return state.add_deref("deref2", orig_base, disp)
+    return None
+
+
+def _resolve_vcall_origin(state: _SymState, val: SymVal, *, allow_arg_or_ret: bool = False) -> SymVal | None:
+    """Resolve `val` (possibly via snap) back to its underlying `this_field` / `global` / (`arg` / `call_ret`) origin."""
+    allowed = ("this_field", "global", "arg", "call_ret") if allow_arg_or_ret else ("this_field", "global")
+    cur = val
+    for _ in range(8):
+        if cur.kind in allowed:
+            return cur
+        if cur.kind == "snap" and cur.a in state.snap_origins:
+            cur = state.snap_origins[cur.a]
+            continue
+        return None
+    return None
+
+
+def _resolve_indirect_target(
+    state: _SymState,
+    op: Any,
+    writable_ranges: list[tuple[int, int]],
+    readable_ranges: list[tuple[int, int]],
+) -> tuple[str, Any, int, SymVal | None] | None:
+    """Resolve an indirect `call`/`jmp` operand to:
+      ('iat', iat_va, 0, None)
+      ('vcall_direct', vptr_val, slot_off, origin)
+      ('vcall_member', obj_val, slot_off, origin)
+    """
+    if op.type == X86_OP_MEM and op.size == 4 and op.mem.index == X86_REG_INVALID:
+        if op.mem.base == X86_REG_INVALID:
+            iat_va = u32(op.mem.disp)
+            if (iat_va % 4) == 0 and (
+                _is_in_ranges(iat_va, readable_ranges) or _is_in_ranges(iat_va, writable_ranges)
+            ):
+                return ("iat", iat_va, 0, None)
             return None
-        if loc[0] == "stack":
-            if op.size == 4:
-                return state.read_stack(loc[1])
-            if (loc[1] & 3) + op.size <= 4:
-                w = state.read_stack(loc[1] & ~3)
-                if not is_valid_value_for_emit(w):
-                    return None
-                shift = (loc[1] & 3) * 8
-                v = state.emit_tmp("shr", w, SymVal("const", shift)) if shift else w
-                if op.size == 1:
-                    return state.emit_tmp("sext8", v) if signed_sub else state.emit_tmp("and", v, SymVal("const", 0xFF))
-                return state.emit_tmp("sext16", v) if signed_sub else state.emit_tmp("and", v, SymVal("const", 0xFFFF))
-            return None
-        if loc[0] == "this":
-            return state.read_this_sub(loc[1], op.size, signed=signed_sub)
-        if loc[0] == "global":
-            return state.read_global_sub(loc[1], op.size, signed=signed_sub)
+        if op.mem.base in REG32_NAME and op.mem.base != X86_REG_ESP:
+            disp = s32(op.mem.disp)
+            if not (0 <= disp <= MAX_VTABLE_OFFSET and (disp % 4) == 0):
+                return None
+            base_val = state.regs[REG32_NAME[op.mem.base]]
+            if base_val.kind in ("this_field", "global", "snap"):
+                origin = _resolve_vcall_origin(state, base_val)
+                if origin is not None and is_valid_value_for_emit(base_val):
+                    return ("vcall_direct", base_val, disp, origin)
+            if base_val.kind == "deref1" and base_val.a in state.deref_table:
+                _, orig_base, d1 = state.deref_table[base_val.a]
+                if d1 == 0 and is_valid_value_for_emit(orig_base):
+                    origin = _resolve_vcall_origin(state, orig_base, allow_arg_or_ret=True)
+                    if origin is not None:
+                        state.consume_deref(base_val.a)
+                        return ("vcall_member", orig_base, disp, origin)
+        return None
+
+    if op.type == X86_OP_REG and op.reg in REG32_NAME and op.reg != X86_REG_ESP:
+        rv = state.regs[REG32_NAME[op.reg]]
+        if rv.kind == "global" and rv.b == 4 and (rv.a % 4) == 0:
+            return ("iat", rv.a, 0, None)
+        if rv.kind == "deref1" and rv.a in state.deref_table:
+            _, base_val, disp = state.deref_table[rv.a]
+            origin = _resolve_vcall_origin(state, base_val)
+            if origin is not None and is_valid_value_for_emit(base_val):
+                state.consume_deref(rv.a)
+                return ("vcall_direct", base_val, disp, origin)
+        if rv.kind == "deref2" and rv.a in state.deref_table:
+            _, orig_base, disp = state.deref_table[rv.a]
+            origin = _resolve_vcall_origin(state, orig_base, allow_arg_or_ret=True)
+            if origin is not None and is_valid_value_for_emit(orig_base):
+                state.consume_deref(rv.a)
+                return ("vcall_member", orig_base, disp, origin)
     return None
 
 
@@ -783,7 +1003,7 @@ def _exec_path(
             ret_imm = 0
             if len(ops) == 1 and ops[0].type == X86_OP_IMM:
                 ret_imm = ops[0].imm
-            if state.sp != 0:
+            if state.sp != 0 or state.fpu_stack or state.unconsumed_derefs:
                 return None
             for r in CALLEE_SAVED_REGS:
                 if state.regs[r] != SymVal("saved", s=r):
@@ -802,36 +1022,97 @@ def _exec_path(
 
         # --- Unconditional jump ---
         if mnem == "jmp":
-            if len(ops) != 1 or ops[0].type != X86_OP_IMM:
+            if len(ops) != 1:
                 return None
-            tgt = ops[0].imm
-            if tgt in addr_to_idx and addr_to_idx[tgt] > idx:
-                idx = addr_to_idx[tgt]
-                continue
-            # External direct tail-call!
-            if not (tstart <= tgt < tend) or tgt == func_va:
-                return None
-            if state.sp != 0:
-                return None
-            for r in CALLEE_SAVED_REGS:
-                if state.regs[r] != SymVal("saved", s=r):
+            if ops[0].type == X86_OP_IMM:
+                tgt = ops[0].imm
+                if tgt in addr_to_idx and addr_to_idx[tgt] > idx:
+                    idx = addr_to_idx[tgt]
+                    continue
+                # External direct tail-call!
+                if not (tstart <= tgt < tend) or tgt == func_va:
                     return None
-            if state.call_count >= MAX_CALLS:
-                return None
-            this_val = state.regs["ecx"]
-            if not is_valid_value_for_emit(this_val):
-                return None
-            if this_val.kind in ("this", "this_field"):
-                state.used_this = True
-            call_step = {
-                "op": "call",
-                "callee_va": tgt,
-                "this_val": this_val.to_dict(),
-                "args": [],
-                "stdcall_bytes": 0,
-                "is_tail": True,
-                "call_idx": state.call_count,
-            }
+                if state.sp != 0 or state.fpu_stack or state.unconsumed_derefs:
+                    return None
+                for r in CALLEE_SAVED_REGS:
+                    if state.regs[r] != SymVal("saved", s=r):
+                        return None
+                if state.call_count >= MAX_CALLS:
+                    return None
+                this_val = state.regs["ecx"]
+                if not is_valid_value_for_emit(this_val):
+                    return None
+                if this_val.kind in ("this", "this_field"):
+                    state.used_this = True
+                call_step: dict[str, Any] = {
+                    "op": "call",
+                    "call_kind": "direct",
+                    "callee_va": tgt,
+                    "this_val": this_val.to_dict(),
+                    "args": [],
+                    "stdcall_bytes": 0,
+                    "is_tail": True,
+                    "call_idx": state.call_count,
+                }
+            else:
+                # Indirect tail-call (IAT or vcall)!
+                if state.sp != 0 or state.fpu_stack:
+                    return None
+                for r in CALLEE_SAVED_REGS:
+                    if state.regs[r] != SymVal("saved", s=r):
+                        return None
+                if state.call_count >= MAX_CALLS:
+                    return None
+                resolved = _resolve_indirect_target(state, ops[0], writable_ranges, readable_ranges)
+                if resolved is None or state.unconsumed_derefs:
+                    return None
+                ckind, target_val, slot_off, origin = resolved
+                this_val = state.regs["ecx"]
+                if not is_valid_value_for_emit(this_val):
+                    return None
+                if this_val.kind in ("this", "this_field"):
+                    state.used_this = True
+                if ckind == "iat":
+                    call_step = {
+                        "op": "call",
+                        "call_kind": "iat",
+                        "callee_va": int(target_val),
+                        "this_val": this_val.to_dict(),
+                        "args": [],
+                        "stdcall_bytes": 0,
+                        "is_tail": True,
+                        "call_idx": state.call_count,
+                    }
+                elif ckind == "vcall_direct":
+                    if origin is not None and origin.kind == "this_field":
+                        state.used_this = True
+                    call_step = {
+                        "op": "call",
+                        "call_kind": "vcall_direct",
+                        "vptr_val": target_val.to_dict(),
+                        "vptr_origin": origin.to_dict() if origin is not None else None,
+                        "slot_offset": slot_off,
+                        "this_val": this_val.to_dict(),
+                        "args": [],
+                        "stdcall_bytes": 0,
+                        "is_tail": True,
+                        "call_idx": state.call_count,
+                    }
+                else:
+                    if origin is not None and origin.kind == "this_field":
+                        state.used_this = True
+                    call_step = {
+                        "op": "call",
+                        "call_kind": "vcall_member",
+                        "obj_val": target_val.to_dict(),
+                        "obj_origin": origin.to_dict() if origin is not None else None,
+                        "slot_offset": slot_off,
+                        "this_val": this_val.to_dict(),
+                        "args": [],
+                        "stdcall_bytes": 0,
+                        "is_tail": True,
+                        "call_idx": state.call_count,
+                    }
             state.steps.append(call_step)
             ret_val = SymVal("call_ret", state.call_count)
             state.call_count += 1
@@ -893,14 +1174,9 @@ def _exec_path(
                 "call_count": max(taken_res["call_count"], fall_res["call_count"]),
             }
 
-        # --- Direct call ---
+        # --- Direct or Indirect call (IAT / vcall) ---
         if mnem == "call":
-            if len(ops) != 1 or ops[0].type != X86_OP_IMM:
-                return None
-            tgt = ops[0].imm
-            if not (tstart <= tgt < tend) or tgt == func_va:
-                return None
-            if state.call_count >= MAX_CALLS:
+            if len(ops) != 1 or state.call_count >= MAX_CALLS:
                 return None
             floor = _saved_sp_floor(state)
             inferred = _peek_post_call_cleanup(insns, idx, state, floor)
@@ -920,15 +1196,66 @@ def _exec_path(
                 return None
             if this_val.kind in ("this", "this_field"):
                 state.used_this = True
-            call_step = {
-                "op": "call",
-                "callee_va": tgt,
-                "this_val": this_val.to_dict(),
-                "args": [a.to_dict() for a in args],
-                "stdcall_bytes": stdcall_bytes,
-                "is_tail": False,
-                "call_idx": state.call_count,
-            }
+            if ops[0].type == X86_OP_IMM:
+                tgt = ops[0].imm
+                if not (tstart <= tgt < tend) or tgt == func_va:
+                    return None
+                call_step = {
+                    "op": "call",
+                    "call_kind": "direct",
+                    "callee_va": tgt,
+                    "this_val": this_val.to_dict(),
+                    "args": [a.to_dict() for a in args],
+                    "stdcall_bytes": stdcall_bytes,
+                    "is_tail": False,
+                    "call_idx": state.call_count,
+                }
+            else:
+                resolved = _resolve_indirect_target(state, ops[0], writable_ranges, readable_ranges)
+                if resolved is None:
+                    return None
+                ckind, target_val, slot_off, origin = resolved
+                if ckind == "iat":
+                    call_step = {
+                        "op": "call",
+                        "call_kind": "iat",
+                        "callee_va": int(target_val),
+                        "this_val": this_val.to_dict(),
+                        "args": [a.to_dict() for a in args],
+                        "stdcall_bytes": stdcall_bytes,
+                        "is_tail": False,
+                        "call_idx": state.call_count,
+                    }
+                elif ckind == "vcall_direct":
+                    if origin is not None and origin.kind == "this_field":
+                        state.used_this = True
+                    call_step = {
+                        "op": "call",
+                        "call_kind": "vcall_direct",
+                        "vptr_val": target_val.to_dict(),
+                        "vptr_origin": origin.to_dict() if origin is not None else None,
+                        "slot_offset": slot_off,
+                        "this_val": this_val.to_dict(),
+                        "args": [a.to_dict() for a in args],
+                        "stdcall_bytes": stdcall_bytes,
+                        "is_tail": False,
+                        "call_idx": state.call_count,
+                    }
+                else:
+                    if origin is not None and origin.kind == "this_field":
+                        state.used_this = True
+                    call_step = {
+                        "op": "call",
+                        "call_kind": "vcall_member",
+                        "obj_val": target_val.to_dict(),
+                        "obj_origin": origin.to_dict() if origin is not None else None,
+                        "slot_offset": slot_off,
+                        "this_val": this_val.to_dict(),
+                        "args": [a.to_dict() for a in args],
+                        "stdcall_bytes": stdcall_bytes,
+                        "is_tail": False,
+                        "call_idx": state.call_count,
+                    }
             state.steps.append(call_step)
             if stdcall_bytes > 0:
                 for off_pop in range(0, stdcall_bytes, 4):
@@ -943,6 +1270,7 @@ def _exec_path(
             state.regs["eax"] = SymVal("call_ret", state.call_count)
             state.eax_width = 32
             state.regs["edx"] = VAL_UNKNOWN
+            state.xmm.clear()
             state.flags = None
             state.call_count += 1
             idx += 1
@@ -1013,6 +1341,22 @@ def _exec_path(
                     state.eax_width = 32
                 idx += 1
                 continue
+
+            # mov reg8, ...
+            if dst.type == X86_OP_REG and dst.reg in REG8_PARENT:
+                val = _read_operand_val(state, src, writable_ranges, readable_ranges)
+                if val is not None and state.write_reg8(REG8_PARENT[dst.reg], val):
+                    idx += 1
+                    continue
+                return None
+
+            # mov reg16, ...
+            if dst.type == X86_OP_REG and dst.reg in REG16_PARENT:
+                val = _read_operand_val(state, src, writable_ranges, readable_ranges)
+                if val is not None and state.write_reg16(REG16_PARENT[dst.reg], val):
+                    idx += 1
+                    continue
+                return None
 
             # mov [mem], reg / imm (size 1, 2, or 4)
             if dst.type == X86_OP_MEM and dst.size in (1, 2, 4):
@@ -1107,6 +1451,32 @@ def _exec_path(
                     idx += 1
                     continue
                 return None
+            if dst.type == X86_OP_MEM and dst.size in (1, 2, 4):
+                loc = _eval_mem_addr(state, dst.mem, writable_ranges, readable_ranges)
+                rhs = _read_operand_val(state, src, writable_ranges, readable_ranges)
+                if loc is None or rhs is None or not is_valid_value_for_emit(rhs):
+                    return None
+                if loc[0] == "global" and _is_in_ranges(loc[1], writable_ranges):
+                    cur = state.read_global_sub(loc[1], dst.size)
+                    if cur is None:
+                        return None
+                    res = state.emit_tmp(mnem, cur, rhs)
+                    if not state.write_global_sub(loc[1], dst.size, res):
+                        return None
+                    state.flags = ("zero", res, SymVal("const", 0))
+                    idx += 1
+                    continue
+                if loc[0] == "this":
+                    cur = state.read_this_sub(loc[1], dst.size)
+                    if cur is None:
+                        return None
+                    res = state.emit_tmp(mnem, cur, rhs)
+                    if not state.write_this_sub(loc[1], dst.size, res):
+                        return None
+                    state.flags = ("zero", res, SymVal("const", 0))
+                    idx += 1
+                    continue
+                return None
             return None
 
         # --- and / or / xor ---
@@ -1122,6 +1492,11 @@ def _exec_path(
                     state.flags = ("zero", SymVal("const", 0), SymVal("const", 0))
                     idx += 1
                     continue
+                if dst.reg in REG8_PARENT:
+                    if state.write_reg8(REG8_PARENT[dst.reg], SymVal("const", 0)):
+                        state.flags = ("zero", SymVal("const", 0), SymVal("const", 0))
+                        idx += 1
+                        continue
             if dst.type == X86_OP_REG and dst.reg in REG32_NAME and dst.reg != X86_REG_ESP:
                 rname = REG32_NAME[dst.reg]
                 cur = state.regs[rname]
@@ -1179,8 +1554,8 @@ def _exec_path(
                     continue
             return None
 
-        # --- inc / dec / neg ---
-        if mnem in ("inc", "dec", "neg") and len(ops) == 1:
+        # --- inc / dec / neg / not ---
+        if mnem in ("inc", "dec", "neg", "not") and len(ops) == 1:
             dst = ops[0]
             if dst.type == X86_OP_REG and dst.reg in REG32_NAME and dst.reg != X86_REG_ESP:
                 rname = REG32_NAME[dst.reg]
@@ -1190,14 +1565,149 @@ def _exec_path(
                         res = state.emit_tmp("add", cur, SymVal("const", 1))
                     elif mnem == "dec":
                         res = state.emit_tmp("sub", cur, SymVal("const", 1))
-                    else:
+                    elif mnem == "neg":
                         res = state.emit_tmp("neg", cur)
+                    else:
+                        res = state.emit_tmp("not", cur)
                     state.regs[rname] = res
-                    state.flags = ("zero", res, SymVal("const", 0))
+                    if mnem != "not":
+                        state.flags = ("zero", res, SymVal("const", 0))
                     if rname == "eax":
                         state.eax_width = 32
                     idx += 1
                     continue
+            return None
+
+        # --- setcc ---
+        if mnem in SETCC_TO_JCC and len(ops) == 1:
+            dst = ops[0]
+            if dst.type == X86_OP_REG and dst.reg in REG8_PARENT:
+                cond = _eval_cond(state.flags, SETCC_TO_JCC[mnem])
+                if cond is not None:
+                    bval = state.emit_cond_tmp(cond)
+                    if state.write_reg8(REG8_PARENT[dst.reg], bval):
+                        idx += 1
+                        continue
+            return None
+
+        # --- leave (mov esp, ebp ; pop ebp) ---
+        if mnem == "leave" and len(ops) == 0:
+            ebp_val = state.regs["ebp"]
+            if ebp_val.kind == "sp_ref":
+                new_sp = ebp_val.a
+                for k in [k for k in state.stack if k < new_sp]:
+                    state.stack.pop(k, None)
+                state.sp = new_sp
+                state.pending_cdecl_bytes = 0
+                if state.local_sp_floor < state.sp:
+                    state.local_sp_floor = state.sp
+                state.regs["ebp"] = state.pop()
+                idx += 1
+                continue
+            return None
+
+        # --- SSE / x87 32-bit pass-through & zero-init ---
+        if mnem in ("xorps", "pxor") and len(ops) == 2:
+            dst, src = ops[0], ops[1]
+            if dst.type == X86_OP_REG and src.type == X86_OP_REG and dst.reg == src.reg and dst.reg in XMM_REGS:
+                state.xmm[dst.reg] = SymVal("const", 0)
+                idx += 1
+                continue
+            return None
+
+        if mnem in ("movss", "movd") and len(ops) == 2:
+            dst, src = ops[0], ops[1]
+            if dst.type == X86_OP_REG and dst.reg in XMM_REGS:
+                if src.type == X86_OP_REG and src.reg in XMM_REGS:
+                    val = state.xmm.get(src.reg)
+                    if val is not None and is_valid_value_for_emit(val):
+                        state.xmm[dst.reg] = val
+                        idx += 1
+                        continue
+                elif src.type == X86_OP_REG and src.reg in REG32_NAME and src.reg != X86_REG_ESP:
+                    val = state.regs[REG32_NAME[src.reg]]
+                    if is_valid_value_for_emit(val):
+                        state.xmm[dst.reg] = val
+                        idx += 1
+                        continue
+                elif src.type == X86_OP_MEM and src.size == 4:
+                    val = _read_operand_val(state, src, writable_ranges, readable_ranges)
+                    if val is not None and is_valid_value_for_emit(val):
+                        state.xmm[dst.reg] = val
+                        idx += 1
+                        continue
+                return None
+            if src.type == X86_OP_REG and src.reg in XMM_REGS:
+                sval = state.xmm.get(src.reg)
+                if sval is None or not is_valid_value_for_emit(sval):
+                    return None
+                if dst.type == X86_OP_REG and dst.reg in REG32_NAME and dst.reg != X86_REG_ESP:
+                    rname = REG32_NAME[dst.reg]
+                    state.regs[rname] = sval
+                    if rname == "eax":
+                        state.eax_width = 32
+                    idx += 1
+                    continue
+                if dst.type == X86_OP_MEM and dst.size == 4:
+                    loc = _eval_mem_addr(state, dst.mem, writable_ranges, readable_ranges)
+                    if loc is None:
+                        return None
+                    if sval.kind in ("this", "this_field"):
+                        state.used_this = True
+                    if loc[0] == "this":
+                        if not state.write_this_sub(loc[1], 4, sval):
+                            return None
+                        idx += 1
+                        continue
+                    if loc[0] == "global" and _is_in_ranges(loc[1], writable_ranges):
+                        if not state.write_global_sub(loc[1], 4, sval):
+                            return None
+                        idx += 1
+                        continue
+                    if loc[0] == "stack" and loc[1] < 0:
+                        state.stack[loc[1]] = sval
+                        if loc[1] != state.sp:
+                            state.local_sp_floor = min(state.local_sp_floor, loc[1])
+                        idx += 1
+                        continue
+                return None
+            return None
+
+        if mnem == "fld" and len(ops) == 1 and ops[0].type == X86_OP_MEM and ops[0].size == 4:
+            if len(state.fpu_stack) >= 8:
+                return None
+            val = _read_operand_val(state, ops[0], writable_ranges, readable_ranges)
+            if val is None or not is_valid_value_for_emit(val):
+                return None
+            state.fpu_stack.append(val)
+            idx += 1
+            continue
+
+        if mnem in ("fstp", "fst") and len(ops) == 1 and ops[0].type == X86_OP_MEM and ops[0].size == 4:
+            if not state.fpu_stack:
+                return None
+            sval = state.fpu_stack.pop() if mnem == "fstp" else state.fpu_stack[-1]
+            loc = _eval_mem_addr(state, ops[0].mem, writable_ranges, readable_ranges)
+            if loc is None or not is_valid_value_for_emit(sval):
+                return None
+            if sval.kind in ("this", "this_field"):
+                state.used_this = True
+            if loc[0] == "this":
+                if not state.write_this_sub(loc[1], 4, sval):
+                    return None
+                idx += 1
+                continue
+            if loc[0] == "global" and _is_in_ranges(loc[1], writable_ranges):
+                if not state.write_global_sub(loc[1], 4, sval):
+                    return None
+                idx += 1
+                continue
+            if loc[0] == "stack" and loc[1] < 0:
+                state.stack[loc[1]] = sval
+                if loc[1] != state.sp:
+                    state.local_sp_floor = min(state.local_sp_floor, loc[1])
+                idx += 1
+                continue
             return None
 
         # --- imul ---
@@ -1379,6 +1889,8 @@ def _collect_this_read_offsets(ir: dict[str, Any]) -> set[int]:
             op = st["op"]
             if op == "call":
                 visit_val(st["this_val"])
+                visit_val(st.get("vptr_val"))
+                visit_val(st.get("obj_val"))
                 for a in st["args"]:
                     visit_val(a)
             elif op in ("store_this", "store_global", "snap"):
@@ -1386,6 +1898,9 @@ def _collect_this_read_offsets(ir: dict[str, Any]) -> set[int]:
             elif op == "tmp":
                 visit_val(st["lhs"])
                 visit_val(st.get("rhs"))
+            elif op == "tmp_cond":
+                visit_val(st["cond"]["lhs"])
+                visit_val(st["cond"].get("rhs"))
 
     if ir["kind"] == "leaf_end":
         visit_steps(ir["steps"])
@@ -1407,6 +1922,24 @@ def _classify_ir(ir: dict[str, Any]) -> str | None:
     stores = _collect_stores(ir)
     this_stores = [s for s in stores if s["op"] == "store_this"]
     global_stores = [s for s in stores if s["op"] == "store_global"]
+
+    call_kinds = [c.get("call_kind", "direct") for c in calls]
+    vcalls = [c for c in calls if c.get("call_kind", "direct") in ("vcall_direct", "vcall_member")]
+    iat_calls = [c for c in calls if c.get("call_kind", "direct") == "iat"]
+
+    # Virtual dispatch patterns (direct vcall, member/global vcall, or mixed call+vcall sequence)
+    if vcalls:
+        if len(calls) == 1:
+            if call_kinds[0] == "vcall_direct":
+                return "vcall_forward"
+            return "vcall_member_forward"
+        return "call_vcall_sequence"
+
+    # IAT indirect call / tail-jmp patterns
+    if iat_calls:
+        if len(calls) == 1 and calls[0]["is_tail"] and ir["kind"] == "leaf_end":
+            return "iat_tail_jmp"
+        return "iat_call_wrapper"
 
     # Guarded / branched patterns
     if ir["kind"] == "branch_end":
@@ -1704,6 +2237,8 @@ def _collect_ir_globals(ir: dict[str, Any]) -> tuple[set[int], set[int]]:
             op = st["op"]
             if op == "call":
                 visit_val(st["this_val"])
+                visit_val(st.get("vptr_val"))
+                visit_val(st.get("obj_val"))
                 for a in st["args"]:
                     visit_val(a)
             elif op == "store_this":
@@ -1716,6 +2251,9 @@ def _collect_ir_globals(ir: dict[str, Any]) -> tuple[set[int], set[int]]:
             elif op == "tmp":
                 visit_val(st["lhs"])
                 visit_val(st.get("rhs"))
+            elif op == "tmp_cond":
+                visit_val(st["cond"]["lhs"])
+                visit_val(st["cond"].get("rhs"))
 
     if ir["kind"] == "leaf_end":
         visit_steps(ir["steps"])
@@ -1817,6 +2355,8 @@ def _cpp_tmp_expr(st: dict[str, Any], *, global_var_map: dict[int, str]) -> str:
     lhs = _cpp_expr(st["lhs"], global_var_map=global_var_map)
     if op == "neg":
         return f"static_cast<std::uint32_t>(0u - {lhs})"
+    if op == "not":
+        return f"static_cast<std::uint32_t>(~{lhs})"
     if op == "sext8":
         return f"static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int8_t>({lhs} & 0xFFu)))"
     if op == "sext16":
@@ -1863,6 +2403,11 @@ def _emit_cpp_steps(
             expr = _cpp_tmp_expr(st, global_var_map=global_var_map)
             lines.append(f"{indent}const std::uint32_t tmp_{tid} = {expr};")
             lines.append(f"{indent}(void)tmp_{tid};")
+        elif op == "tmp_cond":
+            tid = int(st["id"])
+            cexpr = _cpp_cond(st["cond"], global_var_map=global_var_map)
+            lines.append(f"{indent}const std::uint32_t tmp_{tid} = ({cexpr}) ? 1u : 0u;")
+            lines.append(f"{indent}(void)tmp_{tid};")
         elif op == "store_this":
             w = int(st["offset"]) // 4
             val_e = _cpp_expr(st["val"], global_var_map=global_var_map)
@@ -1873,17 +2418,35 @@ def _emit_cpp_steps(
             lines.append(f"{indent}*{gvar} = {val_e};")
         elif op == "call":
             cidx = int(st["call_idx"])
-            cva = int(st["callee_va"])
+            ckind = st.get("call_kind", "direct")
             this_e = _cpp_expr(st["this_val"], global_var_map=global_var_map)
             arg_es = [_cpp_expr(a, global_var_map=global_var_map) for a in st["args"]]
             argc = len(arg_es)
             while len(arg_es) < MAX_CALL_ARGS:
                 arg_es.append("0u")
-            call_str = (
-                f"ops->invoke_callee(0x{cva:08X}u, {this_e}, {argc}u, "
-                + ", ".join(arg_es)
-                + ")"
-            )
+            if ckind in ("direct", "iat"):
+                cva = int(st["callee_va"])
+                call_str = (
+                    f"ops->invoke_callee(0x{cva:08X}u, {this_e}, {argc}u, "
+                    + ", ".join(arg_es)
+                    + ")"
+                )
+            elif ckind == "vcall_direct":
+                vptr_e = _cpp_expr(st["vptr_val"], global_var_map=global_var_map)
+                slot_off = int(st["slot_offset"])
+                call_str = (
+                    f"ops->invoke_vcall({vptr_e}, 0x{slot_off:X}u, {this_e}, {argc}u, "
+                    + ", ".join(arg_es)
+                    + ")"
+                )
+            else:
+                obj_e = _cpp_expr(st["obj_val"], global_var_map=global_var_map)
+                slot_off = int(st["slot_offset"])
+                call_str = (
+                    f"ops->invoke_vcall(ops->read_vptr({obj_e}), 0x{slot_off:X}u, {this_e}, {argc}u, "
+                    + ", ".join(arg_es)
+                    + ")"
+                )
             if cidx not in declared_rets:
                 declared_rets.add(cidx)
                 lines.append(f"{indent}const std::uint32_t call_ret_{cidx} = {call_str};")
@@ -1958,12 +2521,22 @@ def emit_declarative_profile(
 
     candidates = census["functions"]
     # Select shard while guaranteeing:
-    #   1. No callee stub [callee_va, callee_va+5) overlaps any selected function region [start, end)
-    #   2. No two callee stubs overlap within 5 bytes
-    #   3. Every callee_va has a single consistent (argc, stdcall_bytes) across the shard
+    #   1. No direct callee stub [callee_va, callee_va+5) overlaps any selected function region [start, end)
+    #   2. No two direct callee stubs overlap within 5 bytes
+    #   3. Every direct/IAT callee_va has a single consistent (argc, stdcall_bytes) across the shard
+    #   4. IAT pointer VAs do not collide with data globals or code regions
+    #   5. Every vcall function is assigned a compatible synthetic vtable group
     selected: list[dict[str, Any]] = []
     region_intervals: list[tuple[int, int]] = []
-    callee_sigs: dict[int, tuple[int, int]] = {}  # callee_va -> (argc, stdcall_bytes)
+    direct_callee_sigs: dict[int, tuple[int, int]] = {}  # callee_va -> (argc, stdcall_bytes)
+    iat_callee_sigs: dict[int, tuple[int, int]] = {}  # iat_va -> (argc, stdcall_bytes)
+    data_global_vas: set[int] = set()
+    data_global_writes: set[int] = set()
+    vtable_groups: list[dict[str, Any]] = []  # [{slot_sigs, vptr_offsets, member_offsets, read_words}]
+    global_vcall_role: dict[int, tuple[str, int]] = {}  # gva -> ("vptr"|"member", gid)
+    callee_ret_vtable: dict[int, int] = {}  # direct/iat callee_va -> gid
+    vslot_ret_vtable: dict[tuple[int, int], int] = {}  # (gid, slot_off) -> gid
+    fn_vcall_meta: dict[int, dict[str, Any]] = {}  # selected_idx -> {gid, vptr_this_offs, member_this_offs, member_args}
 
     def overlaps_any(lo: int, hi: int, intervals: list[tuple[int, int]]) -> bool:
         return any(lo < b and a < hi for a, b in intervals)
@@ -1975,75 +2548,315 @@ def emit_declarative_profile(
         ir = fn["ir"]
         calls = _collect_calls(ir)
 
-        # Check region vs existing callee stubs and existing regions
+        # Check region vs existing direct callee stubs and existing regions
         if overlaps_any(f_start, f_end, region_intervals):
             continue
-        if any(f_start < (cva + 5) and cva < f_end for cva in callee_sigs):
+        if any(f_start < (cva + 5) and cva < f_end for cva in direct_callee_sigs):
+            continue
+        if any(f_start < (iva + 4) and iva < f_end for iva in iat_callee_sigs):
             continue
 
-        # Check new callees for consistency and non-overlap
-        ok = True
-        new_callees: dict[int, tuple[int, int]] = {}
-        for c in calls:
-            cva = int(c["callee_va"])
-            sig = (len(c["args"]), int(c["stdcall_bytes"]))
-            if cva in callee_sigs:
-                if callee_sigs[cva] != sig:
-                    ok = False
-                    break
-            elif cva in new_callees:
-                if new_callees[cva] != sig:
-                    ok = False
-                    break
-            else:
-                # Must not overlap this region, any already-selected region, or any existing stub
-                if f_start < (cva + 5) and cva < f_end:
-                    ok = False
-                    break
-                if overlaps_any(cva, cva + 5, region_intervals):
-                    ok = False
-                    break
-                if any(abs(cva - other) < 5 for other in callee_sigs) or any(
-                    abs(cva - other) < 5 for other in new_callees
-                ):
-                    ok = False
-                    break
-                new_callees[cva] = sig
-        if not ok:
-            continue
-
-        # Check global read/write VAs don't overlap our synthetic virtual regions
+        # Check global read/write VAs don't overlap our synthetic virtual regions or IAT slots
         g_reads, g_writes = _collect_ir_globals(ir)
         all_g = g_reads | g_writes
         if any(0x20000000 <= g < 0x32000000 for g in all_g):
             continue
         if any((g % 4) != 0 for g in all_g):
             continue
+        if all_g & iat_callee_sigs.keys():
+            continue
+        if g_writes & global_vcall_role.keys():
+            continue
+
+        # Check direct & IAT callees for consistency and non-overlap
+        ok = True
+        new_direct: dict[int, tuple[int, int]] = {}
+        new_iat: dict[int, tuple[int, int]] = {}
+        fn_vslots: dict[int, tuple[int, int]] = {}
+        fn_vptr_this_offs: set[int] = set()
+        fn_member_this_offs: set[int] = set()
+        fn_vptr_globals: set[int] = set()
+        fn_member_globals: set[int] = set()
+        fn_member_args: set[int] = set()
+        fn_ret_vcall_indices: set[int] = set()
+        has_vcall = False
+
+        for c in calls:
+            ckind = c.get("call_kind", "direct")
+            sig = (len(c["args"]), int(c["stdcall_bytes"]))
+            if ckind == "direct":
+                cva = int(c["callee_va"])
+                if cva in iat_callee_sigs or cva in new_iat:
+                    ok = False
+                    break
+                if cva in direct_callee_sigs:
+                    if direct_callee_sigs[cva] != sig:
+                        ok = False
+                        break
+                elif cva in new_direct:
+                    if new_direct[cva] != sig:
+                        ok = False
+                        break
+                else:
+                    if f_start < (cva + 5) and cva < f_end:
+                        ok = False
+                        break
+                    if overlaps_any(cva, cva + 5, region_intervals):
+                        ok = False
+                        break
+                    if any(abs(cva - other) < 5 for other in direct_callee_sigs) or any(
+                        abs(cva - other) < 5 for other in new_direct
+                    ):
+                        ok = False
+                        break
+                    new_direct[cva] = sig
+            elif ckind == "iat":
+                iva = int(c["callee_va"])
+                if 0x20000000 <= iva < 0x32000000 or (iva % 4) != 0:
+                    ok = False
+                    break
+                if iva in direct_callee_sigs or iva in new_direct or iva in data_global_vas or iva in all_g:
+                    ok = False
+                    break
+                if f_start < (iva + 4) and iva < f_end:
+                    ok = False
+                    break
+                if overlaps_any(iva, iva + 4, region_intervals):
+                    ok = False
+                    break
+                if iva in iat_callee_sigs:
+                    if iat_callee_sigs[iva] != sig:
+                        ok = False
+                        break
+                elif iva in new_iat:
+                    if new_iat[iva] != sig:
+                        ok = False
+                        break
+                else:
+                    new_iat[iva] = sig
+            elif ckind in ("vcall_direct", "vcall_member"):
+                has_vcall = True
+                slot_off = int(c["slot_offset"])
+                if slot_off in fn_vslots and fn_vslots[slot_off] != sig:
+                    ok = False
+                    break
+                fn_vslots[slot_off] = sig
+                origin = c.get("vptr_origin") if ckind == "vcall_direct" else c.get("obj_origin")
+                if not origin:
+                    ok = False
+                    break
+                okind = origin["kind"]
+                oa = int(origin["a"])
+                if ckind == "vcall_direct":
+                    if okind == "this_field":
+                        fn_vptr_this_offs.add(oa)
+                    elif okind == "global":
+                        fn_vptr_globals.add(oa)
+                    else:
+                        ok = False
+                        break
+                else:
+                    if okind == "this_field":
+                        fn_member_this_offs.add(oa)
+                    elif okind == "global":
+                        fn_member_globals.add(oa)
+                    elif okind == "arg":
+                        fn_member_args.add(oa)
+                    elif okind == "call_ret":
+                        fn_ret_vcall_indices.add(oa)
+                    else:
+                        ok = False
+                        break
+        if not ok:
+            continue
+
+        chosen_gid: int | None = None
+        new_callee_ret_vt: dict[int, int] = {}
+        new_vslot_ret_vt: dict[tuple[int, int], int] = {}
+        if has_vcall:
+            if fn_vptr_this_offs & fn_member_this_offs:
+                continue
+            if fn_vptr_globals & fn_member_globals:
+                continue
+            if (fn_vptr_globals | fn_member_globals) & (g_writes | data_global_writes):
+                continue
+
+            # Identify producing calls for any call_ret-based vcall_member
+            ret_producers: list[dict[str, Any]] = []
+            for ridx in fn_ret_vcall_indices:
+                prods = [c for c in calls if int(c["call_idx"]) == ridx]
+                if not prods:
+                    ok = False
+                    break
+                ret_producers.extend(prods)
+            if not ok:
+                continue
+
+            # Find existing compatible vtable group, or create a new one
+            def try_group(gid: int, grp: dict[str, Any] | None) -> tuple[bool, dict[int, int], dict[tuple[int, int], int]]:
+                if grp is not None:
+                    for soff, ssig in fn_vslots.items():
+                        if soff in grp["slot_sigs"] and grp["slot_sigs"][soff] != ssig:
+                            return (False, {}, {})
+                    if not ir["mutates_this"]:
+                        if fn_vptr_this_offs & grp["member_offsets"]:
+                            return (False, {}, {})
+                        if fn_member_this_offs & grp["vptr_offsets"]:
+                            return (False, {}, {})
+                for gva in fn_vptr_globals:
+                    if gva in global_vcall_role and global_vcall_role[gva] != ("vptr", gid):
+                        return (False, {}, {})
+                for gva in fn_member_globals:
+                    if gva in global_vcall_role and global_vcall_role[gva] != ("member", gid):
+                        return (False, {}, {})
+                loc_cr: dict[int, int] = {}
+                loc_vr: dict[tuple[int, int], int] = {}
+                for prod in ret_producers:
+                    pk = prod.get("call_kind", "direct")
+                    if pk in ("direct", "iat"):
+                        pva = int(prod["callee_va"])
+                        if pva in callee_ret_vtable and callee_ret_vtable[pva] != gid:
+                            return (False, {}, {})
+                        if pva in loc_cr and loc_cr[pva] != gid:
+                            return (False, {}, {})
+                        loc_cr[pva] = gid
+                    else:
+                        pslot = (gid, int(prod["slot_offset"]))
+                        if pslot in vslot_ret_vtable and vslot_ret_vtable[pslot] != gid:
+                            return (False, {}, {})
+                        loc_vr[pslot] = gid
+                return (True, loc_cr, loc_vr)
+
+            for gid, grp in enumerate(vtable_groups):
+                g_ok, loc_cr, loc_vr = try_group(gid, grp)
+                if g_ok:
+                    chosen_gid = gid
+                    new_callee_ret_vt = loc_cr
+                    new_vslot_ret_vt = loc_vr
+                    break
+            if chosen_gid is None:
+                if len(vtable_groups) >= 200:
+                    continue
+                new_gid = len(vtable_groups)
+                g_ok, loc_cr, loc_vr = try_group(new_gid, None)
+                if not g_ok:
+                    continue
+                chosen_gid = new_gid
+                new_callee_ret_vt = loc_cr
+                new_vslot_ret_vt = loc_vr
 
         if skipped_for_offset < offset:
             skipped_for_offset += 1
             continue
 
+        sel_idx = len(selected)
         selected.append(fn)
         region_intervals.append((f_start, f_end))
-        callee_sigs.update(new_callees)
+        direct_callee_sigs.update(new_direct)
+        iat_callee_sigs.update(new_iat)
+        data_global_vas.update(all_g)
+        data_global_writes.update(g_writes)
+
+        if has_vcall and chosen_gid is not None:
+            if chosen_gid == len(vtable_groups):
+                vtable_groups.append(
+                    {
+                        "slot_sigs": {},
+                        "vptr_offsets": set(),
+                        "member_offsets": set(),
+                        "read_words": set(),
+                    }
+                )
+            grp = vtable_groups[chosen_gid]
+            grp["slot_sigs"].update(fn_vslots)
+            if not ir["mutates_this"]:
+                grp["vptr_offsets"].update(fn_vptr_this_offs)
+                grp["member_offsets"].update(fn_member_this_offs)
+                for off in _collect_this_read_offsets(ir):
+                    grp["read_words"].add((OBJ_READ_THIS_OFFSET + off) // 4)
+            for gva in fn_vptr_globals:
+                global_vcall_role[gva] = ("vptr", chosen_gid)
+            for gva in fn_member_globals:
+                global_vcall_role[gva] = ("member", chosen_gid)
+            callee_ret_vtable.update(new_callee_ret_vt)
+            vslot_ret_vtable.update(new_vslot_ret_vt)
+            fn_vcall_meta[sel_idx] = {
+                "gid": chosen_gid,
+                "vptr_this_offs": sorted(fn_vptr_this_offs),
+                "member_this_offs": sorted(fn_member_this_offs),
+                "member_args": sorted(fn_member_args),
+            }
 
         if limit is not None and len(selected) >= limit:
             break
 
-    # Assign deterministic callee indices and return values
-    sorted_callees = sorted(callee_sigs.keys())
-    callee_info: dict[int, dict[str, int]] = {}
-    for cidx, cva in enumerate(sorted_callees):
-        argc, stdcall_bytes = callee_sigs[cva]
-        ret_val = u32(0x51000000 + cidx * 0x137 + 0x11)
-        callee_info[cva] = {
-            "idx": cidx,
+    # Assign deterministic trampoline indices & return values for direct, IAT, and vcall slots
+    tramp_idx = 0
+    sorted_direct_callees = sorted(direct_callee_sigs.keys())
+    direct_callee_info: dict[int, dict[str, int]] = {}
+    for cva in sorted_direct_callees:
+        argc, stdcall_bytes = direct_callee_sigs[cva]
+        if cva in callee_ret_vtable:
+            ret_val = u32(MEMBER_OBJ_BASE_VA + callee_ret_vtable[cva] * MEMBER_OBJ_STRIDE)
+        else:
+            ret_val = u32(0x51000000 + tramp_idx * 0x137 + 0x11)
+        direct_callee_info[cva] = {
+            "idx": tramp_idx,
             "argc": argc,
             "stdcall_bytes": stdcall_bytes,
             "ret_val": ret_val,
-            "tramp_va": TRAMP_BASE_VA + cidx * TRAMP_STRIDE,
+            "tramp_va": TRAMP_BASE_VA + tramp_idx * TRAMP_STRIDE,
         }
+        tramp_idx += 1
+
+    sorted_iat_callees = sorted(iat_callee_sigs.keys())
+    iat_callee_info: dict[int, dict[str, int]] = {}
+    for iva in sorted_iat_callees:
+        argc, stdcall_bytes = iat_callee_sigs[iva]
+        if iva in callee_ret_vtable:
+            ret_val = u32(MEMBER_OBJ_BASE_VA + callee_ret_vtable[iva] * MEMBER_OBJ_STRIDE)
+        else:
+            ret_val = u32(0x51000000 + tramp_idx * 0x137 + 0x11)
+        iat_callee_info[iva] = {
+            "idx": tramp_idx,
+            "argc": argc,
+            "stdcall_bytes": stdcall_bytes,
+            "ret_val": ret_val,
+            "tramp_va": TRAMP_BASE_VA + tramp_idx * TRAMP_STRIDE,
+        }
+        tramp_idx += 1
+
+    # Assign vcall slot trampolines: (gid, slot_off) -> info
+    vcall_slot_info: dict[tuple[int, int], dict[str, int]] = {}
+    for gid, grp in enumerate(vtable_groups):
+        vtable_va = VTABLE_BASE_VA + gid * VTABLE_STRIDE
+        for slot_off in sorted(grp["slot_sigs"].keys()):
+            argc, stdcall_bytes = grp["slot_sigs"][slot_off]
+            if (gid, slot_off) in vslot_ret_vtable:
+                ret_val = u32(MEMBER_OBJ_BASE_VA + vslot_ret_vtable[(gid, slot_off)] * MEMBER_OBJ_STRIDE)
+            else:
+                ret_val = u32(0x51000000 + tramp_idx * 0x137 + 0x11)
+            vtramp_va = TRAMP_BASE_VA + tramp_idx * TRAMP_STRIDE
+            vcall_slot_info[(gid, slot_off)] = {
+                "idx": tramp_idx,
+                "vtable_va": vtable_va,
+                "slot_off": slot_off,
+                "argc": argc,
+                "stdcall_bytes": stdcall_bytes,
+                "ret_val": ret_val,
+                "tramp_va": vtramp_va,
+            }
+            tramp_idx += 1
+
+    # Unified sorted (callee_va, ret_val) table for fixture_entry.cpp
+    all_callee_rets: list[tuple[int, int]] = []
+    for cva in sorted_direct_callees:
+        all_callee_rets.append((cva, direct_callee_info[cva]["ret_val"]))
+    for iva in sorted_iat_callees:
+        all_callee_rets.append((iva, iat_callee_info[iva]["ret_val"]))
+    for info in vcall_slot_info.values():
+        all_callee_rets.append((info["tramp_va"], info["ret_val"]))
+    all_callee_rets.sort(key=lambda x: x[0])
 
     # Collect all globals across selected functions (sorted)
     all_global_reads: set[int] = set()
@@ -2075,7 +2888,7 @@ def emit_declarative_profile(
 
     # Determine object word count (covers OBJ_READ_SIZE // 4)
     obj_words = OBJ_READ_SIZE // 4  # 1024 words = 0x1000 bytes
-    mut_words = OBJ_MUT_STRIDE // 4  # 64 words = 0x100 bytes
+    mut_words = OBJ_MUT_STRIDE // 4  # 256 words = 0x400 bytes
 
     # 3 deterministic scenarios:
     #   Scenario 0: non-zero fields & globals, arg0 has bit 0 set (1) -> exercises non-null & delete paths
@@ -2084,11 +2897,19 @@ def emit_declarative_profile(
     num_scenarios = 3
 
     def scenario_arg_val(sc: int, fidx: int, aidx: int) -> int:
+        if fidx in fn_vcall_meta and aidx in fn_vcall_meta[fidx]["member_args"]:
+            gid = fn_vcall_meta[fidx]["gid"]
+            return u32(MEMBER_OBJ_BASE_VA + gid * MEMBER_OBJ_STRIDE)
         if sc == 1:
             return u32(((fidx + 1) * 0x100 + (aidx + 1) * 0x10) & ~1)
         return u32((0x11000001 + sc * 0x03000000 + fidx * 0x101 + aidx * 0x17) | 1)
 
-    def scenario_global_init(sc: int, gidx: int) -> int:
+    def scenario_global_init(sc: int, gidx: int, gva: int) -> int:
+        if gva in global_vcall_role:
+            role, gid = global_vcall_role[gva]
+            if role == "vptr":
+                return u32(VTABLE_BASE_VA + gid * VTABLE_STRIDE)
+            return u32(MEMBER_OBJ_BASE_VA + gid * MEMBER_OBJ_STRIDE)
         if sc == 1:
             return 0
         return u32(0x30020000 + sc * 0x1000 + gidx * 0x14)
@@ -2124,6 +2945,12 @@ def emit_declarative_profile(
             "width": 4,
             "initial": 0,
         }
+    for iva in sorted_iat_callees:
+        profile_globals[f"iat_{iva:08x}"] = {
+            "va": f"0x{iva:08x}",
+            "width": 4,
+            "initial": iat_callee_info[iva]["tramp_va"],
+        }
 
     buffers: dict[str, dict[str, Any]] = {
         "obj_read": {
@@ -2143,10 +2970,26 @@ def emit_declarative_profile(
             "size": f"0x{len(mut_plans) * OBJ_MUT_STRIDE:x}",
             "fill": 0,
         }
+    if vtable_groups:
+        buffers["vtables"] = {
+            "va": f"0x{VTABLE_BASE_VA:08x}",
+            "size": f"0x{len(vtable_groups) * VTABLE_STRIDE:x}",
+            "fill": 0,
+        }
+        buffers["member_objs"] = {
+            "va": f"0x{MEMBER_OBJ_BASE_VA:08x}",
+            "size": f"0x{len(vtable_groups) * MEMBER_OBJ_STRIDE:x}",
+            "fill": 0,
+        }
+        buffers["obj_vcall"] = {
+            "va": f"0x{OBJ_VCALL_BASE_VA:08x}",
+            "size": f"0x{len(vtable_groups) * OBJ_READ_SIZE:x}",
+            "fill": 0,
+        }
 
     stubs: dict[str, dict[str, Any]] = {}
-    for cva in sorted_callees:
-        info = callee_info[cva]
+    for cva in sorted_direct_callees:
+        info = direct_callee_info[cva]
         jmp_bytes = _build_jmp_rel32(cva, info["tramp_va"])
         tramp_bytes = _build_callee_trampoline(
             cva, info["ret_val"], info["argc"], info["stdcall_bytes"]
@@ -2161,20 +3004,42 @@ def emit_declarative_profile(
             "code_hex": tramp_bytes.hex(),
             "preserve_eax": True,
         }
+    for iva in sorted_iat_callees:
+        info = iat_callee_info[iva]
+        tramp_bytes = _build_callee_trampoline(
+            iva, info["ret_val"], info["argc"], info["stdcall_bytes"]
+        )
+        stubs[f"tramp_iat_{iva:08x}"] = {
+            "address": f"0x{info['tramp_va']:08x}",
+            "code_hex": tramp_bytes.hex(),
+            "preserve_eax": True,
+        }
+    for (gid, slot_off), info in sorted(vcall_slot_info.items()):
+        tramp_bytes = _build_callee_trampoline(
+            info["tramp_va"], info["ret_val"], info["argc"], info["stdcall_bytes"]
+        )
+        stubs[f"tramp_vcall_{gid}_{slot_off:03x}"] = {
+            "address": f"0x{info['tramp_va']:08x}",
+            "code_hex": tramp_bytes.hex(),
+            "preserve_eax": True,
+        }
 
     # Build per-scenario calls and memory writes
     # Collect which obj_read word offsets are actually read so memory_writes stays compact
     read_word_indices: set[int] = set()
-    for fn in selected:
-        for off in _collect_this_read_offsets(fn["ir"]):
-            read_word_indices.add((OBJ_READ_THIS_OFFSET + off) // 4)
+    for fidx, fn in enumerate(selected):
+        if fidx not in fn_vcall_meta and fidx not in fn_mut_idx:
+            for off in _collect_this_read_offsets(fn["ir"]):
+                read_word_indices.add((OBJ_READ_THIS_OFFSET + off) // 4)
     sorted_read_words = sorted(read_word_indices)
 
     scenarios: list[dict[str, Any]] = []
     for sc in range(num_scenarios):
         sc_globals: dict[str, int] = {"call_log_idx": 0}
         for gidx, gva in enumerate(sorted_globals):
-            sc_globals[f"g_{gva:08x}"] = scenario_global_init(sc, gidx)
+            sc_globals[f"g_{gva:08x}"] = scenario_global_init(sc, gidx, gva)
+        for iva in sorted_iat_callees:
+            sc_globals[f"iat_{iva:08x}"] = iat_callee_info[iva]["tramp_va"]
 
         mem_writes: list[dict[str, Any]] = []
         if sc != 1:
@@ -2186,6 +3051,57 @@ def emit_declarative_profile(
                         "value": scenario_read_word(sc, widx),
                     }
                 )
+        # Initialize synthetic vtables, member objects, and obj_vcall slices
+        for gid, grp in enumerate(vtable_groups):
+            vtable_va = VTABLE_BASE_VA + gid * VTABLE_STRIDE
+            member_va = MEMBER_OBJ_BASE_VA + gid * MEMBER_OBJ_STRIDE
+            obj_vcall_va = OBJ_VCALL_BASE_VA + gid * OBJ_READ_SIZE
+            mem_writes.append({"va": f"0x{member_va:08x}", "width": 4, "value": vtable_va})
+            for slot_off in sorted(grp["slot_sigs"].keys()):
+                mem_writes.append(
+                    {
+                        "va": f"0x{vtable_va + slot_off:08x}",
+                        "width": 4,
+                        "value": vcall_slot_info[(gid, slot_off)]["tramp_va"],
+                    }
+                )
+            if sc != 1:
+                for widx in sorted(grp["read_words"]):
+                    mem_writes.append(
+                        {
+                            "va": f"0x{obj_vcall_va + widx * 4:08x}",
+                            "width": 4,
+                            "value": scenario_read_word(sc, widx),
+                        }
+                    )
+            for off in sorted(grp["vptr_offsets"]):
+                mem_writes.append(
+                    {
+                        "va": f"0x{obj_vcall_va + OBJ_READ_THIS_OFFSET + off:08x}",
+                        "width": 4,
+                        "value": vtable_va,
+                    }
+                )
+            for off in sorted(grp["member_offsets"]):
+                mem_writes.append(
+                    {
+                        "va": f"0x{obj_vcall_va + OBJ_READ_THIS_OFFSET + off:08x}",
+                        "width": 4,
+                        "value": member_va,
+                    }
+                )
+        # Initialize vptr / member_obj fields in mutating vcall objects
+        for m_idx, (fidx, _moffs) in enumerate(mut_plans):
+            if fidx in fn_vcall_meta:
+                vmeta = fn_vcall_meta[fidx]
+                gid = vmeta["gid"]
+                vtable_va = VTABLE_BASE_VA + gid * VTABLE_STRIDE
+                member_va = MEMBER_OBJ_BASE_VA + gid * MEMBER_OBJ_STRIDE
+                mut_va = OBJ_MUT_BASE_VA + m_idx * OBJ_MUT_STRIDE
+                for off in vmeta["vptr_this_offs"]:
+                    mem_writes.append({"va": f"0x{mut_va + off:08x}", "width": 4, "value": vtable_va})
+                for off in vmeta["member_this_offs"]:
+                    mem_writes.append({"va": f"0x{mut_va + off:08x}", "width": 4, "value": member_va})
 
         sc_calls: list[dict[str, Any]] = []
         for fidx, fn in enumerate(selected):
@@ -2194,6 +3110,9 @@ def emit_declarative_profile(
             args_list = [scenario_arg_val(sc, fidx, a) for a in range(n_args)]
             if fidx in fn_mut_idx:
                 this_va = OBJ_MUT_BASE_VA + fn_mut_idx[fidx] * OBJ_MUT_STRIDE
+            elif fidx in fn_vcall_meta:
+                gid = fn_vcall_meta[fidx]["gid"]
+                this_va = OBJ_VCALL_BASE_VA + gid * OBJ_READ_SIZE + OBJ_READ_THIS_OFFSET
             else:
                 this_va = OBJ_READ_THIS_VA
             sc_calls.append(
@@ -2284,6 +3203,20 @@ def emit_declarative_profile(
         "        std::uint32_t arg5,",
         "        std::uint32_t arg6,",
         "        std::uint32_t arg7);",
+        "    std::uint32_t(__cdecl* invoke_vcall)(",
+        "        std::uint32_t vtable_va,",
+        "        std::uint32_t slot_offset,",
+        "        std::uint32_t this_va,",
+        "        std::uint32_t arg_count,",
+        "        std::uint32_t arg0,",
+        "        std::uint32_t arg1,",
+        "        std::uint32_t arg2,",
+        "        std::uint32_t arg3,",
+        "        std::uint32_t arg4,",
+        "        std::uint32_t arg5,",
+        "        std::uint32_t arg6,",
+        "        std::uint32_t arg7);",
+        "    std::uint32_t(__cdecl* read_vptr)(std::uint32_t obj_va);",
         "};",
         "",
         'extern "C" {',
@@ -2352,6 +3285,7 @@ def emit_declarative_profile(
                 "globals": fn_globals,
                 "mut_idx": fn_mut_idx.get(fidx),
                 "mut_offs": _ir_mutated_offsets(ir),
+                "vcall_meta": fn_vcall_meta.get(fidx),
             }
         )
 
@@ -2402,19 +3336,61 @@ def emit_declarative_profile(
         "",
         "constexpr CalleeRetEntry kCalleeRets[] = {",
     ]
-    if sorted_callees:
-        for cva in sorted_callees:
-            rv = callee_info[cva]["ret_val"]
+    if all_callee_rets:
+        for cva, rv in all_callee_rets:
             fix_lines.append(f"    {{ 0x{cva:08X}u, 0x{rv:08X}u }},")
     else:
         fix_lines.append("    { 0u, 0u },")
     fix_lines.extend(
         [
             "};",
-            f"constexpr std::size_t kCalleeRetCount = {len(sorted_callees)}u;",
+            f"constexpr std::size_t kCalleeRetCount = {len(all_callee_rets)}u;",
+            "",
+            "struct VcallSlotEntry {",
+            "    std::uint32_t vtable_va;",
+            "    std::uint32_t slot_offset;",
+            "    std::uint32_t tramp_va;",
+            "};",
+            "",
+            "constexpr VcallSlotEntry kVcallSlots[] = {",
+        ]
+    )
+    sorted_vcall_slots = sorted(
+        (info["vtable_va"], info["slot_off"], info["tramp_va"]) for info in vcall_slot_info.values()
+    )
+    if sorted_vcall_slots:
+        for vt_va, soff, tr_va in sorted_vcall_slots:
+            fix_lines.append(f"    {{ 0x{vt_va:08X}u, 0x{soff:08X}u, 0x{tr_va:08X}u }},")
+    else:
+        fix_lines.append("    { 0u, 0u, 0u },")
+    fix_lines.extend(
+        [
+            "};",
+            f"constexpr std::size_t kVcallSlotCount = {len(sorted_vcall_slots)}u;",
+            "",
+            "struct MemberObjVptrEntry {",
+            "    std::uint32_t obj_va;",
+            "    std::uint32_t vtable_va;",
+            "};",
+            "",
+            "constexpr MemberObjVptrEntry kMemberObjVptrs[] = {",
+        ]
+    )
+    if vtable_groups:
+        for gid in range(len(vtable_groups)):
+            m_va = MEMBER_OBJ_BASE_VA + gid * MEMBER_OBJ_STRIDE
+            vt_va = VTABLE_BASE_VA + gid * VTABLE_STRIDE
+            fix_lines.append(f"    {{ 0x{m_va:08X}u, 0x{vt_va:08X}u }},")
+    else:
+        fix_lines.append("    { 0u, 0u },")
+    fix_lines.extend(
+        [
+            "};",
+            f"constexpr std::size_t kMemberObjVptrCount = {len(vtable_groups)}u;",
             "",
             "struct FixtureState {",
             f"    {obj_type} obj_read;",
+            f"    {obj_type} obj_vcall[{max(len(vtable_groups), 1)}u];",
             f"    std::uint32_t obj_mut[{max(len(mut_plans), 1)}u][{mut_words}u];",
             f"    std::uint32_t globals[{max(len(sorted_globals), 1)}u];",
             f"    std::uint32_t call_log[{max_log_words}u];",
@@ -2461,6 +3437,22 @@ def emit_declarative_profile(
             "    return 0u;",
             "}",
             "",
+            "std::uint32_t __cdecl fixture_read_vptr(std::uint32_t obj_va) {",
+            "    std::size_t lo = 0u;",
+            "    std::size_t hi = kMemberObjVptrCount;",
+            "    while (lo < hi) {",
+            "        const std::size_t mid = lo + (hi - lo) / 2u;",
+            "        if (kMemberObjVptrs[mid].obj_va < obj_va) {",
+            "            lo = mid + 1u;",
+            "        } else if (kMemberObjVptrs[mid].obj_va > obj_va) {",
+            "            hi = mid;",
+            "        } else {",
+            "            return kMemberObjVptrs[mid].vtable_va;",
+            "        }",
+            "    }",
+            "    return 0u;",
+            "}",
+            "",
             "std::uint32_t __cdecl fixture_invoke_callee(",
             "    std::uint32_t callee_va,",
             "    std::uint32_t this_va,",
@@ -2488,6 +3480,30 @@ def emit_declarative_profile(
             "    return lookup_callee_ret(callee_va);",
             "}",
             "",
+            "std::uint32_t __cdecl fixture_invoke_vcall(",
+            "    std::uint32_t vtable_va,",
+            "    std::uint32_t slot_offset,",
+            "    std::uint32_t this_va,",
+            "    std::uint32_t arg_count,",
+            "    std::uint32_t arg0,",
+            "    std::uint32_t arg1,",
+            "    std::uint32_t arg2,",
+            "    std::uint32_t arg3,",
+            "    std::uint32_t arg4,",
+            "    std::uint32_t arg5,",
+            "    std::uint32_t arg6,",
+            "    std::uint32_t arg7) {",
+            "    std::uint32_t tramp_va = 0u;",
+            "    for (std::size_t i = 0u; i < kVcallSlotCount; ++i) {",
+            "        if (kVcallSlots[i].vtable_va == vtable_va && kVcallSlots[i].slot_offset == slot_offset) {",
+            "            tramp_va = kVcallSlots[i].tramp_va;",
+            "            break;",
+            "        }",
+            "    }",
+            "    return fixture_invoke_callee(",
+            "        tramp_va, this_va, arg_count, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7);",
+            "}",
+            "",
             "std::uint32_t scenario_arg(int sc, std::uint32_t fidx, std::uint32_t aidx) {",
             "    if (sc == 1) {",
             "        return (((fidx + 1u) * 0x100u + (aidx + 1u) * 0x10u) & ~1u);",
@@ -2506,7 +3522,46 @@ def emit_declarative_profile(
             "            g_state.globals[g] = 0x30020000u + static_cast<std::uint32_t>(sc) * 0x1000u + g * 0x14u;",
             "        }",
             "    }",
-            f"    const {ops_type} ops = {{ &fixture_invoke_callee }};",
+        ]
+    )
+    # Apply vcall global overrides (all scenarios)
+    for gva, (role, gid) in sorted(global_vcall_role.items()):
+        if gva in global_idx_map:
+            val = (VTABLE_BASE_VA + gid * VTABLE_STRIDE) if role == "vptr" else (MEMBER_OBJ_BASE_VA + gid * MEMBER_OBJ_STRIDE)
+            fix_lines.append(f"    g_state.globals[{global_idx_map[gva]}u] = 0x{val:08X}u;")
+    # Initialize obj_vcall slices
+    if vtable_groups:
+        fix_lines.append("    if (sc != 1) {")
+        fix_lines.append(f"        for (std::uint32_t gid = 0u; gid < {len(vtable_groups)}u; ++gid) {{")
+        fix_lines.append(f"            for (std::uint32_t w = 0u; w < {obj_words}u; ++w) {{")
+        fix_lines.append("                g_state.obj_vcall[gid].words[w] = 0x30010000u + static_cast<std::uint32_t>(sc) * 0x1000u + w * 4u;")
+        fix_lines.append("            }")
+        fix_lines.append("        }")
+        fix_lines.append("    }")
+        for gid, grp in enumerate(vtable_groups):
+            vt_va = VTABLE_BASE_VA + gid * VTABLE_STRIDE
+            m_va = MEMBER_OBJ_BASE_VA + gid * MEMBER_OBJ_STRIDE
+            for off in sorted(grp["vptr_offsets"]):
+                w = (OBJ_READ_THIS_OFFSET + off) // 4
+                fix_lines.append(f"    g_state.obj_vcall[{gid}u].words[{w}u] = 0x{vt_va:08X}u;")
+            for off in sorted(grp["member_offsets"]):
+                w = (OBJ_READ_THIS_OFFSET + off) // 4
+                fix_lines.append(f"    g_state.obj_vcall[{gid}u].words[{w}u] = 0x{m_va:08X}u;")
+    # Initialize vptr / member_obj fields in mutating vcall objects
+    for m_idx, (fidx, _moffs) in enumerate(mut_plans):
+        if fidx in fn_vcall_meta:
+            vmeta = fn_vcall_meta[fidx]
+            gid = vmeta["gid"]
+            vt_va = VTABLE_BASE_VA + gid * VTABLE_STRIDE
+            m_va = MEMBER_OBJ_BASE_VA + gid * MEMBER_OBJ_STRIDE
+            for off in vmeta["vptr_this_offs"]:
+                fix_lines.append(f"    g_state.obj_mut[{m_idx}u][{off // 4}u] = 0x{vt_va:08X}u;")
+            for off in vmeta["member_this_offs"]:
+                fix_lines.append(f"    g_state.obj_mut[{m_idx}u][{off // 4}u] = 0x{m_va:08X}u;")
+
+    fix_lines.extend(
+        [
+            f"    const {ops_type} ops = {{ &fixture_invoke_callee, &fixture_invoke_vcall, &fixture_read_vptr }};",
             f"    {obj_type}* const read_this = reinterpret_cast<{obj_type}*>(",
             f"        reinterpret_cast<std::uint8_t*>(&g_state.obj_read) + 0x{OBJ_READ_THIS_OFFSET:X}u);",
         ]
@@ -2514,17 +3569,30 @@ def emit_declarative_profile(
 
     for fidx, meta in enumerate(fn_meta):
         sym = f"win2win::recovered::{meta['sym']}"
+        vmeta = meta["vcall_meta"]
         if meta["mut_idx"] is not None:
             mi = meta["mut_idx"]
             self_ptr_e = f"reinterpret_cast<{obj_type}*>(&g_state.obj_mut[{mi}u][0u])"
             self_va_e = f"0x{OBJ_MUT_BASE_VA + mi * OBJ_MUT_STRIDE:08X}u"
+        elif vmeta is not None:
+            gid = vmeta["gid"]
+            self_ptr_e = (
+                f"reinterpret_cast<{obj_type}*>(reinterpret_cast<std::uint8_t*>(&g_state.obj_vcall[{gid}u])"
+                f" + 0x{OBJ_READ_THIS_OFFSET:X}u)"
+            )
+            self_va_e = f"0x{OBJ_VCALL_BASE_VA + gid * OBJ_READ_SIZE + OBJ_READ_THIS_OFFSET:08X}u"
         else:
             self_ptr_e = "read_this"
             self_va_e = f"0x{OBJ_READ_THIS_VA:08X}u"
 
+        member_args_set = set(vmeta["member_args"]) if vmeta is not None else set()
         call_args = [self_ptr_e, self_va_e]
         for a in range(meta["n_args"]):
-            call_args.append(f"scenario_arg(sc, {fidx}u, {a}u)")
+            if a in member_args_set and vmeta is not None:
+                m_va = MEMBER_OBJ_BASE_VA + vmeta["gid"] * MEMBER_OBJ_STRIDE
+                call_args.append(f"0x{m_va:08X}u")
+            else:
+                call_args.append(f"scenario_arg(sc, {fidx}u, {a}u)")
         for gva in meta["globals"]:
             call_args.append(f"&g_state.globals[{global_idx_map[gva]}u]")
         call_args.append("&ops")
@@ -2580,7 +3648,7 @@ def emit_declarative_profile(
         "profile_name": profile_name,
         "offset": offset,
         "function_count": len(selected),
-        "unique_callee_count": len(sorted_callees),
+        "unique_callee_count": len(sorted_direct_callees) + len(sorted_iat_callees) + len(vcall_slot_info),
         "family_counts": dict(Counter(fn["family"] for fn in selected)),
     }
 
