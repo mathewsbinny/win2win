@@ -450,36 +450,44 @@ four sharded `4arg_atexit` `ClassInfo` profiles
 1,442 `4arg_atexit` slots / 2,908 regions**), and
 [profiles/startup_bulk_ctors/profile.json](../tools/source-reconstruction/profiles/startup_bulk_ctors/profile.json)
 (**581 slots / 1,169 regions**: 511 `typeinfo_1arg_atexit` + 70
-`descriptor_quad_init`), plus two real non-initializer BFBC2 engine/Havok RTTI
+`descriptor_quad_init`), plus four real non-initializer BFBC2 engine/Havok
 profiles —
 [profiles/havok_mopp_assembler/profile.json](../tools/source-reconstruction/profiles/havok_mopp_assembler/profile.json)
-(`hkpMoppDefaultAssembler`, 5 recovered functions) and
+(`hkpMoppDefaultAssembler`, 5 recovered functions),
+[profiles/havok_core_classes/profile.json](../tools/source-reconstruction/profiles/havok_core_classes/profile.json)
+(**10 real Havok RTTI classes / 25 non-trivial methods**, including 644B
+`projectPrimitives`, 562B `findExtents`, and 130B TLS bump allocator
+`requestResources`),
 [profiles/rtti_bulk_methods/profile.json](../tools/source-reconstruction/profiles/rtti_bulk_methods/profile.json)
 from [bulk_rtti_recovery.py](../tools/source-reconstruction/bulk_rtti_recovery.py)
 (**48 unique non-initializer RTTI virtual methods across 34 distinct BFBC2
-engine/Havok RTTI classes**) — each verified across 10 fresh native Win32
-launches. `generate_checkpoint_cmake.py` now builds all **18 declarative BFBC2
-profiles (2,485 ordered slots, ~4,650+ functions)** into
-`win2win_recovered_modules.lib` under MSVC `/W4` with zero warnings.
+engine/Havok RTTI classes**), and
+[profiles/engine_bulk_leaves_0/profile.json](../tools/source-reconstruction/profiles/engine_bulk_leaves_0/profile.json)
+from [bulk_leaf_recovery.py](../tools/source-reconstruction/bulk_leaf_recovery.py)
+(**500 real non-initializer `.text` engine/game functions** out of 38,519
+scanned `call rel32` targets) — each verified across 10 fresh native Win32
+launches. `generate_checkpoint_cmake.py` now builds all **20 declarative BFBC2
+profiles (2,504 ordered slots, 5,178 functions, 82 structs, 0 unknown fields)**
+into `win2win_recovered_modules.lib` under MSVC `/W4` with zero warnings.
 
-In parallel, Stage S2 expanded `bfbc2_hybrid.dll` to **1,820 verified BFBC2
-hooks** (`imports == ['kernel32.dll']` only, all 1,820 exact 5-byte prefixes
-verified against `BFBC2Game.exe`) and proved live `CREATE_SUSPENDED` hybrid
-execution inside real `BFBC2Game.exe` across **1,783 / 1,783 live recovered C++
-functions** (`host_module_base = 0x00400000`, 1,783/1,783 fail-closed detours
-installed, **1,783/1,783 live recovered hits**, 0 fallbacks, `launcher_exit = 0`,
-`win2win.hybrid-telemetry.v1` emitted); Stage S3 proved live headless Ghidra
-12.1.4 bulk recovery (`plan_from_cfg.py --pe` → `recover_module.py`) against
-real `BFBC2Game.exe` Havok RTTI classes (`hkpMoppDefaultAssembler` 5/5 +
-`hkp3AxisSweep` 27/27, **32/32 decompiled**, `failed_count = 0`); and Stage S5
-wired `classify_widths.py --emit-layout-asserts` into
-`run_autonomous_pipeline.py` as Stage 1.5 (classifying all declarative profile
-headers with 0 unknown fields and compile-checking dual-arch
+In parallel, Stage S2 expanded `bfbc2_hybrid.dll` to **2,447 unique verified
+BFBC2 hooks** (`imports == ['kernel32.dll']` only, all 2,447 exact 5-byte
+prefixes verified against `BFBC2Game.exe`) and proved live `CREATE_SUSPENDED`
+hybrid execution inside real `BFBC2Game.exe` across **2,364 / 2,364 live
+recovered C++ functions** (`host_module_base = 0x00400000`, 2,364/2,364
+fail-closed detours installed, **2,364/2,364 live recovered hits**, 0 unhit
+hooks, 0 fallbacks, `launcher_exit = 0`, `win2win.hybrid-telemetry.v1` emitted);
+Stage S3 proved live headless Ghidra 12.1.4 bulk recovery (`plan_from_cfg.py
+--pe` → `recover_module.py`) against real `BFBC2Game.exe` Havok RTTI classes;
+and Stage S5 wired `classify_widths.py --emit-layout-asserts` into
+`run_autonomous_pipeline.py` as Stage 1.5 (classifying all 20 declarative
+profile headers with 0 unknown fields and compile-checking dual-arch
 `#if defined(_M_X64)` layout assertions under both MSVC x86 and MSVC x64) and
-expanded `verify_native_x64_profile.py` to **16 recovered BFBC2 modules**
-(including `havok_mopp_assembler` and all 4 `startup_bulk_typeinfo_4arg` shards)
-in a single native AMD64 PE32+ executable (`10/10` fresh Win64 launches,
-**6.54x–7.65x** native x64 speedup vs Win32 x86 with bit-exact checksum parity).
+expanded `verify_native_x64_profile.py` to **18 recovered BFBC2 modules**
+(including `havok_mopp_assembler`, `startup_bulk_ctors`, `rtti_bulk_methods`,
+and all 4 `startup_bulk_typeinfo_4arg` shards) in a single native AMD64 PE32+
+executable (`10/10` fresh Win64 launches, **7.59x** native x64 speedup vs Win32
+x86 with bit-exact checksum parity).
 
 In parallel, Stage S2 landed the in-process Win32 x86 hybrid detour and
 telemetry harness (`tools/source-reconstruction/hybrid_loader/`), the

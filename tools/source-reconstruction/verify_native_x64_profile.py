@@ -1,19 +1,20 @@
 """Stage S5 end-to-end native x64 compilation and 1:1 behavioral parity verifier.
 
-Widens ALL 16 recovered BFBC2 C++ profiles
+Widens ALL 18 recovered BFBC2 C++ profiles
 (`thread_handle_table`, `startup_slots_01405b6c`, `startup_slot_01405b70`,
 `startup_slots_01405b74`, `startup_slots_01405b80`, `startup_slots_01405b8c`,
 `startup_slots_01405b9c`, `startup_slots_01405bb4`, `startup_bulk_auto`,
 `startup_bulk_cs`, `startup_bulk_typeinfo`, `havok_mopp_assembler`,
 `startup_bulk_typeinfo_4arg_0`, `startup_bulk_typeinfo_4arg_1`,
-`startup_bulk_typeinfo_4arg_2`, `startup_bulk_typeinfo_4arg_3`) with
+`startup_bulk_typeinfo_4arg_2`, `startup_bulk_typeinfo_4arg_3`,
+`startup_bulk_ctors`, `rtti_bulk_methods`) with
 `widen_x64.py`, guards x86-only layout assertions and shared struct definitions
 in the staged / widened output copies (leaving Phase 1 profile sources
 untouched), lowers x86-only inline x87 asm fallbacks to `<cmath>`, compiles all
-16 widened modules together with a native Win64 parity driver into a real AMD64
+18 widened modules together with a native Win64 parity driver into a real AMD64
 PE32+ executable (`native_x64_parity.exe`), verifies the PE header with
 `pefile` (`Machine == 0x8664`, `Magic == 0x20B`), and executes N fresh native
-x64 runs verifying behavioral parity across all 16 recovered modules and real
+x64 runs verifying behavioral parity across all 18 recovered modules and real
 Win64 `InitializeCriticalSection`/`DeleteCriticalSection` and `TlsAlloc`/`TlsFree`.
 """
 
@@ -192,6 +193,22 @@ TARGET_MODULES: tuple[dict[str, Any], ...] = (
         ],
         "fixed_wire_structs": [],
     },
+    {
+        "module": "startup_bulk_ctors",
+        "sources": [
+            PROFILES_DIR / "startup_bulk_ctors" / "startup_bulk_ctors.hpp",
+            PROFILES_DIR / "startup_bulk_ctors" / "startup_bulk_ctors.cpp",
+        ],
+        "fixed_wire_structs": ["StartupBulkCtorsDescriptorQuad32"],
+    },
+    {
+        "module": "rtti_bulk_methods",
+        "sources": [
+            PROFILES_DIR / "rtti_bulk_methods" / "rtti_bulk_methods.hpp",
+            PROFILES_DIR / "rtti_bulk_methods" / "rtti_bulk_methods.cpp",
+        ],
+        "fixed_wire_structs": ["RttiBulkMethodsObject"],
+    },
 )
 
 PARITY_DRIVER_SOURCE = r"""#include <cmath>
@@ -221,6 +238,8 @@ PARITY_DRIVER_SOURCE = r"""#include <cmath>
 #include "startup_bulk_typeinfo_4arg_1.hpp"
 #include "startup_bulk_typeinfo_4arg_2.hpp"
 #include "startup_bulk_typeinfo_4arg_3.hpp"
+#include "startup_bulk_ctors.hpp"
+#include "rtti_bulk_methods.hpp"
 
 using namespace win2win::recovered;
 
@@ -1743,6 +1762,158 @@ bool check_startup_bulk_typeinfo_4arg() {
         &recovered_cleanup_ti4_01384690);
 }
 
+// ---------------------------------------------------------------------------
+// Module 17: startup_bulk_ctors (typeinfo_1arg_atexit + descriptor_quad_init)
+// ---------------------------------------------------------------------------
+
+struct BulkCtorsMock {
+    int base_ctor_calls = 0;
+};
+
+BulkCtorsMock g_bulk_ctors;
+
+void bulk_ctors_base_ctor(StartupBulkCtorsTypeInfo1ArgNode32* node, std::uint32_t info_ptr) {
+    ++g_bulk_ctors.base_ctor_calls;
+    node->info_ptr = info_ptr;
+}
+
+bool check_startup_bulk_ctors() {
+    constexpr std::uint32_t kInlineVtable = 0x0140b700u;
+    constexpr std::uint32_t kHelperVtable = 0x01411878u;
+    constexpr std::uint32_t kBaseDtorVtable = 0x0140c5f4u;
+
+    g_bulk_ctors.base_ctor_calls = 0;
+    StartupBulkCtorsOps ops{&bridge_register_atexit, &bulk_ctors_base_ctor};
+    StartupBulkCtorsTypeInfo1ArgNode32* list_head = nullptr;
+
+    StartupBulkCtorsTypeInfo1ArgNode32 inline_node{};
+    inline_node.field_10 = 0xDEADBEEFu;
+    StartupBulkCtorsTypeInfo1ArgNode24_32 helper_node{};
+    helper_node.field_10 = 0x11111111u;
+    helper_node.field_14 = 0x22222222u;
+
+    const int atexit_before = g_rt.atexit_calls;
+
+    // 1arg_inline init
+    recovered_init_typeinfo_1arg_atexit_013865d0(&inline_node, &list_head, &ops, &dummy_cleanup_a);
+    if (list_head != &inline_node ||
+        inline_node.next_registered != nullptr ||
+        inline_node.vtable != kInlineVtable ||
+        inline_node.info_ptr != 0x01bf0638u ||
+        inline_node.field_10 != 0u ||
+        g_rt.atexit_calls != atexit_before + 1 ||
+        g_rt.last_atexit_fn != &dummy_cleanup_a) {
+        return false;
+    }
+
+    // 1arg_helper init
+    recovered_init_typeinfo_1arg_atexit_01386550(&helper_node, &list_head, &ops, &dummy_cleanup_b);
+    if (list_head != reinterpret_cast<StartupBulkCtorsTypeInfo1ArgNode32*>(&helper_node) ||
+        helper_node.next_registered != &inline_node ||
+        helper_node.vtable != kHelperVtable ||
+        helper_node.info_ptr != 0x01bf05ecu ||
+        helper_node.field_10 != 0u ||
+        helper_node.field_14 != 0u ||
+        g_rt.atexit_calls != atexit_before + 2 ||
+        g_rt.last_atexit_fn != &dummy_cleanup_b) {
+        return false;
+    }
+
+    // LIFO unlinking cleanup: helper first, then inline
+    recovered_cleanup_ti1_01386610(&helper_node, &list_head);
+    if (list_head != &inline_node || helper_node.vtable != kBaseDtorVtable) {
+        return false;
+    }
+
+    recovered_cleanup_ti1_01386640(&inline_node, &list_head);
+    if (list_head != nullptr ||
+        inline_node.vtable != kBaseDtorVtable ||
+        g_bulk_ctors.base_ctor_calls != 2) {
+        return false;
+    }
+
+    // descriptor_quad_init: pure-leaf getter + 4-dword write
+    if (recovered_startup_bulk_ctors_getter_00c5b790() != 0x0148eba4u) {
+        return false;
+    }
+    StartupBulkCtorsDescriptorQuad32 quad{};
+    std::memset(&quad, 0xAA, sizeof(quad));
+    recovered_init_descriptor_quad_init_01376dd0(&quad);
+    return (quad.words[0] == 0x01480fc0u &&
+            quad.words[1] == 0x00c5b760u &&
+            quad.words[2] == 0x00c5b780u &&
+            quad.words[3] == 0x0148eba4u);
+}
+
+// ---------------------------------------------------------------------------
+// Module 18: rtti_bulk_methods (all 7 populated RTTI virtual method families)
+// ---------------------------------------------------------------------------
+
+bool check_rtti_bulk_methods() {
+    RttiBulkMethodsObject obj{};
+    std::memset(&obj, 0, sizeof(obj));
+    obj.words[1] = 0x11223344u;
+    obj.words[2] = 0x55667788u;
+    obj.words[3] = 0x99AABBCCu;
+    obj.words[6] = 0xDDEEFF01u;
+
+    // 1. return_bool_const
+    if (rtti_Kaim_CMeshAndUDGArray_v3_011b5140(&obj, 0x1234u) != 0u ||
+        rtti_Kaim_CMeshAndUDGArray_v2_011b5150(&obj, 0x5678u) != 0u) {
+        return false;
+    }
+
+    // 2. return_zero
+    if (rtti_hkp3AxisSweep_v3_00d1dd50(&obj) != 0u ||
+        rtti_hkpToiResourceMgr_v4_00d3eee0(&obj, 0x99u) != 0u) {
+        return false;
+    }
+
+    // 3. return_const_i32
+    if (rtti_hkpMoppDefaultAssembler_v3_00d375c0(&obj) != 0x0000000du ||
+        rtti_hkpMoppDefaultAssembler_v4_00d375d0(&obj) != 0x0187e3b0u ||
+        rtti_Kaim_CConstraint_v1_00efdf70(&obj) != 0x01b58c5cu ||
+        rtti_Kaim_CMpdBWorkspace_CMpdBOutputGraph_v1_011bc2a0(&obj) != 0x00000002u) {
+        return false;
+    }
+
+    // 4. return_this_field_u32
+    if (rtti_hkpMoppShapeMediator_v4_00cfb050(&obj) != 0x99AABBCCu ||
+        rtti_hkpMoppCachedShapeMediator_v4_00cfb540(&obj) != 0xDDEEFF01u ||
+        rtti_Kaim_CUdgAlts_PaddedFileAccessor_v3_011b9f80(&obj) != 0x11223344u ||
+        rtti_Kaim_CUdgAlts_v4_011ba980(&obj) != 0x55667788u) {
+        return false;
+    }
+
+    // 5. return_this_offset (exact 64-bit pointer identity)
+    const auto* expected_ptr = reinterpret_cast<const std::uint8_t*>(&obj);
+    if (rtti_Kaim_CStdArrayComp_UNeighbourCmp_A0xe38e_v0_01154380(&obj, 7u) != expected_ptr ||
+        rtti_Kaim_CArrayComp_UCMpdBOBJLNNodeSortByID_v0_011bfc00(&obj, 8u) != expected_ptr) {
+        return false;
+    }
+
+    // 6. nop_ret (must leave object state untouched)
+    const RttiBulkMethodsObject snapshot = obj;
+    rtti_Define_the_symbol_ATL_MIXED_Thank_you_v0_00535a60(&obj);
+    rtti_hkpMoppShapeMediator_v3_00cfafa0(&obj, 1u, 2u);
+    rtti_hkpContinuousSimulation_v9_00d18c30(&obj, 1u, 2u, 3u);
+    rtti_Kaim_A0xe38ef244_CMySphereConstraint_v2_00efdc80(&obj, 1u, 2u, 3u, 4u);
+    if (std::memcmp(&obj, &snapshot, sizeof(obj)) != 0) {
+        return false;
+    }
+
+    // 7. set_this_field_u32
+    rtti_Kaim_A0xe38ef244_CMySphereConstraint_v5_00efdf80(&obj, 0xCAFEBABEu);
+    if (obj.words[1] != 0xCAFEBABEu) {
+        return false;
+    }
+    rtti_Kaim_CHeuristic_v4_010591c0(&obj, 0xFACEFEEDu);
+    return (obj.words[1] == 0xFACEFEEDu &&
+            obj.words[2] == 0x55667788u &&
+            obj.words[3] == 0x99AABBCCu &&
+            obj.words[6] == 0xDDEEFF01u);
+}
+
 } // namespace
 
 int main() {
@@ -1762,10 +1933,13 @@ int main() {
     const bool ok_bulk_typeinfo = check_startup_bulk_typeinfo();
     const bool ok_havok_mopp = check_havok_mopp_assembler();
     const bool ok_bulk_ti4 = check_startup_bulk_typeinfo_4arg();
+    const bool ok_bulk_ctors = check_startup_bulk_ctors();
+    const bool ok_rtti_bulk = check_rtti_bulk_methods();
     const bool all_ok = is_64bit && ok_tht && ok_tls_atomic && ok_sincos && ok_vtable &&
                         ok_single_mgr && ok_timer && ok_atl_vec4 && ok_locks_ht &&
                         ok_type_cls && ok_pod_stream && ok_bulk_auto &&
-                        ok_bulk_cs && ok_bulk_typeinfo && ok_havok_mopp && ok_bulk_ti4;
+                        ok_bulk_cs && ok_bulk_typeinfo && ok_havok_mopp && ok_bulk_ti4 &&
+                        ok_bulk_ctors && ok_rtti_bulk;
 
     std::printf(
         "{\"is_64bit\":%s,\"thread_handle_table\":%s,\"tls_and_atomic\":%s,"
@@ -1775,6 +1949,7 @@ int main() {
         "\"type_reg_and_classinfo_01405b9c\":%s,\"pod_copies_and_stream_01405bb4\":%s,"
         "\"startup_bulk_auto\":%s,\"startup_bulk_cs\":%s,\"startup_bulk_typeinfo\":%s,"
         "\"havok_mopp_assembler\":%s,\"startup_bulk_typeinfo_4arg\":%s,"
+        "\"startup_bulk_ctors\":%s,\"rtti_bulk_methods\":%s,"
         "\"all_passed\":%s,"
         "\"win64_cs_init\":%d,\"win64_cs_delete\":%d,"
         "\"win64_tls_alloc\":%d,\"win64_tls_free\":%d}\n",
@@ -1794,6 +1969,8 @@ int main() {
         ok_bulk_typeinfo ? "true" : "false",
         ok_havok_mopp ? "true" : "false",
         ok_bulk_ti4 ? "true" : "false",
+        ok_bulk_ctors ? "true" : "false",
+        ok_rtti_bulk ? "true" : "false",
         all_ok ? "true" : "false",
         g_rt.cs_init_calls,
         g_rt.cs_delete_calls,
@@ -2372,7 +2549,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Stage S5 native x64 widening, compilation, PE32+ verification, "
-            "and multi-launch behavioral parity verifier across all 16 BFBC2 profiles."
+            "and multi-launch behavioral parity verifier across all 18 BFBC2 profiles."
         )
     )
     parser.add_argument(
