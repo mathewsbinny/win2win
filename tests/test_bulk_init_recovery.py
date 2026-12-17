@@ -775,6 +775,101 @@ class TestBulkInitRecovery(unittest.TestCase):
             profile = json.loads((out_dir / "profile.json").read_bytes())
             self.assertEqual(len(profile["ordered_slots"]), 1)
 
+    def test_emit_profile_offset_sharding_and_header_isolation(self) -> None:
+        pe_bytes, table_start, table_end = _build_synthetic_init_pe()
+        with TemporaryDirectory(prefix="w2w-bulk-offset-test-") as tmp:
+            tmp_dir = Path(tmp)
+            pe_path = tmp_dir / "synthetic.exe"
+            pe_path.write_bytes(pe_bytes)
+            census = scan_initializer_table(pe_path, table_start=table_start, table_end=table_end)
+
+            full_dir = tmp_dir / "synth_ti4_full"
+            emit_declarative_profile(
+                census,
+                out_dir=full_dir,
+                profile_name="synth_ti4_full",
+                families=["typeinfo_register"],
+                typeinfo_variant="4arg_atexit",
+            )
+            full_prof = json.loads((full_dir / "profile.json").read_bytes())
+            self.assertEqual(len(full_prof["ordered_slots"]), 2)
+
+            shard0_dir = tmp_dir / "synth_ti4_shard_0"
+            shard1_dir = tmp_dir / "synth_ti4_shard_1"
+            for idx, (sdir, off) in enumerate(((shard0_dir, 0), (shard1_dir, 1))):
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(TOOLS / "bulk_init_recovery.py"),
+                        "--pe",
+                        str(pe_path),
+                        "--table-start",
+                        hex(table_start),
+                        "--table-end",
+                        hex(table_end),
+                        "--emit-profile",
+                        str(sdir),
+                        "--family",
+                        "typeinfo_register",
+                        "--typeinfo-variant",
+                        "4arg_atexit",
+                        "--offset",
+                        str(off),
+                        "--limit",
+                        "1",
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+
+            p0 = json.loads((shard0_dir / "profile.json").read_bytes())
+            p1 = json.loads((shard1_dir / "profile.json").read_bytes())
+            self.assertEqual(len(p0["ordered_slots"]), 1)
+            self.assertEqual(len(p1["ordered_slots"]), 1)
+            self.assertEqual(
+                [s["target_va"] for s in p0["ordered_slots"]] + [s["target_va"] for s in p1["ordered_slots"]],
+                [s["target_va"] for s in full_prof["ordered_slots"]],
+            )
+
+            # Verify unique struct and helper names across shard headers.
+            hpp0 = (shard0_dir / "synth_ti4_shard_0.hpp").read_text(encoding="utf-8")
+            hpp1 = (shard1_dir / "synth_ti4_shard_1.hpp").read_text(encoding="utf-8")
+            self.assertIn("struct SynthTi4Shard0ClassInfoNode32", hpp0)
+            self.assertIn("struct SynthTi4Shard0Ops", hpp0)
+            self.assertIn("struct SynthTi4Shard1ClassInfoNode32", hpp1)
+            self.assertIn("struct SynthTi4Shard1Ops", hpp1)
+            self.assertNotIn("SynthTi4Shard1", hpp0)
+            self.assertNotIn("SynthTi4Shard0", hpp1)
+
+            # Both shards must pass PE binding and scenario emulation independently.
+            with pefile.PE(data=pe_bytes, fast_load=True) as pe:
+                for prof in (p0, p1):
+                    verify_pe_bindings(pe, prof, None)
+                    outputs = [emulate_scenario(pe, prof, sc) for sc in prof["scenarios"]]
+                    self.assertEqual(len(outputs), 3)
+
+            # Negative or out-of-range offset must fail clearly.
+            with self.assertRaises(ValueError):
+                emit_declarative_profile(
+                    census,
+                    out_dir=tmp_dir / "bad_neg",
+                    profile_name="bad_neg",
+                    families=["typeinfo_register"],
+                    typeinfo_variant="4arg_atexit",
+                    offset=-1,
+                )
+            with self.assertRaises(ValueError):
+                emit_declarative_profile(
+                    census,
+                    out_dir=tmp_dir / "bad_oob",
+                    profile_name="bad_oob",
+                    families=["typeinfo_register"],
+                    typeinfo_variant="4arg_atexit",
+                    offset=99,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

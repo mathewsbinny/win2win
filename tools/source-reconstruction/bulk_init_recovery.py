@@ -1255,8 +1255,13 @@ def _select_emittable_slots(
     families: list[str],
     limit: int | None,
     typeinfo_variant: str = "all",
+    offset: int = 0,
 ) -> list[dict[str, Any]]:
     """Select compatible auto-emittable slots for profile emission."""
+    if offset < 0:
+        raise ValueError(f"offset must be >= 0, got {offset}")
+    if limit is not None and limit < 0:
+        raise ValueError(f"limit must be >= 0, got {limit}")
     fam_set = set(families)
     explicit_atexit_only = fam_set == {"atexit_only"}
 
@@ -1352,9 +1357,11 @@ def _select_emittable_slots(
             ti4_list_head_seen = parse_int(d["list_head_va"])
         seen_targets.add(slot["target_va"])
         selected.append(slot)
-        if limit is not None and len(selected) >= limit:
-            break
 
+    if offset:
+        selected = selected[offset:]
+    if limit is not None:
+        selected = selected[:limit]
     return selected
 
 
@@ -1372,11 +1379,20 @@ def emit_declarative_profile(
     families: list[str],
     limit: int | None = None,
     typeinfo_variant: str = "all",
+    offset: int = 0,
 ) -> dict[str, Any]:
     """Emit `<profile_name>.hpp`, `<profile_name>.cpp`, `fixture_entry.cpp`, and `profile.json`."""
-    selected = _select_emittable_slots(census, families, limit, typeinfo_variant=typeinfo_variant)
+    selected = _select_emittable_slots(
+        census,
+        families,
+        limit,
+        typeinfo_variant=typeinfo_variant,
+        offset=offset,
+    )
     if not selected:
-        raise ValueError(f"no auto-emittable slots matched families={families}")
+        raise ValueError(
+            f"no auto-emittable slots matched families={families}, offset={offset}, limit={limit}"
+        )
 
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -3002,6 +3018,12 @@ def main() -> None:
         default="all",
         help="Optional sub-variant filter when emitting typeinfo_register slots",
     )
+    parser.add_argument(
+        "--offset",
+        type=int,
+        default=0,
+        help="Number of matched slots to skip before emitting (default: 0)",
+    )
     parser.add_argument("--limit", type=int, default=None, help="Maximum number of slots to emit")
     args = parser.parse_args()
 
@@ -3043,6 +3065,7 @@ def main() -> None:
             families=families,
             limit=args.limit,
             typeinfo_variant=args.typeinfo_variant,
+            offset=args.offset,
         )
         print(
             f"Emitted profile '{summary['profile_name']}' to {summary['out_dir']}: "

@@ -23,6 +23,8 @@ EXPECTED_MODULES: tuple[str, ...] = (
     "startup_slots_01405b9c",
     "startup_slots_01405bb4",
     "startup_bulk_auto",
+    "startup_bulk_cs",
+    "startup_bulk_typeinfo",
 )
 
 EXPECTED_CHECKS: tuple[str, ...] = (
@@ -38,13 +40,15 @@ EXPECTED_CHECKS: tuple[str, ...] = (
     "type_reg_and_classinfo_01405b9c",
     "pod_copies_and_stream_01405bb4",
     "startup_bulk_auto",
+    "startup_bulk_cs",
+    "startup_bulk_typeinfo",
     "all_passed",
 )
 
 
 class TestNativeX64Profile(unittest.TestCase):
     def test_end_to_end_native_x64_widening_build_and_parity(self) -> None:
-        """Widen all 9 BFBC2 startup profiles, compile AMD64 PE32+, and verify 10 launches."""
+        """Widen all 11 BFBC2 startup profiles, compile AMD64 PE32+, and verify 10 launches."""
         with tempfile.TemporaryDirectory(prefix="w2w_native_x64_test_") as tmp:
             out_dir = Path(tmp) / "out"
             proc = subprocess.run(
@@ -81,7 +85,7 @@ class TestNativeX64Profile(unittest.TestCase):
             self.assertEqual(report["launches"], 10)
             self.assertEqual(len(report["launch_results"]), 10)
             self.assertGreaterEqual(report["median_ms"], 0.0)
-            self.assertEqual(len(report["modules"]), 9)
+            self.assertEqual(len(report["modules"]), 11)
             self.assertEqual(tuple(report["modules"]), EXPECTED_MODULES)
 
             for mod_name in EXPECTED_MODULES:

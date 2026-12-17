@@ -10,7 +10,7 @@ Runs in a single unattended invocation from checked-in declarative profiles:
              both MSVC x86 (`vcvars32.bat`) and MSVC x64 (`vcvars64.bat`).
   Stage 2:   Runs automated Clang AST x64 widening (`widen_x64.py`) and native
              AMD64 PE32+ parity verification (`verify_native_x64_profile.py`)
-             across all 9 recovered Phase 1 BFBC2 modules.
+             across all 11 recovered Phase 1 BFBC2 modules.
   Stage 3:   Compiles and runs a matched Win32 x86 (`/O2`) vs widened native
              Win64 x64 (`/O2`) performance benchmark on real recovered BFBC2
              functions, verifying bit-exact checksum parity and measuring
@@ -349,62 +349,131 @@ def stage1_5_width_classification_gate(profiles: list[Path], work_dir: Path) -> 
             f"Stage 1.5 emitted layout assertion header {asserts_hpp} is missing dual-arch static_assert guards"
         )
 
-    # Stage header copies so CriticalSection32 is deduplicated across headers and
-    # x86-only static_asserts on widening structs are guarded for x64 compilation
-    # while remaining active on x86.
-    widening_structs = sorted(
-        {
-            s["name"]
-            for frep in cls_report.get("files", [])
-            for s in frep.get("structs", [])
-            if s.get("widens_on_x64")
-        }
+    # Stage header copies so any identically named structs defined across
+    # multiple profiles (e.g., CriticalSection32 or future sharded structs like
+    # TypeInfo4Node32) are deduplicated with include guards, and x86-only
+    # static_asserts on widening structs are guarded for x64 compilation while
+    # remaining active on x86.
+    struct_file_counts: dict[str, int] = {}
+    struct_layout_sigs: dict[str, set[tuple[Any, Any, Any, Any]]] = {}
+    widening_structs_set: set[str] = set()
+    for frep in cls_report.get("files", []):
+        seen_in_file: set[str] = set()
+        for s in frep.get("structs", []):
+            sname = s["name"]
+            if s.get("widens_on_x64"):
+                widening_structs_set.add(sname)
+            if sname not in seen_in_file:
+                seen_in_file.add(sname)
+                struct_file_counts[sname] = struct_file_counts.get(sname, 0) + 1
+            sig = (
+                s.get("i386_size"),
+                s.get("i386_align"),
+                s.get("amd64_size"),
+                s.get("amd64_align"),
+            )
+            struct_layout_sigs.setdefault(sname, set()).add(sig)
+
+    widening_structs = sorted(widening_structs_set)
+    duplicated_structs = sorted(
+        {name for name, cnt in struct_file_counts.items() if cnt > 1}
+        | {"CriticalSection32"}
     )
+    conflicting_structs = sorted(
+        name for name, sigs in struct_layout_sigs.items() if len(sigs) > 1
+    )
+
     include_dirs: list[Path] = [stage_dir]
     include_names: list[str] = []
+    staged_header_paths: list[Path] = []
     for hpp in headers:
         mod_dir = staged_headers_dir / hpp.parent.name
         mod_dir.mkdir(parents=True, exist_ok=True)
         dst = mod_dir / hpp.name
         shutil.copy2(hpp, dst)
-        verify_native_x64_profile.deduplicate_shared_structs_in_header(dst)
-        verify_native_x64_profile.guard_x86_static_asserts_for_staging(dst, widening_structs)
+        verify_native_x64_profile.deduplicate_shared_structs_in_header(
+            dst, duplicated_structs
+        )
+        verify_native_x64_profile.guard_x86_static_asserts_for_staging(
+            dst, widening_structs
+        )
         if mod_dir not in include_dirs:
             include_dirs.append(mod_dir)
         include_names.append(hpp.name)
+        staged_header_paths.append(dst)
 
-    check_cpp = stage_dir / "check_dual_arch_layout.cpp"
-    check_lines = [
-        "// Auto-generated Stage 1.5 dual-arch layout assertion compile-check",
-        *(f'#include "{name}"' for name in include_names),
-        f'#include "{asserts_hpp.name}"',
-        "",
-        "int w2w_stage1_5_layout_anchor() {",
-        "    return static_cast<int>(sizeof(void*));",
-        "}",
-        "",
-    ]
-    check_cpp.write_text("\n".join(check_lines), encoding="utf-8")
+    if not conflicting_structs:
+        check_cpp = stage_dir / "check_dual_arch_layout.cpp"
+        check_lines = [
+            "// Auto-generated Stage 1.5 dual-arch layout assertion compile-check",
+            *(f'#include "{name}"' for name in include_names),
+            f'#include "{asserts_hpp.name}"',
+            "",
+            "int w2w_stage1_5_layout_anchor() {",
+            "    return static_cast<int>(sizeof(void*));",
+            "}",
+            "",
+        ]
+        check_cpp.write_text("\n".join(check_lines), encoding="utf-8")
 
-    inc_flags = " ".join(f'/I"{d}"' for d in include_dirs)
-    x86_obj = stage_dir / "check_dual_arch_x86.obj"
-    x64_obj = stage_dir / "check_dual_arch_x64.obj"
+        inc_flags = " ".join(f'/I"{d}"' for d in include_dirs)
+        x86_obj = stage_dir / "check_dual_arch_x86.obj"
+        x64_obj = stage_dir / "check_dual_arch_x64.obj"
 
-    x86_cmd = f'cl /nologo /std:c++20 /W4 /c {inc_flags} "{check_cpp}" /Fo:"{x86_obj}"'
-    res_x86 = run_in_vs_env("x86", x86_cmd, stage_dir)
-    if res_x86.returncode != 0 or not x86_obj.is_file():
-        raise RuntimeError(
-            f"Stage 1.5 MSVC x86 dual-arch layout compile-check failed:\n"
-            f"{res_x86.stdout}\n{res_x86.stderr}"
-        )
+        x86_cmd = f'cl /nologo /std:c++20 /W4 /c {inc_flags} "{check_cpp}" /Fo:"{x86_obj}"'
+        res_x86 = run_in_vs_env("x86", x86_cmd, stage_dir)
+        if res_x86.returncode != 0 or not x86_obj.is_file():
+            raise RuntimeError(
+                f"Stage 1.5 MSVC x86 dual-arch layout compile-check failed:\n"
+                f"{res_x86.stdout}\n{res_x86.stderr}"
+            )
 
-    x64_cmd = f'cl /nologo /std:c++20 /W4 /c {inc_flags} "{check_cpp}" /Fo:"{x64_obj}"'
-    res_x64 = run_in_vs_env("x64", x64_cmd, stage_dir)
-    if res_x64.returncode != 0 or not x64_obj.is_file():
-        raise RuntimeError(
-            f"Stage 1.5 MSVC x64 dual-arch layout compile-check failed:\n"
-            f"{res_x64.stdout}\n{res_x64.stderr}"
-        )
+        x64_cmd = f'cl /nologo /std:c++20 /W4 /c {inc_flags} "{check_cpp}" /Fo:"{x64_obj}"'
+        res_x64 = run_in_vs_env("x64", x64_cmd, stage_dir)
+        if res_x64.returncode != 0 or not x64_obj.is_file():
+            raise RuntimeError(
+                f"Stage 1.5 MSVC x64 dual-arch layout compile-check failed:\n"
+                f"{res_x64.stdout}\n{res_x64.stderr}"
+            )
+    else:
+        # Fallback: compile-check each header in its own TU with per-file layout
+        # assertions when identically named structs have conflicting layouts.
+        import classify_widths  # noqa: E402
+
+        per_header_dir = stage_dir / "per_header_checks"
+        per_header_dir.mkdir(parents=True, exist_ok=True)
+        for idx, (frep, dst) in enumerate(
+            zip(cls_report.get("files", []), staged_header_paths)
+        ):
+            per_asserts = per_header_dir / f"asserts_{idx}_{dst.stem}.hpp"
+            per_asserts.write_text(
+                classify_widths.render_layout_asserts_header(
+                    {"schema": cls_report.get("schema"), "files": [frep]}
+                ),
+                encoding="utf-8",
+            )
+            per_cpp = per_header_dir / f"check_{idx}_{dst.stem}.cpp"
+            per_cpp.write_text(
+                "\n".join(
+                    [
+                        f'#include "{dst.name}"',
+                        f'#include "{per_asserts.name}"',
+                        "int w2w_stage1_5_layout_anchor() { return static_cast<int>(sizeof(void*)); }",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            per_inc = f'/I"{dst.parent}" /I"{per_header_dir}"'
+            for arch in ("x86", "x64"):
+                obj_path = per_header_dir / f"check_{idx}_{dst.stem}_{arch}.obj"
+                cmd = f'cl /nologo /std:c++20 /W4 /c {per_inc} "{per_cpp}" /Fo:"{obj_path}"'
+                res = run_in_vs_env(arch, cmd, per_header_dir)
+                if res.returncode != 0 or not obj_path.is_file():
+                    raise RuntimeError(
+                        f"Stage 1.5 MSVC {arch} per-header compile-check failed for {dst.name}:\n"
+                        f"{res.stdout}\n{res.stderr}"
+                    )
 
     return {
         "status": "passed",
@@ -417,6 +486,7 @@ def stage1_5_width_classification_gate(profiles: list[Path], work_dir: Path) -> 
         "function_count": summary.get("function_count", 0),
         "field_categories": field_categories,
         "unknown_fields": unknown_fields,
+        "duplicated_structs_guarded": duplicated_structs,
         "backends_used": cls_report.get("backends_used", []),
         "layout_asserts_header": str(asserts_hpp),
         "report_path": str(report_json),

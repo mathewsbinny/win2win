@@ -1,16 +1,17 @@
 """Stage S5 end-to-end native x64 compilation and 1:1 behavioral parity verifier.
 
-Widens ALL 9 recovered Phase 1 BFBC2 C++ startup profiles
+Widens ALL 11 recovered Phase 1 BFBC2 C++ startup profiles
 (`thread_handle_table`, `startup_slots_01405b6c`, `startup_slot_01405b70`,
 `startup_slots_01405b74`, `startup_slots_01405b80`, `startup_slots_01405b8c`,
-`startup_slots_01405b9c`, `startup_slots_01405bb4`, `startup_bulk_auto`) with
+`startup_slots_01405b9c`, `startup_slots_01405bb4`, `startup_bulk_auto`,
+`startup_bulk_cs`, `startup_bulk_typeinfo`) with
 `widen_x64.py`, guards x86-only layout assertions and shared struct definitions
 in the staged / widened output copies (leaving Phase 1 profile sources
 untouched), lowers x86-only inline x87 asm fallbacks to `<cmath>`, compiles all
-9 widened modules together with a native Win64 parity driver into a real AMD64
+11 widened modules together with a native Win64 parity driver into a real AMD64
 PE32+ executable (`native_x64_parity.exe`), verifies the PE header with
 `pefile` (`Machine == 0x8664`, `Magic == 0x20B`), and executes N fresh native
-x64 runs verifying behavioral parity across all 9 recovered modules and real
+x64 runs verifying behavioral parity across all 11 recovered modules and real
 Win64 `InitializeCriticalSection`/`DeleteCriticalSection` and `TlsAlloc`/`TlsFree`.
 """
 
@@ -129,6 +130,22 @@ TARGET_MODULES: tuple[dict[str, Any], ...] = (
         ],
         "fixed_wire_structs": [],
     },
+    {
+        "module": "startup_bulk_cs",
+        "sources": [
+            PROFILES_DIR / "startup_bulk_cs" / "startup_bulk_cs.hpp",
+            PROFILES_DIR / "startup_bulk_cs" / "startup_bulk_cs.cpp",
+        ],
+        "fixed_wire_structs": ["StartupBulkCsCriticalSectionStorage32"],
+    },
+    {
+        "module": "startup_bulk_typeinfo",
+        "sources": [
+            PROFILES_DIR / "startup_bulk_typeinfo" / "startup_bulk_typeinfo.hpp",
+            PROFILES_DIR / "startup_bulk_typeinfo" / "startup_bulk_typeinfo.cpp",
+        ],
+        "fixed_wire_structs": ["StartupBulkTypeinfoTypeInfoStatic12Storage32"],
+    },
 )
 
 PARITY_DRIVER_SOURCE = r"""#include <cmath>
@@ -151,6 +168,8 @@ PARITY_DRIVER_SOURCE = r"""#include <cmath>
 #include "startup_slots_01405b9c.hpp"
 #include "startup_slots_01405bb4.hpp"
 #include "startup_bulk_auto.hpp"
+#include "startup_bulk_cs.hpp"
+#include "startup_bulk_typeinfo.hpp"
 
 using namespace win2win::recovered;
 
@@ -1202,6 +1221,236 @@ bool check_startup_bulk_auto() {
             g_bulk.tls_free_calls == 2 && g_bulk.last_tls_freed == 124u);
 }
 
+// ---------------------------------------------------------------------------
+// Module 10: startup_bulk_cs (29-slot bulk CS initializers, real Win64 CS)
+// ---------------------------------------------------------------------------
+
+struct BulkCsSlot {
+    void* guest_ptr = nullptr;
+    CRITICAL_SECTION real_cs{};
+    bool active = false;
+    std::uint32_t spin_count = 0u;
+};
+
+struct BulkCsMock {
+    static constexpr int kMaxSlots = 8;
+    BulkCsSlot slots[kMaxSlots] = {};
+    int init_calls = 0;
+    int init_spin_calls = 0;
+    std::uint32_t last_spin = 0u;
+    int delete_calls = 0;
+    int free_calls = 0;
+    std::uint32_t last_freed = 0u;
+    bool lock_verified = true;
+};
+
+BulkCsMock g_bulk_cs;
+
+BulkCsSlot* bulk_cs_alloc_slot(void* cs) {
+    for (int i = 0; i < BulkCsMock::kMaxSlots; ++i) {
+        if (!g_bulk_cs.slots[i].active) {
+            g_bulk_cs.slots[i].guest_ptr = cs;
+            return &g_bulk_cs.slots[i];
+        }
+    }
+    return nullptr;
+}
+
+BulkCsSlot* bulk_cs_find_slot(void* cs) {
+    for (int i = 0; i < BulkCsMock::kMaxSlots; ++i) {
+        if (g_bulk_cs.slots[i].active && g_bulk_cs.slots[i].guest_ptr == cs) {
+            return &g_bulk_cs.slots[i];
+        }
+    }
+    return nullptr;
+}
+
+void bulk_cs_init(void* cs) {
+    BulkCsSlot* slot = bulk_cs_alloc_slot(cs);
+    if (slot == nullptr) {
+        g_bulk_cs.lock_verified = false;
+        return;
+    }
+    ::InitializeCriticalSection(&slot->real_cs);
+    ::EnterCriticalSection(&slot->real_cs);
+    ::LeaveCriticalSection(&slot->real_cs);
+    slot->active = true;
+    slot->spin_count = 0u;
+    ++g_bulk_cs.init_calls;
+}
+
+int bulk_cs_init_spin(void* cs, std::uint32_t spin_count) {
+    BulkCsSlot* slot = bulk_cs_alloc_slot(cs);
+    if (slot == nullptr) {
+        g_bulk_cs.lock_verified = false;
+        return 0;
+    }
+    const BOOL ok = ::InitializeCriticalSectionAndSpinCount(
+        &slot->real_cs, static_cast<DWORD>(spin_count));
+    if (ok == 0) {
+        g_bulk_cs.lock_verified = false;
+        return 0;
+    }
+    ::EnterCriticalSection(&slot->real_cs);
+    ::LeaveCriticalSection(&slot->real_cs);
+    slot->active = true;
+    slot->spin_count = spin_count;
+    g_bulk_cs.last_spin = spin_count;
+    ++g_bulk_cs.init_spin_calls;
+    return 1;
+}
+
+void bulk_cs_delete(void* cs) {
+    BulkCsSlot* slot = bulk_cs_find_slot(cs);
+    if (slot == nullptr) {
+        g_bulk_cs.lock_verified = false;
+        return;
+    }
+    ::DeleteCriticalSection(&slot->real_cs);
+    slot->active = false;
+    slot->guest_ptr = nullptr;
+    ++g_bulk_cs.delete_calls;
+}
+
+void bulk_cs_free(std::uint32_t ptr_val) {
+    ++g_bulk_cs.free_calls;
+    g_bulk_cs.last_freed = ptr_val;
+}
+
+bool check_startup_bulk_cs() {
+    g_bulk_cs = BulkCsMock{};
+    StartupBulkCsOps ops{};
+    ops.init_cs = &bulk_cs_init;
+    ops.init_cs_spin = &bulk_cs_init_spin;
+    ops.delete_cs = &bulk_cs_delete;
+    ops.register_atexit = &bridge_register_atexit;
+    ops.free_memory = &bulk_cs_free;
+
+    // 1. Zero-spin cs_init_atexit + simple_delete
+    StartupBulkCsCriticalSectionStorage32 cs_zero{};
+    const int atexit_before = g_rt.atexit_calls;
+    recovered_init_cs_init_atexit_0136f0d0(&cs_zero, &ops, &dummy_cleanup_a);
+    if (g_bulk_cs.init_calls != 1 || g_bulk_cs.init_spin_calls != 0 ||
+        g_rt.atexit_calls != atexit_before + 1 || g_rt.last_atexit_fn != &dummy_cleanup_a) {
+        return false;
+    }
+    recovered_cleanup_cs_013811a0(&cs_zero, &ops);
+    if (g_bulk_cs.delete_calls != 1) {
+        return false;
+    }
+
+    // 2. Non-zero spin (4000u) cs_init_atexit + simple_delete
+    StartupBulkCsCriticalSectionStorage32 cs_spin{};
+    recovered_init_cs_init_atexit_01376530(&cs_spin, &ops, &dummy_cleanup_b);
+    if (g_bulk_cs.init_spin_calls != 1 || g_bulk_cs.last_spin != 4000u ||
+        g_rt.atexit_calls != atexit_before + 2 || g_rt.last_atexit_fn != &dummy_cleanup_b) {
+        return false;
+    }
+    recovered_cleanup_cs_01383ce0(&cs_spin, &ops);
+    if (g_bulk_cs.delete_calls != 2) {
+        return false;
+    }
+
+    // 3. delete_and_free_if_ne cleanup path (equal -> skip, zero -> skip, unequal -> free)
+    StartupBulkCsCriticalSectionStorage32 cs_free_eq{};
+    const std::uint32_t cmp_val = 0x01550000u;
+    std::uint32_t ptr_eq = cmp_val;
+    recovered_init_cs_init_atexit_01372890(&cs_free_eq, &ops, &dummy_cleanup_c);
+    recovered_cleanup_cs_01382a50(&cs_free_eq, &ptr_eq, &cmp_val, &ops);
+    if (g_bulk_cs.delete_calls != 3 || g_bulk_cs.free_calls != 0) {
+        return false;
+    }
+
+    StartupBulkCsCriticalSectionStorage32 cs_free_zero{};
+    std::uint32_t ptr_zero = 0u;
+    recovered_init_cs_init_atexit_01372890(&cs_free_zero, &ops, &dummy_cleanup_c);
+    recovered_cleanup_cs_01382a50(&cs_free_zero, &ptr_zero, &cmp_val, &ops);
+    if (g_bulk_cs.delete_calls != 4 || g_bulk_cs.free_calls != 0) {
+        return false;
+    }
+
+    StartupBulkCsCriticalSectionStorage32 cs_free_ne{};
+    std::uint32_t ptr_ne = 0x12345678u;
+    recovered_init_cs_init_atexit_01372890(&cs_free_ne, &ops, &dummy_cleanup_c);
+    recovered_cleanup_cs_01382a50(&cs_free_ne, &ptr_ne, &cmp_val, &ops);
+    if (g_bulk_cs.delete_calls != 5 || g_bulk_cs.free_calls != 1 ||
+        g_bulk_cs.last_freed != 0x12345678u) {
+        return false;
+    }
+
+    for (int i = 0; i < BulkCsMock::kMaxSlots; ++i) {
+        if (g_bulk_cs.slots[i].active) {
+            return false;
+        }
+    }
+    return g_bulk_cs.lock_verified && g_bulk_cs.init_calls == 4 && g_bulk_cs.init_spin_calls == 1;
+}
+
+// ---------------------------------------------------------------------------
+// Module 11: startup_bulk_typeinfo (300-slot bulk TypeInfo 12arg_static)
+// ---------------------------------------------------------------------------
+
+bool check_typeinfo_words(
+    const StartupBulkTypeinfoTypeInfoStatic12Storage32& obj,
+    const std::uint32_t expected[12]) {
+    for (int i = 0; i < 12; ++i) {
+        if (obj.words[i] != expected[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool check_startup_bulk_typeinfo() {
+    StartupBulkTypeinfoTypeInfoStatic12Storage32 obj{};
+
+    // 1. First recovered initializer (01375b50)
+    std::memset(&obj, 0xCC, sizeof(obj));
+    recovered_init_typeinfo_register_01375b50(&obj);
+    const std::uint32_t exp_01375b50[12] = {
+        0x01454e2cu, 0x00000000u, 0x00000008u, 0x00000000u,
+        0x00000000u, 0x00000000u, 0x014542d4u, 0x00000002u,
+        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+    };
+    if (!check_typeinfo_words(obj, exp_01375b50)) {
+        return false;
+    }
+
+    // 2. Non-zero a5/a6 initializer (01376a80)
+    std::memset(&obj, 0xCC, sizeof(obj));
+    recovered_init_typeinfo_register_01376a80(&obj);
+    const std::uint32_t exp_01376a80[12] = {
+        0x01480290u, 0x00000000u, 0x00000008u, 0x00000000u,
+        0x01480220u, 0x00000002u, 0x01480248u, 0x00000003u,
+        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+    };
+    if (!check_typeinfo_words(obj, exp_01376a80)) {
+        return false;
+    }
+
+    // 3. Multi-field initializer (01376b50)
+    std::memset(&obj, 0xCC, sizeof(obj));
+    recovered_init_typeinfo_register_01376b50(&obj);
+    const std::uint32_t exp_01376b50[12] = {
+        0x01480570u, 0x00000000u, 0x00000024u, 0x00000000u,
+        0x0148051cu, 0x00000001u, 0x01516c20u, 0x00000009u,
+        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+    };
+    if (!check_typeinfo_words(obj, exp_01376b50)) {
+        return false;
+    }
+
+    // 4. Last (300th) recovered initializer (0137b7a0)
+    std::memset(&obj, 0xCC, sizeof(obj));
+    recovered_init_typeinfo_register_0137b7a0(&obj);
+    const std::uint32_t exp_0137b7a0[12] = {
+        0x01492c8cu, 0x00000000u, 0x0000000cu, 0x00000000u,
+        0x00000000u, 0x00000000u, 0x015199bcu, 0x00000002u,
+        0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+    };
+    return check_typeinfo_words(obj, exp_0137b7a0);
+}
+
 } // namespace
 
 int main() {
@@ -1217,9 +1466,12 @@ int main() {
     const bool ok_type_cls = check_type_reg_and_classinfo_01405b9c();
     const bool ok_pod_stream = check_pod_copies_and_stream_01405bb4();
     const bool ok_bulk_auto = check_startup_bulk_auto();
+    const bool ok_bulk_cs = check_startup_bulk_cs();
+    const bool ok_bulk_typeinfo = check_startup_bulk_typeinfo();
     const bool all_ok = is_64bit && ok_tht && ok_tls_atomic && ok_sincos && ok_vtable &&
                         ok_single_mgr && ok_timer && ok_atl_vec4 && ok_locks_ht &&
-                        ok_type_cls && ok_pod_stream && ok_bulk_auto;
+                        ok_type_cls && ok_pod_stream && ok_bulk_auto &&
+                        ok_bulk_cs && ok_bulk_typeinfo;
 
     std::printf(
         "{\"is_64bit\":%s,\"thread_handle_table\":%s,\"tls_and_atomic\":%s,"
@@ -1227,7 +1479,8 @@ int main() {
         "\"single_mgr_01405b6c\":%s,\"timer_calibration_01405b70\":%s,"
         "\"atl_and_vec4_01405b74\":%s,\"locks_and_hashtable_01405b8c\":%s,"
         "\"type_reg_and_classinfo_01405b9c\":%s,\"pod_copies_and_stream_01405bb4\":%s,"
-        "\"startup_bulk_auto\":%s,\"all_passed\":%s,"
+        "\"startup_bulk_auto\":%s,\"startup_bulk_cs\":%s,\"startup_bulk_typeinfo\":%s,"
+        "\"all_passed\":%s,"
         "\"win64_cs_init\":%d,\"win64_cs_delete\":%d,"
         "\"win64_tls_alloc\":%d,\"win64_tls_free\":%d}\n",
         is_64bit ? "true" : "false",
@@ -1242,6 +1495,8 @@ int main() {
         ok_type_cls ? "true" : "false",
         ok_pod_stream ? "true" : "false",
         ok_bulk_auto ? "true" : "false",
+        ok_bulk_cs ? "true" : "false",
+        ok_bulk_typeinfo ? "true" : "false",
         all_ok ? "true" : "false",
         g_rt.cs_init_calls,
         g_rt.cs_delete_calls,
@@ -1284,30 +1539,83 @@ def guard_x86_static_asserts_for_staging(
     return changes
 
 
-def deduplicate_shared_structs_in_header(hpp_path: Path) -> list[dict[str, str]]:
-    """Guard duplicated `struct CriticalSection32` definitions in widened header copies."""
-    text = hpp_path.read_text(encoding="utf-8")
-    if "WIN2WIN_RECOVERED_CRITICAL_SECTION32_DEFINED" in text:
-        return []
-    pat = re.compile(r"(struct\s+CriticalSection32\s*\{[^}]*\}\s*;)", re.DOTALL)
-    if not pat.search(text):
-        return []
-    updated = pat.sub(
-        "#ifndef WIN2WIN_RECOVERED_CRITICAL_SECTION32_DEFINED\n"
-        "#define WIN2WIN_RECOVERED_CRITICAL_SECTION32_DEFINED\n"
-        r"\1"
-        "\n#endif",
-        text,
-        count=1,
+def _struct_guard_macro(struct_name: str) -> str:
+    if struct_name == "CriticalSection32":
+        return "WIN2WIN_RECOVERED_CRITICAL_SECTION32_DEFINED"
+    sanitized = re.sub(r"[^A-Za-z0-9]+", "_", struct_name).strip("_").upper()
+    return f"WIN2WIN_RECOVERED_STRUCT_{sanitized}_DEFINED"
+
+
+def _wrap_struct_definition_with_guard(
+    text: str,
+    struct_name: str,
+    macro_name: str,
+) -> tuple[str, bool]:
+    """Wrap a brace-balanced `struct [alignas(...)] <struct_name> { ... };` in #ifndef."""
+    if macro_name in text:
+        return text, False
+    header_pat = re.compile(
+        rf"\bstruct\s+(?:alignas\s*\([^)]*\)\s+)?{re.escape(struct_name)}\s*\{{",
     )
-    hpp_path.write_text(updated, encoding="utf-8")
-    return [
-        {
-            "file": hpp_path.as_posix(),
-            "symbol": "CriticalSection32",
-            "lowering": "Guarded shared struct CriticalSection32 for multi-header x64 linkage",
-        }
-    ]
+    m = header_pat.search(text)
+    if m is None:
+        return text, False
+
+    start = m.start()
+    brace_pos = text.find("{", m.start())
+    if brace_pos == -1:
+        return text, False
+
+    depth = 0
+    end_brace = -1
+    for idx in range(brace_pos, len(text)):
+        ch = text[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end_brace = idx
+                break
+    if end_brace == -1:
+        return text, False
+
+    semi_match = re.match(r"\s*;", text[end_brace + 1 :])
+    if semi_match is None:
+        return text, False
+    end = end_brace + 1 + semi_match.end()
+
+    wrapped = (
+        f"#ifndef {macro_name}\n"
+        f"#define {macro_name}\n"
+        f"{text[start:end]}\n"
+        f"#endif"
+    )
+    return text[:start] + wrapped + text[end:], True
+
+
+def deduplicate_shared_structs_in_header(
+    hpp_path: Path,
+    struct_names: list[str] | tuple[str, ...] = ("CriticalSection32",),
+) -> list[dict[str, str]]:
+    """Guard duplicated struct definitions in widened / staged header copies."""
+    text = hpp_path.read_text(encoding="utf-8")
+    changes: list[dict[str, str]] = []
+    updated = text
+    for name in struct_names:
+        macro_name = _struct_guard_macro(name)
+        updated, changed = _wrap_struct_definition_with_guard(updated, name, macro_name)
+        if changed:
+            changes.append(
+                {
+                    "file": hpp_path.as_posix(),
+                    "symbol": name,
+                    "lowering": f"Guarded shared struct {name} for multi-header x64 linkage",
+                }
+            )
+    if changes:
+        hpp_path.write_text(updated, encoding="utf-8")
+    return changes
 
 
 def lower_x86_inline_asm_for_x64(cpp_path: Path) -> list[dict[str, str]]:
@@ -1766,7 +2074,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Stage S5 native x64 widening, compilation, PE32+ verification, "
-            "and multi-launch behavioral parity verifier across all 9 BFBC2 profiles."
+            "and multi-launch behavioral parity verifier across all 11 BFBC2 profiles."
         )
     )
     parser.add_argument(
