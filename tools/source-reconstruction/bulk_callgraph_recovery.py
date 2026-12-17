@@ -119,18 +119,21 @@ MEMBER_OBJ_STRIDE = 0x10
 OBJ_VCALL_BASE_VA = 0x30300000
 TRAMP_BASE_VA = 0x20010000
 TRAMP_STRIDE = 0x100
+STACK_TOP_VA = 0x31003F00  # Matches run_profile.py STACK_TOP (16-byte aligned)
 
-MAX_INSNS = 80
-MAX_BYTES = 320
+MAX_INSNS = 160
+MAX_BYTES = 640
 MAX_THIS_READ_OFFSET = 0xEFC
 MIN_THIS_ADJUST = -0x100
 MAX_THIS_ADJUST = 0xEFC
 MAX_MUT_OFFSET = OBJ_MUT_STRIDE - 4
 MAX_CALL_ARGS = 8
-MAX_CALLS = 16
-MAX_BRANCHES = 8
-MAX_EXEC_NODES = 64
+MAX_CALLS = 32
+MAX_BRANCHES = 12
+MAX_EXEC_NODES = 128
 MAX_FUNC_ARGS = 8
+MIN_SP_REF_OFFSET = -0x800
+MAX_SP_REF_OFFSET = 0x100
 
 REG32_NAME: dict[int, str] = {
     X86_REG_EAX: "eax",
@@ -286,6 +289,8 @@ def is_valid_value_for_emit(v: SymVal) -> bool:
         return 0 <= v.a < MAX_CALLS
     if v.kind in ("snap", "tmp"):
         return v.a >= 0
+    if v.kind == "sp_ref":
+        return MIN_SP_REF_OFFSET <= v.a <= MAX_SP_REF_OFFSET
     return False
 
 
@@ -375,6 +380,7 @@ class _SymState:
         self.snap_origins: dict[int, SymVal] = {}
         self.ptr_offsets: dict[int, tuple[SymVal, int]] = {}
         self.vptr_loads: dict[int, tuple[SymVal, SymVal]] = {}
+        self.globals_read: set[int] = set()
 
     def clone(self) -> "_SymState":
         s = _SymState()
@@ -405,6 +411,7 @@ class _SymState:
         s.snap_origins = dict(self.snap_origins)
         s.ptr_offsets = dict(self.ptr_offsets)
         s.vptr_loads = dict(self.vptr_loads)
+        s.globals_read = set(self.globals_read)
         return s
 
     def set_reg(self, rname: str, val: SymVal) -> None:
@@ -666,6 +673,7 @@ class _SymState:
         if (va & 3) + size > 4:
             return None
         w_va = va & ~3
+        self.globals_read.add(w_va)
         w = self.global_mem.get(w_va, SymVal("global", w_va, 4))
         if size == 4:
             return w
@@ -1034,6 +1042,10 @@ def _read_operand_val(
     allow_lazy_deref: bool = False,
 ) -> SymVal | None:
     if op.type == X86_OP_REG:
+        if op.reg == X86_REG_ESP:
+            if MIN_SP_REF_OFFSET <= state.sp <= MAX_SP_REF_OFFSET:
+                return SymVal("sp_ref", state.sp)
+            return None
         if op.reg in REG32_NAME and op.reg != X86_REG_ESP:
             rname = REG32_NAME[op.reg]
             val = state.regs[rname]
@@ -1236,6 +1248,7 @@ def _exec_path(
                 "has_xadd": state.has_xadd,
                 "max_arg_index": max(state.max_arg_index, (ret_imm // 4) - 1),
                 "call_count": state.call_count,
+                "globals_read": sorted(state.globals_read),
             }
 
         # --- Unconditional jump ---
@@ -1350,6 +1363,7 @@ def _exec_path(
                 "has_xadd": state.has_xadd,
                 "max_arg_index": state.max_arg_index,
                 "call_count": state.call_count,
+                "globals_read": sorted(state.globals_read),
             }
 
         # --- Conditional jump (up to branch_budget nested branches) ---
@@ -1398,6 +1412,11 @@ def _exec_path(
                 "has_xadd": state.has_xadd or taken_res.get("has_xadd", False) or fall_res.get("has_xadd", False),
                 "max_arg_index": max(state.max_arg_index, taken_res["max_arg_index"], fall_res["max_arg_index"]),
                 "call_count": max(taken_res["call_count"], fall_res["call_count"]),
+                "globals_read": sorted(
+                    state.globals_read
+                    | set(taken_res.get("globals_read", ()))
+                    | set(fall_res.get("globals_read", ()))
+                ),
             }
 
         # --- Direct or Indirect call (IAT / vcall) ---
@@ -1687,7 +1706,7 @@ def _exec_path(
                     state.cf_cond = None
                     idx += 1
                     continue
-                if delta < 0 and ((-delta) % 4) == 0 and (-delta) <= 0x400:
+                if delta < 0 and ((-delta) % 4) == 0 and (-delta) <= 0x800 and (state.sp + delta) >= MIN_SP_REF_OFFSET:
                     state.sp += delta
                     state.local_sp_floor = min(state.local_sp_floor, state.sp)
                     state.flags = None
@@ -1707,6 +1726,14 @@ def _exec_path(
                         if MIN_THIS_ADJUST <= new_off <= MAX_THIS_ADJUST:
                             state.set_reg(rname, SymVal("this", new_off))
                             state.used_this = True
+                            state.flags = None
+                            state.cf_cond = None
+                            idx += 1
+                            continue
+                    if cur.kind == "sp_ref":
+                        new_off = cur.a + imm
+                        if MIN_SP_REF_OFFSET <= new_off <= MAX_SP_REF_OFFSET:
+                            state.set_reg(rname, SymVal("sp_ref", new_off))
                             state.flags = None
                             state.cf_cond = None
                             idx += 1
@@ -1769,6 +1796,24 @@ def _exec_path(
         # --- and / or / xor ---
         if mnem in ("and", "or", "xor") and len(ops) == 2:
             dst, src = ops[0], ops[1]
+            # Aligned-stack prologue: `and esp, 0xfffffff0` / `0xfffffff8` / `0xffffffe0` / `0xffffffc0`
+            if (
+                mnem == "and"
+                and dst.type == X86_OP_REG
+                and dst.reg == X86_REG_ESP
+                and src.type == X86_OP_IMM
+                and state.regs["ebp"].kind == "sp_ref"
+            ):
+                mask = u32(src.imm)
+                if mask in (0xFFFFFFF8, 0xFFFFFFF0, 0xFFFFFFE0, 0xFFFFFFC0):
+                    new_sp = ((STACK_TOP_VA + state.sp) & mask) - STACK_TOP_VA
+                    if MIN_SP_REF_OFFSET <= new_sp <= state.sp:
+                        state.sp = new_sp
+                        state.local_sp_floor = min(state.local_sp_floor, new_sp)
+                        state.flags = None
+                        state.cf_cond = None
+                        idx += 1
+                        continue
             # xor reg, reg -> 0 (works even if reg was unknown!)
             if mnem == "xor" and dst.type == X86_OP_REG and src.type == X86_OP_REG and dst.reg == src.reg:
                 if dst.reg in REG32_NAME and dst.reg != X86_REG_ESP:
@@ -2375,7 +2420,14 @@ def _exec_path(
                 rname = REG32_NAME[dst.reg]
                 mem = src.mem
                 disp = s32(mem.disp)
-                # Fast path: [this + disp]
+                # Fast path: [esp + disp] -> sp_ref
+                if mem.index == X86_REG_INVALID and mem.base == X86_REG_ESP:
+                    new_off = state.sp + disp
+                    if MIN_SP_REF_OFFSET <= new_off <= MAX_SP_REF_OFFSET:
+                        state.set_reg(rname, SymVal("sp_ref", new_off))
+                        idx += 1
+                        continue
+                # Fast path: [this + disp] or [sp_ref + disp]
                 if mem.index == X86_REG_INVALID and mem.base in REG32_NAME and mem.base != X86_REG_ESP:
                     base_val = state.regs[REG32_NAME[mem.base]]
                     if base_val.kind == "this":
@@ -2383,6 +2435,12 @@ def _exec_path(
                         if MIN_THIS_ADJUST <= new_off <= MAX_THIS_ADJUST:
                             state.set_reg(rname, SymVal("this", new_off))
                             state.used_this = True
+                            idx += 1
+                            continue
+                    if base_val.kind == "sp_ref":
+                        new_off = base_val.a + disp
+                        if MIN_SP_REF_OFFSET <= new_off <= MAX_SP_REF_OFFSET:
+                            state.set_reg(rname, SymVal("sp_ref", new_off))
                             idx += 1
                             continue
                 # General arithmetic LEA: [base + index*scale + disp] (no ESP base!)
@@ -2967,6 +3025,8 @@ def _collect_ir_globals(ir: dict[str, Any]) -> tuple[set[int], set[int]]:
                 visit_val(st["origin"])
                 visit_val(st["val"])
 
+    for gva in ir.get("globals_read", ()):
+        reads.add(int(gva))
     if ir["kind"] == "leaf_end":
         visit_steps(ir["steps"])
         visit_val(ir["ret_val"])
@@ -3023,6 +3083,12 @@ def _cpp_expr(
         return f"snap_{a}"
     if kind == "tmp":
         return f"tmp_{a}"
+    if kind == "sp_ref":
+        if a == 0:
+            return "ops->stack_base_va()"
+        if a > 0:
+            return f"static_cast<std::uint32_t>(ops->stack_base_va() + 0x{a:X}u)"
+        return f"static_cast<std::uint32_t>(ops->stack_base_va() - 0x{-a:X}u)"
     raise ValueError(f"unexpected SymVal kind in C++ emission: {vd!r}")
 
 
@@ -4141,6 +4207,7 @@ def emit_declarative_profile(
         "    std::uint32_t(__cdecl* read_vptr)(std::uint32_t obj_va);",
         "    std::uint32_t(__cdecl* read_u32)(std::uint32_t va);",
         "    void(__cdecl* write_u32)(std::uint32_t va, std::uint32_t val);",
+        "    std::uint32_t(__cdecl* stack_base_va)();",
         "};",
         "",
         'extern "C" {',
@@ -4407,6 +4474,10 @@ def emit_declarative_profile(
             "    }",
             "}",
             "",
+            "std::uint32_t __cdecl fixture_stack_base_va() {",
+            f"    return 0x{STACK_TOP_VA:08X}u;",
+            "}",
+            "",
             "std::uint32_t __cdecl fixture_invoke_callee(",
             "    std::uint32_t callee_va,",
             "    std::uint32_t this_va,",
@@ -4542,7 +4613,7 @@ def emit_declarative_profile(
 
     fix_lines.extend(
         [
-            f"    const {ops_type} ops = {{ &fixture_invoke_callee, &fixture_invoke_vcall, &fixture_read_vptr, &fixture_read_u32, &fixture_write_u32 }};",
+            f"    const {ops_type} ops = {{ &fixture_invoke_callee, &fixture_invoke_vcall, &fixture_read_vptr, &fixture_read_u32, &fixture_write_u32, &fixture_stack_base_va }};",
             f"    {obj_type}* const read_this = reinterpret_cast<{obj_type}*>(",
             f"        reinterpret_cast<std::uint8_t*>(&g_state.obj_read) + 0x{OBJ_READ_THIS_OFFSET:X}u);",
         ]
