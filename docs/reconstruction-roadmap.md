@@ -4,7 +4,8 @@ Win2Win should recover a readable, buildable C++ source tree from a Windows
 PE32/i386 executable. The project should also be able to emit a standalone
 Win32 executable, a compatibility x64 executable, and a native x64 executable as
 the recovered program becomes portable. BFBC2 is the first target. Windows
-ARM64 is a later backend. AMD64 is the Windows x64 target.
+AMD64 is the first native 64-bit target; Linux AMD64 and ARM64 (Windows, Linux,
+and Android) are later native backend targets once native Windows x64 is proven.
 
 The original Win32 program is the reference for behavioral comparisons.
 The existing compatibility x64 backend preserves guest x86 state and layouts
@@ -176,9 +177,12 @@ boundaries and matched behavior.
   [formatter profile](../tools/source-reconstruction/native_formatter_profile/README.md)
   proves the unattended command at module scope. The full-application
   profile and executable remain open.
-- [ ] **Qualify Windows ARM64 later.** Reuse the proven shapes and verification
-  inputs. Add ARM64 ABI, layout, callback, unwind, and native fixture evidence
-  before claiming target support.
+- [ ] **Qualify Linux AMD64 and ARM64 (Windows, Linux, and Android) later.**
+  Reuse the proven Phase 2 shapes, width classifications, and verification
+  inputs. Add System V AMD64 / ARM64 ABI, layout, callback, unwind, and native
+  fixture evidence for Linux AMD64, Windows ARM64, Linux ARM64, and Android
+  ARM64 (along with OS/graphics/audio/input platform abstraction layers for
+  non-Windows targets) before claiming target support.
 
 ## Evidence required for each batch
 
