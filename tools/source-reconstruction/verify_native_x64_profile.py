@@ -1,26 +1,28 @@
 """Stage S5 end-to-end native x64 compilation and 1:1 behavioral parity verifier.
 
-Widens ALL 18 recovered BFBC2 C++ profiles
+Widens ALL 20 recovered BFBC2 C++ profiles
 (`thread_handle_table`, `startup_slots_01405b6c`, `startup_slot_01405b70`,
 `startup_slots_01405b74`, `startup_slots_01405b80`, `startup_slots_01405b8c`,
 `startup_slots_01405b9c`, `startup_slots_01405bb4`, `startup_bulk_auto`,
 `startup_bulk_cs`, `startup_bulk_typeinfo`, `havok_mopp_assembler`,
 `startup_bulk_typeinfo_4arg_0`, `startup_bulk_typeinfo_4arg_1`,
 `startup_bulk_typeinfo_4arg_2`, `startup_bulk_typeinfo_4arg_3`,
-`startup_bulk_ctors`, `rtti_bulk_methods`) with
-`widen_x64.py`, guards x86-only layout assertions and shared struct definitions
-in the staged / widened output copies (leaving Phase 1 profile sources
-untouched), lowers x86-only inline x87 asm fallbacks to `<cmath>`, compiles all
-18 widened modules together with a native Win64 parity driver into a real AMD64
-PE32+ executable (`native_x64_parity.exe`), verifies the PE header with
-`pefile` (`Machine == 0x8664`, `Magic == 0x20B`), and executes N fresh native
-x64 runs verifying behavioral parity across all 18 recovered modules and real
-Win64 `InitializeCriticalSection`/`DeleteCriticalSection` and `TlsAlloc`/`TlsFree`.
+`startup_bulk_ctors`, `rtti_bulk_methods`, `havok_core_classes`,
+`engine_bulk_leaves_0`) with `widen_x64.py`, guards x86-only layout assertions
+and shared struct definitions in the staged / widened output copies (leaving
+Phase 1 profile sources untouched), lowers x86-only inline x87 asm fallbacks
+to `<cmath>`, compiles all 20 widened modules together with a native Win64
+parity driver into a real AMD64 PE32+ executable (`native_x64_parity.exe`),
+verifies the PE header with `pefile` (`Machine == 0x8664`, `Magic == 0x20B`),
+and executes N fresh native x64 runs verifying behavioral parity across all 20
+recovered modules and real Win64
+`InitializeCriticalSection`/`DeleteCriticalSection` and `TlsAlloc`/`TlsFree`.
 """
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import re
@@ -209,6 +211,39 @@ TARGET_MODULES: tuple[dict[str, Any], ...] = (
         ],
         "fixed_wire_structs": ["RttiBulkMethodsObject"],
     },
+    {
+        "module": "havok_core_classes",
+        "sources": [
+            PROFILES_DIR / "havok_core_classes" / "havok_core_classes.hpp",
+            PROFILES_DIR / "havok_core_classes" / "havok_core_classes.cpp",
+        ],
+        "fixed_wire_structs": [
+            "HavokCoreArray32",
+            "HavokCoreBaseObject32",
+            "HavokCoreReferencedHeader32",
+            "HavokCoreBroadPhase32",
+            "HavokCoreContactMgr32",
+            "HavokCoreMoppCode32",
+            "HavokCoreMoppCostFunction32",
+            "HavokCoreMoppCodeGenerator32",
+            "HavokCoreDefaultToiResourceMgr32",
+            "HavokCoreToiResourceInfo32",
+            "HavokCoreStackAllocator32",
+            "HavokCoreConvexPieceStreamData32",
+            "HavokCoreMoppAssembler32",
+            "HavokCoreMoppCachedPrimitive32",
+            "HavokCoreMoppPrimitiveInfo32",
+            "HavokCoreMoppCachedShapeMediator32",
+        ],
+    },
+    {
+        "module": "engine_bulk_leaves_0",
+        "sources": [
+            PROFILES_DIR / "engine_bulk_leaves_0" / "engine_bulk_leaves_0.hpp",
+            PROFILES_DIR / "engine_bulk_leaves_0" / "engine_bulk_leaves_0.cpp",
+        ],
+        "fixed_wire_structs": ["EngineBulkLeaves0Object"],
+    },
 )
 
 PARITY_DRIVER_SOURCE = r"""#include <cmath>
@@ -240,6 +275,8 @@ PARITY_DRIVER_SOURCE = r"""#include <cmath>
 #include "startup_bulk_typeinfo_4arg_3.hpp"
 #include "startup_bulk_ctors.hpp"
 #include "rtti_bulk_methods.hpp"
+#include "havok_core_classes.hpp"
+#include "engine_bulk_leaves_0.hpp"
 
 using namespace win2win::recovered;
 
@@ -1914,6 +1951,338 @@ bool check_rtti_bulk_methods() {
             obj.words[6] == 0xDDEEFF01u);
 }
 
+// ---------------------------------------------------------------------------
+// Module 19: havok_core_classes (10 Havok RTTI classes / 25 methods)
+// ---------------------------------------------------------------------------
+
+struct HavokCoreMockState {
+    HavokCoreStackAllocator32* active_alloc = nullptr;
+    int overflow_calls = 0;
+    std::uint32_t last_overflow_bytes = 0u;
+    int release_base_calls = 0;
+    std::uint32_t last_release_base_va = 0u;
+
+    int dealloc_chunk_calls = 0;
+    std::uint32_t dealloc_ptrs[8] = {};
+    std::uint32_t dealloc_sizes[8] = {};
+    std::uint32_t dealloc_classes[8] = {};
+
+    int add_object_calls = 0;
+    std::uint32_t last_obj_type_va = 0u;
+    std::uint32_t last_obj_count = 0u;
+    const void* last_obj_ptr = nullptr;
+
+    int add_array_calls = 0;
+    std::uint32_t last_arr_type_va = 0u;
+    std::uint32_t last_arr_elem_size = 0u;
+    std::uint32_t last_arr_data_va = 0u;
+    std::int32_t last_arr_size = 0;
+    std::uint32_t last_arr_capacity = 0u;
+
+    int end_object_calls = 0;
+};
+
+HavokCoreMockState g_hk_core;
+
+HavokCoreStackAllocator32* hk_core_tls_get_value(std::uint32_t) {
+    return g_hk_core.active_alloc;
+}
+
+void hk_core_deallocate_chunk(
+    HavokCoreStackAllocator32*,
+    std::uint32_t ptr_va,
+    std::uint32_t num_bytes,
+    std::uint32_t mem_class) {
+    if (g_hk_core.dealloc_chunk_calls < 8) {
+        const int idx = g_hk_core.dealloc_chunk_calls;
+        g_hk_core.dealloc_ptrs[idx] = ptr_va;
+        g_hk_core.dealloc_sizes[idx] = num_bytes;
+        g_hk_core.dealloc_classes[idx] = mem_class;
+    }
+    ++g_hk_core.dealloc_chunk_calls;
+}
+
+std::uint32_t hk_core_stack_alloc_overflow(
+    HavokCoreStackAllocator32*,
+    std::uint32_t aligned_bytes) {
+    ++g_hk_core.overflow_calls;
+    g_hk_core.last_overflow_bytes = aligned_bytes;
+    return 0x30000000u;
+}
+
+void hk_core_stack_alloc_release_base(
+    HavokCoreStackAllocator32*,
+    std::uint32_t buffer_va) {
+    ++g_hk_core.release_base_calls;
+    g_hk_core.last_release_base_va = buffer_va;
+}
+
+void hk_core_collector_add_object(
+    std::uint32_t,
+    std::uint32_t type_va,
+    std::uint32_t count,
+    const void* obj) {
+    ++g_hk_core.add_object_calls;
+    g_hk_core.last_obj_type_va = type_va;
+    g_hk_core.last_obj_count = count;
+    g_hk_core.last_obj_ptr = obj;
+}
+
+void hk_core_collector_add_array(
+    std::uint32_t,
+    std::uint32_t type_va,
+    std::uint32_t elem_size,
+    std::uint32_t data_va,
+    std::int32_t size,
+    std::uint32_t capacity) {
+    ++g_hk_core.add_array_calls;
+    g_hk_core.last_arr_type_va = type_va;
+    g_hk_core.last_arr_elem_size = elem_size;
+    g_hk_core.last_arr_data_va = data_va;
+    g_hk_core.last_arr_size = size;
+    g_hk_core.last_arr_capacity = capacity;
+}
+
+void hk_core_collector_end_object(std::uint32_t) {
+    ++g_hk_core.end_object_calls;
+}
+
+bool check_havok_core_classes() {
+    g_hk_core = HavokCoreMockState{};
+
+    HavokCoreStackAllocator32 alloc{};
+    alloc.stack_base_va = 0x20000000u;
+    alloc.stack_cur_va = 0x20000000u;
+    alloc.stack_end_va = 0x20000100u;
+    g_hk_core.active_alloc = &alloc;
+
+    HavokCoreRuntimeOps ops{};
+    ops.tls_get_value = &hk_core_tls_get_value;
+    ops.deallocate_chunk = &hk_core_deallocate_chunk;
+    ops.collector_add_object = &hk_core_collector_add_object;
+    ops.collector_add_array = &hk_core_collector_add_array;
+    ops.collector_end_object = &hk_core_collector_end_object;
+    ops.stack_alloc_overflow = &hk_core_stack_alloc_overflow;
+    ops.stack_alloc_release_base = &hk_core_stack_alloc_release_base;
+
+    // 1. hkpMoppCachedShapeMediator: projectPrimitives + findExtents + splitPrimitive
+    HavokCoreMoppCachedShapeMediator32 mediator{};
+    mediator.vtable_va = kHavokCoreMoppCachedShapeMediatorVtableVa;
+    mediator.num_primitives = 3;
+
+    HavokCoreMoppCachedPrimitive32 cached[3]{};
+    cached[0].shape_key = 10u;
+    cached[0].min_max[2][0] = -3.5f;
+    cached[0].min_max[2][1] = 2.0f;
+    cached[1].shape_key = 20u;
+    cached[1].min_max[2][0] = -1.0f;
+    cached[1].min_max[2][1] = 7.25f;
+    cached[2].shape_key = 30u;
+    cached[2].min_max[2][0] = -8.0f;
+    cached[2].min_max[2][1] = 4.5f;
+
+    HavokCoreMoppPrimitiveInfo32 prims[3]{};
+    prims[0].id = 10u;
+    prims[0].cache_index = 0u;
+    prims[0].user_data = 0x111u;
+    prims[1].id = 20u;
+    prims[1].cache_index = 1u;
+    prims[1].user_data = 0x222u;
+    prims[2].id = 30u;
+    prims[2].cache_index = 2u;
+    prims[2].user_data = 0x333u;
+
+    float proj_min = 0.0f;
+    float proj_max = 0.0f;
+    recovered_hkp_mopp_cached_shape_mediator_project_primitives(
+        &mediator, cached, 0u, 2, prims, 3, &proj_min, &proj_max);
+    if (!approx_eq(proj_min, -8.0f) || !approx_eq(proj_max, 7.25f) ||
+        !approx_eq(prims[0].min_extent, -3.5f) || !approx_eq(prims[0].max_extent, 2.0f) ||
+        !approx_eq(prims[1].min_extent, -1.0f) || !approx_eq(prims[1].max_extent, 7.25f) ||
+        !approx_eq(prims[2].min_extent, -8.0f) || !approx_eq(prims[2].max_extent, 4.5f)) {
+        return false;
+    }
+
+    float ext_min = 0.0f;
+    float ext_max = 0.0f;
+    recovered_hkp_mopp_cached_shape_mediator_find_extents(
+        &mediator, cached, 0u, 2, prims, 3, &ext_min, &ext_max);
+    if (!approx_eq(ext_min, -8.0f) || !approx_eq(ext_max, 7.25f)) {
+        return false;
+    }
+
+    HavokCoreMoppPrimitiveInfo32 split_dst{};
+    const std::uint32_t split_ret = recovered_hkp_mopp_cached_shape_mediator_split_primitive(
+        &mediator, &prims[1], 0u, 0u, 0u, &split_dst);
+    if (split_ret != 0x222u ||
+        split_dst.id != 20u ||
+        split_dst.cache_index != 1u ||
+        !approx_eq(split_dst.min_extent, -1.0f) ||
+        !approx_eq(split_dst.max_extent, 7.25f) ||
+        split_dst.user_data != 0x222u) {
+        return false;
+    }
+
+    // 2. hkpDefaultToiResourceMgr: TLS bump allocation + overflow fallback + releaseResources
+    HavokCoreDefaultToiResourceMgr32 mgr{};
+    mgr.vtable_va = kHavokCoreDefaultToiResourceMgrVtableVa;
+    mgr.buffer_size = 0x48u; // aligned_bytes = (0x48 + 0x10) & ~0xF = 0x50
+
+    HavokCoreToiResourceInfo32 info1{};
+    const std::uint32_t req1 = recovered_hkp_default_toi_resource_mgr_request_resources(
+        &mgr, 0u, 0u, &info1, 5u, &ops);
+    if (req1 != 0u ||
+        info1.buffer_va != 0x20000000u ||
+        info1.buffer_size != 0x48u ||
+        info1.max_num_atoms != 1000u ||
+        info1.max_num_contacts != 1000u ||
+        info1.max_num_constraints != 1000u ||
+        info1.max_num_jacobians != 3u ||
+        info1.max_num_schemas != 4u ||
+        info1.max_num_bodies_factor != 2u ||
+        alloc.stack_cur_va != 0x20000050u ||
+        g_hk_core.overflow_calls != 0) {
+        return false;
+    }
+
+    // Overflow fallback: 0x100 -> aligned_bytes = 0x110; 0x50 + 0x110 > 0x100
+    mgr.buffer_size = 0x100u;
+    HavokCoreToiResourceInfo32 info2{};
+    const std::uint32_t req2 = recovered_hkp_default_toi_resource_mgr_request_resources(
+        &mgr, 0u, 0u, &info2, 5u, &ops);
+    if (req2 != 0u ||
+        info2.buffer_va != 0x30000000u ||
+        g_hk_core.overflow_calls != 1 ||
+        g_hk_core.last_overflow_bytes != 0x110u) {
+        return false;
+    }
+
+    // Release base allocation -> resets stack_cur_va and invokes release_base callback
+    recovered_hkp_default_toi_resource_mgr_release_resources(
+        &mgr, 0u, 0u, &info1, 5u, &ops);
+    if (alloc.stack_cur_va != 0x20000000u ||
+        g_hk_core.release_base_calls != 1 ||
+        g_hk_core.last_release_base_va != 0x20000000u) {
+        return false;
+    }
+
+    // 3. hkpConvexPieceStreamData: triple hkArray destructor (owned vs DONT_DEALLOCATE)
+    HavokCoreConvexPieceStreamData32 cpsd{};
+    cpsd.vtable_va = kHavokCoreConvexPieceStreamDataVtableVa;
+    cpsd.convex_piece_stream = {0x40001000u, 4, 8u};
+    cpsd.convex_piece_offsets = {0x40002000u, 2, 4u | kHavokCoreArrayDontDeallocateFlag};
+    cpsd.convex_piece_single_triangles = {0x40003000u, 3, 6u};
+
+    recovered_hkp_convex_piece_stream_data_dtor(&cpsd, 5u, &ops);
+    if (g_hk_core.dealloc_chunk_calls != 2 ||
+        g_hk_core.dealloc_ptrs[0] != 0x40003000u ||
+        g_hk_core.dealloc_sizes[0] != 24u ||
+        g_hk_core.dealloc_classes[0] != kHavokCoreMemClassArray ||
+        g_hk_core.dealloc_ptrs[1] != 0x40001000u ||
+        g_hk_core.dealloc_sizes[1] != 32u ||
+        g_hk_core.dealloc_classes[1] != kHavokCoreMemClassArray ||
+        cpsd.vtable_va != kHavokCoreBaseObjectVtableVa) {
+        return false;
+    }
+
+    // 4. hkpMoppCode::calcContentStatistics
+    HavokCoreMoppCode32 mopp{};
+    mopp.vtable_va = kHavokCoreMoppCodeVtableVa;
+    mopp.data = {0x50001000u, 128, 256u};
+    recovered_hkp_mopp_code_calc_stats(&mopp, 0x60000000u, &ops);
+    return (g_hk_core.add_object_calls == 1 &&
+            g_hk_core.last_obj_type_va == kHavokCoreMoppCodeStatsTypeVa &&
+            g_hk_core.last_obj_count == 1u &&
+            g_hk_core.last_obj_ptr == &mopp &&
+            g_hk_core.add_array_calls == 1 &&
+            g_hk_core.last_arr_type_va == kHavokCoreMoppCodeArrayStatsTypeVa &&
+            g_hk_core.last_arr_elem_size == 1u &&
+            g_hk_core.last_arr_data_va == 0x50001000u &&
+            g_hk_core.last_arr_size == 128 &&
+            g_hk_core.last_arr_capacity == 256u &&
+            g_hk_core.end_object_calls == 1);
+}
+
+// ---------------------------------------------------------------------------
+// Module 20: engine_bulk_leaves_0 (500 non-initializer BFBC2 engine functions)
+// ---------------------------------------------------------------------------
+
+bool check_engine_bulk_leaves_0() {
+    EngineBulkLeaves0Object obj{};
+    std::memset(&obj, 0, sizeof(obj));
+    obj.words[2u] = 0xCAFEBABEu;
+    obj.words[5u] = 41u;
+    obj.words[14u] = 0xDEADBEEFu;
+    obj.words[27u] = 0xABCDEF00u;
+    obj.words[44u] = 0x123456ABu;
+
+    // return_bool_const, return_zero, return_const_i32
+    if (bulk_leaf_0063d500(&obj) != 1u ||
+        bulk_leaf_00429300(&obj) != 0u ||
+        bulk_leaf_0052c940(&obj) != 0x00000774u) {
+        return false;
+    }
+
+    // return_this_field_u32
+    if (bulk_leaf_0040edb0(&obj) != 0xDEADBEEFu) {
+        return false;
+    }
+
+    // return_this_field_u8
+    if (bulk_leaf_00531420(&obj) != 0xABu) {
+        return false;
+    }
+
+    // return_this_offset (exact 64-bit pointer arithmetic)
+    const auto* expected_off = reinterpret_cast<const std::uint8_t*>(&obj) + 48u;
+    if (bulk_leaf_00409fd0(&obj) != expected_off) {
+        return false;
+    }
+
+    // return_arg0_field_u32
+    if (bulk_leaf_004294a0(&obj) != 0xCAFEBABEu) {
+        return false;
+    }
+
+    // return_global_u32
+    const std::uint32_t global_slot = 0x55AA33CCu;
+    if (bulk_leaf_0040a4a0(&global_slot) != 0x55AA33CCu) {
+        return false;
+    }
+
+    // nop_ret leaves state untouched
+    const EngineBulkLeaves0Object snapshot = obj;
+    bulk_leaf_0042ad30(&obj);
+    if (std::memcmp(&obj, &snapshot, sizeof(obj)) != 0) {
+        return false;
+    }
+
+    // set_this_field_u32
+    bulk_leaf_00531c20(&obj, 0x87654321u);
+    if (obj.words[782u] != 0x87654321u) {
+        return false;
+    }
+
+    // set_this_field_const_u32
+    bulk_leaf_0040d150(&obj);
+    if (obj.words[0u] != 0x0140a030u) {
+        return false;
+    }
+
+    // set_this_field_const_u8
+    bulk_leaf_00531440(&obj);
+    if (obj.words[27u] != 0xABCDEF01u) {
+        return false;
+    }
+
+    // inc_dec_this_field_u32
+    bulk_leaf_00c571b0(&obj);
+    return (obj.words[5u] == 42u &&
+            obj.words[0u] == 0x0140a030u &&
+            obj.words[14u] == 0xDEADBEEFu &&
+            obj.words[782u] == 0x87654321u);
+}
+
 } // namespace
 
 int main() {
@@ -1935,11 +2304,13 @@ int main() {
     const bool ok_bulk_ti4 = check_startup_bulk_typeinfo_4arg();
     const bool ok_bulk_ctors = check_startup_bulk_ctors();
     const bool ok_rtti_bulk = check_rtti_bulk_methods();
+    const bool ok_havok_core = check_havok_core_classes();
+    const bool ok_engine_leaves = check_engine_bulk_leaves_0();
     const bool all_ok = is_64bit && ok_tht && ok_tls_atomic && ok_sincos && ok_vtable &&
                         ok_single_mgr && ok_timer && ok_atl_vec4 && ok_locks_ht &&
                         ok_type_cls && ok_pod_stream && ok_bulk_auto &&
                         ok_bulk_cs && ok_bulk_typeinfo && ok_havok_mopp && ok_bulk_ti4 &&
-                        ok_bulk_ctors && ok_rtti_bulk;
+                        ok_bulk_ctors && ok_rtti_bulk && ok_havok_core && ok_engine_leaves;
 
     std::printf(
         "{\"is_64bit\":%s,\"thread_handle_table\":%s,\"tls_and_atomic\":%s,"
@@ -1950,6 +2321,7 @@ int main() {
         "\"startup_bulk_auto\":%s,\"startup_bulk_cs\":%s,\"startup_bulk_typeinfo\":%s,"
         "\"havok_mopp_assembler\":%s,\"startup_bulk_typeinfo_4arg\":%s,"
         "\"startup_bulk_ctors\":%s,\"rtti_bulk_methods\":%s,"
+        "\"havok_core_classes\":%s,\"engine_bulk_leaves_0\":%s,"
         "\"all_passed\":%s,"
         "\"win64_cs_init\":%d,\"win64_cs_delete\":%d,"
         "\"win64_tls_alloc\":%d,\"win64_tls_free\":%d}\n",
@@ -1971,6 +2343,8 @@ int main() {
         ok_bulk_ti4 ? "true" : "false",
         ok_bulk_ctors ? "true" : "false",
         ok_rtti_bulk ? "true" : "false",
+        ok_havok_core ? "true" : "false",
+        ok_engine_leaves ? "true" : "false",
         all_ok ? "true" : "false",
         g_rt.cs_init_calls,
         g_rt.cs_delete_calls,
@@ -2303,7 +2677,7 @@ def compile_native_x64_exe(
         cmd.append(f"/Fe{out_exe}")
         cmd.extend(["/link", "kernel32.lib"])
     elif compiler_kind == "clang++":
-        cmd = [
+        base_flags = [
             str(compiler_path),
             "--target=x86_64-pc-windows-msvc",
             "-std=c++17",
@@ -2312,9 +2686,47 @@ def compile_native_x64_exe(
             "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
         ]
         for inc in include_dirs:
-            cmd.extend(["-I", str(inc)])
-        cmd.extend(str(s) for s in sources)
-        cmd.extend(["-o", str(out_exe), "-lkernel32"])
+            base_flags.extend(["-I", str(inc)])
+
+        compile_jobs: list[tuple[Path, Path, list[str]]] = []
+        obj_files: list[Path] = []
+        for idx, src in enumerate(sources):
+            obj_path = obj_dir / f"{idx:02d}_{src.stem}.obj"
+            obj_files.append(obj_path)
+            compile_jobs.append(
+                (src, obj_path, [*base_flags, "-c", str(src), "-o", str(obj_path)])
+            )
+
+        def _compile_one(job: tuple[Path, Path, list[str]]) -> None:
+            src, obj_path, c_cmd = job
+            c_proc = subprocess.run(
+                c_cmd,
+                env=build_env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+            if c_proc.returncode != 0 or not obj_path.is_file():
+                raise RuntimeError(
+                    f"Native x64 object compilation failed for {src.name} (rc={c_proc.returncode}) with clang++:\n"
+                    f"CMD: {' '.join(c_cmd)}\nSTDOUT:\n{c_proc.stdout}\nSTDERR:\n{c_proc.stderr}"
+                )
+
+        max_workers = max(1, min(8, os.cpu_count() or 4, len(compile_jobs)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [pool.submit(_compile_one, job) for job in compile_jobs]
+            for fut in futures:
+                fut.result()
+
+        cmd = [
+            str(compiler_path),
+            "--target=x86_64-pc-windows-msvc",
+            *(str(o) for o in obj_files),
+            "-o",
+            str(out_exe),
+            "-lkernel32",
+        ]
     else:
         raise ValueError(f"Unsupported compiler kind: {compiler_kind}")
 
@@ -2549,7 +2961,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Stage S5 native x64 widening, compilation, PE32+ verification, "
-            "and multi-launch behavioral parity verifier across all 18 BFBC2 profiles."
+            "and multi-launch behavioral parity verifier across all 20 BFBC2 profiles."
         )
     )
     parser.add_argument(

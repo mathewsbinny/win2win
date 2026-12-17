@@ -32,6 +32,8 @@ EXPECTED_MODULES: tuple[str, ...] = (
     "startup_bulk_typeinfo_4arg_3",
     "startup_bulk_ctors",
     "rtti_bulk_methods",
+    "havok_core_classes",
+    "engine_bulk_leaves_0",
 )
 
 EXPECTED_CHECKS: tuple[str, ...] = (
@@ -53,13 +55,15 @@ EXPECTED_CHECKS: tuple[str, ...] = (
     "startup_bulk_typeinfo_4arg",
     "startup_bulk_ctors",
     "rtti_bulk_methods",
+    "havok_core_classes",
+    "engine_bulk_leaves_0",
     "all_passed",
 )
 
 
 class TestNativeX64Profile(unittest.TestCase):
     def test_end_to_end_native_x64_widening_build_and_parity(self) -> None:
-        """Widen all 18 BFBC2 profiles, compile AMD64 PE32+, and verify 10 launches."""
+        """Widen all 20 BFBC2 profiles, compile AMD64 PE32+, and verify 10 launches."""
         with tempfile.TemporaryDirectory(prefix="w2w_native_x64_test_") as tmp:
             out_dir = Path(tmp) / "out"
             proc = subprocess.run(
@@ -96,7 +100,7 @@ class TestNativeX64Profile(unittest.TestCase):
             self.assertEqual(report["launches"], 10)
             self.assertEqual(len(report["launch_results"]), 10)
             self.assertGreaterEqual(report["median_ms"], 0.0)
-            self.assertEqual(len(report["modules"]), 18)
+            self.assertEqual(len(report["modules"]), 20)
             self.assertEqual(tuple(report["modules"]), EXPECTED_MODULES)
 
             for mod_name in EXPECTED_MODULES:
