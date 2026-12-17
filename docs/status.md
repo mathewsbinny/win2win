@@ -450,7 +450,7 @@ four sharded `4arg_atexit` `ClassInfo` profiles
 1,442 `4arg_atexit` slots / 2,908 regions**), and
 [profiles/startup_bulk_ctors/profile.json](../tools/source-reconstruction/profiles/startup_bulk_ctors/profile.json)
 (**581 slots / 1,169 regions**: 511 `typeinfo_1arg_atexit` + 70
-`descriptor_quad_init`), plus thirty-one real non-initializer BFBC2 engine/Frostbite/Havok/Kaim profiles —
+`descriptor_quad_init`), plus thirty-six real non-initializer BFBC2 engine/Frostbite/Havok/Kaim profiles —
 [profiles/havok_mopp_assembler/profile.json](../tools/source-reconstruction/profiles/havok_mopp_assembler/profile.json)
 (`hkpMoppDefaultAssembler`, 5 recovered functions),
 [profiles/havok_core_classes/profile.json](../tools/source-reconstruction/profiles/havok_core_classes/profile.json)
@@ -494,6 +494,12 @@ Persistence/Settings functions**),
 (**58 core Frostbite World, Draw-Call Sorting, DX10/11 Shader State Hashing,
 Particles/FX, Terrain Quadtree, Destruction Mask & Undergrowth Atomic
 functions**),
+[profiles/frostbite_ai_and_pathfinding/profile.json](../tools/source-reconstruction/profiles/frostbite_ai_and_pathfinding/profile.json)
+(**60 core Frostbite AI & Kynapse/Kaim Pathfinding, NavMesh, Squad/Behavior
+Tree, Perception, A* Search & Steering functions**),
+[profiles/frostbite_weapons_and_vehicles/profile.json](../tools/source-reconstruction/profiles/frostbite_weapons_and_vehicles/profile.json)
+(**60 core Frostbite Weapons, Recoil/Spread/Overheat, Vehicles/Chassis/Turrets,
+Camera/FOV & Kit/Loadout/Scoring functions**),
 [profiles/rtti_bulk_methods/profile.json](../tools/source-reconstruction/profiles/rtti_bulk_methods/profile.json)
 from [bulk_rtti_recovery.py](../tools/source-reconstruction/bulk_rtti_recovery.py)
 (**48 unique non-initializer RTTI virtual methods across 34 distinct BFBC2
@@ -502,30 +508,30 @@ engine/Havok RTTI classes**), seven disjoint leaf shards
 [bulk_leaf_recovery.py](../tools/source-reconstruction/bulk_leaf_recovery.py)
 (**3,480 distinct non-initializer `.text` engine/game functions** across 79
 MSVC 8.0 families out of 38,519 scanned `call rel32` targets, 0 overlap), and
-eleven disjoint non-leaf call-graph shards
-(`profiles/engine_bulk_callgraph_{0..10}/profile.json`) from
+fourteen disjoint non-leaf call-graph shards
+(`profiles/engine_bulk_callgraph_{0..13}/profile.json`) from
 [bulk_callgraph_recovery.py](../tools/source-reconstruction/bulk_callgraph_recovery.py)
-(**5,500 real non-leaf BFBC2 call-graph/ptr-deref/vcall/IAT/atomic-refcount/stack-frame
-functions** across 25 families, with 1,697+ additional non-leaf functions
-already unlocked for Wave 10, 0 overlap) — each verified across 10 fresh native
-Win32 launches. `generate_checkpoint_cmake.py` now builds all **47 declarative
-BFBC2 profiles (2,530 ordered slots, 14,106 verified functions = 14.34% of
-BFBC2's 98,358 indexed functions, 458 structs, 0 unknown fields)** into
+(**7,000 real non-leaf BFBC2 call-graph/ptr-deref/ptr2-deref/vcall/IAT/atomic-refcount/loop-call
+functions** across 27 families, with 1,662+ additional non-leaf functions
+already unlocked for Wave 11, 0 overlap) — each verified across 10 fresh native
+Win32 launches. `generate_checkpoint_cmake.py` now builds all **52 declarative
+BFBC2 profiles (2,530 ordered slots, 15,726 verified functions = 15.99% of
+BFBC2's 98,358 indexed functions, 560 structs, 0 unknown fields)** into
 `win2win_recovered_modules.lib` under MSVC `/W4` with zero warnings.
 
-In parallel, Stage S2 expanded `bfbc2_hybrid.dll` to **10,255 unique verified
-BFBC2 hooks** (`imports == ['kernel32.dll']` only, all 10,255 exact 5-byte
-prefixes verified against `BFBC2Game.exe`, `kMaxHooks = 16384`, 0 overlaps, 0
+In parallel, Stage S2 expanded `bfbc2_hybrid.dll` to **11,874 unique verified
+BFBC2 hooks** (`imports == ['kernel32.dll']` only, all 11,874 exact 5-byte
+prefixes verified against `BFBC2Game.exe`, `kMaxHooks = 32768`, 0 overlaps, 0
 unpadded `<5`-byte hooks) and proved live `CREATE_SUSPENDED` hybrid execution
-inside real `BFBC2Game.exe` across **8,298 simultaneous installed detours**
+inside real `BFBC2Game.exe` across **8,898 simultaneous installed detours**
 (`host_module_base = 0x00400000`, 0 crashes, 0 fallbacks, `launcher_exit = 0`),
-including **104+ unique non-leaf call-graph functions firing live** alongside
-`vfs_*` Win32 File I/O & `EA::Thread`, Frostbite 3D math, `StringBuilder`, and
-`engine_bulk_leaves_0..6` (`win2win.hybrid-telemetry.v1` emitted); Stage S5
-keeps its **29-module** native AMD64 PE32+ regression shield and Frostbite 3D
-math benchmark (**1.57x** native x64 speedup on `frostbite_math_and_io`,
-**6.06x** overall) green in CI while engineering focus stays 100% on Phase 1
-x86 source coverage.
+including **148+ unique non-leaf call-graph functions firing live** (44 new
+`cg8`/`cg9` hooks firing 115 times live) alongside `vfs_*` Win32 File I/O &
+`EA::Thread`, Frostbite 3D math, `StringBuilder`, and `engine_bulk_leaves_0..6`
+(`win2win.hybrid-telemetry.v1` emitted); Stage S5 keeps its **29-module** native
+AMD64 PE32+ regression shield and Frostbite 3D math benchmark (**1.57x** native
+x64 speedup on `frostbite_math_and_io`, **6.06x** overall) green in CI while
+engineering focus stays 100% on Phase 1 x86 source coverage.
 
 In parallel, Stage S2 landed the in-process Win32 x86 hybrid detour and
 telemetry harness (`tools/source-reconstruction/hybrid_loader/`), the
