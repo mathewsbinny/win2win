@@ -13,10 +13,36 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOL_DIR = REPO_ROOT / "tools" / "source-reconstruction"
 VERIFIER_SCRIPT = TOOL_DIR / "verify_native_x64_profile.py"
 
+EXPECTED_MODULES: tuple[str, ...] = (
+    "thread_handle_table",
+    "startup_slots_01405b6c",
+    "startup_slot_01405b70",
+    "startup_slots_01405b74",
+    "startup_slots_01405b80",
+    "startup_slots_01405b8c",
+    "startup_slots_01405b9c",
+    "startup_slots_01405bb4",
+)
+
+EXPECTED_CHECKS: tuple[str, ...] = (
+    "is_64bit",
+    "thread_handle_table",
+    "tls_and_atomic",
+    "sincos_table",
+    "vtable_reset",
+    "single_mgr_01405b6c",
+    "timer_calibration_01405b70",
+    "atl_and_vec4_01405b74",
+    "locks_and_hashtable_01405b8c",
+    "type_reg_and_classinfo_01405b9c",
+    "pod_copies_and_stream_01405bb4",
+    "all_passed",
+)
+
 
 class TestNativeX64Profile(unittest.TestCase):
     def test_end_to_end_native_x64_widening_build_and_parity(self) -> None:
-        """Widen Phase 1 BFBC2 sources, compile native AMD64 PE32+, and verify 10 launches."""
+        """Widen all 8 BFBC2 startup profiles, compile AMD64 PE32+, and verify 10 launches."""
         with tempfile.TemporaryDirectory(prefix="w2w_native_x64_test_") as tmp:
             out_dir = Path(tmp) / "out"
             proc = subprocess.run(
@@ -32,7 +58,7 @@ class TestNativeX64Profile(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=180,
+                timeout=240,
             )
             diag = f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
             self.assertEqual(proc.returncode, 0, msg=diag)
@@ -53,22 +79,23 @@ class TestNativeX64Profile(unittest.TestCase):
             self.assertEqual(report["launches"], 10)
             self.assertEqual(len(report["launch_results"]), 10)
             self.assertGreaterEqual(report["median_ms"], 0.0)
+            self.assertEqual(tuple(report["modules"]), EXPECTED_MODULES)
 
-            for mod_name in ("thread_handle_table", "startup_slots_01405b80"):
+            for mod_name in EXPECTED_MODULES:
                 self.assertIn(mod_name, report["widening_reports"])
-                self.assertEqual(report["widening_reports"][mod_name]["status"], "passed")
+                self.assertEqual(
+                    report["widening_reports"][mod_name]["status"],
+                    "passed",
+                    msg=f"Module {mod_name} failed widening",
+                )
 
             for lr in report["launch_results"]:
                 self.assertTrue(lr["passed"], msg=str(lr))
                 self.assertEqual(lr["returncode"], 0)
                 checks = lr["checks"]
                 self.assertIsNotNone(checks)
-                self.assertTrue(checks["is_64bit"])
-                self.assertTrue(checks["thread_handle_table"])
-                self.assertTrue(checks["tls_and_atomic"])
-                self.assertTrue(checks["sincos_table"])
-                self.assertTrue(checks["vtable_reset"])
-                self.assertTrue(checks["all_passed"])
+                for key in EXPECTED_CHECKS:
+                    self.assertTrue(checks.get(key), msg=f"Check '{key}' failed: {checks}")
                 self.assertEqual(checks["win64_cs_init"], 1)
                 self.assertEqual(checks["win64_cs_delete"], 1)
                 self.assertEqual(checks["win64_tls_alloc"], 1)

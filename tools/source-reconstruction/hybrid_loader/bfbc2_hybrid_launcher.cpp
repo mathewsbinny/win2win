@@ -2,6 +2,7 @@
 #include <windows.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 // Stage S2 Win32 x86 CREATE_SUSPENDED launcher for in-process hybrid execution.
@@ -103,7 +104,18 @@ int main(int argc, char** argv) {
         return 10;
     }
 
-    const DWORD run_wait = WaitForSingleObject(pi.hProcess, 30000u);
+    DWORD timeout_ms = 30000u;
+    char timeout_buf[32]{};
+    const DWORD timeout_len = GetEnvironmentVariableA(
+        "WIN2WIN_HYBRID_TIMEOUT_MS", timeout_buf, static_cast<DWORD>(sizeof(timeout_buf)));
+    if (timeout_len > 0u && timeout_len < sizeof(timeout_buf)) {
+        const unsigned long parsed = std::strtoul(timeout_buf, nullptr, 10);
+        if (parsed > 0ul) {
+            timeout_ms = static_cast<DWORD>(parsed);
+        }
+    }
+
+    const DWORD run_wait = WaitForSingleObject(pi.hProcess, timeout_ms);
     DWORD exit_code = 11u;
     if (run_wait == WAIT_OBJECT_0) {
         GetExitCodeProcess(pi.hProcess, &exit_code);

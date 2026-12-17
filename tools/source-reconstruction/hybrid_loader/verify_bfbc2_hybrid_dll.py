@@ -126,6 +126,11 @@ def verify_dll_pe(dll_path: Path) -> list[str]:
                 if any(dll_name.startswith(prefix) for prefix in DYNAMIC_CRT_PREFIXES):
                     raise ValueError(f"bfbc2_hybrid.dll has dynamic CRT import: {dll_name}")
 
+        if imported_dlls != ["kernel32.dll"]:
+            raise ValueError(
+                f"bfbc2_hybrid.dll must import ONLY kernel32.dll (/MT-isolated), got {imported_dlls}"
+            )
+
         exported_names: set[str] = set()
         if hasattr(pe, "DIRECTORY_ENTRY_EXPORT"):
             for sym in pe.DIRECTORY_ENTRY_EXPORT.symbols:
@@ -188,8 +193,10 @@ def main() -> None:
     if manifest.get("schema") != "win2win.hybrid-hook-manifest.v1":
         raise ValueError(f"unexpected manifest schema: {manifest.get('schema')}")
     expected_hook_count = len(manifest["hooks"])
-    if expected_hook_count <= 0:
-        raise ValueError("bfbc2_hooks.json has no hooks")
+    if expected_hook_count < 20:
+        raise ValueError(
+            f"bfbc2_hooks.json must contain at least 20 verified hooks, got {expected_hook_count}"
+        )
 
     if args.image is not None:
         verify_manifest_against_image(manifest, args.image.resolve())
@@ -203,13 +210,23 @@ def main() -> None:
         f"/I{HERE}",
         f"/I{RECON_ROOT / 'profiles' / 'thread_handle_table'}",
         f"/I{RECON_ROOT / 'profiles' / 'startup_slots_01405b6c'}",
+        f"/I{RECON_ROOT / 'profiles' / 'startup_slot_01405b70'}",
         f"/I{RECON_ROOT / 'profiles' / 'startup_slots_01405b74'}",
+        f"/I{RECON_ROOT / 'profiles' / 'startup_slots_01405b80'}",
+        f"/I{RECON_ROOT / 'profiles' / 'startup_slots_01405b8c'}",
+        f"/I{RECON_ROOT / 'profiles' / 'startup_slots_01405b9c'}",
+        f"/I{RECON_ROOT / 'profiles' / 'startup_slots_01405bb4'}",
         f"/I{RECON_ROOT / 'fixtures' / 'resource_object'}",
         HERE / "hybrid_detour.cpp",
         HERE / "bfbc2_hybrid_dll.cpp",
         RECON_ROOT / "profiles" / "thread_handle_table" / "thread_handle_table.cpp",
         RECON_ROOT / "profiles" / "startup_slots_01405b6c" / "single_mgr.cpp",
+        RECON_ROOT / "profiles" / "startup_slot_01405b70" / "timer_calibration.cpp",
         RECON_ROOT / "profiles" / "startup_slots_01405b74" / "startup_slots_01405b74.cpp",
+        RECON_ROOT / "profiles" / "startup_slots_01405b80" / "startup_slots_01405b80.cpp",
+        RECON_ROOT / "profiles" / "startup_slots_01405b8c" / "startup_slots_01405b8c.cpp",
+        RECON_ROOT / "profiles" / "startup_slots_01405b9c" / "startup_slots_01405b9c.cpp",
+        RECON_ROOT / "profiles" / "startup_slots_01405bb4" / "startup_slots_01405bb4.cpp",
         RECON_ROOT / "fixtures" / "resource_object" / "resource_object.cpp",
         f"/Fe{dll_path}",
         "/link",

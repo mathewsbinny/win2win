@@ -133,6 +133,10 @@ jobs:
         run: python -B tests/test_recover_module.py -v
       - name: Verify Stage S3 CFG+RTTI bulk module planner
         run: python -B tests/test_plan_from_cfg.py -v
+      - name: Verify Stage S3 bulk C++ initializer classifier and auto-emitter
+        run: python -B tests/test_bulk_init_recovery.py -v
+      - name: Verify Stage S5 Phase 2 value-width and layout classifier
+        run: python -B tests/test_classify_widths.py -v
       - name: Verify Stage S5 Clang x64 widening contracts
         run: python -B tests/test_widen_x64.py -v
       - name: Verify persisted Win32 replay

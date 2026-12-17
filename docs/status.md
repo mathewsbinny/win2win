@@ -435,7 +435,27 @@ recovers and verifies slots `0x01405bb4`–`0x01405bd0` (28 functions across 8
 slots), each matching three scenarios across ten fresh native Win32 launches.
 The ordered BFBC2 C++ initializer prefix is now **100% unbroken from
 `0x01405b58` through `0x01405bd0`** (31 consecutive slots across 8 declarative
-profiles).
+profiles), plus an auto-generated bulk initializer profile
+[profiles/startup_bulk_auto/profile.json](../tools/source-reconstruction/profiles/startup_bulk_auto/profile.json)
+from [bulk_init_recovery.py](../tools/source-reconstruction/bulk_init_recovery.py)
+(**52 additional verified BFBC2 initializer slots / 69 code regions**, matched
+across 10 fresh native Win32 launches; full census classifies **2,471 / 2,811
+(87.9%)** of all remaining BFBC2 initializer slots). `generate_checkpoint_cmake.py`
+now builds all **9 declarative BFBC2 profiles (81 ordered slots)** into
+`win2win_recovered_modules.lib` under MSVC `/W4` with zero warnings.
+
+In parallel, Stage S2 expanded `bfbc2_hybrid.dll` to **38 verified BFBC2 hooks**
+(`imports == ['kernel32.dll']` only, all 38 exact 5-byte prefixes verified
+against `BFBC2Game.exe`) and completed the **first bounded live `CREATE_SUSPENDED`
+hybrid execution inside real `BFBC2Game.exe`** (`host_module_base = 0x00400000`,
+6/6 fail-closed detours installed, **6/6 real recovered C++ functions executed
+live** with 0 fallbacks and `win2win.hybrid-telemetry.v1` emitted); Stage S5
+landed the Phase 2 value-width & layout classifier (`classify_widths.py` +
+`tests/test_classify_widths.py`, classifying all 43 structs / 93 functions /
+248 fields across all 8 BFBC2 profiles with 0 unknown fields) and upgraded
+`verify_native_x64_profile.py` to widen, link, and verify **all 8** recovered
+BFBC2 startup modules in a single native AMD64 PE32+ executable (`10/10` fresh
+Win64 launches).
 
 In parallel, Stage S2 landed the in-process Win32 x86 hybrid detour and
 telemetry harness (`tools/source-reconstruction/hybrid_loader/`), the

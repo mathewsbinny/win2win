@@ -1,12 +1,16 @@
 """Stage S5 end-to-end native x64 compilation and 1:1 behavioral parity verifier.
 
-Widens the recovered Phase 1 BFBC2 C++ sources (`thread_handle_table` and
-`startup_slots_01405b80`) with `widen_x64.py`, lowers x86-only inline x87 asm
-fallbacks in the widened output copy to `<cmath>`, compiles the widened sources
+Widens ALL 8 recovered Phase 1 BFBC2 C++ startup profiles
+(`thread_handle_table`, `startup_slots_01405b6c`, `startup_slot_01405b70`,
+`startup_slots_01405b74`, `startup_slots_01405b80`, `startup_slots_01405b8c`,
+`startup_slots_01405b9c`, `startup_slots_01405bb4`) with `widen_x64.py`,
+guards x86-only layout assertions and shared struct definitions in the staged /
+widened output copies (leaving Phase 1 profile sources untouched), lowers
+x86-only inline x87 asm fallbacks to `<cmath>`, compiles all 8 widened modules
 together with a native Win64 parity driver into a real AMD64 PE32+ executable
 (`native_x64_parity.exe`), verifies the PE header with `pefile`
 (`Machine == 0x8664`, `Magic == 0x20B`), and executes N fresh native x64 runs
-verifying behavioral parity across all recovered functions and real Win64
+verifying behavioral parity across all 8 recovered modules and real Win64
 `InitializeCriticalSection`/`DeleteCriticalSection` and `TlsAlloc`/`TlsFree`.
 """
 
@@ -48,6 +52,35 @@ TARGET_MODULES: tuple[dict[str, Any], ...] = (
         "fixed_wire_structs": ["CriticalSection32", "ThreadHandleTable32"],
     },
     {
+        "module": "startup_slots_01405b6c",
+        "sources": [
+            PROFILES_DIR / "startup_slots_01405b6c" / "single_mgr.hpp",
+            PROFILES_DIR / "startup_slots_01405b6c" / "single_mgr.cpp",
+        ],
+        "fixed_wire_structs": ["CriticalSection32"],
+    },
+    {
+        "module": "startup_slot_01405b70",
+        "sources": [
+            PROFILES_DIR / "startup_slot_01405b70" / "timer_calibration.hpp",
+            PROFILES_DIR / "startup_slot_01405b70" / "timer_calibration.cpp",
+        ],
+        "fixed_wire_structs": ["TimerFrequencies32", "TimerCalibrationFactors32"],
+    },
+    {
+        "module": "startup_slots_01405b74",
+        "sources": [
+            PROFILES_DIR / "startup_slots_01405b74" / "startup_slots_01405b74.hpp",
+            PROFILES_DIR / "startup_slots_01405b74" / "startup_slots_01405b74.cpp",
+        ],
+        "fixed_wire_structs": ["CriticalSection32", "OsVersionInfoA32", "Vec4f32"],
+        "guard_x86_static_assert_structs": [
+            "SimpleArray32",
+            "AtlBaseModule32",
+            "AtlWinModule32",
+        ],
+    },
+    {
         "module": "startup_slots_01405b80",
         "sources": [
             PROFILES_DIR / "startup_slots_01405b80" / "startup_slots_01405b80.hpp",
@@ -55,11 +88,45 @@ TARGET_MODULES: tuple[dict[str, Any], ...] = (
         ],
         "fixed_wire_structs": ["SinCosEntry32", "SinCosTable91", "TlsCleanupState32"],
     },
+    {
+        "module": "startup_slots_01405b8c",
+        "sources": [
+            PROFILES_DIR / "startup_slots_01405b8c" / "startup_slots_01405b8c.hpp",
+            PROFILES_DIR / "startup_slots_01405b8c" / "startup_slots_01405b8c.cpp",
+        ],
+        "fixed_wire_structs": [
+            "AllocatorLock32",
+            "AllocatorLocksState32",
+            "Tls2CleanupState32",
+        ],
+    },
+    {
+        "module": "startup_slots_01405b9c",
+        "sources": [
+            PROFILES_DIR / "startup_slots_01405b9c" / "startup_slots_01405b9c.hpp",
+            PROFILES_DIR / "startup_slots_01405b9c" / "startup_slots_01405b9c.cpp",
+        ],
+        "fixed_wire_structs": ["CriticalSectionStorage32", "Tls3CleanupState32"],
+    },
+    {
+        "module": "startup_slots_01405bb4",
+        "sources": [
+            PROFILES_DIR / "startup_slots_01405bb4" / "startup_slots_01405bb4.hpp",
+            PROFILES_DIR / "startup_slots_01405bb4" / "startup_slots_01405bb4.cpp",
+        ],
+        "fixed_wire_structs": [
+            "Tls4CleanupState32",
+            "Obj0154c5c0State32",
+            "Obj0154c5e0State32",
+            "PodCopiesState32",
+        ],
+    },
 )
 
 PARITY_DRIVER_SOURCE = r"""#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -68,7 +135,13 @@ PARITY_DRIVER_SOURCE = r"""#include <cmath>
 #include <windows.h>
 
 #include "thread_handle_table.hpp"
+#include "single_mgr.hpp"
+#include "timer_calibration.hpp"
+#include "startup_slots_01405b74.hpp"
 #include "startup_slots_01405b80.hpp"
+#include "startup_slots_01405b8c.hpp"
+#include "startup_slots_01405b9c.hpp"
+#include "startup_slots_01405bb4.hpp"
 
 using namespace win2win::recovered;
 
@@ -153,14 +226,14 @@ int bridge_get_exit_code_thread(std::uint32_t handle, std::uint32_t* out_code) {
             *out_code = kStillActiveCode;
             return 1;
         case 0x1002u:
-            *out_code = 0u; // exited cleanly
+            *out_code = 0u;
             return 1;
         case 0x1003u:
-            *out_code = 7u; // exited with non-zero code
+            *out_code = 7u;
             return 1;
         case 0x1005u:
             *out_code = kStillActiveCode;
-            return 0; // GetExitCodeThread failed -> must still be closed
+            return 0;
         default:
             *out_code = 0u;
             return 0;
@@ -204,6 +277,10 @@ bool approx_eq(float a, float b, float tol = 1e-5f) {
     return std::fabs(a - b) <= tol;
 }
 
+// ---------------------------------------------------------------------------
+// Module 1: thread_handle_table
+// ---------------------------------------------------------------------------
+
 bool check_thread_handle_table() {
     StartupRuntimeOps ops{};
     ops.initialize_cs = &bridge_initialize_cs;
@@ -224,19 +301,12 @@ bool check_thread_handle_table() {
         return false;
     }
 
-    // Populate handles across slots:
-    //   slot 0: 0x1001 -> STILL_ACTIVE (must stay open on force=0)
-    //   slot 1: 0x1002 -> exited (code 0) (must close on force=0)
-    //   slot 5: 0x1003 -> exited (code 7) (must close on force=0)
-    //   slot 12: 0x1004 -> STILL_ACTIVE (must stay open on force=0)
-    //   slot 127: 0x1005 -> GetExitCodeThread fails (must close on force=0)
     table.handles[0] = 0x1001u;
     table.handles[1] = 0x1002u;
     table.handles[5] = 0x1003u;
     table.handles[12] = 0x1004u;
     table.handles[127] = 0x1005u;
 
-    // Pass 1: force = 0
     recovered_thread_table_close_all(&table, 0u, &ops);
     if (g_rt.close_calls != 3) {
         return false;
@@ -257,7 +327,6 @@ bool check_thread_handle_table() {
         return false;
     }
 
-    // Pass 2: force = 1 (must close remaining STILL_ACTIVE handles)
     recovered_thread_table_close_all(&table, 1u, &ops);
     if (g_rt.close_calls != 5) {
         return false;
@@ -272,7 +341,6 @@ bool check_thread_handle_table() {
         }
     }
 
-    // Repopulate one STILL_ACTIVE handle and verify cleanup force-closes + deletes CS
     table.handles[42] = 0x1001u;
     recovered_cleanup_thread_table(&table, &ops);
     if (g_rt.close_calls != 6 || g_rt.closed_handles[5] != 0x1001u || table.handles[42] != 0u) {
@@ -287,6 +355,10 @@ bool check_thread_handle_table() {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Module 1 + Module 5: TLS + atomic reset + sincos table + vtable reset
+// ---------------------------------------------------------------------------
+
 bool check_tls_and_atomic() {
     StartupRuntimeOps ops{};
     ops.tls_alloc = &bridge_tls_alloc;
@@ -295,21 +367,18 @@ bool check_tls_and_atomic() {
     slot_ops.tls_free = &bridge_tls_free;
     slot_ops.register_atexit = &bridge_register_atexit;
 
-    // 1. recovered_init_tls_slot allocates real Win64 TLS index when unset
     std::uint32_t tls_slot = kTlsOutOfIndexesVal;
     recovered_init_tls_slot(&tls_slot, &ops);
     if (tls_slot == kTlsOutOfIndexesVal || g_rt.tls_alloc_calls != 1) {
         return false;
     }
 
-    // Calling again when already allocated must be a no-op
     const std::uint32_t first_slot = tls_slot;
     recovered_init_tls_slot(&tls_slot, &ops);
     if (tls_slot != first_slot || g_rt.tls_alloc_calls != 1) {
         return false;
     }
 
-    // Verify real Win64 TLS storage round-trip on the allocated index
     void* sentinel = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x00007FF123456780ull));
     if (::TlsSetValue(static_cast<DWORD>(tls_slot), sentinel) == 0) {
         ::TlsFree(static_cast<DWORD>(tls_slot));
@@ -320,7 +389,6 @@ bool check_tls_and_atomic() {
         return false;
     }
 
-    // 2. recovered_init_tls_free_atexit + recovered_cleanup_tls_free
     const int atexit_before = g_rt.atexit_calls;
     recovered_init_tls_free_atexit(&slot_ops, &dummy_cleanup_c);
     if (g_rt.atexit_calls != atexit_before + 1 || g_rt.last_atexit_fn != &dummy_cleanup_c) {
@@ -328,7 +396,6 @@ bool check_tls_and_atomic() {
         return false;
     }
 
-    // skip_free = 1 must NOT free the TLS slot
     TlsCleanupState32 skip_state{};
     skip_state.tls_index = tls_slot;
     skip_state.skip_free = 1u;
@@ -337,7 +404,6 @@ bool check_tls_and_atomic() {
         return false;
     }
 
-    // skip_free = 0 must call real Win64 TlsFree and succeed
     TlsCleanupState32 free_state{};
     free_state.tls_index = tls_slot;
     free_state.skip_free = 0u;
@@ -346,7 +412,6 @@ bool check_tls_and_atomic() {
         return false;
     }
 
-    // 3. recovered_init_atomic_reset
     volatile long atomic_flag = 0x12345678L;
     const std::uint32_t prev1 = recovered_init_atomic_reset(&atomic_flag);
     if (prev1 != 0x12345678u || atomic_flag != 0L) {
@@ -383,51 +448,34 @@ bool check_sincos_table() {
             return false;
         }
         if (deg > 0) {
-            if (s < table.entries[deg - 1].sin_val) {
-                return false;
-            }
-            if (c > table.entries[deg - 1].cos_val) {
+            if (s < table.entries[deg - 1].sin_val || c > table.entries[deg - 1].cos_val) {
                 return false;
             }
         }
     }
 
-    // Exact expected trig checks at 0, 30, 45, 60, 90 degrees
     const float half = 0.5f;
     const float sqrt2_over_2 = 0.70710678f;
     const float sqrt3_over_2 = 0.86602540f;
 
     if (!approx_eq(table.entries[0].sin_val, 0.0f) ||
-        !approx_eq(table.entries[0].cos_val, 1.0f)) {
-        return false;
-    }
-    if (!approx_eq(table.entries[30].sin_val, half) ||
-        !approx_eq(table.entries[30].cos_val, sqrt3_over_2)) {
-        return false;
-    }
-    if (!approx_eq(table.entries[45].sin_val, sqrt2_over_2) ||
-        !approx_eq(table.entries[45].cos_val, sqrt2_over_2)) {
-        return false;
-    }
-    if (!approx_eq(table.entries[60].sin_val, sqrt3_over_2) ||
-        !approx_eq(table.entries[60].cos_val, half)) {
-        return false;
-    }
-    if (!approx_eq(table.entries[90].sin_val, 1.0f) ||
+        !approx_eq(table.entries[0].cos_val, 1.0f) ||
+        !approx_eq(table.entries[30].sin_val, half) ||
+        !approx_eq(table.entries[30].cos_val, sqrt3_over_2) ||
+        !approx_eq(table.entries[45].sin_val, sqrt2_over_2) ||
+        !approx_eq(table.entries[45].cos_val, sqrt2_over_2) ||
+        !approx_eq(table.entries[60].sin_val, sqrt3_over_2) ||
+        !approx_eq(table.entries[60].cos_val, half) ||
+        !approx_eq(table.entries[90].sin_val, 1.0f) ||
         !approx_eq(table.entries[90].cos_val, 0.0f)) {
         return false;
     }
 
-    // Also verify wrapper recovered_init_sincos_table
     SinCosTable91 table2{};
     if (recovered_init_sincos_table(&table2) != &table2) {
         return false;
     }
-    if (std::memcmp(&table, &table2, sizeof(table)) != 0) {
-        return false;
-    }
-
-    return true;
+    return std::memcmp(&table, &table2, sizeof(table)) == 0;
 }
 
 bool check_vtable_reset() {
@@ -442,11 +490,615 @@ bool check_vtable_reset() {
 
     std::uint32_t vtable_slot = 0xDEADBEEFu;
     recovered_cleanup_vtable_reset(&vtable_slot);
-    if (vtable_slot != kResetVtablePointer || vtable_slot != 0x01409E74u) {
+    return (vtable_slot == kResetVtablePointer && vtable_slot == 0x01409E74u);
+}
+
+// ---------------------------------------------------------------------------
+// Module 2: startup_slots_01405b6c (SingleMgr32)
+// ---------------------------------------------------------------------------
+
+struct SingleMgrMock {
+    char env_key[64] = {};
+    char env_val[64] = {};
+    bool env_set = false;
+    int allocs = 0;
+    int frees = 0;
+    int cs_inits = 0;
+    int cs_deletes = 0;
+    int mutex_creates = 0;
+    int mutex_releases = 0;
+    int handle_closes = 0;
+};
+
+SingleMgrMock g_sm;
+
+std::uint32_t sm_get_pid() { return 0x00004242u; }
+std::uint32_t sm_create_mutex(void*, int, const char*) {
+    ++g_sm.mutex_creates;
+    return 0x7777u;
+}
+std::uint32_t sm_wait_single(std::uint32_t, std::uint32_t) { return 0u; }
+std::uint32_t sm_get_env(const char* name, char* buf, std::uint32_t cap) {
+    if (!g_sm.env_set || std::strcmp(name, g_sm.env_key) != 0) {
+        return 0u;
+    }
+    const std::size_t len = std::strlen(g_sm.env_val);
+    if (len + 1u > cap) {
+        return 0u;
+    }
+    std::memcpy(buf, g_sm.env_val, len + 1u);
+    return static_cast<std::uint32_t>(len);
+}
+int sm_set_env(const char* name, const char* val) {
+    std::strncpy(g_sm.env_key, name, sizeof(g_sm.env_key) - 1u);
+    std::strncpy(g_sm.env_val, val, sizeof(g_sm.env_val) - 1u);
+    g_sm.env_set = true;
+    return 1;
+}
+int sm_release_mutex(std::uint32_t) {
+    ++g_sm.mutex_releases;
+    return 1;
+}
+int sm_close_handle(std::uint32_t) {
+    ++g_sm.handle_closes;
+    return 1;
+}
+std::uint32_t sm_get_heap() { return 1u; }
+void* sm_heap_alloc(std::uint32_t, std::uint32_t, std::size_t sz) {
+    ++g_sm.allocs;
+    return ::HeapAlloc(::GetProcessHeap(), HEAP_ZERO_MEMORY, sz);
+}
+int sm_heap_free(std::uint32_t, std::uint32_t, void* ptr) {
+    ++g_sm.frees;
+    return ::HeapFree(::GetProcessHeap(), 0, ptr) != 0 ? 1 : 0;
+}
+int sm_init_cs_spin(CriticalSection32* cs, std::uint32_t spin) {
+    ++g_sm.cs_inits;
+    cs->spin_count = spin;
+    return 1;
+}
+void sm_delete_cs(CriticalSection32* cs) {
+    ++g_sm.cs_deletes;
+    cs->spin_count = 0u;
+}
+
+bool check_single_mgr_01405b6c() {
+    g_sm = SingleMgrMock{};
+    SingleMgrRuntimeOps ops{};
+    ops.get_current_process_id = &sm_get_pid;
+    ops.sprintf_fn = &std::sprintf;
+    ops.create_mutex_a = &sm_create_mutex;
+    ops.wait_for_single_object = &sm_wait_single;
+    ops.get_environment_variable_a = &sm_get_env;
+    ops.strtoui64_fn = &::_strtoui64;
+    ops.set_environment_variable_a = &sm_set_env;
+    ops.release_mutex = &sm_release_mutex;
+    ops.close_handle = &sm_close_handle;
+    ops.get_process_heap = &sm_get_heap;
+    ops.heap_alloc = &sm_heap_alloc;
+    ops.init_cs_and_spin_count = &sm_init_cs_spin;
+    ops.delete_cs = &sm_delete_cs;
+    ops.heap_free = &sm_heap_free;
+    ops.register_atexit = &bridge_register_atexit;
+
+    SingleMgrModuleState32 state_a{};
+    recovered_init_single_mgr_slot(&state_a, &ops, &dummy_cleanup_a);
+    if (state_a.instance == nullptr || state_a.module_ref_count != 1L ||
+        state_a.instance->ref_count != 1L || state_a.instance->lock.spin_count != 10u ||
+        state_a.instance->list_next != state_a.instance ||
+        state_a.instance->list_prev != state_a.instance ||
+        g_sm.allocs != 1 || !g_sm.env_set) {
         return false;
     }
 
+    // Second module acquires the same 64-bit pointer through the env hex string!
+    SingleMgrModuleState32 state_b{};
+    if (!recovered_single_mgr_acquire(&state_b, &ops)) {
+        return false;
+    }
+    if (state_b.instance != state_a.instance || state_b.module_ref_count != 1L ||
+        state_a.instance->ref_count != 2L || g_sm.allocs != 1) {
+        return false;
+    }
+
+    recovered_cleanup_single_mgr_slot(&state_b, &ops);
+    if (state_b.instance != nullptr || g_sm.frees != 0 || state_a.instance->ref_count != 1L) {
+        return false;
+    }
+
+    recovered_cleanup_single_mgr_slot(&state_a, &ops);
+    if (state_a.instance != nullptr || g_sm.frees != 1 ||
+        g_sm.cs_inits != 1 || g_sm.cs_deletes != 1 ||
+        g_sm.mutex_creates != 2 || g_sm.mutex_releases != 2 || g_sm.handle_closes != 2) {
+        return false;
+    }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Module 3: startup_slot_01405b70 (TimerCalibration)
+// ---------------------------------------------------------------------------
+
+struct TimerMock {
+    std::uint64_t qpc = 1000000ULL;
+    std::uint64_t tsc = 3000000000ULL;
+    std::uint32_t priority_class = 0x20u;
+    std::int32_t thread_priority = 0;
+    int sleep_calls = 0;
+};
+
+TimerMock g_tm;
+
+std::uint32_t tm_get_proc() { return 0xFFFFFFFFu; }
+std::uint32_t tm_get_pclass(std::uint32_t) { return g_tm.priority_class; }
+std::uint32_t tm_get_thread() { return 0xFFFFFFFEu; }
+std::int32_t tm_get_tprio(std::uint32_t) { return g_tm.thread_priority; }
+std::int32_t tm_set_pclass(std::uint32_t, std::uint32_t p) {
+    g_tm.priority_class = p;
+    return 1;
+}
+std::int32_t tm_set_tprio(std::uint32_t, std::int32_t p) {
+    g_tm.thread_priority = p;
+    return 1;
+}
+std::int32_t tm_qpc(std::uint64_t* out) {
+    g_tm.qpc += 10ULL;
+    *out = g_tm.qpc;
+    return 1;
+}
+std::int32_t tm_qpf(std::uint64_t* out) {
+    *out = 10000000ULL; // 10 MHz
+    return 1;
+}
+std::uint32_t tm_sleep_ex(std::uint32_t ms, std::int32_t) {
+    ++g_tm.sleep_calls;
+    g_tm.qpc += static_cast<std::uint64_t>(ms) * 10000ULL;      // 10 MHz * ms
+    g_tm.tsc += static_cast<std::uint64_t>(ms) * 3000000ULL;    // 3 GHz * ms
+    return 0u;
+}
+std::uint64_t tm_rdtsc() {
+    g_tm.tsc += 25ULL;
+    return g_tm.tsc;
+}
+
+bool check_timer_calibration_01405b70() {
+    g_tm = TimerMock{};
+    TimerCalibrationOps ops{};
+    ops.get_current_process = &tm_get_proc;
+    ops.get_priority_class = &tm_get_pclass;
+    ops.get_current_thread = &tm_get_thread;
+    ops.get_thread_priority = &tm_get_tprio;
+    ops.set_priority_class = &tm_set_pclass;
+    ops.set_thread_priority = &tm_set_tprio;
+    ops.query_performance_counter = &tm_qpc;
+    ops.query_performance_frequency = &tm_qpf;
+    ops.sleep_ex = &tm_sleep_ex;
+    ops.read_tsc = &tm_rdtsc;
+
+    TimerFrequencies32 freqs{1ULL, 1ULL};
+    TimerCalibrationFactors32 factors{};
+    recovered_init_timer_calibration(&freqs, &factors, &ops);
+
+    if (freqs.qpc_frequency != 10000000ULL) {
+        return false;
+    }
+    // ~3 GHz calibrated over >= 0.25s (5 x 50ms slices)
+    if (freqs.cpu_frequency < 2900000000ULL || freqs.cpu_frequency > 3100000000ULL) {
+        return false;
+    }
+    if (g_tm.sleep_calls != 5 || g_tm.priority_class != 0x20u || g_tm.thread_priority != 0) {
+        return false;
+    }
+    if (factors.qpc_overhead != 10ULL || factors.cpu_overhead != 25ULL) {
+        return false;
+    }
+    if (!approx_eq(factors.qpc_to_seconds, 1e-7f, 1e-9f) ||
+        !approx_eq(factors.qpc_to_milliseconds, 1e-4f, 1e-6f) ||
+        !approx_eq(factors.qpc_to_microseconds, 0.1f, 1e-4f) ||
+        !approx_eq(factors.qpc_to_nanoseconds, 100.0f, 1e-2f)) {
+        return false;
+    }
+    return std::isfinite(factors.cpu_to_seconds) && factors.cpu_to_seconds > 0.0f;
+}
+
+// ---------------------------------------------------------------------------
+// Module 4: startup_slots_01405b74 (ATL modules + Vec4f32)
+// ---------------------------------------------------------------------------
+
+struct AtlMock {
+    int cs_inits = 0;
+    int cs_deletes = 0;
+    int unregister_calls = 0;
+    std::uint32_t last_atom = 0u;
+    int free_calls = 0;
+};
+
+AtlMock g_atl;
+
+void* atl_memset(void* dst, int v, std::size_t n) { return std::memset(dst, v, n); }
+int atl_get_ver(OsVersionInfoA32* info) {
+    info->platform_id = 2u; // VER_PLATFORM_WIN32_NT
+    info->major_version = 10u;
+    info->minor_version = 0u;
+    return 1;
+}
+std::int32_t atl_cs_init(CriticalSection32* cs) {
+    ++g_atl.cs_inits;
+    cs->lock_count = -1;
+    return 0;
+}
+void atl_cs_del(CriticalSection32* cs) {
+    ++g_atl.cs_deletes;
+    cs->lock_count = 0;
+}
+int atl_unreg(std::uint32_t atom, std::uint32_t) {
+    ++g_atl.unregister_calls;
+    g_atl.last_atom = atom;
+    return 1;
+}
+void atl_free(void* p) {
+    ++g_atl.free_calls;
+    std::free(p);
+}
+
+bool check_atl_and_vec4_01405b74() {
+    g_atl = AtlMock{};
+    StartupSlots01405b74Ops ops{};
+    ops.memset_fn = &atl_memset;
+    ops.get_version_ex_a = &atl_get_ver;
+    ops.atl_cs_init = &atl_cs_init;
+    ops.delete_cs = &atl_cs_del;
+    ops.unregister_class_a = &atl_unreg;
+    ops.free_fn = &atl_free;
+    ops.register_atexit = &bridge_register_atexit;
+    ops.module_hinst = 0x00400000u;
+    ops.guid_ver_ptr = 0x0147EEDCu;
+
+    StartupSlots01405b74State st{};
+    recovered_init_vec4_1e9_slot(&st.vec4_1e9);
+    for (int i = 0; i < 4; ++i) {
+        if (st.vec4_1e9.lanes[i] != 1000000000.0f) {
+            return false;
+        }
+    }
+
+    recovered_init_atl_base_module_slot(&st, &ops, &dummy_cleanup_a);
+    recovered_init_atl_win_module_slot(&st, &ops, &dummy_cleanup_b);
+    if (st.atl_init_failed != 0u ||
+        st.atl_base_module.cb_size != 0x3Cu ||
+        st.atl_base_module.is_nt5_or_win98 != 1u ||
+        st.atl_base_module.atl_build_ver != 0x0800u ||
+        st.atl_win_module.cb_size != 0x2Cu ||
+        g_atl.cs_inits != 2) {
+        return false;
+    }
+
+    // Attach 2 atoms to verify UnregisterClassA + free_fn during cleanup
+    auto* atoms = static_cast<std::uint16_t*>(std::malloc(2u * sizeof(std::uint16_t)));
+    atoms[0] = 0xC001u;
+    atoms[1] = 0xC002u;
+    st.atl_win_module.window_class_atoms.data = atoms;
+    st.atl_win_module.window_class_atoms.size = 2;
+    st.atl_win_module.window_class_atoms.alloc_size = 2;
+
+    recovered_cleanup_atl_win_module_slot(&st, &ops);
+    recovered_cleanup_atl_base_module_slot(&st, &ops);
+
+    return (g_atl.unregister_calls == 2 && g_atl.last_atom == 0xC002u &&
+            g_atl.free_calls == 1 && g_atl.cs_deletes == 2 &&
+            st.atl_win_module.cb_size == 0u);
+}
+
+// ---------------------------------------------------------------------------
+// Module 6: startup_slots_01405b8c (Allocator locks + HashTable + TLS2)
+// ---------------------------------------------------------------------------
+
+struct B8cMock {
+    int destroy_calls = 0;
+    int free_calls = 0;
+    int tls_free_calls = 0;
+    std::uint32_t last_tls = 0u;
+};
+
+B8cMock g_b8c;
+
+int b8c_tls_free(std::uint32_t idx) {
+    ++g_b8c.tls_free_calls;
+    g_b8c.last_tls = idx;
+    return 1;
+}
+void b8c_destroy_alloc(void*) { ++g_b8c.destroy_calls; }
+void b8c_free_mem(void* p) {
+    ++g_b8c.free_calls;
+    std::free(p);
+}
+
+bool check_locks_and_hashtable_01405b8c() {
+    g_b8c = B8cMock{};
+    StartupSlots01405b8cOps ops{};
+    ops.tls_free = &b8c_tls_free;
+    ops.register_atexit = &bridge_register_atexit;
+    ops.destroy_allocator = &b8c_destroy_alloc;
+    ops.free_memory = &b8c_free_mem;
+
+    AllocatorLocksState32 locks{};
+    recovered_init_allocator_locks(&locks, &ops, &dummy_cleanup_a);
+    recovered_cleanup_allocator_thunk(&locks, &ops);
+    if (g_b8c.destroy_calls != 1) {
+        return false;
+    }
+
+    std::uint32_t vt2 = 0x11111111u;
+    recovered_init_vtable_reset2_atexit(&ops, &dummy_cleanup_b);
+    recovered_cleanup_vtable_reset2(&vt2);
+    if (vt2 != kResetVtable2Pointer || vt2 != 0x01409E50u) {
+        return false;
+    }
+
+    Tls2CleanupState32 t2{42u, 1u, {0, 0, 0}};
+    recovered_init_tls_free2_atexit(&ops, &dummy_cleanup_c);
+    recovered_cleanup_tls_free2(&t2, &ops);
+    if (g_b8c.tls_free_calls != 0) {
+        return false;
+    }
+    t2.skip_free = 0u;
+    recovered_cleanup_tls_free2(&t2, &ops);
+    if (g_b8c.tls_free_calls != 1 || g_b8c.last_tls != 42u) {
+        return false;
+    }
+
+    // Build a 2-bucket hashtable with 3 chained nodes
+    auto** buckets = static_cast<HashTableNode32**>(std::calloc(2u, sizeof(HashTableNode32*)));
+    auto* n0 = static_cast<HashTableNode32*>(std::calloc(1u, sizeof(HashTableNode32)));
+    auto* n1 = static_cast<HashTableNode32*>(std::calloc(1u, sizeof(HashTableNode32)));
+    auto* n2 = static_cast<HashTableNode32*>(std::calloc(1u, sizeof(HashTableNode32)));
+    n0->next = n1;
+    buckets[0] = n0;
+    buckets[1] = n2;
+
+    HashTableState32 ht{0u, buckets, 2u, 3u};
+    recovered_init_hashtable_atexit(&ops, &dummy_cleanup_a);
+    recovered_cleanup_hashtable(&ht, &ops);
+
+    return (ht.element_count == 0u && g_b8c.free_calls == 4);
+}
+
+// ---------------------------------------------------------------------------
+// Module 7: startup_slots_01405b9c (TypeReg + Tree + CS + TLS3 + ClassInfo)
+// ---------------------------------------------------------------------------
+
+struct B9cMock {
+    int free_calls = 0;
+    int cs_init_calls = 0;
+    int cs_del_calls = 0;
+    int tls_alloc_calls = 0;
+    int tls_free_calls = 0;
+    int base_ctor_calls = 0;
+};
+
+B9cMock g_b9c;
+
+std::uint32_t b9c_tls_alloc() {
+    ++g_b9c.tls_alloc_calls;
+    return 99u;
+}
+int b9c_tls_free(std::uint32_t) {
+    ++g_b9c.tls_free_calls;
+    return 1;
+}
+void b9c_init_cs(void*) { ++g_b9c.cs_init_calls; }
+int b9c_init_cs_spin(void*, std::uint32_t) {
+    ++g_b9c.cs_init_calls;
+    return 1;
+}
+void b9c_del_cs(void*) { ++g_b9c.cs_del_calls; }
+void b9c_free_mem(void* p) {
+    ++g_b9c.free_calls;
+    std::free(p);
+}
+void b9c_type_info_base_ctor(ClassInfoNode32* node, void* info_ptr) {
+    ++g_b9c.base_ctor_calls;
+    node->info_ptr = info_ptr;
+}
+
+bool check_type_reg_and_classinfo_01405b9c() {
+    g_b9c = B9cMock{};
+    StartupSlots01405b9cOps ops{};
+    ops.tls_alloc = &b9c_tls_alloc;
+    ops.tls_free = &b9c_tls_free;
+    ops.init_cs = &b9c_init_cs;
+    ops.init_cs_spin = &b9c_init_cs_spin;
+    ops.delete_cs = &b9c_del_cs;
+    ops.register_atexit = &bridge_register_atexit;
+    ops.free_memory = &b9c_free_mem;
+    ops.type_info_base_ctor = &b9c_type_info_base_ctor;
+
+    std::uint32_t reg_sum = 0xDEADBEEFu;
+    recovered_init_type_registration_sum(&reg_sum);
+    if (reg_sum != 0u) {
+        return false;
+    }
+
+    // 3-node tree with 2 payloads -> 5 frees
+    auto* root = static_cast<TreeNode32*>(std::calloc(1u, sizeof(TreeNode32)));
+    auto* left = static_cast<TreeNode32*>(std::calloc(1u, sizeof(TreeNode32)));
+    auto* right = static_cast<TreeNode32*>(std::calloc(1u, sizeof(TreeNode32)));
+    root->left = left;
+    root->right = right;
+    root->payload = std::malloc(16u);
+    right->payload = std::malloc(16u);
+    TreeContainer32 tree{0u, 0u, 0u, root};
+    recovered_init_tree_atexit(&ops, &dummy_cleanup_a);
+    recovered_cleanup_tree(&tree, &ops);
+    if (g_b9c.free_calls != 5) {
+        return false;
+    }
+
+    CriticalSectionStorage32 cs1{};
+    CriticalSectionStorage32 cs2{};
+    recovered_init_resource_handle_cs(&cs1, &ops, &dummy_cleanup_a);
+    recovered_init_database_cs(&cs2, &ops, &dummy_cleanup_b);
+    recovered_cleanup_resource_handle_cs(&cs1, &ops);
+    recovered_cleanup_database_cs(&cs2, &ops);
+    if (g_b9c.cs_init_calls != 2 || g_b9c.cs_del_calls != 2) {
+        return false;
+    }
+
+    Tls3CleanupState32 tls3{};
+    recovered_init_tls_slot3(&tls3, &ops, &dummy_cleanup_c);
+    recovered_cleanup_tls_slot3(&tls3, &ops);
+    if (tls3.tls_index != 99u || g_b9c.tls_alloc_calls != 1 || g_b9c.tls_free_calls != 1) {
+        return false;
+    }
+
+    // ClassInfo parent + child registration and unlink
+    ClassInfoNode32 parent_node{};
+    ClassInfoNode32 child_node{};
+    std::uint8_t init_flag = 0u;
+    ClassInfoNode32* list_head = nullptr;
+    int info_a = 1;
+    int info_b = 2;
+
+    recovered_init_class_info_node(&parent_node, &info_a, &init_flag, &list_head, &ops, &dummy_cleanup_a);
+    recovered_class_info_ctor(&child_node, &info_b, &parent_node, 11u, 22u, &init_flag, &list_head, &ops);
+    if (init_flag != 1u || list_head != &child_node ||
+        child_node.next_registered != &parent_node ||
+        parent_node.first_child != &child_node ||
+        parent_node.vtable != kClassInfoVtable ||
+        child_node.vtable != kClassInfoVtable) {
+        return false;
+    }
+
+    recovered_cleanup_class_info_node(&child_node, &list_head);
+    if (list_head != &parent_node || child_node.vtable != kTypeInfoBaseDtorVtable) {
+        return false;
+    }
+    recovered_cleanup_class_info_node(&parent_node, &list_head);
+    return (list_head == nullptr && parent_node.vtable == kTypeInfoBaseDtorVtable &&
+            g_b9c.base_ctor_calls == 2);
+}
+
+// ---------------------------------------------------------------------------
+// Module 8: startup_slots_01405bb4 (PodCopies + StreamObject + StringVector)
+// ---------------------------------------------------------------------------
+
+struct Bb4Mock {
+    int free_calls = 0;
+    int tls_alloc_calls = 0;
+    int tls_free_calls = 0;
+    int table_init_entries = 0;
+};
+
+Bb4Mock g_bb4;
+
+std::uint32_t bb4_tls_alloc() {
+    ++g_bb4.tls_alloc_calls;
+    return 77u;
+}
+int bb4_tls_free(std::uint32_t) {
+    ++g_bb4.tls_free_calls;
+    return 1;
+}
+void bb4_free_mem(void* p) {
+    ++g_bb4.free_calls;
+    std::free(p);
+}
+void bb4_stream_init_entry(StreamSubObj32*, std::uint32_t, std::uint32_t) {
+    ++g_bb4.table_init_entries;
+}
+
+bool check_pod_copies_and_stream_01405bb4() {
+    g_bb4 = Bb4Mock{};
+    StartupSlots01405bb4Ops ops{};
+    ops.tls_alloc = &bb4_tls_alloc;
+    ops.tls_free = &bb4_tls_free;
+    ops.register_atexit = &bridge_register_atexit;
+    ops.free_memory = &bb4_free_mem;
+    ops.stream_init_table_entry = &bb4_stream_init_entry;
+
+    // 1. POD copies
+    PodCopiesState32 pod{};
+    pod.src_a_lo = 0x11223344u;
+    pod.src_a_hi = 0x55667788u;
+    pod.src_flag = 1u;
+    pod.src_b_lo = 0xAABBCCDDu;
+    pod.src_b_hi = 0xEEFF0011u;
+    recovered_init_pod_copies_0154c840(&pod);
+    if (pod.dst_a0_lo != pod.src_a_lo || pod.dst_a0_hi != pod.src_a_hi || pod.dst_a0_flag != 1u ||
+        pod.dst_a1_lo != pod.src_a_lo || pod.dst_a1_hi != pod.src_a_hi || pod.dst_a1_flag != 1u ||
+        pod.dst_b0_lo != pod.src_b_lo || pod.dst_b0_hi != pod.src_b_hi ||
+        pod.dst_b1_lo != pod.src_b_lo || pod.dst_b1_hi != pod.src_b_hi ||
+        pod.dst_b2_lo != pod.src_b_lo || pod.dst_b2_hi != pod.src_b_hi) {
+        return false;
+    }
+
+    // 2. Flag + buffer free + string vector + TLS4
+    std::uint8_t flag = 0xFFu;
+    recovered_init_flag_0154c430(&flag);
+    if (flag != 0u) {
+        return false;
+    }
+
+    void* tmp_buf = std::malloc(32u);
+    recovered_init_buffer_free_atexit(&ops, &dummy_cleanup_a);
+    recovered_cleanup_buffer_free(tmp_buf, &ops);
+
+    auto* slices = static_cast<StringSlice32*>(std::calloc(2u, sizeof(StringSlice32)));
+    char* s0 = static_cast<char*>(std::malloc(16u));
+    slices[0].begin = s0;
+    slices[0].end = s0 + 5;
+    slices[0].capacity = s0 + 16;
+    slices[1].begin = nullptr;
+    slices[1].end = nullptr;
+    slices[1].capacity = nullptr;
+    StringVectorState32 svec{slices, slices + 2};
+    recovered_init_string_vector_atexit(&ops, &dummy_cleanup_b);
+    recovered_cleanup_string_vector(&svec, &ops);
+    if (g_bb4.free_calls != 3) {
+        return false;
+    }
+
+    Tls4CleanupState32 tls4{};
+    recovered_init_tls_slot4(&tls4, &ops, &dummy_cleanup_c);
+    recovered_cleanup_tls_slot4(&tls4, &ops);
+    if (tls4.tls_index != 77u || g_bb4.tls_alloc_calls != 1 || g_bb4.tls_free_calls != 1) {
+        return false;
+    }
+
+    // 3. Obj0154c5c0 + Obj0154c5e0
+    Obj0154c5c0State32 o_c0{};
+    o_c0.flag_1c = 1u;
+    recovered_init_obj_0154c5c0(&o_c0, &ops, &dummy_cleanup_a);
+    if (o_c0.vtable != kObj0154c5c0Vtable || o_c0.flag_1c != 0u) {
+        return false;
+    }
+    recovered_cleanup_obj_0154c5c0(&o_c0);
+
+    Obj0154c5e0State32 o_e0{};
+    o_e0.flags_1c = 0xFFu;
+    recovered_init_obj_0154c5e0(&o_e0, &ops, &dummy_cleanup_b);
+    if (o_e0.vtable != kObj0154c5e0Vtable || o_e0.flags_1c != 0xFCu) {
+        return false;
+    }
+    recovered_cleanup_obj_0154c5e0(&o_e0);
+
+    // 4. StreamObject32 ctor + dtor
+    StreamObject32 sobj{};
+    const float def_vec[3] = {1.5f, -2.25f, 3.75f};
+    std::uint8_t tbl_flag = 1u;
+    recovered_init_stream_obj_0154c4f0(&sobj, def_vec, &tbl_flag, &ops, &dummy_cleanup_c);
+    if (tbl_flag != 0u || g_bb4.table_init_entries != 30 ||
+        sobj.sub_a.vtable != kStreamObjVtableA ||
+        sobj.sub_b.vtable != kStreamObjVtableB ||
+        sobj.sub_a.buf_a != sobj.sub_a.inline_a ||
+        sobj.sub_b.buf_b != sobj.sub_b.inline_b ||
+        sobj.table_ptr != kStreamTablePtr || sobj.table_count != 7u ||
+        sobj.pair_ptr != kStreamTablePtr || sobj.pair_count != 7u ||
+        sobj.vec_dst[0] != 1.5f || sobj.vec_dst[1] != -2.25f || sobj.vec_dst[2] != 3.75f) {
+        return false;
+    }
+    recovered_cleanup_stream_obj_0154c4f0(&sobj, &ops);
+    return (g_bb4.free_calls == 3);
 }
 
 } // namespace
@@ -457,11 +1109,23 @@ int main() {
     const bool ok_tls_atomic = check_tls_and_atomic();
     const bool ok_sincos = check_sincos_table();
     const bool ok_vtable = check_vtable_reset();
-    const bool all_ok = is_64bit && ok_tht && ok_tls_atomic && ok_sincos && ok_vtable;
+    const bool ok_single_mgr = check_single_mgr_01405b6c();
+    const bool ok_timer = check_timer_calibration_01405b70();
+    const bool ok_atl_vec4 = check_atl_and_vec4_01405b74();
+    const bool ok_locks_ht = check_locks_and_hashtable_01405b8c();
+    const bool ok_type_cls = check_type_reg_and_classinfo_01405b9c();
+    const bool ok_pod_stream = check_pod_copies_and_stream_01405bb4();
+    const bool all_ok = is_64bit && ok_tht && ok_tls_atomic && ok_sincos && ok_vtable &&
+                        ok_single_mgr && ok_timer && ok_atl_vec4 && ok_locks_ht &&
+                        ok_type_cls && ok_pod_stream;
 
     std::printf(
         "{\"is_64bit\":%s,\"thread_handle_table\":%s,\"tls_and_atomic\":%s,"
-        "\"sincos_table\":%s,\"vtable_reset\":%s,\"all_passed\":%s,"
+        "\"sincos_table\":%s,\"vtable_reset\":%s,"
+        "\"single_mgr_01405b6c\":%s,\"timer_calibration_01405b70\":%s,"
+        "\"atl_and_vec4_01405b74\":%s,\"locks_and_hashtable_01405b8c\":%s,"
+        "\"type_reg_and_classinfo_01405b9c\":%s,\"pod_copies_and_stream_01405bb4\":%s,"
+        "\"all_passed\":%s,"
         "\"win64_cs_init\":%d,\"win64_cs_delete\":%d,"
         "\"win64_tls_alloc\":%d,\"win64_tls_free\":%d}\n",
         is_64bit ? "true" : "false",
@@ -469,6 +1133,12 @@ int main() {
         ok_tls_atomic ? "true" : "false",
         ok_sincos ? "true" : "false",
         ok_vtable ? "true" : "false",
+        ok_single_mgr ? "true" : "false",
+        ok_timer ? "true" : "false",
+        ok_atl_vec4 ? "true" : "false",
+        ok_locks_ht ? "true" : "false",
+        ok_type_cls ? "true" : "false",
+        ok_pod_stream ? "true" : "false",
         all_ok ? "true" : "false",
         g_rt.cs_init_calls,
         g_rt.cs_delete_calls,
@@ -478,6 +1148,63 @@ int main() {
     return all_ok ? 0 : 1;
 }
 """
+
+
+def guard_x86_static_asserts_for_staging(
+    hpp_path: Path,
+    struct_names: list[str],
+) -> list[dict[str, str]]:
+    """Wrap unguarded x86-only static_asserts in a staged header copy."""
+    if not struct_names:
+        return []
+    text = hpp_path.read_text(encoding="utf-8")
+    names_alt = "|".join(re.escape(n) for n in struct_names)
+    pat = re.compile(
+        rf"^[ \t]*(static_assert\s*\([^;\n]*\b(?:{names_alt})\b[^;\n]*\)\s*;)[ \t]*$",
+        re.M,
+    )
+    changes: list[dict[str, str]] = []
+
+    def _wrap(m: re.Match[str]) -> str:
+        stmt = m.group(1)
+        changes.append(
+            {
+                "file": hpp_path.as_posix(),
+                "adjustment": f"Guarded x86-only static_assert: {stmt}",
+            }
+        )
+        return f"#if defined(_M_IX86) || defined(__i386__)\n{stmt}\n#endif"
+
+    updated = pat.sub(_wrap, text)
+    if changes:
+        hpp_path.write_text(updated, encoding="utf-8")
+    return changes
+
+
+def deduplicate_shared_structs_in_header(hpp_path: Path) -> list[dict[str, str]]:
+    """Guard duplicated `struct CriticalSection32` definitions in widened header copies."""
+    text = hpp_path.read_text(encoding="utf-8")
+    if "WIN2WIN_RECOVERED_CRITICAL_SECTION32_DEFINED" in text:
+        return []
+    pat = re.compile(r"(struct\s+CriticalSection32\s*\{[^}]*\}\s*;)", re.DOTALL)
+    if not pat.search(text):
+        return []
+    updated = pat.sub(
+        "#ifndef WIN2WIN_RECOVERED_CRITICAL_SECTION32_DEFINED\n"
+        "#define WIN2WIN_RECOVERED_CRITICAL_SECTION32_DEFINED\n"
+        r"\1"
+        "\n#endif",
+        text,
+        count=1,
+    )
+    hpp_path.write_text(updated, encoding="utf-8")
+    return [
+        {
+            "file": hpp_path.as_posix(),
+            "symbol": "CriticalSection32",
+            "lowering": "Guarded shared struct CriticalSection32 for multi-header x64 linkage",
+        }
+    ]
 
 
 def lower_x86_inline_asm_for_x64(cpp_path: Path) -> list[dict[str, str]]:
@@ -664,6 +1391,7 @@ def compile_native_x64_exe(
             "/EHsc",
             "/O2",
             "/W3",
+            "/D_CRT_SECURE_NO_WARNINGS",
         ]
         for inc in include_dirs:
             cmd.extend(["/I", str(inc)])
@@ -679,6 +1407,7 @@ def compile_native_x64_exe(
             "/std:c++17",
             "/EHsc",
             "/O2",
+            "/D_CRT_SECURE_NO_WARNINGS",
             "/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
         ]
         for inc in include_dirs:
@@ -693,6 +1422,7 @@ def compile_native_x64_exe(
             "--target=x86_64-pc-windows-msvc",
             "-std=c++17",
             "-O2",
+            "-D_CRT_SECURE_NO_WARNINGS",
             "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
         ]
         for inc in include_dirs:
@@ -753,8 +1483,10 @@ def run_verification(
 
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    staged_root = out_dir / "staged"
     widened_root = out_dir / "widened"
     manifests_dir = out_dir / "manifests"
+    staged_root.mkdir(parents=True, exist_ok=True)
     widened_root.mkdir(parents=True, exist_ok=True)
     manifests_dir.mkdir(parents=True, exist_ok=True)
 
@@ -762,15 +1494,33 @@ def run_verification(
     widened_cpp_files: list[Path] = []
     widened_inc_dirs: list[Path] = []
     lowering_records: list[dict[str, str]] = []
+    staging_adjustments: list[dict[str, str]] = []
     widening_all_passed = True
 
     for mod in TARGET_MODULES:
         mod_name = mod["module"]
+        guard_structs: list[str] = list(mod.get("guard_x86_static_assert_structs", []))
+
+        input_sources: list[Path] = []
+        if guard_structs:
+            mod_staged = staged_root / mod_name
+            mod_staged.mkdir(parents=True, exist_ok=True)
+            for src in mod["sources"]:
+                dst = mod_staged / src.name
+                shutil.copy2(src, dst)
+                if dst.suffix.lower() in (".h", ".hpp"):
+                    staging_adjustments.extend(
+                        guard_x86_static_asserts_for_staging(dst, guard_structs)
+                    )
+                input_sources.append(dst.resolve())
+        else:
+            input_sources = [p.resolve() for p in mod["sources"]]
+
         manifest_path = manifests_dir / f"{mod_name}.manifest.json"
         manifest_payload = {
             "schema": widen_x64.MANIFEST_SCHEMA,
             "module": mod_name,
-            "sources": [str(p.resolve()) for p in mod["sources"]],
+            "sources": [str(p) for p in input_sources],
             "fixed_wire_structs": mod["fixed_wire_structs"],
             "rewrite_win32_apis": True,
             "strip_x86_calling_conventions": True,
@@ -793,6 +1543,7 @@ def run_verification(
                 continue
             out_file = Path(out_file_str)
             if out_file.suffix.lower() in (".h", ".hpp"):
+                lowering_records.extend(deduplicate_shared_structs_in_header(out_file))
                 if out_file.parent not in widened_inc_dirs:
                     widened_inc_dirs.append(out_file.parent)
             elif out_file.suffix.lower() in (".c", ".cpp", ".cc", ".cxx"):
@@ -800,8 +1551,9 @@ def run_verification(
                 widened_cpp_files.append(out_file)
 
     if not widening_all_passed:
+        failed = [m for m, r in widening_reports.items() if r.get("status") != "passed"]
         raise RuntimeError(
-            "One or more modules failed widen_x64 verification; aborting x64 build."
+            f"One or more modules failed widen_x64 verification ({failed}); aborting x64 build."
         )
 
     driver_cpp = out_dir / "native_x64_parity_driver.cpp"
@@ -890,7 +1642,9 @@ def run_verification(
             "path": compiler_path.as_posix(),
             "command": compile_cmd,
         },
+        "modules": [m["module"] for m in TARGET_MODULES],
         "widening_reports": widening_reports,
+        "x64_staging_adjustments": staging_adjustments,
         "x64_inline_asm_lowering": lowering_records,
         "launches": len(launch_results),
         "median_ms": round(statistics.median(durations_ms), 3) if durations_ms else 0.0,
@@ -909,7 +1663,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Stage S5 native x64 widening, compilation, PE32+ verification, "
-            "and multi-launch behavioral parity verifier."
+            "and multi-launch behavioral parity verifier across all 8 BFBC2 profiles."
         )
     )
     parser.add_argument(
@@ -943,7 +1697,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     print(
-        f"verify_native_x64_profile: machine={report['machine']} "
+        f"verify_native_x64_profile: modules={len(report['modules'])} "
+        f"machine={report['machine']} "
         f"compiler={report['compiler']['kind']} "
         f"launches={report['launches']} "
         f"median_ms={report['median_ms']} "
