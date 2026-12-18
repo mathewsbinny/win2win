@@ -90,6 +90,21 @@ COMMANDS: tuple[tuple[str, str | None, str], ...] = (
         "tools/source-reconstruction/record_replay_oracle.py",
         "Record or compare deterministic frame-by-frame replay oracle traces",
     ),
+    (
+        "dll-convert",
+        "tools/source-reconstruction/dll_target_converter.py",
+        "Convert PE32 DLL exports to x86/x64 DLLs, static libs, or middleware shims",
+    ),
+    (
+        "crt-package",
+        "tools/source-reconstruction/crt_packaging.py",
+        "Package rebuilt x86/x64 binaries with static (/MT) or dynamic (/MD) MSVC CRT",
+    ),
+    (
+        "boundaries",
+        "tools/source-reconstruction/isolate_boundaries.py",
+        "Isolate online, middleware, and platform boundaries into clean C++ folders",
+    ),
 )
 
 DEMO_SCRIPT_REL = "demo/quickstart_demo.py"
