@@ -187,6 +187,8 @@ jobs:
         run: python -B tests/test_raise_cfg_to_typed_cpp.py -v
       - name: Verify Wave 31 direct C++ callee & typed-struct linker
         run: python -B tests/test_direct_call_linker.py -v
+      - name: Verify Wave 32 standalone Win32 multi-module builder
+        run: python -B tests/test_build_standalone_win32.py -v
       - name: Verify Stage S5 Phase 2 value-width and layout classifier
         run: python -B tests/test_classify_widths.py -v
       - name: Verify Stage S5 Clang x64 widening contracts

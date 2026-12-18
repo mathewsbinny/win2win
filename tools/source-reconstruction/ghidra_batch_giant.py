@@ -789,18 +789,23 @@ _TYPE_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bsigned\s+char\b"), "std::int8_t"),
     # Ghidra-specific scalar types
     (re.compile(r"\bundefined8\b"), "std::uint64_t"),
+    (re.compile(r"\bundefined[567]\b"), "std::uint64_t"),
     (re.compile(r"\bulonglong\b"), "std::uint64_t"),
     (re.compile(r"\blonglong\b"), "std::int64_t"),
     (re.compile(r"\bqword\b"), "std::uint64_t"),
-    (re.compile(r"\bint8\b"), "std::int64_t"),
+    (re.compile(r"\buint[5678]\b"), "std::uint64_t"),
+    (re.compile(r"\bint[5678]\b"), "std::int64_t"),
     (re.compile(r"\bundefined4\b"), "std::uint32_t"),
+    (re.compile(r"\bundefined3\b"), "std::uint32_t"),
     (re.compile(r"\buint4\b"), "std::uint32_t"),
+    (re.compile(r"\buint3\b"), "std::uint32_t"),
     (re.compile(r"\buint32\b"), "std::uint32_t"),
     (re.compile(r"\buint\b"), "std::uint32_t"),
     (re.compile(r"\bulong\b"), "std::uint32_t"),
     (re.compile(r"\bdword\b"), "std::uint32_t"),
     (re.compile(r"\bDWORD\b"), "std::uint32_t"),
     (re.compile(r"\bint4\b"), "std::int32_t"),
+    (re.compile(r"\bint3\b"), "std::int32_t"),
     (re.compile(r"\bint32\b"), "std::int32_t"),
     (re.compile(r"\bundefined2\b"), "std::uint16_t"),
     (re.compile(r"\bushort\b"), "std::uint16_t"),
@@ -874,6 +879,27 @@ def normalize_ghidra_c(raw_c: str) -> str:
     text = re.sub(r"(?<![A-Za-z0-9_:])int(?![A-Za-z0-9_])", "std::int32_t", text)
     text = re.sub(r"(?<![A-Za-z0-9_:])short(?![A-Za-z0-9_])", "std::int16_t", text)
 
+    # Normalize Ghidra sub-piece field accesses on rvalues:
+    # `uVar1._0_1_` -> `SUB41(uVar1, 0u)`, `uVar1._2_2_` -> `SUB42(uVar1, 2u)`
+    text = re.sub(
+        r"\b([A-Za-z_][A-Za-z0-9_]*)\._([0-3])_1_\b(?!\s*=[^=])",
+        r"win2win::ghidra_intrinsics::SUB41(\1, \2u)",
+        text,
+    )
+    text = re.sub(
+        r"\b([A-Za-z_][A-Za-z0-9_]*)\._([0-2])_2_\b(?!\s*=[^=])",
+        r"win2win::ghidra_intrinsics::SUB42(\1, \2u)",
+        text,
+    )
+
+    # Zero-initialize Ghidra `extraout_*` local declarations so MSVC /W4 /WX doesn't warn C4700.
+    text = re.sub(
+        r"^(\s*(?:std::[A-Za-z0-9_]+|void|char|bool|float|double)(?:\s*\*)*\s+extraout_[A-Za-z0-9_]+)\s*;",
+        r"\1 = {};",
+        text,
+        flags=re.MULTILINE,
+    )
+
     # Normalize Ghidra `CONCAT/SUB/ZEXT/SEXT/CARRY/SCARRY/SBORROW` calls into
     # explicit `win2win::ghidra_intrinsics::` calls.
     text = re.sub(
@@ -882,6 +908,49 @@ def normalize_ghidra_c(raw_c: str) -> str:
         text,
     )
     return text.strip()
+
+
+def promote_implicit_reg_params(
+    body: str,
+    existing_param_names: set[str],
+) -> tuple[str, list[tuple[str, str, bool]]]:
+    """Promote Ghidra implicit register locals (`in_ECX`, `in_EDX`, `in_EAX`) to explicit params.
+
+    Ghidra often declares `int in_ECX;` or `std::uint32_t in_ECX;` as an uninitialized
+    local variable when a function is `__thiscall`/`__fastcall` but wasn't typed as such.
+    Stripping the local declaration and promoting `in_ECX` to a parameter eliminates C4700
+    and lets the harness pass the register value cleanly.
+    """
+    promoted: list[tuple[str, str, bool]] = []
+    reg_decl_re = re.compile(
+        r"^\s*(?P<type>(?:std::[A-Za-z0-9_]+|void|char|bool|float|double)(?:\s*\*)*)\s*"
+        r"(?P<name>\bin_ECX|\bin_EDX|\bin_EAX)\s*;\s*$",
+        re.MULTILINE,
+    )
+    seen: set[str] = set(existing_param_names)
+
+    def _repl(match: re.Match[str]) -> str:
+        raw_t = re.sub(r"\s+", "", match.group("type"))
+        name = match.group("name")
+        if name not in seen:
+            seen.add(name)
+            # Treat `in_ECX` as pointer-like (`is_ptr=True` for scratch buffer binding)
+            # while keeping its declared scalar/pointer C++ type so body arithmetic compiles.
+            is_ptr_like = (name == "in_ECX") or raw_t.endswith("*")
+            promoted.append((raw_t, name, is_ptr_like))
+        return ""
+
+    new_body = reg_decl_re.sub(_repl, body)
+    return new_body, promoted
+
+
+def wrap_pointer_returns_to_u32(body: str) -> str:
+    """Rewrite `return <ptr_expr>;` to `return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(<ptr_expr>));`."""
+    return re.sub(
+        r"\breturn\s+([^;]+?)\s*;",
+        r"return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(\1));",
+        body,
+    )
 
 
 def _extract_body_from_decompiled_c(normalized_c: str) -> str:
@@ -952,14 +1021,17 @@ def emit_profile_from_decomp(
                 continue
 
             c_name = f"ghidra_giant_{va:08x}"
-            ret_type = normalize_ghidra_type(str(fn.get("return_type") or "std::uint32_t"))
+            raw_ret_type = normalize_ghidra_type(str(fn.get("return_type") or "std::uint32_t"))
+            ret_type = raw_ret_type
             # Avoid pointer returns in generic scalar harness; cast to uint32_t if needed.
             is_void = (ret_type == "void")
-            if ret_type.endswith("*"):
+            was_ptr_ret = ret_type.endswith("*")
+            if was_ptr_ret:
                 ret_type = "std::uint32_t"
 
             raw_params = fn.get("params") or []
-            params_norm: list[tuple[str, str, bool]] = []
+            params_norm: list[tuple[str, str, bool, bool]] = []
+            # Tuple: (cpp_type, name, is_ptr_like, is_reg_param)
             for p_idx, p in enumerate(raw_params):
                 p_name = _sanitize_ident(str(p.get("name") or f"param_{p_idx + 1}"), f"param_{p_idx + 1}")
                 p_type = normalize_ghidra_type(str(p.get("type") or "std::uint32_t"))
@@ -968,16 +1040,25 @@ def emit_profile_from_decomp(
                     # Keep pointer params as typed `std::uint32_t*` or `std::uint8_t*`
                     if p_type == "void*":
                         p_type = "std::uint32_t*"
-                params_norm.append((p_type, p_name, is_ptr))
-
-            param_sig = ", ".join(f"{pt} {pn}" for pt, pn, _ in params_norm)
-            hpp_decls.append(f"{ret_type} __cdecl {c_name}({param_sig});")
+                params_norm.append((p_type, p_name, is_ptr, False))
 
             norm_c = normalize_ghidra_c(str(fn["decompiled_c"]))
             body = _extract_body_from_decompiled_c(norm_c)
-            unused_guards = "\n".join(f"    (void){pn};" for _, pn, _ in params_norm)
+            body, promoted_regs = promote_implicit_reg_params(body, {pn for _, pn, _, _ in params_norm})
+            calling_conv = str(fn.get("calling_convention") or "__cdecl")
+            for rt, rn, is_ptr_like in promoted_regs:
+                params_norm.append((rt, rn, is_ptr_like, True))
+                if rn == "in_ECX":
+                    calling_conv = "__thiscall"
+            if was_ptr_ret:
+                body = wrap_pointer_returns_to_u32(body)
+
+            param_sig = ", ".join(f"{pt} {pn}" for pt, pn, _, _ in params_norm)
+            hpp_decls.append(f"{ret_type} __cdecl {c_name}({param_sig});")
+
+            unused_guards = "\n".join(f"    (void){pn};" for _, pn, _, _ in params_norm)
             cpp_defs.append(
-                f"// Guest VA: 0x{va:08x} | size: {size} bytes | Ghidra cc: {fn.get('calling_convention', 'unknown')}\n"
+                f"// Guest VA: 0x{va:08x} | size: {size} bytes | Ghidra cc: {calling_conv}\n"
                 f"{ret_type} __cdecl {c_name}({param_sig}) {{\n"
                 + (f"{unused_guards}\n" if unused_guards else "")
                 + f"{body}\n"
@@ -1001,7 +1082,7 @@ def emit_profile_from_decomp(
                 "ret_type": ret_type,
                 "is_void": is_void,
                 "params": params_norm,
-                "calling_convention": str(fn.get("calling_convention") or "__cdecl"),
+                "calling_convention": calling_conv,
                 "expected_cleanup": expected_cleanup,
             })
     finally:
@@ -1043,7 +1124,16 @@ def emit_profile_from_decomp(
         "",
         'extern "C" {',
         "",
+        "#ifdef _MSC_VER",
+        "#pragma warning(push)",
+        "#pragma warning(disable: 4018 4102 4146 4244 4389 4554)",
+        "#endif",
+        "",
         *cpp_defs,
+        "#ifdef _MSC_VER",
+        "#pragma warning(pop)",
+        "#endif",
+        "",
         '} // extern "C"',
         "",
         "} // namespace win2win::recovered",
@@ -1053,7 +1143,7 @@ def emit_profile_from_decomp(
 
     # Emit deterministic 3-scenario profile.json + matching fixture_entry.cpp
     buf_va = 0x30000000
-    buf_words = 256
+    buf_words = 1024
     buf_size = buf_words * 4
 
     scenarios: list[dict[str, Any]] = []
@@ -1075,11 +1165,13 @@ def emit_profile_from_decomp(
 
         for f_idx, fn in enumerate(emitted_funcs):
             call_args: list[str] = []
-            for p_idx, (pt, _pn, is_ptr) in enumerate(fn["params"]):
+            for p_idx, (pt, _pn, is_ptr, is_reg) in enumerate(fn["params"]):
+                if is_reg:
+                    continue
                 if is_ptr:
                     call_args.append(f"0x{buf_va:08x}")
                 else:
-                    arg_val = (0x10000000 + sc_idx * 0x10000 + f_idx * 17 + p_idx * 131 + 3) & 0xFFFFFFFF
+                    arg_val = ((sc_idx * 3 + p_idx + 1) & 0x0F)
                     if pt in ("std::uint8_t", "std::int8_t", "char", "bool"):
                         arg_val &= 0xFF
                     elif pt in ("std::uint16_t", "std::int16_t"):
@@ -1109,9 +1201,12 @@ def emit_profile_from_decomp(
 
     for f_idx, fn in enumerate(emitted_funcs):
         arg_exprs: list[str] = []
-        for p_idx, (pt, _pn, is_ptr) in enumerate(fn["params"]):
+        for p_idx, (pt, _pn, is_ptr, _is_reg) in enumerate(fn["params"]):
             if is_ptr:
-                arg_exprs.append(f"reinterpret_cast<{pt}>(g_scratch)")
+                if pt.endswith("*"):
+                    arg_exprs.append(f"reinterpret_cast<{pt}>(g_scratch)")
+                else:
+                    arg_exprs.append(f"static_cast<{pt}>(reinterpret_cast<std::uintptr_t>(g_scratch))")
             else:
                 base_expr = f"scenario_arg(scenario, {f_idx}u, {p_idx}u)"
                 if pt in ("std::uint8_t", "std::int8_t", "char"):
@@ -1156,13 +1251,14 @@ void emit_u32_buffer(HANDLE out, const std::uint32_t* data, std::size_t count) {
 }}
 
 std::uint32_t scenario_arg(int scenario, std::uint32_t func_idx, std::uint32_t arg_idx) {{
-    return 0x10000000u + static_cast<std::uint32_t>(scenario) * 0x10000u
-        + func_idx * 17u + arg_idx * 131u + 3u;
+    (void)func_idx;
+    return (static_cast<std::uint32_t>(scenario) * 3u + arg_idx + 1u) & 0x0Fu;
 }}
 
 void run_scenario(HANDLE out, int scenario) {{
+    volatile std::uint32_t* scratch_init = g_scratch;
     for (std::size_t i = 0u; i < {buf_words}u; ++i) {{
-        g_scratch[i] = 0u;
+        scratch_init[i] = 0u;
     }}
     std::uint32_t base_seed = 0x11223344u;
     std::uint32_t step_seed = 0x01020305u;

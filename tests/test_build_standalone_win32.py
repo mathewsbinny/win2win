@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""CI-portable unit tests for tools/source-reconstruction/build_standalone_win32.py.
+
+Does NOT require BFBC2Game.exe or any local BFBC2 profiles.
+Builds a clean-room synthetic 3-module Win32 C++ application
+(Module A entry -> direct-linked Module B -> direct-linked Module C),
+compiles it into a real standalone Win32 PE32 `.exe` with MSVC x86 `/W4 /WX`,
+verifies PE32 `0x014c` / `0x10b`, and executes 5/5 fresh native Win32 launches.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_RECON_DIR = REPO_ROOT / "tools" / "source-reconstruction"
+BUILDER_SCRIPT = SRC_RECON_DIR / "build_standalone_win32.py"
+
+if str(SRC_RECON_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_RECON_DIR))
+
+import build_standalone_win32 as bsw  # noqa: E402
+
+
+def _create_synthetic_3mod_profiles(root: Path) -> tuple[Path, Path, Path]:
+    """Create a synthetic 3-module profile chain (Mod A -> Mod B -> Mod C)."""
+    mod_a = root / "synth_mod_a"
+    mod_b = root / "synth_mod_b"
+    mod_c = root / "synth_mod_c"
+    for d in (mod_a, mod_b, mod_c):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # Module C: leaf computations (0x00403000, 0x00403010)
+    (mod_c / "profile.json").write_text(
+        json.dumps(
+            {
+                "schema": "win2win.reconstruction-profile.v1",
+                "name": "synth_mod_c",
+                "regions": {
+                    "mod_c_leaf_mul_00403000": {"start": "0x00403000", "end": "0x0040300f"},
+                    "mod_c_leaf_xor_00403010": {"start": "0x00403010", "end": "0x0040301f"},
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (mod_c / "synth_mod_c.hpp").write_text(
+        """#pragma once
+
+#include <cstdint>
+
+namespace win2win::recovered {
+
+struct SharedScratch32 {
+    std::uint32_t words[16];
+};
+
+extern "C" {
+std::uint32_t __cdecl mod_c_leaf_mul_00403000(
+    const SharedScratch32* self,
+    std::uint32_t a,
+    std::uint32_t b);
+std::uint32_t __cdecl mod_c_leaf_xor_00403010(
+    SharedScratch32* self,
+    std::uint32_t x,
+    std::uint32_t y);
+}
+
+}  // namespace win2win::recovered
+""",
+        encoding="utf-8",
+    )
+    (mod_c / "synth_mod_c.cpp").write_text(
+        """#include "synth_mod_c.hpp"
+
+namespace win2win::recovered {
+
+extern "C" {
+
+std::uint32_t __cdecl mod_c_leaf_mul_00403000(
+    const SharedScratch32* self,
+    std::uint32_t a,
+    std::uint32_t b) {
+    return self->words[0] + (a * 7u) + (b * 11u);
+}
+
+std::uint32_t __cdecl mod_c_leaf_xor_00403010(
+    SharedScratch32* self,
+    std::uint32_t x,
+    std::uint32_t y) {
+    const std::uint32_t val = (self->words[1] ^ (x * 13u)) + y;
+    self->words[2] = val;
+    return val;
+}
+
+}
+
+}  // namespace win2win::recovered
+""",
+        encoding="utf-8",
+    )
+
+    # Module B: mid-tier caller (0x00402000) -> direct calls Mod C + 1 external stub 0x00999999
+    # Also intentionally redefines SharedScratch32 to verify duplicate-struct guarding!
+    (mod_b / "profile.json").write_text(
+        json.dumps(
+            {
+                "schema": "win2win.reconstruction-profile.v1",
+                "name": "synth_mod_b",
+                "regions": {
+                    "mod_b_dispatch_00402000": {"start": "0x00402000", "end": "0x0040202f"},
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (mod_b / "synth_mod_b.hpp").write_text(
+        """#pragma once
+
+#include <cstdint>
+
+namespace win2win::recovered {
+
+struct SharedScratch32 {
+    std::uint32_t words[16];
+};
+
+struct ModBOps {
+    std::uint32_t(__cdecl* invoke_callee)(
+        std::uint32_t callee_va,
+        std::uint32_t this_va,
+        std::uint32_t arg_count,
+        std::uint32_t arg0,
+        std::uint32_t arg1,
+        std::uint32_t arg2,
+        std::uint32_t arg3);
+    std::uint32_t(__cdecl* call_fn)(
+        std::uint32_t callee_va,
+        std::uint32_t ecx_va,
+        std::uint32_t arg0,
+        std::uint32_t arg1,
+        std::uint32_t arg2,
+        std::uint32_t arg3);
+};
+
+extern "C" {
+std::uint32_t __cdecl mod_b_dispatch_00402000(
+    SharedScratch32* self,
+    std::uint32_t self_va,
+    std::uint32_t p0,
+    std::uint32_t p1,
+    const ModBOps* ops);
+}
+
+}  // namespace win2win::recovered
+""",
+        encoding="utf-8",
+    )
+    (mod_b / "synth_mod_b.cpp").write_text(
+        """#include "synth_mod_b.hpp"
+
+namespace win2win::recovered {
+
+extern "C" {
+
+std::uint32_t __cdecl mod_b_dispatch_00402000(
+    SharedScratch32* self,
+    std::uint32_t self_va,
+    std::uint32_t p0,
+    std::uint32_t p1,
+    const ModBOps* ops) {
+    (void)self;
+    const std::uint32_t c0 = ops->invoke_callee(0x00403000u, self_va, 2u, p0, p1, 0u, 0u);
+    const std::uint32_t c1 = ops->call_fn(0x00403010u, self_va, p0, p1, 0u, 0u);
+    const std::uint32_t ext = ops->invoke_callee(0x00999999u, self_va, 1u, p0, 0u, 0u, 0u);
+    return c0 + c1 + (ext & 0xFFu);
+}
+
+}
+
+}  // namespace win2win::recovered
+""",
+        encoding="utf-8",
+    )
+
+    # Module A: top-level app entry (0x00401000) -> direct calls Mod B + Mod C
+    (mod_a / "profile.json").write_text(
+        json.dumps(
+            {
+                "schema": "win2win.reconstruction-profile.v1",
+                "name": "synth_mod_a",
+                "regions": {
+                    "mod_a_entry_00401000": {"start": "0x00401000", "end": "0x0040103f"},
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (mod_a / "synth_mod_a.hpp").write_text(
+        """#pragma once
+
+#include <cstdint>
+
+namespace win2win::recovered {
+
+struct ModAObject {
+    std::uint32_t words[16];
+};
+
+struct ModAOps {
+    std::uint32_t(__cdecl* invoke_callee)(
+        std::uint32_t callee_va,
+        std::uint32_t this_va,
+        std::uint32_t arg_count,
+        std::uint32_t arg0,
+        std::uint32_t arg1,
+        std::uint32_t arg2,
+        std::uint32_t arg3);
+    std::uint32_t(__cdecl* call_fn)(
+        std::uint32_t callee_va,
+        std::uint32_t ecx_va,
+        std::uint32_t arg0,
+        std::uint32_t arg1,
+        std::uint32_t arg2,
+        std::uint32_t arg3);
+};
+
+extern "C" {
+std::uint32_t __cdecl mod_a_entry_00401000(
+    ModAObject* self,
+    std::uint32_t self_va,
+    std::uint32_t x,
+    std::uint32_t y,
+    const ModAOps* ops);
+}
+
+}  // namespace win2win::recovered
+""",
+        encoding="utf-8",
+    )
+    (mod_a / "synth_mod_a.cpp").write_text(
+        """#include "synth_mod_a.hpp"
+
+namespace win2win::recovered {
+
+extern "C" {
+
+std::uint32_t __cdecl mod_a_entry_00401000(
+    ModAObject* self,
+    std::uint32_t self_va,
+    std::uint32_t x,
+    std::uint32_t y,
+    const ModAOps* ops) {
+    const std::uint32_t from_b = ops->invoke_callee(0x00402000u, self_va, 2u, x, y, 0u, 0u);
+    const std::uint32_t from_c = ops->call_fn(0x00403000u, self_va, y, x, 0u, 0u);
+    self->words[1] = from_b ^ from_c;
+    return from_b + from_c;
+}
+
+}
+
+}  // namespace win2win::recovered
+""",
+        encoding="utf-8",
+    )
+    return mod_a, mod_b, mod_c
+
+
+class TestBuildStandaloneWin32(unittest.TestCase):
+    def test_verify_pe32_x86_rejects_invalid_and_pe32plus(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "not_a_pe.exe"
+            bad.write_bytes(b"NOT_MZ_HEADER")
+            with self.assertRaises(ValueError):
+                bsw.verify_pe32_x86(bad)
+
+            # Craft a minimal PE32+ (AMD64 0x8664 / Magic 0x20B) header and verify rejection
+            pe64 = bytearray(0x200)
+            pe64[0:2] = b"MZ"
+            struct.pack_into("<I", pe64, 0x3C, 0x80)
+            pe64[0x80:0x84] = b"PE\x00\x00"
+            struct.pack_into("<HHIIIHH", pe64, 0x84, 0x8664, 1, 0, 0, 0, 0x70, 0x22)
+            struct.pack_into("<H", pe64, 0x98, 0x20B)
+            p64_path = Path(tmp) / "pe64.exe"
+            p64_path.write_bytes(bytes(pe64))
+            with self.assertRaises(ValueError):
+                bsw.verify_pe32_x86(p64_path)
+
+    def test_build_3module_standalone_win32_exe_5_launches(self) -> None:
+        if bsw.find_vcvars32() is None and shutil.which("cl.exe") is None:
+            raise unittest.SkipTest("MSVC x86 toolchain (vcvars32.bat / cl.exe) not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mod_a, mod_b, mod_c = _create_synthetic_3mod_profiles(tmp_path / "profiles")
+            out_dir = tmp_path / "standalone_out"
+            json_out = tmp_path / "receipt.json"
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(BUILDER_SCRIPT),
+                    "--profiles",
+                    str(mod_a),
+                    str(mod_b),
+                    str(mod_c),
+                    "--out-dir",
+                    str(out_dir),
+                    "--exe-name",
+                    "synth_3mod_app.exe",
+                    "--launches",
+                    "5",
+                    "--entry-va",
+                    "0x00401000",
+                    "--json-out",
+                    str(json_out),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"build_standalone_win32.py failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["schema"], "win2win.standalone-win32-build.v1")
+            self.assertEqual(report["module_count"], 3)
+            self.assertEqual(report["total_linked_functions"], 4)
+            self.assertEqual(report["rewritten_direct_call_sites"], 4)
+            self.assertEqual(report["remaining_stub_call_sites"], 1)
+            self.assertEqual(report["compiler_warnings"], 0)
+
+            pe32 = report["pe32"]
+            self.assertTrue(pe32["valid_pe32_x86"])
+            self.assertEqual(pe32["machine"], "0x014c")
+            self.assertEqual(pe32["magic"], "0x10b")
+            self.assertGreater(pe32["file_size_bytes"], 4096)
+
+            ver = report["verification"]
+            self.assertEqual(ver["launches_requested"], 5)
+            self.assertEqual(ver["launches_passed"], 5)
+            self.assertTrue(ver["deterministic"])
+            self.assertEqual(len(ver["output_sha256"]), 64)
+
+            tel = ver["telemetry"]
+            # Entry (1) + ModA->ModB (1) + ModB->ModC x2 (2) + ModA->ModC (1) = 5 direct calls!
+            self.assertEqual(tel["direct_calls_executed"], 5)
+            self.assertEqual(tel["external_stub_calls_executed"], 1)
+            self.assertGreater(tel["win32_api_calls_executed"], 0)
+
+            self.assertTrue((out_dir / "synth_3mod_app.exe").exists())
+            self.assertTrue((out_dir / "standalone_win32_build.json").exists())
+            self.assertTrue(json_out.exists())
+
+            # Verify rewritten sources actually eliminated direct-linkable ops-> calls
+            rewritten_a = (out_dir / "synth_mod_a.cpp").read_text(encoding="utf-8")
+            rewritten_b = (out_dir / "synth_mod_b.cpp").read_text(encoding="utf-8")
+            self.assertIn("win2win::linked::w2w_direct_00402000(", rewritten_a)
+            self.assertIn("win2win::linked::w2w_direct_00403000(", rewritten_a)
+            self.assertIn("win2win::linked::w2w_direct_00403000(", rewritten_b)
+            self.assertIn("win2win::linked::w2w_direct_00403010(", rewritten_b)
+            self.assertIn("ops->invoke_callee(0x00999999u", rewritten_b)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,26 +1,50 @@
 # Win2Win quick start and continuation workflow
 
 This is the shortest safe path for a human or coding agent to start Win2Win,
-understand the evidence boundary, and continue an existing target campaign.
+verify clean-room compliance, run the zero-game quickstart demo, or continue a
+target reconstruction campaign.
+
+## 0. Fast Start (Unified CLI & Zero-Game Demo)
+
+Before building the C++ analyzer or working on a local target, verify your
+environment and run the built-in PE32 → native AMD64 quickstart demo:
+
+```powershell
+# 1. Check local toolchain (Python, MSVC x86/x64, Clang/LLVM, CMake, Ninja, Git)
+python -B win2win.py doctor
+
+# 2. Audit clean-room compliance (must report 0 flagged files)
+python -B win2win.py cleanroom audit
+
+# 3. Run the 2-minute zero-game-required PE32 -> native AMD64 PE32+ demo
+python -B demo/quickstart_demo.py
+
+# 4. Inspect live reconstruction coverage and status
+python -B win2win.py status
+```
+
+To materialize target-specific profiles locally from your own legally owned PE32
+executable, see [`tools/source-reconstruction/profiles/README.md`](../tools/source-reconstruction/profiles/README.md)
+and [`tools/source-reconstruction/README.md`](../tools/source-reconstruction/README.md).
 
 ## Read this first
 
-Win2Win statically recompiles bounded PE32/i386 code into native x64 C++ and
-provides a guest Windows runtime. The repository also includes
-[Win32 source reconstruction tools](../tools/source-reconstruction/README.md)
-and fixtures for selected PE32 functions and startup paths.
+Win2Win combines a static PE32/i386 analyzer & compatibility x64 oracle (`src/`,
+`src/runtime/`) with the Phase 1/Phase 2 source reconstruction and native x64
+widening toolchain ([`tools/source-reconstruction/README.md`](../tools/source-reconstruction/README.md)).
 
 Before changing code, read:
 
-1. [Current status](status.md) — what has actually run.
-2. [Roadmap](roadmap.md) — accepted gates and remaining end-to-end gaps.
-3. [Runtime scope](runtime-scope.md) — implemented and explicit unsupported behavior.
-4. [Function index](function-index.md) and [seed batches](seed-batches.md) — coverage workflow.
-5. [Win2Win with ReAgent](reagent-integration.md) — optional evidence/control plane.
-6. [Scenario coverage ledger](scenario-ledger.md) — compare consecutive runs and verify whether a reported blocker was cleared.
+1. [Project goals](../GOALS.md) — formal two-phase mission and exit gates.
+2. [Current status](status.md) — verified Phase 1, Phase 2, and analyzer milestones.
+3. [Reconstruction roadmap](reconstruction-roadmap.md) — active Phase 1/2 tasks.
+4. [Security & AV/EDR guide](security-and-av.md) — drop-in proxy loader, code signing, and sandboxing.
+5. [Runtime scope](runtime-scope.md) — compatibility oracle limits.
+6. [Function index](function-index.md), [seed batches](seed-batches.md), and [scenario coverage ledger](scenario-ledger.md) — analyzer evidence workflow.
 
-The [roadmap score](roadmap.md) tracks accepted checks. Use the corresponding
-runtime evidence when reporting game frames, audio, input, or playability.
+The [BFBC2 parity roadmap](roadmap.md) tracks gameplay acceptance checks. Use
+corresponding runtime evidence when reporting game frames, audio, input, or
+playability.
 
 ## 1. Build and test the tool
 

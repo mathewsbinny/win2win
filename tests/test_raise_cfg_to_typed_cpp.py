@@ -286,6 +286,153 @@ L_exit:
             self.assertTrue((out_dir / "ssa_raise_report.json").exists())
             self.assertEqual(report["raised_functions"], 1)
 
+    def test_mixed_width_stack_slot_raising(self) -> None:
+        fn = """std::uint32_t __cdecl recovered_synth_00401500(std::uint32_t this_va, std::uint32_t arg0, const SynthOps* ops) {
+    CfgCpuState st;
+    init_cpu_state(st, this_va);
+    mem_w32(st, ops, kStackTopVa, kRetSentinelVa);
+    mem_w32(st, ops, kStackTopVa + 4u, arg0);
+    (void)ops;
+    st.esp = (alu_sub(st, st.esp, 0x4u, 32u, false));
+    mem_w32(st, ops, st.esp, 0x12345678u);
+    mem_w8(st, ops, st.esp, static_cast<std::uint8_t>(mem_r8(st, ops, (st.esp + 0x8u))));
+    (void)alu_sub(st, static_cast<std::uint32_t>(mem_r16(st, ops, st.esp)), 0x5600u, 16u, false);
+    if (st.zf) goto L_match;
+    st.eax = (mem_r32(st, ops, st.esp));
+    st.esp += 8u;
+    goto L_exit;
+L_match:
+    st.eax = 0x1u;
+    st.esp += 8u;
+    goto L_exit;
+L_exit:
+    return st.eax;
+}"""
+        raised, report = raiser.raise_cpp_source(_wrap_funcs(fn))
+        self.assertEqual(report["raised_functions"], 1)
+        self.assertEqual(report["fallback_functions"], 0)
+        self.assertTrue(report["cfg_cpu_state_eliminated_completely"])
+        self.assertNotIn("CfgCpuState", raised)
+        self.assertIn("std::uint32_t local_04 = 0u;", raised)
+        self.assertIn("static_cast<std::uint8_t>(arg0 & 0xFFu)", raised)
+        self.assertIn("static_cast<std::uint16_t>(local_04 & 0xFFFFu)", raised)
+        self.assertIn("& 0xFFFFFF00u)", raised)
+
+    def test_scalar_xmm_float_local_raising(self) -> None:
+        scalar_fn = """std::uint32_t __cdecl recovered_synth_00401600(std::uint32_t this_va, std::uint32_t arg0, const SynthOps* ops) {
+    CfgCpuState st;
+    init_cpu_state(st, this_va);
+    mem_w32(st, ops, kStackTopVa, kRetSentinelVa);
+    mem_w32(st, ops, kStackTopVa + 4u, arg0);
+    (void)ops;
+    st.xmm[0].u32[0] = mem_r32(st, ops, (st.esp + 0x4u)); st.xmm[0].u32[1] = 0u; st.xmm[0].u32[2] = 0u; st.xmm[0].u32[3] = 0u;
+    for (std::uint32_t i_ = 0u; i_ < 4u; ++i_) st.xmm[1].u32[i_] = st.xmm[1].u32[i_] ^ st.xmm[1].u32[i_];
+    st.xmm[0].u32[0] = f32_to_u32(u32_to_f32(st.xmm[0].u32[0]) + u32_to_f32(st.xmm[1].u32[0]) + 1.5f);
+    mem_w32(st, ops, st.ecx, st.xmm[0].u32[0]);
+    st.eax = st.ecx;
+    st.esp += 8u;
+    goto L_exit;
+L_exit:
+    return st.eax;
+}"""
+        raised, report = raiser.raise_cpp_source(_wrap_funcs(scalar_fn))
+        self.assertEqual(report["raised_functions"], 1)
+        self.assertEqual(report["fallback_functions"], 0)
+        self.assertTrue(report["cfg_cpu_state_eliminated_completely"])
+        self.assertNotIn("CfgCpuState", raised)
+        self.assertIn("float xmm0 = 0.0f;", raised)
+        self.assertIn("float xmm1 = 0.0f;", raised)
+        self.assertIn("xmm0 = u32_to_f32(arg0);", raised)
+        self.assertIn("xmm1 = 0.0f;", raised)
+        self.assertIn("xmm0 = xmm0 + xmm1 + 1.5f;", raised)
+        self.assertIn("ops->write_u32(this_va, f32_to_u32(xmm0));", raised)
+
+        # Packed 128-bit XmmVal ops must still gracefully fall back to vector_xmm_state
+        packed_fn = """std::uint32_t __cdecl recovered_synth_00401640(std::uint32_t this_va, const SynthOps* ops) {
+    CfgCpuState st;
+    init_cpu_state(st, this_va);
+    mem_w32(st, ops, kStackTopVa, kRetSentinelVa);
+    (void)ops;
+    { XmmVal a_ = st.xmm[0]; st.xmm[0].u32[0] = a_.u32[0u]; st.xmm[0].u32[1] = a_.u32[0u]; }
+    st.esp += 4u;
+    goto L_exit;
+L_exit:
+    return st.eax;
+}"""
+        _, packed_report = raiser.raise_cpp_source(_wrap_funcs(packed_fn))
+        self.assertEqual(packed_report["raised_functions"], 0)
+        self.assertEqual(packed_report["fallback_reasons"], {"vector_xmm_state": 1})
+
+    def test_x87_stack_raising(self) -> None:
+        fn = """std::uint32_t __cdecl recovered_synth_00401700(std::uint32_t this_va, std::uint32_t arg0, const SynthOps* ops) {
+    CfgCpuState st;
+    init_cpu_state(st, this_va);
+    mem_w32(st, ops, kStackTopVa, kRetSentinelVa);
+    mem_w32(st, ops, kStackTopVa + 4u, arg0);
+    (void)ops;
+    fpu_push(st, static_cast<double>(u32_to_f32(mem_r32(st, ops, (st.esp + 0x4u)))));
+    { double v_ = fpu_reg(st, 0); fpu_reg(st, 0) = (v_ < 0.0) ? -v_ : v_; }
+    { mem_w32(st, ops, st.ecx, f32_to_u32(static_cast<float>(fpu_reg(st, 0)))); (void)fpu_pop(st); }
+    st.eax = st.ecx;
+    st.esp += 8u;
+    goto L_exit;
+L_exit:
+    return st.eax;
+}"""
+        raised, report = raiser.raise_cpp_source(_wrap_funcs(fn))
+        self.assertEqual(report["raised_functions"], 1)
+        self.assertTrue(report["cfg_cpu_state_eliminated_completely"])
+        self.assertNotIn("CfgCpuState", raised)
+        self.assertIn("struct X87Stack", raised)
+        self.assertIn("X87Stack fpu; init_x87_stack(fpu);", raised)
+        self.assertIn("x87_push(fpu,", raised)
+        self.assertIn("x87_pop(fpu)", raised)
+
+    def test_batch_glob_mode(self) -> None:
+        fn = """std::uint32_t __cdecl recovered_synth_00401800(std::uint32_t this_va, const SynthOps* ops) {
+    CfgCpuState st;
+    init_cpu_state(st, this_va);
+    mem_w32(st, ops, kStackTopVa, kRetSentinelVa);
+    (void)ops;
+    st.eax = (st.ecx);
+    st.esp += 4u;
+    goto L_exit;
+L_exit:
+    return st.eax;
+}"""
+        with tempfile.TemporaryDirectory(prefix="w2w_raise_batch_") as tmp:
+            tmp_path = Path(tmp)
+            in_root = tmp_path / "in"
+            out_root = tmp_path / "out"
+            for idx in (0, 1):
+                pdir = in_root / f"shard_{idx}"
+                pdir.mkdir(parents=True)
+                (pdir / f"shard_{idx}.cpp").write_text(_wrap_funcs(fn), encoding="utf-8")
+                (pdir / f"shard_{idx}.hpp").write_text("#pragma once\n", encoding="utf-8")
+                (pdir / "profile.json").write_text(
+                    json.dumps({"name": f"shard_{idx}", "sources": [f"shard_{idx}.cpp"]}),
+                    encoding="utf-8",
+                )
+            rc = raiser.main(
+                [
+                    "--profiles-glob",
+                    str(in_root / "shard_*"),
+                    "--out-dir",
+                    str(out_root),
+                    "--workers",
+                    "1",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            rep_path = out_root / "ssa_raise_batch_report.json"
+            self.assertTrue(rep_path.exists())
+            rep = json.loads(rep_path.read_text(encoding="utf-8"))
+            self.assertEqual(rep["schema"], raiser.BATCH_REPORT_SCHEMA)
+            self.assertEqual(rep["shards_total"], 2)
+            self.assertEqual(rep["raised_functions"], 2)
+            self.assertEqual(rep["raised_pct"], 100.0)
+            self.assertEqual(rep["shards_100pct_raised"], 2)
+
     def test_end_to_end_synthetic_cfg_raise_parity_and_w4_wx(self) -> None:
         pe_bytes, funcs = test_bulk_cfg_recovery.build_synthetic_cfg_pe32()
         with tempfile.TemporaryDirectory(prefix="w2w_raise_e2e_") as tmp:

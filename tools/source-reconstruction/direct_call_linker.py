@@ -653,8 +653,8 @@ def is_symbol_adaptable(sym: RecoveredSymbol) -> bool:
 
     non_self_non_ops = 0
     for idx, (ptype, pname) in enumerate(sym.params):
-        clean_no_ptr = ptype.replace("const", "").replace("*", "").strip()
-        if pname == "ops" or (clean_no_ptr.endswith("Ops") and "*" in ptype):
+        clean_no_ptr = ptype.replace("const", "").replace("*", "").replace("&", "").strip()
+        if pname == "ops" or (clean_no_ptr.endswith("Ops") and ("*" in ptype or "&" in ptype)):
             continue
         if idx == 0 and pname in ("self", "this_va", "self_va"):
             if not _is_scalar_u32_compatible(ptype):
@@ -707,11 +707,11 @@ def _emit_direct_adapter(sym: RecoveredSymbol) -> str:
     ops_type_name: str | None = None
 
     for idx, (ptype, pname) in enumerate(sym.params):
-        clean_no_ptr = ptype.replace("const", "").replace("*", "").strip()
-        if pname == "ops" or (clean_no_ptr.endswith("Ops") and "*" in ptype):
+        clean_no_ptr = ptype.replace("const", "").replace("*", "").replace("&", "").strip()
+        if pname == "ops" or (clean_no_ptr.endswith("Ops") and ("*" in ptype or "&" in ptype)):
             needs_ops = True
             ops_type_name = clean_no_ptr
-            call_args.append("&callee_ops")
+            call_args.append("&callee_ops" if "*" in ptype else "callee_ops")
             used_vars.add("caller_ops")
             continue
         if idx == 0 and pname in ("self", "this_va", "self_va"):
@@ -759,6 +759,7 @@ def _emit_direct_adapter(sym: RecoveredSymbol) -> str:
         "    std::uint32_t arg7 = 0u) {",
     ]
     lines.extend(unused_lines)
+    lines.append("    g_direct_calls_executed.fetch_add(1u, std::memory_order_relaxed);")
     if needs_ops and ops_type_name is not None:
         lines.extend(_emit_ops_adapter_setup(ops_type_name, sym.namespace))
 
@@ -868,9 +869,56 @@ def _resolve_module_dirs(
     return resolved
 
 
+_STRUCT_DEF_RE = re.compile(
+    r"(?P<head>^\s*struct\s+(?:alignas\([^)]+\)\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\{)",
+    re.MULTILINE,
+)
+
+
+def _guard_duplicate_structs_in_header(text: str, duplicate_structs: set[str]) -> str:
+    """Wrap duplicate `struct Name { ... };` definitions in include-guard macros."""
+    if not duplicate_structs:
+        return text
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _STRUCT_DEF_RE.search(text, pos)
+        if not m:
+            out.append(text[pos:])
+            break
+        sname = m.group("name")
+        if sname not in duplicate_structs:
+            out.append(text[pos : m.end()])
+            pos = m.end()
+            continue
+        # Walk balanced braces from the '{' at m.end() - 1 to matching '};'
+        brace_depth = 1
+        i = m.end()
+        while i < n and brace_depth > 0:
+            ch = text[i]
+            if ch == "{":
+                brace_depth += 1
+            elif ch == "}":
+                brace_depth -= 1
+            i += 1
+        while i < n and text[i] in " \t\r\n":
+            i += 1
+        if i < n and text[i] == ";":
+            i += 1
+        macro = f"WIN2WIN_STRUCT_{sname}_DEFINED"
+        out.append(text[pos : m.start()])
+        out.append(f"\n#ifndef {macro}\n#define {macro}\n")
+        out.append(text[m.start() : i])
+        out.append(f"\n#endif  // {macro}\n")
+        pos = i
+    return "".join(out)
+
+
 def link_modules(
     module_dirs: Sequence[Path],
     out_dir: Path,
+    extra_adapter_vas: Iterable[int] | None = None,
 ) -> dict[str, object]:
     """Link multiple reconstructed profile directories with direct C++ calls.
 
@@ -886,9 +934,24 @@ def link_modules(
         va: sym for va, sym in sym_index.items() if is_symbol_adaptable(sym)
     }
 
+    # Detect struct definitions duplicated across multiple profile headers
+    struct_owners: dict[str, set[str]] = defaultdict(set)
+    all_hpps: list[Path] = []
+    for pdir in dirs:
+        for hpp in sorted(pdir.glob("*.hpp")):
+            all_hpps.append(hpp)
+            htext = hpp.read_text(encoding="utf-8", errors="ignore")
+            for sm in _STRUCT_DEF_RE.finditer(htext):
+                struct_owners[sm.group("name")].add(hpp.name)
+    duplicate_structs = {name for name, owners in struct_owners.items() if len(owners) > 1}
+
     copied_headers: list[str] = []
     rewritten_cpps: list[str] = []
     used_adapter_vas: set[int] = set()
+    if extra_adapter_vas:
+        for va in extra_adapter_vas:
+            if va in adaptable_symbols:
+                used_adapter_vas.add(va)
     total_rewritten = 0
     total_remaining = 0
     module_reports: list[dict[str, object]] = []
@@ -896,7 +959,12 @@ def link_modules(
     for pdir in dirs:
         for hpp in sorted(pdir.glob("*.hpp")):
             dst_hpp = out_path / hpp.name
-            shutil.copy2(hpp, dst_hpp)
+            if duplicate_structs:
+                htext = hpp.read_text(encoding="utf-8", errors="ignore")
+                guarded = _guard_duplicate_structs_in_header(htext, duplicate_structs)
+                dst_hpp.write_text(guarded, encoding="utf-8", newline="\n")
+            else:
+                shutil.copy2(hpp, dst_hpp)
             if hpp.name not in copied_headers:
                 copied_headers.append(hpp.name)
 
@@ -934,6 +1002,7 @@ def link_modules(
         "// Auto-generated by tools/source-reconstruction/direct_call_linker.py",
         "// Direct C++ cross-module callee declarations and typed call adapters.",
         "",
+        "#include <atomic>",
         "#include <bit>",
         "#include <cstddef>",
         "#include <cstdint>",
@@ -946,46 +1015,139 @@ def link_modules(
             "",
             "namespace win2win::linked {",
             "",
+            "inline std::atomic<std::uint64_t> g_direct_calls_executed{0u};",
+            "",
+            "struct FallbackHooks {",
+            "    std::uint32_t(__cdecl* invoke_callee_7)(",
+            "        std::uint32_t, std::uint32_t, std::uint32_t,",
+            "        std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) = nullptr;",
+            "    std::uint32_t(__cdecl* invoke_callee_11)(",
+            "        std::uint32_t, std::uint32_t, std::uint32_t,",
+            "        std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,",
+            "        std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) = nullptr;",
+            "    std::uint32_t(__cdecl* invoke_vcall_12)(",
+            "        std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,",
+            "        std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,",
+            "        std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) = nullptr;",
+            "    std::uint32_t(__cdecl* call_fn_6)(",
+            "        std::uint32_t, std::uint32_t,",
+            "        std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) = nullptr;",
+            "    std::uint32_t(__cdecl* read_vptr)(std::uint32_t) = nullptr;",
+            "    std::uint32_t(__stdcall* tls_alloc)() = nullptr;",
+            "    int(__stdcall* tls_free)(std::uint32_t) = nullptr;",
+            "    void(__stdcall* init_cs)(void*) = nullptr;",
+            "    int(__stdcall* init_cs_spin)(void*, std::uint32_t) = nullptr;",
+            "    void(__stdcall* delete_cs)(void*) = nullptr;",
+            "    int(__cdecl* register_atexit)(void(__cdecl*)()) = nullptr;",
+            "    void(__cdecl* free_memory)(void*) = nullptr;",
+            "    void* context = nullptr;",
+            "    std::uint8_t (*read_u8)(void*, std::uint32_t) = nullptr;",
+            "    std::uint16_t (*read_u16)(void*, std::uint32_t) = nullptr;",
+            "    std::uint32_t (*read_u32)(void*, std::uint32_t) = nullptr;",
+            "    void (*write_u8)(void*, std::uint32_t, std::uint8_t) = nullptr;",
+            "    void (*write_u16)(void*, std::uint32_t, std::uint16_t) = nullptr;",
+            "    void (*write_u32)(void*, std::uint32_t, std::uint32_t) = nullptr;",
+            "};",
+            "",
+            "inline FallbackHooks g_fallback_hooks{};",
+            "",
             "template <typename DstOps, typename SrcOps>",
             "inline void copy_compatible_ops(DstOps& dst, const SrcOps* src) {",
-            "    if (src == nullptr) {",
-            "        return;",
+            "    if (src != nullptr) {",
+            "        if constexpr (requires { dst.invoke_callee = src->invoke_callee; }) {",
+            "            dst.invoke_callee = src->invoke_callee;",
+            "        }",
+            "        if constexpr (requires { dst.invoke_vcall = src->invoke_vcall; }) {",
+            "            dst.invoke_vcall = src->invoke_vcall;",
+            "        }",
+            "        if constexpr (requires { dst.call_fn = src->call_fn; }) {",
+            "            dst.call_fn = src->call_fn;",
+            "        }",
+            "        if constexpr (requires { dst.read_vptr = src->read_vptr; }) {",
+            "            dst.read_vptr = src->read_vptr;",
+            "        }",
+            "        if constexpr (requires { dst.read_u8 = src->read_u8; }) {",
+            "            dst.read_u8 = src->read_u8;",
+            "        }",
+            "        if constexpr (requires { dst.read_u16 = src->read_u16; }) {",
+            "            dst.read_u16 = src->read_u16;",
+            "        }",
+            "        if constexpr (requires { dst.read_u32 = src->read_u32; }) {",
+            "            dst.read_u32 = src->read_u32;",
+            "        }",
+            "        if constexpr (requires { dst.write_u8 = src->write_u8; }) {",
+            "            dst.write_u8 = src->write_u8;",
+            "        }",
+            "        if constexpr (requires { dst.write_u16 = src->write_u16; }) {",
+            "            dst.write_u16 = src->write_u16;",
+            "        }",
+            "        if constexpr (requires { dst.write_u32 = src->write_u32; }) {",
+            "            dst.write_u32 = src->write_u32;",
+            "        }",
+            "        if constexpr (requires { dst.stack_base_va = src->stack_base_va; }) {",
+            "            dst.stack_base_va = src->stack_base_va;",
+            "        }",
+            "        if constexpr (requires { dst.context = src->context; }) {",
+            "            dst.context = src->context;",
+            "        }",
             "    }",
-            "    if constexpr (requires { dst.invoke_callee = src->invoke_callee; }) {",
-            "        dst.invoke_callee = src->invoke_callee;",
+            "    // Populate any unmatched/null hooks from global standalone Win32 fallbacks.",
+            "    if constexpr (requires { dst.invoke_callee = g_fallback_hooks.invoke_callee_7; }) {",
+            "        if (dst.invoke_callee == nullptr) dst.invoke_callee = g_fallback_hooks.invoke_callee_7;",
             "    }",
-            "    if constexpr (requires { dst.invoke_vcall = src->invoke_vcall; }) {",
-            "        dst.invoke_vcall = src->invoke_vcall;",
+            "    if constexpr (requires { dst.invoke_callee = g_fallback_hooks.invoke_callee_11; }) {",
+            "        if (dst.invoke_callee == nullptr) dst.invoke_callee = g_fallback_hooks.invoke_callee_11;",
             "    }",
-            "    if constexpr (requires { dst.call_fn = src->call_fn; }) {",
-            "        dst.call_fn = src->call_fn;",
+            "    if constexpr (requires { dst.invoke_vcall = g_fallback_hooks.invoke_vcall_12; }) {",
+            "        if (dst.invoke_vcall == nullptr) dst.invoke_vcall = g_fallback_hooks.invoke_vcall_12;",
             "    }",
-            "    if constexpr (requires { dst.read_vptr = src->read_vptr; }) {",
-            "        dst.read_vptr = src->read_vptr;",
+            "    if constexpr (requires { dst.call_fn = g_fallback_hooks.call_fn_6; }) {",
+            "        if (dst.call_fn == nullptr) dst.call_fn = g_fallback_hooks.call_fn_6;",
             "    }",
-            "    if constexpr (requires { dst.read_u8 = src->read_u8; }) {",
-            "        dst.read_u8 = src->read_u8;",
+            "    if constexpr (requires { dst.read_vptr = g_fallback_hooks.read_vptr; }) {",
+            "        if (dst.read_vptr == nullptr) dst.read_vptr = g_fallback_hooks.read_vptr;",
             "    }",
-            "    if constexpr (requires { dst.read_u16 = src->read_u16; }) {",
-            "        dst.read_u16 = src->read_u16;",
+            "    if constexpr (requires { dst.tls_alloc = g_fallback_hooks.tls_alloc; }) {",
+            "        if (dst.tls_alloc == nullptr) dst.tls_alloc = g_fallback_hooks.tls_alloc;",
             "    }",
-            "    if constexpr (requires { dst.read_u32 = src->read_u32; }) {",
-            "        dst.read_u32 = src->read_u32;",
+            "    if constexpr (requires { dst.tls_free = g_fallback_hooks.tls_free; }) {",
+            "        if (dst.tls_free == nullptr) dst.tls_free = g_fallback_hooks.tls_free;",
             "    }",
-            "    if constexpr (requires { dst.write_u8 = src->write_u8; }) {",
-            "        dst.write_u8 = src->write_u8;",
+            "    if constexpr (requires { dst.init_cs = g_fallback_hooks.init_cs; }) {",
+            "        if (dst.init_cs == nullptr) dst.init_cs = g_fallback_hooks.init_cs;",
             "    }",
-            "    if constexpr (requires { dst.write_u16 = src->write_u16; }) {",
-            "        dst.write_u16 = src->write_u16;",
+            "    if constexpr (requires { dst.init_cs_spin = g_fallback_hooks.init_cs_spin; }) {",
+            "        if (dst.init_cs_spin == nullptr) dst.init_cs_spin = g_fallback_hooks.init_cs_spin;",
             "    }",
-            "    if constexpr (requires { dst.write_u32 = src->write_u32; }) {",
-            "        dst.write_u32 = src->write_u32;",
+            "    if constexpr (requires { dst.delete_cs = g_fallback_hooks.delete_cs; }) {",
+            "        if (dst.delete_cs == nullptr) dst.delete_cs = g_fallback_hooks.delete_cs;",
             "    }",
-            "    if constexpr (requires { dst.stack_base_va = src->stack_base_va; }) {",
-            "        dst.stack_base_va = src->stack_base_va;",
+            "    if constexpr (requires { dst.register_atexit = g_fallback_hooks.register_atexit; }) {",
+            "        if (dst.register_atexit == nullptr) dst.register_atexit = g_fallback_hooks.register_atexit;",
             "    }",
-            "    if constexpr (requires { dst.context = src->context; }) {",
-            "        dst.context = src->context;",
+            "    if constexpr (requires { dst.free_memory = g_fallback_hooks.free_memory; }) {",
+            "        if (dst.free_memory == nullptr) dst.free_memory = g_fallback_hooks.free_memory;",
+            "    }",
+            "    if constexpr (requires { dst.context = g_fallback_hooks.context; }) {",
+            "        if (dst.context == nullptr) dst.context = g_fallback_hooks.context;",
+            "    }",
+            "    if constexpr (requires { dst.read_u8 = g_fallback_hooks.read_u8; }) {",
+            "        if (dst.read_u8 == nullptr) dst.read_u8 = g_fallback_hooks.read_u8;",
+            "    }",
+            "    if constexpr (requires { dst.read_u16 = g_fallback_hooks.read_u16; }) {",
+            "        if (dst.read_u16 == nullptr) dst.read_u16 = g_fallback_hooks.read_u16;",
+            "    }",
+            "    if constexpr (requires { dst.read_u32 = g_fallback_hooks.read_u32; }) {",
+            "        if (dst.read_u32 == nullptr) dst.read_u32 = g_fallback_hooks.read_u32;",
+            "    }",
+            "    if constexpr (requires { dst.write_u8 = g_fallback_hooks.write_u8; }) {",
+            "        if (dst.write_u8 == nullptr) dst.write_u8 = g_fallback_hooks.write_u8;",
+            "    }",
+            "    if constexpr (requires { dst.write_u16 = g_fallback_hooks.write_u16; }) {",
+            "        if (dst.write_u16 == nullptr) dst.write_u16 = g_fallback_hooks.write_u16;",
+            "    }",
+            "    if constexpr (requires { dst.write_u32 = g_fallback_hooks.write_u32; }) {",
+            "        if (dst.write_u32 == nullptr) dst.write_u32 = g_fallback_hooks.write_u32;",
             "    }",
             "}",
             "",

@@ -15,4 +15,4 @@ python -B win2win.py cleanroom materialize --recipe <recipe.json> --pe <your_app
 python -B demo/quickstart_demo.py
 ```
 
-See [docs/security-and-av.md](../../docs/security-and-av.md) and `tools/source-reconstruction/cleanroom_recipes.py` for full clean-room provenance and private-pack backup details.
+See [docs/security-and-av.md](../../../docs/security-and-av.md) and `tools/source-reconstruction/cleanroom_recipes.py` for full clean-room provenance and private-pack backup details.

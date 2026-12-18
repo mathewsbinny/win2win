@@ -134,35 +134,32 @@ Filesystem and registry writes are disabled by default. This is a compatibility
 boundary, not an OS security sandbox; run generated programs only with trusted
 inputs and data.
 
-## Win32 reconstruction toolchain
+## Win32 reconstruction & native x64 toolchain
 
-The Win32 source reconstruction tools live under
-[`tools/source-reconstruction/`](../tools/source-reconstruction/README.md).
-They recover selected functions and build PE32 fixtures with an x86 MSVC
-toolchain. The regular Win2Win CLI still emits native x64 projects and
-retains its own build and runtime dependencies.
+The Phase 1 & Phase 2 toolchain lives under
+[`tools/source-reconstruction/`](../tools/source-reconstruction/README.md) and is
+invoked through the unified [`win2win.py`](../win2win.py) CLI. Public
+`origin/main` is 100% DMCA-clean (enforced by `cleanroom_recipes.py --audit --strict`):
+target-specific profiles are materialized locally from user-owned PE32 images.
+
+Core reconstruction and widening stages:
+- **Bulk lifters & Ghidra bridge:** `bulk_init_recovery.py`, `bulk_rtti_recovery.py`,
+  `bulk_leaf_recovery.py`, `bulk_callgraph_recovery.py`, `bulk_cfg_recovery.py`
+  (`O(N)` Lengauer-Tarjan dominator structuring), and `ghidra_batch_giant.py` +
+  `ghidra_scripts/ExportGiantDecomp.java`.
+- **Post-lift raising & standalone Win32 linking:** `raise_cfg_to_typed_cpp.py`,
+  `direct_call_linker.py`, `build_standalone_win32.py`, `program_db.py`,
+  `propagate_structs.py`, and `cluster_templates.py`.
+- **Declarative verification & hybrid loading:** `run_profile.py` (with Unicorn
+  dirty-page snapshot pooling), `verify_profiles_parallel.py` (`--auto-bisect`),
+  in-process hybrid detours, and AV-friendly `proxy_loader/` (`dinput8.dll` / `version.dll`).
+- **Phase 2 automated x64 widening:** `classify_widths.py`, `widen_x64.py`,
+  `verify_native_x64_profile.py`, `verify_high_addr_x64.py`, `run_autonomous_pipeline.py`,
+  and `perf_regression_gate.py`.
 
 The [Win32 reconstruction compatibility workflow](../.github/workflows/win32-reconstruction.yml)
-builds only the Win2Win analyzer before running the x86 fixtures. The core
-Windows workflow verifies the x64 CLI and runtime independently.
-The compatibility workflow also checks that the reconstruction consumer can
-read the analyzer's versioned function index and pinned graph streams.
-
-The Python reconstruction tools consume a PE, a hash-bound function index,
-and pinned graph streams. Shared emulation, Win32 fixture builds, and receipt
-generation live in `reconstruction_runner.py`, and new modules are verified
-declaratively through `run_profile.py` (`win2win.reconstruction-profile.v1`)
-rather than bespoke per-stage scripts. Comparison tools report linked function
-bytes, base relocations, behavior, and whole-file identity separately. The batch
-runner verifies these receipts and runs the labelled Verification Mode suite.
-Checkpoint assembly takes verified module inputs and keeps startup
-implementation and promotion evidence together.
-
-Offline replay checkpoints are local verification artifacts. Each replay
-driver declares the input identities, CPU registers, memory mappings and
-modeled state required for its continuation. An authored Win32 fixture tests
-fresh-process restoration. Target-specific startup traces and installed game
-assets stay in the private evidence workspace.
+enforces clean-room compliance and qualifies the authored Win32/x64 fixtures and
+portable handoff independently of any game assets.
 
 ## Failure and evidence model
 
@@ -204,6 +201,7 @@ inventory in [manifest.md](manifest.md).
   `directsound.cpp`, `directinput8.cpp`, `gui.cpp`, and networking/COM layers).
 - `tests/`: unit, conformance, fixture, and platform-boundary tests.
 - `tools/`: project creation, validation, and Windows build drivers.
+- `tools/source-reconstruction/`: Phase 1/2 bulk lifters, CFG raiser, direct-call linker, standalone Win32 builder, Clang AST x64 widener, clean-room recipes, proxy loader, and sandboxing/diagnostics tools.
 - `verification/`: scoped machine-readable evidence and source hashes.
 
-The [maintenance audit](maintenance-audit.md) records the checked repository boundaries and the next refactoring priorities.
+See [security-and-av.md](security-and-av.md) for proxy-loader, code-signing, and sandboxing boundaries.

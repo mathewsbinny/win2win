@@ -28,15 +28,20 @@ bit-exact behavioral parity:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 from dataclasses import dataclass, field
+import glob
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import sys
+import time
 from typing import Any
 
 REPORT_SCHEMA = "win2win.ssa-raise-report.v1"
+BATCH_REPORT_SCHEMA = "win2win.ssa-raise-batch-report.v1"
 
 K_FRAME_BASE_VA = 0x31003000
 K_FRAME_SIZE = 0x1000
@@ -807,6 +812,8 @@ class StackAnalysis:
     direct_frame_slots: dict[int, int] = field(default_factory=dict)
     # Whether any scalar xmm[k].u32[0] is used (simple scalar promotion)
     scalar_xmm_regs: set[int] = field(default_factory=set)
+    # Whether lightweight X87Stack fpu{} is used
+    uses_x87: bool = False
     # Stack offsets that are written after prologue
     written_slots: set[int] = field(default_factory=set)
     # Stack offsets used exclusively with u32_to_f32 / f32_to_u32
@@ -836,14 +843,26 @@ def _check_raw_frame_usage(stmts: list[str]) -> tuple[str | None, dict[int, int]
     return None, direct_slots
 
 
-def _check_xmm_and_fpu(stmts: list[str]) -> tuple[str | None, set[int]]:
-    """Check if FPU or non-scalar XMM prevents CfgCpuState removal."""
+def _check_xmm_and_fpu(stmts: list[str]) -> tuple[str | None, set[int], bool]:
+    """Check if FPU or non-scalar XMM prevents CfgCpuState removal.
+
+    Allows:
+      - Lightweight x87 FPU stack ops (``fpu_push``, ``fpu_pop``, ``fpu_reg``, ``st.fpu_cw``)
+        raised to a local ``X87Stack fpu{};`` helper.
+      - Scalar SSE ``xmm0..xmm7`` float locals (``float xmmK = 0.0f;``) when only scalar
+        ``u32[0]`` / ``movss`` / ``xorps``-zeroing ops are used (no packed 128-bit lanes).
+    """
     scalar_xmms: set[int] = set()
+    uses_x87 = False
+    _ALLOWED_FPU_TOKS = {"fpu_push", "fpu_pop", "fpu_reg", "st.fpu_cw"}
     for s in stmts:
         if "fpu_" in s or "st.fpu_" in s:
-            return "fpu_state", set()
+            toks = re.findall(r"(?:st\.)?fpu_[A-Za-z0-9_]+", s)
+            if not toks or any(t not in _ALLOWED_FPU_TOKS for t in toks):
+                return "fpu_state", set(), False
+            uses_x87 = True
         if "XmmVal" in s or "xmm_get_f64" in s or "xmm_set_f64" in s:
-            return "vector_xmm_state", set()
+            return "vector_xmm_state", set(), False
         if "st.xmm" in s:
             # Allow simple movss-style scalar load:
             # st.xmm[K].u32[0] = <expr>; st.xmm[K].u32[1] = 0u; st.xmm[K].u32[2] = 0u; st.xmm[K].u32[3] = 0u;
@@ -867,14 +886,14 @@ def _check_xmm_and_fpu(stmts: list[str]) -> tuple[str | None, set[int]]:
             if m_zero:
                 scalar_xmms.add(int(m_zero.group(1)))
                 continue
-            # Allow scalar u32[0] read/write (and reject u32[1..3] or dynamic u32[i_])
-            if re.search(r"st\.xmm\[\d+\]\.u32\[(?!0\])", s):
-                return "vector_xmm_state", set()
+            # Reject whole-register copy `st.xmm[A] = st.xmm[B]` or packed lanes u32[1..3] / u32[i_]
+            if re.search(r"st\.xmm\[\d+\](?!\.u32\[0\])", s):
+                return "vector_xmm_state", set(), False
             for xm in _ST_XMM_RE.finditer(s):
                 if xm.group(2) != "0":
-                    return "vector_xmm_state", set()
+                    return "vector_xmm_state", set(), False
                 scalar_xmms.add(int(xm.group(1)))
-    return None, scalar_xmms
+    return None, scalar_xmms, uses_x87
 
 
 def analyze_stack_and_eligibility(
@@ -885,7 +904,7 @@ def analyze_stack_and_eligibility(
     if frame_err:
         return StackAnalysis(eligible=False, fallback_reason=frame_err)
 
-    fp_err, scalar_xmms = _check_xmm_and_fpu(stmts)
+    fp_err, scalar_xmms, uses_x87 = _check_xmm_and_fpu(stmts)
     if fp_err:
         return StackAnalysis(eligible=False, fallback_reason=fp_err)
 
@@ -925,15 +944,29 @@ def analyze_stack_and_eligibility(
         slot_widths[4 * (a + 1)] = 4
 
     def record_slot(off: int, width: int, is_write: bool, is_float: bool = False) -> str | None:
-        # Check for overlapping mixed-width slots
-        for existing_off, existing_w in slot_widths.items():
-            if existing_off == off:
-                if existing_w != width:
+        # Support mixed-width accesses on the same stack slot offset (e.g. 32-bit arg/local
+        # read or written at 8/16-bit width) by widening storage to max(existing_w, width)
+        # and applying explicit masking on sub-width accesses.
+        if off in slot_widths:
+            existing_w = slot_widths[off]
+            if existing_w != width:
+                if existing_w not in (1, 2, 4, 8) or width not in (1, 2, 4, 8):
                     return "mixed_width_stack_slot"
-            else:
+                new_w = max(existing_w, width)
+                if new_w > existing_w:
+                    for other_off, other_w in slot_widths.items():
+                        if other_off != off and not (
+                            off + new_w <= other_off or other_off + other_w <= off
+                        ):
+                            return "overlapping_stack_slot"
+                slot_widths[off] = new_w
+                non_float_slots.add(off)
+                is_float = False
+        else:
+            for existing_off, existing_w in slot_widths.items():
                 if not (off + width <= existing_off or existing_off + existing_w <= off):
                     return "overlapping_stack_slot"
-        slot_widths[off] = width
+            slot_widths[off] = width
         if is_write:
             written_slots.add(off)
         if is_float:
@@ -1064,9 +1097,6 @@ def analyze_stack_and_eligibility(
                             e = record_slot(off, w, is_write=True, is_float=is_flt)
                             if e:
                                 mem_err = e
-                    # Also check if esp/ebp is being stored as a value into memory
-                    if re.search(r"\bst\.esp\b", args[3]):
-                        mem_err = "esp_escape"
                 return None
             replace_call_exprs(s, fn_prefix, _check_w)
             if mem_err:
@@ -1128,6 +1158,7 @@ def analyze_stack_and_eligibility(
         slot_widths=slot_widths,
         direct_frame_slots=direct_frame,
         scalar_xmm_regs=scalar_xmms,
+        uses_x87=uses_x87,
         written_slots=written_slots,
         float_slots=pure_float_slots,
     )
@@ -1200,21 +1231,29 @@ def promote_stack_and_mem(
 
     def rewrite_mem_reads(expr: str, esp_d: int | None, ebp_d: int | None) -> str:
         res = expr
-        for fn, ops_fn in (
-            ("mem_r8", "ops->read_u8"),
-            ("mem_r16", "ops->read_u16"),
-            ("mem_r32", "ops->read_u32"),
-            ("mem_r64", "read_u64"),
+        for width, fn, ops_fn in (
+            (1, "mem_r8", "ops->read_u8"),
+            (2, "mem_r16", "ops->read_u16"),
+            (4, "mem_r32", "ops->read_u32"),
+            (8, "mem_r64", "read_u64"),
         ):
-            def _rep_r(args, _fn=fn, _ops_fn=ops_fn):
+            def _rep_r(args, _w=width, _fn=fn, _ops_fn=ops_fn):
                 if len(args) != 3:
                     return None
                 addr = strip_outer_parens(args[2])
                 is_stk, off = _eval_stack_addr_expr(addr, esp_d, ebp_d)
                 if is_stk and off is not None:
                     vname = ensure_slot_decl(off)
-                    if off in analysis.float_slots:
+                    slot_w = analysis.slot_widths.get(off, _w)
+                    if slot_decls.get(vname) == "float" and _w == 4:
                         return f"f32_to_u32({vname})"
+                    if _w < slot_w:
+                        if _w == 1:
+                            return f"static_cast<std::uint8_t>({vname} & 0xFFu)"
+                        if _w == 2:
+                            return f"static_cast<std::uint16_t>({vname} & 0xFFFFu)"
+                        if _w == 4:
+                            return f"static_cast<std::uint32_t>({vname} & 0xFFFFFFFFu)"
                     return vname
                 # Non-stack guest memory read
                 if _fn == "mem_r64":
@@ -1225,13 +1264,13 @@ def promote_stack_and_mem(
 
     def rewrite_mem_writes(stmt: str, esp_d: int | None, ebp_d: int | None) -> str:
         res = stmt
-        for fn, ops_fn in (
-            ("mem_w8", "ops->write_u8"),
-            ("mem_w16", "ops->write_u16"),
-            ("mem_w32", "ops->write_u32"),
-            ("mem_w64", "write_u64"),
+        for width, fn, ops_fn in (
+            (1, "mem_w8", "ops->write_u8"),
+            (2, "mem_w16", "ops->write_u16"),
+            (4, "mem_w32", "ops->write_u32"),
+            (8, "mem_w64", "write_u64"),
         ):
-            def _rep_w(args, _fn=fn, _ops_fn=ops_fn):
+            def _rep_w(args, _w=width, _fn=fn, _ops_fn=ops_fn):
                 if len(args) != 4:
                     return None
                 addr = strip_outer_parens(args[2])
@@ -1239,11 +1278,25 @@ def promote_stack_and_mem(
                 is_stk, off = _eval_stack_addr_expr(addr, esp_d, ebp_d)
                 if is_stk and off is not None:
                     vname = ensure_slot_decl(off)
-                    if off in analysis.float_slots:
+                    slot_w = analysis.slot_widths.get(off, _w)
+                    if slot_decls.get(vname) == "float" and _w == 4:
                         f_args = parse_call_expr(val, "f32_to_u32")
                         if f_args and len(f_args) == 1:
                             return f"{vname} = {strip_outer_parens(f_args[0])}"
                         return f"{vname} = u32_to_f32({val})"
+                    if _w < slot_w:
+                        if slot_w == 4 and _w == 1:
+                            return f"{vname} = ({vname} & 0xFFFFFF00u) | (static_cast<std::uint32_t>({val}) & 0xFFu)"
+                        if slot_w == 4 and _w == 2:
+                            return f"{vname} = ({vname} & 0xFFFF0000u) | (static_cast<std::uint32_t>({val}) & 0xFFFFu)"
+                        if slot_w == 2 and _w == 1:
+                            return f"{vname} = static_cast<std::uint16_t>(({vname} & 0xFF00u) | (static_cast<std::uint32_t>({val}) & 0xFFu))"
+                        if slot_w == 8 and _w == 1:
+                            return f"{vname} = ({vname} & 0xFFFFFFFFFFFFFF00ull) | (static_cast<std::uint64_t>({val}) & 0xFFull)"
+                        if slot_w == 8 and _w == 2:
+                            return f"{vname} = ({vname} & 0xFFFFFFFFFFFF0000ull) | (static_cast<std::uint64_t>({val}) & 0xFFFFull)"
+                        if slot_w == 8 and _w == 4:
+                            return f"{vname} = ({vname} & 0xFFFFFFFF00000000ull) | (static_cast<std::uint64_t>({val}) & 0xFFFFFFFFull)"
                     return f"{vname} = {val}"
                 if _fn == "mem_w64":
                     return f"write_u64(ops, {addr}, {val})"
@@ -1327,8 +1380,8 @@ def promote_stack_and_mem(
         if m_xload:
             k = m_xload.group(1)
             rhs = rewrite_mem_reads(m_xload.group(2), esp_d, ebp_d)
-            rhs = _strip_st_prefix(rhs)
-            new_stmts.append(f"xmm{k} = {rhs};")
+            rhs = _simplify_float_casts(_strip_st_prefix(rhs))
+            new_stmts.append(f"xmm{k} = {_to_float_expr(rhs)};")
             continue
 
         # Simple scalar xmm xorps zeroing
@@ -1338,7 +1391,16 @@ def promote_stack_and_mem(
             s,
         )
         if m_xzero:
-            new_stmts.append(f"xmm{m_xzero.group(1)} = 0u;")
+            new_stmts.append(f"xmm{m_xzero.group(1)} = 0.0f;")
+            continue
+
+        # Direct scalar xmm assignment: st.xmm[K].u32[0] = <expr>;
+        m_xassign = re.match(r"^st\.xmm\[(\d+)\]\.u32\[0\]\s*=\s*(.+);$", s)
+        if m_xassign:
+            k = m_xassign.group(1)
+            rhs = rewrite_mem_reads(m_xassign.group(2), esp_d, ebp_d)
+            rhs = _simplify_float_casts(_strip_st_prefix(rhs))
+            new_stmts.append(f"xmm{k} = {_to_float_expr(rhs)};")
             continue
 
         # Step budget guard
@@ -1360,11 +1422,11 @@ def promote_stack_and_mem(
         s_cur = rewrite_mem_reads(s_cur, esp_d, ebp_d)
         s_cur = rewrite_mem_writes(s_cur, esp_d, ebp_d)
 
-        # Simplify u32_to_f32(f32_to_u32(flt_XX)) -> flt_XX
-        s_cur = re.sub(r"\bu32_to_f32\(f32_to_u32\((flt_[0-9a-fA-F_]+)\)\)", r"\1", s_cur)
-
-        # Replace st.xmm[K].u32[0] -> xmmK, st.<reg> -> <reg>, st.<flag> -> <flag>
+        # Replace st.xmm[K].u32[0] -> f32_to_u32(xmmK), fpu_* -> x87_*, st.<reg> -> <reg>, st.<flag> -> <flag>
         s_cur = _strip_st_prefix(s_cur)
+
+        # Simplify u32_to_f32(f32_to_u32(flt_XX / xmmK)) -> flt_XX / xmmK
+        s_cur = _simplify_float_casts(s_cur)
 
         # Optional callee signature annotation
         if callee_sigs and "ops->call_fn(" in s_cur:
@@ -1394,8 +1456,30 @@ def promote_stack_and_mem(
     return new_stmts, slot_decls
 
 
+def _simplify_float_casts(text: str) -> str:
+    return re.sub(
+        r"\bu32_to_f32\(f32_to_u32\((flt_[0-9a-fA-F_]+|xmm\d+)\)\)",
+        r"\1",
+        text,
+    )
+
+
+def _to_float_expr(u32_expr: str) -> str:
+    s = strip_outer_parens(u32_expr)
+    f_args = parse_call_expr(s, "f32_to_u32")
+    if f_args and len(f_args) == 1:
+        return strip_outer_parens(f_args[0])
+    if s in ("0u", "0x0u"):
+        return "0.0f"
+    return f"u32_to_f32({s})"
+
+
 def _strip_st_prefix(text: str) -> str:
-    text = re.sub(r"\bst\.xmm\[(\d+)\]\.u32\[0\]", r"xmm\1", text)
+    text = re.sub(r"\bst\.xmm\[(\d+)\]\.u32\[0\]", r"f32_to_u32(xmm\1)", text)
+    text = text.replace("fpu_push(st,", "x87_push(fpu,")
+    text = text.replace("fpu_pop(st)", "x87_pop(fpu)")
+    text = text.replace("fpu_reg(st,", "x87_reg(fpu,")
+    text = re.sub(r"\bst\.fpu_cw\b", "fpu.cw", text)
     text = re.sub(r"\bst\.step_budget\b", "step_budget", text)
     text = _ST_REG_RE.sub(r"\1", text)
     text = _ST_FLAG_RE.sub(r"\1", text)
@@ -1431,6 +1515,8 @@ def _has_side_effects(stmt: str) -> bool:
             "push32(",
             "pop32(",
             "fpu_",
+            "x87_",
+            "fpu.",
             "step_budget",
         )
     ):
@@ -1513,13 +1599,17 @@ def _stmt_use_def(stmt: str, raised_mode: bool) -> tuple[set[str], set[str], boo
         # Conditional def does NOT kill previous value!
         return uses, set(), False
 
-    # imul block: { std::int64_t p_ = ...; ... cf = ov_; of = ov_; dest = (r_); }
-    if code.startswith("{ std::int64_t p_"):
+    # imul / mul block:
+    #   2/3-op imul: { std::int64_t p_ = ...; ... cf = ov_; of = ov_; dest = (r_); }
+    #   1-op imul/mul: { std::int64_t/uint64_t p_ = ...; eax = ...; edx = ...; cf = ...; of = ...; }
+    if code.startswith("{ std::int64_t p_") or code.startswith("{ std::uint64_t p_"):
         uses = _extract_vars(code, raised_mode)
         m_dest = re.search(r";\s*(?:st\.)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\(r_\);\s*\}$", code)
         defs = {"cf", "of"}
         if m_dest:
             defs.add(m_dest.group(1))
+        elif re.search(r"\b(?:st\.)?eax\s*=", code) and re.search(r"\b(?:st\.)?edx\s*=", code):
+            defs.update(("eax", "edx"))
         return uses, defs, False
 
     # div block: { std::uint32_t d_ = ...; if (d_ != 0u) { ... eax = ...; edx = ...; } }
@@ -1539,6 +1629,8 @@ def _stmt_use_def(stmt: str, raised_mode: bool) -> tuple[set[str], set[str], boo
         lhs = m_assign.group(1)
         rhs = m_assign.group(2)
         uses = _extract_vars(rhs, raised_mode)
+        if "push32(" in rhs or "pop32(" in rhs:
+            uses.add("esp")
         defs = {lhs}
         if "alu_inc(" in rhs or "alu_dec(" in rhs:
             # inc/dec preserve cf!
@@ -1563,7 +1655,10 @@ def _stmt_use_def(stmt: str, raised_mode: bool) -> tuple[set[str], set[str], boo
         return uses, {lhs}, False
 
     # Default: conservatively treat all referenced vars as uses, no defs
-    return _extract_vars(code, raised_mode), set(), False
+    uses = _extract_vars(code, raised_mode)
+    if "push32(" in code or "pop32(" in code:
+        uses.add("esp")
+    return uses, set(), False
 
 
 def compute_liveness(
@@ -2088,8 +2183,13 @@ def propagate_copies_and_cleanup(
                     stats.copies_propagated += 1
                 code = new_code
             _, defs, _ = _stmt_use_def(code, raised_mode=True)
-            for d in defs:
+            # Also invalidate any variable assigned inside compound blocks (imul/mul/div/cmov/lahf)
+            assigned = set(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:[+\-*/&|^]?=)(?!=)", code))
+            for d in defs | assigned:
                 init_vals.pop(d, None)
+                for k in list(init_vals):
+                    if re.search(rf"\b{re.escape(d)}\b", init_vals[k]):
+                        init_vals.pop(k, None)
             out1.append(f"{code}{comment}")
             if _GOTO_RE.match(code) or _RETURN_RE.match(code) or code.startswith("switch ("):
                 in_entry = False
@@ -2168,15 +2268,141 @@ def _subst_vars(expr: str, mapping: dict[str, str]) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _find_fallback_uninit_stack_reads(stmts: list[str]) -> tuple[set[int], set[int]]:
+    """Approximate ``(uninit_neg_reads, written_neg_slots)`` for a fallback function.
+
+    Used only for shared-``ops``-stack translation units (where ``CfgCpuState`` has
+    no isolated ``frame[kFrameSize]`` array and fallback functions share
+    ``g_state.stack_frame`` across calls) so that any raised function immediately
+    preceding a fallback function that reads an uninitialized negative stack slot
+    preserves exact shared-stack parity with Unicorn.
+    """
+    blocks = build_cfg(stmts)
+    if not blocks:
+        return set(), set()
+
+    in_esp: dict[int, int | None] = {0: 0}
+    in_ebp: dict[int, int | None] = {0: None}
+    worklist: list[int] = [0]
+    written_any: set[int] = set()
+    read_before_write: set[int] = set()
+
+    # Single-pass topological/BFS approximation tracking per-block definite writes
+    in_written: dict[int, set[int]] = {0: set()}
+
+    while worklist:
+        bid = worklist.pop(0)
+        b = blocks[bid]
+        esp_d = in_esp[bid]
+        ebp_d = in_ebp[bid]
+        cur_written = set(in_written[bid])
+
+        for s in b.stmts:
+            if (
+                s.startswith("CfgCpuState ")
+                or s.startswith("init_cpu_state(")
+                or s == "(void)ops;"
+                or "kStackTopVa" in s
+            ):
+                continue
+            p_args = parse_call_expr(s.rstrip(";"), "push32")
+            if p_args is not None and len(p_args) == 3:
+                if esp_d is not None:
+                    esp_d -= 4
+                    cur_written.add(esp_d)
+                    written_any.add(esp_d)
+                continue
+            m_pop = re.match(
+                r"^st\.(eax|ecx|edx|ebx|esi|edi|ebp|esp)\s*=\s*\(?pop32\(st,\s*ops\)\)?;$",
+                s,
+            )
+            if m_pop:
+                if esp_d is not None:
+                    if esp_d < 0 and esp_d not in cur_written:
+                        read_before_write.add(esp_d)
+                    esp_d += 4
+                if m_pop.group(1) == "ebp":
+                    ebp_d = None
+                elif m_pop.group(1) == "esp":
+                    esp_d = None
+                continue
+            m_adj = re.match(r"^st\.esp\s*([+-])=\s*([^;]+);$", s)
+            if m_adj:
+                val = parse_u32_literal(m_adj.group(2))
+                if val is not None and esp_d is not None:
+                    esp_d += val if m_adj.group(1) == "+" else -val
+                else:
+                    esp_d = None
+                continue
+            m_as = re.match(r"^st\.esp\s*=\s*(.+);$", s)
+            if m_as:
+                rhs = strip_outer_parens(m_as.group(1))
+                if rhs == "st.ebp":
+                    esp_d = ebp_d
+                else:
+                    updated = False
+                    for fn_n, sgn in (("alu_add", 1), ("alu_sub", -1)):
+                        a = parse_call_expr(rhs, fn_n)
+                        if a is not None and len(a) == 5 and strip_outer_parens(a[1]) == "st.esp":
+                            c = parse_u32_literal(a[2])
+                            if c is not None and esp_d is not None:
+                                esp_d += sgn * c
+                                updated = True
+                                break
+                    if not updated:
+                        esp_d = None
+                continue
+            if re.match(r"^st\.ebp\s*=\s*\(?st\.esp\)?;$", s):
+                ebp_d = esp_d
+                continue
+            if re.match(r"^st\.ebp\s*=", s):
+                ebp_d = None
+
+            if esp_d is not None or ebp_d is not None:
+                for fn_p in ("mem_r8", "mem_r16", "mem_r32", "mem_r64"):
+                    def _cr(args):
+                        if len(args) == 3:
+                            is_s, off = _eval_stack_addr_expr(args[2], esp_d, ebp_d)
+                            if is_s and off is not None and off < 0 and off not in cur_written:
+                                read_before_write.add(off)
+                        return None
+                    replace_call_exprs(s, fn_p, _cr)
+                for fn_p in ("mem_w8", "mem_w16", "mem_w32", "mem_w64"):
+                    def _cw(args):
+                        if len(args) == 4:
+                            is_s, off = _eval_stack_addr_expr(args[2], esp_d, ebp_d)
+                            if is_s and off is not None:
+                                cur_written.add(off)
+                                written_any.add(off)
+                        return None
+                    replace_call_exprs(s, fn_p, _cw)
+
+        for succ in b.succs:
+            if succ not in in_esp:
+                in_esp[succ] = esp_d
+                in_ebp[succ] = ebp_d
+                in_written[succ] = set(cur_written)
+                worklist.append(succ)
+            else:
+                # Intersect definite writes at join points
+                new_w = in_written[succ] & cur_written
+                if new_w != in_written[succ]:
+                    in_written[succ] = new_w
+                    worklist.append(succ)
+
+    return read_before_write, written_any
+
+
 def raise_function(
     fn: ParsedFunction,
     callee_sigs: dict[str, dict[str, Any]],
     struct_hints: dict[str, dict[int, str]],
     symbol_names: dict[str, str],
-) -> tuple[str, FunctionStats, bool]:
+    force_fallback_reason: str | None = None,
+) -> tuple[str, FunctionStats, bool, bool]:
     """Transform a single CFG function.
 
-    Returns ``(emitted_cpp_text, stats, uses_cpu_flags_helper)``.
+    Returns ``(emitted_cpp_text, stats, uses_cpu_flags_helper, uses_x87_stack_helper)``.
     """
     stats = FunctionStats(
         name=fn.name,
@@ -2188,7 +2414,10 @@ def raise_function(
     param_names = [p[1] for p in fn.params]
     stmts = group_switch_lines(fn.body_lines)
 
-    analysis = analyze_stack_and_eligibility(stmts, param_names)
+    if force_fallback_reason is not None:
+        analysis = StackAnalysis(eligible=False, fallback_reason=force_fallback_reason)
+    else:
+        analysis = analyze_stack_and_eligibility(stmts, param_names)
 
     if not analysis.eligible:
         # Graceful hybrid fallback: keep CfgCpuState, but STILL apply dead-flag elimination!
@@ -2205,7 +2434,7 @@ def raise_function(
             fallback_reason=stats.fallback_reason,
         )
         stats.lines_after = len(rendered.splitlines())
-        return rendered, stats, False
+        return rendered, stats, False, False
 
     # Full SSA-Raising path (NO CfgCpuState!)
     stats.raised = True
@@ -2226,10 +2455,13 @@ def raise_function(
     # Determine which local variables and parameters are actually referenced in final_stmts
     all_code = "\n".join(s.split("/*", 1)[0] for s in final_stmts)
     used_idents = set(_IDENT_RE.findall(all_code))
+    uses_x87 = ("x87_" in all_code) or ("fpu." in all_code)
 
     decls: list[str] = []
     if uses_fl:
         decls.append("CpuFlags fl{};")
+    if uses_x87:
+        decls.append("X87Stack fpu; init_x87_stack(fpu);")
     if "step_budget" in used_idents:
         decls.append("std::uint32_t step_budget = 0u;")
 
@@ -2239,11 +2471,11 @@ def raise_function(
             init = "this_va" if reg == "ecx" else "0u"
             decls.append(f"std::uint32_t {reg} = {init};")
 
-    # Scalar XMM locals
+    # Scalar XMM float locals
     for k in sorted(analysis.scalar_xmm_regs):
         xname = f"xmm{k}"
         if xname in used_idents:
-            decls.append(f"std::uint32_t {xname} = 0u;")
+            decls.append(f"float {xname} = 0.0f;")
 
     # Promoted stack slots
     for vname in sorted(slot_decls):
@@ -2268,7 +2500,7 @@ def raise_function(
         fallback_reason=None,
     )
     stats.lines_after = len(rendered.splitlines())
-    return rendered, stats, uses_fl
+    return rendered, stats, uses_fl, uses_x87
 
 
 def _format_function(
@@ -2310,7 +2542,9 @@ def _format_function(
 # ---------------------------------------------------------------------------
 
 
-def build_raised_helpers(ops_type: str, include_cpu_flags: bool) -> str:
+def build_raised_helpers(
+    ops_type: str, include_cpu_flags: bool, include_x87_stack: bool = False
+) -> str:
     """Emit minimal [[maybe_unused]] CfgCpuState-free helpers for raised functions."""
     parts = [
         f"[[maybe_unused]] inline std::uint64_t read_u64(const {ops_type}* ops, std::uint32_t addr) {{",
@@ -2464,13 +2698,54 @@ def build_raised_helpers(ops_type: str, include_cpu_flags: bool) -> str:
                 "}",
             ]
         )
+    if include_x87_stack:
+        parts.extend(
+            [
+                "",
+                "struct X87Stack {",
+                "    double st[8];",
+                "    int top;",
+                "    std::uint16_t cw;",
+                "};",
+                "",
+                "[[maybe_unused]] inline void init_x87_stack(X87Stack& fpu) {",
+                "    volatile double* p = fpu.st;",
+                "    for (int i = 0; i < 8; ++i) {",
+                "        p[i] = 0.0;",
+                "    }",
+                "    fpu.top = 0;",
+                "    fpu.cw = 0x027Fu;",
+                "}",
+                "",
+                "[[maybe_unused]] inline void x87_push(X87Stack& fpu, double v) {",
+                "    fpu.top = (fpu.top - 1) & 7;",
+                "    fpu.st[fpu.top] = v;",
+                "}",
+                "",
+                "[[maybe_unused]] inline double x87_pop(X87Stack& fpu) {",
+                "    double v = fpu.st[fpu.top];",
+                "    fpu.top = (fpu.top + 1) & 7;",
+                "    return v;",
+                "}",
+                "",
+                "[[maybe_unused]] inline double& x87_reg(X87Stack& fpu, int idx) {",
+                "    return fpu.st[(fpu.top + idx) & 7];",
+                "}",
+            ]
+        )
     return "\n".join(parts)
 
 
-def build_minimal_preamble(original_preamble: str, ops_type: str, include_cpu_flags: bool) -> str:
+def build_minimal_preamble(
+    original_preamble: str,
+    ops_type: str,
+    include_cpu_flags: bool,
+    include_x87_stack: bool = False,
+) -> str:
     """When ZERO functions need CfgCpuState fallback, emit a clean CfgCpuState-free preamble."""
     # Extract #include lines and namespace opening
     includes = [l for l in original_preamble.splitlines() if l.strip().startswith("#include")]
+    has_emmintrin = any("<emmintrin.h>" in l for l in includes)
     lines = list(includes)
     lines.extend(
         [
@@ -2501,7 +2776,44 @@ def build_minimal_preamble(original_preamble: str, ops_type: str, include_cpu_fl
             "    return cvt.i;",
             "}",
             "",
-            build_raised_helpers(ops_type, include_cpu_flags),
+            "[[maybe_unused]] inline double u64_to_f64(std::uint64_t u) {",
+            "    union { std::uint64_t i; double d; } cvt;",
+            "    cvt.i = u;",
+            "    return cvt.d;",
+            "}",
+            "",
+            "[[maybe_unused]] inline std::uint64_t f64_to_u64(double d) {",
+            "    union { std::uint64_t i; double d; } cvt;",
+            "    cvt.d = d;",
+            "    return cvt.i;",
+            "}",
+        ]
+    )
+    if has_emmintrin:
+        lines.extend(
+            [
+                "",
+                "[[maybe_unused]] inline float hw_sqrtf(float x) {",
+                "    return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x)));",
+                "}",
+                "",
+                "[[maybe_unused]] inline double hw_sqrtd(double x) {",
+                "    return _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(x)));",
+                "}",
+                "",
+                "[[maybe_unused]] inline std::int32_t hw_round_f32_to_i32(float x) {",
+                "    return _mm_cvtss_si32(_mm_set_ss(x));",
+                "}",
+                "",
+                "[[maybe_unused]] inline std::int32_t hw_round_f64_to_i32(double x) {",
+                "    return _mm_cvtsd_si32(_mm_set_sd(x));",
+                "}",
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            build_raised_helpers(ops_type, include_cpu_flags, include_x87_stack),
             "",
             "} // namespace",
             "",
@@ -2511,11 +2823,16 @@ def build_minimal_preamble(original_preamble: str, ops_type: str, include_cpu_fl
     return "\n".join(lines)
 
 
-def inject_helpers_into_preamble(original_preamble: str, ops_type: str, include_cpu_flags: bool) -> str:
+def inject_helpers_into_preamble(
+    original_preamble: str,
+    ops_type: str,
+    include_cpu_flags: bool,
+    include_x87_stack: bool = False,
+) -> str:
     """When some functions keep CfgCpuState fallback, inject raised helpers before `} // namespace`."""
     marker = "} // namespace"
     idx = original_preamble.rfind(marker)
-    helpers = build_raised_helpers(ops_type, include_cpu_flags)
+    helpers = build_raised_helpers(ops_type, include_cpu_flags, include_x87_stack)
     if idx < 0:
         return original_preamble + "\n" + helpers
     return original_preamble[:idx] + "\n" + helpers + "\n\n" + original_preamble[idx:]
@@ -2542,20 +2859,71 @@ def raise_cpp_source(
     func_stats: list[FunctionStats] = []
     any_fallback = False
     any_uses_fl = False
+    any_uses_x87 = False
 
-    for fn in functions:
-        code, st, uses_fl = raise_function(fn, callee_sigs, struct_hints, symbol_names)
+    # In shared-ops-stack shards (where CfgCpuState has no isolated `frame[kFrameSize]`),
+    # fallback functions share `g_state.stack_frame` across sequential calls. If a fallback
+    # function reads an uninitialized negative stack slot, keep the exact preceding writer(s)
+    # for those offsets on `g_state.stack_frame` so Unicorn parity remains 100% bit-exact.
+    forced_fallbacks: set[int] = set()
+    shared_ops_stack = "frame[kFrameSize]" not in preamble
+    if shared_ops_stack and functions:
+        pre_stmts = [group_switch_lines(fn.body_lines) for fn in functions]
+        pre_analyses = [
+            analyze_stack_and_eligibility(st_list, [p[1] for p in fn.params])
+            for fn, st_list in zip(functions, pre_stmts)
+        ]
+        fb_written_cache: dict[int, set[int]] = {}
+        for j, an in enumerate(pre_analyses):
+            if an.eligible:
+                continue
+            uninit_reads, fb_w = _find_fallback_uninit_stack_reads(pre_stmts[j])
+            fb_written_cache[j] = fb_w
+            if not uninit_reads:
+                continue
+            remaining = set(uninit_reads)
+            for i in range(j - 1, -1, -1):
+                if not remaining:
+                    break
+                an_i = pre_analyses[i]
+                if not an_i.eligible:
+                    w_i = fb_written_cache.get(i)
+                    if w_i is None:
+                        _, w_i = _find_fallback_uninit_stack_reads(pre_stmts[i])
+                        fb_written_cache[i] = w_i
+                    remaining -= w_i
+                else:
+                    hit = an_i.written_slots & remaining
+                    if hit:
+                        forced_fallbacks.add(i)
+                        remaining -= hit
+
+    for idx, fn in enumerate(functions):
+        force_reason = "shared_stack_uninit_barrier" if idx in forced_fallbacks else None
+        code, st, uses_fl, uses_x87 = raise_function(
+            fn,
+            callee_sigs,
+            struct_hints,
+            symbol_names,
+            force_fallback_reason=force_reason,
+        )
         rendered_funcs.append(code)
         func_stats.append(st)
         if not st.raised:
             any_fallback = True
         if uses_fl:
             any_uses_fl = True
+        if uses_x87:
+            any_uses_x87 = True
 
     if any_fallback:
-        final_preamble = inject_helpers_into_preamble(preamble, ops_type, any_uses_fl)
+        final_preamble = inject_helpers_into_preamble(
+            preamble, ops_type, any_uses_fl, any_uses_x87
+        )
     else:
-        final_preamble = build_minimal_preamble(preamble, ops_type, any_uses_fl)
+        final_preamble = build_minimal_preamble(
+            preamble, ops_type, any_uses_fl, any_uses_x87
+        )
 
     raised_cpp = final_preamble + "\n\n" + "\n\n".join(rendered_funcs) + "\n\n" + epilogue + "\n"
 
@@ -2650,23 +3018,207 @@ def raise_profile_dir(
     return report
 
 
+def _natural_sort_key(path: Path) -> list[int | str]:
+    parts = re.split(r"(\d+)", path.name)
+    return [int(p) if p.isdigit() else p.lower() for p in parts]
+
+
+def _raise_one_shard_worker(
+    args_tuple: tuple[str, str, str | None, str | None, str | None],
+) -> dict[str, Any]:
+    prof_s, out_s, cs_s, sh_s, sn_s = args_tuple
+    return raise_profile_dir(
+        profile_dir=Path(prof_s),
+        out_dir=Path(out_s),
+        callee_sigs_path=Path(cs_s) if cs_s else None,
+        struct_hints_path=Path(sh_s) if sh_s else None,
+        symbol_names_path=Path(sn_s) if sn_s else None,
+    )
+
+
+def raise_profiles_batch(
+    profile_dirs: list[Path],
+    out_root: Path | None = None,
+    in_place: bool = False,
+    workers: int | None = None,
+    callee_sigs_path: Path | None = None,
+    struct_hints_path: Path | None = None,
+    symbol_names_path: Path | None = None,
+    report_out: Path | None = None,
+) -> dict[str, Any]:
+    """Raise multiple CFG profile directories in parallel and return a batch report.
+
+    Schema: ``win2win.ssa-raise-batch-report.v1``.
+    """
+    t0 = time.monotonic()
+    sorted_dirs = sorted((p.resolve() for p in profile_dirs if p.is_dir()), key=_natural_sort_key)
+    if not sorted_dirs:
+        raise FileNotFoundError("No profile directories matched for batch raising")
+    if not in_place and out_root is None:
+        raise ValueError("Either out_root or in_place=True must be specified for batch raising")
+
+    tasks: list[tuple[str, str, str | None, str | None, str | None]] = []
+    cs_s = str(callee_sigs_path.resolve()) if callee_sigs_path else None
+    sh_s = str(struct_hints_path.resolve()) if struct_hints_path else None
+    sn_s = str(symbol_names_path.resolve()) if symbol_names_path else None
+    for pdir in sorted_dirs:
+        target = pdir if in_place else (out_root.resolve() / pdir.name)
+        tasks.append((str(pdir), str(target), cs_s, sh_s, sn_s))
+
+    max_workers = workers if workers and workers > 0 else min(8, os.cpu_count() or 4, len(tasks))
+    reports: list[dict[str, Any]] = []
+    if max_workers <= 1 or len(tasks) == 1:
+        for t in tasks:
+            reports.append(_raise_one_shard_worker(t))
+    else:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers) as pool:
+            reports = list(pool.map(_raise_one_shard_worker, tasks))
+
+    total_funcs = sum(r["total_functions"] for r in reports)
+    raised_funcs = sum(r["raised_functions"] for r in reports)
+    fallback_funcs = sum(r["fallback_functions"] for r in reports)
+    agg_reasons: dict[str, int] = {}
+    for r in reports:
+        for k, v in r.get("fallback_reasons", {}).items():
+            agg_reasons[k] = agg_reasons.get(k, 0) + int(v)
+
+    lines_before = sum(r["lines_before"] for r in reports)
+    lines_after = sum(r["lines_after"] for r in reports)
+    func_lines_before = sum(r["func_lines_before"] for r in reports)
+    func_lines_after = sum(r["func_lines_after"] for r in reports)
+    loc_reduction_pct = (
+        round(100.0 * (lines_before - lines_after) / lines_before, 2) if lines_before else 0.0
+    )
+    func_loc_reduction_pct = (
+        round(100.0 * (func_lines_before - func_lines_after) / func_lines_before, 2)
+        if func_lines_before
+        else 0.0
+    )
+
+    shard_summaries = [
+        {
+            "name": Path(r["profile_dir"]).name,
+            "profile_dir": r["profile_dir"],
+            "out_dir": r["out_dir"],
+            "source_file": r["source_file"],
+            "total_functions": r["total_functions"],
+            "raised_functions": r["raised_functions"],
+            "fallback_functions": r["fallback_functions"],
+            "raised_pct": r["raised_pct"],
+            "cfg_cpu_state_eliminated_completely": r["cfg_cpu_state_eliminated_completely"],
+            "fallback_reasons": r["fallback_reasons"],
+            "lines_before": r["lines_before"],
+            "lines_after": r["lines_after"],
+            "func_lines_before": r["func_lines_before"],
+            "func_lines_after": r["func_lines_after"],
+        }
+        for r in reports
+    ]
+
+    batch_report: dict[str, Any] = {
+        "schema": BATCH_REPORT_SCHEMA,
+        "shards_total": len(reports),
+        "shards_100pct_raised": sum(
+            1 for r in reports if r["cfg_cpu_state_eliminated_completely"]
+        ),
+        "total_functions": total_funcs,
+        "raised_functions": raised_funcs,
+        "fallback_functions": fallback_funcs,
+        "raised_pct": round((100.0 * raised_funcs / total_funcs), 2) if total_funcs else 0.0,
+        "fallback_reasons": dict(sorted(agg_reasons.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "dead_flag_stmts_eliminated": sum(r["dead_flag_stmts_eliminated"] for r in reports),
+        "dead_reg_stmts_eliminated": sum(r["dead_reg_stmts_eliminated"] for r in reports),
+        "alu_calls_lowered": sum(r["alu_calls_lowered"] for r in reports),
+        "cmp_jcc_fused": sum(r["cmp_jcc_fused"] for r in reports),
+        "stack_slots_promoted": sum(r["stack_slots_promoted"] for r in reports),
+        "copies_propagated": sum(r["copies_propagated"] for r in reports),
+        "lines_before": lines_before,
+        "lines_after": lines_after,
+        "loc_reduction_pct": loc_reduction_pct,
+        "func_lines_before": func_lines_before,
+        "func_lines_after": func_lines_after,
+        "func_loc_reduction_pct": func_loc_reduction_pct,
+        "elapsed_seconds": round(time.monotonic() - t0, 2),
+        "shards": shard_summaries,
+    }
+
+    if report_out is not None:
+        rep_path = report_out.resolve()
+    elif out_root is not None:
+        rep_path = out_root.resolve() / "ssa_raise_batch_report.json"
+    else:
+        rep_path = None
+    if rep_path is not None:
+        rep_path.parent.mkdir(parents=True, exist_ok=True)
+        rep_path.write_text(json.dumps(batch_report, indent=2), encoding="utf-8")
+    return batch_report
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="SSA-Raising / De-Lifting Pass for Win2Win CFG-recovered C++ profiles."
     )
-    parser.add_argument("--profile-dir", required=True, type=Path, help="Input CFG profile directory")
-    parser.add_argument("--out-dir", type=Path, default=None, help="Output directory (never mutates input)")
-    parser.add_argument("--in-place", action="store_true", help="Allow mutating --profile-dir in place")
+    parser.add_argument("--profile-dir", type=Path, default=None, help="Input CFG profile directory")
+    parser.add_argument(
+        "--profiles-glob",
+        "--batch-glob",
+        dest="profiles_glob",
+        type=str,
+        default=None,
+        help="Glob pattern matching multiple CFG profile directories for parallel batch raising",
+    )
+    parser.add_argument(
+        "--out-dir",
+        "--out-root",
+        dest="out_dir",
+        type=Path,
+        default=None,
+        help="Output directory (or root directory in --profiles-glob batch mode; never mutates input)",
+    )
+    parser.add_argument("--in-place", action="store_true", help="Allow mutating input profile dir(s) in place")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Parallel worker processes for --profiles-glob batch mode",
+    )
     parser.add_argument("--callee-sigs", type=Path, default=None, help="Optional win2win.callee-signatures.v1 JSON")
     parser.add_argument("--struct-hints", type=Path, default=None, help="Optional struct field offset hints JSON")
     parser.add_argument("--symbol-names", type=Path, default=None, help="Optional VA -> symbol names JSON")
-    parser.add_argument("--report-out", type=Path, default=None, help="Optional output path for win2win.ssa-raise-report.v1 JSON")
+    parser.add_argument(
+        "--report-out",
+        type=Path,
+        default=None,
+        help="Optional output path for ssa-raise-report.v1 or ssa-raise-batch-report.v1 JSON",
+    )
     args = parser.parse_args(argv)
 
+    if bool(args.profile_dir) == bool(args.profiles_glob):
+        parser.error("Specify exactly one of --profile-dir or --profiles-glob / --batch-glob.")
     if args.out_dir is None and not args.in_place:
         parser.error("Either --out-dir <dir> or --in-place must be specified.")
-    target_dir = args.profile_dir if args.in_place else args.out_dir
 
+    if args.profiles_glob:
+        matched = [Path(p) for p in glob.glob(args.profiles_glob) if Path(p).is_dir()]
+        batch_report = raise_profiles_batch(
+            profile_dirs=matched,
+            out_root=args.out_dir,
+            in_place=args.in_place,
+            workers=args.workers,
+            callee_sigs_path=args.callee_sigs,
+            struct_hints_path=args.struct_hints,
+            symbol_names_path=args.symbol_names,
+            report_out=args.report_out,
+        )
+        print(
+            f"[raise_cfg_to_typed_cpp] batch {batch_report['shards_total']} shards | "
+            f"raised {batch_report['raised_functions']}/{batch_report['total_functions']} "
+            f"({batch_report['raised_pct']}%) | lines={batch_report['lines_before']}->{batch_report['lines_after']} "
+            f"(-{batch_report['loc_reduction_pct']}%) | {batch_report['elapsed_seconds']}s"
+        )
+        return 0
+
+    target_dir = args.profile_dir if args.in_place else args.out_dir
     report = raise_profile_dir(
         profile_dir=args.profile_dir,
         out_dir=target_dir,

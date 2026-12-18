@@ -50,4 +50,8 @@ Win2Win's existing static PE32-to-x64 compatibility recompiler (32-bit guest sta
 1. The **ground-truth PE, CFG, RTTI, and switch-table analyzer** feeding Phase 1.
 2. The **3-way differential reference oracle** (Original Win32 vs. Rebuilt Win32 vs. Compatibility x64) verifying recovered modules while source reconstruction is in progress.
 
-See [docs/reconstruction-roadmap.md](docs/reconstruction-roadmap.md) for active implementation milestones and [docs/goal-alignment-audit.md](docs/goal-alignment-audit.md) for subsystem boundaries and execution stages.
+## Clean-Room Repository Boundary
+
+Public `origin/main` distributes **zero** copyrighted game binaries, **zero** extracted machine-code bytes (`code_hex`), **zero** 5-byte binary prefixes, and **zero** game-derived reconstructed C++ sources (enforced by `win2win.py cleanroom audit` in CI). Target-specific profiles are materialized locally from user-owned executables.
+
+See [docs/status.md](docs/status.md) for verified progress, [docs/reconstruction-roadmap.md](docs/reconstruction-roadmap.md) for active implementation milestones, and [docs/goal-alignment-audit.md](docs/goal-alignment-audit.md) for subsystem boundaries and execution stages.

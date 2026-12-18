@@ -297,6 +297,46 @@ undefined4 __thiscall FUN_00401200(uint param_1, byte param_2, undefined2 param_
         self.assertIn("win2win::ghidra_intrinsics::SBORROW4(", norm)
         self.assertIn("win2win::ghidra_intrinsics::SUB84(", norm)
 
+    def test_new_normalizer_idioms_subpiece_extraout_int3_and_reg_promotion(self) -> None:
+        # 1. Odd-width Ghidra integer types (int3, uint3, undefined3, undefined6, etc.)
+        self.assertEqual(gbg.normalize_ghidra_type("int3"), "std::int32_t")
+        self.assertEqual(gbg.normalize_ghidra_type("uint3"), "std::uint32_t")
+        self.assertEqual(gbg.normalize_ghidra_type("undefined3"), "std::uint32_t")
+        self.assertEqual(gbg.normalize_ghidra_type("undefined6"), "std::uint64_t")
+
+        # 2. Sub-piece rvalue field accesses (._0_1_, ._2_2_) and extraout_* zero-init
+        raw_c = """
+void __thiscall FUN_00501000(uint param_1)
+{
+    int3 iVar1;
+    undefined4 extraout_EAX;
+    float *in_ECX;
+    byte b = param_1._1_1_;
+    ushort s = param_1._2_2_;
+    iVar1 = (int3)b + (int3)s + (int3)extraout_EAX + (int3)*in_ECX;
+    (void)iVar1;
+}
+"""
+        norm = gbg.normalize_ghidra_c(raw_c)
+        self.assertIn("std::int32_t iVar1;", norm)
+        self.assertIn("std::uint32_t extraout_EAX = {};", norm)
+        self.assertIn("win2win::ghidra_intrinsics::SUB41(param_1, 1u)", norm)
+        self.assertIn("win2win::ghidra_intrinsics::SUB42(param_1, 2u)", norm)
+
+        # 3. Implicit register local promotion (`float *in_ECX;` -> explicit param)
+        body = gbg._extract_body_from_decompiled_c(norm)
+        new_body, promoted = gbg.promote_implicit_reg_params(body, {"param_1"})
+        self.assertEqual(promoted, [("float*", "in_ECX", True)])
+        self.assertNotIn("float *in_ECX;", new_body)
+
+        # 4. Pointer-return wrapping to uint32_t
+        ptr_body = "    char* p = param_1 + 4;\n    return p;\n"
+        wrapped = gbg.wrap_pointer_returns_to_u32(ptr_body)
+        self.assertIn(
+            "return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(p));",
+            wrapped,
+        )
+
     def test_build_ghidra_command_import_and_process_reuse(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
