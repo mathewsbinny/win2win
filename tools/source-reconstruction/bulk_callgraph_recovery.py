@@ -319,6 +319,56 @@ def load_profiles_dir_ranges(profiles_dir: Path, *, skip_dir: Path | None = None
     return ranges
 
 
+def load_priority_vas(priority_path: Path) -> list[int]:
+    """Load an ordered list of priority VAs from a `.json` (hot_path_prioritizer.py) or `.txt` file."""
+    text = priority_path.read_text(encoding="utf-8")
+    raw_items: list[Any] = []
+    if priority_path.suffix.lower() == ".json":
+        data = json.loads(text)
+        if isinstance(data, list):
+            raw_items = data
+        elif isinstance(data, dict):
+            if isinstance(data.get("priority_vas"), list):
+                raw_items = data["priority_vas"]
+            elif isinstance(data.get("vas"), list):
+                raw_items = data["vas"]
+            else:
+                raise ValueError(
+                    f"Unsupported priority JSON structure in {priority_path}: "
+                    "expected list or dict with 'priority_vas'/'vas'"
+                )
+        else:
+            raise ValueError(f"Unsupported priority JSON root in {priority_path}")
+    else:
+        for line in text.splitlines():
+            clean = line.split("#", 1)[0].strip()
+            if clean:
+                raw_items.append(clean)
+
+    ordered: list[int] = []
+    seen: set[int] = set()
+    for item in raw_items:
+        raw_va = item.get("va") if isinstance(item, dict) else item
+        if raw_va is None or isinstance(raw_va, bool):
+            continue
+        if isinstance(raw_va, int):
+            va = raw_va & 0xFFFFFFFF
+        else:
+            s = str(raw_va).strip()
+            if not s:
+                continue
+            if s.lower().startswith("0x"):
+                va = int(s, 16) & 0xFFFFFFFF
+            elif re.fullmatch(r"[0-9a-fA-F]{6,8}", s):
+                va = int(s, 16) & 0xFFFFFFFF
+            else:
+                va = parse_int(s) & 0xFFFFFFFF
+        if va > 0 and va not in seen:
+            seen.add(va)
+            ordered.append(va)
+    return ordered
+
+
 def _merge_ranges(ranges: list[tuple[int, int]]) -> tuple[list[int], list[int]]:
     if not ranges:
         return [], []
@@ -1357,7 +1407,9 @@ def _extract_function_insns(
     va: int,
     *,
     switch_tables: dict[int, tuple[str, list[int], int | None]] | None = None,
+    exec_ranges: list[tuple[int, int]] | None = None,
 ) -> tuple[list[Any], int] | None:
+    eff_exec_ranges = exec_ranges if exec_ranges is not None else [(tstart, tend)]
     off = va - tstart
     if off < 0 or off >= len(tdata):
         return None
@@ -1484,7 +1536,7 @@ def _extract_function_insns(
                     if tgt > ins.address:
                         max_branch = max(max_branch, tgt)
                     continue
-                if tstart <= tgt < tend:
+                if _is_in_ranges(tgt, eff_exec_ranges):
                     if ins.address >= max_branch:
                         return insns, max(ins.address + ins.size, table_end_va)
                     continue
@@ -2087,6 +2139,30 @@ def _resolve_indirect_target(
     return None
 
 
+def _collect_tail_call_args(state: _SymState) -> list[dict[str, Any]] | None:
+    """Materialize incoming stack arguments when a tail-call overwrote `[esp+4..]`."""
+    if not state.mutated_arg_slots:
+        return []
+    if any(k[0] > 0 for k in state.stack_sub):
+        return None
+    pos_slots = [k for k in state.stack if k > 0]
+    if not pos_slots or any((k % 4) != 0 or k > 4 * MAX_CALL_ARGS for k in pos_slots):
+        return None
+    n_tail = max(pos_slots) // 4
+    tail_args: list[dict[str, Any]] = []
+    for i in range(n_tail):
+        av = state.read_stack(4 * (i + 1))
+        if av.kind in ("deref1", "deref2"):
+            av = state.materialize_val(av)
+        if not is_valid_value_for_emit(av):
+            return None
+        if av.kind in ("this", "this_field"):
+            state.used_this = True
+        tail_args.append(av.to_dict())
+    state.max_arg_index = max(state.max_arg_index, n_tail - 1)
+    return tail_args
+
+
 def _exec_path(
     insns: list[Any],
     addr_to_idx: dict[int, int],
@@ -2105,8 +2181,11 @@ def _exec_path(
     in_loop: bool = False,
     loop_depth: int = 0,
     switch_tables: dict[int, tuple[str, list[int], int | None]] | None = None,
+    exec_ranges: list[tuple[int, int]] | None = None,
+    visited_back_targets: frozenset[int] = frozenset(),
 ) -> dict[str, Any] | None:
     """Symbolically execute from `start_idx` to termination (`ret` or tail `jmp`)."""
+    eff_exec_ranges = exec_ranges if exec_ranges is not None else [(tstart, tend)]
     if nodes_budget is None:
         nodes_budget = [MAX_EXEC_NODES]
     nodes_budget[0] -= 1
@@ -2128,6 +2207,7 @@ def _exec_path(
         steps_budget -= 1
         if (
             loop_depth < 2
+            and not visited_back_targets
             and idx in back_edges
             and idx not in tried_headers
             and (stop_at_idx is None or back_edges[idx] < stop_at_idx)
@@ -2140,6 +2220,7 @@ def _exec_path(
                 tstart, tend, func_va, writable_ranges, readable_ranges,
                 min(branch_budget, 8), nodes_budget,
                 back_edges=back_edges, stop_at_idx=latch_idx, in_loop=True, loop_depth=loop_depth + 1,
+                exec_ranges=eff_exec_ranges,
             )
             if trial_res is not None:
                 # DFS for the first `loop_latch` leaf (along with any top-tested exit condition
@@ -2549,6 +2630,7 @@ def _exec_path(
                                 tstart, tend, func_va, writable_ranges, readable_ranges,
                                 min(branch_budget, 8), nodes_budget,
                                 back_edges=back_edges, stop_at_idx=latch_idx, in_loop=True, loop_depth=loop_depth + 1,
+                                exec_ranges=eff_exec_ranges,
                             )
                             if body_res is not None:
                                 latch_states: list[_SymState] = []
@@ -2803,6 +2885,7 @@ def _exec_path(
                         max(branch_budget - 1, 2), nodes_budget,
                         back_edges=back_edges, stop_at_idx=None, in_loop=False, loop_depth=0,
                         switch_tables=switch_tables,
+                        exec_ranges=eff_exec_ranges,
                     )
                     if c_ir is None:
                         return None
@@ -2860,6 +2943,7 @@ def _exec_path(
                                 tstart, tend, func_va, writable_ranges, readable_ranges,
                                 branch_budget, nodes_budget,
                                 back_edges=back_edges, stop_at_idx=None, in_loop=False,
+                                exec_ranges=eff_exec_ranges,
                             )
                             if early_ir is None:
                                 return None
@@ -2878,16 +2962,19 @@ def _exec_path(
                         continue
                     return None
                 # External direct tail-call!
-                if not (tstart <= tgt < tend) or tgt == func_va:
+                if not _is_in_ranges(tgt, eff_exec_ranges) or tgt == func_va:
                     return None
                 if state.regs["ecx"].kind in ("deref1", "deref2"):
                     state.materialize_val(state.regs["ecx"], reg_hint="ecx")
-                if state.sp != 0 or state.fpu_stack or state.unconsumed_derefs or state.mutated_arg_slots or state.fs0 != SymVal("const", 0):
+                if state.sp != 0 or state.fpu_stack or state.unconsumed_derefs or state.fs0 != SymVal("const", 0):
                     return None
                 for r in CALLEE_SAVED_REGS:
                     if state.regs[r] != SymVal("saved", s=r):
                         return None
                 if state.call_count >= MAX_CALLS:
+                    return None
+                tail_args = _collect_tail_call_args(state)
+                if tail_args is None:
                     return None
                 this_val = state.regs["ecx"]
                 if not is_valid_value_for_emit(this_val):
@@ -2899,14 +2986,14 @@ def _exec_path(
                     "call_kind": "direct",
                     "callee_va": tgt,
                     "this_val": this_val.to_dict(),
-                    "args": [],
+                    "args": tail_args,
                     "stdcall_bytes": 0,
                     "is_tail": True,
                     "call_idx": state.call_count,
                 }
             else:
                 # Indirect tail-call (IAT or vcall)!
-                if state.sp != 0 or state.fpu_stack or state.mutated_arg_slots or state.fs0 != SymVal("const", 0):
+                if state.sp != 0 or state.fpu_stack or state.fs0 != SymVal("const", 0):
                     return None
                 for r in CALLEE_SAVED_REGS:
                     if state.regs[r] != SymVal("saved", s=r):
@@ -2920,6 +3007,9 @@ def _exec_path(
                     state.materialize_val(state.regs["ecx"], reg_hint="ecx")
                 if state.unconsumed_derefs:
                     return None
+                tail_args = _collect_tail_call_args(state)
+                if tail_args is None:
+                    return None
                 ckind, target_val, slot_off, origin = resolved
                 this_val = state.regs["ecx"]
                 if not is_valid_value_for_emit(this_val):
@@ -2932,7 +3022,7 @@ def _exec_path(
                         "call_kind": "iat",
                         "callee_va": int(target_val),
                         "this_val": this_val.to_dict(),
-                        "args": [],
+                        "args": tail_args,
                         "stdcall_bytes": 0,
                         "is_tail": True,
                         "call_idx": state.call_count,
@@ -2947,7 +3037,7 @@ def _exec_path(
                         "vptr_origin": origin.to_dict() if origin is not None else None,
                         "slot_offset": slot_off,
                         "this_val": this_val.to_dict(),
-                        "args": [],
+                        "args": tail_args,
                         "stdcall_bytes": 0,
                         "is_tail": True,
                         "call_idx": state.call_count,
@@ -2963,7 +3053,7 @@ def _exec_path(
                         "fnptr_val": target_val.to_dict(),
                         "fnptr_origin": origin.to_dict() if origin is not None else None,
                         "this_val": this_val.to_dict(),
-                        "args": [],
+                        "args": tail_args,
                         "stdcall_bytes": 0,
                         "is_tail": True,
                         "call_idx": state.call_count,
@@ -2978,7 +3068,7 @@ def _exec_path(
                         "obj_origin": origin.to_dict() if origin is not None else None,
                         "slot_offset": slot_off,
                         "this_val": this_val.to_dict(),
-                        "args": [],
+                        "args": tail_args,
                         "stdcall_bytes": 0,
                         "is_tail": True,
                         "call_idx": state.call_count,
@@ -3041,6 +3131,7 @@ def _exec_path(
                         tstart, tend, func_va, writable_ranges, readable_ranges,
                         branch_budget, nodes_budget,
                         back_edges=back_edges, stop_at_idx=None, in_loop=False,
+                        exec_ranges=eff_exec_ranges,
                     )
                     if early_ir is None:
                         return None
@@ -3072,6 +3163,7 @@ def _exec_path(
                         tstart, tend, func_va, writable_ranges, readable_ranges,
                         branch_budget - 1, nodes_budget,
                         back_edges=back_edges, stop_at_idx=None, in_loop=False,
+                        exec_ranges=eff_exec_ranges,
                     )
                     if early_ir is None:
                         return None
@@ -3085,6 +3177,7 @@ def _exec_path(
                     tstart, tend, func_va, writable_ranges, readable_ranges,
                     branch_budget - 1, nodes_budget,
                     back_edges=back_edges, stop_at_idx=stop_at_idx, in_loop=True, loop_depth=loop_depth,
+                    exec_ranges=eff_exec_ranges,
                 )
                 if fall_res is None:
                     return None
@@ -3107,8 +3200,21 @@ def _exec_path(
                 else:
                     idx += 1
                 continue
-            if tgt_idx <= idx or branch_budget <= 0:
+            if branch_budget <= 0:
                 return None
+            next_back_targets = visited_back_targets
+            if tgt_idx <= idx:
+                if (
+                    stop_at_idx is not None
+                    or tgt_idx in visited_back_targets
+                    or len(visited_back_targets) >= 2
+                    or not any(
+                        insns[k].mnemonic in ("ret", "retn", "jmp")
+                        for k in range(tgt_idx, min(idx, tgt_idx + 16))
+                    )
+                ):
+                    return None
+                next_back_targets = visited_back_targets | {tgt_idx}
             if cond.lhs.kind in ("this", "this_field"):
                 state.used_this = True
             if cond.rhs is not None and cond.rhs.kind in ("this", "this_field"):
@@ -3123,11 +3229,13 @@ def _exec_path(
                 insns, addr_to_idx, addr_to_idx[tgt], taken_state,
                 tstart, tend, func_va, writable_ranges, readable_ranges, branch_budget - 1, nodes_budget,
                 back_edges=back_edges, stop_at_idx=stop_at_idx, in_loop=in_loop, loop_depth=loop_depth, switch_tables=switch_tables,
+                exec_ranges=eff_exec_ranges, visited_back_targets=next_back_targets,
             )
             fall_res = _exec_path(
                 insns, addr_to_idx, idx + 1, fall_state,
                 tstart, tend, func_va, writable_ranges, readable_ranges, branch_budget - 1, nodes_budget,
                 back_edges=back_edges, stop_at_idx=stop_at_idx, in_loop=in_loop, loop_depth=loop_depth, switch_tables=switch_tables,
+                exec_ranges=eff_exec_ranges, visited_back_targets=visited_back_targets,
             )
             if taken_res is None or fall_res is None:
                 return None
@@ -3146,16 +3254,27 @@ def _exec_path(
                     n_bytes = target_cleanup - 4
                     if n_bytes <= 0 or (n_bytes % 4) != 0 or (n_bytes // 4) > MAX_CALL_ARGS:
                         return False
+                    n_needed = n_bytes // 4
                     if branch["kind"] == "leaf_end":
                         if not branch.get("ends_in_tail"):
                             return False
                         if not branch["steps"] or branch["steps"][-1]["op"] != "call" or not branch["steps"][-1]["is_tail"]:
                             return False
+                        existing_args = list(branch["steps"][-1].get("args", ()))
+                        if len(existing_args) > n_needed:
+                            return False
+                        for i_a in range(len(existing_args), n_needed):
+                            existing_args.append(SymVal("arg", i_a).to_dict())
                         branch["steps"][-1]["stdcall_bytes"] = n_bytes
-                        branch["steps"][-1]["args"] = [SymVal("arg", i).to_dict() for i in range(n_bytes // 4)]
+                        branch["steps"][-1]["args"] = existing_args
                         branch["ret_cleanup"] = target_cleanup
-                        branch["max_arg_index"] = max(branch["max_arg_index"], (n_bytes // 4) - 1)
+                        branch["max_arg_index"] = max(branch["max_arg_index"], n_needed - 1)
                         return True
+                    if branch["kind"] == "branch_end" and branch.get("ret_cleanup") == 4:
+                        if _patch_tail_cleanup(branch["taken"], target_cleanup) and _patch_tail_cleanup(branch["fall"], target_cleanup):
+                            branch["ret_cleanup"] = target_cleanup
+                            branch["max_arg_index"] = max(branch["max_arg_index"], n_needed - 1)
+                            return True
                     return False
 
                 if taken_res["ret_cleanup"] == 4 and fall_res["ret_cleanup"] > 4:
@@ -3239,6 +3358,7 @@ def _exec_path(
                         max(branch_budget - 1, 2), nodes_budget,
                         back_edges=back_edges, stop_at_idx=None, in_loop=False, loop_depth=0,
                         switch_tables=switch_tables,
+                        exec_ranges=eff_exec_ranges,
                     )
                     if c_ir is None:
                         return None
@@ -3279,7 +3399,7 @@ def _exec_path(
                 if this_val.kind in ("this", "this_field"):
                     state.used_this = True
                 tgt = ops[0].imm
-                if not (tstart <= tgt < tend) or tgt == func_va:
+                if not _is_in_ranges(tgt, eff_exec_ranges) or tgt == func_va:
                     return None
                 call_step = {
                     "op": "call",
@@ -5948,6 +6068,7 @@ def scan_callgraph_functions(
         text_sec = None
         writable_ranges: list[tuple[int, int]] = []
         readable_ranges: list[tuple[int, int]] = []
+        exec_sections: list[tuple[int, int, bytes]] = []
         for sec in pe.sections:
             sname = sec.Name.rstrip(b"\x00")
             s_va = base + sec.VirtualAddress
@@ -5958,35 +6079,48 @@ def scan_callgraph_functions(
                 writable_ranges.append((s_va, s_end))
             if sec.Characteristics & 0x40000000:  # IMAGE_SCN_MEM_READ
                 readable_ranges.append((s_va, s_end))
+            if sec.Characteristics & 0x20000000:  # IMAGE_SCN_MEM_EXECUTE
+                s_data = sec.get_data()
+                if s_data:
+                    exec_sections.append((s_va, s_va + len(s_data), s_data))
 
         if text_sec is None:
             raise ValueError(f"{pe_path} has no .text section")
-        tstart = base + text_sec.VirtualAddress
-        tdata = text_sec.get_data()
-        tend = tstart + len(tdata)
+        exec_sections.sort(key=lambda item: item[0])
+        exec_ranges: list[tuple[int, int]] = [(s_va, s_end) for s_va, s_end, _ in exec_sections]
 
-        # Discover all direct `call rel32` (0xE8) targets inside `.text`
+        def _find_exec_sec(addr: int) -> tuple[int, int, bytes] | None:
+            for s_va, s_end, s_data in exec_sections:
+                if s_va <= addr < s_end:
+                    return (s_va, s_end, s_data)
+            return None
+
+        # Discover all direct `call rel32` (0xE8) targets across all executable PE sections
         call_targets: set[int] = set()
-        for i in range(len(tdata) - 5):
-            if tdata[i] == 0xE8:
-                rel = struct.unpack_from("<i", tdata, i + 1)[0]
-                dst = tstart + i + 5 + rel
-                if tstart <= dst < tend:
-                    off = dst - tstart
-                    if tdata[off] not in (0xCC, 0x90, 0x00):
-                        call_targets.add(dst)
+        for s_va, _s_end, s_data in exec_sections:
+            for i in range(len(s_data) - 5):
+                if s_data[i] == 0xE8:
+                    rel = struct.unpack_from("<i", s_data, i + 1)[0]
+                    dst = s_va + i + 5 + rel
+                    dst_sec = _find_exec_sec(dst)
+                    if dst_sec is not None:
+                        d_start, _d_end, d_data = dst_sec
+                        if d_data[dst - d_start] not in (0xCC, 0x90, 0x00):
+                            call_targets.add(dst)
 
         targets: set[int] = set(call_targets)
         rtti_targets: set[int] = set()
         ptr_targets: set[int] = set()
         pad_targets: set[int] = set()
         if scan_mode in ("vtables", "full"):
-            rtti_targets = _discover_rtti_vtable_targets(pe, base, tstart, tend, tdata, readable_ranges)
-            ptr_targets = _discover_rdata_data_ptr_targets(pe, base, tstart, tend, tdata)
+            for s_va, s_end, s_data in exec_sections:
+                rtti_targets.update(_discover_rtti_vtable_targets(pe, base, s_va, s_end, s_data, readable_ranges))
+                ptr_targets.update(_discover_rdata_data_ptr_targets(pe, base, s_va, s_end, s_data))
             targets.update(rtti_targets)
             targets.update(ptr_targets)
         if scan_mode == "full":
-            pad_targets = _discover_aligned_prologue_targets(tstart, tdata)
+            for s_va, _s_end, s_data in exec_sections:
+                pad_targets.update(_discover_aligned_prologue_targets(s_va, s_data))
             targets.update(pad_targets)
 
     all_targets = sorted(targets)
@@ -6009,8 +6143,15 @@ def scan_callgraph_functions(
         if va < last_accepted_end:
             family_counts["other"] += 1
             continue
+        sec_info = _find_exec_sec(va)
+        if sec_info is None:
+            family_counts["other"] += 1
+            continue
+        s_start, s_end, s_data = sec_info
         sw_tables: dict[int, tuple[str, list[int], int | None]] = {}
-        extracted = _extract_function_insns(md, tdata, tstart, tend, va, switch_tables=sw_tables)
+        extracted = _extract_function_insns(
+            md, s_data, s_start, s_end, va, switch_tables=sw_tables, exec_ranges=exec_ranges
+        )
         if extracted is None:
             family_counts["other"] += 1
             continue
@@ -6024,13 +6165,14 @@ def scan_callgraph_functions(
             addr_to_idx,
             0,
             _SymState(),
-            tstart,
-            tend,
+            s_start,
+            s_end,
             va,
             writable_ranges,
             readable_ranges,
             MAX_BRANCHES,
             switch_tables=sw_tables or None,
+            exec_ranges=exec_ranges,
         )
         if ir is None:
             family_counts["other"] += 1
@@ -6081,7 +6223,7 @@ def scan_callgraph_functions(
             continue
 
         # Reject functions whose globals are not 4-byte aligned (keeps u32 mapping clean)
-        raw_bytes = tdata[va - tstart : end_va - tstart]
+        raw_bytes = s_data[va - s_start : end_va - s_start]
         func_sha = hashlib.sha256(raw_bytes).hexdigest()
 
         family_counts[fam] += 1
@@ -6803,6 +6945,7 @@ def emit_declarative_profile(
     profile_name: str,
     offset: int = 0,
     limit: int | None = None,
+    priority_vas: list[int] | tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
     """Emit `<name>.hpp`, `<name>.cpp`, `fixture_entry.cpp`, and `profile.json`."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -6810,7 +6953,17 @@ def emit_declarative_profile(
     obj_type = f"{pascal}Object"
     ops_type = f"{pascal}Ops"
 
-    candidates = census["functions"]
+    candidates = list(census["functions"])
+    prio_rank: dict[int, int] = {}
+    if priority_vas:
+        for idx_p, pva in enumerate(priority_vas):
+            if pva not in prio_rank:
+                prio_rank[pva] = idx_p
+        candidates.sort(
+            key=lambda f: (0, prio_rank[parse_int(f["va"])])
+            if parse_int(f["va"]) in prio_rank
+            else (1, 0)
+        )
     # Select shard while guaranteeing:
     #   1. No direct callee stub [callee_va, callee_va+5) overlaps any selected function region [start, end)
     #   2. No two direct callee stubs overlap within 5 bytes
@@ -9526,11 +9679,15 @@ def emit_declarative_profile(
     (out_dir / "fixture_entry.cpp").write_text("\n".join(fix_lines), encoding="utf-8")
     (out_dir / "profile.json").write_text(json.dumps(profile_obj, indent=2) + "\n", encoding="utf-8")
 
+    priority_matched_count = (
+        sum(1 for fn in selected if parse_int(fn["va"]) in prio_rank) if prio_rank else 0
+    )
     return {
         "out_dir": str(out_dir),
         "profile_name": profile_name,
         "offset": offset,
         "function_count": len(selected),
+        "priority_matched_count": priority_matched_count,
         "unique_callee_count": len(sorted_direct_callees) + len(sorted_iat_callees) + len(vcall_slot_info),
         "family_counts": dict(Counter(fn["family"] for fn in selected)),
     }
@@ -9585,6 +9742,13 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Shorthand for --scan-mode full (includes RTTI vtables, .rdata/.data pointers, and aligned prologues)",
     )
+    parser.add_argument(
+        "--priority-vas",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="Optional .json (from hot_path_prioritizer.py) or .txt hex VA list to prioritize at the front of emitted shards",
+    )
     args = parser.parse_args(argv)
 
     exclude_ranges = [parse_range(spec) for spec in args.exclude_range]
@@ -9595,6 +9759,7 @@ def main(argv: list[str] | None = None) -> int:
     for prof_dir in args.exclude_profiles_dir:
         exclude_vas.update(load_profiles_dir_vas(prof_dir, skip_dir=args.emit_profile))
         exclude_ranges.extend(load_profiles_dir_ranges(prof_dir, skip_dir=args.emit_profile))
+    priority_vas = load_priority_vas(args.priority_vas) if args.priority_vas is not None else None
 
     census = scan_callgraph_functions(
         args.pe,
@@ -9631,6 +9796,7 @@ def main(argv: list[str] | None = None) -> int:
             profile_name=profile_name,
             offset=args.offset,
             limit=args.limit,
+            priority_vas=priority_vas,
         )
         print(
             f"Emitted profile '{summary['profile_name']}' to {summary['out_dir']} "

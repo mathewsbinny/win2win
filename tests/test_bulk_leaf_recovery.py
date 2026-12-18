@@ -908,6 +908,148 @@ class TestBulkLeafRecovery(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
 
+    def test_wave21b_loop_fpu_sse2_atomic_leaf_lifting(self) -> None:
+        """Wave 21B FPU arith, SSE2 double/vector, integer mul/bsr/lock, multi-out-arg, and bounded/null-term loops."""
+        image_base = 0x00400000
+        sec_align = 0x1000
+        file_align = 0x200
+        text_size = 0x2000
+        data_size = 0x200
+
+        funcs_code: list[tuple[str, bytes]] = [
+            # 0: x87 FPU arithmetic (fld + fmul + fadd + fstp) -> leaf_cfg_read_f32
+            (
+                "leaf_cfg_read_f32",
+                b"\xd9\x41\x04\xd8\x49\x08\xd8\x41\x0c\xc3",  # fld [ecx+4]; fmul [ecx+8]; fadd [ecx+0xc]; ret
+            ),
+            # 1: SSE2 scalar double (movsd + addsd + mulsd + movsd store) -> leaf_cfg_mutate_this
+            (
+                "leaf_cfg_mutate_this",
+                b"\xf2\x0f\x10\x41\x08\xf2\x0f\x58\x41\x10\xf2\x0f\x59\x41\x18\xf2\x0f\x11\x41\x08\xc3",
+            ),
+            # 2: SSE vector unpcklps + movmskps -> leaf_cfg_read_u32
+            (
+                "leaf_cfg_read_u32",
+                b"\x0f\x10\x01\x0f\x10\x49\x10\x0f\x14\xc1\x0f\x50\xc0\xc3",  # movups xmm0,[ecx]; movups xmm1,[ecx+16]; unpcklps xmm0,xmm1; movmskps eax,xmm0; ret
+            ),
+            # 3: Integer mul + bsr -> leaf_cfg_read_u32
+            (
+                "leaf_cfg_read_u32",
+                b"\x8b\x41\x04\xf7\x61\x08\x0f\xbd\xc2\xc3",  # mov eax,[ecx+4]; mul dword ptr [ecx+8]; bsr eax,edx; ret
+            ),
+            # 4: lock xadd on arg0 -> leaf_cfg_mutate_arg0
+            (
+                "leaf_cfg_mutate_arg0",
+                b"\x8b\x4c\x24\x04\xb8\x01\x00\x00\x00\xf0\x0f\xc1\x41\x04\xc2\x04\x00",  # mov ecx,[esp+4]; mov eax,1; lock xadd [ecx+4],eax; ret 4
+            ),
+            # 5: Multi-out-arg (writes both arg0 and arg1) -> leaf_cfg_mutate_arg0
+            (
+                "leaf_cfg_mutate_arg0",
+                b"\x8b\x41\x04\x8b\x54\x24\x04\x89\x02\x8b\x41\x08\x8b\x4c\x24\x08\x89\x01\xc2\x08\x00",
+            ),
+            # 6: Bounded counted loop with sliding pointer + lea ebx,[ebx] alignment NOP -> leaf_cfg_mutate_this
+            (
+                "leaf_cfg_mutate_this",
+                b"\x8d\x41\x04\xb9\x03\x00\x00\x00\x8d\x1b\xc6\x00\x00\x83\xc0\x04\x83\xe9\x01\x75\xf5\xc3",
+            ),
+            # 7: Null-terminated forward-scanning loop (strlen-like on this) -> leaf_cfg_read_u32
+            (
+                "leaf_cfg_read_u32",
+                b"\x31\xc0\x39\x01\x74\x0b\x83\xc1\x04\x83\xc0\x01\x83\x39\x00\x75\xf5\xc3",
+            ),
+        ]
+
+        text = bytearray(b"\x90" * text_size)
+        func_vas: list[int] = []
+        for idx, (_fam, code) in enumerate(funcs_code):
+            off = 0x200 + idx * 0x80
+            text[off : off + len(code)] = code
+            text[off + len(code)] = 0xCC
+            func_vas.append(image_base + 0x1000 + off)
+
+        cursor = 0
+        for target_va in func_vas:
+            caller_next_va = image_base + 0x1000 + cursor + 5
+            rel32 = target_va - caller_next_va
+            text[cursor] = 0xE8
+            struct.pack_into("<i", text, cursor + 1, rel32)
+            cursor += 5
+        text[cursor] = 0xC3
+
+        data_sec = bytearray(data_size)
+        dos = bytearray(0x80)
+        dos[0:2] = b"MZ"
+        struct.pack_into("<I", dos, 0x3C, 0x80)
+        pe_sig = b"PE\x00\x00"
+        coff = struct.pack("<HHIIIHH", 0x014C, 2, 0, 0, 0, 0xE0, 0x0102)
+        opt = struct.pack(
+            "<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII",
+            0x010B, 14, 0, text_size, data_size, 0,
+            0x1000, 0x1000, 0x3000, image_base, sec_align, file_align,
+            6, 0, 0, 0, 6, 0, 0, 0x4000, file_align, 0, 3, 0,
+            0x100000, 0x1000, 0x100000, 0x1000, 0, 16,
+        ) + (b"\x00" * (16 * 8))
+
+        def _sec(name: bytes, vsize: int, rva: int, raw_size: int, raw_ptr: int, chars: int) -> bytes:
+            return struct.pack(
+                "<8sIIIIIIHHI",
+                name.ljust(8, b"\x00")[:8], vsize, rva, raw_size, raw_ptr, 0, 0, 0, 0, chars,
+            )
+
+        sec_headers = (
+            _sec(b".text", text_size, 0x1000, text_size, 0x200, 0x60000020)
+            + _sec(b".data", data_size, 0x3000, data_size, 0x200 + text_size, 0xC0000040)
+        )
+        headers = bytearray(dos + pe_sig + coff + opt + sec_headers)
+        headers.extend(b"\x00" * (file_align - len(headers)))
+        pe_bytes = bytes(headers + text + data_sec)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synthetic_wave21b_leaves.exe"
+            pe_path.write_bytes(pe_bytes)
+            census = bulk_leaf_recovery.scan_leaf_functions(pe_path)
+            self.assertEqual(census["total_candidates"], len(funcs_code))
+            self.assertEqual(census["classified_functions"], len(funcs_code))
+            by_va = {int(f["va"], 16): f for f in census["functions"]}
+            for va, (expected_fam, _) in zip(func_vas, funcs_code):
+                self.assertEqual(by_va[va]["family"], expected_fam, msg=f"VA {hex(va)} mismatch")
+            self.assertTrue(by_va[func_vas[6]].get("has_backedge"))
+            self.assertTrue(by_va[func_vas[7]].get("has_backedge"))
+            self.assertTrue(by_va[func_vas[7]].get("needs_zero_sentinel"))
+            self.assertEqual(by_va[func_vas[5]].get("mut_arg_indices"), [0, 1])
+
+            out_dir = tmp_path / "wave21b_test_prof"
+            summary = bulk_leaf_recovery.emit_declarative_profile(
+                census,
+                out_dir=out_dir,
+                profile_name="wave21b_test_prof",
+            )
+            self.assertEqual(summary["function_count"], len(funcs_code))
+
+            report = classify_widths.classify_files([out_dir / "wave21b_test_prof.hpp"])
+            self.assertEqual(report["summary"]["field_counts"]["unknown"], 0)
+
+            run_profile_script = SRC_RECON_DIR / "run_profile.py"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(run_profile_script),
+                    "--profile",
+                    str(out_dir / "profile.json"),
+                    "--image",
+                    str(pe_path),
+                    "--out",
+                    str(tmp_path / "run_out"),
+                    "--emulate-only",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

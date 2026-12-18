@@ -1116,6 +1116,231 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
             self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
             self.assertEqual(width_report["summary"]["function_count"], 5)
 
+    def test_priority_vas_json_and_txt_ordering(self) -> None:
+        """Verify --priority-vas (.json and .txt) sorts priority VAs first before --offset/--limit."""
+        pe_bytes, _locs = build_synthetic_callgraph_pe32()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synth_prio.exe"
+            pe_path.write_bytes(pe_bytes)
+
+            census = bulk_callgraph_recovery.scan_callgraph_functions(pe_path)
+            all_vas = [bulk_callgraph_recovery.parse_int(f["va"]) for f in census["functions"]]
+            self.assertGreaterEqual(len(all_vas), 10)
+            # Pick 3 VAs from the back of the list so they would never appear in offset=0, limit=3 without priority
+            picked = [all_vas[-1], all_vas[-3], all_vas[-5]]
+
+            # 1) win2win.hot-path-priority.v1 JSON format
+            prio_json = tmp_path / "hot_priority.json"
+            prio_json.write_text(
+                json.dumps(
+                    {
+                        "schema": "win2win.hot-path-priority.v1",
+                        "priority_vas": [
+                            {"va": f"0x{picked[0]:08x}", "score": 100},
+                            f"0x{picked[1]:08X}",
+                            picked[2],
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            loaded_json = bulk_callgraph_recovery.load_priority_vas(prio_json)
+            self.assertEqual(loaded_json, picked)
+
+            prof_json_dir = tmp_path / "prio_json_prof"
+            rc = bulk_callgraph_recovery.main(
+                [
+                    "--pe", str(pe_path),
+                    "--priority-vas", str(prio_json),
+                    "--emit-profile", str(prof_json_dir),
+                    "--name", "prio_json_prof",
+                    "--offset", "0",
+                    "--limit", "3",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            emitted_json = bulk_callgraph_recovery.load_profile_region_vas(prof_json_dir / "profile.json")
+            self.assertEqual(emitted_json, set(picked))
+
+            # 2) .txt format with comments & bare hex
+            prio_txt = tmp_path / "hot_priority.txt"
+            prio_txt.write_text(
+                f"# Hot path VAs\n0x{picked[2]:08x}  # first\n{picked[0]:08X}\n\n0x{picked[1]:08x}\n",
+                encoding="utf-8",
+            )
+            loaded_txt = bulk_callgraph_recovery.load_priority_vas(prio_txt)
+            self.assertEqual(loaded_txt, [picked[2], picked[0], picked[1]])
+
+            prof_txt_dir = tmp_path / "prio_txt_prof"
+            summary = bulk_callgraph_recovery.emit_declarative_profile(
+                census,
+                out_dir=prof_txt_dir,
+                profile_name="prio_txt_prof",
+                offset=0,
+                limit=2,
+                priority_vas=loaded_txt,
+            )
+            self.assertEqual(summary["function_count"], 2)
+            self.assertEqual(summary["priority_matched_count"], 2)
+            emitted_txt = bulk_callgraph_recovery.load_profile_region_vas(prof_txt_dir / "profile.json")
+            self.assertEqual(emitted_txt, {picked[2], picked[0]})
+
+    def test_wave21_multi_exec_section_back_jcc_and_mutated_tail_args(self) -> None:
+        """Verify Wave 21A expansions: multi-exec PE sections, backward non-loop jcc, and mutated-arg tail calls."""
+        image_base = 0x00400000
+        sec_align = 0x1000
+        file_align = 0x200
+        text_rva = 0x1000
+        text_va = image_base + text_rva  # 0x00401000
+        ctr_rva = 0x2000
+        ctr_va = image_base + ctr_rva    # 0x00402000
+        data_rva = 0x3000
+        data_va = image_base + data_rva  # 0x00403000
+        text_size = 0x1000
+        ctr_size = 0x1000
+        data_size = 0x200
+
+        text = bytearray(b"\xCC" * text_size)
+        ctr = bytearray(b"\xCC" * ctr_size)
+        data = bytearray(b"\x00" * data_size)
+
+        # Callees: distinct callees per (argc, stdcall_bytes) signature across .text & `ctr`, plus IAT slot in .data
+        callee_text0_va = text_va + 0xE00        # 0-arg cdecl (ret)
+        callee_text1_cdecl_va = text_va + 0xE40  # 1-arg cdecl (ret)
+        callee_text1_std_va = text_va + 0xE80    # 1-arg stdcall (ret 4)
+        callee_ctr_va = ctr_va + 0xE00           # 0-arg cdecl in `ctr` (ret)
+        iat_va = data_va + 0x20
+        text[callee_text0_va - text_va : callee_text0_va - text_va + 1] = b"\xC3"
+        text[callee_text1_cdecl_va - text_va : callee_text1_cdecl_va - text_va + 1] = b"\xC3"
+        text[callee_text1_std_va - text_va : callee_text1_std_va - text_va + 3] = b"\xC2\x04\x00"
+        ctr[callee_ctr_va - ctr_va : callee_ctr_va - ctr_va + 1] = b"\xC3"
+
+        # 1) .text function calling callee inside `ctr` section
+        fn_call_ctr_va = text_va + 0x100
+        code1 = b"\xE8" + _rel32(fn_call_ctr_va, callee_ctr_va) + b"\xC3"
+        text[fn_call_ctr_va - text_va : fn_call_ctr_va - text_va + len(code1)] = code1
+
+        # 2) Function living inside `ctr` section itself (aligned prologue after 0xCC)
+        fn_in_ctr_va = ctr_va + 0x100
+        code2 = b"\xE9" + _rel32(fn_in_ctr_va, callee_text0_va)
+        ctr[fn_in_ctr_va - ctr_va : fn_in_ctr_va - ctr_va + len(code2)] = code2
+
+        # 3) Backward non-loop jcc to shared early-return epilogue block (MSVC pattern):
+        #    test ecx, ecx; jne +5 (body); xor eax, eax; ret 4;
+        #    body: call callee_text0_va; test eax, eax; je -12 (shared xor eax,eax; ret 4);
+        #    mov eax, 1; ret 4
+        fn_back_jcc_va = text_va + 0x200
+        shared_ret_va = fn_back_jcc_va + 4
+        body_va = fn_back_jcc_va + 9
+        je_va = body_va + 7
+        code3 = (
+            b"\x85\xC9"                                      # test ecx, ecx
+            + b"\x75\x05"                                    # jne body (+5)
+            + b"\x33\xC0\xC2\x04\x00"                        # xor eax, eax; ret 4
+            + b"\xE8" + _rel32(body_va, callee_text0_va)     # call callee_text0_va
+            + b"\x85\xC0"                                    # test eax, eax
+            + struct.pack("<Bb", 0x74, shared_ret_va - (je_va + 2))  # je shared_ret_va (backward!)
+            + b"\xB8\x01\x00\x00\x00\xC2\x04\x00"            # mov eax, 1; ret 4
+        )
+        text[fn_back_jcc_va - text_va : fn_back_jcc_va - text_va + len(code3)] = code3
+
+        # 4) Direct tail-call overwriting incoming stack arg [esp+4]:
+        #    mov eax, [esp+8]; mov [esp+4], eax; jmp callee_text1_cdecl_va
+        fn_tail_mut_va = text_va + 0x300
+        code4 = b"\x8B\x44\x24\x08\x89\x44\x24\x04\xE9" + _rel32(fn_tail_mut_va + 8, callee_text1_cdecl_va)
+        text[fn_tail_mut_va - text_va : fn_tail_mut_va - text_va + len(code4)] = code4
+
+        # 5) Guarded tail-call overwriting [esp+4] reconciled with sibling `ret 4`:
+        #    cmp byte ptr [esp+4], 0; je +8; call callee_text0_va; ret 4;
+        #    mov dword ptr [esp+4], 0; jmp callee_text1_std_va
+        fn_tail_reconcile_va = text_va + 0x400
+        code5 = (
+            b"\x80\x7C\x24\x04\x00"                          # cmp byte ptr [esp+4], 0
+            + b"\x74\x08"                                    # je +8
+            + b"\xE8" + _rel32(fn_tail_reconcile_va + 7, callee_text0_va)  # call callee_text0_va
+            + b"\xC2\x04\x00"                                # ret 4
+            + b"\xC7\x44\x24\x04\x00\x00\x00\x00"            # mov dword ptr [esp+4], 0
+            + b"\xE9" + _rel32(fn_tail_reconcile_va + 23, callee_text1_std_va)  # jmp callee_text1_std_va
+        )
+        text[fn_tail_reconcile_va - text_va : fn_tail_reconcile_va - text_va + len(code5)] = code5
+
+        # 6) IAT tail-call overwriting [esp+4]:
+        #    movzx eax, byte ptr [esp+4]; mov [esp+4], eax; jmp dword ptr [iat_va]
+        fn_iat_tail_mut_va = text_va + 0x500
+        code6 = (
+            b"\x0F\xB6\x44\x24\x04"                          # movzx eax, byte ptr [esp+4]
+            + b"\x89\x44\x24\x04"                            # mov [esp+4], eax
+            + b"\xFF\x25" + struct.pack("<I", iat_va)        # jmp dword ptr [iat_va]
+        )
+        text[fn_iat_tail_mut_va - text_va : fn_iat_tail_mut_va - text_va + len(code6)] = code6
+
+        # Build minimal 3-section PE32 (.text, ctr, .data)
+        dos = bytearray(0x80)
+        dos[0:2] = b"MZ"
+        struct.pack_into("<I", dos, 0x3C, 0x80)
+        pe_sig = b"PE\x00\x00"
+        coff = struct.pack("<HHIIIHH", 0x014C, 3, 0, 0, 0, 0xE0, 0x0102)
+        opt = struct.pack(
+            "<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII",
+            0x010B, 14, 0, text_size + ctr_size, data_size, 0, text_rva, text_rva, data_rva,
+            image_base, sec_align, file_align, 6, 0, 0, 0, 6, 0, 0, 0x4000, file_align,
+            0, 3, 0, 0x100000, 0x1000, 0x100000, 0x1000, 0, 16,
+        ) + (b"\x00" * (16 * 8))
+
+        def section_hdr(name: bytes, vsize: int, rva: int, raw_size: int, raw_ptr: int, chars: int) -> bytes:
+            return struct.pack("<8sIIIIIIHHI", name.ljust(8, b"\x00")[:8], vsize, rva, raw_size, raw_ptr, 0, 0, 0, 0, chars)
+
+        sec_headers = (
+            section_hdr(b".text", text_size, text_rva, text_size, 0x200, 0x60000020)
+            + section_hdr(b"ctr", ctr_size, ctr_rva, ctr_size, 0x200 + text_size, 0x60000020)
+            + section_hdr(b".data", data_size, data_rva, data_size, 0x200 + text_size + ctr_size, 0xC0000040)
+        )
+        headers = bytearray(dos + pe_sig + coff + opt + sec_headers)
+        headers.extend(b"\x00" * (file_align - len(headers)))
+        pe_bytes = bytes(headers + text + ctr + data)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synth_w21a.exe"
+            pe_path.write_bytes(pe_bytes)
+
+            census = bulk_callgraph_recovery.scan_callgraph_functions(pe_path, scan_mode="full")
+            found_vas = {f["va"] for f in census["functions"]}
+            expected_vas = {
+                f"0x{fn_call_ctr_va:08x}",
+                f"0x{fn_in_ctr_va:08x}",
+                f"0x{fn_back_jcc_va:08x}",
+                f"0x{fn_tail_mut_va:08x}",
+                f"0x{fn_tail_reconcile_va:08x}",
+                f"0x{fn_iat_tail_mut_va:08x}",
+            }
+            self.assertEqual(found_vas, expected_vas)
+
+            prof_dir = tmp_path / "synth_w21a_prof"
+            summary = bulk_callgraph_recovery.emit_declarative_profile(
+                census, out_dir=prof_dir, profile_name="synth_w21a_prof"
+            )
+            self.assertEqual(summary["function_count"], 6)
+
+            emu_out = tmp_path / "emu_out"
+            subprocess.run(
+                [
+                    sys.executable, "-B", str(SRC_RECON_DIR / "run_profile.py"),
+                    "--profile", str(prof_dir / "profile.json"),
+                    "--image", str(pe_path),
+                    "--out", str(emu_out),
+                    "--emulate-only",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            width_report = classify_widths.classify_files([prof_dir / "synth_w21a_prof.hpp"])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["function_count"], 6)
+
 
 if __name__ == "__main__":
     unittest.main()

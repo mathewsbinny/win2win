@@ -528,25 +528,32 @@ Keyframes, Skeleton/DAG Transforms & IK/LookAt functions**),
 [profiles/frostbite_rtti_and_reflection/profile.json](../tools/source-reconstruction/profiles/frostbite_rtti_and_reflection/profile.json)
 (**60 core Frostbite TypeInfo/ClassInfo/FieldInfo/Enum Reflection, Memory
 Arena/Slab Allocators, RefCounting & EASTL Container functions**),
+[profiles/frostbite_hot_path_callees/profile.json](../tools/source-reconstruction/profiles/frostbite_hot_path_callees/profile.json)
+(**60 substantive 96–295B hot-path pure-leaf functions covering 1,240+ direct
+call sites**, including `fb_hp_pool_init_aligned`, `fb_hp_str_span_equals_cstr`,
+TLSF `bsr` unlink, 16x-unrolled Adler-32, and EASTL hash/RB-tree lookups),
 [profiles/rtti_bulk_methods/profile.json](../tools/source-reconstruction/profiles/rtti_bulk_methods/profile.json)
 from [bulk_rtti_recovery.py](../tools/source-reconstruction/bulk_rtti_recovery.py)
 (**48 unique non-initializer RTTI virtual methods across 34 distinct BFBC2
-engine/Havok RTTI classes**), twenty-three disjoint leaf shards
-(`profiles/engine_bulk_leaves_{0..22}/profile.json`) from
+engine/Havok RTTI classes**), twenty-five disjoint leaf shards
+(`profiles/engine_bulk_leaves_{0..24}/profile.json`) from
 [bulk_leaf_recovery.py](../tools/source-reconstruction/bulk_leaf_recovery.py)
-(**11,416 distinct non-initializer `.text` + vtable/RTTI pure-leaf functions**
-across 90 MSVC 8.0 families including generalized acyclic integer/SSE128/x87
-CFG lifting and `--priority-vas`, 0 overlap), and one hundred sixteen disjoint
-non-leaf call-graph shards (`profiles/engine_bulk_callgraph_{0..115}/profile.json`)
-from [bulk_callgraph_recovery.py](../tools/source-reconstruction/bulk_callgraph_recovery.py)
-(**55,564 real non-leaf BFBC2 call-graph + full-index vtable/RTTI functions**
-across 33 families, 0 overlap) — each verified across 10 fresh native Win32
-launches. `generate_checkpoint_cmake.py` (with `/MP`) now builds all **179
-declarative BFBC2 profiles (2,530 ordered slots, 72,766 verified functions =
-73.98% of BFBC2's 98,358 indexed functions, 864+ structs, 0 unknown fields)**
+(**11,925 distinct non-initializer `.text` + vtable/RTTI pure-leaf functions**
+across 90+ MSVC 8.0 families including fixed-point loop lifting, SSE2 scalar/vector,
+full x87 arithmetic, atomic ops, and `--priority-vas`, 0 overlap), and one
+hundred twenty-two disjoint non-leaf call-graph shards
+(`profiles/engine_bulk_callgraph_{0..121}/profile.json`) from
+[bulk_callgraph_recovery.py](../tools/source-reconstruction/bulk_callgraph_recovery.py)
+(**58,013 real non-leaf BFBC2 call-graph + multi-exec-section `.text`/`ctr`/`CONST`
++ full-index vtable/RTTI functions** across 33 families with `--priority-vas`,
+backward `jcc` epilogues, and mutated-arg tail-calls, with 5,850 more already
+cached for Wave 22, 0 overlap) — each verified across 10 fresh native Win32
+launches. `generate_checkpoint_cmake.py` (with `/MP`) now builds all **188
+declarative BFBC2 profiles (2,530 ordered slots, 75,784 verified functions =
+77.05% of BFBC2's 98,358 indexed functions, 899+ structs, 0 unknown fields)**
 into `win2win_recovered_modules.lib` under MSVC `/W4` with zero warnings, while
 batched dual-arch `classify_widths.py` (`cl /MP @batch.rsp` + SHA-256 DAG
-`--cache-dir`) keeps end-to-end `test_autonomous_pipeline.py` fast at 179+
+`--cache-dir`) keeps end-to-end `test_autonomous_pipeline.py` fast at 188+
 profiles, the derived SQLite Program DB
 ([program_db.py](../tools/source-reconstruction/program_db.py)) + Whole-Program
 Struct Propagator
@@ -557,16 +564,16 @@ indexes the full call graph and infers **56,406+ struct fields**, and the
 proves thread-safe detour dispatch, TLS isolation, and cross-boundary C++/SEH4
 unwinding (136,000 concurrent detoured calls × 3 launches).
 
-In parallel, Stage S2 expanded `bfbc2_hybrid.dll` to **56,072 unique verified
-BFBC2 hooks** (`imports == ['kernel32.dll']` only, all 56,072 exact 5-byte
+In parallel, Stage S2 expanded `bfbc2_hybrid.dll` to **70,532 unique verified
+BFBC2 hooks** (`imports == ['kernel32.dll']` only, all 70,532 exact 5-byte
 prefixes verified against `BFBC2Game.exe`, `kMaxHooks = 131072`, `/bigobj`,
 `@bfbc2_hybrid_cl_args.rsp`, 0 overlaps, 0 unpadded `<5`-byte hooks),
 integrated the **Dynamic Hot-Path Prioritizer & Live Fallback Burn-Down Metric**
 ([hot_path_prioritizer.py](../tools/source-reconstruction/hot_path_prioritizer.py)),
 and proved live `CREATE_SUSPENDED` hybrid execution inside real `BFBC2Game.exe`
-across **41,555 simultaneous installed detours** (`host_module_base =
-0x00400000`, 0 crashes, 0 fallbacks, `launcher_exit = 0`, **16,481** live
-recovered calls across **2,633** firing hooks, **100.0%** live recovered ratio
+across **51,159 simultaneous installed detours** (`host_module_base =
+0x00400000`, 0 crashes, 0 fallbacks, `launcher_exit = 0`, **16,482** live
+recovered calls across **2,634** firing hooks, **100.0%** live recovered ratio
 on hooked paths); Stage S5 keeps its **29-module** native AMD64 PE32+
 regression shield and Frostbite 3D math benchmark (**1.57x** native x64 speedup
 on `frostbite_math_and_io`, **6.06x** overall) green in CI while engineering
