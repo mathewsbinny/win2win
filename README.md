@@ -404,3 +404,10 @@ python tools/references.py --all
 no updater follows a moving branch silently. See `NOTICE.md` before copying or
 linking upstream code. The main repository contains no proprietary game binary,
 asset archive, PDB or game-derived generated source.
+
+## License
+
+Win2Win is **dual-licensed**:
+
+- **Open Source:** [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE) — free for public, personal, academic, and open-source preservation use.
+- **Commercial / Enterprise:** [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md) — paid commercial licensing is available for organizations using Win2Win in proprietary pipelines, closed-source products/ports, or hosted SaaS offerings without AGPL-3.0 obligations.
