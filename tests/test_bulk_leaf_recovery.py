@@ -1190,6 +1190,190 @@ class TestBulkLeafRecovery(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
 
+    def test_wave27c_custom_cc_neg_arg_sse_math_and_cfg_expansions(self) -> None:
+        """Wave 27C custom-CC reg args, negative [arg-k], SSE sqrtss/rsqrtss/rcpss/andnps/movlps, local_ptr, global_ptr, deferred null-check, and acyclic epilogue jump."""
+        image_base = 0x00400000
+        sec_align = 0x1000
+        file_align = 0x200
+        text_size = 0x2000
+        data_size = 0x200
+        data_va = image_base + 0x3000
+
+        funcs_code: list[tuple[str, bytes]] = [
+            # 0: Custom-CC fastcall: edx scalar added to [ecx+4] -> leaf_cfg_mutate_this with reg_args
+            (
+                "leaf_cfg_mutate_this",
+                b"\x01\x51\x04\xc3",  # add [ecx+4], edx; ret
+            ),
+            # 1: Custom-CC LTCG incoming pointer in esi -> leaf_cfg_read_u32 with reg_args
+            (
+                "leaf_cfg_read_u32",
+                b"\x8b\x46\x08\x03\x41\x04\xc3",  # mov eax, [esi+8]; add eax, [ecx+4]; ret
+            ),
+            # 2: Negative [arg0 - 4] offset -> leaf_cfg_read_u32 with arg_base_pads
+            (
+                "leaf_cfg_read_u32",
+                b"\x8b\x44\x24\x04\x8b\x40\xfc\xc2\x04\x00",  # mov eax, [esp+4]; mov eax, [eax-4]; ret 4
+            ),
+            # 3: SSE sqrtss + rsqrtss + rcpss + andnps + movlps -> leaf_cfg_mutate_this
+            (
+                "leaf_cfg_mutate_this",
+                (
+                    b"\xf3\x0f\x51\x41\x04"      # sqrtss xmm0, [ecx+4]
+                    b"\xf3\x0f\x52\x49\x08"      # rsqrtss xmm1, [ecx+8]
+                    b"\xf3\x0f\x53\x51\x0c"      # rcpss xmm2, [ecx+0xc]
+                    b"\xf3\x0f\x58\xc1"          # addss xmm0, xmm1
+                    b"\xf3\x0f\x58\xc2"          # addss xmm0, xmm2
+                    b"\x0f\x55\xc1"              # andnps xmm0, xmm1
+                    b"\x0f\x12\x49\x10"          # movlps xmm1, [ecx+0x10]
+                    b"\x0f\x13\x41\x18"          # movlps [ecx+0x18], xmm0
+                    b"\xc3"                      # ret
+                ),
+            ),
+            # 4: lea eax, [esp] local_ptr write+read -> leaf_cfg_read_u32
+            (
+                "leaf_cfg_read_u32",
+                (
+                    b"\x83\xec\x08"              # sub esp, 8
+                    b"\x8d\x04\x24"              # lea eax, [esp]
+                    b"\x8b\x51\x04"              # mov edx, [ecx+4]
+                    b"\x89\x10"                  # mov [eax], edx
+                    b"\x8b\x00"                  # mov eax, [eax]
+                    b"\x83\xc4\x08"              # add esp, 8
+                    b"\xc3"                      # ret
+                ),
+            ),
+            # 5: Deferred pointer null-check (`mov eax, [esp+4]; test eax, eax; je +9; mov eax, [eax+4]; add eax, [ecx+8]; ret 4; xor eax, eax; ret 4`)
+            (
+                "leaf_cfg_read_u32",
+                (
+                    b"\x8b\x44\x24\x04"          # mov eax, [esp+4]
+                    b"\x85\xc0"                  # test eax, eax
+                    b"\x74\x09"                  # je +9
+                    b"\x8b\x40\x04"              # mov eax, [eax+4]
+                    b"\x03\x41\x08"              # add eax, [ecx+8]
+                    b"\xc2\x04\x00"              # ret 4
+                    b"\x31\xc0"                  # xor eax, eax
+                    b"\xc2\x04\x00"              # ret 4
+                ),
+            ),
+            # 6: global_ptr via `mov ecx, data_va; lock xadd [ecx], eax; ret` -> leaf_cfg_mutate_globals
+            (
+                "leaf_cfg_mutate_globals",
+                (
+                    b"\x8b\x44\x24\x04"          # mov eax, [esp+4]
+                    b"\xb9" + struct.pack("<I", data_va + 0x10)
+                    + b"\xf0\x0f\xc1\x01"        # lock xadd [ecx], eax
+                    b"\xc3"                      # ret
+                ),
+            ),
+            # 7: Acyclic backward jump to shared epilogue + `lea esp, [esp]` alignment NOP -> leaf_cfg_mutate_this
+            (
+                "leaf_cfg_mutate_this",
+                (
+                    b"\x83\x79\x04\x00"          # cmp dword ptr [ecx+4], 0
+                    b"\x74\x0b"                  # je +11 (to second branch)
+                    b"\x8d\x24\x24"              # lea esp, [esp] (alignment NOP)
+                    b"\xc7\x41\x08\x01\x00\x00\x00"  # mov dword ptr [ecx+8], 1
+                    b"\xc3"                      # ret
+                    b"\x83\x79\x0c\x00"          # cmp dword ptr [ecx+0xc], 0
+                    b"\x75\xf2"                  # jne -14 (backward jump to mov [ecx+8], 1; ret)
+                    b"\xc7\x41\x08\x02\x00\x00\x00"  # mov dword ptr [ecx+8], 2
+                    b"\xc3"                      # ret
+                ),
+            ),
+        ]
+
+        text = bytearray(b"\x90" * text_size)
+        func_vas: list[int] = []
+        for idx, (_fam, code) in enumerate(funcs_code):
+            off = 0x200 + idx * 0x80
+            text[off : off + len(code)] = code
+            text[off + len(code)] = 0xCC
+            func_vas.append(image_base + 0x1000 + off)
+
+        cursor = 0
+        for target_va in func_vas:
+            caller_next_va = image_base + 0x1000 + cursor + 5
+            rel32 = target_va - caller_next_va
+            text[cursor] = 0xE8
+            struct.pack_into("<i", text, cursor + 1, rel32)
+            cursor += 5
+        text[cursor] = 0xC3
+
+        data_sec = bytearray(data_size)
+        dos = bytearray(0x80)
+        dos[0:2] = b"MZ"
+        struct.pack_into("<I", dos, 0x3C, 0x80)
+        pe_sig = b"PE\x00\x00"
+        coff = struct.pack("<HHIIIHH", 0x014C, 2, 0, 0, 0, 0xE0, 0x0102)
+        opt = struct.pack(
+            "<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII",
+            0x010B, 14, 0, text_size, data_size, 0,
+            0x1000, 0x1000, 0x3000, image_base, sec_align, file_align,
+            6, 0, 0, 0, 6, 0, 0, 0x4000, file_align, 0, 3, 0,
+            0x100000, 0x1000, 0x100000, 0x1000, 0, 16,
+        ) + (b"\x00" * (16 * 8))
+
+        def _sec(name: bytes, vsize: int, rva: int, raw_size: int, raw_ptr: int, chars: int) -> bytes:
+            return struct.pack(
+                "<8sIIIIIIHHI",
+                name.ljust(8, b"\x00")[:8], vsize, rva, raw_size, raw_ptr, 0, 0, 0, 0, chars,
+            )
+
+        sec_headers = (
+            _sec(b".text", text_size, 0x1000, text_size, 0x200, 0x60000020)
+            + _sec(b".data", data_size, 0x3000, data_size, 0x200 + text_size, 0xC0000040)
+        )
+        headers = bytearray(dos + pe_sig + coff + opt + sec_headers)
+        headers.extend(b"\x00" * (file_align - len(headers)))
+        pe_bytes = bytes(headers + text + data_sec)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synthetic_wave27c_leaves.exe"
+            pe_path.write_bytes(pe_bytes)
+            census = bulk_leaf_recovery.scan_leaf_functions(pe_path)
+            self.assertEqual(census["total_candidates"], len(funcs_code))
+            self.assertEqual(census["classified_functions"], len(funcs_code))
+            by_va = {int(f["va"], 16): f for f in census["functions"]}
+            for va, (expected_fam, _) in zip(func_vas, funcs_code):
+                self.assertEqual(by_va[va]["family"], expected_fam, msg=f"VA {hex(va)} mismatch")
+            self.assertEqual(by_va[func_vas[0]].get("reg_args"), [["edx", 0]])
+            self.assertEqual(by_va[func_vas[1]].get("reg_args"), [["esi", 0]])
+            self.assertEqual(by_va[func_vas[2]].get("arg_base_pads"), {"0": 4})
+
+            out_dir = tmp_path / "wave27c_test_prof"
+            summary = bulk_leaf_recovery.emit_declarative_profile(
+                census,
+                out_dir=out_dir,
+                profile_name="wave27c_test_prof",
+            )
+            self.assertEqual(summary["function_count"], len(funcs_code))
+
+            report = classify_widths.classify_files([out_dir / "wave27c_test_prof.hpp"])
+            self.assertEqual(report["summary"]["field_counts"]["unknown"], 0)
+
+            run_profile_script = SRC_RECON_DIR / "run_profile.py"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(run_profile_script),
+                    "--profile",
+                    str(out_dir / "profile.json"),
+                    "--image",
+                    str(pe_path),
+                    "--out",
+                    str(tmp_path / "run_out"),
+                    "--emulate-only",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

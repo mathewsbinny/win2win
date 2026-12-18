@@ -128,19 +128,19 @@ OBJ_MUT_BASE_VA = 0x30400000
 OBJ_MUT_STRIDE = 0x2000  # 2048 u32 words per mutating function (offsets 0..0x1FFC)
 AUX_READ_VA = 0x30800000
 AUX_BASE_OFFSET = 0x100  # Allows negative ptr displacements down to -0x100
-AUX_STRIDE = 0x1000  # 1024 u32 words per auxiliary pointed-to object (-0x100..+0xEFC)
+AUX_STRIDE = 0x2000  # 2048 u32 words per auxiliary pointed-to object (-0x100..+0x1EFC)
 AUX_READ_PTR_VA = AUX_READ_VA + AUX_BASE_OFFSET
 AUX_MUT_BASE_VA = 0x30900000
 MIN_AUX_OFFSET = -AUX_BASE_OFFSET
 MAX_AUX_OFFSET = AUX_STRIDE - AUX_BASE_OFFSET - 4
 AUX2_BASE_VA = 0x30C00000
 AUX2_BASE_OFFSET = 0x100
-AUX2_STRIDE = 0x400  # 256 u32 words per level-2 pointed-to object (-0x100..+0x2FC)
+AUX2_STRIDE = 0x2000  # 2048 u32 words per level-2 pointed-to object (-0x100..+0x1EFC)
 MIN_AUX2_OFFSET = -AUX2_BASE_OFFSET
 MAX_AUX2_OFFSET = AUX2_STRIDE - AUX2_BASE_OFFSET - 4
 AUX3_BASE_VA = 0x30D80000
 AUX3_BASE_OFFSET = 0x100
-AUX3_STRIDE = 0x400  # 256 u32 words per level-3 pointed-to object (-0x100..+0x2FC)
+AUX3_STRIDE = 0x1000  # 1024 u32 words per level-3 pointed-to object (-0x100..+0xEFC)
 MIN_AUX3_OFFSET = -AUX3_BASE_OFFSET
 MAX_AUX3_OFFSET = AUX3_STRIDE - AUX3_BASE_OFFSET - 4
 CALL_LOG_IDX_VA = 0x30100000
@@ -165,8 +165,8 @@ MAX_THIS_ADJUST = 0x1EFC
 MAX_MUT_OFFSET = OBJ_MUT_STRIDE - 4
 MAX_CALL_ARGS = 12
 MAX_CALLS = 64
-MAX_BRANCHES = 48
-MAX_EXEC_NODES = 2048
+MAX_BRANCHES = 64
+MAX_EXEC_NODES = 4096
 MAX_FUNC_ARGS = 12
 MIN_SP_REF_OFFSET = -0xC00
 MAX_SP_REF_OFFSET = 0x200
@@ -461,7 +461,7 @@ def is_valid_value_for_emit(v: SymVal) -> bool:
         return MIN_THIS_ADJUST <= v.a <= MAX_THIS_ADJUST
     if v.kind == "this_field":
         # a = byte offset (4-byte aligned), b = width (4)
-        return v.b == 4 and 0 <= v.a <= MAX_THIS_READ_OFFSET and (v.a % 4) == 0
+        return v.b == 4 and -OBJ_READ_THIS_OFFSET <= v.a <= MAX_THIS_READ_OFFSET and (v.a % 4) == 0
     if v.kind == "arg":
         return 0 <= v.a < MAX_FUNC_ARGS
     if v.kind == "global":
@@ -1302,10 +1302,10 @@ class _SymState:
         return SymVal("tmp", tid)
 
     def read_this_sub(self, off: int, size: int, *, signed: bool = False) -> SymVal | None:
-        if off < 0 or (off & 3) + size > 4:
+        if off < -OBJ_READ_THIS_OFFSET or (off & 3) + size > 4:
             return None
         w_off = off & ~3
-        if w_off > MAX_THIS_READ_OFFSET:
+        if w_off < -OBJ_READ_THIS_OFFSET or w_off > MAX_THIS_READ_OFFSET:
             return None
         self.used_this = True
         w = self.this_mem.get(w_off, SymVal("this_field", w_off, 4))
@@ -2442,6 +2442,26 @@ def _exec_path(
                             st_q = entry_state.tmp_defs.get(tid_q)
                         return st_q
 
+                    def _unwrap_subword_bound(bv: SymVal) -> SymVal:
+                        cur_b = bv
+                        for _ in range(3):
+                            if cur_b.kind != "tmp":
+                                break
+                            st_u = _lookup_tmp_def(cur_b.a)
+                            if st_u is None or st_u.get("op") != "tmp":
+                                break
+                            bop_u = st_u.get("binop")
+                            if bop_u in ("sext8", "sext16"):
+                                cur_b = SymVal.from_dict(st_u["lhs"])
+                                continue
+                            if bop_u == "and":
+                                rhs_u = SymVal.from_dict(st_u["rhs"])
+                                if rhs_u.kind == "const" and rhs_u.a in (0xFF, 0xFFFF):
+                                    cur_b = SymVal.from_dict(st_u["lhs"])
+                                    continue
+                            break
+                        return cur_b
+
                     def _match_vec_size_bound(bv: SymVal) -> tuple[str, Any] | None:
                         if bv.kind != "tmp":
                             return None
@@ -2510,10 +2530,11 @@ def _exec_path(
                                         else:
                                             nk_c = ""
                                         if nk_c in ("ult", "ule", "slt", "sle", "ne") and nr_c is not None:
-                                            if nr_c.kind in ("this_field", "arg", "global"):
-                                                lifted_spec = (cand_reg, "counted", ev, {"stride": step_c, "bound": nr_c, "dir": "up"})
+                                            nr_u = _unwrap_subword_bound(nr_c)
+                                            if nr_u.kind in ("this_field", "arg", "global"):
+                                                lifted_spec = (cand_reg, "counted", ev, {"stride": step_c, "bound": nr_u, "dir": "up"})
                                                 break
-                                            if nr_c.kind == "const" and ev.a < nr_c.a and 4 < ((nr_c.a - ev.a) // step_c) <= 32:
+                                            if nr_c.kind == "const" and ev.a < nr_c.a and 4 < ((nr_c.a - ev.a) // step_c) <= 64:
                                                 lifted_spec = (cand_reg, "counted", ev, {"stride": step_c, "bound": nr_c, "dir": "up"})
                                                 break
                                             vec_b_c = _match_vec_size_bound(nr_c)
@@ -2538,15 +2559,15 @@ def _exec_path(
                                                     )
                                                 break
                                             # Bound loaded from aux pointer (`p->count`):
-                                            if nr_c.kind == "tmp":
-                                                s_b = _lookup_tmp_def(nr_c.a)
+                                            if nr_u.kind == "tmp":
+                                                s_b = _lookup_tmp_def(nr_u.a)
                                                 if s_b is not None and s_b.get("op") == "ptr_read" and s_b.get("idx") is None:
                                                     bo = s_b["origin"]
                                                     if bo["kind"] in ("this_field", "arg", "global", "call_ret"):
                                                         lifted_spec = (cand_reg, "counted", ev, {"stride": step_c, "bound": SymVal("aux_field", int(s_b["disp"]), 4, bo["kind"]), "ptr_origin": SymVal.from_dict(bo), "dir": "up"})
                                                 if lifted_spec is not None:
                                                     break
-                                    elif 4 < ev.a <= 32 and step_c == -1:
+                                    elif 4 < ev.a <= 64 and step_c == -1:
                                         if (
                                             (t_cond.kind == "is_nonzero" and t_cond.lhs == cmp_v)
                                             or (t_cond.kind in ("ne", "sgt", "sge") and t_cond.lhs == cmp_v and t_cond.rhs is not None and t_cond.rhs.kind == "const" and 0 <= t_cond.rhs.a < ev.a)
@@ -2557,33 +2578,55 @@ def _exec_path(
                                 continue
                             if is_const_cond:
                                 continue
-                            # Pattern 1: Linked-list chase `r = *(r + next_off); while (r != 0)` or sentinel `while (r != this + s_off)`
+                            # Pattern 1: Linked-list chase `r = *(r + next_off); while (r != 0)` or sentinel `while (r != this + s_off | const_va | arg)`
                             if prod_st["op"] == "ptr_read" and prod_st.get("idx") is None and SymVal.from_dict(prod_st["base"]) == ev:
                                 sent_off: int | None = None
+                                sent_const: int | None = None
+                                sent_arg: int | None = None
                                 is_ll_cond = False
                                 if t_cond.kind == "is_nonzero" and t_cond.lhs == cmp_v:
                                     is_ll_cond = True
-                                elif t_cond.kind == "ne" and t_cond.lhs == cmp_v and t_cond.rhs is not None and t_cond.rhs.kind == "this":
-                                    is_ll_cond = True
-                                    sent_off = t_cond.rhs.a
-                                elif t_cond.kind == "ne" and t_cond.rhs == cmp_v and t_cond.lhs.kind == "this":
-                                    is_ll_cond = True
-                                    sent_off = t_cond.lhs.a
+                                elif t_cond.kind == "ne" and (t_cond.lhs == cmp_v or t_cond.rhs == cmp_v):
+                                    other_v = t_cond.rhs if t_cond.lhs == cmp_v else t_cond.lhs
+                                    if other_v is not None:
+                                        if other_v.kind == "this":
+                                            is_ll_cond = True
+                                            sent_off = other_v.a
+                                        elif other_v.kind == "const" and other_v.a != 0 and (
+                                            _is_in_ranges(other_v.a, readable_ranges) or _is_in_ranges(other_v.a, writable_ranges)
+                                        ):
+                                            is_ll_cond = True
+                                            sent_const = other_v.a
+                                        elif other_v.kind == "arg" and 0 <= other_v.a < MAX_FUNC_ARGS:
+                                            is_ll_cond = True
+                                            sent_arg = other_v.a
                                 if is_ll_cond:
                                     p_info = entry_state.resolve_ptr_origin(ev)
                                     if p_info is not None and p_info[2] == 0 and p_info[1].kind in ("this_field", "global", "arg", "call_ret"):
                                         next_off = int(prod_st["disp"])
                                         if MIN_AUX_OFFSET <= next_off <= MAX_AUX_OFFSET:
-                                            if sent_off is None:
+                                            if sent_off is None and sent_const is None and sent_arg is None:
                                                 lifted_spec = (cand_reg, "linked_list", ev, {"next_off": next_off, "ptr_origin": p_info[1]})
                                                 break
-                                            if p_info[1].kind == "this_field" and 0 <= sent_off <= MAX_MUT_OFFSET:
+                                            if sent_off is not None and p_info[1].kind == "this_field" and 0 <= sent_off <= MAX_MUT_OFFSET:
                                                 lifted_spec = (
                                                     cand_reg, "linked_list", ev,
                                                     {"next_off": next_off, "ptr_origin": p_info[1], "sentinel_off": sent_off},
                                                 )
                                                 break
-                                    elif sent_off is None and p_info is not None and p_info[2] == 0 and p_info[1].kind == "ptr2":
+                                            if sent_const is not None:
+                                                lifted_spec = (
+                                                    cand_reg, "linked_list", ev,
+                                                    {"next_off": next_off, "ptr_origin": p_info[1], "sentinel_const": sent_const},
+                                                )
+                                                break
+                                            if sent_arg is not None and not (p_info[1].kind == "arg" and p_info[1].a == sent_arg):
+                                                lifted_spec = (
+                                                    cand_reg, "linked_list", ev,
+                                                    {"next_off": next_off, "ptr_origin": p_info[1], "sentinel_arg": sent_arg},
+                                                )
+                                                break
+                                    elif sent_off is None and sent_const is None and sent_arg is None and p_info is not None and p_info[2] == 0 and p_info[1].kind == "ptr2":
                                         next_off = int(prod_st["disp"])
                                         if MIN_AUX2_OFFSET <= next_off <= MAX_AUX2_OFFSET:
                                             lifted_spec = (cand_reg, "linked_list", ev, {"next_off": next_off, "ptr_origin": p_info[1]})
@@ -2699,7 +2742,7 @@ def _exec_path(
                                         and norm_rhs.kind == "this"
                                         and norm_rhs.a > ev.a
                                         and ((norm_rhs.a - ev.a) % step) == 0
-                                        and 2 <= ((norm_rhs.a - ev.a) // step) <= 32
+                                        and 2 <= ((norm_rhs.a - ev.a) // step) <= 64
                                     ):
                                         lifted_spec = (
                                             cand_reg,
@@ -2715,10 +2758,11 @@ def _exec_path(
                                         and norm_kind in ("ult", "ule", "slt", "sle", "ne")
                                         and norm_rhs is not None
                                     ):
-                                        if norm_rhs.kind in ("this_field", "arg", "global"):
-                                            lifted_spec = (cand_reg, "counted", ev, {"stride": step, "bound": norm_rhs, "dir": "up"})
+                                        nr_u2 = _unwrap_subword_bound(norm_rhs)
+                                        if nr_u2.kind in ("this_field", "arg", "global"):
+                                            lifted_spec = (cand_reg, "counted", ev, {"stride": step, "bound": nr_u2, "dir": "up"})
                                             break
-                                        if norm_rhs.kind == "const" and ev.a < norm_rhs.a and 4 < ((norm_rhs.a - ev.a) // step) <= 32:
+                                        if norm_rhs.kind == "const" and ev.a < norm_rhs.a and 4 < ((norm_rhs.a - ev.a) // step) <= 64:
                                             lifted_spec = (cand_reg, "counted", ev, {"stride": step, "bound": norm_rhs, "dir": "up"})
                                             break
                                         vec_b = _match_vec_size_bound(norm_rhs)
@@ -2742,8 +2786,8 @@ def _exec_path(
                                                     },
                                                 )
                                             break
-                                        if norm_rhs.kind == "tmp":
-                                            s_b = _lookup_tmp_def(norm_rhs.a)
+                                        if nr_u2.kind == "tmp":
+                                            s_b = _lookup_tmp_def(nr_u2.a)
                                             if s_b is not None and s_b.get("op") == "ptr_read" and s_b.get("idx") is None:
                                                 bo = s_b["origin"]
                                                 if bo["kind"] in ("this_field", "arg", "global", "call_ret"):
@@ -5178,10 +5222,10 @@ def _exec_path(
             idx += 1
             continue
 
-        if mnem == "fild" and len(ops) == 1 and ops[0].type == X86_OP_MEM and ops[0].size == 4:
+        if mnem == "fild" and len(ops) == 1 and ops[0].type == X86_OP_MEM and ops[0].size in (2, 4):
             if len(state.fpu_stack) >= 8:
                 return None
-            val = _read_operand_val(state, ops[0], writable_ranges, readable_ranges)
+            val = _read_operand_val(state, ops[0], writable_ranges, readable_ranges, signed_sub=(ops[0].size == 2))
             if val is None or not is_valid_value_for_emit(val):
                 return None
             state.fpu_stack.append(state.emit_tmp("i2f", val))
@@ -5312,6 +5356,22 @@ def _exec_path(
                     state.fpu_stack.append((w0, w1))
                     idx += 1
                     continue
+            bd = _resolve_mem_base_disp(state, ops[0].mem)
+            if bd is not None:
+                base_reg, disp = bd
+                if base_reg in REG32_NAME and base_reg != X86_REG_ESP and (disp % 4) == 0:
+                    bval = state.regs[REG32_NAME[base_reg]]
+                    if bval.kind in ("deref1", "deref2"):
+                        bval = state.materialize_val(bval, reg_hint=REG32_NAME[base_reg])
+                    pinfo = state.resolve_ptr_origin(bval)
+                    if pinfo is not None:
+                        pb, po, poff = pinfo
+                        w0 = state.read_ptr_sub(pb, po, poff + disp, 4)
+                        w1 = state.read_ptr_sub(pb, po, poff + disp + 4, 4)
+                        if w0 is not None and w1 is not None and is_valid_value_for_emit(w0) and is_valid_value_for_emit(w1):
+                            state.fpu_stack.append((w0, w1))
+                            idx += 1
+                            continue
             return None
 
         if mnem in ("fstp", "fst") and len(ops) == 1 and ops[0].type == X86_OP_REG and ops[0].reg in ST_REG_INDEX:
@@ -5363,6 +5423,19 @@ def _exec_path(
                             state.local_sp_floor = min(state.local_sp_floor, loc[1])
                         idx += 1
                         continue
+                bd = _resolve_mem_base_disp(state, ops[0].mem)
+                if bd is not None:
+                    base_reg, disp = bd
+                    if base_reg in REG32_NAME and base_reg != X86_REG_ESP and (disp % 4) == 0:
+                        bval = state.regs[REG32_NAME[base_reg]]
+                        if bval.kind in ("deref1", "deref2"):
+                            bval = state.materialize_val(bval, reg_hint=REG32_NAME[base_reg])
+                        pinfo = state.resolve_ptr_origin(bval)
+                        if pinfo is not None:
+                            pb, po, poff = pinfo
+                            if state.write_ptr_sub(pb, po, poff + disp, 4, w0) and state.write_ptr_sub(pb, po, poff + disp + 4, 4, w1):
+                                idx += 1
+                                continue
                 return None
             if isinstance(raw_sv, tuple):
                 return None
@@ -6470,7 +6543,7 @@ def scan_callgraph_functions(
         )
         if needs_priv_this:
             read_offs = _collect_this_read_offsets(ir)
-            if any(off > MAX_MUT_OFFSET for off in read_offs):
+            if any(off < 0 or off > MAX_MUT_OFFSET for off in read_offs):
                 family_counts["other"] += 1
                 continue
         if ir.get("has_structured_loop"):
@@ -6765,6 +6838,8 @@ def _cpp_expr(
             return f"static_cast<std::uint32_t>(self_va + 0x{a:X}u)"
         return f"static_cast<std::uint32_t>(self_va - 0x{-a:X}u)"
     if kind == "this_field":
+        if a < 0:
+            return f"ops->read_u32(static_cast<std::uint32_t>(self_va - 0x{-a:X}u))"
         word_idx = a // 4
         return f"self->words[{word_idx}u]"
     if kind == "arg":
@@ -7409,6 +7484,8 @@ def emit_declarative_profile(
         fn_loop_zero_aux_disps: set[int] = set()
         fn_loop_zero_aux2_disps: set[int] = set()
         fn_loop_sentinel_aux_disps: dict[int, int] = {}  # next_off -> sentinel_off (relative to priv this_va)
+        fn_loop_sentinel_const_aux_disps: dict[int, int] = {}  # next_off -> const VA
+        fn_loop_sentinel_arg_aux_disps: dict[int, int] = {}  # next_off -> arg index
         fn_loop_sentinel_this_offs: dict[int, int] = {}  # head_this_off -> sentinel_off
         fn_loop_ptr_range_strides: set[int] = set()
         fn_loop_ptr2_range_strides: set[int] = set()
@@ -7425,6 +7502,8 @@ def emit_declarative_profile(
                 noffs = [int(x) for x in meta.get("next_offs", [meta["next_off"]])]
                 po = meta.get("ptr_origin")
                 sent_off = meta.get("sentinel_off")
+                sent_const = meta.get("sentinel_const")
+                sent_arg = meta.get("sentinel_arg")
                 if sent_off is not None:
                     for noff in noffs:
                         if noff in fn_loop_sentinel_aux_disps and fn_loop_sentinel_aux_disps[noff] != int(sent_off):
@@ -7440,6 +7519,22 @@ def emit_declarative_profile(
                         fn_loop_sentinel_this_offs[int(po["a"])] = int(sent_off)
                     else:
                         loop_ok = False
+                        break
+                elif sent_const is not None:
+                    for noff in noffs:
+                        if noff in fn_loop_sentinel_const_aux_disps and fn_loop_sentinel_const_aux_disps[noff] != int(sent_const):
+                            loop_ok = False
+                            break
+                        fn_loop_sentinel_const_aux_disps[noff] = int(sent_const)
+                    if not loop_ok:
+                        break
+                elif sent_arg is not None:
+                    for noff in noffs:
+                        if noff in fn_loop_sentinel_arg_aux_disps and fn_loop_sentinel_arg_aux_disps[noff] != int(sent_arg):
+                            loop_ok = False
+                            break
+                        fn_loop_sentinel_arg_aux_disps[noff] = int(sent_arg)
+                    if not loop_ok:
                         break
                 elif po and po["kind"] == "ptr2":
                     fn_loop_zero_aux2_disps.update(noffs)
@@ -7585,14 +7680,19 @@ def emit_declarative_profile(
                     break
         if not loop_ok:
             continue
-        all_loop_aux_disps = fn_loop_zero_aux_disps | fn_loop_sentinel_aux_disps.keys() | fn_loop_aux_bounds.keys() | fn_loop_aux2_end_bounds.keys()
+        all_sent_aux = fn_loop_sentinel_aux_disps.keys() | fn_loop_sentinel_const_aux_disps.keys() | fn_loop_sentinel_arg_aux_disps.keys()
+        if (fn_loop_sentinel_aux_disps.keys() & fn_loop_sentinel_const_aux_disps.keys()) or (fn_loop_sentinel_aux_disps.keys() & fn_loop_sentinel_arg_aux_disps.keys()) or (fn_loop_sentinel_const_aux_disps.keys() & fn_loop_sentinel_arg_aux_disps.keys()):
+            continue
+        all_loop_aux_disps = fn_loop_zero_aux_disps | all_sent_aux | fn_loop_aux_bounds.keys() | fn_loop_aux2_end_bounds.keys()
         if all_loop_aux_disps & (fn_ptr2_parent_disps | fn_ptr_write_disps):
             continue
-        if fn_loop_zero_aux_disps & fn_loop_sentinel_aux_disps.keys():
+        if fn_loop_zero_aux_disps & all_sent_aux:
             continue
-        if fn_loop_aux_bounds.keys() & (fn_loop_zero_aux_disps | fn_loop_sentinel_aux_disps.keys() | fn_loop_aux2_end_bounds.keys()):
+        if fn_loop_aux_bounds.keys() & (fn_loop_zero_aux_disps | all_sent_aux | fn_loop_aux2_end_bounds.keys()):
             continue
-        if fn_loop_aux2_end_bounds.keys() & (fn_loop_zero_aux_disps | fn_loop_sentinel_aux_disps.keys()):
+        if fn_loop_aux2_end_bounds.keys() & (fn_loop_zero_aux_disps | all_sent_aux):
+            continue
+        if set(fn_loop_sentinel_arg_aux_disps.values()) & (fn_ptr_args | fn_loop_arg_bounds.keys()):
             continue
         if fn_loop_this_bounds.keys() & fn_ptr_this_offs:
             continue
@@ -7625,7 +7725,7 @@ def emit_declarative_profile(
                 break
         if not idx_ok:
             continue
-        if fn_idx_args & (fn_ptr_args | fn_loop_arg_bounds.keys()):
+        if fn_idx_args & (fn_ptr_args | fn_loop_arg_bounds.keys() | set(fn_loop_sentinel_arg_aux_disps.values())):
             continue
         if fn_idx_this_offs & (fn_ptr_this_offs | fn_loop_this_bounds.keys() | fn_loop_sentinel_this_offs.keys()):
             continue
@@ -7907,6 +8007,8 @@ def emit_declarative_profile(
         if has_vcall or has_ptr or has_fnptr or fn_loop_global_bounds or fn_idx_globals or fn_idx_rets:
             if span_args & (fn_member_args | fn_fnptr_args.keys()):
                 continue
+            if set(fn_loop_sentinel_arg_aux_disps.values()) & (fn_member_args | fn_fnptr_args.keys()):
+                continue
             for ridx in fn_ret_vcall_indices:
                 prods = [c for c in calls if int(c["call_idx"]) == ridx]
                 if not prods:
@@ -8139,7 +8241,7 @@ def emit_declarative_profile(
             if len(aux3_plans) >= 500:
                 continue
 
-        needs_aux_mut = has_ptr and (bool(ptr_writes) or overlap_vcall_ptr or has_ptr2 or has_ptr3 or bool(fn_fnptr_aux_disps) or bool(fn_loop_zero_aux_disps) or bool(fn_loop_sentinel_aux_disps) or bool(fn_loop_ptr_range_strides) or bool(fn_loop_aux_bounds))
+        needs_aux_mut = has_ptr and (bool(ptr_writes) or overlap_vcall_ptr or has_ptr2 or has_ptr3 or bool(fn_fnptr_aux_disps) or bool(fn_loop_zero_aux_disps) or bool(fn_loop_sentinel_aux_disps) or bool(fn_loop_sentinel_const_aux_disps) or bool(fn_loop_sentinel_arg_aux_disps) or bool(fn_loop_ptr_range_strides) or bool(fn_loop_aux_bounds))
         aux_ptr_va: int | None = None
         reuse_am_idx: int | None = None
         reuse_am2_idx: int | None = None
@@ -8171,11 +8273,11 @@ def emit_declarative_profile(
                     if not (0 <= cand_am_idx < len(aux_mut_plans)):
                         continue
                     existing_plan = aux_mut_plans[cand_am_idx]
-                    if fn_loop_sentinel_aux_disps or fn_loop_zero_aux_disps or fn_loop_ptr_range_strides or fn_loop_aux_bounds or fn_loop_zero_aux2_disps or fn_loop_aux2_end_bounds:
+                    if fn_loop_sentinel_aux_disps or fn_loop_sentinel_const_aux_disps or fn_loop_sentinel_arg_aux_disps or fn_loop_zero_aux_disps or fn_loop_ptr_range_strides or fn_loop_aux_bounds or fn_loop_zero_aux2_disps or fn_loop_aux2_end_bounds:
                         continue
                     if any(
                         pf in fn_loop_meta
-                        and (fn_loop_meta[pf]["sentinel_aux_disps"] or fn_loop_meta[pf]["ptr_range_strides"] or fn_loop_meta[pf].get("aux_bounds") or fn_loop_meta[pf].get("aux2_end_bounds"))
+                        and (fn_loop_meta[pf]["sentinel_aux_disps"] or fn_loop_meta[pf].get("sentinel_arg_aux_disps") or fn_loop_meta[pf]["ptr_range_strides"] or fn_loop_meta[pf].get("aux_bounds") or fn_loop_meta[pf].get("aux2_end_bounds"))
                         for pf in existing_plan[0]
                     ):
                         continue
@@ -8250,7 +8352,11 @@ def emit_declarative_profile(
                 else:
                     continue
             elif needs_aux_mut:
-                if len(aux_mut_plans) >= 768:
+                if len(aux_mut_plans) >= 384:
+                    continue
+                if has_ptr2 and reuse_am2_idx is None and len(aux2_plans) >= 192:
+                    continue
+                if has_ptr3 and reuse_am3_idx is None and len(aux3_plans) >= 624:
                     continue
                 aux_ptr_va = AUX_MUT_BASE_VA + len(aux_mut_plans) * AUX_STRIDE + AUX_BASE_OFFSET
             else:
@@ -8258,7 +8364,7 @@ def emit_declarative_profile(
 
         needs_priv_this = bool(ir["mutates_this"]) or (needs_aux_mut and bool(fn_ptr_this_offs)) or bool(fn_fnptr_this_offs) or bool(fn_loop_this_bounds) or bool(fn_loop_sentinel_this_offs) or bool(fn_idx_this_offs)
         if needs_priv_this:
-            if any(off > MAX_MUT_OFFSET for off in _collect_this_read_offsets(ir)):
+            if any(off < 0 or off > MAX_MUT_OFFSET for off in _collect_this_read_offsets(ir)):
                 continue
 
         needs_vgroup = has_vcall or (has_ptr and not needs_aux_mut and bool(fn_ptr_this_offs) and not needs_priv_this)
@@ -8269,6 +8375,8 @@ def emit_declarative_profile(
 
         if has_vcall or has_ptr or has_fnptr or fn_loop_global_bounds or fn_idx_globals or fn_idx_rets:
             if span_args & (fn_member_args | fn_fnptr_args.keys()):
+                continue
+            if set(fn_loop_sentinel_arg_aux_disps.values()) & (fn_member_args | fn_fnptr_args.keys()):
                 continue
             if fn_idx_this_offs & (fn_vptr_this_offs | fn_member_this_offs | fn_fnptr_this_offs.keys()):
                 continue
@@ -8530,6 +8638,8 @@ def emit_declarative_profile(
                         plan[4][d1] = ftva
                     for d1 in fn_loop_zero_aux_disps:
                         plan[4][d1] = 0
+                    for d1, cva in fn_loop_sentinel_const_aux_disps.items():
+                        plan[4][d1] = cva
                 else:
                     fn_aux_mut_idx[sel_idx] = len(aux_mut_plans)
                     p2_inits = {d1: aux2_ptr_va for d1 in fn_ptr2_parent_disps} if aux2_ptr_va is not None else {}
@@ -8537,6 +8647,8 @@ def emit_declarative_profile(
                         p2_inits[d1] = ftva
                     for d1 in fn_loop_zero_aux_disps:
                         p2_inits[d1] = 0
+                    for d1, cva in fn_loop_sentinel_const_aux_disps.items():
+                        p2_inits[d1] = cva
                     aux_mut_plans.append([[sel_idx], sorted(fn_ptr_write_disps), bool(ir.get("has_xadd")), vt_for_aux, p2_inits])
             else:
                 uses_aux_read = True
@@ -8576,7 +8688,7 @@ def emit_declarative_profile(
                 "fnptr_args": dict(fn_fnptr_args),
             }
 
-        if fn_loop_this_bounds or fn_loop_arg_bounds or fn_loop_sentinel_aux_disps or fn_loop_sentinel_this_offs or fn_loop_ptr_range_strides or fn_loop_aux_bounds or fn_idx_this_offs or fn_idx_args or fn_loop_aux2_end_bounds:
+        if fn_loop_this_bounds or fn_loop_arg_bounds or fn_loop_sentinel_aux_disps or fn_loop_sentinel_arg_aux_disps or fn_loop_sentinel_this_offs or fn_loop_ptr_range_strides or fn_loop_aux_bounds or fn_idx_this_offs or fn_idx_args or fn_loop_aux2_end_bounds:
             fn_loop_meta[sel_idx] = {
                 "this_bounds": dict(fn_loop_this_bounds),
                 "arg_bounds": dict(fn_loop_arg_bounds),
@@ -8587,6 +8699,7 @@ def emit_declarative_profile(
                 "idx_this_offs": sorted(fn_idx_this_offs),
                 "idx_args": sorted(fn_idx_args),
                 "sentinel_aux_disps": dict(fn_loop_sentinel_aux_disps),
+                "sentinel_arg_aux_disps": dict(fn_loop_sentinel_arg_aux_disps),
                 "sentinel_this_offs": dict(fn_loop_sentinel_this_offs),
                 "ptr_range_strides": sorted(fn_loop_ptr_range_strides),
                 "aux_ptr_va": aux_ptr_va,
@@ -8940,6 +9053,43 @@ def emit_declarative_profile(
     sorted_aux_read_words = (
         list(range(aux_words)) if has_extra_loop_var else sorted((AUX_BASE_OFFSET + d) // 4 for d in aux_read_disps)
     )
+    aux_mut_acc_words: list[list[int]] = []
+    for fidxs, _wdisps, _has_xadd, _vt_for_aux, _ptr2_inits in aux_mut_plans:
+        acc_words_set: set[int] = set()
+        for fidx in fidxs:
+            pr, pw = _collect_ptr_accesses(selected[fidx]["ir"])
+            pr_strides = fn_loop_meta[fidx]["ptr_range_strides"] if fidx in fn_loop_meta else []
+            for o, d in pr + pw:
+                if o["kind"] not in ("ptr2", "ptr3"):
+                    acc_words_set.add((AUX_BASE_OFFSET + d) // 4)
+                    for st_s in pr_strides:
+                        for k_it in (1, 2, 3):
+                            if d + k_it * st_s <= MAX_AUX_OFFSET:
+                                acc_words_set.add((AUX_BASE_OFFSET + d + k_it * st_s) // 4)
+        aux_mut_acc_words.append(sorted(acc_words_set))
+    aux2_acc_words: list[list[int]] = []
+    for fidxs2, _wdisps2, _has_xadd2, _vt_for_aux2, _ptr3_inits in aux2_plans:
+        acc2_words_set: set[int] = set()
+        for fidx in fidxs2:
+            pr, pw = _collect_ptr_accesses(selected[fidx]["ir"])
+            pr2_strides = fn_loop_meta[fidx].get("ptr2_range_strides", []) if fidx in fn_loop_meta else []
+            for o, d in pr + pw:
+                if o["kind"] == "ptr2":
+                    acc2_words_set.add((AUX2_BASE_OFFSET + d) // 4)
+                    for st_s2 in pr2_strides:
+                        for k_it in (1, 2, 3):
+                            if d + k_it * st_s2 <= MAX_AUX2_OFFSET:
+                                acc2_words_set.add((AUX2_BASE_OFFSET + d + k_it * st_s2) // 4)
+        aux2_acc_words.append(sorted(acc2_words_set))
+    aux3_acc_words: list[list[int]] = []
+    for fidxs3, _wdisps3, _has_xadd3, _vt_for_aux3 in aux3_plans:
+        acc3_words_set: set[int] = set()
+        for fidx in fidxs3:
+            pr, pw = _collect_ptr_accesses(selected[fidx]["ir"])
+            for o, d in pr + pw:
+                if o["kind"] == "ptr3":
+                    acc3_words_set.add((AUX3_BASE_OFFSET + d) // 4)
+        aux3_acc_words.append(sorted(acc3_words_set))
 
     scenarios: list[dict[str, Any]] = []
     for sc in range(num_scenarios):
@@ -8973,18 +9123,7 @@ def emit_declarative_profile(
         # Initialize aux_mut slices
         for am_idx, (fidxs, _wdisps, has_xadd, vt_for_aux, ptr2_inits) in enumerate(aux_mut_plans):
             am_base = AUX_MUT_BASE_VA + am_idx * AUX_STRIDE
-            acc_words_set: set[int] = set()
-            for fidx in fidxs:
-                pr, pw = _collect_ptr_accesses(selected[fidx]["ir"])
-                pr_strides = fn_loop_meta[fidx]["ptr_range_strides"] if fidx in fn_loop_meta else []
-                for o, d in pr + pw:
-                    if o["kind"] not in ("ptr2", "ptr3"):
-                        acc_words_set.add((AUX_BASE_OFFSET + d) // 4)
-                        for st_s in pr_strides:
-                            for k_it in (1, 2, 3):
-                                if d + k_it * st_s <= MAX_AUX_OFFSET:
-                                    acc_words_set.add((AUX_BASE_OFFSET + d + k_it * st_s) // 4)
-            acc_words = sorted(acc_words_set)
+            acc_words = aux_mut_acc_words[am_idx]
             if sc != 1 or has_xadd:
                 for widx in acc_words:
                     mem_writes.append(
@@ -9008,6 +9147,9 @@ def emit_declarative_profile(
                     this_m_va = OBJ_MUT_BASE_VA + fn_mut_idx[fidx] * OBJ_MUT_STRIDE
                     for noff, soff in sorted(fn_loop_meta[fidx]["sentinel_aux_disps"].items()):
                         mem_writes.append({"va": f"0x{am_base + AUX_BASE_OFFSET + noff:08x}", "width": 4, "value": u32(this_m_va + soff)})
+                if fidx in fn_loop_meta and fn_loop_meta[fidx].get("sentinel_arg_aux_disps"):
+                    for noff, sa_idx in sorted(fn_loop_meta[fidx]["sentinel_arg_aux_disps"].items()):
+                        mem_writes.append({"va": f"0x{am_base + AUX_BASE_OFFSET + noff:08x}", "width": 4, "value": scenario_arg_val(sc, fidx, sa_idx)})
                 if fidx in fn_loop_meta and fn_loop_meta[fidx].get("aux_bounds"):
                     for bdisp, (_lb_k, lb_st) in sorted(fn_loop_meta[fidx]["aux_bounds"].items()):
                         lb_val = 0 if sc == 1 else u32((2 if sc == 0 else 3) * lb_st)
@@ -9021,18 +9163,7 @@ def emit_declarative_profile(
         # Initialize aux2 slices (level-2 pointed-to objects)
         for am2_idx, (fidxs2, _wdisps2, has_xadd2, vt_for_aux2, ptr3_inits) in enumerate(aux2_plans):
             am2_base = AUX2_BASE_VA + am2_idx * AUX2_STRIDE
-            acc2_words_set: set[int] = set()
-            for fidx in fidxs2:
-                pr, pw = _collect_ptr_accesses(selected[fidx]["ir"])
-                pr2_strides = fn_loop_meta[fidx].get("ptr2_range_strides", []) if fidx in fn_loop_meta else []
-                for o, d in pr + pw:
-                    if o["kind"] == "ptr2":
-                        acc2_words_set.add((AUX2_BASE_OFFSET + d) // 4)
-                        for st_s2 in pr2_strides:
-                            for k_it in (1, 2, 3):
-                                if d + k_it * st_s2 <= MAX_AUX2_OFFSET:
-                                    acc2_words_set.add((AUX2_BASE_OFFSET + d + k_it * st_s2) // 4)
-            acc2_words = sorted(acc2_words_set)
+            acc2_words = aux2_acc_words[am2_idx]
             if sc != 1 or has_xadd2:
                 for widx in acc2_words:
                     mem_writes.append(
@@ -9055,13 +9186,7 @@ def emit_declarative_profile(
         # Initialize aux3 slices (level-3 pointed-to objects)
         for am3_idx, (fidxs3, _wdisps3, has_xadd3, vt_for_aux3) in enumerate(aux3_plans):
             am3_base = AUX3_BASE_VA + am3_idx * AUX3_STRIDE
-            acc3_words_set: set[int] = set()
-            for fidx in fidxs3:
-                pr, pw = _collect_ptr_accesses(selected[fidx]["ir"])
-                for o, d in pr + pw:
-                    if o["kind"] == "ptr3":
-                        acc3_words_set.add((AUX3_BASE_OFFSET + d) // 4)
-            acc3_words = sorted(acc3_words_set)
+            acc3_words = aux3_acc_words[am3_idx]
             if sc != 1 or has_xadd3:
                 for widx in acc3_words:
                     mem_writes.append(
@@ -9735,39 +9860,75 @@ def emit_declarative_profile(
             "    zero_bytes(&g_state, sizeof(g_state));",
             "    zero_bytes(g_call_returns, sizeof(g_call_returns));",
             "    if (sc != 1) {",
-            f"        for (std::uint32_t w = 0u; w < {obj_words}u; ++w) {{",
-            "            g_state.obj_read.words[w] = 0x30010000u + static_cast<std::uint32_t>(sc) * 0x1000u + w * 4u;",
-            "        }",
+            *(
+                [
+                    "        static const std::uint16_t kReadWords[] = {"
+                    + ", ".join(f"{w}u" for w in sorted_read_words)
+                    + "};",
+                    f"        for (std::uint32_t i = 0u; i < {len(sorted_read_words)}u; ++i) {{",
+                    "            const std::uint32_t w = kReadWords[i];",
+                    "            g_state.obj_read.words[w] = 0x30010000u + static_cast<std::uint32_t>(sc) * 0x1000u + w * 4u;",
+                    "        }",
+                ]
+                if sorted_read_words
+                else []
+            ),
             f"        for (std::uint32_t g = 0u; g < {len(sorted_globals)}u; ++g) {{",
             "            g_state.globals[g] = 0x30020000u + static_cast<std::uint32_t>(sc) * 0x1000u + g * 0x14u;",
             "        }",
-            f"        for (std::uint32_t w = 0u; w < {aux_words}u; ++w) {{",
-            "            g_state.aux_read[w] = 0x30810000u + static_cast<std::uint32_t>(sc) * 0x1000u + w * 4u;",
-            "        }",
+            *(
+                [
+                    f"        for (std::uint32_t w = 0u; w < {aux_words}u; ++w) {{",
+                    "            g_state.aux_read[w] = 0x30810000u + static_cast<std::uint32_t>(sc) * 0x1000u + w * 4u;",
+                    "        }",
+                ]
+                if uses_aux_read and len(sorted_aux_read_words) == aux_words
+                else (
+                    [
+                        "        static const std::uint16_t kAuxReadWords[] = {"
+                        + ", ".join(f"{w}u" for w in sorted_aux_read_words)
+                        + "};",
+                        f"        for (std::uint32_t i = 0u; i < {len(sorted_aux_read_words)}u; ++i) {{",
+                        "            const std::uint32_t w = kAuxReadWords[i];",
+                        "            g_state.aux_read[w] = 0x30810000u + static_cast<std::uint32_t>(sc) * 0x1000u + w * 4u;",
+                        "        }",
+                    ]
+                    if uses_aux_read and sorted_aux_read_words
+                    else []
+                )
+            ),
             "    }",
         ]
     )
     # Initialize aux_mut slices
     if aux_mut_plans:
         fix_lines.append("    if (sc != 1) {")
-        fix_lines.append(f"        for (std::uint32_t am = 0u; am < {len(aux_mut_plans)}u; ++am) {{")
-        fix_lines.append(f"            for (std::uint32_t w = 0u; w < {aux_words}u; ++w) {{")
-        fix_lines.append("                g_state.aux_mut[am][w] = 0x30810000u + static_cast<std::uint32_t>(sc) * 0x1000u + w * 4u;")
-        fix_lines.append("            }")
-        fix_lines.append("        }")
+        for am_idx, acc_words in enumerate(aux_mut_acc_words):
+            if acc_words:
+                fix_lines.append(
+                    f"        {{ static const std::uint16_t kW[] = {{{', '.join(f'{w}u' for w in acc_words)}}}; "
+                    f"for (std::uint32_t i = 0u; i < {len(acc_words)}u; ++i) {{ "
+                    f"const std::uint32_t w = kW[i]; "
+                    f"g_state.aux_mut[{am_idx}u][w] = 0x30810000u + static_cast<std::uint32_t>(sc) * 0x1000u + w * 4u; }} }}"
+                )
         fix_lines.append("    }")
         xadd_am_indices = [am_idx for am_idx, (_fidx, _wdisps, has_xadd, _vt, _p2) in enumerate(aux_mut_plans) if has_xadd]
         if xadd_am_indices:
             fix_lines.append("    if (sc == 1) {")
             for am_idx in xadd_am_indices:
-                fix_lines.append(f"        for (std::uint32_t w = 0u; w < {aux_words}u; ++w) {{ g_state.aux_mut[{am_idx}u][w] = 1u; }}")
+                acc_words = aux_mut_acc_words[am_idx]
+                if acc_words:
+                    fix_lines.append(
+                        f"        {{ static const std::uint16_t kW[] = {{{', '.join(f'{w}u' for w in acc_words)}}}; "
+                        f"for (std::uint32_t i = 0u; i < {len(acc_words)}u; ++i) {{ g_state.aux_mut[{am_idx}u][kW[i]] = 1u; }} }}"
+                    )
             fix_lines.append("    }")
         for am_idx, (fidxs, _wdisps, _has_xadd, vt_for_aux, ptr2_inits) in enumerate(aux_mut_plans):
             if vt_for_aux is not None:
                 fix_lines.append(f"    g_state.aux_mut[{am_idx}u][{AUX_BASE_OFFSET // 4}u] = 0x{vt_for_aux:08X}u;")
                 for fidx in fidxs:
                     for st_s in (fn_loop_meta[fidx]["ptr_range_strides"] if fidx in fn_loop_meta else []):
-                        for k_it in (1, 2):
+                        for k_it in (1, 2, 3):
                             if k_it * st_s <= MAX_AUX_OFFSET:
                                 fix_lines.append(f"    g_state.aux_mut[{am_idx}u][{(AUX_BASE_OFFSET + k_it * st_s) // 4}u] = 0x{vt_for_aux:08X}u;")
             for d1, a2_va in sorted(ptr2_inits.items()):
@@ -9778,6 +9939,11 @@ def emit_declarative_profile(
                     for noff, soff in sorted(fn_loop_meta[fidx]["sentinel_aux_disps"].items()):
                         fix_lines.append(
                             f"    g_state.aux_mut[{am_idx}u][{(AUX_BASE_OFFSET + noff) // 4}u] = 0x{u32(this_m_va + soff):08X}u;"
+                        )
+                if fidx in fn_loop_meta and fn_loop_meta[fidx].get("sentinel_arg_aux_disps"):
+                    for noff, sa_idx in sorted(fn_loop_meta[fidx]["sentinel_arg_aux_disps"].items()):
+                        fix_lines.append(
+                            f"    g_state.aux_mut[{am_idx}u][{(AUX_BASE_OFFSET + noff) // 4}u] = scenario_arg(sc, {fidx}u, {sa_idx}u);"
                         )
                 if fidx in fn_loop_meta and fn_loop_meta[fidx].get("aux_bounds"):
                     for bdisp, (_lb_k, lb_st) in sorted(fn_loop_meta[fidx]["aux_bounds"].items()):
@@ -9796,17 +9962,25 @@ def emit_declarative_profile(
     # Initialize aux2 slices
     if aux2_plans:
         fix_lines.append("    if (sc != 1) {")
-        fix_lines.append(f"        for (std::uint32_t am2 = 0u; am2 < {len(aux2_plans)}u; ++am2) {{")
-        fix_lines.append(f"            for (std::uint32_t w = 0u; w < {aux2_words}u; ++w) {{")
-        fix_lines.append("                g_state.aux2[am2][w] = 0x30810000u + static_cast<std::uint32_t>(sc) * 0x1000u + w * 4u;")
-        fix_lines.append("            }")
-        fix_lines.append("        }")
+        for am2_idx, acc2_words in enumerate(aux2_acc_words):
+            if acc2_words:
+                fix_lines.append(
+                    f"        {{ static const std::uint16_t kW[] = {{{', '.join(f'{w}u' for w in acc2_words)}}}; "
+                    f"for (std::uint32_t i = 0u; i < {len(acc2_words)}u; ++i) {{ "
+                    f"const std::uint32_t w = kW[i]; "
+                    f"g_state.aux2[{am2_idx}u][w] = 0x30810000u + static_cast<std::uint32_t>(sc) * 0x1000u + w * 4u; }} }}"
+                )
         fix_lines.append("    }")
         xadd_am2_indices = [am2_idx for am2_idx, (_f2, _w2, has_xadd2, _vt2, _p3) in enumerate(aux2_plans) if has_xadd2]
         if xadd_am2_indices:
             fix_lines.append("    if (sc == 1) {")
             for am2_idx in xadd_am2_indices:
-                fix_lines.append(f"        for (std::uint32_t w = 0u; w < {aux2_words}u; ++w) {{ g_state.aux2[{am2_idx}u][w] = 1u; }}")
+                acc2_words = aux2_acc_words[am2_idx]
+                if acc2_words:
+                    fix_lines.append(
+                        f"        {{ static const std::uint16_t kW[] = {{{', '.join(f'{w}u' for w in acc2_words)}}}; "
+                        f"for (std::uint32_t i = 0u; i < {len(acc2_words)}u; ++i) {{ g_state.aux2[{am2_idx}u][kW[i]] = 1u; }} }}"
+                    )
             fix_lines.append("    }")
         for am2_idx, (fidxs2, _w2, _hx2, vt_for_aux2, ptr3_inits) in enumerate(aux2_plans):
             if vt_for_aux2 is not None:
@@ -9821,17 +9995,25 @@ def emit_declarative_profile(
     # Initialize aux3 slices
     if aux3_plans:
         fix_lines.append("    if (sc != 1) {")
-        fix_lines.append(f"        for (std::uint32_t am3 = 0u; am3 < {len(aux3_plans)}u; ++am3) {{")
-        fix_lines.append(f"            for (std::uint32_t w = 0u; w < {aux3_words}u; ++w) {{")
-        fix_lines.append("                g_state.aux3[am3][w] = 0x30810000u + static_cast<std::uint32_t>(sc) * 0x1000u + w * 4u;")
-        fix_lines.append("            }")
-        fix_lines.append("        }")
+        for am3_idx, acc3_words in enumerate(aux3_acc_words):
+            if acc3_words:
+                fix_lines.append(
+                    f"        {{ static const std::uint16_t kW[] = {{{', '.join(f'{w}u' for w in acc3_words)}}}; "
+                    f"for (std::uint32_t i = 0u; i < {len(acc3_words)}u; ++i) {{ "
+                    f"const std::uint32_t w = kW[i]; "
+                    f"g_state.aux3[{am3_idx}u][w] = 0x30810000u + static_cast<std::uint32_t>(sc) * 0x1000u + w * 4u; }} }}"
+                )
         fix_lines.append("    }")
         xadd_am3_indices = [am3_idx for am3_idx, (_f3, _w3, has_xadd3, _vt3) in enumerate(aux3_plans) if has_xadd3]
         if xadd_am3_indices:
             fix_lines.append("    if (sc == 1) {")
             for am3_idx in xadd_am3_indices:
-                fix_lines.append(f"        for (std::uint32_t w = 0u; w < {aux3_words}u; ++w) {{ g_state.aux3[{am3_idx}u][w] = 1u; }}")
+                acc3_words = aux3_acc_words[am3_idx]
+                if acc3_words:
+                    fix_lines.append(
+                        f"        {{ static const std::uint16_t kW[] = {{{', '.join(f'{w}u' for w in acc3_words)}}}; "
+                        f"for (std::uint32_t i = 0u; i < {len(acc3_words)}u; ++i) {{ g_state.aux3[{am3_idx}u][kW[i]] = 1u; }} }}"
+                    )
             fix_lines.append("    }")
         for am3_idx, (_f3, _w3, _hx3, vt_for_aux3) in enumerate(aux3_plans):
             if vt_for_aux3 is not None:

@@ -4505,20 +4505,30 @@ _CFG_SSE_OPS: frozenset[str] = frozenset(
         "divss",
         "minss",
         "maxss",
+        "sqrtss",
+        "rsqrtss",
+        "rcpss",
         "addps",
         "subps",
         "mulps",
         "divps",
         "minps",
         "maxps",
+        "sqrtps",
+        "rsqrtps",
+        "rcpps",
         "xorps",
         "andps",
+        "andnps",
         "orps",
         "shufps",
         "unpcklps",
         "unpckhps",
         "movlhps",
         "movhlps",
+        "movlps",
+        "movhps",
+        "movntps",
         "movmskps",
         "cmpltps",
         "cmpeqps",
@@ -4543,11 +4553,13 @@ _CFG_SSE_OPS: frozenset[str] = frozenset(
         "cvttsd2si",
         "xorpd",
         "andpd",
+        "andnpd",
         "orpd",
         "movd",
         "movq",
         "movdqa",
         "movdqu",
+        "movntdq",
         "pxor",
         "por",
         "pand",
@@ -5291,6 +5303,146 @@ def _backedges_safe_to_terminate(
     return True, needs_zero_sentinel, verified_ranges
 
 
+def _detect_custom_cc_regs(insns: list[Any]) -> tuple[list[tuple[str, int]], int] | None:
+    """Detect incoming LTCG/fastcall register parameters (edx/eax/esi/edi/ebx and scalar ecx)."""
+    if not insns or len(insns) > 160 or insns[-1].mnemonic not in ("ret", "jmp"):
+        return None
+    ret_imm: int | None = None
+    pushed_regs: set[int] = set()
+    has_ebp_frame = False
+    for ins in insns:
+        m = ins.mnemonic
+        if m not in _CFG_ALLOWED_OPS or "fs:" in ins.op_str or "gs:" in ins.op_str:
+            return None
+        if m == "ret":
+            ri = _ret_imm(ins)
+            if ri is None or ri > 64 or (ri % 4) != 0:
+                return None
+            if ret_imm is None:
+                ret_imm = ri
+            elif ret_imm != ri:
+                return None
+        elif m == "push" and ins.operands and ins.operands[0].type == X86_OP_REG:
+            pushed_regs.add(ins.operands[0].reg)
+        elif m == "pop" and ins.operands and ins.operands[0].type == X86_OP_REG:
+            if ins.operands[0].reg not in pushed_regs:
+                return None
+        elif m == "mov" and len(ins.operands) == 2 and ins.operands[0].type == X86_OP_REG and ins.operands[1].type == X86_OP_REG:
+            if ins.operands[0].reg == X86_REG_EBP and ins.operands[1].reg == X86_REG_ESP:
+                has_ebp_frame = True
+        elif m == "leave" and not has_ebp_frame:
+            return None
+    if ret_imm is None:
+        return None
+
+    written: set[str] = set()
+    live_in: list[str] = []
+    live_seen: set[str] = set()
+    ecx_deref = False
+    ecx_scalar_use = False
+    esp_est = 0
+    ebp_est: int | None = None
+    max_stack_arg = -1
+
+    def _mark_live(rn: str) -> None:
+        if rn == "ecx":
+            nonlocal ecx_scalar_use
+            if "ecx" not in written:
+                ecx_scalar_use = True
+            return
+        if rn in ("edx", "eax", "esi", "edi", "ebx") and rn not in written and rn not in live_seen:
+            live_seen.add(rn)
+            live_in.append(rn)
+
+    for ins in insns:
+        m = ins.mnemonic
+        ops = ins.operands
+        if m == "push":
+            esp_est -= 4
+            continue
+        if m == "pop":
+            esp_est += 4
+            if ops and ops[0].type == X86_OP_REG and ops[0].reg in _CFG_REG_INFO:
+                written.add(_CFG_REG_INFO[ops[0].reg][0])
+            continue
+        if m == "sub" and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg == X86_REG_ESP and ops[1].type == X86_OP_IMM:
+            esp_est -= ops[1].imm
+            continue
+        if m == "add" and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg == X86_REG_ESP and ops[1].type == X86_OP_IMM:
+            esp_est += ops[1].imm
+            continue
+        if m == "mov" and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG:
+            if ops[0].reg == ops[1].reg:
+                continue
+            if ops[0].reg == X86_REG_EBP and ops[1].reg == X86_REG_ESP:
+                ebp_est = esp_est
+                continue
+            if ops[0].reg == X86_REG_ESP and ops[1].reg == X86_REG_EBP and ebp_est is not None:
+                esp_est = ebp_est
+                continue
+        if m == "lea" and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_MEM:
+            if ops[1].mem.base == ops[0].reg and ops[1].mem.index == X86_REG_INVALID and ops[1].mem.disp == 0:
+                continue
+        if m == "xor" and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG and ops[0].reg == ops[1].reg and ops[0].reg in _CFG_REG_INFO:
+            written.add(_CFG_REG_INFO[ops[0].reg][0])
+            continue
+        for op in ops:
+            if op.type == X86_OP_MEM:
+                if op.mem.base == X86_REG_ESP or (op.mem.base == X86_REG_EBP and ebp_est is not None):
+                    slot = (esp_est if op.mem.base == X86_REG_ESP else ebp_est) + op.mem.disp
+                    if slot >= 4 and slot < 64:
+                        max_stack_arg = max(max_stack_arg, (slot - 4) // 4)
+                if op.mem.base in _CFG_REG_INFO:
+                    bn = _CFG_REG_INFO[op.mem.base][0]
+                    if bn == "ecx" and "ecx" not in written:
+                        ecx_deref = True
+                    else:
+                        _mark_live(bn)
+                if op.mem.index in _CFG_REG_INFO:
+                    _mark_live(_CFG_REG_INFO[op.mem.index][0])
+        if m in ("mov", "movzx", "movsx", "lea") and len(ops) == 2:
+            if ops[1].type == X86_OP_REG and ops[1].reg in _CFG_REG_INFO:
+                _mark_live(_CFG_REG_INFO[ops[1].reg][0])
+            if ops[0].type == X86_OP_REG and ops[0].reg in _CFG_REG_INFO:
+                rn, sz, _ = _CFG_REG_INFO[ops[0].reg]
+                if sz == 4:
+                    written.add(rn)
+        elif m in ("cmp", "test"):
+            for op in ops:
+                if op.type == X86_OP_REG and op.reg in _CFG_REG_INFO:
+                    _mark_live(_CFG_REG_INFO[op.reg][0])
+        else:
+            for op in ops:
+                if op.type == X86_OP_REG and op.reg in _CFG_REG_INFO:
+                    _mark_live(_CFG_REG_INFO[op.reg][0])
+            if m in ("mul", "imul", "div", "idiv") and len(ops) == 1:
+                _mark_live("eax")
+                if m in ("div", "idiv"):
+                    _mark_live("edx")
+            if m in ("cdq",):
+                _mark_live("eax")
+                written.add("edx")
+            if m in ("rep movsd", "rep movsw", "rep movsb", "movsw", "movsb"):
+                _mark_live("esi")
+                _mark_live("edi")
+                if m.startswith("rep "):
+                    _mark_live("ecx")
+            elif m in ("rep stosd", "rep stosw", "rep stosb", "stosd", "stosw", "stosb"):
+                _mark_live("edi")
+                _mark_live("eax")
+                if m.startswith("rep "):
+                    _mark_live("ecx")
+
+    if ecx_scalar_use and not ecx_deref and "ecx" not in live_seen:
+        live_in.append("ecx")
+    if not live_in or len(live_in) > 3:
+        return None
+    base_stack_args = max(ret_imm // 4, max_stack_arg + 1)
+    if base_stack_args + len(live_in) > 8:
+        return None
+    return [(rn, base_stack_args + k) for k, rn in enumerate(live_in)], base_stack_args
+
+
 def _match_leaf_cfg(
     insns: list[Any],
     *,
@@ -5298,6 +5450,35 @@ def _match_leaf_cfg(
     rdata_secs: list[tuple[int, int, bytes]] | tuple[tuple[int, int, bytes], ...] = (),
 ) -> dict[str, Any] | None:
     """General integer + SSE/SSE2 + x87 CFG lifter for pure-leaf functions (acyclic + bounded loops)."""
+    res = _match_leaf_cfg_core(insns, data_ranges=data_ranges, rdata_secs=rdata_secs)
+    if res is not None:
+        return res
+    cc_info = _detect_custom_cc_regs(insns)
+    if cc_info is None:
+        return None
+    reg_args, stack_arg_count = cc_info
+    res = _match_leaf_cfg_core(
+        insns,
+        data_ranges=data_ranges,
+        rdata_secs=rdata_secs,
+        custom_reg_args=reg_args,
+        stack_arg_count=stack_arg_count,
+    )
+    if res is not None:
+        res["reg_args"] = [[rn, aidx] for rn, aidx in reg_args]
+        res["stack_arg_count"] = stack_arg_count
+    return res
+
+
+def _match_leaf_cfg_core(
+    insns: list[Any],
+    *,
+    data_ranges: list[tuple[int, int]] | tuple[tuple[int, int], ...] = (),
+    rdata_secs: list[tuple[int, int, bytes]] | tuple[tuple[int, int, bytes], ...] = (),
+    custom_reg_args: list[tuple[str, int]] | None = None,
+    stack_arg_count: int = 0,
+) -> dict[str, Any] | None:
+    """Core CFG lifter with optional custom-CC incoming register parameters."""
     if not insns or len(insns) > 160 or insns[-1].mnemonic not in ("ret", "jmp"):
         return None
     addr_to_idx = {ins.address: idx for idx, ins in enumerate(insns)}
@@ -5331,7 +5512,38 @@ def _match_leaf_cfg(
             jump_targets.add(tgt)
     if ret_imm is None or len(backedges) > 4:
         return None
+    # Distinguish true cyclic loop backedges from acyclic backward jumps to shared epilogues/blocks.
+    cfg_adj: dict[int, list[int]] = {i: [] for i in range(len(insns))}
+    for idx_i, ins in enumerate(insns):
+        m = ins.mnemonic
+        if m == "ret":
+            continue
+        if m == "jmp":
+            cfg_adj[idx_i].append(addr_to_idx[ins.operands[0].imm & 0xFFFFFFFF])
+        elif m in _CFG_JCC_SET:
+            cfg_adj[idx_i].append(addr_to_idx[ins.operands[0].imm & 0xFFFFFFFF])
+            if idx_i + 1 < len(insns):
+                cfg_adj[idx_i].append(idx_i + 1)
+        elif idx_i + 1 < len(insns):
+            cfg_adj[idx_i].append(idx_i + 1)
+    real_backedges: list[tuple[int, int]] = []
+    for tgt_i, src_i in backedges:
+        seen_c: set[int] = {tgt_i}
+        stack_c = [tgt_i]
+        is_cycle = False
+        while stack_c:
+            cur_c = stack_c.pop()
+            if cur_c == src_i:
+                is_cycle = True
+                break
+            for nxt_c in cfg_adj[cur_c]:
+                if nxt_c not in seen_c:
+                    seen_c.add(nxt_c)
+                    stack_c.append(nxt_c)
+        if is_cycle:
+            real_backedges.append((tgt_i, src_i))
     has_backedge = bool(backedges)
+    has_real_cycle = bool(real_backedges)
 
     n = len(insns)
     entry_esp: dict[int, int] = {0: 0}
@@ -5347,6 +5559,9 @@ def _match_leaf_cfg(
         "ebp": ("saved", "ebp"),
         "esp": ("saved", "esp"),
     }
+    if custom_reg_args:
+        for _rn, _raidx in custom_reg_args:
+            init_regs[_rn] = ("arg", _raidx, 0)
     entry_regs: dict[int, dict[str, tuple[Any, ...]]] = {0: dict(init_regs)}
     entry_eax_w: dict[int, int] = {0: 0}
     entry_fpu_d: dict[int, int] = {0: 0}
@@ -5378,12 +5593,13 @@ def _match_leaf_cfg(
     written_words_arg_chain: dict[int, set[int]] = {}
     written_words_chain: set[int] = set()
     min_this_off = 0
+    min_arg_off: dict[int, int] = {}
     written_global_indices: set[int] = set()
     written_arg_slots: set[int] = set()
     written_local_slots: set[int] = set()
     eax_had_ptr = False
     eax_ptr_dirty = False
-    max_arg_idx = -1
+    max_arg_idx = max((a for _, a in custom_reg_args), default=-1) if custom_reg_args else -1
     max_this_bytes = 0
     max_arg_bytes = 0
     max_chain_bytes = 0
@@ -5395,6 +5611,7 @@ def _match_leaf_cfg(
     uses_fpu = False
     ret_kinds: set[str] = set()
     ir_ops: list[dict[str, Any]] = []
+    deferred_nullchecks: list[tuple[int, str, Any]] = []
 
     def _join_prov(p1: tuple[Any, ...] | None, p2: tuple[Any, ...] | None) -> tuple[Any, ...]:
         if p1 == p2 and p1 is not None:
@@ -5573,7 +5790,7 @@ def _match_leaf_cfg(
                     if is_write or ((slot - 4) % 4) != 0:
                         return None
                     aidx = (slot - 4) // 4
-                    if aidx > 6 or (slot & ~3) in written_arg_slots or ((slot + 4) & ~3) in written_arg_slots:
+                    if aidx > 6 or (custom_reg_args and aidx + 1 >= stack_arg_count) or (slot & ~3) in written_arg_slots or ((slot + 4) & ~3) in written_arg_slots:
                         return None
                     max_arg_idx = max(max_arg_idx, aidx + 1)
                     scalar_args.add(aidx)
@@ -5583,7 +5800,7 @@ def _match_leaf_cfg(
                     return None
                 aidx = (slot - 4) // 4
                 boff = (slot - 4) % 4
-                if aidx > 11 or boff + sz > 4:
+                if aidx > 11 or boff + sz > 4 or (custom_reg_args and aidx >= stack_arg_count):
                     return None
                 max_arg_idx = max(max_arg_idx, aidx)
                 wslot = slot & ~3
@@ -5605,6 +5822,19 @@ def _match_leaf_cfg(
                 if any((wslot + k * 4) not in written_local_slots for k in range(max(1, sz // 4))):
                     return None
             return {"kind": "local", "slot": wslot, "boff": slot - wslot, "sz": sz}
+        if base in _CFG_REG_INFO and index == X86_REG_INVALID and not is_write and sz in (1, 2, 4) and disp >= 0x400000:
+            bnm = _CFG_REG_INFO[base][0]
+            bp_lut = regs[bnm]
+            if (bp_lut[0] == "arg" and bp_lut[2] == 0) or bp_lut[0] in ("bounded", "bounded_const"):
+                base_va = disp & 0xFFFFFFFF
+                lut_vals = [_read_rdata_int(rdata_secs, base_va + k, sz) for k in range(4)]
+                if all(v is not None for v in lut_vals):
+                    for k in range(4):
+                        rdata_vas.add(base_va + k)
+                    if bp_lut[0] == "arg":
+                        scalar_args.add(bp_lut[1])
+                        bounded_args.add(bp_lut[1])
+                    return {"kind": "rdata_lut", "idx_reg": bnm, "vals": lut_vals, "sz": sz}
         if base in _CFG_REG_INFO and index == X86_REG_INVALID:
             bname = _CFG_REG_INFO[base][0]
             bp = regs[bname]
@@ -5622,13 +5852,58 @@ def _match_leaf_cfg(
                 else:
                     this_field_reads_all.add(off)
                 return {"kind": "this_field", "off": off, "sz": sz}
+            if bp[0] == "global_ptr":
+                addr = (bp[1] + disp) & 0xFFFFFFFF
+                if not is_write:
+                    if sz in (1, 2, 4):
+                        rval = _read_rdata_int(rdata_secs, addr, sz)
+                        if rval is not None:
+                            rdata_vas.add(addr)
+                            return {"kind": "imm", "val": rval, "sz": sz}
+                    elif sz == 8 and (addr % 4) == 0:
+                        lo = _read_rdata_int(rdata_secs, addr, 4)
+                        hi = _read_rdata_int(rdata_secs, addr + 4, 4)
+                        if lo is not None and hi is not None:
+                            rdata_vas.add(addr)
+                            rdata_vas.add(addr + 4)
+                            return {"kind": "imm64", "lo": lo, "hi": hi, "sz": 8}
+                    elif sz == 16 and (addr % 4) == 0:
+                        ws = [_read_rdata_int(rdata_secs, addr + k * 4, 4) for k in range(4)]
+                        if all(w is not None for w in ws):
+                            for k in range(4):
+                                rdata_vas.add(addr + k * 4)
+                            return {"kind": "imm128", "words": ws, "sz": 16}
+                if (sz == 1) or (sz == 2 and (addr & 3) <= 2) or (sz == 4 and (addr % 4) == 0):
+                    gr = _add_global_read(addr)
+                    if gr is not None:
+                        if is_write:
+                            writes_globals = True
+                            written_global_indices.add(gr[0])
+                            return {"kind": "global_write", "gidx": gr[0], "boff": gr[1], "sz": sz}
+                        return {"kind": "global_read", "gidx": gr[0], "boff": gr[1], "sz": sz}
+                return None
+            if bp[0] == "local_ptr":
+                slot = bp[1] + disp
+                if slot >= 0 or (sz > 4 and (slot % 4) != 0):
+                    return None
+                wslot = slot & ~3
+                if is_write:
+                    for k in range(max(1, sz // 4)):
+                        local_slot_set.add(wslot + k * 4)
+                        written_local_slots.add(wslot + k * 4)
+                else:
+                    if any((wslot + k * 4) not in written_local_slots for k in range(max(1, sz // 4))):
+                        return None
+                return {"kind": "local", "slot": wslot, "boff": slot - wslot, "sz": sz}
             if bp[0] == "arg":
                 aidx, boff = bp[1], bp[2]
                 off = boff + disp
-                if off < 0 or off + sz > MAX_FIELD_OFFSET or (sz > 4 and (off % 4) != 0):
+                if off < -512 or off + sz > MAX_FIELD_OFFSET or (sz > 4 and (off % 4) != 0):
                     return None
+                if off < min_arg_off.get(aidx, 0):
+                    min_arg_off[aidx] = off
                 ptr_args.add(aidx)
-                max_arg_bytes = max(max_arg_bytes, off + sz)
+                max_arg_bytes = max(max_arg_bytes, max(0, off + sz))
                 if is_write:
                     if aidx > 5:
                         return None
@@ -5667,6 +5942,8 @@ def _match_leaf_cfg(
                 aidx = bp[1]
                 if not (-256 <= disp <= MAX_FIELD_OFFSET - sz):
                     return None
+                if disp < min_arg_off.get(aidx, 0):
+                    min_arg_off[aidx] = disp
                 ptr_args.add(aidx)
                 max_arg_bytes = max(max_arg_bytes, max(512, disp + sz + 256))
                 if is_write:
@@ -5727,14 +6004,19 @@ def _match_leaf_cfg(
                         written_words_chain.add(w)
                 return {"kind": "chain_dyn", "poff": poff, "reg": bname, "disp": disp, "sz": sz}
             if bp[0] == "arg_chain_dyn":
-                if is_write:
-                    return None
                 aidx, poff = bp[1], bp[2]
                 if not (-256 <= disp <= MAX_FIELD_OFFSET - sz):
                     return None
                 uses_chain_dyn = True
                 arg_chain_ptrs.setdefault(aidx, set()).add(poff)
                 max_chain_bytes = max(max_chain_bytes, max(512, disp + sz + 256))
+                if is_write:
+                    if aidx > 3:
+                        return None
+                    writes_arg_chains.add(aidx)
+                    ws = written_words_arg_chain.setdefault(aidx, set())
+                    for w in range(16):
+                        ws.add(w)
                 return {"kind": "arg_chain_dyn", "aidx": aidx, "poff": poff, "reg": bname, "disp": disp, "sz": sz}
         if base in _CFG_REG_INFO and index in _CFG_REG_INFO and mem.scale in (1, 2, 4, 8) and sz in (1, 2, 4, 8, 16):
             bname = _CFG_REG_INFO[base][0]
@@ -5902,6 +6184,7 @@ def _match_leaf_cfg(
                 df_final_done = True
                 ir_ops.clear()
                 ret_kinds.clear()
+                deferred_nullchecks.clear()
                 continue
             df_pass += 1
             if df_pass >= 7:
@@ -5909,6 +6192,7 @@ def _match_leaf_cfg(
             df_changed = False
             ir_ops.clear()
             ret_kinds.clear()
+            deferred_nullchecks.clear()
 
     for idx in _pass_indices():
         if idx not in entry_esp:
@@ -6107,6 +6391,19 @@ def _match_leaf_cfg(
             continue
 
         ops = ins.operands
+        if (
+            m == "lea"
+            and len(ops) == 2
+            and ops[0].type == X86_OP_REG
+            and ops[0].reg == X86_REG_ESP
+            and ops[1].type == X86_OP_MEM
+            and ops[1].mem.base == X86_REG_ESP
+            and ops[1].mem.index == X86_REG_INVALID
+            and ops[1].mem.disp == 0
+        ):
+            if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
+                return None
+            continue
         if m == "lea" and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg in _CFG_REG_INFO and ops[1].type == X86_OP_MEM:
             dst_r, dst_sz, _ = _CFG_REG_INFO[ops[0].reg]
             if dst_sz != 4:
@@ -6117,9 +6414,35 @@ def _match_leaf_cfg(
                 if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
                     return None
                 continue
+            if (mem.base == X86_REG_ESP or (mem.base == X86_REG_EBP and ebp_d is not None)) and mem.index == X86_REG_INVALID:
+                lslot = (esp_d if mem.base == X86_REG_ESP else ebp_d) + mem.disp
+                if lslot < 0:
+                    regs[dst_r] = ("local_ptr", lslot)
+                    if dst_r == "eax":
+                        eax_w = 4
+                    if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
+                        return None
+                    continue
             if mem.base in _CFG_REG_INFO and mem.index == X86_REG_INVALID:
                 bn = _CFG_REG_INFO[mem.base][0]
                 bp = regs[bn]
+                if bp[0] == "global_ptr":
+                    regs[dst_r] = ("global_ptr", (bp[1] + mem.disp) & 0xFFFFFFFF)
+                    if dst_r == "eax":
+                        eax_w = 4
+                    ir_ops.append({"op": "lea_scalar", "dst": dst_r, "base": bn, "index": "", "scale": 1, "disp": mem.disp & 0xFFFFFFFF})
+                    if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
+                        return None
+                    continue
+                if bp[0] == "local_ptr":
+                    lslot = bp[1] + mem.disp
+                    if lslot < 0:
+                        regs[dst_r] = ("local_ptr", lslot)
+                        if dst_r == "eax":
+                            eax_w = 4
+                        if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
+                            return None
+                        continue
                 if bp[0] in ("this", "this_dyn"):
                     regs[dst_r] = ("this", bp[1] + mem.disp) if bp[0] == "this" else ("this_dyn",)
                     if dst_r == "eax":
@@ -6299,7 +6622,7 @@ def _match_leaf_cfg(
                             if dst_r == "eax" and regs["eax"][0] in ("this", "arg", "chain", "arg_chain", "chain2", "arg_chain2"):
                                 if dst_sz == 1 and (regs["eax"][0] == "this" or (regs["eax"][0] == "arg" and regs["eax"][1] in ptr_args)):
                                     eax_had_ptr = True
-                                elif regs["eax"][0] != "arg":
+                                else:
                                     eax_ptr_dirty = True
                             new_p = ("partial_low8",) if dst_sz == 1 else ("partial_low16",)
                         else:
@@ -6310,7 +6633,14 @@ def _match_leaf_cfg(
                     else:
                         if dst_r == "eax":
                             eax_w = 4
-                        regs[dst_r] = ("scalar",)
+                        if m == "mov" and ops[1].type == X86_OP_IMM:
+                            imm_v = ops[1].imm & 0xFFFFFFFF
+                            if _in_ranges(imm_v, data_ranges) or _read_rdata_int(rdata_secs, imm_v, 1) is not None:
+                                regs[dst_r] = ("global_ptr", imm_v)
+                            else:
+                                regs[dst_r] = ("scalar",)
+                        else:
+                            regs[dst_r] = ("scalar",)
                     ir_ops.append({"op": m, "dst": {"kind": "reg", "reg": dst_r, "sz": dst_sz, "boff": dst_boff}, "src": src_ir})
             elif ops[0].type == X86_OP_MEM and m == "mov":
                 dst_ir = _classify_mem(ops[0], esp_d, ebp_d, has_al, regs, is_write=True)
@@ -6464,8 +6794,8 @@ def _match_leaf_cfg(
             uses_sse = True
             if m in ("xorps", "xorpd", "pxor") and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG and ops[0].reg == ops[1].reg and ops[0].reg in _CFG_XMM_MAP:
                 ir_ops.append({"op": "sse_zero", "dst": _CFG_XMM_MAP[ops[0].reg]})
-            elif m in ("movss", "movaps", "movups", "movdqa", "movdqu") and len(ops) == 2:
-                if ops[0].type == X86_OP_REG and ops[0].reg in _CFG_XMM_MAP:
+            elif m in ("movss", "movaps", "movups", "movdqa", "movdqu", "movntps", "movntdq") and len(ops) == 2:
+                if ops[0].type == X86_OP_REG and ops[0].reg in _CFG_XMM_MAP and m not in ("movntps", "movntdq"):
                     src_ir, _ = _op_read(ops[1], esp_d, ebp_d, has_al, regs, allow_ptr=False)
                     if src_ir is None:
                         return None
@@ -6483,10 +6813,25 @@ def _match_leaf_cfg(
                         return None
                     if m == "movss" and dst_ir["sz"] == 4:
                         ir_ops.append({"op": "sse_store_f32", "dst": dst_ir, "src": _CFG_XMM_MAP[ops[1].reg]})
-                    elif m in ("movaps", "movups", "movdqa", "movdqu") and dst_ir["sz"] == 16:
+                    elif m in ("movaps", "movups", "movdqa", "movdqu", "movntps", "movntdq") and dst_ir["sz"] == 16:
                         ir_ops.append({"op": "sse_store_f128", "dst": dst_ir, "src": _CFG_XMM_MAP[ops[1].reg]})
                     else:
                         return None
+                else:
+                    return None
+            elif m in ("movlps", "movhps") and len(ops) == 2:
+                if ops[0].type == X86_OP_REG and ops[0].reg in _CFG_XMM_MAP and ops[1].type == X86_OP_MEM:
+                    src_ir, _ = _op_read(ops[1], esp_d, ebp_d, has_al, regs, allow_ptr=False)
+                    if src_ir is None or src_ir.get("sz") != 8:
+                        return None
+                    if src_ir["kind"] == "this_field":
+                        this_field_reads_all.add(src_ir["off"])
+                    ir_ops.append({"op": f"sse_{m}_load", "dst": _CFG_XMM_MAP[ops[0].reg], "src": src_ir})
+                elif ops[0].type == X86_OP_MEM and ops[1].type == X86_OP_REG and ops[1].reg in _CFG_XMM_MAP:
+                    dst_ir = _classify_mem(ops[0], esp_d, ebp_d, has_al, regs, is_write=True)
+                    if dst_ir is None or dst_ir["sz"] != 8:
+                        return None
+                    ir_ops.append({"op": f"sse_{m}_store", "dst": dst_ir, "src": _CFG_XMM_MAP[ops[1].reg]})
                 else:
                     return None
             elif m in ("movsd", "movq") and len(ops) == 2:
@@ -6530,7 +6875,7 @@ def _match_leaf_cfg(
                         return None
                 else:
                     return None
-            elif m in ("addss", "subss", "mulss", "divss", "minss", "maxss", "ucomiss", "comiss") and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg in _CFG_XMM_MAP:
+            elif m in ("addss", "subss", "mulss", "divss", "minss", "maxss", "sqrtss", "rsqrtss", "rcpss", "ucomiss", "comiss") and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg in _CFG_XMM_MAP:
                 src_ir, _ = _op_read(ops[1], esp_d, ebp_d, has_al, regs, allow_ptr=False)
                 if src_ir is None:
                     return None
@@ -6562,13 +6907,13 @@ def _match_leaf_cfg(
                 if dst_r == "eax":
                     eax_w = 4
                 ir_ops.append({"op": "sse_cvttsd2si", "dst": dst_r, "src": src_ir})
-            elif m in ("addps", "subps", "mulps", "divps", "minps", "maxps", "andps", "orps", "xorps", "andpd", "orpd", "xorpd", "pand", "por", "pxor", "pandn", "unpcklps", "unpckhps", "movlhps", "movhlps", "cmpltps", "cmpeqps", "cmpleps", "cmpneqps") and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg in _CFG_XMM_MAP:
+            elif m in ("addps", "subps", "mulps", "divps", "minps", "maxps", "sqrtps", "rsqrtps", "rcpps", "andps", "andnps", "orps", "xorps", "andpd", "andnpd", "orpd", "xorpd", "pand", "por", "pxor", "pandn", "unpcklps", "unpckhps", "movlhps", "movhlps", "cmpltps", "cmpeqps", "cmpleps", "cmpneqps") and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg in _CFG_XMM_MAP:
                 src_ir, _ = _op_read(ops[1], esp_d, ebp_d, has_al, regs, allow_ptr=False)
                 if src_ir is None or (src_ir["kind"] != "xmm" and src_ir.get("sz") != 16):
                     return None
                 if src_ir["kind"] == "this_field":
                     this_field_reads_all.add(src_ir["off"])
-                norm_m = {"andpd": "andps", "orpd": "orps", "xorpd": "xorps", "pand": "andps", "por": "orps", "pxor": "xorps"}.get(m, m)
+                norm_m = {"andpd": "andps", "andnpd": "pandn", "andnps": "pandn", "orpd": "orps", "xorpd": "xorps", "pand": "andps", "por": "orps", "pxor": "xorps"}.get(m, m)
                 ir_ops.append({"op": f"sse_{norm_m}", "dst": _CFG_XMM_MAP[ops[0].reg], "src": src_ir})
             elif m == "movmskps" and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg in _CFG_REG_INFO and ops[1].type == X86_OP_REG and ops[1].reg in _CFG_XMM_MAP:
                 dst_r, dst_sz, _ = _CFG_REG_INFO[ops[0].reg]
@@ -6788,11 +7133,23 @@ def _match_leaf_cfg(
                     if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
                         return None
                     continue
+                if sz == 4 and ((rp[0] == "arg" and rp[2] == 0) or (rp[0] == "chain" and rp[2] == 0) or (rp[0] == "arg_chain" and rp[3] == 0) or (rp[0] == "chain2" and rp[3] == 0) or (rp[0] == "arg_chain2" and rp[4] == 0)):
+                    deferred_nullchecks.append((len(ir_ops), rp[0], rp))
+                    ir_ops.append({"op": "test", "a": {"kind": "reg", "reg": rn, "sz": 4, "boff": 0}, "b": {"kind": "reg", "reg": rn, "sz": 4, "boff": 0}, "sz": 4})
+                    if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
+                        return None
+                    continue
             if m == "cmp" and ops[0].type == X86_OP_REG and ops[0].reg in _CFG_REG_INFO and ops[1].type == X86_OP_IMM and ops[1].imm == 0:
                 rn, sz, _ = _CFG_REG_INFO[ops[0].reg]
                 rp = regs[rn]
                 if sz == 4 and (rp[0] in ("this", "this_dyn", "arg_dyn", "chain_dyn", "arg_chain_dyn") or (rp[0] == "arg" and rp[1] in ptr_args) or (rp[0] == "chain" and rp[1] in chain_ptrs) or (rp[0] == "arg_chain" and rp[2] in arg_chain_ptrs.get(rp[1], set())) or (rp[0] == "chain2" and (rp[1], rp[2]) in chain2_ptrs) or (rp[0] == "arg_chain2" and (rp[2], rp[3]) in arg_chain2_ptrs.get(rp[1], set()))):
                     ir_ops.append({"op": "cmp_ptr_nonnull"})
+                    if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
+                        return None
+                    continue
+                if sz == 4 and ((rp[0] == "arg" and rp[2] == 0) or (rp[0] == "chain" and rp[2] == 0) or (rp[0] == "arg_chain" and rp[3] == 0) or (rp[0] == "chain2" and rp[3] == 0) or (rp[0] == "arg_chain2" and rp[4] == 0)):
+                    deferred_nullchecks.append((len(ir_ops), rp[0], rp))
+                    ir_ops.append({"op": "cmp", "a": {"kind": "reg", "reg": rn, "sz": 4, "boff": 0}, "b": {"kind": "imm", "val": 0, "sz": 4}, "sz": 4})
                     if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
                         return None
                     continue
@@ -6803,8 +7160,10 @@ def _match_leaf_cfg(
                     p0, p1 = regs[r0], regs[r1]
                     same_this = p0[0] in ("this", "this_dyn") and p1[0] in ("this", "this_dyn")
                     same_arg = p0[0] in ("arg", "arg_dyn") and p1[0] in ("arg", "arg_dyn") and p0[1] == p1[1]
+                    same_chain = p0[0] in ("chain", "chain_dyn") and p1[0] in ("chain", "chain_dyn") and p0[1] == p1[1]
+                    same_arg_chain = p0[0] in ("arg_chain", "arg_chain_dyn") and p1[0] in ("arg_chain", "arg_chain_dyn") and p0[1] == p1[1] and p0[2] == p1[2]
                     diff_arg_range = p0[0] in ("arg", "arg_dyn") and p1[0] in ("arg", "arg_dyn") and p0[1] != p1[1]
-                    if same_this or same_arg or diff_arg_range:
+                    if same_this or same_arg or same_chain or same_arg_chain or diff_arg_range:
                         if diff_arg_range:
                             ptr_args.add(p0[1])
                             ptr_args.add(p1[1])
@@ -7060,8 +7419,10 @@ def _match_leaf_cfg(
                     scalar_args.add(regs[dst_r][1])
                 if dst_sz < 4 and regs[dst_r][0] in ("partial_low8", "partial_low16"):
                     pass
-                elif base_m == "and" and dst_sz == 4 and ops[1].type == X86_OP_IMM and 0 <= (ops[1].imm & 0xFFFFFFFF) <= 63:
+                elif base_m == "and" and dst_sz == 4 and ops[1].type == X86_OP_IMM and 0 <= (ops[1].imm & 0xFFFFFFFF) <= 255:
                     regs[dst_r] = ("bounded_const", ops[1].imm & 0xFFFFFFFF)
+                elif base_m == "shr" and dst_sz == 4 and ops[1].type == X86_OP_IMM and 24 <= (ops[1].imm & 0xFFFFFFFF) <= 31:
+                    regs[dst_r] = ("bounded_const", 0xFFFFFFFF >> (ops[1].imm & 0xFFFFFFFF))
                 elif base_m in ("shl", "sal") and dst_sz == 4 and ops[1].type == X86_OP_IMM and 1 <= ops[1].imm <= 4:
                     if regs[dst_r][0] == "arg" and regs[dst_r][2] == 0:
                         regs[dst_r] = ("bounded", regs[dst_r][1], 3 << ops[1].imm)
@@ -7193,8 +7554,10 @@ def _match_leaf_cfg(
                     scalar_args.add(regs[dst_r][1])
                 if dst_sz < 4 and regs[dst_r][0] in ("partial_low8", "partial_low16"):
                     pass
-                elif base_m == "and" and dst_sz == 4 and ops[1].type == X86_OP_IMM and 0 <= (ops[1].imm & 0xFFFFFFFF) <= 63:
+                elif base_m == "and" and dst_sz == 4 and ops[1].type == X86_OP_IMM and 0 <= (ops[1].imm & 0xFFFFFFFF) <= 255:
                     regs[dst_r] = ("bounded_const", ops[1].imm & 0xFFFFFFFF)
+                elif base_m == "shr" and dst_sz == 4 and ops[1].type == X86_OP_IMM and 24 <= (ops[1].imm & 0xFFFFFFFF) <= 31:
+                    regs[dst_r] = ("bounded_const", 0xFFFFFFFF >> (ops[1].imm & 0xFFFFFFFF))
                 elif base_m in ("shl", "sal") and dst_sz == 4 and ops[1].type == X86_OP_IMM and 1 <= ops[1].imm <= 4:
                     if regs[dst_r][0] == "arg" and regs[dst_r][2] == 0:
                         regs[dst_r] = ("bounded", regs[dst_r][1], 3 << ops[1].imm)
@@ -7230,16 +7593,17 @@ def _match_leaf_cfg(
     if has_backedge:
         if not df_final_done:
             return None
-        loop_safe, needs_zero_sentinel, verified_ranges = _backedges_safe_to_terminate(
-            insns, backedges, entry_regs, scalar_args, range_cmp_pairs
-        )
-        if not loop_safe:
-            return None
-        if needs_zero_sentinel and (writes_this or writes_arg_ptrs):
-            return None
-        for a_i in range(max(ret_imm // 4, max_arg_idx + 1)):
-            if a_i not in ptr_args:
-                bounded_args.add(a_i)
+        if has_real_cycle:
+            loop_safe, needs_zero_sentinel, verified_ranges = _backedges_safe_to_terminate(
+                insns, real_backedges, entry_regs, scalar_args, range_cmp_pairs
+            )
+            if not loop_safe:
+                return None
+            if needs_zero_sentinel and (writes_this or writes_arg_ptrs):
+                return None
+            for a_i in range(max(ret_imm // 4, max_arg_idx + 1)):
+                if a_i not in ptr_args:
+                    bounded_args.add(a_i)
     if div_args:
         bounded_args -= div_args
     arg_range_ends: dict[int, tuple[int, int]] = {}
@@ -7267,6 +7631,18 @@ def _match_leaf_cfg(
             if beg_a in arg_chain_ptrs or beg_a in arg_chain2_ptrs:
                 return None
             max_arg_bytes = max(max_arg_bytes, rbytes + 256)
+    for nc_idx, nc_kind, nc_rp in deferred_nullchecks:
+        is_ptr_nc = (
+            (nc_kind == "arg" and nc_rp[1] in ptr_args)
+            or (nc_kind == "chain" and nc_rp[1] in chain_ptrs)
+            or (nc_kind == "arg_chain" and nc_rp[2] in arg_chain_ptrs.get(nc_rp[1], set()))
+            or (nc_kind == "chain2" and (nc_rp[1], nc_rp[2]) in chain2_ptrs)
+            or (nc_kind == "arg_chain2" and (nc_rp[2], nc_rp[3]) in arg_chain2_ptrs.get(nc_rp[1], set()))
+        )
+        if is_ptr_nc:
+            ir_ops[nc_idx] = {"op": "cmp_ptr_nonnull"}
+        elif nc_kind == "arg":
+            scalar_args.add(nc_rp[1])
     if ptr_args & scalar_args:
         return None
     if (writes_chain and len(chain_ptrs) > 1) or len(chain_ptrs) > 8 or len(chain2_ptrs) > 1:
@@ -7296,10 +7672,9 @@ def _match_leaf_cfg(
     for aidx_c, poffs_c in arg_chain_ptrs.items():
         if aidx_c in arg_chain2_ptrs:
             continue
-        if len(poffs_c) > 1 or aidx_c in writes_arg_ptrs:
+        if len(poffs_c) > 8 or (aidx_c in writes_arg_chains and len(poffs_c) > 1) or aidx_c in writes_arg_ptrs:
             return None
-        c_poff_a = next(iter(poffs_c))
-        if any(off != c_poff_a for off in arg_field_reads_all.get(aidx_c, set())):
+        if any(off not in poffs_c for off in arg_field_reads_all.get(aidx_c, set())):
             return None
     if writes_this and (writes_arg_ptrs or writes_chain or writes_arg_chains):
         return None
@@ -7316,6 +7691,16 @@ def _match_leaf_cfg(
         this_base_pad = ((-min_this_off + 3) // 4) * 4
         max_this_bytes = max(max_this_bytes + this_base_pad, this_base_pad + 4)
         written_words_this = {w + (this_base_pad // 4) for w in written_words_this}
+    arg_base_pads: dict[int, int] = {}
+    for a_pad_idx, m_off in min_arg_off.items():
+        if m_off < 0:
+            if a_pad_idx in arg_chain_ptrs or a_pad_idx in arg_chain2_ptrs or a_pad_idx in arg_range_ends or a_pad_idx in {v[0] for v in arg_range_ends.values()}:
+                return None
+            apad = ((-m_off + 3) // 4) * 4
+            arg_base_pads[a_pad_idx] = apad
+            max_arg_bytes = max(max_arg_bytes + apad, apad + 256)
+            if a_pad_idx in written_words_arg:
+                written_words_arg[a_pad_idx] = {w + (apad // 4) for w in written_words_arg[a_pad_idx]}
     if not ret_kinds:
         return None
 
@@ -7423,9 +7808,12 @@ def _match_leaf_cfg(
         if len(chain_ptrs) > 1:
             extra["chain_ptr_offsets"] = sorted(chain_ptrs)
     if arg_chain_ptrs:
-        pure_ach = {str(k): next(iter(v)) for k, v in sorted(arg_chain_ptrs.items()) if k not in arg_chain2_ptrs}
+        pure_ach = {str(k): min(v) for k, v in sorted(arg_chain_ptrs.items()) if k not in arg_chain2_ptrs}
         if pure_ach:
             extra["arg_chain_ptrs"] = pure_ach
+        multi_ach = {str(k): sorted(v) for k, v in sorted(arg_chain_ptrs.items()) if k not in arg_chain2_ptrs and len(v) > 1}
+        if multi_ach:
+            extra["arg_chain_ptr_offsets"] = multi_ach
     if arg_chain2_ptrs:
         extra["arg_chain2_ptrs"] = {str(k): list(next(iter(v))) for k, v in sorted(arg_chain2_ptrs.items())}
     if uses_chain_dyn:
@@ -7449,6 +7837,8 @@ def _match_leaf_cfg(
         extra["ptr_offset"] = next(iter(arg_chain_ptrs[mut_arg_chain_idx]))
     if this_base_pad > 0:
         extra["this_base_pad"] = this_base_pad
+    if arg_base_pads:
+        extra["arg_base_pads"] = {str(k): v for k, v in sorted(arg_base_pads.items())}
     if needs_zero_sentinel:
         extra["needs_zero_sentinel"] = True
     if eax_had_ptr and fam == "leaf_cfg_read_u8":
@@ -9214,6 +9604,64 @@ def _build_f32_trampoline_hex(tramp_va: int, target_va: int, arg_count: int, sta
     return code.hex()
 
 
+def _build_custom_cc_trampoline_hex(
+    tramp_va: int,
+    target_va: int,
+    stack_arg_count: int,
+    stack_cleanup: int,
+    reg_args: list[list[Any]] | list[tuple[str, int]],
+    *,
+    is_f32: bool = False,
+    ret_kind: str = "u32",
+) -> str:
+    """Assemble an x86 cdecl trampoline that loads custom-CC registers (`edx`/`eax`/`esi`/`edi`/`ebx`/`ecx`)
+    from trailing stack arguments, forwards `stack_arg_count` real stack args, calls `target_va`,
+    optionally pops x87 ST(0) or zero-extends AL/AX, restores callee-saved regs, and returns."""
+    reg_code_map = {"eax": 0, "ecx": 1, "edx": 2, "ebx": 3, "esi": 6, "edi": 7}
+    code = bytearray()
+    # Save callee-saved regs: push ebx; push esi; push edi (esp -= 12)
+    code.extend((0x53, 0x56, 0x57))
+    # Incoming stack layout at this point:
+    #   [esp + 12] = return address
+    #   [esp + 16 + 4*i] = caller arg i (0..stack_arg_count-1 = real stack args, >= stack_arg_count = reg args)
+    # Repush real stack args in reverse order (i = stack_arg_count - 1 down to 0).
+    for pushed in range(stack_arg_count):
+        i = stack_arg_count - 1 - pushed
+        disp = 16 + 4 * pushed + 4 * i
+        if disp <= 127:
+            code.extend((0xFF, 0x74, 0x24, disp & 0xFF))  # push dword ptr [esp + disp8]
+        else:
+            code.extend((0xFF, 0xB4, 0x24))
+            code.extend(struct.pack("<I", disp))
+    # Load custom-CC registers from trailing caller args
+    for rn, aidx in reg_args:
+        rc = reg_code_map[rn]
+        disp = 16 + 4 * stack_arg_count + 4 * int(aidx)
+        if disp <= 127:
+            code.extend((0x8B, 0x44 | (rc << 3), 0x24, disp & 0xFF))  # mov reg, [esp + disp8]
+        else:
+            code.extend((0x8B, 0x84 | (rc << 3), 0x24))
+            code.extend(struct.pack("<I", disp))
+    call_next_va = tramp_va + len(code) + 5
+    rel32 = (target_va - call_next_va) & 0xFFFFFFFF
+    code.append(0xE8)
+    code.extend(struct.pack("<I", rel32))
+    rem_clean = 4 * stack_arg_count - stack_cleanup
+    if rem_clean > 0:
+        code.extend((0x83, 0xC4, rem_clean & 0xFF))  # add esp, rem_clean
+    if is_f32:
+        code.extend((0x83, 0xEC, 0x04))  # sub esp, 4
+        code.extend((0xD9, 0x1C, 0x24))  # fstp dword ptr [esp]
+        code.append(0x58)                # pop eax
+    elif ret_kind == "u8":
+        code.extend((0x0F, 0xB6, 0xC0))  # movzx eax, al
+    elif ret_kind == "u16":
+        code.extend((0x0F, 0xB7, 0xC0))  # movzx eax, ax
+    # Restore callee-saved regs: pop edi; pop esi; pop ebx; ret
+    code.extend((0x5F, 0x5E, 0x5B, 0xC3))
+    return code.hex()
+
+
 def _prune_ssa_ops(ops: list[dict[str, Any]], roots: set[str]) -> tuple[list[dict[str, Any]], set[str]]:
     """Backward-prune dead SSA ops given a set of live root temp names (always keeping `store_target`)."""
     live: set[str] = set(roots)
@@ -9310,13 +9758,27 @@ def _emit_leaf_cfg_cpp_body(p: dict[str, Any]) -> list[str]:
     has_chain2 = chain2_poff1 is not None and chain2_poff2 is not None
     uses_chain_dyn = bool(p.get("uses_chain_dyn", False))
     arg_chain_map: dict[int, int] = {int(k): int(v) for k, v in p.get("arg_chain_ptrs", {}).items()}
+    arg_chain_sets: dict[int, set[int]] = {k: {v} for k, v in arg_chain_map.items()}
+    for k_ac, offs_ac in p.get("arg_chain_ptr_offsets", {}).items():
+        arg_chain_sets.setdefault(int(k_ac), set()).update(int(x) for x in offs_ac)
     arg_chain2_map: dict[int, tuple[int, int]] = {int(k): (int(v[0]), int(v[1])) for k, v in p.get("arg_chain2_ptrs", {}).items()}
     arg_range_ends: dict[int, tuple[int, int]] = {int(k): (int(v[0]), int(v[1])) for k, v in p.get("arg_range_ends", {}).items()}
     arg_range_begins: set[int] = {v[0] for v in arg_range_ends.values()}
     this_pad = int(p.get("this_base_pad", 0))
+    arg_pads: dict[int, int] = {int(k): int(v) for k, v in p.get("arg_base_pads", {}).items()}
+    ptr_set_all = set(p.get("ptr_args", ())) | set(arg_chain_map.keys()) | set(arg_chain2_map.keys())
 
     lines.append("    std::uint32_t r_eax = 0u, r_ecx = 0u, r_edx = 0u, r_ebx = 0u, r_esi = 0u, r_edi = 0u, r_ebp = 0u;")
     lines.append("    (void)r_eax; (void)r_ecx; (void)r_edx; (void)r_ebx; (void)r_esi; (void)r_edi; (void)r_ebp;")
+    for rn_in, aidx_in in p.get("reg_args", ()):
+        ai_in = int(aidx_in)
+        if ai_in in arg_range_ends:
+            beg_a = arg_range_ends[ai_in][0]
+            lines.append(f"    r_{rn_in} = static_cast<std::uint32_t>(reinterpret_cast<const std::uint8_t*>(arg{ai_in}) - reinterpret_cast<const std::uint8_t*>(arg{beg_a}));")
+        elif ai_in in arg_range_begins or ai_in in ptr_set_all:
+            lines.append(f"    r_{rn_in} = 0u;")
+        else:
+            lines.append(f"    r_{rn_in} = arg{ai_in};")
     lines.append("    bool f_zf = false, f_sf = false, f_cf = false, f_of = false, f_pf = false;")
     lines.append("    (void)f_zf; (void)f_sf; (void)f_cf; (void)f_of; (void)f_pf;")
     if has_backedge:
@@ -9395,9 +9857,9 @@ def _emit_leaf_cfg_cpp_body(p: dict[str, Any]) -> list[str]:
             ai = int(op["aidx"])
             if ai in arg_chain2_map and int(op["off"]) == arg_chain2_map[ai][0]:
                 return f"(arg{ai}->ptrs[{arg_chain2_map[ai][0] // 4}u] != nullptr ? 1u : 0u)"
-            if ai in arg_chain_map and int(op["off"]) == arg_chain_map[ai]:
-                return f"(arg{ai}->ptrs[{arg_chain_map[ai] // 4}u] != nullptr ? 1u : 0u)"
-            return _emit_read_field_expr(f"arg{ai}", int(op["off"]), int(op["sz"]))
+            if ai in arg_chain_sets and int(op["off"]) in arg_chain_sets[ai]:
+                return f"(arg{ai}->ptrs[{int(op['off']) // 4}u] != nullptr ? 1u : 0u)"
+            return _emit_read_field_expr(f"arg{ai}", int(op["off"]) + arg_pads.get(ai, 0), int(op["sz"]))
         if k == "chain_field":
             poff = int(op["poff"])
             if has_chain2 and int(op["off"]) == int(chain2_poff2):
@@ -9446,13 +9908,17 @@ def _emit_leaf_cfg_cpp_body(p: dict[str, Any]) -> list[str]:
         if k in ("this_dyn", "arg_dyn", "chain_dyn", "arg_chain_dyn"):
             if k == "this_dyn":
                 base_e = "self"
+                pad_d = this_pad
             elif k == "arg_dyn":
                 base_e = f"arg{int(op['aidx'])}"
+                pad_d = arg_pads.get(int(op["aidx"]), 0)
             elif k == "chain_dyn":
                 base_e = f"self->ptrs[{int(op['poff']) // 4}u]"
+                pad_d = 0
             else:
                 base_e = f"arg{int(op['aidx'])}->ptrs[{int(op['poff']) // 4}u]"
-            disp_u = int(op["disp"]) & 0xFFFFFFFF
+                pad_d = 0
+            disp_u = (int(op["disp"]) + pad_d) & 0xFFFFFFFF
             sz = int(op["sz"])
             bo = f"(r_{op['reg']} + {hex32(disp_u)}u)" if disp_u else f"r_{op['reg']}"
             if sz == 4:
@@ -9485,7 +9951,8 @@ def _emit_leaf_cfg_cpp_body(p: dict[str, Any]) -> list[str]:
         if k == "this_field":
             return f"self->words[{((int(op['off']) + this_pad) // 4) + word_delta}u]"
         if k == "arg_field":
-            return f"arg{int(op['aidx'])}->words[{(int(op['off']) // 4) + word_delta}u]"
+            ai = int(op["aidx"])
+            return f"arg{ai}->words[{((int(op['off']) + arg_pads.get(ai, 0)) // 4) + word_delta}u]"
         if k == "chain_field":
             return f"self->ptrs[{int(op['poff']) // 4}u]->words[{(int(op['off']) // 4) + word_delta}u]"
         if k == "global_read_vec":
@@ -9495,13 +9962,17 @@ def _emit_leaf_cfg_cpp_body(p: dict[str, Any]) -> list[str]:
         if k in ("this_dyn", "arg_dyn", "chain_dyn", "arg_chain_dyn"):
             if k == "this_dyn":
                 base_e = "self"
+                pad_d = this_pad
             elif k == "arg_dyn":
                 base_e = f"arg{int(op['aidx'])}"
+                pad_d = arg_pads.get(int(op["aidx"]), 0)
             elif k == "chain_dyn":
                 base_e = f"self->ptrs[{int(op['poff']) // 4}u]"
+                pad_d = 0
             else:
                 base_e = f"arg{int(op['aidx'])}->ptrs[{int(op['poff']) // 4}u]"
-            disp_u = (int(op["disp"]) + word_delta * 4) & 0xFFFFFFFF
+                pad_d = 0
+            disp_u = (int(op["disp"]) + pad_d + word_delta * 4) & 0xFFFFFFFF
             bo = f"(r_{op['reg']} + {hex32(disp_u)}u)" if disp_u else f"r_{op['reg']}"
             return f"{base_e}->words[({bo}) >> 2u]"
         if k == "arg_chain_field":
@@ -9539,11 +10010,23 @@ def _emit_leaf_cfg_cpp_body(p: dict[str, Any]) -> list[str]:
             lines.append(f"    self->words[{((int(dst['off']) + this_pad) // 4) + word_delta}u] = {val_expr};")
             return
         if k == "arg_field":
-            lines.append(f"    arg{int(dst['aidx'])}->words[{(int(dst['off']) // 4) + word_delta}u] = {val_expr};")
+            ai = int(dst["aidx"])
+            lines.append(f"    arg{ai}->words[{((int(dst['off']) + arg_pads.get(ai, 0)) // 4) + word_delta}u] = {val_expr};")
             return
-        if k in ("this_dyn", "arg_dyn", "chain_dyn"):
-            base_e = "self" if k == "this_dyn" else (f"arg{int(dst['aidx'])}" if k == "arg_dyn" else f"self->ptrs[{int(dst['poff']) // 4}u]")
-            disp_u = (int(dst["disp"]) + word_delta * 4) & 0xFFFFFFFF
+        if k in ("this_dyn", "arg_dyn", "chain_dyn", "arg_chain_dyn"):
+            if k == "this_dyn":
+                base_e = "self"
+                pad_d = this_pad
+            elif k == "arg_dyn":
+                base_e = f"arg{int(dst['aidx'])}"
+                pad_d = arg_pads.get(int(dst["aidx"]), 0)
+            elif k == "chain_dyn":
+                base_e = f"self->ptrs[{int(dst['poff']) // 4}u]"
+                pad_d = 0
+            else:
+                base_e = f"arg{int(dst['aidx'])}->ptrs[{int(dst['poff']) // 4}u]"
+                pad_d = 0
+            disp_u = (int(dst["disp"]) + pad_d + word_delta * 4) & 0xFFFFFFFF
             bo = f"(r_{dst['reg']} + {hex32(disp_u)}u)" if disp_u else f"r_{dst['reg']}"
             lines.append(f"    {base_e}->words[({bo}) >> 2u] = {val_expr};")
             return
@@ -9611,8 +10094,9 @@ def _emit_leaf_cfg_cpp_body(p: dict[str, Any]) -> list[str]:
                 base_expr = "self"
                 off = int(dst["off"]) + this_pad
             elif k == "arg_field":
-                base_expr = f"arg{int(dst['aidx'])}"
-                off = int(dst["off"])
+                ai = int(dst["aidx"])
+                base_expr = f"arg{ai}"
+                off = int(dst["off"]) + arg_pads.get(ai, 0)
             elif k == "arg_chain_field":
                 base_expr = f"arg{int(dst['aidx'])}->ptrs[{int(dst['poff']) // 4}u]"
                 off = int(dst["off"])
@@ -9652,9 +10136,20 @@ def _emit_leaf_cfg_cpp_body(p: dict[str, Any]) -> list[str]:
                 msk_b = "0xFFu" if sz == 1 else "0xFFFFu"
                 lines.append(f"    {{ const std::uint32_t _bo = {bo}; const std::uint32_t _sh = (_bo & 3u) * 8u; {base_e}->words[_bo >> 2u] = ({base_e}->words[_bo >> 2u] & ~({msk_b} << _sh)) | ((({val_expr}) & {msk_b}) << _sh); }}")
             return
-        if k in ("this_dyn", "arg_dyn", "chain_dyn"):
-            base_e = "self" if k == "this_dyn" else (f"arg{int(dst['aidx'])}" if k == "arg_dyn" else f"self->ptrs[{int(dst['poff']) // 4}u]")
-            disp_u = int(dst["disp"]) & 0xFFFFFFFF
+        if k in ("this_dyn", "arg_dyn", "chain_dyn", "arg_chain_dyn"):
+            if k == "this_dyn":
+                base_e = "self"
+                pad_d = this_pad
+            elif k == "arg_dyn":
+                base_e = f"arg{int(dst['aidx'])}"
+                pad_d = arg_pads.get(int(dst["aidx"]), 0)
+            elif k == "chain_dyn":
+                base_e = f"self->ptrs[{int(dst['poff']) // 4}u]"
+                pad_d = 0
+            else:
+                base_e = f"arg{int(dst['aidx'])}->ptrs[{int(dst['poff']) // 4}u]"
+                pad_d = 0
+            disp_u = (int(dst["disp"]) + pad_d) & 0xFFFFFFFF
             bo = f"(r_{dst['reg']} + {hex32(disp_u)}u)" if disp_u else f"r_{dst['reg']}"
             if sz == 4:
                 lines.append(f"    {base_e}->words[({bo}) >> 2u] = {val_expr};")
@@ -9759,7 +10254,7 @@ def _emit_leaf_cfg_cpp_body(p: dict[str, Any]) -> list[str]:
                     _write_op(op["dst"], "0u" if has_backedge else "1u")
             elif uses_chain_dyn and op["dst"]["kind"] == "reg" and (
                 (op["src"]["kind"] == "this_field" and has_chain and int(op["src"]["off"]) == int(chain_poff))
-                or (op["src"]["kind"] == "arg_field" and int(op["src"]["aidx"]) in arg_chain_map and int(op["src"]["off"]) == arg_chain_map[int(op["src"]["aidx"])])
+                or (op["src"]["kind"] == "arg_field" and int(op["src"]["aidx"]) in arg_chain_sets and int(op["src"]["off"]) in arg_chain_sets[int(op["src"]["aidx"])])
             ):
                 _write_op(op["dst"], "0u")
             else:
@@ -9987,6 +10482,22 @@ def _emit_leaf_cfg_cpp_body(p: dict[str, Any]) -> list[str]:
             s = op["src"]
             _write_word_at(op["dst"], 0, f"f32_to_u32(x_{s}[0u])")
             _write_word_at(op["dst"], 1, f"f32_to_u32(x_{s}[1u])")
+        elif k == "sse_movlps_load":
+            d = op["dst"]
+            lines.append(f"    x_{d}[0u] = u32_to_f32({_read_word_at(op['src'], 0)});")
+            lines.append(f"    x_{d}[1u] = u32_to_f32({_read_word_at(op['src'], 1)});")
+        elif k == "sse_movlps_store":
+            s = op["src"]
+            _write_word_at(op["dst"], 0, f"f32_to_u32(x_{s}[0u])")
+            _write_word_at(op["dst"], 1, f"f32_to_u32(x_{s}[1u])")
+        elif k == "sse_movhps_load":
+            d = op["dst"]
+            lines.append(f"    x_{d}[2u] = u32_to_f32({_read_word_at(op['src'], 0)});")
+            lines.append(f"    x_{d}[3u] = u32_to_f32({_read_word_at(op['src'], 1)});")
+        elif k == "sse_movhps_store":
+            s = op["src"]
+            _write_word_at(op["dst"], 0, f"f32_to_u32(x_{s}[2u])")
+            _write_word_at(op["dst"], 1, f"f32_to_u32(x_{s}[3u])")
         elif k == "sse_movd_to_xmm":
             d = op["dst"]
             lines.append(f"    x_{d}[0u] = u32_to_f32({_read_op(op['src'])}); x_{d}[1u] = 0.0f; x_{d}[2u] = 0.0f; x_{d}[3u] = 0.0f;")
@@ -10055,6 +10566,24 @@ def _emit_leaf_cfg_cpp_body(p: dict[str, Any]) -> list[str]:
             lines.append(f"    {{ const float _b = {_read_f32(op['src'])}; x_{op['dst']}[0u] = (x_{op['dst']}[0u] < _b) ? x_{op['dst']}[0u] : _b; }}")
         elif k == "sse_maxss":
             lines.append(f"    {{ const float _b = {_read_f32(op['src'])}; x_{op['dst']}[0u] = (x_{op['dst']}[0u] > _b) ? x_{op['dst']}[0u] : _b; }}")
+        elif k == "sse_sqrtss":
+            lines.append(f"    x_{op['dst']}[0u] = f32_sqrt({_read_f32(op['src'])});")
+        elif k == "sse_rsqrtss":
+            lines.append(f"    x_{op['dst']}[0u] = 1.0f / f32_sqrt({_read_f32(op['src'])});")
+        elif k == "sse_rcpss":
+            lines.append(f"    x_{op['dst']}[0u] = 1.0f / ({_read_f32(op['src'])});")
+        elif k == "sse_sqrtps":
+            d = op["dst"]
+            for lane in range(4):
+                lines.append(f"    x_{d}[{lane}u] = f32_sqrt(u32_to_f32({_read_word_at(op['src'], lane)}));")
+        elif k == "sse_rsqrtps":
+            d = op["dst"]
+            for lane in range(4):
+                lines.append(f"    x_{d}[{lane}u] = 1.0f / f32_sqrt(u32_to_f32({_read_word_at(op['src'], lane)}));")
+        elif k == "sse_rcpps":
+            d = op["dst"]
+            for lane in range(4):
+                lines.append(f"    x_{d}[{lane}u] = 1.0f / u32_to_f32({_read_word_at(op['src'], lane)});")
         elif k in ("sse_addps", "sse_subps", "sse_mulps", "sse_divps"):
             cop = {"sse_addps": "+", "sse_subps": "-", "sse_mulps": "*", "sse_divps": "/"}[k]
             d = op["dst"]
@@ -10325,6 +10854,9 @@ def emit_declarative_profile(
                     max_chain_mut_host_bytes = max(max_chain_mut_host_bytes, int(poff_a) + 4)
                 else:
                     max_chain_host_bytes = max(max_chain_host_bytes, int(poff_a) + 4)
+            for offs_a in f.get("arg_chain_ptr_offsets", {}).values():
+                for poff_a in offs_a:
+                    max_chain_host_bytes = max(max_chain_host_bytes, int(poff_a) + 4)
             for pair_a in f.get("arg_chain2_ptrs", {}).values():
                 max_chain_host2_bytes = max(max_chain_host2_bytes, int(pair_a[0]) + 4)
                 max_chain_host_bytes = max(max_chain_host_bytes, int(pair_a[1]) + 4)
@@ -10533,6 +11065,9 @@ def emit_declarative_profile(
                     chain_ptr_offsets.add(int(cp_o))
         for poff_a in f.get("arg_chain_ptrs", {}).values():
             chain_ptr_offsets.add(int(poff_a))
+        for offs_a in f.get("arg_chain_ptr_offsets", {}).values():
+            for poff_a in offs_a:
+                chain_ptr_offsets.add(int(poff_a))
         for pair_a in f.get("arg_chain2_ptrs", {}).values():
             chain2_ptr_offsets.add(int(pair_a[0]))
             chain_ptr_offsets.add(int(pair_a[1]))
@@ -10562,8 +11097,26 @@ def emit_declarative_profile(
     stubs_spec: dict[str, dict[str, Any]] = {}
     tramp_idx = 0
     for p in plans:
-        if p["family"] in F32_TRAMPOLINE_FAMILIES:
-            t_va = F32_TRAMPOLINE_BASE_VA + tramp_idx * 64
+        if p.get("reg_args"):
+            t_va = F32_TRAMPOLINE_BASE_VA + tramp_idx * 96
+            tramp_idx += 1
+            p["tramp_va"] = t_va
+            p["tramp_cleanup"] = 4
+            stubs_spec[f"cc_tramp_{p['index']}"] = {
+                "address": hex32(t_va),
+                "code_hex": _build_custom_cc_trampoline_hex(
+                    t_va,
+                    parse_int(p["va"]),
+                    int(p.get("stack_arg_count", 0)),
+                    int(p.get("stack_cleanup", 0)),
+                    p["reg_args"],
+                    is_f32=(p["family"] in F32_TRAMPOLINE_FAMILIES),
+                    ret_kind=str(p.get("ret_kind", "u32")),
+                ),
+                "preserve_eax": True,
+            }
+        elif p["family"] in F32_TRAMPOLINE_FAMILIES:
+            t_va = F32_TRAMPOLINE_BASE_VA + tramp_idx * 96
             tramp_idx += 1
             p["tramp_va"] = t_va
             stubs_spec[f"f32_tramp_{p['index']}"] = {
@@ -10834,43 +11387,46 @@ def emit_declarative_profile(
                 ach_map = {int(k): int(v) for k, v in p.get("arg_chain_ptrs", {}).items()}
                 ach2_map = {int(k): v for k, v in p.get("arg_chain2_ptrs", {}).items()}
                 rng_map = {int(k): (int(v[0]), int(v[1])) for k, v in p.get("arg_range_ends", {}).items()}
+                apads = {int(k): int(v) for k, v in p.get("arg_base_pads", {}).items()}
                 args_list = [
                     hex32(THIS_BASE_VA + rng_map[a][1]) if a in rng_map
                     else (hex32(CHAIN_HOST2_BASE_VA) if a in ach2_map
                           else (hex32(CHAIN_HOST_BASE_VA) if a in ach_map
-                                else (hex32(THIS_BASE_VA) if a in ptr_arg_set
+                                else (hex32(THIS_BASE_VA + apads.get(a, 0)) if a in ptr_arg_set
                                       else (hex32((sc_idx + fidx) & 3) if a in bnd_set
                                             else hex32(_scenario_arg_val(sc_idx, fidx, a))))))
                     for a in range(acount)
                 ]
-                calls.append(
-                    {
-                        "entry": p["va"],
-                        "ecx": hex32(p["buf_va"] + int(p.get("this_base_pad", 0))),
-                        "args": args_list,
-                        "expected_cleanup": cleanup,
-                    }
-                )
+                c_entry: dict[str, Any] = {
+                    "entry": hex32(p["tramp_va"]) if "tramp_va" in p else p["va"],
+                    "ecx": hex32(p["buf_va"] + int(p.get("this_base_pad", 0))),
+                    "args": args_list,
+                    "expected_cleanup": int(p.get("tramp_cleanup", cleanup)),
+                }
+                if p.get("has_backedge"):
+                    c_entry["count"] = 16384
+                calls.append(c_entry)
             elif fam == "leaf_cfg_mutate_chain":
                 bnd_set = set(p.get("bounded_args", ()))
                 ach_map = {int(k): int(v) for k, v in p.get("arg_chain_ptrs", {}).items()}
                 ach2_map = {int(k): v for k, v in p.get("arg_chain2_ptrs", {}).items()}
                 rng_map = {int(k): (int(v[0]), int(v[1])) for k, v in p.get("arg_range_ends", {}).items()}
+                apads = {int(k): int(v) for k, v in p.get("arg_base_pads", {}).items()}
                 args_list = [
                     hex32(THIS_BASE_VA + rng_map[a][1]) if a in rng_map
                     else (hex32(CHAIN_HOST2_BASE_VA) if a in ach2_map
                           else (hex32(CHAIN_HOST_BASE_VA) if a in ach_map
-                                else (hex32(THIS_BASE_VA) if a in ptr_arg_set
+                                else (hex32(THIS_BASE_VA + apads.get(a, 0)) if a in ptr_arg_set
                                       else (hex32((sc_idx + fidx) & 3) if a in bnd_set
                                             else hex32(_scenario_arg_val(sc_idx, fidx, a))))))
                     for a in range(acount)
                 ]
                 calls.append(
                     {
-                        "entry": p["va"],
+                        "entry": hex32(p["tramp_va"]) if "tramp_va" in p else p["va"],
                         "ecx": hex32(p["chain_mut_buf_va"]),
                         "args": args_list,
-                        "expected_cleanup": cleanup,
+                        "expected_cleanup": int(p.get("tramp_cleanup", cleanup)),
                     }
                 )
             elif fam in ("init_arg0_fields", "branch_guard_mutate_arg0", "mutate_arg0_ssa", "leaf_cfg_mutate_arg0"):
@@ -10881,26 +11437,28 @@ def emit_declarative_profile(
                 ach_map = {int(k): int(v) for k, v in p.get("arg_chain_ptrs", {}).items()}
                 ach2_map = {int(k): v for k, v in p.get("arg_chain2_ptrs", {}).items()}
                 rng_map = {int(k): (int(v[0]), int(v[1])) for k, v in p.get("arg_range_ends", {}).items()}
+                apads = {int(k): int(v) for k, v in p.get("arg_base_pads", {}).items()}
                 args_list = [
                     hex32(p["chain_mut_buf_va"]) if a == maci
                     else (hex32((p["buf_va"] if rng_map[a][0] in mut_set else THIS_BASE_VA) + rng_map[a][1]) if a in rng_map
-                          else (hex32(p["buf_va"]) if a in mut_set
+                          else (hex32(p["buf_va"] + apads.get(a, 0)) if a in mut_set
                                 else (hex32(CHAIN_HOST2_BASE_VA) if a in ach2_map
                                       else (hex32(CHAIN_HOST_BASE_VA) if a in ach_map
-                                            else (hex32(THIS_BASE_VA) if a in ptr_arg_set
+                                            else (hex32(THIS_BASE_VA + apads.get(a, 0)) if a in ptr_arg_set
                                                   else (hex32((sc_idx + fidx) & 3) if a in bnd_set
                                                         else hex32(_scenario_arg_val(sc_idx, fidx, a))))))))
                     for a in range(acount)
                 ]
                 ecx_va = hex32(CHAIN_HOST2_BASE_VA) if "chain2_ptr1_offset" in p else (hex32(CHAIN_HOST_BASE_VA) if "chain_ptr_offset" in p else hex32(THIS_BASE_VA + int(p.get("this_base_pad", 0))))
-                calls.append(
-                    {
-                        "entry": p["va"],
-                        "ecx": ecx_va,
-                        "args": args_list,
-                        "expected_cleanup": cleanup,
-                    }
-                )
+                c_entry = {
+                    "entry": hex32(p["tramp_va"]) if "tramp_va" in p else p["va"],
+                    "ecx": ecx_va,
+                    "args": args_list,
+                    "expected_cleanup": int(p.get("tramp_cleanup", cleanup)),
+                }
+                if p.get("has_backedge"):
+                    c_entry["count"] = 16384
+                calls.append(c_entry)
             elif fam == "rep_movs_copy_struct":
                 if p["dst_base"] == "this":
                     args_list = [hex32(THIS_BASE_VA) if a == 0 and p["src_base"] == "arg0" else 0 for a in range(acount)]
@@ -11082,24 +11640,26 @@ def emit_declarative_profile(
                 ach_map = {int(k): int(v) for k, v in p.get("arg_chain_ptrs", {}).items()}
                 ach2_map = {int(k): v for k, v in p.get("arg_chain2_ptrs", {}).items()}
                 rng_map = {int(k): (int(v[0]), int(v[1])) for k, v in p.get("arg_range_ends", {}).items()}
+                apads = {int(k): int(v) for k, v in p.get("arg_base_pads", {}).items()}
                 args_list = [
                     hex32(THIS_BASE_VA + rng_map[a][1]) if a in rng_map
                     else (hex32(CHAIN_HOST2_BASE_VA) if a in ach2_map
                           else (hex32(CHAIN_HOST_BASE_VA) if a in ach_map
-                                else (hex32(THIS_BASE_VA) if a in ptr_arg_set
+                                else (hex32(THIS_BASE_VA + apads.get(a, 0)) if a in ptr_arg_set
                                       else (hex32((sc_idx + fidx) & 3) if a in bnd_set
                                             else hex32(_scenario_arg_val(sc_idx, fidx, a))))))
                     for a in range(acount)
                 ]
                 ecx_va = hex32(CHAIN_HOST2_BASE_VA) if "chain2_ptr1_offset" in p else (hex32(CHAIN_HOST_BASE_VA) if "chain_ptr_offset" in p else hex32(THIS_BASE_VA + int(p.get("this_base_pad", 0))))
-                calls.append(
-                    {
-                        "entry": hex32(p["tramp_va"]) if fam in F32_TRAMPOLINE_FAMILIES else p["va"],
-                        "ecx": ecx_va,
-                        "args": args_list,
-                        "expected_cleanup": cleanup,
-                    }
-                )
+                c_entry = {
+                    "entry": hex32(p["tramp_va"]) if ("tramp_va" in p or fam in F32_TRAMPOLINE_FAMILIES) else p["va"],
+                    "ecx": ecx_va,
+                    "args": args_list,
+                    "expected_cleanup": int(p.get("tramp_cleanup", cleanup)),
+                }
+                if p.get("has_backedge"):
+                    c_entry["count"] = 16384
+                calls.append(c_entry)
             elif fam in ("branch_cmp_return_u32", "branch_cmp_return_u8"):
                 if p["cmp_mode"] == "arg0_imm":
                     extra = max(0, acount - 1)
@@ -11783,14 +12343,35 @@ def emit_declarative_profile(
     has_ssa_f64 = any(p.get("uses_fpu") or p.get("uses_sse") for p in plans)
     cpp_lines = [
         f'#include "{profile_name}.hpp"',
-        "",
-        "namespace win2win::recovered {",
-        "",
     ]
     if has_ssa_float:
         cpp_lines.extend(
             [
+                "#if defined(_M_IX86) || defined(_M_X64) || defined(__SSE__)",
+                "#include <xmmintrin.h>",
+                "#else",
+                "#include <cmath>",
+                "#endif",
+            ]
+        )
+    cpp_lines.extend(
+        [
+            "",
+            "namespace win2win::recovered {",
+            "",
+        ]
+    )
+    if has_ssa_float:
+        cpp_lines.extend(
+            [
                 "namespace {",
+                "inline float f32_sqrt(float x) {",
+                "#if defined(_M_IX86) || defined(_M_X64) || defined(__SSE__)",
+                "    return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x)));",
+                "#else",
+                "    return std::sqrt(x);",
+                "#endif",
+                "}",
                 "inline float u32_to_f32(std::uint32_t u) {",
                 "    union { std::uint32_t u; float f; } c;",
                 "    c.u = u;",
