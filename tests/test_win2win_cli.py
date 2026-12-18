@@ -61,7 +61,10 @@ class TestWin2WinCLI(unittest.TestCase):
             "link-direct",
             "build-win32",
             "build-x64",
+            "x86-vs-x64",
+            "image-bridge",
         ]
+        self.assertEqual(len(win2win.COMMANDS), 22)
         for cmd in expected_commands:
             self.assertIn(cmd, out, msg=f"Missing subcommand '{cmd}' in --help")
 
@@ -229,6 +232,14 @@ class TestWin2WinCLI(unittest.TestCase):
         for cmd, rel_path in expected.items():
             self.assertEqual(win2win.DELEGATED_SCRIPTS.get(cmd), rel_path)
 
+    def test_wave36_delegated_script_mappings(self) -> None:
+        expected = {
+            "x86-vs-x64": "tools/source-reconstruction/verify_x86_vs_x64_standalone.py",
+            "image-bridge": "tools/source-reconstruction/pe_image_bridge.py",
+        }
+        for cmd, rel_path in expected.items():
+            self.assertEqual(win2win.DELEGATED_SCRIPTS.get(cmd), rel_path)
+
     def test_delegated_subcommand_help(self) -> None:
         subcommands = [
             "convert",
@@ -242,6 +253,8 @@ class TestWin2WinCLI(unittest.TestCase):
             "raise-cfg",
             "link-direct",
             "build-win32",
+            "x86-vs-x64",
+            "image-bridge",
         ]
         if (REPO_ROOT / win2win.DELEGATED_SCRIPTS["build-x64"]).is_file():
             subcommands.append("build-x64")

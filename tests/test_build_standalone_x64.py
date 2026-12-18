@@ -12,6 +12,7 @@ executes 5/5 fresh native Win64 launches, and verifies >4 GB `MEM_TOP_DOWN` poin
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -285,6 +286,121 @@ std::uint32_t __cdecl mod_a_entry_00401000(
     return mod_a, mod_b, mod_c
 
 
+def _build_synthetic_pe32_with_rdata_and_data(pe_path: Path) -> Path:
+    """Create a valid PE32 x86 binary with .text, .rdata (PAGE_READONLY), and .data (PAGE_READWRITE)."""
+    buf = bytearray(0x800)
+    buf[0:2] = b"MZ"
+    struct.pack_into("<I", buf, 0x3C, 0x80)
+    buf[0x80:0x84] = b"PE\x00\x00"
+    struct.pack_into("<HHIIIHH", buf, 0x84, 0x014C, 3, 0, 0, 0, 0xE0, 0x0102)
+    opt = 0x98
+    struct.pack_into("<H", buf, opt, 0x010B)
+    struct.pack_into("<IIIIII", buf, opt + 16, 0x1000, 0x1000, 0x2000, 0x00400000, 0x1000, 0x200)
+    struct.pack_into("<IIIHH", buf, opt + 56, 0x4000, 0x200, 0, 3, 0)
+    struct.pack_into("<I", buf, opt + 92, 16)
+
+    sec = opt + 0xE0
+    struct.pack_into("<8sIIIIIIHHI", buf, sec, b".text\x00\x00\x00", 0x100, 0x1000, 0x200, 0x200, 0, 0, 0, 0, 0x60000020)
+    struct.pack_into("<8sIIIIIIHHI", buf, sec + 40, b".rdata\x00\x00", 0x200, 0x2000, 0x200, 0x400, 0, 0, 0, 0, 0x40000040)
+    struct.pack_into("<8sIIIIIIHHI", buf, sec + 80, b".data\x00\x00\x00", 0x400, 0x3000, 0x200, 0x600, 0, 0, 0, 0, 0xC0000040)
+
+    struct.pack_into("<II", buf, 0x400, 0x57325731, 0xCAFEBABE)
+    struct.pack_into("<II", buf, 0x600, 0x11223344, 0x00000000)
+
+    pe_path.write_bytes(bytes(buf))
+    return pe_path
+
+
+def _create_synthetic_image_bridge_profile(root: Path) -> Path:
+    """Create a synthetic module that reads .rdata/.data via ops->read_u32/write_u32."""
+    mod = root / "synth_rdata_reader"
+    mod.mkdir(parents=True, exist_ok=True)
+    (mod / "profile.json").write_text(
+        json.dumps(
+            {
+                "schema": "win2win.reconstruction-profile.v1",
+                "name": "synth_rdata_reader",
+                "regions": {
+                    "read_pe_sections_00401000": {"start": "0x00401000", "end": "0x0040104f"},
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (mod / "synth_rdata_reader.hpp").write_text(
+        """#pragma once
+
+#include <cstdint>
+
+namespace win2win::recovered {
+
+struct RdataProbeObj {
+    std::uint32_t words[16];
+};
+
+struct RdataProbeOps {
+    void* context;
+    std::uint32_t (*read_u32)(void*, std::uint32_t);
+    void (*write_u32)(void*, std::uint32_t, std::uint32_t);
+};
+
+extern "C" {
+std::uint32_t __cdecl read_pe_sections_00401000(
+    RdataProbeObj* self,
+    std::uint32_t self_va,
+    std::uint32_t a0,
+    std::uint32_t a1,
+    const RdataProbeOps* ops);
+}
+
+}  // namespace win2win::recovered
+""",
+        encoding="utf-8",
+    )
+    (mod / "synth_rdata_reader.cpp").write_text(
+        """#include "synth_rdata_reader.hpp"
+#include <cstdlib>
+
+namespace win2win::recovered {
+
+extern "C" {
+
+std::uint32_t __cdecl read_pe_sections_00401000(
+    RdataProbeObj* self,
+    std::uint32_t self_va,
+    std::uint32_t a0,
+    std::uint32_t a1,
+    const RdataProbeOps* ops) {
+    (void)self_va;
+    (void)a0;
+    (void)a1;
+    const std::uint32_t r0 = ops->read_u32(ops->context, 0x00402000u);
+    const std::uint32_t r1 = ops->read_u32(ops->context, 0x00402004u);
+    const std::uint32_t d0 = ops->read_u32(ops->context, 0x00403000u);
+    const std::uint32_t bss0 = ops->read_u32(ops->context, 0x00403200u);
+    ops->write_u32(ops->context, 0x00402000u, 0xDEADBEEFu);
+    const std::uint32_t r0_after = ops->read_u32(ops->context, 0x00402000u);
+    ops->write_u32(ops->context, 0x00403004u, 0x99887766u);
+    const std::uint32_t d1_after = ops->read_u32(ops->context, 0x00403004u);
+    if (r0 != 0x57325731u || r1 != 0xCAFEBABEu || d0 != 0x11223344u ||
+        bss0 != 0u || r0_after != 0x57325731u || d1_after != 0x99887766u) {
+        std::exit(99);
+    }
+    self->words[0] = r0 ^ r1;
+    self->words[1] = d0 ^ d1_after;
+    return r0 + d0;
+}
+
+}
+
+}  // namespace win2win::recovered
+""",
+        encoding="utf-8",
+    )
+    return mod
+
+
 class TestBuildStandaloneX64(unittest.TestCase):
     def test_verify_pe32_plus_x64_rejects_invalid_pe32_and_missing_highentropyva(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -515,6 +631,85 @@ std::int32_t __cdecl bad_narrow_00409000(void* p) {
             self.assertTrue(report["verification"]["deterministic"])
             self.assertEqual(report["verification"]["telemetry"]["ptr_size"], 8)
             self.assertTrue(report["verification"]["telemetry"]["above_4gb_verified"])
+
+    def test_build_standalone_x64_with_image_bridge_pe_rdata_and_fail_closed_sha256(self) -> None:
+        if bs64.find_vcvars64() is None and shutil.which("cl.exe") is None:
+            raise unittest.SkipTest("MSVC x64 toolchain (vcvars64.bat / cl.exe) not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = _build_synthetic_pe32_with_rdata_and_data(tmp_path / "synth_image.exe")
+            mod_dir = _create_synthetic_image_bridge_profile(tmp_path / "profiles")
+            out_dir = tmp_path / "standalone_x64_img_out"
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(BUILDER_SCRIPT),
+                    "--profiles",
+                    str(mod_dir),
+                    "--image-bridge-pe",
+                    str(pe_path),
+                    "--out-dir",
+                    str(out_dir),
+                    "--exe-name",
+                    "synth_img_win64.exe",
+                    "--launches",
+                    "3",
+                    "--entry-va",
+                    "0x00401000",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"build_standalone_x64.py --image-bridge-pe failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["compiler_warnings"], 0)
+            self.assertTrue(report["pe32_plus"]["valid_pe32_plus_x64"])
+            self.assertTrue(report["pe_image_bridge_loaded"])
+            self.assertEqual(report["pe_image_sections_mapped"], 2)
+            self.assertIsNotNone(report["pe_image_bridge"])
+
+            ver = report["verification"]
+            self.assertEqual(ver["launches_passed"], 3)
+            self.assertTrue(ver["deterministic"])
+            tel = ver["telemetry"]
+            self.assertEqual(tel["ptr_size"], 8)
+            self.assertTrue(tel["above_4gb_verified"])
+            self.assertTrue(tel["pe_image_bridge_loaded"])
+            self.assertEqual(tel["pe_image_sections_mapped"], 2)
+
+            # Verify clean-room header exists in widened_src and contains zero embedded .rdata constants
+            widened_dir = Path(report["widened_src_dir"])
+            bridge_hpp = (widened_dir / "win2win_pe_image_bridge.hpp").read_text(encoding="utf-8")
+            self.assertIn("kExpectedPeSha256", bridge_hpp)
+            self.assertNotIn("57325731", bridge_hpp.upper())
+            self.assertNotIn("CAFEBABE", bridge_hpp.upper())
+
+            # Verify fail-closed SHA-256 rejection on tampered PE via WIN2WIN_PE_IMAGE_PATH
+            tampered_pe = tmp_path / "tampered.exe"
+            tampered_bytes = bytearray(pe_path.read_bytes())
+            tampered_bytes[0x400] ^= 0xFF
+            tampered_pe.write_bytes(bytes(tampered_bytes))
+            env = dict(os.environ)
+            env["WIN2WIN_PE_IMAGE_PATH"] = str(tampered_pe)
+            bad_proc = subprocess.run(
+                [str(out_dir / "synth_img_win64.exe")],
+                cwd=out_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(bad_proc.returncode, 3)
+            self.assertIn("PeImageBridge load failed", bad_proc.stderr)
 
 
 if __name__ == "__main__":

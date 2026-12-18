@@ -1,21 +1,22 @@
 """Stage S5 end-to-end native x64 compilation and 1:1 behavioral parity verifier.
 
-Widens 248 recovered BFBC2 C++ profiles (29 core/startup/Havok/bulk-leaf
+Widens 249 recovered BFBC2 C++ profiles (29 core/startup/Havok/bulk-leaf
 modules + 19 curated Frostbite/Havok subsystem modules + 20 bulk leaf shards
 `engine_bulk_leaves_7..26` + 32 SSA-raised CFG shards `engine_bulk_cfg_0..31`
 + `frostbite_hot_path_callees_2` + `engine_ghidra_giant_0` +
 `frostbite_top_blockers` + 85 callgraph shards `engine_bulk_callgraph_0..84`
-+ 60 callgraph shards `engine_bulk_callgraph_85..125, 128..146`)
++ 60 callgraph shards `engine_bulk_callgraph_85..125, 128..146`
++ `engine_ghidra_giant_1`)
 with `widen_x64.py` (parallelized across modules),
 guards x86-only layout assertions and shared struct definitions in the staged /
 widened output copies (leaving Phase 1 profile sources untouched), lowers
-x86-only inline x87 asm fallbacks to `<cmath>`, compiles all 248 widened
+x86-only inline x87 asm fallbacks to `<cmath>`, compiles all 249 widened
 modules together with a native Win64 parity driver into a real AMD64 PE32+
 executable (`native_x64_parity.exe`) using chunked `/MP /bigobj` MSVC `cl.exe /c`
 batches plus final `link.exe @link_args.rsp` with 0 warnings under MSVC x64
 `/W4 /WX`, verifies the PE header with `pefile` (`Machine == 0x8664`,
 `Magic == 0x20B`), and executes N fresh native x64 runs verifying behavioral
-parity across all 248 recovered modules and real Win64
+parity across all 249 recovered modules and real Win64
 `InitializeCriticalSection`/`DeleteCriticalSection` and `TlsAlloc`/`TlsFree`.
 """
 
@@ -741,6 +742,15 @@ TARGET_MODULES: tuple[dict[str, Any], ...] = (
         }
         for cg_idx in BATCH7_CALLGRAPH_INDICES
     ),
+    # --- Batch 8: Ghidra Giant 1 (+17 giant functions -> 249/249 = 100.0% of all local BFBC2 profiles) ---
+    {
+        "module": "engine_ghidra_giant_1",
+        "sources": [
+            PROFILES_DIR / "engine_ghidra_giant_1" / "engine_ghidra_giant_1.hpp",
+            PROFILES_DIR / "engine_ghidra_giant_1" / "engine_ghidra_giant_1.cpp",
+        ],
+        "fixed_wire_structs": [],
+    },
 )
 
 PARITY_DRIVER_SOURCE = r"""#include <cmath>
@@ -1002,6 +1012,7 @@ PARITY_DRIVER_SOURCE = r"""#include <cmath>
 #include "engine_bulk_callgraph_144.hpp"
 #include "engine_bulk_callgraph_145.hpp"
 #include "engine_bulk_callgraph_146.hpp"
+#include "engine_ghidra_giant_1.hpp"
 
 using namespace win2win::recovered;
 
@@ -5206,6 +5217,57 @@ bool check_engine_bulk_callgraph_85_to_146() {
     return ok;
 }
 
+bool check_engine_ghidra_giant_1() {
+    // 1. SHA-1 block transform (ghidra_giant_0124e430) on padded empty message "".
+    std::uint8_t sha1_block[64] = {};
+    sha1_block[0] = 0x80u;
+    std::uint32_t sha1_state[5] = {
+        0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u
+    };
+    ghidra_giant_0124e430(sha1_block, sha1_state);
+    const bool sha1_ok =
+        sha1_state[0] == 0xDA39A3EEu &&
+        sha1_state[1] == 0x5E6B4B0Du &&
+        sha1_state[2] == 0x3255BFEFu &&
+        sha1_state[3] == 0x95601890u &&
+        sha1_state[4] == 0xAFD80709u;
+
+    // 2. MD5 block transform (ghidra_giant_004e17c0) on padded empty message "".
+    std::uint32_t md5_block_u32[16] = {};
+    md5_block_u32[0] = 0x00000080u;
+    std::uint32_t md5_state_u32[4] = {
+        0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u
+    };
+    ghidra_giant_004e17c0(
+        reinterpret_cast<std::int32_t*>(md5_state_u32),
+        reinterpret_cast<std::int32_t*>(md5_block_u32));
+    const bool md5_ok =
+        md5_state_u32[0] == 0xD98C1DD4u &&
+        md5_state_u32[1] == 0x04B2008Fu &&
+        md5_state_u32[2] == 0x980980E9u &&
+        md5_state_u32[3] == 0x7E42F8ECu;
+
+    // 3. Stride-0x3c span element count (ghidra_giant_00901890).
+    std::int32_t span[2] = {100, 100 + 7 * 0x3c};
+    const bool span_ok = (ghidra_giant_00901890(span) == 7);
+
+    // 4. 32-bit bitmask table lookup (ghidra_giant_00d519d0).
+    alignas(8) std::uint8_t obj_buf[256] = {};
+    obj_buf[0x30] = 0x01u;
+    std::uint32_t bit0_val = 0x00000005u;
+    std::uint32_t bit1_val = 0x0000000Au;
+    std::memcpy(obj_buf + 0x34, &bit0_val, sizeof(bit0_val));
+    std::memcpy(obj_buf + 0x38, &bit1_val, sizeof(bit1_val));
+    std::uint8_t out_zero = 0u, out_hit = 0u, out_miss = 1u;
+    const auto obj_addr = reinterpret_cast<std::intptr_t>(obj_buf);
+    ghidra_giant_00d519d0(&out_zero, 0u, 1u, obj_addr);
+    ghidra_giant_00d519d0(&out_hit, 3u, 0x08u, obj_addr);
+    ghidra_giant_00d519d0(&out_miss, 1u, 0x08u, obj_addr);
+    const bool mask_ok = (out_zero == 1u) && (out_hit == 1u) && (out_miss == 0u);
+
+    return sha1_ok && md5_ok && span_ok && mask_ok;
+}
+
 } // namespace
 
 int main() {
@@ -5262,6 +5324,7 @@ int main() {
     const bool ok_fb_top_blockers = check_frostbite_top_blockers();
     const bool ok_engine_callgraph_0_84 = check_engine_bulk_callgraph_0_to_84();
     const bool ok_engine_callgraph_85_146 = check_engine_bulk_callgraph_85_to_146();
+    const bool ok_ghidra_giant_1 = check_engine_ghidra_giant_1();
     const bool all_ok = is_64bit && ok_tht && ok_tls_atomic && ok_sincos && ok_vtable &&
                         ok_single_mgr && ok_timer && ok_atl_vec4 && ok_locks_ht &&
                         ok_type_cls && ok_pod_stream && ok_bulk_auto &&
@@ -5277,7 +5340,8 @@ int main() {
                         ok_engine_leaves_7_16 && ok_engine_leaves_17_26 &&
                         ok_engine_cfg_0_31 && ok_fb_hot_path_2 &&
                         ok_ghidra_giant_0 && ok_fb_top_blockers &&
-                        ok_engine_callgraph_0_84 && ok_engine_callgraph_85_146;
+                        ok_engine_callgraph_0_84 && ok_engine_callgraph_85_146 &&
+                        ok_ghidra_giant_1;
 
     std::printf(
         "{\"is_64bit\":%s,\"thread_handle_table\":%s,\"tls_and_atomic\":%s,"
@@ -5305,7 +5369,7 @@ int main() {
         "\"engine_bulk_leaves_17_to_26\":%s,\"engine_bulk_cfg_0_to_31\":%s,"
         "\"frostbite_hot_path_callees_2\":%s,\"engine_ghidra_giant_0\":%s,"
         "\"frostbite_top_blockers\":%s,\"engine_bulk_callgraph_0_to_84\":%s,"
-        "\"engine_bulk_callgraph_85_to_146\":%s,"
+        "\"engine_bulk_callgraph_85_to_146\":%s,\"engine_ghidra_giant_1\":%s,"
         "\"all_passed\":%s,"
         "\"win64_cs_init\":%d,\"win64_cs_delete\":%d,"
         "\"win64_tls_alloc\":%d,\"win64_tls_free\":%d}\n",
@@ -5362,6 +5426,7 @@ int main() {
         ok_fb_top_blockers ? "true" : "false",
         ok_engine_callgraph_0_84 ? "true" : "false",
         ok_engine_callgraph_85_146 ? "true" : "false",
+        ok_ghidra_giant_1 ? "true" : "false",
         all_ok ? "true" : "false",
         g_rt.cs_init_calls,
         g_rt.cs_delete_calls,

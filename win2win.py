@@ -130,6 +130,16 @@ COMMANDS: tuple[tuple[str, str | None, str], ...] = (
         "tools/source-reconstruction/build_standalone_x64.py",
         "Build and verify a standalone native AMD64 PE32+ executable from widened modules",
     ),
+    (
+        "x86-vs-x64",
+        "tools/source-reconstruction/verify_x86_vs_x64_standalone.py",
+        "Verify bit-exact parity and launch latency between standalone Win32 and native x64 executables",
+    ),
+    (
+        "image-bridge",
+        "tools/source-reconstruction/pe_image_bridge.py",
+        "Generate clean-room PE32 .rdata/.data/.bss image-section and CRT initializer boot bridge",
+    ),
 )
 
 DEMO_SCRIPT_REL = "demo/quickstart_demo.py"

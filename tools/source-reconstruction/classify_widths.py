@@ -223,6 +223,13 @@ def _is_pointer_type(type_str: str) -> bool:
     return "*" in base
 
 
+def _is_reference_type(type_str: str) -> bool:
+    """Detect C++ lvalue/rvalue references (`T&`, `const T&`, `T&&`)."""
+    norm = _normalize_type_str(type_str)
+    base, _ = _strip_array_suffix(norm)
+    return "&" in base
+
+
 def _match_guest_handle_or_va_name(name: str) -> str | None:
     if not name:
         return None
@@ -271,8 +278,12 @@ def classify_value(
         )
         return result
 
-    # 2. Native C++ pointers (including function pointers)
-    if _is_pointer_type(norm) or _is_pointer_type(norm_desugared):
+    # 2. Native C++ pointers and references (including function pointers)
+    is_ptr = _is_pointer_type(norm) or _is_pointer_type(norm_desugared)
+    is_ref = (not is_ptr) and (
+        _is_reference_type(norm) or _is_reference_type(norm_desugared)
+    )
+    if is_ptr or is_ref:
         is_fn_ptr = bool(re.search(r"\(\s*\*", norm) or re.search(r"\(\s*\*", norm_desugared))
         result.update(
             {
@@ -283,6 +294,8 @@ def classify_value(
                 "widens_on_x64": True,
             }
         )
+        if is_ref:
+            result["is_reference"] = True
         return result
 
     # 3. Pointer-sized integers (size_t, uintptr_t, intptr_t, ptrdiff_t)
