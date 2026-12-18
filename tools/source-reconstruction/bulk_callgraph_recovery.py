@@ -95,6 +95,7 @@ AUTO_EMITTABLE_FAMILIES: tuple[str, ...] = (
     "ptr3_deref_call",
     "loop_call_unrolled",
     "loop_call_structured",
+    "switch_call_dispatch",
     "sse_float_call",
     "seh_wrapper_call",
     "fnptr_call",
@@ -139,7 +140,7 @@ MIN_AUX3_OFFSET = -AUX3_BASE_OFFSET
 MAX_AUX3_OFFSET = AUX3_STRIDE - AUX3_BASE_OFFSET - 4
 CALL_LOG_IDX_VA = 0x30100000
 CALL_LOG_VA = 0x30110000
-CALL_LOG_SIZE = 0x40000  # 65,536 u32 words
+CALL_LOG_SIZE = 0xE0000  # 229,376 u32 words (0x30110000..0x301F0000)
 VTABLE_BASE_VA = 0x30200000
 VTABLE_STRIDE = 0x400  # 256 u32 vtable slots per synthetic vtable (offsets 0..0x3FC)
 MAX_VTABLE_OFFSET = VTABLE_STRIDE - 4
@@ -465,6 +466,7 @@ class _SymState:
         self.globals_read: set[int] = set()
         self.unrolled_loops: int = 0
         self.has_structured_loop: bool = False
+        self.has_switch: bool = False
         self.next_loop_id: int = 0
         self.loop_ptr_origins: dict[int, SymVal] = {}
 
@@ -511,6 +513,7 @@ class _SymState:
         s.globals_read = set(self.globals_read)
         s.unrolled_loops = self.unrolled_loops
         s.has_structured_loop = self.has_structured_loop
+        s.has_switch = self.has_switch
         s.next_loop_id = self.next_loop_id
         s.loop_ptr_origins = dict(self.loop_ptr_origins)
         return s
@@ -623,6 +626,8 @@ class _SymState:
             return (val, self.loop_ptr_origins[val.a], 0)
         if val.kind == "tmp" and val.a in self.ptr_offsets:
             orig_base, off = self.ptr_offsets[val.a]
+            if orig_base.kind == "loop_var" and orig_base.a in self.loop_ptr_origins:
+                return (orig_base, self.loop_ptr_origins[orig_base.a], off)
             if orig_base.kind == "tmp" and orig_base.a in self.ptr_loads:
                 return (orig_base, self.ptr_loads[orig_base.a], off)
             origin = _resolve_vcall_origin(self, orig_base, allow_arg_or_ret=True)
@@ -1058,6 +1063,8 @@ def _extract_function_insns(
     tstart: int,
     tend: int,
     va: int,
+    *,
+    switch_tables: dict[int, tuple[str, list[int], int | None]] | None = None,
 ) -> tuple[list[Any], int] | None:
     off = va - tstart
     if off < 0 or off >= len(tdata):
@@ -1065,6 +1072,7 @@ def _extract_function_insns(
     chunk = tdata[off : off + MAX_BYTES]
     insns: list[Any] = []
     max_branch = va
+    table_end_va = va
     for ins in md.disasm(chunk, va, count=MAX_INSNS):
         insns.append(ins)
         mnem = ins.mnemonic
@@ -1075,13 +1083,106 @@ def _extract_function_insns(
                 return None
             op0 = ops[0]
             if mnem == "jmp" and op0.type != X86_OP_IMM:
+                # Check for switch jump-table dispatch: `jmp dword ptr [reg*4 + table_va]`
+                if (
+                    switch_tables is not None
+                    and op0.type == X86_OP_MEM
+                    and op0.size == 4
+                    and op0.mem.base == X86_REG_INVALID
+                    and op0.mem.index in REG32_NAME
+                    and op0.mem.index != X86_REG_ESP
+                    and op0.mem.scale == 4
+                ):
+                    jmp_reg = op0.mem.index
+                    jmp_table_va = u32(op0.mem.disp)
+                    sparse_va: int | None = None
+                    idx_table_va: int | None = None
+                    bound_reg = jmp_reg
+                    look_end = len(insns) - 1
+                    # Optional sparse byte-index table: `movzx jmp_reg, byte ptr [idx_reg + idx_table_va]`
+                    if len(insns) >= 2:
+                        prev_i = insns[-2]
+                        if (
+                            prev_i.mnemonic == "movzx"
+                            and len(prev_i.operands) == 2
+                            and prev_i.operands[0].type == X86_OP_REG
+                            and prev_i.operands[0].reg == jmp_reg
+                            and prev_i.operands[1].type == X86_OP_MEM
+                            and prev_i.operands[1].size == 1
+                        ):
+                            pm = prev_i.operands[1].mem
+                            cand_br = None
+                            if pm.base in REG32_NAME and pm.base != X86_REG_ESP and pm.index == X86_REG_INVALID:
+                                cand_br = pm.base
+                            elif pm.base == X86_REG_INVALID and pm.index in REG32_NAME and pm.index != X86_REG_ESP and pm.scale == 1:
+                                cand_br = pm.index
+                            if cand_br is not None:
+                                sparse_va = prev_i.address
+                                idx_table_va = u32(pm.disp)
+                                bound_reg = cand_br
+                                look_end = len(insns) - 2
+                    # Look back for `cmp bound_reg, max_case` followed by `ja default_va`
+                    max_case: int | None = None
+                    saw_ja = False
+                    for back_i in range(look_end - 1, max(-1, look_end - 8), -1):
+                        bi = insns[back_i]
+                        if not saw_ja:
+                            if bi.mnemonic == "ja":
+                                saw_ja = True
+                            continue
+                        if (
+                            bi.mnemonic == "cmp"
+                            and len(bi.operands) == 2
+                            and bi.operands[0].type == X86_OP_REG
+                            and bi.operands[0].reg == bound_reg
+                            and bi.operands[1].type == X86_OP_IMM
+                        ):
+                            mc = bi.operands[1].imm
+                            if 1 <= mc <= 15:
+                                max_case = mc
+                            break
+                    if max_case is not None:
+                        n_cases = max_case + 1
+                        targets: list[int] = []
+                        ok_tbl = True
+                        for k_c in range(n_cases):
+                            if idx_table_va is not None:
+                                b_off = idx_table_va - tstart + k_c
+                                if not (0 <= b_off < len(tdata)):
+                                    ok_tbl = False
+                                    break
+                                b_idx = tdata[b_off]
+                                t_off = jmp_table_va - tstart + 4 * b_idx
+                            else:
+                                t_off = jmp_table_va - tstart + 4 * k_c
+                            if not (0 <= t_off <= len(tdata) - 4):
+                                ok_tbl = False
+                                break
+                            t_va = struct.unpack_from("<I", tdata, t_off)[0]
+                            if not (va <= t_va < va + MAX_BYTES):
+                                ok_tbl = False
+                                break
+                            targets.append(t_va)
+                        if ok_tbl and targets:
+                            if idx_table_va is not None:
+                                max_b = max(tdata[idx_table_va - tstart + k_c] for k_c in range(n_cases))
+                                tbl_hi = max(jmp_table_va + 4 * (max_b + 1), idx_table_va + n_cases)
+                                tbl_lo = min(jmp_table_va, idx_table_va)
+                            else:
+                                tbl_hi = jmp_table_va + 4 * n_cases
+                                tbl_lo = jmp_table_va
+                            if va <= tbl_lo and tbl_hi <= va + MAX_BYTES + 256:
+                                switch_tables[ins.address] = (REG32_NAME[bound_reg], targets, sparse_va)
+                                max_branch = max(max_branch, max(targets))
+                                table_end_va = max(table_end_va, tbl_hi)
+                                continue
                 # Allow indirect tail-jump (vcall or IAT): `jmp reg32` or `jmp dword ptr [base + disp]` / `[iat_va]`
                 if ins.address < max_branch:
                     return None
                 if op0.type == X86_OP_REG and op0.reg in REG32_NAME and op0.reg != X86_REG_ESP:
-                    return insns, ins.address + ins.size
+                    return insns, max(ins.address + ins.size, table_end_va)
                 if op0.type == X86_OP_MEM and op0.size == 4 and op0.mem.index == X86_REG_INVALID:
-                    return insns, ins.address + ins.size
+                    return insns, max(ins.address + ins.size, table_end_va)
                 return None
             if op0.type != X86_OP_IMM:
                 return None
@@ -1093,7 +1194,7 @@ def _extract_function_insns(
                     continue
                 if tstart <= tgt < tend:
                     if ins.address >= max_branch:
-                        return insns, ins.address + ins.size
+                        return insns, max(ins.address + ins.size, table_end_va)
                     continue
                 return None
             else:
@@ -1105,7 +1206,7 @@ def _extract_function_insns(
                 continue
         if mnem in ("ret", "retn"):
             if ins.address >= max_branch:
-                return insns, ins.address + ins.size
+                return insns, max(ins.address + ins.size, table_end_va)
     return None
 
 
@@ -1554,7 +1655,7 @@ def _read_operand_val(
                     p_base, p_orig, p_off = ptr_info
                     return state.read_ptr_sub(p_base, p_orig, p_off + disp, op.size, signed=signed_sub)
         elif (
-            op.size == 4
+            op.size in (1, 2, 4)
             and op.mem.base in REG32_NAME
             and op.mem.base != X86_REG_ESP
             and op.mem.index in REG32_NAME
@@ -1569,7 +1670,7 @@ def _read_operand_val(
                 if ptr_info is not None:
                     p_base, p_orig, p_off = ptr_info
                     return state.read_ptr_sub(
-                        p_base, p_orig, p_off + s32(op.mem.disp), 4, idx_val=iv, idx_scale=int(op.mem.scale)
+                        p_base, p_orig, p_off + s32(op.mem.disp), op.size, signed=signed_sub, idx_val=iv, idx_scale=int(op.mem.scale)
                     )
     return None
 
@@ -1682,6 +1783,8 @@ def _exec_path(
     back_edges: dict[int, int] | None = None,
     stop_at_idx: int | None = None,
     in_loop: bool = False,
+    loop_depth: int = 0,
+    switch_tables: dict[int, tuple[str, list[int], int | None]] | None = None,
 ) -> dict[str, Any] | None:
     """Symbolically execute from `start_idx` to termination (`ret` or tail `jmp`)."""
     if nodes_budget is None:
@@ -1703,7 +1806,12 @@ def _exec_path(
     tried_headers: set[int] = set()
     while idx < len(insns) and steps_budget > 0:
         steps_budget -= 1
-        if stop_at_idx is None and not in_loop and idx in back_edges and idx not in tried_headers:
+        if (
+            loop_depth < 2
+            and idx in back_edges
+            and idx not in tried_headers
+            and (stop_at_idx is None or back_edges[idx] < stop_at_idx)
+        ):
             tried_headers.add(idx)
             latch_idx = back_edges[idx]
             entry_state = state.clone()
@@ -1711,27 +1819,90 @@ def _exec_path(
                 insns, addr_to_idx, idx, entry_state.clone(),
                 tstart, tend, func_va, writable_ranges, readable_ranges,
                 min(branch_budget, 8), nodes_budget,
-                back_edges=back_edges, stop_at_idx=latch_idx, in_loop=True,
+                back_edges=back_edges, stop_at_idx=latch_idx, in_loop=True, loop_depth=loop_depth + 1,
             )
             if trial_res is not None:
-                # Pick first latch leaf to detect induction register & loop pattern
-                first_latch: dict[str, Any] | None = None
-                cur_n = trial_res
-                while cur_n is not None:
-                    if cur_n["kind"] == "loop_latch":
-                        first_latch = cur_n
-                        break
-                    cur_n = cur_n.get("fall") or cur_n.get("taken")
+                # DFS for the first `loop_latch` leaf (along with any top-tested exit condition
+                # guarding a `loop_break`/`loop_early_exit` on the path to it).
+                def _find_first_latch(
+                    node: dict[str, Any], top_exit_conds: list[dict[str, Any]]
+                ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+                    nk = node["kind"]
+                    if nk == "loop_latch":
+                        return (node, top_exit_conds)
+                    if nk == "loop_branch":
+                        tk = node["taken"]["kind"]
+                        fl = node["fall"]["kind"]
+                        if tk in ("loop_break", "loop_early_exit"):
+                            res = _find_first_latch(node["fall"], top_exit_conds + [node["cond"]])
+                            if res[0] is not None:
+                                return res
+                        if fl in ("loop_break", "loop_early_exit"):
+                            neg = negate_cond(SymCond.from_dict(node["cond"])).to_dict()
+                            res = _find_first_latch(node["taken"], top_exit_conds + [neg])
+                            if res[0] is not None:
+                                return res
+                        res = _find_first_latch(node["fall"], top_exit_conds)
+                        if res[0] is not None:
+                            return res
+                        return _find_first_latch(node["taken"], top_exit_conds)
+                    return (None, [])
+
+                first_latch, top_exit_conds = _find_first_latch(trial_res, [])
                 if first_latch is not None:
                     t_state: _SymState = first_latch["end_state"]
-                    t_cond = SymCond.from_dict(first_latch["back_cond"])
-                    if _eval_const_cond(t_cond) is None and t_state.sp == entry_state.sp:
-                        lifted_spec: tuple[str, str, SymVal, dict[str, Any]] | None = None
+                    is_uncond_back = first_latch["back_cond"] is None
+                    cand_conds: list[tuple[SymCond, bool]] = []  # (cond, tests_ev_not_cv)
+                    if not is_uncond_back:
+                        cand_conds.append((SymCond.from_dict(first_latch["back_cond"]), False))
+                    else:
+                        for ec in top_exit_conds:
+                            cand_conds.append((negate_cond(SymCond.from_dict(ec)), True))
+                    def _match_vec_size_bound(bv: SymVal) -> tuple[SymVal, SymVal, int] | None:
+                        if bv.kind != "tmp":
+                            return None
+                        all_s = entry_state.steps + t_state.steps
+                        sh_st = None
+                        for s_k in reversed(all_s):
+                            if s_k.get("id") == bv.a:
+                                sh_st = s_k
+                                break
+                        if sh_st is None or sh_st.get("op") != "tmp" or sh_st.get("binop") not in ("sar", "shr"):
+                            return None
+                        sh_rhs = SymVal.from_dict(sh_st["rhs"])
+                        if sh_rhs.kind != "const" or not (1 <= sh_rhs.a <= 8):
+                            return None
+                        sh_lhs = SymVal.from_dict(sh_st["lhs"])
+                        if sh_lhs.kind != "tmp":
+                            return None
+                        sub_st = None
+                        for s_k in reversed(all_s):
+                            if s_k.get("id") == sh_lhs.a:
+                                sub_st = s_k
+                                break
+                        if sub_st is None or sub_st.get("op") != "tmp" or sub_st.get("binop") != "sub":
+                            return None
+                        end_v = SymVal.from_dict(sub_st["lhs"])
+                        beg_v = SymVal.from_dict(sub_st["rhs"])
+                        if (
+                            end_v.kind in ("this_field", "arg", "global")
+                            and beg_v.kind in ("this_field", "arg", "global")
+                            and end_v != beg_v
+                        ):
+                            return (beg_v, end_v, 1 << sh_rhs.a)
+                        return None
+
+                    lifted_spec: tuple[str, str, SymVal, dict[str, Any]] | None = None
+                    for t_cond, tests_ev in cand_conds:
+                        if t_state.sp != entry_state.sp:
+                            continue
+                        is_const_cond = _eval_const_cond(t_cond) is not None
                         for cand_reg in ("esi", "edi", "ebx", "ebp", "eax", "ecx", "edx"):
                             ev = entry_state.regs[cand_reg]
                             cv = t_state.regs[cand_reg]
                             if ev == cv or not is_valid_value_for_emit(ev) or not is_valid_value_for_emit(cv):
                                 continue
+                            cmp_v = ev if tests_ev else cv
                             prod_st = None
                             if cv.kind == "tmp":
                                 for st_p in reversed(t_state.steps):
@@ -1742,30 +1913,41 @@ def _exec_path(
                                 # Handle constant-folded count-up step `ev = const 0`, `add r, step` -> `cv = const step`!
                                 if ev.kind == "const" and cv.kind == "const" and 0 <= ev.a <= 16:
                                     step_c = s32(cv.a - ev.a)
-                                    if step_c in (1, 2, 4, 8, 12, 16):
+                                    if step_c in (1, 2, 4, 8, 12, 16, 20, 24, 32, 48, 64):
                                         nk_c, nr_c = t_cond.kind, t_cond.rhs
-                                        if t_cond.lhs == cv:
+                                        if t_cond.lhs == cmp_v:
                                             pass
-                                        elif t_cond.rhs == cv:
+                                        elif t_cond.rhs == cmp_v:
                                             fm_c = {"ne": "ne", "eq": "eq", "ult": "ugt", "ule": "uge", "ugt": "ult", "uge": "ule", "slt": "sgt", "sle": "sge", "sgt": "slt", "sge": "sle"}
                                             nk_c = fm_c.get(t_cond.kind, "")
                                             nr_c = t_cond.lhs
                                         else:
                                             nk_c = ""
-                                        if nk_c in ("ult", "ule", "slt", "sle", "ne") and nr_c is not None and nr_c.kind in ("this_field", "arg", "global"):
-                                            lifted_spec = (cand_reg, "counted", ev, {"stride": step_c, "bound": nr_c, "dir": "up"})
-                                            break
+                                        if nk_c in ("ult", "ule", "slt", "sle", "ne") and nr_c is not None:
+                                            if nr_c.kind in ("this_field", "arg", "global"):
+                                                lifted_spec = (cand_reg, "counted", ev, {"stride": step_c, "bound": nr_c, "dir": "up"})
+                                                break
+                                            if nr_c.kind == "const" and ev.a < nr_c.a and 4 < ((nr_c.a - ev.a) // step_c) <= 16:
+                                                lifted_spec = (cand_reg, "counted", ev, {"stride": step_c, "bound": nr_c, "dir": "up"})
+                                                break
+                                            vec_b_c = _match_vec_size_bound(nr_c)
+                                            if vec_b_c is not None and step_c == 1:
+                                                beg_v, end_v, elem_sz = vec_b_c
+                                                lifted_spec = (cand_reg, "ptr_range", ev, {"stride": elem_sz, "bound": end_v, "ptr_origin": beg_v})
+                                                break
+                                continue
+                            if is_const_cond:
                                 continue
                             # Pattern 1: Linked-list chase `r = *(r + next_off); while (r != 0)` or sentinel `while (r != this + s_off)`
                             if prod_st["op"] == "ptr_read" and prod_st.get("idx") is None and SymVal.from_dict(prod_st["base"]) == ev:
                                 sent_off: int | None = None
                                 is_ll_cond = False
-                                if t_cond.kind == "is_nonzero" and t_cond.lhs == cv:
+                                if t_cond.kind == "is_nonzero" and t_cond.lhs == cmp_v:
                                     is_ll_cond = True
-                                elif t_cond.kind == "ne" and t_cond.lhs == cv and t_cond.rhs is not None and t_cond.rhs.kind == "this":
+                                elif t_cond.kind == "ne" and t_cond.lhs == cmp_v and t_cond.rhs is not None and t_cond.rhs.kind == "this":
                                     is_ll_cond = True
                                     sent_off = t_cond.rhs.a
-                                elif t_cond.kind == "ne" and t_cond.rhs == cv and t_cond.lhs.kind == "this":
+                                elif t_cond.kind == "ne" and t_cond.rhs == cmp_v and t_cond.lhs.kind == "this":
                                     is_ll_cond = True
                                     sent_off = t_cond.lhs.a
                                 if is_ll_cond:
@@ -1790,9 +1972,9 @@ def _exec_path(
                                     step = s32(prhs.a) if prod_st["binop"] == "add" else -s32(prhs.a)
                                     norm_kind = t_cond.kind
                                     norm_rhs = t_cond.rhs
-                                    if t_cond.lhs == cv:
+                                    if t_cond.lhs == cmp_v:
                                         pass
-                                    elif t_cond.rhs == cv:
+                                    elif t_cond.rhs == cmp_v:
                                         flip_map = {
                                             "ne": "ne", "eq": "eq",
                                             "ult": "ugt", "ule": "uge", "ugt": "ult", "uge": "ule",
@@ -1850,13 +2032,26 @@ def _exec_path(
                                         lifted_spec = (cand_reg, "ptr_range", ev, {"stride": step, "bound": norm_rhs, "ptr_origin": ev})
                                         break
                                     if (
-                                        step in (1, 2, 4, 8, 12, 16)
+                                        (-512 <= step <= -4 and (step % 4) == 0)
+                                        and ev.kind in ("this_field", "arg", "global")
+                                        and norm_kind in ("ne", "ugt", "uge", "sgt", "sge")
+                                        and norm_rhs is not None
+                                        and norm_rhs.kind in ("this_field", "arg", "global")
+                                        and norm_rhs != ev
+                                    ):
+                                        lifted_spec = (cand_reg, "ptr_range", ev, {"stride": -step, "bound": ev, "ptr_origin": norm_rhs})
+                                        break
+                                    if (
+                                        step in (1, 2, 4, 8, 12, 16, 20, 24, 32, 48, 64)
                                         and ev.kind == "const"
                                         and 0 <= ev.a <= 16
                                         and norm_kind in ("ult", "ule", "slt", "sle", "ne")
                                         and norm_rhs is not None
                                     ):
                                         if norm_rhs.kind in ("this_field", "arg", "global"):
+                                            lifted_spec = (cand_reg, "counted", ev, {"stride": step, "bound": norm_rhs, "dir": "up"})
+                                            break
+                                        if norm_rhs.kind == "const" and ev.a < norm_rhs.a and 4 < ((norm_rhs.a - ev.a) // step) <= 16:
                                             lifted_spec = (cand_reg, "counted", ev, {"stride": step, "bound": norm_rhs, "dir": "up"})
                                             break
                                         vec_b = _match_vec_size_bound(norm_rhs)
@@ -1870,6 +2065,7 @@ def _exec_path(
                                         and (
                                             (norm_kind == "is_nonzero")
                                             or (norm_kind in ("ne", "sgt", "sge") and norm_rhs == SymVal("const", 0))
+                                            or (t_cond.kind == "bit_zero" and t_cond.lhs == cmp_v and t_cond.mask == 0x80000000)
                                         )
                                     ):
                                         lifted_spec = (cand_reg, "counted", ev, {"stride": 1, "bound": ev, "dir": "down"})
@@ -1880,7 +2076,7 @@ def _exec_path(
                                         and (
                                             (norm_kind == "is_nonzero")
                                             or (norm_kind in ("ne", "sgt", "sge") and norm_rhs == SymVal("const", 0))
-                                            or (t_cond.kind == "bit_zero" and t_cond.lhs == cv and t_cond.mask == 0x80000000)
+                                            or (t_cond.kind == "bit_zero" and t_cond.lhs == cmp_v and t_cond.mask == 0x80000000)
                                         )
                                     ):
                                         for s_k in reversed(entry_state.steps):
@@ -1894,6 +2090,8 @@ def _exec_path(
                                         if lifted_spec is not None:
                                             break
                         if lifted_spec is not None:
+                            break
+                    if lifted_spec is not None:
                             ind_reg, lp_kind, init_val, lp_meta = lifted_spec
                             loop_id = entry_state.next_loop_id
                             loop_var = SymVal("loop_var", loop_id)
@@ -1901,42 +2099,112 @@ def _exec_path(
                             lstate.steps = []
                             lstate.next_loop_id = loop_id + 1
                             lstate.regs[ind_reg] = loop_var
+                            extra_ind_regs: list[tuple[str, int, SymVal]] = []
                             for r_mod in ("eax", "ecx", "edx", "ebx", "esi", "edi", "ebp"):
-                                if r_mod != ind_reg and t_state.regs[r_mod] != entry_state.regs[r_mod]:
+                                if r_mod == ind_reg or t_state.regs[r_mod] == entry_state.regs[r_mod]:
+                                    continue
+                                ev2 = entry_state.regs[r_mod]
+                                cv2 = t_state.regs[r_mod]
+                                is_sec_ind = False
+                                if is_valid_value_for_emit(ev2) and is_valid_value_for_emit(cv2) and ev2.kind != "const":
+                                    if cv2.kind == "tmp":
+                                        for st_p2 in reversed(t_state.steps):
+                                            if st_p2.get("id") == cv2.a:
+                                                if st_p2.get("op") == "tmp" and st_p2.get("binop") in ("add", "sub"):
+                                                    if SymVal.from_dict(st_p2["lhs"]) == ev2:
+                                                        is_sec_ind = True
+                                                break
+                                if is_sec_ind and len(extra_ind_regs) < 2:
+                                    lid2 = lstate.next_loop_id
+                                    lstate.next_loop_id += 1
+                                    lstate.regs[r_mod] = SymVal("loop_var", lid2)
+                                    extra_ind_regs.append((r_mod, lid2, ev2))
+                                    if ev2.kind in ("this_field", "arg", "global"):
+                                        p2_info = entry_state.resolve_ptr_origin(ev2)
+                                        if p2_info is not None and p2_info[2] == 0:
+                                            lstate.loop_ptr_origins[lid2] = p2_info[1]
+                                else:
                                     lstate.regs[r_mod] = VAL_UNKNOWN
                                     lstate.reg8_lo.pop(r_mod, None)
                                     lstate.reg16_lo.pop(r_mod, None)
+                            for sk in set(lstate.stack.keys()) | set(t_state.stack.keys()):
+                                if t_state.stack.get(sk) != entry_state.stack.get(sk):
+                                    lstate.stack[sk] = VAL_UNKNOWN
+                                    lstate.dirty_stack_slots.add(sk)
+                            for ssk in set(lstate.stack_sub.keys()) | set(t_state.stack_sub.keys()):
+                                if t_state.stack_sub.get(ssk) != entry_state.stack_sub.get(ssk):
+                                    lstate.stack_sub.pop(ssk, None)
+                            for tk in set(lstate.this_mem.keys()) | set(t_state.this_mem.keys()):
+                                if t_state.this_mem.get(tk) != entry_state.this_mem.get(tk):
+                                    lstate.this_mem.pop(tk, None)
+                            for gk in set(lstate.global_mem.keys()) | set(t_state.global_mem.keys()):
+                                if t_state.global_mem.get(gk) != entry_state.global_mem.get(gk):
+                                    lstate.global_mem.pop(gk, None)
                             if lp_kind in ("linked_list", "ptr_range") and "ptr_origin" in lp_meta and init_val.kind != "const":
                                 lstate.loop_ptr_origins[loop_id] = lp_meta["ptr_origin"]
                             body_res = _exec_path(
                                 insns, addr_to_idx, idx, lstate,
                                 tstart, tend, func_va, writable_ranges, readable_ranges,
-                                min(branch_budget, 4), nodes_budget,
-                                back_edges=back_edges, stop_at_idx=latch_idx, in_loop=True,
+                                min(branch_budget, 8), nodes_budget,
+                                back_edges=back_edges, stop_at_idx=latch_idx, in_loop=True, loop_depth=loop_depth + 1,
                             )
                             if body_res is not None:
                                 latch_states: list[_SymState] = []
+                                break_states: list[_SymState] = []
+                                early_exits: list[dict[str, Any]] = []
+                                ind_reg_set = {ind_reg} | {r2 for r2, _, _ in extra_ind_regs}
 
                                 def _finalize_loop_body(node: dict[str, Any]) -> dict[str, Any] | None:
-                                    if node["kind"] == "loop_latch":
+                                    nk = node["kind"]
+                                    if nk == "loop_latch":
                                         es: _SymState = node["end_state"]
                                         if es.sp != entry_state.sp or es.unconsumed_derefs:
                                             return None
                                         nv = es.regs[ind_reg]
-                                        if not is_valid_value_for_emit(nv):
+                                        if not is_valid_value_for_emit(nv) or nv == loop_var or nv.kind == "const":
                                             return None
+                                        extra_nv: list[list[Any]] = []
+                                        for r2, lid2, _ in extra_ind_regs:
+                                            nv2 = es.regs[r2]
+                                            if not is_valid_value_for_emit(nv2):
+                                                return None
+                                            extra_nv.append([lid2, nv2.to_dict()])
                                         for r_cs in CALLEE_SAVED_REGS:
-                                            if r_cs != ind_reg and es.regs[r_cs] != entry_state.regs[r_cs]:
+                                            if r_cs not in ind_reg_set and es.regs[r_cs] != entry_state.regs[r_cs]:
                                                 if entry_state.regs[r_cs] != SymVal("saved", s=r_cs):
                                                     return None
                                         latch_states.append(es)
-                                        return {
+                                        latch_d: dict[str, Any] = {
                                             "kind": "loop_latch",
                                             "steps": node["steps"],
                                             "next_val": nv.to_dict(),
                                             "back_cond": node["back_cond"],
                                         }
-                                    if node["kind"] == "loop_branch":
+                                        if extra_nv:
+                                            latch_d["extra_next_vals"] = extra_nv
+                                        return latch_d
+                                    if nk == "loop_break":
+                                        es = node["end_state"]
+                                        if es.sp != entry_state.sp or es.unconsumed_derefs:
+                                            return None
+                                        for r_cs in CALLEE_SAVED_REGS:
+                                            if r_cs not in ind_reg_set and es.regs[r_cs] != entry_state.regs[r_cs]:
+                                                if entry_state.regs[r_cs] != SymVal("saved", s=r_cs):
+                                                    return None
+                                        break_states.append(es)
+                                        return {
+                                            "kind": "loop_break",
+                                            "steps": node["steps"],
+                                        }
+                                    if nk == "loop_early_exit":
+                                        eir = node["ir"]
+                                        early_exits.append(eir)
+                                        return {
+                                            "kind": "loop_early_exit",
+                                            "steps": node.get("steps", []),
+                                            "ir": _ir_to_jsonable(eir),
+                                        }
+                                    if nk == "loop_branch":
                                         tk = _finalize_loop_body(node["taken"])
                                         fl = _finalize_loop_body(node["fall"])
                                         if tk is None or fl is None:
@@ -1951,6 +2219,10 @@ def _exec_path(
                                     return None
 
                                 clean_body = _finalize_loop_body(body_res)
+                                if clean_body is not None and latch_states:
+                                    # If unconditional back-edge (`back_cond is None`), require at least one break/early_exit so loop terminates
+                                    if is_uncond_back and not (break_states or early_exits):
+                                        clean_body = None
                                 if clean_body is not None and latch_states:
                                     if lp_kind == "linked_list":
                                         all_noffs: set[int] = {int(lp_meta["next_off"])}
@@ -1970,6 +2242,7 @@ def _exec_path(
                                         if not ll_valid:
                                             continue
                                         lp_meta["next_offs"] = sorted(all_noffs)
+                                    exit_states = latch_states + break_states
                                     meta_json: dict[str, Any] = {}
                                     for mk, mv in lp_meta.items():
                                         meta_json[mk] = mv.to_dict() if isinstance(mv, SymVal) else mv
@@ -1981,29 +2254,61 @@ def _exec_path(
                                         "body": clean_body,
                                         "meta": meta_json,
                                     }
+                                    if extra_ind_regs:
+                                        loop_step["extra_vars"] = [[lid2, ev2.to_dict()] for _, lid2, ev2 in extra_ind_regs]
                                     post = entry_state.clone()
                                     post.steps.append(loop_step)
-                                    post.next_loop_id = loop_id + 1
-                                    post.next_tmp_id = max(es.next_tmp_id for es in latch_states)
-                                    post.next_snap_id = max(es.next_snap_id for es in latch_states)
-                                    post.call_count = max(es.call_count for es in latch_states)
-                                    post.max_arg_index = max([post.max_arg_index] + [es.max_arg_index for es in latch_states])
-                                    post.used_this = post.used_this or any(es.used_this for es in latch_states)
-                                    post.mutates_this = post.mutates_this or any(es.mutates_this for es in latch_states)
-                                    post.has_xadd = post.has_xadd or any(es.has_xadd for es in latch_states)
-                                    post.has_sse_float = post.has_sse_float or any(es.has_sse_float for es in latch_states)
-                                    post.has_seh = post.has_seh or any(es.has_seh for es in latch_states)
+                                    post.next_loop_id = lstate.next_loop_id
+                                    post.next_tmp_id = max(es.next_tmp_id for es in exit_states)
+                                    post.next_snap_id = max(es.next_snap_id for es in exit_states)
+                                    post.call_count = max(
+                                        [es.call_count for es in exit_states]
+                                        + [int(ee["call_count"]) for ee in early_exits]
+                                    )
+                                    post.max_arg_index = max(
+                                        [post.max_arg_index]
+                                        + [es.max_arg_index for es in exit_states]
+                                        + [int(ee["max_arg_index"]) for ee in early_exits]
+                                    )
+                                    post.used_this = post.used_this or any(es.used_this for es in exit_states) or any(ee["used_this"] for ee in early_exits)
+                                    post.mutates_this = post.mutates_this or any(es.mutates_this for es in exit_states) or any(ee["mutates_this"] for ee in early_exits)
+                                    post.has_xadd = post.has_xadd or any(es.has_xadd for es in exit_states) or any(ee["has_xadd"] for ee in early_exits)
+                                    post.has_sse_float = post.has_sse_float or any(es.has_sse_float for es in exit_states) or any(ee["has_sse_float"] for ee in early_exits)
+                                    post.has_seh = post.has_seh or any(es.has_seh for es in exit_states) or any(ee["has_seh"] for ee in early_exits)
                                     post.has_structured_loop = True
-                                    for es in latch_states:
+                                    for es in exit_states:
                                         post.globals_read |= es.globals_read
+                                    for ee in early_exits:
+                                        post.globals_read |= set(ee.get("globals_read", ()))
                                     post.regs[ind_reg] = loop_var
+                                    for r2, lid2, _ in extra_ind_regs:
+                                        post.regs[r2] = SymVal("loop_var", lid2)
                                     for r_scr in ("eax", "ecx", "edx", "ebx", "esi", "edi", "ebp"):
-                                        if r_scr != ind_reg and any(es.regs[r_scr] != entry_state.regs[r_scr] for es in latch_states):
+                                        if r_scr not in ind_reg_set and any(es.regs[r_scr] != entry_state.regs[r_scr] for es in exit_states):
                                             post.regs[r_scr] = VAL_UNKNOWN
                                             post.reg8_lo.pop(r_scr, None)
                                             post.reg16_lo.pop(r_scr, None)
                                             if r_scr == "eax":
                                                 post.eax_width = 0
+                                    for sk in set(post.stack.keys()) | set().union(*(es.stack.keys() for es in exit_states)):
+                                        if any(es.stack.get(sk) != entry_state.stack.get(sk) for es in exit_states):
+                                            post.stack[sk] = VAL_UNKNOWN
+                                            post.dirty_stack_slots.add(sk)
+                                    for ssk in set(post.stack_sub.keys()) | set().union(*(es.stack_sub.keys() for es in exit_states)):
+                                        if any(es.stack_sub.get(ssk) != entry_state.stack_sub.get(ssk) for es in exit_states):
+                                            post.stack_sub.pop(ssk, None)
+                                    for tk in set(post.this_mem.keys()) | set().union(*(es.this_mem.keys() for es in exit_states)):
+                                        if any(es.this_mem.get(tk) != entry_state.this_mem.get(tk) for es in exit_states):
+                                            post.this_mem.pop(tk, None)
+                                    for gk in set(post.global_mem.keys()) | set().union(*(es.global_mem.keys() for es in exit_states)):
+                                        if any(es.global_mem.get(gk) != entry_state.global_mem.get(gk) for es in exit_states):
+                                            post.global_mem.pop(gk, None)
+                                    for xk in set(post.xmm.keys()) | set().union(*(es.xmm.keys() for es in exit_states)):
+                                        if any(es.xmm.get(xk) != entry_state.xmm.get(xk) for es in exit_states):
+                                            post.xmm.pop(xk, None)
+                                    for xvk in set(post.xmm_vec.keys()) | set().union(*(es.xmm_vec.keys() for es in exit_states)):
+                                        if any(es.xmm_vec.get(xvk) != entry_state.xmm_vec.get(xvk) for es in exit_states):
+                                            post.xmm_vec.pop(xvk, None)
                                     post.flags = None
                                     post.flags_res = None
                                     post.cf_cond = None
@@ -2014,6 +2319,9 @@ def _exec_path(
         ins = insns[idx]
         mnem = ins.mnemonic
         ops = ins.operands
+        if switch_tables and any(sp_va == ins.address for _, _, sp_va in switch_tables.values()):
+            idx += 1
+            continue
 
         # --- Terminator: ret / retn ---
         if mnem in ("ret", "retn"):
@@ -2048,6 +2356,7 @@ def _exec_path(
                 "has_seh": state.has_seh,
                 "unrolled_loops": state.unrolled_loops,
                 "has_structured_loop": state.has_structured_loop,
+                "has_switch": state.has_switch,
                 "max_arg_index": max(state.max_arg_index, (ret_imm // 4) - 1),
                 "call_count": state.call_count,
                 "globals_read": sorted(state.globals_read),
@@ -2057,10 +2366,101 @@ def _exec_path(
         if mnem == "jmp":
             if len(ops) != 1:
                 return None
+            if ops[0].type != X86_OP_IMM and switch_tables and ins.address in switch_tables:
+                if stop_at_idx is not None:
+                    return None
+                idx_rname, sw_targets, _ = switch_tables[ins.address]
+                idx_val = state.regs[idx_rname]
+                if idx_val.kind in ("deref1", "deref2"):
+                    idx_val = state.materialize_val(idx_val, reg_hint=idx_rname)
+                if idx_val.kind == "const":
+                    if 0 <= idx_val.a < len(sw_targets) and sw_targets[idx_val.a] in addr_to_idx:
+                        idx = addr_to_idx[sw_targets[idx_val.a]]
+                        continue
+                    return None
+                if not is_valid_value_for_emit(idx_val) or branch_budget <= 0:
+                    return None
+                if any(t not in addr_to_idx or addr_to_idx[t] <= idx for t in sw_targets):
+                    return None
+                if idx_val.kind in ("this", "this_field"):
+                    state.used_this = True
+                prefix_steps = list(state.steps)
+                case_irs: dict[int, dict[str, Any]] = {}
+                for u_va in dict.fromkeys(sw_targets):
+                    c_st = state.clone()
+                    c_st.steps = []
+                    c_st.has_switch = True
+                    c_ir = _exec_path(
+                        insns, addr_to_idx, addr_to_idx[u_va], c_st,
+                        tstart, tend, func_va, writable_ranges, readable_ranges,
+                        max(branch_budget - 1, 2), nodes_budget,
+                        back_edges=back_edges, stop_at_idx=None, in_loop=False, loop_depth=0,
+                        switch_tables=switch_tables,
+                    )
+                    if c_ir is None:
+                        return None
+                    case_irs[u_va] = c_ir
+                ref_cleanup = case_irs[sw_targets[0]]["ret_cleanup"]
+                if any(c_ir["ret_cleanup"] != ref_cleanup for c_ir in case_irs.values()):
+                    return None
+                cur_node = case_irs[sw_targets[-1]]
+                for k_c in range(len(sw_targets) - 2, -1, -1):
+                    tk_ir = case_irs[sw_targets[k_c]]
+                    c_cond = SymCond("eq", idx_val, 0, SymVal("const", k_c))
+                    cur_node = {
+                        "kind": "branch_end",
+                        "prefix_steps": prefix_steps if k_c == 0 else [],
+                        "cond": c_cond.to_dict(),
+                        "taken": tk_ir,
+                        "fall": cur_node,
+                        "ret_cleanup": ref_cleanup,
+                        "used_this": tk_ir["used_this"] or cur_node["used_this"],
+                        "mutates_this": tk_ir["mutates_this"] or cur_node["mutates_this"],
+                        "has_xadd": tk_ir.get("has_xadd", False) or cur_node.get("has_xadd", False),
+                        "has_sse_float": tk_ir.get("has_sse_float", False) or cur_node.get("has_sse_float", False),
+                        "has_seh": tk_ir.get("has_seh", False) or cur_node.get("has_seh", False),
+                        "unrolled_loops": max(tk_ir.get("unrolled_loops", 0), cur_node.get("unrolled_loops", 0)),
+                        "has_structured_loop": tk_ir.get("has_structured_loop", False) or cur_node.get("has_structured_loop", False),
+                        "has_switch": True,
+                        "max_arg_index": max(tk_ir["max_arg_index"], cur_node["max_arg_index"]),
+                        "call_count": max(tk_ir["call_count"], cur_node["call_count"]),
+                        "globals_read": sorted(set(tk_ir["globals_read"]) | set(cur_node["globals_read"])),
+                    }
+                return cur_node
             if ops[0].type == X86_OP_IMM:
                 tgt = ops[0].imm
                 if tgt in addr_to_idx:
                     tgt_idx = addr_to_idx[tgt]
+                    if stop_at_idx is not None:
+                        if idx == stop_at_idx and tgt_idx <= idx:
+                            return {
+                                "kind": "loop_latch",
+                                "steps": state.steps,
+                                "back_cond": None,
+                                "end_state": state,
+                            }
+                        if tgt_idx == stop_at_idx + 1:
+                            return {
+                                "kind": "loop_break",
+                                "steps": state.steps,
+                                "end_state": state,
+                            }
+                        if tgt_idx > stop_at_idx + 1:
+                            early_st = state.clone()
+                            early_st.steps = []
+                            early_ir = _exec_path(
+                                insns, addr_to_idx, tgt_idx, early_st,
+                                tstart, tend, func_va, writable_ranges, readable_ranges,
+                                branch_budget, nodes_budget,
+                                back_edges=back_edges, stop_at_idx=None, in_loop=False,
+                            )
+                            if early_ir is None:
+                                return None
+                            return {
+                                "kind": "loop_early_exit",
+                                "steps": state.steps,
+                                "ir": early_ir,
+                            }
                     if tgt_idx > idx:
                         idx = tgt_idx
                         continue
@@ -2216,7 +2616,78 @@ def _exec_path(
                     "end_state": state,
                 }
             if stop_at_idx is not None and tgt_idx > stop_at_idx:
-                return None
+                const_dir = _eval_const_cond(cond)
+                if const_dir is False:
+                    idx += 1
+                    continue
+                if const_dir is True:
+                    if tgt_idx == stop_at_idx + 1:
+                        return {
+                            "kind": "loop_break",
+                            "steps": state.steps,
+                            "end_state": state,
+                        }
+                    early_st = state.clone()
+                    early_st.steps = []
+                    early_ir = _exec_path(
+                        insns, addr_to_idx, tgt_idx, early_st,
+                        tstart, tend, func_va, writable_ranges, readable_ranges,
+                        branch_budget, nodes_budget,
+                        back_edges=back_edges, stop_at_idx=None, in_loop=False,
+                    )
+                    if early_ir is None:
+                        return None
+                    return {
+                        "kind": "loop_early_exit",
+                        "steps": state.steps,
+                        "ir": early_ir,
+                    }
+                if branch_budget <= 0:
+                    return None
+                if cond.lhs.kind in ("this", "this_field"):
+                    state.used_this = True
+                if cond.rhs is not None and cond.rhs.kind in ("this", "this_field"):
+                    state.used_this = True
+                prefix_steps = list(state.steps)
+                taken_state = state.clone()
+                taken_state.steps = []
+                fall_state = state.clone()
+                fall_state.steps = []
+                if tgt_idx == stop_at_idx + 1:
+                    taken_res = {
+                        "kind": "loop_break",
+                        "steps": [],
+                        "end_state": taken_state,
+                    }
+                else:
+                    early_ir = _exec_path(
+                        insns, addr_to_idx, tgt_idx, taken_state,
+                        tstart, tend, func_va, writable_ranges, readable_ranges,
+                        branch_budget - 1, nodes_budget,
+                        back_edges=back_edges, stop_at_idx=None, in_loop=False,
+                    )
+                    if early_ir is None:
+                        return None
+                    taken_res = {
+                        "kind": "loop_early_exit",
+                        "steps": [],
+                        "ir": early_ir,
+                    }
+                fall_res = _exec_path(
+                    insns, addr_to_idx, idx + 1, fall_state,
+                    tstart, tend, func_va, writable_ranges, readable_ranges,
+                    branch_budget - 1, nodes_budget,
+                    back_edges=back_edges, stop_at_idx=stop_at_idx, in_loop=True, loop_depth=loop_depth,
+                )
+                if fall_res is None:
+                    return None
+                return {
+                    "kind": "loop_branch",
+                    "prefix_steps": prefix_steps,
+                    "cond": cond.to_dict(),
+                    "taken": taken_res,
+                    "fall": fall_res,
+                }
             const_dir = _eval_const_cond(cond)
             if const_dir is not None:
                 if const_dir:
@@ -2244,12 +2715,12 @@ def _exec_path(
             taken_res = _exec_path(
                 insns, addr_to_idx, addr_to_idx[tgt], taken_state,
                 tstart, tend, func_va, writable_ranges, readable_ranges, branch_budget - 1, nodes_budget,
-                back_edges=back_edges, stop_at_idx=stop_at_idx, in_loop=in_loop,
+                back_edges=back_edges, stop_at_idx=stop_at_idx, in_loop=in_loop, loop_depth=loop_depth, switch_tables=switch_tables,
             )
             fall_res = _exec_path(
                 insns, addr_to_idx, idx + 1, fall_state,
                 tstart, tend, func_va, writable_ranges, readable_ranges, branch_budget - 1, nodes_budget,
-                back_edges=back_edges, stop_at_idx=stop_at_idx, in_loop=in_loop,
+                back_edges=back_edges, stop_at_idx=stop_at_idx, in_loop=in_loop, loop_depth=loop_depth, switch_tables=switch_tables,
             )
             if taken_res is None or fall_res is None:
                 return None
@@ -2302,6 +2773,7 @@ def _exec_path(
                 "has_seh": state.has_seh or taken_res.get("has_seh", False) or fall_res.get("has_seh", False),
                 "unrolled_loops": state.unrolled_loops + max(taken_res.get("unrolled_loops", 0), fall_res.get("unrolled_loops", 0)),
                 "has_structured_loop": state.has_structured_loop or taken_res.get("has_structured_loop", False) or fall_res.get("has_structured_loop", False),
+                "has_switch": state.has_switch or taken_res.get("has_switch", False) or fall_res.get("has_switch", False),
                 "max_arg_index": max(state.max_arg_index, taken_res["max_arg_index"], fall_res["max_arg_index"]),
                 "call_count": max(taken_res["call_count"], fall_res["call_count"]),
                 "globals_read": sorted(
@@ -2330,6 +2802,67 @@ def _exec_path(
                 if av.kind in ("this", "this_field"):
                     state.used_this = True
                 args.append(av)
+            if ops[0].type != X86_OP_IMM and switch_tables and ins.address in switch_tables:
+                if stop_at_idx is not None:
+                    return None
+                idx_rname, sw_targets, _ = switch_tables[ins.address]
+                idx_val = state.regs[idx_rname]
+                if idx_val.kind in ("deref1", "deref2"):
+                    idx_val = state.materialize_val(idx_val, reg_hint=idx_rname)
+                if idx_val.kind == "const":
+                    if 0 <= idx_val.a < len(sw_targets) and sw_targets[idx_val.a] in addr_to_idx:
+                        idx = addr_to_idx[sw_targets[idx_val.a]]
+                        continue
+                    return None
+                if not is_valid_value_for_emit(idx_val) or branch_budget <= 0:
+                    return None
+                if any(t not in addr_to_idx or addr_to_idx[t] <= idx for t in sw_targets):
+                    return None
+                if idx_val.kind in ("this", "this_field"):
+                    state.used_this = True
+                prefix_steps = list(state.steps)
+                case_irs: dict[int, dict[str, Any]] = {}
+                for u_va in dict.fromkeys(sw_targets):
+                    c_st = state.clone()
+                    c_st.steps = []
+                    c_st.has_switch = True
+                    c_ir = _exec_path(
+                        insns, addr_to_idx, addr_to_idx[u_va], c_st,
+                        tstart, tend, func_va, writable_ranges, readable_ranges,
+                        max(branch_budget - 1, 2), nodes_budget,
+                        back_edges=back_edges, stop_at_idx=None, in_loop=False, loop_depth=0,
+                        switch_tables=switch_tables,
+                    )
+                    if c_ir is None:
+                        return None
+                    case_irs[u_va] = c_ir
+                ref_cleanup = case_irs[sw_targets[0]]["ret_cleanup"]
+                if any(c_ir["ret_cleanup"] != ref_cleanup for c_ir in case_irs.values()):
+                    return None
+                cur_node = case_irs[sw_targets[-1]]
+                for k_c in range(len(sw_targets) - 2, -1, -1):
+                    tk_ir = case_irs[sw_targets[k_c]]
+                    c_cond = SymCond("eq", idx_val, 0, SymVal("const", k_c))
+                    cur_node = {
+                        "kind": "branch_end",
+                        "prefix_steps": prefix_steps if k_c == 0 else [],
+                        "cond": c_cond.to_dict(),
+                        "taken": tk_ir,
+                        "fall": cur_node,
+                        "ret_cleanup": ref_cleanup,
+                        "used_this": tk_ir["used_this"] or cur_node["used_this"],
+                        "mutates_this": tk_ir["mutates_this"] or cur_node["mutates_this"],
+                        "has_xadd": tk_ir.get("has_xadd", False) or cur_node.get("has_xadd", False),
+                        "has_sse_float": tk_ir.get("has_sse_float", False) or cur_node.get("has_sse_float", False),
+                        "has_seh": tk_ir.get("has_seh", False) or cur_node.get("has_seh", False),
+                        "unrolled_loops": max(tk_ir.get("unrolled_loops", 0), cur_node.get("unrolled_loops", 0)),
+                        "has_structured_loop": tk_ir.get("has_structured_loop", False) or cur_node.get("has_structured_loop", False),
+                        "has_switch": True,
+                        "max_arg_index": max(tk_ir["max_arg_index"], cur_node["max_arg_index"]),
+                        "call_count": max(tk_ir["call_count"], cur_node["call_count"]),
+                        "globals_read": sorted(set(tk_ir["globals_read"]) | set(cur_node["globals_read"])),
+                    }
+                return cur_node
             if ops[0].type == X86_OP_IMM:
                 if state.regs["ecx"].kind in ("deref1", "deref2"):
                     state.materialize_val(state.regs["ecx"], reg_hint="ecx")
@@ -2803,6 +3336,28 @@ def _exec_path(
                         state.cf_cond = None
                         idx += 1
                         continue
+                    if loc[0] == "stack" and dst.size == 4 and (loc[1] % 4) == 0:
+                        if loc[1] > 0:
+                            state.mutated_arg_slots = True
+                        cur = state.read_stack(loc[1])
+                        if cur is None or not is_valid_value_for_emit(cur):
+                            return None
+                        res = state.emit_tmp(base_mnem, cur, rhs)
+                        if not is_valid_value_for_emit(res):
+                            return None
+                        state.stack[loc[1]] = res
+                        state.dirty_stack_slots.add(loc[1])
+                        state.local_sp_floor = min(state.local_sp_floor, loc[1])
+                        if base_mnem == "sub":
+                            state.flags = ("cmp", cur, rhs)
+                            state.flags_res = res
+                            state.cf_cond = SymCond("ult", cur, 0, rhs)
+                        else:
+                            state.flags = ("zero", res, SymVal("const", 0))
+                            state.flags_res = None
+                            state.cf_cond = None
+                        idx += 1
+                        continue
                     return None
                 if dst.mem.index == X86_REG_INVALID and dst.mem.base in REG32_NAME and dst.mem.base != X86_REG_ESP:
                     base_val = state.regs[REG32_NAME[dst.mem.base]]
@@ -2926,6 +3481,28 @@ def _exec_path(
                             return None
                         state.flags = ("zero", res, SymVal("const", 0))
                         state.cf_cond = None
+                        idx += 1
+                        continue
+                    if loc[0] == "stack" and dst.size == 4 and (loc[1] % 4) == 0:
+                        if loc[1] > 0:
+                            state.mutated_arg_slots = True
+                        cur = state.read_stack(loc[1])
+                        if cur is None or not is_valid_value_for_emit(cur):
+                            return None
+                        res = state.emit_tmp(base_mnem, cur, rhs)
+                        if not is_valid_value_for_emit(res):
+                            return None
+                        state.stack[loc[1]] = res
+                        state.dirty_stack_slots.add(loc[1])
+                        state.local_sp_floor = min(state.local_sp_floor, loc[1])
+                        if base_mnem == "sub":
+                            state.flags = ("cmp", cur, rhs)
+                            state.flags_res = res
+                            state.cf_cond = SymCond("ult", cur, 0, rhs)
+                        else:
+                            state.flags = ("zero", res, SymVal("const", 0))
+                            state.flags_res = None
+                            state.cf_cond = None
                         idx += 1
                         continue
                     return None
@@ -3083,6 +3660,19 @@ def _exec_path(
                                 state.flags = ("zero", res, SymVal("const", 0))
                                 idx += 1
                                 continue
+                    elif loc[0] == "stack" and dst.size == 4 and (loc[1] % 4) == 0:
+                        if loc[1] > 0:
+                            state.mutated_arg_slots = True
+                        cur = state.read_stack(loc[1])
+                        if cur is not None and is_valid_value_for_emit(cur):
+                            res = state.emit_tmp(binop, cur, SymVal("const", 1))
+                            if is_valid_value_for_emit(res):
+                                state.stack[loc[1]] = res
+                                state.dirty_stack_slots.add(loc[1])
+                                state.local_sp_floor = min(state.local_sp_floor, loc[1])
+                                state.flags = ("zero", res, SymVal("const", 0))
+                                idx += 1
+                                continue
                 elif dst.mem.index == X86_REG_INVALID and dst.mem.base in REG32_NAME and dst.mem.base != X86_REG_ESP:
                     base_val = state.regs[REG32_NAME[dst.mem.base]]
                     ptr_info = state.resolve_ptr_origin(base_val)
@@ -3117,9 +3707,22 @@ def _exec_path(
                 state.cf_cond = None
                 idx += 1
                 continue
+            if (
+                dst.type == X86_OP_REG
+                and src.type == X86_OP_REG
+                and dst.reg == src.reg
+                and dst.reg in REG8_PARENT
+                and state.cf_cond is not None
+            ):
+                pname = REG8_PARENT[dst.reg]
+                cf_bit = state.emit_cond_tmp(state.cf_cond)
+                res8 = state.emit_tmp("and", state.emit_tmp("neg", cf_bit), SymVal("const", 0xFF))
+                if state.write_reg8(pname, res8):
+                    state.flags = ("zero", res8, SymVal("const", 0))
+                    state.cf_cond = None
+                    idx += 1
+                    continue
             return None
-
-        # --- cwde (sign-extend AX into EAX) ---
         if mnem == "cwde" and len(ops) == 0:
             ax_v = state.regs["eax"]
             if not is_valid_value_for_emit(ax_v) and "eax" in state.reg16_lo:
@@ -3701,6 +4304,14 @@ def _exec_path(
             st_i = 1
             if len(ops) == 1 and ops[0].type == X86_OP_REG and ops[0].reg in ST_REG_INDEX:
                 st_i = ST_REG_INDEX[ops[0].reg]
+            elif (
+                len(ops) == 2
+                and ops[0].type == X86_OP_REG
+                and ops[1].type == X86_OP_REG
+                and ops[0].reg == X86_REG_ST0
+                and ops[1].reg in ST_REG_INDEX
+            ):
+                st_i = ST_REG_INDEX[ops[1].reg]
             elif len(ops) != 0:
                 return None
             if st_i >= len(state.fpu_stack) or len(state.fpu_stack) < 2:
@@ -3974,44 +4585,120 @@ def _exec_path(
                             continue
             return None
 
-        if mnem == "rep movsd":
-            cnt_v = state.regs["ecx"]
+        if mnem in ("rep movsd", "rep movsb", "movsd", "movsb") and (mnem.startswith("rep ") or len(ops) == 0 or (len(ops) == 2 and ops[0].type == X86_OP_MEM and ops[1].type == X86_OP_MEM)):
+            is_rep = mnem.startswith("rep ")
+            unit = 4 if mnem.endswith("d") else 1
+            cnt_v = state.regs["ecx"] if is_rep else SymVal("const", 1)
             src_v = state.regs["esi"]
             dst_v = state.regs["edi"]
-            if cnt_v.kind == "const" and 0 <= cnt_v.a <= 32:
+            max_n = 64 if unit == 4 else 64
+            if cnt_v.kind == "const" and 0 <= cnt_v.a <= max_n:
                 n = cnt_v.a
-                src_ptr = state.resolve_ptr_origin(src_v) if src_v.kind != "this" else None
-                dst_ptr = state.resolve_ptr_origin(dst_v) if dst_v.kind != "this" else None
+                src_ptr = state.resolve_ptr_origin(src_v) if src_v.kind not in ("this", "sp_ref", "const") else None
+                dst_ptr = state.resolve_ptr_origin(dst_v) if dst_v.kind not in ("this", "sp_ref", "const") else None
                 ok_copy = True
                 for k in range(n):
+                    off_k = unit * k
                     if src_v.kind == "this":
-                        w = state.read_this_sub(src_v.a + 4 * k, 4)
+                        w = state.read_this_sub(src_v.a + off_k, unit)
+                    elif src_v.kind == "sp_ref" and unit == 4 and ((src_v.a + off_k) % 4) == 0:
+                        w = state.read_stack(src_v.a + off_k)
+                    elif src_v.kind == "const" and _is_in_ranges(u32(src_v.a + off_k), readable_ranges):
+                        w = state.read_global_sub(u32(src_v.a + off_k), unit)
                     elif src_ptr is not None:
-                        w = state.read_ptr_sub(src_ptr[0], src_ptr[1], src_ptr[2] + 4 * k, 4)
+                        w = state.read_ptr_sub(src_ptr[0], src_ptr[1], src_ptr[2] + off_k, unit)
                     else:
                         w = None
-                    if w is None:
+                    if w is None or not is_valid_value_for_emit(w):
                         ok_copy = False
                         break
                     if dst_v.kind == "this":
-                        ok_w = state.write_this_sub(dst_v.a + 4 * k, 4, w)
+                        ok_w = state.write_this_sub(dst_v.a + off_k, unit, w)
+                    elif dst_v.kind == "sp_ref" and unit == 4 and ((dst_v.a + off_k) % 4) == 0:
+                        if dst_v.a + off_k > 0:
+                            state.mutated_arg_slots = True
+                        state.stack[dst_v.a + off_k] = w
+                        state.dirty_stack_slots.add(dst_v.a + off_k)
+                        state.local_sp_floor = min(state.local_sp_floor, dst_v.a + off_k)
+                        ok_w = True
+                    elif dst_v.kind == "const" and _is_in_ranges(u32(dst_v.a + off_k), writable_ranges):
+                        ok_w = state.write_global_sub(u32(dst_v.a + off_k), unit, w)
                     elif dst_ptr is not None:
-                        ok_w = state.write_ptr_sub(dst_ptr[0], dst_ptr[1], dst_ptr[2] + 4 * k, 4, w)
+                        ok_w = state.write_ptr_sub(dst_ptr[0], dst_ptr[1], dst_ptr[2] + off_k, unit, w)
                     else:
                         ok_w = False
                     if not ok_w:
                         ok_copy = False
                         break
                 if ok_copy:
+                    tot_b = unit * n
                     if src_v.kind == "this":
-                        state.set_reg("esi", SymVal("this", src_v.a + 4 * n))
+                        state.set_reg("esi", SymVal("this", src_v.a + tot_b))
+                    elif src_v.kind == "sp_ref":
+                        state.set_reg("esi", SymVal("sp_ref", src_v.a + tot_b))
+                    elif src_v.kind == "const":
+                        state.set_reg("esi", SymVal("const", u32(src_v.a + tot_b)))
                     else:
-                        state.set_reg("esi", state.emit_tmp("add", src_v, SymVal("const", 4 * n)))
+                        state.set_reg("esi", state.emit_tmp("add", src_v, SymVal("const", tot_b)))
                     if dst_v.kind == "this":
-                        state.set_reg("edi", SymVal("this", dst_v.a + 4 * n))
+                        state.set_reg("edi", SymVal("this", dst_v.a + tot_b))
+                    elif dst_v.kind == "sp_ref":
+                        state.set_reg("edi", SymVal("sp_ref", dst_v.a + tot_b))
+                    elif dst_v.kind == "const":
+                        state.set_reg("edi", SymVal("const", u32(dst_v.a + tot_b)))
                     else:
-                        state.set_reg("edi", state.emit_tmp("add", dst_v, SymVal("const", 4 * n)))
-                    state.set_reg("ecx", SymVal("const", 0))
+                        state.set_reg("edi", state.emit_tmp("add", dst_v, SymVal("const", tot_b)))
+                    if is_rep:
+                        state.set_reg("ecx", SymVal("const", 0))
+                    idx += 1
+                    continue
+            if mnem != "movsd":
+                return None
+
+        if mnem in ("rep stosd", "rep stosb", "stosd", "stosb"):
+            is_rep = mnem.startswith("rep ")
+            unit = 4 if mnem.endswith("d") else 1
+            cnt_v = state.regs["ecx"] if is_rep else SymVal("const", 1)
+            dst_v = state.regs["edi"]
+            fill_v = state.regs["eax"] if unit == 4 else (state.reg8_lo.get("eax") or state.regs["eax"])
+            if cnt_v.kind == "const" and 0 <= cnt_v.a <= 64 and is_valid_value_for_emit(fill_v):
+                n = cnt_v.a
+                if unit == 1:
+                    fill_v = SymVal("const", fill_v.a & 0xFF) if fill_v.kind == "const" else state.emit_tmp("and", fill_v, SymVal("const", 0xFF))
+                dst_ptr = state.resolve_ptr_origin(dst_v) if dst_v.kind not in ("this", "sp_ref", "const") else None
+                ok_fill = True
+                for k in range(n):
+                    off_k = unit * k
+                    if dst_v.kind == "this":
+                        ok_w = state.write_this_sub(dst_v.a + off_k, unit, fill_v)
+                    elif dst_v.kind == "sp_ref" and unit == 4 and ((dst_v.a + off_k) % 4) == 0:
+                        if dst_v.a + off_k > 0:
+                            state.mutated_arg_slots = True
+                        state.stack[dst_v.a + off_k] = fill_v
+                        state.dirty_stack_slots.add(dst_v.a + off_k)
+                        state.local_sp_floor = min(state.local_sp_floor, dst_v.a + off_k)
+                        ok_w = True
+                    elif dst_v.kind == "const" and _is_in_ranges(u32(dst_v.a + off_k), writable_ranges):
+                        ok_w = state.write_global_sub(u32(dst_v.a + off_k), unit, fill_v)
+                    elif dst_ptr is not None:
+                        ok_w = state.write_ptr_sub(dst_ptr[0], dst_ptr[1], dst_ptr[2] + off_k, unit, fill_v)
+                    else:
+                        ok_w = False
+                    if not ok_w:
+                        ok_fill = False
+                        break
+                if ok_fill:
+                    tot_b = unit * n
+                    if dst_v.kind == "this":
+                        state.set_reg("edi", SymVal("this", dst_v.a + tot_b))
+                    elif dst_v.kind == "sp_ref":
+                        state.set_reg("edi", SymVal("sp_ref", dst_v.a + tot_b))
+                    elif dst_v.kind == "const":
+                        state.set_reg("edi", SymVal("const", u32(dst_v.a + tot_b)))
+                    else:
+                        state.set_reg("edi", state.emit_tmp("add", dst_v, SymVal("const", tot_b)))
+                    if is_rep:
+                        state.set_reg("ecx", SymVal("const", 0))
                     idx += 1
                     continue
             return None
@@ -4261,8 +4948,19 @@ def _walk_steps_all(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
         out.append(st)
         if st["op"] == "loop_do_while":
             def _walk_lb(node: dict[str, Any]) -> None:
-                if node["kind"] == "loop_latch":
+                nk = node["kind"]
+                if nk in ("loop_latch", "loop_break"):
                     out.extend(_walk_steps_all(node["steps"]))
+                elif nk == "loop_early_exit":
+                    out.extend(_walk_steps_all(node.get("steps", [])))
+                    def _walk_ir(sub: dict[str, Any]) -> None:
+                        if sub["kind"] == "leaf_end":
+                            out.extend(_walk_steps_all(sub["steps"]))
+                        else:
+                            out.extend(_walk_steps_all(sub["prefix_steps"]))
+                            _walk_ir(sub["taken"])
+                            _walk_ir(sub["fall"])
+                    _walk_ir(node["ir"])
                 else:
                     out.extend(_walk_steps_all(node["prefix_steps"]))
                     _walk_lb(node["taken"])
@@ -4274,9 +4972,9 @@ def _walk_steps_all(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _collect_ir_loops(ir: dict[str, Any]) -> list[dict[str, Any]]:
     loops: list[dict[str, Any]] = []
     if ir["kind"] == "leaf_end":
-        loops.extend(s for s in ir["steps"] if s["op"] == "loop_do_while")
+        loops.extend(s for s in _walk_steps_all(ir["steps"]) if s["op"] == "loop_do_while")
     else:
-        loops.extend(s for s in ir["prefix_steps"] if s["op"] == "loop_do_while")
+        loops.extend(s for s in _walk_steps_all(ir["prefix_steps"]) if s["op"] == "loop_do_while")
         loops.extend(_collect_ir_loops(ir["taken"]))
         loops.extend(_collect_ir_loops(ir["fall"]))
     return loops
@@ -4344,17 +5042,28 @@ def _collect_this_read_offsets(ir: dict[str, Any]) -> set[int]:
                 visit_val(st["val"])
             elif op == "loop_do_while":
                 visit_val(st["init_val"])
+                for _, ev2_d in st.get("extra_vars", ()):
+                    visit_val(ev2_d)
                 meta = st.get("meta", {})
                 if isinstance(meta.get("bound"), dict):
                     visit_val(meta["bound"])
                 if isinstance(meta.get("ptr_origin"), dict):
                     visit_val(meta["ptr_origin"])
                 def _visit_lb(node: dict[str, Any]) -> None:
-                    if node["kind"] == "loop_latch":
+                    nk = node["kind"]
+                    if nk == "loop_latch":
                         visit_steps(node["steps"])
                         visit_val(node["next_val"])
-                        visit_val(node["back_cond"]["lhs"])
-                        visit_val(node["back_cond"].get("rhs"))
+                        for _, nv2_d in node.get("extra_next_vals", ()):
+                            visit_val(nv2_d)
+                        if node.get("back_cond") is not None:
+                            visit_val(node["back_cond"]["lhs"])
+                            visit_val(node["back_cond"].get("rhs"))
+                    elif nk == "loop_break":
+                        visit_steps(node["steps"])
+                    elif nk == "loop_early_exit":
+                        visit_steps(node.get("steps", []))
+                        offs.update(_collect_this_read_offsets(node["ir"]))
                     else:
                         visit_steps(node["prefix_steps"])
                         visit_val(node["cond"]["lhs"])
@@ -4427,6 +5136,10 @@ def _classify_ir(ir: dict[str, Any]) -> str | None:
     # Constant-count unrolled call loops (e.g. `for (i = 0; i < N; ++i) fn(...)`)
     if ir.get("unrolled_loops", 0) > 0:
         return "loop_call_unrolled"
+
+    # Switch jump-table dispatch
+    if ir.get("has_switch"):
+        return "switch_call_dispatch"
 
     # Atomic refcount release / addref (`lock xadd`)
     if ir.get("has_xadd"):
@@ -4626,7 +5339,8 @@ def scan_callgraph_functions(
     functions: list[dict[str, Any]] = []
 
     for va in remaining:
-        extracted = _extract_function_insns(md, tdata, tstart, tend, va)
+        sw_tables: dict[int, tuple[str, list[int], int | None]] = {}
+        extracted = _extract_function_insns(md, tdata, tstart, tend, va, switch_tables=sw_tables)
         if extracted is None:
             family_counts["other"] += 1
             continue
@@ -4643,6 +5357,7 @@ def scan_callgraph_functions(
             writable_ranges,
             readable_ranges,
             MAX_BRANCHES,
+            switch_tables=sw_tables or None,
         )
         if ir is None:
             family_counts["other"] += 1
@@ -4664,6 +5379,27 @@ def scan_callgraph_functions(
         if needs_priv_this:
             read_offs = _collect_this_read_offsets(ir)
             if any(off > MAX_MUT_OFFSET for off in read_offs):
+                family_counts["other"] += 1
+                continue
+        if ir.get("has_structured_loop"):
+            def _early_exit_cleanup_ok(node: dict[str, Any], expected_cleanup: int) -> bool:
+                st_list = node["steps"] if node["kind"] == "leaf_end" else node["prefix_steps"]
+                for st in st_list:
+                    if st["op"] == "loop_do_while":
+                        def _chk_lb(lb: dict[str, Any]) -> bool:
+                            nk = lb["kind"]
+                            if nk in ("loop_latch", "loop_break"):
+                                return True
+                            if nk == "loop_early_exit":
+                                return lb["ir"]["ret_cleanup"] == expected_cleanup and _early_exit_cleanup_ok(lb["ir"], expected_cleanup)
+                            return _chk_lb(lb["taken"]) and _chk_lb(lb["fall"])
+                        if not _chk_lb(st["body"]):
+                            return False
+                if node["kind"] == "branch_end":
+                    return _early_exit_cleanup_ok(node["taken"], expected_cleanup) and _early_exit_cleanup_ok(node["fall"], expected_cleanup)
+                return True
+
+            if not _early_exit_cleanup_ok(ir, ir["ret_cleanup"]):
                 family_counts["other"] += 1
                 continue
         fam = _classify_ir(ir)
@@ -4801,17 +5537,30 @@ def _collect_ir_globals(ir: dict[str, Any]) -> tuple[set[int], set[int]]:
                 visit_val(st["val"])
             elif op == "loop_do_while":
                 visit_val(st["init_val"])
+                for _, ev2_d in st.get("extra_vars", ()):
+                    visit_val(ev2_d)
                 meta = st.get("meta", {})
                 if isinstance(meta.get("bound"), dict):
                     visit_val(meta["bound"])
                 if isinstance(meta.get("ptr_origin"), dict):
                     visit_val(meta["ptr_origin"])
                 def _visit_lb(node: dict[str, Any]) -> None:
-                    if node["kind"] == "loop_latch":
+                    nk = node["kind"]
+                    if nk == "loop_latch":
                         visit_steps(node["steps"])
                         visit_val(node["next_val"])
-                        visit_val(node["back_cond"]["lhs"])
-                        visit_val(node["back_cond"].get("rhs"))
+                        for _, nv2_d in node.get("extra_next_vals", ()):
+                            visit_val(nv2_d)
+                        if node.get("back_cond") is not None:
+                            visit_val(node["back_cond"]["lhs"])
+                            visit_val(node["back_cond"].get("rhs"))
+                    elif nk == "loop_break":
+                        visit_steps(node["steps"])
+                    elif nk == "loop_early_exit":
+                        visit_steps(node.get("steps", []))
+                        er, ew = _collect_ir_globals(node["ir"])
+                        reads.update(er)
+                        writes.update(ew)
                     else:
                         visit_steps(node["prefix_steps"])
                         visit_val(node["cond"]["lhs"])
@@ -4837,9 +5586,27 @@ def _collect_ir_globals(ir: dict[str, Any]) -> tuple[set[int], set[int]]:
 
 
 def _ir_has_deterministic_return(ir: dict[str, Any]) -> bool:
+    def _check_loops(steps: list[dict[str, Any]]) -> bool:
+        for st in steps:
+            if st["op"] == "loop_do_while":
+                def _check_lb(node: dict[str, Any]) -> bool:
+                    nk = node["kind"]
+                    if nk in ("loop_latch", "loop_break"):
+                        return True
+                    if nk == "loop_early_exit":
+                        return _ir_has_deterministic_return(node["ir"])
+                    return _check_lb(node["taken"]) and _check_lb(node["fall"])
+                if not _check_lb(st["body"]):
+                    return False
+        return True
+
     if ir["kind"] == "leaf_end":
-        return ir["ret_val"] is not None
-    return _ir_has_deterministic_return(ir["taken"]) and _ir_has_deterministic_return(ir["fall"])
+        return ir["ret_val"] is not None and _check_loops(ir["steps"])
+    return (
+        _check_loops(ir["prefix_steps"])
+        and _ir_has_deterministic_return(ir["taken"])
+        and _ir_has_deterministic_return(ir["fall"])
+    )
 
 
 def _ir_mutated_offsets(ir: dict[str, Any]) -> list[int]:
@@ -5035,6 +5802,7 @@ def _emit_cpp_steps(
     *,
     global_var_map: dict[int, str],
     declared_rets: set[int],
+    has_ret: bool = False,
 ) -> list[str]:
     lines: list[str] = []
     for st in steps:
@@ -5143,23 +5911,67 @@ def _emit_cpp_steps(
             lid = int(st["loop_id"])
             init_e = _cpp_expr(st["init_val"], global_var_map=global_var_map)
             lines.append(f"{indent}std::uint32_t lv_{lid} = {init_e};")
+            extra_vars = st.get("extra_vars", ())
+            for lid2, ev2_d in extra_vars:
+                init_e2 = _cpp_expr(ev2_d, global_var_map=global_var_map)
+                lines.append(f"{indent}std::uint32_t lv_{int(lid2)} = {init_e2};")
             lines.append(f"{indent}bool lp_cont_{lid} = false;")
             lines.append(f"{indent}do {{")
 
             def _emit_lb(node: dict[str, Any], ind: str, decl: set[int]) -> None:
-                if node["kind"] == "loop_latch":
+                nk = node["kind"]
+                if nk == "loop_latch":
                     lines.extend(
                         _emit_cpp_steps(
                             node["steps"],
                             ind,
                             global_var_map=global_var_map,
                             declared_rets=set(decl),
+                            has_ret=has_ret,
                         )
                     )
                     next_e = _cpp_expr(node["next_val"], global_var_map=global_var_map)
-                    cond_e = _cpp_cond(node["back_cond"], global_var_map=global_var_map)
-                    lines.append(f"{ind}lp_cont_{lid} = ({cond_e});")
+                    if node.get("back_cond") is not None:
+                        cond_e = _cpp_cond(node["back_cond"], global_var_map=global_var_map)
+                        lines.append(f"{ind}lp_cont_{lid} = ({cond_e});")
+                    else:
+                        lines.append(f"{ind}lp_cont_{lid} = true;")
                     lines.append(f"{ind}lv_{lid} = {next_e};")
+                    for lid2, nv2_d in node.get("extra_next_vals", ()):
+                        next_e2 = _cpp_expr(nv2_d, global_var_map=global_var_map)
+                        lines.append(f"{ind}lv_{int(lid2)} = {next_e2};")
+                elif nk == "loop_break":
+                    lines.extend(
+                        _emit_cpp_steps(
+                            node["steps"],
+                            ind,
+                            global_var_map=global_var_map,
+                            declared_rets=set(decl),
+                            has_ret=has_ret,
+                        )
+                    )
+                    lines.append(f"{ind}break;")
+                elif nk == "loop_early_exit":
+                    loc_decl = set(decl)
+                    lines.extend(
+                        _emit_cpp_steps(
+                            node.get("steps", []),
+                            ind,
+                            global_var_map=global_var_map,
+                            declared_rets=loc_decl,
+                            has_ret=has_ret,
+                        )
+                    )
+                    lines.extend(
+                        _emit_cpp_ir(
+                            node["ir"],
+                            ind,
+                            has_ret=has_ret,
+                            global_var_map=global_var_map,
+                            declared_rets=loc_decl,
+                            force_return=True,
+                        )
+                    )
                 else:
                     loc_decl = set(decl)
                     lines.extend(
@@ -5168,6 +5980,7 @@ def _emit_cpp_steps(
                             ind,
                             global_var_map=global_var_map,
                             declared_rets=loc_decl,
+                            has_ret=has_ret,
                         )
                     )
                     ce = _cpp_cond(node["cond"], global_var_map=global_var_map)
@@ -5180,6 +5993,8 @@ def _emit_cpp_steps(
             _emit_lb(st["body"], indent + "    ", set(declared_rets))
             lines.append(f"{indent}}} while (lp_cont_{lid});")
             lines.append(f"{indent}(void)lv_{lid};")
+            for lid2, _ in extra_vars:
+                lines.append(f"{indent}(void)lv_{int(lid2)};")
     return lines
 
 
@@ -5190,21 +6005,24 @@ def _emit_cpp_ir(
     has_ret: bool,
     global_var_map: dict[int, str],
     declared_rets: set[int],
+    force_return: bool = False,
 ) -> list[str]:
     lines: list[str] = []
     if ir["kind"] == "leaf_end":
         lines.extend(
             _emit_cpp_steps(
-                ir["steps"], indent, global_var_map=global_var_map, declared_rets=declared_rets
+                ir["steps"], indent, global_var_map=global_var_map, declared_rets=declared_rets, has_ret=has_ret
             )
         )
         if has_ret:
             lines.append(f"{indent}return {_cpp_expr(ir['ret_val'], global_var_map=global_var_map)};")
+        elif force_return:
+            lines.append(f"{indent}return;")
         return lines
 
     lines.extend(
         _emit_cpp_steps(
-            ir["prefix_steps"], indent, global_var_map=global_var_map, declared_rets=declared_rets
+            ir["prefix_steps"], indent, global_var_map=global_var_map, declared_rets=declared_rets, has_ret=has_ret
         )
     )
     cond_expr = _cpp_cond(ir["cond"], global_var_map=global_var_map)
@@ -5216,6 +6034,7 @@ def _emit_cpp_ir(
             has_ret=has_ret,
             global_var_map=global_var_map,
             declared_rets=set(declared_rets),
+            force_return=force_return,
         )
     )
     lines.append(f"{indent}}} else {{")
@@ -5226,6 +6045,7 @@ def _emit_cpp_ir(
             has_ret=has_ret,
             global_var_map=global_var_map,
             declared_rets=set(declared_rets),
+            force_return=force_return,
         )
     )
     lines.append(f"{indent}}}")
@@ -5474,6 +6294,8 @@ def emit_declarative_profile(
                     if ba in fn_loop_global_bounds and fn_loop_global_bounds[ba] != ("counted", stride):
                         loop_ok = False; break
                     fn_loop_global_bounds[ba] = ("counted", stride)
+                elif bk == "const":
+                    pass
                 else:
                     loop_ok = False
                     break
@@ -5733,31 +6555,52 @@ def emit_declarative_profile(
             ov_p2_wr = fn_ptr2_parent_disps & fn_ptr_write_disps
             if ov_p2_wr:
                 # Allow writing `aux[+d1]` AFTER all `ptr2` accesses through `d1` (e.g. `p->child->Release(); p->child = 0;`)
-                def _writes_before_ptr2(node: dict[str, Any], written: set[int]) -> bool:
+                def _writes_before_ptr2(node: dict[str, Any], written: set[int]) -> tuple[bool, set[int]]:
                     cur_w = set(written)
-                    st_list = node["steps"] if node["kind"] == "leaf_end" else node["prefix_steps"]
+                    nk = node["kind"]
+                    if nk == "loop_early_exit":
+                        st_list = node.get("steps", [])
+                    else:
+                        st_list = node["steps"] if nk in ("leaf_end", "loop_latch", "loop_break") else node["prefix_steps"]
                     for st in st_list:
                         op = st["op"]
-                        if op == "ptr_read":
+                        if op == "loop_do_while":
+                            bad1, w1 = _writes_before_ptr2(st["body"], cur_w)
+                            if bad1:
+                                return (True, cur_w)
+                            bad2, w2 = _writes_before_ptr2(st["body"], w1)
+                            if bad2:
+                                return (True, cur_w)
+                            cur_w = w2
+                        elif op == "ptr_read":
                             o = st["origin"]
                             if o["kind"] == "ptr2" and int(o["b"]) in cur_w:
-                                return True
+                                return (True, cur_w)
                         elif op == "ptr_write":
                             o = st["origin"]
                             if o["kind"] == "ptr2":
                                 if int(o["b"]) in cur_w:
-                                    return True
+                                    return (True, cur_w)
                             elif int(st["disp"]) in ov_p2_wr:
                                 cur_w.add(int(st["disp"]))
                         elif op == "call" and st.get("call_kind") == "vcall_member":
                             o = st.get("obj_origin")
                             if o and o["kind"] == "ptr2" and int(o["b"]) in cur_w:
-                                return True
-                    if node["kind"] == "branch_end":
-                        return _writes_before_ptr2(node["taken"], cur_w) or _writes_before_ptr2(node["fall"], cur_w)
-                    return False
+                                return (True, cur_w)
+                    if nk == "loop_early_exit":
+                        bad_e, _ = _writes_before_ptr2(node["ir"], cur_w)
+                        return (bad_e, cur_w)
+                    if nk in ("branch_end", "loop_branch"):
+                        bad_t, wt = _writes_before_ptr2(node["taken"], cur_w)
+                        if bad_t:
+                            return (True, cur_w)
+                        bad_f, wf = _writes_before_ptr2(node["fall"], cur_w)
+                        if bad_f:
+                            return (True, cur_w)
+                        return (False, wt | wf)
+                    return (False, cur_w)
 
-                if _writes_before_ptr2(ir, set()):
+                if _writes_before_ptr2(ir, set())[0]:
                     continue
             if len(aux2_plans) >= 500:
                 continue
@@ -5804,6 +6647,14 @@ def emit_declarative_profile(
                     if not (0 <= cand_am_idx < len(aux_mut_plans)):
                         continue
                     existing_plan = aux_mut_plans[cand_am_idx]
+                    if fn_loop_sentinel_aux_disps or fn_loop_zero_aux_disps or fn_loop_ptr_range_strides:
+                        continue
+                    if any(
+                        pf in fn_loop_meta
+                        and (fn_loop_meta[pf]["sentinel_aux_disps"] or fn_loop_meta[pf]["ptr_range_strides"])
+                        for pf in existing_plan[0]
+                    ):
+                        continue
                     if (0 in fn_ptr_write_disps) and existing_plan[3] is not None:
                         continue
                     if (0 in fn_ptr2_parent_disps) and existing_plan[3] is not None:
@@ -6480,7 +7331,7 @@ def emit_declarative_profile(
                     if o["kind"] not in ("ptr2", "ptr3"):
                         acc_words_set.add((AUX_BASE_OFFSET + d) // 4)
                         for st_s in pr_strides:
-                            for k_it in (1, 2):
+                            for k_it in (1, 2, 3):
                                 if d + k_it * st_s <= MAX_AUX_OFFSET:
                                     acc_words_set.add((AUX_BASE_OFFSET + d + k_it * st_s) // 4)
             acc_words = sorted(acc_words_set)
@@ -6497,7 +7348,7 @@ def emit_declarative_profile(
                 mem_writes.append({"va": f"0x{am_base + AUX_BASE_OFFSET:08x}", "width": 4, "value": vt_for_aux})
                 for fidx in fidxs:
                     for st_s in (fn_loop_meta[fidx]["ptr_range_strides"] if fidx in fn_loop_meta else []):
-                        for k_it in (1, 2):
+                        for k_it in (1, 2, 3):
                             if k_it * st_s <= MAX_AUX_OFFSET:
                                 mem_writes.append({"va": f"0x{am_base + AUX_BASE_OFFSET + k_it * st_s:08x}", "width": 4, "value": vt_for_aux})
             for d1, a2_va in sorted(ptr2_inits.items()):
