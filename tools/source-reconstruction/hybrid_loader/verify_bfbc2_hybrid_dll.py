@@ -12,7 +12,7 @@ import pefile
 
 HERE = Path(__file__).resolve().parent
 RECON_ROOT = HERE.parent
-COMPILER = ["cl", "/nologo", "/MP", "/std:c++20", "/O2", "/Oy-", "/W4", "/WX", "/wd4324", "/EHsc"]
+COMPILER = ["cl", "/nologo", "/MP", "/bigobj", "/std:c++20", "/O2", "/Oy-", "/W4", "/WX", "/wd4324", "/EHsc"]
 
 DYNAMIC_CRT_PREFIXES = (
     "vcruntime",
@@ -257,6 +257,12 @@ def main() -> None:
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_27'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_28'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_29'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_30'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_31'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_32'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_33'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_34'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_35'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_leaves_0'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_leaves_1'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_leaves_2'}",
@@ -268,6 +274,12 @@ def main() -> None:
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_leaves_8'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_leaves_9'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_leaves_10'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_leaves_11'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_leaves_12'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_leaves_13'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_leaves_14'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_leaves_15'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_leaves_16'}",
         f"/I{RECON_ROOT / 'profiles' / 'frostbite_ai_and_pathfinding'}",
         f"/I{RECON_ROOT / 'profiles' / 'frostbite_animation_and_ik'}",
         f"/I{RECON_ROOT / 'profiles' / 'frostbite_audio_and_net'}",
@@ -341,6 +353,12 @@ def main() -> None:
         RECON_ROOT / "profiles" / "engine_bulk_callgraph_27" / "engine_bulk_callgraph_27.cpp",
         RECON_ROOT / "profiles" / "engine_bulk_callgraph_28" / "engine_bulk_callgraph_28.cpp",
         RECON_ROOT / "profiles" / "engine_bulk_callgraph_29" / "engine_bulk_callgraph_29.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_30" / "engine_bulk_callgraph_30.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_31" / "engine_bulk_callgraph_31.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_32" / "engine_bulk_callgraph_32.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_33" / "engine_bulk_callgraph_33.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_34" / "engine_bulk_callgraph_34.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_35" / "engine_bulk_callgraph_35.cpp",
         RECON_ROOT / "profiles" / "engine_bulk_leaves_0" / "engine_bulk_leaves_0.cpp",
         RECON_ROOT / "profiles" / "engine_bulk_leaves_1" / "engine_bulk_leaves_1.cpp",
         RECON_ROOT / "profiles" / "engine_bulk_leaves_2" / "engine_bulk_leaves_2.cpp",
@@ -352,6 +370,12 @@ def main() -> None:
         RECON_ROOT / "profiles" / "engine_bulk_leaves_8" / "engine_bulk_leaves_8.cpp",
         RECON_ROOT / "profiles" / "engine_bulk_leaves_9" / "engine_bulk_leaves_9.cpp",
         RECON_ROOT / "profiles" / "engine_bulk_leaves_10" / "engine_bulk_leaves_10.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_leaves_11" / "engine_bulk_leaves_11.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_leaves_12" / "engine_bulk_leaves_12.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_leaves_13" / "engine_bulk_leaves_13.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_leaves_14" / "engine_bulk_leaves_14.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_leaves_15" / "engine_bulk_leaves_15.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_leaves_16" / "engine_bulk_leaves_16.cpp",
         RECON_ROOT / "profiles" / "frostbite_ai_and_pathfinding" / "frostbite_ai_and_pathfinding.cpp",
         RECON_ROOT / "profiles" / "frostbite_animation_and_ik" / "frostbite_animation_and_ik.cpp",
         RECON_ROOT / "profiles" / "frostbite_audio_and_net" / "frostbite_audio_and_net.cpp",

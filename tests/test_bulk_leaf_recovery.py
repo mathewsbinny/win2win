@@ -121,7 +121,7 @@ def build_synthetic_leaf_pe32() -> tuple[bytes, list[int]]:
         b"\x8b\x54\x24\x04\x8b\x44\x24\x0c\x56\x8b\x74\x24\x0c\x3b\xd6\x74\x18\x57\x8b\x7c\x24\x18\x8b\x0a\x3b\x0f\x74\x05\x89\x08\x83\xc0\x04\x83\xc2\x04\x3b\xd6\x75\xee\x5f\x5e\xc3",  # 85: eastl_remove_copy_u32_loop
         b"\x8b\x44\x24\x04\x53\x8b\x59\x04\x56\x8b\x74\x24\x10\x3b\xf3\x57\x8b\xf8\x8b\xd6\x74\x10\x55\x8b\x2a\x89\x2f\x83\xc2\x04\x83\xc7\x04\x3b\xd3\x75\xf2\x5d\x2b\xf0\xc1\xfe\x02\xf7\xde\x03\xf6\x03\xf6\x01\x71\x04\x5f\x5e\x5b\xc2\x08\x00",  # 86: eastl_vector_erase_u32_loop
         b"\x8b\x44\x24\x04\xa3" + struct.pack("<I", data_va + 0x34) + b"\xc7\x05" + struct.pack("<II", data_va + 0x38, 0x22334455) + b"\xc2\x04\x00",  # 87: set_globals_multi
-        b"\x53\x31\xc0\x5b\xc3",                              # 88: push ebx; xor eax,eax; pop ebx; ret (other)
+        b"\x0f\xa2\xc3",                                      # 88: cpuid; ret (other)
     ]
 
     text_size = 0x4000
@@ -307,13 +307,29 @@ class TestBulkLeafRecovery(unittest.TestCase):
                 "other": 1,
             }
             self.assertEqual(census["family_counts"], expected_counts)
-            # Ensure every family in AUTO_EMITTABLE_FAMILIES is exercised
+            # Ensure every pre-Wave-18 family in AUTO_EMITTABLE_FAMILIES is exercised here
+            # (Wave 18 families are verified in test_wave18_new_leaf_families_classify_emit_and_width_classify).
+            wave18_fams = {
+                "return_const_f32",
+                "atomic_xadd_this_u32",
+                "rep_movs_copy_struct",
+                "leaf_cfg_read_u32",
+                "leaf_cfg_read_u16",
+                "leaf_cfg_read_u8",
+                "leaf_cfg_read_f32",
+                "leaf_cfg_mutate_this",
+                "leaf_cfg_mutate_arg0",
+                "leaf_cfg_mutate_chain",
+                "leaf_cfg_mutate_globals",
+            }
             for fam in bulk_leaf_recovery.AUTO_EMITTABLE_FAMILIES:
+                if fam in wave18_fams:
+                    continue
                 self.assertGreaterEqual(census["family_counts"].get(fam, 0), 1, msg=f"missing {fam}")
 
             other_rows = [f for f in census["functions"] if f["family"] == "other"]
             self.assertEqual(len(other_rows), 1)
-            self.assertEqual(other_rows[0]["mnemonic_signature"], "push ; xor ; pop ; ret")
+            self.assertEqual(other_rows[0]["mnemonic_signature"], "cpuid ; ret")
 
     def test_exclude_range_exclude_profile_and_offset_limit_sharding(self) -> None:
         pe_bytes, func_vas = build_synthetic_leaf_pe32()
@@ -668,6 +684,229 @@ class TestBulkLeafRecovery(unittest.TestCase):
             self.assertEqual(proc2.returncode, 0, msg=proc2.stderr)
             after_data = json.loads(census_after.read_text(encoding="utf-8"))
             self.assertEqual(after_data["total_candidates"], 0)
+
+    def test_priority_vas_json_and_txt_ordering(self) -> None:
+        """--priority-vas prioritizes matching VAs at the front of emitted shards (.json and .txt)."""
+        pe_bytes, func_vas = build_synthetic_leaf_pe32()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synthetic_prio.exe"
+            pe_path.write_bytes(pe_bytes)
+            census = bulk_leaf_recovery.scan_leaf_functions(pe_path)
+
+            # Pick 3 functions near the end of the PE (indices 70, 50, 80) as hot priorities.
+            prio_list = [func_vas[70], func_vas[50], func_vas[80]]
+            prio_json = tmp_path / "hot_priority.json"
+            prio_json.write_text(
+                json.dumps(
+                    {
+                        "schema": "win2win.hot-path-priority.v1",
+                        "total_candidate_vas": 3,
+                        "emitted_vas": 3,
+                        "priority_vas": [
+                            {"va": bulk_leaf_recovery.hex32(va), "score": 100 - i}
+                            for i, va in enumerate(prio_list)
+                        ],
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            loaded_json = bulk_leaf_recovery.load_priority_vas(prio_json)
+            self.assertEqual(loaded_json, prio_list)
+
+            # Also verify .txt format with comments, blank lines, and bare hex.
+            prio_txt = tmp_path / "hot_priority.txt"
+            prio_txt.write_text(
+                "\n".join(
+                    [
+                        "# Hot VAs from Stalker trace",
+                        f"  {bulk_leaf_recovery.hex32(prio_list[0])}  # hottest",
+                        "",
+                        f"{prio_list[1]:08x}",
+                        bulk_leaf_recovery.hex32(prio_list[2]),
+                        bulk_leaf_recovery.hex32(prio_list[0]),  # duplicate ignored
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            loaded_txt = bulk_leaf_recovery.load_priority_vas(prio_txt)
+            self.assertEqual(loaded_txt, prio_list)
+
+            # Emit a 5-function shard with --priority-vas via CLI: all 3 priority VAs must land in it!
+            script_path = SRC_RECON_DIR / "bulk_leaf_recovery.py"
+            out_dir = tmp_path / "prio_shard_0"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(script_path),
+                    "--pe",
+                    str(pe_path),
+                    "--priority-vas",
+                    str(prio_json),
+                    "--emit-profile",
+                    str(out_dir),
+                    "--name",
+                    "prio_shard_0",
+                    "--limit",
+                    "5",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            prof_data = json.loads((out_dir / "profile.json").read_text(encoding="utf-8"))
+            emitted_vas = {int(r["start"], 16) for r in prof_data["regions"].values()}
+            self.assertEqual(len(emitted_vas), 5)
+            for pva in prio_list:
+                self.assertIn(pva, emitted_vas)
+
+            # Direct emit_declarative_profile reports priority_matched_count == 3.
+            out_dir2 = tmp_path / "prio_shard_1"
+            summary = bulk_leaf_recovery.emit_declarative_profile(
+                census,
+                out_dir=out_dir2,
+                profile_name="prio_shard_1",
+                limit=5,
+                priority_vas=loaded_txt,
+            )
+            self.assertEqual(summary["priority_matched_count"], 3)
+
+    def test_wave18_new_leaf_families_classify_emit_and_width_classify(self) -> None:
+        """All Wave 18 new pure-leaf families classify, emit clean C++, pass width classifier, and emulate."""
+        image_base = 0x00400000
+        sec_align = 0x1000
+        file_align = 0x200
+        data_va = image_base + 0x3000
+
+        funcs_code: list[tuple[str, bytes]] = [
+            # 0: return_const_f32 (fld1 ; ret)
+            ("return_const_f32", b"\xd9\xe8\xc3"),
+            # 1: return_const_f32 (fldz ; ret 4)
+            ("return_const_f32", b"\xd9\xee\xc2\x04\x00"),
+            # 2: return_const_i32 (or eax, -1 ; ret)
+            ("return_const_i32", b"\x83\xc8\xff\xc3"),
+            # 3: atomic_xadd_this_u32 (add ecx, 4; mov eax, 1; lock xadd [ecx], eax; inc eax; ret)
+            ("atomic_xadd_this_u32", b"\x83\xc1\x04\xb8\x01\x00\x00\x00\xf0\x0f\xc1\x01\x40\xc3"),
+            # 4: rep_movs_copy_struct (push esi; mov esi, [esp+8]; push edi; lea edi, [ecx+8]; mov ecx, 4; rep movsd; pop edi; pop esi; ret 4)
+            ("rep_movs_copy_struct", b"\x56\x8b\x74\x24\x08\x57\x8d\x79\x08\xb9\x04\x00\x00\x00\xf3\xa5\x5f\x5e\xc2\x04\x00"),
+            # 5: leaf_cfg_read_u32 (push ebx; mov eax, [ecx+4]; mov ebx, [ecx+8]; cmp eax, ebx; cmovg eax, ebx; pop ebx; ret)
+            ("leaf_cfg_read_u32", b"\x53\x8b\x41\x04\x8b\x59\x08\x39\xd8\x0f\x4f\xc3\x5b\xc3"),
+            # 6: leaf_cfg_read_u8 (cmp dword ptr [ecx+4], 0; setne al; ret)
+            ("leaf_cfg_read_u8", b"\x83\x79\x04\x00\x0f\x95\xc0\xc3"),
+            # 7: leaf_cfg_read_u16 (mov ax, 0x64; ret)
+            ("leaf_cfg_read_u16", b"\x66\xb8\x64\x00\xc3"),
+            # 8: leaf_cfg_read_f32 (mov eax, [esp+4]; fld dword ptr [eax]; fld dword ptr [eax+4]; fcompi st(1); fstp st(0); jbe +4; fld dword ptr [eax]; ret; fld dword ptr [eax+4]; ret)
+            ("leaf_cfg_read_f32", b"\x8b\x44\x24\x04\xd9\x00\xd9\x40\x04\xdf\xf1\xdd\xd8\x76\x03\xd9\x00\xc3\xd9\x40\x04\xc3"),
+            # 9: leaf_cfg_mutate_this (movss xmm0, [esp+4]; xorps xmm1, xmm1; ucomiss xmm0, xmm1; jae +3; movaps xmm0, xmm1; movss [ecx+8], xmm0; ret 4)
+            ("leaf_cfg_mutate_this", b"\xf3\x0f\x10\x44\x24\x04\x0f\x57\xc9\x0f\x2e\xc1\x73\x03\x0f\x28\xc1\xf3\x0f\x11\x41\x08\xc2\x04\x00"),
+            # 10: leaf_cfg_mutate_arg0 (push esi; mov esi, [esp+8]; mov eax, [ecx+4]; cmp eax, 10; cmovg eax, [ecx+8]; mov [esi+8], eax; mov eax, esi; pop esi; ret 4)
+            ("leaf_cfg_mutate_arg0", b"\x56\x8b\x74\x24\x08\x8b\x41\x04\x83\xf8\x0a\x0f\x4f\x41\x08\x89\x46\x08\x89\xf0\x5e\xc2\x04\x00"),
+            # 11: leaf_cfg_mutate_chain (push esi; mov esi, [ecx+4]; mov eax, [esp+8]; add [esi+8], eax; pop esi; ret 4)
+            ("leaf_cfg_mutate_chain", b"\x56\x8b\x71\x04\x8b\x44\x24\x08\x01\x46\x08\x5e\xc2\x04\x00"),
+            # 12: leaf_cfg_mutate_globals (cmp dword ptr [data_va+0x10], 0; jne +10; mov dword ptr [data_va+0x10], 1; mov eax, 1; ret)
+            (
+                "leaf_cfg_mutate_globals",
+                b"\x83\x3d"
+                + struct.pack("<I", data_va + 0x10)
+                + b"\x00\x75\x0a\xc7\x05"
+                + struct.pack("<II", data_va + 0x10, 1)
+                + b"\xb8\x01\x00\x00\x00\xc3",
+            ),
+        ]
+
+        text_size = 0x2000
+        data_size = 0x1000
+        text = bytearray(b"\x90" * text_size)
+        func_vas: list[int] = []
+        for idx, (_, code) in enumerate(funcs_code):
+            off = 0x200 + idx * 0x80
+            text[off : off + len(code)] = code
+            text[off + len(code)] = 0xCC
+            func_vas.append(image_base + 0x1000 + off)
+        cursor = 0
+        for target_va in func_vas:
+            caller_next_va = image_base + 0x1000 + cursor + 5
+            rel32 = (target_va - caller_next_va) & 0xFFFFFFFF
+            text[cursor] = 0xE8
+            struct.pack_into("<I", text, cursor + 1, rel32)
+            cursor += 5
+        text[cursor] = 0xC3
+
+        data_sec = bytearray(data_size)
+        dos = bytearray(0x80)
+        dos[0:2] = b"MZ"
+        struct.pack_into("<I", dos, 0x3C, 0x80)
+        pe_sig = b"PE\x00\x00"
+        coff = struct.pack("<HHIIIHH", 0x014C, 2, 0, 0, 0, 0xE0, 0x0102)
+        opt = struct.pack(
+            "<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII",
+            0x010B, 14, 0, text_size, data_size, 0,
+            0x1000, 0x1000, 0x3000, image_base, sec_align, file_align,
+            6, 0, 0, 0, 6, 0, 0, 0x4000, file_align, 0, 3, 0,
+            0x100000, 0x1000, 0x100000, 0x1000, 0, 16,
+        ) + (b"\x00" * (16 * 8))
+
+        def _sec(name: bytes, vsize: int, rva: int, raw_size: int, raw_ptr: int, chars: int) -> bytes:
+            return struct.pack(
+                "<8sIIIIIIHHI",
+                name.ljust(8, b"\x00")[:8], vsize, rva, raw_size, raw_ptr, 0, 0, 0, 0, chars,
+            )
+
+        sec_headers = (
+            _sec(b".text", text_size, 0x1000, text_size, 0x200, 0x60000020)
+            + _sec(b".data", data_size, 0x3000, data_size, 0x200 + text_size, 0xC0000040)
+        )
+        headers = bytearray(dos + pe_sig + coff + opt + sec_headers)
+        headers.extend(b"\x00" * (file_align - len(headers)))
+        pe_bytes = bytes(headers + text + data_sec)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synthetic_wave18_leaves.exe"
+            pe_path.write_bytes(pe_bytes)
+            census = bulk_leaf_recovery.scan_leaf_functions(pe_path)
+            self.assertEqual(census["total_candidates"], len(funcs_code))
+            self.assertEqual(census["classified_functions"], len(funcs_code))
+            by_va = {int(f["va"], 16): f["family"] for f in census["functions"]}
+            for va, (expected_fam, _) in zip(func_vas, funcs_code):
+                self.assertEqual(by_va[va], expected_fam, msg=f"VA {hex(va)} mismatch")
+
+            out_dir = tmp_path / "wave18_test_prof"
+            summary = bulk_leaf_recovery.emit_declarative_profile(
+                census,
+                out_dir=out_dir,
+                profile_name="wave18_test_prof",
+            )
+            self.assertEqual(summary["function_count"], len(funcs_code))
+
+            # Verify width classification has 0 unknown fields.
+            report = classify_widths.classify_files([out_dir / "wave18_test_prof.hpp"])
+            self.assertEqual(report["summary"]["field_counts"]["unknown"], 0)
+
+            # Verify Unicorn emulation of all emitted scenarios succeeds cleanly.
+            run_profile_script = SRC_RECON_DIR / "run_profile.py"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(run_profile_script),
+                    "--profile",
+                    str(out_dir / "profile.json"),
+                    "--image",
+                    str(pe_path),
+                    "--out",
+                    str(tmp_path / "run_out"),
+                    "--emulate-only",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
 
 
 if __name__ == "__main__":

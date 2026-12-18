@@ -1,0 +1,487 @@
+"""Whole-Program Struct & Type Propagator for Win2Win Source Reconstruction.
+
+Queries a ``win2win.program-db.v1`` SQLite database (or scans recovered ``.cpp``
+profiles directly) to infer struct field types from ``self``/``this`` field
+accesses (``ops->read_u32(self_va + 0x18)``, ``ops->write_u8``, ``read_f32``,
+vtable pointers at ``+0x00``, ``ptr_read`` pointer fields, and ``self->words[]``)
+across callers and callees.
+
+Emits:
+  - Structured JSON report (schema ``win2win.struct-propagation.v1``)
+  - Candidate C++ struct definitions showing offset, size, inferred type,
+    confidence, and evidence count across functions.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+from typing import Any
+
+import program_db
+
+PROPAGATION_SCHEMA = "win2win.struct-propagation.v1"
+
+# (priority, base_confidence, cpp_type, default_size)
+_TYPE_SPECS: dict[str, tuple[int, float, str, int]] = {
+    "vtable_ptr": (100, 0.95, "void**", 4),
+    "void*": (85, 0.88, "void*", 4),
+    "double": (80, 0.90, "double", 8),
+    "float": (78, 0.90, "float", 4),
+    "int16_t": (72, 0.85, "std::int16_t", 2),
+    "uint16_t": (70, 0.82, "std::uint16_t", 2),
+    "uint8_t": (68, 0.82, "std::uint8_t", 1),
+    "uint64_t": (60, 0.78, "std::uint64_t", 8),
+    "uint32_t": (50, 0.70, "std::uint32_t", 4),
+}
+
+
+class _UnionFind:
+    def __init__(self) -> None:
+        self._parent: dict[int, int] = {}
+
+    def find(self, x: int) -> int:
+        root = self._parent.setdefault(x, x)
+        while root != self._parent[root]:
+            root = self._parent[root]
+        cur = x
+        while cur != root:
+            nxt = self._parent[cur]
+            self._parent[cur] = root
+            cur = nxt
+        return root
+
+    def union(self, a: int, b: int) -> None:
+        ra = self.find(a)
+        rb = self.find(b)
+        if ra != rb:
+            # Keep smaller VA as canonical cluster representative
+            if ra < rb:
+                self._parent[rb] = ra
+            else:
+                self._parent[ra] = rb
+
+
+def _resolve_field_type(
+    evidences: list[tuple[int, int, str, str]],
+) -> tuple[str, str, int, float, int, list[str], list[str]]:
+    """Resolve winning type, cpp_type, size, confidence, evidence_count, ops, sample_funcs.
+
+    ``evidences`` is a list of ``(func_va, width, op, inferred_type)``.
+    """
+    type_counts: Counter[str] = Counter()
+    width_by_type: dict[str, Counter[int]] = defaultdict(Counter)
+    funcs_by_type: dict[str, set[int]] = defaultdict(set)
+    all_funcs: set[int] = set()
+    ops_seen: set[str] = set()
+
+    for fva, width, op, itype in evidences:
+        norm_type = itype if itype in _TYPE_SPECS else "uint32_t"
+        type_counts[norm_type] += 1
+        width_by_type[norm_type][width] += 1
+        funcs_by_type[norm_type].add(fva)
+        all_funcs.add(fva)
+        ops_seen.add(op)
+
+    # Pick highest-priority type; tie-break by distinct function count then total count
+    def _rank_key(t: str) -> tuple[int, int, int]:
+        prio = _TYPE_SPECS[t][0]
+        return (prio, len(funcs_by_type[t]), type_counts[t])
+
+    winning_type = max(type_counts.keys(), key=_rank_key)
+    _, base_conf, cpp_type, default_size = _TYPE_SPECS[winning_type]
+
+    if width_by_type[winning_type]:
+        size = width_by_type[winning_type].most_common(1)[0][0]
+    else:
+        size = default_size
+
+    evidence_count = len(all_funcs)
+    # Agreement: generic uint32_t accesses don't heavily penalize a more specific type
+    # (e.g., ctor zeroing words[0] = 0 alongside read_vptr / float access)
+    specific_total = sum(
+        cnt for t, cnt in type_counts.items() if t != "uint32_t" or winning_type == "uint32_t"
+    )
+    agreement = type_counts[winning_type] / max(1, specific_total)
+    multi_func_boost = min(0.12, 0.03 * max(0, evidence_count - 1))
+    confidence = round(min(0.99, max(0.25, base_conf * (0.7 + 0.3 * agreement) + multi_func_boost)), 4)
+
+    sample_funcs = [program_db.format_va(v) for v in sorted(all_funcs)[:5]]
+    return winning_type, cpp_type, int(size), confidence, evidence_count, sorted(ops_seen), sample_funcs
+
+
+def _infer_field_name(offset: int, inferred_type: str) -> str:
+    if offset == 0 and inferred_type == "vtable_ptr":
+        return "vtable"
+    prefix_map = {
+        "vtable_ptr": "vptr",
+        "void*": "ptr",
+        "float": "f32",
+        "double": "f64",
+        "uint8_t": "u8",
+        "uint16_t": "u16",
+        "int16_t": "i16",
+        "uint32_t": "u32",
+        "uint64_t": "u64",
+    }
+    pfx = prefix_map.get(inferred_type, "field")
+    return f"{pfx}_0x{offset:x}"
+
+
+def render_cpp_structs(report: dict[str, Any], *, max_structs: int = 50) -> str:
+    """Render candidate C++ struct definitions from a propagation report."""
+    lines: list[str] = [
+        "// Auto-generated by Win2Win propagate_structs.py",
+        f"// Schema: {report['schema']}",
+        "#pragma once",
+        "",
+        "#include <cstdint>",
+        "",
+        "namespace win2win::inferred {",
+        "",
+    ]
+
+    for st in report.get("structs", [])[:max_structs]:
+        lines.append(
+            f"// Cluster {st['cluster_id']}: {st['function_count']} function(s), "
+            f"{len(st['fields'])} inferred field(s), min size 0x{st['inferred_size']:x}"
+        )
+        lines.append(f"struct {st['struct_name']} {{")
+        cursor = 0
+        for fld in st["fields"]:
+            off = int(fld["offset"])
+            sz = int(fld["size"])
+            if off < cursor:
+                # Overlapping narrower/aliased access; emit as comment
+                lines.append(
+                    f"    // [overlap @ +0x{off:04x}] {fld['cpp_type']} {fld['name']}; "
+                    f"// type={fld['inferred_type']} conf={fld['confidence']:.2f} "
+                    f"evidence={fld['evidence_count']} func(s)"
+                )
+                continue
+            if off > cursor:
+                pad_len = off - cursor
+                lines.append(f"    std::uint8_t pad_0x{cursor:04x}[0x{pad_len:x}];")
+            lines.append(
+                f"    {fld['cpp_type']} {fld['name']}; "
+                f"// +0x{off:04x} (size={sz}, type={fld['inferred_type']}, "
+                f"conf={fld['confidence']:.2f}, evidence={fld['evidence_count']} func(s))"
+            )
+            cursor = off + sz
+        lines.append("};")
+        lines.append("")
+
+    lines.append("} // namespace win2win::inferred")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def propagate_from_db(
+    db_path: Path,
+    *,
+    base_kind: str = "self",
+    min_fields: int = 1,
+    max_structs: int = 200,
+    max_offset: int = 0x10000,
+    max_callee_fanin: int = 16,
+) -> dict[str, Any]:
+    """Run whole-program struct propagation over a program_db SQLite database."""
+    conn = program_db._open_readonly(db_path)
+    try:
+        # 1. Load function metadata
+        func_meta: dict[int, dict[str, Any]] = {}
+        for row in conn.execute("SELECT va, profile, region_name, symbol, family FROM functions"):
+            va = int(row["va"])
+            func_meta[va] = {
+                "va": va,
+                "profile": row["profile"],
+                "region_name": row["region_name"],
+                "symbol": row["symbol"],
+                "family": row["family"],
+            }
+
+        # 2. Load field accesses for the requested base_kind (default: 'self')
+        accesses_by_func: dict[int, list[tuple[int, int, str, str]]] = defaultdict(list)
+        for row in conn.execute(
+            "SELECT func_va, offset, width, op, inferred_type "
+            "FROM field_accesses WHERE base_kind = ? AND offset >= 0 AND offset <= ?",
+            (base_kind, max_offset),
+        ):
+            fva = int(row["func_va"])
+            accesses_by_func[fva].append(
+                (int(row["offset"]), int(row["width"]), str(row["op"]), str(row["inferred_type"]))
+            )
+
+        # 3. Load this-preserving and sub-object callee edges for cross-caller/callee propagation
+        uf = _UnionFind()
+        for fva in accesses_by_func:
+            uf.find(fva)
+
+        same_this_edges: list[tuple[int, int]] = []
+        subobject_edges: list[tuple[int, int, int]] = []
+        callee_same_this_fanin: Counter[int] = Counter()
+
+        # Check whether self_offset column exists (supports both current schema and minimal DBs)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(callees)")}
+        if "self_offset" in cols:
+            callee_rows = conn.execute(
+                "SELECT caller_va, callee_va, self_offset FROM callees WHERE self_offset IS NOT NULL"
+            ).fetchall()
+            for r in callee_rows:
+                caller = int(r["caller_va"])
+                callee = int(r["callee_va"])
+                soff = int(r["self_offset"])
+                if soff == 0:
+                    same_this_edges.append((caller, callee))
+                    callee_same_this_fanin[callee] += 1
+                elif 0 < soff <= max_offset:
+                    subobject_edges.append((caller, callee, soff))
+
+        # Union recovered caller/callee pairs that pass the exact same `this` pointer
+        # (skip unrecovered callees and high-fan-in shared base/utility callees so unrelated
+        # classes aren't collapsed into one mega-cluster).
+        merged_same_this_edges: list[tuple[int, int]] = []
+        fanin_propagated_edges: list[tuple[int, int]] = []
+        for caller, callee in same_this_edges:
+            if caller not in func_meta or callee not in func_meta:
+                continue
+            if caller not in accesses_by_func and callee not in accesses_by_func:
+                continue
+            if callee_same_this_fanin[callee] <= max_callee_fanin:
+                uf.union(caller, callee)
+                merged_same_this_edges.append((caller, callee))
+            elif callee in accesses_by_func:
+                fanin_propagated_edges.append((caller, callee))
+
+        # Collect cluster members and direct field evidence
+        cluster_funcs: dict[int, set[int]] = defaultdict(set)
+        cluster_evidence: dict[int, dict[int, list[tuple[int, int, str, str]]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
+
+        for fva, accs in accesses_by_func.items():
+            root = uf.find(fva)
+            cluster_funcs[root].add(fva)
+            for off, width, op, itype in accs:
+                cluster_evidence[root][off].append((fva, width, op, itype))
+
+        # Include partner functions connected via merged_same_this_edges
+        for caller, callee in merged_same_this_edges:
+            root = uf.find(caller)
+            if root in cluster_evidence:
+                cluster_funcs[root].add(caller)
+                cluster_funcs[root].add(callee)
+
+        # Propagate high-fan-in base callee fields into each caller without merging callers
+        for caller, callee in fanin_propagated_edges:
+            caller_root = uf.find(caller)
+            cluster_funcs[caller_root].add(caller)
+            for off, width, op, itype in accesses_by_func[callee]:
+                cluster_evidence[caller_root][off].append((callee, width, op, itype))
+
+        # Propagate embedded sub-object field accesses: caller calls callee with (self_va + soff)
+        propagated_edges_applied = 0
+        for caller, callee, soff in subobject_edges:
+            callee_accs = accesses_by_func.get(callee)
+            if not callee_accs:
+                continue
+            caller_root = uf.find(caller)
+            cluster_funcs[caller_root].add(caller)
+            for off, width, op, itype in callee_accs:
+                shifted = soff + off
+                if shifted <= max_offset:
+                    cluster_evidence[caller_root][shifted].append((callee, width, op, itype))
+            propagated_edges_applied += 1
+
+        # 4. Resolve inferred fields for each cluster
+        structs: list[dict[str, Any]] = []
+        global_type_counts: Counter[str] = Counter()
+        total_fields_inferred = 0
+
+        for root, offset_map in cluster_evidence.items():
+            if len(offset_map) < min_fields:
+                continue
+            resolved_fields: list[dict[str, Any]] = []
+            max_end = 0
+            total_ev_refs = 0
+            for off in sorted(offset_map.keys()):
+                wtype, cpp_type, sz, conf, ev_cnt, ops_used, sample_funcs = _resolve_field_type(
+                    offset_map[off]
+                )
+                global_type_counts[wtype] += 1
+                total_fields_inferred += 1
+                total_ev_refs += ev_cnt
+                if off + sz > max_end:
+                    max_end = off + sz
+                resolved_fields.append(
+                    {
+                        "offset": off,
+                        "offset_hex": f"0x{off:x}",
+                        "size": sz,
+                        "name": _infer_field_name(off, wtype),
+                        "inferred_type": wtype,
+                        "cpp_type": cpp_type,
+                        "confidence": conf,
+                        "evidence_count": ev_cnt,
+                        "ops": ops_used,
+                        "sample_functions": sample_funcs,
+                    }
+                )
+
+            members = sorted(cluster_funcs[root])
+            has_vtable = any(f["offset"] == 0 and f["inferred_type"] == "vtable_ptr" for f in resolved_fields)
+            structs.append(
+                {
+                    "cluster_id": program_db.format_va(root),
+                    "struct_name": f"CandidateStruct_{root:08x}",
+                    "function_count": len(members),
+                    "field_count": len(resolved_fields),
+                    "total_evidence_refs": total_ev_refs,
+                    "has_vtable": has_vtable,
+                    "inferred_size": max_end,
+                    "member_functions": [program_db.format_va(v) for v in members[:20]],
+                    "fields": resolved_fields,
+                }
+            )
+
+        # Rank structs: multi-function clusters with rich fields & vtables first
+        structs.sort(
+            key=lambda s: (
+                s["function_count"],
+                s["field_count"],
+                s["total_evidence_refs"],
+                1 if s["has_vtable"] else 0,
+            ),
+            reverse=True,
+        )
+
+        total_clusters = len(structs)
+        if max_structs > 0:
+            structs = structs[:max_structs]
+
+        return {
+            "schema": PROPAGATION_SCHEMA,
+            "source_db": str(db_path.resolve()),
+            "base_kind": base_kind,
+            "summary": {
+                "functions_with_field_evidence": len(accesses_by_func),
+                "same_this_edges": len(same_this_edges),
+                "subobject_edges_propagated": propagated_edges_applied,
+                "total_clusters": total_clusters,
+                "emitted_structs": len(structs),
+                "total_fields_inferred": total_fields_inferred,
+                "type_breakdown": dict(global_type_counts.most_common()),
+            },
+            "structs": structs,
+        }
+    finally:
+        conn.close()
+
+
+def propagate_from_profiles(
+    profiles_dir: Path,
+    *,
+    base_kind: str = "self",
+    min_fields: int = 1,
+    max_structs: int = 200,
+    max_offset: int = 0x10000,
+) -> dict[str, Any]:
+    """Scan profiles directly by building a temporary derived SQLite DB."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_db = Path(tmp) / "temp_program.sqlite"
+        program_db.build_program_db(profiles_dir, tmp_db)
+        report = propagate_from_db(
+            tmp_db,
+            base_kind=base_kind,
+            min_fields=min_fields,
+            max_structs=max_structs,
+            max_offset=max_offset,
+        )
+        report["source_profiles_dir"] = str(profiles_dir.resolve())
+        return report
+
+
+def _print_human_report(report: dict[str, Any], *, max_structs: int = 15) -> None:
+    s = report["summary"]
+    print(f"Win2Win Struct & Type Propagation ({report['schema']})")
+    print(f"  Base kind:                  {report['base_kind']}")
+    print(f"  Functions with evidence:    {s['functions_with_field_evidence']}")
+    print(f"  Same-this call edges:       {s['same_this_edges']}")
+    print(f"  Sub-object edges applied:   {s['subobject_edges_propagated']}")
+    print(f"  Total object clusters:      {s['total_clusters']} (emitted: {s['emitted_structs']})")
+    print(f"  Total fields inferred:      {s['total_fields_inferred']}")
+    print(f"  Type breakdown:             {s['type_breakdown']}")
+    print("")
+    print(render_cpp_structs(report, max_structs=max_structs))
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Win2Win Whole-Program Struct & Type Propagator (win2win.struct-propagation.v1)."
+    )
+    src = parser.add_mutually_exclusive_group(required=True)
+    src.add_argument("--db", type=Path, help="Path to win2win.program-db.v1 SQLite database")
+    src.add_argument(
+        "--profiles-dir",
+        type=Path,
+        help="Path to profiles/ directory to scan directly",
+    )
+    parser.add_argument("--base-kind", default="self", help="Base pointer kind to propagate (default: self)")
+    parser.add_argument("--min-fields", type=int, default=1, help="Minimum inferred fields per struct cluster")
+    parser.add_argument("--limit", type=int, default=200, help="Maximum number of structs in JSON output")
+    parser.add_argument("--cpp-limit", type=int, default=50, help="Maximum number of structs in C++ output")
+    parser.add_argument("--out", type=Path, help="Write JSON report to this path")
+    parser.add_argument("--cpp-out", type=Path, help="Write candidate C++ header to this path")
+    parser.add_argument("--json", action="store_true", help="Print JSON report to stdout")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    if args.db is not None:
+        report = propagate_from_db(
+            args.db,
+            base_kind=args.base_kind,
+            min_fields=args.min_fields,
+            max_structs=args.limit,
+        )
+    else:
+        report = propagate_from_profiles(
+            args.profiles_dir,
+            base_kind=args.base_kind,
+            min_fields=args.min_fields,
+            max_structs=args.limit,
+        )
+
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    if args.cpp_out is not None:
+        args.cpp_out.parent.mkdir(parents=True, exist_ok=True)
+        args.cpp_out.write_text(
+            render_cpp_structs(report, max_structs=args.cpp_limit),
+            encoding="utf-8",
+        )
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    elif args.out is None and args.cpp_out is None:
+        _print_human_report(report, max_structs=min(15, args.cpp_limit))
+    else:
+        s = report["summary"]
+        print(
+            f"Propagated {s['total_clusters']} cluster(s), {s['total_fields_inferred']} field(s) "
+            f"from {s['functions_with_field_evidence']} function(s)."
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
