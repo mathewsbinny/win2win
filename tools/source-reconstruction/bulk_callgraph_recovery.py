@@ -26,6 +26,8 @@ from collections import Counter
 from dataclasses import dataclass
 import hashlib
 import json
+import multiprocessing
+import os
 from pathlib import Path
 import re
 import struct
@@ -6386,6 +6388,183 @@ def _discover_aligned_prologue_targets(tstart: int, tdata: bytes) -> set[int]:
     return pad_targets
 
 
+def _find_exec_sec(
+    addr: int, exec_sections: list[tuple[int, int, bytes]]
+) -> tuple[int, int, bytes] | None:
+    for s_va, s_end, s_data in exec_sections:
+        if s_va <= addr < s_end:
+            return (s_va, s_end, s_data)
+    return None
+
+
+def _analyze_callgraph_va(
+    va: int,
+    md: Cs,
+    exec_sections: list[tuple[int, int, bytes]],
+    exec_ranges: list[tuple[int, int]],
+    writable_ranges: list[tuple[int, int]],
+    readable_ranges: list[tuple[int, int]],
+    ex_starts: list[int],
+    ex_ends: list[int],
+) -> tuple[int, int, str, dict[str, Any]] | None:
+    sec_info = _find_exec_sec(va, exec_sections)
+    if sec_info is None:
+        return None
+    s_start, s_end, s_data = sec_info
+    sw_tables: dict[int, tuple[str, list[int], int | None]] = {}
+    extracted = _extract_function_insns(
+        md, s_data, s_start, s_end, va, switch_tables=sw_tables, exec_ranges=exec_ranges
+    )
+    if extracted is None:
+        return None
+    insns, end_va = extracted
+    if _range_overlaps_merged(va, end_va, ex_starts, ex_ends):
+        return None
+    addr_to_idx = {ins.address: i for i, ins in enumerate(insns)}
+    ir = _exec_path(
+        insns,
+        addr_to_idx,
+        0,
+        _SymState(),
+        s_start,
+        s_end,
+        va,
+        writable_ranges,
+        readable_ranges,
+        MAX_BRANCHES,
+        switch_tables=sw_tables or None,
+        exec_ranges=exec_ranges,
+    )
+    if ir is None:
+        return None
+    # If the function mutates `this` (or needs a private `obj_mut` slice for `ptr_write`
+    # through `this_field`), all `this_field` reads must fit within [0, MAX_MUT_OFFSET].
+    _ptr_reads, _ptr_writes = _collect_ptr_accesses(ir)
+    has_ptr2_ir = any(o["kind"] in ("ptr2", "ptr3") for o, _ in _ptr_reads) or any(
+        o["kind"] in ("ptr2", "ptr3") for o, _ in _ptr_writes
+    )
+    needs_priv_this = (
+        ir["mutates_this"]
+        or any(
+            o["kind"] == "this_field"
+            or (o["kind"] == "ptr2" and o.get("s") == "this_field")
+            or (o["kind"] == "ptr3" and str(o.get("s", "")).startswith("this_field:"))
+            for o, _ in _ptr_writes
+        )
+        or (has_ptr2_ir and any(o["kind"] == "this_field" for o, _ in _ptr_reads))
+    )
+    if needs_priv_this:
+        read_offs = _collect_this_read_offsets(ir)
+        if any(off < 0 or off > MAX_MUT_OFFSET for off in read_offs):
+            return None
+    if ir.get("has_structured_loop"):
+        def _early_exit_cleanup_ok(node: dict[str, Any], expected_cleanup: int) -> bool:
+            st_list = node["steps"] if node["kind"] == "leaf_end" else node["prefix_steps"]
+            for st in st_list:
+                if st["op"] == "loop_do_while":
+                    def _chk_lb(lb: dict[str, Any]) -> bool:
+                        nk = lb["kind"]
+                        if nk in ("loop_latch", "loop_break"):
+                            return True
+                        if nk == "loop_early_exit":
+                            return lb["ir"]["ret_cleanup"] == expected_cleanup and _early_exit_cleanup_ok(
+                                lb["ir"], expected_cleanup
+                            )
+                        return _chk_lb(lb["taken"]) and _chk_lb(lb["fall"])
+                    if not _chk_lb(st["body"]):
+                        return False
+            if node["kind"] == "branch_end":
+                return _early_exit_cleanup_ok(node["taken"], expected_cleanup) and _early_exit_cleanup_ok(
+                    node["fall"], expected_cleanup
+                )
+            return True
+
+        if not _early_exit_cleanup_ok(ir, ir["ret_cleanup"]):
+            return None
+    fam = _classify_ir(ir)
+    if fam is None:
+        return None
+
+    # Reject functions whose globals are not 4-byte aligned (keeps u32 mapping clean)
+    raw_bytes = s_data[va - s_start : end_va - s_start]
+    func_sha = hashlib.sha256(raw_bytes).hexdigest()
+    entry = {
+        "va": f"0x{va:08x}",
+        "end": f"0x{end_va:08x}",
+        "size": end_va - va,
+        "sha256": func_sha,
+        "family": fam,
+        "ir": _ir_to_jsonable(ir),
+    }
+    return (va, end_va, fam, entry)
+
+
+_CG_WORKER_STATE: dict[str, Any] = {}
+
+
+def _cg_worker_init(pe_path_str: str, ex_starts: list[int], ex_ends: list[int]) -> None:
+    """Windows-safe multiprocessing worker initializer: load PE once per worker."""
+    raw_pe = Path(pe_path_str).read_bytes()
+    with pefile.PE(data=raw_pe, fast_load=True) as pe:
+        base = pe.OPTIONAL_HEADER.ImageBase
+        writable_ranges: list[tuple[int, int]] = []
+        readable_ranges: list[tuple[int, int]] = []
+        exec_sections: list[tuple[int, int, bytes]] = []
+        for sec in pe.sections:
+            s_va = base + sec.VirtualAddress
+            s_end = s_va + max(sec.Misc_VirtualSize, sec.SizeOfRawData)
+            if sec.Characteristics & 0x80000000:  # IMAGE_SCN_MEM_WRITE
+                writable_ranges.append((s_va, s_end))
+            if sec.Characteristics & 0x40000000:  # IMAGE_SCN_MEM_READ
+                readable_ranges.append((s_va, s_end))
+            if sec.Characteristics & 0x20000000:  # IMAGE_SCN_MEM_EXECUTE
+                s_data = sec.get_data()
+                if s_data:
+                    exec_sections.append((s_va, s_va + len(s_data), s_data))
+        exec_sections.sort(key=lambda item: item[0])
+        exec_ranges: list[tuple[int, int]] = [(s_va, s_end) for s_va, s_end, _ in exec_sections]
+    md = Cs(CS_ARCH_X86, CS_MODE_32)
+    md.detail = True
+    _CG_WORKER_STATE.clear()
+    _CG_WORKER_STATE.update(
+        {
+            "md": md,
+            "writable_ranges": writable_ranges,
+            "readable_ranges": readable_ranges,
+            "exec_sections": exec_sections,
+            "exec_ranges": exec_ranges,
+            "ex_starts": ex_starts,
+            "ex_ends": ex_ends,
+        }
+    )
+
+
+def _cg_worker_chunk(vas: list[int]) -> list[tuple[int, int, str, dict[str, Any]]]:
+    st = _CG_WORKER_STATE
+    md = st["md"]
+    exec_sections = st["exec_sections"]
+    exec_ranges = st["exec_ranges"]
+    writable_ranges = st["writable_ranges"]
+    readable_ranges = st["readable_ranges"]
+    ex_starts = st["ex_starts"]
+    ex_ends = st["ex_ends"]
+    out: list[tuple[int, int, str, dict[str, Any]]] = []
+    for va in vas:
+        res = _analyze_callgraph_va(
+            va,
+            md,
+            exec_sections,
+            exec_ranges,
+            writable_ranges,
+            readable_ranges,
+            ex_starts,
+            ex_ends,
+        )
+        if res is not None:
+            out.append(res)
+    return out
+
+
 def scan_callgraph_functions(
     pe_path: Path,
     *,
@@ -6393,6 +6572,7 @@ def scan_callgraph_functions(
     exclude_vas: set[int] | None = None,
     include_vtables: bool = False,
     scan_mode: str = "calls",
+    workers: int = 1,
 ) -> dict[str, Any]:
     """Scan `.text` function candidates in `pe_path` and classify non-leaf call-graph functions.
 
@@ -6439,12 +6619,6 @@ def scan_callgraph_functions(
         exec_sections.sort(key=lambda item: item[0])
         exec_ranges: list[tuple[int, int]] = [(s_va, s_end) for s_va, s_end, _ in exec_sections]
 
-        def _find_exec_sec(addr: int) -> tuple[int, int, bytes] | None:
-            for s_va, s_end, s_data in exec_sections:
-                if s_va <= addr < s_end:
-                    return (s_va, s_end, s_data)
-            return None
-
         # Discover all direct `call rel32` (0xE8) targets across all executable PE sections
         call_targets: set[int] = set()
         for s_va, _s_end, s_data in exec_sections:
@@ -6452,7 +6626,7 @@ def scan_callgraph_functions(
                 if s_data[i] == 0xE8:
                     rel = struct.unpack_from("<i", s_data, i + 1)[0]
                     dst = s_va + i + 5 + rel
-                    dst_sec = _find_exec_sec(dst)
+                    dst_sec = _find_exec_sec(dst, exec_sections)
                     if dst_sec is not None:
                         d_start, _d_end, d_data = dst_sec
                         if d_data[dst - d_start] not in (0xCC, 0x90, 0x00):
@@ -6482,112 +6656,55 @@ def scan_callgraph_functions(
         else:
             remaining.append(va)
 
-    md = Cs(CS_ARCH_X86, CS_MODE_32)
-    md.detail = True
-
+    eff_workers = (os.cpu_count() or 1) if workers == 0 else max(1, workers)
     family_counts: Counter[str] = Counter()
     functions: list[dict[str, Any]] = []
     last_accepted_end = 0
 
-    for va in remaining:
-        if va < last_accepted_end:
-            family_counts["other"] += 1
-            continue
-        sec_info = _find_exec_sec(va)
-        if sec_info is None:
-            family_counts["other"] += 1
-            continue
-        s_start, s_end, s_data = sec_info
-        sw_tables: dict[int, tuple[str, list[int], int | None]] = {}
-        extracted = _extract_function_insns(
-            md, s_data, s_start, s_end, va, switch_tables=sw_tables, exec_ranges=exec_ranges
-        )
-        if extracted is None:
-            family_counts["other"] += 1
-            continue
-        insns, end_va = extracted
-        if _range_overlaps_merged(va, end_va, ex_starts, ex_ends):
-            family_counts["other"] += 1
-            continue
-        addr_to_idx = {ins.address: i for i, ins in enumerate(insns)}
-        ir = _exec_path(
-            insns,
-            addr_to_idx,
-            0,
-            _SymState(),
-            s_start,
-            s_end,
-            va,
-            writable_ranges,
-            readable_ranges,
-            MAX_BRANCHES,
-            switch_tables=sw_tables or None,
-            exec_ranges=exec_ranges,
-        )
-        if ir is None:
-            family_counts["other"] += 1
-            continue
-        # If the function mutates `this` (or needs a private `obj_mut` slice for `ptr_write`
-        # through `this_field`), all `this_field` reads must fit within [0, MAX_MUT_OFFSET].
-        _ptr_reads, _ptr_writes = _collect_ptr_accesses(ir)
-        has_ptr2_ir = any(o["kind"] in ("ptr2", "ptr3") for o, _ in _ptr_reads) or any(o["kind"] in ("ptr2", "ptr3") for o, _ in _ptr_writes)
-        needs_priv_this = (
-            ir["mutates_this"]
-            or any(
-                o["kind"] == "this_field"
-                or (o["kind"] == "ptr2" and o.get("s") == "this_field")
-                or (o["kind"] == "ptr3" and str(o.get("s", "")).startswith("this_field:"))
-                for o, _ in _ptr_writes
+    if eff_workers > 1 and len(remaining) >= 2:
+        chunk_size = max(1, min(1500, (len(remaining) + eff_workers * 4 - 1) // (eff_workers * 4)))
+        chunks = [remaining[i : i + chunk_size] for i in range(0, len(remaining), chunk_size)]
+        accepted_all: list[tuple[int, int, str, dict[str, Any]]] = []
+        with multiprocessing.Pool(
+            processes=eff_workers,
+            initializer=_cg_worker_init,
+            initargs=(str(pe_path), ex_starts, ex_ends),
+        ) as pool:
+            for chunk_out in pool.imap_unordered(_cg_worker_chunk, chunks):
+                if chunk_out:
+                    accepted_all.extend(chunk_out)
+        accepted_all.sort(key=lambda item: item[0])
+        for va, end_va, fam, entry in accepted_all:
+            if va < last_accepted_end:
+                continue
+            family_counts[fam] += 1
+            last_accepted_end = max(last_accepted_end, end_va)
+            functions.append(entry)
+        family_counts["other"] = len(remaining) - len(functions)
+    else:
+        md = Cs(CS_ARCH_X86, CS_MODE_32)
+        md.detail = True
+        for va in remaining:
+            if va < last_accepted_end:
+                family_counts["other"] += 1
+                continue
+            res = _analyze_callgraph_va(
+                va,
+                md,
+                exec_sections,
+                exec_ranges,
+                writable_ranges,
+                readable_ranges,
+                ex_starts,
+                ex_ends,
             )
-            or (has_ptr2_ir and any(o["kind"] == "this_field" for o, _ in _ptr_reads))
-        )
-        if needs_priv_this:
-            read_offs = _collect_this_read_offsets(ir)
-            if any(off < 0 or off > MAX_MUT_OFFSET for off in read_offs):
+            if res is None:
                 family_counts["other"] += 1
                 continue
-        if ir.get("has_structured_loop"):
-            def _early_exit_cleanup_ok(node: dict[str, Any], expected_cleanup: int) -> bool:
-                st_list = node["steps"] if node["kind"] == "leaf_end" else node["prefix_steps"]
-                for st in st_list:
-                    if st["op"] == "loop_do_while":
-                        def _chk_lb(lb: dict[str, Any]) -> bool:
-                            nk = lb["kind"]
-                            if nk in ("loop_latch", "loop_break"):
-                                return True
-                            if nk == "loop_early_exit":
-                                return lb["ir"]["ret_cleanup"] == expected_cleanup and _early_exit_cleanup_ok(lb["ir"], expected_cleanup)
-                            return _chk_lb(lb["taken"]) and _chk_lb(lb["fall"])
-                        if not _chk_lb(st["body"]):
-                            return False
-                if node["kind"] == "branch_end":
-                    return _early_exit_cleanup_ok(node["taken"], expected_cleanup) and _early_exit_cleanup_ok(node["fall"], expected_cleanup)
-                return True
-
-            if not _early_exit_cleanup_ok(ir, ir["ret_cleanup"]):
-                family_counts["other"] += 1
-                continue
-        fam = _classify_ir(ir)
-        if fam is None:
-            family_counts["other"] += 1
-            continue
-
-        # Reject functions whose globals are not 4-byte aligned (keeps u32 mapping clean)
-        raw_bytes = s_data[va - s_start : end_va - s_start]
-        func_sha = hashlib.sha256(raw_bytes).hexdigest()
-
-        family_counts[fam] += 1
-        last_accepted_end = max(last_accepted_end, end_va)
-        functions.append(
-            {
-                "va": f"0x{va:08x}",
-                "end": f"0x{end_va:08x}",
-                "size": end_va - va,
-                "sha256": func_sha,
-                "family": fam,
-                "ir": _ir_to_jsonable(ir),
-            }
-        )
+            _va, end_va, fam, entry = res
+            family_counts[fam] += 1
+            last_accepted_end = max(last_accepted_end, end_va)
+            functions.append(entry)
 
     auto_count = len(functions)
     ordered_counts: dict[str, int] = {}
@@ -10272,6 +10389,12 @@ def main(argv: list[str] | None = None) -> int:
         metavar="FILE",
         help="Optional .json (from hot_path_prioritizer.py) or .txt hex VA list to prioritize at the front of emitted shards",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Number of worker processes for parallel census scanning (1=single-process default, 0=os.cpu_count())",
+    )
     args = parser.parse_args(argv)
 
     exclude_ranges = [parse_range(spec) for spec in args.exclude_range]
@@ -10290,6 +10413,7 @@ def main(argv: list[str] | None = None) -> int:
         exclude_vas=exclude_vas,
         include_vtables=args.include_vtables,
         scan_mode=args.scan_mode,
+        workers=args.workers,
     )
 
     if args.census is not None:

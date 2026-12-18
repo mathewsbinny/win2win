@@ -16,6 +16,8 @@ import argparse
 from collections import Counter
 import hashlib
 import json
+import multiprocessing
+import os
 from pathlib import Path
 import re
 import struct
@@ -9178,19 +9180,117 @@ def classify_leaf_function(
     }
 
 
+_LEAF_WORKER_STATE: dict[str, Any] = {}
+
+
+def _leaf_worker_init(pe_path_str: str) -> None:
+    """Windows-safe multiprocessing worker initializer: load PE once per worker."""
+    pe_bytes = Path(pe_path_str).read_bytes()
+    pe = pefile.PE(data=pe_bytes, fast_load=True)
+    try:
+        text_sec = _find_text_section(pe)
+        base = int(pe.OPTIONAL_HEADER.ImageBase)
+        text_va_base = base + int(text_sec.VirtualAddress)
+        text_bytes = text_sec.get_data()
+        vsize = int(text_sec.Misc_VirtualSize)
+        valid_len = min(len(text_bytes), vsize) if vsize > 0 else len(text_bytes)
+        data_ranges = _non_exec_data_ranges(pe)
+        rdata_secs = _readonly_data_sections(pe)
+    finally:
+        pe.close()
+    md = Cs(CS_ARCH_X86, CS_MODE_32)
+    md.detail = True
+    _LEAF_WORKER_STATE.clear()
+    _LEAF_WORKER_STATE.update(
+        {
+            "md": md,
+            "text_bytes": text_bytes,
+            "text_va_base": text_va_base,
+            "valid_len": valid_len,
+            "data_ranges": data_ranges,
+            "rdata_secs": rdata_secs,
+        }
+    )
+
+
+def _analyze_leaf_va(
+    va: int,
+    callsite_count: int,
+    vtable_ref_count: int | None,
+    text_bytes: bytes,
+    text_va_base: int,
+    valid_len: int,
+    md: Cs,
+    data_ranges: list[tuple[int, int]],
+    rdata_secs: list[tuple[int, int, bytes]],
+) -> tuple[dict[str, Any], str, str | None]:
+    insns, end_va, raw = _disasm_from_text(
+        text_bytes, text_va_base, valid_len, md, va
+    )
+    cls_info = classify_leaf_function(
+        insns, data_ranges=data_ranges, rdata_secs=rdata_secs
+    )
+    fam = cls_info["family"]
+    other_sig = cls_info.get("mnemonic_signature", "") if fam == "other" else None
+
+    entry: dict[str, Any] = {
+        "va": hex32(va),
+        "end_va": hex32(end_va),
+        "size": len(raw),
+        "sha256": sha256_hex(raw),
+        "callsite_count": callsite_count,
+        "family": fam,
+        "auto_emittable": fam in AUTO_EMITTABLE_FAMILIES,
+        "disasm": " ; ".join(f"{ins.mnemonic} {ins.op_str}".strip() for ins in insns[:6]),
+    }
+    if vtable_ref_count is not None:
+        entry["vtable_ref_count"] = vtable_ref_count
+    for k, v in cls_info.items():
+        if k != "family":
+            entry[k] = v
+    return (entry, fam, other_sig)
+
+
+def _leaf_worker_chunk(
+    items: list[tuple[int, int, int | None]]
+) -> list[tuple[dict[str, Any], str, str | None]]:
+    st = _LEAF_WORKER_STATE
+    md = st["md"]
+    text_bytes = st["text_bytes"]
+    text_va_base = st["text_va_base"]
+    valid_len = st["valid_len"]
+    data_ranges = st["data_ranges"]
+    rdata_secs = st["rdata_secs"]
+    out: list[tuple[dict[str, Any], str, str | None]] = []
+    for va, callsite_count, vtable_ref_count in items:
+        out.append(
+            _analyze_leaf_va(
+                va,
+                callsite_count,
+                vtable_ref_count,
+                text_bytes,
+                text_va_base,
+                valid_len,
+                md,
+                data_ranges,
+                rdata_secs,
+            )
+        )
+    return out
+
+
 def scan_leaf_functions(
     pe_path: Path,
     *,
     exclude_ranges: list[tuple[int, int]] | tuple[tuple[int, int], ...] = (),
     include_vtables: bool = False,
     exclude_vas: set[int] | None = None,
+    workers: int = 1,
 ) -> dict[str, Any]:
     """Scan `.text` `call rel32` targets (and optionally `.rdata`/`.data` vtable pointers) and classify leaf shapes."""
     pe_bytes = pe_path.read_bytes()
     image_sha = sha256_hex(pe_bytes)
     pe = pefile.PE(data=pe_bytes, fast_load=True)
-    md = Cs(CS_ARCH_X86, CS_MODE_32)
-    md.detail = True
 
     functions_out: list[dict[str, Any]] = []
     family_counts: Counter[str] = Counter()
@@ -9213,37 +9313,47 @@ def scan_leaf_functions(
 
         data_ranges = _non_exec_data_ranges(pe)
         rdata_secs = _readonly_data_sections(pe)
-
-        for va in candidate_vas:
-            insns, end_va, raw = _disasm_from_text(
-                text_bytes, text_va_base, valid_len, md, va
-            )
-            cls_info = classify_leaf_function(
-                insns, data_ranges=data_ranges, rdata_secs=rdata_secs
-            )
-            fam = cls_info["family"]
-            family_counts[fam] += 1
-            if fam == "other":
-                other_sigs[cls_info.get("mnemonic_signature", "")] += 1
-
-            entry: dict[str, Any] = {
-                "va": hex32(va),
-                "end_va": hex32(end_va),
-                "size": len(raw),
-                "sha256": sha256_hex(raw),
-                "callsite_count": call_counts.get(va, 0),
-                "family": fam,
-                "auto_emittable": fam in AUTO_EMITTABLE_FAMILIES,
-                "disasm": " ; ".join(f"{ins.mnemonic} {ins.op_str}".strip() for ins in insns[:6]),
-            }
-            if include_vtables:
-                entry["vtable_ref_count"] = vtable_counts.get(va, 0)
-            for k, v in cls_info.items():
-                if k != "family":
-                    entry[k] = v
-            functions_out.append(entry)
     finally:
         pe.close()
+
+    eff_workers = (os.cpu_count() or 1) if workers == 0 else max(1, workers)
+    if eff_workers > 1 and len(candidate_vas) >= 2:
+        chunk_size = max(1, min(1500, (len(candidate_vas) + eff_workers * 4 - 1) // (eff_workers * 4)))
+        work_items: list[tuple[int, int, int | None]] = [
+            (va, call_counts.get(va, 0), vtable_counts.get(va, 0) if include_vtables else None)
+            for va in candidate_vas
+        ]
+        chunks = [work_items[i : i + chunk_size] for i in range(0, len(work_items), chunk_size)]
+        with multiprocessing.Pool(
+            processes=eff_workers,
+            initializer=_leaf_worker_init,
+            initargs=(str(pe_path),),
+        ) as pool:
+            for chunk_out in pool.map(_leaf_worker_chunk, chunks):
+                for entry, fam, other_sig in chunk_out:
+                    family_counts[fam] += 1
+                    if other_sig is not None:
+                        other_sigs[other_sig] += 1
+                    functions_out.append(entry)
+    else:
+        md = Cs(CS_ARCH_X86, CS_MODE_32)
+        md.detail = True
+        for va in candidate_vas:
+            entry, fam, other_sig = _analyze_leaf_va(
+                va,
+                call_counts.get(va, 0),
+                vtable_counts.get(va, 0) if include_vtables else None,
+                text_bytes,
+                text_va_base,
+                valid_len,
+                md,
+                data_ranges,
+                rdata_secs,
+            )
+            family_counts[fam] += 1
+            if other_sig is not None:
+                other_sigs[other_sig] += 1
+            functions_out.append(entry)
 
     total_candidates = len(functions_out)
     classified_count = sum(cnt for fam, cnt in family_counts.items() if fam != "other")
@@ -14511,6 +14621,12 @@ def main(argv: list[str] | None = None) -> int:
         metavar="FILE",
         help="Optional .json (from hot_path_prioritizer.py) or .txt hex VA list to prioritize at the front of emitted shards",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Number of worker processes for parallel census scanning (1=single-process default, 0=os.cpu_count())",
+    )
     args = parser.parse_args(argv)
 
     include_vtables = bool(args.include_vtables or args.scan_mode == "full")
@@ -14527,6 +14643,7 @@ def main(argv: list[str] | None = None) -> int:
         exclude_ranges=exclude_ranges,
         include_vtables=include_vtables,
         exclude_vas=exclude_vas if exclude_vas else None,
+        workers=args.workers,
     )
 
     if args.census is not None:

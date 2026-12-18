@@ -141,6 +141,12 @@ jobs:
         run: python -B tests/test_bulk_leaf_recovery.py -v
       - name: Verify Stage S3 bottom-up call-graph & tail-call bulk lifter
         run: python -B tests/test_bulk_callgraph_recovery.py -v
+      - name: Verify Stage S3 O(N) basic-block general CFG lifter
+        run: python -B tests/test_bulk_cfg_recovery.py -v
+      - name: Verify Stage S3 parallel verifier built-in auto-bisect
+        run: python -B tests/test_verify_profiles_parallel.py -v
+      - name: Verify Stage S3 headless Ghidra giant-function batch bridge
+        run: python -B tests/test_ghidra_batch_giant.py -v
       - name: Verify Stage S5 Phase 2 value-width and layout classifier
         run: python -B tests/test_classify_widths.py -v
       - name: Verify Stage S5 Clang x64 widening contracts

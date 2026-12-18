@@ -1735,6 +1735,34 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
             self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
             self.assertEqual(width_report["summary"]["function_count"], 6)
 
+    def test_parallel_workers_bit_exact_determinism(self) -> None:
+        pe_bytes, _vas = build_synthetic_callgraph_pe32()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synth_parallel_cg.exe"
+            pe_path.write_bytes(pe_bytes)
+
+            c1 = bulk_callgraph_recovery.scan_callgraph_functions(pe_path, workers=1)
+            c2 = bulk_callgraph_recovery.scan_callgraph_functions(pe_path, workers=2)
+            c4 = bulk_callgraph_recovery.scan_callgraph_functions(pe_path, workers=4)
+
+            s1 = json.dumps(c1, indent=2)
+            self.assertEqual(s1, json.dumps(c2, indent=2))
+            self.assertEqual(s1, json.dumps(c4, indent=2))
+            self.assertGreater(c1["auto_emittable_functions"], 0)
+
+            out1 = tmp_path / "census_w1.json"
+            out2 = tmp_path / "census_w2.json"
+            self.assertEqual(
+                bulk_callgraph_recovery.main(["--pe", str(pe_path), "--census", str(out1), "--workers", "1"]),
+                0,
+            )
+            self.assertEqual(
+                bulk_callgraph_recovery.main(["--pe", str(pe_path), "--census", str(out2), "--workers", "2"]),
+                0,
+            )
+            self.assertEqual(out1.read_bytes(), out2.read_bytes())
+
 
 if __name__ == "__main__":
     unittest.main()

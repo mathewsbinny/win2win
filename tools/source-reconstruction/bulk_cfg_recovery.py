@@ -1,0 +1,3432 @@
+"""Basic-Block General CFG Lifter for Win32 PE32/i386 images.
+
+Replaces O(2^N) path-enumeration with an O(N) basic-block CFG lifter:
+  1. Disassembles each candidate x86-32 function once into a CFG of BasicBlocks
+     (`BasicBlock`, `CFGFunction`, `SwitchInfo`).
+  2. Lifts each basic block once (`lift_cfg_to_cpp`) into clean, warning-free
+     C++20 with explicit guest register state, a real 4 KiB local stack frame
+     (`frame[4096]` mapped to `[0x31003000..0x31004000)`), SSE/SSE2 registers,
+     x87 FPU stack, explicit flags (`cf`, `zf`, `sf`, `of`, `pf`), jump-table
+     `switch` dispatch, loop iteration guards, and `ops->call_fn` / `ops->read_*`
+     / `ops->write_*` callbacks.
+  3. Supports multi-core `--census` with `--exclude-profiles-dir` and
+     `--exclude-vas-json`, and `--emit-profile` sharding (`--offset`, `--limit`)
+     emitting `win2win.reconstruction-profile.v1` profiles compatible with
+     `run_profile.py`, `classify_widths.py` (0 unknown fields), and MSVC
+     `/W4 /WX /O2 /EHsc /std:c++20` (0 warnings).
+"""
+
+from __future__ import annotations
+
+import argparse
+import bisect
+from collections import Counter
+import concurrent.futures
+from dataclasses import dataclass, field
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import sys
+from typing import Any
+
+from capstone import CS_ARCH_X86, CS_MODE_32, Cs
+from capstone.x86 import (
+    X86_OP_IMM,
+    X86_OP_MEM,
+    X86_OP_REG,
+    X86_REG_AH,
+    X86_REG_AL,
+    X86_REG_AX,
+    X86_REG_BH,
+    X86_REG_BL,
+    X86_REG_BP,
+    X86_REG_BX,
+    X86_REG_CH,
+    X86_REG_CL,
+    X86_REG_CX,
+    X86_REG_DH,
+    X86_REG_DI,
+    X86_REG_DL,
+    X86_REG_DX,
+    X86_REG_EAX,
+    X86_REG_EBP,
+    X86_REG_EBX,
+    X86_REG_ECX,
+    X86_REG_EDI,
+    X86_REG_EDX,
+    X86_REG_ESI,
+    X86_REG_ESP,
+    X86_REG_INVALID,
+    X86_REG_SI,
+    X86_REG_ST0,
+    X86_REG_ST1,
+    X86_REG_ST2,
+    X86_REG_ST3,
+    X86_REG_ST4,
+    X86_REG_ST5,
+    X86_REG_ST6,
+    X86_REG_ST7,
+    X86_REG_XMM0,
+    X86_REG_XMM1,
+    X86_REG_XMM2,
+    X86_REG_XMM3,
+    X86_REG_XMM4,
+    X86_REG_XMM5,
+    X86_REG_XMM6,
+    X86_REG_XMM7,
+)
+import pefile
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from reconstruction_runner import X86Emulator, resolve_iat  # noqa: E402
+
+CENSUS_SCHEMA = "win2win.cfg-census.v1"
+PROFILE_SCHEMA = "win2win.reconstruction-profile.v1"
+
+# Limits for O(N) CFG lifting
+MAX_FUNC_BYTES = 2048
+MAX_FUNC_INSNS = 400
+MAX_FUNC_ARGS = 8
+MAX_STEP_BUDGET = 4096
+
+# Virtual memory layout shared identically between Unicorn (`profile.json`) and C++ (`fixture_entry.cpp`)
+STACK_FRAME_BASE_VA = 0x31003000
+STACK_FRAME_SIZE = 0x1000
+STACK_TOP_VA = 0x31003F00
+RETURN_SENTINEL_VA = 0x20001000
+
+CALL_LOG_IDX_VA = 0x30100000
+CALL_LOG_VA = 0x30110000
+CALL_LOG_SIZE = 0x80000  # 131,072 u32 words
+
+OBJ_MUT_BASE_VA = 0x30400000
+OBJ_MUT_STRIDE = 0x400  # 1024 bytes per function
+OBJ_MUT_THIS_OFFSET = 0x100  # allows [-0x100 .. +0x2FC]
+
+AUX_MEM_VA = 0x30800000
+AUX_MEM_SIZE = 0x4000  # 16 KiB
+AUX_PTR_VA = AUX_MEM_VA + 0x100  # allows [-0x100 .. +0x3EFC]
+
+TRAMP_BASE_VA = 0x20010000
+TRAMP_STRIDE = 0x60
+
+# Register maps
+REG32_MAP: dict[int, str] = {
+    X86_REG_EAX: "eax",
+    X86_REG_ECX: "ecx",
+    X86_REG_EDX: "edx",
+    X86_REG_EBX: "ebx",
+    X86_REG_ESI: "esi",
+    X86_REG_EDI: "edi",
+    X86_REG_EBP: "ebp",
+    X86_REG_ESP: "esp",
+}
+
+REG16_MAP: dict[int, str] = {
+    X86_REG_AX: "eax",
+    X86_REG_CX: "ecx",
+    X86_REG_DX: "edx",
+    X86_REG_BX: "ebx",
+    X86_REG_SI: "esi",
+    X86_REG_DI: "edi",
+    X86_REG_BP: "ebp",
+}
+
+REG8L_MAP: dict[int, str] = {
+    X86_REG_AL: "eax",
+    X86_REG_CL: "ecx",
+    X86_REG_DL: "edx",
+    X86_REG_BL: "ebx",
+}
+
+REG8H_MAP: dict[int, str] = {
+    X86_REG_AH: "eax",
+    X86_REG_CH: "ecx",
+    X86_REG_DH: "edx",
+    X86_REG_BH: "ebx",
+}
+
+XMM_MAP: dict[int, int] = {
+    X86_REG_XMM0: 0,
+    X86_REG_XMM1: 1,
+    X86_REG_XMM2: 2,
+    X86_REG_XMM3: 3,
+    X86_REG_XMM4: 4,
+    X86_REG_XMM5: 5,
+    X86_REG_XMM6: 6,
+    X86_REG_XMM7: 7,
+}
+
+ST_MAP: dict[int, int] = {
+    X86_REG_ST0: 0,
+    X86_REG_ST1: 1,
+    X86_REG_ST2: 2,
+    X86_REG_ST3: 3,
+    X86_REG_ST4: 4,
+    X86_REG_ST5: 5,
+    X86_REG_ST6: 6,
+    X86_REG_ST7: 7,
+}
+
+JCC_COND: dict[str, str] = {
+    "je": "st.zf",
+    "jz": "st.zf",
+    "jne": "!st.zf",
+    "jnz": "!st.zf",
+    "jb": "st.cf",
+    "jnae": "st.cf",
+    "jc": "st.cf",
+    "jae": "!st.cf",
+    "jnb": "!st.cf",
+    "jnc": "!st.cf",
+    "jbe": "(st.cf || st.zf)",
+    "jna": "(st.cf || st.zf)",
+    "ja": "(!st.cf && !st.zf)",
+    "jnbe": "(!st.cf && !st.zf)",
+    "jl": "(st.sf != st.of)",
+    "jnge": "(st.sf != st.of)",
+    "jge": "(st.sf == st.of)",
+    "jnl": "(st.sf == st.of)",
+    "jle": "(st.zf || (st.sf != st.of))",
+    "jng": "(st.zf || (st.sf != st.of))",
+    "jg": "(!st.zf && (st.sf == st.of))",
+    "jnle": "(!st.zf && (st.sf == st.of))",
+    "js": "st.sf",
+    "jns": "!st.sf",
+    "jo": "st.of",
+    "jno": "!st.of",
+    "jp": "st.pf",
+    "jpe": "st.pf",
+    "jnp": "!st.pf",
+    "jpo": "!st.pf",
+}
+
+SETCC_COND: dict[str, str] = {f"set{k[1:]}": v for k, v in JCC_COND.items()}
+CMOVCC_COND: dict[str, str] = {f"cmov{k[1:]}": v for k, v in JCC_COND.items()}
+
+SUPPORTED_MNEMONICS: frozenset[str] = frozenset(
+    {
+        # Control flow
+        "jmp", "call", "ret", "retn", "nop", "fnop", "jecxz", "loop", "loope", "loopne",
+        *JCC_COND.keys(),
+        *SETCC_COND.keys(),
+        *CMOVCC_COND.keys(),
+        # Data movement & stack
+        "mov", "movzx", "movsx", "lea", "xchg", "bswap", "push", "pop", "leave",
+        "cdq", "cwde", "cbw", "cwd", "sahf", "lahf",
+        # Integer ALU
+        "add", "adc", "sub", "sbb", "inc", "dec", "neg", "not",
+        "and", "or", "xor", "test", "cmp",
+        "imul", "mul", "idiv", "div",
+        "shl", "sal", "shr", "sar", "rol", "ror", "shld", "shrd",
+        "bt", "bts", "btr", "btc", "bsf", "bsr", "xadd", "cmpxchg",
+        # String ops
+        "movsb", "movsw", "movsd", "stosb", "stosw", "stosd",
+        "rep movsb", "rep movsw", "rep movsd", "rep stosb", "rep stosw", "rep stosd",
+        # SSE / SSE2 scalar & packed
+        "movss", "addss", "subss", "mulss", "divss", "sqrtss", "minss", "maxss",
+        "rcpss", "rsqrtss", "comiss", "ucomiss", "cmpss",
+        "cvtsi2ss", "cvttss2si", "cvtss2si", "cvtss2sd", "cvtsd2ss",
+        "addsd", "subsd", "mulsd", "divsd", "sqrtsd", "minsd", "maxsd",
+        "comisd", "ucomisd", "cmpsd", "cvtsi2sd", "cvttsd2si", "cvtsd2si",
+        "movaps", "movups", "movapd", "movupd", "movdqa", "movdqu",
+        "movd", "movq", "movlps", "movhps", "movlpd", "movhpd",
+        "xorps", "xorpd", "pxor", "andps", "andpd", "pand",
+        "andnps", "andnpd", "pandn", "orps", "orpd", "por",
+        "addps", "subps", "mulps", "divps", "minps", "maxps", "sqrtps",
+        "shufps", "pshufd", "unpcklps", "unpckhps", "movlhps", "movhlps",
+        "cvtps2pd", "cvtpd2ps", "cvtdq2ps", "cvttps2dq", "movmskps",
+        # x87 FPU
+        "fld", "fst", "fstp", "fild", "fist", "fistp", "fisttp",
+        "fldz", "fld1", "fldpi", "fchs", "fabs", "fsqrt", "fxch",
+        "fadd", "faddp", "fiadd", "fsub", "fsubp", "fsubr", "fsubrp", "fisub",
+        "fmul", "fmulp", "fimul", "fdiv", "fdivp", "fdivr", "fdivrp", "fidiv",
+        "fcom", "fcomp", "fcompp", "fucom", "fucomp", "fucompp",
+        "fcomi", "fcomip", "fucomi", "fucomip",
+        "fnstsw", "fstsw", "fnstcw", "fstcw", "fldcw", "fclex", "fnclex",
+    }
+)
+
+
+def u32(val: int) -> int:
+    return val & 0xFFFFFFFF
+
+
+def s32(val: int) -> int:
+    val &= 0xFFFFFFFF
+    return val - 0x100000000 if val >= 0x80000000 else val
+
+
+def parse_int(value: int | str) -> int:
+    return int(value, 0) if isinstance(value, str) else int(value)
+
+
+def to_camel(name: str) -> str:
+    return "".join(part.capitalize() for part in re.split(r"[^A-Za-z0-9]+", name) if part)
+
+
+# ---------------------------------------------------------------------------
+# Modular CFG IR Data Structures (designed for Wave 29A dominator structuring)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SwitchInfo:
+    index_reg: str
+    table_va: int
+    cases: list[tuple[int, int]]  # (case_index, target_va)
+    default_va: int | None = None
+
+
+@dataclass
+class DecodedInsn:
+    va: int
+    size: int
+    mnemonic: str
+    op_str: str
+    prefix: tuple[int, ...]
+    operands: list[dict[str, Any]]
+    raw_bytes: bytes
+
+
+@dataclass
+class BasicBlock:
+    va: int
+    end_va: int
+    insns: list[DecodedInsn] = field(default_factory=list)
+    succs: list[int] = field(default_factory=list)
+    switch_info: SwitchInfo | None = None
+    has_back_edge: bool = False
+
+
+@dataclass
+class CFGFunction:
+    va: int
+    end_va: int
+    size: int
+    sha256: str
+    blocks: dict[int, BasicBlock] = field(default_factory=dict)
+    block_order: list[int] = field(default_factory=list)
+    calling_conv: str = "cdecl"
+    ret_imm: int = 0
+    arg_count: int = 0
+    uses_ecx_in: bool = False
+    uses_edx_in: bool = False
+    direct_callees: set[int] = field(default_factory=set)
+    iat_callees: set[int] = field(default_factory=set)
+    indirect_calls: int = 0
+    rdata_reads: set[int] = field(default_factory=set)
+    global_vas: set[int] = field(default_factory=set)
+    ptr_args: set[int] = field(default_factory=set)
+    has_loops: bool = False
+    has_switches: bool = False
+    has_sse: bool = False
+    has_x87: bool = False
+    has_local_frame: bool = False
+    family: str = "cfg_general"
+    reject_reason: str = ""
+
+    @property
+    def emittable(self) -> bool:
+        return not self.reject_reason and bool(self.blocks)
+
+
+# ---------------------------------------------------------------------------
+# PE Helpers & Exclusion Loading
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class PEImageView:
+    image_path: Path
+    image_sha256: str
+    image_base: int
+    text_va: int
+    text_end: int
+    text_data: bytes
+    rdata_ranges: list[tuple[int, int, bytes]]
+    writable_ranges: list[tuple[int, int]]
+    readable_ranges: list[tuple[int, int]]
+    iat_map: dict[int, str]
+
+    def read_bytes(self, va: int, size: int) -> bytes | None:
+        if self.text_va <= va and va + size <= self.text_end:
+            off = va - self.text_va
+            return self.text_data[off : off + size]
+        for start, end, data in self.rdata_ranges:
+            if start <= va and va + size <= end:
+                off = va - start
+                return data[off : off + size]
+        return None
+
+    def read_u32(self, va: int) -> int | None:
+        raw = self.read_bytes(va, 4)
+        if raw is None or len(raw) < 4:
+            return None
+        return struct.unpack("<I", raw)[0]
+
+    def is_in_ranges(self, va: int, ranges: list[tuple[int, int]]) -> bool:
+        for lo, hi in ranges:
+            if lo <= va < hi:
+                return True
+        return False
+
+    def is_rdata(self, va: int) -> bool:
+        for lo, hi, _ in self.rdata_ranges:
+            if lo <= va < hi:
+                return True
+        return False
+
+    def is_writable(self, va: int) -> bool:
+        return self.is_in_ranges(va, self.writable_ranges)
+
+
+def load_pe_view(pe_path: Path) -> PEImageView:
+    raw_pe = pe_path.read_bytes()
+    sha = hashlib.sha256(raw_pe).hexdigest()
+    with pefile.PE(data=raw_pe, fast_load=True) as pe:
+        base = pe.OPTIONAL_HEADER.ImageBase
+        iat_map = resolve_iat(pe)
+        text_sec = None
+        rdata_ranges: list[tuple[int, int, bytes]] = []
+        writable_ranges: list[tuple[int, int]] = []
+        readable_ranges: list[tuple[int, int]] = []
+        for sec in pe.sections:
+            sname = sec.Name.rstrip(b"\x00")
+            s_va = base + sec.VirtualAddress
+            s_data = sec.get_data()
+            s_end = s_va + max(sec.Misc_VirtualSize, len(s_data))
+            if sname == b".text":
+                text_sec = sec
+            if sec.Characteristics & 0x80000000:  # WRITE
+                writable_ranges.append((s_va, s_end))
+            elif sec.Characteristics & 0x40000000:  # READ-only
+                rdata_ranges.append((s_va, s_va + len(s_data), s_data))
+            if sec.Characteristics & 0x40000000:
+                readable_ranges.append((s_va, s_end))
+        if text_sec is None:
+            raise ValueError(f"no .text section found in {pe_path}")
+        t_va = base + text_sec.VirtualAddress
+        t_data = text_sec.get_data()
+        return PEImageView(
+            image_path=pe_path,
+            image_sha256=sha,
+            image_base=base,
+            text_va=t_va,
+            text_end=t_va + len(t_data),
+            text_data=t_data,
+            rdata_ranges=rdata_ranges,
+            writable_ranges=writable_ranges,
+            readable_ranges=readable_ranges,
+            iat_map=iat_map,
+        )
+
+
+def _merge_ranges(ranges: list[tuple[int, int]]) -> tuple[list[int], list[int]]:
+    if not ranges:
+        return [], []
+    ordered = sorted(ranges)
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for lo, hi in ordered[1:]:
+        p_lo, p_hi = merged[-1]
+        if lo <= p_hi:
+            merged[-1] = (p_lo, max(p_hi, hi))
+        else:
+            merged.append((lo, hi))
+    return [r[0] for r in merged], [r[1] for r in merged]
+
+
+def _va_in_merged_ranges(va: int, starts: list[int], ends: list[int]) -> bool:
+    if not starts:
+        return False
+    idx = bisect.bisect_right(starts, va) - 1
+    return idx >= 0 and va < ends[idx]
+
+
+def load_excluded_from_profiles_dir(profiles_dir: Path) -> tuple[set[int], list[tuple[int, int]]]:
+    vas: set[int] = set()
+    ranges: list[tuple[int, int]] = []
+    if not profiles_dir.is_dir():
+        return vas, ranges
+    for pjson in sorted(profiles_dir.glob("*/profile.json")):
+        try:
+            data = json.loads(pjson.read_bytes())
+        except Exception:
+            continue
+        for reg in data.get("regions", {}).values():
+            start = reg.get("start")
+            end = reg.get("end")
+            if start is not None:
+                s = parse_int(start)
+                vas.add(s)
+                if end is not None:
+                    e = parse_int(end)
+                    if e > s:
+                        ranges.append((s, e))
+    return vas, ranges
+
+
+def load_excluded_vas_json(json_path: Path) -> set[int]:
+    """Stream-extract excluded VAs from a census JSON or VA list JSON (fast even for 400+ MB files)."""
+    vas: set[int] = set()
+    va_re = re.compile(r'"va"\s*:\s*"(0x[0-9a-fA-F]+)"')
+    hex_re = re.compile(r'"(0x[0-9a-fA-F]+)"')
+    size_bytes = json_path.stat().st_size
+    if size_bytes < 8_000_000:
+        data = json.loads(json_path.read_bytes())
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict) and "va" in item:
+                    if item.get("family", "") != "other":
+                        vas.add(parse_int(item["va"]))
+                else:
+                    vas.add(parse_int(item))
+            return vas
+        if isinstance(data, dict):
+            if "functions" in data and isinstance(data["functions"], list):
+                for fn in data["functions"]:
+                    if isinstance(fn, dict) and "va" in fn:
+                        if fn.get("family", "") != "other":
+                            vas.add(parse_int(fn["va"]))
+            if "vas" in data and isinstance(data["vas"], list):
+                for v in data["vas"]:
+                    vas.add(parse_int(v))
+            return vas
+    # Large file streaming mode (e.g., 412 MB wave28_census.json)
+    with json_path.open("r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            if '"va":' in line:
+                m = va_re.search(line)
+                if m:
+                    vas.add(int(m.group(1), 16))
+    if not vas:
+        with json_path.open("r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                for m in hex_re.finditer(line):
+                    vas.add(int(m.group(1), 16))
+    return vas
+
+
+# ---------------------------------------------------------------------------
+# Candidate Discovery
+# ---------------------------------------------------------------------------
+
+
+def _is_plausible_entry(tdata: bytes, tstart: int, va: int) -> bool:
+    off = va - tstart
+    if off < 0 or off >= len(tdata):
+        return False
+    b0 = tdata[off]
+    if b0 in (0xCC, 0x90, 0x00, 0xC3):
+        return False
+    if off == 0:
+        return True
+    prev = tdata[off - 1]
+    if prev in (0xCC, 0x90, 0xC3):
+        return True
+    if off >= 3 and tdata[off - 3] == 0xC2:
+        return True
+    # Standard prologues
+    if b0 in (0x55, 0x56, 0x57, 0x53, 0x51, 0x83, 0x81, 0x8B, 0xA1, 0x6A, 0x68, 0xB8, 0x33, 0xD9, 0xF3):
+        return True
+    return False
+
+
+def discover_candidates(view: PEImageView, scan_mode: str = "full") -> tuple[list[int], dict[str, int]]:
+    tstart = view.text_va
+    tend = view.text_end
+    tdata = view.text_data
+
+    # 1. Direct call rel32 (0xE8)
+    call_targets: set[int] = set()
+    pos = 0
+    tlen = len(tdata)
+    while True:
+        idx = tdata.find(b"\xe8", pos)
+        if idx < 0 or idx + 5 > tlen:
+            break
+        rel = struct.unpack_from("<i", tdata, idx + 1)[0]
+        target = tstart + idx + 5 + rel
+        if tstart <= target < tend and tdata[target - tstart] not in (0xCC, 0x90, 0x00):
+            call_targets.add(target)
+        pos = idx + 1
+
+    counts: dict[str, int] = {"call_rel32": len(call_targets)}
+    all_targets = set(call_targets)
+
+    if scan_mode in ("vtables", "full"):
+        # 2. .rdata / .data 4-byte aligned pointers into .text
+        ptr_targets: set[int] = set()
+        for _, _, rdata in view.rdata_ranges:
+            for off in range(0, len(rdata) - 3, 4):
+                va = struct.unpack_from("<I", rdata, off)[0]
+                if tstart <= va < tend and _is_plausible_entry(tdata, tstart, va):
+                    ptr_targets.add(va)
+        counts["rdata_ptrs"] = len(ptr_targets)
+        all_targets |= ptr_targets
+
+    if scan_mode == "full":
+        # 3. 16-byte aligned entries after 0xCC / 0x90 padding
+        pad_targets: set[int] = set()
+        for off in range(16, tlen, 16):
+            if tdata[off] in (0xCC, 0x90, 0x00):
+                continue
+            p1 = tdata[off - 1]
+            p2 = tdata[off - 2]
+            if (p1 == 0xCC and (p2 in (0xCC, 0xC3, 0x90) or (off >= 4 and tdata[off - 4] == 0xC2 and p2 == 0x00))) or (
+                p1 == 0x90 and (p2 in (0x90, 0xC3) or (off >= 4 and tdata[off - 4] == 0xC2 and p2 == 0x00))
+            ):
+                pad_targets.add(tstart + off)
+        counts["aligned_prologues"] = len(pad_targets)
+        all_targets |= pad_targets
+
+    return sorted(all_targets), counts
+
+
+# ---------------------------------------------------------------------------
+# Callee stdcall_bytes Detection
+# ---------------------------------------------------------------------------
+
+
+def detect_callee_stdcall_bytes(view: PEImageView, callee_va: int, md: Cs) -> int | None:
+    """Inspect `callee_va` in `.text` to determine its `ret imm16` stack cleanup bytes."""
+    visited: set[int] = set()
+    va = callee_va
+    # Follow up to 4 jmp rel32 thunks
+    for _ in range(4):
+        if va in visited or not (view.text_va <= va < view.text_end):
+            return None
+        visited.add(va)
+        raw = view.read_bytes(va, 5)
+        if raw and raw[0] == 0xE9 and len(raw) == 5:
+            rel = struct.unpack_from("<i", raw, 1)[0]
+            va = u32(va + 5 + rel)
+            continue
+        break
+
+    # Linear scan up to 512 bytes for ret / ret imm16 (avoiding __chkstk-like non-standard prologues)
+    off = va - view.text_va
+    chunk = view.text_data[off : min(len(view.text_data), off + 512)]
+    ret_imms: set[int] = set()
+    for ins in md.disasm(chunk, va):
+        mn = ins.mnemonic
+        if mn in ("ret", "retn"):
+            if ins.operands and ins.operands[0].type == X86_OP_IMM:
+                ret_imms.add(int(ins.operands[0].imm))
+            else:
+                ret_imms.add(0)
+            if len(ret_imms) > 1:
+                return None
+            # Stop at first ret if followed by padding
+            nxt_off = (ins.address + ins.size) - view.text_va
+            if nxt_off < len(view.text_data) and view.text_data[nxt_off] in (0xCC, 0x90):
+                break
+        elif mn == "int3":
+            break
+    if len(ret_imms) == 1:
+        val = next(iter(ret_imms))
+        if 0 <= val <= 64 and (val % 4 == 0):
+            return val
+    return None
+
+
+# ---------------------------------------------------------------------------
+# O(N) Basic-Block CFG Builder
+# ---------------------------------------------------------------------------
+
+
+def _serialize_insn(ins: Any) -> DecodedInsn:
+    ops: list[dict[str, Any]] = []
+    for op in ins.operands:
+        d: dict[str, Any] = {"type": op.type, "size": op.size}
+        if op.type == X86_OP_REG:
+            d["reg"] = op.reg
+        elif op.type == X86_OP_IMM:
+            d["imm"] = int(op.imm)
+        elif op.type == X86_OP_MEM:
+            d["seg"] = op.mem.segment
+            d["base"] = op.mem.base
+            d["index"] = op.mem.index
+            d["scale"] = op.mem.scale
+            d["disp"] = int(op.mem.disp)
+        ops.append(d)
+    return DecodedInsn(
+        va=ins.address,
+        size=ins.size,
+        mnemonic=ins.mnemonic,
+        op_str=ins.op_str,
+        prefix=tuple(ins.prefix),
+        operands=ops,
+        raw_bytes=bytes(ins.bytes),
+    )
+
+
+def _try_extract_switch_table(
+    view: PEImageView,
+    entry_va: int,
+    max_end_va: int,
+    block_insns: list[DecodedInsn],
+    jmp_ins: DecodedInsn,
+) -> SwitchInfo | None:
+    """Detect `jmp dword ptr [reg*4 + table_va]` with optional preceding `cmp reg, N`."""
+    if len(jmp_ins.operands) != 1 or jmp_ins.operands[0]["type"] != X86_OP_MEM:
+        return None
+    mem = jmp_ins.operands[0]
+    if mem["seg"] != X86_REG_INVALID or mem["base"] != X86_REG_INVALID:
+        return None
+    if mem["scale"] != 4 or mem["index"] not in REG32_MAP:
+        return None
+    table_va = u32(mem["disp"])
+    if not (view.is_rdata(table_va) or (view.text_va <= table_va < view.text_end)):
+        return None
+    idx_reg = REG32_MAP[mem["index"]]
+
+    # Try to find upper bound from a preceding `cmp idx_reg, N` in recent instructions
+    max_cases = 64
+    for prev in reversed(block_insns[-8:]):
+        if prev.mnemonic == "cmp" and len(prev.operands) == 2:
+            o0, o1 = prev.operands
+            if o0["type"] == X86_OP_REG and REG32_MAP.get(o0["reg"]) == idx_reg and o1["type"] == X86_OP_IMM:
+                bound = int(o1["imm"])
+                if 1 <= bound <= 63:
+                    max_cases = bound + 1
+                    break
+
+    cases: list[tuple[int, int]] = []
+    for i in range(max_cases):
+        t = view.read_u32(table_va + 4 * i)
+        if t is None or not (entry_va <= t < max_end_va):
+            break
+        cases.append((i, t))
+    if len(cases) < 2:
+        return None
+    return SwitchInfo(index_reg=idx_reg, table_va=table_va, cases=cases)
+
+
+def build_cfg_function(
+    view: PEImageView,
+    entry_va: int,
+    md: Cs,
+    *,
+    allow_indirect_calls: bool = False,
+) -> CFGFunction:
+    """Disassemble a single function once into an O(N) BasicBlock CFG."""
+    func = CFGFunction(va=entry_va, end_va=entry_va, size=0, sha256="")
+    if not (view.text_va <= entry_va < view.text_end):
+        func.reject_reason = "out_of_text"
+        return func
+
+    max_end = min(view.text_end, entry_va + MAX_FUNC_BYTES)
+
+    # Phase 1: Worklist reachability disassembly
+    decoded_by_va: dict[int, DecodedInsn] = {}
+    leaders: set[int] = {entry_va}
+    worklist: list[int] = [entry_va]
+    seen_starts: set[int] = set()
+    switch_by_jmp_va: dict[int, SwitchInfo] = {}
+    recent_insns: dict[int, list[DecodedInsn]] = {}
+
+    while worklist:
+        cur_va = worklist.pop()
+        if cur_va in seen_starts:
+            continue
+        if not (entry_va <= cur_va < max_end):
+            func.reject_reason = "branch_out_of_bounds"
+            return func
+        seen_starts.add(cur_va)
+        cur_seq: list[DecodedInsn] = []
+
+        va = cur_va
+        while entry_va <= va < max_end:
+            if va in decoded_by_va:
+                break
+            if len(decoded_by_va) >= MAX_FUNC_INSNS:
+                func.reject_reason = "too_many_insns"
+                return func
+            off = va - view.text_va
+            chunk = view.text_data[off : min(len(view.text_data), off + 16)]
+            ins_iter = md.disasm(chunk, va, count=1)
+            ins = next(ins_iter, None)
+            if ins is None:
+                func.reject_reason = "decode_error"
+                return func
+            di = _serialize_insn(ins)
+            mn = di.mnemonic
+
+            # Reject unsupported / privileged / segment-override instructions
+            if mn not in SUPPORTED_MNEMONICS:
+                func.reject_reason = f"unsupported_insn:{mn}"
+                return func
+            for op in di.operands:
+                if op["type"] == X86_OP_MEM and op["seg"] != X86_REG_INVALID:
+                    func.reject_reason = "segment_override"
+                    return func
+                if op["type"] == X86_OP_REG:
+                    r = op["reg"]
+                    if (
+                        r not in REG32_MAP
+                        and r not in REG16_MAP
+                        and r not in REG8L_MAP
+                        and r not in REG8H_MAP
+                        and r not in XMM_MAP
+                        and r not in ST_MAP
+                    ):
+                        func.reject_reason = f"unsupported_reg:{r}"
+                        return func
+
+            decoded_by_va[va] = di
+            cur_seq.append(di)
+            recent_insns[va] = cur_seq[-8:]
+            next_va = va + di.size
+
+            # Track feature flags
+            if any(op["type"] == X86_OP_REG and op["reg"] in XMM_MAP for op in di.operands):
+                func.has_sse = True
+            if mn.startswith("f") and mn != "fnop":
+                func.has_x87 = True
+
+            # Control flow handling
+            if mn in ("ret", "retn"):
+                imm = int(di.operands[0]["imm"]) if (di.operands and di.operands[0]["type"] == X86_OP_IMM) else 0
+                if imm > 64 or (imm % 4 != 0):
+                    func.reject_reason = "invalid_ret_imm"
+                    return func
+                if func.ret_imm == 0:
+                    func.ret_imm = imm
+                elif func.ret_imm != imm:
+                    func.reject_reason = "inconsistent_ret_imm"
+                    return func
+                break
+
+            if mn == "jmp":
+                op0 = di.operands[0]
+                if op0["type"] == X86_OP_IMM:
+                    tgt = u32(op0["imm"])
+                    if entry_va <= tgt < max_end:
+                        leaders.add(tgt)
+                        worklist.append(tgt)
+                    elif view.text_va <= tgt < view.text_end:
+                        # Tail call to external function
+                        func.direct_callees.add(tgt)
+                    else:
+                        func.reject_reason = "jmp_out_of_text"
+                        return func
+                elif op0["type"] == X86_OP_MEM:
+                    sw = _try_extract_switch_table(view, entry_va, max_end, cur_seq, di)
+                    if sw is not None:
+                        switch_by_jmp_va[va] = sw
+                        func.has_switches = True
+                        func.rdata_reads.add(sw.table_va)
+                        for _, case_va in sw.cases:
+                            leaders.add(case_va)
+                            worklist.append(case_va)
+                    elif (
+                        op0["base"] == X86_REG_INVALID
+                        and op0["index"] == X86_REG_INVALID
+                        and u32(op0["disp"]) in view.iat_map
+                    ):
+                        # IAT tail jump
+                        func.iat_callees.add(u32(op0["disp"]))
+                    else:
+                        func.reject_reason = "unsupported_indirect_jmp"
+                        return func
+                else:
+                    func.reject_reason = "unsupported_indirect_jmp"
+                    return func
+                break
+
+            if mn in JCC_COND or mn in ("jecxz", "loop", "loope", "loopne"):
+                tgt = u32(di.operands[0]["imm"])
+                if not (entry_va <= tgt < max_end):
+                    func.reject_reason = "jcc_out_of_bounds"
+                    return func
+                leaders.add(tgt)
+                leaders.add(next_va)
+                worklist.append(tgt)
+                worklist.append(next_va)
+                break
+
+            if mn == "call":
+                op0 = di.operands[0]
+                if op0["type"] == X86_OP_IMM:
+                    tgt = u32(op0["imm"])
+                    if tgt == entry_va:
+                        func.reject_reason = "direct_self_recursion"
+                        return func
+                    if not (view.text_va <= tgt < view.text_end):
+                        func.reject_reason = "call_out_of_text"
+                        return func
+                    func.direct_callees.add(tgt)
+                elif op0["type"] == X86_OP_MEM and op0["base"] == X86_REG_INVALID and op0["index"] == X86_REG_INVALID:
+                    iat_va = u32(op0["disp"])
+                    if iat_va in view.iat_map:
+                        func.iat_callees.add(iat_va)
+                    else:
+                        func.reject_reason = "indirect_mem_call_non_iat"
+                        return func
+                elif allow_indirect_calls:
+                    func.indirect_calls += 1
+                else:
+                    func.reject_reason = "indirect_call"
+                    return func
+                va = next_va
+                continue
+
+            va = next_va
+
+    if not decoded_by_va:
+        func.reject_reason = "empty_cfg"
+        return func
+
+    # Check function span & continuity
+    min_va = min(decoded_by_va)
+    max_ins_va = max(decoded_by_va)
+    end_va = max_ins_va + decoded_by_va[max_ins_va].size
+    if min_va != entry_va or (end_va - entry_va) > MAX_FUNC_BYTES:
+        func.reject_reason = "span_exceeded"
+        return func
+
+    func.end_va = end_va
+    func.size = end_va - entry_va
+    raw_region = view.text_data[entry_va - view.text_va : end_va - view.text_va]
+    func.sha256 = hashlib.sha256(raw_region).hexdigest()
+
+    # Phase 2: Partition decoded instructions into BasicBlocks at leaders
+    sorted_vas = sorted(decoded_by_va)
+    valid_leaders = sorted(v for v in leaders if v in decoded_by_va)
+    leader_set = set(valid_leaders)
+
+    for b_va in valid_leaders:
+        bb = BasicBlock(va=b_va, end_va=b_va)
+        va = b_va
+        while va in decoded_by_va:
+            if va != b_va and va in leader_set:
+                # Fallthrough into next basic block
+                bb.succs.append(va)
+                break
+            di = decoded_by_va[va]
+            bb.insns.append(di)
+            next_va = va + di.size
+            bb.end_va = next_va
+            mn = di.mnemonic
+            if mn in ("ret", "retn"):
+                break
+            if mn == "jmp":
+                if va in switch_by_jmp_va:
+                    sw = switch_by_jmp_va[va]
+                    bb.switch_info = sw
+                    for _, cva in sw.cases:
+                        if cva not in bb.succs:
+                            bb.succs.append(cva)
+                elif di.operands[0]["type"] == X86_OP_IMM:
+                    tgt = u32(di.operands[0]["imm"])
+                    if tgt in leader_set:
+                        bb.succs.append(tgt)
+                break
+            if mn in JCC_COND or mn in ("jecxz", "loop", "loope", "loopne"):
+                tgt = u32(di.operands[0]["imm"])
+                if tgt in leader_set:
+                    bb.succs.append(tgt)
+                if next_va in leader_set:
+                    bb.succs.append(next_va)
+                break
+            va = next_va
+        func.blocks[b_va] = bb
+
+    func.block_order = valid_leaders
+
+    # Phase 3: Detect back-edges (loops), memory refs, arg count, and register liveness
+    for b_va in func.block_order:
+        bb = func.blocks[b_va]
+        for s_va in bb.succs:
+            if s_va <= b_va:
+                func.has_loops = True
+                if s_va in func.blocks:
+                    func.blocks[s_va].has_back_edge = True
+
+    # Analyze memory references, local frame usage, stack args, and incoming register liveness
+    uses_ebp_frame = False
+    if func.blocks[entry_va].insns:
+        first2 = func.blocks[entry_va].insns[:3]
+        for i in range(len(first2) - 1):
+            if (
+                first2[i].mnemonic == "push"
+                and first2[i].operands[0].get("reg") == X86_REG_EBP
+                and first2[i + 1].mnemonic == "mov"
+                and first2[i + 1].operands[0].get("reg") == X86_REG_EBP
+                and first2[i + 1].operands[1].get("reg") == X86_REG_ESP
+            ):
+                uses_ebp_frame = True
+                func.has_local_frame = True
+
+    max_arg_idx = -1
+    if func.ret_imm > 0:
+        max_arg_idx = max(max_arg_idx, (func.ret_imm // 4) - 1)
+
+    written_before_read: set[str] = set()
+    read_before_write: set[str] = set()
+
+    # Check entry block liveness (conservative: check regs read before written in entry block,
+    # and across all blocks if never written in entry block)
+    for b_idx, b_va in enumerate(func.block_order):
+        bb = func.blocks[b_va]
+        for di in bb.insns:
+            mn = di.mnemonic
+            # Check memory operands for direct addresses (.rdata / globals) and local frame
+            for oi, op in enumerate(di.operands):
+                if op["type"] == X86_OP_MEM:
+                    base_r = op["base"]
+                    idx_r = op["index"]
+                    disp = op["disp"]
+                    if base_r == X86_REG_EBP and disp < 0:
+                        func.has_local_frame = True
+                    if base_r == X86_REG_ESP and disp < 0:
+                        func.has_local_frame = True
+                    if mn == "lea" and base_r in (X86_REG_EBP, X86_REG_ESP):
+                        func.has_local_frame = True
+                    # Stack argument detection
+                    if uses_ebp_frame and base_r == X86_REG_EBP and idx_r == X86_REG_INVALID and disp >= 8:
+                        aidx = (disp - 8) // 4
+                        if 0 <= aidx < MAX_FUNC_ARGS:
+                            max_arg_idx = max(max_arg_idx, aidx)
+                    elif not uses_ebp_frame and base_r == X86_REG_ESP and idx_r == X86_REG_INVALID and disp >= 4:
+                        # Rough upper bound for esp-relative arg reads
+                        aidx = (disp - 4) // 4
+                        if 0 <= aidx < MAX_FUNC_ARGS:
+                            max_arg_idx = max(max_arg_idx, aidx)
+                    # Direct absolute address
+                    if base_r == X86_REG_INVALID and idx_r == X86_REG_INVALID and mn != "lea":
+                        addr = u32(disp)
+                        if addr in view.iat_map:
+                            pass
+                        elif view.is_rdata(addr):
+                            func.rdata_reads.add(addr)
+                        elif view.is_writable(addr):
+                            func.global_vas.add(addr)
+                        else:
+                            func.reject_reason = f"unknown_abs_mem:{addr:#x}"
+                            return func
+                    elif base_r == X86_REG_INVALID and idx_r != X86_REG_INVALID and mn != "lea":
+                        # Indexed global or rdata table
+                        addr = u32(disp)
+                        if view.is_rdata(addr):
+                            func.rdata_reads.add(addr)
+                        elif view.is_writable(addr):
+                            func.global_vas.add(addr)
+
+            # Simple liveness in entry block for ecx/edx/eax
+            if b_idx == 0:
+                r_reads, r_writes = _insn_gpr_rw(di)
+                for r in r_reads:
+                    if r not in written_before_read:
+                        read_before_write.add(r)
+                for r in r_writes:
+                    written_before_read.add(r)
+
+    # Reject if eax or xmm/x87 is live-in (non-standard calling convention)
+    if "eax" in read_before_write:
+        func.reject_reason = "live_in_eax"
+        return func
+
+    func.uses_ecx_in = "ecx" in read_before_write
+    func.uses_edx_in = "edx" in read_before_write
+    if func.uses_edx_in:
+        # run_profile.py does not pass edx in call_spec, so reject live-in edx to prevent cross-call leakage
+        func.reject_reason = "live_in_edx"
+        return func
+
+    func.arg_count = min(MAX_FUNC_ARGS, max(0, max_arg_idx + 1))
+    if func.uses_ecx_in:
+        func.calling_conv = "thiscall"
+    elif func.ret_imm > 0:
+        func.calling_conv = "stdcall"
+    else:
+        func.calling_conv = "cdecl"
+
+    # Reject if any direct callee has unknown stdcall_bytes
+    for cva in func.direct_callees:
+        sb = detect_callee_stdcall_bytes(view, cva, md)
+        if sb is None:
+            func.reject_reason = f"unknown_callee_stdcall:{cva:#x}"
+            return func
+
+    # Classify descriptive family tag
+    if func.has_switches:
+        func.family = "cfg_switch"
+    elif func.has_loops:
+        func.family = "cfg_loop"
+    elif func.has_sse or func.has_x87:
+        func.family = "cfg_fp"
+    elif len(func.blocks) >= 4:
+        func.family = "cfg_branch"
+    elif func.has_local_frame:
+        func.family = "cfg_frame"
+    else:
+        func.family = "cfg_linear"
+
+    return func
+
+
+def _reg_to_gpr32(reg: int) -> str | None:
+    if reg in REG32_MAP:
+        return REG32_MAP[reg]
+    if reg in REG16_MAP:
+        return REG16_MAP[reg]
+    if reg in REG8L_MAP:
+        return REG8L_MAP[reg]
+    if reg in REG8H_MAP:
+        return REG8H_MAP[reg]
+    return None
+
+
+def _insn_gpr_rw(di: DecodedInsn) -> tuple[set[str], set[str]]:
+    """Return (reads, full_32bit_writes) of GPRs for entry-block liveness."""
+    reads: set[str] = set()
+    writes: set[str] = set()
+    mn = di.mnemonic
+
+    # Special case: xor reg, reg or sub reg, reg -> pure write (zero idiom)
+    if mn in ("xor", "sub") and len(di.operands) == 2:
+        o0, o1 = di.operands
+        if o0["type"] == X86_OP_REG and o1["type"] == X86_OP_REG and o0["reg"] == o1["reg"]:
+            if o0["reg"] in REG32_MAP:
+                writes.add(REG32_MAP[o0["reg"]])
+                return reads, writes
+
+    # Memory operand base/index are always reads
+    for op in di.operands:
+        if op["type"] == X86_OP_MEM:
+            if op["base"] in REG32_MAP:
+                reads.add(REG32_MAP[op["base"]])
+            if op["index"] in REG32_MAP:
+                reads.add(REG32_MAP[op["index"]])
+
+    if mn in ("mov", "movzx", "movsx", "lea"):
+        if len(di.operands) == 2:
+            dst, src = di.operands
+            if src["type"] == X86_OP_REG:
+                g = _reg_to_gpr32(src["reg"])
+                if g:
+                    reads.add(g)
+            if dst["type"] == X86_OP_REG:
+                if dst["reg"] in REG32_MAP:
+                    writes.add(REG32_MAP[dst["reg"]])
+                else:
+                    g = _reg_to_gpr32(dst["reg"])
+                    if g:
+                        reads.add(g)
+    elif mn == "call":
+        # Conservatively assume call might read ecx (thiscall), clobbers eax/ecx/edx
+        reads.add("ecx")
+        writes.update(("eax", "ecx", "edx"))
+    elif mn == "push":
+        if di.operands and di.operands[0]["type"] == X86_OP_REG:
+            g = _reg_to_gpr32(di.operands[0]["reg"])
+            if g:
+                reads.add(g)
+    elif mn == "pop":
+        if di.operands and di.operands[0]["type"] == X86_OP_REG and di.operands[0]["reg"] in REG32_MAP:
+            writes.add(REG32_MAP[di.operands[0]["reg"]])
+    elif mn in ("cdq",):
+        reads.add("eax")
+        writes.add("edx")
+    elif mn in ("mul", "imul") and len(di.operands) == 1:
+        reads.add("eax")
+        if di.operands[0]["type"] == X86_OP_REG:
+            g = _reg_to_gpr32(di.operands[0]["reg"])
+            if g:
+                reads.add(g)
+        writes.update(("eax", "edx"))
+    elif mn in ("div", "idiv"):
+        reads.update(("eax", "edx"))
+        if di.operands and di.operands[0]["type"] == X86_OP_REG:
+            g = _reg_to_gpr32(di.operands[0]["reg"])
+            if g:
+                reads.add(g)
+        writes.update(("eax", "edx"))
+    else:
+        for op in di.operands:
+            if op["type"] == X86_OP_REG:
+                g = _reg_to_gpr32(op["reg"])
+                if g:
+                    reads.add(g)
+
+    return reads, writes
+
+
+# ---------------------------------------------------------------------------
+# O(N) Basic-Block C++ Lifter (`lift_cfg_to_cpp`)
+# ---------------------------------------------------------------------------
+
+
+def _cpp_runtime_preamble(ops_type: str) -> str:
+    """Emit the zero-warning, zero-CRT C++20 guest CPU state & ALU/SSE/x87 helpers."""
+    return f"""namespace {{
+
+constexpr std::uint32_t kFrameBaseVa = {STACK_FRAME_BASE_VA:#010x}u;
+constexpr std::uint32_t kFrameSize = {STACK_FRAME_SIZE:#x}u;
+constexpr std::uint32_t kStackTopVa = {STACK_TOP_VA:#010x}u;
+constexpr std::uint32_t kRetSentinelVa = {RETURN_SENTINEL_VA:#010x}u;
+constexpr std::uint32_t kStepBudgetMax = {MAX_STEP_BUDGET}u;
+
+struct XmmVal {{
+    std::uint32_t u32[4];
+}};
+
+struct CfgCpuState {{
+    std::uint32_t eax;
+    std::uint32_t ecx;
+    std::uint32_t edx;
+    std::uint32_t ebx;
+    std::uint32_t esi;
+    std::uint32_t edi;
+    std::uint32_t ebp;
+    std::uint32_t esp;
+    bool cf;
+    bool zf;
+    bool sf;
+    bool of;
+    bool pf;
+    std::uint32_t step_budget;
+    XmmVal xmm[8];
+    double fpu_st[8];
+    int fpu_top;
+    std::uint16_t fpu_sw;
+    std::uint16_t fpu_cw;
+    std::uint8_t frame[kFrameSize];
+}};
+
+[[maybe_unused]] inline void init_cpu_state(CfgCpuState& st, std::uint32_t ecx_val) {{
+    st.eax = 0u;
+    st.ecx = ecx_val;
+    st.edx = 0u;
+    st.ebx = 0u;
+    st.esi = 0u;
+    st.edi = 0u;
+    st.ebp = 0u;
+    st.esp = kStackTopVa;
+    st.cf = false;
+    st.zf = false;
+    st.sf = false;
+    st.of = false;
+    st.pf = false;
+    st.step_budget = 0u;
+    for (int i = 0; i < 8; ++i) {{
+        st.xmm[i].u32[0] = 0u;
+        st.xmm[i].u32[1] = 0u;
+        st.xmm[i].u32[2] = 0u;
+        st.xmm[i].u32[3] = 0u;
+        st.fpu_st[i] = 0.0;
+    }}
+    st.fpu_top = 0;
+    st.fpu_sw = 0u;
+    st.fpu_cw = 0x027Fu;
+    volatile std::uint32_t* fp = reinterpret_cast<volatile std::uint32_t*>(st.frame);
+    for (std::size_t i = 0u; i < kFrameSize / 4u; ++i) {{
+        fp[i] = 0u;
+    }}
+}}
+
+[[maybe_unused]] inline bool parity8(std::uint8_t v) {{
+    v ^= static_cast<std::uint8_t>(v >> 4);
+    v ^= static_cast<std::uint8_t>(v >> 2);
+    v ^= static_cast<std::uint8_t>(v >> 1);
+    return (v & 1u) == 0u;
+}}
+
+[[maybe_unused]] inline float u32_to_f32(std::uint32_t u) {{
+    union {{ std::uint32_t i; float f; }} cvt;
+    cvt.i = u;
+    return cvt.f;
+}}
+
+[[maybe_unused]] inline std::uint32_t f32_to_u32(float f) {{
+    union {{ std::uint32_t i; float f; }} cvt;
+    cvt.f = f;
+    return cvt.i;
+}}
+
+[[maybe_unused]] inline double u64_to_f64(std::uint64_t u) {{
+    union {{ std::uint64_t i; double d; }} cvt;
+    cvt.i = u;
+    return cvt.d;
+}}
+
+[[maybe_unused]] inline std::uint64_t f64_to_u64(double d) {{
+    union {{ std::uint64_t i; double d; }} cvt;
+    cvt.d = d;
+    return cvt.i;
+}}
+
+[[maybe_unused]] inline float hw_sqrtf(float x) {{
+    return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x)));
+}}
+
+[[maybe_unused]] inline double hw_sqrtd(double x) {{
+    return _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(x)));
+}}
+
+[[maybe_unused]] inline std::int32_t hw_round_f32_to_i32(float x) {{
+    return _mm_cvtss_si32(_mm_set_ss(x));
+}}
+
+[[maybe_unused]] inline std::int32_t hw_round_f64_to_i32(double x) {{
+    return _mm_cvtsd_si32(_mm_set_sd(x));
+}}
+
+[[maybe_unused]] inline double xmm_get_f64(const XmmVal& x) {{
+    std::uint64_t u = static_cast<std::uint64_t>(x.u32[0]) | (static_cast<std::uint64_t>(x.u32[1]) << 32);
+    return u64_to_f64(u);
+}}
+
+[[maybe_unused]] inline void xmm_set_f64(XmmVal& x, double d) {{
+    std::uint64_t u = f64_to_u64(d);
+    x.u32[0] = static_cast<std::uint32_t>(u & 0xFFFFFFFFu);
+    x.u32[1] = static_cast<std::uint32_t>(u >> 32);
+}}
+
+[[maybe_unused]] inline std::uint8_t mem_r8(CfgCpuState& st, const {ops_type}* ops, std::uint32_t addr) {{
+    if (addr >= kFrameBaseVa && addr < kFrameBaseVa + kFrameSize) {{
+        return st.frame[addr - kFrameBaseVa];
+    }}
+    return ops->read_u8(addr);
+}}
+
+[[maybe_unused]] inline std::uint16_t mem_r16(CfgCpuState& st, const {ops_type}* ops, std::uint32_t addr) {{
+    if (addr >= kFrameBaseVa && addr <= kFrameBaseVa + kFrameSize - 2u) {{
+        std::uint32_t off = addr - kFrameBaseVa;
+        return static_cast<std::uint16_t>(
+            static_cast<std::uint16_t>(st.frame[off]) |
+            (static_cast<std::uint16_t>(st.frame[off + 1u]) << 8));
+    }}
+    return ops->read_u16(addr);
+}}
+
+[[maybe_unused]] inline std::uint32_t mem_r32(CfgCpuState& st, const {ops_type}* ops, std::uint32_t addr) {{
+    if (addr >= kFrameBaseVa && addr <= kFrameBaseVa + kFrameSize - 4u) {{
+        std::uint32_t off = addr - kFrameBaseVa;
+        return static_cast<std::uint32_t>(st.frame[off]) |
+               (static_cast<std::uint32_t>(st.frame[off + 1u]) << 8) |
+               (static_cast<std::uint32_t>(st.frame[off + 2u]) << 16) |
+               (static_cast<std::uint32_t>(st.frame[off + 3u]) << 24);
+    }}
+    return ops->read_u32(addr);
+}}
+
+[[maybe_unused]] inline std::uint64_t mem_r64(CfgCpuState& st, const {ops_type}* ops, std::uint32_t addr) {{
+    std::uint64_t lo = mem_r32(st, ops, addr);
+    std::uint64_t hi = mem_r32(st, ops, addr + 4u);
+    return lo | (hi << 32);
+}}
+
+[[maybe_unused]] inline void mem_w8(CfgCpuState& st, const {ops_type}* ops, std::uint32_t addr, std::uint8_t val) {{
+    if (addr >= kFrameBaseVa && addr < kFrameBaseVa + kFrameSize) {{
+        st.frame[addr - kFrameBaseVa] = val;
+        return;
+    }}
+    ops->write_u8(addr, val);
+}}
+
+[[maybe_unused]] inline void mem_w16(CfgCpuState& st, const {ops_type}* ops, std::uint32_t addr, std::uint16_t val) {{
+    if (addr >= kFrameBaseVa && addr <= kFrameBaseVa + kFrameSize - 2u) {{
+        std::uint32_t off = addr - kFrameBaseVa;
+        st.frame[off] = static_cast<std::uint8_t>(val & 0xFFu);
+        st.frame[off + 1u] = static_cast<std::uint8_t>((val >> 8) & 0xFFu);
+        return;
+    }}
+    ops->write_u16(addr, val);
+}}
+
+[[maybe_unused]] inline void mem_w32(CfgCpuState& st, const {ops_type}* ops, std::uint32_t addr, std::uint32_t val) {{
+    if (addr >= kFrameBaseVa && addr <= kFrameBaseVa + kFrameSize - 4u) {{
+        std::uint32_t off = addr - kFrameBaseVa;
+        st.frame[off] = static_cast<std::uint8_t>(val & 0xFFu);
+        st.frame[off + 1u] = static_cast<std::uint8_t>((val >> 8) & 0xFFu);
+        st.frame[off + 2u] = static_cast<std::uint8_t>((val >> 16) & 0xFFu);
+        st.frame[off + 3u] = static_cast<std::uint8_t>((val >> 24) & 0xFFu);
+        return;
+    }}
+    ops->write_u32(addr, val);
+}}
+
+[[maybe_unused]] inline void mem_w64(CfgCpuState& st, const {ops_type}* ops, std::uint32_t addr, std::uint64_t val) {{
+    mem_w32(st, ops, addr, static_cast<std::uint32_t>(val & 0xFFFFFFFFu));
+    mem_w32(st, ops, addr + 4u, static_cast<std::uint32_t>(val >> 32));
+}}
+
+[[maybe_unused]] inline void push32(CfgCpuState& st, const {ops_type}* ops, std::uint32_t val) {{
+    st.esp -= 4u;
+    mem_w32(st, ops, st.esp, val);
+}}
+
+[[maybe_unused]] inline std::uint32_t pop32(CfgCpuState& st, const {ops_type}* ops) {{
+    std::uint32_t v = mem_r32(st, ops, st.esp);
+    st.esp += 4u;
+    return v;
+}}
+
+[[maybe_unused]] inline void set_flags_logic(CfgCpuState& st, std::uint32_t res, std::uint32_t bits) {{
+    std::uint32_t mask = (bits == 32u) ? 0xFFFFFFFFu : ((1u << bits) - 1u);
+    std::uint32_t sign = 1u << (bits - 1u);
+    res &= mask;
+    st.cf = false;
+    st.of = false;
+    st.zf = (res == 0u);
+    st.sf = ((res & sign) != 0u);
+    st.pf = parity8(static_cast<std::uint8_t>(res & 0xFFu));
+}}
+
+[[maybe_unused]] inline std::uint32_t alu_add(CfgCpuState& st, std::uint32_t a, std::uint32_t b, std::uint32_t bits, bool with_cf = false) {{
+    std::uint32_t mask = (bits == 32u) ? 0xFFFFFFFFu : ((1u << bits) - 1u);
+    std::uint32_t sign = 1u << (bits - 1u);
+    std::uint64_t ua = a & mask;
+    std::uint64_t ub = b & mask;
+    std::uint64_t c = (with_cf && st.cf) ? 1ull : 0ull;
+    std::uint64_t sum = ua + ub + c;
+    std::uint32_t res = static_cast<std::uint32_t>(sum) & mask;
+    st.cf = (sum > mask);
+    st.zf = (res == 0u);
+    st.sf = ((res & sign) != 0u);
+    st.of = (((~(static_cast<std::uint32_t>(ua) ^ static_cast<std::uint32_t>(ub))) & (static_cast<std::uint32_t>(ua) ^ res) & sign) != 0u);
+    st.pf = parity8(static_cast<std::uint8_t>(res & 0xFFu));
+    return res;
+}}
+
+[[maybe_unused]] inline std::uint32_t alu_sub(CfgCpuState& st, std::uint32_t a, std::uint32_t b, std::uint32_t bits, bool with_cf = false) {{
+    std::uint32_t mask = (bits == 32u) ? 0xFFFFFFFFu : ((1u << bits) - 1u);
+    std::uint32_t sign = 1u << (bits - 1u);
+    std::uint64_t ua = a & mask;
+    std::uint64_t ub = b & mask;
+    std::uint64_t c = (with_cf && st.cf) ? 1ull : 0ull;
+    std::uint64_t diff = ua - ub - c;
+    std::uint32_t res = static_cast<std::uint32_t>(diff) & mask;
+    st.cf = (ua < ub + c);
+    st.zf = (res == 0u);
+    st.sf = ((res & sign) != 0u);
+    st.of = (((static_cast<std::uint32_t>(ua) ^ static_cast<std::uint32_t>(ub)) & (static_cast<std::uint32_t>(ua) ^ res) & sign) != 0u);
+    st.pf = parity8(static_cast<std::uint8_t>(res & 0xFFu));
+    return res;
+}}
+
+[[maybe_unused]] inline std::uint32_t alu_inc(CfgCpuState& st, std::uint32_t a, std::uint32_t bits) {{
+    bool saved_cf = st.cf;
+    std::uint32_t res = alu_add(st, a, 1u, bits, false);
+    st.cf = saved_cf;
+    return res;
+}}
+
+[[maybe_unused]] inline std::uint32_t alu_dec(CfgCpuState& st, std::uint32_t a, std::uint32_t bits) {{
+    bool saved_cf = st.cf;
+    std::uint32_t res = alu_sub(st, a, 1u, bits, false);
+    st.cf = saved_cf;
+    return res;
+}}
+
+[[maybe_unused]] inline std::uint32_t alu_shl(CfgCpuState& st, std::uint32_t a, std::uint32_t cnt, std::uint32_t bits) {{
+    std::uint32_t mask = (bits == 32u) ? 0xFFFFFFFFu : ((1u << bits) - 1u);
+    std::uint32_t sign = 1u << (bits - 1u);
+    cnt &= 31u;
+    a &= mask;
+    if (cnt == 0u) return a;
+    std::uint32_t res = (cnt >= bits) ? 0u : ((a << cnt) & mask);
+    st.cf = (cnt <= bits) ? (((a >> (bits - cnt)) & 1u) != 0u) : false;
+    st.zf = (res == 0u);
+    st.sf = ((res & sign) != 0u);
+    if (cnt == 1u) st.of = ((((res & sign) != 0u) != st.cf));
+    st.pf = parity8(static_cast<std::uint8_t>(res & 0xFFu));
+    return res;
+}}
+
+[[maybe_unused]] inline std::uint32_t alu_shr(CfgCpuState& st, std::uint32_t a, std::uint32_t cnt, std::uint32_t bits) {{
+    std::uint32_t mask = (bits == 32u) ? 0xFFFFFFFFu : ((1u << bits) - 1u);
+    std::uint32_t sign = 1u << (bits - 1u);
+    cnt &= 31u;
+    a &= mask;
+    if (cnt == 0u) return a;
+    std::uint32_t res = (cnt >= bits) ? 0u : (a >> cnt);
+    st.cf = (cnt <= bits) ? (((a >> (cnt - 1u)) & 1u) != 0u) : false;
+    st.zf = (res == 0u);
+    st.sf = ((res & sign) != 0u);
+    if (cnt == 1u) st.of = ((a & sign) != 0u);
+    st.pf = parity8(static_cast<std::uint8_t>(res & 0xFFu));
+    return res;
+}}
+
+[[maybe_unused]] inline std::uint32_t alu_sar(CfgCpuState& st, std::uint32_t a, std::uint32_t cnt, std::uint32_t bits) {{
+    std::uint32_t mask = (bits == 32u) ? 0xFFFFFFFFu : ((1u << bits) - 1u);
+    std::uint32_t sign = 1u << (bits - 1u);
+    cnt &= 31u;
+    a &= mask;
+    if (cnt == 0u) return a;
+    std::int32_t sa = static_cast<std::int32_t>(a << (32u - bits)) >> (32u - bits);
+    std::uint32_t res = static_cast<std::uint32_t>(sa >> ((cnt >= 31u) ? 31u : cnt)) & mask;
+    st.cf = (cnt <= bits) ? (((a >> (cnt - 1u)) & 1u) != 0u) : ((a & sign) != 0u);
+    st.zf = (res == 0u);
+    st.sf = ((res & sign) != 0u);
+    if (cnt == 1u) st.of = false;
+    st.pf = parity8(static_cast<std::uint8_t>(res & 0xFFu));
+    return res;
+}}
+
+[[maybe_unused]] inline void set_flags_fcom(CfgCpuState& st, double a, double b) {{
+    st.of = false;
+    st.sf = false;
+    if ((a != a) || (b != b)) {{
+        st.zf = true;
+        st.cf = true;
+        st.pf = true;
+    }} else if (a == b) {{
+        st.zf = true;
+        st.cf = false;
+        st.pf = false;
+    }} else if (a < b) {{
+        st.zf = false;
+        st.cf = true;
+        st.pf = false;
+    }} else {{
+        st.zf = false;
+        st.cf = false;
+        st.pf = false;
+    }}
+}}
+
+[[maybe_unused]] inline void fpu_push(CfgCpuState& st, double v) {{
+    st.fpu_top = (st.fpu_top - 1) & 7;
+    st.fpu_st[st.fpu_top] = v;
+}}
+
+[[maybe_unused]] inline double fpu_pop(CfgCpuState& st) {{
+    double v = st.fpu_st[st.fpu_top];
+    st.fpu_top = (st.fpu_top + 1) & 7;
+    return v;
+}}
+
+[[maybe_unused]] inline double& fpu_reg(CfgCpuState& st, int idx) {{
+    return st.fpu_st[(st.fpu_top + idx) & 7];
+}}
+
+}} // namespace
+"""
+
+
+def _fmt_u32(val: int) -> str:
+    return f"{u32(val):#010x}u"
+
+
+def _emit_mem_addr(op: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if op["base"] in REG32_MAP:
+        parts.append(f"st.{REG32_MAP[op['base']]}")
+    if op["index"] in REG32_MAP:
+        idx_expr = f"st.{REG32_MAP[op['index']]}"
+        if op["scale"] > 1:
+            idx_expr = f"({idx_expr} * {op['scale']}u)"
+        parts.append(idx_expr)
+    disp = op["disp"]
+    if disp != 0 or not parts:
+        if disp < 0:
+            if parts:
+                return f"({' + '.join(parts)} - {u32(-disp):#x}u)"
+            return _fmt_u32(disp)
+        parts.append(f"{u32(disp):#x}u")
+    return "(" + " + ".join(parts) + ")" if len(parts) > 1 else parts[0]
+
+
+def _emit_read_op(op: dict[str, Any], force_bits: int | None = None) -> str:
+    otype = op["type"]
+    bits = force_bits or (op["size"] * 8)
+    if otype == X86_OP_IMM:
+        mask = 0xFFFFFFFF if bits >= 32 else ((1 << bits) - 1)
+        return f"{(int(op['imm']) & mask):#x}u"
+    if otype == X86_OP_REG:
+        r = op["reg"]
+        if r in REG32_MAP:
+            return f"st.{REG32_MAP[r]}"
+        if r in REG16_MAP:
+            return f"(st.{REG16_MAP[r]} & 0xFFFFu)"
+        if r in REG8L_MAP:
+            return f"(st.{REG8L_MAP[r]} & 0xFFu)"
+        if r in REG8H_MAP:
+            return f"((st.{REG8H_MAP[r]} >> 8) & 0xFFu)"
+        if r in XMM_MAP:
+            return f"st.xmm[{XMM_MAP[r]}].u32[0]"
+        return "0u"
+    if otype == X86_OP_MEM:
+        addr = _emit_mem_addr(op)
+        if bits == 8:
+            return f"static_cast<std::uint32_t>(mem_r8(st, ops, {addr}))"
+        if bits == 16:
+            return f"static_cast<std::uint32_t>(mem_r16(st, ops, {addr}))"
+        return f"mem_r32(st, ops, {addr})"
+    return "0u"
+
+
+def _emit_write_op(op: dict[str, Any], val_expr: str, force_bits: int | None = None) -> str:
+    otype = op["type"]
+    bits = force_bits or (op["size"] * 8)
+    if otype == X86_OP_REG:
+        r = op["reg"]
+        if r in REG32_MAP:
+            return f"st.{REG32_MAP[r]} = ({val_expr});"
+        if r in REG16_MAP:
+            p = REG16_MAP[r]
+            return f"st.{p} = (st.{p} & 0xFFFF0000u) | (({val_expr}) & 0xFFFFu);"
+        if r in REG8L_MAP:
+            p = REG8L_MAP[r]
+            return f"st.{p} = (st.{p} & 0xFFFFFF00u) | (({val_expr}) & 0xFFu);"
+        if r in REG8H_MAP:
+            p = REG8H_MAP[r]
+            return f"st.{p} = (st.{p} & 0xFFFF00FFu) | ((({val_expr}) & 0xFFu) << 8);"
+    if otype == X86_OP_MEM:
+        addr = _emit_mem_addr(op)
+        if bits == 8:
+            return f"mem_w8(st, ops, {addr}, static_cast<std::uint8_t>(({val_expr}) & 0xFFu));"
+        if bits == 16:
+            return f"mem_w16(st, ops, {addr}, static_cast<std::uint16_t>(({val_expr}) & 0xFFFFu));"
+        return f"mem_w32(st, ops, {addr}, ({val_expr}));"
+    return "/* unhandled write */;"
+
+
+def _emit_read_f32(op: dict[str, Any]) -> str:
+    if op["type"] == X86_OP_REG and op["reg"] in XMM_MAP:
+        return f"u32_to_f32(st.xmm[{XMM_MAP[op['reg']]}].u32[0])"
+    if op["type"] == X86_OP_MEM:
+        return f"u32_to_f32(mem_r32(st, ops, {_emit_mem_addr(op)}))"
+    return "0.0f"
+
+
+def _emit_read_f64(op: dict[str, Any]) -> str:
+    if op["type"] == X86_OP_REG and op["reg"] in XMM_MAP:
+        return f"xmm_get_f64(st.xmm[{XMM_MAP[op['reg']]}])"
+    if op["type"] == X86_OP_MEM:
+        return f"u64_to_f64(mem_r64(st, ops, {_emit_mem_addr(op)}))"
+    return "0.0"
+
+
+def _lift_single_insn(
+    di: DecodedInsn,
+    func: CFGFunction,
+    callee_stdcall_map: dict[int, int],
+    iat_tramp_map: dict[int, tuple[int, int]],
+    used_labels: set[int],
+    lines: list[str],
+    ind: str,
+) -> None:
+    mn = di.mnemonic
+    ops = di.operands
+
+    if mn in ("nop", "fnop", "fclex", "fnclex", "fldcw"):
+        return
+
+    # --- Control Flow ---
+    if mn in ("ret", "retn"):
+        imm = int(ops[0]["imm"]) if (ops and ops[0]["type"] == X86_OP_IMM) else 0
+        lines.append(f"{ind}st.esp += {4 + imm}u;")
+        lines.append(f"{ind}goto L_exit;")
+        return
+
+    if mn == "jmp":
+        if ops[0]["type"] == X86_OP_IMM:
+            tgt = u32(ops[0]["imm"])
+            if tgt in func.blocks:
+                used_labels.add(tgt)
+                lines.append(f"{ind}goto L_{tgt:08x};")
+            else:
+                # Tail call to direct external callee
+                lines.append(
+                    f"{ind}st.eax = ops->call_fn({_fmt_u32(tgt)}, st.ecx, "
+                    f"mem_r32(st, ops, st.esp + 4u), mem_r32(st, ops, st.esp + 8u), "
+                    f"mem_r32(st, ops, st.esp + 12u), mem_r32(st, ops, st.esp + 16u));"
+                )
+                lines.append(f"{ind}goto L_exit;")
+        elif ops[0]["type"] == X86_OP_MEM:
+            addr = u32(ops[0]["disp"])
+            if addr in iat_tramp_map:
+                t_va, _ = iat_tramp_map[addr]
+                lines.append(
+                    f"{ind}st.eax = ops->call_fn({_fmt_u32(t_va)}, st.ecx, "
+                    f"mem_r32(st, ops, st.esp + 4u), mem_r32(st, ops, st.esp + 8u), "
+                    f"mem_r32(st, ops, st.esp + 12u), mem_r32(st, ops, st.esp + 16u));"
+                )
+                lines.append(f"{ind}goto L_exit;")
+        return
+
+    if mn in JCC_COND:
+        tgt = u32(ops[0]["imm"])
+        used_labels.add(tgt)
+        lines.append(f"{ind}if ({JCC_COND[mn]}) goto L_{tgt:08x};")
+        return
+
+    if mn == "jecxz":
+        tgt = u32(ops[0]["imm"])
+        used_labels.add(tgt)
+        lines.append(f"{ind}if (st.ecx == 0u) goto L_{tgt:08x};")
+        return
+
+    if mn in ("loop", "loope", "loopne"):
+        tgt = u32(ops[0]["imm"])
+        used_labels.add(tgt)
+        lines.append(f"{ind}--st.ecx;")
+        if mn == "loop":
+            lines.append(f"{ind}if (st.ecx != 0u) goto L_{tgt:08x};")
+        elif mn == "loope":
+            lines.append(f"{ind}if (st.ecx != 0u && st.zf) goto L_{tgt:08x};")
+        else:
+            lines.append(f"{ind}if (st.ecx != 0u && !st.zf) goto L_{tgt:08x};")
+        return
+
+    if mn == "call":
+        if ops[0]["type"] == X86_OP_IMM:
+            tgt = u32(ops[0]["imm"])
+            sb = callee_stdcall_map.get(tgt, 0)
+            lines.append(
+                f"{ind}st.eax = ops->call_fn({_fmt_u32(tgt)}, st.ecx, "
+                f"mem_r32(st, ops, st.esp), mem_r32(st, ops, st.esp + 4u), "
+                f"mem_r32(st, ops, st.esp + 8u), mem_r32(st, ops, st.esp + 12u));"
+            )
+            if sb:
+                lines.append(f"{ind}st.esp += {sb}u;")
+        elif ops[0]["type"] == X86_OP_MEM and ops[0]["base"] == X86_REG_INVALID and ops[0]["index"] == X86_REG_INVALID:
+            iat_va = u32(ops[0]["disp"])
+            t_va, sb = iat_tramp_map.get(iat_va, (iat_va, 0))
+            lines.append(
+                f"{ind}st.eax = ops->call_fn({_fmt_u32(t_va)}, st.ecx, "
+                f"mem_r32(st, ops, st.esp), mem_r32(st, ops, st.esp + 4u), "
+                f"mem_r32(st, ops, st.esp + 8u), mem_r32(st, ops, st.esp + 12u));"
+            )
+            if sb:
+                lines.append(f"{ind}st.esp += {sb}u;")
+        else:
+            tgt_expr = _emit_read_op(ops[0], 32)
+            lines.append(
+                f"{ind}st.eax = ops->call_fn({tgt_expr}, st.ecx, "
+                f"mem_r32(st, ops, st.esp), mem_r32(st, ops, st.esp + 4u), "
+                f"mem_r32(st, ops, st.esp + 8u), mem_r32(st, ops, st.esp + 12u));"
+            )
+        return
+
+    # --- Data Movement ---
+    if mn == "mov":
+        bits = ops[0]["size"] * 8
+        lines.append(f"{ind}{_emit_write_op(ops[0], _emit_read_op(ops[1], bits), bits)}")
+        return
+
+    if mn == "movzx":
+        src_bits = ops[1]["size"] * 8
+        dst_bits = ops[0]["size"] * 8
+        lines.append(f"{ind}{_emit_write_op(ops[0], _emit_read_op(ops[1], src_bits), dst_bits)}")
+        return
+
+    if mn == "movsx":
+        src_bits = ops[1]["size"] * 8
+        dst_bits = ops[0]["size"] * 8
+        src_e = _emit_read_op(ops[1], src_bits)
+        if src_bits == 8:
+            val_e = f"static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int8_t>({src_e})))"
+        else:
+            val_e = f"static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>({src_e})))"
+        lines.append(f"{ind}{_emit_write_op(ops[0], val_e, dst_bits)}")
+        return
+
+    if mn == "lea":
+        lines.append(f"{ind}{_emit_write_op(ops[0], _emit_mem_addr(ops[1]), 32)}")
+        return
+
+    if mn == "push":
+        lines.append(f"{ind}push32(st, ops, {_emit_read_op(ops[0], 32)});")
+        return
+
+    if mn == "pop":
+        lines.append(f"{ind}{_emit_write_op(ops[0], 'pop32(st, ops)', 32)}")
+        return
+
+    if mn == "leave":
+        lines.append(f"{ind}st.esp = st.ebp;")
+        lines.append(f"{ind}st.ebp = pop32(st, ops);")
+        return
+
+    if mn == "xchg":
+        bits = ops[0]["size"] * 8
+        lines.append(f"{ind}{{ std::uint32_t t_ = {_emit_read_op(ops[0], bits)}; {_emit_write_op(ops[0], _emit_read_op(ops[1], bits), bits)} {_emit_write_op(ops[1], 't_', bits)} }}")
+        return
+
+    if mn == "bswap":
+        r = REG32_MAP[ops[0]["reg"]]
+        lines.append(f"{ind}st.{r} = ((st.{r} & 0xFFu) << 24) | ((st.{r} & 0xFF00u) << 8) | ((st.{r} >> 8) & 0xFF00u) | ((st.{r} >> 24) & 0xFFu);")
+        return
+
+    if mn == "cdq":
+        lines.append(f"{ind}st.edx = (st.eax & 0x80000000u) ? 0xFFFFFFFFu : 0u;")
+        return
+
+    if mn == "cwde":
+        lines.append(f"{ind}st.eax = static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(st.eax & 0xFFFFu)));")
+        return
+
+    if mn == "cbw":
+        lines.append(f"{ind}st.eax = (st.eax & 0xFFFF0000u) | (static_cast<std::uint32_t>(static_cast<std::int16_t>(static_cast<std::int8_t>(st.eax & 0xFFu))) & 0xFFFFu);")
+        return
+
+    if mn == "cwd":
+        lines.append(f"{ind}st.edx = (st.edx & 0xFFFF0000u) | ((st.eax & 0x8000u) ? 0xFFFFu : 0u);")
+        return
+
+    if mn == "sahf":
+        lines.append(f"{ind}{{ std::uint32_t ah_ = (st.eax >> 8) & 0xFFu; st.cf = (ah_ & 1u) != 0u; st.pf = (ah_ & 4u) != 0u; st.zf = (ah_ & 0x40u) != 0u; st.sf = (ah_ & 0x80u) != 0u; }}")
+        return
+
+    if mn == "lahf":
+        lines.append(f"{ind}{{ std::uint32_t ah_ = 2u | (st.cf ? 1u : 0u) | (st.pf ? 4u : 0u) | (st.zf ? 0x40u : 0u) | (st.sf ? 0x80u : 0u); st.eax = (st.eax & 0xFFFF00FFu) | (ah_ << 8); }}")
+        return
+
+    if mn in SETCC_COND:
+        lines.append(f"{ind}{_emit_write_op(ops[0], f'({SETCC_COND[mn]} ? 1u : 0u)', 8)}")
+        return
+
+    if mn in CMOVCC_COND:
+        bits = ops[0]["size"] * 8
+        lines.append(f"{ind}if ({CMOVCC_COND[mn]}) {{ {_emit_write_op(ops[0], _emit_read_op(ops[1], bits), bits)} }}")
+        return
+
+    # --- Integer ALU ---
+    if mn in ("add", "adc", "sub", "sbb"):
+        bits = ops[0]["size"] * 8
+        fn = "alu_add" if mn in ("add", "adc") else "alu_sub"
+        wc = "true" if mn in ("adc", "sbb") else "false"
+        lines.append(f"{ind}{_emit_write_op(ops[0], f'{fn}(st, {_emit_read_op(ops[0], bits)}, {_emit_read_op(ops[1], bits)}, {bits}u, {wc})', bits)}")
+        return
+
+    if mn == "cmp":
+        bits = ops[0]["size"] * 8
+        lines.append(f"{ind}(void)alu_sub(st, {_emit_read_op(ops[0], bits)}, {_emit_read_op(ops[1], bits)}, {bits}u, false);")
+        return
+
+    if mn == "test":
+        bits = ops[0]["size"] * 8
+        lines.append(f"{ind}set_flags_logic(st, ({_emit_read_op(ops[0], bits)}) & ({_emit_read_op(ops[1], bits)}), {bits}u);")
+        return
+
+    if mn in ("and", "or", "xor"):
+        bits = ops[0]["size"] * 8
+        c_op = {"and": "&", "or": "|", "xor": "^"}[mn]
+        lines.append(f"{ind}{{ std::uint32_t r_ = ({_emit_read_op(ops[0], bits)}) {c_op} ({_emit_read_op(ops[1], bits)}); set_flags_logic(st, r_, {bits}u); {_emit_write_op(ops[0], 'r_', bits)} }}")
+        return
+
+    if mn == "inc":
+        bits = ops[0]["size"] * 8
+        lines.append(f"{ind}{_emit_write_op(ops[0], f'alu_inc(st, {_emit_read_op(ops[0], bits)}, {bits}u)', bits)}")
+        return
+
+    if mn == "dec":
+        bits = ops[0]["size"] * 8
+        lines.append(f"{ind}{_emit_write_op(ops[0], f'alu_dec(st, {_emit_read_op(ops[0], bits)}, {bits}u)', bits)}")
+        return
+
+    if mn == "neg":
+        bits = ops[0]["size"] * 8
+        lines.append(f"{ind}{_emit_write_op(ops[0], f'alu_sub(st, 0u, {_emit_read_op(ops[0], bits)}, {bits}u, false)', bits)}")
+        return
+
+    if mn == "not":
+        bits = ops[0]["size"] * 8
+        lines.append(f"{ind}{_emit_write_op(ops[0], f'(~({_emit_read_op(ops[0], bits)}))', bits)}")
+        return
+
+    if mn == "xadd":
+        bits = ops[0]["size"] * 8
+        lines.append(f"{ind}{{ std::uint32_t d_ = {_emit_read_op(ops[0], bits)}; std::uint32_t s_ = {_emit_read_op(ops[1], bits)}; std::uint32_t r_ = alu_add(st, d_, s_, {bits}u, false); {_emit_write_op(ops[0], 'r_', bits)} {_emit_write_op(ops[1], 'd_', bits)} }}")
+        return
+
+    if mn == "cmpxchg":
+        bits = ops[0]["size"] * 8
+        mask = "0xFFFFFFFFu" if bits == 32 else f"{(1 << bits) - 1:#x}u"
+        lines.append(f"{ind}{{ std::uint32_t d_ = {_emit_read_op(ops[0], bits)}; std::uint32_t a_ = st.eax & {mask}; (void)alu_sub(st, a_, d_, {bits}u, false); if (a_ == d_) {{ {_emit_write_op(ops[0], _emit_read_op(ops[1], bits), bits)} }} else {{ st.eax = (st.eax & ~{mask}) | (d_ & {mask}); }} }}")
+        return
+
+    if mn in ("shl", "sal", "shr", "sar"):
+        bits = ops[0]["size"] * 8
+        fn = "alu_shl" if mn in ("shl", "sal") else f"alu_{mn}"
+        cnt_e = _emit_read_op(ops[1], 8) if len(ops) > 1 else "1u"
+        lines.append(f"{ind}{_emit_write_op(ops[0], f'{fn}(st, {_emit_read_op(ops[0], bits)}, {cnt_e}, {bits}u)', bits)}")
+        return
+
+    if mn in ("rol", "ror"):
+        bits = ops[0]["size"] * 8
+        cnt_e = _emit_read_op(ops[1], 8) if len(ops) > 1 else "1u"
+        if mn == "rol":
+            lines.append(f"{ind}{{ std::uint32_t c_ = ({cnt_e}) & {bits - 1}u; std::uint32_t v_ = {_emit_read_op(ops[0], bits)}; if (c_ != 0u) {{ v_ = (v_ << c_) | (v_ >> ({bits}u - c_)); st.cf = (v_ & 1u) != 0u; }} {_emit_write_op(ops[0], 'v_', bits)} }}")
+        else:
+            lines.append(f"{ind}{{ std::uint32_t c_ = ({cnt_e}) & {bits - 1}u; std::uint32_t v_ = {_emit_read_op(ops[0], bits)}; if (c_ != 0u) {{ v_ = (v_ >> c_) | (v_ << ({bits}u - c_)); st.cf = ((v_ >> {bits - 1}u) & 1u) != 0u; }} {_emit_write_op(ops[0], 'v_', bits)} }}")
+        return
+
+    if mn in ("shld", "shrd"):
+        cnt_e = _emit_read_op(ops[2], 8)
+        if mn == "shld":
+            lines.append(f"{ind}{{ std::uint32_t c_ = ({cnt_e}) & 31u; if (c_ != 0u) {{ std::uint64_t hi_ = {_emit_read_op(ops[0], 32)}; std::uint64_t lo_ = {_emit_read_op(ops[1], 32)}; std::uint32_t r_ = static_cast<std::uint32_t>(((hi_ << 32) | lo_) >> (32u - c_)); st.cf = ((hi_ >> (32u - c_)) & 1u) != 0u; set_flags_logic(st, r_, 32u); {_emit_write_op(ops[0], 'r_', 32)} }} }}")
+        else:
+            lines.append(f"{ind}{{ std::uint32_t c_ = ({cnt_e}) & 31u; if (c_ != 0u) {{ std::uint64_t lo_ = {_emit_read_op(ops[0], 32)}; std::uint64_t hi_ = {_emit_read_op(ops[1], 32)}; std::uint32_t r_ = static_cast<std::uint32_t>(((hi_ << 32) | lo_) >> c_); st.cf = ((lo_ >> (c_ - 1u)) & 1u) != 0u; set_flags_logic(st, r_, 32u); {_emit_write_op(ops[0], 'r_', 32)} }} }}")
+        return
+
+    if mn in ("bt", "bts", "btr", "btc"):
+        lines.append(f"{ind}{{ std::uint32_t b_ = ({_emit_read_op(ops[1], 32)}) & 31u; std::uint32_t v_ = {_emit_read_op(ops[0], 32)}; st.cf = ((v_ >> b_) & 1u) != 0u;")
+        if mn == "bts":
+            lines.append(f"{ind}  {_emit_write_op(ops[0], 'v_ | (1u << b_)', 32)}")
+        elif mn == "btr":
+            lines.append(f"{ind}  {_emit_write_op(ops[0], 'v_ & ~(1u << b_)', 32)}")
+        elif mn == "btc":
+            lines.append(f"{ind}  {_emit_write_op(ops[0], 'v_ ^ (1u << b_)', 32)}")
+        lines.append(f"{ind}}}")
+        return
+
+    if mn in ("bsf", "bsr"):
+        lines.append(f"{ind}{{ std::uint32_t v_ = {_emit_read_op(ops[1], 32)}; st.zf = (v_ == 0u); if (v_ != 0u) {{ std::uint32_t idx_ = {'0u' if mn == 'bsf' else '31u'};")
+        if mn == "bsf":
+            lines.append(f"{ind}  while ((v_ & (1u << idx_)) == 0u) ++idx_;")
+        else:
+            lines.append(f"{ind}  while ((v_ & (1u << idx_)) == 0u) --idx_;")
+        lines.append(f"{ind}  {_emit_write_op(ops[0], 'idx_', 32)} }} }}")
+        return
+
+    if mn == "imul":
+        if len(ops) == 1:
+            lines.append(f"{ind}{{ std::int64_t p_ = static_cast<std::int64_t>(static_cast<std::int32_t>(st.eax)) * static_cast<std::int64_t>(static_cast<std::int32_t>({_emit_read_op(ops[0], 32)})); st.eax = static_cast<std::uint32_t>(p_); st.edx = static_cast<std::uint32_t>(static_cast<std::uint64_t>(p_) >> 32); bool ov_ = (p_ != static_cast<std::int64_t>(static_cast<std::int32_t>(st.eax))); st.cf = ov_; st.of = ov_; }}")
+        elif len(ops) == 2:
+            lines.append(f"{ind}{{ std::int64_t p_ = static_cast<std::int64_t>(static_cast<std::int32_t>({_emit_read_op(ops[0], 32)})) * static_cast<std::int64_t>(static_cast<std::int32_t>({_emit_read_op(ops[1], 32)})); std::uint32_t r_ = static_cast<std::uint32_t>(p_); bool ov_ = (p_ != static_cast<std::int64_t>(static_cast<std::int32_t>(r_))); st.cf = ov_; st.of = ov_; {_emit_write_op(ops[0], 'r_', 32)} }}")
+        elif len(ops) == 3:
+            lines.append(f"{ind}{{ std::int64_t p_ = static_cast<std::int64_t>(static_cast<std::int32_t>({_emit_read_op(ops[1], 32)})) * static_cast<std::int64_t>(static_cast<std::int32_t>({_emit_read_op(ops[2], 32)})); std::uint32_t r_ = static_cast<std::uint32_t>(p_); bool ov_ = (p_ != static_cast<std::int64_t>(static_cast<std::int32_t>(r_))); st.cf = ov_; st.of = ov_; {_emit_write_op(ops[0], 'r_', 32)} }}")
+        return
+
+    if mn == "mul":
+        lines.append(f"{ind}{{ std::uint64_t p_ = static_cast<std::uint64_t>(st.eax) * static_cast<std::uint64_t>({_emit_read_op(ops[0], 32)}); st.eax = static_cast<std::uint32_t>(p_); st.edx = static_cast<std::uint32_t>(p_ >> 32); st.cf = (st.edx != 0u); st.of = st.cf; }}")
+        return
+
+    if mn == "div":
+        lines.append(f"{ind}{{ std::uint32_t d_ = {_emit_read_op(ops[0], 32)}; if (d_ != 0u) {{ std::uint64_t num_ = (static_cast<std::uint64_t>(st.edx) << 32) | st.eax; st.eax = static_cast<std::uint32_t>(num_ / d_); st.edx = static_cast<std::uint32_t>(num_ % d_); }} }}")
+        return
+
+    if mn == "idiv":
+        lines.append(f"{ind}{{ std::int32_t d_ = static_cast<std::int32_t>({_emit_read_op(ops[0], 32)}); if (d_ != 0) {{ std::int64_t num_ = static_cast<std::int64_t>((static_cast<std::uint64_t>(st.edx) << 32) | st.eax); st.eax = static_cast<std::uint32_t>(num_ / d_); st.edx = static_cast<std::uint32_t>(num_ % d_); }} }}")
+        return
+
+    # --- String ops (rep movs/stos) ---
+    if mn in ("rep movsd", "rep movsb", "rep movsw"):
+        w = {"rep movsb": 1, "rep movsw": 2, "rep movsd": 4}[mn]
+        rf = {1: "mem_r8", 2: "mem_r16", 4: "mem_r32"}[w]
+        wf = {1: "mem_w8", 2: "mem_w16", 4: "mem_w32"}[w]
+        lines.append(f"{ind}while (st.ecx != 0u && ++st.step_budget <= kStepBudgetMax) {{ {wf}(st, ops, st.edi, {rf}(st, ops, st.esi)); st.esi += {w}u; st.edi += {w}u; --st.ecx; }}")
+        return
+
+    if mn in ("rep stosd", "rep stosb", "rep stosw"):
+        w = {"rep stosb": 1, "rep stosw": 2, "rep stosd": 4}[mn]
+        wf = {1: "mem_w8", 2: "mem_w16", 4: "mem_w32"}[w]
+        val_e = {1: "static_cast<std::uint8_t>(st.eax & 0xFFu)", 2: "static_cast<std::uint16_t>(st.eax & 0xFFFFu)", 4: "st.eax"}[w]
+        lines.append(f"{ind}while (st.ecx != 0u && ++st.step_budget <= kStepBudgetMax) {{ {wf}(st, ops, st.edi, {val_e}); st.edi += {w}u; --st.ecx; }}")
+        return
+
+    if mn in ("movsb", "movsw", "movsd") and not ops:
+        w = {"movsb": 1, "movsw": 2, "movsd": 4}[mn]
+        rf = {1: "mem_r8", 2: "mem_r16", 4: "mem_r32"}[w]
+        wf = {1: "mem_w8", 2: "mem_w16", 4: "mem_w32"}[w]
+        lines.append(f"{ind}{{ {wf}(st, ops, st.edi, {rf}(st, ops, st.esi)); st.esi += {w}u; st.edi += {w}u; }}")
+        return
+
+    if mn in ("stosb", "stosw", "stosd"):
+        w = {"stosb": 1, "stosw": 2, "stosd": 4}[mn]
+        wf = {1: "mem_w8", 2: "mem_w16", 4: "mem_w32"}[w]
+        val_e = {1: "static_cast<std::uint8_t>(st.eax & 0xFFu)", 2: "static_cast<std::uint16_t>(st.eax & 0xFFFFu)", 4: "st.eax"}[w]
+        lines.append(f"{ind}{{ {wf}(st, ops, st.edi, {val_e}); st.edi += {w}u; }}")
+        return
+
+    # --- SSE / SSE2 ---
+    if mn == "movss":
+        if ops[0]["type"] == X86_OP_REG and ops[0]["reg"] in XMM_MAP:
+            d = XMM_MAP[ops[0]["reg"]]
+            if ops[1]["type"] == X86_OP_REG and ops[1]["reg"] in XMM_MAP:
+                s = XMM_MAP[ops[1]["reg"]]
+                lines.append(f"{ind}st.xmm[{d}].u32[0] = st.xmm[{s}].u32[0];")
+            else:
+                lines.append(f"{ind}st.xmm[{d}].u32[0] = mem_r32(st, ops, {_emit_mem_addr(ops[1])}); st.xmm[{d}].u32[1] = 0u; st.xmm[{d}].u32[2] = 0u; st.xmm[{d}].u32[3] = 0u;")
+        elif ops[0]["type"] == X86_OP_MEM and ops[1]["type"] == X86_OP_REG and ops[1]["reg"] in XMM_MAP:
+            s = XMM_MAP[ops[1]["reg"]]
+            lines.append(f"{ind}mem_w32(st, ops, {_emit_mem_addr(ops[0])}, st.xmm[{s}].u32[0]);")
+        return
+
+    if mn == "movsd" and len(ops) == 2:
+        if ops[0]["type"] == X86_OP_REG and ops[0]["reg"] in XMM_MAP:
+            d = XMM_MAP[ops[0]["reg"]]
+            if ops[1]["type"] == X86_OP_REG and ops[1]["reg"] in XMM_MAP:
+                s = XMM_MAP[ops[1]["reg"]]
+                lines.append(f"{ind}st.xmm[{d}].u32[0] = st.xmm[{s}].u32[0]; st.xmm[{d}].u32[1] = st.xmm[{s}].u32[1];")
+            else:
+                lines.append(f"{ind}{{ std::uint32_t a_ = {_emit_mem_addr(ops[1])}; st.xmm[{d}].u32[0] = mem_r32(st, ops, a_); st.xmm[{d}].u32[1] = mem_r32(st, ops, a_ + 4u); st.xmm[{d}].u32[2] = 0u; st.xmm[{d}].u32[3] = 0u; }}")
+        elif ops[0]["type"] == X86_OP_MEM and ops[1]["type"] == X86_OP_REG and ops[1]["reg"] in XMM_MAP:
+            s = XMM_MAP[ops[1]["reg"]]
+            lines.append(f"{ind}{{ std::uint32_t a_ = {_emit_mem_addr(ops[0])}; mem_w32(st, ops, a_, st.xmm[{s}].u32[0]); mem_w32(st, ops, a_ + 4u, st.xmm[{s}].u32[1]); }}")
+        return
+
+    if mn in ("addss", "subss", "mulss", "divss"):
+        d = XMM_MAP[ops[0]["reg"]]
+        c_op = {"addss": "+", "subss": "-", "mulss": "*", "divss": "/"}[mn]
+        lines.append(f"{ind}st.xmm[{d}].u32[0] = f32_to_u32(u32_to_f32(st.xmm[{d}].u32[0]) {c_op} {_emit_read_f32(ops[1])});")
+        return
+
+    if mn in ("minss", "maxss"):
+        d = XMM_MAP[ops[0]["reg"]]
+        cmp_op = "<" if mn == "minss" else ">"
+        lines.append(f"{ind}{{ float a_ = u32_to_f32(st.xmm[{d}].u32[0]); float b_ = {_emit_read_f32(ops[1])}; st.xmm[{d}].u32[0] = f32_to_u32((a_ {cmp_op} b_) ? a_ : b_); }}")
+        return
+
+    if mn == "sqrtss":
+        d = XMM_MAP[ops[0]["reg"]]
+        lines.append(f"{ind}st.xmm[{d}].u32[0] = f32_to_u32(hw_sqrtf({_emit_read_f32(ops[1])}));")
+        return
+
+    if mn == "rcpss":
+        d = XMM_MAP[ops[0]["reg"]]
+        lines.append(f"{ind}st.xmm[{d}].u32[0] = f32_to_u32(1.0f / {_emit_read_f32(ops[1])});")
+        return
+
+    if mn == "rsqrtss":
+        d = XMM_MAP[ops[0]["reg"]]
+        lines.append(f"{ind}st.xmm[{d}].u32[0] = f32_to_u32(1.0f / hw_sqrtf({_emit_read_f32(ops[1])}));")
+        return
+
+    if mn in ("comiss", "ucomiss"):
+        lines.append(f"{ind}set_flags_fcom(st, static_cast<double>({_emit_read_f32(ops[0])}), static_cast<double>({_emit_read_f32(ops[1])}));")
+        return
+
+    if mn == "cvtsi2ss":
+        d = XMM_MAP[ops[0]["reg"]]
+        lines.append(f"{ind}st.xmm[{d}].u32[0] = f32_to_u32(static_cast<float>(static_cast<std::int32_t>({_emit_read_op(ops[1], 32)})));")
+        return
+
+    if mn in ("cvttss2si", "cvtss2si"):
+        if mn == "cvttss2si":
+            lines.append(f"{ind}{_emit_write_op(ops[0], f'static_cast<std::uint32_t>(static_cast<std::int32_t>({_emit_read_f32(ops[1])}))', 32)}")
+        else:
+            lines.append(f"{ind}{_emit_write_op(ops[0], f'static_cast<std::uint32_t>(hw_round_f32_to_i32({_emit_read_f32(ops[1])}))', 32)}")
+        return
+
+    if mn == "cvtss2sd":
+        d = XMM_MAP[ops[0]["reg"]]
+        lines.append(f"{ind}xmm_set_f64(st.xmm[{d}], static_cast<double>({_emit_read_f32(ops[1])}));")
+        return
+
+    if mn == "cvtsd2ss":
+        d = XMM_MAP[ops[0]["reg"]]
+        lines.append(f"{ind}st.xmm[{d}].u32[0] = f32_to_u32(static_cast<float>({_emit_read_f64(ops[1])}));")
+        return
+
+    if mn in ("addsd", "subsd", "mulsd", "divsd"):
+        d = XMM_MAP[ops[0]["reg"]]
+        c_op = {"addsd": "+", "subsd": "-", "mulsd": "*", "divsd": "/"}[mn]
+        lines.append(f"{ind}xmm_set_f64(st.xmm[{d}], xmm_get_f64(st.xmm[{d}]) {c_op} {_emit_read_f64(ops[1])});")
+        return
+
+    if mn in ("minsd", "maxsd"):
+        d = XMM_MAP[ops[0]["reg"]]
+        cmp_op = "<" if mn == "minsd" else ">"
+        lines.append(f"{ind}{{ double a_ = xmm_get_f64(st.xmm[{d}]); double b_ = {_emit_read_f64(ops[1])}; xmm_set_f64(st.xmm[{d}], (a_ {cmp_op} b_) ? a_ : b_); }}")
+        return
+
+    if mn == "sqrtsd":
+        d = XMM_MAP[ops[0]["reg"]]
+        lines.append(f"{ind}xmm_set_f64(st.xmm[{d}], hw_sqrtd({_emit_read_f64(ops[1])}));")
+        return
+
+    if mn in ("comisd", "ucomisd"):
+        lines.append(f"{ind}set_flags_fcom(st, {_emit_read_f64(ops[0])}, {_emit_read_f64(ops[1])});")
+        return
+
+    if mn == "cvtsi2sd":
+        d = XMM_MAP[ops[0]["reg"]]
+        lines.append(f"{ind}xmm_set_f64(st.xmm[{d}], static_cast<double>(static_cast<std::int32_t>({_emit_read_op(ops[1], 32)})));")
+        return
+
+    if mn in ("cvttsd2si", "cvtsd2si"):
+        if mn == "cvttsd2si":
+            lines.append(f"{ind}{_emit_write_op(ops[0], f'static_cast<std::uint32_t>(static_cast<std::int32_t>({_emit_read_f64(ops[1])}))', 32)}")
+        else:
+            lines.append(f"{ind}{_emit_write_op(ops[0], f'static_cast<std::uint32_t>(hw_round_f64_to_i32({_emit_read_f64(ops[1])}))', 32)}")
+        return
+
+    if mn in ("movaps", "movups", "movapd", "movupd", "movdqa", "movdqu"):
+        if ops[0]["type"] == X86_OP_REG and ops[0]["reg"] in XMM_MAP:
+            d = XMM_MAP[ops[0]["reg"]]
+            if ops[1]["type"] == X86_OP_REG and ops[1]["reg"] in XMM_MAP:
+                s = XMM_MAP[ops[1]["reg"]]
+                lines.append(f"{ind}st.xmm[{d}] = st.xmm[{s}];")
+            else:
+                lines.append(f"{ind}{{ std::uint32_t a_ = {_emit_mem_addr(ops[1])}; for (std::uint32_t i_ = 0u; i_ < 4u; ++i_) st.xmm[{d}].u32[i_] = mem_r32(st, ops, a_ + i_ * 4u); }}")
+        elif ops[0]["type"] == X86_OP_MEM and ops[1]["type"] == X86_OP_REG and ops[1]["reg"] in XMM_MAP:
+            s = XMM_MAP[ops[1]["reg"]]
+            lines.append(f"{ind}{{ std::uint32_t a_ = {_emit_mem_addr(ops[0])}; for (std::uint32_t i_ = 0u; i_ < 4u; ++i_) mem_w32(st, ops, a_ + i_ * 4u, st.xmm[{s}].u32[i_]); }}")
+        return
+
+    if mn == "movd":
+        if ops[0]["type"] == X86_OP_REG and ops[0]["reg"] in XMM_MAP:
+            d = XMM_MAP[ops[0]["reg"]]
+            lines.append(f"{ind}st.xmm[{d}].u32[0] = {_emit_read_op(ops[1], 32)}; st.xmm[{d}].u32[1] = 0u; st.xmm[{d}].u32[2] = 0u; st.xmm[{d}].u32[3] = 0u;")
+        elif ops[1]["type"] == X86_OP_REG and ops[1]["reg"] in XMM_MAP:
+            s = XMM_MAP[ops[1]["reg"]]
+            lines.append(f"{ind}{_emit_write_op(ops[0], f'st.xmm[{s}].u32[0]', 32)}")
+        return
+
+    if mn == "movq":
+        if ops[0]["type"] == X86_OP_REG and ops[0]["reg"] in XMM_MAP:
+            d = XMM_MAP[ops[0]["reg"]]
+            if ops[1]["type"] == X86_OP_REG and ops[1]["reg"] in XMM_MAP:
+                s = XMM_MAP[ops[1]["reg"]]
+                lines.append(f"{ind}st.xmm[{d}].u32[0] = st.xmm[{s}].u32[0]; st.xmm[{d}].u32[1] = st.xmm[{s}].u32[1]; st.xmm[{d}].u32[2] = 0u; st.xmm[{d}].u32[3] = 0u;")
+            else:
+                lines.append(f"{ind}{{ std::uint32_t a_ = {_emit_mem_addr(ops[1])}; st.xmm[{d}].u32[0] = mem_r32(st, ops, a_); st.xmm[{d}].u32[1] = mem_r32(st, ops, a_ + 4u); st.xmm[{d}].u32[2] = 0u; st.xmm[{d}].u32[3] = 0u; }}")
+        elif ops[0]["type"] == X86_OP_MEM and ops[1]["type"] == X86_OP_REG and ops[1]["reg"] in XMM_MAP:
+            s = XMM_MAP[ops[1]["reg"]]
+            lines.append(f"{ind}{{ std::uint32_t a_ = {_emit_mem_addr(ops[0])}; mem_w32(st, ops, a_, st.xmm[{s}].u32[0]); mem_w32(st, ops, a_ + 4u, st.xmm[{s}].u32[1]); }}")
+        return
+
+    if mn in ("xorps", "xorpd", "pxor", "andps", "andpd", "pand", "orps", "orpd", "por", "andnps", "andnpd", "pandn"):
+        d = XMM_MAP[ops[0]["reg"]]
+        if ops[1]["type"] == X86_OP_REG and ops[1]["reg"] in XMM_MAP:
+            s = XMM_MAP[ops[1]["reg"]]
+            src_i = f"st.xmm[{s}].u32[i_]"
+        else:
+            src_i = f"mem_r32(st, ops, ({_emit_mem_addr(ops[1])}) + i_ * 4u)"
+        if mn in ("xorps", "xorpd", "pxor"):
+            expr = f"st.xmm[{d}].u32[i_] ^ {src_i}"
+        elif mn in ("andps", "andpd", "pand"):
+            expr = f"st.xmm[{d}].u32[i_] & {src_i}"
+        elif mn in ("orps", "orpd", "por"):
+            expr = f"st.xmm[{d}].u32[i_] | {src_i}"
+        else:
+            expr = f"(~st.xmm[{d}].u32[i_]) & {src_i}"
+        lines.append(f"{ind}for (std::uint32_t i_ = 0u; i_ < 4u; ++i_) st.xmm[{d}].u32[i_] = {expr};")
+        return
+
+    if mn in ("addps", "subps", "mulps", "divps", "minps", "maxps", "sqrtps"):
+        d = XMM_MAP[ops[0]["reg"]]
+        if ops[1]["type"] == X86_OP_REG and ops[1]["reg"] in XMM_MAP:
+            s = XMM_MAP[ops[1]["reg"]]
+            b_i = f"u32_to_f32(st.xmm[{s}].u32[i_])"
+        else:
+            b_i = f"u32_to_f32(mem_r32(st, ops, ({_emit_mem_addr(ops[1])}) + i_ * 4u))"
+        if mn == "sqrtps":
+            lines.append(f"{ind}for (std::uint32_t i_ = 0u; i_ < 4u; ++i_) st.xmm[{d}].u32[i_] = f32_to_u32(hw_sqrtf({b_i}));")
+        elif mn in ("minps", "maxps"):
+            cop = "<" if mn == "minps" else ">"
+            lines.append(f"{ind}for (std::uint32_t i_ = 0u; i_ < 4u; ++i_) {{ float a_ = u32_to_f32(st.xmm[{d}].u32[i_]); float b_ = {b_i}; st.xmm[{d}].u32[i_] = f32_to_u32((a_ {cop} b_) ? a_ : b_); }}")
+        else:
+            cop = {"addps": "+", "subps": "-", "mulps": "*", "divps": "/"}[mn]
+            lines.append(f"{ind}for (std::uint32_t i_ = 0u; i_ < 4u; ++i_) st.xmm[{d}].u32[i_] = f32_to_u32(u32_to_f32(st.xmm[{d}].u32[i_]) {cop} {b_i});")
+        return
+
+    if mn == "shufps":
+        d = XMM_MAP[ops[0]["reg"]]
+        imm = int(ops[2]["imm"]) & 0xFF
+        if ops[1]["type"] == X86_OP_REG and ops[1]["reg"] in XMM_MAP:
+            s = XMM_MAP[ops[1]["reg"]]
+            lines.append(f"{ind}{{ XmmVal a_ = st.xmm[{d}]; XmmVal b_ = st.xmm[{s}]; st.xmm[{d}].u32[0] = a_.u32[{(imm) & 3}u]; st.xmm[{d}].u32[1] = a_.u32[{(imm >> 2) & 3}u]; st.xmm[{d}].u32[2] = b_.u32[{(imm >> 4) & 3}u]; st.xmm[{d}].u32[3] = b_.u32[{(imm >> 6) & 3}u]; }}")
+        else:
+            lines.append(f"{ind}{{ XmmVal a_ = st.xmm[{d}]; std::uint32_t addr_ = {_emit_mem_addr(ops[1])}; st.xmm[{d}].u32[0] = a_.u32[{(imm) & 3}u]; st.xmm[{d}].u32[1] = a_.u32[{(imm >> 2) & 3}u]; st.xmm[{d}].u32[2] = mem_r32(st, ops, addr_ + {((imm >> 4) & 3) * 4}u); st.xmm[{d}].u32[3] = mem_r32(st, ops, addr_ + {((imm >> 6) & 3) * 4}u); }}")
+        return
+
+    if mn == "pshufd":
+        d = XMM_MAP[ops[0]["reg"]]
+        imm = int(ops[2]["imm"]) & 0xFF
+        if ops[1]["type"] == X86_OP_REG and ops[1]["reg"] in XMM_MAP:
+            s = XMM_MAP[ops[1]["reg"]]
+            lines.append(f"{ind}{{ XmmVal b_ = st.xmm[{s}]; st.xmm[{d}].u32[0] = b_.u32[{(imm) & 3}u]; st.xmm[{d}].u32[1] = b_.u32[{(imm >> 2) & 3}u]; st.xmm[{d}].u32[2] = b_.u32[{(imm >> 4) & 3}u]; st.xmm[{d}].u32[3] = b_.u32[{(imm >> 6) & 3}u]; }}")
+        else:
+            lines.append(f"{ind}{{ std::uint32_t addr_ = {_emit_mem_addr(ops[1])}; XmmVal b_{{mem_r32(st, ops, addr_), mem_r32(st, ops, addr_ + 4u), mem_r32(st, ops, addr_ + 8u), mem_r32(st, ops, addr_ + 12u)}}; st.xmm[{d}].u32[0] = b_.u32[{(imm) & 3}u]; st.xmm[{d}].u32[1] = b_.u32[{(imm >> 2) & 3}u]; st.xmm[{d}].u32[2] = b_.u32[{(imm >> 4) & 3}u]; st.xmm[{d}].u32[3] = b_.u32[{(imm >> 6) & 3}u]; }}")
+        return
+
+    if mn == "movmskps":
+        s = XMM_MAP[ops[1]["reg"]]
+        lines.append(f"{ind}{{ std::uint32_t m_ = 0u; for (std::uint32_t i_ = 0u; i_ < 4u; ++i_) {{ if (st.xmm[{s}].u32[i_] & 0x80000000u) m_ |= (1u << i_); }} {_emit_write_op(ops[0], 'm_', 32)} }}")
+        return
+
+    if mn in ("movlps", "movhps", "movlpd", "movhpd", "movlhps", "movhlps", "unpcklps", "unpckhps"):
+        if mn == "movlhps":
+            d, s = XMM_MAP[ops[0]["reg"]], XMM_MAP[ops[1]["reg"]]
+            lines.append(f"{ind}st.xmm[{d}].u32[2] = st.xmm[{s}].u32[0]; st.xmm[{d}].u32[3] = st.xmm[{s}].u32[1];")
+        elif mn == "movhlps":
+            d, s = XMM_MAP[ops[0]["reg"]], XMM_MAP[ops[1]["reg"]]
+            lines.append(f"{ind}st.xmm[{d}].u32[0] = st.xmm[{s}].u32[2]; st.xmm[{d}].u32[1] = st.xmm[{s}].u32[3];")
+        elif mn in ("unpcklps", "unpckhps"):
+            d = XMM_MAP[ops[0]["reg"]]
+            off = 0 if mn == "unpcklps" else 2
+            if ops[1]["type"] == X86_OP_REG and ops[1]["reg"] in XMM_MAP:
+                s = XMM_MAP[ops[1]["reg"]]
+                lines.append(f"{ind}{{ XmmVal a_ = st.xmm[{d}]; XmmVal b_ = st.xmm[{s}]; st.xmm[{d}].u32[0] = a_.u32[{off}u]; st.xmm[{d}].u32[1] = b_.u32[{off}u]; st.xmm[{d}].u32[2] = a_.u32[{off + 1}u]; st.xmm[{d}].u32[3] = b_.u32[{off + 1}u]; }}")
+            else:
+                lines.append(f"{ind}{{ XmmVal a_ = st.xmm[{d}]; std::uint32_t addr_ = {_emit_mem_addr(ops[1])}; st.xmm[{d}].u32[0] = a_.u32[{off}u]; st.xmm[{d}].u32[1] = mem_r32(st, ops, addr_ + {off * 4}u); st.xmm[{d}].u32[2] = a_.u32[{off + 1}u]; st.xmm[{d}].u32[3] = mem_r32(st, ops, addr_ + {(off + 1) * 4}u); }}")
+        elif ops[0]["type"] == X86_OP_REG and ops[0]["reg"] in XMM_MAP:
+            d = XMM_MAP[ops[0]["reg"]]
+            lo = 0 if mn in ("movlps", "movlpd") else 2
+            lines.append(f"{ind}{{ std::uint32_t a_ = {_emit_mem_addr(ops[1])}; st.xmm[{d}].u32[{lo}u] = mem_r32(st, ops, a_); st.xmm[{d}].u32[{lo + 1}u] = mem_r32(st, ops, a_ + 4u); }}")
+        elif ops[0]["type"] == X86_OP_MEM and ops[1]["type"] == X86_OP_REG and ops[1]["reg"] in XMM_MAP:
+            s = XMM_MAP[ops[1]["reg"]]
+            lo = 0 if mn in ("movlps", "movlpd") else 2
+            lines.append(f"{ind}{{ std::uint32_t a_ = {_emit_mem_addr(ops[0])}; mem_w32(st, ops, a_, st.xmm[{s}].u32[{lo}u]); mem_w32(st, ops, a_ + 4u, st.xmm[{s}].u32[{lo + 1}u]); }}")
+        return
+
+    # --- x87 FPU ---
+    if mn == "fldz":
+        lines.append(f"{ind}fpu_push(st, 0.0);")
+        return
+    if mn == "fld1":
+        lines.append(f"{ind}fpu_push(st, 1.0);")
+        return
+    if mn == "fldpi":
+        lines.append(f"{ind}fpu_push(st, 3.14159265358979323846);")
+        return
+    if mn == "fchs":
+        lines.append(f"{ind}fpu_reg(st, 0) = -fpu_reg(st, 0);")
+        return
+    if mn == "fabs":
+        lines.append(f"{ind}{{ double v_ = fpu_reg(st, 0); fpu_reg(st, 0) = (v_ < 0.0) ? -v_ : v_; }}")
+        return
+    if mn == "fsqrt":
+        lines.append(f"{ind}fpu_reg(st, 0) = hw_sqrtd(fpu_reg(st, 0));")
+        return
+    if mn == "fxch":
+        idx = ST_MAP.get(ops[-1]["reg"], 1) if ops else 1
+        lines.append(f"{ind}{{ double t_ = fpu_reg(st, 0); fpu_reg(st, 0) = fpu_reg(st, {idx}); fpu_reg(st, {idx}) = t_; }}")
+        return
+    if mn == "fld":
+        if ops[0]["type"] == X86_OP_REG and ops[0]["reg"] in ST_MAP:
+            lines.append(f"{ind}fpu_push(st, fpu_reg(st, {ST_MAP[ops[0]['reg']]}));")
+        elif ops[0]["size"] == 4:
+            lines.append(f"{ind}fpu_push(st, static_cast<double>(u32_to_f32(mem_r32(st, ops, {_emit_mem_addr(ops[0])}))));")
+        else:
+            lines.append(f"{ind}fpu_push(st, u64_to_f64(mem_r64(st, ops, {_emit_mem_addr(ops[0])})));")
+        return
+    if mn == "fild":
+        sz = ops[0]["size"]
+        if sz == 2:
+            lines.append(f"{ind}fpu_push(st, static_cast<double>(static_cast<std::int16_t>(mem_r16(st, ops, {_emit_mem_addr(ops[0])}))));")
+        elif sz == 4:
+            lines.append(f"{ind}fpu_push(st, static_cast<double>(static_cast<std::int32_t>(mem_r32(st, ops, {_emit_mem_addr(ops[0])}))));")
+        else:
+            lines.append(f"{ind}fpu_push(st, static_cast<double>(static_cast<std::int64_t>(mem_r64(st, ops, {_emit_mem_addr(ops[0])}))));")
+        return
+    if mn in ("fst", "fstp"):
+        pop_tail = " (void)fpu_pop(st);" if mn == "fstp" else ""
+        if ops[0]["type"] == X86_OP_REG and ops[0]["reg"] in ST_MAP:
+            lines.append(f"{ind}{{ fpu_reg(st, {ST_MAP[ops[0]['reg']]}) = fpu_reg(st, 0);{pop_tail} }}")
+        elif ops[0]["size"] == 4:
+            lines.append(f"{ind}{{ mem_w32(st, ops, {_emit_mem_addr(ops[0])}, f32_to_u32(static_cast<float>(fpu_reg(st, 0))));{pop_tail} }}")
+        else:
+            lines.append(f"{ind}{{ mem_w64(st, ops, {_emit_mem_addr(ops[0])}, f64_to_u64(fpu_reg(st, 0)));{pop_tail} }}")
+        return
+    if mn in ("fist", "fistp", "fisttp"):
+        pop_tail = " (void)fpu_pop(st);" if mn in ("fistp", "fisttp") else ""
+        conv = "static_cast<std::int64_t>(fpu_reg(st, 0))" if mn == "fisttp" else "static_cast<std::int64_t>(hw_round_f64_to_i32(fpu_reg(st, 0)))"
+        sz = ops[0]["size"]
+        if sz == 2:
+            lines.append(f"{ind}{{ mem_w16(st, ops, {_emit_mem_addr(ops[0])}, static_cast<std::uint16_t>({conv}));{pop_tail} }}")
+        elif sz == 4:
+            lines.append(f"{ind}{{ mem_w32(st, ops, {_emit_mem_addr(ops[0])}, static_cast<std::uint32_t>({conv}));{pop_tail} }}")
+        else:
+            lines.append(f"{ind}{{ mem_w64(st, ops, {_emit_mem_addr(ops[0])}, static_cast<std::uint64_t>({conv}));{pop_tail} }}")
+        return
+    if mn in ("fadd", "faddp", "fsub", "fsubp", "fsubr", "fsubrp", "fmul", "fmulp", "fdiv", "fdivp", "fdivr", "fdivrp"):
+        pop = mn.endswith("p")
+        base_mn = mn[:-1] if pop else mn
+        rev = base_mn.endswith("r")
+        op_char = {"fadd": "+", "fsub": "-", "fsubr": "-", "fmul": "*", "fdiv": "/", "fdivr": "/"}[base_mn]
+        if not ops:
+            a_e, b_e = ("fpu_reg(st, 0)", "fpu_reg(st, 1)") if rev else ("fpu_reg(st, 1)", "fpu_reg(st, 0)")
+            lines.append(f"{ind}{{ fpu_reg(st, 1) = ({a_e}) {op_char} ({b_e}); (void)fpu_pop(st); }}")
+        elif len(ops) == 1:
+            if ops[0]["type"] == X86_OP_REG:
+                idx = ST_MAP[ops[0]["reg"]]
+                a_e, b_e = (f"fpu_reg(st, {idx})", "fpu_reg(st, 0)") if rev else ("fpu_reg(st, 0)", f"fpu_reg(st, {idx})")
+                if pop:
+                    lines.append(f"{ind}{{ fpu_reg(st, {idx}) = ({b_e}) {op_char} ({a_e}); (void)fpu_pop(st); }}")
+                else:
+                    lines.append(f"{ind}fpu_reg(st, 0) = ({a_e}) {op_char} ({b_e});")
+            else:
+                m_e = (
+                    f"static_cast<double>(u32_to_f32(mem_r32(st, ops, {_emit_mem_addr(ops[0])})))"
+                    if ops[0]["size"] == 4
+                    else f"u64_to_f64(mem_r64(st, ops, {_emit_mem_addr(ops[0])}))"
+                )
+                a_e, b_e = (m_e, "fpu_reg(st, 0)") if rev else ("fpu_reg(st, 0)", m_e)
+                lines.append(f"{ind}fpu_reg(st, 0) = ({a_e}) {op_char} ({b_e});")
+        elif len(ops) == 2:
+            d_idx = ST_MAP[ops[0]["reg"]]
+            s_idx = ST_MAP[ops[1]["reg"]]
+            a_e, b_e = (f"fpu_reg(st, {s_idx})", f"fpu_reg(st, {d_idx})") if rev else (f"fpu_reg(st, {d_idx})", f"fpu_reg(st, {s_idx})")
+            pop_tail = " (void)fpu_pop(st);" if pop else ""
+            lines.append(f"{ind}{{ fpu_reg(st, {d_idx}) = ({a_e}) {op_char} ({b_e});{pop_tail} }}")
+        return
+    if mn in ("fcomi", "fcomip", "fucomi", "fucomip"):
+        idx = ST_MAP[ops[1]["reg"]] if len(ops) >= 2 else (ST_MAP[ops[0]["reg"]] if ops else 1)
+        pop_tail = " (void)fpu_pop(st);" if mn.endswith("p") else ""
+        lines.append(f"{ind}{{ set_flags_fcom(st, fpu_reg(st, 0), fpu_reg(st, {idx}));{pop_tail} }}")
+        return
+    if mn in ("fcom", "fcomp", "fcompp", "fucom", "fucomp", "fucompp"):
+        if not ops:
+            rhs = "fpu_reg(st, 1)"
+        elif ops[0]["type"] == X86_OP_REG:
+            rhs = f"fpu_reg(st, {ST_MAP[ops[0]['reg']]})"
+        elif ops[0]["size"] == 4:
+            rhs = f"static_cast<double>(u32_to_f32(mem_r32(st, ops, {_emit_mem_addr(ops[0])})))"
+        else:
+            rhs = f"u64_to_f64(mem_r64(st, ops, {_emit_mem_addr(ops[0])}))"
+        pops = 2 if mn.endswith("pp") else (1 if mn.endswith("p") else 0)
+        pop_code = "".join(" (void)fpu_pop(st);" for _ in range(pops))
+        lines.append(f"{ind}{{ double a_ = fpu_reg(st, 0); double b_ = {rhs}; st.fpu_sw = 0u; if ((a_ != a_) || (b_ != b_)) st.fpu_sw = 0x4500u; else if (a_ == b_) st.fpu_sw = 0x4000u; else if (a_ < b_) st.fpu_sw = 0x0100u;{pop_code} }}")
+        return
+    if mn in ("fnstsw", "fstsw"):
+        lines.append(f"{ind}{_emit_write_op(ops[0], 'st.fpu_sw', 16)}")
+        return
+    if mn in ("fnstcw", "fstcw"):
+        lines.append(f"{ind}{_emit_write_op(ops[0], 'st.fpu_cw', 16)}")
+        return
+
+
+def lift_cfg_to_cpp(
+    func: CFGFunction,
+    fn_name: str,
+    ops_type: str,
+    callee_stdcall_map: dict[int, int],
+    iat_tramp_map: dict[int, tuple[int, int]],
+) -> tuple[str, str]:
+    """Lift a `CFGFunction` once (O(N) in basic blocks) to C++ declaration and definition."""
+    params = ["std::uint32_t this_va"]
+    for i in range(func.arg_count):
+        params.append(f"std::uint32_t arg{i}")
+    params.append(f"const {ops_type}* ops")
+    sig = f"std::uint32_t __cdecl {fn_name}({', '.join(params)})"
+
+    # First pass: collect body lines and track which block labels are actually jumped to
+    body_blocks: list[tuple[int, bool, list[str]]] = []
+    used_labels: set[int] = set()
+
+    for b_va in func.block_order:
+        bb = func.blocks[b_va]
+        blines: list[str] = []
+        if bb.has_back_edge:
+            blines.append("    if (++st.step_budget > kStepBudgetMax) goto L_exit;")
+        for ins_idx, di in enumerate(bb.insns):
+            if bb.switch_info is not None and ins_idx == len(bb.insns) - 1:
+                sw = bb.switch_info
+                blines.append(f"    switch (st.{sw.index_reg}) {{")
+                for case_idx, tgt_va in sw.cases:
+                    used_labels.add(tgt_va)
+                    blines.append(f"        case {case_idx}u: goto L_{tgt_va:08x};")
+                blines.append("        default: goto L_exit;")
+                blines.append("    }")
+            else:
+                _lift_single_insn(di, func, callee_stdcall_map, iat_tramp_map, used_labels, blines, "    ")
+        body_blocks.append((b_va, bb.has_back_edge, blines))
+
+    lines: list[str] = [
+        f"{sig} {{",
+        "    CfgCpuState st;",
+        "    init_cpu_state(st, this_va);",
+        "    mem_w32(st, ops, kStackTopVa, kRetSentinelVa);",
+    ]
+    for i in range(func.arg_count):
+        lines.append(f"    mem_w32(st, ops, kStackTopVa + {4 * (i + 1)}u, arg{i});")
+    lines.append("    (void)ops;")
+
+    for b_va, _, blines in body_blocks:
+        if b_va in used_labels:
+            lines.append(f"L_{b_va:08x}:")
+        lines.extend(blines)
+
+    lines.append("L_exit:")
+    lines.append("    return st.eax;")
+    lines.append("}")
+    return f"{sig};", "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Multi-Core Census Driver
+# ---------------------------------------------------------------------------
+
+_WORKER_VIEW: PEImageView | None = None
+_WORKER_MD: Cs | None = None
+
+
+def _init_worker(pe_path_str: str) -> None:
+    global _WORKER_VIEW, _WORKER_MD
+    _WORKER_VIEW = load_pe_view(Path(pe_path_str))
+    _WORKER_MD = Cs(CS_ARCH_X86, CS_MODE_32)
+    _WORKER_MD.detail = True
+
+
+def _worker_analyze_chunk(vas: list[int]) -> list[dict[str, Any]]:
+    assert _WORKER_VIEW is not None and _WORKER_MD is not None
+    out: list[dict[str, Any]] = []
+    for va in vas:
+        f = build_cfg_function(_WORKER_VIEW, va, _WORKER_MD)
+        if f.emittable:
+            out.append(
+                {
+                    "va": f"{f.va:#010x}",
+                    "end": f"{f.end_va:#010x}",
+                    "size": f.size,
+                    "sha256": f.sha256,
+                    "family": f.family,
+                    "blocks": len(f.blocks),
+                    "calling_conv": f.calling_conv,
+                    "ret_imm": f.ret_imm,
+                    "arg_count": f.arg_count,
+                    "has_loops": f.has_loops,
+                    "has_switches": f.has_switches,
+                    "has_sse": f.has_sse,
+                    "has_x87": f.has_x87,
+                    "has_local_frame": f.has_local_frame,
+                    "direct_callees": len(f.direct_callees),
+                    "iat_callees": len(f.iat_callees),
+                }
+            )
+        else:
+            out.append({"va": f"{va:#010x}", "reject": f.reject_reason})
+    return out
+
+
+def scan_cfg_functions(
+    pe_path: Path,
+    *,
+    exclude_profiles_dir: Path | None = None,
+    exclude_vas_json: list[Path] | None = None,
+    scan_mode: str = "full",
+    workers: int = 1,
+) -> dict[str, Any]:
+    view = load_pe_view(pe_path)
+    candidates, src_counts = discover_candidates(view, scan_mode=scan_mode)
+
+    ex_vas: set[int] = set()
+    ex_ranges: list[tuple[int, int]] = []
+    if exclude_profiles_dir is not None:
+        p_vas, p_ranges = load_excluded_from_profiles_dir(exclude_profiles_dir)
+        ex_vas |= p_vas
+        ex_ranges.extend(p_ranges)
+    for jp in exclude_vas_json or ():
+        ex_vas |= load_excluded_vas_json(jp)
+
+    ex_starts, ex_ends = _merge_ranges(ex_ranges)
+    remaining = [
+        va for va in candidates
+        if va not in ex_vas and not _va_in_merged_ranges(va, ex_starts, ex_ends)
+    ]
+
+    emittable: list[dict[str, Any]] = []
+    reject_counts: Counter[str] = Counter()
+    family_counts: Counter[str] = Counter()
+
+    if workers > 1 and len(remaining) >= 256:
+        chunk_size = max(64, len(remaining) // (workers * 4))
+        chunks = [remaining[i : i + chunk_size] for i in range(0, len(remaining), chunk_size)]
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=workers,
+            initializer=_init_worker,
+            initargs=(str(pe_path),),
+        ) as pool:
+            for batch in pool.map(_worker_analyze_chunk, chunks):
+                for item in batch:
+                    if "reject" in item:
+                        reject_counts[item["reject"].split(":")[0]] += 1
+                    else:
+                        emittable.append(item)
+                        family_counts[item["family"]] += 1
+    else:
+        md = Cs(CS_ARCH_X86, CS_MODE_32)
+        md.detail = True
+        for va in remaining:
+            f = build_cfg_function(view, va, md)
+            if f.emittable:
+                emittable.append(
+                    {
+                        "va": f"{f.va:#010x}",
+                        "end": f"{f.end_va:#010x}",
+                        "size": f.size,
+                        "sha256": f.sha256,
+                        "family": f.family,
+                        "blocks": len(f.blocks),
+                        "calling_conv": f.calling_conv,
+                        "ret_imm": f.ret_imm,
+                        "arg_count": f.arg_count,
+                        "has_loops": f.has_loops,
+                        "has_switches": f.has_switches,
+                        "has_sse": f.has_sse,
+                        "has_x87": f.has_x87,
+                        "has_local_frame": f.has_local_frame,
+                        "direct_callees": len(f.direct_callees),
+                        "iat_callees": len(f.iat_callees),
+                    }
+                )
+                family_counts[f.family] += 1
+            else:
+                reject_counts[f.reject_reason.split(":")[0]] += 1
+
+    emittable.sort(key=lambda d: parse_int(d["va"]))
+    return {
+        "schema": CENSUS_SCHEMA,
+        "image": pe_path.name,
+        "image_sha256": view.image_sha256,
+        "scan_mode": scan_mode,
+        "candidate_source_counts": src_counts,
+        "total_candidates": len(candidates),
+        "excluded_count": len(candidates) - len(remaining),
+        "remaining_candidates": len(remaining),
+        "emittable_functions": len(emittable),
+        "family_counts": dict(family_counts.most_common()),
+        "top_reject_reasons": dict(reject_counts.most_common(20)),
+        "functions": emittable,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Unicorn Trampolines & Pre-Validation + Declarative Profile Emission
+# ---------------------------------------------------------------------------
+
+
+def _build_jmp_rel32(from_va: int, to_va: int) -> bytes:
+    return b"\xe9" + struct.pack("<i", s32(to_va - (from_va + 5)))
+
+
+def _infer_callee_argc(funcs: list[CFGFunction], callee_stdcall_map: dict[int, int]) -> dict[int, int]:
+    """Infer safe stack argument count (0..4) to log for each direct callee."""
+    argc_map: dict[int, int] = {}
+    for cva, sb in callee_stdcall_map.items():
+        if sb > 0:
+            argc_map[cva] = min(4, sb // 4)
+        else:
+            # For cdecl callees, check minimum `add esp, N` immediately following `call cva`
+            seen_cleanups: list[int] = []
+            for f in funcs:
+                for bva in f.block_order:
+                    insns = f.blocks[bva].insns
+                    for idx, di in enumerate(insns):
+                        if (
+                            di.mnemonic == "call"
+                            and di.operands
+                            and di.operands[0]["type"] == X86_OP_IMM
+                            and u32(di.operands[0]["imm"]) == cva
+                        ):
+                            n_args = 0
+                            if idx + 1 < len(insns):
+                                nxt = insns[idx + 1]
+                                if (
+                                    nxt.mnemonic == "add"
+                                    and len(nxt.operands) == 2
+                                    and nxt.operands[0]["type"] == X86_OP_REG
+                                    and nxt.operands[0]["reg"] == X86_REG_ESP
+                                    and nxt.operands[1]["type"] == X86_OP_IMM
+                                ):
+                                    imm = int(nxt.operands[1]["imm"])
+                                    if 4 <= imm <= 16 and (imm % 4 == 0):
+                                        n_args = imm // 4
+                            seen_cleanups.append(n_args)
+            argc_map[cva] = min(seen_cleanups) if seen_cleanups else 0
+    return argc_map
+
+
+def _build_callee_trampoline(callee_va: int, ret_val: int, stdcall_bytes: int, argc: int = 0) -> bytes:
+    """Assemble x86-32 stub logging (callee_va, ecx, arg0..arg_{argc-1}) into CALL_LOG_VA and returning ret_val."""
+    argc = max(0, min(4, argc))
+    code = bytearray()
+    # mov eax, dword ptr [CALL_LOG_IDX_VA]
+    code += b"\xa1" + struct.pack("<I", CALL_LOG_IDX_VA)
+    # mov edx, callee_va
+    code += b"\xba" + struct.pack("<I", u32(callee_va))
+    # mov dword ptr [eax*4 + CALL_LOG_VA], edx
+    code += b"\x89\x14\x85" + struct.pack("<I", CALL_LOG_VA)
+    # mov dword ptr [eax*4 + CALL_LOG_VA + 4], ecx
+    code += b"\x89\x0c\x85" + struct.pack("<I", CALL_LOG_VA + 4)
+    # arg0..arg_{argc-1} from [esp+4 ..]
+    for i in range(argc):
+        code += bytes([0x8B, 0x54, 0x24, 4 + 4 * i])
+        code += b"\x89\x14\x85" + struct.pack("<I", CALL_LOG_VA + 8 + 4 * i)
+    # add eax, (2 + argc)
+    code += bytes([0x83, 0xC0, 2 + argc])
+    # mov dword ptr [CALL_LOG_IDX_VA], eax
+    code += b"\xa3" + struct.pack("<I", CALL_LOG_IDX_VA)
+    # mov eax, ret_val
+    code += b"\xb8" + struct.pack("<I", u32(ret_val))
+    if stdcall_bytes == 0:
+        code += b"\xc3"
+    else:
+        code += b"\xc2" + struct.pack("<H", stdcall_bytes)
+    return bytes(code)
+
+
+def _coalesce_rdata_slices(view: PEImageView, rdata_vas: set[int]) -> list[tuple[int, int]]:
+    """Expand each `.rdata` address to a small safe window (256 bytes) and coalesce overlaps."""
+    if not rdata_vas:
+        return []
+    raw_ranges: list[tuple[int, int]] = []
+    for va in sorted(rdata_vas):
+        for s_lo, s_hi, _ in view.rdata_ranges:
+            if s_lo <= va < s_hi:
+                lo = max(s_lo, va & ~0xF)
+                hi = min(s_hi, lo + 0x100)
+                raw_ranges.append((lo, hi))
+                break
+    if not raw_ranges:
+        return []
+    raw_ranges.sort()
+    merged: list[tuple[int, int]] = [raw_ranges[0]]
+    for lo, hi in raw_ranges[1:]:
+        p_lo, p_hi = merged[-1]
+        if lo <= p_hi + 0x100:
+            merged[-1] = (p_lo, max(p_hi, hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _scenario_args_for_func(func: CFGFunction, sc_idx: int) -> list[int]:
+    if sc_idx == 0:
+        vals = [0] * func.arg_count
+    elif sc_idx == 1:
+        vals = [(i + 1) for i in range(func.arg_count)]
+    else:
+        vals = [((i + 2) * 3) for i in range(func.arg_count)]
+    # Pad to MAX_FUNC_ARGS with 0 so Unicorn's emu.call overwrites leftover stack slots cleanly
+    return vals + [0] * (MAX_FUNC_ARGS - len(vals))
+
+
+def _prevalidate_func_unicorn(
+    pe: pefile.PE,
+    view: PEImageView,
+    func: CFGFunction,
+    callee_stdcall_map: dict[int, int],
+    rdata_slices: list[tuple[int, int]],
+) -> bool:
+    """Fast Unicorn dry-run across 3 scenarios to confirm clean termination & zero unmapped faults."""
+    try:
+        for sc_idx in range(3):
+            emu = X86Emulator()
+            emu.install_code(pe, func.va, func.size)
+            for lo, hi in rdata_slices:
+                raw = view.read_bytes(lo, hi - lo)
+                if raw:
+                    emu.install(lo, raw)
+            for gva in func.global_vas:
+                emu.write_u32(gva, 0)
+            emu.install(CALL_LOG_IDX_VA, bytes(4))
+            emu.install(CALL_LOG_VA, bytes(0x2000))
+            emu.install(OBJ_MUT_BASE_VA, bytes(OBJ_MUT_STRIDE))
+            emu.install(AUX_MEM_VA, bytes(AUX_MEM_SIZE))
+            emu.install(STACK_FRAME_BASE_VA, bytes(STACK_FRAME_SIZE))
+
+            # Install stubs for direct callees and IAT callees
+            tramp_va = TRAMP_BASE_VA
+            for idx, cva in enumerate(sorted(func.direct_callees)):
+                sb = callee_stdcall_map.get(cva, 0)
+                ret_val = u32(0x51000011 + idx * 0x137)
+                emu.install(cva, _build_jmp_rel32(cva, tramp_va))
+                emu.install(tramp_va, _build_callee_trampoline(cva, ret_val, sb))
+                tramp_va += TRAMP_STRIDE
+            for idx, iva in enumerate(sorted(func.iat_callees)):
+                ret_val = u32(0x52000011 + idx * 0x137)
+                emu.write_u32(iva, tramp_va)
+                emu.install(tramp_va, _build_callee_trampoline(tramp_va, ret_val, 0))
+                tramp_va += TRAMP_STRIDE
+
+            args = tuple(_scenario_args_for_func(func, sc_idx))
+            this_va = OBJ_MUT_BASE_VA + OBJ_MUT_THIS_OFFSET
+            emu.call(
+                func.va,
+                STACK_TOP_VA,
+                RETURN_SENTINEL_VA,
+                args=args,
+                ecx=this_va,
+                count=MAX_STEP_BUDGET,
+                expected_cleanup=4 + func.ret_imm,
+            )
+            # Reject functions that hit step budget or overflow call log
+            if emu.read_u32(CALL_LOG_IDX_VA) > 256:
+                return False
+        return True
+    except Exception:
+        return False
+
+
+def emit_cfg_profile(
+    pe_path: Path,
+    profile_name: str,
+    out_dir: Path,
+    *,
+    census_data: dict[str, Any] | None = None,
+    exclude_profiles_dir: Path | None = None,
+    exclude_vas_json: list[Path] | None = None,
+    offset: int = 0,
+    limit: int = 500,
+    scan_mode: str = "full",
+    workers: int = 1,
+) -> dict[str, Any]:
+    """Emit `<name>.hpp`, `<name>.cpp`, `fixture_entry.cpp`, and `profile.json`."""
+    view = load_pe_view(pe_path)
+    if census_data is None:
+        census_data = scan_cfg_functions(
+            pe_path,
+            exclude_profiles_dir=exclude_profiles_dir,
+            exclude_vas_json=exclude_vas_json,
+            scan_mode=scan_mode,
+            workers=workers,
+        )
+
+    all_entries = census_data.get("functions", [])
+    md = Cs(CS_ARCH_X86, CS_MODE_32)
+    md.detail = True
+
+    selected_funcs: list[CFGFunction] = []
+    selected_vas: set[int] = set()
+    selected_ranges: list[tuple[int, int]] = []
+    used_callees: set[int] = set()
+    callee_stdcall_map: dict[int, int] = {}
+
+    raw_pe = pe_path.read_bytes()
+    with pefile.PE(data=raw_pe, fast_load=True) as pe:
+        # Walk from `offset` until we collect `limit` clean, non-overlapping, Unicorn-validated functions
+        idx = offset
+        while idx < len(all_entries) and len(selected_funcs) < limit:
+            entry = all_entries[idx]
+            idx += 1
+            va = parse_int(entry["va"])
+            if va in selected_vas or va in used_callees:
+                continue
+            func = build_cfg_function(view, va, md)
+            if not func.emittable:
+                continue
+            # Ensure no overlap with already-selected regions or their callees
+            if any(not (func.end_va <= lo or func.va >= hi) for lo, hi in selected_ranges):
+                continue
+            if any(cva in selected_vas or any(lo <= cva < hi for lo, hi in selected_ranges) for cva in func.direct_callees):
+                continue
+            if any(func.va <= cva < func.end_va for cva in used_callees):
+                continue
+
+            # Resolve callee stdcall bytes
+            local_stdcalls: dict[int, int] = {}
+            ok = True
+            for cva in func.direct_callees:
+                sb = callee_stdcall_map.get(cva)
+                if sb is None:
+                    sb = detect_callee_stdcall_bytes(view, cva, md)
+                if sb is None:
+                    ok = False
+                    break
+                local_stdcalls[cva] = sb
+            if not ok:
+                continue
+
+            local_rdata = _coalesce_rdata_slices(view, func.rdata_reads)
+            if not _prevalidate_func_unicorn(pe, view, func, local_stdcalls, local_rdata):
+                continue
+
+            callee_stdcall_map.update(local_stdcalls)
+            selected_funcs.append(func)
+            selected_vas.add(func.va)
+            selected_ranges.append((func.va, func.end_va))
+            used_callees |= func.direct_callees
+
+    if not selected_funcs:
+        raise RuntimeError(f"no Unicorn-validated CFG functions found starting at offset {offset}")
+
+    # Combined-shard Unicorn validation: drop any function that faults due to cross-call
+    # global/register interaction in the combined scenario run.
+    with pefile.PE(data=raw_pe, fast_load=True) as pe:
+        for _attempt in range(32):
+            all_dc = sorted({c for f in selected_funcs for c in f.direct_callees})
+            all_ic = sorted({i for f in selected_funcs for i in f.iat_callees})
+            all_gl = sorted({g for f in selected_funcs for g in f.global_vas})
+            rd_sl = _coalesce_rdata_slices(view, {r for f in selected_funcs for r in f.rdata_reads})
+            bad_idx: int | None = None
+            for sc_idx in range(3):
+                emu = X86Emulator()
+                for f in selected_funcs:
+                    emu.install_code(pe, f.va, f.size)
+                for lo, hi in rd_sl:
+                    raw = view.read_bytes(lo, hi - lo)
+                    if raw:
+                        emu.install(lo, raw)
+                for gva in all_gl:
+                    emu.write_u32(gva, 0)
+                emu.install(CALL_LOG_IDX_VA, bytes(4))
+                emu.install(CALL_LOG_VA, bytes(CALL_LOG_SIZE))
+                emu.install(OBJ_MUT_BASE_VA, bytes(len(selected_funcs) * OBJ_MUT_STRIDE))
+                emu.install(AUX_MEM_VA, bytes(AUX_MEM_SIZE))
+                emu.install(STACK_FRAME_BASE_VA, bytes(STACK_FRAME_SIZE))
+                nt = TRAMP_BASE_VA
+                for i, cva in enumerate(all_dc):
+                    emu.install(cva, _build_jmp_rel32(cva, nt))
+                    emu.install(nt, _build_callee_trampoline(cva, u32(0x51000011 + i * 0x137), callee_stdcall_map[cva]))
+                    nt += TRAMP_STRIDE
+                for i, iva in enumerate(all_ic):
+                    emu.write_u32(iva, nt)
+                    emu.install(nt, _build_callee_trampoline(nt, u32(0x52000011 + i * 0x137), 0))
+                    nt += TRAMP_STRIDE
+                for f_idx, f in enumerate(selected_funcs):
+                    this_va = OBJ_MUT_BASE_VA + f_idx * OBJ_MUT_STRIDE + OBJ_MUT_THIS_OFFSET
+                    try:
+                        emu.call(
+                            f.va,
+                            STACK_TOP_VA,
+                            RETURN_SENTINEL_VA,
+                            args=tuple(_scenario_args_for_func(f, sc_idx)),
+                            ecx=this_va,
+                            count=MAX_STEP_BUDGET,
+                            expected_cleanup=4 + f.ret_imm,
+                        )
+                    except Exception:
+                        bad_idx = f_idx
+                        break
+                if bad_idx is not None:
+                    break
+            if bad_idx is None:
+                break
+            selected_funcs.pop(bad_idx)
+
+    if not selected_funcs:
+        raise RuntimeError(f"no functions remained after combined-shard Unicorn validation at offset {offset}")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    camel = to_camel(profile_name)
+    ops_type = f"{camel}Ops"
+
+    # Collect unified resources across selected functions
+    all_direct_callees = sorted({c for f in selected_funcs for c in f.direct_callees})
+    all_iat_callees = sorted({i for f in selected_funcs for i in f.iat_callees})
+    all_globals = sorted({g for f in selected_funcs for g in f.global_vas})
+    all_rdata_vas = {r for f in selected_funcs for r in f.rdata_reads}
+    rdata_slices = _coalesce_rdata_slices(view, all_rdata_vas)
+
+    # Assign deterministic trampoline VAs & return values
+    callee_argc_map = _infer_callee_argc(selected_funcs, callee_stdcall_map)
+    callee_ret_map: dict[int, int] = {}
+    callee_tramp_va: dict[int, int] = {}
+    iat_tramp_map: dict[int, tuple[int, int]] = {}  # iat_va -> (tramp_va, stdcall_bytes)
+    iat_ret_map: dict[int, int] = {}
+
+    next_tramp = TRAMP_BASE_VA
+    for i, cva in enumerate(all_direct_callees):
+        callee_ret_map[cva] = u32(0x51000011 + i * 0x137)
+        callee_tramp_va[cva] = next_tramp
+        next_tramp += TRAMP_STRIDE
+    for i, iva in enumerate(all_iat_callees):
+        iat_tramp_map[iva] = (next_tramp, 0)
+        iat_ret_map[next_tramp] = u32(0x52000011 + i * 0x137)
+        next_tramp += TRAMP_STRIDE
+
+    # 1. Lift all functions to C++ header & source
+    decls: list[str] = []
+    defs: list[str] = []
+    fn_names: list[str] = []
+    for func in selected_funcs:
+        fn_name = f"recovered_{profile_name}_{func.family}_{func.va:08x}"
+        fn_names.append(fn_name)
+        decl, defn = lift_cfg_to_cpp(func, fn_name, ops_type, callee_stdcall_map, iat_tramp_map)
+        decls.append(decl)
+        defs.append(defn)
+
+    hpp_text = "\n".join(
+        [
+            "#pragma once",
+            "",
+            "#include <cstddef>",
+            "#include <cstdint>",
+            "",
+            "namespace win2win::recovered {",
+            "",
+            f"struct {ops_type} {{",
+            "    std::uint32_t(__cdecl* call_fn)(",
+            "        std::uint32_t callee_va,",
+            "        std::uint32_t ecx_va,",
+            "        std::uint32_t arg0,",
+            "        std::uint32_t arg1,",
+            "        std::uint32_t arg2,",
+            "        std::uint32_t arg3);",
+            "    std::uint8_t(__cdecl* read_u8)(std::uint32_t addr);",
+            "    std::uint16_t(__cdecl* read_u16)(std::uint32_t addr);",
+            "    std::uint32_t(__cdecl* read_u32)(std::uint32_t addr);",
+            "    void(__cdecl* write_u8)(std::uint32_t addr, std::uint8_t val);",
+            "    void(__cdecl* write_u16)(std::uint32_t addr, std::uint16_t val);",
+            "    void(__cdecl* write_u32)(std::uint32_t addr, std::uint32_t val);",
+            "};",
+            "",
+            'extern "C" {',
+            *decls,
+            "}",
+            "",
+            "} // namespace win2win::recovered",
+            "",
+        ]
+    )
+    (out_dir / f"{profile_name}.hpp").write_text(hpp_text, encoding="utf-8")
+
+    cpp_text = "\n".join(
+        [
+            f'#include "{profile_name}.hpp"',
+            "",
+            "#include <cstdint>",
+            "#include <emmintrin.h>",
+            "",
+            "namespace win2win::recovered {",
+            "",
+            _cpp_runtime_preamble(ops_type),
+            "",
+            'extern "C" {',
+            "",
+            "\n\n".join(defs),
+            "",
+            "} // extern \"C\"",
+            "",
+            "} // namespace win2win::recovered",
+            "",
+        ]
+    )
+    (out_dir / f"{profile_name}.cpp").write_text(cpp_text, encoding="utf-8")
+
+    # 2. Build profile.json & determine exact call_log length + mutated words via Unicorn
+    obj_mut_total_bytes = len(selected_funcs) * OBJ_MUT_STRIDE
+    regions: dict[str, Any] = {}
+    for func in selected_funcs:
+        rname = f"cfg_{func.family}_{func.va:08x}"
+        regions[rname] = {
+            "start": f"{func.va:#010x}",
+            "end": f"{func.end_va:#010x}",
+            "sha256": func.sha256,
+        }
+
+    data_regions: dict[str, Any] = {}
+    for i, (lo, hi) in enumerate(rdata_slices):
+        data_regions[f"rdata_{i}"] = {"start": f"{lo:#010x}", "end": f"{hi:#010x}"}
+
+    globals_dict: dict[str, Any] = {
+        f"g_{gva:08x}": {"va": f"{gva:#010x}", "width": 4, "initial": 0}
+        for gva in all_globals
+    }
+
+    buffers_dict: dict[str, Any] = {
+        "call_log_idx": {"va": f"{CALL_LOG_IDX_VA:#010x}", "size": 4, "fill": 0},
+        "call_log": {"va": f"{CALL_LOG_VA:#010x}", "size": CALL_LOG_SIZE, "fill": 0},
+        "obj_mut": {"va": f"{OBJ_MUT_BASE_VA:#010x}", "size": obj_mut_total_bytes, "fill": 0},
+        "aux_mem": {"va": f"{AUX_MEM_VA:#010x}", "size": AUX_MEM_SIZE, "fill": 0},
+    }
+
+    stubs_dict: dict[str, Any] = {}
+    for cva in all_direct_callees:
+        t_va = callee_tramp_va[cva]
+        sb = callee_stdcall_map[cva]
+        argc = callee_argc_map.get(cva, 0)
+        stubs_dict[f"jmp_{cva:08x}"] = {
+            "address": f"{cva:#010x}",
+            "code_hex": _build_jmp_rel32(cva, t_va).hex(),
+        }
+        stubs_dict[f"tramp_{cva:08x}"] = {
+            "address": f"{t_va:#010x}",
+            "code_hex": _build_callee_trampoline(cva, callee_ret_map[cva], sb, argc).hex(),
+        }
+    for iva in all_iat_callees:
+        t_va, sb = iat_tramp_map[iva]
+        stubs_dict[f"iat_tramp_{iva:08x}"] = {
+            "address": f"{t_va:#010x}",
+            "code_hex": _build_callee_trampoline(t_va, iat_ret_map[t_va], sb, 0).hex(),
+        }
+
+    scenarios: list[dict[str, Any]] = []
+    for sc_idx in range(3):
+        mem_writes: list[dict[str, Any]] = []
+        for iva in all_iat_callees:
+            t_va, _ = iat_tramp_map[iva]
+            mem_writes.append({"va": f"{iva:#010x}", "width": 4, "value": f"{t_va:#010x}"})
+        calls: list[dict[str, Any]] = []
+        for f_idx, func in enumerate(selected_funcs):
+            this_va = OBJ_MUT_BASE_VA + f_idx * OBJ_MUT_STRIDE + OBJ_MUT_THIS_OFFSET
+            args = _scenario_args_for_func(func, sc_idx)
+            calls.append(
+                {
+                    "entry": f"{func.va:#010x}",
+                    "ecx": f"{this_va:#010x}",
+                    "args": [f"{a:#x}" for a in args],
+                    "expected_cleanup": 4 + func.ret_imm,
+                    "count": MAX_STEP_BUDGET,
+                }
+            )
+        scenarios.append(
+            {
+                "name": f"scenario_{sc_idx}",
+                "memory_writes": mem_writes,
+                "calls": calls,
+            }
+        )
+
+    # Probe max call_log_idx, modified obj_mut words, and which functions write eax on all scenarios
+    max_call_log_words = 0
+    touched_obj_offsets: set[int] = set()
+    func_writes_eax: list[bool] = [True] * len(selected_funcs)
+    with pefile.PE(data=raw_pe, fast_load=True) as pe:
+        for sc in scenarios:
+            emu = X86Emulator()
+            for func in selected_funcs:
+                emu.install_code(pe, func.va, func.size)
+            for lo, hi in rdata_slices:
+                raw = view.read_bytes(lo, hi - lo)
+                if raw:
+                    emu.install(lo, raw)
+            for gva in all_globals:
+                emu.write_u32(gva, 0)
+            for bspec in buffers_dict.values():
+                emu.install(parse_int(bspec["va"]), bytes(parse_int(bspec["size"])))
+            for sspec in stubs_dict.values():
+                emu.install(parse_int(sspec["address"]), bytes.fromhex(sspec["code_hex"]))
+            for mw in sc["memory_writes"]:
+                emu.write_u32(parse_int(mw["va"]), parse_int(mw["value"]))
+            emu.install(STACK_FRAME_BASE_VA, bytes(STACK_FRAME_SIZE))
+            for f_i, cs in enumerate(sc["calls"]):
+                sentinel_eax = 0x13572468
+                emu.set_reg("eax", sentinel_eax)
+                ret_v = emu.call(
+                    parse_int(cs["entry"]),
+                    STACK_TOP_VA,
+                    RETURN_SENTINEL_VA,
+                    args=tuple(parse_int(a) for a in cs["args"]),
+                    ecx=parse_int(cs["ecx"]),
+                    count=int(cs["count"]),
+                    expected_cleanup=int(cs["expected_cleanup"]),
+                )
+                if (ret_v & 0xFFFF0000) == (sentinel_eax & 0xFFFF0000):
+                    func_writes_eax[f_i] = False
+            log_n = emu.read_u32(CALL_LOG_IDX_VA)
+            if log_n > max_call_log_words:
+                max_call_log_words = log_n
+            obj_bytes = emu.read_bytes(OBJ_MUT_BASE_VA, obj_mut_total_bytes)
+            for off in range(0, obj_mut_total_bytes, 4):
+                if obj_bytes[off : off + 4] != b"\x00\x00\x00\x00":
+                    touched_obj_offsets.add(off)
+
+    extract: list[dict[str, Any]] = []
+    for i in range(len(selected_funcs)):
+        if func_writes_eax[i]:
+            extract.append({"kind": "call_return", "index": i})
+    extract.append({"kind": "buffer_u32", "name": "call_log_idx", "offset": 0, "count": 1})
+    if max_call_log_words > 0:
+        extract.append({"kind": "buffer_u32", "name": "call_log", "offset": 0, "count": max_call_log_words})
+    sorted_obj_offs = sorted(touched_obj_offsets)
+    for off in sorted_obj_offs:
+        extract.append({"kind": "buffer_u32", "name": "obj_mut", "offset": off, "count": 1})
+    for gva in all_globals:
+        extract.append({"kind": "global", "name": f"g_{gva:08x}"})
+
+    profile_obj = {
+        "schema": PROFILE_SCHEMA,
+        "name": profile_name,
+        "image_sha256": view.image_sha256,
+        "regions": regions,
+        "data_regions": data_regions,
+        "globals": globals_dict,
+        "buffers": buffers_dict,
+        "stubs": stubs_dict,
+        "scenarios": scenarios,
+        "extract": extract,
+        "build": {
+            "sources": [f"{profile_name}.cpp", "fixture_entry.cpp"],
+            "entry_symbol": "fixture_start",
+        },
+    }
+    (out_dir / "profile.json").write_text(json.dumps(profile_obj, indent=2) + "\n", encoding="utf-8")
+
+    # 3. Emit fixture_entry.cpp
+    fixture_cpp = _emit_fixture_entry_cpp(
+        profile_name=profile_name,
+        ops_type=ops_type,
+        selected_funcs=selected_funcs,
+        fn_names=fn_names,
+        func_writes_eax=func_writes_eax,
+        view=view,
+        rdata_slices=rdata_slices,
+        all_globals=all_globals,
+        callee_ret_map=callee_ret_map,
+        callee_argc_map=callee_argc_map,
+        iat_ret_map=iat_ret_map,
+        max_call_log_words=max_call_log_words,
+        sorted_obj_offs=sorted_obj_offs,
+    )
+    (out_dir / "fixture_entry.cpp").write_text(fixture_cpp, encoding="utf-8")
+
+    return {
+        "profile": profile_name,
+        "out_dir": str(out_dir),
+        "emitted_functions": len(selected_funcs),
+        "next_offset": idx,
+        "direct_callees": len(all_direct_callees),
+        "iat_callees": len(all_iat_callees),
+        "rdata_slices": len(rdata_slices),
+        "globals": len(all_globals),
+        "max_call_log_words": max_call_log_words,
+        "touched_obj_words": len(sorted_obj_offs),
+        "vas": [f"{f.va:#010x}" for f in selected_funcs],
+    }
+
+
+def _emit_fixture_entry_cpp(
+    *,
+    profile_name: str,
+    ops_type: str,
+    selected_funcs: list[CFGFunction],
+    fn_names: list[str],
+    func_writes_eax: list[bool],
+    view: PEImageView,
+    rdata_slices: list[tuple[int, int]],
+    all_globals: list[int],
+    callee_ret_map: dict[int, int],
+    callee_argc_map: dict[int, int],
+    iat_ret_map: dict[int, int],
+    max_call_log_words: int,
+    sorted_obj_offs: list[int],
+) -> str:
+    obj_mut_total_bytes = len(selected_funcs) * OBJ_MUT_STRIDE
+    ret_count = sum(1 for w in func_writes_eax if w)
+    record_len = ret_count + 1 + max_call_log_words + len(sorted_obj_offs) + len(all_globals)
+
+    ret_entries: list[tuple[int, int, int]] = sorted(
+        [(cva, rval, callee_argc_map.get(cva, 0)) for cva, rval in callee_ret_map.items()]
+        + [(tva, rval, 0) for tva, rval in iat_ret_map.items()]
+    )
+
+    lines: list[str] = [
+        "#include <windows.h>",
+        "#include <cstddef>",
+        "#include <cstdint>",
+        "#include <cstring>",
+        "",
+        f'#include "{profile_name}.hpp"',
+        "",
+        "namespace {",
+        "",
+        f"using win2win::recovered::{ops_type};",
+        "",
+        "struct CalleeRetEntry {",
+        "    std::uint32_t callee_va;",
+        "    std::uint32_t ret_val;",
+        "    std::uint32_t argc;",
+        "};",
+        "",
+    ]
+
+    if ret_entries:
+        lines.append("constexpr CalleeRetEntry kCalleeRets[] = {")
+        for cva, rval, argc in ret_entries:
+            lines.append(f"    {{ {cva:#010x}u, {rval:#010x}u, {argc}u }},")
+        lines.append("};")
+    else:
+        lines.append("constexpr CalleeRetEntry kCalleeRets[] = { { 0u, 0u, 0u } };")
+    lines.append("")
+
+    # Embed .rdata slices
+    for i, (lo, hi) in enumerate(rdata_slices):
+        raw = view.read_bytes(lo, hi - lo) or b""
+        lines.append(f"constexpr std::uint8_t kRdata{i}[{len(raw)}u] = {{")
+        for off in range(0, len(raw), 16):
+            chunk = raw[off : off + 16]
+            lines.append("    " + ", ".join(f"0x{b:02x}u" for b in chunk) + ",")
+        lines.append("};")
+    lines.append("")
+
+    lines.append("struct RdataSlice { std::uint32_t va; std::uint32_t size; const std::uint8_t* data; };")
+    if rdata_slices:
+        lines.append("constexpr RdataSlice kRdataSlices[] = {")
+        for i, (lo, hi) in enumerate(rdata_slices):
+            lines.append(f"    {{ {lo:#010x}u, {hi - lo}u, kRdata{i} }},")
+        lines.append("};")
+    else:
+        lines.append("constexpr RdataSlice kRdataSlices[] = { { 0u, 0u, nullptr } };")
+    lines.append("")
+
+    # Globals table
+    lines.append(f"constexpr std::size_t kGlobalCount = {len(all_globals)}u;")
+    if all_globals:
+        lines.append("constexpr std::uint32_t kGlobalVas[] = {")
+        for gva in all_globals:
+            lines.append(f"    {gva:#010x}u,")
+        lines.append("};")
+    else:
+        lines.append("constexpr std::uint32_t kGlobalVas[] = { 0u };")
+    lines.append("")
+
+    # Harness state
+    lines.extend(
+        [
+            "struct HarnessState {",
+            "    std::uint32_t call_log_idx;",
+            f"    std::uint32_t call_log[{max(1, max_call_log_words + 16)}u];",
+            f"    std::uint8_t obj_mut[{max(4, obj_mut_total_bytes)}u];",
+            f"    std::uint8_t aux_mem[{AUX_MEM_SIZE}u];",
+            f"    std::uint32_t globals[{max(1, len(all_globals))}u];",
+            "};",
+            "",
+            "HarnessState g_state{};",
+            f"std::uint32_t g_record[{max(1, record_len)}u];",
+            "",
+            "std::uint32_t lookup_callee_ret(std::uint32_t callee_va, std::uint32_t* out_argc) {",
+            f"    for (std::size_t i = 0u; i < {len(ret_entries)}u; ++i) {{",
+            "        if (kCalleeRets[i].callee_va == callee_va) {",
+            "            *out_argc = kCalleeRets[i].argc;",
+            "            return kCalleeRets[i].ret_val;",
+            "        }",
+            "    }",
+            "    *out_argc = 0u;",
+            "    return 0u;",
+            "}",
+            "",
+            "std::uint32_t __cdecl cb_call_fn(",
+            "    std::uint32_t callee_va,",
+            "    std::uint32_t ecx_va,",
+            "    std::uint32_t arg0,",
+            "    std::uint32_t arg1,",
+            "    std::uint32_t arg2,",
+            "    std::uint32_t arg3) {",
+            "    std::uint32_t argc = 0u;",
+            "    std::uint32_t rv = lookup_callee_ret(callee_va, &argc);",
+            f"    if (g_state.call_log_idx + 2u + argc <= {max(1, max_call_log_words + 16)}u) {{",
+            "        std::uint32_t idx = g_state.call_log_idx;",
+            "        g_state.call_log[idx + 0u] = callee_va;",
+            "        g_state.call_log[idx + 1u] = ecx_va;",
+            "        if (argc > 0u) g_state.call_log[idx + 2u] = arg0;",
+            "        if (argc > 1u) g_state.call_log[idx + 3u] = arg1;",
+            "        if (argc > 2u) g_state.call_log[idx + 4u] = arg2;",
+            "        if (argc > 3u) g_state.call_log[idx + 5u] = arg3;",
+            "        g_state.call_log_idx = idx + 2u + argc;",
+            "    }",
+            "    return rv;",
+            "}",
+            "",
+            "std::uint8_t __cdecl cb_read_u8(std::uint32_t addr) {",
+            f"    if (addr >= {OBJ_MUT_BASE_VA:#010x}u && addr < {OBJ_MUT_BASE_VA + obj_mut_total_bytes:#010x}u) {{",
+            f"        return g_state.obj_mut[addr - {OBJ_MUT_BASE_VA:#010x}u];",
+            "    }",
+            f"    if (addr >= {AUX_MEM_VA:#010x}u && addr < {AUX_MEM_VA + AUX_MEM_SIZE:#010x}u) {{",
+            f"        return g_state.aux_mem[addr - {AUX_MEM_VA:#010x}u];",
+            "    }",
+            f"    for (std::size_t i = 0u; i < {len(rdata_slices)}u; ++i) {{",
+            "        if (addr >= kRdataSlices[i].va && addr < kRdataSlices[i].va + kRdataSlices[i].size) {",
+            "            return kRdataSlices[i].data[addr - kRdataSlices[i].va];",
+            "        }",
+            "    }",
+            "    for (std::size_t i = 0u; i < kGlobalCount; ++i) {",
+            "        if (addr >= kGlobalVas[i] && addr < kGlobalVas[i] + 4u) {",
+            "            std::uint32_t shift = (addr - kGlobalVas[i]) * 8u;",
+            "            return static_cast<std::uint8_t>((g_state.globals[i] >> shift) & 0xFFu);",
+            "        }",
+            "    }",
+            "    return 0u;",
+            "}",
+            "",
+            "std::uint16_t __cdecl cb_read_u16(std::uint32_t addr) {",
+            "    std::uint16_t lo = cb_read_u8(addr);",
+            "    std::uint16_t hi = cb_read_u8(addr + 1u);",
+            "    return static_cast<std::uint16_t>(lo | (hi << 8));",
+            "}",
+            "",
+            "std::uint32_t __cdecl cb_read_u32(std::uint32_t addr) {",
+            f"    if (addr >= {OBJ_MUT_BASE_VA:#010x}u && addr <= {OBJ_MUT_BASE_VA + obj_mut_total_bytes - 4:#010x}u) {{",
+            "        std::uint32_t v = 0u;",
+            f"        std::memcpy(&v, &g_state.obj_mut[addr - {OBJ_MUT_BASE_VA:#010x}u], 4u);",
+            "        return v;",
+            "    }",
+            f"    if (addr >= {AUX_MEM_VA:#010x}u && addr <= {AUX_MEM_VA + AUX_MEM_SIZE - 4:#010x}u) {{",
+            "        std::uint32_t v = 0u;",
+            f"        std::memcpy(&v, &g_state.aux_mem[addr - {AUX_MEM_VA:#010x}u], 4u);",
+            "        return v;",
+            "    }",
+            "    std::uint32_t b0 = cb_read_u8(addr);",
+            "    std::uint32_t b1 = cb_read_u8(addr + 1u);",
+            "    std::uint32_t b2 = cb_read_u8(addr + 2u);",
+            "    std::uint32_t b3 = cb_read_u8(addr + 3u);",
+            "    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);",
+            "}",
+            "",
+            "void __cdecl cb_write_u8(std::uint32_t addr, std::uint8_t val) {",
+            f"    if (addr >= {OBJ_MUT_BASE_VA:#010x}u && addr < {OBJ_MUT_BASE_VA + obj_mut_total_bytes:#010x}u) {{",
+            f"        g_state.obj_mut[addr - {OBJ_MUT_BASE_VA:#010x}u] = val;",
+            "        return;",
+            "    }",
+            f"    if (addr >= {AUX_MEM_VA:#010x}u && addr < {AUX_MEM_VA + AUX_MEM_SIZE:#010x}u) {{",
+            f"        g_state.aux_mem[addr - {AUX_MEM_VA:#010x}u] = val;",
+            "        return;",
+            "    }",
+            "    for (std::size_t i = 0u; i < kGlobalCount; ++i) {",
+            "        if (addr >= kGlobalVas[i] && addr < kGlobalVas[i] + 4u) {",
+            "            std::uint32_t shift = (addr - kGlobalVas[i]) * 8u;",
+            "            g_state.globals[i] = (g_state.globals[i] & ~(0xFFu << shift)) | (static_cast<std::uint32_t>(val) << shift);",
+            "            return;",
+            "        }",
+            "    }",
+            "}",
+            "",
+            "void __cdecl cb_write_u16(std::uint32_t addr, std::uint16_t val) {",
+            "    cb_write_u8(addr, static_cast<std::uint8_t>(val & 0xFFu));",
+            "    cb_write_u8(addr + 1u, static_cast<std::uint8_t>((val >> 8) & 0xFFu));",
+            "}",
+            "",
+            "void __cdecl cb_write_u32(std::uint32_t addr, std::uint32_t val) {",
+            f"    if (addr >= {OBJ_MUT_BASE_VA:#010x}u && addr <= {OBJ_MUT_BASE_VA + obj_mut_total_bytes - 4:#010x}u) {{",
+            f"        std::memcpy(&g_state.obj_mut[addr - {OBJ_MUT_BASE_VA:#010x}u], &val, 4u);",
+            "        return;",
+            "    }",
+            f"    if (addr >= {AUX_MEM_VA:#010x}u && addr <= {AUX_MEM_VA + AUX_MEM_SIZE - 4:#010x}u) {{",
+            f"        std::memcpy(&g_state.aux_mem[addr - {AUX_MEM_VA:#010x}u], &val, 4u);",
+            "        return;",
+            "    }",
+            "    cb_write_u8(addr, static_cast<std::uint8_t>(val & 0xFFu));",
+            "    cb_write_u8(addr + 1u, static_cast<std::uint8_t>((val >> 8) & 0xFFu));",
+            "    cb_write_u8(addr + 2u, static_cast<std::uint8_t>((val >> 16) & 0xFFu));",
+            "    cb_write_u8(addr + 3u, static_cast<std::uint8_t>((val >> 24) & 0xFFu));",
+            "}",
+            "",
+            f"const {ops_type} kOps = {{",
+            "    cb_call_fn,",
+            "    cb_read_u8,",
+            "    cb_read_u16,",
+            "    cb_read_u32,",
+            "    cb_write_u8,",
+            "    cb_write_u16,",
+            "    cb_write_u32,",
+            "};",
+            "",
+            "void emit_u32_buffer(HANDLE out, const std::uint32_t* buf, std::size_t count) {",
+            "    const std::uint8_t* ptr = reinterpret_cast<const std::uint8_t*>(buf);",
+            "    std::size_t remaining = count * sizeof(std::uint32_t);",
+            "    while (remaining > 0u) {",
+            "        DWORD written = 0u;",
+            "        DWORD chunk = (remaining > 0x10000u) ? 0x10000u : static_cast<DWORD>(remaining);",
+            "        WriteFile(out, ptr, chunk, &written, nullptr);",
+            "        if (written == 0u) break;",
+            "        ptr += written;",
+            "        remaining -= written;",
+            "    }",
+            "}",
+            "",
+            "void zero_mem(void* dst, std::size_t n) {",
+            "    volatile std::uint8_t* p = static_cast<volatile std::uint8_t*>(dst);",
+            "    for (std::size_t i = 0u; i < n; ++i) p[i] = 0u;",
+            "}",
+            "",
+            "void run_scenario(HANDLE out, int sc) {",
+            "    zero_mem(&g_state, sizeof(g_state));",
+            "    std::size_t out_idx = 0u;",
+        ]
+    )
+
+    for f_idx, (func, fn_name, writes_eax) in enumerate(zip(selected_funcs, fn_names, func_writes_eax)):
+        this_va = OBJ_MUT_BASE_VA + f_idx * OBJ_MUT_STRIDE + OBJ_MUT_THIS_OFFSET
+        arg_exprs = [f"{this_va:#010x}u"]
+        for a_i in range(func.arg_count):
+            a0 = 0
+            a1 = a_i + 1
+            a2 = (a_i + 2) * 3
+            arg_exprs.append(f"(sc == 0 ? {a0}u : (sc == 1 ? {a1}u : {a2}u))")
+        arg_exprs.append("&kOps")
+        if writes_eax:
+            lines.append(f"    g_record[out_idx++] = win2win::recovered::{fn_name}({', '.join(arg_exprs)});")
+        else:
+            lines.append(f"    (void)win2win::recovered::{fn_name}({', '.join(arg_exprs)});")
+
+    lines.append("    g_record[out_idx++] = g_state.call_log_idx;")
+    if max_call_log_words > 0:
+        lines.append(f"    for (std::size_t i = 0u; i < {max_call_log_words}u; ++i) g_record[out_idx++] = g_state.call_log[i];")
+    for off in sorted_obj_offs:
+        lines.append(f"    {{ std::uint32_t v_ = 0u; std::memcpy(&v_, &g_state.obj_mut[{off}u], 4u); g_record[out_idx++] = v_; }}")
+    for g_idx in range(len(all_globals)):
+        lines.append(f"    g_record[out_idx++] = g_state.globals[{g_idx}u];")
+
+    lines.extend(
+        [
+            "    emit_u32_buffer(out, g_record, out_idx);",
+            "}",
+            "",
+            "} // namespace",
+            "",
+            'extern "C" void __cdecl fixture_start() {',
+            "    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);",
+            "    for (int sc = 0; sc < 3; ++sc) {",
+            "        run_scenario(out, sc);",
+            "    }",
+            "    ExitProcess(0u);",
+            "}",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pe", required=True, type=Path, help="Path to Win32 PE32/i386 executable")
+    parser.add_argument("--census", action="store_true", help="Run CFG census on PE candidates")
+    parser.add_argument("--census-json", type=Path, default=None, help="Load existing census JSON instead of rescanning")
+    parser.add_argument("--save-census", type=Path, default=None, help="Save census JSON to path")
+    parser.add_argument("--exclude-profiles-dir", type=Path, default=None, help="Exclude all profile.json regions in dir")
+    parser.add_argument("--exclude-vas-json", type=Path, action="append", default=[], help="Exclude VAs listed in JSON")
+    parser.add_argument("--scan-mode", choices=("calls", "vtables", "full"), default="full")
+    parser.add_argument("--workers", type=int, default=max(1, min(8, os.cpu_count() or 4)))
+    parser.add_argument("--emit-profile", type=str, default=None, help="Emit declarative profile with this name")
+    parser.add_argument("--out-dir", type=Path, default=None, help="Output directory for emitted profile")
+    parser.add_argument("--offset", type=int, default=0, help="Start offset into emittable census list")
+    parser.add_argument("--limit", type=int, default=500, help="Maximum functions to emit in this shard")
+    args = parser.parse_args(argv)
+
+    census_data: dict[str, Any] | None = None
+    if args.census_json is not None:
+        census_data = json.loads(args.census_json.read_bytes())
+
+    if args.census or (args.emit_profile and census_data is None):
+        census_data = scan_cfg_functions(
+            args.pe,
+            exclude_profiles_dir=args.exclude_profiles_dir,
+            exclude_vas_json=args.exclude_vas_json,
+            scan_mode=args.scan_mode,
+            workers=args.workers,
+        )
+        if args.save_census is not None:
+            args.save_census.parent.mkdir(parents=True, exist_ok=True)
+            args.save_census.write_text(json.dumps(census_data, indent=2) + "\n", encoding="utf-8")
+        if args.census and not args.emit_profile:
+            summary = {k: v for k, v in census_data.items() if k != "functions"}
+            print(json.dumps(summary, indent=2))
+            return 0
+
+    if args.emit_profile:
+        if args.out_dir is None:
+            parser.error("--out-dir is required with --emit-profile")
+        result = emit_cfg_profile(
+            args.pe,
+            args.emit_profile,
+            args.out_dir,
+            census_data=census_data,
+            exclude_profiles_dir=args.exclude_profiles_dir,
+            exclude_vas_json=args.exclude_vas_json,
+            offset=args.offset,
+            limit=args.limit,
+            scan_mode=args.scan_mode,
+            workers=args.workers,
+        )
+        print(json.dumps(result, indent=2))
+        return 0
+
+    parser.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

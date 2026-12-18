@@ -1,0 +1,501 @@
+"""CI-portable unit tests for the Headless Ghidra 12.1.4 Batch Bridge (`ghidra_batch_giant.py`).
+
+Does NOT require BFBC2Game.exe or Ghidra installed. Tests:
+  1. Giant-function selection & exclusion on a synthetic PE32/i386 image.
+  2. Ghidra C type & intrinsic normalization (`undefined4`, `CONCAT44`, `SUB41`,
+     `ZEXT14`, `SEXT14`, `CARRY4`, `SCARRY4`, `SBORROW4`, etc.).
+  3. Single-JVM `-import` vs persistent `-process` command construction and
+     dot-segment project-dir validation.
+  4. Profile emission from mocked Ghidra JSON + `classify_widths.py` (0 unknown)
+     + real MSVC `/W4 /WX` compile & `run_profile.py --launches 3` when MSVC
+     is available (falling back to `--emulate-only` on non-MSVC hosts).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SRC_RECON_DIR = REPO_ROOT / "tools" / "source-reconstruction"
+if str(SRC_RECON_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_RECON_DIR))
+
+import classify_widths  # noqa: E402
+import ghidra_batch_giant as gbg  # noqa: E402
+
+
+def _build_synthetic_giant_leaf_x86() -> bytes:
+    """Build a >520-byte deterministic x86-32 cdecl leaf function:
+        uint32_t f(uint32_t a, uint32_t b)
+    Computes:
+        acc = a ^ 0x13579BDFu
+        Repeat 60 times (60 * 9 = 540 bytes):
+            acc = (acc + b) ^ 0x01020304u   (add eax, edx; xor eax, 0x01020304 -> 2 + 5 = 7 bytes)
+            rol eax, 3                      (c1 c0 03 -> 3 bytes)
+        return acc
+    Total size: ~615 bytes (> 500B giant threshold!).
+    """
+    code = bytearray()
+    # mov eax, [esp+4]  (8b 44 24 04)
+    # mov edx, [esp+8]  (8b 54 24 08)
+    # xor eax, 0x13579BDF (35 df 9b 57 13)
+    code += b"\x8b\x44\x24\x04"
+    code += b"\x8b\x54\x24\x08"
+    code += b"\x35\xdf\x9b\x57\x13"
+    for _ in range(60):
+        # add eax, edx (01 d0)
+        # xor eax, 0x01020304 (35 04 03 02 01)
+        # rol eax, 3 (c1 c0 03)
+        code += b"\x01\xd0\x35\x04\x03\x02\x01\xc1\xc0\x03"
+    # ret (c3)
+    code += b"\xc3"
+    return bytes(code)
+
+
+def _build_synthetic_pe32() -> tuple[bytes, dict[str, int]]:
+    """Build a minimal valid PE32/i386 binary with:
+      - `giant_leaf` (~614 bytes, 3 callers)
+      - `giant_caller` (~560 bytes, calls `small_helper`, 1 caller)
+      - `small_helper` (16 bytes, <500B)
+      - `excluded_giant` (~540 bytes, to be excluded via profile/json)
+    """
+    image_base = 0x00400000
+    sec_align = 0x1000
+    file_align = 0x200
+    text_size = 0x2000
+    data_size = 0x0200
+
+    text = bytearray(b"\xcc" * text_size)
+
+    giant_leaf_code = _build_synthetic_giant_leaf_x86()
+    small_helper_code = b"\x8b\x44\x24\x04\x83\xc0\x07\xc3"  # mov eax,[esp+4]; add eax,7; ret
+
+    off_small = 0x100
+    off_leaf = 0x200
+    off_caller = 0x600
+    off_excluded = 0xA00
+
+    va_small = image_base + 0x1000 + off_small
+    va_leaf = image_base + 0x1000 + off_leaf
+    va_caller = image_base + 0x1000 + off_caller
+    va_excluded = image_base + 0x1000 + off_excluded
+
+    # Place small_helper
+    text[off_small : off_small + len(small_helper_code)] = small_helper_code
+
+    # Place giant_leaf
+    text[off_leaf : off_leaf + len(giant_leaf_code)] = giant_leaf_code
+
+    # Place giant_caller: 555 bytes with one direct call to small_helper
+    caller_code = bytearray(b"\x55\x8b\xec")  # push ebp; mov ebp, esp
+    call_site_va = va_caller + len(caller_code)
+    rel_to_small = va_small - (call_site_va + 5)
+    caller_code += b"\xe8" + struct.pack("<i", rel_to_small)
+    for _ in range(54):
+        caller_code += b"\x01\xc0\x35\x05\x06\x07\x08\xc1\xc0\x01"
+    caller_code += b"\x5d\xc3"
+    text[off_caller : off_caller + len(caller_code)] = caller_code
+
+    # Place excluded_giant (~540 bytes)
+    excl_code = bytearray(b"\x31\xc0")
+    for _ in range(54):
+        excl_code += b"\x05\x11\x22\x33\x44\x35\x55\x66\x77\x88"
+    excl_code += b"\xc3"
+    text[off_excluded : off_excluded + len(excl_code)] = excl_code
+
+    # Emit call sites at offset 0x00 so call_counts sees them:
+    # 3 calls to giant_leaf, 1 call to giant_caller, 1 call to excluded_giant, 1 call to small_helper
+    cursor = 0
+    for target_va in (va_leaf, va_leaf, va_leaf, va_caller, va_excluded, va_small):
+        next_va = image_base + 0x1000 + cursor + 5
+        text[cursor] = 0xE8
+        struct.pack_into("<i", text, cursor + 1, target_va - next_va)
+        cursor += 5
+    text[cursor] = 0xC3
+
+    data_sec = bytearray(data_size)
+    dos = bytearray(0x80)
+    dos[0:2] = b"MZ"
+    struct.pack_into("<I", dos, 0x3C, 0x80)
+    pe_sig = b"PE\x00\x00"
+    coff = struct.pack("<HHIIIHH", 0x014C, 2, 0, 0, 0, 0xE0, 0x0102)
+    opt = struct.pack(
+        "<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII",
+        0x010B, 14, 0, text_size, data_size, 0,
+        0x1000, 0x1000, 0x3000, image_base, sec_align, file_align,
+        6, 0, 0, 0, 6, 0, 0, 0x4000, file_align, 0, 3, 0,
+        0x100000, 0x1000, 0x100000, 0x1000, 0, 16,
+    ) + (b"\x00" * (16 * 8))
+
+    def _sec(name: bytes, vsize: int, rva: int, raw_size: int, raw_ptr: int, chars: int) -> bytes:
+        return struct.pack(
+            "<8sIIIIIIHHI",
+            name.ljust(8, b"\x00")[:8], vsize, rva, raw_size, raw_ptr, 0, 0, 0, 0, chars,
+        )
+
+    sec_headers = (
+        _sec(b".text", text_size, 0x1000, text_size, 0x200, 0x60000020)
+        + _sec(b".data", data_size, 0x3000, data_size, 0x200 + text_size, 0xC0000040)
+    )
+    headers = bytearray(dos + pe_sig + coff + opt + sec_headers)
+    headers.extend(b"\x00" * (file_align - len(headers)))
+    pe_bytes = bytes(headers + text + data_sec)
+
+    vas = {
+        "small_helper": va_small,
+        "giant_leaf": va_leaf,
+        "giant_leaf_size": len(giant_leaf_code),
+        "giant_caller": va_caller,
+        "excluded_giant": va_excluded,
+    }
+    return pe_bytes, vas
+
+
+def _find_msvc_x86_env() -> dict[str, str] | None:
+    """Return an environment dict with x86 MSVC `cl.exe` on PATH, or None if unavailable."""
+    if os.name != "nt":
+        return None
+    if shutil.which("cl.exe"):
+        return dict(os.environ)
+    vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / (
+        r"Microsoft Visual Studio\Installer\vswhere.exe"
+    )
+    if not vswhere.is_file():
+        return None
+    proc = subprocess.run(
+        [
+            str(vswhere),
+            "-latest",
+            "-products",
+            "*",
+            "-requires",
+            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            "-property",
+            "installationPath",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    inst = proc.stdout.strip()
+    if not inst:
+        return None
+    vcvars = Path(inst) / r"VC\Auxiliary\Build\vcvars32.bat"
+    if not vcvars.is_file():
+        return None
+    env_proc = subprocess.run(
+        ["cmd", "/c", f'call "{vcvars}" >nul && set'],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if env_proc.returncode != 0:
+        return None
+    env: dict[str, str] = {}
+    for line in env_proc.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            env[k] = v
+    return env if "PATH" in env or "Path" in env else None
+
+
+class TestGhidraBatchGiant(unittest.TestCase):
+    def test_select_giants_on_synthetic_pe(self) -> None:
+        pe_bytes, vas = _build_synthetic_pe32()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synthetic_giants.exe"
+            pe_path.write_bytes(pe_bytes)
+
+            # Exclude `excluded_giant` via an exclude-vas JSON file.
+            excl_json = tmp_path / "exclude.json"
+            excl_json.write_text(
+                json.dumps({"functions": [{"va": f"0x{vas['excluded_giant']:08x}"}]}),
+                encoding="utf-8",
+            )
+
+            manifest = gbg.select_giant_functions(
+                pe_path,
+                profiles_dir=None,
+                exclude_vas_paths=[excl_json],
+                min_size=500,
+                max_size=10240,
+            )
+            self.assertEqual(manifest["schema"], gbg.MANIFEST_SCHEMA)
+            self.assertEqual(manifest["giant_count"], 2)
+            self.assertEqual(manifest["leaf_giant_count"], 1)
+            self.assertEqual(manifest["bounded_call_giant_count"], 2)
+            self.assertEqual(manifest["excluded_extra_vas"], 1)
+
+            # `giant_leaf` should rank #1 ahead of `giant_caller`.
+            self.assertEqual(manifest["functions"][0]["va"], f"0x{vas['giant_leaf']:08x}")
+            self.assertTrue(manifest["functions"][0]["is_leaf"])
+            self.assertEqual(manifest["functions"][0]["in_degree"], 3)
+            self.assertEqual(manifest["functions"][1]["va"], f"0x{vas['giant_caller']:08x}")
+            self.assertFalse(manifest["functions"][1]["is_leaf"])
+            self.assertEqual(manifest["functions"][1]["direct_callee_count"], 1)
+
+            # `--leaf-only` should return only `giant_leaf`.
+            leaf_manifest = gbg.select_giant_functions(
+                pe_path,
+                profiles_dir=None,
+                exclude_vas_paths=[excl_json],
+                min_size=500,
+                max_size=10240,
+                leaf_only=True,
+            )
+            self.assertEqual(len(leaf_manifest["functions"]), 1)
+            self.assertEqual(leaf_manifest["functions"][0]["va"], f"0x{vas['giant_leaf']:08x}")
+
+    def test_ghidra_type_and_intrinsic_normalization(self) -> None:
+        self.assertEqual(gbg.normalize_ghidra_type("undefined4"), "std::uint32_t")
+        self.assertEqual(gbg.normalize_ghidra_type("undefined2"), "std::uint16_t")
+        self.assertEqual(gbg.normalize_ghidra_type("undefined1"), "std::uint8_t")
+        self.assertEqual(gbg.normalize_ghidra_type("undefined"), "std::uint8_t")
+        self.assertEqual(gbg.normalize_ghidra_type("byte *"), "std::uint8_t*")
+        self.assertEqual(gbg.normalize_ghidra_type("uint"), "std::uint32_t")
+        self.assertEqual(gbg.normalize_ghidra_type("int4"), "std::int32_t")
+        self.assertEqual(gbg.normalize_ghidra_type("ulonglong"), "std::uint64_t")
+
+        raw_c = """
+/* WARNING: Removing unreachable block (ram,0x00401234) */
+undefined4 __thiscall FUN_00401200(uint param_1, byte param_2, undefined2 param_3)
+{
+    undefined8 uVar1 = CONCAT44(param_1, ZEXT14(param_2));
+    undefined1 bVar2 = SUB41(param_1, 1);
+    int4 iVar3 = SEXT14((sbyte)bVar2);
+    bool c = CARRY4(param_1, (uint)param_3) || SCARRY4(iVar3, 1) || SBORROW4(iVar3, 2);
+    return SUB84(uVar1, 0) + (c ? 1u : 0u);
+}
+"""
+        norm = gbg.normalize_ghidra_c(raw_c)
+        self.assertNotIn("WARNING:", norm)
+        self.assertNotIn("__thiscall", norm)
+        self.assertNotIn("undefined4", norm)
+        self.assertNotIn("undefined8", norm)
+        self.assertNotIn("undefined2", norm)
+        self.assertNotIn("undefined1", norm)
+        self.assertIn("std::uint32_t", norm)
+        self.assertIn("std::uint64_t", norm)
+        self.assertIn("std::uint16_t", norm)
+        self.assertIn("std::uint8_t", norm)
+        self.assertIn("std::int32_t", norm)
+        self.assertIn("win2win::ghidra_intrinsics::CONCAT44(", norm)
+        self.assertIn("win2win::ghidra_intrinsics::ZEXT14(", norm)
+        self.assertIn("win2win::ghidra_intrinsics::SUB41(", norm)
+        self.assertIn("win2win::ghidra_intrinsics::SEXT14(", norm)
+        self.assertIn("win2win::ghidra_intrinsics::CARRY4(", norm)
+        self.assertIn("win2win::ghidra_intrinsics::SCARRY4(", norm)
+        self.assertIn("win2win::ghidra_intrinsics::SBORROW4(", norm)
+        self.assertIn("win2win::ghidra_intrinsics::SUB84(", norm)
+
+    def test_build_ghidra_command_import_and_process_reuse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            proj_dir = tmp_path / "proj"
+            proj_dir.mkdir()
+            headless = tmp_path / "analyzeHeadless.bat"
+            image = tmp_path / "target.exe"
+            va_list = tmp_path / "manifest.json"
+            out_json = tmp_path / "decomp.json"
+
+            cmd_import, mode_import = gbg.build_ghidra_command(
+                headless=headless,
+                project_dir=proj_dir,
+                project_name="target-giant-abc123",
+                image_path=image,
+                va_list_path=va_list,
+                output_json_path=out_json,
+                per_func_timeout=25,
+            )
+            self.assertEqual(mode_import, "import")
+            self.assertIn("-import", cmd_import)
+            self.assertIn("-noanalysis", cmd_import)
+            self.assertIn("ExportGiantDecomp.java", cmd_import)
+
+            # Create .gpr marker to simulate persistent project reuse.
+            (proj_dir / "target-giant-abc123.gpr").write_text("", encoding="utf-8")
+            cmd_proc, mode_proc = gbg.build_ghidra_command(
+                headless=headless,
+                project_dir=proj_dir,
+                project_name="target-giant-abc123",
+                image_path=image,
+                va_list_path=va_list,
+                output_json_path=out_json,
+                per_func_timeout=25,
+            )
+            self.assertEqual(mode_proc, "process")
+            self.assertIn("-process", cmd_proc)
+            self.assertIn("target.exe", cmd_proc)
+            self.assertIn("-noanalysis", cmd_proc)
+
+            # Dot-prefixed project dir path must be rejected before invoking Ghidra.
+            dot_dir = tmp_path / ".hidden" / "proj"
+            image.write_bytes(b"MZ" + b"\x00" * 64)
+            va_list.write_text("[]", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                gbg.run_ghidra_batch(
+                    image,
+                    va_list,
+                    out_json,
+                    project_dir=dot_dir,
+                    headless=headless,
+                )
+
+    def test_emit_profile_compile_and_verify_synthetic_giant(self) -> None:
+        pe_bytes, vas = _build_synthetic_pe32()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synthetic_giant_verify.exe"
+            pe_path.write_bytes(pe_bytes)
+
+            # Mock Ghidra 12.1.4 JSON output for `giant_leaf` using Ghidra types & intrinsics.
+            mock_c = """
+/* WARNING: Synthetic Ghidra decompilation test */
+undefined4 FUN_00401200(uint param_1, undefined4 param_2)
+{
+    uint uVar1;
+    int4 iVar2;
+    undefined8 uVar3;
+    uVar1 = param_1 ^ 0x13579bdfu;
+    for (iVar2 = 0; iVar2 < 60; iVar2 = iVar2 + 1) {
+        uVar3 = CONCAT44(0u, (uVar1 + param_2) ^ 0x01020304u);
+        uVar1 = ROL4(SUB84(uVar3, 0), 3u);
+    }
+    return uVar1;
+}
+"""
+            decomp_json = {
+                "schema": gbg.DECOMP_SCHEMA,
+                "tool_version": "12.1.4-mock",
+                "program_name": pe_path.name,
+                "image_sha256": gbg.sha256_hex(pe_bytes),
+                "count": 1,
+                "decompiled_count": 1,
+                "failed_count": 0,
+                "functions": [
+                    {
+                        "va": f"0x{vas['giant_leaf']:08x}",
+                        "name": "FUN_00401200",
+                        "signature": "undefined4 FUN_00401200(uint param_1, undefined4 param_2)",
+                        "calling_convention": "__cdecl",
+                        "return_type": "undefined4",
+                        "decompiled_c": mock_c,
+                        "callees": [],
+                        "params": [
+                            {"name": "param_1", "type": "uint", "storage": "Stack[0x4]:4"},
+                            {"name": "param_2", "type": "undefined4", "storage": "Stack[0x8]:4"},
+                        ],
+                        "local_vars": [],
+                        "size": vas["giant_leaf_size"],
+                        "status": "ok",
+                        "error": None,
+                    }
+                ],
+            }
+
+            prof_dir = tmp_path / "synth_ghidra_giant_0"
+            summary = gbg.emit_profile_from_decomp(
+                decomp_json,
+                image_path=pe_path,
+                out_dir=prof_dir,
+                profile_name="synth_ghidra_giant_0",
+            )
+            self.assertEqual(summary["function_count"], 1)
+            self.assertTrue((prof_dir / "profile.json").is_file())
+            self.assertTrue((prof_dir / "synth_ghidra_giant_0.hpp").is_file())
+            self.assertTrue((prof_dir / "synth_ghidra_giant_0.cpp").is_file())
+            self.assertTrue((prof_dir / "fixture_entry.cpp").is_file())
+
+            # Gate 1: classify_widths.py must report 0 unknown types!
+            width_report = classify_widths.classify_files([prof_dir / "synth_ghidra_giant_0.hpp"])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+
+            # Gate 2: Real MSVC /W4 /WX compile + run_profile.py --launches 3 (or --emulate-only if no MSVC).
+            msvc_env = _find_msvc_x86_env()
+            run_profile_script = SRC_RECON_DIR / "run_profile.py"
+            if msvc_env is not None:
+                obj_out = tmp_path / "synth_giant.obj"
+                cl_proc = subprocess.run(
+                    [
+                        "cl.exe",
+                        "/nologo",
+                        "/c",
+                        "/W4",
+                        "/WX",
+                        "/std:c++20",
+                        "/EHsc",
+                        f"/Fo{obj_out}",
+                        str(prof_dir / "synth_ghidra_giant_0.cpp"),
+                    ],
+                    env=msvc_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    cl_proc.returncode,
+                    0,
+                    msg=f"MSVC /W4 /WX failed:\nSTDOUT:\n{cl_proc.stdout}\nSTDERR:\n{cl_proc.stderr}",
+                )
+
+                rp_proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(run_profile_script),
+                        "--profile",
+                        str(prof_dir / "profile.json"),
+                        "--image",
+                        str(pe_path),
+                        "--out",
+                        str(tmp_path / "run_out"),
+                        "--launches",
+                        "3",
+                    ],
+                    env=msvc_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    rp_proc.returncode,
+                    0,
+                    msg=f"run_profile.py --launches 3 failed:\nSTDOUT:\n{rp_proc.stdout}\nSTDERR:\n{rp_proc.stderr}",
+                )
+            else:
+                rp_proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(run_profile_script),
+                        "--profile",
+                        str(prof_dir / "profile.json"),
+                        "--image",
+                        str(pe_path),
+                        "--out",
+                        str(tmp_path / "run_out"),
+                        "--emulate-only",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    rp_proc.returncode,
+                    0,
+                    msg=f"run_profile.py --emulate-only failed:\nSTDOUT:\n{rp_proc.stdout}\nSTDERR:\n{rp_proc.stderr}",
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

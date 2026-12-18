@@ -1,0 +1,1335 @@
+"""Headless Ghidra 12.1.4 Batch Bridge for giant (>500B-10KB) Win32 functions.
+
+Implements a 3-stage pipeline to bridge the remaining unrecovered tail of large
+Win32 PE32 functions cleanly into Win2Win `win2win.reconstruction-profile.v1`
+profiles:
+
+  1. `--select-giants`: Scans a PE32 binary (excluding all existing
+     `tools/source-reconstruction/profiles/*/profile.json` region VAs and
+     optional `--exclude-vas-json`), ranks the largest unrecovered functions
+     (`500 <= size <= 10240` by default) by call in-degree, size, and
+     leaf/bounded-call friendliness, and writes a `win2win.ghidra-batch-manifest.v1`
+     manifest JSON.
+
+  2. `--run-ghidra`: Invokes Ghidra `analyzeHeadless` ONCE per batch via
+     `ghidra_scripts/ExportGiantDecomp.java`, reusing a persistent
+     `--project-dir` (`-process <program> -noanalysis` on subsequent batches)
+     to export structured `win2win.ghidra-batch-decomp.v1` JSON.
+
+  3. `--emit-from-decomp`: Normalizes Ghidra C (`undefined4`, `undefined2`,
+     `undefined1`, `byte`, `uint`, `int4`, `CONCAT44`, `SUB41`, `ZEXT*`,
+     `SEXT*`, `CARRY4`, `SCARRY4`, `SBORROW4`, etc.) into MSVC `/W4 /WX` clean
+     C++20 and emits a valid `win2win.reconstruction-profile.v1` profile
+     (`profile.json`, `<name>.hpp`, `<name>.cpp`, `fixture_entry.cpp`) ready
+     for `run_profile.py` and `classify_widths.py`.
+"""
+
+from __future__ import annotations
+
+import argparse
+from bisect import bisect_right
+from collections import Counter
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+from typing import Any
+
+import pefile
+
+try:
+    from capstone import CS_ARCH_X86, CS_MODE_32, Cs
+    from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
+except ImportError:  # pragma: no cover - capstone is installed in Win2Win env
+    Cs = None  # type: ignore[assignment]
+    CS_ARCH_X86 = 0
+    CS_MODE_32 = 0
+    X86_OP_IMM = 0
+    X86_OP_MEM = 0
+    X86_OP_REG = 0
+
+HERE = Path(__file__).resolve().parent
+GHIDRA_SCRIPTS_DIR = HERE / "ghidra_scripts"
+DEFAULT_PROFILES_DIR = HERE / "profiles"
+DEFAULT_GHIDRA_HOME = Path(r"C:\Tools\ghidra_12.1.4_PUBLIC")
+
+MANIFEST_SCHEMA = "win2win.ghidra-batch-manifest.v1"
+DECOMP_SCHEMA = "win2win.ghidra-batch-decomp.v1"
+PROFILE_SCHEMA = "win2win.reconstruction-profile.v1"
+
+# Portable MSVC /W4 /WX clean C++20 implementations of Ghidra decompiler
+# intrinsics (`CONCAT*`, `SUB*`, `ZEXT*`, `SEXT*`, `CARRY*`, `SCARRY*`,
+# `SBORROW*`, `ROL4`, `ROR4`, `ABS`, `POPCOUNT`, `LZCOUNT`, etc.).
+GHIDRA_INTRINSICS_CPP = r"""namespace win2win::ghidra_intrinsics {
+
+inline std::uint16_t CONCAT11(std::uint8_t hi, std::uint8_t lo) noexcept {
+    return static_cast<std::uint16_t>((static_cast<std::uint16_t>(hi) << 8u) | static_cast<std::uint16_t>(lo));
+}
+
+inline std::uint32_t CONCAT22(std::uint16_t hi, std::uint16_t lo) noexcept {
+    return (static_cast<std::uint32_t>(hi) << 16u) | static_cast<std::uint32_t>(lo);
+}
+
+inline std::uint32_t CONCAT31(std::uint32_t hi, std::uint8_t lo) noexcept {
+    return ((hi & 0x00FFFFFFu) << 8u) | static_cast<std::uint32_t>(lo);
+}
+
+inline std::uint32_t CONCAT13(std::uint8_t hi, std::uint32_t lo) noexcept {
+    return (static_cast<std::uint32_t>(hi) << 24u) | (lo & 0x00FFFFFFu);
+}
+
+inline std::uint32_t CONCAT21(std::uint16_t hi, std::uint8_t lo) noexcept {
+    return (static_cast<std::uint32_t>(hi) << 8u) | static_cast<std::uint32_t>(lo);
+}
+
+inline std::uint32_t CONCAT12(std::uint8_t hi, std::uint16_t lo) noexcept {
+    return (static_cast<std::uint32_t>(hi) << 16u) | static_cast<std::uint32_t>(lo);
+}
+
+inline std::uint64_t CONCAT44(std::uint32_t hi, std::uint32_t lo) noexcept {
+    return (static_cast<std::uint64_t>(hi) << 32u) | static_cast<std::uint64_t>(lo);
+}
+
+inline std::uint64_t CONCAT42(std::uint32_t hi, std::uint16_t lo) noexcept {
+    return (static_cast<std::uint64_t>(hi) << 16u) | static_cast<std::uint64_t>(lo);
+}
+
+inline std::uint64_t CONCAT24(std::uint16_t hi, std::uint32_t lo) noexcept {
+    return (static_cast<std::uint64_t>(hi) << 32u) | static_cast<std::uint64_t>(lo);
+}
+
+inline std::uint64_t CONCAT41(std::uint32_t hi, std::uint8_t lo) noexcept {
+    return (static_cast<std::uint64_t>(hi) << 8u) | static_cast<std::uint64_t>(lo);
+}
+
+inline std::uint64_t CONCAT14(std::uint8_t hi, std::uint32_t lo) noexcept {
+    return (static_cast<std::uint64_t>(hi) << 32u) | static_cast<std::uint64_t>(lo);
+}
+
+inline std::uint8_t SUB21(std::uint16_t x, unsigned int byte_offset) noexcept {
+    return static_cast<std::uint8_t>((x >> (byte_offset * 8u)) & 0xFFu);
+}
+
+inline std::uint8_t SUB41(std::uint32_t x, unsigned int byte_offset) noexcept {
+    return static_cast<std::uint8_t>((x >> (byte_offset * 8u)) & 0xFFu);
+}
+
+inline std::uint16_t SUB42(std::uint32_t x, unsigned int byte_offset) noexcept {
+    return static_cast<std::uint16_t>((x >> (byte_offset * 8u)) & 0xFFFFu);
+}
+
+inline std::uint8_t SUB81(std::uint64_t x, unsigned int byte_offset) noexcept {
+    return static_cast<std::uint8_t>((x >> (byte_offset * 8u)) & 0xFFu);
+}
+
+inline std::uint16_t SUB82(std::uint64_t x, unsigned int byte_offset) noexcept {
+    return static_cast<std::uint16_t>((x >> (byte_offset * 8u)) & 0xFFFFu);
+}
+
+inline std::uint32_t SUB84(std::uint64_t x, unsigned int byte_offset) noexcept {
+    return static_cast<std::uint32_t>((x >> (byte_offset * 8u)) & 0xFFFFFFFFu);
+}
+
+inline std::uint16_t ZEXT12(std::uint8_t x) noexcept { return static_cast<std::uint16_t>(x); }
+inline std::uint32_t ZEXT14(std::uint8_t x) noexcept { return static_cast<std::uint32_t>(x); }
+inline std::uint64_t ZEXT18(std::uint8_t x) noexcept { return static_cast<std::uint64_t>(x); }
+inline std::uint32_t ZEXT24(std::uint16_t x) noexcept { return static_cast<std::uint32_t>(x); }
+inline std::uint64_t ZEXT28(std::uint16_t x) noexcept { return static_cast<std::uint64_t>(x); }
+inline std::uint64_t ZEXT48(std::uint32_t x) noexcept { return static_cast<std::uint64_t>(x); }
+
+inline std::int16_t SEXT12(std::int8_t x) noexcept { return static_cast<std::int16_t>(x); }
+inline std::int32_t SEXT14(std::int8_t x) noexcept { return static_cast<std::int32_t>(x); }
+inline std::int64_t SEXT18(std::int8_t x) noexcept { return static_cast<std::int64_t>(x); }
+inline std::int32_t SEXT24(std::int16_t x) noexcept { return static_cast<std::int32_t>(x); }
+inline std::int64_t SEXT28(std::int16_t x) noexcept { return static_cast<std::int64_t>(x); }
+inline std::int64_t SEXT48(std::int32_t x) noexcept { return static_cast<std::int64_t>(x); }
+
+inline bool CARRY1(std::uint8_t a, std::uint8_t b) noexcept {
+    return static_cast<std::uint8_t>(a + b) < a;
+}
+
+inline bool CARRY2(std::uint16_t a, std::uint16_t b) noexcept {
+    return static_cast<std::uint16_t>(a + b) < a;
+}
+
+inline bool CARRY4(std::uint32_t a, std::uint32_t b) noexcept {
+    return static_cast<std::uint32_t>(a + b) < a;
+}
+
+inline bool CARRY8(std::uint64_t a, std::uint64_t b) noexcept {
+    return static_cast<std::uint64_t>(a + b) < a;
+}
+
+inline bool SCARRY1(std::int8_t a, std::int8_t b) noexcept {
+    const std::int16_t s = static_cast<std::int16_t>(a) + static_cast<std::int16_t>(b);
+    return (s < -128) || (s > 127);
+}
+
+inline bool SCARRY2(std::int16_t a, std::int16_t b) noexcept {
+    const std::int32_t s = static_cast<std::int32_t>(a) + static_cast<std::int32_t>(b);
+    return (s < -32768) || (s > 32767);
+}
+
+inline bool SCARRY4(std::int32_t a, std::int32_t b) noexcept {
+    const std::int64_t s = static_cast<std::int64_t>(a) + static_cast<std::int64_t>(b);
+    return (s < -2147483648LL) || (s > 2147483647LL);
+}
+
+inline bool SBORROW1(std::int8_t a, std::int8_t b) noexcept {
+    const std::int16_t d = static_cast<std::int16_t>(a) - static_cast<std::int16_t>(b);
+    return (d < -128) || (d > 127);
+}
+
+inline bool SBORROW2(std::int16_t a, std::int16_t b) noexcept {
+    const std::int32_t d = static_cast<std::int32_t>(a) - static_cast<std::int32_t>(b);
+    return (d < -32768) || (d > 32767);
+}
+
+inline bool SBORROW4(std::int32_t a, std::int32_t b) noexcept {
+    const std::int64_t d = static_cast<std::int64_t>(a) - static_cast<std::int64_t>(b);
+    return (d < -2147483648LL) || (d > 2147483647LL);
+}
+
+inline bool INT_CARRY(std::uint32_t a, std::uint32_t b) noexcept { return CARRY4(a, b); }
+inline bool INT_SCARRY(std::int32_t a, std::int32_t b) noexcept { return SCARRY4(a, b); }
+inline bool INT_SBORROW(std::int32_t a, std::int32_t b) noexcept { return SBORROW4(a, b); }
+
+inline std::uint32_t ROL4(std::uint32_t x, unsigned int shift) noexcept {
+    const unsigned int s = shift & 31u;
+    return s == 0u ? x : ((x << s) | (x >> (32u - s)));
+}
+
+inline std::uint32_t ROR4(std::uint32_t x, unsigned int shift) noexcept {
+    const unsigned int s = shift & 31u;
+    return s == 0u ? x : ((x >> s) | (x << (32u - s)));
+}
+
+inline std::int32_t ABS(std::int32_t x) noexcept {
+    return x < 0 ? static_cast<std::int32_t>(0u - static_cast<std::uint32_t>(x)) : x;
+}
+
+inline std::uint32_t POPCOUNT(std::uint32_t x) noexcept {
+    std::uint32_t c = 0u;
+    while (x != 0u) {
+        x &= (x - 1u);
+        ++c;
+    }
+    return c;
+}
+
+inline std::uint32_t LZCOUNT(std::uint32_t x) noexcept {
+    if (x == 0u) {
+        return 32u;
+    }
+    std::uint32_t n = 0u;
+    while ((x & 0x80000000u) == 0u) {
+        x <<= 1u;
+        ++n;
+    }
+    return n;
+}
+
+} // namespace win2win::ghidra_intrinsics
+"""
+
+
+def sha256_hex(data: bytes) -> str:
+    return sha256(data).hexdigest()
+
+
+def parse_va(value: int | str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"Expected int or hex string, got bool {value!r}")
+    if isinstance(value, int):
+        return value
+    return int(str(value).strip(), 0)
+
+
+def resolve_analyze_headless(
+    ghidra_home: Path | None = None,
+    headless: Path | None = None,
+) -> Path:
+    """Auto-detect Ghidra `analyzeHeadless(.bat)` path."""
+    if headless is not None:
+        resolved = headless.resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Ghidra analyzeHeadless not found at {resolved}")
+        return resolved
+
+    exe_names = ("analyzeHeadless.bat", "analyzeHeadless") if os.name == "nt" else ("analyzeHeadless", "analyzeHeadless.bat")
+    candidate_homes: list[Path] = []
+    if ghidra_home is not None:
+        candidate_homes.append(ghidra_home)
+    for env_key in ("GHIDRA_HOME", "GHIDRA_INSTALL_DIR"):
+        env_val = os.environ.get(env_key)
+        if env_val:
+            candidate_homes.append(Path(env_val))
+    candidate_homes.append(DEFAULT_GHIDRA_HOME)
+
+    for home in candidate_homes:
+        for exe_name in exe_names:
+            cand = home / "support" / exe_name
+            if cand.is_file():
+                return cand.resolve()
+
+    for exe_name in exe_names:
+        found = shutil.which(exe_name)
+        if found:
+            return Path(found).resolve()
+
+    raise FileNotFoundError(
+        "Could not locate Ghidra analyzeHeadless; pass --ghidra-home / --headless "
+        f"or set GHIDRA_HOME (default checked: {DEFAULT_GHIDRA_HOME})"
+    )
+
+
+def load_existing_profile_ranges(
+    profiles_dir: Path | None = DEFAULT_PROFILES_DIR,
+) -> tuple[set[int], list[tuple[int, int]]]:
+    """Load all recovered region VAs and [start, end) ranges from existing profiles."""
+    vas: set[int] = set()
+    ranges: list[tuple[int, int]] = []
+    if profiles_dir is None or not profiles_dir.is_dir():
+        return vas, ranges
+
+    for profile_json in sorted(profiles_dir.glob("*/profile.json")):
+        try:
+            data = json.loads(profile_json.read_bytes())
+        except (OSError, json.JSONDecodeError):
+            continue
+        regions = data.get("regions")
+        if not isinstance(regions, dict):
+            continue
+        for spec in regions.values():
+            if not isinstance(spec, dict) or "start" not in spec:
+                continue
+            start = parse_va(spec["start"])
+            end = parse_va(spec.get("end", start + 1))
+            vas.add(start)
+            if end > start:
+                ranges.append((start, end))
+
+    ranges.sort()
+    return vas, ranges
+
+
+def load_excluded_vas_from_json(path: Path) -> set[int]:
+    """Load excluded VAs from a JSON file (supports small JSONs and huge census files)."""
+    excluded: set[int] = set()
+    file_size = path.stat().st_size
+
+    # Fast streaming path for large (>32 MB) `win2win.callgraph-census.v1` files.
+    if file_size >= 32 * 1024 * 1024:
+        va_re = re.compile(r'^\s{4,8}"(?:va|entry)"\s*:\s*"(0x[0-9a-fA-F]+)"')
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m = va_re.match(line)
+                if m:
+                    excluded.add(int(m.group(1), 16))
+        return excluded
+
+    data = json.loads(path.read_bytes())
+    if isinstance(data, list):
+        for item in data:
+            if isinstance(item, (int, str)):
+                excluded.add(parse_va(item))
+            elif isinstance(item, dict):
+                if "va" in item:
+                    excluded.add(parse_va(item["va"]))
+                elif "entry" in item:
+                    excluded.add(parse_va(item["entry"]))
+    elif isinstance(data, dict):
+        for key in ("vas", "excluded_vas"):
+            if isinstance(data.get(key), list):
+                for item in data[key]:
+                    excluded.add(parse_va(item))
+        if isinstance(data.get("functions"), list):
+            for fn in data["functions"]:
+                if isinstance(fn, (int, str)):
+                    excluded.add(parse_va(fn))
+                elif isinstance(fn, dict):
+                    if "va" in fn:
+                        excluded.add(parse_va(fn["va"]))
+                    elif "entry" in fn:
+                        excluded.add(parse_va(fn["entry"]))
+        if isinstance(data.get("regions"), dict):
+            for spec in data["regions"].values():
+                if isinstance(spec, dict) and "start" in spec:
+                    excluded.add(parse_va(spec["start"]))
+    return excluded
+
+
+def _in_sorted_ranges(va: int, starts: list[int], ranges: list[tuple[int, int]]) -> bool:
+    idx = bisect_right(starts, va) - 1
+    while idx >= 0:
+        lo, hi = ranges[idx]
+        if lo <= va < hi:
+            return True
+        if hi < va - 0x10000:
+            break
+        idx -= 1
+    return False
+
+
+def _get_text_section(pe: pefile.PE) -> tuple[bytes, int, int]:
+    image_base = pe.OPTIONAL_HEADER.ImageBase
+    for sec in pe.sections:
+        name = sec.Name.rstrip(b"\x00").decode("ascii", errors="ignore")
+        if name == ".text" or (sec.Characteristics & 0x20000000):
+            raw = sec.get_data()
+            vsize = sec.Misc_VirtualSize or len(raw)
+            valid_len = min(len(raw), vsize) if vsize > 0 else len(raw)
+            return raw[:valid_len], image_base + sec.VirtualAddress, valid_len
+    raise ValueError("PE image has no executable .text section")
+
+
+def _extract_call_targets_and_prologues(
+    text_bytes: bytes,
+    text_va_base: int,
+) -> tuple[Counter[int], set[int]]:
+    """Fast scan of `.text` for `call rel32` targets and aligned x86 prologues."""
+    valid_len = len(text_bytes)
+    text_va_end = text_va_base + valid_len
+    call_counts: Counter[int] = Counter()
+
+    # 1. Scan for `0xE8 rel32` direct calls pointing inside `.text`.
+    pos = 0
+    while True:
+        idx = text_bytes.find(b"\xe8", pos)
+        if idx == -1 or idx + 5 > valid_len:
+            break
+        rel = struct.unpack_from("<i", text_bytes, idx + 1)[0]
+        target = text_va_base + idx + 5 + rel
+        if text_va_base <= target < text_va_end:
+            call_counts[target] += 1
+        pos = idx + 1
+
+    # 2. Scan 16-byte aligned boundaries after padding/ret for standard x86 prologues.
+    aligned_prologues: set[int] = set()
+    for off in range(0, valid_len - 4, 16):
+        if off > 0 and text_bytes[off - 1] not in (0xCC, 0x90, 0xC3):
+            continue
+        b0 = text_bytes[off]
+        b1 = text_bytes[off + 1]
+        b2 = text_bytes[off + 2]
+        if (
+            (b0 == 0x55 and b1 == 0x8B and b2 == 0xEC)  # push ebp; mov ebp, esp
+            or (b0 == 0x83 and b1 == 0xEC)              # sub esp, imm8
+            or (b0 == 0x81 and b1 == 0xEC)              # sub esp, imm32
+            or (b0 == 0x6A and b1 == 0xFF and b2 == 0x68)  # SEH prologue
+            or (b0 == 0x53 and b1 in (0x55, 0x56, 0x57, 0x8B))
+            or (b0 == 0x56 and b1 in (0x57, 0x8B))
+            or (b0 == 0x8B and b1 in (0x44, 0x4C, 0x54, 0xFF))
+        ):
+            aligned_prologues.add(text_va_base + off)
+
+    return call_counts, aligned_prologues
+
+
+def _inspect_candidate_bytes(
+    md: Any,
+    code: bytes,
+    va: int,
+    text_va_base: int,
+    text_va_end: int,
+) -> dict[str, Any]:
+    """Disassemble a giant candidate to measure callees, indirect calls, and cleanup."""
+    direct_callees: set[int] = set()
+    indirect_calls = 0
+    has_sse_or_x87 = False
+    has_global_mem = False
+    ret_cleanups: set[int] = set()
+    insn_count = 0
+    last_insn_end = va
+
+    if md is not None:
+        for insn in md.disasm(code, va):
+            insn_count += 1
+            last_insn_end = insn.address + insn.size
+            mnem = insn.mnemonic
+            if mnem == "call":
+                if insn.operands and insn.operands[0].type == X86_OP_IMM:
+                    target = insn.operands[0].imm & 0xFFFFFFFF
+                    if text_va_base <= target < text_va_end:
+                        direct_callees.add(target)
+                    else:
+                        indirect_calls += 1
+                else:
+                    indirect_calls += 1
+            elif mnem == "ret":
+                if insn.operands and insn.operands[0].type == X86_OP_IMM:
+                    ret_cleanups.add(int(insn.operands[0].imm))
+                else:
+                    ret_cleanups.add(0)
+            elif (
+                mnem.startswith("fld")
+                or mnem.startswith("fst")
+                or mnem.startswith("fadd")
+                or mnem.startswith("fmul")
+                or mnem.startswith("fsub")
+                or mnem.startswith("fdiv")
+                or mnem.startswith("movss")
+                or mnem.startswith("movsd")
+                or mnem.startswith("movaps")
+                or mnem.startswith("movups")
+                or mnem.startswith("addss")
+                or mnem.startswith("mulss")
+                or mnem.startswith("subss")
+                or mnem.startswith("divss")
+                or mnem.startswith("cvt")
+                or mnem.startswith("ucomiss")
+                or mnem.startswith("comiss")
+            ):
+                has_sse_or_x87 = True
+
+            if insn.operands:
+                for op in insn.operands:
+                    if op.type == X86_OP_MEM and op.mem.base == 0 and op.mem.index == 0 and op.mem.disp != 0:
+                        has_global_mem = True
+
+    if len(ret_cleanups) == 1:
+        ret_cleanup = next(iter(ret_cleanups))
+    elif len(ret_cleanups) == 0:
+        ret_cleanup = 0
+    else:
+        ret_cleanup = -1
+
+    return {
+        "insn_count": insn_count,
+        "last_insn_end": last_insn_end,
+        "direct_callees": sorted(direct_callees),
+        "indirect_calls": indirect_calls,
+        "is_leaf": (len(direct_callees) == 0 and indirect_calls == 0),
+        "has_sse_or_x87": has_sse_or_x87,
+        "has_global_mem": has_global_mem,
+        "ret_cleanup": ret_cleanup,
+    }
+
+
+def select_giant_functions(
+    image_path: Path,
+    *,
+    profiles_dir: Path | None = DEFAULT_PROFILES_DIR,
+    exclude_vas_paths: list[Path] | tuple[Path, ...] = (),
+    min_size: int = 500,
+    max_size: int = 10240,
+    limit: int | None = None,
+    leaf_only: bool = False,
+    max_callees: int | None = None,
+) -> dict[str, Any]:
+    """Scan a PE32 image for the largest unrecovered functions and rank them."""
+    pe_bytes = image_path.read_bytes()
+    image_sha = sha256_hex(pe_bytes)
+    pe = pefile.PE(data=pe_bytes, fast_load=True)
+
+    try:
+        text_bytes, text_va_base, valid_len = _get_text_section(pe)
+    finally:
+        pe.close()
+
+    text_va_end = text_va_base + valid_len
+    call_counts, aligned_prologues = _extract_call_targets_and_prologues(text_bytes, text_va_base)
+
+    # All known function starts form the boundary table for tight size estimation.
+    all_starts_set = set(call_counts.keys()) | aligned_prologues
+    profile_vas, profile_ranges = load_existing_profile_ranges(profiles_dir)
+    all_starts_set |= {va for va in profile_vas if text_va_base <= va < text_va_end}
+
+    extra_excluded_vas: set[int] = set()
+    for p in exclude_vas_paths:
+        extra_excluded_vas |= load_excluded_vas_from_json(p)
+    all_starts_set |= {va for va in extra_excluded_vas if text_va_base <= va < text_va_end}
+
+    all_starts = sorted(all_starts_set)
+    range_starts = [r[0] for r in profile_ranges]
+
+    md = Cs(CS_ARCH_X86, CS_MODE_32) if Cs is not None else None
+    if md is not None:
+        md.detail = True
+
+    giants: list[dict[str, Any]] = []
+    size_buckets = Counter()
+    excluded_profile_count = 0
+    excluded_extra_count = 0
+    leaf_giant_count = 0
+    bounded_call_giant_count = 0
+
+    for idx, va in enumerate(all_starts):
+        # Require either an incoming direct call or an aligned prologue.
+        if va not in call_counts and va not in aligned_prologues:
+            continue
+        if va in profile_vas or _in_sorted_ranges(va, range_starts, profile_ranges):
+            excluded_profile_count += 1
+            continue
+        if va in extra_excluded_vas:
+            excluded_extra_count += 1
+            continue
+
+        next_va = all_starts[idx + 1] if (idx + 1) < len(all_starts) else text_va_end
+        raw_end = min(next_va, va + max_size + 256, text_va_end)
+        off_start = va - text_va_base
+        off_end = raw_end - text_va_base
+        chunk = text_bytes[off_start:off_end]
+
+        # Strip trailing INT3 / NOP alignment padding.
+        trimmed_len = len(chunk)
+        while trimmed_len > 0 and chunk[trimmed_len - 1] in (0xCC, 0x90):
+            trimmed_len -= 1
+        if trimmed_len < min_size or trimmed_len > max_size:
+            continue
+
+        fn_bytes = chunk[:trimmed_len]
+        # Skip regions that are mostly zero/padding data inside .text.
+        zero_or_cc = fn_bytes.count(0x00) + fn_bytes.count(0xCC)
+        if zero_or_cc > int(trimmed_len * 0.6):
+            continue
+
+        end_va = va + trimmed_len
+        # Ensure function body doesn't overlap any existing profile region.
+        if _in_sorted_ranges(end_va - 1, range_starts, profile_ranges):
+            continue
+
+        info = _inspect_candidate_bytes(md, fn_bytes, va, text_va_base, text_va_end)
+        callee_count = len(info["direct_callees"])
+        is_leaf = bool(info["is_leaf"])
+        is_bounded = (callee_count <= 4 and info["indirect_calls"] == 0)
+
+        if is_leaf:
+            leaf_giant_count += 1
+        if is_bounded:
+            bounded_call_giant_count += 1
+
+        if trimmed_len < 1000:
+            size_buckets["500_999B"] += 1
+        elif trimmed_len < 2000:
+            size_buckets["1000_1999B"] += 1
+        elif trimmed_len < 5000:
+            size_buckets["2000_4999B"] += 1
+        else:
+            size_buckets["5000_10240B"] += 1
+
+        if leaf_only and not is_leaf:
+            continue
+        if max_callees is not None and (callee_count > max_callees or info["indirect_calls"] > 0):
+            continue
+
+        in_deg = int(call_counts.get(va, 0))
+        # Ranking score: reward high in-degree, leaf/bounded-call recoverability, and size.
+        score = (
+            (500 if is_leaf else (200 if is_bounded else 0))
+            + min(in_deg, 200) * 10
+            + (trimmed_len // 16)
+            - callee_count * 15
+            - info["indirect_calls"] * 40
+            - (50 if info["has_global_mem"] else 0)
+        )
+
+        giants.append({
+            "va": f"0x{va:08x}",
+            "end": f"0x{end_va:08x}",
+            "size": trimmed_len,
+            "sha256": sha256_hex(fn_bytes),
+            "in_degree": in_deg,
+            "direct_callee_count": callee_count,
+            "direct_callees": [f"0x{c:08x}" for c in info["direct_callees"]],
+            "indirect_calls": info["indirect_calls"],
+            "is_leaf": is_leaf,
+            "has_sse_or_x87": info["has_sse_or_x87"],
+            "has_global_mem": info["has_global_mem"],
+            "ret_cleanup": info["ret_cleanup"],
+            "insn_count": info["insn_count"],
+            "score": score,
+        })
+
+    giants.sort(key=lambda item: (-item["score"], -item["in_degree"], -item["size"], item["va"]))
+    total_giants = len(giants)
+    selected = giants[:limit] if (limit is not None and limit > 0) else giants
+
+    return {
+        "schema": MANIFEST_SCHEMA,
+        "image": image_path.name,
+        "image_sha256": image_sha,
+        "min_size": min_size,
+        "max_size": max_size,
+        "total_candidates": len(all_starts),
+        "excluded_profile_vas": excluded_profile_count,
+        "excluded_extra_vas": excluded_extra_count,
+        "giant_count": total_giants,
+        "selected_count": len(selected),
+        "leaf_giant_count": leaf_giant_count,
+        "bounded_call_giant_count": bounded_call_giant_count,
+        "size_buckets": dict(sorted(size_buckets.items())),
+        "functions": selected,
+    }
+
+
+def default_project_name(image_path: Path, image_sha256: str) -> str:
+    stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", image_path.stem) or "target"
+    return f"{stem}-giant-{image_sha256[:12].lower()}"
+
+
+def build_ghidra_command(
+    headless: Path,
+    project_dir: Path,
+    project_name: str,
+    image_path: Path,
+    va_list_path: Path,
+    output_json_path: Path,
+    *,
+    per_func_timeout: int = 30,
+    scripts_dir: Path = GHIDRA_SCRIPTS_DIR,
+) -> tuple[list[str], str]:
+    """Build single-JVM `analyzeHeadless` command reusing persistent project."""
+    gpr_path = project_dir / f"{project_name}.gpr"
+    if gpr_path.is_file():
+        mode = "process"
+        target_args = ["-process", image_path.name, "-noanalysis"]
+    else:
+        mode = "import"
+        target_args = ["-import", str(image_path), "-noanalysis"]
+
+    cmd = [
+        str(headless),
+        str(project_dir),
+        project_name,
+        *target_args,
+        "-scriptPath",
+        str(scripts_dir),
+        "-postScript",
+        "ExportGiantDecomp.java",
+        str(va_list_path),
+        str(output_json_path),
+        str(int(per_func_timeout)),
+    ]
+    return cmd, mode
+
+
+def run_ghidra_batch(
+    image_path: Path,
+    va_list_path: Path,
+    output_json_path: Path,
+    *,
+    project_dir: Path,
+    ghidra_home: Path | None = None,
+    headless: Path | None = None,
+    per_func_timeout: int = 30,
+    batch_timeout: int = 600,
+    scripts_dir: Path = GHIDRA_SCRIPTS_DIR,
+) -> tuple[dict[str, Any], str]:
+    """Run `ExportGiantDecomp.java` in a single headless Ghidra JVM invocation."""
+    resolved_image = image_path.resolve()
+    resolved_va_list = va_list_path.resolve()
+    resolved_out = output_json_path.resolve()
+    resolved_out.parent.mkdir(parents=True, exist_ok=True)
+    resolved_proj = project_dir.resolve()
+    for part in resolved_proj.parts:
+        if part.startswith(".") and part not in (".", ".."):
+            raise ValueError(
+                f"Ghidra forbids project directory paths containing dot-prefixed segments ({part!r}): {resolved_proj}"
+            )
+    resolved_proj.mkdir(parents=True, exist_ok=True)
+
+    image_sha = sha256_hex(resolved_image.read_bytes())
+    proj_name = default_project_name(resolved_image, image_sha)
+    headless_bin = resolve_analyze_headless(ghidra_home=ghidra_home, headless=headless)
+
+    cmd, mode = build_ghidra_command(
+        headless=headless_bin,
+        project_dir=resolved_proj,
+        project_name=proj_name,
+        image_path=resolved_image,
+        va_list_path=resolved_va_list,
+        output_json_path=resolved_out,
+        per_func_timeout=per_func_timeout,
+        scripts_dir=scripts_dir,
+    )
+
+    log_path = resolved_out.with_suffix(".ghidra.log")
+    with log_path.open("wb") as log_fh:
+        proc = subprocess.run(
+            cmd,
+            cwd=resolved_out.parent,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            timeout=batch_timeout,
+            check=False,
+        )
+
+    if proc.returncode != 0 or not resolved_out.is_file():
+        tail = ""
+        if log_path.is_file():
+            tail = log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+        raise RuntimeError(
+            f"Ghidra headless batch failed (rc={proc.returncode}, mode={mode}). "
+            f"See {log_path}.\nLog tail:\n{tail}"
+        )
+
+    report = json.loads(resolved_out.read_bytes())
+    return report, mode
+
+
+# ---------------------------------------------------------------------------
+# Step 3: Ghidra C -> MSVC /W4 /WX C++20 Normalizer & Profile Emitter
+# ---------------------------------------------------------------------------
+
+_TYPE_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # Multi-word C types first
+    (re.compile(r"\bunsigned\s+long\s+long\b"), "std::uint64_t"),
+    (re.compile(r"\blong\s+long\b"), "std::int64_t"),
+    (re.compile(r"\bunsigned\s+int\b"), "std::uint32_t"),
+    (re.compile(r"\bunsigned\s+long\b"), "std::uint32_t"),
+    (re.compile(r"\bunsigned\s+short\b"), "std::uint16_t"),
+    (re.compile(r"\bunsigned\s+char\b"), "std::uint8_t"),
+    (re.compile(r"\bsigned\s+char\b"), "std::int8_t"),
+    # Ghidra-specific scalar types
+    (re.compile(r"\bundefined8\b"), "std::uint64_t"),
+    (re.compile(r"\bulonglong\b"), "std::uint64_t"),
+    (re.compile(r"\blonglong\b"), "std::int64_t"),
+    (re.compile(r"\bqword\b"), "std::uint64_t"),
+    (re.compile(r"\bint8\b"), "std::int64_t"),
+    (re.compile(r"\bundefined4\b"), "std::uint32_t"),
+    (re.compile(r"\buint4\b"), "std::uint32_t"),
+    (re.compile(r"\buint32\b"), "std::uint32_t"),
+    (re.compile(r"\buint\b"), "std::uint32_t"),
+    (re.compile(r"\bulong\b"), "std::uint32_t"),
+    (re.compile(r"\bdword\b"), "std::uint32_t"),
+    (re.compile(r"\bDWORD\b"), "std::uint32_t"),
+    (re.compile(r"\bint4\b"), "std::int32_t"),
+    (re.compile(r"\bint32\b"), "std::int32_t"),
+    (re.compile(r"\bundefined2\b"), "std::uint16_t"),
+    (re.compile(r"\bushort\b"), "std::uint16_t"),
+    (re.compile(r"\bword\b"), "std::uint16_t"),
+    (re.compile(r"\bWORD\b"), "std::uint16_t"),
+    (re.compile(r"\bint2\b"), "std::int16_t"),
+    (re.compile(r"\bundefined1\b"), "std::uint8_t"),
+    (re.compile(r"\bundefined\b"), "std::uint8_t"),
+    (re.compile(r"\buchar\b"), "std::uint8_t"),
+    (re.compile(r"\bbyte\b"), "std::uint8_t"),
+    (re.compile(r"\bBYTE\b"), "std::uint8_t"),
+    (re.compile(r"\bsbyte\b"), "std::int8_t"),
+    (re.compile(r"\bschar\b"), "std::int8_t"),
+    (re.compile(r"\bint1\b"), "std::int8_t"),
+    (re.compile(r"\bfloat4\b"), "float"),
+    (re.compile(r"\bfloat8\b"), "double"),
+    (re.compile(r"\bcode\s*\*"), "void*"),
+)
+
+_CALLING_CONV_TOKENS = re.compile(r"\b(?:__thiscall|__fastcall|__stdcall|__cdecl|__regparm\d*)\b\s*")
+_GHIDRA_WARNING_COMMENT = re.compile(r"/\*\s*WARNING:.*?\*/\s*", re.DOTALL)
+
+
+def normalize_ghidra_type(raw_type: str) -> str:
+    """Normalize a single Ghidra type string into a Phase-2 fixed-width C++20 type."""
+    t = raw_type.strip()
+    if not t:
+        return "std::uint32_t"
+    t = re.sub(r"\s+", " ", t)
+    # Strip pointer stars temporarily to normalize base type cleanly.
+    stars = ""
+    while t.endswith("*"):
+        stars += "*"
+        t = t[:-1].strip()
+    if t == "void" and not stars:
+        return "void"
+    if t == "void" and stars:
+        return f"void{stars}"
+    if t == "bool":
+        return f"bool{stars}"
+    if t in ("int", "long"):
+        return f"std::int32_t{stars}"
+    if t == "short":
+        return f"std::int16_t{stars}"
+    if t == "char":
+        return f"char{stars}"
+    if t in ("float", "double"):
+        return f"{t}{stars}"
+    for pattern, repl in _TYPE_REPLACEMENTS:
+        t = pattern.sub(repl, t)
+    # Fall back to std::uint32_t for unknown/untyped structs if bare.
+    if not (
+        t.startswith("std::")
+        or t in ("void", "bool", "char", "float", "double")
+    ):
+        t = "std::uint32_t"
+    return f"{t}{stars}"
+
+
+def normalize_ghidra_c(raw_c: str) -> str:
+    """Normalize a Ghidra decompiled C snippet into clean C++20 body/declarations."""
+    text = raw_c.replace("\r\n", "\n")
+    text = _GHIDRA_WARNING_COMMENT.sub("", text)
+    text = _CALLING_CONV_TOKENS.sub("", text)
+
+    # Replace Ghidra primitive types carefully.
+    for pattern, repl in _TYPE_REPLACEMENTS:
+        text = pattern.sub(repl, text)
+
+    # Normalize bare `int` declarations/casts to `std::int32_t` without touching `std::int32_t` or `uint`.
+    text = re.sub(r"(?<![A-Za-z0-9_:])int(?![A-Za-z0-9_])", "std::int32_t", text)
+    text = re.sub(r"(?<![A-Za-z0-9_:])short(?![A-Za-z0-9_])", "std::int16_t", text)
+
+    # Normalize Ghidra `CONCAT/SUB/ZEXT/SEXT/CARRY/SCARRY/SBORROW` calls into
+    # explicit `win2win::ghidra_intrinsics::` calls.
+    text = re.sub(
+        r"\b((?:CONCAT|SUB|ZEXT|SEXT)\d{2}|(?:S?CARRY|SBORROW)\d|INT_(?:S?CARRY|SBORROW)|ROL4|ROR4|ABS|POPCOUNT|LZCOUNT)\s*\(",
+        r"win2win::ghidra_intrinsics::\1(",
+        text,
+    )
+    return text.strip()
+
+
+def _extract_body_from_decompiled_c(normalized_c: str) -> str:
+    """Extract the inner `{ ... }` body from a normalized Ghidra function."""
+    open_idx = normalized_c.find("{")
+    close_idx = normalized_c.rfind("}")
+    if open_idx == -1 or close_idx == -1 or close_idx <= open_idx:
+        return "    return 0u;\n"
+    return normalized_c[open_idx + 1 : close_idx].strip("\n")
+
+
+def _sanitize_ident(name: str, fallback: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", name or "")
+    if not cleaned or cleaned[0].isdigit():
+        return fallback
+    return cleaned
+
+
+def _pascal_case(name: str) -> str:
+    parts = [p for p in re.split(r"[^A-Za-z0-9]+", name) if p]
+    return "".join(p[:1].upper() + p[1:] for p in parts) or "GhidraGiant"
+
+
+def emit_profile_from_decomp(
+    decomp_data: dict[str, Any],
+    *,
+    image_path: Path,
+    out_dir: Path,
+    profile_name: str,
+    manifest_data: dict[str, Any] | None = None,
+    only_vas: set[int] | None = None,
+) -> dict[str, Any]:
+    """Emit a `win2win.reconstruction-profile.v1` profile from Ghidra batch JSON."""
+    pe_bytes = image_path.read_bytes()
+    image_sha = sha256_hex(pe_bytes)
+    pe = pefile.PE(data=pe_bytes, fast_load=True)
+    image_base = pe.OPTIONAL_HEADER.ImageBase
+
+    manifest_by_va: dict[int, dict[str, Any]] = {}
+    if manifest_data and isinstance(manifest_data.get("functions"), list):
+        for item in manifest_data["functions"]:
+            manifest_by_va[parse_va(item["va"])] = item
+
+    out_dir = out_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    emitted_funcs: list[dict[str, Any]] = []
+    regions: dict[str, dict[str, Any]] = {}
+    hpp_decls: list[str] = []
+    cpp_defs: list[str] = []
+
+    try:
+        for fn in decomp_data.get("functions", ()):
+            if fn.get("status") != "ok" or not fn.get("decompiled_c"):
+                continue
+            va = parse_va(fn["va"])
+            if only_vas is not None and va not in only_vas:
+                continue
+
+            m_entry = manifest_by_va.get(va, {})
+            size = int(m_entry.get("size") or fn.get("size") or 0)
+            if size <= 0:
+                continue
+
+            rva = va - image_base
+            raw_code = pe.get_data(rva, size)
+            if len(raw_code) != size:
+                continue
+
+            c_name = f"ghidra_giant_{va:08x}"
+            ret_type = normalize_ghidra_type(str(fn.get("return_type") or "std::uint32_t"))
+            # Avoid pointer returns in generic scalar harness; cast to uint32_t if needed.
+            is_void = (ret_type == "void")
+            if ret_type.endswith("*"):
+                ret_type = "std::uint32_t"
+
+            raw_params = fn.get("params") or []
+            params_norm: list[tuple[str, str, bool]] = []
+            for p_idx, p in enumerate(raw_params):
+                p_name = _sanitize_ident(str(p.get("name") or f"param_{p_idx + 1}"), f"param_{p_idx + 1}")
+                p_type = normalize_ghidra_type(str(p.get("type") or "std::uint32_t"))
+                is_ptr = p_type.endswith("*")
+                if is_ptr:
+                    # Keep pointer params as typed `std::uint32_t*` or `std::uint8_t*`
+                    if p_type == "void*":
+                        p_type = "std::uint32_t*"
+                params_norm.append((p_type, p_name, is_ptr))
+
+            param_sig = ", ".join(f"{pt} {pn}" for pt, pn, _ in params_norm)
+            hpp_decls.append(f"{ret_type} __cdecl {c_name}({param_sig});")
+
+            norm_c = normalize_ghidra_c(str(fn["decompiled_c"]))
+            body = _extract_body_from_decompiled_c(norm_c)
+            unused_guards = "\n".join(f"    (void){pn};" for _, pn, _ in params_norm)
+            cpp_defs.append(
+                f"// Guest VA: 0x{va:08x} | size: {size} bytes | Ghidra cc: {fn.get('calling_convention', 'unknown')}\n"
+                f"{ret_type} __cdecl {c_name}({param_sig}) {{\n"
+                + (f"{unused_guards}\n" if unused_guards else "")
+                + f"{body}\n"
+                f"}}\n"
+            )
+
+            cleanup = int(m_entry.get("ret_cleanup", 0))
+            if cleanup < 0:
+                cleanup = 0
+            expected_cleanup = 4 + cleanup
+
+            regions[c_name] = {
+                "start": f"0x{va:08x}",
+                "end": f"0x{va + size:08x}",
+                "sha256": sha256_hex(raw_code),
+            }
+            emitted_funcs.append({
+                "va": va,
+                "name": c_name,
+                "size": size,
+                "ret_type": ret_type,
+                "is_void": is_void,
+                "params": params_norm,
+                "calling_convention": str(fn.get("calling_convention") or "__cdecl"),
+                "expected_cleanup": expected_cleanup,
+            })
+    finally:
+        pe.close()
+
+    # Emit <profile_name>.hpp (Phase-2 width-clean!)
+    hpp_path = out_dir / f"{profile_name}.hpp"
+    hpp_lines = [
+        "#pragma once",
+        "",
+        "#include <cstddef>",
+        "#include <cstdint>",
+        "",
+        "namespace win2win::recovered {",
+        "",
+        'extern "C" {',
+        "",
+        *hpp_decls,
+        "",
+        '} // extern "C"',
+        "",
+        "} // namespace win2win::recovered",
+        "",
+    ]
+    hpp_path.write_text("\n".join(hpp_lines), encoding="utf-8")
+
+    # Emit <profile_name>.cpp (MSVC /W4 /WX clean!)
+    cpp_path = out_dir / f"{profile_name}.cpp"
+    cpp_lines = [
+        f'#include "{profile_name}.hpp"',
+        "",
+        "#include <cmath>",
+        "#include <cstdint>",
+        "#include <cstring>",
+        "",
+        GHIDRA_INTRINSICS_CPP.strip(),
+        "",
+        "namespace win2win::recovered {",
+        "",
+        'extern "C" {',
+        "",
+        *cpp_defs,
+        '} // extern "C"',
+        "",
+        "} // namespace win2win::recovered",
+        "",
+    ]
+    cpp_path.write_text("\n".join(cpp_lines), encoding="utf-8")
+
+    # Emit deterministic 3-scenario profile.json + matching fixture_entry.cpp
+    buf_va = 0x30000000
+    buf_words = 256
+    buf_size = buf_words * 4
+
+    scenarios: list[dict[str, Any]] = []
+    extract: list[dict[str, Any]] = []
+    for idx, fn in enumerate(emitted_funcs):
+        if not fn["is_void"]:
+            extract.append({"kind": "call_return", "index": idx})
+    if not extract:
+        extract.append({"kind": "buffer_u32", "name": "scratch_buf", "offset": 0, "count": 4})
+
+    for sc_idx in range(3):
+        calls_spec: list[dict[str, Any]] = []
+        mem_writes: list[dict[str, Any]] = []
+        base_seed = [0x11223344, 0x55667788, 0x99AABBCC][sc_idx]
+        step_seed = [0x01020305, 0x070B0D11, 0x13171D1F][sc_idx]
+        for w in range(16):
+            val = (base_seed + w * step_seed) & 0xFFFFFFFF
+            mem_writes.append({"va": f"0x{buf_va + w * 4:08x}", "width": 4, "value": f"0x{val:08x}"})
+
+        for f_idx, fn in enumerate(emitted_funcs):
+            call_args: list[str] = []
+            for p_idx, (pt, _pn, is_ptr) in enumerate(fn["params"]):
+                if is_ptr:
+                    call_args.append(f"0x{buf_va:08x}")
+                else:
+                    arg_val = (0x10000000 + sc_idx * 0x10000 + f_idx * 17 + p_idx * 131 + 3) & 0xFFFFFFFF
+                    if pt in ("std::uint8_t", "std::int8_t", "char", "bool"):
+                        arg_val &= 0xFF
+                    elif pt in ("std::uint16_t", "std::int16_t"):
+                        arg_val &= 0xFFFF
+                    call_args.append(f"0x{arg_val:08x}")
+            call_obj: dict[str, Any] = {
+                "entry": f"0x{fn['va']:08x}",
+                "args": call_args,
+                "expected_cleanup": fn["expected_cleanup"],
+                "count": 65536,
+            }
+            if fn["calling_convention"] == "__thiscall":
+                call_obj["ecx"] = f"0x{buf_va:08x}"
+            calls_spec.append(call_obj)
+
+        scenarios.append({
+            "name": f"scenario_{sc_idx}",
+            "memory_writes": mem_writes,
+            "calls": calls_spec,
+        })
+
+    # Emit fixture_entry.cpp
+    fixture_calls: list[str] = []
+    record_len = max(1, sum(1 for fn in emitted_funcs if not fn["is_void"]))
+    if all(fn["is_void"] for fn in emitted_funcs):
+        record_len = 4
+
+    for f_idx, fn in enumerate(emitted_funcs):
+        arg_exprs: list[str] = []
+        for p_idx, (pt, _pn, is_ptr) in enumerate(fn["params"]):
+            if is_ptr:
+                arg_exprs.append(f"reinterpret_cast<{pt}>(g_scratch)")
+            else:
+                base_expr = f"scenario_arg(scenario, {f_idx}u, {p_idx}u)"
+                if pt in ("std::uint8_t", "std::int8_t", "char"):
+                    arg_exprs.append(f"static_cast<{pt}>({base_expr} & 0xFFu)")
+                elif pt == "bool":
+                    arg_exprs.append(f"(({base_expr} & 0xFFu) != 0u)")
+                elif pt in ("std::uint16_t", "std::int16_t"):
+                    arg_exprs.append(f"static_cast<{pt}>({base_expr} & 0xFFFFu)")
+                else:
+                    arg_exprs.append(f"static_cast<{pt}>({base_expr})")
+        call_str = f"{fn['name']}({', '.join(arg_exprs)})"
+        if fn["is_void"]:
+            fixture_calls.append(f"    {call_str};")
+        else:
+            fixture_calls.append(f"    g_record[out_idx++] = static_cast<std::uint32_t>({call_str});")
+
+    if all(fn["is_void"] for fn in emitted_funcs):
+        fixture_calls.extend([
+            "    for (std::size_t i = 0u; i < 4u; ++i) {",
+            "        g_record[out_idx++] = g_scratch[i];",
+            "    }",
+        ])
+
+    fixture_cpp = f"""#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include "{profile_name}.hpp"
+
+using namespace win2win::recovered;
+
+namespace {{
+
+std::uint32_t g_scratch[{buf_words}];
+std::uint32_t g_record[{record_len}];
+
+void emit_u32_buffer(HANDLE out, const std::uint32_t* data, std::size_t count) {{
+    DWORD written = 0;
+    const DWORD bytes = static_cast<DWORD>(count * sizeof(std::uint32_t));
+    if (!WriteFile(out, data, bytes, &written, nullptr) || written != bytes) {{
+        ExitProcess(2u);
+    }}
+}}
+
+std::uint32_t scenario_arg(int scenario, std::uint32_t func_idx, std::uint32_t arg_idx) {{
+    return 0x10000000u + static_cast<std::uint32_t>(scenario) * 0x10000u
+        + func_idx * 17u + arg_idx * 131u + 3u;
+}}
+
+void run_scenario(HANDLE out, int scenario) {{
+    for (std::size_t i = 0u; i < {buf_words}u; ++i) {{
+        g_scratch[i] = 0u;
+    }}
+    std::uint32_t base_seed = 0x11223344u;
+    std::uint32_t step_seed = 0x01020305u;
+    if (scenario == 1) {{
+        base_seed = 0x55667788u;
+        step_seed = 0x070B0D11u;
+    }} else if (scenario == 2) {{
+        base_seed = 0x99AABBCCu;
+        step_seed = 0x13171D1Fu;
+    }}
+    for (std::size_t w = 0u; w < 16u; ++w) {{
+        g_scratch[w] = base_seed + static_cast<std::uint32_t>(w) * step_seed;
+    }}
+
+    std::size_t out_idx = 0u;
+{chr(10).join(fixture_calls)}
+    emit_u32_buffer(out, g_record, out_idx);
+}}
+
+}} // namespace
+
+extern "C" void __stdcall fixture_start() {{
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (out == nullptr || out == INVALID_HANDLE_VALUE) {{
+        ExitProcess(1u);
+    }}
+    run_scenario(out, 0);
+    run_scenario(out, 1);
+    run_scenario(out, 2);
+    ExitProcess(0u);
+}}
+"""
+    (out_dir / "fixture_entry.cpp").write_text(fixture_cpp, encoding="utf-8")
+
+    profile_obj = {
+        "schema": PROFILE_SCHEMA,
+        "name": profile_name,
+        "image_sha256": image_sha,
+        "ordered_slots": [],
+        "regions": regions,
+        "buffers": {
+            "scratch_buf": {
+                "va": f"0x{buf_va:08x}",
+                "size": f"0x{buf_size:x}",
+                "fill": 0,
+            }
+        },
+        "build": {
+            "sources": [f"{profile_name}.cpp", "fixture_entry.cpp"],
+            "entry_symbol": "fixture_start",
+        },
+        "extract": extract,
+        "scenarios": scenarios,
+        "metadata": {
+            "generator": "ghidra_batch_giant.py",
+            "tool_version": decomp_data.get("tool_version", "unknown"),
+            "function_count": len(emitted_funcs),
+        },
+    }
+    (out_dir / "profile.json").write_text(
+        json.dumps(profile_obj, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    return {
+        "profile_name": profile_name,
+        "out_dir": str(out_dir),
+        "function_count": len(emitted_funcs),
+        "functions": [f["name"] for f in emitted_funcs],
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--select-giants", action="store_true", help="Scan PE32 and write giant-function batch manifest")
+    mode.add_argument("--run-ghidra", action="store_true", help="Run single-JVM headless Ghidra batch decompilation")
+    mode.add_argument("--emit-from-decomp", action="store_true", help="Normalize Ghidra JSON and emit reconstruction profile")
+
+    parser.add_argument("--image", type=Path, required=True, help="Target Win32 PE32 binary")
+    parser.add_argument("--out", type=Path, help="Output JSON path (for --select-giants / --run-ghidra)")
+    parser.add_argument("--out-dir", type=Path, help="Output profile directory (for --emit-from-decomp)")
+    parser.add_argument("--profiles-dir", type=Path, default=DEFAULT_PROFILES_DIR, help="Existing profiles dir to exclude")
+    parser.add_argument("--no-exclude-profiles", action="store_true", help="Do not exclude existing profiles")
+    parser.add_argument("--exclude-vas-json", type=Path, action="append", default=[], help="Extra VA/census JSON to exclude")
+    parser.add_argument("--min-size", type=int, default=500, help="Minimum giant function size in bytes (default: 500)")
+    parser.add_argument("--max-size", type=int, default=10240, help="Maximum giant function size in bytes (default: 10240)")
+    parser.add_argument("--limit", type=int, default=None, help="Maximum number of functions to select")
+    parser.add_argument("--leaf-only", action="store_true", help="Select only pure leaf giant functions")
+    parser.add_argument("--max-callees", type=int, default=None, help="Maximum direct callees (and 0 indirect calls)")
+
+    parser.add_argument("--manifest", type=Path, help="Batch manifest JSON path")
+    parser.add_argument("--va-list", type=Path, help="Plain VA list or manifest JSON path for --run-ghidra")
+    parser.add_argument("--project-dir", type=Path, help="Persistent Ghidra project directory")
+    parser.add_argument("--ghidra-home", type=Path, default=None, help="Ghidra installation directory")
+    parser.add_argument("--headless", type=Path, default=None, help="Explicit analyzeHeadless(.bat) path")
+    parser.add_argument("--per-func-timeout", type=int, default=30, help="Per-function decompiler timeout in seconds")
+    parser.add_argument("--batch-timeout", type=int, default=600, help="Overall headless Ghidra timeout in seconds")
+
+    parser.add_argument("--decomp", type=Path, help="Ghidra batch decomp JSON path for --emit-from-decomp")
+    parser.add_argument("--profile-name", type=str, default="engine_ghidra_giant_0", help="Profile name to emit")
+    args = parser.parse_args(argv)
+
+    if args.select_giants:
+        if args.out is None:
+            parser.error("--select-giants requires --out <manifest.json>")
+        manifest = select_giant_functions(
+            args.image,
+            profiles_dir=None if args.no_exclude_profiles else args.profiles_dir,
+            exclude_vas_paths=args.exclude_vas_json,
+            min_size=args.min_size,
+            max_size=args.max_size,
+            limit=args.limit,
+            leaf_only=args.leaf_only,
+            max_callees=args.max_callees,
+        )
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        print(
+            f"Giant census ({manifest['image']}): {manifest['giant_count']} unrecovered giants "
+            f"[{manifest['min_size']}..{manifest['max_size']}B] "
+            f"(leaf={manifest['leaf_giant_count']}, bounded_call={manifest['bounded_call_giant_count']}, "
+            f"selected={manifest['selected_count']}, buckets={manifest['size_buckets']})"
+        )
+        return 0
+
+    if args.run_ghidra:
+        va_input = args.manifest or args.va_list
+        if va_input is None or args.out is None or args.project_dir is None:
+            parser.error("--run-ghidra requires --manifest/--va-list, --out, and --project-dir")
+        report, proj_mode = run_ghidra_batch(
+            args.image,
+            va_input,
+            args.out,
+            project_dir=args.project_dir,
+            ghidra_home=args.ghidra_home,
+            headless=args.headless,
+            per_func_timeout=args.per_func_timeout,
+            batch_timeout=args.batch_timeout,
+        )
+        print(
+            f"Ghidra {report.get('tool_version', '?')} batch ({proj_mode}): "
+            f"decompiled {report.get('decompiled_count', 0)}/{report.get('count', 0)} "
+            f"(failed={report.get('failed_count', 0)}) -> {args.out}"
+        )
+        return 0
+
+    if args.emit_from_decomp:
+        if args.decomp is None or args.out_dir is None:
+            parser.error("--emit-from-decomp requires --decomp and --out-dir")
+        decomp_data = json.loads(args.decomp.read_bytes())
+        manifest_data = json.loads(args.manifest.read_bytes()) if args.manifest else None
+        summary = emit_profile_from_decomp(
+            decomp_data,
+            image_path=args.image,
+            out_dir=args.out_dir,
+            profile_name=args.profile_name,
+            manifest_data=manifest_data,
+        )
+        print(
+            f"Emitted profile '{summary['profile_name']}' with {summary['function_count']} "
+            f"functions -> {summary['out_dir']}"
+        )
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

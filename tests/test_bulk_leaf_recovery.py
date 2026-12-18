@@ -1374,6 +1374,38 @@ class TestBulkLeafRecovery(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
 
+    def test_parallel_workers_bit_exact_determinism(self) -> None:
+        pe_bytes, _vas = build_synthetic_leaf_pe32()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synth_parallel_leaf.exe"
+            pe_path.write_bytes(pe_bytes)
+
+            c1 = bulk_leaf_recovery.scan_leaf_functions(pe_path, workers=1)
+            c2 = bulk_leaf_recovery.scan_leaf_functions(pe_path, workers=2)
+            c4 = bulk_leaf_recovery.scan_leaf_functions(pe_path, workers=4)
+
+            s1 = json.dumps(c1, indent=2)
+            self.assertEqual(s1, json.dumps(c2, indent=2))
+            self.assertEqual(s1, json.dumps(c4, indent=2))
+            self.assertGreater(c1["classified_functions"], 0)
+
+            cv1 = bulk_leaf_recovery.scan_leaf_functions(pe_path, include_vtables=True, workers=1)
+            cv4 = bulk_leaf_recovery.scan_leaf_functions(pe_path, include_vtables=True, workers=4)
+            self.assertEqual(json.dumps(cv1, indent=2), json.dumps(cv4, indent=2))
+
+            out1 = tmp_path / "leaf_w1.json"
+            out2 = tmp_path / "leaf_w2.json"
+            self.assertEqual(
+                bulk_leaf_recovery.main(["--pe", str(pe_path), "--census", str(out1), "--workers", "1"]),
+                0,
+            )
+            self.assertEqual(
+                bulk_leaf_recovery.main(["--pe", str(pe_path), "--census", str(out2), "--workers", "2"]),
+                0,
+            )
+            self.assertEqual(out1.read_bytes(), out2.read_bytes())
+
 
 if __name__ == "__main__":
     unittest.main()

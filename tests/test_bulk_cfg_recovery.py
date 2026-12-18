@@ -1,0 +1,379 @@
+"""CI-portable unit tests for the O(N) Basic-Block General CFG Lifter (`bulk_cfg_recovery.py`).
+
+Synthesizes a self-contained Win32 PE32/i386 image (no BFBC2Game.exe required)
+covering:
+  1. Nested loops (outer + inner loop with back-edges)
+  2. Multi-branch diamond CFG (10 chained diamonds = 1024 paths, O(N) basic blocks)
+  3. Local stack frame & `&local` struct (`lea eax, [ebp - 0x20]` + callee pass)
+  4. Jump-table `switch` (`cmp eax, 3; ja default; jmp dword ptr [eax*4 + table_va]`)
+  5. SSE scalar float math (`cvtsi2ss`, `addss`, `mulss`, `ucomiss`, `cvttss2si`, `.rdata` float)
+  6. Direct `call rel32` (both `__cdecl` and `__stdcall` `ret 4` callees)
+
+Verifies end-to-end:
+  - Census + O(N) CFG construction
+  - Profile emission (`win2win.reconstruction-profile.v1`)
+  - `run_profile.py --launches 3` (100% Unicorn vs native Win32 match)
+  - `classify_widths.py` (0 unknown fields)
+  - MSVC `/W4 /WX /O2 /EHsc /std:c++20` (0 warnings, 0 errors)
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SRC_RECON_DIR = REPO_ROOT / "tools" / "source-reconstruction"
+if str(SRC_RECON_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_RECON_DIR))
+
+import bulk_cfg_recovery  # noqa: E402
+import classify_widths  # noqa: E402
+import verify_profiles_parallel  # noqa: E402
+
+
+def _rel32(from_va: int, to_va: int) -> bytes:
+    return struct.pack("<i", to_va - (from_va + 5))
+
+
+def build_synthetic_cfg_pe32() -> tuple[bytes, dict[str, int]]:
+    """Build a minimal valid Win32 PE32/i386 image with `.text`, `.rdata`, and `.data`."""
+    image_base = 0x00400000
+    sec_align = 0x1000
+    file_align = 0x200
+
+    text_rva = 0x1000
+    text_va = image_base + text_rva  # 0x00401000
+    text_size = 0x2000
+
+    rdata_rva = 0x3000
+    rdata_va = image_base + rdata_rva  # 0x00403000
+    rdata_size = 0x1000
+
+    data_rva = 0x4000
+    data_va = image_base + data_rva  # 0x00404000
+    data_size = 0x1000
+
+    text = bytearray(b"\xcc" * text_size)
+    rdata = bytearray(b"\x00" * rdata_size)
+    data = bytearray(b"\x00" * data_size)
+
+    # External callees at high .text offsets
+    callee_cdecl_va = text_va + 0x1800
+    callee_stdcall4_va = text_va + 0x1840
+    text[0x1800 : 0x1802] = b"\xc3\xcc"  # ret
+    text[0x1840 : 0x1844] = b"\xc2\x04\x00\xcc"  # ret 4
+
+    # .rdata constants
+    flt_const_va = rdata_va + 0x10  # 2.5f
+    struct.pack_into("<f", rdata, 0x10, 2.5)
+    flt_thresh_va = rdata_va + 0x14  # 10.0f
+    struct.pack_into("<f", rdata, 0x14, 10.0)
+    switch_table_va = rdata_va + 0x40  # 4 u32 case targets
+
+    # .data global
+    g_accum_va = data_va + 0x10
+
+    funcs: dict[str, int] = {}
+
+    def place(name: str, slot: int, code: bytes) -> int:
+        off = 0x200 + slot * 0x180
+        va = text_va + off
+        text[off : off + len(code)] = code
+        funcs[name] = va
+        return va
+
+    # 1. Nested loops: sum_{i=0..arg0} sum_{j=0..arg1} (i + j + 1)
+    #   push ebp; mov ebp, esp; push ebx; push esi;
+    #   xor eax, eax; xor ecx, ecx;
+    # outer:
+    #   cmp ecx, [ebp+8]; jge done_outer;
+    #   xor edx, edx;
+    # inner:
+    #   cmp edx, [ebp+12]; jge done_inner;
+    #   lea ebx, [ecx + edx + 1]; add eax, ebx; inc edx; jmp inner;
+    # done_inner:
+    #   inc ecx; jmp outer;
+    # done_outer:
+    #   pop esi; pop ebx; pop ebp; ret
+    c = bytearray()
+    c += b"\x55\x8b\xec\x53\x56"  # push ebp; mov ebp,esp; push ebx; push esi
+    c += b"\x33\xc0\x33\xc9"  # xor eax,eax; xor ecx,ecx
+    outer_pos = len(c)
+    c += b"\x3b\x4d\x08"  # cmp ecx, [ebp+8]
+    jge_outer = len(c)
+    c += b"\x7d\x00"  # jge done_outer
+    c += b"\x33\xd2"  # xor edx, edx
+    inner_pos = len(c)
+    c += b"\x3b\x55\x0c"  # cmp edx, [ebp+12]
+    jge_inner = len(c)
+    c += b"\x7d\x00"  # jge done_inner
+    c += b"\x8d\x5c\x11\x01"  # lea ebx, [ecx+edx+1]
+    c += b"\x03\xc3"  # add eax, ebx
+    c += b"\x42"  # inc edx
+    c += b"\xeb" + struct.pack("<b", inner_pos - (len(c) + 2))  # jmp inner
+    done_inner = len(c)
+    c[jge_inner + 1] = done_inner - (jge_inner + 2)
+    c += b"\x41"  # inc ecx
+    c += b"\xeb" + struct.pack("<b", outer_pos - (len(c) + 2))  # jmp outer
+    done_outer = len(c)
+    c[jge_outer + 1] = done_outer - (jge_outer + 2)
+    c += b"\x5e\x5b\x5d\xc3"  # pop esi; pop ebx; pop ebp; ret
+    place("nested_loops", 0, bytes(c))
+
+    # 2. Multi-branch diamond CFG (10 chained diamonds = 1024 paths, O(N) basic blocks!)
+    #   mov edx, [esp+4]; xor eax, eax;
+    #   for k in 0..9: test edx, (1<<k); je +3; add eax, (k+1);
+    #   ret
+    c = bytearray()
+    c += b"\x8b\x54\x24\x04\x33\xc0"  # mov edx, [esp+4]; xor eax, eax
+    for k in range(10):
+        c += b"\xf7\xc2" + struct.pack("<I", 1 << k)  # test edx, (1<<k)
+        c += b"\x74\x03"  # je +3
+        c += b"\x83\xc0" + bytes([k + 1])  # add eax, k+1
+    c += b"\xc3"
+    place("diamond_cfg_10", 1, bytes(c))
+
+    # 3. Local stack frame & `&local` struct (`lea eax, [ebp - 0x20]`) + direct call rel32
+    #   push ebp; mov ebp, esp; sub esp, 0x24;
+    #   mov eax, [ebp+8]; mov [ebp-0x20], eax; add eax, 7; mov [ebp-0x1c], eax;
+    #   lea eax, [ebp-0x20]; push eax; call callee_cdecl_va; add esp, 4;
+    #   add eax, [ebp-0x1c]; add eax, [ebp-0x20];
+    #   mov esp, ebp; pop ebp; ret
+    va_local = text_va + 0x200 + 2 * 0x180
+    c = bytearray()
+    c += b"\x55\x8b\xec\x83\xec\x24"  # push ebp; mov ebp,esp; sub esp, 0x24
+    c += b"\x8b\x45\x08"  # mov eax, [ebp+8]
+    c += b"\x89\x45\xe0"  # mov [ebp-0x20], eax
+    c += b"\x83\xc0\x07"  # add eax, 7
+    c += b"\x89\x45\xe4"  # mov [ebp-0x1c], eax
+    c += b"\x8d\x45\xe0"  # lea eax, [ebp-0x20]
+    c += b"\x50"  # push eax
+    c += b"\xe8" + _rel32(va_local + len(c), callee_cdecl_va)
+    c += b"\x83\xc4\x04"  # add esp, 4
+    c += b"\x03\x45\xe4"  # add eax, [ebp-0x1c]
+    c += b"\x03\x45\xe0"  # add eax, [ebp-0x20]
+    c += b"\x8b\xe5\x5d\xc3"  # mov esp, ebp; pop ebp; ret
+    place("local_frame_struct", 2, bytes(c))
+
+    # 4. Switch jump table (`cmp eax, 3; ja default; jmp dword ptr [eax*4 + switch_table_va]`)
+    va_sw = text_va + 0x200 + 3 * 0x180
+    c = bytearray()
+    c += b"\x8b\x44\x24\x04"  # mov eax, [esp+4]
+    c += b"\x83\xf8\x03"  # cmp eax, 3
+    ja_pos = len(c)
+    c += b"\x77\x00"  # ja default
+    c += b"\xff\x24\x85" + struct.pack("<I", switch_table_va)  # jmp dword ptr [eax*4 + switch_table_va]
+    case_vas: list[int] = []
+    for val in (0x111, 0x222, 0x333, 0x444):
+        case_vas.append(va_sw + len(c))
+        c += b"\xb8" + struct.pack("<I", val) + b"\xc3"
+    def_pos = len(c)
+    c[ja_pos + 1] = def_pos - (ja_pos + 2)
+    c += b"\xb8" + struct.pack("<I", 0x999) + b"\xc3"
+    for i, cva in enumerate(case_vas):
+        struct.pack_into("<I", rdata, 0x40 + i * 4, cva)
+    place("switch_jump_table", 3, bytes(c))
+
+    # 5. SSE scalar float math reading .rdata + branch on ucomiss
+    #   cvtsi2ss xmm0, dword ptr [esp+4]
+    #   mulss xmm0, dword ptr [flt_const_va]
+    #   addss xmm0, dword ptr [flt_const_va]
+    #   ucomiss xmm0, dword ptr [flt_thresh_va]
+    #   jb below
+    #   cvttss2si eax, xmm0
+    #   add eax, 100
+    #   ret
+    # below:
+    #   cvttss2si eax, xmm0
+    #   ret
+    c = bytearray()
+    c += b"\xf3\x0f\x2a\x44\x24\x04"  # cvtsi2ss xmm0, [esp+4]
+    c += b"\xf3\x0f\x59\x05" + struct.pack("<I", flt_const_va)  # mulss xmm0, [flt_const_va]
+    c += b"\xf3\x0f\x58\x05" + struct.pack("<I", flt_const_va)  # addss xmm0, [flt_const_va]
+    c += b"\x0f\x2e\x05" + struct.pack("<I", flt_thresh_va)  # ucomiss xmm0, [flt_thresh_va]
+    jb_pos = len(c)
+    c += b"\x72\x00"  # jb below
+    c += b"\xf3\x0f\x2c\xc0"  # cvttss2si eax, xmm0
+    c += b"\x83\xc0\x64\xc3"  # add eax, 100; ret
+    below_pos = len(c)
+    c[jb_pos + 1] = below_pos - (jb_pos + 2)
+    c += b"\xf3\x0f\x2c\xc0\xc3"  # cvttss2si eax, xmm0; ret
+    place("sse_float_math", 4, bytes(c))
+
+    # 6. Direct call rel32 (both cdecl + stdcall4) + global write + object mutation
+    #   push esi; mov esi, ecx; push dword ptr [esp+8]; call callee_stdcall4_va;
+    #   mov [esi+4], eax; add [g_accum_va], eax;
+    #   push eax; call callee_cdecl_va; add esp, 4;
+    #   add eax, [esi+4]; pop esi; ret 4
+    va_call = text_va + 0x200 + 5 * 0x180
+    c = bytearray()
+    c += b"\x56\x8b\xf1"  # push esi; mov esi, ecx
+    c += b"\xff\x74\x24\x08"  # push dword ptr [esp+8]
+    c += b"\xe8" + _rel32(va_call + len(c), callee_stdcall4_va)
+    c += b"\x89\x46\x04"  # mov [esi+4], eax
+    c += b"\x01\x05" + struct.pack("<I", g_accum_va)  # add [g_accum_va], eax
+    c += b"\x50"  # push eax
+    c += b"\xe8" + _rel32(va_call + len(c), callee_cdecl_va)
+    c += b"\x83\xc4\x04"  # add esp, 4
+    c += b"\x03\x46\x04"  # add eax, [esi+4]
+    c += b"\x5e\xc2\x04\x00"  # pop esi; ret 4
+    place("direct_calls_and_state", 5, bytes(c))
+
+    # Top-level dispatcher at text_va + 0x20 calling all 6 functions so `call rel32` discovery finds them
+    disp = bytearray()
+    for name in (
+        "nested_loops",
+        "diamond_cfg_10",
+        "local_frame_struct",
+        "switch_jump_table",
+        "sse_float_math",
+        "direct_calls_and_state",
+    ):
+        disp += b"\xe8" + _rel32(text_va + 0x20 + len(disp), funcs[name])
+    disp += b"\xc3"
+    text[0x20 : 0x20 + len(disp)] = disp
+
+    # Assemble minimal valid PE32 header + 3 sections (.text, .rdata, .data)
+    dos_hdr = bytearray(0x80)
+    dos_hdr[0:2] = b"MZ"
+    struct.pack_into("<I", dos_hdr, 0x3C, 0x80)
+
+    pe_sig = b"PE\x00\x00"
+    coff = struct.pack("<HHIIIHH", 0x014C, 3, 0, 0, 0, 0xE0, 0x0102)
+    opt = bytearray(0xE0)
+    struct.pack_into("<H", opt, 0, 0x010B)  # PE32
+    struct.pack_into("<I", opt, 16, text_rva + 0x20)  # EntryPoint
+    struct.pack_into("<I", opt, 28, image_base)
+    struct.pack_into("<I", opt, 32, sec_align)
+    struct.pack_into("<I", opt, 36, file_align)
+    struct.pack_into("<HH", opt, 40, 5, 1)
+    struct.pack_into("<HH", opt, 48, 5, 1)
+    struct.pack_into("<I", opt, 56, 0x5000)  # SizeOfImage
+    struct.pack_into("<I", opt, 60, 0x200)  # SizeOfHeaders
+    struct.pack_into("<H", opt, 68, 3)  # CONSOLE
+    struct.pack_into("<I", opt, 92, 16)  # NumberOfRvaAndSizes
+
+    def sec_hdr(name: bytes, vsize: int, rva: int, raw_size: int, raw_ptr: int, chars: int) -> bytes:
+        return struct.pack("<8sIIIIIIHHI", name.ljust(8, b"\x00"), vsize, rva, raw_size, raw_ptr, 0, 0, 0, 0, chars)
+
+    raw_text_ptr = 0x200
+    raw_rdata_ptr = raw_text_ptr + text_size
+    raw_data_ptr = raw_rdata_ptr + rdata_size
+
+    sec_table = (
+        sec_hdr(b".text", text_size, text_rva, text_size, raw_text_ptr, 0x60000020)
+        + sec_hdr(b".rdata", rdata_size, rdata_rva, rdata_size, raw_rdata_ptr, 0x40000040)
+        + sec_hdr(b".data", data_size, data_rva, data_size, raw_data_ptr, 0xC0000040)
+    )
+
+    headers = bytes(dos_hdr) + pe_sig + coff + bytes(opt) + sec_table
+    headers = headers.ljust(0x200, b"\x00")
+    image = headers + bytes(text) + bytes(rdata) + bytes(data)
+    return image, funcs
+
+
+class TestBulkCfgRecovery(unittest.TestCase):
+    def test_synthetic_cfg_end_to_end(self) -> None:
+        pe_bytes, funcs = build_synthetic_cfg_pe32()
+        with tempfile.TemporaryDirectory(prefix="w2w_cfg_test_") as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synthetic_cfg.exe"
+            pe_path.write_bytes(pe_bytes)
+
+            # 1. Census
+            census = bulk_cfg_recovery.scan_cfg_functions(pe_path, scan_mode="calls", workers=1)
+            self.assertEqual(census["schema"], bulk_cfg_recovery.CENSUS_SCHEMA)
+            found_by_va = {int(f["va"], 16): f for f in census["functions"]}
+            for name, va in funcs.items():
+                self.assertIn(va, found_by_va, f"expected synthetic function {name} ({va:#x}) to be emittable")
+
+            # Verify structural properties detected
+            self.assertTrue(found_by_va[funcs["nested_loops"]]["has_loops"])
+            self.assertGreaterEqual(found_by_va[funcs["diamond_cfg_10"]]["blocks"], 12)
+            self.assertTrue(found_by_va[funcs["local_frame_struct"]]["has_local_frame"])
+            self.assertTrue(found_by_va[funcs["switch_jump_table"]]["has_switches"])
+            self.assertTrue(found_by_va[funcs["sse_float_math"]]["has_sse"])
+            self.assertEqual(found_by_va[funcs["direct_calls_and_state"]]["direct_callees"], 2)
+
+            # 2. Emit declarative profile
+            prof_dir = tmp_path / "synth_cfg_profile"
+            emit_res = bulk_cfg_recovery.emit_cfg_profile(
+                pe_path,
+                "synth_cfg_profile",
+                prof_dir,
+                census_data=census,
+                offset=0,
+                limit=20,
+            )
+            self.assertGreaterEqual(emit_res["emitted_functions"], len(funcs))
+            emitted_vas = {int(v, 16) for v in emit_res["vas"]}
+            for name, va in funcs.items():
+                self.assertIn(va, emitted_vas, f"expected {name} to pass Unicorn pre-validation and emit")
+
+            # 3. Classify widths -> 0 unknown fields & 0 unknown params/returns
+            width_report = classify_widths.classify_files([prof_dir / "synth_cfg_profile.hpp"])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+
+            # 4. Run end-to-end verification (Unicorn vs native Win32 3 launches) + MSVC /W4 /WX
+            env = verify_profiles_parallel.capture_vcvars32_env()
+            run_out = tmp_path / "run_out"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SRC_RECON_DIR / "run_profile.py"),
+                    "--profile",
+                    str(prof_dir / "profile.json"),
+                    "--image",
+                    str(pe_path),
+                    "--out",
+                    str(run_out),
+                    "--launches",
+                    "3",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, f"run_profile failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+
+            # 5. Strict MSVC /W4 /WX check on emitted C++ sources
+            cl_exe = shutil.which("cl.exe", path=env.get("PATH") or env.get("Path"))
+            self.assertIsNotNone(cl_exe, "cl.exe not found in vcvars32 PATH")
+            w4_proc = subprocess.run(
+                [
+                    cl_exe,
+                    "/nologo",
+                    "/c",
+                    "/W4",
+                    "/WX",
+                    "/O2",
+                    "/EHsc",
+                    "/std:c++20",
+                    str(prof_dir / "synth_cfg_profile.cpp"),
+                    str(prof_dir / "fixture_entry.cpp"),
+                ],
+                cwd=str(tmp_path),
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(
+                w4_proc.returncode,
+                0,
+                f"MSVC /W4 /WX failed:\nSTDOUT:\n{w4_proc.stdout}\nSTDERR:\n{w4_proc.stderr}",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
