@@ -93,7 +93,7 @@ def generate_project(profile_paths: list[Path], out_dir: Path, project_name: str
         *(f"  {inc}" for inc in cmake_include_dirs),
         ")",
         "if(MSVC)",
-        "  target_compile_options(win2win_recovered_modules PRIVATE /W4 /EHsc /wd4324)",
+        "  target_compile_options(win2win_recovered_modules PRIVATE /W4 /EHsc /MP /wd4324)",
         "endif()",
         "",
     ]

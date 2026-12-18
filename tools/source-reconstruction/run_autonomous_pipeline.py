@@ -369,14 +369,11 @@ def stage1_win32_checkpoint_build(profiles: list[Path], work_dir: Path) -> dict[
     ninja = shutil.which("ninja")
     generator = '-G "Ninja"' if ninja else ""
     cfg_cmd = f'cmake -S "{cmake_src}" -B "{cmake_build}" {generator} -DCMAKE_BUILD_TYPE=Release'
-    cfg = run_in_vs_env("x86", cfg_cmd, work_dir)
-    if cfg.returncode != 0:
-        raise RuntimeError(f"Stage 1 CMake configure failed:\n{cfg.stdout}\n{cfg.stderr}")
-
-    bld_cmd = f'cmake --build "{cmake_build}" --config Release'
-    bld = run_in_vs_env("x86", bld_cmd, work_dir)
+    bld_cmd = f'cmake --build "{cmake_build}" --config Release --parallel'
+    combined_cmd = f"{cfg_cmd}\r\nif errorlevel 1 exit /b %errorlevel%\r\n{bld_cmd}"
+    bld = run_in_vs_env("x86", combined_cmd, work_dir)
     if bld.returncode != 0:
-        raise RuntimeError(f"Stage 1 Win32 x86 build failed:\n{bld.stdout}\n{bld.stderr}")
+        raise RuntimeError(f"Stage 1 Win32 x86 CMake configure/build failed:\n{bld.stdout}\n{bld.stderr}")
 
     libs = list(cmake_build.rglob("win2win_recovered_modules.lib"))
     if not libs:
@@ -395,7 +392,12 @@ def stage1_win32_checkpoint_build(profiles: list[Path], work_dir: Path) -> dict[
     }
 
 
-def stage1_5_width_classification_gate(profiles: list[Path], work_dir: Path) -> dict[str, Any]:
+def stage1_5_width_classification_gate(
+    profiles: list[Path],
+    work_dir: Path,
+    *,
+    cache_dir: Path | None = None,
+) -> dict[str, Any]:
     t0 = time.perf_counter()
     stage_dir = work_dir / "width_classification"
     staged_headers_dir = stage_dir / "staged_headers"
@@ -428,6 +430,8 @@ def stage1_5_width_classification_gate(profiles: list[Path], work_dir: Path) -> 
         "--emit-layout-asserts",
         str(asserts_hpp),
     ]
+    if cache_dir is not None:
+        cls_cmd.extend(["--cache-dir", str(cache_dir)])
     cls_proc = subprocess.run(
         cls_cmd,
         capture_output=True,
@@ -548,44 +552,26 @@ def stage1_5_width_classification_gate(profiles: list[Path], work_dir: Path) -> 
                 f"{res_x64.stdout}\n{res_x64.stderr}"
             )
     else:
-        # Fallback: compile-check each header in its own TU with per-file layout
-        # assertions when identically named structs have conflicting layouts.
+        # Batched per-header dual-arch compile-check: one vcvars32 + cl /MP /c pass
+        # (x86) and one vcvars64 + cl /MP /c pass (x64) running concurrently, with
+        # per-file isolation fallback only if a batch fails.
         import classify_widths  # noqa: E402
 
         per_header_dir = stage_dir / "per_header_checks"
-        per_header_dir.mkdir(parents=True, exist_ok=True)
-        for idx, (frep, dst) in enumerate(
-            zip(cls_report.get("files", []), staged_header_paths)
-        ):
-            per_asserts = per_header_dir / f"asserts_{idx}_{dst.stem}.hpp"
-            per_asserts.write_text(
+        header_specs: list[tuple[Path, str]] = [
+            (
+                dst,
                 classify_widths.render_layout_asserts_header(
                     {"schema": cls_report.get("schema"), "files": [frep]}
                 ),
-                encoding="utf-8",
             )
-            per_cpp = per_header_dir / f"check_{idx}_{dst.stem}.cpp"
-            per_cpp.write_text(
-                "\n".join(
-                    [
-                        f'#include "{dst.name}"',
-                        f'#include "{per_asserts.name}"',
-                        "int w2w_stage1_5_layout_anchor() { return static_cast<int>(sizeof(void*)); }",
-                        "",
-                    ]
-                ),
-                encoding="utf-8",
-            )
-            per_inc = f'/I"{dst.parent}" /I"{per_header_dir}"'
-            for arch in ("x86", "x64"):
-                obj_path = per_header_dir / f"check_{idx}_{dst.stem}_{arch}.obj"
-                cmd = f'cl /nologo /std:c++20 /W4 /c {per_inc} "{per_cpp}" /Fo:"{obj_path}"'
-                res = run_in_vs_env(arch, cmd, per_header_dir)
-                if res.returncode != 0 or not obj_path.is_file():
-                    raise RuntimeError(
-                        f"Stage 1.5 MSVC {arch} per-header compile-check failed for {dst.name}:\n"
-                        f"{res.stdout}\n{res.stderr}"
-                    )
+            for frep, dst in zip(cls_report.get("files", []), staged_header_paths)
+        ]
+        classify_widths.batch_compile_check_headers(
+            header_specs,
+            per_header_dir,
+            cache_dir=cache_dir,
+        )
 
     return {
         "status": "passed",
@@ -634,13 +620,18 @@ def stage3_x86_vs_x64_benchmark(
     driver_cpp = bench_dir / "bench_driver.cpp"
     driver_cpp.write_text(BENCH_DRIVER_SOURCE, encoding="utf-8")
 
-    # --- Build Win32 x86 (/O2) directly from original Phase 1 recovered sources ---
+    # --- Build Win32 x86 (/O2) and Native Win64 x64 (/O2) concurrently ---
+    x86_dir = bench_dir / "build_x86"
+    x64_dir = bench_dir / "build_x64"
+    x86_dir.mkdir(parents=True, exist_ok=True)
+    x64_dir.mkdir(parents=True, exist_ok=True)
+
     x86_exe = bench_dir / "bench_x86.exe"
     x86_tht_dir = PROFILES_DIR / "thread_handle_table"
     x86_s80_dir = PROFILES_DIR / "startup_slots_01405b80"
     x86_fbm_dir = PROFILES_DIR / "frostbite_math_and_io"
     x86_cmd = (
-        f'cl /nologo /std:c++20 /EHsc /O2 /MT '
+        f'cl /nologo /std:c++20 /EHsc /O2 /MT /MP '
         f'/I"{x86_tht_dir}" /I"{x86_s80_dir}" /I"{x86_fbm_dir}" '
         f'"{driver_cpp}" '
         f'"{x86_tht_dir / "thread_handle_table.cpp"}" '
@@ -648,12 +639,7 @@ def stage3_x86_vs_x64_benchmark(
         f'"{x86_fbm_dir / "frostbite_math_and_io.cpp"}" '
         f'/Fe:"{x86_exe}"'
     )
-    res_x86 = run_in_vs_env("x86", x86_cmd, bench_dir)
-    if res_x86.returncode != 0 or not x86_exe.is_file():
-        raise RuntimeError(f"Stage 3 x86 benchmark compile failed:\n{res_x86.stdout}\n{res_x86.stderr}")
-    x86_pe = verify_pe_arch(x86_exe, IMAGE_FILE_MACHINE_I386, PE32_MAGIC)
 
-    # --- Build Native Win64 x64 (/O2) from Clang-widened Phase 2 sources ---
     x64_exe = bench_dir / "bench_x64.exe"
     x64_cpp_files: list[Path] = []
     x64_inc_dirs: list[Path] = []
@@ -673,10 +659,20 @@ def stage3_x86_vs_x64_benchmark(
     inc_flags = " ".join(f'/I"{d}"' for d in x64_inc_dirs)
     src_args = " ".join(f'"{p}"' for p in x64_cpp_files)
     x64_cmd = (
-        f'cl /nologo /std:c++20 /EHsc /O2 /MT '
+        f'cl /nologo /std:c++20 /EHsc /O2 /MT /MP '
         f'{inc_flags} "{driver_cpp}" {src_args} /Fe:"{x64_exe}"'
     )
-    res_x64 = run_in_vs_env("x64", x64_cmd, bench_dir)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        fut_x86 = pool.submit(run_in_vs_env, "x86", x86_cmd, x86_dir)
+        fut_x64 = pool.submit(run_in_vs_env, "x64", x64_cmd, x64_dir)
+        res_x86 = fut_x86.result()
+        res_x64 = fut_x64.result()
+
+    if res_x86.returncode != 0 or not x86_exe.is_file():
+        raise RuntimeError(f"Stage 3 x86 benchmark compile failed:\n{res_x86.stdout}\n{res_x86.stderr}")
+    x86_pe = verify_pe_arch(x86_exe, IMAGE_FILE_MACHINE_I386, PE32_MAGIC)
+
     if res_x64.returncode != 0 or not x64_exe.is_file():
         raise RuntimeError(f"Stage 3 x64 benchmark compile failed:\n{res_x64.stdout}\n{res_x64.stderr}")
     x64_pe = verify_pe_arch(x64_exe, IMAGE_FILE_MACHINE_AMD64, PE32_PLUS_MAGIC)
@@ -769,6 +765,7 @@ def run_pipeline(
     parity_runs: int = 10,
     bench_iterations: int = 10000,
     bench_trials: int = 5,
+    cache_dir: Path | None = None,
 ) -> dict[str, Any]:
     t_total = time.perf_counter()
     out_dir = out_dir.resolve()
@@ -779,7 +776,7 @@ def run_pipeline(
         raise FileNotFoundError(f"No declarative profiles found under {profiles_dir}")
 
     s1 = stage1_win32_checkpoint_build(profiles, out_dir)
-    s1_5 = stage1_5_width_classification_gate(profiles, out_dir)
+    s1_5 = stage1_5_width_classification_gate(profiles, out_dir, cache_dir=cache_dir)
     s2 = stage2_native_x64_parity(out_dir, runs=parity_runs)
     s3 = stage3_x86_vs_x64_benchmark(
         out_dir,
@@ -820,6 +817,12 @@ def main() -> None:
     parser.add_argument("--parity-runs", type=int, default=10)
     parser.add_argument("--bench-iterations", type=int, default=10000)
     parser.add_argument("--bench-trials", type=int, default=5)
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        help="Optional directory for SHA-256 content-hashed incremental Stage 1.5 cache.",
+    )
     args = parser.parse_args()
 
     if args.out is not None:
@@ -829,6 +832,7 @@ def main() -> None:
             parity_runs=args.parity_runs,
             bench_iterations=args.bench_iterations,
             bench_trials=args.bench_trials,
+            cache_dir=args.cache_dir,
         )
     else:
         with tempfile.TemporaryDirectory(prefix="win2win_autonomous_") as tmp:
@@ -838,6 +842,7 @@ def main() -> None:
                 parity_runs=args.parity_runs,
                 bench_iterations=args.bench_iterations,
                 bench_trials=args.bench_trials,
+                cache_dir=args.cache_dir,
             )
 
     print(json.dumps(report, indent=2))

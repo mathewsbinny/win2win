@@ -28,8 +28,12 @@ guards for every classified struct.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import hashlib
 import json
+import os
 import re
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -44,6 +48,8 @@ if str(SCRIPT_DIR) not in sys.path:
 import widen_x64  # noqa: E402
 
 REPORT_SCHEMA = "win2win.width-classification.v1"
+CACHE_SCHEMA_VERSION = "w2w.classify-cache.v1"
+_UNSET: Any = object()
 
 ALL_BFBC2_PROFILE_HEADERS: tuple[Path, ...] = (
     PROFILES_DIR / "thread_handle_table" / "thread_handle_table.hpp",
@@ -821,6 +827,93 @@ def _extract_with_fallback_parser(
 
 
 # ---------------------------------------------------------------------------
+# Content-hash incremental cache helpers
+# ---------------------------------------------------------------------------
+
+_TOOL_VERSION_HASH_CACHE: str | None = None
+
+
+def _tool_version_hash() -> str:
+    """Return a stable SHA-256 digest of classify_widths.py + cache schema."""
+    global _TOOL_VERSION_HASH_CACHE
+    if _TOOL_VERSION_HASH_CACHE is None:
+        h = hashlib.sha256()
+        h.update(CACHE_SCHEMA_VERSION.encode("utf-8"))
+        h.update(b"\0")
+        h.update(Path(__file__).resolve().read_bytes())
+        _TOOL_VERSION_HASH_CACHE = h.hexdigest()
+    return _TOOL_VERSION_HASH_CACHE
+
+
+def _compute_classification_cache_key(
+    source_path: Path,
+    source_bytes: bytes,
+    *,
+    include_dirs: list[Path],
+    use_clang: bool,
+    clang_version: str,
+    tool_hash: str,
+) -> str:
+    h = hashlib.sha256()
+    h.update(tool_hash.encode("utf-8"))
+    h.update(b"\0")
+    h.update(f"use_clang={int(use_clang)}|clang={clang_version}".encode("utf-8"))
+    h.update(b"\0")
+    h.update(source_path.as_posix().encode("utf-8"))
+    h.update(b"\0")
+    h.update(source_bytes)
+    # Also hash any local quoted #include "..." headers that resolve in source_path.parent
+    # or include_dirs so edits to included local headers invalidate the cache entry.
+    search_dirs = [source_path.parent, *include_dirs]
+    seen_inc: set[Path] = set()
+    for m in re.finditer(r'^\s*#\s*include\s*"([^"]+)"', source_bytes.decode("utf-8", errors="ignore"), re.M):
+        inc_rel = m.group(1)
+        for sdir in search_dirs:
+            cand = (sdir / inc_rel).resolve()
+            if cand.is_file() and cand not in seen_inc:
+                seen_inc.add(cand)
+                h.update(b"\0inc:")
+                h.update(inc_rel.encode("utf-8"))
+                h.update(b"\0")
+                h.update(cand.read_bytes())
+                break
+    return h.hexdigest()
+
+
+def _read_cache_json(cache_file: Path) -> dict[str, Any] | None:
+    if not cache_file.is_file():
+        return None
+    try:
+        data = json.loads(cache_file.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("cache_schema") == CACHE_SCHEMA_VERSION:
+            payload = data.get("payload")
+            if isinstance(payload, dict):
+                return payload
+    except Exception:
+        return None
+    return None
+
+
+def _write_cache_json(cache_file: Path, payload: dict[str, Any]) -> None:
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    wrapper = {
+        "cache_schema": CACHE_SCHEMA_VERSION,
+        "payload": payload,
+    }
+    raw = json.dumps(wrapper, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_w2w_", suffix=".json", dir=str(cache_file.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(raw)
+        os.replace(tmp_name, cache_file)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
 # High-level classification pipeline
 # ---------------------------------------------------------------------------
 
@@ -831,12 +924,17 @@ def classify_file(
     include_dirs: list[Path] | None = None,
     use_clang: bool = True,
     clang_path: Path | None = None,
+    cache_dir: Path | None = None,
+    _resolved_clang: Any = _UNSET,
+    _system_includes: list[Path] | None = None,
+    _clang_version: str | None = None,
+    _tool_hash: str | None = None,
 ) -> dict[str, Any]:
     """Classify all structs, fields, and functions in a single C++ file."""
     source_path = source_path.resolve()
     inc_dirs = [p.resolve() for p in (include_dirs or [])]
-    source_text = source_path.read_text(encoding="utf-8")
-    asserted_structs = find_static_assert_structs(source_text)
+    source_bytes = source_path.read_bytes()
+    source_text = source_bytes.decode("utf-8")
 
     clang: Path | None = None
     backend = "fallback_parser"
@@ -844,16 +942,43 @@ def classify_file(
     probed_layouts: dict[str, dict[str, int | None]] = {}
 
     if use_clang:
-        clang = widen_x64.find_clang(clang_path)
+        if _resolved_clang is _UNSET:
+            clang = widen_x64.find_clang(clang_path)
+        else:
+            clang = _resolved_clang
 
     if clang is not None:
-        system_includes = widen_x64.discover_windows_system_includes()
+        clang_version = _clang_version if _clang_version is not None else widen_x64.get_clang_version(clang)
+
+    cache_file: Path | None = None
+    if cache_dir is not None:
+        thash = _tool_hash if _tool_hash is not None else _tool_version_hash()
+        ckey = _compute_classification_cache_key(
+            source_path,
+            source_bytes,
+            include_dirs=inc_dirs,
+            use_clang=bool(clang is not None),
+            clang_version=clang_version,
+            tool_hash=thash,
+        )
+        cache_file = cache_dir.resolve() / f"classify_{ckey}.json"
+        cached = _read_cache_json(cache_file)
+        if cached is not None:
+            return cached
+
+    asserted_structs = find_static_assert_structs(source_text)
+
+    if clang is not None:
+        system_includes = (
+            _system_includes
+            if _system_includes is not None
+            else widen_x64.discover_windows_system_includes()
+        )
         try:
             raw_structs, raw_functions = _extract_with_clang_ast(
                 clang, source_path, inc_dirs, system_includes
             )
             backend = "clang_ast"
-            clang_version = widen_x64.get_clang_version(clang)
             probed_layouts = _probe_dual_arch_layouts_with_clang(
                 clang,
                 source_path,
@@ -864,6 +989,7 @@ def classify_file(
         except Exception:
             raw_structs, raw_functions = _extract_with_fallback_parser(source_path)
             backend = "fallback_parser"
+            clang_version = ""
     else:
         raw_structs, raw_functions = _extract_with_fallback_parser(source_path)
 
@@ -985,13 +1111,16 @@ def classify_file(
             }
         )
 
-    return {
+    file_report = {
         "source": source_path.as_posix(),
         "backend": backend,
         "clang_version": clang_version,
         "structs": classified_structs,
         "functions": classified_functions,
     }
+    if cache_file is not None:
+        _write_cache_json(cache_file, file_report)
+    return file_report
 
 
 def classify_files(
@@ -1000,17 +1129,40 @@ def classify_files(
     include_dirs: list[Path] | None = None,
     use_clang: bool = True,
     clang_path: Path | None = None,
+    cache_dir: Path | None = None,
+    workers: int | None = None,
 ) -> dict[str, Any]:
-    """Classify multiple C++ files and aggregate into a v1 report."""
-    files_reports = [
-        classify_file(
+    """Classify multiple C++ files in parallel and aggregate into a v1 report."""
+    clang: Path | None = widen_x64.find_clang(clang_path) if use_clang else None
+    system_includes: list[Path] | None = None
+    clang_version = ""
+    if clang is not None:
+        system_includes = widen_x64.discover_windows_system_includes()
+        clang_version = widen_x64.get_clang_version(clang)
+
+    tool_hash = _tool_version_hash() if cache_dir is not None else None
+
+    def _run_one(p: Path) -> dict[str, Any]:
+        return classify_file(
             p,
             include_dirs=include_dirs,
             use_clang=use_clang,
             clang_path=clang_path,
+            cache_dir=cache_dir,
+            _resolved_clang=clang,
+            _system_includes=system_includes,
+            _clang_version=clang_version,
+            _tool_hash=tool_hash,
         )
-        for p in source_paths
-    ]
+
+    max_workers = workers if (workers is not None and workers > 0) else max(1, os.cpu_count() or 4)
+    if len(source_paths) > 1 and max_workers > 1:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(len(source_paths), max_workers)
+        ) as pool:
+            files_reports = list(pool.map(_run_one, source_paths))
+    else:
+        files_reports = [_run_one(p) for p in source_paths]
 
     summary = {
         "file_count": len(files_reports),
@@ -1122,6 +1274,235 @@ def render_layout_asserts_header(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Batched dual-architecture MSVC compile-check helpers
+# ---------------------------------------------------------------------------
+
+
+def find_vcvars(arch: str) -> Path:
+    """Locate MSVC vcvars32.bat (x86) or vcvars64.bat (x64)."""
+    bat_name = "vcvars32.bat" if arch == "x86" else "vcvars64.bat"
+    candidates = [
+        Path(rf"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\{bat_name}"),
+        Path(rf"C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\{bat_name}"),
+        Path(rf"C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Auxiliary\Build\{bat_name}"),
+        Path(rf"C:\Program Files\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\{bat_name}"),
+        Path(rf"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\{bat_name}"),
+        Path(rf"C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\{bat_name}"),
+        Path(rf"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\{bat_name}"),
+        Path(rf"C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\{bat_name}"),
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    vswhere = Path(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe")
+    if vswhere.is_file():
+        res = subprocess.run(
+            [str(vswhere), "-latest", "-products", "*", "-property", "installationPath"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            bat = Path(res.stdout.strip()) / "VC" / "Auxiliary" / "Build" / bat_name
+            if bat.is_file():
+                return bat
+    raise FileNotFoundError(f"Could not locate {bat_name}")
+
+
+def run_in_vs_env(arch: str, cmd_str: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    """Run a command string inside a single vcvars32.bat / vcvars64.bat shell."""
+    vcvars = find_vcvars(arch)
+    cwd.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        suffix=".cmd",
+        prefix=f"w2w_{arch}_",
+        dir=str(cwd),
+        delete=False,
+        encoding="utf-8",
+    ) as tf:
+        tf.write("@echo off\r\n")
+        tf.write(f'call "{vcvars}" >nul\r\n')
+        tf.write("if errorlevel 1 exit /b %errorlevel%\r\n")
+        tf.write(f"{cmd_str}\r\n")
+        bat_path = Path(tf.name)
+    try:
+        return subprocess.run(
+            ["cmd", "/d", "/c", str(bat_path)],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        bat_path.unlink(missing_ok=True)
+
+
+def _compute_compile_cache_key(
+    staged_header_path: Path,
+    asserts_text: str,
+    archs: tuple[str, ...],
+    tool_hash: str,
+) -> str:
+    h = hashlib.sha256()
+    h.update(tool_hash.encode("utf-8"))
+    h.update(b"\0compile:")
+    h.update(",".join(archs).encode("utf-8"))
+    h.update(b"\0")
+    h.update(staged_header_path.name.encode("utf-8"))
+    h.update(b"\0")
+    h.update(staged_header_path.read_bytes())
+    h.update(b"\0")
+    h.update(asserts_text.encode("utf-8"))
+    return h.hexdigest()
+
+
+def batch_compile_check_headers(
+    header_specs: list[tuple[Path, str]],
+    work_dir: Path,
+    *,
+    include_dirs: list[Path] | None = None,
+    cache_dir: Path | None = None,
+    archs: tuple[str, ...] = ("x86", "x64"),
+) -> dict[str, Any]:
+    """Batch-compile per-header dual-arch layout checks via one cl.exe /MP pass per arch.
+
+    Each element of `header_specs` is `(staged_header_path, per_header_asserts_text)`.
+    All uncached TUs are compiled in a single `vcvars32.bat` + `cl /MP /c @rsp` pass (x86)
+    and a single `vcvars64.bat` + `cl /MP /c @rsp` pass (x64) running concurrently.
+    Falls back to per-file isolation ONLY if a batch fails, preserving exact failing header
+    diagnostics.
+    """
+    work_dir = work_dir.resolve()
+    work_dir.mkdir(parents=True, exist_ok=True)
+    extra_incs = [p.resolve() for p in (include_dirs or [])]
+    tool_hash = _tool_version_hash() if cache_dir is not None else ""
+
+    pending: list[dict[str, Any]] = []
+    cache_hits = 0
+
+    for idx, (staged_hdr, asserts_text) in enumerate(header_specs):
+        staged_hdr = staged_hdr.resolve()
+        cache_file: Path | None = None
+        if cache_dir is not None:
+            ckey = _compute_compile_cache_key(staged_hdr, asserts_text, archs, tool_hash)
+            cache_file = cache_dir.resolve() / f"compile_{ckey}.json"
+            cached = _read_cache_json(cache_file)
+            if cached is not None and cached.get("status") == "passed":
+                cache_hits += 1
+                continue
+
+        safe_stem = re.sub(r"[^A-Za-z0-9_]", "_", staged_hdr.stem)
+        per_asserts = work_dir / f"asserts_{idx}_{safe_stem}.hpp"
+        per_asserts.write_text(asserts_text, encoding="utf-8")
+
+        per_cpp = work_dir / f"check_{idx}_{safe_stem}.cpp"
+        per_cpp.write_text(
+            "\n".join(
+                [
+                    f'#include "{staged_hdr.as_posix()}"',
+                    f'#include "{per_asserts.name}"',
+                    "int w2w_stage1_5_layout_anchor() { return static_cast<int>(sizeof(void*)); }",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        pending.append(
+            {
+                "idx": idx,
+                "header": staged_hdr,
+                "cpp": per_cpp,
+                "stem": per_cpp.stem,
+                "cache_file": cache_file,
+            }
+        )
+
+    if not pending:
+        return {
+            "total_headers": len(header_specs),
+            "compiled_headers": 0,
+            "cache_hits": cache_hits,
+            "batched": True,
+            "archs": list(archs),
+        }
+
+    def _run_arch_batch(arch: str) -> None:
+        obj_dir = work_dir / f"obj_{arch}"
+        obj_dir.mkdir(parents=True, exist_ok=True)
+        rsp_path = work_dir / f"batch_{arch}.rsp"
+        rsp_lines = [
+            "/nologo",
+            "/std:c++20",
+            "/W4",
+            "/MP",
+            "/c",
+            f'/I"{work_dir.as_posix()}"',
+            *(f'/I"{d.as_posix()}"' for d in extra_incs),
+            f'/Fo"{obj_dir.as_posix()}/"',
+            *(f'"{item["cpp"].as_posix()}"' for item in pending),
+        ]
+        rsp_path.write_text("\n".join(rsp_lines) + "\n", encoding="utf-8")
+
+        res = run_in_vs_env(arch, f'cl @"{rsp_path.as_posix()}"', work_dir)
+        missing = [
+            item for item in pending if not (obj_dir / f"{item['stem']}.obj").is_file()
+        ]
+        if res.returncode == 0 and not missing:
+            return
+
+        # Batch failed: isolate the exact failing header(s) for precise diagnostics.
+        candidates = missing if missing else pending
+        iso_dir = work_dir / f"iso_{arch}"
+        iso_dir.mkdir(parents=True, exist_ok=True)
+        inc_flags = " ".join(
+            [f'/I"{work_dir.as_posix()}"', *(f'/I"{d.as_posix()}"' for d in extra_incs)]
+        )
+        for item in candidates:
+            iso_obj = iso_dir / f"{item['stem']}_{arch}.obj"
+            iso_cmd = (
+                f'cl /nologo /std:c++20 /W4 /c {inc_flags} '
+                f'"{item["cpp"].as_posix()}" /Fo:"{iso_obj.as_posix()}"'
+            )
+            iso_res = run_in_vs_env(arch, iso_cmd, iso_dir)
+            if iso_res.returncode != 0 or not iso_obj.is_file():
+                raise RuntimeError(
+                    f"MSVC {arch} compile-check failed for {item['header'].name}:\n"
+                    f"{iso_res.stdout}\n{iso_res.stderr}"
+                )
+
+        raise RuntimeError(
+            f"MSVC {arch} batched compile-check failed (rc={res.returncode}):\n"
+            f"{res.stdout}\n{res.stderr}"
+        )
+
+    if len(archs) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(archs)) as pool:
+            futs = [pool.submit(_run_arch_batch, arch) for arch in archs]
+            for fut in futs:
+                fut.result()
+    else:
+        for arch in archs:
+            _run_arch_batch(arch)
+
+    if cache_dir is not None:
+        for item in pending:
+            if item["cache_file"] is not None:
+                _write_cache_json(
+                    item["cache_file"],
+                    {"status": "passed", "header": item["header"].as_posix(), "archs": list(archs)},
+                )
+
+    return {
+        "total_headers": len(header_specs),
+        "compiled_headers": len(pending),
+        "cache_hits": cache_hits,
+        "batched": True,
+        "archs": list(archs),
+    }
+
+
 def _expand_source_args(raw_paths: list[Path], all_bfbc2: bool) -> list[Path]:
     paths: list[Path] = []
     if all_bfbc2:
@@ -1193,6 +1574,18 @@ def main(argv: list[str] | None = None) -> int:
         help="Explicit path to clang++/clang/clang-cl.",
     )
     parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        help="Optional directory for SHA-256 content-hashed incremental classification cache.",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Max parallel workers for multi-header classification (default: CPU count).",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Print the full JSON report to stdout.",
@@ -1208,6 +1601,8 @@ def main(argv: list[str] | None = None) -> int:
         include_dirs=args.include_dir,
         use_clang=not args.no_clang,
         clang_path=args.clang,
+        cache_dir=args.cache_dir,
+        workers=args.workers,
     )
 
     if args.out is not None:

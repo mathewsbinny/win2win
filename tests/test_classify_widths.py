@@ -288,6 +288,91 @@ std::uint32_t __cdecl demo_resolve(void* host_ptr, std::uint32_t guest_va, doubl
                         msg=f"Generated layout_asserts.hpp failed under {triple}:\n{stderr}",
                     )
 
+    def test_incremental_cache_dir_hit_and_invalidation(self) -> None:
+        """--cache-dir caches unchanged headers by SHA-256 and invalidates on edits."""
+        with tempfile.TemporaryDirectory(prefix="w2w_classify_cache_") as tmp:
+            tmp_dir = Path(tmp)
+            cache_dir = tmp_dir / "cache"
+            hdr = tmp_dir / "cached_sample.hpp"
+            hdr.write_text(
+                "#pragma once\n#include <cstdint>\nstruct SampleA { std::uint32_t count; };\n",
+                encoding="utf-8",
+            )
+
+            r1 = classify_widths.classify_files([hdr], use_clang=False, cache_dir=cache_dir)
+            cache_files = list(cache_dir.glob("classify_*.json"))
+            self.assertEqual(len(cache_files), 1)
+
+            r2 = classify_widths.classify_files([hdr], use_clang=False, cache_dir=cache_dir)
+            self.assertEqual(r1, r2)
+
+            # Mutate the header -> SHA-256 changes -> cache invalidates cleanly.
+            hdr.write_text(
+                "#pragma once\n#include <cstdint>\nstruct SampleA { std::uint32_t count; void* ptr; };\n",
+                encoding="utf-8",
+            )
+            r3 = classify_widths.classify_files([hdr], use_clang=False, cache_dir=cache_dir)
+            self.assertEqual(r3["summary"]["field_counts"]["host_pointer"], 1)
+            self.assertEqual(len(list(cache_dir.glob("classify_*.json"))), 2)
+
+    def test_batch_compile_check_headers_and_failure_isolation(self) -> None:
+        """Batched MSVC dual-arch compile check passes valid headers and isolates failures."""
+        try:
+            classify_widths.find_vcvars("x86")
+            classify_widths.find_vcvars("x64")
+        except FileNotFoundError:
+            self.skipTest("MSVC vcvars32/vcvars64 not available in this environment")
+
+        with tempfile.TemporaryDirectory(prefix="w2w_batch_chk_") as tmp:
+            tmp_dir = Path(tmp)
+            cache_dir = tmp_dir / "cache"
+            h_good = tmp_dir / "good_mod.hpp"
+            h_good.write_text(
+                "#pragma once\n#include <cstdint>\nstruct GoodWire { std::uint32_t a; std::uint32_t b; };\n",
+                encoding="utf-8",
+            )
+            h_good2 = tmp_dir / "good_mod2.hpp"
+            h_good2.write_text(
+                "#pragma once\n#include <cstdint>\nstruct GoodHost { void* p; std::uint32_t n; };\n",
+                encoding="utf-8",
+            )
+
+            rep = classify_widths.classify_files([h_good, h_good2], use_clang=False)
+            specs = [
+                (
+                    Path(frep["source"]),
+                    classify_widths.render_layout_asserts_header(
+                        {"schema": rep["schema"], "files": [frep]}
+                    ),
+                )
+                for frep in rep["files"]
+            ]
+
+            res1 = classify_widths.batch_compile_check_headers(
+                specs, tmp_dir / "run1", cache_dir=cache_dir
+            )
+            self.assertEqual(res1["compiled_headers"], 2)
+            self.assertEqual(res1["cache_hits"], 0)
+
+            res2 = classify_widths.batch_compile_check_headers(
+                specs, tmp_dir / "run2", cache_dir=cache_dir
+            )
+            self.assertEqual(res2["compiled_headers"], 0)
+            self.assertEqual(res2["cache_hits"], 2)
+
+            # Now include a broken header and verify per-file isolation reports its exact filename.
+            h_bad = tmp_dir / "broken_mod.hpp"
+            h_bad.write_text(
+                "#pragma once\n#include <cstdint>\nstruct BadWire { std::uint32_t a; };\n",
+                encoding="utf-8",
+            )
+            bad_asserts = 'static_assert(sizeof(::BadWire) == 999, "intentional mismatch");\n'
+            with self.assertRaises(RuntimeError) as ctx:
+                classify_widths.batch_compile_check_headers(
+                    [*specs, (h_bad, bad_asserts)], tmp_dir / "run_bad"
+                )
+            self.assertIn("broken_mod.hpp", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
