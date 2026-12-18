@@ -16,7 +16,11 @@ Win2Win is available under a **dual-licensing model**:
 
 ## Requesting a Commercial License
 
-To inquire about commercial or enterprise licensing, please open a licensing inquiry via GitHub (`https://github.com/mathewsbinny/win2win`) or contact the copyright holder directly (`@mathewsbinny`).
+To inquire about commercial or enterprise licensing, please contact the copyright holder directly:
+
+- **Email:** mathewsb.00@gmail.com
+- **LinkedIn:** https://www.linkedin.com/in/mathewsbinny/
+- **GitHub:** https://github.com/mathewsbinny/win2win
 
 ## Contributor Licensing Note
 
