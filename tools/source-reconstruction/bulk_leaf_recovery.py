@@ -319,7 +319,7 @@ THIS_BASE_VA = 0x30000000
 CHAIN_HOST_BASE_VA = 0x30008000
 CHAIN_HOST2_BASE_VA = 0x30010000
 CHAIN_MUT_HOST_BASE_VA = 0x30018000
-MUT_BASE_VA = 0x30020000
+MUT_BASE_VA = 0x30100000
 EMU_RESERVED_LO = 0x20000000
 EMU_RESERVED_HI = 0x32000000
 PADDING_FIRST_BYTES: frozenset[int] = frozenset({0xCC, 0x90, 0x00})
@@ -4638,6 +4638,17 @@ _CFG_ALLOWED_OPS: frozenset[str] = (
             "xchg",
             "xadd",
             "cmpxchg",
+            "rep movsd",
+            "rep movsw",
+            "rep movsb",
+            "movsw",
+            "movsb",
+            "rep stosd",
+            "rep stosw",
+            "rep stosb",
+            "stosd",
+            "stosw",
+            "stosb",
             "lock xadd",
             "lock cmpxchg",
             "lock inc",
@@ -5085,12 +5096,15 @@ def _backedges_safe_to_terminate(
     backedges: list[tuple[int, int]],
     entry_regs: dict[int, dict[str, tuple[Any, ...]]],
     scalar_args: set[int],
-) -> tuple[bool, bool]:
+    range_cmp_pairs: list[tuple[int, int]] | None = None,
+) -> tuple[bool, bool, list[tuple[int, int, int]]]:
     """Verify every backedge loop has a statically bounded termination condition.
 
-    Returns `(ok, needs_zero_sentinel)`.
+    Returns `(ok, needs_zero_sentinel, verified_ranges)` where `verified_ranges` is a list
+    of `(begin_aidx, end_aidx, stride)` tuples for 2-pointer-range loops.
     """
     needs_zero_sentinel = False
+    verified_ranges: list[tuple[int, int, int]] = []
     for hdr, tail in backedges:
         tail_ins = insns[tail]
         body = insns[hdr : tail + 1]
@@ -5103,7 +5117,7 @@ def _backedges_safe_to_terminate(
                 for ins in body
             )
             if not has_exit:
-                return False, False
+                return False, False, []
 
         # Check 1: Bit-shift loop (shr/sar/shl by imm >= 1 on a scalar reg in body)
         has_shift_term = False
@@ -5117,7 +5131,8 @@ def _backedges_safe_to_terminate(
 
         # Check 2: Counted loop — find a register stepped by dec/inc/add imm/sub imm in body
         stepped_regs: set[str] = set()
-        pos_stepped_ptrs: set[str] = set()
+        pos_stepped_ptrs: dict[str, int] = {}
+        neg_stepped_ptrs: set[str] = set()
         for ins in body:
             m = ins.mnemonic
             ops = ins.operands
@@ -5125,20 +5140,58 @@ def _backedges_safe_to_terminate(
                 rn = _CFG_REG_INFO[ops[0].reg][0]
                 stepped_regs.add(rn)
                 if m == "inc":
-                    pos_stepped_ptrs.add(rn)
+                    pos_stepped_ptrs[rn] = pos_stepped_ptrs.get(rn, 0) + 1
+                else:
+                    neg_stepped_ptrs.add(rn)
             elif m in ("add", "sub") and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg in _CFG_REG_INFO and ops[1].type == X86_OP_IMM and ops[1].imm != 0:
                 rn = _CFG_REG_INFO[ops[0].reg][0]
                 stepped_regs.add(rn)
-                if (m == "add" and 0 < ops[1].imm <= 64) or (m == "sub" and -64 <= ops[1].imm < 0):
-                    pos_stepped_ptrs.add(rn)
+                delta = ops[1].imm if m == "add" else -ops[1].imm
+                if 0 < delta <= 256:
+                    pos_stepped_ptrs[rn] = pos_stepped_ptrs.get(rn, 0) + delta
+                elif delta < 0:
+                    neg_stepped_ptrs.add(rn)
             elif m == "lea" and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[0].reg in _CFG_REG_INFO and ops[1].type == X86_OP_MEM:
-                if ops[1].mem.base == ops[0].reg and ops[1].mem.index == X86_REG_INVALID and 0 < ops[1].mem.disp <= 64:
+                if ops[1].mem.base == ops[0].reg and ops[1].mem.index == X86_REG_INVALID and ops[1].mem.disp != 0:
                     rn = _CFG_REG_INFO[ops[0].reg][0]
                     stepped_regs.add(rn)
-                    pos_stepped_ptrs.add(rn)
+                    if 0 < ops[1].mem.disp <= 256:
+                        pos_stepped_ptrs[rn] = pos_stepped_ptrs.get(rn, 0) + ops[1].mem.disp
+                    elif ops[1].mem.disp < 0:
+                        neg_stepped_ptrs.add(rn)
 
         if not stepped_regs:
-            return False, False
+            return False, False, []
+
+        # Check 2a: 2-pointer-range loop (`for (p = begin; p != end; p += stride)`) — run BEFORE scalar counted loop
+        # so pointer-range loops always record their exact stride (range_bytes = stride * 3).
+        hdr_regs = entry_regs.get(hdr, {})
+        if pos_stepped_ptrs and range_cmp_pairs:
+            has_neg_ptr = any(
+                hdr_regs.get(nr, ("",))[0] in ("this_dyn", "arg_dyn", "chain_dyn", "arg_chain_dyn")
+                for nr in neg_stepped_ptrs
+            )
+            if not has_neg_ptr:
+                range_matched = False
+                for pr, stride in pos_stepped_ptrs.items():
+                    if not (1 <= stride <= 256):
+                        continue
+                    pr_prov = hdr_regs.get(pr, ("",))
+                    if pr_prov[0] in ("arg", "arg_dyn"):
+                        a_beg = pr_prov[1]
+                        for c_a, c_b in range_cmp_pairs:
+                            if c_a == a_beg and c_b != a_beg:
+                                verified_ranges.append((a_beg, c_b, stride))
+                                range_matched = True
+                                break
+                            if c_b == a_beg and c_a != a_beg:
+                                verified_ranges.append((a_beg, c_a, stride))
+                                range_matched = True
+                                break
+                    if range_matched:
+                        break
+                if range_matched:
+                    continue
 
         # Scan pre-loop instructions [0..hdr) to see which registers were initialized from a small const (<=64), arg, or base+small_const
         small_init_regs: set[str] = set()
@@ -5218,7 +5271,7 @@ def _backedges_safe_to_terminate(
         if loop_ok:
             continue
 
-        # Check 3: Null-terminated forward-scanning loop (`strlen`/`wcslen`/zero-terminated array)
+        # Check 4: Null-terminated forward-scanning loop (`strlen`/`wcslen`/zero-terminated array)
         # Requires a positively-stepped pointer (stride 1/2/4) AND a zero check (`test r, r` / `cmp r, 0` / `cmp [ptr], 0`)
         # feeding `jne` back to `hdr` (or `je` exiting the loop).
         if pos_stepped_ptrs and flag_ins is not None and tail_ins.mnemonic in ("jne", "jnz"):
@@ -5230,13 +5283,12 @@ def _backedges_safe_to_terminate(
             )
             if is_zero_check:
                 # Verify that the zero-checked value was read from a positively-stepped pointer
-                hdr_regs = entry_regs.get(hdr, {})
                 if any(hdr_regs.get(pr, ("",))[0] in ("this_dyn", "arg_dyn", "chain_dyn", "arg_chain_dyn") for pr in pos_stepped_ptrs):
                     needs_zero_sentinel = True
                     continue
 
-        return False, False
-    return True, needs_zero_sentinel
+        return False, False, []
+    return True, needs_zero_sentinel, verified_ranges
 
 
 def _match_leaf_cfg(
@@ -5298,23 +5350,34 @@ def _match_leaf_cfg(
     entry_regs: dict[int, dict[str, tuple[Any, ...]]] = {0: dict(init_regs)}
     entry_eax_w: dict[int, int] = {0: 0}
     entry_fpu_d: dict[int, int] = {0: 0}
+    entry_imm_ecx: dict[int, int | None] = {0: None}
     entry_stack: dict[int, dict[int, tuple[Any, ...]]] = {0: {}}
 
     ptr_args: set[int] = set()
     scalar_args: set[int] = set()
     bounded_args: set[int] = set()
+    div_args: set[int] = set()
     chain_ptrs: set[int] = set()
+    chain2_ptrs: set[tuple[int, int]] = set()
     arg_chain_ptrs: dict[int, set[int]] = {}
+    arg_chain2_ptrs: dict[int, set[tuple[int, int]]] = {}
     arg_field_reads_all: dict[int, set[int]] = {}
+    chain_field_reads_all: set[int] = set()
+    arg_chain_field_reads_all: dict[int, set[int]] = {}
+    range_cmp_pairs: list[tuple[int, int]] = []
     reads_this_non_chain = False
     uses_this_dyn = False
+    uses_chain_dyn = False
     writes_this = False
     writes_arg_ptrs: set[int] = set()
+    writes_arg_chains: set[int] = set()
     writes_chain = False
     writes_globals = False
     written_words_this: set[int] = set()
     written_words_arg: dict[int, set[int]] = {}
+    written_words_arg_chain: dict[int, set[int]] = {}
     written_words_chain: set[int] = set()
+    min_this_off = 0
     written_global_indices: set[int] = set()
     written_arg_slots: set[int] = set()
     written_local_slots: set[int] = set()
@@ -5348,7 +5411,13 @@ def _match_leaf_cfg(
             return ("this_dyn",)
         if p1[0] in ("arg", "arg_dyn") and p2[0] in ("arg", "arg_dyn") and p1[1] == p2[1]:
             return ("arg_dyn", p1[1])
+        if p1[0] in ("chain", "chain_dyn") and p2[0] in ("chain", "chain_dyn") and p1[1] == p2[1]:
+            return ("chain_dyn", p1[1])
+        if p1[0] in ("arg_chain", "arg_chain_dyn") and p2[0] in ("arg_chain", "arg_chain_dyn") and p1[1] == p2[1] and p1[2] == p2[2]:
+            return ("arg_chain_dyn", p1[1], p1[2])
         if p1[0] == "scalar" and p2[0] == "scalar":
+            return ("scalar",)
+        if p1[0] in ("scalar", "bounded", "bounded_const") and p2[0] in ("scalar", "bounded", "bounded_const"):
             return ("scalar",)
         if p1[0] in ("scalar", "partial_low8", "partial_low16") and p2[0] in ("scalar", "partial_low8", "partial_low16"):
             if "partial_low8" in (p1[0], p2[0]):
@@ -5357,6 +5426,7 @@ def _match_leaf_cfg(
         return ("mixed",)
 
     fpu_d = 0
+    imm_ecx: int | None = None
     df_changed = False
     df_pass = 0
     df_final_done = False
@@ -5370,11 +5440,15 @@ def _match_leaf_cfg(
             entry_regs[tgt_idx] = dict(regs)
             entry_eax_w[tgt_idx] = eax_w
             entry_fpu_d[tgt_idx] = fpu_d
+            entry_imm_ecx[tgt_idx] = imm_ecx
             entry_stack[tgt_idx] = dict(stk)
             df_changed = True
             return True
         if entry_esp[tgt_idx] != esp_d or entry_has_align[tgt_idx] != has_al or entry_fpu_d[tgt_idx] != fpu_d:
             return False
+        if entry_imm_ecx[tgt_idx] != imm_ecx and entry_imm_ecx[tgt_idx] is not None:
+            entry_imm_ecx[tgt_idx] = None
+            df_changed = True
         if entry_ebp_delta[tgt_idx] != ebp_d and entry_ebp_delta[tgt_idx] is not None:
             entry_ebp_delta[tgt_idx] = None
             df_changed = True
@@ -5409,7 +5483,7 @@ def _match_leaf_cfg(
         return global_read_map[wva], boff
 
     def _classify_mem(op: Any, esp_d: int, ebp_d: int | None, has_al: bool, regs: dict[str, tuple[Any, ...]], is_write: bool) -> dict[str, Any] | None:
-        nonlocal reads_this_non_chain, uses_this_dyn, writes_this, writes_chain, writes_globals, max_arg_idx, max_this_bytes, max_arg_bytes, max_chain_bytes
+        nonlocal reads_this_non_chain, uses_this_dyn, uses_chain_dyn, writes_this, writes_chain, writes_globals, max_arg_idx, max_this_bytes, max_arg_bytes, max_chain_bytes, min_this_off
         mem = op.mem
         base = mem.base
         index = mem.index
@@ -5460,7 +5534,7 @@ def _match_leaf_cfg(
                         written_global_indices.add(gr[0])
                         return {"kind": "global_write", "gidx": gr[0], "boff": gr[1], "sz": sz}
                     return {"kind": "global_read", "gidx": gr[0], "boff": gr[1], "sz": sz}
-            if sz in (8, 16) and (addr % 4) == 0 and not is_write:
+            if sz in (8, 16) and (addr % 4) == 0:
                 nwords = sz // 4
                 gidxs: list[int] = []
                 for k_w in range(nwords):
@@ -5470,6 +5544,11 @@ def _match_leaf_cfg(
                         break
                     gidxs.append(gr[0])
                 if len(gidxs) == nwords:
+                    if is_write:
+                        writes_globals = True
+                        for gi_w in gidxs:
+                            written_global_indices.add(gi_w)
+                        return {"kind": "global_write_vec", "gidxs": gidxs, "sz": sz}
                     return {"kind": "global_read_vec", "gidxs": gidxs, "sz": sz}
             return None
         if base == X86_REG_ESP or (base == X86_REG_EBP and ebp_d is not None):
@@ -5531,13 +5610,17 @@ def _match_leaf_cfg(
             bp = regs[bname]
             if bp[0] == "this":
                 off = bp[1] + disp
-                if off < 0 or off + sz > MAX_FIELD_OFFSET or (sz > 4 and (off % 4) != 0):
+                if off < -512 or off + sz > MAX_FIELD_OFFSET or (sz > 4 and (off % 4) != 0):
                     return None
-                max_this_bytes = max(max_this_bytes, off + sz)
+                if off < min_this_off:
+                    min_this_off = off
+                max_this_bytes = max(max_this_bytes, max(0, off + sz))
                 if is_write:
                     writes_this = True
                     for w in range(off // 4, (off + sz - 1) // 4 + 1):
                         written_words_this.add(w)
+                else:
+                    this_field_reads_all.add(off)
                 return {"kind": "this_field", "off": off, "sz": sz}
             if bp[0] == "arg":
                 aidx, boff = bp[1], bp[2]
@@ -5553,6 +5636,8 @@ def _match_leaf_cfg(
                     ws = written_words_arg.setdefault(aidx, set())
                     for w in range(off // 4, (off + sz - 1) // 4 + 1):
                         ws.add(w)
+                else:
+                    arg_field_reads_all.setdefault(aidx, set()).add(off)
                 return {"kind": "arg_field", "aidx": aidx, "off": off, "sz": sz}
             if bp[0] == "chain":
                 poff, boff = bp[1], bp[2]
@@ -5565,6 +5650,8 @@ def _match_leaf_cfg(
                     writes_chain = True
                     for w in range(off // 4, (off + sz - 1) // 4 + 1):
                         written_words_chain.add(w)
+                else:
+                    chain_field_reads_all.add(off)
                 return {"kind": "chain_field", "poff": poff, "off": off, "sz": sz}
             if bp[0] == "this_dyn":
                 if not (-256 <= disp <= MAX_FIELD_OFFSET - sz):
@@ -5591,27 +5678,80 @@ def _match_leaf_cfg(
                         ws.add(w)
                 return {"kind": "arg_dyn", "aidx": aidx, "reg": bname, "disp": disp, "sz": sz}
             if bp[0] == "arg_chain":
-                if is_write:
-                    return None
                 aidx, poff, boff = bp[1], bp[2], bp[3]
                 off = boff + disp
                 if off < 0 or off + sz > MAX_FIELD_OFFSET or (sz in (2, 4) and (off % sz) != 0) or (sz > 4 and (off % 4) != 0):
                     return None
+                if is_write:
+                    if aidx > 3:
+                        return None
+                    writes_arg_chains.add(aidx)
+                    ws = written_words_arg_chain.setdefault(aidx, set())
+                    for w in range(off // 4, (off + sz - 1) // 4 + 1):
+                        ws.add(w)
+                else:
+                    arg_chain_field_reads_all.setdefault(aidx, set()).add(off)
                 arg_chain_ptrs.setdefault(aidx, set()).add(poff)
                 max_chain_bytes = max(max_chain_bytes, off + sz)
                 return {"kind": "arg_chain_field", "aidx": aidx, "poff": poff, "off": off, "sz": sz}
-        if base in _CFG_REG_INFO and index in _CFG_REG_INFO and mem.scale in (1, 2, 4, 8) and sz in (1, 2, 4):
+            if bp[0] == "chain2":
+                if is_write:
+                    return None
+                poff1, poff2, boff = bp[1], bp[2], bp[3]
+                off = boff + disp
+                if off < 0 or off + sz > MAX_FIELD_OFFSET or (sz in (2, 4) and (off % sz) != 0) or (sz > 4 and (off % 4) != 0):
+                    return None
+                chain2_ptrs.add((poff1, poff2))
+                max_chain_bytes = max(max_chain_bytes, off + sz)
+                return {"kind": "chain2_field", "poff1": poff1, "poff2": poff2, "off": off, "sz": sz}
+            if bp[0] == "arg_chain2":
+                if is_write:
+                    return None
+                aidx, poff1, poff2, boff = bp[1], bp[2], bp[3], bp[4]
+                off = boff + disp
+                if off < 0 or off + sz > MAX_FIELD_OFFSET or (sz in (2, 4) and (off % sz) != 0) or (sz > 4 and (off % 4) != 0):
+                    return None
+                arg_chain2_ptrs.setdefault(aidx, set()).add((poff1, poff2))
+                max_chain_bytes = max(max_chain_bytes, off + sz)
+                return {"kind": "arg_chain2_field", "aidx": aidx, "poff1": poff1, "poff2": poff2, "off": off, "sz": sz}
+            if bp[0] == "chain_dyn":
+                poff = bp[1]
+                if not (-256 <= disp <= MAX_FIELD_OFFSET - sz):
+                    return None
+                uses_chain_dyn = True
+                chain_ptrs.add(poff)
+                max_chain_bytes = max(max_chain_bytes, max(512, disp + sz + 256))
+                if is_write:
+                    writes_chain = True
+                    for w in range(16):
+                        written_words_chain.add(w)
+                return {"kind": "chain_dyn", "poff": poff, "reg": bname, "disp": disp, "sz": sz}
+            if bp[0] == "arg_chain_dyn":
+                if is_write:
+                    return None
+                aidx, poff = bp[1], bp[2]
+                if not (-256 <= disp <= MAX_FIELD_OFFSET - sz):
+                    return None
+                uses_chain_dyn = True
+                arg_chain_ptrs.setdefault(aidx, set()).add(poff)
+                max_chain_bytes = max(max_chain_bytes, max(512, disp + sz + 256))
+                return {"kind": "arg_chain_dyn", "aidx": aidx, "poff": poff, "reg": bname, "disp": disp, "sz": sz}
+        if base in _CFG_REG_INFO and index in _CFG_REG_INFO and mem.scale in (1, 2, 4, 8) and sz in (1, 2, 4, 8, 16):
             bname = _CFG_REG_INFO[base][0]
             inm = _CFG_REG_INFO[index][0]
             bp = regs[bname]
             ip = regs[inm]
-            if (ip[0] == "arg" and ip[2] == 0) or (has_backedge and ip[0] == "scalar"):
-                iaidx = ip[1] if ip[0] == "arg" else -1
+            if mem.scale == 1 and bp[0] in ("scalar", "arg", "bounded", "bounded_const") and ip[0] in ("this", "arg", "chain", "arg_chain", "chain2") and (bp[0] != "arg" or ip[0] != "arg"):
+                bname, inm = inm, bname
+                bp, ip = ip, bp
+            if (ip[0] == "arg" and ip[2] == 0) or ip[0] in ("bounded", "bounded_const") or (has_backedge and ip[0] == "scalar"):
+                iaidx = ip[1] if ip[0] in ("arg", "bounded") else -1
                 stride = mem.scale
-                max_k = 3 if iaidx >= 0 else 63
+                max_k = 3 if ip[0] == "arg" else (ip[2] if ip[0] == "bounded" else (ip[1] if ip[0] == "bounded_const" else 63))
+                mask3_flag = (ip[0] == "arg")
                 if bp[0] == "this":
                     off = bp[1] + disp
-                    if 0 <= off and off + max_k * stride + sz <= MAX_FIELD_OFFSET and (sz == 1 or (stride % sz == 0 and off % sz == 0)):
+                    if 0 <= off and off + max_k * stride + sz <= MAX_FIELD_OFFSET and (sz == 1 or (stride % min(sz, 4) == 0 and off % min(sz, 4) == 0)):
                         uses_this_dyn = True
                         if iaidx >= 0:
                             scalar_args.add(iaidx)
@@ -5623,11 +5763,11 @@ def _match_leaf_cfg(
                                 bo = off + k * stride
                                 for w in range(bo // 4, (bo + sz - 1) // 4 + 1):
                                     written_words_this.add(w)
-                        return {"kind": "this_idx", "off": off, "idx_reg": inm, "scale": stride, "sz": sz, "mask3": iaidx >= 0}
+                        return {"kind": "this_idx", "off": off, "idx_reg": inm, "scale": stride, "sz": sz, "mask3": mask3_flag}
                 elif bp[0] == "arg":
                     aidx, boff = bp[1], bp[2]
                     off = boff + disp
-                    if 0 <= off and off + max_k * stride + sz <= MAX_FIELD_OFFSET and (sz == 1 or (stride % sz == 0 and off % sz == 0)):
+                    if 0 <= off and off + max_k * stride + sz <= MAX_FIELD_OFFSET and (sz == 1 or (stride % min(sz, 4) == 0 and off % min(sz, 4) == 0)):
                         if iaidx >= 0:
                             scalar_args.add(iaidx)
                             bounded_args.add(iaidx)
@@ -5642,16 +5782,43 @@ def _match_leaf_cfg(
                                 bo = off + k * stride
                                 for w in range(bo // 4, (bo + sz - 1) // 4 + 1):
                                     ws.add(w)
-                        return {"kind": "arg_idx", "aidx": aidx, "off": off, "idx_reg": inm, "scale": stride, "sz": sz, "mask3": iaidx >= 0}
-                elif bp[0] == "chain" and not is_write and iaidx >= 0:
+                        return {"kind": "arg_idx", "aidx": aidx, "off": off, "idx_reg": inm, "scale": stride, "sz": sz, "mask3": mask3_flag}
+                elif bp[0] == "chain" and (iaidx >= 0 or ip[0] == "bounded_const" or (has_backedge and not is_write)):
                     poff, boff = bp[1], bp[2]
                     off = boff + disp
-                    if 0 <= off and off + 3 * stride + sz <= MAX_FIELD_OFFSET and (sz == 1 or (stride % sz == 0 and off % sz == 0)):
-                        scalar_args.add(iaidx)
-                        bounded_args.add(iaidx)
+                    if 0 <= off and off + max_k * stride + sz <= MAX_FIELD_OFFSET and (sz == 1 or (stride % min(sz, 4) == 0 and off % min(sz, 4) == 0)):
+                        if iaidx >= 0:
+                            scalar_args.add(iaidx)
+                            bounded_args.add(iaidx)
                         chain_ptrs.add(poff)
-                        max_chain_bytes = max(max_chain_bytes, off + 3 * stride + sz)
-                        return {"kind": "chain_idx", "poff": poff, "off": off, "idx_reg": inm, "scale": stride, "sz": sz}
+                        max_chain_bytes = max(max_chain_bytes, off + max_k * stride + sz)
+                        if is_write:
+                            writes_chain = True
+                            for k in range(min(16, max_k + 1)):
+                                bo = off + k * stride
+                                for w in range(bo // 4, (bo + sz - 1) // 4 + 1):
+                                    written_words_chain.add(w)
+                        return {"kind": "chain_idx", "poff": poff, "off": off, "idx_reg": inm, "scale": stride, "sz": sz, "mask3": mask3_flag}
+                elif bp[0] == "arg_chain" and not is_write and (iaidx >= 0 or ip[0] == "bounded_const" or has_backedge):
+                    aidx, poff, boff = bp[1], bp[2], bp[3]
+                    off = boff + disp
+                    if 0 <= off and off + max_k * stride + sz <= MAX_FIELD_OFFSET and (sz == 1 or (stride % min(sz, 4) == 0 and off % min(sz, 4) == 0)):
+                        if iaidx >= 0:
+                            scalar_args.add(iaidx)
+                            bounded_args.add(iaidx)
+                        arg_chain_ptrs.setdefault(aidx, set()).add(poff)
+                        max_chain_bytes = max(max_chain_bytes, off + max_k * stride + sz)
+                        return {"kind": "arg_chain_idx", "aidx": aidx, "poff": poff, "off": off, "idx_reg": inm, "scale": stride, "sz": sz, "mask3": mask3_flag}
+                elif bp[0] == "chain2" and not is_write and (iaidx >= 0 or ip[0] == "bounded_const" or has_backedge):
+                    poff1, poff2, boff = bp[1], bp[2], bp[3]
+                    off = boff + disp
+                    if 0 <= off and off + max_k * stride + sz <= MAX_FIELD_OFFSET and (sz == 1 or (stride % min(sz, 4) == 0 and off % min(sz, 4) == 0)):
+                        if iaidx >= 0:
+                            scalar_args.add(iaidx)
+                            bounded_args.add(iaidx)
+                        chain2_ptrs.add((poff1, poff2))
+                        max_chain_bytes = max(max_chain_bytes, off + max_k * stride + sz)
+                        return {"kind": "chain2_idx", "poff1": poff1, "poff2": poff2, "off": off, "idx_reg": inm, "scale": stride, "sz": sz, "mask3": mask3_flag}
         return None
 
     def _op_read(op: Any, esp_d: int, ebp_d: int | None, has_al: bool, regs: dict[str, tuple[Any, ...]], allow_ptr: bool = False) -> tuple[dict[str, Any] | None, tuple[Any, ...]]:
@@ -5674,13 +5841,17 @@ def _match_leaf_cfg(
                 if sz == 4:
                     return None, rp
                 return {"kind": "reg", "reg": rn, "sz": sz, "boff": boff}, ("scalar",)
-            if rp[0] in ("this", "this_dyn", "arg", "arg_dyn", "chain", "arg_chain") and not allow_ptr:
+            if rp[0] in ("this", "this_dyn", "arg", "arg_dyn", "chain", "chain_dyn", "arg_chain", "arg_chain_dyn", "chain2", "arg_chain2") and not allow_ptr:
                 if rp[0] == "arg" and rp[2] == 0:
                     scalar_args.add(rp[1])
                 elif rp[0] == "chain" and rp[2] == 0:
                     pass  # 32-bit field loaded from `this` used as scalar value
                 elif rp[0] == "arg_chain" and rp[3] == 0:
                     pass  # 32-bit field loaded from `arg` used as scalar value
+                elif rp[0] == "chain2" and rp[3] == 0:
+                    pass  # 32-bit field loaded from `chain` used as scalar value
+                elif rp[0] == "arg_chain2" and rp[4] == 0:
+                    pass  # 32-bit field loaded from `arg_chain` used as scalar value
                 else:
                     return None, rp
             return {"kind": "reg", "reg": rn, "sz": sz, "boff": boff}, rp
@@ -5701,6 +5872,16 @@ def _match_leaf_cfg(
                 arg_field_reads_all.setdefault(mc["aidx"], set()).add(mc["off"])
                 if mc["sz"] == 4 and (mc["off"] % 4) == 0:
                     return mc, ("arg_chain", mc["aidx"], mc["off"], 0)
+                return mc, ("scalar",)
+            if mc["kind"] == "chain_field":
+                chain_field_reads_all.add(mc["off"])
+                if mc["sz"] == 4 and (mc["off"] % 4) == 0:
+                    return mc, ("chain2", mc["poff"], mc["off"], 0)
+                return mc, ("scalar",)
+            if mc["kind"] == "arg_chain_field":
+                arg_chain_field_reads_all.setdefault(mc["aidx"], set()).add(mc["off"])
+                if mc["sz"] == 4 and (mc["off"] % 4) == 0:
+                    return mc, ("arg_chain2", mc["aidx"], mc["poff"], mc["off"], 0)
                 return mc, ("scalar",)
             if mc["kind"] == "local":
                 return mc, entry_stack_cur.get(mc["slot"], ("scalar",))
@@ -5740,11 +5921,17 @@ def _match_leaf_cfg(
         regs = dict(entry_regs[idx])
         eax_w = entry_eax_w[idx]
         fpu_d = entry_fpu_d[idx]
+        imm_ecx = entry_imm_ecx[idx]
         entry_stack_cur = dict(entry_stack[idx])
         stk = entry_stack_cur
 
         if ins.address in jump_targets:
             ir_ops.append({"op": "label", "addr": hex32(ins.address)})
+
+        # Invalidate tracked constant ECX if this instruction modifies ECX (except mov/xor/rep which update it explicitly)
+        if m not in ("mov", "xor", "nop", "cmp", "test", "jmp", "push", "ret") and m not in _CFG_JCC_SET and m not in _CFG_SSE_OPS and m not in _CFG_FPU_OPS and not m.startswith("rep ") and m not in ("movsw", "movsb", "stosd", "stosw", "stosb"):
+            if ins.operands and ins.operands[0].type == X86_OP_REG and ins.operands[0].reg in (X86_REG_ECX, X86_REG_CX, X86_REG_CL, X86_REG_CH):
+                imm_ecx = None
 
         if m == "nop":
             if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
@@ -5773,7 +5960,16 @@ def _match_leaf_cfg(
             elif ap[0] == "chain" and ap[1] in chain_ptrs:
                 ret_kinds.add("void")
                 ir_ops.append({"op": "ret", "kind": "void"})
-            elif ap[0] in ("scalar", "partial_low8", "partial_low16", "chain", "arg_chain") or (ap[0] == "arg" and ap[1] not in ptr_args):
+            elif ap[0] == "chain2" and (ap[1], ap[2]) in chain2_ptrs:
+                ret_kinds.add("void")
+                ir_ops.append({"op": "ret", "kind": "void"})
+            elif ap[0] == "arg_chain" and ap[2] in arg_chain_ptrs.get(ap[1], set()):
+                ret_kinds.add("void")
+                ir_ops.append({"op": "ret", "kind": "void"})
+            elif ap[0] == "arg_chain2" and (ap[2], ap[3]) in arg_chain2_ptrs.get(ap[1], set()):
+                ret_kinds.add("void")
+                ir_ops.append({"op": "ret", "kind": "void"})
+            elif ap[0] in ("scalar", "bounded", "bounded_const", "partial_low8", "partial_low16", "chain", "arg_chain", "chain2", "arg_chain2") or (ap[0] == "arg" and ap[1] not in ptr_args):
                 if ap[0] == "arg":
                     scalar_args.add(ap[1])
                 if ap[0] == "partial_low8":
@@ -5784,7 +5980,7 @@ def _match_leaf_cfg(
                     rk = "u8" if eax_w == 1 else ("u16" if eax_w == 2 else "u32")
                 ret_kinds.add(rk)
                 ir_ops.append({"op": "ret", "kind": rk})
-            elif ap[0] in ("this_dyn", "arg_dyn", "mixed", "saved") or (ap[0] == "arg" and ap[1] in ptr_args):
+            elif ap[0] in ("this_dyn", "arg_dyn", "chain_dyn", "arg_chain_dyn", "mixed", "saved") or (ap[0] == "arg" and ap[1] in ptr_args):
                 ret_kinds.add("void_mut_only")
                 ir_ops.append({"op": "ret", "kind": "void"})
             else:
@@ -5941,13 +6137,45 @@ def _match_leaf_cfg(
                     if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
                         return None
                     continue
+                if bp[0] in ("chain", "chain_dyn"):
+                    regs[dst_r] = ("chain_dyn", bp[1]) if (bp[0] == "chain_dyn" or has_backedge) else ("chain", bp[1], bp[2] + mem.disp)
+                    if dst_r == "eax":
+                        eax_w = 4
+                    ir_ops.append({"op": "lea_scalar", "dst": dst_r, "base": bn, "index": "", "scale": 1, "disp": mem.disp & 0xFFFFFFFF})
+                    if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
+                        return None
+                    continue
+                if bp[0] in ("arg_chain", "arg_chain_dyn"):
+                    regs[dst_r] = ("arg_chain_dyn", bp[1], bp[2]) if (bp[0] == "arg_chain_dyn" or has_backedge) else ("arg_chain", bp[1], bp[2], bp[3] + mem.disp)
+                    if dst_r == "eax":
+                        eax_w = 4
+                    ir_ops.append({"op": "lea_scalar", "dst": dst_r, "base": bn, "index": "", "scale": 1, "disp": mem.disp & 0xFFFFFFFF})
+                    if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
+                        return None
+                    continue
+                if bp[0] == "chain2":
+                    regs[dst_r] = ("chain2", bp[1], bp[2], bp[3] + mem.disp)
+                    if dst_r == "eax":
+                        eax_w = 4
+                    ir_ops.append({"op": "lea_scalar", "dst": dst_r, "base": bn, "index": "", "scale": 1, "disp": mem.disp & 0xFFFFFFFF})
+                    if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
+                        return None
+                    continue
+                if bp[0] == "arg_chain2":
+                    regs[dst_r] = ("arg_chain2", bp[1], bp[2], bp[3], bp[4] + mem.disp)
+                    if dst_r == "eax":
+                        eax_w = 4
+                    ir_ops.append({"op": "lea_scalar", "dst": dst_r, "base": bn, "index": "", "scale": 1, "disp": mem.disp & 0xFFFFFFFF})
+                    if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
+                        return None
+                    continue
             # Indexed pointer arithmetic: `lea reg, [this/arg + index*scale + disp]`
             if mem.base in _CFG_REG_INFO and mem.index in _CFG_REG_INFO:
                 bn = _CFG_REG_INFO[mem.base][0]
                 inm = _CFG_REG_INFO[mem.index][0]
                 bp = regs[bn]
                 ip = regs[inm]
-                if bp[0] in ("this", "this_dyn", "arg", "arg_dyn") and (ip[0] == "scalar" or (ip[0] == "arg" and ip[2] == 0)):
+                if bp[0] in ("this", "this_dyn", "arg", "arg_dyn") and (ip[0] == "scalar" or (ip[0] == "arg" and ip[2] == 0)) and not (bp[0] == "arg" and ip[0] == "arg" and bp[1] == ip[1]):
                     if ip[0] == "arg":
                         scalar_args.add(ip[1])
                         bounded_args.add(ip[1])
@@ -5984,7 +6212,16 @@ def _match_leaf_cfg(
                 if ip[0] == "arg":
                     scalar_args.add(ip[1])
                 i_name = inm
-            regs[dst_r] = ("scalar",)
+            new_lea_p: tuple[Any, ...] = ("scalar",)
+            if b_name and i_name and regs[b_name][0] == "arg" and regs[i_name][0] == "arg" and regs[b_name][1] == regs[i_name][1] and regs[b_name][2] == 0 and regs[i_name][2] == 0 and 0 <= mem.disp <= 64:
+                new_lea_p = ("bounded", regs[b_name][1], 3 * (1 + mem.scale) + mem.disp)
+            elif not b_name and i_name and regs[i_name][0] == "arg" and regs[i_name][2] == 0 and 0 <= mem.disp <= 64:
+                new_lea_p = ("bounded", regs[i_name][1], 3 * mem.scale + mem.disp)
+            elif b_name and i_name and regs[b_name][0] == "bounded" and regs[i_name][0] == "bounded" and regs[b_name][1] == regs[i_name][1] and 0 <= mem.disp <= 64:
+                mv = regs[b_name][2] + regs[i_name][2] * mem.scale + mem.disp
+                if mv <= 256:
+                    new_lea_p = ("bounded", regs[b_name][1], mv)
+            regs[dst_r] = new_lea_p
             if dst_r == "eax":
                 eax_w = 4
             ir_ops.append({"op": "lea_scalar", "dst": dst_r, "base": b_name, "index": i_name, "scale": mem.scale, "disp": mem.disp & 0xFFFFFFFF})
@@ -6002,10 +6239,10 @@ def _match_leaf_cfg(
                 elif regs[dst_r][0] == "scalar":
                     regs[dst_r] = ("scalar",)
                 else:
-                    if dst_r == "eax" and regs["eax"][0] in ("this", "arg", "chain", "arg_chain"):
-                        if dst_sz == 1 and regs["eax"][0] in ("this", "arg"):
+                    if dst_r == "eax" and regs["eax"][0] in ("this", "arg", "chain", "arg_chain", "chain2", "arg_chain2"):
+                        if dst_sz == 1 and (regs["eax"][0] == "this" or (regs["eax"][0] == "arg" and regs["eax"][1] in ptr_args)):
                             eax_had_ptr = True
-                        else:
+                        elif regs["eax"][0] != "arg":
                             eax_ptr_dirty = True
                     regs[dst_r] = ("partial_low8",) if dst_sz == 1 else ("partial_low16",)
                 if dst_r == "eax":
@@ -6013,6 +6250,8 @@ def _match_leaf_cfg(
             else:
                 if dst_r == "eax":
                     eax_w = 4
+                if dst_r == "ecx":
+                    imm_ecx = 0
                 regs[dst_r] = ("scalar",)
             ir_ops.append({"op": "xor_zero", "reg": dst_r, "sz": dst_sz, "boff": dst_boff})
             if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
@@ -6038,7 +6277,9 @@ def _match_leaf_cfg(
                 this_field_reads_all.add(src_ir["off"])
             if ops[0].type == X86_OP_REG and ops[0].reg in _CFG_REG_INFO:
                 dst_r, dst_sz, dst_boff = _CFG_REG_INFO[ops[0].reg]
-                if m == "mov" and dst_sz == 4 and src_p[0] in ("this", "this_dyn", "arg", "arg_dyn", "chain", "arg_chain"):
+                if dst_r == "ecx":
+                    imm_ecx = (ops[1].imm & 0xFFFFFFFF) if (m == "mov" and dst_sz == 4 and ops[1].type == X86_OP_IMM) else None
+                if m == "mov" and dst_sz == 4 and src_p[0] in ("this", "this_dyn", "arg", "arg_dyn", "chain", "chain_dyn", "arg_chain", "arg_chain_dyn", "chain2", "arg_chain2", "bounded", "bounded_const"):
                     regs[dst_r] = src_p
                     if dst_r == "eax":
                         eax_w = 4
@@ -6054,11 +6295,11 @@ def _match_leaf_cfg(
                             if regs[dst_r][0] not in ("scalar", "partial_low16"):
                                 return None
                             new_p = ("partial_low16",) if regs[dst_r][0] == "partial_low16" else ("scalar",)
-                        elif regs[dst_r][0] in ("uninit", "saved", "this", "arg", "chain", "arg_chain", "mixed", "partial_low8", "partial_low16"):
-                            if dst_r == "eax" and regs["eax"][0] in ("this", "arg", "chain", "arg_chain"):
-                                if dst_sz == 1 and regs["eax"][0] in ("this", "arg"):
+                        elif regs[dst_r][0] in ("uninit", "saved", "this", "arg", "chain", "arg_chain", "chain2", "arg_chain2", "mixed", "partial_low8", "partial_low16"):
+                            if dst_r == "eax" and regs["eax"][0] in ("this", "arg", "chain", "arg_chain", "chain2", "arg_chain2"):
+                                if dst_sz == 1 and (regs["eax"][0] == "this" or (regs["eax"][0] == "arg" and regs["eax"][1] in ptr_args)):
                                     eax_had_ptr = True
-                                else:
+                                elif regs["eax"][0] != "arg":
                                     eax_ptr_dirty = True
                             new_p = ("partial_low8",) if dst_sz == 1 else ("partial_low16",)
                         else:
@@ -6087,6 +6328,134 @@ def _match_leaf_cfg(
                     ir_ops.append({"op": "mov", "dst": dst_ir, "src": src_ir})
             else:
                 return None
+            if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
+                return None
+            continue
+
+        if m in ("rep movsd", "rep movsw", "rep movsb", "movsw", "movsb", "rep stosd", "rep stosw", "rep stosb", "stosd", "stosw", "stosb") or (
+            m == "movsd" and not any(o.type == X86_OP_REG and o.reg in _CFG_XMM_MAP for o in ops)
+        ):
+            is_rep = m.startswith("rep ")
+            is_stos = "stos" in m
+            unit_sz = 4 if m.endswith("d") else (2 if m.endswith("w") else 1)
+            if is_rep:
+                if imm_ecx is None or not (1 <= imm_ecx <= 512):
+                    return None
+                cnt = imm_ecx
+                regs["ecx"] = ("scalar",)
+                imm_ecx = 0
+            else:
+                cnt = 1
+            nbytes = cnt * unit_sz
+            dp = regs["edi"]
+            if dp[0] == "this":
+                doff = dp[1]
+                if doff < 0 or doff + nbytes > MAX_FIELD_OFFSET:
+                    return None
+                writes_this = True
+                max_this_bytes = max(max_this_bytes, doff + nbytes)
+                for w in range(doff // 4, (doff + nbytes - 1) // 4 + 1):
+                    written_words_this.add(w)
+                dst_desc: dict[str, Any] = {"kind": "this", "off": doff}
+                regs["edi"] = ("this", doff + nbytes)
+            elif dp[0] == "this_dyn":
+                uses_this_dyn = True
+                writes_this = True
+                max_this_bytes = max(max_this_bytes, max(512, nbytes + 256))
+                for w in range(min(16, max(16, (nbytes + 3) // 4))):
+                    written_words_this.add(w)
+                dst_desc = {"kind": "this_dyn"}
+            elif dp[0] == "arg":
+                daidx, doff = dp[1], dp[2]
+                if daidx > 5 or doff < 0 or doff + nbytes > MAX_FIELD_OFFSET:
+                    return None
+                ptr_args.add(daidx)
+                writes_arg_ptrs.add(daidx)
+                max_arg_bytes = max(max_arg_bytes, doff + nbytes)
+                ws = written_words_arg.setdefault(daidx, set())
+                for w in range(doff // 4, (doff + nbytes - 1) // 4 + 1):
+                    ws.add(w)
+                dst_desc = {"kind": "arg", "aidx": daidx, "off": doff}
+                regs["edi"] = ("arg", daidx, doff + nbytes)
+            elif dp[0] == "arg_dyn":
+                daidx = dp[1]
+                if daidx > 2:
+                    return None
+                ptr_args.add(daidx)
+                writes_arg_ptrs.add(daidx)
+                max_arg_bytes = max(max_arg_bytes, max(512, nbytes + 256))
+                ws = written_words_arg.setdefault(daidx, set())
+                for w in range(16):
+                    ws.add(w)
+                dst_desc = {"kind": "arg_dyn", "aidx": daidx}
+            elif dp[0] == "chain":
+                dpoff, doff = dp[1], dp[2]
+                if doff < 0 or doff + nbytes > MAX_FIELD_OFFSET:
+                    return None
+                chain_ptrs.add(dpoff)
+                writes_chain = True
+                max_chain_bytes = max(max_chain_bytes, doff + nbytes)
+                for w in range(doff // 4, (doff + nbytes - 1) // 4 + 1):
+                    written_words_chain.add(w)
+                dst_desc = {"kind": "chain", "poff": dpoff, "off": doff}
+                regs["edi"] = ("chain", dpoff, doff + nbytes)
+            else:
+                return None
+
+            if is_stos:
+                ap = regs["eax"]
+                if ap[0] in ("uninit", "saved", "mixed", "this", "this_dyn", "arg_dyn", "chain_dyn", "arg_chain_dyn"):
+                    return None
+                if ap[0] == "arg":
+                    scalar_args.add(ap[1])
+                ir_ops.append({"op": "rep_stos", "unit": unit_sz, "count": cnt, "dst": dst_desc, "is_rep": is_rep})
+            else:
+                sp = regs["esi"]
+                if sp[0] == "this":
+                    soff = sp[1]
+                    if soff < 0 or soff + nbytes > MAX_FIELD_OFFSET:
+                        return None
+                    this_field_reads_all.add(soff)
+                    max_this_bytes = max(max_this_bytes, soff + nbytes)
+                    src_desc: dict[str, Any] = {"kind": "this", "off": soff}
+                    regs["esi"] = ("this", soff + nbytes)
+                elif sp[0] == "this_dyn":
+                    uses_this_dyn = True
+                    max_this_bytes = max(max_this_bytes, max(512, nbytes + 256))
+                    src_desc = {"kind": "this_dyn"}
+                elif sp[0] == "arg":
+                    saidx, soff = sp[1], sp[2]
+                    if soff < 0 or soff + nbytes > MAX_FIELD_OFFSET:
+                        return None
+                    ptr_args.add(saidx)
+                    arg_field_reads_all.setdefault(saidx, set()).add(soff)
+                    max_arg_bytes = max(max_arg_bytes, soff + nbytes)
+                    src_desc = {"kind": "arg", "aidx": saidx, "off": soff}
+                    regs["esi"] = ("arg", saidx, soff + nbytes)
+                elif sp[0] == "arg_dyn":
+                    saidx = sp[1]
+                    ptr_args.add(saidx)
+                    max_arg_bytes = max(max_arg_bytes, max(512, nbytes + 256))
+                    src_desc = {"kind": "arg_dyn", "aidx": saidx}
+                elif sp[0] == "chain":
+                    spoff, soff = sp[1], sp[2]
+                    if soff < 0 or soff + nbytes > MAX_FIELD_OFFSET:
+                        return None
+                    chain_ptrs.add(spoff)
+                    max_chain_bytes = max(max_chain_bytes, soff + nbytes)
+                    src_desc = {"kind": "chain", "poff": spoff, "off": soff}
+                    regs["esi"] = ("chain", spoff, soff + nbytes)
+                elif sp[0] == "arg_chain":
+                    saidx, spoff, soff = sp[1], sp[2], sp[3]
+                    if soff < 0 or soff + nbytes > MAX_FIELD_OFFSET:
+                        return None
+                    arg_chain_ptrs.setdefault(saidx, set()).add(spoff)
+                    max_chain_bytes = max(max_chain_bytes, soff + nbytes)
+                    src_desc = {"kind": "arg_chain", "aidx": saidx, "poff": spoff, "off": soff}
+                    regs["esi"] = ("arg_chain", saidx, spoff, soff + nbytes)
+                else:
+                    return None
+                ir_ops.append({"op": "rep_movs", "unit": unit_sz, "count": cnt, "dst": dst_desc, "src": src_desc, "is_rep": is_rep})
             if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
                 return None
             continue
@@ -6414,7 +6783,7 @@ def _match_leaf_cfg(
             ):
                 rn, sz, _ = _CFG_REG_INFO[ops[0].reg]
                 rp = regs[rn]
-                if sz == 4 and (rp[0] in ("this", "this_dyn", "arg_dyn") or (rp[0] == "arg" and rp[1] in ptr_args)):
+                if sz == 4 and (rp[0] in ("this", "this_dyn", "arg_dyn", "chain_dyn", "arg_chain_dyn") or (rp[0] == "arg" and rp[1] in ptr_args) or (rp[0] == "chain" and rp[1] in chain_ptrs) or (rp[0] == "arg_chain" and rp[2] in arg_chain_ptrs.get(rp[1], set())) or (rp[0] == "chain2" and (rp[1], rp[2]) in chain2_ptrs) or (rp[0] == "arg_chain2" and (rp[2], rp[3]) in arg_chain2_ptrs.get(rp[1], set()))):
                     ir_ops.append({"op": "cmp_ptr_nonnull"})
                     if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
                         return None
@@ -6422,7 +6791,7 @@ def _match_leaf_cfg(
             if m == "cmp" and ops[0].type == X86_OP_REG and ops[0].reg in _CFG_REG_INFO and ops[1].type == X86_OP_IMM and ops[1].imm == 0:
                 rn, sz, _ = _CFG_REG_INFO[ops[0].reg]
                 rp = regs[rn]
-                if sz == 4 and (rp[0] in ("this", "this_dyn", "arg_dyn") or (rp[0] == "arg" and rp[1] in ptr_args)):
+                if sz == 4 and (rp[0] in ("this", "this_dyn", "arg_dyn", "chain_dyn", "arg_chain_dyn") or (rp[0] == "arg" and rp[1] in ptr_args) or (rp[0] == "chain" and rp[1] in chain_ptrs) or (rp[0] == "arg_chain" and rp[2] in arg_chain_ptrs.get(rp[1], set())) or (rp[0] == "chain2" and (rp[1], rp[2]) in chain2_ptrs) or (rp[0] == "arg_chain2" and (rp[2], rp[3]) in arg_chain2_ptrs.get(rp[1], set()))):
                     ir_ops.append({"op": "cmp_ptr_nonnull"})
                     if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
                         return None
@@ -6434,8 +6803,39 @@ def _match_leaf_cfg(
                     p0, p1 = regs[r0], regs[r1]
                     same_this = p0[0] in ("this", "this_dyn") and p1[0] in ("this", "this_dyn")
                     same_arg = p0[0] in ("arg", "arg_dyn") and p1[0] in ("arg", "arg_dyn") and p0[1] == p1[1]
-                    if same_this or same_arg:
+                    diff_arg_range = p0[0] in ("arg", "arg_dyn") and p1[0] in ("arg", "arg_dyn") and p0[1] != p1[1]
+                    if same_this or same_arg or diff_arg_range:
+                        if diff_arg_range:
+                            ptr_args.add(p0[1])
+                            ptr_args.add(p1[1])
+                            range_cmp_pairs.append((p0[1], p1[1]))
                         ir_ops.append({"op": "cmp", "a": {"kind": "reg", "reg": r0, "sz": 4, "boff": 0}, "b": {"kind": "reg", "reg": r1, "sz": 4, "boff": 0}, "sz": 4})
+                        if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
+                            return None
+                        continue
+            if m == "cmp" and ops[0].type == X86_OP_REG and ops[0].reg in _CFG_REG_INFO and ops[1].type == X86_OP_MEM:
+                r0, sz0, _ = _CFG_REG_INFO[ops[0].reg]
+                p0 = regs[r0]
+                if sz0 == 4 and p0[0] in ("arg", "arg_dyn"):
+                    mc1 = _classify_mem(ops[1], esp_d, ebp_d, has_al, regs, is_write=False)
+                    if mc1 is not None and mc1["kind"] == "arg_slot" and mc1["sz"] == 4 and mc1["boff"] == 0 and mc1["aidx"] != p0[1]:
+                        ptr_args.add(p0[1])
+                        ptr_args.add(mc1["aidx"])
+                        range_cmp_pairs.append((p0[1], mc1["aidx"]))
+                        ir_ops.append({"op": "cmp", "a": {"kind": "reg", "reg": r0, "sz": 4, "boff": 0}, "b": mc1, "sz": 4})
+                        if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
+                            return None
+                        continue
+            if m == "cmp" and ops[0].type == X86_OP_MEM and ops[1].type == X86_OP_REG and ops[1].reg in _CFG_REG_INFO:
+                r1, sz1, _ = _CFG_REG_INFO[ops[1].reg]
+                p1 = regs[r1]
+                if sz1 == 4 and p1[0] in ("arg", "arg_dyn"):
+                    mc0 = _classify_mem(ops[0], esp_d, ebp_d, has_al, regs, is_write=False)
+                    if mc0 is not None and mc0["kind"] == "arg_slot" and mc0["sz"] == 4 and mc0["boff"] == 0 and mc0["aidx"] != p1[1]:
+                        ptr_args.add(mc0["aidx"])
+                        ptr_args.add(p1[1])
+                        range_cmp_pairs.append((mc0["aidx"], p1[1]))
+                        ir_ops.append({"op": "cmp", "a": mc0, "b": {"kind": "reg", "reg": r1, "sz": 4, "boff": 0}, "sz": 4})
                         if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
                             return None
                         continue
@@ -6466,10 +6866,10 @@ def _match_leaf_cfg(
                 elif regs[dst_r][0] == "scalar":
                     regs[dst_r] = ("scalar",)
                 else:
-                    if dst_r == "eax" and regs["eax"][0] in ("this", "arg", "chain", "arg_chain"):
-                        if regs["eax"][0] in ("this", "arg"):
+                    if dst_r == "eax" and regs["eax"][0] in ("this", "arg", "chain", "arg_chain", "chain2", "arg_chain2"):
+                        if regs["eax"][0] == "this" or (regs["eax"][0] == "arg" and regs["eax"][1] in ptr_args):
                             eax_had_ptr = True
-                        else:
+                        elif regs["eax"][0] != "arg":
                             eax_ptr_dirty = True
                     regs[dst_r] = ("partial_low8",)
                 if dst_r == "eax":
@@ -6533,9 +6933,11 @@ def _match_leaf_cfg(
                 return None
             if m in ("div", "idiv") and regs["edx"][0] in ("uninit", "saved", "mixed", "this", "partial_low8", "partial_low16"):
                 return None
-            src_ir, _ = _op_read(ops[0], esp_d, ebp_d, has_al, regs, allow_ptr=False)
+            src_ir, src_p = _op_read(ops[0], esp_d, ebp_d, has_al, regs, allow_ptr=False)
             if src_ir is None or src_ir.get("sz", 4) != 4:
                 return None
+            if m in ("div", "idiv") and src_p[0] == "arg":
+                div_args.add(src_p[1])
             if src_ir["kind"] == "this_field":
                 this_field_reads_all.add(src_ir["off"])
             regs["eax"] = ("scalar",)
@@ -6658,6 +7060,17 @@ def _match_leaf_cfg(
                     scalar_args.add(regs[dst_r][1])
                 if dst_sz < 4 and regs[dst_r][0] in ("partial_low8", "partial_low16"):
                     pass
+                elif base_m == "and" and dst_sz == 4 and ops[1].type == X86_OP_IMM and 0 <= (ops[1].imm & 0xFFFFFFFF) <= 63:
+                    regs[dst_r] = ("bounded_const", ops[1].imm & 0xFFFFFFFF)
+                elif base_m in ("shl", "sal") and dst_sz == 4 and ops[1].type == X86_OP_IMM and 1 <= ops[1].imm <= 4:
+                    if regs[dst_r][0] == "arg" and regs[dst_r][2] == 0:
+                        regs[dst_r] = ("bounded", regs[dst_r][1], 3 << ops[1].imm)
+                    elif regs[dst_r][0] == "bounded" and (regs[dst_r][2] << ops[1].imm) <= 256:
+                        regs[dst_r] = ("bounded", regs[dst_r][1], regs[dst_r][2] << ops[1].imm)
+                    elif regs[dst_r][0] == "bounded_const" and (regs[dst_r][1] << ops[1].imm) <= 256:
+                        regs[dst_r] = ("bounded_const", regs[dst_r][1] << ops[1].imm)
+                    else:
+                        regs[dst_r] = ("scalar",)
                 else:
                     regs[dst_r] = ("scalar",)
                 if dst_r == "eax":
@@ -6721,6 +7134,20 @@ def _match_leaf_cfg(
                     if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
                         return None
                     continue
+                if dst_sz == 4 and regs[dst_r][0] in ("chain", "chain_dyn"):
+                    d = ops[1].imm if m == "add" else -ops[1].imm
+                    regs[dst_r] = ("chain_dyn", regs[dst_r][1]) if (regs[dst_r][0] == "chain_dyn" or has_backedge) else ("chain", regs[dst_r][1], regs[dst_r][2] + d)
+                    ir_ops.append({"op": m, "dst": {"kind": "reg", "reg": dst_r, "sz": 4, "boff": 0}, "src": {"kind": "imm", "val": ops[1].imm & 0xFFFFFFFF, "sz": 4}})
+                    if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
+                        return None
+                    continue
+                if dst_sz == 4 and regs[dst_r][0] in ("arg_chain", "arg_chain_dyn"):
+                    d = ops[1].imm if m == "add" else -ops[1].imm
+                    regs[dst_r] = ("arg_chain_dyn", regs[dst_r][1], regs[dst_r][2]) if (regs[dst_r][0] == "arg_chain_dyn" or has_backedge) else ("arg_chain", regs[dst_r][1], regs[dst_r][2], regs[dst_r][3] + d)
+                    ir_ops.append({"op": m, "dst": {"kind": "reg", "reg": dst_r, "sz": 4, "boff": 0}, "src": {"kind": "imm", "val": ops[1].imm & 0xFFFFFFFF, "sz": 4}})
+                    if idx + 1 < n and not _merge(idx + 1, esp_d, ebp_d, has_al, regs, eax_w, stk):
+                        return None
+                    continue
             # Handle `sub ptr1, ptr2` when both are offsets into the same base
             if m == "sub" and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_REG and ops[0].reg in _CFG_REG_INFO and ops[1].reg in _CFG_REG_INFO:
                 r0, sz0, _ = _CFG_REG_INFO[ops[0].reg]
@@ -6729,7 +7156,12 @@ def _match_leaf_cfg(
                     p0, p1 = regs[r0], regs[r1]
                     same_this = p0[0] in ("this", "this_dyn") and p1[0] in ("this", "this_dyn")
                     same_arg = p0[0] in ("arg", "arg_dyn") and p1[0] in ("arg", "arg_dyn") and p0[1] == p1[1]
-                    if same_this or same_arg:
+                    diff_arg_range = p0[0] in ("arg", "arg_dyn") and p1[0] in ("arg", "arg_dyn") and p0[1] != p1[1]
+                    if same_this or same_arg or diff_arg_range:
+                        if diff_arg_range:
+                            ptr_args.add(p0[1])
+                            ptr_args.add(p1[1])
+                            range_cmp_pairs.append((p1[1], p0[1]))
                         regs[r0] = ("scalar",)
                         if r0 == "eax":
                             eax_w = 4
@@ -6761,6 +7193,17 @@ def _match_leaf_cfg(
                     scalar_args.add(regs[dst_r][1])
                 if dst_sz < 4 and regs[dst_r][0] in ("partial_low8", "partial_low16"):
                     pass
+                elif base_m == "and" and dst_sz == 4 and ops[1].type == X86_OP_IMM and 0 <= (ops[1].imm & 0xFFFFFFFF) <= 63:
+                    regs[dst_r] = ("bounded_const", ops[1].imm & 0xFFFFFFFF)
+                elif base_m in ("shl", "sal") and dst_sz == 4 and ops[1].type == X86_OP_IMM and 1 <= ops[1].imm <= 4:
+                    if regs[dst_r][0] == "arg" and regs[dst_r][2] == 0:
+                        regs[dst_r] = ("bounded", regs[dst_r][1], 3 << ops[1].imm)
+                    elif regs[dst_r][0] == "bounded" and (regs[dst_r][2] << ops[1].imm) <= 256:
+                        regs[dst_r] = ("bounded", regs[dst_r][1], regs[dst_r][2] << ops[1].imm)
+                    elif regs[dst_r][0] == "bounded_const" and (regs[dst_r][1] << ops[1].imm) <= 256:
+                        regs[dst_r] = ("bounded_const", regs[dst_r][1] << ops[1].imm)
+                    else:
+                        regs[dst_r] = ("scalar",)
                 else:
                     regs[dst_r] = ("scalar",)
                 if dst_r == "eax":
@@ -6783,41 +7226,101 @@ def _match_leaf_cfg(
 
     # Final validation checks
     needs_zero_sentinel = False
+    verified_ranges: list[tuple[int, int, int]] = []
     if has_backedge:
         if not df_final_done:
             return None
-        loop_safe, needs_zero_sentinel = _backedges_safe_to_terminate(insns, backedges, entry_regs, scalar_args)
+        loop_safe, needs_zero_sentinel, verified_ranges = _backedges_safe_to_terminate(
+            insns, backedges, entry_regs, scalar_args, range_cmp_pairs
+        )
         if not loop_safe:
+            return None
+        if needs_zero_sentinel and (writes_this or writes_arg_ptrs):
             return None
         for a_i in range(max(ret_imm // 4, max_arg_idx + 1)):
             if a_i not in ptr_args:
                 bounded_args.add(a_i)
+    if div_args:
+        bounded_args -= div_args
+    arg_range_ends: dict[int, tuple[int, int]] = {}
+    for a_beg, a_end, stride in verified_ranges:
+        rbytes = stride * 3
+        if a_end in arg_range_ends and arg_range_ends[a_end] != (a_beg, rbytes):
+            return None
+        arg_range_ends[a_end] = (a_beg, rbytes)
+    for a0, a1 in range_cmp_pairs:
+        if a1 in arg_range_ends and arg_range_ends[a1][0] == a0:
+            continue
+        if a0 in arg_range_ends and arg_range_ends[a0][0] == a1:
+            continue
+        if a1 not in arg_range_ends and a1 not in writes_arg_ptrs:
+            arg_range_ends[a1] = (a0, 16)
+        elif a0 not in arg_range_ends and a0 not in writes_arg_ptrs:
+            arg_range_ends[a0] = (a1, 16)
+        else:
+            return None
+    if arg_range_ends:
+        beg_set = {v[0] for v in arg_range_ends.values()}
+        for end_a, (beg_a, rbytes) in arg_range_ends.items():
+            if end_a in writes_arg_ptrs or end_a in beg_set or end_a in arg_chain_ptrs or end_a in arg_chain2_ptrs:
+                return None
+            if beg_a in arg_chain_ptrs or beg_a in arg_chain2_ptrs:
+                return None
+            max_arg_bytes = max(max_arg_bytes, rbytes + 256)
     if ptr_args & scalar_args:
         return None
-    if len(chain_ptrs) > 1:
+    if (writes_chain and len(chain_ptrs) > 1) or len(chain_ptrs) > 8 or len(chain2_ptrs) > 1:
         return None
+    if chain2_ptrs:
+        c2_p1, c2_p2 = next(iter(chain2_ptrs))
+        if (chain_ptrs and chain_ptrs != {c2_p1}) or writes_this or writes_chain:
+            return None
+        if any(off != c2_p1 for off in this_field_reads_all):
+            return None
+        if any(off != c2_p2 for off in chain_field_reads_all):
+            return None
+    elif chain_ptrs:
+        # Ensure we didn't read non-chain scalar fields from `this` when `self` is a ChainHost.
+        if any(off not in chain_ptrs for off in this_field_reads_all) or writes_this:
+            return None
+    for aidx_c2, pairs_c2 in arg_chain2_ptrs.items():
+        if len(pairs_c2) > 1 or aidx_c2 in writes_arg_ptrs:
+            return None
+        ac2_p1, ac2_p2 = next(iter(pairs_c2))
+        if aidx_c2 in arg_chain_ptrs and arg_chain_ptrs[aidx_c2] != {ac2_p1}:
+            return None
+        if any(off != ac2_p1 for off in arg_field_reads_all.get(aidx_c2, set())):
+            return None
+        if any(off != ac2_p2 for off in arg_chain_field_reads_all.get(aidx_c2, set())):
+            return None
     for aidx_c, poffs_c in arg_chain_ptrs.items():
+        if aidx_c in arg_chain2_ptrs:
+            continue
         if len(poffs_c) > 1 or aidx_c in writes_arg_ptrs:
             return None
         c_poff_a = next(iter(poffs_c))
         if any(off != c_poff_a for off in arg_field_reads_all.get(aidx_c, set())):
             return None
-    if chain_ptrs:
-        # Ensure we didn't read non-chain scalar fields from `this` when `self` is a ChainHost.
-        c_poff = next(iter(chain_ptrs))
-        if any(off != c_poff for off in this_field_reads_all) or writes_this:
-            return None
-    if writes_this and (writes_arg_ptrs or writes_chain):
+    if writes_this and (writes_arg_ptrs or writes_chain or writes_arg_chains):
         return None
-    if writes_chain and writes_arg_ptrs:
+    if writes_chain and (writes_arg_ptrs or writes_arg_chains):
+        return None
+    if writes_arg_chains and (writes_arg_ptrs or len(writes_arg_chains) > 1):
         return None
     if len(writes_arg_ptrs) > 4:
         return None
+    this_base_pad = 0
+    if min_this_off < 0:
+        if chain_ptrs or chain2_ptrs or uses_this_dyn:
+            return None
+        this_base_pad = ((-min_this_off + 3) // 4) * 4
+        max_this_bytes = max(max_this_bytes + this_base_pad, this_base_pad + 4)
+        written_words_this = {w + (this_base_pad // 4) for w in written_words_this}
     if not ret_kinds:
         return None
 
     # Determine unified return kind
-    is_mut = writes_this or bool(writes_arg_ptrs) or writes_chain
+    is_mut = writes_this or bool(writes_arg_ptrs) or writes_chain or bool(writes_arg_chains)
     if len(ret_kinds) == 1:
         ret_kind = next(iter(ret_kinds))
     elif ret_kinds == {"u8", "u32"}:
@@ -6836,6 +7339,7 @@ def _match_leaf_cfg(
         return None
     mut_arg_indices = sorted(writes_arg_ptrs)
     mut_arg_idx = mut_arg_indices[0] if mut_arg_indices else -1
+    mut_arg_chain_idx = next(iter(writes_arg_chains)) if writes_arg_chains else -1
     if writes_globals:
         if ret_kind not in ("void", "u32", "u16", "u8"):
             return None
@@ -6859,6 +7363,11 @@ def _match_leaf_cfg(
             written_words = sorted(written_words_chain)
             if ret_kind in ("this_ptr", "arg0_ptr"):
                 ret_kind = "void"
+        elif writes_arg_chains:
+            fam = "leaf_cfg_mutate_arg0"
+            written_words = sorted(written_words_arg_chain.get(mut_arg_chain_idx, set()))
+            if ret_kind in ("this_ptr", "arg0_ptr"):
+                ret_kind = "void"
         else:
             fam = "leaf_cfg_mutate_arg0"
             all_w: set[int] = set()
@@ -6869,6 +7378,9 @@ def _match_leaf_cfg(
                 ret_kind = "void"
         if not written_words:
             return None
+        if len(written_words) > 24:
+            step_w = max(1, len(written_words) // 15)
+            written_words = sorted(set(written_words[::step_w]) | {written_words[0], written_words[-1]})
     else:
         if ret_kind not in ("u32", "u16", "u8", "f32", "this_ptr"):
             return None
@@ -6878,7 +7390,7 @@ def _match_leaf_cfg(
             return None
         if ret_kind == "u16" and eax_had_ptr:
             return None
-        if ret_kind == "u8" and eax_had_ptr and chain_ptrs:
+        if ret_kind == "u8" and eax_had_ptr and (chain_ptrs or chain2_ptrs):
             return None
         fam = (
             "leaf_cfg_read_u8"
@@ -6891,18 +7403,35 @@ def _match_leaf_cfg(
     if ptr_args:
         arg_count = max(arg_count, max(ptr_args) + 1)
     if fam == "leaf_cfg_mutate_arg0":
-        arg_count = max(arg_count, max(mut_arg_indices) + 1)
+        if mut_arg_chain_idx >= 0:
+            arg_count = max(arg_count, mut_arg_chain_idx + 1)
+        elif mut_arg_indices:
+            arg_count = max(arg_count, max(mut_arg_indices) + 1)
 
     extra: dict[str, Any] = {}
     if ptr_args:
         extra["ptr_args"] = sorted(ptr_args)
     if bounded_args:
         extra["bounded_args"] = sorted(bounded_args)
-    if chain_ptrs:
-        extra["chain_ptr_offset"] = next(iter(chain_ptrs))
+    if chain2_ptrs:
+        c2_p1, c2_p2 = next(iter(chain2_ptrs))
+        extra["chain2_ptr1_offset"] = c2_p1
+        extra["chain2_ptr2_offset"] = c2_p2
+    elif chain_ptrs:
+        extra["chain_ptr_offset"] = min(chain_ptrs)
         extra["ptr_offset"] = extra["chain_ptr_offset"]
+        if len(chain_ptrs) > 1:
+            extra["chain_ptr_offsets"] = sorted(chain_ptrs)
     if arg_chain_ptrs:
-        extra["arg_chain_ptrs"] = {str(k): next(iter(v)) for k, v in sorted(arg_chain_ptrs.items())}
+        pure_ach = {str(k): next(iter(v)) for k, v in sorted(arg_chain_ptrs.items()) if k not in arg_chain2_ptrs}
+        if pure_ach:
+            extra["arg_chain_ptrs"] = pure_ach
+    if arg_chain2_ptrs:
+        extra["arg_chain2_ptrs"] = {str(k): list(next(iter(v))) for k, v in sorted(arg_chain2_ptrs.items())}
+    if uses_chain_dyn:
+        extra["uses_chain_dyn"] = True
+    if arg_range_ends:
+        extra["arg_range_ends"] = {str(k): [v[0], v[1]] for k, v in sorted(arg_range_ends.items())}
     if rdata_vas:
         extra["rdata_vas"] = [hex32(v) for v in sorted(rdata_vas)]
     if global_read_vas:
@@ -6915,6 +7444,11 @@ def _match_leaf_cfg(
         extra["mut_arg_idx"] = mut_arg_idx
         if len(mut_arg_indices) > 1:
             extra["mut_arg_indices"] = mut_arg_indices
+    if mut_arg_chain_idx >= 0:
+        extra["mut_arg_chain_idx"] = mut_arg_chain_idx
+        extra["ptr_offset"] = next(iter(arg_chain_ptrs[mut_arg_chain_idx]))
+    if this_base_pad > 0:
+        extra["this_base_pad"] = this_base_pad
     if needs_zero_sentinel:
         extra["needs_zero_sentinel"] = True
     if eax_had_ptr and fam == "leaf_cfg_read_u8":
@@ -6928,7 +7462,7 @@ def _match_leaf_cfg(
         "uses_sse": uses_sse,
         "uses_fpu": uses_fpu,
         "has_backedge": has_backedge,
-        "reads_this": bool(this_field_reads_all or chain_ptrs or writes_this or ret_kind == "this_ptr" or uses_this_dyn),
+        "reads_this": bool(this_field_reads_all or chain_ptrs or chain2_ptrs or writes_this or ret_kind == "this_ptr" or uses_this_dyn),
         "max_this_bytes": max(max_this_bytes, max_arg_bytes),
         "max_chain_bytes": max_chain_bytes,
         "arg_count": arg_count,
@@ -8769,8 +9303,17 @@ def _emit_leaf_cfg_cpp_body(p: dict[str, Any]) -> list[str]:
     has_backedge = bool(p.get("has_backedge", False))
     ret_kind = p["ret_kind"]
     chain_poff = p.get("chain_ptr_offset")
-    has_chain = chain_poff is not None
+    chain_poff_set: set[int] = {int(x) for x in p.get("chain_ptr_offsets", ())} | ({int(chain_poff)} if chain_poff is not None else set())
+    has_chain = bool(chain_poff_set)
+    chain2_poff1 = p.get("chain2_ptr1_offset")
+    chain2_poff2 = p.get("chain2_ptr2_offset")
+    has_chain2 = chain2_poff1 is not None and chain2_poff2 is not None
+    uses_chain_dyn = bool(p.get("uses_chain_dyn", False))
     arg_chain_map: dict[int, int] = {int(k): int(v) for k, v in p.get("arg_chain_ptrs", {}).items()}
+    arg_chain2_map: dict[int, tuple[int, int]] = {int(k): (int(v[0]), int(v[1])) for k, v in p.get("arg_chain2_ptrs", {}).items()}
+    arg_range_ends: dict[int, tuple[int, int]] = {int(k): (int(v[0]), int(v[1])) for k, v in p.get("arg_range_ends", {}).items()}
+    arg_range_begins: set[int] = {v[0] for v in arg_range_ends.values()}
+    this_pad = int(p.get("this_base_pad", 0))
 
     lines.append("    std::uint32_t r_eax = 0u, r_ecx = 0u, r_edx = 0u, r_ebx = 0u, r_esi = 0u, r_edi = 0u, r_ebp = 0u;")
     lines.append("    (void)r_eax; (void)r_ecx; (void)r_edx; (void)r_ebx; (void)r_esi; (void)r_edi; (void)r_ebp;")
@@ -8781,7 +9324,7 @@ def _emit_leaf_cfg_cpp_body(p: dict[str, Any]) -> list[str]:
     if local_slots:
         lines.append(f"    std::uint32_t lstack[{len(local_slots)}u] = {{}};")
         lines.append("    (void)lstack;")
-        ptr_set_init = set(p.get("ptr_args", ())) | set(arg_chain_map.keys())
+        ptr_set_init = set(p.get("ptr_args", ())) | set(arg_chain_map.keys()) | set(arg_chain2_map.keys())
         for s_slot in local_slots:
             if s_slot >= 4:
                 ai_s = (s_slot - 4) // 4
@@ -8819,7 +9362,12 @@ def _emit_leaf_cfg_cpp_body(p: dict[str, Any]) -> list[str]:
             return f"f32_to_u32(x_{op['reg']}[0u])"
         if k == "arg_slot":
             aidx = int(op["aidx"])
-            if aidx in set(p.get("ptr_args", ())) or aidx in arg_chain_map:
+            if aidx in arg_range_ends:
+                beg_a = arg_range_ends[aidx][0]
+                return f"static_cast<std::uint32_t>(reinterpret_cast<const std::uint8_t*>(arg{aidx}) - reinterpret_cast<const std::uint8_t*>(arg{beg_a}))"
+            if aidx in arg_range_begins:
+                return "0u"
+            if aidx in set(p.get("ptr_args", ())) or aidx in arg_chain_map or aidx in arg_chain2_map:
                 return f"(arg{aidx} != nullptr ? 1u : 0u)"
             boff = int(op.get("boff", 0))
             sz = int(op["sz"])
@@ -8838,27 +9386,53 @@ def _emit_leaf_cfg_cpp_body(p: dict[str, Any]) -> list[str]:
                 return f"((lstack[{si}u] >> {boff * 8}u) & 0xFFFFu)" if boff else f"(lstack[{si}u] & 0xFFFFu)"
             return f"((lstack[{si}u] >> {boff * 8}u) & 0xFFu)" if boff else f"(lstack[{si}u] & 0xFFu)"
         if k == "this_field":
-            if has_chain and int(op["off"]) == int(chain_poff):
-                return f"(self->ptrs[{int(chain_poff) // 4}u] != nullptr ? 1u : 0u)"
-            return _emit_read_field_expr("self", int(op["off"]), int(op["sz"]))
+            if has_chain2 and int(op["off"]) == int(chain2_poff1):
+                return f"(self->ptrs[{int(chain2_poff1) // 4}u] != nullptr ? 1u : 0u)"
+            if has_chain and int(op["off"]) in chain_poff_set:
+                return f"(self->ptrs[{int(op['off']) // 4}u] != nullptr ? 1u : 0u)"
+            return _emit_read_field_expr("self", int(op["off"]) + this_pad, int(op["sz"]))
         if k == "arg_field":
             ai = int(op["aidx"])
+            if ai in arg_chain2_map and int(op["off"]) == arg_chain2_map[ai][0]:
+                return f"(arg{ai}->ptrs[{arg_chain2_map[ai][0] // 4}u] != nullptr ? 1u : 0u)"
             if ai in arg_chain_map and int(op["off"]) == arg_chain_map[ai]:
                 return f"(arg{ai}->ptrs[{arg_chain_map[ai] // 4}u] != nullptr ? 1u : 0u)"
             return _emit_read_field_expr(f"arg{ai}", int(op["off"]), int(op["sz"]))
         if k == "chain_field":
             poff = int(op["poff"])
+            if has_chain2 and int(op["off"]) == int(chain2_poff2):
+                return f"(self->ptrs[{int(chain2_poff1) // 4}u]->ptrs[{int(chain2_poff2) // 4}u] != nullptr ? 1u : 0u)"
             return _emit_read_field_expr(f"self->ptrs[{poff // 4}u]", int(op["off"]), int(op["sz"]))
         if k == "arg_chain_field":
             ai = int(op["aidx"])
             poff = int(op["poff"])
+            if ai in arg_chain2_map and int(op["off"]) == arg_chain2_map[ai][1]:
+                return f"(arg{ai}->ptrs[{arg_chain2_map[ai][0] // 4}u]->ptrs[{arg_chain2_map[ai][1] // 4}u] != nullptr ? 1u : 0u)"
             return _emit_read_field_expr(f"arg{ai}->ptrs[{poff // 4}u]", int(op["off"]), int(op["sz"]))
+        if k == "chain2_field":
+            poff1 = int(op["poff1"])
+            poff2 = int(op["poff2"])
+            return _emit_read_field_expr(f"self->ptrs[{poff1 // 4}u]->ptrs[{poff2 // 4}u]", int(op["off"]), int(op["sz"]))
+        if k == "arg_chain2_field":
+            ai = int(op["aidx"])
+            poff1 = int(op["poff1"])
+            poff2 = int(op["poff2"])
+            return _emit_read_field_expr(f"arg{ai}->ptrs[{poff1 // 4}u]->ptrs[{poff2 // 4}u]", int(op["off"]), int(op["sz"]))
         if k == "rdata_lut":
             vals = op["vals"]
             idx_e = f"(r_{op['idx_reg']} & 3u)"
             return f"(({idx_e} == 0u) ? {hex32(vals[0])}u : ({idx_e} == 1u) ? {hex32(vals[1])}u : ({idx_e} == 2u) ? {hex32(vals[2])}u : {hex32(vals[3])}u)"
-        if k in ("this_idx", "arg_idx", "chain_idx"):
-            base_e = "self" if k == "this_idx" else (f"arg{int(op['aidx'])}" if k == "arg_idx" else f"self->ptrs[{int(op['poff']) // 4}u]")
+        if k in ("this_idx", "arg_idx", "chain_idx", "arg_chain_idx", "chain2_idx"):
+            if k == "this_idx":
+                base_e = "self"
+            elif k == "arg_idx":
+                base_e = f"arg{int(op['aidx'])}"
+            elif k == "chain_idx":
+                base_e = f"self->ptrs[{int(op['poff']) // 4}u]"
+            elif k == "arg_chain_idx":
+                base_e = f"arg{int(op['aidx'])}->ptrs[{int(op['poff']) // 4}u]"
+            else:
+                base_e = f"self->ptrs[{int(op['poff1']) // 4}u]->ptrs[{int(op['poff2']) // 4}u]"
             off = int(op["off"])
             sc = int(op["scale"])
             sz = int(op["sz"])
@@ -8869,8 +9443,15 @@ def _emit_leaf_cfg_cpp_body(p: dict[str, Any]) -> list[str]:
             if sz == 1:
                 return f"((({base_e}->words[{bo} >> 2u]) >> (({bo} & 3u) * 8u)) & 0xFFu)"
             return f"((({base_e}->words[{bo} >> 2u]) >> (({bo} & 3u) * 8u)) & 0xFFFFu)"
-        if k in ("this_dyn", "arg_dyn"):
-            base_e = "self" if k == "this_dyn" else f"arg{int(op['aidx'])}"
+        if k in ("this_dyn", "arg_dyn", "chain_dyn", "arg_chain_dyn"):
+            if k == "this_dyn":
+                base_e = "self"
+            elif k == "arg_dyn":
+                base_e = f"arg{int(op['aidx'])}"
+            elif k == "chain_dyn":
+                base_e = f"self->ptrs[{int(op['poff']) // 4}u]"
+            else:
+                base_e = f"arg{int(op['aidx'])}->ptrs[{int(op['poff']) // 4}u]"
             disp_u = int(op["disp"]) & 0xFFFFFFFF
             sz = int(op["sz"])
             bo = f"(r_{op['reg']} + {hex32(disp_u)}u)" if disp_u else f"r_{op['reg']}"
@@ -8902,7 +9483,7 @@ def _emit_leaf_cfg_cpp_body(p: dict[str, Any]) -> list[str]:
             si = slot_to_idx[int(op["slot"]) + word_delta * 4]
             return f"lstack[{si}u]"
         if k == "this_field":
-            return f"self->words[{(int(op['off']) // 4) + word_delta}u]"
+            return f"self->words[{((int(op['off']) + this_pad) // 4) + word_delta}u]"
         if k == "arg_field":
             return f"arg{int(op['aidx'])}->words[{(int(op['off']) // 4) + word_delta}u]"
         if k == "chain_field":
@@ -8911,13 +9492,39 @@ def _emit_leaf_cfg_cpp_body(p: dict[str, Any]) -> list[str]:
             return f"(*g{int(op['gidxs'][word_delta])})"
         if k == "arg_slot" and int(op.get("sz", 4)) == 8:
             return f"arg{int(op['aidx']) + word_delta}"
-        if k in ("this_dyn", "arg_dyn"):
-            base_e = "self" if k == "this_dyn" else f"arg{int(op['aidx'])}"
+        if k in ("this_dyn", "arg_dyn", "chain_dyn", "arg_chain_dyn"):
+            if k == "this_dyn":
+                base_e = "self"
+            elif k == "arg_dyn":
+                base_e = f"arg{int(op['aidx'])}"
+            elif k == "chain_dyn":
+                base_e = f"self->ptrs[{int(op['poff']) // 4}u]"
+            else:
+                base_e = f"arg{int(op['aidx'])}->ptrs[{int(op['poff']) // 4}u]"
             disp_u = (int(op["disp"]) + word_delta * 4) & 0xFFFFFFFF
             bo = f"(r_{op['reg']} + {hex32(disp_u)}u)" if disp_u else f"r_{op['reg']}"
             return f"{base_e}->words[({bo}) >> 2u]"
         if k == "arg_chain_field":
             return f"arg{int(op['aidx'])}->ptrs[{int(op['poff']) // 4}u]->words[{(int(op['off']) // 4) + word_delta}u]"
+        if k == "chain2_field":
+            return f"self->ptrs[{int(op['poff1']) // 4}u]->ptrs[{int(op['poff2']) // 4}u]->words[{(int(op['off']) // 4) + word_delta}u]"
+        if k == "arg_chain2_field":
+            return f"arg{int(op['aidx'])}->ptrs[{int(op['poff1']) // 4}u]->ptrs[{int(op['poff2']) // 4}u]->words[{(int(op['off']) // 4) + word_delta}u]"
+        if k in ("this_idx", "arg_idx", "chain_idx", "arg_chain_idx", "chain2_idx"):
+            if k == "this_idx":
+                base_e = "self"
+            elif k == "arg_idx":
+                base_e = f"arg{int(op['aidx'])}"
+            elif k == "chain_idx":
+                base_e = f"self->ptrs[{int(op['poff']) // 4}u]"
+            elif k == "arg_chain_idx":
+                base_e = f"arg{int(op['aidx'])}->ptrs[{int(op['poff']) // 4}u]"
+            else:
+                base_e = f"self->ptrs[{int(op['poff1']) // 4}u]->ptrs[{int(op['poff2']) // 4}u]"
+            off = int(op["off"])
+            sc = int(op["scale"])
+            idx_e = f"(r_{op['idx_reg']} & 3u)" if op.get("mask3", True) else f"r_{op['idx_reg']}"
+            return f"{base_e}->words[{(off // 4) + word_delta}u + {idx_e} * {sc // 4}u]"
         if word_delta == 0:
             return _read_op(op)
         raise ValueError(f"unsupported multi-word read op: {op} +{word_delta}")
@@ -8929,19 +9536,32 @@ def _emit_leaf_cfg_cpp_body(p: dict[str, Any]) -> list[str]:
             lines.append(f"    lstack[{si}u] = {val_expr};")
             return
         if k == "this_field":
-            lines.append(f"    self->words[{(int(dst['off']) // 4) + word_delta}u] = {val_expr};")
+            lines.append(f"    self->words[{((int(dst['off']) + this_pad) // 4) + word_delta}u] = {val_expr};")
             return
         if k == "arg_field":
             lines.append(f"    arg{int(dst['aidx'])}->words[{(int(dst['off']) // 4) + word_delta}u] = {val_expr};")
             return
-        if k in ("this_dyn", "arg_dyn"):
-            base_e = "self" if k == "this_dyn" else f"arg{int(dst['aidx'])}"
+        if k in ("this_dyn", "arg_dyn", "chain_dyn"):
+            base_e = "self" if k == "this_dyn" else (f"arg{int(dst['aidx'])}" if k == "arg_dyn" else f"self->ptrs[{int(dst['poff']) // 4}u]")
             disp_u = (int(dst["disp"]) + word_delta * 4) & 0xFFFFFFFF
             bo = f"(r_{dst['reg']} + {hex32(disp_u)}u)" if disp_u else f"r_{dst['reg']}"
             lines.append(f"    {base_e}->words[({bo}) >> 2u] = {val_expr};")
             return
         if k == "chain_field":
             lines.append(f"    self->ptrs[{int(dst['poff']) // 4}u]->words[{(int(dst['off']) // 4) + word_delta}u] = {val_expr};")
+            return
+        if k == "arg_chain_field":
+            lines.append(f"    arg{int(dst['aidx'])}->ptrs[{int(dst['poff']) // 4}u]->words[{(int(dst['off']) // 4) + word_delta}u] = {val_expr};")
+            return
+        if k in ("this_idx", "arg_idx", "chain_idx"):
+            base_e = "self" if k == "this_idx" else (f"arg{int(dst['aidx'])}" if k == "arg_idx" else f"self->ptrs[{int(dst['poff']) // 4}u]")
+            off = int(dst["off"])
+            sc = int(dst["scale"])
+            idx_e = f"(r_{dst['idx_reg']} & 3u)" if dst.get("mask3", True) else f"r_{dst['idx_reg']}"
+            lines.append(f"    {base_e}->words[{(off // 4) + word_delta}u + {idx_e} * {sc // 4}u] = {val_expr};")
+            return
+        if k == "global_write_vec":
+            lines.append(f"    *g{int(dst['gidxs'][word_delta])} = {val_expr};")
             return
         raise ValueError(f"unsupported multi-word write dst: {dst} +{word_delta}")
 
@@ -8986,14 +9606,19 @@ def _emit_leaf_cfg_cpp_body(p: dict[str, Any]) -> list[str]:
                 rhs = f"({val_expr} & 0xFFu)" if sh == 0 else f"(({val_expr} & 0xFFu) << {sh}u)"
                 lines.append(f"    lstack[{si}u] = (lstack[{si}u] & {hex32(msk)}u) | {rhs};")
             return
-        if k in ("this_field", "arg_field", "chain_field"):
+        if k in ("this_field", "arg_field", "chain_field", "arg_chain_field"):
             if k == "this_field":
                 base_expr = "self"
+                off = int(dst["off"]) + this_pad
             elif k == "arg_field":
                 base_expr = f"arg{int(dst['aidx'])}"
+                off = int(dst["off"])
+            elif k == "arg_chain_field":
+                base_expr = f"arg{int(dst['aidx'])}->ptrs[{int(dst['poff']) // 4}u]"
+                off = int(dst["off"])
             else:
                 base_expr = f"self->ptrs[{int(dst['poff']) // 4}u]"
-            off = int(dst["off"])
+                off = int(dst["off"])
             w = off // 4
             sh = (off % 4) * 8
             if sz == 4:
@@ -9015,8 +9640,8 @@ def _emit_leaf_cfg_cpp_body(p: dict[str, Any]) -> list[str]:
                 rhs = f"({val_expr} & 0xFFu)" if sh == 0 else f"(({val_expr} & 0xFFu) << {sh}u)"
                 lines.append(f"    {base_expr}->words[{w}u] = ({base_expr}->words[{w}u] & {hex32(msk)}u) | {rhs};")
             return
-        if k in ("this_idx", "arg_idx"):
-            base_e = "self" if k == "this_idx" else f"arg{int(dst['aidx'])}"
+        if k in ("this_idx", "arg_idx", "chain_idx"):
+            base_e = "self" if k == "this_idx" else (f"arg{int(dst['aidx'])}" if k == "arg_idx" else f"self->ptrs[{int(dst['poff']) // 4}u]")
             off = int(dst["off"])
             sc = int(dst["scale"])
             idx_e = f"(r_{dst['idx_reg']} & 3u)" if dst.get("mask3", True) else f"r_{dst['idx_reg']}"
@@ -9027,8 +9652,8 @@ def _emit_leaf_cfg_cpp_body(p: dict[str, Any]) -> list[str]:
                 msk_b = "0xFFu" if sz == 1 else "0xFFFFu"
                 lines.append(f"    {{ const std::uint32_t _bo = {bo}; const std::uint32_t _sh = (_bo & 3u) * 8u; {base_e}->words[_bo >> 2u] = ({base_e}->words[_bo >> 2u] & ~({msk_b} << _sh)) | ((({val_expr}) & {msk_b}) << _sh); }}")
             return
-        if k in ("this_dyn", "arg_dyn"):
-            base_e = "self" if k == "this_dyn" else f"arg{int(dst['aidx'])}"
+        if k in ("this_dyn", "arg_dyn", "chain_dyn"):
+            base_e = "self" if k == "this_dyn" else (f"arg{int(dst['aidx'])}" if k == "arg_dyn" else f"self->ptrs[{int(dst['poff']) // 4}u]")
             disp_u = int(dst["disp"]) & 0xFFFFFFFF
             bo = f"(r_{dst['reg']} + {hex32(disp_u)}u)" if disp_u else f"r_{dst['reg']}"
             if sz == 4:
@@ -9086,7 +9711,7 @@ def _emit_leaf_cfg_cpp_body(p: dict[str, Any]) -> list[str]:
             elif ret_kind == "u32":
                 lines.append("    return r_eax;")
             elif ret_kind == "this_ptr":
-                off = int(op.get("off", 0))
+                off = int(op.get("off", 0)) + this_pad
                 if p["family"] == "leaf_cfg_mutate_this":
                     if off == 0:
                         lines.append("    return self;")
@@ -9124,10 +9749,84 @@ def _emit_leaf_cfg_cpp_body(p: dict[str, Any]) -> list[str]:
             lines.append(f"    r_{op['dst']} = {' + '.join(terms)};")
         elif k == "mov":
             if op["src"]["kind"] == "arg_slot" and int(op["src"]["aidx"]) in set(p.get("ptr_args", ())) and op["dst"]["kind"] == "reg":
-                # Pointer argument moved to register: 0u byte offset when used in dynamic/loop pointer arithmetic, 1u otherwise.
-                _write_op(op["dst"], "0u" if has_backedge else "1u")
+                aidx_m = int(op["src"]["aidx"])
+                if aidx_m in arg_range_ends:
+                    _write_op(op["dst"], _read_op(op["src"]))
+                elif aidx_m in arg_range_begins:
+                    _write_op(op["dst"], "0u")
+                else:
+                    # Pointer argument moved to register: 0u byte offset when used in dynamic/loop pointer arithmetic, 1u otherwise.
+                    _write_op(op["dst"], "0u" if has_backedge else "1u")
+            elif uses_chain_dyn and op["dst"]["kind"] == "reg" and (
+                (op["src"]["kind"] == "this_field" and has_chain and int(op["src"]["off"]) == int(chain_poff))
+                or (op["src"]["kind"] == "arg_field" and int(op["src"]["aidx"]) in arg_chain_map and int(op["src"]["off"]) == arg_chain_map[int(op["src"]["aidx"])])
+            ):
+                _write_op(op["dst"], "0u")
             else:
                 _write_op(op["dst"], _read_op(op["src"]))
+        elif k == "rep_movs":
+            unit = int(op["unit"])
+            cnt = int(op["count"])
+            nbytes = cnt * unit
+            d_desc = op["dst"]
+            s_desc = op["src"]
+            def _rep_ptr(desc: dict[str, Any], dyn_reg: str) -> tuple[str, str]:
+                dk = desc["kind"]
+                if dk == "this":
+                    return "self", f"{int(desc['off'])}u"
+                if dk == "this_dyn":
+                    return "self", f"r_{dyn_reg}"
+                if dk == "arg":
+                    return f"arg{int(desc['aidx'])}", f"{int(desc['off'])}u"
+                if dk == "arg_dyn":
+                    return f"arg{int(desc['aidx'])}", f"r_{dyn_reg}"
+                if dk == "chain":
+                    return f"self->ptrs[{int(desc['poff']) // 4}u]", f"{int(desc['off'])}u"
+                if dk == "arg_chain":
+                    return f"arg{int(desc['aidx'])}->ptrs[{int(desc['poff']) // 4}u]", f"{int(desc['off'])}u"
+                raise ValueError(f"unsupported rep ptr: {desc}")
+            dbase, doff_e = _rep_ptr(d_desc, "edi")
+            sbase, soff_e = _rep_ptr(s_desc, "esi")
+            lines.append(
+                f"    for (std::uint32_t _rb = 0u; _rb < {nbytes}u; ++_rb) {{ "
+                f"const std::uint32_t _sb = ({soff_e}) + _rb; const std::uint32_t _db = ({doff_e}) + _rb; "
+                f"const std::uint32_t _bv = ({sbase}->words[_sb >> 2u] >> ((_sb & 3u) * 8u)) & 0xFFu; "
+                f"const std::uint32_t _dsh = (_db & 3u) * 8u; "
+                f"{dbase}->words[_db >> 2u] = ({dbase}->words[_db >> 2u] & ~(0xFFu << _dsh)) | (_bv << _dsh); }}"
+            )
+            if d_desc["kind"].endswith("_dyn"):
+                lines.append(f"    r_edi += {nbytes}u;")
+            if s_desc["kind"].endswith("_dyn"):
+                lines.append(f"    r_esi += {nbytes}u;")
+            if op.get("is_rep"):
+                lines.append("    r_ecx = 0u;")
+        elif k == "rep_stos":
+            unit = int(op["unit"])
+            cnt = int(op["count"])
+            nbytes = cnt * unit
+            d_desc = op["dst"]
+            dk = d_desc["kind"]
+            if dk == "this":
+                dbase, doff_e = "self", f"{int(d_desc['off'])}u"
+            elif dk == "this_dyn":
+                dbase, doff_e = "self", "r_edi"
+            elif dk == "arg":
+                dbase, doff_e = f"arg{int(d_desc['aidx'])}", f"{int(d_desc['off'])}u"
+            elif dk == "arg_dyn":
+                dbase, doff_e = f"arg{int(d_desc['aidx'])}", "r_edi"
+            else:
+                dbase, doff_e = f"self->ptrs[{int(d_desc['poff']) // 4}u]", f"{int(d_desc['off'])}u"
+            lines.append(
+                f"    for (std::uint32_t _rb = 0u; _rb < {nbytes}u; ++_rb) {{ "
+                f"const std::uint32_t _db = ({doff_e}) + _rb; "
+                f"const std::uint32_t _bv = (r_eax >> ((_rb % {unit}u) * 8u)) & 0xFFu; "
+                f"const std::uint32_t _dsh = (_db & 3u) * 8u; "
+                f"{dbase}->words[_db >> 2u] = ({dbase}->words[_db >> 2u] & ~(0xFFu << _dsh)) | (_bv << _dsh); }}"
+            )
+            if dk.endswith("_dyn"):
+                lines.append(f"    r_edi += {nbytes}u;")
+            if op.get("is_rep"):
+                lines.append("    r_ecx = 0u;")
         elif k == "movzx":
             _write_op(op["dst"], _read_op(op["src"]))
         elif k == "movsx":
@@ -9612,13 +10311,23 @@ def emit_declarative_profile(
                 int(f.get("max_this_bytes", 0)),
                 int(f.get("max_chain_bytes", 0)),
             )
-            if "chain_ptr_offset" in f:
+            if "chain2_ptr1_offset" in f:
+                max_chain_host2_bytes = max(max_chain_host2_bytes, int(f["chain2_ptr1_offset"]) + 4)
+                max_chain_host_bytes = max(max_chain_host_bytes, int(f["chain2_ptr2_offset"]) + 4)
+            elif "chain_ptr_offset" in f:
                 if fam == "leaf_cfg_mutate_chain":
                     max_chain_mut_host_bytes = max(max_chain_mut_host_bytes, int(f["chain_ptr_offset"]) + 4)
                 else:
-                    max_chain_host_bytes = max(max_chain_host_bytes, int(f["chain_ptr_offset"]) + 4)
-            for poff_a in f.get("arg_chain_ptrs", {}).values():
-                max_chain_host_bytes = max(max_chain_host_bytes, int(poff_a) + 4)
+                    for cp_o in f.get("chain_ptr_offsets", [f["chain_ptr_offset"]]):
+                        max_chain_host_bytes = max(max_chain_host_bytes, int(cp_o) + 4)
+            for k_a, poff_a in f.get("arg_chain_ptrs", {}).items():
+                if int(k_a) == int(f.get("mut_arg_chain_idx", -1)):
+                    max_chain_mut_host_bytes = max(max_chain_mut_host_bytes, int(poff_a) + 4)
+                else:
+                    max_chain_host_bytes = max(max_chain_host_bytes, int(poff_a) + 4)
+            for pair_a in f.get("arg_chain2_ptrs", {}).values():
+                max_chain_host2_bytes = max(max_chain_host2_bytes, int(pair_a[0]) + 4)
+                max_chain_host_bytes = max(max_chain_host_bytes, int(pair_a[1]) + 4)
         elif fam == "eastl_deque_prev_ptr":
             max_needed_bytes = max(
                 max_needed_bytes,
@@ -9773,7 +10482,7 @@ def emit_declarative_profile(
             plan["buf_name"] = f"obj_mut_{mut_idx}"
             plan["buf_va"] = MUT_BASE_VA + mut_idx * mut_stride
             mut_idx += 1
-        if fam in ("chain_this_ptr_set_u32", "chain_this_ptr_set_f32", "chain_this_ptr_set_u8", "chain_this_ptr_set_const", "leaf_cfg_mutate_chain"):
+        if fam in ("chain_this_ptr_set_u32", "chain_this_ptr_set_f32", "chain_this_ptr_set_u8", "chain_this_ptr_set_const", "leaf_cfg_mutate_chain") or "mut_arg_chain_idx" in f:
             plan["chain_mut_idx"] = chain_mut_idx
             plan["chain_mut_buf_name"] = f"obj_chain_mut_{chain_mut_idx}"
             plan["chain_mut_buf_va"] = CHAIN_MUT_HOST_BASE_VA + chain_mut_idx * chain_mut_stride
@@ -9815,10 +10524,18 @@ def emit_declarative_profile(
                 if gidx_w not in written_global_set:
                     written_global_set.add(gidx_w)
                     written_global_indices.append(gidx_w)
-        if fam in ("leaf_cfg_read_u32", "leaf_cfg_read_u16", "leaf_cfg_read_u8", "leaf_cfg_read_f32", "leaf_cfg_mutate_arg0", "leaf_cfg_mutate_globals") and "chain_ptr_offset" in f:
-            chain_ptr_offsets.add(int(f["chain_ptr_offset"]))
+        if fam in ("leaf_cfg_read_u32", "leaf_cfg_read_u16", "leaf_cfg_read_u8", "leaf_cfg_read_f32", "leaf_cfg_mutate_arg0", "leaf_cfg_mutate_globals"):
+            if "chain2_ptr1_offset" in f:
+                chain2_ptr_offsets.add(int(f["chain2_ptr1_offset"]))
+                chain_ptr_offsets.add(int(f["chain2_ptr2_offset"]))
+            elif "chain_ptr_offset" in f:
+                for cp_o in f.get("chain_ptr_offsets", [f["chain_ptr_offset"]]):
+                    chain_ptr_offsets.add(int(cp_o))
         for poff_a in f.get("arg_chain_ptrs", {}).values():
             chain_ptr_offsets.add(int(poff_a))
+        for pair_a in f.get("arg_chain2_ptrs", {}).values():
+            chain2_ptr_offsets.add(int(pair_a[0]))
+            chain_ptr_offsets.add(int(pair_a[1]))
         plans.append(plan)
 
     if mut_idx > 0 and MUT_BASE_VA + mut_idx * mut_stride >= 0x30FF0000:
@@ -9956,7 +10673,7 @@ def emit_declarative_profile(
                 val &= ~0x00800000
             read_words.append(val)
         if has_null_term_loop and read_words:
-            read_words[min(15, len(read_words) - 1)] = 0
+            read_words[min(63, len(read_words) - 1)] = 0
         mem_writes = [
             {
                 "va": hex32(THIS_BASE_VA + w * 4),
@@ -10074,7 +10791,7 @@ def emit_declarative_profile(
                 calls.append(
                     {
                         "entry": p["va"],
-                        "ecx": hex32(p["buf_va"]),
+                        "ecx": hex32(p["buf_va"] + int(p.get("this_base_pad", 0))),
                         "args": args_list,
                         "expected_cleanup": cleanup,
                     }
@@ -10115,17 +10832,21 @@ def emit_declarative_profile(
             elif fam in ("init_this_fields_ret_this", "init_this_fields_void", "branch_guard_mutate_this", "mutate_this_ssa", "atomic_xadd_this_u32", "leaf_cfg_mutate_this"):
                 bnd_set = set(p.get("bounded_args", ()))
                 ach_map = {int(k): int(v) for k, v in p.get("arg_chain_ptrs", {}).items()}
+                ach2_map = {int(k): v for k, v in p.get("arg_chain2_ptrs", {}).items()}
+                rng_map = {int(k): (int(v[0]), int(v[1])) for k, v in p.get("arg_range_ends", {}).items()}
                 args_list = [
-                    hex32(CHAIN_HOST_BASE_VA) if a in ach_map
-                    else (hex32(THIS_BASE_VA) if a in ptr_arg_set
-                          else (hex32((sc_idx + fidx) & 3) if a in bnd_set
-                                else hex32(_scenario_arg_val(sc_idx, fidx, a))))
+                    hex32(THIS_BASE_VA + rng_map[a][1]) if a in rng_map
+                    else (hex32(CHAIN_HOST2_BASE_VA) if a in ach2_map
+                          else (hex32(CHAIN_HOST_BASE_VA) if a in ach_map
+                                else (hex32(THIS_BASE_VA) if a in ptr_arg_set
+                                      else (hex32((sc_idx + fidx) & 3) if a in bnd_set
+                                            else hex32(_scenario_arg_val(sc_idx, fidx, a))))))
                     for a in range(acount)
                 ]
                 calls.append(
                     {
                         "entry": p["va"],
-                        "ecx": hex32(p["buf_va"]),
+                        "ecx": hex32(p["buf_va"] + int(p.get("this_base_pad", 0))),
                         "args": args_list,
                         "expected_cleanup": cleanup,
                     }
@@ -10133,11 +10854,15 @@ def emit_declarative_profile(
             elif fam == "leaf_cfg_mutate_chain":
                 bnd_set = set(p.get("bounded_args", ()))
                 ach_map = {int(k): int(v) for k, v in p.get("arg_chain_ptrs", {}).items()}
+                ach2_map = {int(k): v for k, v in p.get("arg_chain2_ptrs", {}).items()}
+                rng_map = {int(k): (int(v[0]), int(v[1])) for k, v in p.get("arg_range_ends", {}).items()}
                 args_list = [
-                    hex32(CHAIN_HOST_BASE_VA) if a in ach_map
-                    else (hex32(THIS_BASE_VA) if a in ptr_arg_set
-                          else (hex32((sc_idx + fidx) & 3) if a in bnd_set
-                                else hex32(_scenario_arg_val(sc_idx, fidx, a))))
+                    hex32(THIS_BASE_VA + rng_map[a][1]) if a in rng_map
+                    else (hex32(CHAIN_HOST2_BASE_VA) if a in ach2_map
+                          else (hex32(CHAIN_HOST_BASE_VA) if a in ach_map
+                                else (hex32(THIS_BASE_VA) if a in ptr_arg_set
+                                      else (hex32((sc_idx + fidx) & 3) if a in bnd_set
+                                            else hex32(_scenario_arg_val(sc_idx, fidx, a))))))
                     for a in range(acount)
                 ]
                 calls.append(
@@ -10150,18 +10875,24 @@ def emit_declarative_profile(
                 )
             elif fam in ("init_arg0_fields", "branch_guard_mutate_arg0", "mutate_arg0_ssa", "leaf_cfg_mutate_arg0"):
                 mai = int(p.get("mut_arg_idx", 0))
-                mut_set = set(p.get("mut_arg_indices", (mai,)))
+                maci = int(p.get("mut_arg_chain_idx", -1))
+                mut_set = set() if maci >= 0 else set(p.get("mut_arg_indices", (mai,)))
                 bnd_set = set(p.get("bounded_args", ()))
                 ach_map = {int(k): int(v) for k, v in p.get("arg_chain_ptrs", {}).items()}
+                ach2_map = {int(k): v for k, v in p.get("arg_chain2_ptrs", {}).items()}
+                rng_map = {int(k): (int(v[0]), int(v[1])) for k, v in p.get("arg_range_ends", {}).items()}
                 args_list = [
-                    hex32(p["buf_va"]) if a in mut_set
-                    else (hex32(CHAIN_HOST_BASE_VA) if a in ach_map
-                          else (hex32(THIS_BASE_VA) if a in ptr_arg_set
-                                else (hex32((sc_idx + fidx) & 3) if a in bnd_set
-                                      else hex32(_scenario_arg_val(sc_idx, fidx, a)))))
+                    hex32(p["chain_mut_buf_va"]) if a == maci
+                    else (hex32((p["buf_va"] if rng_map[a][0] in mut_set else THIS_BASE_VA) + rng_map[a][1]) if a in rng_map
+                          else (hex32(p["buf_va"]) if a in mut_set
+                                else (hex32(CHAIN_HOST2_BASE_VA) if a in ach2_map
+                                      else (hex32(CHAIN_HOST_BASE_VA) if a in ach_map
+                                            else (hex32(THIS_BASE_VA) if a in ptr_arg_set
+                                                  else (hex32((sc_idx + fidx) & 3) if a in bnd_set
+                                                        else hex32(_scenario_arg_val(sc_idx, fidx, a))))))))
                     for a in range(acount)
                 ]
-                ecx_va = hex32(CHAIN_HOST_BASE_VA) if "chain_ptr_offset" in p else hex32(THIS_BASE_VA)
+                ecx_va = hex32(CHAIN_HOST2_BASE_VA) if "chain2_ptr1_offset" in p else (hex32(CHAIN_HOST_BASE_VA) if "chain_ptr_offset" in p else hex32(THIS_BASE_VA + int(p.get("this_base_pad", 0))))
                 calls.append(
                     {
                         "entry": p["va"],
@@ -10349,14 +11080,18 @@ def emit_declarative_profile(
             elif fam in ("return_pure_expr_u32", "branch_ssa_return_u32", "leaf_cfg_read_u32", "leaf_cfg_read_u16", "leaf_cfg_read_u8", "leaf_cfg_read_f32", "leaf_cfg_mutate_globals"):
                 bnd_set = set(p.get("bounded_args", ()))
                 ach_map = {int(k): int(v) for k, v in p.get("arg_chain_ptrs", {}).items()}
+                ach2_map = {int(k): v for k, v in p.get("arg_chain2_ptrs", {}).items()}
+                rng_map = {int(k): (int(v[0]), int(v[1])) for k, v in p.get("arg_range_ends", {}).items()}
                 args_list = [
-                    hex32(CHAIN_HOST_BASE_VA) if a in ach_map
-                    else (hex32(THIS_BASE_VA) if a in ptr_arg_set
-                          else (hex32((sc_idx + fidx) & 3) if a in bnd_set
-                                else hex32(_scenario_arg_val(sc_idx, fidx, a))))
+                    hex32(THIS_BASE_VA + rng_map[a][1]) if a in rng_map
+                    else (hex32(CHAIN_HOST2_BASE_VA) if a in ach2_map
+                          else (hex32(CHAIN_HOST_BASE_VA) if a in ach_map
+                                else (hex32(THIS_BASE_VA) if a in ptr_arg_set
+                                      else (hex32((sc_idx + fidx) & 3) if a in bnd_set
+                                            else hex32(_scenario_arg_val(sc_idx, fidx, a))))))
                     for a in range(acount)
                 ]
-                ecx_va = hex32(CHAIN_HOST_BASE_VA) if "chain_ptr_offset" in p else hex32(THIS_BASE_VA)
+                ecx_va = hex32(CHAIN_HOST2_BASE_VA) if "chain2_ptr1_offset" in p else (hex32(CHAIN_HOST_BASE_VA) if "chain_ptr_offset" in p else hex32(THIS_BASE_VA + int(p.get("this_base_pad", 0))))
                 calls.append(
                     {
                         "entry": hex32(p["tramp_va"]) if fam in F32_TRAMPOLINE_FAMILIES else p["va"],
@@ -10785,12 +11520,18 @@ def emit_declarative_profile(
     def _typed_args(p: dict[str, Any], start: int = 0) -> list[str]:
         ptr_set = set(p.get("ptr_args", ()))
         ach_map = {int(k): int(v) for k, v in p.get("arg_chain_ptrs", {}).items()}
+        ach2_map = {int(k): v for k, v in p.get("arg_chain2_ptrs", {}).items()}
         mai = int(p.get("mut_arg_idx", -1)) if p["family"] == "leaf_cfg_mutate_arg0" else -1
+        maci = int(p.get("mut_arg_chain_idx", -1)) if p["family"] == "leaf_cfg_mutate_arg0" else -1
         mut_set = set(p.get("mut_arg_indices", (mai,))) if mai >= 0 else set()
         out_a: list[str] = []
         for i in range(start, p["arg_count"]):
-            if i in mut_set:
+            if i == maci:
+                out_a.append(f"{chain_mut_struct_name}* arg{i}")
+            elif i in mut_set:
                 out_a.append(f"{struct_name}* arg{i}")
+            elif i in ach2_map:
+                out_a.append(f"const {chain2_struct_name}* arg{i}")
             elif i in ach_map:
                 out_a.append(f"const {chain_struct_name}* arg{i}")
             elif i in ptr_set:
@@ -11007,7 +11748,7 @@ def emit_declarative_profile(
                 rt = f"{struct_name}*" if p.get("ret_arg0") else "void"
             hpp_lines.append(f"{rt} __cdecl {sym}({', '.join(r_params)});")
         elif fam in ("leaf_cfg_read_u32", "leaf_cfg_read_u16", "leaf_cfg_read_u8", "leaf_cfg_read_f32"):
-            self_t = f"const {chain_struct_name}*" if "chain_ptr_offset" in p else f"const {struct_name}*"
+            self_t = f"const {chain2_struct_name}*" if "chain2_ptr1_offset" in p else (f"const {chain_struct_name}*" if "chain_ptr_offset" in p else f"const {struct_name}*")
             rt = "std::uint8_t" if fam == "leaf_cfg_read_u8" else ("std::uint16_t" if fam == "leaf_cfg_read_u16" else ("const std::uint8_t*" if p["ret_kind"] == "this_ptr" else "std::uint32_t"))
             params = ", ".join([f"{self_t} self", *extra_args, *g_params])
             hpp_lines.append(f"{rt} __cdecl {sym}({params});")
@@ -11020,13 +11761,13 @@ def emit_declarative_profile(
             params = ", ".join([f"{chain_mut_struct_name}* self", *extra_args, *g_params])
             hpp_lines.append(f"{rt} __cdecl {sym}({params});")
         elif fam == "leaf_cfg_mutate_arg0":
-            self_t = f"const {chain_struct_name}*" if "chain_ptr_offset" in p else f"const {struct_name}*"
+            self_t = f"const {chain2_struct_name}*" if "chain2_ptr1_offset" in p else (f"const {chain_struct_name}*" if "chain_ptr_offset" in p else f"const {struct_name}*")
             head = [f"{self_t} self"] if p.get("reads_this") else []
             rt = f"{struct_name}*" if p["ret_kind"] == "arg0_ptr" else ("std::uint32_t" if p["ret_kind"] == "u32" else "void")
             params = ", ".join([*head, *extra_args, *g_params])
             hpp_lines.append(f"{rt} __cdecl {sym}({params});")
         elif fam == "leaf_cfg_mutate_globals":
-            self_t = f"const {chain_struct_name}*" if "chain_ptr_offset" in p else f"const {struct_name}*"
+            self_t = f"const {chain2_struct_name}*" if "chain2_ptr1_offset" in p else (f"const {chain_struct_name}*" if "chain_ptr_offset" in p else f"const {struct_name}*")
             rt = "std::uint32_t" if p["ret_kind"] == "u32" else "void"
             params = ", ".join([f"{self_t} self", *extra_args, *g_params])
             hpp_lines.append(f"{rt} __cdecl {sym}({params});")
@@ -11269,7 +12010,7 @@ def emit_declarative_profile(
                 cpp_lines.append(f"    return {dst_e};")
             cpp_lines.extend(["}", ""])
         elif fam in ("leaf_cfg_read_u32", "leaf_cfg_read_u16", "leaf_cfg_read_u8", "leaf_cfg_read_f32"):
-            self_t = f"const {chain_struct_name}*" if "chain_ptr_offset" in p else f"const {struct_name}*"
+            self_t = f"const {chain2_struct_name}*" if "chain2_ptr1_offset" in p else (f"const {chain_struct_name}*" if "chain_ptr_offset" in p else f"const {struct_name}*")
             rt = "std::uint8_t" if fam == "leaf_cfg_read_u8" else ("std::uint16_t" if fam == "leaf_cfg_read_u16" else ("const std::uint8_t*" if p["ret_kind"] == "this_ptr" else "std::uint32_t"))
             params = ", ".join([f"{self_t} self", *extra_args, *g_params])
             cpp_lines.append(f"__declspec(noinline) {rt} __cdecl {sym}({params}) {{")
@@ -11303,7 +12044,7 @@ def emit_declarative_profile(
             cpp_lines.extend(_emit_leaf_cfg_cpp_body(p))
             cpp_lines.extend(["}", ""])
         elif fam == "leaf_cfg_mutate_arg0":
-            self_t = f"const {chain_struct_name}*" if "chain_ptr_offset" in p else f"const {struct_name}*"
+            self_t = f"const {chain2_struct_name}*" if "chain2_ptr1_offset" in p else (f"const {chain_struct_name}*" if "chain_ptr_offset" in p else f"const {struct_name}*")
             head = [f"{self_t} self"] if p.get("reads_this") else []
             rt = f"{struct_name}*" if p["ret_kind"] == "arg0_ptr" else ("std::uint32_t" if p["ret_kind"] == "u32" else "void")
             params = ", ".join([*head, *extra_args, *g_params])
@@ -11317,7 +12058,7 @@ def emit_declarative_profile(
             cpp_lines.extend(_emit_leaf_cfg_cpp_body(p))
             cpp_lines.extend(["}", ""])
         elif fam == "leaf_cfg_mutate_globals":
-            self_t = f"const {chain_struct_name}*" if "chain_ptr_offset" in p else f"const {struct_name}*"
+            self_t = f"const {chain2_struct_name}*" if "chain2_ptr1_offset" in p else (f"const {chain_struct_name}*" if "chain_ptr_offset" in p else f"const {struct_name}*")
             rt = "std::uint32_t" if p["ret_kind"] == "u32" else "void"
             params = ", ".join([f"{self_t} self", *extra_args, *g_params])
             cpp_lines.append(f"__declspec(noinline) {rt} __cdecl {sym}({params}) {{")
@@ -12141,7 +12882,7 @@ def emit_declarative_profile(
                 rt = f"{struct_name}*" if p.get("ret_arg0") else "void"
             hpp_lines.append(f"{rt} __cdecl {sym}({', '.join(r_params)});")
         elif fam in ("leaf_cfg_read_u32", "leaf_cfg_read_u16", "leaf_cfg_read_u8", "leaf_cfg_read_f32"):
-            self_t = f"const {chain_struct_name}*" if "chain_ptr_offset" in p else f"const {struct_name}*"
+            self_t = f"const {chain2_struct_name}*" if "chain2_ptr1_offset" in p else (f"const {chain_struct_name}*" if "chain_ptr_offset" in p else f"const {struct_name}*")
             rt = "std::uint8_t" if fam == "leaf_cfg_read_u8" else ("std::uint16_t" if fam == "leaf_cfg_read_u16" else ("const std::uint8_t*" if p["ret_kind"] == "this_ptr" else "std::uint32_t"))
             params = ", ".join([f"{self_t} self", *extra_args, *g_params])
             hpp_lines.append(f"{rt} __cdecl {sym}({params});")
@@ -12154,13 +12895,13 @@ def emit_declarative_profile(
             params = ", ".join([f"{chain_mut_struct_name}* self", *extra_args, *g_params])
             hpp_lines.append(f"{rt} __cdecl {sym}({params});")
         elif fam == "leaf_cfg_mutate_arg0":
-            self_t = f"const {chain_struct_name}*" if "chain_ptr_offset" in p else f"const {struct_name}*"
+            self_t = f"const {chain2_struct_name}*" if "chain2_ptr1_offset" in p else (f"const {chain_struct_name}*" if "chain_ptr_offset" in p else f"const {struct_name}*")
             head = [f"{self_t} self"] if p.get("reads_this") else []
             rt = f"{struct_name}*" if p["ret_kind"] == "arg0_ptr" else ("std::uint32_t" if p["ret_kind"] == "u32" else "void")
             params = ", ".join([*head, *extra_args, *g_params])
             hpp_lines.append(f"{rt} __cdecl {sym}({params});")
         elif fam == "leaf_cfg_mutate_globals":
-            self_t = f"const {chain_struct_name}*" if "chain_ptr_offset" in p else f"const {struct_name}*"
+            self_t = f"const {chain2_struct_name}*" if "chain2_ptr1_offset" in p else (f"const {chain_struct_name}*" if "chain_ptr_offset" in p else f"const {struct_name}*")
             rt = "std::uint32_t" if p["ret_kind"] == "u32" else "void"
             params = ", ".join([f"{self_t} self", *extra_args, *g_params])
             hpp_lines.append(f"{rt} __cdecl {sym}({params});")
@@ -12423,7 +13164,7 @@ def emit_declarative_profile(
             "        if ((v & 0x7F800000u) == 0x7F800000u) v &= ~0x00800000u;",
             "        g_state.obj_read.words[w] = v;",
             "    }",
-            *(["    g_state.obj_read.words[kObjWords > 15u ? 15u : (kObjWords - 1u)] = 0u;"] if has_null_term_loop else []),
+            *(["    g_state.obj_read.words[kObjWords > 63u ? 63u : (kObjWords - 1u)] = 0u;"] if has_null_term_loop else []),
         ]
     )
     if has_chain:
@@ -12538,12 +13279,23 @@ def emit_declarative_profile(
         ptr_set = set(p.get("ptr_args", ()))
         bnd_set = set(p.get("bounded_args", ()))
         ach_map = {int(k): int(v) for k, v in p.get("arg_chain_ptrs", {}).items()}
+        ach2_map = {int(k): v for k, v in p.get("arg_chain2_ptrs", {}).items()}
+        rng_map = {int(k): (int(v[0]), int(v[1])) for k, v in p.get("arg_range_ends", {}).items()}
         mai = int(p.get("mut_arg_idx", -1)) if p["family"] == "leaf_cfg_mutate_arg0" else -1
+        maci = int(p.get("mut_arg_chain_idx", -1)) if p["family"] == "leaf_cfg_mutate_arg0" else -1
         mut_set = set(p.get("mut_arg_indices", (mai,))) if mai >= 0 else set()
         out_e: list[str] = []
         for a in range(start, p["arg_count"]):
-            if a in mut_set:
+            if a == maci:
+                out_e.append(f"&g_state.chain_mut_host[{p['chain_mut_idx']}u]")
+            elif a in rng_map:
+                beg_a, rbytes = rng_map[a]
+                base_e = f"&g_state.obj_mut[{p['mut_idx']}u]" if beg_a in mut_set else "&g_state.obj_read"
+                out_e.append(f"reinterpret_cast<const {struct_name}*>(reinterpret_cast<const std::uint8_t*>({base_e}) + {rbytes}u)")
+            elif a in mut_set:
                 out_e.append(f"&g_state.obj_mut[{p['mut_idx']}u]")
+            elif a in ach2_map:
+                out_e.append("&g_state.chain_host2")
             elif a in ach_map:
                 out_e.append("&g_state.chain_host")
             elif a in ptr_set:
@@ -12648,7 +13400,7 @@ def emit_declarative_profile(
         elif fam in ("leaf_cfg_read_u32", "leaf_cfg_read_u16", "leaf_cfg_read_u8", "leaf_cfg_read_f32"):
             arg_exprs = _call_arg_exprs(p, fidx, 0)
             g_exprs = _global_read_arg_exprs(p)
-            self_e = "&g_state.chain_host" if "chain_ptr_offset" in p else "&g_state.obj_read"
+            self_e = "&g_state.chain_host2" if "chain2_ptr1_offset" in p else ("&g_state.chain_host" if "chain_ptr_offset" in p else "&g_state.obj_read")
             call_args = ", ".join([self_e, *arg_exprs, *g_exprs])
             if fam == "leaf_cfg_read_u8":
                 if p.get("eax_had_ptr", False):
@@ -12675,7 +13427,7 @@ def emit_declarative_profile(
         elif fam == "leaf_cfg_mutate_globals":
             arg_exprs = _call_arg_exprs(p, fidx, 0)
             g_exprs = _global_read_arg_exprs(p)
-            self_e = "&g_state.chain_host" if "chain_ptr_offset" in p else "&g_state.obj_read"
+            self_e = "&g_state.chain_host2" if "chain2_ptr1_offset" in p else ("&g_state.chain_host" if "chain_ptr_offset" in p else "&g_state.obj_read")
             call_args = ", ".join([self_e, *arg_exprs, *g_exprs])
             if p["ret_kind"] == "u32":
                 fix_lines.append(f"    g_record[out_idx++] = {sym}({call_args});")
@@ -12722,7 +13474,7 @@ def emit_declarative_profile(
             mi = p["mut_idx"]
             arg_exprs = _call_arg_exprs(p, fidx, 0)
             g_exprs = _global_read_arg_exprs(p)
-            self_e = "&g_state.chain_host" if "chain_ptr_offset" in p else "&g_state.obj_read"
+            self_e = "&g_state.chain_host2" if "chain2_ptr1_offset" in p else ("&g_state.chain_host" if "chain_ptr_offset" in p else "&g_state.obj_read")
             head = [self_e] if p.get("reads_this") else []
             mut_args = ", ".join([*head, *arg_exprs, *g_exprs])
             if p["ret_kind"] == "arg0_ptr":
@@ -13039,7 +13791,7 @@ def emit_declarative_profile(
                 rt = f"{struct_name}*" if p.get("ret_arg0") else "void"
             hpp_lines.append(f"{rt} __cdecl {sym}({', '.join(r_params)});")
         elif fam in ("leaf_cfg_read_u32", "leaf_cfg_read_u16", "leaf_cfg_read_u8", "leaf_cfg_read_f32"):
-            self_t = f"const {chain_struct_name}*" if "chain_ptr_offset" in p else f"const {struct_name}*"
+            self_t = f"const {chain2_struct_name}*" if "chain2_ptr1_offset" in p else (f"const {chain_struct_name}*" if "chain_ptr_offset" in p else f"const {struct_name}*")
             rt = "std::uint8_t" if fam == "leaf_cfg_read_u8" else ("std::uint16_t" if fam == "leaf_cfg_read_u16" else ("const std::uint8_t*" if p["ret_kind"] == "this_ptr" else "std::uint32_t"))
             params = ", ".join([f"{self_t} self", *extra_args, *g_params])
             hpp_lines.append(f"{rt} __cdecl {sym}({params});")
@@ -13052,13 +13804,13 @@ def emit_declarative_profile(
             params = ", ".join([f"{chain_mut_struct_name}* self", *extra_args, *g_params])
             hpp_lines.append(f"{rt} __cdecl {sym}({params});")
         elif fam == "leaf_cfg_mutate_arg0":
-            self_t = f"const {chain_struct_name}*" if "chain_ptr_offset" in p else f"const {struct_name}*"
+            self_t = f"const {chain2_struct_name}*" if "chain2_ptr1_offset" in p else (f"const {chain_struct_name}*" if "chain_ptr_offset" in p else f"const {struct_name}*")
             head = [f"{self_t} self"] if p.get("reads_this") else []
             rt = f"{struct_name}*" if p["ret_kind"] == "arg0_ptr" else ("std::uint32_t" if p["ret_kind"] == "u32" else "void")
             params = ", ".join([*head, *extra_args, *g_params])
             hpp_lines.append(f"{rt} __cdecl {sym}({params});")
         elif fam == "leaf_cfg_mutate_globals":
-            self_t = f"const {chain_struct_name}*" if "chain_ptr_offset" in p else f"const {struct_name}*"
+            self_t = f"const {chain2_struct_name}*" if "chain2_ptr1_offset" in p else (f"const {chain_struct_name}*" if "chain_ptr_offset" in p else f"const {struct_name}*")
             rt = "std::uint32_t" if p["ret_kind"] == "u32" else "void"
             params = ", ".join([f"{self_t} self", *extra_args, *g_params])
             hpp_lines.append(f"{rt} __cdecl {sym}({params});")

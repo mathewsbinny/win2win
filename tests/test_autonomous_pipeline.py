@@ -51,7 +51,7 @@ class TestAutonomousPipeline(unittest.TestCase):
 
             s2 = report["stage2_native_x64_parity"]
             self.assertEqual(s2["status"], "passed")
-            self.assertEqual(s2["modules_verified"], 29)
+            self.assertGreaterEqual(s2["modules_verified"], 58)
             self.assertIn("startup_bulk_auto", s2["modules"])
             self.assertIn("startup_bulk_cs", s2["modules"])
             self.assertIn("startup_bulk_typeinfo", s2["modules"])

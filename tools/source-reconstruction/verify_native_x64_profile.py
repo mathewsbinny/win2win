@@ -1,25 +1,17 @@
 """Stage S5 end-to-end native x64 compilation and 1:1 behavioral parity verifier.
 
-Widens ALL 29 recovered BFBC2 C++ profiles
-(`thread_handle_table`, `startup_slots_01405b6c`, `startup_slot_01405b70`,
-`startup_slots_01405b74`, `startup_slots_01405b80`, `startup_slots_01405b8c`,
-`startup_slots_01405b9c`, `startup_slots_01405bb4`, `startup_bulk_auto`,
-`startup_bulk_cs`, `startup_bulk_typeinfo`, `havok_mopp_assembler`,
-`startup_bulk_typeinfo_4arg_0`, `startup_bulk_typeinfo_4arg_1`,
-`startup_bulk_typeinfo_4arg_2`, `startup_bulk_typeinfo_4arg_3`,
-`startup_bulk_ctors`, `rtti_bulk_methods`, `havok_core_classes`,
-`engine_bulk_leaves_0`, `frostbite_core_rtti`, `engine_bulk_leaves_1`,
-`engine_bulk_leaves_2`, `frostbite_memory_and_streams`, `engine_bulk_leaves_3`,
-`engine_bulk_leaves_4`, `frostbite_math_and_io`, `engine_bulk_leaves_5`,
-`engine_bulk_leaves_6`) with `widen_x64.py` (parallelized across modules),
+Widens ALL 58 recovered BFBC2 C++ profiles (29 core/startup/Havok/bulk-leaf
+modules + 19 curated Frostbite/Havok subsystem modules + 10 bulk leaf shards
+`engine_bulk_leaves_7..16`) with `widen_x64.py` (parallelized across modules),
 guards x86-only layout assertions and shared struct definitions in the staged /
 widened output copies (leaving Phase 1 profile sources untouched), lowers
-x86-only inline x87 asm fallbacks to `<cmath>`, compiles all 29 widened modules
+x86-only inline x87 asm fallbacks to `<cmath>`, compiles all 58 widened modules
 together with a native Win64 parity driver into a real AMD64 PE32+ executable
-(`native_x64_parity.exe`), verifies the PE header with `pefile`
-(`Machine == 0x8664`, `Magic == 0x20B`), and executes N fresh native x64 runs
-verifying behavioral parity across all 29 recovered modules and real Win64
-`InitializeCriticalSection`/`DeleteCriticalSection` and `TlsAlloc`/`TlsFree`.
+(`native_x64_parity.exe`) with 0 warnings under MSVC x64 `/W4`, verifies the PE
+header with `pefile` (`Machine == 0x8664`, `Magic == 0x20B`), and executes N
+fresh native x64 runs verifying behavioral parity across all 58 recovered
+modules and real Win64 `InitializeCriticalSection`/`DeleteCriticalSection` and
+`TlsAlloc`/`TlsFree`.
 """
 
 from __future__ import annotations
@@ -33,6 +25,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -362,6 +355,277 @@ TARGET_MODULES: tuple[dict[str, Any], ...] = (
         ],
         "fixed_wire_structs": ["EngineBulkLeaves6Object"],
     },
+    # --- Batch 1: 19 Curated Frostbite / Havok Subsystem Profiles ---
+    {
+        "module": "frostbite_vfs_and_platform",
+        "sources": [
+            PROFILES_DIR / "frostbite_vfs_and_platform" / "frostbite_vfs_and_platform.hpp",
+            PROFILES_DIR / "frostbite_vfs_and_platform" / "frostbite_vfs_and_platform.cpp",
+        ],
+        "fixed_wire_structs": [
+            "FrostbiteVfsRawFile32",
+            "FrostbiteVfsPathBox32",
+            "FrostbiteVfsFileStream32",
+            "FrostbiteVfsFileInfo32",
+        ],
+    },
+    {
+        "module": "frostbite_render_and_input",
+        "sources": [
+            PROFILES_DIR / "frostbite_render_and_input" / "frostbite_render_and_input.hpp",
+            PROFILES_DIR / "frostbite_render_and_input" / "frostbite_render_and_input.cpp",
+        ],
+        "fixed_wire_structs": [
+            "FrostbiteRenderVec2",
+            "FrostbiteRenderVec3",
+            "FrostbiteRenderVec4",
+            "FrostbiteRenderMat4",
+            "FrostbiteRenderMat3x4",
+        ],
+    },
+    {
+        "module": "frostbite_audio_and_net",
+        "sources": [
+            PROFILES_DIR / "frostbite_audio_and_net" / "frostbite_audio_and_net.hpp",
+            PROFILES_DIR / "frostbite_audio_and_net" / "frostbite_audio_and_net.cpp",
+        ],
+        "fixed_wire_structs": [
+            "FrostbiteAudioNetVec4f",
+            "FrostbiteAudioNetBlock12f",
+            "FrostbiteAudioNetBlock48f",
+            "FrostbiteAudioNetSpatialMatrix",
+        ],
+    },
+    {
+        "module": "frostbite_entity_and_gameplay",
+        "sources": [
+            PROFILES_DIR / "frostbite_entity_and_gameplay" / "frostbite_entity_and_gameplay.hpp",
+            PROFILES_DIR / "frostbite_entity_and_gameplay" / "frostbite_entity_and_gameplay.cpp",
+        ],
+        "fixed_wire_structs": [
+            "FrostbiteEntityVec3",
+            "FrostbiteEntityVec4",
+            "FrostbiteEntityMat4",
+            "FrostbiteEntityLinearTransform",
+        ],
+    },
+    {
+        "module": "havok_physics_and_anim",
+        "sources": [
+            PROFILES_DIR / "havok_physics_and_anim" / "havok_physics_and_anim.hpp",
+            PROFILES_DIR / "havok_physics_and_anim" / "havok_physics_and_anim.cpp",
+        ],
+        "fixed_wire_structs": [
+            "HavokPhysVec3",
+            "HavokPhysVec4",
+            "HavokPhysQuat",
+            "HavokPhysMat3",
+            "HavokPhysAabb",
+        ],
+    },
+    {
+        "module": "frostbite_ui_and_hud",
+        "sources": [
+            PROFILES_DIR / "frostbite_ui_and_hud" / "frostbite_ui_and_hud.hpp",
+            PROFILES_DIR / "frostbite_ui_and_hud" / "frostbite_ui_and_hud.cpp",
+        ],
+        "fixed_wire_structs": [
+            "FrostbiteUiXmlPrologState",
+            "FrostbiteUiVec2",
+            "FrostbiteUiVec3",
+            "FrostbiteUiVec4",
+            "FrostbiteUiBitset",
+        ],
+    },
+    {
+        "module": "frostbite_world_and_fx",
+        "sources": [
+            PROFILES_DIR / "frostbite_world_and_fx" / "frostbite_world_and_fx.hpp",
+            PROFILES_DIR / "frostbite_world_and_fx" / "frostbite_world_and_fx.cpp",
+        ],
+        "fixed_wire_structs": [
+            "FrostbiteWorldFxVec3",
+            "FrostbiteWorldFxVec4",
+            "FrostbiteWorldFxMat4",
+            "FrostbiteWorldFxAabb",
+            "FrostbiteWorldFxGuid3",
+        ],
+    },
+    {
+        "module": "frostbite_ai_and_pathfinding",
+        "sources": [
+            PROFILES_DIR / "frostbite_ai_and_pathfinding" / "frostbite_ai_and_pathfinding.hpp",
+            PROFILES_DIR / "frostbite_ai_and_pathfinding" / "frostbite_ai_and_pathfinding.cpp",
+        ],
+        "fixed_wire_structs": [
+            "FrostbiteAiVec3f",
+            "FrostbiteAiVec3Padded",
+            "FrostbiteAiVec2f",
+            "FrostbiteAiAabb",
+        ],
+    },
+    {
+        "module": "frostbite_weapons_and_vehicles",
+        "sources": [
+            PROFILES_DIR / "frostbite_weapons_and_vehicles" / "frostbite_weapons_and_vehicles.hpp",
+            PROFILES_DIR / "frostbite_weapons_and_vehicles" / "frostbite_weapons_and_vehicles.cpp",
+        ],
+        "fixed_wire_structs": [
+            "FbWvVec3",
+            "FbWvVec2",
+            "FbWvAabb",
+            "FbWvLinearTransform",
+            "FbWvGuid",
+        ],
+    },
+    {
+        "module": "frostbite_mp_and_replication",
+        "sources": [
+            PROFILES_DIR / "frostbite_mp_and_replication" / "frostbite_mp_and_replication.hpp",
+            PROFILES_DIR / "frostbite_mp_and_replication" / "frostbite_mp_and_replication.cpp",
+        ],
+        "fixed_wire_structs": [
+            "FrostbiteMpPacketSpanEntry",
+            "FrostbiteMpBitStream32",
+            "FrostbiteMpPacketSeqState32",
+            "FrostbiteMpNibbleStream32",
+        ],
+    },
+    {
+        "module": "frostbite_dx11_and_lighting",
+        "sources": [
+            PROFILES_DIR / "frostbite_dx11_and_lighting" / "frostbite_dx11_and_lighting.hpp",
+            PROFILES_DIR / "frostbite_dx11_and_lighting" / "frostbite_dx11_and_lighting.cpp",
+        ],
+        "fixed_wire_structs": [
+            "FrostbiteDxVec2",
+            "FrostbiteDxVec3",
+            "FrostbiteDxVec4",
+            "FrostbiteDxMat3",
+            "FrostbiteDxStateBlob52",
+        ],
+    },
+    {
+        "module": "frostbite_bundles_and_streaming",
+        "sources": [
+            PROFILES_DIR / "frostbite_bundles_and_streaming" / "frostbite_bundles_and_streaming.hpp",
+            PROFILES_DIR / "frostbite_bundles_and_streaming" / "frostbite_bundles_and_streaming.cpp",
+        ],
+        "fixed_wire_structs": [
+            "FrostbiteBsGuid128",
+            "FrostbiteBsBitmask256",
+            "FrostbiteBsLcgState",
+            "FrostbiteBsHashChainNode32",
+        ],
+    },
+    {
+        "module": "frostbite_ragdoll_and_collision",
+        "sources": [
+            PROFILES_DIR / "frostbite_ragdoll_and_collision" / "frostbite_ragdoll_and_collision.hpp",
+            PROFILES_DIR / "frostbite_ragdoll_and_collision" / "frostbite_ragdoll_and_collision.cpp",
+        ],
+        "fixed_wire_structs": [
+            "RcVec3",
+            "RcVec4",
+            "RcMat3",
+            "RcMat4",
+            "RcRagdollConstraintState",
+        ],
+    },
+    {
+        "module": "frostbite_scripting_and_events",
+        "sources": [
+            PROFILES_DIR / "frostbite_scripting_and_events" / "frostbite_scripting_and_events.hpp",
+            PROFILES_DIR / "frostbite_scripting_and_events" / "frostbite_scripting_and_events.cpp",
+        ],
+        "fixed_wire_structs": [
+            "FrostbiteSeHashChainNode32",
+            "FrostbiteSeEventHashTable32",
+            "FrostbiteSePropSlot32",
+            "FrostbiteSePropSlot60",
+        ],
+    },
+    {
+        "module": "frostbite_sound_and_mixer",
+        "sources": [
+            PROFILES_DIR / "frostbite_sound_and_mixer" / "frostbite_sound_and_mixer.hpp",
+            PROFILES_DIR / "frostbite_sound_and_mixer" / "frostbite_sound_and_mixer.cpp",
+        ],
+        "fixed_wire_structs": [
+            "SndVec3Padded",
+            "SndLinearTransform",
+            "SndAabb",
+            "RwAudioBufferDesc",
+        ],
+    },
+    {
+        "module": "frostbite_terrain_and_destruction",
+        "sources": [
+            PROFILES_DIR / "frostbite_terrain_and_destruction" / "frostbite_terrain_and_destruction.hpp",
+            PROFILES_DIR / "frostbite_terrain_and_destruction" / "frostbite_terrain_and_destruction.cpp",
+        ],
+        "fixed_wire_structs": [
+            "FrostbiteTdTerrainEntry32",
+            "FrostbiteTdTerrainRingBounds32",
+            "FrostbiteTdHeightfieldBlock32",
+        ],
+    },
+    {
+        "module": "frostbite_animation_and_ik",
+        "sources": [
+            PROFILES_DIR / "frostbite_animation_and_ik" / "frostbite_animation_and_ik.hpp",
+            PROFILES_DIR / "frostbite_animation_and_ik" / "frostbite_animation_and_ik.cpp",
+        ],
+        "fixed_wire_structs": [
+            "AnimVec3",
+            "AnimVec4",
+            "AnimMat3",
+            "AnimMat4",
+            "AnimAffine4x3",
+        ],
+    },
+    {
+        "module": "frostbite_rtti_and_reflection",
+        "sources": [
+            PROFILES_DIR / "frostbite_rtti_and_reflection" / "frostbite_rtti_and_reflection.hpp",
+            PROFILES_DIR / "frostbite_rtti_and_reflection" / "frostbite_rtti_and_reflection.cpp",
+        ],
+        "fixed_wire_structs": [
+            "FrostbiteRttiStringRef32",
+            "FrostbiteRttiTypeDesc32",
+            "FrostbiteRttiClassChainNode32",
+            "FrostbiteRttiFieldInfo32",
+        ],
+        "symbol_renames": {
+            "FrostbiteRttiRuntimeOps": "FrostbiteRttiReflectionRuntimeOps",
+            "kFrostbiteGuidSizeBytes": "kFrostbiteRttiGuidSizeBytes",
+        },
+    },
+    {
+        "module": "frostbite_hot_path_callees",
+        "sources": [
+            PROFILES_DIR / "frostbite_hot_path_callees" / "frostbite_hot_path_callees.hpp",
+            PROFILES_DIR / "frostbite_hot_path_callees" / "frostbite_hot_path_callees.cpp",
+        ],
+        "fixed_wire_structs": [
+            "FrostbiteStringSpan32",
+            "FrostbiteLiteralRule32",
+            "FrostbiteLiteralTable32",
+            "FrostbiteCursorPair32",
+        ],
+    },
+    # --- Batch 2: Bulk Leaf Shards engine_bulk_leaves_7..16 (+5,000 functions) ---
+    *(
+        {
+            "module": f"engine_bulk_leaves_{shard_idx}",
+            "sources": [
+                PROFILES_DIR / f"engine_bulk_leaves_{shard_idx}" / f"engine_bulk_leaves_{shard_idx}.hpp",
+                PROFILES_DIR / f"engine_bulk_leaves_{shard_idx}" / f"engine_bulk_leaves_{shard_idx}.cpp",
+            ],
+            "fixed_wire_structs": [f"EngineBulkLeaves{shard_idx}Object"],
+        }
+        for shard_idx in range(7, 17)
+    ),
 )
 
 PARITY_DRIVER_SOURCE = r"""#include <cmath>
@@ -404,6 +668,35 @@ PARITY_DRIVER_SOURCE = r"""#include <cmath>
 #include "frostbite_math_and_io.hpp"
 #include "engine_bulk_leaves_5.hpp"
 #include "engine_bulk_leaves_6.hpp"
+#include "frostbite_vfs_and_platform.hpp"
+#include "frostbite_render_and_input.hpp"
+#include "frostbite_audio_and_net.hpp"
+#include "frostbite_entity_and_gameplay.hpp"
+#include "havok_physics_and_anim.hpp"
+#include "frostbite_ui_and_hud.hpp"
+#include "frostbite_world_and_fx.hpp"
+#include "frostbite_ai_and_pathfinding.hpp"
+#include "frostbite_weapons_and_vehicles.hpp"
+#include "frostbite_mp_and_replication.hpp"
+#include "frostbite_dx11_and_lighting.hpp"
+#include "frostbite_bundles_and_streaming.hpp"
+#include "frostbite_ragdoll_and_collision.hpp"
+#include "frostbite_scripting_and_events.hpp"
+#include "frostbite_sound_and_mixer.hpp"
+#include "frostbite_terrain_and_destruction.hpp"
+#include "frostbite_animation_and_ik.hpp"
+#include "frostbite_rtti_and_reflection.hpp"
+#include "frostbite_hot_path_callees.hpp"
+#include "engine_bulk_leaves_7.hpp"
+#include "engine_bulk_leaves_8.hpp"
+#include "engine_bulk_leaves_9.hpp"
+#include "engine_bulk_leaves_10.hpp"
+#include "engine_bulk_leaves_11.hpp"
+#include "engine_bulk_leaves_12.hpp"
+#include "engine_bulk_leaves_13.hpp"
+#include "engine_bulk_leaves_14.hpp"
+#include "engine_bulk_leaves_15.hpp"
+#include "engine_bulk_leaves_16.hpp"
 
 using namespace win2win::recovered;
 
@@ -3777,6 +4070,320 @@ bool check_engine_bulk_leaves_5_and_6() {
             vec6_buf[2u] == 204u && vec6_buf[3u] == 205u);
 }
 
+// ---------------------------------------------------------------------------
+// Modules 30..48: 19 Curated Frostbite / Havok Subsystem Profiles
+// ---------------------------------------------------------------------------
+
+bool check_frostbite_vfs_and_platform() {
+    const char* msg = "123456789";
+    const std::uint32_t crc = recovered_vfs_archive_crc32_compute(
+        reinterpret_cast<const std::uint8_t*>(msg), 9u);
+    return crc == 0xCBF43926u;
+}
+
+bool check_frostbite_render_and_input() {
+    FrostbiteRenderMat4 m{};
+    fb_render_mat4_uniform_scale(&m, 2.5f);
+    if (!approx_eq(m.rows[0].x, 2.5f) || !approx_eq(m.rows[1].y, 2.5f) ||
+        !approx_eq(m.rows[2].z, 2.5f) || !approx_eq(m.rows[3].w, 1.0f)) {
+        return false;
+    }
+    const FrostbiteRenderVec3 s{2.0f, 3.0f, 4.0f};
+    fb_render_mat4_scale_vec3(&m, &s);
+    return approx_eq(m.rows[0].x, 2.0f) && approx_eq(m.rows[1].y, 3.0f) &&
+           approx_eq(m.rows[2].z, 4.0f) && approx_eq(m.rows[3].w, 1.0f);
+}
+
+bool check_frostbite_audio_and_net() {
+    FrostbiteAudioNetBlock48f dst{};
+    FrostbiteAudioNetBlock48f src{};
+    for (std::uint32_t i = 0u; i < 48u; ++i) {
+        dst.samples[i] = static_cast<float>(i);
+        src.samples[i] = 1.5f;
+    }
+    fb_dsp_mix_add_48f(&dst, &src);
+    if (!approx_eq(dst.samples[0], 1.5f) || !approx_eq(dst.samples[47], 48.5f)) {
+        return false;
+    }
+    fb_dsp_mix_sub_48f(&dst, &src);
+    return approx_eq(dst.samples[0], 0.0f) && approx_eq(dst.samples[47], 47.0f);
+}
+
+bool check_frostbite_entity_and_gameplay() {
+    const FrostbiteEntityVec3 a{1.0f, 5.0f, -2.0f, 0.0f};
+    const FrostbiteEntityVec3 b{3.0f, 2.0f, 4.0f, 0.0f};
+    FrostbiteEntityVec3 out{};
+    FrostbiteEntityVec3* ret = fb_spatial_vec3_component_min(&out, &a, &b);
+    return ret == &out && approx_eq(out.x, 1.0f) &&
+           approx_eq(out.y, 2.0f) && approx_eq(out.z, -2.0f);
+}
+
+bool check_havok_physics_and_anim() {
+    HavokPhysVec4 v{};
+    HavokPhysVec4 s{3.0f, 0.0f, 0.0f, 0.0f};
+    if (havok_vec4_construct(&v, 1.0f, 2.0f, 3.0f, 4.0f) != &v) {
+        return false;
+    }
+    havok_vec4_mul_scalar(&v, &s);
+    return approx_eq(v.x, 3.0f) && approx_eq(v.y, 6.0f) &&
+           approx_eq(v.z, 9.0f) && approx_eq(v.w, 12.0f);
+}
+
+bool check_frostbite_ui_and_hud() {
+    if (fb_ui_clamp_i32(15, 0, 10) != 10 || fb_ui_clamp_i32(-5, 0, 10) != 0 ||
+        fb_ui_align_up_i32(17, 16) != 32 || fb_ui_ceil_log2_u32(16u) != 4u ||
+        fb_ui_ceil_log2_u32(17u) != 5u) {
+        return false;
+    }
+    std::uint8_t utf8_buf[4] = {};
+    const std::int32_t n = fb_ui_utf8_encode_codepoint(0x20AC, utf8_buf);
+    return n == 3 && utf8_buf[0] == 0xE2u && utf8_buf[1] == 0x82u && utf8_buf[2] == 0xACu;
+}
+
+bool check_frostbite_world_and_fx() {
+    const FrostbiteWorldFxVec4 v{2.0f, 4.0f, 6.0f, 8.0f};
+    FrostbiteWorldFxVec4 out{};
+    if (fb_world_vec4_div_scalar(&v, &out, 2.0f) != &out ||
+        !approx_eq(out.x, 1.0f) || !approx_eq(out.w, 4.0f)) {
+        return false;
+    }
+    const FrostbiteWorldFxGuid3 g1{{1u, 2u, 3u}};
+    const FrostbiteWorldFxGuid3 g2{{1u, 2u, 4u}};
+    if (fb_world_guid3_not_equal(&g1, &g1) != 0u ||
+        fb_world_guid3_not_equal(&g1, &g2) != 1u) {
+        return false;
+    }
+    FrostbiteWorldFxMat4 mat{};
+    fb_world_mat4_uniform_scale(&mat, 3.0f);
+    return approx_eq(mat.rows[0].x, 3.0f) && approx_eq(mat.rows[3].w, 1.0f);
+}
+
+float ai_mock_read_f32(void* ctx, std::uint32_t va) {
+    const auto* arr = static_cast<const float*>(ctx);
+    return arr[va / 4u];
+}
+
+bool check_frostbite_ai_and_pathfinding() {
+    float vecs[9] = {
+        1.0f, 0.0f, 0.0f, // va=0x00
+        1.0f, 0.0f, 0.0f, // va=0x0C
+        0.0f, 1.0f, 0.0f, // va=0x18
+    };
+    FrostbiteAiRuntimeOps ops{};
+    ops.context = vecs;
+    ops.read_f32 = &ai_mock_read_f32;
+    return fb_ai_vec3_dot_exceeds_alignment_threshold(0x00u, 0x0Cu, ops) == 1u &&
+           fb_ai_vec3_dot_exceeds_alignment_threshold(0x00u, 0x18u, ops) == 0u;
+}
+
+bool check_frostbite_weapons_and_vehicles() {
+    const float mid = fb_aim_lerp_angle_shortest(0.0f, 1.0f, 0.5f);
+    const float wrap = fb_aim_lerp_angle_shortest(3.0f, -3.0f, 0.5f);
+    return approx_eq(mid, 0.5f) && approx_eq(wrap, 3.1415927f, 1e-3f);
+}
+
+bool check_frostbite_mp_and_replication() {
+    return fb_mp_bitpack_clz64(0u) == 64u &&
+           fb_mp_bitpack_clz64(1u) == 63u &&
+           fb_mp_bitpack_needed_bits64(0xFFu) == 8u &&
+           fb_mp_bitpack_select_u32(1u, 42u, 99u) == 42u &&
+           fb_mp_bitpack_select_u32(0u, 42u, 99u) == 99u;
+}
+
+bool check_frostbite_dx11_and_lighting() {
+    FrostbiteDxStateBlob52 a{};
+    FrostbiteDxStateBlob52 b{};
+    for (std::size_t i = 0; i < sizeof(a.bytes); ++i) {
+        a.bytes[i] = static_cast<std::uint8_t>(i);
+        b.bytes[i] = static_cast<std::uint8_t>(i);
+    }
+    if (fb_dx_state_desc_52_equal(&a, &b) != 1u) {
+        return false;
+    }
+    b.bytes[17] ^= 0xFFu;
+    return fb_dx_state_desc_52_equal(&a, &b) == 0u;
+}
+
+bool check_frostbite_bundles_and_streaming() {
+    return fb_bs_bitwidth_u32(0u) == 0u &&
+           fb_bs_bitwidth_u32(0x100u) == 9u &&
+           fb_bs_resource_calc_aligned_size(1u, 1u, 1u, 1u) == 0x130u;
+}
+
+bool check_frostbite_ragdoll_and_collision() {
+    RcRagdollConstraintState st{};
+    std::memset(&st, 0xCC, sizeof(st));
+    RcRagdollConstraintState* ret = ragdoll_constraint_state_init(&st);
+    return ret == &st && st.ref_count == 1u && st.motor_mask == 0x103u && st.active_flag == 1u;
+}
+
+bool check_frostbite_scripting_and_events() {
+    return fb_se_timer_is_leap_year(2000) == 1u &&
+           fb_se_timer_is_leap_year(1900) == 0u &&
+           fb_se_timer_is_leap_year(2024) == 1u &&
+           fb_se_timer_is_leap_year(2023) == 0u &&
+           fb_se_container_size_bucket(0u) == 0x38u;
+}
+
+bool check_frostbite_sound_and_mixer() {
+    const float src[4] = {2.0f, -4.0f, 6.0f, 8.0f};
+    float dst[4] = {};
+    snd_bus_gain_scale_scalar4(dst, src, 0.5f, 4u);
+    return approx_eq(dst[0], 1.0f) && approx_eq(dst[1], -2.0f) &&
+           approx_eq(dst[2], 3.0f) && approx_eq(dst[3], 4.0f);
+}
+
+bool check_frostbite_terrain_and_destruction() {
+    return fb_td_decal_crc32_byte(1u) == 0x77073096u &&
+           fb_td_heightfield_buf_size(64u, 64u, 1u, 0u) == 0x4000u;
+}
+
+bool check_frostbite_animation_and_ik() {
+    AnimVec4 q{1.0f, -2.0f, 3.0f, -4.0f};
+    granny_quat_negate_in_place(&q);
+    if (!approx_eq(q.x, -1.0f) || !approx_eq(q.y, 2.0f) ||
+        !approx_eq(q.z, -3.0f) || !approx_eq(q.w, 4.0f)) {
+        return false;
+    }
+    AnimVec3 a{1.0f, 2.0f, 3.0f};
+    const AnimVec3 b{4.0f, 5.0f, 6.0f};
+    granny_vec3_add_in_place(&a, &b);
+    AnimVec3 scaled{};
+    granny_vec3_scale_copy(&scaled, 2.0f, &a);
+    return approx_eq(scaled.x, 10.0f) && approx_eq(scaled.y, 14.0f) && approx_eq(scaled.z, 18.0f);
+}
+
+bool check_frostbite_rtti_and_reflection() {
+    return fb_rtti_type_category_map(0u) == 0u &&
+           fb_rtti_type_category_map(2u) == 2u &&
+           fb_rtti_type_category_map(9u) == 3u &&
+           fb_rtti_hex_nibble_decode(static_cast<std::uint32_t>('a')) == 10 &&
+           fb_rtti_hex_nibble_decode(static_cast<std::uint32_t>('F')) == 15 &&
+           fb_rtti_hex_nibble_decode(static_cast<std::uint32_t>('7')) == 7 &&
+           fb_rtti_type_kind_compat(0x11u, 0x0Au) == 1u &&
+           fb_rtti_type_kind_compat(0x03u, 0x04u) == 0u;
+}
+
+std::uint8_t hp_mock_read_u8(void* ctx, std::uint32_t addr) {
+    const auto* mem = static_cast<const std::uint8_t*>(ctx);
+    return mem[addr];
+}
+
+std::uint32_t hp_mock_read_u32(void* ctx, std::uint32_t addr) {
+    const auto* mem = static_cast<const std::uint8_t*>(ctx);
+    std::uint32_t v = 0u;
+    std::memcpy(&v, mem + addr, sizeof(v));
+    return v;
+}
+
+bool check_frostbite_hot_path_callees() {
+    std::uint8_t mem[64] = {};
+    // Span at va=0x00: begin=0x10, end=0x15 ("hello")
+    const std::uint32_t begin_va = 0x10u;
+    const std::uint32_t end_va = 0x15u;
+    std::memcpy(mem + 0x00u, &begin_va, 4u);
+    std::memcpy(mem + 0x04u, &end_va, 4u);
+    std::memcpy(mem + 0x10u, "hello", 5u);
+    std::memcpy(mem + 0x20u, "hello", 6u);
+    std::memcpy(mem + 0x30u, "world", 6u);
+
+    FrostbiteHotPathRuntimeOps ops{};
+    ops.context = mem;
+    ops.read_u8 = &hp_mock_read_u8;
+    ops.read_u32 = &hp_mock_read_u32;
+    return fb_hp_str_span_equals_cstr(0x00u, 0x20u, ops) == 1u &&
+           fb_hp_str_span_equals_cstr(0x00u, 0x30u, ops) == 0u;
+}
+
+// ---------------------------------------------------------------------------
+// Modules 49..58: Bulk Leaf Shards engine_bulk_leaves_7..16 (+5,000 functions)
+// ---------------------------------------------------------------------------
+
+bool check_engine_bulk_leaves_7_to_16() {
+    EngineBulkLeaves7Object obj7{};
+    obj7.words[10u] = 0x0000005Au;
+    const std::uint8_t g7 = 0xA5u;
+    if (bulk_leaf_0040d1a0(&obj7) != 1u ||
+        bulk_leaf_00414290(&obj7) != 0x5Au ||
+        bulk_leaf_004e2ab0(&g7) != 0xA5u) {
+        return false;
+    }
+
+    EngineBulkLeaves8Object obj8{};
+    obj8.words[3u] = 0x00007B00u;
+    if (bulk_leaf_00536520(&obj8) != 3u ||
+        bulk_leaf_005358b0(&obj8) != 0x7Bu ||
+        bulk_leaf_00534200(&obj8) != 0u) {
+        return false;
+    }
+
+    EngineBulkLeaves9Object obj9{};
+    obj9.words[36u] = 0x42000000u;
+    obj9.words[10u] = 0x00000300u;
+    if (bulk_leaf_00655190(&obj9) != 36u ||
+        bulk_leaf_006a2080(&obj9) != 0x42u ||
+        bulk_leaf_0068b060(&obj9) != 1u) {
+        return false;
+    }
+
+    EngineBulkLeaves10Object obj10{};
+    obj10.words[43u] = 0x00000099u;
+    const std::uint8_t g10 = 0x3Cu;
+    if (bulk_leaf_006f5ce0(&obj10) != 11u ||
+        bulk_leaf_007b9630(&obj10) != 0x99u ||
+        bulk_leaf_0078d9a0(&g10) != 0x3Cu) {
+        return false;
+    }
+
+    EngineBulkLeaves11Object obj11{};
+    obj11.words[39u] = 0x0000AB00u;
+    obj11.words[24u] = 0x00000008u;
+    if (bulk_leaf_007ba490(&obj11, 0u) != 1u ||
+        bulk_leaf_007bc360(&obj11) != 0xABu ||
+        bulk_leaf_007be460(&obj11) != 1u) {
+        return false;
+    }
+
+    EngineBulkLeaves12Object obj12{};
+    obj12.words[15u] = 0x000000CDu;
+    obj12.words[52u] = 0x00000400u;
+    if (bulk_leaf_00877ec0(&obj12) != 21u ||
+        bulk_leaf_00877e70(&obj12) != 0xCDu ||
+        bulk_leaf_008c5c40(&obj12) != 1u) {
+        return false;
+    }
+
+    EngineBulkLeaves13Object obj13{};
+    obj13.words[4u] = 0x000000EFu;
+    if (bulk_leaf_008c78f0(&obj13) != 1u ||
+        bulk_leaf_00965520(&obj13) != 0xEFu ||
+        bulk_leaf_008c78e0(&obj13) != 0u) {
+        return false;
+    }
+
+    EngineBulkLeaves14Object obj14{};
+    obj14.words[399u] = 0x00005500u;
+    obj14.words[63u] = 0x00000002u;
+    if (bulk_leaf_00a9f660(&obj14, 0u) != 1u ||
+        bulk_leaf_00a34bc0(&obj14) != 0x55u ||
+        bulk_leaf_00ad4970(&obj14) != 1u) {
+        return false;
+    }
+
+    EngineBulkLeaves15Object obj15{};
+    obj15.words[788u] = 0x66000000u;
+    if (bulk_leaf_00b8bc80(&obj15) != 1u ||
+        bulk_leaf_00b86340(&obj15) != 0x66u ||
+        bulk_leaf_00b858d0(&obj15, 1u, 2u) != 0u) {
+        return false;
+    }
+
+    EngineBulkLeaves16Object obj16{};
+    return bulk_leaf_00c16670(&obj16) == 1u &&
+           bulk_leaf_00c0ffd0(&obj16) == 0u &&
+           bulk_leaf_00c0ff90(&obj16) == 0x014d68c8u;
+}
+
 } // namespace
 
 int main() {
@@ -3806,13 +4413,39 @@ int main() {
     const bool ok_engine_leaves_3_4 = check_engine_bulk_leaves_3_and_4();
     const bool ok_fb_math_io = check_frostbite_math_and_io();
     const bool ok_engine_leaves_5_6 = check_engine_bulk_leaves_5_and_6();
+    const bool ok_fb_vfs = check_frostbite_vfs_and_platform();
+    const bool ok_fb_render = check_frostbite_render_and_input();
+    const bool ok_fb_audio_net = check_frostbite_audio_and_net();
+    const bool ok_fb_entity = check_frostbite_entity_and_gameplay();
+    const bool ok_havok_phys = check_havok_physics_and_anim();
+    const bool ok_fb_ui = check_frostbite_ui_and_hud();
+    const bool ok_fb_world = check_frostbite_world_and_fx();
+    const bool ok_fb_ai = check_frostbite_ai_and_pathfinding();
+    const bool ok_fb_weapons = check_frostbite_weapons_and_vehicles();
+    const bool ok_fb_mp = check_frostbite_mp_and_replication();
+    const bool ok_fb_dx11 = check_frostbite_dx11_and_lighting();
+    const bool ok_fb_bundles = check_frostbite_bundles_and_streaming();
+    const bool ok_fb_ragdoll = check_frostbite_ragdoll_and_collision();
+    const bool ok_fb_script = check_frostbite_scripting_and_events();
+    const bool ok_fb_sound = check_frostbite_sound_and_mixer();
+    const bool ok_fb_terrain = check_frostbite_terrain_and_destruction();
+    const bool ok_fb_anim_ik = check_frostbite_animation_and_ik();
+    const bool ok_fb_rtti_refl = check_frostbite_rtti_and_reflection();
+    const bool ok_fb_hot_path = check_frostbite_hot_path_callees();
+    const bool ok_engine_leaves_7_16 = check_engine_bulk_leaves_7_to_16();
     const bool all_ok = is_64bit && ok_tht && ok_tls_atomic && ok_sincos && ok_vtable &&
                         ok_single_mgr && ok_timer && ok_atl_vec4 && ok_locks_ht &&
                         ok_type_cls && ok_pod_stream && ok_bulk_auto &&
                         ok_bulk_cs && ok_bulk_typeinfo && ok_havok_mopp && ok_bulk_ti4 &&
                         ok_bulk_ctors && ok_rtti_bulk && ok_havok_core && ok_engine_leaves &&
                         ok_frostbite_rtti && ok_engine_leaves_1_2 && ok_fb_mem_streams &&
-                        ok_engine_leaves_3_4 && ok_fb_math_io && ok_engine_leaves_5_6;
+                        ok_engine_leaves_3_4 && ok_fb_math_io && ok_engine_leaves_5_6 &&
+                        ok_fb_vfs && ok_fb_render && ok_fb_audio_net && ok_fb_entity &&
+                        ok_havok_phys && ok_fb_ui && ok_fb_world && ok_fb_ai &&
+                        ok_fb_weapons && ok_fb_mp && ok_fb_dx11 && ok_fb_bundles &&
+                        ok_fb_ragdoll && ok_fb_script && ok_fb_sound && ok_fb_terrain &&
+                        ok_fb_anim_ik && ok_fb_rtti_refl && ok_fb_hot_path &&
+                        ok_engine_leaves_7_16;
 
     std::printf(
         "{\"is_64bit\":%s,\"thread_handle_table\":%s,\"tls_and_atomic\":%s,"
@@ -3827,6 +4460,16 @@ int main() {
         "\"frostbite_core_rtti\":%s,\"engine_bulk_leaves_1_and_2\":%s,"
         "\"frostbite_memory_and_streams\":%s,\"engine_bulk_leaves_3_and_4\":%s,"
         "\"frostbite_math_and_io\":%s,\"engine_bulk_leaves_5_and_6\":%s,"
+        "\"frostbite_vfs_and_platform\":%s,\"frostbite_render_and_input\":%s,"
+        "\"frostbite_audio_and_net\":%s,\"frostbite_entity_and_gameplay\":%s,"
+        "\"havok_physics_and_anim\":%s,\"frostbite_ui_and_hud\":%s,"
+        "\"frostbite_world_and_fx\":%s,\"frostbite_ai_and_pathfinding\":%s,"
+        "\"frostbite_weapons_and_vehicles\":%s,\"frostbite_mp_and_replication\":%s,"
+        "\"frostbite_dx11_and_lighting\":%s,\"frostbite_bundles_and_streaming\":%s,"
+        "\"frostbite_ragdoll_and_collision\":%s,\"frostbite_scripting_and_events\":%s,"
+        "\"frostbite_sound_and_mixer\":%s,\"frostbite_terrain_and_destruction\":%s,"
+        "\"frostbite_animation_and_ik\":%s,\"frostbite_rtti_and_reflection\":%s,"
+        "\"frostbite_hot_path_callees\":%s,\"engine_bulk_leaves_7_to_16\":%s,"
         "\"all_passed\":%s,"
         "\"win64_cs_init\":%d,\"win64_cs_delete\":%d,"
         "\"win64_tls_alloc\":%d,\"win64_tls_free\":%d}\n",
@@ -3856,6 +4499,26 @@ int main() {
         ok_engine_leaves_3_4 ? "true" : "false",
         ok_fb_math_io ? "true" : "false",
         ok_engine_leaves_5_6 ? "true" : "false",
+        ok_fb_vfs ? "true" : "false",
+        ok_fb_render ? "true" : "false",
+        ok_fb_audio_net ? "true" : "false",
+        ok_fb_entity ? "true" : "false",
+        ok_havok_phys ? "true" : "false",
+        ok_fb_ui ? "true" : "false",
+        ok_fb_world ? "true" : "false",
+        ok_fb_ai ? "true" : "false",
+        ok_fb_weapons ? "true" : "false",
+        ok_fb_mp ? "true" : "false",
+        ok_fb_dx11 ? "true" : "false",
+        ok_fb_bundles ? "true" : "false",
+        ok_fb_ragdoll ? "true" : "false",
+        ok_fb_script ? "true" : "false",
+        ok_fb_sound ? "true" : "false",
+        ok_fb_terrain ? "true" : "false",
+        ok_fb_anim_ik ? "true" : "false",
+        ok_fb_rtti_refl ? "true" : "false",
+        ok_fb_hot_path ? "true" : "false",
+        ok_engine_leaves_7_16 ? "true" : "false",
         all_ok ? "true" : "false",
         g_rt.cs_init_calls,
         g_rt.cs_delete_calls,
@@ -3953,9 +4616,34 @@ def _wrap_struct_definition_with_guard(
     return text[:start] + wrapped + text[end:], True
 
 
+def apply_symbol_renames_for_staging(
+    src_path: Path,
+    symbol_renames: dict[str, str],
+) -> list[dict[str, str]]:
+    """Rename colliding module-local type/symbol names in a staged copy."""
+    if not symbol_renames:
+        return []
+    text = src_path.read_text(encoding="utf-8")
+    updated = text
+    changes: list[dict[str, str]] = []
+    for old_sym, new_sym in symbol_renames.items():
+        pat = re.compile(rf"\b{re.escape(old_sym)}\b")
+        updated, count = pat.subn(new_sym, updated)
+        if count > 0:
+            changes.append(
+                {
+                    "file": src_path.as_posix(),
+                    "adjustment": f"Renamed symbol {old_sym} -> {new_sym} ({count} occurrence(s))",
+                }
+            )
+    if changes:
+        src_path.write_text(updated, encoding="utf-8")
+    return changes
+
+
 def deduplicate_shared_structs_in_header(
     hpp_path: Path,
-    struct_names: list[str] | tuple[str, ...] = ("CriticalSection32",),
+    struct_names: list[str] | tuple[str, ...] = ("CriticalSection32", "FrostbiteGuid128"),
 ) -> list[dict[str, str]]:
     """Guard duplicated struct definitions in widened / staged header copies."""
     text = hpp_path.read_text(encoding="utf-8")
@@ -4161,7 +4849,8 @@ def compile_native_x64_exe(
             "/std:c++17",
             "/EHsc",
             "/O2",
-            "/W3",
+            "/W4",
+            "/wd4324",
             "/D_CRT_SECURE_NO_WARNINGS",
         ]
         for inc in include_dirs:
@@ -4247,13 +4936,25 @@ def compile_native_x64_exe(
         capture_output=True,
         text=True,
         check=False,
-        timeout=120,
+        timeout=240,
     )
     if proc.returncode != 0 or not out_exe.is_file():
         raise RuntimeError(
             f"Native x64 compilation failed (rc={proc.returncode}) with {compiler_kind}:\n"
             f"CMD: {' '.join(cmd)}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
         )
+    if compiler_kind == "cl":
+        combined_out = proc.stdout + "\n" + proc.stderr
+        warn_lines = [
+            ln.strip()
+            for ln in combined_out.splitlines()
+            if re.search(r":\s*warning\s+C\d+:", ln)
+        ]
+        if warn_lines:
+            raise RuntimeError(
+                f"Native x64 MSVC /W4 compilation emitted {len(warn_lines)} warning(s):\n"
+                + "\n".join(warn_lines[:20])
+            )
     return cmd
 
 
@@ -4314,18 +5015,23 @@ def run_verification(
     ) -> tuple[str, dict[str, Any], list[dict[str, str]]]:
         mod_name = mod["module"]
         guard_structs: list[str] = list(mod.get("guard_x86_static_assert_structs", []))
+        symbol_renames: dict[str, str] = dict(mod.get("symbol_renames", {}))
         mod_staging_adjustments: list[dict[str, str]] = []
 
         input_sources: list[Path] = []
-        if guard_structs:
+        if guard_structs or symbol_renames:
             mod_staged = staged_root / mod_name
             mod_staged.mkdir(parents=True, exist_ok=True)
             for src in mod["sources"]:
                 dst = mod_staged / src.name
                 shutil.copy2(src, dst)
-                if dst.suffix.lower() in (".h", ".hpp"):
+                if guard_structs and dst.suffix.lower() in (".h", ".hpp"):
                     mod_staging_adjustments.extend(
                         guard_x86_static_asserts_for_staging(dst, guard_structs)
+                    )
+                if symbol_renames:
+                    mod_staging_adjustments.extend(
+                        apply_symbol_renames_for_staging(dst, symbol_renames)
                     )
                 input_sources.append(dst.resolve())
         else:
@@ -4350,7 +5056,7 @@ def run_verification(
         )
         return mod_name, w_report, mod_staging_adjustments
 
-    max_widen_workers = max(1, min(8, os.cpu_count() or 4, len(TARGET_MODULES)))
+    max_widen_workers = max(1, min(12, os.cpu_count() or 8, len(TARGET_MODULES)))
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_widen_workers) as pool:
         widen_futures = [pool.submit(_widen_one_module, mod) for mod in TARGET_MODULES]
         widen_results = [fut.result() for fut in widen_futures]
@@ -4493,14 +5199,19 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Stage S5 native x64 widening, compilation, PE32+ verification, "
-            "and multi-launch behavioral parity verifier across all 29 BFBC2 profiles."
+            f"and multi-launch behavioral parity verifier across all {len(TARGET_MODULES)} BFBC2 profiles."
         )
     )
     parser.add_argument(
         "--out",
         type=Path,
-        required=True,
+        default=None,
         help="Output directory for widened sources, native_x64_parity.exe, and report.",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Verify all registered BFBC2 native x64 modules (default behavior).",
     )
     parser.add_argument(
         "--launches",
@@ -4516,22 +5227,35 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    t_total = time.perf_counter()
+    out_dir = args.out
+    tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
+    if out_dir is None:
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="w2w_native_x64_all_")
+        out_dir = Path(tmp_ctx.name) / "out"
+
     try:
         report = run_verification(
-            args.out,
+            out_dir,
             launches=args.launches,
             compiler=args.compiler,
         )
     except Exception as exc:
         print(f"verify_native_x64_profile error: {exc}", file=sys.stderr)
         return 2
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
 
+    elapsed_s = round(time.perf_counter() - t_total, 2)
     print(
         f"verify_native_x64_profile: modules={len(report['modules'])} "
         f"machine={report['machine']} "
         f"compiler={report['compiler']['kind']} "
         f"launches={report['launches']} "
         f"median_ms={report['median_ms']} "
+        f"widening_s={report['widening_elapsed_s']} "
+        f"total_s={elapsed_s} "
         f"all_passed={report['all_passed']}"
     )
     return 0 if report["all_passed"] else 1

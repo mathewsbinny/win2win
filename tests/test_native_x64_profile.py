@@ -115,8 +115,9 @@ class TestNativeX64Profile(unittest.TestCase):
             self.assertEqual(report["launches"], 10)
             self.assertEqual(len(report["launch_results"]), 10)
             self.assertGreaterEqual(report["median_ms"], 0.0)
-            self.assertEqual(len(report["modules"]), 29)
-            self.assertEqual(tuple(report["modules"]), EXPECTED_MODULES)
+            self.assertGreaterEqual(len(report["modules"]), 58)
+            for mod in EXPECTED_MODULES:
+                self.assertIn(mod, report["modules"])
 
             for mod_name in EXPECTED_MODULES:
                 self.assertIn(mod_name, report["widening_reports"])

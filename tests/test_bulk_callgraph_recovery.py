@@ -1341,6 +1341,201 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
             self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
             self.assertEqual(width_report["summary"]["function_count"], 6)
 
+    def test_wave26_indexed_byte_ptr2_null_branch_byval_and_companion_loop(self) -> None:
+        """Verify Wave 26A expansions: byte-indexed ptr, ptr2 indexed + sub-scaled, REG8_HI/not/lea-esp,
+        by-value stack-struct arg cleanup, unreachable null-branch raw RMW, and counted-loop companion ptr2."""
+        image_base = 0x00400000
+        sec_align = 0x1000
+        file_align = 0x200
+        text_rva = 0x1000
+        text_size = 0x1000
+        data_rva = 0x2000
+        data_size = 0x200
+        text_va = image_base + text_rva
+        text = bytearray(b"\xCC" * text_size)
+        data = bytearray(data_size)
+
+        callee_0 = text_va + 0x20
+        callee_std4 = text_va + 0x30
+        callee_std8 = text_va + 0x40
+        text[callee_0 - text_va : callee_0 - text_va + 1] = b"\xC3"
+        text[callee_std4 - text_va : callee_std4 - text_va + 3] = b"\xC2\x04\x00"
+        text[callee_std8 - text_va : callee_std8 - text_va + 3] = b"\xC2\x08\x00"
+
+        def _rel32(from_va: int, to_va: int) -> bytes:
+            return struct.pack("<i", to_va - (from_va + 5))
+
+        # 1) Unaligned byte-indexed array read/write (`idx_scale == 1, size == 1`)
+        fn1_va = text_va + 0x100
+        code1 = (
+            b"\x8B\x41\x04"                                  # mov eax, [ecx + 4]
+            + b"\x8B\x54\x24\x04"                            # mov edx, [esp + 4]
+            + b"\xC6\x04\x10\x01"                            # mov byte ptr [eax + edx], 1
+            + b"\x0F\xB6\x04\x10"                            # movzx eax, byte ptr [eax + edx]
+            + b"\x50"                                        # push eax
+            + b"\xE8" + _rel32(fn1_va + 16, callee_std4)     # call callee_std4
+            + b"\xC2\x04\x00"                                # ret 4
+        )
+        text[fn1_va - text_va : fn1_va - text_va + len(code1)] = code1
+
+        # 2) ptr2 indexed read + sub of two idx_scaled (`(i << 4) - i = 15*i`, eff_st = 60)
+        fn2_va = text_va + 0x180
+        code2 = (
+            b"\x8B\x41\x08"                                  # mov eax, [ecx + 8]
+            + b"\x8B\xD0"                                    # mov edx, eax
+            + b"\xC1\xE2\x04"                                # shl edx, 4
+            + b"\x2B\xD0"                                    # sub edx, eax
+            + b"\x8B\x44\x24\x04"                            # mov eax, [esp + 4]
+            + b"\x8B\x00"                                    # mov eax, [eax]
+            + b"\x8B\x44\x90\x04"                            # mov eax, [eax + edx*4 + 4]
+            + b"\x50"                                        # push eax
+            + b"\xE8" + _rel32(fn2_va + 21, callee_std4)     # call callee_std4
+            + b"\xC2\x04\x00"                                # ret 4
+        )
+        text[fn2_va - text_va : fn2_va - text_va + len(code2)] = code2
+
+        # 3) REG8_HI (`dh`), `not al`, and `lea esp, [ebp - 4]` epilogue
+        fn3_va = text_va + 0x200
+        code3 = (
+            b"\x55"                                          # push ebp
+            + b"\x8B\xEC"                                    # mov ebp, esp
+            + b"\x56"                                        # push esi
+            + b"\x83\xEC\x04"                                # sub esp, 4
+            + b"\x66\x8B\x51\x04"                            # mov dx, word ptr [ecx + 4]
+            + b"\x8A\x41\x08"                                # mov al, byte ptr [ecx + 8]
+            + b"\xF6\xD0"                                    # not al
+            + b"\x3A\xC6"                                    # cmp al, dh
+            + b"\x74\x05"                                    # je +5
+            + b"\xE8" + _rel32(fn3_va + 20, callee_0)        # call callee_0
+            + b"\x8D\x65\xFC"                                # lea esp, [ebp - 4]
+            + b"\x5E"                                        # pop esi
+            + b"\x5D"                                        # pop ebp
+            + b"\xC3"                                        # ret
+        )
+        text[fn3_va - text_va : fn3_va - text_va + len(code3)] = code3
+
+        # 4) MSVC by-value stack-struct argument cleanup (`sub esp, 8; mov eax, esp; ...; call callee_std8; pop esi; ret`)
+        fn4_va = text_va + 0x280
+        code4 = (
+            b"\x56"                                          # push esi
+            + b"\x8B\xF1"                                    # mov esi, ecx
+            + b"\x83\xEC\x08"                                # sub esp, 8
+            + b"\x8B\xC4"                                    # mov eax, esp
+            + b"\xC7\x00\x01\x00\x00\x00"                    # mov dword ptr [eax], 1
+            + b"\xC7\x40\x04\x02\x00\x00\x00"                # mov dword ptr [eax + 4], 2
+            + b"\x8B\xCE"                                    # mov ecx, esi
+            + b"\xE8" + _rel32(fn4_va + 23, callee_std8)     # call callee_std8
+            + b"\x5E"                                        # pop esi
+            + b"\xC3"                                        # ret
+        )
+        text[fn4_va - text_va : fn4_va - text_va + len(code4)] = code4
+
+        # 5) Unreachable null-branch raw RMW (`or word ptr [eax + 0xa], 0x2000` on `arg0 == 0` branch)
+        fn5_va = text_va + 0x300
+        code5 = (
+            b"\x8B\xC1"                                      # mov eax, ecx
+            + b"\x8B\x4C\x24\x04"                            # mov ecx, [esp + 4]
+            + b"\x85\xC9"                                    # test ecx, ecx
+            + b"\x74\x0F"                                    # je +15 (to xor eax, eax)
+            + b"\x50"                                        # push eax
+            + b"\xE8" + _rel32(fn5_va + 11, callee_std4)     # call callee_std4
+            + b"\x66\x81\x48\x0A\x00\x20"                    # or word ptr [eax + 0xa], 0x2000
+            + b"\xC2\x04\x00"                                # ret 4
+            + b"\x33\xC0"                                    # xor eax, eax
+            + b"\x66\x81\x48\x0A\x00\x20"                    # or word ptr [eax + 0xa], 0x2000
+            + b"\xC2\x04\x00"                                # ret 4
+        )
+        text[fn5_va - text_va : fn5_va - text_va + len(code5)] = code5
+
+        # 6) Counted loop with companion pointer (`extra_ptr_strides`) doing ptr2 deref
+        fn6_va = text_va + 0x380
+        code6 = (
+            b"\x56"                                          # push esi
+            + b"\x8B\xF1"                                    # mov esi, ecx
+            + b"\x33\xC0"                                    # xor eax, eax
+            + b"\x39\x46\x08"                                # cmp [esi + 8], eax
+            + b"\x76\x16"                                    # jbe done (+22)
+            + b"\x8B\x4E\x04"                                # mov ecx, [esi + 4]
+            # loop (+13):
+            + b"\x8B\x11"                                    # mov edx, [ecx]
+            + b"\x8B\x52\x04"                                # mov edx, [edx + 4]
+            + b"\x01\x56\x0C"                                # add [esi + 0xc], edx
+            + b"\x83\xC0\x01"                                # add eax, 1
+            + b"\x83\xC1\x04"                                # add ecx, 4
+            + b"\x3B\x46\x08"                                # cmp eax, [esi + 8]
+            + b"\x72\xED"                                    # jb loop (-19)
+            # done (+32):
+            + b"\x8B\xCE"                                    # mov ecx, esi
+            + b"\xE8" + _rel32(fn6_va + 34, callee_0)        # call callee_0
+            + b"\x5E"                                        # pop esi
+            + b"\xC3"                                        # ret
+        )
+        text[fn6_va - text_va : fn6_va - text_va + len(code6)] = code6
+
+        dos = bytearray(0x80)
+        dos[0:2] = b"MZ"
+        struct.pack_into("<I", dos, 0x3C, 0x80)
+        pe_sig = b"PE\x00\x00"
+        coff = struct.pack("<HHIIIHH", 0x014C, 2, 0, 0, 0, 0xE0, 0x0102)
+        opt = struct.pack(
+            "<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII",
+            0x010B, 14, 0, text_size, data_size, 0, text_rva, text_rva, data_rva,
+            image_base, sec_align, file_align, 6, 0, 0, 0, 6, 0, 0, 0x3000, file_align,
+            0, 3, 0, 0x100000, 0x1000, 0x100000, 0x1000, 0, 16,
+        ) + (b"\x00" * (16 * 8))
+
+        def section_hdr(name: bytes, vsize: int, rva: int, raw_size: int, raw_ptr: int, chars: int) -> bytes:
+            return struct.pack("<8sIIIIIIHHI", name.ljust(8, b"\x00")[:8], vsize, rva, raw_size, raw_ptr, 0, 0, 0, 0, chars)
+
+        sec_headers = (
+            section_hdr(b".text", text_size, text_rva, text_size, 0x200, 0x60000020)
+            + section_hdr(b".data", data_size, data_rva, data_size, 0x200 + text_size, 0xC0000040)
+        )
+        headers = bytearray(dos + pe_sig + coff + opt + sec_headers)
+        headers.extend(b"\x00" * (file_align - len(headers)))
+        pe_bytes = bytes(headers + text + data)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synth_w26a.exe"
+            pe_path.write_bytes(pe_bytes)
+
+            census = bulk_callgraph_recovery.scan_callgraph_functions(pe_path, scan_mode="full")
+            found_vas = {f["va"] for f in census["functions"]}
+            expected_vas = {
+                f"0x{fn1_va:08x}",
+                f"0x{fn2_va:08x}",
+                f"0x{fn3_va:08x}",
+                f"0x{fn4_va:08x}",
+                f"0x{fn5_va:08x}",
+                f"0x{fn6_va:08x}",
+            }
+            self.assertEqual(found_vas, expected_vas)
+
+            prof_dir = tmp_path / "synth_w26a_prof"
+            summary = bulk_callgraph_recovery.emit_declarative_profile(
+                census, out_dir=prof_dir, profile_name="synth_w26a_prof"
+            )
+            self.assertEqual(summary["function_count"], 6)
+
+            emu_out = tmp_path / "emu_out"
+            subprocess.run(
+                [
+                    sys.executable, "-B", str(SRC_RECON_DIR / "run_profile.py"),
+                    "--profile", str(prof_dir / "profile.json"),
+                    "--image", str(pe_path),
+                    "--out", str(emu_out),
+                    "--emulate-only",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            width_report = classify_widths.classify_files([prof_dir / "synth_w26a_prof.hpp"])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["function_count"], 6)
+
 
 if __name__ == "__main__":
     unittest.main()
