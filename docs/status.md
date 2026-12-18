@@ -33,7 +33,7 @@ See [`GOALS.md`](../GOALS.md) for the formal two-phase mission, [`reconstruction
 
 - **Verified Function Coverage:** **99,657 unique verified x86 functions (`101.3%` of the 98,358 pinned function index)** across **249** declarative local profiles (**0 overlaps**, **0 warnings**, **0 unknown width fields**).
 - **Live Hybrid Detours:** **97,613** unique verified fail-closed hybrid hooks (**`99.24%`**, `imports=['kernel32.dll']` only) and **69,593** simultaneous live detours inside `BFBC2Game.exe` (**0 crashes**, **0 fallbacks**).
-- **Standalone Win32 PE32 `.exe`:** `build_standalone_win32.py` directly links **140 real BFBC2 modules (51,990 functions)** into a **15.35 MiB standalone Win32 PE32 `.exe`** (`bfbc2_standalone_mega.exe`) passing **10/10 deterministic launches**.
+- **Standalone Win32 PE32 `.exe`:** `build_standalone_win32.py` compiles & direct-links **ALL 249 / 249 local BFBC2 modules (`99,744` functions)** into a single **34.2 MB standalone Win32 PE32 `.exe`** (`bfbc2_standalone_full.exe`, **`195,186`** direct C++ calls + **`12,654`** IAT/CRT bridged calls, `0` MSVC `/W4 /WX` warnings) passing **10/10** deterministic native Win32 launches.
 
 ---
 
@@ -43,7 +43,8 @@ See [`GOALS.md`](../GOALS.md) for the formal two-phase mission, [`reconstruction
 |---|---|---|
 | **Width Classification & Dual-Arch Asserts** | `classify_widths.py` | Clang AST + dual-arch MSVC `static_assert`s (`_M_IX86` / `_M_X64`) + GPU/HLSL 16-byte `fixed_wire_struct` pinning (**0 unknown width fields**). |
 | **Clang AST x64 Widener** | `widen_x64.py` | Automated pointer, calling-convention, and Win32 API widening; fail-closed on ambiguous narrowing or wire-struct widening. |
-| **Native AMD64 PE32+ Shield** | `verify_native_x64_profile.py` | **103** verified native AMD64 PE32+ modules (**34,988** widened functions) passing **10/10** fresh native Win64 launches. |
+| **Native AMD64 PE32+ Shield** | `verify_native_x64_profile.py` | **188** verified native AMD64 PE32+ modules (**`76,588`** widened functions = **`77.9%`** of 98,358) passing **10/10** fresh native Win64 launches. |
+| **Standalone Native AMD64 `.exe`** | `build_standalone_x64.py` | Widens & links **39 real BFBC2 subsystems (`10,728` functions)** into an **872 KB standalone native AMD64 PE32+ `.exe`** (`bfbc2_standalone_x64_core.exe`, `HIGHENTROPYVA`, `above_4gb_verified=true`, **10/10** native Win64 launches). |
 | **>4 GB High-Address Torture** | `verify_high_addr_x64.py` | **14** >4 GB `MEM_TOP_DOWN` subsystems verified with **0 truncations** (`win2win.py high-addr`). |
 | **Autonomous Pipeline & Perf Gate** | `run_autonomous_pipeline.py`, `perf_regression_gate.py` | Unattended Win32→x64 pipeline (`win2win.py convert`) and **8** real subsystems benchmarked at **`1.934x` geomean / `3.675x` weighted** native x64 speedup (**100% bit-exact parity**, `win2win.py perf`). |
 

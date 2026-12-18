@@ -91,11 +91,144 @@ STATE_META: dict[str, dict[str, str]] = {
 }
 
 
+def _eval_int_node(node: ast.AST) -> int | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return node.value
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, ast.USub)
+        and isinstance(node.operand, ast.Constant)
+        and isinstance(node.operand.value, int)
+        and not isinstance(node.operand.value, bool)
+    ):
+        return -node.operand.value
+    return None
+
+
+def _eval_iterable_node(node: ast.AST) -> list[Any] | None:
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "range"
+        and not node.keywords
+        and 1 <= len(node.args) <= 3
+    ):
+        int_args: list[int] = []
+        for arg in node.args:
+            val = _eval_int_node(arg)
+            if val is None:
+                return None
+            int_args.append(val)
+        return list(range(*int_args))
+    if isinstance(node, (ast.Tuple, ast.List)):
+        items: list[Any] = []
+        for elt in node.elts:
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, (int, str)):
+                items.append(elt.value)
+            else:
+                return None
+        return items
+    return None
+
+
+def _eval_str_node(node: ast.AST, env: dict[str, Any]) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name) and node.id in env:
+        return str(env[node.id])
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _eval_str_node(node.left, env)
+        right = _eval_str_node(node.right, env)
+        if left is not None and right is not None:
+            return left + right
+        return None
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for val in node.values:
+            if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                parts.append(val.value)
+            elif isinstance(val, ast.FormattedValue):
+                inner: Any = None
+                if isinstance(val.value, ast.Name) and val.value.id in env:
+                    inner = env[val.value.id]
+                else:
+                    inner_int = _eval_int_node(val.value)
+                    if inner_int is not None:
+                        inner = inner_int
+                    else:
+                        inner = _eval_str_node(val.value, env)
+                if inner is None:
+                    return None
+                spec = ""
+                if val.format_spec is not None:
+                    spec_str = _eval_str_node(val.format_spec, env)
+                    if spec_str is None:
+                        return None
+                    spec = spec_str
+                parts.append(format(inner, spec))
+            else:
+                return None
+        return "".join(parts)
+    return None
+
+
+def _extract_module_from_dict(dict_node: ast.Dict, env: dict[str, Any]) -> str | None:
+    for k, v in zip(dict_node.keys, dict_node.values):
+        if isinstance(k, ast.Constant) and k.value == "module":
+            return _eval_str_node(v, env)
+    return None
+
+
+def _collect_modules_from_comp(
+    elt_node: ast.AST,
+    generators: list[ast.comprehension],
+    env: dict[str, Any],
+    modules: set[str],
+) -> None:
+    if not generators:
+        if isinstance(elt_node, ast.Dict):
+            mod = _extract_module_from_dict(elt_node, env)
+            if mod is not None:
+                modules.add(mod)
+        return
+    gen = generators[0]
+    if not isinstance(gen.target, ast.Name):
+        return
+    values = _eval_iterable_node(gen.iter)
+    if values is None:
+        return
+    var_name = gen.target.id
+    for val in values:
+        next_env = dict(env)
+        next_env[var_name] = val
+        _collect_modules_from_comp(elt_node, generators[1:], next_env, modules)
+
+
+def _collect_modules_from_sequence(node: ast.AST, modules: set[str]) -> None:
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        _collect_modules_from_sequence(node.left, modules)
+        _collect_modules_from_sequence(node.right, modules)
+        return
+    if not isinstance(node, (ast.Tuple, ast.List)):
+        return
+    for elt in node.elts:
+        if isinstance(elt, ast.Dict):
+            mod = _extract_module_from_dict(elt, {})
+            if mod is not None:
+                modules.add(mod)
+        elif isinstance(elt, ast.Starred) and isinstance(
+            elt.value, (ast.GeneratorExp, ast.ListComp)
+        ):
+            _collect_modules_from_comp(elt.value.elt, elt.value.generators, {}, modules)
+
+
 def discover_native_x64_modules(verifier_path: Path | None = None) -> set[str]:
     """Extract the native x64 widened module names from verify_native_x64_profile.py.
 
-    Uses AST parsing so this helper has zero external dependencies (does not require
-    ``pefile`` or other optional runtime libraries).
+    Uses pure AST parsing (supporting both literal dict entries and starred
+    ``range(...)`` comprehensions with f-strings) so this helper has zero
+    external dependencies (does not require ``pefile`` or other optional
+    runtime libraries).
     """
     path = verifier_path or DEFAULT_X64_VERIFIER
     if not path.exists():
@@ -120,18 +253,7 @@ def discover_native_x64_modules(verifier_path: Path | None = None) -> set[str]:
                     break
         if target_name != "TARGET_MODULES" or value_node is None:
             continue
-        if isinstance(value_node, (ast.Tuple, ast.List)):
-            for elt in value_node.elts:
-                if not isinstance(elt, ast.Dict):
-                    continue
-                for k, v in zip(elt.keys, elt.values):
-                    if (
-                        isinstance(k, ast.Constant)
-                        and k.value == "module"
-                        and isinstance(v, ast.Constant)
-                        and isinstance(v.value, str)
-                    ):
-                        modules.add(v.value)
+        _collect_modules_from_sequence(value_node, modules)
         break
     return modules
 
@@ -182,6 +304,10 @@ def classify_subsystem(profile_name: str) -> str:
         return "Engine Bulk Leaves"
     if low.startswith("engine_bulk_callgraph"):
         return "Engine Bulk Callgraph"
+    if low.startswith("engine_bulk_cfg"):
+        return "Engine Bulk CFG"
+    if low.startswith("engine_ghidra_giant"):
+        return "Engine Ghidra Giants"
     return "Other"
 
 

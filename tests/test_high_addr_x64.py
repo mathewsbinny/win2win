@@ -29,10 +29,25 @@ EXPECTED_DEFAULT_PROFILES: tuple[str, ...] = (
     "frostbite_hot_path_callees_2",
     "engine_bulk_leaves_0",
     "engine_bulk_leaves_1",
+    "engine_bulk_leaves_2",
+    "engine_bulk_leaves_3",
     "engine_bulk_cfg_0",
+    "engine_bulk_cfg_1",
+    "engine_bulk_cfg_2",
+    "engine_bulk_cfg_3",
+    "engine_bulk_cfg_4",
+    "engine_bulk_cfg_5",
+    "engine_bulk_callgraph_0",
+    "engine_bulk_callgraph_1",
+    "engine_bulk_callgraph_2",
+    "frostbite_top_blockers",
     "engine_ghidra_giant_0",
     "startup_slots_01405b6c",
+    "startup_slots_01405b74",
     "startup_slots_01405b80",
+    "startup_slots_01405b8c",
+    "startup_slots_01405b9c",
+    "startup_slots_01405bb4",
 )
 
 
@@ -128,7 +143,8 @@ class TestHighAddrX64(unittest.TestCase):
         "BFBC2 profiles not materialized locally (clean-room repo)",
     )
     def test_high_addr_x64_self_test_all_profiles(self) -> None:
-        """Run full 14-profile --self-test proving >4 GB MEM_TOP_DOWN allocations, 0 truncations, and 0xC0000005 probe."""
+        """Run full 29-profile --self-test proving >4 GB MEM_TOP_DOWN allocations, 0 truncations, and 0xC0000005 probe."""
+        self.assertGreaterEqual(len(EXPECTED_DEFAULT_PROFILES), 25)
         with tempfile.TemporaryDirectory(prefix="w2w_high_addr_test_") as tmp:
             out_dir = Path(tmp) / "out"
             json_out = Path(tmp) / "high-addr-report.json"
@@ -147,7 +163,7 @@ class TestHighAddrX64(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=180,
+                timeout=300,
             )
             diag = f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
             self.assertEqual(proc.returncode, 0, msg=diag)

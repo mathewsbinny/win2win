@@ -243,7 +243,7 @@ class TestPerfRegressionGateLiveMSVC(unittest.TestCase):
     )
     def test_live_recovered_subsystems_bit_exact_and_fast(self) -> None:
         all_subs = list(perf_regression_gate.DEFAULT_SUBSYSTEM_ORDER)
-        self.assertGreaterEqual(len(all_subs), 6)
+        self.assertGreaterEqual(len(all_subs), 12)
         report = perf_regression_gate.run_live_gate(
             subsystems=all_subs,
             iterations=12000,

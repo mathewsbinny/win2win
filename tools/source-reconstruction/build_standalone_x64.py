@@ -17,6 +17,7 @@ and emits a `win2win.standalone-x64-build.v1` JSON receipt.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -1230,11 +1231,45 @@ def _emit_widened_cmake(exe_target: str, sources: Sequence[str]) -> str:
     )
 
 
+def _widen_single_file(
+    task: tuple[str, bool, bool, list[str]],
+) -> tuple[str, dict[str, int]]:
+    """Worker to widen a single staged `.hpp` or `.cpp` file for native x64."""
+    path_str, is_header, is_decls_header, host_typedefs = task
+    fpath = Path(path_str)
+    text = fpath.read_text(encoding="utf-8", errors="ignore")
+    guarded = 0
+    asm_lowered = 0
+    if is_header:
+        if is_decls_header:
+            text = _patch_linked_decls_for_x64_arena(text)
+        text, guarded = _guard_x86_pointer_static_asserts(text)
+    else:
+        text, asm_lowered = _lower_x86_inline_asm_for_x64(text)
+
+    rewritten, _edits, counts = widen_x64.rewrite_source(
+        text,
+        host_address_typedefs=host_typedefs,
+        rewrite_win32_apis=True,
+        strip_x86_calling_conventions=True,
+    )
+    fpath.write_text(rewritten, encoding="utf-8", newline="\n")
+    return fpath.name, {
+        "files_widened": 1,
+        "calling_conventions_stripped": counts["calling_convention"],
+        "win32_apis_rewritten": counts["win32_api"],
+        "host_address_typedefs_widened": counts["host_address_typedef"],
+        "x86_static_asserts_guarded": guarded,
+        "x86_inline_asm_lowered": asm_lowered,
+    }
+
+
 def _widen_staged_source_tree(
     widened_src_dir: Path,
     headers: Sequence[str],
     sources: Sequence[str],
     decls_header: str,
+    workers: int | None = None,
 ) -> dict[str, int]:
     """Run `widen_x64.py` rewrites + x64 safety lowerings across every staged `.hpp`/`.cpp`."""
     stats = {
@@ -1247,48 +1282,56 @@ def _widen_staged_source_tree(
     }
     host_typedefs = list(DEFAULT_HOST_ADDRESS_TYPEDEFS)
 
+    tasks: list[tuple[str, bool, bool, list[str]]] = []
     all_headers = list(dict.fromkeys([*headers, decls_header]))
     for hname in all_headers:
         hpath = widened_src_dir / hname
-        if not hpath.is_file():
-            continue
-        text = hpath.read_text(encoding="utf-8", errors="ignore")
-        if hname == decls_header:
-            text = _patch_linked_decls_for_x64_arena(text)
-        text, guarded = _guard_x86_pointer_static_asserts(text)
-        rewritten, _edits, counts = widen_x64.rewrite_source(
-            text,
-            host_address_typedefs=host_typedefs,
-            rewrite_win32_apis=True,
-            strip_x86_calling_conventions=True,
-        )
-        hpath.write_text(rewritten, encoding="utf-8", newline="\n")
-        stats["files_widened"] += 1
-        stats["calling_conventions_stripped"] += counts["calling_convention"]
-        stats["win32_apis_rewritten"] += counts["win32_api"]
-        stats["host_address_typedefs_widened"] += counts["host_address_typedef"]
-        stats["x86_static_asserts_guarded"] += guarded
+        if hpath.is_file():
+            tasks.append((str(hpath), True, hname == decls_header, host_typedefs))
 
     for cname in sources:
         cpath = widened_src_dir / cname
-        if not cpath.is_file():
-            continue
-        text = cpath.read_text(encoding="utf-8", errors="ignore")
-        text, asm_lowered = _lower_x86_inline_asm_for_x64(text)
-        rewritten, _edits, counts = widen_x64.rewrite_source(
-            text,
-            host_address_typedefs=host_typedefs,
-            rewrite_win32_apis=True,
-            strip_x86_calling_conventions=True,
-        )
-        cpath.write_text(rewritten, encoding="utf-8", newline="\n")
-        stats["files_widened"] += 1
-        stats["calling_conventions_stripped"] += counts["calling_convention"]
-        stats["win32_apis_rewritten"] += counts["win32_api"]
-        stats["host_address_typedefs_widened"] += counts["host_address_typedef"]
-        stats["x86_inline_asm_lowered"] += asm_lowered
+        if cpath.is_file():
+            tasks.append((str(cpath), False, False, host_typedefs))
+
+    effective_workers = (
+        max(1, int(workers))
+        if workers is not None
+        else min(max(1, os.cpu_count() or 4), 8)
+    )
+
+    if effective_workers > 1 and len(tasks) >= 16:
+        try:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=effective_workers) as pool:
+                results = list(pool.map(_widen_single_file, tasks))
+        except (OSError, PermissionError):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=effective_workers) as pool:
+                results = list(pool.map(_widen_single_file, tasks))
+    else:
+        results = [_widen_single_file(t) for t in tasks]
+
+    for _fname, fstats in results:
+        for k, v in fstats.items():
+            stats[k] += v
 
     return stats
+
+
+def _parse_msvc_failing_files(build_output: str) -> dict[str, str]:
+    """Extract failing source/header basenames (lowercased) -> first MSVC error line."""
+    err_re = re.compile(
+        r"^\s*(?P<path>[^(\r\n]+?)\(\d+(?:,\d+)?\)\s*:\s*(?:fatal\s+)?error\s+C\d+\s*:\s*(?P<msg>.+)$"
+    )
+    failing: dict[str, str] = {}
+    for line in build_output.splitlines():
+        m = err_re.match(line)
+        if not m:
+            continue
+        raw_path = m.group("path").strip().strip('"')
+        basename = Path(raw_path).name.lower()
+        if basename and basename not in failing:
+            failing[basename] = line.strip()
+    return failing
 
 
 def _compile_standalone_msvc_x64(
@@ -1296,13 +1339,20 @@ def _compile_standalone_msvc_x64(
     widened_src_dir: Path,
     sources: Sequence[str],
     exe_name: str,
-) -> tuple[subprocess.CompletedProcess[str], float]:
+    compile_batch_size: int = 40,
+    continue_on_compile_error: bool = False,
+) -> tuple[subprocess.CompletedProcess[str], float, int]:
     """Compile and link all widened x64 `.cpp` TUs into a Win64 PE32+ `.exe` with MSVC `/W4 /WX`."""
     obj_dir = out_dir / "obj"
+    if obj_dir.exists():
+        shutil.rmtree(obj_dir)
     obj_dir.mkdir(parents=True, exist_ok=True)
 
-    compile_rsp = out_dir / "msvc_x64_compile.rsp"
-    compile_lines = [
+    # Remove any stale batch response files from previous runs
+    for old_rsp in out_dir.glob("msvc_x64_compile_batch_*.rsp"):
+        old_rsp.unlink(missing_ok=True)
+
+    base_compile_flags = [
         "/nologo",
         "/c",
         "/MD",
@@ -1317,12 +1367,31 @@ def _compile_standalone_msvc_x64(
         f'/I"{widened_src_dir}"',
         f'/Fo"{obj_dir}\\\\"',
     ]
+
+    compile_rsp = out_dir / "msvc_x64_compile.rsp"
+    all_compile_lines = list(base_compile_flags)
     obj_paths: list[Path] = []
+    src_paths: list[Path] = []
     for src in sources:
         src_path = widened_src_dir / src
-        compile_lines.append(f'"{src_path}"')
+        src_paths.append(src_path)
+        all_compile_lines.append(f'"{src_path}"')
         obj_paths.append(obj_dir / f"{src_path.stem}.obj")
-    compile_rsp.write_text("\r\n".join(compile_lines) + "\r\n", encoding="utf-8")
+    compile_rsp.write_text("\r\n".join(all_compile_lines) + "\r\n", encoding="utf-8")
+
+    # Chunk large multi-module builds into bounded cl.exe /MP batches to stay well
+    # within compiler memory limits across 200+ translation units.
+    batch_rsps: list[Path] = []
+    effective_batch = max(1, int(compile_batch_size))
+    if len(src_paths) <= effective_batch:
+        batch_rsps.append(compile_rsp)
+    else:
+        for batch_idx in range(0, len(src_paths), effective_batch):
+            chunk = src_paths[batch_idx : batch_idx + effective_batch]
+            brsp = out_dir / f"msvc_x64_compile_batch_{batch_idx // effective_batch:03d}.rsp"
+            blines = list(base_compile_flags) + [f'"{p}"' for p in chunk]
+            brsp.write_text("\r\n".join(blines) + "\r\n", encoding="utf-8")
+            batch_rsps.append(brsp)
 
     link_rsp = out_dir / "msvc_x64_link.rsp"
     link_lines = [
@@ -1348,10 +1417,20 @@ def _compile_standalone_msvc_x64(
         bat_lines.append(f'call "{vcvars}" >nul')
     elif shutil.which("cl.exe") is None:
         raise RuntimeError("MSVC x64 toolchain (vcvars64.bat / cl.exe) not found")
+
+    if continue_on_compile_error and len(batch_rsps) > 1:
+        bat_lines.append("set COMPILE_ERR=0")
+        for brsp in batch_rsps:
+            bat_lines.append(f'cl.exe @"{brsp}"')
+            bat_lines.append("if errorlevel 1 set COMPILE_ERR=1")
+        bat_lines.append('if not "%COMPILE_ERR%"=="0" exit /b 1')
+    else:
+        for brsp in batch_rsps:
+            bat_lines.append(f'cl.exe @"{brsp}"')
+            bat_lines.append("if errorlevel 1 exit /b %errorlevel%")
+
     bat_lines.extend(
         [
-            f'cl.exe @"{compile_rsp}"',
-            "if errorlevel 1 exit /b %errorlevel%",
             f'link.exe @"{link_rsp}"',
             "exit /b %errorlevel%",
         ]
@@ -1365,7 +1444,7 @@ def _compile_standalone_msvc_x64(
         check=False,
     )
     elapsed = time.monotonic() - t0
-    return proc, elapsed
+    return proc, elapsed, len(batch_rsps)
 
 
 def _run_determinism_launches(exe_path: Path, launches: int) -> dict[str, object]:
@@ -1437,6 +1516,16 @@ def _run_determinism_launches(exe_path: Path, launches: int) -> dict[str, object
     }
 
 
+def _map_files_to_modules(dirs: Sequence[Path]) -> dict[str, Path]:
+    """Map lowercased `.cpp`/`.hpp` basenames to their owning profile directory."""
+    file_map: dict[str, Path] = {}
+    for d in dirs:
+        for pat in ("*.cpp", "*.hpp"):
+            for p in d.glob(pat):
+                file_map[p.name.lower()] = d
+    return file_map
+
+
 def build_standalone_x64(
     module_dirs: Sequence[Path],
     out_dir: Path,
@@ -1445,6 +1534,10 @@ def build_standalone_x64(
     entry_vas: Sequence[int] | None = None,
     max_auto_probes: int = 32,
     iat_pe: Path | None = None,
+    compile_batch_size: int = 40,
+    widen_workers: int | None = None,
+    skip_unwidenable: bool = False,
+    excluded_modules: Sequence[str] | None = None,
 ) -> dict[str, object]:
     """Direct-link & widen modules via `widen_x64.py`, compile native AMD64 PE32+, and verify."""
     if not exe_name.lower().endswith(".exe"):
@@ -1453,92 +1546,147 @@ def build_standalone_x64(
     out_path = Path(out_dir).resolve()
     out_path.mkdir(parents=True, exist_ok=True)
     widened_src_dir = out_path / "widened_src"
-    widened_src_dir.mkdir(parents=True, exist_ok=True)
     dirs = [Path(d).resolve() for d in module_dirs]
 
-    # Step 1: Index and direct-link modules into widened_src/
-    sym_index = dcl.index_recovered_profiles(profile_dirs=dirs)
-    adaptable_symbols = {
-        va: sym for va, sym in sym_index.items() if dcl.is_symbol_adaptable(sym)
-    }
-
+    # Parse IAT once across retries
+    iat_map = dcl.parse_pe32_iat_map(Path(iat_pe)) if iat_pe is not None else {}
     explicit_vas = list(entry_vas) if entry_vas else []
-    manifest = dcl.link_modules(
-        module_dirs=dirs,
-        out_dir=widened_src_dir,
-        extra_adapter_vas=explicit_vas,
-        iat_pe=iat_pe,
-    )
 
-    rewritten_cpps = list(manifest["sources"])  # type: ignore[arg-type]
-    copied_headers = list(manifest["headers"])  # type: ignore[arg-type]
-    decls_header = str(manifest["decls_header"])
+    skipped_modules: list[dict[str, str]] = []
+    max_attempts = 5 if skip_unwidenable else 1
 
-    if explicit_vas:
-        probe_vas = [va for va in explicit_vas if va in adaptable_symbols]
-    else:
-        probe_vas = _select_auto_probe_vas(
-            src_dir=widened_src_dir,
-            sym_index=sym_index,
-            adaptable_symbols=adaptable_symbols,
-            rewritten_cpps=rewritten_cpps,
-            max_probes=max_auto_probes,
-        )
+    sym_index: dict[int, dcl.RecoveredSymbol] = {}
+    adaptable_symbols: dict[int, dcl.RecoveredSymbol] = {}
+    manifest: dict[str, object] = {}
+    probe_vas: list[int] = []
+    widening_stats: dict[str, int] = {}
+    build_proc: subprocess.CompletedProcess[str] | None = None
+    compile_sec = 0.0
+    compile_batches = 0
+
+    for attempt in range(max_attempts):
+        if not dirs:
+            raise RuntimeError("No eligible modules remaining to build.")
+
+        if widened_src_dir.exists():
+            shutil.rmtree(widened_src_dir)
+        widened_src_dir.mkdir(parents=True, exist_ok=True)
+
+        # Step 1: Index and direct-link modules once into widened_src/
+        sym_index = dcl.index_recovered_profiles(profile_dirs=dirs)
+        adaptable_symbols = {
+            va: sym for va, sym in sym_index.items() if dcl.is_symbol_adaptable(sym)
+        }
+
         manifest = dcl.link_modules(
             module_dirs=dirs,
             out_dir=widened_src_dir,
-            extra_adapter_vas=probe_vas,
+            extra_adapter_vas=explicit_vas,
             iat_pe=iat_pe,
+            sym_index=sym_index,
+            iat_map=iat_map,
         )
+
         rewritten_cpps = list(manifest["sources"])  # type: ignore[arg-type]
         copied_headers = list(manifest["headers"])  # type: ignore[arg-type]
         decls_header = str(manifest["decls_header"])
 
-    # Step 2: Widen every staged .hpp/.cpp via widen_x64.py into a clean native x64 C++20 tree
-    widening_stats = _widen_staged_source_tree(
-        widened_src_dir=widened_src_dir,
-        headers=copied_headers,
-        sources=rewritten_cpps,
-        decls_header=decls_header,
-    )
+        if explicit_vas:
+            probe_vas = [va for va in explicit_vas if va in adaptable_symbols]
+        else:
+            probe_vas = _select_auto_probe_vas(
+                src_dir=widened_src_dir,
+                sym_index=sym_index,
+                adaptable_symbols=adaptable_symbols,
+                rewritten_cpps=rewritten_cpps,
+                max_probes=max_auto_probes,
+            )
+            # Re-emit ONLY win2win_linked_decls.hpp including adapters for the selected probe entry VAs.
+            used_adapter_vas: set[int] = set(probe_vas)
+            used_iat_vas: set[int] = set()
+            for mrep in manifest.get("module_reports", []):  # type: ignore[union-attr]
+                if isinstance(mrep, dict):
+                    for va_str in mrep.get("resolved_vas", []):
+                        used_adapter_vas.add(int(va_str, 16))
+                    for va_str in mrep.get("iat_bridged_vas", []):
+                        used_iat_vas.add(int(va_str, 16))
+            used_adapter_vas = {va for va in used_adapter_vas if va in adaptable_symbols}
+            dcl.emit_linked_decls_header(
+                out_path=widened_src_dir,
+                copied_headers=copied_headers,
+                adaptable_symbols=adaptable_symbols,
+                used_adapter_vas=used_adapter_vas,
+                iat_map=iat_map,
+                used_iat_vas=used_iat_vas,
+            )
+            manifest["unique_direct_adapters_emitted"] = len(used_adapter_vas)
 
-    # Step 3: Emit native Win64 runtime header, standalone x64 main harness, and CMakeLists.txt
-    runtime_hpp_path = widened_src_dir / "win2win_win64_runtime.hpp"
-    runtime_hpp_path.write_text(_emit_win64_runtime_header(), encoding="utf-8", newline="\n")
+        # Step 2: Parallel-widen every staged .hpp/.cpp via widen_x64.py into a clean native x64 C++20 tree
+        widening_stats = _widen_staged_source_tree(
+            widened_src_dir=widened_src_dir,
+            headers=copied_headers,
+            sources=rewritten_cpps,
+            decls_header=decls_header,
+            workers=widen_workers,
+        )
 
-    main_cpp_path = widened_src_dir / "standalone_x64_main.cpp"
-    main_cpp_path.write_text(
-        _emit_standalone_x64_main_cpp(
-            module_names=[d.name for d in dirs],
-            total_functions=len(sym_index),
-            probe_vas=probe_vas,
-            copied_headers=copied_headers,
-        ),
-        encoding="utf-8",
-        newline="\n",
-    )
+        # Step 3: Emit native Win64 runtime header, standalone x64 main harness, and CMakeLists.txt
+        runtime_hpp_path = widened_src_dir / "win2win_win64_runtime.hpp"
+        runtime_hpp_path.write_text(_emit_win64_runtime_header(), encoding="utf-8", newline="\n")
 
-    all_sources = [*rewritten_cpps, "standalone_x64_main.cpp"]
-    cmake_target = re.sub(r"[^A-Za-z0-9_]", "_", Path(exe_name).stem) or "win2win_standalone_x64"
-    (widened_src_dir / "CMakeLists.txt").write_text(
-        _emit_widened_cmake(cmake_target, all_sources),
-        encoding="utf-8",
-        newline="\n",
-    )
+        main_cpp_path = widened_src_dir / "standalone_x64_main.cpp"
+        main_cpp_path.write_text(
+            _emit_standalone_x64_main_cpp(
+                module_names=[d.name for d in dirs],
+                total_functions=len(sym_index),
+                probe_vas=probe_vas,
+                copied_headers=copied_headers,
+            ),
+            encoding="utf-8",
+            newline="\n",
+        )
 
-    # Step 4: Compile & link with MSVC x64 /W4 /WX /MACHINE:X64 /HIGHENTROPYVA /DYNAMICBASE /Brepro
-    build_proc, compile_sec = _compile_standalone_msvc_x64(
-        out_dir=out_path,
-        widened_src_dir=widened_src_dir,
-        sources=all_sources,
-        exe_name=exe_name,
-    )
-    if build_proc.returncode != 0:
+        all_sources = [*rewritten_cpps, "standalone_x64_main.cpp"]
+        cmake_target = re.sub(r"[^A-Za-z0-9_]", "_", Path(exe_name).stem) or "win2win_standalone_x64"
+        (widened_src_dir / "CMakeLists.txt").write_text(
+            _emit_widened_cmake(cmake_target, all_sources),
+            encoding="utf-8",
+            newline="\n",
+        )
+
+        # Step 4: Compile & link with chunked /MP MSVC x64 /W4 /WX /MACHINE:X64 /HIGHENTROPYVA /DYNAMICBASE /Brepro
+        build_proc, compile_sec, compile_batches = _compile_standalone_msvc_x64(
+            out_dir=out_path,
+            widened_src_dir=widened_src_dir,
+            sources=all_sources,
+            exe_name=exe_name,
+            compile_batch_size=compile_batch_size,
+            continue_on_compile_error=skip_unwidenable,
+        )
+        if build_proc.returncode == 0:
+            break
+
+        if skip_unwidenable and attempt + 1 < max_attempts:
+            combined = build_proc.stdout + "\n" + build_proc.stderr
+            failing_files = _parse_msvc_failing_files(combined)
+            file_to_mod = _map_files_to_modules(dirs)
+            bad_mods: dict[Path, str] = {}
+            for fname, reason in failing_files.items():
+                mod_dir = file_to_mod.get(fname)
+                if mod_dir is not None and mod_dir not in bad_mods:
+                    bad_mods[mod_dir] = reason
+            if bad_mods:
+                for mod_dir, reason in sorted(bad_mods.items(), key=lambda kv: kv[0].name):
+                    skipped_modules.append({"module": mod_dir.name, "reason": reason})
+                dirs = [d for d in dirs if d not in bad_mods]
+                continue
+
         raise RuntimeError(
             f"MSVC x64 /W4 /WX build failed (rc={build_proc.returncode}):\n"
             f"STDOUT:\n{build_proc.stdout}\nSTDERR:\n{build_proc.stderr}"
         )
 
+    assert build_proc is not None
     combined_build_out = build_proc.stdout + "\n" + build_proc.stderr
     warn_lines = [
         ln.strip()
@@ -1566,6 +1714,8 @@ def build_standalone_x64(
         "widened_src_dir": str(widened_src_dir),
         "module_count": len(dirs),
         "modules": [d.name for d in dirs],
+        "excluded_modules": list(excluded_modules) if excluded_modules else [],
+        "skipped_modules": skipped_modules,
         "total_linked_functions": len(sym_index),
         "adaptable_functions": len(adaptable_symbols),
         "widening": widening_stats,
@@ -1589,6 +1739,8 @@ def build_standalone_x64(
             "/DYNAMICBASE",
             "/Brepro",
         ],
+        "compile_batch_size": max(1, int(compile_batch_size)),
+        "compile_batches": compile_batches,
         "compiler_warnings": 0,
         "compile_seconds": round(compile_sec, 2),
         "pe32_plus": pe_info,
@@ -1627,6 +1779,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Module names under --profiles-dir to include.",
     )
     parser.add_argument(
+        "--exclude-modules",
+        nargs="+",
+        metavar="MODULE_NAME",
+        default=None,
+        help="Module names to exclude from auto-discovery or explicit lists.",
+    )
+    parser.add_argument(
+        "--skip-unwidenable",
+        action="store_true",
+        help="Cleanly skip any module whose x64 widening/compilation fails fail-closed and record it in the receipt.",
+    )
+    parser.add_argument(
         "--out-dir",
         type=Path,
         required=True,
@@ -1663,11 +1827,35 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Optional PE32 executable to resolve IAT slots and FF 25 thunks to Win64/CRT bridges.",
     )
     parser.add_argument(
+        "--compile-batch-size",
+        type=int,
+        default=40,
+        help="Max translation units per MSVC /MP cl.exe batch (default: 40).",
+    )
+    parser.add_argument(
+        "--widen-workers",
+        type=int,
+        default=None,
+        help="Parallel worker count for x64 source widening (default: auto up to 8).",
+    )
+    parser.add_argument(
         "--json-out",
         type=Path,
         help="Optional additional path to write win2win.standalone-x64-build.v1 JSON.",
     )
     return parser
+
+
+def _discover_all_profile_dirs(profiles_dir: Path) -> list[Path]:
+    """Discover all profile subdirectories under `profiles_dir` containing `.hpp` or `.cpp`."""
+    root = Path(profiles_dir).resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Profiles directory not found: {profiles_dir}")
+    dirs: list[Path] = []
+    for cand in sorted(p for p in root.iterdir() if p.is_dir()):
+        if any(cand.glob("*.hpp")) or any(cand.glob("*.cpp")):
+            dirs.append(cand.resolve())
+    return dirs
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1679,10 +1867,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         specs.extend(args.profiles)
     if args.include_modules:
         specs.extend(args.include_modules)
-    if not specs:
-        parser.error("Specify --profiles and/or --include-modules.")
+    if specs:
+        module_dirs = dcl._resolve_module_dirs(specs, args.profiles_dir)
+    else:
+        module_dirs = _discover_all_profile_dirs(args.profiles_dir)
+        if not module_dirs:
+            parser.error(
+                f"No profile subdirectories found under {args.profiles_dir}. "
+                "Specify --profiles, --include-modules, or a populated --profiles-dir."
+            )
 
-    module_dirs = dcl._resolve_module_dirs(specs, args.profiles_dir)
+    excluded = list(dict.fromkeys(args.exclude_modules or []))
+    if excluded:
+        excluded_set = set(excluded)
+        module_dirs = [d for d in module_dirs if d.name not in excluded_set]
+        if not module_dirs:
+            parser.error("All discovered modules were excluded via --exclude-modules.")
+
     entry_vas = [_parse_hex_va(v) for v in args.entry_vas] if args.entry_vas else None
 
     report = build_standalone_x64(
@@ -1693,6 +1894,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         entry_vas=entry_vas,
         max_auto_probes=args.max_auto_probes,
         iat_pe=args.iat_pe,
+        compile_batch_size=args.compile_batch_size,
+        widen_workers=args.widen_workers,
+        skip_unwidenable=args.skip_unwidenable,
+        excluded_modules=excluded,
     )
     payload = json.dumps(report, indent=2)
     if args.json_out:

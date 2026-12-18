@@ -1,19 +1,21 @@
 """Stage S5 end-to-end native x64 compilation and 1:1 behavioral parity verifier.
 
-Widens 188 recovered BFBC2 C++ profiles (29 core/startup/Havok/bulk-leaf
+Widens 248 recovered BFBC2 C++ profiles (29 core/startup/Havok/bulk-leaf
 modules + 19 curated Frostbite/Havok subsystem modules + 20 bulk leaf shards
 `engine_bulk_leaves_7..26` + 32 SSA-raised CFG shards `engine_bulk_cfg_0..31`
 + `frostbite_hot_path_callees_2` + `engine_ghidra_giant_0` +
-`frostbite_top_blockers` + 85 callgraph shards `engine_bulk_callgraph_0..84`)
+`frostbite_top_blockers` + 85 callgraph shards `engine_bulk_callgraph_0..84`
++ 60 callgraph shards `engine_bulk_callgraph_85..125, 128..146`)
 with `widen_x64.py` (parallelized across modules),
 guards x86-only layout assertions and shared struct definitions in the staged /
 widened output copies (leaving Phase 1 profile sources untouched), lowers
-x86-only inline x87 asm fallbacks to `<cmath>`, compiles all 188 widened
+x86-only inline x87 asm fallbacks to `<cmath>`, compiles all 248 widened
 modules together with a native Win64 parity driver into a real AMD64 PE32+
-executable (`native_x64_parity.exe`) using `@args.rsp` + `/MP /bigobj` with 0
-warnings under MSVC x64 `/W4 /WX`, verifies the PE header with `pefile`
-(`Machine == 0x8664`, `Magic == 0x20B`), and executes N fresh native x64 runs
-verifying behavioral parity across all 188 recovered modules and real Win64
+executable (`native_x64_parity.exe`) using chunked `/MP /bigobj` MSVC `cl.exe /c`
+batches plus final `link.exe @link_args.rsp` with 0 warnings under MSVC x64
+`/W4 /WX`, verifies the PE header with `pefile` (`Machine == 0x8664`,
+`Magic == 0x20B`), and executes N fresh native x64 runs verifying behavioral
+parity across all 248 recovered modules and real Win64
 `InitializeCriticalSection`/`DeleteCriticalSection` and `TlsAlloc`/`TlsFree`.
 """
 
@@ -46,6 +48,8 @@ import widen_x64  # noqa: E402
 REPORT_SCHEMA = "win2win.native-x64-parity.v1"
 IMAGE_FILE_MACHINE_AMD64 = 0x8664
 PE32_PLUS_MAGIC = 0x20B
+CL_COMPILE_BATCH_SIZE = 48
+BATCH7_CALLGRAPH_INDICES: tuple[int, ...] = (*range(85, 126), *range(128, 147))
 
 TARGET_MODULES: tuple[dict[str, Any], ...] = (
     {
@@ -721,6 +725,22 @@ TARGET_MODULES: tuple[dict[str, Any], ...] = (
         }
         for cg_idx in range(0, 85)
     ),
+    # --- Batch 7: Remaining Callgraph Shards engine_bulk_callgraph_85..125, 128..146 (+23,258 functions) ---
+    *(
+        {
+            "module": f"engine_bulk_callgraph_{cg_idx}",
+            "sources": [
+                PROFILES_DIR
+                / f"engine_bulk_callgraph_{cg_idx}"
+                / f"engine_bulk_callgraph_{cg_idx}.hpp",
+                PROFILES_DIR
+                / f"engine_bulk_callgraph_{cg_idx}"
+                / f"engine_bulk_callgraph_{cg_idx}.cpp",
+            ],
+            "fixed_wire_structs": [f"EngineBulkCallgraph{cg_idx}Object"],
+        }
+        for cg_idx in BATCH7_CALLGRAPH_INDICES
+    ),
 )
 
 PARITY_DRIVER_SOURCE = r"""#include <cmath>
@@ -922,6 +942,66 @@ PARITY_DRIVER_SOURCE = r"""#include <cmath>
 #include "engine_bulk_callgraph_82.hpp"
 #include "engine_bulk_callgraph_83.hpp"
 #include "engine_bulk_callgraph_84.hpp"
+#include "engine_bulk_callgraph_85.hpp"
+#include "engine_bulk_callgraph_86.hpp"
+#include "engine_bulk_callgraph_87.hpp"
+#include "engine_bulk_callgraph_88.hpp"
+#include "engine_bulk_callgraph_89.hpp"
+#include "engine_bulk_callgraph_90.hpp"
+#include "engine_bulk_callgraph_91.hpp"
+#include "engine_bulk_callgraph_92.hpp"
+#include "engine_bulk_callgraph_93.hpp"
+#include "engine_bulk_callgraph_94.hpp"
+#include "engine_bulk_callgraph_95.hpp"
+#include "engine_bulk_callgraph_96.hpp"
+#include "engine_bulk_callgraph_97.hpp"
+#include "engine_bulk_callgraph_98.hpp"
+#include "engine_bulk_callgraph_99.hpp"
+#include "engine_bulk_callgraph_100.hpp"
+#include "engine_bulk_callgraph_101.hpp"
+#include "engine_bulk_callgraph_102.hpp"
+#include "engine_bulk_callgraph_103.hpp"
+#include "engine_bulk_callgraph_104.hpp"
+#include "engine_bulk_callgraph_105.hpp"
+#include "engine_bulk_callgraph_106.hpp"
+#include "engine_bulk_callgraph_107.hpp"
+#include "engine_bulk_callgraph_108.hpp"
+#include "engine_bulk_callgraph_109.hpp"
+#include "engine_bulk_callgraph_110.hpp"
+#include "engine_bulk_callgraph_111.hpp"
+#include "engine_bulk_callgraph_112.hpp"
+#include "engine_bulk_callgraph_113.hpp"
+#include "engine_bulk_callgraph_114.hpp"
+#include "engine_bulk_callgraph_115.hpp"
+#include "engine_bulk_callgraph_116.hpp"
+#include "engine_bulk_callgraph_117.hpp"
+#include "engine_bulk_callgraph_118.hpp"
+#include "engine_bulk_callgraph_119.hpp"
+#include "engine_bulk_callgraph_120.hpp"
+#include "engine_bulk_callgraph_121.hpp"
+#include "engine_bulk_callgraph_122.hpp"
+#include "engine_bulk_callgraph_123.hpp"
+#include "engine_bulk_callgraph_124.hpp"
+#include "engine_bulk_callgraph_125.hpp"
+#include "engine_bulk_callgraph_128.hpp"
+#include "engine_bulk_callgraph_129.hpp"
+#include "engine_bulk_callgraph_130.hpp"
+#include "engine_bulk_callgraph_131.hpp"
+#include "engine_bulk_callgraph_132.hpp"
+#include "engine_bulk_callgraph_133.hpp"
+#include "engine_bulk_callgraph_134.hpp"
+#include "engine_bulk_callgraph_135.hpp"
+#include "engine_bulk_callgraph_136.hpp"
+#include "engine_bulk_callgraph_137.hpp"
+#include "engine_bulk_callgraph_138.hpp"
+#include "engine_bulk_callgraph_139.hpp"
+#include "engine_bulk_callgraph_140.hpp"
+#include "engine_bulk_callgraph_141.hpp"
+#include "engine_bulk_callgraph_142.hpp"
+#include "engine_bulk_callgraph_143.hpp"
+#include "engine_bulk_callgraph_144.hpp"
+#include "engine_bulk_callgraph_145.hpp"
+#include "engine_bulk_callgraph_146.hpp"
 
 using namespace win2win::recovered;
 
@@ -4816,6 +4896,45 @@ std::uint32_t cg_mock_invoke_vcall(
     return vtable_va ^ slot_offset ^ this_va ^ arg_count ^ arg0 ^ arg1 ^ arg2 ^ arg3 ^ arg4 ^ arg5 ^ arg6 ^ arg7;
 }
 
+std::uint32_t cg_mock_invoke_callee_15(
+    std::uint32_t callee_va,
+    std::uint32_t this_va,
+    std::uint32_t arg_count,
+    std::uint32_t arg0,
+    std::uint32_t arg1,
+    std::uint32_t arg2,
+    std::uint32_t arg3,
+    std::uint32_t arg4,
+    std::uint32_t arg5,
+    std::uint32_t arg6,
+    std::uint32_t arg7,
+    std::uint32_t arg8,
+    std::uint32_t arg9,
+    std::uint32_t arg10,
+    std::uint32_t arg11) {
+    return callee_va ^ this_va ^ arg_count ^ arg0 ^ arg1 ^ arg2 ^ arg3 ^ arg4 ^ arg5 ^ arg6 ^ arg7 ^ arg8 ^ arg9 ^ arg10 ^ arg11;
+}
+
+std::uint32_t cg_mock_invoke_vcall_16(
+    std::uint32_t vtable_va,
+    std::uint32_t slot_offset,
+    std::uint32_t this_va,
+    std::uint32_t arg_count,
+    std::uint32_t arg0,
+    std::uint32_t arg1,
+    std::uint32_t arg2,
+    std::uint32_t arg3,
+    std::uint32_t arg4,
+    std::uint32_t arg5,
+    std::uint32_t arg6,
+    std::uint32_t arg7,
+    std::uint32_t arg8,
+    std::uint32_t arg9,
+    std::uint32_t arg10,
+    std::uint32_t arg11) {
+    return vtable_va ^ slot_offset ^ this_va ^ arg_count ^ arg0 ^ arg1 ^ arg2 ^ arg3 ^ arg4 ^ arg5 ^ arg6 ^ arg7 ^ arg8 ^ arg9 ^ arg10 ^ arg11;
+}
+
 std::uint32_t cg_mock_read_vptr(std::uint32_t obj_va) {
     return obj_va ^ 0x01400000u;
 }
@@ -4863,6 +4982,18 @@ OpsT make_cg_ops_v10() {
     OpsT ops{};
     ops.invoke_callee = &cg_mock_invoke_callee_11;
     ops.invoke_vcall = &cg_mock_invoke_vcall;
+    ops.read_vptr = &cg_mock_read_vptr;
+    ops.read_u32 = &cfg_mock_read_u32;
+    ops.write_u32 = &cfg_mock_write_u32;
+    ops.stack_base_va = &cg_mock_stack_base_va;
+    return ops;
+}
+
+template <typename OpsT>
+OpsT make_cg_ops_v14() {
+    OpsT ops{};
+    ops.invoke_callee = &cg_mock_invoke_callee_15;
+    ops.invoke_vcall = &cg_mock_invoke_vcall_16;
     ops.read_vptr = &cg_mock_read_vptr;
     ops.read_u32 = &cfg_mock_read_u32;
     ops.write_u32 = &cfg_mock_write_u32;
@@ -4969,6 +5100,112 @@ bool check_engine_bulk_callgraph_0_to_84() {
            check_cg_shard_deterministic<EngineBulkCallgraph84Object>(make_cg_ops_v10<EngineBulkCallgraph84Ops>(), &recovered_engine_bulk_callgraph_84_call_vcall_sequence_0087ceb0);
 }
 
+template <typename ObjT, typename OpsT, typename FnT>
+bool check_cg_shard_deterministic_arg1(const OpsT& ops, FnT fn) {
+    ObjT obj1{};
+    std::memset(g_cfg_mock_mem, 0, sizeof(g_cfg_mock_mem));
+    const std::uint32_t r1 = fn(&obj1, 0x00400000u, 1u, &ops);
+    ObjT obj2{};
+    std::memset(g_cfg_mock_mem, 0, sizeof(g_cfg_mock_mem));
+    const std::uint32_t r2 = fn(&obj2, 0x00400000u, 1u, &ops);
+    return r1 == r2;
+}
+
+bool check_engine_bulk_callgraph_85_to_146() {
+    bool ok =
+           check_cg_shard_deterministic<EngineBulkCallgraph85Object>(make_cg_ops_v10<EngineBulkCallgraph85Ops>(), &recovered_engine_bulk_callgraph_85_call_vcall_sequence_00881760) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph86Object>(make_cg_ops_v10<EngineBulkCallgraph86Ops>(), &recovered_engine_bulk_callgraph_86_tail_jmp_direct_008c49c0) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph87Object>(make_cg_ops_v10<EngineBulkCallgraph87Ops>(), &recovered_engine_bulk_callgraph_87_ptr_deref_call_008b2740) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph88Object>(make_cg_ops_v10<EngineBulkCallgraph88Ops>(), &recovered_engine_bulk_callgraph_88_call_vcall_sequence_0090bf50) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph89Object>(make_cg_ops_v10<EngineBulkCallgraph89Ops>(), &recovered_engine_bulk_callgraph_89_iat_call_wrapper_0092ae40) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph90Object>(make_cg_ops_v10<EngineBulkCallgraph90Ops>(), &recovered_engine_bulk_callgraph_90_atomic_refcount_release_009854f0) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph91Object>(make_cg_ops_v10<EngineBulkCallgraph91Ops>(), &recovered_engine_bulk_callgraph_91_guarded_null_call_009a2780) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph92Object>(make_cg_ops_v10<EngineBulkCallgraph92Ops>(), &recovered_engine_bulk_callgraph_92_tail_jmp_this_adjust_009b5be0) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph93Object>(make_cg_ops_v10<EngineBulkCallgraph93Ops>(), &recovered_engine_bulk_callgraph_93_tail_jmp_direct_009e56d0) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph94Object>(make_cg_ops_v10<EngineBulkCallgraph94Ops>(), &recovered_engine_bulk_callgraph_94_iat_tail_jmp_00c608a0) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph95Object>(make_cg_ops_v10<EngineBulkCallgraph95Ops>(), &recovered_engine_bulk_callgraph_95_tail_jmp_direct_00c76d00) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph96Object>(make_cg_ops_v10<EngineBulkCallgraph96Ops>(), &recovered_engine_bulk_callgraph_96_guarded_null_call_00ccbb70) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph97Object>(make_cg_ops_v10<EngineBulkCallgraph97Ops>(), &recovered_engine_bulk_callgraph_97_tail_jmp_direct_00d4b830) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph98Object>(make_cg_ops_v10<EngineBulkCallgraph98Ops>(), &recovered_engine_bulk_callgraph_98_guarded_null_call_00d98b90) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph99Object>(make_cg_ops_v10<EngineBulkCallgraph99Ops>(), &recovered_engine_bulk_callgraph_99_tail_jmp_direct_00d9a6a0) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph100Object>(make_cg_ops_v10<EngineBulkCallgraph100Ops>(), &recovered_engine_bulk_callgraph_100_call_and_return_const_00dc49a0) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph101Object>(make_cg_ops_v10<EngineBulkCallgraph101Ops>(), &recovered_engine_bulk_callgraph_101_tail_jmp_this_adjust_00ddacc0) &&
+           check_cg_shard_deterministic_arg1<EngineBulkCallgraph102Object>(make_cg_ops_v10<EngineBulkCallgraph102Ops>(), &recovered_engine_bulk_callgraph_102_scalar_deleting_dtor_00dff680) &&
+           check_cg_shard_deterministic_arg1<EngineBulkCallgraph103Object>(make_cg_ops_v10<EngineBulkCallgraph103Ops>(), &recovered_engine_bulk_callgraph_103_ptr_deref_call_00ddb2a0) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph104Object>(make_cg_ops_v10<EngineBulkCallgraph104Ops>(), &recovered_engine_bulk_callgraph_104_tail_jmp_direct_00ef98d0) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph105Object>(make_cg_ops_v10<EngineBulkCallgraph105Ops>(), &recovered_engine_bulk_callgraph_105_iat_tail_jmp_00efddf0) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph106Object>(make_cg_ops_v10<EngineBulkCallgraph106Ops>(), &recovered_engine_bulk_callgraph_106_iat_call_wrapper_00f14950) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph107Object>(make_cg_ops_v10<EngineBulkCallgraph107Ops>(), &recovered_engine_bulk_callgraph_107_call_ctor_init_fields_00f3a640) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph108Object>(make_cg_ops_v10<EngineBulkCallgraph108Ops>(), &recovered_engine_bulk_callgraph_108_tail_jmp_this_adjust_00f767c0) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph109Object>(make_cg_ops_v10<EngineBulkCallgraph109Ops>(), &recovered_engine_bulk_callgraph_109_tail_jmp_direct_00f79320) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph110Object>(make_cg_ops_v10<EngineBulkCallgraph110Ops>(), &recovered_engine_bulk_callgraph_110_iat_call_wrapper_00faf550) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph111Object>(make_cg_ops_v10<EngineBulkCallgraph111Ops>(), &recovered_engine_bulk_callgraph_111_call_ctor_init_fields_00fc4f20) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph112Object>(make_cg_ops_v10<EngineBulkCallgraph112Ops>(), &recovered_engine_bulk_callgraph_112_call_pair_sequence_00ff00e0) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph113Object>(make_cg_ops_v10<EngineBulkCallgraph113Ops>(), &recovered_engine_bulk_callgraph_113_call_ctor_init_fields_0100e5b0) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph114Object>(make_cg_ops_v10<EngineBulkCallgraph114Ops>(), &recovered_engine_bulk_callgraph_114_tail_jmp_this_adjust_0100ea70) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph115Object>(make_cg_ops_v10<EngineBulkCallgraph115Ops>(), &recovered_engine_bulk_callgraph_115_iat_tail_jmp_0104b710) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph116Object>(make_cg_ops_v10<EngineBulkCallgraph116Ops>(), &recovered_engine_bulk_callgraph_116_iat_call_wrapper_010a5690) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph117Object>(make_cg_ops_v10<EngineBulkCallgraph117Ops>(), &recovered_engine_bulk_callgraph_117_ptr_deref_call_010b8480) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph118Object>(make_cg_ops_v10<EngineBulkCallgraph118Ops>(), &recovered_engine_bulk_callgraph_118_iat_call_wrapper_01127b60) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph119Object>(make_cg_ops_v10<EngineBulkCallgraph119Ops>(), &recovered_engine_bulk_callgraph_119_tail_jmp_direct_012f8ed0) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph120Object>(make_cg_ops_v10<EngineBulkCallgraph120Ops>(), &recovered_engine_bulk_callgraph_120_tail_jmp_direct_01309df0) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph122Object>(make_cg_ops_v10<EngineBulkCallgraph122Ops>(), &recovered_engine_bulk_callgraph_122_guarded_multi_call_0042a8e0) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph123Object>(make_cg_ops_v10<EngineBulkCallgraph123Ops>(), &recovered_engine_bulk_callgraph_123_guarded_multi_call_005b26e0) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph124Object>(make_cg_ops_v10<EngineBulkCallgraph124Ops>(), &recovered_engine_bulk_callgraph_124_ptr_deref_call_008a3b20) &&
+           check_cg_shard_deterministic_arg1<EngineBulkCallgraph125Object>(make_cg_ops_v10<EngineBulkCallgraph125Ops>(), &recovered_engine_bulk_callgraph_125_loop_call_structured_00883380) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph128Object>(make_cg_ops_v10<EngineBulkCallgraph128Ops>(), &recovered_engine_bulk_callgraph_128_guarded_multi_call_00a000b0) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph129Object>(make_cg_ops_v10<EngineBulkCallgraph129Ops>(), &recovered_engine_bulk_callgraph_129_guarded_multi_call_00bb9b30) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph130Object>(make_cg_ops_v10<EngineBulkCallgraph130Ops>(), &recovered_engine_bulk_callgraph_130_fnptr_call_00da4180) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph131Object>(make_cg_ops_v10<EngineBulkCallgraph131Ops>(), &recovered_engine_bulk_callgraph_131_ptr2_deref_call_00e5ae90) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph132Object>(make_cg_ops_v10<EngineBulkCallgraph132Ops>(), &recovered_engine_bulk_callgraph_132_ptr2_deref_call_0105ddd0) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph133Object>(make_cg_ops_v10<EngineBulkCallgraph133Ops>(), &recovered_engine_bulk_callgraph_133_call_vcall_sequence_01391f20) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph134Object>(make_cg_ops_v10<EngineBulkCallgraph134Ops>(), &recovered_engine_bulk_callgraph_134_guarded_multi_call_013c1770) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph135Object>(make_cg_ops_v10<EngineBulkCallgraph135Ops>(), &recovered_engine_bulk_callgraph_135_call_vcall_sequence_013e4230) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph136Object>(make_cg_ops_v10<EngineBulkCallgraph136Ops>(), &recovered_engine_bulk_callgraph_136_call_vcall_sequence_013e8210) &&
+           check_cg_shard_deterministic_arg1<EngineBulkCallgraph137Object>(make_cg_ops_v10<EngineBulkCallgraph137Ops>(), &recovered_engine_bulk_callgraph_137_call_ctor_init_fields_01403220) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph138Object>(make_cg_ops_v14<EngineBulkCallgraph138Ops>(), &recovered_engine_bulk_callgraph_138_call_with_const_arg_004ba6b0) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph139Object>(make_cg_ops_v14<EngineBulkCallgraph139Ops>(), &recovered_engine_bulk_callgraph_139_ptr_deref_call_0051a3e0) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph140Object>(make_cg_ops_v14<EngineBulkCallgraph140Ops>(), &recovered_engine_bulk_callgraph_140_call_vcall_sequence_007e98b0) &&
+           check_cg_shard_deterministic_arg1<EngineBulkCallgraph141Object>(make_cg_ops_v14<EngineBulkCallgraph141Ops>(), &recovered_engine_bulk_callgraph_141_call_vcall_sequence_0064ecd0) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph143Object>(make_cg_ops_v14<EngineBulkCallgraph143Ops>(), &recovered_engine_bulk_callgraph_143_vcall_forward_00533190) &&
+           check_cg_shard_deterministic<EngineBulkCallgraph144Object>(make_cg_ops_v14<EngineBulkCallgraph144Ops>(), &recovered_engine_bulk_callgraph_144_ptr_deref_call_00e63690) &&
+           check_cg_shard_deterministic_arg1<EngineBulkCallgraph145Object>(make_cg_ops_v14<EngineBulkCallgraph145Ops>(), &recovered_engine_bulk_callgraph_145_loop_call_structured_00913f90);
+
+    {
+        const auto ops121 = make_cg_ops_v10<EngineBulkCallgraph121Ops>();
+        EngineBulkCallgraph121Object o1{}, o2{};
+        std::uint32_t g1 = 0u, g2 = 0u;
+        std::memset(g_cfg_mock_mem, 0, sizeof(g_cfg_mock_mem));
+        const std::uint32_t r1 = recovered_engine_bulk_callgraph_121_call_vcall_sequence_01319e10(&o1, 0x00400000u, 1u, 2u, &g1, &ops121);
+        std::memset(g_cfg_mock_mem, 0, sizeof(g_cfg_mock_mem));
+        const std::uint32_t r2 = recovered_engine_bulk_callgraph_121_call_vcall_sequence_01319e10(&o2, 0x00400000u, 1u, 2u, &g2, &ops121);
+        ok = ok && (r1 == r2) && (g1 == g2);
+    }
+    {
+        const auto ops142 = make_cg_ops_v14<EngineBulkCallgraph142Ops>();
+        EngineBulkCallgraph142Object o1{}, o2{};
+        std::uint32_t ga1 = 0u, gb1 = 0u, ga2 = 0u, gb2 = 0u;
+        std::memset(g_cfg_mock_mem, 0, sizeof(g_cfg_mock_mem));
+        const std::uint32_t r1 = recovered_engine_bulk_callgraph_142_loop_call_unrolled_00bc1190(&o1, 0x00400000u, 1u, &ga1, &gb1, &ops142);
+        std::memset(g_cfg_mock_mem, 0, sizeof(g_cfg_mock_mem));
+        const std::uint32_t r2 = recovered_engine_bulk_callgraph_142_loop_call_unrolled_00bc1190(&o2, 0x00400000u, 1u, &ga2, &gb2, &ops142);
+        ok = ok && (r1 == r2) && (ga1 == ga2) && (gb1 == gb2);
+    }
+    {
+        const auto ops146 = make_cg_ops_v14<EngineBulkCallgraph146Ops>();
+        EngineBulkCallgraph146Object o1{}, o2{};
+        std::uint32_t g1 = 0x00000100u, g2 = 0x00000100u;
+        std::memset(g_cfg_mock_mem, 0, sizeof(g_cfg_mock_mem));
+        cfg_mock_write_u32(0x00000100u, 0x0151690Cu);
+        recovered_engine_bulk_callgraph_146_loop_call_structured_01383da0(&o1, 0x00400000u, &g1, &ops146);
+        std::memset(g_cfg_mock_mem, 0, sizeof(g_cfg_mock_mem));
+        cfg_mock_write_u32(0x00000100u, 0x0151690Cu);
+        recovered_engine_bulk_callgraph_146_loop_call_structured_01383da0(&o2, 0x00400000u, &g2, &ops146);
+        ok = ok && (g1 == g2) && (std::memcmp(&o1, &o2, sizeof(o1)) == 0);
+    }
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -5024,6 +5261,7 @@ int main() {
     const bool ok_ghidra_giant_0 = check_engine_ghidra_giant_0();
     const bool ok_fb_top_blockers = check_frostbite_top_blockers();
     const bool ok_engine_callgraph_0_84 = check_engine_bulk_callgraph_0_to_84();
+    const bool ok_engine_callgraph_85_146 = check_engine_bulk_callgraph_85_to_146();
     const bool all_ok = is_64bit && ok_tht && ok_tls_atomic && ok_sincos && ok_vtable &&
                         ok_single_mgr && ok_timer && ok_atl_vec4 && ok_locks_ht &&
                         ok_type_cls && ok_pod_stream && ok_bulk_auto &&
@@ -5039,7 +5277,7 @@ int main() {
                         ok_engine_leaves_7_16 && ok_engine_leaves_17_26 &&
                         ok_engine_cfg_0_31 && ok_fb_hot_path_2 &&
                         ok_ghidra_giant_0 && ok_fb_top_blockers &&
-                        ok_engine_callgraph_0_84;
+                        ok_engine_callgraph_0_84 && ok_engine_callgraph_85_146;
 
     std::printf(
         "{\"is_64bit\":%s,\"thread_handle_table\":%s,\"tls_and_atomic\":%s,"
@@ -5067,6 +5305,7 @@ int main() {
         "\"engine_bulk_leaves_17_to_26\":%s,\"engine_bulk_cfg_0_to_31\":%s,"
         "\"frostbite_hot_path_callees_2\":%s,\"engine_ghidra_giant_0\":%s,"
         "\"frostbite_top_blockers\":%s,\"engine_bulk_callgraph_0_to_84\":%s,"
+        "\"engine_bulk_callgraph_85_to_146\":%s,"
         "\"all_passed\":%s,"
         "\"win64_cs_init\":%d,\"win64_cs_delete\":%d,"
         "\"win64_tls_alloc\":%d,\"win64_tls_free\":%d}\n",
@@ -5122,6 +5361,7 @@ int main() {
         ok_ghidra_giant_0 ? "true" : "false",
         ok_fb_top_blockers ? "true" : "false",
         ok_engine_callgraph_0_84 ? "true" : "false",
+        ok_engine_callgraph_85_146 ? "true" : "false",
         all_ok ? "true" : "false",
         g_rt.cs_init_calls,
         g_rt.cs_delete_calls,
@@ -5453,28 +5693,83 @@ def compile_native_x64_exe(
     out_exe.parent.mkdir(parents=True, exist_ok=True)
 
     if compiler_kind == "cl":
-        rsp_path = obj_dir / "cl_args.rsp"
-        rsp_lines = [
-            "/nologo",
-            "/MP",
-            "/bigobj",
-            "/std:c++20",
-            "/EHsc",
-            "/O2",
-            "/W4",
-            "/WX",
-            "/wd4324",
-            "/D_CRT_SECURE_NO_WARNINGS",
-            f'/Fo"{obj_dir}\\\\"',
-            f'/Fe"{out_exe}"',
+        obj_files: list[Path] = []
+        batch_size = max(1, CL_COMPILE_BATCH_SIZE)
+        for batch_idx in range(0, len(sources), batch_size):
+            batch_sources = sources[batch_idx : batch_idx + batch_size]
+            batch_num = batch_idx // batch_size
+            batch_obj_dir = obj_dir / f"batch_{batch_num:02d}"
+            batch_obj_dir.mkdir(parents=True, exist_ok=True)
+            rsp_path = obj_dir / f"cl_batch_{batch_num:02d}.rsp"
+            rsp_lines = [
+                "/nologo",
+                "/c",
+                "/MP",
+                "/bigobj",
+                "/std:c++20",
+                "/EHsc",
+                "/O2",
+                "/W4",
+                "/WX",
+                "/wd4324",
+                "/D_CRT_SECURE_NO_WARNINGS",
+                f'/Fo"{batch_obj_dir}\\\\"',
+            ]
+            for inc in include_dirs:
+                rsp_lines.append(f'/I"{inc}"')
+            for src in batch_sources:
+                rsp_lines.append(f'"{src}"')
+            rsp_path.write_text("\n".join(rsp_lines) + "\n", encoding="utf-8")
+            batch_cmd = [str(compiler_path), f"@{rsp_path}"]
+            batch_proc = subprocess.run(
+                batch_cmd,
+                env=build_env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=480,
+            )
+            combined_out = batch_proc.stdout + "\n" + batch_proc.stderr
+            if batch_proc.returncode != 0:
+                raise RuntimeError(
+                    f"Native x64 MSVC batch {batch_num} compilation failed (rc={batch_proc.returncode}):\n"
+                    f"CMD: {' '.join(batch_cmd)}\nSTDOUT:\n{batch_proc.stdout}\nSTDERR:\n{batch_proc.stderr}"
+                )
+            warn_lines = [
+                ln.strip()
+                for ln in combined_out.splitlines()
+                if re.search(r":\s*warning\s+C\d+:", ln)
+            ]
+            if warn_lines:
+                raise RuntimeError(
+                    f"Native x64 MSVC /W4 batch {batch_num} emitted {len(warn_lines)} warning(s):\n"
+                    + "\n".join(warn_lines[:20])
+                )
+            for src in batch_sources:
+                obj_path = batch_obj_dir / f"{src.stem}.obj"
+                if not obj_path.is_file():
+                    raise RuntimeError(
+                        f"Native x64 MSVC batch {batch_num} did not emit expected object: {obj_path}"
+                    )
+                obj_files.append(obj_path)
+
+        link_exe = compiler_path.parent / "link.exe"
+        if not link_exe.is_file():
+            link_which = shutil.which("link", path=build_env.get("PATH"))
+            if not link_which:
+                raise RuntimeError("MSVC x64 link.exe not found next to cl.exe or on PATH")
+            link_exe = Path(link_which).resolve()
+
+        link_rsp = obj_dir / "link_args.rsp"
+        link_lines = [
+            "/NOLOGO",
+            "/MACHINE:X64",
+            f'/OUT:"{out_exe}"',
+            *(f'"{obj}"' for obj in obj_files),
+            "kernel32.lib",
         ]
-        for inc in include_dirs:
-            rsp_lines.append(f'/I"{inc}"')
-        for src in sources:
-            rsp_lines.append(f'"{src}"')
-        rsp_lines.extend(["/link", "kernel32.lib"])
-        rsp_path.write_text("\n".join(rsp_lines) + "\n", encoding="utf-8")
-        cmd = [str(compiler_path), f"@{rsp_path}"]
+        link_rsp.write_text("\n".join(link_lines) + "\n", encoding="utf-8")
+        cmd = [str(link_exe), f"@{link_rsp}"]
     elif compiler_kind == "clang-cl":
         rsp_path = obj_dir / "clang_cl_args.rsp"
         rsp_lines = [

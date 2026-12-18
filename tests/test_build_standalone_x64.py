@@ -418,6 +418,104 @@ class TestBuildStandaloneX64(unittest.TestCase):
             self.assertEqual(tel["external_stub_calls_executed"], 1)
             self.assertGreater(tel["win64_api_calls_executed"], 0)
 
+    def test_profiles_dir_auto_discovery_chunked_mp_and_skip_unwidenable(self) -> None:
+        if bs64.find_vcvars64() is None and shutil.which("cl.exe") is None:
+            raise unittest.SkipTest("MSVC x64 toolchain (vcvars64.bat / cl.exe) not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            profiles_root = tmp_path / "profiles"
+            _create_synthetic_3mod_profiles(profiles_root)
+
+            # Add a 4th module with an intentional x64 pointer-to-int32 narrowing cast
+            # that must fail closed under MSVC x64 /W4 /WX and be cleanly skipped.
+            bad_mod = profiles_root / "synth_unwidenable"
+            bad_mod.mkdir(parents=True, exist_ok=True)
+            (bad_mod / "profile.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "win2win.reconstruction-profile.v1",
+                        "name": "synth_unwidenable",
+                        "regions": {
+                            "bad_narrow_00409000": {"start": "0x00409000", "end": "0x0040901f"},
+                        },
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            (bad_mod / "synth_unwidenable.hpp").write_text(
+                """#pragma once
+#include <cstdint>
+namespace win2win::recovered {
+extern "C" {
+std::int32_t __cdecl bad_narrow_00409000(void* p);
+}
+}
+""",
+                encoding="utf-8",
+            )
+            (bad_mod / "synth_unwidenable.cpp").write_text(
+                """#include "synth_unwidenable.hpp"
+namespace win2win::recovered {
+extern "C" {
+std::int32_t __cdecl bad_narrow_00409000(void* p) {
+    return (std::int32_t)p;
+}
+}
+}
+""",
+                encoding="utf-8",
+            )
+
+            out_dir = tmp_path / "auto_chunked_out"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(BUILDER_SCRIPT),
+                    "--profiles-dir",
+                    str(profiles_root),
+                    "--skip-unwidenable",
+                    "--compile-batch-size",
+                    "2",
+                    "--out-dir",
+                    str(out_dir),
+                    "--exe-name",
+                    "synth_auto_chunked_x64.exe",
+                    "--launches",
+                    "3",
+                    "--entry-va",
+                    "0x00401000",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Auto-discovery + chunked /MP build failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["schema"], "win2win.standalone-x64-build.v1")
+            self.assertEqual(report["module_count"], 3)
+            self.assertEqual(sorted(report["modules"]), ["synth_mod_a", "synth_mod_b", "synth_mod_c"])
+            self.assertEqual(len(report["skipped_modules"]), 1)
+            self.assertEqual(report["skipped_modules"][0]["module"], "synth_unwidenable")
+            self.assertEqual(report["compile_batch_size"], 2)
+            # 3 module CPPs + standalone_x64_main.cpp = 4 TUs -> 2 batches of 2
+            self.assertEqual(report["compile_batches"], 2)
+            self.assertTrue((out_dir / "msvc_x64_compile_batch_000.rsp").is_file())
+            self.assertTrue((out_dir / "msvc_x64_compile_batch_001.rsp").is_file())
+            self.assertEqual(report["compiler_warnings"], 0)
+            self.assertTrue(report["pe32_plus"]["valid_pe32_plus_x64"])
+            self.assertEqual(report["verification"]["launches_passed"], 3)
+            self.assertTrue(report["verification"]["deterministic"])
+            self.assertEqual(report["verification"]["telemetry"]["ptr_size"], 8)
+            self.assertTrue(report["verification"]["telemetry"]["above_4gb_verified"])
+
 
 if __name__ == "__main__":
     unittest.main()

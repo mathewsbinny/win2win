@@ -306,10 +306,40 @@ std::uint8_t __cdecl bulk_leaf_00601010(const void* self) {
 
     def test_discover_native_x64_modules(self) -> None:
         modules = generate_dashboard.discover_native_x64_modules()
-        self.assertGreaterEqual(len(modules), 29)
+        self.assertGreaterEqual(len(modules), 188)
         self.assertIn("thread_handle_table", modules)
         self.assertIn("frostbite_math_and_io", modules)
         self.assertIn("engine_bulk_leaves_6", modules)
+        self.assertIn("engine_bulk_leaves_26", modules)
+        self.assertIn("engine_bulk_cfg_0", modules)
+        self.assertIn("engine_bulk_cfg_31", modules)
+        self.assertIn("engine_bulk_callgraph_0", modules)
+        self.assertIn("engine_bulk_callgraph_84", modules)
+
+    def test_discover_native_x64_modules_starred_comprehension(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            verifier = Path(tmp) / "synth_verifier.py"
+            verifier.write_text(
+                (
+                    "TARGET_MODULES = (\n"
+                    '    {"module": "core_a"},\n'
+                    '    *({"module": f"shard_{i}"} for i in range(2, 5)),\n'
+                    ")\n"
+                ),
+                encoding="utf-8",
+            )
+            found = generate_dashboard.discover_native_x64_modules(verifier)
+            self.assertEqual(found, {"core_a", "shard_2", "shard_3", "shard_4"})
+
+    def test_classify_subsystem_buckets(self) -> None:
+        self.assertEqual(
+            generate_dashboard.classify_subsystem("engine_bulk_cfg_12"),
+            "Engine Bulk CFG",
+        )
+        self.assertEqual(
+            generate_dashboard.classify_subsystem("engine_ghidra_giant_0"),
+            "Engine Ghidra Giants",
+        )
 
     @unittest.skipUnless(
         (SRC_RECON_DIR / "profiles" / "thread_handle_table").is_dir(),
@@ -341,7 +371,7 @@ std::uint8_t __cdecl bulk_leaf_00601010(const void* self) {
             k = data["kpis"]
             self.assertGreater(k["total_profiles"], 0)
             self.assertGreater(k["total_verified_functions"], 0)
-            self.assertGreaterEqual(k["native_x64_modules"], 29)
+            self.assertGreaterEqual(k["native_x64_modules"], 188)
             self.assertEqual(
                 sum(s["count"] for s in data["states"]),
                 k["effective_total_functions"],

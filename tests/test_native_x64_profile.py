@@ -307,7 +307,7 @@ int main() {
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=480,
+                timeout=900,
             )
             diag = f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
             self.assertEqual(proc.returncode, 0, msg=diag)

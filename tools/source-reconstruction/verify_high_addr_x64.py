@@ -63,10 +63,25 @@ DEFAULT_PROFILES: tuple[str, ...] = (
     "frostbite_hot_path_callees_2",
     "engine_bulk_leaves_0",
     "engine_bulk_leaves_1",
+    "engine_bulk_leaves_2",
+    "engine_bulk_leaves_3",
     "engine_bulk_cfg_0",
+    "engine_bulk_cfg_1",
+    "engine_bulk_cfg_2",
+    "engine_bulk_cfg_3",
+    "engine_bulk_cfg_4",
+    "engine_bulk_cfg_5",
+    "engine_bulk_callgraph_0",
+    "engine_bulk_callgraph_1",
+    "engine_bulk_callgraph_2",
+    "frostbite_top_blockers",
     "engine_ghidra_giant_0",
     "startup_slots_01405b6c",
+    "startup_slots_01405b74",
     "startup_slots_01405b80",
+    "startup_slots_01405b8c",
+    "startup_slots_01405b9c",
+    "startup_slots_01405bb4",
 )
 
 PROFILE_REGISTRY: dict[str, dict[str, Any]] = {
@@ -285,6 +300,155 @@ PROFILE_REGISTRY: dict[str, dict[str, Any]] = {
         "fixed_wire_structs": ["SinCosEntry32", "SinCosTable91", "TlsCleanupState32"],
         "define": "W2W_HIGH_ADDR_ENABLE_STARTUP_01405B80",
     },
+    "engine_bulk_leaves_2": {
+        "module": "engine_bulk_leaves_2",
+        "sources": [
+            PROFILES_DIR / "engine_bulk_leaves_2" / "engine_bulk_leaves_2.hpp",
+            PROFILES_DIR / "engine_bulk_leaves_2" / "engine_bulk_leaves_2.cpp",
+        ],
+        "fixed_wire_structs": ["EngineBulkLeaves2Object"],
+        "define": "W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_LEAVES_2",
+    },
+    "engine_bulk_leaves_3": {
+        "module": "engine_bulk_leaves_3",
+        "sources": [
+            PROFILES_DIR / "engine_bulk_leaves_3" / "engine_bulk_leaves_3.hpp",
+            PROFILES_DIR / "engine_bulk_leaves_3" / "engine_bulk_leaves_3.cpp",
+        ],
+        "fixed_wire_structs": ["EngineBulkLeaves3Object"],
+        "define": "W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_LEAVES_3",
+    },
+    "engine_bulk_cfg_1": {
+        "module": "engine_bulk_cfg_1",
+        "sources": [
+            PROFILES_DIR / "engine_bulk_cfg_1" / "engine_bulk_cfg_1.hpp",
+            PROFILES_DIR / "engine_bulk_cfg_1" / "engine_bulk_cfg_1.cpp",
+        ],
+        "fixed_wire_structs": [],
+        "define": "W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_1",
+    },
+    "engine_bulk_cfg_2": {
+        "module": "engine_bulk_cfg_2",
+        "sources": [
+            PROFILES_DIR / "engine_bulk_cfg_2" / "engine_bulk_cfg_2.hpp",
+            PROFILES_DIR / "engine_bulk_cfg_2" / "engine_bulk_cfg_2.cpp",
+        ],
+        "fixed_wire_structs": [],
+        "define": "W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_2",
+    },
+    "engine_bulk_cfg_3": {
+        "module": "engine_bulk_cfg_3",
+        "sources": [
+            PROFILES_DIR / "engine_bulk_cfg_3" / "engine_bulk_cfg_3.hpp",
+            PROFILES_DIR / "engine_bulk_cfg_3" / "engine_bulk_cfg_3.cpp",
+        ],
+        "fixed_wire_structs": [],
+        "define": "W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_3",
+    },
+    "engine_bulk_cfg_4": {
+        "module": "engine_bulk_cfg_4",
+        "sources": [
+            PROFILES_DIR / "engine_bulk_cfg_4" / "engine_bulk_cfg_4.hpp",
+            PROFILES_DIR / "engine_bulk_cfg_4" / "engine_bulk_cfg_4.cpp",
+        ],
+        "fixed_wire_structs": [],
+        "define": "W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_4",
+    },
+    "engine_bulk_cfg_5": {
+        "module": "engine_bulk_cfg_5",
+        "sources": [
+            PROFILES_DIR / "engine_bulk_cfg_5" / "engine_bulk_cfg_5.hpp",
+            PROFILES_DIR / "engine_bulk_cfg_5" / "engine_bulk_cfg_5.cpp",
+        ],
+        "fixed_wire_structs": [],
+        "define": "W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_5",
+    },
+    "engine_bulk_callgraph_0": {
+        "module": "engine_bulk_callgraph_0",
+        "sources": [
+            PROFILES_DIR / "engine_bulk_callgraph_0" / "engine_bulk_callgraph_0.hpp",
+            PROFILES_DIR / "engine_bulk_callgraph_0" / "engine_bulk_callgraph_0.cpp",
+        ],
+        "fixed_wire_structs": ["EngineBulkCallgraph0Object"],
+        "define": "W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CALLGRAPH_0",
+    },
+    "engine_bulk_callgraph_1": {
+        "module": "engine_bulk_callgraph_1",
+        "sources": [
+            PROFILES_DIR / "engine_bulk_callgraph_1" / "engine_bulk_callgraph_1.hpp",
+            PROFILES_DIR / "engine_bulk_callgraph_1" / "engine_bulk_callgraph_1.cpp",
+        ],
+        "fixed_wire_structs": ["EngineBulkCallgraph1Object"],
+        "define": "W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CALLGRAPH_1",
+    },
+    "engine_bulk_callgraph_2": {
+        "module": "engine_bulk_callgraph_2",
+        "sources": [
+            PROFILES_DIR / "engine_bulk_callgraph_2" / "engine_bulk_callgraph_2.hpp",
+            PROFILES_DIR / "engine_bulk_callgraph_2" / "engine_bulk_callgraph_2.cpp",
+        ],
+        "fixed_wire_structs": ["EngineBulkCallgraph2Object"],
+        "define": "W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CALLGRAPH_2",
+    },
+    "frostbite_top_blockers": {
+        "module": "frostbite_top_blockers",
+        "sources": [
+            PROFILES_DIR / "frostbite_top_blockers" / "frostbite_top_blockers.hpp",
+            PROFILES_DIR / "frostbite_top_blockers" / "frostbite_top_blockers.cpp",
+        ],
+        "fixed_wire_structs": [],
+        "define": "W2W_HIGH_ADDR_ENABLE_FROSTBITE_TOP_BLOCKERS",
+    },
+    "startup_slots_01405b74": {
+        "module": "startup_slots_01405b74",
+        "sources": [
+            PROFILES_DIR / "startup_slots_01405b74" / "startup_slots_01405b74.hpp",
+            PROFILES_DIR / "startup_slots_01405b74" / "startup_slots_01405b74.cpp",
+        ],
+        "fixed_wire_structs": ["CriticalSection32", "OsVersionInfoA32", "Vec4f32"],
+        "guard_x86_static_assert_structs": [
+            "SimpleArray32",
+            "AtlBaseModule32",
+            "AtlWinModule32",
+        ],
+        "define": "W2W_HIGH_ADDR_ENABLE_STARTUP_01405B74",
+    },
+    "startup_slots_01405b8c": {
+        "module": "startup_slots_01405b8c",
+        "sources": [
+            PROFILES_DIR / "startup_slots_01405b8c" / "startup_slots_01405b8c.hpp",
+            PROFILES_DIR / "startup_slots_01405b8c" / "startup_slots_01405b8c.cpp",
+        ],
+        "fixed_wire_structs": [
+            "AllocatorLock32",
+            "AllocatorLocksState32",
+            "Tls2CleanupState32",
+        ],
+        "define": "W2W_HIGH_ADDR_ENABLE_STARTUP_01405B8C",
+    },
+    "startup_slots_01405b9c": {
+        "module": "startup_slots_01405b9c",
+        "sources": [
+            PROFILES_DIR / "startup_slots_01405b9c" / "startup_slots_01405b9c.hpp",
+            PROFILES_DIR / "startup_slots_01405b9c" / "startup_slots_01405b9c.cpp",
+        ],
+        "fixed_wire_structs": ["CriticalSectionStorage32", "Tls3CleanupState32"],
+        "define": "W2W_HIGH_ADDR_ENABLE_STARTUP_01405B9C",
+    },
+    "startup_slots_01405bb4": {
+        "module": "startup_slots_01405bb4",
+        "sources": [
+            PROFILES_DIR / "startup_slots_01405bb4" / "startup_slots_01405bb4.hpp",
+            PROFILES_DIR / "startup_slots_01405bb4" / "startup_slots_01405bb4.cpp",
+        ],
+        "fixed_wire_structs": [
+            "Tls4CleanupState32",
+            "Obj0154c5c0State32",
+            "Obj0154c5e0State32",
+            "PodCopiesState32",
+        ],
+        "define": "W2W_HIGH_ADDR_ENABLE_STARTUP_01405BB4",
+    },
 }
 
 
@@ -356,6 +520,66 @@ HIGH_ADDR_DRIVER_SOURCE = r"""#ifndef WIN32_LEAN_AND_MEAN
 
 #ifdef W2W_HIGH_ADDR_ENABLE_STARTUP_01405B80
 #include "startup_slots_01405b80.hpp"
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_LEAVES_2
+#include "engine_bulk_leaves_2.hpp"
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_LEAVES_3
+#include "engine_bulk_leaves_3.hpp"
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_1
+#include "engine_bulk_cfg_1.hpp"
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_2
+#include "engine_bulk_cfg_2.hpp"
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_3
+#include "engine_bulk_cfg_3.hpp"
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_4
+#include "engine_bulk_cfg_4.hpp"
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_5
+#include "engine_bulk_cfg_5.hpp"
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CALLGRAPH_0
+#include "engine_bulk_callgraph_0.hpp"
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CALLGRAPH_1
+#include "engine_bulk_callgraph_1.hpp"
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CALLGRAPH_2
+#include "engine_bulk_callgraph_2.hpp"
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_FROSTBITE_TOP_BLOCKERS
+#include "frostbite_top_blockers.hpp"
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_STARTUP_01405B74
+#include "startup_slots_01405b74.hpp"
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_STARTUP_01405B8C
+#include "startup_slots_01405b8c.hpp"
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_STARTUP_01405B9C
+#include "startup_slots_01405b9c.hpp"
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_STARTUP_01405BB4
+#include "startup_slots_01405bb4.hpp"
 #endif
 
 #ifndef W2W_HIGH_ADDR_ENABLE_SYNTHETIC
@@ -791,7 +1015,7 @@ bool check_havok_mopp_assembler() {
 // Shared >4 GB guest memory arena for Frostbite profiles
 // ---------------------------------------------------------------------------
 
-#if defined(W2W_HIGH_ADDR_ENABLE_FROSTBITE_MATH_IO) || defined(W2W_HIGH_ADDR_ENABLE_FROSTBITE_MEM_STREAMS) || defined(W2W_HIGH_ADDR_ENABLE_FROSTBITE_HOT_PATH) || defined(W2W_HIGH_ADDR_ENABLE_FROSTBITE_HOT_PATH_2) || defined(W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_0)
+#if defined(W2W_HIGH_ADDR_ENABLE_FROSTBITE_MATH_IO) || defined(W2W_HIGH_ADDR_ENABLE_FROSTBITE_MEM_STREAMS) || defined(W2W_HIGH_ADDR_ENABLE_FROSTBITE_HOT_PATH) || defined(W2W_HIGH_ADDR_ENABLE_FROSTBITE_HOT_PATH_2) || defined(W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_0) || defined(W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_1) || defined(W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_2) || defined(W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_3) || defined(W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_4) || defined(W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_5) || defined(W2W_HIGH_ADDR_ENABLE_FROSTBITE_TOP_BLOCKERS)
 constexpr std::uint32_t kGuestBaseVa = 0x20000000u;
 constexpr std::size_t kGuestMemSize = 8192u;
 
@@ -1968,6 +2192,716 @@ bool check_startup_slots_01405b80() {
 #endif
 
 // ---------------------------------------------------------------------------
+// Profile 15: engine_bulk_leaves_2 (>4 GB 64-bit pointer chains)
+// ---------------------------------------------------------------------------
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_LEAVES_2
+bool check_engine_bulk_leaves_2() {
+    HighObj<EngineBulkLeaves2Object> obj2;
+    std::memset(obj2.get(), 0, sizeof(EngineBulkLeaves2Object));
+    obj2->words[1u] = 0x0000BEEFu;
+    obj2->words[7u] = 0x87654321u;
+    obj2->words[270u] = 0x000000C3u;
+
+    EngineBulkLeaves2Object* ret = bulk_leaf_00cd2160(obj2.get(), 0xFEEDFACEu);
+    if (ret != obj2.get() ||
+        reinterpret_cast<std::uintptr_t>(ret) < kHighAddrThreshold ||
+        obj2->words[0u] != 0x0148e6b8u ||
+        obj2->words[1u] != 0x0001BEEFu ||
+        obj2->words[2u] != 0xFEEDFACEu) {
+        return false;
+    }
+
+    HighObj<EngineBulkLeaves2ChainHost> host2;
+    std::memset(host2.get(), 0, sizeof(EngineBulkLeaves2ChainHost));
+    host2->ptrs[268u] = obj2.get();
+    host2->ptrs[1u] = obj2.get();
+    if (bulk_leaf_00e749b0(host2.get()) != 0x87654321u ||
+        bulk_leaf_00e70030(host2.get()) != 0xC3u) {
+        return false;
+    }
+
+    bulk_leaf_00f7c340(obj2.get(), 0x40490FDBu);
+    if (obj2->words[35u] != 0x40490FDBu) {
+        return false;
+    }
+
+    if (bulk_leaf_00dc6c50(obj2.get()) != 0u) {
+        return false;
+    }
+    obj2->words[8u] = 42u;
+    if (bulk_leaf_00dc6c50(obj2.get()) != 1u) {
+        return false;
+    }
+
+    HighObj<std::uint32_t> g2_u32(0u);
+    HighObj<std::uint8_t> g2_u8(0u);
+    bulk_leaf_00e312c0(g2_u32.get(), 0x2468ACE0u);
+    bulk_leaf_00fc4e30(g2_u8.get(), 0x5Au);
+    return (*g2_u32 == 0x2468ACE0u && *g2_u8 == 0x5Au);
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Profile 16: engine_bulk_leaves_3 (>4 GB 2-level pointer chains & EASTL loops)
+// ---------------------------------------------------------------------------
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_LEAVES_3
+bool check_engine_bulk_leaves_3() {
+    HighObj<EngineBulkLeaves3Object> obj3;
+    HighObj<EngineBulkLeaves3Object> src3;
+    std::memset(obj3.get(), 0, sizeof(EngineBulkLeaves3Object));
+    std::memset(src3.get(), 0, sizeof(EngineBulkLeaves3Object));
+
+    obj3->words[5u] = 10u;
+    obj3->words[6u] = 4u;
+    if (bulk_leaf_00505d90(obj3.get()) != 4u) {
+        return false;
+    }
+    obj3->words[6u] = 20u;
+    if (bulk_leaf_00505d90(obj3.get()) != 9u) {
+        return false;
+    }
+
+    src3->words[0u] = 0x11223344u;
+    src3->words[1u] = 0x55667788u;
+    obj3->words[6u] = 0xAA00BBCCu;
+    bulk_leaf_0098d640(obj3.get(), src3.get());
+    if (obj3->words[14u] != 0x11223344u ||
+        obj3->words[15u] != 0x55667788u ||
+        obj3->words[6u] != 0xAA01BBCCu) {
+        return false;
+    }
+
+    obj3->words[0u] = 0xCAFE1234u;
+    HighObj<EngineBulkLeaves3ChainHost> host3;
+    HighObj<EngineBulkLeaves3ChainHost2> host3_2;
+    std::memset(host3.get(), 0, sizeof(EngineBulkLeaves3ChainHost));
+    std::memset(host3_2.get(), 0, sizeof(EngineBulkLeaves3ChainHost2));
+    if (bulk_leaf_0061d290(host3.get()) != 0u || bulk_leaf_0054a4c0(host3_2.get()) != nullptr) {
+        return false;
+    }
+    host3->ptrs[0u] = obj3.get();
+    host3_2->ptrs[0u] = host3.get();
+    const EngineBulkLeaves3Object* chained = bulk_leaf_0054a4c0(host3_2.get());
+    if (bulk_leaf_0061d290(host3.get()) != 0xCAFE1234u ||
+        chained != obj3.get() ||
+        reinterpret_cast<std::uintptr_t>(chained) < kHighAddrThreshold) {
+        return false;
+    }
+
+    HighArray<std::uint32_t> fill3_val(3u);
+    fill3_val[0] = 0xAAu;
+    fill3_val[1] = 0xBBu;
+    fill3_val[2] = 0xCCu;
+    HighArray<std::uint32_t> fill3_buf(6u);
+    bulk_leaf_004ee770(fill3_buf.data(), fill3_buf.data() + 6u, fill3_val.data());
+    if (fill3_buf[0] != 0xAAu || fill3_buf[2] != 0xCCu ||
+        fill3_buf[3] != 0xAAu || fill3_buf[5] != 0xCCu) {
+        return false;
+    }
+
+    HighArray<std::uint32_t> copy3_src(8u);
+    HighArray<std::uint32_t> copy3_dst(8u);
+    for (std::size_t i = 0; i < 8u; ++i) {
+        copy3_src[i] = static_cast<std::uint32_t>(i + 1u);
+    }
+    bulk_leaf_005c5130(copy3_src.data(), copy3_src.data() + 8u, copy3_dst.data());
+    return std::memcmp(copy3_src.data(), copy3_dst.data(), 8u * sizeof(std::uint32_t)) == 0;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Profiles 17-22: SSA-raised CFG shards 1..5 & frostbite_top_blockers
+// ---------------------------------------------------------------------------
+
+#if defined(W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_1) || defined(W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_2) || defined(W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_3) || defined(W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_4) || defined(W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_5) || defined(W2W_HIGH_ADDR_ENABLE_FROSTBITE_TOP_BLOCKERS)
+std::uint32_t cfg_shard_dummy_call(
+    std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {
+    return 0u;
+}
+
+template <typename OpsT, typename FnT>
+bool check_high_addr_cfg_shard(FnT fn) {
+    HighObj<HighGuestArena> arena_meta;
+    HighArray<std::uint8_t> arena_bytes(kGuestMemSize);
+    arena_meta->mem = arena_bytes.data();
+    arena_meta->size = arena_bytes.size();
+    g_guest = arena_meta.get();
+
+    HighObj<OpsT> ops;
+    ops->call_fn = &cfg_shard_dummy_call;
+    ops->read_u8 = &guest_read_u8;
+    ops->read_u16 = &guest_read_u16;
+    ops->read_u32 = &guest_read_u32;
+    ops->write_u8 = &guest_write_u8;
+    ops->write_u16 = &guest_write_u16;
+    ops->write_u32 = &guest_write_u32;
+
+    const std::uint32_t obj_va = kGuestBaseVa + 0x100u;
+    std::memset(arena_bytes.data(), 0, arena_bytes.size());
+    const std::uint32_t r1 = fn(obj_va, ops.get());
+    std::memset(arena_bytes.data(), 0, arena_bytes.size());
+    const std::uint32_t r2 = fn(obj_va, ops.get());
+
+    g_guest = nullptr;
+    return r1 == r2;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Profiles 23-25: engine_bulk_callgraph_0..2 (>4 GB callgraph objects & ops)
+// ---------------------------------------------------------------------------
+
+#if defined(W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CALLGRAPH_0) || defined(W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CALLGRAPH_1) || defined(W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CALLGRAPH_2)
+std::uint32_t cg_high_invoke_7(
+    std::uint32_t callee_va,
+    std::uint32_t this_va,
+    std::uint32_t arg_count,
+    std::uint32_t arg0,
+    std::uint32_t arg1,
+    std::uint32_t arg2,
+    std::uint32_t arg3) {
+    return callee_va ^ this_va ^ arg_count ^ arg0 ^ arg1 ^ arg2 ^ arg3;
+}
+
+std::uint32_t cg_high_invoke_11(
+    std::uint32_t callee_va,
+    std::uint32_t this_va,
+    std::uint32_t arg_count,
+    std::uint32_t arg0,
+    std::uint32_t arg1,
+    std::uint32_t arg2,
+    std::uint32_t arg3,
+    std::uint32_t arg4,
+    std::uint32_t arg5,
+    std::uint32_t arg6,
+    std::uint32_t arg7) {
+    return callee_va ^ this_va ^ arg_count ^ arg0 ^ arg1 ^ arg2 ^ arg3 ^ arg4 ^ arg5 ^ arg6 ^ arg7;
+}
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CALLGRAPH_0
+bool check_engine_bulk_callgraph_0() {
+    HighObj<EngineBulkCallgraph0Ops> ops;
+    ops->invoke_callee = &cg_high_invoke_7;
+    HighObj<EngineBulkCallgraph0Object> obj1;
+    HighObj<EngineBulkCallgraph0Object> obj2;
+    std::memset(obj1.get(), 0, sizeof(EngineBulkCallgraph0Object));
+    std::memset(obj2.get(), 0, sizeof(EngineBulkCallgraph0Object));
+    const std::uint32_t r1 =
+        recovered_engine_bulk_callgraph_0_tail_jmp_direct_00412510(obj1.get(), 0x00400000u, ops.get());
+    const std::uint32_t r2 =
+        recovered_engine_bulk_callgraph_0_tail_jmp_direct_00412510(obj2.get(), 0x00400000u, ops.get());
+    return r1 == r2;
+}
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CALLGRAPH_1
+bool check_engine_bulk_callgraph_1() {
+    HighObj<EngineBulkCallgraph1Ops> ops;
+    ops->invoke_callee = &cg_high_invoke_11;
+    HighObj<EngineBulkCallgraph1Object> obj1;
+    HighObj<EngineBulkCallgraph1Object> obj2;
+    std::memset(obj1.get(), 0, sizeof(EngineBulkCallgraph1Object));
+    std::memset(obj2.get(), 0, sizeof(EngineBulkCallgraph1Object));
+    const std::uint32_t r1 =
+        recovered_engine_bulk_callgraph_1_guarded_array_dtor_00401470(obj1.get(), 0x00400000u, ops.get());
+    const std::uint32_t r2 =
+        recovered_engine_bulk_callgraph_1_guarded_array_dtor_00401470(obj2.get(), 0x00400000u, ops.get());
+    return r1 == r2;
+}
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CALLGRAPH_2
+bool check_engine_bulk_callgraph_2() {
+    HighObj<EngineBulkCallgraph2Ops> ops;
+    ops->invoke_callee = &cg_high_invoke_11;
+    HighObj<EngineBulkCallgraph2Object> obj1;
+    HighObj<EngineBulkCallgraph2Object> obj2;
+    std::memset(obj1.get(), 0, sizeof(EngineBulkCallgraph2Object));
+    std::memset(obj2.get(), 0, sizeof(EngineBulkCallgraph2Object));
+    const std::uint32_t r1 =
+        recovered_engine_bulk_callgraph_2_call_pair_sequence_00504e60(obj1.get(), 0x00400000u, ops.get());
+    const std::uint32_t r2 =
+        recovered_engine_bulk_callgraph_2_call_pair_sequence_00504e60(obj2.get(), 0x00400000u, ops.get());
+    return r1 == r2;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Profile 26: startup_slots_01405b74 (ATL modules + Vec4f32)
+// ---------------------------------------------------------------------------
+
+#ifdef W2W_HIGH_ADDR_ENABLE_STARTUP_01405B74
+struct AtlHighMock {
+    int cs_inits = 0;
+    int cs_deletes = 0;
+    int unregister_calls = 0;
+    std::uint32_t last_atom = 0u;
+    int free_calls = 0;
+    int atexit_calls = 0;
+};
+
+AtlHighMock* g_atl_high = nullptr;
+
+void* atl_high_memset(void* dst, int v, std::size_t n) { return std::memset(dst, v, n); }
+int atl_high_get_ver(OsVersionInfoA32* info) {
+    info->platform_id = 2u;
+    info->major_version = 10u;
+    info->minor_version = 0u;
+    return 1;
+}
+std::int32_t atl_high_cs_init(CriticalSection32* cs) {
+    ++g_atl_high->cs_inits;
+    cs->lock_count = -1;
+    return 0;
+}
+void atl_high_cs_del(CriticalSection32* cs) {
+    ++g_atl_high->cs_deletes;
+    cs->lock_count = 0;
+}
+int atl_high_unreg(std::uint32_t atom, std::uint32_t) {
+    ++g_atl_high->unregister_calls;
+    g_atl_high->last_atom = atom;
+    return 1;
+}
+void atl_high_free(void* p) {
+    ++g_atl_high->free_calls;
+    high_free_raw(p);
+}
+int atl_high_atexit(void (*)()) {
+    ++g_atl_high->atexit_calls;
+    return 0;
+}
+void atl_high_cleanup_noop() {}
+
+bool check_startup_slots_01405b74() {
+    HighObj<AtlHighMock> mock;
+    g_atl_high = mock.get();
+
+    HighObj<StartupSlots01405b74Ops> ops;
+    ops->memset_fn = &atl_high_memset;
+    ops->get_version_ex_a = &atl_high_get_ver;
+    ops->atl_cs_init = &atl_high_cs_init;
+    ops->delete_cs = &atl_high_cs_del;
+    ops->unregister_class_a = &atl_high_unreg;
+    ops->free_fn = &atl_high_free;
+    ops->register_atexit = &atl_high_atexit;
+    ops->module_hinst = 0x00400000u;
+    ops->guid_ver_ptr = 0x0147EEDCu;
+
+    HighObj<StartupSlots01405b74State> st;
+    recovered_init_vec4_1e9_slot(&st->vec4_1e9);
+    for (int i = 0; i < 4; ++i) {
+        if (st->vec4_1e9.lanes[i] != 1000000000.0f) {
+            g_atl_high = nullptr;
+            return false;
+        }
+    }
+
+    recovered_init_atl_base_module_slot(st.get(), ops.get(), &atl_high_cleanup_noop);
+    recovered_init_atl_win_module_slot(st.get(), ops.get(), &atl_high_cleanup_noop);
+    if (st->atl_init_failed != 0u ||
+        st->atl_base_module.cb_size != 0x3Cu ||
+        st->atl_base_module.is_nt5_or_win98 != 1u ||
+        st->atl_base_module.atl_build_ver != 0x0800u ||
+        st->atl_win_module.cb_size != 0x2Cu ||
+        g_atl_high->cs_inits != 2) {
+        g_atl_high = nullptr;
+        return false;
+    }
+
+    auto* atoms = static_cast<std::uint16_t*>(high_alloc_raw(2u * sizeof(std::uint16_t)));
+    atoms[0] = 0xC001u;
+    atoms[1] = 0xC002u;
+    st->atl_win_module.window_class_atoms.data = atoms;
+    st->atl_win_module.window_class_atoms.size = 2;
+    st->atl_win_module.window_class_atoms.alloc_size = 2;
+
+    recovered_cleanup_atl_win_module_slot(st.get(), ops.get());
+    recovered_cleanup_atl_base_module_slot(st.get(), ops.get());
+
+    const bool ok = (g_atl_high->unregister_calls == 2 && g_atl_high->last_atom == 0xC002u &&
+                     g_atl_high->free_calls == 1 && g_atl_high->cs_deletes == 2 &&
+                     st->atl_win_module.cb_size == 0u);
+    g_atl_high = nullptr;
+    return ok;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Profile 27: startup_slots_01405b8c (Allocator locks + HashTable + TLS2)
+// ---------------------------------------------------------------------------
+
+#ifdef W2W_HIGH_ADDR_ENABLE_STARTUP_01405B8C
+struct B8cHighMock {
+    int destroy_calls = 0;
+    int free_calls = 0;
+    int tls_free_calls = 0;
+    int atexit_calls = 0;
+    std::uint32_t last_tls = 0u;
+};
+
+B8cHighMock* g_b8c_high = nullptr;
+
+int b8c_high_tls_free(std::uint32_t idx) {
+    ++g_b8c_high->tls_free_calls;
+    g_b8c_high->last_tls = idx;
+    return 1;
+}
+void b8c_high_destroy_alloc(void*) { ++g_b8c_high->destroy_calls; }
+void b8c_high_free_mem(void* p) {
+    ++g_b8c_high->free_calls;
+    high_free_raw(p);
+}
+int b8c_high_atexit(void (*)()) {
+    ++g_b8c_high->atexit_calls;
+    return 0;
+}
+void b8c_high_cleanup_noop() {}
+
+bool check_startup_slots_01405b8c() {
+    HighObj<B8cHighMock> mock;
+    g_b8c_high = mock.get();
+
+    HighObj<StartupSlots01405b8cOps> ops;
+    ops->tls_free = &b8c_high_tls_free;
+    ops->register_atexit = &b8c_high_atexit;
+    ops->destroy_allocator = &b8c_high_destroy_alloc;
+    ops->free_memory = &b8c_high_free_mem;
+
+    HighObj<AllocatorLocksState32> locks;
+    recovered_init_allocator_locks(locks.get(), ops.get(), &b8c_high_cleanup_noop);
+    recovered_cleanup_allocator_thunk(locks.get(), ops.get());
+    if (g_b8c_high->destroy_calls != 1) {
+        g_b8c_high = nullptr;
+        return false;
+    }
+
+    HighObj<std::uint32_t> vt2(0x11111111u);
+    recovered_init_vtable_reset2_atexit(ops.get(), &b8c_high_cleanup_noop);
+    recovered_cleanup_vtable_reset2(vt2.get());
+    if (*vt2 != kResetVtable2Pointer || *vt2 != 0x01409E50u) {
+        g_b8c_high = nullptr;
+        return false;
+    }
+
+    HighObj<Tls2CleanupState32> t2(Tls2CleanupState32{42u, 1u, {0, 0, 0}});
+    recovered_init_tls_free2_atexit(ops.get(), &b8c_high_cleanup_noop);
+    recovered_cleanup_tls_free2(t2.get(), ops.get());
+    if (g_b8c_high->tls_free_calls != 0) {
+        g_b8c_high = nullptr;
+        return false;
+    }
+    t2->skip_free = 0u;
+    recovered_cleanup_tls_free2(t2.get(), ops.get());
+    if (g_b8c_high->tls_free_calls != 1 || g_b8c_high->last_tls != 42u) {
+        g_b8c_high = nullptr;
+        return false;
+    }
+
+    auto** buckets = static_cast<HashTableNode32**>(high_alloc_raw(2u * sizeof(HashTableNode32*)));
+    std::memset(buckets, 0, 2u * sizeof(HashTableNode32*));
+    auto* n0 = static_cast<HashTableNode32*>(high_alloc_raw(sizeof(HashTableNode32)));
+    auto* n1 = static_cast<HashTableNode32*>(high_alloc_raw(sizeof(HashTableNode32)));
+    auto* n2 = static_cast<HashTableNode32*>(high_alloc_raw(sizeof(HashTableNode32)));
+    std::memset(n0, 0, sizeof(HashTableNode32));
+    std::memset(n1, 0, sizeof(HashTableNode32));
+    std::memset(n2, 0, sizeof(HashTableNode32));
+    n0->next = n1;
+    buckets[0] = n0;
+    buckets[1] = n2;
+
+    HighObj<HashTableState32> ht(HashTableState32{0u, buckets, 2u, 3u});
+    recovered_init_hashtable_atexit(ops.get(), &b8c_high_cleanup_noop);
+    recovered_cleanup_hashtable(ht.get(), ops.get());
+
+    const bool ok = (ht->element_count == 0u && g_b8c_high->free_calls == 4);
+    g_b8c_high = nullptr;
+    return ok;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Profile 28: startup_slots_01405b9c (TypeReg + Tree + CS + TLS3 + ClassInfo)
+// ---------------------------------------------------------------------------
+
+#ifdef W2W_HIGH_ADDR_ENABLE_STARTUP_01405B9C
+struct B9cHighMock {
+    int free_calls = 0;
+    int cs_init_calls = 0;
+    int cs_del_calls = 0;
+    int tls_alloc_calls = 0;
+    int tls_free_calls = 0;
+    int base_ctor_calls = 0;
+    int atexit_calls = 0;
+};
+
+B9cHighMock* g_b9c_high = nullptr;
+
+std::uint32_t b9c_high_tls_alloc() {
+    ++g_b9c_high->tls_alloc_calls;
+    return 99u;
+}
+int b9c_high_tls_free(std::uint32_t) {
+    ++g_b9c_high->tls_free_calls;
+    return 1;
+}
+void b9c_high_init_cs(void*) { ++g_b9c_high->cs_init_calls; }
+int b9c_high_init_cs_spin(void*, std::uint32_t) {
+    ++g_b9c_high->cs_init_calls;
+    return 1;
+}
+void b9c_high_del_cs(void*) { ++g_b9c_high->cs_del_calls; }
+void b9c_high_free_mem(void* p) {
+    ++g_b9c_high->free_calls;
+    high_free_raw(p);
+}
+void b9c_high_type_info_base_ctor(ClassInfoNode32* node, void* info_ptr) {
+    ++g_b9c_high->base_ctor_calls;
+    node->info_ptr = info_ptr;
+}
+int b9c_high_atexit(void (*)()) {
+    ++g_b9c_high->atexit_calls;
+    return 0;
+}
+void b9c_high_cleanup_noop() {}
+
+bool check_startup_slots_01405b9c() {
+    HighObj<B9cHighMock> mock;
+    g_b9c_high = mock.get();
+
+    HighObj<StartupSlots01405b9cOps> ops;
+    ops->tls_alloc = &b9c_high_tls_alloc;
+    ops->tls_free = &b9c_high_tls_free;
+    ops->init_cs = &b9c_high_init_cs;
+    ops->init_cs_spin = &b9c_high_init_cs_spin;
+    ops->delete_cs = &b9c_high_del_cs;
+    ops->register_atexit = &b9c_high_atexit;
+    ops->free_memory = &b9c_high_free_mem;
+    ops->type_info_base_ctor = &b9c_high_type_info_base_ctor;
+
+    HighObj<std::uint32_t> reg_sum(0xDEADBEEFu);
+    recovered_init_type_registration_sum(reg_sum.get());
+    if (*reg_sum != 0u) {
+        g_b9c_high = nullptr;
+        return false;
+    }
+
+    auto* root = static_cast<TreeNode32*>(high_alloc_raw(sizeof(TreeNode32)));
+    auto* left = static_cast<TreeNode32*>(high_alloc_raw(sizeof(TreeNode32)));
+    auto* right = static_cast<TreeNode32*>(high_alloc_raw(sizeof(TreeNode32)));
+    std::memset(root, 0, sizeof(TreeNode32));
+    std::memset(left, 0, sizeof(TreeNode32));
+    std::memset(right, 0, sizeof(TreeNode32));
+    root->left = left;
+    root->right = right;
+    root->payload = high_alloc_raw(16u);
+    right->payload = high_alloc_raw(16u);
+    HighObj<TreeContainer32> tree(TreeContainer32{0u, 0u, 0u, root});
+    recovered_init_tree_atexit(ops.get(), &b9c_high_cleanup_noop);
+    recovered_cleanup_tree(tree.get(), ops.get());
+    if (g_b9c_high->free_calls != 5) {
+        g_b9c_high = nullptr;
+        return false;
+    }
+
+    HighObj<CriticalSectionStorage32> cs1;
+    HighObj<CriticalSectionStorage32> cs2;
+    recovered_init_resource_handle_cs(cs1.get(), ops.get(), &b9c_high_cleanup_noop);
+    recovered_init_database_cs(cs2.get(), ops.get(), &b9c_high_cleanup_noop);
+    recovered_cleanup_resource_handle_cs(cs1.get(), ops.get());
+    recovered_cleanup_database_cs(cs2.get(), ops.get());
+    if (g_b9c_high->cs_init_calls != 2 || g_b9c_high->cs_del_calls != 2) {
+        g_b9c_high = nullptr;
+        return false;
+    }
+
+    HighObj<Tls3CleanupState32> tls3;
+    recovered_init_tls_slot3(tls3.get(), ops.get(), &b9c_high_cleanup_noop);
+    recovered_cleanup_tls_slot3(tls3.get(), ops.get());
+    if (tls3->tls_index != 99u || g_b9c_high->tls_alloc_calls != 1 || g_b9c_high->tls_free_calls != 1) {
+        g_b9c_high = nullptr;
+        return false;
+    }
+
+    HighObj<ClassInfoNode32> parent_node;
+    HighObj<ClassInfoNode32> child_node;
+    HighObj<std::uint8_t> init_flag(0u);
+    HighObj<ClassInfoNode32*> list_head(nullptr);
+    HighObj<int> info_a(1);
+    HighObj<int> info_b(2);
+
+    recovered_init_class_info_node(
+        parent_node.get(), info_a.get(), init_flag.get(), list_head.get(), ops.get(), &b9c_high_cleanup_noop);
+    recovered_class_info_ctor(
+        child_node.get(), info_b.get(), parent_node.get(), 11u, 22u, init_flag.get(), list_head.get(), ops.get());
+    if (*init_flag != 1u || *list_head != child_node.get() ||
+        reinterpret_cast<std::uintptr_t>(*list_head) < kHighAddrThreshold ||
+        child_node->next_registered != parent_node.get() ||
+        parent_node->first_child != child_node.get() ||
+        parent_node->vtable != kClassInfoVtable ||
+        child_node->vtable != kClassInfoVtable) {
+        g_b9c_high = nullptr;
+        return false;
+    }
+
+    recovered_cleanup_class_info_node(child_node.get(), list_head.get());
+    if (*list_head != parent_node.get() || child_node->vtable != kTypeInfoBaseDtorVtable) {
+        g_b9c_high = nullptr;
+        return false;
+    }
+    recovered_cleanup_class_info_node(parent_node.get(), list_head.get());
+    const bool ok = (*list_head == nullptr && parent_node->vtable == kTypeInfoBaseDtorVtable &&
+                     g_b9c_high->base_ctor_calls == 2);
+    g_b9c_high = nullptr;
+    return ok;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Profile 29: startup_slots_01405bb4 (PodCopies + StreamObject + StringVector)
+// ---------------------------------------------------------------------------
+
+#ifdef W2W_HIGH_ADDR_ENABLE_STARTUP_01405BB4
+struct Bb4HighMock {
+    int free_calls = 0;
+    int tls_alloc_calls = 0;
+    int tls_free_calls = 0;
+    int table_init_entries = 0;
+    int atexit_calls = 0;
+};
+
+Bb4HighMock* g_bb4_high = nullptr;
+
+std::uint32_t bb4_high_tls_alloc() {
+    ++g_bb4_high->tls_alloc_calls;
+    return 77u;
+}
+int bb4_high_tls_free(std::uint32_t) {
+    ++g_bb4_high->tls_free_calls;
+    return 1;
+}
+void bb4_high_free_mem(void* p) {
+    ++g_bb4_high->free_calls;
+    high_free_raw(p);
+}
+void bb4_high_stream_init_entry(StreamSubObj32*, std::uint32_t, std::uint32_t) {
+    ++g_bb4_high->table_init_entries;
+}
+int bb4_high_atexit(void (*)()) {
+    ++g_bb4_high->atexit_calls;
+    return 0;
+}
+void bb4_high_cleanup_noop() {}
+
+bool check_startup_slots_01405bb4() {
+    HighObj<Bb4HighMock> mock;
+    g_bb4_high = mock.get();
+
+    HighObj<StartupSlots01405bb4Ops> ops;
+    ops->tls_alloc = &bb4_high_tls_alloc;
+    ops->tls_free = &bb4_high_tls_free;
+    ops->register_atexit = &bb4_high_atexit;
+    ops->free_memory = &bb4_high_free_mem;
+    ops->stream_init_table_entry = &bb4_high_stream_init_entry;
+
+    HighObj<PodCopiesState32> pod;
+    pod->src_a_lo = 0x11223344u;
+    pod->src_a_hi = 0x55667788u;
+    pod->src_flag = 1u;
+    pod->src_b_lo = 0xAABBCCDDu;
+    pod->src_b_hi = 0xEEFF0011u;
+    recovered_init_pod_copies_0154c840(pod.get());
+    if (pod->dst_a0_lo != pod->src_a_lo || pod->dst_a0_hi != pod->src_a_hi || pod->dst_a0_flag != 1u ||
+        pod->dst_a1_lo != pod->src_a_lo || pod->dst_a1_hi != pod->src_a_hi || pod->dst_a1_flag != 1u ||
+        pod->dst_b0_lo != pod->src_b_lo || pod->dst_b0_hi != pod->src_b_hi ||
+        pod->dst_b1_lo != pod->src_b_lo || pod->dst_b1_hi != pod->src_b_hi ||
+        pod->dst_b2_lo != pod->src_b_lo || pod->dst_b2_hi != pod->src_b_hi) {
+        g_bb4_high = nullptr;
+        return false;
+    }
+
+    HighObj<std::uint8_t> flag(0xFFu);
+    recovered_init_flag_0154c430(flag.get());
+    if (*flag != 0u) {
+        g_bb4_high = nullptr;
+        return false;
+    }
+
+    void* tmp_buf = high_alloc_raw(32u);
+    recovered_init_buffer_free_atexit(ops.get(), &bb4_high_cleanup_noop);
+    recovered_cleanup_buffer_free(tmp_buf, ops.get());
+
+    auto* slices = static_cast<StringSlice32*>(high_alloc_raw(2u * sizeof(StringSlice32)));
+    std::memset(slices, 0, 2u * sizeof(StringSlice32));
+    char* s0 = static_cast<char*>(high_alloc_raw(16u));
+    slices[0].begin = s0;
+    slices[0].end = s0 + 5;
+    slices[0].capacity = s0 + 16;
+    HighObj<StringVectorState32> svec(StringVectorState32{slices, slices + 2});
+    recovered_init_string_vector_atexit(ops.get(), &bb4_high_cleanup_noop);
+    recovered_cleanup_string_vector(svec.get(), ops.get());
+    if (g_bb4_high->free_calls != 3) {
+        g_bb4_high = nullptr;
+        return false;
+    }
+
+    HighObj<Tls4CleanupState32> tls4;
+    recovered_init_tls_slot4(tls4.get(), ops.get(), &bb4_high_cleanup_noop);
+    recovered_cleanup_tls_slot4(tls4.get(), ops.get());
+    if (tls4->tls_index != 77u || g_bb4_high->tls_alloc_calls != 1 || g_bb4_high->tls_free_calls != 1) {
+        g_bb4_high = nullptr;
+        return false;
+    }
+
+    HighObj<Obj0154c5c0State32> o_c0;
+    o_c0->flag_1c = 1u;
+    recovered_init_obj_0154c5c0(o_c0.get(), ops.get(), &bb4_high_cleanup_noop);
+    if (o_c0->vtable != kObj0154c5c0Vtable || o_c0->flag_1c != 0u) {
+        g_bb4_high = nullptr;
+        return false;
+    }
+    recovered_cleanup_obj_0154c5c0(o_c0.get());
+
+    HighObj<Obj0154c5e0State32> o_e0;
+    o_e0->flags_1c = 0xFFu;
+    recovered_init_obj_0154c5e0(o_e0.get(), ops.get(), &bb4_high_cleanup_noop);
+    if (o_e0->vtable != kObj0154c5e0Vtable || o_e0->flags_1c != 0xFCu) {
+        g_bb4_high = nullptr;
+        return false;
+    }
+    recovered_cleanup_obj_0154c5e0(o_e0.get());
+
+    HighObj<StreamObject32> sobj;
+    HighArray<float> def_vec(3u);
+    def_vec[0] = 1.5f;
+    def_vec[1] = -2.25f;
+    def_vec[2] = 3.75f;
+    HighObj<std::uint8_t> tbl_flag(1u);
+    recovered_init_stream_obj_0154c4f0(sobj.get(), def_vec.data(), tbl_flag.get(), ops.get(), &bb4_high_cleanup_noop);
+    if (*tbl_flag != 0u || g_bb4_high->table_init_entries != 30 ||
+        sobj->sub_a.vtable != kStreamObjVtableA ||
+        sobj->sub_b.vtable != kStreamObjVtableB ||
+        sobj->sub_a.buf_a != sobj->sub_a.inline_a ||
+        sobj->sub_b.buf_b != sobj->sub_b.inline_b ||
+        reinterpret_cast<std::uintptr_t>(sobj->sub_a.buf_a) < kHighAddrThreshold ||
+        reinterpret_cast<std::uintptr_t>(sobj->sub_b.buf_b) < kHighAddrThreshold ||
+        sobj->table_ptr != kStreamTablePtr || sobj->table_count != 7u ||
+        sobj->pair_ptr != kStreamTablePtr || sobj->pair_count != 7u ||
+        sobj->vec_dst[0] != 1.5f || sobj->vec_dst[1] != -2.25f || sobj->vec_dst[2] != 3.75f) {
+        g_bb4_high = nullptr;
+        return false;
+    }
+    recovered_cleanup_stream_obj_0154c4f0(sobj.get(), ops.get());
+    const bool ok = (g_bb4_high->free_calls == 3);
+    g_bb4_high = nullptr;
+    return ok;
+}
+#endif
+
+// ---------------------------------------------------------------------------
 // Clean-room synthetic >4 GB torture mode (CI-portable, no BFBC2 profiles)
 // ---------------------------------------------------------------------------
 
@@ -2153,6 +3087,141 @@ int main(int argc, char** argv) {
         const bool ok = check_startup_slots_01405b80();
         all_profiles_ok = all_profiles_ok && ok;
         std::printf("%s\"startup_slots_01405b80\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_LEAVES_2
+    {
+        const bool ok = check_engine_bulk_leaves_2();
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"engine_bulk_leaves_2\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_LEAVES_3
+    {
+        const bool ok = check_engine_bulk_leaves_3();
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"engine_bulk_leaves_3\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_1
+    {
+        const bool ok = check_high_addr_cfg_shard<EngineBulkCfg1Ops>(&recovered_engine_bulk_cfg_1_cfg_linear_0042d040);
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"engine_bulk_cfg_1\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_2
+    {
+        const bool ok = check_high_addr_cfg_shard<EngineBulkCfg2Ops>(&recovered_engine_bulk_cfg_2_cfg_linear_004320e0);
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"engine_bulk_cfg_2\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_3
+    {
+        const bool ok = check_high_addr_cfg_shard<EngineBulkCfg3Ops>(&recovered_engine_bulk_cfg_3_cfg_linear_0043a870);
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"engine_bulk_cfg_3\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_4
+    {
+        const bool ok = check_high_addr_cfg_shard<EngineBulkCfg4Ops>(&recovered_engine_bulk_cfg_4_cfg_linear_0046cce0);
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"engine_bulk_cfg_4\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_5
+    {
+        const bool ok = check_high_addr_cfg_shard<EngineBulkCfg5Ops>(&recovered_engine_bulk_cfg_5_cfg_linear_004c1be0);
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"engine_bulk_cfg_5\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CALLGRAPH_0
+    {
+        const bool ok = check_engine_bulk_callgraph_0();
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"engine_bulk_callgraph_0\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CALLGRAPH_1
+    {
+        const bool ok = check_engine_bulk_callgraph_1();
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"engine_bulk_callgraph_1\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CALLGRAPH_2
+    {
+        const bool ok = check_engine_bulk_callgraph_2();
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"engine_bulk_callgraph_2\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_FROSTBITE_TOP_BLOCKERS
+    {
+        const bool ok = check_high_addr_cfg_shard<FrostbiteTopBlockersOps>(&recovered_frostbite_top_blockers_cfg_linear_007c61d0);
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"frostbite_top_blockers\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_STARTUP_01405B74
+    {
+        const bool ok = check_startup_slots_01405b74();
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"startup_slots_01405b74\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_STARTUP_01405B8C
+    {
+        const bool ok = check_startup_slots_01405b8c();
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"startup_slots_01405b8c\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_STARTUP_01405B9C
+    {
+        const bool ok = check_startup_slots_01405b9c();
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"startup_slots_01405b9c\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_STARTUP_01405BB4
+    {
+        const bool ok = check_startup_slots_01405bb4();
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"startup_slots_01405bb4\":%s", first ? "" : ",", ok ? "true" : "false");
         first = false;
     }
 #endif
@@ -2365,11 +3434,13 @@ def compile_msvc_x64_harness(
         str(cl_path),
         "/nologo",
         "/MP",
+        "/bigobj",
         "/std:c++17",
         "/EHsc",
         "/O2",
         "/W4",
         "/WX",
+        "/wd4324",
         "/D_CRT_SECURE_NO_WARNINGS",
     ]
     for define in defines:
@@ -2387,7 +3458,7 @@ def compile_msvc_x64_harness(
         capture_output=True,
         text=True,
         check=False,
-        timeout=120,
+        timeout=240,
     )
     if proc.returncode != 0 or not out_exe.is_file():
         raise RuntimeError(
@@ -2430,8 +3501,10 @@ def run_high_addr_verification(
             defines.append("W2W_HIGH_ADDR_ENABLE_SYNTHETIC")
             widening_reports[SYNTHETIC_PROFILE_NAME] = {"status": "synthetic", "files": []}
         else:
+            staged_root = work_dir / "staged"
             widened_root = work_dir / "widened"
             manifests_dir = work_dir / "manifests"
+            staged_root.mkdir(parents=True, exist_ok=True)
             widened_root.mkdir(parents=True, exist_ok=True)
             manifests_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2440,11 +3513,27 @@ def run_high_addr_verification(
 
             def _widen_one(prof_name: str) -> tuple[str, dict[str, Any]]:
                 spec = PROFILE_REGISTRY[prof_name]
+                guard_structs: list[str] = list(spec.get("guard_x86_static_assert_structs", []))
+                input_sources: list[Path] = []
+                if guard_structs:
+                    mod_staged = staged_root / prof_name
+                    mod_staged.mkdir(parents=True, exist_ok=True)
+                    for src in spec["sources"]:
+                        dst = mod_staged / src.name
+                        shutil.copy2(src, dst)
+                        if dst.suffix.lower() in (".h", ".hpp"):
+                            verify_native_x64_profile.guard_x86_static_asserts_for_staging(
+                                dst, guard_structs
+                            )
+                        input_sources.append(dst.resolve())
+                else:
+                    input_sources = [p.resolve() for p in spec["sources"]]
+
                 manifest_path = manifests_dir / f"{prof_name}.manifest.json"
                 manifest_payload = {
                     "schema": widen_x64.MANIFEST_SCHEMA,
                     "module": spec["module"],
-                    "sources": [str(p.resolve()) for p in spec["sources"]],
+                    "sources": [str(p) for p in input_sources],
                     "fixed_wire_structs": spec["fixed_wire_structs"],
                     "rewrite_win32_apis": True,
                     "strip_x86_calling_conventions": True,
