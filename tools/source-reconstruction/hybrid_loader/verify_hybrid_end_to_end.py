@@ -21,7 +21,7 @@ import pefile
 
 HERE = Path(__file__).resolve().parent
 RECON_ROOT = HERE.parent
-COMPILER = ["cl", "/nologo", "/std:c++20", "/O2", "/Oy-", "/W4", "/WX", "/wd4324", "/EHsc"]
+COMPILER = ["cl", "/nologo", "/MP", "/std:c++20", "/O2", "/Oy-", "/W4", "/WX", "/wd4324", "/EHsc"]
 
 EXPECTED_EXPORTS = (
     "w2w_bfbc2_hook_count",
@@ -180,7 +180,7 @@ def run(
         env=env,
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=300,
     )
     if check and result.returncode != 0:
         raise RuntimeError(
@@ -293,6 +293,9 @@ def verify_end_to_end(out: Path) -> None:
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_20'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_21'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_22'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_23'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_24'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_25'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_leaves_0'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_leaves_1'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_leaves_2'}",
@@ -301,6 +304,7 @@ def verify_end_to_end(out: Path) -> None:
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_leaves_5'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_leaves_6'}",
         f"/I{RECON_ROOT / 'profiles' / 'frostbite_ai_and_pathfinding'}",
+        f"/I{RECON_ROOT / 'profiles' / 'frostbite_animation_and_ik'}",
         f"/I{RECON_ROOT / 'profiles' / 'frostbite_audio_and_net'}",
         f"/I{RECON_ROOT / 'profiles' / 'frostbite_bundles_and_streaming'}",
         f"/I{RECON_ROOT / 'profiles' / 'frostbite_core_rtti'}",
@@ -313,6 +317,7 @@ def verify_end_to_end(out: Path) -> None:
         f"/I{RECON_ROOT / 'profiles' / 'frostbite_render_and_input'}",
         f"/I{RECON_ROOT / 'profiles' / 'frostbite_scripting_and_events'}",
         f"/I{RECON_ROOT / 'profiles' / 'frostbite_sound_and_mixer'}",
+        f"/I{RECON_ROOT / 'profiles' / 'frostbite_terrain_and_destruction'}",
         f"/I{RECON_ROOT / 'profiles' / 'frostbite_ui_and_hud'}",
         f"/I{RECON_ROOT / 'profiles' / 'frostbite_vfs_and_platform'}",
         f"/I{RECON_ROOT / 'profiles' / 'frostbite_weapons_and_vehicles'}",
@@ -362,6 +367,9 @@ def verify_end_to_end(out: Path) -> None:
         RECON_ROOT / "profiles" / "engine_bulk_callgraph_20" / "engine_bulk_callgraph_20.cpp",
         RECON_ROOT / "profiles" / "engine_bulk_callgraph_21" / "engine_bulk_callgraph_21.cpp",
         RECON_ROOT / "profiles" / "engine_bulk_callgraph_22" / "engine_bulk_callgraph_22.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_23" / "engine_bulk_callgraph_23.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_24" / "engine_bulk_callgraph_24.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_25" / "engine_bulk_callgraph_25.cpp",
         RECON_ROOT / "profiles" / "engine_bulk_leaves_0" / "engine_bulk_leaves_0.cpp",
         RECON_ROOT / "profiles" / "engine_bulk_leaves_1" / "engine_bulk_leaves_1.cpp",
         RECON_ROOT / "profiles" / "engine_bulk_leaves_2" / "engine_bulk_leaves_2.cpp",
@@ -370,6 +378,7 @@ def verify_end_to_end(out: Path) -> None:
         RECON_ROOT / "profiles" / "engine_bulk_leaves_5" / "engine_bulk_leaves_5.cpp",
         RECON_ROOT / "profiles" / "engine_bulk_leaves_6" / "engine_bulk_leaves_6.cpp",
         RECON_ROOT / "profiles" / "frostbite_ai_and_pathfinding" / "frostbite_ai_and_pathfinding.cpp",
+        RECON_ROOT / "profiles" / "frostbite_animation_and_ik" / "frostbite_animation_and_ik.cpp",
         RECON_ROOT / "profiles" / "frostbite_audio_and_net" / "frostbite_audio_and_net.cpp",
         RECON_ROOT / "profiles" / "frostbite_bundles_and_streaming" / "frostbite_bundles_and_streaming.cpp",
         RECON_ROOT / "profiles" / "frostbite_core_rtti" / "frostbite_core_rtti.cpp",
@@ -382,6 +391,7 @@ def verify_end_to_end(out: Path) -> None:
         RECON_ROOT / "profiles" / "frostbite_render_and_input" / "frostbite_render_and_input.cpp",
         RECON_ROOT / "profiles" / "frostbite_scripting_and_events" / "frostbite_scripting_and_events.cpp",
         RECON_ROOT / "profiles" / "frostbite_sound_and_mixer" / "frostbite_sound_and_mixer.cpp",
+        RECON_ROOT / "profiles" / "frostbite_terrain_and_destruction" / "frostbite_terrain_and_destruction.cpp",
         RECON_ROOT / "profiles" / "frostbite_ui_and_hud" / "frostbite_ui_and_hud.cpp",
         RECON_ROOT / "profiles" / "frostbite_vfs_and_platform" / "frostbite_vfs_and_platform.cpp",
         RECON_ROOT / "profiles" / "frostbite_weapons_and_vehicles" / "frostbite_weapons_and_vehicles.cpp",

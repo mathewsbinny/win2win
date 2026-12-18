@@ -542,6 +542,133 @@ class TestBulkLeafRecovery(unittest.TestCase):
                 self.assertEqual((sc[-3] >> 8) & 0xFF, 0x7F)
                 self.assertEqual(sc[-1], 0x22334455)
 
+    def test_rdata_vtable_function_pointer_discovery(self) -> None:
+        """Full-index scan discovers .rdata vtable-only leaf methods while filtering jump-table/mid-insn pointers."""
+        image_base = 0x00400000
+        sec_align = 0x1000
+        file_align = 0x200
+        text_size = 0x1000
+        rdata_size = 0x200
+
+        text = bytearray(b"\xCC" * text_size)
+        # 1. Direct call target at 0x00401200: xor eax, eax ; ret (return_zero)
+        va_call = image_base + 0x1200
+        text[0x200:0x203] = b"\x31\xc0\xc3"
+        rel32 = va_call - (image_base + 0x1000 + 5)
+        text[0] = 0xE8
+        struct.pack_into("<i", text, 1, rel32)
+        text[5] = 0xC3
+
+        # 2. Three vtable-only functions (no call rel32 targets them):
+        #    0x00401280: mov eax, 0x11223344 ; ret (return_const_i32, e.g. RTTI getType)
+        va_vt0 = image_base + 0x1280
+        text[0x280:0x286] = b"\xb8\x44\x33\x22\x11\xc3"
+        #    0x00401300: mov eax, [ecx+0xc] ; ret (return_this_field_u32)
+        va_vt1 = image_base + 0x1300
+        text[0x300:0x304] = b"\x8b\x41\x0c\xc3"
+        #    0x00401380: ret 4 (nop_ret, preceded by 0x90)
+        va_vt2 = image_base + 0x1380
+        text[0x37F] = 0x90
+        text[0x380:0x383] = b"\xc2\x04\x00"
+
+        # 3. False-positive pointers that MUST be rejected:
+        #    - Unaligned jump-table label at 0x00401403
+        va_jtab = image_base + 0x1403
+        text[0x403:0x406] = b"\x31\xc0\xc3"
+        #    - 16-byte aligned mid-instruction address at 0x00401480 preceded by non-boundary byte 0x01
+        va_mid = image_base + 0x1480
+        text[0x47F] = 0x01
+        text[0x480:0x483] = b"\x31\xc0\xc3"
+
+        rdata = bytearray(rdata_size)
+        for idx, ptr in enumerate((va_vt0, va_vt1, va_vt2, va_vt0, va_jtab, va_mid, 0x00000000)):
+            struct.pack_into("<I", rdata, idx * 4, ptr)
+
+        dos = bytearray(0x80)
+        dos[0:2] = b"MZ"
+        struct.pack_into("<I", dos, 0x3C, 0x80)
+        pe_sig = b"PE\x00\x00"
+        coff = struct.pack("<HHIIIHH", 0x014C, 2, 0, 0, 0, 0xE0, 0x0102)
+        opt = struct.pack(
+            "<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII",
+            0x010B, 14, 0, text_size, rdata_size, 0,
+            0x1000, 0x1000, 0x2000, image_base, sec_align, file_align,
+            6, 0, 0, 0, 6, 0, 0, 0x3000, file_align, 0, 3, 0,
+            0x100000, 0x1000, 0x100000, 0x1000, 0, 16,
+        ) + (b"\x00" * (16 * 8))
+
+        def section_hdr(name: bytes, vsize: int, rva: int, raw_size: int, raw_ptr: int, chars: int) -> bytes:
+            return struct.pack(
+                "<8sIIIIIIHHI",
+                name.ljust(8, b"\x00")[:8], vsize, rva, raw_size, raw_ptr, 0, 0, 0, 0, chars,
+            )
+
+        sec_headers = (
+            section_hdr(b".text", text_size, 0x1000, text_size, 0x200, 0x60000020)
+            + section_hdr(b".rdata", rdata_size, 0x2000, rdata_size, 0x200 + text_size, 0x40000040)
+        )
+        headers = bytearray(dos + pe_sig + coff + opt + sec_headers)
+        headers.extend(b"\x00" * (file_align - len(headers)))
+        pe_bytes = bytes(headers + text + rdata)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synthetic_vtable_leaves.exe"
+            pe_path.write_bytes(pe_bytes)
+
+            # Default (calls-only) mode only sees the single `call rel32` target.
+            c_calls = bulk_leaf_recovery.scan_leaf_functions(pe_path)
+            self.assertEqual(c_calls["total_candidates"], 1)
+            self.assertEqual([f["va"] for f in c_calls["functions"]], [bulk_leaf_recovery.hex32(va_call)])
+
+            # Full-index vtable mode sees all 4 valid functions and rejects jump-table / mid-insn labels.
+            c_full = bulk_leaf_recovery.scan_leaf_functions(pe_path, include_vtables=True)
+            self.assertEqual(c_full["total_candidates"], 4)
+            self.assertEqual(c_full["classified_functions"], 4)
+            by_va = {int(f["va"], 16): f for f in c_full["functions"]}
+            self.assertEqual(set(by_va), {va_call, va_vt0, va_vt1, va_vt2})
+            self.assertNotIn(va_jtab, by_va)
+            self.assertNotIn(va_mid, by_va)
+            self.assertEqual(by_va[va_vt0]["family"], "return_const_i32")
+            self.assertEqual(by_va[va_vt0]["vtable_ref_count"], 2)
+            self.assertEqual(by_va[va_vt0]["callsite_count"], 0)
+            self.assertEqual(by_va[va_vt1]["family"], "return_this_field_u32")
+            self.assertEqual(by_va[va_vt2]["family"], "nop_ret")
+
+            # CLI --scan-mode full + --exclude-profiles-dir round-trip.
+            script_path = SRC_RECON_DIR / "bulk_leaf_recovery.py"
+            profiles_root = tmp_path / "profiles"
+            out_prof = profiles_root / "vtable_leaves_0"
+            proc = subprocess.run(
+                [
+                    sys.executable, "-B", str(script_path),
+                    "--pe", str(pe_path),
+                    "--scan-mode", "full",
+                    "--emit-profile", str(out_prof),
+                    "--name", "vtable_leaves_0",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            prof_data = json.loads((out_prof / "profile.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(prof_data["regions"]), 4)
+
+            # Re-scanning with --exclude-profiles-dir must leave 0 candidates.
+            census_after = tmp_path / "after.json"
+            proc2 = subprocess.run(
+                [
+                    sys.executable, "-B", str(script_path),
+                    "--pe", str(pe_path),
+                    "--scan-mode", "full",
+                    "--exclude-profiles-dir", str(profiles_root),
+                    "--census", str(census_after),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc2.returncode, 0, msg=proc2.stderr)
+            after_data = json.loads(census_after.read_text(encoding="utf-8"))
+            self.assertEqual(after_data["total_candidates"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

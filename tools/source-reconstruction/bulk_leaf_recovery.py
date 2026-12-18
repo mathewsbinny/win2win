@@ -478,6 +478,55 @@ def extract_text_call_targets(
     return counts, text_bytes, text_va_base, valid_len
 
 
+def _is_valid_func_entry_boundary(text_bytes: bytes, dst: int, va: int) -> bool:
+    """Return True if `dst` looks like a 16-byte-aligned function entry, not a jump-table or mid-insn label."""
+    if (va & 0xF) != 0:
+        return False
+    if dst == 0:
+        return True
+    prev = text_bytes[dst - 1]
+    if prev in (0xCC, 0x90, 0xC3):
+        return True
+    if dst >= 3 and text_bytes[dst - 3] == 0xC2 and text_bytes[dst - 1] == 0x00:
+        return True
+    if dst >= 5 and text_bytes[dst - 5] == 0xE9:
+        return True
+    return False
+
+
+def extract_data_code_pointers(
+    pe: pefile.PE,
+    text_bytes: bytes,
+    text_va_base: int,
+    valid_len: int,
+    exclude_ranges: list[tuple[int, int]] | tuple[tuple[int, int], ...] = (),
+) -> dict[int, int]:
+    """Scan `.rdata` and `.data` for 4-byte-aligned `.text` function pointers (vtables, RTTI, callbacks)."""
+    counts: dict[int, int] = {}
+    text_va_end = text_va_base + valid_len
+    for sec in pe.sections:
+        if sec.Characteristics & 0x20000000:
+            continue
+        sec_name = sec.Name.rstrip(b"\x00")
+        if sec_name not in (b".rdata", b".data"):
+            continue
+        raw = sec.get_data()
+        vsize = int(sec.Misc_VirtualSize)
+        raw_len = min(len(raw), vsize) if vsize > 0 else len(raw)
+        for off in range(0, raw_len - 3, 4):
+            va = struct.unpack_from("<I", raw, off)[0]
+            if text_va_base <= va < text_va_end:
+                dst = va - text_va_base
+                if text_bytes[dst] in PADDING_FIRST_BYTES:
+                    continue
+                if not _is_valid_func_entry_boundary(text_bytes, dst, va):
+                    continue
+                if exclude_ranges and _in_ranges(va, exclude_ranges):
+                    continue
+                counts[va] = counts.get(va, 0) + 1
+    return counts
+
+
 def _disasm_from_text(
     text_bytes: bytes,
     text_va_base: int,
@@ -5633,8 +5682,10 @@ def scan_leaf_functions(
     pe_path: Path,
     *,
     exclude_ranges: list[tuple[int, int]] | tuple[tuple[int, int], ...] = (),
+    include_vtables: bool = False,
+    exclude_vas: set[int] | None = None,
 ) -> dict[str, Any]:
-    """Scan all `.text` `call rel32` targets in a Win32 PE32 binary and classify leaf shapes."""
+    """Scan `.text` `call rel32` targets (and optionally `.rdata`/`.data` vtable pointers) and classify leaf shapes."""
     pe_bytes = pe_path.read_bytes()
     image_sha = sha256_hex(pe_bytes)
     pe = pefile.PE(data=pe_bytes, fast_load=True)
@@ -5649,10 +5700,21 @@ def scan_leaf_functions(
         call_counts, text_bytes, text_va_base, valid_len = extract_text_call_targets(
             pe, exclude_ranges=exclude_ranges
         )
+        vtable_counts: dict[int, int] = {}
+        if include_vtables:
+            vtable_counts = extract_data_code_pointers(
+                pe, text_bytes, text_va_base, valid_len, exclude_ranges=exclude_ranges
+            )
+            candidate_vas = sorted(set(call_counts) | set(vtable_counts))
+        else:
+            candidate_vas = sorted(call_counts)
+        if exclude_vas:
+            candidate_vas = [va for va in candidate_vas if va not in exclude_vas]
+
         data_ranges = _non_exec_data_ranges(pe)
         rdata_secs = _readonly_data_sections(pe)
 
-        for va in sorted(call_counts):
+        for va in candidate_vas:
             insns, end_va, raw = _disasm_from_text(
                 text_bytes, text_va_base, valid_len, md, va
             )
@@ -5669,11 +5731,13 @@ def scan_leaf_functions(
                 "end_va": hex32(end_va),
                 "size": len(raw),
                 "sha256": sha256_hex(raw),
-                "callsite_count": call_counts[va],
+                "callsite_count": call_counts.get(va, 0),
                 "family": fam,
                 "auto_emittable": fam in AUTO_EMITTABLE_FAMILIES,
                 "disasm": " ; ".join(f"{ins.mnemonic} {ins.op_str}".strip() for ins in insns[:6]),
             }
+            if include_vtables:
+                entry["vtable_ref_count"] = vtable_counts.get(va, 0)
             for k, v in cls_info.items():
                 if k != "family":
                     entry[k] = v
@@ -5720,6 +5784,17 @@ def load_profile_region_vas(profile_path: Path) -> set[int]:
     """Load all region start VAs from an existing reconstruction profile JSON."""
     data = json.loads(profile_path.read_text(encoding="utf-8"))
     return {parse_int(spec["start"]) for spec in data.get("regions", {}).values()}
+
+
+def load_profiles_dir_vas(profiles_dir: Path, skip_dir: Path | None = None) -> set[int]:
+    """Load all region start VAs from every `*/profile.json` under `profiles_dir`."""
+    vas: set[int] = set()
+    skip_resolved = skip_dir.resolve() if skip_dir is not None else None
+    for prof_path in sorted(profiles_dir.glob("*/profile.json")):
+        if skip_resolved is not None and prof_path.parent.resolve() == skip_resolved:
+            continue
+        vas.update(load_profile_region_vas(prof_path))
+    return vas
 
 
 def _scenario_arg_val(sc_idx: int, func_idx: int, arg_idx: int) -> int:
@@ -9143,22 +9218,50 @@ def main(argv: list[str] | None = None) -> int:
         metavar="PROFILE_JSON",
         help="Exclude function VAs already present in an existing profile.json (repeatable)",
     )
+    parser.add_argument(
+        "--exclude-profiles-dir",
+        action="append",
+        default=[],
+        type=Path,
+        metavar="DIR",
+        help="Exclude all region VAs from every */profile.json under DIR (repeatable)",
+    )
+    parser.add_argument(
+        "--include-vtables",
+        action="store_true",
+        help="Also scan .rdata and .data for 16-byte-aligned .text function pointers (vtables/RTTI/callbacks)",
+    )
+    parser.add_argument(
+        "--scan-mode",
+        choices=("calls", "full"),
+        default=None,
+        help="Candidate discovery mode: 'calls' (call rel32 only) or 'full' (calls + .rdata/.data vtable pointers)",
+    )
     args = parser.parse_args(argv)
 
+    include_vtables = bool(args.include_vtables or args.scan_mode == "full")
     exclude_ranges = [parse_range(spec) for spec in args.exclude_range]
     exclude_vas: set[int] = set()
     for prof_path in args.exclude_profile:
         exclude_vas.update(load_profile_region_vas(prof_path))
+    for prof_dir in args.exclude_profiles_dir:
+        exclude_vas.update(load_profiles_dir_vas(prof_dir, skip_dir=args.emit_profile))
 
-    census = scan_leaf_functions(args.pe, exclude_ranges=exclude_ranges)
+    census = scan_leaf_functions(
+        args.pe,
+        exclude_ranges=exclude_ranges,
+        include_vtables=include_vtables,
+        exclude_vas=exclude_vas if exclude_vas else None,
+    )
 
     if args.census is not None:
         args.census.parent.mkdir(parents=True, exist_ok=True)
         args.census.write_text(json.dumps(census, indent=2) + "\n", encoding="utf-8")
 
+    mode_label = "full-index (calls + vtables)" if include_vtables else ".text call rel32 targets"
     print(
         f"Leaf Census ({census['image']}): "
-        f"{census['total_candidates']} .text call rel32 targets, "
+        f"{census['total_candidates']} {mode_label}, "
         f"{census['classified_functions']} classified / {census['classified_percent']}%"
     )
     for fam, cnt in census["family_counts"].items():

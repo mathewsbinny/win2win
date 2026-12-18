@@ -949,6 +949,173 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
             self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
             self.assertEqual(width_report["summary"]["function_count"], 5)
 
+    def test_wave15_full_index_vtable_rdata_and_aligned_prologues(self) -> None:
+        """Verify Wave 15A full-index discovery: RTTI vtables, .rdata/.data ptrs, aligned prologues, and strict filtering."""
+        image_base = 0x00400000
+        sec_align = 0x1000
+        file_align = 0x200
+        text_rva = 0x1000
+        text_va = image_base + text_rva
+        text_size = 0x3000
+        rdata_rva = 0x4000
+        rdata_va = image_base + rdata_rva
+        data_rva = 0x5000
+        data_va = image_base + data_rva
+
+        text = bytearray(b"\xcc" * text_size)
+        callee0_va = text_va + 0x2800
+        callee1_va = text_va + 0x2840
+        text[0x2800 : 0x2802] = b"\xc3\xcc"
+        text[0x2840 : 0x2842] = b"\xc3\xcc"
+
+        # 1. Direct call-reachable non-leaf at +0x100
+        fn_call_va = text_va + 0x100
+        fn_call_code = b"\xe9" + _rel32(fn_call_va, callee0_va)
+        text[0x100 : 0x100 + len(fn_call_code)] = fn_call_code
+
+        # Top-level dispatcher at +0x000 calls ONLY fn_call_va (0xE8)
+        disp = b"\xe8" + _rel32(text_va, fn_call_va) + b"\xc3\xcc"
+        text[0 : len(disp)] = disp
+
+        # 2. Vtable-only RTTI virtual method at +0x205 (unaligned, inside RTTI vtable, never called via E8)
+        #    Preceded by a 3-byte leaf function (`xor eax, eax; ret`) + 2x `nop`
+        fn_rtti_va = text_va + 0x205
+        text[0x200:0x205] = b"\x31\xc0\xc3\x90\x90"
+        fn_rtti_code = b"\x83\xc1\x04\xe9" + _rel32(fn_rtti_va + 3, callee0_va)
+        text[0x205 : 0x205 + len(fn_rtti_code)] = fn_rtti_code
+
+        # 3. .rdata callback-only non-leaf at +0x300 (preceded by 0xCC, never called via E8)
+        fn_rdata_va = text_va + 0x300
+        fn_rdata_code = b"\x85\xc9\x74\x05\xe8" + _rel32(fn_rdata_va + 4, callee0_va) + b"\xc3"
+        text[0x300 : 0x300 + len(fn_rdata_code)] = fn_rdata_code
+
+        # 4. .data callback-only non-leaf at +0x400 (16-byte aligned, never called via E8)
+        fn_data_va = text_va + 0x400
+        fn_data_code = b"\x6a\x07\xe8" + _rel32(fn_data_va + 2, callee1_va) + b"\x83\xc4\x04\xc3"
+        text[0x400 : 0x400 + len(fn_data_code)] = fn_data_code
+
+        # 5. Unreferenced 16-byte aligned non-leaf after 0xCC 0xCC at +0x500 (only found in 'full' mode)
+        fn_aligned_va = text_va + 0x500
+        fn_aligned_code = b"\xe8" + _rel32(fn_aligned_va, callee0_va) + b"\xb8\x2a\x00\x00\x00\xc3"
+        text[0x500 : 0x500 + len(fn_aligned_code)] = fn_aligned_code
+
+        # 6. Pure leaf function in .rdata at +0x600 (must NOT be emitted — belongs to bulk_leaf_recovery)
+        fn_leaf_va = text_va + 0x600
+        text[0x600 : 0x603] = b"\x31\xc0\xc3"
+
+        # 7. Mid-function target inside fn_rdata_va (+0x304) — NOT preceded by CC/90/C3/C2 and NOT 16-byte aligned
+        mid_func_va = fn_rdata_va + 4
+
+        # Build .rdata:
+        #   +0x00: CompleteObjectLocator (sig=0, offset=0, cdOffset=0, pTypeDesc=data_va+0x10, pClassHierarchy=rdata_va+0x40)
+        #   +0x40: ClassHierarchyDescriptor placeholder
+        #   +0x80: pointer to CompleteObjectLocator (rdata_va + 0x00)
+        #   +0x84: RTTI vtable slot 0 -> fn_rtti_va
+        #   +0x88: RTTI vtable slot 1 -> fn_leaf_va
+        #   +0xC0: standalone .rdata function pointer -> fn_rdata_va
+        #   +0xC4: bogus mid-function pointer -> mid_func_va (must be rejected!)
+        rdata = bytearray(file_align)
+        struct.pack_into("<IIIII", rdata, 0x00, 0, 0, 0, data_va + 0x10, rdata_va + 0x40)
+        struct.pack_into("<III", rdata, 0x80, rdata_va + 0x00, fn_rtti_va, fn_leaf_va)
+        struct.pack_into("<II", rdata, 0xC0, fn_rdata_va, mid_func_va)
+
+        # Build .data:
+        #   +0x20: callback pointer -> fn_data_va
+        data = bytearray(file_align)
+        struct.pack_into("<I", data, 0x20, fn_data_va)
+
+        dos = bytearray(0x80)
+        dos[0:2] = b"MZ"
+        struct.pack_into("<I", dos, 0x3C, 0x80)
+        pe_sig = b"PE\x00\x00"
+        coff = struct.pack("<HHIIIHH", 0x014C, 3, 0, 0, 0, 0xE0, 0x0102)
+        opt = struct.pack(
+            "<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII",
+            0x010B, 14, 0, text_size, file_align * 2, 0, text_rva, text_rva, rdata_rva,
+            image_base, sec_align, file_align, 6, 0, 0, 0, 6, 0, 0, 0x6000, file_align,
+            0, 3, 0, 0x100000, 0x1000, 0x100000, 0x1000, 0, 16,
+        ) + (b"\x00" * (16 * 8))
+
+        def section_hdr(name: bytes, vsize: int, rva: int, raw_size: int, raw_ptr: int, chars: int) -> bytes:
+            return struct.pack("<8sIIIIIIHHI", name.ljust(8, b"\x00")[:8], vsize, rva, raw_size, raw_ptr, 0, 0, 0, 0, chars)
+
+        sec_headers = (
+            section_hdr(b".text", text_size, text_rva, text_size, 0x200, 0x60000020)
+            + section_hdr(b".rdata", file_align, rdata_rva, file_align, 0x200 + text_size, 0x40000040)
+            + section_hdr(b".data", file_align, data_rva, file_align, 0x200 + text_size + file_align, 0xC0000040)
+        )
+        headers = bytearray(dos + pe_sig + coff + opt + sec_headers)
+        headers.extend(b"\x00" * (file_align - len(headers)))
+        pe_bytes = bytes(headers + text + rdata + data)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synth_w15_vtable.exe"
+            pe_path.write_bytes(pe_bytes)
+
+            # Default 'calls' mode: only direct E8 target fn_call_va
+            c_calls = bulk_callgraph_recovery.scan_callgraph_functions(pe_path)
+            self.assertEqual(c_calls["scan_mode"], "calls")
+            self.assertEqual({f["va"] for f in c_calls["functions"]}, {f"0x{fn_call_va:08x}"})
+
+            # 'vtables' mode: adds RTTI vtable + .rdata/.data callbacks, skips aligned-only, mid-func, and pure leaf
+            c_vt = bulk_callgraph_recovery.scan_callgraph_functions(pe_path, scan_mode="vtables")
+            self.assertEqual(c_vt["scan_mode"], "vtables")
+            self.assertEqual(
+                {f["va"] for f in c_vt["functions"]},
+                {
+                    f"0x{fn_call_va:08x}",
+                    f"0x{fn_rtti_va:08x}",
+                    f"0x{fn_rdata_va:08x}",
+                    f"0x{fn_data_va:08x}",
+                },
+            )
+            self.assertNotIn(f"0x{mid_func_va:08x}", {f["va"] for f in c_vt["functions"]})
+            self.assertNotIn(f"0x{fn_leaf_va:08x}", {f["va"] for f in c_vt["functions"]})
+
+            # 'full' mode (via include_vtables=True): also discovers unreferenced 16-byte aligned prologue
+            c_full = bulk_callgraph_recovery.scan_callgraph_functions(pe_path, include_vtables=True)
+            self.assertEqual(c_full["scan_mode"], "full")
+            self.assertEqual(
+                {f["va"] for f in c_full["functions"]},
+                {
+                    f"0x{fn_call_va:08x}",
+                    f"0x{fn_rtti_va:08x}",
+                    f"0x{fn_rdata_va:08x}",
+                    f"0x{fn_data_va:08x}",
+                    f"0x{fn_aligned_va:08x}",
+                },
+            )
+
+            # Emit & emulate via CLI with --include-vtables
+            prof_dir = tmp_path / "synth_w15_prof"
+            rc = bulk_callgraph_recovery.main(
+                [
+                    "--pe", str(pe_path),
+                    "--include-vtables",
+                    "--emit-profile", str(prof_dir),
+                    "--name", "synth_w15_prof",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            emu_out = tmp_path / "emu_out"
+            subprocess.run(
+                [
+                    sys.executable, "-B", str(SRC_RECON_DIR / "run_profile.py"),
+                    "--profile", str(prof_dir / "profile.json"),
+                    "--image", str(pe_path),
+                    "--out", str(emu_out),
+                    "--emulate-only",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            width_report = classify_widths.classify_files([prof_dir / "synth_w15_prof.hpp"])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["function_count"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()

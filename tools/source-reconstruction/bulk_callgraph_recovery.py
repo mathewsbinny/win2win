@@ -21,6 +21,7 @@ effects, and return values.
 from __future__ import annotations
 
 import argparse
+import bisect
 from collections import Counter
 from dataclasses import dataclass
 import hashlib
@@ -281,6 +282,19 @@ def load_profile_region_vas(profile_json: Path) -> set[int]:
     return vas
 
 
+def load_profile_region_ranges(profile_json: Path) -> list[tuple[int, int]]:
+    data = json.loads(profile_json.read_bytes())
+    ranges: list[tuple[int, int]] = []
+    for reg in data.get("regions", {}).values():
+        start = reg.get("start")
+        end = reg.get("end")
+        if start is not None and end is not None:
+            lo, hi = parse_int(start), parse_int(end)
+            if hi > lo:
+                ranges.append((lo, hi))
+    return ranges
+
+
 def load_profiles_dir_vas(profiles_dir: Path, *, skip_dir: Path | None = None) -> set[int]:
     vas: set[int] = set()
     if not profiles_dir.exists():
@@ -291,6 +305,51 @@ def load_profiles_dir_vas(profiles_dir: Path, *, skip_dir: Path | None = None) -
             continue
         vas.update(load_profile_region_vas(prof_path))
     return vas
+
+
+def load_profiles_dir_ranges(profiles_dir: Path, *, skip_dir: Path | None = None) -> list[tuple[int, int]]:
+    ranges: list[tuple[int, int]] = []
+    if not profiles_dir.exists():
+        return ranges
+    skip_resolved = skip_dir.resolve() if skip_dir is not None else None
+    for prof_path in sorted(profiles_dir.glob("*/profile.json")):
+        if skip_resolved is not None and prof_path.parent.resolve() == skip_resolved:
+            continue
+        ranges.extend(load_profile_region_ranges(prof_path))
+    return ranges
+
+
+def _merge_ranges(ranges: list[tuple[int, int]]) -> tuple[list[int], list[int]]:
+    if not ranges:
+        return [], []
+    ordered = sorted(ranges)
+    starts: list[int] = [ordered[0][0]]
+    ends: list[int] = [ordered[0][1]]
+    for lo, hi in ordered[1:]:
+        if lo <= ends[-1]:
+            if hi > ends[-1]:
+                ends[-1] = hi
+        else:
+            starts.append(lo)
+            ends.append(hi)
+    return starts, ends
+
+
+def _va_in_merged_ranges(va: int, starts: list[int], ends: list[int]) -> bool:
+    if not starts:
+        return False
+    idx = bisect.bisect_right(starts, va) - 1
+    return idx >= 0 and va < ends[idx]
+
+
+def _range_overlaps_merged(lo: int, hi: int, starts: list[int], ends: list[int]) -> bool:
+    if not starts or hi <= lo:
+        return False
+    idx = bisect.bisect_right(starts, lo) - 1
+    if idx >= 0 and ends[idx] > lo:
+        return True
+    nxt = idx + 1
+    return nxt < len(starts) and starts[nxt] < hi
 
 
 def to_pascal_case(name: str) -> str:
@@ -5747,16 +5806,141 @@ def _ir_to_jsonable(ir: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _is_plausible_function_entry(tdata: bytes, tstart: int, va: int) -> bool:
+    """Return True if `va` is a plausible `.text` function entry (not mid-function padding/switch case)."""
+    off = va - tstart
+    if off < 0 or off >= len(tdata):
+        return False
+    if tdata[off] in (0xCC, 0x90, 0x00):
+        return False
+    if off == 0:
+        return True
+    prev = tdata[off - 1]
+    if prev in (0xCC, 0x90, 0xC3):
+        return True
+    if off >= 3 and tdata[off - 3] == 0xC2 and tdata[off - 1] == 0x00:
+        return True
+    if (va & 0xF) == 0:
+        return True
+    return False
+
+
+def _discover_rtti_vtable_targets(
+    pe: pefile.PE,
+    base: int,
+    tstart: int,
+    tend: int,
+    tdata: bytes,
+    readable_ranges: list[tuple[int, int]],
+) -> set[int]:
+    """Extract virtual method entries from verified MSVC x86 RTTI vtable arrays in `.rdata`."""
+    rdata_sec = None
+    for sec in pe.sections:
+        if sec.Name.rstrip(b"\x00") == b".rdata":
+            rdata_sec = sec
+            break
+    if rdata_sec is None:
+        return set()
+    rstart = base + rdata_sec.VirtualAddress
+    rdata = rdata_sec.get_data()
+    rend = rstart + len(rdata)
+    rtti_targets: set[int] = set()
+    i = 4
+    limit = len(rdata) - 4
+    while i <= limit:
+        col_va = struct.unpack_from("<I", rdata, i - 4)[0]
+        if rstart <= col_va <= rend - 20 and (col_va & 3) == 0:
+            col_off = col_va - rstart
+            sig, _off, _cd_off, td_va, chd_va = struct.unpack_from("<IIIII", rdata, col_off)
+            if (
+                sig == 0
+                and rstart <= chd_va < rend
+                and _is_in_ranges(td_va, readable_ranges)
+            ):
+                first_slot = struct.unpack_from("<I", rdata, i)[0]
+                if tstart <= first_slot < tend and tdata[first_slot - tstart] not in (0xCC, 0x90, 0x00):
+                    j = i
+                    while j <= limit:
+                        slot_va = struct.unpack_from("<I", rdata, j)[0]
+                        if not (tstart <= slot_va < tend):
+                            break
+                        if tdata[slot_va - tstart] in (0xCC, 0x90, 0x00):
+                            break
+                        rtti_targets.add(slot_va)
+                        j += 4
+                    i = j
+                    continue
+        i += 4
+    return rtti_targets
+
+
+def _discover_rdata_data_ptr_targets(
+    pe: pefile.PE,
+    base: int,
+    tstart: int,
+    tend: int,
+    tdata: bytes,
+) -> set[int]:
+    """Scan `.rdata` and `.data` at 4-byte alignment for valid `.text` function-entry pointers."""
+    ptr_targets: set[int] = set()
+    for sec in pe.sections:
+        sname = sec.Name.rstrip(b"\x00")
+        if sname not in (b".rdata", b".data"):
+            continue
+        sdata = sec.get_data()
+        for off in range(0, len(sdata) - 3, 4):
+            va = struct.unpack_from("<I", sdata, off)[0]
+            if tstart <= va < tend and _is_plausible_function_entry(tdata, tstart, va):
+                ptr_targets.add(va)
+    return ptr_targets
+
+
+def _discover_aligned_prologue_targets(tstart: int, tdata: bytes) -> set[int]:
+    """Scan 16-byte aligned `.text` function entries immediately following `0xCC`/`0x90` padding."""
+    pad_targets: set[int] = set()
+    for off in range(16, len(tdata), 16):
+        if tdata[off] in (0xCC, 0x90, 0x00):
+            continue
+        prev1 = tdata[off - 1]
+        prev2 = tdata[off - 2]
+        if prev1 == 0xCC and (
+            prev2 in (0xCC, 0xC3, 0x90)
+            or (off >= 4 and tdata[off - 4] == 0xC2 and prev2 == 0x00)
+        ):
+            pad_targets.add(tstart + off)
+        elif prev1 == 0x90 and (
+            prev2 in (0x90, 0xC3)
+            or (off >= 4 and tdata[off - 4] == 0xC2 and prev2 == 0x00)
+        ):
+            pad_targets.add(tstart + off)
+    return pad_targets
+
+
 def scan_callgraph_functions(
     pe_path: Path,
     *,
     exclude_ranges: list[tuple[int, int]] | None = None,
     exclude_vas: set[int] | None = None,
+    include_vtables: bool = False,
+    scan_mode: str = "calls",
 ) -> dict[str, Any]:
-    """Scan all `.text` `call rel32` targets in `pe_path` and classify call-graph functions."""
+    """Scan `.text` function candidates in `pe_path` and classify non-leaf call-graph functions.
+
+    `scan_mode`:
+      - `"calls"` (default): direct `call rel32` (`0xE8`) targets in `.text` (backward-compatible).
+      - `"vtables"`: `"calls"` + verified MSVC RTTI vtable slots + `.rdata`/`.data` `.text` function pointers.
+      - `"full"`: `"vtables"` + 16-byte aligned `.text` function entries after `0xCC`/`0x90` padding.
+    Passing `include_vtables=True` with default `scan_mode="calls"` selects `"full"`.
+    """
+    if include_vtables and scan_mode == "calls":
+        scan_mode = "full"
+    if scan_mode not in ("calls", "vtables", "full"):
+        raise ValueError(f"invalid scan_mode {scan_mode!r}; expected 'calls', 'vtables', or 'full'")
+
     raw_pe = pe_path.read_bytes()
     image_sha = hashlib.sha256(raw_pe).hexdigest()
     ex_ranges = list(exclude_ranges or ())
+    ex_starts, ex_ends = _merge_ranges(ex_ranges)
     ex_vas = set(exclude_vas or ())
 
     with pefile.PE(data=raw_pe, fast_load=True) as pe:
@@ -5781,22 +5965,35 @@ def scan_callgraph_functions(
         tdata = text_sec.get_data()
         tend = tstart + len(tdata)
 
-    # Discover all direct `call rel32` (0xE8) targets inside `.text`
-    targets: set[int] = set()
-    for i in range(len(tdata) - 5):
-        if tdata[i] == 0xE8:
-            rel = struct.unpack_from("<i", tdata, i + 1)[0]
-            dst = tstart + i + 5 + rel
-            if tstart <= dst < tend:
-                off = dst - tstart
-                if tdata[off] not in (0xCC, 0x90, 0x00):
-                    targets.add(dst)
+        # Discover all direct `call rel32` (0xE8) targets inside `.text`
+        call_targets: set[int] = set()
+        for i in range(len(tdata) - 5):
+            if tdata[i] == 0xE8:
+                rel = struct.unpack_from("<i", tdata, i + 1)[0]
+                dst = tstart + i + 5 + rel
+                if tstart <= dst < tend:
+                    off = dst - tstart
+                    if tdata[off] not in (0xCC, 0x90, 0x00):
+                        call_targets.add(dst)
+
+        targets: set[int] = set(call_targets)
+        rtti_targets: set[int] = set()
+        ptr_targets: set[int] = set()
+        pad_targets: set[int] = set()
+        if scan_mode in ("vtables", "full"):
+            rtti_targets = _discover_rtti_vtable_targets(pe, base, tstart, tend, tdata, readable_ranges)
+            ptr_targets = _discover_rdata_data_ptr_targets(pe, base, tstart, tend, tdata)
+            targets.update(rtti_targets)
+            targets.update(ptr_targets)
+        if scan_mode == "full":
+            pad_targets = _discover_aligned_prologue_targets(tstart, tdata)
+            targets.update(pad_targets)
 
     all_targets = sorted(targets)
     remaining: list[int] = []
     already_recovered = 0
     for va in all_targets:
-        if va in ex_vas or any(lo <= va < hi for lo, hi in ex_ranges):
+        if va in ex_vas or _va_in_merged_ranges(va, ex_starts, ex_ends):
             already_recovered += 1
         else:
             remaining.append(va)
@@ -5806,14 +6003,21 @@ def scan_callgraph_functions(
 
     family_counts: Counter[str] = Counter()
     functions: list[dict[str, Any]] = []
+    last_accepted_end = 0
 
     for va in remaining:
+        if va < last_accepted_end:
+            family_counts["other"] += 1
+            continue
         sw_tables: dict[int, tuple[str, list[int], int | None]] = {}
         extracted = _extract_function_insns(md, tdata, tstart, tend, va, switch_tables=sw_tables)
         if extracted is None:
             family_counts["other"] += 1
             continue
         insns, end_va = extracted
+        if _range_overlaps_merged(va, end_va, ex_starts, ex_ends):
+            family_counts["other"] += 1
+            continue
         addr_to_idx = {ins.address: i for i, ins in enumerate(insns)}
         ir = _exec_path(
             insns,
@@ -5881,6 +6085,7 @@ def scan_callgraph_functions(
         func_sha = hashlib.sha256(raw_bytes).hexdigest()
 
         family_counts[fam] += 1
+        last_accepted_end = max(last_accepted_end, end_va)
         functions.append(
             {
                 "va": f"0x{va:08x}",
@@ -5904,6 +6109,13 @@ def scan_callgraph_functions(
         "schema": CENSUS_SCHEMA,
         "image": pe_path.name,
         "image_sha256": image_sha,
+        "scan_mode": scan_mode,
+        "candidate_source_counts": {
+            "call_rel32": len(call_targets),
+            "rtti_vtables": len(rtti_targets),
+            "rdata_data_ptrs": len(ptr_targets),
+            "aligned_prologues": len(pad_targets),
+        },
         "total_candidates": len(all_targets),
         "already_recovered": already_recovered,
         "remaining_candidates": len(remaining),
@@ -9362,28 +9574,48 @@ def main(argv: list[str] | None = None) -> int:
         metavar="DIR",
         help="Exclude all region VAs from every */profile.json under DIR (repeatable)",
     )
+    parser.add_argument(
+        "--scan-mode",
+        choices=("calls", "vtables", "full"),
+        default="calls",
+        help="Candidate discovery mode: 'calls' (0xE8 only, default), 'vtables' (+RTTI/.rdata/.data ptrs), or 'full' (+aligned 0xCC/0x90 prologues)",
+    )
+    parser.add_argument(
+        "--include-vtables",
+        action="store_true",
+        help="Shorthand for --scan-mode full (includes RTTI vtables, .rdata/.data pointers, and aligned prologues)",
+    )
     args = parser.parse_args(argv)
 
     exclude_ranges = [parse_range(spec) for spec in args.exclude_range]
     exclude_vas: set[int] = set()
     for prof_path in args.exclude_profile:
         exclude_vas.update(load_profile_region_vas(prof_path))
+        exclude_ranges.extend(load_profile_region_ranges(prof_path))
     for prof_dir in args.exclude_profiles_dir:
         exclude_vas.update(load_profiles_dir_vas(prof_dir, skip_dir=args.emit_profile))
+        exclude_ranges.extend(load_profiles_dir_ranges(prof_dir, skip_dir=args.emit_profile))
 
     census = scan_callgraph_functions(
         args.pe,
         exclude_ranges=exclude_ranges,
         exclude_vas=exclude_vas,
+        include_vtables=args.include_vtables,
+        scan_mode=args.scan_mode,
     )
 
     if args.census is not None:
         args.census.parent.mkdir(parents=True, exist_ok=True)
         args.census.write_text(json.dumps(census, indent=2) + "\n", encoding="utf-8")
 
+    mode_label = (
+        ".text call rel32 targets"
+        if census["scan_mode"] == "calls"
+        else f".text {census['scan_mode']} candidates"
+    )
     print(
         f"Call-Graph Census ({census['image']}): "
-        f"{census['total_candidates']} .text call rel32 targets, "
+        f"{census['total_candidates']} {mode_label}, "
         f"{census['already_recovered']} already recovered, "
         f"{census['remaining_candidates']} remaining, "
         f"{census['auto_emittable_functions']} newly auto-emittable ({census['classified_percent']}%)"
