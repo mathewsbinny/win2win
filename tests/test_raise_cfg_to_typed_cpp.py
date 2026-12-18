@@ -456,7 +456,12 @@ L_exit:
             raised_prof_dir = tmp_path / "raised_cfg_profile"
             report = raiser.raise_profile_dir(raw_prof_dir, raised_prof_dir)
             self.assertEqual(report["schema"], raiser.REPORT_SCHEMA)
-            self.assertGreaterEqual(report["total_functions"], len(funcs))
+            # Exclude private helper callees (_*) and callee-sig-gated test fixtures
+            expected_funcs = [
+                name for name in funcs
+                if not name.startswith("_") and name != "callee_sigs_stdcall8"
+            ]
+            self.assertGreaterEqual(report["total_functions"], len(expected_funcs))
             # Most synthetic functions (loops, 10-diamond, switch, direct calls) raise cleanly out of CfgCpuState!
             self.assertGreaterEqual(report["raised_functions"], 4)
             self.assertGreater(report["dead_flag_stmts_eliminated"], 0)

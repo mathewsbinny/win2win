@@ -211,6 +211,121 @@ class TestClusterTemplates(unittest.TestCase):
         self.assertEqual(report["top_clusters"][0]["instance_count"], 2)
         self.assertNotIn(f"0x{vas['pb_8']:08x}", report["top_clusters"][0]["sample_vas"])
 
+    def test_min_size_and_max_size_filtering(self) -> None:
+        """Verify min_size and max_size restrict clustered functions to the requested byte band."""
+        text_va = 0x00401000
+        buf = bytearray(b"\x90" * 0x60)
+        _pad16(buf)
+        realloc_va = text_va + len(buf)
+        buf.extend(b"\x33\xc0\xc2\x04\x00")
+
+        # Small cluster: 2 instances of _make_vector_push_back (~33 bytes each)
+        small_vas: list[int] = []
+        for stride in (8, 12):
+            _pad16(buf)
+            va = text_va + len(buf)
+            small_vas.append(va)
+            buf.extend(_make_vector_push_back(va, stride, realloc_va))
+
+        # Large cluster: 2 instances of a ~120-byte function (push ebp; mov ebp, esp; 35x add eax, imm; pop ebp; ret)
+        large_vas: list[int] = []
+        for imm in (1, 2):
+            _pad16(buf)
+            va = text_va + len(buf)
+            large_vas.append(va)
+            body = bytearray(b"\x55\x8b\xec")
+            for _ in range(35):
+                body.extend(struct.pack("<BBb", 0x83, 0xC0, imm))
+            body.extend(b"\x5d\xc3")
+            buf.extend(body)
+
+        caller = bytearray()
+        cur = text_va
+        for target in (*small_vas, *large_vas):
+            caller.extend(b"\xe8" + _rel32(cur, 5, target))
+            cur += 5
+        caller.append(0xC3)
+        buf[0 : len(caller)] = caller
+
+        with TemporaryDirectory() as td:
+            pe_path = Path(td) / "synth_sizes.exe"
+            pe_path.write_bytes(make_pe(bytes(buf)))
+
+            # Unfiltered: both clusters present
+            all_rep = cluster_pe_templates(pe_path, workers=1, min_insns=6, scan_mode="calls")
+            self.assertEqual(all_rep["unique_clusters_count"], 2)
+            self.assertEqual(all_rep["min_size"], 0)
+            self.assertIsNone(all_rep["max_size"])
+
+            # min_size=100: only large cluster (~110B)
+            big_rep = cluster_pe_templates(
+                pe_path, workers=1, min_insns=6, min_size=100, scan_mode="calls"
+            )
+            self.assertEqual(big_rep["unique_clusters_count"], 1)
+            self.assertEqual(big_rep["min_size"], 100)
+            self.assertGreaterEqual(big_rep["top_clusters"][0]["min_size"], 100)
+            self.assertEqual(
+                big_rep["top_clusters"][0]["sample_vas"],
+                [f"0x{va:08x}" for va in large_vas],
+            )
+
+            # max_size=60: only small cluster (~33B)
+            small_rep = cluster_pe_templates(
+                pe_path, workers=1, min_insns=6, max_size=60, scan_mode="calls"
+            )
+            self.assertEqual(small_rep["unique_clusters_count"], 1)
+            self.assertEqual(small_rep["max_size"], 60)
+            self.assertLessEqual(small_rep["top_clusters"][0]["max_size"], 60)
+            self.assertEqual(
+                small_rep["top_clusters"][0]["sample_vas"],
+                [f"0x{va:08x}" for va in small_vas],
+            )
+
+            # Narrow band [50, 90]: neither cluster matches
+            empty_rep = cluster_pe_templates(
+                pe_path, workers=1, min_insns=6, min_size=50, max_size=90, scan_mode="calls"
+            )
+            self.assertEqual(empty_rep["unique_clusters_count"], 0)
+            self.assertEqual(empty_rep["clustered_functions_count"], 0)
+
+    def test_cli_min_size_and_max_size_flags(self) -> None:
+        """Verify --min-size and --max-size CLI flags work end-to-end."""
+        import subprocess
+
+        pe_bytes, _vas = self._build_synthetic_pe()
+        with TemporaryDirectory() as td:
+            pe_path = Path(td) / "synth_cli.exe"
+            pe_path.write_bytes(pe_bytes)
+            out_path = Path(td) / "out.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(TOOLS / "cluster_templates.py"),
+                    "--pe",
+                    str(pe_path),
+                    "--workers",
+                    "1",
+                    "--scan-mode",
+                    "calls",
+                    "--min-size",
+                    "20",
+                    "--max-size",
+                    "100",
+                    "--out",
+                    str(out_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            data = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(data["min_size"], 20)
+            self.assertEqual(data["max_size"], 100)
+            self.assertEqual(data["unique_clusters_count"], 1)
+            self.assertEqual(data["top_clusters"][0]["instance_count"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -634,5 +634,150 @@ class TestBulkCfgRecovery(unittest.TestCase):
             )
 
 
+    def test_wave41_giant_function_64kb_cap(self) -> None:
+        """Verify >2 KB multi-block function (>400 insns) lifts cleanly under 64 KB cap and rejects under legacy 2 KB cap."""
+        from capstone import CS_ARCH_X86, CS_MODE_32, Cs
+
+        image_base = 0x00400000
+        text_rva = 0x1000
+        text_va = image_base + text_rva
+        text_size = 0x4000  # 16 KiB .text
+        text = bytearray(b"\xcc" * text_size)
+
+        # Synthesize a ~5.2 KB multi-block function (450 chained conditional diamonds = 1,353 insns, ~901 basic blocks)
+        # Each diamond (11 bytes, 3 insns):
+        #   test edx, imm32  (6 bytes: f7 c2 <imm32>)
+        #   je +3            (2 bytes: 74 03)
+        #   add eax, imm8    (3 bytes: 83 c0 <imm8>)
+        giant_off = 0x200
+        giant_va = text_va + giant_off
+        c = bytearray()
+        c += b"\x55\x8b\xec"  # push ebp; mov ebp, esp
+        c += b"\x81\xec\x00\x14\x00\x00"  # sub esp, 0x1400 (5 KiB local stack frame > legacy 4 KiB!)
+        c += b"\x8b\x55\x08"  # mov edx, [ebp+8]
+        c += b"\x33\xc0"  # xor eax, eax
+        c += b"\x89\x95\x00\xec\xff\xff"  # mov [ebp-0x1400], edx
+        for k in range(450):
+            mask = 1 << (k % 31)
+            c += b"\xf7\xc2" + struct.pack("<I", mask)  # test edx, mask
+            c += b"\x74\x03"  # je +3
+            c += b"\x83\xc0" + bytes([(k % 127) + 1])  # add eax, (k%127)+1
+        c += b"\x03\x85\x00\xec\xff\xff"  # add eax, [ebp-0x1400]
+        c += b"\x8b\xe5\x5d\xc3"  # mov esp, ebp; pop ebp; ret
+        self.assertGreater(len(c), 4096, "synthetic giant must exceed 4 KB")
+        text[giant_off : giant_off + len(c)] = c
+
+        # Dispatcher calling giant_va
+        disp = b"\xe8" + _rel32(text_va + 0x20, giant_va) + b"\xc3"
+        text[0x20 : 0x20 + len(disp)] = disp
+
+        dos_hdr = bytearray(0x80)
+        dos_hdr[0:2] = b"MZ"
+        struct.pack_into("<I", dos_hdr, 0x3C, 0x80)
+        pe_sig = b"PE\x00\x00"
+        coff = struct.pack("<HHIIIHH", 0x014C, 1, 0, 0, 0, 0xE0, 0x0102)
+        opt = bytearray(0xE0)
+        struct.pack_into("<H", opt, 0, 0x010B)
+        struct.pack_into("<I", opt, 16, text_rva + 0x20)
+        struct.pack_into("<I", opt, 28, image_base)
+        struct.pack_into("<I", opt, 32, 0x1000)
+        struct.pack_into("<I", opt, 36, 0x200)
+        struct.pack_into("<HH", opt, 40, 5, 1)
+        struct.pack_into("<HH", opt, 48, 5, 1)
+        struct.pack_into("<I", opt, 56, 0x5000)
+        struct.pack_into("<I", opt, 60, 0x200)
+        struct.pack_into("<H", opt, 68, 3)
+        struct.pack_into("<I", opt, 92, 16)
+        sec = struct.pack("<8sIIIIIIHHI", b".text\x00\x00\x00", text_size, text_rva, text_size, 0x200, 0, 0, 0, 0, 0x60000020)
+        headers = (bytes(dos_hdr) + pe_sig + coff + bytes(opt) + sec).ljust(0x200, b"\x00")
+        pe_bytes = headers + bytes(text)
+
+        with tempfile.TemporaryDirectory(prefix="w2w_cfg_giant_") as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synthetic_giant.exe"
+            pe_path.write_bytes(pe_bytes)
+            view = bulk_cfg_recovery.load_pe_view(pe_path)
+            md = Cs(CS_ARCH_X86, CS_MODE_32)
+            md.detail = True
+
+            # Default raised caps: 64 KB / 16384 insns / 4096 blocks
+            self.assertEqual(bulk_cfg_recovery.MAX_FUNC_BYTES, 65536)
+            self.assertEqual(bulk_cfg_recovery.MAX_FUNC_INSNS, 16384)
+            self.assertEqual(bulk_cfg_recovery.MAX_FUNC_BLOCKS, 4096)
+
+            # Rejects under legacy caps
+            f_old_bytes = bulk_cfg_recovery.build_cfg_function(view, giant_va, md, max_func_bytes=2048)
+            self.assertFalse(f_old_bytes.emittable)
+            f_old_insns = bulk_cfg_recovery.build_cfg_function(view, giant_va, md, max_insns=400)
+            self.assertFalse(f_old_insns.emittable)
+            self.assertEqual(f_old_insns.reject_reason, "too_many_insns")
+            f_old_blocks = bulk_cfg_recovery.build_cfg_function(view, giant_va, md, max_blocks=64)
+            self.assertFalse(f_old_blocks.emittable)
+            self.assertEqual(f_old_blocks.reject_reason, "too_many_blocks")
+
+            # Lifts cleanly under default 64 KB cap
+            f_giant = bulk_cfg_recovery.build_cfg_function(view, giant_va, md)
+            self.assertTrue(f_giant.emittable, f_giant.reject_reason)
+            self.assertEqual(f_giant.size, len(c))
+            self.assertGreater(len(f_giant.blocks), 500)
+
+            # Emit profile + verify Unicorn vs native Win32 + MSVC /W4 /WX
+            prof_dir = tmp_path / "synth_giant_profile"
+            emit_res = bulk_cfg_recovery.emit_cfg_profile(
+                pe_path,
+                "synth_giant_profile",
+                prof_dir,
+                scan_mode="calls",
+                limit=5,
+            )
+            self.assertIn(f"{giant_va:#010x}", emit_res["vas"])
+
+            env = verify_profiles_parallel.capture_vcvars32_env()
+            run_out = tmp_path / "run_out"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SRC_RECON_DIR / "run_profile.py"),
+                    "--profile",
+                    str(prof_dir / "profile.json"),
+                    "--image",
+                    str(pe_path),
+                    "--out",
+                    str(run_out),
+                    "--launches",
+                    "3",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, f"run_profile failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+
+            cl_exe = shutil.which("cl.exe", path=env.get("PATH") or env.get("Path"))
+            self.assertIsNotNone(cl_exe)
+            w4_proc = subprocess.run(
+                [
+                    cl_exe,
+                    "/nologo",
+                    "/c",
+                    "/W4",
+                    "/WX",
+                    "/O2",
+                    "/EHsc",
+                    "/std:c++20",
+                    str(prof_dir / "synth_giant_profile.cpp"),
+                    str(prof_dir / "fixture_entry.cpp"),
+                ],
+                cwd=str(tmp_path),
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(w4_proc.returncode, 0, f"MSVC /W4 /WX failed:\n{w4_proc.stdout}\n{w4_proc.stderr}")
+
+
 if __name__ == "__main__":
     unittest.main()

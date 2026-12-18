@@ -333,6 +333,8 @@ def extract_and_normalize_function(
     min_insns: int = 6,
     max_insns: int = 512,
     max_span: int = 4096,
+    min_size: int = 0,
+    max_size: int | None = None,
     norm_level: str = "role",
 ) -> tuple[str, int, int, list[str]] | None:
     """Disassemble a candidate function via bounded CFG walk and compute its opcode skeleton.
@@ -429,7 +431,9 @@ def extract_and_normalize_function(
     insns = [insns_by_addr[va] for va in sorted_addrs]
 
     byte_size = (insns[-1].address + insns[-1].size) - entry_va
-    if byte_size <= 0:
+    if byte_size <= 0 or byte_size < min_size:
+        return None
+    if max_size is not None and byte_size > max_size:
         return None
 
     skeleton_lines: list[str] = []
@@ -485,6 +489,8 @@ _W_MD: Cs | None = None
 _W_MIN_INSNS: int = 6
 _W_MAX_INSNS: int = 512
 _W_MAX_SPAN: int = 4096
+_W_MIN_SIZE: int = 0
+_W_MAX_SIZE: int | None = None
 _W_NORM_LEVEL: str = "role"
 
 
@@ -493,9 +499,11 @@ def _init_worker(
     min_insns: int,
     max_insns: int,
     max_span: int,
+    min_size: int,
+    max_size: int | None,
     norm_level: str,
 ) -> None:
-    global _W_TEXT_VA, _W_TEXT_DATA, _W_MD, _W_MIN_INSNS, _W_MAX_INSNS, _W_MAX_SPAN, _W_NORM_LEVEL
+    global _W_TEXT_VA, _W_TEXT_DATA, _W_MD, _W_MIN_INSNS, _W_MAX_INSNS, _W_MAX_SPAN, _W_MIN_SIZE, _W_MAX_SIZE, _W_NORM_LEVEL
     _, _, text_va, text_data, _ = load_pe_text_and_rdata(Path(pe_path_str))
     _W_TEXT_VA = text_va
     _W_TEXT_DATA = text_data
@@ -505,6 +513,8 @@ def _init_worker(
     _W_MIN_INSNS = min_insns
     _W_MAX_INSNS = max_insns
     _W_MAX_SPAN = max_span
+    _W_MIN_SIZE = min_size
+    _W_MAX_SIZE = max_size
     _W_NORM_LEVEL = norm_level
 
 
@@ -523,6 +533,8 @@ def _worker_process_chunk(
             min_insns=_W_MIN_INSNS,
             max_insns=_W_MAX_INSNS,
             max_span=_W_MAX_SPAN,
+            min_size=_W_MIN_SIZE,
+            max_size=_W_MAX_SIZE,
             norm_level=_W_NORM_LEVEL,
         )
         if res is None:
@@ -544,6 +556,8 @@ def cluster_pe_templates(
     min_insns: int = 6,
     max_insns: int = 512,
     max_span: int = 4096,
+    min_size: int = 0,
+    max_size: int | None = None,
     min_cluster_size: int = 2,
     norm_level: str = "role",
     rank_by: str = "impact",
@@ -583,6 +597,8 @@ def cluster_pe_templates(
                 min_insns=min_insns,
                 max_insns=max_insns,
                 max_span=max_span,
+                min_size=min_size,
+                max_size=max_size,
                 norm_level=norm_level,
             )
             if res is None:
@@ -598,7 +614,7 @@ def cluster_pe_templates(
         with multiprocessing.Pool(
             processes=workers,
             initializer=_init_worker,
-            initargs=(str(pe_path), min_insns, max_insns, max_span, norm_level),
+            initargs=(str(pe_path), min_insns, max_insns, max_span, min_size, max_size, norm_level),
         ) as pool:
             for chunk_res in pool.imap_unordered(_worker_process_chunk, chunks):
                 for va, shash, insn_count, byte_size, preview in chunk_res:
@@ -657,6 +673,8 @@ def cluster_pe_templates(
         "scan_mode": scan_mode,
         "min_insns": min_insns,
         "max_insns": max_insns,
+        "min_size": min_size,
+        "max_size": max_size,
         "min_cluster_size": min_cluster_size,
         "profiles_excluded": profiles_indexed,
         "discovery_counts": discovery_counts,
@@ -690,6 +708,13 @@ def main() -> None:
     parser.add_argument("--top", type=int, default=25, help="Number of top clusters to report (default: 25)")
     parser.add_argument("--min-insns", type=int, default=6, help="Minimum instructions per function (default: 6)")
     parser.add_argument("--max-insns", type=int, default=512, help="Maximum instructions per function (default: 512)")
+    parser.add_argument("--min-size", type=int, default=0, help="Minimum function byte size (default: 0)")
+    parser.add_argument(
+        "--max-size",
+        type=int,
+        default=None,
+        help="Maximum function byte size (default: unbounded)",
+    )
     parser.add_argument(
         "--min-cluster-size",
         type=int,
@@ -724,6 +749,8 @@ def main() -> None:
         top=max(1, args.top),
         min_insns=max(1, args.min_insns),
         max_insns=max(1, args.max_insns),
+        min_size=max(0, args.min_size),
+        max_size=None if args.max_size is None else max(0, args.max_size),
         min_cluster_size=max(2, args.min_cluster_size),
         norm_level=args.norm_level,
         rank_by=args.rank_by,

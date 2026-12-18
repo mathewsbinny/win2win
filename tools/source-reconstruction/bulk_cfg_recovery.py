@@ -91,14 +91,17 @@ CENSUS_SCHEMA = "win2win.cfg-census.v1"
 PROFILE_SCHEMA = "win2win.reconstruction-profile.v1"
 
 # Limits for O(N) CFG lifting
-MAX_FUNC_BYTES = 2048
-MAX_FUNC_INSNS = 400
+MAX_FUNC_BYTES = 65536
+MAX_FUNC_INSNS = 16384
+MAX_FUNC_BLOCKS = 4096
 MAX_FUNC_ARGS = 8
 MAX_STEP_BUDGET = 4096
+MAX_EMU_INSNS = 65536
+MAX_STRUCTURED_NESTING = 48
 
 # Virtual memory layout shared identically between Unicorn (`profile.json`) and C++ (`fixture_entry.cpp`)
-STACK_FRAME_BASE_VA = 0x31003000
-STACK_FRAME_SIZE = 0x1000
+STACK_FRAME_BASE_VA = 0x31000000
+STACK_FRAME_SIZE = 0x4000
 STACK_TOP_VA = 0x31003F00
 RETURN_SENTINEL_VA = 0x20001000
 
@@ -738,13 +741,13 @@ def _try_extract_switch_table(
     idx_reg = REG32_MAP[mem["index"]]
 
     # Try to find upper bound from a preceding `cmp idx_reg, N` in recent instructions
-    max_cases = 64
+    max_cases = 256
     for prev in reversed(block_insns[-8:]):
         if prev.mnemonic == "cmp" and len(prev.operands) == 2:
             o0, o1 = prev.operands
             if o0["type"] == X86_OP_REG and REG32_MAP.get(o0["reg"]) == idx_reg and o1["type"] == X86_OP_IMM:
                 bound = int(o1["imm"])
-                if 1 <= bound <= 63:
+                if 1 <= bound <= 255:
                     max_cases = bound + 1
                     break
 
@@ -779,6 +782,9 @@ def build_cfg_function(
     allow_self_recursion: bool = True,
     allow_seh: bool = True,
     callee_sigs: dict[int, int] | None = None,
+    max_func_bytes: int = MAX_FUNC_BYTES,
+    max_insns: int = MAX_FUNC_INSNS,
+    max_blocks: int = MAX_FUNC_BLOCKS,
 ) -> CFGFunction:
     """Disassemble a single function once into an O(N) BasicBlock CFG."""
     func = CFGFunction(va=entry_va, end_va=entry_va, size=0, sha256="")
@@ -786,7 +792,7 @@ def build_cfg_function(
         func.reject_reason = "out_of_text"
         return func
 
-    max_end = min(view.text_end, entry_va + MAX_FUNC_BYTES)
+    max_end = min(view.text_end, entry_va + max_func_bytes)
 
     # Phase 1: Worklist reachability disassembly
     decoded_by_va: dict[int, DecodedInsn] = {}
@@ -810,7 +816,7 @@ def build_cfg_function(
         while entry_va <= va < max_end:
             if va in decoded_by_va:
                 break
-            if len(decoded_by_va) >= MAX_FUNC_INSNS:
+            if len(decoded_by_va) >= max_insns:
                 func.reject_reason = "too_many_insns"
                 return func
             off = va - view.text_va
@@ -965,7 +971,7 @@ def build_cfg_function(
     min_va = min(decoded_by_va)
     max_ins_va = max(decoded_by_va)
     end_va = max_ins_va + decoded_by_va[max_ins_va].size
-    if min_va != entry_va or (end_va - entry_va) > MAX_FUNC_BYTES:
+    if min_va != entry_va or (end_va - entry_va) > max_func_bytes:
         func.reject_reason = "span_exceeded"
         return func
 
@@ -977,6 +983,9 @@ def build_cfg_function(
     # Phase 2: Partition decoded instructions into BasicBlocks at leaders
     sorted_vas = sorted(decoded_by_va)
     valid_leaders = sorted(v for v in leaders if v in decoded_by_va)
+    if len(valid_leaders) > max_blocks:
+        func.reject_reason = "too_many_blocks"
+        return func
     leader_set = set(valid_leaders)
 
     for b_va in valid_leaders:
@@ -2749,6 +2758,7 @@ def _emit_structured_cfg_body(
         loop_exit: int | None,
         switch_break: int | None,
         ind: str,
+        depth: int = 0,
     ) -> bool:
         """Emit transfer to ``target``. Returns True iff control falls through to ``stop_va``."""
         if target == stop_va:
@@ -2762,8 +2772,8 @@ def _emit_structured_cfg_body(
         if loop_exit is not None and target == loop_exit:
             tokens.append(f"{ind}break;")
             return False
-        if target not in emitted and _in_active_loop(target, loop_body):
-            return _emit_region(target, stop_va, loop_header, loop_body, loop_exit, switch_break, ind)
+        if depth < MAX_STRUCTURED_NESTING and target not in emitted and _in_active_loop(target, loop_body):
+            return _emit_region(target, stop_va, loop_header, loop_body, loop_exit, switch_break, ind, depth=depth)
         used_labels.add(target)
         tokens.append(f"{ind}goto L_{target:08x};")
         return False
@@ -2776,6 +2786,7 @@ def _emit_structured_cfg_body(
         loop_exit: int | None,
         switch_break: int | None,
         ind: str,
+        depth: int = 0,
     ) -> bool:
         """Emit structured code from ``start_va`` up to ``stop_va``.
 
@@ -2801,13 +2812,17 @@ def _emit_structured_cfg_body(
 
             # Natural loop header (not already the active loop)
             if cur_va in loops and cur_va != loop_header:
+                if depth >= MAX_STRUCTURED_NESTING:
+                    used_labels.add(cur_va)
+                    tokens.append(f"{ind}goto L_{cur_va:08x};")
+                    return False
                 h = cur_va
                 my_body = loops[h]
                 my_exit = loop_primary_exit[h]
                 tokens.append(("__LABEL__", h, ind))
                 tokens.append(f"{ind}while (++st.step_budget <= kStepBudgetMax) {{")
                 # Emit the loop body starting at header `h` (with `h` as active loop_header)
-                _emit_loop_header_block(h, my_body, my_exit, ind + "    ")
+                _emit_loop_header_block(h, my_body, my_exit, ind + "    ", depth=depth + 1)
                 tokens.append(f"{ind}}}")
                 if my_exit is None:
                     tokens.append(f"{ind}{ret_stmt}")
@@ -2828,6 +2843,7 @@ def _emit_structured_cfg_body(
                 switch_break=switch_break,
                 ind=ind,
                 is_loop_hdr=False,
+                depth=depth,
             )
             if not falls:
                 return False
@@ -2839,6 +2855,7 @@ def _emit_structured_cfg_body(
         my_body: set[int],
         my_exit: int | None,
         ind: str,
+        depth: int = 0,
     ) -> None:
         emitted.add(h)
         nxt_va, falls = _emit_single_block(
@@ -2850,9 +2867,10 @@ def _emit_structured_cfg_body(
             switch_break=None,
             ind=ind,
             is_loop_hdr=True,
+            depth=depth,
         )
         if falls and nxt_va is not None and nxt_va != h:
-            _emit_region(nxt_va, stop_va=h, loop_header=h, loop_body=my_body, loop_exit=my_exit, switch_break=None, ind=ind)
+            _emit_region(nxt_va, stop_va=h, loop_header=h, loop_body=my_body, loop_exit=my_exit, switch_break=None, ind=ind, depth=depth)
 
     def _emit_single_block(
         b_va: int,
@@ -2864,6 +2882,7 @@ def _emit_structured_cfg_body(
         switch_break: int | None,
         ind: str,
         is_loop_hdr: bool,
+        depth: int = 0,
     ) -> tuple[int | None, bool]:
         """Emit one basic block ``b_va``.
 
@@ -2894,7 +2913,8 @@ def _emit_structured_cfg_body(
                 last_c = c_indices[-1]
                 # Inline single-predecessor dominated case body if safe
                 can_inline = (
-                    tgt_va != sw_stop
+                    depth + 2 < MAX_STRUCTURED_NESTING
+                    and tgt_va != sw_stop
                     and tgt_va not in emitted
                     and _in_active_loop(tgt_va, loop_body)
                     and pred_count.get(tgt_va, 0) == 1
@@ -2913,6 +2933,7 @@ def _emit_structured_cfg_body(
                         loop_exit=None,
                         switch_break=sw_stop,
                         ind=ind + "        ",
+                        depth=depth + 2,
                     )
                     if case_falls:
                         tokens.append(f"{ind}        break;")
@@ -2988,7 +3009,7 @@ def _emit_structured_cfg_body(
             # If-then (one arm IS arm_stop — check BEFORE early-return flattening so merge blocks stay shared!)
             if taken == arm_stop:
                 tokens.append(f"{ind}if ({_negate_cond(cond)}) {{")
-                _emit_edge(fall, arm_stop, loop_header, loop_body, loop_exit, switch_break, ind + "    ")
+                _emit_edge(fall, arm_stop, loop_header, loop_body, loop_exit, switch_break, ind + "    ", depth=depth + 1)
                 tokens.append(f"{ind}}}")
                 if merge is not None and merge != stop_va:
                     return merge, True
@@ -2996,7 +3017,7 @@ def _emit_structured_cfg_body(
 
             if fall == arm_stop:
                 tokens.append(f"{ind}if ({cond}) {{")
-                _emit_edge(taken, arm_stop, loop_header, loop_body, loop_exit, switch_break, ind + "    ")
+                _emit_edge(taken, arm_stop, loop_header, loop_body, loop_exit, switch_break, ind + "    ", depth=depth + 1)
                 tokens.append(f"{ind}}}")
                 if merge is not None and merge != stop_va:
                     return merge, True
@@ -3006,20 +3027,20 @@ def _emit_structured_cfg_body(
             # emit `if (...) { ret }` and continue sequentially with the other arm
             if _is_simple_return_block(taken) and taken not in emitted and taken != stop_va and not _is_simple_return_block(fall):
                 tokens.append(f"{ind}if ({cond}) {{")
-                _emit_edge(taken, stop_va, loop_header, loop_body, loop_exit, switch_break, ind + "    ")
+                _emit_edge(taken, stop_va, loop_header, loop_body, loop_exit, switch_break, ind + "    ", depth=depth + 1)
                 tokens.append(f"{ind}}}")
                 return fall, True
             if _is_simple_return_block(fall) and fall not in emitted and fall != stop_va and not _is_simple_return_block(taken):
                 tokens.append(f"{ind}if ({_negate_cond(cond)}) {{")
-                _emit_edge(fall, stop_va, loop_header, loop_body, loop_exit, switch_break, ind + "    ")
+                _emit_edge(fall, stop_va, loop_header, loop_body, loop_exit, switch_break, ind + "    ", depth=depth + 1)
                 tokens.append(f"{ind}}}")
                 return taken, True
 
             # Full if / else diamond or diverging branch
             tokens.append(f"{ind}if ({cond}) {{")
-            t_falls = _emit_edge(taken, arm_stop, loop_header, loop_body, loop_exit, switch_break, ind + "    ")
+            t_falls = _emit_edge(taken, arm_stop, loop_header, loop_body, loop_exit, switch_break, ind + "    ", depth=depth + 1)
             tokens.append(f"{ind}}} else {{")
-            f_falls = _emit_edge(fall, arm_stop, loop_header, loop_body, loop_exit, switch_break, ind + "    ")
+            f_falls = _emit_edge(fall, arm_stop, loop_header, loop_body, loop_exit, switch_break, ind + "    ", depth=depth + 1)
             tokens.append(f"{ind}}}")
             if merge is not None and merge != stop_va:
                 return merge, True
@@ -3162,6 +3183,9 @@ _WORKER_CALLEE_SIGS: dict[int, int] | None = None
 _WORKER_ALLOW_INDIRECT: bool = True
 _WORKER_ALLOW_SELF_REC: bool = True
 _WORKER_ALLOW_SEH: bool = True
+_WORKER_MAX_FUNC_BYTES: int = MAX_FUNC_BYTES
+_WORKER_MAX_INSNS: int = MAX_FUNC_INSNS
+_WORKER_MAX_BLOCKS: int = MAX_FUNC_BLOCKS
 
 
 def _init_worker(
@@ -3170,9 +3194,13 @@ def _init_worker(
     allow_indirect_calls: bool = True,
     allow_self_recursion: bool = True,
     allow_seh: bool = True,
+    max_func_bytes: int = MAX_FUNC_BYTES,
+    max_insns: int = MAX_FUNC_INSNS,
+    max_blocks: int = MAX_FUNC_BLOCKS,
 ) -> None:
     global _WORKER_VIEW, _WORKER_MD, _WORKER_CALLEE_SIGS
     global _WORKER_ALLOW_INDIRECT, _WORKER_ALLOW_SELF_REC, _WORKER_ALLOW_SEH
+    global _WORKER_MAX_FUNC_BYTES, _WORKER_MAX_INSNS, _WORKER_MAX_BLOCKS
     _WORKER_VIEW = load_pe_view(Path(pe_path_str))
     _WORKER_MD = Cs(CS_ARCH_X86, CS_MODE_32)
     _WORKER_MD.detail = True
@@ -3180,6 +3208,9 @@ def _init_worker(
     _WORKER_ALLOW_INDIRECT = allow_indirect_calls
     _WORKER_ALLOW_SELF_REC = allow_self_recursion
     _WORKER_ALLOW_SEH = allow_seh
+    _WORKER_MAX_FUNC_BYTES = max_func_bytes
+    _WORKER_MAX_INSNS = max_insns
+    _WORKER_MAX_BLOCKS = max_blocks
 
 
 def _worker_analyze_chunk(vas: list[int]) -> list[dict[str, Any]]:
@@ -3194,6 +3225,9 @@ def _worker_analyze_chunk(vas: list[int]) -> list[dict[str, Any]]:
             allow_self_recursion=_WORKER_ALLOW_SELF_REC,
             allow_seh=_WORKER_ALLOW_SEH,
             callee_sigs=_WORKER_CALLEE_SIGS,
+            max_func_bytes=_WORKER_MAX_FUNC_BYTES,
+            max_insns=_WORKER_MAX_INSNS,
+            max_blocks=_WORKER_MAX_BLOCKS,
         )
         if f.emittable:
             out.append(
@@ -3237,6 +3271,9 @@ def scan_cfg_functions(
     allow_self_recursion: bool = True,
     allow_seh: bool = True,
     candidate_vas: list[int] | None = None,
+    max_func_bytes: int = MAX_FUNC_BYTES,
+    max_insns: int = MAX_FUNC_INSNS,
+    max_blocks: int = MAX_FUNC_BLOCKS,
 ) -> dict[str, Any]:
     view = load_pe_view(pe_path)
     if candidate_vas is not None:
@@ -3279,6 +3316,9 @@ def scan_cfg_functions(
                 allow_indirect_calls,
                 allow_self_recursion,
                 allow_seh,
+                max_func_bytes,
+                max_insns,
+                max_blocks,
             ),
         ) as pool:
             for batch in pool.map(_worker_analyze_chunk, chunks):
@@ -3300,6 +3340,9 @@ def scan_cfg_functions(
                 allow_self_recursion=allow_self_recursion,
                 allow_seh=allow_seh,
                 callee_sigs=callee_sigs,
+                max_func_bytes=max_func_bytes,
+                max_insns=max_insns,
+                max_blocks=max_blocks,
             )
             if f.emittable:
                 emittable.append(
@@ -3530,13 +3573,13 @@ def _prevalidate_func_unicorn(
                 RETURN_SENTINEL_VA,
                 args=args,
                 ecx=this_va,
-                count=MAX_STEP_BUDGET,
+                count=MAX_EMU_INSNS,
                 expected_cleanup=4 + func.ret_imm,
             )
             # Reject functions that hit step budget, recursion guard, or overflow call log
             if depth_exceeded:
                 return False
-            if emu.read_u32(CALL_LOG_IDX_VA) > 256:
+            if emu.read_u32(CALL_LOG_IDX_VA) > 2048:
                 return False
         return True
     except Exception:
@@ -3560,6 +3603,9 @@ def emit_cfg_profile(
     allow_indirect_calls: bool = True,
     allow_self_recursion: bool = True,
     allow_seh: bool = True,
+    max_func_bytes: int = MAX_FUNC_BYTES,
+    max_insns: int = MAX_FUNC_INSNS,
+    max_blocks: int = MAX_FUNC_BLOCKS,
 ) -> dict[str, Any]:
     """Emit `<name>.hpp`, `<name>.cpp`, `fixture_entry.cpp`, and `profile.json`."""
     view = load_pe_view(pe_path)
@@ -3577,6 +3623,9 @@ def emit_cfg_profile(
             allow_indirect_calls=allow_indirect_calls,
             allow_self_recursion=allow_self_recursion,
             allow_seh=allow_seh,
+            max_func_bytes=max_func_bytes,
+            max_insns=max_insns,
+            max_blocks=max_blocks,
         )
 
     all_entries = census_data.get("functions", [])
@@ -3619,6 +3668,9 @@ def emit_cfg_profile(
                 allow_self_recursion=allow_self_recursion,
                 allow_seh=allow_seh,
                 callee_sigs=callee_sigs,
+                max_func_bytes=max_func_bytes,
+                max_insns=max_insns,
+                max_blocks=max_blocks,
             )
             if not func.emittable:
                 continue
@@ -3718,7 +3770,7 @@ def emit_cfg_profile(
                             RETURN_SENTINEL_VA,
                             args=tuple(_scenario_args_for_func(f, sc_idx, f_idx)),
                             ecx=this_va,
-                            count=MAX_STEP_BUDGET,
+                            count=MAX_EMU_INSNS,
                             expected_cleanup=4 + f.ret_imm,
                         )
                     except Exception:
@@ -3875,6 +3927,7 @@ def emit_cfg_profile(
         "call_log": {"va": f"{CALL_LOG_VA:#010x}", "size": CALL_LOG_SIZE, "fill": 0},
         "obj_mut": {"va": f"{OBJ_MUT_BASE_VA:#010x}", "size": obj_mut_total_bytes, "fill": 0},
         "aux_mem": {"va": f"{AUX_MEM_VA:#010x}", "size": aux_mem_total_bytes, "fill": 0},
+        "stack_frame": {"va": f"{STACK_FRAME_BASE_VA:#010x}", "size": STACK_FRAME_SIZE, "fill": 0},
     }
     if any_has_seh:
         buffers_dict["fs_teb"] = {"va": "0x00000000", "size": 64, "fill": 0}
@@ -3915,7 +3968,7 @@ def emit_cfg_profile(
                     "ecx": f"{this_va:#010x}",
                     "args": [f"{a:#x}" for a in args],
                     "expected_cleanup": 4 + func.ret_imm,
-                    "count": MAX_STEP_BUDGET,
+                    "count": MAX_EMU_INSNS,
                 }
             )
         scenarios.append(
@@ -4412,6 +4465,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-indirect-calls", action="store_true", help="Disable indirect call lifting")
     parser.add_argument("--no-self-recursion", action="store_true", help="Disable bounded self-recursion lifting")
     parser.add_argument("--no-seh", action="store_true", help="Disable fs:[0] SEH4 prologue/epilogue lifting")
+    parser.add_argument(
+        "--max-func-bytes",
+        type=int,
+        default=MAX_FUNC_BYTES,
+        help=f"Maximum function span in bytes (default: {MAX_FUNC_BYTES})",
+    )
+    parser.add_argument(
+        "--max-insns",
+        type=int,
+        default=MAX_FUNC_INSNS,
+        help=f"Maximum decoded instructions per function (default: {MAX_FUNC_INSNS})",
+    )
+    parser.add_argument(
+        "--max-blocks",
+        type=int,
+        default=MAX_FUNC_BLOCKS,
+        help=f"Maximum basic blocks per function (default: {MAX_FUNC_BLOCKS})",
+    )
     args = parser.parse_args(argv)
 
     allow_indirect_calls = not args.no_indirect_calls
@@ -4433,6 +4504,9 @@ def main(argv: list[str] | None = None) -> int:
             allow_indirect_calls=allow_indirect_calls,
             allow_self_recursion=allow_self_recursion,
             allow_seh=allow_seh,
+            max_func_bytes=args.max_func_bytes,
+            max_insns=args.max_insns,
+            max_blocks=args.max_blocks,
         )
         if args.save_census is not None:
             args.save_census.parent.mkdir(parents=True, exist_ok=True)
@@ -4460,6 +4534,9 @@ def main(argv: list[str] | None = None) -> int:
             allow_indirect_calls=allow_indirect_calls,
             allow_self_recursion=allow_self_recursion,
             allow_seh=allow_seh,
+            max_func_bytes=args.max_func_bytes,
+            max_insns=args.max_insns,
+            max_blocks=args.max_blocks,
         )
         print(json.dumps(result, indent=2))
         return 0

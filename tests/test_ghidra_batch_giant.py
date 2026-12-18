@@ -983,6 +983,86 @@ uint FUN_{vas['giant_caller']:08x}(uint *param_1)
                     msg=f"MSVC x64 /W4 /WX /O2 failed:\nSTDOUT:\n{cl_proc.stdout}\nSTDERR:\n{cl_proc.stderr}",
                 )
 
+    def test_multithreaded_ghidra_command_args_and_dat_global_resolution(self) -> None:
+        """Verify --threads arg passing, ExportGiantDecomp.java thread pool, and DAT_ global resolution."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            proj_dir = tmp_path / "proj"
+            proj_dir.mkdir()
+            headless = tmp_path / "analyzeHeadless.bat"
+            image = tmp_path / "target.exe"
+            va_list = tmp_path / "manifest.json"
+            out_json = tmp_path / "decomp.json"
+
+            # Default threads=8 is passed as args[3] after per_func_timeout.
+            cmd_default, _ = gbg.build_ghidra_command(
+                headless=headless,
+                project_dir=proj_dir,
+                project_name="target-giant-mt",
+                image_path=image,
+                va_list_path=va_list,
+                output_json_path=out_json,
+                per_func_timeout=20,
+            )
+            script_idx = cmd_default.index("ExportGiantDecomp.java")
+            self.assertEqual(cmd_default[script_idx + 3], "20")
+            self.assertEqual(cmd_default[script_idx + 4], "8")
+
+            # Explicit threads=6 overrides default.
+            cmd_six, _ = gbg.build_ghidra_command(
+                headless=headless,
+                project_dir=proj_dir,
+                project_name="target-giant-mt",
+                image_path=image,
+                va_list_path=va_list,
+                output_json_path=out_json,
+                per_func_timeout=15,
+                threads=6,
+            )
+            script_idx6 = cmd_six.index("ExportGiantDecomp.java")
+            self.assertEqual(cmd_six[script_idx6 + 3], "15")
+            self.assertEqual(cmd_six[script_idx6 + 4], "6")
+
+        # Verify ExportGiantDecomp.java implements ThreadLocal<DecompInterface> pool & cleanup.
+        java_src = (gbg.GHIDRA_SCRIPTS_DIR / "ExportGiantDecomp.java").read_text(encoding="utf-8")
+        self.assertIn("Executors.newFixedThreadPool", java_src)
+        self.assertIn("ThreadLocal<DecompInterface>", java_src)
+        self.assertIn("WIN2WIN_GHIDRA_THREADS", java_src)
+        self.assertIn("d.dispose()", java_src)
+
+        # Verify DAT_ / _DAT_ / UNK_ global resolution:
+        # read-only float & uint32_t resolve, pure address-taken UNK_/&DAT_ materialize 64B PE buffers,
+        # and written DAT_ globals are skipped.
+        pe_bytes_mut = bytearray(_build_synthetic_pe32()[0])
+        data_file_off = 0x2200
+        struct.pack_into("<I", pe_bytes_mut, data_file_off + 0, 0xDEADBEEF)
+        struct.pack_into("<f", pe_bytes_mut, data_file_off + 4, 3.5)
+        struct.pack_into("<I", pe_bytes_mut, data_file_off + 8, 0x11112222)
+        struct.pack_into("<I", pe_bytes_mut, data_file_off + 12, 0x33334444)
+        pe = gbg.pefile.PE(data=bytes(pe_bytes_mut), fast_load=True)
+        try:
+            body = (
+                "    std::uint32_t u = DAT_00403000;\n"
+                "    float fVar1 = _DAT_00403004 + 1.0f;\n"
+                "    DAT_00403008 = u;\n"
+                "    void* p = &DAT_0040300c;\n"
+                "    void* q = &UNK_00403000;\n"
+            )
+            globals_map: dict[str, str] = {}
+            gbg.resolve_pe_data_globals(body, pe, pe.OPTIONAL_HEADER.ImageBase, globals_map)
+            self.assertIn("DAT_00403000", globals_map)
+            self.assertIn("0xdeadbeefu", globals_map["DAT_00403000"])
+            self.assertIn("_DAT_00403004", globals_map)
+            self.assertIn("static const float _DAT_00403004", globals_map["_DAT_00403004"])
+            self.assertNotIn("DAT_00403008", globals_map)
+            self.assertIn("DAT_0040300c", globals_map)
+            self.assertIn("static std::uint8_t DAT_0040300c_buf[64]", globals_map["DAT_0040300c"])
+            self.assertIn("static std::uint8_t& DAT_0040300c = DAT_0040300c_buf[0];", globals_map["DAT_0040300c"])
+            self.assertIn("UNK_00403000", globals_map)
+            self.assertIn("static std::uint8_t UNK_00403000_buf[64] = {0xefu, 0xbeu, 0xadu, 0xdeu", globals_map["UNK_00403000"])
+        finally:
+            pe.close()
+
 
 if __name__ == "__main__":
     unittest.main()

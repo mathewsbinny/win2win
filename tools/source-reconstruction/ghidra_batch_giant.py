@@ -195,6 +195,11 @@ inline std::uint16_t SUB42(T x, unsigned int byte_offset) noexcept {
 }
 
 template <typename T>
+inline std::uint32_t SUB43(T x, unsigned int byte_offset) noexcept {
+    return static_cast<std::uint32_t>((static_cast<std::uint64_t>(x) >> (byte_offset * 8u)) & 0x00FFFFFFu);
+}
+
+template <typename T>
 inline std::uint8_t SUB81(T x, unsigned int byte_offset) noexcept {
     return static_cast<std::uint8_t>((static_cast<std::uint64_t>(x) >> (byte_offset * 8u)) & 0xFFu);
 }
@@ -418,6 +423,30 @@ inline double u64_to_f64(std::uint64_t u) noexcept {
     double d = 0.0;
     std::memcpy(&d, &u, sizeof(d));
     return d;
+}
+
+template <typename D, typename S, typename N>
+inline void* ghidra_memmove(D dst, S src, N n) noexcept {
+    return std::memmove(
+        ptr_cast<void*>(dst),
+        ptr_cast<const void*>(src),
+        static_cast<std::size_t>(n));
+}
+
+template <typename D, typename S, typename N>
+inline void* ghidra_memcpy(D dst, S src, N n) noexcept {
+    return std::memcpy(
+        ptr_cast<void*>(dst),
+        ptr_cast<const void*>(src),
+        static_cast<std::size_t>(n));
+}
+
+template <typename D, typename V, typename N>
+inline void* ghidra_memset(D dst, V val, N n) noexcept {
+    return std::memset(
+        ptr_cast<void*>(dst),
+        static_cast<int>(val),
+        static_cast<std::size_t>(n));
 }
 
 } // namespace win2win::ghidra_intrinsics
@@ -873,6 +902,7 @@ def build_ghidra_command(
     output_json_path: Path,
     *,
     per_func_timeout: int = 30,
+    threads: int = 8,
     scripts_dir: Path = GHIDRA_SCRIPTS_DIR,
 ) -> tuple[list[str], str]:
     """Build single-JVM `analyzeHeadless` command reusing persistent project."""
@@ -896,6 +926,7 @@ def build_ghidra_command(
         str(va_list_path),
         str(output_json_path),
         str(int(per_func_timeout)),
+        str(max(1, int(threads))),
     ]
     return cmd, mode
 
@@ -910,6 +941,7 @@ def run_ghidra_batch(
     headless: Path | None = None,
     per_func_timeout: int = 30,
     batch_timeout: int = 600,
+    threads: int = 8,
     scripts_dir: Path = GHIDRA_SCRIPTS_DIR,
 ) -> tuple[dict[str, Any], str]:
     """Run `ExportGiantDecomp.java` in a single headless Ghidra JVM invocation."""
@@ -937,6 +969,7 @@ def run_ghidra_batch(
         va_list_path=resolved_va_list,
         output_json_path=resolved_out,
         per_func_timeout=per_func_timeout,
+        threads=threads,
         scripts_dir=scripts_dir,
     )
 
@@ -1104,6 +1137,11 @@ def normalize_ghidra_c(raw_c: str) -> str:
         text,
     )
     text = re.sub(
+        r"\b([A-Za-z_][A-Za-z0-9_]*)\._([0-1])_3_\b(?!\s*=[^=])",
+        r"win2win::ghidra_intrinsics::SUB43(\1, \2u)",
+        text,
+    )
+    text = re.sub(
         r"\b([A-Za-z_][A-Za-z0-9_]*)\._([0-4])_4_\b(?!\s*=[^=])",
         r"win2win::ghidra_intrinsics::SUB84(\1, \2u)",
         text,
@@ -1122,6 +1160,12 @@ def normalize_ghidra_c(raw_c: str) -> str:
     text = re.sub(
         r"(?<!::)\b((?:CONCAT|SUB|ZEXT|SEXT)\d{2}|(?:S?CARRY|SBORROW)\d|INT_(?:S?CARRY|SBORROW)|ROL[124]|ROR[124]|ABS|ROUND|SQRT|POPCOUNT|LZCOUNT)\s*\(",
         r"win2win::ghidra_intrinsics::\1(",
+        text,
+    )
+    # Route bare `memmove`/`memcpy`/`memset` through integer-or-pointer-safe wrappers.
+    text = re.sub(
+        r"(?<!::)\b(memmove|memcpy|memset)\s*\(",
+        r"win2win::ghidra_intrinsics::ghidra_\1(",
         text,
     )
     text = widen_pointer_casts(text)
@@ -1490,7 +1534,7 @@ def _pascal_case(name: str) -> str:
 
 
 _EXT_FUNC_CALL_RE = re.compile(r"\b(func_0x([0-9a-fA-F]{6,8})|FUN_([0-9a-fA-F]{8}))\s*\(")
-_PE_GLOBAL_SYM_RE = re.compile(r"\b((_?DAT_|[ufid]Ram)([0-9a-fA-F]{8}))\b")
+_PE_GLOBAL_SYM_RE = re.compile(r"\b((_?DAT_|UNK_|[ufid]Ram)([0-9a-fA-F]{8}))\b")
 
 
 def zero_init_uninitialized_locals(body: str) -> str:
@@ -1503,46 +1547,86 @@ def zero_init_uninitialized_locals(body: str) -> str:
     )
 
 
+def _read_pe_bytes_or_bss(pe: pefile.PE, rva: int, width: int) -> bytes | None:
+    """Read `width` bytes from PE at `rva`, zero-filling valid BSS tail if needed."""
+    if rva < 0:
+        return None
+    raw = b""
+    try:
+        raw = pe.get_data(rva, width)
+    except Exception:
+        raw = b""
+    if len(raw) == width:
+        return raw
+    for sec in pe.sections:
+        sec_start = sec.VirtualAddress
+        sec_end = sec_start + max(sec.Misc_VirtualSize, sec.SizeOfRawData)
+        if sec_start <= rva < sec_end:
+            avail = min(width, sec_end - rva)
+            if len(raw) >= avail:
+                return raw[:avail] + b"\x00" * (width - avail)
+            return raw + b"\x00" * (width - len(raw))
+    return None
+
+
 def resolve_pe_data_globals(
     body: str,
     pe: pefile.PE,
     image_base: int,
     existing_globals: dict[str, str],
 ) -> None:
-    """Resolve read-only Ghidra global data references (`_DAT_`, `DAT_`, `uRam`, `fRam`, `iRam`, `dRam`)
-    from PE sections into `static const` C++20 declarations."""
+    """Resolve Ghidra global data references (`_DAT_`, `DAT_`, `UNK_`, `uRam`, `fRam`, `iRam`, `dRam`)
+    from PE sections into C++20 declarations initialized with real PE image bytes."""
     for m in _PE_GLOBAL_SYM_RE.finditer(body):
         sym = m.group(1)
         prefix = m.group(2)
         va = int(m.group(3), 16)
         if sym in existing_globals:
             continue
-        # Skip if written to or address-taken in body.
-        if re.search(rf"\b{re.escape(sym)}\s*(?:[+\-*/%&|^]?=[^=]|\+\+|--)", body):
-            continue
-        if re.search(rf"&\s*{re.escape(sym)}\b", body):
-            continue
+        is_written = bool(re.search(rf"\b{re.escape(sym)}\s*(?:[+\-*/%&|^]?=[^=]|\+\+|--)", body))
+        is_addr_taken = bool(re.search(rf"&\s*{re.escape(sym)}\b", body))
         rva = va - image_base
         if rva < 0:
             continue
-        width = 8 if prefix == "dRam" else 4
-        raw = b""
-        try:
-            raw = pe.get_data(rva, width)
-        except Exception:
-            raw = b""
-        if len(raw) != width:
-            # Check if VA lies inside a PE section's zero-initialized BSS tail.
-            in_bss = False
-            for sec in pe.sections:
-                sec_start = sec.VirtualAddress
-                sec_end = sec_start + max(sec.Misc_VirtualSize, sec.SizeOfRawData)
-                if sec_start <= rva and (rva + width) <= sec_end:
-                    in_bss = True
-                    break
-            if not in_bss:
+
+        # `UNK_xxxxxxxx` is always an address-taken PE data/string/table reference;
+        # emit a 64-byte backing buffer + byte reference so `&UNK_xxxxxxxx` decays
+        # cleanly to `std::uint8_t*` while pointing at real PE image bytes.
+        if prefix == "UNK_":
+            if is_written:
                 continue
-            raw = b"\x00" * width
+            raw64 = _read_pe_bytes_or_bss(pe, rva, 64)
+            if raw64 is None:
+                continue
+            byte_list = ", ".join(f"0x{b:02x}u" for b in raw64)
+            existing_globals[sym] = (
+                f"[[maybe_unused]] static std::uint8_t {sym}_buf[64] = {{{byte_list}}};\n"
+                f"[[maybe_unused]] static std::uint8_t& {sym} = {sym}_buf[0];"
+            )
+            continue
+
+        # Skip address-taken or written `DAT_`/`*Ram` globals when used as scalars,
+        # except pure address-taken `DAT_`/`_DAT_` (no bare non-& uses) which can be
+        # materialized as a 64-byte PE data buffer like `UNK_`.
+        if is_addr_taken:
+            if prefix in ("DAT_", "_DAT_") and not is_written:
+                bare_uses = re.findall(rf"(?<!&)\b{re.escape(sym)}\b", body)
+                if not bare_uses:
+                    raw64 = _read_pe_bytes_or_bss(pe, rva, 64)
+                    if raw64 is not None:
+                        byte_list = ", ".join(f"0x{b:02x}u" for b in raw64)
+                        existing_globals[sym] = (
+                            f"[[maybe_unused]] static std::uint8_t {sym}_buf[64] = {{{byte_list}}};\n"
+                            f"[[maybe_unused]] static std::uint8_t& {sym} = {sym}_buf[0];"
+                        )
+            continue
+        if is_written:
+            continue
+
+        width = 8 if prefix == "dRam" else 4
+        raw = _read_pe_bytes_or_bss(pe, rva, width)
+        if raw is None or len(raw) != width:
+            continue
         if prefix == "fRam":
             bits = struct.unpack("<I", raw)[0]
             existing_globals[sym] = (
@@ -1584,6 +1668,51 @@ def resolve_pe_data_globals(
                 existing_globals[sym] = (
                     f"[[maybe_unused]] static const std::uint32_t {sym} = 0x{bits:08x}u;"
                 )
+
+
+def _collect_pe_data_regions(
+    pe: pefile.PE,
+    image_base: int,
+    raw_code: bytes,
+    va: int,
+    extra_vas: set[int],
+    out_pages: set[tuple[int, int]],
+) -> None:
+    """Collect 4KB-aligned PE `.rdata`/`.data` slices referenced by `raw_code` or `extra_vas`."""
+    data_secs: list[tuple[int, int]] = []
+    for sec in pe.sections:
+        name = sec.Name.rstrip(b"\x00").decode("ascii", errors="ignore")
+        if name in (".rdata", ".data") or (
+            (sec.Characteristics & 0x40000000) and not (sec.Characteristics & 0x20000000)
+        ):
+            s_lo = image_base + sec.VirtualAddress
+            s_hi = s_lo + min(sec.SizeOfRawData, sec.Misc_VirtualSize or sec.SizeOfRawData)
+            if s_hi > s_lo:
+                data_secs.append((s_lo, s_hi))
+    if not data_secs:
+        return
+
+    cand_vas: set[int] = set(extra_vas)
+    if Cs is not None and raw_code:
+        md = Cs(CS_ARCH_X86, CS_MODE_32)
+        md.detail = True
+        for insn in md.disasm(raw_code, va):
+            for op in insn.operands:
+                if op.type == X86_OP_MEM and op.mem.disp != 0:
+                    disp = op.mem.disp & 0xFFFFFFFF
+                    cand_vas.add(disp)
+                elif op.type == X86_OP_IMM:
+                    imm = op.imm & 0xFFFFFFFF
+                    cand_vas.add(imm)
+
+    for cva in cand_vas:
+        for s_lo, s_hi in data_secs:
+            if s_lo <= cva < s_hi:
+                p_lo = max(s_lo, cva & ~0xFFF)
+                p_hi = min(s_hi, p_lo + 0x1000)
+                if p_hi > p_lo:
+                    out_pages.add((p_lo, p_hi))
+                break
 
 
 def _detect_callee_stdcall_bytes(pe: pefile.PE, image_base: int, callee_va: int) -> int:
@@ -1644,6 +1773,7 @@ def emit_profile_from_decomp(
     cpp_defs: list[str] = []
     ext_callee_stubs: dict[str, dict[str, Any]] = {}
     pe_data_globals: dict[str, str] = {}
+    pe_data_pages: set[tuple[int, int]] = set()
 
     try:
         for fn in decomp_data.get("functions", ()):
@@ -1710,6 +1840,8 @@ def emit_profile_from_decomp(
             if was_ptr_ret:
                 body = wrap_pointer_returns_to_u32(body)
             resolve_pe_data_globals(body, pe, image_base, pe_data_globals)
+            body_global_vas = {int(m.group(3), 16) for m in _PE_GLOBAL_SYM_RE.finditer(body)}
+            _collect_pe_data_regions(pe, image_base, raw_code, va, body_global_vas, pe_data_pages)
 
             for m_ext in _EXT_FUNC_CALL_RE.finditer(body):
                 ext_name = m_ext.group(1)
@@ -1736,7 +1868,25 @@ def emit_profile_from_decomp(
                 f"}}\n"
             )
 
-            cleanup = int(m_entry.get("ret_cleanup", 0))
+            if "ret_cleanup" in m_entry:
+                cleanup = int(m_entry["ret_cleanup"])
+            else:
+                cleanup = _detect_callee_stdcall_bytes(pe, image_base, va)
+                if cleanup == 0 and Cs is not None:
+                    # Scan full function body for `ret imm16` if function > 512 bytes.
+                    md_ret = Cs(CS_ARCH_X86, CS_MODE_32)
+                    md_ret.detail = True
+                    ret_vals: set[int] = set()
+                    for insn in md_ret.disasm(raw_code, va):
+                        if insn.mnemonic == "ret":
+                            if insn.operands and insn.operands[0].type == X86_OP_IMM:
+                                val = int(insn.operands[0].imm)
+                                if 0 <= val <= 128 and (val % 4) == 0:
+                                    ret_vals.add(val)
+                            else:
+                                ret_vals.add(0)
+                    if len(ret_vals) == 1:
+                        cleanup = next(iter(ret_vals))
             if cleanup < 0:
                 cleanup = 0
             expected_cleanup = 4 + cleanup
@@ -1980,6 +2130,13 @@ void run_scenario(HANDLE out, int scenario) {{
 
 }} // namespace
 
+#if defined(_MSC_VER) && defined(_M_IX86)
+extern "C" double __cdecl _except1(
+    unsigned long, int, double, double, unsigned long) {{
+    return 0.0;
+}}
+#endif
+
 extern "C" void __stdcall fixture_start() {{
     HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
     if (out == nullptr || out == INVALID_HANDLE_VALUE) {{
@@ -2018,6 +2175,19 @@ extern "C" void __stdcall fixture_start() {{
             "function_count": len(emitted_funcs),
         },
     }
+    if pe_data_pages:
+        # Merge adjacent/overlapping 4KB data pages into minimal contiguous `data_regions`.
+        sorted_pages = sorted(pe_data_pages)
+        merged: list[tuple[int, int]] = []
+        for lo, hi in sorted_pages:
+            if merged and lo <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+            else:
+                merged.append((lo, hi))
+        profile_obj["data_regions"] = {
+            f"pe_data_{idx}": {"start": f"0x{lo:08x}", "end": f"0x{hi:08x}"}
+            for idx, (lo, hi) in enumerate(merged)
+        }
     if ext_callee_stubs:
         profile_obj["stubs"] = ext_callee_stubs
     (out_dir / "profile.json").write_text(
@@ -2059,6 +2229,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--headless", type=Path, default=None, help="Explicit analyzeHeadless(.bat) path")
     parser.add_argument("--per-func-timeout", type=int, default=30, help="Per-function decompiler timeout in seconds")
     parser.add_argument("--batch-timeout", type=int, default=600, help="Overall headless Ghidra timeout in seconds")
+    parser.add_argument("--threads", type=int, default=8, help="Parallel DecompInterface worker threads inside Ghidra JVM (default: 8)")
 
     parser.add_argument("--decomp", type=Path, help="Ghidra batch decomp JSON path for --emit-from-decomp")
     parser.add_argument("--profile-name", type=str, default="engine_ghidra_giant_0", help="Profile name to emit")
@@ -2100,11 +2271,12 @@ def main(argv: list[str] | None = None) -> int:
             headless=args.headless,
             per_func_timeout=args.per_func_timeout,
             batch_timeout=args.batch_timeout,
+            threads=args.threads,
         )
         print(
-            f"Ghidra {report.get('tool_version', '?')} batch ({proj_mode}): "
+            f"Ghidra {report.get('tool_version', '?')} batch ({proj_mode}, threads={report.get('threads', args.threads)}): "
             f"decompiled {report.get('decompiled_count', 0)}/{report.get('count', 0)} "
-            f"(failed={report.get('failed_count', 0)}) -> {args.out}"
+            f"(failed={report.get('failed_count', 0)}, elapsed_ms={report.get('elapsed_ms', '?')}) -> {args.out}"
         )
         return 0
 
