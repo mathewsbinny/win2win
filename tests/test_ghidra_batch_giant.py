@@ -805,6 +805,184 @@ int __stdcall FUN_00401200(ushort *param_1, int param_2, byte *param_3, int *par
             self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
             self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
 
+    def test_wave40b_pe_globals_float10_code_fn_multi_callee_and_x64_widening(self) -> None:
+        """PE .data/.rdata globals, float10, SUB84/ABS/ROUND, code_fn_t, FUN_ stubs, ECX storage,
+        1-hop ptr-alias promotion, array-ptr widening, and per-function scratch isolation."""
+        pe_bytes_mut = bytearray(_build_synthetic_pe32()[0])
+        _, vas = _build_synthetic_pe32()
+        # Seed known constants into the .data section (file offset 0x200 + 0x2000 = 0x2200, VA 0x00403000):
+        # 0x00403000: uint32_t 0xCAFEBABE
+        # 0x00403004: float    2.5f (0x40200000)
+        # 0x00403008: uint32_t 0x12345678
+        data_file_off = 0x2200
+        struct.pack_into("<I", pe_bytes_mut, data_file_off + 0, 0xCAFEBABE)
+        struct.pack_into("<f", pe_bytes_mut, data_file_off + 4, 2.5)
+        struct.pack_into("<I", pe_bytes_mut, data_file_off + 8, 0x12345678)
+        pe_bytes = bytes(pe_bytes_mut)
+
+        raw_c_fn1 = f"""
+uint __thiscall FUN_{vas['giant_leaf']:08x}(int this_ptr, int param_1)
+{{
+    int iVar1;
+    uint uVar2;
+    float10 fVar3;
+    float fVar4;
+    ulonglong uVar5;
+    int aiStack_10 [4];
+    float *pfVar6;
+    code *pcVar7;
+    iVar1 = param_1;
+    pfVar6 = (float *)(this_ptr + 0x10);
+    fVar4 = fRam00403004 + (float)ABS(pfVar6[0]);
+    fVar3 = (float10)ROUND(fVar4) + (float10)SQRT(fVar4);
+    uVar5 = CONCAT44(uRam00403000, DAT_00403008);
+    uVar2 = uVar5._4_4_ + uVar5._0_4_ + *(uint *)(iVar1 + 8);
+    uVar2 = uVar2 + FUN_{vas['small_helper']:08x}(iVar1, uVar2);
+    pcVar7 = *(code **)(this_ptr + 0x20);
+    if (pcVar7 != (code *)0x0) {{
+        uVar2 = uVar2 + (*pcVar7)(uVar2);
+    }}
+    if ((int)aiStack_10 < (int)(pfVar6 + -4)) {{
+        return uVar2 + (uint)(int)fVar3;
+    }}
+    return uVar2;
+}}
+"""
+        raw_c_fn2 = f"""
+uint FUN_{vas['giant_caller']:08x}(uint *param_1)
+{{
+    uint uVar1;
+    uVar1 = *param_1 + func_0x{vas['small_helper']:08x}(param_1);
+    return uVar1;
+}}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            pe_path = tmp_path / "synth_w40b.exe"
+            pe_path.write_bytes(pe_bytes)
+
+            decomp_json = {
+                "schema": gbg.DECOMP_SCHEMA,
+                "tool_version": "12.1.4-mock",
+                "functions": [
+                    {
+                        "va": f"0x{vas['giant_leaf']:08x}",
+                        "size": vas["giant_leaf_size"],
+                        "calling_convention": "__thiscall",
+                        "return_type": "uint",
+                        "params": [
+                            {"name": "this_ptr", "type": "int", "storage": "ECX:4"},
+                            {"name": "param_1", "type": "int", "storage": "Stack[0x4]:4"},
+                        ],
+                        "decompiled_c": raw_c_fn1,
+                        "status": "ok",
+                        "error": None,
+                    },
+                    {
+                        "va": f"0x{vas['giant_caller']:08x}",
+                        "size": 555,
+                        "calling_convention": "__cdecl",
+                        "return_type": "uint",
+                        "params": [
+                            {"name": "param_1", "type": "uint *", "storage": "Stack[0x4]:4"},
+                        ],
+                        "decompiled_c": raw_c_fn2,
+                        "status": "ok",
+                        "error": None,
+                    },
+                ],
+            }
+
+            prof_dir = tmp_path / "synth_w40b_giant"
+            summary = gbg.emit_profile_from_decomp(
+                decomp_json,
+                image_path=pe_path,
+                out_dir=prof_dir,
+                profile_name="synth_w40b_giant",
+                scratch_words=4096,
+                zero_seed_scratch=True,
+            )
+            self.assertEqual(summary["function_count"], 2)
+
+            hpp_path = prof_dir / "synth_w40b_giant.hpp"
+            cpp_path = prof_dir / "synth_w40b_giant.cpp"
+            prof_json = json.loads((prof_dir / "profile.json").read_text(encoding="utf-8"))
+            hpp_text = hpp_path.read_text(encoding="utf-8")
+            cpp_text = cpp_path.read_text(encoding="utf-8")
+
+            # 1. PE global constants resolved cleanly from .data
+            self.assertIn("static const std::uint32_t uRam00403000 = 0xcafebabeu;", cpp_text)
+            self.assertIn("static const float fRam00403004 = win2win::ghidra_intrinsics::u32_to_f32(0x40200000u);", cpp_text)
+            self.assertIn("static const std::uint32_t DAT_00403008 = 0x12345678u;", cpp_text)
+
+            # 2. float10 -> double, ._4_4_ -> SUB84, ABS/ROUND/SQRT, code_fn_t, FUN_ & func_0x stubs
+            self.assertNotIn("float10", cpp_text)
+            self.assertIn("double fVar3 = {};", cpp_text)
+            self.assertIn("win2win::ghidra_intrinsics::SUB84(uVar5, 4u)", cpp_text)
+            self.assertIn("win2win::ghidra_intrinsics::ROUND(fVar4)", cpp_text)
+            self.assertIn("win2win::ghidra_intrinsics::SQRT(fVar4)", cpp_text)
+            self.assertIn("win2win::ghidra_intrinsics::code_fn_t pcVar7 = {};", cpp_text)
+            self.assertIn(f"FUN_{vas['small_helper']:08x}", prof_json.get("stubs", {}))
+            self.assertIn(f"func_0x{vas['small_helper']:08x}", prof_json.get("stubs", {}))
+
+            # 3. ECX:4 register param recovery & 1-hop pointer-alias promotion
+            self.assertIn("std::intptr_t this_ptr", hpp_text)
+            self.assertIn("std::intptr_t param_1", hpp_text)
+            call0 = prof_json["scenarios"][0]["calls"][0]
+            call1 = prof_json["scenarios"][0]["calls"][1]
+            # ECX param is passed via call_obj["ecx"], NOT pushed onto stack args; param_1 gets scratch_buf.
+            self.assertEqual(call0["ecx"], "0x30000000")
+            self.assertEqual(call0["args"], ["0x30000000"])
+            # Per-function scratch isolation: second function gets 0x30004000, buffer is 2 * 0x4000 = 0x8000.
+            self.assertEqual(call1["args"], ["0x30004000"])
+            self.assertEqual(prof_json["buffers"]["scratch_buf"]["size"], "0x8000")
+
+            # 4. Local-array pointer-to-int and pointer-arithmetic widening
+            self.assertIn("reinterpret_cast<std::intptr_t>(aiStack_10)", cpp_text)
+            self.assertIn("win2win::ghidra_intrinsics::to_intptr(pfVar6 + -4)", cpp_text)
+
+            # 5. Gate: classify_widths 0 unknown
+            width_report = classify_widths.classify_files([hpp_path], include_dirs=[prof_dir])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+
+            # 6. Gate: widen_x64 passes with 0 violations
+            manifest_path = tmp_path / "widen_manifest.json"
+            manifest_path.write_text(
+                json.dumps({
+                    "schema": widen_x64.MANIFEST_SCHEMA,
+                    "module": "synth_w40b_giant",
+                    "sources": [str(hpp_path), str(cpp_path)],
+                    "fixed_wire_structs": [],
+                }),
+                encoding="utf-8",
+            )
+            widened_dir = tmp_path / "widened_out"
+            widen_report = widen_x64.run_widening(manifest_path, widened_dir)
+            self.assertEqual(widen_report["status"], "passed", msg=json.dumps(widen_report, indent=2))
+            for f_rep in widen_report["files"]:
+                self.assertEqual(f_rep["violations"], [], msg=json.dumps(f_rep, indent=2))
+            if widen_report["clang"]["available"]:
+                self.assertTrue(widen_report["x64_syntax_check_passed"])
+
+            # 7. Gate: MSVC x64 /W4 /WX /O2 compiles cleanly (when available)
+            msvc64 = _find_msvc_x64_env()
+            if msvc64 is not None:
+                cl_exe, env64 = msvc64
+                widened_cpp = next(widened_dir.rglob("synth_w40b_giant.cpp"))
+                obj_out = tmp_path / "synth_w40b_giant_x64.obj"
+                cl_proc = subprocess.run(
+                    [
+                        cl_exe, "/nologo", "/c", "/W4", "/WX", "/O2", "/std:c++20", "/EHsc",
+                        f"/I{widened_cpp.parent}", f"/Fo{obj_out}", str(widened_cpp),
+                    ],
+                    env=env64, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(
+                    cl_proc.returncode, 0,
+                    msg=f"MSVC x64 /W4 /WX /O2 failed:\nSTDOUT:\n{cl_proc.stdout}\nSTDERR:\n{cl_proc.stderr}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

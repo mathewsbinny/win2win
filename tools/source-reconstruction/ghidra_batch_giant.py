@@ -111,28 +111,102 @@ inline std::uint64_t CONCAT14(std::uint8_t hi, std::uint32_t lo) noexcept {
     return (static_cast<std::uint64_t>(hi) << 32u) | static_cast<std::uint64_t>(lo);
 }
 
-inline std::uint8_t SUB21(std::uint16_t x, unsigned int byte_offset) noexcept {
-    return static_cast<std::uint8_t>((x >> (byte_offset * 8u)) & 0xFFu);
+inline std::uint64_t CONCAT15(std::uint8_t hi, std::uint64_t lo) noexcept {
+    return (static_cast<std::uint64_t>(hi) << 40u) | (lo & 0x000000FFFFFFFFFFULL);
 }
 
-inline std::uint8_t SUB41(std::uint32_t x, unsigned int byte_offset) noexcept {
-    return static_cast<std::uint8_t>((x >> (byte_offset * 8u)) & 0xFFu);
+inline std::uint64_t CONCAT16(std::uint8_t hi, std::uint64_t lo) noexcept {
+    return (static_cast<std::uint64_t>(hi) << 48u) | (lo & 0x0000FFFFFFFFFFFFULL);
 }
 
-inline std::uint16_t SUB42(std::uint32_t x, unsigned int byte_offset) noexcept {
-    return static_cast<std::uint16_t>((x >> (byte_offset * 8u)) & 0xFFFFu);
+inline std::uint64_t CONCAT17(std::uint8_t hi, std::uint64_t lo) noexcept {
+    return (static_cast<std::uint64_t>(hi) << 56u) | (lo & 0x00FFFFFFFFFFFFFFULL);
 }
 
-inline std::uint8_t SUB81(std::uint64_t x, unsigned int byte_offset) noexcept {
-    return static_cast<std::uint8_t>((x >> (byte_offset * 8u)) & 0xFFu);
+inline std::uint64_t CONCAT23(std::uint16_t hi, std::uint32_t lo) noexcept {
+    return (static_cast<std::uint64_t>(hi) << 24u) | static_cast<std::uint64_t>(lo & 0x00FFFFFFu);
 }
 
-inline std::uint16_t SUB82(std::uint64_t x, unsigned int byte_offset) noexcept {
-    return static_cast<std::uint16_t>((x >> (byte_offset * 8u)) & 0xFFFFu);
+inline std::uint64_t CONCAT25(std::uint16_t hi, std::uint64_t lo) noexcept {
+    return (static_cast<std::uint64_t>(hi) << 40u) | (lo & 0x000000FFFFFFFFFFULL);
 }
 
-inline std::uint32_t SUB84(std::uint64_t x, unsigned int byte_offset) noexcept {
-    return static_cast<std::uint32_t>((x >> (byte_offset * 8u)) & 0xFFFFFFFFu);
+inline std::uint64_t CONCAT26(std::uint16_t hi, std::uint64_t lo) noexcept {
+    return (static_cast<std::uint64_t>(hi) << 48u) | (lo & 0x0000FFFFFFFFFFFFULL);
+}
+
+inline std::uint64_t CONCAT32(std::uint32_t hi, std::uint16_t lo) noexcept {
+    return (static_cast<std::uint64_t>(hi & 0x00FFFFFFu) << 16u) | static_cast<std::uint64_t>(lo);
+}
+
+inline std::uint64_t CONCAT33(std::uint32_t hi, std::uint32_t lo) noexcept {
+    return (static_cast<std::uint64_t>(hi & 0x00FFFFFFu) << 24u) | static_cast<std::uint64_t>(lo & 0x00FFFFFFu);
+}
+
+inline std::uint64_t CONCAT34(std::uint32_t hi, std::uint32_t lo) noexcept {
+    return (static_cast<std::uint64_t>(hi & 0x00FFFFFFu) << 32u) | static_cast<std::uint64_t>(lo);
+}
+
+inline std::uint64_t CONCAT35(std::uint32_t hi, std::uint64_t lo) noexcept {
+    return (static_cast<std::uint64_t>(hi & 0x00FFFFFFu) << 40u) | (lo & 0x000000FFFFFFFFFFULL);
+}
+
+inline std::uint64_t CONCAT43(std::uint32_t hi, std::uint32_t lo) noexcept {
+    return (static_cast<std::uint64_t>(hi) << 24u) | static_cast<std::uint64_t>(lo & 0x00FFFFFFu);
+}
+
+inline std::uint64_t CONCAT51(std::uint64_t hi, std::uint8_t lo) noexcept {
+    return ((hi & 0x000000FFFFFFFFFFULL) << 8u) | static_cast<std::uint64_t>(lo);
+}
+
+inline std::uint64_t CONCAT52(std::uint64_t hi, std::uint16_t lo) noexcept {
+    return ((hi & 0x000000FFFFFFFFFFULL) << 16u) | static_cast<std::uint64_t>(lo);
+}
+
+inline std::uint64_t CONCAT53(std::uint64_t hi, std::uint32_t lo) noexcept {
+    return ((hi & 0x000000FFFFFFFFFFULL) << 24u) | static_cast<std::uint64_t>(lo & 0x00FFFFFFu);
+}
+
+inline std::uint64_t CONCAT61(std::uint64_t hi, std::uint8_t lo) noexcept {
+    return ((hi & 0x0000FFFFFFFFFFFFULL) << 8u) | static_cast<std::uint64_t>(lo);
+}
+
+inline std::uint64_t CONCAT62(std::uint64_t hi, std::uint16_t lo) noexcept {
+    return ((hi & 0x0000FFFFFFFFFFFFULL) << 16u) | static_cast<std::uint64_t>(lo);
+}
+
+inline std::uint64_t CONCAT71(std::uint64_t hi, std::uint8_t lo) noexcept {
+    return ((hi & 0x00FFFFFFFFFFFFFFULL) << 8u) | static_cast<std::uint64_t>(lo);
+}
+
+template <typename T>
+inline std::uint8_t SUB21(T x, unsigned int byte_offset) noexcept {
+    return static_cast<std::uint8_t>((static_cast<std::uint64_t>(x) >> (byte_offset * 8u)) & 0xFFu);
+}
+
+template <typename T>
+inline std::uint8_t SUB41(T x, unsigned int byte_offset) noexcept {
+    return static_cast<std::uint8_t>((static_cast<std::uint64_t>(x) >> (byte_offset * 8u)) & 0xFFu);
+}
+
+template <typename T>
+inline std::uint16_t SUB42(T x, unsigned int byte_offset) noexcept {
+    return static_cast<std::uint16_t>((static_cast<std::uint64_t>(x) >> (byte_offset * 8u)) & 0xFFFFu);
+}
+
+template <typename T>
+inline std::uint8_t SUB81(T x, unsigned int byte_offset) noexcept {
+    return static_cast<std::uint8_t>((static_cast<std::uint64_t>(x) >> (byte_offset * 8u)) & 0xFFu);
+}
+
+template <typename T>
+inline std::uint16_t SUB82(T x, unsigned int byte_offset) noexcept {
+    return static_cast<std::uint16_t>((static_cast<std::uint64_t>(x) >> (byte_offset * 8u)) & 0xFFFFu);
+}
+
+template <typename T>
+inline std::uint32_t SUB84(T x, unsigned int byte_offset) noexcept {
+    return static_cast<std::uint32_t>((static_cast<std::uint64_t>(x) >> (byte_offset * 8u)) & 0xFFFFFFFFu);
 }
 
 inline std::uint16_t ZEXT12(std::uint8_t x) noexcept { return static_cast<std::uint16_t>(x); }
@@ -140,13 +214,20 @@ inline std::uint32_t ZEXT14(std::uint8_t x) noexcept { return static_cast<std::u
 inline std::uint64_t ZEXT18(std::uint8_t x) noexcept { return static_cast<std::uint64_t>(x); }
 inline std::uint32_t ZEXT24(std::uint16_t x) noexcept { return static_cast<std::uint32_t>(x); }
 inline std::uint64_t ZEXT28(std::uint16_t x) noexcept { return static_cast<std::uint64_t>(x); }
+inline std::uint32_t ZEXT34(std::uint32_t x) noexcept { return x & 0x00FFFFFFu; }
+inline std::uint64_t ZEXT38(std::uint32_t x) noexcept { return static_cast<std::uint64_t>(x & 0x00FFFFFFu); }
 inline std::uint64_t ZEXT48(std::uint32_t x) noexcept { return static_cast<std::uint64_t>(x); }
+inline std::uint64_t ZEXT58(std::uint64_t x) noexcept { return x & 0x000000FFFFFFFFFFULL; }
+inline std::uint64_t ZEXT68(std::uint64_t x) noexcept { return x & 0x0000FFFFFFFFFFFFULL; }
+inline std::uint64_t ZEXT78(std::uint64_t x) noexcept { return x & 0x00FFFFFFFFFFFFFFULL; }
 
 inline std::int16_t SEXT12(std::int8_t x) noexcept { return static_cast<std::int16_t>(x); }
 inline std::int32_t SEXT14(std::int8_t x) noexcept { return static_cast<std::int32_t>(x); }
 inline std::int64_t SEXT18(std::int8_t x) noexcept { return static_cast<std::int64_t>(x); }
 inline std::int32_t SEXT24(std::int16_t x) noexcept { return static_cast<std::int32_t>(x); }
 inline std::int64_t SEXT28(std::int16_t x) noexcept { return static_cast<std::int64_t>(x); }
+inline std::int32_t SEXT34(std::int32_t x) noexcept { return (x << 8) >> 8; }
+inline std::int64_t SEXT38(std::int32_t x) noexcept { return static_cast<std::int64_t>((x << 8) >> 8); }
 inline std::int64_t SEXT48(std::int32_t x) noexcept { return static_cast<std::int64_t>(x); }
 
 inline bool CARRY1(std::uint8_t a, std::uint8_t b) noexcept {
@@ -213,6 +294,54 @@ inline std::int32_t ABS(std::int32_t x) noexcept {
     return x < 0 ? static_cast<std::int32_t>(0u - static_cast<std::uint32_t>(x)) : x;
 }
 
+inline std::int64_t ABS(std::int64_t x) noexcept {
+    return x < 0 ? static_cast<std::int64_t>(0ULL - static_cast<std::uint64_t>(x)) : x;
+}
+
+inline float ABS(float x) noexcept {
+    return std::fabs(x);
+}
+
+inline double ABS(double x) noexcept {
+    return std::fabs(x);
+}
+
+inline float ROUND(float x) noexcept {
+    return std::nearbyint(x);
+}
+
+inline double ROUND(double x) noexcept {
+    return std::nearbyint(x);
+}
+
+inline float SQRT(float x) noexcept {
+    return std::sqrt(x);
+}
+
+inline double SQRT(double x) noexcept {
+    return std::sqrt(x);
+}
+
+inline std::uint8_t ROL1(std::uint8_t x, unsigned int shift) noexcept {
+    const unsigned int s = shift & 7u;
+    return s == 0u ? x : static_cast<std::uint8_t>((x << s) | (x >> (8u - s)));
+}
+
+inline std::uint8_t ROR1(std::uint8_t x, unsigned int shift) noexcept {
+    const unsigned int s = shift & 7u;
+    return s == 0u ? x : static_cast<std::uint8_t>((x >> s) | (x << (8u - s)));
+}
+
+inline std::uint16_t ROL2(std::uint16_t x, unsigned int shift) noexcept {
+    const unsigned int s = shift & 15u;
+    return s == 0u ? x : static_cast<std::uint16_t>((x << s) | (x >> (16u - s)));
+}
+
+inline std::uint16_t ROR2(std::uint16_t x, unsigned int shift) noexcept {
+    const unsigned int s = shift & 15u;
+    return s == 0u ? x : static_cast<std::uint16_t>((x >> s) | (x << (16u - s)));
+}
+
 inline std::uint32_t POPCOUNT(std::uint32_t x) noexcept {
     std::uint32_t c = 0u;
     while (x != 0u) {
@@ -234,6 +363,8 @@ inline std::uint32_t LZCOUNT(std::uint32_t x) noexcept {
     return n;
 }
 
+using code_fn_t = std::uint32_t (*)(...);
+
 template <typename To, typename From>
 inline To ptr_cast(From v) noexcept {
     if constexpr (std::is_pointer_v<From>) {
@@ -247,10 +378,46 @@ inline To ptr_cast(From v) noexcept {
     }
 }
 
+template <typename T>
+inline std::intptr_t to_intptr(T v) noexcept {
+    if constexpr (std::is_pointer_v<T>) {
+        return reinterpret_cast<std::intptr_t>(v);
+    } else {
+        return static_cast<std::intptr_t>(v);
+    }
+}
+
+template <typename T>
+inline std::uintptr_t to_uintptr(T v) noexcept {
+    if constexpr (std::is_pointer_v<T>) {
+        return reinterpret_cast<std::uintptr_t>(v);
+    } else {
+        return static_cast<std::uintptr_t>(v);
+    }
+}
+
 inline std::uint32_t f32_bits(float f) noexcept {
     std::uint32_t u = 0u;
     std::memcpy(&u, &f, sizeof(u));
     return u;
+}
+
+inline std::uint64_t f64_bits(double d) noexcept {
+    std::uint64_t u = 0ULL;
+    std::memcpy(&u, &d, sizeof(u));
+    return u;
+}
+
+inline float u32_to_f32(std::uint32_t u) noexcept {
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+inline double u64_to_f64(std::uint64_t u) noexcept {
+    double d = 0.0;
+    std::memcpy(&d, &u, sizeof(d));
+    return d;
 }
 
 } // namespace win2win::ghidra_intrinsics
@@ -614,9 +781,14 @@ def select_giant_functions(
             continue
 
         info = _inspect_candidate_bytes(md, fn_bytes, va, text_va_base, text_va_end)
+        # Filter out non-code data/encrypted blobs where Capstone stops decoding early.
+        if md is not None:
+            decoded_span = int(info["last_insn_end"]) - va
+            if info["insn_count"] < max(8, trimmed_len // 16) or decoded_span < int(trimmed_len * 0.5):
+                continue
         callee_count = len(info["direct_callees"])
         is_leaf = bool(info["is_leaf"])
-        is_bounded = (callee_count <= 4 and info["indirect_calls"] == 0)
+        is_bounded = (callee_count <= 8 and info["indirect_calls"] == 0)
 
         if is_leaf:
             leaf_giant_count += 1
@@ -841,8 +1013,13 @@ _TYPE_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bint1\b"), "std::int8_t"),
     (re.compile(r"\bfloat4\b"), "float"),
     (re.compile(r"\bfloat8\b"), "double"),
+    (re.compile(r"\bfloat10\b"), "double"),
+    (re.compile(r"\bfloat16\b"), "double"),
+    (re.compile(r"\bcode\s*\(\s*\*\s*\)"), "void*"),
     (re.compile(r"\bcode\s*\*"), "void*"),
 )
+
+_C_BODY_CODE_PTR_RE = re.compile(r"\bcode\s*(?:\(\s*\*\s*\)|\*)")
 
 _CALLING_CONV_TOKENS = re.compile(r"\b(?:__thiscall|__fastcall|__stdcall|__cdecl|__regparm\d*)\b\s*")
 _GHIDRA_WARNING_COMMENT = re.compile(r"/\*\s*WARNING:.*?\*/\s*", re.DOTALL)
@@ -890,6 +1067,10 @@ def normalize_ghidra_c(raw_c: str) -> str:
     text = _GHIDRA_WARNING_COMMENT.sub("", text)
     text = _CALLING_CONV_TOKENS.sub("", text)
 
+    # Replace Ghidra `code *` / `code (*)` with callable `win2win::ghidra_intrinsics::code_fn_t`
+    # before generic `_TYPE_REPLACEMENTS` so indirect calls `(**(code **)(...))(...)` compile cleanly.
+    text = _C_BODY_CODE_PTR_RE.sub("win2win::ghidra_intrinsics::code_fn_t ", text)
+
     # Replace Ghidra primitive types carefully.
     for pattern, repl in _TYPE_REPLACEMENTS:
         text = pattern.sub(repl, text)
@@ -899,15 +1080,32 @@ def normalize_ghidra_c(raw_c: str) -> str:
     text = re.sub(r"(?<![A-Za-z0-9_:])short(?![A-Za-z0-9_])", "std::int16_t", text)
 
     # Normalize Ghidra sub-piece field accesses on rvalues:
-    # `uVar1._0_1_` -> `SUB41(uVar1, 0u)`, `uVar1._2_2_` -> `SUB42(uVar1, 2u)`
+    # `uVar1._0_1_` -> `SUB41(uVar1, 0u)`, `uVar1._4_1_` -> `SUB81(uVar1, 4u)`,
+    # `uVar1._2_2_` -> `SUB42(uVar1, 2u)`, `uVar1._4_2_` -> `SUB82(uVar1, 4u)`,
+    # `uVar1._0_4_` / `uVar1._4_4_` -> `SUB84(uVar1, 0u/4u)`.
     text = re.sub(
         r"\b([A-Za-z_][A-Za-z0-9_]*)\._([0-3])_1_\b(?!\s*=[^=])",
         r"win2win::ghidra_intrinsics::SUB41(\1, \2u)",
         text,
     )
     text = re.sub(
+        r"\b([A-Za-z_][A-Za-z0-9_]*)\._([4-7])_1_\b(?!\s*=[^=])",
+        r"win2win::ghidra_intrinsics::SUB81(\1, \2u)",
+        text,
+    )
+    text = re.sub(
         r"\b([A-Za-z_][A-Za-z0-9_]*)\._([0-2])_2_\b(?!\s*=[^=])",
         r"win2win::ghidra_intrinsics::SUB42(\1, \2u)",
+        text,
+    )
+    text = re.sub(
+        r"\b([A-Za-z_][A-Za-z0-9_]*)\._([3-6])_2_\b(?!\s*=[^=])",
+        r"win2win::ghidra_intrinsics::SUB82(\1, \2u)",
+        text,
+    )
+    text = re.sub(
+        r"\b([A-Za-z_][A-Za-z0-9_]*)\._([0-4])_4_\b(?!\s*=[^=])",
+        r"win2win::ghidra_intrinsics::SUB84(\1, \2u)",
         text,
     )
 
@@ -919,10 +1117,10 @@ def normalize_ghidra_c(raw_c: str) -> str:
         flags=re.MULTILINE,
     )
 
-    # Normalize Ghidra `CONCAT/SUB/ZEXT/SEXT/CARRY/SCARRY/SBORROW` calls into
+    # Normalize Ghidra `CONCAT/SUB/ZEXT/SEXT/CARRY/SCARRY/SBORROW/ROUND/SQRT` calls into
     # explicit `win2win::ghidra_intrinsics::` calls (idempotent if already qualified).
     text = re.sub(
-        r"(?<!::)\b((?:CONCAT|SUB|ZEXT|SEXT)\d{2}|(?:S?CARRY|SBORROW)\d|INT_(?:S?CARRY|SBORROW)|ROL4|ROR4|ABS|POPCOUNT|LZCOUNT)\s*\(",
+        r"(?<!::)\b((?:CONCAT|SUB|ZEXT|SEXT)\d{2}|(?:S?CARRY|SBORROW)\d|INT_(?:S?CARRY|SBORROW)|ROL[124]|ROR[124]|ABS|ROUND|SQRT|POPCOUNT|LZCOUNT)\s*\(",
         r"win2win::ghidra_intrinsics::\1(",
         text,
     )
@@ -931,10 +1129,14 @@ def normalize_ghidra_c(raw_c: str) -> str:
 
 
 _PTR_CAST_TYPE_RE = re.compile(
-    r"\(\s*((?:const\s+)?(?:std::[A-Za-z0-9_]+|void|char|bool|float|double)\s*(?:\*\s*)+)\)"
+    r"\(\s*((?:const\s+)?(?:(?:std::[A-Za-z0-9_]+|void|char|bool|float|double)\s*(?:\*\s*)+|win2win::ghidra_intrinsics::code_fn_t\s*(?:\*\s*)*))\)"
 )
 _LOCAL_PTR_DECL_RE = re.compile(
-    r"^\s*(?:const\s+)?(?:std::[A-Za-z0-9_]+|void|char|bool|float|double)\s*(?:\*\s*)+([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|;)",
+    r"^\s*(?:const\s+)?(?:(?:std::[A-Za-z0-9_]+|void|char|bool|float|double)\s*(?:\*\s*)+|win2win::ghidra_intrinsics::code_fn_t\s*(?:\*\s*)*)([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|;)",
+    re.MULTILINE,
+)
+_LOCAL_ARRAY_DECL_RE = re.compile(
+    r"^\s*(?:const\s+)?(?:std::[A-Za-z0-9_]+|char|bool|float|double)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[",
     re.MULTILINE,
 )
 _PARAM_PTR_DECL_RE = re.compile(
@@ -963,7 +1165,7 @@ def _parse_cast_operand_end(text: str, pos: int) -> int | None:
     """Return end index of the C/C++ cast-expression starting at `pos`, or None."""
     n = len(text)
     i = pos
-    while i < n and text[i] in " \t":
+    while i < n and text[i] in " \t\r\n":
         i += 1
     if i >= n or text[i] in ";,){}]":
         return None
@@ -972,14 +1174,14 @@ def _parse_cast_operand_end(text: str, pos: int) -> int | None:
     while i < n:
         if text[i] in "*&+-~!":
             i += 1
-            while i < n and text[i] in " \t":
+            while i < n and text[i] in " \t\r\n":
                 i += 1
             continue
         if text[i] == "(":
             nested_cast = _PTR_CAST_TYPE_RE.match(text, i)
             if nested_cast is not None:
                 i = nested_cast.end()
-                while i < n and text[i] in " \t":
+                while i < n and text[i] in " \t\r\n":
                     i += 1
                 continue
         break
@@ -1092,6 +1294,8 @@ def widen_pointer_casts(
     ptr_vars: set[str] = set(extra_ptr_vars or ())
     for m in _LOCAL_PTR_DECL_RE.finditer(code):
         ptr_vars.add(m.group(1))
+    for m in _LOCAL_ARRAY_DECL_RE.finditer(code):
+        ptr_vars.add(m.group(1))
     # Also detect pointer parameters if a function header is present in `code`.
     brace_idx = code.find("{")
     if brace_idx != -1:
@@ -1121,6 +1325,11 @@ def widen_pointer_casts(
             result,
         )
         result = re.sub(
+            rf"\(\s*std::int32_t\s*\)\s*\(\s*((?:{alt})\s*[+-][^()]+)\)",
+            r"win2win::ghidra_intrinsics::to_intptr(\1)",
+            result,
+        )
+        result = re.sub(
             rf"\(\s*std::int32_t\s*\)\s*({alt})\b(?!\s*(?:\[|->|\.|\())",
             r"reinterpret_cast<std::intptr_t>(\1)",
             result,
@@ -1128,6 +1337,11 @@ def widen_pointer_casts(
         result = re.sub(
             rf"\(\s*std::uint32_t\s*\)\s*\(\s*({alt})\s*\)",
             r"reinterpret_cast<std::uintptr_t>(\1)",
+            result,
+        )
+        result = re.sub(
+            rf"\(\s*std::uint32_t\s*\)\s*\(\s*((?:{alt})\s*[+-][^()]+)\)",
+            r"win2win::ghidra_intrinsics::to_uintptr(\1)",
             result,
         )
         result = re.sub(
@@ -1186,10 +1400,11 @@ def promote_ptr_like_int_params(
     body: str,
     params_norm: list[tuple[str, str, bool, bool]],
 ) -> list[tuple[str, str, bool, bool]]:
-    """Promote 32-bit integer params used as base addresses in `ptr_cast<T*>(param [+ const])`.
+    """Promote 32-bit integer params used as base addresses in `ptr_cast<T*>(...)`.
 
     Ghidra often types pointer parameters as `int` or `uint` when struct fields
-    are accessed via `*(T *)(param_1 + 0x10)`. Widening those parameters to
+    are accessed via `*(T *)(param_1 + 0x10)` or via a 1-hop local alias
+    `iVar4 = param_1; *(T *)(iVar4 + 0x10)`. Widening those parameters to
     `std::intptr_t`/`std::uintptr_t` and marking them pointer-like keeps the
     Win32 x86 ABI identical while ensuring x64 widening never truncates pointers
     and the verification harness binds `scratch_buf` instead of a small integer.
@@ -1197,8 +1412,13 @@ def promote_ptr_like_int_params(
     out: list[tuple[str, str, bool, bool]] = []
     for pt, pn, is_ptr, is_reg in params_norm:
         if not is_ptr and pt in ("std::int32_t", "std::uint32_t"):
+            candidates = {pn}
+            # Track 1-hop simple aliases: `iVar4 = param_1;`
+            for am in re.finditer(rf"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*{re.escape(pn)}\s*;", body):
+                candidates.add(am.group(1))
+            alt = "|".join(re.escape(c) for c in candidates)
             ptr_use_re = re.compile(
-                rf"ptr_cast<[^>]+>\(\s*{re.escape(pn)}\s*(?:\)|[+-]\s*(?:0[xX][0-9a-fA-F]+|\d+)[uUlL]*\s*\))"
+                rf"ptr_cast<[^>]+>\(\s*(?:(?:{alt})\b|\([^)]*\b(?:{alt})\b)"
             )
             if ptr_use_re.search(body):
                 pt = "std::intptr_t" if pt == "std::int32_t" else "std::uintptr_t"
@@ -1269,7 +1489,101 @@ def _pascal_case(name: str) -> str:
     return "".join(p[:1].upper() + p[1:] for p in parts) or "GhidraGiant"
 
 
-_EXT_FUNC_CALL_RE = re.compile(r"\bfunc_0x([0-9a-fA-F]{6,8})\s*\(")
+_EXT_FUNC_CALL_RE = re.compile(r"\b(func_0x([0-9a-fA-F]{6,8})|FUN_([0-9a-fA-F]{8}))\s*\(")
+_PE_GLOBAL_SYM_RE = re.compile(r"\b((_?DAT_|[ufid]Ram)([0-9a-fA-F]{8}))\b")
+
+
+def zero_init_uninitialized_locals(body: str) -> str:
+    """Zero-initialize uninitialized scalar/pointer local declarations to eliminate MSVC C4700."""
+    return re.sub(
+        r"^(\s*(?:const\s+)?(?:std::[A-Za-z0-9_]+|win2win::ghidra_intrinsics::code_fn_t|void|char|bool|float|double)(?:\s*\*)*\s+(?!return\b|goto\b|else\b)[A-Za-z_][A-Za-z0-9_]*)\s*;\s*$",
+        r"\1 = {};",
+        body,
+        flags=re.MULTILINE,
+    )
+
+
+def resolve_pe_data_globals(
+    body: str,
+    pe: pefile.PE,
+    image_base: int,
+    existing_globals: dict[str, str],
+) -> None:
+    """Resolve read-only Ghidra global data references (`_DAT_`, `DAT_`, `uRam`, `fRam`, `iRam`, `dRam`)
+    from PE sections into `static const` C++20 declarations."""
+    for m in _PE_GLOBAL_SYM_RE.finditer(body):
+        sym = m.group(1)
+        prefix = m.group(2)
+        va = int(m.group(3), 16)
+        if sym in existing_globals:
+            continue
+        # Skip if written to or address-taken in body.
+        if re.search(rf"\b{re.escape(sym)}\s*(?:[+\-*/%&|^]?=[^=]|\+\+|--)", body):
+            continue
+        if re.search(rf"&\s*{re.escape(sym)}\b", body):
+            continue
+        rva = va - image_base
+        if rva < 0:
+            continue
+        width = 8 if prefix == "dRam" else 4
+        raw = b""
+        try:
+            raw = pe.get_data(rva, width)
+        except Exception:
+            raw = b""
+        if len(raw) != width:
+            # Check if VA lies inside a PE section's zero-initialized BSS tail.
+            in_bss = False
+            for sec in pe.sections:
+                sec_start = sec.VirtualAddress
+                sec_end = sec_start + max(sec.Misc_VirtualSize, sec.SizeOfRawData)
+                if sec_start <= rva and (rva + width) <= sec_end:
+                    in_bss = True
+                    break
+            if not in_bss:
+                continue
+            raw = b"\x00" * width
+        if prefix == "fRam":
+            bits = struct.unpack("<I", raw)[0]
+            existing_globals[sym] = (
+                f"[[maybe_unused]] static const float {sym} = "
+                f"win2win::ghidra_intrinsics::u32_to_f32(0x{bits:08x}u);"
+            )
+        elif prefix == "dRam":
+            bits = struct.unpack("<Q", raw)[0]
+            existing_globals[sym] = (
+                f"[[maybe_unused]] static const double {sym} = "
+                f"win2win::ghidra_intrinsics::u64_to_f64(0x{bits:016x}ULL);"
+            )
+        elif prefix == "iRam":
+            bits = struct.unpack("<I", raw)[0]
+            existing_globals[sym] = (
+                f"[[maybe_unused]] static const std::int32_t {sym} = "
+                f"static_cast<std::int32_t>(0x{bits:08x}u);"
+            )
+        elif prefix == "uRam":
+            bits = struct.unpack("<I", raw)[0]
+            existing_globals[sym] = (
+                f"[[maybe_unused]] static const std::uint32_t {sym} = 0x{bits:08x}u;"
+            )
+        else:
+            # `_DAT_xxxxxxxx` or `DAT_xxxxxxxx`: infer float vs uint32_t from surrounding line usage.
+            bits = struct.unpack("<I", raw)[0]
+            is_float_use = False
+            for line in body.splitlines():
+                if sym in line:
+                    if re.search(r"\b(?:fVar|fStack|float|double|ABS|ROUND|SQRT)\b", line):
+                        is_float_use = True
+                        break
+            if is_float_use:
+                existing_globals[sym] = (
+                    f"[[maybe_unused]] static const float {sym} = "
+                    f"win2win::ghidra_intrinsics::u32_to_f32(0x{bits:08x}u);"
+                )
+            else:
+                existing_globals[sym] = (
+                    f"[[maybe_unused]] static const std::uint32_t {sym} = 0x{bits:08x}u;"
+                )
 
 
 def _detect_callee_stdcall_bytes(pe: pefile.PE, image_base: int, callee_va: int) -> int:
@@ -1329,6 +1643,7 @@ def emit_profile_from_decomp(
     hpp_decls: list[str] = []
     cpp_defs: list[str] = []
     ext_callee_stubs: dict[str, dict[str, Any]] = {}
+    pe_data_globals: dict[str, str] = {}
 
     try:
         for fn in decomp_data.get("functions", ()):
@@ -1358,26 +1673,35 @@ def emit_profile_from_decomp(
                 ret_type = "std::uint32_t"
 
             raw_params = fn.get("params") or []
+            calling_conv = str(fn.get("calling_convention") or "__cdecl")
             params_norm: list[tuple[str, str, bool, bool]] = []
             # Tuple: (cpp_type, name, is_ptr_like, is_reg_param)
             for p_idx, p in enumerate(raw_params):
                 p_name = _sanitize_ident(str(p.get("name") or f"param_{p_idx + 1}"), f"param_{p_idx + 1}")
                 p_type = normalize_ghidra_type(str(p.get("type") or "std::uint32_t"))
-                is_ptr = p_type.endswith("*")
+                storage = str(p.get("storage") or "").upper()
+                is_reg = storage.startswith("ECX")
+                is_ptr = p_type.endswith("*") or is_reg
                 if is_ptr:
                     # Keep pointer params as typed `std::uint32_t*` or `std::uint8_t*`
                     if p_type == "void*":
                         p_type = "std::uint32_t*"
-                params_norm.append((p_type, p_name, is_ptr, False))
+                    elif is_reg and p_type == "std::int32_t":
+                        p_type = "std::intptr_t"
+                    elif is_reg and p_type == "std::uint32_t":
+                        p_type = "std::uintptr_t"
+                if is_reg:
+                    calling_conv = "__thiscall"
+                params_norm.append((p_type, p_name, is_ptr, is_reg))
 
             norm_c = normalize_ghidra_c(str(fn["decompiled_c"]))
             body = _extract_body_from_decompiled_c(norm_c)
             body, promoted_regs = promote_implicit_reg_params(body, {pn for _, pn, _, _ in params_norm})
-            calling_conv = str(fn.get("calling_convention") or "__cdecl")
             for rt, rn, is_ptr_like in promoted_regs:
                 params_norm.append((rt, rn, is_ptr_like, True))
                 if rn == "in_ECX":
                     calling_conv = "__thiscall"
+            body = zero_init_uninitialized_locals(body)
             ptr_param_names = {pn for pt, pn, _, _ in params_norm if pt.endswith("*")}
             body = widen_pointer_casts(body, ptr_param_names)
             float_param_names = {pn for pt, pn, _, _ in params_norm if pt == "float"}
@@ -1385,11 +1709,14 @@ def emit_profile_from_decomp(
             params_norm = promote_ptr_like_int_params(body, params_norm)
             if was_ptr_ret:
                 body = wrap_pointer_returns_to_u32(body)
+            resolve_pe_data_globals(body, pe, image_base, pe_data_globals)
 
             for m_ext in _EXT_FUNC_CALL_RE.finditer(body):
-                ext_hex = m_ext.group(1)
+                ext_name = m_ext.group(1)
+                ext_hex = m_ext.group(2) or m_ext.group(3)
                 ext_va = int(ext_hex, 16)
-                ext_name = f"func_0x{ext_hex}"
+                if ext_va == va:
+                    continue
                 if ext_name not in ext_callee_stubs:
                     ext_callee_stubs[ext_name] = {
                         "address": f"0x{ext_va:08x}",
@@ -1456,8 +1783,10 @@ def emit_profile_from_decomp(
     # Emit <profile_name>.cpp (MSVC /W4 /WX clean!)
     cpp_path = out_dir / f"{profile_name}.cpp"
     stub_helper_lines: list[str] = []
-    if ext_callee_stubs:
+    if ext_callee_stubs or pe_data_globals:
         stub_helper_lines.append("namespace {")
+        for sym in sorted(pe_data_globals):
+            stub_helper_lines.append(pe_data_globals[sym])
         for ext_name in sorted(ext_callee_stubs):
             stub_helper_lines.append(
                 f"[[maybe_unused]] inline std::uint32_t {ext_name}(...) noexcept {{ return 0u; }}"
@@ -1481,7 +1810,7 @@ def emit_profile_from_decomp(
         "",
         "#ifdef _MSC_VER",
         "#pragma warning(push)",
-        "#pragma warning(disable: 4018 4102 4146 4244 4389 4554)",
+        "#pragma warning(disable: 4018 4101 4102 4146 4244 4305 4389 4554 4723)",
         "#endif",
         "",
         *cpp_defs,
@@ -1498,7 +1827,10 @@ def emit_profile_from_decomp(
 
     # Emit deterministic 3-scenario profile.json + matching fixture_entry.cpp
     buf_va = 0x30000000
-    buf_words = int(scratch_words)
+    per_fn_words = int(scratch_words)
+    per_fn_bytes = per_fn_words * 4
+    num_funcs = max(1, len(emitted_funcs))
+    buf_words = per_fn_words * num_funcs
     buf_size = buf_words * 4
 
     scenarios: list[dict[str, Any]] = []
@@ -1515,17 +1847,20 @@ def emit_profile_from_decomp(
         base_seed = [0x11223344, 0x55667788, 0x99AABBCC][sc_idx]
         step_seed = [0x01020305, 0x070B0D11, 0x13171D1F][sc_idx]
         if not zero_seed_scratch:
-            for w in range(16):
-                val = (base_seed + w * step_seed) & 0xFFFFFFFF
-                mem_writes.append({"va": f"0x{buf_va + w * 4:08x}", "width": 4, "value": f"0x{val:08x}"})
+            for f_idx in range(num_funcs):
+                fn_buf_va = buf_va + f_idx * per_fn_bytes
+                for w in range(16):
+                    val = (base_seed + w * step_seed) & 0xFFFFFFFF
+                    mem_writes.append({"va": f"0x{fn_buf_va + w * 4:08x}", "width": 4, "value": f"0x{val:08x}"})
 
         for f_idx, fn in enumerate(emitted_funcs):
+            fn_buf_va = buf_va + f_idx * per_fn_bytes
             call_args: list[str] = []
             for p_idx, (pt, _pn, is_ptr, is_reg) in enumerate(fn["params"]):
                 if is_reg:
                     continue
                 if is_ptr:
-                    call_args.append(f"0x{buf_va:08x}")
+                    call_args.append(f"0x{fn_buf_va:08x}")
                 else:
                     arg_val = ((sc_idx * 3 + p_idx + 1) & 0x0F)
                     if pt in ("std::uint8_t", "std::int8_t", "char", "bool"):
@@ -1540,7 +1875,7 @@ def emit_profile_from_decomp(
                 "count": 65536,
             }
             if fn["calling_convention"] == "__thiscall":
-                call_obj["ecx"] = f"0x{buf_va:08x}"
+                call_obj["ecx"] = f"0x{fn_buf_va:08x}"
             calls_spec.append(call_obj)
 
         scenarios.append({
@@ -1556,13 +1891,14 @@ def emit_profile_from_decomp(
         record_len = 4
 
     for f_idx, fn in enumerate(emitted_funcs):
+        fn_scratch_expr = "g_scratch" if f_idx == 0 else f"(g_scratch + {f_idx * per_fn_words}u)"
         arg_exprs: list[str] = []
         for p_idx, (pt, _pn, is_ptr, _is_reg) in enumerate(fn["params"]):
             if is_ptr:
                 if pt.endswith("*"):
-                    arg_exprs.append(f"reinterpret_cast<{pt}>(g_scratch)")
+                    arg_exprs.append(f"reinterpret_cast<{pt}>({fn_scratch_expr})")
                 else:
-                    arg_exprs.append(f"static_cast<{pt}>(reinterpret_cast<std::uintptr_t>(g_scratch))")
+                    arg_exprs.append(f"static_cast<{pt}>(reinterpret_cast<std::uintptr_t>({fn_scratch_expr}))")
             else:
                 base_expr = f"scenario_arg(scenario, {f_idx}u, {p_idx}u)"
                 if pt in ("std::uint8_t", "std::int8_t", "char"):
@@ -1589,18 +1925,20 @@ def emit_profile_from_decomp(
     seed_block = (
         "    (void)scenario;"
         if zero_seed_scratch
-        else """    std::uint32_t base_seed = 0x11223344u;
+        else f"""    std::uint32_t base_seed = 0x11223344u;
     std::uint32_t step_seed = 0x01020305u;
-    if (scenario == 1) {
+    if (scenario == 1) {{
         base_seed = 0x55667788u;
         step_seed = 0x070B0D11u;
-    } else if (scenario == 2) {
+    }} else if (scenario == 2) {{
         base_seed = 0x99AABBCCu;
         step_seed = 0x13171D1Fu;
-    }
-    for (std::size_t w = 0u; w < 16u; ++w) {
-        g_scratch[w] = base_seed + static_cast<std::uint32_t>(w) * step_seed;
-    }"""
+    }}
+    for (std::size_t f = 0u; f < {num_funcs}u; ++f) {{
+        for (std::size_t w = 0u; w < 16u; ++w) {{
+            g_scratch[f * {per_fn_words}u + w] = base_seed + static_cast<std::uint32_t>(w) * step_seed;
+        }}
+    }}"""
     )
 
     fixture_cpp = f"""#define WIN32_LEAN_AND_MEAN

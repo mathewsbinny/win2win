@@ -67,8 +67,11 @@ def build_synthetic_cfg_pe32() -> tuple[bytes, dict[str, int]]:
     # External callees at high .text offsets
     callee_cdecl_va = text_va + 0x1800
     callee_stdcall4_va = text_va + 0x1840
+    callee_big_stdcall8_va = text_va + 0x1880  # >512 bytes of NOPs before ret 8 (needs callee_sigs!)
     text[0x1800 : 0x1802] = b"\xc3\xcc"  # ret
     text[0x1840 : 0x1844] = b"\xc2\x04\x00\xcc"  # ret 4
+    text[0x1880 : 0x1880 + 540] = b"\x90" * 540
+    text[0x1880 + 540 : 0x1880 + 544] = b"\xc2\x08\x00\xcc"  # ret 8 beyond 512-byte scan window
 
     # .rdata constants
     flt_const_va = rdata_va + 0x10  # 2.5f
@@ -226,7 +229,80 @@ def build_synthetic_cfg_pe32() -> tuple[bytes, dict[str, int]]:
     c += b"\x5e\xc2\x04\x00"  # pop esi; ret 4
     place("direct_calls_and_state", 5, bytes(c))
 
-    # Top-level dispatcher at text_va + 0x20 calling all 6 functions so `call rel32` discovery finds them
+    # 7. Callee requiring external callee_sigs (ret 8 beyond 512-byte scan window)
+    #   push dword ptr [esp+8]; push dword ptr [esp+8]; call callee_big_stdcall8_va; add eax, 5; ret 8
+    va_sig = text_va + 0x200 + 6 * 0x180
+    c = bytearray()
+    c += b"\xff\x74\x24\x08"  # push [esp+8]
+    c += b"\xff\x74\x24\x08"  # push [esp+8]
+    c += b"\xe8" + _rel32(va_sig + len(c), callee_big_stdcall8_va)
+    c += b"\x83\xc0\x05"  # add eax, 5
+    c += b"\xc2\x08\x00"  # ret 8
+    place("callee_sigs_stdcall8", 6, bytes(c))
+
+    # 8. Guarded indirect call (`call eax` / `call dword ptr [ecx+8]`)
+    #   mov eax, [ecx+8]; test eax, eax; je skip; push dword ptr [esp+4]; call eax; add esp, 4; ret 4
+    #   skip: mov eax, [esp+4]; add eax, 0x2a; ret 4
+    c = bytearray()
+    c += b"\x8b\x41\x08"  # mov eax, [ecx+8]
+    c += b"\x85\xc0"  # test eax, eax
+    je_pos = len(c)
+    c += b"\x74\x00"  # je skip
+    c += b"\xff\x74\x24\x04"  # push [esp+4]
+    c += b"\xff\xd0"  # call eax
+    c += b"\x83\xc4\x04"  # add esp, 4
+    c += b"\xc2\x04\x00"  # ret 4
+    skip_pos = len(c)
+    c[je_pos + 1] = skip_pos - (je_pos + 2)
+    c += b"\x8b\x44\x24\x04"  # mov eax, [esp+4]
+    c += b"\x83\xc0\x2a"  # add eax, 0x2a
+    c += b"\xc2\x04\x00"  # ret 4
+    place("indirect_call_guarded", 7, bytes(c))
+
+    # 9. SEH4 fs:[0] prologue/epilogue
+    #   push ebp; mov ebp, esp; push -1; push 0x00403000;
+    #   mov eax, fs:[0]; push eax; mov fs:[0], esp;
+    #   mov eax, [ebp+8]; imul eax, eax, 3; add eax, 1;
+    #   mov ecx, [ebp-0x0c]; mov fs:[0], ecx;
+    #   mov esp, ebp; pop ebp; ret
+    c = bytearray()
+    c += b"\x55\x8b\xec"  # push ebp; mov ebp, esp
+    c += b"\x6a\xff"  # push -1
+    c += b"\x68" + struct.pack("<I", rdata_va)  # push rdata_va
+    c += b"\x64\xa1\x00\x00\x00\x00"  # mov eax, fs:[0]
+    c += b"\x50"  # push eax
+    c += b"\x64\x89\x25\x00\x00\x00\x00"  # mov fs:[0], esp
+    c += b"\x8b\x45\x08"  # mov eax, [ebp+8]
+    c += b"\x6b\xc0\x03"  # imul eax, eax, 3
+    c += b"\x83\xc0\x01"  # add eax, 1
+    c += b"\x8b\x4d\xf4"  # mov ecx, [ebp-0x0c]
+    c += b"\x64\x89\x0d\x00\x00\x00\x00"  # mov fs:[0], ecx
+    c += b"\x8b\xe5\x5d\xc3"  # mov esp, ebp; pop ebp; ret
+    place("seh4_fs0_frame", 8, bytes(c))
+
+    # 10. Bounded direct self-recursion: sum(n) = (n == 0) ? 0 : n + sum(n - 1)
+    #   push ebp; mov ebp, esp; mov eax, [ebp+8]; test eax, eax; jle base;
+    #   dec eax; push eax; call self; add esp, 4; add eax, [ebp+8]; pop ebp; ret
+    #   base: xor eax, eax; pop ebp; ret
+    va_rec = text_va + 0x200 + 9 * 0x180
+    c = bytearray()
+    c += b"\x55\x8b\xec"  # push ebp; mov ebp, esp
+    c += b"\x8b\x45\x08"  # mov eax, [ebp+8]
+    c += b"\x85\xc0"  # test eax, eax
+    jle_pos = len(c)
+    c += b"\x7e\x00"  # jle base
+    c += b"\x48"  # dec eax
+    c += b"\x50"  # push eax
+    c += b"\xe8" + _rel32(va_rec + len(c), va_rec)  # call self
+    c += b"\x83\xc4\x04"  # add esp, 4
+    c += b"\x03\x45\x08"  # add eax, [ebp+8]
+    c += b"\x5d\xc3"  # pop ebp; ret
+    base_pos = len(c)
+    c[jle_pos + 1] = base_pos - (jle_pos + 2)
+    c += b"\x33\xc0\x5d\xc3"  # xor eax, eax; pop ebp; ret
+    place("direct_self_recursion", 9, bytes(c))
+
+    # Top-level dispatcher at text_va + 0x20 calling all 10 functions so `call rel32` discovery finds them
     disp = bytearray()
     for name in (
         "nested_loops",
@@ -235,10 +311,16 @@ def build_synthetic_cfg_pe32() -> tuple[bytes, dict[str, int]]:
         "switch_jump_table",
         "sse_float_math",
         "direct_calls_and_state",
+        "callee_sigs_stdcall8",
+        "indirect_call_guarded",
+        "seh4_fs0_frame",
+        "direct_self_recursion",
     ):
         disp += b"\xe8" + _rel32(text_va + 0x20 + len(disp), funcs[name])
     disp += b"\xc3"
     text[0x20 : 0x20 + len(disp)] = disp
+
+    funcs["_callee_big_stdcall8_va"] = callee_big_stdcall8_va
 
     # Assemble minimal valid PE32 header + 3 sections (.text, .rdata, .data)
     dos_hdr = bytearray(0x80)
@@ -351,11 +433,13 @@ class TestBulkCfgRecovery(unittest.TestCase):
             saw_while = False
             saw_switch = False
 
-            for name, va in funcs.items():
-                fn = bulk_cfg_recovery.build_cfg_function(view, va, md)
-                self.assertTrue(fn.emittable, name)
-                _, flat_cpp = bulk_cfg_recovery.lift_cfg_to_cpp(fn, name, "Ops", {}, {}, structured=False)
-                _, struct_cpp = bulk_cfg_recovery.lift_cfg_to_cpp(fn, name, "Ops", {}, {}, structured=True)
+            callee_sigs = {funcs["_callee_big_stdcall8_va"]: 8}
+            test_funcs = {k: v for k, v in funcs.items() if not k.startswith("_")}
+            for name, va in test_funcs.items():
+                fn = bulk_cfg_recovery.build_cfg_function(view, va, md, callee_sigs=callee_sigs)
+                self.assertTrue(fn.emittable, f"{name}: {fn.reject_reason}")
+                _, flat_cpp = bulk_cfg_recovery.lift_cfg_to_cpp(fn, name, "Ops", callee_sigs, {}, structured=False)
+                _, struct_cpp = bulk_cfg_recovery.lift_cfg_to_cpp(fn, name, "Ops", callee_sigs, {}, structured=True)
                 fg = flat_cpp.count("goto ")
                 sg = struct_cpp.count("goto ")
                 total_flat_gotos += fg
@@ -382,27 +466,99 @@ class TestBulkCfgRecovery(unittest.TestCase):
             # All 6 synthetic functions are reducible -> 0 gotos in structured mode!
             self.assertEqual(total_struct_gotos, 0, f"expected 0 gotos on reducible synthetic CFGs, got {total_struct_gotos}")
 
+    def test_wave40_feature_gates(self) -> None:
+        """Verify each of the 4 Wave 40 patterns rejects when disabled and unlocks when enabled."""
+        from capstone import CS_ARCH_X86, CS_MODE_32, Cs
+
+        pe_bytes, funcs = build_synthetic_cfg_pe32()
+        callee_sigs = {funcs["_callee_big_stdcall8_va"]: 8}
+        with tempfile.TemporaryDirectory(prefix="w2w_cfg_w40_") as tmp:
+            pe_path = Path(tmp) / "synthetic_cfg.exe"
+            pe_path.write_bytes(pe_bytes)
+            view = bulk_cfg_recovery.load_pe_view(pe_path)
+            md = Cs(CS_ARCH_X86, CS_MODE_32)
+            md.detail = True
+
+            # 1. callee_sigs stdcall resolution
+            f_no_sig = bulk_cfg_recovery.build_cfg_function(view, funcs["callee_sigs_stdcall8"], md, callee_sigs=None)
+            self.assertFalse(f_no_sig.emittable)
+            self.assertTrue(f_no_sig.reject_reason.startswith("unknown_callee_stdcall"))
+            f_with_sig = bulk_cfg_recovery.build_cfg_function(view, funcs["callee_sigs_stdcall8"], md, callee_sigs=callee_sigs)
+            self.assertTrue(f_with_sig.emittable, f_with_sig.reject_reason)
+
+            # 2. indirect_call
+            f_no_ind = bulk_cfg_recovery.build_cfg_function(
+                view, funcs["indirect_call_guarded"], md, allow_indirect_calls=False
+            )
+            self.assertFalse(f_no_ind.emittable)
+            self.assertEqual(f_no_ind.reject_reason, "indirect_call")
+            f_ind = bulk_cfg_recovery.build_cfg_function(
+                view, funcs["indirect_call_guarded"], md, allow_indirect_calls=True
+            )
+            self.assertTrue(f_ind.emittable, f_ind.reject_reason)
+            self.assertEqual(f_ind.indirect_calls, 1)
+
+            # 3. fs:[0] SEH4 prologue/epilogue
+            f_no_seh = bulk_cfg_recovery.build_cfg_function(view, funcs["seh4_fs0_frame"], md, allow_seh=False)
+            self.assertFalse(f_no_seh.emittable)
+            self.assertEqual(f_no_seh.reject_reason, "segment_override")
+            f_seh = bulk_cfg_recovery.build_cfg_function(view, funcs["seh4_fs0_frame"], md, allow_seh=True)
+            self.assertTrue(f_seh.emittable, f_seh.reject_reason)
+            self.assertTrue(f_seh.has_seh)
+
+            # 4. direct_self_recursion
+            f_no_rec = bulk_cfg_recovery.build_cfg_function(
+                view, funcs["direct_self_recursion"], md, allow_self_recursion=False
+            )
+            self.assertFalse(f_no_rec.emittable)
+            self.assertEqual(f_no_rec.reject_reason, "direct_self_recursion")
+            f_rec = bulk_cfg_recovery.build_cfg_function(
+                view, funcs["direct_self_recursion"], md, allow_self_recursion=True
+            )
+            self.assertTrue(f_rec.emittable, f_rec.reject_reason)
+            self.assertTrue(f_rec.has_self_recursion)
+            _, rec_cpp = bulk_cfg_recovery.lift_cfg_to_cpp(f_rec, "rec_test", "Ops", {}, {})
+            self.assertIn("if (depth >= 8u)", rec_cpp)
+
     def test_synthetic_cfg_end_to_end(self) -> None:
         pe_bytes, funcs = build_synthetic_cfg_pe32()
+        test_funcs = {k: v for k, v in funcs.items() if not k.startswith("_")}
+        callee_sigs_obj = {
+            "schema": "win2win.callee-signatures.v1",
+            "signatures": {
+                f"{funcs['_callee_big_stdcall8_va']:#010x}": {
+                    "va": f"{funcs['_callee_big_stdcall8_va']:#010x}",
+                    "stack_cleanup_bytes": 8,
+                    "verified": True,
+                }
+            },
+        }
         with tempfile.TemporaryDirectory(prefix="w2w_cfg_test_") as tmp:
             tmp_path = Path(tmp)
             pe_path = tmp_path / "synthetic_cfg.exe"
             pe_path.write_bytes(pe_bytes)
+            sigs_path = tmp_path / "callee_sigs.json"
+            sigs_path.write_text(json.dumps(callee_sigs_obj), encoding="utf-8")
 
             # 1. Census
-            census = bulk_cfg_recovery.scan_cfg_functions(pe_path, scan_mode="calls", workers=1)
+            census = bulk_cfg_recovery.scan_cfg_functions(
+                pe_path, scan_mode="calls", workers=1, callee_sigs_path=sigs_path
+            )
             self.assertEqual(census["schema"], bulk_cfg_recovery.CENSUS_SCHEMA)
             found_by_va = {int(f["va"], 16): f for f in census["functions"]}
-            for name, va in funcs.items():
+            for name, va in test_funcs.items():
                 self.assertIn(va, found_by_va, f"expected synthetic function {name} ({va:#x}) to be emittable")
 
             # Verify structural properties detected
-            self.assertTrue(found_by_va[funcs["nested_loops"]]["has_loops"])
-            self.assertGreaterEqual(found_by_va[funcs["diamond_cfg_10"]]["blocks"], 12)
-            self.assertTrue(found_by_va[funcs["local_frame_struct"]]["has_local_frame"])
-            self.assertTrue(found_by_va[funcs["switch_jump_table"]]["has_switches"])
-            self.assertTrue(found_by_va[funcs["sse_float_math"]]["has_sse"])
-            self.assertEqual(found_by_va[funcs["direct_calls_and_state"]]["direct_callees"], 2)
+            self.assertTrue(found_by_va[test_funcs["nested_loops"]]["has_loops"])
+            self.assertGreaterEqual(found_by_va[test_funcs["diamond_cfg_10"]]["blocks"], 12)
+            self.assertTrue(found_by_va[test_funcs["local_frame_struct"]]["has_local_frame"])
+            self.assertTrue(found_by_va[test_funcs["switch_jump_table"]]["has_switches"])
+            self.assertTrue(found_by_va[test_funcs["sse_float_math"]]["has_sse"])
+            self.assertEqual(found_by_va[test_funcs["direct_calls_and_state"]]["direct_callees"], 2)
+            self.assertEqual(found_by_va[test_funcs["indirect_call_guarded"]]["indirect_calls"], 1)
+            self.assertTrue(found_by_va[test_funcs["seh4_fs0_frame"]]["has_seh"])
+            self.assertTrue(found_by_va[test_funcs["direct_self_recursion"]]["has_self_recursion"])
 
             # 2. Emit declarative profile
             prof_dir = tmp_path / "synth_cfg_profile"
@@ -413,10 +569,11 @@ class TestBulkCfgRecovery(unittest.TestCase):
                 census_data=census,
                 offset=0,
                 limit=20,
+                callee_sigs_path=sigs_path,
             )
-            self.assertGreaterEqual(emit_res["emitted_functions"], len(funcs))
+            self.assertGreaterEqual(emit_res["emitted_functions"], len(test_funcs))
             emitted_vas = {int(v, 16) for v in emit_res["vas"]}
-            for name, va in funcs.items():
+            for name, va in test_funcs.items():
                 self.assertIn(va, emitted_vas, f"expected {name} to pass Unicorn pre-validation and emit")
 
             # 3. Classify widths -> 0 unknown fields & 0 unknown params/returns
