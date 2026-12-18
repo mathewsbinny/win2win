@@ -245,9 +245,8 @@ def verify_end_to_end(out: Path) -> None:
 
     # 1. Build real /MT-isolated bfbc2_hybrid.dll
     dll_path = out / "bfbc2_hybrid.dll"
-    run(
-        out,
-        *COMPILER,
+    cl_args = [
+        *COMPILER[1:],
         "/MT",
         "/LD",
         f"/I{HERE}",
@@ -330,6 +329,30 @@ def verify_end_to_end(out: Path) -> None:
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_57'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_58'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_59'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_60'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_61'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_62'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_63'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_64'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_65'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_66'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_67'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_68'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_69'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_70'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_71'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_72'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_73'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_74'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_75'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_76'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_77'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_78'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_79'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_80'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_81'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_82'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_callgraph_83'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_leaves_0'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_leaves_1'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_leaves_2'}",
@@ -456,6 +479,30 @@ def verify_end_to_end(out: Path) -> None:
         RECON_ROOT / "profiles" / "engine_bulk_callgraph_57" / "engine_bulk_callgraph_57.cpp",
         RECON_ROOT / "profiles" / "engine_bulk_callgraph_58" / "engine_bulk_callgraph_58.cpp",
         RECON_ROOT / "profiles" / "engine_bulk_callgraph_59" / "engine_bulk_callgraph_59.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_60" / "engine_bulk_callgraph_60.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_61" / "engine_bulk_callgraph_61.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_62" / "engine_bulk_callgraph_62.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_63" / "engine_bulk_callgraph_63.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_64" / "engine_bulk_callgraph_64.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_65" / "engine_bulk_callgraph_65.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_66" / "engine_bulk_callgraph_66.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_67" / "engine_bulk_callgraph_67.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_68" / "engine_bulk_callgraph_68.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_69" / "engine_bulk_callgraph_69.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_70" / "engine_bulk_callgraph_70.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_71" / "engine_bulk_callgraph_71.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_72" / "engine_bulk_callgraph_72.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_73" / "engine_bulk_callgraph_73.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_74" / "engine_bulk_callgraph_74.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_75" / "engine_bulk_callgraph_75.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_76" / "engine_bulk_callgraph_76.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_77" / "engine_bulk_callgraph_77.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_78" / "engine_bulk_callgraph_78.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_79" / "engine_bulk_callgraph_79.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_80" / "engine_bulk_callgraph_80.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_81" / "engine_bulk_callgraph_81.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_82" / "engine_bulk_callgraph_82.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_callgraph_83" / "engine_bulk_callgraph_83.cpp",
         RECON_ROOT / "profiles" / "engine_bulk_leaves_0" / "engine_bulk_leaves_0.cpp",
         RECON_ROOT / "profiles" / "engine_bulk_leaves_1" / "engine_bulk_leaves_1.cpp",
         RECON_ROOT / "profiles" / "engine_bulk_leaves_2" / "engine_bulk_leaves_2.cpp",
@@ -504,7 +551,13 @@ def verify_end_to_end(out: Path) -> None:
         "/link",
         "/MACHINE:X86",
         "/Brepro",
+    ]
+    rsp_path = out / "bfbc2_hybrid_cl_args.rsp"
+    rsp_path.write_text(
+        "\n".join(f'"{a}"' if " " in str(a) else str(a) for a in cl_args) + "\n",
+        encoding="utf-8",
     )
+    run(out, COMPILER[0], f"@{rsp_path}")
     imported_dlls = verify_dll_pe_isolated(dll_path)
 
     # 2. Build CREATE_SUSPENDED launcher

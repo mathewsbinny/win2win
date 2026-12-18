@@ -24,7 +24,7 @@ struct HookRecord {
 
 class DetourRegistry {
 public:
-    static constexpr std::size_t kMaxHooks = 65536;
+    static constexpr std::size_t kMaxHooks = 131072;
 
     DetourRegistry() noexcept = default;
     ~DetourRegistry();
