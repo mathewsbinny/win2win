@@ -732,6 +732,79 @@ int __stdcall FUN_00401200(ushort *param_1, int param_2, byte *param_3, int *par
                 )
                 self.assertTrue(obj_out.is_file())
 
+    def test_ptr_like_int_param_float_bit_cast_and_ext_callee_stubs(self) -> None:
+        """Integer-typed pointer params, float bit-casts, and bounded-call `func_0x...` stubs emit cleanly."""
+        pe_bytes, vas = _build_synthetic_pe32()
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            pe_path = tmp_path / "synth_bc.exe"
+            pe_path.write_bytes(pe_bytes)
+
+            decomp_json = {
+                "schema": gbg.DECOMP_SCHEMA,
+                "tool_version": "12.1.4-mock",
+                "functions": [
+                    {
+                        "va": f"0x{vas['giant_caller']:08x}",
+                        "size": 555,
+                        "calling_convention": "__cdecl",
+                        "return_type": "uint",
+                        "params": [
+                            {"name": "param_1", "type": "int"},
+                            {"name": "param_2", "type": "float"},
+                        ],
+                        "decompiled_c": (
+                            f"uint FUN_{vas['giant_caller']:08x}(int param_1, float param_2) {{\n"
+                            "  float fVar1;\n"
+                            "  uint uVar2;\n"
+                            "  fVar1 = *(float *)(param_1 + 0x10);\n"
+                            "  uVar2 = (uint)(fVar1 + param_2) >> 0x1f;\n"
+                            f"  uVar2 = uVar2 + func_0x{vas['small_helper']:08x}(param_1, uVar2);\n"
+                            "  return uVar2;\n"
+                            "}\n"
+                        ),
+                        "status": "ok",
+                        "error": None,
+                    }
+                ],
+            }
+
+            prof_dir = tmp_path / "synth_bc_giant_0"
+            gbg.emit_profile_from_decomp(
+                decomp_json,
+                image_path=pe_path,
+                out_dir=prof_dir,
+                profile_name="synth_bc_giant_0",
+                scratch_words=4096,
+                zero_seed_scratch=True,
+            )
+            hpp_path = prof_dir / "synth_bc_giant_0.hpp"
+            cpp_path = prof_dir / "synth_bc_giant_0.cpp"
+            prof_json = json.loads((prof_dir / "profile.json").read_text(encoding="utf-8"))
+
+            hpp_text = hpp_path.read_text(encoding="utf-8")
+            cpp_text = cpp_path.read_text(encoding="utf-8")
+
+            # Integer param used as base of `ptr_cast` promotes to `std::intptr_t` & binds `scratch_buf`.
+            self.assertIn("std::intptr_t param_1", hpp_text)
+            self.assertEqual(prof_json["scenarios"][0]["calls"][0]["args"][0], "0x30000000")
+            # Float bit-reinterpretation cast uses `f32_bits` (avoiding MSVC x86 ftol3/__except1).
+            self.assertIn("win2win::ghidra_intrinsics::f32_bits(fVar1 + param_2)", cpp_text)
+            # Bounded-call `func_0x...` emits deterministic stub + profile.json stub entry.
+            stub_name = f"func_0x{vas['small_helper']:08x}"
+            self.assertIn(f"inline std::uint32_t {stub_name}(...)", cpp_text)
+            self.assertIn(stub_name, prof_json.get("stubs", {}))
+            self.assertEqual(prof_json["stubs"][stub_name]["address"], f"0x{vas['small_helper']:08x}")
+            self.assertEqual(prof_json["stubs"][stub_name]["stdcall_bytes"], 0)
+            # 16KB zero-seeded scratch buffer.
+            self.assertEqual(prof_json["buffers"]["scratch_buf"]["size"], "0x4000")
+            self.assertEqual(prof_json["scenarios"][0]["memory_writes"], [])
+
+            # classify_widths gate passes with 0 unknown on the emitted header.
+            width_report = classify_widths.classify_files([hpp_path], include_dirs=[prof_dir])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -247,6 +247,12 @@ inline To ptr_cast(From v) noexcept {
     }
 }
 
+inline std::uint32_t f32_bits(float f) noexcept {
+    std::uint32_t u = 0u;
+    std::memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
 } // namespace win2win::ghidra_intrinsics
 """
 
@@ -1176,6 +1182,63 @@ def promote_implicit_reg_params(
     return new_body, promoted
 
 
+def promote_ptr_like_int_params(
+    body: str,
+    params_norm: list[tuple[str, str, bool, bool]],
+) -> list[tuple[str, str, bool, bool]]:
+    """Promote 32-bit integer params used as base addresses in `ptr_cast<T*>(param [+ const])`.
+
+    Ghidra often types pointer parameters as `int` or `uint` when struct fields
+    are accessed via `*(T *)(param_1 + 0x10)`. Widening those parameters to
+    `std::intptr_t`/`std::uintptr_t` and marking them pointer-like keeps the
+    Win32 x86 ABI identical while ensuring x64 widening never truncates pointers
+    and the verification harness binds `scratch_buf` instead of a small integer.
+    """
+    out: list[tuple[str, str, bool, bool]] = []
+    for pt, pn, is_ptr, is_reg in params_norm:
+        if not is_ptr and pt in ("std::int32_t", "std::uint32_t"):
+            ptr_use_re = re.compile(
+                rf"ptr_cast<[^>]+>\(\s*{re.escape(pn)}\s*(?:\)|[+-]\s*(?:0[xX][0-9a-fA-F]+|\d+)[uUlL]*\s*\))"
+            )
+            if ptr_use_re.search(body):
+                pt = "std::intptr_t" if pt == "std::int32_t" else "std::uintptr_t"
+                is_ptr = True
+        out.append((pt, pn, is_ptr, is_reg))
+    return out
+
+
+def rewrite_float_bit_casts(body: str, float_param_names: set[str] | None = None) -> str:
+    """Rewrite Ghidra `(std::uint32_t)(<float_expr>)` bit-reinterpretation casts to `f32_bits(<float_expr>)`.
+
+    In Ghidra P-code, `(uint)(fVar1 + param_3)` bit-casts an IEEE-754 float register
+    to `uint32_t` (e.g. for sign-bit extraction `>> 0x1f`). Leaving it as a C++
+    numeric `(std::uint32_t)` cast both changes semantics and pulls MSVC x86's
+    `ftol3.obj` (`__except1`) into custom-entry fixtures.
+    """
+    float_vars: set[str] = set(float_param_names or ())
+    for m in re.finditer(r"^\s*float\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|;)", body, re.MULTILINE):
+        float_vars.add(m.group(1))
+    if not float_vars:
+        return body
+
+    # Match `(std::uint32_t)(expr)` where `expr` has no nested parens, references at
+    # least one declared scalar `float` variable, and consists solely of float vars,
+    # numeric literals, and arithmetic operators (`+`, `-`, `*`, `/`).
+    ident_re = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+    token_ok_re = re.compile(r"^[\sA-Za-z0-9_+\-*/.]+$")
+
+    def _repl(m: re.Match[str]) -> str:
+        inner = m.group(1).strip()
+        if not inner or not token_ok_re.match(inner):
+            return m.group(0)
+        idents = ident_re.findall(inner)
+        if idents and all(ident in float_vars for ident in idents):
+            return f"win2win::ghidra_intrinsics::f32_bits({inner})"
+        return m.group(0)
+
+    return re.sub(r"\(\s*std::uint32_t\s*\)\s*\(([^()]+)\)", _repl, body)
+
+
 def wrap_pointer_returns_to_u32(body: str) -> str:
     """Rewrite `return <ptr_expr>;` to `return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(<ptr_expr>));`."""
     return re.sub(
@@ -1206,6 +1269,36 @@ def _pascal_case(name: str) -> str:
     return "".join(p[:1].upper() + p[1:] for p in parts) or "GhidraGiant"
 
 
+_EXT_FUNC_CALL_RE = re.compile(r"\bfunc_0x([0-9a-fA-F]{6,8})\s*\(")
+
+
+def _detect_callee_stdcall_bytes(pe: pefile.PE, image_base: int, callee_va: int) -> int:
+    """Return `ret imm16` stack cleanup bytes for a Win32 callee VA, or 0 for cdecl."""
+    if Cs is None:
+        return 0
+    rva = callee_va - image_base
+    if rva < 0:
+        return 0
+    try:
+        code = pe.get_data(rva, 512)
+    except Exception:
+        return 0
+    if not code:
+        return 0
+    md = Cs(CS_ARCH_X86, CS_MODE_32)
+    md.detail = True
+    for insn in md.disasm(code, callee_va):
+        if insn.mnemonic == "ret":
+            if insn.operands and insn.operands[0].type == X86_OP_IMM:
+                val = int(insn.operands[0].imm)
+                if 0 <= val <= 64 and (val % 4) == 0:
+                    return val
+            return 0
+        if insn.mnemonic == "int3":
+            break
+    return 0
+
+
 def emit_profile_from_decomp(
     decomp_data: dict[str, Any],
     *,
@@ -1214,6 +1307,8 @@ def emit_profile_from_decomp(
     profile_name: str,
     manifest_data: dict[str, Any] | None = None,
     only_vas: set[int] | None = None,
+    scratch_words: int = 1024,
+    zero_seed_scratch: bool = False,
 ) -> dict[str, Any]:
     """Emit a `win2win.reconstruction-profile.v1` profile from Ghidra batch JSON."""
     pe_bytes = image_path.read_bytes()
@@ -1233,6 +1328,7 @@ def emit_profile_from_decomp(
     regions: dict[str, dict[str, Any]] = {}
     hpp_decls: list[str] = []
     cpp_defs: list[str] = []
+    ext_callee_stubs: dict[str, dict[str, Any]] = {}
 
     try:
         for fn in decomp_data.get("functions", ()):
@@ -1284,8 +1380,22 @@ def emit_profile_from_decomp(
                     calling_conv = "__thiscall"
             ptr_param_names = {pn for pt, pn, _, _ in params_norm if pt.endswith("*")}
             body = widen_pointer_casts(body, ptr_param_names)
+            float_param_names = {pn for pt, pn, _, _ in params_norm if pt == "float"}
+            body = rewrite_float_bit_casts(body, float_param_names)
+            params_norm = promote_ptr_like_int_params(body, params_norm)
             if was_ptr_ret:
                 body = wrap_pointer_returns_to_u32(body)
+
+            for m_ext in _EXT_FUNC_CALL_RE.finditer(body):
+                ext_hex = m_ext.group(1)
+                ext_va = int(ext_hex, 16)
+                ext_name = f"func_0x{ext_hex}"
+                if ext_name not in ext_callee_stubs:
+                    ext_callee_stubs[ext_name] = {
+                        "address": f"0x{ext_va:08x}",
+                        "return": "0x0",
+                        "stdcall_bytes": _detect_callee_stdcall_bytes(pe, image_base, ext_va),
+                    }
 
             param_sig = ", ".join(f"{pt} {pn}" for pt, pn, _, _ in params_norm)
             hpp_decls.append(f"{ret_type} __cdecl {c_name}({param_sig});")
@@ -1345,6 +1455,15 @@ def emit_profile_from_decomp(
 
     # Emit <profile_name>.cpp (MSVC /W4 /WX clean!)
     cpp_path = out_dir / f"{profile_name}.cpp"
+    stub_helper_lines: list[str] = []
+    if ext_callee_stubs:
+        stub_helper_lines.append("namespace {")
+        for ext_name in sorted(ext_callee_stubs):
+            stub_helper_lines.append(
+                f"[[maybe_unused]] inline std::uint32_t {ext_name}(...) noexcept {{ return 0u; }}"
+            )
+        stub_helper_lines.append("} // namespace")
+        stub_helper_lines.append("")
     cpp_lines = [
         f'#include "{profile_name}.hpp"',
         "",
@@ -1355,6 +1474,7 @@ def emit_profile_from_decomp(
         "",
         GHIDRA_INTRINSICS_CPP.strip(),
         "",
+        *stub_helper_lines,
         "namespace win2win::recovered {",
         "",
         'extern "C" {',
@@ -1378,7 +1498,7 @@ def emit_profile_from_decomp(
 
     # Emit deterministic 3-scenario profile.json + matching fixture_entry.cpp
     buf_va = 0x30000000
-    buf_words = 1024
+    buf_words = int(scratch_words)
     buf_size = buf_words * 4
 
     scenarios: list[dict[str, Any]] = []
@@ -1394,9 +1514,10 @@ def emit_profile_from_decomp(
         mem_writes: list[dict[str, Any]] = []
         base_seed = [0x11223344, 0x55667788, 0x99AABBCC][sc_idx]
         step_seed = [0x01020305, 0x070B0D11, 0x13171D1F][sc_idx]
-        for w in range(16):
-            val = (base_seed + w * step_seed) & 0xFFFFFFFF
-            mem_writes.append({"va": f"0x{buf_va + w * 4:08x}", "width": 4, "value": f"0x{val:08x}"})
+        if not zero_seed_scratch:
+            for w in range(16):
+                val = (base_seed + w * step_seed) & 0xFFFFFFFF
+                mem_writes.append({"va": f"0x{buf_va + w * 4:08x}", "width": 4, "value": f"0x{val:08x}"})
 
         for f_idx, fn in enumerate(emitted_funcs):
             call_args: list[str] = []
@@ -1465,6 +1586,23 @@ def emit_profile_from_decomp(
             "    }",
         ])
 
+    seed_block = (
+        "    (void)scenario;"
+        if zero_seed_scratch
+        else """    std::uint32_t base_seed = 0x11223344u;
+    std::uint32_t step_seed = 0x01020305u;
+    if (scenario == 1) {
+        base_seed = 0x55667788u;
+        step_seed = 0x070B0D11u;
+    } else if (scenario == 2) {
+        base_seed = 0x99AABBCCu;
+        step_seed = 0x13171D1Fu;
+    }
+    for (std::size_t w = 0u; w < 16u; ++w) {
+        g_scratch[w] = base_seed + static_cast<std::uint32_t>(w) * step_seed;
+    }"""
+    )
+
     fixture_cpp = f"""#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
@@ -1495,18 +1633,7 @@ void run_scenario(HANDLE out, int scenario) {{
     for (std::size_t i = 0u; i < {buf_words}u; ++i) {{
         scratch_init[i] = 0u;
     }}
-    std::uint32_t base_seed = 0x11223344u;
-    std::uint32_t step_seed = 0x01020305u;
-    if (scenario == 1) {{
-        base_seed = 0x55667788u;
-        step_seed = 0x070B0D11u;
-    }} else if (scenario == 2) {{
-        base_seed = 0x99AABBCCu;
-        step_seed = 0x13171D1Fu;
-    }}
-    for (std::size_t w = 0u; w < 16u; ++w) {{
-        g_scratch[w] = base_seed + static_cast<std::uint32_t>(w) * step_seed;
-    }}
+{seed_block}
 
     std::size_t out_idx = 0u;
 {chr(10).join(fixture_calls)}
@@ -1553,6 +1680,8 @@ extern "C" void __stdcall fixture_start() {{
             "function_count": len(emitted_funcs),
         },
     }
+    if ext_callee_stubs:
+        profile_obj["stubs"] = ext_callee_stubs
     (out_dir / "profile.json").write_text(
         json.dumps(profile_obj, indent=2) + "\n",
         encoding="utf-8",
