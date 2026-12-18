@@ -25,6 +25,28 @@ oracle** (original Win32 vs. rebuilt Win32 vs. compatibility x64). See the
 boundaries and scaling plan, and the
 [reconstruction roadmap](docs/reconstruction-roadmap.md) for active milestones.
 
+## 2-Minute Quickstart (No Game Required)
+
+Try Win2Win end-to-end on your machine with **zero copyrighted game files**:
+
+```powershell
+# 1. Verify your local toolchain (Python, MSVC x86/x64, Clang/LLVM, CMake, Ninja, Git)
+python win2win.py doctor
+
+# 2. Run the self-contained PE32 -> verified x64 C++ -> native AMD64 PE32+ demo (<30s)
+python demo/quickstart_demo.py
+
+# 3. Inspect live Phase 1 & Phase 2 campaign status
+python win2win.py status
+```
+
+`demo/quickstart_demo.py` compiles a tiny open-source 32-bit Win32 PE32 physics +
+CRC32 workload (`Machine == 0x014C`), runs the Phase 2 width classifier
+(`classify_widths.py`, `0` unknown fields) and Clang AST x64 widener
+(`widen_x64.py`), compiles the widened native AMD64 PE32+ executable
+(`Machine == 0x8664`), proves **1:1 bit-exact output parity**, and reports the
+live x86 vs. x64 speedup.
+
 ## What exists now
 
 * **Shared RE & verification foundation:** The BFBC2 and Bink audit pins
