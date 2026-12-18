@@ -202,6 +202,10 @@ jobs:
         run: python -B tests/test_native_x64_profile.py -v
       - name: Verify Wave 34 standalone native x64 multi-module builder
         run: python -B tests/test_build_standalone_x64.py -v
+      - name: Verify Wave 36 head-to-head x86-vs-x64 standalone parity oracle
+        run: python -B tests/test_verify_x86_vs_x64_standalone.py -v
+      - name: Verify Wave 36 PE32 image-section & CRT initializer boot bridge
+        run: python -B tests/test_pe_image_bridge.py -v
       - name: Verify autonomous Win32-to-x64 pipeline and performance benchmark
         run: python -B tests/test_autonomous_pipeline.py -v
       - name: Compare the original, Win32 rebuild, and compatibility x64

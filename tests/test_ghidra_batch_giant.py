@@ -30,6 +30,7 @@ if str(SRC_RECON_DIR) not in sys.path:
 
 import classify_widths  # noqa: E402
 import ghidra_batch_giant as gbg  # noqa: E402
+import widen_x64  # noqa: E402
 
 
 def _build_synthetic_giant_leaf_x86() -> bytes:
@@ -205,6 +206,63 @@ def _find_msvc_x86_env() -> dict[str, str] | None:
             k, v = line.split("=", 1)
             env[k] = v
     return env if "PATH" in env or "Path" in env else None
+
+
+def _find_msvc_x64_env() -> tuple[str, dict[str, str]] | None:
+    """Return `(cl_exe_path, env)` for x64 MSVC `cl.exe`, or None if unavailable."""
+    if os.name != "nt":
+        return None
+    vcvars_candidates: list[Path] = []
+    vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / (
+        r"Microsoft Visual Studio\Installer\vswhere.exe"
+    )
+    if vswhere.is_file():
+        proc = subprocess.run(
+            [
+                str(vswhere),
+                "-latest",
+                "-products",
+                "*",
+                "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "-property",
+                "installationPath",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        inst = proc.stdout.strip()
+        if inst:
+            vcvars_candidates.append(Path(inst) / r"VC\Auxiliary\Build\vcvars64.bat")
+    for root in (
+        Path(r"C:\Program Files\Microsoft Visual Studio"),
+        Path(r"C:\Program Files (x86)\Microsoft Visual Studio"),
+    ):
+        if root.is_dir():
+            for year_dir in sorted(root.iterdir(), reverse=True):
+                for edition in ("Enterprise", "Professional", "Community", "BuildTools"):
+                    vcvars_candidates.append(year_dir / edition / r"VC\Auxiliary\Build\vcvars64.bat")
+    vcvars = next((p for p in vcvars_candidates if p.is_file()), None)
+    if vcvars is None:
+        return None
+    env_proc = subprocess.run(
+        ["cmd", "/c", f'call "{vcvars}" >nul && set'],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if env_proc.returncode != 0:
+        return None
+    env: dict[str, str] = {}
+    for line in env_proc.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            env[k] = v
+    cl_path = shutil.which("cl.exe", path=env.get("Path") or env.get("PATH"))
+    if not cl_path:
+        return None
+    return cl_path, env
 
 
 class TestGhidraBatchGiant(unittest.TestCase):
@@ -535,6 +593,144 @@ undefined4 FUN_00401200(uint param_1, undefined4 param_2)
                     0,
                     msg=f"run_profile.py --emulate-only failed:\nSTDOUT:\n{rp_proc.stdout}\nSTDERR:\n{rp_proc.stderr}",
                 )
+
+    def test_pointer_cast_normalization_and_x64_widening(self) -> None:
+        """Ghidra pointer-int casts, int-pointer casts, and `int in_ECX;` widen cleanly to x64."""
+        pe_bytes, vas = _build_synthetic_pe32()
+        raw_ptr_c = """
+/* WARNING: Synthetic Ghidra pointer-cast test */
+int __stdcall FUN_00401200(ushort *param_1, int param_2, byte *param_3, int *param_4)
+{
+    int in_ECX;
+    ushort *puVar1;
+    byte *pbVar2;
+    byte *pbVar3;
+    uint uVar4;
+    puVar1 = (ushort *)((int)param_1 + param_2);
+    pbVar2 = (byte *)*param_4;
+    pbVar3 = (byte *)((byte)param_1[0] & 3);
+    uVar4 = *(uint *)(in_ECX + 0x10);
+    if (pbVar3 < (byte *)0x4) {
+        *param_4 = (int)pbVar2 - (int)param_3;
+        return (int)((uint)puVar1 - (uint)param_1) + (int)uVar4;
+    }
+    return (int)param_3[0];
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synthetic_ptr_giant.exe"
+            pe_path.write_bytes(pe_bytes)
+
+            decomp_json = {
+                "schema": gbg.DECOMP_SCHEMA,
+                "tool_version": "12.1.4-mock",
+                "program_name": pe_path.name,
+                "image_sha256": gbg.sha256_hex(pe_bytes),
+                "count": 1,
+                "decompiled_count": 1,
+                "failed_count": 0,
+                "functions": [
+                    {
+                        "va": f"0x{vas['giant_leaf']:08x}",
+                        "name": "FUN_00401200",
+                        "signature": "int FUN_00401200(ushort *param_1, int param_2, byte *param_3, int *param_4)",
+                        "calling_convention": "__stdcall",
+                        "return_type": "int",
+                        "decompiled_c": raw_ptr_c,
+                        "callees": [],
+                        "params": [
+                            {"name": "param_1", "type": "ushort *", "storage": "Stack[0x4]:4"},
+                            {"name": "param_2", "type": "int", "storage": "Stack[0x8]:4"},
+                            {"name": "param_3", "type": "byte *", "storage": "Stack[0xc]:4"},
+                            {"name": "param_4", "type": "int *", "storage": "Stack[0x10]:4"},
+                        ],
+                        "local_vars": [],
+                        "size": vas["giant_leaf_size"],
+                        "status": "ok",
+                        "error": None,
+                    }
+                ],
+            }
+
+            prof_dir = tmp_path / "synth_ptr_giant_0"
+            gbg.emit_profile_from_decomp(
+                decomp_json,
+                image_path=pe_path,
+                out_dir=prof_dir,
+                profile_name="synth_ptr_giant_0",
+            )
+            hpp_path = prof_dir / "synth_ptr_giant_0.hpp"
+            cpp_path = prof_dir / "synth_ptr_giant_0.cpp"
+
+            hpp_text = hpp_path.read_text(encoding="utf-8")
+            cpp_text = cpp_path.read_text(encoding="utf-8")
+            # Implicit `int in_ECX;` must promote to pointer-sized `std::intptr_t`.
+            self.assertIn("std::intptr_t in_ECX", hpp_text)
+            # Pointer-to-int casts must widen to `std::intptr_t` / `std::uintptr_t`.
+            self.assertIn("reinterpret_cast<std::intptr_t>(param_1)", cpp_text)
+            self.assertIn("reinterpret_cast<std::uintptr_t>(puVar1)", cpp_text)
+            # C-style pointer casts must use portable `ptr_cast<...>`.
+            self.assertIn("win2win::ghidra_intrinsics::ptr_cast<std::uint16_t*>", cpp_text)
+            self.assertIn("win2win::ghidra_intrinsics::ptr_cast<std::uint8_t*>(0x4)", cpp_text)
+
+            # Gate 1: classify_widths.py must report 0 unknown types.
+            width_report = classify_widths.classify_files([hpp_path])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+
+            # Gate 2: widen_x64.py must pass with 0 violations.
+            manifest_path = tmp_path / "widen_manifest.json"
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "schema": widen_x64.MANIFEST_SCHEMA,
+                        "module": "synth_ptr_giant_0",
+                        "sources": [str(hpp_path), str(cpp_path)],
+                        "fixed_wire_structs": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            widened_dir = tmp_path / "widened_out"
+            widen_report = widen_x64.run_widening(manifest_path, widened_dir)
+            self.assertEqual(widen_report["status"], "passed", msg=json.dumps(widen_report, indent=2))
+            for f_rep in widen_report["files"]:
+                self.assertEqual(f_rep["violations"], [], msg=json.dumps(f_rep, indent=2))
+            if widen_report["clang"]["available"]:
+                self.assertTrue(widen_report["x64_syntax_check_passed"])
+
+            # Gate 3: MSVC x64 /W4 /WX /O2 /std:c++20 compilation on widened output (when MSVC x64 available).
+            msvc64 = _find_msvc_x64_env()
+            if msvc64 is not None:
+                cl_exe, env64 = msvc64
+                widened_cpp = next(widened_dir.rglob("synth_ptr_giant_0.cpp"))
+                obj_out = tmp_path / "synth_ptr_giant_0_x64.obj"
+                cl_proc = subprocess.run(
+                    [
+                        cl_exe,
+                        "/nologo",
+                        "/c",
+                        "/W4",
+                        "/WX",
+                        "/O2",
+                        "/std:c++20",
+                        "/EHsc",
+                        f"/I{widened_cpp.parent}",
+                        f"/Fo{obj_out}",
+                        str(widened_cpp),
+                    ],
+                    env=env64,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    cl_proc.returncode,
+                    0,
+                    msg=f"MSVC x64 /W4 /WX failed:\nSTDOUT:\n{cl_proc.stdout}\nSTDERR:\n{cl_proc.stderr}",
+                )
+                self.assertTrue(obj_out.is_file())
 
 
 if __name__ == "__main__":

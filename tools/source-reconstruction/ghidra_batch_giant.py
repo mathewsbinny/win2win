@@ -234,6 +234,19 @@ inline std::uint32_t LZCOUNT(std::uint32_t x) noexcept {
     return n;
 }
 
+template <typename To, typename From>
+inline To ptr_cast(From v) noexcept {
+    if constexpr (std::is_pointer_v<From>) {
+        return reinterpret_cast<To>(v);
+    } else if constexpr (std::is_null_pointer_v<From>) {
+        return nullptr;
+    } else if constexpr (sizeof(From) < sizeof(std::uintptr_t)) {
+        return reinterpret_cast<To>(static_cast<std::uintptr_t>(static_cast<std::uint32_t>(v)));
+    } else {
+        return reinterpret_cast<To>(static_cast<std::uintptr_t>(v));
+    }
+}
+
 } // namespace win2win::ghidra_intrinsics
 """
 
@@ -901,13 +914,225 @@ def normalize_ghidra_c(raw_c: str) -> str:
     )
 
     # Normalize Ghidra `CONCAT/SUB/ZEXT/SEXT/CARRY/SCARRY/SBORROW` calls into
-    # explicit `win2win::ghidra_intrinsics::` calls.
+    # explicit `win2win::ghidra_intrinsics::` calls (idempotent if already qualified).
     text = re.sub(
-        r"\b((?:CONCAT|SUB|ZEXT|SEXT)\d{2}|(?:S?CARRY|SBORROW)\d|INT_(?:S?CARRY|SBORROW)|ROL4|ROR4|ABS|POPCOUNT|LZCOUNT)\s*\(",
+        r"(?<!::)\b((?:CONCAT|SUB|ZEXT|SEXT)\d{2}|(?:S?CARRY|SBORROW)\d|INT_(?:S?CARRY|SBORROW)|ROL4|ROR4|ABS|POPCOUNT|LZCOUNT)\s*\(",
         r"win2win::ghidra_intrinsics::\1(",
         text,
     )
+    text = widen_pointer_casts(text)
     return text.strip()
+
+
+_PTR_CAST_TYPE_RE = re.compile(
+    r"\(\s*((?:const\s+)?(?:std::[A-Za-z0-9_]+|void|char|bool|float|double)\s*(?:\*\s*)+)\)"
+)
+_LOCAL_PTR_DECL_RE = re.compile(
+    r"^\s*(?:const\s+)?(?:std::[A-Za-z0-9_]+|void|char|bool|float|double)\s*(?:\*\s*)+([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|;)",
+    re.MULTILINE,
+)
+_PARAM_PTR_DECL_RE = re.compile(
+    r"(?:^|[(,])\s*(?:const\s+)?(?:std::[A-Za-z0-9_]+|void|char|bool|float|double)\s*(?:\*\s*)+([A-Za-z_][A-Za-z0-9_]*)\s*(?=[,)])"
+)
+
+
+def _find_matching_delim(text: str, start: int, open_ch: str, close_ch: str) -> int:
+    """Return index of matching `close_ch` for `open_ch` at `start`, or -1."""
+    depth = 0
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _parse_cast_operand_end(text: str, pos: int) -> int | None:
+    """Return end index of the C/C++ cast-expression starting at `pos`, or None."""
+    n = len(text)
+    i = pos
+    while i < n and text[i] in " \t":
+        i += 1
+    if i >= n or text[i] in ";,){}]":
+        return None
+
+    # Consume unary prefix operators (`*`, `&`, `+`, `-`, `~`, `!`) and nested C-style casts.
+    while i < n:
+        if text[i] in "*&+-~!":
+            i += 1
+            while i < n and text[i] in " \t":
+                i += 1
+            continue
+        if text[i] == "(":
+            nested_cast = _PTR_CAST_TYPE_RE.match(text, i)
+            if nested_cast is not None:
+                i = nested_cast.end()
+                while i < n and text[i] in " \t":
+                    i += 1
+                continue
+        break
+
+    if i >= n:
+        return None
+
+    # Primary expression: parenthesized subexpression, identifier (possibly qualified), or numeric literal.
+    if text[i] == "(":
+        close = _find_matching_delim(text, i, "(", ")")
+        if close == -1:
+            return None
+        i = close + 1
+    else:
+        m_ident = re.match(r"[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*", text[i:])
+        m_num = None if m_ident else re.match(r"0[xX][0-9a-fA-F]+[uUlL]*|\d+[uUlL]*", text[i:])
+        if m_ident:
+            i += m_ident.end()
+        elif m_num:
+            i += m_num.end()
+        else:
+            return None
+
+    # Postfix chain: `[...]`, `(...)`, `->field`, `.field`.
+    while i < n:
+        if text[i] == "[":
+            close = _find_matching_delim(text, i, "[", "]")
+            if close == -1:
+                break
+            i = close + 1
+        elif text[i] == "(":
+            close = _find_matching_delim(text, i, "(", ")")
+            if close == -1:
+                break
+            i = close + 1
+        elif text.startswith("->", i):
+            m_fld = re.match(r"->\s*[A-Za-z_][A-Za-z0-9_]*", text[i:])
+            if not m_fld:
+                break
+            i += m_fld.end()
+        elif text[i] == ".":
+            m_fld = re.match(r"\.\s*[A-Za-z_][A-Za-z0-9_]*", text[i:])
+            if not m_fld:
+                break
+            i += m_fld.end()
+        else:
+            break
+
+    return i
+
+
+def _rewrite_c_pointer_casts(code: str) -> str:
+    """Rewrite C-style `(T *)expr` casts to portable `win2win::ghidra_intrinsics::ptr_cast<T*>(expr)`."""
+    out: list[str] = []
+    idx = 0
+    n = len(code)
+    while idx < n:
+        m = _PTR_CAST_TYPE_RE.search(code, idx)
+        if m is None:
+            out.append(code[idx:])
+            break
+        start, end = m.span()
+        # Skip `sizeof(T *)` / `alignof(T *)` / `decltype(T *)` / `typeid(T *)`.
+        prefix = code[:start].rstrip()
+        if re.search(r"\b(?:sizeof|alignof|decltype|typeid)$", prefix):
+            out.append(code[idx:end])
+            idx = end
+            continue
+        # Skip already-wrapped template args or declarations (no expression follows).
+        op_end = _parse_cast_operand_end(code, end)
+        if op_end is None:
+            out.append(code[idx:end])
+            idx = end
+            continue
+
+        raw_ptr_type = re.sub(r"\s+", " ", m.group(1)).strip()
+        raw_ptr_type = re.sub(r"\s*\*", "*", raw_ptr_type)
+        raw_operand = code[end:op_end].strip()
+        # Strip one redundant outer pair of parens when wrapping in a function call.
+        if (
+            len(raw_operand) >= 2
+            and raw_operand[0] == "("
+            and _find_matching_delim(raw_operand, 0, "(", ")") == len(raw_operand) - 1
+        ):
+            raw_operand = raw_operand[1:-1].strip()
+        # Recursively normalize nested pointer casts inside the operand.
+        norm_operand = _rewrite_c_pointer_casts(raw_operand)
+
+        out.append(code[idx:start])
+        out.append(f"win2win::ghidra_intrinsics::ptr_cast<{raw_ptr_type}>({norm_operand})")
+        idx = op_end
+
+    return "".join(out)
+
+
+def widen_pointer_casts(
+    code: str,
+    extra_ptr_vars: set[str] | None = None,
+) -> str:
+    """Make Ghidra pointer-integer and integer-pointer casts portable across Win32 x86 & AMD64 x64.
+
+    1. Rewrites `(std::int32_t)ptr_var` -> `reinterpret_cast<std::intptr_t>(ptr_var)`
+       and `(std::uint32_t)ptr_var` -> `reinterpret_cast<std::uintptr_t>(ptr_var)`
+       for all declared pointer parameters/locals and `&var` expressions so x64 widening
+       never truncates pointers (`-Werror=pointer-to-int-cast`, MSVC C4311/C4302).
+    2. Rewrites C-style `(T *)expr` casts to `win2win::ghidra_intrinsics::ptr_cast<T*>(expr)`
+       so 32-bit integer-to-pointer casts widen cleanly without Clang `-Wint-to-pointer-cast`
+       or MSVC x64 C4312.
+    """
+    ptr_vars: set[str] = set(extra_ptr_vars or ())
+    for m in _LOCAL_PTR_DECL_RE.finditer(code):
+        ptr_vars.add(m.group(1))
+    # Also detect pointer parameters if a function header is present in `code`.
+    brace_idx = code.find("{")
+    if brace_idx != -1:
+        header = code[:brace_idx]
+        for m in _PARAM_PTR_DECL_RE.finditer(header):
+            ptr_vars.add(m.group(1))
+
+    result = code
+    # 1a. Address-of casts: `(std::int32_t)&var` / `(std::uint32_t)&var`
+    result = re.sub(
+        r"\(\s*std::int32_t\s*\)\s*(&\s*[A-Za-z_][A-Za-z0-9_]*)",
+        r"reinterpret_cast<std::intptr_t>(\1)",
+        result,
+    )
+    result = re.sub(
+        r"\(\s*std::uint32_t\s*\)\s*(&\s*[A-Za-z_][A-Za-z0-9_]*)",
+        r"reinterpret_cast<std::uintptr_t>(\1)",
+        result,
+    )
+
+    # 1b. Declared pointer-variable casts: `(std::int32_t)ptr` / `(std::uint32_t)ptr`
+    if ptr_vars:
+        alt = "|".join(re.escape(v) for v in sorted(ptr_vars, key=len, reverse=True))
+        result = re.sub(
+            rf"\(\s*std::int32_t\s*\)\s*\(\s*({alt})\s*\)",
+            r"reinterpret_cast<std::intptr_t>(\1)",
+            result,
+        )
+        result = re.sub(
+            rf"\(\s*std::int32_t\s*\)\s*({alt})\b(?!\s*(?:\[|->|\.|\())",
+            r"reinterpret_cast<std::intptr_t>(\1)",
+            result,
+        )
+        result = re.sub(
+            rf"\(\s*std::uint32_t\s*\)\s*\(\s*({alt})\s*\)",
+            r"reinterpret_cast<std::uintptr_t>(\1)",
+            result,
+        )
+        result = re.sub(
+            rf"\(\s*std::uint32_t\s*\)\s*({alt})\b(?!\s*(?:\[|->|\.|\())",
+            r"reinterpret_cast<std::uintptr_t>(\1)",
+            result,
+        )
+
+    # 2. C-style pointer casts `(T *)expr` -> `win2win::ghidra_intrinsics::ptr_cast<T*>(expr)`
+    result = _rewrite_c_pointer_casts(result)
+    return result
 
 
 def promote_implicit_reg_params(
@@ -935,8 +1160,15 @@ def promote_implicit_reg_params(
         if name not in seen:
             seen.add(name)
             # Treat `in_ECX` as pointer-like (`is_ptr=True` for scratch buffer binding)
-            # while keeping its declared scalar/pointer C++ type so body arithmetic compiles.
+            # and widen 32-bit integer `in_ECX` (`std::int32_t`/`std::uint32_t`) to
+            # pointer-sized `std::intptr_t`/`std::uintptr_t` so x86 ABI is unchanged
+            # while x64 never truncates `this` pointers or warns C4312.
             is_ptr_like = (name == "in_ECX") or raw_t.endswith("*")
+            if name == "in_ECX" and not raw_t.endswith("*"):
+                if raw_t == "std::int32_t":
+                    raw_t = "std::intptr_t"
+                elif raw_t == "std::uint32_t":
+                    raw_t = "std::uintptr_t"
             promoted.append((raw_t, name, is_ptr_like))
         return ""
 
@@ -1050,6 +1282,8 @@ def emit_profile_from_decomp(
                 params_norm.append((rt, rn, is_ptr_like, True))
                 if rn == "in_ECX":
                     calling_conv = "__thiscall"
+            ptr_param_names = {pn for pt, pn, _, _ in params_norm if pt.endswith("*")}
+            body = widen_pointer_casts(body, ptr_param_names)
             if was_ptr_ret:
                 body = wrap_pointer_returns_to_u32(body)
 
@@ -1117,6 +1351,7 @@ def emit_profile_from_decomp(
         "#include <cmath>",
         "#include <cstdint>",
         "#include <cstring>",
+        "#include <type_traits>",
         "",
         GHIDRA_INTRINSICS_CPP.strip(),
         "",

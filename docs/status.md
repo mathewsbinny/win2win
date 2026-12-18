@@ -43,10 +43,11 @@ See [`GOALS.md`](../GOALS.md) for the formal two-phase mission, [`reconstruction
 |---|---|---|
 | **Width Classification & Dual-Arch Asserts** | `classify_widths.py` | Clang AST + dual-arch MSVC `static_assert`s (`_M_IX86` / `_M_X64`) + GPU/HLSL 16-byte `fixed_wire_struct` pinning (**0 unknown width fields**). |
 | **Clang AST x64 Widener** | `widen_x64.py` | Automated pointer, calling-convention, and Win32 API widening; fail-closed on ambiguous narrowing or wire-struct widening. |
-| **Native AMD64 PE32+ Shield** | `verify_native_x64_profile.py` | **188** verified native AMD64 PE32+ modules (**`76,588`** widened functions = **`77.9%`** of 98,358) passing **10/10** fresh native Win64 launches. |
-| **Standalone Native AMD64 `.exe`** | `build_standalone_x64.py` | Widens & links **39 real BFBC2 subsystems (`10,728` functions)** into an **872 KB standalone native AMD64 PE32+ `.exe`** (`bfbc2_standalone_x64_core.exe`, `HIGHENTROPYVA`, `above_4gb_verified=true`, **10/10** native Win64 launches). |
-| **>4 GB High-Address Torture** | `verify_high_addr_x64.py` | **14** >4 GB `MEM_TOP_DOWN` subsystems verified with **0 truncations** (`win2win.py high-addr`). |
-| **Autonomous Pipeline & Perf Gate** | `run_autonomous_pipeline.py`, `perf_regression_gate.py` | Unattended Win32→x64 pipeline (`win2win.py convert`) and **8** real subsystems benchmarked at **`1.934x` geomean / `3.675x` weighted** native x64 speedup (**100% bit-exact parity**, `win2win.py perf`). |
+| **Native AMD64 PE32+ Shield** | `verify_native_x64_profile.py` | **ALL 248 / 248 eligible** native AMD64 PE32+ modules (**`99,846`** widened functions = **`101.5%`** of 98,358) passing **10/10** fresh native Win64 launches. |
+| **Standalone Native AMD64 `.exe`** | `build_standalone_x64.py` | Widens & direct-links **ALL 248 / 248 eligible modules (`99,727` widened functions)** into a **51.0 MiB standalone native AMD64 PE32+ `.exe`** (`bfbc2_standalone_x64_full.exe`, **`195,155`** direct C++ calls + **`12,654`** IAT/CRT bridged calls, `HIGHENTROPYVA`, `above_4gb_verified=true`, **10/10** native Win64 launches). |
+| **>4 GB High-Address Torture** | `verify_high_addr_x64.py` | **29/29** >4 GB `MEM_TOP_DOWN` subsystems verified with **0 truncations** (`win2win.py high-addr`). |
+| **Autonomous Pipeline & Perf Gate** | `run_autonomous_pipeline.py`, `perf_regression_gate.py` | Unattended Win32→x64 pipeline (`win2win.py convert`) and **13/13** real subsystems benchmarked at **`2.204x` geomean / `2.812x` weighted** native x64 speedup (**100% bit-exact parity**, `win2win.py perf`). |
+| **FP Drift & Sanitizer Gates** | `fp_drift_detector.py`, `verify_sanitizer_lane.py` | **0 CRITICAL** FP drift across **652** functions (`win2win.py fp-drift`); **4/4** ASan/UBSan lanes with **0 findings** (`win2win.py sanitize`). |
 
 ---
 
@@ -54,7 +55,7 @@ See [`GOALS.md`](../GOALS.md) for the formal two-phase mission, [`reconstruction
 
 - **Hardened Parsing & Sandboxing:** `safe_pe_parser.py` (bounds-checked PE32/PE32+/RTTI parser) and `sandbox_runner.py` (Windows Low-Integrity `S-1-16-4096` + Restricted Job Object).
 - **AV/EDR-Friendly Proxy Loader:** `tools/source-reconstruction/proxy_loader/` (`dinput8.dll` and `version.dll` drop-in proxies, `imports=['kernel32.dll']` only, zero `CreateRemoteThread`/`VirtualAllocEx`/`WriteProcessMemory`; documented in [`security-and-av.md`](security-and-av.md)).
-- **Numerical, Memory & Crash Diagnostics:** `fp_drift_detector.py` (`win2win.py fp-drift`), `verify_sanitizer_lane.py` (`win2win.py sanitize`), `pdb_and_minidump.py`, `generate_dashboard.py` (`win2win.py dashboard`), and `win2win_doctor.py` (`win2win.py doctor`).
+- **Numerical, Memory & Crash Diagnostics:** `fp_drift_detector.py` (`win2win.py fp-drift`, **0 CRITICAL** FP drift across **652** functions), `verify_sanitizer_lane.py` (`win2win.py sanitize`, **4/4** ASan/UBSan lanes, **`0`** findings), `pdb_and_minidump.py`, `generate_dashboard.py` (`win2win.py dashboard`), and `win2win_doctor.py` (`win2win.py doctor`).
 - **Game-Feel & Runtime Guards:** `frame_pacing_monitor.py`, `verify_timestep_stability.py`, and `audio_shader_guard.py`.
 - **Unified CLI (`win2win.py`):** 20 subcommands (`status`, `convert`, `bisect`, `doctor`, `dashboard`, `provenance`, `perf`, `fp-drift`, `sanitize`, `high-addr`, `enrich`, `replay`, `dll-convert`, `crt-package`, `boundaries`, `cleanroom`, `raise-cfg`, `link-direct`, `build-win32`, `build-x64`).
 
