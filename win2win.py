@@ -110,6 +110,26 @@ COMMANDS: tuple[tuple[str, str | None, str], ...] = (
         "tools/source-reconstruction/cleanroom_recipes.py",
         "Audit clean-room compliance, export/materialize SHA-bound recipes, or back up private packs",
     ),
+    (
+        "raise-cfg",
+        "tools/source-reconstruction/raise_cfg_to_typed_cpp.py",
+        "SSA-raise CFG-recovered C++ profiles out of CfgCpuState into typed C++20",
+    ),
+    (
+        "link-direct",
+        "tools/source-reconstruction/direct_call_linker.py",
+        "Audit and direct-link inter-module C++ calls and IAT/CRT thunks",
+    ),
+    (
+        "build-win32",
+        "tools/source-reconstruction/build_standalone_win32.py",
+        "Build and verify a standalone Win32 PE32 x86 executable from linked modules",
+    ),
+    (
+        "build-x64",
+        "tools/source-reconstruction/build_standalone_x64.py",
+        "Build and verify a standalone native AMD64 PE32+ executable from widened modules",
+    ),
 )
 
 DEMO_SCRIPT_REL = "demo/quickstart_demo.py"

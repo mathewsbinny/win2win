@@ -1,4 +1,4 @@
-"""End-to-end native x64 compilation and behavioral parity tests for all 103 BFBC2 profiles."""
+"""End-to-end native x64 compilation and behavioral parity tests for all 188 BFBC2 profiles."""
 
 from __future__ import annotations
 
@@ -91,6 +91,7 @@ EXPECTED_MODULES: tuple[str, ...] = (
     "frostbite_hot_path_callees_2",
     "engine_ghidra_giant_0",
     "frostbite_top_blockers",
+    *(f"engine_bulk_callgraph_{i}" for i in range(0, 85)),
 )
 
 EXPECTED_CHECKS: tuple[str, ...] = (
@@ -145,15 +146,16 @@ EXPECTED_CHECKS: tuple[str, ...] = (
     "frostbite_hot_path_callees_2",
     "engine_ghidra_giant_0",
     "frostbite_top_blockers",
+    "engine_bulk_callgraph_0_to_84",
     "all_passed",
 )
 
 
 class TestVerifyNativeX64Profile(unittest.TestCase):
     def test_registered_modules_and_staging_helpers(self) -> None:
-        """All 103 BFBC2 profiles are registered and staging helpers guard/rename cleanly."""
-        self.assertEqual(len(verifier.TARGET_MODULES), 103)
-        self.assertGreaterEqual(len(verifier.TARGET_MODULES), 100)
+        """All 188 BFBC2 profiles are registered and staging helpers guard/rename cleanly."""
+        self.assertEqual(len(verifier.TARGET_MODULES), 188)
+        self.assertGreaterEqual(len(verifier.TARGET_MODULES), 185)
         self.assertEqual(
             tuple(m["module"] for m in verifier.TARGET_MODULES),
             EXPECTED_MODULES,
@@ -184,7 +186,7 @@ class TestVerifyNativeX64Profile(unittest.TestCase):
         "BFBC2 profiles not materialized locally (clean-room repo)",
     )
     def test_end_to_end_native_x64_widening_build_and_parity(self) -> None:
-        """Widen all 103 BFBC2 profiles, compile AMD64 PE32+ with /W4 /WX, and verify 10 launches."""
+        """Widen all 188 BFBC2 profiles, compile AMD64 PE32+ with /W4 /WX, and verify 10 launches."""
         with tempfile.TemporaryDirectory(prefix="w2w_native_x64_test_") as tmp:
             out_dir = Path(tmp) / "out"
             proc = subprocess.run(
@@ -223,8 +225,8 @@ class TestVerifyNativeX64Profile(unittest.TestCase):
             self.assertEqual(report["launches"], 10)
             self.assertEqual(len(report["launch_results"]), 10)
             self.assertGreaterEqual(report["median_ms"], 0.0)
-            self.assertEqual(len(report["modules"]), 103)
-            self.assertGreaterEqual(report["total_widened_functions"], 30000)
+            self.assertEqual(len(report["modules"]), 188)
+            self.assertGreaterEqual(report["total_widened_functions"], 75000)
             self.assertEqual(tuple(report["modules"]), EXPECTED_MODULES)
 
             for mod_name in EXPECTED_MODULES:

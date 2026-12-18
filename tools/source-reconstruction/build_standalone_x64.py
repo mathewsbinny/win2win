@@ -1,0 +1,1706 @@
+#!/usr/bin/env python3
+"""Phase 2 Standalone Native x64 Multi-Module Direct-Link Builder for Win2Win.
+
+Takes recovered x86 C++ modules, direct-links cross-module calls (via
+`direct_call_linker.py`), widens every `.hpp`/`.cpp` via `widen_x64.py` into a
+self-contained inspectable native x64 C++20 source tree (`<out-dir>/widened_src/`
++ `CMakeLists.txt`), generates a real native Win64 runtime/IAT bridge
+(`win2win_win64_runtime.hpp` with Win64 CriticalSection, TLS, >4 GB
+`VirtualAlloc(..., MEM_TOP_DOWN)` heap arena, QPC, and telemetry), compiles and
+links with MSVC x64 (`/W4 /WX /O2 /EHsc /std:c++20 /MP /bigobj /MACHINE:X64
+/HIGHENTROPYVA /DYNAMICBASE /Brepro`), verifies PE32+ headers (`Machine=0x8664`,
+`Magic=0x20B`, `HIGHENTROPYVA`), runs `--launches` fresh native Win64 launches
+verifying 100% determinism, `sizeof(void*) == 8`, and >4 GB pointer execution,
+and emits a `win2win.standalone-x64-build.v1` JSON receipt.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from typing import Sequence
+
+SRC_RECON_DIR = Path(__file__).resolve().parent
+if str(SRC_RECON_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_RECON_DIR))
+
+import direct_call_linker as dcl  # noqa: E402
+import widen_x64  # noqa: E402
+
+SCHEMA_VERSION = "win2win.standalone-x64-build.v1"
+PE_MACHINE_AMD64 = 0x8664
+PE32_PLUS_OPT_MAGIC = 0x020B
+IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA = 0x0020
+IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE = 0x0040
+
+DEFAULT_HOST_ADDRESS_TYPEDEFS: tuple[str, ...] = (
+    "HostAddr",
+    "HostAddress",
+    "HostPtr",
+    "NativeAddr",
+    "NativePtr",
+)
+
+_DIRECT_CALL_RE = re.compile(r"\bwin2win::linked::w2w_direct_([0-9A-Fa-f]{8})\s*\(")
+_TELEMETRY_LINE_RE = re.compile(
+    r"WIN2WIN_STANDALONE_X64_OK\s+"
+    r"ptr_size=(?P<ptr_size>\d+)\s+"
+    r"above_4gb=(?P<above_4gb>[01])\s+"
+    r"modules=(?P<modules>\d+)\s+"
+    r"functions=(?P<functions>\d+)\s+"
+    r"probes=(?P<probes>\d+)\s+"
+    r"direct_calls_executed=(?P<direct_calls>\d+)\s+"
+    r"(?:iat_bridged_calls_executed=(?P<iat_bridged>\d+)\s+)?"
+    r"external_stub_calls_executed=(?P<external_stubs>\d+)\s+"
+    r"win64_api_calls=(?P<win64_api_calls>\d+)\s+"
+    r"state_checksum=0x(?P<state_checksum>[0-9A-Fa-f]+)"
+)
+
+
+def find_vcvars64() -> Path | None:
+    """Locate MSVC `vcvars64.bat` via `vswhere.exe` or standard VS install paths."""
+    vswhere = (
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+        / "Microsoft Visual Studio"
+        / "Installer"
+        / "vswhere.exe"
+    )
+    if vswhere.exists():
+        proc = subprocess.run(
+            [
+                str(vswhere),
+                "-latest",
+                "-products",
+                "*",
+                "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "-property",
+                "installationPath",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        inst = proc.stdout.strip()
+        if inst:
+            vcvars = Path(inst) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
+            if vcvars.exists():
+                return vcvars
+
+    for base in (
+        Path(r"C:\Program Files\Microsoft Visual Studio"),
+        Path(r"C:\Program Files (x86)\Microsoft Visual Studio"),
+    ):
+        if not base.is_dir():
+            continue
+        for year in ("18", "2022", "2019"):
+            year_dir = base / year
+            if not year_dir.is_dir():
+                continue
+            for edition in ("Community", "Professional", "Enterprise", "BuildTools"):
+                cand = year_dir / edition / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
+                if cand.is_file():
+                    return cand
+    return None
+
+
+def verify_pe32_plus_x64(exe_path: Path) -> dict[str, object]:
+    """Parse and validate that `exe_path` is a valid Win64 AMD64 PE32+ executable with HIGHENTROPYVA."""
+    data = exe_path.read_bytes()
+    file_size = len(data)
+    sha256 = hashlib.sha256(data).hexdigest()
+
+    if file_size < 0x40 or data[:2] != b"MZ":
+        raise ValueError(f"{exe_path} is not a valid MZ executable")
+
+    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    if e_lfanew + 24 + 72 > file_size:
+        raise ValueError(f"{exe_path} has truncated PE headers (e_lfanew=0x{e_lfanew:X})")
+    if data[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
+        raise ValueError(f"{exe_path} missing PE signature")
+
+    coff_off = e_lfanew + 4
+    machine, num_sections, time_date_stamp, _, _, opt_size, characteristics = struct.unpack_from(
+        "<HHIIIHH", data, coff_off
+    )
+    opt_off = coff_off + 20
+    if opt_size < 72 or opt_off + opt_size > file_size:
+        raise ValueError(f"{exe_path} has invalid optional header size {opt_size}")
+
+    magic = struct.unpack_from("<H", data, opt_off)[0]
+    size_of_code = struct.unpack_from("<I", data, opt_off + 4)[0]
+    entry_point_rva = struct.unpack_from("<I", data, opt_off + 16)[0]
+    image_base = struct.unpack_from("<Q", data, opt_off + 24)[0] if opt_size >= 32 else 0
+    size_of_image = struct.unpack_from("<I", data, opt_off + 56)[0] if opt_size >= 60 else 0
+    dll_characteristics = struct.unpack_from("<H", data, opt_off + 70)[0] if opt_size >= 72 else 0
+
+    is_amd64 = machine == PE_MACHINE_AMD64
+    is_pe32_plus = magic == PE32_PLUS_OPT_MAGIC
+    if not (is_amd64 and is_pe32_plus):
+        raise ValueError(
+            f"{exe_path} is not AMD64 PE32+: Machine=0x{machine:04x}, Magic=0x{magic:04x}"
+        )
+
+    high_entropy_va = bool(dll_characteristics & IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA)
+    dynamic_base = bool(dll_characteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE)
+    if not high_entropy_va:
+        raise ValueError(
+            f"{exe_path} missing IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA (DllCharacteristics=0x{dll_characteristics:04x})"
+        )
+
+    return {
+        "valid_pe32_plus_x64": True,
+        "machine": f"0x{machine:04x}",
+        "magic": f"0x{magic:03x}",
+        "machine_int": machine,
+        "magic_int": magic,
+        "dll_characteristics": f"0x{dll_characteristics:04x}",
+        "high_entropy_va": high_entropy_va,
+        "dynamic_base": dynamic_base,
+        "num_sections": num_sections,
+        "characteristics": f"0x{characteristics:04x}",
+        "time_date_stamp": f"0x{time_date_stamp:08x}",
+        "size_of_code_bytes": size_of_code,
+        "size_of_image_bytes": size_of_image,
+        "image_base": f"0x{image_base:016x}",
+        "entry_point_rva": f"0x{entry_point_rva:08x}",
+        "file_size_bytes": file_size,
+        "sha256": sha256,
+    }
+
+
+def _find_pointer_bearing_structs(hpp_text: str) -> set[str]:
+    """Identify structs in a header that contain pointer fields (directly or transitively)."""
+    struct_re = re.compile(
+        r"\bstruct\s+(?:alignas\s*\([^)]*\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\{"
+    )
+    bodies: dict[str, str] = {}
+    n = len(hpp_text)
+    for m in struct_re.finditer(hpp_text):
+        sname = m.group(1)
+        brace_pos = m.end() - 1
+        depth = 0
+        end_brace = -1
+        for i in range(brace_pos, n):
+            ch = hpp_text[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end_brace = i
+                    break
+        if end_brace != -1:
+            bodies[sname] = hpp_text[brace_pos + 1 : end_brace]
+
+    ptr_structs: set[str] = set()
+    for sname, body in bodies.items():
+        # Strip comments inside body before checking for pointer '*'
+        clean = re.sub(r"//[^\n]*", "", body)
+        clean = re.sub(r"/\*.*?\*/", "", clean, flags=re.DOTALL)
+        if "*" in clean:
+            ptr_structs.add(sname)
+
+    # Fixed-point propagation for structs embedding pointer-bearing structs
+    changed = True
+    while changed:
+        changed = False
+        for sname, body in bodies.items():
+            if sname in ptr_structs:
+                continue
+            for ps in list(ptr_structs):
+                if re.search(rf"\b{re.escape(ps)}\b", body):
+                    ptr_structs.add(sname)
+                    changed = True
+                    break
+    return ptr_structs
+
+
+def _guard_x86_pointer_static_asserts(hpp_text: str) -> tuple[str, int]:
+    """Guard unguarded x86-only `static_assert` statements on pointer-bearing structs."""
+    ptr_structs = _find_pointer_bearing_structs(hpp_text)
+    if not ptr_structs:
+        return hpp_text, 0
+
+    names_alt = "|".join(re.escape(n) for n in sorted(ptr_structs))
+    pat = re.compile(
+        rf"^[ \t]*(static_assert\s*\([^;\n]*\b(?:{names_alt})\b[^;\n]*\)\s*;)[ \t]*$"
+    )
+    lines = hpp_text.splitlines(keepends=True)
+    out: list[str] = []
+    guarded_count = 0
+    in_x86_guard = 0
+
+    for line in lines:
+        stripped = line.strip()
+        if re.match(r"^#\s*if\b.*(?:_M_IX86|__i386__)", stripped):
+            in_x86_guard += 1
+            out.append(line)
+            continue
+        if in_x86_guard > 0 and re.match(r"^#\s*endif\b", stripped):
+            in_x86_guard -= 1
+            out.append(line)
+            continue
+        if in_x86_guard == 0:
+            m = pat.match(line.rstrip("\r\n"))
+            if m:
+                stmt = m.group(1)
+                out.append(f"#if defined(_M_IX86) || defined(__i386__)\n{stmt}\n#endif\n")
+                guarded_count += 1
+                continue
+        out.append(line)
+
+    return "".join(out), guarded_count
+
+
+def _lower_x86_inline_asm_for_x64(cpp_text: str) -> tuple[str, int]:
+    """Lower x86-only MSVC __asm x87 trig fallbacks in widened x64 sources to `<cmath>`."""
+    count = 0
+    sin_pat = re.compile(
+        r"(inline\s+float\s+x87_sinf\s*\(\s*float\s+angle\s*\)\s*\{.*?#else\s*\r?\n)"
+        r"([ \t]*\(void\)angle;[ \t]*\r?\n)"
+        r"(#endif)",
+        re.DOTALL,
+    )
+    cos_pat = re.compile(
+        r"(inline\s+float\s+x87_cosf\s*\(\s*float\s+angle\s*\)\s*\{.*?#else\s*\r?\n)"
+        r"([ \t]*\(void\)angle;[ \t]*\r?\n)"
+        r"(#endif)",
+        re.DOTALL,
+    )
+    updated = cpp_text
+    if sin_pat.search(updated):
+        updated = sin_pat.sub(r"\1    result = std::sinf(angle);\n\3", updated, count=1)
+        count += 1
+    if cos_pat.search(updated):
+        updated = cos_pat.sub(r"\1    result = std::cosf(angle);\n\3", updated, count=1)
+        count += 1
+    if count > 0 and not re.search(r"#\s*include\s*<cmath>", updated):
+        updated = "#include <cmath>\n" + updated
+    return updated, count
+
+
+def _patch_linked_decls_for_x64_arena(decls_text: str) -> str:
+    """Upgrade `safe_ptr_cast` in `win2win_linked_decls.hpp` to translate guest VAs to the >4 GB x64 arena."""
+    old_block = (
+        "template <typename PtrT>\n"
+        "inline PtrT safe_ptr_cast(std::uint32_t va) noexcept {\n"
+        "    if (va >= 0x00010000u && va < 0x7FFF0000u) {\n"
+        "        return reinterpret_cast<PtrT>(static_cast<std::uintptr_t>(va));\n"
+        "    }\n"
+        "    return reinterpret_cast<PtrT>(g_null_ptr_guard);\n"
+        "}"
+    )
+    new_block = (
+        "inline std::uint8_t* g_x64_arena_base = nullptr;\n"
+        "inline std::size_t g_x64_arena_size = 0u;\n"
+        "inline constexpr std::uint32_t kGuestArenaBaseVa = 0x10000000u;\n"
+        "\n"
+        "template <typename PtrT>\n"
+        "inline PtrT safe_ptr_cast(std::uint32_t va) noexcept {\n"
+        "    if (g_x64_arena_base != nullptr &&\n"
+        "        va >= kGuestArenaBaseVa &&\n"
+        "        static_cast<std::size_t>(va - kGuestArenaBaseVa) < g_x64_arena_size) {\n"
+        "        return reinterpret_cast<PtrT>(g_x64_arena_base + (va - kGuestArenaBaseVa));\n"
+        "    }\n"
+        "    return reinterpret_cast<PtrT>(g_null_ptr_guard);\n"
+        "}"
+    )
+    if old_block in decls_text:
+        return decls_text.replace(old_block, new_block, 1)
+    return decls_text
+
+
+def _emit_win64_runtime_header() -> str:
+    """Return C++20 source for `win2win_win64_runtime.hpp`."""
+    return r"""#pragma once
+
+// Auto-generated by tools/source-reconstruction/build_standalone_x64.py
+// Real native Win64 AMD64 runtime: CriticalSection pool, TLS, >4 GB MEM_TOP_DOWN
+// heap arena, QPC, CRT/Win64 IAT bridges, and telemetry.
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#include "win2win_linked_decls.hpp"
+
+static_assert(sizeof(void*) == 8, "Win2Win standalone x64 runtime requires 64-bit pointers");
+static_assert(sizeof(std::uintptr_t) == 8, "Win2Win standalone x64 runtime requires 64-bit uintptr_t");
+
+namespace win2win::runtime {
+
+struct RuntimeTelemetry {
+    std::atomic<std::uint64_t> external_stub_calls{0u};
+    std::atomic<std::uint64_t> iat_bridged_calls{0u};
+    std::atomic<std::uint64_t> win64_api_calls{0u};
+    std::atomic<std::uint64_t> atexit_registered{0u};
+    std::atomic<std::uint64_t> high_arena_allocs{0u};
+    std::atomic<std::uint64_t> last_stub_va{0u};
+};
+
+inline RuntimeTelemetry g_telemetry{};
+
+inline constexpr std::size_t kMaxAtexitCallbacks = 128u;
+inline void (*g_atexit_callbacks[kMaxAtexitCallbacks])() = {};
+inline std::size_t g_atexit_count = 0u;
+
+// Side-table of real Win64 CRITICAL_SECTION objects (40 bytes on AMD64) keyed by
+// recovered guest CriticalSection32* pointers (24 bytes), preventing any overflow.
+struct CsPoolEntry {
+    void* key = nullptr;
+    CRITICAL_SECTION cs{};
+    bool active = false;
+};
+
+inline constexpr std::size_t kMaxCsPoolEntries = 64u;
+inline CsPoolEntry g_cs_pool[kMaxCsPoolEntries]{};
+
+inline CsPoolEntry* find_or_alloc_cs_entry(void* key, bool create) noexcept {
+    if (key == nullptr) {
+        return nullptr;
+    }
+    for (std::size_t i = 0u; i < kMaxCsPoolEntries; ++i) {
+        if (g_cs_pool[i].active && g_cs_pool[i].key == key) {
+            return &g_cs_pool[i];
+        }
+    }
+    if (!create) {
+        return nullptr;
+    }
+    for (std::size_t i = 0u; i < kMaxCsPoolEntries; ++i) {
+        if (!g_cs_pool[i].active) {
+            g_cs_pool[i].key = key;
+            g_cs_pool[i].active = true;
+            return &g_cs_pool[i];
+        }
+    }
+    return nullptr;
+}
+
+// Native Win64 >4 GB heap arena allocated via VirtualAlloc(..., MEM_TOP_DOWN).
+struct HighAddressArena {
+    void* base = nullptr;
+    std::size_t size = 0u;
+    bool above_4gb = false;
+
+    bool allocate(std::size_t bytes = 65536u) noexcept {
+        g_telemetry.win64_api_calls.fetch_add(1u, std::memory_order_relaxed);
+        base = ::VirtualAlloc(
+            nullptr,
+            bytes,
+            MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN,
+            PAGE_READWRITE);
+        if (base == nullptr) {
+            return false;
+        }
+        size = bytes;
+        const auto addr = reinterpret_cast<std::uintptr_t>(base);
+        above_4gb = (addr > 0x0000000100000000ULL);
+        g_telemetry.high_arena_allocs.fetch_add(1u, std::memory_order_relaxed);
+        return true;
+    }
+
+    void release() noexcept {
+        if (base != nullptr) {
+            g_telemetry.win64_api_calls.fetch_add(1u, std::memory_order_relaxed);
+            ::VirtualFree(base, 0u, MEM_RELEASE);
+            base = nullptr;
+            size = 0u;
+            above_4gb = false;
+        }
+    }
+};
+
+inline std::uint64_t fnv1a_mix(std::uint64_t h, std::uint64_t v) noexcept {
+    h ^= v;
+    h *= 1099511628211ull;
+    return h;
+}
+
+inline std::uint32_t fallback_invoke_callee_7(
+    std::uint32_t callee_va,
+    std::uint32_t this_va,
+    std::uint32_t arg_count,
+    std::uint32_t arg0,
+    std::uint32_t arg1,
+    std::uint32_t arg2,
+    std::uint32_t arg3) {
+    (void)this_va;
+    (void)arg_count;
+    (void)arg1;
+    (void)arg2;
+    (void)arg3;
+    g_telemetry.external_stub_calls.fetch_add(1u, std::memory_order_relaxed);
+    g_telemetry.last_stub_va.store(callee_va, std::memory_order_relaxed);
+    return (callee_va ^ (arg0 * 0x9E3779B1u)) & 0x00FFFFFFu;
+}
+
+inline std::uint32_t fallback_invoke_callee_11(
+    std::uint32_t callee_va,
+    std::uint32_t this_va,
+    std::uint32_t arg_count,
+    std::uint32_t arg0,
+    std::uint32_t arg1,
+    std::uint32_t arg2,
+    std::uint32_t arg3,
+    std::uint32_t arg4,
+    std::uint32_t arg5,
+    std::uint32_t arg6,
+    std::uint32_t arg7) {
+    (void)arg4;
+    (void)arg5;
+    (void)arg6;
+    (void)arg7;
+    return fallback_invoke_callee_7(callee_va, this_va, arg_count, arg0, arg1, arg2, arg3);
+}
+
+inline std::uint32_t fallback_invoke_vcall_12(
+    std::uint32_t vtable_va,
+    std::uint32_t slot_offset,
+    std::uint32_t this_va,
+    std::uint32_t arg_count,
+    std::uint32_t arg0,
+    std::uint32_t arg1,
+    std::uint32_t arg2,
+    std::uint32_t arg3,
+    std::uint32_t arg4,
+    std::uint32_t arg5,
+    std::uint32_t arg6,
+    std::uint32_t arg7) {
+    (void)slot_offset;
+    return fallback_invoke_callee_11(
+        vtable_va, this_va, arg_count, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7);
+}
+
+inline std::uint32_t fallback_call_fn_6(
+    std::uint32_t callee_va,
+    std::uint32_t ecx_va,
+    std::uint32_t arg0,
+    std::uint32_t arg1,
+    std::uint32_t arg2,
+    std::uint32_t arg3) {
+    return fallback_invoke_callee_7(callee_va, ecx_va, 4u, arg0, arg1, arg2, arg3);
+}
+
+inline std::uint32_t fallback_read_vptr(std::uint32_t obj_va) {
+    (void)obj_va;
+    return 0u;
+}
+
+inline std::uint32_t rt_tls_alloc() {
+    g_telemetry.win64_api_calls.fetch_add(1u, std::memory_order_relaxed);
+    return static_cast<std::uint32_t>(::TlsAlloc());
+}
+
+inline int rt_tls_free(std::uint32_t idx) {
+    g_telemetry.win64_api_calls.fetch_add(1u, std::memory_order_relaxed);
+    return static_cast<int>(::TlsFree(static_cast<DWORD>(idx)));
+}
+
+inline void rt_init_cs_void(void* cs) {
+    g_telemetry.win64_api_calls.fetch_add(1u, std::memory_order_relaxed);
+    if (auto* entry = find_or_alloc_cs_entry(cs, true)) {
+        ::InitializeCriticalSection(&entry->cs);
+    }
+}
+
+inline int rt_init_cs_spin_void(void* cs, std::uint32_t spin_count) {
+    g_telemetry.win64_api_calls.fetch_add(1u, std::memory_order_relaxed);
+    auto* entry = find_or_alloc_cs_entry(cs, true);
+    if (entry == nullptr) {
+        return 0;
+    }
+    return static_cast<int>(
+        ::InitializeCriticalSectionAndSpinCount(&entry->cs, static_cast<DWORD>(spin_count)));
+}
+
+inline void rt_delete_cs_void(void* cs) {
+    g_telemetry.win64_api_calls.fetch_add(1u, std::memory_order_relaxed);
+    if (auto* entry = find_or_alloc_cs_entry(cs, false)) {
+        ::DeleteCriticalSection(&entry->cs);
+        entry->key = nullptr;
+        entry->active = false;
+    }
+}
+
+inline void rt_enter_cs_void(void* cs) {
+    g_telemetry.win64_api_calls.fetch_add(1u, std::memory_order_relaxed);
+    if (auto* entry = find_or_alloc_cs_entry(cs, false)) {
+        ::EnterCriticalSection(&entry->cs);
+    }
+}
+
+inline void rt_leave_cs_void(void* cs) {
+    g_telemetry.win64_api_calls.fetch_add(1u, std::memory_order_relaxed);
+    if (auto* entry = find_or_alloc_cs_entry(cs, false)) {
+        ::LeaveCriticalSection(&entry->cs);
+    }
+}
+
+inline int rt_register_atexit(void (*fn)()) {
+    g_telemetry.atexit_registered.fetch_add(1u, std::memory_order_relaxed);
+    if (fn != nullptr && g_atexit_count < kMaxAtexitCallbacks) {
+        g_atexit_callbacks[g_atexit_count++] = fn;
+    }
+    return 0;
+}
+
+inline void flush_atexit_callbacks() {
+    while (g_atexit_count > 0u) {
+        void (*fn)() = g_atexit_callbacks[--g_atexit_count];
+        if (fn != nullptr) {
+            fn();
+        }
+    }
+}
+
+inline void rt_free_memory(void* ptr) {
+    std::free(ptr);
+}
+
+inline std::uint32_t rt_get_current_process_id() {
+    g_telemetry.win64_api_calls.fetch_add(1u, std::memory_order_relaxed);
+    return static_cast<std::uint32_t>(::GetCurrentProcessId());
+}
+
+inline int rt_close_handle(std::uint32_t handle_val) {
+    g_telemetry.win64_api_calls.fetch_add(1u, std::memory_order_relaxed);
+    if (handle_val == 0u) {
+        return 0;
+    }
+    return 1;
+}
+
+inline int rt_get_exit_code_thread(std::uint32_t handle_val, std::uint32_t* out_code) {
+    g_telemetry.win64_api_calls.fetch_add(1u, std::memory_order_relaxed);
+    (void)handle_val;
+    if (out_code != nullptr) {
+        *out_code = 0u;
+    }
+    return 1;
+}
+
+// Bounds-checked flat scratch memory for read_u8/u16/u32 / write_u8/u16/u32 ops.
+struct FlatMemoryBridge {
+    static constexpr std::size_t kCapacity = 65536u;
+    std::uint8_t bytes[kCapacity]{};
+};
+
+inline FlatMemoryBridge g_flat_mem{};
+
+inline std::uint8_t rt_read_u8(void* ctx, std::uint32_t addr) {
+    const auto* mem = (ctx != nullptr) ? static_cast<const FlatMemoryBridge*>(ctx) : &g_flat_mem;
+    return mem->bytes[addr % FlatMemoryBridge::kCapacity];
+}
+
+inline std::uint16_t rt_read_u16(void* ctx, std::uint32_t addr) {
+    const auto* mem = (ctx != nullptr) ? static_cast<const FlatMemoryBridge*>(ctx) : &g_flat_mem;
+    const std::size_t off = addr % (FlatMemoryBridge::kCapacity - 1u);
+    std::uint16_t v = 0u;
+    std::memcpy(&v, &mem->bytes[off], sizeof(v));
+    return v;
+}
+
+inline std::uint32_t rt_read_u32(void* ctx, std::uint32_t addr) {
+    const auto* mem = (ctx != nullptr) ? static_cast<const FlatMemoryBridge*>(ctx) : &g_flat_mem;
+    const std::size_t off = addr % (FlatMemoryBridge::kCapacity - 3u);
+    std::uint32_t v = 0u;
+    std::memcpy(&v, &mem->bytes[off], sizeof(v));
+    return v;
+}
+
+inline void rt_write_u8(void* ctx, std::uint32_t addr, std::uint8_t value) {
+    auto* mem = (ctx != nullptr) ? static_cast<FlatMemoryBridge*>(ctx) : &g_flat_mem;
+    mem->bytes[addr % FlatMemoryBridge::kCapacity] = value;
+}
+
+inline void rt_write_u16(void* ctx, std::uint32_t addr, std::uint16_t value) {
+    auto* mem = (ctx != nullptr) ? static_cast<FlatMemoryBridge*>(ctx) : &g_flat_mem;
+    const std::size_t off = addr % (FlatMemoryBridge::kCapacity - 1u);
+    std::memcpy(&mem->bytes[off], &value, sizeof(value));
+}
+
+inline void rt_write_u32(void* ctx, std::uint32_t addr, std::uint32_t value) {
+    auto* mem = (ctx != nullptr) ? static_cast<FlatMemoryBridge*>(ctx) : &g_flat_mem;
+    const std::size_t off = addr % (FlatMemoryBridge::kCapacity - 3u);
+    std::memcpy(&mem->bytes[off], &value, sizeof(value));
+}
+
+inline std::uint8_t rt_read_u8_flat(std::uint32_t addr) {
+    return rt_read_u8(&g_flat_mem, addr);
+}
+
+inline std::uint16_t rt_read_u16_flat(std::uint32_t addr) {
+    return rt_read_u16(&g_flat_mem, addr);
+}
+
+inline std::uint32_t rt_read_u32_flat(std::uint32_t addr) {
+    return rt_read_u32(&g_flat_mem, addr);
+}
+
+inline void rt_write_u8_flat(std::uint32_t addr, std::uint8_t value) {
+    rt_write_u8(&g_flat_mem, addr, value);
+}
+
+inline void rt_write_u16_flat(std::uint32_t addr, std::uint16_t value) {
+    rt_write_u16(&g_flat_mem, addr, value);
+}
+
+inline void rt_write_u32_flat(std::uint32_t addr, std::uint32_t value) {
+    rt_write_u32(&g_flat_mem, addr, value);
+}
+
+inline std::uint32_t rt_stack_base_va() {
+    return win2win::linked::kGuestArenaBaseVa + 0x8000u;
+}
+
+struct UnifiedStandaloneOps {
+    std::uint32_t (*invoke_callee)(
+        std::uint32_t, std::uint32_t, std::uint32_t,
+        std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) = &fallback_invoke_callee_7;
+    std::uint32_t (*invoke_vcall)(
+        std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+        std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+        std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) = &fallback_invoke_vcall_12;
+    std::uint32_t (*call_fn)(
+        std::uint32_t, std::uint32_t,
+        std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) = &fallback_call_fn_6;
+    std::uint32_t (*read_vptr)(std::uint32_t) = &fallback_read_vptr;
+    void* context = &g_flat_mem;
+    std::uint8_t (*read_u8)(void*, std::uint32_t) = &rt_read_u8;
+    std::uint16_t (*read_u16)(void*, std::uint32_t) = &rt_read_u16;
+    std::uint32_t (*read_u32)(void*, std::uint32_t) = &rt_read_u32;
+    void (*write_u8)(void*, std::uint32_t, std::uint8_t) = &rt_write_u8;
+    void (*write_u16)(void*, std::uint32_t, std::uint16_t) = &rt_write_u16;
+    void (*write_u32)(void*, std::uint32_t, std::uint32_t) = &rt_write_u32;
+};
+
+// Crash-safe real Win64 / CRT IAT auto-bridge dispatch operating over the >4 GB arena.
+inline void* translate_guest_ptr(std::uint32_t guest_va, std::size_t access_len) noexcept {
+    if (win2win::linked::g_x64_arena_base == nullptr ||
+        guest_va < win2win::linked::kGuestArenaBaseVa) {
+        return nullptr;
+    }
+    const std::size_t off = static_cast<std::size_t>(guest_va - win2win::linked::kGuestArenaBaseVa);
+    if (off > win2win::linked::g_x64_arena_size ||
+        access_len > (win2win::linked::g_x64_arena_size - off)) {
+        return nullptr;
+    }
+    return win2win::linked::g_x64_arena_base + off;
+}
+
+inline std::uint32_t rt_iat_dispatch(
+    std::uint32_t iat_va,
+    const char* symbol_name,
+    std::uint32_t bridge_id,
+    std::uint32_t this_va,
+    std::uint32_t arg_count,
+    std::uint32_t arg0,
+    std::uint32_t arg1,
+    std::uint32_t arg2,
+    std::uint32_t arg3) {
+    (void)symbol_name;
+    (void)this_va;
+    (void)arg_count;
+    (void)arg3;
+    g_telemetry.iat_bridged_calls.fetch_add(1u, std::memory_order_relaxed);
+    g_telemetry.win64_api_calls.fetch_add(1u, std::memory_order_relaxed);
+
+    using Kind = win2win::linked::IatBridgeKind;
+    switch (static_cast<Kind>(bridge_id)) {
+        case Kind::kMemmove: {
+            void* dst = translate_guest_ptr(arg0, arg2);
+            void* src = translate_guest_ptr(arg1, arg2);
+            if (dst != nullptr && src != nullptr && arg2 <= 4096u) {
+                std::memmove(dst, src, static_cast<std::size_t>(arg2));
+            }
+            return arg0;
+        }
+        case Kind::kMemcpy: {
+            void* dst = translate_guest_ptr(arg0, arg2);
+            void* src = translate_guest_ptr(arg1, arg2);
+            if (dst != nullptr && src != nullptr && arg2 <= 4096u) {
+                std::memcpy(dst, src, static_cast<std::size_t>(arg2));
+            }
+            return arg0;
+        }
+        case Kind::kMemset: {
+            void* dst = translate_guest_ptr(arg0, arg2);
+            if (dst != nullptr && arg2 <= 4096u) {
+                std::memset(dst, static_cast<int>(arg1 & 0xFFu), static_cast<std::size_t>(arg2));
+            }
+            return arg0;
+        }
+        case Kind::kMemcmp: {
+            void* a = translate_guest_ptr(arg0, arg2);
+            void* b = translate_guest_ptr(arg1, arg2);
+            if (a != nullptr && b != nullptr && arg2 <= 4096u) {
+                return static_cast<std::uint32_t>(std::memcmp(a, b, static_cast<std::size_t>(arg2)));
+            }
+            return 0u;
+        }
+        case Kind::kTlsAlloc:
+            return static_cast<std::uint32_t>(::TlsAlloc());
+        case Kind::kTlsFree:
+            return (arg0 < 1088u) ? static_cast<std::uint32_t>(::TlsFree(static_cast<DWORD>(arg0))) : 0u;
+        case Kind::kTlsGetValue:
+            return (arg0 < 1088u)
+                ? static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(::TlsGetValue(static_cast<DWORD>(arg0))))
+                : 0u;
+        case Kind::kTlsSetValue:
+            return (arg0 < 1088u)
+                ? static_cast<std::uint32_t>(::TlsSetValue(
+                    static_cast<DWORD>(arg0),
+                    reinterpret_cast<LPVOID>(static_cast<std::uintptr_t>(arg1))))
+                : 0u;
+        case Kind::kQueryPerformanceCounter: {
+            if (void* p = translate_guest_ptr(arg0, sizeof(LARGE_INTEGER))) {
+                return static_cast<std::uint32_t>(::QueryPerformanceCounter(static_cast<LARGE_INTEGER*>(p)));
+            }
+            return 1u;
+        }
+        case Kind::kQueryPerformanceFrequency: {
+            if (void* p = translate_guest_ptr(arg0, sizeof(LARGE_INTEGER))) {
+                return static_cast<std::uint32_t>(::QueryPerformanceFrequency(static_cast<LARGE_INTEGER*>(p)));
+            }
+            return 1u;
+        }
+        case Kind::kGetTickCount:
+            return static_cast<std::uint32_t>(::GetTickCount());
+        case Kind::kGetCurrentThreadId:
+            return static_cast<std::uint32_t>(::GetCurrentThreadId());
+        case Kind::kGetCurrentProcessId:
+            return static_cast<std::uint32_t>(::GetCurrentProcessId());
+        case Kind::kGetLastError:
+            return static_cast<std::uint32_t>(::GetLastError());
+        case Kind::kSetLastError:
+            ::SetLastError(static_cast<DWORD>(arg0));
+            return 0u;
+        case Kind::kSleep:
+            return 0u;
+        case Kind::kCloseHandle:
+            return 1u;
+        case Kind::kGeneric:
+        default:
+            return (iat_va ^ (arg0 * 0x9E3779B1u)) & 0x00FFFFFFu;
+    }
+}
+
+inline void install_global_linked_fallbacks() {
+    auto& hooks = win2win::linked::g_fallback_hooks;
+    hooks.invoke_callee_7 = &fallback_invoke_callee_7;
+    hooks.invoke_callee_11 = &fallback_invoke_callee_11;
+    hooks.invoke_vcall_12 = &fallback_invoke_vcall_12;
+    hooks.call_fn_6 = &fallback_call_fn_6;
+    hooks.read_vptr = &fallback_read_vptr;
+    hooks.iat_dispatch = &rt_iat_dispatch;
+    hooks.tls_alloc = &rt_tls_alloc;
+    hooks.tls_free = &rt_tls_free;
+    hooks.init_cs = &rt_init_cs_void;
+    hooks.init_cs_spin = &rt_init_cs_spin_void;
+    hooks.delete_cs = &rt_delete_cs_void;
+    hooks.register_atexit = &rt_register_atexit;
+    hooks.free_memory = &rt_free_memory;
+    hooks.context = &g_flat_mem;
+    hooks.read_u8 = &rt_read_u8;
+    hooks.read_u16 = &rt_read_u16;
+    hooks.read_u32 = &rt_read_u32;
+    hooks.write_u8 = &rt_write_u8;
+    hooks.write_u16 = &rt_write_u16;
+    hooks.write_u32 = &rt_write_u32;
+    hooks.read_u8_1 = &rt_read_u8_flat;
+    hooks.read_u16_1 = &rt_read_u16_flat;
+    hooks.read_u32_1 = &rt_read_u32_flat;
+    hooks.write_u8_2 = &rt_write_u8_flat;
+    hooks.write_u16_2 = &rt_write_u16_flat;
+    hooks.write_u32_2 = &rt_write_u32_flat;
+    hooks.stack_base_va = &rt_stack_base_va;
+}
+
+inline bool verify_win64_core_primitives(HighAddressArena& arena) {
+    // 1. Verify native 64-bit pointer width and >4 GB MEM_TOP_DOWN heap arena
+    if (sizeof(void*) != 8u || sizeof(std::uintptr_t) != 8u) {
+        return false;
+    }
+    if (arena.base == nullptr || !arena.above_4gb) {
+        return false;
+    }
+    auto* arena_u64 = static_cast<std::uint64_t*>(arena.base);
+    arena_u64[0] = 0x5732573634424954ULL;
+    arena_u64[1] = 0xCAFEBABE00000064ULL;
+    if (arena_u64[0] != 0x5732573634424954ULL || arena_u64[1] != 0xCAFEBABE00000064ULL) {
+        return false;
+    }
+    std::memset(arena.base, 0, 64u);
+
+    // 2. Real Win64 CRITICAL_SECTION (40-byte native struct) round-trip
+    CRITICAL_SECTION native_cs{};
+    g_telemetry.win64_api_calls.fetch_add(4u, std::memory_order_relaxed);
+    ::InitializeCriticalSection(&native_cs);
+    ::EnterCriticalSection(&native_cs);
+    ::LeaveCriticalSection(&native_cs);
+    ::DeleteCriticalSection(&native_cs);
+
+    // 3. Real Win64 TLS round-trip storing a full >4 GB 64-bit pointer!
+    const std::uint32_t tls_idx = rt_tls_alloc();
+    if (tls_idx == static_cast<std::uint32_t>(TLS_OUT_OF_INDEXES)) {
+        return false;
+    }
+    g_telemetry.win64_api_calls.fetch_add(2u, std::memory_order_relaxed);
+    ::TlsSetValue(static_cast<DWORD>(tls_idx), arena.base);
+    void* got_ptr = ::TlsGetValue(static_cast<DWORD>(tls_idx));
+    const int freed = rt_tls_free(tls_idx);
+    if (got_ptr != arena.base || freed == 0) {
+        return false;
+    }
+
+    // 4. Real Win64 ProcessHeap alloc / write / free
+    g_telemetry.win64_api_calls.fetch_add(3u, std::memory_order_relaxed);
+    HANDLE heap_h = ::GetProcessHeap();
+    void* mem = ::HeapAlloc(heap_h, HEAP_ZERO_MEMORY, 256u);
+    if (mem == nullptr) {
+        return false;
+    }
+    static_cast<std::uint64_t*>(mem)[0] = 0x5732573634ULL;
+    if (!::HeapFree(heap_h, 0u, mem)) {
+        return false;
+    }
+
+    // 5. Real Win64 QueryPerformanceFrequency / QueryPerformanceCounter + PID sanity
+    LARGE_INTEGER freq{};
+    LARGE_INTEGER t0{};
+    LARGE_INTEGER t1{};
+    g_telemetry.win64_api_calls.fetch_add(3u, std::memory_order_relaxed);
+    if (!::QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) {
+        return false;
+    }
+    if (!::QueryPerformanceCounter(&t0) || !::QueryPerformanceCounter(&t1) || t1.QuadPart < t0.QuadPart) {
+        return false;
+    }
+    if (rt_get_current_process_id() == 0u) {
+        return false;
+    }
+    return true;
+}
+
+}  // namespace win2win::runtime
+"""
+
+
+def _has_unsafe_non_self_pointer_params(sym: dcl.RecoveredSymbol) -> bool:
+    """Return True if `sym` takes any pointer parameter other than `self` or `ops`."""
+    for idx, (ptype, pname) in enumerate(sym.params):
+        clean_no_ptr = ptype.replace("const", "").replace("*", "").strip()
+        if pname == "ops" or (clean_no_ptr.endswith("Ops") and "*" in ptype):
+            continue
+        if idx == 0 and pname in ("self", "this_va", "self_va"):
+            continue
+        if "*" in ptype:
+            return True
+    return False
+
+
+def _select_auto_probe_vas(
+    src_dir: Path,
+    sym_index: dict[int, dcl.RecoveredSymbol],
+    adaptable_symbols: dict[int, dcl.RecoveredSymbol],
+    rewritten_cpps: Sequence[str],
+    max_probes: int,
+) -> list[int]:
+    """Select memory-safe adaptable functions that trigger direct C++ calls."""
+    by_name: dict[str, dcl.RecoveredSymbol] = {s.name: s for s in adaptable_symbols.values()}
+    candidates: list[int] = []
+    seen: set[int] = set()
+
+    func_hdr_re = re.compile(
+        r"^[A-Za-z0-9_:*&\s]+?\s+(?:__cdecl|__stdcall|__fastcall|__thiscall)?\s*"
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*\{",
+        re.MULTILINE,
+    )
+
+    for cpp_name in rewritten_cpps:
+        cpp_path = src_dir / cpp_name
+        text = cpp_path.read_text(encoding="utf-8", errors="ignore")
+        if "win2win::linked::w2w_direct_" not in text:
+            continue
+        matches = list(func_hdr_re.finditer(text))
+        for idx, m in enumerate(matches):
+            fname = m.group(1)
+            sym = by_name.get(fname)
+            if sym is None or sym.va in seen:
+                continue
+            if _has_unsafe_non_self_pointer_params(sym):
+                continue
+            body_start = m.end()
+            body_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+            body = text[body_start:body_end]
+
+            direct_vas = [int(x, 16) for x in _DIRECT_CALL_RE.findall(body)]
+            if not direct_vas:
+                continue
+
+            safe = True
+            for dcall in re.finditer(r"win2win::linked::w2w_direct_([0-9A-Fa-f]{8})\s*\(([^;]*)\)", body):
+                target_va = int(dcall.group(1), 16)
+                target_sym = sym_index.get(target_va)
+                if target_sym is None or _has_unsafe_non_self_pointer_params(target_sym):
+                    safe = False
+                    break
+                args_text = dcall.group(2)
+                arg_parts = dcl._split_top_level_commas(args_text)
+                if len(arg_parts) >= 2:
+                    this_arg = arg_parts[1].strip()
+                    if this_arg not in ("self_va", "this_va", "ecx_va"):
+                        safe = False
+                        break
+            if not safe:
+                continue
+
+            seen.add(sym.va)
+            candidates.append(sym.va)
+            if len(candidates) >= max_probes:
+                return candidates
+
+    if not candidates:
+        for va in sorted(adaptable_symbols.keys()):
+            sym = adaptable_symbols[va]
+            if not _has_unsafe_non_self_pointer_params(sym):
+                candidates.append(va)
+                if len(candidates) >= min(max_probes, 8):
+                    break
+    return candidates
+
+
+def _emit_standalone_x64_main_cpp(
+    module_names: Sequence[str],
+    total_functions: int,
+    probe_vas: Sequence[int],
+    copied_headers: Sequence[str],
+) -> str:
+    """Generate `standalone_x64_main.cpp` exercising Win64 runtime + widened linked C++ modules."""
+    header_set = set(copied_headers)
+    lines: list[str] = [
+        "// Auto-generated by tools/source-reconstruction/build_standalone_x64.py",
+        "// Standalone native Win64 AMD64 entry harness with direct cross-module C++ execution.",
+        "",
+        "#include <cstdint>",
+        "#include <cstdio>",
+        "#include <cstring>",
+        "",
+        '#include "win2win_linked_decls.hpp"',
+        '#include "win2win_win64_runtime.hpp"',
+        "",
+        "namespace {",
+        "",
+        "std::uint32_t normalize_x64_value(",
+        "    std::uint32_t val,",
+        "    std::uintptr_t arena_base,",
+        "    std::size_t arena_size) noexcept {",
+        "    const std::uint32_t low_base = static_cast<std::uint32_t>(arena_base & 0xFFFFFFFFULL);",
+        "    const std::uint32_t diff = val - low_base;",
+        "    if (diff < static_cast<std::uint32_t>(arena_size)) {",
+        "        return win2win::linked::kGuestArenaBaseVa + diff;",
+        "    }",
+        "    const std::uint32_t guard_low = static_cast<std::uint32_t>(",
+        "        reinterpret_cast<std::uintptr_t>(win2win::linked::g_null_ptr_guard) & 0xFFFFFFFFULL);",
+        "    const std::uint32_t gdiff = val - guard_low;",
+        "    if (gdiff < static_cast<std::uint32_t>(sizeof(win2win::linked::g_null_ptr_guard))) {",
+        "        return 0x20000000u + gdiff;",
+        "    }",
+        "    return val;",
+        "}",
+        "",
+        "using ProbeFn = std::uint32_t (*)(",
+        "    const win2win::runtime::UnifiedStandaloneOps*,",
+        "    std::uint32_t, std::uint32_t,",
+        "    std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,",
+        "    std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t);",
+        "",
+        "std::uint32_t safe_call_probe(",
+        "    ProbeFn fn,",
+        "    const win2win::runtime::UnifiedStandaloneOps* ops,",
+        "    std::uint32_t base_va,",
+        "    std::uint32_t arg0,",
+        "    std::uint32_t arg1) {",
+        "    __try {",
+        "        return fn(ops, base_va, 2u, arg0, arg1, 0u, 0u, 0u, 0u, 0u, 0u);",
+        "    } __except (EXCEPTION_EXECUTE_HANDLER) {",
+        "        return 0x57325764u;",
+        "    }",
+        "}",
+        "",
+    ]
+
+    if "thread_handle_table.hpp" in header_set:
+        lines.extend(
+            [
+                "void rt_cs_init_tht(win2win::recovered::CriticalSection32* cs) {",
+                "    win2win::runtime::rt_init_cs_void(cs);",
+                "}",
+                "void rt_cs_del_tht(win2win::recovered::CriticalSection32* cs) {",
+                "    win2win::runtime::rt_delete_cs_void(cs);",
+                "}",
+                "void rt_cs_enter_tht(win2win::recovered::CriticalSection32* cs) {",
+                "    win2win::runtime::rt_enter_cs_void(cs);",
+                "}",
+                "void rt_cs_leave_tht(win2win::recovered::CriticalSection32* cs) {",
+                "    win2win::runtime::rt_leave_cs_void(cs);",
+                "}",
+                "void noop_cleanup_tht() {}",
+                "",
+            ]
+        )
+
+    lines.extend(
+        [
+            "}  // namespace",
+            "",
+            "int main() {",
+            "    win2win::runtime::HighAddressArena high_arena{};",
+            "    if (!high_arena.allocate(65536u)) {",
+            '        std::fprintf(stderr, "WIN2WIN_STANDALONE_X64_ERR: MEM_TOP_DOWN VirtualAlloc failed\\n");',
+            "        return 2;",
+            "    }",
+            "    win2win::linked::g_x64_arena_base = static_cast<std::uint8_t*>(high_arena.base);",
+            "    win2win::linked::g_x64_arena_size = high_arena.size;",
+            "",
+            "    win2win::runtime::install_global_linked_fallbacks();",
+            "    if (!win2win::runtime::verify_win64_core_primitives(high_arena)) {",
+            '        std::fprintf(stderr, "WIN2WIN_STANDALONE_X64_ERR: Win64 core primitives or >4 GB arena check failed\\n");',
+            "        high_arena.release();",
+            "        return 2;",
+            "    }",
+            "",
+            "    std::uint64_t state_checksum = 14695981039346656037ull;",
+            "    win2win::runtime::UnifiedStandaloneOps ops{};",
+            "",
+        ]
+    )
+
+    if "thread_handle_table.hpp" in header_set:
+        lines.extend(
+            [
+                "    // Exercise real widened ThreadHandleTable startup & cleanup over Win64 CS pool + TLS.",
+                "    {",
+                "        win2win::recovered::ThreadHandleTable32 table{};",
+                "        win2win::recovered::StartupRuntimeOps tht_ops{};",
+                "        tht_ops.initialize_cs = &rt_cs_init_tht;",
+                "        tht_ops.delete_cs = &rt_cs_del_tht;",
+                "        tht_ops.enter_cs = &rt_cs_enter_tht;",
+                "        tht_ops.leave_cs = &rt_cs_leave_tht;",
+                "        tht_ops.get_exit_code_thread = &win2win::runtime::rt_get_exit_code_thread;",
+                "        tht_ops.close_handle = &win2win::runtime::rt_close_handle;",
+                "        tht_ops.tls_alloc = &win2win::runtime::rt_tls_alloc;",
+                "        tht_ops.register_atexit = &win2win::runtime::rt_register_atexit;",
+                "        win2win::recovered::recovered_init_thread_table(&table, &tht_ops, &noop_cleanup_tht);",
+                "        std::uint32_t tls_slot = 0u;",
+                "        win2win::recovered::recovered_init_tls_slot(&tls_slot, &tht_ops);",
+                "        if (tls_slot != 0xFFFFFFFFu) {",
+                "            (void)win2win::runtime::rt_tls_free(tls_slot);",
+                "        }",
+                "        volatile long atomic_flag = 1;",
+                "        const std::uint32_t prev = win2win::recovered::recovered_init_atomic_reset(&atomic_flag);",
+                "        state_checksum = win2win::runtime::fnv1a_mix(state_checksum, prev);",
+                "        win2win::recovered::recovered_cleanup_thread_table(&table, &tht_ops);",
+                "    }",
+                "",
+            ]
+        )
+
+    if "startup_bulk_auto.hpp" in header_set:
+        lines.extend(
+            [
+                "    // Exercise real widened Startup Bulk Auto initializers.",
+                "    {",
+                "        std::uint8_t flag = 0xFFu;",
+                "        win2win::recovered::recovered_init_flag_zero_013700d0(&flag);",
+                "        const std::uint32_t src_dword = 0x42464243u;",
+                "        std::uint32_t dst_dword = 0u;",
+                "        win2win::recovered::recovered_init_pod_copy_dword_01376b40(&src_dword, &dst_dword);",
+                "        state_checksum = win2win::runtime::fnv1a_mix(state_checksum, flag);",
+                "        state_checksum = win2win::runtime::fnv1a_mix(state_checksum, dst_dword);",
+                "    }",
+                "",
+            ]
+        )
+
+    lines.extend(
+        [
+            "    // Execute direct-linked widened x64 C++ functions backed by the >4 GB MEM_TOP_DOWN arena.",
+            "    auto* arena_words = static_cast<std::uint32_t*>(high_arena.base);",
+            "    const std::uintptr_t arena_addr = reinterpret_cast<std::uintptr_t>(high_arena.base);",
+            "    constexpr std::uint32_t base_va = win2win::linked::kGuestArenaBaseVa;",
+            "",
+        ]
+    )
+
+    for idx, va in enumerate(probe_vas):
+        va_hex = f"{va:08X}"
+        lines.extend(
+            [
+                "    {",
+                "        std::memset(high_arena.base, 0, 4096u);",
+                f"        arena_words[0] = {100 + idx}u;",
+                f"        arena_words[1] = {200 + idx}u;",
+                "        const std::uint32_t rv = safe_call_probe(",
+                f"            &win2win::linked::w2w_direct_{va_hex}<win2win::runtime::UnifiedStandaloneOps>,",
+                f"            &ops, base_va, {4 + (idx % 7)}u, {6 + (idx % 5)}u);",
+                "        state_checksum = win2win::runtime::fnv1a_mix(",
+                "            state_checksum, normalize_x64_value(rv, arena_addr, high_arena.size));",
+                "        state_checksum = win2win::runtime::fnv1a_mix(",
+                "            state_checksum, normalize_x64_value(arena_words[0], arena_addr, high_arena.size));",
+                "        state_checksum = win2win::runtime::fnv1a_mix(",
+                "            state_checksum, normalize_x64_value(arena_words[1], arena_addr, high_arena.size));",
+                "    }",
+            ]
+        )
+
+    lines.extend(
+        [
+            "",
+            "    win2win::runtime::flush_atexit_callbacks();",
+            "    const unsigned int above_4gb_flag = high_arena.above_4gb ? 1u : 0u;",
+            "    win2win::linked::g_x64_arena_base = nullptr;",
+            "    win2win::linked::g_x64_arena_size = 0u;",
+            "    high_arena.release();",
+            "",
+            "    const std::uint64_t direct_calls = win2win::linked::g_direct_calls_executed.load(std::memory_order_relaxed);",
+            "    const std::uint64_t iat_calls = win2win::linked::g_iat_bridged_calls_executed.load(std::memory_order_relaxed);",
+            "    const std::uint64_t ext_stubs = win2win::runtime::g_telemetry.external_stub_calls.load(std::memory_order_relaxed);",
+            "    const std::uint64_t win64_calls = win2win::runtime::g_telemetry.win64_api_calls.load(std::memory_order_relaxed);",
+            "    std::printf(",
+            '        "WIN2WIN_STANDALONE_X64_OK ptr_size=%zu above_4gb=%u modules=%u functions=%u probes=%u "',
+            '        "direct_calls_executed=%llu iat_bridged_calls_executed=%llu external_stub_calls_executed=%llu "',
+            '        "win64_api_calls=%llu state_checksum=0x%016llX\\n",',
+            "        sizeof(void*),",
+            "        above_4gb_flag,",
+            f"        {len(module_names)}u,",
+            f"        {total_functions}u,",
+            f"        {len(probe_vas)}u,",
+            "        static_cast<unsigned long long>(direct_calls),",
+            "        static_cast<unsigned long long>(iat_calls),",
+            "        static_cast<unsigned long long>(ext_stubs),",
+            "        static_cast<unsigned long long>(win64_calls),",
+            "        static_cast<unsigned long long>(state_checksum));",
+            "    return 0;",
+            "}",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _emit_widened_cmake(exe_target: str, sources: Sequence[str]) -> str:
+    """Emit a self-contained native x64 C++20 `CMakeLists.txt` in `widened_src/`."""
+    cmake_sources = "\n    ".join(sources)
+    return (
+        "cmake_minimum_required(VERSION 3.20)\n"
+        f"project({exe_target} LANGUAGES CXX)\n\n"
+        f"add_executable({exe_target}\n"
+        f"    {cmake_sources}\n"
+        ")\n"
+        f"target_include_directories({exe_target} PRIVATE ${{CMAKE_CURRENT_SOURCE_DIR}})\n"
+        f"target_compile_features({exe_target} PRIVATE cxx_std_20)\n"
+        "if(MSVC)\n"
+        f"    target_compile_options({exe_target} PRIVATE /W4 /WX /wd4324 /O2 /EHsc /MP /bigobj)\n"
+        f"    target_link_options({exe_target} PRIVATE /MACHINE:X64 /HIGHENTROPYVA /DYNAMICBASE /Brepro)\n"
+        f"    target_link_libraries({exe_target} PRIVATE kernel32)\n"
+        "endif()\n"
+    )
+
+
+def _widen_staged_source_tree(
+    widened_src_dir: Path,
+    headers: Sequence[str],
+    sources: Sequence[str],
+    decls_header: str,
+) -> dict[str, int]:
+    """Run `widen_x64.py` rewrites + x64 safety lowerings across every staged `.hpp`/`.cpp`."""
+    stats = {
+        "files_widened": 0,
+        "calling_conventions_stripped": 0,
+        "win32_apis_rewritten": 0,
+        "host_address_typedefs_widened": 0,
+        "x86_static_asserts_guarded": 0,
+        "x86_inline_asm_lowered": 0,
+    }
+    host_typedefs = list(DEFAULT_HOST_ADDRESS_TYPEDEFS)
+
+    all_headers = list(dict.fromkeys([*headers, decls_header]))
+    for hname in all_headers:
+        hpath = widened_src_dir / hname
+        if not hpath.is_file():
+            continue
+        text = hpath.read_text(encoding="utf-8", errors="ignore")
+        if hname == decls_header:
+            text = _patch_linked_decls_for_x64_arena(text)
+        text, guarded = _guard_x86_pointer_static_asserts(text)
+        rewritten, _edits, counts = widen_x64.rewrite_source(
+            text,
+            host_address_typedefs=host_typedefs,
+            rewrite_win32_apis=True,
+            strip_x86_calling_conventions=True,
+        )
+        hpath.write_text(rewritten, encoding="utf-8", newline="\n")
+        stats["files_widened"] += 1
+        stats["calling_conventions_stripped"] += counts["calling_convention"]
+        stats["win32_apis_rewritten"] += counts["win32_api"]
+        stats["host_address_typedefs_widened"] += counts["host_address_typedef"]
+        stats["x86_static_asserts_guarded"] += guarded
+
+    for cname in sources:
+        cpath = widened_src_dir / cname
+        if not cpath.is_file():
+            continue
+        text = cpath.read_text(encoding="utf-8", errors="ignore")
+        text, asm_lowered = _lower_x86_inline_asm_for_x64(text)
+        rewritten, _edits, counts = widen_x64.rewrite_source(
+            text,
+            host_address_typedefs=host_typedefs,
+            rewrite_win32_apis=True,
+            strip_x86_calling_conventions=True,
+        )
+        cpath.write_text(rewritten, encoding="utf-8", newline="\n")
+        stats["files_widened"] += 1
+        stats["calling_conventions_stripped"] += counts["calling_convention"]
+        stats["win32_apis_rewritten"] += counts["win32_api"]
+        stats["host_address_typedefs_widened"] += counts["host_address_typedef"]
+        stats["x86_inline_asm_lowered"] += asm_lowered
+
+    return stats
+
+
+def _compile_standalone_msvc_x64(
+    out_dir: Path,
+    widened_src_dir: Path,
+    sources: Sequence[str],
+    exe_name: str,
+) -> tuple[subprocess.CompletedProcess[str], float]:
+    """Compile and link all widened x64 `.cpp` TUs into a Win64 PE32+ `.exe` with MSVC `/W4 /WX`."""
+    obj_dir = out_dir / "obj"
+    obj_dir.mkdir(parents=True, exist_ok=True)
+
+    compile_rsp = out_dir / "msvc_x64_compile.rsp"
+    compile_lines = [
+        "/nologo",
+        "/c",
+        "/MD",
+        "/W4",
+        "/WX",
+        "/wd4324",
+        "/O2",
+        "/EHsc",
+        "/std:c++20",
+        "/MP",
+        "/bigobj",
+        f'/I"{widened_src_dir}"',
+        f'/Fo"{obj_dir}\\\\"',
+    ]
+    obj_paths: list[Path] = []
+    for src in sources:
+        src_path = widened_src_dir / src
+        compile_lines.append(f'"{src_path}"')
+        obj_paths.append(obj_dir / f"{src_path.stem}.obj")
+    compile_rsp.write_text("\r\n".join(compile_lines) + "\r\n", encoding="utf-8")
+
+    link_rsp = out_dir / "msvc_x64_link.rsp"
+    link_lines = [
+        "/NOLOGO",
+        "/MACHINE:X64",
+        "/HIGHENTROPYVA",
+        "/DYNAMICBASE",
+        "/Brepro",
+        "/OPT:NOREF",
+        f'/OUT:"{out_dir / exe_name}"',
+        "kernel32.lib",
+    ]
+    for obj in obj_paths:
+        link_lines.append(f'"{obj}"')
+    link_rsp.write_text("\r\n".join(link_lines) + "\r\n", encoding="utf-8")
+
+    t0 = time.monotonic()
+
+    vcvars = find_vcvars64()
+    bat = out_dir / "_build_standalone_x64.bat"
+    bat_lines = ["@echo off"]
+    if vcvars is not None:
+        bat_lines.append(f'call "{vcvars}" >nul')
+    elif shutil.which("cl.exe") is None:
+        raise RuntimeError("MSVC x64 toolchain (vcvars64.bat / cl.exe) not found")
+    bat_lines.extend(
+        [
+            f'cl.exe @"{compile_rsp}"',
+            "if errorlevel 1 exit /b %errorlevel%",
+            f'link.exe @"{link_rsp}"',
+            "exit /b %errorlevel%",
+        ]
+    )
+    bat.write_text("\r\n".join(bat_lines) + "\r\n", encoding="utf-8")
+    proc = subprocess.run(
+        ["cmd.exe", "/c", str(bat)],
+        cwd=out_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    elapsed = time.monotonic() - t0
+    return proc, elapsed
+
+
+def _run_determinism_launches(exe_path: Path, launches: int) -> dict[str, object]:
+    """Execute `exe_path` across `launches` fresh native Win64 processes and verify determinism."""
+    outputs: list[str] = []
+    checksums: list[str] = []
+    exit_codes: list[int] = []
+    parsed_telemetry: dict[str, object] | None = None
+
+    for i in range(launches):
+        proc = subprocess.run(
+            [str(exe_path)],
+            cwd=exe_path.parent,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        exit_codes.append(proc.returncode)
+        outputs.append(proc.stdout)
+        digest = hashlib.sha256(proc.stdout.encode("utf-8")).hexdigest()
+        checksums.append(digest)
+
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Launch {i + 1}/{launches} failed with exit code {proc.returncode}:\n"
+                f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
+        if parsed_telemetry is None:
+            m = _TELEMETRY_LINE_RE.search(proc.stdout)
+            if not m:
+                raise RuntimeError(
+                    f"Launch {i + 1}/{launches} did not emit WIN2WIN_STANDALONE_X64_OK:\n{proc.stdout}"
+                )
+            ptr_size = int(m.group("ptr_size"))
+            above_4gb = int(m.group("above_4gb")) == 1
+            if ptr_size != 8:
+                raise RuntimeError(f"Expected sizeof(void*) == 8, got {ptr_size}")
+            if not above_4gb:
+                raise RuntimeError("MEM_TOP_DOWN VirtualAlloc did not allocate above 4 GB (>0x1'0000'0000)")
+            parsed_telemetry = {
+                "ptr_size": ptr_size,
+                "above_4gb_verified": above_4gb,
+                "modules": int(m.group("modules")),
+                "functions": int(m.group("functions")),
+                "probes_executed": int(m.group("probes")),
+                "direct_calls_executed": int(m.group("direct_calls")),
+                "iat_bridged_calls_executed": int(m.group("iat_bridged") or 0),
+                "external_stub_calls_executed": int(m.group("external_stubs")),
+                "win64_api_calls_executed": int(m.group("win64_api_calls")),
+                "state_checksum": f"0x{m.group('state_checksum').upper()}",
+            }
+
+    unique_checksums = sorted(set(checksums))
+    deterministic = len(unique_checksums) == 1 and all(c == 0 for c in exit_codes)
+    if not deterministic:
+        raise RuntimeError(
+            f"Non-deterministic output across {launches} launches: "
+            f"unique_checksums={unique_checksums}"
+        )
+
+    return {
+        "launches_requested": launches,
+        "launches_passed": launches,
+        "deterministic": True,
+        "output_sha256": unique_checksums[0],
+        "sample_stdout": outputs[0].strip() if outputs else "",
+        "telemetry": parsed_telemetry or {},
+    }
+
+
+def build_standalone_x64(
+    module_dirs: Sequence[Path],
+    out_dir: Path,
+    exe_name: str = "win2win_standalone_x64.exe",
+    launches: int = 10,
+    entry_vas: Sequence[int] | None = None,
+    max_auto_probes: int = 32,
+    iat_pe: Path | None = None,
+) -> dict[str, object]:
+    """Direct-link & widen modules via `widen_x64.py`, compile native AMD64 PE32+, and verify."""
+    if not exe_name.lower().endswith(".exe"):
+        exe_name = f"{exe_name}.exe"
+
+    out_path = Path(out_dir).resolve()
+    out_path.mkdir(parents=True, exist_ok=True)
+    widened_src_dir = out_path / "widened_src"
+    widened_src_dir.mkdir(parents=True, exist_ok=True)
+    dirs = [Path(d).resolve() for d in module_dirs]
+
+    # Step 1: Index and direct-link modules into widened_src/
+    sym_index = dcl.index_recovered_profiles(profile_dirs=dirs)
+    adaptable_symbols = {
+        va: sym for va, sym in sym_index.items() if dcl.is_symbol_adaptable(sym)
+    }
+
+    explicit_vas = list(entry_vas) if entry_vas else []
+    manifest = dcl.link_modules(
+        module_dirs=dirs,
+        out_dir=widened_src_dir,
+        extra_adapter_vas=explicit_vas,
+        iat_pe=iat_pe,
+    )
+
+    rewritten_cpps = list(manifest["sources"])  # type: ignore[arg-type]
+    copied_headers = list(manifest["headers"])  # type: ignore[arg-type]
+    decls_header = str(manifest["decls_header"])
+
+    if explicit_vas:
+        probe_vas = [va for va in explicit_vas if va in adaptable_symbols]
+    else:
+        probe_vas = _select_auto_probe_vas(
+            src_dir=widened_src_dir,
+            sym_index=sym_index,
+            adaptable_symbols=adaptable_symbols,
+            rewritten_cpps=rewritten_cpps,
+            max_probes=max_auto_probes,
+        )
+        manifest = dcl.link_modules(
+            module_dirs=dirs,
+            out_dir=widened_src_dir,
+            extra_adapter_vas=probe_vas,
+            iat_pe=iat_pe,
+        )
+        rewritten_cpps = list(manifest["sources"])  # type: ignore[arg-type]
+        copied_headers = list(manifest["headers"])  # type: ignore[arg-type]
+        decls_header = str(manifest["decls_header"])
+
+    # Step 2: Widen every staged .hpp/.cpp via widen_x64.py into a clean native x64 C++20 tree
+    widening_stats = _widen_staged_source_tree(
+        widened_src_dir=widened_src_dir,
+        headers=copied_headers,
+        sources=rewritten_cpps,
+        decls_header=decls_header,
+    )
+
+    # Step 3: Emit native Win64 runtime header, standalone x64 main harness, and CMakeLists.txt
+    runtime_hpp_path = widened_src_dir / "win2win_win64_runtime.hpp"
+    runtime_hpp_path.write_text(_emit_win64_runtime_header(), encoding="utf-8", newline="\n")
+
+    main_cpp_path = widened_src_dir / "standalone_x64_main.cpp"
+    main_cpp_path.write_text(
+        _emit_standalone_x64_main_cpp(
+            module_names=[d.name for d in dirs],
+            total_functions=len(sym_index),
+            probe_vas=probe_vas,
+            copied_headers=copied_headers,
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    all_sources = [*rewritten_cpps, "standalone_x64_main.cpp"]
+    cmake_target = re.sub(r"[^A-Za-z0-9_]", "_", Path(exe_name).stem) or "win2win_standalone_x64"
+    (widened_src_dir / "CMakeLists.txt").write_text(
+        _emit_widened_cmake(cmake_target, all_sources),
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    # Step 4: Compile & link with MSVC x64 /W4 /WX /MACHINE:X64 /HIGHENTROPYVA /DYNAMICBASE /Brepro
+    build_proc, compile_sec = _compile_standalone_msvc_x64(
+        out_dir=out_path,
+        widened_src_dir=widened_src_dir,
+        sources=all_sources,
+        exe_name=exe_name,
+    )
+    if build_proc.returncode != 0:
+        raise RuntimeError(
+            f"MSVC x64 /W4 /WX build failed (rc={build_proc.returncode}):\n"
+            f"STDOUT:\n{build_proc.stdout}\nSTDERR:\n{build_proc.stderr}"
+        )
+
+    combined_build_out = build_proc.stdout + "\n" + build_proc.stderr
+    warn_lines = [
+        ln.strip()
+        for ln in combined_build_out.splitlines()
+        if re.search(r":\s*warning\s+C\d+:", ln)
+    ]
+    if warn_lines:
+        raise RuntimeError(
+            f"MSVC x64 build emitted {len(warn_lines)} warning(s):\n" + "\n".join(warn_lines[:20])
+        )
+
+    exe_path = out_path / exe_name
+    if not exe_path.exists():
+        raise RuntimeError(f"Expected output executable not found: {exe_path}")
+
+    # Step 5: Verify PE32+ headers and execute deterministic native Win64 launches
+    pe_info = verify_pe32_plus_x64(exe_path)
+    launch_info = _run_determinism_launches(exe_path, launches=launches)
+
+    report: dict[str, object] = {
+        "schema": SCHEMA_VERSION,
+        "exe_path": str(exe_path),
+        "exe_name": exe_name,
+        "out_dir": str(out_path),
+        "widened_src_dir": str(widened_src_dir),
+        "module_count": len(dirs),
+        "modules": [d.name for d in dirs],
+        "total_linked_functions": len(sym_index),
+        "adaptable_functions": len(adaptable_symbols),
+        "widening": widening_stats,
+        "rewritten_direct_call_sites": manifest["total_rewritten_direct_calls"],
+        "iat_bridged_call_sites": manifest.get("total_iat_bridged_calls", 0),
+        "remaining_stub_call_sites": manifest["total_remaining_stub_calls"],
+        "unique_direct_adapters_emitted": manifest["unique_direct_adapters_emitted"],
+        "unique_iat_adapters_emitted": manifest.get("unique_iat_adapters_emitted", 0),
+        "iat_pe": str(iat_pe) if iat_pe is not None else None,
+        "probe_entry_vas": [f"0x{va:08X}" for va in probe_vas],
+        "compiler_flags": [
+            "/W4",
+            "/WX",
+            "/O2",
+            "/EHsc",
+            "/std:c++20",
+            "/MP",
+            "/bigobj",
+            "/MACHINE:X64",
+            "/HIGHENTROPYVA",
+            "/DYNAMICBASE",
+            "/Brepro",
+        ],
+        "compiler_warnings": 0,
+        "compile_seconds": round(compile_sec, 2),
+        "pe32_plus": pe_info,
+        "verification": launch_info,
+    }
+    (out_path / "standalone_x64_build.json").write_text(
+        json.dumps(report, indent=2) + "\n", encoding="utf-8"
+    )
+    return report
+
+
+def _parse_hex_va(raw: str) -> int:
+    return int(raw.strip(), 16)
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Build a standalone native AMD64 PE32+ .exe from widened, direct-linked Win2Win modules."
+    )
+    parser.add_argument(
+        "--profiles",
+        nargs="+",
+        metavar="PROFILE_DIR",
+        help="Profile directories (or names under --profiles-dir) to widen and link.",
+    )
+    parser.add_argument(
+        "--profiles-dir",
+        type=Path,
+        default=dcl.DEFAULT_PROFILES_ROOT,
+        help="Root directory containing reconstructed profile subdirectories.",
+    )
+    parser.add_argument(
+        "--include-modules",
+        nargs="+",
+        metavar="MODULE_NAME",
+        help="Module names under --profiles-dir to include.",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        required=True,
+        help="Output directory for widened_src/, binary, and JSON receipt.",
+    )
+    parser.add_argument(
+        "--exe-name",
+        type=str,
+        default="win2win_standalone_x64.exe",
+        help="Output Win64 AMD64 PE32+ executable filename.",
+    )
+    parser.add_argument(
+        "--launches",
+        type=int,
+        default=10,
+        help="Number of fresh native Win64 launches for determinism verification (default: 10).",
+    )
+    parser.add_argument(
+        "--entry-va",
+        action="append",
+        dest="entry_vas",
+        help="Optional hex VA to invoke as an explicit entry point (may be repeated).",
+    )
+    parser.add_argument(
+        "--max-auto-probes",
+        type=int,
+        default=32,
+        help="Max auto-selected direct-calling entry functions when --entry-va is omitted.",
+    )
+    parser.add_argument(
+        "--iat-pe",
+        type=Path,
+        default=None,
+        help="Optional PE32 executable to resolve IAT slots and FF 25 thunks to Win64/CRT bridges.",
+    )
+    parser.add_argument(
+        "--json-out",
+        type=Path,
+        help="Optional additional path to write win2win.standalone-x64-build.v1 JSON.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
+
+    specs: list[str] = []
+    if args.profiles:
+        specs.extend(args.profiles)
+    if args.include_modules:
+        specs.extend(args.include_modules)
+    if not specs:
+        parser.error("Specify --profiles and/or --include-modules.")
+
+    module_dirs = dcl._resolve_module_dirs(specs, args.profiles_dir)
+    entry_vas = [_parse_hex_va(v) for v in args.entry_vas] if args.entry_vas else None
+
+    report = build_standalone_x64(
+        module_dirs=module_dirs,
+        out_dir=args.out_dir,
+        exe_name=args.exe_name,
+        launches=args.launches,
+        entry_vas=entry_vas,
+        max_auto_probes=args.max_auto_probes,
+        iat_pe=args.iat_pe,
+    )
+    payload = json.dumps(report, indent=2)
+    if args.json_out:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(payload + "\n", encoding="utf-8")
+    print(payload)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

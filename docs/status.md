@@ -23,7 +23,7 @@ See [`GOALS.md`](../GOALS.md) for the formal two-phase mission, [`reconstruction
 | **Multi-core Bulk Lifters** | `bulk_init_recovery.py`, `bulk_rtti_recovery.py`, `bulk_leaf_recovery.py`, `bulk_callgraph_recovery.py` | Parallel `--workers` lifting across CRT initializers, MSVC RTTI vtables, pure leaves, and non-leaf call graphs. |
 | **General CFG Lifter** | `bulk_cfg_recovery.py` | `O(N)` basic-block general CFG lifter with Lengauer-Tarjan dominator-tree structuring (**97.2% `goto` reduction**). |
 | **Giant-Function Ghidra Bridge** | `ghidra_batch_giant.py`, `ghidra_scripts/ExportGiantDecomp.java` | Headless Ghidra 12.1.4 batch decompilation bridge for oversized/complex functions. |
-| **Post-Lift Raising & Linking** | `raise_cfg_to_typed_cpp.py`, `direct_call_linker.py`, `build_standalone_win32.py` | SSA-raising out of `CfgCpuState` into typed C++20 (**91.8%+** raised on `engine_bulk_cfg_0`); **72.69%** of 318k indirect harness calls resolved directly; standalone Win32 PE32 `.exe` linking. |
+| **Post-Lift Raising & Linking** | `raise_cfg_to_typed_cpp.py`, `direct_call_linker.py`, `build_standalone_win32.py` | SSA-raising out of `CfgCpuState` into typed C++20 (**15,615 / 15,975 (`97.75%`)** of `engine_bulk_cfg_0..31` raised, **`-52.04%` LOC**); **`82.99%`** combined direct + IAT/CRT linkability (**`265,778 / 320,251`** call sites); standalone Win32 PE32 `.exe` linking. |
 | **Program DB & Analysis** | `program_db.py`, `propagate_structs.py`, `cluster_templates.py` | SQLite whole-program DB with iterative Tarjan SCC + callee-signature propagation, cross-function struct field inference, and opcode-skeleton template clustering. |
 | **Declarative Verification** | `run_profile.py`, `reconstruction_runner.py`, `verify_profiles_parallel.py` | Unicorn dirty-page snapshot pooling (**up to 2.90x speedup**), deterministic MSVC Win32 builds, 10-launch parity checks, and `--auto-bisect` `O(k log N)` quarantine. |
 
@@ -31,9 +31,9 @@ See [`GOALS.md`](../GOALS.md) for the formal two-phase mission, [`reconstruction
 
 *(Materialized locally from a user-owned `BFBC2Game.exe`; not checked into public git.)*
 
-- **Verified Function Coverage:** **98,851 unique verified x86 functions (`100.5%` of the 98,358 pinned function index)** across **247** declarative profiles.
-- **Live Hybrid Detours:** **80,744** fail-closed hybrid hooks (`imports=['kernel32.dll']` only) and **56,754** simultaneous live detours inside `BFBC2Game.exe` (**0 crashes**, **0 fallbacks**).
-- **Standalone Win32 PE32 `.exe`:** `build_standalone_win32.py` directly links **27 real BFBC2 subsystems (5,498 functions)** into a **549 KB standalone Win32 PE32 `.exe`** passing **10/10 deterministic launches**.
+- **Verified Function Coverage:** **99,657 unique verified x86 functions (`101.3%` of the 98,358 pinned function index)** across **249** declarative local profiles (**0 overlaps**, **0 warnings**, **0 unknown width fields**).
+- **Live Hybrid Detours:** **97,613** unique verified fail-closed hybrid hooks (**`99.24%`**, `imports=['kernel32.dll']` only) and **69,593** simultaneous live detours inside `BFBC2Game.exe` (**0 crashes**, **0 fallbacks**).
+- **Standalone Win32 PE32 `.exe`:** `build_standalone_win32.py` directly links **140 real BFBC2 modules (51,990 functions)** into a **15.35 MiB standalone Win32 PE32 `.exe`** (`bfbc2_standalone_mega.exe`) passing **10/10 deterministic launches**.
 
 ---
 
@@ -41,11 +41,11 @@ See [`GOALS.md`](../GOALS.md) for the formal two-phase mission, [`reconstruction
 
 | Component | Tool | Verified State |
 |---|---|---|
-| **Width Classification & Dual-Arch Asserts** | `classify_widths.py` | Clang AST + dual-arch MSVC `static_assert`s (`_M_IX86` / `_M_X64`) + GPU/HLSL 16-byte `fixed_wire_struct` pinning. |
+| **Width Classification & Dual-Arch Asserts** | `classify_widths.py` | Clang AST + dual-arch MSVC `static_assert`s (`_M_IX86` / `_M_X64`) + GPU/HLSL 16-byte `fixed_wire_struct` pinning (**0 unknown width fields**). |
 | **Clang AST x64 Widener** | `widen_x64.py` | Automated pointer, calling-convention, and Win32 API widening; fail-closed on ambiguous narrowing or wire-struct widening. |
-| **Native AMD64 PE32+ Shield** | `verify_native_x64_profile.py` | **58-module** native AMD64 PE32+ verification shield passing 10/10 fresh native Win64 launches. |
-| **>4 GiB High-Address Torture** | `verify_high_addr_x64.py` | `MEM_TOP_DOWN` >4 GiB heap/pointer safety verification (`win2win.py high-addr`). |
-| **Autonomous Pipeline & Perf Gate** | `run_autonomous_pipeline.py`, `perf_regression_gate.py` | Unattended Win32→x64 pipeline (`win2win.py convert`) and automated hot-path speedup regression gating (`win2win.py perf`). |
+| **Native AMD64 PE32+ Shield** | `verify_native_x64_profile.py` | **103** verified native AMD64 PE32+ modules (**34,988** widened functions) passing **10/10** fresh native Win64 launches. |
+| **>4 GB High-Address Torture** | `verify_high_addr_x64.py` | **14** >4 GB `MEM_TOP_DOWN` subsystems verified with **0 truncations** (`win2win.py high-addr`). |
+| **Autonomous Pipeline & Perf Gate** | `run_autonomous_pipeline.py`, `perf_regression_gate.py` | Unattended Win32→x64 pipeline (`win2win.py convert`) and **8** real subsystems benchmarked at **`1.934x` geomean / `3.675x` weighted** native x64 speedup (**100% bit-exact parity**, `win2win.py perf`). |
 
 ---
 
@@ -55,7 +55,7 @@ See [`GOALS.md`](../GOALS.md) for the formal two-phase mission, [`reconstruction
 - **AV/EDR-Friendly Proxy Loader:** `tools/source-reconstruction/proxy_loader/` (`dinput8.dll` and `version.dll` drop-in proxies, `imports=['kernel32.dll']` only, zero `CreateRemoteThread`/`VirtualAllocEx`/`WriteProcessMemory`; documented in [`security-and-av.md`](security-and-av.md)).
 - **Numerical, Memory & Crash Diagnostics:** `fp_drift_detector.py` (`win2win.py fp-drift`), `verify_sanitizer_lane.py` (`win2win.py sanitize`), `pdb_and_minidump.py`, `generate_dashboard.py` (`win2win.py dashboard`), and `win2win_doctor.py` (`win2win.py doctor`).
 - **Game-Feel & Runtime Guards:** `frame_pacing_monitor.py`, `verify_timestep_stability.py`, and `audio_shader_guard.py`.
-- **Unified CLI (`win2win.py`):** 16 subcommands (`status`, `convert`, `bisect`, `doctor`, `dashboard`, `provenance`, `perf`, `fp-drift`, `sanitize`, `high-addr`, `enrich`, `replay`, `dll-convert`, `crt-package`, `boundaries`, `cleanroom`).
+- **Unified CLI (`win2win.py`):** 20 subcommands (`status`, `convert`, `bisect`, `doctor`, `dashboard`, `provenance`, `perf`, `fp-drift`, `sanitize`, `high-addr`, `enrich`, `replay`, `dll-convert`, `crt-package`, `boundaries`, `cleanroom`, `raise-cfg`, `link-direct`, `build-win32`, `build-x64`).
 
 ---
 

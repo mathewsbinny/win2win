@@ -59,6 +59,10 @@ python win2win.py status
 | `crt-package` | Package rebuilt x86/x64 binaries with static (`/MT`) or dynamic (`/MD`) MSVC CRT |
 | `boundaries` | Isolate online, middleware, and platform boundaries into clean C++ folders |
 | `cleanroom` | Audit clean-room compliance, export/materialize SHA-bound recipes, or back up private packs |
+| `raise-cfg` | SSA-raise CFG-recovered C++ profiles out of `CfgCpuState` into typed C++20 (`raise_cfg_to_typed_cpp.py`) |
+| `link-direct` | Audit and direct-link inter-module C++ calls and IAT/CRT thunks (`direct_call_linker.py`) |
+| `build-win32` | Build and verify a standalone Win32 PE32 x86 `.exe` from linked modules (`build_standalone_win32.py`) |
+| `build-x64` | Build and verify a standalone native AMD64 PE32+ `.exe` from widened modules (`build_standalone_x64.py`) |
 
 ---
 
@@ -66,11 +70,11 @@ python win2win.py status
 
 - **Phase 1 — Source Reconstruction & Standalone Win32 (`tools/source-reconstruction/`):**
   - **Multi-core Bulk Lifters:** `bulk_init_recovery.py`, `bulk_rtti_recovery.py`, `bulk_leaf_recovery.py`, `bulk_callgraph_recovery.py` (all with `--workers`), `O(N)` Basic-Block General CFG Lifter with Lengauer-Tarjan dominator-tree structuring (`bulk_cfg_recovery.py`, 97.2% goto reduction), and Headless Ghidra 12.1.4 Giant-Function Bridge (`ghidra_batch_giant.py` + `ghidra_scripts/ExportGiantDecomp.java`).
-  - **Post-Lift Raising & Direct Linking:** `raise_cfg_to_typed_cpp.py` (SSA-raising out of `CfgCpuState` into typed C++20, 91.8%+ raised on `engine_bulk_cfg_0`), `direct_call_linker.py` (72.69% of 318k indirect harness calls resolved directly), and `build_standalone_win32.py` (27 real BFBC2 subsystems / 5,498 functions directly linked into a 549 KB standalone Win32 PE32 `.exe`, 10/10 deterministic launches).
+  - **Post-Lift Raising & Direct Linking:** `raise_cfg_to_typed_cpp.py` (SSA-raising out of `CfgCpuState` into typed C++20: **15,615 / 15,975 (`97.75%`)** of `engine_bulk_cfg_0..31` raised, **`-52.04%` LOC**), `direct_call_linker.py` (**`82.99%`** combined direct + IAT/CRT linkability across **`265,778 / 320,251`** call sites), and `build_standalone_win32.py` (**140-module / 51,990-function** standalone Win32 PE32 `.exe`, `bfbc2_standalone_mega.exe`, **15.35 MiB**, 10/10 deterministic launches).
   - **Program DB & Parallel Verification:** `program_db.py` (SQLite + iterative Tarjan SCC + callee-signature propagation), `propagate_structs.py`, `cluster_templates.py` (opcode-skeleton hashing), `run_profile.py` (Unicorn dirty-page snapshot pooling, up to 2.90x speedup), and `verify_profiles_parallel.py` (`--auto-bisect` `O(k log N)` quarantine).
-  - **Local Private-Pack BFBC2 Milestone** *(materialized locally from user-owned `BFBC2Game.exe`, not checked into public git)*: **98,851 unique verified x86 functions (`100.5%` of the 98,358 pinned index)** across **247** profiles; **80,744** fail-closed hybrid hooks / **56,754** simultaneous live detours (`0` crashes, `0` fallbacks, `imports=['kernel32.dll']`).
+  - **Local Private-Pack BFBC2 Milestone** *(materialized locally from user-owned `BFBC2Game.exe`, not checked into public git)*: **99,657 unique verified x86 functions (`101.3%` of the 98,358 pinned index)** across **249** local profiles (`0` overlaps, `0` warnings, `0` unknown width fields); **97,613** unique verified fail-closed hybrid hooks (**`99.24%`**) / **69,593** simultaneous live detours (`0` crashes, `0` fallbacks, `imports=['kernel32.dll']`).
 - **Phase 2 — Automated Native x64 Widening & Parity:**
-  - `classify_widths.py` (Clang AST + dual-arch MSVC `static_assert`s + GPU/HLSL 16-byte `fixed_wire_struct` pinning), `widen_x64.py`, `verify_native_x64_profile.py` (58-module native AMD64 PE32+ shield), `verify_high_addr_x64.py` (`MEM_TOP_DOWN` >4 GiB torture), `run_autonomous_pipeline.py`, and `perf_regression_gate.py`.
+  - `classify_widths.py` (Clang AST + dual-arch MSVC `static_assert`s + GPU/HLSL 16-byte `fixed_wire_struct` pinning, `0` unknown width fields), `widen_x64.py`, `verify_native_x64_profile.py` (**103** verified native AMD64 PE32+ modules / **34,988** widened functions, 10/10 Win64 launches), `verify_high_addr_x64.py` (**14** >4 GB `MEM_TOP_DOWN` subsystems, `0` truncations), `run_autonomous_pipeline.py`, and `perf_regression_gate.py` (**8** real subsystems benchmarked at **`1.934x` geomean / `3.675x` weighted** native x64 speedup, `100%` bit-exact parity).
 - **Security, AV/EDR, Diagnostics & Game-Feel Safeguards:**
   - `safe_pe_parser.py` (hardened PE32/PE32+/RTTI parser), `sandbox_runner.py` (Windows Low-Integrity `S-1-16-4096` + Restricted Job Object), `proxy_loader/` (AV-friendly `dinput8.dll`/`version.dll` drop-in with zero remote-thread injection; see [`docs/security-and-av.md`](docs/security-and-av.md)), `fp_drift_detector.py`, `verify_sanitizer_lane.py`, `pdb_and_minidump.py`, `frame_pacing_monitor.py`, `verify_timestep_stability.py`, and `audio_shader_guard.py`.
 - **Shared Analyzer & Compatibility x64 Oracle (`src/`, `src/runtime/`):**

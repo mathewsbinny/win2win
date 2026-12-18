@@ -1200,106 +1200,26 @@ def _guard_duplicate_structs_in_header(text: str, duplicate_structs: set[str]) -
     return "".join(out)
 
 
-def link_modules(
-    module_dirs: Sequence[Path],
-    out_dir: Path,
-    extra_adapter_vas: Iterable[int] | None = None,
-    iat_pe: Path | None = None,
-) -> dict[str, object]:
-    """Link multiple reconstructed profile directories with direct C++ and IAT bridge calls.
-
-    Copies headers, rewrites `.cpp` call sites to `win2win::linked::w2w_direct_00XXXXXX`
-    (and `win2win::linked::w2w_iat_00XXXXXX` when `iat_pe` is provided),
-    generates `win2win_linked_decls.hpp`, `CMakeLists.txt`, and `link_manifest.json`.
-    """
-    dirs = [Path(d).resolve() for d in module_dirs]
-    out_path = Path(out_dir).resolve()
-    out_path.mkdir(parents=True, exist_ok=True)
-
-    sym_index = index_recovered_profiles(profile_dirs=dirs)
-    adaptable_symbols = {
-        va: sym for va, sym in sym_index.items() if is_symbol_adaptable(sym)
-    }
-    iat_map: dict[int, IatSymbol] = parse_pe32_iat_map(Path(iat_pe)) if iat_pe is not None else {}
-
-    # Detect struct and constexpr definitions duplicated across multiple profile headers
-    struct_owners: dict[str, set[str]] = defaultdict(set)
-    constexpr_owners: dict[str, set[str]] = defaultdict(set)
-    all_hpps: list[Path] = []
-    for pdir in dirs:
-        for hpp in sorted(pdir.glob("*.hpp")):
-            all_hpps.append(hpp)
-            htext = hpp.read_text(encoding="utf-8", errors="ignore")
-            for sm in _STRUCT_DEF_RE.finditer(htext):
-                struct_owners[sm.group("name")].add(hpp.name)
-            for cm in _CONSTEXPR_DEF_RE.finditer(htext):
-                constexpr_owners[cm.group("name")].add(hpp.name)
-    duplicate_structs = {name for name, owners in struct_owners.items() if len(owners) > 1}
-    duplicate_constexprs = {name for name, owners in constexpr_owners.items() if len(owners) > 1}
-
-    copied_headers: list[str] = []
-    rewritten_cpps: list[str] = []
-    used_adapter_vas: set[int] = set()
-    used_iat_vas: set[int] = set()
-    if extra_adapter_vas:
-        for va in extra_adapter_vas:
-            if va in adaptable_symbols:
-                used_adapter_vas.add(va)
-    total_rewritten = 0
-    total_iat_bridged = 0
-    total_remaining = 0
-    module_reports: list[dict[str, object]] = []
-
-    for pdir in dirs:
-        for hpp in sorted(pdir.glob("*.hpp")):
-            dst_hpp = out_path / hpp.name
-            if duplicate_structs or duplicate_constexprs:
-                htext = hpp.read_text(encoding="utf-8", errors="ignore")
-                guarded = _guard_duplicate_structs_in_header(htext, duplicate_structs)
-                guarded = _guard_duplicate_constexprs_in_header(guarded, duplicate_constexprs)
-                dst_hpp.write_text(guarded, encoding="utf-8", newline="\n")
-            else:
-                shutil.copy2(hpp, dst_hpp)
-            if hpp.name not in copied_headers:
-                copied_headers.append(hpp.name)
-
-        for cpp in sorted(pdir.glob("*.cpp")):
-            if cpp.name == "fixture_entry.cpp":
-                continue
-            orig_text = cpp.read_text(encoding="utf-8", errors="ignore")
-            new_text, resolved_vas, iat_vas, remaining_vas = _rewrite_cpp_call_sites(
-                orig_text, adaptable_symbols, iat_map=iat_map
-            )
-            if resolved_vas or iat_vas:
-                own_hpp = cpp.with_suffix(".hpp").name
-                new_text = _inject_linked_header_include(new_text, own_hpp)
-                used_adapter_vas.update(resolved_vas)
-                used_iat_vas.update(iat_vas)
-
-            dst_cpp = out_path / cpp.name
-            dst_cpp.write_text(new_text, encoding="utf-8", newline="\n")
-            rewritten_cpps.append(cpp.name)
-            total_rewritten += len(resolved_vas)
-            total_iat_bridged += len(iat_vas)
-            total_remaining += len(remaining_vas)
-            module_reports.append(
-                {
-                    "profile": pdir.name,
-                    "source": cpp.name,
-                    "rewritten_direct_calls": len(resolved_vas),
-                    "iat_bridged_calls": len(iat_vas),
-                    "remaining_stub_calls": len(remaining_vas),
-                    "resolved_vas": sorted({f"0x{v:08X}" for v in resolved_vas}),
-                    "iat_bridged_vas": sorted({f"0x{v:08X}" for v in iat_vas}),
-                }
-            )
+def emit_linked_decls_header(
+    out_path: Path,
+    copied_headers: Sequence[str],
+    adaptable_symbols: dict[int, RecoveredSymbol],
+    used_adapter_vas: Iterable[int],
+    iat_map: dict[int, IatSymbol],
+    used_iat_vas: Iterable[int],
+) -> Path:
+    """Emit `win2win_linked_decls.hpp` with direct C++ and IAT bridge adapters."""
+    adapter_vas_set = set(used_adapter_vas)
+    iat_vas_set = set(used_iat_vas)
 
     # Determine which headers need to be included in win2win_linked_decls.hpp.
     # For large builds (>16 headers), only include headers owning emitted direct adapters
     # plus known runtime entry headers so MSVC /MP compiles 100+ TUs rapidly.
     if len(copied_headers) > 16:
         needed_headers: set[str] = {
-            adaptable_symbols[va].header_path.name for va in used_adapter_vas
+            adaptable_symbols[va].header_path.name
+            for va in adapter_vas_set
+            if va in adaptable_symbols
         }
         for special in ("thread_handle_table.hpp", "startup_bulk_auto.hpp"):
             if special in copied_headers:
@@ -1308,7 +1228,6 @@ def link_modules(
     else:
         included_headers = list(copied_headers)
 
-    # Emit win2win_linked_decls.hpp
     header_lines: list[str] = [
         "#pragma once",
         "",
@@ -1518,17 +1437,128 @@ def link_modules(
             "",
         ]
     )
-    for va in sorted(used_adapter_vas):
-        header_lines.append(_emit_direct_adapter(adaptable_symbols[va]))
-        header_lines.append("")
-    for va in sorted(used_iat_vas):
-        header_lines.append(_emit_iat_adapter(iat_map[va]))
-        header_lines.append("")
+    for va in sorted(adapter_vas_set):
+        if va in adaptable_symbols:
+            header_lines.append(_emit_direct_adapter(adaptable_symbols[va]))
+            header_lines.append("")
+    for va in sorted(iat_vas_set):
+        if va in iat_map:
+            header_lines.append(_emit_iat_adapter(iat_map[va]))
+            header_lines.append("")
     header_lines.append("}  // namespace win2win::linked")
     header_lines.append("")
 
     decls_path = out_path / "win2win_linked_decls.hpp"
     decls_path.write_text("\n".join(header_lines), encoding="utf-8", newline="\n")
+    return decls_path
+
+
+def link_modules(
+    module_dirs: Sequence[Path],
+    out_dir: Path,
+    extra_adapter_vas: Iterable[int] | None = None,
+    iat_pe: Path | None = None,
+    sym_index: dict[int, RecoveredSymbol] | None = None,
+    iat_map: dict[int, IatSymbol] | None = None,
+) -> dict[str, object]:
+    """Link multiple reconstructed profile directories with direct C++ and IAT bridge calls.
+
+    Copies headers, rewrites `.cpp` call sites to `win2win::linked::w2w_direct_00XXXXXX`
+    (and `win2win::linked::w2w_iat_00XXXXXX` when `iat_pe` is provided),
+    generates `win2win_linked_decls.hpp`, `CMakeLists.txt`, and `link_manifest.json`.
+    """
+    dirs = [Path(d).resolve() for d in module_dirs]
+    out_path = Path(out_dir).resolve()
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    if sym_index is None:
+        sym_index = index_recovered_profiles(profile_dirs=dirs)
+    adaptable_symbols = {
+        va: sym for va, sym in sym_index.items() if is_symbol_adaptable(sym)
+    }
+    if iat_map is None:
+        iat_map = parse_pe32_iat_map(Path(iat_pe)) if iat_pe is not None else {}
+
+    # Detect struct and constexpr definitions duplicated across multiple profile headers
+    struct_owners: dict[str, set[str]] = defaultdict(set)
+    constexpr_owners: dict[str, set[str]] = defaultdict(set)
+    all_hpps: list[Path] = []
+    for pdir in dirs:
+        for hpp in sorted(pdir.glob("*.hpp")):
+            all_hpps.append(hpp)
+            htext = hpp.read_text(encoding="utf-8", errors="ignore")
+            for sm in _STRUCT_DEF_RE.finditer(htext):
+                struct_owners[sm.group("name")].add(hpp.name)
+            for cm in _CONSTEXPR_DEF_RE.finditer(htext):
+                constexpr_owners[cm.group("name")].add(hpp.name)
+    duplicate_structs = {name for name, owners in struct_owners.items() if len(owners) > 1}
+    duplicate_constexprs = {name for name, owners in constexpr_owners.items() if len(owners) > 1}
+
+    copied_headers: list[str] = []
+    rewritten_cpps: list[str] = []
+    used_adapter_vas: set[int] = set()
+    used_iat_vas: set[int] = set()
+    if extra_adapter_vas:
+        for va in extra_adapter_vas:
+            if va in adaptable_symbols:
+                used_adapter_vas.add(va)
+    total_rewritten = 0
+    total_iat_bridged = 0
+    total_remaining = 0
+    module_reports: list[dict[str, object]] = []
+
+    for pdir in dirs:
+        for hpp in sorted(pdir.glob("*.hpp")):
+            dst_hpp = out_path / hpp.name
+            if duplicate_structs or duplicate_constexprs:
+                htext = hpp.read_text(encoding="utf-8", errors="ignore")
+                guarded = _guard_duplicate_structs_in_header(htext, duplicate_structs)
+                guarded = _guard_duplicate_constexprs_in_header(guarded, duplicate_constexprs)
+                dst_hpp.write_text(guarded, encoding="utf-8", newline="\n")
+            else:
+                shutil.copy2(hpp, dst_hpp)
+            if hpp.name not in copied_headers:
+                copied_headers.append(hpp.name)
+
+        for cpp in sorted(pdir.glob("*.cpp")):
+            if cpp.name == "fixture_entry.cpp":
+                continue
+            orig_text = cpp.read_text(encoding="utf-8", errors="ignore")
+            new_text, resolved_vas, iat_vas, remaining_vas = _rewrite_cpp_call_sites(
+                orig_text, adaptable_symbols, iat_map=iat_map
+            )
+            if resolved_vas or iat_vas:
+                own_hpp = cpp.with_suffix(".hpp").name
+                new_text = _inject_linked_header_include(new_text, own_hpp)
+                used_adapter_vas.update(resolved_vas)
+                used_iat_vas.update(iat_vas)
+
+            dst_cpp = out_path / cpp.name
+            dst_cpp.write_text(new_text, encoding="utf-8", newline="\n")
+            rewritten_cpps.append(cpp.name)
+            total_rewritten += len(resolved_vas)
+            total_iat_bridged += len(iat_vas)
+            total_remaining += len(remaining_vas)
+            module_reports.append(
+                {
+                    "profile": pdir.name,
+                    "source": cpp.name,
+                    "rewritten_direct_calls": len(resolved_vas),
+                    "iat_bridged_calls": len(iat_vas),
+                    "remaining_stub_calls": len(remaining_vas),
+                    "resolved_vas": sorted({f"0x{v:08X}" for v in resolved_vas}),
+                    "iat_bridged_vas": sorted({f"0x{v:08X}" for v in iat_vas}),
+                }
+            )
+
+    decls_path = emit_linked_decls_header(
+        out_path=out_path,
+        copied_headers=copied_headers,
+        adaptable_symbols=adaptable_symbols,
+        used_adapter_vas=used_adapter_vas,
+        iat_map=iat_map,
+        used_iat_vas=used_iat_vas,
+    )
 
     # Emit CMakeLists.txt
     cmake_sources = "\n    ".join(rewritten_cpps)

@@ -200,6 +200,8 @@ jobs:
           arch: x64
       - name: Verify Stage S5 end-to-end native x64 compilation and parity
         run: python -B tests/test_native_x64_profile.py -v
+      - name: Verify Wave 34 standalone native x64 multi-module builder
+        run: python -B tests/test_build_standalone_x64.py -v
       - name: Verify autonomous Win32-to-x64 pipeline and performance benchmark
         run: python -B tests/test_autonomous_pipeline.py -v
       - name: Compare the original, Win32 rebuild, and compatibility x64

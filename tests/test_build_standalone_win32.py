@@ -481,6 +481,54 @@ class TestBuildStandaloneWin32(unittest.TestCase):
             self.assertEqual(tel["iat_bridged_calls_executed"], 1)
             self.assertEqual(tel["external_stub_calls_executed"], 0)
 
+    def test_build_standalone_auto_discover_profiles_dir_and_chunked_mp(self) -> None:
+        if bsw.find_vcvars32() is None and shutil.which("cl.exe") is None:
+            raise unittest.SkipTest("MSVC x86 toolchain (vcvars32.bat / cl.exe) not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            prof_root = tmp_path / "profiles"
+            _create_synthetic_3mod_profiles(prof_root)
+            out_dir = tmp_path / "standalone_chunked_out"
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(BUILDER_SCRIPT),
+                    "--profiles-dir",
+                    str(prof_root),
+                    "--out-dir",
+                    str(out_dir),
+                    "--exe-name",
+                    "synth_chunked_app.exe",
+                    "--launches",
+                    "3",
+                    "--compile-batch-size",
+                    "2",
+                    "--entry-va",
+                    "0x00401000",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"build_standalone_win32.py chunked failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["module_count"], 3)
+            self.assertEqual(report["total_linked_functions"], 4)
+            self.assertEqual(report["compiler_warnings"], 0)
+            self.assertTrue(report["pe32"]["valid_pe32_x86"])
+            self.assertEqual(report["verification"]["launches_passed"], 3)
+            self.assertTrue(report["verification"]["deterministic"])
+            # 4 total TUs (3 modules + standalone_main.cpp) with batch size 2 -> 2 batch rsp files
+            self.assertTrue((out_dir / "msvc_x86_compile_batch_000.rsp").exists())
+            self.assertTrue((out_dir / "msvc_x86_compile_batch_001.rsp").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -53,6 +53,14 @@ class TestWin2WinCLI(unittest.TestCase):
             "high-addr",
             "enrich",
             "replay",
+            "dll-convert",
+            "crt-package",
+            "boundaries",
+            "cleanroom",
+            "raise-cfg",
+            "link-direct",
+            "build-win32",
+            "build-x64",
         ]
         for cmd in expected_commands:
             self.assertIn(cmd, out, msg=f"Missing subcommand '{cmd}' in --help")
@@ -211,6 +219,16 @@ class TestWin2WinCLI(unittest.TestCase):
         self.assertEqual(payload["verdict"], "PASS")
         self.assertEqual(payload["total_violations"], 0)
 
+    def test_wave34_delegated_script_mappings(self) -> None:
+        expected = {
+            "raise-cfg": "tools/source-reconstruction/raise_cfg_to_typed_cpp.py",
+            "link-direct": "tools/source-reconstruction/direct_call_linker.py",
+            "build-win32": "tools/source-reconstruction/build_standalone_win32.py",
+            "build-x64": "tools/source-reconstruction/build_standalone_x64.py",
+        }
+        for cmd, rel_path in expected.items():
+            self.assertEqual(win2win.DELEGATED_SCRIPTS.get(cmd), rel_path)
+
     def test_delegated_subcommand_help(self) -> None:
         subcommands = [
             "convert",
@@ -221,7 +239,12 @@ class TestWin2WinCLI(unittest.TestCase):
             "sanitize",
             "enrich",
             "replay",
+            "raise-cfg",
+            "link-direct",
+            "build-win32",
         ]
+        if (REPO_ROOT / win2win.DELEGATED_SCRIPTS["build-x64"]).is_file():
+            subcommands.append("build-x64")
         for sub in subcommands:
             with self.subTest(subcommand=sub):
                 proc = _run_cli(sub, "--help")

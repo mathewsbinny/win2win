@@ -80,6 +80,17 @@ def find_vcvars32() -> Path | None:
     return vcvars if vcvars.exists() else None
 
 
+def find_vcvars_x86() -> Path | None:
+    """Locate MSVC x86 target vcvars script, preferring 64-bit host (`vcvarsamd64_x86.bat`)."""
+    vcvars32 = find_vcvars32()
+    if vcvars32 is None:
+        return None
+    vcvars_amd64_x86 = vcvars32.parent / "vcvarsamd64_x86.bat"
+    if vcvars_amd64_x86.exists():
+        return vcvars_amd64_x86
+    return vcvars32
+
+
 def verify_pe32_x86(exe_path: Path) -> dict[str, object]:
     """Parse and validate that `exe_path` is a valid Win32 PE32 x86 executable."""
     data = exe_path.read_bytes()
@@ -1126,15 +1137,13 @@ def _compile_standalone_msvc_x86(
     out_dir: Path,
     sources: Sequence[str],
     exe_name: str,
+    compile_batch_size: int = 40,
 ) -> tuple[subprocess.CompletedProcess[str], float]:
     """Compile and link all `.cpp` files into a Win32 PE32 `.exe` with MSVC `/W4 /WX`."""
     obj_dir = out_dir / "obj"
     obj_dir.mkdir(parents=True, exist_ok=True)
 
-    # Separate compile and link response files so linker options never confuse cl.exe
-    # and 27+ translation units never hit cmd.exe command-line length limits.
-    compile_rsp = out_dir / "msvc_x86_compile.rsp"
-    compile_lines = [
+    base_compile_flags = [
         "/nologo",
         "/c",
         "/MD",
@@ -1148,12 +1157,32 @@ def _compile_standalone_msvc_x86(
         "/bigobj",
         f'/Fo"{obj_dir}\\\\"',
     ]
+
+    # Always emit msvc_x86_compile.rsp for single-batch builds (and as full manifest).
+    compile_rsp = out_dir / "msvc_x86_compile.rsp"
+    all_compile_lines = list(base_compile_flags)
     obj_paths: list[Path] = []
+    src_paths: list[Path] = []
     for src in sources:
         src_path = out_dir / src
-        compile_lines.append(f'"{src_path}"')
+        src_paths.append(src_path)
+        all_compile_lines.append(f'"{src_path}"')
         obj_paths.append(obj_dir / f"{src_path.stem}.obj")
-    compile_rsp.write_text("\r\n".join(compile_lines) + "\r\n", encoding="utf-8")
+    compile_rsp.write_text("\r\n".join(all_compile_lines) + "\r\n", encoding="utf-8")
+
+    # Chunk large multi-module builds into bounded cl.exe /MP batches to stay well
+    # within compiler memory limits across 200+ translation units.
+    batch_rsps: list[Path] = []
+    effective_batch = max(1, int(compile_batch_size))
+    if len(src_paths) <= effective_batch:
+        batch_rsps.append(compile_rsp)
+    else:
+        for batch_idx in range(0, len(src_paths), effective_batch):
+            chunk = src_paths[batch_idx : batch_idx + effective_batch]
+            brsp = out_dir / f"msvc_x86_compile_batch_{batch_idx // effective_batch:03d}.rsp"
+            blines = list(base_compile_flags) + [f'"{p}"' for p in chunk]
+            brsp.write_text("\r\n".join(blines) + "\r\n", encoding="utf-8")
+            batch_rsps.append(brsp)
 
     link_rsp = out_dir / "msvc_x86_link.rsp"
     link_lines = [
@@ -1170,18 +1199,20 @@ def _compile_standalone_msvc_x86(
 
     t0 = time.monotonic()
 
-    # Always prefer vcvars32.bat so we guarantee the x86 (not x64) MSVC toolchain
-    vcvars = find_vcvars32()
+    # Prefer 64-bit hosted x86 cross-compiler (vcvarsamd64_x86.bat) to avoid 4GB
+    # 32-bit host memory exhaustion when linking 200+ TUs / ~100k functions into PE32 x86.
+    vcvars = find_vcvars_x86()
     bat = out_dir / "_build_standalone_x86.bat"
     bat_lines = ["@echo off"]
     if vcvars is not None:
         bat_lines.append(f'call "{vcvars}" >nul')
     elif shutil.which("cl.exe") is None:
         raise RuntimeError("MSVC x86 toolchain (vcvars32.bat / cl.exe) not found")
+    for brsp in batch_rsps:
+        bat_lines.append(f'cl.exe @"{brsp}"')
+        bat_lines.append("if errorlevel 1 exit /b %errorlevel%")
     bat_lines.extend(
         [
-            f'cl.exe @"{compile_rsp}"',
-            "if errorlevel 1 exit /b %errorlevel%",
             f'link.exe @"{link_rsp}"',
             "exit /b %errorlevel%",
         ]
@@ -1267,6 +1298,7 @@ def build_standalone_win32(
     entry_vas: Sequence[int] | None = None,
     max_auto_probes: int = 32,
     iat_pe: Path | None = None,
+    compile_batch_size: int = 40,
 ) -> dict[str, object]:
     """Direct-link modules, generate Win32 runtime/harness, compile PE32 x86, and verify."""
     if not exe_name.lower().endswith(".exe"):
@@ -1276,11 +1308,12 @@ def build_standalone_win32(
     out_path.mkdir(parents=True, exist_ok=True)
     dirs = [Path(d).resolve() for d in module_dirs]
 
-    # Pass 1: link modules with direct_call_linker so we can inspect rewritten call sites
+    # Index profiles and parse IAT once to avoid redundant O(N) rescans at 249-module scale.
     sym_index = dcl.index_recovered_profiles(profile_dirs=dirs)
     adaptable_symbols = {
         va: sym for va, sym in sym_index.items() if dcl.is_symbol_adaptable(sym)
     }
+    iat_map = dcl.parse_pe32_iat_map(Path(iat_pe)) if iat_pe is not None else {}
 
     explicit_vas = list(entry_vas) if entry_vas else []
     manifest = dcl.link_modules(
@@ -1288,6 +1321,8 @@ def build_standalone_win32(
         out_dir=out_path,
         extra_adapter_vas=explicit_vas,
         iat_pe=iat_pe,
+        sym_index=sym_index,
+        iat_map=iat_map,
     )
 
     rewritten_cpps = list(manifest["sources"])  # type: ignore[arg-type]
@@ -1303,15 +1338,25 @@ def build_standalone_win32(
             rewritten_cpps=rewritten_cpps,
             max_probes=max_auto_probes,
         )
-        # Re-emit win2win_linked_decls.hpp including adapters for the selected probe entry VAs
-        manifest = dcl.link_modules(
-            module_dirs=dirs,
-            out_dir=out_path,
-            extra_adapter_vas=probe_vas,
-            iat_pe=iat_pe,
+        # Re-emit ONLY win2win_linked_decls.hpp including adapters for the selected probe entry VAs.
+        used_adapter_vas: set[int] = set(probe_vas)
+        used_iat_vas: set[int] = set()
+        for mrep in manifest.get("module_reports", []):  # type: ignore[union-attr]
+            if isinstance(mrep, dict):
+                for va_str in mrep.get("resolved_vas", []):
+                    used_adapter_vas.add(int(va_str, 16))
+                for va_str in mrep.get("iat_bridged_vas", []):
+                    used_iat_vas.add(int(va_str, 16))
+        used_adapter_vas = {va for va in used_adapter_vas if va in adaptable_symbols}
+        dcl.emit_linked_decls_header(
+            out_path=out_path,
+            copied_headers=copied_headers,
+            adaptable_symbols=adaptable_symbols,
+            used_adapter_vas=used_adapter_vas,
+            iat_map=iat_map,
+            used_iat_vas=used_iat_vas,
         )
-        rewritten_cpps = list(manifest["sources"])  # type: ignore[arg-type]
-        copied_headers = list(manifest["headers"])  # type: ignore[arg-type]
+        manifest["unique_direct_adapters_emitted"] = len(used_adapter_vas)
 
     # Emit Win32 runtime header and standalone main entry harness
     runtime_hpp_path = out_path / "win2win_win32_runtime.hpp"
@@ -1334,6 +1379,7 @@ def build_standalone_win32(
         out_dir=out_path,
         sources=all_sources,
         exe_name=exe_name,
+        compile_batch_size=compile_batch_size,
     )
     if build_proc.returncode != 0:
         raise RuntimeError(
@@ -1449,11 +1495,29 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Optional PE32 executable to resolve IAT slots and FF 25 thunks to Win32/CRT bridges.",
     )
     parser.add_argument(
+        "--compile-batch-size",
+        type=int,
+        default=40,
+        help="Max translation units per MSVC /MP cl.exe batch (default: 40).",
+    )
+    parser.add_argument(
         "--json-out",
         type=Path,
         help="Optional additional path to write win2win.standalone-win32-build.v1 JSON.",
     )
     return parser
+
+
+def _discover_all_profile_dirs(profiles_dir: Path) -> list[Path]:
+    """Discover all profile subdirectories under `profiles_dir` containing `.hpp` or `.cpp`."""
+    root = Path(profiles_dir).resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"Profiles directory not found: {profiles_dir}")
+    dirs: list[Path] = []
+    for cand in sorted(p for p in root.iterdir() if p.is_dir()):
+        if any(cand.glob("*.hpp")) or any(cand.glob("*.cpp")):
+            dirs.append(cand.resolve())
+    return dirs
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1465,10 +1529,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         specs.extend(args.profiles)
     if args.include_modules:
         specs.extend(args.include_modules)
-    if not specs:
-        parser.error("Specify --profiles and/or --include-modules.")
+    if specs:
+        module_dirs = dcl._resolve_module_dirs(specs, args.profiles_dir)
+    else:
+        module_dirs = _discover_all_profile_dirs(args.profiles_dir)
+        if not module_dirs:
+            parser.error(
+                f"No profile subdirectories found under {args.profiles_dir}. "
+                "Specify --profiles, --include-modules, or a populated --profiles-dir."
+            )
 
-    module_dirs = dcl._resolve_module_dirs(specs, args.profiles_dir)
     entry_vas = [_parse_hex_va(v) for v in args.entry_vas] if args.entry_vas else None
 
     report = build_standalone_win32(
@@ -1479,6 +1549,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         entry_vas=entry_vas,
         max_auto_probes=args.max_auto_probes,
         iat_pe=args.iat_pe,
+        compile_batch_size=args.compile_batch_size,
     )
     payload = json.dumps(report, indent=2)
     if args.json_out:
