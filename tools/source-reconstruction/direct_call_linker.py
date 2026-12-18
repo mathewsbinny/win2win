@@ -36,6 +36,7 @@ if str(_SRC_RECON_DIR) not in sys.path:
 import safe_pe_parser as _safe_pe  # noqa: E402
 
 IMAGE_SCN_MEM_EXECUTE = 0x20000000
+IMAGE_SCN_MEM_WRITE = 0x80000000
 
 _CALL_SITE_RE = re.compile(r"\bops\s*->\s*(invoke_callee|call_fn)\s*\(")
 _HEX_LITERAL_RE = re.compile(r"^\s*0[xX]([0-9a-fA-F]+)[uUlL]*\s*$")
@@ -98,6 +99,18 @@ class IatSymbol:
     @property
     def qualified_name(self) -> str:
         return f"{self.dll_name}!{self.symbol_name}"
+
+
+@dataclass(frozen=True)
+class DataFnPtrSlot:
+    """Metadata for an initialized `.data`/`.rdata` 32-bit global function-pointer slot."""
+
+    slot_va: int
+    section_name: str
+    initial_target_va: int
+    is_writable: bool
+    target_kind: str  # "direct" or "iat"
+    target_symbol: str
 
 
 # Canonical bridge kinds shared between win2win_linked_decls.hpp and win2win_win32_runtime.hpp
@@ -348,6 +361,64 @@ def parse_pe32_iat_map(pe_path: Path) -> dict[int, IatSymbol]:
             break
 
     return result
+
+
+def resolve_pe32_data_fnptr_slots(
+    pe_path: Path,
+    candidate_vas: Iterable[int],
+    sym_index: dict[int, RecoveredSymbol],
+    iat_map: dict[int, IatSymbol] | None = None,
+) -> dict[int, DataFnPtrSlot]:
+    """Resolve initialized `.data`/`.rdata` 32-bit global function-pointer slots.
+
+    For each candidate VA that lies inside a non-executable initialized PE32 section
+    (and is not already an IAT slot), reads its initial little-endian 32-bit value.
+    If that initial value points directly to a recovered symbol in `sym_index` or an
+    imported API/thunk in `iat_map`, returns a `DataFnPtrSlot` mapping `slot_va -> slot`.
+    """
+    pe = _safe_pe.SafePE.from_file(pe_path)
+    if pe.is_pe32_plus:
+        raise ValueError(f"Expected PE32 x86 image for data fnptr resolution, got PE32+: {pe_path}")
+
+    data_sections: list[tuple[int, int, str, int, bytes]] = []
+    for sec in pe.sections:
+        if (sec.characteristics & IMAGE_SCN_MEM_EXECUTE) or sec.size_of_raw_data < 4:
+            continue
+        raw = pe.read_bytes_at_offset(sec.pointer_to_raw_data, sec.size_of_raw_data)
+        sec_va = pe.image_base + sec.virtual_address
+        data_sections.append((sec_va, sec_va + len(raw), sec.name, sec.characteristics, raw))
+
+    resolved: dict[int, DataFnPtrSlot] = {}
+    iat_lookup = iat_map or {}
+    for va in candidate_vas:
+        if va in resolved or va in sym_index or va in iat_lookup:
+            continue
+        for sec_va, sec_end, sec_name, chars, raw in data_sections:
+            if sec_va <= va and va + 4 <= sec_end:
+                off = va - sec_va
+                target_va = struct.unpack_from("<I", raw, off)[0]
+                if target_va in sym_index:
+                    sym = sym_index[target_va]
+                    resolved[va] = DataFnPtrSlot(
+                        slot_va=va,
+                        section_name=sec_name,
+                        initial_target_va=target_va,
+                        is_writable=bool(chars & IMAGE_SCN_MEM_WRITE),
+                        target_kind="direct",
+                        target_symbol=f"{sym.profile_name}!{sym.name}",
+                    )
+                elif target_va in iat_lookup:
+                    iat_sym = iat_lookup[target_va]
+                    resolved[va] = DataFnPtrSlot(
+                        slot_va=va,
+                        section_name=sec_name,
+                        initial_target_va=target_va,
+                        is_writable=bool(chars & IMAGE_SCN_MEM_WRITE),
+                        target_kind="iat",
+                        target_symbol=iat_sym.qualified_name,
+                    )
+                break
+    return resolved
 
 
 def _split_top_level_commas(text: str) -> list[str]:
@@ -821,10 +892,51 @@ def audit_links(
 
     pct = round((100.0 * direct_linkable_sites / total_sites), 2) if total_sites else 0.0
     iat_pct = round((100.0 * iat_bridged_sites / total_sites), 2) if total_sites else 0.0
-    combined_resolved_sites = direct_linkable_sites + iat_bridged_sites
+
+    # Resolve remaining `.data` / `.rdata` initialized global function-pointer slots
+    data_fnptr_map: dict[int, DataFnPtrSlot] = (
+        resolve_pe32_data_fnptr_slots(
+            Path(iat_pe),
+            remaining_va_counts.keys(),
+            sym_index=sym_index,
+            iat_map=iat_map,
+        )
+        if iat_pe is not None and remaining_va_counts
+        else {}
+    )
+    data_fnptr_resolved_sites = 0
+    data_fnptr_counts: list[tuple[int, int]] = []
+    if data_fnptr_map:
+        for slot_va in list(data_fnptr_map.keys()):
+            cnt = remaining_va_counts.pop(slot_va, 0)
+            remaining_va_callers.pop(slot_va, None)
+            if cnt > 0:
+                data_fnptr_resolved_sites += cnt
+                remaining_stub_sites -= cnt
+                data_fnptr_counts.append((slot_va, cnt))
+        data_fnptr_counts.sort(key=lambda item: (-item[1], item[0]))
+
+    data_fnptr_pct = (
+        round((100.0 * data_fnptr_resolved_sites / total_sites), 2) if total_sites else 0.0
+    )
+    combined_resolved_sites = (
+        direct_linkable_sites + iat_bridged_sites + data_fnptr_resolved_sites
+    )
     combined_resolved_pct = (
         round((100.0 * combined_resolved_sites / total_sites), 2) if total_sites else 0.0
     )
+    top_data_fnptr = [
+        {
+            "slot_va": f"0x{slot_va:08X}",
+            "section": data_fnptr_map[slot_va].section_name,
+            "is_writable": data_fnptr_map[slot_va].is_writable,
+            "initial_target_va": f"0x{data_fnptr_map[slot_va].initial_target_va:08X}",
+            "target_kind": data_fnptr_map[slot_va].target_kind,
+            "target_symbol": data_fnptr_map[slot_va].target_symbol,
+            "call_count": cnt,
+        }
+        for slot_va, cnt in data_fnptr_counts[:15]
+    ]
     top_remaining = [
         {
             "va": f"0x{va:08X}",
@@ -867,6 +979,8 @@ def audit_links(
         "direct_linkable_pct": pct,
         "iat_bridged_sites": iat_bridged_sites,
         "iat_bridged_pct": iat_pct,
+        "data_fnptr_resolved_sites": data_fnptr_resolved_sites,
+        "data_fnptr_resolved_pct": data_fnptr_pct,
         "combined_resolved_sites": combined_resolved_sites,
         "combined_resolved_pct": combined_resolved_pct,
         "same_module_direct_sites": same_module_calls,
@@ -875,8 +989,10 @@ def audit_links(
         "unique_called_vas": len(called_vas),
         "unique_resolved_vas": len(resolved_vas),
         "unique_iat_resolved_vas": len(iat_resolved_vas),
+        "unique_data_fnptr_resolved_vas": len(data_fnptr_counts),
         "unique_remaining_vas": len(remaining_va_counts),
         "top_iat_bridged_symbols": top_iat,
+        "top_data_fnptr_slots": top_data_fnptr,
         "top_remaining_vas": top_remaining,
         "top_cross_module_pairs": top_pairs,
     }
@@ -1132,34 +1248,94 @@ def _emit_iat_adapter(iat_sym: IatSymbol) -> str:
     return "\n".join(lines)
 
 
+def _emit_data_fnptr_adapter(slot: DataFnPtrSlot) -> str:
+    """Generate a templated inline C++20 adapter for an initialized `.data`/`.rdata` fnptr slot."""
+    slot_hex = f"{slot.slot_va:08X}"
+    tgt_hex = f"{slot.initial_target_va:08X}"
+    tgt_fn = f"w2w_direct_{tgt_hex}" if slot.target_kind == "direct" else f"w2w_iat_{tgt_hex}"
+    mut_note = "writable .data" if slot.is_writable else f"read-only {slot.section_name}"
+    lines = [
+        f"// Global function-pointer slot adapter for 0x{slot_hex} ({mut_note}) -> 0x{tgt_hex} ({slot.target_symbol})",
+        "template <typename CallerOps>",
+        f"inline std::uint32_t w2w_data_fnptr_{slot_hex}(",
+        "    const CallerOps* caller_ops,",
+        "    std::uint32_t this_va,",
+        "    std::uint32_t arg_count,",
+        "    std::uint32_t arg0 = 0u,",
+        "    std::uint32_t arg1 = 0u,",
+        "    std::uint32_t arg2 = 0u,",
+        "    std::uint32_t arg3 = 0u,",
+        "    std::uint32_t arg4 = 0u,",
+        "    std::uint32_t arg5 = 0u,",
+        "    std::uint32_t arg6 = 0u,",
+        "    std::uint32_t arg7 = 0u) {",
+        "    g_data_fnptr_calls_executed.fetch_add(1u, std::memory_order_relaxed);",
+    ]
+    if slot.is_writable:
+        lines.extend(
+            [
+                "    if (g_fallback_hooks.read_u32_1 != nullptr) {",
+                f"        const std::uint32_t live_va = g_fallback_hooks.read_u32_1(0x{slot_hex}u);",
+                f"        if (live_va != 0u && live_va != 0x{tgt_hex}u) {{",
+                "            if (caller_ops != nullptr) {",
+                "                if constexpr (requires { caller_ops->invoke_callee(0u, 0u, 0u, 0u, 0u, 0u, 0u); }) {",
+                "                    if (caller_ops->invoke_callee != nullptr) {",
+                "                        return caller_ops->invoke_callee(live_va, this_va, arg_count, arg0, arg1, arg2, arg3);",
+                "                    }",
+                "                }",
+                "            }",
+                "            return 0u;",
+                "        }",
+                "    }",
+            ]
+        )
+    lines.append(
+        f"    return {tgt_fn}(caller_ops, this_va, arg_count, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7);"
+    )
+    lines.append("}")
+    return "\n".join(lines)
+
+
 def _rewrite_cpp_call_sites(
     cpp_text: str,
     adaptable_symbols: dict[int, RecoveredSymbol],
     iat_map: dict[int, IatSymbol] | None = None,
-) -> tuple[str, list[int], list[int], list[int]]:
-    """Rewrite resolvable `ops->invoke_callee`/`ops->call_fn` calls to direct/IAT C++ calls.
+    data_fnptr_map: dict[int, DataFnPtrSlot] | None = None,
+) -> tuple[str, list[int], list[int], list[int], list[int]]:
+    """Rewrite resolvable `ops->invoke_callee`/`ops->call_fn` calls to direct/IAT/data-fnptr C++ calls.
 
-    Returns `(rewritten_text, resolved_direct_vas, resolved_iat_vas, remaining_vas)`.
+    Returns `(rewritten_text, resolved_direct_vas, resolved_iat_vas, resolved_data_fnptr_vas, remaining_vas)`.
     """
     sites = find_harness_call_sites(cpp_text)
     if not sites:
-        return cpp_text, [], [], []
+        return cpp_text, [], [], [], []
 
     out_parts: list[str] = []
     last_pos = 0
     resolved_vas: list[int] = []
     iat_bridged_vas: list[int] = []
+    data_fnptr_vas: list[int] = []
     remaining_vas: list[int] = []
 
     for site in sites:
         sym = adaptable_symbols.get(site.callee_va)
         iat_sym = iat_map.get(site.callee_va) if (sym is None and iat_map) else None
-        if sym is None and iat_sym is None:
+        dfp_slot = (
+            data_fnptr_map.get(site.callee_va)
+            if (sym is None and iat_sym is None and data_fnptr_map)
+            else None
+        )
+        if sym is None and iat_sym is None and dfp_slot is None:
             remaining_vas.append(site.callee_va)
             continue
 
         va_hex = f"{site.callee_va:08X}"
-        fn_prefix = "w2w_direct_" if sym is not None else "w2w_iat_"
+        if sym is not None:
+            fn_prefix = "w2w_direct_"
+        elif iat_sym is not None:
+            fn_prefix = "w2w_iat_"
+        else:
+            fn_prefix = "w2w_data_fnptr_"
         if site.kind == "invoke_callee" and 3 <= len(site.args) <= 11:
             # ops->invoke_callee(va, this_va, arg_count, arg0, ..., argN)
             forwarded = ", ".join(site.args[1:])
@@ -1188,11 +1364,13 @@ def _rewrite_cpp_call_sites(
         last_pos = site.end
         if sym is not None:
             resolved_vas.append(site.callee_va)
-        else:
+        elif iat_sym is not None:
             iat_bridged_vas.append(site.callee_va)
+        else:
+            data_fnptr_vas.append(site.callee_va)
 
     out_parts.append(cpp_text[last_pos:])
-    return "".join(out_parts), resolved_vas, iat_bridged_vas, remaining_vas
+    return "".join(out_parts), resolved_vas, iat_bridged_vas, data_fnptr_vas, remaining_vas
 
 
 def _inject_linked_header_include(cpp_text: str, own_header_name: str) -> str:
@@ -1300,10 +1478,22 @@ def emit_linked_decls_header(
     used_adapter_vas: Iterable[int],
     iat_map: dict[int, IatSymbol],
     used_iat_vas: Iterable[int],
+    data_fnptr_map: dict[int, DataFnPtrSlot] | None = None,
+    used_data_fnptr_vas: Iterable[int] | None = None,
 ) -> Path:
-    """Emit `win2win_linked_decls.hpp` with direct C++ and IAT bridge adapters."""
+    """Emit `win2win_linked_decls.hpp` with direct C++, IAT bridge, and data-fnptr adapters."""
     adapter_vas_set = set(used_adapter_vas)
     iat_vas_set = set(used_iat_vas)
+    data_fnptr_vas_set = set(used_data_fnptr_vas or ())
+    dfp_lookup = data_fnptr_map or {}
+    for slot_va in data_fnptr_vas_set:
+        slot = dfp_lookup.get(slot_va)
+        if slot is None:
+            continue
+        if slot.target_kind == "direct" and slot.initial_target_va in adaptable_symbols:
+            adapter_vas_set.add(slot.initial_target_va)
+        elif slot.target_kind == "iat" and slot.initial_target_va in iat_map:
+            iat_vas_set.add(slot.initial_target_va)
 
     # Determine which headers need to be included in win2win_linked_decls.hpp.
     # For large builds (>16 headers), only include headers owning emitted direct adapters
@@ -1342,6 +1532,7 @@ def emit_linked_decls_header(
             "",
             "inline std::atomic<std::uint64_t> g_direct_calls_executed{0u};",
             "inline std::atomic<std::uint64_t> g_iat_bridged_calls_executed{0u};",
+            "inline std::atomic<std::uint64_t> g_data_fnptr_calls_executed{0u};",
             "",
             "inline alignas(16) std::uint8_t g_null_ptr_guard[4096]{};",
             "",
@@ -1538,6 +1729,10 @@ def emit_linked_decls_header(
         if va in iat_map:
             header_lines.append(_emit_iat_adapter(iat_map[va]))
             header_lines.append("")
+    for va in sorted(data_fnptr_vas_set):
+        if va in dfp_lookup:
+            header_lines.append(_emit_data_fnptr_adapter(dfp_lookup[va]))
+            header_lines.append("")
     header_lines.append("}  // namespace win2win::linked")
     header_lines.append("")
 
@@ -1572,6 +1767,28 @@ def link_modules(
     if iat_map is None:
         iat_map = parse_pe32_iat_map(Path(iat_pe)) if iat_pe is not None else {}
 
+    # Pre-scan candidate call-site VAs to resolve initialized `.data`/`.rdata` fnptr slots
+    data_fnptr_map: dict[int, DataFnPtrSlot] = {}
+    if iat_pe is not None:
+        candidate_vas: set[int] = set()
+        for pdir in dirs:
+            for cpp in sorted(pdir.glob("*.cpp")):
+                if cpp.name == "fixture_entry.cpp":
+                    continue
+                ctext = cpp.read_text(encoding="utf-8", errors="ignore")
+                if "invoke_callee" not in ctext and "call_fn" not in ctext:
+                    continue
+                for site in find_harness_call_sites(ctext):
+                    if site.callee_va not in adaptable_symbols and site.callee_va not in iat_map:
+                        candidate_vas.add(site.callee_va)
+        if candidate_vas:
+            data_fnptr_map = resolve_pe32_data_fnptr_slots(
+                Path(iat_pe),
+                candidate_vas,
+                sym_index=adaptable_symbols,
+                iat_map=iat_map,
+            )
+
     # Detect struct and constexpr definitions duplicated across multiple profile headers
     struct_owners: dict[str, set[str]] = defaultdict(set)
     constexpr_owners: dict[str, set[str]] = defaultdict(set)
@@ -1591,12 +1808,14 @@ def link_modules(
     rewritten_cpps: list[str] = []
     used_adapter_vas: set[int] = set()
     used_iat_vas: set[int] = set()
+    used_data_fnptr_vas: set[int] = set()
     if extra_adapter_vas:
         for va in extra_adapter_vas:
             if va in adaptable_symbols:
                 used_adapter_vas.add(va)
     total_rewritten = 0
     total_iat_bridged = 0
+    total_data_fnptr = 0
     total_remaining = 0
     module_reports: list[dict[str, object]] = []
 
@@ -1617,20 +1836,25 @@ def link_modules(
             if cpp.name == "fixture_entry.cpp":
                 continue
             orig_text = cpp.read_text(encoding="utf-8", errors="ignore")
-            new_text, resolved_vas, iat_vas, remaining_vas = _rewrite_cpp_call_sites(
-                orig_text, adaptable_symbols, iat_map=iat_map
+            new_text, resolved_vas, iat_vas, dfp_vas, remaining_vas = _rewrite_cpp_call_sites(
+                orig_text,
+                adaptable_symbols,
+                iat_map=iat_map,
+                data_fnptr_map=data_fnptr_map,
             )
-            if resolved_vas or iat_vas:
+            if resolved_vas or iat_vas or dfp_vas:
                 own_hpp = cpp.with_suffix(".hpp").name
                 new_text = _inject_linked_header_include(new_text, own_hpp)
                 used_adapter_vas.update(resolved_vas)
                 used_iat_vas.update(iat_vas)
+                used_data_fnptr_vas.update(dfp_vas)
 
             dst_cpp = out_path / cpp.name
             dst_cpp.write_text(new_text, encoding="utf-8", newline="\n")
             rewritten_cpps.append(cpp.name)
             total_rewritten += len(resolved_vas)
             total_iat_bridged += len(iat_vas)
+            total_data_fnptr += len(dfp_vas)
             total_remaining += len(remaining_vas)
             module_reports.append(
                 {
@@ -1638,9 +1862,11 @@ def link_modules(
                     "source": cpp.name,
                     "rewritten_direct_calls": len(resolved_vas),
                     "iat_bridged_calls": len(iat_vas),
+                    "data_fnptr_calls": len(dfp_vas),
                     "remaining_stub_calls": len(remaining_vas),
                     "resolved_vas": sorted({f"0x{v:08X}" for v in resolved_vas}),
                     "iat_bridged_vas": sorted({f"0x{v:08X}" for v in iat_vas}),
+                    "data_fnptr_vas": sorted({f"0x{v:08X}" for v in dfp_vas}),
                 }
             )
 
@@ -1651,6 +1877,8 @@ def link_modules(
         used_adapter_vas=used_adapter_vas,
         iat_map=iat_map,
         used_iat_vas=used_iat_vas,
+        data_fnptr_map=data_fnptr_map,
+        used_data_fnptr_vas=used_data_fnptr_vas,
     )
 
     # Emit CMakeLists.txt
@@ -1682,6 +1910,18 @@ def link_modules(
         for va in sorted(used_iat_vas)
     ]
 
+    resolved_data_fnptr_entries = [
+        {
+            "slot_va": f"0x{va:08X}",
+            "section": data_fnptr_map[va].section_name,
+            "is_writable": data_fnptr_map[va].is_writable,
+            "initial_target_va": f"0x{data_fnptr_map[va].initial_target_va:08X}",
+            "target_kind": data_fnptr_map[va].target_kind,
+            "target_symbol": data_fnptr_map[va].target_symbol,
+        }
+        for va in sorted(used_data_fnptr_vas)
+    ]
+
     manifest: dict[str, object] = {
         "schema": "win2win.direct-link-manifest.v1",
         "out_dir": str(out_path),
@@ -1691,10 +1931,13 @@ def link_modules(
         "adaptable_symbols": len(adaptable_symbols),
         "unique_direct_adapters_emitted": len(used_adapter_vas),
         "unique_iat_adapters_emitted": len(used_iat_vas),
+        "unique_data_fnptr_adapters_emitted": len(used_data_fnptr_vas),
         "total_rewritten_direct_calls": total_rewritten,
         "total_iat_bridged_calls": total_iat_bridged,
+        "total_data_fnptr_calls": total_data_fnptr,
         "total_remaining_stub_calls": total_remaining,
         "resolved_iat_entries": resolved_iat_entries,
+        "resolved_data_fnptr_entries": resolved_data_fnptr_entries,
         "headers": copied_headers,
         "sources": rewritten_cpps,
         "decls_header": decls_path.name,

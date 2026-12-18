@@ -1448,6 +1448,153 @@ float * FUN_{vas['giant_caller']:08x}(float param_1, double param_2)
             for f_rep in widen_report["files"]:
                 self.assertEqual(f_rep["violations"], [], msg=json.dumps(f_rep, indent=2))
 
+    def test_wave46c_hop3_vtable2_stub_ret_acyclic_and_pe_ptr_target(self) -> None:
+        """Wave 46C fixes: early-ret CFG continuity, 3-hop & 2nd-hop vtable stubbing, prologue-push
+        stdcall exclusion, stub_ret_buf 2-level+vtable seeding, acyclic fallback, and PE ptr-target pages."""
+        pe_bytes, vas = _build_synthetic_pe32()
+
+        # 1. Synthetic x86 with:
+        #    - prologue callee-saved pushes (`push ebx; push esi`) before a 0-arg vtable call
+        #    - early-exit `je +2; ret` followed by 3-hop pointer chase + 2nd-hop vtable call
+        #    - pointer-returning direct call whose `eax` is dereferenced at +0x0 and called via vtable +0xC
+        synth_x86 = (
+            b"\x53"                  # push ebx  (prologue save - must NOT count as stdcall arg!)
+            b"\x56"                  # push esi  (prologue save)
+            b"\x8b\xf1"              # mov esi, ecx          (save `this` in callee-saved esi!)
+            b"\x8b\x11"              # mov edx, [ecx]        (HOP1(0))
+            b"\xff\x52\x14"          # call [edx + 0x14]     (0-arg vtable call! stdcall_bytes=0)
+            b"\x74\x01"              # je +1 (skip early ret)
+            b"\xc3"                  # ret   (early exit - must NOT stop discovery!)
+            b"\x8b\x46\x04"          # mov eax, [esi + 4]    (HOP1(4))
+            b"\x8b\x50\x00"          # mov edx, [eax]        (HOP2(4, 0))
+            b"\x8b\x72\x08"          # mov esi, [edx + 8]    (HOP3(4, 0, 8))
+            b"\x8b\x1e"              # mov ebx, [esi]        (deref HOP3 -> hop3_offsets includes 8!)
+            b"\xff\x52\x0c"          # call [edx + 0x0c]     (2nd-hop vtable call at +0x0c!)
+            b"\xe8\x00\x00\x00\x00"  # call next_va          (direct call whose eax is dereferenced!)
+            b"\x8b\x10"              # mov edx, [eax]        (STUB_H1(0))
+            b"\xff\x52\x0c"          # call [edx + 0x0c]     (vtable call on stub_ret_buf!)
+            b"\x5e\x5b\xc3"          # pop esi; pop ebx; ret
+        )
+        ext: dict[str, object] = {}
+        h1, h2, ptr_args, vt_calls = gbg._x86_discover_ptr_fields(
+            synth_x86,
+            0x00401000,
+            has_ecx_ptr=True,
+            ptr_stack_arg_indices=set(),
+            out_ext=ext,
+        )
+        # Prologue `push ebx; push esi` must NOT inflate vtable call stdcall_bytes!
+        self.assertEqual(vt_calls, [(0x0, 0x14, 0)])
+        self.assertIn(0x4, h1)
+        self.assertIn(0x0, h2)
+        self.assertIn(0x8, ext["hop3_offsets"])
+        self.assertEqual(ext["hop2_vtable_calls"], [(0xC, 0)])
+        self.assertIn(0x0, ext["stub_ret_hop1"])
+        self.assertEqual(ext["stub_ret_vtable_calls"], [(0xC, 0)])
+        self.assertTrue(bool(ext["discovered_ptr_ret_vas"]))
+
+        # 2. End-to-end emission with `acyclic_ptr_seed=True` + stub_ret_buf seeding + all static gates.
+        raw_c = f"""
+uint FUN_{vas['giant_caller']:08x}(int *param_1)
+{{
+    int *piVar1;
+    piVar1 = (int *)FUN_{vas['small_helper']:08x}(param_1);
+    return (uint)(*piVar1 + *param_1);
+}}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            pe_path = tmp_path / "synth_w46c.exe"
+            pe_path.write_bytes(pe_bytes)
+            decomp_json = {
+                "schema": gbg.DECOMP_SCHEMA,
+                "tool_version": "12.1.4-mock",
+                "functions": [
+                    {
+                        "va": f"0x{vas['giant_caller']:08x}",
+                        "size": 555,
+                        "calling_convention": "__cdecl",
+                        "return_type": "uint",
+                        "params": [
+                            {"name": "param_1", "type": "int *", "storage": "Stack[0x4]:4"},
+                        ],
+                        "decompiled_c": raw_c,
+                        "status": "ok",
+                        "error": None,
+                    }
+                ],
+            }
+            prof_dir = tmp_path / "synth_w46c_giant"
+            summary = gbg.emit_profile_from_decomp(
+                decomp_json,
+                image_path=pe_path,
+                out_dir=prof_dir,
+                profile_name="synth_w46c_giant",
+                zero_seed_scratch=True,
+                acyclic_ptr_seed=True,
+            )
+            self.assertEqual(summary["function_count"], 1)
+            prof = json.loads((prof_dir / "profile.json").read_text(encoding="utf-8"))
+            cpp_text = (prof_dir / "synth_w46c_giant.cpp").read_text(encoding="utf-8")
+            fix_text = (prof_dir / "fixture_entry.cpp").read_text(encoding="utf-8")
+
+            # Verify acyclic 2-level L0->L1->L2->NULL seeds in both profile.json and fixture_entry.cpp
+            mws = prof["scenarios"][0]["memory_writes"]
+            self.assertTrue(any(mw["va"] == "0x30000000" and mw["value"] == "0x30001000" for mw in mws))
+            self.assertTrue(any(mw["va"] == "0x30001000" and mw["value"] == "0x30002000" for mw in mws))
+            self.assertIn("g_scratch[base_w + w] = l1;", fix_text)
+            self.assertIn("g_scratch[base_w + 1024u + w] = l2;", fix_text)
+            # Verify stub_ret_buf reset hook in both .cpp and fixture_entry.cpp
+            self.assertIn("win2win_reset_stub_ret_buf", cpp_text)
+            self.assertIn("win2win_reset_stub_ret_buf();", fix_text)
+
+            # Gate 1: classify_widths 0 unknown
+            hpp_path = prof_dir / "synth_w46c_giant.hpp"
+            cpp_path = prof_dir / "synth_w46c_giant.cpp"
+            width_report = classify_widths.classify_files([hpp_path], include_dirs=[prof_dir])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+
+            # Gate 2: widen_x64 0 violations
+            manifest_path = tmp_path / "widen_manifest.json"
+            manifest_path.write_text(
+                json.dumps({
+                    "schema": widen_x64.MANIFEST_SCHEMA,
+                    "module": "synth_w46c_giant",
+                    "sources": [str(hpp_path), str(cpp_path)],
+                    "fixed_wire_structs": [],
+                }),
+                encoding="utf-8",
+            )
+            widened_dir = tmp_path / "widened_out"
+            widen_report = widen_x64.run_widening(manifest_path, widened_dir)
+            self.assertEqual(widen_report["status"], "passed", msg=json.dumps(widen_report, indent=2))
+            for f_rep in widen_report["files"]:
+                self.assertEqual(f_rep["violations"], [], msg=json.dumps(f_rep, indent=2))
+
+            # Gate 3: MSVC x86 /W4 /WX and MSVC x64 /W4 /WX /O2
+            msvc32 = _find_msvc_x86_env()
+            if msvc32 is not None:
+                cl32 = shutil.which("cl.exe", path=msvc32.get("Path") or msvc32.get("PATH"))
+                if cl32:
+                    p32 = subprocess.run(
+                        [cl32, "/nologo", "/c", "/W4", "/WX", "/std:c++20", "/EHsc",
+                         f"/Fo{tmp_path / 'w46c_x86.obj'}", str(cpp_path)],
+                        env=msvc32, capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(p32.returncode, 0, msg=f"MSVC x86 failed:\n{p32.stdout}\n{p32.stderr}")
+
+            msvc64 = _find_msvc_x64_env()
+            if msvc64 is not None:
+                cl64, env64 = msvc64
+                widened_cpp = next(widened_dir.rglob("synth_w46c_giant.cpp"))
+                p64 = subprocess.run(
+                    [cl64, "/nologo", "/c", "/W4", "/WX", "/O2", "/std:c++20", "/EHsc",
+                     f"/I{widened_cpp.parent}", f"/Fo{tmp_path / 'w46c_x64.obj'}", str(widened_cpp)],
+                    env=env64, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p64.returncode, 0, msg=f"MSVC x64 failed:\n{p64.stdout}\n{p64.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

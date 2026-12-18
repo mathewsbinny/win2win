@@ -676,6 +676,161 @@ int main() {
             self.assertEqual(iat_map[0x00401060].qualified_name, "KERNEL32.dll!GetCurrentProcessId")
             self.assertTrue(iat_map[0x00401060].is_thunk)
 
+    def test_data_and_rdata_fnptr_slot_resolution_audit_and_link(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synth_data_fnptr.exe"
+            # Start from synthetic PE32 and add a 3rd `.data` section with initialized + BSS space
+            _build_synthetic_pe32_with_imports(pe_path)
+            raw = bytearray(pe_path.read_bytes())
+            # Append 0x200 raw bytes for `.data` at file offset 0x600 (RVA 0x3000, VA 0x00403000)
+            raw.extend(b"\x00" * 0x200)
+            # Update NumberOfSections = 3 (COFF header at 0x84 + 2)
+            struct.pack_into("<H", raw, 0x86, 3)
+            # Update SizeOfImage = 0x4000 (opt at 0x98 + 56)
+            struct.pack_into("<I", raw, 0x98 + 56, 0x4000)
+            # Add 3rd section header `.data` at 0x178 + 80 = 0x1C8
+            # VirtualSize=0x400 (includes BSS 0x3200..0x3400), RawSize=0x200, RawPtr=0x600, Chars=0xC0000040
+            struct.pack_into(
+                "<8sIIIIIIHHI",
+                raw,
+                0x178 + 80,
+                b".data\x00\x00\x00",
+                0x400,
+                0x3000,
+                0x200,
+                0x600,
+                0,
+                0,
+                0,
+                0,
+                0xC0000040,
+            )
+            # Populate `.rdata` slot at RVA 0x20F0 (file offset 0x4F0, VA 0x004020F0) -> 0x0040100C (IAT thunk)
+            struct.pack_into("<I", raw, 0x4F0, 0x0040100C)
+            # Populate `.data` slot at RVA 0x3000 (file offset 0x600, VA 0x00403000) -> 0x00402000 (recovered leaf)
+            struct.pack_into("<I", raw, 0x600, 0x00402000)
+            # Leave `.data` slot at VA 0x00403004 = 0x00000000 (null, must NOT resolve)
+            pe_path.write_bytes(bytes(raw))
+
+            prof_root = tmp_path / "profiles"
+            mod_a, mod_b = _create_synthetic_profiles(prof_root)
+            # mod_a calls `.data` fnptr slot 0x00403000 (-> recovered leaf 0x00402000)
+            cpp_a = (mod_a / "synth_caller_mod.cpp").read_text(encoding="utf-8")
+            cpp_a = cpp_a.replace("0x00999999u", "0x00403000u")
+            (mod_a / "synth_caller_mod.cpp").write_text(cpp_a, encoding="utf-8")
+            # mod_b calls `.rdata` fnptr slot 0x004020F0 (-> IAT thunk 0x0040100C)
+            cpp_b = (mod_b / "synth_callee_mod.cpp").read_text(encoding="utf-8")
+            cpp_b = cpp_b.replace("0x00999999u", "0x004020F0u")
+            (mod_b / "synth_callee_mod.cpp").write_text(cpp_b, encoding="utf-8")
+
+            sym_idx = dcl.index_recovered_profiles(profile_dirs=[mod_a, mod_b])
+            iat_map = dcl.parse_pe32_iat_map(pe_path)
+            dfp_map = dcl.resolve_pe32_data_fnptr_slots(
+                pe_path,
+                [0x00403000, 0x00403004, 0x00403250, 0x004020F0],
+                sym_index=sym_idx,
+                iat_map=iat_map,
+            )
+            self.assertIn(0x00403000, dfp_map)
+            self.assertTrue(dfp_map[0x00403000].is_writable)
+            self.assertEqual(dfp_map[0x00403000].section_name, ".data")
+            self.assertEqual(dfp_map[0x00403000].initial_target_va, 0x00402000)
+            self.assertEqual(dfp_map[0x00403000].target_kind, "direct")
+
+            self.assertIn(0x004020F0, dfp_map)
+            self.assertFalse(dfp_map[0x004020F0].is_writable)
+            self.assertEqual(dfp_map[0x004020F0].section_name, ".rdata")
+            self.assertEqual(dfp_map[0x004020F0].initial_target_va, 0x0040100C)
+            self.assertEqual(dfp_map[0x004020F0].target_kind, "iat")
+
+            self.assertNotIn(0x00403004, dfp_map)  # null-initialized
+            self.assertNotIn(0x00403250, dfp_map)  # BSS beyond raw data
+
+            # Audit links via CLI
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(LINKER_SCRIPT),
+                    "--profiles-dir",
+                    str(prof_root),
+                    "--audit-links",
+                    "--iat-pe",
+                    str(pe_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["direct_linkable_sites"], 3)
+            self.assertEqual(report["iat_bridged_sites"], 0)
+            self.assertEqual(report["data_fnptr_resolved_sites"], 2)
+            self.assertEqual(report["combined_resolved_sites"], 5)
+            self.assertAlmostEqual(report["combined_resolved_pct"], 100.0)
+            self.assertEqual(report["remaining_stub_sites"], 0)
+            self.assertEqual(report["unique_data_fnptr_resolved_vas"], 2)
+            self.assertEqual(len(report["top_data_fnptr_slots"]), 2)
+
+            # Link modules and verify MSVC /W4 /WX compilation of data-fnptr adapters
+            out_dir = tmp_path / "linked_dfp"
+            manifest = dcl.link_modules(module_dirs=[mod_a, mod_b], out_dir=out_dir, iat_pe=pe_path)
+            self.assertEqual(manifest["total_rewritten_direct_calls"], 3)
+            self.assertEqual(manifest["total_data_fnptr_calls"], 2)
+            self.assertEqual(manifest["unique_data_fnptr_adapters_emitted"], 2)
+            self.assertEqual(manifest["total_remaining_stub_calls"], 0)
+            rewritten_a = (out_dir / "synth_caller_mod.cpp").read_text(encoding="utf-8")
+            rewritten_b = (out_dir / "synth_callee_mod.cpp").read_text(encoding="utf-8")
+            decls = (out_dir / "win2win_linked_decls.hpp").read_text(encoding="utf-8")
+            self.assertIn("win2win::linked::w2w_data_fnptr_00403000(", rewritten_a)
+            self.assertIn("win2win::linked::w2w_data_fnptr_004020F0(", rewritten_b)
+            self.assertIn("w2w_direct_00402000(", decls)
+            self.assertIn("w2w_iat_0040100C(", decls)
+
+            driver = out_dir / "driver_dfp.cpp"
+            driver.write_text(
+                """#include <cstdint>
+#include "synth_caller_mod.hpp"
+#include "win2win_linked_decls.hpp"
+
+int main() {
+    win2win::recovered::SynthCallerObject obj{};
+    obj.words[0] = 10u;
+    win2win::recovered::SynthCallerOps ops{};
+    const std::uint32_t self_va = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&obj));
+    const std::uint32_t r = win2win::recovered::synth_caller_00401000(&obj, self_va, 2u, 3u, &ops);
+    // leaf(10, 2, 3) = 10 + 6 + 15 = 31
+    // helper -> rdata->iat (no hook => 0) + 7 = 7
+    // data_fnptr(0x00403000 -> leaf(10, 3, 0)) = 10 + 9 + 0 = 19
+    // total = 31 + 7 + 19 = 57
+    if (r != 57u || win2win::linked::g_data_fnptr_calls_executed.load() != 2u) {
+        return 1;
+    }
+    return 0;
+}
+""",
+                encoding="utf-8",
+            )
+            build = _compile_and_link_msvc_x86(
+                out_dir,
+                ["synth_caller_mod.cpp", "synth_callee_mod.cpp", "driver_dfp.cpp"],
+                "linked_dfp_test.exe",
+            )
+            self.assertEqual(
+                build.returncode,
+                0,
+                f"MSVC /W4 /WX build failed:\nSTDOUT:\n{build.stdout}\nSTDERR:\n{build.stderr}",
+            )
+            run = subprocess.run(
+                [str(out_dir / "linked_dfp_test.exe")],
+                cwd=out_dir,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(run.returncode, 0, f"linked_dfp_test.exe failed: {run.stdout} {run.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()
