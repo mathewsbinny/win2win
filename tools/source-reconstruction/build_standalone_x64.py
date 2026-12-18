@@ -117,6 +117,22 @@ def find_vcvars64() -> Path | None:
     return None
 
 
+def find_lld_link() -> Path | None:
+    """Locate LLVM `lld-link.exe` on PATH or in standard LLVM installation directories."""
+    for name in ("lld-link", "lld-link.exe"):
+        found = shutil.which(name)
+        if found:
+            return Path(found)
+    for env_var, default_root in (
+        ("ProgramFiles", r"C:\Program Files"),
+        ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+    ):
+        cand = Path(os.environ.get(env_var, default_root)) / "LLVM" / "bin" / "lld-link.exe"
+        if cand.is_file():
+            return cand
+    return None
+
+
 def verify_pe32_plus_x64(exe_path: Path) -> dict[str, object]:
     """Parse and validate that `exe_path` is a valid Win64 AMD64 PE32+ executable with HIGHENTROPYVA."""
     data = exe_path.read_bytes()
@@ -1517,7 +1533,8 @@ def _compile_standalone_msvc_x64(
     exe_name: str,
     compile_batch_size: int = 40,
     continue_on_compile_error: bool = False,
-) -> tuple[subprocess.CompletedProcess[str], float, int]:
+    use_lld_link: bool = False,
+) -> tuple[subprocess.CompletedProcess[str], float, int, str]:
     """Compile and link all widened x64 `.cpp` TUs into a Win64 PE32+ `.exe` with MSVC `/W4 /WX`."""
     obj_dir = out_dir / "obj"
     if obj_dir.exists():
@@ -1605,9 +1622,23 @@ def _compile_standalone_msvc_x64(
             bat_lines.append(f'cl.exe @"{brsp}"')
             bat_lines.append("if errorlevel 1 exit /b %errorlevel%")
 
+    linker_used = "link.exe"
+    link_cmd = f'link.exe @"{link_rsp}"'
+    if use_lld_link:
+        lld_path = find_lld_link()
+        if lld_path is not None:
+            linker_used = "lld-link"
+            link_cmd = f'"{lld_path}" @"{link_rsp}"'
+        else:
+            print(
+                "[build_standalone_x64] --use-lld-link requested, but lld-link.exe was not found; "
+                "falling back to MSVC link.exe.",
+                file=sys.stderr,
+            )
+
     bat_lines.extend(
         [
-            f'link.exe @"{link_rsp}"',
+            link_cmd,
             "exit /b %errorlevel%",
         ]
     )
@@ -1620,7 +1651,7 @@ def _compile_standalone_msvc_x64(
         check=False,
     )
     elapsed = time.monotonic() - t0
-    return proc, elapsed, len(batch_rsps)
+    return proc, elapsed, len(batch_rsps), linker_used
 
 
 def _run_determinism_launches(
@@ -1728,6 +1759,7 @@ def build_standalone_x64(
     skip_unwidenable: bool = False,
     excluded_modules: Sequence[str] | None = None,
     image_bridge_pe: Path | None = None,
+    use_lld_link: bool = False,
 ) -> dict[str, object]:
     """Direct-link & widen modules via `widen_x64.py`, compile native AMD64 PE32+, and verify."""
     if not exe_name.lower().endswith(".exe"):
@@ -1761,6 +1793,7 @@ def build_standalone_x64(
     build_proc: subprocess.CompletedProcess[str] | None = None
     compile_sec = 0.0
     compile_batches = 0
+    linker_used = "link.exe"
 
     for attempt in range(max_attempts):
         if not dirs:
@@ -1881,13 +1914,14 @@ def build_standalone_x64(
         )
 
         # Step 4: Compile & link with chunked /MP MSVC x64 /W4 /WX /MACHINE:X64 /HIGHENTROPYVA /DYNAMICBASE /Brepro
-        build_proc, compile_sec, compile_batches = _compile_standalone_msvc_x64(
+        build_proc, compile_sec, compile_batches, linker_used = _compile_standalone_msvc_x64(
             out_dir=out_path,
             widened_src_dir=widened_src_dir,
             sources=all_sources,
             exe_name=exe_name,
             compile_batch_size=compile_batch_size,
             continue_on_compile_error=skip_unwidenable,
+            use_lld_link=use_lld_link,
         )
         if build_proc.returncode == 0:
             break
@@ -1982,6 +2016,7 @@ def build_standalone_x64(
         ],
         "compile_batch_size": max(1, int(compile_batch_size)),
         "compile_batches": compile_batches,
+        "linker": linker_used,
         "compiler_warnings": 0,
         "compile_seconds": round(compile_sec, 2),
         "pe32_plus": pe_info,
@@ -2086,6 +2121,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Parallel worker count for x64 source widening (default: auto up to 8).",
     )
     parser.add_argument(
+        "--use-lld-link",
+        action="store_true",
+        default=False,
+        help="Use LLVM lld-link instead of MSVC link.exe when available (cleanly falls back to link.exe if not installed).",
+    )
+    parser.add_argument(
         "--json-out",
         type=Path,
         help="Optional additional path to write win2win.standalone-x64-build.v1 JSON.",
@@ -2146,6 +2187,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         skip_unwidenable=args.skip_unwidenable,
         excluded_modules=excluded,
         image_bridge_pe=args.image_bridge_pe,
+        use_lld_link=args.use_lld_link,
     )
     payload = json.dumps(report, indent=2)
     if args.json_out:

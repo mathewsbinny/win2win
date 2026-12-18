@@ -94,6 +94,22 @@ def find_vcvars_x86() -> Path | None:
     return vcvars32
 
 
+def find_lld_link() -> Path | None:
+    """Locate LLVM `lld-link.exe` on PATH or in standard LLVM installation directories."""
+    for name in ("lld-link", "lld-link.exe"):
+        found = shutil.which(name)
+        if found:
+            return Path(found)
+    for env_var, default_root in (
+        ("ProgramFiles", r"C:\Program Files"),
+        ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+    ):
+        cand = Path(os.environ.get(env_var, default_root)) / "LLVM" / "bin" / "lld-link.exe"
+        if cand.is_file():
+            return cand
+    return None
+
+
 def verify_pe32_x86(exe_path: Path) -> dict[str, object]:
     """Parse and validate that `exe_path` is a valid Win32 PE32 x86 executable."""
     data = exe_path.read_bytes()
@@ -1311,7 +1327,8 @@ def _compile_standalone_msvc_x86(
     sources: Sequence[str],
     exe_name: str,
     compile_batch_size: int = 40,
-) -> tuple[subprocess.CompletedProcess[str], float]:
+    use_lld_link: bool = False,
+) -> tuple[subprocess.CompletedProcess[str], float, str]:
     """Compile and link all `.cpp` files into a Win32 PE32 `.exe` with MSVC `/W4 /WX`."""
     obj_dir = out_dir / "obj"
     obj_dir.mkdir(parents=True, exist_ok=True)
@@ -1384,9 +1401,23 @@ def _compile_standalone_msvc_x86(
     for brsp in batch_rsps:
         bat_lines.append(f'cl.exe @"{brsp}"')
         bat_lines.append("if errorlevel 1 exit /b %errorlevel%")
+    linker_used = "link.exe"
+    link_cmd = f'link.exe @"{link_rsp}"'
+    if use_lld_link:
+        lld_path = find_lld_link()
+        if lld_path is not None:
+            linker_used = "lld-link"
+            link_cmd = f'"{lld_path}" @"{link_rsp}"'
+        else:
+            print(
+                "[build_standalone_win32] --use-lld-link requested, but lld-link.exe was not found; "
+                "falling back to MSVC link.exe.",
+                file=sys.stderr,
+            )
+
     bat_lines.extend(
         [
-            f'link.exe @"{link_rsp}"',
+            link_cmd,
             "exit /b %errorlevel%",
         ]
     )
@@ -1399,7 +1430,7 @@ def _compile_standalone_msvc_x86(
         check=False,
     )
     elapsed = time.monotonic() - t0
-    return proc, elapsed
+    return proc, elapsed, linker_used
 
 
 def _run_determinism_launches(
@@ -1486,6 +1517,7 @@ def build_standalone_win32(
     iat_pe: Path | None = None,
     compile_batch_size: int = 40,
     image_bridge_pe: Path | None = None,
+    use_lld_link: bool = False,
 ) -> dict[str, object]:
     """Direct-link modules, generate Win32 runtime/harness, compile PE32 x86, and verify."""
     if not exe_name.lower().endswith(".exe"):
@@ -1599,11 +1631,12 @@ def build_standalone_win32(
     )
 
     all_sources = [*rewritten_cpps, "standalone_main.cpp"]
-    build_proc, compile_sec = _compile_standalone_msvc_x86(
+    build_proc, compile_sec, linker_used = _compile_standalone_msvc_x86(
         out_dir=out_path,
         sources=all_sources,
         exe_name=exe_name,
         compile_batch_size=compile_batch_size,
+        use_lld_link=use_lld_link,
     )
     if build_proc.returncode != 0:
         raise RuntimeError(
@@ -1660,6 +1693,7 @@ def build_standalone_win32(
             "/MACHINE:X86",
             "/Brepro",
         ],
+        "linker": linker_used,
         "compiler_warnings": 0,
         "compile_seconds": round(compile_sec, 2),
         "pe32": pe_info,
@@ -1746,6 +1780,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Max translation units per MSVC /MP cl.exe batch (default: 40).",
     )
     parser.add_argument(
+        "--use-lld-link",
+        action="store_true",
+        default=False,
+        help="Use LLVM lld-link instead of MSVC link.exe when available (cleanly falls back to link.exe if not installed).",
+    )
+    parser.add_argument(
         "--json-out",
         type=Path,
         help="Optional additional path to write win2win.standalone-win32-build.v1 JSON.",
@@ -1796,6 +1836,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         iat_pe=args.iat_pe,
         compile_batch_size=args.compile_batch_size,
         image_bridge_pe=args.image_bridge_pe,
+        use_lld_link=args.use_lld_link,
     )
     payload = json.dumps(report, indent=2)
     if args.json_out:

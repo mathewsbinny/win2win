@@ -711,6 +711,53 @@ std::int32_t __cdecl bad_narrow_00409000(void* p) {
             self.assertEqual(bad_proc.returncode, 3)
             self.assertIn("PeImageBridge load failed", bad_proc.stderr)
 
+    def test_use_lld_link_option_and_fallback(self) -> None:
+        from unittest import mock
+
+        parser = bs64._build_arg_parser()
+        default_args = parser.parse_args(["--out-dir", "out"])
+        self.assertFalse(default_args.use_lld_link)
+        lld_args = parser.parse_args(["--out-dir", "out", "--use-lld-link"])
+        self.assertTrue(lld_args.use_lld_link)
+
+        with tempfile.TemporaryDirectory(prefix="win2win_lld_x64_") as tmp:
+            tmp_path = Path(tmp)
+            mod_a, mod_b, mod_c = _create_synthetic_3mod_profiles(tmp_path / "profiles")
+
+            # Fallback path when lld-link is not installed
+            out_fb = tmp_path / "out_fallback"
+            with mock.patch.object(bs64, "find_lld_link", return_value=None):
+                rep_fb = bs64.build_standalone_x64(
+                    module_dirs=[mod_a, mod_b, mod_c],
+                    out_dir=out_fb,
+                    exe_name="synth_fb_x64.exe",
+                    launches=2,
+                    entry_vas=[0x00401000],
+                    use_lld_link=True,
+                )
+            self.assertEqual(rep_fb["linker"], "link.exe")
+            self.assertTrue(rep_fb["pe32_plus"]["valid_pe32_plus_x64"])
+            self.assertTrue(rep_fb["verification"]["deterministic"])
+
+            # Real lld-link path when installed
+            if bs64.find_lld_link() is not None:
+                out_lld = tmp_path / "out_lld"
+                rep_lld = bs64.build_standalone_x64(
+                    module_dirs=[mod_a, mod_b, mod_c],
+                    out_dir=out_lld,
+                    exe_name="synth_lld_x64.exe",
+                    launches=2,
+                    entry_vas=[0x00401000],
+                    use_lld_link=True,
+                )
+                self.assertEqual(rep_lld["linker"], "lld-link")
+                self.assertTrue(rep_lld["pe32_plus"]["valid_pe32_plus_x64"])
+                self.assertTrue(rep_lld["verification"]["deterministic"])
+                self.assertEqual(
+                    rep_lld["verification"]["output_sha256"],
+                    rep_fb["verification"]["output_sha256"],
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

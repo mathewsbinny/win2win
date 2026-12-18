@@ -1190,6 +1190,130 @@ uint FUN_{vas['giant_caller']:08x}(uint *param_1)
             finally:
                 gbg.subprocess.run = orig_subproc_run
 
+    def test_wave43c_normalizer_yield_fixes_and_x64_widening(self) -> None:
+        """Wave 43C fixes: pointer local zero-init, nested scalar+ptr casts, LOCK/UNLOCK,
+        partial-arg memmove, C++20 string literal const_cast, ptr-to-int & mismatched-ptr stores,
+        (float)ptr reinterpretation, and stack0x backing buffers."""
+        pe_bytes, vas = _build_synthetic_pe32()
+        raw_c = f"""
+uint FUN_{vas['giant_leaf']:08x}(uint *param_1, float *param_2)
+{{
+    int *unaff_EDI;
+    uint *puVar1;
+    char *pcVar2;
+    int *piVar3;
+    float fVar4;
+    uint uVar5;
+    puVar1 = param_1;
+    piVar3 = (int *)(uint)puVar1;
+    pcVar2 = "SYNTH_LITERAL";
+    pcVar2 = &stack0x00000010;
+    piVar3 = puVar1;
+    *puVar1 = puVar1 + 2;
+    puVar1[1] = &stack0x00000010;
+    fVar4 = (float)param_2;
+    LOCK();
+    uVar5 = (uint)unaff_EDI + (uint)piVar3 + (uint)pcVar2 + (uint)(int)fVar4;
+    UNLOCK();
+    memmove();
+    memmove(puVar1, piVar3);
+    return uVar5;
+}}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            pe_path = tmp_path / "synth_w43c.exe"
+            pe_path.write_bytes(pe_bytes)
+            decomp_json = {
+                "schema": gbg.DECOMP_SCHEMA,
+                "tool_version": "12.1.4-mock",
+                "functions": [
+                    {
+                        "va": f"0x{vas['giant_leaf']:08x}",
+                        "size": vas["giant_leaf_size"],
+                        "calling_convention": "__cdecl",
+                        "return_type": "uint",
+                        "params": [
+                            {"name": "param_1", "type": "uint *", "storage": "Stack[0x4]:4"},
+                            {"name": "param_2", "type": "float *", "storage": "Stack[0x8]:4"},
+                        ],
+                        "decompiled_c": raw_c,
+                        "status": "ok",
+                        "error": None,
+                    }
+                ],
+            }
+            prof_dir = tmp_path / "synth_w43c_giant"
+            summary = gbg.emit_profile_from_decomp(
+                decomp_json,
+                image_path=pe_path,
+                out_dir=prof_dir,
+                profile_name="synth_w43c_giant",
+            )
+            self.assertEqual(summary["function_count"], 1)
+            hpp_path = prof_dir / "synth_w43c_giant.hpp"
+            cpp_path = prof_dir / "synth_w43c_giant.cpp"
+            cpp_text = cpp_path.read_text(encoding="utf-8")
+
+            # Verify every Wave 43C normalizer transformation.
+            self.assertIn("std::int32_t *unaff_EDI = {};", cpp_text)
+            self.assertIn("std::uint8_t stack0x00000010_buf[64] = {};", cpp_text)
+            self.assertIn('const_cast<char*>("SYNTH_LITERAL")', cpp_text)
+            self.assertIn("win2win::ghidra_intrinsics::LOCK();", cpp_text)
+            self.assertIn("win2win::ghidra_intrinsics::UNLOCK();", cpp_text)
+            self.assertIn("win2win::ghidra_intrinsics::to_u32(puVar1 + 2);", cpp_text)
+            self.assertIn("win2win::ghidra_intrinsics::ptr_cast<char*>(&stack0x00000010);", cpp_text)
+            self.assertIn("win2win::ghidra_intrinsics::ptr_cast<std::int32_t*>(puVar1);", cpp_text)
+            self.assertIn(
+                "win2win::ghidra_intrinsics::u32_to_f32(win2win::ghidra_intrinsics::to_u32(param_2))",
+                cpp_text,
+            )
+
+            # Gate 1: classify_widths 0 unknown
+            width_report = classify_widths.classify_files([hpp_path], include_dirs=[prof_dir])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+
+            # Gate 2: widen_x64 0 violations
+            manifest_path = tmp_path / "widen_manifest.json"
+            manifest_path.write_text(
+                json.dumps({
+                    "schema": widen_x64.MANIFEST_SCHEMA,
+                    "module": "synth_w43c_giant",
+                    "sources": [str(hpp_path), str(cpp_path)],
+                    "fixed_wire_structs": [],
+                }),
+                encoding="utf-8",
+            )
+            widened_dir = tmp_path / "widened_out"
+            widen_report = widen_x64.run_widening(manifest_path, widened_dir)
+            self.assertEqual(widen_report["status"], "passed", msg=json.dumps(widen_report, indent=2))
+            for f_rep in widen_report["files"]:
+                self.assertEqual(f_rep["violations"], [], msg=json.dumps(f_rep, indent=2))
+
+            # Gate 3: MSVC x86 /W4 /WX and MSVC x64 /W4 /WX /O2
+            msvc32 = _find_msvc_x86_env()
+            if msvc32 is not None:
+                cl32 = shutil.which("cl.exe", path=msvc32.get("Path") or msvc32.get("PATH"))
+                if cl32:
+                    p32 = subprocess.run(
+                        [cl32, "/nologo", "/c", "/W4", "/WX", "/std:c++20", "/EHsc",
+                         f"/Fo{tmp_path / 'w43c_x86.obj'}", str(cpp_path)],
+                        env=msvc32, capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(p32.returncode, 0, msg=f"MSVC x86 failed:\n{p32.stdout}\n{p32.stderr}")
+
+            msvc64 = _find_msvc_x64_env()
+            if msvc64 is not None:
+                cl64, env64 = msvc64
+                widened_cpp = next(widened_dir.rglob("synth_w43c_giant.cpp"))
+                p64 = subprocess.run(
+                    [cl64, "/nologo", "/c", "/W4", "/WX", "/O2", "/std:c++20", "/EHsc",
+                     f"/I{widened_cpp.parent}", f"/Fo{tmp_path / 'w43c_x64.obj'}", str(widened_cpp)],
+                    env=env64, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p64.returncode, 0, msg=f"MSVC x64 failed:\n{p64.stdout}\n{p64.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

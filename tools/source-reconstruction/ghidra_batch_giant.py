@@ -426,6 +426,27 @@ inline std::uintptr_t to_uintptr(T v) noexcept {
     }
 }
 
+inline void LOCK() noexcept {}
+inline void UNLOCK() noexcept {}
+
+template <typename T>
+inline std::uint32_t to_u32(T v) noexcept {
+    if constexpr (std::is_pointer_v<T>) {
+        return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(v));
+    } else {
+        return static_cast<std::uint32_t>(v);
+    }
+}
+
+template <typename T>
+inline std::int32_t to_i32(T v) noexcept {
+    if constexpr (std::is_pointer_v<T>) {
+        return static_cast<std::int32_t>(static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(v)));
+    } else {
+        return static_cast<std::int32_t>(v);
+    }
+}
+
 inline std::uint32_t f32_bits(float f) noexcept {
     std::uint32_t u = 0u;
     std::memcpy(&u, &f, sizeof(u));
@@ -452,27 +473,51 @@ inline double u64_to_f64(std::uint64_t u) noexcept {
 
 template <typename D, typename S, typename N>
 inline void* ghidra_memmove(D dst, S src, N n) noexcept {
-    return std::memmove(
-        ptr_cast<void*>(dst),
-        ptr_cast<const void*>(src),
-        static_cast<std::size_t>(n));
+    auto* d = ptr_cast<volatile std::uint8_t*>(dst);
+    const auto* s = ptr_cast<const volatile std::uint8_t*>(src);
+    const auto count = static_cast<std::size_t>(n);
+    if (d == s || count == 0u) {
+        return ptr_cast<void*>(dst);
+    }
+    if (d < s) {
+        for (std::size_t i = 0u; i < count; ++i) {
+            d[i] = s[i];
+        }
+    } else {
+        for (std::size_t i = count; i > 0u; --i) {
+            d[i - 1u] = s[i - 1u];
+        }
+    }
+    return ptr_cast<void*>(dst);
 }
+
+inline void* ghidra_memmove(...) noexcept { return nullptr; }
 
 template <typename D, typename S, typename N>
 inline void* ghidra_memcpy(D dst, S src, N n) noexcept {
-    return std::memcpy(
-        ptr_cast<void*>(dst),
-        ptr_cast<const void*>(src),
-        static_cast<std::size_t>(n));
+    auto* d = ptr_cast<volatile std::uint8_t*>(dst);
+    const auto* s = ptr_cast<const volatile std::uint8_t*>(src);
+    const auto count = static_cast<std::size_t>(n);
+    for (std::size_t i = 0u; i < count; ++i) {
+        d[i] = s[i];
+    }
+    return ptr_cast<void*>(dst);
 }
+
+inline void* ghidra_memcpy(...) noexcept { return nullptr; }
 
 template <typename D, typename V, typename N>
 inline void* ghidra_memset(D dst, V val, N n) noexcept {
-    return std::memset(
-        ptr_cast<void*>(dst),
-        static_cast<int>(val),
-        static_cast<std::size_t>(n));
+    auto* d = ptr_cast<volatile std::uint8_t*>(dst);
+    const auto byte_val = static_cast<std::uint8_t>(static_cast<int>(val) & 0xFF);
+    const auto count = static_cast<std::size_t>(n);
+    for (std::size_t i = 0u; i < count; ++i) {
+        d[i] = byte_val;
+    }
+    return ptr_cast<void*>(dst);
 }
+
+inline void* ghidra_memset(...) noexcept { return nullptr; }
 
 } // namespace win2win::ghidra_intrinsics
 """
@@ -1405,10 +1450,10 @@ def normalize_ghidra_c(raw_c: str) -> str:
         flags=re.MULTILINE,
     )
 
-    # Normalize Ghidra `CONCAT/SUB/ZEXT/SEXT/CARRY/SCARRY/SBORROW/ROUND/SQRT` calls into
+    # Normalize Ghidra `CONCAT/SUB/ZEXT/SEXT/CARRY/SCARRY/SBORROW/ROUND/SQRT/LOCK/UNLOCK` calls into
     # explicit `win2win::ghidra_intrinsics::` calls (idempotent if already qualified).
     text = re.sub(
-        r"(?<!::)\b((?:CONCAT|SUB|ZEXT|SEXT)\d{2}|(?:S?CARRY|SBORROW)\d|INT_(?:S?CARRY|SBORROW)|ROL[124]|ROR[124]|ABS|ROUND|SQRT|sqrtss|rsqrtss|POPCOUNT|LZCOUNT)\s*\(",
+        r"(?<!::)\b((?:CONCAT|SUB|ZEXT|SEXT)\d{2}|(?:S?CARRY|SBORROW)\d|INT_(?:S?CARRY|SBORROW)|ROL[124]|ROR[124]|ABS|ROUND|SQRT|sqrtss|rsqrtss|POPCOUNT|LZCOUNT|LOCK|UNLOCK)\s*\(",
         r"win2win::ghidra_intrinsics::\1(",
         text,
     )
@@ -1418,6 +1463,10 @@ def normalize_ghidra_c(raw_c: str) -> str:
         r"win2win::ghidra_intrinsics::ghidra_\1(",
         text,
     )
+    # In C++20 (/std:c++20), string literals are `const char[N]` and do not implicitly convert
+    # to `char*`. Wrap string literal expressions (including adjacent concatenated literals)
+    # in `const_cast<char*>(...)` so Ghidra's C-style `char *p = "...";` compiles cleanly.
+    text = _wrap_c_string_literals(text)
     # C++20 forbids a label immediately before `}` (MSVC C5299); insert an empty statement `;`.
     text = re.sub(
         r"(^[ \t]*[A-Za-z_][A-Za-z0-9_]*\s*:\s*\n)([ \t]*\})",
@@ -1432,6 +1481,25 @@ def normalize_ghidra_c(raw_c: str) -> str:
 _PTR_CAST_TYPE_RE = re.compile(
     r"\(\s*((?:const\s+)?(?:(?:std::[A-Za-z0-9_]+|void|char|bool|float|double)\s*(?:\*\s*)+|win2win::ghidra_intrinsics::code_fn_t\s*(?:\*\s*)*))\)"
 )
+_SCALAR_CAST_TYPE_RE = re.compile(
+    r"\(\s*(?:const\s+)?(?:std::[A-Za-z0-9_]+|char|bool|float|double)\s*\)"
+)
+_STRING_LITERAL_SEQ_RE = re.compile(
+    r'(?<!const_cast<char\*\>\()(?:"(?:[^"\\]|\\.)*"(?:\s*"(?:[^"\\]|\\.)*")*)'
+)
+
+
+def _wrap_c_string_literals(code: str) -> str:
+    """Wrap C string literal expressions in `const_cast<char*>(...)` for C++20 compatibility."""
+    def _repl(m: re.Match[str]) -> str:
+        start = m.start()
+        # Avoid double-wrapping if already inside `const_cast<char*>("...")`.
+        prefix = code[max(0, start - 24) : start]
+        if prefix.rstrip().endswith("const_cast<char*>("):
+            return m.group(0)
+        return f"const_cast<char*>({m.group(0)})"
+
+    return _STRING_LITERAL_SEQ_RE.sub(_repl, code)
 _LOCAL_PTR_DECL_RE = re.compile(
     r"^\s*(?:const\s+)?(?:(?:std::[A-Za-z0-9_]+|void|char|bool|float|double)\s*(?:\*\s*)+|win2win::ghidra_intrinsics::code_fn_t\s*(?:\*\s*)*)([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|;)",
     re.MULTILINE,
@@ -1479,7 +1547,7 @@ def _parse_cast_operand_end(text: str, pos: int) -> int | None:
                 i += 1
             continue
         if text[i] == "(":
-            nested_cast = _PTR_CAST_TYPE_RE.match(text, i)
+            nested_cast = _PTR_CAST_TYPE_RE.match(text, i) or _SCALAR_CAST_TYPE_RE.match(text, i)
             if nested_cast is not None:
                 i = nested_cast.end()
                 while i < n and text[i] in " \t\r\n":
@@ -1500,7 +1568,22 @@ def _parse_cast_operand_end(text: str, pos: int) -> int | None:
         m_ident = re.match(r"[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*", text[i:])
         m_num = None if m_ident else re.match(r"0[xX][0-9a-fA-F]+[uUlL]*|\d+[uUlL]*", text[i:])
         if m_ident:
+            ident_str = m_ident.group(0)
             i += m_ident.end()
+            # Consume C++ template argument list `<...>` on casts/intrinsic helpers (e.g. `reinterpret_cast<std::uintptr_t>(x)`).
+            if i < n and text[i] == "<" and ident_str.rsplit("::", 1)[-1] in (
+                "reinterpret_cast",
+                "static_cast",
+                "const_cast",
+                "ptr_cast",
+                "to_intptr",
+                "to_uintptr",
+                "to_u32",
+                "to_i32",
+            ):
+                close_ang = _find_matching_delim(text, i, "<", ">")
+                if close_ang != -1:
+                    i = close_ang + 1
         elif m_num:
             i += m_num.end()
         else:
@@ -1650,6 +1733,17 @@ def widen_pointer_casts(
             r"reinterpret_cast<std::uintptr_t>(\1)",
             result,
         )
+        # Ghidra occasionally reinterprets a 32-bit pointer register/slot as a float: `(float)ptr_var`.
+        result = re.sub(
+            rf"\(\s*float\s*\)\s*\(\s*({alt})\s*\)",
+            r"win2win::ghidra_intrinsics::u32_to_f32(win2win::ghidra_intrinsics::to_u32(\1))",
+            result,
+        )
+        result = re.sub(
+            rf"\(\s*float\s*\)\s*({alt})\b(?!\s*(?:\[|->|\.|\())",
+            r"win2win::ghidra_intrinsics::u32_to_f32(win2win::ghidra_intrinsics::to_u32(\1))",
+            result,
+        )
 
     # 2. C-style pointer casts `(T *)expr` -> `win2win::ghidra_intrinsics::ptr_cast<T*>(expr)`
     result = _rewrite_c_pointer_casts(result)
@@ -1797,11 +1891,171 @@ _PE_GLOBAL_SYM_RE = re.compile(r"\b((_?DAT_|UNK_|[ufid]Ram)([0-9a-fA-F]{8}))\b")
 def zero_init_uninitialized_locals(body: str) -> str:
     """Zero-initialize uninitialized scalar/pointer local declarations to eliminate MSVC C4700."""
     return re.sub(
-        r"^(\s*(?:const\s+)?(?:std::[A-Za-z0-9_]+|win2win::ghidra_intrinsics::code_fn_t|void|char|bool|float|double)(?:\s*\*)*\s+(?!return\b|goto\b|else\b)[A-Za-z_][A-Za-z0-9_]*)\s*;\s*$",
+        r"^(\s*(?:const\s+)?(?:std::[A-Za-z0-9_]+|win2win::ghidra_intrinsics::code_fn_t|void|char|bool|float|double)(?:\s*\*+\s*|\s+)(?!return\b|goto\b|else\b)[A-Za-z_][A-Za-z0-9_]*)\s*;\s*$",
         r"\1 = {};",
         body,
         flags=re.MULTILINE,
     )
+
+
+_STACK_SLOT_RE = re.compile(r"\b(stack0x[0-9a-fA-F]+)\b")
+
+
+def materialize_ghidra_stack_slots(body: str) -> str:
+    """Declare local 64-byte backing buffers for Ghidra synthetic `stack0xNNNNNNNN` references."""
+    slots = sorted(set(_STACK_SLOT_RE.findall(body)))
+    if not slots:
+        return body
+    decls: list[str] = []
+    for slot in slots:
+        if re.search(rf"\b{re.escape(slot)}\s*(?:=|;|\[)", body):
+            # Check if already declared at line start (not just assigned).
+            if re.search(rf"^\s*(?:std::[A-Za-z0-9_]+|char|bool|float|double)\s*&?\s*{re.escape(slot)}\b", body, re.MULTILINE):
+                continue
+        decls.append(f"    std::uint8_t {slot}_buf[64] = {{}};")
+        decls.append(f"    std::uint8_t& {slot} = {slot}_buf[0];")
+    if not decls:
+        return body
+    return "\n".join(decls) + "\n" + body
+
+
+def normalize_pointer_to_int_stores(
+    body: str,
+    params_norm: list[tuple[str, str, bool, bool]],
+) -> str:
+    """Convert Ghidra implicit pointer-to-int and mismatched pointer-to-pointer assignments.
+
+    - Pointer-into-32-bit-integer-slot stores (`*puVar = p;`, `puVar[i] = &UNK_...;`,
+      `uVar = ptr_cast<...>(...);`) -> `win2win::ghidra_intrinsics::to_u32(...)` / `to_i32(...)`.
+    - Mismatched pointer-variable assignments (`char *pc = &stack0x...;`, `int32_t *pi = puVar;`,
+      `uint32_t ***p3 = p4;`) -> `win2win::ghidra_intrinsics::ptr_cast<TargetPtrType>(rhs)`.
+    """
+    # Collect declared scalar int32/uint32 vars, single-star int32*/uint32* vars, and exact pointer var types.
+    u32_ptrs: set[str] = set()
+    i32_ptrs: set[str] = set()
+    u32_scalars: set[str] = set()
+    i32_scalars: set[str] = set()
+    all_ptr_vars: set[str] = set()
+    ptr_var_types: dict[str, str] = {}
+
+    for pt, pn, _is_ptr, _is_reg in params_norm:
+        pt_clean = re.sub(r"\s+", "", pt)
+        if pt_clean == "std::uint32_t*":
+            u32_ptrs.add(pn)
+            all_ptr_vars.add(pn)
+            ptr_var_types[pn] = pt_clean
+        elif pt_clean == "std::int32_t*":
+            i32_ptrs.add(pn)
+            all_ptr_vars.add(pn)
+            ptr_var_types[pn] = pt_clean
+        elif pt_clean == "std::uint32_t":
+            u32_scalars.add(pn)
+        elif pt_clean == "std::int32_t":
+            i32_scalars.add(pn)
+        elif pt_clean.endswith("*"):
+            all_ptr_vars.add(pn)
+            ptr_var_types[pn] = pt_clean
+
+    decl_re = re.compile(
+        r"^\s*(?:const\s+)?(?P<base>std::[A-Za-z0-9_]+|win2win::ghidra_intrinsics::code_fn_t|void|char|bool|float|double)"
+        r"(?P<stars>(?:\s*\*)*)\s*(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:=|;|\[)",
+        re.MULTILINE,
+    )
+    for m in decl_re.finditer(body):
+        base = m.group("base")
+        stars = m.group("stars").replace(" ", "")
+        name = m.group("name")
+        is_array = body[m.end() - 1] == "["
+        if is_array:
+            all_ptr_vars.add(name)
+            continue
+        if stars == "*":
+            all_ptr_vars.add(name)
+            ptr_var_types[name] = f"{base}*"
+            if base == "std::uint32_t":
+                u32_ptrs.add(name)
+            elif base == "std::int32_t":
+                i32_ptrs.add(name)
+        elif stars:
+            all_ptr_vars.add(name)
+            ptr_var_types[name] = f"{base}{stars}"
+        else:
+            if base == "std::uint32_t":
+                u32_scalars.add(name)
+            elif base == "std::int32_t":
+                i32_scalars.add(name)
+
+    if not (u32_ptrs or i32_ptrs or u32_scalars or i32_scalars or ptr_var_types):
+        return body
+
+    ptr_var_alt = "|".join(re.escape(v) for v in sorted(all_ptr_vars, key=len, reverse=True)) if all_ptr_vars else ""
+
+    def _is_ptr_rhs(rhs: str) -> bool:
+        r = rhs.strip()
+        if not r:
+            return False
+        if r.startswith("&"):
+            return True
+        if r.startswith("win2win::ghidra_intrinsics::ptr_cast<"):
+            return True
+        if r.startswith("const_cast<char*>("):
+            return True
+        if ptr_var_alt and re.fullmatch(
+            rf"(?:{ptr_var_alt})(?:\s*[+-]\s*(?:0x[0-9a-fA-F]+|\d+|[A-Za-z_][A-Za-z0-9_]*))?",
+            r,
+        ):
+            return True
+        return False
+
+    assign_re = re.compile(
+        r"^(?P<indent>[ \t]*)(?P<lhs>\*[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*(?:\[[^\[\];]+\])?)\s*=\s*(?P<rhs>[^;=][^;]*?)\s*;\s*$",
+        re.MULTILINE,
+    )
+
+    def _repl(m: re.Match[str]) -> str:
+        lhs = m.group("lhs")
+        rhs = m.group("rhs").strip()
+
+        # Case 1: LHS is a declared pointer variable receiving an address-of or mismatched pointer variable.
+        if lhs in ptr_var_types:
+            dst_type = ptr_var_types[lhs]
+            if rhs.startswith("win2win::ghidra_intrinsics::ptr_cast<") or rhs in ("0", "0x0", "nullptr"):
+                return m.group(0)
+            if rhs.startswith("&") and (
+                re.match(r"^&\s*(?:stack0x[0-9a-fA-F]+|UNK_[0-9a-fA-F]{8}|_?DAT_[0-9a-fA-F]{8}|param_\d+)", rhs)
+            ):
+                if dst_type != "std::uint8_t*":
+                    return f"{m.group('indent')}{lhs} = win2win::ghidra_intrinsics::ptr_cast<{dst_type}>({rhs});"
+            elif rhs in ptr_var_types and ptr_var_types[rhs] != dst_type:
+                return f"{m.group('indent')}{lhs} = win2win::ghidra_intrinsics::ptr_cast<{dst_type}>({rhs});"
+            return m.group(0)
+
+        # Case 2: LHS is a 32-bit integer slot receiving a pointer expression.
+        if not _is_ptr_rhs(rhs):
+            return m.group(0)
+        helper: str | None = None
+        if lhs.startswith("*"):
+            base_var = lhs[1:]
+            if base_var in u32_ptrs:
+                helper = "to_u32"
+            elif base_var in i32_ptrs:
+                helper = "to_i32"
+        elif "[" in lhs:
+            base_var = lhs.split("[", 1)[0]
+            if base_var in u32_ptrs:
+                helper = "to_u32"
+            elif base_var in i32_ptrs:
+                helper = "to_i32"
+        else:
+            if lhs in u32_scalars:
+                helper = "to_u32"
+            elif lhs in i32_scalars:
+                helper = "to_i32"
+        if helper is None:
+            return m.group(0)
+        return f"{m.group('indent')}{lhs} = win2win::ghidra_intrinsics::{helper}({rhs});"
+
+    return assign_re.sub(_repl, body)
 
 
 def _read_pe_bytes_or_bss(pe: pefile.PE, rva: int, width: int) -> bytes | None:
@@ -2092,8 +2346,10 @@ def emit_profile_from_decomp(
                 if rn == "in_ECX":
                     calling_conv = "__thiscall"
             body = zero_init_uninitialized_locals(body)
+            body = materialize_ghidra_stack_slots(body)
             ptr_param_names = {pn for pt, pn, _, _ in params_norm if pt.endswith("*")}
             body = widen_pointer_casts(body, ptr_param_names)
+            body = normalize_pointer_to_int_stores(body, params_norm)
             float_param_names = {pn for pt, pn, _, _ in params_norm if pt == "float"}
             body = rewrite_float_bit_casts(body, float_param_names)
             params_norm = promote_ptr_like_int_params(body, params_norm)
@@ -2402,6 +2658,23 @@ void run_scenario(HANDLE out, int scenario) {{
 extern "C" double __cdecl _except1(
     unsigned long, int, double, double, unsigned long) {{
     return 0.0;
+}}
+#pragma function(memset, memcpy)
+extern "C" void* __cdecl memset(void* dst, int val, std::size_t n) {{
+    volatile unsigned char* p = static_cast<volatile unsigned char*>(dst);
+    const unsigned char b = static_cast<unsigned char>(val & 0xFF);
+    for (std::size_t i = 0u; i < n; ++i) {{
+        p[i] = b;
+    }}
+    return dst;
+}}
+extern "C" void* __cdecl memcpy(void* dst, const void* src, std::size_t n) {{
+    volatile unsigned char* d = static_cast<volatile unsigned char*>(dst);
+    const volatile unsigned char* s = static_cast<const volatile unsigned char*>(src);
+    for (std::size_t i = 0u; i < n; ++i) {{
+        d[i] = s[i];
+    }}
+    return dst;
 }}
 #endif
 
