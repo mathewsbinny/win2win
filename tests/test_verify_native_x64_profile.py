@@ -1,4 +1,4 @@
-"""End-to-end native x64 compilation and behavioral parity tests for all 58 BFBC2 profiles."""
+"""End-to-end native x64 compilation and behavioral parity tests for all 103 BFBC2 profiles."""
 
 from __future__ import annotations
 
@@ -77,6 +77,20 @@ EXPECTED_MODULES: tuple[str, ...] = (
     "engine_bulk_leaves_14",
     "engine_bulk_leaves_15",
     "engine_bulk_leaves_16",
+    "engine_bulk_leaves_17",
+    "engine_bulk_leaves_18",
+    "engine_bulk_leaves_19",
+    "engine_bulk_leaves_20",
+    "engine_bulk_leaves_21",
+    "engine_bulk_leaves_22",
+    "engine_bulk_leaves_23",
+    "engine_bulk_leaves_24",
+    "engine_bulk_leaves_25",
+    "engine_bulk_leaves_26",
+    *(f"engine_bulk_cfg_{i}" for i in range(0, 32)),
+    "frostbite_hot_path_callees_2",
+    "engine_ghidra_giant_0",
+    "frostbite_top_blockers",
 )
 
 EXPECTED_CHECKS: tuple[str, ...] = (
@@ -126,14 +140,20 @@ EXPECTED_CHECKS: tuple[str, ...] = (
     "frostbite_rtti_and_reflection",
     "frostbite_hot_path_callees",
     "engine_bulk_leaves_7_to_16",
+    "engine_bulk_leaves_17_to_26",
+    "engine_bulk_cfg_0_to_31",
+    "frostbite_hot_path_callees_2",
+    "engine_ghidra_giant_0",
+    "frostbite_top_blockers",
     "all_passed",
 )
 
 
 class TestVerifyNativeX64Profile(unittest.TestCase):
     def test_registered_modules_and_staging_helpers(self) -> None:
-        """All 58 BFBC2 profiles are registered and staging helpers guard/rename cleanly."""
-        self.assertEqual(len(verifier.TARGET_MODULES), 58)
+        """All 103 BFBC2 profiles are registered and staging helpers guard/rename cleanly."""
+        self.assertEqual(len(verifier.TARGET_MODULES), 103)
+        self.assertGreaterEqual(len(verifier.TARGET_MODULES), 100)
         self.assertEqual(
             tuple(m["module"] for m in verifier.TARGET_MODULES),
             EXPECTED_MODULES,
@@ -164,7 +184,7 @@ class TestVerifyNativeX64Profile(unittest.TestCase):
         "BFBC2 profiles not materialized locally (clean-room repo)",
     )
     def test_end_to_end_native_x64_widening_build_and_parity(self) -> None:
-        """Widen all 58 BFBC2 profiles, compile AMD64 PE32+ with /W4, and verify 10 launches."""
+        """Widen all 103 BFBC2 profiles, compile AMD64 PE32+ with /W4 /WX, and verify 10 launches."""
         with tempfile.TemporaryDirectory(prefix="w2w_native_x64_test_") as tmp:
             out_dir = Path(tmp) / "out"
             proc = subprocess.run(
@@ -182,7 +202,7 @@ class TestVerifyNativeX64Profile(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=300,
+                timeout=480,
             )
             diag = f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
             self.assertEqual(proc.returncode, 0, msg=diag)
@@ -203,7 +223,8 @@ class TestVerifyNativeX64Profile(unittest.TestCase):
             self.assertEqual(report["launches"], 10)
             self.assertEqual(len(report["launch_results"]), 10)
             self.assertGreaterEqual(report["median_ms"], 0.0)
-            self.assertEqual(len(report["modules"]), 58)
+            self.assertEqual(len(report["modules"]), 103)
+            self.assertGreaterEqual(report["total_widened_functions"], 30000)
             self.assertEqual(tuple(report["modules"]), EXPECTED_MODULES)
 
             for mod_name in EXPECTED_MODULES:

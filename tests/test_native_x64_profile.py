@@ -307,7 +307,7 @@ int main() {
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=240,
+                timeout=480,
             )
             diag = f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
             self.assertEqual(proc.returncode, 0, msg=diag)
@@ -328,7 +328,8 @@ int main() {
             self.assertEqual(report["launches"], 10)
             self.assertEqual(len(report["launch_results"]), 10)
             self.assertGreaterEqual(report["median_ms"], 0.0)
-            self.assertGreaterEqual(len(report["modules"]), 58)
+            self.assertGreaterEqual(len(report["modules"]), 100)
+            self.assertGreaterEqual(report["total_widened_functions"], 30000)
             for mod in EXPECTED_MODULES:
                 self.assertIn(mod, report["modules"])
 

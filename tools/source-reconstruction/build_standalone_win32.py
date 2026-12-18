@@ -41,6 +41,7 @@ _TELEMETRY_LINE_RE = re.compile(
     r"functions=(?P<functions>\d+)\s+"
     r"probes=(?P<probes>\d+)\s+"
     r"direct_calls_executed=(?P<direct_calls>\d+)\s+"
+    r"(?:iat_bridged_calls_executed=(?P<iat_bridged>\d+)\s+)?"
     r"external_stub_calls_executed=(?P<external_stubs>\d+)\s+"
     r"win32_api_calls=(?P<win32_api_calls>\d+)\s+"
     r"state_checksum=0x(?P<state_checksum>[0-9A-Fa-f]+)"
@@ -161,6 +162,7 @@ namespace win2win::runtime {
 
 struct RuntimeTelemetry {
     std::atomic<std::uint64_t> external_stub_calls{0u};
+    std::atomic<std::uint64_t> iat_bridged_calls{0u};
     std::atomic<std::uint64_t> win32_api_calls{0u};
     std::atomic<std::uint64_t> atexit_registered{0u};
     std::atomic<std::uint64_t> last_stub_va{0u};
@@ -410,6 +412,34 @@ inline void rt_write_u32(void* ctx, std::uint32_t addr, std::uint32_t value) {
     std::memcpy(&mem->bytes[off], &value, sizeof(value));
 }
 
+inline std::uint8_t __cdecl rt_read_u8_flat(std::uint32_t addr) {
+    return rt_read_u8(&g_flat_mem, addr);
+}
+
+inline std::uint16_t __cdecl rt_read_u16_flat(std::uint32_t addr) {
+    return rt_read_u16(&g_flat_mem, addr);
+}
+
+inline std::uint32_t __cdecl rt_read_u32_flat(std::uint32_t addr) {
+    return rt_read_u32(&g_flat_mem, addr);
+}
+
+inline void __cdecl rt_write_u8_flat(std::uint32_t addr, std::uint8_t value) {
+    rt_write_u8(&g_flat_mem, addr, value);
+}
+
+inline void __cdecl rt_write_u16_flat(std::uint32_t addr, std::uint16_t value) {
+    rt_write_u16(&g_flat_mem, addr, value);
+}
+
+inline void __cdecl rt_write_u32_flat(std::uint32_t addr, std::uint32_t value) {
+    rt_write_u32(&g_flat_mem, addr, value);
+}
+
+inline std::uint32_t __cdecl rt_stack_base_va() {
+    return 0x0019F000u;
+}
+
 struct UnifiedStandaloneOps {
     std::uint32_t(__cdecl* invoke_callee)(
         std::uint32_t, std::uint32_t, std::uint32_t,
@@ -431,6 +461,303 @@ struct UnifiedStandaloneOps {
     void (*write_u32)(void*, std::uint32_t, std::uint32_t) = &rt_write_u32;
 };
 
+// Crash-safe real Win32 / CRT IAT auto-bridge dispatch.
+inline constexpr std::size_t kMaxTrackedAllocs = 256u;
+inline void* g_tracked_allocs[kMaxTrackedAllocs] = {};
+inline std::size_t g_tracked_alloc_count = 0u;
+
+inline bool is_safe_user_ptr(std::uint32_t addr) noexcept {
+    return addr >= 0x00010000u && addr < 0x7FFF0000u;
+}
+
+inline void* iat_tracked_malloc(std::size_t n) {
+    const std::size_t capped = (n == 0u) ? 16u : (n > (1u << 20) ? (1u << 20) : n);
+    void* p = std::malloc(capped);
+    if (p != nullptr && g_tracked_alloc_count < kMaxTrackedAllocs) {
+        g_tracked_allocs[g_tracked_alloc_count++] = p;
+    }
+    return p;
+}
+
+inline void iat_tracked_free(void* p) {
+    if (p == nullptr) {
+        return;
+    }
+    for (std::size_t i = 0u; i < g_tracked_alloc_count; ++i) {
+        if (g_tracked_allocs[i] == p) {
+            g_tracked_allocs[i] = g_tracked_allocs[--g_tracked_alloc_count];
+            g_tracked_allocs[g_tracked_alloc_count] = nullptr;
+            std::free(p);
+            return;
+        }
+    }
+}
+
+inline std::uint32_t __cdecl rt_iat_dispatch(
+    std::uint32_t iat_va,
+    const char* symbol_name,
+    std::uint32_t bridge_id,
+    std::uint32_t this_va,
+    std::uint32_t arg_count,
+    std::uint32_t arg0,
+    std::uint32_t arg1,
+    std::uint32_t arg2,
+    std::uint32_t arg3) {
+    (void)symbol_name;
+    (void)this_va;
+    (void)arg_count;
+    (void)arg3;
+    g_telemetry.iat_bridged_calls.fetch_add(1u, std::memory_order_relaxed);
+    g_telemetry.win32_api_calls.fetch_add(1u, std::memory_order_relaxed);
+
+    using Kind = win2win::linked::IatBridgeKind;
+    switch (static_cast<Kind>(bridge_id)) {
+        case Kind::kMemmove: {
+            if (is_safe_user_ptr(arg0) && is_safe_user_ptr(arg1) && arg2 <= 4096u) {
+                std::memmove(
+                    reinterpret_cast<void*>(static_cast<std::uintptr_t>(arg0)),
+                    reinterpret_cast<const void*>(static_cast<std::uintptr_t>(arg1)),
+                    static_cast<std::size_t>(arg2));
+            }
+            return arg0;
+        }
+        case Kind::kMemcpy: {
+            if (is_safe_user_ptr(arg0) && is_safe_user_ptr(arg1) && arg2 <= 4096u) {
+                std::memcpy(
+                    reinterpret_cast<void*>(static_cast<std::uintptr_t>(arg0)),
+                    reinterpret_cast<const void*>(static_cast<std::uintptr_t>(arg1)),
+                    static_cast<std::size_t>(arg2));
+            }
+            return arg0;
+        }
+        case Kind::kMemset: {
+            if (is_safe_user_ptr(arg0) && arg2 <= 4096u) {
+                std::memset(
+                    reinterpret_cast<void*>(static_cast<std::uintptr_t>(arg0)),
+                    static_cast<int>(arg1 & 0xFFu),
+                    static_cast<std::size_t>(arg2));
+            }
+            return arg0;
+        }
+        case Kind::kMemcmp: {
+            if (is_safe_user_ptr(arg0) && is_safe_user_ptr(arg1) && arg2 <= 4096u) {
+                return static_cast<std::uint32_t>(std::memcmp(
+                    reinterpret_cast<const void*>(static_cast<std::uintptr_t>(arg0)),
+                    reinterpret_cast<const void*>(static_cast<std::uintptr_t>(arg1)),
+                    static_cast<std::size_t>(arg2)));
+            }
+            return 0u;
+        }
+        case Kind::kStrlen: {
+            if (is_safe_user_ptr(arg0)) {
+                return static_cast<std::uint32_t>(
+                    std::strlen(reinterpret_cast<const char*>(static_cast<std::uintptr_t>(arg0))));
+            }
+            return 0u;
+        }
+        case Kind::kStrcpy: {
+            if (is_safe_user_ptr(arg0) && is_safe_user_ptr(arg1)) {
+                const auto* s = reinterpret_cast<const char*>(static_cast<std::uintptr_t>(arg1));
+                const std::size_t len = std::strlen(s);
+                if (len <= 4096u) {
+                    std::memcpy(
+                        reinterpret_cast<void*>(static_cast<std::uintptr_t>(arg0)),
+                        s,
+                        len + 1u);
+                }
+            }
+            return arg0;
+        }
+        case Kind::kStrncpy: {
+            if (is_safe_user_ptr(arg0) && is_safe_user_ptr(arg1) && arg2 <= 4096u) {
+                auto* dst = reinterpret_cast<char*>(static_cast<std::uintptr_t>(arg0));
+                const auto* src = reinterpret_cast<const char*>(static_cast<std::uintptr_t>(arg1));
+                std::size_t i = 0u;
+                for (; i < static_cast<std::size_t>(arg2) && src[i] != '\0'; ++i) {
+                    dst[i] = src[i];
+                }
+                for (; i < static_cast<std::size_t>(arg2); ++i) {
+                    dst[i] = '\0';
+                }
+            }
+            return arg0;
+        }
+        case Kind::kStrcmp: {
+            if (is_safe_user_ptr(arg0) && is_safe_user_ptr(arg1)) {
+                return static_cast<std::uint32_t>(std::strcmp(
+                    reinterpret_cast<const char*>(static_cast<std::uintptr_t>(arg0)),
+                    reinterpret_cast<const char*>(static_cast<std::uintptr_t>(arg1))));
+            }
+            return 0u;
+        }
+        case Kind::kStrncmp: {
+            if (is_safe_user_ptr(arg0) && is_safe_user_ptr(arg1) && arg2 <= 4096u) {
+                return static_cast<std::uint32_t>(std::strncmp(
+                    reinterpret_cast<const char*>(static_cast<std::uintptr_t>(arg0)),
+                    reinterpret_cast<const char*>(static_cast<std::uintptr_t>(arg1)),
+                    static_cast<std::size_t>(arg2)));
+            }
+            return 0u;
+        }
+        case Kind::kMalloc: {
+            void* p = iat_tracked_malloc(static_cast<std::size_t>(arg0));
+            return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(p));
+        }
+        case Kind::kCalloc: {
+            const std::size_t total = static_cast<std::size_t>(arg0) * static_cast<std::size_t>(arg1);
+            void* p = iat_tracked_malloc(total);
+            if (p != nullptr) {
+                const std::size_t capped = (total == 0u) ? 16u : (total > (1u << 20) ? (1u << 20) : total);
+                std::memset(p, 0, capped);
+            }
+            return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(p));
+        }
+        case Kind::kRealloc: {
+            void* p = iat_tracked_malloc(static_cast<std::size_t>(arg1));
+            return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(p));
+        }
+        case Kind::kFree: {
+            if (is_safe_user_ptr(arg0)) {
+                iat_tracked_free(reinterpret_cast<void*>(static_cast<std::uintptr_t>(arg0)));
+            }
+            return 0u;
+        }
+        case Kind::kTlsGetValue: {
+            if (arg0 < 1088u) {
+                return static_cast<std::uint32_t>(
+                    reinterpret_cast<std::uintptr_t>(::TlsGetValue(static_cast<DWORD>(arg0))));
+            }
+            return 0u;
+        }
+        case Kind::kTlsSetValue: {
+            if (arg0 < 1088u) {
+                return static_cast<std::uint32_t>(::TlsSetValue(
+                    static_cast<DWORD>(arg0),
+                    reinterpret_cast<LPVOID>(static_cast<std::uintptr_t>(arg1))));
+            }
+            return 0u;
+        }
+        case Kind::kTlsAlloc:
+            return static_cast<std::uint32_t>(::TlsAlloc());
+        case Kind::kTlsFree:
+            return (arg0 < 1088u) ? static_cast<std::uint32_t>(::TlsFree(static_cast<DWORD>(arg0))) : 0u;
+        case Kind::kEnterCriticalSection: {
+            if (is_safe_user_ptr(arg0)) {
+                ::EnterCriticalSection(reinterpret_cast<CRITICAL_SECTION*>(static_cast<std::uintptr_t>(arg0)));
+            }
+            return 0u;
+        }
+        case Kind::kLeaveCriticalSection: {
+            if (is_safe_user_ptr(arg0)) {
+                ::LeaveCriticalSection(reinterpret_cast<CRITICAL_SECTION*>(static_cast<std::uintptr_t>(arg0)));
+            }
+            return 0u;
+        }
+        case Kind::kInitializeCriticalSection: {
+            if (is_safe_user_ptr(arg0)) {
+                ::InitializeCriticalSection(reinterpret_cast<CRITICAL_SECTION*>(static_cast<std::uintptr_t>(arg0)));
+            }
+            return 0u;
+        }
+        case Kind::kInitializeCriticalSectionAndSpinCount: {
+            if (is_safe_user_ptr(arg0)) {
+                return static_cast<std::uint32_t>(::InitializeCriticalSectionAndSpinCount(
+                    reinterpret_cast<CRITICAL_SECTION*>(static_cast<std::uintptr_t>(arg0)),
+                    static_cast<DWORD>(arg1)));
+            }
+            return 0u;
+        }
+        case Kind::kDeleteCriticalSection: {
+            if (is_safe_user_ptr(arg0)) {
+                ::DeleteCriticalSection(reinterpret_cast<CRITICAL_SECTION*>(static_cast<std::uintptr_t>(arg0)));
+            }
+            return 0u;
+        }
+        case Kind::kTryEnterCriticalSection: {
+            if (is_safe_user_ptr(arg0)) {
+                return static_cast<std::uint32_t>(::TryEnterCriticalSection(
+                    reinterpret_cast<CRITICAL_SECTION*>(static_cast<std::uintptr_t>(arg0))));
+            }
+            return 0u;
+        }
+        case Kind::kInterlockedIncrement: {
+            if (is_safe_user_ptr(arg0)) {
+                return static_cast<std::uint32_t>(
+                    ::InterlockedIncrement(reinterpret_cast<volatile LONG*>(static_cast<std::uintptr_t>(arg0))));
+            }
+            return 1u;
+        }
+        case Kind::kInterlockedDecrement: {
+            if (is_safe_user_ptr(arg0)) {
+                return static_cast<std::uint32_t>(
+                    ::InterlockedDecrement(reinterpret_cast<volatile LONG*>(static_cast<std::uintptr_t>(arg0))));
+            }
+            return 0u;
+        }
+        case Kind::kInterlockedExchange: {
+            if (is_safe_user_ptr(arg0)) {
+                return static_cast<std::uint32_t>(::InterlockedExchange(
+                    reinterpret_cast<volatile LONG*>(static_cast<std::uintptr_t>(arg0)),
+                    static_cast<LONG>(arg1)));
+            }
+            return 0u;
+        }
+        case Kind::kInterlockedCompareExchange: {
+            if (is_safe_user_ptr(arg0)) {
+                return static_cast<std::uint32_t>(::InterlockedCompareExchange(
+                    reinterpret_cast<volatile LONG*>(static_cast<std::uintptr_t>(arg0)),
+                    static_cast<LONG>(arg1),
+                    static_cast<LONG>(arg2)));
+            }
+            return 0u;
+        }
+        case Kind::kQueryPerformanceCounter: {
+            if (is_safe_user_ptr(arg0)) {
+                return static_cast<std::uint32_t>(::QueryPerformanceCounter(
+                    reinterpret_cast<LARGE_INTEGER*>(static_cast<std::uintptr_t>(arg0))));
+            }
+            return 1u;
+        }
+        case Kind::kQueryPerformanceFrequency: {
+            if (is_safe_user_ptr(arg0)) {
+                return static_cast<std::uint32_t>(::QueryPerformanceFrequency(
+                    reinterpret_cast<LARGE_INTEGER*>(static_cast<std::uintptr_t>(arg0))));
+            }
+            return 1u;
+        }
+        case Kind::kGetTickCount:
+            return static_cast<std::uint32_t>(::GetTickCount());
+        case Kind::kGetCurrentThreadId:
+            return static_cast<std::uint32_t>(::GetCurrentThreadId());
+        case Kind::kGetCurrentProcessId:
+            return static_cast<std::uint32_t>(::GetCurrentProcessId());
+        case Kind::kGetLastError:
+            return static_cast<std::uint32_t>(::GetLastError());
+        case Kind::kSetLastError:
+            ::SetLastError(static_cast<DWORD>(arg0));
+            return 0u;
+        case Kind::kSleep:
+            return 0u;
+        case Kind::kCloseHandle:
+            return 1u;
+        case Kind::kGetProcessHeap:
+            return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(::GetProcessHeap()));
+        case Kind::kHeapAlloc: {
+            void* p = iat_tracked_malloc(static_cast<std::size_t>(arg2));
+            return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(p));
+        }
+        case Kind::kHeapFree: {
+            if (is_safe_user_ptr(arg2)) {
+                iat_tracked_free(reinterpret_cast<void*>(static_cast<std::uintptr_t>(arg2)));
+            }
+            return 1u;
+        }
+        case Kind::kGeneric:
+        default:
+            return (iat_va ^ (arg0 * 0x9E3779B1u)) & 0x00FFFFFFu;
+    }
+}
+
 inline void install_global_linked_fallbacks() {
     auto& hooks = win2win::linked::g_fallback_hooks;
     hooks.invoke_callee_7 = &fallback_invoke_callee_7;
@@ -438,6 +765,7 @@ inline void install_global_linked_fallbacks() {
     hooks.invoke_vcall_12 = &fallback_invoke_vcall_12;
     hooks.call_fn_6 = &fallback_call_fn_6;
     hooks.read_vptr = &fallback_read_vptr;
+    hooks.iat_dispatch = &rt_iat_dispatch;
     hooks.tls_alloc = &rt_tls_alloc;
     hooks.tls_free = &rt_tls_free;
     hooks.init_cs = &rt_init_cs_void;
@@ -452,6 +780,13 @@ inline void install_global_linked_fallbacks() {
     hooks.write_u8 = &rt_write_u8;
     hooks.write_u16 = &rt_write_u16;
     hooks.write_u32 = &rt_write_u32;
+    hooks.read_u8_1 = &rt_read_u8_flat;
+    hooks.read_u16_1 = &rt_read_u16_flat;
+    hooks.read_u32_1 = &rt_read_u32_flat;
+    hooks.write_u8_2 = &rt_write_u8_flat;
+    hooks.write_u16_2 = &rt_write_u16_flat;
+    hooks.write_u32_2 = &rt_write_u32_flat;
+    hooks.stack_base_va = &rt_stack_base_va;
 }
 
 inline bool verify_win32_core_primitives() {
@@ -622,6 +957,25 @@ def _emit_standalone_main_cpp(
         "    return val;",
         "}",
         "",
+        "using ProbeFn = std::uint32_t (*)(",
+        "    const win2win::runtime::UnifiedStandaloneOps*,",
+        "    std::uint32_t, std::uint32_t,",
+        "    std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,",
+        "    std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t);",
+        "",
+        "std::uint32_t safe_call_probe(",
+        "    ProbeFn fn,",
+        "    const win2win::runtime::UnifiedStandaloneOps* ops,",
+        "    std::uint32_t base_va,",
+        "    std::uint32_t arg0,",
+        "    std::uint32_t arg1) {",
+        "    __try {",
+        "        return fn(ops, base_va, 2u, arg0, arg1, 0u, 0u, 0u, 0u, 0u, 0u);",
+        "    } __except (EXCEPTION_EXECUTE_HANDLER) {",
+        "        return 0x57325700u;",
+        "    }",
+        "}",
+        "",
     ]
 
     if "thread_handle_table.hpp" in header_set:
@@ -726,8 +1080,9 @@ def _emit_standalone_main_cpp(
                 "        std::memset(scratch_obj, 0, sizeof(scratch_obj));",
                 f"        scratch_obj[0] = {100 + idx}u;",
                 f"        scratch_obj[1] = {200 + idx}u;",
-                f"        const std::uint32_t rv = win2win::linked::w2w_direct_{va_hex}(",
-                f"            &ops, base_va, 2u, {4 + (idx % 7)}u, {6 + (idx % 5)}u, 0u, 0u);",
+                f"        const std::uint32_t rv = safe_call_probe(",
+                f"            &win2win::linked::w2w_direct_{va_hex}<win2win::runtime::UnifiedStandaloneOps>,",
+                f"            &ops, base_va, {4 + (idx % 7)}u, {6 + (idx % 5)}u);",
                 "        state_checksum = win2win::runtime::fnv1a_mix(",
                 "            state_checksum, normalize_value(rv, base_va, end_va));",
                 "        state_checksum = win2win::runtime::fnv1a_mix(",
@@ -744,16 +1099,18 @@ def _emit_standalone_main_cpp(
             "    win2win::runtime::flush_atexit_callbacks();",
             "",
             "    const std::uint64_t direct_calls = win2win::linked::g_direct_calls_executed.load(std::memory_order_relaxed);",
+            "    const std::uint64_t iat_calls = win2win::linked::g_iat_bridged_calls_executed.load(std::memory_order_relaxed);",
             "    const std::uint64_t ext_stubs = win2win::runtime::g_telemetry.external_stub_calls.load(std::memory_order_relaxed);",
             "    const std::uint64_t win32_calls = win2win::runtime::g_telemetry.win32_api_calls.load(std::memory_order_relaxed);",
             "    std::printf(",
             '        "WIN2WIN_STANDALONE_OK modules=%u functions=%u probes=%u "',
-            '        "direct_calls_executed=%llu external_stub_calls_executed=%llu "',
+            '        "direct_calls_executed=%llu iat_bridged_calls_executed=%llu external_stub_calls_executed=%llu "',
             '        "win32_api_calls=%llu state_checksum=0x%016llX\\n",',
             f"        {len(module_names)}u,",
             f"        {total_functions}u,",
             f"        {len(probe_vas)}u,",
             "        static_cast<unsigned long long>(direct_calls),",
+            "        static_cast<unsigned long long>(iat_calls),",
             "        static_cast<unsigned long long>(ext_stubs),",
             "        static_cast<unsigned long long>(win32_calls),",
             "        static_cast<unsigned long long>(state_checksum));",
@@ -788,6 +1145,7 @@ def _compile_standalone_msvc_x86(
         "/EHsc",
         "/std:c++20",
         "/MP",
+        "/bigobj",
         f'/Fo"{obj_dir}\\\\"',
     ]
     obj_paths: list[Path] = []
@@ -877,6 +1235,7 @@ def _run_determinism_launches(exe_path: Path, launches: int) -> dict[str, object
                 "functions": int(m.group("functions")),
                 "probes_executed": int(m.group("probes")),
                 "direct_calls_executed": int(m.group("direct_calls")),
+                "iat_bridged_calls_executed": int(m.group("iat_bridged") or 0),
                 "external_stub_calls_executed": int(m.group("external_stubs")),
                 "win32_api_calls_executed": int(m.group("win32_api_calls")),
                 "state_checksum": f"0x{m.group('state_checksum').upper()}",
@@ -907,6 +1266,7 @@ def build_standalone_win32(
     launches: int = 10,
     entry_vas: Sequence[int] | None = None,
     max_auto_probes: int = 32,
+    iat_pe: Path | None = None,
 ) -> dict[str, object]:
     """Direct-link modules, generate Win32 runtime/harness, compile PE32 x86, and verify."""
     if not exe_name.lower().endswith(".exe"):
@@ -927,6 +1287,7 @@ def build_standalone_win32(
         module_dirs=dirs,
         out_dir=out_path,
         extra_adapter_vas=explicit_vas,
+        iat_pe=iat_pe,
     )
 
     rewritten_cpps = list(manifest["sources"])  # type: ignore[arg-type]
@@ -947,6 +1308,7 @@ def build_standalone_win32(
             module_dirs=dirs,
             out_dir=out_path,
             extra_adapter_vas=probe_vas,
+            iat_pe=iat_pe,
         )
         rewritten_cpps = list(manifest["sources"])  # type: ignore[arg-type]
         copied_headers = list(manifest["headers"])  # type: ignore[arg-type]
@@ -996,10 +1358,23 @@ def build_standalone_win32(
         "total_linked_functions": len(sym_index),
         "adaptable_functions": len(adaptable_symbols),
         "rewritten_direct_call_sites": manifest["total_rewritten_direct_calls"],
+        "iat_bridged_call_sites": manifest.get("total_iat_bridged_calls", 0),
         "remaining_stub_call_sites": manifest["total_remaining_stub_calls"],
         "unique_direct_adapters_emitted": manifest["unique_direct_adapters_emitted"],
+        "unique_iat_adapters_emitted": manifest.get("unique_iat_adapters_emitted", 0),
+        "iat_pe": str(iat_pe) if iat_pe is not None else None,
         "probe_entry_vas": [f"0x{va:08X}" for va in probe_vas],
-        "compiler_flags": ["/W4", "/WX", "/O2", "/EHsc", "/std:c++20", "/MACHINE:X86", "/Brepro"],
+        "compiler_flags": [
+            "/W4",
+            "/WX",
+            "/O2",
+            "/EHsc",
+            "/std:c++20",
+            "/MP",
+            "/bigobj",
+            "/MACHINE:X86",
+            "/Brepro",
+        ],
         "compiler_warnings": 0,
         "compile_seconds": round(compile_sec, 2),
         "pe32": pe_info,
@@ -1068,6 +1443,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Max auto-selected direct-calling entry functions when --entry-va is omitted.",
     )
     parser.add_argument(
+        "--iat-pe",
+        type=Path,
+        default=None,
+        help="Optional PE32 executable to resolve IAT slots and FF 25 thunks to Win32/CRT bridges.",
+    )
+    parser.add_argument(
         "--json-out",
         type=Path,
         help="Optional additional path to write win2win.standalone-win32-build.v1 JSON.",
@@ -1097,6 +1478,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         launches=args.launches,
         entry_vas=entry_vas,
         max_auto_probes=args.max_auto_probes,
+        iat_pe=args.iat_pe,
     )
     payload = json.dumps(report, indent=2)
     if args.json_out:

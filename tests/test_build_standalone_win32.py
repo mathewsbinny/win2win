@@ -276,6 +276,45 @@ std::uint32_t __cdecl mod_a_entry_00401000(
     return mod_a, mod_b, mod_c
 
 
+def _build_synthetic_pe32_with_imports(pe_path: Path) -> Path:
+    """Create a minimal valid PE32 x86 binary with Import Directory + FF 25 jmp thunks."""
+    buf = bytearray(0x600)
+    buf[0:2] = b"MZ"
+    struct.pack_into("<I", buf, 0x3C, 0x80)
+    buf[0x80:0x84] = b"PE\x00\x00"
+    struct.pack_into("<HHIIIHH", buf, 0x84, 0x014C, 2, 0, 0, 0, 0xE0, 0x0102)
+    opt = 0x98
+    struct.pack_into("<H", buf, opt, 0x010B)
+    struct.pack_into("<IIIIII", buf, opt + 16, 0x1000, 0x1000, 0x2000, 0x00400000, 0x1000, 0x200)
+    struct.pack_into("<IIIHH", buf, opt + 56, 0x3000, 0x200, 0, 3, 0)
+    struct.pack_into("<I", buf, opt + 92, 16)
+    struct.pack_into("<II", buf, opt + 96 + 8, 0x2000, 0x3C)
+
+    sec = opt + 0xE0
+    struct.pack_into("<8sIIIIIIHHI", buf, sec, b".text\x00\x00\x00", 0x100, 0x1000, 0x200, 0x200, 0, 0, 0, 0, 0x60000020)
+    struct.pack_into("<8sIIIIIIHHI", buf, sec + 40, b".rdata\x00\x00", 0x200, 0x2000, 0x200, 0x400, 0, 0, 0, 0, 0x40000040)
+
+    # .text: FF 25 thunk at 0x00401000 -> 0x00402050 (MSVCR80.dll!memmove)
+    buf[0x200:0x202] = b"\xff\x25"
+    struct.pack_into("<I", buf, 0x202, 0x00402050)
+    # .rdata: Import Directory
+    rd = 0x400
+    struct.pack_into("<IIIII", buf, rd + 0x00, 0x2040, 0, 0, 0x2080, 0x2050)
+    struct.pack_into("<IIIII", buf, rd + 0x14, 0x2060, 0, 0, 0x2090, 0x2070)
+    struct.pack_into("<III", buf, rd + 0x40, 0x20A0, 0x20B0, 0)
+    struct.pack_into("<III", buf, rd + 0x50, 0x20A0, 0x20B0, 0)
+    struct.pack_into("<III", buf, rd + 0x60, 0x20C0, 0, 0)
+    struct.pack_into("<III", buf, rd + 0x70, 0x20C0, 0, 0)
+    buf[rd + 0x80 : rd + 0x8C] = b"MSVCR80.dll\x00"
+    buf[rd + 0x90 : rd + 0x9D] = b"KERNEL32.dll\x00"
+    buf[rd + 0xA0 : rd + 0xAA] = b"\x00\x00memmove\x00"
+    buf[rd + 0xB0 : rd + 0xB9] = b"\x00\x00memset\x00"
+    buf[rd + 0xC0 : rd + 0xCE] = b"\x00\x00TlsGetValue\x00"
+
+    pe_path.write_bytes(bytes(buf))
+    return pe_path
+
+
 class TestBuildStandaloneWin32(unittest.TestCase):
     def test_verify_pe32_x86_rejects_invalid_and_pe32plus(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -374,6 +413,73 @@ class TestBuildStandaloneWin32(unittest.TestCase):
             self.assertIn("win2win::linked::w2w_direct_00403000(", rewritten_b)
             self.assertIn("win2win::linked::w2w_direct_00403010(", rewritten_b)
             self.assertIn("ops->invoke_callee(0x00999999u", rewritten_b)
+
+    def test_build_standalone_with_iat_pe_and_response_file_mp(self) -> None:
+        if bsw.find_vcvars32() is None and shutil.which("cl.exe") is None:
+            raise unittest.SkipTest("MSVC x86 toolchain (vcvars32.bat / cl.exe) not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = _build_synthetic_pe32_with_imports(tmp_path / "synth_target.exe")
+            mod_a, mod_b, mod_c = _create_synthetic_3mod_profiles(tmp_path / "profiles")
+
+            # Replace Mod B's external stub 0x00999999u with IAT slot 0x00402070u (KERNEL32.dll!TlsGetValue)
+            cpp_b = (mod_b / "synth_mod_b.cpp").read_text(encoding="utf-8")
+            cpp_b = cpp_b.replace("0x00999999u", "0x00402070u")
+            (mod_b / "synth_mod_b.cpp").write_text(cpp_b, encoding="utf-8")
+
+            out_dir = tmp_path / "standalone_iat_out"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(BUILDER_SCRIPT),
+                    "--profiles",
+                    str(mod_a),
+                    str(mod_b),
+                    str(mod_c),
+                    "--iat-pe",
+                    str(pe_path),
+                    "--out-dir",
+                    str(out_dir),
+                    "--exe-name",
+                    "synth_iat_app.exe",
+                    "--launches",
+                    "5",
+                    "--entry-va",
+                    "0x00401000",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"build_standalone_win32.py --iat-pe failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["rewritten_direct_call_sites"], 4)
+            self.assertEqual(report["iat_bridged_call_sites"], 1)
+            self.assertEqual(report["unique_iat_adapters_emitted"], 1)
+            self.assertEqual(report["remaining_stub_call_sites"], 0)
+            self.assertEqual(report["compiler_warnings"], 0)
+
+            # Verify response files with /MP and /bigobj were generated
+            compile_rsp = (out_dir / "msvc_x86_compile.rsp").read_text(encoding="utf-8")
+            link_rsp = (out_dir / "msvc_x86_link.rsp").read_text(encoding="utf-8")
+            self.assertIn("/MP", compile_rsp)
+            self.assertIn("/bigobj", compile_rsp)
+            self.assertIn("/MACHINE:X86", link_rsp)
+
+            ver = report["verification"]
+            self.assertEqual(ver["launches_passed"], 5)
+            self.assertTrue(ver["deterministic"])
+            tel = ver["telemetry"]
+            self.assertEqual(tel["direct_calls_executed"], 5)
+            self.assertEqual(tel["iat_bridged_calls_executed"], 1)
+            self.assertEqual(tel["external_stub_calls_executed"], 0)
 
 
 if __name__ == "__main__":

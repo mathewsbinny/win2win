@@ -42,6 +42,7 @@ PROFILES_DIR = SCRIPT_DIR / "profiles"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import verify_native_x64_profile  # noqa: E402
 import widen_x64  # noqa: E402
 
 REPORT_SCHEMA = "win2win.high-addr-x64.v1"
@@ -49,12 +50,23 @@ IMAGE_FILE_MACHINE_AMD64 = 0x8664
 PE32_PLUS_MAGIC = 0x20B
 HIGH_ADDR_THRESHOLD = 0x1_0000_0000
 EXCEPTION_ACCESS_VIOLATION = 0xC0000005
+SYNTHETIC_PROFILE_NAME = "synthetic_high_addr"
 
 DEFAULT_PROFILES: tuple[str, ...] = (
     "havok_mopp_assembler",
     "frostbite_math_and_io",
     "frostbite_memory_and_streams",
     "thread_handle_table",
+    "havok_core_classes",
+    "frostbite_core_rtti",
+    "frostbite_hot_path_callees",
+    "frostbite_hot_path_callees_2",
+    "engine_bulk_leaves_0",
+    "engine_bulk_leaves_1",
+    "engine_bulk_cfg_0",
+    "engine_ghidra_giant_0",
+    "startup_slots_01405b6c",
+    "startup_slots_01405b80",
 )
 
 PROFILE_REGISTRY: dict[str, dict[str, Any]] = {
@@ -127,6 +139,152 @@ PROFILE_REGISTRY: dict[str, dict[str, Any]] = {
         ],
         "define": "W2W_HIGH_ADDR_ENABLE_THREAD_HANDLE_TABLE",
     },
+    "havok_core_classes": {
+        "module": "havok_core_classes",
+        "sources": [
+            PROFILES_DIR / "havok_core_classes" / "havok_core_classes.hpp",
+            PROFILES_DIR / "havok_core_classes" / "havok_core_classes.cpp",
+        ],
+        "fixed_wire_structs": [
+            "HavokCoreArray32",
+            "HavokCoreBaseObject32",
+            "HavokCoreReferencedHeader32",
+            "HavokCoreBroadPhase32",
+            "HavokCoreContactMgr32",
+            "HavokCoreMoppCode32",
+            "HavokCoreMoppCostFunction32",
+            "HavokCoreMoppCodeGenerator32",
+            "HavokCoreDefaultToiResourceMgr32",
+            "HavokCoreToiResourceInfo32",
+            "HavokCoreStackAllocator32",
+            "HavokCoreConvexPieceStreamData32",
+            "HavokCoreMoppAssembler32",
+            "HavokCoreMoppCachedPrimitive32",
+            "HavokCoreMoppPrimitiveInfo32",
+            "HavokCoreMoppCachedShapeMediator32",
+        ],
+        "define": "W2W_HIGH_ADDR_ENABLE_HAVOK_CORE_CLASSES",
+    },
+    "frostbite_core_rtti": {
+        "module": "frostbite_core_rtti",
+        "sources": [
+            PROFILES_DIR / "frostbite_core_rtti" / "frostbite_core_rtti.hpp",
+            PROFILES_DIR / "frostbite_core_rtti" / "frostbite_core_rtti.cpp",
+        ],
+        "fixed_wire_structs": [
+            "FrostbiteRttiVec3",
+            "FrostbiteRttiPosRecord32",
+            "FrostbiteRttiGraphVertex32",
+            "FrostbiteRttiNavGraph32",
+            "FrostbiteRttiEdgeRef32",
+            "FrostbiteRttiObject32",
+            "FrostbiteRttiSphereConstraint32",
+            "FrostbiteRttiBaseService32",
+            "FrostbiteRttiVarRestorerU8_32",
+            "FrostbiteRttiUdgAlts32",
+            "FrostbiteRttiPathObjectEdgeConfig32",
+            "FrostbiteRttiAABox32",
+            "FrostbiteRttiPathObjectGraphConfig32",
+            "FrostbiteRttiMapBuilder32",
+            "FrostbiteRttiMpdBFolder32",
+            "FrostbiteRttiCacheCell32",
+        ],
+        "define": "W2W_HIGH_ADDR_ENABLE_FROSTBITE_CORE_RTTI",
+    },
+    "frostbite_hot_path_callees": {
+        "module": "frostbite_hot_path_callees",
+        "sources": [
+            PROFILES_DIR / "frostbite_hot_path_callees" / "frostbite_hot_path_callees.hpp",
+            PROFILES_DIR / "frostbite_hot_path_callees" / "frostbite_hot_path_callees.cpp",
+        ],
+        "fixed_wire_structs": [
+            "FrostbiteStringSpan32",
+            "FrostbiteLiteralRule32",
+            "FrostbiteLiteralTable32",
+            "FrostbiteLiteralEntry32",
+            "FrostbiteCursorPair32",
+            "FrostbiteBmhMatcher32",
+            "FrostbiteFixedPool32",
+            "FrostbiteAtomicChunkPool32",
+            "FrostbiteChunkAllocator32",
+        ],
+        "define": "W2W_HIGH_ADDR_ENABLE_FROSTBITE_HOT_PATH",
+    },
+    "frostbite_hot_path_callees_2": {
+        "module": "frostbite_hot_path_callees_2",
+        "sources": [
+            PROFILES_DIR / "frostbite_hot_path_callees_2" / "frostbite_hot_path_callees_2.hpp",
+            PROFILES_DIR / "frostbite_hot_path_callees_2" / "frostbite_hot_path_callees_2.cpp",
+        ],
+        "fixed_wire_structs": [
+            "FrostbiteFixedStr16",
+            "FrostbiteParallelU32Table32",
+            "FrostbiteBeStreamState32",
+            "FrostbiteBeStreamReader32",
+            "FrostbiteMsbBitReader32",
+            "FrostbiteBitPackedArray32",
+            "FrostbiteUint128",
+            "FrostbiteBigInt16",
+            "FrostbiteRc4State",
+            "FrostbiteAtomic64",
+            "FrostbiteU64DivRemResult",
+        ],
+        "define": "W2W_HIGH_ADDR_ENABLE_FROSTBITE_HOT_PATH_2",
+    },
+    "engine_bulk_leaves_0": {
+        "module": "engine_bulk_leaves_0",
+        "sources": [
+            PROFILES_DIR / "engine_bulk_leaves_0" / "engine_bulk_leaves_0.hpp",
+            PROFILES_DIR / "engine_bulk_leaves_0" / "engine_bulk_leaves_0.cpp",
+        ],
+        "fixed_wire_structs": ["EngineBulkLeaves0Object"],
+        "define": "W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_LEAVES_0",
+    },
+    "engine_bulk_leaves_1": {
+        "module": "engine_bulk_leaves_1",
+        "sources": [
+            PROFILES_DIR / "engine_bulk_leaves_1" / "engine_bulk_leaves_1.hpp",
+            PROFILES_DIR / "engine_bulk_leaves_1" / "engine_bulk_leaves_1.cpp",
+        ],
+        "fixed_wire_structs": ["EngineBulkLeaves1Object"],
+        "define": "W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_LEAVES_1",
+    },
+    "engine_bulk_cfg_0": {
+        "module": "engine_bulk_cfg_0",
+        "sources": [
+            PROFILES_DIR / "engine_bulk_cfg_0" / "engine_bulk_cfg_0.hpp",
+            PROFILES_DIR / "engine_bulk_cfg_0" / "engine_bulk_cfg_0.cpp",
+        ],
+        "fixed_wire_structs": [],
+        "define": "W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_0",
+    },
+    "engine_ghidra_giant_0": {
+        "module": "engine_ghidra_giant_0",
+        "sources": [
+            PROFILES_DIR / "engine_ghidra_giant_0" / "engine_ghidra_giant_0.hpp",
+            PROFILES_DIR / "engine_ghidra_giant_0" / "engine_ghidra_giant_0.cpp",
+        ],
+        "fixed_wire_structs": [],
+        "define": "W2W_HIGH_ADDR_ENABLE_ENGINE_GHIDRA_GIANT_0",
+    },
+    "startup_slots_01405b6c": {
+        "module": "startup_slots_01405b6c",
+        "sources": [
+            PROFILES_DIR / "startup_slots_01405b6c" / "single_mgr.hpp",
+            PROFILES_DIR / "startup_slots_01405b6c" / "single_mgr.cpp",
+        ],
+        "fixed_wire_structs": ["CriticalSection32"],
+        "define": "W2W_HIGH_ADDR_ENABLE_STARTUP_01405B6C",
+    },
+    "startup_slots_01405b80": {
+        "module": "startup_slots_01405b80",
+        "sources": [
+            PROFILES_DIR / "startup_slots_01405b80" / "startup_slots_01405b80.hpp",
+            PROFILES_DIR / "startup_slots_01405b80" / "startup_slots_01405b80.cpp",
+        ],
+        "fixed_wire_structs": ["SinCosEntry32", "SinCosTable91", "TlsCleanupState32"],
+        "define": "W2W_HIGH_ADDR_ENABLE_STARTUP_01405B80",
+    },
 }
 
 
@@ -160,7 +318,49 @@ HIGH_ADDR_DRIVER_SOURCE = r"""#ifndef WIN32_LEAN_AND_MEAN
 #include "thread_handle_table.hpp"
 #endif
 
+#ifdef W2W_HIGH_ADDR_ENABLE_HAVOK_CORE_CLASSES
+#include "havok_core_classes.hpp"
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_FROSTBITE_CORE_RTTI
+#include "frostbite_core_rtti.hpp"
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_FROSTBITE_HOT_PATH
+#include "frostbite_hot_path_callees.hpp"
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_FROSTBITE_HOT_PATH_2
+#include "frostbite_hot_path_callees_2.hpp"
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_LEAVES_0
+#include "engine_bulk_leaves_0.hpp"
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_LEAVES_1
+#include "engine_bulk_leaves_1.hpp"
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_0
+#include "engine_bulk_cfg_0.hpp"
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_GHIDRA_GIANT_0
+#include "engine_ghidra_giant_0.hpp"
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_STARTUP_01405B6C
+#include "single_mgr.hpp"
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_STARTUP_01405B80
+#include "startup_slots_01405b80.hpp"
+#endif
+
+#ifndef W2W_HIGH_ADDR_ENABLE_SYNTHETIC
 using namespace win2win::recovered;
+#endif
 
 namespace {
 
@@ -591,7 +791,7 @@ bool check_havok_mopp_assembler() {
 // Shared >4 GB guest memory arena for Frostbite profiles
 // ---------------------------------------------------------------------------
 
-#if defined(W2W_HIGH_ADDR_ENABLE_FROSTBITE_MATH_IO) || defined(W2W_HIGH_ADDR_ENABLE_FROSTBITE_MEM_STREAMS)
+#if defined(W2W_HIGH_ADDR_ENABLE_FROSTBITE_MATH_IO) || defined(W2W_HIGH_ADDR_ENABLE_FROSTBITE_MEM_STREAMS) || defined(W2W_HIGH_ADDR_ENABLE_FROSTBITE_HOT_PATH) || defined(W2W_HIGH_ADDR_ENABLE_FROSTBITE_HOT_PATH_2) || defined(W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_0)
 constexpr std::uint32_t kGuestBaseVa = 0x20000000u;
 constexpr std::size_t kGuestMemSize = 8192u;
 
@@ -618,6 +818,22 @@ void guest_write_u8(std::uint32_t va, std::uint8_t value) {
     g_guest->mem[va - kGuestBaseVa] = value;
 }
 
+std::uint16_t guest_read_u16(std::uint32_t va) {
+    if (va < kGuestBaseVa || (va - kGuestBaseVa) + 2u > g_guest->size) {
+        return 0u;
+    }
+    std::uint16_t out = 0u;
+    std::memcpy(&out, &g_guest->mem[va - kGuestBaseVa], 2u);
+    return out;
+}
+
+void guest_write_u16(std::uint32_t va, std::uint16_t value) {
+    if (va < kGuestBaseVa || (va - kGuestBaseVa) + 2u > g_guest->size) {
+        return;
+    }
+    std::memcpy(&g_guest->mem[va - kGuestBaseVa], &value, 2u);
+}
+
 std::uint32_t guest_read_u32(std::uint32_t va) {
     if (va < kGuestBaseVa || (va - kGuestBaseVa) + 4u > g_guest->size) {
         return 0u;
@@ -637,6 +853,64 @@ void guest_write_u32(std::uint32_t va, std::uint32_t value) {
 void guest_fallback_free(std::uint32_t ptr_va) {
     ++g_guest->fallback_free_calls;
     g_guest->last_fallback_free_va = ptr_va;
+}
+
+std::uint8_t ctx_guest_read_u8(void* ctx, std::uint32_t va) {
+    auto* arena = static_cast<HighGuestArena*>(ctx);
+    if (arena == nullptr || reinterpret_cast<std::uintptr_t>(arena) < kHighAddrThreshold ||
+        va < kGuestBaseVa || (va - kGuestBaseVa) >= arena->size) {
+        return 0u;
+    }
+    return arena->mem[va - kGuestBaseVa];
+}
+
+std::uint16_t ctx_guest_read_u16(void* ctx, std::uint32_t va) {
+    auto* arena = static_cast<HighGuestArena*>(ctx);
+    if (arena == nullptr || reinterpret_cast<std::uintptr_t>(arena) < kHighAddrThreshold ||
+        va < kGuestBaseVa || (va - kGuestBaseVa) + 2u > arena->size) {
+        return 0u;
+    }
+    std::uint16_t out = 0u;
+    std::memcpy(&out, &arena->mem[va - kGuestBaseVa], 2u);
+    return out;
+}
+
+std::uint32_t ctx_guest_read_u32(void* ctx, std::uint32_t va) {
+    auto* arena = static_cast<HighGuestArena*>(ctx);
+    if (arena == nullptr || reinterpret_cast<std::uintptr_t>(arena) < kHighAddrThreshold ||
+        va < kGuestBaseVa || (va - kGuestBaseVa) + 4u > arena->size) {
+        return 0u;
+    }
+    std::uint32_t out = 0u;
+    std::memcpy(&out, &arena->mem[va - kGuestBaseVa], 4u);
+    return out;
+}
+
+void ctx_guest_write_u8(void* ctx, std::uint32_t va, std::uint8_t value) {
+    auto* arena = static_cast<HighGuestArena*>(ctx);
+    if (arena == nullptr || reinterpret_cast<std::uintptr_t>(arena) < kHighAddrThreshold ||
+        va < kGuestBaseVa || (va - kGuestBaseVa) >= arena->size) {
+        return;
+    }
+    arena->mem[va - kGuestBaseVa] = value;
+}
+
+void ctx_guest_write_u16(void* ctx, std::uint32_t va, std::uint16_t value) {
+    auto* arena = static_cast<HighGuestArena*>(ctx);
+    if (arena == nullptr || reinterpret_cast<std::uintptr_t>(arena) < kHighAddrThreshold ||
+        va < kGuestBaseVa || (va - kGuestBaseVa) + 2u > arena->size) {
+        return;
+    }
+    std::memcpy(&arena->mem[va - kGuestBaseVa], &value, 2u);
+}
+
+void ctx_guest_write_u32(void* ctx, std::uint32_t va, std::uint32_t value) {
+    auto* arena = static_cast<HighGuestArena*>(ctx);
+    if (arena == nullptr || reinterpret_cast<std::uintptr_t>(arena) < kHighAddrThreshold ||
+        va < kGuestBaseVa || (va - kGuestBaseVa) + 4u > arena->size) {
+        return;
+    }
+    std::memcpy(&arena->mem[va - kGuestBaseVa], &value, 4u);
 }
 #endif
 
@@ -1149,6 +1423,600 @@ bool check_thread_handle_table() {
 }
 #endif
 
+// ---------------------------------------------------------------------------
+// Profile 5: havok_core_classes
+// ---------------------------------------------------------------------------
+
+#ifdef W2W_HIGH_ADDR_ENABLE_HAVOK_CORE_CLASSES
+struct HavokCoreMockState {
+    int free_calls = 0;
+    void* last_freed = nullptr;
+    int collector_add_calls = 0;
+    const void* last_collected = nullptr;
+    int collector_end_calls = 0;
+};
+
+HavokCoreMockState* g_hk_core_mock = nullptr;
+
+void hk_core_mock_free(void* obj) {
+    ++g_hk_core_mock->free_calls;
+    g_hk_core_mock->last_freed = obj;
+}
+
+void hk_core_mock_collect_obj(std::uint32_t, std::uint32_t, std::uint32_t, const void* obj) {
+    ++g_hk_core_mock->collector_add_calls;
+    g_hk_core_mock->last_collected = obj;
+}
+
+void hk_core_mock_collect_end(std::uint32_t) {
+    ++g_hk_core_mock->collector_end_calls;
+}
+
+bool check_havok_core_classes() {
+    HighObj<HavokCoreMockState> mock;
+    g_hk_core_mock = mock.get();
+
+    HighObj<HavokCoreRuntimeOps> ops;
+    std::memset(ops.get(), 0, sizeof(HavokCoreRuntimeOps));
+    ops->base_object_free = &hk_core_mock_free;
+    ops->collector_add_object = &hk_core_mock_collect_obj;
+    ops->collector_end_object = &hk_core_mock_collect_end;
+
+    HighObj<HavokCoreBaseObject32> base_obj;
+    base_obj->vtable_va = 0x12345678u;
+    HavokCoreBaseObject32* ret = recovered_hk_base_object_scalar_dtor(base_obj.get(), 1u, ops.get());
+    if (ret != base_obj.get() ||
+        reinterpret_cast<std::uintptr_t>(ret) < kHighAddrThreshold ||
+        g_hk_core_mock->free_calls != 1 ||
+        g_hk_core_mock->last_freed != base_obj.get()) {
+        g_hk_core_mock = nullptr;
+        return false;
+    }
+
+    HighObj<std::uint8_t> avail_flag(0u);
+    std::uint8_t* avail_ret = recovered_hkp_default_toi_resource_mgr_can_alloc(avail_flag.get(), 0u);
+    if (avail_ret != avail_flag.get() ||
+        reinterpret_cast<std::uintptr_t>(avail_ret) < kHighAddrThreshold ||
+        *avail_flag != 1u) {
+        g_hk_core_mock = nullptr;
+        return false;
+    }
+
+    HighObj<HavokCoreDefaultToiResourceMgr32> toi_mgr;
+    std::memset(toi_mgr.get(), 0, sizeof(HavokCoreDefaultToiResourceMgr32));
+    toi_mgr->buffer_size = 4096u;
+    recovered_hkp_default_toi_resource_mgr_calc_stats(toi_mgr.get(), 0x20001000u, ops.get());
+    recovered_hkp_default_toi_resource_mgr_dtor(toi_mgr.get());
+    if (g_hk_core_mock->collector_add_calls != 1 ||
+        g_hk_core_mock->last_collected != toi_mgr.get() ||
+        g_hk_core_mock->collector_end_calls != 1) {
+        g_hk_core_mock = nullptr;
+        return false;
+    }
+
+    g_hk_core_mock = nullptr;
+    return true;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Profile 6: frostbite_core_rtti
+// ---------------------------------------------------------------------------
+
+#ifdef W2W_HIGH_ADDR_ENABLE_FROSTBITE_CORE_RTTI
+struct FbRttiMockState {
+    int free_calls = 0;
+    void* last_freed = nullptr;
+};
+
+FbRttiMockState* g_fb_rtti_mock = nullptr;
+
+void fb_rtti_mock_free(void* obj) {
+    ++g_fb_rtti_mock->free_calls;
+    g_fb_rtti_mock->last_freed = obj;
+}
+
+bool check_frostbite_core_rtti() {
+    HighObj<FbRttiMockState> mock;
+    g_fb_rtti_mock = mock.get();
+
+    HighObj<FrostbiteRttiRuntimeOps> ops;
+    std::memset(ops.get(), 0, sizeof(FrostbiteRttiRuntimeOps));
+    ops->kaim_free = &fb_rtti_mock_free;
+
+    HighObj<FrostbiteRttiVec3> va(FrostbiteRttiVec3{1.0f, 2.0f, 3.0f});
+    HighObj<FrostbiteRttiVec3> vb(FrostbiteRttiVec3{4.0f, 6.0f, 3.0f});
+    if (!approx_eq(recovered_kaim_vec3_distance(va.get(), vb.get()), 5.0f)) {
+        g_fb_rtti_mock = nullptr;
+        return false;
+    }
+
+    HighObj<FrostbiteRttiBaseService32> svc;
+    std::memset(svc.get(), 0, sizeof(FrostbiteRttiBaseService32));
+    svc->name_va = 0x014A1234u;
+    if (recovered_kaim_base_service_get_name(svc.get()) != 0x014A1234u) {
+        g_fb_rtti_mock = nullptr;
+        return false;
+    }
+
+    HighObj<FrostbiteRttiAABox32> box;
+    HighObj<FrostbiteRttiVec3> def_vec(FrostbiteRttiVec3{7.0f, -2.0f, 9.0f});
+    recovered_kaim_aabox_reset(box.get(), def_vec.get());
+    if (!approx_eq(box->min_pt.x, 7.0f) || !approx_eq(box->max_pt.z, 9.0f)) {
+        g_fb_rtti_mock = nullptr;
+        return false;
+    }
+
+    HighObj<FrostbiteRttiObject32> heur;
+    HighObj<FrostbiteRttiPosRecord32> from_p;
+    HighObj<FrostbiteRttiPosRecord32> to_p;
+    from_p->pos = *va;
+    to_p->pos = *vb;
+    HighObj<float> out_cost(0.0f);
+    if (!recovered_kaim_heuristic_euclidian_cost_forward(
+            heur.get(), 0u, from_p.get(), to_p.get(), out_cost.get()) ||
+        !approx_eq(*out_cost, 5.0f)) {
+        g_fb_rtti_mock = nullptr;
+        return false;
+    }
+
+    FrostbiteRttiObject32* ret = recovered_kaim_iheuristic_scalar_dtor(heur.get(), 1u, ops.get());
+    if (ret != heur.get() ||
+        reinterpret_cast<std::uintptr_t>(ret) < kHighAddrThreshold ||
+        g_fb_rtti_mock->free_calls != 1 ||
+        g_fb_rtti_mock->last_freed != heur.get()) {
+        g_fb_rtti_mock = nullptr;
+        return false;
+    }
+
+    g_fb_rtti_mock = nullptr;
+    return true;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Profile 7: frostbite_hot_path_callees
+// ---------------------------------------------------------------------------
+
+#ifdef W2W_HIGH_ADDR_ENABLE_FROSTBITE_HOT_PATH
+bool check_frostbite_hot_path_callees() {
+    HighObj<HighGuestArena> arena_meta;
+    HighArray<std::uint8_t> arena_bytes(kGuestMemSize);
+    arena_meta->mem = arena_bytes.data();
+    arena_meta->size = arena_bytes.size();
+
+    HighObj<FrostbiteHotPathRuntimeOps> ops;
+    ops->context = arena_meta.get();
+    ops->read_u8 = &ctx_guest_read_u8;
+    ops->read_u16 = &ctx_guest_read_u16;
+    ops->read_u32 = &ctx_guest_read_u32;
+    ops->write_u8 = &ctx_guest_write_u8;
+    ops->write_u16 = &ctx_guest_write_u16;
+    ops->write_u32 = &ctx_guest_write_u32;
+
+    const std::uint32_t wiki_va = kGuestBaseVa + 0x100u;
+    const char* wiki = "Wikipedia";
+    for (std::size_t i = 0; i < 9u; ++i) {
+        ctx_guest_write_u8(arena_meta.get(), wiki_va + static_cast<std::uint32_t>(i), static_cast<std::uint8_t>(wiki[i]));
+    }
+    const std::uint32_t adler = fb_hp_adler32_checksum(9u, wiki_va, *ops);
+    if (adler != 0x11E60398u) {
+        return false;
+    }
+
+    const std::uint32_t fill_va = kGuestBaseVa + 0x200u;
+    for (std::uint32_t i = 0; i < 32u; ++i) {
+        ctx_guest_write_u8(arena_meta.get(), fill_va + i, 0x5Au);
+    }
+    if (fb_hp_mem_all_bytes_equal(fill_va, 32u, 0x5Au, *ops) != 1u ||
+        fb_hp_mem_all_bytes_equal(fill_va, 32u, 0x5Bu, *ops) != 0u) {
+        return false;
+    }
+
+    const std::uint32_t needle_va = kGuestBaseVa + 0x300u;
+    const char* needle = "pedia";
+    for (std::size_t i = 0; i < 5u; ++i) {
+        ctx_guest_write_u8(arena_meta.get(), needle_va + static_cast<std::uint32_t>(i), static_cast<std::uint8_t>(needle[i]));
+    }
+    const std::uint32_t found_va = fb_hp_byte_range_search(wiki_va, wiki_va + 9u, needle_va, needle_va + 5u, *ops);
+    if (found_va != wiki_va + 4u) {
+        return false;
+    }
+
+    return true;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Profile 8: frostbite_hot_path_callees_2
+// ---------------------------------------------------------------------------
+
+#ifdef W2W_HIGH_ADDR_ENABLE_FROSTBITE_HOT_PATH_2
+bool check_frostbite_hot_path_callees_2() {
+    HighObj<HighGuestArena> arena_meta;
+    HighArray<std::uint8_t> arena_bytes(kGuestMemSize);
+    arena_meta->mem = arena_bytes.data();
+    arena_meta->size = arena_bytes.size();
+
+    HighObj<FrostbiteHotPath2RuntimeOps> ops;
+    ops->context = arena_meta.get();
+    ops->read_u8 = &ctx_guest_read_u8;
+    ops->read_u16 = &ctx_guest_read_u16;
+    ops->read_u32 = &ctx_guest_read_u32;
+    ops->write_u8 = &ctx_guest_write_u8;
+    ops->write_u16 = &ctx_guest_write_u16;
+    ops->write_u32 = &ctx_guest_write_u32;
+
+    if (fb_hp2_crt_alldiv_i64(-1000000000000ll, 7ll) != -142857142857ll ||
+        fb_hp2_crt_allrem_i64(-1000000000000ll, 7ll) != -1ll ||
+        fb_hp2_crt_aulldiv_u64(0x123456789ABCDEF0ull, 0x100000000ull) != 0x12345678ull) {
+        return false;
+    }
+    const FrostbiteU64DivRemResult dr = fb_hp2_crt_aulldvrm_u64(1000000000003ull, 1000000ull);
+    if (dr.quotient != 1000000ull || dr.remainder != 3ull) {
+        return false;
+    }
+
+    const std::uint32_t rc4_state_va = kGuestBaseVa + 0x100u;
+    const std::uint32_t rc4_key_va = kGuestBaseVa + 0x300u;
+    const std::uint32_t rc4_data_va = kGuestBaseVa + 0x400u;
+    const char* key = "BFBC2Key";
+    const char* msg = "HighAddrTorture!";
+    for (std::size_t i = 0; i < 8u; ++i) {
+        ctx_guest_write_u8(arena_meta.get(), rc4_key_va + static_cast<std::uint32_t>(i), static_cast<std::uint8_t>(key[i]));
+    }
+    for (std::size_t i = 0; i < 16u; ++i) {
+        ctx_guest_write_u8(arena_meta.get(), rc4_data_va + static_cast<std::uint32_t>(i), static_cast<std::uint8_t>(msg[i]));
+    }
+
+    // Encrypt and decrypt round-trip through >4 GB context pointer
+    fb_hp2_rc4_ksa_init(ops.get(), rc4_state_va, rc4_key_va, 8, 1);
+    fb_hp2_rc4_prga_xor(ops.get(), rc4_state_va, rc4_data_va, 16);
+    fb_hp2_rc4_ksa_init(ops.get(), rc4_state_va, rc4_key_va, 8, 1);
+    fb_hp2_rc4_prga_xor(ops.get(), rc4_state_va, rc4_data_va, 16);
+    for (std::size_t i = 0; i < 16u; ++i) {
+        if (ctx_guest_read_u8(arena_meta.get(), rc4_data_va + static_cast<std::uint32_t>(i)) != static_cast<std::uint8_t>(msg[i])) {
+            return false;
+        }
+    }
+
+    return true;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Profile 9: engine_bulk_leaves_0
+// ---------------------------------------------------------------------------
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_LEAVES_0
+bool check_engine_bulk_leaves_0() {
+    HighObj<EngineBulkLeaves0Object> obj;
+    std::memset(obj.get(), 0, sizeof(EngineBulkLeaves0Object));
+    obj->words[44u] = 0x11223344u;
+    obj->words[812u] = 0x0000BBAAu;
+    obj->words[862u] = 0x000000CCu;
+    obj->words[26u] = 0x000000DDu;
+    obj->words[50u] = 0x000000EEu;
+
+    if (bulk_leaf_0063d500(obj.get()) != 1u ||
+        bulk_leaf_00531420(obj.get()) != 0x44u ||
+        bulk_leaf_005320d0(obj.get()) != 0xAAu ||
+        bulk_leaf_005320e0(obj.get()) != 0xBBu ||
+        bulk_leaf_00532200(obj.get()) != 0xCCu ||
+        bulk_leaf_00612280(obj.get()) != 0xDDu ||
+        bulk_leaf_00612ed0(obj.get()) != 0xEEu) {
+        return false;
+    }
+    return true;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Profile 10: engine_bulk_leaves_1
+// ---------------------------------------------------------------------------
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_LEAVES_1
+bool check_engine_bulk_leaves_1() {
+    HighObj<std::uint8_t> global_slot(0x7Au);
+    if (bulk_leaf_00409b20(global_slot.get()) != 0x7Au) {
+        return false;
+    }
+
+    HighObj<EngineBulkLeaves1Object> obj;
+    std::memset(obj.get(), 0, sizeof(EngineBulkLeaves1Object));
+    obj->words[634u] = 0x00000002u;
+    obj->words[1513u] = 0xCAFEBABEu;
+    obj->words[1412u] = 0xDEADBEEFu;
+
+    if (bulk_leaf_0078a6f0(obj.get()) != 1u ||
+        bulk_leaf_00537b60(obj.get()) != 0xCAFEBABEu ||
+        bulk_leaf_0063a760(obj.get()) != 0xDEADBEEFu) {
+        return false;
+    }
+
+    const std::uint8_t* ptr_off = bulk_leaf_00537a70(obj.get());
+    const std::uint8_t* expected_off = reinterpret_cast<const std::uint8_t*>(obj.get()) + 4812u;
+    if (ptr_off != expected_off ||
+        reinterpret_cast<std::uintptr_t>(ptr_off) < kHighAddrThreshold) {
+        return false;
+    }
+    return true;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Profile 11: engine_bulk_cfg_0 (SSA-raised CFG)
+// ---------------------------------------------------------------------------
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_0
+std::uint32_t cfg0_dummy_call(
+    std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {
+    return 0u;
+}
+
+bool check_engine_bulk_cfg_0() {
+    HighObj<HighGuestArena> arena_meta;
+    HighArray<std::uint8_t> arena_bytes(kGuestMemSize);
+    arena_meta->mem = arena_bytes.data();
+    arena_meta->size = arena_bytes.size();
+    g_guest = arena_meta.get();
+
+    HighObj<EngineBulkCfg0Ops> ops;
+    ops->call_fn = &cfg0_dummy_call;
+    ops->read_u8 = &guest_read_u8;
+    ops->read_u16 = &guest_read_u16;
+    ops->read_u32 = &guest_read_u32;
+    ops->write_u8 = &guest_write_u8;
+    ops->write_u16 = &guest_write_u16;
+    ops->write_u32 = &guest_write_u32;
+
+    const std::uint32_t obj_va = kGuestBaseVa + 0x100u;
+    if (recovered_engine_bulk_cfg_0_cfg_linear_00401140(obj_va, ops.get()) != 0u ||
+        guest_read_u32(obj_va) != 0x154c450u ||
+        guest_read_u32(obj_va + 8u) != 0x154c451u) {
+        g_guest = nullptr;
+        return false;
+    }
+    if (recovered_engine_bulk_cfg_0_cfg_linear_00401190(obj_va, ops.get()) != 0x154c4edu ||
+        recovered_engine_bulk_cfg_0_cfg_linear_004011d0(obj_va, 5u, ops.get()) != 8u ||
+        recovered_engine_bulk_cfg_0_cfg_linear_004011d0(obj_va, 12u, ops.get()) != 24u ||
+        recovered_engine_bulk_cfg_0_cfg_linear_00401240(obj_va, ops.get()) != obj_va ||
+        recovered_engine_bulk_cfg_0_cfg_linear_004022b0(obj_va, static_cast<std::uint32_t>(-42), ops.get()) != 42u) {
+        g_guest = nullptr;
+        return false;
+    }
+
+    const std::uint32_t fp_va = kGuestBaseVa + 0x200u;
+    const std::uint32_t f_bits = 0x40490FDBu;  // ~3.1415927f
+    (void)recovered_engine_bulk_cfg_0_cfg_fp_00402330(fp_va, f_bits, ops.get());
+    if (guest_read_u32(fp_va) != f_bits) {
+        g_guest = nullptr;
+        return false;
+    }
+
+    g_guest = nullptr;
+    return true;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Profile 12: engine_ghidra_giant_0 (zlib adler32)
+// ---------------------------------------------------------------------------
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_GHIDRA_GIANT_0
+bool check_engine_ghidra_giant_0() {
+    HighArray<std::uint8_t> wiki(9u);
+    std::memcpy(wiki.data(), "Wikipedia", 9u);
+    const std::uint32_t a_wiki = ghidra_giant_00bd8550(1u, wiki.data(), 9u);
+    if (a_wiki != 0x11E60398u) {
+        return false;
+    }
+
+    // Also test a multi-block >4 GB buffer (4096 bytes) against reference Adler-32.
+    HighArray<std::uint8_t> big(4096u);
+    for (std::size_t i = 0; i < big.size(); ++i) {
+        big[i] = static_cast<std::uint8_t>((i * 37u + 13u) & 0xFFu);
+    }
+    const std::uint32_t actual = ghidra_giant_00bd8550(1u, big.data(), static_cast<std::uint32_t>(big.size()));
+    std::uint32_t s1 = 1u;
+    std::uint32_t s2 = 0u;
+    for (std::size_t i = 0; i < big.size(); ++i) {
+        s1 = (s1 + big[i]) % 65521u;
+        s2 = (s2 + s1) % 65521u;
+    }
+    const std::uint32_t expected = (s2 << 16u) | s1;
+    return actual == expected;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Profile 13: startup_slots_01405b6c (SingleMgr)
+// ---------------------------------------------------------------------------
+
+#ifdef W2W_HIGH_ADDR_ENABLE_STARTUP_01405B6C
+struct SingleMgrMockState {
+    int alloc_calls = 0;
+    int free_calls = 0;
+    int cs_init_calls = 0;
+    int cs_delete_calls = 0;
+    int atexit_calls = 0;
+    char env_val[64] = {};
+};
+
+SingleMgrMockState* g_sm_mock = nullptr;
+
+std::uint32_t sm_get_pid() { return 4242u; }
+std::uint32_t sm_create_mutex(void*, int, const char*) { return 0x5555u; }
+std::uint32_t sm_wait_obj(std::uint32_t, std::uint32_t) { return 0u; }
+std::uint32_t sm_get_env(const char*, char* out, std::uint32_t cap) {
+    const std::size_t len = std::strlen(g_sm_mock->env_val);
+    if (len == 0u || len + 1u > cap) return 0u;
+    std::memcpy(out, g_sm_mock->env_val, len + 1u);
+    return static_cast<std::uint32_t>(len);
+}
+std::uint64_t sm_strtoui64(const char* s, char** end, int base) {
+    return std::strtoull(s, end, base);
+}
+int sm_set_env(const char*, const char* val) {
+    if (val == nullptr) {
+        g_sm_mock->env_val[0] = '\0';
+    } else {
+        std::strncpy(g_sm_mock->env_val, val, sizeof(g_sm_mock->env_val) - 1u);
+        g_sm_mock->env_val[sizeof(g_sm_mock->env_val) - 1u] = '\0';
+    }
+    return 1;
+}
+int sm_release_mutex(std::uint32_t) { return 1; }
+int sm_close_handle(std::uint32_t) { return 1; }
+std::uint32_t sm_get_heap() { return 0xBEEFu; }
+void* sm_heap_alloc(std::uint32_t, std::uint32_t, std::size_t sz) {
+    ++g_sm_mock->alloc_calls;
+    void* p = high_alloc_raw(sz);
+    std::memset(p, 0, sz);
+    return p;
+}
+int sm_init_cs(CriticalSection32* cs, std::uint32_t) {
+    ++g_sm_mock->cs_init_calls;
+    if (cs != nullptr) cs->lock_count = -1;
+    return 1;
+}
+void sm_delete_cs(CriticalSection32*) { ++g_sm_mock->cs_delete_calls; }
+int sm_heap_free(std::uint32_t, std::uint32_t, void* p) {
+    ++g_sm_mock->free_calls;
+    high_free_raw(p);
+    return 1;
+}
+int sm_reg_atexit(void (*)()) {
+    ++g_sm_mock->atexit_calls;
+    return 0;
+}
+void sm_dummy_cleanup() {}
+
+bool check_startup_slots_01405b6c() {
+    HighObj<SingleMgrMockState> mock;
+    g_sm_mock = mock.get();
+
+    HighObj<SingleMgrRuntimeOps> ops;
+    ops->get_current_process_id = &sm_get_pid;
+    ops->sprintf_fn = &std::sprintf;
+    ops->create_mutex_a = &sm_create_mutex;
+    ops->wait_for_single_object = &sm_wait_obj;
+    ops->get_environment_variable_a = &sm_get_env;
+    ops->strtoui64_fn = &sm_strtoui64;
+    ops->set_environment_variable_a = &sm_set_env;
+    ops->release_mutex = &sm_release_mutex;
+    ops->close_handle = &sm_close_handle;
+    ops->get_process_heap = &sm_get_heap;
+    ops->heap_alloc = &sm_heap_alloc;
+    ops->init_cs_and_spin_count = &sm_init_cs;
+    ops->delete_cs = &sm_delete_cs;
+    ops->heap_free = &sm_heap_free;
+    ops->register_atexit = &sm_reg_atexit;
+
+    HighObj<SingleMgrModuleState32> state;
+    state->instance = nullptr;
+    state->module_ref_count = 0;
+
+    recovered_init_single_mgr_slot(state.get(), ops.get(), &sm_dummy_cleanup);
+    if (state->instance == nullptr ||
+        reinterpret_cast<std::uintptr_t>(state->instance) < kHighAddrThreshold ||
+        state->module_ref_count != 1 ||
+        g_sm_mock->alloc_calls != 1 ||
+        g_sm_mock->cs_init_calls != 1 ||
+        g_sm_mock->atexit_calls != 1) {
+        g_sm_mock = nullptr;
+        return false;
+    }
+
+    recovered_cleanup_single_mgr_slot(state.get(), ops.get());
+    if (state->instance != nullptr ||
+        g_sm_mock->free_calls != 1 ||
+        g_sm_mock->cs_delete_calls != 1) {
+        g_sm_mock = nullptr;
+        return false;
+    }
+
+    g_sm_mock = nullptr;
+    return true;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Profile 14: startup_slots_01405b80 (SinCosTable91)
+// ---------------------------------------------------------------------------
+
+#ifdef W2W_HIGH_ADDR_ENABLE_STARTUP_01405B80
+bool check_startup_slots_01405b80() {
+    HighObj<SinCosTable91> table;
+    SinCosTable91* ret = recovered_init_sincos_table(table.get());
+    if (ret != table.get() ||
+        reinterpret_cast<std::uintptr_t>(ret) < kHighAddrThreshold ||
+        !approx_eq(table->entries[0].sin_val, 0.0f) ||
+        !approx_eq(table->entries[0].cos_val, 1.0f) ||
+        !approx_eq(table->entries[90].sin_val, 1.0f) ||
+        !approx_eq(table->entries[90].cos_val, 0.0f)) {
+        return false;
+    }
+
+    HighObj<std::uint32_t> vtable_slot(0x12345678u);
+    recovered_cleanup_vtable_reset(vtable_slot.get());
+    if (*vtable_slot != kResetVtablePointer) {
+        return false;
+    }
+    return true;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Clean-room synthetic >4 GB torture mode (CI-portable, no BFBC2 profiles)
+// ---------------------------------------------------------------------------
+
+#ifdef W2W_HIGH_ADDR_ENABLE_SYNTHETIC
+struct SyntheticNode64 {
+    SyntheticNode64* next;
+    std::uint8_t* payload;
+    std::uint32_t length;
+    std::uint32_t tag;
+};
+
+bool check_synthetic_high_addr() {
+    HighArray<std::uint8_t> buf_a(1024u);
+    HighArray<std::uint8_t> buf_b(1024u);
+    for (std::size_t i = 0; i < 1024u; ++i) {
+        buf_a[i] = static_cast<std::uint8_t>((i * 17u + 3u) & 0xFFu);
+        buf_b[i] = static_cast<std::uint8_t>((i * 31u + 7u) & 0xFFu);
+    }
+
+    HighObj<SyntheticNode64> node_b;
+    node_b->next = nullptr;
+    node_b->payload = buf_b.data();
+    node_b->length = static_cast<std::uint32_t>(buf_b.size());
+    node_b->tag = 0xB2B2B2B2u;
+
+    HighObj<SyntheticNode64> node_a;
+    node_a->next = node_b.get();
+    node_a->payload = buf_a.data();
+    node_a->length = static_cast<std::uint32_t>(buf_a.size());
+    node_a->tag = 0xA1A1A1A1u;
+
+    std::uint32_t s1 = 1u;
+    std::uint32_t s2 = 0u;
+    int visited = 0;
+    for (SyntheticNode64* cur = node_a.get(); cur != nullptr; cur = cur->next) {
+        if (reinterpret_cast<std::uintptr_t>(cur) < kHighAddrThreshold ||
+            reinterpret_cast<std::uintptr_t>(cur->payload) < kHighAddrThreshold) {
+            return false;
+        }
+        for (std::uint32_t i = 0; i < cur->length; ++i) {
+            s1 = (s1 + cur->payload[i]) % 65521u;
+            s2 = (s2 + s1) % 65521u;
+        }
+        ++visited;
+    }
+    return visited == 2 && ((s2 << 16u) | s1) != 0u;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1195,6 +2063,105 @@ int main(int argc, char** argv) {
         const bool ok = check_thread_handle_table();
         all_profiles_ok = all_profiles_ok && ok;
         std::printf("%s\"thread_handle_table\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_HAVOK_CORE_CLASSES
+    {
+        const bool ok = check_havok_core_classes();
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"havok_core_classes\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_FROSTBITE_CORE_RTTI
+    {
+        const bool ok = check_frostbite_core_rtti();
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"frostbite_core_rtti\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_FROSTBITE_HOT_PATH
+    {
+        const bool ok = check_frostbite_hot_path_callees();
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"frostbite_hot_path_callees\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_FROSTBITE_HOT_PATH_2
+    {
+        const bool ok = check_frostbite_hot_path_callees_2();
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"frostbite_hot_path_callees_2\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_LEAVES_0
+    {
+        const bool ok = check_engine_bulk_leaves_0();
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"engine_bulk_leaves_0\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_LEAVES_1
+    {
+        const bool ok = check_engine_bulk_leaves_1();
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"engine_bulk_leaves_1\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_BULK_CFG_0
+    {
+        const bool ok = check_engine_bulk_cfg_0();
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"engine_bulk_cfg_0\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_ENGINE_GHIDRA_GIANT_0
+    {
+        const bool ok = check_engine_ghidra_giant_0();
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"engine_ghidra_giant_0\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_STARTUP_01405B6C
+    {
+        const bool ok = check_startup_slots_01405b6c();
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"startup_slots_01405b6c\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_STARTUP_01405B80
+    {
+        const bool ok = check_startup_slots_01405b80();
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"startup_slots_01405b80\":%s", first ? "" : ",", ok ? "true" : "false");
+        first = false;
+    }
+#endif
+
+#ifdef W2W_HIGH_ADDR_ENABLE_SYNTHETIC
+    {
+        const bool ok = check_synthetic_high_addr();
+        all_profiles_ok = all_profiles_ok && ok;
+        std::printf("%s\"synthetic_high_addr\":%s", first ? "" : ",", ok ? "true" : "false");
         first = false;
     }
 #endif
@@ -1435,10 +2402,13 @@ def run_high_addr_verification(
     profiles: list[str] | None = None,
     out_dir: Path | None = None,
     self_test: bool = False,
+    synthetic: bool = False,
     json_out: Path | None = None,
 ) -> dict[str, Any]:
-    """Widen profiles, build AMD64 PE32+ MEM_TOP_DOWN harness, execute, and report."""
-    selected_profiles = parse_profile_selection(profiles)
+    """Widen profiles (or build synthetic clean-room mode), run AMD64 MEM_TOP_DOWN harness, and report."""
+    selected_profiles = (
+        [SYNTHETIC_PROFILE_NAME] if synthetic else parse_profile_selection(profiles)
+    )
 
     temp_ctx: tempfile.TemporaryDirectory[str] | None = None
     if out_dir is None:
@@ -1449,67 +2419,74 @@ def run_high_addr_verification(
         work_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        widened_root = work_dir / "widened"
-        manifests_dir = work_dir / "manifests"
-        widened_root.mkdir(parents=True, exist_ok=True)
-        manifests_dir.mkdir(parents=True, exist_ok=True)
-
-        clang_for_widening = widen_x64.find_clang()
-        t_widen_start = time.perf_counter()
-
-        def _widen_one(prof_name: str) -> tuple[str, dict[str, Any]]:
-            spec = PROFILE_REGISTRY[prof_name]
-            manifest_path = manifests_dir / f"{prof_name}.manifest.json"
-            manifest_payload = {
-                "schema": widen_x64.MANIFEST_SCHEMA,
-                "module": spec["module"],
-                "sources": [str(p.resolve()) for p in spec["sources"]],
-                "fixed_wire_structs": spec["fixed_wire_structs"],
-                "rewrite_win32_apis": True,
-                "strip_x86_calling_conventions": True,
-            }
-            manifest_path.write_text(
-                json.dumps(manifest_payload, indent=2) + "\n", encoding="utf-8"
-            )
-            mod_out = widened_root / prof_name
-            w_report = widen_x64.run_widening(
-                manifest_path, mod_out, clang_path=clang_for_widening
-            )
-            return prof_name, w_report
-
-        max_workers = max(1, min(4, os.cpu_count() or 2, len(selected_profiles)))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = [pool.submit(_widen_one, p) for p in selected_profiles]
-            widen_results = [f.result() for f in futures]
-
-        widening_elapsed_s = round(time.perf_counter() - t_widen_start, 3)
-
         widening_reports: dict[str, Any] = {}
         widened_cpp_files: list[Path] = []
         widened_inc_dirs: list[Path] = []
         defines: list[str] = []
         widening_all_passed = True
+        widening_elapsed_s = 0.0
 
-        for prof_name, w_report in widen_results:
-            widening_reports[prof_name] = w_report
-            if w_report.get("status") != "passed":
-                widening_all_passed = False
-                continue
-            defines.append(PROFILE_REGISTRY[prof_name]["define"])
-            for file_rep in w_report.get("files", []):
-                out_file_str = file_rep.get("output")
-                if not out_file_str:
+        if synthetic:
+            defines.append("W2W_HIGH_ADDR_ENABLE_SYNTHETIC")
+            widening_reports[SYNTHETIC_PROFILE_NAME] = {"status": "synthetic", "files": []}
+        else:
+            widened_root = work_dir / "widened"
+            manifests_dir = work_dir / "manifests"
+            widened_root.mkdir(parents=True, exist_ok=True)
+            manifests_dir.mkdir(parents=True, exist_ok=True)
+
+            clang_for_widening = widen_x64.find_clang()
+            t_widen_start = time.perf_counter()
+
+            def _widen_one(prof_name: str) -> tuple[str, dict[str, Any]]:
+                spec = PROFILE_REGISTRY[prof_name]
+                manifest_path = manifests_dir / f"{prof_name}.manifest.json"
+                manifest_payload = {
+                    "schema": widen_x64.MANIFEST_SCHEMA,
+                    "module": spec["module"],
+                    "sources": [str(p.resolve()) for p in spec["sources"]],
+                    "fixed_wire_structs": spec["fixed_wire_structs"],
+                    "rewrite_win32_apis": True,
+                    "strip_x86_calling_conventions": True,
+                }
+                manifest_path.write_text(
+                    json.dumps(manifest_payload, indent=2) + "\n", encoding="utf-8"
+                )
+                mod_out = widened_root / prof_name
+                w_report = widen_x64.run_widening(
+                    manifest_path, mod_out, clang_path=clang_for_widening
+                )
+                return prof_name, w_report
+
+            max_workers = max(1, min(6, os.cpu_count() or 2, len(selected_profiles)))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = [pool.submit(_widen_one, p) for p in selected_profiles]
+                widen_results = [f.result() for f in futures]
+
+            widening_elapsed_s = round(time.perf_counter() - t_widen_start, 3)
+
+            for prof_name, w_report in widen_results:
+                widening_reports[prof_name] = w_report
+                if w_report.get("status") != "passed":
+                    widening_all_passed = False
                     continue
-                out_file = Path(out_file_str)
-                if out_file.suffix.lower() in (".h", ".hpp"):
-                    if out_file.parent not in widened_inc_dirs:
-                        widened_inc_dirs.append(out_file.parent)
-                elif out_file.suffix.lower() in (".c", ".cpp", ".cc", ".cxx"):
-                    widened_cpp_files.append(out_file)
+                defines.append(PROFILE_REGISTRY[prof_name]["define"])
+                for file_rep in w_report.get("files", []):
+                    out_file_str = file_rep.get("output")
+                    if not out_file_str:
+                        continue
+                    out_file = Path(out_file_str)
+                    if out_file.suffix.lower() in (".h", ".hpp"):
+                        verify_native_x64_profile.deduplicate_shared_structs_in_header(out_file)
+                        if out_file.parent not in widened_inc_dirs:
+                            widened_inc_dirs.append(out_file.parent)
+                    elif out_file.suffix.lower() in (".c", ".cpp", ".cc", ".cxx"):
+                        verify_native_x64_profile.lower_x86_inline_asm_for_x64(out_file)
+                        widened_cpp_files.append(out_file)
 
-        if not widening_all_passed:
-            failed = [p for p, r in widening_reports.items() if r.get("status") != "passed"]
-            raise RuntimeError(f"widen_x64 verification failed for profiles: {failed}")
+            if not widening_all_passed:
+                failed = [p for p, r in widening_reports.items() if r.get("status") != "passed"]
+                raise RuntimeError(f"widen_x64 verification failed for profiles: {failed}")
 
         driver_cpp = work_dir / "high_addr_x64_driver.cpp"
         driver_cpp.write_text(HIGH_ADDR_DRIVER_SOURCE, encoding="utf-8")
@@ -1688,6 +2665,14 @@ def main(argv: list[str] | None = None) -> int:
             "(uint32_t)(uintptr_t)ptr on a >4 GB buffer triggers 0xC0000005."
         ),
     )
+    parser.add_argument(
+        "--synthetic",
+        action="store_true",
+        help=(
+            "Run clean-room synthetic >4 GB MEM_TOP_DOWN torture mode "
+            "(no BFBC2 profiles required; suitable for GitHub Actions CI)."
+        ),
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -1695,6 +2680,7 @@ def main(argv: list[str] | None = None) -> int:
             profiles=args.profiles,
             out_dir=args.out,
             self_test=args.self_test,
+            synthetic=args.synthetic,
             json_out=args.json_out,
         )
     except Exception as exc:

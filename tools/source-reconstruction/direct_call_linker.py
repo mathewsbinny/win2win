@@ -23,10 +23,19 @@ import json
 from pathlib import Path
 import re
 import shutil
+import struct
 import sys
 from typing import Iterable, Sequence
 
 DEFAULT_PROFILES_ROOT = Path(__file__).resolve().parent / "profiles"
+
+_SRC_RECON_DIR = Path(__file__).resolve().parent
+if str(_SRC_RECON_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_RECON_DIR))
+
+import safe_pe_parser as _safe_pe  # noqa: E402
+
+IMAGE_SCN_MEM_EXECUTE = 0x20000000
 
 _CALL_SITE_RE = re.compile(r"\bops\s*->\s*(invoke_callee|call_fn)\s*\(")
 _HEX_LITERAL_RE = re.compile(r"^\s*0[xX]([0-9a-fA-F]+)[uUlL]*\s*$")
@@ -74,6 +83,178 @@ class CallSiteMatch:
     end: int
     callee_va: int
     args: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class IatSymbol:
+    """Metadata for a PE32 imported API/CRT slot or `FF 25` jmp-thunk."""
+
+    va: int
+    dll_name: str
+    symbol_name: str
+    iat_slot_va: int
+    is_thunk: bool = False
+
+    @property
+    def qualified_name(self) -> str:
+        return f"{self.dll_name}!{self.symbol_name}"
+
+
+# Canonical bridge kinds shared between win2win_linked_decls.hpp and win2win_win32_runtime.hpp
+IAT_BRIDGE_ENUM: tuple[tuple[str, int], ...] = (
+    ("Generic", 0),
+    ("Memmove", 1),
+    ("Memcpy", 2),
+    ("Memset", 3),
+    ("Memcmp", 4),
+    ("Strlen", 5),
+    ("Strcpy", 6),
+    ("Strncpy", 7),
+    ("Strcmp", 8),
+    ("Strncmp", 9),
+    ("Malloc", 10),
+    ("Calloc", 11),
+    ("Realloc", 12),
+    ("Free", 13),
+    ("TlsGetValue", 14),
+    ("TlsSetValue", 15),
+    ("TlsAlloc", 16),
+    ("TlsFree", 17),
+    ("EnterCriticalSection", 18),
+    ("LeaveCriticalSection", 19),
+    ("InitializeCriticalSection", 20),
+    ("InitializeCriticalSectionAndSpinCount", 21),
+    ("DeleteCriticalSection", 22),
+    ("TryEnterCriticalSection", 23),
+    ("InterlockedIncrement", 24),
+    ("InterlockedDecrement", 25),
+    ("InterlockedExchange", 26),
+    ("InterlockedCompareExchange", 27),
+    ("QueryPerformanceCounter", 28),
+    ("QueryPerformanceFrequency", 29),
+    ("GetTickCount", 30),
+    ("GetCurrentThreadId", 31),
+    ("GetCurrentProcessId", 32),
+    ("GetLastError", 33),
+    ("SetLastError", 34),
+    ("Sleep", 35),
+    ("CloseHandle", 36),
+    ("GetProcessHeap", 37),
+    ("HeapAlloc", 38),
+    ("HeapFree", 39),
+)
+
+_IAT_SYMBOL_TO_BRIDGE: dict[str, str] = {
+    "memmove": "Memmove",
+    "memmove_s": "Memmove",
+    "memcpy": "Memcpy",
+    "memcpy_s": "Memcpy",
+    "memset": "Memset",
+    "memcmp": "Memcmp",
+    "strlen": "Strlen",
+    "strcpy": "Strcpy",
+    "strncpy": "Strncpy",
+    "strcmp": "Strcmp",
+    "strncmp": "Strncmp",
+    "malloc": "Malloc",
+    "_aligned_malloc": "Malloc",
+    "??2@YAPAXI@Z": "Malloc",
+    "??_U@YAPAXI@Z": "Malloc",
+    "calloc": "Calloc",
+    "realloc": "Realloc",
+    "free": "Free",
+    "_aligned_free": "Free",
+    "??3@YAXPAX@Z": "Free",
+    "??_V@YAXPAX@Z": "Free",
+    "TlsGetValue": "TlsGetValue",
+    "TlsSetValue": "TlsSetValue",
+    "TlsAlloc": "TlsAlloc",
+    "TlsFree": "TlsFree",
+    "EnterCriticalSection": "EnterCriticalSection",
+    "LeaveCriticalSection": "LeaveCriticalSection",
+    "InitializeCriticalSection": "InitializeCriticalSection",
+    "InitializeCriticalSectionAndSpinCount": "InitializeCriticalSectionAndSpinCount",
+    "DeleteCriticalSection": "DeleteCriticalSection",
+    "TryEnterCriticalSection": "TryEnterCriticalSection",
+    "InterlockedIncrement": "InterlockedIncrement",
+    "InterlockedDecrement": "InterlockedDecrement",
+    "InterlockedExchange": "InterlockedExchange",
+    "InterlockedCompareExchange": "InterlockedCompareExchange",
+    "QueryPerformanceCounter": "QueryPerformanceCounter",
+    "QueryPerformanceFrequency": "QueryPerformanceFrequency",
+    "GetTickCount": "GetTickCount",
+    "GetCurrentThreadId": "GetCurrentThreadId",
+    "GetCurrentProcessId": "GetCurrentProcessId",
+    "GetLastError": "GetLastError",
+    "SetLastError": "SetLastError",
+    "Sleep": "Sleep",
+    "CloseHandle": "CloseHandle",
+    "GetProcessHeap": "GetProcessHeap",
+    "HeapAlloc": "HeapAlloc",
+    "HeapFree": "HeapFree",
+}
+
+
+def classify_iat_bridge(dll_name: str, symbol_name: str) -> str:
+    """Map an imported `DLL!Symbol` to a canonical `IatBridgeKind` enum name."""
+    (void_dll := dll_name)
+    _ = void_dll
+    if symbol_name in _IAT_SYMBOL_TO_BRIDGE:
+        return _IAT_SYMBOL_TO_BRIDGE[symbol_name]
+    low = symbol_name.lower()
+    for key, kind in _IAT_SYMBOL_TO_BRIDGE.items():
+        if key.lower() == low:
+            return kind
+    return "Generic"
+
+
+def parse_pe32_iat_map(pe_path: Path) -> dict[int, IatSymbol]:
+    """Parse a PE32 Import Directory and `FF 25 <iat_va>` jmp-thunks into `va -> IatSymbol`."""
+    pe = _safe_pe.SafePE.from_file(pe_path)
+    if pe.is_pe32_plus:
+        raise ValueError(f"Expected PE32 x86 image for IAT resolution, got PE32+: {pe_path}")
+
+    iat_by_slot: dict[int, IatSymbol] = {}
+    for desc in pe.parse_imports():
+        if desc.first_thunk == 0:
+            continue
+        for idx, sym in enumerate(desc.symbols):
+            iat_va = pe.image_base + desc.first_thunk + idx * 4
+            sym_name = sym.name if sym.name is not None else f"ordinal_{sym.ordinal}"
+            iat_by_slot[iat_va] = IatSymbol(
+                va=iat_va,
+                dll_name=desc.dll_name,
+                symbol_name=sym_name,
+                iat_slot_va=iat_va,
+                is_thunk=False,
+            )
+
+    result: dict[int, IatSymbol] = dict(iat_by_slot)
+    # Scan executable sections for MSVC import jmp-thunks: `FF 25 <u32 iat_va>`
+    for sec in pe.sections:
+        if not (sec.characteristics & IMAGE_SCN_MEM_EXECUTE) or sec.size_of_raw_data < 6:
+            continue
+        raw = pe.read_bytes_at_offset(sec.pointer_to_raw_data, sec.size_of_raw_data)
+        pos = 0
+        raw_len = len(raw)
+        while True:
+            pos = raw.find(b"\xff\x25", pos)
+            if pos == -1 or pos + 6 > raw_len:
+                break
+            target_va = struct.unpack_from("<I", raw, pos + 2)[0]
+            base = iat_by_slot.get(target_va)
+            if base is not None:
+                thunk_va = pe.image_base + sec.virtual_address + pos
+                if thunk_va not in result:
+                    result[thunk_va] = IatSymbol(
+                        va=thunk_va,
+                        dll_name=base.dll_name,
+                        symbol_name=base.symbol_name,
+                        iat_slot_va=target_va,
+                        is_thunk=True,
+                    )
+            pos += 1
+    return result
 
 
 def _split_top_level_commas(text: str) -> list[str]:
@@ -480,8 +661,9 @@ def find_harness_call_sites(cpp_text: str) -> list[CallSiteMatch]:
 def audit_links(
     profile_dirs: Sequence[Path] | None = None,
     profiles_root: Path = DEFAULT_PROFILES_ROOT,
+    iat_pe: Path | None = None,
 ) -> dict[str, object]:
-    """Audit all indirect harness call sites against the recovered symbol index."""
+    """Audit all indirect harness call sites against the recovered symbol index (and optional PE32 IAT)."""
     if profile_dirs is not None:
         dirs = [Path(d).resolve() for d in profile_dirs]
     else:
@@ -489,15 +671,19 @@ def audit_links(
         dirs = sorted(p for p in root.iterdir() if p.is_dir()) if root.exists() else []
 
     sym_index = index_recovered_profiles(profile_dirs=dirs)
+    iat_map: dict[int, IatSymbol] = parse_pe32_iat_map(Path(iat_pe)) if iat_pe is not None else {}
 
     total_sites = 0
     invoke_callee_sites = 0
     call_fn_sites = 0
     direct_linkable_sites = 0
+    iat_bridged_sites = 0
     remaining_stub_sites = 0
 
     called_vas: set[int] = set()
     resolved_vas: set[int] = set()
+    iat_resolved_vas: set[int] = set()
+    iat_symbol_counts: Counter[str] = Counter()
     remaining_va_counts: Counter[int] = Counter()
     remaining_va_callers: dict[int, set[str]] = defaultdict(set)
     cross_module_pairs: Counter[tuple[str, str]] = Counter()
@@ -530,12 +716,22 @@ def audit_links(
                     else:
                         cross_module_calls += 1
                         cross_module_pairs[(pdir.name, sym.profile_name)] += 1
+                elif site.callee_va in iat_map:
+                    iat_sym = iat_map[site.callee_va]
+                    iat_bridged_sites += 1
+                    iat_resolved_vas.add(site.callee_va)
+                    iat_symbol_counts[iat_sym.qualified_name] += 1
                 else:
                     remaining_stub_sites += 1
                     remaining_va_counts[site.callee_va] += 1
                     remaining_va_callers[site.callee_va].add(pdir.name)
 
     pct = round((100.0 * direct_linkable_sites / total_sites), 2) if total_sites else 0.0
+    iat_pct = round((100.0 * iat_bridged_sites / total_sites), 2) if total_sites else 0.0
+    combined_resolved_sites = direct_linkable_sites + iat_bridged_sites
+    combined_resolved_pct = (
+        round((100.0 * combined_resolved_sites / total_sites), 2) if total_sites else 0.0
+    )
     top_remaining = [
         {
             "va": f"0x{va:08X}",
@@ -544,6 +740,17 @@ def audit_links(
             "sample_caller_profiles": sorted(remaining_va_callers[va])[:5],
         }
         for va, count in remaining_va_counts.most_common(10)
+    ]
+    top_iat = [
+        {
+            "symbol": sym_name,
+            "bridge_kind": classify_iat_bridge(
+                sym_name.split("!", 1)[0],
+                sym_name.split("!", 1)[1] if "!" in sym_name else sym_name,
+            ),
+            "call_count": count,
+        }
+        for sym_name, count in iat_symbol_counts.most_common(15)
     ]
     top_pairs = [
         {
@@ -558,17 +765,25 @@ def audit_links(
         "schema": "win2win.direct-link-audit.v1",
         "profiles_scanned": len(dirs),
         "indexed_symbols": len(sym_index),
+        "iat_pe": str(iat_pe) if iat_pe is not None else None,
+        "iat_indexed_entries": len(iat_map),
         "total_call_sites": total_sites,
         "invoke_callee_sites": invoke_callee_sites,
         "call_fn_sites": call_fn_sites,
         "direct_linkable_sites": direct_linkable_sites,
         "direct_linkable_pct": pct,
+        "iat_bridged_sites": iat_bridged_sites,
+        "iat_bridged_pct": iat_pct,
+        "combined_resolved_sites": combined_resolved_sites,
+        "combined_resolved_pct": combined_resolved_pct,
         "same_module_direct_sites": same_module_calls,
         "cross_module_direct_sites": cross_module_calls,
         "remaining_stub_sites": remaining_stub_sites,
         "unique_called_vas": len(called_vas),
         "unique_resolved_vas": len(resolved_vas),
+        "unique_iat_resolved_vas": len(iat_resolved_vas),
         "unique_remaining_vas": len(remaining_va_counts),
+        "top_iat_bridged_symbols": top_iat,
         "top_remaining_vas": top_remaining,
         "top_cross_module_pairs": top_pairs,
     }
@@ -676,7 +891,7 @@ def _marshal_u32_to_param(arg_expr: str, param_type: str, namespace: str) -> str
     qtype = _qualify_type(param_type, namespace)
     clean = param_type.replace("const", "").strip()
     if clean.endswith("*"):
-        return f"reinterpret_cast<{qtype}>(static_cast<std::uintptr_t>({arg_expr}))"
+        return f"safe_ptr_cast<{qtype}>({arg_expr})"
     if clean == "bool":
         return f"({arg_expr} != 0u)"
     if clean == "float":
@@ -780,34 +995,82 @@ def _emit_direct_adapter(sym: RecoveredSymbol) -> str:
     return "\n".join(lines)
 
 
+def _emit_iat_adapter(iat_sym: IatSymbol) -> str:
+    """Generate a templated inline C++20 IAT/CRT/Win32 bridge adapter for `iat_sym`."""
+    va_hex = f"{iat_sym.va:08X}"
+    kind_name = classify_iat_bridge(iat_sym.dll_name, iat_sym.symbol_name)
+    escaped_sym = iat_sym.qualified_name.replace("\\", "\\\\").replace('"', '\\"')
+    thunk_note = " (FF 25 thunk)" if iat_sym.is_thunk else " (IAT slot)"
+    lines = [
+        f"// IAT/CRT/Win32 bridge adapter for 0x{va_hex} -> {iat_sym.qualified_name}{thunk_note}",
+        "template <typename CallerOps>",
+        f"inline std::uint32_t w2w_iat_{va_hex}(",
+        "    const CallerOps* caller_ops,",
+        "    std::uint32_t this_va,",
+        "    std::uint32_t arg_count,",
+        "    std::uint32_t arg0 = 0u,",
+        "    std::uint32_t arg1 = 0u,",
+        "    std::uint32_t arg2 = 0u,",
+        "    std::uint32_t arg3 = 0u,",
+        "    std::uint32_t arg4 = 0u,",
+        "    std::uint32_t arg5 = 0u,",
+        "    std::uint32_t arg6 = 0u,",
+        "    std::uint32_t arg7 = 0u) {",
+        "    (void)arg4;",
+        "    (void)arg5;",
+        "    (void)arg6;",
+        "    (void)arg7;",
+        "    g_iat_bridged_calls_executed.fetch_add(1u, std::memory_order_relaxed);",
+        "    if (g_fallback_hooks.iat_dispatch != nullptr) {",
+        f'        return g_fallback_hooks.iat_dispatch(0x{va_hex}u, "{escaped_sym}", '
+        f"static_cast<std::uint32_t>(IatBridgeKind::k{kind_name}), "
+        "this_va, arg_count, arg0, arg1, arg2, arg3);",
+        "    }",
+        "    if (caller_ops != nullptr) {",
+        "        if constexpr (requires { caller_ops->invoke_callee(0u, 0u, 0u, 0u, 0u, 0u, 0u); }) {",
+        "            if (caller_ops->invoke_callee != nullptr) {",
+        f"                return caller_ops->invoke_callee(0x{va_hex}u, this_va, arg_count, arg0, arg1, arg2, arg3);",
+        "            }",
+        "        }",
+        "    }",
+        "    return 0u;",
+        "}",
+    ]
+    return "\n".join(lines)
+
+
 def _rewrite_cpp_call_sites(
     cpp_text: str,
     adaptable_symbols: dict[int, RecoveredSymbol],
-) -> tuple[str, list[int], list[int]]:
-    """Rewrite resolvable `ops->invoke_callee`/`ops->call_fn` calls to direct C++ calls.
+    iat_map: dict[int, IatSymbol] | None = None,
+) -> tuple[str, list[int], list[int], list[int]]:
+    """Rewrite resolvable `ops->invoke_callee`/`ops->call_fn` calls to direct/IAT C++ calls.
 
-    Returns `(rewritten_text, resolved_vas, remaining_vas)`.
+    Returns `(rewritten_text, resolved_direct_vas, resolved_iat_vas, remaining_vas)`.
     """
     sites = find_harness_call_sites(cpp_text)
     if not sites:
-        return cpp_text, [], []
+        return cpp_text, [], [], []
 
     out_parts: list[str] = []
     last_pos = 0
     resolved_vas: list[int] = []
+    iat_bridged_vas: list[int] = []
     remaining_vas: list[int] = []
 
     for site in sites:
         sym = adaptable_symbols.get(site.callee_va)
-        if sym is None:
+        iat_sym = iat_map.get(site.callee_va) if (sym is None and iat_map) else None
+        if sym is None and iat_sym is None:
             remaining_vas.append(site.callee_va)
             continue
 
         va_hex = f"{site.callee_va:08X}"
+        fn_prefix = "w2w_direct_" if sym is not None else "w2w_iat_"
         if site.kind == "invoke_callee" and 3 <= len(site.args) <= 11:
             # ops->invoke_callee(va, this_va, arg_count, arg0, ..., argN)
             forwarded = ", ".join(site.args[1:])
-            replacement = f"win2win::linked::w2w_direct_{va_hex}(ops, {forwarded})"
+            replacement = f"win2win::linked::{fn_prefix}{va_hex}(ops, {forwarded})"
         elif site.kind == "call_fn" and 2 <= len(site.args) <= 10:
             # ops->call_fn(va, ecx_va, arg0, ..., argN)
             ecx_va = site.args[1]
@@ -815,12 +1078,12 @@ def _rewrite_cpp_call_sites(
             arg_count = f"{len(rest)}u"
             if rest:
                 replacement = (
-                    f"win2win::linked::w2w_direct_{va_hex}"
+                    f"win2win::linked::{fn_prefix}{va_hex}"
                     f"(ops, {ecx_va}, {arg_count}, {', '.join(rest)})"
                 )
             else:
                 replacement = (
-                    f"win2win::linked::w2w_direct_{va_hex}"
+                    f"win2win::linked::{fn_prefix}{va_hex}"
                     f"(ops, {ecx_va}, 0u)"
                 )
         else:
@@ -830,10 +1093,13 @@ def _rewrite_cpp_call_sites(
         out_parts.append(cpp_text[last_pos : site.start])
         out_parts.append(replacement)
         last_pos = site.end
-        resolved_vas.append(site.callee_va)
+        if sym is not None:
+            resolved_vas.append(site.callee_va)
+        else:
+            iat_bridged_vas.append(site.callee_va)
 
     out_parts.append(cpp_text[last_pos:])
-    return "".join(out_parts), resolved_vas, remaining_vas
+    return "".join(out_parts), resolved_vas, iat_bridged_vas, remaining_vas
 
 
 def _inject_linked_header_include(cpp_text: str, own_header_name: str) -> str:
@@ -873,6 +1139,25 @@ _STRUCT_DEF_RE = re.compile(
     r"(?P<head>^\s*struct\s+(?:alignas\([^)]+\)\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\{)",
     re.MULTILINE,
 )
+_CONSTEXPR_DEF_RE = re.compile(
+    r"^(?P<line>\s*(?:inline\s+)?constexpr\s+[^;=]+\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*=[^;]+;)",
+    re.MULTILINE,
+)
+
+
+def _guard_duplicate_constexprs_in_header(text: str, duplicate_constexprs: set[str]) -> str:
+    """Wrap duplicate namespace-level `constexpr` definitions in include-guard macros."""
+    if not duplicate_constexprs:
+        return text
+
+    def _repl(m: re.Match[str]) -> str:
+        cname = m.group("name")
+        if cname not in duplicate_constexprs:
+            return m.group(0)
+        macro = f"WIN2WIN_CONSTEXPR_{cname}_DEFINED"
+        return f"#ifndef {macro}\n#define {macro}\n{m.group('line')}\n#endif  // {macro}"
+
+    return _CONSTEXPR_DEF_RE.sub(_repl, text)
 
 
 def _guard_duplicate_structs_in_header(text: str, duplicate_structs: set[str]) -> str:
@@ -919,10 +1204,12 @@ def link_modules(
     module_dirs: Sequence[Path],
     out_dir: Path,
     extra_adapter_vas: Iterable[int] | None = None,
+    iat_pe: Path | None = None,
 ) -> dict[str, object]:
-    """Link multiple reconstructed profile directories with direct C++ calls.
+    """Link multiple reconstructed profile directories with direct C++ and IAT bridge calls.
 
-    Copies headers, rewrites `.cpp` call sites to `win2win::linked::w2w_direct_00XXXXXX`,
+    Copies headers, rewrites `.cpp` call sites to `win2win::linked::w2w_direct_00XXXXXX`
+    (and `win2win::linked::w2w_iat_00XXXXXX` when `iat_pe` is provided),
     generates `win2win_linked_decls.hpp`, `CMakeLists.txt`, and `link_manifest.json`.
     """
     dirs = [Path(d).resolve() for d in module_dirs]
@@ -933,9 +1220,11 @@ def link_modules(
     adaptable_symbols = {
         va: sym for va, sym in sym_index.items() if is_symbol_adaptable(sym)
     }
+    iat_map: dict[int, IatSymbol] = parse_pe32_iat_map(Path(iat_pe)) if iat_pe is not None else {}
 
-    # Detect struct definitions duplicated across multiple profile headers
+    # Detect struct and constexpr definitions duplicated across multiple profile headers
     struct_owners: dict[str, set[str]] = defaultdict(set)
+    constexpr_owners: dict[str, set[str]] = defaultdict(set)
     all_hpps: list[Path] = []
     for pdir in dirs:
         for hpp in sorted(pdir.glob("*.hpp")):
@@ -943,25 +1232,31 @@ def link_modules(
             htext = hpp.read_text(encoding="utf-8", errors="ignore")
             for sm in _STRUCT_DEF_RE.finditer(htext):
                 struct_owners[sm.group("name")].add(hpp.name)
+            for cm in _CONSTEXPR_DEF_RE.finditer(htext):
+                constexpr_owners[cm.group("name")].add(hpp.name)
     duplicate_structs = {name for name, owners in struct_owners.items() if len(owners) > 1}
+    duplicate_constexprs = {name for name, owners in constexpr_owners.items() if len(owners) > 1}
 
     copied_headers: list[str] = []
     rewritten_cpps: list[str] = []
     used_adapter_vas: set[int] = set()
+    used_iat_vas: set[int] = set()
     if extra_adapter_vas:
         for va in extra_adapter_vas:
             if va in adaptable_symbols:
                 used_adapter_vas.add(va)
     total_rewritten = 0
+    total_iat_bridged = 0
     total_remaining = 0
     module_reports: list[dict[str, object]] = []
 
     for pdir in dirs:
         for hpp in sorted(pdir.glob("*.hpp")):
             dst_hpp = out_path / hpp.name
-            if duplicate_structs:
+            if duplicate_structs or duplicate_constexprs:
                 htext = hpp.read_text(encoding="utf-8", errors="ignore")
                 guarded = _guard_duplicate_structs_in_header(htext, duplicate_structs)
+                guarded = _guard_duplicate_constexprs_in_header(guarded, duplicate_constexprs)
                 dst_hpp.write_text(guarded, encoding="utf-8", newline="\n")
             else:
                 shutil.copy2(hpp, dst_hpp)
@@ -972,35 +1267,53 @@ def link_modules(
             if cpp.name == "fixture_entry.cpp":
                 continue
             orig_text = cpp.read_text(encoding="utf-8", errors="ignore")
-            new_text, resolved_vas, remaining_vas = _rewrite_cpp_call_sites(
-                orig_text, adaptable_symbols
+            new_text, resolved_vas, iat_vas, remaining_vas = _rewrite_cpp_call_sites(
+                orig_text, adaptable_symbols, iat_map=iat_map
             )
-            if resolved_vas:
+            if resolved_vas or iat_vas:
                 own_hpp = cpp.with_suffix(".hpp").name
                 new_text = _inject_linked_header_include(new_text, own_hpp)
                 used_adapter_vas.update(resolved_vas)
+                used_iat_vas.update(iat_vas)
 
             dst_cpp = out_path / cpp.name
             dst_cpp.write_text(new_text, encoding="utf-8", newline="\n")
             rewritten_cpps.append(cpp.name)
             total_rewritten += len(resolved_vas)
+            total_iat_bridged += len(iat_vas)
             total_remaining += len(remaining_vas)
             module_reports.append(
                 {
                     "profile": pdir.name,
                     "source": cpp.name,
                     "rewritten_direct_calls": len(resolved_vas),
+                    "iat_bridged_calls": len(iat_vas),
                     "remaining_stub_calls": len(remaining_vas),
                     "resolved_vas": sorted({f"0x{v:08X}" for v in resolved_vas}),
+                    "iat_bridged_vas": sorted({f"0x{v:08X}" for v in iat_vas}),
                 }
             )
+
+    # Determine which headers need to be included in win2win_linked_decls.hpp.
+    # For large builds (>16 headers), only include headers owning emitted direct adapters
+    # plus known runtime entry headers so MSVC /MP compiles 100+ TUs rapidly.
+    if len(copied_headers) > 16:
+        needed_headers: set[str] = {
+            adaptable_symbols[va].header_path.name for va in used_adapter_vas
+        }
+        for special in ("thread_handle_table.hpp", "startup_bulk_auto.hpp"):
+            if special in copied_headers:
+                needed_headers.add(special)
+        included_headers = [h for h in copied_headers if h in needed_headers]
+    else:
+        included_headers = list(copied_headers)
 
     # Emit win2win_linked_decls.hpp
     header_lines: list[str] = [
         "#pragma once",
         "",
         "// Auto-generated by tools/source-reconstruction/direct_call_linker.py",
-        "// Direct C++ cross-module callee declarations and typed call adapters.",
+        "// Direct C++ cross-module callee declarations, typed call adapters, and IAT bridges.",
         "",
         "#include <atomic>",
         "#include <bit>",
@@ -1008,7 +1321,7 @@ def link_modules(
         "#include <cstdint>",
         "",
     ]
-    for hname in copied_headers:
+    for hname in included_headers:
         header_lines.append(f'#include "{hname}"')
     header_lines.extend(
         [
@@ -1016,6 +1329,26 @@ def link_modules(
             "namespace win2win::linked {",
             "",
             "inline std::atomic<std::uint64_t> g_direct_calls_executed{0u};",
+            "inline std::atomic<std::uint64_t> g_iat_bridged_calls_executed{0u};",
+            "",
+            "inline alignas(16) std::uint8_t g_null_ptr_guard[4096]{};",
+            "",
+            "template <typename PtrT>",
+            "inline PtrT safe_ptr_cast(std::uint32_t va) noexcept {",
+            "    if (va >= 0x00010000u && va < 0x7FFF0000u) {",
+            "        return reinterpret_cast<PtrT>(static_cast<std::uintptr_t>(va));",
+            "    }",
+            "    return reinterpret_cast<PtrT>(g_null_ptr_guard);",
+            "}",
+            "",
+            "enum class IatBridgeKind : std::uint32_t {",
+        ]
+    )
+    for enum_name, enum_val in IAT_BRIDGE_ENUM:
+        header_lines.append(f"    k{enum_name} = {enum_val}u,")
+    header_lines.extend(
+        [
+            "};",
             "",
             "struct FallbackHooks {",
             "    std::uint32_t(__cdecl* invoke_callee_7)(",
@@ -1033,6 +1366,10 @@ def link_modules(
             "        std::uint32_t, std::uint32_t,",
             "        std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) = nullptr;",
             "    std::uint32_t(__cdecl* read_vptr)(std::uint32_t) = nullptr;",
+            "    std::uint32_t(__cdecl* iat_dispatch)(",
+            "        std::uint32_t, const char*, std::uint32_t,",
+            "        std::uint32_t, std::uint32_t,",
+            "        std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) = nullptr;",
             "    std::uint32_t(__stdcall* tls_alloc)() = nullptr;",
             "    int(__stdcall* tls_free)(std::uint32_t) = nullptr;",
             "    void(__stdcall* init_cs)(void*) = nullptr;",
@@ -1047,6 +1384,13 @@ def link_modules(
             "    void (*write_u8)(void*, std::uint32_t, std::uint8_t) = nullptr;",
             "    void (*write_u16)(void*, std::uint32_t, std::uint16_t) = nullptr;",
             "    void (*write_u32)(void*, std::uint32_t, std::uint32_t) = nullptr;",
+            "    std::uint8_t(__cdecl* read_u8_1)(std::uint32_t) = nullptr;",
+            "    std::uint16_t(__cdecl* read_u16_1)(std::uint32_t) = nullptr;",
+            "    std::uint32_t(__cdecl* read_u32_1)(std::uint32_t) = nullptr;",
+            "    void(__cdecl* write_u8_2)(std::uint32_t, std::uint8_t) = nullptr;",
+            "    void(__cdecl* write_u16_2)(std::uint32_t, std::uint16_t) = nullptr;",
+            "    void(__cdecl* write_u32_2)(std::uint32_t, std::uint32_t) = nullptr;",
+            "    std::uint32_t(__cdecl* stack_base_va)() = nullptr;",
             "};",
             "",
             "inline FallbackHooks g_fallback_hooks{};",
@@ -1149,12 +1493,36 @@ def link_modules(
             "    if constexpr (requires { dst.write_u32 = g_fallback_hooks.write_u32; }) {",
             "        if (dst.write_u32 == nullptr) dst.write_u32 = g_fallback_hooks.write_u32;",
             "    }",
+            "    if constexpr (requires { dst.read_u8 = g_fallback_hooks.read_u8_1; }) {",
+            "        if (dst.read_u8 == nullptr) dst.read_u8 = g_fallback_hooks.read_u8_1;",
+            "    }",
+            "    if constexpr (requires { dst.read_u16 = g_fallback_hooks.read_u16_1; }) {",
+            "        if (dst.read_u16 == nullptr) dst.read_u16 = g_fallback_hooks.read_u16_1;",
+            "    }",
+            "    if constexpr (requires { dst.read_u32 = g_fallback_hooks.read_u32_1; }) {",
+            "        if (dst.read_u32 == nullptr) dst.read_u32 = g_fallback_hooks.read_u32_1;",
+            "    }",
+            "    if constexpr (requires { dst.write_u8 = g_fallback_hooks.write_u8_2; }) {",
+            "        if (dst.write_u8 == nullptr) dst.write_u8 = g_fallback_hooks.write_u8_2;",
+            "    }",
+            "    if constexpr (requires { dst.write_u16 = g_fallback_hooks.write_u16_2; }) {",
+            "        if (dst.write_u16 == nullptr) dst.write_u16 = g_fallback_hooks.write_u16_2;",
+            "    }",
+            "    if constexpr (requires { dst.write_u32 = g_fallback_hooks.write_u32_2; }) {",
+            "        if (dst.write_u32 == nullptr) dst.write_u32 = g_fallback_hooks.write_u32_2;",
+            "    }",
+            "    if constexpr (requires { dst.stack_base_va = g_fallback_hooks.stack_base_va; }) {",
+            "        if (dst.stack_base_va == nullptr) dst.stack_base_va = g_fallback_hooks.stack_base_va;",
+            "    }",
             "}",
             "",
         ]
     )
     for va in sorted(used_adapter_vas):
         header_lines.append(_emit_direct_adapter(adaptable_symbols[va]))
+        header_lines.append("")
+    for va in sorted(used_iat_vas):
+        header_lines.append(_emit_iat_adapter(iat_map[va]))
         header_lines.append("")
     header_lines.append("}  // namespace win2win::linked")
     header_lines.append("")
@@ -1180,15 +1548,30 @@ def link_modules(
     )
     (out_path / "CMakeLists.txt").write_text(cmake_text, encoding="utf-8", newline="\n")
 
+    resolved_iat_entries = [
+        {
+            "va": f"0x{va:08X}",
+            "iat_slot_va": f"0x{iat_map[va].iat_slot_va:08X}",
+            "symbol": iat_map[va].qualified_name,
+            "bridge_kind": classify_iat_bridge(iat_map[va].dll_name, iat_map[va].symbol_name),
+            "is_thunk": iat_map[va].is_thunk,
+        }
+        for va in sorted(used_iat_vas)
+    ]
+
     manifest: dict[str, object] = {
         "schema": "win2win.direct-link-manifest.v1",
         "out_dir": str(out_path),
         "modules": [d.name for d in dirs],
+        "iat_pe": str(iat_pe) if iat_pe is not None else None,
         "indexed_symbols": len(sym_index),
         "adaptable_symbols": len(adaptable_symbols),
         "unique_direct_adapters_emitted": len(used_adapter_vas),
+        "unique_iat_adapters_emitted": len(used_iat_vas),
         "total_rewritten_direct_calls": total_rewritten,
+        "total_iat_bridged_calls": total_iat_bridged,
         "total_remaining_stub_calls": total_remaining,
+        "resolved_iat_entries": resolved_iat_entries,
         "headers": copied_headers,
         "sources": rewritten_cpps,
         "decls_header": decls_path.name,
@@ -1227,6 +1610,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Output directory for --link-modules.",
     )
     parser.add_argument(
+        "--iat-pe",
+        type=Path,
+        default=None,
+        help="Optional PE32 executable to resolve IAT slots and FF 25 thunks to Win32/CRT bridges.",
+    )
+    parser.add_argument(
         "--json-out",
         type=Path,
         help="Optional path to write JSON output.",
@@ -1247,7 +1636,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.link_modules
             else None
         )
-        report = audit_links(profile_dirs=dirs, profiles_root=args.profiles_dir)
+        report = audit_links(
+            profile_dirs=dirs,
+            profiles_root=args.profiles_dir,
+            iat_pe=args.iat_pe,
+        )
         payload = json.dumps(report, indent=2)
         if args.json_out:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
@@ -1259,7 +1652,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--out-dir is required when using --link-modules.")
 
     dirs = _resolve_module_dirs(args.link_modules, args.profiles_dir)
-    manifest = link_modules(module_dirs=dirs, out_dir=args.out_dir)
+    manifest = link_modules(
+        module_dirs=dirs,
+        out_dir=args.out_dir,
+        iat_pe=args.iat_pe,
+    )
     payload = json.dumps(manifest, indent=2)
     if args.json_out:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)

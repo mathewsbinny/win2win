@@ -97,6 +97,48 @@ BUILTIN_SUBSYSTEMS: dict[str, dict[str, Any]] = {
         ],
         "ops_per_iter": 1,
     },
+    "frostbite_memory_and_streams": {
+        "module": "frostbite_memory_and_streams",
+        "description": "Frostbite Fletcher-16, varint codec, bitarray popcount & hash load factor",
+        "functions": [
+            "recovered_fb_compute_fletcher16",
+            "recovered_fb_write_var_uint32",
+            "recovered_fb_read_var_uint32",
+            "recovered_fb_bitarray_popcount",
+            "recovered_fb_hashtable_load_factor",
+        ],
+        "ops_per_iter": 4,
+    },
+    "frostbite_hot_path_callees": {
+        "module": "frostbite_hot_path_callees",
+        "description": "Frostbite hot-path Adler-32 checksum, byte-range search & uniform scan",
+        "functions": [
+            "fb_hp_adler32_checksum",
+            "fb_hp_byte_range_search",
+            "fb_hp_mem_all_bytes_equal",
+        ],
+        "ops_per_iter": 4,
+    },
+    "engine_bulk_cfg_0": {
+        "module": "engine_bulk_cfg_0",
+        "description": "SSA-raised CFG linear/branch/FP engine functions",
+        "functions": [
+            "recovered_engine_bulk_cfg_0_cfg_linear_00401140",
+            "recovered_engine_bulk_cfg_0_cfg_linear_004011d0",
+            "recovered_engine_bulk_cfg_0_cfg_linear_00401240",
+            "recovered_engine_bulk_cfg_0_cfg_linear_004022b0",
+            "recovered_engine_bulk_cfg_0_cfg_fp_00402330",
+        ],
+        "ops_per_iter": 8,
+    },
+    "engine_ghidra_giant_0": {
+        "module": "engine_ghidra_giant_0",
+        "description": "Ghidra-decompiled zlib adler32 (0x00bd8550) over 1 KiB payload",
+        "functions": [
+            "ghidra_giant_00bd8550",
+        ],
+        "ops_per_iter": 1,
+    },
 }
 
 DEFAULT_SUBSYSTEM_ORDER: tuple[str, ...] = (
@@ -104,13 +146,38 @@ DEFAULT_SUBSYSTEM_ORDER: tuple[str, ...] = (
     "havok_mopp_assembler",
     "startup_slots_01405b80",
     "thread_handle_table",
+    "frostbite_memory_and_streams",
+    "frostbite_hot_path_callees",
+    "engine_bulk_cfg_0",
+    "engine_ghidra_giant_0",
 )
+
+EXTRA_MODULE_SPECS: dict[str, dict[str, Any]] = {
+    "engine_bulk_cfg_0": {
+        "module": "engine_bulk_cfg_0",
+        "sources": [
+            PROFILES_DIR / "engine_bulk_cfg_0" / "engine_bulk_cfg_0.hpp",
+            PROFILES_DIR / "engine_bulk_cfg_0" / "engine_bulk_cfg_0.cpp",
+        ],
+        "fixed_wire_structs": [],
+    },
+    "engine_ghidra_giant_0": {
+        "module": "engine_ghidra_giant_0",
+        "sources": [
+            PROFILES_DIR / "engine_ghidra_giant_0" / "engine_ghidra_giant_0.hpp",
+            PROFILES_DIR / "engine_ghidra_giant_0" / "engine_ghidra_giant_0.cpp",
+        ],
+        "fixed_wire_structs": [],
+    },
+}
 
 
 def _target_module_spec(module_name: str) -> dict[str, Any]:
     for mod in verify_native_x64_profile.TARGET_MODULES:
         if mod["module"] == module_name:
             return mod
+    if module_name in EXTRA_MODULE_SPECS:
+        return EXTRA_MODULE_SPECS[module_name]
     raise KeyError(f"Unknown recovered profile module: {module_name}")
 
 
@@ -120,6 +187,10 @@ def generate_builtin_driver_source(selected_subsystems: list[str]) -> str:
     want_havok = "havok_mopp_assembler" in selected_subsystems
     want_s80 = "startup_slots_01405b80" in selected_subsystems
     want_tht = "thread_handle_table" in selected_subsystems
+    want_mem = "frostbite_memory_and_streams" in selected_subsystems
+    want_hp = "frostbite_hot_path_callees" in selected_subsystems
+    want_cfg0 = "engine_bulk_cfg_0" in selected_subsystems
+    want_giant0 = "engine_ghidra_giant_0" in selected_subsystems
 
     includes = [
         "#include <cmath>",
@@ -142,6 +213,14 @@ def generate_builtin_driver_source(selected_subsystems: list[str]) -> str:
         includes.append('#include "startup_slots_01405b80.hpp"')
     if want_tht:
         includes.append('#include "thread_handle_table.hpp"')
+    if want_mem:
+        includes.append('#include "frostbite_memory_and_streams.hpp"')
+    if want_hp:
+        includes.append('#include "frostbite_hot_path_callees.hpp"')
+    if want_cfg0:
+        includes.append('#include "engine_bulk_cfg_0.hpp"')
+    if want_giant0:
+        includes.append('#include "engine_ghidra_giant_0.hpp"')
 
     helpers = [
         "",
@@ -398,6 +477,246 @@ def generate_builtin_driver_source(selected_subsystems: list[str]) -> str:
             ]
         )
 
+    if want_mem or want_hp or want_cfg0:
+        helpers.extend(
+            [
+                "constexpr std::uint32_t kBenchArenaBaseVa = 0x20000000u;",
+                "constexpr std::size_t kBenchArenaSize = 4096u;",
+                "std::uint8_t g_bench_arena[kBenchArenaSize] = {};",
+                "",
+                "std::uint8_t W2W_GATE_CDECL arena_r8(std::uint32_t va) {",
+                "    const std::uint32_t off = va - kBenchArenaBaseVa;",
+                "    return (off < kBenchArenaSize) ? g_bench_arena[off] : 0u;",
+                "}",
+                "std::uint16_t W2W_GATE_CDECL arena_r16(std::uint32_t va) {",
+                "    const std::uint32_t off = va - kBenchArenaBaseVa;",
+                "    if (off + 2u > kBenchArenaSize) return 0u;",
+                "    std::uint16_t v = 0u;",
+                "    std::memcpy(&v, &g_bench_arena[off], 2u);",
+                "    return v;",
+                "}",
+                "std::uint32_t W2W_GATE_CDECL arena_r32(std::uint32_t va) {",
+                "    const std::uint32_t off = va - kBenchArenaBaseVa;",
+                "    if (off + 4u > kBenchArenaSize) return 0u;",
+                "    std::uint32_t v = 0u;",
+                "    std::memcpy(&v, &g_bench_arena[off], 4u);",
+                "    return v;",
+                "}",
+                "void W2W_GATE_CDECL arena_w8(std::uint32_t va, std::uint8_t val) {",
+                "    const std::uint32_t off = va - kBenchArenaBaseVa;",
+                "    if (off < kBenchArenaSize) g_bench_arena[off] = val;",
+                "}",
+                "void W2W_GATE_CDECL arena_w16(std::uint32_t va, std::uint16_t val) {",
+                "    const std::uint32_t off = va - kBenchArenaBaseVa;",
+                "    if (off + 2u <= kBenchArenaSize) std::memcpy(&g_bench_arena[off], &val, 2u);",
+                "}",
+                "void W2W_GATE_CDECL arena_w32(std::uint32_t va, std::uint32_t val) {",
+                "    const std::uint32_t off = va - kBenchArenaBaseVa;",
+                "    if (off + 4u <= kBenchArenaSize) std::memcpy(&g_bench_arena[off], &val, 4u);",
+                "}",
+                "void W2W_GATE_CDECL arena_noop_free(std::uint32_t) {}",
+                "",
+                "std::uint8_t W2W_GATE_CDECL ctx_arena_r8(void* ctx, std::uint32_t va) {",
+                "    auto* base = static_cast<const std::uint8_t*>(ctx);",
+                "    const std::uint32_t off = va - kBenchArenaBaseVa;",
+                "    return (off < kBenchArenaSize) ? base[off] : 0u;",
+                "}",
+                "std::uint16_t W2W_GATE_CDECL ctx_arena_r16(void* ctx, std::uint32_t va) {",
+                "    auto* base = static_cast<const std::uint8_t*>(ctx);",
+                "    const std::uint32_t off = va - kBenchArenaBaseVa;",
+                "    if (off + 2u > kBenchArenaSize) return 0u;",
+                "    std::uint16_t v = 0u;",
+                "    std::memcpy(&v, &base[off], 2u);",
+                "    return v;",
+                "}",
+                "std::uint32_t W2W_GATE_CDECL ctx_arena_r32(void* ctx, std::uint32_t va) {",
+                "    auto* base = static_cast<const std::uint8_t*>(ctx);",
+                "    const std::uint32_t off = va - kBenchArenaBaseVa;",
+                "    if (off + 4u > kBenchArenaSize) return 0u;",
+                "    std::uint32_t v = 0u;",
+                "    std::memcpy(&v, &base[off], 4u);",
+                "    return v;",
+                "}",
+                "void W2W_GATE_CDECL ctx_arena_w8(void* ctx, std::uint32_t va, std::uint8_t val) {",
+                "    auto* base = static_cast<std::uint8_t*>(ctx);",
+                "    const std::uint32_t off = va - kBenchArenaBaseVa;",
+                "    if (off < kBenchArenaSize) base[off] = val;",
+                "}",
+                "void W2W_GATE_CDECL ctx_arena_w16(void* ctx, std::uint32_t va, std::uint16_t val) {",
+                "    auto* base = static_cast<std::uint8_t*>(ctx);",
+                "    const std::uint32_t off = va - kBenchArenaBaseVa;",
+                "    if (off + 2u <= kBenchArenaSize) std::memcpy(&base[off], &val, 2u);",
+                "}",
+                "void W2W_GATE_CDECL ctx_arena_w32(void* ctx, std::uint32_t va, std::uint32_t val) {",
+                "    auto* base = static_cast<std::uint8_t*>(ctx);",
+                "    const std::uint32_t off = va - kBenchArenaBaseVa;",
+                "    if (off + 4u <= kBenchArenaSize) std::memcpy(&base[off], &val, 4u);",
+                "}",
+                "",
+            ]
+        )
+
+    if want_mem:
+        helpers.extend(
+            [
+                "SubBenchResult bench_frostbite_memory_and_streams(int iterations, double ticks_to_ns) {",
+                "    FrostbiteCoreRuntimeOps ops{};",
+                "    ops.read_u8 = &arena_r8;",
+                "    ops.write_u8 = &arena_w8;",
+                "    ops.read_u32 = &arena_r32;",
+                "    ops.write_u32 = &arena_w32;",
+                "    ops.fallback_free = &arena_noop_free;",
+                "    std::uint8_t payload[64] = {};",
+                "    for (std::size_t i = 0; i < sizeof(payload); ++i) {",
+                "        payload[i] = static_cast<std::uint8_t>((i * 29u + 7u) & 0xFFu);",
+                "    }",
+                "    const std::uint32_t ba_va = kBenchArenaBaseVa + 0x100u;",
+                "    arena_w32(ba_va + 0u, 0xA55A0F0Fu);",
+                "    arena_w32(ba_va + 4u, 0x3C3C55AAu);",
+                "    FrostbiteCoreBitArray32 ba{0u, ba_va, 0u, 64u, 2u};",
+                "    FrostbiteCoreHashTable32 ht{};",
+                "    ht.buckets_begin_va = 0x1000u;",
+                "    ht.buckets_end_va = 0x1100u;",
+                "    ht.element_count = 32u;",
+                "    std::uint64_t checksum = 14695981039346656037ull;",
+                "    LARGE_INTEGER t0{}, t1{};",
+                "    ::QueryPerformanceCounter(&t0);",
+                "    for (int iter = 0; iter < iterations; ++iter) {",
+                "        for (int k = 0; k < 4; ++k) {",
+                "            payload[k] = static_cast<std::uint8_t>((iter + k) & 0xFF);",
+                "            const std::uint16_t fl = recovered_fb_compute_fletcher16(64u, payload);",
+                "            std::uint32_t wcur = kBenchArenaBaseVa;",
+                "            recovered_fb_write_var_uint32(&wcur, 0x123400u + static_cast<std::uint32_t>(iter + k), &ops);",
+                "            std::uint32_t rcur = kBenchArenaBaseVa;",
+                "            const std::uint32_t rv = recovered_fb_read_var_uint32(&rcur, &ops);",
+                "            const std::uint32_t pc = recovered_fb_bitarray_popcount(&ba, &ops);",
+                "            const float lf = recovered_fb_hashtable_load_factor(&ht);",
+                "            const std::uint32_t lanes[4] = {",
+                "                static_cast<std::uint32_t>(fl), rv, pc,",
+                "                static_cast<std::uint32_t>(std::llround(lf * 1000.0f)),",
+                "            };",
+                "            checksum = fnv1a_bytes(lanes, sizeof(lanes), checksum);",
+                "        }",
+                "    }",
+                "    ::QueryPerformanceCounter(&t1);",
+                "    g_sink ^= checksum;",
+                '    return {"frostbite_memory_and_streams", static_cast<std::uint64_t>(iterations) * 4ull,',
+                "            static_cast<double>(t1.QuadPart - t0.QuadPart) * ticks_to_ns, checksum};",
+                "}",
+                "",
+            ]
+        )
+
+    if want_hp:
+        helpers.extend(
+            [
+                "SubBenchResult bench_frostbite_hot_path_callees(int iterations, double ticks_to_ns) {",
+                "    FrostbiteHotPathRuntimeOps ops{};",
+                "    ops.context = g_bench_arena;",
+                "    ops.read_u8 = &ctx_arena_r8;",
+                "    ops.read_u16 = &ctx_arena_r16;",
+                "    ops.read_u32 = &ctx_arena_r32;",
+                "    ops.write_u8 = &ctx_arena_w8;",
+                "    ops.write_u16 = &ctx_arena_w16;",
+                "    ops.write_u32 = &ctx_arena_w32;",
+                "    const std::uint32_t data_va = kBenchArenaBaseVa + 0x200u;",
+                "    const std::uint32_t needle_va = kBenchArenaBaseVa + 0x380u;",
+                "    for (std::uint32_t i = 0; i < 128u; ++i) {",
+                "        g_bench_arena[0x200u + i] = static_cast<std::uint8_t>('A' + (i % 26u));",
+                "    }",
+                "    std::memcpy(&g_bench_arena[0x260u], \"BFBC2\", 5u);",
+                "    std::memcpy(&g_bench_arena[0x380u], \"BFBC2\", 5u);",
+                "    std::uint64_t checksum = 14695981039346656037ull;",
+                "    LARGE_INTEGER t0{}, t1{};",
+                "    ::QueryPerformanceCounter(&t0);",
+                "    for (int iter = 0; iter < iterations; ++iter) {",
+                "        for (int k = 0; k < 4; ++k) {",
+                "            g_bench_arena[0x200u + (k & 15)] = static_cast<std::uint8_t>((iter + k) & 0x7F);",
+                "            const std::uint32_t adler = fb_hp_adler32_checksum(128u, data_va, ops);",
+                "            const std::uint32_t found = fb_hp_byte_range_search(data_va, data_va + 128u, needle_va, needle_va + 5u, ops);",
+                "            const std::uint8_t eq = fb_hp_mem_all_bytes_equal(needle_va, 5u, static_cast<std::uint8_t>('B'), ops);",
+                "            const std::uint32_t lanes[3] = {adler, found, static_cast<std::uint32_t>(eq)};",
+                "            checksum = fnv1a_bytes(lanes, sizeof(lanes), checksum);",
+                "        }",
+                "    }",
+                "    ::QueryPerformanceCounter(&t1);",
+                "    g_sink ^= checksum;",
+                '    return {"frostbite_hot_path_callees", static_cast<std::uint64_t>(iterations) * 4ull,',
+                "            static_cast<double>(t1.QuadPart - t0.QuadPart) * ticks_to_ns, checksum};",
+                "}",
+                "",
+            ]
+        )
+
+    if want_cfg0:
+        helpers.extend(
+            [
+                "std::uint32_t W2W_GATE_CDECL bench_cfg0_call(",
+                "    std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {",
+                "    return 0u;",
+                "}",
+                "",
+                "SubBenchResult bench_engine_bulk_cfg_0(int iterations, double ticks_to_ns) {",
+                "    EngineBulkCfg0Ops ops{};",
+                "    ops.call_fn = &bench_cfg0_call;",
+                "    ops.read_u8 = &arena_r8;",
+                "    ops.read_u16 = &arena_r16;",
+                "    ops.read_u32 = &arena_r32;",
+                "    ops.write_u8 = &arena_w8;",
+                "    ops.write_u16 = &arena_w16;",
+                "    ops.write_u32 = &arena_w32;",
+                "    const std::uint32_t obj_va = kBenchArenaBaseVa + 0x400u;",
+                "    const std::uint32_t fp_va = kBenchArenaBaseVa + 0x440u;",
+                "    std::uint64_t checksum = 14695981039346656037ull;",
+                "    LARGE_INTEGER t0{}, t1{};",
+                "    ::QueryPerformanceCounter(&t0);",
+                "    for (int iter = 0; iter < iterations; ++iter) {",
+                "        for (int k = 0; k < 8; ++k) {",
+                "            const std::uint32_t r0 = recovered_engine_bulk_cfg_0_cfg_linear_00401140(obj_va, &ops);",
+                "            const std::uint32_t r1 = recovered_engine_bulk_cfg_0_cfg_linear_004011d0(obj_va, static_cast<std::uint32_t>((iter + k) & 31), &ops);",
+                "            const std::uint32_t r2 = recovered_engine_bulk_cfg_0_cfg_linear_00401240(obj_va, &ops);",
+                "            const std::uint32_t r3 = recovered_engine_bulk_cfg_0_cfg_linear_004022b0(obj_va, static_cast<std::uint32_t>(-((iter + k) & 255)), &ops);",
+                "            (void)recovered_engine_bulk_cfg_0_cfg_fp_00402330(fp_va, 0x3F800000u + static_cast<std::uint32_t>(k), &ops);",
+                "            const std::uint32_t lanes[4] = {r0 ^ arena_r32(fp_va), r1, r2, r3};",
+                "            checksum = fnv1a_bytes(lanes, sizeof(lanes), checksum);",
+                "        }",
+                "    }",
+                "    ::QueryPerformanceCounter(&t1);",
+                "    g_sink ^= checksum;",
+                '    return {"engine_bulk_cfg_0", static_cast<std::uint64_t>(iterations) * 8ull,',
+                "            static_cast<double>(t1.QuadPart - t0.QuadPart) * ticks_to_ns, checksum};",
+                "}",
+                "",
+            ]
+        )
+
+    if want_giant0:
+        helpers.extend(
+            [
+                "SubBenchResult bench_engine_ghidra_giant_0(int iterations, double ticks_to_ns) {",
+                "    std::uint8_t buf[1024] = {};",
+                "    for (std::size_t i = 0; i < sizeof(buf); ++i) {",
+                "        buf[i] = static_cast<std::uint8_t>((i * 73u + 19u) & 0xFFu);",
+                "    }",
+                "    // Warmup",
+                "    std::uint32_t adler = ghidra_giant_00bd8550(1u, buf, static_cast<std::uint32_t>(sizeof(buf)));",
+                "    std::uint64_t checksum = 14695981039346656037ull ^ adler;",
+                "    LARGE_INTEGER t0{}, t1{};",
+                "    ::QueryPerformanceCounter(&t0);",
+                "    for (int iter = 0; iter < iterations; ++iter) {",
+                "        buf[iter & 1023] = static_cast<std::uint8_t>(iter & 0xFF);",
+                "        adler = ghidra_giant_00bd8550(adler, buf, static_cast<std::uint32_t>(sizeof(buf)));",
+                "        checksum = fnv1a_bytes(&adler, sizeof(adler), checksum);",
+                "    }",
+                "    ::QueryPerformanceCounter(&t1);",
+                "    g_sink ^= checksum;",
+                '    return {"engine_ghidra_giant_0", static_cast<std::uint64_t>(iterations),',
+                "            static_cast<double>(t1.QuadPart - t0.QuadPart) * ticks_to_ns, checksum};",
+                "}",
+                "",
+            ]
+        )
+
     helpers.append("}  // namespace")
     helpers.append("")
 
@@ -414,7 +733,7 @@ def generate_builtin_driver_source(selected_subsystems: list[str]) -> str:
         "    ::QueryPerformanceFrequency(&freq);",
         "    const double ticks_to_ns = 1e9 / static_cast<double>(freq.QuadPart);",
         "",
-        "    SubBenchResult results[8]{};",
+        "    SubBenchResult results[16]{};",
         "    int count = 0;",
     ]
     for name in selected_subsystems:

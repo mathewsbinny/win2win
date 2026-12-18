@@ -23,7 +23,31 @@ EXPECTED_DEFAULT_PROFILES: tuple[str, ...] = (
     "frostbite_math_and_io",
     "frostbite_memory_and_streams",
     "thread_handle_table",
+    "havok_core_classes",
+    "frostbite_core_rtti",
+    "frostbite_hot_path_callees",
+    "frostbite_hot_path_callees_2",
+    "engine_bulk_leaves_0",
+    "engine_bulk_leaves_1",
+    "engine_bulk_cfg_0",
+    "engine_ghidra_giant_0",
+    "startup_slots_01405b6c",
+    "startup_slots_01405b80",
 )
+
+
+def _msvc_x64_available() -> bool:
+    try:
+        verify_high_addr_x64.detect_msvc_x64()
+        return True
+    except RuntimeError:
+        return False
+
+
+def _all_bfbc2_profiles_present() -> bool:
+    return all(
+        (TOOL_DIR / "profiles" / prof).is_dir() for prof in EXPECTED_DEFAULT_PROFILES
+    )
 
 
 class TestHighAddrX64(unittest.TestCase):
@@ -48,11 +72,63 @@ class TestHighAddrX64(unittest.TestCase):
             verify_high_addr_x64.parse_profile_selection(["nonexistent_profile"])
 
     @unittest.skipUnless(
-        (TOOL_DIR / "profiles" / "havok_mopp_assembler").is_dir(),
+        _msvc_x64_available(),
+        "MSVC x64 cl.exe is required for native AMD64 MEM_TOP_DOWN test",
+    )
+    def test_synthetic_high_addr_x64_self_test_ci_portable(self) -> None:
+        """Clean-room CI-portable >4 GB MEM_TOP_DOWN + 0xC0000005 truncation probe (no BFBC2 profiles)."""
+        with tempfile.TemporaryDirectory(prefix="w2w_high_addr_syn_") as tmp:
+            out_dir = Path(tmp) / "out"
+            json_out = Path(tmp) / "synthetic-report.json"
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(VERIFIER_SCRIPT),
+                    "--synthetic",
+                    "--out",
+                    str(out_dir),
+                    "--json-out",
+                    str(json_out),
+                    "--self-test",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+            diag = f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            self.assertEqual(proc.returncode, 0, msg=diag)
+            self.assertTrue(json_out.is_file(), msg=f"Missing JSON report at {json_out}")
+
+            report = json.loads(json_out.read_text(encoding="utf-8"))
+            self.assertEqual(report["schema"], "win2win.high-addr-x64.v1")
+            self.assertTrue(report["all_passed"], msg=json.dumps(report, indent=2))
+            self.assertEqual(report["machine"], "AMD64")
+            self.assertTrue(report["pe"]["verified"])
+            self.assertEqual(report["profiles"], [verify_high_addr_x64.SYNTHETIC_PROFILE_NAME])
+            self.assertTrue(
+                report["execution"]["profile_results"].get(verify_high_addr_x64.SYNTHETIC_PROFILE_NAME)
+            )
+            allocs = report["execution"]["allocations"]
+            self.assertGreater(allocs["count"], 0)
+            self.assertTrue(allocs["balanced"])
+            self.assertTrue(allocs["all_above_4gb"])
+            self.assertGreaterEqual(int(allocs["min_addr"], 16), 0x1_0000_0000)
+
+            st = report["self_test"]
+            self.assertTrue(st["requested"])
+            self.assertTrue(st["passed"])
+            self.assertTrue(st["details"]["caught_access_violation"])
+            self.assertEqual(st["details"]["exception_code"].upper(), "0XC0000005")
+
+    @unittest.skipUnless(
+        _all_bfbc2_profiles_present(),
         "BFBC2 profiles not materialized locally (clean-room repo)",
     )
     def test_high_addr_x64_self_test_all_profiles(self) -> None:
-        """Run full --self-test proving >4 GB MEM_TOP_DOWN allocations, 0 truncations, and 0xC0000005 probe."""
+        """Run full 14-profile --self-test proving >4 GB MEM_TOP_DOWN allocations, 0 truncations, and 0xC0000005 probe."""
         with tempfile.TemporaryDirectory(prefix="w2w_high_addr_test_") as tmp:
             out_dir = Path(tmp) / "out"
             json_out = Path(tmp) / "high-addr-report.json"

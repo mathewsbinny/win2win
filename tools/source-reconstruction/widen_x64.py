@@ -167,17 +167,26 @@ def _version_sort_key(path: Path) -> tuple[int, ...]:
     return tuple(parts)
 
 
+_WINDOWS_SYSTEM_INCLUDES_CACHE: dict[str, list[Path]] = {}
+_CLANG_VERSION_CACHE: dict[Path, str] = {}
+
+
 def discover_windows_system_includes() -> list[Path]:
     """Locate MSVC STL and Windows SDK include directories if available."""
+    env_inc = os.environ.get("INCLUDE", "")
+    cached = _WINDOWS_SYSTEM_INCLUDES_CACHE.get(env_inc)
+    if cached is not None:
+        return list(cached)
+
     includes: list[Path] = []
 
-    env_inc = os.environ.get("INCLUDE", "")
     if env_inc:
         for item in env_inc.split(os.pathsep):
             p = Path(item.strip())
             if item.strip() and p.is_dir() and p not in includes:
                 includes.append(p)
         if includes:
+            _WINDOWS_SYSTEM_INCLUDES_CACHE[env_inc] = list(includes)
             return includes
 
     # Locate newest MSVC STL include directory
@@ -216,15 +225,22 @@ def discover_windows_system_includes() -> list[Path]:
                 if sub_dir.is_dir():
                     includes.append(sub_dir)
 
+    _WINDOWS_SYSTEM_INCLUDES_CACHE[env_inc] = list(includes)
     return includes
 
 
 def get_clang_version(clang: Path) -> str:
+    resolved = clang.resolve()
+    cached = _CLANG_VERSION_CACHE.get(resolved)
+    if cached is not None:
+        return cached
     try:
-        out = subprocess.check_output([str(clang), "--version"], text=True, timeout=10)
-        return out.splitlines()[0].strip() if out else ""
+        out = subprocess.check_output([str(resolved), "--version"], text=True, timeout=10)
+        ver = out.splitlines()[0].strip() if out else ""
     except Exception:
-        return ""
+        ver = ""
+    _CLANG_VERSION_CACHE[resolved] = ver
+    return ver
 
 
 # ---------------------------------------------------------------------------
@@ -568,6 +584,7 @@ def run_clang_ast(
             "/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
             "/clang:-Wno-pragma-once-outside-header",
             "/clang:-Werror=pointer-to-int-cast",
+            "/clang:-Werror=void-pointer-to-int-cast",
             "/clang:-fsyntax-only",
         ]
         if dump_ast:
@@ -587,6 +604,7 @@ def run_clang_ast(
             "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
             "-Wno-pragma-once-outside-header",
             "-Werror=pointer-to-int-cast",
+            "-Werror=void-pointer-to-int-cast",
             "-fsyntax-only",
         ]
         if dump_ast:
@@ -597,7 +615,7 @@ def run_clang_ast(
             cmd.extend(["-isystem", str(sys_inc)])
         cmd.append(str(source_path))
 
-    proc = subprocess.run(cmd, check=False, capture_output=True, timeout=60)
+    proc = subprocess.run(cmd, check=False, capture_output=True, timeout=180)
     stderr = proc.stderr.decode("utf-8", errors="replace")
     ast_obj: dict[str, Any] | None = None
     if dump_ast and proc.stdout:
@@ -977,14 +995,15 @@ def run_widening(
             if clang is not None:
                 per_file_includes = [staged_file.parent, sp.parent, *include_dirs]
 
-                # Parse under i686
+                # Parse under i686 (syntax-only first; AST is taken from x86_64
+                # unless x86_64 fails to produce an AST).
                 rc32, ast32, err32 = run_clang_ast(
                     clang,
                     I386_TARGET,
                     staged_file,
                     per_file_includes,
                     system_includes,
-                    dump_ast=True,
+                    dump_ast=False,
                 )
                 i386_passed = rc32 == 0
                 if rc32 != 0:
@@ -997,14 +1016,25 @@ def run_widening(
                         }
                     )
 
-                # Parse & verify under x86_64 with -Werror=pointer-to-int-cast
+                # Parse & verify under x86_64 with -Werror=pointer-to-int-cast.
+                # Only dump the full JSON AST when needed (headers or remaining
+                # unprobed fixed_wire_structs); Clang already enforces
+                # -Werror=pointer-to-int-cast and -Werror=void-pointer-to-int-cast
+                # on every translation unit.
+                remaining_fixed_wire = [
+                    s for s in fixed_wire_structs if s not in fixed_wire_results
+                ]
+                need_ast_dump = (
+                    sp.suffix.lower() in (".h", ".hpp", ".hh", ".hxx")
+                    or bool(remaining_fixed_wire)
+                )
                 rc64, ast64, err64 = run_clang_ast(
                     clang,
                     AMD64_TARGET,
                     staged_file,
                     per_file_includes,
                     system_includes,
-                    dump_ast=True,
+                    dump_ast=need_ast_dump,
                 )
                 x64_passed = rc64 == 0
                 if rc64 != 0:
@@ -1017,6 +1047,17 @@ def run_widening(
                                 "details": v["details"],
                             }
                         )
+
+                # Fall back to i686 AST only if we needed an AST and x86_64 failed to emit one
+                if need_ast_dump and ast64 is None:
+                    _, ast32, _ = run_clang_ast(
+                        clang,
+                        I386_TARGET,
+                        staged_file,
+                        per_file_includes,
+                        system_includes,
+                        dump_ast=True,
+                    )
 
                 # AST-level PointerToIntegral narrowing check (catches even if
                 # x64 failed earlier or if a target-specific cast slipped through)

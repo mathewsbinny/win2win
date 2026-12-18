@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -295,6 +296,61 @@ std::uint32_t __cdecl synth_cfg_caller_00401040(
     return mod_a, mod_b
 
 
+def _build_synthetic_pe32_with_imports(pe_path: Path) -> Path:
+    """Create a minimal valid PE32 x86 binary with Import Directory + FF 25 jmp thunks."""
+    buf = bytearray(0x600)
+    # DOS header
+    buf[0:2] = b"MZ"
+    struct.pack_into("<I", buf, 0x3C, 0x80)
+    # PE signature + COFF header
+    buf[0x80:0x84] = b"PE\x00\x00"
+    struct.pack_into("<HHIIIHH", buf, 0x84, 0x014C, 2, 0, 0, 0, 0xE0, 0x0102)
+    # PE32 Optional Header at 0x98
+    opt = 0x98
+    struct.pack_into("<H", buf, opt, 0x010B)
+    struct.pack_into("<IIIIII", buf, opt + 16, 0x1000, 0x1000, 0x2000, 0x00400000, 0x1000, 0x200)
+    struct.pack_into("<IIIHH", buf, opt + 56, 0x3000, 0x200, 0, 3, 0)
+    struct.pack_into("<I", buf, opt + 92, 16)
+    # DataDirectory[1] (Import) at opt + 96 + 8
+    struct.pack_into("<II", buf, opt + 96 + 8, 0x2000, 0x3C)
+
+    # Section headers at opt + 0xE0 = 0x178
+    sec = opt + 0xE0
+    struct.pack_into("<8sIIIIIIHHI", buf, sec, b".text\x00\x00\x00", 0x100, 0x1000, 0x200, 0x200, 0, 0, 0, 0, 0x60000020)
+    struct.pack_into("<8sIIIIIIHHI", buf, sec + 40, b".rdata\x00\x00", 0x200, 0x2000, 0x200, 0x400, 0, 0, 0, 0, 0x40000040)
+
+    # .text (raw 0x200, RVA 0x1000, VA 0x00401000): FF 25 <iat_va> thunks
+    buf[0x200:0x202] = b"\xff\x25"
+    struct.pack_into("<I", buf, 0x202, 0x00402050)  # thunk 0x00401000 -> MSVCR80.dll!memmove
+    buf[0x206:0x208] = b"\xff\x25"
+    struct.pack_into("<I", buf, 0x208, 0x00402054)  # thunk 0x00401006 -> MSVCR80.dll!memset
+    buf[0x20C:0x20E] = b"\xff\x25"
+    struct.pack_into("<I", buf, 0x20E, 0x00402070)  # thunk 0x0040100C -> KERNEL32.dll!TlsGetValue
+
+    # .rdata (raw 0x400, RVA 0x2000, VA 0x00402000): Import Directory
+    rd = 0x400
+    # Desc 0: MSVCR80.dll (OFT=0x2040, Name=0x2080, FT=0x2050)
+    struct.pack_into("<IIIII", buf, rd + 0x00, 0x2040, 0, 0, 0x2080, 0x2050)
+    # Desc 1: KERNEL32.dll (OFT=0x2060, Name=0x2090, FT=0x2070)
+    struct.pack_into("<IIIII", buf, rd + 0x14, 0x2060, 0, 0, 0x2090, 0x2070)
+    # ILT/IAT for MSVCR80.dll
+    struct.pack_into("<III", buf, rd + 0x40, 0x20A0, 0x20B0, 0)
+    struct.pack_into("<III", buf, rd + 0x50, 0x20A0, 0x20B0, 0)
+    # ILT/IAT for KERNEL32.dll
+    struct.pack_into("<III", buf, rd + 0x60, 0x20C0, 0x20D0, 0)
+    struct.pack_into("<III", buf, rd + 0x70, 0x20C0, 0x20D0, 0)
+    # Names
+    buf[rd + 0x80 : rd + 0x8C] = b"MSVCR80.dll\x00"
+    buf[rd + 0x90 : rd + 0x9D] = b"KERNEL32.dll\x00"
+    buf[rd + 0xA0 : rd + 0xAA] = b"\x00\x00memmove\x00"
+    buf[rd + 0xB0 : rd + 0xB9] = b"\x00\x00memset\x00"
+    buf[rd + 0xC0 : rd + 0xCE] = b"\x00\x00TlsGetValue\x00"
+    buf[rd + 0xD0 : rd + 0xE6] = b"\x00\x00GetCurrentProcessId\x00"
+
+    pe_path.write_bytes(bytes(buf))
+    return pe_path
+
+
 class TestDirectCallLinker(unittest.TestCase):
     def test_index_recovered_profiles_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -502,6 +558,70 @@ int main() {
                 f"linked_test.exe failed:\nSTDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}",
             )
             self.assertIn("r1=249 r2=125 ext=2 bad=0 w1=40", run.stdout)
+
+    def test_iat_pe_resolution_audit_and_link_rewrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = _build_synthetic_pe32_with_imports(tmp_path / "synth_target.exe")
+
+            # Verify both IAT slot VAs and FF 25 jmp-thunk VAs are parsed
+            iat_map = dcl.parse_pe32_iat_map(pe_path)
+            self.assertIn(0x00402050, iat_map)
+            self.assertEqual(iat_map[0x00402050].qualified_name, "MSVCR80.dll!memmove")
+            self.assertFalse(iat_map[0x00402050].is_thunk)
+            self.assertIn(0x00401000, iat_map)
+            self.assertEqual(iat_map[0x00401000].qualified_name, "MSVCR80.dll!memmove")
+            self.assertTrue(iat_map[0x00401000].is_thunk)
+            self.assertIn(0x0040100C, iat_map)
+            self.assertEqual(iat_map[0x0040100C].qualified_name, "KERNEL32.dll!TlsGetValue")
+            self.assertEqual(dcl.classify_iat_bridge("MSVCR80.dll", "memmove"), "Memmove")
+            self.assertEqual(dcl.classify_iat_bridge("KERNEL32.dll", "TlsGetValue"), "TlsGetValue")
+
+            # Create synthetic profiles where callers call an IAT slot (0x00402050) and a thunk (0x0040100C)
+            prof_root = tmp_path / "profiles"
+            mod_a, mod_b = _create_synthetic_profiles(prof_root)
+            cpp_a = (mod_a / "synth_caller_mod.cpp").read_text(encoding="utf-8")
+            cpp_a = cpp_a.replace("0x00999999u", "0x00402050u")
+            (mod_a / "synth_caller_mod.cpp").write_text(cpp_a, encoding="utf-8")
+            cpp_b = (mod_b / "synth_callee_mod.cpp").read_text(encoding="utf-8")
+            cpp_b = cpp_b.replace("0x00999999u", "0x0040100Cu")
+            (mod_b / "synth_callee_mod.cpp").write_text(cpp_b, encoding="utf-8")
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(LINKER_SCRIPT),
+                    "--profiles-dir",
+                    str(prof_root),
+                    "--audit-links",
+                    "--iat-pe",
+                    str(pe_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["direct_linkable_sites"], 3)
+            self.assertEqual(report["iat_bridged_sites"], 2)
+            self.assertEqual(report["combined_resolved_sites"], 5)
+            self.assertAlmostEqual(report["combined_resolved_pct"], 100.0)
+            self.assertEqual(report["remaining_stub_sites"], 0)
+
+            out_dir = tmp_path / "linked_iat"
+            manifest = dcl.link_modules(module_dirs=[mod_a, mod_b], out_dir=out_dir, iat_pe=pe_path)
+            self.assertEqual(manifest["total_rewritten_direct_calls"], 3)
+            self.assertEqual(manifest["total_iat_bridged_calls"], 2)
+            self.assertEqual(manifest["unique_iat_adapters_emitted"], 2)
+            self.assertEqual(manifest["total_remaining_stub_calls"], 0)
+            rewritten_a = (out_dir / "synth_caller_mod.cpp").read_text(encoding="utf-8")
+            rewritten_b = (out_dir / "synth_callee_mod.cpp").read_text(encoding="utf-8")
+            decls = (out_dir / "win2win_linked_decls.hpp").read_text(encoding="utf-8")
+            self.assertIn("win2win::linked::w2w_iat_00402050(", rewritten_a)
+            self.assertIn("win2win::linked::w2w_iat_0040100C(", rewritten_b)
+            self.assertIn("IatBridgeKind::kMemmove", decls)
+            self.assertIn("IatBridgeKind::kTlsGetValue", decls)
 
 
 if __name__ == "__main__":

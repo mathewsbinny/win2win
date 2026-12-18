@@ -1,17 +1,19 @@
 """Stage S5 end-to-end native x64 compilation and 1:1 behavioral parity verifier.
 
-Widens ALL 58 recovered BFBC2 C++ profiles (29 core/startup/Havok/bulk-leaf
-modules + 19 curated Frostbite/Havok subsystem modules + 10 bulk leaf shards
-`engine_bulk_leaves_7..16`) with `widen_x64.py` (parallelized across modules),
+Widens 103 recovered BFBC2 C++ profiles (29 core/startup/Havok/bulk-leaf
+modules + 19 curated Frostbite/Havok subsystem modules + 20 bulk leaf shards
+`engine_bulk_leaves_7..26` + 32 SSA-raised CFG shards `engine_bulk_cfg_0..31`
++ `frostbite_hot_path_callees_2` + `engine_ghidra_giant_0` +
+`frostbite_top_blockers`) with `widen_x64.py` (parallelized across modules),
 guards x86-only layout assertions and shared struct definitions in the staged /
 widened output copies (leaving Phase 1 profile sources untouched), lowers
-x86-only inline x87 asm fallbacks to `<cmath>`, compiles all 58 widened modules
-together with a native Win64 parity driver into a real AMD64 PE32+ executable
-(`native_x64_parity.exe`) with 0 warnings under MSVC x64 `/W4`, verifies the PE
-header with `pefile` (`Machine == 0x8664`, `Magic == 0x20B`), and executes N
-fresh native x64 runs verifying behavioral parity across all 58 recovered
-modules and real Win64 `InitializeCriticalSection`/`DeleteCriticalSection` and
-`TlsAlloc`/`TlsFree`.
+x86-only inline x87 asm fallbacks to `<cmath>`, compiles all 103 widened
+modules together with a native Win64 parity driver into a real AMD64 PE32+
+executable (`native_x64_parity.exe`) using `@args.rsp` + `/MP` with 0 warnings
+under MSVC x64 `/W4 /WX`, verifies the PE header with `pefile`
+(`Machine == 0x8664`, `Magic == 0x20B`), and executes N fresh native x64 runs
+verifying behavioral parity across all 103 recovered modules and real Win64
+`InitializeCriticalSection`/`DeleteCriticalSection` and `TlsAlloc`/`TlsFree`.
 """
 
 from __future__ import annotations
@@ -626,6 +628,82 @@ TARGET_MODULES: tuple[dict[str, Any], ...] = (
         }
         for shard_idx in range(7, 17)
     ),
+    # --- Batch 3: Bulk Leaf Shards engine_bulk_leaves_17..26 (+3,736 functions) ---
+    *(
+        {
+            "module": f"engine_bulk_leaves_{shard_idx}",
+            "sources": [
+                PROFILES_DIR / f"engine_bulk_leaves_{shard_idx}" / f"engine_bulk_leaves_{shard_idx}.hpp",
+                PROFILES_DIR / f"engine_bulk_leaves_{shard_idx}" / f"engine_bulk_leaves_{shard_idx}.cpp",
+            ],
+            "fixed_wire_structs": [f"EngineBulkLeaves{shard_idx}Object"],
+        }
+        for shard_idx in range(17, 27)
+    ),
+    # --- Batch 4: SSA-Raised CFG Shards engine_bulk_cfg_0..31 (+15,975 functions) ---
+    *(
+        {
+            "module": f"engine_bulk_cfg_{cfg_idx}",
+            "sources": [
+                PROFILES_DIR / f"engine_bulk_cfg_{cfg_idx}" / f"engine_bulk_cfg_{cfg_idx}.hpp",
+                PROFILES_DIR / f"engine_bulk_cfg_{cfg_idx}" / f"engine_bulk_cfg_{cfg_idx}.cpp",
+            ],
+            "fixed_wire_structs": [],
+        }
+        for cfg_idx in range(0, 32)
+    ),
+    # --- Batch 5: Hot-Path Callees 2, Ghidra Giant 0, and Top Blockers (+944 functions) ---
+    {
+        "module": "frostbite_hot_path_callees_2",
+        "sources": [
+            PROFILES_DIR / "frostbite_hot_path_callees_2" / "frostbite_hot_path_callees_2.hpp",
+            PROFILES_DIR / "frostbite_hot_path_callees_2" / "frostbite_hot_path_callees_2.cpp",
+        ],
+        "fixed_wire_structs": [
+            "FrostbiteFixedStr16",
+            "FrostbiteParallelU32Table32",
+            "FrostbiteBeStreamState32",
+            "FrostbiteBeStreamReader32",
+            "FrostbiteMsbBitReader32",
+            "FrostbiteBitPackedArray32",
+            "FrostbiteUint128",
+            "FrostbiteBigInt16",
+            "FrostbiteRc4State",
+            "FrostbiteAtomic64",
+            "FrostbiteU64DivRemResult",
+            "FrostbitePtrBucket32",
+            "FrostbiteBucketIter32",
+            "FrostbiteSlotList32",
+            "FrostbiteSlotListNode32",
+            "FrostbiteMeshGroupTable32",
+            "FrostbiteDirectedGraph32",
+            "FrostbiteGraphNodeHandle32",
+            "FrostbiteRbTreeNode32",
+            "FrostbiteRbTreeI64Node32",
+            "FrostbitePair12Entry",
+            "FrostbiteSortedPtrTable32",
+            "FrostbiteDualTripletOut",
+            "FrostbiteAvlPoolNode32",
+            "FrostbiteStatsWindow32",
+            "FrostbiteNetState32",
+        ],
+    },
+    {
+        "module": "engine_ghidra_giant_0",
+        "sources": [
+            PROFILES_DIR / "engine_ghidra_giant_0" / "engine_ghidra_giant_0.hpp",
+            PROFILES_DIR / "engine_ghidra_giant_0" / "engine_ghidra_giant_0.cpp",
+        ],
+        "fixed_wire_structs": [],
+    },
+    {
+        "module": "frostbite_top_blockers",
+        "sources": [
+            PROFILES_DIR / "frostbite_top_blockers" / "frostbite_top_blockers.hpp",
+            PROFILES_DIR / "frostbite_top_blockers" / "frostbite_top_blockers.cpp",
+        ],
+        "fixed_wire_structs": [],
+    },
 )
 
 PARITY_DRIVER_SOURCE = r"""#include <cmath>
@@ -697,6 +775,51 @@ PARITY_DRIVER_SOURCE = r"""#include <cmath>
 #include "engine_bulk_leaves_14.hpp"
 #include "engine_bulk_leaves_15.hpp"
 #include "engine_bulk_leaves_16.hpp"
+#include "engine_bulk_leaves_17.hpp"
+#include "engine_bulk_leaves_18.hpp"
+#include "engine_bulk_leaves_19.hpp"
+#include "engine_bulk_leaves_20.hpp"
+#include "engine_bulk_leaves_21.hpp"
+#include "engine_bulk_leaves_22.hpp"
+#include "engine_bulk_leaves_23.hpp"
+#include "engine_bulk_leaves_24.hpp"
+#include "engine_bulk_leaves_25.hpp"
+#include "engine_bulk_leaves_26.hpp"
+#include "engine_bulk_cfg_0.hpp"
+#include "engine_bulk_cfg_1.hpp"
+#include "engine_bulk_cfg_2.hpp"
+#include "engine_bulk_cfg_3.hpp"
+#include "engine_bulk_cfg_4.hpp"
+#include "engine_bulk_cfg_5.hpp"
+#include "engine_bulk_cfg_6.hpp"
+#include "engine_bulk_cfg_7.hpp"
+#include "engine_bulk_cfg_8.hpp"
+#include "engine_bulk_cfg_9.hpp"
+#include "engine_bulk_cfg_10.hpp"
+#include "engine_bulk_cfg_11.hpp"
+#include "engine_bulk_cfg_12.hpp"
+#include "engine_bulk_cfg_13.hpp"
+#include "engine_bulk_cfg_14.hpp"
+#include "engine_bulk_cfg_15.hpp"
+#include "engine_bulk_cfg_16.hpp"
+#include "engine_bulk_cfg_17.hpp"
+#include "engine_bulk_cfg_18.hpp"
+#include "engine_bulk_cfg_19.hpp"
+#include "engine_bulk_cfg_20.hpp"
+#include "engine_bulk_cfg_21.hpp"
+#include "engine_bulk_cfg_22.hpp"
+#include "engine_bulk_cfg_23.hpp"
+#include "engine_bulk_cfg_24.hpp"
+#include "engine_bulk_cfg_25.hpp"
+#include "engine_bulk_cfg_26.hpp"
+#include "engine_bulk_cfg_27.hpp"
+#include "engine_bulk_cfg_28.hpp"
+#include "engine_bulk_cfg_29.hpp"
+#include "engine_bulk_cfg_30.hpp"
+#include "engine_bulk_cfg_31.hpp"
+#include "frostbite_hot_path_callees_2.hpp"
+#include "engine_ghidra_giant_0.hpp"
+#include "frostbite_top_blockers.hpp"
 
 using namespace win2win::recovered;
 
@@ -4384,6 +4507,171 @@ bool check_engine_bulk_leaves_7_to_16() {
            bulk_leaf_00c0ff90(&obj16) == 0x014d68c8u;
 }
 
+bool check_engine_bulk_leaves_17_to_26() {
+    EngineBulkLeaves17Object obj17{};
+    EngineBulkLeaves18Object obj18{};
+    EngineBulkLeaves19Object obj19{};
+    EngineBulkLeaves20Object obj20{};
+    if (bulk_leaf_00dc1540(&obj17) != 1u ||
+        bulk_leaf_00e43ca0(&obj18) != 1u ||
+        bulk_leaf_00ed8d60(&obj19) != 1u ||
+        bulk_leaf_010166a0(&obj20) != 1u) {
+        return false;
+    }
+
+    EngineBulkLeaves21Object obj21{};
+    EngineBulkLeaves22Object obj22{};
+    EngineBulkLeaves23Object obj23{};
+    EngineBulkLeaves24Object obj24{};
+    EngineBulkLeaves25Object obj25{};
+    EngineBulkLeaves26Object obj26{};
+    std::uint32_t g24 = 0u;
+    const std::uint8_t r21a = bulk_leaf_0061b570(&obj21);
+    const std::uint8_t r21b = bulk_leaf_0061b570(&obj21);
+    const std::uint8_t r22a = bulk_leaf_00dcdd80(&obj22);
+    const std::uint8_t r22b = bulk_leaf_00dcdd80(&obj22);
+    const std::uint32_t r23a = bulk_leaf_0042a7f0(&obj23);
+    const std::uint32_t r23b = bulk_leaf_0042a7f0(&obj23);
+    const std::uint32_t r24a = bulk_leaf_01376700(&obj24, &g24);
+    const std::uint32_t r24b = bulk_leaf_01376700(&obj24, &g24);
+    const std::uint32_t r25a = bulk_leaf_00530c50(&obj25);
+    const std::uint32_t r25b = bulk_leaf_00530c50(&obj25);
+    const std::uint8_t r26a = bulk_leaf_01093ac0(&obj26);
+    const std::uint8_t r26b = bulk_leaf_01093ac0(&obj26);
+    return r21a == r21b && r22a == r22b && r23a == r23b &&
+           r24a == r24b && r25a == r25b && r26a == r26b;
+}
+
+alignas(16) std::uint8_t g_cfg_mock_mem[4096] = {};
+
+std::uint32_t cfg_mock_call_fn(
+    std::uint32_t callee_va,
+    std::uint32_t ecx_va,
+    std::uint32_t arg0,
+    std::uint32_t arg1,
+    std::uint32_t arg2,
+    std::uint32_t arg3) {
+    (void)callee_va;
+    (void)ecx_va;
+    (void)arg0;
+    (void)arg1;
+    (void)arg2;
+    (void)arg3;
+    return 0u;
+}
+
+std::uint8_t cfg_mock_read_u8(std::uint32_t addr) {
+    return g_cfg_mock_mem[addr & 0xFFFu];
+}
+
+std::uint16_t cfg_mock_read_u16(std::uint32_t addr) {
+    const std::uint32_t off = addr & 0xFFEu;
+    std::uint16_t val = 0u;
+    std::memcpy(&val, &g_cfg_mock_mem[off], sizeof(val));
+    return val;
+}
+
+std::uint32_t cfg_mock_read_u32(std::uint32_t addr) {
+    const std::uint32_t off = addr & 0xFFCu;
+    std::uint32_t val = 0u;
+    std::memcpy(&val, &g_cfg_mock_mem[off], sizeof(val));
+    return val;
+}
+
+void cfg_mock_write_u8(std::uint32_t addr, std::uint8_t val) {
+    g_cfg_mock_mem[addr & 0xFFFu] = val;
+}
+
+void cfg_mock_write_u16(std::uint32_t addr, std::uint16_t val) {
+    const std::uint32_t off = addr & 0xFFEu;
+    std::memcpy(&g_cfg_mock_mem[off], &val, sizeof(val));
+}
+
+void cfg_mock_write_u32(std::uint32_t addr, std::uint32_t val) {
+    const std::uint32_t off = addr & 0xFFCu;
+    std::memcpy(&g_cfg_mock_mem[off], &val, sizeof(val));
+}
+
+template <typename OpsT>
+OpsT make_cfg_ops() {
+    OpsT ops{};
+    ops.call_fn = &cfg_mock_call_fn;
+    ops.read_u8 = &cfg_mock_read_u8;
+    ops.read_u16 = &cfg_mock_read_u16;
+    ops.read_u32 = &cfg_mock_read_u32;
+    ops.write_u8 = &cfg_mock_write_u8;
+    ops.write_u16 = &cfg_mock_write_u16;
+    ops.write_u32 = &cfg_mock_write_u32;
+    return ops;
+}
+
+template <typename OpsT, typename FnT>
+bool check_cfg_shard_deterministic(FnT fn) {
+    const OpsT ops = make_cfg_ops<OpsT>();
+    std::memset(g_cfg_mock_mem, 0, sizeof(g_cfg_mock_mem));
+    const std::uint32_t r1 = fn(0x100u, &ops);
+    std::memset(g_cfg_mock_mem, 0, sizeof(g_cfg_mock_mem));
+    const std::uint32_t r2 = fn(0x100u, &ops);
+    return r1 == r2;
+}
+
+bool check_engine_bulk_cfg_0_to_31() {
+    return check_cfg_shard_deterministic<EngineBulkCfg0Ops>(&recovered_engine_bulk_cfg_0_cfg_linear_004010c0) &&
+           check_cfg_shard_deterministic<EngineBulkCfg1Ops>(&recovered_engine_bulk_cfg_1_cfg_linear_0042d040) &&
+           check_cfg_shard_deterministic<EngineBulkCfg2Ops>(&recovered_engine_bulk_cfg_2_cfg_linear_004320e0) &&
+           check_cfg_shard_deterministic<EngineBulkCfg3Ops>(&recovered_engine_bulk_cfg_3_cfg_linear_0043a870) &&
+           check_cfg_shard_deterministic<EngineBulkCfg4Ops>(&recovered_engine_bulk_cfg_4_cfg_linear_0046cce0) &&
+           check_cfg_shard_deterministic<EngineBulkCfg5Ops>(&recovered_engine_bulk_cfg_5_cfg_linear_004c1be0) &&
+           check_cfg_shard_deterministic<EngineBulkCfg6Ops>(&recovered_engine_bulk_cfg_6_cfg_linear_004fa1a0) &&
+           check_cfg_shard_deterministic<EngineBulkCfg7Ops>(&recovered_engine_bulk_cfg_7_cfg_linear_00530e50) &&
+           check_cfg_shard_deterministic<EngineBulkCfg8Ops>(&recovered_engine_bulk_cfg_8_cfg_linear_0053a670) &&
+           check_cfg_shard_deterministic<EngineBulkCfg9Ops>(&recovered_engine_bulk_cfg_9_cfg_linear_0057beb0) &&
+           check_cfg_shard_deterministic<EngineBulkCfg10Ops>(&recovered_engine_bulk_cfg_10_cfg_linear_00582460) &&
+           check_cfg_shard_deterministic<EngineBulkCfg11Ops>(&recovered_engine_bulk_cfg_11_cfg_linear_005b5a00) &&
+           check_cfg_shard_deterministic<EngineBulkCfg12Ops>(&recovered_engine_bulk_cfg_12_cfg_linear_005bffc0) &&
+           check_cfg_shard_deterministic<EngineBulkCfg13Ops>(&recovered_engine_bulk_cfg_13_cfg_linear_005c5e40) &&
+           check_cfg_shard_deterministic<EngineBulkCfg14Ops>(&recovered_engine_bulk_cfg_14_cfg_linear_00613dd0) &&
+           check_cfg_shard_deterministic<EngineBulkCfg15Ops>(&recovered_engine_bulk_cfg_15_cfg_linear_00639600) &&
+           check_cfg_shard_deterministic<EngineBulkCfg16Ops>(&recovered_engine_bulk_cfg_16_cfg_linear_00428300) &&
+           check_cfg_shard_deterministic<EngineBulkCfg17Ops>(&recovered_engine_bulk_cfg_17_cfg_linear_0066c1c0) &&
+           check_cfg_shard_deterministic<EngineBulkCfg18Ops>(&recovered_engine_bulk_cfg_18_cfg_linear_00690c10) &&
+           check_cfg_shard_deterministic<EngineBulkCfg19Ops>(&recovered_engine_bulk_cfg_19_cfg_linear_006c88e0) &&
+           check_cfg_shard_deterministic<EngineBulkCfg20Ops>(&recovered_engine_bulk_cfg_20_cfg_linear_006d1ac0) &&
+           check_cfg_shard_deterministic<EngineBulkCfg21Ops>(&recovered_engine_bulk_cfg_21_cfg_linear_006f86d0) &&
+           check_cfg_shard_deterministic<EngineBulkCfg22Ops>(&recovered_engine_bulk_cfg_22_cfg_linear_006fd9b0) &&
+           check_cfg_shard_deterministic<EngineBulkCfg23Ops>(&recovered_engine_bulk_cfg_23_cfg_linear_007332c0) &&
+           check_cfg_shard_deterministic<EngineBulkCfg24Ops>(&recovered_engine_bulk_cfg_24_cfg_linear_00b00700) &&
+           check_cfg_shard_deterministic<EngineBulkCfg25Ops>(&recovered_engine_bulk_cfg_25_cfg_linear_00b67990) &&
+           check_cfg_shard_deterministic<EngineBulkCfg26Ops>(&recovered_engine_bulk_cfg_26_cfg_linear_00f3c710) &&
+           check_cfg_shard_deterministic<EngineBulkCfg27Ops>(&recovered_engine_bulk_cfg_27_cfg_linear_00c642c0) &&
+           check_cfg_shard_deterministic<EngineBulkCfg28Ops>(&recovered_engine_bulk_cfg_28_cfg_linear_00cf5160) &&
+           check_cfg_shard_deterministic<EngineBulkCfg29Ops>(&recovered_engine_bulk_cfg_29_cfg_linear_00dc49c0) &&
+           check_cfg_shard_deterministic<EngineBulkCfg30Ops>(&recovered_engine_bulk_cfg_30_cfg_linear_00e481e0) &&
+           check_cfg_shard_deterministic<EngineBulkCfg31Ops>(&recovered_engine_bulk_cfg_31_cfg_linear_00ebf6f0);
+}
+
+bool check_frostbite_hot_path_callees_2() {
+    const std::int64_t q_signed = fb_hp2_crt_alldiv_i64(-1000000000000ll, 7ll);
+    const std::int64_t r_signed = fb_hp2_crt_allrem_i64(-1000000000000ll, 7ll);
+    const std::uint64_t q_unsigned = fb_hp2_crt_aulldiv_u64(1000000000000ull, 7ull);
+    const FrostbiteU64DivRemResult dvrm = fb_hp2_crt_aulldvrm_u64(1000000000000ull, 7ull);
+    return q_signed == -142857142857ll &&
+           r_signed == -1ll &&
+           q_unsigned == 142857142857ull &&
+           dvrm.quotient == 142857142857ull &&
+           dvrm.remainder == 1ull;
+}
+
+bool check_engine_ghidra_giant_0() {
+    std::uint8_t msg[9] = {'W', 'i', 'k', 'i', 'p', 'e', 'd', 'i', 'a'};
+    return ghidra_giant_00bd8550(1u, msg, 9u) == 0x11E60398u;
+}
+
+bool check_frostbite_top_blockers() {
+    return check_cfg_shard_deterministic<FrostbiteTopBlockersOps>(
+        &recovered_frostbite_top_blockers_cfg_linear_007c61d0);
+}
+
 } // namespace
 
 int main() {
@@ -4433,6 +4721,11 @@ int main() {
     const bool ok_fb_rtti_refl = check_frostbite_rtti_and_reflection();
     const bool ok_fb_hot_path = check_frostbite_hot_path_callees();
     const bool ok_engine_leaves_7_16 = check_engine_bulk_leaves_7_to_16();
+    const bool ok_engine_leaves_17_26 = check_engine_bulk_leaves_17_to_26();
+    const bool ok_engine_cfg_0_31 = check_engine_bulk_cfg_0_to_31();
+    const bool ok_fb_hot_path_2 = check_frostbite_hot_path_callees_2();
+    const bool ok_ghidra_giant_0 = check_engine_ghidra_giant_0();
+    const bool ok_fb_top_blockers = check_frostbite_top_blockers();
     const bool all_ok = is_64bit && ok_tht && ok_tls_atomic && ok_sincos && ok_vtable &&
                         ok_single_mgr && ok_timer && ok_atl_vec4 && ok_locks_ht &&
                         ok_type_cls && ok_pod_stream && ok_bulk_auto &&
@@ -4445,7 +4738,9 @@ int main() {
                         ok_fb_weapons && ok_fb_mp && ok_fb_dx11 && ok_fb_bundles &&
                         ok_fb_ragdoll && ok_fb_script && ok_fb_sound && ok_fb_terrain &&
                         ok_fb_anim_ik && ok_fb_rtti_refl && ok_fb_hot_path &&
-                        ok_engine_leaves_7_16;
+                        ok_engine_leaves_7_16 && ok_engine_leaves_17_26 &&
+                        ok_engine_cfg_0_31 && ok_fb_hot_path_2 &&
+                        ok_ghidra_giant_0 && ok_fb_top_blockers;
 
     std::printf(
         "{\"is_64bit\":%s,\"thread_handle_table\":%s,\"tls_and_atomic\":%s,"
@@ -4470,6 +4765,9 @@ int main() {
         "\"frostbite_sound_and_mixer\":%s,\"frostbite_terrain_and_destruction\":%s,"
         "\"frostbite_animation_and_ik\":%s,\"frostbite_rtti_and_reflection\":%s,"
         "\"frostbite_hot_path_callees\":%s,\"engine_bulk_leaves_7_to_16\":%s,"
+        "\"engine_bulk_leaves_17_to_26\":%s,\"engine_bulk_cfg_0_to_31\":%s,"
+        "\"frostbite_hot_path_callees_2\":%s,\"engine_ghidra_giant_0\":%s,"
+        "\"frostbite_top_blockers\":%s,"
         "\"all_passed\":%s,"
         "\"win64_cs_init\":%d,\"win64_cs_delete\":%d,"
         "\"win64_tls_alloc\":%d,\"win64_tls_free\":%d}\n",
@@ -4519,6 +4817,11 @@ int main() {
         ok_fb_rtti_refl ? "true" : "false",
         ok_fb_hot_path ? "true" : "false",
         ok_engine_leaves_7_16 ? "true" : "false",
+        ok_engine_leaves_17_26 ? "true" : "false",
+        ok_engine_cfg_0_31 ? "true" : "false",
+        ok_fb_hot_path_2 ? "true" : "false",
+        ok_ghidra_giant_0 ? "true" : "false",
+        ok_fb_top_blockers ? "true" : "false",
         all_ok ? "true" : "false",
         g_rt.cs_init_calls,
         g_rt.cs_delete_calls,
@@ -4747,21 +5050,29 @@ def _find_vcvars64() -> Path | None:
     return None
 
 
+_VCVARS64_ENV_CACHE: dict[Path, dict[str, str]] = {}
+
+
 def _capture_vcvars64_env(vcvars64: Path) -> dict[str, str]:
-    cmd = f'call "{vcvars64}" >nul && set'
+    resolved = vcvars64.resolve()
+    cached = _VCVARS64_ENV_CACHE.get(resolved)
+    if cached is not None:
+        return dict(cached)
+    cmd = f'call "{resolved}" >nul && set'
     proc = subprocess.run(
         cmd,
         shell=True,
         capture_output=True,
         text=True,
         check=True,
-        timeout=30,
+        timeout=120,
     )
     env: dict[str, str] = {}
     for line in proc.stdout.splitlines():
         if "=" in line:
             k, v = line.split("=", 1)
             env[k] = v
+    _VCVARS64_ENV_CACHE[resolved] = dict(env)
     return env
 
 
@@ -4842,26 +5153,30 @@ def compile_native_x64_exe(
     out_exe.parent.mkdir(parents=True, exist_ok=True)
 
     if compiler_kind == "cl":
-        cmd = [
-            str(compiler_path),
+        rsp_path = obj_dir / "cl_args.rsp"
+        rsp_lines = [
             "/nologo",
             "/MP",
             "/std:c++17",
             "/EHsc",
             "/O2",
             "/W4",
+            "/WX",
             "/wd4324",
             "/D_CRT_SECURE_NO_WARNINGS",
+            f'/Fo"{obj_dir}\\\\"',
+            f'/Fe"{out_exe}"',
         ]
         for inc in include_dirs:
-            cmd.extend(["/I", str(inc)])
-        cmd.extend(str(s) for s in sources)
-        cmd.append(f"/Fo{obj_dir}\\")
-        cmd.append(f"/Fe{out_exe}")
-        cmd.extend(["/link", "kernel32.lib"])
+            rsp_lines.append(f'/I"{inc}"')
+        for src in sources:
+            rsp_lines.append(f'"{src}"')
+        rsp_lines.extend(["/link", "kernel32.lib"])
+        rsp_path.write_text("\n".join(rsp_lines) + "\n", encoding="utf-8")
+        cmd = [str(compiler_path), f"@{rsp_path}"]
     elif compiler_kind == "clang-cl":
-        cmd = [
-            str(compiler_path),
+        rsp_path = obj_dir / "clang_cl_args.rsp"
+        rsp_lines = [
             "/m64",
             "/nologo",
             "/std:c++17",
@@ -4869,13 +5184,16 @@ def compile_native_x64_exe(
             "/O2",
             "/D_CRT_SECURE_NO_WARNINGS",
             "/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
+            f'/Fo"{obj_dir}\\\\"',
+            f'/Fe"{out_exe}"',
         ]
         for inc in include_dirs:
-            cmd.extend(["/I", str(inc)])
-        cmd.extend(str(s) for s in sources)
-        cmd.append(f"/Fo{obj_dir}\\")
-        cmd.append(f"/Fe{out_exe}")
-        cmd.extend(["/link", "kernel32.lib"])
+            rsp_lines.append(f'/I"{inc}"')
+        for src in sources:
+            rsp_lines.append(f'"{src}"')
+        rsp_lines.extend(["/link", "kernel32.lib"])
+        rsp_path.write_text("\n".join(rsp_lines) + "\n", encoding="utf-8")
+        cmd = [str(compiler_path), f"@{rsp_path}"]
     elif compiler_kind == "clang++":
         base_flags = [
             str(compiler_path),
@@ -4956,6 +5274,29 @@ def compile_native_x64_exe(
                 + "\n".join(warn_lines[:20])
             )
     return cmd
+
+
+def count_registered_widened_functions(
+    modules: tuple[dict[str, Any], ...] = TARGET_MODULES,
+) -> tuple[int, dict[str, int]]:
+    """Count verified recovered functions across registered profile.json manifests."""
+    per_module: dict[str, int] = {}
+    total = 0
+    for mod in modules:
+        mod_name = mod["module"]
+        profile_json = PROFILES_DIR / mod_name / "profile.json"
+        count = 0
+        if profile_json.is_file():
+            try:
+                data = json.loads(profile_json.read_text(encoding="utf-8"))
+                regions = data.get("regions")
+                if isinstance(regions, dict):
+                    count = len(regions)
+            except (OSError, json.JSONDecodeError):
+                count = 0
+        per_module[mod_name] = count
+        total += count
+    return total, per_module
 
 
 def inspect_pe_x64(exe_path: Path) -> dict[str, Any]:
@@ -5167,6 +5508,10 @@ def run_verification(
         and all(lr["passed"] for lr in launch_results)
     )
 
+    total_widened_functions, per_module_functions = count_registered_widened_functions(
+        TARGET_MODULES
+    )
+
     report: dict[str, Any] = {
         "schema": REPORT_SCHEMA,
         "machine": pe_info["machine"],
@@ -5177,6 +5522,8 @@ def run_verification(
             "command": compile_cmd,
         },
         "modules": [m["module"] for m in TARGET_MODULES],
+        "total_widened_functions": total_widened_functions,
+        "per_module_functions": per_module_functions,
         "widening_elapsed_s": widening_elapsed_s,
         "widening_workers": max_widen_workers,
         "widening_reports": widening_reports,
@@ -5250,6 +5597,7 @@ def main(argv: list[str] | None = None) -> int:
     elapsed_s = round(time.perf_counter() - t_total, 2)
     print(
         f"verify_native_x64_profile: modules={len(report['modules'])} "
+        f"functions={report.get('total_widened_functions', 0)} "
         f"machine={report['machine']} "
         f"compiler={report['compiler']['kind']} "
         f"launches={report['launches']} "

@@ -235,26 +235,32 @@ class TestPerfRegressionGateLiveMSVC(unittest.TestCase):
     """Live Win32 x86 vs widened native Win64 x64 MSVC microbenchmark tests."""
 
     @unittest.skipUnless(
-        (TOOLS_DIR / "profiles" / "frostbite_math_and_io").is_dir(),
+        all(
+            (TOOLS_DIR / "profiles" / sub).is_dir()
+            for sub in perf_regression_gate.DEFAULT_SUBSYSTEM_ORDER
+        ),
         "BFBC2 profiles not materialized locally (clean-room repo)",
     )
     def test_live_recovered_subsystems_bit_exact_and_fast(self) -> None:
+        all_subs = list(perf_regression_gate.DEFAULT_SUBSYSTEM_ORDER)
+        self.assertGreaterEqual(len(all_subs), 6)
         report = perf_regression_gate.run_live_gate(
-            subsystems=["frostbite_math_and_io", "havok_mopp_assembler"],
-            iterations=6000,
-            trials=3,
+            subsystems=all_subs,
+            iterations=12000,
+            trials=5,
             min_ratio=0.75,
-            min_overall_ratio=0.75,
+            min_overall_ratio=1.0,
         )
 
         self.assertEqual(report["schema"], perf_regression_gate.REPORT_SCHEMA)
         self.assertEqual(report["mode"], "live")
         self.assertEqual(report["build"]["x86_pe"]["machine"], "0x014c")
         self.assertEqual(report["build"]["x64_pe"]["machine"], "0x8664")
-        self.assertEqual(report["summary"]["subsystem_count"], 2)
+        self.assertEqual(report["summary"]["subsystem_count"], len(all_subs))
+        self.assertGreaterEqual(report["summary"]["overall_geomean_speedup"], 1.0)
 
         by_name = {s["name"]: s for s in report["subsystems"]}
-        for sub_name in ("frostbite_math_and_io", "havok_mopp_assembler"):
+        for sub_name in all_subs:
             sub = by_name[sub_name]
             self.assertTrue(sub["checksum_match"], msg=f"Checksum mismatch in {sub_name}: {sub}")
             self.assertEqual(sub["x86_checksum"], sub["x64_checksum"])
@@ -266,8 +272,8 @@ class TestPerfRegressionGateLiveMSVC(unittest.TestCase):
 
         self.assertTrue(report["passed"], msg=json.dumps(report, indent=2))
         md = perf_regression_gate.render_markdown_table(report)
-        self.assertIn("frostbite_math_and_io", md)
-        self.assertIn("havok_mopp_assembler", md)
+        for sub_name in all_subs:
+            self.assertIn(sub_name, md)
 
     def test_live_custom_cpp_benchmark_pair(self) -> None:
         custom_cpp_src = r"""#include <cstdint>
