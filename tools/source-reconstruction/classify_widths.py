@@ -48,8 +48,32 @@ if str(SCRIPT_DIR) not in sys.path:
 import widen_x64  # noqa: E402
 
 REPORT_SCHEMA = "win2win.width-classification.v1"
-CACHE_SCHEMA_VERSION = "w2w.classify-cache.v1"
+CACHE_SCHEMA_VERSION = "w2w.classify-cache.v2"
 _UNSET: Any = object()
+
+
+class GpuStructPinError(ValueError):
+    """Raised (fail-closed) when a GPU-pinned struct violates layout or width invariants."""
+
+
+GPU_ANNOTATION_MACROS: dict[str, str] = {
+    "WIN2WIN_GPU_CBUFFER": "cbuffer",
+    "WIN2WIN_GPU_VERTEX": "vertex",
+    "WIN2WIN_GPU_DESCRIPTOR": "descriptor",
+    "WIN2WIN_FIXED_WIRE": "descriptor",
+}
+
+_GPU_COMMENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("cbuffer", re.compile(r"\b(?:WIN2WIN_GPU_CBUFFER|@gpu_cbuffer|cbuffer|ConstantBuffer|ShaderParams)\b", re.IGNORECASE)),
+    ("vertex", re.compile(r"\b(?:WIN2WIN_GPU_VERTEX|@gpu_vertex|GpuVertex)\b", re.IGNORECASE)),
+    ("descriptor", re.compile(r"\b(?:WIN2WIN_GPU_DESCRIPTOR|WIN2WIN_FIXED_WIRE|@gpu_descriptor)\b", re.IGNORECASE)),
+)
+
+_GPU_NAME_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("cbuffer", re.compile(r"(?:CBuffer|ConstantBuffer|ShaderParams|ShaderConstants)", re.IGNORECASE)),
+    ("vertex", re.compile(r"(?:GpuVertex|ShaderVertex)", re.IGNORECASE)),
+    ("descriptor", re.compile(r"(?:GpuDescriptor|ShaderDescriptor)", re.IGNORECASE)),
+)
 
 ALL_BFBC2_PROFILE_HEADERS: tuple[Path, ...] = (
     PROFILES_DIR / "thread_handle_table" / "thread_handle_table.hpp",
@@ -370,10 +394,30 @@ def compute_struct_layout_fallback(
     struct_layouts: dict[str, tuple[int, int]] | None = None,
 ) -> tuple[int | None, int | None]:
     """Compute (sizeof, alignof) using standard MSVC struct packing rules."""
+    total_size, max_align, _ = compute_struct_layout_with_offsets(
+        fields,
+        ptr_size=ptr_size,
+        explicit_align=explicit_align,
+        constants=constants,
+        struct_layouts=struct_layouts,
+    )
+    return total_size, max_align
+
+
+def compute_struct_layout_with_offsets(
+    fields: list[dict[str, Any]],
+    *,
+    ptr_size: int,
+    explicit_align: int = 1,
+    constants: dict[str, int] | None = None,
+    struct_layouts: dict[str, tuple[int, int]] | None = None,
+) -> tuple[int | None, int | None, dict[str, int] | None]:
+    """Compute (sizeof, alignof, {field_name: byte_offset}) under MSVC packing rules."""
     consts = constants or {}
     slayouts = struct_layouts or {}
     offset = 0
     max_align = max(1, explicit_align)
+    offsets: dict[str, int] = {}
 
     for fld in fields:
         cat = fld["category"]
@@ -387,25 +431,225 @@ def compute_struct_layout_fallback(
         elif cat == "embedded_struct":
             sname = fld.get("struct_name", "")
             if sname not in slayouts:
-                return None, None
+                return None, None, None
             elem_size, elem_align = slayouts[sname]
         else:
-            return None, None
+            return None, None, None
 
         count = 1
         for dim in fld.get("array_dims", []):
             n = _eval_array_dim(dim, consts)
             if n is None:
-                return None, None
+                return None, None, None
             count *= n
 
         offset = _align_up(offset, elem_align)
+        if fld.get("name"):
+            offsets[fld["name"]] = offset
         offset += elem_size * count
         if elem_align > max_align:
             max_align = elem_align
 
     total_size = _align_up(offset, max_align) if offset > 0 else 1
-    return total_size, max_align
+    return total_size, max_align, offsets
+
+
+# ---------------------------------------------------------------------------
+# GPU / Shader struct pinning discovery & fail-closed validation
+# ---------------------------------------------------------------------------
+
+
+def detect_gpu_struct_annotations(source_text: str) -> dict[str, dict[str, str]]:
+    """Detect GPU/shader-pinned structs from macros, comments, and naming conventions.
+
+    Recognizes:
+      - Macros: WIN2WIN_GPU_CBUFFER, WIN2WIN_GPU_VERTEX, WIN2WIN_GPU_DESCRIPTOR, WIN2WIN_FIXED_WIRE
+      - Comments (up to 3 lines immediately preceding `struct`): cbuffer, ConstantBuffer,
+        GpuVertex, ShaderParams, or the WIN2WIN_* tags above
+      - Struct names: *CBuffer*, *ConstantBuffer*, *ShaderParams*, *ShaderConstants*,
+        *GpuVertex*, *ShaderVertex*, *GpuDescriptor*, *ShaderDescriptor*
+
+    Returns a mapping `struct_name -> {"gpu_kind": "cbuffer"|"vertex"|"descriptor", "source": str}`.
+    """
+    annotations: dict[str, dict[str, str]] = {}
+    lines = source_text.splitlines()
+    # Map character offset -> line index
+    line_starts: list[int] = []
+    pos = 0
+    for ln in lines:
+        line_starts.append(pos)
+        pos += len(ln) + 1
+
+    # Strip comments/strings only for finding `struct ... {` headers, preserving offsets.
+    code_masked = "".join(
+        text if kind == "code" else " " * len(text)
+        for kind, text, _, _ in widen_x64.split_cpp_segments(source_text)
+    )
+    code_no_pp = re.sub(
+        r"^[ \t]*#[^\n]*$",
+        lambda m: " " * len(m.group(0)),
+        code_masked,
+        flags=re.M,
+    )
+
+    macro_alt = "|".join(GPU_ANNOTATION_MACROS.keys())
+    struct_hdr_pat = re.compile(
+        rf"\bstruct\s+"
+        rf"(?P<mods>(?:(?:{macro_alt}|alignas\s*\([^)]*\)|__declspec\s*\([^)]*\))\s+)*)"
+        rf"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\{{"
+    )
+
+    import bisect
+
+    for m in struct_hdr_pat.finditer(code_no_pp):
+        name = m.group("name")
+        mods = m.group("mods") or ""
+        line_idx = bisect.bisect_right(line_starts, m.start()) - 1
+        line_idx = max(0, min(line_idx, len(lines) - 1))
+
+        # 1. Check inline modifiers between `struct` and `name`
+        found_kind: str | None = None
+        found_source = ""
+        for macro_tok, gkind in GPU_ANNOTATION_MACROS.items():
+            if re.search(rf"\b{macro_tok}\b", mods):
+                found_kind = gkind
+                found_source = f"macro:{macro_tok}"
+                break
+
+        # 2. Check prefix on the same line before `struct` + up to 3 preceding lines
+        if found_kind is None:
+            start_ln = max(0, line_idx - 3)
+            context_lines: list[str] = []
+            for idx in range(start_ln, line_idx + 1):
+                ln_text = lines[idx]
+                if idx == line_idx:
+                    # Include anything before `struct` and any trailing comment on the struct line
+                    col = m.start() - line_starts[line_idx]
+                    prefix = ln_text[: max(0, col)]
+                    # Also check trailing comment on the same line after `{`
+                    comment_pos = ln_text.find("//")
+                    trailing_comment = ln_text[comment_pos:] if comment_pos != -1 else ""
+                    context_lines.append(prefix + " " + trailing_comment)
+                else:
+                    stripped = ln_text.strip()
+                    # Stop looking further back if we hit a previous declaration terminator
+                    if stripped.endswith("};") or stripped.endswith("}"):
+                        context_lines.clear()
+                        continue
+                    context_lines.append(ln_text)
+            context_blob = "\n".join(context_lines)
+            for gkind, pat in _GPU_COMMENT_PATTERNS:
+                cm = pat.search(context_blob)
+                if cm:
+                    found_kind = gkind
+                    found_source = f"annotation:{cm.group(0)}"
+                    break
+
+        # 3. Check struct name convention
+        if found_kind is None:
+            for gkind, pat in _GPU_NAME_PATTERNS:
+                if pat.search(name):
+                    found_kind = gkind
+                    found_source = f"name_convention:{name}"
+                    break
+
+        if found_kind is not None:
+            annotations[name] = {
+                "gpu_kind": found_kind,
+                "source": found_source,
+            }
+
+    return annotations
+
+
+def validate_gpu_struct_entry(entry: dict[str, Any]) -> list[str]:
+    """Validate a GPU-pinned struct entry; return a list of fail-closed error messages."""
+    if not entry.get("gpu_pinned"):
+        return []
+    errors: list[str] = []
+    name = entry["name"]
+    gpu_kind = entry.get("gpu_kind", "descriptor")
+
+    # 1. Reject any pointer or pointer-sized integer field (GPU buffers can NEVER widen!)
+    for fld in entry.get("fields", []):
+        fcat = fld.get("category")
+        fname = fld.get("name", "<unnamed>")
+        ftype = fld.get("type", "")
+        if fcat == "host_pointer":
+            errors.append(
+                f"GPU-pinned {gpu_kind} struct '{name}' contains forbidden pointer field "
+                f"'{fname}' ({ftype}): GPU buffers can never contain host pointers or widen on x64."
+            )
+        elif fcat == "host_pointer_sized_int":
+            errors.append(
+                f"GPU-pinned {gpu_kind} struct '{name}' contains forbidden pointer-sized integer "
+                f"field '{fname}' ({ftype}): use fixed-width uint32_t/uint64_t instead."
+            )
+        elif fld.get("widens_on_x64"):
+            errors.append(
+                f"GPU-pinned {gpu_kind} struct '{name}' contains widening field "
+                f"'{fname}' ({ftype}): GPU layouts must be x86/x64 invariant."
+            )
+
+    s32 = entry.get("i386_size")
+    a32 = entry.get("i386_align")
+    s64 = entry.get("amd64_size")
+    a64 = entry.get("amd64_align")
+
+    # 2. Enforce exact x86 vs x64 size & alignment parity
+    if s32 is not None and s64 is not None and s32 != s64:
+        errors.append(
+            f"GPU-pinned {gpu_kind} struct '{name}' size differs between x86 ({s32}) and x64 ({s64})."
+        )
+    if a32 is not None and a64 is not None and a32 != a64:
+        errors.append(
+            f"GPU-pinned {gpu_kind} struct '{name}' alignment differs between x86 ({a32}) and x64 ({a64})."
+        )
+
+    # 3. Enforce exact x86 vs x64 field offsetof parity
+    foff = entry.get("field_offsets") or {}
+    off32 = foff.get("i386") or {}
+    off64 = foff.get("amd64") or {}
+    for fname in off32:
+        if fname in off64 and off32[fname] != off64[fname]:
+            errors.append(
+                f"GPU-pinned {gpu_kind} struct '{name}' field '{fname}' offsetof differs "
+                f"between x86 ({off32[fname]}) and x64 ({off64[fname]})."
+            )
+
+    # 4. Enforce 16-byte HLSL cbuffer packing (alignas(16) and sizeof(T) % 16 == 0)
+    if gpu_kind == "cbuffer":
+        if a32 is None or a64 is None or a32 < 16 or a64 < 16 or (a32 % 16 != 0) or (a64 % 16 != 0):
+            errors.append(
+                f"HLSL cbuffer struct '{name}' must have 16-byte alignment (alignas(16)); "
+                f"got alignof x86={a32}, x64={a64}."
+            )
+        if s32 is None or s64 is None or (s32 % 16 != 0) or (s64 % 16 != 0):
+            errors.append(
+                f"HLSL cbuffer struct '{name}' sizeof must be a multiple of 16 bytes; "
+                f"got sizeof x86={s32}, x64={s64}."
+            )
+
+    return errors
+
+
+def validate_gpu_pinned_structs(
+    report: dict[str, Any], *, raise_on_error: bool = True
+) -> list[str]:
+    """Collect all GPU-pinned struct validation errors across a classification report."""
+    all_errors: list[str] = []
+    for frep in report.get("files", []):
+        for s in frep.get("structs", []):
+            if s.get("gpu_pinned"):
+                errs = (s.get("gpu_validation") or {}).get("errors")
+                if errs is None:
+                    errs = validate_gpu_struct_entry(s)
+                all_errors.extend(errs)
+    if all_errors and raise_on_error:
+        raise GpuStructPinError(
+            "GPU/shader struct pinning validation failed:\n  - " + "\n  - ".join(all_errors)
+        )
+    return all_errors
 
 
 # ---------------------------------------------------------------------------
@@ -737,12 +981,17 @@ def _extract_with_fallback_parser(
     raw_structs: list[dict[str, Any]] = []
     struct_spans: list[tuple[int, int]] = []
 
+    macro_alt = "|".join(GPU_ANNOTATION_MACROS.keys())
     struct_pat = re.compile(
-        r"\bstruct\s+(?:alignas\s*\(\s*(\d+)\s*\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\{"
+        rf"\bstruct\s+"
+        rf"(?P<mods>(?:(?:{macro_alt}|alignas\s*\([^)]*\)|__declspec\s*\([^)]*\))\s+)*)"
+        rf"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\{{"
     )
     for m in struct_pat.finditer(code_no_pp):
-        explicit_align = int(m.group(1)) if m.group(1) else 1
-        name = m.group(2)
+        mods = m.group("mods") or ""
+        align_m = re.search(r"\balignas\s*\(\s*(\d+)\s*\)", mods)
+        explicit_align = int(align_m.group(1)) if align_m else 1
+        name = m.group("name")
         open_brace = m.end() - 1
         close_brace = _find_matching_brace(code_no_pp, open_brace)
         if close_brace == -1:
@@ -925,6 +1174,7 @@ def classify_file(
     use_clang: bool = True,
     clang_path: Path | None = None,
     cache_dir: Path | None = None,
+    strict_gpu: bool = False,
     _resolved_clang: Any = _UNSET,
     _system_includes: list[Path] | None = None,
     _clang_version: str | None = None,
@@ -967,6 +1217,7 @@ def classify_file(
             return cached
 
     asserted_structs = find_static_assert_structs(source_text)
+    gpu_annotations = detect_gpu_struct_annotations(source_text)
 
     if clang is not None:
         system_includes = (
@@ -1018,25 +1269,25 @@ def classify_file(
         amd64_size = probed.get("amd64_size")
         amd64_align = probed.get("amd64_align")
 
+        fb_s32, fb_a32, off32 = compute_struct_layout_with_offsets(
+            classified_fields,
+            ptr_size=4,
+            explicit_align=rs.get("explicit_align", 1),
+            constants=rs.get("constants"),
+            struct_layouts=i386_layouts_fb,
+        )
         if i386_size is None or i386_align is None:
-            fb_s32, fb_a32 = compute_struct_layout_fallback(
-                classified_fields,
-                ptr_size=4,
-                explicit_align=rs.get("explicit_align", 1),
-                constants=rs.get("constants"),
-                struct_layouts=i386_layouts_fb,
-            )
             i386_size = i386_size if i386_size is not None else fb_s32
             i386_align = i386_align if i386_align is not None else fb_a32
 
+        fb_s64, fb_a64, off64 = compute_struct_layout_with_offsets(
+            classified_fields,
+            ptr_size=8,
+            explicit_align=rs.get("explicit_align", 1),
+            constants=rs.get("constants"),
+            struct_layouts=amd64_layouts_fb,
+        )
         if amd64_size is None or amd64_align is None:
-            fb_s64, fb_a64 = compute_struct_layout_fallback(
-                classified_fields,
-                ptr_size=8,
-                explicit_align=rs.get("explicit_align", 1),
-                constants=rs.get("constants"),
-                struct_layouts=amd64_layouts_fb,
-            )
             amd64_size = amd64_size if amd64_size is not None else fb_s64
             amd64_align = amd64_align if amd64_align is not None else fb_a64
 
@@ -1044,6 +1295,10 @@ def classify_file(
             i386_layouts_fb[name] = (i386_size, i386_align)
         if amd64_size is not None and amd64_align is not None:
             amd64_layouts_fb[name] = (amd64_size, amd64_align)
+
+        gpu_ann = gpu_annotations.get(name) or gpu_annotations.get(qname)
+        gpu_pinned = gpu_ann is not None
+        gpu_kind = gpu_ann["gpu_kind"] if gpu_ann else None
 
         has_static_assert = (name in asserted_structs) or (qname in asserted_structs)
         has_host_pointers = any(
@@ -1060,18 +1315,23 @@ def classify_file(
             )
         )
 
-        if has_static_assert or not has_host_pointers:
+        if gpu_pinned:
+            struct_category = "fixed_wire_struct"
+            layout_kind = "widening_fixed_wire" if widens_on_x64 else "invariant_fixed_wire"
+        elif has_static_assert or not has_host_pointers:
             struct_category = "fixed_wire_struct"
             layout_kind = "widening_fixed_wire" if widens_on_x64 else "invariant_fixed_wire"
         else:
             struct_category = "host_struct"
             layout_kind = "host_widening_struct"
 
-        entry = {
+        entry: dict[str, Any] = {
             "name": name,
             "qualified_name": qname,
             "category": struct_category,
             "layout_kind": layout_kind,
+            "gpu_pinned": gpu_pinned,
+            "gpu_kind": gpu_kind,
             "has_static_assert": has_static_assert,
             "has_host_pointers": has_host_pointers,
             "has_guest_handle_or_va": has_guest_tokens,
@@ -1082,6 +1342,17 @@ def classify_file(
             "amd64_align": amd64_align,
             "fields": classified_fields,
         }
+        if gpu_pinned:
+            entry["gpu_annotation_source"] = gpu_ann["source"]
+            entry["field_offsets"] = {
+                "i386": off32 or {},
+                "amd64": off64 or {},
+            }
+            gpu_errors = validate_gpu_struct_entry(entry)
+            entry["gpu_validation"] = {
+                "valid": len(gpu_errors) == 0,
+                "errors": gpu_errors,
+            }
         classified_structs.append(entry)
         known_structs[name] = entry
         known_structs[qname] = entry
@@ -1120,6 +1391,8 @@ def classify_file(
     }
     if cache_file is not None:
         _write_cache_json(cache_file, file_report)
+    if strict_gpu:
+        validate_gpu_pinned_structs({"files": [file_report]}, raise_on_error=True)
     return file_report
 
 
@@ -1131,6 +1404,7 @@ def classify_files(
     clang_path: Path | None = None,
     cache_dir: Path | None = None,
     workers: int | None = None,
+    strict_gpu: bool = False,
 ) -> dict[str, Any]:
     """Classify multiple C++ files in parallel and aggregate into a v1 report."""
     clang: Path | None = widen_x64.find_clang(clang_path) if use_clang else None
@@ -1171,6 +1445,8 @@ def classify_files(
         "invariant_fixed_wire_count": 0,
         "widening_fixed_wire_count": 0,
         "host_struct_count": 0,
+        "gpu_pinned_struct_count": 0,
+        "gpu_validation_error_count": 0,
         "field_counts": {
             "host_pointer": 0,
             "guest_handle_or_va": 0,
@@ -1194,6 +1470,11 @@ def classify_files(
     for frep in files_reports:
         for s in frep["structs"]:
             summary["struct_count"] += 1
+            if s.get("gpu_pinned"):
+                summary["gpu_pinned_struct_count"] += 1
+                summary["gpu_validation_error_count"] += len(
+                    (s.get("gpu_validation") or {}).get("errors", [])
+                )
             if s["category"] == "fixed_wire_struct":
                 summary["fixed_wire_struct_count"] += 1
                 if s["layout_kind"] == "invariant_fixed_wire":
@@ -1219,16 +1500,26 @@ def classify_files(
                 )
 
     backends = sorted({f["backend"] for f in files_reports})
-    return {
+    report = {
         "schema": REPORT_SCHEMA,
         "backends_used": backends,
         "summary": summary,
         "files": files_reports,
     }
+    if strict_gpu:
+        validate_gpu_pinned_structs(report, raise_on_error=True)
+    return report
 
 
 def render_layout_asserts_header(report: dict[str, Any]) -> str:
-    """Emit a dual-architecture static_assert header for every classified struct."""
+    """Emit a dual-architecture static_assert header for every classified struct.
+
+    Fails closed (raises GpuStructPinError) if any GPU-pinned struct has validation errors.
+    For valid GPU-pinned structs, also emits 16-byte HLSL cbuffer packing guards and
+    per-field offsetof parity static_asserts across x86 and x64.
+    """
+    validate_gpu_pinned_structs(report, raise_on_error=True)
+
     lines = [
         "#pragma once",
         "// Auto-generated by classify_widths.py",
@@ -1255,8 +1546,9 @@ def render_layout_asserts_header(report: dict[str, Any]) -> str:
             if s64 is None or a64 is None or s32 is None or a32 is None:
                 continue
 
+            gpu_tag = f" / gpu_pinned:{s.get('gpu_kind')}" if s.get("gpu_pinned") else ""
             lines.append(
-                f"// {qname} [{s['category']} / {s['layout_kind']}]"
+                f"// {qname} [{s['category']} / {s['layout_kind']}{gpu_tag}]"
             )
             lines.append("#if defined(_M_X64) || defined(__x86_64__)")
             lines.append(
@@ -1269,6 +1561,23 @@ def render_layout_asserts_header(report: dict[str, Any]) -> str:
                 f'"x86 layout mismatch for {s["name"]}");'
             )
             lines.append("#endif")
+
+            if s.get("gpu_pinned"):
+                if s.get("gpu_kind") == "cbuffer":
+                    lines.append(
+                        f'static_assert(sizeof(::{qname}) % 16 == 0, '
+                        f'"HLSL cbuffer {s["name"]} sizeof must be 16-byte aligned");'
+                    )
+                    lines.append(
+                        f'static_assert(alignof(::{qname}) >= 16 && (alignof(::{qname}) % 16 == 0), '
+                        f'"HLSL cbuffer {s["name"]} must be 16-byte aligned (alignas(16))");'
+                    )
+                foff_32 = (s.get("field_offsets") or {}).get("i386") or {}
+                for fname, foff in foff_32.items():
+                    lines.append(
+                        f'static_assert(offsetof(::{qname}, {fname}) == {foff}, '
+                        f'"GPU wire offsetof parity mismatch for {s["name"]}::{fname}");'
+                    )
             lines.append("")
 
     return "\n".join(lines)
@@ -1608,6 +1917,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    gpu_errors = validate_gpu_pinned_structs(report, raise_on_error=False)
+    if gpu_errors:
+        print(
+            "classify_widths: FAIL-CLOSED GPU/shader struct pinning errors:\n  - "
+            + "\n  - ".join(gpu_errors),
+            file=sys.stderr,
+        )
+        return 2
 
     if args.emit_layout_asserts is not None:
         header_text = render_layout_asserts_header(report)

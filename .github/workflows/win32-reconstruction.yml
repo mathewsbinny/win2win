@@ -151,6 +151,14 @@ jobs:
         run: python -B tests/test_cluster_templates.py -v
       - name: Verify Stage S3 Unicorn dirty-page snapshot pooling
         run: python -B tests/test_run_profile_snapshot.py -v
+      - name: Verify Wave 30 clean-room recipe audit & materializer
+        run: python -B tests/test_cleanroom_recipes.py -v
+      - name: Verify Wave 30 hardened PE parser & low-integrity sandbox
+        run: python -B tests/test_safe_pe_and_sandbox.py -v
+      - name: Verify Wave 30 AV-friendly Win32 proxy DLL loader
+        run: python -B tests/test_proxy_loader.py -v
+      - name: Verify Wave 30 real-time game-feel parity safeguards
+        run: python -B tests/test_game_feel_safeguards.py -v
       - name: Verify Stage S5 Phase 2 value-width and layout classifier
         run: python -B tests/test_classify_widths.py -v
       - name: Verify Stage S5 Clang x64 widening contracts

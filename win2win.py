@@ -105,6 +105,11 @@ COMMANDS: tuple[tuple[str, str | None, str], ...] = (
         "tools/source-reconstruction/isolate_boundaries.py",
         "Isolate online, middleware, and platform boundaries into clean C++ folders",
     ),
+    (
+        "cleanroom",
+        "tools/source-reconstruction/cleanroom_recipes.py",
+        "Audit clean-room compliance, export/materialize SHA-bound recipes, or back up private packs",
+    ),
 )
 
 DEMO_SCRIPT_REL = "demo/quickstart_demo.py"
