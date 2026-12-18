@@ -312,19 +312,23 @@ inline std::int64_t ABS(std::int64_t x) noexcept {
 }
 
 inline float ABS(float x) noexcept {
-    return std::fabs(x);
+    return x < 0.0f ? -x : x;
 }
 
 inline double ABS(double x) noexcept {
-    return std::fabs(x);
+    return x < 0.0 ? -x : x;
 }
 
 inline float ROUND(float x) noexcept {
-    return std::nearbyint(x);
+    return (x >= 0.0f)
+        ? static_cast<float>(static_cast<std::int64_t>(x + 0.5f))
+        : static_cast<float>(static_cast<std::int64_t>(x - 0.5f));
 }
 
 inline double ROUND(double x) noexcept {
-    return std::nearbyint(x);
+    return (x >= 0.0)
+        ? static_cast<double>(static_cast<std::int64_t>(x + 0.5))
+        : static_cast<double>(static_cast<std::int64_t>(x - 0.5));
 }
 
 inline float SQRT(float x) noexcept {
@@ -1798,20 +1802,25 @@ def promote_ptr_like_int_params(
     """Promote 32-bit integer params used as base addresses in `ptr_cast<T*>(...)`.
 
     Ghidra often types pointer parameters as `int` or `uint` when struct fields
-    are accessed via `*(T *)(param_1 + 0x10)` or via a 1-hop local alias
-    `iVar4 = param_1; *(T *)(iVar4 + 0x10)`. Widening those parameters to
-    `std::intptr_t`/`std::uintptr_t` and marking them pointer-like keeps the
-    Win32 x86 ABI identical while ensuring x64 widening never truncates pointers
-    and the verification harness binds `scratch_buf` instead of a small integer.
+    are accessed via `*(T *)(param_1 + 0x10)` or via 1-2 hop local aliases
+    `iVar4 = param_1; iVar5 = iVar4; *(T *)(iVar5 + 0x10)`. Widening those
+    parameters to `std::intptr_t`/`std::uintptr_t` and marking them pointer-like
+    keeps the Win32 x86 ABI identical while ensuring x64 widening never truncates
+    pointers and the verification harness binds `scratch_buf` instead of a small
+    integer.
     """
     out: list[tuple[str, str, bool, bool]] = []
     for pt, pn, is_ptr, is_reg in params_norm:
         if not is_ptr and pt in ("std::int32_t", "std::uint32_t"):
             candidates = {pn}
-            # Track 1-hop simple aliases: `iVar4 = param_1;`
-            for am in re.finditer(rf"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*{re.escape(pn)}\s*;", body):
-                candidates.add(am.group(1))
-            alt = "|".join(re.escape(c) for c in candidates)
+            # Track up to 2-hop simple aliases: `iVar4 = param_1; iVar5 = iVar4;`
+            for _hop in range(2):
+                new_cands: set[str] = set()
+                for c in candidates:
+                    for am in re.finditer(rf"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*{re.escape(c)}\s*;", body):
+                        new_cands.add(am.group(1))
+                candidates |= new_cands
+            alt = "|".join(re.escape(c) for c in sorted(candidates, key=len, reverse=True))
             ptr_use_re = re.compile(
                 rf"ptr_cast<[^>]+>\(\s*(?:(?:{alt})\b|\([^)]*\b(?:{alt})\b)"
             )
@@ -2188,18 +2197,20 @@ def _collect_pe_data_regions(
     va: int,
     extra_vas: set[int],
     out_pages: set[tuple[int, int]],
+    out_bss_pages: set[tuple[int, int]] | None = None,
 ) -> None:
-    """Collect 4KB-aligned PE `.rdata`/`.data` slices referenced by `raw_code` or `extra_vas`."""
-    data_secs: list[tuple[int, int]] = []
+    """Collect 4KB-aligned PE `.rdata`/`.data` slices (and optional `.bss` tail pages) referenced by `raw_code` or `extra_vas`."""
+    data_secs: list[tuple[int, int, int]] = []
     for sec in pe.sections:
         name = sec.Name.rstrip(b"\x00").decode("ascii", errors="ignore")
-        if name in (".rdata", ".data") or (
+        if name in (".rdata", ".data", ".bss") or (
             (sec.Characteristics & 0x40000000) and not (sec.Characteristics & 0x20000000)
         ):
             s_lo = image_base + sec.VirtualAddress
-            s_hi = s_lo + min(sec.SizeOfRawData, sec.Misc_VirtualSize or sec.SizeOfRawData)
-            if s_hi > s_lo:
-                data_secs.append((s_lo, s_hi))
+            s_raw_hi = s_lo + min(sec.SizeOfRawData, sec.Misc_VirtualSize or sec.SizeOfRawData)
+            s_virt_hi = s_lo + max(sec.Misc_VirtualSize, sec.SizeOfRawData)
+            if s_virt_hi > s_lo:
+                data_secs.append((s_lo, s_raw_hi, s_virt_hi))
     if not data_secs:
         return
 
@@ -2217,13 +2228,656 @@ def _collect_pe_data_regions(
                     cand_vas.add(imm)
 
     for cva in cand_vas:
-        for s_lo, s_hi in data_secs:
-            if s_lo <= cva < s_hi:
+        for s_lo, s_raw_hi, s_virt_hi in data_secs:
+            if s_lo <= cva < s_raw_hi:
                 p_lo = max(s_lo, cva & ~0xFFF)
-                p_hi = min(s_hi, p_lo + 0x1000)
+                p_hi = min(s_raw_hi, p_lo + 0x1000)
                 if p_hi > p_lo:
                     out_pages.add((p_lo, p_hi))
                 break
+            if out_bss_pages is not None and s_raw_hi <= cva < s_virt_hi:
+                p_lo = cva & ~0xFFF
+                p_hi = p_lo + 0x1000
+                # Avoid overlapping raw-backed bytes on a straddling page
+                if p_lo < s_raw_hi:
+                    if s_raw_hi > max(s_lo, p_lo):
+                        out_pages.add((max(s_lo, p_lo), s_raw_hi))
+                    p_lo = (s_raw_hi + 0xFFF) & ~0xFFF
+                    p_hi = max(p_lo + 0x1000, ((cva & ~0xFFF) + 0x1000))
+                if p_hi > p_lo:
+                    out_bss_pages.add((p_lo, p_hi))
+                break
+
+
+def _is_chkstk_callee(pe: pefile.PE, image_base: int, callee_va: int) -> bool:
+    """Return True if `callee_va` matches MSVC `__chkstk` / `_alloca_probe` prologue."""
+    if Cs is None:
+        return False
+    rva = callee_va - image_base
+    if rva < 0:
+        return False
+    try:
+        code = pe.get_data(rva, 32)
+    except Exception:
+        return False
+    if not code:
+        return False
+    md = Cs(CS_ARCH_X86, CS_MODE_32)
+    md.detail = True
+    insns = list(md.disasm(code, callee_va))[:6]
+    # Classic MSVC x86 __chkstk: `push ecx; lea ecx, [esp + 4]; cmp eax, 0x1000`
+    # or `push ecx; cmp eax, 0x1000`
+    has_push_ecx = any(i.mnemonic == "push" and i.op_str == "ecx" for i in insns[:2])
+    has_cmp_4k = any(
+        i.mnemonic == "cmp"
+        and len(i.operands) == 2
+        and i.operands[0].type == X86_OP_REG
+        and i.reg_name(i.operands[0].reg) == "eax"
+        and i.operands[1].type == X86_OP_IMM
+        and int(i.operands[1].imm) == 0x1000
+        for i in insns[:5]
+    )
+    return has_push_ecx and has_cmp_4k
+
+
+def _detect_live_in_ecx(raw_code: bytes, va: int) -> bool:
+    """Return True if x86 entry basic block reads ECX/CX/CL/CH before unconditionally writing it."""
+    if Cs is None or not raw_code:
+        return False
+    md = Cs(CS_ARCH_X86, CS_MODE_32)
+    md.detail = True
+    ecx_names = {"ecx", "cx", "cl", "ch"}
+    insns = list(md.disasm(raw_code[:128], va))[:28]
+    for idx, insn in enumerate(insns):
+        mnem = insn.mnemonic
+        if mnem in ("ret", "retn", "jmp", "int3"):
+            break
+        if mnem == "call":
+            # Allow skipping prologue `mov eax, imm>=0x1000; call __chkstk` which preserves ECX
+            if idx > 0 and insns[idx - 1].mnemonic == "mov" and len(insns[idx - 1].operands) == 2:
+                prev = insns[idx - 1]
+                if (
+                    prev.operands[0].type == X86_OP_REG
+                    and prev.reg_name(prev.operands[0].reg) == "eax"
+                    and prev.operands[1].type == X86_OP_IMM
+                    and int(prev.operands[1].imm) >= 0x1000
+                ):
+                    continue
+            break
+        if mnem.startswith("j") or mnem.startswith("loop"):
+            break
+        # Check if ECX is read as a memory base/index or source operand
+        regs_read, regs_write = insn.regs_access()
+        read_names = {insn.reg_name(r) for r in regs_read}
+        write_names = {insn.reg_name(r) for r in regs_write}
+        # `xor ecx, ecx` or `sub ecx, ecx` zeros ECX without depending on its live-in value
+        if mnem in ("xor", "sub") and len(insn.operands) == 2:
+            if (
+                insn.operands[0].type == X86_OP_REG
+                and insn.operands[1].type == X86_OP_REG
+                and insn.operands[0].reg == insn.operands[1].reg
+                and insn.reg_name(insn.operands[0].reg) in ecx_names
+            ):
+                return False
+        if read_names & ecx_names:
+            return True
+        if write_names & ecx_names:
+            return False
+    return False
+
+
+def _needs_extended_stack(raw_code: bytes, va: int) -> bool:
+    """Return True if function allocates >=2.5 KiB on the stack, calls __chkstk, or indexes high stack offsets."""
+    if Cs is None or not raw_code:
+        return False
+    md = Cs(CS_ARCH_X86, CS_MODE_32)
+    md.detail = True
+    insns = list(md.disasm(raw_code[:128], va))
+    for idx, insn in enumerate(insns):
+        if insn.mnemonic == "sub" and len(insn.operands) == 2:
+            if (
+                insn.operands[0].type == X86_OP_REG
+                and insn.reg_name(insn.operands[0].reg) == "esp"
+                and insn.operands[1].type == X86_OP_IMM
+                and int(insn.operands[1].imm) >= 0xA00
+            ):
+                return True
+        if insn.mnemonic == "mov" and len(insn.operands) == 2 and (idx + 1) < len(insns):
+            if (
+                insn.operands[0].type == X86_OP_REG
+                and insn.reg_name(insn.operands[0].reg) == "eax"
+                and insn.operands[1].type == X86_OP_IMM
+                and int(insn.operands[1].imm) >= 0x1000
+                and insns[idx + 1].mnemonic == "call"
+            ):
+                return True
+        for op in insn.operands:
+            if op.type == X86_OP_MEM and op.mem.base != 0 and insn.reg_name(op.mem.base) == "esp":
+                if op.mem.disp >= 0x100:
+                    return True
+    return False
+
+
+def _x86_discover_ptr_fields(
+    raw_code: bytes,
+    va: int,
+    *,
+    has_ecx_ptr: bool,
+    ptr_stack_arg_indices: set[int],
+    max_hop1_offset: int = 0x1000,
+    max_hop2_offset: int = 0x200,
+    max_hop1_slots: int = 20,
+    max_hop2_slots: int = 8,
+) -> tuple[list[int], list[int], set[int], list[tuple[int, int, int]]]:
+    """Static x86 register-provenance dataflow over `raw_code` to discover:
+      - 1st-hop pointer field offsets in `scratch_buf` (`[base + off1]` loaded then dereferenced)
+      - 2nd-hop pointer field offsets in sub-structs (`[[base + off1] + off2]` loaded then dereferenced)
+      - 0-based stack argument indices dereferenced as pointers even if Ghidra typed them as int/uint
+      - Virtual method calls `call dword ptr [vptr + voff]` as `(ptr_off, vtable_off, stdcall_bytes)`.
+    """
+    if Cs is None or not raw_code:
+        return [], [], set(), []
+
+    gpr32 = {"eax", "ebx", "ecx", "edx", "esi", "edi", "ebp"}
+    md = Cs(CS_ARCH_X86, CS_MODE_32)
+    md.detail = True
+    insns = list(md.disasm(raw_code, va))
+
+    reg_state: dict[str, tuple[Any, ...]] = {}
+    if has_ecx_ptr:
+        reg_state["ecx"] = ("BASE", 0)
+    stack_slots: dict[int, tuple[Any, ...]] = {}
+    esp_delta = 0
+    ebp_delta: int | None = None
+
+    hop1_offsets: set[int] = set()
+    hop2_offsets: set[int] = set()
+    discovered_ptr_args: set[int] = set()
+    vtable_calls: dict[tuple[int, int], int] = {}
+
+    def _add_h1(off: int) -> None:
+        if 0 <= off < max_hop1_offset and (off % 4) == 0:
+            hop1_offsets.add(off)
+
+    def _add_h2(off: int) -> None:
+        if 0 <= off < max_hop2_offset and (off % 4) == 0:
+            hop2_offsets.add(off)
+
+    def _estimate_call_stdcall(call_idx: int) -> int:
+        if (call_idx + 1) < len(insns):
+            nxt = insns[call_idx + 1]
+            if (
+                nxt.mnemonic == "add"
+                and len(nxt.operands) == 2
+                and nxt.operands[0].type == X86_OP_REG
+                and nxt.reg_name(nxt.operands[0].reg) == "esp"
+            ):
+                return 0
+        pushes = 0
+        for j in range(call_idx - 1, max(-1, call_idx - 12), -1):
+            pm = insns[j].mnemonic
+            if pm == "push":
+                pushes += 1
+            elif pm in ("call", "ret", "retn", "jmp") or pm.startswith("j"):
+                break
+        return pushes * 4
+
+    for idx, insn in enumerate(insns[:600]):
+        mnem = insn.mnemonic
+        ops = insn.operands
+
+        # Track stack pointer delta in linear prologue/body
+        if mnem == "push":
+            esp_delta -= 4
+            continue
+        if mnem == "pop":
+            esp_delta += 4
+            if ops and ops[0].type == X86_OP_REG:
+                reg_state.pop(insn.reg_name(ops[0].reg), None)
+            continue
+        if mnem == "sub" and len(ops) == 2 and ops[0].type == X86_OP_REG and insn.reg_name(ops[0].reg) == "esp":
+            if ops[1].type == X86_OP_IMM:
+                esp_delta -= int(ops[1].imm)
+            continue
+        if mnem == "add" and len(ops) == 2 and ops[0].type == X86_OP_REG and insn.reg_name(ops[0].reg) == "esp":
+            if ops[1].type == X86_OP_IMM:
+                esp_delta += int(ops[1].imm)
+            continue
+        if mnem == "call":
+            # Detect virtual method call `call dword ptr [vptr + voff]` or `call reg` loaded from vtable
+            if ops and ops[0].type == X86_OP_MEM and ops[0].mem.base != 0:
+                bname = insn.reg_name(ops[0].mem.base)
+                st = reg_state.get(bname)
+                voff = int(ops[0].mem.disp)
+                if st is not None and st[0] == "HOP1" and 0 <= voff < max_hop2_offset and (voff % 4) == 0:
+                    _add_h1(st[1])
+                    key = (st[1], voff)
+                    if key not in vtable_calls:
+                        vtable_calls[key] = _estimate_call_stdcall(idx)
+            elif ops and ops[0].type == X86_OP_REG:
+                rname = insn.reg_name(ops[0].reg)
+                st = reg_state.get(rname)
+                if st is not None and st[0] == "HOP2" and 0 <= st[2] < max_hop2_offset and (st[2] % 4) == 0:
+                    _add_h1(st[1])
+                    key = (st[1], st[2])
+                    if key not in vtable_calls:
+                        vtable_calls[key] = _estimate_call_stdcall(idx)
+            # Check for `mov eax, imm>=0x1000; call __chkstk` which adjusts esp and preserves regs
+            if idx > 0 and insns[idx - 1].mnemonic == "mov" and len(insns[idx - 1].operands) == 2:
+                prev = insns[idx - 1]
+                if (
+                    prev.operands[0].type == X86_OP_REG
+                    and prev.reg_name(prev.operands[0].reg) == "eax"
+                    and prev.operands[1].type == X86_OP_IMM
+                    and int(prev.operands[1].imm) >= 0x1000
+                ):
+                    esp_delta -= int(prev.operands[1].imm)
+                    reg_state.pop("eax", None)
+                    continue
+            for vr in ("eax", "ecx", "edx"):
+                reg_state.pop(vr, None)
+            continue
+        if mnem in ("ret", "retn"):
+            break
+
+        # Track frame pointer setup `mov ebp, esp`
+        if (
+            mnem == "mov"
+            and len(ops) == 2
+            and ops[0].type == X86_OP_REG
+            and ops[1].type == X86_OP_REG
+            and insn.reg_name(ops[0].reg) == "ebp"
+            and insn.reg_name(ops[1].reg) == "esp"
+        ):
+            ebp_delta = esp_delta
+            reg_state.pop("ebp", None)
+            continue
+
+        # Check all memory operands for dereferences of tracked pointers
+        is_lea = (mnem == "lea")
+        if not is_lea:
+            for op in ops:
+                if op.type == X86_OP_MEM and op.mem.base != 0:
+                    bname = insn.reg_name(op.mem.base)
+                    st = reg_state.get(bname)
+                    if st is None:
+                        continue
+                    if st[0] == "HOP1":
+                        _add_h1(st[1])
+                    elif st[0] == "HOP2":
+                        _add_h1(st[1])
+                        _add_h2(st[2])
+                    elif st[0] == "ARG":
+                        discovered_ptr_args.add(st[1])
+                        reg_state[bname] = ("BASE", 0)
+
+        # Propagate register state on `mov` and `lea`
+        if mnem == "mov" and len(ops) == 2:
+            dst, src = ops[0], ops[1]
+            if dst.type == X86_OP_REG:
+                dname = insn.reg_name(dst.reg)
+                if dname not in gpr32:
+                    continue
+                if src.type == X86_OP_REG:
+                    sname = insn.reg_name(src.reg)
+                    if sname in reg_state:
+                        reg_state[dname] = reg_state[sname]
+                    else:
+                        reg_state.pop(dname, None)
+                elif src.type == X86_OP_MEM and src.mem.base != 0 and src.mem.index == 0:
+                    bname = insn.reg_name(src.mem.base)
+                    disp = int(src.mem.disp)
+                    if bname == "esp":
+                        slot = esp_delta + disp
+                        if slot >= 4 and (slot % 4) == 0:
+                            arg_idx = (slot // 4) - 1
+                            if arg_idx in ptr_stack_arg_indices or arg_idx in discovered_ptr_args:
+                                reg_state[dname] = ("BASE", 0)
+                            else:
+                                reg_state[dname] = ("ARG", arg_idx)
+                        elif slot in stack_slots:
+                            reg_state[dname] = stack_slots[slot]
+                        else:
+                            reg_state.pop(dname, None)
+                    elif bname == "ebp" and ebp_delta is not None and "ebp" not in reg_state:
+                        slot = ebp_delta + disp
+                        if slot >= 4 and (slot % 4) == 0:
+                            arg_idx = (slot // 4) - 1
+                            if arg_idx in ptr_stack_arg_indices or arg_idx in discovered_ptr_args:
+                                reg_state[dname] = ("BASE", 0)
+                            else:
+                                reg_state[dname] = ("ARG", arg_idx)
+                        elif slot in stack_slots:
+                            reg_state[dname] = stack_slots[slot]
+                        else:
+                            reg_state.pop(dname, None)
+                    else:
+                        st = reg_state.get(bname)
+                        if st is None:
+                            reg_state.pop(dname, None)
+                        elif st[0] == "BASE":
+                            reg_state[dname] = ("HOP1", st[1] + disp)
+                        elif st[0] == "HOP1":
+                            _add_h1(st[1])
+                            reg_state[dname] = ("HOP2", st[1], disp)
+                        elif st[0] == "HOP2":
+                            _add_h1(st[1])
+                            _add_h2(st[2])
+                            reg_state.pop(dname, None)
+                        else:
+                            reg_state.pop(dname, None)
+                else:
+                    reg_state.pop(dname, None)
+            elif dst.type == X86_OP_MEM and dst.mem.base != 0 and dst.mem.index == 0 and src.type == X86_OP_REG:
+                bname = insn.reg_name(dst.mem.base)
+                sname = insn.reg_name(src.reg)
+                if bname == "esp":
+                    slot = esp_delta + int(dst.mem.disp)
+                    if sname in reg_state:
+                        stack_slots[slot] = reg_state[sname]
+                    else:
+                        stack_slots.pop(slot, None)
+                elif bname == "ebp" and ebp_delta is not None and "ebp" not in reg_state:
+                    slot = ebp_delta + int(dst.mem.disp)
+                    if sname in reg_state:
+                        stack_slots[slot] = reg_state[sname]
+                    else:
+                        stack_slots.pop(slot, None)
+        elif is_lea and len(ops) == 2 and ops[0].type == X86_OP_REG and ops[1].type == X86_OP_MEM:
+            dname = insn.reg_name(ops[0].reg)
+            if dname in gpr32:
+                bname = insn.reg_name(ops[1].mem.base) if ops[1].mem.base != 0 else ""
+                st = reg_state.get(bname)
+                if st is not None and st[0] == "BASE" and ops[1].mem.index == 0:
+                    reg_state[dname] = ("BASE", st[1] + int(ops[1].mem.disp))
+                else:
+                    reg_state.pop(dname, None)
+        elif mnem in ("xor", "sub", "movzx", "movsx") and ops and ops[0].type == X86_OP_REG:
+            reg_state.pop(insn.reg_name(ops[0].reg), None)
+
+    vtable_list = [(p_off, v_off, sb) for (p_off, v_off), sb in sorted(vtable_calls.items())]
+    return (
+        sorted(hop1_offsets)[:max_hop1_slots],
+        sorted(hop2_offsets)[:max_hop2_slots],
+        discovered_ptr_args,
+        vtable_list,
+    )
+
+
+def _extract_ptr_field_offsets(
+    body: str,
+    ptr_param_names: set[str],
+    *,
+    max_offset: int = 0x1000,
+    max_slots: int = 20,
+) -> list[int]:
+    """Extract 4-byte-aligned byte offsets in `scratch_buf` loaded as pointers from pointer params.
+
+    Detects:
+      1. Double-pointer loads: `ptr_cast<T**>(base + off)` / `ptr_cast<T**>(base)`
+      2. Integer-loaded pointers: `v = *ptr_cast<int32_t*>(base + off)` where `v` is later
+         used inside `ptr_cast<...>(v ...)`.
+      3. Pointer-local loads from `base[idx]` or `*base`.
+    """
+    if not ptr_param_names:
+        return []
+    bases: set[str] = set(ptr_param_names)
+    # Include 1-hop simple aliases: `iVar1 = in_ECX;` or `piVar1 = param_1;`
+    for b in list(bases):
+        for am in re.finditer(rf"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*{re.escape(b)}\s*;", body):
+            bases.add(am.group(1))
+    alt = "|".join(re.escape(b) for b in sorted(bases, key=len, reverse=True))
+    offsets: set[int] = set()
+
+    def _add_off(val: int) -> None:
+        if 0 <= val < max_offset and (val % 4) == 0:
+            offsets.add(val)
+
+    base_expr = rf"(?:reinterpret_cast<std::u?intptr_t>\(\s*(?:{alt})\s*\)|(?:{alt}))"
+
+    # 1. Explicit pointer-to-pointer cast: `ptr_cast<...**>(base + off)` or `ptr_cast<...**>(base)`
+    for m in re.finditer(
+        rf"ptr_cast<[^>]+\*\*\s*>\(\s*{base_expr}(?:\s*\+\s*(0x[0-9a-fA-F]+|\d+))?\s*\)",
+        body,
+    ):
+        off = int(m.group(1), 0) if m.group(1) else 0
+        _add_off(off)
+
+    # 2. Integer-typed pointer field: `iVar = *ptr_cast<std::u?int32_t*>(base + off);`
+    #    or `iVar = *base;` or `iVar = base[idx];` where `iVar` is subsequently used as a pointer
+    for m in re.finditer(
+        rf"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\*win2win::ghidra_intrinsics::ptr_cast<std::u?int32_t\*>\(\s*{base_expr}(?:\s*\+\s*(0x[0-9a-fA-F]+|\d+))?\s*\)\s*;",
+        body,
+    ):
+        var_name = m.group(1)
+        off = int(m.group(2), 0) if m.group(2) else 0
+        if re.search(rf"ptr_cast<[^>]+>\(\s*(?:\(\s*[^)]*\b{re.escape(var_name)}\b|\b{re.escape(var_name)}\b)", body):
+            _add_off(off)
+
+    # 2b. Plain `*base` or `base[idx]` loaded into an integer var later used in `ptr_cast`
+    for m in re.finditer(
+        rf"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:\*\s*(?:{alt})|(?:{alt})\s*\[\s*(0x[0-9a-fA-F]+|\d+)\s*\])\s*;",
+        body,
+    ):
+        var_name = m.group(1)
+        idx = int(m.group(2), 0) if m.group(2) else 0
+        if re.search(rf"ptr_cast<[^>]+>\(\s*(?:\(\s*[^)]*\b{re.escape(var_name)}\b|\b{re.escape(var_name)}\b)", body):
+            _add_off(idx * 4)
+
+    # 3. Direct pointer-var load from `base[idx]` or `*base` (with or without `ptr_cast`)
+    ptr_locals: set[str] = set()
+    for m in _LOCAL_PTR_DECL_RE.finditer(body):
+        ptr_locals.add(m.group(1))
+    if ptr_locals:
+        pl_alt = "|".join(re.escape(v) for v in sorted(ptr_locals, key=len, reverse=True))
+        for m in re.finditer(
+            rf"\b(?:{pl_alt})\s*=\s*(?:win2win::ghidra_intrinsics::ptr_cast<[^>]+>\(\s*)?(?:\*\s*(?:{alt})|(?:{alt})\s*\[\s*(0x[0-9a-fA-F]+|\d+)\s*\])",
+            body,
+        ):
+            idx = int(m.group(1), 0) if m.group(1) else 0
+            _add_off(idx * 4)
+
+    return sorted(offsets)[:max_slots]
+
+
+def _extract_hop2_ptr_field_offsets(
+    body: str,
+    ptr_param_names: set[str],
+    *,
+    max_offset: int = 0x200,
+    max_slots: int = 8,
+) -> list[int]:
+    """Extract 4-byte-aligned 2nd-hop pointer offsets loaded from local pointer variables."""
+    offsets: set[int] = set()
+
+    def _add(val: int) -> None:
+        if 0 <= val < max_offset and (val % 4) == 0:
+            offsets.add(val)
+
+    # `ptr_cast<T**>(local_var + off)` where local_var is not a top-level param
+    for m in re.finditer(
+        r"ptr_cast<[^>]+\*\*\s*>\(\s*([A-Za-z_][A-Za-z0-9_]*)(?:\s*\+\s*(0x[0-9a-fA-F]+|\d+))?\s*\)",
+        body,
+    ):
+        var_name = m.group(1)
+        if var_name in ptr_param_names:
+            continue
+        off = int(m.group(2), 0) if m.group(2) else 0
+        _add(off)
+
+    # `p2 = *p1` / `p2 = p1[idx]` where both are local pointers
+    ptr_locals: set[str] = set()
+    for m in _LOCAL_PTR_DECL_RE.finditer(body):
+        ptr_locals.add(m.group(1))
+    ptr_locals -= ptr_param_names
+    if ptr_locals:
+        pl_alt = "|".join(re.escape(v) for v in sorted(ptr_locals, key=len, reverse=True))
+        for m in re.finditer(
+            rf"\b(?:{pl_alt})\s*=\s*(?:win2win::ghidra_intrinsics::ptr_cast<[^>]+>\(\s*)?(?:\*\s*(?:{pl_alt})|(?:{pl_alt})\s*\[\s*(0x[0-9a-fA-F]+|\d+)\s*\])",
+            body,
+        ):
+            idx = int(m.group(1), 0) if m.group(1) else 0
+            _add(idx * 4)
+
+    return sorted(offsets)[:max_slots]
+
+
+def _detect_ptr_returning_callees(body: str) -> set[str]:
+    """Return callee stub names (`FUN_xxxxxxxx`/`func_0x...`) whose return value is dereferenced as a pointer."""
+    ptr_locals: set[str] = set()
+    for m in _LOCAL_PTR_DECL_RE.finditer(body):
+        ptr_locals.add(m.group(1))
+    ptr_callees: set[str] = set()
+    # Case 1: `ptr_cast<T*>(FUN_xxx(...))`
+    for m in re.finditer(
+        r"ptr_cast<[^>]+>\(\s*(func_0x[0-9a-fA-F]{6,8}|FUN_[0-9a-fA-F]{8})\s*\(",
+        body,
+    ):
+        ptr_callees.add(m.group(1))
+    # Case 2: `pVar = FUN_xxx(...)` where `pVar` is a declared pointer local
+    if ptr_locals:
+        pl_alt = "|".join(re.escape(v) for v in sorted(ptr_locals, key=len, reverse=True))
+        for m in re.finditer(
+            rf"\b(?:{pl_alt})\s*=\s*(?:win2win::ghidra_intrinsics::ptr_cast<[^>]+>\(\s*)?(func_0x[0-9a-fA-F]{{6,8}}|FUN_[0-9a-fA-F]{{8}})\s*\(",
+            body,
+        ):
+            ptr_callees.add(m.group(1))
+    # Case 3: `iVar = FUN_xxx(...); ... ptr_cast<...>(iVar ...)`
+    for m in re.finditer(
+        r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(func_0x[0-9a-fA-F]{6,8}|FUN_[0-9a-fA-F]{8})\s*\(",
+        body,
+    ):
+        var_name, callee_name = m.group(1), m.group(2)
+        if re.search(rf"ptr_cast<[^>]+>\(\s*(?:\(\s*[^)]*\b{re.escape(var_name)}\b|\b{re.escape(var_name)}\b)", body):
+            ptr_callees.add(callee_name)
+    return ptr_callees
+
+
+def _resolve_pe_iat_map(pe: pefile.PE) -> dict[int, str]:
+    """Return `{iat_va: 'DLL!Symbol'}` for the PE import directory."""
+    try:
+        if not hasattr(pe, "DIRECTORY_ENTRY_IMPORT"):
+            pe.parse_data_directories(
+                directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]]
+            )
+    except Exception:
+        return {}
+    table: dict[int, str] = {}
+    for entry in getattr(pe, "DIRECTORY_ENTRY_IMPORT", ()):
+        dll = entry.dll.decode("ascii", errors="replace")
+        for imp in entry.imports:
+            name = imp.name.decode("ascii", errors="replace") if imp.name else f"#{imp.ordinal}"
+            table[imp.address] = f"{dll}!{name}"
+    return table
+
+
+def _collect_x86_direct_callees_and_iat(
+    pe: pefile.PE,
+    image_base: int,
+    text_va_base: int,
+    text_va_end: int,
+    raw_code: bytes,
+    va: int,
+    size: int,
+    iat_map: dict[int, str],
+    ext_callee_stubs: dict[str, dict[str, Any]],
+    x86_only_stubs: dict[str, dict[str, Any]],
+    profile_imports: dict[str, dict[str, Any]],
+    iat_stubs: dict[str, dict[str, Any]],
+) -> None:
+    """Discover direct `.text` callees and IAT indirect calls from x86 machine code."""
+    if Cs is None or not raw_code:
+        return
+    md = Cs(CS_ARCH_X86, CS_MODE_32)
+    md.detail = True
+    insns = list(md.disasm(raw_code, va))
+    existing_stub_vas = {parse_va(s["address"]) for s in ext_callee_stubs.values() if "address" in s}
+    existing_stub_vas |= {parse_va(s["address"]) for s in x86_only_stubs.values() if "address" in s}
+    fn_end = va + size
+
+    for i, insn in enumerate(insns):
+        if insn.mnemonic == "jmp" and insn.operands and insn.operands[0].type == X86_OP_IMM:
+            target = insn.operands[0].imm & 0xFFFFFFFF
+            if text_va_base <= target < text_va_end and not (va <= target < fn_end):
+                if target not in existing_stub_vas:
+                    x86_only_stubs[f"x86_tail_{target:08x}"] = {
+                        "address": f"0x{target:08x}",
+                        "return": "0x0",
+                        "stdcall_bytes": _detect_callee_stdcall_bytes(pe, image_base, target),
+                    }
+                    existing_stub_vas.add(target)
+            continue
+        if insn.mnemonic != "call" or not insn.operands:
+            continue
+        op0 = insn.operands[0]
+        if op0.type == X86_OP_IMM:
+            target = op0.imm & 0xFFFFFFFF
+            if text_va_base <= target < text_va_end and not (va <= target < fn_end):
+                if target not in existing_stub_vas:
+                    is_chkstk = _is_chkstk_callee(pe, image_base, target)
+                    if not is_chkstk and i > 0 and insns[i - 1].mnemonic == "mov" and len(insns[i - 1].operands) == 2:
+                        prev = insns[i - 1]
+                        if (
+                            prev.operands[0].type == X86_OP_REG
+                            and prev.reg_name(prev.operands[0].reg) == "eax"
+                            and prev.operands[1].type == X86_OP_IMM
+                            and int(prev.operands[1].imm) >= 0x1000
+                        ):
+                            is_chkstk = True
+                    stub_name = f"x86_callee_{target:08x}"
+                    if is_chkstk:
+                        # 9-byte register-preserving __chkstk:
+                        # neg eax; add eax, esp; add eax, 4; xchg esp, eax; jmp dword ptr [eax]
+                        x86_only_stubs[stub_name] = {
+                            "address": f"0x{target:08x}",
+                            "code_hex": "f7d801e083c00494ff20",
+                            "preserve_eax": True,
+                        }
+                    else:
+                        x86_only_stubs[stub_name] = {
+                            "address": f"0x{target:08x}",
+                            "return": "0x0",
+                            "stdcall_bytes": _detect_callee_stdcall_bytes(pe, image_base, target),
+                        }
+                    existing_stub_vas.add(target)
+        elif op0.type == X86_OP_MEM and op0.mem.base == 0 and op0.mem.index == 0:
+            iat_va = op0.mem.disp & 0xFFFFFFFF
+            sym = iat_map.get(iat_va)
+            if sym is not None:
+                imp_key = f"iat_{iat_va:08x}"
+                if imp_key not in profile_imports:
+                    # Determine cdecl vs stdcall: MSVCR* / MSVCP* or followed by `add esp, imm` -> 0
+                    dll_lower = sym.split("!", 1)[0].lower()
+                    stdcall_bytes = 0
+                    is_cdecl = dll_lower.startswith(("msvcr", "msvcp", "ucrt", "vcruntime"))
+                    if not is_cdecl and (i + 1) < len(insns):
+                        nxt = insns[i + 1]
+                        if (
+                            nxt.mnemonic == "add"
+                            and len(nxt.operands) == 2
+                            and nxt.operands[0].type == X86_OP_REG
+                            and nxt.reg_name(nxt.operands[0].reg) == "esp"
+                        ):
+                            is_cdecl = True
+                    if not is_cdecl:
+                        # Count immediate preceding `push` instructions in the same basic block
+                        pushes = 0
+                        for j in range(i - 1, max(-1, i - 10), -1):
+                            prev_m = insns[j].mnemonic
+                            if prev_m == "push":
+                                pushes += 1
+                            elif prev_m in ("call", "ret", "jmp") or prev_m.startswith("j"):
+                                break
+                        stdcall_bytes = pushes * 4
+                    profile_imports[imp_key] = {
+                        "iat_va": f"0x{iat_va:08x}",
+                        "symbol": sym,
+                    }
+                    iat_stubs[f"stub_{imp_key}"] = {
+                        "import": imp_key,
+                        "return": "0x0",
+                        "stdcall_bytes": stdcall_bytes,
+                    }
 
 
 def _detect_callee_stdcall_bytes(pe: pefile.PE, image_base: int, callee_va: int) -> int:
@@ -2253,6 +2907,35 @@ def _detect_callee_stdcall_bytes(pe: pefile.PE, image_base: int, callee_va: int)
     return 0
 
 
+_PE_CACHE: dict[tuple[str, int, int], tuple[bytes, str, int, int, int, dict[int, str]]] = {}
+
+
+def _load_pe_cached(image_path: Path) -> tuple[pefile.PE, str, int, int, int, dict[int, str]]:
+    """Load PE with 1-entry metadata cache (bytes, sha256, image_base, text range, IAT map)."""
+    resolved = image_path.resolve()
+    st = resolved.stat()
+    key = (str(resolved), st.st_size, st.st_mtime_ns)
+    cached = _PE_CACHE.get(key)
+    if cached is not None:
+        pe_bytes, image_sha, image_base, text_va_base, text_va_end, iat_map = cached
+        pe = pefile.PE(data=pe_bytes, fast_load=True)
+        return pe, image_sha, image_base, text_va_base, text_va_end, iat_map
+    pe_bytes = resolved.read_bytes()
+    image_sha = sha256_hex(pe_bytes)
+    pe = pefile.PE(data=pe_bytes, fast_load=True)
+    image_base = pe.OPTIONAL_HEADER.ImageBase
+    try:
+        _tb, text_va_base, text_valid_len = _get_text_section(pe)
+        text_va_end = text_va_base + text_valid_len
+    except Exception:
+        text_va_base = image_base + 0x1000
+        text_va_end = text_va_base
+    iat_map = _resolve_pe_iat_map(pe)
+    _PE_CACHE.clear()
+    _PE_CACHE[key] = (pe_bytes, image_sha, image_base, text_va_base, text_va_end, iat_map)
+    return pe, image_sha, image_base, text_va_base, text_va_end, iat_map
+
+
 def emit_profile_from_decomp(
     decomp_data: dict[str, Any],
     *,
@@ -2265,10 +2948,7 @@ def emit_profile_from_decomp(
     zero_seed_scratch: bool = False,
 ) -> dict[str, Any]:
     """Emit a `win2win.reconstruction-profile.v1` profile from Ghidra batch JSON."""
-    pe_bytes = image_path.read_bytes()
-    image_sha = sha256_hex(pe_bytes)
-    pe = pefile.PE(data=pe_bytes, fast_load=True)
-    image_base = pe.OPTIONAL_HEADER.ImageBase
+    pe, image_sha, image_base, text_va_base, text_va_end, iat_map = _load_pe_cached(image_path)
 
     manifest_by_va: dict[int, dict[str, Any]] = {}
     if manifest_data and isinstance(manifest_data.get("functions"), list):
@@ -2283,8 +2963,15 @@ def emit_profile_from_decomp(
     hpp_decls: list[str] = []
     cpp_defs: list[str] = []
     ext_callee_stubs: dict[str, dict[str, Any]] = {}
+    ptr_returning_callees: set[str] = set()
+    x86_only_stubs: dict[str, dict[str, Any]] = {}
+    vtable_stubs: dict[str, dict[str, Any]] = {}
+    profile_imports: dict[str, dict[str, Any]] = {}
+    iat_stubs: dict[str, dict[str, Any]] = {}
     pe_data_globals: dict[str, str] = {}
     pe_data_pages: set[tuple[int, int]] = set()
+    pe_bss_pages: set[tuple[int, int]] = set()
+    needs_ext_stack = False
 
     raw_funcs = decomp_data.get("functions", ())
     funcs_iter = raw_funcs.values() if isinstance(raw_funcs, dict) else raw_funcs
@@ -2357,7 +3044,54 @@ def emit_profile_from_decomp(
                 body = wrap_pointer_returns_to_u32(body)
             resolve_pe_data_globals(body, pe, image_base, pe_data_globals)
             body_global_vas = {int(m.group(3), 16) for m in _PE_GLOBAL_SYM_RE.finditer(body)}
-            _collect_pe_data_regions(pe, image_base, raw_code, va, body_global_vas, pe_data_pages)
+            _collect_pe_data_regions(
+                pe, image_base, raw_code, va, body_global_vas, pe_data_pages, pe_bss_pages
+            )
+            if _needs_extended_stack(raw_code, va):
+                needs_ext_stack = True
+            live_in_ecx = _detect_live_in_ecx(raw_code, va)
+            stack_ptr_indices: set[int] = set()
+            s_idx = 0
+            for _pt, _pn, is_ptr, is_reg in params_norm:
+                if is_reg:
+                    continue
+                if is_ptr:
+                    stack_ptr_indices.add(s_idx)
+                s_idx += 2 if _pt in ("double", "std::uint64_t", "std::int64_t") else 1
+
+            x86_h1: list[int] = []
+            x86_h2: list[int] = []
+            x86_ptr_args: set[int] = set()
+            x86_vtable_calls: list[tuple[int, int, int]] = []
+            if zero_seed_scratch:
+                x86_h1, x86_h2, x86_ptr_args, x86_vtable_calls = _x86_discover_ptr_fields(
+                    raw_code,
+                    va,
+                    has_ecx_ptr=(calling_conv == "__thiscall" or live_in_ecx),
+                    ptr_stack_arg_indices=stack_ptr_indices,
+                )
+                if x86_ptr_args:
+                    # Promote any 32-bit int/uint stack parameter that x86 dataflow proved is dereferenced
+                    new_params: list[tuple[str, str, bool, bool]] = []
+                    cur_s = 0
+                    for pt, pn, is_ptr, is_reg in params_norm:
+                        if not is_reg:
+                            if not is_ptr and cur_s in x86_ptr_args and pt in ("std::int32_t", "std::uint32_t"):
+                                pt = "std::intptr_t" if pt == "std::int32_t" else "std::uintptr_t"
+                                is_ptr = True
+                            cur_s += 2 if pt in ("double", "std::uint64_t", "std::int64_t") else 1
+                        new_params.append((pt, pn, is_ptr, is_reg))
+                    params_norm = new_params
+
+            all_ptr_param_names = {pn for _pt, pn, is_ptr, _is_reg in params_norm if is_ptr}
+            c_h1 = _extract_ptr_field_offsets(body, all_ptr_param_names) if zero_seed_scratch else []
+            ptr_field_offsets = sorted(set(c_h1) | set(x86_h1))[:20]
+            c_h2 = (
+                _extract_hop2_ptr_field_offsets(body, all_ptr_param_names)
+                if (zero_seed_scratch and ptr_field_offsets)
+                else []
+            )
+            hop2_ptr_offsets = sorted(set(c_h2) | set(x86_h2))[:8] if ptr_field_offsets else []
 
             # Rewrite self-recursive Ghidra names (`FUN_<va>` / `func_0x<va>`) to `c_name`.
             body = re.sub(
@@ -2366,6 +3100,9 @@ def emit_profile_from_decomp(
                 body,
                 flags=re.IGNORECASE,
             )
+
+            if zero_seed_scratch:
+                ptr_returning_callees |= _detect_ptr_returning_callees(body)
 
             for m_ext in _EXT_FUNC_CALL_RE.finditer(body):
                 ext_name = m_ext.group(1)
@@ -2376,9 +3113,26 @@ def emit_profile_from_decomp(
                 if ext_name not in ext_callee_stubs:
                     ext_callee_stubs[ext_name] = {
                         "address": f"0x{ext_va:08x}",
-                        "return": "0x0",
+                        "return": "0x2fffe000" if (zero_seed_scratch and ext_name in ptr_returning_callees) else "0x0",
                         "stdcall_bytes": _detect_callee_stdcall_bytes(pe, image_base, ext_va),
                     }
+                elif zero_seed_scratch and ext_name in ptr_returning_callees:
+                    ext_callee_stubs[ext_name]["return"] = "0x2fffe000"
+
+            _collect_x86_direct_callees_and_iat(
+                pe,
+                image_base,
+                text_va_base,
+                text_va_end,
+                raw_code,
+                va,
+                size,
+                iat_map,
+                ext_callee_stubs,
+                x86_only_stubs,
+                profile_imports,
+                iat_stubs,
+            )
 
             param_sig = ", ".join(f"{pt} {pn}" for pt, pn, _, _ in params_norm)
             hpp_decls.append(f"{ret_type} __cdecl {c_name}({param_sig});")
@@ -2426,8 +3180,13 @@ def emit_profile_from_decomp(
                 "size": size,
                 "ret_type": ret_type,
                 "is_void": is_void,
+                "was_ptr_ret": was_ptr_ret,
                 "params": params_norm,
                 "calling_convention": calling_conv,
+                "live_in_ecx": live_in_ecx,
+                "ptr_field_offsets": ptr_field_offsets,
+                "hop2_ptr_offsets": hop2_ptr_offsets,
+                "vtable_calls": x86_vtable_calls,
                 "expected_cleanup": expected_cleanup,
             })
     finally:
@@ -2457,14 +3216,23 @@ def emit_profile_from_decomp(
     # Emit <profile_name>.cpp (MSVC /W4 /WX clean!)
     cpp_path = out_dir / f"{profile_name}.cpp"
     stub_helper_lines: list[str] = []
+    has_ptr_ret_stubs = bool(zero_seed_scratch and any(name in ptr_returning_callees for name in ext_callee_stubs))
     if ext_callee_stubs or pe_data_globals:
         stub_helper_lines.append("namespace {")
+        if has_ptr_ret_stubs:
+            stub_helper_lines.append("[[maybe_unused]] static std::uint8_t g_stub_ret_buf[4096] = {};")
         for sym in sorted(pe_data_globals):
             stub_helper_lines.append(pe_data_globals[sym])
         for ext_name in sorted(ext_callee_stubs):
-            stub_helper_lines.append(
-                f"[[maybe_unused]] inline std::uint32_t {ext_name}(...) noexcept {{ return 0u; }}"
-            )
+            if zero_seed_scratch and ext_name in ptr_returning_callees:
+                stub_helper_lines.append(
+                    f"[[maybe_unused]] inline std::uintptr_t {ext_name}(...) noexcept "
+                    "{ return reinterpret_cast<std::uintptr_t>(g_stub_ret_buf); }"
+                )
+            else:
+                stub_helper_lines.append(
+                    f"[[maybe_unused]] inline std::uint32_t {ext_name}(...) noexcept {{ return 0u; }}"
+                )
         stub_helper_lines.append("} // namespace")
         stub_helper_lines.append("")
     cpp_lines = [
@@ -2509,11 +3277,56 @@ def emit_profile_from_decomp(
 
     scenarios: list[dict[str, Any]] = []
     extract: list[dict[str, Any]] = []
+    void_extract_word_off = 0
     for idx, fn in enumerate(emitted_funcs):
-        if not fn["is_void"]:
+        if not fn["is_void"] and not fn.get("was_ptr_ret"):
             extract.append({"kind": "call_return", "index": idx})
     if not extract:
-        extract.append({"kind": "buffer_u32", "name": "scratch_buf", "offset": 0, "count": 4})
+        seeded_words_fn0 = {off // 4 for off in (emitted_funcs[0]["ptr_field_offsets"] if emitted_funcs else ())}
+        while any((void_extract_word_off + k) in seeded_words_fn0 for k in range(4)):
+            void_extract_word_off += 4
+        extract.append({
+            "kind": "buffer_u32",
+            "name": "scratch_buf",
+            "offset": void_extract_word_off * 4,
+            "count": 4,
+        })
+
+    # Precompute pointer-field sub-struct seeds and vtable stub slots for each function
+    # when `zero_seed_scratch` is active.
+    per_fn_ptr_seeds: list[list[tuple[int, int]]] = []
+    per_fn_vtable_seeds: list[list[tuple[int, int]]] = []  # (slot_byte_off_in_fn_buf, stub_va)
+    vtable_stub_by_stdcall: dict[int, int] = {}
+    vtable_stub_base = 0x2FFFD000
+    for fn in emitted_funcs:
+        seeds: list[tuple[int, int]] = []
+        vt_seeds: list[tuple[int, int]] = []
+        if zero_seed_scratch and per_fn_bytes >= 0x4000:
+            leaf_off = per_fn_bytes - 0x800
+            max_sub_slots = max(0, (leaf_off - 0x1000) // 0x200)
+            hop2_offs = fn.get("hop2_ptr_offsets") or []
+            ptr_off_to_sub: dict[int, int] = {}
+            for slot_idx, field_off in enumerate(fn["ptr_field_offsets"][:max_sub_slots]):
+                sub_off = 0x1000 + slot_idx * 0x200
+                ptr_off_to_sub[field_off] = sub_off
+                seeds.append((field_off, sub_off))
+                for h2_off in hop2_offs:
+                    seeds.append((sub_off + h2_off, leaf_off))
+            for ptr_off, v_off, stdcall_b in (fn.get("vtable_calls") or ()):
+                sub_off = ptr_off_to_sub.get(ptr_off)
+                if sub_off is None:
+                    continue
+                if stdcall_b not in vtable_stub_by_stdcall:
+                    stub_va = vtable_stub_base + len(vtable_stub_by_stdcall) * 16
+                    vtable_stub_by_stdcall[stdcall_b] = stub_va
+                    vtable_stubs[f"vtable_noop_s{stdcall_b}"] = {
+                        "address": f"0x{stub_va:08x}",
+                        "return": "0x0",
+                        "stdcall_bytes": stdcall_b,
+                    }
+                vt_seeds.append((sub_off + v_off, vtable_stub_by_stdcall[stdcall_b]))
+        per_fn_ptr_seeds.append(seeds)
+        per_fn_vtable_seeds.append(vt_seeds)
 
     for sc_idx in range(3):
         calls_spec: list[dict[str, Any]] = []
@@ -2526,6 +3339,23 @@ def emit_profile_from_decomp(
                 for w in range(16):
                     val = (base_seed + w * step_seed) & 0xFFFFFFFF
                     mem_writes.append({"va": f"0x{fn_buf_va + w * 4:08x}", "width": 4, "value": f"0x{val:08x}"})
+        else:
+            for f_idx, seeds in enumerate(per_fn_ptr_seeds):
+                fn_buf_va = buf_va + f_idx * per_fn_bytes
+                for field_off, sub_off in seeds:
+                    mem_writes.append({
+                        "va": f"0x{fn_buf_va + field_off:08x}",
+                        "width": 4,
+                        "value": f"0x{fn_buf_va + sub_off:08x}",
+                    })
+            for f_idx, vt_seeds in enumerate(per_fn_vtable_seeds):
+                fn_buf_va = buf_va + f_idx * per_fn_bytes
+                for slot_off, stub_va in vt_seeds:
+                    mem_writes.append({
+                        "va": f"0x{fn_buf_va + slot_off:08x}",
+                        "width": 4,
+                        "value": f"0x{stub_va:08x}",
+                    })
 
         for f_idx, fn in enumerate(emitted_funcs):
             fn_buf_va = buf_va + f_idx * per_fn_bytes
@@ -2537,18 +3367,29 @@ def emit_profile_from_decomp(
                     call_args.append(f"0x{fn_buf_va:08x}")
                 else:
                     arg_val = ((sc_idx * 3 + p_idx + 1) & 0x0F)
-                    if pt in ("std::uint8_t", "std::int8_t", "char", "bool"):
-                        arg_val &= 0xFF
-                    elif pt in ("std::uint16_t", "std::int16_t"):
-                        arg_val &= 0xFFFF
-                    call_args.append(f"0x{arg_val:08x}")
+                    if pt == "float":
+                        f_bits = struct.unpack("<I", struct.pack("<f", float(arg_val)))[0]
+                        call_args.append(f"0x{f_bits:08x}")
+                    elif pt == "double":
+                        d_lo, d_hi = struct.unpack("<II", struct.pack("<d", float(arg_val)))
+                        call_args.append(f"0x{d_lo:08x}")
+                        call_args.append(f"0x{d_hi:08x}")
+                    elif pt in ("std::uint64_t", "std::int64_t"):
+                        call_args.append(f"0x{arg_val:08x}")
+                        call_args.append("0x00000000")
+                    else:
+                        if pt in ("std::uint8_t", "std::int8_t", "char", "bool"):
+                            arg_val &= 0xFF
+                        elif pt in ("std::uint16_t", "std::int16_t"):
+                            arg_val &= 0xFFFF
+                        call_args.append(f"0x{arg_val:08x}")
             call_obj: dict[str, Any] = {
                 "entry": f"0x{fn['va']:08x}",
                 "args": call_args,
                 "expected_cleanup": fn["expected_cleanup"],
                 "count": 65536,
             }
-            if fn["calling_convention"] == "__thiscall":
+            if fn["calling_convention"] == "__thiscall" or fn.get("live_in_ecx"):
                 call_obj["ecx"] = f"0x{fn_buf_va:08x}"
             calls_spec.append(call_obj)
 
@@ -2560,9 +3401,8 @@ def emit_profile_from_decomp(
 
     # Emit fixture_entry.cpp
     fixture_calls: list[str] = []
-    record_len = max(1, sum(1 for fn in emitted_funcs if not fn["is_void"]))
-    if all(fn["is_void"] for fn in emitted_funcs):
-        record_len = 4
+    no_scalar_returns = all(fn["is_void"] or fn.get("was_ptr_ret") for fn in emitted_funcs)
+    record_len = 4 if no_scalar_returns else max(1, sum(1 for fn in emitted_funcs if not fn["is_void"] and not fn.get("was_ptr_ret")))
 
     for f_idx, fn in enumerate(emitted_funcs):
         fn_scratch_expr = "g_scratch" if f_idx == 0 else f"(g_scratch + {f_idx * per_fn_words}u)"
@@ -2584,20 +3424,42 @@ def emit_profile_from_decomp(
                 else:
                     arg_exprs.append(f"static_cast<{pt}>({base_expr})")
         call_str = f"{fn['name']}({', '.join(arg_exprs)})"
-        if fn["is_void"]:
-            fixture_calls.append(f"    {call_str};")
+        if fn["is_void"] or fn.get("was_ptr_ret"):
+            fixture_calls.append(f"    (void){call_str};" if fn.get("was_ptr_ret") else f"    {call_str};")
         else:
             fixture_calls.append(f"    g_record[out_idx++] = static_cast<std::uint32_t>({call_str});")
 
-    if all(fn["is_void"] for fn in emitted_funcs):
+    if no_scalar_returns:
         fixture_calls.extend([
             "    for (std::size_t i = 0u; i < 4u; ++i) {",
-            "        g_record[out_idx++] = g_scratch[i];",
+            f"        g_record[out_idx++] = g_scratch[{void_extract_word_off}u + i];",
             "    }",
         ])
 
+    ptr_seed_lines: list[str] = []
+    has_vtable_seeds = False
+    if zero_seed_scratch:
+        for f_idx, seeds in enumerate(per_fn_ptr_seeds):
+            base_w = f_idx * per_fn_words
+            for field_off, sub_off in seeds:
+                field_w = base_w + (field_off // 4)
+                sub_w = base_w + (sub_off // 4)
+                ptr_seed_lines.append(
+                    f"    g_scratch[{field_w}u] = static_cast<std::uint32_t>("
+                    f"reinterpret_cast<std::uintptr_t>(g_scratch + {sub_w}u));"
+                )
+        for f_idx, vt_seeds in enumerate(per_fn_vtable_seeds):
+            base_w = f_idx * per_fn_words
+            for slot_off, _stub_va in vt_seeds:
+                has_vtable_seeds = True
+                slot_w = base_w + (slot_off // 4)
+                ptr_seed_lines.append(
+                    f"    g_scratch[{slot_w}u] = static_cast<std::uint32_t>("
+                    "reinterpret_cast<std::uintptr_t>(&vtable_noop_stub));"
+                )
+
     seed_block = (
-        "    (void)scenario;"
+        ("\n".join(["    (void)scenario;", *ptr_seed_lines]) if ptr_seed_lines else "    (void)scenario;")
         if zero_seed_scratch
         else f"""    std::uint32_t base_seed = 0x11223344u;
     std::uint32_t step_seed = 0x01020305u;
@@ -2624,8 +3486,14 @@ using namespace win2win::recovered;
 
 namespace {{
 
-std::uint32_t g_scratch[{buf_words}];
+struct ScratchStorage {{
+    std::uint32_t headroom[128];
+    std::uint32_t data[{buf_words}];
+}};
+ScratchStorage g_scratch_blk;
+std::uint32_t* const g_scratch = g_scratch_blk.data;
 std::uint32_t g_record[{record_len}];
+{"std::uint32_t __cdecl vtable_noop_stub(...) { return 0u; }" if has_vtable_seeds else ""}
 
 void emit_u32_buffer(HANDLE out, const std::uint32_t* data, std::size_t count) {{
     DWORD written = 0;
@@ -2641,6 +3509,10 @@ std::uint32_t scenario_arg(int scenario, std::uint32_t func_idx, std::uint32_t a
 }}
 
 void run_scenario(HANDLE out, int scenario) {{
+    volatile std::uint32_t* headroom_init = g_scratch_blk.headroom;
+    for (std::size_t i = 0u; i < 128u; ++i) {{
+        headroom_init[i] = 0u;
+    }}
     volatile std::uint32_t* scratch_init = g_scratch;
     for (std::size_t i = 0u; i < {buf_words}u; ++i) {{
         scratch_init[i] = 0u;
@@ -2691,19 +3563,57 @@ extern "C" void __stdcall fixture_start() {{
 """
     (out_dir / "fixture_entry.cpp").write_text(fixture_cpp, encoding="utf-8")
 
-    profile_obj = {
+    profile_buffers: dict[str, dict[str, Any]] = {
+        "scratch_headroom": {
+            "va": f"0x{buf_va - 0x1000:08x}",
+            "size": "0x1000",
+            "fill": 0,
+        },
+        "scratch_buf": {
+            "va": f"0x{buf_va:08x}",
+            "size": f"0x{buf_size:x}",
+            "fill": 0,
+        },
+    }
+    if has_ptr_ret_stubs:
+        profile_buffers["stub_ret_buf"] = {
+            "va": "0x2fffe000",
+            "size": "0x1000",
+            "fill": 0,
+        }
+    if needs_ext_stack:
+        profile_buffers["stack_pad_lo"] = {
+            "va": "0x30fe3000",
+            "size": "0x20000",
+            "fill": 0,
+        }
+        profile_buffers["stack_pad_hi"] = {
+            "va": "0x31004000",
+            "size": "0x4000",
+            "fill": 0,
+        }
+    if pe_bss_pages:
+        sorted_bss = sorted(pe_bss_pages)
+        merged_bss: list[tuple[int, int]] = []
+        for lo, hi in sorted_bss:
+            if merged_bss and lo <= merged_bss[-1][1]:
+                merged_bss[-1] = (merged_bss[-1][0], max(merged_bss[-1][1], hi))
+            else:
+                merged_bss.append((lo, hi))
+        for b_idx, (lo, hi) in enumerate(merged_bss):
+            profile_buffers[f"pe_bss_{b_idx}"] = {
+                "va": f"0x{lo:08x}",
+                "size": f"0x{hi - lo:x}",
+                "fill": 0,
+            }
+
+    profile_obj: dict[str, Any] = {
         "schema": PROFILE_SCHEMA,
         "name": profile_name,
         "image_sha256": image_sha,
         "ordered_slots": [],
         "regions": regions,
-        "buffers": {
-            "scratch_buf": {
-                "va": f"0x{buf_va:08x}",
-                "size": f"0x{buf_size:x}",
-                "fill": 0,
-            }
-        },
+        "buffers": profile_buffers,
         "build": {
             "sources": [f"{profile_name}.cpp", "fixture_entry.cpp"],
             "entry_symbol": "fixture_start",
@@ -2716,6 +3626,8 @@ extern "C" void __stdcall fixture_start() {{
             "function_count": len(emitted_funcs),
         },
     }
+    if profile_imports:
+        profile_obj["imports"] = profile_imports
     if pe_data_pages:
         # Merge adjacent/overlapping 4KB data pages into minimal contiguous `data_regions`.
         sorted_pages = sorted(pe_data_pages)
@@ -2729,8 +3641,13 @@ extern "C" void __stdcall fixture_start() {{
             f"pe_data_{idx}": {"start": f"0x{lo:08x}", "end": f"0x{hi:08x}"}
             for idx, (lo, hi) in enumerate(merged)
         }
-    if ext_callee_stubs:
-        profile_obj["stubs"] = ext_callee_stubs
+    all_stubs: dict[str, dict[str, Any]] = {}
+    all_stubs.update(ext_callee_stubs)
+    all_stubs.update(x86_only_stubs)
+    all_stubs.update(vtable_stubs)
+    all_stubs.update(iat_stubs)
+    if all_stubs:
+        profile_obj["stubs"] = all_stubs
     (out_dir / "profile.json").write_text(
         json.dumps(profile_obj, indent=2) + "\n",
         encoding="utf-8",

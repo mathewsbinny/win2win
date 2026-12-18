@@ -209,7 +209,14 @@ def classify_iat_bridge(dll_name: str, symbol_name: str) -> str:
 
 
 def parse_pe32_iat_map(pe_path: Path) -> dict[int, IatSymbol]:
-    """Parse a PE32 Import Directory and `FF 25 <iat_va>` jmp-thunks into `va -> IatSymbol`."""
+    """Parse a PE32 Import Directory and direct/multi-hop IAT jmp-thunks into `va -> IatSymbol`.
+
+    Recognizes:
+      - Direct IAT slots (`va == iat_slot_va`, `is_thunk=False`)
+      - MSVC `FF 25 <u32 iat_va>` indirect jmp thunks
+      - Register-indirect IAT thunks (`A1 <u32> FF E0` and `8B <modrm> <u32> FF <E0..E7>`)
+      - Multi-hop `E9 <s32>` (and boundary-aligned `EB <s8>`) jump chains to IAT thunks
+    """
     pe = _safe_pe.SafePE.from_file(pe_path)
     if pe.is_pe32_plus:
         raise ValueError(f"Expected PE32 x86 image for IAT resolution, got PE32+: {pe_path}")
@@ -230,13 +237,39 @@ def parse_pe32_iat_map(pe_path: Path) -> dict[int, IatSymbol]:
             )
 
     result: dict[int, IatSymbol] = dict(iat_by_slot)
-    # Scan executable sections for MSVC import jmp-thunks: `FF 25 <u32 iat_va>`
+    exec_sections: list[tuple[int, bytes]] = []
     for sec in pe.sections:
-        if not (sec.characteristics & IMAGE_SCN_MEM_EXECUTE) or sec.size_of_raw_data < 6:
+        if not (sec.characteristics & IMAGE_SCN_MEM_EXECUTE) or sec.size_of_raw_data < 2:
             continue
         raw = pe.read_bytes_at_offset(sec.pointer_to_raw_data, sec.size_of_raw_data)
-        pos = 0
+        sec_va = pe.image_base + sec.virtual_address
+        exec_sections.append((sec_va, raw))
+
+    def _add_thunk(thunk_va: int, base: IatSymbol) -> bool:
+        if thunk_va in result:
+            return False
+        result[thunk_va] = IatSymbol(
+            va=thunk_va,
+            dll_name=base.dll_name,
+            symbol_name=base.symbol_name,
+            iat_slot_va=base.iat_slot_va,
+            is_thunk=True,
+        )
+        return True
+
+    # Pass 1: Direct IAT jump thunks (`FF 25 <u32>`, `A1 <u32> FF E0`, `8B <modrm> <u32> FF <E0..E7>`)
+    _reg_jmp_patterns: tuple[tuple[int, bytes], ...] = (
+        (0x05, b"\xff\xe0"),  # mov eax, [iat]; jmp eax
+        (0x0D, b"\xff\xe1"),  # mov ecx, [iat]; jmp ecx
+        (0x15, b"\xff\xe2"),  # mov edx, [iat]; jmp edx
+        (0x1D, b"\xff\xe3"),  # mov ebx, [iat]; jmp ebx
+        (0x35, b"\xff\xe6"),  # mov esi, [iat]; jmp esi
+        (0x3D, b"\xff\xe7"),  # mov edi, [iat]; jmp edi
+    )
+    for sec_va, raw in exec_sections:
         raw_len = len(raw)
+        # 1a. `FF 25 <u32 iat_va>`
+        pos = 0
         while True:
             pos = raw.find(b"\xff\x25", pos)
             if pos == -1 or pos + 6 > raw_len:
@@ -244,16 +277,76 @@ def parse_pe32_iat_map(pe_path: Path) -> dict[int, IatSymbol]:
             target_va = struct.unpack_from("<I", raw, pos + 2)[0]
             base = iat_by_slot.get(target_va)
             if base is not None:
-                thunk_va = pe.image_base + sec.virtual_address + pos
-                if thunk_va not in result:
-                    result[thunk_va] = IatSymbol(
-                        va=thunk_va,
-                        dll_name=base.dll_name,
-                        symbol_name=base.symbol_name,
-                        iat_slot_va=target_va,
-                        is_thunk=True,
-                    )
+                _add_thunk(sec_va + pos, base)
             pos += 1
+
+        # 1b. `A1 <u32 iat_va>; FF E0` (`mov eax, [iat_va]; jmp eax`)
+        pos = 0
+        while True:
+            pos = raw.find(b"\xff\xe0", pos)
+            if pos == -1:
+                break
+            if pos >= 5 and raw[pos - 5] == 0xA1:
+                target_va = struct.unpack_from("<I", raw, pos - 4)[0]
+                base = iat_by_slot.get(target_va)
+                if base is not None:
+                    _add_thunk(sec_va + pos - 5, base)
+            pos += 1
+
+        # 1c. `8B <modrm> <u32 iat_va>; FF <E0..E7>` (`mov r32, [iat_va]; jmp r32`)
+        for modrm, jmp_seq in _reg_jmp_patterns:
+            pos = 0
+            while True:
+                pos = raw.find(jmp_seq, pos)
+                if pos == -1:
+                    break
+                if pos >= 6 and raw[pos - 6] == 0x8B and raw[pos - 5] == modrm:
+                    target_va = struct.unpack_from("<I", raw, pos - 4)[0]
+                    base = iat_by_slot.get(target_va)
+                    if base is not None:
+                        _add_thunk(sec_va + pos - 6, base)
+                pos += 1
+
+    # Pass 2: Multi-hop `E9 <s32>` and boundary-aligned `EB <s8>` jump chains -> IAT thunks
+    for _hop in range(4):
+        thunk_vas = {va for va, sym in result.items() if sym.is_thunk}
+        if not thunk_vas:
+            break
+        added = 0
+        for sec_va, raw in exec_sections:
+            raw_len = len(raw)
+            # 2a. `E9 <s32 rel32>`
+            pos = 0
+            while True:
+                pos = raw.find(b"\xe9", pos)
+                if pos == -1 or pos + 5 > raw_len:
+                    break
+                va = sec_va + pos
+                if va not in result:
+                    rel32 = struct.unpack_from("<i", raw, pos + 1)[0]
+                    target_va = (va + 5 + rel32) & 0xFFFFFFFF
+                    if target_va in thunk_vas and _add_thunk(va, result[target_va]):
+                        added += 1
+                pos += 1
+
+            # 2b. Boundary-aligned `EB <s8 rel8>` (guard against mid-instruction false positives)
+            pos = 0
+            while True:
+                pos = raw.find(b"\xeb", pos)
+                if pos == -1 or pos + 2 > raw_len:
+                    break
+                va = sec_va + pos
+                if va not in result and (
+                    pos == 0 or (va & 0xF) == 0 or raw[pos - 1] in (0xCC, 0x90, 0xC3)
+                ):
+                    rel8 = struct.unpack_from("<b", raw, pos + 1)[0]
+                    target_va = (va + 2 + rel8) & 0xFFFFFFFF
+                    if target_va in thunk_vas and _add_thunk(va, result[target_va]):
+                        added += 1
+                pos += 1
+        if added == 0:
+            break
+
     return result
 
 

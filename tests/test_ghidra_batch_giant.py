@@ -1314,6 +1314,140 @@ uint FUN_{vas['giant_leaf']:08x}(uint *param_1, float *param_2)
                 )
                 self.assertEqual(p64.returncode, 0, msg=f"MSVC x64 failed:\n{p64.stdout}\n{p64.stderr}")
 
+    def test_wave45a_harness_ptr_chase_vtable_chkstk_float_abi(self) -> None:
+        """Wave 45A harness fixes: x86 ptr-chase & vtable stubbing, __chkstk, float/double ABI, headroom, and ptr-ret."""
+        pe_bytes, vas = _build_synthetic_pe32()
+        # 1. Unit-test _x86_discover_ptr_fields on synthetic x86 code:
+        #    mov eax, [ecx + 0x10]     ; 8b 41 10  (hop1 at 0x10)
+        #    mov edx, [eax + 0x08]     ; 8b 50 08  (hop2 at 0x08)
+        #    mov eax, [edx]            ; 8b 02     (deref hop2)
+        #    mov eax, [ecx]            ; 8b 01     (vptr at 0x00)
+        #    push 1                    ; 6a 01     (1 arg = 4 bytes)
+        #    call dword ptr [eax + 4]  ; ff 50 04  (vtable call at +4, stdcall_bytes=4)
+        #    ret                       ; c3
+        synth_x86 = (
+            b"\x8b\x41\x10"
+            b"\x8b\x50\x08"
+            b"\x8b\x02"
+            b"\x8b\x01"
+            b"\x6a\x01"
+            b"\xff\x50\x04"
+            b"\xc3"
+        )
+        self.assertTrue(gbg._detect_live_in_ecx(synth_x86, 0x00401000))
+        h1, h2, ptr_args, vt_calls = gbg._x86_discover_ptr_fields(
+            synth_x86, 0x00401000, has_ecx_ptr=True, ptr_stack_arg_indices=set()
+        )
+        self.assertIn(0x10, h1)
+        self.assertIn(0x0, h1)
+        self.assertIn(0x8, h2)
+        self.assertEqual(ptr_args, set())
+        self.assertEqual(vt_calls, [(0x0, 0x4, 4)])
+
+        # 2. Unit-test _needs_extended_stack on `mov eax, 0x2000; call ...`
+        chkstk_caller = b"\xb8\x00\x20\x00\x00\xe8\x00\x00\x00\x00\x8b\xd9\xc3"
+        self.assertTrue(gbg._needs_extended_stack(chkstk_caller, 0x00401000))
+        self.assertTrue(gbg._detect_live_in_ecx(chkstk_caller, 0x00401000))
+
+        # 3. End-to-end profile emission: float/double args, ptr-ret extraction, headroom, header-only ROUND/ABS,
+        #    pointer-returning callee stub, and 1st/2nd-hop ptr seeding.
+        raw_c = f"""
+float * FUN_{vas['giant_caller']:08x}(float param_1, double param_2)
+{{
+    int *in_ECX;
+    int *piVar1;
+    float *pfVar2;
+    float fVar3;
+    piVar1 = *(int **)((int)in_ECX + 0x10);
+    pfVar2 = (float *)FUN_{vas['small_helper']:08x}(piVar1);
+    fVar3 = ROUND(ABS(param_1)) + (float)param_2;
+    *pfVar2 = fVar3;
+    return (float *)in_ECX;
+}}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            pe_path = tmp_path / "synth_w45a.exe"
+            pe_path.write_bytes(pe_bytes)
+            decomp_json = {
+                "schema": gbg.DECOMP_SCHEMA,
+                "tool_version": "12.1.4-mock",
+                "functions": [
+                    {
+                        "va": f"0x{vas['giant_caller']:08x}",
+                        "size": 555,
+                        "calling_convention": "__thiscall",
+                        "return_type": "float *",
+                        "params": [
+                            {"name": "param_1", "type": "float", "storage": "Stack[0x4]:4"},
+                            {"name": "param_2", "type": "double", "storage": "Stack[0x8]:8"},
+                        ],
+                        "decompiled_c": raw_c,
+                        "status": "ok",
+                        "error": None,
+                    }
+                ],
+            }
+            prof_dir = tmp_path / "synth_w45a_giant"
+            summary = gbg.emit_profile_from_decomp(
+                decomp_json,
+                image_path=pe_path,
+                out_dir=prof_dir,
+                profile_name="synth_w45a_giant",
+                zero_seed_scratch=True,
+            )
+            self.assertEqual(summary["function_count"], 1)
+            prof = json.loads((prof_dir / "profile.json").read_text(encoding="utf-8"))
+            cpp_text = (prof_dir / "synth_w45a_giant.cpp").read_text(encoding="utf-8")
+            fix_text = (prof_dir / "fixture_entry.cpp").read_text(encoding="utf-8")
+
+            # Negative headroom buffer mapped at 0x2ffff000
+            self.assertIn("scratch_headroom", prof["buffers"])
+            self.assertEqual(prof["buffers"]["scratch_headroom"]["va"], "0x2ffff000")
+            # Pointer-returning callee stub returns 0x2fffe000 & maps stub_ret_buf
+            self.assertIn("stub_ret_buf", prof["buffers"])
+            stub_key = f"FUN_{vas['small_helper']:08x}"
+            self.assertEqual(prof["stubs"][stub_key]["return"], "0x2fffe000")
+            self.assertIn("g_stub_ret_buf", cpp_text)
+            # Float/double ABI encoding in scenario_0 args: 1.0f = 0x3f800000, 2.0 = (0x00000000, 0x40000000)
+            sc0_args = prof["scenarios"][0]["calls"][0]["args"]
+            self.assertEqual(sc0_args[0], "0x3f800000")
+            self.assertEqual(sc0_args[1], "0x00000000")
+            self.assertEqual(sc0_args[2], "0x40000000")
+            # Pointer-returning function uses buffer_u32 extraction instead of raw call_return
+            self.assertEqual(prof["extract"][0]["kind"], "buffer_u32")
+            # 1st-hop pointer field at +0x10 seeded in both Unicorn and fixture_entry.cpp
+            self.assertTrue(
+                any(mw["va"] == "0x30000010" and mw["value"] == "0x30001000" for mw in prof["scenarios"][0]["memory_writes"])
+            )
+            self.assertIn("g_scratch[4u] = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(g_scratch + 1024u));", fix_text)
+            # Header-only ROUND/ABS have no std::nearbyint / std::fabs CRT calls
+            self.assertNotIn("std::nearbyint", cpp_text)
+            self.assertNotIn("std::fabs", cpp_text)
+
+            # Gate 1 & 2: classify_widths + widen_x64
+            hpp_path = prof_dir / "synth_w45a_giant.hpp"
+            cpp_path = prof_dir / "synth_w45a_giant.cpp"
+            width_report = classify_widths.classify_files([hpp_path], include_dirs=[prof_dir])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+
+            manifest_path = tmp_path / "widen_manifest.json"
+            manifest_path.write_text(
+                json.dumps({
+                    "schema": widen_x64.MANIFEST_SCHEMA,
+                    "module": "synth_w45a_giant",
+                    "sources": [str(hpp_path), str(cpp_path)],
+                    "fixed_wire_structs": [],
+                }),
+                encoding="utf-8",
+            )
+            widened_dir = tmp_path / "widened_out"
+            widen_report = widen_x64.run_widening(manifest_path, widened_dir)
+            self.assertEqual(widen_report["status"], "passed", msg=json.dumps(widen_report, indent=2))
+            for f_rep in widen_report["files"]:
+                self.assertEqual(f_rep["violations"], [], msg=json.dumps(f_rep, indent=2))
+
 
 if __name__ == "__main__":
     unittest.main()

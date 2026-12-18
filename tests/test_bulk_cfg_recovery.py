@@ -786,6 +786,172 @@ class TestBulkCfgRecovery(unittest.TestCase):
             )
             self.assertEqual(w4_proc.returncode, 0, f"MSVC /W4 /WX failed:\n{w4_proc.stdout}\n{w4_proc.stderr}")
 
+    def test_wave45c_ptr_seed_and_large_struct_offset(self) -> None:
+        """Verify Wave 45C acyclic 2-level pointer-seeded pool and OBJ_MUT_TAIL_PAD end-to-end."""
+        image_base = 0x00400000
+        text_rva = 0x1000
+        text_va = image_base + text_rva
+        text_size = 0x2000
+        text = bytearray(b"\xcc" * text_size)
+
+        # 1. Nested pointer deref: this->child->field + negative offset + acyclic linked-list walk
+        #   mov eax, [ecx]            ; 0x40404040 (obj_mut_ptr)
+        #   mov edx, [eax + 8]        ; 0x60606060 (ptr_pool_l1)
+        #   mov eax, [edx - 4]        ; 0x00000000 (ptr_pool_l2, terminates)
+        #   add eax, 0x1234
+        #   mov [ecx + 4], eax
+        #   ret
+        nested_va = text_va + 0x200
+        c1 = bytearray()
+        c1 += b"\x8b\x01"  # mov eax, [ecx]
+        c1 += b"\x8b\x50\x08"  # mov edx, [eax + 8]
+        c1 += b"\x8b\x42\xfc"  # mov eax, [edx - 4]
+        c1 += b"\x05\x34\x12\x00\x00"  # add eax, 0x1234
+        c1 += b"\x89\x41\x04"  # mov [ecx + 4], eax
+        c1 += b"\xc3"  # ret
+        text[0x200 : 0x200 + len(c1)] = c1
+
+        # 2. Acyclic linked-list walk: while (p != NULL) { count++; p = p->next; }
+        #   mov edx, [ecx]            ; 0x40404040
+        #   xor eax, eax
+        # loop:
+        #   test edx, edx; je done
+        #   inc eax
+        #   mov edx, [edx + 4]        ; 0x40404040 -> 0x60606060 -> 0x00000000
+        #   jmp loop
+        # done:
+        #   ret
+        walk_va = text_va + 0x300
+        c2 = bytearray()
+        c2 += b"\x8b\x11"  # mov edx, [ecx]
+        c2 += b"\x33\xc0"  # xor eax, eax
+        loop_pos = len(c2)
+        c2 += b"\x85\xd2"  # test edx, edx
+        je_pos = len(c2)
+        c2 += b"\x74\x00"  # je done
+        c2 += b"\x40"  # inc eax
+        c2 += b"\x8b\x52\x04"  # mov edx, [edx + 4]
+        c2 += b"\xeb" + struct.pack("<b", loop_pos - (len(c2) + 2))
+        done_pos = len(c2)
+        c2[je_pos + 1] = done_pos - (je_pos + 2)
+        c2 += b"\xc3"
+        text[0x300 : 0x300 + len(c2)] = c2
+
+        # 3. Large Frostbite struct offset (> OBJ_MUT_STRIDE = 0x400):
+        #   mov eax, [ecx + 0x1804]
+        #   add eax, 0x55
+        #   mov [ecx + 0x1808], eax
+        #   ret
+        large_va = text_va + 0x400
+        c3 = bytearray()
+        c3 += b"\x8b\x81\x04\x18\x00\x00"  # mov eax, [ecx + 0x1804]
+        c3 += b"\x83\xc0\x55"  # add eax, 0x55
+        c3 += b"\x89\x81\x08\x18\x00\x00"  # mov [ecx + 0x1808], eax
+        c3 += b"\xc3"  # ret
+        text[0x400 : 0x400 + len(c3)] = c3
+
+        disp = bytearray()
+        for target in (nested_va, walk_va, large_va):
+            disp += b"\xe8" + _rel32(text_va + 0x20 + len(disp), target)
+        disp += b"\xc3"
+        text[0x20 : 0x20 + len(disp)] = disp
+
+        dos_hdr = bytearray(0x80)
+        dos_hdr[0:2] = b"MZ"
+        struct.pack_into("<I", dos_hdr, 0x3C, 0x80)
+        pe_sig = b"PE\x00\x00"
+        coff = struct.pack("<HHIIIHH", 0x014C, 1, 0, 0, 0, 0xE0, 0x0102)
+        opt = bytearray(0xE0)
+        struct.pack_into("<H", opt, 0, 0x010B)
+        struct.pack_into("<I", opt, 16, text_rva + 0x20)
+        struct.pack_into("<I", opt, 28, image_base)
+        struct.pack_into("<I", opt, 32, 0x1000)
+        struct.pack_into("<I", opt, 36, 0x200)
+        struct.pack_into("<HH", opt, 40, 5, 1)
+        struct.pack_into("<HH", opt, 48, 5, 1)
+        struct.pack_into("<I", opt, 56, 0x3000)
+        struct.pack_into("<I", opt, 60, 0x200)
+        struct.pack_into("<H", opt, 68, 3)
+        struct.pack_into("<I", opt, 92, 16)
+        sec = struct.pack("<8sIIIIIIHHI", b".text\x00\x00\x00", text_size, text_rva, text_size, 0x200, 0, 0, 0, 0, 0x60000020)
+        headers = (bytes(dos_hdr) + pe_sig + coff + bytes(opt) + sec).ljust(0x200, b"\x00")
+        pe_bytes = headers + bytes(text)
+
+        with tempfile.TemporaryDirectory(prefix="w2w_cfg_w45c_") as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synthetic_w45c.exe"
+            pe_path.write_bytes(pe_bytes)
+            prof_dir = tmp_path / "synth_w45c_profile"
+            emit_res = bulk_cfg_recovery.emit_cfg_profile(
+                pe_path,
+                "synth_w45c_profile",
+                prof_dir,
+                scan_mode="calls",
+                limit=10,
+            )
+            emitted_vas = {int(v, 16) for v in emit_res["vas"]}
+            self.assertIn(nested_va, emitted_vas, "nested pointer deref should be unlocked by ptr-seed pool")
+            self.assertIn(walk_va, emitted_vas, "acyclic linked-list walk should terminate cleanly")
+            self.assertIn(large_va, emitted_vas, "large struct offset should be unlocked by OBJ_MUT_TAIL_PAD")
+
+            # Verify profile.json contains ptr_pool_l1 and ptr_pool_l2
+            prof_json = json.loads((prof_dir / "profile.json").read_bytes())
+            self.assertIn("obj_mut_ptr", prof_json["buffers"])
+            self.assertIn("ptr_pool_l1", prof_json["buffers"])
+            self.assertIn("ptr_pool_l2", prof_json["buffers"])
+
+            # Verify classify_widths -> 0 unknown
+            width_report = classify_widths.classify_files([prof_dir / "synth_w45c_profile.hpp"])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+
+            # Verify Unicorn vs native Win32 3 launches + MSVC /W4 /WX
+            env = verify_profiles_parallel.capture_vcvars32_env()
+            run_out = tmp_path / "run_out"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SRC_RECON_DIR / "run_profile.py"),
+                    "--profile",
+                    str(prof_dir / "profile.json"),
+                    "--image",
+                    str(pe_path),
+                    "--out",
+                    str(run_out),
+                    "--launches",
+                    "3",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, f"run_profile failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+
+            cl_exe = shutil.which("cl.exe", path=env.get("PATH") or env.get("Path"))
+            self.assertIsNotNone(cl_exe)
+            w4_proc = subprocess.run(
+                [
+                    cl_exe,
+                    "/nologo",
+                    "/c",
+                    "/W4",
+                    "/WX",
+                    "/O2",
+                    "/EHsc",
+                    "/std:c++20",
+                    str(prof_dir / "synth_w45c_profile.cpp"),
+                    str(prof_dir / "fixture_entry.cpp"),
+                ],
+                cwd=str(tmp_path),
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(w4_proc.returncode, 0, f"MSVC /W4 /WX failed:\n{w4_proc.stdout}\n{w4_proc.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

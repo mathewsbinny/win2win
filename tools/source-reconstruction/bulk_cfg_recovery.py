@@ -112,10 +112,27 @@ CALL_LOG_SIZE = 0x80000  # 131,072 u32 words
 OBJ_MUT_BASE_VA = 0x30400000
 OBJ_MUT_STRIDE = 0x400  # 1024 bytes per function
 OBJ_MUT_THIS_OFFSET = 0x100  # allows [-0x100 .. +0x2FC]
+OBJ_MUT_TAIL_PAD = 0x40000  # 256 KiB tail padding for large engine structs ([ecx + 0x300..0x3FFFF])
 
 AUX_MEM_VA = 0x30800000
 AUX_MEM_SIZE = 0x4000  # 16 KiB
 AUX_PTR_VA = AUX_MEM_VA + 0x100  # allows [-0x100 .. +0x3EFC]
+
+# Acyclic 2-level pointer-seeded pool (used on fallback for functions that dereference
+# pointer fields in `this`, `args`, or globals without a null check):
+#   obj_mut_ptr / aux_mem_ptr (fill 0x40 -> 0x40404040, 16-byte aligned)
+#     -> ptr_pool_l1 [0x40400000..0x40410000) (fill 0x60 -> 0x60606060, 16-byte aligned)
+#       -> ptr_pool_l2 [0x60600000..0x60610000) (fill 0x00 -> 0x00000000, terminates loops)
+OBJ_MUT_PTR_BASE_VA = 0x32000000
+AUX_MEM_PTR_VA = 0x33000000
+PTR_POOL_L1_VA = 0x40400000
+PTR_POOL_L1_SIZE = 0x10000
+PTR_POOL_L1_FILL = 0x40
+PTR_POOL_L1_PTR = 0x40404040
+PTR_POOL_L2_VA = 0x60600000
+PTR_POOL_L2_SIZE = 0x10000
+PTR_POOL_L2_FILL = 0x60
+PTR_POOL_L2_PTR = 0x60606060
 
 CALLEE_RET_BUF_VA = 0x51000000
 CALLEE_RET_BUF_SIZE = 0x40000  # 256 KiB scratch backing for callee return pointers (0x51000011 + idx*0x137)
@@ -340,6 +357,8 @@ class CFGFunction:
     has_local_frame: bool = False
     has_seh: bool = False
     has_self_recursion: bool = False
+    use_ptr_seed: bool = False
+    mutates_ptr_pool: bool = False
     family: str = "cfg_general"
     reject_reason: str = ""
 
@@ -3497,7 +3516,8 @@ def _coalesce_rdata_slices(view: PEImageView, rdata_vas: set[int]) -> list[tuple
 
 def _scenario_args_for_func(func: CFGFunction, sc_idx: int, func_idx: int = 0) -> list[int]:
     vals: list[int] = []
-    aux_base = AUX_MEM_VA + func_idx * OBJ_MUT_STRIDE + 0x40
+    aux_root = AUX_MEM_PTR_VA if func.use_ptr_seed else AUX_MEM_VA
+    aux_base = aux_root + func_idx * OBJ_MUT_STRIDE + 0x40
     for i in range(func.arg_count):
         if i in func.ptr_args:
             vals.append(aux_base + i * 0x60 + sc_idx * 0x10)
@@ -3527,12 +3547,19 @@ def _prevalidate_func_unicorn(
                 raw = view.read_bytes(lo, hi - lo)
                 if raw:
                     emu.install(lo, raw)
+            g_init = PTR_POOL_L1_PTR if func.use_ptr_seed else 0
             for gva in func.global_vas:
-                emu.write_u32(gva, 0)
+                emu.write_u32(gva, g_init)
             emu.install(CALL_LOG_IDX_VA, bytes(4))
             emu.install(CALL_LOG_VA, bytes(0x2000))
-            emu.install(OBJ_MUT_BASE_VA, bytes(OBJ_MUT_STRIDE))
+            obj_sz = OBJ_MUT_STRIDE + OBJ_MUT_TAIL_PAD
+            emu.install(OBJ_MUT_BASE_VA, bytes(obj_sz))
             emu.install(AUX_MEM_VA, bytes(AUX_MEM_SIZE))
+            if func.use_ptr_seed:
+                emu.install(OBJ_MUT_PTR_BASE_VA, bytes([PTR_POOL_L1_FILL]) * obj_sz)
+                emu.install(AUX_MEM_PTR_VA, bytes([PTR_POOL_L1_FILL]) * AUX_MEM_SIZE)
+                emu.install(PTR_POOL_L1_VA, bytes([PTR_POOL_L2_FILL]) * PTR_POOL_L1_SIZE)
+                emu.install(PTR_POOL_L2_VA, bytes(PTR_POOL_L2_SIZE))
             emu.install(STACK_FRAME_BASE_VA, bytes(STACK_FRAME_SIZE))
             emu.install(CALLEE_RET_BUF_VA, bytes(CALLEE_RET_BUF_SIZE))
             emu.install(IAT_RET_BUF_VA, bytes(IAT_RET_BUF_SIZE))
@@ -3573,7 +3600,8 @@ def _prevalidate_func_unicorn(
                 tramp_va += TRAMP_STRIDE
 
             args = tuple(_scenario_args_for_func(func, sc_idx))
-            this_va = OBJ_MUT_BASE_VA + OBJ_MUT_THIS_OFFSET
+            this_root = OBJ_MUT_PTR_BASE_VA if func.use_ptr_seed else OBJ_MUT_BASE_VA
+            this_va = this_root + OBJ_MUT_THIS_OFFSET
             emu.call(
                 func.va,
                 STACK_TOP_VA,
@@ -3588,6 +3616,10 @@ def _prevalidate_func_unicorn(
                 return False
             if emu.read_u32(CALL_LOG_IDX_VA) > 2048:
                 return False
+            if func.use_ptr_seed and not func.mutates_ptr_pool:
+                l1_now = emu.read_bytes(PTR_POOL_L1_VA, PTR_POOL_L1_SIZE)
+                if l1_now != bytes([PTR_POOL_L2_FILL]) * PTR_POOL_L1_SIZE:
+                    func.mutates_ptr_pool = True
         return True
     except Exception:
         return False
@@ -3706,13 +3738,20 @@ def emit_cfg_profile(
                 continue
 
             local_rdata = _coalesce_rdata_slices(view, func.rdata_reads)
-            if not _prevalidate_func_unicorn(pe, view, func, local_stdcalls, local_rdata):
-                if func.arg_count > 0:
+            orig_ptr_args = set(func.ptr_args)
+            preval_ok = _prevalidate_func_unicorn(pe, view, func, local_stdcalls, local_rdata)
+            if not preval_ok and func.arg_count > 0:
+                func.ptr_args = set(range(func.arg_count))
+                preval_ok = _prevalidate_func_unicorn(pe, view, func, local_stdcalls, local_rdata)
+            if not preval_ok:
+                func.ptr_args = set(orig_ptr_args)
+                func.use_ptr_seed = True
+                preval_ok = _prevalidate_func_unicorn(pe, view, func, local_stdcalls, local_rdata)
+                if not preval_ok and func.arg_count > 0:
                     func.ptr_args = set(range(func.arg_count))
-                    if not _prevalidate_func_unicorn(pe, view, func, local_stdcalls, local_rdata):
-                        continue
-                else:
-                    continue
+                    preval_ok = _prevalidate_func_unicorn(pe, view, func, local_stdcalls, local_rdata)
+            if not preval_ok:
+                continue
 
             callee_stdcall_map.update(local_stdcalls)
             selected_funcs.append(func)
@@ -3723,15 +3762,26 @@ def emit_cfg_profile(
     if not selected_funcs:
         raise RuntimeError(f"no Unicorn-validated CFG functions found starting at offset {offset}")
 
+    # Run functions that mutate shared ptr_pool_l1 last so they cannot poison earlier
+    # pointer-seeded readers in the combined shard execution.
+    selected_funcs.sort(key=lambda f: 1 if f.mutates_ptr_pool else 0)
+
     # Combined-shard Unicorn validation: drop any function that faults due to cross-call
     # global/register interaction in the combined scenario run.
     with pefile.PE(data=raw_pe, fast_load=True) as pe:
-        for _attempt in range(32):
+        while selected_funcs:
             all_dc = sorted({c for f in selected_funcs for c in f.direct_callees})
             all_ic = sorted({i for f in selected_funcs for i in f.iat_callees})
             all_gl = sorted({g for f in selected_funcs for g in f.global_vas})
+            any_ps = any(f.use_ptr_seed for f in selected_funcs)
+            ps_globals = (
+                {g for f in selected_funcs if f.use_ptr_seed for g in f.global_vas}
+                - {g for f in selected_funcs if not f.use_ptr_seed for g in f.global_vas}
+            )
             rd_sl = _coalesce_rdata_slices(view, {r for f in selected_funcs for r in f.rdata_reads})
             val_argc_map = _infer_callee_argc(selected_funcs, callee_stdcall_map)
+            val_obj_bytes = len(selected_funcs) * OBJ_MUT_STRIDE + OBJ_MUT_TAIL_PAD
+            val_aux_bytes = max(AUX_MEM_SIZE, (len(selected_funcs) + 4) * OBJ_MUT_STRIDE)
             bad_idx: int | None = None
             for sc_idx in range(3):
                 emu = X86Emulator()
@@ -3742,11 +3792,16 @@ def emit_cfg_profile(
                     if raw:
                         emu.install(lo, raw)
                 for gva in all_gl:
-                    emu.write_u32(gva, 0)
+                    emu.write_u32(gva, PTR_POOL_L1_PTR if gva in ps_globals else 0)
                 emu.install(CALL_LOG_IDX_VA, bytes(4))
                 emu.install(CALL_LOG_VA, bytes(CALL_LOG_SIZE))
-                emu.install(OBJ_MUT_BASE_VA, bytes(len(selected_funcs) * OBJ_MUT_STRIDE))
-                emu.install(AUX_MEM_VA, bytes(max(AUX_MEM_SIZE, (len(selected_funcs) + 4) * OBJ_MUT_STRIDE)))
+                emu.install(OBJ_MUT_BASE_VA, bytes(val_obj_bytes))
+                emu.install(AUX_MEM_VA, bytes(val_aux_bytes))
+                if any_ps:
+                    emu.install(OBJ_MUT_PTR_BASE_VA, bytes([PTR_POOL_L1_FILL]) * val_obj_bytes)
+                    emu.install(AUX_MEM_PTR_VA, bytes([PTR_POOL_L1_FILL]) * val_aux_bytes)
+                    emu.install(PTR_POOL_L1_VA, bytes([PTR_POOL_L2_FILL]) * PTR_POOL_L1_SIZE)
+                    emu.install(PTR_POOL_L2_VA, bytes(PTR_POOL_L2_SIZE))
                 emu.install(STACK_FRAME_BASE_VA, bytes(STACK_FRAME_SIZE))
                 emu.install(CALLEE_RET_BUF_VA, bytes(CALLEE_RET_BUF_SIZE))
                 emu.install(IAT_RET_BUF_VA, bytes(IAT_RET_BUF_SIZE))
@@ -3770,7 +3825,8 @@ def emit_cfg_profile(
                     emu.install(nt, _build_callee_trampoline(nt, u32(0x52000011 + i * 0x137), 0))
                     nt += TRAMP_STRIDE
                 for f_idx, f in enumerate(selected_funcs):
-                    this_va = OBJ_MUT_BASE_VA + f_idx * OBJ_MUT_STRIDE + OBJ_MUT_THIS_OFFSET
+                    this_root = OBJ_MUT_PTR_BASE_VA if f.use_ptr_seed else OBJ_MUT_BASE_VA
+                    this_va = this_root + f_idx * OBJ_MUT_STRIDE + OBJ_MUT_THIS_OFFSET
                     try:
                         emu.set_reg("eax", 0x13572468)
                         emu.call(
@@ -3910,8 +3966,13 @@ def emit_cfg_profile(
     (out_dir / f"{profile_name}.cpp").write_text(cpp_text, encoding="utf-8")
 
     # 2. Build profile.json & determine exact call_log length + mutated words via Unicorn
-    obj_mut_total_bytes = len(selected_funcs) * OBJ_MUT_STRIDE
+    obj_mut_total_bytes = len(selected_funcs) * OBJ_MUT_STRIDE + OBJ_MUT_TAIL_PAD
     aux_mem_total_bytes = max(AUX_MEM_SIZE, (len(selected_funcs) + 4) * OBJ_MUT_STRIDE)
+    any_ptr_seed = any(f.use_ptr_seed for f in selected_funcs)
+    ptr_seeded_globals = (
+        {g for f in selected_funcs if f.use_ptr_seed for g in f.global_vas}
+        - {g for f in selected_funcs if not f.use_ptr_seed for g in f.global_vas}
+    )
     regions: dict[str, Any] = {}
     for func in selected_funcs:
         rname = f"cfg_{func.family}_{func.va:08x}"
@@ -3926,7 +3987,11 @@ def emit_cfg_profile(
         data_regions[f"rdata_{i}"] = {"start": f"{lo:#010x}", "end": f"{hi:#010x}"}
 
     globals_dict: dict[str, Any] = {
-        f"g_{gva:08x}": {"va": f"{gva:#010x}", "width": 4, "initial": 0}
+        f"g_{gva:08x}": {
+            "va": f"{gva:#010x}",
+            "width": 4,
+            "initial": PTR_POOL_L1_PTR if gva in ptr_seeded_globals else 0,
+        }
         for gva in all_globals
     }
 
@@ -3940,6 +4005,11 @@ def emit_cfg_profile(
         "callee_ret_buf": {"va": f"{CALLEE_RET_BUF_VA:#010x}", "size": CALLEE_RET_BUF_SIZE, "fill": 0},
         "iat_ret_buf": {"va": f"{IAT_RET_BUF_VA:#010x}", "size": IAT_RET_BUF_SIZE, "fill": 0},
     }
+    if any_ptr_seed:
+        buffers_dict["obj_mut_ptr"] = {"va": f"{OBJ_MUT_PTR_BASE_VA:#010x}", "size": obj_mut_total_bytes, "fill": PTR_POOL_L1_FILL}
+        buffers_dict["aux_mem_ptr"] = {"va": f"{AUX_MEM_PTR_VA:#010x}", "size": aux_mem_total_bytes, "fill": PTR_POOL_L1_FILL}
+        buffers_dict["ptr_pool_l1"] = {"va": f"{PTR_POOL_L1_VA:#010x}", "size": PTR_POOL_L1_SIZE, "fill": PTR_POOL_L2_FILL}
+        buffers_dict["ptr_pool_l2"] = {"va": f"{PTR_POOL_L2_VA:#010x}", "size": PTR_POOL_L2_SIZE, "fill": 0}
     if any_has_seh:
         buffers_dict["fs_teb"] = {"va": "0x00000000", "size": 64, "fill": 0}
 
@@ -3971,7 +4041,8 @@ def emit_cfg_profile(
             mem_writes.append({"va": f"{iva:#010x}", "width": 4, "value": f"{t_va:#010x}"})
         calls: list[dict[str, Any]] = []
         for f_idx, func in enumerate(selected_funcs):
-            this_va = OBJ_MUT_BASE_VA + f_idx * OBJ_MUT_STRIDE + OBJ_MUT_THIS_OFFSET
+            this_root = OBJ_MUT_PTR_BASE_VA if func.use_ptr_seed else OBJ_MUT_BASE_VA
+            this_va = this_root + f_idx * OBJ_MUT_STRIDE + OBJ_MUT_THIS_OFFSET
             args = _scenario_args_for_func(func, sc_idx, f_idx)
             calls.append(
                 {
@@ -3993,6 +4064,7 @@ def emit_cfg_profile(
     # Probe max call_log_idx, modified obj_mut words, and which functions write eax on all scenarios
     max_call_log_words = 0
     touched_obj_offsets: set[int] = set()
+    touched_obj_ptr_offsets: set[int] = set()
     func_writes_eax: list[bool] = [True] * len(selected_funcs)
     with pefile.PE(data=raw_pe, fast_load=True) as pe:
         for sc in scenarios:
@@ -4004,9 +4076,10 @@ def emit_cfg_profile(
                 if raw:
                     emu.install(lo, raw)
             for gva in all_globals:
-                emu.write_u32(gva, 0)
+                emu.write_u32(gva, PTR_POOL_L1_PTR if gva in ptr_seeded_globals else 0)
             for bspec in buffers_dict.values():
-                emu.install(parse_int(bspec["va"]), bytes(parse_int(bspec["size"])))
+                fill_b = int(bspec.get("fill", 0)) & 0xFF
+                emu.install(parse_int(bspec["va"]), bytes([fill_b]) * parse_int(bspec["size"]))
             for sspec in stubs_dict.values():
                 emu.install(parse_int(sspec["address"]), bytes.fromhex(sspec["code_hex"]))
             for mw in sc["memory_writes"]:
@@ -4033,6 +4106,12 @@ def emit_cfg_profile(
             for off in range(0, obj_mut_total_bytes, 4):
                 if obj_bytes[off : off + 4] != b"\x00\x00\x00\x00":
                     touched_obj_offsets.add(off)
+            if any_ptr_seed:
+                ptr_fill_word = bytes([PTR_POOL_L1_FILL]) * 4
+                obj_ptr_bytes = emu.read_bytes(OBJ_MUT_PTR_BASE_VA, obj_mut_total_bytes)
+                for off in range(0, obj_mut_total_bytes, 4):
+                    if obj_ptr_bytes[off : off + 4] != ptr_fill_word:
+                        touched_obj_ptr_offsets.add(off)
 
     extract: list[dict[str, Any]] = []
     for i in range(len(selected_funcs)):
@@ -4044,6 +4123,9 @@ def emit_cfg_profile(
     sorted_obj_offs = sorted(touched_obj_offsets)
     for off in sorted_obj_offs:
         extract.append({"kind": "buffer_u32", "name": "obj_mut", "offset": off, "count": 1})
+    sorted_obj_ptr_offs = sorted(touched_obj_ptr_offsets)
+    for off in sorted_obj_ptr_offs:
+        extract.append({"kind": "buffer_u32", "name": "obj_mut_ptr", "offset": off, "count": 1})
     for gva in all_globals:
         extract.append({"kind": "global", "name": f"g_{gva:08x}"})
 
@@ -4080,7 +4162,10 @@ def emit_cfg_profile(
         iat_ret_map=iat_ret_map,
         max_call_log_words=max_call_log_words,
         sorted_obj_offs=sorted_obj_offs,
+        sorted_obj_ptr_offs=sorted_obj_ptr_offs,
+        ptr_seeded_globals=ptr_seeded_globals,
         has_seh=any_has_seh,
+        has_ptr_seed=any_ptr_seed,
     )
     (out_dir / "fixture_entry.cpp").write_text(fixture_cpp, encoding="utf-8")
 
@@ -4114,12 +4199,17 @@ def _emit_fixture_entry_cpp(
     iat_ret_map: dict[int, int],
     max_call_log_words: int,
     sorted_obj_offs: list[int],
+    sorted_obj_ptr_offs: list[int] | None = None,
+    ptr_seeded_globals: set[int] | None = None,
     has_seh: bool = False,
+    has_ptr_seed: bool = False,
 ) -> str:
-    obj_mut_total_bytes = len(selected_funcs) * OBJ_MUT_STRIDE
+    obj_mut_total_bytes = len(selected_funcs) * OBJ_MUT_STRIDE + OBJ_MUT_TAIL_PAD
     aux_mem_total_bytes = max(AUX_MEM_SIZE, (len(selected_funcs) + 4) * OBJ_MUT_STRIDE)
+    obj_ptr_offs = sorted_obj_ptr_offs or []
+    ps_globals = ptr_seeded_globals or set()
     ret_count = sum(1 for w in func_writes_eax if w)
-    record_len = ret_count + 1 + max_call_log_words + len(sorted_obj_offs) + len(all_globals)
+    record_len = ret_count + 1 + max_call_log_words + len(sorted_obj_offs) + len(obj_ptr_offs) + len(all_globals)
 
     ret_entries: list[tuple[int, int, int]] = sorted(
         [(cva, rval, callee_argc_map.get(cva, 0)) for cva, rval in callee_ret_map.items()]
@@ -4194,6 +4284,16 @@ def _emit_fixture_entry_cpp(
             f"    std::uint32_t call_log[{max(1, max_call_log_words + 16)}u];",
             f"    std::uint8_t obj_mut[{max(4, obj_mut_total_bytes)}u];",
             f"    std::uint8_t aux_mem[{aux_mem_total_bytes}u];",
+            *(
+                (
+                    f"    std::uint8_t obj_mut_ptr[{max(4, obj_mut_total_bytes)}u];",
+                    f"    std::uint8_t aux_mem_ptr[{aux_mem_total_bytes}u];",
+                    f"    std::uint8_t ptr_pool_l1[{PTR_POOL_L1_SIZE}u];",
+                    f"    std::uint8_t ptr_pool_l2[{PTR_POOL_L2_SIZE}u];",
+                )
+                if has_ptr_seed
+                else ()
+            ),
             f"    std::uint8_t stack_frame[{STACK_FRAME_SIZE}u];",
             f"    std::uint8_t callee_ret_buf[{CALLEE_RET_BUF_SIZE}u];",
             f"    std::uint8_t iat_ret_buf[{IAT_RET_BUF_SIZE}u];",
@@ -4256,6 +4356,24 @@ def _emit_fixture_entry_cpp(
             f"    if (addr >= {AUX_MEM_VA:#010x}u && addr < {AUX_MEM_VA + aux_mem_total_bytes:#010x}u) {{",
             f"        return g_state.aux_mem[addr - {AUX_MEM_VA:#010x}u];",
             "    }",
+            *(
+                (
+                    f"    if (addr >= {OBJ_MUT_PTR_BASE_VA:#010x}u && addr < {OBJ_MUT_PTR_BASE_VA + obj_mut_total_bytes:#010x}u) {{",
+                    f"        return g_state.obj_mut_ptr[addr - {OBJ_MUT_PTR_BASE_VA:#010x}u];",
+                    "    }",
+                    f"    if (addr >= {AUX_MEM_PTR_VA:#010x}u && addr < {AUX_MEM_PTR_VA + aux_mem_total_bytes:#010x}u) {{",
+                    f"        return g_state.aux_mem_ptr[addr - {AUX_MEM_PTR_VA:#010x}u];",
+                    "    }",
+                    f"    if (addr >= {PTR_POOL_L1_VA:#010x}u && addr < {PTR_POOL_L1_VA + PTR_POOL_L1_SIZE:#010x}u) {{",
+                    f"        return g_state.ptr_pool_l1[addr - {PTR_POOL_L1_VA:#010x}u];",
+                    "    }",
+                    f"    if (addr >= {PTR_POOL_L2_VA:#010x}u && addr < {PTR_POOL_L2_VA + PTR_POOL_L2_SIZE:#010x}u) {{",
+                    f"        return g_state.ptr_pool_l2[addr - {PTR_POOL_L2_VA:#010x}u];",
+                    "    }",
+                )
+                if has_ptr_seed
+                else ()
+            ),
             f"    if (addr >= {CALLEE_RET_BUF_VA:#010x}u && addr < {CALLEE_RET_BUF_VA + CALLEE_RET_BUF_SIZE:#010x}u) {{",
             f"        return g_state.callee_ret_buf[addr - {CALLEE_RET_BUF_VA:#010x}u];",
             "    }",
@@ -4309,6 +4427,32 @@ def _emit_fixture_entry_cpp(
             f"        std::memcpy(&v, &g_state.aux_mem[addr - {AUX_MEM_VA:#010x}u], 4u);",
             "        return v;",
             "    }",
+            *(
+                (
+                    f"    if (addr >= {OBJ_MUT_PTR_BASE_VA:#010x}u && addr <= {OBJ_MUT_PTR_BASE_VA + obj_mut_total_bytes - 4:#010x}u) {{",
+                    "        std::uint32_t v = 0u;",
+                    f"        std::memcpy(&v, &g_state.obj_mut_ptr[addr - {OBJ_MUT_PTR_BASE_VA:#010x}u], 4u);",
+                    "        return v;",
+                    "    }",
+                    f"    if (addr >= {AUX_MEM_PTR_VA:#010x}u && addr <= {AUX_MEM_PTR_VA + aux_mem_total_bytes - 4:#010x}u) {{",
+                    "        std::uint32_t v = 0u;",
+                    f"        std::memcpy(&v, &g_state.aux_mem_ptr[addr - {AUX_MEM_PTR_VA:#010x}u], 4u);",
+                    "        return v;",
+                    "    }",
+                    f"    if (addr >= {PTR_POOL_L1_VA:#010x}u && addr <= {PTR_POOL_L1_VA + PTR_POOL_L1_SIZE - 4:#010x}u) {{",
+                    "        std::uint32_t v = 0u;",
+                    f"        std::memcpy(&v, &g_state.ptr_pool_l1[addr - {PTR_POOL_L1_VA:#010x}u], 4u);",
+                    "        return v;",
+                    "    }",
+                    f"    if (addr >= {PTR_POOL_L2_VA:#010x}u && addr <= {PTR_POOL_L2_VA + PTR_POOL_L2_SIZE - 4:#010x}u) {{",
+                    "        std::uint32_t v = 0u;",
+                    f"        std::memcpy(&v, &g_state.ptr_pool_l2[addr - {PTR_POOL_L2_VA:#010x}u], 4u);",
+                    "        return v;",
+                    "    }",
+                )
+                if has_ptr_seed
+                else ()
+            ),
             f"    if (addr >= {CALLEE_RET_BUF_VA:#010x}u && addr <= {CALLEE_RET_BUF_VA + CALLEE_RET_BUF_SIZE - 4:#010x}u) {{",
             "        std::uint32_t v = 0u;",
             f"        std::memcpy(&v, &g_state.callee_ret_buf[addr - {CALLEE_RET_BUF_VA:#010x}u], 4u);",
@@ -4349,6 +4493,28 @@ def _emit_fixture_entry_cpp(
             f"        g_state.aux_mem[addr - {AUX_MEM_VA:#010x}u] = val;",
             "        return;",
             "    }",
+            *(
+                (
+                    f"    if (addr >= {OBJ_MUT_PTR_BASE_VA:#010x}u && addr < {OBJ_MUT_PTR_BASE_VA + obj_mut_total_bytes:#010x}u) {{",
+                    f"        g_state.obj_mut_ptr[addr - {OBJ_MUT_PTR_BASE_VA:#010x}u] = val;",
+                    "        return;",
+                    "    }",
+                    f"    if (addr >= {AUX_MEM_PTR_VA:#010x}u && addr < {AUX_MEM_PTR_VA + aux_mem_total_bytes:#010x}u) {{",
+                    f"        g_state.aux_mem_ptr[addr - {AUX_MEM_PTR_VA:#010x}u] = val;",
+                    "        return;",
+                    "    }",
+                    f"    if (addr >= {PTR_POOL_L1_VA:#010x}u && addr < {PTR_POOL_L1_VA + PTR_POOL_L1_SIZE:#010x}u) {{",
+                    f"        g_state.ptr_pool_l1[addr - {PTR_POOL_L1_VA:#010x}u] = val;",
+                    "        return;",
+                    "    }",
+                    f"    if (addr >= {PTR_POOL_L2_VA:#010x}u && addr < {PTR_POOL_L2_VA + PTR_POOL_L2_SIZE:#010x}u) {{",
+                    f"        g_state.ptr_pool_l2[addr - {PTR_POOL_L2_VA:#010x}u] = val;",
+                    "        return;",
+                    "    }",
+                )
+                if has_ptr_seed
+                else ()
+            ),
             f"    if (addr >= {CALLEE_RET_BUF_VA:#010x}u && addr < {CALLEE_RET_BUF_VA + CALLEE_RET_BUF_SIZE:#010x}u) {{",
             f"        g_state.callee_ret_buf[addr - {CALLEE_RET_BUF_VA:#010x}u] = val;",
             "        return;",
@@ -4394,6 +4560,28 @@ def _emit_fixture_entry_cpp(
             f"        std::memcpy(&g_state.aux_mem[addr - {AUX_MEM_VA:#010x}u], &val, 4u);",
             "        return;",
             "    }",
+            *(
+                (
+                    f"    if (addr >= {OBJ_MUT_PTR_BASE_VA:#010x}u && addr <= {OBJ_MUT_PTR_BASE_VA + obj_mut_total_bytes - 4:#010x}u) {{",
+                    f"        std::memcpy(&g_state.obj_mut_ptr[addr - {OBJ_MUT_PTR_BASE_VA:#010x}u], &val, 4u);",
+                    "        return;",
+                    "    }",
+                    f"    if (addr >= {AUX_MEM_PTR_VA:#010x}u && addr <= {AUX_MEM_PTR_VA + aux_mem_total_bytes - 4:#010x}u) {{",
+                    f"        std::memcpy(&g_state.aux_mem_ptr[addr - {AUX_MEM_PTR_VA:#010x}u], &val, 4u);",
+                    "        return;",
+                    "    }",
+                    f"    if (addr >= {PTR_POOL_L1_VA:#010x}u && addr <= {PTR_POOL_L1_VA + PTR_POOL_L1_SIZE - 4:#010x}u) {{",
+                    f"        std::memcpy(&g_state.ptr_pool_l1[addr - {PTR_POOL_L1_VA:#010x}u], &val, 4u);",
+                    "        return;",
+                    "    }",
+                    f"    if (addr >= {PTR_POOL_L2_VA:#010x}u && addr <= {PTR_POOL_L2_VA + PTR_POOL_L2_SIZE - 4:#010x}u) {{",
+                    f"        std::memcpy(&g_state.ptr_pool_l2[addr - {PTR_POOL_L2_VA:#010x}u], &val, 4u);",
+                    "        return;",
+                    "    }",
+                )
+                if has_ptr_seed
+                else ()
+            ),
             f"    if (addr >= {CALLEE_RET_BUF_VA:#010x}u && addr <= {CALLEE_RET_BUF_VA + CALLEE_RET_BUF_SIZE - 4:#010x}u) {{",
             f"        std::memcpy(&g_state.callee_ret_buf[addr - {CALLEE_RET_BUF_VA:#010x}u], &val, 4u);",
             "        return;",
@@ -4435,15 +4623,44 @@ def _emit_fixture_entry_cpp(
             "    volatile std::uint8_t* p = static_cast<volatile std::uint8_t*>(dst);",
             "    for (std::size_t i = 0u; i < n; ++i) p[i] = 0u;",
             "}",
+            *(
+                (
+                    "",
+                    "void fill_mem(void* dst, std::uint8_t val, std::size_t n) {",
+                    "    volatile std::uint8_t* p = static_cast<volatile std::uint8_t*>(dst);",
+                    "    for (std::size_t i = 0u; i < n; ++i) p[i] = val;",
+                    "}",
+                )
+                if has_ptr_seed
+                else ()
+            ),
             "",
             "void run_scenario(HANDLE out, int sc) {",
+            "    (void)sc;",
             "    zero_mem(&g_state, sizeof(g_state));",
+            *(
+                (
+                    f"    fill_mem(g_state.obj_mut_ptr, {PTR_POOL_L1_FILL:#04x}u, sizeof(g_state.obj_mut_ptr));",
+                    f"    fill_mem(g_state.aux_mem_ptr, {PTR_POOL_L1_FILL:#04x}u, sizeof(g_state.aux_mem_ptr));",
+                    f"    fill_mem(g_state.ptr_pool_l1, {PTR_POOL_L2_FILL:#04x}u, sizeof(g_state.ptr_pool_l1));",
+                )
+                if has_ptr_seed
+                else ()
+            ),
+            *(
+                tuple(
+                    f"    g_state.globals[{g_idx}u] = {PTR_POOL_L1_PTR:#010x}u;"
+                    for g_idx, gva in enumerate(all_globals)
+                    if gva in ps_globals
+                )
+            ),
             "    std::size_t out_idx = 0u;",
         ]
     )
 
     for f_idx, (func, fn_name, writes_eax) in enumerate(zip(selected_funcs, fn_names, func_writes_eax)):
-        this_va = OBJ_MUT_BASE_VA + f_idx * OBJ_MUT_STRIDE + OBJ_MUT_THIS_OFFSET
+        this_root = OBJ_MUT_PTR_BASE_VA if func.use_ptr_seed else OBJ_MUT_BASE_VA
+        this_va = this_root + f_idx * OBJ_MUT_STRIDE + OBJ_MUT_THIS_OFFSET
         arg_exprs = [f"{this_va:#010x}u"]
         sc0_args = _scenario_args_for_func(func, 0, f_idx)
         sc1_args = _scenario_args_for_func(func, 1, f_idx)
@@ -4464,6 +4681,8 @@ def _emit_fixture_entry_cpp(
         lines.append(f"    for (std::size_t i = 0u; i < {max_call_log_words}u; ++i) g_record[out_idx++] = g_state.call_log[i];")
     for off in sorted_obj_offs:
         lines.append(f"    {{ std::uint32_t v_ = 0u; std::memcpy(&v_, &g_state.obj_mut[{off}u], 4u); g_record[out_idx++] = v_; }}")
+    for off in obj_ptr_offs:
+        lines.append(f"    {{ std::uint32_t v_ = 0u; std::memcpy(&v_, &g_state.obj_mut_ptr[{off}u], 4u); g_record[out_idx++] = v_; }}")
     for g_idx in range(len(all_globals)):
         lines.append(f"    g_record[out_idx++] = g_state.globals[{g_idx}u];")
 

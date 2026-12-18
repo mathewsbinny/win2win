@@ -623,6 +623,59 @@ int main() {
             self.assertIn("IatBridgeKind::kMemmove", decls)
             self.assertIn("IatBridgeKind::kTlsGetValue", decls)
 
+    def test_iat_pe_multihop_and_reg_indirect_thunks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = _build_synthetic_pe32_with_imports(tmp_path / "synth_multihop.exe")
+            raw = bytearray(pe_path.read_bytes())
+
+            # .text starts at file offset 0x200 (VA 0x00401000).
+            # Existing FF 25 thunks:
+            #   0x00401000 -> MSVCR80.dll!memmove (IAT 0x00402050)
+            #   0x00401006 -> MSVCR80.dll!memset  (IAT 0x00402054)
+            #   0x0040100C -> KERNEL32.dll!TlsGetValue (IAT 0x00402070)
+            # Add synthetic thunks in .text:
+            # 1) 0x00401020: E9 rel32 -> 0x00401000 (1-hop ILT thunk to memmove)
+            raw[0x220] = 0xE9
+            struct.pack_into("<i", raw, 0x221, 0x00401000 - (0x00401020 + 5))
+            # 2) 0x00401030: E9 rel32 -> 0x00401020 (2-hop chain to memmove)
+            raw[0x230] = 0xE9
+            struct.pack_into("<i", raw, 0x231, 0x00401020 - (0x00401030 + 5))
+            # 3) 0x00401040 (16-byte aligned): EB rel8 -> 0x00401006 (short jmp to memset)
+            raw[0x240] = 0xEB
+            struct.pack_into("<b", raw, 0x241, 0x00401006 - (0x00401040 + 2))
+            # 4) 0x00401050: A1 <0x00402070> FF E0 (mov eax, [TlsGetValue]; jmp eax)
+            raw[0x250] = 0xA1
+            struct.pack_into("<I", raw, 0x251, 0x00402070)
+            raw[0x255:0x257] = b"\xff\xe0"
+            # 5) 0x00401060: 8B 0D <0x00402074> FF E1 (mov ecx, [GetCurrentProcessId]; jmp ecx)
+            raw[0x260:0x262] = b"\x8b\x0d"
+            struct.pack_into("<I", raw, 0x262, 0x00402074)
+            raw[0x266:0x268] = b"\xff\xe1"
+
+            pe_path.write_bytes(bytes(raw))
+
+            iat_map = dcl.parse_pe32_iat_map(pe_path)
+            self.assertIn(0x00401020, iat_map)
+            self.assertEqual(iat_map[0x00401020].qualified_name, "MSVCR80.dll!memmove")
+            self.assertTrue(iat_map[0x00401020].is_thunk)
+
+            self.assertIn(0x00401030, iat_map)
+            self.assertEqual(iat_map[0x00401030].qualified_name, "MSVCR80.dll!memmove")
+            self.assertTrue(iat_map[0x00401030].is_thunk)
+
+            self.assertIn(0x00401040, iat_map)
+            self.assertEqual(iat_map[0x00401040].qualified_name, "MSVCR80.dll!memset")
+            self.assertTrue(iat_map[0x00401040].is_thunk)
+
+            self.assertIn(0x00401050, iat_map)
+            self.assertEqual(iat_map[0x00401050].qualified_name, "KERNEL32.dll!TlsGetValue")
+            self.assertTrue(iat_map[0x00401050].is_thunk)
+
+            self.assertIn(0x00401060, iat_map)
+            self.assertEqual(iat_map[0x00401060].qualified_name, "KERNEL32.dll!GetCurrentProcessId")
+            self.assertTrue(iat_map[0x00401060].is_thunk)
+
 
 if __name__ == "__main__":
     unittest.main()
