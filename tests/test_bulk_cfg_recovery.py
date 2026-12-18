@@ -700,10 +700,18 @@ class TestBulkCfgRecovery(unittest.TestCase):
             md = Cs(CS_ARCH_X86, CS_MODE_32)
             md.detail = True
 
-            # Default raised caps: 64 KB / 16384 insns / 4096 blocks
-            self.assertEqual(bulk_cfg_recovery.MAX_FUNC_BYTES, 65536)
-            self.assertEqual(bulk_cfg_recovery.MAX_FUNC_INSNS, 16384)
-            self.assertEqual(bulk_cfg_recovery.MAX_FUNC_BLOCKS, 4096)
+            # Default raised Wave 42A caps: 1 MiB / 262144 insns / 65536 blocks / 64 KiB stack / 32 args
+            self.assertEqual(bulk_cfg_recovery.MAX_FUNC_BYTES, 1048576)
+            self.assertEqual(bulk_cfg_recovery.MAX_FUNC_INSNS, 262144)
+            self.assertEqual(bulk_cfg_recovery.MAX_FUNC_BLOCKS, 65536)
+            self.assertEqual(bulk_cfg_recovery.STACK_FRAME_SIZE, 0x10000)
+            self.assertEqual(bulk_cfg_recovery.STACK_FRAME_BASE_VA, 0x30FF4000)
+            self.assertEqual(bulk_cfg_recovery.STACK_TOP_VA, 0x31003F00)
+            self.assertEqual(bulk_cfg_recovery.STACK_FRAME_BASE_VA + bulk_cfg_recovery.STACK_FRAME_SIZE, 0x31004000)
+            self.assertEqual(bulk_cfg_recovery.MAX_EMU_INSNS, 262144)
+            self.assertEqual(bulk_cfg_recovery.MAX_STEP_BUDGET, 65536)
+            self.assertEqual(bulk_cfg_recovery.MAX_FUNC_ARGS, 32)
+            self.assertEqual(bulk_cfg_recovery.MAX_STRUCTURED_NESTING, 56)
 
             # Rejects under legacy caps
             f_old_bytes = bulk_cfg_recovery.build_cfg_function(view, giant_va, md, max_func_bytes=2048)

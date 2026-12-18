@@ -15,7 +15,13 @@ for p in (str(TOOLS), str(ROOT / "tests")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from cluster_templates import SCHEMA, cluster_pe_templates
+from cluster_templates import (
+    SCHEMA,
+    _normalize_insn_from_detail,
+    _normalize_insn_from_lite,
+    cluster_pe_templates,
+    extract_and_normalize_function,
+)
 from reconstruction_contracts import make_pe
 
 
@@ -325,6 +331,55 @@ class TestClusterTemplates(unittest.TestCase):
             self.assertEqual(data["max_size"], 100)
             self.assertEqual(data["unique_clusters_count"], 1)
             self.assertEqual(data["top_clusters"][0]["instance_count"], 3)
+
+    def test_disasm_lite_fast_path_matches_detail_normalization_and_chunk_boundary(self) -> None:
+        """Verify disasm_lite() normalization matches Capstone detail=True across all norm_levels,
+        including SIB addressing, implicit-operand instructions (fxch/shl), and >128B blocks."""
+        from capstone import CS_ARCH_X86, CS_MODE_32, Cs
+
+        text_va = 0x00401000
+        # Build a single basic block > 160 bytes covering SIB, disp, abs mem, xmm, fxch st(1), shl eax,1
+        code = bytearray()
+        code.extend(b"\x55\x8b\xec")                  # push ebp; mov ebp, esp
+        code.extend(b"\x8b\x44\x88\x10")              # mov eax, [eax + ecx*4 + 0x10]
+        code.extend(b"\x8b\x54\x24\x08")              # mov edx, [esp + 8]
+        code.extend(b"\x8b\x4d\xfc")                  # mov ecx, [ebp - 4]
+        code.extend(b"\xa1\x78\x56\x34\x12")          # mov eax, [0x12345678]
+        code.extend(b"\x0f\x57\xc0")                  # xorps xmm0, xmm0
+        code.extend(b"\xd9\xc9")                      # fxch st(1) (implicit st(0))
+        code.extend(b"\xd1\xe0")                      # shl eax, 1 (implicit 1)
+        # Pad >128 bytes with 3-byte instructions to straddle the 128-byte chunk boundary
+        for i in range(45):
+            code.extend(struct.pack("<BBb", 0x83, 0xC0, i & 0x7F))  # add eax, imm8
+        code.extend(b"\x5d\xc3")                      # pop ebp; ret
+
+        md_det = Cs(CS_ARCH_X86, CS_MODE_32)
+        md_det.detail = True
+        md_lite = Cs(CS_ARCH_X86, CS_MODE_32)
+
+        det_insns = list(md_det.disasm(bytes(code), text_va))
+        self.assertGreater(len(code), 150)
+        addr_to_idx = {ins.address: idx for idx, ins in enumerate(det_insns)}
+
+        for level in ("role", "exact", "coarse"):
+            res = extract_and_normalize_function(
+                md_det, text_va, bytes(code), text_va, min_insns=6, norm_level=level, md_lite=md_lite
+            )
+            self.assertIsNotNone(res)
+            assert res is not None
+            _shash, insn_count, byte_size, got_lines = res
+            self.assertEqual(insn_count, len(det_insns))
+            self.assertEqual(byte_size, len(code))
+
+            expected_lines = [
+                _normalize_insn_from_detail(md_det, ins, idx, addr_to_idx, level)
+                for idx, ins in enumerate(det_insns)
+            ]
+            self.assertEqual(got_lines, expected_lines, msg=f"mismatch at norm_level={level}")
+
+            # Confirm implicit-operand instructions return None from fast-path and fall back cleanly
+            self.assertIsNone(_normalize_insn_from_lite("fxch", "st(1)", 0, addr_to_idx, level))
+            self.assertIsNone(_normalize_insn_from_lite("shl", "eax", 0, addr_to_idx, level))
 
 
 if __name__ == "__main__":

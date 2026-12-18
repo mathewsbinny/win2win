@@ -91,17 +91,17 @@ CENSUS_SCHEMA = "win2win.cfg-census.v1"
 PROFILE_SCHEMA = "win2win.reconstruction-profile.v1"
 
 # Limits for O(N) CFG lifting
-MAX_FUNC_BYTES = 65536
-MAX_FUNC_INSNS = 16384
-MAX_FUNC_BLOCKS = 4096
-MAX_FUNC_ARGS = 8
-MAX_STEP_BUDGET = 4096
-MAX_EMU_INSNS = 65536
-MAX_STRUCTURED_NESTING = 48
+MAX_FUNC_BYTES = 1048576
+MAX_FUNC_INSNS = 262144
+MAX_FUNC_BLOCKS = 65536
+MAX_FUNC_ARGS = 32
+MAX_STEP_BUDGET = 65536
+MAX_EMU_INSNS = 262144
+MAX_STRUCTURED_NESTING = 56
 
 # Virtual memory layout shared identically between Unicorn (`profile.json`) and C++ (`fixture_entry.cpp`)
-STACK_FRAME_BASE_VA = 0x31000000
-STACK_FRAME_SIZE = 0x4000
+STACK_FRAME_BASE_VA = 0x30FF4000
+STACK_FRAME_SIZE = 0x10000
 STACK_TOP_VA = 0x31003F00
 RETURN_SENTINEL_VA = 0x20001000
 
@@ -116,6 +116,11 @@ OBJ_MUT_THIS_OFFSET = 0x100  # allows [-0x100 .. +0x2FC]
 AUX_MEM_VA = 0x30800000
 AUX_MEM_SIZE = 0x4000  # 16 KiB
 AUX_PTR_VA = AUX_MEM_VA + 0x100  # allows [-0x100 .. +0x3EFC]
+
+CALLEE_RET_BUF_VA = 0x51000000
+CALLEE_RET_BUF_SIZE = 0x40000  # 256 KiB scratch backing for callee return pointers (0x51000011 + idx*0x137)
+IAT_RET_BUF_VA = 0x52000000
+IAT_RET_BUF_SIZE = 0x10000  # 64 KiB scratch backing for IAT return pointers (0x52000011 + idx*0x137)
 
 TRAMP_BASE_VA = 0x20010000
 TRAMP_STRIDE = 0x60
@@ -741,13 +746,13 @@ def _try_extract_switch_table(
     idx_reg = REG32_MAP[mem["index"]]
 
     # Try to find upper bound from a preceding `cmp idx_reg, N` in recent instructions
-    max_cases = 256
+    max_cases = 4096
     for prev in reversed(block_insns[-8:]):
         if prev.mnemonic == "cmp" and len(prev.operands) == 2:
             o0, o1 = prev.operands
             if o0["type"] == X86_OP_REG and REG32_MAP.get(o0["reg"]) == idx_reg and o1["type"] == X86_OP_IMM:
                 bound = int(o1["imm"])
-                if 1 <= bound <= 255:
+                if 1 <= bound <= 4095:
                     max_cases = bound + 1
                     break
 
@@ -3529,6 +3534,8 @@ def _prevalidate_func_unicorn(
             emu.install(OBJ_MUT_BASE_VA, bytes(OBJ_MUT_STRIDE))
             emu.install(AUX_MEM_VA, bytes(AUX_MEM_SIZE))
             emu.install(STACK_FRAME_BASE_VA, bytes(STACK_FRAME_SIZE))
+            emu.install(CALLEE_RET_BUF_VA, bytes(CALLEE_RET_BUF_SIZE))
+            emu.install(IAT_RET_BUF_VA, bytes(IAT_RET_BUF_SIZE))
             if func.has_seh:
                 emu.install(0, bytes(64))
 
@@ -3739,8 +3746,10 @@ def emit_cfg_profile(
                 emu.install(CALL_LOG_IDX_VA, bytes(4))
                 emu.install(CALL_LOG_VA, bytes(CALL_LOG_SIZE))
                 emu.install(OBJ_MUT_BASE_VA, bytes(len(selected_funcs) * OBJ_MUT_STRIDE))
-                emu.install(AUX_MEM_VA, bytes(max(AUX_MEM_SIZE, len(selected_funcs) * OBJ_MUT_STRIDE)))
+                emu.install(AUX_MEM_VA, bytes(max(AUX_MEM_SIZE, (len(selected_funcs) + 4) * OBJ_MUT_STRIDE)))
                 emu.install(STACK_FRAME_BASE_VA, bytes(STACK_FRAME_SIZE))
+                emu.install(CALLEE_RET_BUF_VA, bytes(CALLEE_RET_BUF_SIZE))
+                emu.install(IAT_RET_BUF_VA, bytes(IAT_RET_BUF_SIZE))
                 if any(f.has_seh for f in selected_funcs):
                     emu.install(0, bytes(64))
                 nt = TRAMP_BASE_VA
@@ -3902,7 +3911,7 @@ def emit_cfg_profile(
 
     # 2. Build profile.json & determine exact call_log length + mutated words via Unicorn
     obj_mut_total_bytes = len(selected_funcs) * OBJ_MUT_STRIDE
-    aux_mem_total_bytes = max(AUX_MEM_SIZE, len(selected_funcs) * OBJ_MUT_STRIDE)
+    aux_mem_total_bytes = max(AUX_MEM_SIZE, (len(selected_funcs) + 4) * OBJ_MUT_STRIDE)
     regions: dict[str, Any] = {}
     for func in selected_funcs:
         rname = f"cfg_{func.family}_{func.va:08x}"
@@ -3928,6 +3937,8 @@ def emit_cfg_profile(
         "obj_mut": {"va": f"{OBJ_MUT_BASE_VA:#010x}", "size": obj_mut_total_bytes, "fill": 0},
         "aux_mem": {"va": f"{AUX_MEM_VA:#010x}", "size": aux_mem_total_bytes, "fill": 0},
         "stack_frame": {"va": f"{STACK_FRAME_BASE_VA:#010x}", "size": STACK_FRAME_SIZE, "fill": 0},
+        "callee_ret_buf": {"va": f"{CALLEE_RET_BUF_VA:#010x}", "size": CALLEE_RET_BUF_SIZE, "fill": 0},
+        "iat_ret_buf": {"va": f"{IAT_RET_BUF_VA:#010x}", "size": IAT_RET_BUF_SIZE, "fill": 0},
     }
     if any_has_seh:
         buffers_dict["fs_teb"] = {"va": "0x00000000", "size": 64, "fill": 0}
@@ -4106,7 +4117,7 @@ def _emit_fixture_entry_cpp(
     has_seh: bool = False,
 ) -> str:
     obj_mut_total_bytes = len(selected_funcs) * OBJ_MUT_STRIDE
-    aux_mem_total_bytes = max(AUX_MEM_SIZE, len(selected_funcs) * OBJ_MUT_STRIDE)
+    aux_mem_total_bytes = max(AUX_MEM_SIZE, (len(selected_funcs) + 4) * OBJ_MUT_STRIDE)
     ret_count = sum(1 for w in func_writes_eax if w)
     record_len = ret_count + 1 + max_call_log_words + len(sorted_obj_offs) + len(all_globals)
 
@@ -4184,6 +4195,8 @@ def _emit_fixture_entry_cpp(
             f"    std::uint8_t obj_mut[{max(4, obj_mut_total_bytes)}u];",
             f"    std::uint8_t aux_mem[{aux_mem_total_bytes}u];",
             f"    std::uint8_t stack_frame[{STACK_FRAME_SIZE}u];",
+            f"    std::uint8_t callee_ret_buf[{CALLEE_RET_BUF_SIZE}u];",
+            f"    std::uint8_t iat_ret_buf[{IAT_RET_BUF_SIZE}u];",
             *(("    std::uint8_t fs_teb[64u];",) if has_seh else ()),
             f"    std::uint32_t globals[{max(1, len(all_globals))}u];",
             "};",
@@ -4243,6 +4256,12 @@ def _emit_fixture_entry_cpp(
             f"    if (addr >= {AUX_MEM_VA:#010x}u && addr < {AUX_MEM_VA + aux_mem_total_bytes:#010x}u) {{",
             f"        return g_state.aux_mem[addr - {AUX_MEM_VA:#010x}u];",
             "    }",
+            f"    if (addr >= {CALLEE_RET_BUF_VA:#010x}u && addr < {CALLEE_RET_BUF_VA + CALLEE_RET_BUF_SIZE:#010x}u) {{",
+            f"        return g_state.callee_ret_buf[addr - {CALLEE_RET_BUF_VA:#010x}u];",
+            "    }",
+            f"    if (addr >= {IAT_RET_BUF_VA:#010x}u && addr < {IAT_RET_BUF_VA + IAT_RET_BUF_SIZE:#010x}u) {{",
+            f"        return g_state.iat_ret_buf[addr - {IAT_RET_BUF_VA:#010x}u];",
+            "    }",
             f"    for (std::size_t i = 0u; i < {len(rdata_slices)}u; ++i) {{",
             "        if (addr >= kRdataSlices[i].va && addr < kRdataSlices[i].va + kRdataSlices[i].size) {",
             "            return kRdataSlices[i].data[addr - kRdataSlices[i].va];",
@@ -4290,6 +4309,16 @@ def _emit_fixture_entry_cpp(
             f"        std::memcpy(&v, &g_state.aux_mem[addr - {AUX_MEM_VA:#010x}u], 4u);",
             "        return v;",
             "    }",
+            f"    if (addr >= {CALLEE_RET_BUF_VA:#010x}u && addr <= {CALLEE_RET_BUF_VA + CALLEE_RET_BUF_SIZE - 4:#010x}u) {{",
+            "        std::uint32_t v = 0u;",
+            f"        std::memcpy(&v, &g_state.callee_ret_buf[addr - {CALLEE_RET_BUF_VA:#010x}u], 4u);",
+            "        return v;",
+            "    }",
+            f"    if (addr >= {IAT_RET_BUF_VA:#010x}u && addr <= {IAT_RET_BUF_VA + IAT_RET_BUF_SIZE - 4:#010x}u) {{",
+            "        std::uint32_t v = 0u;",
+            f"        std::memcpy(&v, &g_state.iat_ret_buf[addr - {IAT_RET_BUF_VA:#010x}u], 4u);",
+            "        return v;",
+            "    }",
             "    std::uint32_t b0 = cb_read_u8(addr);",
             "    std::uint32_t b1 = cb_read_u8(addr + 1u);",
             "    std::uint32_t b2 = cb_read_u8(addr + 2u);",
@@ -4318,6 +4347,14 @@ def _emit_fixture_entry_cpp(
             "    }",
             f"    if (addr >= {AUX_MEM_VA:#010x}u && addr < {AUX_MEM_VA + aux_mem_total_bytes:#010x}u) {{",
             f"        g_state.aux_mem[addr - {AUX_MEM_VA:#010x}u] = val;",
+            "        return;",
+            "    }",
+            f"    if (addr >= {CALLEE_RET_BUF_VA:#010x}u && addr < {CALLEE_RET_BUF_VA + CALLEE_RET_BUF_SIZE:#010x}u) {{",
+            f"        g_state.callee_ret_buf[addr - {CALLEE_RET_BUF_VA:#010x}u] = val;",
+            "        return;",
+            "    }",
+            f"    if (addr >= {IAT_RET_BUF_VA:#010x}u && addr < {IAT_RET_BUF_VA + IAT_RET_BUF_SIZE:#010x}u) {{",
+            f"        g_state.iat_ret_buf[addr - {IAT_RET_BUF_VA:#010x}u] = val;",
             "        return;",
             "    }",
             "    for (std::size_t i = 0u; i < kGlobalCount; ++i) {",
@@ -4355,6 +4392,14 @@ def _emit_fixture_entry_cpp(
             "    }",
             f"    if (addr >= {AUX_MEM_VA:#010x}u && addr <= {AUX_MEM_VA + aux_mem_total_bytes - 4:#010x}u) {{",
             f"        std::memcpy(&g_state.aux_mem[addr - {AUX_MEM_VA:#010x}u], &val, 4u);",
+            "        return;",
+            "    }",
+            f"    if (addr >= {CALLEE_RET_BUF_VA:#010x}u && addr <= {CALLEE_RET_BUF_VA + CALLEE_RET_BUF_SIZE - 4:#010x}u) {{",
+            f"        std::memcpy(&g_state.callee_ret_buf[addr - {CALLEE_RET_BUF_VA:#010x}u], &val, 4u);",
+            "        return;",
+            "    }",
+            f"    if (addr >= {IAT_RET_BUF_VA:#010x}u && addr <= {IAT_RET_BUF_VA + IAT_RET_BUF_SIZE - 4:#010x}u) {{",
+            f"        std::memcpy(&g_state.iat_ret_buf[addr - {IAT_RET_BUF_VA:#010x}u], &val, 4u);",
             "        return;",
             "    }",
             "    cb_write_u8(addr, static_cast<std::uint8_t>(val & 0xFFu));",

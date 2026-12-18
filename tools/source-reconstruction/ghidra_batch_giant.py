@@ -1,4 +1,4 @@
-"""Headless Ghidra 12.1.4 Batch Bridge for giant (>500B-10KB) Win32 functions.
+"""Headless Ghidra 12.1.4 Batch Bridge for giant (>=500B, up to 1 MiB) Win32 functions.
 
 Implements a 3-stage pipeline to bridge the remaining unrecovered tail of large
 Win32 PE32 functions cleanly into Win2Win `win2win.reconstruction-profile.v1`
@@ -7,21 +7,24 @@ profiles:
   1. `--select-giants`: Scans a PE32 binary (excluding all existing
      `tools/source-reconstruction/profiles/*/profile.json` region VAs and
      optional `--exclude-vas-json`), ranks the largest unrecovered functions
-     (`500 <= size <= 10240` by default) by call in-degree, size, and
+     (`500 <= size <= 1048576` by default) by call in-degree, size, and
      leaf/bounded-call friendliness, and writes a `win2win.ghidra-batch-manifest.v1`
      manifest JSON.
 
   2. `--run-ghidra`: Invokes Ghidra `analyzeHeadless` ONCE per batch via
      `ghidra_scripts/ExportGiantDecomp.java`, reusing a persistent
      `--project-dir` (`-process <program> -noanalysis` on subsequent batches)
-     to export structured `win2win.ghidra-batch-decomp.v1` JSON.
+     to export structured `win2win.ghidra-batch-decomp.v1` JSON. Supports
+     `--decomp-cache <path>` to persist/merge VA-keyed decompilations on disk
+     and skip already-cached VAs.
 
   3. `--emit-from-decomp`: Normalizes Ghidra C (`undefined4`, `undefined2`,
      `undefined1`, `byte`, `uint`, `int4`, `CONCAT44`, `SUB41`, `ZEXT*`,
      `SEXT*`, `CARRY4`, `SCARRY4`, `SBORROW4`, etc.) into MSVC `/W4 /WX` clean
      C++20 and emits a valid `win2win.reconstruction-profile.v1` profile
      (`profile.json`, `<name>.hpp`, `<name>.cpp`, `fixture_entry.cpp`) ready
-     for `run_profile.py` and `classify_widths.py`.
+     for `run_profile.py` and `classify_widths.py`. Supports `--from-cache <path>`
+     to emit directly from a persistent disk cache without launching Java/Ghidra.
 """
 
 from __future__ import annotations
@@ -60,7 +63,12 @@ DEFAULT_GHIDRA_HOME = Path(r"C:\Tools\ghidra_12.1.4_PUBLIC")
 
 MANIFEST_SCHEMA = "win2win.ghidra-batch-manifest.v1"
 DECOMP_SCHEMA = "win2win.ghidra-batch-decomp.v1"
+CACHE_SCHEMA = "win2win.ghidra-decomp-cache.v1"
 PROFILE_SCHEMA = "win2win.reconstruction-profile.v1"
+
+DEFAULT_MAX_SIZE = 1048576
+DEFAULT_PER_FUNC_TIMEOUT = 120
+DEFAULT_SCRATCH_WORDS = 4096
 
 # Portable MSVC /W4 /WX clean C++20 implementations of Ghidra decompiler
 # intrinsics (`CONCAT*`, `SUB*`, `ZEXT*`, `SEXT*`, `CARRY*`, `SCARRY*`,
@@ -325,6 +333,23 @@ inline float SQRT(float x) noexcept {
 
 inline double SQRT(double x) noexcept {
     return std::sqrt(x);
+}
+
+inline float sqrtss(float x) noexcept {
+    return std::sqrt(x);
+}
+
+inline float rsqrtss(float x) noexcept {
+    return x > 0.0f ? (1.0f / std::sqrt(x)) : 0.0f;
+}
+
+template <typename T, typename V>
+inline void SET_SUB(T& dst, unsigned int byte_offset, unsigned int width_bytes, V val) noexcept {
+    const std::uint64_t mask = (width_bytes >= 8u) ? ~0ULL : ((1ULL << (width_bytes * 8u)) - 1ULL);
+    const unsigned int shift = byte_offset * 8u;
+    std::uint64_t cur = static_cast<std::uint64_t>(dst);
+    cur = (cur & ~(mask << shift)) | ((static_cast<std::uint64_t>(val) & mask) << shift);
+    dst = static_cast<T>(cur);
 }
 
 inline std::uint8_t ROL1(std::uint8_t x, unsigned int shift) noexcept {
@@ -732,7 +757,7 @@ def select_giant_functions(
     profiles_dir: Path | None = DEFAULT_PROFILES_DIR,
     exclude_vas_paths: list[Path] | tuple[Path, ...] = (),
     min_size: int = 500,
-    max_size: int = 10240,
+    max_size: int = DEFAULT_MAX_SIZE,
     limit: int | None = None,
     leaf_only: bool = False,
     max_callees: int | None = None,
@@ -830,8 +855,10 @@ def select_giant_functions(
             size_buckets["1000_1999B"] += 1
         elif trimmed_len < 5000:
             size_buckets["2000_4999B"] += 1
+        elif trimmed_len < 10240:
+            size_buckets["5000_10239B"] += 1
         else:
-            size_buckets["5000_10240B"] += 1
+            size_buckets["10240B_plus"] += 1
 
         if leaf_only and not is_leaf:
             continue
@@ -893,6 +920,172 @@ def default_project_name(image_path: Path, image_sha256: str) -> str:
     return f"{stem}-giant-{image_sha256[:12].lower()}"
 
 
+def _canonical_va_key(va: int | str) -> str:
+    return f"0x{parse_va(va):08x}"
+
+
+def load_decomp_cache(cache_path: Path) -> dict[str, Any]:
+    """Load a persistent VA-keyed Ghidra decompilation cache JSON from disk.
+
+    Accepts both `win2win.ghidra-decomp-cache.v1` (dict keyed by VA) and
+    `win2win.ghidra-batch-decomp.v1` (list of function records).
+    """
+    raw = json.loads(cache_path.read_bytes())
+    by_va: dict[str, dict[str, Any]] = {}
+
+    funcs = raw.get("functions")
+    if isinstance(funcs, dict):
+        for k, v in funcs.items():
+            if isinstance(v, dict):
+                va_key = _canonical_va_key(v.get("va", k))
+                entry = dict(v)
+                entry["va"] = va_key
+                by_va[va_key] = entry
+    elif isinstance(funcs, list):
+        for item in funcs:
+            if isinstance(item, dict) and "va" in item:
+                va_key = _canonical_va_key(item["va"])
+                entry = dict(item)
+                entry["va"] = va_key
+                by_va[va_key] = entry
+
+    by_va_alt = raw.get("by_va")
+    if isinstance(by_va_alt, dict):
+        for k, v in by_va_alt.items():
+            if isinstance(v, dict):
+                va_key = _canonical_va_key(v.get("va", k))
+                entry = dict(v)
+                entry["va"] = va_key
+                by_va[va_key] = entry
+
+    decompiled = sum(1 for v in by_va.values() if v.get("status") == "ok" and v.get("decompiled_c"))
+    failed = len(by_va) - decompiled
+    return {
+        "schema": CACHE_SCHEMA,
+        "tool_version": raw.get("tool_version", "unknown"),
+        "program_name": raw.get("program_name", ""),
+        "image_sha256": raw.get("image_sha256", ""),
+        "count": len(by_va),
+        "decompiled_count": decompiled,
+        "failed_count": failed,
+        "functions": dict(sorted(by_va.items(), key=lambda kv: parse_va(kv[0]))),
+    }
+
+
+def merge_decomp_cache(
+    cache_path: Path,
+    decomp_data: dict[str, Any],
+) -> dict[str, Any]:
+    """Merge a Ghidra batch decomp report or cache dict into a persistent VA-keyed disk cache."""
+    if cache_path.is_file():
+        cache = load_decomp_cache(cache_path)
+    else:
+        cache = {
+            "schema": CACHE_SCHEMA,
+            "tool_version": decomp_data.get("tool_version", "unknown"),
+            "program_name": decomp_data.get("program_name", ""),
+            "image_sha256": decomp_data.get("image_sha256", ""),
+            "count": 0,
+            "decompiled_count": 0,
+            "failed_count": 0,
+            "functions": {},
+        }
+
+    by_va: dict[str, dict[str, Any]] = dict(cache["functions"])
+    raw_funcs = decomp_data.get("functions", ())
+    items = raw_funcs.values() if isinstance(raw_funcs, dict) else raw_funcs
+    for item in items:
+        if not isinstance(item, dict) or "va" not in item:
+            continue
+        va_key = _canonical_va_key(item["va"])
+        entry = dict(item)
+        entry["va"] = va_key
+        prev = by_va.get(va_key)
+        # Never overwrite an existing successful decompilation with a failed one.
+        if prev is not None and prev.get("status") == "ok" and prev.get("decompiled_c"):
+            if entry.get("status") != "ok" or not entry.get("decompiled_c"):
+                continue
+        by_va[va_key] = entry
+
+    for meta_key in ("tool_version", "program_name", "image_sha256"):
+        val = decomp_data.get(meta_key)
+        if val and val != "unknown":
+            cache[meta_key] = val
+
+    sorted_by_va = dict(sorted(by_va.items(), key=lambda kv: parse_va(kv[0])))
+    decompiled = sum(1 for v in sorted_by_va.values() if v.get("status") == "ok" and v.get("decompiled_c"))
+    cache["schema"] = CACHE_SCHEMA
+    cache["count"] = len(sorted_by_va)
+    cache["decompiled_count"] = decompiled
+    cache["failed_count"] = len(sorted_by_va) - decompiled
+    cache["functions"] = sorted_by_va
+
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = cache_path.with_suffix(cache_path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(cache, indent=2) + "\n", encoding="utf-8")
+    tmp_path.replace(cache_path)
+    return cache
+
+
+def cache_to_decomp_data(
+    cache_data: dict[str, Any],
+    *,
+    only_vas: set[int] | None = None,
+) -> dict[str, Any]:
+    """Convert a VA-keyed cache dict into a `win2win.ghidra-batch-decomp.v1` list report."""
+    raw_funcs = cache_data.get("functions", {})
+    items = raw_funcs.values() if isinstance(raw_funcs, dict) else raw_funcs
+    selected: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict) or "va" not in item:
+            continue
+        va_int = parse_va(item["va"])
+        if only_vas is not None and va_int not in only_vas:
+            continue
+        selected.append(item)
+    selected.sort(key=lambda fn: parse_va(fn["va"]))
+    decompiled = sum(1 for fn in selected if fn.get("status") == "ok" and fn.get("decompiled_c"))
+    return {
+        "schema": DECOMP_SCHEMA,
+        "tool_version": cache_data.get("tool_version", "unknown"),
+        "program_name": cache_data.get("program_name", ""),
+        "image_sha256": cache_data.get("image_sha256", ""),
+        "count": len(selected),
+        "decompiled_count": decompiled,
+        "failed_count": len(selected) - decompiled,
+        "functions": selected,
+    }
+
+
+def _extract_vas_from_va_list(va_list_path: Path) -> list[int]:
+    """Parse requested VAs from a manifest JSON, JSON list, or plain-text VA list."""
+    text = va_list_path.read_text(encoding="utf-8").strip()
+    if not text:
+        return []
+    if text[0] in "[{":
+        data = json.loads(text)
+        vas: list[int] = []
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, (int, str)):
+                    vas.append(parse_va(item))
+                elif isinstance(item, dict) and "va" in item:
+                    vas.append(parse_va(item["va"]))
+        elif isinstance(data, dict):
+            funcs = data.get("functions", [])
+            if isinstance(funcs, list):
+                for fn in funcs:
+                    if isinstance(fn, (int, str)):
+                        vas.append(parse_va(fn))
+                    elif isinstance(fn, dict) and "va" in fn:
+                        vas.append(parse_va(fn["va"]))
+            elif isinstance(funcs, dict):
+                for k in funcs:
+                    vas.append(parse_va(k))
+        return vas
+    return [parse_va(line) for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
+
+
 def build_ghidra_command(
     headless: Path,
     project_dir: Path,
@@ -901,7 +1094,7 @@ def build_ghidra_command(
     va_list_path: Path,
     output_json_path: Path,
     *,
-    per_func_timeout: int = 30,
+    per_func_timeout: int = DEFAULT_PER_FUNC_TIMEOUT,
     threads: int = 8,
     scripts_dir: Path = GHIDRA_SCRIPTS_DIR,
 ) -> tuple[list[str], str]:
@@ -939,16 +1132,42 @@ def run_ghidra_batch(
     project_dir: Path,
     ghidra_home: Path | None = None,
     headless: Path | None = None,
-    per_func_timeout: int = 30,
+    per_func_timeout: int = DEFAULT_PER_FUNC_TIMEOUT,
     batch_timeout: int = 600,
     threads: int = 8,
     scripts_dir: Path = GHIDRA_SCRIPTS_DIR,
+    decomp_cache_path: Path | None = None,
 ) -> tuple[dict[str, Any], str]:
-    """Run `ExportGiantDecomp.java` in a single headless Ghidra JVM invocation."""
+    """Run `ExportGiantDecomp.java` in a single headless Ghidra JVM invocation.
+
+    When `decomp_cache_path` is provided, already-cached `ok` VAs are reused
+    directly from disk and only missing VAs are sent to Ghidra (skipping JVM
+    startup completely if all requested VAs are cached), then merged back into
+    `decomp_cache_path`.
+    """
     resolved_image = image_path.resolve()
     resolved_va_list = va_list_path.resolve()
     resolved_out = output_json_path.resolve()
     resolved_out.parent.mkdir(parents=True, exist_ok=True)
+    resolved_cache = decomp_cache_path.resolve() if decomp_cache_path is not None else None
+
+    requested_vas: list[int] = []
+    missing_vas: list[int] | None = None
+    if resolved_cache is not None and resolved_cache.is_file():
+        existing_cache = load_decomp_cache(resolved_cache)
+        requested_vas = _extract_vas_from_va_list(resolved_va_list)
+        if requested_vas:
+            cached_ok = {
+                parse_va(k)
+                for k, v in existing_cache["functions"].items()
+                if v.get("status") == "ok" and v.get("decompiled_c")
+            }
+            missing_vas = [va for va in requested_vas if va not in cached_ok]
+            if not missing_vas:
+                report = cache_to_decomp_data(existing_cache, only_vas=set(requested_vas))
+                resolved_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+                return report, "cache"
+
     resolved_proj = project_dir.resolve()
     for part in resolved_proj.parts:
         if part.startswith(".") and part not in (".", ".."):
@@ -961,12 +1180,22 @@ def run_ghidra_batch(
     proj_name = default_project_name(resolved_image, image_sha)
     headless_bin = resolve_analyze_headless(ghidra_home=ghidra_home, headless=headless)
 
+    effective_va_list = resolved_va_list
+    temp_va_list: Path | None = None
+    if missing_vas is not None and len(missing_vas) < len(requested_vas):
+        temp_va_list = resolved_out.with_suffix(".uncached_vas.json")
+        temp_va_list.write_text(
+            json.dumps([f"0x{va:08x}" for va in missing_vas], indent=2) + "\n",
+            encoding="utf-8",
+        )
+        effective_va_list = temp_va_list
+
     cmd, mode = build_ghidra_command(
         headless=headless_bin,
         project_dir=resolved_proj,
         project_name=proj_name,
         image_path=resolved_image,
-        va_list_path=resolved_va_list,
+        va_list_path=effective_va_list,
         output_json_path=resolved_out,
         per_func_timeout=per_func_timeout,
         threads=threads,
@@ -974,16 +1203,23 @@ def run_ghidra_batch(
     )
 
     log_path = resolved_out.with_suffix(".ghidra.log")
-    with log_path.open("wb") as log_fh:
-        proc = subprocess.run(
-            cmd,
-            cwd=resolved_out.parent,
-            stdin=subprocess.DEVNULL,
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
-            timeout=batch_timeout,
-            check=False,
-        )
+    try:
+        with log_path.open("wb") as log_fh:
+            proc = subprocess.run(
+                cmd,
+                cwd=resolved_out.parent,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                timeout=batch_timeout,
+                check=False,
+            )
+    finally:
+        if temp_va_list is not None and temp_va_list.is_file():
+            try:
+                temp_va_list.unlink()
+            except OSError:
+                pass
 
     if proc.returncode != 0 or not resolved_out.is_file():
         tail = ""
@@ -995,6 +1231,11 @@ def run_ghidra_batch(
         )
 
     report = json.loads(resolved_out.read_bytes())
+    if resolved_cache is not None:
+        merged_cache = merge_decomp_cache(resolved_cache, report)
+        if requested_vas:
+            report = cache_to_decomp_data(merged_cache, only_vas=set(requested_vas))
+            resolved_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return report, mode
 
 
@@ -1112,6 +1353,15 @@ def normalize_ghidra_c(raw_c: str) -> str:
     text = re.sub(r"(?<![A-Za-z0-9_:])int(?![A-Za-z0-9_])", "std::int32_t", text)
     text = re.sub(r"(?<![A-Za-z0-9_:])short(?![A-Za-z0-9_])", "std::int16_t", text)
 
+    # Normalize Ghidra sub-piece field lvalue assignments on standalone statements:
+    # `uVar1._0_4_ = expr;` -> `win2win::ghidra_intrinsics::SET_SUB(uVar1, 0u, 4u, expr);`
+    text = re.sub(
+        r"^([ \t]*)([A-Za-z_][A-Za-z0-9_]*)\._([0-7])_([124])_\s*=\s*([^;]+);",
+        r"\1win2win::ghidra_intrinsics::SET_SUB(\2, \3u, \4u, \5);",
+        text,
+        flags=re.MULTILINE,
+    )
+
     # Normalize Ghidra sub-piece field accesses on rvalues:
     # `uVar1._0_1_` -> `SUB41(uVar1, 0u)`, `uVar1._4_1_` -> `SUB81(uVar1, 4u)`,
     # `uVar1._2_2_` -> `SUB42(uVar1, 2u)`, `uVar1._4_2_` -> `SUB82(uVar1, 4u)`,
@@ -1158,7 +1408,7 @@ def normalize_ghidra_c(raw_c: str) -> str:
     # Normalize Ghidra `CONCAT/SUB/ZEXT/SEXT/CARRY/SCARRY/SBORROW/ROUND/SQRT` calls into
     # explicit `win2win::ghidra_intrinsics::` calls (idempotent if already qualified).
     text = re.sub(
-        r"(?<!::)\b((?:CONCAT|SUB|ZEXT|SEXT)\d{2}|(?:S?CARRY|SBORROW)\d|INT_(?:S?CARRY|SBORROW)|ROL[124]|ROR[124]|ABS|ROUND|SQRT|POPCOUNT|LZCOUNT)\s*\(",
+        r"(?<!::)\b((?:CONCAT|SUB|ZEXT|SEXT)\d{2}|(?:S?CARRY|SBORROW)\d|INT_(?:S?CARRY|SBORROW)|ROL[124]|ROR[124]|ABS|ROUND|SQRT|sqrtss|rsqrtss|POPCOUNT|LZCOUNT)\s*\(",
         r"win2win::ghidra_intrinsics::\1(",
         text,
     )
@@ -1167,6 +1417,13 @@ def normalize_ghidra_c(raw_c: str) -> str:
         r"(?<!::)\b(memmove|memcpy|memset)\s*\(",
         r"win2win::ghidra_intrinsics::ghidra_\1(",
         text,
+    )
+    # C++20 forbids a label immediately before `}` (MSVC C5299); insert an empty statement `;`.
+    text = re.sub(
+        r"(^[ \t]*[A-Za-z_][A-Za-z0-9_]*\s*:\s*\n)([ \t]*\})",
+        r"\1    ;\n\2",
+        text,
+        flags=re.MULTILINE,
     )
     text = widen_pointer_casts(text)
     return text.strip()
@@ -1750,7 +2007,7 @@ def emit_profile_from_decomp(
     profile_name: str,
     manifest_data: dict[str, Any] | None = None,
     only_vas: set[int] | None = None,
-    scratch_words: int = 1024,
+    scratch_words: int = DEFAULT_SCRATCH_WORDS,
     zero_seed_scratch: bool = False,
 ) -> dict[str, Any]:
     """Emit a `win2win.reconstruction-profile.v1` profile from Ghidra batch JSON."""
@@ -1775,8 +2032,11 @@ def emit_profile_from_decomp(
     pe_data_globals: dict[str, str] = {}
     pe_data_pages: set[tuple[int, int]] = set()
 
+    raw_funcs = decomp_data.get("functions", ())
+    funcs_iter = raw_funcs.values() if isinstance(raw_funcs, dict) else raw_funcs
+
     try:
-        for fn in decomp_data.get("functions", ()):
+        for fn in funcs_iter:
             if fn.get("status") != "ok" or not fn.get("decompiled_c"):
                 continue
             va = parse_va(fn["va"])
@@ -1842,6 +2102,14 @@ def emit_profile_from_decomp(
             resolve_pe_data_globals(body, pe, image_base, pe_data_globals)
             body_global_vas = {int(m.group(3), 16) for m in _PE_GLOBAL_SYM_RE.finditer(body)}
             _collect_pe_data_regions(pe, image_base, raw_code, va, body_global_vas, pe_data_pages)
+
+            # Rewrite self-recursive Ghidra names (`FUN_<va>` / `func_0x<va>`) to `c_name`.
+            body = re.sub(
+                rf"\b(?:FUN_{va:08x}|func_0x{va:08x})\s*\(",
+                f"{c_name}(",
+                body,
+                flags=re.IGNORECASE,
+            )
 
             for m_ext in _EXT_FUNC_CALL_RE.finditer(body):
                 ext_name = m_ext.group(1)
@@ -1960,7 +2228,7 @@ def emit_profile_from_decomp(
         "",
         "#ifdef _MSC_VER",
         "#pragma warning(push)",
-        "#pragma warning(disable: 4018 4101 4102 4146 4244 4305 4389 4554 4723)",
+        "#pragma warning(disable: 4018 4101 4102 4146 4189 4244 4305 4308 4309 4389 4554 4702 4723)",
         "#endif",
         "",
         *cpp_defs,
@@ -2217,7 +2485,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-exclude-profiles", action="store_true", help="Do not exclude existing profiles")
     parser.add_argument("--exclude-vas-json", type=Path, action="append", default=[], help="Extra VA/census JSON to exclude")
     parser.add_argument("--min-size", type=int, default=500, help="Minimum giant function size in bytes (default: 500)")
-    parser.add_argument("--max-size", type=int, default=10240, help="Maximum giant function size in bytes (default: 10240)")
+    parser.add_argument("--max-size", type=int, default=DEFAULT_MAX_SIZE, help="Maximum giant function size in bytes (default: 1048576)")
     parser.add_argument("--limit", type=int, default=None, help="Maximum number of functions to select")
     parser.add_argument("--leaf-only", action="store_true", help="Select only pure leaf giant functions")
     parser.add_argument("--max-callees", type=int, default=None, help="Maximum direct callees (and 0 indirect calls)")
@@ -2227,12 +2495,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project-dir", type=Path, help="Persistent Ghidra project directory")
     parser.add_argument("--ghidra-home", type=Path, default=None, help="Ghidra installation directory")
     parser.add_argument("--headless", type=Path, default=None, help="Explicit analyzeHeadless(.bat) path")
-    parser.add_argument("--per-func-timeout", type=int, default=30, help="Per-function decompiler timeout in seconds")
+    parser.add_argument("--per-func-timeout", type=int, default=DEFAULT_PER_FUNC_TIMEOUT, help="Per-function decompiler timeout in seconds (default: 120)")
     parser.add_argument("--batch-timeout", type=int, default=600, help="Overall headless Ghidra timeout in seconds")
     parser.add_argument("--threads", type=int, default=8, help="Parallel DecompInterface worker threads inside Ghidra JVM (default: 8)")
+    parser.add_argument("--decomp-cache", type=Path, default=None, help="Persistent VA-keyed decompilation cache JSON to read/merge on disk")
+    parser.add_argument("--from-cache", type=Path, default=None, help="Load cached decompilations directly from disk without launching Java/Ghidra")
 
     parser.add_argument("--decomp", type=Path, help="Ghidra batch decomp JSON path for --emit-from-decomp")
     parser.add_argument("--profile-name", type=str, default="engine_ghidra_giant_0", help="Profile name to emit")
+    parser.add_argument("--scratch-words", type=int, default=DEFAULT_SCRATCH_WORDS, help="Per-function scratch buffer size in 32-bit words (default: 4096 = 16 KiB)")
+    parser.add_argument("--zero-seed-scratch", action="store_true", help="Leave scratch buffer zero-initialized instead of pattern-seeding")
     args = parser.parse_args(argv)
 
     if args.select_giants:
@@ -2260,6 +2532,20 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.run_ghidra:
         va_input = args.manifest or args.va_list
+        if args.from_cache is not None:
+            if args.out is None:
+                parser.error("--run-ghidra --from-cache requires --out <decomp.json>")
+            cache_data = load_decomp_cache(args.from_cache)
+            only_vas = set(_extract_vas_from_va_list(va_input)) if va_input is not None else None
+            report = cache_to_decomp_data(cache_data, only_vas=only_vas)
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            print(
+                f"Ghidra {report.get('tool_version', '?')} batch (from-cache): "
+                f"loaded {report.get('decompiled_count', 0)}/{report.get('count', 0)} "
+                f"from {args.from_cache} -> {args.out}"
+            )
+            return 0
         if va_input is None or args.out is None or args.project_dir is None:
             parser.error("--run-ghidra requires --manifest/--va-list, --out, and --project-dir")
         report, proj_mode = run_ghidra_batch(
@@ -2272,6 +2558,7 @@ def main(argv: list[str] | None = None) -> int:
             per_func_timeout=args.per_func_timeout,
             batch_timeout=args.batch_timeout,
             threads=args.threads,
+            decomp_cache_path=args.decomp_cache,
         )
         print(
             f"Ghidra {report.get('tool_version', '?')} batch ({proj_mode}, threads={report.get('threads', args.threads)}): "
@@ -2281,16 +2568,27 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.emit_from_decomp:
-        if args.decomp is None or args.out_dir is None:
-            parser.error("--emit-from-decomp requires --decomp and --out-dir")
-        decomp_data = json.loads(args.decomp.read_bytes())
+        if (args.decomp is None and args.from_cache is None) or args.out_dir is None:
+            parser.error("--emit-from-decomp requires (--decomp or --from-cache) and --out-dir")
         manifest_data = json.loads(args.manifest.read_bytes()) if args.manifest else None
+        if args.from_cache is not None:
+            cache_data = load_decomp_cache(args.from_cache)
+            only_vas = (
+                {parse_va(fn["va"]) for fn in manifest_data.get("functions", ())}
+                if (manifest_data and isinstance(manifest_data.get("functions"), list))
+                else None
+            )
+            decomp_data = cache_to_decomp_data(cache_data, only_vas=only_vas)
+        else:
+            decomp_data = json.loads(args.decomp.read_bytes())
         summary = emit_profile_from_decomp(
             decomp_data,
             image_path=args.image,
             out_dir=args.out_dir,
             profile_name=args.profile_name,
             manifest_data=manifest_data,
+            scratch_words=args.scratch_words,
+            zero_seed_scratch=args.zero_seed_scratch,
         )
         print(
             f"Emitted profile '{summary['profile_name']}' with {summary['function_count']} "

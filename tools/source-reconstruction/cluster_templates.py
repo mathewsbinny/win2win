@@ -106,6 +106,33 @@ _TERMINATORS = frozenset({
     "ret", "retn", "retf", "iret", "iretd", "int3", "ud2", "hlt",
 })
 
+# Fast lookup tables for cs.disasm_lite() operand normalization (matches Capstone detail=True).
+_REG_NORM_ROLE: dict[str, str] = {
+    "esp": "esp",
+    "ebp": "ebp",
+    "eax": "reg", "ebx": "reg", "ecx": "reg", "edx": "reg", "esi": "reg", "edi": "reg",
+    "ax": "reg16", "bx": "reg16", "cx": "reg16", "dx": "reg16",
+    "si": "reg16", "di": "reg16", "bp": "reg16", "sp": "reg16",
+    "al": "reg8", "ah": "reg8", "bl": "reg8", "bh": "reg8",
+    "cl": "reg8", "ch": "reg8", "dl": "reg8", "dh": "reg8",
+    "xmm0": "xmm", "xmm1": "xmm", "xmm2": "xmm", "xmm3": "xmm",
+    "xmm4": "xmm", "xmm5": "xmm", "xmm6": "xmm", "xmm7": "xmm",
+    "st(0)": "st", "st(1)": "st", "st(2)": "st", "st(3)": "st",
+    "st(4)": "st", "st(5)": "st", "st(6)": "st", "st(7)": "st",
+    "st": "st",
+    "mm0": "reg", "mm1": "reg", "mm2": "reg", "mm3": "reg",
+    "mm4": "reg", "mm5": "reg", "mm6": "reg", "mm7": "reg",
+    "es": "reg", "cs": "reg", "ss": "reg", "ds": "reg", "fs": "reg", "gs": "reg",
+}
+_MEM_REGS = frozenset({
+    "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp",
+    "ax", "bx", "cx", "dx", "si", "di", "bp", "sp",
+})
+# Mnemonics where Capstone detail=True may expose implicit operands not shown in op_str.
+_DETAIL_FALLBACK_MNEMS = frozenset({
+    "fxch", "ljmp", "lcall", "rcl", "rcr", "rol", "ror", "sal", "sar", "shl", "shr",
+})
+
 
 def parse_int(value: int | str) -> int:
     return int(value, 0) if isinstance(value, str) else int(value)
@@ -189,6 +216,50 @@ def load_pe_text_and_rdata(
         text_va = base + text_sec.VirtualAddress
         text_data = text_sec.get_data()
     return sha, base, text_va, text_data, rdata_blobs
+
+
+def _load_pe_text_only(pe_path: Path) -> tuple[int, bytes]:
+    """Return (text_va, text_data) without SHA-256 or .rdata extraction (fast worker init)."""
+    raw = pe_path.read_bytes()
+    with pefile.PE(data=raw, fast_load=True) as pe:
+        base = pe.OPTIONAL_HEADER.ImageBase
+        text_sec = None
+        for sec in pe.sections:
+            sname = sec.Name.rstrip(b"\x00")
+            if sname == b".text":
+                text_sec = sec
+                break
+        if text_sec is None:
+            for sec in pe.sections:
+                if sec.Characteristics & 0x20000000:
+                    text_sec = sec
+                    break
+        if text_sec is None:
+            raise ValueError(f"no executable .text section found in {pe_path}")
+        return base + text_sec.VirtualAddress, text_sec.get_data()
+
+
+def _parse_imm_branch_target(op_str: str) -> int | None:
+    """Parse an immediate branch target from Capstone disasm_lite op_str."""
+    if not op_str:
+        return None
+    c0 = op_str[0]
+    if c0 == "0" or ("1" <= c0 <= "9") or c0 == "-":
+        try:
+            return int(op_str, 0) & 0xFFFFFFFF
+        except ValueError:
+            return None
+    return None
+
+
+_DEFAULT_MD_LITE: Cs | None = None
+
+
+def _get_default_md_lite() -> Cs:
+    global _DEFAULT_MD_LITE
+    if _DEFAULT_MD_LITE is None:
+        _DEFAULT_MD_LITE = Cs(CS_ARCH_X86, CS_MODE_32)
+    return _DEFAULT_MD_LITE
 
 
 def _is_plausible_entry(tdata: bytes, tstart: int, va: int) -> bool:
@@ -324,6 +395,150 @@ def _normalize_mem(md: Cs, mem: Any, norm_level: str) -> str:
     return "mem_abs"
 
 
+def _normalize_mem_str(op: str, norm_level: str) -> str | None:
+    """Normalize a Capstone Intel-syntax memory operand string without detail=True."""
+    if norm_level == "coarse":
+        return "mem"
+    lb = op.find("[")
+    rb = op.find("]", lb + 1)
+    if lb < 0 or rb < 0:
+        return None
+    inner = op[lb + 1 : rb].strip()
+    base: str | None = None
+    index: str | None = None
+    has_disp = False
+    for part in inner.replace(" - ", " + -").split(" + "):
+        p = part.strip()
+        if not p:
+            continue
+        if "*" in p:
+            lhs = p.split("*", 1)[0].strip()
+            if lhs in _MEM_REGS:
+                index = lhs
+            else:
+                return None
+        elif p in _MEM_REGS:
+            if base is None:
+                base = p
+            elif index is None:
+                index = p
+            else:
+                return None
+        else:
+            try:
+                if int(p, 0) != 0:
+                    has_disp = True
+            except ValueError:
+                return None
+    if index is not None:
+        if norm_level == "exact":
+            b_str = base if base is not None else ""
+            return f"mem_base_idx_scale_disp({b_str},{index})"
+        if base in ("esp", "ebp"):
+            return f"mem_base_idx_scale_disp({base})"
+        return "mem_base_idx_scale_disp"
+    if base is not None:
+        kind = "mem_base_disp" if has_disp else "mem_base"
+        if norm_level == "exact":
+            return f"{kind}({base})"
+        if base in ("esp", "ebp"):
+            return f"{kind}({base})"
+        return kind
+    return "mem_abs"
+
+
+def _normalize_insn_from_lite(
+    mnem: str,
+    op_str: str,
+    idx: int,
+    addr_to_idx: dict[int, int],
+    norm_level: str,
+) -> str | None:
+    """Fast-path normalization from cs.disasm_lite() strings; returns None to trigger detail fallback."""
+    if not op_str:
+        return mnem
+    if mnem in _DETAIL_FALLBACK_MNEMS and "," not in op_str:
+        return None
+    if ":" in op_str and "[" not in op_str:
+        return None
+
+    is_branch_or_call = mnem == "call" or mnem == "jmp" or mnem in _COND_JUMPS
+    raw_ops = op_str.split(", ")
+    norm_ops: list[str] = []
+
+    for op_i, raw_op in enumerate(raw_ops):
+        op = raw_op.strip()
+        if not op:
+            return None
+        if "[" in op:
+            mem_norm = _normalize_mem_str(op, norm_level)
+            if mem_norm is None:
+                return None
+            norm_ops.append(mem_norm)
+            continue
+        reg_role = _REG_NORM_ROLE.get(op)
+        if reg_role is not None:
+            if norm_level == "role":
+                norm_ops.append(reg_role)
+            elif norm_level == "coarse":
+                norm_ops.append("reg")
+            else:
+                norm_ops.append("st(0)" if op == "st" else op)
+            continue
+        c0 = op[0]
+        if c0 == "0" or ("1" <= c0 <= "9") or c0 == "-":
+            try:
+                target = int(op, 0) & 0xFFFFFFFF
+            except ValueError:
+                return None
+            if op_i == 0 and is_branch_or_call:
+                target_idx = addr_to_idx.get(target)
+                if target_idx is not None:
+                    norm_ops.append(f"rel_internal:{target_idx - idx:+d}")
+                else:
+                    norm_ops.append("rel_call")
+            else:
+                norm_ops.append("imm")
+            continue
+        return None
+
+    return f"{mnem} {', '.join(norm_ops)}"
+
+
+def _normalize_insn_from_detail(
+    md: Cs,
+    ins: Any,
+    idx: int,
+    addr_to_idx: dict[int, int],
+    norm_level: str,
+) -> str:
+    """Exact Capstone detail=True fallback normalizer for implicit/unusual operands."""
+    mnem = ins.mnemonic
+    ops = ins.operands
+    if not ops:
+        return mnem
+    norm_ops: list[str] = []
+    is_branch_or_call = mnem == "call" or mnem == "jmp" or mnem in _COND_JUMPS
+    for op_i, op in enumerate(ops):
+        if op.type == X86_OP_IMM:
+            target = op.imm & 0xFFFFFFFF
+            if op_i == 0 and is_branch_or_call:
+                target_idx = addr_to_idx.get(target)
+                if target_idx is not None:
+                    norm_ops.append(f"rel_internal:{target_idx - idx:+d}")
+                else:
+                    norm_ops.append("rel_call")
+            else:
+                norm_ops.append("imm")
+        elif op.type == X86_OP_REG:
+            norm_ops.append(_normalize_reg(md, op.reg, norm_level))
+        elif op.type == X86_OP_MEM:
+            norm_ops.append(_normalize_mem(md, op.mem, norm_level))
+        else:
+            norm_ops.append("other")
+    return f"{mnem} {', '.join(norm_ops)}"
+
+
 def extract_and_normalize_function(
     md: Cs,
     text_va: int,
@@ -336,11 +551,16 @@ def extract_and_normalize_function(
     min_size: int = 0,
     max_size: int | None = None,
     norm_level: str = "role",
+    md_lite: Cs | None = None,
 ) -> tuple[str, int, int, list[str]] | None:
     """Disassemble a candidate function via bounded CFG walk and compute its opcode skeleton.
 
+    Uses a `cs.disasm_lite()` fast path (no `cs_detail` allocation) for both the bounded
+    CFG walk and operand-skeleton normalization, falling back to single-instruction
+    `md.disasm()` (detail=True) only for rare implicit-operand instructions.
+
     Returns `(skeleton_hash, insn_count, byte_size, skeleton_lines)` or `None` if
-    the function is invalid, truncated, or smaller than `min_insns`.
+    the function is invalid, truncated, or outside size/instruction bounds.
     """
     tlen = len(text_data)
     tend = text_va + tlen
@@ -349,8 +569,11 @@ def extract_and_normalize_function(
     if text_data[entry_va - text_va] in (0xCC, 0x90, 0x00):
         return None
 
+    lite = md_lite if md_lite is not None else _get_default_md_lite()
+    text_view = memoryview(text_data)
+
     span_end = min(tend, entry_va + max_span)
-    insns_by_addr: dict[int, Any] = {}
+    insns_by_addr: dict[int, tuple[int, str, str]] = {}
     visited_starts: set[int] = set()
     worklist: list[int] = [entry_va]
     truncated = False
@@ -364,7 +587,7 @@ def extract_and_normalize_function(
         visited_starts.add(block_va)
 
         off = block_va - text_va
-        chunk_end = min(span_end - text_va, off + 512)
+        chunk_end = min(span_end - text_va, off + 128)
         if off >= chunk_end:
             continue
 
@@ -376,22 +599,20 @@ def extract_and_normalize_function(
                 truncated = True
                 break
             cur_off = cur_va - text_va
+            if cur_off + 16 > chunk_end and chunk_end < span_end - text_va:
+                chunk_end = min(span_end - text_va, cur_off + 128)
             if cur_off >= chunk_end:
-                chunk_end = min(span_end - text_va, cur_off + 512)
-                if cur_off >= chunk_end:
-                    break
+                break
             decoded_any = False
-            for ins in md.disasm(text_data[cur_off:chunk_end], cur_va):
+            for addr, size, mnem, op_str in lite.disasm_lite(text_view[cur_off:chunk_end], cur_va):
                 decoded_any = True
-                if ins.address in insns_by_addr:
+                if addr in insns_by_addr:
                     cur_va = span_end
                     break
-                mnem = ins.mnemonic
-                if mnem in ("int3", "ud2") and ins.address == entry_va:
+                if (mnem == "int3" or mnem == "ud2") and addr == entry_va:
                     return None
-                insns_by_addr[ins.address] = ins
-                next_va = ins.address + ins.size
-                cur_va = next_va
+                insns_by_addr[addr] = (size, mnem, op_str)
+                cur_va = addr + size
 
                 if len(insns_by_addr) >= max_insns:
                     truncated = True
@@ -402,20 +623,18 @@ def extract_and_normalize_function(
                     cur_va = span_end
                     break
                 if mnem == "jmp":
-                    if ins.operands and ins.operands[0].type == X86_OP_IMM:
-                        target = ins.operands[0].imm & 0xFFFFFFFF
-                        if entry_va <= target < span_end:
-                            # Guard against tail-calling another function past int3 padding
-                            t_off = target - text_va
-                            if t_off > 0 and text_data[t_off - 1] != 0xCC:
-                                worklist.append(target)
+                    target = _parse_imm_branch_target(op_str)
+                    if target is not None and entry_va <= target < span_end:
+                        # Guard against tail-calling another function past int3 padding
+                        t_off = target - text_va
+                        if t_off > 0 and text_data[t_off - 1] != 0xCC:
+                            worklist.append(target)
                     cur_va = span_end
                     break
                 if mnem in _COND_JUMPS:
-                    if ins.operands and ins.operands[0].type == X86_OP_IMM:
-                        target = ins.operands[0].imm & 0xFFFFFFFF
-                        if entry_va <= target < span_end:
-                            worklist.append(target)
+                    target = _parse_imm_branch_target(op_str)
+                    if target is not None and entry_va <= target < span_end:
+                        worklist.append(target)
                     # Continue fallthrough in same loop
             if not decoded_any:
                 # Hit invalid opcode bytes
@@ -427,56 +646,30 @@ def extract_and_normalize_function(
         return None
 
     sorted_addrs = sorted(insns_by_addr)
-    addr_to_idx = {va: idx for idx, va in enumerate(sorted_addrs)}
-    insns = [insns_by_addr[va] for va in sorted_addrs]
-
-    byte_size = (insns[-1].address + insns[-1].size) - entry_va
+    last_addr = sorted_addrs[-1]
+    byte_size = (last_addr + insns_by_addr[last_addr][0]) - entry_va
     if byte_size <= 0 or byte_size < min_size:
         return None
     if max_size is not None and byte_size > max_size:
         return None
 
+    addr_to_idx = {va: idx for idx, va in enumerate(sorted_addrs)}
     skeleton_lines: list[str] = []
-    for idx, ins in enumerate(insns):
-        mnem = ins.mnemonic
-        ops = ins.operands
-        if not ops:
-            skeleton_lines.append(mnem)
-            continue
-
-        norm_ops: list[str] = []
-        is_branch = mnem == "jmp" or mnem in _COND_JUMPS
-        is_call = mnem == "call"
-
-        for op_i, op in enumerate(ops):
-            if op.type == X86_OP_IMM:
-                target = op.imm & 0xFFFFFFFF
-                if op_i == 0 and is_branch:
-                    target_idx = addr_to_idx.get(target)
-                    if target_idx is not None:
-                        norm_ops.append(f"rel_internal:{target_idx - idx:+d}")
-                    else:
-                        norm_ops.append("rel_call")
-                elif op_i == 0 and is_call:
-                    target_idx = addr_to_idx.get(target)
-                    if target_idx is not None:
-                        norm_ops.append(f"rel_internal:{target_idx - idx:+d}")
-                    else:
-                        norm_ops.append("rel_call")
-                else:
-                    norm_ops.append("imm")
-            elif op.type == X86_OP_REG:
-                norm_ops.append(_normalize_reg(md, op.reg, norm_level))
-            elif op.type == X86_OP_MEM:
-                norm_ops.append(_normalize_mem(md, op.mem, norm_level))
-            else:
-                norm_ops.append("other")
-
-        skeleton_lines.append(f"{mnem} {', '.join(norm_ops)}")
+    for idx, va in enumerate(sorted_addrs):
+        size, mnem, op_str = insns_by_addr[va]
+        line = _normalize_insn_from_lite(mnem, op_str, idx, addr_to_idx, norm_level)
+        if line is None:
+            # Rare implicit-operand or exotic syntax fallback via detail=True
+            off = va - text_va
+            fallback_ins = next(md.disasm(text_data[off : off + size], va, count=1), None)
+            if fallback_ins is None:
+                return None
+            line = _normalize_insn_from_detail(md, fallback_ins, idx, addr_to_idx, norm_level)
+        skeleton_lines.append(line)
 
     skeleton_text = "\n".join(skeleton_lines)
     skeleton_hash = hashlib.sha256(skeleton_text.encode("utf-8")).hexdigest()
-    return skeleton_hash, len(insns), byte_size, skeleton_lines
+    return skeleton_hash, len(sorted_addrs), byte_size, skeleton_lines
 
 
 # ---------------------------------------------------------------------------
@@ -486,6 +679,7 @@ def extract_and_normalize_function(
 _W_TEXT_VA: int = 0
 _W_TEXT_DATA: bytes = b""
 _W_MD: Cs | None = None
+_W_MD_LITE: Cs | None = None
 _W_MIN_INSNS: int = 6
 _W_MAX_INSNS: int = 512
 _W_MAX_SPAN: int = 4096
@@ -503,13 +697,14 @@ def _init_worker(
     max_size: int | None,
     norm_level: str,
 ) -> None:
-    global _W_TEXT_VA, _W_TEXT_DATA, _W_MD, _W_MIN_INSNS, _W_MAX_INSNS, _W_MAX_SPAN, _W_MIN_SIZE, _W_MAX_SIZE, _W_NORM_LEVEL
-    _, _, text_va, text_data, _ = load_pe_text_and_rdata(Path(pe_path_str))
+    global _W_TEXT_VA, _W_TEXT_DATA, _W_MD, _W_MD_LITE, _W_MIN_INSNS, _W_MAX_INSNS, _W_MAX_SPAN, _W_MIN_SIZE, _W_MAX_SIZE, _W_NORM_LEVEL
+    text_va, text_data = _load_pe_text_only(Path(pe_path_str))
     _W_TEXT_VA = text_va
     _W_TEXT_DATA = text_data
     md = Cs(CS_ARCH_X86, CS_MODE_32)
     md.detail = True
     _W_MD = md
+    _W_MD_LITE = Cs(CS_ARCH_X86, CS_MODE_32)
     _W_MIN_INSNS = min_insns
     _W_MAX_INSNS = max_insns
     _W_MAX_SPAN = max_span
@@ -521,7 +716,7 @@ def _init_worker(
 def _worker_process_chunk(
     vas: list[int],
 ) -> list[tuple[int, str, int, int, list[str] | None]]:
-    assert _W_MD is not None
+    assert _W_MD is not None and _W_MD_LITE is not None
     seen_hashes: set[str] = set()
     out: list[tuple[int, str, int, int, list[str] | None]] = []
     for va in vas:
@@ -536,6 +731,7 @@ def _worker_process_chunk(
             min_size=_W_MIN_SIZE,
             max_size=_W_MAX_SIZE,
             norm_level=_W_NORM_LEVEL,
+            md_lite=_W_MD_LITE,
         )
         if res is None:
             continue
@@ -588,6 +784,7 @@ def cluster_pe_templates(
     if workers <= 1 or len(candidates) < 256:
         md = Cs(CS_ARCH_X86, CS_MODE_32)
         md.detail = True
+        md_lite = Cs(CS_ARCH_X86, CS_MODE_32)
         for va in candidates:
             res = extract_and_normalize_function(
                 md,
@@ -600,6 +797,7 @@ def cluster_pe_templates(
                 min_size=min_size,
                 max_size=max_size,
                 norm_level=norm_level,
+                md_lite=md_lite,
             )
             if res is None:
                 continue

@@ -1063,6 +1063,133 @@ uint FUN_{vas['giant_caller']:08x}(uint *param_1)
         finally:
             pe.close()
 
+    def test_raised_defaults_and_offline_from_cache_emission_without_ghidra(self) -> None:
+        """Verify raised caps (1 MiB, 120s, 4096 words) and offline --decomp-cache / --from-cache without invoking Ghidra."""
+        self.assertEqual(gbg.DEFAULT_MAX_SIZE, 1048576)
+        self.assertEqual(gbg.DEFAULT_PER_FUNC_TIMEOUT, 120)
+        self.assertEqual(gbg.DEFAULT_SCRATCH_WORDS, 4096)
+
+        pe_bytes, vas = _build_synthetic_pe32()
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            pe_path = tmp_path / "synth_cache.exe"
+            pe_path.write_bytes(pe_bytes)
+            cache_path = tmp_path / "giant_cache.json"
+
+            # 1. Verify default per_func_timeout=120 in build_ghidra_command.
+            proj_dir = tmp_path / "proj"
+            proj_dir.mkdir()
+            cmd_def, _ = gbg.build_ghidra_command(
+                headless=tmp_path / "analyzeHeadless.bat",
+                project_dir=proj_dir,
+                project_name="synth-giant",
+                image_path=pe_path,
+                va_list_path=tmp_path / "vas.json",
+                output_json_path=tmp_path / "out.json",
+            )
+            script_idx = cmd_def.index("ExportGiantDecomp.java")
+            self.assertEqual(cmd_def[script_idx + 3], "120")
+
+            # 2. Persist & merge a VA-keyed cache on disk, ensuring failed re-merge never clobbers ok.
+            va_hex = f"0x{vas['giant_leaf']:08x}"
+            batch_ok = {
+                "schema": gbg.DECOMP_SCHEMA,
+                "tool_version": "12.1.4-cache-test",
+                "program_name": pe_path.name,
+                "image_sha256": gbg.sha256_hex(pe_bytes),
+                "functions": [
+                    {
+                        "va": va_hex,
+                        "name": f"FUN_{vas['giant_leaf']:08x}",
+                        "calling_convention": "__cdecl",
+                        "return_type": "uint",
+                        "params": [
+                            {"name": "param_1", "type": "uint", "storage": "Stack[0x4]:4"},
+                            {"name": "param_2", "type": "uint", "storage": "Stack[0x8]:4"},
+                        ],
+                        "decompiled_c": (
+                            f"uint FUN_{vas['giant_leaf']:08x}(uint param_1, uint param_2) {{\n"
+                            "    return (param_1 ^ 0x13579bdfu) + param_2;\n"
+                            "}\n"
+                        ),
+                        "size": vas["giant_leaf_size"],
+                        "status": "ok",
+                        "error": None,
+                    }
+                ],
+            }
+            merged1 = gbg.merge_decomp_cache(cache_path, batch_ok)
+            self.assertEqual(merged1["schema"], gbg.CACHE_SCHEMA)
+            self.assertEqual(merged1["decompiled_count"], 1)
+            self.assertIn(va_hex, merged1["functions"])
+
+            batch_fail = {
+                "schema": gbg.DECOMP_SCHEMA,
+                "functions": [
+                    {"va": va_hex, "status": "error", "decompiled_c": "", "error": "timeout"},
+                ],
+            }
+            merged2 = gbg.merge_decomp_cache(cache_path, batch_fail)
+            self.assertEqual(merged2["decompiled_count"], 1)
+            self.assertEqual(merged2["functions"][va_hex]["status"], "ok")
+
+            # 3. Offline CLI `--emit-from-decomp --from-cache` and `--run-ghidra --from-cache`
+            #    must NEVER invoke Java/Ghidra (`subprocess.run`).
+            orig_subproc_run = gbg.subprocess.run
+
+            def _forbid_ghidra(*_args: object, **_kwargs: object) -> object:
+                raise AssertionError("subprocess.run (Ghidra) must NOT be invoked when using --from-cache!")
+
+            gbg.subprocess.run = _forbid_ghidra  # type: ignore[assignment]
+            try:
+                out_dir = tmp_path / "offline_prof"
+                rc = gbg.main([
+                    "--emit-from-decomp",
+                    "--image", str(pe_path),
+                    "--from-cache", str(cache_path),
+                    "--out-dir", str(out_dir),
+                    "--profile-name", "offline_cache_giant",
+                ])
+                self.assertEqual(rc, 0)
+                self.assertTrue((out_dir / "profile.json").is_file())
+                self.assertTrue((out_dir / "offline_cache_giant.hpp").is_file())
+                self.assertTrue((out_dir / "offline_cache_giant.cpp").is_file())
+                prof_json = json.loads((out_dir / "profile.json").read_text(encoding="utf-8"))
+                self.assertEqual(prof_json["metadata"]["function_count"], 1)
+                # Default scratch_words=4096 -> 16 KiB (0x4000) per function.
+                self.assertEqual(prof_json["buffers"]["scratch_buf"]["size"], "0x4000")
+
+                # Also verify `run_ghidra_batch` with `--decomp-cache` full hit skips Ghidra completely.
+                va_list_path = tmp_path / "req_vas.json"
+                va_list_path.write_text(json.dumps([va_hex]), encoding="utf-8")
+                out_decomp = tmp_path / "hit_decomp.json"
+                rep, mode = gbg.run_ghidra_batch(
+                    pe_path,
+                    va_list_path,
+                    out_decomp,
+                    project_dir=proj_dir,
+                    decomp_cache_path=cache_path,
+                )
+                self.assertEqual(mode, "cache")
+                self.assertEqual(rep["decompiled_count"], 1)
+                self.assertTrue(out_decomp.is_file())
+
+                # Also verify CLI `--run-ghidra --from-cache` skips Ghidra completely.
+                out_decomp2 = tmp_path / "from_cache_decomp.json"
+                rc2 = gbg.main([
+                    "--run-ghidra",
+                    "--image", str(pe_path),
+                    "--from-cache", str(cache_path),
+                    "--va-list", str(va_list_path),
+                    "--out", str(out_decomp2),
+                ])
+                self.assertEqual(rc2, 0)
+                self.assertTrue(out_decomp2.is_file())
+                rep2 = json.loads(out_decomp2.read_text(encoding="utf-8"))
+                self.assertEqual(rep2["decompiled_count"], 1)
+            finally:
+                gbg.subprocess.run = orig_subproc_run
+
 
 if __name__ == "__main__":
     unittest.main()
