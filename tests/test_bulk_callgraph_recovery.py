@@ -812,6 +812,143 @@ class TestBulkCallgraphRecovery(unittest.TestCase):
             self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
             self.assertEqual(width_report["summary"]["function_count"], 53)
 
+    def test_wave14_indexed_ptr_fnptr_ptr3_cached_iat_and_ptr2_range(self) -> None:
+        """Verify Wave 14 capabilities: arg-indexed ptr read/write, fnptr:ptr3, cached IAT, ptr2_range, ignore_ecx."""
+        image_base = 0x00400000
+        sec_align = 0x1000
+        file_align = 0x200
+        text_rva = 0x1000
+        text_va = image_base + text_rva
+        data_rva = 0x4000
+        data_va = image_base + data_rva
+        text_size = 0x3000
+        text = bytearray(b"\x90" * text_size)
+
+        callee0_va = text_va + 0x2800  # 0-arg cdecl/thiscall (ret)
+        callee1_va = text_va + 0x2840  # 1-arg cdecl (ret)
+        for cva, body in ((callee0_va, b"\xc3"), (callee1_va, b"\xc3")):
+            off = cva - text_va
+            text[off : off + len(body)] = body
+            text[off + len(body)] = 0xCC
+
+        g_iat0_va = data_va + 0x60
+
+        def slot_va(idx: int) -> int:
+            return text_va + 0x200 + idx * 0x80
+
+        func_specs: list[tuple[str, bytes]] = []
+
+        # 0: arg-indexed ptr_read + ptr_write (`mov edx, [ecx+4]; mov eax, [esp+4]; mov eax, [edx+eax*4]; mov [edx+4], 0x55; push eax; call callee1; add esp, 4; ret 4`)
+        va = slot_va(0)
+        code = bytearray(b"\x8b\x51\x04\x8b\x44\x24\x04\x8b\x04\x82\xc7\x42\x04\x55\x00\x00\x00\x50")
+        code += b"\xe8" + _rel32(va + len(code), callee1_va)
+        code += b"\x83\xc4\x04\xc2\x04\x00"
+        func_specs.append(("arg_indexed_ptr", bytes(code)))
+
+        # 1: fnptr:ptr3 (`mov eax, [ecx+4]; mov eax, [eax+8]; call dword ptr [eax+0x10]; ret`)
+        va = slot_va(1)
+        code = bytearray(b"\x8b\x41\x04\x8b\x40\x08\xff\x50\x10\xc3")
+        func_specs.append(("fnptr_ptr3", bytes(code)))
+
+        # 2: cached IAT load (`push esi; mov esi, [g_iat0_va]; call esi; call esi; pop esi; ret`)
+        va = slot_va(2)
+        code = bytearray(b"\x56\x8b\x35" + struct.pack("<I", g_iat0_va) + b"\xff\xd6\xff\xd6\x5e\xc3")
+        func_specs.append(("cached_iat", bytes(code)))
+
+        # 3: ptr2_range loop (`push esi; push edi; mov eax, [esp+12]; mov esi, [eax+4]; mov edi, [eax+8]; cmp esi, edi; je done; lp: mov ecx, [esi]; call callee0; add esi, 4; cmp esi, edi; jne lp; done: pop edi; pop esi; ret 4`)
+        va = slot_va(3)
+        code = bytearray(b"\x56\x57\x8b\x44\x24\x0c\x8b\x70\x04\x8b\x78\x08\x3b\xf7")
+        je_pos = len(code)
+        code += b"\x74\x00"
+        lp_pos = len(code)
+        code += b"\x8b\x0e"
+        code += b"\xe8" + _rel32(va + len(code), callee0_va)
+        code += b"\x83\xc6\x04\x3b\xf7"
+        jne_rel = lp_pos - (len(code) + 2)
+        code += struct.pack("<Bb", 0x75, jne_rel)
+        done_pos = len(code)
+        code[je_pos + 1] = done_pos - (je_pos + 2)
+        code += b"\x5f\x5e\xc2\x04\x00"
+        func_specs.append(("ptr2_range_loop", bytes(code)))
+
+        # 4: post-loop clobbered-ECX direct call (`push esi; xor esi, esi; lp: mov ecx, esi; call callee0; add esi, 1; cmp esi, [esp+8]; jb lp; call callee0; pop esi; ret 4`)
+        va = slot_va(4)
+        code = bytearray(b"\x56\x33\xf6")
+        lp_pos = len(code)
+        code += b"\x8b\xce"
+        code += b"\xe8" + _rel32(va + len(code), callee0_va)
+        code += b"\x83\xc6\x01\x3b\x74\x24\x08"
+        jb_rel = lp_pos - (len(code) + 2)
+        code += struct.pack("<Bb", 0x72, jb_rel)
+        code += b"\xe8" + _rel32(va + len(code), callee0_va)
+        code += b"\x5e\xc2\x04\x00"
+        func_specs.append(("post_loop_ignore_ecx", bytes(code)))
+
+        # Top-level dispatcher calling all 5 functions so scanner discovers them via E8
+        disp = bytearray()
+        for idx, (_name, body) in enumerate(func_specs):
+            fva = slot_va(idx)
+            off = fva - text_va
+            text[off : off + len(body)] = body
+            text[off + len(body)] = 0xCC
+            disp += b"\xe8" + _rel32(text_va + len(disp), fva)
+        disp += b"\xc3\xcc"
+        text[0 : len(disp)] = disp
+
+        data = bytearray(file_align)
+        dos = bytearray(0x80)
+        dos[0:2] = b"MZ"
+        struct.pack_into("<I", dos, 0x3C, 0x80)
+        pe_sig = b"PE\x00\x00"
+        coff = struct.pack("<HHIIIHH", 0x014C, 2, 0, 0, 0, 0xE0, 0x0102)
+        opt = struct.pack(
+            "<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII",
+            0x010B, 14, 0, text_size, file_align, 0, text_rva, text_rva, data_rva,
+            image_base, sec_align, file_align, 6, 0, 0, 0, 6, 0, 0, 0x5000, file_align,
+            0, 3, 0, 0x100000, 0x1000, 0x100000, 0x1000, 0, 16,
+        ) + (b"\x00" * (16 * 8))
+
+        def section_hdr(name: bytes, vsize: int, rva: int, raw_size: int, raw_ptr: int, chars: int) -> bytes:
+            return struct.pack("<8sIIIIIIHHI", name.ljust(8, b"\x00")[:8], vsize, rva, raw_size, raw_ptr, 0, 0, 0, 0, chars)
+
+        sec_headers = (
+            section_hdr(b".text", text_size, text_rva, text_size, 0x200, 0x60000020)
+            + section_hdr(b".data", file_align, data_rva, file_align, 0x200 + text_size, 0xC0000040)
+        )
+        headers = bytearray(dos + pe_sig + coff + opt + sec_headers)
+        headers.extend(b"\x00" * (file_align - len(headers)))
+        pe_bytes = bytes(headers + text + data)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synth_w14.exe"
+            pe_path.write_bytes(pe_bytes)
+            prof_dir = tmp_path / "synth_w14_prof"
+            census = bulk_callgraph_recovery.scan_callgraph_functions(pe_path)
+            self.assertEqual(census["auto_emittable_functions"], 5)
+            res = bulk_callgraph_recovery.emit_declarative_profile(
+                census, out_dir=prof_dir, profile_name="synth_w14_prof"
+            )
+            self.assertEqual(res["function_count"], 5)
+
+            emu_out = tmp_path / "emu_out"
+            subprocess.run(
+                [
+                    sys.executable, "-B", str(SRC_RECON_DIR / "run_profile.py"),
+                    "--profile", str(prof_dir / "profile.json"),
+                    "--image", str(pe_path),
+                    "--out", str(emu_out),
+                    "--emulate-only",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            width_report = classify_widths.classify_files([prof_dir / "synth_w14_prof.hpp"])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["function_count"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()
