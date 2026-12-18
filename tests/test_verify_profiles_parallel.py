@@ -431,6 +431,79 @@ class TestVerifyProfilesParallelAutoBisect(unittest.TestCase):
         self.assertNotIn("quarantine", report)
         self.assertNotIn("bisect", report["results"][0])
 
+    def test_in_process_persistent_pool_verifies_multiple_profiles_and_caches_pe(self) -> None:
+        paths = []
+        for idx in range(4):
+            pdir = self.root / f"inproc_clean_{idx}"
+            p, _ = create_synthetic_profile(
+                pdir, self.image_bytes, name=f"inproc_clean_{idx}", num_funcs=8
+            )
+            paths.append(p)
+
+        # Single-worker in-process verifies PE cache is populated and reused across all 4 profiles.
+        vpp._close_cached_pes()
+        report_1w = vpp.verify_profiles(
+            paths,
+            image_path=self.image_path,
+            launches=1,
+            workers=1,
+            in_process=True,
+        )
+        self.assertTrue(report_1w["all_passed"])
+        self.assertTrue(report_1w["in_process"])
+        self.assertEqual(report_1w["passed"], 4)
+        self.assertEqual(len(vpp._WORKER_PE_CACHE), 1)
+        self.assertIn(str(self.image_path.resolve()), vpp._WORKER_PE_CACHE)
+
+        # Multi-worker ProcessPoolExecutor persistent pool across 4 profiles with 2 workers.
+        report_2w = vpp.verify_profiles(
+            paths,
+            image_path=self.image_path,
+            launches=1,
+            workers=2,
+            in_process=True,
+        )
+        self.assertTrue(report_2w["all_passed"])
+        self.assertTrue(report_2w["in_process"])
+        self.assertEqual(report_2w["passed"], 4)
+        self.assertEqual(
+            [r["profile"] for r in report_2w["results"]],
+            [f"inproc_clean_{idx}" for idx in range(4)],
+        )
+
+    def test_in_process_cli_with_auto_bisect_isolates_fault(self) -> None:
+        pdir = self.root / "inproc_fault_8"
+        profile_path, va_strs = create_synthetic_profile(
+            pdir,
+            self.image_bytes,
+            name="inproc_fault_8",
+            num_funcs=8,
+            buggy_indices={3},
+        )
+        q_path = self.root / "inproc_fault_quarantine.json"
+        rc = vpp.main(
+            [
+                str(profile_path),
+                "--image",
+                str(self.image_path),
+                "--launches",
+                "1",
+                "--bisect-launches",
+                "1",
+                "--workers",
+                "1",
+                "--in-process",
+                "--auto-bisect",
+                "--allow-quarantined",
+                "--quarantine-file",
+                str(q_path),
+            ]
+        )
+        self.assertEqual(rc, 0)
+        q_data = json.loads(q_path.read_text(encoding="utf-8"))
+        self.assertEqual(q_data["quarantined_vas"], [va_strs[3]])
+        self.assertEqual(q_data["clean_count"], 7)
+
 
 if __name__ == "__main__":
     unittest.main()

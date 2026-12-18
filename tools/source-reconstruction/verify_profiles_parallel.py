@@ -9,6 +9,7 @@ exits 0 only if ALL profiles pass.
 from __future__ import annotations
 
 import argparse
+import atexit
 import concurrent.futures
 import copy
 from dataclasses import dataclass
@@ -34,6 +35,51 @@ import classify_widths  # noqa: E402
 RUN_PROFILE_SCRIPT = SCRIPT_DIR / "run_profile.py"
 DEFAULT_BFBC2_IMAGE = Path(r"C:\Games\Battlefield Bad Company 2\BFBC2Game.exe")
 QUARANTINE_SCHEMA = "win2win.quarantine-vas.v1"
+
+# Per-process cache for persistent --in-process workers:
+# resolved image path string -> (image_bytes, sha256_hex, parsed pefile.PE)
+_WORKER_PE_CACHE: dict[str, tuple[bytes, str, Any]] = {}
+
+
+def _close_cached_pes() -> None:
+    for _key, (_raw, _sha, pe_obj) in list(_WORKER_PE_CACHE.items()):
+        try:
+            pe_obj.close()
+        except Exception:
+            pass
+    _WORKER_PE_CACHE.clear()
+
+
+atexit.register(_close_cached_pes)
+
+
+def _get_cached_pe(image_path: Path) -> tuple[bytes, str, Any]:
+    """Load and cache the PE bytes, SHA-256, and parsed pefile.PE in this worker process."""
+    import pefile
+    import run_profile
+
+    key = str(image_path.resolve())
+    cached = _WORKER_PE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    raw = image_path.read_bytes()
+    sha = run_profile.digest(raw)
+    pe = pefile.PE(data=raw, fast_load=True)
+    entry = (raw, sha, pe)
+    _WORKER_PE_CACHE[key] = entry
+    return entry
+
+
+def _init_in_process_worker(image_path_str: str, worker_env: dict[str, str] | None) -> None:
+    """Persistent worker initializer: configure MSVC env, import run_profile once, cache PE."""
+    if str(SCRIPT_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPT_DIR))
+    if worker_env is not None:
+        os.environ.update(worker_env)
+    import build_win32  # noqa: F401
+    import run_profile  # noqa: F401
+
+    _get_cached_pe(Path(image_path_str))
 
 
 @dataclass(frozen=True)
@@ -333,6 +379,7 @@ def bisect_profile(
     emulate_only: bool = False,
     timeout_s: float = 300.0,
     env: dict[str, str] | None = None,
+    in_process: bool = False,
 ) -> dict[str, Any]:
     """Isolate all failing VAs in a failed profile using O(k log N) multi-fault bisection."""
     t0 = time.perf_counter()
@@ -393,6 +440,15 @@ def bisect_profile(
                 temp_profile_dir,
                 profile_dir,
             )
+            if in_process:
+                return verify_single_profile_in_process(
+                    sub_path,
+                    image_path=image_path,
+                    launches=probe_launches,
+                    graph_dir=graph_dir,
+                    emulate_only=emulate_only,
+                    timeout_s=timeout_s,
+                )
             return verify_single_profile(
                 sub_path,
                 image_path=image_path,
@@ -706,6 +762,236 @@ def verify_single_profile(
             }
 
 
+def _build_win32_fixture_in_process(
+    sources: list[Path],
+    exe: Path,
+    *,
+    entry_symbol: str | None = "fixture_start",
+    deterministic: bool = True,
+    timeout_s: float = 300.0,
+) -> subprocess.CompletedProcess[str]:
+    """Invoke cl.exe directly (matching build_win32.py) without spawning a Python wrapper."""
+    import build_win32
+
+    output = exe.resolve()
+    src_args = [str(p.resolve(strict=True)) for p in sources]
+    output.parent.mkdir(parents=True, exist_ok=True)
+    link_flags = ["/MACHINE:X86"]
+    if deterministic:
+        link_flags.extend(("/Brepro", "/INCREMENTAL:NO"))
+    if entry_symbol:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", entry_symbol):
+            raise ValueError(f"invalid entry symbol: {entry_symbol}")
+        link_flags.extend(["/ENTRY:" + entry_symbol, "/SUBSYSTEM:CONSOLE", "kernel32.lib"])
+    map_file = output.with_suffix(".map")
+    link_flags.extend(["/MAP:" + str(map_file), "/OPT:NOICF", "/OPT:NOREF"])
+    if not deterministic:
+        link_flags.append("/INCREMENTAL:NO")
+
+    proc = subprocess.run(
+        [
+            "cl.exe",
+            "/nologo",
+            "/MD",
+            "/O2",
+            "/EHsc",
+            "/std:c++20",
+            *src_args,
+            "/Fe:" + str(output),
+            "/link",
+            *link_flags,
+        ],
+        cwd=output.parent,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout_s,
+    )
+    if proc.returncode != 0:
+        return proc
+    if build_win32.pe_kind(output) != (0x14C, 0x10B):
+        raise ValueError("MSVC did not emit i386 PE32")
+    return proc
+
+
+def verify_single_profile_in_process(
+    profile_path: Path,
+    *,
+    image_path: Path,
+    launches: int = 10,
+    graph_dir: Path | None = None,
+    emulate_only: bool = False,
+    timeout_s: float = 300.0,
+) -> dict[str, Any]:
+    """Verify a single profile in-process using the worker's cached PE image and run_profile."""
+    import pefile
+    import run_profile
+
+    t0 = time.perf_counter()
+    resolved_profile = profile_path.resolve()
+    profile_dir = resolved_profile.parent
+    profile_name = profile_dir.name
+
+    try:
+        profile = json.loads(resolved_profile.read_bytes())
+        if isinstance(profile, dict) and profile.get("name"):
+            profile_name = str(profile["name"])
+        run_profile.require(
+            profile.get("schema") == run_profile.SCHEMA,
+            f"expected schema {run_profile.SCHEMA}",
+        )
+
+        _original_image, original_sha, pe = _get_cached_pe(image_path)
+        run_profile.require(
+            profile["image_sha256"] == original_sha,
+            f"image SHA-256 mismatch: expected {profile['image_sha256']}, got {original_sha}",
+        )
+
+        region_bytes = run_profile.verify_pe_bindings(pe, profile, graph_dir)
+        expected = run_profile.emulate_profile(pe, profile, use_snapshot_pool=True)
+
+        if emulate_only:
+            elapsed_s = round(time.perf_counter() - t0, 3)
+            return {
+                "profile": profile_name,
+                "path": str(profile_path),
+                "passed": True,
+                "returncode": 0,
+                "elapsed_s": elapsed_s,
+                "summary": f"{profile_name}: emulated {len(expected)} scenarios cleanly.",
+                "stdout": "",
+                "stderr": "",
+            }
+
+        with tempfile.TemporaryDirectory(prefix=f"w2w_vpp_{profile_name}_") as tmp:
+            exe = Path(tmp) / "fixture" / "fixture.exe"
+            sources = [profile_dir / rel for rel in profile["build"]["sources"]]
+            entry_symbol = profile["build"].get("entry_symbol", "fixture_start")
+            build_proc = _build_win32_fixture_in_process(
+                sources,
+                exe,
+                entry_symbol=entry_symbol,
+                deterministic=True,
+                timeout_s=timeout_s,
+            )
+            if build_proc.returncode != 0:
+                elapsed_s = round(time.perf_counter() - t0, 3)
+                detail = (build_proc.stdout.strip() or build_proc.stderr.strip()).splitlines()
+                return {
+                    "profile": profile_name,
+                    "path": str(profile_path),
+                    "passed": False,
+                    "returncode": build_proc.returncode,
+                    "elapsed_s": elapsed_s,
+                    "summary": detail[-1] if detail else f"cl.exe failed ({build_proc.returncode})",
+                    "stdout": build_proc.stdout,
+                    "stderr": build_proc.stderr,
+                }
+
+            observations, wrong = run_profile.run_native_u32_launches(
+                exe, expected, launches=launches
+            )
+
+            linked_checks = profile.get("linked_checks", ())
+            if linked_checks:
+                fixture_image = exe.read_bytes()
+                with pefile.PE(data=fixture_image, fast_load=True) as rebuilt:
+                    entry_sym_map = (
+                        "_" + entry_symbol
+                        if not entry_symbol.startswith("_")
+                        else entry_symbol
+                    )
+                    for check in linked_checks:
+                        sym_va, rebuilt_body, _ = run_profile.linked_body(
+                            exe, rebuilt, check["symbol"], entry_symbol=entry_sym_map
+                        )
+                        orig_region = profile["regions"][check["region"]]
+                        orig_start = run_profile.parse_int(orig_region["start"])
+                        orig_end = run_profile.parse_int(orig_region["end"])
+                        orig_body = region_bytes[check["region"]]
+                        run_profile.compare(
+                            orig_body, rebuilt_body, orig_start, sym_va, check["region"]
+                        )
+                        run_profile.relocations(pe, [(orig_start, orig_end)])
+                        run_profile.relocations(
+                            rebuilt, [(sym_va, sym_va + len(rebuilt_body))]
+                        )
+
+            if wrong is not None:
+                raise ValueError(
+                    f"{profile_name}: behavior first diverged on native launch {wrong + 1}"
+                )
+
+            elapsed_s = round(time.perf_counter() - t0, 3)
+            return {
+                "profile": profile_name,
+                "path": str(profile_path),
+                "passed": True,
+                "returncode": 0,
+                "elapsed_s": elapsed_s,
+                "summary": (
+                    f"{profile_name}: matched {len(expected)} scenarios across "
+                    f"{len(observations)} fresh native Win32 launches."
+                ),
+                "stdout": "",
+                "stderr": "",
+            }
+    except subprocess.TimeoutExpired as exc:
+        elapsed_s = round(time.perf_counter() - t0, 3)
+        return {
+            "profile": profile_name,
+            "path": str(profile_path),
+            "passed": False,
+            "returncode": -1,
+            "elapsed_s": elapsed_s,
+            "summary": f"TIMEOUT after {timeout_s}s",
+            "stdout": str(exc.stdout or ""),
+            "stderr": str(exc.stderr or ""),
+        }
+    except Exception as exc:
+        elapsed_s = round(time.perf_counter() - t0, 3)
+        err_msg = f"{type(exc).__name__}: {exc}"
+        return {
+            "profile": profile_name,
+            "path": str(profile_path),
+            "passed": False,
+            "returncode": 1,
+            "elapsed_s": elapsed_s,
+            "summary": err_msg,
+            "stdout": "",
+            "stderr": err_msg + "\n",
+        }
+
+
+def _in_process_worker_task(task: dict[str, Any]) -> dict[str, Any]:
+    """Top-level picklable worker entry point for ProcessPoolExecutor."""
+    profile_path = Path(task["profile_path"])
+    image_path = Path(task["image_path"])
+    graph_dir = Path(task["graph_dir"]) if task["graph_dir"] is not None else None
+    res = verify_single_profile_in_process(
+        profile_path,
+        image_path=image_path,
+        launches=int(task["launches"]),
+        graph_dir=graph_dir,
+        emulate_only=bool(task["emulate_only"]),
+        timeout_s=float(task["timeout_s"]),
+    )
+    if task["auto_bisect"] and not res["passed"]:
+        res["bisect"] = bisect_profile(
+            profile_path,
+            res,
+            image_path=image_path,
+            launches=int(task["launches"]),
+            bisect_launches=int(task["bisect_launches"]),
+            max_quarantine=int(task["max_quarantine"]),
+            graph_dir=graph_dir,
+            emulate_only=bool(task["emulate_only"]),
+            timeout_s=float(task["timeout_s"]),
+            in_process=True,
+        )
+    return res
+
+
 def verify_profiles(
     profile_paths: list[Path],
     *,
@@ -719,42 +1005,88 @@ def verify_profiles(
     bisect_launches: int = 1,
     max_quarantine: int = 32,
     allow_quarantined: bool = False,
+    in_process: bool = False,
 ) -> dict[str, Any]:
     """Verify multiple profiles concurrently and return a structured summary."""
     t_wall = time.perf_counter()
     max_workers = max(1, min(workers, len(profile_paths)))
     worker_env = None if emulate_only else capture_vcvars32_env()
 
-    def _run(p: Path) -> dict[str, Any]:
-        res = verify_single_profile(
-            p,
-            image_path=image_path,
-            launches=launches,
-            graph_dir=graph_dir,
-            emulate_only=emulate_only,
-            timeout_s=timeout_s,
-            env=worker_env,
-        )
-        if auto_bisect and not res["passed"]:
-            res["bisect"] = bisect_profile(
+    if in_process:
+        tasks = [
+            {
+                "profile_path": str(p),
+                "image_path": str(image_path),
+                "launches": launches,
+                "graph_dir": str(graph_dir) if graph_dir is not None else None,
+                "emulate_only": emulate_only,
+                "timeout_s": timeout_s,
+                "auto_bisect": auto_bisect,
+                "bisect_launches": bisect_launches,
+                "max_quarantine": max_quarantine,
+            }
+            for p in profile_paths
+        ]
+        if max_workers > 1 and len(profile_paths) > 1:
+            results: list[dict[str, Any]] = []
+            with concurrent.futures.ProcessPoolExecutor(
+                max_workers=max_workers,
+                initializer=_init_in_process_worker,
+                initargs=(str(image_path), worker_env),
+            ) as pool:
+                futures = [(p, pool.submit(_in_process_worker_task, t)) for p, t in zip(profile_paths, tasks)]
+                for p, fut in futures:
+                    try:
+                        # Allow extra headroom when auto_bisect runs multiple probes per profile.
+                        fut_timeout = None if auto_bisect else (timeout_s + 30.0)
+                        results.append(fut.result(timeout=fut_timeout))
+                    except concurrent.futures.TimeoutError:
+                        results.append(
+                            {
+                                "profile": p.parent.name,
+                                "path": str(p),
+                                "passed": False,
+                                "returncode": -1,
+                                "elapsed_s": round(timeout_s, 3),
+                                "summary": f"TIMEOUT after {timeout_s}s",
+                                "stdout": "",
+                                "stderr": f"TIMEOUT after {timeout_s}s\n",
+                            }
+                        )
+        else:
+            _init_in_process_worker(str(image_path), worker_env)
+            results = [_in_process_worker_task(t) for t in tasks]
+    else:
+        def _run(p: Path) -> dict[str, Any]:
+            res = verify_single_profile(
                 p,
-                res,
                 image_path=image_path,
                 launches=launches,
-                bisect_launches=bisect_launches,
-                max_quarantine=max_quarantine,
                 graph_dir=graph_dir,
                 emulate_only=emulate_only,
                 timeout_s=timeout_s,
                 env=worker_env,
             )
-        return res
+            if auto_bisect and not res["passed"]:
+                res["bisect"] = bisect_profile(
+                    p,
+                    res,
+                    image_path=image_path,
+                    launches=launches,
+                    bisect_launches=bisect_launches,
+                    max_quarantine=max_quarantine,
+                    graph_dir=graph_dir,
+                    emulate_only=emulate_only,
+                    timeout_s=timeout_s,
+                    env=worker_env,
+                )
+            return res
 
-    if max_workers > 1 and len(profile_paths) > 1:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-            results = list(pool.map(_run, profile_paths))
-    else:
-        results = [_run(p) for p in profile_paths]
+        if max_workers > 1 and len(profile_paths) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                results = list(pool.map(_run, profile_paths))
+        else:
+            results = [_run(p) for p in profile_paths]
 
     wall_s = round(time.perf_counter() - t_wall, 3)
     passed_count = sum(1 for r in results if r["passed"])
@@ -768,6 +1100,7 @@ def verify_profiles(
         "failed": failed_count,
         "workers": max_workers,
         "launches": launches,
+        "in_process": in_process,
         "wall_elapsed_s": wall_s,
         "results": results,
     }
@@ -872,6 +1205,14 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Exit 0 when --auto-bisect isolates failing VAs and the clean remainder passes.",
     )
+    parser.add_argument(
+        "--in-process",
+        action="store_true",
+        help=(
+            "Use a persistent worker pool that imports run_profile once and caches the parsed "
+            "PE image across profiles, avoiding repeated Python + PE-load startup per shard."
+        ),
+    )
     args = parser.parse_args(argv)
 
     image_path = args.image
@@ -900,6 +1241,7 @@ def main(argv: list[str] | None = None) -> int:
         bisect_launches=args.bisect_launches,
         max_quarantine=args.max_quarantine,
         allow_quarantined=args.allow_quarantined,
+        in_process=args.in_process,
     )
 
     if args.quarantine_file is not None:

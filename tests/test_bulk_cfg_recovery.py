@@ -952,6 +952,228 @@ class TestBulkCfgRecovery(unittest.TestCase):
             )
             self.assertEqual(w4_proc.returncode, 0, f"MSVC /W4 /WX failed:\n{w4_proc.stdout}\n{w4_proc.stderr}")
 
+    def test_wave47a_ltcg_live_in_regs_end_to_end(self) -> None:
+        """Verify Wave 47A LTCG live-in GPRs (eax/ebx/edx/esi/edi) & scalar xmm0 end-to-end."""
+        from capstone import CS_ARCH_X86, CS_MODE_32, Cs
+        import raise_cfg_to_typed_cpp
+        import widen_x64
+
+        image_base = 0x00400000
+        text_rva = 0x1000
+        text_va = image_base + text_rva
+        text_size = 0x2000
+        text = bytearray(b"\xcc" * text_size)
+
+        # 1. LTCG function with live-in esi (pointer), edi (int), edx (int), xmm0 (scalar float):
+        #   mov eax, [esi + 4]
+        #   add eax, edi
+        #   imul eax, edx
+        #   cvttss2si ecx, xmm0
+        #   add eax, ecx
+        #   mov [esi + 8], eax
+        #   ret
+        ltcg1_va = text_va + 0x200
+        c1 = bytearray()
+        c1 += b"\x8b\x46\x04"  # mov eax, [esi + 4]
+        c1 += b"\x03\xc7"  # add eax, edi
+        c1 += b"\x0f\xaf\xc2"  # imul eax, edx
+        c1 += b"\xf3\x0f\x2c\xc8"  # cvttss2si ecx, xmm0
+        c1 += b"\x03\xc1"  # add eax, ecx
+        c1 += b"\x89\x46\x08"  # mov [esi + 8], eax
+        c1 += b"\xc3"  # ret
+        text[0x200 : 0x200 + len(c1)] = c1
+
+        # 2. Multi-block LTCG function with live-in eax + ebx (ebx read only in non-entry blocks!):
+        #   test eax, eax
+        #   jz L_zero
+        #   add eax, ebx
+        #   add eax, 7
+        #   ret
+        # L_zero:
+        #   lea eax, [ebx + 0x10]
+        #   ret
+        ltcg2_va = text_va + 0x300
+        c2 = bytearray()
+        c2 += b"\x85\xc0"  # test eax, eax
+        c2 += b"\x74\x06"  # jz +6 (past 2+3+1 bytes)
+        c2 += b"\x03\xc3"  # add eax, ebx
+        c2 += b"\x83\xc0\x07"  # add eax, 7
+        c2 += b"\xc3"  # ret
+        c2 += b"\x8d\x43\x10"  # lea eax, [ebx + 0x10]
+        c2 += b"\xc3"  # ret
+        text[0x300 : 0x300 + len(c2)] = c2
+
+        disp = bytearray()
+        for target in (ltcg1_va, ltcg2_va):
+            disp += b"\xe8" + _rel32(text_va + 0x20 + len(disp), target)
+        disp += b"\xc3"
+        text[0x20 : 0x20 + len(disp)] = disp
+
+        dos_hdr = bytearray(0x80)
+        dos_hdr[0:2] = b"MZ"
+        struct.pack_into("<I", dos_hdr, 0x3C, 0x80)
+        pe_sig = b"PE\x00\x00"
+        coff = struct.pack("<HHIIIHH", 0x014C, 1, 0, 0, 0, 0xE0, 0x0102)
+        opt = bytearray(0xE0)
+        struct.pack_into("<H", opt, 0, 0x010B)
+        struct.pack_into("<I", opt, 16, text_rva + 0x20)
+        struct.pack_into("<I", opt, 28, image_base)
+        struct.pack_into("<I", opt, 32, 0x1000)
+        struct.pack_into("<I", opt, 36, 0x200)
+        struct.pack_into("<HH", opt, 40, 5, 1)
+        struct.pack_into("<HH", opt, 48, 5, 1)
+        struct.pack_into("<I", opt, 56, 0x3000)
+        struct.pack_into("<I", opt, 60, 0x200)
+        struct.pack_into("<H", opt, 68, 3)
+        struct.pack_into("<I", opt, 92, 16)
+        sec = struct.pack("<8sIIIIIIHHI", b".text\x00\x00\x00", text_size, text_rva, text_size, 0x200, 0, 0, 0, 0, 0x60000020)
+        headers = (bytes(dos_hdr) + pe_sig + coff + bytes(opt) + sec).ljust(0x200, b"\x00")
+        pe_bytes = headers + bytes(text)
+
+        with tempfile.TemporaryDirectory(prefix="w2w_cfg_w47a_") as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synthetic_ltcg.exe"
+            pe_path.write_bytes(pe_bytes)
+            view = bulk_cfg_recovery.load_pe_view(pe_path)
+            md = Cs(CS_ARCH_X86, CS_MODE_32)
+            md.detail = True
+
+            # 1. Feature gate check
+            f1_off = bulk_cfg_recovery.build_cfg_function(view, ltcg1_va, md, allow_ltcg_regs=False)
+            self.assertFalse(f1_off.emittable)
+            self.assertIn(f1_off.reject_reason, ("live_in_callee_saved", "live_in_edx", "live_in_xmm"))
+
+            f1_on = bulk_cfg_recovery.build_cfg_function(view, ltcg1_va, md, allow_ltcg_regs=True)
+            self.assertTrue(f1_on.emittable, f1_on.reject_reason)
+            self.assertEqual(f1_on.calling_conv, "ltcg")
+            self.assertEqual(f1_on.live_in_gprs, ["edx", "esi", "edi"])
+            self.assertEqual(f1_on.live_in_xmms, ["xmm0"])
+            self.assertIn("esi", f1_on.ptr_gprs)
+
+            f2_on = bulk_cfg_recovery.build_cfg_function(view, ltcg2_va, md, allow_ltcg_regs=True)
+            self.assertTrue(f2_on.emittable, f2_on.reject_reason)
+            self.assertEqual(f2_on.calling_conv, "ltcg")
+            self.assertEqual(f2_on.live_in_gprs, ["eax", "ebx"])
+            self.assertEqual(f2_on.live_in_xmms, [])
+
+            # 2. Emit declarative profile
+            prof_dir = tmp_path / "synth_ltcg_profile"
+            emit_res = bulk_cfg_recovery.emit_cfg_profile(
+                pe_path,
+                "synth_ltcg_profile",
+                prof_dir,
+                scan_mode="calls",
+                limit=10,
+            )
+            emitted_vas = {int(v, 16) for v in emit_res["vas"]}
+            self.assertIn(ltcg1_va, emitted_vas)
+            self.assertIn(ltcg2_va, emitted_vas)
+
+            # 3. Verify run_profile.py --launches 3 BEFORE raising
+            env = verify_profiles_parallel.capture_vcvars32_env()
+            proc_pre = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SRC_RECON_DIR / "run_profile.py"),
+                    "--profile",
+                    str(prof_dir / "profile.json"),
+                    "--image",
+                    str(pe_path),
+                    "--out",
+                    str(tmp_path / "run_pre"),
+                    "--launches",
+                    "3",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(
+                proc_pre.returncode,
+                0,
+                f"run_profile (pre-raise) failed:\nSTDOUT:\n{proc_pre.stdout}\nSTDERR:\n{proc_pre.stderr}",
+            )
+
+            # 4. Run raise_cfg_to_typed_cpp.py --in-place and verify raised parity!
+            raise_rep = raise_cfg_to_typed_cpp.raise_profile_dir(prof_dir, prof_dir)
+            self.assertEqual(raise_rep["raised_functions"], 2)
+            self.assertEqual(raise_rep["fallback_functions"], 0)
+
+            proc_post = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SRC_RECON_DIR / "run_profile.py"),
+                    "--profile",
+                    str(prof_dir / "profile.json"),
+                    "--image",
+                    str(pe_path),
+                    "--out",
+                    str(tmp_path / "run_post"),
+                    "--launches",
+                    "3",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(
+                proc_post.returncode,
+                0,
+                f"run_profile (post-raise) failed:\nSTDOUT:\n{proc_post.stdout}\nSTDERR:\n{proc_post.stderr}",
+            )
+
+            # 5. classify_widths -> 0 unknown
+            width_report = classify_widths.classify_files([prof_dir / "synth_ltcg_profile.hpp"])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+
+            # 6. widen_x64 --check-only -> 0 violations
+            manifest_path = tmp_path / "widen_manifest.json"
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "schema": "win2win.x64-widening-manifest.v1",
+                        "module": "synth_ltcg_profile",
+                        "sources": [
+                            str(prof_dir / "synth_ltcg_profile.hpp"),
+                            str(prof_dir / "synth_ltcg_profile.cpp"),
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            widen_rep = widen_x64.run_widening(manifest_path, tmp_path / "widen_out", check_only=True)
+            self.assertEqual(len(widen_rep["rejected_violations"]), 0, json.dumps(widen_rep, indent=2))
+            self.assertTrue(widen_rep.get("x64_syntax_check_passed", False), json.dumps(widen_rep, indent=2))
+
+            # 7. MSVC /W4 /WX
+            cl_exe = shutil.which("cl.exe", path=env.get("PATH") or env.get("Path"))
+            self.assertIsNotNone(cl_exe)
+            w4_proc = subprocess.run(
+                [
+                    cl_exe,
+                    "/nologo",
+                    "/c",
+                    "/W4",
+                    "/WX",
+                    "/O2",
+                    "/EHsc",
+                    "/std:c++20",
+                    str(prof_dir / "synth_ltcg_profile.cpp"),
+                    str(prof_dir / "fixture_entry.cpp"),
+                ],
+                cwd=str(tmp_path),
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(w4_proc.returncode, 0, f"MSVC /W4 /WX failed:\n{w4_proc.stdout}\n{w4_proc.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2056,9 +2056,9 @@ def normalize_pointer_to_int_stores(
             elif base_var in i32_ptrs:
                 helper = "to_i32"
         else:
-            if lhs in u32_scalars:
+            if lhs in u32_scalars or re.fullmatch(r"_?DAT_[0-9a-fA-F]{8}|uRam[0-9a-fA-F]{8}", lhs):
                 helper = "to_u32"
-            elif lhs in i32_scalars:
+            elif lhs in i32_scalars or re.fullmatch(r"iRam[0-9a-fA-F]{8}", lhs):
                 helper = "to_i32"
         if helper is None:
             return m.group(0)
@@ -2094,27 +2094,39 @@ def resolve_pe_data_globals(
     pe: pefile.PE,
     image_base: int,
     existing_globals: dict[str, str],
+    mutable_globals: dict[str, tuple[str, str]] | None = None,
 ) -> None:
     """Resolve Ghidra global data references (`_DAT_`, `DAT_`, `UNK_`, `uRam`, `fRam`, `iRam`, `dRam`)
-    from PE sections into C++20 declarations initialized with real PE image bytes."""
+    from PE sections into C++20 declarations initialized with real PE image bytes.
+
+    Written globals are emitted as mutable `static` variables and recorded in `mutable_globals`
+    so `win2win_reset_pe_globals()` resets them to their initial PE image bytes before every scenario.
+    """
     for m in _PE_GLOBAL_SYM_RE.finditer(body):
         sym = m.group(1)
         prefix = m.group(2)
         va = int(m.group(3), 16)
-        if sym in existing_globals:
-            continue
         is_written = bool(re.search(rf"\b{re.escape(sym)}\s*(?:[+\-*/%&|^]?=[^=]|\+\+|--)", body))
         is_addr_taken = bool(re.search(rf"&\s*{re.escape(sym)}\b", body))
         rva = va - image_base
         if rva < 0:
             continue
 
+        if sym in existing_globals:
+            # If a later function in the same profile writes to a previously const global,
+            # upgrade it to mutable and record its initial PE reset expression.
+            if (is_written or is_addr_taken) and "static const " in existing_globals[sym]:
+                existing_globals[sym] = existing_globals[sym].replace("static const ", "static ", 1)
+                if mutable_globals is not None and sym not in mutable_globals:
+                    m_init = re.search(rf"\b{re.escape(sym)}\s*=\s*([^;]+);", existing_globals[sym])
+                    if m_init:
+                        mutable_globals[sym] = ("scalar", m_init.group(1).strip())
+            continue
+
         # `UNK_xxxxxxxx` is always an address-taken PE data/string/table reference;
         # emit a 64-byte backing buffer + byte reference so `&UNK_xxxxxxxx` decays
         # cleanly to `std::uint8_t*` while pointing at real PE image bytes.
         if prefix == "UNK_":
-            if is_written:
-                continue
             raw64 = _read_pe_bytes_or_bss(pe, rva, 64)
             if raw64 is None:
                 continue
@@ -2123,53 +2135,48 @@ def resolve_pe_data_globals(
                 f"[[maybe_unused]] static std::uint8_t {sym}_buf[64] = {{{byte_list}}};\n"
                 f"[[maybe_unused]] static std::uint8_t& {sym} = {sym}_buf[0];"
             )
+            if mutable_globals is not None and (is_written or is_addr_taken):
+                mutable_globals[sym] = ("buf64", byte_list)
             continue
 
-        # Skip address-taken or written `DAT_`/`*Ram` globals when used as scalars,
-        # except pure address-taken `DAT_`/`_DAT_` (no bare non-& uses) which can be
-        # materialized as a 64-byte PE data buffer like `UNK_`.
-        if is_addr_taken:
-            if prefix in ("DAT_", "_DAT_") and not is_written:
-                bare_uses = re.findall(rf"(?<!&)\b{re.escape(sym)}\b", body)
-                if not bare_uses:
-                    raw64 = _read_pe_bytes_or_bss(pe, rva, 64)
-                    if raw64 is not None:
-                        byte_list = ", ".join(f"0x{b:02x}u" for b in raw64)
-                        existing_globals[sym] = (
-                            f"[[maybe_unused]] static std::uint8_t {sym}_buf[64] = {{{byte_list}}};\n"
-                            f"[[maybe_unused]] static std::uint8_t& {sym} = {sym}_buf[0];"
-                        )
-            continue
-        if is_written:
-            continue
+        # Pure address-taken `DAT_`/`_DAT_` (no bare non-& uses) materializes as a 64-byte PE buffer.
+        if is_addr_taken and prefix in ("DAT_", "_DAT_") and not is_written:
+            bare_uses = re.findall(rf"(?<!&)\b{re.escape(sym)}\b", body)
+            if not bare_uses:
+                raw64 = _read_pe_bytes_or_bss(pe, rva, 64)
+                if raw64 is not None:
+                    byte_list = ", ".join(f"0x{b:02x}u" for b in raw64)
+                    existing_globals[sym] = (
+                        f"[[maybe_unused]] static std::uint8_t {sym}_buf[64] = {{{byte_list}}};\n"
+                        f"[[maybe_unused]] static std::uint8_t& {sym} = {sym}_buf[0];"
+                    )
+                    if mutable_globals is not None:
+                        mutable_globals[sym] = ("buf64", byte_list)
+                continue
 
         width = 8 if prefix == "dRam" else 4
         raw = _read_pe_bytes_or_bss(pe, rva, width)
         if raw is None or len(raw) != width:
             continue
+        is_mutable = is_written or is_addr_taken
+        const_kw = "" if is_mutable else "const "
+
         if prefix == "fRam":
             bits = struct.unpack("<I", raw)[0]
-            existing_globals[sym] = (
-                f"[[maybe_unused]] static const float {sym} = "
-                f"win2win::ghidra_intrinsics::u32_to_f32(0x{bits:08x}u);"
-            )
+            init_expr = f"win2win::ghidra_intrinsics::u32_to_f32(0x{bits:08x}u)"
+            cpp_type = "float"
         elif prefix == "dRam":
             bits = struct.unpack("<Q", raw)[0]
-            existing_globals[sym] = (
-                f"[[maybe_unused]] static const double {sym} = "
-                f"win2win::ghidra_intrinsics::u64_to_f64(0x{bits:016x}ULL);"
-            )
+            init_expr = f"win2win::ghidra_intrinsics::u64_to_f64(0x{bits:016x}ULL)"
+            cpp_type = "double"
         elif prefix == "iRam":
             bits = struct.unpack("<I", raw)[0]
-            existing_globals[sym] = (
-                f"[[maybe_unused]] static const std::int32_t {sym} = "
-                f"static_cast<std::int32_t>(0x{bits:08x}u);"
-            )
+            init_expr = f"static_cast<std::int32_t>(0x{bits:08x}u)"
+            cpp_type = "std::int32_t"
         elif prefix == "uRam":
             bits = struct.unpack("<I", raw)[0]
-            existing_globals[sym] = (
-                f"[[maybe_unused]] static const std::uint32_t {sym} = 0x{bits:08x}u;"
-            )
+            init_expr = f"0x{bits:08x}u"
+            cpp_type = "std::uint32_t"
         else:
             # `_DAT_xxxxxxxx` or `DAT_xxxxxxxx`: infer float vs uint32_t from surrounding line usage.
             bits = struct.unpack("<I", raw)[0]
@@ -2180,14 +2187,15 @@ def resolve_pe_data_globals(
                         is_float_use = True
                         break
             if is_float_use:
-                existing_globals[sym] = (
-                    f"[[maybe_unused]] static const float {sym} = "
-                    f"win2win::ghidra_intrinsics::u32_to_f32(0x{bits:08x}u);"
-                )
+                init_expr = f"win2win::ghidra_intrinsics::u32_to_f32(0x{bits:08x}u)"
+                cpp_type = "float"
             else:
-                existing_globals[sym] = (
-                    f"[[maybe_unused]] static const std::uint32_t {sym} = 0x{bits:08x}u;"
-                )
+                init_expr = f"0x{bits:08x}u"
+                cpp_type = "std::uint32_t"
+
+        existing_globals[sym] = f"[[maybe_unused]] static {const_kw}{cpp_type} {sym} = {init_expr};"
+        if is_mutable and mutable_globals is not None:
+            mutable_globals[sym] = ("scalar", init_expr)
 
 
 def _collect_pe_data_regions(
@@ -3167,6 +3175,215 @@ def _load_pe_cached(image_path: Path) -> tuple[pefile.PE, str, int, int, int, di
     return pe, image_sha, image_base, text_va_base, text_va_end, iat_map
 
 
+def _coalesce_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Merge overlapping or adjacent `[lo, hi)` byte ranges."""
+    if not ranges:
+        return []
+    ordered = sorted((lo, hi) for lo, hi in ranges if hi > lo)
+    if not ordered:
+        return []
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for lo, hi in ordered[1:]:
+        if lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def apply_lazy_pages_to_profile(
+    profile: dict[str, Any],
+    probe_result: dict[str, Any],
+) -> bool:
+    """Merge fault-discovered PE data/BSS and extra buffer pages into `profile` in-place.
+
+    Returns True if `profile` was modified.
+    """
+    pe_data_new: list[tuple[int, int]] = list(probe_result.get("pe_data_pages") or ())
+    pe_bss_new: list[tuple[int, int]] = list(probe_result.get("pe_bss_pages") or ())
+    extra_buf_new: list[tuple[int, int]] = list(probe_result.get("extra_buf_pages") or ())
+    if not (pe_data_new or pe_bss_new or extra_buf_new):
+        return False
+
+    modified = False
+
+    if pe_data_new:
+        existing_data: list[tuple[int, int]] = []
+        for spec in profile.get("data_regions", {}).values():
+            existing_data.append((parse_va(spec["start"]), parse_va(spec["end"])))
+        merged_data = _coalesce_ranges(existing_data + pe_data_new)
+        profile["data_regions"] = {
+            f"pe_data_{idx}": {"start": f"0x{lo:08x}", "end": f"0x{hi:08x}"}
+            for idx, (lo, hi) in enumerate(merged_data)
+        }
+        modified = True
+
+    # Track already-covered 4KB pages across existing buffers & data_regions so we never collide.
+    covered_pages: set[int] = set()
+    for spec in profile.get("buffers", {}).values():
+        b_va = parse_va(spec["va"])
+        b_sz = parse_va(spec["size"])
+        for p in range(b_va & ~0xFFF, ((b_va + max(1, b_sz) - 1) & ~0xFFF) + 0x1000, 0x1000):
+            covered_pages.add(p)
+    for spec in profile.get("data_regions", {}).values():
+        d_lo = parse_va(spec["start"])
+        d_hi = parse_va(spec["end"])
+        for p in range(d_lo & ~0xFFF, ((max(d_lo + 1, d_hi) - 1) & ~0xFFF) + 0x1000, 0x1000):
+            covered_pages.add(p)
+
+    buffers = profile.setdefault("buffers", {})
+    for prefix, raw_pages in (("lazy_bss", pe_bss_new), ("lazy_buf", extra_buf_new)):
+        filtered: list[tuple[int, int]] = []
+        for lo, hi in raw_pages:
+            p_lo = lo & ~0xFFF
+            p_hi = ((max(lo + 1, hi) - 1) & ~0xFFF) + 0x1000
+            for p in range(p_lo, p_hi, 0x1000):
+                if p not in covered_pages:
+                    filtered.append((p, p + 0x1000))
+                    covered_pages.add(p)
+        if not filtered:
+            continue
+        merged_bufs = _coalesce_ranges(filtered)
+        existing_idx = sum(1 for k in buffers if k.startswith(f"{prefix}_"))
+        for idx, (lo, hi) in enumerate(merged_bufs, start=existing_idx):
+            buffers[f"{prefix}_{idx}"] = {
+                "va": f"0x{lo:08x}",
+                "size": f"0x{hi - lo:x}",
+                "fill": 0,
+            }
+            modified = True
+
+    return modified
+
+
+def discover_lazy_unmapped_pages(
+    pe: pefile.PE,
+    profile: dict[str, Any],
+    *,
+    max_pages_per_func: int = 16,
+    min_addr: int = 0x10000,
+) -> dict[str, Any]:
+    """Run a bounded Unicorn `UC_HOOK_MEM_UNMAPPED` probe to discover missing PE/data pages.
+
+    When emulation hits `UC_ERR_READ_UNMAPPED` or `UC_ERR_WRITE_UNMAPPED` at a non-NULL
+    address (`min_addr <= addr < 0xFFFF0000`), maps up to `max_pages_per_func` faulted 4KB
+    pages per function:
+      - Pages inside any PE section's raw-backed range are populated with real PE bytes
+        and returned in `pe_data_pages` (for `profile["data_regions"]`).
+      - Pages inside a PE section's `.bss` tail are zero-filled and returned in `pe_bss_pages`
+        (for `profile["buffers"]`).
+      - Non-PE faulted data pages (e.g. extended stack or high-offset struct targets) are
+        zero-filled and returned in `extra_buf_pages` (for `profile["buffers"]`).
+    """
+    from unicorn import UC_HOOK_MEM_READ_UNMAPPED, UC_HOOK_MEM_WRITE_UNMAPPED
+    import run_profile as rp
+
+    image_base = pe.OPTIONAL_HEADER.ImageBase
+    pe_secs: list[tuple[int, int, int]] = []
+    for sec in pe.sections:
+        s_lo = image_base + sec.VirtualAddress
+        s_raw_hi = s_lo + min(sec.SizeOfRawData, sec.Misc_VirtualSize or sec.SizeOfRawData)
+        s_virt_hi = s_lo + max(sec.Misc_VirtualSize, sec.SizeOfRawData)
+        if s_virt_hi > s_lo:
+            pe_secs.append((s_lo, s_raw_hi, s_virt_hi))
+
+    max_total_pages = max(1, int(max_pages_per_func)) * max(1, len(profile.get("regions", {})))
+    discovered_pe_data: set[tuple[int, int]] = set()
+    discovered_pe_bss: set[tuple[int, int]] = set()
+    discovered_extra_bufs: set[tuple[int, int]] = set()
+    all_faulted_pages: set[int] = set()
+
+    working_profile: dict[str, Any] = dict(profile)
+    working_profile["data_regions"] = dict(profile.get("data_regions", {}))
+    working_profile["buffers"] = dict(profile.get("buffers", {}))
+
+    try:
+        for sc in working_profile.get("scenarios", ()):
+            pool = rp.UnicornSnapshotPool(pe, working_profile)
+            sc_pe_data: list[tuple[int, int]] = []
+            sc_pe_bss: list[tuple[int, int]] = []
+            sc_extra: list[tuple[int, int]] = []
+            sc_faulted: set[int] = set()
+
+            def _unmapped_hook(uc, _access, address, _size, _value, _user_data):
+                addr = int(address) & 0xFFFFFFFF
+                if addr < min_addr or addr >= 0xFFFF0000:
+                    return False
+                page = addr & ~0xFFF
+                if page in sc_faulted or page in pool.emu._mapped:
+                    return False
+                if len(all_faulted_pages) >= max_total_pages:
+                    return False
+
+                for s_lo, s_raw_hi, s_virt_hi in pe_secs:
+                    if s_lo <= addr < s_virt_hi:
+                        uc.mem_map(page, 0x1000)
+                        pool.emu._mapped.add(page)
+                        raw_lo = max(s_lo, page)
+                        raw_hi = min(s_raw_hi, page + 0x1000)
+                        if raw_hi > raw_lo:
+                            raw_bytes = pe.get_data(raw_lo - image_base, raw_hi - raw_lo)
+                            if raw_bytes:
+                                uc.mem_write(raw_lo, raw_bytes)
+                            pair = (raw_lo, raw_hi)
+                            discovered_pe_data.add(pair)
+                            sc_pe_data.append(pair)
+                        else:
+                            pair = (page, page + 0x1000)
+                            discovered_pe_bss.add(pair)
+                            sc_pe_bss.append(pair)
+                        sc_faulted.add(page)
+                        all_faulted_pages.add(page)
+                        return True
+
+                # Non-PE unmapped data address >= min_addr
+                uc.mem_map(page, 0x1000)
+                pool.emu._mapped.add(page)
+                pair = (page, page + 0x1000)
+                discovered_extra_bufs.add(pair)
+                sc_extra.append(pair)
+                sc_faulted.add(page)
+                all_faulted_pages.add(page)
+                return True
+
+            hook_handle = pool.emu.uc.hook_add(
+                UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED,
+                _unmapped_hook,
+            )
+            try:
+                pool.emulate_scenario(sc)
+            finally:
+                pool.emu.uc.hook_del(hook_handle)
+
+            if sc_pe_data or sc_pe_bss or sc_extra:
+                apply_lazy_pages_to_profile(
+                    working_profile,
+                    {
+                        "pe_data_pages": sc_pe_data,
+                        "pe_bss_pages": sc_pe_bss,
+                        "extra_buf_pages": sc_extra,
+                    },
+                )
+    except Exception as exc:
+        return {
+            "ok": False,
+            "pe_data_pages": sorted(discovered_pe_data),
+            "pe_bss_pages": sorted(discovered_pe_bss),
+            "extra_buf_pages": sorted(discovered_extra_bufs),
+            "total_discovered_pages": len(all_faulted_pages),
+            "error": str(exc),
+        }
+
+    return {
+        "ok": True,
+        "pe_data_pages": sorted(discovered_pe_data),
+        "pe_bss_pages": sorted(discovered_pe_bss),
+        "extra_buf_pages": sorted(discovered_extra_bufs),
+        "total_discovered_pages": len(all_faulted_pages),
+        "error": None,
+    }
+
+
 def emit_profile_from_decomp(
     decomp_data: dict[str, Any],
     *,
@@ -3178,6 +3395,7 @@ def emit_profile_from_decomp(
     scratch_words: int = DEFAULT_SCRATCH_WORDS,
     zero_seed_scratch: bool = False,
     acyclic_ptr_seed: bool = False,
+    lazy_page_probe: bool = False,
 ) -> dict[str, Any]:
     """Emit a `win2win.reconstruction-profile.v1` profile from Ghidra batch JSON."""
     pe, image_sha, image_base, text_va_base, text_va_end, iat_map = _load_pe_cached(image_path)
@@ -3205,6 +3423,7 @@ def emit_profile_from_decomp(
     profile_imports: dict[str, dict[str, Any]] = {}
     iat_stubs: dict[str, dict[str, Any]] = {}
     pe_data_globals: dict[str, str] = {}
+    mutable_pe_globals: dict[str, tuple[str, str]] = {}
     pe_data_pages: set[tuple[int, int]] = set()
     pe_bss_pages: set[tuple[int, int]] = set()
     needs_ext_stack = False
@@ -3278,7 +3497,7 @@ def emit_profile_from_decomp(
             params_norm = promote_ptr_like_int_params(body, params_norm)
             if was_ptr_ret:
                 body = wrap_pointer_returns_to_u32(body)
-            resolve_pe_data_globals(body, pe, image_base, pe_data_globals)
+            resolve_pe_data_globals(body, pe, image_base, pe_data_globals, mutable_pe_globals)
             body_global_vas = {int(m.group(3), 16) for m in _PE_GLOBAL_SYM_RE.finditer(body)}
             _collect_pe_data_regions(
                 pe, image_base, raw_code, va, body_global_vas, pe_data_pages, pe_bss_pages
@@ -3499,7 +3718,7 @@ def emit_profile_from_decomp(
     # Each entry: (slot_byte_off_in_fn_buf, stub_va, returns_ptr)
     per_fn_vtable_seeds: list[list[tuple[int, int, bool]]] = []
     vtable_stub_by_key: dict[tuple[int, bool], int] = {}
-    vtable_stub_base = 0x2FFFD000
+    vtable_stub_base = 0x2FFFC000
 
     def _get_vtable_stub_va(stdcall_b: int, returns_ptr: bool) -> int:
         key = (stdcall_b, returns_ptr)
@@ -3577,11 +3796,22 @@ def emit_profile_from_decomp(
     if ext_callee_stubs or pe_data_globals or has_ptr_ret_stubs:
         stub_helper_lines.append("namespace {")
         if has_ptr_ret_stubs:
-            stub_helper_lines.append("[[maybe_unused]] static std::uint8_t g_stub_ret_buf[4096] = {};")
+            stub_helper_lines.extend([
+                "struct StubRetStorage {",
+                "    std::uint32_t headroom[128];",
+                "    std::uint8_t data[4096];",
+                "};",
+                "[[maybe_unused]] static StubRetStorage g_stub_ret_blk = {};",
+                "[[maybe_unused]] static std::uint8_t* const g_stub_ret_buf = g_stub_ret_blk.data;",
+            ])
             if stub_ret_vt_seeds:
                 stub_helper_lines.append("[[maybe_unused]] static std::uint32_t __cdecl stub_ret_vtable_noop(...) noexcept { return 0u; }")
         for sym in sorted(pe_data_globals):
             stub_helper_lines.append(pe_data_globals[sym])
+            if sym in mutable_pe_globals and mutable_pe_globals[sym][0] == "buf64":
+                stub_helper_lines.append(
+                    f"[[maybe_unused]] static const std::uint8_t {sym}_init[64] = {{{mutable_pe_globals[sym][1]}}};"
+                )
         for ext_name in sorted(ext_callee_stubs):
             if zero_seed_scratch and ext_name in ptr_returning_callees:
                 stub_helper_lines.append(
@@ -3593,10 +3823,21 @@ def emit_profile_from_decomp(
                     f"[[maybe_unused]] inline std::uint32_t {ext_name}(...) noexcept {{ return 0u; }}"
                 )
         stub_helper_lines.append("} // namespace")
+        if mutable_pe_globals:
+            stub_helper_lines.append('extern "C" void __cdecl win2win_reset_pe_globals() noexcept {')
+            for sym in sorted(mutable_pe_globals):
+                kind, init_val = mutable_pe_globals[sym]
+                if kind == "buf64":
+                    stub_helper_lines.append(f"    std::memcpy({sym}_buf, {sym}_init, 64u);")
+                else:
+                    stub_helper_lines.append(f"    {sym} = {init_val};")
+            stub_helper_lines.append("}")
         if has_ptr_ret_stubs:
             reset_body: list[str] = [
-                "    volatile std::uint8_t* p = g_stub_ret_buf;",
-                "    for (std::size_t i = 0u; i < sizeof(g_stub_ret_buf); ++i) { p[i] = 0u; }",
+                "    volatile std::uint32_t* hr = g_stub_ret_blk.headroom;",
+                "    for (std::size_t i = 0u; i < 128u; ++i) { hr[i] = 0u; }",
+                "    volatile std::uint8_t* p = g_stub_ret_blk.data;",
+                "    for (std::size_t i = 0u; i < sizeof(g_stub_ret_blk.data); ++i) { p[i] = 0u; }",
             ]
             if stub_ret_ptr_seeds or stub_ret_vt_seeds:
                 for dst_off, tgt_off in stub_ret_ptr_seeds:
@@ -3865,11 +4106,14 @@ def emit_profile_from_decomp(
     )
 
     ext_decls: list[str] = []
+    if mutable_pe_globals:
+        ext_decls.append('extern "C" void __cdecl win2win_reset_pe_globals() noexcept;')
     if has_ptr_ret_stubs:
         ext_decls.append('extern "C" void __cdecl win2win_reset_stub_ret_buf() noexcept;')
     if any_vtable_ptr_ret:
         ext_decls.append('extern "C" std::uintptr_t __cdecl win2win_vtable_ptr_stub(...) noexcept;')
     ext_decls_block = ("\n".join(ext_decls) + "\n\n") if ext_decls else ""
+    pe_globals_reset_call = "    win2win_reset_pe_globals();\n" if mutable_pe_globals else ""
 
     fixture_cpp = f"""#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -3903,7 +4147,7 @@ std::uint32_t scenario_arg(int scenario, std::uint32_t func_idx, std::uint32_t a
 }}
 
 void run_scenario(HANDLE out, int scenario) {{
-    volatile std::uint32_t* headroom_init = g_scratch_blk.headroom;
+{pe_globals_reset_call}    volatile std::uint32_t* headroom_init = g_scratch_blk.headroom;
     for (std::size_t i = 0u; i < 128u; ++i) {{
         headroom_init[i] = 0u;
     }}
@@ -3970,6 +4214,11 @@ extern "C" void __stdcall fixture_start() {{
         },
     }
     if has_ptr_ret_stubs:
+        profile_buffers["stub_ret_headroom"] = {
+            "va": "0x2fffd000",
+            "size": "0x1000",
+            "fill": 0,
+        }
         profile_buffers["stub_ret_buf"] = {
             "va": "0x2fffe000",
             "size": "0x1000",
@@ -4042,6 +4291,18 @@ extern "C" void __stdcall fixture_start() {{
     all_stubs.update(iat_stubs)
     if all_stubs:
         profile_obj["stubs"] = all_stubs
+
+    lazy_pages_discovered = 0
+    if lazy_page_probe and emitted_funcs:
+        pe_probe, _s, _ib, _tb, _te, _iat = _load_pe_cached(image_path)
+        try:
+            probe_res = discover_lazy_unmapped_pages(pe_probe, profile_obj)
+            if probe_res.get("ok") and probe_res.get("total_discovered_pages", 0) > 0:
+                apply_lazy_pages_to_profile(profile_obj, probe_res)
+                lazy_pages_discovered = int(probe_res["total_discovered_pages"])
+        finally:
+            pe_probe.close()
+
     (out_dir / "profile.json").write_text(
         json.dumps(profile_obj, indent=2) + "\n",
         encoding="utf-8",
@@ -4052,6 +4313,8 @@ extern "C" void __stdcall fixture_start() {{
         "out_dir": str(out_dir),
         "function_count": len(emitted_funcs),
         "functions": [f["name"] for f in emitted_funcs],
+        "lazy_pages_discovered": lazy_pages_discovered,
+        "mutable_pe_global_count": len(mutable_pe_globals),
     }
 
 
@@ -4090,6 +4353,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scratch-words", type=int, default=DEFAULT_SCRATCH_WORDS, help="Per-function scratch buffer size in 32-bit words (default: 4096 = 16 KiB)")
     parser.add_argument("--zero-seed-scratch", action="store_true", help="Leave scratch buffer zero-initialized instead of pattern-seeding")
     parser.add_argument("--acyclic-ptr-seed", action="store_true", help="Fallback acyclic 2-level pointer seeding (L0->L1->L2->NULL) over scratch_buf")
+    parser.add_argument("--lazy-page-probe", action="store_true", help="Run UC_HOOK_MEM_UNMAPPED probe to auto-discover missing PE data/BSS pages")
     args = parser.parse_args(argv)
 
     if args.select_giants:
@@ -4175,6 +4439,7 @@ def main(argv: list[str] | None = None) -> int:
             scratch_words=args.scratch_words,
             zero_seed_scratch=args.zero_seed_scratch,
             acyclic_ptr_seed=args.acyclic_ptr_seed,
+            lazy_page_probe=args.lazy_page_probe,
         )
         print(
             f"Emitted profile '{summary['profile_name']}' with {summary['function_count']} "

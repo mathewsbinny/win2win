@@ -99,6 +99,10 @@ MAX_STEP_BUDGET = 65536
 MAX_EMU_INSNS = 262144
 MAX_STRUCTURED_NESTING = 56
 
+LTCG_GPR_ORDER: tuple[str, ...] = ("eax", "edx", "ebx", "esi", "edi")
+LTCG_XMM_ORDER: tuple[str, ...] = tuple(f"xmm{i}" for i in range(8))
+LTCG_STACK_SLOT_BASE = 4 * (MAX_FUNC_ARGS + 1)
+
 # Virtual memory layout shared identically between Unicorn (`profile.json`) and C++ (`fixture_entry.cpp`)
 STACK_FRAME_BASE_VA = 0x30FF4000
 STACK_FRAME_SIZE = 0x10000
@@ -344,6 +348,9 @@ class CFGFunction:
     arg_count: int = 0
     uses_ecx_in: bool = False
     uses_edx_in: bool = False
+    live_in_gprs: list[str] = field(default_factory=list)
+    live_in_xmms: list[str] = field(default_factory=list)
+    ptr_gprs: set[str] = field(default_factory=set)
     direct_callees: set[int] = field(default_factory=set)
     iat_callees: set[int] = field(default_factory=set)
     indirect_calls: int = 0
@@ -805,6 +812,7 @@ def build_cfg_function(
     allow_indirect_calls: bool = True,
     allow_self_recursion: bool = True,
     allow_seh: bool = True,
+    allow_ltcg_regs: bool = True,
     callee_sigs: dict[int, int] | None = None,
     max_func_bytes: int = MAX_FUNC_BYTES,
     max_insns: int = MAX_FUNC_INSNS,
@@ -1079,12 +1087,7 @@ def build_cfg_function(
     if func.ret_imm > 0:
         max_arg_idx = max(max_arg_idx, (func.ret_imm // 4) - 1)
 
-    written_before_read: set[str] = set()
-    read_before_write: set[str] = set()
-
-    # Check entry block liveness (conservative: check regs read before written in entry block,
-    # and across all blocks if never written in entry block)
-    for b_idx, b_va in enumerate(func.block_order):
+    for b_va in func.block_order:
         bb = func.blocks[b_va]
         for di in bb.insns:
             mn = di.mnemonic
@@ -1132,61 +1135,45 @@ def build_cfg_function(
                         elif view.is_writable(addr):
                             func.global_vas.add(addr)
 
-            # Simple liveness in entry block for ecx/edx/eax/xmm (plus cross-block edx if unwritten in entry)
-            if b_idx == 0:
-                r_reads, r_writes = _insn_gpr_rw(di)
-                for r in r_reads:
-                    if r not in written_before_read:
-                        read_before_write.add(r)
-                for r in r_writes:
-                    written_before_read.add(r)
-                # Detect live-in XMM registers (e.g. `movss [eax], xmm0` before any XMM write)
-                for oi, op in enumerate(di.operands):
-                    if op["type"] == X86_OP_REG and op["reg"] in XMM_MAP:
-                        xname = f"xmm{XMM_MAP[op['reg']]}"
-                        is_pure_dst = oi == 0 and mn in (
-                            "movss", "movsd", "movaps", "movups", "movapd", "movupd",
-                            "movdqa", "movdqu", "movd", "movq", "cvtsi2ss", "cvtsi2sd",
-                            "cvtss2sd", "cvtsd2ss",
-                        )
-                        is_zero_idiom = (
-                            mn in ("xorps", "xorpd", "pxor")
-                            and len(di.operands) == 2
-                            and di.operands[0]["type"] == X86_OP_REG
-                            and di.operands[1]["type"] == X86_OP_REG
-                            and di.operands[0]["reg"] == di.operands[1]["reg"]
-                        )
-                        if is_pure_dst or is_zero_idiom:
-                            written_before_read.add(xname)
-                        elif xname not in written_before_read:
-                            read_before_write.add(xname)
-            elif "edx" not in written_before_read and "edx" not in read_before_write:
-                r_reads, r_writes = _insn_gpr_rw(di)
-                if "edx" in r_reads:
-                    read_before_write.add("edx")
-                elif "edx" in r_writes:
-                    written_before_read.add("edx")
+    # Compute exact CFG-wide backward liveness (live-in at entry_va) over GPRs & XMMs
+    entry_live_in = _compute_entry_live_in(func)
 
-    # Reject if eax, callee-saved regs (ebx/esi/edi), or xmm/x87 are live-in (non-standard calling convention)
-    if "eax" in read_before_write:
-        func.reject_reason = "live_in_eax"
-        return func
-    if any(r in read_before_write for r in ("ebx", "esi", "edi")):
-        func.reject_reason = "live_in_callee_saved"
-        return func
-    if any(r.startswith("xmm") for r in read_before_write):
-        func.reject_reason = "live_in_xmm"
-        return func
+    if not allow_ltcg_regs:
+        if "eax" in entry_live_in:
+            func.reject_reason = "live_in_eax"
+            return func
+        if any(r in entry_live_in for r in ("ebx", "esi", "edi")):
+            func.reject_reason = "live_in_callee_saved"
+            return func
+        if any(r.startswith("xmm") for r in entry_live_in):
+            func.reject_reason = "live_in_xmm"
+            return func
+        if "edx" in entry_live_in:
+            func.reject_reason = "live_in_edx"
+            return func
 
-    func.uses_ecx_in = "ecx" in read_before_write
-    func.uses_edx_in = "edx" in read_before_write
-    if func.uses_edx_in:
-        # run_profile.py does not pass edx in call_spec, so reject live-in edx to prevent cross-call leakage
-        func.reject_reason = "live_in_edx"
-        return func
+    func.uses_ecx_in = "ecx" in entry_live_in
+    func.uses_edx_in = "edx" in entry_live_in
+    func.live_in_gprs = [r for r in LTCG_GPR_ORDER if r in entry_live_in]
+    func.live_in_xmms = [x for x in LTCG_XMM_ORDER if x in entry_live_in]
+
+    # Statically detect pointer-like live-in GPRs (used as a memory base operand)
+    if func.live_in_gprs:
+        live_gpr_set = set(func.live_in_gprs)
+        for b_va in func.block_order:
+            for di in func.blocks[b_va].insns:
+                if di.mnemonic == "lea":
+                    continue
+                for op in di.operands:
+                    if op["type"] == X86_OP_MEM and op["base"] in REG32_MAP:
+                        br = REG32_MAP[op["base"]]
+                        if br in live_gpr_set:
+                            func.ptr_gprs.add(br)
 
     func.arg_count = min(MAX_FUNC_ARGS, max(0, max_arg_idx + 1))
-    if func.uses_ecx_in:
+    if func.live_in_gprs or func.live_in_xmms:
+        func.calling_conv = "ltcg"
+    elif func.uses_ecx_in:
         func.calling_conv = "thiscall"
     elif func.ret_imm > 0:
         func.calling_conv = "stdcall"
@@ -1229,8 +1216,19 @@ def _reg_to_gpr32(reg: int) -> str | None:
     return None
 
 
+_XMM_PURE_DST_MNEMONICS: frozenset[str] = frozenset(
+    {
+        "movss", "movsd", "movaps", "movups", "movapd", "movupd",
+        "movdqa", "movdqu", "movd", "movq",
+        "cvtsi2ss", "cvtsi2sd", "cvtss2sd", "cvtsd2ss",
+        "cvtps2pd", "cvtpd2ps", "cvtdq2ps", "cvttps2dq",
+        "pshufd", "sqrtss", "sqrtsd", "sqrtps", "rcpss", "rsqrtss",
+    }
+)
+
+
 def _insn_gpr_rw(di: DecodedInsn) -> tuple[set[str], set[str]]:
-    """Return (reads, full_32bit_writes) of GPRs for entry-block liveness."""
+    """Return (reads, full_writes) of GPRs and XMMs for CFG backward liveness."""
     reads: set[str] = set()
     writes: set[str] = set()
     mn = di.mnemonic
@@ -1243,6 +1241,18 @@ def _insn_gpr_rw(di: DecodedInsn) -> tuple[set[str], set[str]]:
                 writes.add(REG32_MAP[o0["reg"]])
                 return reads, writes
 
+    # Special case: xorps/xorpd/pxor xmm, xmm -> pure write (zero idiom)
+    if mn in ("xorps", "xorpd", "pxor") and len(di.operands) == 2:
+        o0, o1 = di.operands
+        if (
+            o0["type"] == X86_OP_REG
+            and o1["type"] == X86_OP_REG
+            and o0["reg"] == o1["reg"]
+            and o0["reg"] in XMM_MAP
+        ):
+            writes.add(f"xmm{XMM_MAP[o0['reg']]}")
+            return reads, writes
+
     # Memory operand base/index are always reads
     for op in di.operands:
         if op["type"] == X86_OP_MEM:
@@ -1251,7 +1261,16 @@ def _insn_gpr_rw(di: DecodedInsn) -> tuple[set[str], set[str]]:
             if op["index"] in REG32_MAP:
                 reads.add(REG32_MAP[op["index"]])
 
-    if mn in ("mov", "movzx", "movsx", "lea"):
+    # XMM operand reads/writes
+    for oi, op in enumerate(di.operands):
+        if op["type"] == X86_OP_REG and op["reg"] in XMM_MAP:
+            xname = f"xmm{XMM_MAP[op['reg']]}"
+            if oi == 0 and mn in _XMM_PURE_DST_MNEMONICS:
+                writes.add(xname)
+            else:
+                reads.add(xname)
+
+    if mn in ("mov", "movzx", "movsx", "lea", "cvttss2si", "cvtss2si", "cvttsd2si", "cvtsd2si", "movmskps", "bsf", "bsr"):
         if len(di.operands) == 2:
             dst, src = di.operands
             if src["type"] == X86_OP_REG:
@@ -1265,7 +1284,28 @@ def _insn_gpr_rw(di: DecodedInsn) -> tuple[set[str], set[str]]:
                     g = _reg_to_gpr32(dst["reg"])
                     if g:
                         reads.add(g)
+    elif mn == "movd" and len(di.operands) == 2:
+        dst, src = di.operands
+        if src["type"] == X86_OP_REG:
+            g = _reg_to_gpr32(src["reg"])
+            if g:
+                reads.add(g)
+        if dst["type"] == X86_OP_REG and dst["reg"] in REG32_MAP:
+            writes.add(REG32_MAP[dst["reg"]])
+    elif mn == "imul" and len(di.operands) == 3:
+        dst, src, _ = di.operands
+        if src["type"] == X86_OP_REG:
+            g = _reg_to_gpr32(src["reg"])
+            if g:
+                reads.add(g)
+        if dst["type"] == X86_OP_REG and dst["reg"] in REG32_MAP:
+            writes.add(REG32_MAP[dst["reg"]])
     elif mn == "call":
+        # Indirect call via register reads that register
+        if di.operands and di.operands[0]["type"] == X86_OP_REG:
+            g = _reg_to_gpr32(di.operands[0]["reg"])
+            if g:
+                reads.add(g)
         # Conservatively assume call might read ecx (thiscall), clobbers eax/ecx/edx
         reads.add("ecx")
         writes.update(("eax", "ecx", "edx"))
@@ -1280,6 +1320,8 @@ def _insn_gpr_rw(di: DecodedInsn) -> tuple[set[str], set[str]]:
     elif mn in ("cdq",):
         reads.add("eax")
         writes.add("edx")
+    elif mn in ("cwde", "cbw", "cwd", "sahf", "lahf"):
+        reads.add("eax")
     elif mn in ("mul", "imul") and len(di.operands) == 1:
         reads.add("eax")
         if di.operands[0]["type"] == X86_OP_REG:
@@ -1294,7 +1336,23 @@ def _insn_gpr_rw(di: DecodedInsn) -> tuple[set[str], set[str]]:
             if g:
                 reads.add(g)
         writes.update(("eax", "edx"))
+    elif mn in ("movsb", "movsw") or (mn == "movsd" and len(di.operands) == 0):
+        reads.update(("esi", "edi"))
+        writes.update(("esi", "edi"))
+    elif mn in ("rep movsb", "rep movsw", "rep movsd"):
+        reads.update(("ecx", "esi", "edi"))
+        writes.update(("ecx", "esi", "edi"))
+    elif mn in ("stosb", "stosw", "stosd"):
+        reads.update(("eax", "edi"))
+        writes.add("edi")
+    elif mn in ("rep stosb", "rep stosw", "rep stosd"):
+        reads.update(("eax", "ecx", "edi"))
+        writes.update(("ecx", "edi"))
+    elif mn in ("jecxz", "loop", "loope", "loopne"):
+        reads.add("ecx")
     else:
+        if mn == "cmpxchg":
+            reads.add("eax")
         for op in di.operands:
             if op["type"] == X86_OP_REG:
                 g = _reg_to_gpr32(op["reg"])
@@ -1302,6 +1360,41 @@ def _insn_gpr_rw(di: DecodedInsn) -> tuple[set[str], set[str]]:
                     reads.add(g)
 
     return reads, writes
+
+
+def _compute_entry_live_in(func: CFGFunction) -> set[str]:
+    """Compute exact backward dataflow live-in registers at `func.va` across all CFG blocks."""
+    tracked = {"eax", "ecx", "edx", "ebx", "esi", "edi", *(f"xmm{i}" for i in range(8))}
+    bb_use: dict[int, set[str]] = {}
+    bb_def: dict[int, set[str]] = {}
+    for b_va in func.block_order:
+        use_s: set[str] = set()
+        def_s: set[str] = set()
+        for di in func.blocks[b_va].insns:
+            r_reads, r_writes = _insn_gpr_rw(di)
+            for r in r_reads:
+                if r in tracked and r not in def_s:
+                    use_s.add(r)
+            for r in r_writes:
+                if r in tracked:
+                    def_s.add(r)
+        bb_use[b_va] = use_s
+        bb_def[b_va] = def_s
+
+    live_in: dict[int, set[str]] = {b_va: set() for b_va in func.block_order}
+    changed = True
+    while changed:
+        changed = False
+        for b_va in reversed(func.block_order):
+            live_out: set[str] = set()
+            for s_va in func.blocks[b_va].succs:
+                if s_va in live_in:
+                    live_out |= live_in[s_va]
+            new_in = bb_use[b_va] | (live_out - bb_def[b_va])
+            if new_in != live_in[b_va]:
+                live_in[b_va] = new_in
+                changed = True
+    return live_in.get(func.va, set())
 
 
 # ---------------------------------------------------------------------------
@@ -2151,7 +2244,7 @@ def _lift_single_insn(
 
     if mn in ("cvttss2si", "cvtss2si"):
         if mn == "cvttss2si":
-            lines.append(f"{ind}{_emit_write_op(ops[0], f'static_cast<std::uint32_t>(hw_trunc_f32_to_i32({_emit_read_f32(ops[1])}))', 32)}")
+            lines.append(f"{ind}{_emit_write_op(ops[0], f'static_cast<std::uint32_t>(_mm_cvttss_si32(_mm_set_ss({_emit_read_f32(ops[1])})))', 32)}")
         else:
             lines.append(f"{ind}{_emit_write_op(ops[0], f'static_cast<std::uint32_t>(hw_round_f32_to_i32({_emit_read_f32(ops[1])}))', 32)}")
         return
@@ -2194,7 +2287,7 @@ def _lift_single_insn(
 
     if mn in ("cvttsd2si", "cvtsd2si"):
         if mn == "cvttsd2si":
-            lines.append(f"{ind}{_emit_write_op(ops[0], f'static_cast<std::uint32_t>(hw_trunc_f64_to_i32({_emit_read_f64(ops[1])}))', 32)}")
+            lines.append(f"{ind}{_emit_write_op(ops[0], f'static_cast<std::uint32_t>(_mm_cvttsd_si32(_mm_set_sd({_emit_read_f64(ops[1])})))', 32)}")
         else:
             lines.append(f"{ind}{_emit_write_op(ops[0], f'static_cast<std::uint32_t>(hw_round_f64_to_i32({_emit_read_f64(ops[1])}))', 32)}")
         return
@@ -2370,7 +2463,7 @@ def _lift_single_insn(
         return
     if mn in ("fist", "fistp", "fisttp"):
         pop_tail = " (void)fpu_pop(st);" if mn in ("fistp", "fisttp") else ""
-        conv = "static_cast<std::int64_t>(hw_trunc_f64_to_i32(fpu_reg(st, 0)))" if mn == "fisttp" else "static_cast<std::int64_t>(hw_round_f64_to_i32(fpu_reg(st, 0)))"
+        conv = "static_cast<std::int64_t>(_mm_cvttsd_si32(_mm_set_sd(fpu_reg(st, 0))))" if mn == "fisttp" else "static_cast<std::int64_t>(hw_round_f64_to_i32(fpu_reg(st, 0)))"
         sz = ops[0]["size"]
         if sz == 2:
             lines.append(f"{ind}{{ mem_w16(st, ops, {_emit_mem_addr(ops[0])}, static_cast<std::uint16_t>({conv}));{pop_tail} }}")
@@ -3135,6 +3228,10 @@ def lift_cfg_to_cpp(
     params = ["std::uint32_t this_va"]
     for i in range(func.arg_count):
         params.append(f"std::uint32_t arg{i}")
+    for reg in func.live_in_gprs:
+        params.append(f"std::uint32_t in_{reg}")
+    for xreg in func.live_in_xmms:
+        params.append(f"std::uint32_t in_{xreg}")
     params.append(f"const {ops_type}* ops")
     sig = f"std::uint32_t __cdecl {fn_name}({', '.join(params)})"
 
@@ -3142,8 +3239,15 @@ def lift_cfg_to_cpp(
         f"{sig} {{",
         "    CfgCpuState st;",
         "    init_cpu_state(st, this_va);",
-        "    mem_w32(st, ops, kStackTopVa, kRetSentinelVa);",
     ]
+    for reg in func.live_in_gprs:
+        lines.append(f"    (void)in_{reg};")
+        lines.append(f"    st.{reg} = in_{reg};")
+    for xreg in func.live_in_xmms:
+        xidx = int(xreg[3:])
+        lines.append(f"    (void)in_{xreg};")
+        lines.append(f"    st.xmm[{xidx}].u32[0] = in_{xreg};")
+    lines.append("    mem_w32(st, ops, kStackTopVa, kRetSentinelVa);")
     for i in range(func.arg_count):
         lines.append(f"    mem_w32(st, ops, kStackTopVa + {4 * (i + 1)}u, arg{i});")
     for i in range(func.arg_count, MAX_FUNC_ARGS):
@@ -3207,6 +3311,7 @@ _WORKER_CALLEE_SIGS: dict[int, int] | None = None
 _WORKER_ALLOW_INDIRECT: bool = True
 _WORKER_ALLOW_SELF_REC: bool = True
 _WORKER_ALLOW_SEH: bool = True
+_WORKER_ALLOW_LTCG_REGS: bool = True
 _WORKER_MAX_FUNC_BYTES: int = MAX_FUNC_BYTES
 _WORKER_MAX_INSNS: int = MAX_FUNC_INSNS
 _WORKER_MAX_BLOCKS: int = MAX_FUNC_BLOCKS
@@ -3218,12 +3323,13 @@ def _init_worker(
     allow_indirect_calls: bool = True,
     allow_self_recursion: bool = True,
     allow_seh: bool = True,
+    allow_ltcg_regs: bool = True,
     max_func_bytes: int = MAX_FUNC_BYTES,
     max_insns: int = MAX_FUNC_INSNS,
     max_blocks: int = MAX_FUNC_BLOCKS,
 ) -> None:
     global _WORKER_VIEW, _WORKER_MD, _WORKER_CALLEE_SIGS
-    global _WORKER_ALLOW_INDIRECT, _WORKER_ALLOW_SELF_REC, _WORKER_ALLOW_SEH
+    global _WORKER_ALLOW_INDIRECT, _WORKER_ALLOW_SELF_REC, _WORKER_ALLOW_SEH, _WORKER_ALLOW_LTCG_REGS
     global _WORKER_MAX_FUNC_BYTES, _WORKER_MAX_INSNS, _WORKER_MAX_BLOCKS
     _WORKER_VIEW = load_pe_view(Path(pe_path_str))
     _WORKER_MD = Cs(CS_ARCH_X86, CS_MODE_32)
@@ -3232,6 +3338,7 @@ def _init_worker(
     _WORKER_ALLOW_INDIRECT = allow_indirect_calls
     _WORKER_ALLOW_SELF_REC = allow_self_recursion
     _WORKER_ALLOW_SEH = allow_seh
+    _WORKER_ALLOW_LTCG_REGS = allow_ltcg_regs
     _WORKER_MAX_FUNC_BYTES = max_func_bytes
     _WORKER_MAX_INSNS = max_insns
     _WORKER_MAX_BLOCKS = max_blocks
@@ -3248,6 +3355,7 @@ def _worker_analyze_chunk(vas: list[int]) -> list[dict[str, Any]]:
             allow_indirect_calls=_WORKER_ALLOW_INDIRECT,
             allow_self_recursion=_WORKER_ALLOW_SELF_REC,
             allow_seh=_WORKER_ALLOW_SEH,
+            allow_ltcg_regs=_WORKER_ALLOW_LTCG_REGS,
             callee_sigs=_WORKER_CALLEE_SIGS,
             max_func_bytes=_WORKER_MAX_FUNC_BYTES,
             max_insns=_WORKER_MAX_INSNS,
@@ -3265,6 +3373,8 @@ def _worker_analyze_chunk(vas: list[int]) -> list[dict[str, Any]]:
                     "calling_conv": f.calling_conv,
                     "ret_imm": f.ret_imm,
                     "arg_count": f.arg_count,
+                    "live_in_gprs": f.live_in_gprs,
+                    "live_in_xmms": f.live_in_xmms,
                     "has_loops": f.has_loops,
                     "has_switches": f.has_switches,
                     "has_sse": f.has_sse,
@@ -3294,6 +3404,7 @@ def scan_cfg_functions(
     allow_indirect_calls: bool = True,
     allow_self_recursion: bool = True,
     allow_seh: bool = True,
+    allow_ltcg_regs: bool = True,
     candidate_vas: list[int] | None = None,
     max_func_bytes: int = MAX_FUNC_BYTES,
     max_insns: int = MAX_FUNC_INSNS,
@@ -3340,6 +3451,7 @@ def scan_cfg_functions(
                 allow_indirect_calls,
                 allow_self_recursion,
                 allow_seh,
+                allow_ltcg_regs,
                 max_func_bytes,
                 max_insns,
                 max_blocks,
@@ -3363,6 +3475,7 @@ def scan_cfg_functions(
                 allow_indirect_calls=allow_indirect_calls,
                 allow_self_recursion=allow_self_recursion,
                 allow_seh=allow_seh,
+                allow_ltcg_regs=allow_ltcg_regs,
                 callee_sigs=callee_sigs,
                 max_func_bytes=max_func_bytes,
                 max_insns=max_insns,
@@ -3380,6 +3493,8 @@ def scan_cfg_functions(
                         "calling_conv": f.calling_conv,
                         "ret_imm": f.ret_imm,
                         "arg_count": f.arg_count,
+                        "live_in_gprs": f.live_in_gprs,
+                        "live_in_xmms": f.live_in_xmms,
                         "has_loops": f.has_loops,
                         "has_switches": f.has_switches,
                         "has_sse": f.has_sse,
@@ -3397,6 +3512,7 @@ def scan_cfg_functions(
                 reject_counts[f.reject_reason.split(":")[0]] += 1
 
     emittable.sort(key=lambda d: parse_int(d["va"]))
+    ltcg_count = sum(1 for d in emittable if d.get("calling_conv") == "ltcg")
     return {
         "schema": CENSUS_SCHEMA,
         "image": pe_path.name,
@@ -3407,6 +3523,7 @@ def scan_cfg_functions(
         "excluded_count": len(candidates) - len(remaining),
         "remaining_candidates": len(remaining),
         "emittable_functions": len(emittable),
+        "ltcg_functions": ltcg_count,
         "family_counts": dict(family_counts.most_common()),
         "top_reject_reasons": dict(reject_counts.most_common(20)),
         "functions": emittable,
@@ -3514,6 +3631,71 @@ def _coalesce_rdata_slices(view: PEImageView, rdata_vas: set[int]) -> list[tuple
     return merged
 
 
+_GPR_ENC_MAP: dict[str, int] = {
+    "eax": 0,
+    "ecx": 1,
+    "edx": 2,
+    "ebx": 3,
+    "esp": 4,
+    "ebp": 5,
+    "esi": 6,
+    "edi": 7,
+}
+
+
+def _build_ltcg_entry_trampoline(
+    func_va: int,
+    live_in_gprs: list[str],
+    live_in_xmms: list[str],
+    tramp_va: int,
+) -> bytes:
+    """Assemble x86-32 entry stub loading LTCG live-in GPRs & scalar XMMs from stack slots past MAX_FUNC_ARGS, then jumping to `func_va`."""
+    code = bytearray()
+    for slot_idx, reg in enumerate(live_in_gprs):
+        off = LTCG_STACK_SLOT_BASE + 4 * slot_idx
+        modrm = 0x84 | (_GPR_ENC_MAP[reg] << 3)
+        # mov r32, dword ptr [esp + disp32]
+        code += bytes([0x8B, modrm, 0x24]) + struct.pack("<I", off)
+    base_xmm_slot = len(live_in_gprs)
+    for x_idx, xreg in enumerate(live_in_xmms):
+        xnum = int(xreg[3:])
+        off = LTCG_STACK_SLOT_BASE + 4 * (base_xmm_slot + x_idx)
+        modrm = 0x84 | (xnum << 3)
+        # movss xmmN, dword ptr [esp + disp32] (zeros bits [127:32])
+        code += bytes([0xF3, 0x0F, 0x10, modrm, 0x24]) + struct.pack("<I", off)
+    jmp_from = tramp_va + len(code)
+    code += b"\xe9" + struct.pack("<i", s32(func_va - (jmp_from + 5)))
+    return bytes(code)
+
+
+def _scenario_ltcg_regs_for_func(
+    func: CFGFunction, sc_idx: int, func_idx: int = 0
+) -> tuple[dict[str, int], dict[str, int]]:
+    gpr_vals: dict[str, int] = {}
+    this_root = OBJ_MUT_PTR_BASE_VA if func.use_ptr_seed else OBJ_MUT_BASE_VA
+    this_va = this_root + func_idx * OBJ_MUT_STRIDE + OBJ_MUT_THIS_OFFSET
+    for g_idx, reg in enumerate(func.live_in_gprs):
+        if reg in func.ptr_gprs:
+            gpr_vals[reg] = u32(this_va + 0x80 + g_idx * 0x40)
+        elif sc_idx == 0:
+            gpr_vals[reg] = 0
+        elif sc_idx == 1:
+            gpr_vals[reg] = g_idx + 1
+        else:
+            gpr_vals[reg] = (g_idx + 2) * 3
+
+    xmm_vals: dict[str, int] = {}
+    for x_idx, xreg in enumerate(func.live_in_xmms):
+        if sc_idx == 0:
+            fval = 0.0
+        elif sc_idx == 1:
+            fval = 1.0 + x_idx * 0.5
+        else:
+            fval = -2.25 - x_idx * 0.75
+        xmm_vals[xreg] = struct.unpack("<I", struct.pack("<f", fval))[0]
+    return gpr_vals, xmm_vals
+
+
 def _scenario_args_for_func(func: CFGFunction, sc_idx: int, func_idx: int = 0) -> list[int]:
     vals: list[int] = []
     aux_root = AUX_MEM_PTR_VA if func.use_ptr_seed else AUX_MEM_VA
@@ -3531,6 +3713,16 @@ def _scenario_args_for_func(func: CFGFunction, sc_idx: int, func_idx: int = 0) -
     return vals + [0] * (MAX_FUNC_ARGS - len(vals))
 
 
+def _scenario_call_args_for_func(func: CFGFunction, sc_idx: int, func_idx: int = 0) -> list[int]:
+    """Return stack args for Unicorn `emu.call` (appending LTCG live-in slots past MAX_FUNC_ARGS when needed)."""
+    base = _scenario_args_for_func(func, sc_idx, func_idx)
+    if not func.live_in_gprs and not func.live_in_xmms:
+        return base
+    gpr_vals, xmm_vals = _scenario_ltcg_regs_for_func(func, sc_idx, func_idx)
+    extra = [gpr_vals[r] for r in func.live_in_gprs] + [xmm_vals[x] for x in func.live_in_xmms]
+    return base + extra
+
+
 def _prevalidate_func_unicorn(
     pe: pefile.PE,
     view: PEImageView,
@@ -3539,6 +3731,20 @@ def _prevalidate_func_unicorn(
     rdata_slices: list[tuple[int, int]],
 ) -> bool:
     """Fast Unicorn dry-run across 3 scenarios to confirm clean termination & zero unmapped faults."""
+    preval_count = min(MAX_EMU_INSNS, 32768)
+
+    def _fast_install(emu_obj: X86Emulator, addr: int, data: bytes) -> None:
+        if not data:
+            return
+        start = addr & ~0xFFF
+        end = ((addr + len(data) - 1) & ~0xFFF) + 4096
+        if not any(p in emu_obj._mapped for p in range(start, end, 4096)):
+            emu_obj.uc.mem_map(start, end - start)
+            emu_obj._mapped.update(range(start, end, 4096))
+            emu_obj.uc.mem_write(addr, data)
+        else:
+            emu_obj.install(addr, data)
+
     try:
         for sc_idx in range(3):
             emu = X86Emulator()
@@ -3550,21 +3756,21 @@ def _prevalidate_func_unicorn(
             g_init = PTR_POOL_L1_PTR if func.use_ptr_seed else 0
             for gva in func.global_vas:
                 emu.write_u32(gva, g_init)
-            emu.install(CALL_LOG_IDX_VA, bytes(4))
-            emu.install(CALL_LOG_VA, bytes(0x2000))
+            _fast_install(emu, CALL_LOG_IDX_VA, bytes(4))
+            _fast_install(emu, CALL_LOG_VA, bytes(0x2000))
             obj_sz = OBJ_MUT_STRIDE + OBJ_MUT_TAIL_PAD
-            emu.install(OBJ_MUT_BASE_VA, bytes(obj_sz))
-            emu.install(AUX_MEM_VA, bytes(AUX_MEM_SIZE))
+            _fast_install(emu, OBJ_MUT_BASE_VA, bytes(obj_sz))
+            _fast_install(emu, AUX_MEM_VA, bytes(AUX_MEM_SIZE))
             if func.use_ptr_seed:
-                emu.install(OBJ_MUT_PTR_BASE_VA, bytes([PTR_POOL_L1_FILL]) * obj_sz)
-                emu.install(AUX_MEM_PTR_VA, bytes([PTR_POOL_L1_FILL]) * AUX_MEM_SIZE)
-                emu.install(PTR_POOL_L1_VA, bytes([PTR_POOL_L2_FILL]) * PTR_POOL_L1_SIZE)
-                emu.install(PTR_POOL_L2_VA, bytes(PTR_POOL_L2_SIZE))
-            emu.install(STACK_FRAME_BASE_VA, bytes(STACK_FRAME_SIZE))
-            emu.install(CALLEE_RET_BUF_VA, bytes(CALLEE_RET_BUF_SIZE))
-            emu.install(IAT_RET_BUF_VA, bytes(IAT_RET_BUF_SIZE))
+                _fast_install(emu, OBJ_MUT_PTR_BASE_VA, bytes([PTR_POOL_L1_FILL]) * obj_sz)
+                _fast_install(emu, AUX_MEM_PTR_VA, bytes([PTR_POOL_L1_FILL]) * AUX_MEM_SIZE)
+                _fast_install(emu, PTR_POOL_L1_VA, bytes([PTR_POOL_L2_FILL]) * PTR_POOL_L1_SIZE)
+                _fast_install(emu, PTR_POOL_L2_VA, bytes(PTR_POOL_L2_SIZE))
+            _fast_install(emu, STACK_FRAME_BASE_VA, bytes(STACK_FRAME_SIZE))
+            _fast_install(emu, CALLEE_RET_BUF_VA, bytes(CALLEE_RET_BUF_SIZE))
+            _fast_install(emu, IAT_RET_BUF_VA, bytes(IAT_RET_BUF_SIZE))
             if func.has_seh:
-                emu.install(0, bytes(64))
+                _fast_install(emu, 0, bytes(64))
 
             depth_exceeded = False
             if func.has_self_recursion:
@@ -3599,16 +3805,23 @@ def _prevalidate_func_unicorn(
                 emu.install(tramp_va, _build_callee_trampoline(tramp_va, ret_val, 0))
                 tramp_va += TRAMP_STRIDE
 
-            args = tuple(_scenario_args_for_func(func, sc_idx))
+            entry_va = func.va
+            if func.live_in_gprs or func.live_in_xmms:
+                ltcg_stub = _build_ltcg_entry_trampoline(func.va, func.live_in_gprs, func.live_in_xmms, tramp_va)
+                emu.install(tramp_va, ltcg_stub)
+                entry_va = tramp_va
+                tramp_va += max(TRAMP_STRIDE, (len(ltcg_stub) + 15) & ~15)
+
+            args = tuple(_scenario_call_args_for_func(func, sc_idx))
             this_root = OBJ_MUT_PTR_BASE_VA if func.use_ptr_seed else OBJ_MUT_BASE_VA
             this_va = this_root + OBJ_MUT_THIS_OFFSET
             emu.call(
-                func.va,
+                entry_va,
                 STACK_TOP_VA,
                 RETURN_SENTINEL_VA,
                 args=args,
                 ecx=this_va,
-                count=MAX_EMU_INSNS,
+                count=preval_count,
                 expected_cleanup=4 + func.ret_imm,
             )
             # Reject functions that hit step budget, recursion guard, or overflow call log
@@ -3642,6 +3855,7 @@ def emit_cfg_profile(
     allow_indirect_calls: bool = True,
     allow_self_recursion: bool = True,
     allow_seh: bool = True,
+    allow_ltcg_regs: bool = True,
     max_func_bytes: int = MAX_FUNC_BYTES,
     max_insns: int = MAX_FUNC_INSNS,
     max_blocks: int = MAX_FUNC_BLOCKS,
@@ -3662,6 +3876,7 @@ def emit_cfg_profile(
             allow_indirect_calls=allow_indirect_calls,
             allow_self_recursion=allow_self_recursion,
             allow_seh=allow_seh,
+            allow_ltcg_regs=allow_ltcg_regs,
             max_func_bytes=max_func_bytes,
             max_insns=max_insns,
             max_blocks=max_blocks,
@@ -3706,6 +3921,7 @@ def emit_cfg_profile(
                 allow_indirect_calls=allow_indirect_calls,
                 allow_self_recursion=allow_self_recursion,
                 allow_seh=allow_seh,
+                allow_ltcg_regs=allow_ltcg_regs,
                 callee_sigs=callee_sigs,
                 max_func_bytes=max_func_bytes,
                 max_insns=max_insns,
@@ -3739,16 +3955,29 @@ def emit_cfg_profile(
 
             local_rdata = _coalesce_rdata_slices(view, func.rdata_reads)
             orig_ptr_args = set(func.ptr_args)
+            orig_ptr_gprs = set(func.ptr_gprs)
+            all_gpr_set = set(func.live_in_gprs)
             preval_ok = _prevalidate_func_unicorn(pe, view, func, local_stdcalls, local_rdata)
             if not preval_ok and func.arg_count > 0:
                 func.ptr_args = set(range(func.arg_count))
                 preval_ok = _prevalidate_func_unicorn(pe, view, func, local_stdcalls, local_rdata)
+            if not preval_ok and all_gpr_set != orig_ptr_gprs:
+                func.ptr_args = set(orig_ptr_args)
+                func.ptr_gprs = set(all_gpr_set)
+                preval_ok = _prevalidate_func_unicorn(pe, view, func, local_stdcalls, local_rdata)
+                if not preval_ok and func.arg_count > 0:
+                    func.ptr_args = set(range(func.arg_count))
+                    preval_ok = _prevalidate_func_unicorn(pe, view, func, local_stdcalls, local_rdata)
             if not preval_ok:
                 func.ptr_args = set(orig_ptr_args)
+                func.ptr_gprs = set(orig_ptr_gprs)
                 func.use_ptr_seed = True
                 preval_ok = _prevalidate_func_unicorn(pe, view, func, local_stdcalls, local_rdata)
                 if not preval_ok and func.arg_count > 0:
                     func.ptr_args = set(range(func.arg_count))
+                    preval_ok = _prevalidate_func_unicorn(pe, view, func, local_stdcalls, local_rdata)
+                if not preval_ok and all_gpr_set != orig_ptr_gprs:
+                    func.ptr_gprs = set(all_gpr_set)
                     preval_ok = _prevalidate_func_unicorn(pe, view, func, local_stdcalls, local_rdata)
             if not preval_ok:
                 continue
@@ -3768,6 +3997,18 @@ def emit_cfg_profile(
 
     # Combined-shard Unicorn validation: drop any function that faults due to cross-call
     # global/register interaction in the combined scenario run.
+    def _fast_install_buf(emu_obj: X86Emulator, addr: int, data: bytes) -> None:
+        if not data:
+            return
+        start = addr & ~0xFFF
+        end = ((addr + len(data) - 1) & ~0xFFF) + 4096
+        if not any(p in emu_obj._mapped for p in range(start, end, 4096)):
+            emu_obj.uc.mem_map(start, end - start)
+            emu_obj._mapped.update(range(start, end, 4096))
+            emu_obj.uc.mem_write(addr, data)
+        else:
+            emu_obj.install(addr, data)
+
     with pefile.PE(data=raw_pe, fast_load=True) as pe:
         while selected_funcs:
             all_dc = sorted({c for f in selected_funcs for c in f.direct_callees})
@@ -3782,7 +4023,7 @@ def emit_cfg_profile(
             val_argc_map = _infer_callee_argc(selected_funcs, callee_stdcall_map)
             val_obj_bytes = len(selected_funcs) * OBJ_MUT_STRIDE + OBJ_MUT_TAIL_PAD
             val_aux_bytes = max(AUX_MEM_SIZE, (len(selected_funcs) + 4) * OBJ_MUT_STRIDE)
-            bad_idx: int | None = None
+            bad_indices: set[int] = set()
             for sc_idx in range(3):
                 emu = X86Emulator()
                 for f in selected_funcs:
@@ -3793,20 +4034,20 @@ def emit_cfg_profile(
                         emu.install(lo, raw)
                 for gva in all_gl:
                     emu.write_u32(gva, PTR_POOL_L1_PTR if gva in ps_globals else 0)
-                emu.install(CALL_LOG_IDX_VA, bytes(4))
-                emu.install(CALL_LOG_VA, bytes(CALL_LOG_SIZE))
-                emu.install(OBJ_MUT_BASE_VA, bytes(val_obj_bytes))
-                emu.install(AUX_MEM_VA, bytes(val_aux_bytes))
+                _fast_install_buf(emu, CALL_LOG_IDX_VA, bytes(4))
+                _fast_install_buf(emu, CALL_LOG_VA, bytes(CALL_LOG_SIZE))
+                _fast_install_buf(emu, OBJ_MUT_BASE_VA, bytes(val_obj_bytes))
+                _fast_install_buf(emu, AUX_MEM_VA, bytes(val_aux_bytes))
                 if any_ps:
-                    emu.install(OBJ_MUT_PTR_BASE_VA, bytes([PTR_POOL_L1_FILL]) * val_obj_bytes)
-                    emu.install(AUX_MEM_PTR_VA, bytes([PTR_POOL_L1_FILL]) * val_aux_bytes)
-                    emu.install(PTR_POOL_L1_VA, bytes([PTR_POOL_L2_FILL]) * PTR_POOL_L1_SIZE)
-                    emu.install(PTR_POOL_L2_VA, bytes(PTR_POOL_L2_SIZE))
-                emu.install(STACK_FRAME_BASE_VA, bytes(STACK_FRAME_SIZE))
-                emu.install(CALLEE_RET_BUF_VA, bytes(CALLEE_RET_BUF_SIZE))
-                emu.install(IAT_RET_BUF_VA, bytes(IAT_RET_BUF_SIZE))
+                    _fast_install_buf(emu, OBJ_MUT_PTR_BASE_VA, bytes([PTR_POOL_L1_FILL]) * val_obj_bytes)
+                    _fast_install_buf(emu, AUX_MEM_PTR_VA, bytes([PTR_POOL_L1_FILL]) * val_aux_bytes)
+                    _fast_install_buf(emu, PTR_POOL_L1_VA, bytes([PTR_POOL_L2_FILL]) * PTR_POOL_L1_SIZE)
+                    _fast_install_buf(emu, PTR_POOL_L2_VA, bytes(PTR_POOL_L2_SIZE))
+                _fast_install_buf(emu, STACK_FRAME_BASE_VA, bytes(STACK_FRAME_SIZE))
+                _fast_install_buf(emu, CALLEE_RET_BUF_VA, bytes(CALLEE_RET_BUF_SIZE))
+                _fast_install_buf(emu, IAT_RET_BUF_VA, bytes(IAT_RET_BUF_SIZE))
                 if any(f.has_seh for f in selected_funcs):
-                    emu.install(0, bytes(64))
+                    _fast_install_buf(emu, 0, bytes(64))
                 nt = TRAMP_BASE_VA
                 for i, cva in enumerate(all_dc):
                     emu.install(cva, _build_jmp_rel32(cva, nt))
@@ -3824,28 +4065,34 @@ def emit_cfg_profile(
                     emu.write_u32(iva, nt)
                     emu.install(nt, _build_callee_trampoline(nt, u32(0x52000011 + i * 0x137), 0))
                     nt += TRAMP_STRIDE
+                val_ltcg_entry: dict[int, int] = {}
+                for f in selected_funcs:
+                    if f.live_in_gprs or f.live_in_xmms:
+                        lcode = _build_ltcg_entry_trampoline(f.va, f.live_in_gprs, f.live_in_xmms, nt)
+                        emu.install(nt, lcode)
+                        val_ltcg_entry[f.va] = nt
+                        nt += max(TRAMP_STRIDE, (len(lcode) + 15) & ~15)
                 for f_idx, f in enumerate(selected_funcs):
+                    if f_idx in bad_indices:
+                        continue
                     this_root = OBJ_MUT_PTR_BASE_VA if f.use_ptr_seed else OBJ_MUT_BASE_VA
                     this_va = this_root + f_idx * OBJ_MUT_STRIDE + OBJ_MUT_THIS_OFFSET
                     try:
                         emu.set_reg("eax", 0x13572468)
                         emu.call(
-                            f.va,
+                            val_ltcg_entry.get(f.va, f.va),
                             STACK_TOP_VA,
                             RETURN_SENTINEL_VA,
-                            args=tuple(_scenario_args_for_func(f, sc_idx, f_idx)),
+                            args=tuple(_scenario_call_args_for_func(f, sc_idx, f_idx)),
                             ecx=this_va,
                             count=MAX_EMU_INSNS,
                             expected_cleanup=4 + f.ret_imm,
                         )
                     except Exception:
-                        bad_idx = f_idx
-                        break
-                if bad_idx is not None:
-                    break
-            if bad_idx is None:
+                        bad_indices.add(f_idx)
+            if not bad_indices:
                 break
-            selected_funcs.pop(bad_idx)
+            selected_funcs = [f for i, f in enumerate(selected_funcs) if i not in bad_indices]
 
     if not selected_funcs:
         raise RuntimeError(f"no functions remained after combined-shard Unicorn validation at offset {offset}")
@@ -4032,6 +4279,17 @@ def emit_cfg_profile(
             "address": f"{t_va:#010x}",
             "code_hex": _build_callee_trampoline(t_va, iat_ret_map[t_va], sb, 0).hex(),
         }
+    ltcg_entry_va: dict[int, int] = {}
+    for func in selected_funcs:
+        if func.live_in_gprs or func.live_in_xmms:
+            lcode = _build_ltcg_entry_trampoline(func.va, func.live_in_gprs, func.live_in_xmms, next_tramp)
+            stubs_dict[f"ltcg_entry_{func.va:08x}"] = {
+                "address": f"{next_tramp:#010x}",
+                "code_hex": lcode.hex(),
+                "preserve_eax": True,
+            }
+            ltcg_entry_va[func.va] = next_tramp
+            next_tramp += max(TRAMP_STRIDE, (len(lcode) + 15) & ~15)
 
     scenarios: list[dict[str, Any]] = []
     for sc_idx in range(3):
@@ -4043,10 +4301,10 @@ def emit_cfg_profile(
         for f_idx, func in enumerate(selected_funcs):
             this_root = OBJ_MUT_PTR_BASE_VA if func.use_ptr_seed else OBJ_MUT_BASE_VA
             this_va = this_root + f_idx * OBJ_MUT_STRIDE + OBJ_MUT_THIS_OFFSET
-            args = _scenario_args_for_func(func, sc_idx, f_idx)
+            args = _scenario_call_args_for_func(func, sc_idx, f_idx)
             calls.append(
                 {
-                    "entry": f"{func.va:#010x}",
+                    "entry": f"{ltcg_entry_va.get(func.va, func.va):#010x}",
                     "ecx": f"{this_va:#010x}",
                     "args": [f"{a:#x}" for a in args],
                     "expected_cleanup": 4 + func.ret_imm,
@@ -4097,7 +4355,7 @@ def emit_cfg_profile(
                     count=int(cs["count"]),
                     expected_cleanup=int(cs["expected_cleanup"]),
                 )
-                if (ret_v & 0xFFFF0000) == (sentinel_eax & 0xFFFF0000):
+                if "eax" not in selected_funcs[f_i].live_in_gprs and (ret_v & 0xFFFF0000) == (sentinel_eax & 0xFFFF0000):
                     func_writes_eax[f_i] = False
             log_n = emu.read_u32(CALL_LOG_IDX_VA)
             if log_n > max_call_log_words:
@@ -4670,6 +4928,19 @@ def _emit_fixture_entry_cpp(
             a1 = sc1_args[a_i]
             a2 = sc2_args[a_i]
             arg_exprs.append(f"(sc == 0 ? {a0:#x}u : (sc == 1 ? {a1:#x}u : {a2:#x}u))")
+        if func.live_in_gprs or func.live_in_xmms:
+            gpr0, xmm0 = _scenario_ltcg_regs_for_func(func, 0, f_idx)
+            gpr1, xmm1 = _scenario_ltcg_regs_for_func(func, 1, f_idx)
+            gpr2, xmm2 = _scenario_ltcg_regs_for_func(func, 2, f_idx)
+            for reg in func.live_in_gprs:
+                v0, v1, v2 = gpr0[reg], gpr1[reg], gpr2[reg]
+                if v0 == v1 == v2:
+                    arg_exprs.append(f"{v0:#010x}u")
+                else:
+                    arg_exprs.append(f"(sc == 0 ? {v0:#x}u : (sc == 1 ? {v1:#x}u : {v2:#x}u))")
+            for xreg in func.live_in_xmms:
+                x0, x1, x2 = xmm0[xreg], xmm1[xreg], xmm2[xreg]
+                arg_exprs.append(f"(sc == 0 ? {x0:#x}u : (sc == 1 ? {x1:#x}u : {x2:#x}u))")
         arg_exprs.append("&kOps")
         if writes_eax:
             lines.append(f"    g_record[out_idx++] = win2win::recovered::{fn_name}({', '.join(arg_exprs)});")
@@ -4729,6 +5000,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-indirect-calls", action="store_true", help="Disable indirect call lifting")
     parser.add_argument("--no-self-recursion", action="store_true", help="Disable bounded self-recursion lifting")
     parser.add_argument("--no-seh", action="store_true", help="Disable fs:[0] SEH4 prologue/epilogue lifting")
+    parser.add_argument("--no-ltcg-regs", action="store_true", help="Disable LTCG live-in GPR/XMM parameter lifting")
     parser.add_argument(
         "--max-func-bytes",
         type=int,
@@ -4752,6 +5024,7 @@ def main(argv: list[str] | None = None) -> int:
     allow_indirect_calls = not args.no_indirect_calls
     allow_self_recursion = not args.no_self_recursion
     allow_seh = not args.no_seh
+    allow_ltcg_regs = not args.no_ltcg_regs
 
     census_data: dict[str, Any] | None = None
     if args.census_json is not None:
@@ -4768,6 +5041,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_indirect_calls=allow_indirect_calls,
             allow_self_recursion=allow_self_recursion,
             allow_seh=allow_seh,
+            allow_ltcg_regs=allow_ltcg_regs,
             max_func_bytes=args.max_func_bytes,
             max_insns=args.max_insns,
             max_blocks=args.max_blocks,
@@ -4798,6 +5072,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_indirect_calls=allow_indirect_calls,
             allow_self_recursion=allow_self_recursion,
             allow_seh=allow_seh,
+            allow_ltcg_regs=allow_ltcg_regs,
             max_func_bytes=args.max_func_bytes,
             max_insns=args.max_insns,
             max_blocks=args.max_blocks,

@@ -1049,12 +1049,17 @@ uint FUN_{vas['giant_caller']:08x}(uint *param_1)
                 "    void* q = &UNK_00403000;\n"
             )
             globals_map: dict[str, str] = {}
-            gbg.resolve_pe_data_globals(body, pe, pe.OPTIONAL_HEADER.ImageBase, globals_map)
+            mutable_map: dict[str, tuple[str, str]] = {}
+            gbg.resolve_pe_data_globals(body, pe, pe.OPTIONAL_HEADER.ImageBase, globals_map, mutable_map)
             self.assertIn("DAT_00403000", globals_map)
             self.assertIn("0xdeadbeefu", globals_map["DAT_00403000"])
             self.assertIn("_DAT_00403004", globals_map)
             self.assertIn("static const float _DAT_00403004", globals_map["_DAT_00403004"])
-            self.assertNotIn("DAT_00403008", globals_map)
+            # Written DAT_00403008 is now emitted as a mutable static global + tracked for per-scenario reset.
+            self.assertIn("DAT_00403008", globals_map)
+            self.assertIn("static std::uint32_t DAT_00403008 = 0x11112222u;", globals_map["DAT_00403008"])
+            self.assertNotIn("static const", globals_map["DAT_00403008"])
+            self.assertIn("DAT_00403008", mutable_map)
             self.assertIn("DAT_0040300c", globals_map)
             self.assertIn("static std::uint8_t DAT_0040300c_buf[64]", globals_map["DAT_0040300c"])
             self.assertIn("static std::uint8_t& DAT_0040300c = DAT_0040300c_buf[0];", globals_map["DAT_0040300c"])
@@ -1591,6 +1596,220 @@ uint FUN_{vas['giant_caller']:08x}(int *param_1)
                 p64 = subprocess.run(
                     [cl64, "/nologo", "/c", "/W4", "/WX", "/O2", "/std:c++20", "/EHsc",
                      f"/I{widened_cpp.parent}", f"/Fo{tmp_path / 'w46c_x64.obj'}", str(widened_cpp)],
+                    env=env64, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p64.returncode, 0, msg=f"MSVC x64 failed:\n{p64.stdout}\n{p64.stderr}")
+
+    def test_wave47b_lazy_page_discovery_and_mutable_dat_global_parity(self) -> None:
+        """Wave 47B: UC_HOOK_MEM_UNMAPPED lazy PE-page/BSS discovery + mutable DAT_ global reset & parity."""
+        # Build a synthetic PE32 with a 3-page .data section:
+        #   page 0 (VA 0x00403000): raw-backed, holds DAT_00403008 = 0x10000000 (mutable global)
+        #   page 1 (VA 0x00404000): raw-backed, holds hidden constant 0x5A5A5A5A at 0x00404000
+        #                           (accessed via computed 0x00403000 + 0x1000 so static scan misses it!)
+        #   page 2 (VA 0x00405000): .bss virtual tail (beyond SizeOfRawData = 0x1200)
+        image_base = 0x00400000
+        sec_align = 0x1000
+        file_align = 0x200
+        text_size = 0x1000
+        data_raw_size = 0x1200
+        data_virt_size = 0x3000
+
+        text = bytearray(b"\xcc" * text_size)
+        fn_off = 0x100
+        fn_va = image_base + 0x1000 + fn_off
+
+        # x86-32 cdecl function:
+        #   mov eax, [esp+4]          ; 8b 44 24 04  (param_1)
+        #   add [0x00403008], eax     ; 01 05 08 30 40 00  (mutate DAT_00403008!)
+        #   mov ecx, 0x00403000       ; b9 00 30 40 00
+        #   add ecx, 0x1000           ; 81 c1 00 10 00 00  (computed VA 0x00404000 - hidden from static scan!)
+        #   mov edx, [ecx]            ; 8b 11              (reads 0x5A5A5A5A -> faults without lazy probe!)
+        #   add ecx, 0x1000           ; 81 c1 00 10 00 00  (computed VA 0x00405000 - .bss page!)
+        #   mov eax, [ecx]            ; 8b 01              (reads 0 from .bss -> faults without lazy probe!)
+        #   add eax, edx              ; 01 d0
+        #   add eax, [0x00403008]     ; 03 05 08 30 40 00
+        #   ret                       ; c3
+        fn_code = (
+            b"\x8b\x44\x24\x04"
+            b"\x01\x05\x08\x30\x40\x00"
+            b"\xb9\x00\x30\x40\x00"
+            b"\x81\xc1\x00\x10\x00\x00"
+            b"\x8b\x11"
+            b"\x81\xc1\x00\x10\x00\x00"
+            b"\x8b\x01"
+            b"\x01\xd0"
+            b"\x03\x05\x08\x30\x40\x00"
+            b"\xc3"
+        )
+        text[fn_off : fn_off + len(fn_code)] = fn_code
+
+        data_sec = bytearray(data_raw_size)
+        struct.pack_into("<I", data_sec, 0x0008, 0x10000000)  # DAT_00403008 initial value
+        struct.pack_into("<I", data_sec, 0x1000, 0x5A5A5A5A)  # hidden page 1 constant at 0x00404000
+
+        dos = bytearray(0x80)
+        dos[0:2] = b"MZ"
+        struct.pack_into("<I", dos, 0x3C, 0x80)
+        pe_sig = b"PE\x00\x00"
+        coff = struct.pack("<HHIIIHH", 0x014C, 2, 0, 0, 0, 0xE0, 0x0102)
+        opt = struct.pack(
+            "<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII",
+            0x010B, 14, 0, text_size, data_raw_size, 0,
+            0x1000, 0x1000, 0x2000, image_base, sec_align, file_align,
+            6, 0, 0, 0, 6, 0, 0, 0x6000, file_align, 0, 3, 0,
+            0x100000, 0x1000, 0x100000, 0x1000, 0, 16,
+        ) + (b"\x00" * (16 * 8))
+
+        def _sec(name: bytes, vsize: int, rva: int, raw_size: int, raw_ptr: int, chars: int) -> bytes:
+            return struct.pack(
+                "<8sIIIIIIHHI",
+                name.ljust(8, b"\x00")[:8], vsize, rva, raw_size, raw_ptr, 0, 0, 0, 0, chars,
+            )
+
+        sec_headers = (
+            _sec(b".text", text_size, 0x1000, text_size, 0x200, 0x60000020)
+            + _sec(b".data", data_virt_size, 0x3000, data_raw_size, 0x200 + text_size, 0xC0000040)
+        )
+        headers = bytearray(dos + pe_sig + coff + opt + sec_headers)
+        headers.extend(b"\x00" * (file_align - len(headers)))
+        pe_bytes = bytes(headers + text + data_sec)
+
+        raw_c = f"""
+uint FUN_{fn_va:08x}(uint param_1)
+{{
+    DAT_00403008 = DAT_00403008 + param_1;
+    return DAT_00403008 + 0x5a5a5a5au;
+}}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            pe_path = tmp_path / "synth_w47b.exe"
+            pe_path.write_bytes(pe_bytes)
+
+            decomp_json = {
+                "schema": gbg.DECOMP_SCHEMA,
+                "tool_version": "12.1.4-mock",
+                "functions": [
+                    {
+                        "va": f"0x{fn_va:08x}",
+                        "size": len(fn_code),
+                        "calling_convention": "__cdecl",
+                        "return_type": "uint",
+                        "params": [
+                            {"name": "param_1", "type": "uint", "storage": "Stack[0x4]:4"},
+                        ],
+                        "decompiled_c": raw_c,
+                        "status": "ok",
+                        "error": None,
+                    }
+                ],
+            }
+
+            # 1. Without lazy_page_probe, Unicorn emulation fails on the computed 0x00404000 page.
+            prof_no_lazy = tmp_path / "synth_w47b_nolazy"
+            gbg.emit_profile_from_decomp(
+                decomp_json,
+                image_path=pe_path,
+                out_dir=prof_no_lazy,
+                profile_name="synth_w47b_nolazy",
+                zero_seed_scratch=True,
+                lazy_page_probe=False,
+            )
+            import run_profile as rp
+            pe_obj = gbg.pefile.PE(data=pe_bytes, fast_load=True)
+            try:
+                prof_raw = json.loads((prof_no_lazy / "profile.json").read_text(encoding="utf-8"))
+                with self.assertRaises(Exception) as ctx:
+                    rp.emulate_scenario(pe_obj, prof_raw, prof_raw["scenarios"][0])
+                self.assertIn("UC_ERR_READ_UNMAPPED", str(ctx.exception))
+            finally:
+                pe_obj.close()
+
+            # 2. With lazy_page_probe=True, both hidden PE .data page (0x00404000) and .bss page (0x00405000)
+            #    are auto-discovered and merged, AND mutable DAT_00403008 resets per scenario!
+            prof_dir = tmp_path / "synth_w47b_giant"
+            summary = gbg.emit_profile_from_decomp(
+                decomp_json,
+                image_path=pe_path,
+                out_dir=prof_dir,
+                profile_name="synth_w47b_giant",
+                zero_seed_scratch=True,
+                lazy_page_probe=True,
+            )
+            self.assertEqual(summary["function_count"], 1)
+            self.assertEqual(summary["lazy_pages_discovered"], 2)
+            self.assertEqual(summary["mutable_pe_global_count"], 1)
+
+            prof = json.loads((prof_dir / "profile.json").read_text(encoding="utf-8"))
+            cpp_text = (prof_dir / "synth_w47b_giant.cpp").read_text(encoding="utf-8")
+            fix_text = (prof_dir / "fixture_entry.cpp").read_text(encoding="utf-8")
+
+            # Verify mutable DAT_00403008 + per-scenario reset hook
+            self.assertIn("static std::uint32_t DAT_00403008 = 0x10000000u;", cpp_text)
+            self.assertIn('extern "C" void __cdecl win2win_reset_pe_globals() noexcept', cpp_text)
+            self.assertIn("DAT_00403008 = 0x10000000u;", cpp_text)
+            self.assertIn("win2win_reset_pe_globals();", fix_text)
+
+            # Verify lazy-discovered PE .data page (0x00404000) and .bss page (0x00405000)
+            data_ranges = [
+                (gbg.parse_va(s["start"]), gbg.parse_va(s["end"]))
+                for s in prof.get("data_regions", {}).values()
+            ]
+            self.assertTrue(any(lo <= 0x00404000 < hi for lo, hi in data_ranges), msg=str(data_ranges))
+            self.assertTrue(
+                any(gbg.parse_va(b["va"]) == 0x00405000 for b in prof.get("buffers", {}).values()),
+                msg=str(prof.get("buffers")),
+            )
+
+            # Gate 1: classify_widths 0 unknown
+            hpp_path = prof_dir / "synth_w47b_giant.hpp"
+            cpp_path = prof_dir / "synth_w47b_giant.cpp"
+            width_report = classify_widths.classify_files([hpp_path], include_dirs=[prof_dir])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+
+            # Gate 2: widen_x64 0 violations
+            manifest_path = tmp_path / "widen_manifest.json"
+            manifest_path.write_text(
+                json.dumps({
+                    "schema": widen_x64.MANIFEST_SCHEMA,
+                    "module": "synth_w47b_giant",
+                    "sources": [str(hpp_path), str(cpp_path)],
+                    "fixed_wire_structs": [],
+                }),
+                encoding="utf-8",
+            )
+            widened_dir = tmp_path / "widened_out"
+            widen_report = widen_x64.run_widening(manifest_path, widened_dir)
+            self.assertEqual(widen_report["status"], "passed", msg=json.dumps(widen_report, indent=2))
+            for f_rep in widen_report["files"]:
+                self.assertEqual(f_rep["violations"], [], msg=json.dumps(f_rep, indent=2))
+
+            # Gate 3: Real MSVC x86 /W4 /WX + run_profile.py --launches 3 (full 3-scenario parity!)
+            msvc32 = _find_msvc_x86_env()
+            run_profile_script = SRC_RECON_DIR / "run_profile.py"
+            if msvc32 is not None:
+                rp_proc = subprocess.run(
+                    [
+                        sys.executable, "-B", str(run_profile_script),
+                        "--profile", str(prof_dir / "profile.json"),
+                        "--image", str(pe_path),
+                        "--out", str(tmp_path / "run_out_w47b"),
+                        "--launches", "3",
+                    ],
+                    env=msvc32, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(
+                    rp_proc.returncode, 0,
+                    msg=f"run_profile.py --launches 3 failed:\nSTDOUT:\n{rp_proc.stdout}\nSTDERR:\n{rp_proc.stderr}",
+                )
+            msvc64 = _find_msvc_x64_env()
+            if msvc64 is not None:
+                cl64, env64 = msvc64
+                widened_cpp = next(widened_dir.rglob("synth_w47b_giant.cpp"))
+                p64 = subprocess.run(
+                    [cl64, "/nologo", "/c", "/W4", "/WX", "/O2", "/std:c++20", "/EHsc",
+                     f"/I{widened_cpp.parent}", f"/Fo{tmp_path / 'w47b_x64.obj'}", str(widened_cpp)],
                     env=env64, capture_output=True, text=True, check=False,
                 )
                 self.assertEqual(p64.returncode, 0, msg=f"MSVC x64 failed:\n{p64.stdout}\n{p64.stderr}")
