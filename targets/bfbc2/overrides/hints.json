@@ -1,0 +1,155 @@
+{
+  "schema": "win2win.overlay-hints.v1",
+  "target": "bfbc2",
+  "image_sha256": "c603f686b2ea9cc7ec84e8548fddf3b2e8e0be5a62f3f4860148e543906b0162",
+  "description": "Version-controlled human/AI symbol and struct layout refinements for key verified Frostbite, Kaim AI, and Havok functions in BFBC2Game.exe.",
+  "functions": {
+    "0x004029a0": {
+      "name": "fb_vec3_dot",
+      "calling_convention": "__cdecl",
+      "return_type": "float",
+      "comment": "Frostbite Vec3 dot product (frostbite_math_and_io)"
+    },
+    "0x004029d0": {
+      "name": "fb_vec3_cross",
+      "calling_convention": "__cdecl",
+      "return_type": "void",
+      "comment": "Frostbite Vec3 cross product (frostbite_math_and_io)"
+    },
+    "0x00403090": {
+      "name": "fb_mat4_transpose_sse",
+      "calling_convention": "__cdecl",
+      "return_type": "void",
+      "comment": "Frostbite SSE 4x4 matrix transpose (frostbite_math_and_io)"
+    },
+    "0x004be580": {
+      "name": "fb_win32_open_file_handle",
+      "calling_convention": "__cdecl",
+      "return_type": "std::uint32_t",
+      "comment": "Frostbite VFS Win32 CreateFileA wrapper (frostbite_vfs_and_platform)"
+    },
+    "0x004be6c0": {
+      "name": "fb_win32_file_stream_read",
+      "calling_convention": "__thiscall",
+      "return_type": "std::uint32_t",
+      "comment": "Frostbite FileStream::read via Win32 ReadFile (frostbite_vfs_and_platform)"
+    },
+    "0x004e0f80": {
+      "name": "fb_fletcher16_checksum",
+      "calling_convention": "__cdecl",
+      "return_type": "std::uint16_t",
+      "comment": "Frostbite Fletcher-16 stream checksum (frostbite_memory_and_streams)"
+    },
+    "0x004e2210": {
+      "name": "fb_read_var_uint32",
+      "calling_convention": "__thiscall",
+      "return_type": "std::uint32_t",
+      "comment": "Frostbite variable-length uint32 bitstream reader (frostbite_memory_and_streams)"
+    },
+    "0x00a9b7c0": {
+      "name": "hkBaseObject_scalar_dtor",
+      "calling_convention": "__thiscall",
+      "return_type": "HavokCoreBaseObject32*",
+      "comment": "Havok hkBaseObject vslot[0] scalar deleting destructor (havok_core_classes)"
+    },
+    "0x00a9ba30": {
+      "name": "hkVector4_construct",
+      "calling_convention": "__thiscall",
+      "return_type": "void",
+      "comment": "Havok hkVector4 SSE constructor (havok_physics_and_anim)"
+    },
+    "0x00cf3310": {
+      "name": "hkpMoppCode_scalar_dtor",
+      "calling_convention": "__thiscall",
+      "return_type": "HavokCoreMoppCode32*",
+      "comment": "Havok hkpMoppCode vslot[0] scalar deleting destructor (havok_core_classes)"
+    },
+    "0x00d29690": {
+      "name": "hkpBroadPhase_scalar_dtor",
+      "calling_convention": "__thiscall",
+      "return_type": "HavokCoreBroadPhase32*",
+      "comment": "Havok hkpBroadPhase vslot[0] scalar deleting destructor (havok_core_classes)"
+    },
+    "0x00d33960": {
+      "name": "hkpMoppCode_calc_content_statistics",
+      "calling_convention": "__thiscall",
+      "return_type": "void",
+      "comment": "Havok hkpMoppCode::calcContentStatistics vslot[1] (havok_core_classes)"
+    },
+    "0x010590b0": {
+      "name": "kaim_iheuristic_scalar_dtor",
+      "calling_convention": "__thiscall",
+      "return_type": "FrostbiteRttiObject32*",
+      "comment": "Kaim::IHeuristic vslot[0] scalar deleting destructor (frostbite_core_rtti)"
+    },
+    "0x01059210": {
+      "name": "kaim_heuristic_euclidian_cost_forward",
+      "calling_convention": "__thiscall",
+      "return_type": "float",
+      "comment": "Kaim::CHeuristicEuclidianDistance vslot[2] forward Euclidean cost (frostbite_core_rtti)"
+    },
+    "0x01059480": {
+      "name": "kaim_constraint_shortest_path_cost_direct",
+      "calling_convention": "__thiscall",
+      "return_type": "float",
+      "comment": "Kaim::CConstraintShortestPath vslot[3] direct Euclidean cost (frostbite_core_rtti)"
+    }
+  },
+  "structs": {
+    "FrostbiteRttiSphereConstraint32": {
+      "comment": "Kaim::CSphereConstraint 32-bit guest object layout",
+      "fields": {
+        "0x0": {
+          "name": "vtable_va",
+          "type": "std::uint32_t",
+          "comment": "MSVC RTTI vtable pointer (0x014C2D44)"
+        },
+        "0x14": {
+          "name": "radius",
+          "type": "float",
+          "comment": "Bounding sphere radius in world units"
+        },
+        "0x18": {
+          "name": "excluded_edge_va",
+          "type": "std::uint32_t",
+          "comment": "Optional excluded navgraph edge pointer"
+        }
+      }
+    },
+    "HavokCoreBroadPhase32": {
+      "comment": "Havok hkpBroadPhase 32-bit guest object layout",
+      "fields": {
+        "0x0": {
+          "name": "vtable_va",
+          "type": "std::uint32_t",
+          "comment": "hkpBroadPhase vtable pointer (0x0148F63C)"
+        },
+        "0x8": {
+          "name": "broad_phase_type",
+          "type": "std::uint32_t",
+          "comment": "Broad-phase implementation enum"
+        },
+        "0x10": {
+          "name": "critical_section_va",
+          "type": "std::uint32_t",
+          "comment": "Pointer to Havok hkCriticalSection"
+        }
+      }
+    },
+    "HavokCoreMoppCode32": {
+      "comment": "Havok hkpMoppCode 32-bit guest object layout",
+      "fields": {
+        "0x0": {
+          "name": "vtable_va",
+          "type": "std::uint32_t",
+          "comment": "hkpMoppCode vtable pointer (0x0148EBB4)"
+        },
+        "0x10": {
+          "name": "code_info_offset",
+          "type": "float",
+          "comment": "MOPP quantization offset vec4"
+        }
+      }
+    }
+  }
+}
