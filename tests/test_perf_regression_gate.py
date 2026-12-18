@@ -234,6 +234,10 @@ class TestPerfRegressionGateDeterministic(unittest.TestCase):
 class TestPerfRegressionGateLiveMSVC(unittest.TestCase):
     """Live Win32 x86 vs widened native Win64 x64 MSVC microbenchmark tests."""
 
+    @unittest.skipUnless(
+        (TOOLS_DIR / "profiles" / "frostbite_math_and_io").is_dir(),
+        "BFBC2 profiles not materialized locally (clean-room repo)",
+    )
     def test_live_recovered_subsystems_bit_exact_and_fast(self) -> None:
         report = perf_regression_gate.run_live_gate(
             subsystems=["frostbite_math_and_io", "havok_mopp_assembler"],

@@ -18,3 +18,9 @@ __pycache__/
 *.bundle
 /generated/
 /research/
+
+# Clean-room policy: never commit locally materialized game profiles or extracted hook tables
+/tools/source-reconstruction/profiles/*/
+/tools/source-reconstruction/hybrid_loader/*_hooks.inc
+/tools/source-reconstruction/hybrid_loader/bfbc2_hooks.json
+/tools/source-reconstruction/hybrid_loader/bfbc2_hybrid_dll.cpp

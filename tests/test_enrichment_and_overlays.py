@@ -456,10 +456,12 @@ class TestOverlayHints(unittest.TestCase):
         self.assertGreaterEqual(len(hints["structs"]), 3)
 
         # Cross-check that every VA in BFBC2 hints.json exists in verified profiles/
+        # when BFBC2 profiles are materialized locally (skipped on clean-room repo).
         profiles_dir = REPO_ROOT / "tools" / "source-reconstruction" / "profiles"
-        if profiles_dir.is_dir():
+        profile_jsons = list(profiles_dir.glob("*/profile.json")) if profiles_dir.is_dir() else []
+        if profile_jsons:
             known_vas: set[str] = set()
-            for pjson in profiles_dir.glob("*/profile.json"):
+            for pjson in profile_jsons:
                 try:
                     data = json.loads(pjson.read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError):

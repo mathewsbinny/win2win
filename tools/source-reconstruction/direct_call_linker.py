@@ -1,0 +1,1110 @@
+#!/usr/bin/env python3
+"""Direct C++ Callee & Typed-Struct Linker for Win2Win source reconstruction.
+
+Replaces indirect harness calls (`ops->invoke_callee(0x..., ...)` and
+`ops->call_fn(0x..., ...)`) across verified reconstructed modules with direct
+typed C++ function calls (`win2win::linked::w2w_direct_00XXXXXX(...)`).
+
+Supports:
+  1. Symbol indexing (`index_recovered_profiles`) across `profiles/*`.
+  2. Cross-module link auditing (`--audit-links`, emitting
+     `win2win.direct-link-audit.v1` JSON).
+  3. Multi-module direct C++ call rewriting (`--link-modules ... --out-dir ...`)
+     with generated `win2win_linked_decls.hpp`, typed adapters, and a
+     `/W4 /WX /std:c++20` `CMakeLists.txt`.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+import re
+import shutil
+import sys
+from typing import Iterable, Sequence
+
+DEFAULT_PROFILES_ROOT = Path(__file__).resolve().parent / "profiles"
+
+_CALL_SITE_RE = re.compile(r"\bops\s*->\s*(invoke_callee|call_fn)\s*\(")
+_HEX_LITERAL_RE = re.compile(r"^\s*0[xX]([0-9a-fA-F]+)[uUlL]*\s*$")
+_VA_SUFFIX_RE = re.compile(r"_([0-9a-fA-F]{8})$")
+_COMMENT_VA_RE = re.compile(r"0[xX]([0-9a-fA-F]{6,8})\b")
+_DECL_RE = re.compile(
+    r"^(?P<ret>.+?)\s+"
+    r"(?:(?P<cc>__cdecl|__stdcall|__fastcall|__thiscall)\s+)?"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*"
+    r"\((?P<params>.*)\)\s*(?:noexcept\s*)?;$"
+)
+_DECL_PTR_RET_RE = re.compile(
+    r"^(?P<ret>.+?[*&])\s*"
+    r"(?:(?P<cc>__cdecl|__stdcall|__fastcall|__thiscall)\s+)?"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*"
+    r"\((?P<params>.*)\)\s*(?:noexcept\s*)?;$"
+)
+
+
+@dataclass(frozen=True)
+class RecoveredSymbol:
+    """Metadata for a single recovered C++ function indexed by original VA."""
+
+    va: int
+    name: str
+    header_path: Path
+    profile_name: str
+    signature: str
+    calling_convention: str
+    param_count: int
+    return_type: str
+    ops_type: str | None
+    params: tuple[tuple[str, str], ...] = field(default_factory=tuple)
+    is_extern_c: bool = False
+    namespace: str = ""
+    source_path: Path | None = None
+
+
+@dataclass(frozen=True)
+class CallSiteMatch:
+    """A parsed `ops->invoke_callee(...)` or `ops->call_fn(...)` call site."""
+
+    kind: str  # "invoke_callee" or "call_fn"
+    start: int
+    end: int
+    callee_va: int
+    args: tuple[str, ...]
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    """Split a C++ argument/parameter list by top-level commas."""
+    if not text.strip():
+        return []
+    parts: list[str] = []
+    cur: list[str] = []
+    paren = 0
+    angle = 0
+    bracket = 0
+    brace = 0
+    in_str: str | None = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_str is not None:
+            cur.append(ch)
+            if ch == "\\" and i + 1 < n:
+                i += 1
+                cur.append(text[i])
+            elif ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            cur.append(ch)
+        elif ch == "(":
+            paren += 1
+            cur.append(ch)
+        elif ch == ")":
+            paren = max(0, paren - 1)
+            cur.append(ch)
+        elif ch == "<":
+            angle += 1
+            cur.append(ch)
+        elif ch == ">":
+            angle = max(0, angle - 1)
+            cur.append(ch)
+        elif ch == "[":
+            bracket += 1
+            cur.append(ch)
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+            cur.append(ch)
+        elif ch == "{":
+            brace += 1
+            cur.append(ch)
+        elif ch == "}":
+            brace = max(0, brace - 1)
+            cur.append(ch)
+        elif ch == "," and paren == 0 and angle == 0 and bracket == 0 and brace == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _parse_param_list(params_str: str) -> tuple[tuple[str, str], ...]:
+    """Parse a C++ parameter list into `(param_type, param_name)` tuples."""
+    stripped = params_str.strip()
+    if not stripped or stripped == "void":
+        return ()
+    result: list[tuple[str, str]] = []
+    for idx, raw in enumerate(_split_top_level_commas(stripped)):
+        # Remove default values if present
+        if "=" in raw:
+            raw = raw.split("=", 1)[0].strip()
+        # Handle function pointer parameters like `void (*cb)(int)`
+        if "(*" in raw or "(__" in raw:
+            result.append((raw, f"p{idx}"))
+            continue
+        m = re.match(r"^(?P<ptype>.+?)\s*(?P<pname>[A-Za-z_][A-Za-z0-9_]*)$", raw)
+        if m:
+            ptype = m.group("ptype").strip()
+            pname = m.group("pname").strip()
+            # Guard against unnamed primitive like `std::uint32_t` or `const Foo*`
+            if ptype and pname not in ("const", "volatile", "struct", "class", "unsigned", "signed", "int", "long", "short", "char", "float", "double", "void", "bool"):
+                result.append((ptype, pname))
+                continue
+        result.append((raw, f"p{idx}"))
+    return tuple(result)
+
+
+def _detect_ops_type(params: Sequence[tuple[str, str]]) -> str | None:
+    """Return the ops struct type name if the function takes a `*Ops*` parameter."""
+    for ptype, pname in params:
+        clean = ptype.replace("const", "").replace("*", "").replace("&", "").strip()
+        if pname == "ops" or clean.endswith("Ops"):
+            if "*" in ptype:
+                return clean
+    return None
+
+
+def _parse_hpp_declarations(header_path: Path) -> list[dict[str, object]]:
+    """Parse top-level / namespace-level C++ function declarations from a `.hpp` file."""
+    text = header_path.read_text(encoding="utf-8", errors="ignore")
+    lines = text.splitlines()
+    decls: list[dict[str, object]] = []
+
+    in_block_comment = False
+    in_struct = False
+    struct_brace_depth = 0
+    namespace_stack: list[str] = []
+    brace_kind_stack: list[str] = []  # "ns", "extern_c", "other"
+    in_extern_c = False
+    stmt_buf: list[str] = []
+    last_comment_va: int | None = None
+
+    for raw_line in lines:
+        line = raw_line
+        # Strip block comments
+        if in_block_comment:
+            end_idx = line.find("*/")
+            if end_idx == -1:
+                continue
+            line = line[end_idx + 2 :]
+            in_block_comment = False
+        while "/*" in line:
+            start_idx = line.find("/*")
+            end_idx = line.find("*/", start_idx + 2)
+            if end_idx == -1:
+                line = line[:start_idx]
+                in_block_comment = True
+                break
+            line = line[:start_idx] + " " + line[end_idx + 2 :]
+
+        # Check line comments for VA annotations before stripping
+        if "//" in line:
+            code_part, comment_part = line.split("//", 1)
+            if not code_part.strip():
+                m_va = _COMMENT_VA_RE.search(comment_part)
+                if m_va:
+                    last_comment_va = int(m_va.group(1), 16)
+                continue
+            line = code_part
+
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("#"):
+            continue
+
+        if in_struct:
+            struct_brace_depth += s.count("{") - s.count("}")
+            if struct_brace_depth <= 0:
+                in_struct = False
+                struct_brace_depth = 0
+            continue
+
+        if (
+            s.startswith("static_assert")
+            or s.startswith("inline constexpr")
+            or s.startswith("constexpr")
+            or s.startswith("using ")
+            or s.startswith("typedef ")
+        ):
+            # Skip multi-line constexpr/static_assert until semicolon
+            if not s.endswith(";"):
+                stmt_buf = []
+            continue
+
+        if re.match(r"^(struct|class|enum|union)\b", s) and not s.endswith(";"):
+            in_struct = True
+            struct_brace_depth = s.count("{") - s.count("}")
+            if struct_brace_depth <= 0 and "{" not in s:
+                # Opening brace on next line
+                struct_brace_depth = 1
+            stmt_buf = []
+            continue
+
+        m_ns = re.match(r"^namespace\s+([A-Za-z0-9_:]*)\s*\{", s)
+        if m_ns:
+            ns_name = m_ns.group(1).strip()
+            namespace_stack.append(ns_name)
+            brace_kind_stack.append("ns")
+            stmt_buf = []
+            continue
+
+        if re.match(r'^extern\s+"C"\s*\{', s):
+            in_extern_c = True
+            brace_kind_stack.append("extern_c")
+            stmt_buf = []
+            continue
+
+        if s in ("}", "};"):
+            if brace_kind_stack:
+                kind = brace_kind_stack.pop()
+                if kind == "ns" and namespace_stack:
+                    namespace_stack.pop()
+                elif kind == "extern_c":
+                    in_extern_c = "extern_c" in brace_kind_stack
+            stmt_buf = []
+            continue
+
+        # Skip inline function definitions in headers
+        if "{" in s and not s.startswith('extern "C"'):
+            in_struct = True
+            struct_brace_depth = s.count("{") - s.count("}")
+            if struct_brace_depth <= 0:
+                in_struct = False
+            stmt_buf = []
+            continue
+
+        stmt_buf.append(s)
+        if s.endswith(";"):
+            stmt = " ".join(stmt_buf)
+            stmt_buf = []
+            stmt = re.sub(r"\s+", " ", stmt).strip()
+            # Strip leading `extern "C"` single-declaration prefix
+            local_extern_c = in_extern_c
+            if stmt.startswith('extern "C" '):
+                stmt = stmt[len('extern "C" ') :].strip()
+                local_extern_c = True
+            if stmt.startswith("__declspec("):
+                stmt = re.sub(r"^__declspec\([^)]*\)\s*", "", stmt)
+            m = _DECL_RE.match(stmt) or _DECL_PTR_RET_RE.match(stmt)
+            if m:
+                ret = m.group("ret").strip()
+                cc = (m.group("cc") or "").strip()
+                name = m.group("name").strip()
+                params_raw = m.group("params").strip()
+                # Skip function-pointer typedefs / variables
+                if "(" in ret or ")" in ret:
+                    continue
+                params = _parse_param_list(params_raw)
+                ns_full = "::".join(p for p in namespace_stack if p)
+                decls.append(
+                    {
+                        "name": name,
+                        "return_type": ret,
+                        "calling_convention": cc,
+                        "params": params,
+                        "signature": stmt,
+                        "ops_type": _detect_ops_type(params),
+                        "comment_va": last_comment_va,
+                        "is_extern_c": local_extern_c,
+                        "namespace": ns_full,
+                        "header_path": header_path,
+                    }
+                )
+                last_comment_va = None
+
+    return decls
+
+
+def _load_profile_regions(profile_dir: Path) -> tuple[dict[str, int], dict[int, str]]:
+    """Load `region_name -> start_va` and `start_va -> region_name` from `profile.json`."""
+    pj_path = profile_dir / "profile.json"
+    if not pj_path.exists():
+        return {}, {}
+    try:
+        data = json.loads(pj_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}, {}
+    regions = data.get("regions", {})
+    if not isinstance(regions, dict):
+        return {}, {}
+    by_name: dict[str, int] = {}
+    by_va: dict[int, str] = {}
+    for rname, rinfo in regions.items():
+        if not isinstance(rinfo, dict):
+            continue
+        start = rinfo.get("start")
+        if start is None:
+            continue
+        try:
+            va = int(start, 16) if isinstance(start, str) else int(start)
+        except ValueError:
+            continue
+        by_name[rname] = va
+        by_va[va] = rname
+    return by_name, by_va
+
+
+def _find_profile_cpp(profile_dir: Path, header_path: Path) -> Path | None:
+    """Locate the primary `.cpp` file corresponding to a profile header."""
+    candidate = header_path.with_suffix(".cpp")
+    if candidate.exists():
+        return candidate
+    cpps = [c for c in sorted(profile_dir.glob("*.cpp")) if c.name != "fixture_entry.cpp"]
+    return cpps[0] if cpps else None
+
+
+def index_recovered_profiles(
+    profile_dirs: Sequence[Path] | None = None,
+    profiles_root: Path = DEFAULT_PROFILES_ROOT,
+) -> dict[int, RecoveredSymbol]:
+    """Scan recovered profiles and build a `va -> RecoveredSymbol` index."""
+    if profile_dirs is not None:
+        dirs = [Path(d).resolve() for d in profile_dirs]
+    else:
+        root = Path(profiles_root).resolve()
+        if not root.exists():
+            return {}
+        dirs = sorted(p for p in root.iterdir() if p.is_dir())
+
+    index: dict[int, RecoveredSymbol] = {}
+    for pdir in dirs:
+        if not pdir.is_dir():
+            continue
+        profile_name = pdir.name
+        reg_by_name, reg_by_va = _load_profile_regions(pdir)
+        for hpp in sorted(pdir.glob("*.hpp")):
+            src_cpp = _find_profile_cpp(pdir, hpp)
+            for decl in _parse_hpp_declarations(hpp):
+                name = str(decl["name"])
+                comment_va = decl["comment_va"]
+                va: int | None = None
+
+                if name in reg_by_name:
+                    va = reg_by_name[name]
+                elif name.startswith("recovered_") and name[len("recovered_") :] in reg_by_name:
+                    va = reg_by_name[name[len("recovered_") :]]
+                else:
+                    m_va = _VA_SUFFIX_RE.search(name)
+                    if m_va:
+                        cand = int(m_va.group(1), 16)
+                        if cand in reg_by_va or cand >= 0x00400000:
+                            va = cand
+                    if va is None and isinstance(comment_va, int):
+                        if comment_va in reg_by_va or comment_va >= 0x00400000:
+                            va = comment_va
+
+                if va is None or va in index:
+                    continue
+
+                params = decl["params"]
+                assert isinstance(params, tuple)
+                index[va] = RecoveredSymbol(
+                    va=va,
+                    name=name,
+                    header_path=hpp.resolve(),
+                    profile_name=profile_name,
+                    signature=str(decl["signature"]),
+                    calling_convention=str(decl["calling_convention"]),
+                    param_count=len(params),
+                    return_type=str(decl["return_type"]),
+                    ops_type=decl["ops_type"] if isinstance(decl["ops_type"], str) else None,
+                    params=params,
+                    is_extern_c=bool(decl["is_extern_c"]),
+                    namespace=str(decl["namespace"]),
+                    source_path=src_cpp.resolve() if src_cpp else None,
+                )
+    return index
+
+
+def find_harness_call_sites(cpp_text: str) -> list[CallSiteMatch]:
+    """Find all `ops->invoke_callee(0x..., ...)` and `ops->call_fn(0x..., ...)` calls."""
+    matches: list[CallSiteMatch] = []
+    n = len(cpp_text)
+    for m in _CALL_SITE_RE.finditer(cpp_text):
+        kind = m.group(1)
+        open_paren = m.end() - 1
+        depth = 1
+        i = open_paren + 1
+        in_str: str | None = None
+        while i < n and depth > 0:
+            ch = cpp_text[i]
+            if in_str is not None:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+            else:
+                if ch in ('"', "'"):
+                    in_str = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+            i += 1
+        if depth != 0:
+            continue
+        close_paren = i - 1
+        arg_str = cpp_text[open_paren + 1 : close_paren]
+        args = _split_top_level_commas(arg_str)
+        if not args:
+            continue
+        m_hex = _HEX_LITERAL_RE.match(args[0])
+        if not m_hex:
+            continue
+        callee_va = int(m_hex.group(1), 16)
+        matches.append(
+            CallSiteMatch(
+                kind=kind,
+                start=m.start(),
+                end=close_paren + 1,
+                callee_va=callee_va,
+                args=tuple(args),
+            )
+        )
+    return matches
+
+
+def audit_links(
+    profile_dirs: Sequence[Path] | None = None,
+    profiles_root: Path = DEFAULT_PROFILES_ROOT,
+) -> dict[str, object]:
+    """Audit all indirect harness call sites against the recovered symbol index."""
+    if profile_dirs is not None:
+        dirs = [Path(d).resolve() for d in profile_dirs]
+    else:
+        root = Path(profiles_root).resolve()
+        dirs = sorted(p for p in root.iterdir() if p.is_dir()) if root.exists() else []
+
+    sym_index = index_recovered_profiles(profile_dirs=dirs)
+
+    total_sites = 0
+    invoke_callee_sites = 0
+    call_fn_sites = 0
+    direct_linkable_sites = 0
+    remaining_stub_sites = 0
+
+    called_vas: set[int] = set()
+    resolved_vas: set[int] = set()
+    remaining_va_counts: Counter[int] = Counter()
+    remaining_va_callers: dict[int, set[str]] = defaultdict(set)
+    cross_module_pairs: Counter[tuple[str, str]] = Counter()
+    same_module_calls = 0
+    cross_module_calls = 0
+
+    for pdir in dirs:
+        if not pdir.is_dir():
+            continue
+        for cpp in sorted(pdir.glob("*.cpp")):
+            if cpp.name == "fixture_entry.cpp":
+                continue
+            text = cpp.read_text(encoding="utf-8", errors="ignore")
+            if "invoke_callee" not in text and "call_fn" not in text:
+                continue
+            sites = find_harness_call_sites(text)
+            for site in sites:
+                total_sites += 1
+                if site.kind == "invoke_callee":
+                    invoke_callee_sites += 1
+                else:
+                    call_fn_sites += 1
+                called_vas.add(site.callee_va)
+                sym = sym_index.get(site.callee_va)
+                if sym is not None:
+                    direct_linkable_sites += 1
+                    resolved_vas.add(site.callee_va)
+                    if sym.profile_name == pdir.name:
+                        same_module_calls += 1
+                    else:
+                        cross_module_calls += 1
+                        cross_module_pairs[(pdir.name, sym.profile_name)] += 1
+                else:
+                    remaining_stub_sites += 1
+                    remaining_va_counts[site.callee_va] += 1
+                    remaining_va_callers[site.callee_va].add(pdir.name)
+
+    pct = round((100.0 * direct_linkable_sites / total_sites), 2) if total_sites else 0.0
+    top_remaining = [
+        {
+            "va": f"0x{va:08X}",
+            "call_count": count,
+            "caller_profile_count": len(remaining_va_callers[va]),
+            "sample_caller_profiles": sorted(remaining_va_callers[va])[:5],
+        }
+        for va, count in remaining_va_counts.most_common(10)
+    ]
+    top_pairs = [
+        {
+            "caller_profile": caller,
+            "callee_profile": callee,
+            "direct_call_sites": count,
+        }
+        for (caller, callee), count in cross_module_pairs.most_common(15)
+    ]
+
+    return {
+        "schema": "win2win.direct-link-audit.v1",
+        "profiles_scanned": len(dirs),
+        "indexed_symbols": len(sym_index),
+        "total_call_sites": total_sites,
+        "invoke_callee_sites": invoke_callee_sites,
+        "call_fn_sites": call_fn_sites,
+        "direct_linkable_sites": direct_linkable_sites,
+        "direct_linkable_pct": pct,
+        "same_module_direct_sites": same_module_calls,
+        "cross_module_direct_sites": cross_module_calls,
+        "remaining_stub_sites": remaining_stub_sites,
+        "unique_called_vas": len(called_vas),
+        "unique_resolved_vas": len(resolved_vas),
+        "unique_remaining_vas": len(remaining_va_counts),
+        "top_remaining_vas": top_remaining,
+        "top_cross_module_pairs": top_pairs,
+    }
+
+
+def _qualify_type(type_str: str, namespace: str) -> str:
+    """Qualify a non-primitive type with `namespace::` when needed."""
+    t = type_str.strip()
+    if not namespace:
+        return t
+    # Preserve leading const / trailing pointers
+    prefix = ""
+    if t.startswith("const "):
+        prefix = "const "
+        t = t[len("const ") :].strip()
+    suffix = ""
+    while t.endswith("*") or t.endswith("&") or t.endswith("const"):
+        if t.endswith("*"):
+            suffix = "*" + suffix
+            t = t[:-1].strip()
+        elif t.endswith("&"):
+            suffix = "&" + suffix
+            t = t[:-1].strip()
+        elif t.endswith("const"):
+            suffix = " const" + suffix
+            t = t[: -len("const")].strip()
+    builtins = {
+        "void",
+        "bool",
+        "char",
+        "signed char",
+        "unsigned char",
+        "short",
+        "unsigned short",
+        "int",
+        "unsigned int",
+        "long",
+        "unsigned long",
+        "long long",
+        "unsigned long long",
+        "float",
+        "double",
+    }
+    if t in builtins or t.startswith("std::") or "::" in t:
+        return f"{prefix}{t}{suffix}"
+    return f"{prefix}{namespace}::{t}{suffix}"
+
+
+def _is_scalar_u32_compatible(base_type: str) -> bool:
+    """Return True if `base_type` can be marshaled cleanly from/to a `uint32_t` slot."""
+    t = base_type.replace("const", "").strip()
+    if t.endswith("*"):
+        return True
+    return t in {
+        "bool",
+        "char",
+        "signed char",
+        "unsigned char",
+        "short",
+        "unsigned short",
+        "int",
+        "unsigned int",
+        "long",
+        "unsigned long",
+        "float",
+        "std::uint8_t",
+        "std::int8_t",
+        "std::uint16_t",
+        "std::int16_t",
+        "std::uint32_t",
+        "std::int32_t",
+        "std::uintptr_t",
+        "std::size_t",
+    }
+
+
+def is_symbol_adaptable(sym: RecoveredSymbol) -> bool:
+    """Check whether a `RecoveredSymbol` can be safely wrapped by a typed direct adapter."""
+    ret_clean = sym.return_type.strip()
+    if ret_clean != "void" and not _is_scalar_u32_compatible(ret_clean):
+        return False
+
+    non_self_non_ops = 0
+    for idx, (ptype, pname) in enumerate(sym.params):
+        clean_no_ptr = ptype.replace("const", "").replace("*", "").strip()
+        if pname == "ops" or (clean_no_ptr.endswith("Ops") and "*" in ptype):
+            continue
+        if idx == 0 and pname in ("self", "this_va", "self_va"):
+            if not _is_scalar_u32_compatible(ptype):
+                return False
+            continue
+        if idx == 1 and pname in ("self_va", "this_va") and sym.params[0][1] == "self":
+            if not _is_scalar_u32_compatible(ptype):
+                return False
+            continue
+        if not _is_scalar_u32_compatible(ptype):
+            return False
+        non_self_non_ops += 1
+
+    return non_self_non_ops <= 8
+
+
+def _marshal_u32_to_param(arg_expr: str, param_type: str, namespace: str) -> str:
+    """Emit a warning-free C++20 conversion from `std::uint32_t` to `param_type`."""
+    qtype = _qualify_type(param_type, namespace)
+    clean = param_type.replace("const", "").strip()
+    if clean.endswith("*"):
+        return f"reinterpret_cast<{qtype}>(static_cast<std::uintptr_t>({arg_expr}))"
+    if clean == "bool":
+        return f"({arg_expr} != 0u)"
+    if clean == "float":
+        return f"std::bit_cast<float>({arg_expr})"
+    if clean == "std::uint32_t":
+        return arg_expr
+    return f"static_cast<{qtype}>({arg_expr})"
+
+
+def _emit_ops_adapter_setup(ops_type: str, namespace: str) -> list[str]:
+    """Emit typed ops setup forwarding compatible fields from `caller_ops`."""
+    q_ops = _qualify_type(ops_type, namespace)
+    return [
+        f"    {q_ops} callee_ops{{}};",
+        "    copy_compatible_ops(callee_ops, caller_ops);",
+    ]
+
+
+def _emit_direct_adapter(sym: RecoveredSymbol) -> str:
+    """Generate a templated inline C++20 direct-call adapter for `sym`."""
+    va_hex = f"{sym.va:08X}"
+    qualified_callee = f"{sym.namespace}::{sym.name}" if sym.namespace else f"::{sym.name}"
+
+    call_args: list[str] = []
+    used_vars: set[str] = set()
+    arg_slot = 0
+    needs_ops = False
+    ops_type_name: str | None = None
+
+    for idx, (ptype, pname) in enumerate(sym.params):
+        clean_no_ptr = ptype.replace("const", "").replace("*", "").strip()
+        if pname == "ops" or (clean_no_ptr.endswith("Ops") and "*" in ptype):
+            needs_ops = True
+            ops_type_name = clean_no_ptr
+            call_args.append("&callee_ops")
+            used_vars.add("caller_ops")
+            continue
+        if idx == 0 and pname in ("self", "this_va", "self_va"):
+            call_args.append(_marshal_u32_to_param("this_va", ptype, sym.namespace))
+            used_vars.add("this_va")
+            continue
+        if idx == 1 and pname in ("self_va", "this_va") and sym.params[0][1] == "self":
+            call_args.append(_marshal_u32_to_param("this_va", ptype, sym.namespace))
+            used_vars.add("this_va")
+            continue
+        slot_var = f"arg{arg_slot}"
+        arg_slot += 1
+        call_args.append(_marshal_u32_to_param(slot_var, ptype, sym.namespace))
+        used_vars.add(slot_var)
+
+    all_params = [
+        "caller_ops",
+        "this_va",
+        "arg_count",
+        "arg0",
+        "arg1",
+        "arg2",
+        "arg3",
+        "arg4",
+        "arg5",
+        "arg6",
+        "arg7",
+    ]
+    unused_lines = [f"    (void){v};" for v in all_params if v not in used_vars]
+
+    lines: list[str] = [
+        f"// Direct C++ adapter for 0x{va_hex} -> {qualified_callee} ({sym.profile_name})",
+        "template <typename CallerOps>",
+        f"inline std::uint32_t w2w_direct_{va_hex}(",
+        "    const CallerOps* caller_ops,",
+        "    std::uint32_t this_va,",
+        "    std::uint32_t arg_count,",
+        "    std::uint32_t arg0 = 0u,",
+        "    std::uint32_t arg1 = 0u,",
+        "    std::uint32_t arg2 = 0u,",
+        "    std::uint32_t arg3 = 0u,",
+        "    std::uint32_t arg4 = 0u,",
+        "    std::uint32_t arg5 = 0u,",
+        "    std::uint32_t arg6 = 0u,",
+        "    std::uint32_t arg7 = 0u) {",
+    ]
+    lines.extend(unused_lines)
+    if needs_ops and ops_type_name is not None:
+        lines.extend(_emit_ops_adapter_setup(ops_type_name, sym.namespace))
+
+    call_expr = f"{qualified_callee}({', '.join(call_args)})"
+    ret_clean = sym.return_type.strip()
+    if ret_clean == "void":
+        lines.append(f"    {call_expr};")
+        lines.append("    return 0u;")
+    elif ret_clean.endswith("*"):
+        lines.append(f"    return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>({call_expr}));")
+    elif ret_clean == "float":
+        lines.append(f"    return std::bit_cast<std::uint32_t>({call_expr});")
+    elif ret_clean == "std::uint32_t":
+        lines.append(f"    return {call_expr};")
+    else:
+        lines.append(f"    return static_cast<std::uint32_t>({call_expr});")
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def _rewrite_cpp_call_sites(
+    cpp_text: str,
+    adaptable_symbols: dict[int, RecoveredSymbol],
+) -> tuple[str, list[int], list[int]]:
+    """Rewrite resolvable `ops->invoke_callee`/`ops->call_fn` calls to direct C++ calls.
+
+    Returns `(rewritten_text, resolved_vas, remaining_vas)`.
+    """
+    sites = find_harness_call_sites(cpp_text)
+    if not sites:
+        return cpp_text, [], []
+
+    out_parts: list[str] = []
+    last_pos = 0
+    resolved_vas: list[int] = []
+    remaining_vas: list[int] = []
+
+    for site in sites:
+        sym = adaptable_symbols.get(site.callee_va)
+        if sym is None:
+            remaining_vas.append(site.callee_va)
+            continue
+
+        va_hex = f"{site.callee_va:08X}"
+        if site.kind == "invoke_callee" and 3 <= len(site.args) <= 11:
+            # ops->invoke_callee(va, this_va, arg_count, arg0, ..., argN)
+            forwarded = ", ".join(site.args[1:])
+            replacement = f"win2win::linked::w2w_direct_{va_hex}(ops, {forwarded})"
+        elif site.kind == "call_fn" and 2 <= len(site.args) <= 10:
+            # ops->call_fn(va, ecx_va, arg0, ..., argN)
+            ecx_va = site.args[1]
+            rest = site.args[2:]
+            arg_count = f"{len(rest)}u"
+            if rest:
+                replacement = (
+                    f"win2win::linked::w2w_direct_{va_hex}"
+                    f"(ops, {ecx_va}, {arg_count}, {', '.join(rest)})"
+                )
+            else:
+                replacement = (
+                    f"win2win::linked::w2w_direct_{va_hex}"
+                    f"(ops, {ecx_va}, 0u)"
+                )
+        else:
+            remaining_vas.append(site.callee_va)
+            continue
+
+        out_parts.append(cpp_text[last_pos : site.start])
+        out_parts.append(replacement)
+        last_pos = site.end
+        resolved_vas.append(site.callee_va)
+
+    out_parts.append(cpp_text[last_pos:])
+    return "".join(out_parts), resolved_vas, remaining_vas
+
+
+def _inject_linked_header_include(cpp_text: str, own_header_name: str) -> str:
+    """Inject `#include "win2win_linked_decls.hpp"` right after the module's own header."""
+    inc_line = '#include "win2win_linked_decls.hpp"'
+    if inc_line in cpp_text:
+        return cpp_text
+    pattern = re.compile(rf'(#include\s+"{re.escape(own_header_name)}"[^\n]*\n)')
+    m = pattern.search(cpp_text)
+    if m:
+        pos = m.end()
+        return cpp_text[:pos] + inc_line + "\n" + cpp_text[pos:]
+    return inc_line + "\n" + cpp_text
+
+
+def _resolve_module_dirs(
+    module_specs: Sequence[str],
+    profiles_root: Path,
+) -> list[Path]:
+    """Resolve CLI module arguments (paths or profile names) to concrete directories."""
+    resolved: list[Path] = []
+    seen: set[Path] = set()
+    for spec in module_specs:
+        cand = Path(spec)
+        if not cand.is_dir():
+            cand = profiles_root / spec
+        if not cand.is_dir():
+            raise FileNotFoundError(f"Profile directory not found: {spec}")
+        full = cand.resolve()
+        if full not in seen:
+            seen.add(full)
+            resolved.append(full)
+    return resolved
+
+
+def link_modules(
+    module_dirs: Sequence[Path],
+    out_dir: Path,
+) -> dict[str, object]:
+    """Link multiple reconstructed profile directories with direct C++ calls.
+
+    Copies headers, rewrites `.cpp` call sites to `win2win::linked::w2w_direct_00XXXXXX`,
+    generates `win2win_linked_decls.hpp`, `CMakeLists.txt`, and `link_manifest.json`.
+    """
+    dirs = [Path(d).resolve() for d in module_dirs]
+    out_path = Path(out_dir).resolve()
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    sym_index = index_recovered_profiles(profile_dirs=dirs)
+    adaptable_symbols = {
+        va: sym for va, sym in sym_index.items() if is_symbol_adaptable(sym)
+    }
+
+    copied_headers: list[str] = []
+    rewritten_cpps: list[str] = []
+    used_adapter_vas: set[int] = set()
+    total_rewritten = 0
+    total_remaining = 0
+    module_reports: list[dict[str, object]] = []
+
+    for pdir in dirs:
+        for hpp in sorted(pdir.glob("*.hpp")):
+            dst_hpp = out_path / hpp.name
+            shutil.copy2(hpp, dst_hpp)
+            if hpp.name not in copied_headers:
+                copied_headers.append(hpp.name)
+
+        for cpp in sorted(pdir.glob("*.cpp")):
+            if cpp.name == "fixture_entry.cpp":
+                continue
+            orig_text = cpp.read_text(encoding="utf-8", errors="ignore")
+            new_text, resolved_vas, remaining_vas = _rewrite_cpp_call_sites(
+                orig_text, adaptable_symbols
+            )
+            if resolved_vas:
+                own_hpp = cpp.with_suffix(".hpp").name
+                new_text = _inject_linked_header_include(new_text, own_hpp)
+                used_adapter_vas.update(resolved_vas)
+
+            dst_cpp = out_path / cpp.name
+            dst_cpp.write_text(new_text, encoding="utf-8", newline="\n")
+            rewritten_cpps.append(cpp.name)
+            total_rewritten += len(resolved_vas)
+            total_remaining += len(remaining_vas)
+            module_reports.append(
+                {
+                    "profile": pdir.name,
+                    "source": cpp.name,
+                    "rewritten_direct_calls": len(resolved_vas),
+                    "remaining_stub_calls": len(remaining_vas),
+                    "resolved_vas": sorted({f"0x{v:08X}" for v in resolved_vas}),
+                }
+            )
+
+    # Emit win2win_linked_decls.hpp
+    header_lines: list[str] = [
+        "#pragma once",
+        "",
+        "// Auto-generated by tools/source-reconstruction/direct_call_linker.py",
+        "// Direct C++ cross-module callee declarations and typed call adapters.",
+        "",
+        "#include <bit>",
+        "#include <cstddef>",
+        "#include <cstdint>",
+        "",
+    ]
+    for hname in copied_headers:
+        header_lines.append(f'#include "{hname}"')
+    header_lines.extend(
+        [
+            "",
+            "namespace win2win::linked {",
+            "",
+            "template <typename DstOps, typename SrcOps>",
+            "inline void copy_compatible_ops(DstOps& dst, const SrcOps* src) {",
+            "    if (src == nullptr) {",
+            "        return;",
+            "    }",
+            "    if constexpr (requires { dst.invoke_callee = src->invoke_callee; }) {",
+            "        dst.invoke_callee = src->invoke_callee;",
+            "    }",
+            "    if constexpr (requires { dst.invoke_vcall = src->invoke_vcall; }) {",
+            "        dst.invoke_vcall = src->invoke_vcall;",
+            "    }",
+            "    if constexpr (requires { dst.call_fn = src->call_fn; }) {",
+            "        dst.call_fn = src->call_fn;",
+            "    }",
+            "    if constexpr (requires { dst.read_vptr = src->read_vptr; }) {",
+            "        dst.read_vptr = src->read_vptr;",
+            "    }",
+            "    if constexpr (requires { dst.read_u8 = src->read_u8; }) {",
+            "        dst.read_u8 = src->read_u8;",
+            "    }",
+            "    if constexpr (requires { dst.read_u16 = src->read_u16; }) {",
+            "        dst.read_u16 = src->read_u16;",
+            "    }",
+            "    if constexpr (requires { dst.read_u32 = src->read_u32; }) {",
+            "        dst.read_u32 = src->read_u32;",
+            "    }",
+            "    if constexpr (requires { dst.write_u8 = src->write_u8; }) {",
+            "        dst.write_u8 = src->write_u8;",
+            "    }",
+            "    if constexpr (requires { dst.write_u16 = src->write_u16; }) {",
+            "        dst.write_u16 = src->write_u16;",
+            "    }",
+            "    if constexpr (requires { dst.write_u32 = src->write_u32; }) {",
+            "        dst.write_u32 = src->write_u32;",
+            "    }",
+            "    if constexpr (requires { dst.stack_base_va = src->stack_base_va; }) {",
+            "        dst.stack_base_va = src->stack_base_va;",
+            "    }",
+            "    if constexpr (requires { dst.context = src->context; }) {",
+            "        dst.context = src->context;",
+            "    }",
+            "}",
+            "",
+        ]
+    )
+    for va in sorted(used_adapter_vas):
+        header_lines.append(_emit_direct_adapter(adaptable_symbols[va]))
+        header_lines.append("")
+    header_lines.append("}  // namespace win2win::linked")
+    header_lines.append("")
+
+    decls_path = out_path / "win2win_linked_decls.hpp"
+    decls_path.write_text("\n".join(header_lines), encoding="utf-8", newline="\n")
+
+    # Emit CMakeLists.txt
+    cmake_sources = "\n    ".join(rewritten_cpps)
+    cmake_text = (
+        "cmake_minimum_required(VERSION 3.20)\n"
+        "project(win2win_linked_modules LANGUAGES CXX)\n\n"
+        "add_library(win2win_linked_modules STATIC\n"
+        f"    {cmake_sources}\n"
+        ")\n"
+        "target_include_directories(win2win_linked_modules PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})\n"
+        "target_compile_features(win2win_linked_modules PUBLIC cxx_std_20)\n"
+        "if(MSVC)\n"
+        "    target_compile_options(win2win_linked_modules PRIVATE /W4 /WX /EHsc)\n"
+        "else()\n"
+        "    target_compile_options(win2win_linked_modules PRIVATE -Wall -Wextra -Werror)\n"
+        "endif()\n"
+    )
+    (out_path / "CMakeLists.txt").write_text(cmake_text, encoding="utf-8", newline="\n")
+
+    manifest: dict[str, object] = {
+        "schema": "win2win.direct-link-manifest.v1",
+        "out_dir": str(out_path),
+        "modules": [d.name for d in dirs],
+        "indexed_symbols": len(sym_index),
+        "adaptable_symbols": len(adaptable_symbols),
+        "unique_direct_adapters_emitted": len(used_adapter_vas),
+        "total_rewritten_direct_calls": total_rewritten,
+        "total_remaining_stub_calls": total_remaining,
+        "headers": copied_headers,
+        "sources": rewritten_cpps,
+        "decls_header": decls_path.name,
+        "module_reports": module_reports,
+    }
+    (out_path / "link_manifest.json").write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+    )
+    return manifest
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Direct C++ Callee & Typed-Struct Linker for Win2Win reconstructed profiles."
+    )
+    parser.add_argument(
+        "--profiles-dir",
+        type=Path,
+        default=DEFAULT_PROFILES_ROOT,
+        help="Root directory containing reconstructed profile subdirectories.",
+    )
+    parser.add_argument(
+        "--audit-links",
+        action="store_true",
+        help="Audit all ops->invoke_callee / ops->call_fn call sites across profiles.",
+    )
+    parser.add_argument(
+        "--link-modules",
+        nargs="+",
+        metavar="PROFILE_DIR",
+        help="Profile directories (or names under --profiles-dir) to direct-link together.",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        help="Output directory for --link-modules.",
+    )
+    parser.add_argument(
+        "--json-out",
+        type=Path,
+        help="Optional path to write JSON output.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
+
+    if not args.audit_links and not args.link_modules:
+        parser.error("Specify either --audit-links or --link-modules.")
+
+    if args.audit_links:
+        dirs = (
+            _resolve_module_dirs(args.link_modules, args.profiles_dir)
+            if args.link_modules
+            else None
+        )
+        report = audit_links(profile_dirs=dirs, profiles_root=args.profiles_dir)
+        payload = json.dumps(report, indent=2)
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(payload + "\n", encoding="utf-8")
+        print(payload)
+        return 0
+
+    if not args.out_dir:
+        parser.error("--out-dir is required when using --link-modules.")
+
+    dirs = _resolve_module_dirs(args.link_modules, args.profiles_dir)
+    manifest = link_modules(module_dirs=dirs, out_dir=args.out_dir)
+    payload = json.dumps(manifest, indent=2)
+    if args.json_out:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(payload + "\n", encoding="utf-8")
+    print(payload)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

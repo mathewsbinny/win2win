@@ -285,6 +285,11 @@ class TestDifferentialDriftOracle(unittest.TestCase):
 class TestLiveProfilesAndMsvcProbe(unittest.TestCase):
     """Live scan on real Win2Win profiles and native MSVC x86 x87 vs x64 SSE2 probe."""
 
+    @unittest.skipUnless(
+        (TOOLS_DIR / "profiles" / "havok_physics_and_anim").is_dir()
+        and (TOOLS_DIR / "profiles" / "frostbite_math_and_io").is_dir(),
+        "BFBC2 profiles not materialized locally (clean-room repo)",
+    )
     def test_live_scan_havok_and_frostbite_profiles(self) -> None:
         with tempfile.TemporaryDirectory(prefix="win2win_fp_drift_profiles_") as tmp:
             json_out = Path(tmp) / "profiles_report.json"

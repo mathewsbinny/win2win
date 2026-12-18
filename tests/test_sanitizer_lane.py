@@ -116,6 +116,17 @@ class TestSanitizerLane(unittest.TestCase):
                     joined = "\n".join(p.get("matched_diagnostics", []))
                     self.assertIn("runtime error:", joined, msg=str(p))
 
+    @unittest.skipUnless(
+        all(
+            (TOOL_DIR / "profiles" / name).is_dir()
+            for name in (
+                "havok_mopp_assembler",
+                "frostbite_math_and_io",
+                "frostbite_memory_and_streams",
+            )
+        ),
+        "BFBC2 profiles not materialized locally (clean-room repo)",
+    )
     def test_reconstructed_profiles_zero_sanitizer_findings(self) -> None:
         """Compile and run reconstructed Win2Win profiles under all active sanitizer lanes."""
         target_profiles = [

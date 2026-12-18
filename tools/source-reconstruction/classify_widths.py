@@ -75,6 +75,19 @@ _GPU_NAME_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("descriptor", re.compile(r"(?:GpuDescriptor|ShaderDescriptor)", re.IGNORECASE)),
 )
 
+# CPU-side D3D11 manager/device/ring/dynamic-buffer wrapper classes are NOT HLSL
+# wire structs unless explicitly annotated with a WIN2WIN_GPU_* / @gpu_* tag.
+_GPU_HEURISTIC_CPU_EXCLUDE = re.compile(
+    r"(?:Device|Ring|Manager|Mgr|DynamicBuffer|Pool|Allocator|Controller|Context|System)(?:32|64)?$",
+    re.IGNORECASE,
+)
+
+_GPU_EXPLICIT_COMMENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("cbuffer", re.compile(r"\b(?:WIN2WIN_GPU_CBUFFER|@gpu_cbuffer)\b", re.IGNORECASE)),
+    ("vertex", re.compile(r"\b(?:WIN2WIN_GPU_VERTEX|@gpu_vertex)\b", re.IGNORECASE)),
+    ("descriptor", re.compile(r"\b(?:WIN2WIN_GPU_DESCRIPTOR|WIN2WIN_FIXED_WIRE|@gpu_descriptor)\b", re.IGNORECASE)),
+)
+
 ALL_BFBC2_PROFILE_HEADERS: tuple[Path, ...] = (
     PROFILES_DIR / "thread_handle_table" / "thread_handle_table.hpp",
     PROFILES_DIR / "startup_slots_01405b6c" / "single_mgr.hpp",
@@ -538,15 +551,20 @@ def detect_gpu_struct_annotations(source_text: str) -> dict[str, dict[str, str]]
                         continue
                     context_lines.append(ln_text)
             context_blob = "\n".join(context_lines)
-            for gkind, pat in _GPU_COMMENT_PATTERNS:
+            comment_pats = (
+                _GPU_EXPLICIT_COMMENT_PATTERNS
+                if _GPU_HEURISTIC_CPU_EXCLUDE.search(name)
+                else _GPU_COMMENT_PATTERNS
+            )
+            for gkind, pat in comment_pats:
                 cm = pat.search(context_blob)
                 if cm:
                     found_kind = gkind
                     found_source = f"annotation:{cm.group(0)}"
                     break
 
-        # 3. Check struct name convention
-        if found_kind is None:
+        # 3. Check struct name convention (skipped for CPU-side manager/device/ring wrappers)
+        if found_kind is None and not _GPU_HEURISTIC_CPU_EXCLUDE.search(name):
             for gkind, pat in _GPU_NAME_PATTERNS:
                 if pat.search(name):
                     found_kind = gkind

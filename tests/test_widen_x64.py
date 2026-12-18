@@ -38,6 +38,10 @@ class TestWidenX64(unittest.TestCase):
         if cls.clang is None:
             raise unittest.SkipTest("Clang executable not found on this machine")
 
+    @unittest.skipUnless(
+        (TOOL_DIR / "profiles" / "thread_handle_table").is_dir(),
+        "BFBC2 profiles not materialized locally (clean-room repo)",
+    )
     def test_real_recovered_headers_dual_arch_widening(self) -> None:
         """Real recovered Win2Win headers widen cleanly and pass dual-arch Clang checks."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -322,7 +326,14 @@ struct WirePacketWithPtr {
             self.assertEqual(sinfo["amd64_size"], 16)
             self.assertFalse((out_dir / "x64").exists())
 
-            # Also verify real SingleMgr32 from single_mgr.hpp is rejected if marked fixed_wire
+    @unittest.skipUnless(
+        (TOOL_DIR / "profiles" / "startup_slots_01405b6c").is_dir(),
+        "BFBC2 profiles not materialized locally (clean-room repo)",
+    )
+    def test_reject_bfbc2_single_mgr_marked_fixed_wire(self) -> None:
+        """Fail-closed rejection when real SingleMgr32 from single_mgr.hpp is marked fixed_wire."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
             manifest_sm = _write_manifest(
                 tmp_path,
                 {

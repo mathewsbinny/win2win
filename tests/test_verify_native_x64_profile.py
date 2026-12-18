@@ -159,6 +159,10 @@ class TestVerifyNativeX64Profile(unittest.TestCase):
             self.assertIn("struct FrostbiteRttiReflectionRuntimeOps", updated)
             self.assertNotIn("struct FrostbiteRttiRuntimeOps", updated)
 
+    @unittest.skipUnless(
+        (TOOL_DIR / "profiles" / "thread_handle_table").is_dir(),
+        "BFBC2 profiles not materialized locally (clean-room repo)",
+    )
     def test_end_to_end_native_x64_widening_build_and_parity(self) -> None:
         """Widen all 58 BFBC2 profiles, compile AMD64 PE32+ with /W4, and verify 10 launches."""
         with tempfile.TemporaryDirectory(prefix="w2w_native_x64_test_") as tmp:

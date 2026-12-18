@@ -35,6 +35,10 @@ class TestClassifyWidths(unittest.TestCase):
                 by_name[fn["name"]] = fn
         return by_name
 
+    @unittest.skipUnless(
+        (TOOL_DIR / "profiles" / "thread_handle_table").is_dir(),
+        "BFBC2 profiles not materialized locally (clean-room repo)",
+    )
     def test_all_8_bfbc2_profiles_fallback_parser(self) -> None:
         """Deterministic fallback parser classifies all 8 BFBC2 profiles cleanly (CI-portable)."""
         report = classify_widths.classify_files(
@@ -118,6 +122,10 @@ class TestClassifyWidths(unittest.TestCase):
         self.assertEqual(pair_fn["parameters"][1]["category"], "guest_handle_or_va")
         self.assertEqual(pair_fn["parameters"][2]["category"], "fixed_scalar")
 
+    @unittest.skipUnless(
+        (TOOL_DIR / "profiles" / "thread_handle_table").is_dir(),
+        "BFBC2 profiles not materialized locally (clean-room repo)",
+    )
     def test_clang_ast_matches_fallback_on_all_8_profiles(self) -> None:
         """When Clang is available, Clang AST and fallback parser agree on all 43 structs."""
         if widen_x64.find_clang() is None:

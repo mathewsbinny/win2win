@@ -24,6 +24,124 @@ import pdb_and_minidump  # noqa: E402
 
 
 class TestPdbAndMinidump(unittest.TestCase):
+    def _create_synthetic_profile(self, root: Path) -> Path:
+        prof_dir = root / "synth_math"
+        prof_dir.mkdir(parents=True, exist_ok=True)
+        (prof_dir / "synth_math.cpp").write_text(
+            "#include <cstdint>\n"
+            "\n"
+            "// 0x00401000..0x00401030\n"
+            "std::uint32_t __cdecl recovered_synth_add(std::uint32_t a, std::uint32_t b) {\n"
+            "    return a + b;\n"
+            "}\n"
+            "\n"
+            "// 0x00401040..0x00401080\n"
+            "std::uint32_t __cdecl recovered_synth_mul(std::uint32_t a, std::uint32_t b) {\n"
+            "    return a * b;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (prof_dir / "profile.json").write_text(
+            json.dumps(
+                {
+                    "schema": "win2win.source-reconstruction.v1",
+                    "name": "synth_math_profile",
+                    "build": {"sources": ["synth_math.cpp"]},
+                    "regions": {
+                        "synth_add": {"start": "0x00401000", "end": "0x00401030"},
+                        "synth_mul": {"start": "0x00401040", "end": "0x00401080"},
+                    },
+                    "linked_checks": [
+                        {"region": "synth_add", "symbol": "_recovered_synth_add"},
+                        {"region": "synth_mul", "symbol": "recovered_synth_mul"},
+                    ],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        return prof_dir
+
+    def test_synthetic_va_source_map_and_resolution(self) -> None:
+        """Build win2win.va-source-map.v1 on a clean-room synthetic profile and resolve VAs/symbols."""
+        with tempfile.TemporaryDirectory(prefix="w2w_pdb_synth_") as tmp:
+            prof_dir = self._create_synthetic_profile(Path(tmp))
+            va_map = pdb_and_minidump.build_va_source_map(prof_dir)
+            self.assertEqual(va_map["schema"], "win2win.va-source-map.v1")
+            self.assertEqual(va_map["profile_name"], "synth_math_profile")
+            self.assertEqual(va_map["region_count"], 2)
+            self.assertEqual(va_map["mapped_count"], 2)
+            self.assertEqual(va_map["unmapped_regions"], [])
+
+            hit_start = pdb_and_minidump.resolve_crash_to_source(va_map, "0x00401000")
+            self.assertTrue(hit_start["matched"])
+            self.assertEqual(hit_start["match_kind"], "va")
+            self.assertEqual(hit_start["symbol"], "recovered_synth_add")
+            self.assertEqual(hit_start["va_start"], "0x00401000")
+            self.assertEqual(hit_start["va_end"], "0x00401030")
+            self.assertTrue(hit_start["file"].endswith("synth_math.cpp"))
+
+            hit_mid = pdb_and_minidump.resolve_crash_to_source(va_map, 0x00401050)
+            self.assertTrue(hit_mid["matched"])
+            self.assertEqual(hit_mid["symbol"], "recovered_synth_mul")
+
+            for query in ("recovered_synth_add", "_recovered_synth_add", "synth_add"):
+                hit = pdb_and_minidump.resolve_crash_to_source(va_map, query)
+                self.assertTrue(hit["matched"], msg=f"Failed to resolve {query}")
+                self.assertEqual(hit["va_start"], "0x00401000")
+
+            miss = pdb_and_minidump.resolve_crash_to_source(va_map, "0x00dead00")
+            self.assertFalse(miss["matched"])
+
+    def test_synthetic_cli_profile_and_resolve(self) -> None:
+        """Verify CLI --profile and --va-map --resolve on a clean-room synthetic profile."""
+        with tempfile.TemporaryDirectory(prefix="w2w_pdb_synth_cli_") as tmp:
+            root = Path(tmp)
+            prof_dir = self._create_synthetic_profile(root)
+            va_map_path = root / "synth_map.json"
+            p1 = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(TOOL_SCRIPT),
+                    "--profile",
+                    str(prof_dir),
+                    "--json-out",
+                    str(va_map_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(p1.returncode, 0, msg=p1.stderr)
+            self.assertTrue(va_map_path.is_file())
+
+            p2 = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(TOOL_SCRIPT),
+                    "--va-map",
+                    str(va_map_path),
+                    "--resolve",
+                    "0x00401010",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(p2.returncode, 0, msg=p2.stderr)
+            resolved = json.loads(p2.stdout)
+            self.assertTrue(resolved["matched"])
+            self.assertEqual(resolved["symbol"], "recovered_synth_add")
+            self.assertEqual(resolved["va_start"], "0x00401000")
+
+    @unittest.skipUnless(
+        (TOOL_DIR / "profiles" / "havok_mopp_assembler").is_dir(),
+        "BFBC2 profiles not materialized locally (clean-room repo)",
+    )
     def test_va_source_map_havok_mopp_assembler(self) -> None:
         """Build win2win.va-source-map.v1 for havok_mopp_assembler and verify VA/symbol resolution."""
         va_map = pdb_and_minidump.build_va_source_map("havok_mopp_assembler")
@@ -65,6 +183,10 @@ class TestPdbAndMinidump(unittest.TestCase):
         miss = pdb_and_minidump.resolve_crash_to_source(va_map, "0x00dead00")
         self.assertFalse(miss["matched"])
 
+    @unittest.skipUnless(
+        (TOOL_DIR / "profiles" / "frostbite_math_and_io").is_dir(),
+        "BFBC2 profiles not materialized locally (clean-room repo)",
+    )
     def test_va_source_map_frostbite_math_and_io(self) -> None:
         """Build win2win.va-source-map.v1 for frostbite_math_and_io (all 38 regions)."""
         va_map = pdb_and_minidump.build_va_source_map("frostbite_math_and_io")
@@ -88,6 +210,10 @@ class TestPdbAndMinidump(unittest.TestCase):
             self.assertGreater(hit["start_line"], 0)
             self.assertGreaterEqual(hit["end_line"], hit["start_line"])
 
+    @unittest.skipUnless(
+        (TOOL_DIR / "profiles" / "havok_mopp_assembler").is_dir(),
+        "BFBC2 profiles not materialized locally (clean-room repo)",
+    )
     def test_real_pdb_kernel32_only_and_live_crash_minidump_resolution(self) -> None:
         """Compile with /Zi /DEBUG:FULL /MT, verify MSF 7.00 .pdb + kernel32.dll-only imports,
         trigger live child crash -> MDMP minidump + JSON receipt -> exact file:line & VA resolution.
@@ -183,6 +309,10 @@ class TestPdbAndMinidump(unittest.TestCase):
             self.assertEqual(map_res["symbol"], "recovered_mopp_default_assembler_calc_code_info")
             self.assertEqual(map_res["va_start"], "0x00d35d80")
 
+    @unittest.skipUnless(
+        (TOOL_DIR / "profiles" / "havok_mopp_assembler").is_dir(),
+        "BFBC2 profiles not materialized locally (clean-room repo)",
+    )
     def test_cli_profile_and_resolve(self) -> None:
         """Verify CLI --profile and --va-map --resolve subcommands."""
         with tempfile.TemporaryDirectory(prefix="w2w_pdb_cli_") as tmp:

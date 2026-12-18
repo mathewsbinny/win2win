@@ -47,6 +47,10 @@ class TestHighAddrX64(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_high_addr_x64.parse_profile_selection(["nonexistent_profile"])
 
+    @unittest.skipUnless(
+        (TOOL_DIR / "profiles" / "havok_mopp_assembler").is_dir(),
+        "BFBC2 profiles not materialized locally (clean-room repo)",
+    )
     def test_high_addr_x64_self_test_all_profiles(self) -> None:
         """Run full --self-test proving >4 GB MEM_TOP_DOWN allocations, 0 truncations, and 0xC0000005 probe."""
         with tempfile.TemporaryDirectory(prefix="w2w_high_addr_test_") as tmp:
@@ -124,6 +128,10 @@ class TestHighAddrX64(unittest.TestCase):
             self.assertEqual(high_bits, orig_ptr >> 32)
             self.assertNotEqual(high_bits, 0)
 
+    @unittest.skipUnless(
+        (TOOL_DIR / "profiles" / "havok_mopp_assembler").is_dir(),
+        "BFBC2 profiles not materialized locally (clean-room repo)",
+    )
     def test_selective_profiles_subset(self) -> None:
         """Verify --profiles selects a subset and executes cleanly without --self-test."""
         with tempfile.TemporaryDirectory(prefix="w2w_high_addr_subset_") as tmp:

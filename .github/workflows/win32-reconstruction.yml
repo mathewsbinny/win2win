@@ -66,6 +66,16 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
+      - name: DMCA Clean-Room Audit Gate
+        shell: pwsh
+        run: |
+          python -B tools/source-reconstruction/cleanroom_recipes.py --audit --strict --output build/cleanroom-audit.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $audit = Get-Content -Raw build/cleanroom-audit.json | ConvertFrom-Json
+          if ($audit.summary.total_flagged_files -ne 0 -or $audit.flagged_files.Count -ne 0) {
+            Write-Error "DMCA clean-room audit failed: flagged_files=$($audit.summary.total_flagged_files)"
+            exit 1
+          }
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
@@ -124,9 +134,23 @@ jobs:
       - name: Verify Stage S2 suspended-process hybrid launcher
         run: python -B tools/source-reconstruction/hybrid_loader/verify_hybrid_launcher.py --out build/win32-hybrid-launcher
       - name: Verify Stage S2 end-to-end launcher + bfbc2_hybrid.dll integration
-        run: python -B tools/source-reconstruction/hybrid_loader/verify_hybrid_end_to_end.py --out build/win32-hybrid-e2e
+        shell: pwsh
+        run: |
+          if (Test-Path tools/source-reconstruction/hybrid_loader/bfbc2_hybrid_dll.cpp) {
+            python -B tools/source-reconstruction/hybrid_loader/verify_hybrid_end_to_end.py --out build/win32-hybrid-e2e
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "Clean-room repo: skipping local BFBC2 hybrid DLL check"
+          }
       - name: Verify Stage S2 BFBC2 hybrid DLL isolation and self-test
-        run: python -B tools/source-reconstruction/hybrid_loader/verify_bfbc2_hybrid_dll.py --out build/win32-bfbc2-hybrid-dll
+        shell: pwsh
+        run: |
+          if (Test-Path tools/source-reconstruction/hybrid_loader/bfbc2_hybrid_dll.cpp) {
+            python -B tools/source-reconstruction/hybrid_loader/verify_bfbc2_hybrid_dll.py --out build/win32-bfbc2-hybrid-dll
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "Clean-room repo: skipping local BFBC2 hybrid DLL check"
+          }
       - name: Verify declarative profile runner primitives
         run: python -B tests/test_run_profile.py -v
       - name: Verify Stage S3 Ghidra bulk module adapter contracts
@@ -159,6 +183,10 @@ jobs:
         run: python -B tests/test_proxy_loader.py -v
       - name: Verify Wave 30 real-time game-feel parity safeguards
         run: python -B tests/test_game_feel_safeguards.py -v
+      - name: Verify Wave 31 SSA-raising & de-lifting pass
+        run: python -B tests/test_raise_cfg_to_typed_cpp.py -v
+      - name: Verify Wave 31 direct C++ callee & typed-struct linker
+        run: python -B tests/test_direct_call_linker.py -v
       - name: Verify Stage S5 Phase 2 value-width and layout classifier
         run: python -B tests/test_classify_widths.py -v
       - name: Verify Stage S5 Clang x64 widening contracts

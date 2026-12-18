@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+"""CI-portable unit tests for tools/source-reconstruction/direct_call_linker.py.
+
+Does NOT require BFBC2Game.exe or any real game binaries.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_RECON_DIR = REPO_ROOT / "tools" / "source-reconstruction"
+LINKER_SCRIPT = SRC_RECON_DIR / "direct_call_linker.py"
+
+if str(SRC_RECON_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_RECON_DIR))
+
+import direct_call_linker as dcl  # noqa: E402
+
+
+def _find_vcvars32() -> Path | None:
+    """Locate MSVC vcvars32.bat via vswhere.exe if cl.exe is not in PATH."""
+    vswhere = Path(
+        os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    ) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+    if not vswhere.exists():
+        return None
+    proc = subprocess.run(
+        [
+            str(vswhere),
+            "-latest",
+            "-products",
+            "*",
+            "-requires",
+            "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            "-property",
+            "installationPath",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    inst = proc.stdout.strip()
+    if not inst:
+        return None
+    vcvars = Path(inst) / "VC" / "Auxiliary" / "Build" / "vcvars32.bat"
+    return vcvars if vcvars.exists() else None
+
+
+def _compile_and_link_msvc_x86(
+    work_dir: Path,
+    sources: list[str],
+    out_exe: str,
+) -> subprocess.CompletedProcess[str]:
+    """Compile and link C++20 sources as Win32 x86 with MSVC /W4 /WX."""
+    cl_in_path = shutil.which("cl.exe") is not None
+    src_args = " ".join(f'"{s}"' for s in sources)
+    compile_cmd = (
+        f'cl.exe /nologo /MD /W4 /WX /O2 /EHsc /std:c++20 {src_args} '
+        f'/Fe:"{out_exe}" /link /MACHINE:X86'
+    )
+    if cl_in_path:
+        return subprocess.run(
+            compile_cmd,
+            cwd=work_dir,
+            shell=True,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    vcvars = _find_vcvars32()
+    if vcvars is None:
+        raise unittest.SkipTest("MSVC x86 toolchain (cl.exe / vcvars32.bat) not available")
+    bat = work_dir / "_build_test.bat"
+    bat.write_text(
+        f'@echo off\r\ncall "{vcvars}" >nul\r\n{compile_cmd}\r\n',
+        encoding="utf-8",
+    )
+    return subprocess.run(
+        ["cmd.exe", "/c", str(bat)],
+        cwd=work_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _create_synthetic_profiles(root: Path) -> tuple[Path, Path]:
+    """Create a synthetic 2-module profile workspace (Module A caller -> Module B callee)."""
+    mod_a = root / "synth_caller_mod"
+    mod_b = root / "synth_callee_mod"
+    mod_a.mkdir(parents=True, exist_ok=True)
+    mod_b.mkdir(parents=True, exist_ok=True)
+
+    # Module B: recovered leaf 0x00402000 + helper 0x00402010
+    (mod_b / "profile.json").write_text(
+        json.dumps(
+            {
+                "schema": "win2win.reconstruction-profile.v1",
+                "name": "synth_callee_mod",
+                "regions": {
+                    "synth_leaf_00402000": {
+                        "start": "0x00402000",
+                        "end": "0x0040200f",
+                    },
+                    "synth_helper_00402010": {
+                        "start": "0x00402010",
+                        "end": "0x0040201f",
+                    },
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (mod_b / "synth_callee_mod.hpp").write_text(
+        """#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace win2win::recovered {
+
+struct SynthCalleeObject {
+    std::uint32_t words[16];
+};
+
+struct SynthCalleeOps {
+    std::uint32_t(__cdecl* invoke_callee)(
+        std::uint32_t callee_va,
+        std::uint32_t this_va,
+        std::uint32_t arg_count,
+        std::uint32_t arg0,
+        std::uint32_t arg1,
+        std::uint32_t arg2,
+        std::uint32_t arg3);
+};
+
+extern "C" {
+std::uint32_t __cdecl synth_leaf_00402000(
+    const SynthCalleeObject* self,
+    std::uint32_t a0,
+    std::uint32_t a1);
+std::uint32_t __cdecl synth_helper_00402010(
+    SynthCalleeObject* self,
+    std::uint32_t self_va,
+    std::uint32_t delta,
+    const SynthCalleeOps* ops);
+}
+
+}  // namespace win2win::recovered
+""",
+        encoding="utf-8",
+    )
+    (mod_b / "synth_callee_mod.cpp").write_text(
+        """#include "synth_callee_mod.hpp"
+
+namespace win2win::recovered {
+
+extern "C" {
+
+std::uint32_t __cdecl synth_leaf_00402000(
+    const SynthCalleeObject* self,
+    std::uint32_t a0,
+    std::uint32_t a1) {
+    return self->words[0] + (a0 * 3u) + (a1 * 5u);
+}
+
+std::uint32_t __cdecl synth_helper_00402010(
+    SynthCalleeObject* self,
+    std::uint32_t self_va,
+    std::uint32_t delta,
+    const SynthCalleeOps* ops) {
+    (void)self_va;
+    const std::uint32_t ext = ops->invoke_callee(0x00999999u, 0u, 1u, delta, 0u, 0u, 0u);
+    self->words[1] = ext;
+    return ext + 7u;
+}
+
+}
+
+}  // namespace win2win::recovered
+""",
+        encoding="utf-8",
+    )
+
+    # Module A: caller using ops->invoke_callee(0x00402000u, ...) and ops->call_fn(0x00402000u, ...)
+    (mod_a / "profile.json").write_text(
+        json.dumps(
+            {
+                "schema": "win2win.reconstruction-profile.v1",
+                "name": "synth_caller_mod",
+                "regions": {
+                    "synth_caller_00401000": {
+                        "start": "0x00401000",
+                        "end": "0x00401020",
+                    },
+                    "synth_cfg_caller_00401040": {
+                        "start": "0x00401040",
+                        "end": "0x00401060",
+                    },
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (mod_a / "synth_caller_mod.hpp").write_text(
+        """#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace win2win::recovered {
+
+struct SynthCallerObject {
+    std::uint32_t words[16];
+};
+
+struct SynthCallerOps {
+    std::uint32_t(__cdecl* invoke_callee)(
+        std::uint32_t callee_va,
+        std::uint32_t this_va,
+        std::uint32_t arg_count,
+        std::uint32_t arg0,
+        std::uint32_t arg1,
+        std::uint32_t arg2,
+        std::uint32_t arg3);
+    std::uint32_t(__cdecl* call_fn)(
+        std::uint32_t callee_va,
+        std::uint32_t ecx_va,
+        std::uint32_t arg0,
+        std::uint32_t arg1,
+        std::uint32_t arg2,
+        std::uint32_t arg3);
+};
+
+extern "C" {
+std::uint32_t __cdecl synth_caller_00401000(
+    SynthCallerObject* self,
+    std::uint32_t self_va,
+    std::uint32_t x,
+    std::uint32_t y,
+    const SynthCallerOps* ops);
+std::uint32_t __cdecl synth_cfg_caller_00401040(
+    std::uint32_t this_va,
+    std::uint32_t x,
+    const SynthCallerOps* ops);
+}
+
+}  // namespace win2win::recovered
+""",
+        encoding="utf-8",
+    )
+    (mod_a / "synth_caller_mod.cpp").write_text(
+        """#include "synth_caller_mod.hpp"
+
+namespace win2win::recovered {
+
+extern "C" {
+
+std::uint32_t __cdecl synth_caller_00401000(
+    SynthCallerObject* self,
+    std::uint32_t self_va,
+    std::uint32_t x,
+    std::uint32_t y,
+    const SynthCallerOps* ops) {
+    (void)self;
+    const std::uint32_t leaf_val = ops->invoke_callee(0x00402000u, self_va, 2u, x, y, 0u, 0u);
+    const std::uint32_t helper_val = ops->invoke_callee(0x00402010u, self_va, 1u, x, 0u, 0u, 0u);
+    const std::uint32_t ext_val = ops->invoke_callee(0x00999999u, self_va, 1u, y, 0u, 0u, 0u);
+    return leaf_val + helper_val + ext_val;
+}
+
+std::uint32_t __cdecl synth_cfg_caller_00401040(
+    std::uint32_t this_va,
+    std::uint32_t x,
+    const SynthCallerOps* ops) {
+    return ops->call_fn(0x00402000u, this_va, x, 2u, 0u, 0u);
+}
+
+}
+
+}  // namespace win2win::recovered
+""",
+        encoding="utf-8",
+    )
+    return mod_a, mod_b
+
+
+class TestDirectCallLinker(unittest.TestCase):
+    def test_index_recovered_profiles_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mod_a, mod_b = _create_synthetic_profiles(Path(tmp))
+            idx = dcl.index_recovered_profiles(profile_dirs=[mod_a, mod_b])
+
+            self.assertEqual(len(idx), 4)
+            leaf = idx[0x00402000]
+            self.assertEqual(leaf.name, "synth_leaf_00402000")
+            self.assertEqual(leaf.profile_name, "synth_callee_mod")
+            self.assertEqual(leaf.calling_convention, "__cdecl")
+            self.assertEqual(leaf.return_type, "std::uint32_t")
+            self.assertEqual(leaf.param_count, 3)
+            self.assertIsNone(leaf.ops_type)
+            self.assertEqual(leaf.header_path, (mod_b / "synth_callee_mod.hpp").resolve())
+
+            helper = idx[0x00402010]
+            self.assertEqual(helper.ops_type, "SynthCalleeOps")
+            self.assertEqual(helper.param_count, 4)
+
+    def test_audit_links_counts_and_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            _create_synthetic_profiles(tmp_path)
+            json_out = tmp_path / "audit.json"
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(LINKER_SCRIPT),
+                    "--profiles-dir",
+                    str(tmp_path),
+                    "--audit-links",
+                    "--json-out",
+                    str(json_out),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["schema"], "win2win.direct-link-audit.v1")
+            self.assertEqual(report["profiles_scanned"], 2)
+            self.assertEqual(report["indexed_symbols"], 4)
+            # 3 invoke_callee in mod_a + 1 call_fn in mod_a + 1 invoke_callee in mod_b = 5
+            self.assertEqual(report["total_call_sites"], 5)
+            self.assertEqual(report["invoke_callee_sites"], 4)
+            self.assertEqual(report["call_fn_sites"], 1)
+            # 0x00402000 (x2) + 0x00402010 (x1) = 3 direct-linkable
+            self.assertEqual(report["direct_linkable_sites"], 3)
+            self.assertAlmostEqual(report["direct_linkable_pct"], 60.0)
+            # 0x00999999 called twice (once in mod_a, once in mod_b)
+            self.assertEqual(report["remaining_stub_sites"], 2)
+            self.assertEqual(report["top_remaining_vas"][0]["va"], "0x00999999")
+            self.assertEqual(report["top_remaining_vas"][0]["call_count"], 2)
+            self.assertTrue(json_out.exists())
+
+    def test_link_modules_rewrite_compile_and_execute_win32(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mod_a, mod_b = _create_synthetic_profiles(tmp_path / "profiles")
+            out_dir = tmp_path / "linked_out"
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(LINKER_SCRIPT),
+                    "--link-modules",
+                    str(mod_a),
+                    str(mod_b),
+                    "--out-dir",
+                    str(out_dir),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            manifest = json.loads(proc.stdout)
+            self.assertEqual(manifest["schema"], "win2win.direct-link-manifest.v1")
+            self.assertEqual(manifest["total_rewritten_direct_calls"], 3)
+            self.assertEqual(manifest["total_remaining_stub_calls"], 2)
+            self.assertEqual(manifest["unique_direct_adapters_emitted"], 2)
+
+            rewritten_a = (out_dir / "synth_caller_mod.cpp").read_text(encoding="utf-8")
+            # Direct calls to 0x00402000 and 0x00402010 MUST be rewritten
+            self.assertNotIn("ops->invoke_callee(0x00402000", rewritten_a)
+            self.assertNotIn("ops->invoke_callee(0x00402010", rewritten_a)
+            self.assertNotIn("ops->call_fn(0x00402000", rewritten_a)
+            self.assertIn("win2win::linked::w2w_direct_00402000(", rewritten_a)
+            self.assertIn("win2win::linked::w2w_direct_00402010(", rewritten_a)
+            # External stub 0x00999999 MUST remain on ops->invoke_callee
+            self.assertIn("ops->invoke_callee(0x00999999u", rewritten_a)
+
+            self.assertTrue((out_dir / "win2win_linked_decls.hpp").exists())
+            self.assertTrue((out_dir / "CMakeLists.txt").exists())
+
+            # Write a native Win32 test driver that verifies exact runtime arithmetic
+            # AND verifies 0x00402000/0x00402010 NEVER hit the fallback ops->invoke_callee!
+            driver = out_dir / "driver_main.cpp"
+            driver.write_text(
+                """#include <cstdint>
+#include <cstdio>
+#include "synth_caller_mod.hpp"
+
+namespace {
+
+std::uint32_t g_external_stub_hits = 0u;
+std::uint32_t g_unexpected_indirect_hits = 0u;
+
+std::uint32_t __cdecl fake_invoke_callee(
+    std::uint32_t callee_va,
+    std::uint32_t this_va,
+    std::uint32_t arg_count,
+    std::uint32_t arg0,
+    std::uint32_t arg1,
+    std::uint32_t arg2,
+    std::uint32_t arg3) {
+    (void)this_va;
+    (void)arg_count;
+    (void)arg1;
+    (void)arg2;
+    (void)arg3;
+    if (callee_va == 0x00999999u) {
+        ++g_external_stub_hits;
+        return arg0 * 10u;
+    }
+    ++g_unexpected_indirect_hits;
+    return 0xDEADBEEFu;
+}
+
+std::uint32_t __cdecl fake_call_fn(
+    std::uint32_t callee_va,
+    std::uint32_t ecx_va,
+    std::uint32_t arg0,
+    std::uint32_t arg1,
+    std::uint32_t arg2,
+    std::uint32_t arg3) {
+    (void)callee_va;
+    (void)ecx_va;
+    (void)arg0;
+    (void)arg1;
+    (void)arg2;
+    (void)arg3;
+    ++g_unexpected_indirect_hits;
+    return 0xBAD0C0DEu;
+}
+
+}  // namespace
+
+int main() {
+    win2win::recovered::SynthCallerObject obj{};
+    obj.words[0] = 100u;
+
+    win2win::recovered::SynthCallerOps ops{};
+    ops.invoke_callee = &fake_invoke_callee;
+    ops.call_fn = &fake_call_fn;
+
+    const std::uint32_t self_va = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&obj));
+    // x=4, y=6:
+    //   leaf_val   = 100 + 4*3 + 6*5 = 142 (direct C++ call)
+    //   helper_val = (4*10) + 7 = 47       (direct C++ call -> forwarded ops external stub)
+    //   ext_val    = 6*10 = 60             (external stub)
+    //   total1     = 142 + 47 + 60 = 249
+    const std::uint32_t r1 = win2win::recovered::synth_caller_00401000(&obj, self_va, 4u, 6u, &ops);
+
+    // cfg_caller: x=5, y=2 -> 100 + 5*3 + 2*5 = 125 (direct C++ call from call_fn)
+    const std::uint32_t r2 = win2win::recovered::synth_cfg_caller_00401040(self_va, 5u, &ops);
+
+    std::printf("r1=%u r2=%u ext=%u bad=%u w1=%u\\n",
+        r1, r2, g_external_stub_hits, g_unexpected_indirect_hits, obj.words[1]);
+
+    if (r1 != 249u || r2 != 125u || g_external_stub_hits != 2u ||
+        g_unexpected_indirect_hits != 0u || obj.words[1] != 40u) {
+        return 1;
+    }
+    return 0;
+}
+""",
+                encoding="utf-8",
+            )
+
+            build = _compile_and_link_msvc_x86(
+                out_dir,
+                ["synth_caller_mod.cpp", "synth_callee_mod.cpp", "driver_main.cpp"],
+                "linked_test.exe",
+            )
+            self.assertEqual(
+                build.returncode,
+                0,
+                f"MSVC /W4 /WX build failed:\nSTDOUT:\n{build.stdout}\nSTDERR:\n{build.stderr}",
+            )
+
+            run = subprocess.run(
+                [str(out_dir / "linked_test.exe")],
+                cwd=out_dir,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                run.returncode,
+                0,
+                f"linked_test.exe failed:\nSTDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}",
+            )
+            self.assertIn("r1=249 r2=125 ext=2 bad=0 w1=40", run.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
