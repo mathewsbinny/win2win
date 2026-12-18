@@ -5,26 +5,32 @@ from ``tools/source-reconstruction/profiles/*/profile.json``, recovered ``.hpp``
 and ``.cpp`` sources, and optional ``win2win.hybrid-telemetry.v1`` JSON logs.
 
 CLI commands:
-    --build --profiles-dir ... --out ... [--telemetry ...] [--json]
+    --build --profiles-dir ... --out ... [--telemetry ...] [--pe ...] [--export-lifting-order ...] [--export-callee-sigs ...] [--json]
     --summary --db ... [--json]
     --hot-unrecovered --db ... [--limit 50] [--json]
     --overlap-check --db ... [--json]
+    --export-lifting-order <path> --db ... [--json]
+    --export-callee-sigs <path> --db ... [--json]
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
 import sqlite3
+import struct
 import sys
 from typing import Any
 
 DB_SCHEMA = "win2win.program-db.v1"
 TELEMETRY_SCHEMA = "win2win.hybrid-telemetry.v1"
+CALLEE_SIGS_SCHEMA = "win2win.callee-signatures.v1"
+LIFTING_ORDER_SCHEMA = "win2win.lifting-order.v1"
 DEFAULT_PROFILES_DIR = Path(__file__).resolve().parent / "profiles"
 
 _HEX_VA_RE = re.compile(r"^(?:0x)?([0-9a-fA-F]{6,8})$")
@@ -38,16 +44,27 @@ _COMMENT_VA_RE = re.compile(r"//\s*0x([0-9a-fA-F]{6,8})\s*:")
 # Matches single- or multi-line C++ function definitions in recovered .cpp files.
 _FUNC_DEF_RE = re.compile(
     r"^(?:__declspec\([^)]*\)\s+)?"
-    r"(?:(?:const\s+)?[\w:]+(?:\s*[*&])?\s+)+"
-    r"(?:(?:__cdecl|__stdcall|__fastcall|__thiscall)\s+)?"
-    r"((?:recovered_|bulk_leaf_|fb_|hk|granny_|kaim_|snd_|cg_|sub_)\w+)\s*"
-    r"\([^;{}]*?\)\s*\{",
+    r"((?:(?:const\s+)?(?!__(?:cdecl|stdcall|fastcall|thiscall)\b)[\w:]+(?:\s*[*&])?\s+)+)"
+    r"(?:(__cdecl|__stdcall|__fastcall|__thiscall)\s+)?"
+    r"((?:recovered_|bulk_leaf_|ghidra_giant_|fb_|hk|granny_|kaim_|snd_|cg_|sub_)\w+)\s*"
+    r"\(([^;{}]*?)\)\s*\{",
     re.M,
 )
 
-# Matches ops->invoke_callee(0x...u, ...)
+# Matches function prototype declarations in recovered .hpp files.
+_HPP_PROTO_RE = re.compile(
+    r"^\s*(?:__declspec\([^)]*\)\s+)?"
+    r"(?:extern\s+\"C\"\s+)?"
+    r"((?:(?:const\s+)?(?!__(?:cdecl|stdcall|fastcall|thiscall)\b)[\w:]+(?:\s*[*&])?\s+)+)"
+    r"(?:(__cdecl|__stdcall|__fastcall|__thiscall)\s+)?"
+    r"((?:recovered_|bulk_leaf_|ghidra_giant_|fb_|hk|granny_|kaim_|snd_|cg_|sub_)\w+)\s*"
+    r"\(([^;{}]*?)\)\s*;",
+    re.M,
+)
+
+# Matches ops->invoke_callee(0x...u, ...) and ops->call_fn(0x...u, ...)
 _INVOKE_CALLEE_RE = re.compile(
-    r"ops->invoke_callee\(\s*0x([0-9a-fA-F]+)u?\s*(?:,\s*)?"
+    r"ops->(?:invoke_callee|call_fn)\(\s*0x([0-9a-fA-F]+)u?\s*(?:,\s*)?"
 )
 _INVOKE_VCALL_RE = re.compile(r"ops->invoke_vcall\(")
 
@@ -345,6 +362,494 @@ def _extract_field_accesses(
     return accesses
 
 
+def compute_tarjan_scc(
+    nodes: Iterable[int],
+    edges: Mapping[int, Iterable[int]],
+) -> list[list[int]]:
+    """Iterative (non-recursive) Tarjan Strongly Connected Components.
+
+    Returns SCCs in **bottom-up topological order**: leaves/callees come first,
+    callers come after every callee in a distinct SCC, with deterministic
+    tie-breaking by ``(topo_rank, min_va)`` and sorted VAs within each SCC.
+    Safe for 100k+ deep call chains (zero Python recursion).
+    """
+    all_nodes_set: set[int] = set(nodes)
+    adj_sets: dict[int, set[int]] = defaultdict(set)
+    for u, vs in edges.items():
+        all_nodes_set.add(u)
+        for v in vs:
+            all_nodes_set.add(v)
+            adj_sets[u].add(v)
+
+    if not all_nodes_set:
+        return []
+
+    sorted_nodes = sorted(all_nodes_set)
+    adj: dict[int, list[int]] = {u: sorted(adj_sets[u]) for u in sorted_nodes}
+
+    index_counter = 0
+    indices: dict[int, int] = {}
+    lowlink: dict[int, int] = {}
+    on_stack: set[int] = set()
+    tarjan_stack: list[int] = []
+    raw_sccs: list[list[int]] = []
+
+    for start in sorted_nodes:
+        if start in indices:
+            continue
+        indices[start] = index_counter
+        lowlink[start] = index_counter
+        index_counter += 1
+        tarjan_stack.append(start)
+        on_stack.add(start)
+
+        # Explicit call stack frames: [node, next_neighbor_idx]
+        call_stack: list[list[int]] = [[start, 0]]
+        while call_stack:
+            frame = call_stack[-1]
+            u = frame[0]
+            nbrs = adj[u]
+            if frame[1] < len(nbrs):
+                v = nbrs[frame[1]]
+                frame[1] += 1
+                if v not in indices:
+                    indices[v] = index_counter
+                    lowlink[v] = index_counter
+                    index_counter += 1
+                    tarjan_stack.append(v)
+                    on_stack.add(v)
+                    call_stack.append([v, 0])
+                elif v in on_stack:
+                    if indices[v] < lowlink[u]:
+                        lowlink[u] = indices[v]
+            else:
+                call_stack.pop()
+                if lowlink[u] == indices[u]:
+                    scc: list[int] = []
+                    while True:
+                        w = tarjan_stack.pop()
+                        on_stack.remove(w)
+                        scc.append(w)
+                        if w == u:
+                            break
+                    scc.sort()
+                    raw_sccs.append(scc)
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    if lowlink[u] < lowlink[parent]:
+                        lowlink[parent] = lowlink[u]
+
+    # Compute bottom-up stratum depth (topo_rank) on the condensation DAG.
+    # Tarjan already emits raw_sccs in reverse topological order (callees before callers).
+    node_to_raw: dict[int, int] = {}
+    for raw_idx, scc in enumerate(raw_sccs):
+        for va in scc:
+            node_to_raw[va] = raw_idx
+
+    raw_rank: list[int] = [0] * len(raw_sccs)
+    for raw_idx, scc in enumerate(raw_sccs):
+        max_callee_rank = -1
+        for u in scc:
+            for v in adj[u]:
+                target_raw = node_to_raw[v]
+                if target_raw != raw_idx:
+                    r = raw_rank[target_raw]
+                    if r > max_callee_rank:
+                        max_callee_rank = r
+        raw_rank[raw_idx] = max_callee_rank + 1
+
+    # Canonical bottom-up order: lowest topo_rank (leaves) first, tie-broken by lowest VA.
+    order = sorted(range(len(raw_sccs)), key=lambda i: (raw_rank[i], raw_sccs[i][0]))
+    return [raw_sccs[i] for i in order]
+
+
+def compute_call_graph_order(
+    nodes: Iterable[int],
+    edges: Mapping[int, Iterable[int]],
+) -> tuple[list[dict[str, Any]], dict[int, tuple[int, int, int]]]:
+    """Compute bottom-up SCC ordering and per-VA ``(scc_id, topo_rank, scc_size)``."""
+    sccs = compute_tarjan_scc(nodes, edges)
+    if not sccs:
+        return [], {}
+
+    adj_sets: dict[int, set[int]] = defaultdict(set)
+    for u, vs in edges.items():
+        for v in vs:
+            adj_sets[u].add(v)
+
+    node_to_scc: dict[int, int] = {}
+    for scc_id, scc in enumerate(sccs):
+        for va in scc:
+            node_to_scc[va] = scc_id
+
+    scc_ranks: list[int] = [0] * len(sccs)
+    for scc_id, scc in enumerate(sccs):
+        max_callee_rank = -1
+        for u in scc:
+            for v in adj_sets.get(u, ()):
+                target_scc = node_to_scc.get(v)
+                if target_scc is not None and target_scc != scc_id:
+                    r = scc_ranks[target_scc]
+                    if r > max_callee_rank:
+                        max_callee_rank = r
+        scc_ranks[scc_id] = max_callee_rank + 1
+
+    sccs_meta: list[dict[str, Any]] = []
+    node_order: dict[int, tuple[int, int, int]] = {}
+    for scc_id, scc in enumerate(sccs):
+        rank = scc_ranks[scc_id]
+        size = len(scc)
+        sccs_meta.append(
+            {
+                "scc_id": scc_id,
+                "topo_rank": rank,
+                "size": size,
+                "members": scc,
+            }
+        )
+        for va in scc:
+            node_order[va] = (scc_id, rank, size)
+
+    return sccs_meta, node_order
+
+
+def infer_return_reg(return_type: str | None, body: str = "", region_name: str = "") -> str:
+    """Infer x86 return register (``void``, ``st0``, ``xmm0``, or ``eax``)."""
+    rt = (return_type or "").strip()
+    rt = re.sub(r"\b(?:const|volatile|inline|static|__cdecl|__stdcall|__fastcall|__thiscall)\b", "", rt).strip()
+    rt_low = rt.lower()
+
+    if rt_low == "void":
+        return "void"
+    if rt_low in ("__m128", "__m128d", "__m128i"):
+        return "xmm0"
+    if rt_low in ("float", "double", "long double"):
+        if body and ("xmm0" in body or "_mm_" in body) and ("fpu_push" not in body and "fpu_reg" not in body):
+            return "xmm0"
+        return "st0"
+    if body:
+        # Lifted CFG FP functions return st.eax in C++ harness but leave float/double in FPU st0
+        if ("_cfg_fp_" in region_name or "fpu_push(" in body) and "fpu_push(" in body:
+            # Check if fpu_push occurs after the last fpu_pop (net value left on x87 stack)
+            if body.rfind("fpu_push(") > body.rfind("fpu_pop("):
+                return "st0"
+    return "eax"
+
+
+def parse_code_hex_info(code_hex: str, start_va: int | None = None) -> dict[str, Any]:
+    """Inspect x86 machine code hex for trailing ``ret N``, direct jump thunks, and ``ecx`` usage."""
+    clean = re.sub(r"[^0-9a-fA-F]", "", code_hex or "")
+    if not clean or len(clean) % 2 != 0:
+        return {"stack_cleanup_bytes": None, "is_thunk": False, "thunk_target": None, "uses_ecx_hint": False}
+
+    try:
+        raw = bytes.fromhex(clean)
+    except ValueError:
+        return {"stack_cleanup_bytes": None, "is_thunk": False, "thunk_target": None, "uses_ecx_hint": False}
+
+    if not raw:
+        return {"stack_cleanup_bytes": None, "is_thunk": False, "thunk_target": None, "uses_ecx_hint": False}
+
+    # Trim trailing int3 (0xCC) / nop (0x90) padding when inspecting epilogue
+    trimmed = raw.rstrip(b"\xCC\x90")
+    if not trimmed:
+        trimmed = raw
+
+    stack_cleanup: int | None = None
+    if trimmed[-1] == 0xC3:
+        stack_cleanup = 0
+    elif len(trimmed) >= 3 and trimmed[-3] == 0xC2:
+        imm16 = int.from_bytes(trimmed[-2:], "little", signed=False)
+        if imm16 % 4 == 0 and imm16 <= 256:
+            stack_cleanup = imm16
+
+    is_thunk = False
+    thunk_target: int | None = None
+    if len(trimmed) == 5 and trimmed[0] == 0xE9:
+        is_thunk = True
+        if start_va is not None:
+            rel32 = int.from_bytes(trimmed[1:5], "little", signed=True)
+            thunk_target = (start_va + 5 + rel32) & 0xFFFFFFFF
+    elif len(trimmed) == 2 and trimmed[0] == 0xEB:
+        is_thunk = True
+        if start_va is not None:
+            rel8 = int.from_bytes(trimmed[1:2], "little", signed=True)
+            thunk_target = (start_va + 2 + rel8) & 0xFFFFFFFF
+
+    # Quick heuristic for [ecx+disp] or mov reg, ecx
+    uses_ecx_hint = False
+    if len(trimmed) >= 2:
+        b0, b1 = trimmed[0], trimmed[1]
+        # 8B /r or 8A /r or 89 /r with ModRM rm==1 (ecx) and mod in (0,1,2)
+        if b0 in (0x8A, 0x8B, 0x89, 0x88, 0x39, 0x3B) and (b1 & 0xC0) != 0xC0 and (b1 & 0x07) == 0x01:
+            uses_ecx_hint = True
+        # mov eax, ecx (8B C1) or mov esi, ecx (8B F1) or push esi; mov esi, ecx (56 8B F1)
+        elif trimmed[:2] in (b"\x8b\xc1", b"\x8b\xf1", b"\x8b\xd9") or trimmed[:3] in (b"\x56\x8b\xf1", b"\x57\x8b\xf9", b"\x53\x8b\xd9"):
+            uses_ecx_hint = True
+
+    return {
+        "stack_cleanup_bytes": stack_cleanup,
+        "is_thunk": is_thunk,
+        "thunk_target": thunk_target,
+        "uses_ecx_hint": uses_ecx_hint,
+    }
+
+
+def _split_params(params_str: str) -> list[str]:
+    text = params_str.strip()
+    if not text or text == "void":
+        return []
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch in "(<":
+            depth += 1
+            cur.append(ch)
+        elif ch in ")>":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            item = "".join(cur).strip()
+            if item:
+                parts.append(item)
+            cur = []
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def parse_proto_signature(
+    return_type: str,
+    calling_conv: str | None,
+    params_str: str,
+    *,
+    body: str = "",
+    region_name: str = "",
+) -> dict[str, Any]:
+    """Extract guest signature metadata from a C++ prototype/definition header."""
+    params = _split_params(params_str)
+    uses_ecx = (calling_conv == "__thiscall")
+    has_self_ptr = False
+    guest_stack_params = 0
+
+    for idx, p in enumerate(params):
+        # Extract parameter variable name (last identifier token)
+        tokens = re.findall(r"[A-Za-z_]\w*", p)
+        pname = tokens[-1] if tokens else ""
+        # Skip synthetic harness parameters
+        if pname in ("ops", "ctx") or "Ops*" in p.replace(" ", ""):
+            continue
+        if idx == 0 and pname in ("self", "this_va", "this_ptr", "this"):
+            uses_ecx = True
+            if pname == "self":
+                has_self_ptr = True
+            continue
+        if idx == 1 and has_self_ptr and pname == "self_va":
+            # Harness passes both Object* self and uint32_t self_va for the same ecx register
+            continue
+        guest_stack_params += 1
+
+    return {
+        "explicit_cc": calling_conv,
+        "return_reg": infer_return_reg(return_type, body=body, region_name=region_name),
+        "uses_ecx": uses_ecx,
+        "param_count": guest_stack_params,
+    }
+
+
+def _scan_pe_functions(
+    pe_path: Path,
+    func_ranges: dict[int, int | None],
+    known_vas: set[int],
+) -> tuple[dict[int, dict[str, Any]], dict[tuple[int, int], int]]:
+    """Pure-Python PE32 scanner extracting function epilogue/thunk bytes and direct ``call rel32`` edges."""
+    data = pe_path.read_bytes()
+    if len(data) < 0x100 or data[:2] != b"MZ":
+        raise ValueError(f"Not a valid PE file: {pe_path}")
+
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    if data[pe_off : pe_off + 4] != b"PE\x00\x00":
+        raise ValueError(f"Missing PE signature in {pe_path}")
+
+    num_sections = struct.unpack_from("<H", data, pe_off + 6)[0]
+    opt_size = struct.unpack_from("<H", data, pe_off + 20)[0]
+    opt_off = pe_off + 24
+    magic = struct.unpack_from("<H", data, opt_off)[0]
+    if magic != 0x10B:
+        raise ValueError(f"Expected PE32 (0x10B), got 0x{magic:x} in {pe_path}")
+    image_base = struct.unpack_from("<I", data, opt_off + 28)[0]
+
+    sec_off = opt_off + opt_size
+    sections: list[tuple[int, int, int, int, str]] = []
+    text_ranges: list[tuple[int, int]] = []
+    for i in range(num_sections):
+        off = sec_off + i * 40
+        sec_name = data[off : off + 8].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        vsize, vaddr, rsize, rptr = struct.unpack_from("<IIII", data, off + 8)
+        chars = struct.unpack_from("<I", data, off + 36)[0]
+        va_start = image_base + vaddr
+        va_end = va_start + max(vsize, rsize)
+        sections.append((va_start, va_end, rptr, rsize, sec_name))
+        if chars & 0x20000000:  # IMAGE_SCN_MEM_EXECUTE
+            text_ranges.append((va_start, va_start + min(vsize, rsize) if vsize else va_start + rsize))
+
+    def _va_to_off(va: int) -> tuple[int, int] | None:
+        for va_s, va_e, rptr, rsize, _ in sections:
+            if va_s <= va < va_s + rsize:
+                return rptr + (va - va_s), rptr + rsize
+        return None
+
+    def _in_exec(va: int) -> bool:
+        for ts, te in text_ranges:
+            if ts <= va < te:
+                return True
+        return False
+
+    code_info_by_va: dict[int, dict[str, Any]] = {}
+    pe_call_edges: dict[tuple[int, int], int] = {}
+
+    for start_va, end_va in func_ranges.items():
+        if end_va is None or end_va <= start_va:
+            continue
+        loc = _va_to_off(start_va)
+        if loc is None:
+            continue
+        f_off, sec_file_end = loc
+        f_size = min(end_va - start_va, sec_file_end - f_off, 0x10000)
+        if f_size <= 0:
+            continue
+        fbytes = data[f_off : f_off + f_size]
+        code_info_by_va[start_va] = parse_code_hex_info(fbytes.hex(), start_va=start_va)
+
+        # Scan for direct call rel32 (0xE8) targeting known function VAs or 16-byte aligned exec targets
+        pos = 0
+        limit = len(fbytes) - 5
+        while pos <= limit:
+            idx = fbytes.find(b"\xE8", pos, limit + 1)
+            if idx < 0:
+                break
+            rel32 = struct.unpack_from("<i", fbytes, idx + 1)[0]
+            target_va = (start_va + idx + 5 + rel32) & 0xFFFFFFFF
+            if target_va != start_va and _in_exec(target_va):
+                if target_va in known_vas or (target_va & 0xF) == 0:
+                    key = (start_va, target_va)
+                    pe_call_edges[key] = pe_call_edges.get(key, 0) + 1
+            pos = idx + 1
+
+    return code_info_by_va, pe_call_edges
+
+
+def propagate_callee_signatures(
+    signatures: dict[int, dict[str, Any]],
+    thunk_targets: dict[int, int],
+    call_site_hints: Mapping[int, list[tuple[bool, int | None]]],
+    topo_sccs: list[dict[str, Any]],
+) -> dict[int, dict[str, Any]]:
+    """Propagate verified signatures across thunks/tail-jumps and direct call sites.
+
+    1. Bottom-up pass over SCCs: if a thunk ``T`` jumps directly to callee ``C``
+       whose signature is known, ``T`` inherits ``C``'s exact calling convention,
+       ``stack_cleanup_bytes``, ``param_count``, ``return_reg``, and ``uses_ecx``.
+    2. Reverse pass: if a verified thunk ``T`` jumps to an unrecovered callee ``C``
+       with no signature yet, ``C`` inherits ``T``'s signature (with ``verified=False``).
+    3. Call-site pass: for any remaining unrecovered callee ``C`` called from verified
+       functions with observed ``(uses_ecx, argc)`` hints, synthesize a propagated
+       signature (``verified=False``).
+    """
+    sigs = {va: dict(info) for va, info in signatures.items()}
+
+    # Pass 1: bottom-up thunk inheritance (callees before callers, iterate to fixed point for thunk chains)
+    topo_vas = [va for scc in topo_sccs for va in scc["members"]]
+    for va in thunk_targets:
+        if va not in topo_vas:
+            topo_vas.append(va)
+
+    for _ in range(4):
+        changed = False
+        for va in topo_vas:
+            target = thunk_targets.get(va)
+            if target is None or target == va:
+                continue
+            target_sig = sigs.get(target)
+            if target_sig is None:
+                continue
+            cur = sigs.get(va)
+            if cur is None:
+                sigs[va] = {
+                    "va": va,
+                    "name": f"thunk_{format_va(va)}",
+                    "calling_convention": target_sig["calling_convention"],
+                    "stack_cleanup_bytes": target_sig["stack_cleanup_bytes"],
+                    "param_count": target_sig["param_count"],
+                    "return_reg": target_sig["return_reg"],
+                    "uses_ecx": target_sig["uses_ecx"],
+                    "source_profile": f"propagated_thunk:{target_sig['source_profile']}",
+                    "verified": bool(target_sig["verified"]),
+                }
+                changed = True
+            else:
+                # Thunk already exists (e.g. verified tail_jmp_direct); inherit exact callee ABI
+                updated = False
+                for field in ("calling_convention", "stack_cleanup_bytes", "param_count", "return_reg", "uses_ecx"):
+                    if cur.get(field) != target_sig.get(field):
+                        cur[field] = target_sig[field]
+                        updated = True
+                if updated:
+                    changed = True
+        if not changed:
+            break
+
+    # Pass 2: forward propagation from verified thunks to unrecovered direct jump targets
+    for _ in range(4):
+        changed = False
+        for va, target in sorted(thunk_targets.items()):
+            if target == va or target in sigs:
+                continue
+            src_sig = sigs.get(va)
+            if src_sig is None:
+                continue
+            sigs[target] = {
+                "va": target,
+                "name": f"sub_{target:08x}",
+                "calling_convention": src_sig["calling_convention"],
+                "stack_cleanup_bytes": src_sig["stack_cleanup_bytes"],
+                "param_count": src_sig["param_count"],
+                "return_reg": src_sig["return_reg"],
+                "uses_ecx": src_sig["uses_ecx"],
+                "source_profile": f"propagated_from_thunk:{format_va(va)}",
+                "verified": False,
+            }
+            changed = True
+        if not changed:
+            break
+
+    # Pass 3: infer propagated signatures for unrecovered callees from verified call sites
+    for callee_va, hints in sorted(call_site_hints.items()):
+        if callee_va in sigs or not hints:
+            continue
+        uses_ecx = any(h[0] for h in hints)
+        argcs = [h[1] for h in hints if h[1] is not None]
+        param_count = Counter(argcs).most_common(1)[0][0] if argcs else 0
+        cc = "__thiscall" if uses_ecx else "__cdecl"
+        sigs[callee_va] = {
+            "va": callee_va,
+            "name": f"sub_{callee_va:08x}",
+            "calling_convention": cc,
+            "stack_cleanup_bytes": 0,
+            "param_count": int(param_count),
+            "return_reg": "eax",
+            "uses_ecx": bool(uses_ecx),
+            "source_profile": "propagated_callsite",
+            "verified": False,
+        }
+
+    return sigs
+
+
 def load_telemetry_hits(telemetry_paths: list[Path]) -> Counter[int]:
     """Load live hit counts per target VA from one or more hybrid-telemetry JSON files."""
     hits: Counter[int] = Counter()
@@ -416,6 +921,26 @@ def _create_schema(conn: sqlite3.Connection) -> None:
             op TEXT NOT NULL,
             inferred_type TEXT NOT NULL
         );
+
+        CREATE TABLE call_graph_order (
+            va INTEGER PRIMARY KEY,
+            scc_id INTEGER NOT NULL,
+            scc_size INTEGER NOT NULL,
+            topo_rank INTEGER NOT NULL,
+            is_recovered INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE callee_signatures (
+            va INTEGER PRIMARY KEY,
+            name TEXT,
+            calling_convention TEXT NOT NULL,
+            stack_cleanup_bytes INTEGER NOT NULL DEFAULT 0,
+            param_count INTEGER NOT NULL DEFAULT 0,
+            return_reg TEXT NOT NULL DEFAULT 'eax',
+            uses_ecx INTEGER NOT NULL DEFAULT 0,
+            source_profile TEXT NOT NULL,
+            verified INTEGER NOT NULL DEFAULT 0
+        );
         """
     )
 
@@ -432,6 +957,10 @@ def _create_indexes(conn: sqlite3.Connection) -> None:
         CREATE INDEX idx_callees_callee ON callees(callee_va);
         CREATE INDEX idx_field_accesses_func ON field_accesses(func_va);
         CREATE INDEX idx_field_accesses_base_off ON field_accesses(base_kind, offset);
+        CREATE INDEX idx_call_graph_order_rank ON call_graph_order(topo_rank, scc_id, va);
+        CREATE INDEX idx_call_graph_order_scc ON call_graph_order(scc_id);
+        CREATE INDEX idx_callee_signatures_verified ON callee_signatures(verified);
+        CREATE INDEX idx_callee_signatures_cc ON callee_signatures(calling_convention);
         """
     )
 
@@ -440,6 +969,7 @@ def build_program_db(
     profiles_dir: Path,
     out_path: Path,
     telemetry_paths: list[Path] | None = None,
+    pe_path: Path | None = None,
 ) -> dict[str, Any]:
     """Build the derived SQLite program database and return build stats."""
     if not profiles_dir.exists():
@@ -464,6 +994,18 @@ def build_program_db(
         function_rows: list[tuple[Any, ...]] = []
         callee_counts: dict[tuple[int, int, str], list[Any]] = {}
         field_rows: list[tuple[int, str, int, int, str, str]] = []
+
+        # Signature & call-graph tracking across all profiles
+        func_ranges: dict[int, int | None] = {}
+        func_names_by_va: dict[int, str] = {}
+        func_profile_by_va: dict[int, str] = {}
+        func_family_by_va: dict[int, str] = {}
+        proto_by_va: dict[int, dict[str, Any]] = {}
+        call_spec_by_va: dict[int, dict[str, Any]] = {}
+        region_meta_by_va: dict[int, dict[str, Any]] = {}
+        code_info_by_va: dict[int, dict[str, Any]] = {}
+        thunk_targets: dict[int, int] = {}
+        call_site_hints: dict[int, list[tuple[bool, int | None]]] = defaultdict(list)
 
         for prof_json in sorted(profiles_dir.glob("*/profile.json")):
             prof_dir = prof_json.parent
@@ -495,6 +1037,83 @@ def build_program_db(
                         continue
                     region_by_va[sva] = (rname, sva, eva)
                     va_by_region[rname] = sva
+                    region_meta_by_va[sva] = rmeta
+                    if sva not in func_ranges or (eva is not None and func_ranges[sva] is None):
+                        func_ranges[sva] = eva
+                    code_hex = rmeta.get("code_hex")
+                    if isinstance(code_hex, str) and code_hex.strip():
+                        cinfo = parse_code_hex_info(code_hex, start_va=sva)
+                        code_info_by_va[sva] = cinfo
+                        if cinfo["is_thunk"] and cinfo["thunk_target"] is not None:
+                            thunk_targets[sva] = cinfo["thunk_target"]
+                            ckey = (sva, cinfo["thunk_target"], "direct")
+                            if ckey not in callee_counts:
+                                callee_counts[ckey] = [1, 0]
+
+            # Parse scenarios[*].calls for verified expected_cleanup, ecx, args, and optional code_hex
+            for sc in data.get("scenarios", []):
+                if not isinstance(sc, dict):
+                    continue
+                for call in sc.get("calls", []):
+                    if not isinstance(call, dict):
+                        continue
+                    cva = parse_va(call.get("entry"))
+                    if cva is None:
+                        continue
+                    spec = call_spec_by_va.get(cva)
+                    if spec is None:
+                        spec = {"has_ecx": False, "stack_cleanup_bytes": None, "args_len": None}
+                        call_spec_by_va[cva] = spec
+                    if "ecx" in call and call["ecx"] is not None:
+                        spec["has_ecx"] = True
+                    exp_clean = call.get("expected_cleanup")
+                    if isinstance(exp_clean, int) and not isinstance(exp_clean, bool) and exp_clean >= 4:
+                        spec["stack_cleanup_bytes"] = max(0, exp_clean - 4)
+                    cargs = call.get("args")
+                    if isinstance(cargs, list):
+                        if spec["args_len"] is None:
+                            spec["args_len"] = len(cargs)
+                    ccode = call.get("code_hex")
+                    if isinstance(ccode, str) and ccode.strip() and cva not in code_info_by_va:
+                        cinfo = parse_code_hex_info(ccode, start_va=cva)
+                        code_info_by_va[cva] = cinfo
+                        if cinfo["is_thunk"] and cinfo["thunk_target"] is not None:
+                            thunk_targets[cva] = cinfo["thunk_target"]
+                            ckey = (cva, cinfo["thunk_target"], "direct")
+                            if ckey not in callee_counts:
+                                callee_counts[ckey] = [1, 0]
+
+            # Parse .hpp files for prototypes (return type, calling convention, params)
+            def _resolve_fn_va(fn_name: str, full_text: str, match_start: int) -> int | None:
+                if fn_name in va_by_region:
+                    return va_by_region[fn_name]
+                m_suf = _VA_SUFFIX_RE.search(fn_name)
+                if m_suf:
+                    return int(m_suf.group(1), 16)
+                if fn_name.startswith("recovered_"):
+                    stripped = fn_name[len("recovered_"):]
+                    if stripped in va_by_region:
+                        return va_by_region[stripped]
+                lookback = full_text[max(0, match_start - 240):match_start]
+                cm_list = list(_COMMENT_VA_RE.finditer(lookback))
+                if cm_list:
+                    return int(cm_list[-1].group(1), 16)
+                return None
+
+            for hpp_file in hpp_files:
+                try:
+                    htext = hpp_file.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                for hm in _HPP_PROTO_RE.finditer(htext):
+                    h_ret, h_cc, h_name, h_params = hm.group(1), hm.group(2), hm.group(3), hm.group(4)
+                    h_va = _resolve_fn_va(h_name, htext, hm.start())
+                    if h_va is None:
+                        continue
+                    pinfo = parse_proto_signature(h_ret, h_cc, h_params, region_name=h_name)
+                    proto_by_va[h_va] = pinfo
+                    if h_va not in func_names_by_va:
+                        func_names_by_va[h_va] = h_name
 
             # Parse .cpp files for symbol names, leaf comments, callees, and field accesses
             symbol_by_va: dict[int, str] = {}
@@ -514,44 +1133,52 @@ def build_program_db(
 
                 matches = list(_FUNC_DEF_RE.finditer(text))
                 for idx, m in enumerate(matches):
-                    fn_name = m.group(1)
+                    fn_ret_type = m.group(1)
+                    fn_cc = m.group(2)
+                    fn_name = m.group(3)
+                    fn_params = m.group(4)
                     body_start = m.end()
                     body_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
                     body = text[body_start:body_end]
 
-                    # Resolve VA for this function
-                    fn_va: int | None = None
-                    if fn_name in va_by_region:
-                        fn_va = va_by_region[fn_name]
-                    if fn_va is None:
-                        m_suf = _VA_SUFFIX_RE.search(fn_name)
-                        if m_suf:
-                            fn_va = int(m_suf.group(1), 16)
-                    if fn_va is None and fn_name.startswith("recovered_"):
-                        stripped = fn_name[len("recovered_"):]
-                        if stripped in va_by_region:
-                            fn_va = va_by_region[stripped]
-                    if fn_va is None:
-                        # Check preceding comment line for `// 0x00EFDB10:`
-                        lookback = text[max(0, m.start() - 240):m.start()]
-                        cm_list = list(_COMMENT_VA_RE.finditer(lookback))
-                        if cm_list:
-                            fn_va = int(cm_list[-1].group(1), 16)
+                    fn_va = _resolve_fn_va(fn_name, text, m.start())
                     if fn_va is None:
                         continue
 
                     symbol_by_va[fn_va] = fn_name
+                    func_names_by_va[fn_va] = fn_name
                     rinfo = region_by_va.get(fn_va)
                     rname = rinfo[0] if rinfo else fn_name
                     family = _infer_family(rname, dir_name, comment_family_by_va.get(fn_va))
 
+                    cpp_proto = parse_proto_signature(
+                        fn_ret_type,
+                        fn_cc,
+                        fn_params,
+                        body=body,
+                        region_name=rname,
+                    )
+                    existing_proto = proto_by_va.get(fn_va)
+                    if existing_proto is None:
+                        proto_by_va[fn_va] = cpp_proto
+                    else:
+                        # Merge: prefer non-eax return_reg and explicit non-cdecl CC
+                        if existing_proto["return_reg"] == "eax" and cpp_proto["return_reg"] != "eax":
+                            existing_proto["return_reg"] = cpp_proto["return_reg"]
+                        if existing_proto["explicit_cc"] is None and cpp_proto["explicit_cc"] is not None:
+                            existing_proto["explicit_cc"] = cpp_proto["explicit_cc"]
+                        if cpp_proto["uses_ecx"]:
+                            existing_proto["uses_ecx"] = True
+
                     # Callees
                     made_call = False
+                    fn_direct_callees: list[int] = []
                     for cm in _INVOKE_CALLEE_RE.finditer(body):
                         callee_va = int(cm.group(1), 16)
                         if callee_va <= 0:
                             continue
                         made_call = True
+                        fn_direct_callees.append(callee_va)
                         this_expr = _read_balanced_arg(body, cm.end())
                         self_off = _parse_self_offset_for_callee(this_expr)
                         ckey = (fn_va, callee_va, "direct")
@@ -563,8 +1190,33 @@ def build_program_db(
                             if entry[1] is None and self_off is not None:
                                 entry[1] = self_off
 
+                        # Extract call-site hints for invoke_callee(va, this_va, argc, ...)
+                        if body[cm.start() : cm.end()].startswith("ops->invoke_callee"):
+                            after_this_pos = cm.end() + len(this_expr)
+                            comma_pos = body.find(",", after_this_pos)
+                            argc_val: int | None = None
+                            if comma_pos >= 0 and comma_pos < body.find(";", cm.end()):
+                                argc_expr = _read_balanced_arg(body, comma_pos + 1).rstrip("uU")
+                                if argc_expr.isdigit():
+                                    argc_val = int(argc_expr)
+                            this_nonzero = this_expr not in ("", "0", "0u", "0x0", "0x0u", "0x00000000u")
+                            call_site_hints[callee_va].append((this_nonzero, argc_val))
+
                     if _INVOKE_VCALL_RE.search(body):
                         made_call = True
+
+                    # Detect verified tail-jump / thunk wrappers in recovered .cpp
+                    if (
+                        fn_va not in thunk_targets
+                        and len(set(fn_direct_callees)) == 1
+                        and (
+                            "tail_jmp" in rname.lower()
+                            or "tail_jmp" in family.lower()
+                            or "thunk" in rname.lower()
+                            or "thunk" in family.lower()
+                        )
+                    ):
+                        thunk_targets[fn_va] = fn_direct_callees[0]
 
                     has_calls_by_va[fn_va] = has_calls_by_va.get(fn_va, False) or made_call
 
@@ -586,6 +1238,10 @@ def build_program_db(
                 function_rows.append(
                     (start_va, end_va, size, dir_name, rname, symbol, family, is_leaf, hits)
                 )
+                if sva not in func_names_by_va:
+                    func_names_by_va[sva] = symbol or rname
+                func_profile_by_va[sva] = dir_name
+                func_family_by_va[sva] = family
                 prof_func_count += 1
 
             profile_rows.append(
@@ -599,6 +1255,136 @@ def build_program_db(
                     1 if hpp_files else 0,
                 )
             )
+
+        # Optional PE32 binary scan for direct call rel32 edges & exact epilogue/thunk bytes
+        pe_edges_added = 0
+        if pe_path is not None:
+            known_vas = set(func_ranges.keys())
+            for _, cva, _ in callee_counts:
+                known_vas.add(cva)
+            pe_code_info, pe_call_edges = _scan_pe_functions(pe_path, func_ranges, known_vas)
+            for sva, cinfo in pe_code_info.items():
+                if sva not in code_info_by_va:
+                    code_info_by_va[sva] = cinfo
+                if sva not in thunk_targets and cinfo["is_thunk"] and cinfo["thunk_target"] is not None:
+                    thunk_targets[sva] = cinfo["thunk_target"]
+                    ckey = (sva, cinfo["thunk_target"], "direct")
+                    if ckey not in callee_counts:
+                        callee_counts[ckey] = [1, 0]
+                        pe_edges_added += 1
+            for (caller_va, callee_va), cnt in pe_call_edges.items():
+                ckey = (caller_va, callee_va, "direct")
+                if ckey not in callee_counts:
+                    callee_counts[ckey] = [cnt, None]
+                    pe_edges_added += 1
+
+        # Build call graph & run iterative Tarjan SCC + bottom-up topological ordering
+        recovered_vas: set[int] = set(func_ranges.keys())
+        cg_edges: dict[int, set[int]] = defaultdict(set)
+        all_cg_nodes: set[int] = set(recovered_vas)
+        for caller_va, callee_va, _ in callee_counts:
+            all_cg_nodes.add(caller_va)
+            all_cg_nodes.add(callee_va)
+            cg_edges[caller_va].add(callee_va)
+
+        sccs_meta, node_order = compute_call_graph_order(all_cg_nodes, cg_edges)
+        max_scc_size = max((s["size"] for s in sccs_meta), default=0)
+        strata_count = (max((s["topo_rank"] for s in sccs_meta), default=-1) + 1) if sccs_meta else 0
+        cyclic_scc_count = sum(1 for s in sccs_meta if s["size"] > 1)
+
+        order_rows = [
+            (va, scc_id, scc_size, topo_rank, 1 if va in recovered_vas else 0)
+            for va, (scc_id, topo_rank, scc_size) in sorted(node_order.items())
+        ]
+
+        # Extract verified callee signatures for all recovered functions
+        base_signatures: dict[int, dict[str, Any]] = {}
+        for va in sorted(recovered_vas):
+            proto = proto_by_va.get(va)
+            cspec = call_spec_by_va.get(va)
+            rmeta = region_meta_by_va.get(va, {})
+            cinfo = code_info_by_va.get(va)
+
+            stack_cleanup = 0
+            if cspec is not None and cspec["stack_cleanup_bytes"] is not None:
+                stack_cleanup = int(cspec["stack_cleanup_bytes"])
+            elif cinfo is not None and cinfo["stack_cleanup_bytes"] is not None:
+                stack_cleanup = int(cinfo["stack_cleanup_bytes"])
+
+            explicit_cc = (
+                rmeta.get("calling_convention")
+                if isinstance(rmeta.get("calling_convention"), str)
+                else (proto["explicit_cc"] if proto else None)
+            )
+            uses_ecx = bool(
+                (cspec and cspec["has_ecx"])
+                or (proto and proto["uses_ecx"])
+                or explicit_cc == "__thiscall"
+                or (cinfo and cinfo["uses_ecx_hint"])
+            )
+
+            if isinstance(rmeta.get("calling_convention"), str) and rmeta["calling_convention"]:
+                cc = rmeta["calling_convention"]
+            elif explicit_cc in ("__thiscall", "__stdcall", "__fastcall"):
+                cc = explicit_cc
+            elif uses_ecx:
+                cc = "__thiscall"
+            elif stack_cleanup > 0:
+                cc = "__stdcall"
+            else:
+                cc = "__cdecl"
+
+            if proto is not None:
+                param_count = int(proto["param_count"])
+            elif cspec is not None and cspec["args_len"] is not None:
+                param_count = int(cspec["args_len"])
+            else:
+                param_count = 0
+            if stack_cleanup > 0:
+                param_count = max(param_count, stack_cleanup // 4)
+
+            if proto is not None:
+                return_reg = proto["return_reg"]
+            else:
+                return_reg = infer_return_reg(
+                    rmeta.get("return_type") if isinstance(rmeta.get("return_type"), str) else None
+                )
+
+            base_signatures[va] = {
+                "va": va,
+                "name": func_names_by_va.get(va, f"sub_{va:08x}"),
+                "calling_convention": cc,
+                "stack_cleanup_bytes": stack_cleanup,
+                "param_count": param_count,
+                "return_reg": return_reg,
+                "uses_ecx": uses_ecx,
+                "source_profile": func_profile_by_va.get(va, ""),
+                "verified": True,
+            }
+
+        all_signatures = propagate_callee_signatures(
+            base_signatures,
+            thunk_targets=thunk_targets,
+            call_site_hints=call_site_hints,
+            topo_sccs=sccs_meta,
+        )
+        verified_sig_count = sum(1 for s in all_signatures.values() if s["verified"])
+        propagated_sig_count = len(all_signatures) - verified_sig_count
+
+        sig_rows = [
+            (
+                va,
+                s["name"],
+                s["calling_convention"],
+                int(s["stack_cleanup_bytes"]),
+                int(s["param_count"]),
+                s["return_reg"],
+                1 if s["uses_ecx"] else 0,
+                s["source_profile"],
+                1 if s["verified"] else 0,
+            )
+            for va, s in sorted(all_signatures.items())
+        ]
 
         conn.executemany(
             "INSERT INTO profiles (name, dir_name, schema, image_sha256, function_count, has_cpp, has_hpp) "
@@ -623,6 +1409,17 @@ def build_program_db(
             "VALUES (?, ?, ?, ?, ?, ?)",
             field_rows,
         )
+        conn.executemany(
+            "INSERT INTO call_graph_order (va, scc_id, scc_size, topo_rank, is_recovered) "
+            "VALUES (?, ?, ?, ?, ?)",
+            order_rows,
+        )
+        conn.executemany(
+            "INSERT INTO callee_signatures "
+            "(va, name, calling_convention, stack_cleanup_bytes, param_count, return_reg, uses_ecx, source_profile, verified) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            sig_rows,
+        )
 
         _create_indexes(conn)
 
@@ -632,11 +1429,20 @@ def build_program_db(
             ("built_at_utc", datetime.now(timezone.utc).isoformat()),
             ("profiles_dir", str(profiles_dir.resolve())),
             ("telemetry_files", json.dumps([str(p.resolve()) for p in (telemetry_paths or [])])),
+            ("pe_path", str(pe_path.resolve()) if pe_path is not None else ""),
             ("total_profiles", str(len(profile_rows))),
             ("total_functions", str(len(function_rows))),
             ("unique_vas", str(unique_vas)),
             ("total_callee_edges", str(len(callee_counts))),
+            ("pe_edges_added", str(pe_edges_added)),
             ("total_field_accesses", str(len(field_rows))),
+            ("scc_count", str(len(sccs_meta))),
+            ("max_scc_size", str(max_scc_size)),
+            ("strata_count", str(strata_count)),
+            ("cyclic_scc_count", str(cyclic_scc_count)),
+            ("total_callee_signatures", str(len(sig_rows))),
+            ("verified_callee_signatures", str(verified_sig_count)),
+            ("propagated_callee_signatures", str(propagated_sig_count)),
         ]
         conn.executemany("INSERT INTO meta (key, value) VALUES (?, ?)", meta_rows)
         conn.commit()
@@ -648,7 +1454,15 @@ def build_program_db(
             "total_functions": len(function_rows),
             "unique_vas": unique_vas,
             "total_callee_edges": len(callee_counts),
+            "pe_edges_added": pe_edges_added,
             "total_field_accesses": len(field_rows),
+            "scc_count": len(sccs_meta),
+            "max_scc_size": max_scc_size,
+            "strata_count": strata_count,
+            "cyclic_scc_count": cyclic_scc_count,
+            "total_callee_signatures": len(sig_rows),
+            "verified_callee_signatures": verified_sig_count,
+            "propagated_callee_signatures": propagated_sig_count,
         }
     finally:
         conn.close()
@@ -862,6 +1676,182 @@ def query_overlap_check(db_path: Path) -> dict[str, Any]:
         conn.close()
 
 
+def _sig_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    va = int(row["va"])
+    return {
+        "va": format_va(va),
+        "name": row["name"] or f"sub_{va:08x}",
+        "calling_convention": str(row["calling_convention"]),
+        "stack_cleanup_bytes": int(row["stack_cleanup_bytes"]),
+        "param_count": int(row["param_count"]),
+        "return_reg": str(row["return_reg"]),
+        "uses_ecx": bool(row["uses_ecx"]),
+        "source_profile": str(row["source_profile"]),
+        "verified": bool(row["verified"]),
+    }
+
+
+def export_callee_signatures(db_path: Path, out_path: Path) -> dict[str, Any]:
+    """Export ``win2win.callee-signatures.v1`` JSON for O(1) lookup by hex VA."""
+    conn = _open_readonly(db_path)
+    try:
+        rows = conn.execute(
+            """
+            SELECT va, name, calling_convention, stack_cleanup_bytes,
+                   param_count, return_reg, uses_ecx, source_profile, verified
+            FROM callee_signatures
+            ORDER BY va ASC
+            """
+        ).fetchall()
+
+        sigs_map: dict[str, dict[str, Any]] = {}
+        verified_count = 0
+        for row in rows:
+            entry = _sig_row_to_dict(row)
+            sigs_map[entry["va"]] = entry
+            if entry["verified"]:
+                verified_count += 1
+
+        doc: dict[str, Any] = {
+            "schema": CALLEE_SIGS_SCHEMA,
+            "db_path": str(db_path.resolve()),
+            "total_signatures": len(sigs_map),
+            "verified_signatures": verified_count,
+            "propagated_signatures": len(sigs_map) - verified_count,
+            "signatures": sigs_map,
+        }
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+        return {
+            "schema": CALLEE_SIGS_SCHEMA,
+            "out_path": str(out_path.resolve()),
+            "total_signatures": len(sigs_map),
+            "verified_signatures": verified_count,
+            "propagated_signatures": len(sigs_map) - verified_count,
+        }
+    finally:
+        conn.close()
+
+
+def export_lifting_order(db_path: Path, out_path: Path) -> dict[str, Any]:
+    """Export ``win2win.lifting-order.v1`` JSON (unrecovered VAs ordered bottom-up by topo_rank)."""
+    conn = _open_readonly(db_path)
+    try:
+        order_rows = conn.execute(
+            """
+            SELECT va, scc_id, scc_size, topo_rank, is_recovered
+            FROM call_graph_order
+            ORDER BY topo_rank ASC, scc_id ASC, va ASC
+            """
+        ).fetchall()
+
+        total_call_edges = conn.execute("SELECT COUNT(*) FROM callees").fetchone()[0]
+
+        callees_by_caller: dict[int, list[int]] = defaultdict(list)
+        caller_count_by_va: Counter[int] = Counter()
+        for r in conn.execute(
+            "SELECT caller_va, callee_va FROM callees GROUP BY caller_va, callee_va ORDER BY callee_va ASC"
+        ):
+            caller_va = int(r["caller_va"])
+            callee_va = int(r["callee_va"])
+            callees_by_caller[caller_va].append(callee_va)
+            caller_count_by_va[callee_va] += 1
+
+        sigs_by_va: dict[int, dict[str, Any]] = {}
+        for r in conn.execute(
+            """
+            SELECT va, name, calling_convention, stack_cleanup_bytes,
+                   param_count, return_reg, uses_ecx, source_profile, verified
+            FROM callee_signatures
+            """
+        ):
+            sigs_by_va[int(r["va"])] = _sig_row_to_dict(r)
+
+        scc_members: dict[int, list[int]] = defaultdict(list)
+        scc_rank_map: dict[int, int] = {}
+        strata_counts: Counter[int] = Counter()
+        recovered_nodes = 0
+        unrecovered_order: list[dict[str, Any]] = []
+
+        for r in order_rows:
+            va = int(r["va"])
+            scc_id = int(r["scc_id"])
+            scc_size = int(r["scc_size"])
+            topo_rank = int(r["topo_rank"])
+            is_rec = bool(r["is_recovered"])
+
+            scc_members[scc_id].append(va)
+            scc_rank_map[scc_id] = topo_rank
+            strata_counts[topo_rank] += 1
+            if is_rec:
+                recovered_nodes += 1
+                continue
+
+            direct_callees = callees_by_caller.get(va, [])
+            known_callee_sigs: dict[str, dict[str, Any]] = {}
+            for cva in direct_callees:
+                csig = sigs_by_va.get(cva)
+                if csig is not None:
+                    known_callee_sigs[format_va(cva)] = csig
+
+            unrecovered_order.append(
+                {
+                    "va": format_va(va),
+                    "scc_id": scc_id,
+                    "scc_size": scc_size,
+                    "topo_rank": topo_rank,
+                    "caller_count": int(caller_count_by_va.get(va, 0)),
+                    "callee_count": len(direct_callees),
+                    "callees": [format_va(cva) for cva in direct_callees],
+                    "known_callee_signatures": known_callee_sigs,
+                }
+            )
+
+        cyclic_sccs = [
+            {
+                "scc_id": sid,
+                "topo_rank": scc_rank_map[sid],
+                "size": len(members),
+                "members": [format_va(v) for v in sorted(members)],
+            }
+            for sid, members in sorted(scc_members.items())
+            if len(members) > 1
+        ]
+
+        scc_count = len(scc_members)
+        max_scc_size = max((len(m) for m in scc_members.values()), default=0)
+        strata_count = (max(strata_counts.keys()) + 1) if strata_counts else 0
+
+        summary = {
+            "total_nodes": len(order_rows),
+            "recovered_nodes": recovered_nodes,
+            "unrecovered_nodes": len(unrecovered_order),
+            "total_call_edges": int(total_call_edges),
+            "scc_count": scc_count,
+            "max_scc_size": max_scc_size,
+            "strata_count": strata_count,
+            "cyclic_scc_count": len(cyclic_sccs),
+        }
+
+        doc: dict[str, Any] = {
+            "schema": LIFTING_ORDER_SCHEMA,
+            "db_path": str(db_path.resolve()),
+            "summary": summary,
+            "strata_counts": {str(k): int(v) for k, v in sorted(strata_counts.items())},
+            "cyclic_sccs": cyclic_sccs,
+            "unrecovered_order": unrecovered_order,
+        }
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+        return {
+            "schema": LIFTING_ORDER_SCHEMA,
+            "out_path": str(out_path.resolve()),
+            **summary,
+        }
+    finally:
+        conn.close()
+
+
 def _print_summary_human(summary: dict[str, Any]) -> None:
     print(f"Win2Win Program DB Summary ({summary['schema']})")
     print(f"  DB:               {summary['db_path']}")
@@ -915,7 +1905,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Win2Win Derived SQLite Program Database (win2win.program-db.v1)."
     )
-    mode = parser.add_mutually_exclusive_group(required=True)
+    mode = parser.add_mutually_exclusive_group(required=False)
     mode.add_argument("--build", action="store_true", help="Build SQLite DB from profiles/")
     mode.add_argument("--summary", action="store_true", help="Print DB summary statistics")
     mode.add_argument(
@@ -936,7 +1926,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Directory containing reconstruction profile subdirectories",
     )
     parser.add_argument("--out", type=Path, help="Output SQLite database path (for --build)")
-    parser.add_argument("--db", type=Path, help="Existing SQLite database path (for query commands)")
+    parser.add_argument("--db", type=Path, help="Existing SQLite database path (for query/export commands)")
+    parser.add_argument(
+        "--pe",
+        type=Path,
+        default=None,
+        help="Optional PE32 executable path to also extract direct call rel32 edges & epilogue bytes",
+    )
+    parser.add_argument(
+        "--export-lifting-order",
+        type=Path,
+        default=None,
+        help="Export win2win.lifting-order.v1 JSON (unrecovered VAs ordered bottom-up by Tarjan SCC topo_rank)",
+    )
+    parser.add_argument(
+        "--export-callee-sigs",
+        type=Path,
+        default=None,
+        help="Export win2win.callee-signatures.v1 JSON (O(1) hex VA -> signature map)",
+    )
     parser.add_argument(
         "--telemetry",
         type=Path,
@@ -954,6 +1962,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
+    has_export = (args.export_lifting_order is not None) or (args.export_callee_sigs is not None)
+    if not (args.build or args.summary or args.hot_unrecovered or args.overlap_check or has_export):
+        parser.error(
+            "One of --build, --summary, --hot-unrecovered, --overlap-check, "
+            "--export-lifting-order, or --export-callee-sigs is required"
+        )
+
     if args.build:
         if args.out is None:
             parser.error("--build requires --out <path.sqlite>")
@@ -961,7 +1976,12 @@ def main(argv: list[str] | None = None) -> int:
             profiles_dir=args.profiles_dir,
             out_path=args.out,
             telemetry_paths=args.telemetry,
+            pe_path=args.pe,
         )
+        if args.export_callee_sigs is not None:
+            stats["callee_sigs_export"] = export_callee_signatures(args.out, args.export_callee_sigs)
+        if args.export_lifting_order is not None:
+            stats["lifting_order_export"] = export_lifting_order(args.out, args.export_lifting_order)
         if args.json:
             print(json.dumps(stats, indent=2))
         else:
@@ -969,12 +1989,18 @@ def main(argv: list[str] | None = None) -> int:
                 f"Built {stats['db_path']} ({stats['schema']}): "
                 f"{stats['total_profiles']} profiles, {stats['total_functions']} functions "
                 f"({stats['unique_vas']} unique VAs), {stats['total_callee_edges']} callee edges, "
+                f"{stats['scc_count']} SCCs (max={stats['max_scc_size']}, strata={stats['strata_count']}), "
+                f"{stats['total_callee_signatures']} callee sigs "
+                f"({stats['verified_callee_signatures']} verified, {stats['propagated_callee_signatures']} propagated), "
                 f"{stats['total_field_accesses']} field accesses."
             )
         return 0
 
     if args.db is None:
-        parser.error("Query commands (--summary, --hot-unrecovered, --overlap-check) require --db <path.sqlite>")
+        parser.error(
+            "Query/export commands (--summary, --hot-unrecovered, --overlap-check, "
+            "--export-lifting-order, --export-callee-sigs) require --db <path.sqlite>"
+        )
 
     if args.summary:
         summary = query_summary(args.db, top_n=args.top)
@@ -1000,6 +2026,16 @@ def main(argv: list[str] | None = None) -> int:
             _print_overlap_human(result)
         return 0 if result["clean"] else 1
 
+    export_results: dict[str, Any] = {}
+    if args.export_callee_sigs is not None:
+        export_results["callee_sigs_export"] = export_callee_signatures(args.db, args.export_callee_sigs)
+    if args.export_lifting_order is not None:
+        export_results["lifting_order_export"] = export_lifting_order(args.db, args.export_lifting_order)
+    if args.json:
+        print(json.dumps(export_results, indent=2))
+    else:
+        for key, res in export_results.items():
+            print(f"{key}: {res['out_path']} ({res['schema']})")
     return 0
 
 

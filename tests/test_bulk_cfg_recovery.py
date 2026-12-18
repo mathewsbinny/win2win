@@ -279,7 +279,109 @@ def build_synthetic_cfg_pe32() -> tuple[bytes, dict[str, int]]:
     return image, funcs
 
 
+class TestLengauerTarjanAnalysis(unittest.TestCase):
+    """Unit tests for Lengauer-Tarjan dominators, post-dominators, and natural loops."""
+
+    def test_diamond_dominators_and_post_dominators(self) -> None:
+        # 1 -> {2, 3}, 2 -> 4, 3 -> 4, 4 -> exit
+        succs = {1: [2, 3], 2: [4], 3: [4], 4: []}
+        idom = bulk_cfg_recovery.compute_dominators(1, succs)
+        self.assertEqual(idom, {1: 1, 2: 1, 3: 1, 4: 1})
+        self.assertTrue(bulk_cfg_recovery.dominates(1, 4, idom))
+        self.assertFalse(bulk_cfg_recovery.dominates(2, 4, idom))
+
+        ipdom = bulk_cfg_recovery.compute_post_dominators([4], succs)
+        self.assertEqual(ipdom, {1: 4, 2: 4, 3: 4, 4: None})
+        self.assertEqual(bulk_cfg_recovery.detect_natural_loops(1, succs, idom), {})
+
+    def test_nested_loops_dominators_and_natural_loops(self) -> None:
+        # 0 (entry) -> 1 (outer hdr)
+        # 1 -> {2 (inner hdr), 5 (exit)}
+        # 2 -> {3 (inner body), 4 (outer latch)}
+        # 3 -> 2 (inner backedge)
+        # 4 -> 1 (outer backedge)
+        succs = {0: [1], 1: [2, 5], 2: [3, 4], 3: [2], 4: [1], 5: []}
+        idom = bulk_cfg_recovery.compute_dominators(0, succs)
+        self.assertEqual(idom, {0: 0, 1: 0, 2: 1, 3: 2, 4: 2, 5: 1})
+
+        ipdom = bulk_cfg_recovery.compute_post_dominators([5], succs)
+        self.assertEqual(ipdom[0], 1)
+        self.assertEqual(ipdom[1], 5)
+        self.assertEqual(ipdom[4], 1)
+        self.assertIsNone(ipdom[5])
+
+        loops = bulk_cfg_recovery.detect_natural_loops(0, succs, idom)
+        self.assertEqual(set(loops.keys()), {1, 2})
+        self.assertEqual(loops[1], {1, 2, 3, 4})
+        self.assertEqual(loops[2], {2, 3})
+
+    def test_irreducible_graph_dominators_and_loops(self) -> None:
+        # Classic two-entry irreducible loop:
+        # 0 -> {1, 2}, 1 -> {2, 3}, 2 -> {1, 3}, 3 (exit)
+        succs = {0: [1, 2], 1: [2, 3], 2: [1, 3], 3: []}
+        idom = bulk_cfg_recovery.compute_dominators(0, succs)
+        self.assertEqual(idom, {0: 0, 1: 0, 2: 0, 3: 0})
+        self.assertFalse(bulk_cfg_recovery.dominates(1, 2, idom))
+        self.assertFalse(bulk_cfg_recovery.dominates(2, 1, idom))
+
+        ipdom = bulk_cfg_recovery.compute_post_dominators([3], succs)
+        self.assertEqual(ipdom, {0: 3, 1: 3, 2: 3, 3: None})
+
+        # Neither edge 1->2 nor 2->1 is a dominator back-edge
+        loops = bulk_cfg_recovery.detect_natural_loops(0, succs, idom)
+        self.assertEqual(loops, {})
+
+
 class TestBulkCfgRecovery(unittest.TestCase):
+    def test_structured_vs_flat_goto_reduction(self) -> None:
+        from capstone import CS_ARCH_X86, CS_MODE_32, Cs
+
+        pe_bytes, funcs = build_synthetic_cfg_pe32()
+        with tempfile.TemporaryDirectory(prefix="w2w_cfg_struct_") as tmp:
+            pe_path = Path(tmp) / "synthetic_cfg.exe"
+            pe_path.write_bytes(pe_bytes)
+            view = bulk_cfg_recovery.load_pe_view(pe_path)
+            md = Cs(CS_ARCH_X86, CS_MODE_32)
+            md.detail = True
+
+            total_flat_gotos = 0
+            total_struct_gotos = 0
+            saw_if = False
+            saw_else = False
+            saw_while = False
+            saw_switch = False
+
+            for name, va in funcs.items():
+                fn = bulk_cfg_recovery.build_cfg_function(view, va, md)
+                self.assertTrue(fn.emittable, name)
+                _, flat_cpp = bulk_cfg_recovery.lift_cfg_to_cpp(fn, name, "Ops", {}, {}, structured=False)
+                _, struct_cpp = bulk_cfg_recovery.lift_cfg_to_cpp(fn, name, "Ops", {}, {}, structured=True)
+                fg = flat_cpp.count("goto ")
+                sg = struct_cpp.count("goto ")
+                total_flat_gotos += fg
+                total_struct_gotos += sg
+                self.assertLessEqual(sg, fg, f"structured mode increased gotos on {name}")
+                if "if (" in struct_cpp:
+                    saw_if = True
+                if "else {" in struct_cpp:
+                    saw_else = True
+                if "while (" in struct_cpp:
+                    saw_while = True
+                if "switch (" in struct_cpp:
+                    saw_switch = True
+
+            self.assertTrue(saw_if, "expected structured `if (` emission")
+            self.assertTrue(saw_else, "expected structured `else {` emission")
+            self.assertTrue(saw_while, "expected structured `while (` emission")
+            self.assertTrue(saw_switch, "expected structured `switch (` emission")
+            self.assertLess(
+                total_struct_gotos,
+                total_flat_gotos,
+                f"expected strictly fewer gotos: struct={total_struct_gotos} vs flat={total_flat_gotos}",
+            )
+            # All 6 synthetic functions are reducible -> 0 gotos in structured mode!
+            self.assertEqual(total_struct_gotos, 0, f"expected 0 gotos on reducible synthetic CFGs, got {total_struct_gotos}")
+
     def test_synthetic_cfg_end_to_end(self) -> None:
         pe_bytes, funcs = build_synthetic_cfg_pe32()
         with tempfile.TemporaryDirectory(prefix="w2w_cfg_test_") as tmp:

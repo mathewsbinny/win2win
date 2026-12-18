@@ -349,5 +349,282 @@ __declspec(noinline) std::uint8_t __cdecl bulk_leaf_00501010(const SynthObject* 
             )
 
 
+class TestTarjanSccAndCalleeSignatures(unittest.TestCase):
+    def test_tarjan_scc_dag_diamond_and_mutual_recursion(self) -> None:
+        # Diamond graph: A -> B, A -> C, B -> D, C -> D
+        A, B, C, D = 0x00401000, 0x00401100, 0x00401200, 0x00401300
+        diamond_edges = {A: [B, C], B: [D], C: [D], D: []}
+        sccs = program_db.compute_tarjan_scc([A, B, C, D], diamond_edges)
+        # Bottom-up: D (rank 0), then B & C (rank 1, sorted by VA), then A (rank 2)
+        self.assertEqual(sccs, [[D], [B], [C], [A]])
+
+        sccs_meta, node_order = program_db.compute_call_graph_order([A, B, C, D], diamond_edges)
+        self.assertEqual(len(sccs_meta), 4)
+        self.assertEqual(node_order[D][1], 0)
+        self.assertEqual(node_order[B][1], 1)
+        self.assertEqual(node_order[C][1], 1)
+        self.assertEqual(node_order[A][1], 2)
+
+        # Mutual recursion cycle: X <-> Y calling leaf Z, called by root R
+        R, X, Y, Z = 0x00500000, 0x00500100, 0x00500200, 0x00500300
+        cyc_edges = {R: [X], X: [Y, Z], Y: [X], Z: []}
+        cyc_sccs = program_db.compute_tarjan_scc([R, X, Y, Z], cyc_edges)
+        self.assertEqual(cyc_sccs, [[Z], [X, Y], [R]])
+
+        _, cyc_order = program_db.compute_call_graph_order([R, X, Y, Z], cyc_edges)
+        # Verify invariant: callee.topo_rank <= caller.topo_rank, strictly < across distinct SCCs
+        for caller, callees in cyc_edges.items():
+            c_scc, c_rank, _ = cyc_order[caller]
+            for callee in callees:
+                t_scc, t_rank, _ = cyc_order[callee]
+                self.assertLessEqual(t_rank, c_rank)
+                if c_scc != t_scc:
+                    self.assertLess(t_rank, c_rank)
+        # Mutual recursion nodes share identical scc_id, topo_rank, and scc_size == 2
+        self.assertEqual(cyc_order[X][0], cyc_order[Y][0])
+        self.assertEqual(cyc_order[X][1], cyc_order[Y][1])
+        self.assertEqual(cyc_order[X][2], 2)
+        self.assertEqual(cyc_order[Z][1], 0)
+        self.assertEqual(cyc_order[X][1], 1)
+        self.assertEqual(cyc_order[R][1], 2)
+
+    def test_tarjan_scc_deep_chain_5000_no_recursion_error(self) -> None:
+        # 5,000-node deep linear chain: 0x00400000 -> 0x00400010 -> ... -> leaf
+        n = 5000
+        base = 0x00400000
+        nodes = [base + i * 0x10 for i in range(n)]
+        edges = {nodes[i]: [nodes[i + 1]] for i in range(n - 1)}
+
+        sccs = program_db.compute_tarjan_scc(nodes, edges)
+        self.assertEqual(len(sccs), n)
+        # Leaf (nodes[-1]) must be first; root (nodes[0]) must be last
+        self.assertEqual(sccs[0], [nodes[-1]])
+        self.assertEqual(sccs[-1], [nodes[0]])
+
+        _, node_order = program_db.compute_call_graph_order(nodes, edges)
+        self.assertEqual(node_order[nodes[-1]][1], 0)
+        self.assertEqual(node_order[nodes[0]][1], n - 1)
+        # Every edge strictly increases topo_rank from callee to caller
+        for i in range(n - 1):
+            self.assertLess(node_order[nodes[i + 1]][1], node_order[nodes[i]][1])
+
+    def test_callee_signatures_thunk_propagation_and_exports(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profiles_dir = root / "profiles"
+            p = profiles_dir / "synth_sigs"
+            p.mkdir(parents=True)
+
+            # Construct synthetic profile covering:
+            # - 0x00401000: __cdecl, 2 params, returns eax, calls 0x00401100 & unrecovered 0x00900100
+            # - 0x00401100: __stdcall with ret 8 (code_hex "558becc20800"), returns float -> st0
+            # - 0x00401200: __thiscall (ecx present), returns void, calls unrecovered 0x00900200
+            # - 0x00401300: 5-byte jmp rel32 thunk jumping directly to 0x00401100
+            #               rel32 = 0x00401100 - (0x00401300 + 5) = -0x205 = 0xFFFFFDFB -> fb fd ff ff
+            # - 0x00401400: verified tail_jmp_direct wrapper jumping to unrecovered 0x00900300 (expected_cleanup=12, ecx)
+            thunk_rel32 = (0x00401100 - (0x00401300 + 5)) & 0xFFFFFFFF
+            thunk_hex = "e9" + thunk_rel32.to_bytes(4, "little").hex()
+
+            (p / "profile.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "win2win.reconstruction-profile.v1",
+                        "name": "synth_sigs",
+                        "image_sha256": "cafebabe" * 8,
+                        "regions": {
+                            "sub_00401000": {
+                                "start": "0x00401000",
+                                "end": "0x00401030",
+                                "code_hex": "8b44240403442408c3",
+                            },
+                            "sub_00401100": {
+                                "start": "0x00401100",
+                                "end": "0x00401120",
+                                "code_hex": "d9442404d8442408c20800",
+                            },
+                            "sub_00401200": {
+                                "start": "0x00401200",
+                                "end": "0x00401220",
+                                "code_hex": "8b4104c3",
+                            },
+                            "cg_tail_jmp_direct_00401300": {
+                                "start": "0x00401300",
+                                "end": "0x00401305",
+                                "code_hex": thunk_hex,
+                            },
+                            "cg_tail_jmp_direct_00401400": {
+                                "start": "0x00401400",
+                                "end": "0x00401405",
+                            },
+                        },
+                        "scenarios": [
+                            {
+                                "name": "s0",
+                                "calls": [
+                                    {"entry": "0x00401000", "args": [1, 2], "expected_cleanup": 4},
+                                    {"entry": "0x00401100", "args": [1, 2], "expected_cleanup": 12},
+                                    {"entry": "0x00401200", "ecx": "0x30000000", "args": [], "expected_cleanup": 4},
+                                    {"entry": "0x00401400", "ecx": "0x30000000", "args": [7, 8], "expected_cleanup": 12},
+                                ],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (p / "synth_sigs.hpp").write_text(
+                """
+#pragma once
+#include <cstdint>
+std::uint32_t __cdecl sub_00401000(std::uint32_t a, std::uint32_t b);
+float __stdcall sub_00401100(float x, float y);
+void __thiscall sub_00401200(void* self);
+std::uint32_t __cdecl recovered_tail_jmp_direct_00401400(void* self, std::uint32_t self_va, std::uint32_t arg0, std::uint32_t arg1, const SynthOps* ops);
+""",
+                encoding="utf-8",
+            )
+            (p / "synth_sigs.cpp").write_text(
+                """
+#include "synth_sigs.hpp"
+
+std::uint32_t __cdecl sub_00401000(std::uint32_t a, std::uint32_t b) {
+    ops->invoke_callee(0x00401100u, 0u, 2u, a, b, 0u, 0u);
+    ops->invoke_callee(0x00900100u, 0u, 1u, a, 0u, 0u, 0u);
+    return a + b;
+}
+
+float __stdcall sub_00401100(float x, float y) {
+    return x + y;
+}
+
+void __thiscall sub_00401200(void* self) {
+    ops->invoke_callee(0x00900200u, self_va, 2u, 1u, 2u, 0u, 0u);
+}
+
+std::uint32_t __cdecl recovered_tail_jmp_direct_00401400(void* self, std::uint32_t self_va, std::uint32_t arg0, std::uint32_t arg1, const SynthOps* ops) {
+    return ops->invoke_callee(0x00900300u, self_va, 2u, arg0, arg1, 0u, 0u);
+}
+""",
+                encoding="utf-8",
+            )
+
+            db_path = root / "sigs.sqlite"
+            sigs_json = root / "callee_sigs.json"
+            order_json = root / "lifting_order.json"
+
+            # Build DB + export both JSON files via CLI
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = program_db.main(
+                    [
+                        "--build",
+                        "--profiles-dir",
+                        str(profiles_dir),
+                        "--out",
+                        str(db_path),
+                        "--export-callee-sigs",
+                        str(sigs_json),
+                        "--export-lifting-order",
+                        str(order_json),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            build_res = json.loads(buf.getvalue())
+            self.assertGreaterEqual(build_res["scc_count"], 8)
+            self.assertEqual(build_res["verified_callee_signatures"], 5)
+            self.assertEqual(build_res["propagated_callee_signatures"], 3)
+
+            # Verify win2win.callee-signatures.v1 JSON
+            sigs_doc = json.loads(sigs_json.read_text(encoding="utf-8"))
+            self.assertEqual(sigs_doc["schema"], "win2win.callee-signatures.v1")
+            sigs = sigs_doc["signatures"]
+
+            # __cdecl
+            s_cdecl = sigs["0x00401000"]
+            self.assertEqual(s_cdecl["calling_convention"], "__cdecl")
+            self.assertEqual(s_cdecl["stack_cleanup_bytes"], 0)
+            self.assertEqual(s_cdecl["param_count"], 2)
+            self.assertEqual(s_cdecl["return_reg"], "eax")
+            self.assertFalse(s_cdecl["uses_ecx"])
+            self.assertTrue(s_cdecl["verified"])
+
+            # __stdcall with ret 8 + float return -> st0
+            s_std = sigs["0x00401100"]
+            self.assertEqual(s_std["calling_convention"], "__stdcall")
+            self.assertEqual(s_std["stack_cleanup_bytes"], 8)
+            self.assertEqual(s_std["param_count"], 2)
+            self.assertEqual(s_std["return_reg"], "st0")
+            self.assertFalse(s_std["uses_ecx"])
+            self.assertTrue(s_std["verified"])
+
+            # __thiscall + void return
+            s_this = sigs["0x00401200"]
+            self.assertEqual(s_this["calling_convention"], "__thiscall")
+            self.assertEqual(s_this["stack_cleanup_bytes"], 0)
+            self.assertEqual(s_this["return_reg"], "void")
+            self.assertTrue(s_this["uses_ecx"])
+            self.assertTrue(s_this["verified"])
+
+            # Thunk 0x00401300 -> inherits exact __stdcall / ret 8 / float st0 signature from 0x00401100
+            s_thunk = sigs["0x00401300"]
+            self.assertEqual(s_thunk["calling_convention"], "__stdcall")
+            self.assertEqual(s_thunk["stack_cleanup_bytes"], 8)
+            self.assertEqual(s_thunk["param_count"], 2)
+            self.assertEqual(s_thunk["return_reg"], "st0")
+            self.assertFalse(s_thunk["uses_ecx"])
+
+            # Unrecovered 0x00900300 inherits from verified tail_jmp_direct thunk 0x00401400
+            s_prop_thunk = sigs["0x00900300"]
+            self.assertEqual(s_prop_thunk["calling_convention"], "__thiscall")
+            self.assertEqual(s_prop_thunk["stack_cleanup_bytes"], 8)
+            self.assertEqual(s_prop_thunk["param_count"], 2)
+            self.assertTrue(s_prop_thunk["uses_ecx"])
+            self.assertFalse(s_prop_thunk["verified"])
+
+            # Unrecovered 0x00900200 propagated from invoke_callee call site
+            s_prop_cs = sigs["0x00900200"]
+            self.assertEqual(s_prop_cs["calling_convention"], "__thiscall")
+            self.assertEqual(s_prop_cs["param_count"], 2)
+            self.assertTrue(s_prop_cs["uses_ecx"])
+            self.assertFalse(s_prop_cs["verified"])
+
+            # Verify win2win.lifting-order.v1 JSON
+            order_doc = json.loads(order_json.read_text(encoding="utf-8"))
+            self.assertEqual(order_doc["schema"], "win2win.lifting-order.v1")
+            self.assertEqual(order_doc["summary"]["unrecovered_nodes"], 3)
+            unrec_vas = [item["va"] for item in order_doc["unrecovered_order"]]
+            self.assertEqual(unrec_vas, ["0x00900100", "0x00900200", "0x00900300"])
+            # All 3 unrecovered leaves have topo_rank 0
+            for item in order_doc["unrecovered_order"]:
+                self.assertEqual(item["topo_rank"], 0)
+
+            # Also verify standalone --db --export-callee-sigs / --export-lifting-order CLI mode
+            sigs_json_2 = root / "callee_sigs_2.json"
+            order_json_2 = root / "lifting_order_2.json"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc2 = program_db.main(
+                    [
+                        "--db",
+                        str(db_path),
+                        "--export-callee-sigs",
+                        str(sigs_json_2),
+                        "--export-lifting-order",
+                        str(order_json_2),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(
+                json.loads(sigs_json_2.read_text(encoding="utf-8"))["total_signatures"],
+                sigs_doc["total_signatures"],
+            )
+            self.assertEqual(
+                json.loads(order_json_2.read_text(encoding="utf-8"))["summary"]["unrecovered_nodes"],
+                3,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

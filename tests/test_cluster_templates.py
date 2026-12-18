@@ -1,0 +1,216 @@
+"""CI-portable unit tests for tools/source-reconstruction/cluster_templates.py."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import struct
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS = ROOT / "tools" / "source-reconstruction"
+for p in (str(TOOLS), str(ROOT / "tests")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from cluster_templates import SCHEMA, cluster_pe_templates
+from reconstruction_contracts import make_pe
+
+
+def _rel32(from_va: int, insn_len: int, target_va: int) -> bytes:
+    return struct.pack("<i", target_va - (from_va + insn_len))
+
+
+def _make_vector_push_back(entry_va: int, stride: int, realloc_va: int) -> bytes:
+    """Emit a synthetic MSVC-style vector<T>::push_back(const T* val) __thiscall body.
+
+    Layout of vector<T> at [ecx]:
+      +0x00: begin
+      +0x04: end
+      +0x08: capacity_end
+
+    Instructions (9 insns, 1 internal branch + 1 external call):
+      mov eax, [ecx+4]          ; 8b 41 04
+      cmp eax, [ecx+8]          ; 3b 41 08
+      jae slow_path             ; 73 <disp8>
+      mov edx, [esp+4]          ; 8b 54 24 04
+      mov [eax], edx            ; 89 10
+      add eax, <stride>         ; 83 c0 <imm8>  (or 05 <imm32> if stride >= 128)
+      mov [ecx+4], eax          ; 89 41 04
+      ret 4                     ; c2 04 00
+    slow_path:
+      push dword ptr [esp+4]    ; ff 74 24 04
+      call <realloc_va>         ; e8 <rel32>
+      ret 4                     ; c2 04 00
+    """
+    fast_prefix = b"\x8b\x41\x04\x3b\x41\x08"
+    if stride < 128:
+        add_insn = struct.pack("<BBb", 0x83, 0xC0, stride)
+    else:
+        add_insn = struct.pack("<BI", 0x05, stride)
+    fast_body = b"\x8b\x54\x24\x04\x89\x10" + add_insn + b"\x89\x41\x04\xc2\x04\x00"
+    jae_insn = struct.pack("<BB", 0x73, len(fast_body))
+    slow_prefix = b"\xff\x74\x24\x04"
+    call_va = entry_va + len(fast_prefix) + len(jae_insn) + len(fast_body) + len(slow_prefix)
+    call_insn = b"\xe8" + _rel32(call_va, 5, realloc_va)
+    slow_ret = b"\xc2\x04\x00"
+    return fast_prefix + jae_insn + fast_body + slow_prefix + call_insn + slow_ret
+
+
+def _pad16(buf: bytearray) -> None:
+    while len(buf) % 16 != 0:
+        buf.append(0xCC)
+
+
+class TestClusterTemplates(unittest.TestCase):
+    def _build_synthetic_pe(self) -> tuple[bytes, dict[str, int]]:
+        text_va = 0x00401000
+        buf = bytearray()
+
+        # Place a caller stub at 0x00401000 that calls all 3 vector<T>::push_back
+        # instances plus a distinct function and 3 dummy realloc helpers so all
+        # functions are discovered via direct call rel32 (0xE8).
+        # Reserve 0x40 bytes for the caller table, fill after computing VAs.
+        buf.extend(b"\x90" * 0x40)
+
+        # 3 distinct realloc helpers (tiny 3-insn functions, below min_insns=6)
+        realloc_vas: list[int] = []
+        for tag in (1, 2, 3):
+            _pad16(buf)
+            realloc_vas.append(text_va + len(buf))
+            buf.extend(struct.pack("<BI", 0xB8, tag) + b"\xc2\x04\x00")
+
+        # 3 copies of vector<T>::push_back differing in stride (8, 12, 16) and realloc callee VA
+        push_back_vas: list[int] = []
+        for stride, realloc_va in zip((8, 12, 16), realloc_vas):
+            _pad16(buf)
+            va = text_va + len(buf)
+            push_back_vas.append(va)
+            buf.extend(_make_vector_push_back(va, stride, realloc_va))
+
+        # 1 distinct non-matching function (different opcode skeleton)
+        _pad16(buf)
+        other_va = text_va + len(buf)
+        buf.extend(
+            b"\x55\x8b\xec\x8b\x45\x08\x03\x45\x0c\x83\xc0\x01\x5d\xc3"
+        )
+
+        # Patch direct calls at 0x00401000
+        caller_code = bytearray()
+        cur = text_va
+        for target in (*push_back_vas, other_va):
+            caller_code.extend(b"\xe8" + _rel32(cur, 5, target))
+            cur += 5
+        caller_code.append(0xC3)
+        buf[0 : len(caller_code)] = caller_code
+
+        pe_bytes = make_pe(bytes(buf))
+        vas = {
+            "pb_8": push_back_vas[0],
+            "pb_12": push_back_vas[1],
+            "pb_16": push_back_vas[2],
+            "other": other_va,
+        }
+        return pe_bytes, vas
+
+    def test_three_vector_push_back_templates_cluster_into_one_hash(self) -> None:
+        pe_bytes, vas = self._build_synthetic_pe()
+        with TemporaryDirectory() as td:
+            pe_path = Path(td) / "synth.exe"
+            pe_path.write_bytes(pe_bytes)
+
+            report = cluster_pe_templates(
+                pe_path,
+                workers=1,
+                top=10,
+                min_insns=6,
+                norm_level="role",
+                scan_mode="calls",
+            )
+
+        self.assertEqual(report["schema"], SCHEMA)
+        self.assertEqual(report["unique_clusters_count"], 1)
+        self.assertEqual(report["clustered_functions_count"], 3)
+        self.assertEqual(len(report["top_clusters"]), 1)
+
+        cluster = report["top_clusters"][0]
+        self.assertEqual(cluster["instance_count"], 3)
+        self.assertEqual(cluster["insn_count"], 11)
+        self.assertEqual(
+            cluster["sample_vas"],
+            [f"0x{vas['pb_8']:08x}", f"0x{vas['pb_12']:08x}", f"0x{vas['pb_16']:08x}"],
+        )
+        # Verify internal branch shape & external call normalization appear in skeleton preview
+        preview = "\n".join(cluster["skeleton_preview"])
+        self.assertIn("rel_internal:+", preview)
+        self.assertIn("call rel_call", preview)
+        self.assertIn("add reg, imm", preview)
+
+    def test_large_stride_encoding_still_clusters_via_insn_index_branch_shape(self) -> None:
+        """Even when stride=256 changes `add eax, imm` from 3 bytes to 5 bytes,
+        instruction-index-relative `rel_internal:+N` keeps the skeleton identical."""
+        text_va = 0x00401000
+        buf = bytearray(b"\x90" * 0x40)
+        _pad16(buf)
+        realloc_va = text_va + len(buf)
+        buf.extend(b"\x33\xc0\xc2\x04\x00")
+
+        vas: list[int] = []
+        for stride in (8, 256):
+            _pad16(buf)
+            va = text_va + len(buf)
+            vas.append(va)
+            buf.extend(_make_vector_push_back(va, stride, realloc_va))
+
+        caller = bytearray()
+        cur = text_va
+        for target in vas:
+            caller.extend(b"\xe8" + _rel32(cur, 5, target))
+            cur += 5
+        caller.append(0xC3)
+        buf[0 : len(caller)] = caller
+
+        with TemporaryDirectory() as td:
+            pe_path = Path(td) / "synth_stride.exe"
+            pe_path.write_bytes(make_pe(bytes(buf)))
+            report = cluster_pe_templates(pe_path, workers=1, min_insns=6, scan_mode="calls")
+
+        self.assertEqual(report["unique_clusters_count"], 1)
+        cluster = report["top_clusters"][0]
+        self.assertEqual(cluster["instance_count"], 2)
+        self.assertLess(cluster["min_size"], cluster["max_size"])
+
+    def test_exclude_profiles_dir_filters_recovered_instances(self) -> None:
+        pe_bytes, vas = self._build_synthetic_pe()
+        with TemporaryDirectory() as td:
+            pe_path = Path(td) / "synth.exe"
+            pe_path.write_bytes(pe_bytes)
+            prof_dir = Path(td) / "profiles" / "already_recovered"
+            prof_dir.mkdir(parents=True)
+            (prof_dir / "profile.json").write_text(
+                json.dumps({
+                    "regions": {
+                        "pb_8": {"start": hex(vas["pb_8"]), "end": hex(vas["pb_8"] + 0x20)},
+                    }
+                }),
+                encoding="utf-8",
+            )
+
+            report = cluster_pe_templates(
+                pe_path,
+                exclude_profiles_dir=Path(td) / "profiles",
+                workers=1,
+                min_insns=6,
+                scan_mode="calls",
+            )
+
+        self.assertEqual(report["profiles_excluded"], 1)
+        self.assertEqual(report["excluded_count"], 1)
+        self.assertEqual(report["top_clusters"][0]["instance_count"], 2)
+        self.assertNotIn(f"0x{vas['pb_8']:08x}", report["top_clusters"][0]["sample_vas"])
+
+
+if __name__ == "__main__":
+    unittest.main()

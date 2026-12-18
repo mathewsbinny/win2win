@@ -449,6 +449,18 @@ def _va_in_merged_ranges(va: int, starts: list[int], ends: list[int]) -> bool:
     return idx >= 0 and va < ends[idx]
 
 
+def _range_overlaps_merged(lo: int, hi: int, starts: list[int], ends: list[int]) -> bool:
+    if not starts:
+        return False
+    idx = bisect.bisect_right(starts, lo) - 1
+    if idx >= 0 and ends[idx] > lo:
+        return True
+    nxt = idx + 1
+    if nxt < len(starts) and starts[nxt] < hi:
+        return True
+    return False
+
+
 def load_excluded_from_profiles_dir(profiles_dir: Path) -> tuple[set[int], list[tuple[int, int]]]:
     vas: set[int] = set()
     ranges: list[tuple[int, int]] = []
@@ -496,6 +508,9 @@ def load_excluded_vas_json(json_path: Path) -> set[int]:
                             vas.add(parse_int(fn["va"]))
             if "vas" in data and isinstance(data["vas"], list):
                 for v in data["vas"]:
+                    vas.add(parse_int(v))
+            if "quarantined_vas" in data and isinstance(data["quarantined_vas"], list):
+                for v in data["quarantined_vas"]:
                     vas.add(parse_int(v))
             return vas
     # Large file streaming mode (e.g., 412 MB wave28_census.json)
@@ -1020,7 +1035,7 @@ def build_cfg_function(
                         elif view.is_writable(addr):
                             func.global_vas.add(addr)
 
-            # Simple liveness in entry block for ecx/edx/eax
+            # Simple liveness in entry block for ecx/edx/eax/xmm (plus cross-block edx if unwritten in entry)
             if b_idx == 0:
                 r_reads, r_writes = _insn_gpr_rw(di)
                 for r in r_reads:
@@ -1028,10 +1043,39 @@ def build_cfg_function(
                         read_before_write.add(r)
                 for r in r_writes:
                     written_before_read.add(r)
+                # Detect live-in XMM registers (e.g. `movss [eax], xmm0` before any XMM write)
+                for oi, op in enumerate(di.operands):
+                    if op["type"] == X86_OP_REG and op["reg"] in XMM_MAP:
+                        xname = f"xmm{XMM_MAP[op['reg']]}"
+                        is_pure_dst = oi == 0 and mn in (
+                            "movss", "movsd", "movaps", "movups", "movapd", "movupd",
+                            "movdqa", "movdqu", "movd", "movq", "cvtsi2ss", "cvtsi2sd",
+                            "cvtss2sd", "cvtsd2ss",
+                        )
+                        is_zero_idiom = (
+                            mn in ("xorps", "xorpd", "pxor")
+                            and len(di.operands) == 2
+                            and di.operands[0]["type"] == X86_OP_REG
+                            and di.operands[1]["type"] == X86_OP_REG
+                            and di.operands[0]["reg"] == di.operands[1]["reg"]
+                        )
+                        if is_pure_dst or is_zero_idiom:
+                            written_before_read.add(xname)
+                        elif xname not in written_before_read:
+                            read_before_write.add(xname)
+            elif "edx" not in written_before_read and "edx" not in read_before_write:
+                r_reads, r_writes = _insn_gpr_rw(di)
+                if "edx" in r_reads:
+                    read_before_write.add("edx")
+                elif "edx" in r_writes:
+                    written_before_read.add("edx")
 
     # Reject if eax or xmm/x87 is live-in (non-standard calling convention)
     if "eax" in read_before_write:
         func.reject_reason = "live_in_eax"
+        return func
+    if any(r.startswith("xmm") for r in read_before_write):
+        func.reject_reason = "live_in_xmm"
         return func
 
     func.uses_ecx_in = "ecx" in read_before_write
@@ -1199,7 +1243,6 @@ struct CfgCpuState {{
     int fpu_top;
     std::uint16_t fpu_sw;
     std::uint16_t fpu_cw;
-    std::uint8_t frame[kFrameSize];
 }};
 
 [[maybe_unused]] inline void init_cpu_state(CfgCpuState& st, std::uint32_t ecx_val) {{
@@ -1227,10 +1270,6 @@ struct CfgCpuState {{
     st.fpu_top = 0;
     st.fpu_sw = 0u;
     st.fpu_cw = 0x027Fu;
-    volatile std::uint32_t* fp = reinterpret_cast<volatile std::uint32_t*>(st.frame);
-    for (std::size_t i = 0u; i < kFrameSize / 4u; ++i) {{
-        fp[i] = 0u;
-    }}
 }}
 
 [[maybe_unused]] inline bool parity8(std::uint8_t v) {{
@@ -1292,30 +1331,17 @@ struct CfgCpuState {{
 }}
 
 [[maybe_unused]] inline std::uint8_t mem_r8(CfgCpuState& st, const {ops_type}* ops, std::uint32_t addr) {{
-    if (addr >= kFrameBaseVa && addr < kFrameBaseVa + kFrameSize) {{
-        return st.frame[addr - kFrameBaseVa];
-    }}
+    (void)st;
     return ops->read_u8(addr);
 }}
 
 [[maybe_unused]] inline std::uint16_t mem_r16(CfgCpuState& st, const {ops_type}* ops, std::uint32_t addr) {{
-    if (addr >= kFrameBaseVa && addr <= kFrameBaseVa + kFrameSize - 2u) {{
-        std::uint32_t off = addr - kFrameBaseVa;
-        return static_cast<std::uint16_t>(
-            static_cast<std::uint16_t>(st.frame[off]) |
-            (static_cast<std::uint16_t>(st.frame[off + 1u]) << 8));
-    }}
+    (void)st;
     return ops->read_u16(addr);
 }}
 
 [[maybe_unused]] inline std::uint32_t mem_r32(CfgCpuState& st, const {ops_type}* ops, std::uint32_t addr) {{
-    if (addr >= kFrameBaseVa && addr <= kFrameBaseVa + kFrameSize - 4u) {{
-        std::uint32_t off = addr - kFrameBaseVa;
-        return static_cast<std::uint32_t>(st.frame[off]) |
-               (static_cast<std::uint32_t>(st.frame[off + 1u]) << 8) |
-               (static_cast<std::uint32_t>(st.frame[off + 2u]) << 16) |
-               (static_cast<std::uint32_t>(st.frame[off + 3u]) << 24);
-    }}
+    (void)st;
     return ops->read_u32(addr);
 }}
 
@@ -1326,32 +1352,17 @@ struct CfgCpuState {{
 }}
 
 [[maybe_unused]] inline void mem_w8(CfgCpuState& st, const {ops_type}* ops, std::uint32_t addr, std::uint8_t val) {{
-    if (addr >= kFrameBaseVa && addr < kFrameBaseVa + kFrameSize) {{
-        st.frame[addr - kFrameBaseVa] = val;
-        return;
-    }}
+    (void)st;
     ops->write_u8(addr, val);
 }}
 
 [[maybe_unused]] inline void mem_w16(CfgCpuState& st, const {ops_type}* ops, std::uint32_t addr, std::uint16_t val) {{
-    if (addr >= kFrameBaseVa && addr <= kFrameBaseVa + kFrameSize - 2u) {{
-        std::uint32_t off = addr - kFrameBaseVa;
-        st.frame[off] = static_cast<std::uint8_t>(val & 0xFFu);
-        st.frame[off + 1u] = static_cast<std::uint8_t>((val >> 8) & 0xFFu);
-        return;
-    }}
+    (void)st;
     ops->write_u16(addr, val);
 }}
 
 [[maybe_unused]] inline void mem_w32(CfgCpuState& st, const {ops_type}* ops, std::uint32_t addr, std::uint32_t val) {{
-    if (addr >= kFrameBaseVa && addr <= kFrameBaseVa + kFrameSize - 4u) {{
-        std::uint32_t off = addr - kFrameBaseVa;
-        st.frame[off] = static_cast<std::uint8_t>(val & 0xFFu);
-        st.frame[off + 1u] = static_cast<std::uint8_t>((val >> 8) & 0xFFu);
-        st.frame[off + 2u] = static_cast<std::uint8_t>((val >> 16) & 0xFFu);
-        st.frame[off + 3u] = static_cast<std::uint8_t>((val >> 24) & 0xFFu);
-        return;
-    }}
+    (void)st;
     ops->write_u32(addr, val);
 }}
 
@@ -2293,21 +2304,221 @@ def _lift_single_insn(
         return
 
 
-def lift_cfg_to_cpp(
+# ---------------------------------------------------------------------------
+# Lengauer-Tarjan Dominator Tree, Post-Dominators & Natural Loop Detection
+# ---------------------------------------------------------------------------
+
+
+def compute_dominators(entry: int, succs: dict[int, list[int]]) -> dict[int, int]:
+    """Compute immediate dominators via the Lengauer-Tarjan algorithm in O((V + E) log V).
+
+    Returns ``idom`` mapping each reachable node ``v`` to its immediate dominator
+    (with ``idom[entry] == entry``). Unreachable nodes are omitted.
+    """
+    # Step 1: Iterative DFS preorder numbering (1..n)
+    dfn: dict[int, int] = {}
+    vertex: list[int] = [0]  # 1-indexed
+    parent: list[int] = [0]
+    stack: list[tuple[int, int]] = [(entry, 0)]
+    while stack:
+        node, p_num = stack.pop()
+        if node in dfn:
+            continue
+        num = len(vertex)
+        dfn[node] = num
+        vertex.append(node)
+        parent.append(p_num)
+        # Push in reverse order so DFS visits successors in natural order
+        for s in reversed(succs.get(node, ())):
+            if s not in dfn:
+                stack.append((s, num))
+
+    n = len(vertex) - 1
+    if n == 0:
+        return {}
+    if n == 1:
+        return {entry: entry}
+
+    # Build predecessor lists on reachable DFS numbers (1..n)
+    pred: list[list[int]] = [[] for _ in range(n + 1)]
+    for u_num in range(1, n + 1):
+        u = vertex[u_num]
+        for v in succs.get(u, ()):
+            v_num = dfn.get(v)
+            if v_num is not None:
+                pred[v_num].append(u_num)
+
+    semi: list[int] = list(range(n + 1))
+    ancestor: list[int] = [0] * (n + 1)
+    label: list[int] = list(range(n + 1))
+    idom_num: list[int] = [0] * (n + 1)
+    bucket: list[list[int]] = [[] for _ in range(n + 1)]
+
+    def compress(v: int) -> None:
+        path: list[int] = []
+        cur = v
+        while ancestor[ancestor[cur]] != 0:
+            path.append(cur)
+            cur = ancestor[cur]
+        for node in reversed(path):
+            anc = ancestor[node]
+            if semi[label[anc]] < semi[label[node]]:
+                label[node] = label[anc]
+            ancestor[node] = ancestor[anc]
+
+    def eval_node(v: int) -> int:
+        if ancestor[v] == 0:
+            return v
+        compress(v)
+        return label[v]
+
+    # Steps 2 & 3: Compute semidominators and implicit immediate dominators
+    for w in range(n, 1, -1):
+        for v in pred[w]:
+            u = eval_node(v)
+            if semi[u] < semi[w]:
+                semi[w] = semi[u]
+        bucket[semi[w]].append(w)
+        p = parent[w]
+        ancestor[w] = p  # link(p, w)
+        while bucket[p]:
+            v = bucket[p].pop()
+            u = eval_node(v)
+            idom_num[v] = u if semi[u] < semi[v] else p
+
+    # Step 4: Explicitly define immediate dominators in preorder
+    for w in range(2, n + 1):
+        if idom_num[w] != semi[w]:
+            idom_num[w] = idom_num[idom_num[w]]
+    idom_num[1] = 1
+
+    return {vertex[i]: vertex[idom_num[i]] for i in range(1, n + 1)}
+
+
+def dominates(dom: int, node: int, idom: dict[int, int]) -> bool:
+    """Return True iff ``dom`` dominates ``node`` according to ``idom``."""
+    if dom not in idom or node not in idom:
+        return False
+    cur = node
+    while True:
+        if cur == dom:
+            return True
+        nxt = idom[cur]
+        if nxt == cur:
+            return False
+        cur = nxt
+
+
+def compute_post_dominators(
+    exits: list[int] | set[int],
+    succs: dict[int, list[int]],
+) -> dict[int, int | None]:
+    """Compute immediate post-dominators using Lengauer-Tarjan on the reversed CFG.
+
+    A synthetic virtual exit node is connected to all ``exits`` (or all sink
+    nodes if ``exits`` is empty). Returns ``ipdom`` mapping each reverse-reachable
+    node to its immediate post-dominator, or ``None`` if its immediate
+    post-dominator is the virtual exit (i.e. it is an exit or diverges to
+    distinct exits without a common merge block).
+    """
+    all_nodes: set[int] = set(succs.keys())
+    for sl in succs.values():
+        all_nodes.update(sl)
+    if not all_nodes:
+        return {}
+
+    exit_list = list(exits) if exits else [u for u in all_nodes if not succs.get(u)]
+    if not exit_list:
+        return {}
+
+    # Choose a virtual exit integer guaranteed not to collide with any node ID
+    virtual_exit = min(all_nodes) - 1
+    if virtual_exit >= 0:
+        virtual_exit = -1
+
+    rev_succs: dict[int, list[int]] = {n: [] for n in all_nodes}
+    rev_succs[virtual_exit] = list(dict.fromkeys(exit_list))
+    for u, sl in succs.items():
+        for v in sl:
+            rev_succs.setdefault(v, []).append(u)
+
+    rev_idom = compute_dominators(virtual_exit, rev_succs)
+    ipdom: dict[int, int | None] = {}
+    for node, pd in rev_idom.items():
+        if node == virtual_exit:
+            continue
+        ipdom[node] = None if pd == virtual_exit else pd
+    return ipdom
+
+
+def detect_natural_loops(
+    entry: int,
+    succs: dict[int, list[int]],
+    idom: dict[int, int],
+) -> dict[int, set[int]]:
+    """Detect all single-entry natural loops via dominator back-edges ``u -> h``.
+
+    For each back-edge ``(u, h)`` where ``h`` dominates ``u``, collects all nodes
+    that can reach ``u`` without passing through ``h``. Loops sharing the same
+    header ``h`` are merged. Returns ``{header: set_of_loop_nodes}``.
+    """
+    if entry not in idom:
+        return {}
+
+    # Build predecessor map on reachable nodes
+    preds: dict[int, list[int]] = {n: [] for n in idom}
+    for u in idom:
+        for v in succs.get(u, ()):
+            if v in idom:
+                preds[v].append(u)
+
+    loops: dict[int, set[int]] = {}
+    for u in idom:
+        for h in succs.get(u, ()):
+            if h in idom and dominates(h, u, idom):
+                body = loops.setdefault(h, {h})
+                if u not in body:
+                    body.add(u)
+                    work = [u]
+                    while work:
+                        m = work.pop()
+                        for p in preds.get(m, ()):
+                            if p not in body:
+                                body.add(p)
+                                work.append(p)
+    return loops
+
+
+def _cond_for_branch(di: DecodedInsn) -> tuple[str | None, str]:
+    """Return ``(pre_stmt_or_None, cond_expr)`` for a conditional branch instruction."""
+    mn = di.mnemonic
+    if mn in JCC_COND:
+        return None, JCC_COND[mn]
+    if mn == "jecxz":
+        return None, "(st.ecx == 0u)"
+    if mn == "loop":
+        return "--st.ecx;", "(st.ecx != 0u)"
+    if mn == "loope":
+        return "--st.ecx;", "(st.ecx != 0u && st.zf)"
+    if mn == "loopne":
+        return "--st.ecx;", "(st.ecx != 0u && !st.zf)"
+    raise ValueError(f"not a conditional branch: {mn}")
+
+
+def _negate_cond(cond: str) -> str:
+    if cond.startswith("!") and not cond.startswith("!="):
+        inner = cond[1:]
+        if inner.isidentifier() or inner.replace(".", "").isidentifier():
+            return inner
+    return f"!({cond})"
+
+
+def _emit_flat_cfg_body(
     func: CFGFunction,
-    fn_name: str,
-    ops_type: str,
     callee_stdcall_map: dict[int, int],
     iat_tramp_map: dict[int, tuple[int, int]],
-) -> tuple[str, str]:
-    """Lift a `CFGFunction` once (O(N) in basic blocks) to C++ declaration and definition."""
-    params = ["std::uint32_t this_va"]
-    for i in range(func.arg_count):
-        params.append(f"std::uint32_t arg{i}")
-    params.append(f"const {ops_type}* ops")
-    sig = f"std::uint32_t __cdecl {fn_name}({', '.join(params)})"
-
-    # First pass: collect body lines and track which block labels are actually jumped to
+) -> list[str]:
+    """Emit original flat basic-block C++ body (used when ``structured=False``)."""
     body_blocks: list[tuple[int, bool, list[str]]] = []
     used_labels: set[int] = set()
 
@@ -2329,6 +2540,435 @@ def lift_cfg_to_cpp(
                 _lift_single_insn(di, func, callee_stdcall_map, iat_tramp_map, used_labels, blines, "    ")
         body_blocks.append((b_va, bb.has_back_edge, blines))
 
+    out: list[str] = []
+    for b_va, _, blines in body_blocks:
+        if b_va in used_labels:
+            out.append(f"L_{b_va:08x}:")
+        out.extend(blines)
+    out.append("L_exit:")
+    out.append("    return st.eax;")
+    return out
+
+
+def _emit_structured_cfg_body(
+    func: CFGFunction,
+    callee_stdcall_map: dict[int, int],
+    iat_tramp_map: dict[int, tuple[int, int]],
+) -> list[str]:
+    """Emit structured C++20 (`if`/`else`, `while`, `switch`) via Lengauer-Tarjan analysis.
+
+    Guarantees O(V + E) single-emission of every basic block (no code duplication),
+    preserves exact `kStepBudgetMax` loop-guard semantics, and falls back to `goto L_...;`
+    only for irreducible edges or cross-region jumps.
+    """
+    succs: dict[int, list[int]] = {va: list(bb.succs) for va, bb in func.blocks.items()}
+    exits: list[int] = [va for va, bb in func.blocks.items() if not bb.succs]
+    idom = compute_dominators(func.va, succs)
+    ipdom = compute_post_dominators(exits, succs)
+    loops = detect_natural_loops(func.va, succs, idom)
+
+    # Precompute predecessor counts on reachable blocks for switch case inlining
+    pred_count: dict[int, int] = {va: 0 for va in idom}
+    for u in idom:
+        for v in succs.get(u, ()):
+            if v in pred_count:
+                pred_count[v] += 1
+
+    # Choose a primary exit target for each natural loop
+    loop_primary_exit: dict[int, int | None] = {}
+    for h, body in loops.items():
+        exit_counts: Counter[int] = Counter()
+        for b in body:
+            for s in succs.get(b, ()):
+                if s not in body:
+                    exit_counts[s] += 1
+        if not exit_counts:
+            loop_primary_exit[h] = None
+        else:
+            # Prefer ipdom[h] if it is an exit target; otherwise highest-frequency then lowest VA
+            pd = ipdom.get(h)
+            if pd is not None and pd in exit_counts:
+                loop_primary_exit[h] = pd
+            else:
+                loop_primary_exit[h] = sorted(exit_counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+
+    # Tokens: either str (C++ line) or tuple ("__LABEL__", va, ind)
+    tokens: list[str | tuple[str, int, str]] = []
+    emitted: set[int] = set()
+    used_labels: set[int] = set()
+
+    def _in_active_loop(va: int, loop_body: set[int] | None) -> bool:
+        return loop_body is None or va in loop_body
+
+    def _is_simple_return_block(va: int) -> bool:
+        bb = func.blocks.get(va)
+        return bb is not None and not bb.succs and va not in loops
+
+    def _emit_block_non_terminator(bb: BasicBlock, ind: str, skip_last: bool, is_loop_hdr: bool) -> None:
+        if bb.has_back_edge and not is_loop_hdr:
+            tokens.append(f"{ind}if (++st.step_budget > kStepBudgetMax) return st.eax;")
+        end_idx = len(bb.insns) - 1 if skip_last else len(bb.insns)
+        for di in bb.insns[:end_idx]:
+            tmp_lines: list[str] = []
+            _lift_single_insn(di, func, callee_stdcall_map, iat_tramp_map, used_labels, tmp_lines, ind)
+            for ln in tmp_lines:
+                if ln.strip() == "goto L_exit;":
+                    tokens.append(f"{ind}return st.eax;")
+                else:
+                    tokens.append(ln)
+
+    def _emit_edge(
+        target: int,
+        stop_va: int | None,
+        loop_header: int | None,
+        loop_body: set[int] | None,
+        loop_exit: int | None,
+        switch_break: int | None,
+        ind: str,
+    ) -> bool:
+        """Emit transfer to ``target``. Returns True iff control falls through to ``stop_va``."""
+        if target == stop_va:
+            return True
+        if switch_break is not None and target == switch_break:
+            tokens.append(f"{ind}break;")
+            return False
+        if loop_header is not None and target == loop_header:
+            tokens.append(f"{ind}continue;")
+            return False
+        if loop_exit is not None and target == loop_exit:
+            tokens.append(f"{ind}break;")
+            return False
+        if target not in emitted and _in_active_loop(target, loop_body):
+            return _emit_region(target, stop_va, loop_header, loop_body, loop_exit, switch_break, ind)
+        used_labels.add(target)
+        tokens.append(f"{ind}goto L_{target:08x};")
+        return False
+
+    def _emit_region(
+        start_va: int,
+        stop_va: int | None,
+        loop_header: int | None,
+        loop_body: set[int] | None,
+        loop_exit: int | None,
+        switch_break: int | None,
+        ind: str,
+    ) -> bool:
+        """Emit structured code from ``start_va`` up to ``stop_va``.
+
+        Returns True iff control can fall through to ``stop_va`` (the caller's continuation).
+        """
+        cur_va: int | None = start_va
+        while cur_va is not None:
+            if cur_va == stop_va:
+                return True
+            if switch_break is not None and cur_va == switch_break:
+                tokens.append(f"{ind}break;")
+                return False
+            if loop_header is not None and cur_va == loop_header:
+                tokens.append(f"{ind}continue;")
+                return False
+            if loop_exit is not None and cur_va == loop_exit:
+                tokens.append(f"{ind}break;")
+                return False
+            if cur_va in emitted or not _in_active_loop(cur_va, loop_body):
+                used_labels.add(cur_va)
+                tokens.append(f"{ind}goto L_{cur_va:08x};")
+                return False
+
+            # Natural loop header (not already the active loop)
+            if cur_va in loops and cur_va != loop_header:
+                h = cur_va
+                my_body = loops[h]
+                my_exit = loop_primary_exit[h]
+                tokens.append(("__LABEL__", h, ind))
+                tokens.append(f"{ind}while (++st.step_budget <= kStepBudgetMax) {{")
+                # Emit the loop body starting at header `h` (with `h` as active loop_header)
+                _emit_loop_header_block(h, my_body, my_exit, ind + "    ")
+                tokens.append(f"{ind}}}")
+                if my_exit is None:
+                    tokens.append(f"{ind}return st.eax;")
+                    return False
+                tokens.append(f"{ind}if (st.step_budget > kStepBudgetMax) return st.eax;")
+                cur_va = my_exit
+                continue
+
+            # Regular basic block
+            emitted.add(cur_va)
+            tokens.append(("__LABEL__", cur_va, ind))
+            nxt_va, falls = _emit_single_block(
+                cur_va,
+                stop_va=stop_va,
+                loop_header=loop_header,
+                loop_body=loop_body,
+                loop_exit=loop_exit,
+                switch_break=switch_break,
+                ind=ind,
+                is_loop_hdr=False,
+            )
+            if not falls:
+                return False
+            cur_va = nxt_va
+        return False
+
+    def _emit_loop_header_block(
+        h: int,
+        my_body: set[int],
+        my_exit: int | None,
+        ind: str,
+    ) -> None:
+        emitted.add(h)
+        nxt_va, falls = _emit_single_block(
+            h,
+            stop_va=h,
+            loop_header=h,
+            loop_body=my_body,
+            loop_exit=my_exit,
+            switch_break=None,
+            ind=ind,
+            is_loop_hdr=True,
+        )
+        if falls and nxt_va is not None and nxt_va != h:
+            _emit_region(nxt_va, stop_va=h, loop_header=h, loop_body=my_body, loop_exit=my_exit, switch_break=None, ind=ind)
+
+    def _emit_single_block(
+        b_va: int,
+        *,
+        stop_va: int | None,
+        loop_header: int | None,
+        loop_body: set[int] | None,
+        loop_exit: int | None,
+        switch_break: int | None,
+        ind: str,
+        is_loop_hdr: bool,
+    ) -> tuple[int | None, bool]:
+        """Emit one basic block ``b_va``.
+
+        Returns ``(next_va_or_None, continue_loop)``. If ``continue_loop`` is True and
+        ``next_va`` is None, control fell through to ``stop_va`` (so caller should return True).
+        """
+        bb = func.blocks[b_va]
+        last = bb.insns[-1]
+        mn = last.mnemonic
+
+        # 1. Switch jump table
+        if bb.switch_info is not None:
+            _emit_block_non_terminator(bb, ind, skip_last=True, is_loop_hdr=is_loop_hdr)
+            sw = bb.switch_info
+            merge = ipdom.get(b_va)
+            if merge == b_va or (merge is not None and not _in_active_loop(merge, loop_body)):
+                merge = None
+            has_merge = merge is not None and merge != stop_va and merge not in emitted
+            sw_stop = merge if has_merge else stop_va
+            # Group case indices by target VA (preserving order)
+            cases_by_tgt: dict[int, list[int]] = {}
+            for c_idx, tgt_va in sw.cases:
+                cases_by_tgt.setdefault(tgt_va, []).append(c_idx)
+            tokens.append(f"{ind}switch (st.{sw.index_reg}) {{")
+            for tgt_va, c_indices in cases_by_tgt.items():
+                for c_idx in c_indices[:-1]:
+                    tokens.append(f"{ind}    case {c_idx}u:")
+                last_c = c_indices[-1]
+                # Inline single-predecessor dominated case body if safe
+                can_inline = (
+                    tgt_va != sw_stop
+                    and tgt_va not in emitted
+                    and _in_active_loop(tgt_va, loop_body)
+                    and pred_count.get(tgt_va, 0) == 1
+                    and dominates(b_va, tgt_va, idom)
+                    and tgt_va != loop_header
+                    and tgt_va != loop_exit
+                )
+                if can_inline:
+                    tokens.append(f"{ind}    case {last_c}u: {{")
+                    # Inside switch, `break;` exits the switch (not any enclosing loop)
+                    case_falls = _emit_region(
+                        tgt_va,
+                        stop_va=sw_stop,
+                        loop_header=loop_header,
+                        loop_body=loop_body,
+                        loop_exit=None,
+                        switch_break=sw_stop,
+                        ind=ind + "        ",
+                    )
+                    if case_falls:
+                        tokens.append(f"{ind}        break;")
+                    tokens.append(f"{ind}    }}")
+                elif tgt_va == sw_stop and sw_stop is not None:
+                    tokens.append(f"{ind}    case {last_c}u: break;")
+                elif loop_header is not None and tgt_va == loop_header:
+                    tokens.append(f"{ind}    case {last_c}u: continue;")
+                else:
+                    used_labels.add(tgt_va)
+                    tokens.append(f"{ind}    case {last_c}u: goto L_{tgt_va:08x};")
+            tokens.append(f"{ind}    default: return st.eax;")
+            tokens.append(f"{ind}}}")
+            if has_merge:
+                return merge, True
+            return None, (sw_stop is not None and any(t == sw_stop for _, t in sw.cases))
+
+        # 2. Return / external tail-call
+        if not bb.succs:
+            _emit_block_non_terminator(bb, ind, skip_last=False, is_loop_hdr=is_loop_hdr)
+            return None, False
+
+        # 3. Unconditional internal jmp
+        if mn == "jmp":
+            _emit_block_non_terminator(bb, ind, skip_last=True, is_loop_hdr=is_loop_hdr)
+            tgt = bb.succs[0]
+            return tgt, True
+
+        # 4. Conditional branch (jcc / jecxz / loop*)
+        if mn in JCC_COND or mn in ("jecxz", "loop", "loope", "loopne"):
+            _emit_block_non_terminator(bb, ind, skip_last=True, is_loop_hdr=is_loop_hdr)
+            pre_stmt, cond = _cond_for_branch(last)
+            if pre_stmt is not None:
+                tokens.append(f"{ind}{pre_stmt}")
+            taken = u32(last.operands[0]["imm"])
+            fall = last.va + last.size
+
+            # Degenerate self-branch (taken == fall)
+            if taken == fall:
+                return taken, True
+
+            # Loop exit / continue fast paths (avoids deep nesting inside loops)
+            if loop_exit is not None and taken == loop_exit:
+                tokens.append(f"{ind}if ({cond}) break;")
+                return fall, True
+            if loop_exit is not None and fall == loop_exit:
+                tokens.append(f"{ind}if ({_negate_cond(cond)}) break;")
+                return taken, True
+            if loop_header is not None and taken == loop_header:
+                tokens.append(f"{ind}if ({cond}) continue;")
+                return fall, True
+            if loop_header is not None and fall == loop_header:
+                tokens.append(f"{ind}if ({_negate_cond(cond)}) continue;")
+                return taken, True
+
+            # Switch break fast paths
+            if switch_break is not None and taken == switch_break:
+                tokens.append(f"{ind}if ({cond}) break;")
+                return fall, True
+            if switch_break is not None and fall == switch_break:
+                tokens.append(f"{ind}if ({_negate_cond(cond)}) break;")
+                return taken, True
+
+            # Compute structured merge block via immediate post-dominator
+            merge = ipdom.get(b_va)
+            if merge == b_va or (merge is not None and not _in_active_loop(merge, loop_body)):
+                merge = None
+            if merge is not None and merge in emitted and merge != stop_va:
+                merge = None
+
+            arm_stop = merge if merge is not None else stop_va
+
+            # If-then (one arm IS arm_stop — check BEFORE early-return flattening so merge blocks stay shared!)
+            if taken == arm_stop:
+                tokens.append(f"{ind}if ({_negate_cond(cond)}) {{")
+                _emit_edge(fall, arm_stop, loop_header, loop_body, loop_exit, switch_break, ind + "    ")
+                tokens.append(f"{ind}}}")
+                if merge is not None and merge != stop_va:
+                    return merge, True
+                return stop_va, True
+
+            if fall == arm_stop:
+                tokens.append(f"{ind}if ({cond}) {{")
+                _emit_edge(taken, arm_stop, loop_header, loop_body, loop_exit, switch_break, ind + "    ")
+                tokens.append(f"{ind}}}")
+                if merge is not None and merge != stop_va:
+                    return merge, True
+                return stop_va, True
+
+            # Early-return flattening: if one arm is a leaf return block (not the merge block),
+            # emit `if (...) { ret }` and continue sequentially with the other arm
+            if _is_simple_return_block(taken) and taken not in emitted and taken != stop_va and not _is_simple_return_block(fall):
+                tokens.append(f"{ind}if ({cond}) {{")
+                _emit_edge(taken, stop_va, loop_header, loop_body, loop_exit, switch_break, ind + "    ")
+                tokens.append(f"{ind}}}")
+                return fall, True
+            if _is_simple_return_block(fall) and fall not in emitted and fall != stop_va and not _is_simple_return_block(taken):
+                tokens.append(f"{ind}if ({_negate_cond(cond)}) {{")
+                _emit_edge(fall, stop_va, loop_header, loop_body, loop_exit, switch_break, ind + "    ")
+                tokens.append(f"{ind}}}")
+                return taken, True
+
+            # Full if / else diamond or diverging branch
+            tokens.append(f"{ind}if ({cond}) {{")
+            t_falls = _emit_edge(taken, arm_stop, loop_header, loop_body, loop_exit, switch_break, ind + "    ")
+            tokens.append(f"{ind}}} else {{")
+            f_falls = _emit_edge(fall, arm_stop, loop_header, loop_body, loop_exit, switch_break, ind + "    ")
+            tokens.append(f"{ind}}}")
+            if merge is not None and merge != stop_va:
+                return merge, True
+            return (stop_va, True) if (t_falls or f_falls) else (None, False)
+
+        # 5. Direct fallthrough to next basic block
+        _emit_block_non_terminator(bb, ind, skip_last=False, is_loop_hdr=is_loop_hdr)
+        return bb.succs[0], True
+
+    # Emit main entry region
+    entry_falls = _emit_region(func.va, stop_va=None, loop_header=None, loop_body=None, loop_exit=None, switch_break=None, ind="    ")
+
+    # Emit any deferred blocks that were targeted by `goto` (e.g., irreducible or multi-exit targets)
+    deferred_falls = False
+    while True:
+        pending = [v for v in func.block_order if v not in emitted and v in used_labels]
+        if not pending:
+            break
+        for v in pending:
+            if v not in emitted:
+                if _emit_region(v, stop_va=None, loop_header=None, loop_body=None, loop_exit=None, switch_break=None, ind="    "):
+                    deferred_falls = True
+
+    # Materialize labels (only for `used_labels`, ensuring a valid statement follows any label before `}`)
+    out: list[str] = []
+    n_tok = len(tokens)
+    for idx, tok in enumerate(tokens):
+        if isinstance(tok, tuple):
+            _, va, lbl_ind = tok
+            if va in used_labels:
+                out.append(f"L_{va:08x}:")
+                # Check if next non-dropped token is `}` (illegal in C++20 without a statement)
+                next_real: str | None = None
+                for j in range(idx + 1, n_tok):
+                    nt = tokens[j]
+                    if isinstance(nt, tuple):
+                        if nt[1] in used_labels:
+                            next_real = f"L_{nt[1]:08x}:"
+                            break
+                    else:
+                        next_real = nt.strip()
+                        break
+                if next_real is None or next_real.startswith("}"):
+                    out.append(f"{lbl_ind}(void)0;")
+        else:
+            out.append(tok)
+
+    if entry_falls or deferred_falls or not out:
+        out.append("    return st.eax;")
+    return out
+
+
+def lift_cfg_to_cpp(
+    func: CFGFunction,
+    fn_name: str,
+    ops_type: str,
+    callee_stdcall_map: dict[int, int],
+    iat_tramp_map: dict[int, tuple[int, int]],
+    *,
+    structured: bool = True,
+) -> tuple[str, str]:
+    """Lift a `CFGFunction` once (O(N) in basic blocks) to C++ declaration and definition.
+
+    When ``structured=True`` (default), uses Lengauer-Tarjan dominator/post-dominator
+    trees and natural loop detection to emit clean structured ``if``/``else``, ``while``,
+    and ``switch`` control flow with safe ``goto`` fallback only for irreducible edges.
+    """
+    params = ["std::uint32_t this_va"]
+    for i in range(func.arg_count):
+        params.append(f"std::uint32_t arg{i}")
+    params.append(f"const {ops_type}* ops")
+    sig = f"std::uint32_t __cdecl {fn_name}({', '.join(params)})"
+
     lines: list[str] = [
         f"{sig} {{",
         "    CfgCpuState st;",
@@ -2337,15 +2977,15 @@ def lift_cfg_to_cpp(
     ]
     for i in range(func.arg_count):
         lines.append(f"    mem_w32(st, ops, kStackTopVa + {4 * (i + 1)}u, arg{i});")
+    for i in range(func.arg_count, MAX_FUNC_ARGS):
+        lines.append(f"    mem_w32(st, ops, kStackTopVa + {4 * (i + 1)}u, 0u);")
     lines.append("    (void)ops;")
 
-    for b_va, _, blines in body_blocks:
-        if b_va in used_labels:
-            lines.append(f"L_{b_va:08x}:")
-        lines.extend(blines)
+    if structured:
+        lines.extend(_emit_structured_cfg_body(func, callee_stdcall_map, iat_tramp_map))
+    else:
+        lines.extend(_emit_flat_cfg_body(func, callee_stdcall_map, iat_tramp_map))
 
-    lines.append("L_exit:")
-    lines.append("    return st.eax;")
     lines.append("}")
     return f"{sig};", "\n".join(lines)
 
@@ -2681,6 +3321,16 @@ def emit_cfg_profile(
         )
 
     all_entries = census_data.get("functions", [])
+    ex_vas: set[int] = set()
+    ex_ranges: list[tuple[int, int]] = []
+    if exclude_profiles_dir is not None:
+        p_vas, p_ranges = load_excluded_from_profiles_dir(exclude_profiles_dir)
+        ex_vas |= p_vas
+        ex_ranges.extend(p_ranges)
+    for jp in exclude_vas_json or ():
+        ex_vas |= load_excluded_vas_json(jp)
+    ex_starts, ex_ends = _merge_ranges(ex_ranges)
+
     md = Cs(CS_ARCH_X86, CS_MODE_32)
     md.detail = True
 
@@ -2698,10 +3348,14 @@ def emit_cfg_profile(
             entry = all_entries[idx]
             idx += 1
             va = parse_int(entry["va"])
-            if va in selected_vas or va in used_callees:
+            if va in selected_vas or va in used_callees or va in ex_vas:
+                continue
+            if _va_in_merged_ranges(va, ex_starts, ex_ends):
                 continue
             func = build_cfg_function(view, va, md)
             if not func.emittable:
+                continue
+            if _range_overlaps_merged(func.va, func.end_va, ex_starts, ex_ends):
                 continue
             # Ensure no overlap with already-selected regions or their callees
             if any(not (func.end_va <= lo or func.va >= hi) for lo, hi in selected_ranges):
@@ -2746,6 +3400,7 @@ def emit_cfg_profile(
             all_ic = sorted({i for f in selected_funcs for i in f.iat_callees})
             all_gl = sorted({g for f in selected_funcs for g in f.global_vas})
             rd_sl = _coalesce_rdata_slices(view, {r for f in selected_funcs for r in f.rdata_reads})
+            val_argc_map = _infer_callee_argc(selected_funcs, callee_stdcall_map)
             bad_idx: int | None = None
             for sc_idx in range(3):
                 emu = X86Emulator()
@@ -2765,7 +3420,15 @@ def emit_cfg_profile(
                 nt = TRAMP_BASE_VA
                 for i, cva in enumerate(all_dc):
                     emu.install(cva, _build_jmp_rel32(cva, nt))
-                    emu.install(nt, _build_callee_trampoline(cva, u32(0x51000011 + i * 0x137), callee_stdcall_map[cva]))
+                    emu.install(
+                        nt,
+                        _build_callee_trampoline(
+                            cva,
+                            u32(0x51000011 + i * 0x137),
+                            callee_stdcall_map[cva],
+                            val_argc_map.get(cva, 0),
+                        ),
+                    )
                     nt += TRAMP_STRIDE
                 for i, iva in enumerate(all_ic):
                     emu.write_u32(iva, nt)
@@ -2774,6 +3437,7 @@ def emit_cfg_profile(
                 for f_idx, f in enumerate(selected_funcs):
                     this_va = OBJ_MUT_BASE_VA + f_idx * OBJ_MUT_STRIDE + OBJ_MUT_THIS_OFFSET
                     try:
+                        emu.set_reg("eax", 0x13572468)
                         emu.call(
                             f.va,
                             STACK_TOP_VA,
@@ -3167,6 +3831,7 @@ def _emit_fixture_entry_cpp(
             f"    std::uint32_t call_log[{max(1, max_call_log_words + 16)}u];",
             f"    std::uint8_t obj_mut[{max(4, obj_mut_total_bytes)}u];",
             f"    std::uint8_t aux_mem[{AUX_MEM_SIZE}u];",
+            f"    std::uint8_t stack_frame[{STACK_FRAME_SIZE}u];",
             f"    std::uint32_t globals[{max(1, len(all_globals))}u];",
             "};",
             "",
@@ -3207,6 +3872,9 @@ def _emit_fixture_entry_cpp(
             "}",
             "",
             "std::uint8_t __cdecl cb_read_u8(std::uint32_t addr) {",
+            f"    if (addr >= {STACK_FRAME_BASE_VA:#010x}u && addr < {STACK_FRAME_BASE_VA + STACK_FRAME_SIZE:#010x}u) {{",
+            f"        return g_state.stack_frame[addr - {STACK_FRAME_BASE_VA:#010x}u];",
+            "    }",
             f"    if (addr >= {OBJ_MUT_BASE_VA:#010x}u && addr < {OBJ_MUT_BASE_VA + obj_mut_total_bytes:#010x}u) {{",
             f"        return g_state.obj_mut[addr - {OBJ_MUT_BASE_VA:#010x}u];",
             "    }",
@@ -3234,6 +3902,11 @@ def _emit_fixture_entry_cpp(
             "}",
             "",
             "std::uint32_t __cdecl cb_read_u32(std::uint32_t addr) {",
+            f"    if (addr >= {STACK_FRAME_BASE_VA:#010x}u && addr <= {STACK_FRAME_BASE_VA + STACK_FRAME_SIZE - 4:#010x}u) {{",
+            "        std::uint32_t v = 0u;",
+            f"        std::memcpy(&v, &g_state.stack_frame[addr - {STACK_FRAME_BASE_VA:#010x}u], 4u);",
+            "        return v;",
+            "    }",
             f"    if (addr >= {OBJ_MUT_BASE_VA:#010x}u && addr <= {OBJ_MUT_BASE_VA + obj_mut_total_bytes - 4:#010x}u) {{",
             "        std::uint32_t v = 0u;",
             f"        std::memcpy(&v, &g_state.obj_mut[addr - {OBJ_MUT_BASE_VA:#010x}u], 4u);",
@@ -3252,6 +3925,10 @@ def _emit_fixture_entry_cpp(
             "}",
             "",
             "void __cdecl cb_write_u8(std::uint32_t addr, std::uint8_t val) {",
+            f"    if (addr >= {STACK_FRAME_BASE_VA:#010x}u && addr < {STACK_FRAME_BASE_VA + STACK_FRAME_SIZE:#010x}u) {{",
+            f"        g_state.stack_frame[addr - {STACK_FRAME_BASE_VA:#010x}u] = val;",
+            "        return;",
+            "    }",
             f"    if (addr >= {OBJ_MUT_BASE_VA:#010x}u && addr < {OBJ_MUT_BASE_VA + obj_mut_total_bytes:#010x}u) {{",
             f"        g_state.obj_mut[addr - {OBJ_MUT_BASE_VA:#010x}u] = val;",
             "        return;",
@@ -3275,6 +3952,10 @@ def _emit_fixture_entry_cpp(
             "}",
             "",
             "void __cdecl cb_write_u32(std::uint32_t addr, std::uint32_t val) {",
+            f"    if (addr >= {STACK_FRAME_BASE_VA:#010x}u && addr <= {STACK_FRAME_BASE_VA + STACK_FRAME_SIZE - 4:#010x}u) {{",
+            f"        std::memcpy(&g_state.stack_frame[addr - {STACK_FRAME_BASE_VA:#010x}u], &val, 4u);",
+            "        return;",
+            "    }",
             f"    if (addr >= {OBJ_MUT_BASE_VA:#010x}u && addr <= {OBJ_MUT_BASE_VA + obj_mut_total_bytes - 4:#010x}u) {{",
             f"        std::memcpy(&g_state.obj_mut[addr - {OBJ_MUT_BASE_VA:#010x}u], &val, 4u);",
             "        return;",

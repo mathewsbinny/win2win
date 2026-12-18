@@ -15,6 +15,7 @@ import struct
 import sys
 
 import pefile
+from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_WRITE
 from unicorn.x86_const import UC_X86_REG_EAX, UC_X86_REG_EDX, UC_X86_REG_EIP, UC_X86_REG_ESP
 
 from compare_bytes import compare, link_symbols
@@ -278,6 +279,423 @@ def emulate_scenario(pe: pefile.PE, profile: dict, scenario: dict) -> list[int]:
     return scalars
 
 
+def _merge_hook_ranges(addresses: set[int], gap: int = 16) -> list[tuple[int, int]]:
+    """Merge sorted hook addresses within `gap` bytes into inclusive `(lo, hi)` ranges."""
+    if not addresses:
+        return []
+    ordered = sorted(addresses)
+    ranges: list[tuple[int, int]] = []
+    lo = hi = ordered[0]
+    for addr in ordered[1:]:
+        if addr - hi <= gap:
+            hi = addr
+        else:
+            ranges.append((lo, hi))
+            lo = hi = addr
+    ranges.append((lo, hi))
+    return ranges
+
+
+class UnicornSnapshotPool:
+    """Reusable Unicorn emulator with lazy 4KB dirty-page snapshotting and context restore.
+
+    Maps static PE code/rodata/data/buffer/stub regions ONCE for a profile, tracks
+    all writable 4KB pages modified during each scenario via `UC_HOOK_MEM_WRITE`
+    plus tracked Python-side writes, and restores ONLY dirty pages + clean CPU/SSE/FPU
+    context between scenarios for bit-exact parity with fresh-`Uc` emulation.
+    """
+
+    def __init__(self, pe: pefile.PE, profile: dict) -> None:
+        self.profile = profile
+        self.emu = X86Emulator()
+        self._initial_ctx = self.emu.uc.context_save()
+
+        base = pe.OPTIONAL_HEADER.ImageBase
+
+        # Collect all baseline (address, data) writes first so we can coalesce
+        # contiguous 4KB pages into minimal `mem_map` spans (avoids O(N^2) RAM-block
+        # overhead in Unicorn when a profile has hundreds of regions/stubs).
+        baseline_writes: list[tuple[int, bytes]] = []
+        pages_needed: set[int] = set()
+
+        def _stage(addr: int, data: bytes | bytearray) -> None:
+            raw = bytes(data)
+            if not raw:
+                return
+            baseline_writes.append((addr, raw))
+            s = addr & ~0xFFF
+            e = ((addr + len(raw) - 1) & ~0xFFF) + 4096
+            for p in range(s, e, 4096):
+                pages_needed.add(p)
+
+        for spec in profile.get("regions", {}).values():
+            start = parse_int(spec["start"])
+            end = parse_int(spec["end"])
+            _stage(start, read_code(pe, start, end - start, exact=True))
+
+        for spec in profile.get("data_regions", {}).values():
+            start = parse_int(spec["start"])
+            end = parse_int(spec["end"])
+            _stage(start, pe.get_data(start - base, end - start))
+
+        self.globals_map: dict[str, tuple[int, int, int]] = {}
+        for name, spec in profile.get("globals", {}).items():
+            va = parse_int(spec["va"])
+            width = int(spec.get("width", 4))
+            default_val = parse_int(spec.get("initial", 0))
+            _stage(va, (default_val & ((1 << (width * 8)) - 1)).to_bytes(width, "little"))
+            self.globals_map[name] = (va, width, default_val)
+
+        self.buffers_map: dict[str, tuple[int, int]] = {}
+        for name, spec in profile.get("buffers", {}).items():
+            va = parse_int(spec["va"])
+            size = parse_int(spec["size"])
+            fill = int(spec.get("fill", 0)) & 0xFF
+            _stage(va, bytes([fill]) * size)
+            self.buffers_map[name] = (va, size)
+
+        self.stub_names: list[str] = []
+        self.stub_actions: dict[int, tuple[str, dict]] = {}
+        next_stub = STUB_BASE
+        for name, spec in profile.get("stubs", {}).items():
+            stdcall = int(spec.get("stdcall_bytes", 0))
+            code_hex = spec.get("code_hex")
+            stub_bytes = (
+                bytes.fromhex(code_hex)
+                if code_hex
+                else (b"\xc3" if stdcall == 0 else struct.pack("<BH", 0xC2, stdcall))
+            )
+            if "address" in spec:
+                stub_va = parse_int(spec["address"])
+                _stage(stub_va, stub_bytes)
+            else:
+                iat_va = parse_int(profile["imports"][spec["import"]]["iat_va"])
+                stub_va = next_stub
+                next_stub += 16
+                _stage(stub_va, stub_bytes)
+                _stage(iat_va, struct.pack("<I", stub_va & 0xFFFFFFFF))
+            self.stub_names.append(name)
+            self.stub_actions[stub_va] = (name, spec)
+
+        stack_page = STACK_TOP & -4096
+        _stage(stack_page, bytes(4096))
+        for p in range((STACK_TOP - 256) & ~0xFFF, (((STACK_TOP + 255) & ~0xFFF) + 4096), 4096):
+            pages_needed.add(p)
+
+        # Map coalesced contiguous spans once
+        if pages_needed:
+            ordered_pages = sorted(pages_needed)
+            span_lo = ordered_pages[0]
+            span_hi = span_lo + 4096
+            for p in ordered_pages[1:]:
+                if p == span_hi:
+                    span_hi += 4096
+                else:
+                    self.emu.uc.mem_map(span_lo, span_hi - span_lo)
+                    span_lo = p
+                    span_hi = p + 4096
+            self.emu.uc.mem_map(span_lo, span_hi - span_lo)
+            self.emu._mapped.update(ordered_pages)
+
+        for addr, data in baseline_writes:
+            self.emu.uc.mem_write(addr, data)
+
+        self._baseline_mapped: frozenset[int] = frozenset(self.emu._mapped)
+        self._baseline_pages: dict[int, bytes] = {}
+        self._dirty_pages: set[int] = set()
+        self._ephemeral_pages: set[int] = set()
+
+        self.stats: dict[str, int] = {
+            "scenarios_run": 0,
+            "total_dirty_pages_restored": 0,
+            "total_ephemeral_pages_unmapped": 0,
+            "baseline_pages_cached": 0,
+        }
+
+        self._mem_write_hook = self.emu.uc.hook_add(UC_HOOK_MEM_WRITE, self._on_mem_write)
+
+    def _on_mem_write(self, uc, _access: int, address: int, size: int, _value: int, _user_data) -> None:
+        first_page = address & ~0xFFF
+        last_page = (address + (size if size > 0 else 1) - 1) & ~0xFFF
+        p = first_page
+        while p <= last_page:
+            if p not in self._dirty_pages:
+                if p in self._baseline_mapped and p not in self._baseline_pages:
+                    self._baseline_pages[p] = bytes(uc.mem_read(p, 4096))
+                self._dirty_pages.add(p)
+            p += 4096
+
+    def _ensure_mapped_tracked(self, address: int, size: int) -> None:
+        if size <= 0:
+            return
+        start = address & -4096
+        end = ((address + size - 1) & -4096) + 4096
+        for page in range(start, end, 4096):
+            if page not in self.emu._mapped:
+                self.emu.uc.mem_map(page, 4096)
+                self.emu._mapped.add(page)
+                self._ephemeral_pages.add(page)
+
+    def _mark_dirty_range(self, address: int, size: int) -> None:
+        if size <= 0:
+            return
+        first_page = address & ~0xFFF
+        last_page = (address + size - 1) & ~0xFFF
+        p = first_page
+        while p <= last_page:
+            if p in self._baseline_mapped:
+                if p not in self._baseline_pages:
+                    self._baseline_pages[p] = bytes(self.emu.uc.mem_read(p, 4096))
+                self._dirty_pages.add(p)
+            p += 4096
+
+    def _write_bytes(self, address: int, data: bytes) -> None:
+        raw = bytes(data)
+        self._ensure_mapped_tracked(address, len(raw))
+        self._mark_dirty_range(address, len(raw))
+        self.emu.uc.mem_write(address, raw)
+
+    def _write_u32(self, address: int, value: int) -> None:
+        self._write_bytes(address, struct.pack("<I", value & 0xFFFFFFFF))
+
+    def _write_int(self, address: int, value: int, width: int = 4) -> None:
+        self._write_bytes(address, (value & ((1 << (width * 8)) - 1)).to_bytes(width, "little"))
+
+    def _call(
+        self,
+        entry: int,
+        stack: int,
+        sentinel: int,
+        *,
+        args: tuple[int, ...] = (),
+        ecx: int | None = None,
+        count: int = 1024,
+        expected_cleanup: int = 4,
+    ) -> int:
+        self._ensure_mapped_tracked(stack - 256, 512)
+        self._write_u32(stack, sentinel)
+        for index, arg in enumerate(args):
+            self._write_u32(stack + 4 * (index + 1), arg)
+        self.emu.set_reg("esp", stack)
+        if ecx is not None:
+            self.emu.set_reg("ecx", ecx)
+        self.emu.uc.emu_start(entry, sentinel, count=count)
+        exit_pc = self.emu.reg("eip")
+        if exit_pc != sentinel or self.emu.reg("esp") != stack + expected_cleanup:
+            raise ValueError(
+                f"{entry:#x}: exited at {exit_pc:#x} with esp={self.emu.reg('esp'):#x} "
+                f"(expected {sentinel:#x}, esp={stack + expected_cleanup:#x})"
+            )
+        return self.emu.reg("eax")
+
+    def reset(self) -> None:
+        """Restore only dirty 4KB baseline pages, unmap ephemeral pages, and reset CPU state."""
+        uc = self.emu.uc
+        restored = 0
+        for page in self._dirty_pages:
+            baseline = self._baseline_pages.get(page)
+            if baseline is not None:
+                uc.mem_write(page, baseline)
+                restored += 1
+        unmapped = 0
+        for page in self._ephemeral_pages:
+            uc.mem_unmap(page, 4096)
+            self.emu._mapped.discard(page)
+            unmapped += 1
+        self._dirty_pages.clear()
+        self._ephemeral_pages.clear()
+        uc.context_restore(self._initial_ctx)
+        self.stats["total_dirty_pages_restored"] += restored
+        self.stats["total_ephemeral_pages_unmapped"] += unmapped
+        self.stats["baseline_pages_cached"] = len(self._baseline_pages)
+
+    def emulate_scenario(self, scenario: dict) -> list[int]:
+        profile = self.profile
+        emu = self.emu
+
+        # Apply scenario-specific global overrides
+        scenario_globals = scenario.get("globals", {})
+        for name, raw_val in scenario_globals.items():
+            va, width, default_val = self.globals_map[name]
+            val = parse_int(raw_val)
+            if val != default_val:
+                self._write_int(va, val, width)
+
+        for patch in scenario.get("memory_writes", ()):
+            va = parse_int(patch["va"])
+            width = int(patch.get("width", 4))
+            self._write_int(va, parse_int(patch["value"]), width)
+
+        trace: list[int] = []
+        pending_cleanups: list[int] = []
+        call_counts: dict[str, int] = {name: 0 for name in self.stub_names}
+        stub_actions = self.stub_actions
+
+        rdtsc_spec = scenario.get("rdtsc", profile.get("rdtsc"))
+        rdtsc_sites: set[int] = set()
+        rdtsc_values: list[int] = []
+        rdtsc_index = 0
+        if rdtsc_spec:
+            for site_raw in rdtsc_spec.get("sites", ()):
+                site = parse_int(site_raw)
+                require(emu.read_bytes(site, 2) == b"\x0f\x31", f"expected rdtsc at {site:#x}")
+                rdtsc_sites.add(site)
+            rdtsc_values = [parse_int(v) for v in rdtsc_spec.get("values", (0,))]
+
+        scenario_stubs = scenario.get("stubs", {})
+
+        def hook(machine, address, _size, _context):
+            nonlocal rdtsc_index
+            if address in rdtsc_sites:
+                val = rdtsc_values[rdtsc_index] if rdtsc_index < len(rdtsc_values) else rdtsc_values[-1]
+                rdtsc_index += 1
+                machine.reg_write(UC_X86_REG_EAX, val & 0xFFFFFFFF)
+                machine.reg_write(UC_X86_REG_EDX, (val >> 32) & 0xFFFFFFFF)
+                machine.reg_write(UC_X86_REG_EIP, address + 2)
+                return
+            entry = stub_actions.get(address)
+            if entry is None:
+                return
+            name, spec = entry
+            idx = call_counts[name]
+            call_counts[name] = idx + 1
+            args_base = machine.reg_read(UC_X86_REG_ESP) + 4
+            override = scenario_stubs.get(name, {})
+
+            if "event_id" in spec:
+                trace.append(parse_int(spec["event_id"]))
+            for arg_index in spec.get("trace_args", ()):
+                trace.append(emu.read_u32(args_base + 4 * int(arg_index)))
+
+            if "register_cleanup_arg" in spec:
+                cleanup_va = emu.read_u32(args_base + 4 * int(spec["register_cleanup_arg"]))
+                pending_cleanups.append(cleanup_va)
+
+            out_writes = override.get("out_u32", spec.get("out_u32"))
+            if out_writes is not None:
+                arg_idx = int(out_writes["arg_index"])
+                out_ptr = emu.read_u32(args_base + 4 * arg_idx)
+                values = out_writes["values"]
+                val = parse_int(values[idx] if idx < len(values) else values[-1])
+                self._write_u32(out_ptr, val)
+
+            out_writes64 = override.get("out_u64", spec.get("out_u64"))
+            if out_writes64 is not None:
+                arg_idx = int(out_writes64["arg_index"])
+                out_ptr = emu.read_u32(args_base + 4 * arg_idx)
+                values = out_writes64["values"]
+                val = parse_int(values[idx] if idx < len(values) else values[-1])
+                self._write_bytes(out_ptr, struct.pack("<Q", val & 0xFFFFFFFFFFFFFFFF))
+
+            out_bytes = override.get("out_bytes", spec.get("out_bytes"))
+            if out_bytes is not None:
+                arg_idx = int(out_bytes["arg_index"])
+                out_ptr = emu.read_u32(args_base + 4 * arg_idx)
+                blobs = out_bytes["values"]
+                blob_hex = blobs[idx] if idx < len(blobs) else blobs[-1]
+                self._write_bytes(out_ptr, bytes.fromhex(blob_hex))
+
+            if spec.get("preserve_eax"):
+                return
+            if "returns" in override:
+                seq = override["returns"]
+                ret_val = parse_int(seq[idx] if idx < len(seq) else seq[-1])
+            elif "return" in override:
+                ret_val = parse_int(override["return"])
+            elif "returns" in spec:
+                seq = spec["returns"]
+                ret_val = parse_int(seq[idx] if idx < len(seq) else seq[-1])
+            else:
+                ret_val = parse_int(spec.get("return", 0))
+            machine.reg_write(UC_X86_REG_EAX, ret_val & 0xFFFFFFFF)
+
+        hook_handles: list[int] = []
+        hook_addrs = rdtsc_sites | set(stub_actions.keys())
+        if hook_addrs:
+            merged = _merge_hook_ranges(hook_addrs, gap=16)
+            if len(merged) <= 64:
+                for lo, hi in merged:
+                    hook_handles.append(emu.uc.hook_add(UC_HOOK_CODE, hook, begin=lo, end=hi))
+            else:
+                hook_handles.append(emu.uc.hook_add(UC_HOOK_CODE, hook, begin=merged[0][0], end=merged[-1][1]))
+
+        try:
+            call_returns: list[int] = []
+            for call_spec in scenario.get("calls", profile.get("calls", ())):
+                entry = parse_int(call_spec["entry"])
+                args = tuple(parse_int(a) for a in call_spec.get("args", ()))
+                ecx = parse_int(call_spec["ecx"]) if "ecx" in call_spec else None
+                cleanup = int(call_spec.get("expected_cleanup", 4))
+                budget = int(call_spec.get("count", 4096))
+                ret = self._call(
+                    entry,
+                    STACK_TOP,
+                    RETURN_SENTINEL,
+                    args=args,
+                    ecx=ecx,
+                    count=budget,
+                    expected_cleanup=cleanup,
+                )
+                call_returns.append(ret)
+
+            if scenario.get("run_registered_cleanups", profile.get("run_registered_cleanups", False)):
+                for cleanup_va in reversed(pending_cleanups):
+                    self._call(
+                        cleanup_va,
+                        STACK_TOP,
+                        RETURN_SENTINEL,
+                        count=int(profile.get("cleanup_budget", 4096)),
+                        expected_cleanup=4,
+                    )
+
+            scalars: list[int] = []
+            for item in profile["extract"]:
+                kind = item["kind"]
+                if kind == "global":
+                    va, width, _ = self.globals_map[item["name"]]
+                    scalars.append(emu.read_u8(va) if width == 1 else emu.read_u32(va))
+                elif kind == "buffer_u32":
+                    va, _ = self.buffers_map[item["name"]]
+                    offset = parse_int(item.get("offset", 0))
+                    count = int(item.get("count", 1))
+                    vals = emu.read_u32(va + offset, count)
+                    scalars.extend((vals,) if count == 1 else vals)
+                elif kind == "call_count":
+                    scalars.append(call_counts[item["name"]])
+                elif kind == "call_return":
+                    scalars.append(call_returns[int(item["index"])])
+                elif kind == "cleanup_count":
+                    scalars.append(len(pending_cleanups))
+                elif kind == "trace_padded":
+                    max_len = int(item["max_len"])
+                    require(len(trace) <= max_len, f"trace length {len(trace)} exceeds max_len {max_len}")
+                    scalars.append(len(trace))
+                    scalars.extend(trace)
+                    scalars.extend([0] * (max_len - len(trace)))
+                else:
+                    raise ValueError(f"unsupported extract kind: {kind}")
+            self.stats["scenarios_run"] += 1
+            return scalars
+        finally:
+            for handle in hook_handles:
+                emu.uc.hook_del(handle)
+            self.reset()
+
+
+def emulate_profile(
+    pe: pefile.PE,
+    profile: dict,
+    *,
+    use_snapshot_pool: bool = True,
+) -> list[list[int]]:
+    """Emulate all scenarios in a profile, using `UnicornSnapshotPool` by default."""
+    scenarios = profile["scenarios"]
+    if not use_snapshot_pool:
+        return [emulate_scenario(pe, profile, sc) for sc in scenarios]
+    pool = UnicornSnapshotPool(pe, profile)
+    return [pool.emulate_scenario(sc) for sc in scenarios]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", required=True, type=Path)
@@ -286,6 +704,11 @@ def main() -> None:
     parser.add_argument("--graph", type=Path)
     parser.add_argument("--launches", type=int, default=10)
     parser.add_argument("--emulate-only", action="store_true")
+    parser.add_argument(
+        "--no-snapshot-pool",
+        action="store_true",
+        help="Disable Unicorn dirty-page snapshot pooling (fresh Uc per scenario)",
+    )
     args = parser.parse_args()
 
     profile_path = args.profile.resolve()
@@ -305,7 +728,11 @@ def main() -> None:
 
     with pefile.PE(data=original_image, fast_load=True) as original:
         region_bytes = verify_pe_bindings(original, profile, args.graph)
-        expected = [emulate_scenario(original, profile, sc) for sc in profile["scenarios"]]
+        expected = emulate_profile(
+            original,
+            profile,
+            use_snapshot_pool=not args.no_snapshot_pool,
+        )
 
     if args.emulate_only:
         report(

@@ -147,6 +147,10 @@ jobs:
         run: python -B tests/test_verify_profiles_parallel.py -v
       - name: Verify Stage S3 headless Ghidra giant-function batch bridge
         run: python -B tests/test_ghidra_batch_giant.py -v
+      - name: Verify Stage S3 opcode-skeleton template clustering
+        run: python -B tests/test_cluster_templates.py -v
+      - name: Verify Stage S3 Unicorn dirty-page snapshot pooling
+        run: python -B tests/test_run_profile_snapshot.py -v
       - name: Verify Stage S5 Phase 2 value-width and layout classifier
         run: python -B tests/test_classify_widths.py -v
       - name: Verify Stage S5 Clang x64 widening contracts
