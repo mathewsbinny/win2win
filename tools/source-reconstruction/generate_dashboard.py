@@ -105,7 +105,12 @@ def _eval_int_node(node: ast.AST) -> int | None:
     return None
 
 
-def _eval_iterable_node(node: ast.AST) -> list[Any] | None:
+def _eval_iterable_node(
+    node: ast.AST,
+    module_iterables: dict[str, list[Any]] | None = None,
+) -> list[Any] | None:
+    if isinstance(node, ast.Name) and module_iterables and node.id in module_iterables:
+        return list(module_iterables[node.id])
     if (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
@@ -125,6 +130,11 @@ def _eval_iterable_node(node: ast.AST) -> list[Any] | None:
         for elt in node.elts:
             if isinstance(elt, ast.Constant) and isinstance(elt.value, (int, str)):
                 items.append(elt.value)
+            elif isinstance(elt, ast.Starred):
+                sub = _eval_iterable_node(elt.value, module_iterables)
+                if sub is None:
+                    return None
+                items.extend(sub)
             else:
                 return None
         return items
@@ -184,6 +194,7 @@ def _collect_modules_from_comp(
     generators: list[ast.comprehension],
     env: dict[str, Any],
     modules: set[str],
+    module_iterables: dict[str, list[Any]] | None = None,
 ) -> None:
     if not generators:
         if isinstance(elt_node, ast.Dict):
@@ -194,20 +205,24 @@ def _collect_modules_from_comp(
     gen = generators[0]
     if not isinstance(gen.target, ast.Name):
         return
-    values = _eval_iterable_node(gen.iter)
+    values = _eval_iterable_node(gen.iter, module_iterables)
     if values is None:
         return
     var_name = gen.target.id
     for val in values:
         next_env = dict(env)
         next_env[var_name] = val
-        _collect_modules_from_comp(elt_node, generators[1:], next_env, modules)
+        _collect_modules_from_comp(elt_node, generators[1:], next_env, modules, module_iterables)
 
 
-def _collect_modules_from_sequence(node: ast.AST, modules: set[str]) -> None:
+def _collect_modules_from_sequence(
+    node: ast.AST,
+    modules: set[str],
+    module_iterables: dict[str, list[Any]] | None = None,
+) -> None:
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        _collect_modules_from_sequence(node.left, modules)
-        _collect_modules_from_sequence(node.right, modules)
+        _collect_modules_from_sequence(node.left, modules, module_iterables)
+        _collect_modules_from_sequence(node.right, modules, module_iterables)
         return
     if not isinstance(node, (ast.Tuple, ast.List)):
         return
@@ -219,16 +234,17 @@ def _collect_modules_from_sequence(node: ast.AST, modules: set[str]) -> None:
         elif isinstance(elt, ast.Starred) and isinstance(
             elt.value, (ast.GeneratorExp, ast.ListComp)
         ):
-            _collect_modules_from_comp(elt.value.elt, elt.value.generators, {}, modules)
+            _collect_modules_from_comp(
+                elt.value.elt, elt.value.generators, {}, modules, module_iterables
+            )
 
 
 def discover_native_x64_modules(verifier_path: Path | None = None) -> set[str]:
     """Extract the native x64 widened module names from verify_native_x64_profile.py.
 
-    Uses pure AST parsing (supporting both literal dict entries and starred
-    ``range(...)`` comprehensions with f-strings) so this helper has zero
-    external dependencies (does not require ``pefile`` or other optional
-    runtime libraries).
+    Uses pure AST parsing (supporting literal dict entries, starred
+    ``range(...)`` comprehensions with f-strings, and module-level tuple/list
+    iterable constants) so this helper has zero external dependencies.
     """
     path = verifier_path or DEFAULT_X64_VERIFIER
     if not path.exists():
@@ -238,6 +254,7 @@ def discover_native_x64_modules(verifier_path: Path | None = None) -> set[str]:
     except (OSError, SyntaxError):
         return set()
 
+    module_iterables: dict[str, list[Any]] = {}
     modules: set[str] = set()
     for node in tree.body:
         target_name: str | None = None
@@ -247,14 +264,18 @@ def discover_native_x64_modules(verifier_path: Path | None = None) -> set[str]:
             value_node = node.value
         elif isinstance(node, ast.Assign):
             for t in node.targets:
-                if isinstance(t, ast.Name) and t.id == "TARGET_MODULES":
+                if isinstance(t, ast.Name):
                     target_name = t.id
                     value_node = node.value
                     break
-        if target_name != "TARGET_MODULES" or value_node is None:
+        if target_name is None or value_node is None:
             continue
-        _collect_modules_from_sequence(value_node, modules)
-        break
+        if target_name == "TARGET_MODULES":
+            _collect_modules_from_sequence(value_node, modules, module_iterables)
+            break
+        evaluated = _eval_iterable_node(value_node, module_iterables)
+        if evaluated is not None:
+            module_iterables[target_name] = evaluated
     return modules
 
 

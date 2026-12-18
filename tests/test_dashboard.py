@@ -306,7 +306,7 @@ std::uint8_t __cdecl bulk_leaf_00601010(const void* self) {
 
     def test_discover_native_x64_modules(self) -> None:
         modules = generate_dashboard.discover_native_x64_modules()
-        self.assertGreaterEqual(len(modules), 188)
+        self.assertGreaterEqual(len(modules), 249)
         self.assertIn("thread_handle_table", modules)
         self.assertIn("frostbite_math_and_io", modules)
         self.assertIn("engine_bulk_leaves_6", modules)
@@ -315,6 +315,7 @@ std::uint8_t __cdecl bulk_leaf_00601010(const void* self) {
         self.assertIn("engine_bulk_cfg_31", modules)
         self.assertIn("engine_bulk_callgraph_0", modules)
         self.assertIn("engine_bulk_callgraph_84", modules)
+        self.assertIn("engine_ghidra_giant_1", modules)
 
     def test_discover_native_x64_modules_starred_comprehension(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -371,7 +372,7 @@ std::uint8_t __cdecl bulk_leaf_00601010(const void* self) {
             k = data["kpis"]
             self.assertGreater(k["total_profiles"], 0)
             self.assertGreater(k["total_verified_functions"], 0)
-            self.assertGreaterEqual(k["native_x64_modules"], 188)
+            self.assertGreaterEqual(k["native_x64_modules"], 189)
             self.assertEqual(
                 sum(s["count"] for s in data["states"]),
                 k["effective_total_functions"],
