@@ -655,6 +655,11 @@ def main() -> None:
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_17'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_18'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_19'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_cfg_simd_0'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_cfg_simd_1'}",
+        f"/I{RECON_ROOT / 'profiles' / 'frostbite_called_blockers_17'}",
+        f"/I{RECON_ROOT / 'profiles' / 'frostbite_called_blockers_18'}",
+        f"/I{RECON_ROOT / 'profiles' / 'frostbite_called_blockers_19'}",
         f"/I{RECON_ROOT / 'fixtures' / 'resource_object'}",
         HERE / "hybrid_detour.cpp",
         HERE / "bfbc2_hybrid_dll.cpp",
@@ -1094,6 +1099,20 @@ def main() -> None:
             )[1])(n)
             for n in range(20)
         ],
+        RECON_ROOT / "profiles" / "engine_bulk_cfg_simd_0" / "engine_bulk_cfg_simd_0.cpp",
+        RECON_ROOT / "profiles" / "engine_bulk_cfg_simd_1" / "engine_bulk_cfg_simd_1.cpp",
+        RECON_ROOT / "profiles" / "frostbite_called_blockers_17" / "frostbite_called_blockers_17.cpp",
+        RECON_ROOT / "profiles" / "frostbite_called_blockers_18" / "frostbite_called_blockers_18.cpp",
+        (lambda: (
+            (out / "w2w_wrap_frostbite_called_blockers_19.cpp").write_text(
+                "#define win2win_reset_stub_ret_buf win2win_reset_stub_ret_buf_cblk19\n"
+                "#define win2win_vtable_ptr_stub win2win_vtable_ptr_stub_cblk19\n"
+                "#define win2win_reset_pe_globals win2win_reset_pe_globals_cblk19\n"
+                f'#include "{(RECON_ROOT / "profiles" / "frostbite_called_blockers_19" / "frostbite_called_blockers_19.cpp").as_posix()}"\n',
+                encoding="utf-8",
+            ),
+            out / "w2w_wrap_frostbite_called_blockers_19.cpp",
+        )[1])(),
         RECON_ROOT / "fixtures" / "resource_object" / "resource_object.cpp",
         f"/Fe{dll_path}",
         "/link",

@@ -31,6 +31,8 @@ import time
 from typing import Sequence
 
 SRC_RECON_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SRC_RECON_DIR.parents[1]
+RUNTIME_INCLUDE_DIR = REPO_ROOT / "src" / "runtime"
 if str(SRC_RECON_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_RECON_DIR))
 
@@ -67,6 +69,7 @@ _TELEMETRY_LINE_RE = re.compile(
     r"state_checksum=0x(?P<state_checksum>[0-9A-Fa-f]+)"
     r"(?:\s+pe_image_bridge_loaded=(?P<pe_bridge_loaded>true|false)\s+"
     r"pe_image_sections_mapped=(?P<pe_sections_mapped>\d+))?"
+    r"(?:\s+boot_bridge=(?P<boot_bridge>[01]))?"
 )
 
 
@@ -1139,6 +1142,7 @@ def _emit_standalone_x64_main_cpp(
     probe_vas: Sequence[int],
     copied_headers: Sequence[str],
     image_bridge_pe_path: Path | None = None,
+    boot_bridge: bool = False,
 ) -> str:
     """Generate `standalone_x64_main.cpp` exercising Win64 runtime + widened linked C++ modules."""
     header_set = set(copied_headers)
@@ -1152,6 +1156,7 @@ def _emit_standalone_x64_main_cpp(
         "",
         '#include "win2win_linked_decls.hpp"',
         '#include "win2win_win64_runtime.hpp"',
+        *(('#include "win2win_boot_bridge.hpp"',) if boot_bridge else ()),
         "",
         "namespace {",
         "",
@@ -1214,28 +1219,68 @@ def _emit_standalone_x64_main_cpp(
             ]
         )
 
-    lines.extend(
-        [
-            "}  // namespace",
-            "",
-            "int main() {",
-            "    win2win::runtime::HighAddressArena high_arena{};",
-            "    if (!high_arena.allocate(65536u)) {",
-            '        std::fprintf(stderr, "WIN2WIN_STANDALONE_X64_ERR: MEM_TOP_DOWN VirtualAlloc failed\\n");',
-            "        return 2;",
-            "    }",
-            "    win2win::linked::g_x64_arena_base = static_cast<std::uint8_t*>(high_arena.base);",
-            "    win2win::linked::g_x64_arena_size = high_arena.size;",
-            "",
-            "    win2win::runtime::install_global_linked_fallbacks();",
-            "    if (!win2win::runtime::verify_win64_core_primitives(high_arena)) {",
-            '        std::fprintf(stderr, "WIN2WIN_STANDALONE_X64_ERR: Win64 core primitives or >4 GB arena check failed\\n");',
-            "        high_arena.release();",
-            "        return 2;",
-            "    }",
-            "",
-        ]
-    )
+    if boot_bridge:
+        lines.extend(
+            [
+                "}  // namespace",
+                "",
+                'extern "C" std::int32_t win2win_recovered_winmain(',
+                "    void* hinstance,",
+                "    void* hprev_instance,",
+                "    const char* cmd_line,",
+                "    std::int32_t cmd_show) {",
+                "    (void)hinstance;",
+                "    (void)hprev_instance;",
+                "    (void)cmd_line;",
+                "    (void)cmd_show;",
+                "    win2win::boot::BootContext* boot_ctx = win2win::boot::get_boot_context();",
+                "    if (boot_ctx == nullptr ||",
+                "        boot_ctx->pointer_size != 8u ||",
+                "        boot_ctx->arch_bits != 64u ||",
+                "        boot_ctx->pe_bridge.initialized == 0u ||",
+                "        boot_ctx->crash_diag.veh_installed == 0u) {",
+                "        return 4;",
+                "    }",
+                "    win2win::runtime::HighAddressArena high_arena{};",
+                "    if (!high_arena.allocate(65536u)) {",
+                '        std::fprintf(stderr, "WIN2WIN_STANDALONE_X64_ERR: MEM_TOP_DOWN VirtualAlloc failed\\n");',
+                "        return 2;",
+                "    }",
+                "    win2win::linked::g_x64_arena_base = static_cast<std::uint8_t*>(high_arena.base);",
+                "    win2win::linked::g_x64_arena_size = high_arena.size;",
+                "",
+                "    win2win::runtime::install_global_linked_fallbacks();",
+                "    if (!win2win::runtime::verify_win64_core_primitives(high_arena)) {",
+                '        std::fprintf(stderr, "WIN2WIN_STANDALONE_X64_ERR: Win64 core primitives or >4 GB arena check failed\\n");',
+                "        high_arena.release();",
+                "        return 2;",
+                "    }",
+                "",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "}  // namespace",
+                "",
+                "int main() {",
+                "    win2win::runtime::HighAddressArena high_arena{};",
+                "    if (!high_arena.allocate(65536u)) {",
+                '        std::fprintf(stderr, "WIN2WIN_STANDALONE_X64_ERR: MEM_TOP_DOWN VirtualAlloc failed\\n");',
+                "        return 2;",
+                "    }",
+                "    win2win::linked::g_x64_arena_base = static_cast<std::uint8_t*>(high_arena.base);",
+                "    win2win::linked::g_x64_arena_size = high_arena.size;",
+                "",
+                "    win2win::runtime::install_global_linked_fallbacks();",
+                "    if (!win2win::runtime::verify_win64_core_primitives(high_arena)) {",
+                '        std::fprintf(stderr, "WIN2WIN_STANDALONE_X64_ERR: Win64 core primitives or >4 GB arena check failed\\n");',
+                "        high_arena.release();",
+                "        return 2;",
+                "    }",
+                "",
+            ]
+        )
 
     if image_bridge_pe_path is not None:
         escaped_pe = _c_escape_str(str(image_bridge_pe_path.resolve()))
@@ -1373,34 +1418,68 @@ def _emit_standalone_x64_main_cpp(
             ]
         )
 
-    lines.extend(
-        [
-            "    const std::uint64_t direct_calls = win2win::linked::g_direct_calls_executed.load(std::memory_order_relaxed);",
-            "    const std::uint64_t iat_calls = win2win::linked::g_iat_bridged_calls_executed.load(std::memory_order_relaxed);",
-            "    const std::uint64_t ext_stubs = win2win::runtime::g_telemetry.external_stub_calls.load(std::memory_order_relaxed);",
-            "    const std::uint64_t win64_calls = win2win::runtime::g_telemetry.win64_api_calls.load(std::memory_order_relaxed);",
-            "    std::printf(",
-            '        "WIN2WIN_STANDALONE_X64_OK ptr_size=%zu above_4gb=%u modules=%u functions=%u probes=%u "',
-            '        "direct_calls_executed=%llu iat_bridged_calls_executed=%llu external_stub_calls_executed=%llu "',
-            '        "win64_api_calls=%llu state_checksum=0x%016llX "',
-            '        "pe_image_bridge_loaded=%s pe_image_sections_mapped=%zu\\n",',
-            "        sizeof(void*),",
-            "        above_4gb_flag,",
-            f"        {len(module_names)}u,",
-            f"        {total_functions}u,",
-            f"        {len(probe_vas)}u,",
-            "        static_cast<unsigned long long>(direct_calls),",
-            "        static_cast<unsigned long long>(iat_calls),",
-            "        static_cast<unsigned long long>(ext_stubs),",
-            "        static_cast<unsigned long long>(win64_calls),",
-            "        static_cast<unsigned long long>(state_checksum),",
-            '        pe_bridge_loaded ? "true" : "false",',
-            "        pe_sections_mapped);",
-            "    return 0;",
-            "}",
-            "",
-        ]
-    )
+    if boot_bridge:
+        lines.extend(
+            [
+                "    const std::uint64_t direct_calls = win2win::linked::g_direct_calls_executed.load(std::memory_order_relaxed);",
+                "    const std::uint64_t iat_calls = win2win::linked::g_iat_bridged_calls_executed.load(std::memory_order_relaxed);",
+                "    const std::uint64_t ext_stubs = win2win::runtime::g_telemetry.external_stub_calls.load(std::memory_order_relaxed);",
+                "    const std::uint64_t win64_calls = win2win::runtime::g_telemetry.win64_api_calls.load(std::memory_order_relaxed);",
+                "    char telemetry_line[768]{};",
+                "    std::snprintf(",
+                "        telemetry_line,",
+                "        sizeof(telemetry_line),",
+                '        "WIN2WIN_STANDALONE_X64_OK ptr_size=%zu above_4gb=%u modules=%u functions=%u probes=%u "',
+                '        "direct_calls_executed=%llu iat_bridged_calls_executed=%llu external_stub_calls_executed=%llu "',
+                '        "win64_api_calls=%llu state_checksum=0x%016llX "',
+                '        "pe_image_bridge_loaded=%s pe_image_sections_mapped=%zu boot_bridge=1",',
+                "        sizeof(void*),",
+                "        above_4gb_flag,",
+                f"        {len(module_names)}u,",
+                f"        {total_functions}u,",
+                f"        {len(probe_vas)}u,",
+                "        static_cast<unsigned long long>(direct_calls),",
+                "        static_cast<unsigned long long>(iat_calls),",
+                "        static_cast<unsigned long long>(ext_stubs),",
+                "        static_cast<unsigned long long>(win64_calls),",
+                "        static_cast<unsigned long long>(state_checksum),",
+                '        pe_bridge_loaded ? "true" : "false",',
+                "        pe_sections_mapped);",
+                "    win2win::boot::write_stdout_line(telemetry_line);",
+                "    return 0;",
+                "}",
+                "",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "    const std::uint64_t direct_calls = win2win::linked::g_direct_calls_executed.load(std::memory_order_relaxed);",
+                "    const std::uint64_t iat_calls = win2win::linked::g_iat_bridged_calls_executed.load(std::memory_order_relaxed);",
+                "    const std::uint64_t ext_stubs = win2win::runtime::g_telemetry.external_stub_calls.load(std::memory_order_relaxed);",
+                "    const std::uint64_t win64_calls = win2win::runtime::g_telemetry.win64_api_calls.load(std::memory_order_relaxed);",
+                "    std::printf(",
+                '        "WIN2WIN_STANDALONE_X64_OK ptr_size=%zu above_4gb=%u modules=%u functions=%u probes=%u "',
+                '        "direct_calls_executed=%llu iat_bridged_calls_executed=%llu external_stub_calls_executed=%llu "',
+                '        "win64_api_calls=%llu state_checksum=0x%016llX "',
+                '        "pe_image_bridge_loaded=%s pe_image_sections_mapped=%zu\\n",',
+                "        sizeof(void*),",
+                "        above_4gb_flag,",
+                f"        {len(module_names)}u,",
+                f"        {total_functions}u,",
+                f"        {len(probe_vas)}u,",
+                "        static_cast<unsigned long long>(direct_calls),",
+                "        static_cast<unsigned long long>(iat_calls),",
+                "        static_cast<unsigned long long>(ext_stubs),",
+                "        static_cast<unsigned long long>(win64_calls),",
+                "        static_cast<unsigned long long>(state_checksum),",
+                '        pe_bridge_loaded ? "true" : "false",',
+                "        pe_sections_mapped);",
+                "    return 0;",
+                "}",
+                "",
+            ]
+        )
     return "\n".join(lines)
 
 
@@ -1408,23 +1487,35 @@ def _emit_widened_cmake(
     exe_target: str,
     sources: Sequence[str],
     use_lto: bool = False,
+    boot_bridge: bool = False,
+    runtime_include_dir: Path | None = None,
 ) -> str:
     """Emit a self-contained native x64 C++20 `CMakeLists.txt` in `widened_src/`."""
     cmake_sources = "\n    ".join(sources)
     compile_opts = "/W4 /WX /wd4324 /O2 /EHsc /MP /bigobj /GL" if use_lto else "/W4 /WX /wd4324 /O2 /EHsc /MP /bigobj"
+    if boot_bridge:
+        compile_opts += " /D_CRT_SECURE_NO_WARNINGS"
     link_opts = "/MACHINE:X64 /HIGHENTROPYVA /DYNAMICBASE /Brepro /LTCG" if use_lto else "/MACHINE:X64 /HIGHENTROPYVA /DYNAMICBASE /Brepro"
+    if boot_bridge:
+        link_opts += " /SUBSYSTEM:WINDOWS"
+    include_dirs = ["${CMAKE_CURRENT_SOURCE_DIR}"]
+    if boot_bridge and runtime_include_dir is not None and runtime_include_dir.is_dir():
+        include_dirs.append(f'"{runtime_include_dir.as_posix()}"')
+    inc_str = " ".join(include_dirs)
+    libs_str = "kernel32 user32 winmm" if boot_bridge else "kernel32"
+    win32_kw = " WIN32" if boot_bridge else ""
     return (
         "cmake_minimum_required(VERSION 3.20)\n"
         f"project({exe_target} LANGUAGES CXX)\n\n"
-        f"add_executable({exe_target}\n"
+        f"add_executable({exe_target}{win32_kw}\n"
         f"    {cmake_sources}\n"
         ")\n"
-        f"target_include_directories({exe_target} PRIVATE ${{CMAKE_CURRENT_SOURCE_DIR}})\n"
+        f"target_include_directories({exe_target} PRIVATE {inc_str})\n"
         f"target_compile_features({exe_target} PRIVATE cxx_std_20)\n"
         "if(MSVC)\n"
         f"    target_compile_options({exe_target} PRIVATE {compile_opts})\n"
         f"    target_link_options({exe_target} PRIVATE {link_opts})\n"
-        f"    target_link_libraries({exe_target} PRIVATE kernel32)\n"
+        f"    target_link_libraries({exe_target} PRIVATE {libs_str})\n"
         "endif()\n"
     )
 
@@ -1542,6 +1633,8 @@ def _compile_standalone_msvc_x64(
     use_lld_link: bool = False,
     use_lto: bool = False,
     use_pch: bool = False,
+    boot_bridge: bool = False,
+    runtime_include_dir: Path | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], float, int, str]:
     """Compile and link all widened x64 `.cpp` TUs into a Win64 PE32+ `.exe` with MSVC `/W4 /WX`."""
     obj_dir = out_dir / "obj"
@@ -1552,6 +1645,7 @@ def _compile_standalone_msvc_x64(
     # Remove any stale batch response files from previous runs
     for old_rsp in out_dir.glob("msvc_x64_compile_batch_*.rsp"):
         old_rsp.unlink(missing_ok=True)
+    (out_dir / "msvc_x64_boot_bridge.rsp").unlink(missing_ok=True)
 
     common_flags = [
         "/nologo",
@@ -1566,6 +1660,10 @@ def _compile_standalone_msvc_x64(
         "/bigobj",
         f'/I"{widened_src_dir}"',
     ]
+    if boot_bridge:
+        common_flags.append("/D_CRT_SECURE_NO_WARNINGS")
+        if runtime_include_dir is not None and runtime_include_dir.is_dir():
+            common_flags.append(f'/I"{runtime_include_dir}"')
     if use_lto:
         common_flags.append("/GL")
 
@@ -1604,9 +1702,21 @@ def _compile_standalone_msvc_x64(
     obj_paths: list[Path] = []
     if pch_obj is not None:
         obj_paths.append(pch_obj)
+    boot_bridge_rsp: Path | None = None
     src_paths: list[Path] = []
     for src in sources:
         src_path = widened_src_dir / src
+        if boot_bridge and use_pch and src == "win2win_boot_bridge.cpp":
+            # Compile standalone boot bridge without /Yu /FI PCH injection
+            boot_bridge_rsp = out_dir / "msvc_x64_boot_bridge.rsp"
+            bb_lines = [
+                *common_flags,
+                f'/Fo"{obj_dir}\\\\"',
+                f'"{src_path}"',
+            ]
+            boot_bridge_rsp.write_text("\r\n".join(bb_lines) + "\r\n", encoding="utf-8")
+            obj_paths.append(obj_dir / f"{src_path.stem}.obj")
+            continue
         src_paths.append(src_path)
         all_compile_lines.append(f'"{src_path}"')
         obj_paths.append(obj_dir / f"{src_path.stem}.obj")
@@ -1635,12 +1745,15 @@ def _compile_standalone_msvc_x64(
         "/Brepro",
         "/OPT:NOREF",
     ]
+    if boot_bridge:
+        link_lines.append("/SUBSYSTEM:WINDOWS")
     if use_lto:
         link_lines.append("/LTCG")
     link_lines.extend(
         [
             f'/OUT:"{out_dir / exe_name}"',
             "kernel32.lib",
+            *(("user32.lib", "winmm.lib") if boot_bridge else ()),
         ]
     )
     for obj in obj_paths:
@@ -1659,6 +1772,10 @@ def _compile_standalone_msvc_x64(
 
     if pch_rsp is not None:
         bat_lines.append(f'cl.exe @"{pch_rsp}"')
+        bat_lines.append("if errorlevel 1 exit /b %errorlevel%")
+
+    if boot_bridge_rsp is not None:
+        bat_lines.append(f'cl.exe @"{boot_bridge_rsp}"')
         bat_lines.append("if errorlevel 1 exit /b %errorlevel%")
 
     if continue_on_compile_error and len(batch_rsps) > 1:
@@ -1714,16 +1831,18 @@ def _run_determinism_launches(
     exe_path: Path,
     launches: int,
     expect_pe_image_bridge: bool = False,
+    boot_bridge: bool = False,
 ) -> dict[str, object]:
     """Execute `exe_path` across `launches` fresh native Win64 processes and verify determinism."""
     outputs: list[str] = []
     checksums: list[str] = []
     exit_codes: list[int] = []
     parsed_telemetry: dict[str, object] | None = None
+    launch_cmd = [str(exe_path), "--headless"] if boot_bridge else [str(exe_path)]
 
     for i in range(launches):
         proc = subprocess.run(
-            [str(exe_path)],
+            launch_cmd,
             cwd=exe_path.parent,
             capture_output=True,
             text=True,
@@ -1754,10 +1873,15 @@ def _run_determinism_launches(
                 raise RuntimeError("MEM_TOP_DOWN VirtualAlloc did not allocate above 4 GB (>0x1'0000'0000)")
             pe_bridge_loaded = m.group("pe_bridge_loaded") == "true"
             pe_sections_mapped = int(m.group("pe_sections_mapped") or 0)
+            boot_bridge_active = m.group("boot_bridge") == "1"
             if expect_pe_image_bridge and (not pe_bridge_loaded or pe_sections_mapped <= 0):
                 raise RuntimeError(
                     f"Launch {i + 1}/{launches} expected pe_image_bridge_loaded=true and >0 mapped sections, "
                     f"got loaded={pe_bridge_loaded}, sections={pe_sections_mapped}:\n{proc.stdout}"
+                )
+            if boot_bridge and not boot_bridge_active:
+                raise RuntimeError(
+                    f"Launch {i + 1}/{launches} expected boot_bridge=1 in telemetry:\n{proc.stdout}"
                 )
             parsed_telemetry = {
                 "ptr_size": ptr_size,
@@ -1772,6 +1896,7 @@ def _run_determinism_launches(
                 "state_checksum": f"0x{m.group('state_checksum').upper()}",
                 "pe_image_bridge_loaded": pe_bridge_loaded,
                 "pe_image_sections_mapped": pe_sections_mapped,
+                "boot_bridge": boot_bridge_active,
             }
 
     unique_checksums = sorted(set(checksums))
@@ -1819,6 +1944,7 @@ def build_standalone_x64(
     rewrite_direct_calls: bool = True,
     use_lto: bool = False,
     use_pch: bool = False,
+    boot_bridge: bool = False,
 ) -> dict[str, object]:
     """Direct-link & widen modules via `widen_x64.py`, compile native AMD64 PE32+, and verify."""
     if not exe_name.lower().endswith(".exe"):
@@ -1853,6 +1979,7 @@ def build_standalone_x64(
     compile_sec = 0.0
     compile_batches = 0
     linker_used = "link.exe"
+    boot_bridge_manifest: dict[str, object] | None = None
 
     for attempt in range(max_attempts):
         if not dirs:
@@ -1973,6 +2100,16 @@ def build_standalone_x64(
             newline="\n",
         )
 
+        if boot_bridge:
+            import standalone_boot_bridge as sbb  # noqa: E402
+
+            boot_bridge_manifest = sbb.emit_boot_bridge(
+                emit_dir=widened_src_dir,
+                arch="x64",
+                entry_symbol="win2win_recovered_winmain",
+                headless=True,
+            )
+
         main_cpp_path = widened_src_dir / "standalone_x64_main.cpp"
         main_cpp_path.write_text(
             _emit_standalone_x64_main_cpp(
@@ -1981,15 +2118,24 @@ def build_standalone_x64(
                 probe_vas=probe_vas,
                 copied_headers=copied_headers,
                 image_bridge_pe_path=resolved_bridge_pe,
+                boot_bridge=boot_bridge,
             ),
             encoding="utf-8",
             newline="\n",
         )
 
         all_sources = [*rewritten_cpps, "standalone_x64_main.cpp"]
+        if boot_bridge:
+            all_sources.append("win2win_boot_bridge.cpp")
         cmake_target = re.sub(r"[^A-Za-z0-9_]", "_", Path(exe_name).stem) or "win2win_standalone_x64"
         (widened_src_dir / "CMakeLists.txt").write_text(
-            _emit_widened_cmake(cmake_target, all_sources, use_lto=use_lto),
+            _emit_widened_cmake(
+                cmake_target,
+                all_sources,
+                use_lto=use_lto,
+                boot_bridge=boot_bridge,
+                runtime_include_dir=RUNTIME_INCLUDE_DIR if boot_bridge else None,
+            ),
             encoding="utf-8",
             newline="\n",
         )
@@ -2005,6 +2151,8 @@ def build_standalone_x64(
             use_lld_link=use_lld_link,
             use_lto=use_lto,
             use_pch=use_pch,
+            boot_bridge=boot_bridge,
+            runtime_include_dir=RUNTIME_INCLUDE_DIR if boot_bridge else None,
         )
         if build_proc.returncode == 0:
             break
@@ -2051,6 +2199,7 @@ def build_standalone_x64(
         exe_path,
         launches=launches,
         expect_pe_image_bridge=(resolved_bridge_pe is not None),
+        boot_bridge=boot_bridge,
     )
     tel_dict = launch_info.get("telemetry", {})
     bridge_loaded_flag = bool(
@@ -2083,6 +2232,9 @@ def build_standalone_x64(
         "rewrite_direct_calls": rewrite_direct_calls,
         "lto": use_lto,
         "use_pch": use_pch,
+        "boot_bridge": boot_bridge,
+        "boot_bridge_manifest": boot_bridge_manifest,
+        "runtime_include_dir": str(RUNTIME_INCLUDE_DIR) if (boot_bridge and RUNTIME_INCLUDE_DIR.is_dir()) else None,
         "iat_pe": str(iat_pe) if iat_pe is not None else None,
         "image_bridge_pe": str(resolved_bridge_pe) if resolved_bridge_pe is not None else None,
         "pe_image_bridge_loaded": bridge_loaded_flag,
@@ -2099,6 +2251,7 @@ def build_standalone_x64(
             "/bigobj",
             *(["/GL", "/LTCG"] if use_lto else []),
             *(["/Yc", "/Yu"] if use_pch else []),
+            *(["/SUBSYSTEM:WINDOWS"] if boot_bridge else []),
             "/MACHINE:X64",
             "/HIGHENTROPYVA",
             "/DYNAMICBASE",
@@ -2235,6 +2388,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Precompile win2win_linked_decls.hpp once via /Yc and reuse via /Yu across all module TUs.",
     )
     parser.add_argument(
+        "--boot-bridge",
+        action="store_true",
+        default=False,
+        help=(
+            "Emit Wave 49B standalone_boot_bridge (win2win_boot_bridge.hpp/.cpp, headless-safe) "
+            "and link it into the standalone AMD64 PE32+ executable with /SUBSYSTEM:WINDOWS "
+            "and src/runtime/ include path."
+        ),
+    )
+    parser.add_argument(
         "--json-out",
         type=Path,
         help="Optional additional path to write win2win.standalone-x64-build.v1 JSON.",
@@ -2299,6 +2462,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         rewrite_direct_calls=args.rewrite_direct_calls,
         use_lto=args.lto,
         use_pch=args.use_pch,
+        boot_bridge=args.boot_bridge,
     )
     payload = json.dumps(report, indent=2)
     if args.json_out:

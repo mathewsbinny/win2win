@@ -140,9 +140,27 @@ COMMANDS: tuple[tuple[str, str | None, str], ...] = (
         "tools/source-reconstruction/pe_image_bridge.py",
         "Generate clean-room PE32 .rdata/.data/.bss image-section and CRT initializer boot bridge",
     ),
+    (
+        "inspect-exports",
+        "tools/source-reconstruction/native_inspector.py",
+        "Inspect PE32/PE32+ exports, imports, and x86 ret-N calling conventions",
+    ),
+    (
+        "inspect-func",
+        "tools/source-reconstruction/native_inspector.py",
+        "Deep-dive disassemble a function VA with strings, recovery status, and Ghidra cache",
+    ),
+    (
+        "trace-chain",
+        "tools/source-reconstruction/native_inspector.py",
+        "Walk call-graph chains from a start VA tagging RECOVERED, IAT, and UNRECOVERED_BLOCKER",
+    ),
 )
 
 DEMO_SCRIPT_REL = "demo/quickstart_demo.py"
+SUBCOMMAND_DELEGATED: frozenset[str] = frozenset(
+    {"inspect-exports", "inspect-func", "trace-chain"}
+)
 DELEGATED_SCRIPTS: dict[str, str] = {
     name: rel for name, rel, _desc in COMMANDS if rel is not None
 }
@@ -469,6 +487,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_status(rest)
     if cmd == "convert":
         return _cmd_convert(rest)
+    if cmd in SUBCOMMAND_DELEGATED:
+        return _delegate_script(DELEGATED_SCRIPTS[cmd], [cmd, *rest])
     if cmd in DELEGATED_SCRIPTS:
         return _delegate_script(DELEGATED_SCRIPTS[cmd], rest)
 

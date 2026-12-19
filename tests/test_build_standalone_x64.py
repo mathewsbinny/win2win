@@ -896,6 +896,99 @@ std::int32_t __cdecl bad_narrow_00409000(void* p) {
             decls_txt = (Path(rep["widened_src_dir"]) / "win2win_linked_decls.hpp").read_text(encoding="utf-8")
             self.assertIn("w2w_data_fnptr_00404000(", decls_txt)
 
+    def test_boot_bridge_flag_emits_compiles_links_and_launches_x64(self) -> None:
+        """Wave 50B regression test: --boot-bridge wires standalone_boot_bridge + src/runtime/
+        into build_standalone_x64.py with 0 /W4 /WX warnings and clean headless AMD64 launches.
+        """
+        parser = bs64._build_arg_parser()
+        default_args = parser.parse_args(["--out-dir", "out"])
+        self.assertFalse(default_args.boot_bridge)
+        bb_args = parser.parse_args(["--out-dir", "out", "--boot-bridge"])
+        self.assertTrue(bb_args.boot_bridge)
+
+        if bs64.find_vcvars64() is None and shutil.which("cl.exe") is None:
+            raise unittest.SkipTest("MSVC x64 toolchain (vcvars64.bat / cl.exe) not available")
+
+        with tempfile.TemporaryDirectory(prefix="win2win_boot_bridge_x64_") as tmp:
+            tmp_path = Path(tmp)
+            mod_a, mod_b, mod_c = _create_synthetic_3mod_profiles(tmp_path / "profiles")
+            out_dir = tmp_path / "out_boot_bridge_x64"
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(BUILDER_SCRIPT),
+                    "--profiles",
+                    str(mod_a),
+                    str(mod_b),
+                    str(mod_c),
+                    "--out-dir",
+                    str(out_dir),
+                    "--exe-name",
+                    "synth_boot_bridge_x64.exe",
+                    "--launches",
+                    "3",
+                    "--entry-va",
+                    "0x00401000",
+                    "--boot-bridge",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"build_standalone_x64.py --boot-bridge failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["schema"], "win2win.standalone-x64-build.v1")
+            self.assertTrue(report["boot_bridge"])
+            self.assertIsNotNone(report["boot_bridge_manifest"])
+            self.assertEqual(report["boot_bridge_manifest"]["arch"], "x64")
+            self.assertTrue(report["boot_bridge_manifest"]["default_headless"])
+            self.assertEqual(report["compiler_warnings"], 0)
+            self.assertIn("/SUBSYSTEM:WINDOWS", report["compiler_flags"])
+            self.assertIsNotNone(report["runtime_include_dir"])
+            self.assertTrue(Path(report["runtime_include_dir"]).is_dir())
+
+            # Verify boot bridge files & src/runtime include path wiring
+            widened_dir = Path(report["widened_src_dir"])
+            self.assertTrue((widened_dir / "win2win_boot_bridge.hpp").is_file())
+            self.assertTrue((widened_dir / "win2win_boot_bridge.cpp").is_file())
+            self.assertTrue((widened_dir / "win2win_boot_bridge_manifest.json").is_file())
+
+            compile_rsp = (out_dir / "msvc_x64_compile.rsp").read_text(encoding="utf-8")
+            link_rsp = (out_dir / "msvc_x64_link.rsp").read_text(encoding="utf-8")
+            cmake_txt = (widened_dir / "CMakeLists.txt").read_text(encoding="utf-8")
+            self.assertIn(str(REPO_ROOT / "src" / "runtime"), compile_rsp)
+            self.assertIn("win2win_boot_bridge.cpp", compile_rsp)
+            self.assertIn("/SUBSYSTEM:WINDOWS", link_rsp)
+            self.assertIn("user32.lib", link_rsp)
+            self.assertIn("winmm.lib", link_rsp)
+            self.assertIn("win2win_boot_bridge.cpp", cmake_txt)
+            self.assertIn("user32", cmake_txt)
+            self.assertIn("winmm", cmake_txt)
+
+            # Verify PE32+ headers & 3/3 deterministic headless Win64 launches
+            pe64 = report["pe32_plus"]
+            self.assertTrue(pe64["valid_pe32_plus_x64"])
+            self.assertEqual(pe64["machine"], "0x8664")
+            self.assertEqual(pe64["magic"], "0x20b")
+            self.assertTrue(pe64["high_entropy_va"])
+
+            ver = report["verification"]
+            self.assertEqual(ver["launches_passed"], 3)
+            self.assertTrue(ver["deterministic"])
+            tel = ver["telemetry"]
+            self.assertEqual(tel["ptr_size"], 8)
+            self.assertTrue(tel["above_4gb_verified"])
+            self.assertTrue(tel["boot_bridge"])
+            self.assertEqual(tel["direct_calls_executed"], 5)
+            self.assertEqual(tel["external_stub_calls_executed"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

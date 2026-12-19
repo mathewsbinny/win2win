@@ -63,8 +63,11 @@ class TestWin2WinCLI(unittest.TestCase):
             "build-x64",
             "x86-vs-x64",
             "image-bridge",
+            "inspect-exports",
+            "inspect-func",
+            "trace-chain",
         ]
-        self.assertEqual(len(win2win.COMMANDS), 22)
+        self.assertEqual(len(win2win.COMMANDS), 25)
         for cmd in expected_commands:
             self.assertIn(cmd, out, msg=f"Missing subcommand '{cmd}' in --help")
 
@@ -240,6 +243,16 @@ class TestWin2WinCLI(unittest.TestCase):
         for cmd, rel_path in expected.items():
             self.assertEqual(win2win.DELEGATED_SCRIPTS.get(cmd), rel_path)
 
+    def test_wave50c_native_inspector_mappings(self) -> None:
+        expected = {
+            "inspect-exports": "tools/source-reconstruction/native_inspector.py",
+            "inspect-func": "tools/source-reconstruction/native_inspector.py",
+            "trace-chain": "tools/source-reconstruction/native_inspector.py",
+        }
+        for cmd, rel_path in expected.items():
+            self.assertEqual(win2win.DELEGATED_SCRIPTS.get(cmd), rel_path)
+            self.assertIn(cmd, win2win.SUBCOMMAND_DELEGATED)
+
     def test_delegated_subcommand_help(self) -> None:
         subcommands = [
             "convert",
@@ -255,6 +268,9 @@ class TestWin2WinCLI(unittest.TestCase):
             "build-win32",
             "x86-vs-x64",
             "image-bridge",
+            "inspect-exports",
+            "inspect-func",
+            "trace-chain",
         ]
         if (REPO_ROOT / win2win.DELEGATED_SCRIPTS["build-x64"]).is_file():
             subcommands.append("build-x64")
