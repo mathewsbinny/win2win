@@ -218,39 +218,99 @@ inline std::uint64_t CONCAT71(std::uint64_t hi, std::uint8_t lo) noexcept {
     return ((hi & 0x00FFFFFFFFFFFFFFULL) << 8u) | static_cast<std::uint64_t>(lo);
 }
 
-template <typename T>
-inline std::uint8_t SUB21(T x, unsigned int byte_offset) noexcept {
-    return static_cast<std::uint8_t>((static_cast<std::uint64_t>(x) >> (byte_offset * 8u)) & 0xFFu);
+struct Vec16 {
+    alignas(16) std::uint8_t bytes[16];
+    Vec16& operator=(const std::uint8_t (&src)[16]) noexcept {
+        std::memcpy(bytes, src, 16u);
+        return *this;
+    }
+    operator std::uint8_t*() noexcept { return bytes; }
+    operator const std::uint8_t*() const noexcept { return bytes; }
+    std::uint8_t& operator[](std::size_t i) noexcept { return bytes[i]; }
+    const std::uint8_t& operator[](std::size_t i) const noexcept { return bytes[i]; }
+};
+
+template <typename Ret, typename T>
+inline Ret sub_bytes(const T& x, unsigned int byte_offset) noexcept {
+    if constexpr (std::is_same_v<std::decay_t<T>, Vec16>) {
+        Ret out = 0;
+        if (byte_offset + sizeof(Ret) <= 16u) {
+            std::memcpy(&out, x.bytes + byte_offset, sizeof(Ret));
+        }
+        return out;
+    } else if constexpr (std::is_array_v<T>) {
+        Ret out = 0;
+        if (byte_offset + sizeof(Ret) <= sizeof(T)) {
+            std::memcpy(&out, reinterpret_cast<const std::uint8_t*>(x) + byte_offset, sizeof(Ret));
+        }
+        return out;
+    } else if constexpr (std::is_pointer_v<T>) {
+        const std::uint64_t u = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(x));
+        return static_cast<Ret>(byte_offset < 8u ? (u >> (byte_offset * 8u)) : 0ULL);
+    } else if constexpr (std::is_floating_point_v<T>) {
+        std::uint64_t u = 0ULL;
+        const std::size_t n = sizeof(T) < sizeof(u) ? sizeof(T) : sizeof(u);
+        std::memcpy(&u, &x, n);
+        return static_cast<Ret>(byte_offset < 8u ? (u >> (byte_offset * 8u)) : 0ULL);
+    } else {
+        const std::uint64_t u = static_cast<std::uint64_t>(x);
+        return static_cast<Ret>(byte_offset < 8u ? (u >> (byte_offset * 8u)) : 0ULL);
+    }
 }
 
 template <typename T>
-inline std::uint8_t SUB41(T x, unsigned int byte_offset) noexcept {
-    return static_cast<std::uint8_t>((static_cast<std::uint64_t>(x) >> (byte_offset * 8u)) & 0xFFu);
+inline std::uint8_t SUB21(const T& x, unsigned int byte_offset) noexcept {
+    return sub_bytes<std::uint8_t>(x, byte_offset);
 }
 
 template <typename T>
-inline std::uint16_t SUB42(T x, unsigned int byte_offset) noexcept {
-    return static_cast<std::uint16_t>((static_cast<std::uint64_t>(x) >> (byte_offset * 8u)) & 0xFFFFu);
+inline std::uint8_t SUB41(const T& x, unsigned int byte_offset) noexcept {
+    return sub_bytes<std::uint8_t>(x, byte_offset);
 }
 
 template <typename T>
-inline std::uint32_t SUB43(T x, unsigned int byte_offset) noexcept {
-    return static_cast<std::uint32_t>((static_cast<std::uint64_t>(x) >> (byte_offset * 8u)) & 0x00FFFFFFu);
+inline std::uint16_t SUB42(const T& x, unsigned int byte_offset) noexcept {
+    return sub_bytes<std::uint16_t>(x, byte_offset);
 }
 
 template <typename T>
-inline std::uint8_t SUB81(T x, unsigned int byte_offset) noexcept {
-    return static_cast<std::uint8_t>((static_cast<std::uint64_t>(x) >> (byte_offset * 8u)) & 0xFFu);
+inline std::uint32_t SUB43(const T& x, unsigned int byte_offset) noexcept {
+    return sub_bytes<std::uint32_t>(x, byte_offset) & 0x00FFFFFFu;
 }
 
 template <typename T>
-inline std::uint16_t SUB82(T x, unsigned int byte_offset) noexcept {
-    return static_cast<std::uint16_t>((static_cast<std::uint64_t>(x) >> (byte_offset * 8u)) & 0xFFFFu);
+inline std::uint8_t SUB81(const T& x, unsigned int byte_offset) noexcept {
+    return sub_bytes<std::uint8_t>(x, byte_offset);
 }
 
 template <typename T>
-inline std::uint32_t SUB84(T x, unsigned int byte_offset) noexcept {
-    return static_cast<std::uint32_t>((static_cast<std::uint64_t>(x) >> (byte_offset * 8u)) & 0xFFFFFFFFu);
+inline std::uint16_t SUB82(const T& x, unsigned int byte_offset) noexcept {
+    return sub_bytes<std::uint16_t>(x, byte_offset);
+}
+
+template <typename T>
+inline std::uint32_t SUB84(const T& x, unsigned int byte_offset) noexcept {
+    return sub_bytes<std::uint32_t>(x, byte_offset);
+}
+
+template <typename T>
+inline std::uint8_t SUB16_1(const T& x, unsigned int byte_offset) noexcept {
+    return sub_bytes<std::uint8_t>(x, byte_offset);
+}
+
+template <typename T>
+inline std::uint16_t SUB16_2(const T& x, unsigned int byte_offset) noexcept {
+    return sub_bytes<std::uint16_t>(x, byte_offset);
+}
+
+template <typename T>
+inline std::uint32_t SUB16_4(const T& x, unsigned int byte_offset) noexcept {
+    return sub_bytes<std::uint32_t>(x, byte_offset);
+}
+
+template <typename T>
+inline std::uint64_t SUB16_8(const T& x, unsigned int byte_offset) noexcept {
+    return sub_bytes<std::uint64_t>(x, byte_offset);
 }
 
 inline std::uint16_t ZEXT12(std::uint8_t x) noexcept { return static_cast<std::uint16_t>(x); }
@@ -373,28 +433,233 @@ inline double ROUND(double x) noexcept {
 }
 
 inline float SQRT(float x) noexcept {
+#if defined(_M_IX86) || defined(_M_X64) || defined(__SSE2__)
+    return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x)));
+#else
     return std::sqrt(x);
+#endif
 }
 
 inline double SQRT(double x) noexcept {
+#if defined(_M_IX86) || defined(_M_X64) || defined(__SSE2__)
+    return _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(x)));
+#else
     return std::sqrt(x);
+#endif
 }
 
 inline float sqrtss(float x) noexcept {
-    return std::sqrt(x);
+    return SQRT(x);
+}
+
+inline Vec16 sqrtss(const Vec16& dst, const Vec16& src) noexcept {
+    Vec16 out = dst;
+    float s = 0.0f;
+    std::memcpy(&s, src.bytes, sizeof(s));
+    const float r = SQRT(s);
+    std::memcpy(out.bytes, &r, sizeof(r));
+    return out;
 }
 
 inline float rsqrtss(float x) noexcept {
-    return x > 0.0f ? (1.0f / std::sqrt(x)) : 0.0f;
+#if defined(_M_IX86) || defined(_M_X64) || defined(__SSE2__)
+    return _mm_cvtss_f32(_mm_rsqrt_ss(_mm_set_ss(x)));
+#else
+    return x > 0.0f ? (1.0f / SQRT(x)) : 0.0f;
+#endif
+}
+
+inline Vec16 rsqrtss(const Vec16& dst, const Vec16& src) noexcept {
+    Vec16 out = dst;
+    float s = 0.0f;
+    std::memcpy(&s, src.bytes, sizeof(s));
+    const float r = rsqrtss(s);
+    std::memcpy(out.bytes, &r, sizeof(r));
+    return out;
+}
+
+inline Vec16 rcpss(const Vec16& dst, const Vec16& src) noexcept {
+    Vec16 out = dst;
+    float s = 0.0f;
+    std::memcpy(&s, src.bytes, sizeof(s));
+#if defined(_M_IX86) || defined(_M_X64) || defined(__SSE2__)
+    const float r = _mm_cvtss_f32(_mm_rcp_ss(_mm_set_ss(s)));
+#else
+    const float r = (s != 0.0f) ? (1.0f / s) : 0.0f;
+#endif
+    std::memcpy(out.bytes, &r, sizeof(r));
+    return out;
+}
+
+template <typename UnusedDst>
+inline std::int32_t movmskps(UnusedDst, const Vec16& src) noexcept {
+    std::int32_t mask = 0;
+    for (unsigned int i = 0u; i < 4u; ++i) {
+        std::uint32_t bits = 0u;
+        std::memcpy(&bits, src.bytes + i * 4u, 4u);
+        if ((bits & 0x80000000u) != 0u) {
+            mask |= (1 << i);
+        }
+    }
+    return mask;
+}
+
+inline std::int32_t movmskps(const Vec16& src) noexcept {
+    return movmskps(0, src);
+}
+
+inline Vec16 maxps(const Vec16& a, const Vec16& b) noexcept {
+    Vec16 out = {};
+    for (unsigned int i = 0u; i < 4u; ++i) {
+        float fa = 0.0f, fb = 0.0f;
+        std::memcpy(&fa, a.bytes + i * 4u, 4u);
+        std::memcpy(&fb, b.bytes + i * 4u, 4u);
+        const float r = (fa > fb) ? fa : fb;
+        std::memcpy(out.bytes + i * 4u, &r, 4u);
+    }
+    return out;
+}
+
+inline Vec16 minps(const Vec16& a, const Vec16& b) noexcept {
+    Vec16 out = {};
+    for (unsigned int i = 0u; i < 4u; ++i) {
+        float fa = 0.0f, fb = 0.0f;
+        std::memcpy(&fa, a.bytes + i * 4u, 4u);
+        std::memcpy(&fb, b.bytes + i * 4u, 4u);
+        const float r = (fa < fb) ? fa : fb;
+        std::memcpy(out.bytes + i * 4u, &r, 4u);
+    }
+    return out;
+}
+
+inline Vec16 divps(const Vec16& a, const Vec16& b) noexcept {
+    Vec16 out = {};
+    for (unsigned int i = 0u; i < 4u; ++i) {
+        float fa = 0.0f, fb = 0.0f;
+        std::memcpy(&fa, a.bytes + i * 4u, 4u);
+        std::memcpy(&fb, b.bytes + i * 4u, 4u);
+        const float r = fa / fb;
+        std::memcpy(out.bytes + i * 4u, &r, 4u);
+    }
+    return out;
+}
+
+inline Vec16 addps(const Vec16& a, const Vec16& b) noexcept {
+    Vec16 out = {};
+    for (unsigned int i = 0u; i < 4u; ++i) {
+        float fa = 0.0f, fb = 0.0f;
+        std::memcpy(&fa, a.bytes + i * 4u, 4u);
+        std::memcpy(&fb, b.bytes + i * 4u, 4u);
+        const float r = fa + fb;
+        std::memcpy(out.bytes + i * 4u, &r, 4u);
+    }
+    return out;
+}
+
+inline Vec16 subps(const Vec16& a, const Vec16& b) noexcept {
+    Vec16 out = {};
+    for (unsigned int i = 0u; i < 4u; ++i) {
+        float fa = 0.0f, fb = 0.0f;
+        std::memcpy(&fa, a.bytes + i * 4u, 4u);
+        std::memcpy(&fb, b.bytes + i * 4u, 4u);
+        const float r = fa - fb;
+        std::memcpy(out.bytes + i * 4u, &r, 4u);
+    }
+    return out;
+}
+
+inline Vec16 mulps(const Vec16& a, const Vec16& b) noexcept {
+    Vec16 out = {};
+    for (unsigned int i = 0u; i < 4u; ++i) {
+        float fa = 0.0f, fb = 0.0f;
+        std::memcpy(&fa, a.bytes + i * 4u, 4u);
+        std::memcpy(&fb, b.bytes + i * 4u, 4u);
+        const float r = fa * fb;
+        std::memcpy(out.bytes + i * 4u, &r, 4u);
+    }
+    return out;
+}
+
+inline Vec16 sqrtps(const Vec16& a) noexcept {
+    Vec16 out = {};
+    for (unsigned int i = 0u; i < 4u; ++i) {
+        float fa = 0.0f;
+        std::memcpy(&fa, a.bytes + i * 4u, 4u);
+        const float r = SQRT(fa);
+        std::memcpy(out.bytes + i * 4u, &r, 4u);
+    }
+    return out;
+}
+
+inline Vec16 rsqrtps(const Vec16& a) noexcept {
+    Vec16 out = {};
+    for (unsigned int i = 0u; i < 4u; ++i) {
+        float fa = 0.0f;
+        std::memcpy(&fa, a.bytes + i * 4u, 4u);
+        const float r = rsqrtss(fa);
+        std::memcpy(out.bytes + i * 4u, &r, 4u);
+    }
+    return out;
+}
+
+inline double ghidra_ceil(double x) noexcept {
+    const std::int64_t i = static_cast<std::int64_t>(x);
+    return (x > static_cast<double>(i)) ? static_cast<double>(i + 1) : static_cast<double>(i);
+}
+
+inline double ghidra_floor(double x) noexcept {
+    const std::int64_t i = static_cast<std::int64_t>(x);
+    return (x < static_cast<double>(i)) ? static_cast<double>(i - 1) : static_cast<double>(i);
+}
+
+inline double ghidra_fabs(double x) noexcept {
+    return x < 0.0 ? -x : x;
 }
 
 template <typename T, typename V>
 inline void SET_SUB(T& dst, unsigned int byte_offset, unsigned int width_bytes, V val) noexcept {
-    const std::uint64_t mask = (width_bytes >= 8u) ? ~0ULL : ((1ULL << (width_bytes * 8u)) - 1ULL);
-    const unsigned int shift = byte_offset * 8u;
-    std::uint64_t cur = static_cast<std::uint64_t>(dst);
-    cur = (cur & ~(mask << shift)) | ((static_cast<std::uint64_t>(val) & mask) << shift);
-    dst = static_cast<T>(cur);
+    std::uint64_t raw = 0ULL;
+    if constexpr (std::is_pointer_v<V>) {
+        raw = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(val));
+    } else if constexpr (std::is_floating_point_v<V>) {
+        const std::size_t n = sizeof(V) < sizeof(raw) ? sizeof(V) : sizeof(raw);
+        std::memcpy(&raw, &val, n);
+    } else {
+        raw = static_cast<std::uint64_t>(val);
+    }
+    if constexpr (std::is_same_v<std::decay_t<T>, Vec16>) {
+        if (byte_offset + width_bytes <= 16u) {
+            const unsigned int copy_n = width_bytes < sizeof(raw) ? width_bytes : static_cast<unsigned int>(sizeof(raw));
+            std::memcpy(dst.bytes + byte_offset, &raw, copy_n);
+            if (width_bytes > copy_n) {
+                std::memset(dst.bytes + byte_offset + copy_n, 0, width_bytes - copy_n);
+            }
+        }
+    } else if constexpr (std::is_array_v<T>) {
+        if (byte_offset + width_bytes <= sizeof(T) && width_bytes <= sizeof(raw)) {
+            std::memcpy(reinterpret_cast<std::uint8_t*>(dst) + byte_offset, &raw, width_bytes);
+        }
+    } else if constexpr (std::is_floating_point_v<T>) {
+        std::uint64_t cur = 0ULL;
+        const std::size_t n = sizeof(T) < sizeof(cur) ? sizeof(T) : sizeof(cur);
+        std::memcpy(&cur, &dst, n);
+        const std::uint64_t mask = (width_bytes >= 8u) ? ~0ULL : ((1ULL << (width_bytes * 8u)) - 1ULL);
+        const unsigned int shift = byte_offset * 8u;
+        cur = (cur & ~(mask << shift)) | ((raw & mask) << shift);
+        std::memcpy(&dst, &cur, n);
+    } else if constexpr (std::is_pointer_v<T>) {
+        const std::uint64_t mask = (width_bytes >= 8u) ? ~0ULL : ((1ULL << (width_bytes * 8u)) - 1ULL);
+        const unsigned int shift = byte_offset * 8u;
+        std::uint64_t cur = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(dst));
+        cur = (cur & ~(mask << shift)) | ((raw & mask) << shift);
+        dst = reinterpret_cast<T>(static_cast<std::uintptr_t>(cur));
+    } else {
+        const std::uint64_t mask = (width_bytes >= 8u) ? ~0ULL : ((1ULL << (width_bytes * 8u)) - 1ULL);
+        const unsigned int shift = byte_offset * 8u;
+        std::uint64_t cur = static_cast<std::uint64_t>(dst);
+        cur = (cur & ~(mask << shift)) | ((raw & mask) << shift);
+        dst = static_cast<T>(cur);
+    }
 }
 
 inline std::uint8_t ROL1(std::uint8_t x, unsigned int shift) noexcept {
@@ -1426,10 +1691,40 @@ def normalize_ghidra_c(raw_c: str) -> str:
     text = re.sub(r"(?<![A-Za-z0-9_:])int(?![A-Za-z0-9_])", "std::int32_t", text)
     text = re.sub(r"(?<![A-Za-z0-9_:])short(?![A-Za-z0-9_])", "std::int16_t", text)
 
-    # Normalize Ghidra sub-piece field lvalue assignments on standalone statements:
-    # `uVar1._0_4_ = expr;` -> `win2win::ghidra_intrinsics::SET_SUB(uVar1, 0u, 4u, expr);`
+    # Promote `std::uint8_t (*)[16]` pointer-to-16-byte-array casts/decls to `Vec16*`.
     text = re.sub(
-        r"^([ \t]*)([A-Za-z_][A-Za-z0-9_]*)\._([0-7])_([1234])_\s*=\s*([^;]+);",
+        r"std::uint8_t\s*\(\s*\*\s*\)\s*\[\s*16\s*\]",
+        "win2win::ghidra_intrinsics::Vec16*",
+        text,
+    )
+    text = re.sub(
+        r"std::uint8_t\s*\(\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*\[\s*16\s*\]",
+        r"win2win::ghidra_intrinsics::Vec16* \1",
+        text,
+    )
+
+    # Promote 16-byte Ghidra byte-array locals (`std::uint8_t auVarN [16];`) that are
+    # accessed via sub-piece fields (`._<off>_<len>_`) or whole-assigned (`auVarN = ...;`)
+    # to copy-assignable `win2win::ghidra_intrinsics::Vec16` (eliminating MSVC C2228 & C3863).
+    vec16_decl_re = re.compile(
+        r"^([ \t]*)std::uint8_t\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*16\s*\]\s*;\s*$",
+        re.MULTILINE,
+    )
+
+    def _promote_vec16(m_v: re.Match[str]) -> str:
+        indent, vname = m_v.group(1), m_v.group(2)
+        if re.search(rf"\b{re.escape(vname)}\._\d+_\d+_\b", text) or re.search(
+            rf"(?:^|[;{{}}\n])[ \t]*{re.escape(vname)}\s*=[^=]", text
+        ):
+            return f"{indent}win2win::ghidra_intrinsics::Vec16 {vname} = {{}};"
+        return m_v.group(0)
+
+    text = vec16_decl_re.sub(_promote_vec16, text)
+
+    # Normalize Ghidra sub-piece field lvalue assignments on standalone statements:
+    # `uVar1._0_4_ = expr;` / `auVar9._8_4_ = expr;` -> `SET_SUB(uVar1, 0u, 4u, expr);`
+    text = re.sub(
+        r"^([ \t]*)([A-Za-z_][A-Za-z0-9_]*)\._(1[0-5]|[0-9])_(12|[12348])_\s*=\s*([^;]+);",
         r"\1win2win::ghidra_intrinsics::SET_SUB(\2, \3u, \4u, \5);",
         text,
         flags=re.MULTILINE,
@@ -1437,8 +1732,11 @@ def normalize_ghidra_c(raw_c: str) -> str:
 
     # Normalize Ghidra sub-piece field accesses on rvalues:
     # `uVar1._0_1_` -> `SUB41(uVar1, 0u)`, `uVar1._4_1_` -> `SUB81(uVar1, 4u)`,
-    # `uVar1._2_2_` -> `SUB42(uVar1, 2u)`, `uVar1._4_2_` -> `SUB82(uVar1, 4u)`,
-    # `uVar1._0_4_` / `uVar1._4_4_` -> `SUB84(uVar1, 0u/4u)`.
+    # `auVar._8_1_` -> `SUB16_1(auVar, 8u)`, `uVar1._2_2_` -> `SUB42(uVar1, 2u)`,
+    # `uVar1._4_2_` -> `SUB82(uVar1, 4u)`, `auVar._8_2_` -> `SUB16_2(auVar, 8u)`,
+    # `uVar1._0_4_` / `uVar1._4_4_` -> `SUB84(uVar1, 0u/4u)`,
+    # `auVar._8_4_` / `auVar._12_4_` -> `SUB16_4(auVar, 8u/12u)`,
+    # `auVar._0_8_` / `auVar._8_8_` -> `SUB16_8(auVar, 0u/8u)`.
     text = re.sub(
         r"\b([A-Za-z_][A-Za-z0-9_]*)\._([0-3])_1_\b(?!\s*=[^=])",
         r"win2win::ghidra_intrinsics::SUB41(\1, \2u)",
@@ -1447,6 +1745,11 @@ def normalize_ghidra_c(raw_c: str) -> str:
     text = re.sub(
         r"\b([A-Za-z_][A-Za-z0-9_]*)\._([4-7])_1_\b(?!\s*=[^=])",
         r"win2win::ghidra_intrinsics::SUB81(\1, \2u)",
+        text,
+    )
+    text = re.sub(
+        r"\b([A-Za-z_][A-Za-z0-9_]*)\._(1[0-5]|[89])_1_\b(?!\s*=[^=])",
+        r"win2win::ghidra_intrinsics::SUB16_1(\1, \2u)",
         text,
     )
     text = re.sub(
@@ -1460,6 +1763,11 @@ def normalize_ghidra_c(raw_c: str) -> str:
         text,
     )
     text = re.sub(
+        r"\b([A-Za-z_][A-Za-z0-9_]*)\._(1[0-4]|[789])_2_\b(?!\s*=[^=])",
+        r"win2win::ghidra_intrinsics::SUB16_2(\1, \2u)",
+        text,
+    )
+    text = re.sub(
         r"\b([A-Za-z_][A-Za-z0-9_]*)\._([0-1])_3_\b(?!\s*=[^=])",
         r"win2win::ghidra_intrinsics::SUB43(\1, \2u)",
         text,
@@ -1467,6 +1775,16 @@ def normalize_ghidra_c(raw_c: str) -> str:
     text = re.sub(
         r"\b([A-Za-z_][A-Za-z0-9_]*)\._([0-4])_4_\b(?!\s*=[^=])",
         r"win2win::ghidra_intrinsics::SUB84(\1, \2u)",
+        text,
+    )
+    text = re.sub(
+        r"\b([A-Za-z_][A-Za-z0-9_]*)\._(1[0-2]|[5-9])_4_\b(?!\s*=[^=])",
+        r"win2win::ghidra_intrinsics::SUB16_4(\1, \2u)",
+        text,
+    )
+    text = re.sub(
+        r"\b([A-Za-z_][A-Za-z0-9_]*)\._([0-8])_8_\b(?!\s*=[^=])",
+        r"win2win::ghidra_intrinsics::SUB16_8(\1, \2u)",
         text,
     )
 
@@ -1478,18 +1796,18 @@ def normalize_ghidra_c(raw_c: str) -> str:
         flags=re.MULTILINE,
     )
 
-    # Normalize Ghidra `CONCAT/SUB/ZEXT/SEXT/CARRY/SCARRY/SBORROW/ROUND/SQRT/LOCK/UNLOCK/swi` calls into
+    # Normalize Ghidra `CONCAT/SUB/ZEXT/SEXT/CARRY/SCARRY/SBORROW/ROUND/SQRT/SSE/LOCK/UNLOCK/swi` calls into
     # explicit `win2win::ghidra_intrinsics::` calls (idempotent if already qualified).
     text = re.sub(
-        r"(?<!::)\b((?:CONCAT|SUB|ZEXT|SEXT)\d{2}|(?:S?CARRY|SBORROW)\d|INT_(?:S?CARRY|SBORROW)|ROL[124]|ROR[124]|ABS|ROUND|SQRT|sqrtss|rsqrtss|POPCOUNT|LZCOUNT|LOCK|UNLOCK|swi)\s*\(",
+        r"(?<!::)\b((?:CONCAT|SUB|ZEXT|SEXT)\d{2}|(?:S?CARRY|SBORROW)\d|INT_(?:S?CARRY|SBORROW)|ROL[124]|ROR[124]|ABS|ROUND|SQRT|sqrtss|rsqrtss|rcpss|movmskps|maxps|minps|divps|addps|subps|mulps|sqrtps|rsqrtps|POPCOUNT|LZCOUNT|LOCK|UNLOCK|swi)\s*\(",
         r"win2win::ghidra_intrinsics::\1(",
         text,
     )
     # Route Ghidra `NAN(x)` predicate to `std::isnan(x)` (avoiding `<cmath>`'s float `NAN` macro).
     text = re.sub(r"(?<!::)\bNAN\s*\(", "std::isnan(", text)
-    # Route bare `memmove`/`memcpy`/`memset` through integer-or-pointer-safe wrappers.
+    # Route bare `memmove`/`memcpy`/`memset`/`ceil`/`floor`/`fabs` through CRT-free wrappers.
     text = re.sub(
-        r"(?<!::)\b(memmove|memcpy|memset)\s*\(",
+        r"(?<!::)\b(memmove|memcpy|memset|ceil|floor|fabs)\s*\(",
         r"win2win::ghidra_intrinsics::ghidra_\1(",
         text,
     )
@@ -1509,7 +1827,7 @@ def normalize_ghidra_c(raw_c: str) -> str:
 
 
 _PTR_CAST_TYPE_RE = re.compile(
-    r"\(\s*((?:const\s+)?(?:(?:std::[A-Za-z0-9_]+|void|char|bool|float|double)\s*(?:\*\s*)+|win2win::ghidra_intrinsics::code_fn_t\s*(?:\*\s*)*))\)"
+    r"\(\s*((?:const\s+)?(?:(?:std::[A-Za-z0-9_]+|void|char|bool|float|double)\s*(?:\*\s*)+|win2win::ghidra_intrinsics::(?:code_fn_t|Vec16)\s*(?:\*\s*)*))\)"
 )
 _SCALAR_CAST_TYPE_RE = re.compile(
     r"\(\s*(?:const\s+)?(?:std::[A-Za-z0-9_]+|char|bool|float|double)\s*\)"
@@ -1763,6 +2081,31 @@ def widen_pointer_casts(
             r"reinterpret_cast<std::uintptr_t>(\1)",
             result,
         )
+        # Narrow integer casts of pointer variables: `(std::uint8_t)ptr`, `(std::int8_t)ptr`, etc.
+        result = re.sub(
+            rf"\(\s*(std::u?int(?:8|16)_t)\s*\)\s*({alt})\b(?!\s*(?:\[|->|\.|\())",
+            r"static_cast<\1>(win2win::ghidra_intrinsics::to_uintptr(\2))",
+            result,
+        )
+        # Multi-star pointer deref/index casts: `(std::int32_t)pp[i]` / `(std::uint32_t)*pp`.
+        multi_ptr_vars: set[str] = set()
+        for mp_m in re.finditer(
+            r"(?:^|[(,\n])\s*(?:const\s+)?(?:std::[A-Za-z0-9_]+|void|char|bool|float|double)\s*\*(?:\s*\*+)+\s*([A-Za-z_][A-Za-z0-9_]*)\b",
+            code,
+        ):
+            multi_ptr_vars.add(mp_m.group(1))
+        if multi_ptr_vars:
+            mp_alt = "|".join(re.escape(v) for v in sorted(multi_ptr_vars, key=len, reverse=True))
+            result = re.sub(
+                rf"\(\s*std::int32_t\s*\)\s*((?:\*\s*(?:{mp_alt})\b|(?:{mp_alt})\s*\[[^\[\];()]+\]))",
+                r"win2win::ghidra_intrinsics::to_intptr(\1)",
+                result,
+            )
+            result = re.sub(
+                rf"\(\s*std::uint32_t\s*\)\s*((?:\*\s*(?:{mp_alt})\b|(?:{mp_alt})\s*\[[^\[\];()]+\]))",
+                r"win2win::ghidra_intrinsics::to_uintptr(\1)",
+                result,
+            )
         # Ghidra occasionally reinterprets a 32-bit pointer register/slot as a float: `(float)ptr_var`.
         result = re.sub(
             rf"\(\s*float\s*\)\s*\(\s*({alt})\s*\)",
@@ -2659,6 +3002,33 @@ def _needs_extended_stack(raw_code: bytes, va: int) -> bool:
     return False
 
 
+def _eax_dereferenced_soon_insns(insns: list[Any], call_idx: int) -> bool:
+    """Return True if `eax` (or a register copied directly from `eax`) is dereferenced soon after `call`."""
+    tracked = {"eax"}
+    for j in range(call_idx + 1, min(len(insns), call_idx + 10)):
+        ni = insns[j]
+        nm = ni.mnemonic
+        nops = ni.operands
+        if nm in ("call", "ret", "retn"):
+            break
+        if nm != "lea":
+            for op in nops:
+                if op.type == X86_OP_MEM and op.mem.base != 0:
+                    if ni.reg_name(op.mem.base) in tracked:
+                        return True
+        if nm == "mov" and len(nops) == 2 and nops[0].type == X86_OP_REG:
+            dn = ni.reg_name(nops[0].reg)
+            if nops[1].type == X86_OP_REG and ni.reg_name(nops[1].reg) in tracked:
+                tracked.add(dn)
+            else:
+                tracked.discard(dn)
+        elif nm in ("xor", "sub", "pop", "movzx", "movsx") and nops and nops[0].type == X86_OP_REG:
+            tracked.discard(ni.reg_name(nops[0].reg))
+        if not tracked:
+            break
+    return False
+
+
 def _x86_discover_ptr_fields(
     raw_code: bytes,
     va: int,
@@ -2670,6 +3040,7 @@ def _x86_discover_ptr_fields(
     max_hop1_slots: int = 20,
     max_hop2_slots: int = 8,
     ptr_ret_callee_vas: set[int] | None = None,
+    iat_map: dict[int, str] | None = None,
     out_ext: dict[str, Any] | None = None,
 ) -> tuple[list[int], list[int], set[int], list[tuple[int, int, int]]]:
     """Static x86 register-provenance dataflow over `raw_code` to discover:
@@ -2721,11 +3092,14 @@ def _x86_discover_ptr_fields(
     hop2_vtable_calls: dict[int, int] = {}
     stub_ret_hop1: set[int] = set()
     stub_ret_hop2: set[int] = set()
+    stub_ret_hop3: set[int] = set()
     stub_ret_vtable_calls: dict[int, int] = {}
     stub_ret_h2_vtable_calls: dict[int, int] = {}
     discovered_ptr_ret_vas: set[int] = set()
     vtable_ptr_ret_keys: set[tuple[Any, ...]] = set()
     known_ptr_ret_vas = ptr_ret_callee_vas or set()
+    iat_table = iat_map or {}
+    iat_reg_map: dict[str, int] = {}
 
     def _add_h1(off: int) -> None:
         if 0 <= off < max_hop1_offset and (off % 4) == 0:
@@ -2746,6 +3120,10 @@ def _x86_discover_ptr_fields(
     def _add_s2(off: int) -> None:
         if 0 <= off < 0x400 and (off % 4) == 0:
             stub_ret_hop2.add(off)
+
+    def _add_s3(off: int) -> None:
+        if 0 <= off < 0x200 and (off % 4) == 0:
+            stub_ret_hop3.add(off)
 
     prologue_saves: set[int] = set()
     written_regs: set[str] = set()
@@ -2788,30 +3166,7 @@ def _x86_discover_ptr_fields(
         return pushes * 4
 
     def _eax_dereferenced_soon(call_idx: int) -> bool:
-        """Return True if `eax` (or a register copied directly from `eax`) is dereferenced soon after `call`."""
-        tracked = {"eax"}
-        for j in range(call_idx + 1, min(len(insns), call_idx + 10)):
-            ni = insns[j]
-            nm = ni.mnemonic
-            nops = ni.operands
-            if nm in ("call", "ret", "retn"):
-                break
-            if nm != "lea":
-                for op in nops:
-                    if op.type == X86_OP_MEM and op.mem.base != 0:
-                        if ni.reg_name(op.mem.base) in tracked:
-                            return True
-            if nm == "mov" and len(nops) == 2 and nops[0].type == X86_OP_REG:
-                dn = ni.reg_name(nops[0].reg)
-                if nops[1].type == X86_OP_REG and ni.reg_name(nops[1].reg) in tracked:
-                    tracked.add(dn)
-                else:
-                    tracked.discard(dn)
-            elif nm in ("xor", "sub", "pop", "movzx", "movsx") and nops and nops[0].type == X86_OP_REG:
-                tracked.discard(ni.reg_name(nops[0].reg))
-            if not tracked:
-                break
-        return False
+        return _eax_dereferenced_soon_insns(insns, call_idx)
 
     for idx, insn in enumerate(insns[:2500]):
         if insn.address in target_states:
@@ -2929,12 +3284,24 @@ def _x86_discover_ptr_fields(
                     reg_state.pop("eax", None)
                     continue
 
-            # Detect pointer-returning direct or vtable calls
+            # Detect pointer-returning direct, IAT, or vtable calls
             if ops and ops[0].type == X86_OP_IMM:
                 tgt = ops[0].imm & 0xFFFFFFFF
                 if tgt in known_ptr_ret_vas or _eax_dereferenced_soon(idx):
                     is_ptr_ret_call = True
                     discovered_ptr_ret_vas.add(tgt)
+            elif (
+                ops
+                and ops[0].type == X86_OP_MEM
+                and ops[0].mem.base == 0
+                and ops[0].mem.index == 0
+                and (ops[0].mem.disp & 0xFFFFFFFF) in iat_table
+            ):
+                if _eax_dereferenced_soon(idx):
+                    is_ptr_ret_call = True
+            elif ops and ops[0].type == X86_OP_REG and insn.reg_name(ops[0].reg) in iat_reg_map:
+                if _eax_dereferenced_soon(idx):
+                    is_ptr_ret_call = True
             elif vt_key_hit is not None and _eax_dereferenced_soon(idx):
                 is_ptr_ret_call = True
                 vtable_ptr_ret_keys.add(vt_key_hit)
@@ -2945,6 +3312,7 @@ def _x86_discover_ptr_fields(
 
             for vr in ("eax", "ecx", "edx"):
                 reg_state.pop(vr, None)
+                iat_reg_map.pop(vr, None)
             if is_ptr_ret_call:
                 reg_state["eax"] = ("STUB_RET", 0)
             continue
@@ -2989,6 +3357,10 @@ def _x86_discover_ptr_fields(
                     elif st[0] == "STUB_H2":
                         _add_s1(st[1])
                         _add_s2(st[2])
+                    elif st[0] == "STUB_H3":
+                        _add_s1(st[1])
+                        _add_s2(st[2])
+                        _add_s3(st[3])
                     elif st[0] == "ARG":
                         discovered_ptr_args.add(st[1])
                         reg_state[bname] = ("BASE", 0)
@@ -3006,7 +3378,20 @@ def _x86_discover_ptr_fields(
                         reg_state[dname] = reg_state[sname]
                     else:
                         reg_state.pop(dname, None)
+                    if sname in iat_reg_map:
+                        iat_reg_map[dname] = iat_reg_map[sname]
+                    else:
+                        iat_reg_map.pop(dname, None)
+                elif (
+                    src.type == X86_OP_MEM
+                    and src.mem.base == 0
+                    and src.mem.index == 0
+                    and (src.mem.disp & 0xFFFFFFFF) in iat_table
+                ):
+                    iat_reg_map[dname] = src.mem.disp & 0xFFFFFFFF
+                    reg_state.pop(dname, None)
                 elif src.type == X86_OP_MEM and src.mem.base != 0 and src.mem.index == 0:
+                    iat_reg_map.pop(dname, None)
                     bname = insn.reg_name(src.mem.base)
                     disp = int(src.mem.disp)
                     if bname == "esp":
@@ -3098,6 +3483,7 @@ def _x86_discover_ptr_fields(
             "hop2_vtable_calls": sorted(hop2_vtable_calls.items()),
             "stub_ret_hop1": sorted(stub_ret_hop1)[:16],
             "stub_ret_hop2": sorted(stub_ret_hop2)[:8],
+            "stub_ret_hop3": sorted(stub_ret_hop3)[:8],
             "stub_ret_vtable_calls": sorted(stub_ret_vtable_calls.items()),
             "stub_ret_h2_vtable_calls": sorted(stub_ret_h2_vtable_calls.items()),
             "discovered_ptr_ret_vas": discovered_ptr_ret_vas,
@@ -3291,8 +3677,12 @@ def _collect_x86_direct_callees_and_iat(
     x86_only_stubs: dict[str, dict[str, Any]],
     profile_imports: dict[str, dict[str, Any]],
     iat_stubs: dict[str, dict[str, Any]],
+    *,
+    zero_seed_scratch: bool = False,
+    iat_ptr_ret_syms: set[str] | None = None,
+    iat_ptr_ret_vas: set[int] | None = None,
 ) -> None:
-    """Discover direct `.text` callees and IAT indirect calls from x86 machine code."""
+    """Discover direct `.text` callees and direct/register-indirect IAT calls from x86 machine code."""
     if Cs is None or not raw_code:
         return
     md = Cs(CS_ARCH_X86, CS_MODE_32)
@@ -3301,8 +3691,83 @@ def _collect_x86_direct_callees_and_iat(
     existing_stub_vas = {parse_va(s["address"]) for s in ext_callee_stubs.values() if "address" in s}
     existing_stub_vas |= {parse_va(s["address"]) for s in x86_only_stubs.values() if "address" in s}
     fn_end = va + size
+    iat_reg_map: dict[str, int] = {}
+    iat_callsite_known: set[str] = set()
+
+    def _estimate_iat_stdcall(call_idx: int, sym: str) -> int:
+        dll_lower = sym.split("!", 1)[0].lower()
+        is_cdecl = dll_lower.startswith(("msvcr", "msvcp", "ucrt", "vcruntime"))
+        if not is_cdecl and (call_idx + 1) < len(insns):
+            nxt = insns[call_idx + 1]
+            if (
+                nxt.mnemonic == "add"
+                and len(nxt.operands) == 2
+                and nxt.operands[0].type == X86_OP_REG
+                and nxt.reg_name(nxt.operands[0].reg) == "esp"
+            ):
+                is_cdecl = True
+        if is_cdecl:
+            return 0
+        pushes = 0
+        for j in range(call_idx - 1, max(-1, call_idx - 10), -1):
+            prev_m = insns[j].mnemonic
+            if prev_m == "push":
+                pushes += 1
+            elif prev_m in ("call", "ret", "retn", "jmp") or prev_m.startswith("j"):
+                break
+        return pushes * 4
+
+    def _register_iat_stub(iat_va: int, sym: str, call_idx: int | None) -> None:
+        imp_key = f"iat_{iat_va:08x}"
+        stub_key = f"stub_{imp_key}"
+        is_ptr_ret = bool(
+            zero_seed_scratch
+            and call_idx is not None
+            and _eax_dereferenced_soon_insns(insns, call_idx)
+        )
+        if imp_key not in profile_imports:
+            stdcall_bytes = _estimate_iat_stdcall(call_idx, sym) if call_idx is not None else 0
+            profile_imports[imp_key] = {
+                "iat_va": f"0x{iat_va:08x}",
+                "symbol": sym,
+            }
+            iat_stubs[stub_key] = {
+                "import": imp_key,
+                "return": "0x2fffe000" if is_ptr_ret else "0x0",
+                "stdcall_bytes": stdcall_bytes,
+            }
+            if call_idx is not None:
+                iat_callsite_known.add(imp_key)
+        else:
+            if call_idx is not None and imp_key not in iat_callsite_known:
+                iat_stubs[stub_key]["stdcall_bytes"] = _estimate_iat_stdcall(call_idx, sym)
+                iat_callsite_known.add(imp_key)
+            if is_ptr_ret:
+                iat_stubs[stub_key]["return"] = "0x2fffe000"
+        if is_ptr_ret:
+            if iat_ptr_ret_vas is not None:
+                iat_ptr_ret_vas.add(iat_va)
+            if iat_ptr_ret_syms is not None and "!" in sym:
+                iat_ptr_ret_syms.add(sym.split("!", 1)[1])
 
     for i, insn in enumerate(insns):
+        if insn.mnemonic == "mov" and len(insn.operands) == 2 and insn.operands[0].type == X86_OP_REG:
+            dname = insn.reg_name(insn.operands[0].reg)
+            src = insn.operands[1]
+            if src.type == X86_OP_MEM and src.mem.base == 0 and src.mem.index == 0:
+                iat_va = src.mem.disp & 0xFFFFFFFF
+                sym = iat_map.get(iat_va)
+                if sym is not None:
+                    iat_reg_map[dname] = iat_va
+                    _register_iat_stub(iat_va, sym, None)
+                    continue
+            elif src.type == X86_OP_REG:
+                sname = insn.reg_name(src.reg)
+                if sname in iat_reg_map:
+                    iat_reg_map[dname] = iat_reg_map[sname]
+                    continue
+            iat_reg_map.pop(dname, None)
+            continue
         if insn.mnemonic == "jmp" and insn.operands and insn.operands[0].type == X86_OP_IMM:
             target = insn.operands[0].imm & 0xFFFFFFFF
             if text_va_base <= target < text_va_end and not (va <= target < fn_end):
@@ -3315,6 +3780,9 @@ def _collect_x86_direct_callees_and_iat(
                     existing_stub_vas.add(target)
             continue
         if insn.mnemonic != "call" or not insn.operands:
+            if insn.mnemonic in ("pop", "xor", "sub", "add", "lea", "movzx", "movsx") and insn.operands:
+                if insn.operands[0].type == X86_OP_REG:
+                    iat_reg_map.pop(insn.reg_name(insn.operands[0].reg), None)
             continue
         op0 = insn.operands[0]
         if op0.type == X86_OP_IMM:
@@ -3361,40 +3829,16 @@ def _collect_x86_direct_callees_and_iat(
             iat_va = op0.mem.disp & 0xFFFFFFFF
             sym = iat_map.get(iat_va)
             if sym is not None:
-                imp_key = f"iat_{iat_va:08x}"
-                if imp_key not in profile_imports:
-                    # Determine cdecl vs stdcall: MSVCR* / MSVCP* or followed by `add esp, imm` -> 0
-                    dll_lower = sym.split("!", 1)[0].lower()
-                    stdcall_bytes = 0
-                    is_cdecl = dll_lower.startswith(("msvcr", "msvcp", "ucrt", "vcruntime"))
-                    if not is_cdecl and (i + 1) < len(insns):
-                        nxt = insns[i + 1]
-                        if (
-                            nxt.mnemonic == "add"
-                            and len(nxt.operands) == 2
-                            and nxt.operands[0].type == X86_OP_REG
-                            and nxt.reg_name(nxt.operands[0].reg) == "esp"
-                        ):
-                            is_cdecl = True
-                    if not is_cdecl:
-                        # Count immediate preceding `push` instructions in the same basic block
-                        pushes = 0
-                        for j in range(i - 1, max(-1, i - 10), -1):
-                            prev_m = insns[j].mnemonic
-                            if prev_m == "push":
-                                pushes += 1
-                            elif prev_m in ("call", "ret", "jmp") or prev_m.startswith("j"):
-                                break
-                        stdcall_bytes = pushes * 4
-                    profile_imports[imp_key] = {
-                        "iat_va": f"0x{iat_va:08x}",
-                        "symbol": sym,
-                    }
-                    iat_stubs[f"stub_{imp_key}"] = {
-                        "import": imp_key,
-                        "return": "0x0",
-                        "stdcall_bytes": stdcall_bytes,
-                    }
+                _register_iat_stub(iat_va, sym, i)
+        elif op0.type == X86_OP_REG:
+            rname = insn.reg_name(op0.reg)
+            iat_va = iat_reg_map.get(rname)
+            if iat_va is not None:
+                sym = iat_map.get(iat_va)
+                if sym is not None:
+                    _register_iat_stub(iat_va, sym, i)
+        for vr in ("eax", "ecx", "edx"):
+            iat_reg_map.pop(vr, None)
 
 
 def _detect_callee_stdcall_bytes(pe: pefile.PE, image_base: int, callee_va: int) -> int:
@@ -3727,12 +4171,15 @@ def emit_profile_from_decomp(
     x86_ptr_ret_vas: set[int] = set()
     stub_ret_hop1_all: set[int] = set()
     stub_ret_hop2_all: set[int] = set()
+    stub_ret_hop3_all: set[int] = set()
     stub_ret_vt_all: dict[int, int] = {}
     stub_ret_h2_vt_all: dict[int, int] = {}
     x86_only_stubs: dict[str, dict[str, Any]] = {}
     vtable_stubs: dict[str, dict[str, Any]] = {}
     profile_imports: dict[str, dict[str, Any]] = {}
     iat_stubs: dict[str, dict[str, Any]] = {}
+    iat_ptr_ret_syms: set[str] = set()
+    iat_ptr_ret_vas: set[int] = set()
     pe_data_globals: dict[str, str] = {}
     mutable_pe_globals: dict[str, tuple[str, str]] = {}
     ptr_pe_globals: dict[str, str] = {}
@@ -3842,6 +4289,34 @@ def emit_profile_from_decomp(
             if _needs_extended_stack(raw_code, va):
                 needs_ext_stack = True
             live_in_ecx = _detect_live_in_ecx(raw_code, va)
+            if (
+                live_in_ecx
+                and not any(pn == "in_ECX" or is_reg for _pt, pn, _ip, is_reg in params_norm)
+                and re.search(r"\bextraout_ECX\b", body)
+            ):
+                # When `__chkstk` runs in the prologue, Ghidra often emits `extraout_ECX` instead
+                # of `in_ECX`; bind `extraout_ECX` to an explicit `in_ECX` parameter so C++ matches x86.
+                m_ex = re.search(
+                    r"^([ \t]*)(?P<type>(?:std::[A-Za-z0-9_]+|void|char|bool|float|double)(?:\s*\*)*)\s*extraout_ECX\s*=\s*\{\}\s*;\s*$",
+                    body,
+                    re.MULTILINE,
+                )
+                if m_ex is not None:
+                    ex_t = re.sub(r"\s+", "", m_ex.group("type"))
+                    params_norm.append(("std::uintptr_t", "in_ECX", True, True))
+                    calling_conv = "__thiscall"
+                    if ex_t.endswith("*"):
+                        init_expr = f"win2win::ghidra_intrinsics::ptr_cast<{ex_t}>(in_ECX)"
+                    elif ex_t in ("std::int32_t", "std::intptr_t"):
+                        init_expr = "win2win::ghidra_intrinsics::to_intptr(in_ECX)" if ex_t == "std::intptr_t" else "win2win::ghidra_intrinsics::to_i32(in_ECX)"
+                    else:
+                        init_expr = f"static_cast<{ex_t}>(in_ECX)"
+                    body = (
+                        body[: m_ex.start()]
+                        + f"{m_ex.group(1)}{ex_t} extraout_ECX = {init_expr};"
+                        + body[m_ex.end() :]
+                    )
+                    ptr_param_names.add("in_ECX")
             stack_ptr_indices: set[int] = set()
             s_idx = 0
             for _pt, _pn, is_ptr, is_reg in params_norm:
@@ -3881,11 +4356,13 @@ def emit_profile_from_decomp(
                     has_ecx_ptr=(calling_conv == "__thiscall" or live_in_ecx),
                     ptr_stack_arg_indices=stack_ptr_indices,
                     ptr_ret_callee_vas=fn_ptr_ret_vas,
+                    iat_map=iat_map,
                     out_ext=x86_ext,
                 )
                 x86_ptr_ret_vas |= set(x86_ext.get("discovered_ptr_ret_vas") or ())
                 stub_ret_hop1_all |= set(x86_ext.get("stub_ret_hop1") or ())
                 stub_ret_hop2_all |= set(x86_ext.get("stub_ret_hop2") or ())
+                stub_ret_hop3_all |= set(x86_ext.get("stub_ret_hop3") or ())
                 for voff, sb in (x86_ext.get("stub_ret_vtable_calls") or ()):
                     if voff not in stub_ret_vt_all:
                         stub_ret_vt_all[voff] = sb
@@ -3956,6 +4433,9 @@ def emit_profile_from_decomp(
                 x86_only_stubs,
                 profile_imports,
                 iat_stubs,
+                zero_seed_scratch=zero_seed_scratch,
+                iat_ptr_ret_syms=iat_ptr_ret_syms,
+                iat_ptr_ret_vas=iat_ptr_ret_vas,
             )
             if zero_seed_scratch and x86_ptr_ret_vas:
                 for stub_spec in x86_only_stubs.values():
@@ -4133,12 +4613,15 @@ def emit_profile_from_decomp(
         and (
             any(name in ptr_returning_callees for name in ext_callee_stubs)
             or bool(x86_ptr_ret_vas)
+            or bool(iat_ptr_ret_syms)
+            or bool(iat_ptr_ret_vas)
             or any_vtable_ptr_ret
         )
     )
     stub_ret_va = 0x2FFFE000
     stub_ret_sub_off = 0x800
     stub_ret_leaf_off = 0xC00
+    stub_ret_h3_off = 0xE00
     stub_ret_ptr_seeds: list[tuple[int, int]] = []
     stub_ret_vt_seeds: list[tuple[int, int]] = []
     if has_ptr_ret_stubs:
@@ -4146,6 +4629,8 @@ def emit_profile_from_decomp(
             stub_ret_ptr_seeds.append((s1_off, stub_ret_sub_off))
         for s2_off in sorted(stub_ret_hop2_all):
             stub_ret_ptr_seeds.append((stub_ret_sub_off + s2_off, stub_ret_leaf_off))
+        for s3_off in sorted(stub_ret_hop3_all):
+            stub_ret_ptr_seeds.append((stub_ret_leaf_off + s3_off, stub_ret_h3_off))
         for v_off, stdcall_b in sorted(stub_ret_vt_all.items()):
             stub_ret_vt_seeds.append((stub_ret_sub_off + v_off, _get_vtable_stub_va(stdcall_b, False)))
         for v_off, stdcall_b in sorted(stub_ret_h2_vt_all.items()):
@@ -4184,9 +4669,15 @@ def emit_profile_from_decomp(
                     f"[[maybe_unused]] inline std::uint32_t {ext_name}(...) noexcept {{ return 0u; }}"
                 )
         for iat_sym in sorted(iat_cpp_stubs):
-            stub_helper_lines.append(
-                f"[[maybe_unused]] inline std::uint32_t win2win_iat_{iat_sym}(...) noexcept {{ return 0u; }}"
-            )
+            if zero_seed_scratch and iat_sym in iat_ptr_ret_syms:
+                stub_helper_lines.append(
+                    f"[[maybe_unused]] inline std::uintptr_t win2win_iat_{iat_sym}(...) noexcept "
+                    "{ return reinterpret_cast<std::uintptr_t>(g_stub_ret_buf); }"
+                )
+            else:
+                stub_helper_lines.append(
+                    f"[[maybe_unused]] inline std::uint32_t win2win_iat_{iat_sym}(...) noexcept {{ return 0u; }}"
+                )
         stub_helper_lines.append("} // namespace")
         profile_ns = "profile_" + re.sub(r"[^A-Za-z0-9_]", "_", profile_name)
         ns_helper_lines: list[str] = []
@@ -4237,6 +4728,9 @@ def emit_profile_from_decomp(
         "#include <cstdint>",
         "#include <cstring>",
         "#include <type_traits>",
+        "#if defined(_M_IX86) || defined(_M_X64) || defined(__SSE2__)",
+        "#include <emmintrin.h>",
+        "#endif",
         "",
         GHIDRA_INTRINSICS_CPP.strip(),
         "",

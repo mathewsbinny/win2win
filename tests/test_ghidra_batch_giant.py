@@ -2196,6 +2196,175 @@ char FUN_{fn_va:08x}(int *param_1)
                 )
                 self.assertEqual(run_res.returncode, 0, msg=f"run_profile failed:\n{run_res.stdout}\n{run_res.stderr}")
 
+    def test_wave53a_vec16_sse_crtfree_math_reg_indirect_iat_and_stub_h3(self) -> None:
+        """Wave 53A: Vec16 16-byte sub-pieces & SSE intrinsics, CRT-free SQRT/ceil, reg-indirect IAT, STUB_H3, extraout_ECX."""
+        # 1. Normalization of Vec16 (`undefined1 auVar [16]`), `._8_4_`, `._12_4_`, `._0_12_`,
+        #    `*(undefined1 (*)[16])`, 2-arg `rsqrtss`, `movmskps`, `maxps`, `minps`, `divps`, `SQRT`, `ceil`, `floor`.
+        raw_sse_c = """
+uint FUN_00401200(float *param_1)
+{
+    undefined1 auVar1 [16];
+    undefined1 auVar2 [16];
+    undefined1 (*pauVar3) [16];
+    float fVar4;
+    int iVar5;
+    auVar1._0_4_ = param_1[0];
+    auVar1._4_4_ = param_1[1];
+    auVar1._8_4_ = param_1[2];
+    auVar1._12_4_ = param_1[3];
+    auVar2 = auVar1;
+    auVar2 = maxps(auVar1, auVar2);
+    auVar2 = minps(auVar2, auVar1);
+    auVar2 = rsqrtss(auVar2, auVar1);
+    auVar2 = divps(auVar2, auVar1);
+    auVar2._0_12_ = 0u;
+    pauVar3 = (undefined1 (*) [16])param_1;
+    *pauVar3 = auVar2;
+    iVar5 = movmskps(param_1, auVar2);
+    fVar4 = SQRT(param_1[0]) + (float)ceil((double)param_1[1]) + (float)floor((double)param_1[2]);
+    return (uint)iVar5 + auVar1._8_4_ + auVar1._12_4_ + (uint)(fVar4 > 0.0f);
+}
+"""
+        norm = gbg.normalize_ghidra_c(raw_sse_c)
+        self.assertIn("win2win::ghidra_intrinsics::Vec16 auVar1 = {};", norm)
+        self.assertIn("win2win::ghidra_intrinsics::Vec16 auVar2 = {};", norm)
+        self.assertIn("win2win::ghidra_intrinsics::Vec16* pauVar3;", norm)
+        self.assertIn("win2win::ghidra_intrinsics::SET_SUB(auVar1, 8u, 4u, param_1[2]);", norm)
+        self.assertIn("win2win::ghidra_intrinsics::SET_SUB(auVar1, 12u, 4u, param_1[3]);", norm)
+        self.assertIn("win2win::ghidra_intrinsics::SET_SUB(auVar2, 0u, 12u, 0u);", norm)
+        self.assertIn("win2win::ghidra_intrinsics::SUB16_4(auVar1, 8u)", norm)
+        self.assertIn("win2win::ghidra_intrinsics::SUB16_4(auVar1, 12u)", norm)
+        self.assertIn("win2win::ghidra_intrinsics::maxps(", norm)
+        self.assertIn("win2win::ghidra_intrinsics::rsqrtss(", norm)
+        self.assertIn("win2win::ghidra_intrinsics::movmskps(", norm)
+        self.assertIn("win2win::ghidra_intrinsics::ghidra_ceil(", norm)
+        self.assertIn("win2win::ghidra_intrinsics::ghidra_floor(", norm)
+
+        # 2. Register-indirect IAT discovery (`mov edi, [iat_va]; push 1; call edi; mov eax, [eax+4]`) + STUB_H3
+        iat_va = 0x00403000
+        iat_map = {iat_va: "KERNEL32.dll!GetFooPtr"}
+        # mov edi, dword ptr [0x00403000] (8b 3d 00 30 40 00)
+        # push 1                          (6a 01)
+        # call edi                        (ff d7) -> eax = STUB_RET
+        # mov eax, [eax + 4]              (8b 40 04) -> STUB_H1(4)
+        # mov eax, [eax + 8]              (8b 40 08) -> STUB_H2(4, 8)
+        # mov eax, [eax + 0x10]           (8b 40 10) -> STUB_H3(4, 8, 0x10)
+        # mov ecx, [eax + 0x20]           (8b 48 20) -> derefs STUB_H3!
+        # ret                             (c3)
+        code = (
+            b"\x8b\x3d" + struct.pack("<I", iat_va)
+            + b"\x6a\x01\xff\xd7"
+            + b"\x8b\x40\x04\x8b\x40\x08\x8b\x40\x10\x8b\x48\x20\xc3"
+        )
+        ext: dict[str, object] = {}
+        gbg._x86_discover_ptr_fields(
+            code, 0x00401200, has_ecx_ptr=False, ptr_stack_arg_indices=set(), iat_map=iat_map, out_ext=ext
+        )
+        self.assertIn(0x4, ext["stub_ret_hop1"])
+        self.assertIn(0x8, ext["stub_ret_hop2"])
+        self.assertIn(0x10, ext["stub_ret_hop3"])
+
+        pe_bytes, vas = _build_synthetic_pe32()
+        import pefile
+        with pefile.PE(data=pe_bytes, fast_load=True) as pe:
+            prof_imports: dict[str, dict[str, object]] = {}
+            iat_stubs: dict[str, dict[str, object]] = {}
+            iat_ptr_syms: set[str] = set()
+            iat_ptr_vas: set[int] = set()
+            gbg._collect_x86_direct_callees_and_iat(
+                pe, 0x00400000, 0x00401000, 0x00403000, code, 0x00401200, len(code),
+                iat_map, {}, {}, prof_imports, iat_stubs,
+                zero_seed_scratch=True, iat_ptr_ret_syms=iat_ptr_syms, iat_ptr_ret_vas=iat_ptr_vas,
+            )
+            self.assertIn("iat_00403000", prof_imports)
+            self.assertEqual(iat_stubs["stub_iat_00403000"]["stdcall_bytes"], 4)
+            self.assertEqual(iat_stubs["stub_iat_00403000"]["return"], "0x2fffe000")
+            self.assertIn("GetFooPtr", iat_ptr_syms)
+            self.assertIn(iat_va, iat_ptr_vas)
+
+        # 3. End-to-end compile (x86 /W4 /WX + x64 widen + x64 /W4 /WX) of Vec16 + SSE + CRT-free SQRT/ceil/floor
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            pe_path = tmp_path / "synth_w53a.exe"
+            pe_path.write_bytes(pe_bytes)
+            decomp_json = {
+                "schema": gbg.DECOMP_SCHEMA,
+                "tool_version": "12.1.4-mock",
+                "functions": [{
+                    "va": f"0x{vas['giant_leaf']:08x}",
+                    "size": vas["giant_leaf_size"],
+                    "calling_convention": "__cdecl",
+                    "return_type": "uint",
+                    "params": [{"name": "param_1", "type": "float *", "storage": "Stack[0x4]:4"}],
+                    "decompiled_c": raw_sse_c,
+                    "status": "ok",
+                    "error": None,
+                }],
+            }
+            prof_dir = tmp_path / "synth_w53a_prof"
+            gbg.emit_profile_from_decomp(
+                decomp_json,
+                image_path=pe_path,
+                out_dir=prof_dir,
+                profile_name="synth_w53a_prof",
+                zero_seed_scratch=True,
+            )
+            hpp_path = prof_dir / "synth_w53a_prof.hpp"
+            cpp_path = prof_dir / "synth_w53a_prof.cpp"
+            width_report = classify_widths.classify_files([hpp_path])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+
+            manifest_path = tmp_path / "widen_manifest.json"
+            manifest_path.write_text(
+                json.dumps({
+                    "schema": widen_x64.MANIFEST_SCHEMA,
+                    "module": "synth_w53a_prof",
+                    "sources": [str(hpp_path), str(cpp_path)],
+                    "fixed_wire_structs": [],
+                }),
+                encoding="utf-8",
+            )
+            widened_dir = tmp_path / "widened_out"
+            widen_report = widen_x64.run_widening(manifest_path, widened_dir)
+            self.assertEqual(widen_report["status"], "passed", msg=json.dumps(widen_report, indent=2))
+            for f_rep in widen_report["files"]:
+                self.assertEqual(f_rep["violations"], [], msg=json.dumps(f_rep, indent=2))
+
+            msvc32 = _find_msvc_x86_env()
+            if msvc32 is not None:
+                exe_out = tmp_path / "w53a_fixture.exe"
+                cl_proc = subprocess.run(
+                    [
+                        "cl.exe", "/nologo", "/MD", "/O2", "/W4", "/WX", "/std:c++20", "/EHsc",
+                        str(cpp_path), str(prof_dir / "fixture_entry.cpp"),
+                        f"/Fe:{exe_out}",
+                        "/link", "/MACHINE:X86", "/ENTRY:fixture_start", "/SUBSYSTEM:CONSOLE", "kernel32.lib",
+                    ],
+                    env=msvc32, cwd=tmp_path, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(
+                    cl_proc.returncode, 0,
+                    msg=f"MSVC x86 /W4 /WX link (CRT-free SQRT/ceil/Vec16) failed:\n{cl_proc.stdout}\n{cl_proc.stderr}",
+                )
+
+            msvc64 = _find_msvc_x64_env()
+            if msvc64 is not None:
+                cl_exe, env64 = msvc64
+                widened_cpp = next(widened_dir.rglob("synth_w53a_prof.cpp"))
+                obj_out = tmp_path / "w53a_x64.obj"
+                cl64 = subprocess.run(
+                    [
+                        cl_exe, "/nologo", "/c", "/W4", "/WX", "/O2", "/std:c++20", "/EHsc",
+                        f"/I{widened_cpp.parent}", f"/Fo{obj_out}", str(widened_cpp),
+                    ],
+                    env=env64, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(
+                    cl64.returncode, 0,
+                    msg=f"MSVC x64 /W4 /WX failed:\n{cl64.stdout}\n{cl64.stderr}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

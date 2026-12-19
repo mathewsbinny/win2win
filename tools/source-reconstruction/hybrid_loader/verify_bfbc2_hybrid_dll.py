@@ -636,7 +636,7 @@ def main() -> None:
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_giant_49'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_giant_50'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_giant_51'}",
-        *[f"/I{RECON_ROOT / 'profiles' / f'engine_ghidra_giant_{n}'}" for n in range(52, 63)],
+        *[f"/I{RECON_ROOT / 'profiles' / f'engine_ghidra_giant_{n}'}" for n in range(52, 73)],
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_0'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_1'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_2'}",
@@ -661,7 +661,7 @@ def main() -> None:
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_17'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_18'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_19'}",
-        *[f"/I{RECON_ROOT / 'profiles' / f'engine_ghidra_medium_{n}'}" for n in range(20, 31)],
+        *[f"/I{RECON_ROOT / 'profiles' / f'engine_ghidra_medium_{n}'}" for n in range(20, 43)],
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_cfg_simd_0'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_cfg_simd_1'}",
         f"/I{RECON_ROOT / 'profiles' / 'frostbite_called_blockers_17'}",
@@ -1088,7 +1088,7 @@ def main() -> None:
                 ),
                 out / f"w2w_wrap_engine_ghidra_giant_{n}.cpp",
             )[1])(n)
-            for n in range(37, 63)
+            for n in range(37, 73)
         ],
         *[
             RECON_ROOT / "profiles" / f"engine_bulk_cfg_ltcg_{n}" / f"engine_bulk_cfg_ltcg_{n}.cpp"
@@ -1109,7 +1109,7 @@ def main() -> None:
                 ),
                 out / f"w2w_wrap_engine_ghidra_medium_{n}.cpp",
             )[1])(n)
-            for n in range(31)
+            for n in range(43)
         ],
         RECON_ROOT / "profiles" / "engine_bulk_cfg_simd_0" / "engine_bulk_cfg_simd_0.cpp",
         RECON_ROOT / "profiles" / "engine_bulk_cfg_simd_1" / "engine_bulk_cfg_simd_1.cpp",
