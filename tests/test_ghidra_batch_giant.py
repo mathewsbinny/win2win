@@ -1904,6 +1904,124 @@ uint FUN_{fn_va:08x}(uint param_1)
                     msg=f"Multi-profile link failed (duplicate symbols?):\nSTDOUT:\n{p_link.stdout}\nSTDERR:\n{p_link.stderr}",
                 )
 
+    def test_wave51a_deref_globals_ptr_cmp_concat_nan_sub3_and_iat_stubs(self) -> None:
+        """Wave 51A: deref PE globals, ptr comparisons, CONCAT44(ptr), NAN, ._0_3_, and x86/x64 clean compile."""
+        pe_bytes, vas = _build_synthetic_pe32()
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            pe_path = tmp_path / "synth_w51a.exe"
+            pe_path.write_bytes(pe_bytes)
+
+            dat_ptr_va = 0x00403010
+            dat_fn_va = 0x00403020
+            raw_c = f"""
+uint FUN_{vas['giant_leaf']:08x}(int *param_1, uint *param_2, float param_3)
+{{
+    uint uVar1;
+    uint *puVar2;
+    char *apcStack[2];
+    byte *pbVar3;
+    ulonglong uVar4;
+    uVar1 = 0u;
+    pbVar3 = (byte *)param_2;
+    puVar2 = uVar1;
+    apcStack[0] = pbVar3 + 1;
+    uVar1._0_3_ = CONCAT12(1, (ushort)0x200);
+    uVar1 = *(uint **)(param_1 + 1);
+    uVar4 = CONCAT44(param_1, uVar1);
+    if (puVar2 + 1 != (int *)(param_2 + 2)) {{
+        uVar1 = uVar1 + ABS(uVar1);
+    }}
+    if (NAN(param_3)) {{
+        uVar1 = uVar1 + (uint)swi(3);
+    }}
+    if (_DAT_{dat_ptr_va:08x} != (uint *)0x0 && *_DAT_{dat_ptr_va:08x} != 0u) {{
+        (*_DAT_{dat_fn_va:08x})(apcStack[0]);
+    }}
+    return SUB84(uVar4, 0) + uVar1;
+}}
+"""
+            decomp_json = {
+                "schema": gbg.DECOMP_SCHEMA,
+                "tool_version": "12.1.4-mock",
+                "functions": [{
+                    "va": f"0x{vas['giant_leaf']:08x}",
+                    "size": vas["giant_leaf_size"],
+                    "calling_convention": "__cdecl",
+                    "return_type": "uint",
+                    "params": [
+                        {"name": "param_1", "type": "int *", "storage": "Stack[0x4]:4"},
+                        {"name": "param_2", "type": "uint *", "storage": "Stack[0x8]:4"},
+                        {"name": "param_3", "type": "float", "storage": "Stack[0xc]:4"},
+                    ],
+                    "decompiled_c": raw_c,
+                    "status": "ok",
+                    "error": None,
+                }],
+            }
+            prof_dir = tmp_path / "synth_w51a_prof"
+            gbg.emit_profile_from_decomp(
+                decomp_json,
+                image_path=pe_path,
+                out_dir=prof_dir,
+                profile_name="synth_w51a_prof",
+                zero_seed_scratch=True,
+            )
+            hpp_path = prof_dir / "synth_w51a_prof.hpp"
+            cpp_path = prof_dir / "synth_w51a_prof.cpp"
+            cpp_text = cpp_path.read_text(encoding="utf-8")
+
+            # Verify key Wave 51A normalizer rewrites
+            self.assertIn("SET_SUB(uVar1, 0u, 3u,", cpp_text)
+            self.assertIn("std::isnan(param_3)", cpp_text)
+            self.assertIn("win2win::ghidra_intrinsics::swi(3)", cpp_text)
+            self.assertIn("win2win::ghidra_intrinsics::to_uintptr(puVar2 + 1) !=", cpp_text)
+            self.assertIn(f"static std::uint32_t* _DAT_{dat_ptr_va:08x}", cpp_text)
+            self.assertIn(f"static win2win::ghidra_intrinsics::code_fn_t _DAT_{dat_fn_va:08x}", cpp_text)
+            self.assertIn("apcStack[0] = win2win::ghidra_intrinsics::ptr_cast<char*>(pbVar3 + 1);", cpp_text)
+
+            # Gate 1: classify_widths.py -> 0 unknown
+            width_report = classify_widths.classify_files([hpp_path])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+
+            # Gate 2: widen_x64.py -> 0 violations
+            manifest_path = tmp_path / "widen_w51a.json"
+            manifest_path.write_text(
+                json.dumps({
+                    "schema": widen_x64.MANIFEST_SCHEMA,
+                    "module": "synth_w51a_prof",
+                    "sources": [str(hpp_path), str(cpp_path)],
+                    "fixed_wire_structs": [],
+                }),
+                encoding="utf-8",
+            )
+            widened_dir = tmp_path / "widened_w51a"
+            widen_report = widen_x64.run_widening(manifest_path, widened_dir)
+            self.assertEqual(widen_report["status"], "passed", msg=json.dumps(widen_report, indent=2))
+            for f_rep in widen_report["files"]:
+                self.assertEqual(f_rep["violations"], [], msg=json.dumps(f_rep, indent=2))
+
+            # Gate 3: MSVC x86 /W4 /WX + MSVC x64 /W4 /WX /O2
+            msvc32 = _find_msvc_x86_env()
+            if msvc32 is not None:
+                cl32 = shutil.which("cl.exe", path=msvc32.get("Path") or msvc32.get("PATH"))
+                p32 = subprocess.run(
+                    [cl32, "/nologo", "/c", "/W4", "/WX", "/std:c++20", "/EHsc", f"/Fo{tmp_path / 'w51a_x86.obj'}", str(cpp_path)],
+                    env=msvc32, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p32.returncode, 0, msg=f"MSVC x86 failed:\n{p32.stdout}\n{p32.stderr}")
+
+            msvc64 = _find_msvc_x64_env()
+            if msvc64 is not None:
+                cl64, env64 = msvc64
+                widened_cpp = next(widened_dir.rglob("synth_w51a_prof.cpp"))
+                p64 = subprocess.run(
+                    [cl64, "/nologo", "/c", "/W4", "/WX", "/O2", "/std:c++20", "/EHsc", f"/I{widened_cpp.parent}", f"/Fo{tmp_path / 'w51a_x64.obj'}", str(widened_cpp)],
+                    env=env64, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(p64.returncode, 0, msg=f"MSVC x64 failed:\n{p64.stdout}\n{p64.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

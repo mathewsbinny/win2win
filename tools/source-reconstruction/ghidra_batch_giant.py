@@ -75,6 +75,24 @@ DEFAULT_SCRATCH_WORDS = 4096
 # `SBORROW*`, `ROL4`, `ROR4`, `ABS`, `POPCOUNT`, `LZCOUNT`, etc.).
 GHIDRA_INTRINSICS_CPP = r"""namespace win2win::ghidra_intrinsics {
 
+template <typename T>
+inline std::uint32_t to_u32(T v) noexcept {
+    if constexpr (std::is_pointer_v<T>) {
+        return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(v));
+    } else {
+        return static_cast<std::uint32_t>(v);
+    }
+}
+
+template <typename T>
+inline std::int32_t to_i32(T v) noexcept {
+    if constexpr (std::is_pointer_v<T>) {
+        return static_cast<std::int32_t>(static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(v)));
+    } else {
+        return static_cast<std::int32_t>(v);
+    }
+}
+
 inline std::uint16_t CONCAT11(std::uint8_t hi, std::uint8_t lo) noexcept {
     return static_cast<std::uint16_t>((static_cast<std::uint16_t>(hi) << 8u) | static_cast<std::uint16_t>(lo));
 }
@@ -83,12 +101,14 @@ inline std::uint32_t CONCAT22(std::uint16_t hi, std::uint16_t lo) noexcept {
     return (static_cast<std::uint32_t>(hi) << 16u) | static_cast<std::uint32_t>(lo);
 }
 
-inline std::uint32_t CONCAT31(std::uint32_t hi, std::uint8_t lo) noexcept {
-    return ((hi & 0x00FFFFFFu) << 8u) | static_cast<std::uint32_t>(lo);
+template <typename H, typename L>
+inline std::uint32_t CONCAT31(H hi, L lo) noexcept {
+    return ((to_u32(hi) & 0x00FFFFFFu) << 8u) | static_cast<std::uint32_t>(static_cast<std::uint8_t>(lo));
 }
 
-inline std::uint32_t CONCAT13(std::uint8_t hi, std::uint32_t lo) noexcept {
-    return (static_cast<std::uint32_t>(hi) << 24u) | (lo & 0x00FFFFFFu);
+template <typename H, typename L>
+inline std::uint32_t CONCAT13(H hi, L lo) noexcept {
+    return (static_cast<std::uint32_t>(static_cast<std::uint8_t>(hi)) << 24u) | (to_u32(lo) & 0x00FFFFFFu);
 }
 
 inline std::uint32_t CONCAT21(std::uint16_t hi, std::uint8_t lo) noexcept {
@@ -99,24 +119,29 @@ inline std::uint32_t CONCAT12(std::uint8_t hi, std::uint16_t lo) noexcept {
     return (static_cast<std::uint32_t>(hi) << 16u) | static_cast<std::uint32_t>(lo);
 }
 
-inline std::uint64_t CONCAT44(std::uint32_t hi, std::uint32_t lo) noexcept {
-    return (static_cast<std::uint64_t>(hi) << 32u) | static_cast<std::uint64_t>(lo);
+template <typename H, typename L>
+inline std::uint64_t CONCAT44(H hi, L lo) noexcept {
+    return (static_cast<std::uint64_t>(to_u32(hi)) << 32u) | static_cast<std::uint64_t>(to_u32(lo));
 }
 
-inline std::uint64_t CONCAT42(std::uint32_t hi, std::uint16_t lo) noexcept {
-    return (static_cast<std::uint64_t>(hi) << 16u) | static_cast<std::uint64_t>(lo);
+template <typename H, typename L>
+inline std::uint64_t CONCAT42(H hi, L lo) noexcept {
+    return (static_cast<std::uint64_t>(to_u32(hi)) << 16u) | static_cast<std::uint64_t>(static_cast<std::uint16_t>(lo));
 }
 
-inline std::uint64_t CONCAT24(std::uint16_t hi, std::uint32_t lo) noexcept {
-    return (static_cast<std::uint64_t>(hi) << 32u) | static_cast<std::uint64_t>(lo);
+template <typename H, typename L>
+inline std::uint64_t CONCAT24(H hi, L lo) noexcept {
+    return (static_cast<std::uint64_t>(static_cast<std::uint16_t>(hi)) << 32u) | static_cast<std::uint64_t>(to_u32(lo));
 }
 
-inline std::uint64_t CONCAT41(std::uint32_t hi, std::uint8_t lo) noexcept {
-    return (static_cast<std::uint64_t>(hi) << 8u) | static_cast<std::uint64_t>(lo);
+template <typename H, typename L>
+inline std::uint64_t CONCAT41(H hi, L lo) noexcept {
+    return (static_cast<std::uint64_t>(to_u32(hi)) << 8u) | static_cast<std::uint64_t>(static_cast<std::uint8_t>(lo));
 }
 
-inline std::uint64_t CONCAT14(std::uint8_t hi, std::uint32_t lo) noexcept {
-    return (static_cast<std::uint64_t>(hi) << 32u) | static_cast<std::uint64_t>(lo);
+template <typename H, typename L>
+inline std::uint64_t CONCAT14(H hi, L lo) noexcept {
+    return (static_cast<std::uint64_t>(static_cast<std::uint8_t>(hi)) << 32u) | static_cast<std::uint64_t>(to_u32(lo));
 }
 
 inline std::uint64_t CONCAT15(std::uint8_t hi, std::uint64_t lo) noexcept {
@@ -131,8 +156,9 @@ inline std::uint64_t CONCAT17(std::uint8_t hi, std::uint64_t lo) noexcept {
     return (static_cast<std::uint64_t>(hi) << 56u) | (lo & 0x00FFFFFFFFFFFFFFULL);
 }
 
-inline std::uint64_t CONCAT23(std::uint16_t hi, std::uint32_t lo) noexcept {
-    return (static_cast<std::uint64_t>(hi) << 24u) | static_cast<std::uint64_t>(lo & 0x00FFFFFFu);
+template <typename H, typename L>
+inline std::uint64_t CONCAT23(H hi, L lo) noexcept {
+    return (static_cast<std::uint64_t>(static_cast<std::uint16_t>(hi)) << 24u) | static_cast<std::uint64_t>(to_u32(lo) & 0x00FFFFFFu);
 }
 
 inline std::uint64_t CONCAT25(std::uint16_t hi, std::uint64_t lo) noexcept {
@@ -143,24 +169,29 @@ inline std::uint64_t CONCAT26(std::uint16_t hi, std::uint64_t lo) noexcept {
     return (static_cast<std::uint64_t>(hi) << 48u) | (lo & 0x0000FFFFFFFFFFFFULL);
 }
 
-inline std::uint64_t CONCAT32(std::uint32_t hi, std::uint16_t lo) noexcept {
-    return (static_cast<std::uint64_t>(hi & 0x00FFFFFFu) << 16u) | static_cast<std::uint64_t>(lo);
+template <typename H, typename L>
+inline std::uint64_t CONCAT32(H hi, L lo) noexcept {
+    return (static_cast<std::uint64_t>(to_u32(hi) & 0x00FFFFFFu) << 16u) | static_cast<std::uint64_t>(static_cast<std::uint16_t>(lo));
 }
 
-inline std::uint64_t CONCAT33(std::uint32_t hi, std::uint32_t lo) noexcept {
-    return (static_cast<std::uint64_t>(hi & 0x00FFFFFFu) << 24u) | static_cast<std::uint64_t>(lo & 0x00FFFFFFu);
+template <typename H, typename L>
+inline std::uint64_t CONCAT33(H hi, L lo) noexcept {
+    return (static_cast<std::uint64_t>(to_u32(hi) & 0x00FFFFFFu) << 24u) | static_cast<std::uint64_t>(to_u32(lo) & 0x00FFFFFFu);
 }
 
-inline std::uint64_t CONCAT34(std::uint32_t hi, std::uint32_t lo) noexcept {
-    return (static_cast<std::uint64_t>(hi & 0x00FFFFFFu) << 32u) | static_cast<std::uint64_t>(lo);
+template <typename H, typename L>
+inline std::uint64_t CONCAT34(H hi, L lo) noexcept {
+    return (static_cast<std::uint64_t>(to_u32(hi) & 0x00FFFFFFu) << 32u) | static_cast<std::uint64_t>(to_u32(lo));
 }
 
-inline std::uint64_t CONCAT35(std::uint32_t hi, std::uint64_t lo) noexcept {
-    return (static_cast<std::uint64_t>(hi & 0x00FFFFFFu) << 40u) | (lo & 0x000000FFFFFFFFFFULL);
+template <typename H, typename L>
+inline std::uint64_t CONCAT35(H hi, L lo) noexcept {
+    return (static_cast<std::uint64_t>(to_u32(hi) & 0x00FFFFFFu) << 40u) | (static_cast<std::uint64_t>(lo) & 0x000000FFFFFFFFFFULL);
 }
 
-inline std::uint64_t CONCAT43(std::uint32_t hi, std::uint32_t lo) noexcept {
-    return (static_cast<std::uint64_t>(hi) << 24u) | static_cast<std::uint64_t>(lo & 0x00FFFFFFu);
+template <typename H, typename L>
+inline std::uint64_t CONCAT43(H hi, L lo) noexcept {
+    return (static_cast<std::uint64_t>(to_u32(hi)) << 24u) | static_cast<std::uint64_t>(to_u32(lo) & 0x00FFFFFFu);
 }
 
 inline std::uint64_t CONCAT51(std::uint64_t hi, std::uint8_t lo) noexcept {
@@ -229,7 +260,8 @@ inline std::uint32_t ZEXT24(std::uint16_t x) noexcept { return static_cast<std::
 inline std::uint64_t ZEXT28(std::uint16_t x) noexcept { return static_cast<std::uint64_t>(x); }
 inline std::uint32_t ZEXT34(std::uint32_t x) noexcept { return x & 0x00FFFFFFu; }
 inline std::uint64_t ZEXT38(std::uint32_t x) noexcept { return static_cast<std::uint64_t>(x & 0x00FFFFFFu); }
-inline std::uint64_t ZEXT48(std::uint32_t x) noexcept { return static_cast<std::uint64_t>(x); }
+template <typename T>
+inline std::uint64_t ZEXT48(T x) noexcept { return static_cast<std::uint64_t>(to_u32(x)); }
 inline std::uint64_t ZEXT58(std::uint64_t x) noexcept { return x & 0x000000FFFFFFFFFFULL; }
 inline std::uint64_t ZEXT68(std::uint64_t x) noexcept { return x & 0x0000FFFFFFFFFFFFULL; }
 inline std::uint64_t ZEXT78(std::uint64_t x) noexcept { return x & 0x00FFFFFFFFFFFFFFULL; }
@@ -241,7 +273,8 @@ inline std::int32_t SEXT24(std::int16_t x) noexcept { return static_cast<std::in
 inline std::int64_t SEXT28(std::int16_t x) noexcept { return static_cast<std::int64_t>(x); }
 inline std::int32_t SEXT34(std::int32_t x) noexcept { return (x << 8) >> 8; }
 inline std::int64_t SEXT38(std::int32_t x) noexcept { return static_cast<std::int64_t>((x << 8) >> 8); }
-inline std::int64_t SEXT48(std::int32_t x) noexcept { return static_cast<std::int64_t>(x); }
+template <typename T>
+inline std::int64_t SEXT48(T x) noexcept { return static_cast<std::int64_t>(to_i32(x)); }
 
 inline bool CARRY1(std::uint8_t a, std::uint8_t b) noexcept {
     return static_cast<std::uint8_t>(a + b) < a;
@@ -307,8 +340,16 @@ inline std::int32_t ABS(std::int32_t x) noexcept {
     return x < 0 ? static_cast<std::int32_t>(0u - static_cast<std::uint32_t>(x)) : x;
 }
 
+inline std::uint32_t ABS(std::uint32_t x) noexcept {
+    return x;
+}
+
 inline std::int64_t ABS(std::int64_t x) noexcept {
     return x < 0 ? static_cast<std::int64_t>(0ULL - static_cast<std::uint64_t>(x)) : x;
+}
+
+inline std::uint64_t ABS(std::uint64_t x) noexcept {
+    return x;
 }
 
 inline float ABS(float x) noexcept {
@@ -432,24 +473,7 @@ inline std::uintptr_t to_uintptr(T v) noexcept {
 
 inline void LOCK() noexcept {}
 inline void UNLOCK() noexcept {}
-
-template <typename T>
-inline std::uint32_t to_u32(T v) noexcept {
-    if constexpr (std::is_pointer_v<T>) {
-        return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(v));
-    } else {
-        return static_cast<std::uint32_t>(v);
-    }
-}
-
-template <typename T>
-inline std::int32_t to_i32(T v) noexcept {
-    if constexpr (std::is_pointer_v<T>) {
-        return static_cast<std::int32_t>(static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(v)));
-    } else {
-        return static_cast<std::int32_t>(v);
-    }
-}
+inline std::uint32_t swi(...) noexcept { return 0u; }
 
 inline std::uint32_t f32_bits(float f) noexcept {
     std::uint32_t u = 0u;
@@ -479,7 +503,7 @@ template <typename D, typename S, typename N>
 inline void* ghidra_memmove(D dst, S src, N n) noexcept {
     auto* d = ptr_cast<volatile std::uint8_t*>(dst);
     const auto* s = ptr_cast<const volatile std::uint8_t*>(src);
-    const auto count = static_cast<std::size_t>(n);
+    const auto count = static_cast<std::size_t>(to_uintptr(n));
     if (d == s || count == 0u) {
         return ptr_cast<void*>(dst);
     }
@@ -501,7 +525,7 @@ template <typename D, typename S, typename N>
 inline void* ghidra_memcpy(D dst, S src, N n) noexcept {
     auto* d = ptr_cast<volatile std::uint8_t*>(dst);
     const auto* s = ptr_cast<const volatile std::uint8_t*>(src);
-    const auto count = static_cast<std::size_t>(n);
+    const auto count = static_cast<std::size_t>(to_uintptr(n));
     for (std::size_t i = 0u; i < count; ++i) {
         d[i] = s[i];
     }
@@ -513,8 +537,8 @@ inline void* ghidra_memcpy(...) noexcept { return nullptr; }
 template <typename D, typename V, typename N>
 inline void* ghidra_memset(D dst, V val, N n) noexcept {
     auto* d = ptr_cast<volatile std::uint8_t*>(dst);
-    const auto byte_val = static_cast<std::uint8_t>(static_cast<int>(val) & 0xFF);
-    const auto count = static_cast<std::size_t>(n);
+    const auto byte_val = static_cast<std::uint8_t>(to_u32(val) & 0xFFu);
+    const auto count = static_cast<std::size_t>(to_uintptr(n));
     for (std::size_t i = 0u; i < count; ++i) {
         d[i] = byte_val;
     }
@@ -1405,7 +1429,7 @@ def normalize_ghidra_c(raw_c: str) -> str:
     # Normalize Ghidra sub-piece field lvalue assignments on standalone statements:
     # `uVar1._0_4_ = expr;` -> `win2win::ghidra_intrinsics::SET_SUB(uVar1, 0u, 4u, expr);`
     text = re.sub(
-        r"^([ \t]*)([A-Za-z_][A-Za-z0-9_]*)\._([0-7])_([124])_\s*=\s*([^;]+);",
+        r"^([ \t]*)([A-Za-z_][A-Za-z0-9_]*)\._([0-7])_([1234])_\s*=\s*([^;]+);",
         r"\1win2win::ghidra_intrinsics::SET_SUB(\2, \3u, \4u, \5);",
         text,
         flags=re.MULTILINE,
@@ -1454,13 +1478,15 @@ def normalize_ghidra_c(raw_c: str) -> str:
         flags=re.MULTILINE,
     )
 
-    # Normalize Ghidra `CONCAT/SUB/ZEXT/SEXT/CARRY/SCARRY/SBORROW/ROUND/SQRT/LOCK/UNLOCK` calls into
+    # Normalize Ghidra `CONCAT/SUB/ZEXT/SEXT/CARRY/SCARRY/SBORROW/ROUND/SQRT/LOCK/UNLOCK/swi` calls into
     # explicit `win2win::ghidra_intrinsics::` calls (idempotent if already qualified).
     text = re.sub(
-        r"(?<!::)\b((?:CONCAT|SUB|ZEXT|SEXT)\d{2}|(?:S?CARRY|SBORROW)\d|INT_(?:S?CARRY|SBORROW)|ROL[124]|ROR[124]|ABS|ROUND|SQRT|sqrtss|rsqrtss|POPCOUNT|LZCOUNT|LOCK|UNLOCK)\s*\(",
+        r"(?<!::)\b((?:CONCAT|SUB|ZEXT|SEXT)\d{2}|(?:S?CARRY|SBORROW)\d|INT_(?:S?CARRY|SBORROW)|ROL[124]|ROR[124]|ABS|ROUND|SQRT|sqrtss|rsqrtss|POPCOUNT|LZCOUNT|LOCK|UNLOCK|swi)\s*\(",
         r"win2win::ghidra_intrinsics::\1(",
         text,
     )
+    # Route Ghidra `NAN(x)` predicate to `std::isnan(x)` (avoiding `<cmath>`'s float `NAN` macro).
+    text = re.sub(r"(?<!::)\bNAN\s*\(", "std::isnan(", text)
     # Route bare `memmove`/`memcpy`/`memset` through integer-or-pointer-safe wrappers.
     text = re.sub(
         r"(?<!::)\b(memmove|memcpy|memset)\s*\(",
@@ -1931,13 +1957,14 @@ def materialize_ghidra_stack_slots(body: str) -> str:
 def normalize_pointer_to_int_stores(
     body: str,
     params_norm: list[tuple[str, str, bool, bool]],
+    extra_ptr_var_types: dict[str, str] | None = None,
 ) -> str:
     """Convert Ghidra implicit pointer-to-int and mismatched pointer-to-pointer assignments.
 
     - Pointer-into-32-bit-integer-slot stores (`*puVar = p;`, `puVar[i] = &UNK_...;`,
-      `uVar = ptr_cast<...>(...);`) -> `win2win::ghidra_intrinsics::to_u32(...)` / `to_i32(...)`.
-    - Mismatched pointer-variable assignments (`char *pc = &stack0x...;`, `int32_t *pi = puVar;`,
-      `uint32_t ***p3 = p4;`) -> `win2win::ghidra_intrinsics::ptr_cast<TargetPtrType>(rhs)`.
+      `uVar = ptr_cast<...>(...);`, `uVar = *ptr_cast<...**>(...);`) -> `to_u32(...)` / `to_i32(...)`.
+    - Mismatched pointer-variable / pointer-array-element assignments (`char *pc = &stack0x...;`,
+      `int32_t *pi = puVar;`, `uint32_t *p = uVar;`, `apcStack[0] = puVar + off;`) -> `ptr_cast<TargetPtrType>(rhs)`.
     """
     # Collect declared scalar int32/uint32 vars, single-star int32*/uint32* vars, and exact pointer var types.
     u32_ptrs: set[str] = set()
@@ -1946,6 +1973,18 @@ def normalize_pointer_to_int_stores(
     i32_scalars: set[str] = set()
     all_ptr_vars: set[str] = set()
     ptr_var_types: dict[str, str] = {}
+    ptr_array_elem_types: dict[str, str] = {}
+
+    if extra_ptr_var_types:
+        for sym, pt_raw in extra_ptr_var_types.items():
+            pt_clean = re.sub(r"\s+", "", pt_raw)
+            if pt_clean.endswith("*"):
+                all_ptr_vars.add(sym)
+                ptr_var_types[sym] = pt_clean
+                if pt_clean == "std::uint32_t*":
+                    u32_ptrs.add(sym)
+                elif pt_clean == "std::int32_t*":
+                    i32_ptrs.add(sym)
 
     for pt, pn, _is_ptr, _is_reg in params_norm:
         pt_clean = re.sub(r"\s+", "", pt)
@@ -1977,6 +2016,8 @@ def normalize_pointer_to_int_stores(
         is_array = body[m.end() - 1] == "["
         if is_array:
             all_ptr_vars.add(name)
+            if stars:
+                ptr_array_elem_types[name] = f"{base}{stars}"
             continue
         if stars == "*":
             all_ptr_vars.add(name)
@@ -1994,7 +2035,7 @@ def normalize_pointer_to_int_stores(
             elif base == "std::int32_t":
                 i32_scalars.add(name)
 
-    if not (u32_ptrs or i32_ptrs or u32_scalars or i32_scalars or ptr_var_types):
+    if not (u32_ptrs or i32_ptrs or u32_scalars or i32_scalars or ptr_var_types or ptr_array_elem_types):
         return body
 
     ptr_var_alt = "|".join(re.escape(v) for v in sorted(all_ptr_vars, key=len, reverse=True)) if all_ptr_vars else ""
@@ -2007,6 +2048,11 @@ def normalize_pointer_to_int_stores(
             return True
         if r.startswith("win2win::ghidra_intrinsics::ptr_cast<"):
             return True
+        if r.startswith("*win2win::ghidra_intrinsics::ptr_cast<"):
+            # Dereference of a double/multi-star pointer cast yields a pointer value!
+            hdr = r.split("(", 1)[0]
+            if "**>" in hdr:
+                return True
         if r.startswith("const_cast<char*>("):
             return True
         if ptr_var_alt and re.fullmatch(
@@ -2021,23 +2067,48 @@ def normalize_pointer_to_int_stores(
         re.MULTILINE,
     )
 
+    def _wrap_for_ptr_dst(indent: str, lhs: str, dst_type: str, rhs: str, orig: str) -> str:
+        if rhs in ("0", "0x0", "nullptr", "NULL"):
+            return orig
+        if rhs.startswith(f"win2win::ghidra_intrinsics::ptr_cast<{dst_type}>("):
+            return orig
+        if rhs.startswith("const_cast<char*>(") and dst_type == "char*":
+            return orig
+        # Exact same-type pointer variable (optionally with pointer arithmetic +/- offset) needs no cast.
+        m_same = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\s*[+-]\s*.+)?$", rhs)
+        if m_same:
+            base_rhs = m_same.group(1)
+            if base_rhs in ptr_var_types and ptr_var_types[base_rhs] == dst_type:
+                return orig
+        # Wrap address-of, scalar variables, mismatched pointer vars/expressions, and differently-typed ptr_cast.
+        if (
+            rhs.startswith("&")
+            or rhs.startswith("win2win::ghidra_intrinsics::ptr_cast<")
+            or rhs.startswith("const_cast<char*>(")
+            or (m_same is not None and (
+                m_same.group(1) in ptr_var_types
+                or m_same.group(1) in u32_scalars
+                or m_same.group(1) in i32_scalars
+                or m_same.group(1) in all_ptr_vars
+            ))
+            or re.match(r"^(?:func_0x[0-9a-fA-F]{6,8}|FUN_[0-9a-fA-F]{8}|win2win_iat_[A-Za-z0-9_]+)\s*\(", rhs)
+        ):
+            return f"{indent}{lhs} = win2win::ghidra_intrinsics::ptr_cast<{dst_type}>({rhs});"
+        return orig
+
     def _repl(m: re.Match[str]) -> str:
         lhs = m.group("lhs")
         rhs = m.group("rhs").strip()
 
-        # Case 1: LHS is a declared pointer variable receiving an address-of or mismatched pointer variable.
+        # Case 1a: LHS is a declared pointer variable.
         if lhs in ptr_var_types:
-            dst_type = ptr_var_types[lhs]
-            if rhs.startswith("win2win::ghidra_intrinsics::ptr_cast<") or rhs in ("0", "0x0", "nullptr"):
-                return m.group(0)
-            if rhs.startswith("&") and (
-                re.match(r"^&\s*(?:stack0x[0-9a-fA-F]+|UNK_[0-9a-fA-F]{8}|_?DAT_[0-9a-fA-F]{8}|param_\d+)", rhs)
-            ):
-                if dst_type != "std::uint8_t*":
-                    return f"{m.group('indent')}{lhs} = win2win::ghidra_intrinsics::ptr_cast<{dst_type}>({rhs});"
-            elif rhs in ptr_var_types and ptr_var_types[rhs] != dst_type:
-                return f"{m.group('indent')}{lhs} = win2win::ghidra_intrinsics::ptr_cast<{dst_type}>({rhs});"
-            return m.group(0)
+            return _wrap_for_ptr_dst(m.group("indent"), lhs, ptr_var_types[lhs], rhs, m.group(0))
+
+        # Case 1b: LHS is an element of a pointer array (`char *apcStack[...]; apcStack[0] = ...;`).
+        if "[" in lhs and not lhs.startswith("*"):
+            arr_name = lhs.split("[", 1)[0]
+            if arr_name in ptr_array_elem_types:
+                return _wrap_for_ptr_dst(m.group("indent"), lhs, ptr_array_elem_types[arr_name], rhs, m.group(0))
 
         # Case 2: LHS is a 32-bit integer slot receiving a pointer expression.
         if not _is_ptr_rhs(rhs):
@@ -2065,6 +2136,73 @@ def normalize_pointer_to_int_stores(
         return f"{m.group('indent')}{lhs} = win2win::ghidra_intrinsics::{helper}({rhs});"
 
     return assign_re.sub(_repl, body)
+
+
+def normalize_pointer_comparisons(body: str) -> str:
+    """Normalize comparisons involving `ptr_cast<T>(...)` via `to_uintptr(...)` to avoid C2446.
+
+    Ghidra frequently emits `puVar1 + 1 != ptr_cast<std::int32_t*>(...)` or
+    `uStack_36c != ptr_cast<std::int32_t*>(...)` where the two sides have incompatible
+    pointer or integer types in C++20. Wrapping both operands in `to_uintptr(...)`
+    preserves pointer arithmetic and widens cleanly on x64.
+    """
+    marker = "win2win::ghidra_intrinsics::ptr_cast<"
+    if marker not in body:
+        return body
+
+    lhs_expr_re = re.compile(
+        r"(?P<lhs>(?:\*\s*)?[A-Za-z_][A-Za-z0-9_]*(?:\s*\[[^\[\];()]+\])?(?:\s*[+-]\s*(?:0x[0-9a-fA-F]+[uUlL]*|\d+[uUlL]*|[A-Za-z_][A-Za-z0-9_]*))?)\s*(?P<op>==|!=|<=|>=|<|>)\s*$"
+    )
+    out: list[str] = []
+    idx = 0
+    n = len(body)
+    while idx < n:
+        pos = body.find(marker, idx)
+        if pos == -1:
+            out.append(body[idx:])
+            break
+        # Do not rewrite if already wrapped in `to_uintptr(` or dereferenced `*ptr_cast<...>`
+        prefix_chunk = body[idx:pos]
+        if prefix_chunk.rstrip().endswith(("to_uintptr(", "to_intptr(", "to_u32(", "to_i32(", "*")):
+            out.append(body[idx : pos + len(marker)])
+            idx = pos + len(marker)
+            continue
+
+        # Locate end of `ptr_cast<T>(arg)`
+        ang_close = _find_matching_delim(body, pos + len(marker) - 1, "<", ">")
+        if ang_close == -1 or (ang_close + 1) >= n or body[ang_close + 1] != "(":
+            out.append(body[idx : pos + len(marker)])
+            idx = pos + len(marker)
+            continue
+        paren_close = _find_matching_delim(body, ang_close + 1, "(", ")")
+        if paren_close == -1:
+            out.append(body[idx : pos + len(marker)])
+            idx = pos + len(marker)
+            continue
+        cast_end = paren_close + 1
+        cast_expr = body[pos:cast_end]
+
+        # Check `LHS <op> ptr_cast<T>(arg)`
+        m_lhs = lhs_expr_re.search(prefix_chunk)
+        if m_lhs is not None:
+            lhs_start = m_lhs.start("lhs")
+            # Ensure we didn't split in the middle of a `::` or `->` or `.` or `&` or `)` token
+            before_lhs = prefix_chunk[:lhs_start].rstrip()
+            if not before_lhs or before_lhs[-1] in "(,&|!?:;{}\n":
+                lhs_str = m_lhs.group("lhs").strip()
+                op_str = m_lhs.group("op")
+                out.append(prefix_chunk[:lhs_start])
+                out.append(
+                    f"win2win::ghidra_intrinsics::to_uintptr({lhs_str}) {op_str} "
+                    f"win2win::ghidra_intrinsics::to_uintptr({cast_expr})"
+                )
+                idx = cast_end
+                continue
+
+        out.append(body[idx:cast_end])
+        idx = cast_end
+
+    return "".join(out)
 
 
 def _read_pe_bytes_or_bss(pe: pefile.PE, rva: int, width: int) -> bytes | None:
@@ -2095,12 +2233,15 @@ def resolve_pe_data_globals(
     image_base: int,
     existing_globals: dict[str, str],
     mutable_globals: dict[str, tuple[str, str]] | None = None,
+    ptr_globals: dict[str, str] | None = None,
 ) -> None:
     """Resolve Ghidra global data references (`_DAT_`, `DAT_`, `UNK_`, `uRam`, `fRam`, `iRam`, `dRam`)
     from PE sections into C++20 declarations initialized with real PE image bytes.
 
     Written globals are emitted as mutable `static` variables and recorded in `mutable_globals`
     so `win2win_reset_pe_globals()` resets them to their initial PE image bytes before every scenario.
+    Dereferenced `DAT_`/`_DAT_` globals (`*sym` or `sym[...]`) are emitted as pointer types and
+    recorded in `ptr_globals`.
     """
     for m in _PE_GLOBAL_SYM_RE.finditer(body):
         sym = m.group(1)
@@ -2108,6 +2249,13 @@ def resolve_pe_data_globals(
         va = int(m.group(3), 16)
         is_written = bool(re.search(rf"\b{re.escape(sym)}\s*(?:[+\-*/%&|^]?=[^=]|\+\+|--)", body))
         is_addr_taken = bool(re.search(rf"&\s*{re.escape(sym)}\b", body))
+        is_derefed = bool(
+            prefix in ("DAT_", "_DAT_")
+            and (
+                re.search(rf"(?:^|[(\[,=!?:&|+\-*;{{\s])\*\s*{re.escape(sym)}\b", body, re.MULTILINE)
+                or re.search(rf"\b{re.escape(sym)}\s*\[", body)
+            )
+        )
         rva = va - image_base
         if rva < 0:
             continue
@@ -2140,7 +2288,7 @@ def resolve_pe_data_globals(
             continue
 
         # Pure address-taken `DAT_`/`_DAT_` (no bare non-& uses) materializes as a 64-byte PE buffer.
-        if is_addr_taken and prefix in ("DAT_", "_DAT_") and not is_written:
+        if is_addr_taken and prefix in ("DAT_", "_DAT_") and not is_written and not is_derefed:
             bare_uses = re.findall(rf"(?<!&)\b{re.escape(sym)}\b", body)
             if not bare_uses:
                 raw64 = _read_pe_bytes_or_bss(pe, rva, 64)
@@ -2177,6 +2325,24 @@ def resolve_pe_data_globals(
             bits = struct.unpack("<I", raw)[0]
             init_expr = f"0x{bits:08x}u"
             cpp_type = "std::uint32_t"
+        elif is_derefed:
+            bits = struct.unpack("<I", raw)[0]
+            is_fn_ptr_call = bool(re.search(rf"\(\s*\*\s*{re.escape(sym)}\s*\)\s*\(", body))
+            is_char_ptr = bool(
+                re.search(rf"\*\s*{re.escape(sym)}\s*(?:==|!=)\s*'[^']*'", body)
+                or re.search(rf"\b{re.escape(sym)}\s*=\s*win2win::ghidra_intrinsics::ptr_cast<char\*>", body)
+            )
+            if is_fn_ptr_call:
+                cpp_type = "win2win::ghidra_intrinsics::code_fn_t"
+            elif is_char_ptr:
+                cpp_type = "char*"
+            else:
+                cpp_type = "std::uint32_t*"
+            const_kw = ""
+            is_mutable = is_written
+            init_expr = f"win2win::ghidra_intrinsics::ptr_cast<{cpp_type}>(0x{bits:08x}u)"
+            if ptr_globals is not None and cpp_type.endswith("*"):
+                ptr_globals[sym] = cpp_type
         else:
             # `_DAT_xxxxxxxx` or `DAT_xxxxxxxx`: infer float vs uint32_t from surrounding line usage.
             bits = struct.unpack("<I", raw)[0]
@@ -3424,6 +3590,17 @@ def emit_profile_from_decomp(
     iat_stubs: dict[str, dict[str, Any]] = {}
     pe_data_globals: dict[str, str] = {}
     mutable_pe_globals: dict[str, tuple[str, str]] = {}
+    ptr_pe_globals: dict[str, str] = {}
+    iat_cpp_stubs: set[str] = set()
+    _iat_skip_syms = frozenset({
+        "memmove", "memcpy", "memset", "sqrt", "sin", "cos", "tan",
+        "floor", "ceil", "fabs", "pow", "log", "exp", "abs",
+    })
+    pe_iat_sym_names: set[str] = {
+        sym.split("!", 1)[1]
+        for sym in iat_map.values()
+        if "!" in sym and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", sym.split("!", 1)[1])
+    } - _iat_skip_syms
     pe_data_pages: set[tuple[int, int]] = set()
     pe_bss_pages: set[tuple[int, int]] = set()
     needs_ext_stack = False
@@ -3489,15 +3666,29 @@ def emit_profile_from_decomp(
                     calling_conv = "__thiscall"
             body = zero_init_uninitialized_locals(body)
             body = materialize_ghidra_stack_slots(body)
+            if pe_iat_sym_names:
+                def _rewrite_iat_call(m_call: re.Match[str]) -> str:
+                    sym_name = m_call.group(1)
+                    if sym_name in pe_iat_sym_names:
+                        iat_cpp_stubs.add(sym_name)
+                        return f"win2win_iat_{sym_name}("
+                    return m_call.group(0)
+
+                body = re.sub(
+                    r"(?<![A-Za-z0-9_:.])\b([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+                    _rewrite_iat_call,
+                    body,
+                )
             ptr_param_names = {pn for pt, pn, _, _ in params_norm if pt.endswith("*")}
             body = widen_pointer_casts(body, ptr_param_names)
-            body = normalize_pointer_to_int_stores(body, params_norm)
+            resolve_pe_data_globals(body, pe, image_base, pe_data_globals, mutable_pe_globals, ptr_pe_globals)
+            body = normalize_pointer_to_int_stores(body, params_norm, ptr_pe_globals)
+            body = normalize_pointer_comparisons(body)
             float_param_names = {pn for pt, pn, _, _ in params_norm if pt == "float"}
             body = rewrite_float_bit_casts(body, float_param_names)
             params_norm = promote_ptr_like_int_params(body, params_norm)
             if was_ptr_ret:
                 body = wrap_pointer_returns_to_u32(body)
-            resolve_pe_data_globals(body, pe, image_base, pe_data_globals, mutable_pe_globals)
             body_global_vas = {int(m.group(3), 16) for m in _PE_GLOBAL_SYM_RE.finditer(body)}
             _collect_pe_data_regions(
                 pe, image_base, raw_code, va, body_global_vas, pe_data_pages, pe_bss_pages
@@ -3793,7 +3984,7 @@ def emit_profile_from_decomp(
     # Emit <profile_name>.cpp (MSVC /W4 /WX clean!)
     cpp_path = out_dir / f"{profile_name}.cpp"
     stub_helper_lines: list[str] = []
-    if ext_callee_stubs or pe_data_globals or has_ptr_ret_stubs:
+    if ext_callee_stubs or pe_data_globals or has_ptr_ret_stubs or iat_cpp_stubs:
         stub_helper_lines.append("namespace {")
         if has_ptr_ret_stubs:
             stub_helper_lines.extend([
@@ -3822,6 +4013,10 @@ def emit_profile_from_decomp(
                 stub_helper_lines.append(
                     f"[[maybe_unused]] inline std::uint32_t {ext_name}(...) noexcept {{ return 0u; }}"
                 )
+        for iat_sym in sorted(iat_cpp_stubs):
+            stub_helper_lines.append(
+                f"[[maybe_unused]] inline std::uint32_t win2win_iat_{iat_sym}(...) noexcept {{ return 0u; }}"
+            )
         stub_helper_lines.append("} // namespace")
         profile_ns = "profile_" + re.sub(r"[^A-Za-z0-9_]", "_", profile_name)
         ns_helper_lines: list[str] = []
