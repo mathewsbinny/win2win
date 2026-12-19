@@ -210,6 +210,21 @@ COMMANDS: tuple[tuple[str, str | None, str], ...] = (
         "tools/source-reconstruction/win2win_packs.py",
         "List, validate, and scan binaries with clean-room middleware & compiler signature packs",
     ),
+    (
+        "golden-suite",
+        "tools/source-reconstruction/golden_regression_gen.py",
+        "Generate standalone CI golden regression suites from frozen I/O, framebuffer, audio & API traces",
+    ),
+    (
+        "profile",
+        "tools/source-reconstruction/hotspot_profiler.py",
+        "Detect hardware/algorithmic/threading/bridge hotspots and generate interactive Flame Graphs",
+    ),
+    (
+        "optimize",
+        "tools/source-reconstruction/closed_loop_optimizer.py",
+        "Closed-loop Profile -> Optimize -> Prove Parity gate (correctness/ULP + p50/p95/p99 latency)",
+    ),
 )
 
 DEMO_SCRIPT_REL = "demo/quickstart_demo.py"
