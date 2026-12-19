@@ -1,0 +1,152 @@
+{
+  "schema": "win2win.signature-pack.v1",
+  "pack_id": "mfc_atl",
+  "name": "Microsoft Foundation Classes (MFC) & Active Template Library (ATL)",
+  "version": "1.0.0",
+  "category": "framework",
+  "clean_room": true,
+  "description": "Clean-room DLL import, RTTI class hierarchy, public symbol/string marker, calling-convention, and public struct layout pack for MFC and ATL Win32/C++ applications.",
+  "ecosystems": [
+    {
+      "id": "mfc",
+      "name": "Microsoft Foundation Classes (MFC)",
+      "kind": "framework",
+      "era": "1995-present",
+      "calling_conventions": ["__thiscall", "__stdcall", "__cdecl"],
+      "abi_notes": "MFC C++ classes use MSVC __thiscall (this in ecx); message-map handlers and Win32 callbacks use __thiscall/__stdcall.",
+      "signatures": {
+        "dll_imports": [
+          { "pattern": "mfc*.dll", "match": "glob", "weight": 1.0, "label": "mfc*.dll" },
+          { "pattern": "mfc42.dll", "match": "exact", "weight": 0.5, "label": "mfc42.dll" },
+          { "pattern": "mfc42u.dll", "match": "exact", "weight": 0.5, "label": "mfc42u.dll" },
+          { "pattern": "mfc71.dll", "match": "exact", "weight": 0.5, "label": "mfc71.dll" },
+          { "pattern": "mfc80.dll", "match": "exact", "weight": 0.5, "label": "mfc80.dll" },
+          { "pattern": "mfc90.dll", "match": "exact", "weight": 0.5, "label": "mfc90.dll" },
+          { "pattern": "mfc100.dll", "match": "exact", "weight": 0.5, "label": "mfc100.dll" },
+          { "pattern": "mfc120.dll", "match": "exact", "weight": 0.5, "label": "mfc120.dll" },
+          { "pattern": "mfc140.dll", "match": "exact", "weight": 0.5, "label": "mfc140.dll" }
+        ],
+        "symbol_imports": [
+          { "pattern": "AfxWinMain", "match": "substring", "weight": 0.85, "label": "AfxWinMain" },
+          { "pattern": "AfxGetModuleState", "match": "substring", "weight": 0.75, "label": "AfxGetModuleState" },
+          { "pattern": "AfxThrowMemoryException", "match": "substring", "weight": 0.7, "label": "AfxThrowMemoryException" }
+        ],
+        "rtti_patterns": [
+          { "pattern": "\\bCObject\\b|\\.\\?AVCObject@@", "match": "regex", "weight": 0.7, "label": "CObject" },
+          { "pattern": "\\bCCmdTarget\\b|\\.\\?AVCCmdTarget@@", "match": "regex", "weight": 0.85, "label": "CCmdTarget" },
+          { "pattern": "\\bCWinApp\\b|\\.\\?AVCWinApp@@", "match": "regex", "weight": 0.9, "label": "CWinApp" },
+          { "pattern": "\\bCWinThread\\b|\\.\\?AVCWinThread@@", "match": "regex", "weight": 0.75, "label": "CWinThread" },
+          { "pattern": "\\bCWnd\\b|\\.\\?AVCWnd@@", "match": "regex", "weight": 0.75, "label": "CWnd" },
+          { "pattern": "CStringT|\\.\\?AV\\?\\$CStringT@", "match": "regex", "weight": 0.85, "label": "CStringT" }
+        ],
+        "string_markers": [
+          { "pattern": "AFX_MSGMAP", "match": "substring", "weight": 0.85, "label": "AFX_MSGMAP" },
+          { "pattern": "AfxWnd", "match": "substring", "weight": 0.65, "label": "AfxWnd window class" },
+          { "pattern": "AfxFrameOrView", "match": "substring", "weight": 0.75, "label": "AfxFrameOrView window class" },
+          { "pattern": "CRuntimeClass", "match": "substring", "weight": 0.65, "label": "CRuntimeClass" }
+        ],
+        "skeleton_patterns": [
+          {
+            "pattern": "mov eax, mem; ret",
+            "match": "exact",
+            "weight": 0.25,
+            "label": "GetMessageMap / GetRuntimeClass getter stub"
+          }
+        ]
+      },
+      "library_hints": [
+        { "symbol": "CObject::GetRuntimeClass", "calling_convention": "__thiscall", "role": "rtti_accessor", "signature": "CRuntimeClass* __thiscall CObject::GetRuntimeClass(void) const" },
+        { "symbol": "CCmdTarget::GetMessageMap", "calling_convention": "__thiscall", "role": "message_map_accessor", "signature": "const AFX_MSGMAP* __thiscall CCmdTarget::GetMessageMap(void) const" },
+        { "symbol": "CWinApp::InitInstance", "calling_convention": "__thiscall", "role": "app_init", "signature": "BOOL __thiscall CWinApp::InitInstance(void)" }
+      ],
+      "struct_hints": [
+        {
+          "name": "AFX_MSGMAP",
+          "size_32": 8,
+          "alignment": 4,
+          "fields": [
+            { "name": "pfnGetBaseMap", "offset": 0, "type": "const AFX_MSGMAP* (__stdcall *)(void)" },
+            { "name": "lpEntries", "offset": 4, "type": "const AFX_MSGMAP_ENTRY*" }
+          ],
+          "notes": "Public MFC message-map root descriptor."
+        },
+        {
+          "name": "AFX_MSGMAP_ENTRY",
+          "size_32": 24,
+          "alignment": 4,
+          "fields": [
+            { "name": "nMessage", "offset": 0, "type": "uint32_t" },
+            { "name": "nCode", "offset": 4, "type": "uint32_t" },
+            { "name": "nID", "offset": 8, "type": "uint32_t" },
+            { "name": "nLastID", "offset": 12, "type": "uint32_t" },
+            { "name": "nSig", "offset": 16, "type": "uint32_t" },
+            { "name": "pfn", "offset": 20, "type": "void*" }
+          ],
+          "notes": "Public MFC message-map entry record."
+        },
+        {
+          "name": "CRuntimeClass",
+          "size_32": 28,
+          "alignment": 4,
+          "fields": [
+            { "name": "m_lpszClassName", "offset": 0, "type": "const char*" },
+            { "name": "m_nObjectSize", "offset": 4, "type": "int32_t" },
+            { "name": "m_wSchema", "offset": 8, "type": "uint32_t" },
+            { "name": "m_pfnCreateObject", "offset": 12, "type": "void*" },
+            { "name": "m_pfnGetBaseClass", "offset": 16, "type": "void*" },
+            { "name": "m_pNextClass", "offset": 20, "type": "void*" },
+            { "name": "m_pClassInit", "offset": 24, "type": "void*" }
+          ],
+          "notes": "Public MFC dynamic creation / runtime class descriptor."
+        }
+      ]
+    },
+    {
+      "id": "atl",
+      "name": "Active Template Library (ATL)",
+      "kind": "framework",
+      "era": "1996-present",
+      "calling_conventions": ["__stdcall", "__thiscall", "__cdecl"],
+      "abi_notes": "ATL COM interface methods use __stdcall (COM ABI); internal helper templates use MSVC __thiscall.",
+      "signatures": {
+        "dll_imports": [
+          { "pattern": "atl*.dll", "match": "glob", "weight": 0.9, "label": "atl*.dll" }
+        ],
+        "symbol_imports": [
+          { "pattern": "AtlAdvise", "match": "exact", "weight": 0.75, "label": "AtlAdvise" },
+          { "pattern": "AtlAxWinInit", "match": "exact", "weight": 0.85, "label": "AtlAxWinInit" },
+          { "pattern": "AtlInternalQueryInterface", "match": "exact", "weight": 0.85, "label": "AtlInternalQueryInterface" }
+        ],
+        "rtti_patterns": [
+          { "pattern": "CComObjectRootBase", "match": "substring", "weight": 0.95, "label": "CComObjectRootBase" },
+          { "pattern": "CComObjectRootEx", "match": "substring", "weight": 0.9, "label": "CComObjectRootEx" },
+          { "pattern": "CAtlModule", "match": "substring", "weight": 0.85, "label": "CAtlModule" },
+          { "pattern": "CComModule", "match": "substring", "weight": 0.8, "label": "CComModule" },
+          { "pattern": "ATL::", "match": "substring", "weight": 0.65, "label": "ATL namespace RTTI" }
+        ],
+        "string_markers": [
+          { "pattern": "CComObjectRootBase", "match": "substring", "weight": 0.85, "label": "CComObjectRootBase marker" },
+          { "pattern": "AtlAxWin", "match": "substring", "weight": 0.75, "label": "AtlAxWin host window" },
+          { "pattern": "ATL:", "match": "substring", "weight": 0.55, "label": "ATL window class prefix" }
+        ],
+        "skeleton_patterns": []
+      },
+      "library_hints": [
+        { "symbol": "CComObjectRootBase::InternalQueryInterface", "calling_convention": "__stdcall", "role": "com_qi", "signature": "HRESULT __stdcall CComObjectRootBase::InternalQueryInterface(void* pThis, const _ATL_INTMAP_ENTRY* pEntries, REFIID iid, void** ppvObject)" }
+      ],
+      "struct_hints": [
+        {
+          "name": "ATL_INTMAP_ENTRY",
+          "size_32": 12,
+          "alignment": 4,
+          "fields": [
+            { "name": "piid", "offset": 0, "type": "const IID*" },
+            { "name": "dw", "offset": 4, "type": "uintptr_t" },
+            { "name": "pFunc", "offset": 8, "type": "void*" }
+          ],
+          "notes": "Public ATL COM interface-map entry."
+        }
+      ]
+    }
+  ]
+}

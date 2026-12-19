@@ -1,0 +1,302 @@
+{
+  "schema": "win2win.signature-pack.v1",
+  "pack_id": "msvc_crt",
+  "name": "Microsoft Visual C++ CRT (MSVC 6-14)",
+  "version": "1.0.0",
+  "category": "compiler_crt",
+  "clean_room": true,
+  "description": "Clean-room DLL import, public symbol, string marker, calling-convention, normalized mnemonic-skeleton, and public struct layout pack for MSVC 6 through MSVC 14 (VS6-VS2015) C/C++ runtimes.",
+  "ecosystems": [
+    {
+      "id": "msvc_crt_6",
+      "name": "MSVC 6.0 / OS MSVCRT",
+      "kind": "crt",
+      "era": "1998-2003",
+      "calling_conventions": ["__cdecl", "__stdcall", "__thiscall"],
+      "abi_notes": "x86 Win32 MSVC ABI: __cdecl caller-cleanup, __stdcall callee-cleanup, __thiscall passes 'this' in ecx.",
+      "signatures": {
+        "dll_imports": [
+          { "pattern": "msvcrt.dll", "match": "exact", "weight": 0.85, "label": "msvcrt.dll" },
+          { "pattern": "msvcp60.dll", "match": "exact", "weight": 0.95, "label": "msvcp60.dll" },
+          { "pattern": "msvcirt.dll", "match": "exact", "weight": 0.85, "label": "msvcirt.dll" }
+        ],
+        "symbol_imports": [
+          { "pattern": "__p__commode", "match": "exact", "weight": 0.45, "label": "__p__commode" },
+          { "pattern": "__p__fmode", "match": "exact", "weight": 0.45, "label": "__p__fmode" },
+          { "pattern": "__set_app_type", "match": "exact", "weight": 0.45, "label": "__set_app_type" },
+          { "pattern": "_except_handler3", "match": "exact", "weight": 0.6, "label": "_except_handler3" }
+        ],
+        "rtti_patterns": [],
+        "string_markers": [
+          { "pattern": "Microsoft Visual C++ Runtime Library", "match": "substring", "weight": 0.4, "label": "MSVC Runtime banner" }
+        ],
+        "skeleton_patterns": []
+      },
+      "library_hints": [
+        { "symbol": "_except_handler3", "calling_convention": "__cdecl", "role": "seh3_handler", "signature": "int __cdecl _except_handler3(EXCEPTION_RECORD*, void*, CONTEXT*, void*)" }
+      ],
+      "struct_hints": []
+    },
+    {
+      "id": "msvc_crt_71",
+      "name": "MSVC 7.1 (Visual Studio .NET 2003) CRT",
+      "kind": "crt",
+      "era": "2003-2005",
+      "calling_conventions": ["__cdecl", "__stdcall", "__thiscall"],
+      "abi_notes": "MSVC 7.1 Win32 ABI with /GS security cookie support and SEH3.",
+      "signatures": {
+        "dll_imports": [
+          { "pattern": "msvcr71.dll", "match": "exact", "weight": 1.0, "label": "msvcr71.dll" },
+          { "pattern": "msvcr71d.dll", "match": "exact", "weight": 1.0, "label": "msvcr71d.dll" },
+          { "pattern": "msvcp71.dll", "match": "exact", "weight": 0.95, "label": "msvcp71.dll" },
+          { "pattern": "msvcp71d.dll", "match": "exact", "weight": 0.95, "label": "msvcp71d.dll" }
+        ],
+        "symbol_imports": [
+          { "pattern": "__security_error_handler", "match": "exact", "weight": 0.7, "label": "__security_error_handler" }
+        ],
+        "rtti_patterns": [],
+        "string_markers": [
+          { "pattern": "MSVCR71.dll", "match": "substring", "weight": 0.75, "label": "MSVCR71.dll marker" }
+        ],
+        "skeleton_patterns": []
+      },
+      "library_hints": [],
+      "struct_hints": []
+    },
+    {
+      "id": "msvc_crt_80",
+      "name": "MSVC 8.0 (Visual Studio 2005) CRT",
+      "kind": "crt",
+      "era": "2005-2008",
+      "calling_conventions": ["__cdecl", "__stdcall", "__thiscall"],
+      "abi_notes": "MSVC 8.0 Win32 ABI with SEH4 (_except_handler4_common) and SxS manifest CRT.",
+      "signatures": {
+        "dll_imports": [
+          { "pattern": "msvcr80.dll", "match": "exact", "weight": 1.0, "label": "msvcr80.dll" },
+          { "pattern": "msvcr80d.dll", "match": "exact", "weight": 1.0, "label": "msvcr80d.dll" },
+          { "pattern": "msvcp80.dll", "match": "exact", "weight": 0.95, "label": "msvcp80.dll" },
+          { "pattern": "msvcp80d.dll", "match": "exact", "weight": 0.95, "label": "msvcp80d.dll" }
+        ],
+        "symbol_imports": [
+          { "pattern": "_encode_pointer", "match": "exact", "weight": 0.4, "label": "_encode_pointer" },
+          { "pattern": "_decode_pointer", "match": "exact", "weight": 0.4, "label": "_decode_pointer" }
+        ],
+        "rtti_patterns": [],
+        "string_markers": [
+          { "pattern": "Microsoft.VC80.CRT", "match": "substring", "weight": 0.9, "label": "VC80 SxS manifest" }
+        ],
+        "skeleton_patterns": []
+      },
+      "library_hints": [],
+      "struct_hints": []
+    },
+    {
+      "id": "msvc_crt_90",
+      "name": "MSVC 9.0 (Visual Studio 2008) CRT",
+      "kind": "crt",
+      "era": "2008-2012",
+      "calling_conventions": ["__cdecl", "__stdcall", "__thiscall"],
+      "abi_notes": "MSVC 9.0 Win32 ABI with SEH4, /GS cookie, and SxS Microsoft.VC90.CRT.",
+      "signatures": {
+        "dll_imports": [
+          { "pattern": "msvcr90.dll", "match": "exact", "weight": 1.0, "label": "msvcr90.dll" },
+          { "pattern": "msvcr90d.dll", "match": "exact", "weight": 1.0, "label": "msvcr90d.dll" },
+          { "pattern": "msvcp90.dll", "match": "exact", "weight": 0.95, "label": "msvcp90.dll" },
+          { "pattern": "msvcp90d.dll", "match": "exact", "weight": 0.95, "label": "msvcp90d.dll" }
+        ],
+        "symbol_imports": [
+          { "pattern": "_except_handler4_common", "match": "exact", "weight": 0.55, "label": "_except_handler4_common" }
+        ],
+        "rtti_patterns": [],
+        "string_markers": [
+          { "pattern": "Microsoft.VC90.CRT", "match": "substring", "weight": 0.95, "label": "VC90 SxS manifest" }
+        ],
+        "skeleton_patterns": []
+      },
+      "library_hints": [],
+      "struct_hints": []
+    },
+    {
+      "id": "msvc_crt_100",
+      "name": "MSVC 10.0 (Visual Studio 2010) CRT",
+      "kind": "crt",
+      "era": "2010-2013",
+      "calling_conventions": ["__cdecl", "__stdcall", "__thiscall"],
+      "abi_notes": "MSVC 10.0 Win32 ABI (non-SxS MSVCR100.dll).",
+      "signatures": {
+        "dll_imports": [
+          { "pattern": "msvcr100.dll", "match": "exact", "weight": 1.0, "label": "msvcr100.dll" },
+          { "pattern": "msvcr100d.dll", "match": "exact", "weight": 1.0, "label": "msvcr100d.dll" },
+          { "pattern": "msvcp100.dll", "match": "exact", "weight": 0.95, "label": "msvcp100.dll" },
+          { "pattern": "msvcp100d.dll", "match": "exact", "weight": 0.95, "label": "msvcp100d.dll" }
+        ],
+        "symbol_imports": [],
+        "rtti_patterns": [],
+        "string_markers": [
+          { "pattern": "MSVCR100.dll", "match": "substring", "weight": 0.8, "label": "MSVCR100.dll marker" }
+        ],
+        "skeleton_patterns": []
+      },
+      "library_hints": [],
+      "struct_hints": []
+    },
+    {
+      "id": "msvc_crt_120",
+      "name": "MSVC 12.0 (Visual Studio 2013) CRT",
+      "kind": "crt",
+      "era": "2013-2016",
+      "calling_conventions": ["__cdecl", "__stdcall", "__thiscall"],
+      "abi_notes": "MSVC 12.0 Win32 ABI (MSVCR120.dll / MSVCP120.dll).",
+      "signatures": {
+        "dll_imports": [
+          { "pattern": "msvcr120.dll", "match": "exact", "weight": 1.0, "label": "msvcr120.dll" },
+          { "pattern": "msvcr120d.dll", "match": "exact", "weight": 1.0, "label": "msvcr120d.dll" },
+          { "pattern": "msvcp120.dll", "match": "exact", "weight": 0.95, "label": "msvcp120.dll" },
+          { "pattern": "msvcp120d.dll", "match": "exact", "weight": 0.95, "label": "msvcp120d.dll" }
+        ],
+        "symbol_imports": [],
+        "rtti_patterns": [],
+        "string_markers": [
+          { "pattern": "MSVCR120.dll", "match": "substring", "weight": 0.8, "label": "MSVCR120.dll marker" }
+        ],
+        "skeleton_patterns": []
+      },
+      "library_hints": [],
+      "struct_hints": []
+    },
+    {
+      "id": "msvc_crt_140",
+      "name": "MSVC 14.x (Visual Studio 2015+) Universal CRT",
+      "kind": "crt",
+      "era": "2015-present",
+      "calling_conventions": ["__cdecl", "__stdcall", "__thiscall"],
+      "abi_notes": "MSVC 14.x Win32/x64 ABI using VCRUNTIME140.dll and UCRT (ucrtbase.dll / api-ms-win-crt-*).",
+      "signatures": {
+        "dll_imports": [
+          { "pattern": "vcruntime140.dll", "match": "exact", "weight": 1.0, "label": "vcruntime140.dll" },
+          { "pattern": "vcruntime140d.dll", "match": "exact", "weight": 1.0, "label": "vcruntime140d.dll" },
+          { "pattern": "msvcp140.dll", "match": "exact", "weight": 0.95, "label": "msvcp140.dll" },
+          { "pattern": "ucrtbase.dll", "match": "exact", "weight": 0.85, "label": "ucrtbase.dll" },
+          { "pattern": "api-ms-win-crt-*.dll", "match": "glob", "weight": 0.8, "label": "UCRT API set" }
+        ],
+        "symbol_imports": [
+          { "pattern": "__std_exception_copy", "match": "exact", "weight": 0.7, "label": "__std_exception_copy" }
+        ],
+        "rtti_patterns": [],
+        "string_markers": [
+          { "pattern": "VCRUNTIME140.dll", "match": "substring", "weight": 0.8, "label": "VCRUNTIME140.dll marker" }
+        ],
+        "skeleton_patterns": []
+      },
+      "library_hints": [],
+      "struct_hints": []
+    },
+    {
+      "id": "msvc_crt_common",
+      "name": "MSVC C/C++ Runtime Core Conventions",
+      "kind": "compiler",
+      "era": "1998-present",
+      "calling_conventions": ["__cdecl", "__stdcall", "__thiscall"],
+      "abi_notes": "Standard MSVC x86 calling conventions: __cdecl (caller stack cleanup), __stdcall (callee stack cleanup), __thiscall (this in ecx, callee stack cleanup).",
+      "signatures": {
+        "dll_imports": [
+          { "pattern": "msvcr*.dll", "match": "glob", "weight": 0.5, "label": "MSVCR*.dll family" },
+          { "pattern": "msvcp*.dll", "match": "glob", "weight": 0.5, "label": "MSVCP*.dll family" }
+        ],
+        "symbol_imports": [
+          { "pattern": "__security_cookie", "match": "exact", "weight": 0.65, "label": "__security_cookie" },
+          { "pattern": "__security_check_cookie", "match": "exact", "weight": 0.65, "label": "__security_check_cookie" },
+          { "pattern": "__chkstk", "match": "exact", "weight": 0.65, "label": "__chkstk" },
+          { "pattern": "_alloca_probe", "match": "exact", "weight": 0.6, "label": "_alloca_probe" },
+          { "pattern": "_EH_prolog3", "match": "exact", "weight": 0.75, "label": "_EH_prolog3" },
+          { "pattern": "_EH_prolog3_catch", "match": "exact", "weight": 0.75, "label": "_EH_prolog3_catch" },
+          { "pattern": "??2@YAPAXI@Z", "match": "exact", "weight": 0.65, "label": "operator new (x86)" },
+          { "pattern": "??3@YAXPAX@Z", "match": "exact", "weight": 0.65, "label": "operator delete (x86)" },
+          { "pattern": "atexit", "match": "exact", "weight": 0.4, "label": "atexit" },
+          { "pattern": "_onexit", "match": "exact", "weight": 0.45, "label": "_onexit" },
+          { "pattern": "_initterm", "match": "exact", "weight": 0.55, "label": "_initterm" },
+          { "pattern": "__CxxFrameHandler3", "match": "exact", "weight": 0.7, "label": "__CxxFrameHandler3" },
+          { "pattern": "_CxxThrowException", "match": "exact", "weight": 0.65, "label": "_CxxThrowException" }
+        ],
+        "rtti_patterns": [
+          { "pattern": "^\\.\\?A[VUW].+@@$", "match": "regex", "weight": 0.6, "label": "MSVC mangled RTTI TypeDescriptor" },
+          { "pattern": "type_info", "match": "substring", "weight": 0.4, "label": "MSVC type_info" }
+        ],
+        "string_markers": [
+          { "pattern": "__security_cookie", "match": "substring", "weight": 0.5, "label": "__security_cookie marker" },
+          { "pattern": "__chkstk", "match": "substring", "weight": 0.5, "label": "__chkstk marker" },
+          { "pattern": "_EH_prolog3", "match": "substring", "weight": 0.6, "label": "_EH_prolog3 marker" },
+          { "pattern": "operator new", "match": "substring", "weight": 0.3, "label": "operator new marker" },
+          { "pattern": "operator delete", "match": "substring", "weight": 0.3, "label": "operator delete marker" },
+          { "pattern": "R6025", "match": "substring", "weight": 0.6, "label": "MSVC pure virtual call runtime error" }
+        ],
+        "skeleton_patterns": [
+          {
+            "pattern": "push ebp; mov ebp, esp; sub esp, imm; mov eax, mem; xor eax, ebp; mov mem, eax",
+            "match": "substring",
+            "weight": 0.75,
+            "label": "MSVC /GS __security_cookie prologue"
+          },
+          {
+            "pattern": "push ecx; lea ecx, mem; cmp eax, imm; jb rel; sub ecx, imm; test mem, eax",
+            "match": "substring",
+            "weight": 0.75,
+            "label": "MSVC __chkstk stack probe loop"
+          },
+          {
+            "pattern": "push imm; push imm; mov eax, fs:mem; push eax; mov fs:mem, esp",
+            "match": "substring",
+            "weight": 0.75,
+            "label": "MSVC _EH_prolog3 / SEH frame setup"
+          }
+        ]
+      },
+      "library_hints": [
+        { "symbol": "__security_check_cookie", "calling_convention": "__fastcall", "role": "stack_cookie_check", "signature": "void __fastcall __security_check_cookie(uintptr_t cookie)" },
+        { "symbol": "__chkstk", "calling_convention": "__cdecl", "role": "stack_probe", "signature": "void __chkstk(void) /* eax = bytes to probe */" },
+        { "symbol": "_EH_prolog3", "calling_convention": "__cdecl", "role": "seh_frame_prolog", "signature": "void _EH_prolog3(void)" },
+        { "symbol": "operator new", "calling_convention": "__cdecl", "role": "heap_alloc", "signature": "void* __cdecl operator new(size_t size)" },
+        { "symbol": "operator delete", "calling_convention": "__cdecl", "role": "heap_free", "signature": "void __cdecl operator delete(void* ptr)" },
+        { "symbol": "atexit", "calling_convention": "__cdecl", "role": "exit_handler_register", "signature": "int __cdecl atexit(void (__cdecl *func)(void))" }
+      ],
+      "struct_hints": [
+        {
+          "name": "MSVC_TypeDescriptor_x86",
+          "size_32": 12,
+          "alignment": 4,
+          "fields": [
+            { "name": "pVFTable", "offset": 0, "type": "void*" },
+            { "name": "spare", "offset": 4, "type": "void*" },
+            { "name": "name", "offset": 8, "type": "char[1]" }
+          ],
+          "notes": "Public MSVC x86 RTTI TypeDescriptor header."
+        },
+        {
+          "name": "MSVC_RTTICompleteObjectLocator_x86",
+          "size_32": 20,
+          "alignment": 4,
+          "fields": [
+            { "name": "signature", "offset": 0, "type": "uint32_t" },
+            { "name": "offset", "offset": 4, "type": "uint32_t" },
+            { "name": "cdOffset", "offset": 8, "type": "uint32_t" },
+            { "name": "pTypeDescriptor", "offset": 12, "type": "void*" },
+            { "name": "pClassDescriptor", "offset": 16, "type": "void*" }
+          ],
+          "notes": "Public MSVC x86 RTTI CompleteObjectLocator layout."
+        },
+        {
+          "name": "MSVC_EH3_RegistrationNode",
+          "size_32": 16,
+          "alignment": 4,
+          "fields": [
+            { "name": "Next", "offset": 0, "type": "void*" },
+            { "name": "Handler", "offset": 4, "type": "void*" },
+            { "name": "ScopeTable", "offset": 8, "type": "void*" },
+            { "name": "TryLevel", "offset": 12, "type": "int32_t" }
+          ],
+          "notes": "Standard x86 MSVC SEH3 registration record linked via FS:[0]."
+        }
+      ]
+    }
+  ]
+}

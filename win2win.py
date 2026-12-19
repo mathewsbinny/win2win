@@ -195,6 +195,21 @@ COMMANDS: tuple[tuple[str, str | None, str], ...] = (
         "tools/source-reconstruction/security_modernizer.py",
         "Opt-in security hardening, Y2038, >4 GB file, and UTF-8/Unicode modernization passes",
     ),
+    (
+        "refactor-semantic",
+        "tools/source-reconstruction/semantic_refactor.py",
+        "Verification-gated semantic refactoring (renames, enums, docstrings) with auto-rollback",
+    ),
+    (
+        "export-sdk",
+        "tools/source-reconstruction/sdk_exporter.py",
+        "Export a versioned C++20 Modding / Extension SDK (headers, RTTI/vtables, hook registry)",
+    ),
+    (
+        "packs",
+        "tools/source-reconstruction/win2win_packs.py",
+        "List, validate, and scan binaries with clean-room middleware & compiler signature packs",
+    ),
 )
 
 DEMO_SCRIPT_REL = "demo/quickstart_demo.py"

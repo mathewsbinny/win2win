@@ -1,0 +1,123 @@
+{
+  "schema": "win2win.signature-pack.v1",
+  "pack_id": "borland_watcom",
+  "name": "Borland C++ / Delphi & Open Watcom Compilers",
+  "version": "1.0.0",
+  "category": "compiler_crt",
+  "clean_room": true,
+  "description": "Clean-room DLL import, RTTI/symbol marker, register-ABI calling-convention, normalized mnemonic-skeleton, and public struct layout pack for Borland C++ Builder / Delphi and Open Watcom x86 executables.",
+  "ecosystems": [
+    {
+      "id": "borland_delphi",
+      "name": "Borland C++ / Delphi (VCL/RTL)",
+      "kind": "compiler",
+      "era": "1995-2015",
+      "calling_conventions": ["__borland_fastcall", "__register", "__stdcall", "__cdecl"],
+      "abi_notes": "Borland/Delphi default register ABI (__fastcall / register): first 3 integer/pointer args in eax, edx, ecx (left-to-right); Self/this in eax; remaining args on stack, callee cleans stack.",
+      "signatures": {
+        "dll_imports": [
+          { "pattern": "borlndmm.dll", "match": "exact", "weight": 1.0, "label": "borlndmm.dll" },
+          { "pattern": "cc32*.dll", "match": "glob", "weight": 0.9, "label": "Borland C++ RTL cc32*.dll" },
+          { "pattern": "vcl*.bpl", "match": "glob", "weight": 1.0, "label": "Delphi VCL package" },
+          { "pattern": "rtl*.bpl", "match": "glob", "weight": 1.0, "label": "Delphi RTL package" }
+        ],
+        "symbol_imports": [
+          { "pattern": "@System@", "match": "substring", "weight": 0.95, "label": "@System@ mangled symbol" },
+          { "pattern": "@Classes@", "match": "substring", "weight": 0.85, "label": "@Classes@ mangled symbol" },
+          { "pattern": "@Sysutils@", "match": "substring", "weight": 0.85, "label": "@Sysutils@ mangled symbol" },
+          { "pattern": "@Forms@", "match": "substring", "weight": 0.85, "label": "@Forms@ mangled symbol" }
+        ],
+        "rtti_patterns": [
+          { "pattern": "\\bSystem::TObject\\b", "match": "regex", "weight": 1.0, "label": "System::TObject" },
+          { "pattern": "\\bTObject\\b", "match": "regex", "weight": 0.85, "label": "TObject" },
+          { "pattern": "\\bTComponent\\b", "match": "regex", "weight": 0.8, "label": "TComponent" },
+          { "pattern": "\\bTApplication\\b", "match": "regex", "weight": 0.8, "label": "TApplication" },
+          { "pattern": "\\bTForm\\b", "match": "regex", "weight": 0.75, "label": "TForm" }
+        ],
+        "string_markers": [
+          { "pattern": "@System@", "match": "substring", "weight": 0.9, "label": "@System@ symbol marker" },
+          { "pattern": "System::TObject", "match": "substring", "weight": 0.9, "label": "System::TObject marker" },
+          { "pattern": "Borland C++", "match": "substring", "weight": 0.9, "label": "Borland C++ copyright/CRT string" },
+          { "pattern": "Borland Delphi", "match": "substring", "weight": 0.95, "label": "Borland Delphi marker" },
+          { "pattern": "SOFTWARE\\Borland\\Delphi", "match": "substring", "weight": 0.9, "label": "Delphi registry path" }
+        ],
+        "skeleton_patterns": [
+          {
+            "pattern": "push ebp; mov ebp, esp; add esp, imm; mov mem, ecx; mov mem, edx; mov mem, eax",
+            "match": "substring",
+            "weight": 0.85,
+            "label": "Borland/Delphi eax/edx/ecx register-ABI prologue"
+          }
+        ]
+      },
+      "library_hints": [
+        { "symbol": "@System@TObject@Create$qqrv", "calling_convention": "__borland_fastcall", "role": "object_ctor", "signature": "TObject* __register System::TObject::Create(void* self_in_eax, char alloc_in_dl)" },
+        { "symbol": "@System@TObject@Free$qqrv", "calling_convention": "__borland_fastcall", "role": "object_dtor", "signature": "void __register System::TObject::Free(void* self_in_eax)" },
+        { "symbol": "@System@@LStrAsg$qqrpvpxv", "calling_convention": "__borland_fastcall", "role": "ansistring_assign", "signature": "void __register System::_LStrAsg(void* dest_in_eax, const void* src_in_edx)" }
+      ],
+      "struct_hints": [
+        {
+          "name": "Delphi_VMT_Header_x86",
+          "size_32": 76,
+          "alignment": 4,
+          "fields": [
+            { "name": "vmtSelfPtr", "offset": 0, "type": "void*" },
+            { "name": "vmtIntfTable", "offset": 4, "type": "void*" },
+            { "name": "vmtAutoTable", "offset": 8, "type": "void*" },
+            { "name": "vmtInitTable", "offset": 12, "type": "void*" },
+            { "name": "vmtTypeInfo", "offset": 16, "type": "void*" },
+            { "name": "vmtFieldTable", "offset": 20, "type": "void*" },
+            { "name": "vmtMethodTable", "offset": 24, "type": "void*" },
+            { "name": "vmtDynamicTable", "offset": 28, "type": "void*" },
+            { "name": "vmtClassName", "offset": 32, "type": "const uint8_t*" },
+            { "name": "vmtInstanceSize", "offset": 36, "type": "int32_t" },
+            { "name": "vmtParent", "offset": 40, "type": "void**" }
+          ],
+          "notes": "Public Delphi 32-bit VMT negative-offset metadata table (rebased to offset 0 from vmtSelfPtr)."
+        }
+      ]
+    },
+    {
+      "id": "open_watcom",
+      "name": "Open Watcom / Watcom C/C++",
+      "kind": "compiler",
+      "era": "1994-2015",
+      "calling_conventions": ["__watcom_register", "__cdecl", "__stdcall"],
+      "abi_notes": "Watcom 32-bit default register ABI: first 4 integer/pointer arguments passed in eax, edx, ebx, ecx (left-to-right); return in eax; callee cleans stack arguments.",
+      "signatures": {
+        "dll_imports": [
+          { "pattern": "clib3r.dll", "match": "exact", "weight": 0.95, "label": "Watcom register-ABI C runtime DLL" },
+          { "pattern": "clib3s.dll", "match": "exact", "weight": 0.95, "label": "Watcom stack-ABI C runtime DLL" },
+          { "pattern": "math3r.dll", "match": "exact", "weight": 0.9, "label": "Watcom register-ABI math DLL" }
+        ],
+        "symbol_imports": [
+          { "pattern": "__WATCOMC__", "match": "substring", "weight": 0.9, "label": "__WATCOMC__ symbol" },
+          { "pattern": "__CHK", "match": "exact", "weight": 0.7, "label": "Watcom __CHK stack check" },
+          { "pattern": "__STK", "match": "exact", "weight": 0.7, "label": "Watcom __STK stack probe" }
+        ],
+        "rtti_patterns": [
+          { "pattern": "Watcom", "match": "substring", "weight": 0.8, "label": "Watcom RTTI marker" }
+        ],
+        "string_markers": [
+          { "pattern": "WATCOM", "match": "substring", "weight": 0.9, "label": "WATCOM runtime banner" },
+          { "pattern": "Open Watcom", "match": "substring", "weight": 0.95, "label": "Open Watcom banner" },
+          { "pattern": "W32RUN", "match": "substring", "weight": 0.85, "label": "Watcom Win32 extender/runtime" },
+          { "pattern": "Watcom C/C++", "match": "substring", "weight": 0.95, "label": "Watcom C/C++ string" }
+        ],
+        "skeleton_patterns": [
+          {
+            "pattern": "push esi; push edi; mov esi, eax; mov edi, edx; mov mem, ebx; mov mem, ecx",
+            "match": "substring",
+            "weight": 0.85,
+            "label": "Open Watcom eax/edx/ebx/ecx register-ABI prologue"
+          }
+        ]
+      },
+      "library_hints": [
+        { "symbol": "__CHK", "calling_convention": "__watcom_register", "role": "stack_probe", "signature": "void __watcom_register __CHK(size_t bytes_on_stack)" },
+        { "symbol": "__STK", "calling_convention": "__watcom_register", "role": "stack_probe", "signature": "void __watcom_register __STK(size_t bytes_in_eax)" }
+      ],
+      "struct_hints": []
+    }
+  ]
+}

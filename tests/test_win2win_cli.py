@@ -74,8 +74,11 @@ class TestWin2WinCLI(unittest.TestCase):
             "convert-dll",
             "export-cross-platform",
             "modernize",
+            "refactor-semantic",
+            "export-sdk",
+            "packs",
         ]
-        self.assertEqual(len(win2win.COMMANDS), 33)
+        self.assertEqual(len(win2win.COMMANDS), 36)
         for cmd in expected_commands:
             self.assertIn(cmd, out, msg=f"Missing subcommand '{cmd}' in --help")
 
@@ -275,7 +278,7 @@ class TestWin2WinCLI(unittest.TestCase):
             "torture-4gb": "tools/source-reconstruction/above4gb_torture_gate.py",
         }
         registered_names = {name for name, _rel, _desc in win2win.COMMANDS}
-        self.assertEqual(len(win2win.COMMANDS), 33)
+        self.assertEqual(len(win2win.COMMANDS), 36)
         for cmd, rel_path in expected.items():
             self.assertIn(cmd, registered_names)
             self.assertEqual(win2win.DELEGATED_SCRIPTS.get(cmd), rel_path)
@@ -287,7 +290,7 @@ class TestWin2WinCLI(unittest.TestCase):
             "export-cross-platform": "tools/source-reconstruction/cross_platform_emitter.py",
         }
         registered_names = {name for name, _rel, _desc in win2win.COMMANDS}
-        self.assertEqual(len(win2win.COMMANDS), 33)
+        self.assertEqual(len(win2win.COMMANDS), 36)
         for cmd, rel_path in expected.items():
             self.assertIn(cmd, registered_names)
             self.assertEqual(win2win.DELEGATED_SCRIPTS.get(cmd), rel_path)
@@ -295,13 +298,35 @@ class TestWin2WinCLI(unittest.TestCase):
 
     def test_wave61_modernize_mapping(self) -> None:
         registered_names = {name for name, _rel, _desc in win2win.COMMANDS}
-        self.assertEqual(len(win2win.COMMANDS), 33)
+        self.assertEqual(len(win2win.COMMANDS), 36)
         self.assertIn("modernize", registered_names)
         self.assertEqual(
             win2win.DELEGATED_SCRIPTS.get("modernize"),
             "tools/source-reconstruction/security_modernizer.py",
         )
         self.assertNotIn("modernize", win2win.SUBCOMMAND_DELEGATED)
+
+    def test_wave62_delegated_script_mappings(self) -> None:
+        expected = {
+            "refactor-semantic": "tools/source-reconstruction/semantic_refactor.py",
+            "export-sdk": "tools/source-reconstruction/sdk_exporter.py",
+            "packs": "tools/source-reconstruction/win2win_packs.py",
+        }
+        registered_names = {name for name, _rel, _desc in win2win.COMMANDS}
+        self.assertEqual(len(win2win.COMMANDS), 36)
+        for cmd, rel_path in expected.items():
+            self.assertIn(cmd, registered_names)
+            self.assertEqual(win2win.DELEGATED_SCRIPTS.get(cmd), rel_path)
+            self.assertNotIn(cmd, win2win.SUBCOMMAND_DELEGATED)
+            if (REPO_ROOT / rel_path).is_file():
+                with self.subTest(subcommand=cmd):
+                    proc = _run_cli(cmd, "--help")
+                    self.assertEqual(
+                        proc.returncode,
+                        0,
+                        msg=f"{cmd} --help failed: stdout={proc.stdout!r} stderr={proc.stderr!r}",
+                    )
+                    self.assertIn("usage:", proc.stdout.lower())
 
     def test_delegated_subcommand_help(self) -> None:
         subcommands = [
@@ -332,6 +357,9 @@ class TestWin2WinCLI(unittest.TestCase):
             "convert-dll",
             "export-cross-platform",
             "modernize",
+            "refactor-semantic",
+            "export-sdk",
+            "packs",
         ):
             if (REPO_ROOT / win2win.DELEGATED_SCRIPTS[optional_sub]).is_file():
                 subcommands.append(optional_sub)

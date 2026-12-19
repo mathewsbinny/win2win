@@ -1,0 +1,383 @@
+{
+  "schema": "win2win.signature-pack.v1",
+  "pack_id": "game_middleware",
+  "name": "Classic 1998-2015 Game & Engine Middleware",
+  "version": "1.0.0",
+  "category": "middleware",
+  "clean_room": true,
+  "description": "Clean-room DLL import, public RTTI/type-name regex, public symbol/string marker, calling-convention, and public struct layout pack for ubiquitous 1998-2015 game engines and middleware (Havok, Scaleform, PhysX, FMOD, Miles, Bink, RenderWare, Unreal Engine 2/3, Source Engine).",
+  "ecosystems": [
+    {
+      "id": "havok",
+      "name": "Havok Physics / Animation / Behavior",
+      "kind": "middleware",
+      "era": "2000-2015",
+      "calling_conventions": ["__thiscall", "__cdecl"],
+      "abi_notes": "Havok C++ SDK compiled predominantly with MSVC __thiscall on Win32; hkReferencedObject base with 16-byte SIMD alignment.",
+      "signatures": {
+        "dll_imports": [
+          { "pattern": "hkbase*.dll", "match": "glob", "weight": 0.9, "label": "hkbase*.dll" },
+          { "pattern": "hkphysics*.dll", "match": "glob", "weight": 0.95, "label": "hkphysics*.dll" }
+        ],
+        "symbol_imports": [],
+        "rtti_patterns": [
+          { "pattern": "\\bhkReferencedObject\\b|hkReferencedObject@@", "match": "regex", "weight": 0.95, "label": "hkReferencedObject" },
+          { "pattern": "\\bhkArray\\b|hkArrayBase|hkArray@", "match": "regex", "weight": 0.85, "label": "hkArray" },
+          { "pattern": "\\bhkpWorld\\b|hkpWorld@@", "match": "regex", "weight": 0.95, "label": "hkpWorld" },
+          { "pattern": "\\bhkpRigidBody\\b|hkpRigidBody@@", "match": "regex", "weight": 0.85, "label": "hkpRigidBody" },
+          { "pattern": "\\bhkBaseObject\\b|hkBaseObject@@", "match": "regex", "weight": 0.8, "label": "hkBaseObject" },
+          { "pattern": "\\bhkaAnimation\\b|hkaAnimation@@", "match": "regex", "weight": 0.8, "label": "hkaAnimation" }
+        ],
+        "string_markers": [
+          { "pattern": "hkReferencedObject", "match": "substring", "weight": 0.85, "label": "hkReferencedObject string" },
+          { "pattern": "hkpWorld", "match": "substring", "weight": 0.85, "label": "hkpWorld string" },
+          { "pattern": "hkArray", "match": "substring", "weight": 0.7, "label": "hkArray string" },
+          { "pattern": "Havok Physics", "match": "substring", "weight": 0.85, "label": "Havok Physics banner" }
+        ],
+        "skeleton_patterns": []
+      },
+      "library_hints": [
+        { "symbol": "hkReferencedObject::addReference", "calling_convention": "__thiscall", "role": "refcount_inc", "signature": "void __thiscall hkReferencedObject::addReference(void) const" },
+        { "symbol": "hkReferencedObject::removeReference", "calling_convention": "__thiscall", "role": "refcount_dec", "signature": "void __thiscall hkReferencedObject::removeReference(void) const" }
+      ],
+      "struct_hints": [
+        {
+          "name": "hkReferencedObject",
+          "size_32": 8,
+          "alignment": 4,
+          "fields": [
+            { "name": "vftable", "offset": 0, "type": "void**" },
+            { "name": "m_memSizeAndFlags", "offset": 4, "type": "uint16_t" },
+            { "name": "m_referenceCount", "offset": 6, "type": "int16_t" }
+          ],
+          "notes": "Public Havok SDK hkReferencedObject 32-bit header layout."
+        },
+        {
+          "name": "hkArrayBase",
+          "size_32": 12,
+          "alignment": 4,
+          "fields": [
+            { "name": "m_data", "offset": 0, "type": "void*" },
+            { "name": "m_size", "offset": 4, "type": "int32_t" },
+            { "name": "m_capacityAndFlags", "offset": 8, "type": "int32_t" }
+          ],
+          "notes": "Public Havok SDK hkArrayBase 32-bit layout."
+        }
+      ]
+    },
+    {
+      "id": "scaleform",
+      "name": "Scaleform GFx UI Middleware",
+      "kind": "middleware",
+      "era": "2005-2015",
+      "calling_conventions": ["__thiscall", "__cdecl"],
+      "abi_notes": "Scaleform GFx C++ SDK compiled with MSVC __thiscall on Win32.",
+      "signatures": {
+        "dll_imports": [
+          { "pattern": "gfx*.dll", "match": "glob", "weight": 0.65, "label": "gfx*.dll" }
+        ],
+        "symbol_imports": [],
+        "rtti_patterns": [
+          { "pattern": "\\bGFxMovieView\\b|GFxMovieView@@", "match": "regex", "weight": 0.95, "label": "GFxMovieView" },
+          { "pattern": "\\bGMemoryHeap\\b|GMemoryHeap@@", "match": "regex", "weight": 0.95, "label": "GMemoryHeap" },
+          { "pattern": "\\bGFxLoader\\b|GFxLoader@@", "match": "regex", "weight": 0.9, "label": "GFxLoader" },
+          { "pattern": "\\bGFxMovieDef\\b|GFxMovieDef@@", "match": "regex", "weight": 0.85, "label": "GFxMovieDef" },
+          { "pattern": "\\bGRefCountBase\\b|GRefCountImpl", "match": "regex", "weight": 0.8, "label": "GRefCountBase/Impl" }
+        ],
+        "string_markers": [
+          { "pattern": "Scaleform GFx", "match": "substring", "weight": 0.9, "label": "Scaleform GFx banner" },
+          { "pattern": "GFxMovieView", "match": "substring", "weight": 0.85, "label": "GFxMovieView string" },
+          { "pattern": "GMemoryHeap", "match": "substring", "weight": 0.85, "label": "GMemoryHeap string" }
+        ],
+        "skeleton_patterns": []
+      },
+      "library_hints": [
+        { "symbol": "GFxMovieView::Advance", "calling_convention": "__thiscall", "role": "ui_tick", "signature": "void __thiscall GFxMovieView::Advance(float deltaT, unsigned frameCatchUpCount)" },
+        { "symbol": "GFxMovieView::Display", "calling_convention": "__thiscall", "role": "ui_render", "signature": "void __thiscall GFxMovieView::Display(void)" }
+      ],
+      "struct_hints": [
+        {
+          "name": "GRefCountImpl",
+          "size_32": 8,
+          "alignment": 4,
+          "fields": [
+            { "name": "vftable", "offset": 0, "type": "void**" },
+            { "name": "RefCount", "offset": 4, "type": "int32_t" }
+          ],
+          "notes": "Public Scaleform GFx GRefCountImpl base layout."
+        }
+      ]
+    },
+    {
+      "id": "physx",
+      "name": "NVIDIA PhysX / Ageia NovodeX",
+      "kind": "middleware",
+      "era": "2004-present",
+      "calling_conventions": ["__thiscall", "__cdecl"],
+      "abi_notes": "PhysX 2.x (Nx*) and PhysX 3.x (Px*) C++ interfaces use __thiscall; C factory functions use __cdecl.",
+      "signatures": {
+        "dll_imports": [
+          { "pattern": "physxloader.dll", "match": "exact", "weight": 1.0, "label": "PhysXLoader.dll" },
+          { "pattern": "physxcore.dll", "match": "exact", "weight": 1.0, "label": "PhysXCore.dll" },
+          { "pattern": "physx3*.dll", "match": "glob", "weight": 1.0, "label": "PhysX3*.dll" },
+          { "pattern": "nxcharacter.dll", "match": "exact", "weight": 0.9, "label": "NxCharacter.dll" }
+        ],
+        "symbol_imports": [
+          { "pattern": "NxCreatePhysicsSDK", "match": "substring", "weight": 0.95, "label": "NxCreatePhysicsSDK" },
+          { "pattern": "PxCreatePhysics", "match": "substring", "weight": 0.95, "label": "PxCreatePhysics" }
+        ],
+        "rtti_patterns": [
+          { "pattern": "\\bNxScene\\b|NxScene@@", "match": "regex", "weight": 0.95, "label": "NxScene" },
+          { "pattern": "\\bNxPhysicsSDK\\b|NxPhysicsSDK@@", "match": "regex", "weight": 0.9, "label": "NxPhysicsSDK" },
+          { "pattern": "\\bPxPhysics\\b|PxPhysics@@", "match": "regex", "weight": 0.95, "label": "PxPhysics" },
+          { "pattern": "\\bPxScene\\b|PxScene@@", "match": "regex", "weight": 0.9, "label": "PxScene" }
+        ],
+        "string_markers": [
+          { "pattern": "NxScene", "match": "substring", "weight": 0.8, "label": "NxScene string" },
+          { "pattern": "PxPhysics", "match": "substring", "weight": 0.85, "label": "PxPhysics string" },
+          { "pattern": "PhysXLoader", "match": "substring", "weight": 0.85, "label": "PhysXLoader string" }
+        ],
+        "skeleton_patterns": []
+      },
+      "library_hints": [
+        { "symbol": "NxCreatePhysicsSDK", "calling_convention": "__cdecl", "role": "physics_sdk_init", "signature": "NxPhysicsSDK* __cdecl NxCreatePhysicsSDK(uint32_t sdkVersion, void* allocator, void* outputStream, const void* desc, int* errorCode)" },
+        { "symbol": "PxCreatePhysics", "calling_convention": "__cdecl", "role": "physics_sdk_init", "signature": "PxPhysics* __cdecl PxCreatePhysics(uint32_t version, void* foundation, const void* scale, bool trackOutstandingAllocations, void* pvd)" }
+      ],
+      "struct_hints": []
+    },
+    {
+      "id": "fmod",
+      "name": "FMOD Sound System (FMOD Ex / Studio)",
+      "kind": "middleware",
+      "era": "1999-present",
+      "calling_conventions": ["__stdcall", "__cdecl", "__thiscall"],
+      "abi_notes": "FMOD C API uses __stdcall (F_API) on Win32; C++ wrapper methods use __thiscall.",
+      "signatures": {
+        "dll_imports": [
+          { "pattern": "fmodex.dll", "match": "exact", "weight": 1.0, "label": "fmodex.dll" },
+          { "pattern": "fmodex64.dll", "match": "exact", "weight": 1.0, "label": "fmodex64.dll" },
+          { "pattern": "fmod.dll", "match": "exact", "weight": 1.0, "label": "fmod.dll" },
+          { "pattern": "fmod_event.dll", "match": "exact", "weight": 0.95, "label": "fmod_event.dll" },
+          { "pattern": "fmodstudio.dll", "match": "exact", "weight": 1.0, "label": "fmodstudio.dll" }
+        ],
+        "symbol_imports": [
+          { "pattern": "FMOD_System_Create", "match": "substring", "weight": 0.95, "label": "FMOD_System_Create" },
+          { "pattern": "FMOD_System_Init", "match": "substring", "weight": 0.85, "label": "FMOD_System_Init" },
+          { "pattern": "FMOD_System_PlaySound", "match": "substring", "weight": 0.85, "label": "FMOD_System_PlaySound" }
+        ],
+        "rtti_patterns": [
+          { "pattern": "FMOD::System|System@FMOD@@", "match": "regex", "weight": 0.9, "label": "FMOD::System" }
+        ],
+        "string_markers": [
+          { "pattern": "FMOD_System_Create", "match": "substring", "weight": 0.85, "label": "FMOD_System_Create string" },
+          { "pattern": "FMOD Ex", "match": "substring", "weight": 0.85, "label": "FMOD Ex banner" }
+        ],
+        "skeleton_patterns": []
+      },
+      "library_hints": [
+        { "symbol": "FMOD_System_Create", "calling_convention": "__stdcall", "role": "audio_init", "signature": "int __stdcall FMOD_System_Create(void** system)" },
+        { "symbol": "FMOD_System_Init", "calling_convention": "__stdcall", "role": "audio_init", "signature": "int __stdcall FMOD_System_Init(void* system, int maxchannels, uint32_t flags, void* extradriverdata)" }
+      ],
+      "struct_hints": []
+    },
+    {
+      "id": "miles_sound",
+      "name": "RAD Game Tools Miles Sound System",
+      "kind": "middleware",
+      "era": "1995-2015",
+      "calling_conventions": ["__stdcall"],
+      "abi_notes": "Miles Sound System (mss32.dll) exports decorated __stdcall C functions (_AIL_*@N).",
+      "signatures": {
+        "dll_imports": [
+          { "pattern": "mss32.dll", "match": "exact", "weight": 1.0, "label": "mss32.dll" },
+          { "pattern": "mss64.dll", "match": "exact", "weight": 1.0, "label": "mss64.dll" }
+        ],
+        "symbol_imports": [
+          { "pattern": "AIL_startup", "match": "substring", "weight": 0.95, "label": "AIL_startup" },
+          { "pattern": "AIL_open_digital_driver", "match": "substring", "weight": 0.9, "label": "AIL_open_digital_driver" },
+          { "pattern": "AIL_shutdown", "match": "substring", "weight": 0.85, "label": "AIL_shutdown" }
+        ],
+        "rtti_patterns": [],
+        "string_markers": [
+          { "pattern": "Miles Sound System", "match": "substring", "weight": 0.95, "label": "Miles Sound System banner" },
+          { "pattern": "mss32.dll", "match": "substring", "weight": 0.8, "label": "mss32.dll string" }
+        ],
+        "skeleton_patterns": []
+      },
+      "library_hints": [
+        { "symbol": "_AIL_startup@0", "calling_convention": "__stdcall", "role": "audio_init", "signature": "int32_t __stdcall AIL_startup(void)" },
+        { "symbol": "_AIL_open_digital_driver@16", "calling_convention": "__stdcall", "role": "audio_device_open", "signature": "void* __stdcall AIL_open_digital_driver(uint32_t freq, int32_t bits, int32_t channel, uint32_t flags)" }
+      ],
+      "struct_hints": []
+    },
+    {
+      "id": "bink",
+      "name": "RAD Game Tools Bink Video",
+      "kind": "middleware",
+      "era": "1999-present",
+      "calling_conventions": ["__stdcall"],
+      "abi_notes": "Bink Video (binkw32.dll) exports decorated __stdcall C functions (_Bink*@N).",
+      "signatures": {
+        "dll_imports": [
+          { "pattern": "binkw32.dll", "match": "exact", "weight": 1.0, "label": "binkw32.dll" },
+          { "pattern": "bink2w32.dll", "match": "exact", "weight": 1.0, "label": "bink2w32.dll" },
+          { "pattern": "binkw64.dll", "match": "exact", "weight": 1.0, "label": "binkw64.dll" },
+          { "pattern": "bink2w64.dll", "match": "exact", "weight": 1.0, "label": "bink2w64.dll" }
+        ],
+        "symbol_imports": [
+          { "pattern": "_BinkOpen@8", "match": "exact", "weight": 0.95, "label": "_BinkOpen@8" },
+          { "pattern": "_BinkDoFrame@4", "match": "exact", "weight": 0.9, "label": "_BinkDoFrame@4" },
+          { "pattern": "_BinkNextFrame@4", "match": "exact", "weight": 0.85, "label": "_BinkNextFrame@4" },
+          { "pattern": "_BinkClose@4", "match": "exact", "weight": 0.85, "label": "_BinkClose@4" },
+          { "pattern": "BinkOpen", "match": "substring", "weight": 0.8, "label": "BinkOpen" }
+        ],
+        "rtti_patterns": [],
+        "string_markers": [
+          { "pattern": "binkw32.dll", "match": "substring", "weight": 0.8, "label": "binkw32.dll string" },
+          { "pattern": "Bink Video", "match": "substring", "weight": 0.85, "label": "Bink Video banner" }
+        ],
+        "skeleton_patterns": []
+      },
+      "library_hints": [
+        { "symbol": "_BinkOpen@8", "calling_convention": "__stdcall", "role": "video_open", "signature": "void* __stdcall BinkOpen(const char* name, uint32_t flags)" },
+        { "symbol": "_BinkDoFrame@4", "calling_convention": "__stdcall", "role": "video_decode", "signature": "int32_t __stdcall BinkDoFrame(void* bink)" },
+        { "symbol": "_BinkNextFrame@4", "calling_convention": "__stdcall", "role": "video_advance", "signature": "void __stdcall BinkNextFrame(void* bink)" },
+        { "symbol": "_BinkClose@4", "calling_convention": "__stdcall", "role": "video_close", "signature": "void __stdcall BinkClose(void* bink)" }
+      ],
+      "struct_hints": []
+    },
+    {
+      "id": "renderware",
+      "name": "Criterion RenderWare Graphics",
+      "kind": "engine",
+      "era": "1998-2007",
+      "calling_conventions": ["__cdecl"],
+      "abi_notes": "RenderWare Graphics C API (Rw*, Rp*) uses __cdecl on Win32.",
+      "signatures": {
+        "dll_imports": [
+          { "pattern": "rwcore*.dll", "match": "glob", "weight": 0.95, "label": "rwcore*.dll" }
+        ],
+        "symbol_imports": [
+          { "pattern": "RwEngineInit", "match": "exact", "weight": 0.95, "label": "RwEngineInit" },
+          { "pattern": "RpWorldCreate", "match": "exact", "weight": 0.95, "label": "RpWorldCreate" },
+          { "pattern": "RwFrameCreate", "match": "exact", "weight": 0.9, "label": "RwFrameCreate" }
+        ],
+        "rtti_patterns": [
+          { "pattern": "\\bRwFrame\\b", "match": "regex", "weight": 0.9, "label": "RwFrame" },
+          { "pattern": "\\bRpWorld\\b", "match": "regex", "weight": 0.95, "label": "RpWorld" },
+          { "pattern": "\\bRpClump\\b", "match": "regex", "weight": 0.9, "label": "RpClump" },
+          { "pattern": "\\bRpAtomic\\b", "match": "regex", "weight": 0.85, "label": "RpAtomic" }
+        ],
+        "string_markers": [
+          { "pattern": "RenderWare", "match": "substring", "weight": 0.95, "label": "RenderWare banner" },
+          { "pattern": "RwFrame", "match": "substring", "weight": 0.85, "label": "RwFrame marker" },
+          { "pattern": "RpWorld", "match": "substring", "weight": 0.9, "label": "RpWorld marker" }
+        ],
+        "skeleton_patterns": []
+      },
+      "library_hints": [
+        { "symbol": "RwEngineInit", "calling_convention": "__cdecl", "role": "engine_init", "signature": "int __cdecl RwEngineInit(const void* memFuncs, uint32_t initFlags, uint32_t resArenaSize)" },
+        { "symbol": "RpWorldCreate", "calling_convention": "__cdecl", "role": "world_create", "signature": "void* __cdecl RpWorldCreate(const void* boundingBox)" }
+      ],
+      "struct_hints": [
+        {
+          "name": "RwObject",
+          "size_32": 8,
+          "alignment": 4,
+          "fields": [
+            { "name": "type", "offset": 0, "type": "uint8_t" },
+            { "name": "subType", "offset": 1, "type": "uint8_t" },
+            { "name": "flags", "offset": 2, "type": "uint8_t" },
+            { "name": "privateFlags", "offset": 3, "type": "uint8_t" },
+            { "name": "parent", "offset": 4, "type": "void*" }
+          ],
+          "notes": "Public RenderWare RwObject base header (shared by RwFrame, RwCamera, RpAtomic)."
+        }
+      ]
+    },
+    {
+      "id": "unreal_engine",
+      "name": "Epic Unreal Engine 2 / 3",
+      "kind": "engine",
+      "era": "2002-2015",
+      "calling_conventions": ["__thiscall", "__cdecl"],
+      "abi_notes": "Unreal Engine 2/3 C++ classes (UObject, AActor, FName) use MSVC __thiscall on Win32.",
+      "signatures": {
+        "dll_imports": [
+          { "pattern": "core.dll", "match": "exact", "weight": 0.45, "label": "UE Core.dll" },
+          { "pattern": "engine.dll", "match": "exact", "weight": 0.4, "label": "UE Engine.dll" }
+        ],
+        "symbol_imports": [
+          { "pattern": "GWorld", "match": "substring", "weight": 0.8, "label": "GWorld global" },
+          { "pattern": "StaticFindObject", "match": "substring", "weight": 0.85, "label": "UObject::StaticFindObject" }
+        ],
+        "rtti_patterns": [
+          { "pattern": "\\bUObject\\b|UObject@@", "match": "regex", "weight": 0.9, "label": "UObject" },
+          { "pattern": "\\bFName\\b|FName@@", "match": "regex", "weight": 0.85, "label": "FName" },
+          { "pattern": "\\bAActor\\b|AActor@@", "match": "regex", "weight": 0.9, "label": "AActor" },
+          { "pattern": "\\bULevel\\b|ULevel@@", "match": "regex", "weight": 0.85, "label": "ULevel" },
+          { "pattern": "\\bUPackage\\b|UPackage@@", "match": "regex", "weight": 0.8, "label": "UPackage" }
+        ],
+        "string_markers": [
+          { "pattern": "UObject", "match": "substring", "weight": 0.75, "label": "UObject marker" },
+          { "pattern": "GWorld", "match": "substring", "weight": 0.8, "label": "GWorld marker" },
+          { "pattern": "FName", "match": "substring", "weight": 0.7, "label": "FName marker" },
+          { "pattern": "UnrealEngine", "match": "substring", "weight": 0.95, "label": "UnrealEngine marker" }
+        ],
+        "skeleton_patterns": []
+      },
+      "library_hints": [
+        { "symbol": "UObject::ProcessEvent", "calling_convention": "__thiscall", "role": "script_dispatch", "signature": "void __thiscall UObject::ProcessEvent(void* func, void* parms, void* result)" }
+      ],
+      "struct_hints": [
+        {
+          "name": "UE3_FName",
+          "size_32": 8,
+          "alignment": 4,
+          "fields": [
+            { "name": "Index", "offset": 0, "type": "int32_t" },
+            { "name": "Number", "offset": 4, "type": "int32_t" }
+          ],
+          "notes": "Public Unreal Engine 3 FName (Index + instance Number) layout."
+        }
+      ]
+    },
+    {
+      "id": "source_engine",
+      "name": "Valve Source Engine",
+      "kind": "engine",
+      "era": "2004-present",
+      "calling_conventions": ["__thiscall", "__cdecl"],
+      "abi_notes": "Source Engine modules expose CreateInterface (__cdecl) factories returning MSVC __thiscall C++ interfaces.",
+      "signatures": {
+        "dll_imports": [
+          { "pattern": "tier0.dll", "match": "exact", "weight": 1.0, "label": "tier0.dll" },
+          { "pattern": "vstdlib.dll", "match": "exact", "weight": 1.0, "label": "vstdlib.dll" },
+          { "pattern": "materialsystem.dll", "match": "exact", "weight": 0.9, "label": "materialsystem.dll" },
+          { "pattern": "filesystem_stdio.dll", "match": "exact", "weight": 0.9, "label": "filesystem_stdio.dll" }
+        ],
+        "symbol_imports": [
+          { "pattern": "CreateInterface", "match": "exact", "weight": 0.9, "label": "CreateInterface" },
+          { "pattern": "Msg", "match": "exact", "weight": 0.3, "label": "tier0 Msg" },
+          { "pattern": "ConMsg", "match": "exact", "weight": 0.7, "label": "tier0 ConMsg" }
+        ],
+        "rtti_patterns": [
+          { "pattern": "\\bCBaseEntity\\b|CBaseEntity@@", "match": "regex", "weight": 0.95, "label": "CBaseEntity" },
+          { "pattern": "\\bIBaseClientDLL\\b|IBaseClientDLL@@", "match": "regex", "weight": 0.9, "label": "IBaseClientDLL" },
+          { "pattern": "\\bIVEngineClient\\b|IVEngineClient@@", "match": "regex", "weight": 0.9, "label": "IVEngineClient" }
+        ],
+        "string_markers": [
+          { "pattern": "CreateInterface", "match": "substring", "weight": 0.75, "label": "CreateInterface marker" },
+          { "pattern": "CBaseEntity", "match": "substring", "weight": 0.85, "label": "CBaseEntity marker" },
+          { "pattern": "VEngineClient", "match": "substring", "weight": 0.9, "label": "VEngineClient interface version" },
+          { "pattern": "VClient0", "match": "substring", "weight": 0.85, "label": "VClient interface version" }
+        ],
+        "skeleton_patterns": []
+      },
+      "library_hints": [
+        { "symbol": "CreateInterface", "calling_convention": "__cdecl", "role": "interface_factory", "signature": "void* __cdecl CreateInterface(const char* pName, int* pReturnCode)" }
+      ],
+      "struct_hints": []
+    }
+  ]
+}
