@@ -626,5 +626,241 @@ std::uint32_t __cdecl recovered_tail_jmp_direct_00401400(void* self, std::uint32
             )
 
 
+class TestProgramDbPerformanceAndAccuracy(unittest.TestCase):
+    def _create_multi_profiles(self, root: Path, count: int = 12) -> Path:
+        profiles_dir = root / "profiles"
+        for i in range(count):
+            pdir = profiles_dir / f"prof_{i:02d}"
+            pdir.mkdir(parents=True)
+            base_va = 0x00400000 + i * 0x1000
+            regions = {}
+            cpp_lines = ['#include <cstdint>', 'struct Obj { std::uint32_t words[16]; };']
+            for j in range(10):
+                sva = base_va + j * 0x40
+                eva = sva + 0x30
+                rname = f"cg_fn_{sva:08x}"
+                regions[rname] = {"start": f"0x{sva:08x}", "end": f"0x{eva:08x}"}
+                callee_va = 0x00900000 + ((i + j) % 5) * 0x10
+                cpp_lines.append(
+                    f"std::uint32_t __cdecl recovered_{rname}(Obj* self, std::uint32_t self_va, const Ops* ops) {{\n"
+                    f"    ops->invoke_callee(0x{callee_va:08x}u, self_va, 1u, 0u);\n"
+                    f"    return self->words[0u];\n"
+                    f"}}\n"
+                )
+            (pdir / "profile.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "win2win.reconstruction-profile.v1",
+                        "name": f"prof_{i:02d}",
+                        "image_sha256": "abcd1234" * 8,
+                        "regions": regions,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (pdir / f"prof_{i:02d}.cpp").write_text("\n".join(cpp_lines), encoding="utf-8")
+        return profiles_dir
+
+    def test_wal_mode_covering_indexes_and_query_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profiles_dir = self._create_multi_profiles(root, count=4)
+            db_path = root / "wal_idx.sqlite"
+            program_db.build_program_db(profiles_dir, db_path, max_workers=2)
+
+            conn = sqlite3.connect(str(db_path))
+            try:
+                journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+                self.assertEqual(str(journal_mode).lower(), "wal")
+
+                indexes = {
+                    r[0]
+                    for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")
+                }
+                self.assertIn("idx_functions_va_end", indexes)
+                self.assertIn("idx_callees_callee_va", indexes)
+                self.assertIn("idx_functions_profile", indexes)
+
+                # Verify O(log N) indexed range search (no full table scan)
+                range_plan = " ".join(
+                    str(r[3])
+                    for r in conn.execute(
+                        "EXPLAIN QUERY PLAN SELECT va, end_va FROM functions "
+                        "WHERE va <= ? ORDER BY va DESC LIMIT 1",
+                        (0x00401010,),
+                    ).fetchall()
+                )
+                self.assertIn("SEARCH functions USING", range_plan)
+                self.assertNotIn("SCAN functions", range_plan)
+
+                # Verify covering index for reverse-caller lookups
+                rev_plan = " ".join(
+                    str(r[3])
+                    for r in conn.execute(
+                        "EXPLAIN QUERY PLAN SELECT caller_va, count FROM callees WHERE callee_va = ?",
+                        (0x00900000,),
+                    ).fetchall()
+                )
+                self.assertIn("idx_callees_callee_va", rev_plan)
+                self.assertIn("COVERING INDEX", rev_plan)
+            finally:
+                conn.close()
+
+    def test_find_function_containing_va_range_lookup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profiles_dir = self._create_multi_profiles(root, count=2)
+            db_path = root / "range.sqlite"
+            program_db.build_program_db(profiles_dir, db_path)
+
+            # Function 0: [0x00400000, 0x00400030), gap [0x00400030, 0x00400040)
+            hit_start = program_db.find_function_containing_va(db_path, 0x00400000)
+            self.assertIsNotNone(hit_start)
+            self.assertEqual(hit_start["va"], "0x00400000")
+            self.assertEqual(hit_start["end_va"], "0x00400030")
+
+            hit_mid = program_db.find_function_containing_va(db_path, "0x00400018")
+            self.assertIsNotNone(hit_mid)
+            self.assertEqual(hit_mid["va"], "0x00400000")
+
+            hit_last_byte = program_db.find_function_containing_va(db_path, 0x0040002F)
+            self.assertIsNotNone(hit_last_byte)
+            self.assertEqual(hit_last_byte["va"], "0x00400000")
+
+            # Exclusive end_va & gap must return None
+            self.assertIsNone(program_db.find_function_containing_va(db_path, 0x00400030))
+            self.assertIsNone(program_db.find_function_containing_va(db_path, 0x00400038))
+            self.assertIsNone(program_db.find_function_containing_va(db_path, 0x003FFFF0))
+
+            # Works with an existing open sqlite3.Connection too
+            conn = program_db._open_readonly(db_path)
+            try:
+                hit_conn = program_db.find_function_containing_va(conn, 0x00401045)
+                self.assertIsNotNone(hit_conn)
+                self.assertEqual(hit_conn["va"], "0x00401040")
+                self.assertEqual(hit_conn["profile"], "prof_01")
+            finally:
+                conn.close()
+
+    def test_parallel_profile_ingestion_matches_serial_deterministically(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profiles_dir = self._create_multi_profiles(root, count=12)
+            db_serial = root / "serial.sqlite"
+            db_parallel = root / "parallel.sqlite"
+
+            stats_s = program_db.build_program_db(profiles_dir, db_serial, max_workers=1)
+            stats_p = program_db.build_program_db(profiles_dir, db_parallel, max_workers=4)
+
+            self.assertEqual(stats_s["workers_used"], 1)
+            self.assertEqual(stats_p["workers_used"], 4)
+            self.assertEqual(stats_s["total_profiles"], 12)
+            self.assertEqual(stats_p["total_profiles"], 12)
+            self.assertEqual(stats_s["total_functions"], stats_p["total_functions"])
+            self.assertEqual(stats_s["total_callee_edges"], stats_p["total_callee_edges"])
+            self.assertEqual(stats_s["scc_count"], stats_p["scc_count"])
+
+            conn_s = sqlite3.connect(str(db_serial))
+            conn_p = sqlite3.connect(str(db_parallel))
+            try:
+                for query in (
+                    "SELECT va, end_va, profile, region_name, symbol FROM functions ORDER BY va",
+                    "SELECT caller_va, callee_va, call_kind, count FROM callees ORDER BY caller_va, callee_va",
+                    "SELECT va, scc_id, scc_size, topo_rank FROM call_graph_order ORDER BY va",
+                    "SELECT va, calling_convention, stack_cleanup_bytes, param_count FROM callee_signatures ORDER BY va",
+                ):
+                    self.assertEqual(
+                        conn_s.execute(query).fetchall(),
+                        conn_p.execute(query).fetchall(),
+                    )
+            finally:
+                conn_s.close()
+                conn_p.close()
+
+    def test_scc_cycle_validation_and_signature_conflict_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profiles_dir = root / "profiles"
+            p = profiles_dir / "synth_conflicts"
+            p.mkdir(parents=True)
+
+            # Mutual recursion: 0x00401000 <-> 0x00401100
+            # Direct self-recursion: 0x00401200 -> 0x00401200
+            # Signature conflicts:
+            #   1. 0x00401000: code_hex has `ret 8` (c2 08 00) while scenario has expected_cleanup=4 (0 bytes)
+            #   2. Unrecovered 0x00900500: called once with this_va=self_va, argc=1 and once with this_va=0u, argc=2
+            (p / "profile.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "win2win.reconstruction-profile.v1",
+                        "name": "synth_conflicts",
+                        "image_sha256": "11223344" * 8,
+                        "regions": {
+                            "sub_00401000": {
+                                "start": "0x00401000",
+                                "end": "0x00401020",
+                                "code_hex": "558becc20800",
+                            },
+                            "sub_00401100": {
+                                "start": "0x00401100",
+                                "end": "0x00401120",
+                                "code_hex": "c3",
+                            },
+                            "sub_00401200": {
+                                "start": "0x00401200",
+                                "end": "0x00401220",
+                                "code_hex": "c3",
+                            },
+                        },
+                        "scenarios": [
+                            {
+                                "name": "s_conflict",
+                                "calls": [
+                                    {"entry": "0x00401000", "args": [1, 2], "expected_cleanup": 4},
+                                ],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (p / "synth_conflicts.cpp").write_text(
+                """
+std::uint32_t __cdecl sub_00401000(void* self, std::uint32_t self_va, const Ops* ops) {
+    ops->invoke_callee(0x00401100u, self_va, 0u);
+    ops->invoke_callee(0x00900500u, self_va, 1u, 11u);
+    return 0u;
+}
+std::uint32_t __cdecl sub_00401100(void* self, std::uint32_t self_va, const Ops* ops) {
+    ops->invoke_callee(0x00401000u, self_va, 0u);
+    ops->invoke_callee(0x00900500u, 0u, 2u, 22u, 33u);
+    return 0u;
+}
+std::uint32_t __cdecl sub_00401200(void* self, std::uint32_t self_va, const Ops* ops) {
+    ops->invoke_callee(0x00401200u, self_va, 0u);
+    return 0u;
+}
+""",
+                encoding="utf-8",
+            )
+
+            db_path = root / "conflicts.sqlite"
+            stats = program_db.build_program_db(profiles_dir, db_path)
+            self.assertTrue(stats["scc_validation_ok"])
+            # 1 mutual cycle (0x401000 <-> 0x401100) + 1 direct self-recursion (0x401200 -> 0x401200)
+            self.assertEqual(stats["scc_cycle_count"], 2)
+            self.assertGreaterEqual(stats["signature_conflicts"], 3)
+
+            conflict_kinds = {c["kind"] for c in stats["signature_conflict_details"]}
+            self.assertIn("stack_cleanup_mismatch", conflict_kinds)
+            self.assertIn("callsite_ecx_conflict", conflict_kinds)
+            self.assertIn("callsite_argc_conflict", conflict_kinds)
+
+            summary = program_db.query_summary(db_path)
+            self.assertEqual(summary["scc_cycle_count"], 2)
+            self.assertTrue(summary["scc_validation_ok"])
+            self.assertEqual(summary["signature_conflicts"], stats["signature_conflicts"])
+
+
 if __name__ == "__main__":
     unittest.main()

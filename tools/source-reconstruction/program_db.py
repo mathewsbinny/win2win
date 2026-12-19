@@ -18,8 +18,10 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -513,6 +515,192 @@ def compute_call_graph_order(
     return sccs_meta, node_order
 
 
+def validate_tarjan_scc(
+    sccs_meta: list[dict[str, Any]],
+    node_order: Mapping[int, tuple[int, int, int]],
+    edges: Mapping[int, Iterable[int]],
+) -> dict[str, Any]:
+    """Validate Tarjan SCC condensation-DAG invariants and count cyclic SCCs.
+
+    Counts both mutual-recursion SCCs (``size > 1``) and direct self-recursion
+    cycles (``size == 1`` with edge ``u -> u``).
+    """
+    errors: list[str] = []
+    edge_sets: dict[int, set[int]] = {u: set(vs) for u, vs in edges.items()}
+
+    seen_nodes: set[int] = set()
+    mutual_cycle_sccs = 0
+    self_loop_sccs = 0
+
+    for scc in sccs_meta:
+        scc_id = int(scc["scc_id"])
+        rank = int(scc["topo_rank"])
+        members = [int(v) for v in scc["members"]]
+        member_set = set(members)
+        if len(members) != int(scc["size"]):
+            errors.append(f"SCC {scc_id}: size mismatch ({len(members)} != {scc['size']})")
+        for va in members:
+            if va in seen_nodes:
+                errors.append(f"Node {format_va(va)} appears in multiple SCCs")
+            seen_nodes.add(va)
+            order_entry = node_order.get(va)
+            if order_entry != (scc_id, rank, len(members)):
+                errors.append(f"Node {format_va(va)} order mismatch: {order_entry}")
+        if len(members) > 1:
+            mutual_cycle_sccs += 1
+            for va in members:
+                if not (edge_sets.get(va, set()) & member_set):
+                    errors.append(
+                        f"SCC {scc_id} member {format_va(va)} has no in-SCC outgoing edge"
+                    )
+        elif len(members) == 1:
+            u = members[0]
+            if u in edge_sets.get(u, set()):
+                self_loop_sccs += 1
+
+    for u, vs in edge_sets.items():
+        if u not in node_order:
+            continue
+        u_scc, u_rank, _ = node_order[u]
+        for v in vs:
+            if v not in node_order:
+                continue
+            v_scc, v_rank, _ = node_order[v]
+            if u_scc == v_scc:
+                if u_rank != v_rank:
+                    errors.append(
+                        f"Same-SCC rank mismatch for edge {format_va(u)}->{format_va(v)}"
+                    )
+            elif v_rank >= u_rank:
+                errors.append(
+                    f"Condensation DAG violation: {format_va(u)} (rank {u_rank}) -> "
+                    f"{format_va(v)} (rank {v_rank})"
+                )
+
+    return {
+        "valid": len(errors) == 0,
+        "errors": errors,
+        "scc_cycle_count": mutual_cycle_sccs + self_loop_sccs,
+        "mutual_cycle_sccs": mutual_cycle_sccs,
+        "self_loop_sccs": self_loop_sccs,
+    }
+
+
+def detect_signature_conflicts(
+    base_signatures: Mapping[int, Mapping[str, Any]],
+    call_site_hints: Mapping[int, list[tuple[bool, int | None]]],
+    call_spec_by_va: Mapping[int, Mapping[str, Any]],
+    code_info_by_va: Mapping[int, Mapping[str, Any]],
+    proto_by_va: Mapping[int, Mapping[str, Any]],
+    region_meta_by_va: Mapping[int, Mapping[str, Any]],
+    cross_profile_sigs: Mapping[int, list[tuple[str, str | None, int | None]]] | None = None,
+) -> list[dict[str, Any]]:
+    """Detect ABI/callee-signature conflicts across profiles, code bytes, scenarios, and call sites."""
+    conflicts: list[dict[str, Any]] = []
+
+    # 1. Scenario expected_cleanup vs machine-code epilogue ret N conflict
+    for va in sorted(set(call_spec_by_va.keys()) & set(code_info_by_va.keys())):
+        spec_clean = call_spec_by_va[va].get("stack_cleanup_bytes")
+        code_clean = code_info_by_va[va].get("stack_cleanup_bytes")
+        if spec_clean is not None and code_clean is not None and int(spec_clean) != int(code_clean):
+            conflicts.append(
+                {
+                    "va": format_va(va),
+                    "kind": "stack_cleanup_mismatch",
+                    "detail": f"scenario cleanup={spec_clean} vs code_hex cleanup={code_clean}",
+                }
+            )
+
+    # 2. Explicit profile region calling_convention vs prototype explicit calling_convention
+    for va in sorted(set(region_meta_by_va.keys()) & set(proto_by_va.keys())):
+        rmeta_cc = region_meta_by_va[va].get("calling_convention")
+        proto_cc = proto_by_va[va].get("explicit_cc")
+        if (
+            isinstance(rmeta_cc, str)
+            and rmeta_cc
+            and isinstance(proto_cc, str)
+            and proto_cc
+            and rmeta_cc != proto_cc
+        ):
+            conflicts.append(
+                {
+                    "va": format_va(va),
+                    "kind": "calling_convention_mismatch",
+                    "detail": f"region_meta={rmeta_cc} vs proto={proto_cc}",
+                }
+            )
+
+    # 3. Cross-profile signature disagreements for the same VA
+    if cross_profile_sigs:
+        for va, entries in sorted(cross_profile_sigs.items()):
+            if len(entries) < 2:
+                continue
+            ccs = {cc for _, cc, _ in entries if cc}
+            cleanups = {cl for _, _, cl in entries if cl is not None}
+            if len(ccs) > 1:
+                conflicts.append(
+                    {
+                        "va": format_va(va),
+                        "kind": "cross_profile_cc_conflict",
+                        "detail": f"profiles disagree on calling_convention: {sorted(ccs)}",
+                    }
+                )
+            if len(cleanups) > 1:
+                conflicts.append(
+                    {
+                        "va": format_va(va),
+                        "kind": "cross_profile_cleanup_conflict",
+                        "detail": f"profiles disagree on stack_cleanup_bytes: {sorted(cleanups)}",
+                    }
+                )
+
+    # 4. Call-site consistency checks (among call sites and against verified signatures)
+    for callee_va, hints in sorted(call_site_hints.items()):
+        if not hints:
+            continue
+        ecx_vals = {bool(h[0]) for h in hints}
+        argc_vals = {int(h[1]) for h in hints if h[1] is not None}
+        if len(ecx_vals) > 1:
+            conflicts.append(
+                {
+                    "va": format_va(callee_va),
+                    "kind": "callsite_ecx_conflict",
+                    "detail": "call sites disagree on non-zero this_va (uses_ecx)",
+                }
+            )
+        if len(argc_vals) > 1:
+            conflicts.append(
+                {
+                    "va": format_va(callee_va),
+                    "kind": "callsite_argc_conflict",
+                    "detail": f"call sites disagree on argc: {sorted(argc_vals)}",
+                }
+            )
+
+        sig = base_signatures.get(callee_va)
+        if sig is not None:
+            sig_ecx = bool(sig["uses_ecx"])
+            if len(ecx_vals) == 1 and next(iter(ecx_vals)) != sig_ecx:
+                conflicts.append(
+                    {
+                        "va": format_va(callee_va),
+                        "kind": "callsite_vs_verified_ecx_conflict",
+                        "detail": f"call sites uses_ecx={next(iter(ecx_vals))} vs verified uses_ecx={sig_ecx}",
+                    }
+                )
+            sig_params = int(sig["param_count"])
+            if len(argc_vals) == 1 and sig_params > 0 and next(iter(argc_vals)) != sig_params:
+                conflicts.append(
+                    {
+                        "va": format_va(callee_va),
+                        "kind": "callsite_vs_verified_argc_conflict",
+                        "detail": f"call sites argc={next(iter(argc_vals))} vs verified param_count={sig_params}",
+                    }
+                )
+
+    return conflicts
+
+
 def infer_return_reg(return_type: str | None, body: str = "", region_name: str = "") -> str:
     """Infer x86 return register (``void``, ``st0``, ``xmm0``, or ``eax``)."""
     rt = (return_type or "").strip()
@@ -954,15 +1142,321 @@ def _create_indexes(conn: sqlite3.Connection) -> None:
         CREATE INDEX idx_functions_family ON functions(family);
         CREATE INDEX idx_functions_is_leaf ON functions(is_leaf);
         CREATE INDEX idx_callees_caller ON callees(caller_va);
-        CREATE INDEX idx_callees_callee ON callees(callee_va);
+        CREATE INDEX idx_callees_callee_va ON callees(callee_va, caller_va, count);
         CREATE INDEX idx_field_accesses_func ON field_accesses(func_va);
         CREATE INDEX idx_field_accesses_base_off ON field_accesses(base_kind, offset);
         CREATE INDEX idx_call_graph_order_rank ON call_graph_order(topo_rank, scc_id, va);
         CREATE INDEX idx_call_graph_order_scc ON call_graph_order(scc_id);
         CREATE INDEX idx_callee_signatures_verified ON callee_signatures(verified);
         CREATE INDEX idx_callee_signatures_cc ON callee_signatures(calling_convention);
+        ANALYZE;
         """
     )
+
+
+def _executemany_batched(
+    conn: sqlite3.Connection,
+    sql: str,
+    rows: list[tuple[Any, ...]],
+    *,
+    batch_size: int = 5000,
+) -> None:
+    """Insert rows in fixed-size batches inside the active transaction."""
+    if not rows:
+        return
+    if len(rows) <= batch_size:
+        conn.executemany(sql, rows)
+        return
+    for start in range(0, len(rows), batch_size):
+        conn.executemany(sql, rows[start : start + batch_size])
+
+
+def _parse_single_profile(
+    prof_json: Path,
+    live_hits_by_va: Mapping[int, int],
+) -> dict[str, Any] | None:
+    """Parse one profile directory (profile.json + *.hpp + *.cpp) into thread-safe data."""
+    prof_dir = prof_json.parent
+    dir_name = prof_dir.name
+    try:
+        data = json.loads(prof_json.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    prof_name = str(data.get("name") or dir_name)
+    prof_schema = str(data.get("schema") or "")
+    image_sha256 = str(data.get("image_sha256") or "")
+
+    cpp_files = [p for p in sorted(prof_dir.glob("*.cpp")) if p.name != "fixture_entry.cpp"]
+    hpp_files = sorted(prof_dir.glob("*.hpp"))
+
+    func_ranges: dict[int, int | None] = {}
+    func_names_by_va: dict[int, str] = {}
+    func_family_by_va: dict[int, str] = {}
+    proto_by_va: dict[int, dict[str, Any]] = {}
+    call_spec_by_va: dict[int, dict[str, Any]] = {}
+    region_meta_by_va: dict[int, dict[str, Any]] = {}
+    code_info_by_va: dict[int, dict[str, Any]] = {}
+    thunk_targets: dict[int, int] = {}
+    call_site_hints: dict[int, list[tuple[bool, int | None]]] = defaultdict(list)
+    callee_counts: dict[tuple[int, int, str], list[Any]] = {}
+    field_rows: list[tuple[int, str, int, int, str, str]] = []
+
+    regions = data.get("regions", {})
+    region_by_va: dict[int, tuple[str, int, int | None]] = {}
+    va_by_region: dict[str, int] = {}
+    if isinstance(regions, dict):
+        for rname, rmeta in regions.items():
+            if not isinstance(rmeta, dict):
+                continue
+            sva = parse_va(rmeta.get("start"))
+            eva = parse_va(rmeta.get("end"))
+            if sva is None:
+                continue
+            region_by_va[sva] = (rname, sva, eva)
+            va_by_region[rname] = sva
+            region_meta_by_va[sva] = rmeta
+            if sva not in func_ranges or (eva is not None and func_ranges[sva] is None):
+                func_ranges[sva] = eva
+            code_hex = rmeta.get("code_hex")
+            if isinstance(code_hex, str) and code_hex.strip():
+                cinfo = parse_code_hex_info(code_hex, start_va=sva)
+                code_info_by_va[sva] = cinfo
+                if cinfo["is_thunk"] and cinfo["thunk_target"] is not None:
+                    thunk_targets[sva] = cinfo["thunk_target"]
+                    ckey = (sva, cinfo["thunk_target"], "direct")
+                    if ckey not in callee_counts:
+                        callee_counts[ckey] = [1, 0]
+
+    # Parse scenarios[*].calls for verified expected_cleanup, ecx, args, and optional code_hex
+    for sc in data.get("scenarios", []):
+        if not isinstance(sc, dict):
+            continue
+        for call in sc.get("calls", []):
+            if not isinstance(call, dict):
+                continue
+            cva = parse_va(call.get("entry"))
+            if cva is None:
+                continue
+            spec = call_spec_by_va.get(cva)
+            if spec is None:
+                spec = {"has_ecx": False, "stack_cleanup_bytes": None, "args_len": None}
+                call_spec_by_va[cva] = spec
+            if "ecx" in call and call["ecx"] is not None:
+                spec["has_ecx"] = True
+            exp_clean = call.get("expected_cleanup")
+            if isinstance(exp_clean, int) and not isinstance(exp_clean, bool) and exp_clean >= 4:
+                spec["stack_cleanup_bytes"] = max(0, exp_clean - 4)
+            cargs = call.get("args")
+            if isinstance(cargs, list):
+                if spec["args_len"] is None:
+                    spec["args_len"] = len(cargs)
+            ccode = call.get("code_hex")
+            if isinstance(ccode, str) and ccode.strip() and cva not in code_info_by_va:
+                cinfo = parse_code_hex_info(ccode, start_va=cva)
+                code_info_by_va[cva] = cinfo
+                if cinfo["is_thunk"] and cinfo["thunk_target"] is not None:
+                    thunk_targets[cva] = cinfo["thunk_target"]
+                    ckey = (cva, cinfo["thunk_target"], "direct")
+                    if ckey not in callee_counts:
+                        callee_counts[ckey] = [1, 0]
+
+    def _resolve_fn_va(fn_name: str, full_text: str, match_start: int) -> int | None:
+        if fn_name in va_by_region:
+            return va_by_region[fn_name]
+        m_suf = _VA_SUFFIX_RE.search(fn_name)
+        if m_suf:
+            return int(m_suf.group(1), 16)
+        if fn_name.startswith("recovered_"):
+            stripped = fn_name[len("recovered_") :]
+            if stripped in va_by_region:
+                return va_by_region[stripped]
+        lookback = full_text[max(0, match_start - 240) : match_start]
+        cm_list = list(_COMMENT_VA_RE.finditer(lookback))
+        if cm_list:
+            return int(cm_list[-1].group(1), 16)
+        return None
+
+    for hpp_file in hpp_files:
+        try:
+            htext = hpp_file.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for hm in _HPP_PROTO_RE.finditer(htext):
+            h_ret, h_cc, h_name, h_params = hm.group(1), hm.group(2), hm.group(3), hm.group(4)
+            h_va = _resolve_fn_va(h_name, htext, hm.start())
+            if h_va is None:
+                continue
+            pinfo = parse_proto_signature(h_ret, h_cc, h_params, region_name=h_name)
+            proto_by_va[h_va] = pinfo
+            if h_va not in func_names_by_va:
+                func_names_by_va[h_va] = h_name
+
+    symbol_by_va: dict[int, str] = {}
+    comment_family_by_va: dict[int, str] = {}
+    has_calls_by_va: dict[int, bool] = {}
+
+    for cpp_file in cpp_files:
+        try:
+            text = cpp_file.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+
+        for lm in _LEAF_COMMENT_RE.finditer(text):
+            cva = int(lm.group(1), 16)
+            comment_family_by_va[cva] = lm.group(2)
+
+        matches = list(_FUNC_DEF_RE.finditer(text))
+        for idx, m in enumerate(matches):
+            fn_ret_type = m.group(1)
+            fn_cc = m.group(2)
+            fn_name = m.group(3)
+            fn_params = m.group(4)
+            body_start = m.end()
+            body_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+            body = text[body_start:body_end]
+
+            fn_va = _resolve_fn_va(fn_name, text, m.start())
+            if fn_va is None:
+                continue
+
+            symbol_by_va[fn_va] = fn_name
+            func_names_by_va[fn_va] = fn_name
+            rinfo = region_by_va.get(fn_va)
+            rname = rinfo[0] if rinfo else fn_name
+            family = _infer_family(rname, dir_name, comment_family_by_va.get(fn_va))
+
+            cpp_proto = parse_proto_signature(
+                fn_ret_type,
+                fn_cc,
+                fn_params,
+                body=body,
+                region_name=rname,
+            )
+            existing_proto = proto_by_va.get(fn_va)
+            if existing_proto is None:
+                proto_by_va[fn_va] = cpp_proto
+            else:
+                if existing_proto["return_reg"] == "eax" and cpp_proto["return_reg"] != "eax":
+                    existing_proto["return_reg"] = cpp_proto["return_reg"]
+                if existing_proto["explicit_cc"] is None and cpp_proto["explicit_cc"] is not None:
+                    existing_proto["explicit_cc"] = cpp_proto["explicit_cc"]
+                if cpp_proto["uses_ecx"]:
+                    existing_proto["uses_ecx"] = True
+
+            made_call = False
+            fn_direct_callees: list[int] = []
+            for cm in _INVOKE_CALLEE_RE.finditer(body):
+                callee_va = int(cm.group(1), 16)
+                if callee_va <= 0:
+                    continue
+                made_call = True
+                fn_direct_callees.append(callee_va)
+                this_expr = _read_balanced_arg(body, cm.end())
+                self_off = _parse_self_offset_for_callee(this_expr)
+                ckey = (fn_va, callee_va, "direct")
+                entry = callee_counts.get(ckey)
+                if entry is None:
+                    callee_counts[ckey] = [1, self_off]
+                else:
+                    entry[0] += 1
+                    if entry[1] is None and self_off is not None:
+                        entry[1] = self_off
+
+                if body[cm.start() : cm.end()].startswith("ops->invoke_callee"):
+                    after_this_pos = cm.end() + len(this_expr)
+                    comma_pos = body.find(",", after_this_pos)
+                    argc_val: int | None = None
+                    if comma_pos >= 0 and comma_pos < body.find(";", cm.end()):
+                        argc_expr = _read_balanced_arg(body, comma_pos + 1).rstrip("uU")
+                        if argc_expr.isdigit():
+                            argc_val = int(argc_expr)
+                    this_nonzero = this_expr not in ("", "0", "0u", "0x0", "0x0u", "0x00000000u")
+                    call_site_hints[callee_va].append((this_nonzero, argc_val))
+
+            if _INVOKE_VCALL_RE.search(body):
+                made_call = True
+
+            if (
+                fn_va not in thunk_targets
+                and len(set(fn_direct_callees)) == 1
+                and (
+                    "tail_jmp" in rname.lower()
+                    or "tail_jmp" in family.lower()
+                    or "thunk" in rname.lower()
+                    or "thunk" in family.lower()
+                )
+            ):
+                thunk_targets[fn_va] = fn_direct_callees[0]
+
+            has_calls_by_va[fn_va] = has_calls_by_va.get(fn_va, False) or made_call
+
+            for base_kind, offset, width, op, inferred_type in _extract_field_accesses(body, family):
+                field_rows.append((fn_va, base_kind, offset, width, op, inferred_type))
+
+    function_rows: list[tuple[Any, ...]] = []
+    prof_sig_obs: dict[int, tuple[str, str | None, int | None]] = {}
+    for sva, (rname, start_va, end_va) in region_by_va.items():
+        size = (end_va - start_va) if (end_va is not None and end_va >= start_va) else None
+        symbol = symbol_by_va.get(sva)
+        family = _infer_family(rname, dir_name, comment_family_by_va.get(sva))
+        if sva in has_calls_by_va:
+            is_leaf = 0 if has_calls_by_va[sva] else 1
+        else:
+            is_leaf = 1 if ("leaves" in dir_name or rname.startswith("bulk_leaf_")) else 0
+        hits = int(live_hits_by_va.get(sva, 0))
+        function_rows.append(
+            (start_va, end_va, size, dir_name, rname, symbol, family, is_leaf, hits)
+        )
+        if sva not in func_names_by_va:
+            func_names_by_va[sva] = symbol or rname
+        func_family_by_va[sva] = family
+
+        rmeta = region_meta_by_va.get(sva, {})
+        proto = proto_by_va.get(sva)
+        cspec = call_spec_by_va.get(sva)
+        cinfo = code_info_by_va.get(sva)
+        obs_cc = (
+            rmeta.get("calling_convention")
+            if isinstance(rmeta.get("calling_convention"), str) and rmeta.get("calling_convention")
+            else (proto["explicit_cc"] if proto else None)
+        )
+        obs_cleanup = (
+            cspec["stack_cleanup_bytes"]
+            if (cspec and cspec["stack_cleanup_bytes"] is not None)
+            else (cinfo["stack_cleanup_bytes"] if cinfo else None)
+        )
+        prof_sig_obs[sva] = (dir_name, obs_cc, obs_cleanup)
+
+    profile_row = (
+        dir_name,
+        prof_name,
+        prof_schema,
+        image_sha256,
+        len(function_rows),
+        1 if cpp_files else 0,
+        1 if hpp_files else 0,
+    )
+
+    return {
+        "dir_name": dir_name,
+        "profile_row": profile_row,
+        "function_rows": function_rows,
+        "callee_counts": callee_counts,
+        "field_rows": field_rows,
+        "func_ranges": func_ranges,
+        "func_names_by_va": func_names_by_va,
+        "func_family_by_va": func_family_by_va,
+        "proto_by_va": proto_by_va,
+        "call_spec_by_va": call_spec_by_va,
+        "region_meta_by_va": region_meta_by_va,
+        "code_info_by_va": code_info_by_va,
+        "thunk_targets": thunk_targets,
+        "call_site_hints": dict(call_site_hints),
+        "prof_sig_obs": prof_sig_obs,
+    }
 
 
 def build_program_db(
@@ -970,6 +1464,7 @@ def build_program_db(
     out_path: Path,
     telemetry_paths: list[Path] | None = None,
     pe_path: Path | None = None,
+    max_workers: int | None = None,
 ) -> dict[str, Any]:
     """Build the derived SQLite program database and return build stats."""
     if not profiles_dir.exists():
@@ -980,14 +1475,31 @@ def build_program_db(
         live_hits_by_va = load_telemetry_hits(telemetry_paths)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    if out_path.exists():
-        out_path.unlink()
+    for suffix in ("", "-wal", "-shm"):
+        candidate = Path(str(out_path) + suffix)
+        if candidate.exists():
+            candidate.unlink()
 
-    conn = sqlite3.connect(str(out_path))
+    prof_jsons = sorted(profiles_dir.glob("*/profile.json"))
+    if max_workers is None:
+        worker_count = min(8, max(1, os.cpu_count() or 1), max(1, len(prof_jsons)))
+    else:
+        worker_count = max(1, int(max_workers))
+
+    if worker_count > 1 and len(prof_jsons) > 1:
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            parsed_profiles = list(
+                pool.map(lambda p: _parse_single_profile(p, live_hits_by_va), prof_jsons)
+            )
+    else:
+        parsed_profiles = [_parse_single_profile(p, live_hits_by_va) for p in prof_jsons]
+
+    conn = sqlite3.connect(str(out_path), isolation_level=None)
     try:
-        conn.execute("PRAGMA synchronous = OFF")
-        conn.execute("PRAGMA journal_mode = MEMORY")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA temp_store = MEMORY")
+        conn.execute("PRAGMA cache_size = -32768")
         _create_schema(conn)
 
         profile_rows: list[tuple[Any, ...]] = []
@@ -1006,255 +1518,55 @@ def build_program_db(
         code_info_by_va: dict[int, dict[str, Any]] = {}
         thunk_targets: dict[int, int] = {}
         call_site_hints: dict[int, list[tuple[bool, int | None]]] = defaultdict(list)
+        cross_profile_sigs: dict[int, list[tuple[str, str | None, int | None]]] = defaultdict(list)
 
-        for prof_json in sorted(profiles_dir.glob("*/profile.json")):
-            prof_dir = prof_json.parent
-            dir_name = prof_dir.name
-            try:
-                data = json.loads(prof_json.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+        for parsed in parsed_profiles:
+            if parsed is None:
                 continue
-            if not isinstance(data, dict):
-                continue
+            dir_name = parsed["dir_name"]
+            profile_rows.append(parsed["profile_row"])
+            function_rows.extend(parsed["function_rows"])
+            field_rows.extend(parsed["field_rows"])
 
-            prof_name = str(data.get("name") or dir_name)
-            prof_schema = str(data.get("schema") or "")
-            image_sha256 = str(data.get("image_sha256") or "")
-
-            cpp_files = [p for p in sorted(prof_dir.glob("*.cpp")) if p.name != "fixture_entry.cpp"]
-            hpp_files = sorted(prof_dir.glob("*.hpp"))
-
-            regions = data.get("regions", {})
-            region_by_va: dict[int, tuple[str, int, int | None]] = {}
-            va_by_region: dict[str, int] = {}
-            if isinstance(regions, dict):
-                for rname, rmeta in regions.items():
-                    if not isinstance(rmeta, dict):
-                        continue
-                    sva = parse_va(rmeta.get("start"))
-                    eva = parse_va(rmeta.get("end"))
-                    if sva is None:
-                        continue
-                    region_by_va[sva] = (rname, sva, eva)
-                    va_by_region[rname] = sva
-                    region_meta_by_va[sva] = rmeta
-                    if sva not in func_ranges or (eva is not None and func_ranges[sva] is None):
-                        func_ranges[sva] = eva
-                    code_hex = rmeta.get("code_hex")
-                    if isinstance(code_hex, str) and code_hex.strip():
-                        cinfo = parse_code_hex_info(code_hex, start_va=sva)
-                        code_info_by_va[sva] = cinfo
-                        if cinfo["is_thunk"] and cinfo["thunk_target"] is not None:
-                            thunk_targets[sva] = cinfo["thunk_target"]
-                            ckey = (sva, cinfo["thunk_target"], "direct")
-                            if ckey not in callee_counts:
-                                callee_counts[ckey] = [1, 0]
-
-            # Parse scenarios[*].calls for verified expected_cleanup, ecx, args, and optional code_hex
-            for sc in data.get("scenarios", []):
-                if not isinstance(sc, dict):
-                    continue
-                for call in sc.get("calls", []):
-                    if not isinstance(call, dict):
-                        continue
-                    cva = parse_va(call.get("entry"))
-                    if cva is None:
-                        continue
-                    spec = call_spec_by_va.get(cva)
-                    if spec is None:
-                        spec = {"has_ecx": False, "stack_cleanup_bytes": None, "args_len": None}
-                        call_spec_by_va[cva] = spec
-                    if "ecx" in call and call["ecx"] is not None:
-                        spec["has_ecx"] = True
-                    exp_clean = call.get("expected_cleanup")
-                    if isinstance(exp_clean, int) and not isinstance(exp_clean, bool) and exp_clean >= 4:
-                        spec["stack_cleanup_bytes"] = max(0, exp_clean - 4)
-                    cargs = call.get("args")
-                    if isinstance(cargs, list):
-                        if spec["args_len"] is None:
-                            spec["args_len"] = len(cargs)
-                    ccode = call.get("code_hex")
-                    if isinstance(ccode, str) and ccode.strip() and cva not in code_info_by_va:
-                        cinfo = parse_code_hex_info(ccode, start_va=cva)
-                        code_info_by_va[cva] = cinfo
-                        if cinfo["is_thunk"] and cinfo["thunk_target"] is not None:
-                            thunk_targets[cva] = cinfo["thunk_target"]
-                            ckey = (cva, cinfo["thunk_target"], "direct")
-                            if ckey not in callee_counts:
-                                callee_counts[ckey] = [1, 0]
-
-            # Parse .hpp files for prototypes (return type, calling convention, params)
-            def _resolve_fn_va(fn_name: str, full_text: str, match_start: int) -> int | None:
-                if fn_name in va_by_region:
-                    return va_by_region[fn_name]
-                m_suf = _VA_SUFFIX_RE.search(fn_name)
-                if m_suf:
-                    return int(m_suf.group(1), 16)
-                if fn_name.startswith("recovered_"):
-                    stripped = fn_name[len("recovered_"):]
-                    if stripped in va_by_region:
-                        return va_by_region[stripped]
-                lookback = full_text[max(0, match_start - 240):match_start]
-                cm_list = list(_COMMENT_VA_RE.finditer(lookback))
-                if cm_list:
-                    return int(cm_list[-1].group(1), 16)
-                return None
-
-            for hpp_file in hpp_files:
-                try:
-                    htext = hpp_file.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    continue
-                for hm in _HPP_PROTO_RE.finditer(htext):
-                    h_ret, h_cc, h_name, h_params = hm.group(1), hm.group(2), hm.group(3), hm.group(4)
-                    h_va = _resolve_fn_va(h_name, htext, hm.start())
-                    if h_va is None:
-                        continue
-                    pinfo = parse_proto_signature(h_ret, h_cc, h_params, region_name=h_name)
-                    proto_by_va[h_va] = pinfo
-                    if h_va not in func_names_by_va:
-                        func_names_by_va[h_va] = h_name
-
-            # Parse .cpp files for symbol names, leaf comments, callees, and field accesses
-            symbol_by_va: dict[int, str] = {}
-            comment_family_by_va: dict[int, str] = {}
-            has_calls_by_va: dict[int, bool] = {}
-
-            for cpp_file in cpp_files:
-                try:
-                    text = cpp_file.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    continue
-
-                # Pre-index bulk_leaf comments: // 0x00531420 (return_this_field_u8, ...)
-                for lm in _LEAF_COMMENT_RE.finditer(text):
-                    cva = int(lm.group(1), 16)
-                    comment_family_by_va[cva] = lm.group(2)
-
-                matches = list(_FUNC_DEF_RE.finditer(text))
-                for idx, m in enumerate(matches):
-                    fn_ret_type = m.group(1)
-                    fn_cc = m.group(2)
-                    fn_name = m.group(3)
-                    fn_params = m.group(4)
-                    body_start = m.end()
-                    body_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
-                    body = text[body_start:body_end]
-
-                    fn_va = _resolve_fn_va(fn_name, text, m.start())
-                    if fn_va is None:
-                        continue
-
-                    symbol_by_va[fn_va] = fn_name
-                    func_names_by_va[fn_va] = fn_name
-                    rinfo = region_by_va.get(fn_va)
-                    rname = rinfo[0] if rinfo else fn_name
-                    family = _infer_family(rname, dir_name, comment_family_by_va.get(fn_va))
-
-                    cpp_proto = parse_proto_signature(
-                        fn_ret_type,
-                        fn_cc,
-                        fn_params,
-                        body=body,
-                        region_name=rname,
-                    )
-                    existing_proto = proto_by_va.get(fn_va)
-                    if existing_proto is None:
-                        proto_by_va[fn_va] = cpp_proto
-                    else:
-                        # Merge: prefer non-eax return_reg and explicit non-cdecl CC
-                        if existing_proto["return_reg"] == "eax" and cpp_proto["return_reg"] != "eax":
-                            existing_proto["return_reg"] = cpp_proto["return_reg"]
-                        if existing_proto["explicit_cc"] is None and cpp_proto["explicit_cc"] is not None:
-                            existing_proto["explicit_cc"] = cpp_proto["explicit_cc"]
-                        if cpp_proto["uses_ecx"]:
-                            existing_proto["uses_ecx"] = True
-
-                    # Callees
-                    made_call = False
-                    fn_direct_callees: list[int] = []
-                    for cm in _INVOKE_CALLEE_RE.finditer(body):
-                        callee_va = int(cm.group(1), 16)
-                        if callee_va <= 0:
-                            continue
-                        made_call = True
-                        fn_direct_callees.append(callee_va)
-                        this_expr = _read_balanced_arg(body, cm.end())
-                        self_off = _parse_self_offset_for_callee(this_expr)
-                        ckey = (fn_va, callee_va, "direct")
-                        entry = callee_counts.get(ckey)
-                        if entry is None:
-                            callee_counts[ckey] = [1, self_off]
-                        else:
-                            entry[0] += 1
-                            if entry[1] is None and self_off is not None:
-                                entry[1] = self_off
-
-                        # Extract call-site hints for invoke_callee(va, this_va, argc, ...)
-                        if body[cm.start() : cm.end()].startswith("ops->invoke_callee"):
-                            after_this_pos = cm.end() + len(this_expr)
-                            comma_pos = body.find(",", after_this_pos)
-                            argc_val: int | None = None
-                            if comma_pos >= 0 and comma_pos < body.find(";", cm.end()):
-                                argc_expr = _read_balanced_arg(body, comma_pos + 1).rstrip("uU")
-                                if argc_expr.isdigit():
-                                    argc_val = int(argc_expr)
-                            this_nonzero = this_expr not in ("", "0", "0u", "0x0", "0x0u", "0x00000000u")
-                            call_site_hints[callee_va].append((this_nonzero, argc_val))
-
-                    if _INVOKE_VCALL_RE.search(body):
-                        made_call = True
-
-                    # Detect verified tail-jump / thunk wrappers in recovered .cpp
-                    if (
-                        fn_va not in thunk_targets
-                        and len(set(fn_direct_callees)) == 1
-                        and (
-                            "tail_jmp" in rname.lower()
-                            or "tail_jmp" in family.lower()
-                            or "thunk" in rname.lower()
-                            or "thunk" in family.lower()
-                        )
-                    ):
-                        thunk_targets[fn_va] = fn_direct_callees[0]
-
-                    has_calls_by_va[fn_va] = has_calls_by_va.get(fn_va, False) or made_call
-
-                    # Field accesses
-                    for base_kind, offset, width, op, inferred_type in _extract_field_accesses(body, family):
-                        field_rows.append((fn_va, base_kind, offset, width, op, inferred_type))
-
-            # Emit function rows for every region in profile.json
-            prof_func_count = 0
-            for sva, (rname, start_va, end_va) in region_by_va.items():
-                size = (end_va - start_va) if (end_va is not None and end_va >= start_va) else None
-                symbol = symbol_by_va.get(sva)
-                family = _infer_family(rname, dir_name, comment_family_by_va.get(sva))
-                if sva in has_calls_by_va:
-                    is_leaf = 0 if has_calls_by_va[sva] else 1
-                else:
-                    is_leaf = 1 if ("leaves" in dir_name or rname.startswith("bulk_leaf_")) else 0
-                hits = int(live_hits_by_va.get(sva, 0))
-                function_rows.append(
-                    (start_va, end_va, size, dir_name, rname, symbol, family, is_leaf, hits)
-                )
-                if sva not in func_names_by_va:
-                    func_names_by_va[sva] = symbol or rname
+            for sva, eva in parsed["func_ranges"].items():
+                if sva not in func_ranges or (eva is not None and func_ranges[sva] is None):
+                    func_ranges[sva] = eva
                 func_profile_by_va[sva] = dir_name
-                func_family_by_va[sva] = family
-                prof_func_count += 1
-
-            profile_rows.append(
-                (
-                    dir_name,
-                    prof_name,
-                    prof_schema,
-                    image_sha256,
-                    prof_func_count,
-                    1 if cpp_files else 0,
-                    1 if hpp_files else 0,
-                )
-            )
+            for sva, rmeta in parsed["region_meta_by_va"].items():
+                region_meta_by_va[sva] = rmeta
+            for sva, fname in parsed["func_names_by_va"].items():
+                func_names_by_va[sva] = fname
+            for sva, fam in parsed["func_family_by_va"].items():
+                func_family_by_va[sva] = fam
+            for sva, pinfo in parsed["proto_by_va"].items():
+                proto_by_va[sva] = pinfo
+            for sva, cspec in parsed["call_spec_by_va"].items():
+                existing = call_spec_by_va.get(sva)
+                if existing is None:
+                    call_spec_by_va[sva] = dict(cspec)
+                else:
+                    if cspec["has_ecx"]:
+                        existing["has_ecx"] = True
+                    if cspec["stack_cleanup_bytes"] is not None:
+                        existing["stack_cleanup_bytes"] = cspec["stack_cleanup_bytes"]
+                    if existing["args_len"] is None and cspec["args_len"] is not None:
+                        existing["args_len"] = cspec["args_len"]
+            for sva, cinfo in parsed["code_info_by_va"].items():
+                code_info_by_va[sva] = cinfo
+            for sva, target in parsed["thunk_targets"].items():
+                thunk_targets[sva] = target
+            for cva, hints in parsed["call_site_hints"].items():
+                call_site_hints[cva].extend(hints)
+            for ckey, vals in parsed["callee_counts"].items():
+                entry = callee_counts.get(ckey)
+                if entry is None:
+                    callee_counts[ckey] = [vals[0], vals[1]]
+                else:
+                    entry[0] += vals[0]
+                    if entry[1] is None and vals[1] is not None:
+                        entry[1] = vals[1]
+            for sva, obs in parsed["prof_sig_obs"].items():
+                cross_profile_sigs[sva].append(obs)
 
         # Optional PE32 binary scan for direct call rel32 edges & exact epilogue/thunk bytes
         pe_edges_added = 0
@@ -1288,9 +1600,11 @@ def build_program_db(
             cg_edges[caller_va].add(callee_va)
 
         sccs_meta, node_order = compute_call_graph_order(all_cg_nodes, cg_edges)
+        scc_validation = validate_tarjan_scc(sccs_meta, node_order, cg_edges)
         max_scc_size = max((s["size"] for s in sccs_meta), default=0)
         strata_count = (max((s["topo_rank"] for s in sccs_meta), default=-1) + 1) if sccs_meta else 0
         cyclic_scc_count = sum(1 for s in sccs_meta if s["size"] > 1)
+        scc_cycle_count = int(scc_validation["scc_cycle_count"])
 
         order_rows = [
             (va, scc_id, scc_size, topo_rank, 1 if va in recovered_vas else 0)
@@ -1362,6 +1676,16 @@ def build_program_db(
                 "verified": True,
             }
 
+        sig_conflicts = detect_signature_conflicts(
+            base_signatures=base_signatures,
+            call_site_hints=call_site_hints,
+            call_spec_by_va=call_spec_by_va,
+            code_info_by_va=code_info_by_va,
+            proto_by_va=proto_by_va,
+            region_meta_by_va=region_meta_by_va,
+            cross_profile_sigs=cross_profile_sigs,
+        )
+
         all_signatures = propagate_callee_signatures(
             base_signatures,
             thunk_targets=thunk_targets,
@@ -1386,40 +1710,55 @@ def build_program_db(
             for va, s in sorted(all_signatures.items())
         ]
 
-        conn.executemany(
-            "INSERT INTO profiles (name, dir_name, schema, image_sha256, function_count, has_cpp, has_hpp) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            profile_rows,
-        )
-        conn.executemany(
-            "INSERT INTO functions (va, end_va, size, profile, region_name, symbol, family, is_leaf, live_hits) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            function_rows,
-        )
-        conn.executemany(
-            "INSERT INTO callees (caller_va, callee_va, call_kind, self_offset, count) "
-            "VALUES (?, ?, ?, ?, ?)",
-            [
-                (caller_va, callee_va, call_kind, vals[1], vals[0])
-                for (caller_va, callee_va, call_kind), vals in callee_counts.items()
-            ],
-        )
-        conn.executemany(
-            "INSERT INTO field_accesses (func_va, base_kind, offset, width, op, inferred_type) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            field_rows,
-        )
-        conn.executemany(
-            "INSERT INTO call_graph_order (va, scc_id, scc_size, topo_rank, is_recovered) "
-            "VALUES (?, ?, ?, ?, ?)",
-            order_rows,
-        )
-        conn.executemany(
-            "INSERT INTO callee_signatures "
-            "(va, name, calling_convention, stack_cleanup_bytes, param_count, return_reg, uses_ecx, source_profile, verified) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            sig_rows,
-        )
+        callee_rows = [
+            (caller_va, callee_va, call_kind, vals[1], vals[0])
+            for (caller_va, callee_va, call_kind), vals in callee_counts.items()
+        ]
+
+        conn.execute("BEGIN")
+        try:
+            _executemany_batched(
+                conn,
+                "INSERT INTO profiles (name, dir_name, schema, image_sha256, function_count, has_cpp, has_hpp) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                profile_rows,
+            )
+            _executemany_batched(
+                conn,
+                "INSERT INTO functions (va, end_va, size, profile, region_name, symbol, family, is_leaf, live_hits) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                function_rows,
+            )
+            _executemany_batched(
+                conn,
+                "INSERT INTO callees (caller_va, callee_va, call_kind, self_offset, count) "
+                "VALUES (?, ?, ?, ?, ?)",
+                callee_rows,
+            )
+            _executemany_batched(
+                conn,
+                "INSERT INTO field_accesses (func_va, base_kind, offset, width, op, inferred_type) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                field_rows,
+            )
+            _executemany_batched(
+                conn,
+                "INSERT INTO call_graph_order (va, scc_id, scc_size, topo_rank, is_recovered) "
+                "VALUES (?, ?, ?, ?, ?)",
+                order_rows,
+            )
+            _executemany_batched(
+                conn,
+                "INSERT INTO callee_signatures "
+                "(va, name, calling_convention, stack_cleanup_bytes, param_count, return_reg, uses_ecx, source_profile, verified) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                sig_rows,
+            )
+
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
 
         _create_indexes(conn)
 
@@ -1440,12 +1779,17 @@ def build_program_db(
             ("max_scc_size", str(max_scc_size)),
             ("strata_count", str(strata_count)),
             ("cyclic_scc_count", str(cyclic_scc_count)),
+            ("scc_cycle_count", str(scc_cycle_count)),
+            ("scc_validation_ok", "1" if scc_validation["valid"] else "0"),
+            ("signature_conflicts", str(len(sig_conflicts))),
             ("total_callee_signatures", str(len(sig_rows))),
             ("verified_callee_signatures", str(verified_sig_count)),
             ("propagated_callee_signatures", str(propagated_sig_count)),
         ]
+        conn.execute("BEGIN")
         conn.executemany("INSERT INTO meta (key, value) VALUES (?, ?)", meta_rows)
-        conn.commit()
+        conn.execute("COMMIT")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
         return {
             "schema": DB_SCHEMA,
@@ -1460,9 +1804,14 @@ def build_program_db(
             "max_scc_size": max_scc_size,
             "strata_count": strata_count,
             "cyclic_scc_count": cyclic_scc_count,
+            "scc_cycle_count": scc_cycle_count,
+            "scc_validation_ok": bool(scc_validation["valid"]),
+            "signature_conflicts": len(sig_conflicts),
+            "signature_conflict_details": sig_conflicts[:50],
             "total_callee_signatures": len(sig_rows),
             "verified_callee_signatures": verified_sig_count,
             "propagated_callee_signatures": propagated_sig_count,
+            "workers_used": worker_count,
         }
     finally:
         conn.close()
@@ -1474,7 +1823,60 @@ def _open_readonly(db_path: Path) -> sqlite3.Connection:
     uri = db_path.resolve().as_uri() + "?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA temp_store = MEMORY")
+    conn.execute("PRAGMA cache_size = -32768")
     return conn
+
+
+def find_function_containing_va(
+    db_or_conn: Path | sqlite3.Connection,
+    va: int | str,
+) -> dict[str, Any] | None:
+    """O(log N) indexed range lookup for the function whose ``[va, end_va)`` contains ``va``."""
+    target_va = parse_va(va)
+    if target_va is None:
+        return None
+
+    owns_conn = isinstance(db_or_conn, Path)
+    conn = _open_readonly(db_or_conn) if owns_conn else db_or_conn
+    try:
+        row = conn.execute(
+            """
+            SELECT va, end_va, size, profile, region_name, symbol, family, is_leaf, live_hits
+            FROM functions
+            WHERE va <= ?
+            ORDER BY va DESC
+            LIMIT 1
+            """,
+            (target_va,),
+        ).fetchone()
+        if row is None:
+            return None
+
+        start_va = int(row[0])
+        end_va = int(row[1]) if row[1] is not None else None
+        if end_va is not None:
+            if not (start_va <= target_va < end_va or (end_va == start_va and target_va == start_va)):
+                return None
+        elif target_va != start_va:
+            return None
+
+        return {
+            "va": format_va(start_va),
+            "va_int": start_va,
+            "end_va": format_va(end_va) if end_va is not None else None,
+            "end_va_int": end_va,
+            "size": int(row[2]) if row[2] is not None else None,
+            "profile": str(row[3]),
+            "region_name": str(row[4]),
+            "symbol": str(row[5]) if row[5] is not None else None,
+            "family": str(row[6]) if row[6] is not None else None,
+            "is_leaf": bool(row[7]),
+            "live_hits": int(row[8]),
+        }
+    finally:
+        if owns_conn:
+            conn.close()
 
 
 def find_overlaps(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -1584,6 +1986,9 @@ def query_summary(db_path: Path, *, top_n: int = 15) -> dict[str, Any]:
             "total_callee_edges": total_callee_edges,
             "total_field_accesses": total_field_accesses,
             "total_live_hits": total_live_hits,
+            "scc_cycle_count": int(meta.get("scc_cycle_count", meta.get("cyclic_scc_count", "0"))),
+            "scc_validation_ok": meta.get("scc_validation_ok", "1") == "1",
+            "signature_conflicts": int(meta.get("signature_conflicts", "0")),
             "top_families": top_families,
             "top_callees": top_callees,
         }
@@ -1862,6 +2267,8 @@ def _print_summary_human(summary: dict[str, Any]) -> None:
     print(f"  Callee edges:     {summary['total_callee_edges']}")
     print(f"  Field accesses:   {summary['total_field_accesses']}")
     print(f"  Live hits:        {summary['total_live_hits']}")
+    print(f"  SCC cycles:       {summary.get('scc_cycle_count', 0)}")
+    print(f"  Sig conflicts:    {summary.get('signature_conflicts', 0)}")
     print("  Top families:")
     for fam in summary["top_families"][:10]:
         print(f"    - {fam['family']}: {fam['count']}")
@@ -1954,6 +2361,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--limit", type=int, default=50, help="Result limit for --hot-unrecovered")
     parser.add_argument("--top", type=int, default=15, help="Top-N families/callees for --summary")
+    parser.add_argument(
+        "--jobs",
+        "-j",
+        type=int,
+        default=None,
+        help="Worker threads for parallel profile ingestion during --build (default: auto up to 8)",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
     return parser
 
@@ -1977,6 +2391,7 @@ def main(argv: list[str] | None = None) -> int:
             out_path=args.out,
             telemetry_paths=args.telemetry,
             pe_path=args.pe,
+            max_workers=args.jobs,
         )
         if args.export_callee_sigs is not None:
             stats["callee_sigs_export"] = export_callee_signatures(args.out, args.export_callee_sigs)

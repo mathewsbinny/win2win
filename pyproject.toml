@@ -1,0 +1,66 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "win2win"
+version = "0.1.0"
+description = "Win32 PE32-to-Win64 static recompilation, clean-room source reconstruction, and cross-platform modernization toolkit."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+verification = [
+    "pefile==2024.8.26",
+    "capstone==5.0.9",
+    "unicorn==2.1.4",
+]
+dev = [
+    "ruff>=0.8.0",
+]
+
+[project.scripts]
+win2win = "win2win:main"
+
+[tool.setuptools]
+py-modules = ["win2win"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = [
+    ".git",
+    ".venv",
+    "build",
+    "build-reduced",
+    "generated",
+    "local",
+    "research",
+    "third_party",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP", "SIM"]
+ignore = [
+    "E402", # Module-level imports after sys.path bootstrap in standalone scripts
+    "E501", # Long embedded C++/assembly template literals
+]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+
+[tool.win2win.tests]
+start_dir = "tests"
+pattern = "test_*.py"
+# Explicit exclusion list for tests that require local proprietary binaries
+# (e.g. BFBC2Game.exe) or a local Ghidra installation. Keep empty whenever
+# all tests/test_*.py suites remain 100% clean-room.
+local_only_exclusions = []

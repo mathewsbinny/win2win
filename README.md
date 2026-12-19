@@ -39,7 +39,7 @@ python win2win.py status
 
 ## Unified CLI (`win2win.py`)
 
-`win2win.py` is the zero-dependency entry point for Win2Win's reconstruction, widening, verification, and diagnostics toolchain (**26 subcommands**):
+`win2win.py` is the zero-dependency entry point for Win2Win's reconstruction, widening, cross-platform porting, modernization, verification, and optimization toolchain (**39 subcommands**):
 
 | Command | Purpose |
 |---|---|
@@ -60,7 +60,7 @@ python win2win.py status
 | `boundaries` | Isolate online, middleware, and platform boundaries into clean C++ folders |
 | `cleanroom` | Audit clean-room compliance, export/materialize SHA-bound recipes, or back up private packs |
 | `raise-cfg` | SSA-raise CFG-recovered C++ profiles out of `CfgCpuState` into typed C++20 (`raise_cfg_to_typed_cpp.py`) |
-| `link-direct` | Audit and direct-link inter-module C++ calls and IAT/CRT thunks (`direct_call_linker.py`) |
+| `link-direct` | Audit and direct-link inter-module C++ calls, IAT/CRT thunks, and `.data`/`.bss` fnptrs (`direct_call_linker.py`) |
 | `build-win32` | Build and verify a standalone Win32 PE32 x86 `.exe` from linked modules (`build_standalone_win32.py`) |
 | `build-x64` | Build and verify a standalone native AMD64 PE32+ `.exe` from widened modules (`build_standalone_x64.py`) |
 | `x86-vs-x64` | Verify bit-exact parity and launch latency between standalone Win32 and native x64 `.exe`s (`verify_x86_vs_x64_standalone.py`) |
@@ -69,22 +69,42 @@ python win2win.py status
 | `inspect-func` | Disassemble and inspect individual PE functions cleanly (`native_inspector.py`) |
 | `trace-chain` | Trace static call chains and cross-references across PE functions (`native_inspector.py`) |
 | `export-project` | Export a `tes4decomp-public`-style dual-arch CMake C++ project (`project_exporter.py`, `zero_overlap_verified=true`) |
+| `verify-scc` | Multi-function / Tarjan-SCC differential verifier with real verified callee linking (`multi_func_verifier.py`) |
+| `promote-pointers` | Promote 32-bit guest-VA pointer expressions to native 64-bit pointers where safe (`pointer_promoter.py`) |
+| `reoffset-structs` | Re-compute x64 struct field offsets and padding for promoted 64-bit pointer layouts (`struct_reoffset.py`) |
+| `torture-4gb` | Run >4 GiB `MEM_TOP_DOWN` allocation torture gate to catch 32-bit pointer truncation (`above4gb_torture_gate.py`) |
+| `convert-dll` | Convert a 32-bit Win32 DLL/plugin into a native 64-bit PE32+ DLL (`convert_dll_x64.py`) |
+| `export-cross-platform` | Emit `windows-x64`, `windows-arm64`, `linux-x64`/SteamOS, and `macos-arm64` CMake/SIMD bundles (`cross_platform_emitter.py`) |
+| `modernize` | Opt-in security hardening, Y2038, >4 GB file, and UTF-8/Unicode modernization passes (`security_modernizer.py`) |
+| `refactor-semantic` | Verification-gated semantic refactoring (renames, enums, docstrings) with auto-rollback (`semantic_refactor.py`) |
+| `export-sdk` | Export a versioned C++20 Modding / Extension SDK (headers, RTTI/vtables, hook registry; `sdk_exporter.py`) |
+| `packs` | List, validate, and scan binaries with clean-room middleware & compiler signature packs (`win2win_packs.py`, 21 ecosystems) |
+| `golden-suite` | Generate standalone CI golden regression suites from frozen I/O, framebuffer, audio & API traces (`golden_regression_gen.py`) |
+| `profile` | Detect hardware/algorithmic/threading/bridge hotspots and generate interactive Flame Graphs (`hotspot_profiler.py`) |
+| `optimize` | Closed-loop "Profile → Optimize → Prove Parity" gate (correctness/ULP + p50/p95/p99 latency; `closed_loop_optimizer.py`) |
 
 ---
 
-## Current Capabilities & Verified Milestones
+## Current Capabilities & Verified Milestones (Waves 57–64 / v1.0)
 
-- **Phase 1 — Source Reconstruction & Standalone Win32 (`tools/source-reconstruction/`):**
-  - **Multi-core Bulk Lifters & General CFG Lifter:** `bulk_init_recovery.py`, `bulk_rtti_recovery.py`, `bulk_leaf_recovery.py`, `bulk_callgraph_recovery.py` (all with `--workers`), and `bulk_cfg_recovery.py` (`O(N)` basic-block lifter with Lengauer-Tarjan dominator-tree structuring, 97.2% `goto` reduction, `1 MiB` function cap, LTCG live-in registers `eax..edi`/`xmm0..7`, acyclic 2-level pointer seeding + 256 KB tail pad, lazy PE page discovery, 68 SSE/SSE2 opcodes with portable `<xmmintrin.h>`/`<emmintrin.h>` intrinsics, `x87` precision guard, `--callee-sigs`, `indirect_call`, `fs:[0]` SEH4, and bounded `direct_self_recursion`).
-  - **Parallel Ghidra Giant/Medium/Small Bridge:** `ghidra_batch_giant.py` + `ghidra_scripts/ExportGiantDecomp.java` using an 8-thread `ThreadLocal<DecompInterface>` pool (`14.12 funcs/sec` peak on stock Ghidra 12.1.4 — zero Ghidra fork), full-image PE discovery, `UC_HOOK_MEM_FETCH_UNMAPPED` auto-stubber, per-function shard reset, `--callee-sigs` oracle, `Vec16` sub-pieces, CRT-free SSE2 math, mutable `DAT_` globals, and `--decomp-cache` / `--from-cache` offline mode.
-  - **Post-Lift Raising, Direct Linking & Project Export:** `raise_cfg_to_typed_cpp.py` (SSA-raising out of `CfgCpuState` into typed C++20: **15,615 / 15,975 (`97.75%`)** of `engine_bulk_cfg_0..31` raised, **`-52.04%` LOC**), `direct_call_linker.py` (`--rewrite-direct-calls`, `--lto`, multi-hop/reg-indirect IAT thunks, `.data`/`.rdata` fnptr resolution — **`92.99%`** linkability across `327,856 / 352,570` sites in 503 profiles at Wave 53D, up from `85.88%` at Wave 40), `build_standalone_win32.py` (`--use-pch`, `--use-lld-link`, `--boot-bridge`), `standalone_boot_bridge.py` (9 real `WinMain`/CRT/PE/TLS/SEH/D3D11-WARP/DInput/Audio/Worker-thread subsystems, **10/10** Win32 & Win64), dual-arch 64-bit `src/runtime/bink_shim.{hpp,cpp}` (12 Bink symbols, **10/10** Win32 & Win64), `native_inspector.py` (REA-free PE inspection), and `project_exporter.py` (`tes4decomp-public`-style dual-arch CMake export, live-verified with `zero_overlap_verified=true`).
-  - **Program DB, Deduplication & Parallel Verification:** `program_db.py` (**`109,326`** call-graph nodes, **`109,316`** Tarjan SCCs across **`14`** strata, **`108,829`** callee signatures), `propagate_structs.py` (**`141,195`** inferred struct fields across **`45,805`** clusters), `cluster_templates.py`, `dedupe_profiles.py` (zero-overlap corpus deduplicator), `run_profile.py` (Unicorn dirty-page snapshot pooling), and `verify_profiles_parallel.py` (`--in-process` persistent Unicorn worker pool with **`2.57×`** speedup + `--auto-bisect` `O(k log N)` quarantine).
-  - **Local Private-Pack BFBC2 Milestone (Wave 54, `5973e09`)** *(materialized locally from user-owned `BFBC2Game.exe`, backed up in private pack; `0` BFBC2 files in public git)*: **554 verified local profiles / `157,947` verified function regions (`157,835` unique VAs)** (up from `368` profiles / `143,849` regions at Wave 43); **`9.09 MiB` (`9,531,005 B`)** merged code bytes (`.text` + `ctr`), **`8.79 MiB` = `56.66%` raw `.text` / `65.15%` real non-padding executable `.text`**, with **100% of all `>=50B` functions verified or decompiled & cached on disk**; **`2,235` verified `>=500B` giants** (`1,232` Ghidra shards + `610` Bulk-CFG/LTCG up to **45.8 KB** + `406` other), **`2,120` verified `200B–499B` Ghidra medium functions**, and **`1,201` verified `50B–199B` Ghidra small functions**; **`92.99%`** direct + IAT + `.data` fnptr linkability (`327,856 / 352,570` sites across 503 profiles); and **live hybrid execution (`bfbc2_hybrid.dll`)** with **`154,979`** unique verified hooks registered (`kMaxHooks = 262,144`) and **`131,321`** simultaneous live detours in `BFBC2Game.exe` (`0` crashes, `0` fallbacks, strict `/MT` `imports=['kernel32.dll']` only).
-- **Phase 2 — Automated Native x64 Widening & Parity:**
-  - `classify_widths.py` (**`100.0%`** width classification with **`0`** unknown fields/params/returns and **`0`** GPU-pinning violations across every wave), `widen_x64.py` (**`100.0%`** Clang AST x64 widening, **`0`** violations across every wave), `verify_native_x64_profile.py`, `build_standalone_x64.py` (**454/454-module / `153,068`-function** native AMD64 standalone `.exe`, **`75.20 MiB`**, `--use-pch`, **`1.35s` `lld-link`**, `--boot-bridge`, `HIGHENTROPYVA`, `above_4gb_verified=true`), `x64_launch_staging.py` (clean BFBC2 staging with `zero_x86_dlls_in_staging_root=true`, **10/10** headless launches PASS, `0` `0xC1` errors), `verify_x86_vs_x64_standalone.py` (**36-subsystem bit-exact** x86-vs-x64 parity oracle + `--image-bridge-pe`), `pe_image_bridge.py`, `verify_high_addr_x64.py` (**29/29** >4 GB `MEM_TOP_DOWN` subsystems, `0` truncations), `run_autonomous_pipeline.py`, and `perf_regression_gate.py` (**13/13** real subsystems at **`2.204x` geomean / `2.812x` weighted** native x64 speedup, `100%` bit-exact parity).
-- **Next Milestone:** Post-coverage-exhaustion **Industrial-Grade Software Quality & Architecture Audit** (modularity, dependency efficiency, test/CI rigor, packaging/DX, and technical-debt cleanup).
+- **Verified BFBC2 Corpus (Local Clean-Room Reproducible)** *(materialized locally from user-owned `BFBC2Game.exe`; `0` BFBC2 files in public git)*:
+  - **`616`** verified local profiles / **`161,000+`** verified function regions (**`61.1%+`** raw `.text` / **`66.8%+`** non-padding `.text`, **`10.27+ MiB`** verified code).
+  - **`95.12%`** Direct + IAT + `.data` + `.bss` call-site linkability (**`339,155 / 356,553`** call sites).
+  - **`158,074`** registered hybrid hooks / **`137,231`** simultaneous live detours in `BFBC2Game.exe` (**`0`** crashes, **`0`** fallbacks, strict `/MT` `imports=['kernel32.dll']` only).
+  - **`100%`** Phase 2 width classification & Clang AST x64 widening clean (**`0`** unknown fields / **`0`** violations).
+- **Phase 1 — Source Reconstruction, Lifting & Standalone Win32 (`tools/source-reconstruction/`):**
+  - **Multi-core Bulk Lifters, General CFG Lifter & Ghidra Bridge:** `bulk_init_recovery.py`, `bulk_rtti_recovery.py`, `bulk_leaf_recovery.py`, `bulk_callgraph_recovery.py`, `bulk_cfg_recovery.py` (`O(N)` Lengauer-Tarjan dominator structuring, 25+ Wave 57–58 x86/x87/LOCK/string/`rdtsc` instructions, `HighFunction` metadata, 68 SSE/SSE2 opcodes, LTCG live-in registers, SEH4), and `ghidra_batch_giant.py` (8-thread `ThreadLocal<DecompInterface>` pool, `14.12 funcs/sec` peak on stock Ghidra 12.1.4).
+  - **Wave 57–58 Verification, Bridging & Linking:** `PeImageBridge` native mirror, VEH guarded-heap pool, `x87`/`XMM0` & LTCG live detours, `win2win verify-scc` real-callee Tarjan-SCC differential verifier, `.bss` runtime fnptr linker (`direct_call_linker.py`), `raise_cfg_to_typed_cpp.py`, `build_standalone_win32.py`, `standalone_boot_bridge.py`, dual-arch `src/runtime/bink_shim.{hpp,cpp}`, `native_inspector.py`, and `project_exporter.py` (`zero_overlap_verified=true`).
+  - **Program DB, Deduplication & Parallel Verification:** `program_db.py` (`109,326` nodes, `109,316` Tarjan SCCs across `14` strata, `108,829` callee signatures), `propagate_structs.py` (`141,195` inferred struct fields across `45,805` clusters), `dedupe_profiles.py`, and `verify_profiles_parallel.py` (`--in-process` Unicorn pool, `2.57×` speedup + `--auto-bisect`).
+- **Phase 2 — True 64-Bit Widening, Cross-Platform Targets & v1.0 Feature Suite:**
+  - **Wave 59 — True 64-Bit Widening:** `--widen-mode guest32 | hybrid | native64`, `promote-pointers`, `reoffset-structs`, `torture-4gb` (>4 GiB `MEM_TOP_DOWN` allocation gate), alongside `classify_widths.py` (`100%`, `0` unknown), `widen_x64.py` (`100%`, `0` violations), `build_standalone_x64.py` (`HIGHENTROPYVA`, `above_4gb_verified=true`), `x64_launch_staging.py`, `verify_x86_vs_x64_standalone.py`, and `perf_regression_gate.py` (**`2.204x` geomean / `2.812x` weighted** native x64 speedup, `100%` bit-exact parity).
+  - **Wave 60 — Multi-Architecture Cross-Platform Targets & Native 64-Bit DLL Converter:** `export-cross-platform` (`windows-x64`, `windows-arm64`, `linux-x64`/SteamOS, `macos-arm64`, portable SIMD/OS runtime) and `win2win convert-dll` (32-bit DLL/plugin → native 64-bit PE32+ DLL).
+  - **Wave 61 — Opt-In Security & Longevity Modernization:** `win2win modernize` (`--harden`, `--modernize-y2038`, `--modernize-large-files`, `--modernize-unicode`, `--modernize-all`; strict 1:1 parity remains the default).
+  - **Wave 62 — Semantic Refactoring, Modding SDK & Signature Packs:** Verification-gated `refactor-semantic` (auto-rollback), auto-generated C++20 Modding/Extension SDK (`export-sdk`), and clean-room `win2win-packs` (`packs/`, **21 ecosystems**).
+  - **Wave 63 — Golden Regression & Closed-Loop Optimization:** Automatic Golden Regression Suite Generator (`golden-suite`) and Closed-Loop "Profile → Optimize → Prove Parity" Engine (`profile`, `optimize`).
+  - **Wave 64 — Industrial-Grade Software Quality, Architecture & Accuracy Audit:** [`docs/architecture-quality-audit.md`](docs/architecture-quality-audit.md), `pyproject.toml`, shared `win2win_common.py`, automated hygiene/security CI gate (`tests/test_toolchain_hygiene.py`), and full CI test coverage.
 - **Security, AV/EDR, Diagnostics & Game-Feel Safeguards:**
-  - `safe_pe_parser.py` (hardened PE32/PE32+/RTTI parser), `sandbox_runner.py` (Windows Low-Integrity `S-1-16-4096` + Restricted Job Object), `proxy_loader/` (AV-friendly `dinput8.dll`/`version.dll` drop-in with zero remote-thread injection; see [`docs/security-and-av.md`](docs/security-and-av.md)), `fp_drift_detector.py` (**0 CRITICAL** FP drift across **652** functions), `verify_sanitizer_lane.py` (**4/4** ASan/UBSan lanes, **`0`** findings), `pdb_and_minidump.py`, `frame_pacing_monitor.py`, `verify_timestep_stability.py`, and `audio_shader_guard.py`.
+  - `safe_pe_parser.py`, `sandbox_runner.py` (Low-Integrity + Restricted Job Object), `proxy_loader/` (`dinput8.dll`/`version.dll` drop-in, zero remote-thread injection; see [`docs/security-and-av.md`](docs/security-and-av.md)), `fp_drift_detector.py` (**0 CRITICAL** FP drift across **652** functions), `verify_sanitizer_lane.py` (**4/4** ASan/UBSan lanes, **`0`** findings), `pdb_and_minidump.py`, `frame_pacing_monitor.py`, `verify_timestep_stability.py`, and `audio_shader_guard.py`.
 - **Shared Analyzer & Compatibility x64 Oracle (`src/`, `src/runtime/`):**
   - Pinned BFBC2 + Bink graph: **4,981,133 instruction boundaries** with typed lowering (`0` text fallbacks, `0` lowering rejections) and **97,530 / 98,100 (99.42%)** admitted function entries. All **22 Verification Mode tests** pass.
 
@@ -134,6 +154,7 @@ See [`docs/quick-start.md`](docs/quick-start.md) for full `win2win` CLI flags, i
 | [`docs/reconstruction-roadmap.md`](docs/reconstruction-roadmap.md) | Active Phase 1 & Phase 2 implementation milestones |
 | [`docs/goal-alignment-audit.md`](docs/goal-alignment-audit.md) | Subsystem Keep/Freeze/Retire boundaries and Frostbite widening invariants |
 | [`docs/architecture.md`](docs/architecture.md) | Analyzer, compatibility runtime, and reconstruction architecture |
+| [`docs/architecture-quality-audit.md`](docs/architecture-quality-audit.md) | Wave 64 industrial-grade software quality, algorithms, threading & accuracy audit |
 | [`docs/quick-start.md`](docs/quick-start.md) | Build, CLI workflows, differential testing, and continuation guide |
 | [`docs/security-and-av.md`](docs/security-and-av.md) | Drop-in proxy loader (`dinput8.dll`/`version.dll`), code signing, and sandboxing |
 | [`tools/source-reconstruction/README.md`](tools/source-reconstruction/README.md) | Phase 1 & Phase 2 bulk lifters, widener, standalone builder, and verification fixtures |

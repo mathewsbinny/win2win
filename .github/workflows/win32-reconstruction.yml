@@ -7,16 +7,12 @@ on:
       - '.gitmodules'
       - 'CMakeLists.txt'
       - 'cmake/**'
+      - 'demo/**'
       - 'include/**'
+      - 'packs/**'
+      - 'pyproject.toml'
       - 'src/**'
-      - 'tests/fixtures.py'
-      - 'tests/fixtures/portable-handoff.json'
-      - 'tests/handoff_receipts.py'
-      - 'tests/native_handoff.py'
-      - 'tests/portable_handoff.py'
-      - 'tests/reconstruction_contracts.py'
-      - 'tests/reconstruction_handoff.py'
-      - 'tests/reconstruction_producer.py'
+      - 'tests/**'
       - 'third_party/zydis'
       - 'tools/build_function_index.py'
       - 'tools/package_reconstruction_handoff.py'
@@ -26,22 +22,19 @@ on:
       - 'tools/graph_export_verification.py'
       - 'tools/semantic_rtti.py'
       - 'tools/source-reconstruction/**'
+      - 'win2win.py'
   pull_request:
     paths:
       - '.github/workflows/win32-reconstruction.yml'
       - '.gitmodules'
       - 'CMakeLists.txt'
       - 'cmake/**'
+      - 'demo/**'
       - 'include/**'
+      - 'packs/**'
+      - 'pyproject.toml'
       - 'src/**'
-      - 'tests/fixtures.py'
-      - 'tests/fixtures/portable-handoff.json'
-      - 'tests/handoff_receipts.py'
-      - 'tests/native_handoff.py'
-      - 'tests/portable_handoff.py'
-      - 'tests/reconstruction_contracts.py'
-      - 'tests/reconstruction_handoff.py'
-      - 'tests/reconstruction_producer.py'
+      - 'tests/**'
       - 'third_party/zydis'
       - 'tools/build_function_index.py'
       - 'tools/package_reconstruction_handoff.py'
@@ -51,6 +44,7 @@ on:
       - 'tools/graph_export_verification.py'
       - 'tools/semantic_rtti.py'
       - 'tools/source-reconstruction/**'
+      - 'win2win.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -151,63 +145,11 @@ jobs:
           } else {
             Write-Host "Clean-room repo: skipping local BFBC2 hybrid DLL check"
           }
-      - name: Verify declarative profile runner primitives
-        run: python -B tests/test_run_profile.py -v
-      - name: Verify Stage S3 Ghidra bulk module adapter contracts
-        run: python -B tests/test_recover_module.py -v
-      - name: Verify Stage S3 CFG+RTTI bulk module planner
-        run: python -B tests/test_plan_from_cfg.py -v
-      - name: Verify Stage S3 bulk C++ initializer classifier and auto-emitter
-        run: python -B tests/test_bulk_init_recovery.py -v
-      - name: Verify Stage S3 bulk non-initializer RTTI method classifier and auto-emitter
-        run: python -B tests/test_bulk_rtti_recovery.py -v
-      - name: Verify Stage S3 whole-PE bulk leaf/accessor recovery engine
-        run: python -B tests/test_bulk_leaf_recovery.py -v
-      - name: Verify Stage S3 bottom-up call-graph & tail-call bulk lifter
-        run: python -B tests/test_bulk_callgraph_recovery.py -v
-      - name: Verify Stage S3 O(N) basic-block general CFG lifter
-        run: python -B tests/test_bulk_cfg_recovery.py -v
-      - name: Verify Stage S3 parallel verifier built-in auto-bisect
-        run: python -B tests/test_verify_profiles_parallel.py -v
-      - name: Verify Stage S3 headless Ghidra giant-function batch bridge
-        run: python -B tests/test_ghidra_batch_giant.py -v
-      - name: Verify Stage S3 opcode-skeleton template clustering
-        run: python -B tests/test_cluster_templates.py -v
-      - name: Verify Stage S3 Unicorn dirty-page snapshot pooling
-        run: python -B tests/test_run_profile_snapshot.py -v
-      - name: Verify Wave 30 clean-room recipe audit & materializer
-        run: python -B tests/test_cleanroom_recipes.py -v
-      - name: Verify Wave 30 hardened PE parser & low-integrity sandbox
-        run: python -B tests/test_safe_pe_and_sandbox.py -v
-      - name: Verify Wave 30 AV-friendly Win32 proxy DLL loader
-        run: python -B tests/test_proxy_loader.py -v
-      - name: Verify Wave 30 real-time game-feel parity safeguards
-        run: python -B tests/test_game_feel_safeguards.py -v
-      - name: Verify Wave 31 SSA-raising & de-lifting pass
-        run: python -B tests/test_raise_cfg_to_typed_cpp.py -v
-      - name: Verify Wave 31 direct C++ callee & typed-struct linker
-        run: python -B tests/test_direct_call_linker.py -v
-      - name: Verify Wave 32 standalone Win32 multi-module builder
-        run: python -B tests/test_build_standalone_win32.py -v
-      - name: Verify Stage S5 Phase 2 value-width and layout classifier
-        run: python -B tests/test_classify_widths.py -v
-      - name: Verify Stage S5 Clang x64 widening contracts
-        run: python -B tests/test_widen_x64.py -v
       - name: Verify persisted Win32 replay
         run: python -B tools/source-reconstruction/verify_replay_checkpoint.py --out build/win32-replay-checkpoint
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-      - name: Verify Stage S5 end-to-end native x64 compilation and parity
-        run: python -B tests/test_native_x64_profile.py -v
-      - name: Verify Wave 34 standalone native x64 multi-module builder
-        run: python -B tests/test_build_standalone_x64.py -v
-      - name: Verify Wave 36 head-to-head x86-vs-x64 standalone parity oracle
-        run: python -B tests/test_verify_x86_vs_x64_standalone.py -v
-      - name: Verify Wave 36 PE32 image-section & CRT initializer boot bridge
-        run: python -B tests/test_pe_image_bridge.py -v
-      - name: Verify autonomous Win32-to-x64 pipeline and performance benchmark
-        run: python -B tests/test_autonomous_pipeline.py -v
       - name: Compare the original, Win32 rebuild, and compatibility x64
         run: >-
           python -B tools/source-reconstruction/verify_three_way_object.py
@@ -233,3 +175,21 @@ jobs:
             build/win32-three-way/three-way-report.json
           retention-days: 14
           if-no-files-found: warn
+  unit-tests:
+    if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/work/runtime-checkpoint' || !contains(github.event.head_commit.message, '[source-transfer]') }}
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Install reconstruction fixture dependencies
+        run: python -m pip install -r tools/source-reconstruction/requirements-verification.txt
+      - name: Run all clean-room Python unit tests via unittest discovery
+        run: python -B -m unittest discover -s tests -p "test_*.py" -v
