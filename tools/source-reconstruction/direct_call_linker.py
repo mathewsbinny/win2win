@@ -113,6 +113,20 @@ class DataFnPtrSlot:
     target_symbol: str
 
 
+@dataclass(frozen=True)
+class BssFnPtrSlot:
+    """Metadata for a runtime-initialized `.bss`/zero-`.data` 32-bit global function-pointer slot."""
+
+    slot_va: int
+    section_name: str
+    init_site_va: int
+    target_va: int
+    target_kind: str  # "direct" or "iat"
+    target_symbol: str
+    init_pattern: str  # "mov_mem_imm32", "mov_reg_imm32", "mov_eax_iat", "mov_reg_iat", "recovered_write"
+    candidate_targets: tuple[int, ...] = field(default_factory=tuple)
+
+
 # Canonical bridge kinds shared between win2win_linked_decls.hpp and win2win_win32_runtime.hpp
 IAT_BRIDGE_ENUM: tuple[tuple[str, int], ...] = (
     ("Generic", 0),
@@ -418,6 +432,205 @@ def resolve_pe32_data_fnptr_slots(
                         target_symbol=iat_sym.qualified_name,
                     )
                 break
+    return resolved
+
+
+_RECOVERED_BSS_WRITE_RE = re.compile(
+    r"\bwrite_u32\s*\(\s*(?:[^,]+,\s*)?0[xX]([0-9a-fA-F]{6,8})[uUlL]*\s*,\s*0[xX]([0-9a-fA-F]{6,8})[uUlL]*\s*\)"
+)
+
+
+def resolve_pe32_bss_fnptr_slots(
+    pe_path: Path,
+    candidate_vas: Iterable[int],
+    sym_index: dict[int, RecoveredSymbol],
+    iat_map: dict[int, IatSymbol] | None = None,
+    data_fnptr_map: dict[int, DataFnPtrSlot] | None = None,
+    recovered_cpp_texts: Iterable[str] | None = None,
+) -> dict[int, BssFnPtrSlot]:
+    """Resolve runtime-initialized `.bss` (or null-initialized writable `.data`) fnptr slots.
+
+    Scans PE32 executable sections for x86-32 initialization stores to each candidate
+    writable non-executable slot VA:
+      - `C7 05 <bss_va> <imm32>` (`mov dword ptr [bss_va], imm32_code_va`)
+      - `B8+r <imm32>; 89 <modrm> <bss_va>` / `B8 <imm32>; A3 <bss_va>`
+      - `A1 <iat_va>; A3 <bss_va>` / `A1 <iat_va>; 89 05 <bss_va>` (`mov eax, [iat_va]; mov [bss_va], eax`)
+      - `8B <modrm> <iat_va>; 89 <modrm> <bss_va>` / `8B 05 <iat_va>; A3 <bss_va>`
+
+    Also optionally scans recovered C++ sources (`write_u32(..., 0x<bss_va>, 0x<code_va>)`).
+    """
+    pe = _safe_pe.SafePE.from_file(pe_path)
+    if pe.is_pe32_plus:
+        raise ValueError(f"Expected PE32 x86 image for BSS fnptr resolution, got PE32+: {pe_path}")
+
+    iat_lookup = iat_map or {}
+    dfp_lookup = data_fnptr_map or {}
+
+    # Identify candidate VAs that live in writable, non-executable BSS / zero-initialized .data
+    writable_sections: list[tuple[int, int, int, str, bytes]] = []
+    exec_sections: list[tuple[int, bytes]] = []
+    for sec in pe.sections:
+        sec_va = pe.image_base + sec.virtual_address
+        vsize = max(sec.virtual_size, sec.size_of_raw_data)
+        if sec.characteristics & IMAGE_SCN_MEM_EXECUTE:
+            if sec.size_of_raw_data >= 6:
+                raw = pe.read_bytes_at_offset(sec.pointer_to_raw_data, sec.size_of_raw_data)
+                exec_sections.append((sec_va, raw))
+        elif sec.characteristics & IMAGE_SCN_MEM_WRITE:
+            raw = (
+                pe.read_bytes_at_offset(sec.pointer_to_raw_data, sec.size_of_raw_data)
+                if sec.size_of_raw_data > 0
+                else b""
+            )
+            writable_sections.append((sec_va, sec_va + len(raw), sec_va + vsize, sec.name, raw))
+
+    bss_candidates: dict[int, str] = {}
+    for va in candidate_vas:
+        if va in bss_candidates or va in sym_index or va in iat_lookup or va in dfp_lookup:
+            continue
+        for sec_va, raw_end, virt_end, sec_name, raw in writable_sections:
+            if sec_va <= va and va + 4 <= virt_end:
+                if va >= raw_end:
+                    # Uninitialized .bss section or virtual tail of .data
+                    bss_name = sec_name if sec_name.lower() == ".bss" else f"{sec_name}(bss)"
+                    bss_candidates[va] = bss_name
+                elif va + 4 <= raw_end:
+                    init_val = struct.unpack_from("<I", raw, va - sec_va)[0]
+                    if init_val == 0:
+                        bss_candidates[va] = sec_name
+                break
+
+    if not bss_candidates:
+        return {}
+
+    def _classify_target(target_va: int, is_mem_load: bool) -> tuple[int, str, str] | None:
+        if is_mem_load:
+            iat_sym = iat_lookup.get(target_va)
+            if iat_sym is not None and not iat_sym.is_thunk:
+                return target_va, "iat", iat_sym.qualified_name
+            dfp_slot = dfp_lookup.get(target_va)
+            if dfp_slot is not None:
+                return dfp_slot.initial_target_va, dfp_slot.target_kind, dfp_slot.target_symbol
+            return None
+        sym = sym_index.get(target_va)
+        if sym is not None:
+            return target_va, "direct", f"{sym.profile_name}!{sym.name}"
+        iat_sym = iat_lookup.get(target_va)
+        if iat_sym is not None:
+            return target_va, "iat", iat_sym.qualified_name
+        return None
+
+    # Map slot_va -> list of (init_site_va, target_va, target_kind, target_symbol, init_pattern)
+    hits_by_slot: dict[int, list[tuple[int, int, str, str, str]]] = defaultdict(list)
+
+    # Valid ModRM bytes for [disp32] with GPR (excluding ESP=4): 0x05,0x0D,0x15,0x1D,0x2D,0x35,0x3D
+    _valid_modrm = {0x05, 0x0D, 0x15, 0x1D, 0x2D, 0x35, 0x3D}
+    _modrm_to_mov_imm = {
+        0x05: 0xB8,  # eax
+        0x0D: 0xB9,  # ecx
+        0x15: 0xBA,  # edx
+        0x1D: 0xBB,  # ebx
+        0x2D: 0xBD,  # ebp
+        0x35: 0xBE,  # esi
+        0x3D: 0xBF,  # edi
+    }
+
+    for slot_va in sorted(bss_candidates):
+        pat = struct.pack("<I", slot_va)
+        for sec_va, raw in exec_sections:
+            raw_len = len(raw)
+            pos = 0
+            while True:
+                pos = raw.find(pat, pos)
+                if pos == -1:
+                    break
+
+                # Pattern 1: C7 05 <slot_va> <imm32> (mov dword ptr [slot_va], imm32)
+                if pos >= 2 and raw[pos - 2] == 0xC7 and raw[pos - 1] == 0x05 and pos + 8 <= raw_len:
+                    imm32 = struct.unpack_from("<I", raw, pos + 4)[0]
+                    cl = _classify_target(imm32, is_mem_load=False)
+                    if cl is not None:
+                        hits_by_slot[slot_va].append((sec_va + pos - 2, cl[0], cl[1], cl[2], "mov_mem_imm32"))
+
+                # Pattern 2 & 3: A3 <slot_va> (mov dword ptr [slot_va], eax)
+                elif pos >= 1 and raw[pos - 1] == 0xA3:
+                    # 2a: A1 <iat_va>; A3 <slot_va>
+                    if pos >= 6 and raw[pos - 6] == 0xA1:
+                        src_va = struct.unpack_from("<I", raw, pos - 5)[0]
+                        cl = _classify_target(src_va, is_mem_load=True)
+                        if cl is not None:
+                            hits_by_slot[slot_va].append((sec_va + pos - 6, cl[0], cl[1], cl[2], "mov_eax_iat"))
+                    # 2b: 8B 05 <iat_va>; A3 <slot_va>
+                    elif pos >= 7 and raw[pos - 7] == 0x8B and raw[pos - 6] == 0x05:
+                        src_va = struct.unpack_from("<I", raw, pos - 5)[0]
+                        cl = _classify_target(src_va, is_mem_load=True)
+                        if cl is not None:
+                            hits_by_slot[slot_va].append((sec_va + pos - 7, cl[0], cl[1], cl[2], "mov_reg_iat"))
+                    # 2c: B8 <imm32>; A3 <slot_va>
+                    elif pos >= 6 and raw[pos - 6] == 0xB8:
+                        imm32 = struct.unpack_from("<I", raw, pos - 5)[0]
+                        cl = _classify_target(imm32, is_mem_load=False)
+                        if cl is not None:
+                            hits_by_slot[slot_va].append((sec_va + pos - 6, cl[0], cl[1], cl[2], "mov_reg_imm32"))
+
+                # Pattern 4: 89 <modrm> <slot_va> (mov dword ptr [slot_va], r32)
+                elif pos >= 2 and raw[pos - 2] == 0x89 and raw[pos - 1] in _valid_modrm:
+                    modrm = raw[pos - 1]
+                    # 4a: 8B <modrm> <iat_va>; 89 <modrm> <slot_va>
+                    if pos >= 8 and raw[pos - 8] == 0x8B and raw[pos - 7] == modrm:
+                        src_va = struct.unpack_from("<I", raw, pos - 6)[0]
+                        cl = _classify_target(src_va, is_mem_load=True)
+                        if cl is not None:
+                            hits_by_slot[slot_va].append((sec_va + pos - 8, cl[0], cl[1], cl[2], "mov_reg_iat"))
+                    # 4b: A1 <iat_va>; 89 05 <slot_va>
+                    elif modrm == 0x05 and pos >= 7 and raw[pos - 7] == 0xA1:
+                        src_va = struct.unpack_from("<I", raw, pos - 6)[0]
+                        cl = _classify_target(src_va, is_mem_load=True)
+                        if cl is not None:
+                            hits_by_slot[slot_va].append((sec_va + pos - 7, cl[0], cl[1], cl[2], "mov_eax_iat"))
+                    # 4c: B8+r <imm32>; 89 <modrm> <slot_va>
+                    elif pos >= 7 and raw[pos - 7] == _modrm_to_mov_imm[modrm]:
+                        imm32 = struct.unpack_from("<I", raw, pos - 6)[0]
+                        cl = _classify_target(imm32, is_mem_load=False)
+                        if cl is not None:
+                            hits_by_slot[slot_va].append((sec_va + pos - 7, cl[0], cl[1], cl[2], "mov_reg_imm32"))
+
+                pos += 1
+
+    # Optional secondary pass over recovered C++ write_u32(slot_va, code_va) sites
+    if recovered_cpp_texts is not None:
+        unresolved_bss = {va for va in bss_candidates if va not in hits_by_slot}
+        if unresolved_bss:
+            for cpp_text in recovered_cpp_texts:
+                if "write_u32" not in cpp_text:
+                    continue
+                for m in _RECOVERED_BSS_WRITE_RE.finditer(cpp_text):
+                    slot_va = int(m.group(1), 16)
+                    if slot_va not in unresolved_bss:
+                        continue
+                    imm32 = int(m.group(2), 16)
+                    cl = _classify_target(imm32, is_mem_load=False)
+                    if cl is not None:
+                        hits_by_slot[slot_va].append((0, cl[0], cl[1], cl[2], "recovered_write"))
+
+    resolved: dict[int, BssFnPtrSlot] = {}
+    for slot_va, hits in hits_by_slot.items():
+        hits.sort(key=lambda h: (h[0], h[1]))
+        primary = hits[0]
+        unique_targets: list[int] = []
+        for _, tgt_va, _, _, _ in hits:
+            if tgt_va not in unique_targets:
+                unique_targets.append(tgt_va)
+        resolved[slot_va] = BssFnPtrSlot(
+            slot_va=slot_va,
+            section_name=bss_candidates[slot_va],
+            init_site_va=primary[0],
+            target_va=primary[1],
+            target_kind=primary[2],
+            target_symbol=primary[3],
+            init_pattern=primary[4],
+            candidate_targets=tuple(unique_targets),
+        )
     return resolved
 
 
@@ -916,11 +1129,41 @@ def audit_links(
                 data_fnptr_counts.append((slot_va, cnt))
         data_fnptr_counts.sort(key=lambda item: (-item[1], item[0]))
 
+    # Resolve remaining `.bss` / null-initialized `.data` runtime function-pointer slots
+    bss_fnptr_map: dict[int, BssFnPtrSlot] = (
+        resolve_pe32_bss_fnptr_slots(
+            Path(iat_pe),
+            remaining_va_counts.keys(),
+            sym_index=sym_index,
+            iat_map=iat_map,
+            data_fnptr_map=data_fnptr_map,
+        )
+        if iat_pe is not None and remaining_va_counts
+        else {}
+    )
+    bss_fnptr_resolved_sites = 0
+    bss_fnptr_counts: list[tuple[int, int]] = []
+    if bss_fnptr_map:
+        for slot_va in list(bss_fnptr_map.keys()):
+            cnt = remaining_va_counts.pop(slot_va, 0)
+            remaining_va_callers.pop(slot_va, None)
+            if cnt > 0:
+                bss_fnptr_resolved_sites += cnt
+                remaining_stub_sites -= cnt
+                bss_fnptr_counts.append((slot_va, cnt))
+        bss_fnptr_counts.sort(key=lambda item: (-item[1], item[0]))
+
     data_fnptr_pct = (
         round((100.0 * data_fnptr_resolved_sites / total_sites), 2) if total_sites else 0.0
     )
+    bss_fnptr_pct = (
+        round((100.0 * bss_fnptr_resolved_sites / total_sites), 2) if total_sites else 0.0
+    )
     combined_resolved_sites = (
-        direct_linkable_sites + iat_bridged_sites + data_fnptr_resolved_sites
+        direct_linkable_sites
+        + iat_bridged_sites
+        + data_fnptr_resolved_sites
+        + bss_fnptr_resolved_sites
     )
     combined_resolved_pct = (
         round((100.0 * combined_resolved_sites / total_sites), 2) if total_sites else 0.0
@@ -936,6 +1179,20 @@ def audit_links(
             "call_count": cnt,
         }
         for slot_va, cnt in data_fnptr_counts[:15]
+    ]
+    top_bss_fnptr = [
+        {
+            "slot_va": f"0x{slot_va:08X}",
+            "section": bss_fnptr_map[slot_va].section_name,
+            "init_site_va": f"0x{bss_fnptr_map[slot_va].init_site_va:08X}",
+            "target_va": f"0x{bss_fnptr_map[slot_va].target_va:08X}",
+            "target_kind": bss_fnptr_map[slot_va].target_kind,
+            "target_symbol": bss_fnptr_map[slot_va].target_symbol,
+            "init_pattern": bss_fnptr_map[slot_va].init_pattern,
+            "candidate_targets": [f"0x{t:08X}" for t in bss_fnptr_map[slot_va].candidate_targets],
+            "call_count": cnt,
+        }
+        for slot_va, cnt in bss_fnptr_counts[:15]
     ]
     top_remaining = [
         {
@@ -981,6 +1238,9 @@ def audit_links(
         "iat_bridged_pct": iat_pct,
         "data_fnptr_resolved_sites": data_fnptr_resolved_sites,
         "data_fnptr_resolved_pct": data_fnptr_pct,
+        "bss_fnptr_resolved": bss_fnptr_resolved_sites,
+        "bss_fnptr_resolved_sites": bss_fnptr_resolved_sites,
+        "bss_fnptr_resolved_pct": bss_fnptr_pct,
         "combined_resolved_sites": combined_resolved_sites,
         "combined_resolved_pct": combined_resolved_pct,
         "same_module_direct_sites": same_module_calls,
@@ -990,9 +1250,11 @@ def audit_links(
         "unique_resolved_vas": len(resolved_vas),
         "unique_iat_resolved_vas": len(iat_resolved_vas),
         "unique_data_fnptr_resolved_vas": len(data_fnptr_counts),
+        "unique_bss_fnptr_resolved_vas": len(bss_fnptr_counts),
         "unique_remaining_vas": len(remaining_va_counts),
         "top_iat_bridged_symbols": top_iat,
         "top_data_fnptr_slots": top_data_fnptr,
+        "top_bss_fnptr_slots": top_bss_fnptr,
         "top_remaining_vas": top_remaining,
         "top_cross_module_pairs": top_pairs,
     }
@@ -1302,25 +1564,70 @@ def _emit_data_fnptr_adapter(slot: DataFnPtrSlot) -> str:
     return "\n".join(lines)
 
 
-def _rewrite_cpp_call_sites(
+def _emit_bss_fnptr_adapter(slot: BssFnPtrSlot) -> str:
+    """Generate a templated inline C++20 adapter for a runtime-initialized `.bss` fnptr slot."""
+    slot_hex = f"{slot.slot_va:08X}"
+    tgt_hex = f"{slot.target_va:08X}"
+    tgt_fn = f"w2w_direct_{tgt_hex}" if slot.target_kind == "direct" else f"w2w_iat_{tgt_hex}"
+    lines = [
+        f"// Runtime-initialized {slot.section_name} fnptr slot adapter for 0x{slot_hex} "
+        f"(init@0x{slot.init_site_va:08X}, {slot.init_pattern}) -> 0x{tgt_hex} ({slot.target_symbol})",
+        "template <typename CallerOps>",
+        f"inline std::uint32_t w2w_bss_fnptr_{slot_hex}(",
+        "    const CallerOps* caller_ops,",
+        "    std::uint32_t this_va,",
+        "    std::uint32_t arg_count,",
+        "    std::uint32_t arg0 = 0u,",
+        "    std::uint32_t arg1 = 0u,",
+        "    std::uint32_t arg2 = 0u,",
+        "    std::uint32_t arg3 = 0u,",
+        "    std::uint32_t arg4 = 0u,",
+        "    std::uint32_t arg5 = 0u,",
+        "    std::uint32_t arg6 = 0u,",
+        "    std::uint32_t arg7 = 0u) {",
+        "#ifndef WIN2WIN_DIRECT_CALL_NO_TELEMETRY",
+        "    g_bss_fnptr_calls_executed.fetch_add(1u, std::memory_order_relaxed);",
+        "#endif",
+        "    if (g_fallback_hooks.read_u32_1 != nullptr) {",
+        f"        const std::uint32_t live_va = g_fallback_hooks.read_u32_1(0x{slot_hex}u);",
+        f"        if (live_va != 0u && live_va != 0x{tgt_hex}u) {{",
+        "            if (caller_ops != nullptr) {",
+        "                if constexpr (requires { caller_ops->invoke_callee(0u, 0u, 0u, 0u, 0u, 0u, 0u); }) {",
+        "                    if (caller_ops->invoke_callee != nullptr) {",
+        "                        return caller_ops->invoke_callee(live_va, this_va, arg_count, arg0, arg1, arg2, arg3);",
+        "                    }",
+        "                }",
+        "            }",
+        "            return 0u;",
+        "        }",
+        "    }",
+        f"    return {tgt_fn}(caller_ops, this_va, arg_count, arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7);",
+        "}",
+    ]
+    return "\n".join(lines)
+
+
+def _rewrite_cpp_call_sites_full(
     cpp_text: str,
     adaptable_symbols: dict[int, RecoveredSymbol],
     iat_map: dict[int, IatSymbol] | None = None,
     data_fnptr_map: dict[int, DataFnPtrSlot] | None = None,
-) -> tuple[str, list[int], list[int], list[int], list[int]]:
-    """Rewrite resolvable `ops->invoke_callee`/`ops->call_fn` calls to direct/IAT/data-fnptr C++ calls.
+    bss_fnptr_map: dict[int, BssFnPtrSlot] | None = None,
+) -> tuple[str, list[int], list[int], list[int], list[int], list[int]]:
+    """Rewrite resolvable `ops->invoke_callee`/`ops->call_fn` calls to direct/IAT/data-fnptr/bss-fnptr C++ calls.
 
-    Returns `(rewritten_text, resolved_direct_vas, resolved_iat_vas, resolved_data_fnptr_vas, remaining_vas)`.
+    Returns `(rewritten_text, resolved_direct_vas, resolved_iat_vas, resolved_data_fnptr_vas, resolved_bss_fnptr_vas, remaining_vas)`.
     """
     sites = find_harness_call_sites(cpp_text)
     if not sites:
-        return cpp_text, [], [], [], []
+        return cpp_text, [], [], [], [], []
 
     out_parts: list[str] = []
     last_pos = 0
     resolved_vas: list[int] = []
     iat_bridged_vas: list[int] = []
     data_fnptr_vas: list[int] = []
+    bss_fnptr_vas: list[int] = []
     remaining_vas: list[int] = []
 
     for site in sites:
@@ -1331,7 +1638,12 @@ def _rewrite_cpp_call_sites(
             if (sym is None and iat_sym is None and data_fnptr_map)
             else None
         )
-        if sym is None and iat_sym is None and dfp_slot is None:
+        bss_slot = (
+            bss_fnptr_map.get(site.callee_va)
+            if (sym is None and iat_sym is None and dfp_slot is None and bss_fnptr_map)
+            else None
+        )
+        if sym is None and iat_sym is None and dfp_slot is None and bss_slot is None:
             remaining_vas.append(site.callee_va)
             continue
 
@@ -1340,8 +1652,10 @@ def _rewrite_cpp_call_sites(
             fn_prefix = "w2w_direct_"
         elif iat_sym is not None:
             fn_prefix = "w2w_iat_"
-        else:
+        elif dfp_slot is not None:
             fn_prefix = "w2w_data_fnptr_"
+        else:
+            fn_prefix = "w2w_bss_fnptr_"
         if site.kind == "invoke_callee" and 3 <= len(site.args) <= 11:
             # ops->invoke_callee(va, this_va, arg_count, arg0, ..., argN)
             forwarded = ", ".join(site.args[1:])
@@ -1372,11 +1686,33 @@ def _rewrite_cpp_call_sites(
             resolved_vas.append(site.callee_va)
         elif iat_sym is not None:
             iat_bridged_vas.append(site.callee_va)
-        else:
+        elif dfp_slot is not None:
             data_fnptr_vas.append(site.callee_va)
+        else:
+            bss_fnptr_vas.append(site.callee_va)
 
     out_parts.append(cpp_text[last_pos:])
-    return "".join(out_parts), resolved_vas, iat_bridged_vas, data_fnptr_vas, remaining_vas
+    return "".join(out_parts), resolved_vas, iat_bridged_vas, data_fnptr_vas, bss_fnptr_vas, remaining_vas
+
+
+def _rewrite_cpp_call_sites(
+    cpp_text: str,
+    adaptable_symbols: dict[int, RecoveredSymbol],
+    iat_map: dict[int, IatSymbol] | None = None,
+    data_fnptr_map: dict[int, DataFnPtrSlot] | None = None,
+) -> tuple[str, list[int], list[int], list[int], list[int]]:
+    """Rewrite resolvable `ops->invoke_callee`/`ops->call_fn` calls to direct/IAT/data-fnptr C++ calls.
+
+    Returns `(rewritten_text, resolved_direct_vas, resolved_iat_vas, resolved_data_fnptr_vas, remaining_vas)`.
+    """
+    text, direct_vas, iat_vas, dfp_vas, _bss_vas, rem_vas = _rewrite_cpp_call_sites_full(
+        cpp_text=cpp_text,
+        adaptable_symbols=adaptable_symbols,
+        iat_map=iat_map,
+        data_fnptr_map=data_fnptr_map,
+        bss_fnptr_map=None,
+    )
+    return text, direct_vas, iat_vas, dfp_vas, rem_vas
 
 
 def rewrite_direct_calls_source(
@@ -1504,12 +1840,39 @@ def emit_linked_decls_header(
     used_iat_vas: Iterable[int],
     data_fnptr_map: dict[int, DataFnPtrSlot] | None = None,
     used_data_fnptr_vas: Iterable[int] | None = None,
+    bss_fnptr_map: dict[int, BssFnPtrSlot] | None = None,
+    used_bss_fnptr_vas: Iterable[int] | None = None,
 ) -> Path:
-    """Emit `win2win_linked_decls.hpp` with direct C++, IAT bridge, and data-fnptr adapters."""
+    """Emit `win2win_linked_decls.hpp` with direct C++, IAT bridge, data-fnptr, and bss-fnptr adapters."""
     adapter_vas_set = set(used_adapter_vas)
     iat_vas_set = set(used_iat_vas)
     data_fnptr_vas_set = set(used_data_fnptr_vas or ())
     dfp_lookup = data_fnptr_map or {}
+    bss_lookup: dict[int, BssFnPtrSlot] = dict(bss_fnptr_map) if bss_fnptr_map else {}
+    bss_fnptr_vas_set = set(used_bss_fnptr_vas or ())
+
+    # Backward-compatible preservation when downstream builders re-emit decls without passing bss_fnptr_map
+    if bss_fnptr_map is None and used_bss_fnptr_vas is None:
+        manifest_path = out_path / "link_manifest.json"
+        if manifest_path.exists():
+            try:
+                mdata = json.loads(manifest_path.read_text(encoding="utf-8"))
+                for entry in mdata.get("resolved_bss_fnptr_entries", []):
+                    if isinstance(entry, dict):
+                        s_va = int(str(entry["slot_va"]), 16)
+                        bss_fnptr_vas_set.add(s_va)
+                        bss_lookup[s_va] = BssFnPtrSlot(
+                            slot_va=s_va,
+                            section_name=str(entry.get("section", ".bss")),
+                            init_site_va=int(str(entry.get("init_site_va", "0x0")), 16),
+                            target_va=int(str(entry["target_va"]), 16),
+                            target_kind=str(entry["target_kind"]),
+                            target_symbol=str(entry["target_symbol"]),
+                            init_pattern=str(entry.get("init_pattern", "mov_mem_imm32")),
+                        )
+            except (OSError, json.JSONDecodeError, KeyError, ValueError):
+                pass
+
     for slot_va in data_fnptr_vas_set:
         slot = dfp_lookup.get(slot_va)
         if slot is None:
@@ -1518,6 +1881,15 @@ def emit_linked_decls_header(
             adapter_vas_set.add(slot.initial_target_va)
         elif slot.target_kind == "iat" and slot.initial_target_va in iat_map:
             iat_vas_set.add(slot.initial_target_va)
+
+    for slot_va in bss_fnptr_vas_set:
+        bslot = bss_lookup.get(slot_va)
+        if bslot is None:
+            continue
+        if bslot.target_kind == "direct" and bslot.target_va in adaptable_symbols:
+            adapter_vas_set.add(bslot.target_va)
+        elif bslot.target_kind == "iat" and bslot.target_va in iat_map:
+            iat_vas_set.add(bslot.target_va)
 
     # Determine which headers need to be included in win2win_linked_decls.hpp.
     # For large builds (>16 headers), only include headers owning emitted direct adapters
@@ -1557,6 +1929,7 @@ def emit_linked_decls_header(
             "inline std::atomic<std::uint64_t> g_direct_calls_executed{0u};",
             "inline std::atomic<std::uint64_t> g_iat_bridged_calls_executed{0u};",
             "inline std::atomic<std::uint64_t> g_data_fnptr_calls_executed{0u};",
+            "inline std::atomic<std::uint64_t> g_bss_fnptr_calls_executed{0u};",
             "",
             "inline alignas(16) std::uint8_t g_null_ptr_guard[4096]{};",
             "",
@@ -1757,6 +2130,10 @@ def emit_linked_decls_header(
         if va in dfp_lookup:
             header_lines.append(_emit_data_fnptr_adapter(dfp_lookup[va]))
             header_lines.append("")
+    for va in sorted(bss_fnptr_vas_set):
+        if va in bss_lookup:
+            header_lines.append(_emit_bss_fnptr_adapter(bss_lookup[va]))
+            header_lines.append("")
     header_lines.append("}  // namespace win2win::linked")
     header_lines.append("")
 
@@ -1793,8 +2170,9 @@ def link_modules(
     if iat_map is None:
         iat_map = parse_pe32_iat_map(Path(iat_pe)) if iat_pe is not None else {}
 
-    # Pre-scan candidate call-site VAs to resolve initialized `.data`/`.rdata` fnptr slots
+    # Pre-scan candidate call-site VAs to resolve initialized `.data`/`.rdata` and runtime `.bss` fnptr slots
     data_fnptr_map: dict[int, DataFnPtrSlot] = {}
+    bss_fnptr_map: dict[int, BssFnPtrSlot] = {}
     if iat_pe is not None and rewrite_direct_calls:
         candidate_vas: set[int] = set()
         for pdir in dirs:
@@ -1814,6 +2192,15 @@ def link_modules(
                 sym_index=adaptable_symbols,
                 iat_map=iat_map,
             )
+            rem_candidates = candidate_vas - set(data_fnptr_map.keys())
+            if rem_candidates:
+                bss_fnptr_map = resolve_pe32_bss_fnptr_slots(
+                    Path(iat_pe),
+                    rem_candidates,
+                    sym_index=adaptable_symbols,
+                    iat_map=iat_map,
+                    data_fnptr_map=data_fnptr_map,
+                )
 
     # Detect struct and constexpr definitions duplicated across multiple profile headers
     struct_owners: dict[str, set[str]] = defaultdict(set)
@@ -1835,6 +2222,7 @@ def link_modules(
     used_adapter_vas: set[int] = set()
     used_iat_vas: set[int] = set()
     used_data_fnptr_vas: set[int] = set()
+    used_bss_fnptr_vas: set[int] = set()
     if extra_adapter_vas:
         for va in extra_adapter_vas:
             if va in adaptable_symbols:
@@ -1842,6 +2230,7 @@ def link_modules(
     total_rewritten = 0
     total_iat_bridged = 0
     total_data_fnptr = 0
+    total_bss_fnptr = 0
     total_remaining = 0
     module_reports: list[dict[str, object]] = []
 
@@ -1863,11 +2252,12 @@ def link_modules(
                 continue
             orig_text = cpp.read_text(encoding="utf-8", errors="ignore")
             if rewrite_direct_calls:
-                new_text, resolved_vas, iat_vas, dfp_vas, remaining_vas = _rewrite_cpp_call_sites(
+                new_text, resolved_vas, iat_vas, dfp_vas, bss_vas, remaining_vas = _rewrite_cpp_call_sites_full(
                     orig_text,
                     adaptable_symbols,
                     iat_map=iat_map,
                     data_fnptr_map=data_fnptr_map,
+                    bss_fnptr_map=bss_fnptr_map,
                 )
             else:
                 sites = find_harness_call_sites(orig_text)
@@ -1875,13 +2265,15 @@ def link_modules(
                 resolved_vas = []
                 iat_vas = []
                 dfp_vas = []
+                bss_vas = []
                 remaining_vas = [site.callee_va for site in sites]
-            if resolved_vas or iat_vas or dfp_vas:
+            if resolved_vas or iat_vas or dfp_vas or bss_vas:
                 own_hpp = cpp.with_suffix(".hpp").name
                 new_text = _inject_linked_header_include(new_text, own_hpp)
                 used_adapter_vas.update(resolved_vas)
                 used_iat_vas.update(iat_vas)
                 used_data_fnptr_vas.update(dfp_vas)
+                used_bss_fnptr_vas.update(bss_vas)
 
             dst_cpp = out_path / cpp.name
             dst_cpp.write_text(new_text, encoding="utf-8", newline="\n")
@@ -1889,6 +2281,7 @@ def link_modules(
             total_rewritten += len(resolved_vas)
             total_iat_bridged += len(iat_vas)
             total_data_fnptr += len(dfp_vas)
+            total_bss_fnptr += len(bss_vas)
             total_remaining += len(remaining_vas)
             module_reports.append(
                 {
@@ -1897,10 +2290,12 @@ def link_modules(
                     "rewritten_direct_calls": len(resolved_vas),
                     "iat_bridged_calls": len(iat_vas),
                     "data_fnptr_calls": len(dfp_vas),
+                    "bss_fnptr_calls": len(bss_vas),
                     "remaining_stub_calls": len(remaining_vas),
                     "resolved_vas": sorted({f"0x{v:08X}" for v in resolved_vas}),
                     "iat_bridged_vas": sorted({f"0x{v:08X}" for v in iat_vas}),
                     "data_fnptr_vas": sorted({f"0x{v:08X}" for v in dfp_vas}),
+                    "bss_fnptr_vas": sorted({f"0x{v:08X}" for v in bss_vas}),
                 }
             )
 
@@ -1913,6 +2308,8 @@ def link_modules(
         used_iat_vas=used_iat_vas,
         data_fnptr_map=data_fnptr_map,
         used_data_fnptr_vas=used_data_fnptr_vas,
+        bss_fnptr_map=bss_fnptr_map,
+        used_bss_fnptr_vas=used_bss_fnptr_vas,
     )
 
     # Emit CMakeLists.txt
@@ -1958,6 +2355,19 @@ def link_modules(
         for va in sorted(used_data_fnptr_vas)
     ]
 
+    resolved_bss_fnptr_entries = [
+        {
+            "slot_va": f"0x{va:08X}",
+            "section": bss_fnptr_map[va].section_name,
+            "init_site_va": f"0x{bss_fnptr_map[va].init_site_va:08X}",
+            "target_va": f"0x{bss_fnptr_map[va].target_va:08X}",
+            "target_kind": bss_fnptr_map[va].target_kind,
+            "target_symbol": bss_fnptr_map[va].target_symbol,
+            "init_pattern": bss_fnptr_map[va].init_pattern,
+        }
+        for va in sorted(used_bss_fnptr_vas)
+    ]
+
     manifest: dict[str, object] = {
         "schema": "win2win.direct-link-manifest.v1",
         "out_dir": str(out_path),
@@ -1970,12 +2380,15 @@ def link_modules(
         "unique_direct_adapters_emitted": len(used_adapter_vas),
         "unique_iat_adapters_emitted": len(used_iat_vas),
         "unique_data_fnptr_adapters_emitted": len(used_data_fnptr_vas),
+        "unique_bss_fnptr_adapters_emitted": len(used_bss_fnptr_vas),
         "total_rewritten_direct_calls": total_rewritten,
         "total_iat_bridged_calls": total_iat_bridged,
         "total_data_fnptr_calls": total_data_fnptr,
+        "total_bss_fnptr_calls": total_bss_fnptr,
         "total_remaining_stub_calls": total_remaining,
         "resolved_iat_entries": resolved_iat_entries,
         "resolved_data_fnptr_entries": resolved_data_fnptr_entries,
+        "resolved_bss_fnptr_entries": resolved_bss_fnptr_entries,
         "headers": copied_headers,
         "sources": rewritten_cpps,
         "decls_header": decls_path.name,

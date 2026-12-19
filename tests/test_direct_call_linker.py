@@ -1178,6 +1178,193 @@ int main() {
                 f"direct_LTO={timings_ms['direct_lto_x86']:.1f}ms ({speedup_x86:.2f}x)"
             )
 
+    def test_bss_runtime_fnptr_resolution_direct_and_iat_audit_and_link(self) -> None:
+        """Verify `.bss` runtime fnptr discovery (C7 05 imm32, A1/A3 IAT, 8B/89 reg-IAT,
+        B8+r/89 reg-imm32), audit JSON keys (`bss_fnptr_resolved`), and MSVC /W4 /WX link/exec.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synth_bss_fnptr.exe"
+            _build_synthetic_pe32_with_imports(pe_path)
+            raw = bytearray(pe_path.read_bytes())
+
+            # Append 0x200 raw bytes for `.data` at file offset 0x600 (RVA 0x3000, VA 0x00403000)
+            # VirtualSize=0x400 so 0x00403200..0x00403400 is uninitialized `.data(bss)` tail.
+            raw.extend(b"\x00" * 0x200)
+            struct.pack_into("<H", raw, 0x86, 3)  # NumberOfSections = 3
+            struct.pack_into("<I", raw, 0x98 + 56, 0x4000)  # SizeOfImage = 0x4000
+            struct.pack_into(
+                "<8sIIIIIIHHI",
+                raw,
+                0x178 + 80,
+                b".data\x00\x00\x00",
+                0x400,
+                0x3000,
+                0x200,
+                0x600,
+                0,
+                0,
+                0,
+                0,
+                0xC0000040,
+            )
+
+            # Emit x86-32 runtime initialization sequences in `.text` (file offset 0x200 = VA 0x00401000):
+            # 1) 0x00401020: C7 05 <0x00403210> <0x00402000>  (mov dword ptr [bss_00403210], synth_leaf_00402000)
+            raw[0x220:0x222] = b"\xc7\x05"
+            struct.pack_into("<II", raw, 0x222, 0x00403210, 0x00402000)
+
+            # 2) 0x00401030: A1 <0x00402070> A3 <0x00403220>  (mov eax, [KERNEL32!TlsGetValue]; mov [bss_00403220], eax)
+            raw[0x230] = 0xA1
+            struct.pack_into("<I", raw, 0x231, 0x00402070)
+            raw[0x235] = 0xA3
+            struct.pack_into("<I", raw, 0x236, 0x00403220)
+
+            # 3) 0x00401040: 8B 0D <0x00402050> 89 0D <0x00403230>  (mov ecx, [MSVCR80!memmove]; mov [bss_00403230], ecx)
+            raw[0x240:0x242] = b"\x8b\x0d"
+            struct.pack_into("<I", raw, 0x242, 0x00402050)
+            raw[0x246:0x248] = b"\x89\x0d"
+            struct.pack_into("<I", raw, 0x248, 0x00403230)
+
+            # 4) 0x00401050: BA <0x00402000> 89 15 <0x00403004>  (mov edx, 0x00402000; mov [zero_data_00403004], edx)
+            raw[0x250] = 0xBA
+            struct.pack_into("<I", raw, 0x251, 0x00402000)
+            raw[0x255:0x257] = b"\x89\x15"
+            struct.pack_into("<I", raw, 0x257, 0x00403004)
+
+            pe_path.write_bytes(bytes(raw))
+
+            prof_root = tmp_path / "profiles"
+            mod_a, mod_b = _create_synthetic_profiles(prof_root)
+            # mod_a calls BSS slot 0x00403210 (-> recovered leaf 0x00402000 via C7 05)
+            cpp_a = (mod_a / "synth_caller_mod.cpp").read_text(encoding="utf-8")
+            cpp_a = cpp_a.replace("0x00999999u", "0x00403210u")
+            (mod_a / "synth_caller_mod.cpp").write_text(cpp_a, encoding="utf-8")
+            # mod_b calls BSS slot 0x00403220 (-> IAT slot 0x00402070 via A1/A3)
+            cpp_b = (mod_b / "synth_callee_mod.cpp").read_text(encoding="utf-8")
+            cpp_b = cpp_b.replace("0x00999999u", "0x00403220u")
+            (mod_b / "synth_callee_mod.cpp").write_text(cpp_b, encoding="utf-8")
+
+            sym_idx = dcl.index_recovered_profiles(profile_dirs=[mod_a, mod_b])
+            iat_map = dcl.parse_pe32_iat_map(pe_path)
+            bss_map = dcl.resolve_pe32_bss_fnptr_slots(
+                pe_path,
+                [0x00403210, 0x00403220, 0x00403230, 0x00403004, 0x00403299],
+                sym_index=sym_idx,
+                iat_map=iat_map,
+            )
+
+            self.assertIn(0x00403210, bss_map)
+            self.assertEqual(bss_map[0x00403210].target_va, 0x00402000)
+            self.assertEqual(bss_map[0x00403210].target_kind, "direct")
+            self.assertEqual(bss_map[0x00403210].init_pattern, "mov_mem_imm32")
+            self.assertEqual(bss_map[0x00403210].init_site_va, 0x00401020)
+
+            self.assertIn(0x00403220, bss_map)
+            self.assertEqual(bss_map[0x00403220].target_va, 0x00402070)
+            self.assertEqual(bss_map[0x00403220].target_kind, "iat")
+            self.assertEqual(bss_map[0x00403220].init_pattern, "mov_eax_iat")
+            self.assertEqual(bss_map[0x00403220].target_symbol, "KERNEL32.dll!TlsGetValue")
+
+            self.assertIn(0x00403230, bss_map)
+            self.assertEqual(bss_map[0x00403230].target_va, 0x00402050)
+            self.assertEqual(bss_map[0x00403230].target_kind, "iat")
+            self.assertEqual(bss_map[0x00403230].init_pattern, "mov_reg_iat")
+
+            self.assertIn(0x00403004, bss_map)
+            self.assertEqual(bss_map[0x00403004].target_va, 0x00402000)
+            self.assertEqual(bss_map[0x00403004].init_pattern, "mov_reg_imm32")
+
+            self.assertNotIn(0x00403299, bss_map)  # never initialized -> must NOT resolve
+
+            # Audit links via CLI
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(LINKER_SCRIPT),
+                    "--profiles-dir",
+                    str(prof_root),
+                    "--audit-links",
+                    "--iat-pe",
+                    str(pe_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["direct_linkable_sites"], 3)
+            self.assertEqual(report["iat_bridged_sites"], 0)
+            self.assertEqual(report["data_fnptr_resolved_sites"], 0)
+            self.assertEqual(report["bss_fnptr_resolved"], 2)
+            self.assertEqual(report["bss_fnptr_resolved_sites"], 2)
+            self.assertAlmostEqual(report["bss_fnptr_resolved_pct"], 40.0)
+            self.assertEqual(report["unique_bss_fnptr_resolved_vas"], 2)
+            self.assertEqual(report["combined_resolved_sites"], 5)
+            self.assertAlmostEqual(report["combined_resolved_pct"], 100.0)
+            self.assertEqual(report["remaining_stub_sites"], 0)
+            self.assertEqual(len(report["top_bss_fnptr_slots"]), 2)
+
+            # Link modules and verify MSVC /W4 /WX compilation & execution of w2w_bss_fnptr_* adapters
+            out_dir = tmp_path / "linked_bss"
+            manifest = dcl.link_modules(module_dirs=[mod_a, mod_b], out_dir=out_dir, iat_pe=pe_path)
+            self.assertEqual(manifest["total_rewritten_direct_calls"], 3)
+            self.assertEqual(manifest["total_bss_fnptr_calls"], 2)
+            self.assertEqual(manifest["unique_bss_fnptr_adapters_emitted"], 2)
+            self.assertEqual(manifest["total_remaining_stub_calls"], 0)
+
+            rewritten_a = (out_dir / "synth_caller_mod.cpp").read_text(encoding="utf-8")
+            rewritten_b = (out_dir / "synth_callee_mod.cpp").read_text(encoding="utf-8")
+            decls = (out_dir / "win2win_linked_decls.hpp").read_text(encoding="utf-8")
+            self.assertIn("win2win::linked::w2w_bss_fnptr_00403210(", rewritten_a)
+            self.assertIn("win2win::linked::w2w_bss_fnptr_00403220(", rewritten_b)
+            self.assertIn("w2w_direct_00402000(", decls)
+            self.assertIn("w2w_iat_00402070(", decls)
+
+            driver = out_dir / "driver_bss.cpp"
+            driver.write_text(
+                """#include <cstdint>
+#include "synth_caller_mod.hpp"
+#include "win2win_linked_decls.hpp"
+
+int main() {
+    win2win::recovered::SynthCallerObject obj{};
+    obj.words[0] = 10u;
+    win2win::recovered::SynthCallerOps ops{};
+    const std::uint32_t self_va = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&obj));
+    const std::uint32_t r = win2win::recovered::synth_caller_00401000(&obj, self_va, 2u, 3u, &ops);
+    // leaf(10, 2, 3) = 10 + 6 + 15 = 31
+    // helper -> bss->iat (no hook => 0) + 7 = 7
+    // bss_fnptr(0x00403210 -> leaf(10, 3, 0)) = 10 + 9 + 0 = 19
+    // total = 31 + 7 + 19 = 57
+    if (r != 57u || win2win::linked::g_bss_fnptr_calls_executed.load() != 2u) {
+        return 1;
+    }
+    return 0;
+}
+""",
+                encoding="utf-8",
+            )
+            build = _compile_and_link_msvc_x86(
+                out_dir,
+                ["synth_caller_mod.cpp", "synth_callee_mod.cpp", "driver_bss.cpp"],
+                "linked_bss_test.exe",
+            )
+            self.assertEqual(
+                build.returncode,
+                0,
+                f"MSVC /W4 /WX build failed:\nSTDOUT:\n{build.stdout}\nSTDERR:\n{build.stderr}",
+            )
+            run = subprocess.run(
+                [str(out_dir / "linked_bss_test.exe")],
+                cwd=out_dir,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(run.returncode, 0, f"linked_bss_test.exe failed: {run.stdout} {run.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

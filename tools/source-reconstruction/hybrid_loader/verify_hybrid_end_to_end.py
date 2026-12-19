@@ -651,6 +651,7 @@ def verify_end_to_end(out: Path) -> None:
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_cfg_giant_9'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_cfg_giant_10'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_cfg_giant_11'}",
+        *[f"/I{RECON_ROOT / 'profiles' / f'engine_bulk_cfg_giant_{n}'}" for n in range(12, 17)],
         f"/I{RECON_ROOT / 'profiles' / 'frostbite_called_blockers_13'}",
         f"/I{RECON_ROOT / 'profiles' / 'frostbite_called_blockers_14'}",
         f"/I{RECON_ROOT / 'profiles' / 'frostbite_called_blockers_15'}",
@@ -679,7 +680,7 @@ def verify_end_to_end(out: Path) -> None:
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_giant_49'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_giant_50'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_giant_51'}",
-        *[f"/I{RECON_ROOT / 'profiles' / f'engine_ghidra_giant_{n}'}" for n in range(52, 88)],
+        *[f"/I{RECON_ROOT / 'profiles' / f'engine_ghidra_giant_{n}'}" for n in range(52, 90)],
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_0'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_1'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_2'}",
@@ -706,6 +707,7 @@ def verify_end_to_end(out: Path) -> None:
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_19'}",
         *[f"/I{RECON_ROOT / 'profiles' / f'engine_ghidra_medium_{n}'}" for n in range(20, 64)],
         *[f"/I{RECON_ROOT / 'profiles' / f'engine_ghidra_small_{n}'}" for n in range(40)],
+        *[f"/I{RECON_ROOT / 'profiles' / f'engine_ghidra_tiny_{n}'}" for n in (0, 2, 3, 5, 6, 7, 8, 10, 11)],
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_cfg_simd_0'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_cfg_simd_1'}",
         f"/I{RECON_ROOT / 'profiles' / 'frostbite_called_blockers_17'}",
@@ -1119,6 +1121,10 @@ def verify_end_to_end(out: Path) -> None:
         RECON_ROOT / "profiles" / "engine_bulk_cfg_giant_9" / "engine_bulk_cfg_giant_9.cpp",
         RECON_ROOT / "profiles" / "engine_bulk_cfg_giant_10" / "engine_bulk_cfg_giant_10.cpp",
         RECON_ROOT / "profiles" / "engine_bulk_cfg_giant_11" / "engine_bulk_cfg_giant_11.cpp",
+        *[
+            RECON_ROOT / "profiles" / f"engine_bulk_cfg_giant_{n}" / f"engine_bulk_cfg_giant_{n}.cpp"
+            for n in range(12, 17)
+        ],
         RECON_ROOT / "profiles" / "frostbite_called_blockers_13" / "frostbite_called_blockers_13.cpp",
         RECON_ROOT / "profiles" / "frostbite_called_blockers_14" / "frostbite_called_blockers_14.cpp",
         RECON_ROOT / "profiles" / "frostbite_called_blockers_15" / "frostbite_called_blockers_15.cpp",
@@ -1136,7 +1142,7 @@ def verify_end_to_end(out: Path) -> None:
                 ),
                 out / f"w2w_wrap_engine_ghidra_giant_{n}.cpp",
             )[1])(n)
-            for n in range(37, 88)
+            for n in range(37, 90)
         ],
         *[
             RECON_ROOT / "profiles" / f"engine_bulk_cfg_ltcg_{n}" / f"engine_bulk_cfg_ltcg_{n}.cpp"
@@ -1171,6 +1177,19 @@ def verify_end_to_end(out: Path) -> None:
                 out / f"w2w_wrap_engine_ghidra_small_{n}.cpp",
             )[1])(n)
             for n in range(40)
+        ],
+        *[
+            (lambda n: (
+                (out / f"w2w_wrap_engine_ghidra_tiny_{n}.cpp").write_text(
+                    f"#define win2win_reset_stub_ret_buf win2win_reset_stub_ret_buf_gt{n}\n"
+                    f"#define win2win_vtable_ptr_stub win2win_vtable_ptr_stub_gt{n}\n"
+                    f"#define win2win_reset_pe_globals win2win_reset_pe_globals_gt{n}\n"
+                    f'#include "{(RECON_ROOT / "profiles" / f"engine_ghidra_tiny_{n}" / f"engine_ghidra_tiny_{n}.cpp").as_posix()}"\n',
+                    encoding="utf-8",
+                ),
+                out / f"w2w_wrap_engine_ghidra_tiny_{n}.cpp",
+            )[1])(n)
+            for n in (0, 2, 3, 5, 6, 7, 8, 10, 11)
         ],
         RECON_ROOT / "profiles" / "engine_bulk_cfg_simd_0" / "engine_bulk_cfg_simd_0.cpp",
         RECON_ROOT / "profiles" / "engine_bulk_cfg_simd_1" / "engine_bulk_cfg_simd_1.cpp",

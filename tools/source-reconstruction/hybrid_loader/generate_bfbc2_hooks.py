@@ -65,6 +65,28 @@ WAVE56_CFG_PROFILES = [
     ("frostbite_called_blockers_22", "bfbc2_frostbite_called_blockers_22_hooks.inc", "W2W_CALLED_BLK22", "cblk22_", "g_called_blk22_ops"),
 ]
 
+WAVE57_TINY_IDS = (0, 2, 3, 5, 6, 7, 8, 10, 11)
+
+WAVE57_GHIDRA_PROFILES = [
+    ("engine_ghidra_giant_88", "bfbc2_engine_ghidra_giant_88_hooks.inc", "W2W_GHIDRA_GIANT88", ""),
+    ("engine_ghidra_giant_89", "bfbc2_engine_ghidra_giant_89_hooks.inc", "W2W_GHIDRA_GIANT89", ""),
+    *[
+        (f"engine_ghidra_tiny_{i}", f"bfbc2_engine_ghidra_tiny_{i}_hooks.inc", f"W2W_GHIDRA_TINY{i}", "")
+        for i in WAVE57_TINY_IDS
+    ],
+]
+
+WAVE57_CFG_PROFILES = [
+    (
+        f"engine_bulk_cfg_giant_{i}",
+        f"bfbc2_bulk_cfg_giant_{i}_hooks.inc",
+        f"W2W_BULK_CFGG{i}",
+        f"cfgg{i}_",
+        f"g_cfgg{i}_ops",
+    )
+    for i in range(12, 17)
+]
+
 
 class NativeAnalyzer:
     """Fast cached x86 disassembler/analyzer for BFBC2Game.exe."""
@@ -590,6 +612,7 @@ def generate_ghidra_inc(
                 "in_stack_",
                 "extraout_",
                 "DAT_",
+                "win2win_iat_",
             )
         )
         has_ltcg_reg = any(n in ("in_EAX", "in_EDX", "in_EBX", "in_ESI", "in_EDI") for _, n in params)
@@ -805,7 +828,10 @@ def promote_cfg_inc(
                 full_body = body + "\n" + impl_body
                 if "depth >= 8u" not in full_body:
                     all_const, call_vas = extract_cfg_call_vas(full_body)
-                    if all_const and len(call_vas) == 0:
+                    if all_const and (
+                        len(call_vas) == 0
+                        or (category_tag == "ltcg" and all(analyzer.is_safe_cfg_callee(c) for c in call_vas))
+                    ):
                         can_promote = True
 
         if can_promote:
@@ -888,6 +914,19 @@ def main() -> None:
                 analyzer, pname, HERE / inc_name, macro_pfx, hook_pfx, ops_sym,
                 is_new_wave56=True, manifest_entries_out=new_manifest_entries, stats=stats,
                 category_tag="wave56_cfg",
+            )
+
+        # 1b. Wave 57: 11 Ghidra profiles (giant 88..89, tiny 0,2,3,5..8,10..11) + 5 CFG giant profiles (12..16)
+        for pname, inc_name, macro_pfx, hook_pfx in WAVE57_GHIDRA_PROFILES:
+            generate_ghidra_inc(
+                analyzer, pname, HERE / inc_name, macro_pfx, hook_pfx,
+                existing_safe=None, manifest_entries_out=new_manifest_entries, stats=stats,
+            )
+        for pname, inc_name, macro_pfx, hook_pfx, ops_sym in WAVE57_CFG_PROFILES:
+            promote_cfg_inc(
+                analyzer, pname, HERE / inc_name, macro_pfx, hook_pfx, ops_sym,
+                is_new_wave56=True, manifest_entries_out=new_manifest_entries, stats=stats,
+                category_tag="wave57_cfg_giant",
             )
 
         # 2. Existing Ghidra profiles: promote #7 ST(0)/XMM0 float-return + #8 LTCG in_EAX/in_EDX + clean no-unresolved-call

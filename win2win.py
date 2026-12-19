@@ -160,6 +160,11 @@ COMMANDS: tuple[tuple[str, str | None, str], ...] = (
         "tools/source-reconstruction/project_exporter.py",
         "Export verified profiles into a dual-arch Win32 x86 + Native AMD64 x64 CMake project",
     ),
+    (
+        "verify-scc",
+        "tools/source-reconstruction/multi_func_verifier.py",
+        "Multi-function / Tarjan-SCC differential verifier with real verified callee linking",
+    ),
 )
 
 DEMO_SCRIPT_REL = "demo/quickstart_demo.py"

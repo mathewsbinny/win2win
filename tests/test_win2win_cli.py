@@ -67,8 +67,9 @@ class TestWin2WinCLI(unittest.TestCase):
             "inspect-func",
             "trace-chain",
             "export-project",
+            "verify-scc",
         ]
-        self.assertEqual(len(win2win.COMMANDS), 26)
+        self.assertEqual(len(win2win.COMMANDS), 27)
         for cmd in expected_commands:
             self.assertIn(cmd, out, msg=f"Missing subcommand '{cmd}' in --help")
 
@@ -280,6 +281,7 @@ class TestWin2WinCLI(unittest.TestCase):
             "inspect-func",
             "trace-chain",
             "export-project",
+            "verify-scc",
         ]
         if (REPO_ROOT / win2win.DELEGATED_SCRIPTS["build-x64"]).is_file():
             subcommands.append("build-x64")
