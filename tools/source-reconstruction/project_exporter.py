@@ -475,6 +475,204 @@ def _emit_cross_platform_assets(
     }
 
 
+def resolve_modernization_flags(
+    *,
+    harden: bool = False,
+    modernize_y2038: bool = False,
+    modernize_large_files: bool = False,
+    modernize_unicode: bool = False,
+    modernize_all: bool = False,
+) -> dict[str, bool]:
+    """Resolve opt-in Wave 61 modernization flags with strict 1:1 default when all are False."""
+    eff_harden = bool(harden or modernize_all)
+    eff_y2038 = bool(modernize_y2038 or modernize_all)
+    eff_large_files = bool(modernize_large_files or modernize_all)
+    eff_unicode = bool(modernize_unicode or modernize_all)
+    any_enabled = eff_harden or eff_y2038 or eff_large_files or eff_unicode
+    return {
+        "harden": eff_harden,
+        "y2038": eff_y2038,
+        "large_files": eff_large_files,
+        "unicode": eff_unicode,
+        "strict_1to1_default": not any_enabled,
+    }
+
+
+def _load_security_modernizer() -> Any | None:
+    """Lazily import `security_modernizer` if available on disk."""
+    try:
+        import security_modernizer  # type: ignore[import-not-found]
+        return security_modernizer
+    except ImportError:
+        return None
+
+
+def _build_modernizer_kwargs(
+    fn: Any,
+    mod_flags: dict[str, bool],
+    *,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build keyword arguments matching `fn`'s signature for resilient lazy integration."""
+    sig = inspect.signature(fn)
+    kwargs: dict[str, Any] = {}
+    flag_aliases: dict[str, Any] = {
+        "harden": mod_flags["harden"],
+        "enable_harden": mod_flags["harden"],
+        "y2038": mod_flags["y2038"],
+        "modernize_y2038": mod_flags["y2038"],
+        "large_files": mod_flags["large_files"],
+        "modernize_large_files": mod_flags["large_files"],
+        "unicode": mod_flags["unicode"],
+        "modernize_unicode": mod_flags["unicode"],
+        "modernize_all": (
+            mod_flags["harden"]
+            and mod_flags["y2038"]
+            and mod_flags["large_files"]
+            and mod_flags["unicode"]
+        ),
+    }
+    if extra:
+        flag_aliases.update(extra)
+    for pname in sig.parameters:
+        if pname in flag_aliases:
+            kwargs[pname] = flag_aliases[pname]
+    return kwargs
+
+
+def _apply_security_modernizer(
+    *,
+    out_root: Path,
+    files: Sequence[Path],
+    mod_flags: dict[str, bool],
+) -> dict[str, Any]:
+    """Optionally apply `security_modernizer` transforms to exported files (never touches overrides/)."""
+    if mod_flags.get("strict_1to1_default", True):
+        return {
+            "requested": False,
+            "available": False,
+            "applied": False,
+            "files_scanned": 0,
+            "files_modified": 0,
+            "rewrites": 0,
+            "shims_header": None,
+        }
+
+    mod = _load_security_modernizer()
+    if mod is None:
+        return {
+            "requested": True,
+            "available": False,
+            "applied": False,
+            "files_scanned": len(files),
+            "files_modified": 0,
+            "rewrites": 0,
+            "shims_header": None,
+        }
+
+    for fn_name in ("modernize_source", "rewrite_source", "transform_source"):
+        fn = getattr(mod, fn_name, None)
+        if not callable(fn):
+            continue
+        files_modified = 0
+        total_rewrites = 0
+        for fpath in files:
+            if not fpath.is_file():
+                continue
+            orig_text = fpath.read_text(encoding="utf-8", errors="ignore")
+            try:
+                kwargs = _build_modernizer_kwargs(
+                    fn,
+                    mod_flags,
+                    extra={"file_name": fpath.name, "filename": fpath.name, "path": fpath},
+                )
+                result = fn(orig_text, **kwargs)
+            except (TypeError, ValueError):
+                continue
+
+            new_text: str | None = None
+            file_rewrites = 0
+            if isinstance(result, str):
+                new_text = result
+            elif isinstance(result, tuple) and result and isinstance(result[0], str):
+                new_text = result[0]
+                if len(result) >= 2:
+                    second = result[1]
+                    if isinstance(second, int):
+                        file_rewrites = second
+                    elif isinstance(second, (list, tuple)):
+                        file_rewrites = len(second)
+                    elif isinstance(second, dict):
+                        file_rewrites = sum(
+                            int(v) for v in second.values() if isinstance(v, int)
+                        )
+            elif isinstance(result, dict):
+                for key in ("source", "rewritten", "text", "code"):
+                    if isinstance(result.get(key), str):
+                        new_text = result[key]
+                        break
+                for rkey in ("rewrites", "edit_count", "changes"):
+                    if isinstance(result.get(rkey), int):
+                        file_rewrites = result[rkey]
+                        break
+
+            if new_text is not None and new_text != orig_text:
+                fpath.write_text(new_text, encoding="utf-8", newline="\n")
+                files_modified += 1
+                total_rewrites += max(1, file_rewrites)
+        return {
+            "requested": True,
+            "available": True,
+            "applied": True,
+            "entrypoint": fn_name,
+            "files_scanned": len(files),
+            "files_modified": files_modified,
+            "rewrites": total_rewrites,
+            "shims_header": None,
+        }
+
+    for fn_name in ("modernize_directory", "modernize_tree", "run_modernizer"):
+        fn = getattr(mod, fn_name, None)
+        if not callable(fn):
+            continue
+        try:
+            kwargs = _build_modernizer_kwargs(
+                fn,
+                mod_flags,
+                extra={
+                    "root_dir": out_root,
+                    "src_dir": out_root / "src",
+                    "directory": out_root / "src",
+                    "in_place": True,
+                },
+            )
+            res = fn(**kwargs) if any(k in kwargs for k in ("root_dir", "src_dir", "directory")) else fn(out_root / "src", **kwargs)
+            modified = int(res.get("files_modified", 0)) if isinstance(res, dict) else 0
+            rewrites = int(res.get("rewrites", 0)) if isinstance(res, dict) else 0
+            return {
+                "requested": True,
+                "available": True,
+                "applied": True,
+                "entrypoint": fn_name,
+                "files_scanned": len(files),
+                "files_modified": modified,
+                "rewrites": rewrites,
+                "shims_header": None,
+            }
+        except (TypeError, ValueError, OSError):
+            continue
+
+    return {
+        "requested": True,
+        "available": True,
+        "applied": False,
+        "files_scanned": len(files),
+        "files_modified": 0,
+        "rewrites": 0,
+        "shims_header": None,
+    }
+
+
 def _cmake_safe_id(name: str) -> str:
     """Convert a target name into a CMake identifier safe for variables/targets."""
     return re.sub(r"[^A-Za-z0-9_]", "_", name)
@@ -791,6 +989,7 @@ def render_cmakelists(
     include_bink_shim: bool,
     widen_mode: str = widen_x64.DEFAULT_WIDEN_MODE,
     include_portable_platform: bool = False,
+    harden: bool = False,
 ) -> str:
     """Render a clean dual-arch Win32 x86 + Native AMD64 x64 C++20 CMakeLists.txt."""
     widen_mode = widen_x64.validate_widen_mode(widen_mode)
@@ -827,6 +1026,15 @@ def render_cmakelists(
         '    message(FATAL_ERROR "Unsupported WIN2WIN_WIDEN_MODE: ${WIN2WIN_WIDEN_MODE} (expected guest32, hybrid, or native64)")',
         "endif()",
         'message(STATUS "Win2Win project ${PROJECT_NAME}: target arch=${WIN2WIN_ARCH} (${WIN2WIN_ARCH_BITS}-bit), widen_mode=${WIN2WIN_WIDEN_MODE}")',
+        *(
+            [
+                "",
+                "# Opt-in security hardening (enabled via --harden / --modernize-all)",
+                'option(WIN2WIN_ENABLE_HARDENING "Enable opt-in security hardening (/guard:cf, /GS, /GUARD:CF, /CETCOMPAT, /NXCOMPAT)" ON)',
+            ]
+            if harden
+            else []
+        ),
         "",
         "function(win2win_apply_strict_flags TARGET_NAME)",
         "    if(MSVC)",
@@ -839,6 +1047,15 @@ def render_cmakelists(
         "            /bigobj",
         "            /utf-8",
         "        )",
+        *(
+            [
+                "        if(WIN2WIN_ENABLE_HARDENING)",
+                "            target_compile_options(${TARGET_NAME} PRIVATE /guard:cf /GS)",
+                "        endif()",
+            ]
+            if harden
+            else []
+        ),
         "        target_compile_definitions(${TARGET_NAME} PRIVATE",
         "            WIN2WIN_ARCH_BITS=${WIN2WIN_ARCH_BITS}",
         "            ${WIN2WIN_WIDEN_MODE_DEFINE}",
@@ -846,6 +1063,15 @@ def render_cmakelists(
         "        )",
         "    else()",
         "        target_compile_options(${TARGET_NAME} PRIVATE -Wall -Wextra -Werror)",
+        *(
+            [
+                "        if(WIN2WIN_ENABLE_HARDENING)",
+                "            target_compile_options(${TARGET_NAME} PRIVATE -fstack-protector-strong)",
+                "        endif()",
+            ]
+            if harden
+            else []
+        ),
         "        target_compile_definitions(${TARGET_NAME} PRIVATE",
         "            WIN2WIN_ARCH_BITS=${WIN2WIN_ARCH_BITS}",
         "            ${WIN2WIN_WIDEN_MODE_DEFINE}",
@@ -975,6 +1201,19 @@ def render_cmakelists(
             "        else()",
             f"            target_link_options({cmake_id}_smoke PRIVATE /MACHINE:X86 /DYNAMICBASE)",
             "        endif()",
+            *(
+                [
+                    "        if(WIN2WIN_ENABLE_HARDENING)",
+                    "            if(CMAKE_SIZEOF_VOID_P EQUAL 8)",
+                    f"                target_link_options({cmake_id}_smoke PRIVATE /GUARD:CF /CETCOMPAT /NXCOMPAT)",
+                    "            else()",
+                    f"                target_link_options({cmake_id}_smoke PRIVATE /GUARD:CF /NXCOMPAT)",
+                    "            endif()",
+                    "        endif()",
+                ]
+                if harden
+                else []
+            ),
             "    endif()",
             "endif()",
             "",
@@ -1251,12 +1490,26 @@ def export_project(
     exclude_regexes: Sequence[str] | None = None,
     widen_mode: str = widen_x64.DEFAULT_WIDEN_MODE,
     targets: str | Sequence[str] | None = None,
+    harden: bool = False,
+    modernize_y2038: bool = False,
+    modernize_large_files: bool = False,
+    modernize_unicode: bool = False,
+    modernize_all: bool = False,
 ) -> dict[str, Any]:
     """Export a deduplicated, dual-arch C++20 CMake project from `profiles_dir`."""
     target_name = validate_target_name(target_name)
     widen_mode = widen_x64.validate_widen_mode(widen_mode)
     target_platforms = parse_target_platforms(targets)
     extra_targets = [t for t in target_platforms if t in CROSS_PLATFORM_TARGETS]
+    mod_flags = resolve_modernization_flags(
+        harden=harden,
+        modernize_y2038=modernize_y2038,
+        modernize_large_files=modernize_large_files,
+        modernize_unicode=modernize_unicode,
+        modernize_all=modernize_all,
+    )
+    eff_harden = mod_flags["harden"]
+    any_modernize = not mod_flags["strict_1to1_default"]
     profiles_root = Path(profiles_dir).resolve()
     out_root = Path(out_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
@@ -1530,6 +1783,42 @@ def export_project(
             tc_digest = _sha256_file(out_root / tc_rel)
             file_hashes_for_provenance.append((tc_rel, tc_digest))
 
+    # 6c. Opt-in Wave 61 modernization shims + source transforms (strictly skipped when all flags are False).
+    modernization_info: dict[str, Any] = {
+        "requested": False,
+        "available": False,
+        "applied": False,
+        "files_scanned": 0,
+        "files_modified": 0,
+        "rewrites": 0,
+        "shims_header": None,
+    }
+    if any_modernize:
+        exported_mod_files = [
+            out_root / rel_p
+            for m in exported_modules
+            for rel_p in (m.headers + m.sources)
+        ]
+        modernization_info = _apply_security_modernizer(
+            out_root=out_root,
+            files=exported_mod_files,
+            mod_flags=mod_flags,
+        )
+        src_modern_shims = REPO_ROOT / "src" / "runtime" / "win2win_modern_shims.hpp"
+        if src_modern_shims.is_file():
+            rt_inc_dir = out_root / "include" / "runtime"
+            rt_inc_dir.mkdir(parents=True, exist_ok=True)
+            dst_shims = rt_inc_dir / "win2win_modern_shims.hpp"
+            dst_shims.write_text(
+                src_modern_shims.read_text(encoding="utf-8"),
+                encoding="utf-8",
+                newline="\n",
+            )
+            shims_rel = dst_shims.relative_to(out_root).as_posix()
+            runtime_files.append(shims_rel)
+            written_cpp_files.append(dst_shims)
+            modernization_info["shims_header"] = shims_rel
+
     # 7. Optional clang-format pass on exported files (never touches overrides/).
     if format_code:
         formatting_info = _run_clang_format(written_cpp_files)
@@ -1560,6 +1849,7 @@ def export_project(
         include_bink_shim=include_bink_shim,
         widen_mode=widen_mode,
         include_portable_platform=bool(cross_platform_info.get("has_portable_platform_cpp")),
+        harden=eff_harden,
     )
     cmake_path = out_root / "CMakeLists.txt"
     cmake_path.write_text(cmake_text, encoding="utf-8", newline="\n")
@@ -1667,6 +1957,8 @@ def export_project(
             "simd_header": cross_platform_info["simd_header"],
             "portable_platform_files": list(cross_platform_info["portable_platform_files"]),
         },
+        "modernization_flags": mod_flags,
+        "modernization": modernization_info,
     }
 
     # 10. Emit README.md and export_manifest.json.
@@ -1772,6 +2064,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--harden",
+        action="store_true",
+        default=False,
+        help="Opt-in: emit WIN2WIN_ENABLE_HARDENING (/guard:cf, /GS, /GUARD:CF, /CETCOMPAT, /NXCOMPAT) and run security_modernizer.",
+    )
+    parser.add_argument(
+        "--modernize-y2038",
+        action="store_true",
+        default=False,
+        help="Opt-in: enable Y2038 64-bit time modernization transforms on exported sources.",
+    )
+    parser.add_argument(
+        "--modernize-large-files",
+        action="store_true",
+        default=False,
+        help="Opt-in: enable >2 GB 64-bit file I/O modernization transforms on exported sources.",
+    )
+    parser.add_argument(
+        "--modernize-unicode",
+        action="store_true",
+        default=False,
+        help="Opt-in: enable UTF-8 / Unicode modernization transforms on exported sources.",
+    )
+    parser.add_argument(
+        "--modernize-all",
+        action="store_true",
+        default=False,
+        help="Opt-in: enable all Wave 61 modernization & hardening flags (--harden, --modernize-y2038, --modernize-large-files, --modernize-unicode).",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Print the win2win.project-export.v1 manifest JSON to stdout.",
@@ -1797,6 +2119,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             exclude_regexes=args.exclude_regex,
             widen_mode=args.widen_mode,
             targets=args.targets,
+            harden=args.harden,
+            modernize_y2038=args.modernize_y2038,
+            modernize_large_files=args.modernize_large_files,
+            modernize_unicode=args.modernize_unicode,
+            modernize_all=args.modernize_all,
         )
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         print(f"project_exporter: error: {exc}", file=sys.stderr)

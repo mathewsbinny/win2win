@@ -190,6 +190,11 @@ COMMANDS: tuple[tuple[str, str | None, str], ...] = (
         "tools/source-reconstruction/cross_platform_emitter.py",
         "Emit Windows ARM64, Linux/SteamOS, and macOS Apple Silicon CMake/SIMD bundles",
     ),
+    (
+        "modernize",
+        "tools/source-reconstruction/security_modernizer.py",
+        "Opt-in security hardening, Y2038, >4 GB file, and UTF-8/Unicode modernization passes",
+    ),
 )
 
 DEMO_SCRIPT_REL = "demo/quickstart_demo.py"

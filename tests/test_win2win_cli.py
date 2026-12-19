@@ -73,8 +73,9 @@ class TestWin2WinCLI(unittest.TestCase):
             "torture-4gb",
             "convert-dll",
             "export-cross-platform",
+            "modernize",
         ]
-        self.assertEqual(len(win2win.COMMANDS), 32)
+        self.assertEqual(len(win2win.COMMANDS), 33)
         for cmd in expected_commands:
             self.assertIn(cmd, out, msg=f"Missing subcommand '{cmd}' in --help")
 
@@ -274,7 +275,7 @@ class TestWin2WinCLI(unittest.TestCase):
             "torture-4gb": "tools/source-reconstruction/above4gb_torture_gate.py",
         }
         registered_names = {name for name, _rel, _desc in win2win.COMMANDS}
-        self.assertEqual(len(win2win.COMMANDS), 32)
+        self.assertEqual(len(win2win.COMMANDS), 33)
         for cmd, rel_path in expected.items():
             self.assertIn(cmd, registered_names)
             self.assertEqual(win2win.DELEGATED_SCRIPTS.get(cmd), rel_path)
@@ -286,11 +287,21 @@ class TestWin2WinCLI(unittest.TestCase):
             "export-cross-platform": "tools/source-reconstruction/cross_platform_emitter.py",
         }
         registered_names = {name for name, _rel, _desc in win2win.COMMANDS}
-        self.assertEqual(len(win2win.COMMANDS), 32)
+        self.assertEqual(len(win2win.COMMANDS), 33)
         for cmd, rel_path in expected.items():
             self.assertIn(cmd, registered_names)
             self.assertEqual(win2win.DELEGATED_SCRIPTS.get(cmd), rel_path)
             self.assertNotIn(cmd, win2win.SUBCOMMAND_DELEGATED)
+
+    def test_wave61_modernize_mapping(self) -> None:
+        registered_names = {name for name, _rel, _desc in win2win.COMMANDS}
+        self.assertEqual(len(win2win.COMMANDS), 33)
+        self.assertIn("modernize", registered_names)
+        self.assertEqual(
+            win2win.DELEGATED_SCRIPTS.get("modernize"),
+            "tools/source-reconstruction/security_modernizer.py",
+        )
+        self.assertNotIn("modernize", win2win.SUBCOMMAND_DELEGATED)
 
     def test_delegated_subcommand_help(self) -> None:
         subcommands = [
@@ -320,6 +331,7 @@ class TestWin2WinCLI(unittest.TestCase):
             "torture-4gb",
             "convert-dll",
             "export-cross-platform",
+            "modernize",
         ):
             if (REPO_ROOT / win2win.DELEGATED_SCRIPTS[optional_sub]).is_file():
                 subcommands.append(optional_sub)

@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -28,7 +29,7 @@ import struct
 import subprocess
 import sys
 import time
-from typing import Sequence
+from typing import Any, Sequence
 
 SRC_RECON_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SRC_RECON_DIR.parents[1]
@@ -45,6 +46,7 @@ PE_MACHINE_AMD64 = 0x8664
 PE32_PLUS_OPT_MAGIC = 0x020B
 IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA = 0x0020
 IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE = 0x0040
+IMAGE_DLLCHARACTERISTICS_GUARD_CF = 0x4000
 
 DEFAULT_HOST_ADDRESS_TYPEDEFS: tuple[str, ...] = (
     "HostAddr",
@@ -175,6 +177,7 @@ def verify_pe32_plus_x64(exe_path: Path) -> dict[str, object]:
 
     high_entropy_va = bool(dll_characteristics & IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA)
     dynamic_base = bool(dll_characteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE)
+    guard_cf = bool(dll_characteristics & IMAGE_DLLCHARACTERISTICS_GUARD_CF)
     if not high_entropy_va:
         raise ValueError(
             f"{exe_path} missing IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA (DllCharacteristics=0x{dll_characteristics:04x})"
@@ -187,8 +190,10 @@ def verify_pe32_plus_x64(exe_path: Path) -> dict[str, object]:
         "machine_int": machine,
         "magic_int": magic,
         "dll_characteristics": f"0x{dll_characteristics:04x}",
+        "dll_characteristics_int": dll_characteristics,
         "high_entropy_va": high_entropy_va,
         "dynamic_base": dynamic_base,
+        "guard_cf": guard_cf,
         "num_sections": num_sections,
         "characteristics": f"0x{characteristics:04x}",
         "time_date_stamp": f"0x{time_date_stamp:08x}",
@@ -1515,6 +1520,201 @@ def _emit_standalone_x64_main_cpp(
     return "\n".join(lines)
 
 
+def resolve_modernization_flags(
+    *,
+    harden: bool = False,
+    modernize_y2038: bool = False,
+    modernize_large_files: bool = False,
+    modernize_unicode: bool = False,
+    modernize_all: bool = False,
+) -> dict[str, bool]:
+    """Resolve opt-in Wave 61 modernization flags with strict 1:1 default when all are False."""
+    eff_harden = bool(harden or modernize_all)
+    eff_y2038 = bool(modernize_y2038 or modernize_all)
+    eff_large_files = bool(modernize_large_files or modernize_all)
+    eff_unicode = bool(modernize_unicode or modernize_all)
+    any_enabled = eff_harden or eff_y2038 or eff_large_files or eff_unicode
+    return {
+        "harden": eff_harden,
+        "y2038": eff_y2038,
+        "large_files": eff_large_files,
+        "unicode": eff_unicode,
+        "strict_1to1_default": not any_enabled,
+    }
+
+
+def _load_security_modernizer() -> Any | None:
+    """Lazily import `security_modernizer` if available on disk."""
+    try:
+        import security_modernizer  # type: ignore[import-not-found]
+        return security_modernizer
+    except ImportError:
+        return None
+
+
+def _build_modernizer_kwargs(
+    fn: Any,
+    mod_flags: dict[str, bool],
+    *,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build keyword arguments matching `fn`'s signature for resilient lazy integration."""
+    sig = inspect.signature(fn)
+    kwargs: dict[str, Any] = {}
+    flag_aliases: dict[str, Any] = {
+        "harden": mod_flags["harden"],
+        "enable_harden": mod_flags["harden"],
+        "y2038": mod_flags["y2038"],
+        "modernize_y2038": mod_flags["y2038"],
+        "large_files": mod_flags["large_files"],
+        "modernize_large_files": mod_flags["large_files"],
+        "unicode": mod_flags["unicode"],
+        "modernize_unicode": mod_flags["unicode"],
+        "modernize_all": (
+            mod_flags["harden"]
+            and mod_flags["y2038"]
+            and mod_flags["large_files"]
+            and mod_flags["unicode"]
+        ),
+    }
+    if extra:
+        flag_aliases.update(extra)
+    for pname in sig.parameters:
+        if pname in flag_aliases:
+            kwargs[pname] = flag_aliases[pname]
+    return kwargs
+
+
+def _run_security_modernizer_on_tree(
+    *,
+    root_dir: Path,
+    files: Sequence[Path],
+    mod_flags: dict[str, bool],
+) -> dict[str, object]:
+    """Run opt-in `security_modernizer.py` source pass on `files` with graceful fallback."""
+    if mod_flags.get("strict_1to1_default", True):
+        return {
+            "requested": False,
+            "available": False,
+            "applied": False,
+            "files_scanned": 0,
+            "files_modified": 0,
+            "rewrites": 0,
+        }
+
+    mod = _load_security_modernizer()
+    if mod is None:
+        return {
+            "requested": True,
+            "available": False,
+            "applied": False,
+            "files_scanned": len(files),
+            "files_modified": 0,
+            "rewrites": 0,
+        }
+
+    # Try per-source transform first so we only touch the exact staged module files.
+    for fn_name in ("modernize_source", "rewrite_source", "transform_source"):
+        fn = getattr(mod, fn_name, None)
+        if not callable(fn):
+            continue
+        files_modified = 0
+        total_rewrites = 0
+        for fpath in files:
+            if not fpath.is_file():
+                continue
+            orig_text = fpath.read_text(encoding="utf-8", errors="ignore")
+            try:
+                kwargs = _build_modernizer_kwargs(
+                    fn,
+                    mod_flags,
+                    extra={"file_name": fpath.name, "filename": fpath.name, "path": fpath},
+                )
+                result = fn(orig_text, **kwargs)
+            except (TypeError, ValueError):
+                continue
+
+            new_text: str | None = None
+            file_rewrites = 0
+            if isinstance(result, str):
+                new_text = result
+            elif isinstance(result, tuple) and result and isinstance(result[0], str):
+                new_text = result[0]
+                if len(result) >= 2:
+                    second = result[1]
+                    if isinstance(second, int):
+                        file_rewrites = second
+                    elif isinstance(second, (list, tuple)):
+                        file_rewrites = len(second)
+                    elif isinstance(second, dict):
+                        file_rewrites = sum(
+                            int(v) for v in second.values() if isinstance(v, int)
+                        )
+            elif isinstance(result, dict):
+                for key in ("source", "rewritten", "text", "code"):
+                    if isinstance(result.get(key), str):
+                        new_text = result[key]
+                        break
+                for rkey in ("rewrites", "edit_count", "changes"):
+                    if isinstance(result.get(rkey), int):
+                        file_rewrites = result[rkey]
+                        break
+
+            if new_text is not None and new_text != orig_text:
+                fpath.write_text(new_text, encoding="utf-8", newline="\n")
+                files_modified += 1
+                total_rewrites += max(1, file_rewrites)
+        return {
+            "requested": True,
+            "available": True,
+            "applied": True,
+            "entrypoint": fn_name,
+            "files_scanned": len(files),
+            "files_modified": files_modified,
+            "rewrites": total_rewrites,
+        }
+
+    # Fallback to directory-level entry points if provided by security_modernizer.
+    for fn_name in ("modernize_directory", "modernize_tree", "run_modernizer"):
+        fn = getattr(mod, fn_name, None)
+        if not callable(fn):
+            continue
+        try:
+            kwargs = _build_modernizer_kwargs(
+                fn,
+                mod_flags,
+                extra={
+                    "root_dir": root_dir,
+                    "src_dir": root_dir,
+                    "directory": root_dir,
+                    "in_place": True,
+                },
+            )
+            res = fn(**kwargs) if any(k in kwargs for k in ("root_dir", "src_dir", "directory")) else fn(root_dir, **kwargs)
+            modified = int(res.get("files_modified", 0)) if isinstance(res, dict) else 0
+            rewrites = int(res.get("rewrites", 0)) if isinstance(res, dict) else 0
+            return {
+                "requested": True,
+                "available": True,
+                "applied": True,
+                "entrypoint": fn_name,
+                "files_scanned": len(files),
+                "files_modified": modified,
+                "rewrites": rewrites,
+            }
+        except (TypeError, ValueError, OSError):
+            continue
+
+    return {
+        "requested": True,
+        "available": True,
+        "applied": False,
+        "files_scanned": len(files),
+        "files_modified": 0,
+        "rewrites": 0,
+    }
+
+
 def _emit_widened_cmake(
     exe_target: str,
     sources: Sequence[str],
@@ -1522,6 +1722,7 @@ def _emit_widened_cmake(
     boot_bridge: bool = False,
     runtime_include_dir: Path | None = None,
     widen_mode: str = widen_x64.DEFAULT_WIDEN_MODE,
+    harden: bool = False,
 ) -> str:
     """Emit a self-contained native x64 C++20 `CMakeLists.txt` in `widened_src/`."""
     widen_mode = widen_x64.validate_widen_mode(widen_mode)
@@ -1530,9 +1731,13 @@ def _emit_widened_cmake(
     compile_opts = "/W4 /WX /wd4324 /O2 /EHsc /MP /bigobj /GL" if use_lto else "/W4 /WX /wd4324 /O2 /EHsc /MP /bigobj"
     if boot_bridge:
         compile_opts += " /D_CRT_SECURE_NO_WARNINGS"
+    if harden:
+        compile_opts += " /guard:cf /GS"
     link_opts = "/MACHINE:X64 /HIGHENTROPYVA /DYNAMICBASE /Brepro /LTCG" if use_lto else "/MACHINE:X64 /HIGHENTROPYVA /DYNAMICBASE /Brepro"
     if boot_bridge:
         link_opts += " /SUBSYSTEM:WINDOWS"
+    if harden:
+        link_opts += " /GUARD:CF /CETCOMPAT /NXCOMPAT"
     include_dirs = ["${CMAKE_CURRENT_SOURCE_DIR}"]
     if boot_bridge and runtime_include_dir is not None and runtime_include_dir.is_dir():
         include_dirs.append(f'"{runtime_include_dir.as_posix()}"')
@@ -1738,6 +1943,7 @@ def _compile_standalone_msvc_x64(
     boot_bridge: bool = False,
     runtime_include_dir: Path | None = None,
     widen_mode: str = widen_x64.DEFAULT_WIDEN_MODE,
+    harden: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], float, int, str]:
     """Compile and link all widened x64 `.cpp` TUs into a Win64 PE32+ `.exe` with MSVC `/W4 /WX`."""
     widen_mode = widen_x64.validate_widen_mode(widen_mode)
@@ -1772,6 +1978,8 @@ def _compile_standalone_msvc_x64(
             common_flags.append(f'/I"{runtime_include_dir}"')
     if use_lto:
         common_flags.append("/GL")
+    if harden:
+        common_flags.extend(["/guard:cf", "/GS"])
 
     pch_rsp: Path | None = None
     pch_obj: Path | None = None
@@ -1855,6 +2063,8 @@ def _compile_standalone_msvc_x64(
         link_lines.append("/SUBSYSTEM:WINDOWS")
     if use_lto:
         link_lines.append("/LTCG")
+    if harden:
+        link_lines.extend(["/GUARD:CF", "/CETCOMPAT", "/NXCOMPAT"])
     link_lines.extend(
         [
             f'/OUT:"{out_dir / exe_name}"',
@@ -2052,9 +2262,23 @@ def build_standalone_x64(
     use_pch: bool = False,
     boot_bridge: bool = False,
     widen_mode: str = widen_x64.DEFAULT_WIDEN_MODE,
+    harden: bool = False,
+    modernize_y2038: bool = False,
+    modernize_large_files: bool = False,
+    modernize_unicode: bool = False,
+    modernize_all: bool = False,
 ) -> dict[str, object]:
     """Direct-link & widen modules via `widen_x64.py`, compile native AMD64 PE32+, and verify."""
     widen_mode = widen_x64.validate_widen_mode(widen_mode)
+    mod_flags = resolve_modernization_flags(
+        harden=harden,
+        modernize_y2038=modernize_y2038,
+        modernize_large_files=modernize_large_files,
+        modernize_unicode=modernize_unicode,
+        modernize_all=modernize_all,
+    )
+    eff_harden = mod_flags["harden"]
+    any_modernize = not mod_flags["strict_1to1_default"]
     if not exe_name.lower().endswith(".exe"):
         exe_name = f"{exe_name}.exe"
 
@@ -2089,6 +2313,14 @@ def build_standalone_x64(
     linker_used = "link.exe"
     boot_bridge_manifest: dict[str, object] | None = None
     widen_mode_summary: dict[str, object] = {}
+    modernization_pass_stats: dict[str, object] = {
+        "requested": False,
+        "available": False,
+        "applied": False,
+        "files_scanned": 0,
+        "files_modified": 0,
+        "rewrites": 0,
+    }
 
     for attempt in range(max_attempts):
         if not dirs:
@@ -2180,6 +2412,22 @@ def build_standalone_x64(
             workers=widen_workers,
         )
 
+        # Step 2b: Opt-in Wave 61 security/modernization source pass (strictly skipped when all flags are False)
+        if any_modernize:
+            modern_shims_src = RUNTIME_INCLUDE_DIR / "win2win_modern_shims.hpp"
+            if modern_shims_src.is_file():
+                shutil.copy2(modern_shims_src, widened_src_dir / "win2win_modern_shims.hpp")
+            staged_mod_files = [
+                widened_src_dir / fname
+                for fname in [*copied_headers, *rewritten_cpps]
+                if (widened_src_dir / fname).is_file()
+            ]
+            modernization_pass_stats = _run_security_modernizer_on_tree(
+                root_dir=widened_src_dir,
+                files=staged_mod_files,
+                mod_flags=mod_flags,
+            )
+
         # Step 3: Emit optional PE32 image-section bridge, native Win64 runtime header, standalone x64 main harness, and CMakeLists.txt
         if pe_layout is not None and pe_bridge_hpp_text is not None:
             bridge_hpp_path = widened_src_dir / "win2win_pe_image_bridge.hpp"
@@ -2259,6 +2507,7 @@ def build_standalone_x64(
                 boot_bridge=boot_bridge,
                 runtime_include_dir=RUNTIME_INCLUDE_DIR if boot_bridge else None,
                 widen_mode=widen_mode,
+                harden=eff_harden,
             ),
             encoding="utf-8",
             newline="\n",
@@ -2278,6 +2527,7 @@ def build_standalone_x64(
             boot_bridge=boot_bridge,
             runtime_include_dir=RUNTIME_INCLUDE_DIR if boot_bridge else None,
             widen_mode=widen_mode,
+            harden=eff_harden,
         )
         if build_proc.returncode == 0:
             break
@@ -2380,11 +2630,15 @@ def build_standalone_x64(
             *(["/GL", "/LTCG"] if use_lto else []),
             *(["/Yc", "/Yu"] if use_pch else []),
             *(["/SUBSYSTEM:WINDOWS"] if boot_bridge else []),
+            *(["/guard:cf", "/GS"] if eff_harden else []),
             "/MACHINE:X64",
             "/HIGHENTROPYVA",
             "/DYNAMICBASE",
             "/Brepro",
+            *(["/GUARD:CF", "/CETCOMPAT", "/NXCOMPAT"] if eff_harden else []),
         ],
+        "modernization_flags": mod_flags,
+        "modernization_pass": modernization_pass_stats,
         "compile_batch_size": max(1, int(compile_batch_size)),
         "compile_batches": compile_batches,
         "linker": linker_used,
@@ -2535,6 +2789,36 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--harden",
+        action="store_true",
+        default=False,
+        help="Opt-in: enable MSVC x64 security hardening (/guard:cf /GS, /GUARD:CF /CETCOMPAT /NXCOMPAT) and security_modernizer pass.",
+    )
+    parser.add_argument(
+        "--modernize-y2038",
+        action="store_true",
+        default=False,
+        help="Opt-in: enable Y2038 64-bit time modernization pass on widened sources.",
+    )
+    parser.add_argument(
+        "--modernize-large-files",
+        action="store_true",
+        default=False,
+        help="Opt-in: enable >2 GB 64-bit file I/O modernization pass on widened sources.",
+    )
+    parser.add_argument(
+        "--modernize-unicode",
+        action="store_true",
+        default=False,
+        help="Opt-in: enable UTF-8 / Unicode modernization pass on widened sources.",
+    )
+    parser.add_argument(
+        "--modernize-all",
+        action="store_true",
+        default=False,
+        help="Opt-in: enable all Wave 61 modernization & hardening flags (--harden, --modernize-y2038, --modernize-large-files, --modernize-unicode).",
+    )
+    parser.add_argument(
         "--json-out",
         type=Path,
         help="Optional additional path to write win2win.standalone-x64-build.v1 JSON.",
@@ -2601,6 +2885,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         use_pch=args.use_pch,
         boot_bridge=args.boot_bridge,
         widen_mode=args.widen_mode,
+        harden=args.harden,
+        modernize_y2038=args.modernize_y2038,
+        modernize_large_files=args.modernize_large_files,
+        modernize_unicode=args.modernize_unicode,
+        modernize_all=args.modernize_all,
     )
     payload = json.dumps(report, indent=2)
     if args.json_out:
