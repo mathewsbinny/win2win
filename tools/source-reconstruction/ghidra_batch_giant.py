@@ -742,7 +742,11 @@ inline std::uint32_t __cdecl code_fn_noop(...) noexcept { return 0u; }
 template <typename To, typename From>
 inline To ptr_cast(From v) noexcept {
     if constexpr (std::is_pointer_v<From>) {
-        return reinterpret_cast<To>(v);
+        if constexpr (std::is_const_v<std::remove_pointer_t<From>> && !std::is_const_v<std::remove_pointer_t<To>>) {
+            return reinterpret_cast<To>(const_cast<std::remove_const_t<std::remove_pointer_t<From>>*>(v));
+        } else {
+            return reinterpret_cast<To>(v);
+        }
     } else if constexpr (std::is_null_pointer_v<From>) {
         return nullptr;
     } else if constexpr (std::is_same_v<std::decay_t<From>, Vec16>) {
@@ -2083,7 +2087,7 @@ def widen_pointer_casts(
             ptr_vars.add(m.group(1))
 
     result = code
-    # 1a. Address-of casts: `(std::int32_t)&var` / `(std::uint32_t)&var`
+    # 1a. Address-of casts: `(std::int32_t)&var` / `(std::uint32_t)&var` / narrow `(char)&var`
     result = re.sub(
         r"\(\s*std::int32_t\s*\)\s*(&\s*[A-Za-z_][A-Za-z0-9_]*)",
         r"reinterpret_cast<std::intptr_t>(\1)",
@@ -2092,6 +2096,11 @@ def widen_pointer_casts(
     result = re.sub(
         r"\(\s*std::uint32_t\s*\)\s*(&\s*[A-Za-z_][A-Za-z0-9_]*)",
         r"reinterpret_cast<std::uintptr_t>(\1)",
+        result,
+    )
+    result = re.sub(
+        r"\(\s*(char|std::u?int(?:8|16)_t)\s*\)\s*(&\s*[A-Za-z_][A-Za-z0-9_]*)",
+        r"static_cast<\1>(reinterpret_cast<std::uintptr_t>(\2))",
         result,
     )
 
@@ -2128,19 +2137,25 @@ def widen_pointer_casts(
             r"reinterpret_cast<std::uintptr_t>(\1)",
             result,
         )
-        # Narrow integer casts of pointer variables: `(std::uint8_t)ptr`, `(std::int8_t)ptr`, etc.
+        # Narrow integer casts of pointer variables: `(char)ptr`, `(std::uint8_t)ptr`, etc.
         result = re.sub(
-            rf"\(\s*(std::u?int(?:8|16)_t)\s*\)\s*({alt})\b(?!\s*(?:\[|->|\.|\())",
+            rf"\(\s*(char|std::u?int(?:8|16)_t)\s*\)\s*({alt})\b(?!\s*(?:\[|->|\.|\())",
             r"static_cast<\1>(win2win::ghidra_intrinsics::to_uintptr(\2))",
             result,
         )
-        # Multi-star pointer deref/index casts: `(std::int32_t)pp[i]` / `(std::uint32_t)*pp`.
+        # Multi-star pointer deref/index casts and array-of-pointers casts:
+        # `(std::int32_t)pp[i]` / `(std::uint32_t)*pp` / `(std::int32_t)arr_of_ptrs[0]`.
         multi_ptr_vars: set[str] = set()
         for mp_m in re.finditer(
             r"(?:^|[(,\n])\s*(?:const\s+)?(?:std::[A-Za-z0-9_]+|void|char|bool|float|double)\s*\*(?:\s*\*+)+\s*([A-Za-z_][A-Za-z0-9_]*)\b",
             code,
         ):
             multi_ptr_vars.add(mp_m.group(1))
+        for ap_m in re.finditer(
+            r"(?:^|[(,\n])\s*(?:const\s+)?(?:std::[A-Za-z0-9_]+|void|char|bool|float|double)\s*\*+\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[",
+            code,
+        ):
+            multi_ptr_vars.add(ap_m.group(1))
         if multi_ptr_vars:
             mp_alt = "|".join(re.escape(v) for v in sorted(multi_ptr_vars, key=len, reverse=True))
             result = re.sub(
@@ -2165,8 +2180,62 @@ def widen_pointer_casts(
             result,
         )
 
+    # 1c. Balanced-paren pointer-arithmetic casts `(std::int32_t)(&var + ...)` / `(std::int32_t)(ptr + (expr))`
+    #     that nested-paren regexes in 1b cannot match.
+    ptr_start_re = (
+        re.compile(rf"^(?:&\s*[A-Za-z_][A-Za-z0-9_]*|(?:{alt})\b)\s*[+-]")
+        if ptr_vars
+        else re.compile(r"^&\s*[A-Za-z_][A-Za-z0-9_]*\s*[+-]")
+    )
+    cast32_paren_re = re.compile(r"\(\s*(std::u?int32_t)\s*\)\s*\(")
+    out_chunks: list[str] = []
+    pos = 0
+    while True:
+        m_c = cast32_paren_re.search(result, pos)
+        if m_c is None:
+            out_chunks.append(result[pos:])
+            break
+        open_p = m_c.end() - 1
+        close_p = _find_matching_delim(result, open_p, "(", ")")
+        if close_p == -1:
+            out_chunks.append(result[pos : m_c.end()])
+            pos = m_c.end()
+            continue
+        inner = result[open_p + 1 : close_p].strip()
+        if ptr_start_re.match(inner):
+            helper = "to_i32" if m_c.group(1) == "std::int32_t" else "to_u32"
+            out_chunks.append(result[pos : m_c.start()])
+            out_chunks.append(f"win2win::ghidra_intrinsics::{helper}({inner})")
+            pos = close_p + 1
+        else:
+            out_chunks.append(result[pos : m_c.end()])
+            pos = m_c.end()
+    result = "".join(out_chunks)
+
     # 2. C-style pointer casts `(T *)expr` -> `win2win::ghidra_intrinsics::ptr_cast<T*>(expr)`
     result = _rewrite_c_pointer_casts(result)
+
+    # 3. Dereferenced pointer-to-pointer casts: `(std::int32_t)*ptr_cast<T**>(expr)` / `(std::uint32_t)*ptr_cast<T**>(expr)`
+    deref_pp_re = re.compile(r"\(\s*(std::u?int32_t)\s*\)\s*\*\s*win2win::ghidra_intrinsics::ptr_cast<[^<>]+?\*\s*\*>\s*\(")
+    out_pp: list[str] = []
+    pos_pp = 0
+    while True:
+        m_pp = deref_pp_re.search(result, pos_pp)
+        if m_pp is None:
+            out_pp.append(result[pos_pp:])
+            break
+        open_p = m_pp.end() - 1
+        close_p = _find_matching_delim(result, open_p, "(", ")")
+        if close_p == -1:
+            out_pp.append(result[pos_pp : m_pp.end()])
+            pos_pp = m_pp.end()
+            continue
+        helper = "to_intptr" if m_pp.group(1) == "std::int32_t" else "to_uintptr"
+        star_pos = result.find("*", m_pp.start())
+        out_pp.append(result[pos_pp : m_pp.start()])
+        out_pp.append(f"win2win::ghidra_intrinsics::{helper}({result[star_pos : close_p + 1]})")
+        pos_pp = close_p + 1
+    result = "".join(out_pp)
     return result
 
 
@@ -2279,8 +2348,14 @@ def rewrite_float_bit_casts(body: str, float_param_names: set[str] | None = None
     return re.sub(r"\(\s*std::uint32_t\s*\)\s*\(([^()]+)\)", _repl, body)
 
 
-def wrap_pointer_returns_to_u32(body: str) -> str:
-    """Rewrite `return <ptr_expr>;` to `return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(<ptr_expr>));`."""
+def wrap_pointer_returns_to_u32(body: str, *, safe_any_type: bool = False) -> str:
+    """Rewrite `return <ptr_expr>;` to `uint32_t` return (`to_u32` when `safe_any_type=True`)."""
+    if safe_any_type:
+        return re.sub(
+            r"\breturn\s+([^;]+?)\s*;",
+            r"return win2win::ghidra_intrinsics::to_u32(\1);",
+            body,
+        )
     return re.sub(
         r"\breturn\s+([^;]+?)\s*;",
         r"return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(\1));",
@@ -2733,7 +2808,14 @@ def resolve_pe_data_globals(
             if is_fn_ptr_call and bits >= 0x10000:
                 init_expr = "&win2win::ghidra_intrinsics::code_fn_noop"
             else:
-                init_expr = f"win2win::ghidra_intrinsics::ptr_cast<{cpp_type}>(0x{bits:08x}u)"
+                data_secs = _get_pe_data_sections(pe, image_base)
+                lit_sym = _materialize_pe_lit_buffer(
+                    bits, pe, image_base, data_secs, existing_globals, mutable_globals
+                )
+                if lit_sym is not None:
+                    init_expr = f"win2win::ghidra_intrinsics::ptr_cast<{cpp_type}>({lit_sym})"
+                else:
+                    init_expr = f"win2win::ghidra_intrinsics::ptr_cast<{cpp_type}>(0x{bits:08x}u)"
             if ptr_globals is not None and cpp_type.endswith("*"):
                 ptr_globals[sym] = cpp_type
         else:
@@ -2755,6 +2837,139 @@ def resolve_pe_data_globals(
         existing_globals[sym] = f"[[maybe_unused]] static {const_kw}{cpp_type} {sym} = {init_expr};"
         if is_mutable and mutable_globals is not None:
             mutable_globals[sym] = ("scalar", init_expr)
+
+
+_PE_LIT_SYM_RE = re.compile(r"^pe_lit_([0-9a-fA-F]{8})$")
+_RAW_PTR_CAST_LIT_RE = re.compile(
+    r"(?P<prefix>(?:win2win::ghidra_intrinsics::)?ptr_cast<(?P<type>[^<>]+?\*)>\s*\(\s*)"
+    r"0x(?P<hex>[0-9a-fA-F]{5,8})[uUlL]*"
+    r"(?P<suffix>\s*\))"
+)
+_RAW_C_CAST_LIT_RE = re.compile(
+    r"\(\s*(?P<type>(?:const\s+)?(?:std::[A-Za-z0-9_]+|unsigned\s+[A-Za-z0-9_]+|signed\s+[A-Za-z0-9_]+|[A-Za-z_][A-Za-z0-9_]*)(?:\s*\*)+)\s*\)\s*"
+    r"0x(?P<hex>[0-9a-fA-F]{5,8})[uUlL]*\b"
+)
+
+
+def _get_pe_data_sections(pe: pefile.PE, image_base: int) -> list[tuple[int, int, int, bool]]:
+    """Return `(lo, raw_hi, virt_hi, is_writable)` for PE data sections (`.rdata`/`.data`/`.bss`/etc.)."""
+    secs: list[tuple[int, int, int, bool]] = []
+    for sec in pe.sections:
+        name = sec.Name.rstrip(b"\x00").decode("ascii", errors="ignore")
+        chars = sec.Characteristics
+        if name in (".rdata", ".data", ".bss") or (
+            (chars & 0x40000000) and not (chars & 0x20000000)
+        ):
+            s_lo = image_base + sec.VirtualAddress
+            s_raw_hi = s_lo + min(sec.SizeOfRawData, sec.Misc_VirtualSize or sec.SizeOfRawData)
+            s_virt_hi = s_lo + max(sec.Misc_VirtualSize, sec.SizeOfRawData)
+            is_writable = bool(chars & 0x80000000) or name in (".data", ".bss")
+            if s_virt_hi > s_lo:
+                secs.append((s_lo, s_raw_hi, s_virt_hi, is_writable))
+    return secs
+
+
+def _materialize_pe_lit_buffer(
+    va: int,
+    pe: pefile.PE,
+    image_base: int,
+    data_secs: list[tuple[int, int, int, bool]],
+    existing_globals: dict[str, str],
+    mutable_globals: dict[str, tuple[str, str]] | None = None,
+    buf_size: int = 256,
+) -> str | None:
+    """If `va` lies inside a PE data section, materialize `pe_lit_<va:08x>` and return its symbol name."""
+    is_writable: bool | None = None
+    for s_lo, _s_raw_hi, s_virt_hi, writable in data_secs:
+        if s_lo <= va < s_virt_hi:
+            is_writable = writable
+            break
+    if is_writable is None:
+        return None
+    rva = va - image_base
+    if rva < 0:
+        return None
+    sym = f"pe_lit_{va:08x}"
+    if sym not in existing_globals:
+        raw = _read_pe_bytes_or_bss(pe, rva, buf_size)
+        if raw is None or len(raw) != buf_size:
+            return None
+        all_zero = not any(raw)
+        if not is_writable:
+            if all_zero:
+                existing_globals[sym] = (
+                    f"[[maybe_unused]] alignas(16) static const std::uint8_t {sym}[{buf_size}] = {{}};"
+                )
+            else:
+                byte_list = ", ".join(f"0x{b:02x}u" for b in raw)
+                existing_globals[sym] = (
+                    f"[[maybe_unused]] alignas(16) static const std::uint8_t {sym}[{buf_size}] = {{{byte_list}}};"
+                )
+        else:
+            if all_zero:
+                existing_globals[sym] = (
+                    f"[[maybe_unused]] alignas(16) static std::uint8_t {sym}[{buf_size}] = {{}};"
+                )
+                if mutable_globals is not None:
+                    mutable_globals[sym] = (f"lit_zero_{buf_size}", "")
+            else:
+                byte_list = ", ".join(f"0x{b:02x}u" for b in raw)
+                existing_globals[sym] = (
+                    f"[[maybe_unused]] alignas(16) static std::uint8_t {sym}[{buf_size}] = {{{byte_list}}};"
+                )
+                if mutable_globals is not None:
+                    mutable_globals[sym] = (f"lit_buf_{buf_size}", byte_list)
+    return sym
+
+
+def materialize_raw_pe_va_literals(
+    body: str,
+    pe: pefile.PE,
+    image_base: int,
+    existing_globals: dict[str, str],
+    mutable_globals: dict[str, tuple[str, str]] | None = None,
+    materialized_vas: set[int] | None = None,
+    buf_size: int = 256,
+) -> str:
+    """Materialize raw guest PE data-section address literals in pointer casts.
+
+    Rewrites `ptr_cast<T*>(0x01xxxxxx)` and `(T*)0x01xxxxxx` whose address lies
+    in a PE `.rdata`/`.data`/`.bss` (or other non-executable data) section into
+    `ptr_cast<T*>(pe_lit_01xxxxxx)` backed by a real C++ static buffer initialized
+    with the exact PE section bytes (read-only `static const` for `.rdata`, or
+    mutable + per-call reset via `win2win_reset_pe_globals()` for `.data`/`.bss`).
+    """
+    data_secs = _get_pe_data_sections(pe, image_base)
+    if not data_secs:
+        return body
+
+    def _repl_ptr_cast(m: re.Match[str]) -> str:
+        va = int(m.group("hex"), 16)
+        sym = _materialize_pe_lit_buffer(
+            va, pe, image_base, data_secs, existing_globals, mutable_globals, buf_size=buf_size
+        )
+        if sym is None:
+            return m.group(0)
+        if materialized_vas is not None:
+            materialized_vas.add(va)
+        return f"{m.group('prefix')}{sym}{m.group('suffix')}"
+
+    body = _RAW_PTR_CAST_LIT_RE.sub(_repl_ptr_cast, body)
+
+    def _repl_c_cast(m: re.Match[str]) -> str:
+        va = int(m.group("hex"), 16)
+        sym = _materialize_pe_lit_buffer(
+            va, pe, image_base, data_secs, existing_globals, mutable_globals, buf_size=buf_size
+        )
+        if sym is None:
+            return m.group(0)
+        if materialized_vas is not None:
+            materialized_vas.add(va)
+        norm_type = normalize_ghidra_type(m.group("type"))
+        return f"win2win::ghidra_intrinsics::ptr_cast<{norm_type}>({sym})"
+
+    body = _RAW_C_CAST_LIT_RE.sub(_repl_c_cast, body)
+    return body
 
 
 def _collect_pe_data_regions(
@@ -4477,8 +4692,14 @@ def _build_per_call_reset_x86_stub(
         for dst_off, s_va in stub_ret_vt_seeds:
             code += b"\xc7\x05" + struct.pack("<II", stub_ret_va + dst_off, s_va)
     for g_va, raw_bytes in sorted(mutable_pe_global_raw.items()):
-        off = 0
         n = len(raw_bytes)
+        if n >= 16 and (n % 4) == 0 and not any(raw_bytes):
+            # Compact `rep stosd` zero-fill (15 bytes instead of 10*(n/4) bytes)
+            code += b"\xbf" + struct.pack("<I", g_va & 0xFFFFFFFF)
+            code += b"\xb9" + struct.pack("<I", n // 4)
+            code += b"\x31\xc0\xfc\xf3\xab"
+            continue
+        off = 0
         while off + 4 <= n:
             val = struct.unpack_from("<I", raw_bytes, off)[0]
             code += b"\xc7\x05" + struct.pack("<II", (g_va + off) & 0xFFFFFFFF, val)
@@ -4643,15 +4864,31 @@ def emit_profile_from_decomp(
                 )
             ptr_param_names = {pn for pt, pn, _, _ in params_norm if pt.endswith("*")}
             body = widen_pointer_casts(body, ptr_param_names)
+            body_lit_vas: set[int] = set()
+            body = materialize_raw_pe_va_literals(
+                body, pe, image_base, pe_data_globals, mutable_pe_globals, body_lit_vas
+            )
             resolve_pe_data_globals(body, pe, image_base, pe_data_globals, mutable_pe_globals, ptr_pe_globals)
+            if ptr_pe_globals:
+                pg_alt = "|".join(re.escape(s) for s in sorted(ptr_pe_globals, key=len, reverse=True))
+                body = re.sub(
+                    rf"\(\s*std::int32_t\s*\)\s*({pg_alt})\b(?!\s*\[)",
+                    r"win2win::ghidra_intrinsics::to_intptr(\1)",
+                    body,
+                )
+                body = re.sub(
+                    rf"\(\s*std::uint32_t\s*\)\s*({pg_alt})\b(?!\s*\[)",
+                    r"win2win::ghidra_intrinsics::to_uintptr(\1)",
+                    body,
+                )
             body = normalize_pointer_to_int_stores(body, params_norm, ptr_pe_globals)
             body = normalize_pointer_comparisons(body)
             float_param_names = {pn for pt, pn, _, _ in params_norm if pt == "float"}
             body = rewrite_float_bit_casts(body, float_param_names)
             params_norm = promote_ptr_like_int_params(body, params_norm)
             if was_ptr_ret:
-                body = wrap_pointer_returns_to_u32(body)
-            body_global_vas = {int(m.group(3), 16) for m in _PE_GLOBAL_SYM_RE.finditer(body)}
+                body = wrap_pointer_returns_to_u32(body, safe_any_type=True)
+            body_global_vas = {int(m.group(3), 16) for m in _PE_GLOBAL_SYM_RE.finditer(body)} | body_lit_vas
             _collect_pe_data_regions(
                 pe, image_base, raw_code, va, body_global_vas, pe_data_pages, pe_bss_pages
             )
@@ -4904,16 +5141,33 @@ def emit_profile_from_decomp(
             for lo, hi in pe_bss_pages:
                 for p in range(lo & ~0xFFF, ((max(lo + 1, hi) - 1) & ~0xFFF) + 0x1000, 0x1000):
                     mapped_pe_pages.add(p)
+            writable_secs = [
+                (s_lo, s_virt_hi)
+                for s_lo, _s_raw_hi, s_virt_hi, is_w in _get_pe_data_sections(pe, image_base)
+                if is_w
+            ]
             for sym, (kind, _init_val) in mutable_pe_globals.items():
                 m_g = _PE_GLOBAL_SYM_RE.fullmatch(sym)
-                if not m_g:
+                m_lit = _PE_LIT_SYM_RE.fullmatch(sym) if m_g is None else None
+                if m_g is not None:
+                    g_prefix = m_g.group(2)
+                    g_va = int(m_g.group(3), 16)
+                    g_len = 64 if kind == "buf64" else (8 if g_prefix == "dRam" else 4)
+                elif m_lit is not None:
+                    g_va = int(m_lit.group(1), 16)
+                    if kind.startswith("lit_zero_"):
+                        g_len = int(kind[len("lit_zero_"):])
+                    elif kind.startswith("lit_buf_"):
+                        g_len = int(kind[len("lit_buf_"):])
+                    else:
+                        g_len = 256
+                else:
                     continue
-                g_prefix = m_g.group(2)
-                g_va = int(m_g.group(3), 16)
+                if not any(s_lo <= g_va and (g_va + g_len) <= s_vhi for s_lo, s_vhi in writable_secs):
+                    continue
                 g_rva = g_va - image_base
                 if g_rva < 0:
                     continue
-                g_len = 64 if kind == "buf64" else (8 if g_prefix == "dRam" else 4)
                 first_p = g_va & ~0xFFF
                 last_p = (g_va + g_len - 1) & ~0xFFF
                 if first_p not in mapped_pe_pages or last_p not in mapped_pe_pages:
@@ -5053,12 +5307,23 @@ def emit_profile_from_decomp(
             ])
             if stub_ret_vt_seeds:
                 stub_helper_lines.append("[[maybe_unused]] static std::uint32_t __cdecl stub_ret_vtable_noop(...) noexcept { return 0u; }")
-        for sym in sorted(pe_data_globals):
+        ordered_pe_globals = sorted(
+            pe_data_globals,
+            key=lambda s: (0 if s.startswith("pe_lit_") else 1, s),
+        )
+        for sym in ordered_pe_globals:
             stub_helper_lines.append(pe_data_globals[sym])
-            if sym in mutable_pe_globals and mutable_pe_globals[sym][0] == "buf64":
-                stub_helper_lines.append(
-                    f"[[maybe_unused]] static const std::uint8_t {sym}_init[64] = {{{mutable_pe_globals[sym][1]}}};"
-                )
+            if sym in mutable_pe_globals:
+                m_kind, m_init = mutable_pe_globals[sym]
+                if m_kind == "buf64":
+                    stub_helper_lines.append(
+                        f"[[maybe_unused]] static const std::uint8_t {sym}_init[64] = {{{m_init}}};"
+                    )
+                elif m_kind.startswith("lit_buf_"):
+                    lit_n = int(m_kind[len("lit_buf_"):])
+                    stub_helper_lines.append(
+                        f"[[maybe_unused]] static const std::uint8_t {sym}_init[{lit_n}] = {{{m_init}}};"
+                    )
         for ext_name in sorted(ext_callee_stubs):
             if zero_seed_scratch and ext_name in ptr_returning_callees:
                 stub_helper_lines.append(
@@ -5088,6 +5353,12 @@ def emit_profile_from_decomp(
                 kind, init_val = mutable_pe_globals[sym]
                 if kind == "buf64":
                     ns_helper_lines.append(f"    std::memcpy({sym}_buf, {sym}_init, 64u);")
+                elif kind.startswith("lit_buf_"):
+                    lit_n = int(kind[len("lit_buf_"):])
+                    ns_helper_lines.append(f"    std::memcpy({sym}, {sym}_init, {lit_n}u);")
+                elif kind.startswith("lit_zero_"):
+                    lit_n = int(kind[len("lit_zero_"):])
+                    ns_helper_lines.append(f"    std::memset({sym}, 0, {lit_n}u);")
                 else:
                     ns_helper_lines.append(f"    {sym} = {init_val};")
             ns_helper_lines.append("}")
@@ -5142,7 +5413,7 @@ def emit_profile_from_decomp(
         "",
         "#ifdef _MSC_VER",
         "#pragma warning(push)",
-        "#pragma warning(disable: 4018 4101 4102 4146 4189 4244 4305 4308 4309 4319 4389 4554 4702 4723)",
+        "#pragma warning(disable: 4018 4101 4102 4146 4189 4244 4245 4305 4308 4309 4319 4389 4554 4702 4723 4805)",
         "#endif",
         "",
         *cpp_defs,

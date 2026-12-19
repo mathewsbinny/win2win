@@ -2629,6 +2629,248 @@ uint FUN_{va_fn3:08x}(void)
                     msg=f"run_profile.py failed on Wave 54A 4-accelerator profile:\n{rp_proc.stdout}\n{rp_proc.stderr}",
                 )
 
+    def test_wave55a_materialize_raw_pe_va_literals_and_x64_widening(self) -> None:
+        """Wave 55A: materialize_raw_pe_va_literals rewrites raw guest PE .rdata/.data/.bss VA casts
+        into real static C++ buffers (const for .rdata, per-call reset for .data/.bss) with 0 native_crash,
+        0 classify_widths unknown, 0 widen_x64 violations, and clean MSVC x86 & x64 /W4 /WX compile.
+        """
+        image_base = 0x00400000
+        sec_align = 0x1000
+        file_align = 0x200
+        text_size = 0x1000
+        rdata_size = 0x1000
+        data_raw_size = 0x0200
+        data_virt_size = 0x2000  # includes .bss tail at RVA 0x3200..0x4FFF
+
+        va_fn = image_base + 0x1000 + 0x100
+        va_rdata_val = image_base + 0x2000 + 0x40  # 0x00402040 (.rdata: 0x11223344)
+        va_rdata_str = image_base + 0x2000 + 0x80  # 0x00402080 (.rdata: "W55A\0")
+        va_data_cnt = image_base + 0x3000 + 0x20   # 0x00403020 (.data: 0x00000005, mutated)
+        va_bss_slot = image_base + 0x3000 + 0x1451 # 0x00404451 (.data BSS tail: 0x00)
+
+        # Build x86 function (>= 500B):
+        #   uint32_t fn(uint32_t a):
+        #     v = *(uint32_t*)0x00402040 + (uint8_t)(*(char*)0x00402080)
+        #     cnt = *(uint32_t*)0x00403020; cnt += 1; *(uint32_t*)0x00403020 = cnt;
+        #     b = *(uint8_t*)0x00404451;
+        #     return a + v + cnt + b;
+        code = bytearray()
+        # mov eax, [esp+4]             (8b 44 24 04)
+        code += b"\x8b\x44\x24\x04"
+        # add eax, dword ptr [va_rdata_val] (03 05 imm32)
+        code += b"\x03\x05" + struct.pack("<I", va_rdata_val)
+        # movzx ecx, byte ptr [va_rdata_str] (0f b6 0d imm32)
+        code += b"\x0f\xb6\x0d" + struct.pack("<I", va_rdata_str)
+        # add eax, ecx                 (01 c8)
+        code += b"\x01\xc8"
+        # mov ecx, dword ptr [va_data_cnt] (8b 0d imm32)
+        code += b"\x8b\x0d" + struct.pack("<I", va_data_cnt)
+        # inc ecx                      (41)
+        code += b"\x41"
+        # mov dword ptr [va_data_cnt], ecx (89 0d imm32)
+        code += b"\x89\x0d" + struct.pack("<I", va_data_cnt)
+        # add eax, ecx                 (01 c8)
+        code += b"\x01\xc8"
+        # movzx edx, byte ptr [va_bss_slot] (0f b6 15 imm32)
+        code += b"\x0f\xb6\x15" + struct.pack("<I", va_bss_slot)
+        # add eax, edx                 (01 d0)
+        code += b"\x01\xd0"
+        # Pad with NOPs to >= 512 bytes
+        while len(code) < 515:
+            code += b"\x90"
+        # ret                          (c3)
+        code += b"\xc3"
+
+        text = bytearray(b"\xcc" * text_size)
+        text[0x100 : 0x100 + len(code)] = code
+
+        rdata = bytearray(rdata_size)
+        struct.pack_into("<I", rdata, 0x40, 0x11223344)
+        rdata[0x80 : 0x85] = b"W55A\x00"
+
+        data_sec = bytearray(data_raw_size)
+        struct.pack_into("<I", data_sec, 0x20, 5)
+
+        dos = bytearray(0x80)
+        dos[0:2] = b"MZ"
+        struct.pack_into("<I", dos, 0x3C, 0x80)
+        pe_sig = b"PE\x00\x00"
+        coff = struct.pack("<HHIIIHH", 0x014C, 3, 0, 0, 0, 0xE0, 0x0102)
+        opt = struct.pack(
+            "<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII",
+            0x010B, 14, 0, text_size, rdata_size + data_raw_size, 0,
+            0x1000, 0x1000, 0x2000, image_base, sec_align, file_align,
+            6, 0, 0, 0, 6, 0, 0, 0x5000, file_align, 0, 3, 0,
+            0x100000, 0x1000, 0x100000, 0x1000, 0, 16,
+        ) + (b"\x00" * (16 * 8))
+
+        def _sec(name: bytes, vsize: int, rva: int, raw_size: int, raw_ptr: int, chars: int) -> bytes:
+            return struct.pack(
+                "<8sIIIIIIHHI",
+                name.ljust(8, b"\x00")[:8], vsize, rva, raw_size, raw_ptr, 0, 0, 0, 0, chars,
+            )
+
+        sec_headers = (
+            _sec(b".text", text_size, 0x1000, text_size, 0x200, 0x60000020)
+            + _sec(b".rdata", rdata_size, 0x2000, rdata_size, 0x200 + text_size, 0x40000040)
+            + _sec(b".data", data_virt_size, 0x3000, data_raw_size, 0x200 + text_size + rdata_size, 0xC0000040)
+        )
+        headers = bytearray(dos + pe_sig + coff + opt + sec_headers)
+        headers.extend(b"\x00" * (file_align - len(headers)))
+        pe_bytes = bytes(headers + text + rdata + data_sec)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synth_w55a_pe_lit.exe"
+            pe_path.write_bytes(pe_bytes)
+
+            # Ghidra C containing hardcoded raw guest PE VA casts into .rdata, .data, and .bss!
+            raw_c = f"""
+uint FUN_{va_fn:08x}(uint param_1)
+{{
+    uint *puVar1 = (uint *)0x{va_rdata_val:08x};
+    char *pcVar2 = (char *)0x{va_rdata_str:08x};
+    uint *puVar3 = (uint *)0x{va_data_cnt:08x};
+    byte *pbVar4 = (byte *)0x{va_bss_slot:08x};
+    uint c = *puVar3 + 1;
+    *puVar3 = c;
+    return param_1 + *puVar1 + (uint)(byte)*pcVar2 + c + (uint)*pbVar4;
+}}
+"""
+            decomp_data = {
+                "schema": gbg.DECOMP_SCHEMA,
+                "tool_version": "12.1.4-mock",
+                "program_name": pe_path.name,
+                "image_sha256": gbg.sha256_hex(pe_bytes),
+                "count": 1,
+                "decompiled_count": 1,
+                "failed_count": 0,
+                "functions": [
+                    {
+                        "va": f"0x{va_fn:08x}",
+                        "name": f"FUN_{va_fn:08x}",
+                        "calling_convention": "__cdecl",
+                        "return_type": "uint",
+                        "params": [{"name": "param_1", "type": "uint", "storage": "Stack[0x4]:4"}],
+                        "decompiled_c": raw_c,
+                        "callees": [],
+                        "local_vars": [],
+                        "size": len(code),
+                        "status": "ok",
+                        "error": None,
+                    }
+                ],
+            }
+
+            prof_dir = tmp_path / "synth_w55a_prof"
+            summary = gbg.emit_profile_from_decomp(
+                decomp_data,
+                image_path=pe_path,
+                out_dir=prof_dir,
+                profile_name="synth_w55a_prof",
+                zero_seed_scratch=True,
+                lazy_page_probe=True,
+                full_pe_image=True,
+            )
+            self.assertEqual(summary["function_count"], 1)
+
+            hpp_path = prof_dir / "synth_w55a_prof.hpp"
+            cpp_path = prof_dir / "synth_w55a_prof.cpp"
+            cpp_text = cpp_path.read_text(encoding="utf-8")
+
+            # Read-only .rdata literals must be materialized as `static const`.
+            self.assertIn(f"static const std::uint8_t pe_lit_{va_rdata_val:08x}[256]", cpp_text)
+            self.assertIn(f"static const std::uint8_t pe_lit_{va_rdata_str:08x}[256]", cpp_text)
+            # Writable .data and .bss literals must be mutable and reset in `win2win_reset_pe_globals()`.
+            self.assertIn(f"static std::uint8_t pe_lit_{va_data_cnt:08x}[256]", cpp_text)
+            self.assertIn(f"static std::uint8_t pe_lit_{va_bss_slot:08x}[256] = {{}};", cpp_text)
+            self.assertIn(f"std::memcpy(pe_lit_{va_data_cnt:08x}, pe_lit_{va_data_cnt:08x}_init, 256u);", cpp_text)
+            self.assertIn(f"std::memset(pe_lit_{va_bss_slot:08x}, 0, 256u);", cpp_text)
+            # No raw guest PE VA literals should remain inside `ptr_cast<...>(0x0040...)`.
+            self.assertNotIn(f"ptr_cast<std::uint32_t*>(0x{va_rdata_val:08x})", cpp_text)
+            self.assertNotIn(f"ptr_cast<char*>(0x{va_rdata_str:08x})", cpp_text)
+            self.assertNotIn(f"ptr_cast<std::uint32_t*>(0x{va_data_cnt:08x})", cpp_text)
+            self.assertNotIn(f"ptr_cast<std::uint8_t*>(0x{va_bss_slot:08x})", cpp_text)
+
+            # Gate 1: classify_widths.py -> 0 unknown
+            width_report = classify_widths.classify_files([hpp_path])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+
+            # Gate 2: widen_x64.py -> 0 violations
+            manifest_path = tmp_path / "widen_manifest.json"
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "schema": widen_x64.MANIFEST_SCHEMA,
+                        "module": "synth_w55a_prof",
+                        "sources": [str(hpp_path), str(cpp_path)],
+                        "fixed_wire_structs": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            widened_dir = tmp_path / "widened_out"
+            widen_report = widen_x64.run_widening(manifest_path, widened_dir)
+            self.assertEqual(widen_report["status"], "passed", msg=json.dumps(widen_report, indent=2))
+            for f_rep in widen_report["files"]:
+                self.assertEqual(f_rep["violations"], [], msg=json.dumps(f_rep, indent=2))
+
+            # Gate 3: MSVC x86 /W4 /WX + run_profile.py --launches 3 (zero native_crash + exact parity!)
+            msvc32 = _find_msvc_x86_env()
+            if msvc32 is not None:
+                rp_proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(SRC_RECON_DIR / "run_profile.py"),
+                        "--image", str(pe_path),
+                        "--profile", str(prof_dir / "profile.json"),
+                        "--out", str(tmp_path / "rp_out"),
+                        "--launches", "3",
+                    ],
+                    env=msvc32,
+                    cwd=REPO_ROOT,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    rp_proc.returncode, 0,
+                    msg=f"run_profile.py failed on Wave 55A pe_lit profile:\n{rp_proc.stdout}\n{rp_proc.stderr}",
+                )
+
+            # Gate 4: MSVC x64 /W4 /WX /O2 /std:c++20 on widened output
+            msvc64 = _find_msvc_x64_env()
+            if msvc64 is not None:
+                cl_exe, env64 = msvc64
+                widened_cpp = next(widened_dir.rglob("synth_w55a_prof.cpp"))
+                obj_out = tmp_path / "synth_w55a_prof_x64.obj"
+                cl_proc = subprocess.run(
+                    [
+                        cl_exe,
+                        "/nologo",
+                        "/c",
+                        "/W4",
+                        "/WX",
+                        "/O2",
+                        "/std:c++20",
+                        "/EHsc",
+                        f"/I{widened_cpp.parent}",
+                        f"/Fo{obj_out}",
+                        str(widened_cpp),
+                    ],
+                    env=env64,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    cl_proc.returncode, 0,
+                    msg=f"MSVC x64 /W4 /WX failed:\nSTDOUT:\n{cl_proc.stdout}\nSTDERR:\n{cl_proc.stderr}",
+                )
+                self.assertTrue(obj_out.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
