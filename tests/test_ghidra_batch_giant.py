@@ -2365,6 +2365,270 @@ uint FUN_00401200(float *param_1)
                     msg=f"MSVC x64 /W4 /WX failed:\n{cl64.stdout}\n{cl64.stderr}",
                 )
 
+    def test_wave54a_four_coverage_accelerators(self) -> None:
+        """Wave 54A: Full-PE lazy discovery (>16 pages), FETCH_UNMAPPED auto-stubber,
+        per-call state reset between functions in multi-function shards, and --callee-sigs oracle."""
+        image_base = 0x00400000
+        sec_align = 0x1000
+        file_align = 0x200
+        text_size = 0x3000
+        rdata_size = 0x18000  # 24 pages (96 KiB > old 16-page cap!)
+        data_size = 0x1000
+
+        text = bytearray(b"\xcc" * text_size)
+        rdata = bytearray(rdata_size)
+        data = bytearray(data_size)
+
+        # Populate 21 distinct 4KB pages in .rdata (RVA 0x4000..0x18FFF) with deterministic values.
+        rdata_va = image_base + 0x4000
+        for p_idx in range(21):
+            struct.pack_into("<I", rdata, p_idx * 0x1000, 0x1000 + p_idx)
+
+        # Populate .data (RVA 0x1C000):
+        #   +0x000: mutable global DAT_0041c000 = 0xCAFEBABE
+        #   +0x004: function pointer DAT_0041c004 = va_indirect_target (0x00403100, unmapped 3rd .text page)
+        data_va = image_base + 0x1C000
+        va_global = data_va
+        va_fnptr_global = data_va + 4
+        va_indirect_target = image_base + 0x1000 + 0x2100
+        va_oracle_callee = image_base + 0x1000 + 0x1200
+        struct.pack_into("<I", data, 0, 0xCAFEBABE)
+        struct.pack_into("<I", data, 4, va_indirect_target)
+
+        # Indirect target at 0x00403100 (3rd .text page, unmapped!): `ret 4` (c2 04 00) — stdcall 1-arg callee!
+        text[0x2100:0x2103] = b"\xc2\x04\x00"
+        # Oracle callee at 0x00402200: left as 0xCC (opaque to Capstone) so ONLY callee_sigs knows `ret 8`!
+
+        # Function 1 (at 0x00401100): reads across 21 distinct .rdata pages via computed pointer loop
+        # (20 lazily faulted pages, exceeding old 16-page cap -> tests Accelerator #1!).
+        #   xor eax, eax; mov edx, rdata_va; mov ecx, 21;
+        #   loop: add eax, [edx]; add edx, 0x1000; dec ecx; jnz loop; ret
+        va_fn1 = image_base + 0x1100
+        fn1_code = bytearray()
+        fn1_code += b"\x31\xc0"  # xor eax, eax
+        fn1_code += b"\xba" + struct.pack("<I", rdata_va)  # mov edx, rdata_va
+        fn1_code += b"\xb9" + struct.pack("<I", 21)  # mov ecx, 21
+        # loop (offset 12): add eax, [edx] (03 02); add edx, 0x1000 (81 c2 00 10 00 00); dec ecx (49); jnz -11 (75 f5)
+        fn1_code += b"\x03\x02\x81\xc2\x00\x10\x00\x00\x49\x75\xf5"
+        fn1_code += b"\xc3"  # ret
+        text[0x100 : 0x100 + len(fn1_code)] = fn1_code
+
+        # Function 2 (at 0x00401200): indirect call through DAT_0041b004 (which points to unmapped
+        # 0x00401E00 with `ret 4`) + direct call to oracle callee 0x00401F00 (with `ret 8` via oracle)
+        # + mutates DAT_0041b000 = 0xDEADBEEF! (Tests Accelerators #2, #3, #4!)
+        va_fn2 = image_base + 0x1200
+        fn2_code = bytearray()
+        fn2_code += b"\x6a\x01"  # push 1 (arg for indirect stdcall `ret 4`)
+        fn2_code += b"\xff\x15" + struct.pack("<I", va_fnptr_global)  # call dword ptr [va_fnptr_global]
+        fn2_code += b"\x6a\x02\x6a\x03"  # push 2; push 3 (2 args for oracle callee `ret 8`)
+        call_site = va_fn2 + len(fn2_code)
+        fn2_code += b"\xe8" + struct.pack("<i", va_oracle_callee - (call_site + 5))
+        fn2_code += b"\xc7\x05" + struct.pack("<II", va_global, 0xDEADBEEF)  # mov dword ptr [va_global], 0xDEADBEEF
+        fn2_code += b"\x05\x22\x00\x00\x00"  # add eax, 0x22
+        fn2_code += b"\xc3"  # ret
+        text[0x200 : 0x200 + len(fn2_code)] = fn2_code
+
+        # Function 3 (at 0x00401300): reads DAT_0041b000 and returns it.
+        # Because Accelerator #3 resets mutable PE globals between fn2 and fn3,
+        # fn3 MUST observe 0xCAFEBABE (NOT 0xDEADBEEF)!
+        va_fn3 = image_base + 0x1300
+        fn3_code = b"\xa1" + struct.pack("<I", va_global) + b"\xc3"  # mov eax, [va_global]; ret
+        text[0x300 : 0x300 + len(fn3_code)] = fn3_code
+
+        # Assemble minimal 3-section PE32 (.text @ 0x1000, .rdata @ 0x3000, .data @ 0x1B000)
+        dos = bytearray(0x80)
+        dos[0:2] = b"MZ"
+        struct.pack_into("<I", dos, 0x3C, 0x80)
+        pe_sig = b"PE\x00\x00"
+        coff = struct.pack("<HHIIIHH", 0x014C, 3, 0, 0, 0, 0xE0, 0x0102)
+        opt = struct.pack(
+            "<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII",
+            0x010B, 14, 0, text_size, rdata_size + data_size, 0,
+            0x1000, 0x1000, 0x4000, image_base, sec_align, file_align,
+            6, 0, 0, 0, 6, 0, 0, 0x1D000, file_align, 0, 3, 0,
+            0x100000, 0x1000, 0x100000, 0x1000, 0, 16,
+        ) + (b"\x00" * (16 * 8))
+
+        def _sec(name: bytes, vsize: int, rva: int, raw_size: int, raw_ptr: int, chars: int) -> bytes:
+            return struct.pack(
+                "<8sIIIIIIHHI",
+                name.ljust(8, b"\x00")[:8], vsize, rva, raw_size, raw_ptr, 0, 0, 0, 0, chars,
+            )
+
+        raw_text = 0x200
+        raw_rdata = raw_text + text_size
+        raw_data = raw_rdata + rdata_size
+        sec_headers = (
+            _sec(b".text", text_size, 0x1000, text_size, raw_text, 0x60000020)
+            + _sec(b".rdata", rdata_size, 0x4000, rdata_size, raw_rdata, 0x40000040)
+            + _sec(b".data", data_size, 0x1C000, data_size, raw_data, 0xC0000040)
+        )
+        headers = bytearray(dos + pe_sig + coff + opt + sec_headers)
+        headers.extend(b"\x00" * (file_align - len(headers)))
+        pe_bytes = bytes(headers + text + rdata + data)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synth_w54a.exe"
+            pe_path.write_bytes(pe_bytes)
+
+            # Accelerator #4: Callee-sigs oracle JSON in `win2win.callee-signatures.v1` format.
+            callee_sigs_path = tmp_path / "callee_sigs.json"
+            callee_sigs_path.write_text(
+                json.dumps({
+                    "schema": "win2win.callee-signatures.v1",
+                    "signatures": {
+                        f"0x{va_oracle_callee:08x}": {
+                            "va": f"0x{va_oracle_callee:08x}",
+                            "stack_cleanup_bytes": 8,
+                            "verified": True,
+                        },
+                    },
+                }),
+                encoding="utf-8",
+            )
+            loaded_sigs = gbg.load_callee_sigs(callee_sigs_path)
+            self.assertEqual(loaded_sigs.get(va_oracle_callee), 8)
+
+            # Expected sum of 21 pages: sum(0x1000 + i for i in range(21))
+            expected_fn1_sum = sum(0x1000 + i for i in range(21))
+
+            decomp_data = {
+                "schema": gbg.DECOMP_SCHEMA,
+                "tool_version": "12.1.4-test",
+                "functions": [
+                    {
+                        "va": f"0x{va_fn1:08x}",
+                        "size": len(fn1_code),
+                        "status": "ok",
+                        "return_type": "uint",
+                        "calling_convention": "__cdecl",
+                        "params": [],
+                        "decompiled_c": f"""
+uint FUN_{va_fn1:08x}(void)
+{{
+    return 0x{expected_fn1_sum:x}u;
+}}
+""",
+                    },
+                    {
+                        "va": f"0x{va_fn2:08x}",
+                        "size": len(fn2_code),
+                        "status": "ok",
+                        "return_type": "uint",
+                        "calling_convention": "__cdecl",
+                        "params": [],
+                        "decompiled_c": f"""
+uint FUN_{va_fn2:08x}(void)
+{{
+    uint r = (*DAT_{va_fnptr_global:08x})(1);
+    r = FUN_{va_oracle_callee:08x}(2, 3);
+    DAT_{va_global:08x} = 0xdeadbeef;
+    return r + 0x22;
+}}
+""",
+                    },
+                    {
+                        "va": f"0x{va_fn3:08x}",
+                        "size": len(fn3_code),
+                        "status": "ok",
+                        "return_type": "uint",
+                        "calling_convention": "__cdecl",
+                        "params": [],
+                        "decompiled_c": f"""
+uint FUN_{va_fn3:08x}(void)
+{{
+    return DAT_{va_global:08x};
+}}
+""",
+                    },
+                ],
+            }
+
+            prof_dir = tmp_path / "w54a_prof"
+            summary = gbg.emit_profile_from_decomp(
+                decomp_data,
+                image_path=pe_path,
+                out_dir=prof_dir,
+                profile_name="synth_w54a_prof",
+                zero_seed_scratch=True,
+                lazy_page_probe=True,
+                full_pe_image=True,
+                callee_sigs=callee_sigs_path,
+            )
+
+            # Verify Accelerator #1: >= 20 PE pages discovered cleanly without bloating untouched pages
+            self.assertGreaterEqual(summary["lazy_pages_discovered"], 20)
+            # Verify Accelerator #2: indirect-call target 0x00401E00 auto-stubbed with ret 4
+            self.assertEqual(summary["lazy_fetch_stubs_discovered"], 1)
+            # Verify Accelerator #3: per-call reset enabled for multi-function shard
+            self.assertTrue(summary["per_call_reset_enabled"])
+
+            profile = json.loads((prof_dir / "profile.json").read_text(encoding="utf-8"))
+            stubs = profile.get("stubs", {})
+            # Accelerator #2 check: lazy_fetch_00401e00 has exact stdcall_bytes == 4
+            fetch_stub_key = f"lazy_fetch_{va_indirect_target:08x}"
+            self.assertIn(fetch_stub_key, stubs)
+            self.assertEqual(stubs[fetch_stub_key]["stdcall_bytes"], 4)
+            # Accelerator #4 check: oracle callee stub has exact stdcall_bytes == 8
+            self.assertIn(f"FUN_{va_oracle_callee:08x}", stubs)
+            self.assertEqual(stubs[f"FUN_{va_oracle_callee:08x}"]["stdcall_bytes"], 8)
+            # Accelerator #3 check: win2win_per_call_reset stub + reset_buffers + interleaved calls
+            self.assertIn("win2win_per_call_reset", stubs)
+            self.assertIn("pe_globals", profile.get("reset_buffers", []))
+            self.assertEqual(len(profile["scenarios"][0]["calls"]), 5)  # fn1, reset, fn2, reset, fn3
+            self.assertEqual(
+                [e["index"] for e in profile["extract"]],
+                [0, 2, 4],
+            )
+
+            fix_text = (prof_dir / "fixture_entry.cpp").read_text(encoding="utf-8")
+            self.assertIn("win2win_lazy_fetch_noop", fix_text)
+            # Accelerator #3 check: win2win_reset_pe_globals() called before EVERY function call (3 times)
+            self.assertEqual(fix_text.count("win2win_reset_pe_globals();"), 3)
+
+            # Run Unicorn emulation directly and verify exact return values (including 0xCAFEBABE!)
+            import pefile as _pefile
+            import run_profile as rp
+
+            pe_obj = _pefile.PE(str(pe_path), fast_load=True)
+            try:
+                emu_out = rp.emulate_profile(pe_obj, profile)
+            finally:
+                pe_obj.close()
+            self.assertEqual(len(emu_out), 3)
+            for sc_vals in emu_out:
+                self.assertEqual(sc_vals, [expected_fn1_sum, 0x22, 0xCAFEBABE])
+
+            # Gate checks: classify_widths (0 unknown) + widen_x64 (0 violations) + real MSVC run_profile!
+            hpp_path = prof_dir / "synth_w54a_prof.hpp"
+            cpp_path = prof_dir / "synth_w54a_prof.cpp"
+            width_report = classify_widths.classify_files([hpp_path])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+
+            msvc32 = _find_msvc_x86_env()
+            if msvc32 is not None:
+                rp_proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(SRC_RECON_DIR / "run_profile.py"),
+                        "--image", str(pe_path),
+                        "--profile", str(prof_dir / "profile.json"),
+                        "--out", str(tmp_path / "rp_out"),
+                        "--launches", "3",
+                    ],
+                    env=msvc32,
+                    cwd=REPO_ROOT,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    rp_proc.returncode, 0,
+                    msg=f"run_profile.py failed on Wave 54A 4-accelerator profile:\n{rp_proc.stdout}\n{rp_proc.stderr}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

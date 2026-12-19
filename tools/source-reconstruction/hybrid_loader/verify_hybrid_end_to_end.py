@@ -679,7 +679,7 @@ def verify_end_to_end(out: Path) -> None:
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_giant_49'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_giant_50'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_giant_51'}",
-        *[f"/I{RECON_ROOT / 'profiles' / f'engine_ghidra_giant_{n}'}" for n in range(52, 73)],
+        *[f"/I{RECON_ROOT / 'profiles' / f'engine_ghidra_giant_{n}'}" for n in range(52, 83)],
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_0'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_1'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_2'}",
@@ -704,7 +704,8 @@ def verify_end_to_end(out: Path) -> None:
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_17'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_18'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_19'}",
-        *[f"/I{RECON_ROOT / 'profiles' / f'engine_ghidra_medium_{n}'}" for n in range(20, 43)],
+        *[f"/I{RECON_ROOT / 'profiles' / f'engine_ghidra_medium_{n}'}" for n in range(20, 50)],
+        *[f"/I{RECON_ROOT / 'profiles' / f'engine_ghidra_small_{n}'}" for n in range(12)],
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_cfg_simd_0'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_cfg_simd_1'}",
         f"/I{RECON_ROOT / 'profiles' / 'frostbite_called_blockers_17'}",
@@ -1131,7 +1132,7 @@ def verify_end_to_end(out: Path) -> None:
                 ),
                 out / f"w2w_wrap_engine_ghidra_giant_{n}.cpp",
             )[1])(n)
-            for n in range(37, 73)
+            for n in range(37, 83)
         ],
         *[
             RECON_ROOT / "profiles" / f"engine_bulk_cfg_ltcg_{n}" / f"engine_bulk_cfg_ltcg_{n}.cpp"
@@ -1152,7 +1153,20 @@ def verify_end_to_end(out: Path) -> None:
                 ),
                 out / f"w2w_wrap_engine_ghidra_medium_{n}.cpp",
             )[1])(n)
-            for n in range(43)
+            for n in range(50)
+        ],
+        *[
+            (lambda n: (
+                (out / f"w2w_wrap_engine_ghidra_small_{n}.cpp").write_text(
+                    f"#define win2win_reset_stub_ret_buf win2win_reset_stub_ret_buf_gs{n}\n"
+                    f"#define win2win_vtable_ptr_stub win2win_vtable_ptr_stub_gs{n}\n"
+                    f"#define win2win_reset_pe_globals win2win_reset_pe_globals_gs{n}\n"
+                    f'#include "{(RECON_ROOT / "profiles" / f"engine_ghidra_small_{n}" / f"engine_ghidra_small_{n}.cpp").as_posix()}"\n',
+                    encoding="utf-8",
+                ),
+                out / f"w2w_wrap_engine_ghidra_small_{n}.cpp",
+            )[1])(n)
+            for n in range(12)
         ],
         RECON_ROOT / "profiles" / "engine_bulk_cfg_simd_0" / "engine_bulk_cfg_simd_0.cpp",
         RECON_ROOT / "profiles" / "engine_bulk_cfg_simd_1" / "engine_bulk_cfg_simd_1.cpp",
