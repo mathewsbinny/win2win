@@ -1183,7 +1183,9 @@ def _emit_direct_adapter(sym: RecoveredSymbol) -> str:
         "    std::uint32_t arg7 = 0u) {",
     ]
     lines.extend(unused_lines)
+    lines.append("#ifndef WIN2WIN_DIRECT_CALL_NO_TELEMETRY")
     lines.append("    g_direct_calls_executed.fetch_add(1u, std::memory_order_relaxed);")
+    lines.append("#endif")
     if needs_ops and ops_type_name is not None:
         lines.extend(_emit_ops_adapter_setup(ops_type_name, sym.namespace))
 
@@ -1229,7 +1231,9 @@ def _emit_iat_adapter(iat_sym: IatSymbol) -> str:
         "    (void)arg5;",
         "    (void)arg6;",
         "    (void)arg7;",
+        "#ifndef WIN2WIN_DIRECT_CALL_NO_TELEMETRY",
         "    g_iat_bridged_calls_executed.fetch_add(1u, std::memory_order_relaxed);",
+        "#endif",
         "    if (g_fallback_hooks.iat_dispatch != nullptr) {",
         f'        return g_fallback_hooks.iat_dispatch(0x{va_hex}u, "{escaped_sym}", '
         f"static_cast<std::uint32_t>(IatBridgeKind::k{kind_name}), "
@@ -1269,7 +1273,9 @@ def _emit_data_fnptr_adapter(slot: DataFnPtrSlot) -> str:
         "    std::uint32_t arg5 = 0u,",
         "    std::uint32_t arg6 = 0u,",
         "    std::uint32_t arg7 = 0u) {",
+        "#ifndef WIN2WIN_DIRECT_CALL_NO_TELEMETRY",
         "    g_data_fnptr_calls_executed.fetch_add(1u, std::memory_order_relaxed);",
+        "#endif",
     ]
     if slot.is_writable:
         lines.extend(
@@ -1371,6 +1377,24 @@ def _rewrite_cpp_call_sites(
 
     out_parts.append(cpp_text[last_pos:])
     return "".join(out_parts), resolved_vas, iat_bridged_vas, data_fnptr_vas, remaining_vas
+
+
+def rewrite_direct_calls_source(
+    cpp_text: str,
+    adaptable_symbols: dict[int, RecoveredSymbol],
+    iat_map: dict[int, IatSymbol] | None = None,
+    data_fnptr_map: dict[int, DataFnPtrSlot] | None = None,
+) -> tuple[str, list[int], list[int], list[int], list[int]]:
+    """Public source-to-source pass rewriting resolved `ops->invoke_callee`/`ops->call_fn` sites
+    into direct typed C++ adapter calls (`win2win::linked::w2w_direct_*`, `w2w_iat_*`,
+    `w2w_data_fnptr_*`) with zero virtual/function-pointer dispatch indirection.
+    """
+    return _rewrite_cpp_call_sites(
+        cpp_text=cpp_text,
+        adaptable_symbols=adaptable_symbols,
+        iat_map=iat_map,
+        data_fnptr_map=data_fnptr_map,
+    )
 
 
 def _inject_linked_header_include(cpp_text: str, own_header_name: str) -> str:
@@ -1748,6 +1772,8 @@ def link_modules(
     iat_pe: Path | None = None,
     sym_index: dict[int, RecoveredSymbol] | None = None,
     iat_map: dict[int, IatSymbol] | None = None,
+    rewrite_direct_calls: bool = True,
+    use_lto: bool = False,
 ) -> dict[str, object]:
     """Link multiple reconstructed profile directories with direct C++ and IAT bridge calls.
 
@@ -1769,7 +1795,7 @@ def link_modules(
 
     # Pre-scan candidate call-site VAs to resolve initialized `.data`/`.rdata` fnptr slots
     data_fnptr_map: dict[int, DataFnPtrSlot] = {}
-    if iat_pe is not None:
+    if iat_pe is not None and rewrite_direct_calls:
         candidate_vas: set[int] = set()
         for pdir in dirs:
             for cpp in sorted(pdir.glob("*.cpp")):
@@ -1836,12 +1862,20 @@ def link_modules(
             if cpp.name == "fixture_entry.cpp":
                 continue
             orig_text = cpp.read_text(encoding="utf-8", errors="ignore")
-            new_text, resolved_vas, iat_vas, dfp_vas, remaining_vas = _rewrite_cpp_call_sites(
-                orig_text,
-                adaptable_symbols,
-                iat_map=iat_map,
-                data_fnptr_map=data_fnptr_map,
-            )
+            if rewrite_direct_calls:
+                new_text, resolved_vas, iat_vas, dfp_vas, remaining_vas = _rewrite_cpp_call_sites(
+                    orig_text,
+                    adaptable_symbols,
+                    iat_map=iat_map,
+                    data_fnptr_map=data_fnptr_map,
+                )
+            else:
+                sites = find_harness_call_sites(orig_text)
+                new_text = orig_text
+                resolved_vas = []
+                iat_vas = []
+                dfp_vas = []
+                remaining_vas = [site.callee_va for site in sites]
             if resolved_vas or iat_vas or dfp_vas:
                 own_hpp = cpp.with_suffix(".hpp").name
                 new_text = _inject_linked_header_include(new_text, own_hpp)
@@ -1883,6 +1917,8 @@ def link_modules(
 
     # Emit CMakeLists.txt
     cmake_sources = "\n    ".join(rewritten_cpps)
+    msvc_opts = "/W4 /WX /EHsc /GL" if use_lto else "/W4 /WX /EHsc"
+    gcc_opts = "-Wall -Wextra -Werror -flto=thin" if use_lto else "-Wall -Wextra -Werror"
     cmake_text = (
         "cmake_minimum_required(VERSION 3.20)\n"
         "project(win2win_linked_modules LANGUAGES CXX)\n\n"
@@ -1892,9 +1928,9 @@ def link_modules(
         "target_include_directories(win2win_linked_modules PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})\n"
         "target_compile_features(win2win_linked_modules PUBLIC cxx_std_20)\n"
         "if(MSVC)\n"
-        "    target_compile_options(win2win_linked_modules PRIVATE /W4 /WX /EHsc)\n"
+        f"    target_compile_options(win2win_linked_modules PRIVATE {msvc_opts})\n"
         "else()\n"
-        "    target_compile_options(win2win_linked_modules PRIVATE -Wall -Wextra -Werror)\n"
+        f"    target_compile_options(win2win_linked_modules PRIVATE {gcc_opts})\n"
         "endif()\n"
     )
     (out_path / "CMakeLists.txt").write_text(cmake_text, encoding="utf-8", newline="\n")
@@ -1926,6 +1962,8 @@ def link_modules(
         "schema": "win2win.direct-link-manifest.v1",
         "out_dir": str(out_path),
         "modules": [d.name for d in dirs],
+        "rewrite_direct_calls": rewrite_direct_calls,
+        "lto": use_lto,
         "iat_pe": str(iat_pe) if iat_pe is not None else None,
         "indexed_symbols": len(sym_index),
         "adaptable_symbols": len(adaptable_symbols),
@@ -1982,6 +2020,23 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Optional PE32 executable to resolve IAT slots and FF 25 thunks to Win32/CRT bridges.",
     )
     parser.add_argument(
+        "--rewrite-direct-calls",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Rewrite resolved ops->invoke_callee / ops->call_fn sites directly into typed C++ "
+            "direct calls (enabled by default with --link-modules; pass --no-rewrite-direct-calls "
+            "to keep indirect ops-> dispatch, or pass --rewrite-direct-calls with --profiles-dir "
+            "and --out-dir to rewrite all profiles)."
+        ),
+    )
+    parser.add_argument(
+        "--lto",
+        action="store_true",
+        default=False,
+        help="Emit LTO/ThinLTO flags (/GL for MSVC, -flto=thin for Clang/GCC) in generated CMakeLists.txt.",
+    )
+    parser.add_argument(
         "--json-out",
         type=Path,
         help="Optional path to write JSON output.",
@@ -1993,8 +2048,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
-    if not args.audit_links and not args.link_modules:
-        parser.error("Specify either --audit-links or --link-modules.")
+    if not args.audit_links and not args.link_modules and not args.rewrite_direct_calls:
+        parser.error("Specify --audit-links, --link-modules, or --rewrite-direct-calls.")
 
     if args.audit_links:
         dirs = (
@@ -2015,13 +2070,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if not args.out_dir:
-        parser.error("--out-dir is required when using --link-modules.")
+        parser.error("--out-dir is required when using --link-modules or --rewrite-direct-calls.")
 
-    dirs = _resolve_module_dirs(args.link_modules, args.profiles_dir)
+    if args.link_modules:
+        dirs = _resolve_module_dirs(args.link_modules, args.profiles_dir)
+    else:
+        root = Path(args.profiles_dir).resolve()
+        dirs = sorted(
+            p for p in root.iterdir()
+            if p.is_dir() and (any(p.glob("*.hpp")) or any(p.glob("*.cpp")))
+        )
+        if not dirs:
+            parser.error(f"No profile directories found under {args.profiles_dir}.")
+
+    rewrite_flag = True if args.rewrite_direct_calls is None else bool(args.rewrite_direct_calls)
     manifest = link_modules(
         module_dirs=dirs,
         out_dir=args.out_dir,
         iat_pe=args.iat_pe,
+        rewrite_direct_calls=rewrite_flag,
+        use_lto=bool(args.lto),
     )
     payload = json.dumps(manifest, indent=2)
     if args.json_out:

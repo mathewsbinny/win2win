@@ -1432,6 +1432,240 @@ class TestBulkCfgRecovery(unittest.TestCase):
             )
             self.assertEqual(w4_proc.returncode, 0, f"MSVC /W4 /WX failed:\n{w4_proc.stdout}\n{w4_proc.stderr}")
 
+    def test_wave49c_simd_intrinsics_and_x87_precision_guard(self) -> None:
+        """Verify portable <xmmintrin.h>/<emmintrin.h> SIMD intrinsic lifting + x87 precision guard end-to-end."""
+        image_base = 0x00400000
+        text_rva = 0x1000
+        rdata_rva = 0x2000
+        text_size = 0x1000
+        rdata_size = 0x1000
+        text_va = image_base + text_rva
+        rdata_va = image_base + rdata_rva
+        text = bytearray(b"\xCC" * text_size)
+        rdata = bytearray(rdata_size)
+
+        # .rdata constants:
+        # [0x00..0x0F]: 4 floats (1.0, 4.0, 9.0, 16.0)
+        # [0x10..0x1F]: 4 floats (2.0, 2.0, 3.0, 4.0)
+        # [0x20..0x2F]: 4 uint32 (10, 20, 30, 40)
+        # [0x30..0x3F]: 4 uint32 (1, 2, 3, 4)
+        # [0x40..0x4F]: 2 doubles (1.5, 2.5)
+        # [0x50..0x53]: 1 float (3.25)
+        struct.pack_into("<ffff", rdata, 0x00, 1.0, 4.0, 9.0, 16.0)
+        struct.pack_into("<ffff", rdata, 0x10, 2.0, 2.0, 3.0, 4.0)
+        struct.pack_into("<IIII", rdata, 0x20, 10, 20, 30, 40)
+        struct.pack_into("<IIII", rdata, 0x30, 1, 2, 3, 4)
+        struct.pack_into("<dd", rdata, 0x40, 1.5, 2.5)
+        struct.pack_into("<f", rdata, 0x50, 3.25)
+
+        # Function 1: packed SSE float32 vector math (no x87)
+        simd_f32_va = text_va + 0x100
+        f1 = bytearray()
+        f1 += b"\x0f\x10\x05" + struct.pack("<I", rdata_va + 0x00)  # movups xmm0, [rdata+0x00]
+        f1 += b"\x0f\x10\x0d" + struct.pack("<I", rdata_va + 0x10)  # movups xmm1, [rdata+0x10]
+        f1 += b"\x0f\x58\xc1"  # addps xmm0, xmm1
+        f1 += b"\x0f\x59\xc1"  # mulps xmm0, xmm1
+        f1 += b"\x0f\x5d\xc1"  # minps xmm0, xmm1
+        f1 += b"\x0f\x5f\xc1"  # maxps xmm0, xmm1
+        f1 += b"\x0f\x51\xc0"  # sqrtps xmm0, xmm0
+        f1 += b"\x0f\x53\xd1"  # rcpps xmm2, xmm1
+        f1 += b"\x0f\x52\xd9"  # rsqrtps xmm3, xmm1
+        f1 += b"\x0f\x58\xc2"  # addps xmm0, xmm2
+        f1 += b"\x0f\x58\xc3"  # addps xmm0, xmm3
+        f1 += b"\x0f\xc6\xc1\x4e"  # shufps xmm0, xmm1, 0x4e
+        f1 += b"\x0f\x14\xc1"  # unpcklps xmm0, xmm1
+        f1 += b"\x0f\xc2\xd2\x00"  # cmpeqps xmm2, xmm2
+        f1 += b"\x0f\x54\xc2"  # andps xmm0, xmm2
+        f1 += b"\x66\x0f\x7e\xc0"  # movd eax, xmm0
+        f1 += b"\xc3"  # ret
+        text[0x100 : 0x100 + len(f1)] = f1
+
+        # Function 2: packed SSE2 int32 + float64 math (no x87)
+        simd_i32_pd_va = text_va + 0x200
+        f2 = bytearray()
+        f2 += b"\xf3\x0f\x6f\x05" + struct.pack("<I", rdata_va + 0x20)  # movdqu xmm0, [rdata+0x20]
+        f2 += b"\xf3\x0f\x6f\x0d" + struct.pack("<I", rdata_va + 0x30)  # movdqu xmm1, [rdata+0x30]
+        f2 += b"\x66\x0f\xfe\xc1"  # paddd xmm0, xmm1
+        f2 += b"\x66\x0f\x76\xd2"  # pcmpeqd xmm2, xmm2
+        f2 += b"\x66\x0f\xef\xc2"  # pxor xmm0, xmm2
+        f2 += b"\x66\x0f\x70\xc0\x1b"  # pshufd xmm0, xmm0, 0x1b
+        f2 += b"\x66\x0f\x72\xf0\x01"  # pslld xmm0, 1
+        f2 += b"\x66\x0f\x10\x1d" + struct.pack("<I", rdata_va + 0x40)  # movupd xmm3, [rdata+0x40]
+        f2 += b"\x66\x0f\x58\xdb"  # addpd xmm3, xmm3
+        f2 += b"\x66\x0f\x59\xdb"  # mulpd xmm3, xmm3
+        f2 += b"\x66\x0f\x7e\xda"  # movd edx, xmm3
+        f2 += b"\x66\x0f\x7e\xc0"  # movd eax, xmm0
+        f2 += b"\x33\xc2"  # xor eax, edx
+        f2 += b"\xc3"  # ret
+        text[0x200 : 0x200 + len(f2)] = f2
+
+        # Function 3: x87 FPU function (must receive uses_x87_precision=true + #pragma float_control)
+        x87_va = text_va + 0x300
+        f3 = bytearray()
+        f3 += b"\xd9\x05" + struct.pack("<I", rdata_va + 0x50)  # fld dword ptr [rdata+0x50]
+        f3 += b"\xd9\xe8"  # fld1
+        f3 += b"\xde\xc1"  # faddp st(1), st(0)
+        f3 += b"\xd9\x19"  # fstp dword ptr [ecx]
+        f3 += b"\x8b\x01"  # mov eax, [ecx]
+        f3 += b"\xc3"  # ret
+        text[0x300 : 0x300 + len(f3)] = f3
+
+        # Entry dispatcher calling all 3 functions
+        disp = bytearray()
+        for target in (simd_f32_va, simd_i32_pd_va, x87_va):
+            disp += b"\xe8" + _rel32(text_va + 0x20 + len(disp), target)
+        disp += b"\xc3"
+        text[0x20 : 0x20 + len(disp)] = disp
+
+        dos_hdr = bytearray(0x80)
+        dos_hdr[0:2] = b"MZ"
+        struct.pack_into("<I", dos_hdr, 0x3C, 0x80)
+        pe_sig = b"PE\x00\x00"
+        coff = struct.pack("<HHIIIHH", 0x014C, 2, 0, 0, 0, 0xE0, 0x0102)
+        opt = bytearray(0xE0)
+        struct.pack_into("<H", opt, 0, 0x010B)
+        struct.pack_into("<I", opt, 16, text_rva + 0x20)
+        struct.pack_into("<I", opt, 28, image_base)
+        struct.pack_into("<I", opt, 32, 0x1000)
+        struct.pack_into("<I", opt, 36, 0x200)
+        struct.pack_into("<HH", opt, 40, 5, 1)
+        struct.pack_into("<HH", opt, 48, 5, 1)
+        struct.pack_into("<I", opt, 56, 0x3000)
+        struct.pack_into("<I", opt, 60, 0x200)
+        struct.pack_into("<H", opt, 68, 3)
+        struct.pack_into("<I", opt, 92, 16)
+        sec_text = struct.pack("<8sIIIIIIHHI", b".text\x00\x00\x00", text_size, text_rva, text_size, 0x200, 0, 0, 0, 0, 0x60000020)
+        sec_rdata = struct.pack("<8sIIIIIIHHI", b".rdata\x00\x00", rdata_size, rdata_rva, rdata_size, 0x200 + text_size, 0, 0, 0, 0, 0x40000040)
+        headers = (bytes(dos_hdr) + pe_sig + coff + bytes(opt) + sec_text + sec_rdata).ljust(0x200, b"\x00")
+        pe_bytes = headers + bytes(text) + bytes(rdata)
+
+        with tempfile.TemporaryDirectory(prefix="w2w_cfg_w49c_") as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synthetic_w49c_simd.exe"
+            pe_path.write_bytes(pe_bytes)
+            prof_dir = tmp_path / "synth_simd_profile"
+            emit_res = bulk_cfg_recovery.emit_cfg_profile(
+                pe_path,
+                "synth_simd_profile",
+                prof_dir,
+                scan_mode="calls",
+                limit=10,
+                emit_simd_intrinsics=True,
+            )
+            emitted_vas = {int(v, 16) for v in emit_res["vas"]}
+            self.assertIn(simd_f32_va, emitted_vas)
+            self.assertIn(simd_i32_pd_va, emitted_vas)
+            self.assertIn(x87_va, emitted_vas)
+            self.assertEqual(emit_res["packed_sse_functions"], 2)
+            self.assertEqual(emit_res["x87_precision_guard_count"], 1)
+
+            # 1. Verify portable <xmmintrin.h>/<emmintrin.h> SIMD intrinsics & x87 pragma in emitted .cpp
+            cpp_text = (prof_dir / "synth_simd_profile.cpp").read_text(encoding="utf-8")
+            self.assertIn("#include <xmmintrin.h>", cpp_text)
+            self.assertIn("#include <emmintrin.h>", cpp_text)
+            for intr in (
+                "_mm_add_ps",
+                "_mm_mul_ps",
+                "_mm_min_ps",
+                "_mm_max_ps",
+                "_mm_sqrt_ps",
+                "_mm_shuffle_ps",
+                "_mm_unpacklo_ps",
+                "_mm_cmpeq_ps",
+                "_mm_and_ps",
+                "_mm_add_epi32",
+                "_mm_cmpeq_epi32",
+                "_mm_xor_si128",
+                "_mm_shuffle_epi32",
+                "_mm_slli_epi32",
+                "_mm_add_pd",
+                "_mm_mul_pd",
+            ):
+                self.assertIn(intr, cpp_text, f"Missing expected SIMD intrinsic {intr}")
+            self.assertIn("// win2win: uses_x87_precision=true", cpp_text)
+            self.assertIn("#pragma float_control(precise, on, push)", cpp_text)
+            self.assertEqual(cpp_text.count("#pragma float_control(precise, on, push)"), 1)
+
+            # 2. Verify profile.json metadata (uses_x87_precision: true/false)
+            prof_json = json.loads((prof_dir / "profile.json").read_text(encoding="utf-8"))
+            self.assertTrue(prof_json.get("simd_intrinsics"))
+            self.assertEqual(prof_json.get("x87_precision_guard_count"), 1)
+            by_start = {int(v["start"], 16): v for v in prof_json["regions"].values()}
+            self.assertFalse(by_start[simd_f32_va]["uses_x87_precision"])
+            self.assertFalse(by_start[simd_i32_pd_va]["uses_x87_precision"])
+            self.assertTrue(by_start[x87_va]["uses_x87_precision"])
+
+            # 3. Gate: run_profile.py --launches 3 (pre-raise bit-exact parity!)
+            env = verify_profiles_parallel.capture_vcvars32_env()
+            proc_pre = subprocess.run(
+                [
+                    sys.executable, "-B", str(SRC_RECON_DIR / "run_profile.py"),
+                    "--profile", str(prof_dir / "profile.json"),
+                    "--image", str(pe_path),
+                    "--out", str(tmp_path / "run_pre"),
+                    "--launches", "3",
+                ],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertEqual(proc_pre.returncode, 0, f"run_profile (pre-raise) failed:\n{proc_pre.stdout}\n{proc_pre.stderr}")
+
+            # 4. Gate: raise_cfg_to_typed_cpp.py + post-raise run_profile.py --launches 3
+            raise_proc = subprocess.run(
+                [sys.executable, "-B", str(SRC_RECON_DIR / "raise_cfg_to_typed_cpp.py"), "--profile-dir", str(prof_dir), "--in-place"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(raise_proc.returncode, 0, f"raise_cfg_to_typed_cpp failed:\n{raise_proc.stdout}\n{raise_proc.stderr}")
+
+            proc_post = subprocess.run(
+                [
+                    sys.executable, "-B", str(SRC_RECON_DIR / "run_profile.py"),
+                    "--profile", str(prof_dir / "profile.json"),
+                    "--image", str(pe_path),
+                    "--out", str(tmp_path / "run_post"),
+                    "--launches", "3",
+                ],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertEqual(proc_post.returncode, 0, f"run_profile (post-raise) failed:\n{proc_post.stdout}\n{proc_post.stderr}")
+
+            # 5. Gate: classify_widths -> 0 unknown
+            width_report = classify_widths.classify_files([prof_dir / "synth_simd_profile.hpp"])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+
+            # 6. Gate: widen_x64 --check-only -> 0 violations + x64 syntax pass
+            import widen_x64
+            manifest_path = tmp_path / "widen_manifest.json"
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "schema": "win2win.x64-widening-manifest.v1",
+                        "module": "synth_simd_profile",
+                        "sources": [
+                            str(prof_dir / "synth_simd_profile.hpp"),
+                            str(prof_dir / "synth_simd_profile.cpp"),
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            widen_rep = widen_x64.run_widening(manifest_path, tmp_path / "widen_out", check_only=True)
+            self.assertEqual(len(widen_rep["rejected_violations"]), 0, json.dumps(widen_rep, indent=2))
+            self.assertTrue(widen_rep.get("x64_syntax_check_passed", False), json.dumps(widen_rep, indent=2))
+
+            # 7. Gate: MSVC x86 /W4 /WX -> 0 warnings
+            cl_exe = shutil.which("cl.exe", path=env.get("PATH") or env.get("Path"))
+            self.assertIsNotNone(cl_exe)
+            w4_proc = subprocess.run(
+                [
+                    cl_exe, "/nologo", "/c", "/W4", "/WX", "/O2", "/EHsc", "/std:c++20",
+                    str(prof_dir / "synth_simd_profile.cpp"),
+                    str(prof_dir / "fixture_entry.cpp"),
+                ],
+                cwd=str(tmp_path), capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertEqual(w4_proc.returncode, 0, f"MSVC x86 /W4 /WX failed:\n{w4_proc.stdout}\n{w4_proc.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

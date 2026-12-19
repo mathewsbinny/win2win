@@ -263,16 +263,31 @@ SUPPORTED_MNEMONICS: frozenset[str] = frozenset(
         # SSE / SSE2 scalar & packed
         "movss", "addss", "subss", "mulss", "divss", "sqrtss", "minss", "maxss",
         "rcpss", "rsqrtss", "comiss", "ucomiss", "cmpss",
+        "cmpeqss", "cmpltss", "cmpless", "cmpunordss", "cmpneqss", "cmpnltss", "cmpnless", "cmpordss",
         "cvtsi2ss", "cvttss2si", "cvtss2si", "cvtss2sd", "cvtsd2ss",
         "addsd", "subsd", "mulsd", "divsd", "sqrtsd", "minsd", "maxsd",
-        "comisd", "ucomisd", "cmpsd", "cvtsi2sd", "cvttsd2si", "cvtsd2si",
+        "comisd", "ucomisd", "cmpsd",
+        "cmpeqsd", "cmpltsd", "cmplesd", "cmpunordsd", "cmpneqsd", "cmpnltsd", "cmpnlesd", "cmpordsd",
+        "cvtsi2sd", "cvttsd2si", "cvtsd2si",
         "movaps", "movups", "movapd", "movupd", "movdqa", "movdqu",
         "movd", "movq", "movlps", "movhps", "movlpd", "movhpd",
         "xorps", "xorpd", "pxor", "andps", "andpd", "pand",
         "andnps", "andnpd", "pandn", "orps", "orpd", "por",
-        "addps", "subps", "mulps", "divps", "minps", "maxps", "sqrtps",
-        "shufps", "pshufd", "unpcklps", "unpckhps", "movlhps", "movhlps",
-        "cvtps2pd", "cvtpd2ps", "cvtdq2ps", "cvttps2dq", "movmskps",
+        "addps", "subps", "mulps", "divps", "minps", "maxps", "sqrtps", "rcpps", "rsqrtps",
+        "cmpps", "cmpeqps", "cmpltps", "cmpleps", "cmpunordps", "cmpneqps", "cmpnltps", "cmpnleps", "cmpordps",
+        "shufps", "pshufd", "pshufhw", "pshuflw", "unpcklps", "unpckhps", "movlhps", "movhlps",
+        "addpd", "subpd", "mulpd", "divpd", "minpd", "maxpd", "sqrtpd",
+        "cmppd", "cmpeqpd", "cmpltpd", "cmplepd", "cmpunordpd", "cmpneqpd", "cmpnltpd", "cmpnlepd", "cmpordpd",
+        "shufpd", "unpcklpd", "unpckhpd", "movmskpd",
+        "paddd", "psubd", "paddw", "psubw", "paddb", "psubb", "paddq", "psubq",
+        "pcmpeqd", "pcmpeqw", "pcmpeqb", "pcmpgtd", "pcmpgtw", "pcmpgtb",
+        "pslld", "psrld", "psrad", "psllw", "psrlw", "psraw", "psllq", "psrlq", "pslldq", "psrldq",
+        "punpckldq", "punpckhdq", "punpcklqdq", "punpckhqdq",
+        "punpcklwd", "punpckhwd", "punpcklbw", "punpckhbw",
+        "packssdw", "packuswb", "packsswb",
+        "pmullw", "pmulhw", "pmuludq", "pmaddwd", "pmovmskb",
+        "cvtps2pd", "cvtpd2ps", "cvtdq2ps", "cvttps2dq", "cvtps2dq",
+        "cvtdq2pd", "cvtpd2dq", "cvttpd2dq", "movmskps",
         # x87 FPU
         "fld", "fst", "fstp", "fild", "fist", "fistp", "fisttp",
         "fldz", "fld1", "fldpi", "fchs", "fabs", "fsqrt", "fxch",
@@ -281,6 +296,28 @@ SUPPORTED_MNEMONICS: frozenset[str] = frozenset(
         "fcom", "fcomp", "fcompp", "fucom", "fucomp", "fucompp",
         "fcomi", "fcomip", "fucomi", "fucomip",
         "fnstsw", "fstsw", "fnstcw", "fstcw", "fldcw", "fclex", "fnclex",
+    }
+)
+
+
+PACKED_SSE_MNEMONICS: frozenset[str] = frozenset(
+    {
+        "addps", "subps", "mulps", "divps", "minps", "maxps", "sqrtps", "rcpps", "rsqrtps",
+        "cmpps", "cmpeqps", "cmpltps", "cmpleps", "cmpunordps", "cmpneqps", "cmpnltps", "cmpnleps", "cmpordps",
+        "shufps", "pshufd", "pshufhw", "pshuflw", "unpcklps", "unpckhps", "movlhps", "movhlps", "movmskps",
+        "addpd", "subpd", "mulpd", "divpd", "minpd", "maxpd", "sqrtpd",
+        "cmppd", "cmpeqpd", "cmpltpd", "cmplepd", "cmpunordpd", "cmpneqpd", "cmpnltpd", "cmpnlepd", "cmpordpd",
+        "shufpd", "unpcklpd", "unpckhpd", "movmskpd",
+        "paddd", "psubd", "paddw", "psubw", "paddb", "psubb", "paddq", "psubq",
+        "pcmpeqd", "pcmpeqw", "pcmpeqb", "pcmpgtd", "pcmpgtw", "pcmpgtb",
+        "pslld", "psrld", "psrad", "psllw", "psrlw", "psraw", "psllq", "psrlq", "pslldq", "psrldq",
+        "punpckldq", "punpckhdq", "punpcklqdq", "punpckhqdq",
+        "punpcklwd", "punpckhwd", "punpcklbw", "punpckhbw",
+        "packssdw", "packuswb", "packsswb",
+        "pmullw", "pmulhw", "pmuludq", "pmaddwd", "pmovmskb",
+        "pxor", "pand", "por", "pandn",
+        "cvtps2pd", "cvtpd2ps", "cvtdq2ps", "cvttps2dq", "cvtps2dq",
+        "cvtdq2pd", "cvtpd2dq", "cvttpd2dq",
     }
 )
 
@@ -361,6 +398,8 @@ class CFGFunction:
     has_loops: bool = False
     has_switches: bool = False
     has_sse: bool = False
+    has_packed_sse: bool = False
+    packed_sse_ops: set[str] = field(default_factory=set)
     has_x87: bool = False
     has_local_frame: bool = False
     has_seh: bool = False
@@ -921,6 +960,9 @@ def build_cfg_function(
             # Track feature flags
             if any(op["type"] == X86_OP_REG and op["reg"] in XMM_MAP for op in di.operands):
                 func.has_sse = True
+            if mn in PACKED_SSE_MNEMONICS:
+                func.has_packed_sse = True
+                func.packed_sse_ops.add(mn)
             if mn.startswith("f") and mn != "fnop":
                 func.has_x87 = True
 
@@ -1151,7 +1193,10 @@ def build_cfg_function(
                         elif view.is_rdata(addr):
                             func.rdata_reads.add(addr)
                         elif view.is_writable(addr):
-                            func.global_vas.add(addr)
+                            span_bytes = max(4, int(op.get("size", 4) or 4))
+                            for off_b in range(0, span_bytes, 4):
+                                if view.is_writable(addr + off_b):
+                                    func.global_vas.add(addr + off_b)
                         else:
                             func.reject_reason = f"unknown_abs_mem:{addr:#x}"
                             return func
@@ -1161,7 +1206,10 @@ def build_cfg_function(
                         if view.is_rdata(addr):
                             func.rdata_reads.add(addr)
                         elif view.is_writable(addr):
-                            func.global_vas.add(addr)
+                            span_bytes = max(4, int(op.get("size", 4) or 4))
+                            for off_b in range(0, span_bytes, 4):
+                                if view.is_writable(addr + off_b):
+                                    func.global_vas.add(addr + off_b)
 
     # Compute exact CFG-wide backward liveness (live-in at entry_va) over GPRs & XMMs
     entry_live_in = _compute_entry_live_in(func)
@@ -1249,8 +1297,10 @@ _XMM_PURE_DST_MNEMONICS: frozenset[str] = frozenset(
         "movss", "movsd", "movaps", "movups", "movapd", "movupd",
         "movdqa", "movdqu", "movd", "movq",
         "cvtsi2ss", "cvtsi2sd", "cvtss2sd", "cvtsd2ss",
-        "cvtps2pd", "cvtpd2ps", "cvtdq2ps", "cvttps2dq",
-        "pshufd", "sqrtss", "sqrtsd", "sqrtps", "rcpss", "rsqrtss",
+        "cvtps2pd", "cvtpd2ps", "cvtdq2ps", "cvttps2dq", "cvtps2dq",
+        "cvtdq2pd", "cvtpd2dq", "cvttpd2dq",
+        "pshufd", "pshufhw", "pshuflw",
+        "sqrtss", "sqrtsd", "sqrtps", "sqrtpd", "rcpss", "rsqrtss", "rcpps", "rsqrtps",
     }
 )
 
@@ -1269,8 +1319,8 @@ def _insn_gpr_rw(di: DecodedInsn) -> tuple[set[str], set[str]]:
                 writes.add(REG32_MAP[o0["reg"]])
                 return reads, writes
 
-    # Special case: xorps/xorpd/pxor xmm, xmm -> pure write (zero idiom)
-    if mn in ("xorps", "xorpd", "pxor") and len(di.operands) == 2:
+    # Special case: xorps/xorpd/pxor/pcmpeqd/pcmpeqw/pcmpeqb xmm, xmm -> pure write (zero/ones idiom)
+    if mn in ("xorps", "xorpd", "pxor", "pcmpeqd", "pcmpeqw", "pcmpeqb") and len(di.operands) == 2:
         o0, o1 = di.operands
         if (
             o0["type"] == X86_OP_REG
@@ -1298,7 +1348,7 @@ def _insn_gpr_rw(di: DecodedInsn) -> tuple[set[str], set[str]]:
             else:
                 reads.add(xname)
 
-    if mn in ("mov", "movzx", "movsx", "lea", "cvttss2si", "cvtss2si", "cvttsd2si", "cvtsd2si", "movmskps", "bsf", "bsr"):
+    if mn in ("mov", "movzx", "movsx", "lea", "cvttss2si", "cvtss2si", "cvttsd2si", "cvtsd2si", "movmskps", "movmskpd", "pmovmskb", "bsf", "bsr"):
         if len(di.operands) == 2:
             dst, src = di.operands
             if src["type"] == X86_OP_REG:
@@ -1568,6 +1618,45 @@ struct CfgCpuState {{
     x.u32[1] = static_cast<std::uint32_t>(u >> 32);
 }}
 
+[[maybe_unused]] inline __m128i xmm_load_si128(const XmmVal& x) {{
+    return _mm_set_epi32(
+        static_cast<int>(x.u32[3]),
+        static_cast<int>(x.u32[2]),
+        static_cast<int>(x.u32[1]),
+        static_cast<int>(x.u32[0]));
+}}
+
+[[maybe_unused]] inline void xmm_store_si128(XmmVal& x, __m128i v) {{
+    x.u32[0] = static_cast<std::uint32_t>(_mm_cvtsi128_si32(v));
+    x.u32[1] = static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_srli_si128(v, 4)));
+    x.u32[2] = static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_srli_si128(v, 8)));
+    x.u32[3] = static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_srli_si128(v, 12)));
+}}
+
+[[maybe_unused]] inline __m128 xmm_load_ps(const XmmVal& x) {{
+    return _mm_castsi128_ps(xmm_load_si128(x));
+}}
+
+[[maybe_unused]] inline void xmm_store_ps(XmmVal& x, __m128 v) {{
+    xmm_store_si128(x, _mm_castps_si128(v));
+}}
+
+[[maybe_unused]] inline __m128d xmm_load_pd(const XmmVal& x) {{
+    return _mm_castsi128_pd(xmm_load_si128(x));
+}}
+
+[[maybe_unused]] inline void xmm_store_pd(XmmVal& x, __m128d v) {{
+    xmm_store_si128(x, _mm_castpd_si128(v));
+}}
+
+[[maybe_unused]] inline __m128 xmm_rcp_ps(__m128 v) {{
+    return _mm_div_ps(_mm_set1_ps(1.0f), v);
+}}
+
+[[maybe_unused]] inline __m128 xmm_rsqrt_ps(__m128 v) {{
+    return _mm_div_ps(_mm_set1_ps(1.0f), _mm_sqrt_ps(v));
+}}
+
 [[maybe_unused]] inline std::uint8_t mem_r8(CfgCpuState& st, const {ops_type}* ops, std::uint32_t addr) {{
     (void)st;
     return ops->read_u8(addr);
@@ -1607,6 +1696,36 @@ struct CfgCpuState {{
 [[maybe_unused]] inline void mem_w64(CfgCpuState& st, const {ops_type}* ops, std::uint32_t addr, std::uint64_t val) {{
     mem_w32(st, ops, addr, static_cast<std::uint32_t>(val & 0xFFFFFFFFu));
     mem_w32(st, ops, addr + 4u, static_cast<std::uint32_t>(val >> 32));
+}}
+
+[[maybe_unused]] inline __m128i mem_r128_si128(CfgCpuState& st, const {ops_type}* ops, std::uint32_t addr) {{
+    std::uint32_t w0 = mem_r32(st, ops, addr);
+    std::uint32_t w1 = mem_r32(st, ops, addr + 4u);
+    std::uint32_t w2 = mem_r32(st, ops, addr + 8u);
+    std::uint32_t w3 = mem_r32(st, ops, addr + 12u);
+    return _mm_set_epi32(
+        static_cast<int>(w3),
+        static_cast<int>(w2),
+        static_cast<int>(w1),
+        static_cast<int>(w0));
+}}
+
+[[maybe_unused]] inline __m128 mem_r128_ps(CfgCpuState& st, const {ops_type}* ops, std::uint32_t addr) {{
+    return _mm_castsi128_ps(mem_r128_si128(st, ops, addr));
+}}
+
+[[maybe_unused]] inline __m128d mem_r128_pd(CfgCpuState& st, const {ops_type}* ops, std::uint32_t addr) {{
+    return _mm_castsi128_pd(mem_r128_si128(st, ops, addr));
+}}
+
+[[maybe_unused]] inline __m128i mem_r64_si128(CfgCpuState& st, const {ops_type}* ops, std::uint32_t addr) {{
+    std::uint32_t w0 = mem_r32(st, ops, addr);
+    std::uint32_t w1 = mem_r32(st, ops, addr + 4u);
+    return _mm_set_epi32(0, 0, static_cast<int>(w1), static_cast<int>(w0));
+}}
+
+[[maybe_unused]] inline __m128 mem_r64_ps(CfgCpuState& st, const {ops_type}* ops, std::uint32_t addr) {{
+    return _mm_castsi128_ps(mem_r64_si128(st, ops, addr));
 }}
 
 [[maybe_unused]] inline void push32(CfgCpuState& st, const {ops_type}* ops, std::uint32_t val) {{
@@ -1868,6 +1987,7 @@ def _lift_single_insn(
     ind: str,
     *,
     self_impl_name: str | None = None,
+    emit_simd_intrinsics: bool = True,
 ) -> None:
     mn = di.mnemonic
     ops = di.operands
@@ -2355,8 +2475,40 @@ def _lift_single_insn(
             lines.append(f"{ind}{{ std::uint32_t a_ = {_emit_mem_addr(ops[0])}; mem_w32(st, ops, a_, st.xmm[{s}].u32[0]); mem_w32(st, ops, a_ + 4u, st.xmm[{s}].u32[1]); }}")
         return
 
+    def _src_ps(op: dict[str, Any]) -> str:
+        if op["type"] == X86_OP_REG and op["reg"] in XMM_MAP:
+            return f"xmm_load_ps(st.xmm[{XMM_MAP[op['reg']]}])"
+        return f"mem_r128_ps(st, ops, {_emit_mem_addr(op)})"
+
+    def _src_pd(op: dict[str, Any]) -> str:
+        if op["type"] == X86_OP_REG and op["reg"] in XMM_MAP:
+            return f"xmm_load_pd(st.xmm[{XMM_MAP[op['reg']]}])"
+        return f"mem_r128_pd(st, ops, {_emit_mem_addr(op)})"
+
+    def _src_si128(op: dict[str, Any]) -> str:
+        if op["type"] == X86_OP_REG and op["reg"] in XMM_MAP:
+            return f"xmm_load_si128(st.xmm[{XMM_MAP[op['reg']]}])"
+        return f"mem_r128_si128(st, ops, {_emit_mem_addr(op)})"
+
     if mn in ("xorps", "xorpd", "pxor", "andps", "andpd", "pand", "orps", "orpd", "por", "andnps", "andnpd", "pandn"):
         d = XMM_MAP[ops[0]["reg"]]
+        is_self_zero = (
+            mn in ("xorps", "xorpd")
+            and ops[1]["type"] == X86_OP_REG
+            and ops[1]["reg"] in XMM_MAP
+            and XMM_MAP[ops[1]["reg"]] == d
+        )
+        if emit_simd_intrinsics and not (is_self_zero and not func.has_packed_sse):
+            if mn in ("xorps", "andps", "orps", "andnps"):
+                intr = {"xorps": "_mm_xor_ps", "andps": "_mm_and_ps", "orps": "_mm_or_ps", "andnps": "_mm_andnot_ps"}[mn]
+                lines.append(f"{ind}xmm_store_ps(st.xmm[{d}], {intr}(xmm_load_ps(st.xmm[{d}]), {_src_ps(ops[1])}));")
+            elif mn in ("xorpd", "andpd", "orpd", "andnpd"):
+                intr = {"xorpd": "_mm_xor_pd", "andpd": "_mm_and_pd", "orpd": "_mm_or_pd", "andnpd": "_mm_andnot_pd"}[mn]
+                lines.append(f"{ind}xmm_store_pd(st.xmm[{d}], {intr}(xmm_load_pd(st.xmm[{d}]), {_src_pd(ops[1])}));")
+            else:
+                intr = {"pxor": "_mm_xor_si128", "pand": "_mm_and_si128", "por": "_mm_or_si128", "pandn": "_mm_andnot_si128"}[mn]
+                lines.append(f"{ind}xmm_store_si128(st.xmm[{d}], {intr}(xmm_load_si128(st.xmm[{d}]), {_src_si128(ops[1])}));")
+            return
         if ops[1]["type"] == X86_OP_REG and ops[1]["reg"] in XMM_MAP:
             s = XMM_MAP[ops[1]["reg"]]
             src_i = f"st.xmm[{s}].u32[i_]"
@@ -2373,8 +2525,26 @@ def _lift_single_insn(
         lines.append(f"{ind}for (std::uint32_t i_ = 0u; i_ < 4u; ++i_) st.xmm[{d}].u32[i_] = {expr};")
         return
 
-    if mn in ("addps", "subps", "mulps", "divps", "minps", "maxps", "sqrtps"):
+    if mn in ("addps", "subps", "mulps", "divps", "minps", "maxps", "sqrtps", "rcpps", "rsqrtps"):
         d = XMM_MAP[ops[0]["reg"]]
+        if emit_simd_intrinsics:
+            if mn == "sqrtps":
+                lines.append(f"{ind}xmm_store_ps(st.xmm[{d}], _mm_sqrt_ps({_src_ps(ops[1])}));")
+            elif mn == "rcpps":
+                lines.append(f"{ind}xmm_store_ps(st.xmm[{d}], xmm_rcp_ps({_src_ps(ops[1])}));")
+            elif mn == "rsqrtps":
+                lines.append(f"{ind}xmm_store_ps(st.xmm[{d}], xmm_rsqrt_ps({_src_ps(ops[1])}));")
+            else:
+                intr = {
+                    "addps": "_mm_add_ps",
+                    "subps": "_mm_sub_ps",
+                    "mulps": "_mm_mul_ps",
+                    "divps": "_mm_div_ps",
+                    "minps": "_mm_min_ps",
+                    "maxps": "_mm_max_ps",
+                }[mn]
+                lines.append(f"{ind}xmm_store_ps(st.xmm[{d}], {intr}(xmm_load_ps(st.xmm[{d}]), {_src_ps(ops[1])}));")
+            return
         if ops[1]["type"] == X86_OP_REG and ops[1]["reg"] in XMM_MAP:
             s = XMM_MAP[ops[1]["reg"]]
             b_i = f"u32_to_f32(st.xmm[{s}].u32[i_])"
@@ -2382,6 +2552,10 @@ def _lift_single_insn(
             b_i = f"u32_to_f32(mem_r32(st, ops, ({_emit_mem_addr(ops[1])}) + i_ * 4u))"
         if mn == "sqrtps":
             lines.append(f"{ind}for (std::uint32_t i_ = 0u; i_ < 4u; ++i_) st.xmm[{d}].u32[i_] = f32_to_u32(hw_sqrtf({b_i}));")
+        elif mn == "rcpps":
+            lines.append(f"{ind}for (std::uint32_t i_ = 0u; i_ < 4u; ++i_) st.xmm[{d}].u32[i_] = f32_to_u32(1.0f / {b_i});")
+        elif mn == "rsqrtps":
+            lines.append(f"{ind}for (std::uint32_t i_ = 0u; i_ < 4u; ++i_) st.xmm[{d}].u32[i_] = f32_to_u32(1.0f / hw_sqrtf({b_i}));")
         elif mn in ("minps", "maxps"):
             cop = "<" if mn == "minps" else ">"
             lines.append(f"{ind}for (std::uint32_t i_ = 0u; i_ < 4u; ++i_) {{ float a_ = u32_to_f32(st.xmm[{d}].u32[i_]); float b_ = {b_i}; st.xmm[{d}].u32[i_] = f32_to_u32((a_ {cop} b_) ? a_ : b_); }}")
@@ -2390,9 +2564,116 @@ def _lift_single_insn(
             lines.append(f"{ind}for (std::uint32_t i_ = 0u; i_ < 4u; ++i_) st.xmm[{d}].u32[i_] = f32_to_u32(u32_to_f32(st.xmm[{d}].u32[i_]) {cop} {b_i});")
         return
 
+    _CMP_PS_MAP = {
+        "cmpeqps": "_mm_cmpeq_ps",
+        "cmpltps": "_mm_cmplt_ps",
+        "cmpleps": "_mm_cmple_ps",
+        "cmpunordps": "_mm_cmpunord_ps",
+        "cmpneqps": "_mm_cmpneq_ps",
+        "cmpnltps": "_mm_cmpnlt_ps",
+        "cmpnleps": "_mm_cmpnle_ps",
+        "cmpordps": "_mm_cmpord_ps",
+    }
+    _CMP_SS_MAP = {
+        "cmpeqss": "_mm_cmpeq_ss",
+        "cmpltss": "_mm_cmplt_ss",
+        "cmpless": "_mm_cmple_ss",
+        "cmpunordss": "_mm_cmpunord_ss",
+        "cmpneqss": "_mm_cmpneq_ss",
+        "cmpnltss": "_mm_cmpnlt_ss",
+        "cmpnless": "_mm_cmpnle_ss",
+        "cmpordss": "_mm_cmpord_ss",
+    }
+    _CMP_PD_MAP = {
+        "cmpeqpd": "_mm_cmpeq_pd",
+        "cmpltpd": "_mm_cmplt_pd",
+        "cmplepd": "_mm_cmple_pd",
+        "cmpunordpd": "_mm_cmpunord_pd",
+        "cmpneqpd": "_mm_cmpneq_pd",
+        "cmpnltpd": "_mm_cmpnlt_pd",
+        "cmpnlepd": "_mm_cmpnle_pd",
+        "cmpordpd": "_mm_cmpord_pd",
+    }
+    _CMP_SD_MAP = {
+        "cmpeqsd": "_mm_cmpeq_sd",
+        "cmpltsd": "_mm_cmplt_sd",
+        "cmplesd": "_mm_cmple_sd",
+        "cmpunordsd": "_mm_cmpunord_sd",
+        "cmpneqsd": "_mm_cmpneq_sd",
+        "cmpnltsd": "_mm_cmpnlt_sd",
+        "cmpnlesd": "_mm_cmpnle_sd",
+        "cmpordsd": "_mm_cmpord_sd",
+    }
+    _CMP_IMM_ORDER = ("eq", "lt", "le", "unord", "neq", "nlt", "nle", "ord")
+
+    if mn in _CMP_PS_MAP or mn == "cmpps":
+        d = XMM_MAP[ops[0]["reg"]]
+        if mn == "cmpps":
+            pred = int(ops[2]["imm"]) & 7
+            intr = f"_mm_cmp{_CMP_IMM_ORDER[pred]}_ps"
+        else:
+            intr = _CMP_PS_MAP[mn]
+        lines.append(f"{ind}xmm_store_ps(st.xmm[{d}], {intr}(xmm_load_ps(st.xmm[{d}]), {_src_ps(ops[1])}));")
+        return
+
+    if mn in _CMP_SS_MAP or mn == "cmpss":
+        d = XMM_MAP[ops[0]["reg"]]
+        if mn == "cmpss":
+            pred = int(ops[2]["imm"]) & 7
+            intr = f"_mm_cmp{_CMP_IMM_ORDER[pred]}_ss"
+        else:
+            intr = _CMP_SS_MAP[mn]
+        lines.append(
+            f"{ind}st.xmm[{d}].u32[0] = f32_to_u32(_mm_cvtss_f32("
+            f"{intr}(_mm_set_ss(u32_to_f32(st.xmm[{d}].u32[0])), _mm_set_ss({_emit_read_f32(ops[1])}))));"
+        )
+        return
+
+    if mn in _CMP_PD_MAP or mn == "cmppd":
+        d = XMM_MAP[ops[0]["reg"]]
+        if mn == "cmppd":
+            pred = int(ops[2]["imm"]) & 7
+            intr = f"_mm_cmp{_CMP_IMM_ORDER[pred]}_pd"
+        else:
+            intr = _CMP_PD_MAP[mn]
+        lines.append(f"{ind}xmm_store_pd(st.xmm[{d}], {intr}(xmm_load_pd(st.xmm[{d}]), {_src_pd(ops[1])}));")
+        return
+
+    if mn in _CMP_SD_MAP or mn == "cmpsd":
+        d = XMM_MAP[ops[0]["reg"]]
+        if mn == "cmpsd":
+            pred = int(ops[2]["imm"]) & 7
+            intr = f"_mm_cmp{_CMP_IMM_ORDER[pred]}_sd"
+        else:
+            intr = _CMP_SD_MAP[mn]
+        lines.append(
+            f"{ind}xmm_set_f64(st.xmm[{d}], _mm_cvtsd_f64("
+            f"{intr}(_mm_set_sd(xmm_get_f64(st.xmm[{d}])), _mm_set_sd({_emit_read_f64(ops[1])}))));"
+        )
+        return
+
+    if mn in ("addpd", "subpd", "mulpd", "divpd", "minpd", "maxpd", "sqrtpd"):
+        d = XMM_MAP[ops[0]["reg"]]
+        if mn == "sqrtpd":
+            lines.append(f"{ind}xmm_store_pd(st.xmm[{d}], _mm_sqrt_pd({_src_pd(ops[1])}));")
+        else:
+            intr = {
+                "addpd": "_mm_add_pd",
+                "subpd": "_mm_sub_pd",
+                "mulpd": "_mm_mul_pd",
+                "divpd": "_mm_div_pd",
+                "minpd": "_mm_min_pd",
+                "maxpd": "_mm_max_pd",
+            }[mn]
+            lines.append(f"{ind}xmm_store_pd(st.xmm[{d}], {intr}(xmm_load_pd(st.xmm[{d}]), {_src_pd(ops[1])}));")
+        return
+
     if mn == "shufps":
         d = XMM_MAP[ops[0]["reg"]]
         imm = int(ops[2]["imm"]) & 0xFF
+        if emit_simd_intrinsics:
+            lines.append(f"{ind}xmm_store_ps(st.xmm[{d}], _mm_shuffle_ps(xmm_load_ps(st.xmm[{d}]), {_src_ps(ops[1])}, {imm}));")
+            return
         if ops[1]["type"] == X86_OP_REG and ops[1]["reg"] in XMM_MAP:
             s = XMM_MAP[ops[1]["reg"]]
             lines.append(f"{ind}{{ XmmVal a_ = st.xmm[{d}]; XmmVal b_ = st.xmm[{s}]; st.xmm[{d}].u32[0] = a_.u32[{(imm) & 3}u]; st.xmm[{d}].u32[1] = a_.u32[{(imm >> 2) & 3}u]; st.xmm[{d}].u32[2] = b_.u32[{(imm >> 4) & 3}u]; st.xmm[{d}].u32[3] = b_.u32[{(imm >> 6) & 3}u]; }}")
@@ -2400,9 +2681,19 @@ def _lift_single_insn(
             lines.append(f"{ind}{{ XmmVal a_ = st.xmm[{d}]; std::uint32_t addr_ = {_emit_mem_addr(ops[1])}; st.xmm[{d}].u32[0] = a_.u32[{(imm) & 3}u]; st.xmm[{d}].u32[1] = a_.u32[{(imm >> 2) & 3}u]; st.xmm[{d}].u32[2] = mem_r32(st, ops, addr_ + {((imm >> 4) & 3) * 4}u); st.xmm[{d}].u32[3] = mem_r32(st, ops, addr_ + {((imm >> 6) & 3) * 4}u); }}")
         return
 
-    if mn == "pshufd":
+    if mn == "shufpd":
+        d = XMM_MAP[ops[0]["reg"]]
+        imm = int(ops[2]["imm"]) & 3
+        lines.append(f"{ind}xmm_store_pd(st.xmm[{d}], _mm_shuffle_pd(xmm_load_pd(st.xmm[{d}]), {_src_pd(ops[1])}, {imm}));")
+        return
+
+    if mn in ("pshufd", "pshufhw", "pshuflw"):
         d = XMM_MAP[ops[0]["reg"]]
         imm = int(ops[2]["imm"]) & 0xFF
+        if emit_simd_intrinsics or mn != "pshufd":
+            intr = {"pshufd": "_mm_shuffle_epi32", "pshufhw": "_mm_shufflehi_epi16", "pshuflw": "_mm_shufflelo_epi16"}[mn]
+            lines.append(f"{ind}xmm_store_si128(st.xmm[{d}], {intr}({_src_si128(ops[1])}, {imm}));")
+            return
         if ops[1]["type"] == X86_OP_REG and ops[1]["reg"] in XMM_MAP:
             s = XMM_MAP[ops[1]["reg"]]
             lines.append(f"{ind}{{ XmmVal b_ = st.xmm[{s}]; st.xmm[{d}].u32[0] = b_.u32[{(imm) & 3}u]; st.xmm[{d}].u32[1] = b_.u32[{(imm >> 2) & 3}u]; st.xmm[{d}].u32[2] = b_.u32[{(imm >> 4) & 3}u]; st.xmm[{d}].u32[3] = b_.u32[{(imm >> 6) & 3}u]; }}")
@@ -2412,24 +2703,51 @@ def _lift_single_insn(
 
     if mn == "movmskps":
         s = XMM_MAP[ops[1]["reg"]]
-        lines.append(f"{ind}{{ std::uint32_t m_ = 0u; for (std::uint32_t i_ = 0u; i_ < 4u; ++i_) {{ if (st.xmm[{s}].u32[i_] & 0x80000000u) m_ |= (1u << i_); }} {_emit_write_op(ops[0], 'm_', 32)} }}")
+        if emit_simd_intrinsics:
+            lines.append(f"{ind}{_emit_write_op(ops[0], f'static_cast<std::uint32_t>(_mm_movemask_ps(xmm_load_ps(st.xmm[{s}])))', 32)}")
+        else:
+            lines.append(f"{ind}{{ std::uint32_t m_ = 0u; for (std::uint32_t i_ = 0u; i_ < 4u; ++i_) {{ if (st.xmm[{s}].u32[i_] & 0x80000000u) m_ |= (1u << i_); }} {_emit_write_op(ops[0], 'm_', 32)} }}")
         return
 
-    if mn in ("movlps", "movhps", "movlpd", "movhpd", "movlhps", "movhlps", "unpcklps", "unpckhps"):
+    if mn == "movmskpd":
+        s = XMM_MAP[ops[1]["reg"]]
+        lines.append(f"{ind}{_emit_write_op(ops[0], f'static_cast<std::uint32_t>(_mm_movemask_pd(xmm_load_pd(st.xmm[{s}])))', 32)}")
+        return
+
+    if mn == "pmovmskb":
+        s = XMM_MAP[ops[1]["reg"]]
+        lines.append(f"{ind}{_emit_write_op(ops[0], f'static_cast<std::uint32_t>(_mm_movemask_epi8(xmm_load_si128(st.xmm[{s}])))', 32)}")
+        return
+
+    if mn in ("movlps", "movhps", "movlpd", "movhpd", "movlhps", "movhlps", "unpcklps", "unpckhps", "unpcklpd", "unpckhpd"):
         if mn == "movlhps":
             d, s = XMM_MAP[ops[0]["reg"]], XMM_MAP[ops[1]["reg"]]
-            lines.append(f"{ind}st.xmm[{d}].u32[2] = st.xmm[{s}].u32[0]; st.xmm[{d}].u32[3] = st.xmm[{s}].u32[1];")
+            if emit_simd_intrinsics:
+                lines.append(f"{ind}xmm_store_ps(st.xmm[{d}], _mm_movelh_ps(xmm_load_ps(st.xmm[{d}]), xmm_load_ps(st.xmm[{s}])));")
+            else:
+                lines.append(f"{ind}st.xmm[{d}].u32[2] = st.xmm[{s}].u32[0]; st.xmm[{d}].u32[3] = st.xmm[{s}].u32[1];")
         elif mn == "movhlps":
             d, s = XMM_MAP[ops[0]["reg"]], XMM_MAP[ops[1]["reg"]]
-            lines.append(f"{ind}st.xmm[{d}].u32[0] = st.xmm[{s}].u32[2]; st.xmm[{d}].u32[1] = st.xmm[{s}].u32[3];")
+            if emit_simd_intrinsics:
+                lines.append(f"{ind}xmm_store_ps(st.xmm[{d}], _mm_movehl_ps(xmm_load_ps(st.xmm[{d}]), xmm_load_ps(st.xmm[{s}])));")
+            else:
+                lines.append(f"{ind}st.xmm[{d}].u32[0] = st.xmm[{s}].u32[2]; st.xmm[{d}].u32[1] = st.xmm[{s}].u32[3];")
         elif mn in ("unpcklps", "unpckhps"):
             d = XMM_MAP[ops[0]["reg"]]
-            off = 0 if mn == "unpcklps" else 2
-            if ops[1]["type"] == X86_OP_REG and ops[1]["reg"] in XMM_MAP:
-                s = XMM_MAP[ops[1]["reg"]]
-                lines.append(f"{ind}{{ XmmVal a_ = st.xmm[{d}]; XmmVal b_ = st.xmm[{s}]; st.xmm[{d}].u32[0] = a_.u32[{off}u]; st.xmm[{d}].u32[1] = b_.u32[{off}u]; st.xmm[{d}].u32[2] = a_.u32[{off + 1}u]; st.xmm[{d}].u32[3] = b_.u32[{off + 1}u]; }}")
+            if emit_simd_intrinsics:
+                intr = "_mm_unpacklo_ps" if mn == "unpcklps" else "_mm_unpackhi_ps"
+                lines.append(f"{ind}xmm_store_ps(st.xmm[{d}], {intr}(xmm_load_ps(st.xmm[{d}]), {_src_ps(ops[1])}));")
             else:
-                lines.append(f"{ind}{{ XmmVal a_ = st.xmm[{d}]; std::uint32_t addr_ = {_emit_mem_addr(ops[1])}; st.xmm[{d}].u32[0] = a_.u32[{off}u]; st.xmm[{d}].u32[1] = mem_r32(st, ops, addr_ + {off * 4}u); st.xmm[{d}].u32[2] = a_.u32[{off + 1}u]; st.xmm[{d}].u32[3] = mem_r32(st, ops, addr_ + {(off + 1) * 4}u); }}")
+                off = 0 if mn == "unpcklps" else 2
+                if ops[1]["type"] == X86_OP_REG and ops[1]["reg"] in XMM_MAP:
+                    s = XMM_MAP[ops[1]["reg"]]
+                    lines.append(f"{ind}{{ XmmVal a_ = st.xmm[{d}]; XmmVal b_ = st.xmm[{s}]; st.xmm[{d}].u32[0] = a_.u32[{off}u]; st.xmm[{d}].u32[1] = b_.u32[{off}u]; st.xmm[{d}].u32[2] = a_.u32[{off + 1}u]; st.xmm[{d}].u32[3] = b_.u32[{off + 1}u]; }}")
+                else:
+                    lines.append(f"{ind}{{ XmmVal a_ = st.xmm[{d}]; std::uint32_t addr_ = {_emit_mem_addr(ops[1])}; st.xmm[{d}].u32[0] = a_.u32[{off}u]; st.xmm[{d}].u32[1] = mem_r32(st, ops, addr_ + {off * 4}u); st.xmm[{d}].u32[2] = a_.u32[{off + 1}u]; st.xmm[{d}].u32[3] = mem_r32(st, ops, addr_ + {(off + 1) * 4}u); }}")
+        elif mn in ("unpcklpd", "unpckhpd"):
+            d = XMM_MAP[ops[0]["reg"]]
+            intr = "_mm_unpacklo_pd" if mn == "unpcklpd" else "_mm_unpackhi_pd"
+            lines.append(f"{ind}xmm_store_pd(st.xmm[{d}], {intr}(xmm_load_pd(st.xmm[{d}]), {_src_pd(ops[1])}));")
         elif ops[0]["type"] == X86_OP_REG and ops[0]["reg"] in XMM_MAP:
             d = XMM_MAP[ops[0]["reg"]]
             lo = 0 if mn in ("movlps", "movlpd") else 2
@@ -2438,6 +2756,115 @@ def _lift_single_insn(
             s = XMM_MAP[ops[1]["reg"]]
             lo = 0 if mn in ("movlps", "movlpd") else 2
             lines.append(f"{ind}{{ std::uint32_t a_ = {_emit_mem_addr(ops[0])}; mem_w32(st, ops, a_, st.xmm[{s}].u32[{lo}u]); mem_w32(st, ops, a_ + 4u, st.xmm[{s}].u32[{lo + 1}u]); }}")
+        return
+
+    _PACKED_INT_BINOPS = {
+        "paddd": "_mm_add_epi32",
+        "psubd": "_mm_sub_epi32",
+        "paddw": "_mm_add_epi16",
+        "psubw": "_mm_sub_epi16",
+        "paddb": "_mm_add_epi8",
+        "psubb": "_mm_sub_epi8",
+        "paddq": "_mm_add_epi64",
+        "psubq": "_mm_sub_epi64",
+        "pcmpeqd": "_mm_cmpeq_epi32",
+        "pcmpeqw": "_mm_cmpeq_epi16",
+        "pcmpeqb": "_mm_cmpeq_epi8",
+        "pcmpgtd": "_mm_cmpgt_epi32",
+        "pcmpgtw": "_mm_cmpgt_epi16",
+        "pcmpgtb": "_mm_cmpgt_epi8",
+        "punpckldq": "_mm_unpacklo_epi32",
+        "punpckhdq": "_mm_unpackhi_epi32",
+        "punpcklqdq": "_mm_unpacklo_epi64",
+        "punpckhqdq": "_mm_unpackhi_epi64",
+        "punpcklwd": "_mm_unpacklo_epi16",
+        "punpckhwd": "_mm_unpackhi_epi16",
+        "punpcklbw": "_mm_unpacklo_epi8",
+        "punpckhbw": "_mm_unpackhi_epi8",
+        "packssdw": "_mm_packs_epi32",
+        "packuswb": "_mm_packus_epi16",
+        "packsswb": "_mm_packs_epi16",
+        "pmullw": "_mm_mullo_epi16",
+        "pmulhw": "_mm_mulhi_epi16",
+        "pmuludq": "_mm_mul_epu32",
+        "pmaddwd": "_mm_madd_epi16",
+    }
+    if mn in _PACKED_INT_BINOPS:
+        d = XMM_MAP[ops[0]["reg"]]
+        intr = _PACKED_INT_BINOPS[mn]
+        lines.append(f"{ind}xmm_store_si128(st.xmm[{d}], {intr}(xmm_load_si128(st.xmm[{d}]), {_src_si128(ops[1])}));")
+        return
+
+    _PACKED_SHIFT_OPS = {
+        "pslld": ("_mm_slli_epi32", "_mm_sll_epi32"),
+        "psrld": ("_mm_srli_epi32", "_mm_srl_epi32"),
+        "psrad": ("_mm_srai_epi32", "_mm_sra_epi32"),
+        "psllw": ("_mm_slli_epi16", "_mm_sll_epi16"),
+        "psrlw": ("_mm_srli_epi16", "_mm_srl_epi16"),
+        "psraw": ("_mm_srai_epi16", "_mm_sra_epi16"),
+        "psllq": ("_mm_slli_epi64", "_mm_sll_epi64"),
+        "psrlq": ("_mm_srli_epi64", "_mm_srl_epi64"),
+    }
+    if mn in _PACKED_SHIFT_OPS:
+        d = XMM_MAP[ops[0]["reg"]]
+        imm_intr, var_intr = _PACKED_SHIFT_OPS[mn]
+        if ops[1]["type"] == X86_OP_IMM:
+            cnt = int(ops[1]["imm"]) & 0xFF
+            lines.append(f"{ind}xmm_store_si128(st.xmm[{d}], {imm_intr}(xmm_load_si128(st.xmm[{d}]), {cnt}));")
+        else:
+            lines.append(f"{ind}xmm_store_si128(st.xmm[{d}], {var_intr}(xmm_load_si128(st.xmm[{d}]), {_src_si128(ops[1])}));")
+        return
+
+    if mn in ("pslldq", "psrldq"):
+        d = XMM_MAP[ops[0]["reg"]]
+        cnt = int(ops[1]["imm"]) & 0xFF
+        if cnt > 15:
+            lines.append(f"{ind}xmm_store_si128(st.xmm[{d}], _mm_setzero_si128());")
+        else:
+            intr = "_mm_slli_si128" if mn == "pslldq" else "_mm_srli_si128"
+            lines.append(f"{ind}xmm_store_si128(st.xmm[{d}], {intr}(xmm_load_si128(st.xmm[{d}]), {cnt}));")
+        return
+
+    if mn == "cvtps2pd":
+        d = XMM_MAP[ops[0]["reg"]]
+        src_e = f"xmm_load_ps(st.xmm[{XMM_MAP[ops[1]['reg']]}])" if (ops[1]["type"] == X86_OP_REG and ops[1]["reg"] in XMM_MAP) else f"mem_r64_ps(st, ops, {_emit_mem_addr(ops[1])})"
+        lines.append(f"{ind}xmm_store_pd(st.xmm[{d}], _mm_cvtps_pd({src_e}));")
+        return
+
+    if mn == "cvtpd2ps":
+        d = XMM_MAP[ops[0]["reg"]]
+        lines.append(f"{ind}xmm_store_ps(st.xmm[{d}], _mm_cvtpd_ps({_src_pd(ops[1])}));")
+        return
+
+    if mn == "cvtdq2ps":
+        d = XMM_MAP[ops[0]["reg"]]
+        lines.append(f"{ind}xmm_store_ps(st.xmm[{d}], _mm_cvtepi32_ps({_src_si128(ops[1])}));")
+        return
+
+    if mn == "cvttps2dq":
+        d = XMM_MAP[ops[0]["reg"]]
+        lines.append(f"{ind}xmm_store_si128(st.xmm[{d}], _mm_cvttps_epi32({_src_ps(ops[1])}));")
+        return
+
+    if mn == "cvtps2dq":
+        d = XMM_MAP[ops[0]["reg"]]
+        lines.append(f"{ind}xmm_store_si128(st.xmm[{d}], _mm_cvtps_epi32({_src_ps(ops[1])}));")
+        return
+
+    if mn == "cvtdq2pd":
+        d = XMM_MAP[ops[0]["reg"]]
+        src_e = f"xmm_load_si128(st.xmm[{XMM_MAP[ops[1]['reg']]}])" if (ops[1]["type"] == X86_OP_REG and ops[1]["reg"] in XMM_MAP) else f"mem_r64_si128(st, ops, {_emit_mem_addr(ops[1])})"
+        lines.append(f"{ind}xmm_store_pd(st.xmm[{d}], _mm_cvtepi32_pd({src_e}));")
+        return
+
+    if mn == "cvtpd2dq":
+        d = XMM_MAP[ops[0]["reg"]]
+        lines.append(f"{ind}xmm_store_si128(st.xmm[{d}], _mm_cvtpd_epi32({_src_pd(ops[1])}));")
+        return
+
+    if mn == "cvttpd2dq":
+        d = XMM_MAP[ops[0]["reg"]]
+        lines.append(f"{ind}xmm_store_si128(st.xmm[{d}], _mm_cvttpd_epi32({_src_pd(ops[1])}));")
         return
 
     # --- x87 FPU ---
@@ -2773,6 +3200,7 @@ def _emit_flat_cfg_body(
     *,
     self_impl_name: str | None = None,
     void_return: bool = False,
+    emit_simd_intrinsics: bool = True,
 ) -> list[str]:
     """Emit original flat basic-block C++ body (used when ``structured=False``)."""
     body_blocks: list[tuple[int, bool, list[str]]] = []
@@ -2802,6 +3230,7 @@ def _emit_flat_cfg_body(
                     blines,
                     "    ",
                     self_impl_name=self_impl_name,
+                    emit_simd_intrinsics=emit_simd_intrinsics,
                 )
         body_blocks.append((b_va, bb.has_back_edge, blines))
 
@@ -2822,6 +3251,7 @@ def _emit_structured_cfg_body(
     *,
     self_impl_name: str | None = None,
     void_return: bool = False,
+    emit_simd_intrinsics: bool = True,
 ) -> list[str]:
     """Emit structured C++20 (`if`/`else`, `while`, `switch`) via Lengauer-Tarjan analysis.
 
@@ -2888,6 +3318,7 @@ def _emit_structured_cfg_body(
                 tmp_lines,
                 ind,
                 self_impl_name=self_impl_name,
+                emit_simd_intrinsics=emit_simd_intrinsics,
             )
             for ln in tmp_lines:
                 if ln.strip() == "goto L_exit;":
@@ -3246,6 +3677,7 @@ def lift_cfg_to_cpp(
     iat_tramp_map: dict[int, tuple[int, int]],
     *,
     structured: bool = True,
+    emit_simd_intrinsics: bool = True,
 ) -> tuple[str, str]:
     """Lift a `CFGFunction` once (O(N) in basic blocks) to C++ declaration and definition.
 
@@ -3301,6 +3733,7 @@ def lift_cfg_to_cpp(
                     iat_tramp_map,
                     self_impl_name=impl_name,
                     void_return=True,
+                    emit_simd_intrinsics=emit_simd_intrinsics,
                 )
             )
         else:
@@ -3311,6 +3744,7 @@ def lift_cfg_to_cpp(
                     iat_tramp_map,
                     self_impl_name=impl_name,
                     void_return=True,
+                    emit_simd_intrinsics=emit_simd_intrinsics,
                 )
             )
         impl_lines.append("}")
@@ -3318,15 +3752,63 @@ def lift_cfg_to_cpp(
         lines.append(f"    {impl_name}(st, ops, 0u);")
         lines.append("    return st.eax;")
         lines.append("}")
+        if func.has_x87:
+            impl_body = (
+                "// win2win: uses_x87_precision=true\n"
+                "#if defined(_MSC_VER)\n"
+                "#pragma float_control(precise, on, push)\n"
+                "#endif\n"
+                + "\n".join(impl_lines)
+                + "\n#if defined(_MSC_VER)\n"
+                "#pragma float_control(pop)\n"
+                "#endif"
+            )
+            fn_body = (
+                "// win2win: uses_x87_precision=true\n"
+                "#if defined(_MSC_VER)\n"
+                "#pragma float_control(precise, on, push)\n"
+                "#endif\n"
+                + "\n".join(lines)
+                + "\n#if defined(_MSC_VER)\n"
+                "#pragma float_control(pop)\n"
+                "#endif"
+            )
+            return f"{sig};", impl_body + "\n\n" + fn_body
         return f"{sig};", "\n".join(impl_lines) + "\n\n" + "\n".join(lines)
 
     if structured:
-        lines.extend(_emit_structured_cfg_body(func, callee_stdcall_map, iat_tramp_map))
+        lines.extend(
+            _emit_structured_cfg_body(
+                func,
+                callee_stdcall_map,
+                iat_tramp_map,
+                emit_simd_intrinsics=emit_simd_intrinsics,
+            )
+        )
     else:
-        lines.extend(_emit_flat_cfg_body(func, callee_stdcall_map, iat_tramp_map))
+        lines.extend(
+            _emit_flat_cfg_body(
+                func,
+                callee_stdcall_map,
+                iat_tramp_map,
+                emit_simd_intrinsics=emit_simd_intrinsics,
+            )
+        )
 
     lines.append("}")
-    return f"{sig};", "\n".join(lines)
+    body_text = "\n".join(lines)
+    if func.has_x87:
+        body_text = (
+            "// win2win: uses_x87_precision=true\n"
+            "#if defined(_MSC_VER)\n"
+            "#pragma float_control(precise, on, push)\n"
+            "#endif\n"
+            + body_text
+            + "\n#if defined(_MSC_VER)\n"
+            "#pragma float_control(pop)\n"
+            "#endif"
+        )
+    return f"{sig};", body_text
 
 
 # ---------------------------------------------------------------------------
@@ -3406,7 +3888,10 @@ def _worker_analyze_chunk(vas: list[int]) -> list[dict[str, Any]]:
                     "has_loops": f.has_loops,
                     "has_switches": f.has_switches,
                     "has_sse": f.has_sse,
+                    "has_packed_sse": f.has_packed_sse,
+                    "packed_sse_ops": sorted(f.packed_sse_ops),
                     "has_x87": f.has_x87,
+                    "uses_x87_precision": f.has_x87,
                     "has_local_frame": f.has_local_frame,
                     "has_seh": f.has_seh,
                     "has_self_recursion": f.has_self_recursion,
@@ -3526,7 +4011,10 @@ def scan_cfg_functions(
                         "has_loops": f.has_loops,
                         "has_switches": f.has_switches,
                         "has_sse": f.has_sse,
+                        "has_packed_sse": f.has_packed_sse,
+                        "packed_sse_ops": sorted(f.packed_sse_ops),
                         "has_x87": f.has_x87,
+                        "uses_x87_precision": f.has_x87,
                         "has_local_frame": f.has_local_frame,
                         "has_seh": f.has_seh,
                         "has_self_recursion": f.has_self_recursion,
@@ -4018,6 +4506,8 @@ def emit_cfg_profile(
     allow_self_recursion: bool = True,
     allow_seh: bool = True,
     allow_ltcg_regs: bool = True,
+    emit_simd_intrinsics: bool = True,
+    filter_packed_sse: bool = False,
     max_func_bytes: int = MAX_FUNC_BYTES,
     max_insns: int = MAX_FUNC_INSNS,
     max_blocks: int = MAX_FUNC_BLOCKS,
@@ -4045,6 +4535,8 @@ def emit_cfg_profile(
         )
 
     all_entries = census_data.get("functions", [])
+    if filter_packed_sse:
+        all_entries = [e for e in all_entries if e.get("has_packed_sse")]
     ex_vas: set[int] = set()
     ex_ranges: list[tuple[int, int]] = []
     if exclude_profiles_dir is not None:
@@ -4314,14 +4806,22 @@ def emit_cfg_profile(
     for func in selected_funcs:
         fn_name = f"recovered_{profile_name}_{func.family}_{func.va:08x}"
         fn_names.append(fn_name)
-        decl, defn = lift_cfg_to_cpp(func, fn_name, ops_type, callee_stdcall_map, iat_tramp_map)
+        decl, defn = lift_cfg_to_cpp(
+            func,
+            fn_name,
+            ops_type,
+            callee_stdcall_map,
+            iat_tramp_map,
+            emit_simd_intrinsics=emit_simd_intrinsics,
+        )
         decls.append(decl)
-        if defn.startswith("static void "):
-            marker = f"\n\nstd::uint32_t __cdecl {fn_name}("
-            pos = defn.find(marker)
-            if pos != -1:
-                helper_defs.append(defn[:pos])
-                defs.append(defn[pos + 2 :])
+        if f"static void {fn_name}_impl(" in defn:
+            split_pos = defn.find("\n\n// win2win: uses_x87_precision=true\n")
+            if split_pos == -1:
+                split_pos = defn.find(f"\n\nstd::uint32_t __cdecl {fn_name}(")
+            if split_pos != -1:
+                helper_defs.append(defn[:split_pos])
+                defs.append(defn[split_pos + 2 :])
             else:
                 defs.append(defn)
         else:
@@ -4375,6 +4875,7 @@ def emit_cfg_profile(
             f'#include "{profile_name}.hpp"',
             "",
             "#include <cstdint>",
+            "#include <xmmintrin.h>",
             "#include <emmintrin.h>",
             "",
             "namespace win2win::recovered {",
@@ -4408,6 +4909,7 @@ def emit_cfg_profile(
             "start": f"{func.va:#010x}",
             "end": f"{func.end_va:#010x}",
             "sha256": func.sha256,
+            "uses_x87_precision": bool(func.has_x87),
         }
 
     data_regions: dict[str, Any] = {}
@@ -4591,6 +5093,8 @@ def emit_cfg_profile(
         "schema": PROFILE_SCHEMA,
         "name": profile_name,
         "image_sha256": view.image_sha256,
+        "simd_intrinsics": bool(emit_simd_intrinsics),
+        "x87_precision_guard_count": sum(1 for f in selected_funcs if f.has_x87),
         "regions": regions,
         "data_regions": data_regions,
         "globals": globals_dict,
@@ -4642,6 +5146,9 @@ def emit_cfg_profile(
         "globals": len(all_globals),
         "max_call_log_words": max_call_log_words,
         "touched_obj_words": len(sorted_obj_offs),
+        "simd_intrinsics": bool(emit_simd_intrinsics),
+        "packed_sse_functions": sum(1 for f in selected_funcs if f.has_packed_sse),
+        "x87_precision_guard_count": sum(1 for f in selected_funcs if f.has_x87),
         "vas": [f"{f.va:#010x}" for f in selected_funcs],
     }
 
@@ -5267,6 +5774,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-seh", action="store_true", help="Disable fs:[0] SEH4 prologue/epilogue lifting")
     parser.add_argument("--no-ltcg-regs", action="store_true", help="Disable LTCG live-in GPR/XMM parameter lifting")
     parser.add_argument(
+        "--emit-simd-intrinsics",
+        action="store_true",
+        default=True,
+        help="Emit portable <xmmintrin.h>/<emmintrin.h> SIMD intrinsics for packed SSE/SSE2 ops (default: enabled)",
+    )
+    parser.add_argument(
+        "--no-simd-intrinsics",
+        action="store_true",
+        help="Emit scalar lane-loop fallback instead of <xmmintrin.h>/<emmintrin.h> SIMD intrinsics",
+    )
+    parser.add_argument(
+        "--filter-packed-sse",
+        action="store_true",
+        help="Emit only functions containing packed SSE/SSE2 vector instructions",
+    )
+    parser.add_argument(
         "--max-func-bytes",
         type=int,
         default=MAX_FUNC_BYTES,
@@ -5290,6 +5813,7 @@ def main(argv: list[str] | None = None) -> int:
     allow_self_recursion = not args.no_self_recursion
     allow_seh = not args.no_seh
     allow_ltcg_regs = not args.no_ltcg_regs
+    emit_simd_intrinsics = bool(args.emit_simd_intrinsics and not args.no_simd_intrinsics)
 
     census_data: dict[str, Any] | None = None
     if args.census_json is not None:
@@ -5338,6 +5862,8 @@ def main(argv: list[str] | None = None) -> int:
             allow_self_recursion=allow_self_recursion,
             allow_seh=allow_seh,
             allow_ltcg_regs=allow_ltcg_regs,
+            emit_simd_intrinsics=emit_simd_intrinsics,
+            filter_packed_sse=args.filter_packed_sse,
             max_func_bytes=args.max_func_bytes,
             max_insns=args.max_insns,
             max_blocks=args.max_blocks,

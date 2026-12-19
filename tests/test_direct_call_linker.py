@@ -26,8 +26,8 @@ if str(SRC_RECON_DIR) not in sys.path:
 import direct_call_linker as dcl  # noqa: E402
 
 
-def _find_vcvars32() -> Path | None:
-    """Locate MSVC vcvars32.bat via vswhere.exe if cl.exe is not in PATH."""
+def _find_vcvars(bat_name: str) -> Path | None:
+    """Locate MSVC vcvars*.bat via vswhere.exe if cl.exe is not in PATH."""
     vswhere = Path(
         os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
     ) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
@@ -51,35 +51,51 @@ def _find_vcvars32() -> Path | None:
     inst = proc.stdout.strip()
     if not inst:
         return None
-    vcvars = Path(inst) / "VC" / "Auxiliary" / "Build" / "vcvars32.bat"
+    vcvars = Path(inst) / "VC" / "Auxiliary" / "Build" / bat_name
     return vcvars if vcvars.exists() else None
 
 
-def _compile_and_link_msvc_x86(
+def _find_vcvars32() -> Path | None:
+    """Locate MSVC vcvars32.bat via vswhere.exe if cl.exe is not in PATH."""
+    return _find_vcvars("vcvars32.bat")
+
+
+def _find_vcvars64() -> Path | None:
+    """Locate MSVC vcvars64.bat via vswhere.exe."""
+    return _find_vcvars("vcvars64.bat")
+
+
+def _compile_and_link_msvc(
     work_dir: Path,
     sources: list[str],
     out_exe: str,
+    arch: str = "x86",
+    lto: bool = False,
+    extra_flags: list[str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Compile and link C++20 sources as Win32 x86 with MSVC /W4 /WX."""
-    cl_in_path = shutil.which("cl.exe") is not None
+    """Compile and link C++20 sources as Win32 x86 or Win64 x64 with MSVC /W4 /WX."""
+    machine = "X64" if arch == "x64" else "X86"
+    vcvars = _find_vcvars64() if arch == "x64" else _find_vcvars32()
     src_args = " ".join(f'"{s}"' for s in sources)
+    gl_flag = "/GL " if lto else ""
+    ltcg_flag = " /LTCG" if lto else ""
+    extra_str = (" ".join(extra_flags) + " ") if extra_flags else ""
     compile_cmd = (
-        f'cl.exe /nologo /MD /W4 /WX /O2 /EHsc /std:c++20 {src_args} '
-        f'/Fe:"{out_exe}" /link /MACHINE:X86'
+        f'cl.exe /nologo /MD /W4 /WX /O2 {gl_flag}{extra_str}/EHsc /std:c++20 {src_args} '
+        f'/Fe:"{out_exe}" /link /MACHINE:{machine}{ltcg_flag}'
     )
-    if cl_in_path:
-        return subprocess.run(
-            compile_cmd,
-            cwd=work_dir,
-            shell=True,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    vcvars = _find_vcvars32()
     if vcvars is None:
-        raise unittest.SkipTest("MSVC x86 toolchain (cl.exe / vcvars32.bat) not available")
-    bat = work_dir / "_build_test.bat"
+        if arch == "x86" and shutil.which("cl.exe") is not None:
+            return subprocess.run(
+                compile_cmd,
+                cwd=work_dir,
+                shell=True,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        raise unittest.SkipTest(f"MSVC {arch} toolchain (vcvars / cl.exe) not available")
+    bat = work_dir / f"_build_{arch}_{Path(out_exe).stem}.bat"
     bat.write_text(
         f'@echo off\r\ncall "{vcvars}" >nul\r\n{compile_cmd}\r\n',
         encoding="utf-8",
@@ -91,6 +107,15 @@ def _compile_and_link_msvc_x86(
         text=True,
         check=False,
     )
+
+
+def _compile_and_link_msvc_x86(
+    work_dir: Path,
+    sources: list[str],
+    out_exe: str,
+) -> subprocess.CompletedProcess[str]:
+    """Compile and link C++20 sources as Win32 x86 with MSVC /W4 /WX."""
+    return _compile_and_link_msvc(work_dir, sources, out_exe, arch="x86", lto=False)
 
 
 def _create_synthetic_profiles(root: Path) -> tuple[Path, Path]:
@@ -830,6 +855,326 @@ int main() {
                 check=False,
             )
             self.assertEqual(run.returncode, 0, f"linked_dfp_test.exe failed: {run.stdout} {run.stderr}")
+
+    def test_rewrite_direct_calls_parity_x86_x64_and_lto_benchmark(self) -> None:
+        """Prove rewritten direct-call C++ compiles with 0 /W4 /WX warnings on BOTH x86 and x64,
+        produces bit-exact identical output vs non-rewritten ops->invoke_callee, and measures
+        MSVC /GL + /LTCG vs non-LTO throughput on a tight synthetic cross-TU call-graph loop.
+        """
+        import re
+
+        with tempfile.TemporaryDirectory(prefix="win2win_lto_bench_") as tmp:
+            tmp_path = Path(tmp)
+            prof_root = tmp_path / "profiles"
+            mod_leaf = prof_root / "bench_leaf_mod"
+            mod_mid = prof_root / "bench_mid_mod"
+            mod_leaf.mkdir(parents=True, exist_ok=True)
+            mod_mid.mkdir(parents=True, exist_ok=True)
+
+            # Leaf module (VA 0x00403000): pure scalar arithmetic leaf across TU boundary
+            (mod_leaf / "profile.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "win2win.reconstruction-profile.v1",
+                        "name": "bench_leaf_mod",
+                        "regions": {
+                            "bench_leaf_00403000": {
+                                "start": "0x00403000",
+                                "end": "0x00403030",
+                            },
+                        },
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            (mod_leaf / "bench_leaf_mod.hpp").write_text(
+                """#pragma once
+#include <cstdint>
+
+namespace win2win::recovered {
+extern "C" {
+std::uint32_t __cdecl bench_leaf_00403000(std::uint32_t a, std::uint32_t b);
+}
+}  // namespace win2win::recovered
+""",
+                encoding="utf-8",
+            )
+            (mod_leaf / "bench_leaf_mod.cpp").write_text(
+                """#include "bench_leaf_mod.hpp"
+
+namespace win2win::recovered {
+extern "C" {
+std::uint32_t __cdecl bench_leaf_00403000(std::uint32_t a, std::uint32_t b) {
+    const std::uint32_t m = a ^ (b * 2654435761u);
+    const std::uint32_t r = (m << 5) | (m >> 27);
+    return (r + b + 0x9E3779B9u) ^ (a >> 3);
+}
+}
+}  // namespace win2win::recovered
+""",
+                encoding="utf-8",
+            )
+
+            # Mid module (VA 0x00402000): invokes 0x00403000 via both invoke_callee and call_fn
+            (mod_mid / "profile.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "win2win.reconstruction-profile.v1",
+                        "name": "bench_mid_mod",
+                        "regions": {
+                            "bench_mid_00402000": {
+                                "start": "0x00402000",
+                                "end": "0x00402040",
+                            },
+                        },
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            (mod_mid / "bench_mid_mod.hpp").write_text(
+                """#pragma once
+#include <cstdint>
+
+namespace win2win::recovered {
+
+struct BenchMidOps {
+    std::uint32_t(__cdecl* invoke_callee)(
+        std::uint32_t callee_va,
+        std::uint32_t this_va,
+        std::uint32_t arg_count,
+        std::uint32_t arg0,
+        std::uint32_t arg1,
+        std::uint32_t arg2,
+        std::uint32_t arg3);
+    std::uint32_t(__cdecl* call_fn)(
+        std::uint32_t callee_va,
+        std::uint32_t ecx_va,
+        std::uint32_t arg0,
+        std::uint32_t arg1,
+        std::uint32_t arg2,
+        std::uint32_t arg3);
+};
+
+extern "C" {
+std::uint32_t __cdecl bench_mid_00402000(
+    std::uint32_t x,
+    std::uint32_t y,
+    const BenchMidOps* ops);
+}
+}  // namespace win2win::recovered
+""",
+                encoding="utf-8",
+            )
+            (mod_mid / "bench_mid_mod.cpp").write_text(
+                """#include "bench_mid_mod.hpp"
+
+namespace win2win::recovered {
+extern "C" {
+std::uint32_t __cdecl bench_mid_00402000(
+    std::uint32_t x,
+    std::uint32_t y,
+    const BenchMidOps* ops) {
+    const std::uint32_t v1 = ops->invoke_callee(0x00403000u, 0u, 2u, x, y, 0u, 0u);
+    const std::uint32_t v2 = ops->call_fn(0x00403000u, 0u, v1, y ^ 0x5A5A5A5Au, 0u, 0u);
+    return (v1 ^ v2) + 17u;
+}
+}
+}  // namespace win2win::recovered
+""",
+                encoding="utf-8",
+            )
+
+            # 1) Generate non-rewritten (--no-rewrite-direct-calls) tree via CLI
+            out_indirect = tmp_path / "out_indirect"
+            proc_ind = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(LINKER_SCRIPT),
+                    "--link-modules",
+                    str(mod_mid),
+                    str(mod_leaf),
+                    "--no-rewrite-direct-calls",
+                    "--out-dir",
+                    str(out_indirect),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            manifest_ind = json.loads(proc_ind.stdout)
+            self.assertFalse(manifest_ind["rewrite_direct_calls"])
+            self.assertEqual(manifest_ind["total_rewritten_direct_calls"], 0)
+            self.assertEqual(manifest_ind["total_remaining_stub_calls"], 2)
+            ind_mid_cpp = (out_indirect / "bench_mid_mod.cpp").read_text(encoding="utf-8")
+            self.assertIn("ops->invoke_callee(0x00403000u", ind_mid_cpp)
+            self.assertIn("ops->call_fn(0x00403000u", ind_mid_cpp)
+
+            # 2) Generate rewritten (--rewrite-direct-calls --lto) tree via CLI
+            out_direct = tmp_path / "out_direct"
+            proc_dir = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(LINKER_SCRIPT),
+                    "--profiles-dir",
+                    str(prof_root),
+                    "--rewrite-direct-calls",
+                    "--lto",
+                    "--out-dir",
+                    str(out_direct),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            manifest_dir = json.loads(proc_dir.stdout)
+            self.assertTrue(manifest_dir["rewrite_direct_calls"])
+            self.assertTrue(manifest_dir["lto"])
+            self.assertEqual(manifest_dir["total_rewritten_direct_calls"], 2)
+            self.assertEqual(manifest_dir["total_remaining_stub_calls"], 0)
+            dir_mid_cpp = (out_direct / "bench_mid_mod.cpp").read_text(encoding="utf-8")
+            self.assertNotIn("ops->invoke_callee(0x00403000u", dir_mid_cpp)
+            self.assertNotIn("ops->call_fn(0x00403000u", dir_mid_cpp)
+            self.assertIn("win2win::linked::w2w_direct_00403000(", dir_mid_cpp)
+            cmake_txt = (out_direct / "CMakeLists.txt").read_text(encoding="utf-8")
+            self.assertIn("/GL", cmake_txt)
+
+            driver_src = """#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include "bench_leaf_mod.hpp"
+#include "bench_mid_mod.hpp"
+
+namespace {
+
+std::uint32_t __cdecl dispatch_invoke_callee(
+    std::uint32_t callee_va,
+    std::uint32_t this_va,
+    std::uint32_t arg_count,
+    std::uint32_t arg0,
+    std::uint32_t arg1,
+    std::uint32_t arg2,
+    std::uint32_t arg3) {
+    (void)this_va;
+    (void)arg_count;
+    (void)arg2;
+    (void)arg3;
+    if (callee_va == 0x00403000u) {
+        return win2win::recovered::bench_leaf_00403000(arg0, arg1);
+    }
+    return 0xDEADBEEFu;
+}
+
+std::uint32_t __cdecl dispatch_call_fn(
+    std::uint32_t callee_va,
+    std::uint32_t ecx_va,
+    std::uint32_t arg0,
+    std::uint32_t arg1,
+    std::uint32_t arg2,
+    std::uint32_t arg3) {
+    (void)ecx_va;
+    (void)arg2;
+    (void)arg3;
+    if (callee_va == 0x00403000u) {
+        return win2win::recovered::bench_leaf_00403000(arg0, arg1);
+    }
+    return 0xDEADBEEFu;
+}
+
+}  // namespace
+
+int main() {
+    win2win::recovered::BenchMidOps ops{};
+    ops.invoke_callee = &dispatch_invoke_callee;
+    ops.call_fn = &dispatch_call_fn;
+
+    constexpr std::uint32_t kIters = 20000000u;
+    std::uint32_t acc = 0x12345678u;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (std::uint32_t i = 0u; i < kIters; ++i) {
+        acc = win2win::recovered::bench_mid_00402000(acc, i, &ops);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    std::printf("CHECKSUM=0x%08X ELAPSED_MS=%.3f\\n", acc, ms);
+    return 0;
+}
+"""
+            (out_indirect / "bench_driver.cpp").write_text(driver_src, encoding="utf-8")
+            (out_direct / "bench_driver.cpp").write_text(driver_src, encoding="utf-8")
+
+            sources = ["bench_mid_mod.cpp", "bench_leaf_mod.cpp", "bench_driver.cpp"]
+            no_tel = ["/DWIN2WIN_DIRECT_CALL_NO_TELEMETRY"]
+            out_re = re.compile(r"CHECKSUM=(0x[0-9A-F]{8})\s+ELAPSED_MS=([0-9.]+)")
+
+            def _run_bench(work_dir: Path, exe: str) -> tuple[str, float]:
+                res = subprocess.run(
+                    [str(work_dir / exe)],
+                    cwd=work_dir,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, f"{exe} failed: {res.stdout} {res.stderr}")
+                m = out_re.search(res.stdout)
+                self.assertIsNotNone(m, f"Unexpected benchmark output: {res.stdout}")
+                assert m is not None
+                return m.group(1), float(m.group(2))
+
+            # Build & verify BOTH x86 and x64 with 0 /W4 /WX warnings and bit-exact parity
+            checksums: dict[str, str] = {}
+            timings_ms: dict[str, float] = {}
+            for arch in ("x86", "x64"):
+                b_ind = _compile_and_link_msvc(out_indirect, sources, f"bench_indirect_{arch}.exe", arch=arch, lto=False)
+                self.assertEqual(b_ind.returncode, 0, f"Indirect {arch} build failed:\n{b_ind.stdout}\n{b_ind.stderr}")
+                b_nolto = _compile_and_link_msvc(out_direct, sources, f"bench_direct_nolto_{arch}.exe", arch=arch, lto=False, extra_flags=no_tel)
+                self.assertEqual(b_nolto.returncode, 0, f"Direct non-LTO {arch} build failed:\n{b_nolto.stdout}\n{b_nolto.stderr}")
+                b_lto = _compile_and_link_msvc(out_direct, sources, f"bench_direct_lto_{arch}.exe", arch=arch, lto=True, extra_flags=no_tel)
+                self.assertEqual(b_lto.returncode, 0, f"Direct LTO {arch} build failed:\n{b_lto.stdout}\n{b_lto.stderr}")
+
+                c_ind, t_ind = _run_bench(out_indirect, f"bench_indirect_{arch}.exe")
+                c_nolto, t_nolto = _run_bench(out_direct, f"bench_direct_nolto_{arch}.exe")
+                c_lto, t_lto = _run_bench(out_direct, f"bench_direct_lto_{arch}.exe")
+
+                checksums[f"indirect_{arch}"] = c_ind
+                checksums[f"direct_nolto_{arch}"] = c_nolto
+                checksums[f"direct_lto_{arch}"] = c_lto
+                timings_ms[f"indirect_{arch}"] = t_ind
+                timings_ms[f"direct_nolto_{arch}"] = t_nolto
+                timings_ms[f"direct_lto_{arch}"] = t_lto
+
+                # Bit-exact parity across indirect, direct non-LTO, and direct LTO
+                self.assertEqual(c_nolto, c_ind)
+                self.assertEqual(c_lto, c_ind)
+
+            # Bit-exact parity across x86 and x64 too
+            self.assertEqual(checksums["direct_lto_x86"], checksums["direct_lto_x64"])
+
+            # Verify LTO speeds up the tight cross-TU call-graph loop on x64 and x86
+            speedup_x64 = timings_ms["direct_nolto_x64"] / max(timings_ms["direct_lto_x64"], 0.001)
+            speedup_x86 = timings_ms["direct_nolto_x86"] / max(timings_ms["direct_lto_x86"], 0.001)
+            self.assertGreater(
+                timings_ms["direct_nolto_x64"],
+                timings_ms["direct_lto_x64"],
+                f"Expected LTO to beat non-LTO on x64: timings={timings_ms}",
+            )
+            self.assertGreater(
+                timings_ms["direct_nolto_x86"],
+                timings_ms["direct_lto_x86"],
+                f"Expected LTO to beat non-LTO on x86: timings={timings_ms}",
+            )
+            print(
+                f"\n[LTO Benchmark] checksum={checksums['direct_lto_x64']} "
+                f"x64: indirect={timings_ms['indirect_x64']:.1f}ms, "
+                f"direct_noLTO={timings_ms['direct_nolto_x64']:.1f}ms, "
+                f"direct_LTO={timings_ms['direct_lto_x64']:.1f}ms ({speedup_x64:.2f}x) | "
+                f"x86: indirect={timings_ms['indirect_x86']:.1f}ms, "
+                f"direct_noLTO={timings_ms['direct_nolto_x86']:.1f}ms, "
+                f"direct_LTO={timings_ms['direct_lto_x86']:.1f}ms ({speedup_x86:.2f}x)"
+            )
 
 
 if __name__ == "__main__":

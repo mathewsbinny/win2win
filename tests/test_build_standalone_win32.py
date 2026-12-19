@@ -778,6 +778,150 @@ class TestBuildStandaloneWin32(unittest.TestCase):
                     rep_fb["verification"]["output_sha256"],
                 )
 
+    def test_use_pch_lto_and_rewrite_direct_calls_win32(self) -> None:
+        if bsw.find_vcvars32() is None and shutil.which("cl.exe") is None:
+            raise unittest.SkipTest("MSVC x86 toolchain (vcvars32.bat / cl.exe) not available")
+
+        parser = bsw._build_arg_parser()
+        default_args = parser.parse_args(["--out-dir", "out"])
+        self.assertFalse(default_args.use_pch)
+        self.assertFalse(default_args.lto)
+        self.assertTrue(default_args.rewrite_direct_calls)
+        opt_args = parser.parse_args(
+            ["--out-dir", "out", "--use-pch", "--lto", "--no-rewrite-direct-calls"]
+        )
+        self.assertTrue(opt_args.use_pch)
+        self.assertTrue(opt_args.lto)
+        self.assertFalse(opt_args.rewrite_direct_calls)
+
+        with tempfile.TemporaryDirectory(prefix="win2win_pch_lto_win32_") as tmp:
+            tmp_path = Path(tmp)
+            mod_a, mod_b, mod_c = _create_synthetic_3mod_profiles(tmp_path / "profiles")
+
+            out_baseline = tmp_path / "out_baseline"
+            rep_base = bsw.build_standalone_win32(
+                module_dirs=[mod_a, mod_b, mod_c],
+                out_dir=out_baseline,
+                exe_name="synth_base.exe",
+                launches=2,
+                entry_vas=[0x00401000],
+            )
+
+            out_pch_lto = tmp_path / "out_pch_lto"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(BUILDER_SCRIPT),
+                    "--profiles",
+                    str(mod_a),
+                    str(mod_b),
+                    str(mod_c),
+                    "--out-dir",
+                    str(out_pch_lto),
+                    "--exe-name",
+                    "synth_pch_lto.exe",
+                    "--launches",
+                    "3",
+                    "--entry-va",
+                    "0x00401000",
+                    "--use-pch",
+                    "--lto",
+                    "--rewrite-direct-calls",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"build_standalone_win32 --use-pch --lto failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+            rep_pch = json.loads(proc.stdout)
+            self.assertTrue(rep_pch["use_pch"])
+            self.assertTrue(rep_pch["lto"])
+            self.assertTrue(rep_pch["rewrite_direct_calls"])
+            self.assertEqual(rep_pch["compiler_warnings"], 0)
+            self.assertTrue(rep_pch["pe32"]["valid_pe32_x86"])
+            self.assertTrue(rep_pch["verification"]["deterministic"])
+            self.assertEqual(
+                rep_pch["verification"]["output_sha256"],
+                rep_base["verification"]["output_sha256"],
+            )
+
+            # Verify PCH + LTO response files and artifacts
+            pch_rsp = (out_pch_lto / "msvc_x86_pch.rsp").read_text(encoding="utf-8")
+            compile_rsp = (out_pch_lto / "msvc_x86_compile.rsp").read_text(encoding="utf-8")
+            link_rsp = (out_pch_lto / "msvc_x86_link.rsp").read_text(encoding="utf-8")
+            self.assertIn('/Yc"win2win_linked_decls.hpp"', pch_rsp)
+            self.assertIn("/GL", pch_rsp)
+            self.assertIn('/Yu"win2win_linked_decls.hpp"', compile_rsp)
+            self.assertIn('/FI"win2win_linked_decls.hpp"', compile_rsp)
+            self.assertIn("/GL", compile_rsp)
+            self.assertIn("/LTCG", link_rsp)
+            self.assertIn("win2win_pch.obj", link_rsp)
+            self.assertTrue((out_pch_lto / "obj" / "win2win_linked_decls.pch").is_file())
+
+    def test_omitted_entry_va_preserves_data_fnptr_adapters_win32(self) -> None:
+        """Wave 48C regression test: omitting --entry-va must NOT drop w2w_data_fnptr_* adapters
+        when re-emitting win2win_linked_decls.hpp.
+        """
+        if bsw.find_vcvars32() is None and shutil.which("cl.exe") is None:
+            raise unittest.SkipTest("MSVC x86 toolchain (vcvars32.bat / cl.exe) not available")
+
+        with tempfile.TemporaryDirectory(prefix="win2win_dfp_auto_win32_") as tmp:
+            tmp_path = Path(tmp)
+            # Build synthetic PE32 with imports + `.data` fnptr slot 0x00404000 -> 0x00403010 (recovered helper)
+            pe_path = _build_synthetic_pe32_with_imports(tmp_path / "synth_dfp.exe")
+            raw = bytearray(pe_path.read_bytes())
+            raw.extend(b"\x00" * 0x200)
+            struct.pack_into("<H", raw, 0x86, 3)  # NumberOfSections = 3
+            struct.pack_into("<I", raw, 0x98 + 56, 0x5000)  # SizeOfImage = 0x5000
+            struct.pack_into(
+                "<8sIIIIIIHHI",
+                raw,
+                0x178 + 80,
+                b".data\x00\x00\x00",
+                0x200,
+                0x4000,
+                0x200,
+                0x600,
+                0,
+                0,
+                0,
+                0,
+                0xC0000040,
+            )
+            # `.data` slot at VA 0x00404000 (file offset 0x600) -> 0x00403010 (mod_c helper)
+            struct.pack_into("<I", raw, 0x600, 0x00403010)
+            pe_path.write_bytes(bytes(raw))
+
+            mod_a, mod_b, mod_c = _create_synthetic_3mod_profiles(tmp_path / "profiles")
+            # Point mod_b's external stub 0x00999999u to the `.data` fnptr slot 0x00404000u
+            cpp_b = (mod_b / "synth_mod_b.cpp").read_text(encoding="utf-8")
+            cpp_b = cpp_b.replace("0x00999999u", "0x00404000u")
+            (mod_b / "synth_mod_b.cpp").write_text(cpp_b, encoding="utf-8")
+
+            out_dir = tmp_path / "out_dfp_auto"
+            # Explicitly OMIT --entry-va so build_standalone_win32 takes the auto-probe re-emit path!
+            rep = bsw.build_standalone_win32(
+                module_dirs=[mod_a, mod_b, mod_c],
+                out_dir=out_dir,
+                exe_name="synth_dfp_auto.exe",
+                launches=2,
+                entry_vas=None,
+                iat_pe=pe_path,
+                use_pch=True,
+            )
+            self.assertEqual(rep["compiler_warnings"], 0)
+            self.assertEqual(rep["data_fnptr_call_sites"], 1)
+            self.assertEqual(rep["unique_data_fnptr_adapters_emitted"], 1)
+            self.assertTrue(rep["pe32"]["valid_pe32_x86"])
+            self.assertTrue(rep["verification"]["deterministic"])
+            decls_txt = (out_dir / "win2win_linked_decls.hpp").read_text(encoding="utf-8")
+            self.assertIn("w2w_data_fnptr_00404000(", decls_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3823,15 +3823,17 @@ def emit_profile_from_decomp(
                     f"[[maybe_unused]] inline std::uint32_t {ext_name}(...) noexcept {{ return 0u; }}"
                 )
         stub_helper_lines.append("} // namespace")
+        profile_ns = "profile_" + re.sub(r"[^A-Za-z0-9_]", "_", profile_name)
+        ns_helper_lines: list[str] = []
         if mutable_pe_globals:
-            stub_helper_lines.append('extern "C" void __cdecl win2win_reset_pe_globals() noexcept {')
+            ns_helper_lines.append("void __cdecl win2win_reset_pe_globals() noexcept {")
             for sym in sorted(mutable_pe_globals):
                 kind, init_val = mutable_pe_globals[sym]
                 if kind == "buf64":
-                    stub_helper_lines.append(f"    std::memcpy({sym}_buf, {sym}_init, 64u);")
+                    ns_helper_lines.append(f"    std::memcpy({sym}_buf, {sym}_init, 64u);")
                 else:
-                    stub_helper_lines.append(f"    {sym} = {init_val};")
-            stub_helper_lines.append("}")
+                    ns_helper_lines.append(f"    {sym} = {init_val};")
+            ns_helper_lines.append("}")
         if has_ptr_ret_stubs:
             reset_body: list[str] = [
                 "    volatile std::uint32_t* hr = g_stub_ret_blk.headroom;",
@@ -3850,14 +3852,18 @@ def emit_profile_from_decomp(
                         f"    {{ const std::uint32_t v = win2win::ghidra_intrinsics::to_u32(&stub_ret_vtable_noop); "
                         f"std::memcpy(g_stub_ret_buf + {dst_off}u, &v, sizeof(v)); }}"
                     )
-            stub_helper_lines.append('extern "C" void __cdecl win2win_reset_stub_ret_buf() noexcept {')
-            stub_helper_lines.extend(reset_body)
-            stub_helper_lines.append("}")
+            ns_helper_lines.append("void __cdecl win2win_reset_stub_ret_buf() noexcept {")
+            ns_helper_lines.extend(reset_body)
+            ns_helper_lines.append("}")
             if any_vtable_ptr_ret:
-                stub_helper_lines.append(
-                    'extern "C" std::uintptr_t __cdecl win2win_vtable_ptr_stub(...) noexcept '
+                ns_helper_lines.append(
+                    "std::uintptr_t __cdecl win2win_vtable_ptr_stub(...) noexcept "
                     "{ return reinterpret_cast<std::uintptr_t>(g_stub_ret_buf); }"
                 )
+        if ns_helper_lines:
+            stub_helper_lines.append(f"namespace win2win::recovered::{profile_ns} {{")
+            stub_helper_lines.extend(ns_helper_lines)
+            stub_helper_lines.append(f"}} // namespace win2win::recovered::{profile_ns}")
         stub_helper_lines.append("")
     cpp_lines = [
         f'#include "{profile_name}.hpp"',
@@ -4105,14 +4111,20 @@ def emit_profile_from_decomp(
     }}"""
     )
 
+    profile_ns = "profile_" + re.sub(r"[^A-Za-z0-9_]", "_", profile_name)
     ext_decls: list[str] = []
     if mutable_pe_globals:
-        ext_decls.append('extern "C" void __cdecl win2win_reset_pe_globals() noexcept;')
+        ext_decls.append("void __cdecl win2win_reset_pe_globals() noexcept;")
     if has_ptr_ret_stubs:
-        ext_decls.append('extern "C" void __cdecl win2win_reset_stub_ret_buf() noexcept;')
+        ext_decls.append("void __cdecl win2win_reset_stub_ret_buf() noexcept;")
     if any_vtable_ptr_ret:
-        ext_decls.append('extern "C" std::uintptr_t __cdecl win2win_vtable_ptr_stub(...) noexcept;')
-    ext_decls_block = ("\n".join(ext_decls) + "\n\n") if ext_decls else ""
+        ext_decls.append("std::uintptr_t __cdecl win2win_vtable_ptr_stub(...) noexcept;")
+    ext_decls_block = (
+        f"namespace win2win::recovered::{profile_ns} {{\n"
+        + "\n".join(ext_decls)
+        + f"\n}} // namespace win2win::recovered::{profile_ns}\n"
+        + f"using namespace win2win::recovered::{profile_ns};\n\n"
+    ) if ext_decls else ""
     pe_globals_reset_call = "    win2win_reset_pe_globals();\n" if mutable_pe_globals else ""
 
     fixture_cpp = f"""#define WIN32_LEAN_AND_MEAN

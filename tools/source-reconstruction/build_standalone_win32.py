@@ -1328,12 +1328,14 @@ def _compile_standalone_msvc_x86(
     exe_name: str,
     compile_batch_size: int = 40,
     use_lld_link: bool = False,
+    use_lto: bool = False,
+    use_pch: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], float, str]:
     """Compile and link all `.cpp` files into a Win32 PE32 `.exe` with MSVC `/W4 /WX`."""
     obj_dir = out_dir / "obj"
     obj_dir.mkdir(parents=True, exist_ok=True)
 
-    base_compile_flags = [
+    common_flags = [
         "/nologo",
         "/c",
         "/MD",
@@ -1343,8 +1345,38 @@ def _compile_standalone_msvc_x86(
         "/O2",
         "/EHsc",
         "/std:c++20",
-        "/MP",
         "/bigobj",
+    ]
+    if use_lto:
+        common_flags.append("/GL")
+
+    pch_rsp: Path | None = None
+    pch_obj: Path | None = None
+    pch_use_flags: list[str] = []
+    if use_pch:
+        pch_cpp = out_dir / "win2win_pch.cpp"
+        pch_cpp.write_text('#include "win2win_linked_decls.hpp"\n', encoding="utf-8", newline="\n")
+        pch_file = obj_dir / "win2win_linked_decls.pch"
+        pch_obj = obj_dir / "win2win_pch.obj"
+        pch_rsp = out_dir / "msvc_x86_pch.rsp"
+        pch_lines = [
+            *common_flags,
+            '/Yc"win2win_linked_decls.hpp"',
+            f'/Fp"{pch_file}"',
+            f'/Fo"{obj_dir}\\\\"',
+            f'"{pch_cpp}"',
+        ]
+        pch_rsp.write_text("\r\n".join(pch_lines) + "\r\n", encoding="utf-8")
+        pch_use_flags = [
+            '/Yu"win2win_linked_decls.hpp"',
+            f'/Fp"{pch_file}"',
+            '/FI"win2win_linked_decls.hpp"',
+        ]
+
+    base_compile_flags = [
+        *common_flags,
+        "/MP",
+        *pch_use_flags,
         f'/Fo"{obj_dir}\\\\"',
     ]
 
@@ -1352,6 +1384,8 @@ def _compile_standalone_msvc_x86(
     compile_rsp = out_dir / "msvc_x86_compile.rsp"
     all_compile_lines = list(base_compile_flags)
     obj_paths: list[Path] = []
+    if pch_obj is not None:
+        obj_paths.append(pch_obj)
     src_paths: list[Path] = []
     for src in sources:
         src_path = out_dir / src
@@ -1380,9 +1414,15 @@ def _compile_standalone_msvc_x86(
         "/MACHINE:X86",
         "/Brepro",
         "/OPT:NOREF",
-        f'/OUT:"{out_dir / exe_name}"',
-        "kernel32.lib",
     ]
+    if use_lto:
+        link_lines.append("/LTCG")
+    link_lines.extend(
+        [
+            f'/OUT:"{out_dir / exe_name}"',
+            "kernel32.lib",
+        ]
+    )
     for obj in obj_paths:
         link_lines.append(f'"{obj}"')
     link_rsp.write_text("\r\n".join(link_lines) + "\r\n", encoding="utf-8")
@@ -1398,12 +1438,21 @@ def _compile_standalone_msvc_x86(
         bat_lines.append(f'call "{vcvars}" >nul')
     elif shutil.which("cl.exe") is None:
         raise RuntimeError("MSVC x86 toolchain (vcvars32.bat / cl.exe) not found")
+    if pch_rsp is not None:
+        bat_lines.append(f'cl.exe @"{pch_rsp}"')
+        bat_lines.append("if errorlevel 1 exit /b %errorlevel%")
     for brsp in batch_rsps:
         bat_lines.append(f'cl.exe @"{brsp}"')
         bat_lines.append("if errorlevel 1 exit /b %errorlevel%")
     linker_used = "link.exe"
     link_cmd = f'link.exe @"{link_rsp}"'
-    if use_lld_link:
+    if use_lld_link and use_lto:
+        print(
+            "[build_standalone_win32] --lto uses MSVC /GL+/LTCG which is incompatible with lld-link; "
+            "using MSVC link.exe.",
+            file=sys.stderr,
+        )
+    elif use_lld_link:
         lld_path = find_lld_link()
         if lld_path is not None:
             linker_used = "lld-link"
@@ -1518,6 +1567,9 @@ def build_standalone_win32(
     compile_batch_size: int = 40,
     image_bridge_pe: Path | None = None,
     use_lld_link: bool = False,
+    rewrite_direct_calls: bool = True,
+    use_lto: bool = False,
+    use_pch: bool = False,
 ) -> dict[str, object]:
     """Direct-link modules, generate Win32 runtime/harness, compile PE32 x86, and verify."""
     if not exe_name.lower().endswith(".exe"):
@@ -1542,6 +1594,8 @@ def build_standalone_win32(
         iat_pe=iat_pe,
         sym_index=sym_index,
         iat_map=iat_map,
+        rewrite_direct_calls=rewrite_direct_calls,
+        use_lto=use_lto,
     )
 
     rewritten_cpps = list(manifest["sources"])  # type: ignore[arg-type]
@@ -1557,15 +1611,32 @@ def build_standalone_win32(
             rewritten_cpps=rewritten_cpps,
             max_probes=max_auto_probes,
         )
-        # Re-emit ONLY win2win_linked_decls.hpp including adapters for the selected probe entry VAs.
+        # Re-emit ONLY win2win_linked_decls.hpp including adapters for the selected probe entry VAs
+        # while preserving all resolved direct, IAT, and data_fnptr adapters from manifest.
         used_adapter_vas: set[int] = set(probe_vas)
         used_iat_vas: set[int] = set()
+        used_data_fnptr_vas: set[int] = set()
         for mrep in manifest.get("module_reports", []):  # type: ignore[union-attr]
             if isinstance(mrep, dict):
                 for va_str in mrep.get("resolved_vas", []):
                     used_adapter_vas.add(int(va_str, 16))
                 for va_str in mrep.get("iat_bridged_vas", []):
                     used_iat_vas.add(int(va_str, 16))
+                for va_str in mrep.get("data_fnptr_vas", []):
+                    used_data_fnptr_vas.add(int(va_str, 16))
+        data_fnptr_map: dict[int, dcl.DataFnPtrSlot] = {}
+        for entry in manifest.get("resolved_data_fnptr_entries", []):  # type: ignore[union-attr]
+            if isinstance(entry, dict):
+                slot_va = int(str(entry["slot_va"]), 16)
+                used_data_fnptr_vas.add(slot_va)
+                data_fnptr_map[slot_va] = dcl.DataFnPtrSlot(
+                    slot_va=slot_va,
+                    section_name=str(entry["section"]),
+                    initial_target_va=int(str(entry["initial_target_va"]), 16),
+                    is_writable=bool(entry["is_writable"]),
+                    target_kind=str(entry["target_kind"]),
+                    target_symbol=str(entry["target_symbol"]),
+                )
         used_adapter_vas = {va for va in used_adapter_vas if va in adaptable_symbols}
         dcl.emit_linked_decls_header(
             out_path=out_path,
@@ -1574,8 +1645,11 @@ def build_standalone_win32(
             used_adapter_vas=used_adapter_vas,
             iat_map=iat_map,
             used_iat_vas=used_iat_vas,
+            data_fnptr_map=data_fnptr_map,
+            used_data_fnptr_vas=used_data_fnptr_vas,
         )
         manifest["unique_direct_adapters_emitted"] = len(used_adapter_vas)
+        manifest["unique_data_fnptr_adapters_emitted"] = len(used_data_fnptr_vas)
 
     # Emit optional clean-room PE32 image-section bridge header (zero embedded PE bytes)
     resolved_bridge_pe: Path | None = None
@@ -1637,6 +1711,8 @@ def build_standalone_win32(
         exe_name=exe_name,
         compile_batch_size=compile_batch_size,
         use_lld_link=use_lld_link,
+        use_lto=use_lto,
+        use_pch=use_pch,
     )
     if build_proc.returncode != 0:
         raise RuntimeError(
@@ -1673,9 +1749,14 @@ def build_standalone_win32(
         "adaptable_functions": len(adaptable_symbols),
         "rewritten_direct_call_sites": manifest["total_rewritten_direct_calls"],
         "iat_bridged_call_sites": manifest.get("total_iat_bridged_calls", 0),
+        "data_fnptr_call_sites": manifest.get("total_data_fnptr_calls", 0),
         "remaining_stub_call_sites": manifest["total_remaining_stub_calls"],
         "unique_direct_adapters_emitted": manifest["unique_direct_adapters_emitted"],
         "unique_iat_adapters_emitted": manifest.get("unique_iat_adapters_emitted", 0),
+        "unique_data_fnptr_adapters_emitted": manifest.get("unique_data_fnptr_adapters_emitted", 0),
+        "rewrite_direct_calls": rewrite_direct_calls,
+        "lto": use_lto,
+        "use_pch": use_pch,
         "iat_pe": str(iat_pe) if iat_pe is not None else None,
         "image_bridge_pe": str(resolved_bridge_pe) if resolved_bridge_pe is not None else None,
         "pe_image_bridge_loaded": bridge_loaded_flag,
@@ -1690,6 +1771,8 @@ def build_standalone_win32(
             "/std:c++20",
             "/MP",
             "/bigobj",
+            *(["/GL", "/LTCG"] if use_lto else []),
+            *(["/Yc", "/Yu"] if use_pch else []),
             "/MACHINE:X86",
             "/Brepro",
         ],
@@ -1786,6 +1869,24 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Use LLVM lld-link instead of MSVC link.exe when available (cleanly falls back to link.exe if not installed).",
     )
     parser.add_argument(
+        "--rewrite-direct-calls",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Rewrite resolved ops->invoke_callee / ops->call_fn sites directly into typed C++ calls (default: enabled; pass --no-rewrite-direct-calls to keep indirect ops-> dispatch).",
+    )
+    parser.add_argument(
+        "--lto",
+        action="store_true",
+        default=False,
+        help="Enable MSVC Whole Program Optimization (/GL) + Link-Time Code Generation (/LTCG) for cross-TU inlining.",
+    )
+    parser.add_argument(
+        "--use-pch",
+        action="store_true",
+        default=False,
+        help="Precompile win2win_linked_decls.hpp once via /Yc and reuse via /Yu across all module TUs.",
+    )
+    parser.add_argument(
         "--json-out",
         type=Path,
         help="Optional additional path to write win2win.standalone-win32-build.v1 JSON.",
@@ -1837,6 +1938,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         compile_batch_size=args.compile_batch_size,
         image_bridge_pe=args.image_bridge_pe,
         use_lld_link=args.use_lld_link,
+        rewrite_direct_calls=args.rewrite_direct_calls,
+        use_lto=args.lto,
+        use_pch=args.use_pch,
     )
     payload = json.dumps(report, indent=2)
     if args.json_out:

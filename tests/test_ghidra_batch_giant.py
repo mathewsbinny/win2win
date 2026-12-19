@@ -1746,7 +1746,9 @@ uint FUN_{fn_va:08x}(uint param_1)
 
             # Verify mutable DAT_00403008 + per-scenario reset hook
             self.assertIn("static std::uint32_t DAT_00403008 = 0x10000000u;", cpp_text)
-            self.assertIn('extern "C" void __cdecl win2win_reset_pe_globals() noexcept', cpp_text)
+            self.assertIn("namespace win2win::recovered::profile_synth_w47b_giant {", cpp_text)
+            self.assertIn("void __cdecl win2win_reset_pe_globals() noexcept", cpp_text)
+            self.assertNotIn('extern "C" void __cdecl win2win_reset_pe_globals() noexcept', cpp_text)
             self.assertIn("DAT_00403008 = 0x10000000u;", cpp_text)
             self.assertIn("win2win_reset_pe_globals();", fix_text)
 
@@ -1813,6 +1815,94 @@ uint FUN_{fn_va:08x}(uint param_1)
                     env=env64, capture_output=True, text=True, check=False,
                 )
                 self.assertEqual(p64.returncode, 0, msg=f"MSVC x64 failed:\n{p64.stdout}\n{p64.stderr}")
+
+    def test_wave49c_multi_profile_link_no_duplicate_symbols(self) -> None:
+        """Two Ghidra profiles with mutable PE globals & stub_ret helpers link cleanly together (0 LNK2005)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_bytes, meta = _build_synthetic_pe32()
+            pe_path = tmp_path / "synth_w49c_link.exe"
+            pe_path.write_bytes(pe_bytes)
+            va_a = meta["giant_leaf"]
+            va_b = meta["giant_caller"]
+            # Pick a valid VA in .text for a synthetic DAT_ global (read/written by C++ normalizer)
+            dat_va = 0x00401000
+
+            def _emit_one(name: str, va: int, inc: int) -> Path:
+                decomp_json = {
+                    "schema": gbg.DECOMP_SCHEMA,
+                    "tool_version": "12.1.4-mock",
+                    "functions": [{
+                        "va": f"0x{va:08x}",
+                        "size": 64,
+                        "calling_convention": "__cdecl",
+                        "return_type": "uint",
+                        "params": [{"name": "param_1", "type": "void *", "storage": "Stack[0x4]:4"}],
+                        "decompiled_c": (
+                            f"uint FUN_{va:08x}(void *param_1) {{\n"
+                            f"  int *p = (int *)FUN_00409990();\n"
+                            f"  if (p == (int *)0x0) {{ return 0; }}\n"
+                            f"  DAT_{dat_va:08x} = DAT_{dat_va:08x} + {inc}u + (uint)*p;\n"
+                            f"  return DAT_{dat_va:08x};\n"
+                            f"}}\n"
+                        ),
+                        "status": "ok",
+                        "error": None,
+                    }],
+                }
+                prof_dir = tmp_path / name
+                gbg.emit_profile_from_decomp(
+                    decomp_json,
+                    image_path=pe_path,
+                    out_dir=prof_dir,
+                    profile_name=name,
+                    zero_seed_scratch=True,
+                )
+                return prof_dir
+
+            prof_a = _emit_one("link_prof_a", va_a, 1)
+            prof_b = _emit_one("link_prof_b", va_b, 2)
+
+            cpp_a = (prof_a / "link_prof_a.cpp").read_text(encoding="utf-8")
+            cpp_b = (prof_b / "link_prof_b.cpp").read_text(encoding="utf-8")
+            self.assertIn("namespace win2win::recovered::profile_link_prof_a {", cpp_a)
+            self.assertIn("namespace win2win::recovered::profile_link_prof_b {", cpp_b)
+            self.assertIn("win2win_reset_pe_globals", cpp_a)
+            self.assertIn("win2win_reset_pe_globals", cpp_b)
+            self.assertIn("win2win_reset_stub_ret_buf", cpp_a)
+            self.assertIn("win2win_reset_stub_ret_buf", cpp_b)
+
+            # Link both profiles together into one standalone x64 executable via MSVC /W4 /WX
+            msvc64 = _find_msvc_x64_env()
+            if msvc64 is not None:
+                cl64, env64 = msvc64
+                driver_cpp = tmp_path / "combined_driver.cpp"
+                driver_cpp.write_text(
+                    '#include "link_prof_a.hpp"\n'
+                    '#include "link_prof_b.hpp"\n'
+                    "int main() {\n"
+                    f"    std::uint32_t a = win2win::recovered::fn_{va_a:08x}(nullptr);\n"
+                    f"    std::uint32_t b = win2win::recovered::fn_{va_b:08x}(nullptr);\n"
+                    "    return (a + b) == 0u ? 1 : 0;\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                out_exe = tmp_path / "combined_profiles.exe"
+                p_link = subprocess.run(
+                    [
+                        cl64, "/nologo", "/W4", "/WX", "/O2", "/std:c++20", "/EHsc",
+                        f"/I{prof_a}", f"/I{prof_b}",
+                        f"/Fe{out_exe}",
+                        str(prof_a / "link_prof_a.cpp"),
+                        str(prof_b / "link_prof_b.cpp"),
+                        str(driver_cpp),
+                    ],
+                    env=env64, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(
+                    p_link.returncode, 0,
+                    msg=f"Multi-profile link failed (duplicate symbols?):\nSTDOUT:\n{p_link.stdout}\nSTDERR:\n{p_link.stderr}",
+                )
 
 
 if __name__ == "__main__":

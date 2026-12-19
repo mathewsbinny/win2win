@@ -639,6 +639,22 @@ def main() -> None:
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_5'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_6'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_7'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_cfg_ltcg_giant_0'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_cfg_ltcg_giant_1'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_cfg_ltcg_giant_2'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_cfg_ltcg_giant_3'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_8'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_9'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_10'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_11'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_12'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_13'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_14'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_15'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_16'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_17'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_18'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_19'}",
         f"/I{RECON_ROOT / 'fixtures' / 'resource_object'}",
         HERE / "hybrid_detour.cpp",
         HERE / "bfbc2_hybrid_dll.cpp",
@@ -1062,6 +1078,10 @@ def main() -> None:
             for n in range(8)
         ],
         *[
+            RECON_ROOT / "profiles" / f"engine_bulk_cfg_ltcg_giant_{n}" / f"engine_bulk_cfg_ltcg_giant_{n}.cpp"
+            for n in range(4)
+        ],
+        *[
             (lambda n: (
                 (out / f"w2w_wrap_engine_ghidra_medium_{n}.cpp").write_text(
                     f"#define win2win_reset_stub_ret_buf win2win_reset_stub_ret_buf_gm{n}\n"
@@ -1072,7 +1092,7 @@ def main() -> None:
                 ),
                 out / f"w2w_wrap_engine_ghidra_medium_{n}.cpp",
             )[1])(n)
-            for n in range(8)
+            for n in range(20)
         ],
         RECON_ROOT / "fixtures" / "resource_object" / "resource_object.cpp",
         f"/Fe{dll_path}",
