@@ -57,6 +57,7 @@ from capstone.x86 import (
     X86_REG_ECX,
     X86_REG_EDI,
     X86_REG_EDX,
+    X86_REG_ES,
     X86_REG_ESI,
     X86_REG_ESP,
     X86_REG_FS,
@@ -99,6 +100,8 @@ MAX_STEP_BUDGET = 65536
 MAX_EMU_INSNS = 262144
 MAX_STRUCTURED_NESTING = 56
 MAX_LAZY_PE_PAGES = 16
+MAX_DYNAMIC_INDIRECT_STUBS = 32
+RDTSC_CONST_VAL = 0x000000010000002A
 
 LTCG_GPR_ORDER: tuple[str, ...] = ("eax", "edx", "ebx", "esi", "edi")
 LTCG_XMM_ORDER: tuple[str, ...] = tuple(f"xmm{i}" for i in range(8))
@@ -143,6 +146,8 @@ CALLEE_RET_BUF_VA = 0x51000000
 CALLEE_RET_BUF_SIZE = 0x40000  # 256 KiB scratch backing for callee return pointers (0x51000011 + idx*0x137)
 IAT_RET_BUF_VA = 0x52000000
 IAT_RET_BUF_SIZE = 0x10000  # 64 KiB scratch backing for IAT return pointers (0x52000011 + idx*0x137)
+INDIRECT_RET_BUF_VA = 0x53000000
+INDIRECT_RET_BUF_SIZE = 0x10000  # 64 KiB scratch backing for dynamic indirect-call return pointers (0x53000011 + idx*0x137)
 
 TRAMP_BASE_VA = 0x20010000
 TRAMP_STRIDE = 0x60
@@ -240,6 +245,16 @@ JCC_COND: dict[str, str] = {
 
 SETCC_COND: dict[str, str] = {f"set{k[1:]}": v for k, v in JCC_COND.items()}
 CMOVCC_COND: dict[str, str] = {f"cmov{k[1:]}": v for k, v in JCC_COND.items()}
+FCMOVCC_COND: dict[str, str] = {
+    "fcmovb": "st.cf",
+    "fcmove": "st.zf",
+    "fcmovbe": "(st.cf || st.zf)",
+    "fcmovu": "st.pf",
+    "fcmovnb": "!st.cf",
+    "fcmovne": "!st.zf",
+    "fcmovnbe": "(!st.cf && !st.zf)",
+    "fcmovnu": "!st.pf",
+}
 
 SUPPORTED_MNEMONICS: frozenset[str] = frozenset(
     {
@@ -248,18 +263,32 @@ SUPPORTED_MNEMONICS: frozenset[str] = frozenset(
         *JCC_COND.keys(),
         *SETCC_COND.keys(),
         *CMOVCC_COND.keys(),
+        *FCMOVCC_COND.keys(),
         # Data movement & stack
         "mov", "movzx", "movsx", "lea", "xchg", "bswap", "push", "pop", "leave",
-        "cdq", "cwde", "cbw", "cwd", "sahf", "lahf",
-        # Integer ALU
+        "pushal", "pushad", "popal", "popad", "pushfd", "popfd",
+        "cdq", "cwde", "cbw", "cwd", "sahf", "lahf", "xlatb", "salc",
+        "clc", "stc", "cmc", "cld", "std", "rdtsc",
+        "prefetchnta", "prefetcht0", "prefetcht1", "prefetcht2", "prefetchw",
+        "wait", "fwait", "pause", "lfence", "mfence", "sfence",
+        # Integer ALU & LOCK atomics
         "add", "adc", "sub", "sbb", "inc", "dec", "neg", "not",
         "and", "or", "xor", "test", "cmp",
         "imul", "mul", "idiv", "div",
-        "shl", "sal", "shr", "sar", "rol", "ror", "shld", "shrd",
+        "shl", "sal", "shr", "sar", "rol", "ror", "rcl", "rcr", "shld", "shrd",
         "bt", "bts", "btr", "btc", "bsf", "bsr", "xadd", "cmpxchg",
+        "lock xadd", "lock cmpxchg", "lock inc", "lock dec",
+        "lock add", "lock sub", "lock and", "lock or", "lock xor",
+        "lock xchg", "lock neg", "lock not", "lock bts", "lock btr", "lock btc",
         # String ops
         "movsb", "movsw", "movsd", "stosb", "stosw", "stosd",
         "rep movsb", "rep movsw", "rep movsd", "rep stosb", "rep stosw", "rep stosd",
+        "lodsb", "lodsw", "lodsd", "rep lodsb", "rep lodsw", "rep lodsd",
+        "cmpsb", "cmpsw", "repe cmpsb", "repe cmpsw", "repe cmpsd",
+        "repne cmpsb", "repne cmpsw", "repne cmpsd",
+        "scasb", "scasw", "scasd",
+        "repe scasb", "repe scasw", "repe scasd",
+        "repne scasb", "repne scasw", "repne scasd",
         # SSE / SSE2 scalar & packed
         "movss", "addss", "subss", "mulss", "divss", "sqrtss", "minss", "maxss",
         "rcpss", "rsqrtss", "comiss", "ucomiss", "cmpss",
@@ -290,11 +319,12 @@ SUPPORTED_MNEMONICS: frozenset[str] = frozenset(
         "cvtdq2pd", "cvtpd2dq", "cvttpd2dq", "movmskps",
         # x87 FPU
         "fld", "fst", "fstp", "fild", "fist", "fistp", "fisttp",
-        "fldz", "fld1", "fldpi", "fchs", "fabs", "fsqrt", "fxch",
-        "fadd", "faddp", "fiadd", "fsub", "fsubp", "fsubr", "fsubrp", "fisub",
-        "fmul", "fmulp", "fimul", "fdiv", "fdivp", "fdivr", "fdivrp", "fidiv",
+        "fldz", "fld1", "fldpi", "fldln2", "fldlg2", "fldl2e", "fldl2t",
+        "fchs", "fabs", "fsqrt", "fxch", "ftst", "frndint",
+        "fadd", "faddp", "fiadd", "fsub", "fsubp", "fsubr", "fsubrp", "fisub", "fisubr",
+        "fmul", "fmulp", "fimul", "fdiv", "fdivp", "fdivr", "fdivrp", "fidiv", "fidivr",
         "fcom", "fcomp", "fcompp", "fucom", "fucomp", "fucompp",
-        "fcomi", "fcomip", "fucomi", "fucomip",
+        "fcomi", "fcomip", "fcompi", "fucomi", "fucomip", "fucompi",
         "fnstsw", "fstsw", "fnstcw", "fstcw", "fldcw", "fclex", "fnclex",
     }
 )
@@ -407,6 +437,8 @@ class CFGFunction:
     use_ptr_seed: bool = False
     mutates_ptr_pool: bool = False
     lazy_pe_pages: dict[int, bool] = field(default_factory=dict)  # page_va -> force_writable
+    dynamic_indirect_callees: set[int] = field(default_factory=set)
+    rdtsc_sites: set[int] = field(default_factory=set)
     family: str = "cfg_general"
     reject_reason: str = ""
 
@@ -860,6 +892,34 @@ def _try_extract_switch_table(
     return SwitchInfo(index_reg=idx_reg, table_va=table_va, cases=cases)
 
 
+_STRING_ES_MNEMONICS: frozenset[str] = frozenset(
+    {
+        "movsb", "movsw", "movsd", "rep movsb", "rep movsw", "rep movsd",
+        "stosb", "stosw", "stosd", "rep stosb", "rep stosw", "rep stosd",
+        "cmpsb", "cmpsw", "cmpsd", "repe cmpsb", "repe cmpsw", "repe cmpsd",
+        "repne cmpsb", "repne cmpsw", "repne cmpsd",
+        "scasb", "scasw", "scasd", "repe scasb", "repe scasw", "repe scasd",
+        "repne scasb", "repne scasw", "repne scasd",
+    }
+)
+
+
+def _is_string_es_mem(mn: str, op: dict[str, Any]) -> bool:
+    """Return True for implicit `es:[edi]` memory operand on flat-32 string instructions."""
+    return (
+        mn in _STRING_ES_MNEMONICS
+        and op["type"] == X86_OP_MEM
+        and op["seg"] == X86_REG_ES
+        and op["base"] == X86_REG_EDI
+        and op["index"] == X86_REG_INVALID
+        and op["disp"] == 0
+    )
+
+
+def _has_xmm_op(ops: list[dict[str, Any]]) -> bool:
+    return any(op["type"] == X86_OP_REG and op["reg"] in XMM_MAP for op in ops)
+
+
 def _is_fs_seh_mem(op: dict[str, Any]) -> bool:
     """Return True for standard MSVC x86 SEH/TEB `fs:[disp]` direct memory accesses."""
     return (
@@ -936,6 +996,8 @@ def build_cfg_function(
                 if op["type"] == X86_OP_MEM and op["seg"] != X86_REG_INVALID:
                     if allow_seh and _is_fs_seh_mem(op):
                         func.has_seh = True
+                    elif _is_string_es_mem(mn, op):
+                        pass
                     else:
                         func.reject_reason = "segment_override"
                         return func
@@ -963,8 +1025,10 @@ def build_cfg_function(
             if mn in PACKED_SSE_MNEMONICS:
                 func.has_packed_sse = True
                 func.packed_sse_ops.add(mn)
-            if mn.startswith("f") and mn != "fnop":
+            if mn.startswith("f") and mn not in ("fnop", "fwait"):
                 func.has_x87 = True
+            if mn == "rdtsc":
+                func.rdtsc_sites.add(va)
 
             # Control flow handling
             if mn in ("ret", "retn"):
@@ -1189,7 +1253,7 @@ def build_cfg_function(
                             continue
                         addr = u32(disp)
                         if addr in view.iat_map:
-                            pass
+                            func.iat_callees.add(addr)
                         elif view.is_rdata(addr):
                             func.rdata_reads.add(addr)
                         elif view.is_writable(addr):
@@ -1309,7 +1373,7 @@ def _insn_gpr_rw(di: DecodedInsn) -> tuple[set[str], set[str]]:
     """Return (reads, full_writes) of GPRs and XMMs for CFG backward liveness."""
     reads: set[str] = set()
     writes: set[str] = set()
-    mn = di.mnemonic
+    mn = di.mnemonic[5:] if di.mnemonic.startswith("lock ") else di.mnemonic
 
     # Special case: xor reg, reg or sub reg, reg -> pure write (zero idiom)
     if mn in ("xor", "sub") and len(di.operands) == 2:
@@ -1414,7 +1478,7 @@ def _insn_gpr_rw(di: DecodedInsn) -> tuple[set[str], set[str]]:
             if g:
                 reads.add(g)
         writes.update(("eax", "edx"))
-    elif mn in ("movsb", "movsw") or (mn == "movsd" and len(di.operands) == 0):
+    elif mn in ("movsb", "movsw") or (mn == "movsd" and not _has_xmm_op(di.operands)):
         reads.update(("esi", "edi"))
         writes.update(("esi", "edi"))
     elif mn in ("rep movsb", "rep movsw", "rep movsd"):
@@ -1426,6 +1490,38 @@ def _insn_gpr_rw(di: DecodedInsn) -> tuple[set[str], set[str]]:
     elif mn in ("rep stosb", "rep stosw", "rep stosd"):
         reads.update(("eax", "ecx", "edi"))
         writes.update(("ecx", "edi"))
+    elif mn in ("lodsb", "lodsw", "lodsd"):
+        reads.add("esi")
+        writes.add("esi")
+        if mn == "lodsd":
+            writes.add("eax")
+        else:
+            reads.add("eax")
+    elif mn in ("rep lodsb", "rep lodsw", "rep lodsd"):
+        reads.update(("eax", "ecx", "esi"))
+        writes.update(("ecx", "esi"))
+    elif mn in ("cmpsb", "cmpsw") or (mn == "cmpsd" and not _has_xmm_op(di.operands)):
+        reads.update(("esi", "edi"))
+        writes.update(("esi", "edi"))
+    elif mn in ("repe cmpsb", "repe cmpsw", "repe cmpsd", "repne cmpsb", "repne cmpsw", "repne cmpsd"):
+        reads.update(("ecx", "esi", "edi"))
+        writes.update(("ecx", "esi", "edi"))
+    elif mn in ("scasb", "scasw", "scasd"):
+        reads.update(("eax", "edi"))
+        writes.add("edi")
+    elif mn in ("repe scasb", "repe scasw", "repe scasd", "repne scasb", "repne scasw", "repne scasd"):
+        reads.update(("eax", "ecx", "edi"))
+        writes.update(("ecx", "edi"))
+    elif mn == "rdtsc":
+        writes.update(("eax", "edx"))
+    elif mn == "xlatb":
+        reads.update(("eax", "ebx"))
+    elif mn == "salc":
+        reads.add("eax")
+    elif mn in ("pushal", "pushad"):
+        reads.update(("eax", "ecx", "edx", "ebx", "ebp", "esi", "edi"))
+    elif mn in ("popal", "popad"):
+        writes.update(("eax", "ecx", "edx", "ebx", "ebp", "esi", "edi"))
     elif mn in ("jecxz", "loop", "loope", "loopne"):
         reads.add("ecx")
     else:
@@ -1508,6 +1604,7 @@ struct CfgCpuState {{
     bool sf;
     bool of;
     bool pf;
+    bool df;
     std::uint32_t step_budget;
     std::uint32_t seh_chain;
     XmmVal xmm[8];
@@ -1531,6 +1628,7 @@ struct CfgCpuState {{
     st.sf = false;
     st.of = false;
     st.pf = false;
+    st.df = false;
     st.step_budget = 0u;
     st.seh_chain = 0u;
     for (int i = 0; i < 8; ++i) {{
@@ -1879,6 +1977,10 @@ struct CfgCpuState {{
     return st.fpu_st[(st.fpu_top + idx) & 7];
 }}
 
+[[maybe_unused]] inline void set_df(CfgCpuState& st, bool val) {{
+    st.df = val;
+}}
+
 }} // namespace
 """
 
@@ -1989,10 +2091,14 @@ def _lift_single_insn(
     self_impl_name: str | None = None,
     emit_simd_intrinsics: bool = True,
 ) -> None:
-    mn = di.mnemonic
+    mn = di.mnemonic[5:] if di.mnemonic.startswith("lock ") else di.mnemonic
     ops = di.operands
 
-    if mn in ("nop", "fnop", "fclex", "fnclex", "fldcw"):
+    if mn in (
+        "nop", "fnop", "fclex", "fnclex", "fldcw",
+        "prefetchnta", "prefetcht0", "prefetcht1", "prefetcht2", "prefetchw",
+        "wait", "fwait", "pause", "lfence", "mfence", "sfence",
+    ):
         return
 
     # --- Control Flow ---
@@ -2169,6 +2275,55 @@ def _lift_single_insn(
         lines.append(f"{ind}{{ std::uint32_t ah_ = 2u | (st.cf ? 1u : 0u) | (st.pf ? 4u : 0u) | (st.zf ? 0x40u : 0u) | (st.sf ? 0x80u : 0u); st.eax = (st.eax & 0xFFFF00FFu) | (ah_ << 8); }}")
         return
 
+    if mn == "clc":
+        lines.append(f"{ind}st.cf = false;")
+        return
+
+    if mn == "stc":
+        lines.append(f"{ind}st.cf = true;")
+        return
+
+    if mn == "cmc":
+        lines.append(f"{ind}st.cf = !st.cf;")
+        return
+
+    if mn == "cld":
+        lines.append(f"{ind}set_df(st, false);")
+        return
+
+    if mn == "std":
+        lines.append(f"{ind}set_df(st, true);")
+        return
+
+    if mn == "salc":
+        lines.append(f"{ind}st.eax = (st.eax & 0xFFFFFF00u) | (st.cf ? 0xFFu : 0u);")
+        return
+
+    if mn == "xlatb":
+        lines.append(f"{ind}st.eax = (st.eax & 0xFFFFFF00u) | static_cast<std::uint32_t>(mem_r8(st, ops, st.ebx + (st.eax & 0xFFu)));")
+        return
+
+    if mn in ("pushal", "pushad"):
+        lines.append(f"{ind}{{ std::uint32_t esp0_ = st.esp; push32(st, ops, st.eax); push32(st, ops, st.ecx); push32(st, ops, st.edx); push32(st, ops, st.ebx); push32(st, ops, esp0_); push32(st, ops, st.ebp); push32(st, ops, st.esi); push32(st, ops, st.edi); }}")
+        return
+
+    if mn in ("popal", "popad"):
+        lines.append(f"{ind}{{ st.edi = pop32(st, ops); st.esi = pop32(st, ops); st.ebp = pop32(st, ops); (void)pop32(st, ops); st.ebx = pop32(st, ops); st.edx = pop32(st, ops); st.ecx = pop32(st, ops); st.eax = pop32(st, ops); }}")
+        return
+
+    if mn == "pushfd":
+        lines.append(f"{ind}push32(st, ops, 0x202u | (st.cf ? 1u : 0u) | (st.pf ? 4u : 0u) | (st.zf ? 0x40u : 0u) | (st.sf ? 0x80u : 0u) | (st.df ? 0x400u : 0u) | (st.of ? 0x800u : 0u));")
+        return
+
+    if mn == "popfd":
+        lines.append(f"{ind}{{ std::uint32_t fl_ = pop32(st, ops); st.cf = (fl_ & 1u) != 0u; st.pf = (fl_ & 4u) != 0u; st.zf = (fl_ & 0x40u) != 0u; st.sf = (fl_ & 0x80u) != 0u; st.df = (fl_ & 0x400u) != 0u; st.of = (fl_ & 0x800u) != 0u; }}")
+        return
+
+    if mn == "rdtsc":
+        lines.append(f"{ind}st.eax = {u32(RDTSC_CONST_VAL):#010x}u;")
+        lines.append(f"{ind}st.edx = {u32(RDTSC_CONST_VAL >> 32):#010x}u;")
+        return
+
     if mn in SETCC_COND:
         lines.append(f"{ind}{_emit_write_op(ops[0], f'({SETCC_COND[mn]} ? 1u : 0u)', 8)}")
         return
@@ -2249,32 +2404,107 @@ def _lift_single_insn(
             lines.append(f"{ind}{{ std::uint32_t c_ = ({cnt_e}) & {bits - 1}u; std::uint32_t v_ = {_emit_read_op(ops[0], bits)}; if (c_ != 0u) {{ v_ = (v_ >> c_) | (v_ << ({bits}u - c_)); st.cf = ((v_ >> {bits - 1}u) & 1u) != 0u; }} {_emit_write_op(ops[0], 'v_', bits)} }}")
         return
 
+    if mn in ("rcl", "rcr"):
+        bits = ops[0]["size"] * 8
+        mask = "0xFFFFFFFFull" if bits == 32 else f"{(1 << bits) - 1:#x}ull"
+        ext_mask = f"{(1 << (bits + 1)) - 1:#x}ull"
+        cnt_e = _emit_read_op(ops[1], 8) if len(ops) > 1 else "1u"
+        if mn == "rcl":
+            lines.append(
+                f"{ind}{{ std::uint32_t raw_c_ = ({cnt_e}) & 31u; std::uint32_t c_ = raw_c_ % {bits + 1}u; "
+                f"if (c_ != 0u) {{ std::uint64_t ext_ = (static_cast<std::uint64_t>({_emit_read_op(ops[0], bits)}) & {mask}) | (st.cf ? (1ull << {bits}u) : 0ull); "
+                f"std::uint64_t rot_ = ((ext_ << c_) | (ext_ >> ({bits + 1}u - c_))) & {ext_mask}; "
+                f"std::uint32_t r_ = static_cast<std::uint32_t>(rot_ & {mask}); "
+                f"st.cf = ((rot_ >> {bits}u) & 1ull) != 0ull; "
+                f"if (raw_c_ == 1u) st.of = ((((r_ >> {bits - 1}u) & 1u) != 0u) != st.cf); "
+                f"{_emit_write_op(ops[0], 'r_', bits)} }} }}"
+            )
+        else:
+            lines.append(
+                f"{ind}{{ std::uint32_t raw_c_ = ({cnt_e}) & 31u; std::uint32_t c_ = raw_c_ % {bits + 1}u; "
+                f"if (c_ != 0u) {{ std::uint64_t ext_ = (static_cast<std::uint64_t>({_emit_read_op(ops[0], bits)}) & {mask}) | (st.cf ? (1ull << {bits}u) : 0ull); "
+                f"std::uint64_t rot_ = ((ext_ >> c_) | (ext_ << ({bits + 1}u - c_))) & {ext_mask}; "
+                f"std::uint32_t r_ = static_cast<std::uint32_t>(rot_ & {mask}); "
+                f"st.cf = ((rot_ >> {bits}u) & 1ull) != 0ull; "
+                f"if (raw_c_ == 1u) st.of = ((((r_ >> {bits - 1}u) ^ (r_ >> {bits - 2}u)) & 1u) != 0u); "
+                f"{_emit_write_op(ops[0], 'r_', bits)} }} }}"
+            )
+        return
+
     if mn in ("shld", "shrd"):
+        bits = ops[0]["size"] * 8
+        mask = "0xFFFFFFFFu" if bits == 32 else f"{(1 << bits) - 1:#x}u"
+        sign_bit = f"0x{1 << (bits - 1):x}u"
         cnt_e = _emit_read_op(ops[2], 8)
         if mn == "shld":
-            lines.append(f"{ind}{{ std::uint32_t c_ = ({cnt_e}) & 31u; if (c_ != 0u) {{ std::uint64_t hi_ = {_emit_read_op(ops[0], 32)}; std::uint64_t lo_ = {_emit_read_op(ops[1], 32)}; std::uint32_t r_ = static_cast<std::uint32_t>(((hi_ << 32) | lo_) >> (32u - c_)); st.cf = ((hi_ >> (32u - c_)) & 1u) != 0u; set_flags_logic(st, r_, 32u); {_emit_write_op(ops[0], 'r_', 32)} }} }}")
+            lines.append(
+                f"{ind}{{ std::uint32_t c_ = ({cnt_e}) & 31u; if (c_ != 0u && c_ <= {bits}u) {{ "
+                f"std::uint64_t hi_ = {_emit_read_op(ops[0], bits)} & {mask}; "
+                f"std::uint64_t lo_ = {_emit_read_op(ops[1], bits)} & {mask}; "
+                f"std::uint32_t r_ = static_cast<std::uint32_t>(((hi_ << {bits}u) | lo_) >> ({bits}u - c_)) & {mask}; "
+                f"bool cf_ = ((hi_ >> ({bits}u - c_)) & 1ull) != 0ull; "
+                f"set_flags_logic(st, r_, {bits}u); st.cf = cf_; "
+                f"if (c_ == 1u) st.of = (((r_ ^ static_cast<std::uint32_t>(hi_)) & {sign_bit}) != 0u); "
+                f"{_emit_write_op(ops[0], 'r_', bits)} }} }}"
+            )
         else:
-            lines.append(f"{ind}{{ std::uint32_t c_ = ({cnt_e}) & 31u; if (c_ != 0u) {{ std::uint64_t lo_ = {_emit_read_op(ops[0], 32)}; std::uint64_t hi_ = {_emit_read_op(ops[1], 32)}; std::uint32_t r_ = static_cast<std::uint32_t>(((hi_ << 32) | lo_) >> c_); st.cf = ((lo_ >> (c_ - 1u)) & 1u) != 0u; set_flags_logic(st, r_, 32u); {_emit_write_op(ops[0], 'r_', 32)} }} }}")
+            lines.append(
+                f"{ind}{{ std::uint32_t c_ = ({cnt_e}) & 31u; if (c_ != 0u && c_ <= {bits}u) {{ "
+                f"std::uint64_t lo_ = {_emit_read_op(ops[0], bits)} & {mask}; "
+                f"std::uint64_t hi_ = {_emit_read_op(ops[1], bits)} & {mask}; "
+                f"std::uint32_t r_ = static_cast<std::uint32_t>(((hi_ << {bits}u) | lo_) >> c_) & {mask}; "
+                f"bool cf_ = ((lo_ >> (c_ - 1u)) & 1ull) != 0ull; "
+                f"set_flags_logic(st, r_, {bits}u); st.cf = cf_; "
+                f"if (c_ == 1u) st.of = (((r_ ^ static_cast<std::uint32_t>(lo_)) & {sign_bit}) != 0u); "
+                f"{_emit_write_op(ops[0], 'r_', bits)} }} }}"
+            )
         return
 
     if mn in ("bt", "bts", "btr", "btc"):
-        lines.append(f"{ind}{{ std::uint32_t b_ = ({_emit_read_op(ops[1], 32)}) & 31u; std::uint32_t v_ = {_emit_read_op(ops[0], 32)}; st.cf = ((v_ >> b_) & 1u) != 0u;")
-        if mn == "bts":
-            lines.append(f"{ind}  {_emit_write_op(ops[0], 'v_ | (1u << b_)', 32)}")
-        elif mn == "btr":
-            lines.append(f"{ind}  {_emit_write_op(ops[0], 'v_ & ~(1u << b_)', 32)}")
-        elif mn == "btc":
-            lines.append(f"{ind}  {_emit_write_op(ops[0], 'v_ ^ (1u << b_)', 32)}")
-        lines.append(f"{ind}}}")
+        bits = ops[0]["size"] * 8
+        if ops[0]["type"] == X86_OP_MEM and ops[1]["type"] == X86_OP_REG:
+            rf = "mem_r16" if bits == 16 else "mem_r32"
+            wf = "mem_w16" if bits == 16 else "mem_w32"
+            cast_t = "std::uint16_t" if bits == 16 else "std::uint32_t"
+            bi_expr = (
+                f"static_cast<std::int32_t>(static_cast<std::int16_t>({_emit_read_op(ops[1], 16)}))"
+                if bits == 16
+                else f"static_cast<std::int32_t>({_emit_read_op(ops[1], 32)})"
+            )
+            lines.append(
+                f"{ind}{{ std::int32_t bi_ = {bi_expr}; "
+                f"std::int32_t woff_ = (bi_ >= 0) ? (bi_ / {bits}) : -((-bi_ + {bits - 1}) / {bits}); "
+                f"std::uint32_t b_ = static_cast<std::uint32_t>(bi_ - woff_ * {bits}); "
+                f"std::uint32_t addr_ = ({_emit_mem_addr(ops[0])}) + static_cast<std::uint32_t>(woff_) * {bits // 8}u; "
+                f"std::uint32_t v_ = static_cast<std::uint32_t>({rf}(st, ops, addr_)); st.cf = ((v_ >> b_) & 1u) != 0u;"
+            )
+            if mn == "bts":
+                lines.append(f"{ind}  {wf}(st, ops, addr_, static_cast<{cast_t}>(v_ | (1u << b_)));")
+            elif mn == "btr":
+                lines.append(f"{ind}  {wf}(st, ops, addr_, static_cast<{cast_t}>(v_ & ~(1u << b_)));")
+            elif mn == "btc":
+                lines.append(f"{ind}  {wf}(st, ops, addr_, static_cast<{cast_t}>(v_ ^ (1u << b_)));")
+            lines.append(f"{ind}}}")
+        else:
+            lines.append(f"{ind}{{ std::uint32_t b_ = ({_emit_read_op(ops[1], bits)}) & {bits - 1}u; std::uint32_t v_ = {_emit_read_op(ops[0], bits)}; st.cf = ((v_ >> b_) & 1u) != 0u;")
+            if mn == "bts":
+                lines.append(f"{ind}  {_emit_write_op(ops[0], 'v_ | (1u << b_)', bits)}")
+            elif mn == "btr":
+                lines.append(f"{ind}  {_emit_write_op(ops[0], 'v_ & ~(1u << b_)', bits)}")
+            elif mn == "btc":
+                lines.append(f"{ind}  {_emit_write_op(ops[0], 'v_ ^ (1u << b_)', bits)}")
+            lines.append(f"{ind}}}")
         return
 
     if mn in ("bsf", "bsr"):
-        lines.append(f"{ind}{{ std::uint32_t v_ = {_emit_read_op(ops[1], 32)}; st.zf = (v_ == 0u); if (v_ != 0u) {{ std::uint32_t idx_ = {'0u' if mn == 'bsf' else '31u'};")
+        bits = ops[0]["size"] * 8
+        mask = "0xFFFFFFFFu" if bits == 32 else f"{(1 << bits) - 1:#x}u"
+        lines.append(f"{ind}{{ std::uint32_t v_ = {_emit_read_op(ops[1], bits)} & {mask}; st.zf = (v_ == 0u); if (v_ != 0u) {{ std::uint32_t idx_ = {'0u' if mn == 'bsf' else f'{bits - 1}u'};")
         if mn == "bsf":
             lines.append(f"{ind}  while ((v_ & (1u << idx_)) == 0u) ++idx_;")
         else:
             lines.append(f"{ind}  while ((v_ & (1u << idx_)) == 0u) --idx_;")
-        lines.append(f"{ind}  {_emit_write_op(ops[0], 'idx_', 32)} }} }}")
+        lines.append(f"{ind}  {_emit_write_op(ops[0], 'idx_', bits)} }} }}")
         return
 
     if mn == "imul":
@@ -2298,33 +2528,86 @@ def _lift_single_insn(
         lines.append(f"{ind}{{ std::int32_t d_ = static_cast<std::int32_t>({_emit_read_op(ops[0], 32)}); if (d_ != 0) {{ std::int64_t num_ = static_cast<std::int64_t>((static_cast<std::uint64_t>(st.edx) << 32) | st.eax); st.eax = static_cast<std::uint32_t>(num_ / d_); st.edx = static_cast<std::uint32_t>(num_ % d_); }} }}")
         return
 
-    # --- String ops (rep movs/stos) ---
+    # --- String ops (movs/stos/lods/cmps/scas respecting DF flag) ---
     if mn in ("rep movsd", "rep movsb", "rep movsw"):
         w = {"rep movsb": 1, "rep movsw": 2, "rep movsd": 4}[mn]
         rf = {1: "mem_r8", 2: "mem_r16", 4: "mem_r32"}[w]
         wf = {1: "mem_w8", 2: "mem_w16", 4: "mem_w32"}[w]
-        lines.append(f"{ind}while (st.ecx != 0u && ++st.step_budget <= kStepBudgetMax) {{ {wf}(st, ops, st.edi, {rf}(st, ops, st.esi)); st.esi += {w}u; st.edi += {w}u; --st.ecx; }}")
+        lines.append(f"{ind}{{ std::uint32_t step_ = st.df ? {u32(-w):#x}u : {w}u; while (st.ecx != 0u && ++st.step_budget <= kStepBudgetMax) {{ {wf}(st, ops, st.edi, {rf}(st, ops, st.esi)); st.esi += step_; st.edi += step_; --st.ecx; }} }}")
         return
 
     if mn in ("rep stosd", "rep stosb", "rep stosw"):
         w = {"rep stosb": 1, "rep stosw": 2, "rep stosd": 4}[mn]
         wf = {1: "mem_w8", 2: "mem_w16", 4: "mem_w32"}[w]
         val_e = {1: "static_cast<std::uint8_t>(st.eax & 0xFFu)", 2: "static_cast<std::uint16_t>(st.eax & 0xFFFFu)", 4: "st.eax"}[w]
-        lines.append(f"{ind}while (st.ecx != 0u && ++st.step_budget <= kStepBudgetMax) {{ {wf}(st, ops, st.edi, {val_e}); st.edi += {w}u; --st.ecx; }}")
+        lines.append(f"{ind}{{ std::uint32_t step_ = st.df ? {u32(-w):#x}u : {w}u; while (st.ecx != 0u && ++st.step_budget <= kStepBudgetMax) {{ {wf}(st, ops, st.edi, {val_e}); st.edi += step_; --st.ecx; }} }}")
         return
 
-    if mn in ("movsb", "movsw", "movsd") and not ops:
+    if mn in ("movsb", "movsw") or (mn == "movsd" and not _has_xmm_op(ops)):
         w = {"movsb": 1, "movsw": 2, "movsd": 4}[mn]
         rf = {1: "mem_r8", 2: "mem_r16", 4: "mem_r32"}[w]
         wf = {1: "mem_w8", 2: "mem_w16", 4: "mem_w32"}[w]
-        lines.append(f"{ind}{{ {wf}(st, ops, st.edi, {rf}(st, ops, st.esi)); st.esi += {w}u; st.edi += {w}u; }}")
+        lines.append(f"{ind}{{ std::uint32_t step_ = st.df ? {u32(-w):#x}u : {w}u; {wf}(st, ops, st.edi, {rf}(st, ops, st.esi)); st.esi += step_; st.edi += step_; }}")
         return
 
     if mn in ("stosb", "stosw", "stosd"):
         w = {"stosb": 1, "stosw": 2, "stosd": 4}[mn]
         wf = {1: "mem_w8", 2: "mem_w16", 4: "mem_w32"}[w]
         val_e = {1: "static_cast<std::uint8_t>(st.eax & 0xFFu)", 2: "static_cast<std::uint16_t>(st.eax & 0xFFFFu)", 4: "st.eax"}[w]
-        lines.append(f"{ind}{{ {wf}(st, ops, st.edi, {val_e}); st.edi += {w}u; }}")
+        lines.append(f"{ind}{{ std::uint32_t step_ = st.df ? {u32(-w):#x}u : {w}u; {wf}(st, ops, st.edi, {val_e}); st.edi += step_; }}")
+        return
+
+    if mn in ("lodsb", "lodsw", "lodsd", "rep lodsb", "rep lodsw", "rep lodsd"):
+        is_rep = mn.startswith("rep ")
+        base_s = mn[4:] if is_rep else mn
+        w = {"lodsb": 1, "lodsw": 2, "lodsd": 4}[base_s]
+        rf = {1: "mem_r8", 2: "mem_r16", 4: "mem_r32"}[w]
+        assign_e = {
+            1: f"st.eax = (st.eax & 0xFFFFFF00u) | static_cast<std::uint32_t>({rf}(st, ops, st.esi));",
+            2: f"st.eax = (st.eax & 0xFFFF0000u) | static_cast<std::uint32_t>({rf}(st, ops, st.esi));",
+            4: f"st.eax = {rf}(st, ops, st.esi);",
+        }[w]
+        if is_rep:
+            lines.append(f"{ind}{{ std::uint32_t step_ = st.df ? {u32(-w):#x}u : {w}u; while (st.ecx != 0u && ++st.step_budget <= kStepBudgetMax) {{ {assign_e} st.esi += step_; --st.ecx; }} }}")
+        else:
+            lines.append(f"{ind}{{ std::uint32_t step_ = st.df ? {u32(-w):#x}u : {w}u; {assign_e} st.esi += step_; }}")
+        return
+
+    if mn in ("cmpsb", "cmpsw") or (mn == "cmpsd" and not _has_xmm_op(ops)) or mn in (
+        "repe cmpsb", "repe cmpsw", "repe cmpsd", "repne cmpsb", "repne cmpsw", "repne cmpsd"
+    ):
+        is_repe = mn.startswith("repe ")
+        is_repne = mn.startswith("repne ")
+        base_s = mn.split()[-1]
+        w = {"cmpsb": 1, "cmpsw": 2, "cmpsd": 4}[base_s]
+        bits = w * 8
+        rf = {1: "mem_r8", 2: "mem_r16", 4: "mem_r32"}[w]
+        cmp_body = f"(void)alu_sub(st, static_cast<std::uint32_t>({rf}(st, ops, st.esi)), static_cast<std::uint32_t>({rf}(st, ops, st.edi)), {bits}u, false); st.esi += step_; st.edi += step_;"
+        if is_repe or is_repne:
+            brk = "if (!st.zf) break;" if is_repe else "if (st.zf) break;"
+            lines.append(f"{ind}{{ std::uint32_t step_ = st.df ? {u32(-w):#x}u : {w}u; while (st.ecx != 0u && ++st.step_budget <= kStepBudgetMax) {{ {cmp_body} --st.ecx; {brk} }} }}")
+        else:
+            lines.append(f"{ind}{{ std::uint32_t step_ = st.df ? {u32(-w):#x}u : {w}u; {cmp_body} }}")
+        return
+
+    if mn in (
+        "scasb", "scasw", "scasd",
+        "repe scasb", "repe scasw", "repe scasd",
+        "repne scasb", "repne scasw", "repne scasd",
+    ):
+        is_repe = mn.startswith("repe ")
+        is_repne = mn.startswith("repne ")
+        base_s = mn.split()[-1]
+        w = {"scasb": 1, "scasw": 2, "scasd": 4}[base_s]
+        bits = w * 8
+        rf = {1: "mem_r8", 2: "mem_r16", 4: "mem_r32"}[w]
+        mask = {1: "0xFFu", 2: "0xFFFFu", 4: "0xFFFFFFFFu"}[w]
+        cmp_body = f"(void)alu_sub(st, st.eax & {mask}, static_cast<std::uint32_t>({rf}(st, ops, st.edi)), {bits}u, false); st.edi += step_;"
+        if is_repe or is_repne:
+            brk = "if (!st.zf) break;" if is_repe else "if (st.zf) break;"
+            lines.append(f"{ind}{{ std::uint32_t step_ = st.df ? {u32(-w):#x}u : {w}u; while (st.ecx != 0u && ++st.step_budget <= kStepBudgetMax) {{ {cmp_body} --st.ecx; {brk} }} }}")
+        else:
+            lines.append(f"{ind}{{ std::uint32_t step_ = st.df ? {u32(-w):#x}u : {w}u; {cmp_body} }}")
         return
 
     # --- SSE / SSE2 ---
@@ -2877,6 +3160,28 @@ def _lift_single_insn(
     if mn == "fldpi":
         lines.append(f"{ind}fpu_push(st, 3.14159265358979323846);")
         return
+    if mn == "fldln2":
+        lines.append(f"{ind}fpu_push(st, 0.69314718055994530942);")
+        return
+    if mn == "fldlg2":
+        lines.append(f"{ind}fpu_push(st, 0.30102999566398119521);")
+        return
+    if mn == "fldl2e":
+        lines.append(f"{ind}fpu_push(st, 1.44269504088896340736);")
+        return
+    if mn == "fldl2t":
+        lines.append(f"{ind}fpu_push(st, 3.32192809488736234787);")
+        return
+    if mn == "ftst":
+        lines.append(f"{ind}{{ double a_ = fpu_reg(st, 0); st.fpu_sw = 0u; if (a_ != a_) st.fpu_sw = 0x4500u; else if (a_ == 0.0) st.fpu_sw = 0x4000u; else if (a_ < 0.0) st.fpu_sw = 0x0100u; }}")
+        return
+    if mn == "frndint":
+        lines.append(f"{ind}fpu_reg(st, 0) = static_cast<double>(hw_round_f64_to_i32(fpu_reg(st, 0)));")
+        return
+    if mn in FCMOVCC_COND:
+        idx = ST_MAP[ops[1]["reg"]] if len(ops) >= 2 else (ST_MAP[ops[0]["reg"]] if ops else 1)
+        lines.append(f"{ind}if ({FCMOVCC_COND[mn]}) {{ fpu_reg(st, 0) = fpu_reg(st, {idx}); }}")
+        return
     if mn == "fchs":
         lines.append(f"{ind}fpu_reg(st, 0) = -fpu_reg(st, 0);")
         return
@@ -2958,9 +3263,20 @@ def _lift_single_insn(
             pop_tail = " (void)fpu_pop(st);" if pop else ""
             lines.append(f"{ind}{{ fpu_reg(st, {d_idx}) = ({a_e}) {op_char} ({b_e});{pop_tail} }}")
         return
-    if mn in ("fcomi", "fcomip", "fucomi", "fucomip"):
+    if mn in ("fiadd", "fisub", "fisubr", "fimul", "fidiv", "fidivr"):
+        rev = mn.endswith("r")
+        op_char = {"fiadd": "+", "fisub": "-", "fisubr": "-", "fimul": "*", "fidiv": "/", "fidivr": "/"}[mn]
+        m_e = (
+            f"static_cast<double>(static_cast<std::int16_t>(mem_r16(st, ops, {_emit_mem_addr(ops[0])})))"
+            if ops[0]["size"] == 2
+            else f"static_cast<double>(static_cast<std::int32_t>(mem_r32(st, ops, {_emit_mem_addr(ops[0])})))"
+        )
+        a_e, b_e = (m_e, "fpu_reg(st, 0)") if rev else ("fpu_reg(st, 0)", m_e)
+        lines.append(f"{ind}fpu_reg(st, 0) = ({a_e}) {op_char} ({b_e});")
+        return
+    if mn in ("fcomi", "fcomip", "fcompi", "fucomi", "fucomip", "fucompi"):
         idx = ST_MAP[ops[1]["reg"]] if len(ops) >= 2 else (ST_MAP[ops[0]["reg"]] if ops else 1)
-        pop_tail = " (void)fpu_pop(st);" if mn.endswith("p") else ""
+        pop_tail = " (void)fpu_pop(st);" if (mn.endswith("p") or mn in ("fcompi", "fucompi")) else ""
         lines.append(f"{ind}{{ set_flags_fcom(st, fpu_reg(st, 0), fpu_reg(st, {idx}));{pop_tail} }}")
         return
     if mn in ("fcom", "fcomp", "fcompp", "fucom", "fucomp", "fucompp"):
@@ -4286,6 +4602,24 @@ def _merge_ro_slices(
     return merged
 
 
+def _is_safe_dynamic_indirect_target(func: CFGFunction, target_va: int) -> bool:
+    """Return True if `target_va` is a safe unmapped indirect-call VA to auto-stub."""
+    if target_va < 0x10000 or target_va >= 0xFF000000:
+        return False
+    if target_va == RETURN_SENTINEL_VA:
+        return False
+    if func.va <= target_va < func.end_va:
+        return False
+    # Reject harness-reserved virtual address ranges (including pointer-pool / ret-buf band)
+    if 0x20000000 <= target_va < 0x21000000:
+        return False
+    if 0x30000000 <= target_va < 0x34000000:
+        return False
+    if 0x40000000 <= target_va < 0x70000000:
+        return False
+    return True
+
+
 def _prevalidate_func_unicorn(
     pe: pefile.PE,
     view: PEImageView,
@@ -4294,32 +4628,43 @@ def _prevalidate_func_unicorn(
     rdata_slices: list[tuple[int, int]],
     *,
     allow_lazy_pages: bool = True,
+    allow_dynamic_indirect: bool = True,
 ) -> bool:
     """Fast Unicorn dry-run across 3 scenarios to confirm clean termination & zero unmapped faults.
 
     If a function faults with ``UC_ERR_READ_UNMAPPED`` / ``UC_ERR_WRITE_UNMAPPED`` on a
-    non-NULL PE-image address, runs a bounded ``UC_HOOK_MEM_UNMAPPED`` probe (up to
-    ``MAX_LAZY_PE_PAGES`` 4 KiB pages) to discover & map those PE pages into
-    ``func.lazy_pe_pages``, then re-verifies cleanly without the hook.
+    non-NULL PE-image address, or ``UC_ERR_FETCH_UNMAPPED`` on an indirect call target,
+    runs a bounded ``UC_HOOK_MEM_UNMAPPED`` probe to discover & map lazy PE pages
+    (``func.lazy_pe_pages``) and dynamically auto-stub indirect call / vtable targets
+    (``func.dynamic_indirect_callees``), then re-verifies cleanly without the hook.
     """
     from unicorn import (
+        UC_ERR_FETCH_UNMAPPED,
         UC_ERR_READ_UNMAPPED,
         UC_ERR_WRITE_UNMAPPED,
+        UC_HOOK_CODE,
         UC_HOOK_MEM_UNMAPPED,
+        UC_MEM_FETCH_UNMAPPED,
         UC_MEM_READ_UNMAPPED,
         UC_MEM_WRITE_UNMAPPED,
+        UC_PROT_READ,
+        UC_PROT_WRITE,
         UcError,
     )
+    from unicorn.x86_const import UC_X86_REG_EAX, UC_X86_REG_EDX, UC_X86_REG_EIP, UC_X86_REG_ESP
 
     preval_count = min(MAX_EMU_INSNS, 32768)
 
-    def _fast_install(emu_obj: X86Emulator, addr: int, data: bytes) -> None:
+    def _fast_install(emu_obj: X86Emulator, addr: int, data: bytes, perms: int | None = None) -> None:
         if not data:
             return
         start = addr & ~0xFFF
         end = ((addr + len(data) - 1) & ~0xFFF) + 4096
         if not any(p in emu_obj._mapped for p in range(start, end, 4096)):
-            emu_obj.uc.mem_map(start, end - start)
+            if perms is None:
+                emu_obj.uc.mem_map(start, end - start)
+            else:
+                emu_obj.uc.mem_map(start, end - start, perms)
             emu_obj._mapped.update(range(start, end, 4096))
             emu_obj.uc.mem_write(addr, data)
         else:
@@ -4327,7 +4672,9 @@ def _prevalidate_func_unicorn(
 
     def _run_three_scenarios(
         lazy_map: dict[int, bool],
+        dyn_indirect_list: list[int],
         probe_out: dict[int, bool] | None = None,
+        probe_indirect_out: list[int] | None = None,
     ) -> tuple[bool, int]:
         """Run all 3 scenarios; returns ``(ok, uc_errno)``."""
         for sc_idx in range(3):
@@ -4356,71 +4703,20 @@ def _prevalidate_func_unicorn(
             _fast_install(emu, OBJ_MUT_BASE_VA, bytes(obj_sz))
             _fast_install(emu, AUX_MEM_VA, bytes(AUX_MEM_SIZE))
             if func.use_ptr_seed:
-                _fast_install(emu, OBJ_MUT_PTR_BASE_VA, bytes([PTR_POOL_L1_FILL]) * obj_sz)
-                _fast_install(emu, AUX_MEM_PTR_VA, bytes([PTR_POOL_L1_FILL]) * AUX_MEM_SIZE)
-                _fast_install(emu, PTR_POOL_L1_VA, bytes([PTR_POOL_L2_FILL]) * PTR_POOL_L1_SIZE)
-                _fast_install(emu, PTR_POOL_L2_VA, bytes(PTR_POOL_L2_SIZE))
+                rw_perms = UC_PROT_READ | UC_PROT_WRITE
+                _fast_install(emu, OBJ_MUT_PTR_BASE_VA, bytes([PTR_POOL_L1_FILL]) * obj_sz, perms=rw_perms)
+                _fast_install(emu, AUX_MEM_PTR_VA, bytes([PTR_POOL_L1_FILL]) * AUX_MEM_SIZE, perms=rw_perms)
+                _fast_install(emu, PTR_POOL_L1_VA, bytes([PTR_POOL_L2_FILL]) * PTR_POOL_L1_SIZE, perms=rw_perms)
+                _fast_install(emu, PTR_POOL_L2_VA, bytes(PTR_POOL_L2_SIZE), perms=rw_perms)
             _fast_install(emu, STACK_FRAME_BASE_VA, bytes(STACK_FRAME_SIZE))
             _fast_install(emu, CALLEE_RET_BUF_VA, bytes(CALLEE_RET_BUF_SIZE))
             _fast_install(emu, IAT_RET_BUF_VA, bytes(IAT_RET_BUF_SIZE))
+            if dyn_indirect_list or probe_indirect_out is not None:
+                _fast_install(emu, INDIRECT_RET_BUF_VA, bytes(INDIRECT_RET_BUF_SIZE))
             if func.has_seh:
                 _fast_install(emu, 0, bytes(64))
 
-            if probe_out is not None:
-
-                def _on_unmapped(
-                    uc: Any,
-                    access: int,
-                    address: int,
-                    size: int,
-                    _value: int,
-                    _user: Any,
-                    _emu: X86Emulator = emu,
-                    _probe: dict[int, bool] = probe_out,
-                ) -> bool:
-                    if access not in (UC_MEM_READ_UNMAPPED, UC_MEM_WRITE_UNMAPPED):
-                        return False
-                    is_write = access == UC_MEM_WRITE_UNMAPPED
-                    first_p = address & ~0xFFF
-                    last_p = (address + (size if size > 0 else 1) - 1) & ~0xFFF
-                    for p in range(first_p, last_p + 1, 4096):
-                        if p in _emu._mapped:
-                            continue
-                        if len(_probe) >= MAX_LAZY_PE_PAGES:
-                            return False
-                        info = view.lookup_pe_page(p)
-                        if info is None:
-                            return False
-                        _, raw_hi, raw_bytes, _ = info
-                        _emu.uc.mem_map(p, 4096)
-                        _emu._mapped.add(p)
-                        if raw_hi > p and raw_bytes:
-                            _emu.uc.mem_write(p, raw_bytes)
-                        _probe[p] = bool(_probe.get(p, False) or is_write)
-                    return True
-
-                emu.uc.hook_add(UC_HOOK_MEM_UNMAPPED, _on_unmapped)
-
-            depth_exceeded = False
-            if func.has_self_recursion:
-                from unicorn.x86_const import UC_X86_REG_ESP
-
-                active_frames: list[int] = []
-
-                def _rec_hook(uc: Any, address: int, _size: int, _user: Any) -> None:
-                    nonlocal depth_exceeded
-                    esp_now = uc.reg_read(UC_X86_REG_ESP)
-                    while active_frames and esp_now > active_frames[-1]:
-                        active_frames.pop()
-                    if address == func.va:
-                        active_frames.append(esp_now)
-                        if len(active_frames) > 8:
-                            depth_exceeded = True
-                            uc.emu_stop()
-
-                emu.add_code_hook(_rec_hook)
-
-            # Install stubs for direct callees and IAT callees
+            # Install stubs for direct callees, IAT callees, and known dynamic indirect callees
             tramp_va = TRAMP_BASE_VA
             for idx, cva in enumerate(sorted(func.direct_callees)):
                 sb = callee_stdcall_map.get(cva, 0)
@@ -4433,6 +4729,11 @@ def _prevalidate_func_unicorn(
                 emu.write_u32(iva, tramp_va)
                 emu.install(tramp_va, _build_callee_trampoline(tramp_va, ret_val, 0))
                 tramp_va += TRAMP_STRIDE
+            for idx, dca in enumerate(dyn_indirect_list):
+                ret_val = u32(INDIRECT_RET_BUF_VA + 0x11 + idx * 0x137)
+                emu.install(dca, _build_jmp_rel32(dca, tramp_va))
+                emu.install(tramp_va, _build_callee_trampoline(dca, ret_val, 0, 0))
+                tramp_va += TRAMP_STRIDE
 
             entry_va = func.va
             if func.live_in_gprs or func.live_in_xmms:
@@ -4440,6 +4741,128 @@ def _prevalidate_func_unicorn(
                 emu.install(tramp_va, ltcg_stub)
                 entry_va = tramp_va
                 tramp_va += max(TRAMP_STRIDE, (len(ltcg_stub) + 15) & ~15)
+
+            if probe_out is not None or probe_indirect_out is not None:
+                dyn_state = [tramp_va, len(dyn_indirect_list)]
+                dyn_stub_set: set[int] = set(dyn_indirect_list)
+                dyn_stub_pages: set[int] = set()
+
+                def _register_dyn_indirect(
+                    uc: Any,
+                    address: int,
+                    _emu: X86Emulator = emu,
+                    _ind_probe: list[int] | None = probe_indirect_out,
+                    _dstate: list[int] = dyn_state,
+                    _stub_set: set[int] = dyn_stub_set,
+                    _stub_pages: set[int] = dyn_stub_pages,
+                ) -> int | None:
+                    if _ind_probe is None or func.indirect_calls <= 0:
+                        return None
+                    if not _is_safe_dynamic_indirect_target(func, address):
+                        return None
+                    if len(_ind_probe) >= MAX_DYNAMIC_INDIRECT_STUBS:
+                        return None
+                    if any(abs(address - prev) < 5 for prev in _stub_set):
+                        return None
+                    # Confirm this unmapped fetch came from an indirect `call` inside `func`
+                    try:
+                        esp_now = uc.reg_read(UC_X86_REG_ESP)
+                        ret_va = _emu.read_u32(esp_now)
+                    except Exception:
+                        return None
+                    if not (func.va <= ret_va < func.end_va):
+                        return None
+                    t_va = _dstate[0]
+                    idx_d = _dstate[1]
+                    _dstate[0] = t_va + TRAMP_STRIDE
+                    _dstate[1] = idx_d + 1
+                    ret_val = u32(INDIRECT_RET_BUF_VA + 0x11 + idx_d * 0x137)
+                    first_p = address & ~0xFFF
+                    last_p = (address + 4) & ~0xFFF
+                    for p in range(first_p, last_p + 1, 4096):
+                        if p not in _emu._mapped:
+                            _emu.uc.mem_map(p, 4096)
+                            _emu._mapped.add(p)
+                            _stub_pages.add(p)
+                            _emu.uc.hook_add(UC_HOOK_CODE, _on_stub_page_code, begin=p, end=p + 4095)
+                    _emu.uc.mem_write(address, _build_jmp_rel32(address, t_va))
+                    _emu.install(t_va, _build_callee_trampoline(address, ret_val, 0, 0))
+                    _stub_set.add(address)
+                    _ind_probe.append(address)
+                    return t_va
+
+                def _on_stub_page_code(
+                    uc: Any,
+                    address: int,
+                    _size: int,
+                    _user: Any,
+                    _stub_set: set[int] = dyn_stub_set,
+                ) -> None:
+                    if address in _stub_set:
+                        return
+                    t_va = _register_dyn_indirect(uc, address)
+                    if t_va is not None:
+                        uc.reg_write(UC_X86_REG_EIP, t_va)
+
+                def _on_unmapped(
+                    uc: Any,
+                    access: int,
+                    address: int,
+                    size: int,
+                    _value: int,
+                    _user: Any,
+                    _emu: X86Emulator = emu,
+                    _probe: dict[int, bool] | None = probe_out,
+                    _ind_probe: list[int] | None = probe_indirect_out,
+                ) -> bool:
+                    if access in (UC_MEM_READ_UNMAPPED, UC_MEM_WRITE_UNMAPPED) and _probe is not None:
+                        is_write = access == UC_MEM_WRITE_UNMAPPED
+                        first_p = address & ~0xFFF
+                        last_p = (address + (size if size > 0 else 1) - 1) & ~0xFFF
+                        for p in range(first_p, last_p + 1, 4096):
+                            if p in _emu._mapped:
+                                continue
+                            if len(_probe) >= MAX_LAZY_PE_PAGES:
+                                return False
+                            info = view.lookup_pe_page(p)
+                            if info is None:
+                                return False
+                            _, raw_hi, raw_bytes, _ = info
+                            _emu.uc.mem_map(p, 4096)
+                            _emu._mapped.add(p)
+                            if raw_hi > p and raw_bytes:
+                                _emu.uc.mem_write(p, raw_bytes)
+                            _probe[p] = bool(_probe.get(p, False) or is_write)
+                        return True
+                    if access == UC_MEM_FETCH_UNMAPPED and _ind_probe is not None:
+                        return _register_dyn_indirect(uc, address) is not None
+                    return False
+
+                emu.uc.hook_add(UC_HOOK_MEM_UNMAPPED, _on_unmapped)
+
+            depth_exceeded = False
+            if func.has_self_recursion or func.rdtsc_sites:
+                active_frames: list[int] = []
+                rdtsc_set = func.rdtsc_sites
+
+                def _code_hook(uc: Any, address: int, _size: int, _user: Any) -> None:
+                    nonlocal depth_exceeded
+                    if rdtsc_set and address in rdtsc_set:
+                        uc.reg_write(UC_X86_REG_EAX, u32(RDTSC_CONST_VAL))
+                        uc.reg_write(UC_X86_REG_EDX, u32(RDTSC_CONST_VAL >> 32))
+                        uc.reg_write(UC_X86_REG_EIP, address + 2)
+                        return
+                    if func.has_self_recursion:
+                        esp_now = uc.reg_read(UC_X86_REG_ESP)
+                        while active_frames and esp_now > active_frames[-1]:
+                            active_frames.pop()
+                        if address == func.va:
+                            active_frames.append(esp_now)
+                            if len(active_frames) > 8:
+                                depth_exceeded = True
+                                uc.emu_stop()
+
+                emu.add_code_hook(_code_hook)
 
             args = tuple(_scenario_call_args_for_func(func, sc_idx))
             this_root = OBJ_MUT_PTR_BASE_VA if func.use_ptr_seed else OBJ_MUT_BASE_VA
@@ -4463,28 +4886,43 @@ def _prevalidate_func_unicorn(
                 return False, -1
             if emu.read_u32(CALL_LOG_IDX_VA) > 2048:
                 return False, -1
-            if probe_out is None and func.use_ptr_seed and not func.mutates_ptr_pool:
+            if probe_out is None and probe_indirect_out is None and func.use_ptr_seed and not func.mutates_ptr_pool:
                 l1_now = emu.read_bytes(PTR_POOL_L1_VA, PTR_POOL_L1_SIZE)
                 if l1_now != bytes([PTR_POOL_L2_FILL]) * PTR_POOL_L1_SIZE:
                     func.mutates_ptr_pool = True
         return True, 0
 
     func.lazy_pe_pages = {}
-    ok, err = _run_three_scenarios({})
+    func.dynamic_indirect_callees = set()
+    ok, err = _run_three_scenarios({}, [])
     if ok:
         return True
-    if not allow_lazy_pages or err not in (UC_ERR_READ_UNMAPPED, UC_ERR_WRITE_UNMAPPED):
+    want_lazy = allow_lazy_pages and err in (UC_ERR_READ_UNMAPPED, UC_ERR_WRITE_UNMAPPED, UC_ERR_FETCH_UNMAPPED)
+    want_ind = allow_dynamic_indirect and func.indirect_calls > 0 and err in (
+        UC_ERR_FETCH_UNMAPPED,
+        UC_ERR_READ_UNMAPPED,
+        UC_ERR_WRITE_UNMAPPED,
+    )
+    if not (want_lazy or want_ind):
         return False
 
-    discovered: dict[int, bool] = {}
-    probe_ok, _ = _run_three_scenarios(discovered, probe_out=discovered)
-    if not probe_ok or not discovered:
+    discovered_lazy: dict[int, bool] = {}
+    discovered_indirect: list[int] = []
+    probe_ok, _ = _run_three_scenarios(
+        discovered_lazy,
+        discovered_indirect,
+        probe_out=discovered_lazy if allow_lazy_pages else None,
+        probe_indirect_out=discovered_indirect if (allow_dynamic_indirect and func.indirect_calls > 0) else None,
+    )
+    if not probe_ok or (not discovered_lazy and not discovered_indirect):
         return False
-    # Clean non-hooked re-verification with discovered PE pages pre-mapped
-    verify_ok, _ = _run_three_scenarios(discovered, probe_out=None)
+    # Clean non-hooked re-verification with discovered PE pages & indirect stubs pre-installed
+    sorted_ind = sorted(set(discovered_indirect))
+    verify_ok, _ = _run_three_scenarios(discovered_lazy, sorted_ind, probe_out=None, probe_indirect_out=None)
     if not verify_ok:
         return False
-    func.lazy_pe_pages = dict(discovered)
+    func.lazy_pe_pages = dict(discovered_lazy)
+    func.dynamic_indirect_callees = set(sorted_ind)
     return True
 
 
@@ -4635,12 +5073,18 @@ def emit_cfg_profile(
                     preval_ok = _prevalidate_func_unicorn(pe, view, func, local_stdcalls, local_rdata)
             if not preval_ok:
                 continue
+            # Ensure discovered dynamic indirect callees do not collide with already-selected code
+            if any(
+                dca in selected_vas or any(lo <= dca < hi for lo, hi in selected_ranges)
+                for dca in func.dynamic_indirect_callees
+            ):
+                continue
 
             callee_stdcall_map.update(local_stdcalls)
             selected_funcs.append(func)
             selected_vas.add(func.va)
             selected_ranges.append((func.va, func.end_va))
-            used_callees |= func.direct_callees
+            used_callees |= func.direct_callees | func.dynamic_indirect_callees
 
     if not selected_funcs:
         raise RuntimeError(f"no Unicorn-validated CFG functions found starting at offset {offset}")
@@ -4667,6 +5111,8 @@ def emit_cfg_profile(
         while selected_funcs:
             all_dc = sorted({c for f in selected_funcs for c in f.direct_callees})
             all_ic = sorted({i for f in selected_funcs for i in f.iat_callees})
+            all_dyn = sorted({c for f in selected_funcs for c in f.dynamic_indirect_callees} - set(all_dc))
+            all_rdtsc = {s for f in selected_funcs for s in f.rdtsc_sites}
             all_gl = sorted({g for f in selected_funcs for g in f.global_vas})
             any_ps = any(f.use_ptr_seed for f in selected_funcs)
             ps_globals = (
@@ -4714,8 +5160,20 @@ def emit_cfg_profile(
                 _fast_install_buf(emu, STACK_FRAME_BASE_VA, bytes(STACK_FRAME_SIZE))
                 _fast_install_buf(emu, CALLEE_RET_BUF_VA, bytes(CALLEE_RET_BUF_SIZE))
                 _fast_install_buf(emu, IAT_RET_BUF_VA, bytes(IAT_RET_BUF_SIZE))
+                if all_dyn:
+                    _fast_install_buf(emu, INDIRECT_RET_BUF_VA, bytes(INDIRECT_RET_BUF_SIZE))
                 if any(f.has_seh for f in selected_funcs):
                     _fast_install_buf(emu, 0, bytes(64))
+                if all_rdtsc:
+                    from unicorn.x86_const import UC_X86_REG_EAX, UC_X86_REG_EDX, UC_X86_REG_EIP
+
+                    def _val_rdtsc_hook(uc: Any, address: int, _size: int, _user: Any, _rs: set[int] = all_rdtsc) -> None:
+                        if address in _rs:
+                            uc.reg_write(UC_X86_REG_EAX, u32(RDTSC_CONST_VAL))
+                            uc.reg_write(UC_X86_REG_EDX, u32(RDTSC_CONST_VAL >> 32))
+                            uc.reg_write(UC_X86_REG_EIP, address + 2)
+
+                    emu.add_code_hook(_val_rdtsc_hook)
                 nt = TRAMP_BASE_VA
                 for i, cva in enumerate(all_dc):
                     emu.install(cva, _build_jmp_rel32(cva, nt))
@@ -4732,6 +5190,10 @@ def emit_cfg_profile(
                 for i, iva in enumerate(all_ic):
                     emu.write_u32(iva, nt)
                     emu.install(nt, _build_callee_trampoline(nt, u32(0x52000011 + i * 0x137), 0))
+                    nt += TRAMP_STRIDE
+                for i, dca in enumerate(all_dyn):
+                    emu.install(dca, _build_jmp_rel32(dca, nt))
+                    emu.install(nt, _build_callee_trampoline(dca, u32(INDIRECT_RET_BUF_VA + 0x11 + i * 0x137), 0, 0))
                     nt += TRAMP_STRIDE
                 val_ltcg_entry: dict[int, int] = {}
                 for f in selected_funcs:
@@ -4772,6 +5234,8 @@ def emit_cfg_profile(
     # Collect unified resources across selected functions
     all_direct_callees = sorted({c for f in selected_funcs for c in f.direct_callees})
     all_iat_callees = sorted({i for f in selected_funcs for i in f.iat_callees})
+    all_dynamic_callees = sorted({c for f in selected_funcs for c in f.dynamic_indirect_callees} - set(all_direct_callees))
+    all_rdtsc_sites = sorted({s for f in selected_funcs for s in f.rdtsc_sites})
     all_globals = sorted({g for f in selected_funcs for g in f.global_vas})
     all_rdata_vas = {r for f in selected_funcs for r in f.rdata_reads}
     all_lazy_pages: dict[int, bool] = {}
@@ -4787,6 +5251,8 @@ def emit_cfg_profile(
     callee_tramp_va: dict[int, int] = {}
     iat_tramp_map: dict[int, tuple[int, int]] = {}  # iat_va -> (tramp_va, stdcall_bytes)
     iat_ret_map: dict[int, int] = {}
+    dynamic_ret_map: dict[int, int] = {}
+    dynamic_tramp_va: dict[int, int] = {}
 
     next_tramp = TRAMP_BASE_VA
     for i, cva in enumerate(all_direct_callees):
@@ -4796,6 +5262,10 @@ def emit_cfg_profile(
     for i, iva in enumerate(all_iat_callees):
         iat_tramp_map[iva] = (next_tramp, 0)
         iat_ret_map[next_tramp] = u32(0x52000011 + i * 0x137)
+        next_tramp += TRAMP_STRIDE
+    for i, dca in enumerate(all_dynamic_callees):
+        dynamic_ret_map[dca] = u32(INDIRECT_RET_BUF_VA + 0x11 + i * 0x137)
+        dynamic_tramp_va[dca] = next_tramp
         next_tramp += TRAMP_STRIDE
 
     # 1. Lift all functions to C++ header & source
@@ -4952,6 +5422,8 @@ def emit_cfg_profile(
         buffers_dict["ptr_pool_l2"] = {"va": f"{PTR_POOL_L2_VA:#010x}", "size": PTR_POOL_L2_SIZE, "fill": 0}
     if any_has_seh:
         buffers_dict["fs_teb"] = {"va": "0x00000000", "size": 64, "fill": 0}
+    if all_dynamic_callees:
+        buffers_dict["indirect_ret_buf"] = {"va": f"{INDIRECT_RET_BUF_VA:#010x}", "size": INDIRECT_RET_BUF_SIZE, "fill": 0}
 
     stubs_dict: dict[str, Any] = {}
     for cva in all_direct_callees:
@@ -4971,6 +5443,16 @@ def emit_cfg_profile(
         stubs_dict[f"iat_tramp_{iva:08x}"] = {
             "address": f"{t_va:#010x}",
             "code_hex": _build_callee_trampoline(t_va, iat_ret_map[t_va], sb, 0).hex(),
+        }
+    for dca in all_dynamic_callees:
+        t_va = dynamic_tramp_va[dca]
+        stubs_dict[f"ind_jmp_{dca:08x}"] = {
+            "address": f"{dca:#010x}",
+            "code_hex": _build_jmp_rel32(dca, t_va).hex(),
+        }
+        stubs_dict[f"ind_tramp_{dca:08x}"] = {
+            "address": f"{t_va:#010x}",
+            "code_hex": _build_callee_trampoline(dca, dynamic_ret_map[dca], 0, 0).hex(),
         }
     ltcg_entry_va: dict[int, int] = {}
     for func in selected_funcs:
@@ -5045,6 +5527,18 @@ def emit_cfg_profile(
             for mw in sc["memory_writes"]:
                 emu.write_u32(parse_int(mw["va"]), parse_int(mw["value"]))
             emu.install(STACK_FRAME_BASE_VA, bytes(STACK_FRAME_SIZE))
+            if all_rdtsc_sites:
+                from unicorn.x86_const import UC_X86_REG_EAX, UC_X86_REG_EDX, UC_X86_REG_EIP
+
+                rdtsc_probe_set = set(all_rdtsc_sites)
+
+                def _probe_rdtsc_hook(uc: Any, address: int, _size: int, _user: Any, _rs: set[int] = rdtsc_probe_set) -> None:
+                    if address in _rs:
+                        uc.reg_write(UC_X86_REG_EAX, u32(RDTSC_CONST_VAL))
+                        uc.reg_write(UC_X86_REG_EDX, u32(RDTSC_CONST_VAL >> 32))
+                        uc.reg_write(UC_X86_REG_EIP, address + 2)
+
+                emu.add_code_hook(_probe_rdtsc_hook)
             for f_i, cs in enumerate(sc["calls"]):
                 sentinel_eax = 0x13572468
                 emu.set_reg("eax", sentinel_eax)
@@ -5107,6 +5601,11 @@ def emit_cfg_profile(
             "entry_symbol": "fixture_start",
         },
     }
+    if all_rdtsc_sites:
+        profile_obj["rdtsc"] = {
+            "sites": [f"{s:#010x}" for s in all_rdtsc_sites],
+            "values": [f"{RDTSC_CONST_VAL:#018x}"],
+        }
     (out_dir / "profile.json").write_text(json.dumps(profile_obj, indent=2) + "\n", encoding="utf-8")
 
     # 3. Emit fixture_entry.cpp
@@ -5123,6 +5622,8 @@ def emit_cfg_profile(
         callee_ret_map=callee_ret_map,
         callee_argc_map=callee_argc_map,
         iat_ret_map=iat_ret_map,
+        iat_tramp_map=iat_tramp_map,
+        dynamic_ret_map=dynamic_ret_map,
         max_call_log_words=max_call_log_words,
         sorted_obj_offs=sorted_obj_offs,
         sorted_obj_ptr_offs=sorted_obj_ptr_offs,
@@ -5139,6 +5640,8 @@ def emit_cfg_profile(
         "next_offset": idx,
         "direct_callees": len(all_direct_callees),
         "iat_callees": len(all_iat_callees),
+        "dynamic_indirect_callees": len(all_dynamic_callees),
+        "rdtsc_sites": len(all_rdtsc_sites),
         "rdata_slices": len(rdata_slices),
         "lazy_pe_pages": len(all_lazy_pages),
         "lazy_ro_pages": len(lazy_ro_slices),
@@ -5167,6 +5670,8 @@ def _emit_fixture_entry_cpp(
     callee_ret_map: dict[int, int],
     callee_argc_map: dict[int, int],
     iat_ret_map: dict[int, int],
+    iat_tramp_map: dict[int, tuple[int, int]] | None = None,
+    dynamic_ret_map: dict[int, int] | None = None,
     max_call_log_words: int,
     sorted_obj_offs: list[int],
     sorted_obj_ptr_offs: list[int] | None = None,
@@ -5179,12 +5684,16 @@ def _emit_fixture_entry_cpp(
     obj_ptr_offs = sorted_obj_ptr_offs or []
     ps_globals = ptr_seeded_globals or set()
     rw_pages = lazy_rw_pages or []
+    dyn_rets = dynamic_ret_map or {}
+    has_indirect_stubs = bool(dyn_rets)
+    iat_slots: list[tuple[int, int]] = sorted((iva, t_va) for iva, (t_va, _) in (iat_tramp_map or {}).items())
     ret_count = sum(1 for w in func_writes_eax if w)
     record_len = ret_count + 1 + max_call_log_words + len(sorted_obj_offs) + len(obj_ptr_offs) + len(all_globals)
 
     ret_entries: list[tuple[int, int, int]] = sorted(
         [(cva, rval, callee_argc_map.get(cva, 0)) for cva, rval in callee_ret_map.items()]
         + [(tva, rval, 0) for tva, rval in iat_ret_map.items()]
+        + [(dca, rval, 0) for dca, rval in dyn_rets.items()]
     )
 
     lines: list[str] = [
@@ -5247,6 +5756,15 @@ def _emit_fixture_entry_cpp(
         lines.append("constexpr std::uint32_t kGlobalVas[] = { 0u };")
     lines.append("")
 
+    if iat_slots:
+        lines.append("struct IatSlotEntry { std::uint32_t iat_va; std::uint32_t tramp_va; };")
+        lines.append(f"constexpr std::size_t kIatSlotCount = {len(iat_slots)}u;")
+        lines.append("constexpr IatSlotEntry kIatSlots[] = {")
+        for iva, t_va in iat_slots:
+            lines.append(f"    {{ {iva:#010x}u, {t_va:#010x}u }},")
+        lines.append("};")
+        lines.append("")
+
     # Lazy writable PE pages (.data / .bss discovered via UC_HOOK_MEM_UNMAPPED)
     if rw_pages:
         for i, (p_va, raw_hi, raw_bytes) in enumerate(rw_pages):
@@ -5284,6 +5802,7 @@ def _emit_fixture_entry_cpp(
             f"    std::uint8_t stack_frame[{STACK_FRAME_SIZE}u];",
             f"    std::uint8_t callee_ret_buf[{CALLEE_RET_BUF_SIZE}u];",
             f"    std::uint8_t iat_ret_buf[{IAT_RET_BUF_SIZE}u];",
+            *((f"    std::uint8_t indirect_ret_buf[{INDIRECT_RET_BUF_SIZE}u];",) if has_indirect_stubs else ()),
             *(("    std::uint8_t fs_teb[64u];",) if has_seh else ()),
             *((f"    std::uint8_t lazy_rw_mem[{len(rw_pages) * 4096}u];",) if rw_pages else ()),
             f"    std::uint32_t globals[{max(1, len(all_globals))}u];",
@@ -5368,6 +5887,15 @@ def _emit_fixture_entry_cpp(
             f"    if (addr >= {IAT_RET_BUF_VA:#010x}u && addr < {IAT_RET_BUF_VA + IAT_RET_BUF_SIZE:#010x}u) {{",
             f"        return g_state.iat_ret_buf[addr - {IAT_RET_BUF_VA:#010x}u];",
             "    }",
+            *(
+                (
+                    f"    if (addr >= {INDIRECT_RET_BUF_VA:#010x}u && addr < {INDIRECT_RET_BUF_VA + INDIRECT_RET_BUF_SIZE:#010x}u) {{",
+                    f"        return g_state.indirect_ret_buf[addr - {INDIRECT_RET_BUF_VA:#010x}u];",
+                    "    }",
+                )
+                if has_indirect_stubs
+                else ()
+            ),
             "    for (std::size_t i = 0u; i < kGlobalCount; ++i) {",
             "        if (addr >= kGlobalVas[i] && addr < kGlobalVas[i] + 4u) {",
             "            std::uint32_t shift = (addr - kGlobalVas[i]) * 8u;",
@@ -5383,6 +5911,18 @@ def _emit_fixture_entry_cpp(
                     "    }",
                 )
                 if rw_pages
+                else ()
+            ),
+            *(
+                (
+                    "    for (std::size_t i = 0u; i < kIatSlotCount; ++i) {",
+                    "        if (addr >= kIatSlots[i].iat_va && addr < kIatSlots[i].iat_va + 4u) {",
+                    "            std::uint32_t shift = (addr - kIatSlots[i].iat_va) * 8u;",
+                    "            return static_cast<std::uint8_t>((kIatSlots[i].tramp_va >> shift) & 0xFFu);",
+                    "        }",
+                    "    }",
+                )
+                if iat_slots
                 else ()
             ),
             f"    for (std::size_t i = 0u; i < {len(rdata_slices)}u; ++i) {{",
@@ -5462,6 +6002,17 @@ def _emit_fixture_entry_cpp(
             f"        std::memcpy(&v, &g_state.iat_ret_buf[addr - {IAT_RET_BUF_VA:#010x}u], 4u);",
             "        return v;",
             "    }",
+            *(
+                (
+                    f"    if (addr >= {INDIRECT_RET_BUF_VA:#010x}u && addr <= {INDIRECT_RET_BUF_VA + INDIRECT_RET_BUF_SIZE - 4:#010x}u) {{",
+                    "        std::uint32_t v = 0u;",
+                    f"        std::memcpy(&v, &g_state.indirect_ret_buf[addr - {INDIRECT_RET_BUF_VA:#010x}u], 4u);",
+                    "        return v;",
+                    "    }",
+                )
+                if has_indirect_stubs
+                else ()
+            ),
             "    std::uint32_t b0 = cb_read_u8(addr);",
             "    std::uint32_t b1 = cb_read_u8(addr + 1u);",
             "    std::uint32_t b2 = cb_read_u8(addr + 2u);",
@@ -5522,12 +6073,26 @@ def _emit_fixture_entry_cpp(
             f"        g_state.iat_ret_buf[addr - {IAT_RET_BUF_VA:#010x}u] = val;",
             "        return;",
             "    }",
-            "    for (std::size_t i = 0u; i < kGlobalCount; ++i) {",
-            "        if (addr >= kGlobalVas[i] && addr < kGlobalVas[i] + 4u) {",
-            "            std::uint32_t shift = (addr - kGlobalVas[i]) * 8u;",
-            "            g_state.globals[i] = (g_state.globals[i] & ~(0xFFu << shift)) | (static_cast<std::uint32_t>(val) << shift);",
-            "            return;",
+            *(
+                (
+                    f"    if (addr >= {INDIRECT_RET_BUF_VA:#010x}u && addr < {INDIRECT_RET_BUF_VA + INDIRECT_RET_BUF_SIZE:#010x}u) {{",
+                    f"        g_state.indirect_ret_buf[addr - {INDIRECT_RET_BUF_VA:#010x}u] = val;",
+                    "        return;",
+                    "    }",
+                )
+                if has_indirect_stubs
+                else ()
+            ),
+            "    {",
+            "        bool hit_global = false;",
+            "        for (std::size_t i = 0u; i < kGlobalCount; ++i) {",
+            "            if (addr >= kGlobalVas[i] && addr < kGlobalVas[i] + 4u) {",
+            "                std::uint32_t shift = (addr - kGlobalVas[i]) * 8u;",
+            "                g_state.globals[i] = (g_state.globals[i] & ~(0xFFu << shift)) | (static_cast<std::uint32_t>(val) << shift);",
+            "                hit_global = true;",
+            "            }",
             "        }",
+            "        if (hit_global) return;",
             "    }",
             *(
                 (
@@ -5601,6 +6166,16 @@ def _emit_fixture_entry_cpp(
             f"        std::memcpy(&g_state.iat_ret_buf[addr - {IAT_RET_BUF_VA:#010x}u], &val, 4u);",
             "        return;",
             "    }",
+            *(
+                (
+                    f"    if (addr >= {INDIRECT_RET_BUF_VA:#010x}u && addr <= {INDIRECT_RET_BUF_VA + INDIRECT_RET_BUF_SIZE - 4:#010x}u) {{",
+                    f"        std::memcpy(&g_state.indirect_ret_buf[addr - {INDIRECT_RET_BUF_VA:#010x}u], &val, 4u);",
+                    "        return;",
+                    "    }",
+                )
+                if has_indirect_stubs
+                else ()
+            ),
             "    cb_write_u8(addr, static_cast<std::uint8_t>(val & 0xFFu));",
             "    cb_write_u8(addr + 1u, static_cast<std::uint8_t>((val >> 8) & 0xFFu));",
             "    cb_write_u8(addr + 2u, static_cast<std::uint8_t>((val >> 16) & 0xFFu));",

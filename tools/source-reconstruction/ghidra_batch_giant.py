@@ -4276,25 +4276,369 @@ def _load_pe_cached(image_path: Path) -> tuple[pefile.PE, str, int, int, int, di
     return pe, image_sha, image_base, text_va_base, text_va_end, iat_map
 
 
-def _coalesce_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    """Merge overlapping or adjacent `[lo, hi)` byte ranges."""
+# Wave 57A: Symmetrical deterministic guarded-heap pool VA range
+# Paired between Unicorn's UC_HOOK_MEM_UNMAPPED and Windows AddVectoredExceptionHandler (VEH)
+# in fixture_entry.cpp for 4-6 hop OOP pointer chains without colliding with PE (0x00400000..),
+# scratch (0x30000000), Unicorn stack (0x31000000), or stub_ret (0x2fffe000).
+GUARDED_HEAP_BASE = 0x38000000
+GUARDED_HEAP_SIZE = 0x04000000  # 64 MB: 0x38000000..0x3BFFFFFF
+GUARDED_HEAP_PAGE_SIZE = 0x1000
+GUARDED_HEAP_MAX_PAGES = 64
+
+
+def _build_pe_image_bridge_cpp(
+    pe: pefile.PE,
+    image_base: int,
+    profile_obj: dict[str, Any],
+    *,
+    max_total_init_bytes: int = 512 * 1024,
+) -> tuple[str, int]:
+    """Build in-process PeImageBridge C++ helper for `fixture_entry.cpp`.
+
+    Maps real PE `.rdata`/`.data`/`.bss` sections at their exact guest VAs via
+    `VirtualAlloc((LPVOID)guest_va, ...)` (grouped into 64KB-aligned allocation spans
+    to satisfy Windows `MEM_RESERVE` granularity), with graceful fallback to a
+    relocated `pe_image_bridge` heap buffer if a guest VA collides with a host OS
+    or fixture image range. Provides `pe_image_bridge_reset()` to restore mutable
+    `.data`/`.bss` bytes cleanly between calls.
+
+    Returns `(cpp_snippet, slice_count)`.
+    """
+    data_secs = _get_pe_data_sections(pe, image_base)
+
+    def _is_va_writable(va: int) -> bool:
+        for s_lo, _rhi, s_virt_hi, writable in data_secs:
+            if s_lo <= va < s_virt_hi:
+                return writable
+        return True
+
+    raw_slices: list[tuple[int, int, bool, bytes]] = []
+    seen_ranges: set[tuple[int, int]] = set()
+    budget = max_total_init_bytes
+
+    for spec in profile_obj.get("data_regions", {}).values():
+        lo = parse_va(spec["start"])
+        hi = parse_va(spec["end"])
+        size = hi - lo
+        if size <= 0 or (lo, hi) in seen_ranges:
+            continue
+        seen_ranges.add((lo, hi))
+        raw = b""
+        try:
+            got = pe.get_data(lo - image_base, size)
+            if got:
+                raw = bytes(got[:size])
+        except Exception:
+            raw = b""
+        # Trim trailing zero bytes to keep generated C++ compact
+        trimmed = raw.rstrip(b"\x00")
+        if len(trimmed) > budget:
+            trimmed = trimmed[:budget]
+        budget = max(0, budget - len(trimmed))
+        raw_slices.append((lo, size, _is_va_writable(lo), trimmed))
+
+    for buf_name, spec in profile_obj.get("buffers", {}).items():
+        if not (buf_name.startswith("pe_bss_") or buf_name.startswith("lazy_bss_")):
+            continue
+        lo = parse_va(spec["va"])
+        size = parse_va(spec["size"])
+        hi = lo + size
+        if size <= 0 or (lo, hi) in seen_ranges:
+            continue
+        seen_ranges.add((lo, hi))
+        raw_slices.append((lo, size, True, b""))
+
+    if not raw_slices:
+        return "", 0
+
+    raw_slices.sort(key=lambda item: item[0])
+
+    # Coalesce 64KB-aligned VirtualAlloc spans (Windows MEM_RESERVE granularity is 0x10000).
+    alloc_spans_raw = [
+        (lo & ~0xFFFF, ((lo + size + 0xFFFF) & ~0xFFFF))
+        for lo, size, _w, _init in raw_slices
+    ]
+    alloc_spans = _coalesce_ranges(alloc_spans_raw)
+
+    lines: list[str] = [
+        "// Wave 57A #1: Full In-Process PeImageBridge Native Fixture Mirror",
+        "struct PeBridgeSpan {",
+        "    std::uintptr_t guest_lo;",
+        "    std::size_t size;",
+        "    void* mapped_ptr;",
+        "    bool exact_va;",
+        "};",
+        "struct PeBridgeSlice {",
+        "    std::size_t span_idx;",
+        "    std::size_t offset;",
+        "    std::size_t size;",
+        "    const std::uint8_t* init_data;",
+        "    std::size_t init_len;",
+        "    bool is_writable;",
+        "};",
+    ]
+
+    slice_inits: list[str] = []
+    for idx, (lo, size, is_writable, trimmed) in enumerate(raw_slices):
+        span_idx = 0
+        for s_i, (s_lo, s_hi) in enumerate(alloc_spans):
+            if s_lo <= lo < s_hi:
+                span_idx = s_i
+                break
+        offset = lo - alloc_spans[span_idx][0]
+        if trimmed:
+            arr_name = f"kPeBridgeInit_{idx}"
+            hex_bytes = ", ".join(f"0x{b:02x}u" for b in trimmed)
+            lines.append(f"static const std::uint8_t {arr_name}[{len(trimmed)}] = {{ {hex_bytes} }};")
+            init_ptr = arr_name
+            init_len = len(trimmed)
+        else:
+            init_ptr = "nullptr"
+            init_len = 0
+        w_lit = "true" if is_writable else "false"
+        slice_inits.append(
+            f"    {{ {span_idx}u, 0x{offset:x}u, 0x{size:x}u, {init_ptr}, {init_len}u, {w_lit} }}"
+        )
+
+    span_inits = [
+        f"    {{ static_cast<std::uintptr_t>(0x{s_lo:08x}u), 0x{s_hi - s_lo:x}u, nullptr, false }}"
+        for s_lo, s_hi in alloc_spans
+    ]
+    lines.append(f"PeBridgeSpan g_pe_bridge_spans[{len(alloc_spans)}] = {{")
+    lines.append(",\n".join(span_inits))
+    lines.append("};")
+    lines.append(f"const PeBridgeSlice g_pe_bridge_slices[{len(raw_slices)}] = {{")
+    lines.append(",\n".join(slice_inits))
+    lines.append("};")
+    lines.extend([
+        "void pe_image_bridge_write_slice(const PeBridgeSlice& sl) noexcept {",
+        "    const PeBridgeSpan& sp = g_pe_bridge_spans[sl.span_idx];",
+        "    if (sp.mapped_ptr == nullptr) {",
+        "        return;",
+        "    }",
+        "    std::uint8_t* dst = static_cast<std::uint8_t*>(sp.mapped_ptr) + sl.offset;",
+        "    if (sl.init_data != nullptr && sl.init_len > 0u) {",
+        "        for (std::size_t i = 0u; i < sl.init_len; ++i) {",
+        "            dst[i] = sl.init_data[i];",
+        "        }",
+        "    }",
+        "    for (std::size_t i = sl.init_len; i < sl.size; ++i) {",
+        "        dst[i] = 0u;",
+        "    }",
+        "}",
+        "void pe_image_bridge_init() noexcept {",
+        f"    for (std::size_t i = 0u; i < {len(alloc_spans)}u; ++i) {{",
+        "        PeBridgeSpan& sp = g_pe_bridge_spans[i];",
+        "        void* p = VirtualAlloc(",
+        "            reinterpret_cast<LPVOID>(sp.guest_lo),",
+        "            sp.size,",
+        "            MEM_RESERVE | MEM_COMMIT,",
+        "            PAGE_READWRITE",
+        "        );",
+        "        if (p != nullptr) {",
+        "            sp.mapped_ptr = p;",
+        "            sp.exact_va = true;",
+        "        } else {",
+        "            // Graceful fallback to relocated pe_image_bridge buffer on VA collision",
+        "            sp.mapped_ptr = VirtualAlloc(",
+        "                nullptr,",
+        "                sp.size,",
+        "                MEM_RESERVE | MEM_COMMIT,",
+        "                PAGE_READWRITE",
+        "            );",
+        "            sp.exact_va = false;",
+        "        }",
+        "    }",
+        f"    for (std::size_t i = 0u; i < {len(raw_slices)}u; ++i) {{",
+        "        pe_image_bridge_write_slice(g_pe_bridge_slices[i]);",
+        "    }",
+        "}",
+        "void pe_image_bridge_reset() noexcept {",
+        f"    for (std::size_t i = 0u; i < {len(raw_slices)}u; ++i) {{",
+        "        if (g_pe_bridge_slices[i].is_writable) {",
+        "            pe_image_bridge_write_slice(g_pe_bridge_slices[i]);",
+        "        }",
+        "    }",
+        "}",
+        "[[maybe_unused]] void* pe_image_bridge_translate(std::uintptr_t guest_va) noexcept {",
+        f"    for (std::size_t i = 0u; i < {len(alloc_spans)}u; ++i) {{",
+        "        const PeBridgeSpan& sp = g_pe_bridge_spans[i];",
+        "        if (sp.mapped_ptr != nullptr && guest_va >= sp.guest_lo && guest_va < (sp.guest_lo + sp.size)) {",
+        "            return static_cast<std::uint8_t*>(sp.mapped_ptr) + (guest_va - sp.guest_lo);",
+        "        }",
+        "    }",
+        "    return reinterpret_cast<void*>(guest_va);",
+        "}",
+        "void pe_image_bridge_teardown() noexcept {",
+        f"    for (std::size_t i = 0u; i < {len(alloc_spans)}u; ++i) {{",
+        "        if (g_pe_bridge_spans[i].mapped_ptr != nullptr) {",
+        "            VirtualFree(g_pe_bridge_spans[i].mapped_ptr, 0u, MEM_RELEASE);",
+        "            g_pe_bridge_spans[i].mapped_ptr = nullptr;",
+        "            g_pe_bridge_spans[i].exact_va = false;",
+        "        }",
+        "    }",
+        "}",
+    ])
+    return "\n".join(lines) + "\n", len(raw_slices)
+
+
+def _build_guarded_heap_veh_cpp(*, fill_byte: int = 0) -> str:
+    """Build symmetrical Windows VEH guarded-heap pool helper for `fixture_entry.cpp`.
+
+    Pairs with Unicorn's `UC_HOOK_MEM_UNMAPPED` over `[GUARDED_HEAP_BASE, GUARDED_HEAP_BASE + GUARDED_HEAP_SIZE)`:
+    reserves the range with `PAGE_NOACCESS`, installs a first-chance VEH via
+    `AddVectoredExceptionHandler(1u, ...)`, lazily commits & deterministically fills
+    4KB pages on access violations, decommits between calls (`guarded_heap_reset()`),
+    and removes the VEH + releases the reservation cleanly before exit.
+    """
+    fb = int(fill_byte) & 0xFF
+    return f"""// Wave 57A #4: Symmetrical VEH + UC_HOOK_MEM_UNMAPPED Deterministic Guarded-Heap Pool
+constexpr std::uintptr_t kGuardedHeapBase = static_cast<std::uintptr_t>(0x{GUARDED_HEAP_BASE:08x}u);
+constexpr std::size_t kGuardedHeapSize = 0x{GUARDED_HEAP_SIZE:08x}u;
+constexpr std::size_t kGuardedHeapPageSize = 0x{GUARDED_HEAP_PAGE_SIZE:x}u;
+constexpr std::size_t kGuardedHeapMaxPages = {GUARDED_HEAP_MAX_PAGES}u;
+constexpr std::uint8_t kGuardedHeapFill = static_cast<std::uint8_t>(0x{fb:02x}u);
+
+void* g_guarded_heap_reserved = nullptr;
+PVOID g_guarded_heap_veh = nullptr;
+std::uintptr_t g_guarded_heap_pages[kGuardedHeapMaxPages];
+std::size_t g_guarded_heap_page_count = 0u;
+
+LONG CALLBACK win2win_guarded_heap_veh(PEXCEPTION_POINTERS ep) noexcept {{
+    if (ep == nullptr || ep->ExceptionRecord == nullptr) {{
+        return EXCEPTION_CONTINUE_SEARCH;
+    }}
+    const EXCEPTION_RECORD* rec = ep->ExceptionRecord;
+    if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || rec->NumberParameters < 2u) {{
+        return EXCEPTION_CONTINUE_SEARCH;
+    }}
+    const std::uintptr_t fault_va = static_cast<std::uintptr_t>(rec->ExceptionInformation[1]);
+    if (fault_va < kGuardedHeapBase || fault_va >= (kGuardedHeapBase + kGuardedHeapSize)) {{
+        return EXCEPTION_CONTINUE_SEARCH;
+    }}
+    if (g_guarded_heap_page_count >= kGuardedHeapMaxPages) {{
+        return EXCEPTION_CONTINUE_SEARCH;
+    }}
+    const std::uintptr_t page_va =
+        fault_va & ~static_cast<std::uintptr_t>(kGuardedHeapPageSize - 1u);
+    void* committed = VirtualAlloc(
+        reinterpret_cast<LPVOID>(page_va),
+        kGuardedHeapPageSize,
+        MEM_COMMIT,
+        PAGE_READWRITE
+    );
+    if (committed == nullptr) {{
+        return EXCEPTION_CONTINUE_SEARCH;
+    }}
+    volatile std::uint8_t* dst = static_cast<volatile std::uint8_t*>(committed);
+    for (std::size_t i = 0u; i < kGuardedHeapPageSize; ++i) {{
+        dst[i] = kGuardedHeapFill;
+    }}
+    g_guarded_heap_pages[g_guarded_heap_page_count++] = page_va;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}}
+
+void guarded_heap_init() noexcept {{
+    g_guarded_heap_page_count = 0u;
+    g_guarded_heap_reserved = VirtualAlloc(
+        reinterpret_cast<LPVOID>(kGuardedHeapBase),
+        kGuardedHeapSize,
+        MEM_RESERVE,
+        PAGE_NOACCESS
+    );
+    if (g_guarded_heap_reserved != nullptr) {{
+        g_guarded_heap_veh = AddVectoredExceptionHandler(1u, &win2win_guarded_heap_veh);
+    }}
+}}
+
+void guarded_heap_reset() noexcept {{
+    for (std::size_t i = 0u; i < g_guarded_heap_page_count; ++i) {{
+        VirtualFree(
+            reinterpret_cast<LPVOID>(g_guarded_heap_pages[i]),
+            kGuardedHeapPageSize,
+            MEM_DECOMMIT
+        );
+    }}
+    g_guarded_heap_page_count = 0u;
+}}
+
+void guarded_heap_teardown() noexcept {{
+    if (g_guarded_heap_veh != nullptr) {{
+        RemoveVectoredExceptionHandler(g_guarded_heap_veh);
+        g_guarded_heap_veh = nullptr;
+    }}
+    if (g_guarded_heap_reserved != nullptr) {{
+        VirtualFree(g_guarded_heap_reserved, 0u, MEM_RELEASE);
+        g_guarded_heap_reserved = nullptr;
+    }}
+    g_guarded_heap_page_count = 0u;
+}}
+"""
+
+
+def _coalesce_ranges(
+    ranges: list[tuple[int, int]],
+    section_boundaries: set[int] | None = None,
+) -> list[tuple[int, int]]:
+    """Merge overlapping or adjacent `[lo, hi)` byte ranges without crossing `section_boundaries`.
+
+    Note: `pefile.PE.get_data(rva, length)` clamps reads at the end of the PE section
+    containing `rva`. Keeping `data_regions` split at PE section start/end VAs guarantees
+    `run_profile.py` stages every byte of every adjacent section (e.g. `.rdata` + `.data`).
+    """
     if not ranges:
         return []
-    ordered = sorted((lo, hi) for lo, hi in ranges if hi > lo)
+    bounds = sorted(section_boundaries) if section_boundaries else []
+    split_ranges: list[tuple[int, int]] = []
+    for lo, hi in ranges:
+        if hi <= lo:
+            continue
+        if not bounds:
+            split_ranges.append((lo, hi))
+            continue
+        cur = lo
+        for b in bounds:
+            if cur < b < hi:
+                split_ranges.append((cur, b))
+                cur = b
+        if cur < hi:
+            split_ranges.append((cur, hi))
+    ordered = sorted(split_ranges)
     if not ordered:
         return []
+    bound_set = set(bounds)
     merged: list[tuple[int, int]] = [ordered[0]]
     for lo, hi in ordered[1:]:
-        if lo <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        prev_lo, prev_hi = merged[-1]
+        if lo < prev_hi or (lo == prev_hi and lo not in bound_set):
+            merged[-1] = (prev_lo, max(prev_hi, hi))
         else:
             merged.append((lo, hi))
     return merged
 
 
+def _pe_section_boundaries(pe: pefile.PE, image_base: int) -> set[int]:
+    """Return all PE section start and raw/virtual end VAs."""
+    bounds: set[int] = set()
+    for sec in pe.sections:
+        s_lo = image_base + int(sec.VirtualAddress)
+        raw_sz = int(sec.SizeOfRawData)
+        virt_sz = int(sec.Misc_VirtualSize)
+        s_raw_hi = s_lo + min(raw_sz, virt_sz or raw_sz)
+        s_virt_hi = s_lo + max(virt_sz, raw_sz)
+        bounds.add(s_lo)
+        if s_raw_hi > s_lo:
+            bounds.add(s_raw_hi)
+        if s_virt_hi > s_lo:
+            bounds.add(s_virt_hi)
+    return bounds
+
+
 def apply_lazy_pages_to_profile(
     profile: dict[str, Any],
     probe_result: dict[str, Any],
+    *,
+    section_boundaries: set[int] | None = None,
 ) -> bool:
     """Merge fault-discovered PE data/BSS, extra buffer pages, and fetch stubs into `profile` in-place.
 
@@ -4303,13 +4647,19 @@ def apply_lazy_pages_to_profile(
     pe_data_new: list[tuple[int, int]] = list(probe_result.get("pe_data_pages") or ())
     pe_bss_new: list[tuple[int, int]] = list(probe_result.get("pe_bss_pages") or ())
     extra_buf_new: list[tuple[int, int]] = list(probe_result.get("extra_buf_pages") or ())
+    guarded_heap_new: list[tuple[int, int]] = list(probe_result.get("guarded_heap_pages") or ())
+    guarded_heap_fill = int(probe_result.get("guarded_heap_fill", 0)) & 0xFF
     fetch_stubs_raw = probe_result.get("fetch_stubs") or {}
     if isinstance(fetch_stubs_raw, dict):
         fetch_stubs_list: list[dict[str, Any]] = list(fetch_stubs_raw.values())
     else:
         fetch_stubs_list = list(fetch_stubs_raw)
-    if not (pe_data_new or pe_bss_new or extra_buf_new or fetch_stubs_list):
+    if not (pe_data_new or pe_bss_new or extra_buf_new or guarded_heap_new or fetch_stubs_list):
         return False
+
+    eff_boundaries: set[int] = set(section_boundaries or ())
+    for b in probe_result.get("section_boundaries") or ():
+        eff_boundaries.add(int(b))
 
     modified = False
 
@@ -4317,7 +4667,10 @@ def apply_lazy_pages_to_profile(
         existing_data: list[tuple[int, int]] = []
         for spec in profile.get("data_regions", {}).values():
             existing_data.append((parse_va(spec["start"]), parse_va(spec["end"])))
-        merged_data = _coalesce_ranges(existing_data + pe_data_new)
+        merged_data = _coalesce_ranges(
+            existing_data + pe_data_new,
+            section_boundaries=eff_boundaries or None,
+        )
         profile["data_regions"] = {
             f"pe_data_{idx}": {"start": f"0x{lo:08x}", "end": f"0x{hi:08x}"}
             for idx, (lo, hi) in enumerate(merged_data)
@@ -4338,7 +4691,11 @@ def apply_lazy_pages_to_profile(
             covered_pages.add(p)
 
     buffers = profile.setdefault("buffers", {})
-    for prefix, raw_pages in (("lazy_bss", pe_bss_new), ("lazy_buf", extra_buf_new)):
+    for prefix, raw_pages, fill_val in (
+        ("lazy_bss", pe_bss_new, 0),
+        ("guarded_heap", guarded_heap_new, guarded_heap_fill),
+        ("lazy_buf", extra_buf_new, 0),
+    ):
         filtered: list[tuple[int, int]] = []
         for lo, hi in raw_pages:
             p_lo = lo & ~0xFFF
@@ -4355,7 +4712,7 @@ def apply_lazy_pages_to_profile(
             buffers[f"{prefix}_{idx}"] = {
                 "va": f"0x{lo:08x}",
                 "size": f"0x{hi - lo:x}",
-                "fill": 0,
+                "fill": fill_val,
             }
             modified = True
 
@@ -4394,6 +4751,7 @@ def discover_lazy_unmapped_pages(
     max_fetch_stubs_per_func: int = 16,
     callee_sigs: dict[int, int] | None = None,
     min_addr: int = 0x10000,
+    guarded_heap_fill: int = 0,
 ) -> dict[str, Any]:
     """Run a bounded Unicorn unmapped-memory & fetch probe to discover missing PE/data pages and stubs.
 
@@ -4429,6 +4787,7 @@ def discover_lazy_unmapped_pages(
         is_exec = bool(sec.Characteristics & 0x20000000)
         if s_virt_hi > s_lo:
             pe_secs.append((s_lo, s_raw_hi, s_virt_hi, is_exec))
+    sec_boundaries = sorted(_pe_section_boundaries(pe, image_base))
 
     num_funcs = max(1, len(profile.get("regions", {})))
     max_non_pe_pages = max(1, int(max_pages_per_func)) * num_funcs
@@ -4441,11 +4800,14 @@ def discover_lazy_unmapped_pages(
 
     discovered_pe_data: set[tuple[int, int]] = set()
     discovered_pe_bss: set[tuple[int, int]] = set()
+    discovered_guarded_heap: set[tuple[int, int]] = set()
     discovered_extra_bufs: set[tuple[int, int]] = set()
     discovered_fetch_stubs: dict[int, dict[str, Any]] = {}
     pe_faulted_pages: set[int] = set()
+    guarded_heap_faulted_pages: set[int] = set()
     non_pe_faulted_pages: set[int] = set()
     all_faulted_pages: set[int] = set()
+    gh_fill_byte = int(guarded_heap_fill) & 0xFF
 
     working_profile: dict[str, Any] = dict(profile)
     working_profile["data_regions"] = dict(profile.get("data_regions", {}))
@@ -4515,6 +4877,7 @@ def discover_lazy_unmapped_pages(
             pool = rp.UnicornSnapshotPool(pe, working_profile)
             sc_pe_data: list[tuple[int, int]] = []
             sc_pe_bss: list[tuple[int, int]] = []
+            sc_guarded_heap: list[tuple[int, int]] = []
             sc_extra: list[tuple[int, int]] = []
             sc_fetch_stubs: dict[int, dict[str, Any]] = {}
             sc_faulted: set[int] = set()
@@ -4550,6 +4913,22 @@ def discover_lazy_unmapped_pages(
                         pe_faulted_pages.add(page)
                         all_faulted_pages.add(page)
                         return True
+
+                # Wave 57A #4: Symmetrical deterministic guarded-heap pool [GUARDED_HEAP_BASE, +GUARDED_HEAP_SIZE)
+                if GUARDED_HEAP_BASE <= addr < (GUARDED_HEAP_BASE + GUARDED_HEAP_SIZE):
+                    if len(guarded_heap_faulted_pages) >= GUARDED_HEAP_MAX_PAGES:
+                        return False
+                    uc.mem_map(page, GUARDED_HEAP_PAGE_SIZE)
+                    pool.emu._mapped.add(page)
+                    if gh_fill_byte != 0:
+                        uc.mem_write(page, bytes([gh_fill_byte]) * GUARDED_HEAP_PAGE_SIZE)
+                    pair = (page, page + GUARDED_HEAP_PAGE_SIZE)
+                    discovered_guarded_heap.add(pair)
+                    sc_guarded_heap.append(pair)
+                    sc_faulted.add(page)
+                    guarded_heap_faulted_pages.add(page)
+                    all_faulted_pages.add(page)
+                    return True
 
                 # Non-PE unmapped data address >= min_addr (still capped at max_non_pe_pages)
                 if len(non_pe_faulted_pages) >= max_non_pe_pages:
@@ -4631,14 +5010,17 @@ def discover_lazy_unmapped_pages(
                 if fetch_hook_handle is not None:
                     pool.emu.uc.hook_del(fetch_hook_handle)
 
-            if sc_pe_data or sc_pe_bss or sc_extra or sc_fetch_stubs:
+            if sc_pe_data or sc_pe_bss or sc_guarded_heap or sc_extra or sc_fetch_stubs:
                 apply_lazy_pages_to_profile(
                     working_profile,
                     {
                         "pe_data_pages": sc_pe_data,
                         "pe_bss_pages": sc_pe_bss,
+                        "guarded_heap_pages": sc_guarded_heap,
+                        "guarded_heap_fill": gh_fill_byte,
                         "extra_buf_pages": sc_extra,
                         "fetch_stubs": sc_fetch_stubs,
+                        "section_boundaries": sec_boundaries,
                     },
                 )
     except Exception as exc:
@@ -4646,10 +5028,14 @@ def discover_lazy_unmapped_pages(
             "ok": False,
             "pe_data_pages": sorted(discovered_pe_data),
             "pe_bss_pages": sorted(discovered_pe_bss),
+            "guarded_heap_pages": sorted(discovered_guarded_heap),
+            "guarded_heap_fill": gh_fill_byte,
             "extra_buf_pages": sorted(discovered_extra_bufs),
             "fetch_stubs": dict(sorted(discovered_fetch_stubs.items())),
+            "section_boundaries": sec_boundaries,
             "total_discovered_pages": len(all_faulted_pages),
             "total_pe_pages": len(pe_faulted_pages),
+            "total_guarded_heap_pages": len(guarded_heap_faulted_pages),
             "total_fetch_stubs": len(discovered_fetch_stubs),
             "error": str(exc),
         }
@@ -4658,10 +5044,14 @@ def discover_lazy_unmapped_pages(
         "ok": True,
         "pe_data_pages": sorted(discovered_pe_data),
         "pe_bss_pages": sorted(discovered_pe_bss),
+        "guarded_heap_pages": sorted(discovered_guarded_heap),
+        "guarded_heap_fill": gh_fill_byte,
         "extra_buf_pages": sorted(discovered_extra_bufs),
         "fetch_stubs": dict(sorted(discovered_fetch_stubs.items())),
+        "section_boundaries": sec_boundaries,
         "total_discovered_pages": len(all_faulted_pages),
         "total_pe_pages": len(pe_faulted_pages),
+        "total_guarded_heap_pages": len(guarded_heap_faulted_pages),
         "total_fetch_stubs": len(discovered_fetch_stubs),
         "error": None,
     }
@@ -4726,6 +5116,8 @@ def emit_profile_from_decomp(
     full_pe_image: bool = False,
     enable_fetch_stubber: bool = True,
     callee_sigs: dict[int, int] | Path | str | None = None,
+    guarded_heap_veh: bool | None = None,
+    guarded_heap_fill: int = 0,
 ) -> dict[str, Any]:
     """Emit a `win2win.reconstruction-profile.v1` profile from Ghidra batch JSON."""
     pe, image_sha, image_base, text_va_base, text_va_end, iat_map = _load_pe_cached(image_path)
@@ -5574,46 +5966,58 @@ def emit_profile_from_decomp(
             "calls": calls_spec,
         })
 
-    # Emit fixture_entry.cpp
-    fixture_calls: list[str] = []
+    # Emit fixture_entry.cpp (finalized after lazy_page_probe so PeImageBridge & VEH mirror all discovered pages)
+    use_guarded_heap_veh = (
+        bool(guarded_heap_veh)
+        if guarded_heap_veh is not None
+        else bool(lazy_page_probe or full_pe_image)
+    )
+    gh_fill_byte = int(guarded_heap_fill) & 0xFF
     no_scalar_returns = all(fn["skip_eax_extract"] for fn in emitted_funcs)
     record_len = 4 if no_scalar_returns else max(1, sum(1 for fn in emitted_funcs if not fn["skip_eax_extract"]))
 
-    for f_idx, fn in enumerate(emitted_funcs):
-        if mutable_pe_globals:
-            fixture_calls.append("    win2win_reset_pe_globals();")
-        if has_ptr_ret_stubs:
-            fixture_calls.append("    win2win_reset_stub_ret_buf();")
-        fn_scratch_expr = "g_scratch" if f_idx == 0 else f"(g_scratch + {f_idx * per_fn_words}u)"
-        arg_exprs: list[str] = []
-        for p_idx, (pt, _pn, is_ptr, _is_reg) in enumerate(fn["params"]):
-            if is_ptr:
-                if pt.endswith("*"):
-                    arg_exprs.append(f"reinterpret_cast<{pt}>({fn_scratch_expr})")
+    def _build_fixture_calls(*, use_pe_bridge: bool, use_gh_veh: bool) -> list[str]:
+        calls: list[str] = []
+        for f_idx, fn in enumerate(emitted_funcs):
+            if mutable_pe_globals:
+                calls.append("    win2win_reset_pe_globals();")
+            if use_pe_bridge:
+                calls.append("    pe_image_bridge_reset();")
+            if use_gh_veh:
+                calls.append("    guarded_heap_reset();")
+            if has_ptr_ret_stubs:
+                calls.append("    win2win_reset_stub_ret_buf();")
+            fn_scratch_expr = "g_scratch" if f_idx == 0 else f"(g_scratch + {f_idx * per_fn_words}u)"
+            arg_exprs: list[str] = []
+            for p_idx, (pt, _pn, is_ptr, _is_reg) in enumerate(fn["params"]):
+                if is_ptr:
+                    if pt.endswith("*"):
+                        arg_exprs.append(f"reinterpret_cast<{pt}>({fn_scratch_expr})")
+                    else:
+                        arg_exprs.append(f"static_cast<{pt}>(reinterpret_cast<std::uintptr_t>({fn_scratch_expr}))")
                 else:
-                    arg_exprs.append(f"static_cast<{pt}>(reinterpret_cast<std::uintptr_t>({fn_scratch_expr}))")
+                    base_expr = f"scenario_arg(scenario, {f_idx}u, {p_idx}u)"
+                    if pt in ("std::uint8_t", "std::int8_t", "char"):
+                        arg_exprs.append(f"static_cast<{pt}>({base_expr} & 0xFFu)")
+                    elif pt == "bool":
+                        arg_exprs.append(f"(({base_expr} & 0xFFu) != 0u)")
+                    elif pt in ("std::uint16_t", "std::int16_t"):
+                        arg_exprs.append(f"static_cast<{pt}>({base_expr} & 0xFFFFu)")
+                    else:
+                        arg_exprs.append(f"static_cast<{pt}>({base_expr})")
+            call_str = f"{fn['name']}({', '.join(arg_exprs)})"
+            if fn["skip_eax_extract"]:
+                calls.append(f"    {call_str};" if fn["is_void"] else f"    (void){call_str};")
             else:
-                base_expr = f"scenario_arg(scenario, {f_idx}u, {p_idx}u)"
-                if pt in ("std::uint8_t", "std::int8_t", "char"):
-                    arg_exprs.append(f"static_cast<{pt}>({base_expr} & 0xFFu)")
-                elif pt == "bool":
-                    arg_exprs.append(f"(({base_expr} & 0xFFu) != 0u)")
-                elif pt in ("std::uint16_t", "std::int16_t"):
-                    arg_exprs.append(f"static_cast<{pt}>({base_expr} & 0xFFFFu)")
-                else:
-                    arg_exprs.append(f"static_cast<{pt}>({base_expr})")
-        call_str = f"{fn['name']}({', '.join(arg_exprs)})"
-        if fn["skip_eax_extract"]:
-            fixture_calls.append(f"    {call_str};" if fn["is_void"] else f"    (void){call_str};")
-        else:
-            fixture_calls.append(f"    g_record[out_idx++] = static_cast<std::uint32_t>({call_str});")
+                calls.append(f"    g_record[out_idx++] = static_cast<std::uint32_t>({call_str});")
 
-    if no_scalar_returns:
-        fixture_calls.extend([
-            "    for (std::size_t i = 0u; i < 4u; ++i) {",
-            f"        g_record[out_idx++] = g_scratch[{void_extract_word_off}u + i];",
-            "    }",
-        ])
+        if no_scalar_returns:
+            calls.extend([
+                "    for (std::size_t i = 0u; i < 4u; ++i) {",
+                f"        g_record[out_idx++] = g_scratch[{void_extract_word_off}u + i];",
+                "    }",
+            ])
+        return calls
 
     ptr_seed_lines: list[str] = []
     has_vtable_seeds = False
@@ -5696,7 +6100,31 @@ def emit_profile_from_decomp(
         else ""
     )
 
-    fixture_cpp = f"""#define WIN32_LEAN_AND_MEAN
+    def _render_fixture_cpp(
+        *,
+        pe_bridge_block: str = "",
+        use_pe_bridge: bool = False,
+        gh_veh_block: str = "",
+        use_gh_veh: bool = False,
+        lazy_fetch_lines: list[str] | None = None,
+    ) -> str:
+        f_calls = _build_fixture_calls(use_pe_bridge=use_pe_bridge, use_gh_veh=use_gh_veh)
+        fetch_prefix = ("\n".join(lazy_fetch_lines) + "\n") if lazy_fetch_lines else ""
+        bridge_init_call = "    pe_image_bridge_init();\n" if use_pe_bridge else ""
+        bridge_teardown_call = "    pe_image_bridge_teardown();\n" if use_pe_bridge else ""
+        gh_init_call = "    guarded_heap_init();\n" if use_gh_veh else ""
+        gh_teardown_call = "    guarded_heap_teardown();\n" if use_gh_veh else ""
+        pe_bridge_empty_reset = (
+            "    pe_image_bridge_reset();\n"
+            if (use_pe_bridge and not emitted_funcs)
+            else ""
+        )
+        gh_empty_reset = (
+            "    guarded_heap_reset();\n"
+            if (use_gh_veh and not emitted_funcs)
+            else ""
+        )
+        return f"""#define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
 #include "{profile_name}.hpp"
@@ -5711,10 +6139,10 @@ struct ScratchStorage {{
 }};
 ScratchStorage g_scratch_blk;
 std::uint32_t* const g_scratch = g_scratch_blk.data;
-std::uint32_t g_record[{record_len}];
+{fetch_prefix}std::uint32_t g_record[{record_len}];
 {"std::uint32_t __cdecl vtable_noop_stub(...) { return 0u; }" if has_vtable_seeds else ""}
 
-void emit_u32_buffer(HANDLE out, const std::uint32_t* data, std::size_t count) {{
+{pe_bridge_block}{gh_veh_block}void emit_u32_buffer(HANDLE out, const std::uint32_t* data, std::size_t count) {{
     DWORD written = 0;
     const DWORD bytes = static_cast<DWORD>(count * sizeof(std::uint32_t));
     if (!WriteFile(out, data, bytes, &written, nullptr) || written != bytes) {{
@@ -5728,7 +6156,7 @@ std::uint32_t scenario_arg(int scenario, std::uint32_t func_idx, std::uint32_t a
 }}
 
 void run_scenario(HANDLE out, int scenario) {{
-{pe_globals_reset_call}    volatile std::uint32_t* headroom_init = g_scratch_blk.headroom;
+{pe_globals_reset_call}{pe_bridge_empty_reset}{gh_empty_reset}    volatile std::uint32_t* headroom_init = g_scratch_blk.headroom;
     for (std::size_t i = 0u; i < 128u; ++i) {{
         headroom_init[i] = 0u;
     }}
@@ -5739,7 +6167,7 @@ void run_scenario(HANDLE out, int scenario) {{
 {seed_block}
 
     std::size_t out_idx = 0u;
-{chr(10).join(fixture_calls)}
+{chr(10).join(f_calls)}
     emit_u32_buffer(out, g_record, out_idx);
 }}
 
@@ -5774,13 +6202,12 @@ extern "C" void __stdcall fixture_start() {{
     if (out == nullptr || out == INVALID_HANDLE_VALUE) {{
         ExitProcess(1u);
     }}
-    run_scenario(out, 0);
+{bridge_init_call}{gh_init_call}    run_scenario(out, 0);
     run_scenario(out, 1);
     run_scenario(out, 2);
-    ExitProcess(0u);
+{gh_teardown_call}{bridge_teardown_call}    ExitProcess(0u);
 }}
 """
-    (out_dir / "fixture_entry.cpp").write_text(fixture_cpp, encoding="utf-8")
 
     profile_buffers: dict[str, dict[str, Any]] = {
         "scratch_headroom": {
@@ -5852,15 +6279,12 @@ extern "C" void __stdcall fixture_start() {{
     }
     if profile_imports:
         profile_obj["imports"] = profile_imports
+    pe_section_bounds = _pe_section_boundaries(pe, image_base)
     if pe_data_pages:
-        # Merge adjacent/overlapping 4KB data pages into minimal contiguous `data_regions`.
-        sorted_pages = sorted(pe_data_pages)
-        merged: list[tuple[int, int]] = []
-        for lo, hi in sorted_pages:
-            if merged and lo <= merged[-1][1]:
-                merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
-            else:
-                merged.append((lo, hi))
+        # Merge adjacent/overlapping 4KB data pages within the same PE section
+        # (never merging across PE section boundaries because pefile.PE.get_data()
+        # clamps reads to the first section's raw size).
+        merged = _coalesce_ranges(list(pe_data_pages), section_boundaries=pe_section_bounds)
         profile_obj["data_regions"] = {
             f"pe_data_{idx}": {"start": f"0x{lo:08x}", "end": f"0x{hi:08x}"}
             for idx, (lo, hi) in enumerate(merged)
@@ -5884,6 +6308,8 @@ extern "C" void __stdcall fixture_start() {{
 
     lazy_pages_discovered = 0
     lazy_fetch_stubs_discovered = 0
+    guarded_heap_pages_discovered = 0
+    lazy_fetch_mirror_lines: list[str] = []
     if (lazy_page_probe or full_pe_image) and emitted_funcs:
         pe_probe, _s, _ib, _tb, _te, _iat = _load_pe_cached(image_path)
         try:
@@ -5893,6 +6319,7 @@ extern "C" void __stdcall fixture_start() {{
                 full_pe_image=full_pe_image,
                 enable_fetch_stubber=enable_fetch_stubber,
                 callee_sigs=resolved_callee_sigs,
+                guarded_heap_fill=gh_fill_byte,
             )
             if probe_res.get("ok") and (
                 probe_res.get("total_discovered_pages", 0) > 0
@@ -5901,10 +6328,11 @@ extern "C" void __stdcall fixture_start() {{
                 apply_lazy_pages_to_profile(profile_obj, probe_res)
                 lazy_pages_discovered = int(probe_res.get("total_discovered_pages", 0))
                 lazy_fetch_stubs_discovered = int(probe_res.get("total_fetch_stubs", 0))
+                guarded_heap_pages_discovered = int(probe_res.get("total_guarded_heap_pages", 0))
                 if lazy_fetch_stubs_discovered > 0:
                     # Mirror dynamically auto-stubbed fetch targets cleanly in fixture_entry.cpp.
                     fetch_specs = probe_res.get("fetch_stubs") or {}
-                    mirror_lines = [
+                    lazy_fetch_mirror_lines = [
                         "[[maybe_unused]] std::uint32_t __cdecl win2win_lazy_fetch_noop(...) noexcept { return 0u; }",
                         "// Auto-stubbed UC_HOOK_MEM_FETCH_UNMAPPED targets: "
                         + ", ".join(
@@ -5912,14 +6340,27 @@ extern "C" void __stdcall fixture_start() {{
                             for va_k, sp in sorted(fetch_specs.items())
                         ),
                     ]
-                    fixture_cpp = fixture_cpp.replace(
-                        "std::uint32_t g_record[",
-                        "\n".join(mirror_lines) + "\nstd::uint32_t g_record[",
-                        1,
-                    )
-                    (out_dir / "fixture_entry.cpp").write_text(fixture_cpp, encoding="utf-8")
         finally:
             pe_probe.close()
+
+    # Wave 57A #1: Emit in-process PeImageBridge native fixture mirror when full_pe_image=True
+    pe_bridge_block = ""
+    pe_bridge_slices = 0
+    if full_pe_image:
+        pe_bridge_block, pe_bridge_slices = _build_pe_image_bridge_cpp(pe, image_base, profile_obj)
+    use_pe_bridge = pe_bridge_slices > 0
+
+    # Wave 57A #4: Emit symmetrical VEH guarded-heap pool in fixture_entry.cpp
+    gh_veh_block = _build_guarded_heap_veh_cpp(fill_byte=gh_fill_byte) if use_guarded_heap_veh else ""
+
+    fixture_cpp = _render_fixture_cpp(
+        pe_bridge_block=pe_bridge_block,
+        use_pe_bridge=use_pe_bridge,
+        gh_veh_block=gh_veh_block,
+        use_gh_veh=use_guarded_heap_veh,
+        lazy_fetch_lines=lazy_fetch_mirror_lines,
+    )
+    (out_dir / "fixture_entry.cpp").write_text(fixture_cpp, encoding="utf-8")
 
     (out_dir / "profile.json").write_text(
         json.dumps(profile_obj, indent=2) + "\n",
@@ -5933,6 +6374,9 @@ extern "C" void __stdcall fixture_start() {{
         "functions": [f["name"] for f in emitted_funcs],
         "lazy_pages_discovered": lazy_pages_discovered,
         "lazy_fetch_stubs_discovered": lazy_fetch_stubs_discovered,
+        "guarded_heap_pages_discovered": guarded_heap_pages_discovered,
+        "pe_image_bridge_slices": pe_bridge_slices,
+        "guarded_heap_veh_enabled": use_guarded_heap_veh,
         "mutable_pe_global_count": len(mutable_pe_globals),
         "per_call_reset_enabled": has_per_call_reset,
     }

@@ -8,6 +8,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
@@ -29,13 +30,20 @@ import ghidra.app.decompiler.DecompileResults;
 import ghidra.app.script.GhidraScript;
 import ghidra.framework.Application;
 import ghidra.program.model.address.Address;
+import ghidra.program.model.data.DataType;
+import ghidra.program.model.lang.Register;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.Parameter;
 import ghidra.program.model.listing.Variable;
+import ghidra.program.model.listing.VariableStorage;
 import ghidra.program.model.pcode.FunctionPrototype;
 import ghidra.program.model.pcode.HighFunction;
 import ghidra.program.model.pcode.HighSymbol;
+import ghidra.program.model.pcode.JumpTable;
 import ghidra.program.model.pcode.LocalSymbolMap;
+import ghidra.program.model.pcode.PcodeOp;
+import ghidra.program.model.pcode.PcodeOpAST;
+import ghidra.program.model.symbol.Reference;
 
 // Batch-decompiles a list of target VAs in a single headless Ghidra JVM invocation
 // using a multithreaded ThreadLocal<DecompInterface> pool and exports structured
@@ -260,11 +268,15 @@ public class ExportGiantDecomp extends GhidraScript {
         obj.addProperty("name", String.format(Locale.ROOT, "FUN_%08x", va));
         obj.add("signature", JsonNull.INSTANCE);
         obj.addProperty("calling_convention", "unknown");
+        obj.addProperty("stack_purge", 0);
+        obj.addProperty("has_valid_stack_purge", false);
         obj.add("return_type", JsonNull.INSTANCE);
+        obj.add("return_storage", buildReturnStorageDescriptor(null, null));
         obj.add("decompiled_c", JsonNull.INSTANCE);
         obj.add("callees", new JsonArray());
         obj.add("params", new JsonArray());
         obj.add("local_vars", new JsonArray());
+        obj.add("switch_targets", new JsonArray());
         obj.addProperty("size", 0);
         obj.addProperty("status", "no_function");
         obj.addProperty("error", "could not disassemble or create function at VA");
@@ -276,17 +288,177 @@ public class ExportGiantDecomp extends GhidraScript {
         obj.addProperty("va", String.format(Locale.ROOT, "0x%08x", va));
         obj.addProperty("name", fn != null ? fn.getName() : String.format(Locale.ROOT, "FUN_%08x", va));
         obj.add("signature", JsonNull.INSTANCE);
-        obj.addProperty("calling_convention", "unknown");
+        obj.addProperty(
+            "calling_convention",
+            (fn != null && fn.getCallingConventionName() != null && !fn.getCallingConventionName().isBlank())
+                ? fn.getCallingConventionName()
+                : "unknown");
+        obj.addProperty("stack_purge", fn != null ? fn.getStackPurgeSize() : 0);
+        obj.addProperty("has_valid_stack_purge", fn != null && fn.isStackPurgeSizeValid());
         obj.add("return_type", JsonNull.INSTANCE);
+        obj.add(
+            "return_storage",
+            buildReturnStorageDescriptor(
+                fn != null ? fn.getReturnType() : null,
+                (fn != null && fn.getReturn() != null) ? fn.getReturn().getVariableStorage() : null));
         obj.add("decompiled_c", JsonNull.INSTANCE);
         obj.add("callees", new JsonArray());
         obj.add("params", new JsonArray());
         obj.add("local_vars", new JsonArray());
+        obj.add("switch_targets", new JsonArray());
         obj.addProperty("size", (fn != null && fn.getBody() != null) ? fn.getBody().getNumAddresses() : 0L);
         obj.addProperty("status", "failed");
         String msg = exc != null ? exc.toString() : "unknown worker exception";
         obj.addProperty("error", msg);
         return obj;
+    }
+
+    private JsonObject buildParamDescriptor(String name, DataType dt, VariableStorage varStorage, int fallbackSize) {
+        JsonObject p = new JsonObject();
+        String typeName = (dt != null && dt.getDisplayName() != null && !dt.getDisplayName().isBlank())
+            ? dt.getDisplayName()
+            : "undefined4";
+        p.addProperty("name", name != null ? name : "param");
+        p.addProperty("type", typeName);
+        p.addProperty("data_type", typeName);
+
+        String storageStr = varStorage != null ? varStorage.toString() : "";
+        p.addProperty("storage", storageStr);
+
+        boolean isReg = varStorage != null && varStorage.isRegisterStorage();
+        p.addProperty("is_register", isReg);
+
+        String regName = null;
+        if (isReg) {
+            Register reg = varStorage.getRegister();
+            if (reg != null) {
+                regName = reg.getName();
+            } else if (varStorage.getRegisters() != null && !varStorage.getRegisters().isEmpty()) {
+                regName = varStorage.getRegisters().get(0).getName();
+            }
+        }
+        if (regName != null) {
+            p.addProperty("register_name", regName);
+        } else {
+            p.add("register_name", JsonNull.INSTANCE);
+        }
+
+        Integer stackOffset = null;
+        if (varStorage != null && varStorage.isStackStorage()) {
+            try {
+                stackOffset = varStorage.getStackOffset();
+            } catch (UnsupportedOperationException ignored) {
+                stackOffset = null;
+            }
+        }
+        if (stackOffset != null) {
+            p.addProperty("stack_offset", stackOffset);
+        } else {
+            p.add("stack_offset", JsonNull.INSTANCE);
+        }
+
+        int size = 0;
+        if (varStorage != null && varStorage.size() > 0) {
+            size = varStorage.size();
+        } else if (fallbackSize > 0) {
+            size = fallbackSize;
+        } else if (dt != null && dt.getLength() > 0) {
+            size = dt.getLength();
+        }
+        p.addProperty("size", size);
+        return p;
+    }
+
+    private JsonObject buildReturnStorageDescriptor(DataType dt, VariableStorage varStorage) {
+        JsonObject ret = new JsonObject();
+        String typeName = (dt != null && dt.getDisplayName() != null && !dt.getDisplayName().isBlank())
+            ? dt.getDisplayName()
+            : "void";
+        ret.addProperty("data_type", typeName);
+        ret.addProperty("storage", varStorage != null ? varStorage.toString() : "");
+
+        boolean isReg = varStorage != null && varStorage.isRegisterStorage();
+        ret.addProperty("is_register", isReg);
+
+        String regName = null;
+        if (isReg) {
+            Register reg = varStorage.getRegister();
+            if (reg != null) {
+                regName = reg.getName();
+            } else if (varStorage.getRegisters() != null && !varStorage.getRegisters().isEmpty()) {
+                regName = varStorage.getRegisters().get(0).getName();
+            }
+        }
+        if (regName != null) {
+            ret.addProperty("register_name", regName);
+        } else {
+            ret.add("register_name", JsonNull.INSTANCE);
+        }
+
+        int size = 0;
+        if (varStorage != null && varStorage.size() > 0) {
+            size = varStorage.size();
+        } else if (dt != null && dt.getLength() > 0) {
+            size = dt.getLength();
+        }
+        ret.addProperty("size", size);
+        return ret;
+    }
+
+    private JsonArray collectSwitchTargets(HighFunction highFn) {
+        JsonArray switchTargetsArr = new JsonArray();
+        if (highFn == null) {
+            return switchTargetsArr;
+        }
+        Set<Long> targets = new TreeSet<>();
+        try {
+            JumpTable[] jumpTables = highFn.getJumpTables();
+            if (jumpTables != null) {
+                for (JumpTable jt : jumpTables) {
+                    if (jt == null) {
+                        continue;
+                    }
+                    Address[] cases = jt.getCases();
+                    if (cases != null) {
+                        for (Address caseAddr : cases) {
+                            if (caseAddr != null) {
+                                targets.add(caseAddr.getOffset());
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // Best-effort jump table extraction.
+        }
+        try {
+            Iterator<PcodeOpAST> ops = highFn.getPcodeOps();
+            while (ops != null && ops.hasNext()) {
+                PcodeOpAST op = ops.next();
+                if (op == null || op.getOpcode() != PcodeOp.BRANCHIND) {
+                    continue;
+                }
+                if (op.getSeqnum() == null || op.getSeqnum().getTarget() == null) {
+                    continue;
+                }
+                Address branchAddr = op.getSeqnum().getTarget();
+                Reference[] refs = currentProgram.getReferenceManager().getReferencesFrom(branchAddr);
+                if (refs != null) {
+                    for (Reference ref : refs) {
+                        if (ref != null && ref.getReferenceType() != null && ref.getReferenceType().isJump()
+                                && ref.getToAddress() != null) {
+                            targets.add(ref.getToAddress().getOffset());
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+            // Best-effort BRANCHIND reference extraction.
+        }
+        for (Long targetVa : targets) {
+            switchTargetsArr.add(String.format(Locale.ROOT, "0x%08x", targetVa));
+        }
+        return switchTargetsArr;
     }
 
     private JsonObject decompileResolvedFunction(
@@ -311,6 +483,8 @@ public class ExportGiantDecomp extends GhidraScript {
             callingConv = "unknown";
         }
         obj.addProperty("calling_convention", callingConv);
+        obj.addProperty("stack_purge", fn.getStackPurgeSize());
+        obj.addProperty("has_valid_stack_purge", fn.isStackPurgeSizeValid());
 
         String signature = fn.getSignature() != null ? fn.getSignature().getPrototypeString() : "";
         if (ok && result.getDecompiledFunction().getSignature() != null
@@ -319,13 +493,24 @@ public class ExportGiantDecomp extends GhidraScript {
         }
         obj.addProperty("signature", signature);
 
-        String returnType = "void";
+        DataType returnDt = null;
         if (proto != null && proto.getReturnType() != null) {
-            returnType = proto.getReturnType().getDisplayName();
+            returnDt = proto.getReturnType();
         } else if (fn.getReturnType() != null) {
-            returnType = fn.getReturnType().getDisplayName();
+            returnDt = fn.getReturnType();
         }
+        String returnType = (returnDt != null && returnDt.getDisplayName() != null && !returnDt.getDisplayName().isBlank())
+            ? returnDt.getDisplayName()
+            : "void";
         obj.addProperty("return_type", returnType);
+
+        VariableStorage returnStorage = null;
+        if (proto != null && proto.getReturnStorage() != null && !proto.getReturnStorage().isUnassignedStorage()) {
+            returnStorage = proto.getReturnStorage();
+        } else if (fn.getReturn() != null && fn.getReturn().getVariableStorage() != null) {
+            returnStorage = fn.getReturn().getVariableStorage();
+        }
+        obj.add("return_storage", buildReturnStorageDescriptor(returnDt, returnStorage));
 
         // Callees
         JsonArray calleesArr = new JsonArray();
@@ -348,31 +533,19 @@ public class ExportGiantDecomp extends GhidraScript {
         if (proto != null && proto.getNumParams() > 0) {
             for (int i = 0; i < proto.getNumParams(); i++) {
                 HighSymbol sym = proto.getParam(i);
-                JsonObject p = new JsonObject();
-                p.addProperty("name", sym != null ? sym.getName() : ("param_" + (i + 1)));
-                p.addProperty(
-                    "type",
-                    (sym != null && sym.getDataType() != null)
-                        ? sym.getDataType().getDisplayName()
-                        : "undefined4");
-                String storage = "";
-                if (sym != null && sym.getStorage() != null) {
-                    storage = sym.getStorage().toString();
-                }
-                p.addProperty("storage", storage);
-                paramsArr.add(p);
+                String paramName = sym != null ? sym.getName() : ("param_" + (i + 1));
+                DataType paramDt = sym != null ? sym.getDataType() : null;
+                VariableStorage paramStorage = sym != null ? sym.getStorage() : null;
+                int fallbackSize = sym != null ? sym.getSize() : 0;
+                paramsArr.add(buildParamDescriptor(paramName, paramDt, paramStorage, fallbackSize));
             }
         } else {
             for (Parameter param : fn.getParameters()) {
-                JsonObject p = new JsonObject();
-                p.addProperty("name", param.getName());
-                p.addProperty(
-                    "type",
-                    param.getDataType() != null ? param.getDataType().getDisplayName() : "undefined4");
-                p.addProperty(
-                    "storage",
-                    param.getVariableStorage() != null ? param.getVariableStorage().toString() : "");
-                paramsArr.add(p);
+                paramsArr.add(buildParamDescriptor(
+                    param.getName(),
+                    param.getDataType(),
+                    param.getVariableStorage(),
+                    param.getLength()));
             }
         }
         obj.add("params", paramsArr);
@@ -405,6 +578,9 @@ public class ExportGiantDecomp extends GhidraScript {
             }
         }
         obj.add("local_vars", localsArr);
+
+        // Jump-table / switch targets
+        obj.add("switch_targets", collectSwitchTargets(highFn));
 
         if (ok) {
             obj.addProperty("decompiled_c", result.getDecompiledFunction().getC());

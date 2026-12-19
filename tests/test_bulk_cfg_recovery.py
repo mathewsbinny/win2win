@@ -1666,6 +1666,433 @@ class TestBulkCfgRecovery(unittest.TestCase):
             )
             self.assertEqual(w4_proc.returncode, 0, f"MSVC x86 /W4 /WX failed:\n{w4_proc.stdout}\n{w4_proc.stderr}")
 
+    def test_wave57b_extended_x86_instructions_end_to_end(self) -> None:
+        """Verify Wave 57B #2A extended x86 instructions (string+DF, cmovcc, bswap, lock xadd/cmpxchg, bt/bsf/bsr, shld/shrd, fcmov*, fcompi, rdtsc) end-to-end."""
+        import widen_x64
+
+        image_base = 0x00400000
+        text_rva = 0x1000
+        rdata_rva = 0x2000
+        data_rva = 0x3000
+        text_size = 0x1000
+        rdata_size = 0x1000
+        data_size = 0x1000
+        text_va = image_base + text_rva
+        rdata_va = image_base + rdata_rva
+        data_va = image_base + data_rva
+
+        text = bytearray(b"\xCC" * text_size)
+        rdata = bytearray(rdata_size)
+        data = bytearray(data_size)
+
+        g_atomic_va = data_va + 0x10
+        flt_a_va = rdata_va + 0x10
+        flt_b_va = rdata_va + 0x14
+        int_add_va = rdata_va + 0x18
+        struct.pack_into("<f", rdata, 0x10, 1.5)
+        struct.pack_into("<f", rdata, 0x14, 2.5)
+        struct.pack_into("<i", rdata, 0x18, 7)
+
+        # Function 1: String ops respecting DF flag (rep stosd, rep movsd, std + rep movsb + cld, repe cmpsb, repne scasb)
+        str_va = text_va + 0x100
+        f1 = bytearray()
+        f1 += b"\x55\x8b\xec\x56\x57"  # push ebp; mov ebp,esp; push esi; push edi
+        f1 += b"\x83\xec\x40"  # sub esp, 0x40
+        f1 += b"\xfc"  # cld
+        # rep stosd: fill 4 dwords at [ebp-0x40] with 0x11223344
+        f1 += b"\x8d\x7d\xc0"  # lea edi, [ebp-0x40]
+        f1 += b"\xb8\x44\x33\x22\x11"  # mov eax, 0x11223344
+        f1 += b"\xb9\x04\x00\x00\x00"  # mov ecx, 4
+        f1 += b"\xf3\xab"  # rep stosd
+        # rep movsd: copy 4 dwords from [ebp-0x40] to [ebp-0x20]
+        f1 += b"\x8d\x75\xc0"  # lea esi, [ebp-0x40]
+        f1 += b"\x8d\x7d\xe0"  # lea edi, [ebp-0x20]
+        f1 += b"\xb9\x04\x00\x00\x00"  # mov ecx, 4
+        f1 += b"\xf3\xa5"  # rep movsd
+        # std + rep movsb (backward copy 4 bytes from [ebp-0x3d] to [ebp-0x1d]) + cld
+        f1 += b"\xfd"  # std
+        f1 += b"\x8d\x75\xc3"  # lea esi, [ebp-0x3d]
+        f1 += b"\x8d\x7d\xe3"  # lea edi, [ebp-0x1d]
+        f1 += b"\xb9\x04\x00\x00\x00"  # mov ecx, 4
+        f1 += b"\xf3\xa4"  # rep movsb
+        f1 += b"\xfc"  # cld
+        # repe cmpsb: compare 4 bytes [ebp-0x40] vs [ebp-0x20] -> equal -> zf=1, ecx=0
+        f1 += b"\x8d\x75\xc0"  # lea esi, [ebp-0x40]
+        f1 += b"\x8d\x7d\xe0"  # lea edi, [ebp-0x20]
+        f1 += b"\xb9\x04\x00\x00\x00"  # mov ecx, 4
+        f1 += b"\xf3\xa6"  # repe cmpsb
+        f1 += b"\x0f\x94\xc2"  # sete dl
+        f1 += b"\x0f\xb6\xd2"  # movzx edx, dl
+        # repne scasb: find byte 0x22 in [ebp-0x20..+4]
+        f1 += b"\x8d\x7d\xe0"  # lea edi, [ebp-0x20]
+        f1 += b"\xb0\x22"  # mov al, 0x22
+        f1 += b"\xb9\x04\x00\x00\x00"  # mov ecx, 4
+        f1 += b"\xf2\xae"  # repne scasb
+        f1 += b"\x8b\x45\xe0"  # mov eax, [ebp-0x20]
+        f1 += b"\x03\xc1"  # add eax, ecx
+        f1 += b"\x03\xc2"  # add eax, edx
+        f1 += b"\x83\xc4\x40\x5f\x5e\x5d\xc3"  # add esp,0x40; pop edi; pop esi; pop ebp; ret
+        text[0x100 : 0x100 + len(f1)] = f1
+
+        # Function 2: cmovcc, bswap, xchg, lock xadd, lock cmpxchg, bt/bts/btr/btc, bsf/bsr, shld/shrd, rcl/rcr
+        bit_va = text_va + 0x200
+        f2 = bytearray()
+        f2 += b"\x55\x8b\xec\x53"  # push ebp; mov ebp,esp; push ebx
+        f2 += b"\x8b\x45\x08"  # mov eax, [ebp+8]
+        f2 += b"\x05\x78\x56\x34\x12"  # add eax, 0x12345678
+        f2 += b"\x0f\xc8"  # bswap eax
+        f2 += b"\xbb\x01\x00\x00\x00"  # mov ebx, 1
+        f2 += b"\x87\xc3"  # xchg ebx, eax
+        # cmovcc: cmp eax, ebx; cmovl eax, ebx; cmovg ebx, eax
+        f2 += b"\x3b\xc3"  # cmp eax, ebx
+        f2 += b"\x0f\x4c\xc3"  # cmovl eax, ebx
+        f2 += b"\x0f\x4f\xd8"  # cmovg ebx, eax
+        # lock xadd [g_atomic_va], edx
+        f2 += b"\xba\x05\x00\x00\x00"  # mov edx, 5
+        f2 += b"\xf0\x0f\xc1\x15" + struct.pack("<I", g_atomic_va)  # lock xadd [g_atomic_va], edx
+        f2 += b"\x03\xc2"  # add eax, edx
+        # lock cmpxchg [g_atomic_va], ecx
+        f2 += b"\x50"  # push eax
+        f2 += b"\xa1" + struct.pack("<I", g_atomic_va)  # mov eax, [g_atomic_va]
+        f2 += b"\xb9\x0a\x00\x00\x00"  # mov ecx, 10
+        f2 += b"\xf0\x0f\xb1\x0d" + struct.pack("<I", g_atomic_va)  # lock cmpxchg [g_atomic_va], ecx
+        f2 += b"\x5a"  # pop edx
+        f2 += b"\x03\xc2"  # add eax, edx
+        # bt / bts / btr / btc
+        f2 += b"\x0f\xba\xe0\x03"  # bt eax, 3
+        f2 += b"\x11\xc0"  # adc eax, eax (uses CF from bt)
+        f2 += b"\x0f\xba\xe8\x05"  # bts eax, 5
+        f2 += b"\x0f\xba\xf0\x02"  # btr eax, 2
+        f2 += b"\x0f\xba\xf8\x07"  # btc eax, 7
+        # bsf / bsr
+        f2 += b"\x0f\xbc\xc8"  # bsf ecx, eax
+        f2 += b"\x0f\xbd\xd0"  # bsr edx, eax
+        f2 += b"\x03\xc1\x03\xc2"  # add eax, ecx; add eax, edx
+        # shld / shrd (verify CF from shld/shrd via adc!)
+        f2 += b"\x0f\xa4\xd8\x05"  # shld eax, ebx, 5
+        f2 += b"\x11\xd8"  # adc eax, ebx
+        f2 += b"\x0f\xac\xd8\x03"  # shrd eax, ebx, 3
+        f2 += b"\x11\xd8"  # adc eax, ebx
+        # stc / rcl / rcr / clc / cmc
+        f2 += b"\xf9"  # stc
+        f2 += b"\xc1\xd0\x02"  # rcl eax, 2
+        f2 += b"\xc1\xd8\x01"  # rcr eax, 1
+        f2 += b"\xf8\xf5"  # clc; cmc
+        f2 += b"\x83\xd0\x00"  # adc eax, 0
+        f2 += b"\x5b\x5d\xc3"  # pop ebx; pop ebp; ret
+        text[0x200 : 0x200 + len(f2)] = f2
+
+        # Function 3: x87 fcompi/fucompi + fcmov* + fldln2 + fiadd + rdtsc
+        x87_va = text_va + 0x300
+        f3 = bytearray()
+        f3 += b"\x55\x8b\xec\x83\xec\x08"  # push ebp; mov ebp,esp; sub esp,8
+        f3 += b"\xd9\x05" + struct.pack("<I", flt_a_va)  # fld dword ptr [flt_a_va] (1.5)
+        f3 += b"\xd9\x05" + struct.pack("<I", flt_b_va)  # fld dword ptr [flt_b_va] (2.5)
+        f3 += b"\xd9\xed"  # fldln2 (0.693...)
+        f3 += b"\xdf\xf1"  # fcompi st(0), st(1) -> pops fldln2, sets CF=1 (0.693 < 2.5)
+        f3 += b"\xda\xc1"  # fcmovb st(0), st(1) -> CF=1, so st(0) becomes 1.5
+        f3 += b"\xda\x05" + struct.pack("<I", int_add_va)  # fiadd dword ptr [int_add_va] (+7 -> 8.5)
+        f3 += b"\xd9\x5d\xfc"  # fstp dword ptr [ebp-4]
+        f3 += b"\xdf\xe9"  # fucompi st(0), st(1) -> pops remaining
+        f3 += b"\x0f\x31"  # rdtsc -> deterministic RDTSC_CONST_VAL
+        f3 += b"\x33\xc2"  # xor eax, edx
+        f3 += b"\x03\x45\xfc"  # add eax, [ebp-4]
+        f3 += b"\x8b\xe5\x5d\xc3"  # mov esp,ebp; pop ebp; ret
+        text[0x300 : 0x300 + len(f3)] = f3
+
+        disp = bytearray()
+        for target in (str_va, bit_va, x87_va):
+            disp += b"\xe8" + _rel32(text_va + 0x20 + len(disp), target)
+        disp += b"\xc3"
+        text[0x20 : 0x20 + len(disp)] = disp
+
+        dos_hdr = bytearray(0x80)
+        dos_hdr[0:2] = b"MZ"
+        struct.pack_into("<I", dos_hdr, 0x3C, 0x80)
+        pe_sig = b"PE\x00\x00"
+        coff = struct.pack("<HHIIIHH", 0x014C, 3, 0, 0, 0, 0xE0, 0x0102)
+        opt = bytearray(0xE0)
+        struct.pack_into("<H", opt, 0, 0x010B)
+        struct.pack_into("<I", opt, 16, text_rva + 0x20)
+        struct.pack_into("<I", opt, 28, image_base)
+        struct.pack_into("<I", opt, 32, 0x1000)
+        struct.pack_into("<I", opt, 36, 0x200)
+        struct.pack_into("<HH", opt, 40, 5, 1)
+        struct.pack_into("<HH", opt, 48, 5, 1)
+        struct.pack_into("<I", opt, 56, 0x4000)
+        struct.pack_into("<I", opt, 60, 0x200)
+        struct.pack_into("<H", opt, 68, 3)
+        struct.pack_into("<I", opt, 92, 16)
+        sec_text = struct.pack("<8sIIIIIIHHI", b".text\x00\x00\x00", text_size, text_rva, text_size, 0x200, 0, 0, 0, 0, 0x60000020)
+        sec_rdata = struct.pack("<8sIIIIIIHHI", b".rdata\x00\x00", rdata_size, rdata_rva, rdata_size, 0x200 + text_size, 0, 0, 0, 0, 0x40000040)
+        sec_data = struct.pack("<8sIIIIIIHHI", b".data\x00\x00\x00", data_size, data_rva, data_size, 0x200 + text_size + rdata_size, 0, 0, 0, 0, 0xC0000040)
+        headers = (bytes(dos_hdr) + pe_sig + coff + bytes(opt) + sec_text + sec_rdata + sec_data).ljust(0x200, b"\x00")
+        pe_bytes = headers + bytes(text) + bytes(rdata) + bytes(data)
+
+        with tempfile.TemporaryDirectory(prefix="w2w_cfg_w57b_2a_") as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synthetic_w57b_2a.exe"
+            pe_path.write_bytes(pe_bytes)
+            prof_dir = tmp_path / "synth_w57b_2a"
+            emit_res = bulk_cfg_recovery.emit_cfg_profile(
+                pe_path,
+                "synth_w57b_2a",
+                prof_dir,
+                scan_mode="calls",
+                limit=10,
+            )
+            emitted_vas = {int(v, 16) for v in emit_res["vas"]}
+            self.assertIn(str_va, emitted_vas, "string+DF function must emit")
+            self.assertIn(bit_va, emitted_vas, "cmov/bswap/lock/bt/bsf/shld function must emit")
+            self.assertIn(x87_va, emitted_vas, "x87 fcompi/fcmov/rdtsc function must emit")
+            self.assertEqual(emit_res["rdtsc_sites"], 1)
+
+            env = verify_profiles_parallel.capture_vcvars32_env()
+            proc_pre = subprocess.run(
+                [
+                    sys.executable, "-B", str(SRC_RECON_DIR / "run_profile.py"),
+                    "--profile", str(prof_dir / "profile.json"),
+                    "--image", str(pe_path),
+                    "--out", str(tmp_path / "run_pre"),
+                    "--launches", "3",
+                ],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertEqual(proc_pre.returncode, 0, f"run_profile (pre-raise) failed:\n{proc_pre.stdout}\n{proc_pre.stderr}")
+
+            raise_proc = subprocess.run(
+                [sys.executable, "-B", str(SRC_RECON_DIR / "raise_cfg_to_typed_cpp.py"), "--profile-dir", str(prof_dir), "--in-place"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(raise_proc.returncode, 0, f"raise_cfg_to_typed_cpp failed:\n{raise_proc.stdout}\n{raise_proc.stderr}")
+
+            proc_post = subprocess.run(
+                [
+                    sys.executable, "-B", str(SRC_RECON_DIR / "run_profile.py"),
+                    "--profile", str(prof_dir / "profile.json"),
+                    "--image", str(pe_path),
+                    "--out", str(tmp_path / "run_post"),
+                    "--launches", "3",
+                ],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertEqual(proc_post.returncode, 0, f"run_profile (post-raise) failed:\n{proc_post.stdout}\n{proc_post.stderr}")
+
+            width_report = classify_widths.classify_files([prof_dir / "synth_w57b_2a.hpp"])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+
+            manifest_path = tmp_path / "widen_manifest.json"
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "schema": "win2win.x64-widening-manifest.v1",
+                        "module": "synth_w57b_2a",
+                        "sources": [
+                            str(prof_dir / "synth_w57b_2a.hpp"),
+                            str(prof_dir / "synth_w57b_2a.cpp"),
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            widen_rep = widen_x64.run_widening(manifest_path, tmp_path / "widen_out", check_only=True)
+            self.assertEqual(len(widen_rep["rejected_violations"]), 0, json.dumps(widen_rep, indent=2))
+            self.assertTrue(widen_rep.get("x64_syntax_check_passed", False), json.dumps(widen_rep, indent=2))
+
+            cl_exe = shutil.which("cl.exe", path=env.get("PATH") or env.get("Path"))
+            self.assertIsNotNone(cl_exe)
+            w4_proc = subprocess.run(
+                [
+                    cl_exe, "/nologo", "/c", "/W4", "/WX", "/O2", "/EHsc", "/std:c++20",
+                    str(prof_dir / "synth_w57b_2a.cpp"),
+                    str(prof_dir / "fixture_entry.cpp"),
+                ],
+                cwd=str(tmp_path), capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertEqual(w4_proc.returncode, 0, f"MSVC /W4 /WX failed:\n{w4_proc.stdout}\n{w4_proc.stderr}")
+
+    def test_wave57b_dynamic_fetch_unmapped_auto_stubbing_end_to_end(self) -> None:
+        """Verify Wave 57B #2B dynamic UC_HOOK_MEM_FETCH_UNMAPPED vtable/indirect-call auto-stubbing end-to-end."""
+        from capstone import CS_ARCH_X86, CS_MODE_32, Cs
+        import pefile
+        import widen_x64
+
+        image_base = 0x00400000
+        text_rva = 0x1000
+        rdata_rva = 0x2000
+        text_size = 0x1000
+        rdata_size = 0x1000
+        text_va = image_base + text_rva
+        rdata_va = image_base + rdata_rva
+        text = bytearray(b"\xCC" * text_size)
+        rdata = bytearray(rdata_size)
+
+        # Synthetic vtable in .rdata pointing to 2 unmapped virtual methods (0x00409100, 0x00409200)
+        vtable_va = rdata_va + 0x40
+        vfn0_va = 0x00409100
+        vfn1_va = 0x00409200
+        struct.pack_into("<II", rdata, 0x40, vfn0_va, vfn1_va)
+
+        # OOP function that installs vtable into [ecx], calls vtable[0] and vtable[1] via indirect call,
+        # dereferences returned scratch pointer [eax], and combines results:
+        #   push ebp; mov ebp, esp; push esi; mov esi, ecx;
+        #   mov dword ptr [esi], vtable_va
+        #   mov eax, [esi]; mov ecx, esi; call dword ptr [eax]
+        #   mov edx, [eax]          ; deref returned scratch pointer (INDIRECT_RET_BUF_VA)
+        #   push edx
+        #   mov eax, [esi]; mov ecx, esi; call dword ptr [eax + 4]
+        #   pop edx
+        #   add eax, edx; add eax, [ebp + 8]
+        #   mov [esi + 4], eax
+        #   pop esi; pop ebp; ret
+        oop_va = text_va + 0x100
+        c = bytearray()
+        c += b"\x55\x8b\xec\x56\x8b\xf1"  # push ebp; mov ebp,esp; push esi; mov esi,ecx
+        c += b"\xc7\x06" + struct.pack("<I", vtable_va)  # mov dword ptr [esi], vtable_va
+        c += b"\x8b\x06\x8b\xce\xff\x10"  # mov eax, [esi]; mov ecx, esi; call dword ptr [eax]
+        c += b"\x8b\x10\x52"  # mov edx, [eax]; push edx
+        c += b"\x8b\x06\x8b\xce\xff\x50\x04"  # mov eax, [esi]; mov ecx, esi; call dword ptr [eax + 4]
+        c += b"\x5a\x03\xc2\x03\x45\x08"  # pop edx; add eax, edx; add eax, [ebp + 8]
+        c += b"\x89\x46\x04"  # mov [esi + 4], eax
+        c += b"\x5e\x5d\xc3"  # pop esi; pop ebp; ret
+        text[0x100 : 0x100 + len(c)] = c
+
+        disp = b"\xe8" + _rel32(text_va + 0x20, oop_va) + b"\xc3"
+        text[0x20 : 0x20 + len(disp)] = disp
+
+        dos_hdr = bytearray(0x80)
+        dos_hdr[0:2] = b"MZ"
+        struct.pack_into("<I", dos_hdr, 0x3C, 0x80)
+        pe_sig = b"PE\x00\x00"
+        coff = struct.pack("<HHIIIHH", 0x014C, 2, 0, 0, 0, 0xE0, 0x0102)
+        opt = bytearray(0xE0)
+        struct.pack_into("<H", opt, 0, 0x010B)
+        struct.pack_into("<I", opt, 16, text_rva + 0x20)
+        struct.pack_into("<I", opt, 28, image_base)
+        struct.pack_into("<I", opt, 32, 0x1000)
+        struct.pack_into("<I", opt, 36, 0x200)
+        struct.pack_into("<HH", opt, 40, 5, 1)
+        struct.pack_into("<HH", opt, 48, 5, 1)
+        struct.pack_into("<I", opt, 56, 0x3000)
+        struct.pack_into("<I", opt, 60, 0x200)
+        struct.pack_into("<H", opt, 68, 3)
+        struct.pack_into("<I", opt, 92, 16)
+        sec_text = struct.pack("<8sIIIIIIHHI", b".text\x00\x00\x00", text_size, text_rva, text_size, 0x200, 0, 0, 0, 0, 0x60000020)
+        sec_rdata = struct.pack("<8sIIIIIIHHI", b".rdata\x00\x00", rdata_size, rdata_rva, rdata_size, 0x200 + text_size, 0, 0, 0, 0, 0x40000040)
+        headers = (bytes(dos_hdr) + pe_sig + coff + bytes(opt) + sec_text + sec_rdata).ljust(0x200, b"\x00")
+        pe_bytes = headers + bytes(text) + bytes(rdata)
+
+        with tempfile.TemporaryDirectory(prefix="w2w_cfg_w57b_2b_") as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synthetic_w57b_2b.exe"
+            pe_path.write_bytes(pe_bytes)
+            view = bulk_cfg_recovery.load_pe_view(pe_path)
+            md = Cs(CS_ARCH_X86, CS_MODE_32)
+            md.detail = True
+
+            # 1. Confirm FAILS when dynamic indirect auto-stubbing is disabled, PASSES when enabled!
+            with pefile.PE(data=pe_bytes, fast_load=True) as pe:
+                fn = bulk_cfg_recovery.build_cfg_function(view, oop_va, md)
+                self.assertTrue(fn.emittable, fn.reject_reason)
+                self.assertEqual(fn.indirect_calls, 2)
+                local_rd = bulk_cfg_recovery._coalesce_rdata_slices(view, fn.rdata_reads)
+                self.assertFalse(
+                    bulk_cfg_recovery._prevalidate_func_unicorn(
+                        pe, view, fn, {}, local_rd, allow_dynamic_indirect=False
+                    ),
+                    "vtable indirect calls should fail without UC_HOOK_MEM_FETCH_UNMAPPED auto-stubbing",
+                )
+                self.assertTrue(
+                    bulk_cfg_recovery._prevalidate_func_unicorn(
+                        pe, view, fn, {}, local_rd, allow_dynamic_indirect=True
+                    ),
+                    "vtable indirect calls should pass with UC_HOOK_MEM_FETCH_UNMAPPED auto-stubbing",
+                )
+                self.assertEqual(fn.dynamic_indirect_callees, {vfn0_va, vfn1_va})
+
+            # 2. Emit profile & verify profile.json + fixture_entry.cpp mirror dynamic stubs
+            prof_dir = tmp_path / "synth_w57b_2b"
+            emit_res = bulk_cfg_recovery.emit_cfg_profile(
+                pe_path,
+                "synth_w57b_2b",
+                prof_dir,
+                scan_mode="calls",
+                limit=10,
+            )
+            self.assertIn(f"{oop_va:#010x}", emit_res["vas"])
+            self.assertEqual(emit_res["dynamic_indirect_callees"], 2)
+            prof_json = json.loads((prof_dir / "profile.json").read_bytes())
+            self.assertIn(f"ind_jmp_{vfn0_va:08x}", prof_json["stubs"])
+            self.assertIn(f"ind_jmp_{vfn1_va:08x}", prof_json["stubs"])
+            self.assertIn("indirect_ret_buf", prof_json["buffers"])
+
+            # 3. Full 6-gate verification: run_profile pre-raise, raise, run_profile post-raise, widths, x64, /W4 /WX
+            env = verify_profiles_parallel.capture_vcvars32_env()
+            proc_pre = subprocess.run(
+                [
+                    sys.executable, "-B", str(SRC_RECON_DIR / "run_profile.py"),
+                    "--profile", str(prof_dir / "profile.json"),
+                    "--image", str(pe_path),
+                    "--out", str(tmp_path / "run_pre"),
+                    "--launches", "3",
+                ],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertEqual(proc_pre.returncode, 0, f"run_profile (pre-raise) failed:\n{proc_pre.stdout}\n{proc_pre.stderr}")
+
+            raise_proc = subprocess.run(
+                [sys.executable, "-B", str(SRC_RECON_DIR / "raise_cfg_to_typed_cpp.py"), "--profile-dir", str(prof_dir), "--in-place"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(raise_proc.returncode, 0, f"raise_cfg_to_typed_cpp failed:\n{raise_proc.stdout}\n{raise_proc.stderr}")
+
+            proc_post = subprocess.run(
+                [
+                    sys.executable, "-B", str(SRC_RECON_DIR / "run_profile.py"),
+                    "--profile", str(prof_dir / "profile.json"),
+                    "--image", str(pe_path),
+                    "--out", str(tmp_path / "run_post"),
+                    "--launches", "3",
+                ],
+                capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertEqual(proc_post.returncode, 0, f"run_profile (post-raise) failed:\n{proc_post.stdout}\n{proc_post.stderr}")
+
+            width_report = classify_widths.classify_files([prof_dir / "synth_w57b_2b.hpp"])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+
+            manifest_path = tmp_path / "widen_manifest.json"
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "schema": "win2win.x64-widening-manifest.v1",
+                        "module": "synth_w57b_2b",
+                        "sources": [
+                            str(prof_dir / "synth_w57b_2b.hpp"),
+                            str(prof_dir / "synth_w57b_2b.cpp"),
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            widen_rep = widen_x64.run_widening(manifest_path, tmp_path / "widen_out", check_only=True)
+            self.assertEqual(len(widen_rep["rejected_violations"]), 0, json.dumps(widen_rep, indent=2))
+            self.assertTrue(widen_rep.get("x64_syntax_check_passed", False), json.dumps(widen_rep, indent=2))
+
+            cl_exe = shutil.which("cl.exe", path=env.get("PATH") or env.get("Path"))
+            self.assertIsNotNone(cl_exe)
+            w4_proc = subprocess.run(
+                [
+                    cl_exe, "/nologo", "/c", "/W4", "/WX", "/O2", "/EHsc", "/std:c++20",
+                    str(prof_dir / "synth_w57b_2b.cpp"),
+                    str(prof_dir / "fixture_entry.cpp"),
+                ],
+                cwd=str(tmp_path), capture_output=True, text=True, check=False, env=env,
+            )
+            self.assertEqual(w4_proc.returncode, 0, f"MSVC /W4 /WX failed:\n{w4_proc.stdout}\n{w4_proc.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

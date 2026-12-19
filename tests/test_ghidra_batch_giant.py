@@ -2871,6 +2871,381 @@ uint FUN_{va_fn:08x}(uint param_1)
                 )
                 self.assertTrue(obj_out.is_file())
 
+    def test_wave57a_pe_image_bridge_in_process_mirror_and_reset(self) -> None:
+        """Wave 57A #1: Full in-process PeImageBridge native fixture mirror maps real PE
+        .rdata/.data/.bss at exact guest VAs via VirtualAlloc (with graceful fallback),
+        resets mutable .data/.bss cleanly between calls, and passes x64 widening + run_profile.py.
+        """
+        image_base = 0x02000000  # High non-colliding base so VirtualAlloc((LPVOID)guest_va, ...) succeeds in-place
+        sec_align = 0x1000
+        file_align = 0x200
+        text_size = 0x1000
+        rdata_size = 0x1000
+        data_raw_size = 0x0200
+        data_virt_size = 0x2000  # .data at +0x3000, .bss tail at +0x4000
+
+        va_fn = image_base + 0x1000 + 0x100
+        va_rdata_magic = image_base + 0x2000 + 0x40  # 0x02002040 (.rdata: 0x00123456)
+        va_data_cnt = image_base + 0x3000 + 0x20     # 0x02003020 (.data: 7, mutated each call)
+        va_bss_flag = image_base + 0x3000 + 0x1100   # 0x02004100 (.bss: 0, mutated each call)
+
+        # Build x86 function (>= 500B):
+        #   uint32_t fn(uint32_t a):
+        #     m = *(uint32_t*)0x02002040;
+        #     c = *(uint32_t*)0x02003020 + 1; *(uint32_t*)0x02003020 = c;
+        #     b = *(uint8_t*)0x02004100 + 3;  *(uint8_t*)0x02004100 = b;
+        #     return a + m + c + b;
+        code = bytearray()
+        code += b"\x8b\x44\x24\x04"  # mov eax, [esp+4]
+        code += b"\x03\x05" + struct.pack("<I", va_rdata_magic)  # add eax, [va_rdata_magic]
+        code += b"\x8b\x0d" + struct.pack("<I", va_data_cnt)     # mov ecx, [va_data_cnt]
+        code += b"\x41"                                          # inc ecx
+        code += b"\x89\x0d" + struct.pack("<I", va_data_cnt)     # mov [va_data_cnt], ecx
+        code += b"\x01\xc8"                                      # add eax, ecx
+        code += b"\x0f\xb6\x15" + struct.pack("<I", va_bss_flag) # movzx edx, byte ptr [va_bss_flag]
+        code += b"\x83\xc2\x03"                                  # add edx, 3
+        code += b"\x88\x15" + struct.pack("<I", va_bss_flag)     # mov byte ptr [va_bss_flag], dl
+        code += b"\x01\xd0"                                      # add eax, edx
+        while len(code) < 515:
+            code += b"\x90"
+        code += b"\xc3"
+
+        text = bytearray(b"\xcc" * text_size)
+        text[0x100 : 0x100 + len(code)] = code
+
+        rdata = bytearray(rdata_size)
+        struct.pack_into("<I", rdata, 0x40, 0x00123456)
+
+        data_sec = bytearray(data_raw_size)
+        struct.pack_into("<I", data_sec, 0x20, 7)
+
+        dos = bytearray(0x80)
+        dos[0:2] = b"MZ"
+        struct.pack_into("<I", dos, 0x3C, 0x80)
+        coff = struct.pack("<HHIIIHH", 0x014C, 3, 0, 0, 0, 0xE0, 0x0102)
+        opt = struct.pack(
+            "<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII",
+            0x010B, 14, 0, text_size, rdata_size + data_raw_size, 0,
+            0x1000, 0x1000, 0x2000, image_base, sec_align, file_align,
+            6, 0, 0, 0, 6, 0, 0, 0x5000, file_align, 0, 3, 0,
+            0x100000, 0x1000, 0x100000, 0x1000, 0, 16,
+        ) + (b"\x00" * (16 * 8))
+
+        def _sec(name: bytes, vsize: int, rva: int, raw_size: int, raw_ptr: int, chars: int) -> bytes:
+            return struct.pack(
+                "<8sIIIIIIHHI",
+                name.ljust(8, b"\x00")[:8], vsize, rva, raw_size, raw_ptr, 0, 0, 0, 0, chars,
+            )
+
+        sec_headers = (
+            _sec(b".text", text_size, 0x1000, text_size, 0x200, 0x60000020)
+            + _sec(b".rdata", rdata_size, 0x2000, rdata_size, 0x200 + text_size, 0x40000040)
+            + _sec(b".data", data_virt_size, 0x3000, data_raw_size, 0x200 + text_size + rdata_size, 0xC0000040)
+        )
+        headers = bytearray(dos + b"PE\x00\x00" + coff + opt + sec_headers)
+        headers.extend(b"\x00" * (file_align - len(headers)))
+        pe_bytes = bytes(headers + text + rdata + data_sec)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synth_w57a_bridge.exe"
+            pe_path.write_bytes(pe_bytes)
+
+            # Use runtime-computed base + offset so materialize_raw_pe_va_literals does NOT rewrite
+            # them to pe_lit_*; this exercises the real in-process PeImageBridge VirtualAlloc mirror!
+            raw_c = f"""
+uint FUN_{va_fn:08x}(uint param_1)
+{{
+    uint base_va = 0x{image_base:08x}u;
+    uint *p_magic = (uint *)(uintptr_t)(base_va + 0x2040u);
+    uint *p_cnt = (uint *)(uintptr_t)(base_va + 0x3020u);
+    byte *p_bss = (byte *)(uintptr_t)(base_va + 0x4100u);
+    uint c = *p_cnt + 1u;
+    *p_cnt = c;
+    byte b = (byte)(*p_bss + 3u);
+    *p_bss = b;
+    return param_1 + *p_magic + c + (uint)b;
+}}
+"""
+            decomp_data = {
+                "schema": gbg.DECOMP_SCHEMA,
+                "tool_version": "12.1.4-mock",
+                "program_name": pe_path.name,
+                "image_sha256": gbg.sha256_hex(pe_bytes),
+                "count": 1,
+                "decompiled_count": 1,
+                "failed_count": 0,
+                "functions": [
+                    {
+                        "va": f"0x{va_fn:08x}",
+                        "name": f"FUN_{va_fn:08x}",
+                        "calling_convention": "__cdecl",
+                        "return_type": "uint",
+                        "params": [{"name": "param_1", "type": "uint", "storage": "Stack[0x4]:4"}],
+                        "decompiled_c": raw_c,
+                        "callees": [],
+                        "local_vars": [],
+                        "size": len(code),
+                        "status": "ok",
+                        "error": None,
+                    }
+                ],
+            }
+
+            prof_dir = tmp_path / "synth_w57a_bridge_prof"
+            summary = gbg.emit_profile_from_decomp(
+                decomp_data,
+                image_path=pe_path,
+                out_dir=prof_dir,
+                profile_name="synth_w57a_bridge_prof",
+                zero_seed_scratch=True,
+                lazy_page_probe=True,
+                full_pe_image=True,
+            )
+            self.assertEqual(summary["function_count"], 1)
+            self.assertGreaterEqual(summary["pe_image_bridge_slices"], 3)
+
+            fixture_text = (prof_dir / "fixture_entry.cpp").read_text(encoding="utf-8")
+            self.assertIn("pe_image_bridge_init()", fixture_text)
+            self.assertIn("pe_image_bridge_reset()", fixture_text)
+            self.assertIn("pe_image_bridge_teardown()", fixture_text)
+            self.assertIn("VirtualAlloc(", fixture_text)
+            self.assertIn("Graceful fallback to relocated pe_image_bridge buffer", fixture_text)
+
+            hpp_path = prof_dir / "synth_w57a_bridge_prof.hpp"
+            cpp_path = prof_dir / "synth_w57a_bridge_prof.cpp"
+            width_report = classify_widths.classify_files([hpp_path])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+
+            manifest_path = tmp_path / "widen_manifest.json"
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "schema": widen_x64.MANIFEST_SCHEMA,
+                        "module": "synth_w57a_bridge_prof",
+                        "sources": [str(hpp_path), str(cpp_path)],
+                        "fixed_wire_structs": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            widen_report = widen_x64.run_widening(manifest_path, tmp_path / "widened_out")
+            self.assertEqual(widen_report["status"], "passed", msg=json.dumps(widen_report, indent=2))
+            for f_rep in widen_report["files"]:
+                self.assertEqual(f_rep["violations"], [], msg=json.dumps(f_rep, indent=2))
+
+            msvc32 = _find_msvc_x86_env()
+            if msvc32 is not None:
+                rp_proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(SRC_RECON_DIR / "run_profile.py"),
+                        "--image", str(pe_path),
+                        "--profile", str(prof_dir / "profile.json"),
+                        "--out", str(tmp_path / "rp_out"),
+                        "--launches", "3",
+                    ],
+                    env=msvc32,
+                    cwd=REPO_ROOT,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    rp_proc.returncode, 0,
+                    msg=f"run_profile.py failed on Wave 57A PeImageBridge profile:\n{rp_proc.stdout}\n{rp_proc.stderr}",
+                )
+
+    def test_wave57a_symmetrical_veh_and_unicorn_guarded_heap_chain(self) -> None:
+        """Wave 57A #4: Symmetrical Windows VEH + Unicorn UC_HOOK_MEM_UNMAPPED deterministic
+        guarded-heap pool handles a 5-hop pointer chain across unmapped guarded-heap pages
+        with identical deterministic fill, per-call MEM_DECOMMIT reset, and clean x64 widening.
+        """
+        image_base = 0x00400000
+        sec_align = 0x1000
+        file_align = 0x200
+        text_size = 0x1000
+        va_fn = image_base + 0x1000 + 0x100
+
+        hop0 = gbg.GUARDED_HEAP_BASE + 0x1000  # 0x38001000
+        hop1 = gbg.GUARDED_HEAP_BASE + 0x2000  # 0x38002000
+        hop2 = gbg.GUARDED_HEAP_BASE + 0x3000  # 0x38003000
+        hop3 = gbg.GUARDED_HEAP_BASE + 0x4000  # 0x38004000
+        hop4 = gbg.GUARDED_HEAP_BASE + 0x5000  # 0x38005000
+        fill_byte = 0x2A
+
+        # Build x86 function (>= 500B):
+        #   Links 5-hop chain in guarded-heap VA space (each hop faults into VEH / UC_HOOK_MEM_UNMAPPED):
+        #     *(u32*)hop0 = hop1; *(u32*)hop1 = hop2; *(u32*)hop2 = hop3; *(u32*)hop3 = hop4;
+        #     p = *(u32*)(*(u32*)(*(u32*)(*(u32*)hop0)));  // == hop4
+        #     b = *(u8*)(p + 0x10);                        // deterministic fill_byte (0x2A)
+        #     *(u8*)(p + 0x10) = b + 1;                    // mutate to test per-call reset!
+        #     return a + b;
+        code = bytearray()
+        code += b"\xc7\x05" + struct.pack("<II", hop0, hop1)     # mov dword ptr [hop0], hop1
+        code += b"\xc7\x05" + struct.pack("<II", hop1, hop2)     # mov dword ptr [hop1], hop2
+        code += b"\xc7\x05" + struct.pack("<II", hop2, hop3)     # mov dword ptr [hop2], hop3
+        code += b"\xc7\x05" + struct.pack("<II", hop3, hop4)     # mov dword ptr [hop3], hop4
+        code += b"\x8b\x0d" + struct.pack("<I", hop0)            # mov ecx, [hop0] (hop1)
+        code += b"\x8b\x09"                                      # mov ecx, [ecx]  (hop2)
+        code += b"\x8b\x09"                                      # mov ecx, [ecx]  (hop3)
+        code += b"\x8b\x09"                                      # mov ecx, [ecx]  (hop4)
+        code += b"\x0f\xb6\x41\x10"                              # movzx eax, byte ptr [ecx+0x10]
+        code += b"\x8d\x50\x01"                                  # lea edx, [eax+1]
+        code += b"\x88\x51\x10"                                  # mov byte ptr [ecx+0x10], dl
+        code += b"\x03\x44\x24\x04"                              # add eax, [esp+4]
+        while len(code) < 515:
+            code += b"\x90"
+        code += b"\xc3"
+
+        text = bytearray(b"\xcc" * text_size)
+        text[0x100 : 0x100 + len(code)] = code
+
+        dos = bytearray(0x80)
+        dos[0:2] = b"MZ"
+        struct.pack_into("<I", dos, 0x3C, 0x80)
+        coff = struct.pack("<HHIIIHH", 0x014C, 1, 0, 0, 0, 0xE0, 0x0102)
+        opt = struct.pack(
+            "<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII",
+            0x010B, 14, 0, text_size, 0, 0,
+            0x1000, 0x1000, 0x2000, image_base, sec_align, file_align,
+            6, 0, 0, 0, 6, 0, 0, 0x2000, file_align, 0, 3, 0,
+            0x100000, 0x1000, 0x100000, 0x1000, 0, 16,
+        ) + (b"\x00" * (16 * 8))
+        sec_hdr = struct.pack(
+            "<8sIIIIIIHHI",
+            b".text\x00\x00\x00", text_size, 0x1000, text_size, 0x200, 0, 0, 0, 0, 0x60000020,
+        )
+        headers = bytearray(dos + b"PE\x00\x00" + coff + opt + sec_hdr)
+        headers.extend(b"\x00" * (file_align - len(headers)))
+        pe_bytes = bytes(headers + text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synth_w57a_veh.exe"
+            pe_path.write_bytes(pe_bytes)
+
+            raw_c = f"""
+uint FUN_{va_fn:08x}(uint param_1)
+{{
+    uint *p0 = (uint *)0x{hop0:08x};
+    uint *p1 = (uint *)0x{hop1:08x};
+    uint *p2 = (uint *)0x{hop2:08x};
+    uint *p3 = (uint *)0x{hop3:08x};
+    *p0 = 0x{hop1:08x}u;
+    *p1 = 0x{hop2:08x}u;
+    *p2 = 0x{hop3:08x}u;
+    *p3 = 0x{hop4:08x}u;
+    uint n1 = *p0;
+    uint n2 = *(uint *)n1;
+    uint n3 = *(uint *)n2;
+    uint n4 = *(uint *)n3;
+    byte *leaf = (byte *)(n4 + 0x10u);
+    byte v = *leaf;
+    *leaf = (byte)(v + 1u);
+    return param_1 + (uint)v;
+}}
+"""
+            decomp_data = {
+                "schema": gbg.DECOMP_SCHEMA,
+                "tool_version": "12.1.4-mock",
+                "program_name": pe_path.name,
+                "image_sha256": gbg.sha256_hex(pe_bytes),
+                "count": 1,
+                "decompiled_count": 1,
+                "failed_count": 0,
+                "functions": [
+                    {
+                        "va": f"0x{va_fn:08x}",
+                        "name": f"FUN_{va_fn:08x}",
+                        "calling_convention": "__cdecl",
+                        "return_type": "uint",
+                        "params": [{"name": "param_1", "type": "uint", "storage": "Stack[0x4]:4"}],
+                        "decompiled_c": raw_c,
+                        "callees": [],
+                        "local_vars": [],
+                        "size": len(code),
+                        "status": "ok",
+                        "error": None,
+                    }
+                ],
+            }
+
+            prof_dir = tmp_path / "synth_w57a_veh_prof"
+            summary = gbg.emit_profile_from_decomp(
+                decomp_data,
+                image_path=pe_path,
+                out_dir=prof_dir,
+                profile_name="synth_w57a_veh_prof",
+                zero_seed_scratch=True,
+                lazy_page_probe=True,
+                guarded_heap_veh=True,
+                guarded_heap_fill=fill_byte,
+            )
+            self.assertEqual(summary["function_count"], 1)
+            self.assertTrue(summary["guarded_heap_veh_enabled"])
+            self.assertEqual(summary["guarded_heap_pages_discovered"], 5)
+
+            prof_json = json.loads((prof_dir / "profile.json").read_text(encoding="utf-8"))
+            gh_bufs = {k: v for k, v in prof_json.get("buffers", {}).items() if k.startswith("guarded_heap_")}
+            self.assertTrue(gh_bufs, msg="Expected guarded_heap_* buffers in profile.json")
+            for spec in gh_bufs.values():
+                self.assertEqual(spec["fill"], fill_byte)
+
+            fixture_text = (prof_dir / "fixture_entry.cpp").read_text(encoding="utf-8")
+            self.assertIn("AddVectoredExceptionHandler(1u, &win2win_guarded_heap_veh)", fixture_text)
+            self.assertIn("RemoveVectoredExceptionHandler(g_guarded_heap_veh)", fixture_text)
+            self.assertIn("guarded_heap_reset()", fixture_text)
+            self.assertIn("guarded_heap_teardown()", fixture_text)
+
+            hpp_path = prof_dir / "synth_w57a_veh_prof.hpp"
+            cpp_path = prof_dir / "synth_w57a_veh_prof.cpp"
+            width_report = classify_widths.classify_files([hpp_path])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+
+            manifest_path = tmp_path / "widen_manifest.json"
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "schema": widen_x64.MANIFEST_SCHEMA,
+                        "module": "synth_w57a_veh_prof",
+                        "sources": [str(hpp_path), str(cpp_path)],
+                        "fixed_wire_structs": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            widen_report = widen_x64.run_widening(manifest_path, tmp_path / "widened_out")
+            self.assertEqual(widen_report["status"], "passed", msg=json.dumps(widen_report, indent=2))
+            for f_rep in widen_report["files"]:
+                self.assertEqual(f_rep["violations"], [], msg=json.dumps(f_rep, indent=2))
+
+            msvc32 = _find_msvc_x86_env()
+            if msvc32 is not None:
+                rp_proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(SRC_RECON_DIR / "run_profile.py"),
+                        "--image", str(pe_path),
+                        "--profile", str(prof_dir / "profile.json"),
+                        "--out", str(tmp_path / "rp_out"),
+                        "--launches", "3",
+                    ],
+                    env=msvc32,
+                    cwd=REPO_ROOT,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    rp_proc.returncode, 0,
+                    msg=f"run_profile.py failed on Wave 57A VEH guarded-heap profile:\n{rp_proc.stdout}\n{rp_proc.stderr}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
