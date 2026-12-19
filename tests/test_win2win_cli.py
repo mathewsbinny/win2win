@@ -71,8 +71,10 @@ class TestWin2WinCLI(unittest.TestCase):
             "promote-pointers",
             "reoffset-structs",
             "torture-4gb",
+            "convert-dll",
+            "export-cross-platform",
         ]
-        self.assertEqual(len(win2win.COMMANDS), 30)
+        self.assertEqual(len(win2win.COMMANDS), 32)
         for cmd in expected_commands:
             self.assertIn(cmd, out, msg=f"Missing subcommand '{cmd}' in --help")
 
@@ -272,7 +274,19 @@ class TestWin2WinCLI(unittest.TestCase):
             "torture-4gb": "tools/source-reconstruction/above4gb_torture_gate.py",
         }
         registered_names = {name for name, _rel, _desc in win2win.COMMANDS}
-        self.assertEqual(len(win2win.COMMANDS), 30)
+        self.assertEqual(len(win2win.COMMANDS), 32)
+        for cmd, rel_path in expected.items():
+            self.assertIn(cmd, registered_names)
+            self.assertEqual(win2win.DELEGATED_SCRIPTS.get(cmd), rel_path)
+            self.assertNotIn(cmd, win2win.SUBCOMMAND_DELEGATED)
+
+    def test_wave60_delegated_script_mappings(self) -> None:
+        expected = {
+            "convert-dll": "tools/source-reconstruction/convert_dll_x64.py",
+            "export-cross-platform": "tools/source-reconstruction/cross_platform_emitter.py",
+        }
+        registered_names = {name for name, _rel, _desc in win2win.COMMANDS}
+        self.assertEqual(len(win2win.COMMANDS), 32)
         for cmd, rel_path in expected.items():
             self.assertIn(cmd, registered_names)
             self.assertEqual(win2win.DELEGATED_SCRIPTS.get(cmd), rel_path)
@@ -304,6 +318,8 @@ class TestWin2WinCLI(unittest.TestCase):
             "promote-pointers",
             "reoffset-structs",
             "torture-4gb",
+            "convert-dll",
+            "export-cross-platform",
         ):
             if (REPO_ROOT / win2win.DELEGATED_SCRIPTS[optional_sub]).is_file():
                 subcommands.append(optional_sub)

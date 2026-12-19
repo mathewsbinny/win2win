@@ -529,6 +529,140 @@ class TestProjectExporter(unittest.TestCase):
                     run_res = subprocess.run([str(smoke_exe)], capture_output=True, timeout=30)
                     self.assertEqual(run_res.returncode, 0)
 
+    def test_cross_platform_targets_all_emits_presets_toolchains_and_manifest(self) -> None:
+        """Verify `--targets all` emits all 4 platform presets, toolchain files, SIMD header, and manifest."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            profiles_dir, seed_overrides, db_path = _create_synthetic_corpus(root)
+            out_dir = root / "exported_cross_platform"
+
+            proc = _run_cli(
+                "export-project",
+                "--profiles-dir",
+                str(profiles_dir),
+                "--out-dir",
+                str(out_dir),
+                "--overrides-dir",
+                str(seed_overrides),
+                "--program-db",
+                str(db_path),
+                "--target-name",
+                "bfbc2_portable",
+                "--targets",
+                "all",
+                "--json",
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
+            manifest = json.loads(proc.stdout)
+
+            # Verify target_platforms in both stdout JSON and persisted export_manifest.json
+            expected_targets = ["windows-x64", "windows-arm64", "linux-x64", "macos-arm64"]
+            self.assertEqual(manifest["target_platforms"], expected_targets)
+            persisted = json.loads((out_dir / "export_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(persisted["target_platforms"], expected_targets)
+            self.assertTrue(persisted["cross_platform"]["enabled"])
+            self.assertEqual(
+                persisted["cross_platform"]["targets"],
+                ["windows-arm64", "linux-x64", "macos-arm64"],
+            )
+
+            # Verify toolchain files and portable SIMD header
+            for rel in (
+                "cmake/toolchains/windows-arm64.cmake",
+                "cmake/toolchains/linux-x64.cmake",
+                "cmake/toolchains/macos-arm64.cmake",
+                "include/runtime/win2win_simd_portable.hpp",
+            ):
+                self.assertTrue((out_dir / rel).is_file(), msg=f"Missing cross-platform file: {rel}")
+
+            # Verify portable_platform.{hpp,cpp} copied if present in repo
+            if (REPO_ROOT / "src" / "runtime" / "portable_platform.hpp").is_file():
+                self.assertTrue((out_dir / "include" / "runtime" / "portable_platform.hpp").is_file())
+            if (REPO_ROOT / "src" / "runtime" / "portable_platform.cpp").is_file():
+                self.assertTrue((out_dir / "src" / "runtime" / "portable_platform.cpp").is_file())
+
+            # Verify CMakePresets.json contains all 4 platform presets + existing dual-arch presets
+            presets = json.loads((out_dir / "CMakePresets.json").read_text(encoding="utf-8"))
+            cfg_by_name = {p["name"]: p for p in presets["configurePresets"]}
+            bld_by_name = {p["name"]: p for p in presets["buildPresets"]}
+
+            for preset_name in (
+                "x86-release",
+                "x64-release",
+                "x64-hybrid",
+                "x64-native64",
+                "windows-arm64-release",
+                "linux-x64-release",
+                "macos-arm64-release",
+            ):
+                self.assertIn(preset_name, cfg_by_name, msg=f"Missing configurePreset: {preset_name}")
+                self.assertIn(preset_name, bld_by_name, msg=f"Missing buildPreset: {preset_name}")
+
+            for xp_target in ("windows-arm64", "linux-x64", "macos-arm64"):
+                cfg = cfg_by_name[f"{xp_target}-release"]
+                self.assertIn(f"cmake/toolchains/{xp_target}.cmake", cfg["toolchainFile"])
+
+            # Verify README.md documents cross-platform build commands
+            readme = (out_dir / "README.md").read_text(encoding="utf-8")
+            self.assertIn("## Cross-Platform Builds", readme)
+            for xp_target in ("windows-arm64", "linux-x64", "macos-arm64"):
+                self.assertIn(f"{xp_target}-release", readme)
+                self.assertIn(f"cmake/toolchains/{xp_target}.cmake", readme)
+
+    def test_cross_platform_targets_default_subset_and_invalid(self) -> None:
+        """Verify default windows-x64 backward compatibility, subset selection, and invalid target rejection."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            profiles_dir, _seed_overrides, _db_path = _create_synthetic_corpus(root)
+
+            # 1. Default (omitted targets) -> windows-x64 only, no cross-platform toolchains or presets
+            out_default = root / "out_default"
+            m_default = project_exporter.export_project(
+                profiles_dir=profiles_dir,
+                out_dir=out_default,
+                target_name="win2win_default",
+            )
+            self.assertEqual(m_default["target_platforms"], ["windows-x64"])
+            self.assertFalse(m_default["cross_platform"]["enabled"])
+            self.assertFalse((out_default / "cmake" / "toolchains").exists())
+            default_presets = json.loads((out_default / "CMakePresets.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                [p["name"] for p in default_presets["configurePresets"]],
+                ["x86-release", "x64-release", "x64-hybrid", "x64-native64"],
+            )
+
+            # 2. Subset: windows-x64,linux-x64
+            out_subset = root / "out_subset"
+            m_subset = project_exporter.export_project(
+                profiles_dir=profiles_dir,
+                out_dir=out_subset,
+                target_name="win2win_linux",
+                targets="windows-x64,linux-x64",
+            )
+            self.assertEqual(m_subset["target_platforms"], ["windows-x64", "linux-x64"])
+            self.assertTrue((out_subset / "cmake/toolchains/linux-x64.cmake").is_file())
+            self.assertFalse((out_subset / "cmake/toolchains/windows-arm64.cmake").exists())
+            self.assertFalse((out_subset / "cmake/toolchains/macos-arm64.cmake").exists())
+            subset_presets = json.loads((out_subset / "CMakePresets.json").read_text(encoding="utf-8"))
+            subset_names = {p["name"] for p in subset_presets["configurePresets"]}
+            self.assertIn("linux-x64-release", subset_names)
+            self.assertNotIn("windows-arm64-release", subset_names)
+            self.assertNotIn("macos-arm64-release", subset_names)
+
+            # 3. Invalid target raises ValueError via API and exits 2 via CLI
+            with self.assertRaises(ValueError):
+                project_exporter.parse_target_platforms("invalid-os")
+            bad = _run_cli(
+                "export-project",
+                "--profiles-dir",
+                str(profiles_dir),
+                "--out-dir",
+                str(root / "out_bad"),
+                "--targets",
+                "invalid-os",
+            )
+            self.assertEqual(bad.returncode, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

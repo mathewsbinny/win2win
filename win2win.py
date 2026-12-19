@@ -180,6 +180,16 @@ COMMANDS: tuple[tuple[str, str | None, str], ...] = (
         "tools/source-reconstruction/above4gb_torture_gate.py",
         "Run >4 GiB high-address allocation torture gate to catch 32-bit pointer truncation",
     ),
+    (
+        "convert-dll",
+        "tools/source-reconstruction/convert_dll_x64.py",
+        "Convert a 32-bit Win32 DLL/plugin into a native 64-bit PE32+ DLL",
+    ),
+    (
+        "export-cross-platform",
+        "tools/source-reconstruction/cross_platform_emitter.py",
+        "Emit Windows ARM64, Linux/SteamOS, and macOS Apple Silicon CMake/SIMD bundles",
+    ),
 )
 
 DEMO_SCRIPT_REL = "demo/quickstart_demo.py"
