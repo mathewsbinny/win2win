@@ -165,6 +165,21 @@ COMMANDS: tuple[tuple[str, str | None, str], ...] = (
         "tools/source-reconstruction/multi_func_verifier.py",
         "Multi-function / Tarjan-SCC differential verifier with real verified callee linking",
     ),
+    (
+        "promote-pointers",
+        "tools/source-reconstruction/pointer_promoter.py",
+        "Promote 32-bit guest-VA pointer expressions to native 64-bit pointers where safe",
+    ),
+    (
+        "reoffset-structs",
+        "tools/source-reconstruction/struct_reoffset.py",
+        "Re-compute x64 struct field offsets and padding for promoted 64-bit pointer layouts",
+    ),
+    (
+        "torture-4gb",
+        "tools/source-reconstruction/above4gb_torture_gate.py",
+        "Run >4 GiB high-address allocation torture gate to catch 32-bit pointer truncation",
+    ),
 )
 
 DEMO_SCRIPT_REL = "demo/quickstart_demo.py"

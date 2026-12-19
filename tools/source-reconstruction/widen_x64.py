@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -20,12 +21,20 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
 MANIFEST_SCHEMA = "win2win.x64-widening-manifest.v1"
 REPORT_SCHEMA = "win2win.x64-widening-report.v1"
+
+WIDEN_MODES: tuple[str, ...] = ("guest32", "hybrid", "native64")
+DEFAULT_WIDEN_MODE = "guest32"
+WIDEN_MODE_COMPILE_DEFS: dict[str, str] = {
+    "guest32": "WIN2WIN_WIDEN_MODE_GUEST32",
+    "hybrid": "WIN2WIN_WIDEN_MODE_HYBRID",
+    "native64": "WIN2WIN_WIDEN_MODE_NATIVE64",
+}
 
 I386_TARGET = "i686-pc-windows-msvc"
 AMD64_TARGET = "x86_64-pc-windows-msvc"
@@ -885,6 +894,236 @@ def heuristic_check_source(source: str) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
+# Widening mode eligibility analysis & hybrid_bridge generation
+# ---------------------------------------------------------------------------
+
+_EXPLICIT_GUEST32_RE = re.compile(
+    r'w2w\.guest32[-_]required|\bWIN2WIN_GUEST32_REQUIRED\b|\bguest32_required\b'
+)
+_BIT_TAGGED_CAST_RE = re.compile(
+    r"reinterpret_cast\s*<\s*(?:std::)?(?:u?intptr_t|u?int32_t|unsigned\s+(?:int|long)|DWORD)\s*>"
+    r"\s*\([^)]*\)\s*(?:&|\||\^|>>|<<)"
+)
+_BIT_TAGGED_VA_RE = re.compile(
+    r"\b[A-Za-z_]\w*(?:_va|Va|VA|_ptr|Ptr)\b\s*(?:"
+    r"(?:&|\||\^)\s*(?:~?\s*0x(?:[0-7]|FFFFFFF[0-9A-Fa-f]|FFFFF000|80000000)[uUlL]*|[1-7][uUlL]*)"
+    r"|(?:>>|<<)\s*[1-3][uUlL]?\b)"
+)
+_GUEST32_BRIDGE_CALL_RE = re.compile(
+    r"\b(?:ops\s*->\s*|rt_)(?:read|write)_u(?:8|16|32)\s*\(|\bsafe_ptr_cast\s*<"
+)
+_RAW_OFFSET_VA_DEREF_RE = re.compile(
+    r"reinterpret_cast\s*<[^>]*\*>\s*\(\s*(?:static_cast\s*<\s*(?:std::)?uintptr_t\s*>\s*\()?"
+    r"\s*[A-Za-z_]\w*(?:_va|Va|VA)\s*\+\s*(?:0x[0-9A-Fa-f]+|\d+)"
+)
+_PTR_TRUNC_32_RE = re.compile(
+    r"static_cast\s*<\s*(?:std::)?u?int32_t\s*>\s*\(\s*reinterpret_cast\s*<\s*(?:std::)?uintptr_t\s*>"
+)
+
+
+def validate_widen_mode(widen_mode: str) -> str:
+    """Validate and normalize `--widen-mode` value."""
+    normalized = str(widen_mode).strip().lower()
+    if normalized not in WIDEN_MODES:
+        raise ValueError(
+            f"unsupported widen_mode {widen_mode!r}; expected one of {', '.join(WIDEN_MODES)}"
+        )
+    return normalized
+
+
+def _try_import_optional_tool(module_name: str) -> Any | None:
+    """Lazily import a sibling Wave 59 tool if present on disk."""
+    tool_dir = Path(__file__).resolve().parent
+    if not (tool_dir / f"{module_name}.py").is_file():
+        return None
+    if str(tool_dir) not in sys.path:
+        sys.path.insert(0, str(tool_dir))
+    try:
+        return importlib.import_module(module_name)
+    except Exception:
+        return None
+
+
+def classify_widen_eligibility(
+    source: str,
+    *,
+    file_name: str = "",
+) -> dict[str, Any]:
+    """Classify a C++ source as `native64` (promotable) vs `guest32` (`guest32_required`).
+
+    Uses clean lazy integration with `pointer_promoter.py` and `struct_reoffset.py`
+    when available, backed by a deterministic static code-segment analyzer for
+    bit-tagged pointers, raw-offset guest-VA accesses, and explicit annotations.
+    """
+    reasons: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, int]] = set()
+
+    def _add_reason(kind: str, line: int, snippet: str) -> None:
+        key = (kind, line)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            reasons.append(
+                {
+                    "kind": kind,
+                    "line": line,
+                    "snippet": snippet.strip()[:120],
+                }
+            )
+
+    # Check explicit annotations across full source (e.g., [[clang::annotate("w2w.guest32-required")]])
+    for m in _EXPLICIT_GUEST32_RE.finditer(source):
+        # Ignore matches inside line/block comments
+        line_start = source.rfind("\n", 0, m.start()) + 1
+        prefix = source[line_start : m.start()]
+        if "//" in prefix:
+            continue
+        _add_reason("explicit_guest32_required", _line_number_at(source, m.start()), m.group(0))
+
+    # Scan strictly in code segments (ignoring comments and string literals)
+    for seg_kind, text, seg_start, _seg_end in split_cpp_segments(source):
+        if seg_kind != "code":
+            continue
+        for kind, pat in (
+            ("bit_tagged_pointer", _BIT_TAGGED_CAST_RE),
+            ("bit_tagged_pointer", _BIT_TAGGED_VA_RE),
+            ("guest32_bridge_access", _GUEST32_BRIDGE_CALL_RE),
+            ("raw_offset_guest_va", _RAW_OFFSET_VA_DEREF_RE),
+            ("pointer_truncation", _PTR_TRUNC_32_RE),
+        ):
+            for m in pat.finditer(text):
+                _add_reason(kind, _line_number_at(source, seg_start + m.start()), m.group(0))
+
+    # Optional lazy integration with Wave 59A pointer_promoter / Wave 59B struct_reoffset
+    promoter_mod = _try_import_optional_tool("pointer_promoter")
+    if promoter_mod is not None:
+        for fn_name in ("classify_source", "analyze_source", "check_promotability"):
+            fn = getattr(promoter_mod, fn_name, None)
+            if callable(fn):
+                try:
+                    res = fn(source)
+                    if isinstance(res, dict) and res.get("guest32_required"):
+                        for item in res.get("reasons", []) or []:
+                            _add_reason(
+                                "pointer_promoter_guest32_required",
+                                int(item.get("line", 1)) if isinstance(item, dict) else 1,
+                                str(item.get("snippet", item)) if isinstance(item, dict) else str(item),
+                            )
+                        if not res.get("reasons"):
+                            _add_reason(
+                                "pointer_promoter_guest32_required",
+                                1,
+                                f"pointer_promoter flagged {file_name or 'source'} as guest32_required",
+                            )
+                except Exception:
+                    pass
+                break
+
+    reoffset_mod = _try_import_optional_tool("struct_reoffset")
+    if reoffset_mod is not None:
+        for fn_name in ("analyze_source", "check_source"):
+            fn = getattr(reoffset_mod, fn_name, None)
+            if callable(fn):
+                try:
+                    res = fn(source)
+                    if isinstance(res, dict) and res.get("guest32_required"):
+                        _add_reason(
+                            "struct_reoffset_guest32_required",
+                            1,
+                            f"struct_reoffset flagged {file_name or 'source'} as guest32_required",
+                        )
+                except Exception:
+                    pass
+                break
+
+    reasons.sort(key=lambda r: (r["line"], r["kind"], r["snippet"]))
+    guest32_required = len(reasons) > 0
+    return {
+        "classification": "guest32" if guest32_required else "native64",
+        "promotable": not guest32_required,
+        "guest32_required": guest32_required,
+        "reasons": reasons,
+        "pointer_promoter_available": promoter_mod is not None,
+        "struct_reoffset_available": reoffset_mod is not None,
+    }
+
+
+def render_hybrid_bridge_header(
+    native64_units: Sequence[str],
+    guest32_units: Sequence[str],
+) -> str:
+    """Render clean-room `win2win_hybrid_bridge.hpp` isolating guest32 units behind a thunk boundary."""
+    n64_comment = ", ".join(native64_units) if native64_units else "(none)"
+    g32_comment = ", ".join(guest32_units) if guest32_units else "(none)"
+    return (
+        "#pragma once\n"
+        "\n"
+        "// Auto-generated by Win2Win (hybrid widening mode).\n"
+        "// Isolates guest32-required units behind a typed win2win::hybrid_bridge thunk boundary.\n"
+        f"// native64 units ({len(native64_units)}): {n64_comment}\n"
+        f"// guest32  units ({len(guest32_units)}): {g32_comment}\n"
+        "\n"
+        "#include <cstddef>\n"
+        "#include <cstdint>\n"
+        "\n"
+        "namespace win2win::hybrid_bridge {\n"
+        "\n"
+        f"inline constexpr std::uint32_t kNative64UnitCount = {len(native64_units)}u;\n"
+        f"inline constexpr std::uint32_t kGuest32UnitCount = {len(guest32_units)}u;\n"
+        "inline constexpr std::uint32_t kGuestArenaBaseVa = 0x10000000u;\n"
+        "\n"
+        "struct HybridBoundaryContext {\n"
+        "    std::uint8_t* arena_base = nullptr;\n"
+        "    std::size_t arena_size = 0u;\n"
+        "    std::uint64_t thunks_invoked = 0u;\n"
+        "};\n"
+        "\n"
+        "inline HybridBoundaryContext g_hybrid_ctx{};\n"
+        "\n"
+        "inline void configure_arena(std::uint8_t* base, std::size_t size) noexcept {\n"
+        "    g_hybrid_ctx.arena_base = base;\n"
+        "    g_hybrid_ctx.arena_size = size;\n"
+        "}\n"
+        "\n"
+        "template <typename PtrT>\n"
+        "inline PtrT guest32_to_native64(std::uint32_t guest_va) noexcept {\n"
+        "    if (g_hybrid_ctx.arena_base == nullptr || guest_va < kGuestArenaBaseVa) {\n"
+        "        return nullptr;\n"
+        "    }\n"
+        "    const std::size_t offset = static_cast<std::size_t>(guest_va - kGuestArenaBaseVa);\n"
+        "    if (offset >= g_hybrid_ctx.arena_size) {\n"
+        "        return nullptr;\n"
+        "    }\n"
+        "    return reinterpret_cast<PtrT>(g_hybrid_ctx.arena_base + offset);\n"
+        "}\n"
+        "\n"
+        "inline std::uint32_t native64_to_guest32(const void* native_ptr) noexcept {\n"
+        "    if (g_hybrid_ctx.arena_base == nullptr || native_ptr == nullptr) {\n"
+        "        return 0u;\n"
+        "    }\n"
+        "    const auto base_addr = reinterpret_cast<std::uintptr_t>(g_hybrid_ctx.arena_base);\n"
+        "    const auto ptr_addr = reinterpret_cast<std::uintptr_t>(native_ptr);\n"
+        "    if (ptr_addr < base_addr) {\n"
+        "        return 0u;\n"
+        "    }\n"
+        "    const std::uintptr_t offset = ptr_addr - base_addr;\n"
+        "    if (offset >= g_hybrid_ctx.arena_size) {\n"
+        "        return 0u;\n"
+        "    }\n"
+        "    return kGuestArenaBaseVa + static_cast<std::uint32_t>(offset);\n"
+        "}\n"
+        "\n"
+        "template <typename Fn, typename... Args>\n"
+        "inline auto invoke_guest32_thunk(Fn&& fn, Args&&... args)\n"
+        "    -> decltype(fn(static_cast<Args&&>(args)...)) {\n"
+        "    ++g_hybrid_ctx.thunks_invoked;\n"
+        "    return fn(static_cast<Args&&>(args)...);\n"
+        "}\n"
+        "\n"
+        "}  // namespace win2win::hybrid_bridge\n"
+    )
+
+
+# ---------------------------------------------------------------------------
 # Manifest loading & main orchestration
 # ---------------------------------------------------------------------------
 
@@ -938,8 +1177,10 @@ def run_widening(
     *,
     clang_path: Path | None = None,
     check_only: bool = False,
+    widen_mode: str = DEFAULT_WIDEN_MODE,
 ) -> dict[str, Any]:
     """Execute the full widening & dual-arch verification pipeline."""
+    widen_mode = validate_widen_mode(widen_mode)
     manifest_path = manifest_path.resolve()
     base_dir = manifest_path.parent
     manifest = load_manifest(manifest_path)
@@ -991,6 +1232,28 @@ def run_widening(
             file_violations: list[dict[str, Any]] = []
             i386_passed: bool | None = None
             x64_passed: bool | None = None
+
+            eligibility = classify_widen_eligibility(raw_text, file_name=sp.name)
+            if widen_mode == "guest32":
+                file_widen_cls = "guest32"
+            elif widen_mode == "native64":
+                file_widen_cls = eligibility["classification"]
+                if eligibility["guest32_required"]:
+                    file_violations.append(
+                        {
+                            "rule": "native64_guest32_required",
+                            "file": sp.as_posix(),
+                            "message": (
+                                f"widen_mode=native64 rejected '{sp.name}': detected "
+                                f"{len(eligibility['reasons'])} unpromotable guest32_required "
+                                "bit-tagged/raw-offset guest-VA access(es)"
+                            ),
+                            "details": eligibility["reasons"],
+                        }
+                    )
+            else:
+                # hybrid mode: classify each unit as native64 vs guest32 (isolated via hybrid_bridge)
+                file_widen_cls = eligibility["classification"]
 
             if clang is not None:
                 per_file_includes = [staged_file.parent, sp.parent, *include_dirs]
@@ -1144,6 +1407,11 @@ def run_widening(
                     ).hexdigest(),
                     "edits": edits,
                     "applied_rewrites": counts,
+                    "widen_classification": file_widen_cls,
+                    "widen_eligibility": eligibility,
+                    "isolated_via_hybrid_bridge": (
+                        widen_mode == "hybrid" and file_widen_cls == "guest32"
+                    ),
                     "clang_i386_passed": i386_passed,
                     "clang_x64_passed": x64_passed,
                     "violations": file_violations,
@@ -1179,6 +1447,23 @@ def run_widening(
         and all(fr["clang_x64_passed"] is True for fr in file_reports)
     )
 
+    native64_files = [
+        Path(fr["source"]).name
+        for fr in file_reports
+        if fr["widen_classification"] == "native64"
+    ]
+    guest32_files = [
+        Path(fr["source"]).name
+        for fr in file_reports
+        if fr["widen_classification"] == "guest32"
+    ]
+    module_classification = (
+        "guest32"
+        if (widen_mode == "guest32" or len(guest32_files) > 0)
+        else "native64"
+    )
+    hybrid_bridge_output: str | None = None
+
     # Emit widened x64 files only when passed and not --check-only (fail-closed!)
     if passed and not check_only:
         x64_dir = out_dir / "x64"
@@ -1188,10 +1473,45 @@ def run_widening(
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(payload, encoding="utf-8")
             fr["output"] = dest.as_posix()
+        if widen_mode == "hybrid":
+            hb_path = x64_dir / "win2win_hybrid_bridge.hpp"
+            hb_path.write_text(
+                render_hybrid_bridge_header(native64_files, guest32_files),
+                encoding="utf-8",
+                newline="\n",
+            )
+            hybrid_bridge_output = hb_path.as_posix()
+
+    widen_mode_summary: dict[str, Any] = {
+        "mode": widen_mode,
+        "compile_definition": WIDEN_MODE_COMPILE_DEFS[widen_mode],
+        "total_files": len(file_reports),
+        "native64_files": len(native64_files),
+        "guest32_files": len(guest32_files),
+        "native64_file_names": native64_files,
+        "guest32_file_names": guest32_files,
+        "total_modules": 1,
+        "native64_modules": 1 if module_classification == "native64" else 0,
+        "guest32_modules": 1 if module_classification == "guest32" else 0,
+        "hybrid_bridge_header": hybrid_bridge_output,
+        "per_module": {
+            module_name: {
+                "classification": module_classification,
+                "total_files": len(file_reports),
+                "native64_files": len(native64_files),
+                "guest32_files": len(guest32_files),
+                "isolated_via_hybrid_bridge": (
+                    widen_mode == "hybrid" and len(guest32_files) > 0
+                ),
+            }
+        },
+    }
 
     report: dict[str, Any] = {
         "schema": REPORT_SCHEMA,
         "module": module_name,
+        "widen_mode": widen_mode,
+        "widen_mode_summary": widen_mode_summary,
         "status": "passed" if passed else "rejected",
         "check_only": check_only,
         "clang": {
@@ -1239,6 +1559,16 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Verify and write widening-report.json without emitting x64/ files.",
     )
+    parser.add_argument(
+        "--widen-mode",
+        choices=WIDEN_MODES,
+        default=DEFAULT_WIDEN_MODE,
+        help=(
+            "x64 widening mode: guest32 (default, 32-bit guest-VA bridge allowed), "
+            "hybrid (auto-partition native64 vs guest32 behind win2win::hybrid_bridge), "
+            "or native64 (fail closed on unpromotable guest32_required accesses)."
+        ),
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -1247,6 +1577,7 @@ def main(argv: list[str] | None = None) -> int:
             args.out,
             clang_path=args.clang,
             check_only=args.check_only,
+            widen_mode=args.widen_mode,
         )
     except Exception as exc:
         print(f"widen_x64 error: {exc}", file=sys.stderr)
@@ -1256,7 +1587,7 @@ def main(argv: list[str] | None = None) -> int:
     n_files = len(report["files"])
     n_violations = len(report["rejected_violations"])
     print(
-        f"widen_x64 [{report['module']}]: {status} "
+        f"widen_x64 [{report['module']}] ({report['widen_mode']}): {status} "
         f"({n_files} file(s), {n_violations} violation(s), "
         f"x64_syntax_check_passed={report['x64_syntax_check_passed']})"
     )

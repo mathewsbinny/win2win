@@ -68,8 +68,11 @@ class TestWin2WinCLI(unittest.TestCase):
             "trace-chain",
             "export-project",
             "verify-scc",
+            "promote-pointers",
+            "reoffset-structs",
+            "torture-4gb",
         ]
-        self.assertEqual(len(win2win.COMMANDS), 27)
+        self.assertEqual(len(win2win.COMMANDS), 30)
         for cmd in expected_commands:
             self.assertIn(cmd, out, msg=f"Missing subcommand '{cmd}' in --help")
 
@@ -262,6 +265,19 @@ class TestWin2WinCLI(unittest.TestCase):
         )
         self.assertNotIn("export-project", win2win.SUBCOMMAND_DELEGATED)
 
+    def test_wave59_delegated_script_mappings(self) -> None:
+        expected = {
+            "promote-pointers": "tools/source-reconstruction/pointer_promoter.py",
+            "reoffset-structs": "tools/source-reconstruction/struct_reoffset.py",
+            "torture-4gb": "tools/source-reconstruction/above4gb_torture_gate.py",
+        }
+        registered_names = {name for name, _rel, _desc in win2win.COMMANDS}
+        self.assertEqual(len(win2win.COMMANDS), 30)
+        for cmd, rel_path in expected.items():
+            self.assertIn(cmd, registered_names)
+            self.assertEqual(win2win.DELEGATED_SCRIPTS.get(cmd), rel_path)
+            self.assertNotIn(cmd, win2win.SUBCOMMAND_DELEGATED)
+
     def test_delegated_subcommand_help(self) -> None:
         subcommands = [
             "convert",
@@ -283,8 +299,14 @@ class TestWin2WinCLI(unittest.TestCase):
             "export-project",
             "verify-scc",
         ]
-        if (REPO_ROOT / win2win.DELEGATED_SCRIPTS["build-x64"]).is_file():
-            subcommands.append("build-x64")
+        for optional_sub in (
+            "build-x64",
+            "promote-pointers",
+            "reoffset-structs",
+            "torture-4gb",
+        ):
+            if (REPO_ROOT / win2win.DELEGATED_SCRIPTS[optional_sub]).is_file():
+                subcommands.append(optional_sub)
         for sub in subcommands:
             with self.subTest(subcommand=sub):
                 proc = _run_cli(sub, "--help")

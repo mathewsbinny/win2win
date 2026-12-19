@@ -53,6 +53,7 @@ if str(SRC_RECON_DIR) not in sys.path:
 import dedupe_profiles  # noqa: E402
 import dll_target_converter  # noqa: E402
 import standalone_boot_bridge  # noqa: E402
+import widen_x64  # noqa: E402
 
 SCHEMA_VERSION = "win2win.project-export.v1"
 DEFAULT_PROFILES_DIR = SRC_RECON_DIR / "profiles"
@@ -454,8 +455,10 @@ def render_cmakelists(
     modules_by_subsystem: dict[str, list[ExportedModule]],
     include_boot_bridge: bool,
     include_bink_shim: bool,
+    widen_mode: str = widen_x64.DEFAULT_WIDEN_MODE,
 ) -> str:
     """Render a clean dual-arch Win32 x86 + Native AMD64 x64 C++20 CMakeLists.txt."""
+    widen_mode = widen_x64.validate_widen_mode(widen_mode)
     cmake_id = _cmake_safe_id(target_name)
     lines: list[str] = [
         "cmake_minimum_required(VERSION 3.20)",
@@ -475,7 +478,20 @@ def render_cmakelists(
         "else()",
         '    message(FATAL_ERROR "Unsupported target pointer width: ${CMAKE_SIZEOF_VOID_P}")',
         "endif()",
-        'message(STATUS "Win2Win project ${PROJECT_NAME}: target arch=${WIN2WIN_ARCH} (${WIN2WIN_ARCH_BITS}-bit)")',
+        "",
+        "# x64 widening mode (guest32 | hybrid | native64)",
+        f'set(WIN2WIN_WIDEN_MODE "{widen_mode}" CACHE STRING "Win2Win x64 widening mode (guest32|hybrid|native64)")',
+        "set_property(CACHE WIN2WIN_WIDEN_MODE PROPERTY STRINGS guest32 hybrid native64)",
+        'if(WIN2WIN_WIDEN_MODE STREQUAL "native64")',
+        '    set(WIN2WIN_WIDEN_MODE_DEFINE "WIN2WIN_WIDEN_MODE_NATIVE64=1")',
+        'elseif(WIN2WIN_WIDEN_MODE STREQUAL "hybrid")',
+        '    set(WIN2WIN_WIDEN_MODE_DEFINE "WIN2WIN_WIDEN_MODE_HYBRID=1")',
+        'elseif(WIN2WIN_WIDEN_MODE STREQUAL "guest32")',
+        '    set(WIN2WIN_WIDEN_MODE_DEFINE "WIN2WIN_WIDEN_MODE_GUEST32=1")',
+        "else()",
+        '    message(FATAL_ERROR "Unsupported WIN2WIN_WIDEN_MODE: ${WIN2WIN_WIDEN_MODE} (expected guest32, hybrid, or native64)")',
+        "endif()",
+        'message(STATUS "Win2Win project ${PROJECT_NAME}: target arch=${WIN2WIN_ARCH} (${WIN2WIN_ARCH_BITS}-bit), widen_mode=${WIN2WIN_WIDEN_MODE}")',
         "",
         "function(win2win_apply_strict_flags TARGET_NAME)",
         "    if(MSVC)",
@@ -490,11 +506,15 @@ def render_cmakelists(
         "        )",
         "        target_compile_definitions(${TARGET_NAME} PRIVATE",
         "            WIN2WIN_ARCH_BITS=${WIN2WIN_ARCH_BITS}",
+        "            ${WIN2WIN_WIDEN_MODE_DEFINE}",
         "            _CRT_SECURE_NO_WARNINGS",
         "        )",
         "    else()",
         "        target_compile_options(${TARGET_NAME} PRIVATE -Wall -Wextra -Werror)",
-        "        target_compile_definitions(${TARGET_NAME} PRIVATE WIN2WIN_ARCH_BITS=${WIN2WIN_ARCH_BITS})",
+        "        target_compile_definitions(${TARGET_NAME} PRIVATE",
+        "            WIN2WIN_ARCH_BITS=${WIN2WIN_ARCH_BITS}",
+        "            ${WIN2WIN_WIDEN_MODE_DEFINE}",
+        "        )",
         "    endif()",
         "endfunction()",
         "",
@@ -612,6 +632,104 @@ def render_cmakelists(
     return "\n".join(lines)
 
 
+def render_cmake_presets(
+    *,
+    target_name: str,
+    widen_mode: str = widen_x64.DEFAULT_WIDEN_MODE,
+) -> str:
+    """Render `CMakePresets.json` with x86-release, x64-release, x64-hybrid, and x64-native64 presets."""
+    widen_mode = widen_x64.validate_widen_mode(widen_mode)
+    payload: dict[str, Any] = {
+        "version": 6,
+        "cmakeMinimumRequired": {
+            "major": 3,
+            "minor": 20,
+            "patch": 0,
+        },
+        "configurePresets": [
+            {
+                "name": "x86-release",
+                "displayName": f"{target_name} Win32 x86 Release",
+                "description": "32-bit Win32 x86 Release configuration",
+                "binaryDir": "${sourceDir}/build-x86",
+                "architecture": {
+                    "value": "Win32",
+                    "strategy": "set",
+                },
+                "cacheVariables": {
+                    "CMAKE_BUILD_TYPE": "Release",
+                    "WIN2WIN_WIDEN_MODE": "guest32",
+                },
+            },
+            {
+                "name": "x64-release",
+                "displayName": f"{target_name} Native AMD64 x64 Release ({widen_mode})",
+                "description": f"64-bit Native AMD64 x64 Release configuration (default widen_mode={widen_mode})",
+                "binaryDir": "${sourceDir}/build-x64",
+                "architecture": {
+                    "value": "x64",
+                    "strategy": "set",
+                },
+                "cacheVariables": {
+                    "CMAKE_BUILD_TYPE": "Release",
+                    "WIN2WIN_WIDEN_MODE": widen_mode,
+                },
+            },
+            {
+                "name": "x64-hybrid",
+                "displayName": f"{target_name} Native AMD64 x64 Hybrid",
+                "description": "64-bit Native AMD64 x64 with hybrid native64 + guest32 bridge partitioning",
+                "binaryDir": "${sourceDir}/build-x64-hybrid",
+                "architecture": {
+                    "value": "x64",
+                    "strategy": "set",
+                },
+                "cacheVariables": {
+                    "CMAKE_BUILD_TYPE": "Release",
+                    "WIN2WIN_WIDEN_MODE": "hybrid",
+                },
+            },
+            {
+                "name": "x64-native64",
+                "displayName": f"{target_name} Native AMD64 x64 Native64",
+                "description": "64-bit Native AMD64 x64 with strict native64 pointer promotion",
+                "binaryDir": "${sourceDir}/build-x64-native64",
+                "architecture": {
+                    "value": "x64",
+                    "strategy": "set",
+                },
+                "cacheVariables": {
+                    "CMAKE_BUILD_TYPE": "Release",
+                    "WIN2WIN_WIDEN_MODE": "native64",
+                },
+            },
+        ],
+        "buildPresets": [
+            {
+                "name": "x86-release",
+                "configurePreset": "x86-release",
+                "configuration": "Release",
+            },
+            {
+                "name": "x64-release",
+                "configurePreset": "x64-release",
+                "configuration": "Release",
+            },
+            {
+                "name": "x64-hybrid",
+                "configurePreset": "x64-hybrid",
+                "configuration": "Release",
+            },
+            {
+                "name": "x64-native64",
+                "configurePreset": "x64-native64",
+                "configuration": "Release",
+            },
+        ],
+    }
+    return json.dumps(payload, indent=2) + "\n"
+
+
 def render_readme(
     *,
     target_name: str,
@@ -622,6 +740,7 @@ def render_readme(
     prov = manifest["provenance"]
     subsystems = manifest["subsystems"]
     runtime = manifest["runtime"]
+    widen_mode = manifest.get("widen_mode", widen_x64.DEFAULT_WIDEN_MODE)
 
     lines: list[str] = [
         f"# {target_name}",
@@ -634,6 +753,7 @@ def render_readme(
         "| Metric | Value |",
         "| --- | --- |",
         f"| Schema | `{manifest['schema']}` |",
+        f"| x64 Widening Mode | `{widen_mode}` (`{widen_x64.WIDEN_MODE_COMPILE_DEFS[widen_mode]}`) |",
         f"| Exported Modules | `{dedupe['profiles_exported']}` (scanned `{dedupe['profiles_scanned']}`) |",
         f"| Canonical Regions | `{dedupe['canonical_kept_regions']}` |",
         f"| Suppressed Overlapping Regions | `{dedupe['suppressed_regions']}` |",
@@ -665,6 +785,7 @@ def render_readme(
             "",
             "```text",
             "CMakeLists.txt             # Dual-arch Win32 x86 + Native AMD64 x64 C++20 build",
+            "CMakePresets.json          # Presets: x86-release, x64-release, x64-hybrid, x64-native64",
             "README.md                  # Auto-generated subsystem & coverage summary",
             "export_manifest.json       # win2win.project-export.v1 receipt (0 overlaps, provenance SHA)",
             "include/<subsystem>/       # Public reconstructed headers",
@@ -685,8 +806,16 @@ def render_readme(
             "### Native AMD64 (x64, 64-bit)",
             "",
             "```powershell",
-            "cmake -S . -B build-x64 -A x64",
+            f"cmake -S . -B build-x64 -A x64 -DWIN2WIN_WIDEN_MODE={widen_mode}",
             "cmake --build build-x64 --config Release",
+            "```",
+            "",
+            "### CMake Presets (`x64-release`, `x64-hybrid`, `x64-native64`)",
+            "",
+            "```powershell",
+            "cmake --preset x64-release && cmake --build --preset x64-release",
+            "cmake --preset x64-hybrid && cmake --build --preset x64-hybrid",
+            "cmake --preset x64-native64 && cmake --build --preset x64-native64",
             "```",
             "",
             "## Overrides Workflow",
@@ -716,9 +845,11 @@ def export_project(
     explicit_profiles: Sequence[str] | None = None,
     exclude_globs: Sequence[str] | None = None,
     exclude_regexes: Sequence[str] | None = None,
+    widen_mode: str = widen_x64.DEFAULT_WIDEN_MODE,
 ) -> dict[str, Any]:
     """Export a deduplicated, dual-arch C++20 CMake project from `profiles_dir`."""
     target_name = validate_target_name(target_name)
+    widen_mode = widen_x64.validate_widen_mode(widen_mode)
     profiles_root = Path(profiles_dir).resolve()
     out_root = Path(out_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
@@ -851,8 +982,68 @@ def export_project(
         exported_modules.append(mod)
         modules_by_subsystem[subsystem].append(mod)
 
+    # 5b. Classify exported modules for the selected --widen-mode.
+    native64_mods: list[str] = []
+    guest32_mods: list[str] = []
+    per_module_widen: dict[str, dict[str, Any]] = {}
+    for mod in exported_modules:
+        mod_reasons: list[dict[str, Any]] = []
+        for rel_p in mod.headers + mod.sources:
+            text = (out_root / rel_p).read_text(encoding="utf-8", errors="ignore")
+            elig = widen_x64.classify_widen_eligibility(text, file_name=Path(rel_p).name)
+            if elig["guest32_required"]:
+                for r in elig["reasons"]:
+                    mod_reasons.append({"file": rel_p, **r})
+        is_g32_req = len(mod_reasons) > 0
+        if widen_mode == "guest32":
+            cls = "guest32"
+        else:
+            cls = "guest32" if is_g32_req else "native64"
+        if cls == "native64":
+            native64_mods.append(mod.profile_name)
+        else:
+            guest32_mods.append(mod.profile_name)
+        per_module_widen[mod.profile_name] = {
+            "classification": cls,
+            "guest32_required": is_g32_req,
+            "isolated_via_hybrid_bridge": (widen_mode == "hybrid" and cls == "guest32"),
+            "reasons": mod_reasons,
+        }
+
+    if widen_mode == "native64" and guest32_mods:
+        raise ValueError(
+            f"widen_mode=native64 fail-closed: {len(guest32_mods)} exported module(s) require guest32 "
+            f"(bit-tagged or raw-offset guest-VA accesses): {', '.join(guest32_mods)}"
+        )
+
+    hybrid_bridge_rel: str | None = None
+    if widen_mode == "hybrid":
+        rt_inc_dir = out_root / "include" / "runtime"
+        rt_inc_dir.mkdir(parents=True, exist_ok=True)
+        hb_path = rt_inc_dir / "win2win_hybrid_bridge.hpp"
+        hb_path.write_text(
+            widen_x64.render_hybrid_bridge_header(native64_mods, guest32_mods),
+            encoding="utf-8",
+            newline="\n",
+        )
+        hybrid_bridge_rel = hb_path.relative_to(out_root).as_posix()
+
+    widen_mode_summary: dict[str, Any] = {
+        "mode": widen_mode,
+        "compile_definition": widen_x64.WIDEN_MODE_COMPILE_DEFS[widen_mode],
+        "total_modules": len(exported_modules),
+        "native64_modules": len(native64_mods),
+        "guest32_modules": len(guest32_mods),
+        "native64_module_names": native64_mods,
+        "guest32_module_names": guest32_mods,
+        "hybrid_bridge_header": hybrid_bridge_rel,
+        "per_module": per_module_widen,
+    }
+
     # 6. Optional runtime components (`src/runtime/` + `include/runtime/`).
     runtime_files: list[str] = []
+    if hybrid_bridge_rel is not None:
+        runtime_files.append(hybrid_bridge_rel)
     if include_boot_bridge or include_bink_shim:
         rt_inc_dir = out_root / "include" / "runtime"
         rt_src_dir = out_root / "src" / "runtime"
@@ -926,17 +1117,27 @@ def export_project(
         runtime_sha256s[rel_p] = digest
         file_hashes_for_provenance.append((rel_p, digest))
 
-    # 9. Emit CMakeLists.txt.
+    # 9. Emit CMakeLists.txt and CMakePresets.json.
     cmake_text = render_cmakelists(
         target_name=target_name,
         modules_by_subsystem=modules_by_subsystem,
         include_boot_bridge=include_boot_bridge,
         include_bink_shim=include_bink_shim,
+        widen_mode=widen_mode,
     )
     cmake_path = out_root / "CMakeLists.txt"
     cmake_path.write_text(cmake_text, encoding="utf-8", newline="\n")
     cmake_sha = _sha256_file(cmake_path)
     file_hashes_for_provenance.append(("CMakeLists.txt", cmake_sha))
+
+    presets_text = render_cmake_presets(
+        target_name=target_name,
+        widen_mode=widen_mode,
+    )
+    presets_path = out_root / "CMakePresets.json"
+    presets_path.write_text(presets_text, encoding="utf-8", newline="\n")
+    presets_sha = _sha256_file(presets_path)
+    file_hashes_for_provenance.append(("CMakePresets.json", presets_sha))
 
     # Build canonical provenance hash across all exported files + deduplicated region specs.
     prov_hasher = hashlib.sha256()
@@ -986,8 +1187,11 @@ def export_project(
             "clean_room": True,
             "manifest_sha256": manifest_sha256,
             "cmake_sha256": cmake_sha,
+            "cmake_presets_sha256": presets_sha,
             "source_image_sha256s": sorted(source_image_sha256s),
         },
+        "widen_mode": widen_mode,
+        "widen_mode_summary": widen_mode_summary,
         "deduplication": {
             "zero_overlap_verified": bool(zero_check["zero_overlap_verified"]),
             "overlap_count": int(zero_check["overlap_count"]),
@@ -1105,6 +1309,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Exclude profiles whose directory name matches this regex (repeatable).",
     )
     parser.add_argument(
+        "--widen-mode",
+        choices=widen_x64.WIDEN_MODES,
+        default=widen_x64.DEFAULT_WIDEN_MODE,
+        help=(
+            "Default x64 widening mode emitted into CMakeLists.txt, CMakePresets.json, and README.md: "
+            "guest32 (default), hybrid, or native64."
+        ),
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Print the win2win.project-export.v1 manifest JSON to stdout.",
@@ -1128,6 +1341,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             explicit_profiles=args.profiles,
             exclude_globs=args.exclude_glob,
             exclude_regexes=args.exclude_regex,
+            widen_mode=args.widen_mode,
         )
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         print(f"project_exporter: error: {exc}", file=sys.stderr)
