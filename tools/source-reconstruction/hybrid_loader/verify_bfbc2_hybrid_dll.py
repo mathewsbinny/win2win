@@ -617,6 +617,28 @@ def main() -> None:
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_giant_43'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_giant_44'}",
         f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_giant_45'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_cfg_ltcg_0'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_cfg_ltcg_1'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_cfg_ltcg_2'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_cfg_ltcg_3'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_cfg_ltcg_4'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_cfg_ltcg_5'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_cfg_ltcg_6'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_bulk_cfg_ltcg_7'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_giant_46'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_giant_47'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_giant_48'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_giant_49'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_giant_50'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_giant_51'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_0'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_1'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_2'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_3'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_4'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_5'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_6'}",
+        f"/I{RECON_ROOT / 'profiles' / 'engine_ghidra_medium_7'}",
         f"/I{RECON_ROOT / 'fixtures' / 'resource_object'}",
         HERE / "hybrid_detour.cpp",
         HERE / "bfbc2_hybrid_dll.cpp",
@@ -1027,12 +1049,30 @@ def main() -> None:
                 (out / f"w2w_wrap_engine_ghidra_giant_{n}.cpp").write_text(
                     f"#define win2win_reset_stub_ret_buf win2win_reset_stub_ret_buf_g{n}\n"
                     f"#define win2win_vtable_ptr_stub win2win_vtable_ptr_stub_g{n}\n"
+                    f"#define win2win_reset_pe_globals win2win_reset_pe_globals_g{n}\n"
                     f'#include "{(RECON_ROOT / "profiles" / f"engine_ghidra_giant_{n}" / f"engine_ghidra_giant_{n}.cpp").as_posix()}"\n',
                     encoding="utf-8",
                 ),
                 out / f"w2w_wrap_engine_ghidra_giant_{n}.cpp",
             )[1])(n)
-            for n in range(37, 46)
+            for n in range(37, 52)
+        ],
+        *[
+            RECON_ROOT / "profiles" / f"engine_bulk_cfg_ltcg_{n}" / f"engine_bulk_cfg_ltcg_{n}.cpp"
+            for n in range(8)
+        ],
+        *[
+            (lambda n: (
+                (out / f"w2w_wrap_engine_ghidra_medium_{n}.cpp").write_text(
+                    f"#define win2win_reset_stub_ret_buf win2win_reset_stub_ret_buf_gm{n}\n"
+                    f"#define win2win_vtable_ptr_stub win2win_vtable_ptr_stub_gm{n}\n"
+                    f"#define win2win_reset_pe_globals win2win_reset_pe_globals_gm{n}\n"
+                    f'#include "{(RECON_ROOT / "profiles" / f"engine_ghidra_medium_{n}" / f"engine_ghidra_medium_{n}.cpp").as_posix()}"\n',
+                    encoding="utf-8",
+                ),
+                out / f"w2w_wrap_engine_ghidra_medium_{n}.cpp",
+            )[1])(n)
+            for n in range(8)
         ],
         RECON_ROOT / "fixtures" / "resource_object" / "resource_object.cpp",
         f"/Fe{dll_path}",

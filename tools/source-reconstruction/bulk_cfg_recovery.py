@@ -98,6 +98,7 @@ MAX_FUNC_ARGS = 32
 MAX_STEP_BUDGET = 65536
 MAX_EMU_INSNS = 262144
 MAX_STRUCTURED_NESTING = 56
+MAX_LAZY_PE_PAGES = 16
 
 LTCG_GPR_ORDER: tuple[str, ...] = ("eax", "edx", "ebx", "esi", "edi")
 LTCG_XMM_ORDER: tuple[str, ...] = tuple(f"xmm{i}" for i in range(8))
@@ -366,6 +367,7 @@ class CFGFunction:
     has_self_recursion: bool = False
     use_ptr_seed: bool = False
     mutates_ptr_pool: bool = False
+    lazy_pe_pages: dict[int, bool] = field(default_factory=dict)  # page_va -> force_writable
     family: str = "cfg_general"
     reject_reason: str = ""
 
@@ -391,6 +393,27 @@ class PEImageView:
     writable_ranges: list[tuple[int, int]]
     readable_ranges: list[tuple[int, int]]
     iat_map: dict[int, str]
+    pe_sections: list[tuple[int, int, int, bytes, bool]] = field(default_factory=list)
+
+    def lookup_pe_page(self, page_va: int) -> tuple[int, int, bytes, bool] | None:
+        """Look up a 4 KiB-aligned non-NULL PE-image page.
+
+        Returns ``(page_va, raw_hi, raw_bytes, is_writable)`` where ``raw_hi`` is the
+        exclusive end of file-backed PE bytes on this page (``raw_hi == page_va`` for
+        pure zero-filled ``.bss``), or ``None`` if outside all PE sections.
+        """
+        if page_va < 0x10000 or (page_va & 0xFFF) != 0:
+            return None
+        for s_va, s_raw_end, s_virt_end, s_data, is_writable in self.pe_sections:
+            if s_va <= page_va < s_virt_end:
+                page_end = min(page_va + 4096, s_virt_end)
+                if page_va < s_raw_end:
+                    raw_hi = min(page_end, s_raw_end)
+                    off = page_va - s_va
+                    raw_bytes = s_data[off : off + (raw_hi - page_va)]
+                    return (page_va, raw_hi, raw_bytes, is_writable)
+                return (page_va, page_va, b"", True)
+        return None
 
     def read_bytes(self, va: int, size: int) -> bytes | None:
         if self.text_va <= va and va + size <= self.text_end:
@@ -434,17 +457,21 @@ def load_pe_view(pe_path: Path) -> PEImageView:
         rdata_ranges: list[tuple[int, int, bytes]] = []
         writable_ranges: list[tuple[int, int]] = []
         readable_ranges: list[tuple[int, int]] = []
+        pe_sections: list[tuple[int, int, int, bytes, bool]] = []
         for sec in pe.sections:
             sname = sec.Name.rstrip(b"\x00")
             s_va = base + sec.VirtualAddress
             s_data = sec.get_data()
+            s_raw_end = s_va + len(s_data)
             s_end = s_va + max(sec.Misc_VirtualSize, len(s_data))
+            is_writable = bool(sec.Characteristics & 0x80000000)
+            pe_sections.append((s_va, s_raw_end, s_end, s_data, is_writable))
             if sname == b".text":
                 text_sec = sec
-            if sec.Characteristics & 0x80000000:  # WRITE
+            if is_writable:  # WRITE
                 writable_ranges.append((s_va, s_end))
             elif sec.Characteristics & 0x40000000:  # READ-only
-                rdata_ranges.append((s_va, s_va + len(s_data), s_data))
+                rdata_ranges.append((s_va, s_raw_end, s_data))
             if sec.Characteristics & 0x40000000:
                 readable_ranges.append((s_va, s_end))
         if text_sec is None:
@@ -462,6 +489,7 @@ def load_pe_view(pe_path: Path) -> PEImageView:
             writable_ranges=writable_ranges,
             readable_ranges=readable_ranges,
             iat_map=iat_map,
+            pe_sections=pe_sections,
         )
 
 
@@ -3723,14 +3751,78 @@ def _scenario_call_args_for_func(func: CFGFunction, sc_idx: int, func_idx: int =
     return base + extra
 
 
+def _partition_lazy_pe_pages(
+    view: PEImageView,
+    lazy_pages: dict[int, bool],
+) -> tuple[list[tuple[int, int]], list[tuple[int, int, bytes]]]:
+    """Partition discovered 4 KiB PE pages into read-only slices and writable pages.
+
+    Returns ``(ro_slices, rw_pages)`` where:
+      - ``ro_slices`` is a sorted list of ``(page_va, raw_hi)`` read-only file-backed PE slices.
+      - ``rw_pages`` is a sorted list of ``(page_va, raw_hi, raw_bytes)`` writable 4 KiB pages
+        (``raw_hi == page_va`` and ``raw_bytes == b""`` for pure zero-filled ``.bss``).
+    """
+    ro_slices: list[tuple[int, int]] = []
+    rw_pages: list[tuple[int, int, bytes]] = []
+    for page_va in sorted(lazy_pages):
+        info = view.lookup_pe_page(page_va)
+        if info is None:
+            continue
+        p_va, raw_hi, raw_bytes, sec_writable = info
+        is_rw = bool(sec_writable or lazy_pages[page_va] or raw_hi <= p_va)
+        if is_rw:
+            if raw_hi > p_va and any(raw_bytes):
+                rw_pages.append((p_va, raw_hi, raw_bytes))
+            else:
+                rw_pages.append((p_va, p_va, b""))
+        else:
+            ro_slices.append((p_va, raw_hi))
+    return ro_slices, rw_pages
+
+
+def _merge_ro_slices(
+    base_slices: list[tuple[int, int]],
+    extra_ro_slices: list[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Combine base `.rdata` slices with lazy read-only PE slices without overlapping spans."""
+    if not extra_ro_slices:
+        return list(base_slices)
+    combined = sorted(set(base_slices) | set(extra_ro_slices))
+    merged: list[tuple[int, int]] = [combined[0]]
+    for lo, hi in combined[1:]:
+        p_lo, p_hi = merged[-1]
+        if lo <= p_hi:
+            merged[-1] = (p_lo, max(p_hi, hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
 def _prevalidate_func_unicorn(
     pe: pefile.PE,
     view: PEImageView,
     func: CFGFunction,
     callee_stdcall_map: dict[int, int],
     rdata_slices: list[tuple[int, int]],
+    *,
+    allow_lazy_pages: bool = True,
 ) -> bool:
-    """Fast Unicorn dry-run across 3 scenarios to confirm clean termination & zero unmapped faults."""
+    """Fast Unicorn dry-run across 3 scenarios to confirm clean termination & zero unmapped faults.
+
+    If a function faults with ``UC_ERR_READ_UNMAPPED`` / ``UC_ERR_WRITE_UNMAPPED`` on a
+    non-NULL PE-image address, runs a bounded ``UC_HOOK_MEM_UNMAPPED`` probe (up to
+    ``MAX_LAZY_PE_PAGES`` 4 KiB pages) to discover & map those PE pages into
+    ``func.lazy_pe_pages``, then re-verifies cleanly without the hook.
+    """
+    from unicorn import (
+        UC_ERR_READ_UNMAPPED,
+        UC_ERR_WRITE_UNMAPPED,
+        UC_HOOK_MEM_UNMAPPED,
+        UC_MEM_READ_UNMAPPED,
+        UC_MEM_WRITE_UNMAPPED,
+        UcError,
+    )
+
     preval_count = min(MAX_EMU_INSNS, 32768)
 
     def _fast_install(emu_obj: X86Emulator, addr: int, data: bytes) -> None:
@@ -3745,7 +3837,11 @@ def _prevalidate_func_unicorn(
         else:
             emu_obj.install(addr, data)
 
-    try:
+    def _run_three_scenarios(
+        lazy_map: dict[int, bool],
+        probe_out: dict[int, bool] | None = None,
+    ) -> tuple[bool, int]:
+        """Run all 3 scenarios; returns ``(ok, uc_errno)``."""
         for sc_idx in range(3):
             emu = X86Emulator()
             emu.install_code(pe, func.va, func.size)
@@ -3753,6 +3849,16 @@ def _prevalidate_func_unicorn(
                 raw = view.read_bytes(lo, hi - lo)
                 if raw:
                     emu.install(lo, raw)
+            for p_va in sorted(lazy_map):
+                info = view.lookup_pe_page(p_va)
+                if info is None:
+                    continue
+                _, raw_hi, raw_bytes, _ = info
+                if p_va not in emu._mapped:
+                    emu.uc.mem_map(p_va, 4096)
+                    emu._mapped.add(p_va)
+                if raw_hi > p_va and raw_bytes:
+                    emu.uc.mem_write(p_va, raw_bytes)
             g_init = PTR_POOL_L1_PTR if func.use_ptr_seed else 0
             for gva in func.global_vas:
                 emu.write_u32(gva, g_init)
@@ -3771,6 +3877,41 @@ def _prevalidate_func_unicorn(
             _fast_install(emu, IAT_RET_BUF_VA, bytes(IAT_RET_BUF_SIZE))
             if func.has_seh:
                 _fast_install(emu, 0, bytes(64))
+
+            if probe_out is not None:
+
+                def _on_unmapped(
+                    uc: Any,
+                    access: int,
+                    address: int,
+                    size: int,
+                    _value: int,
+                    _user: Any,
+                    _emu: X86Emulator = emu,
+                    _probe: dict[int, bool] = probe_out,
+                ) -> bool:
+                    if access not in (UC_MEM_READ_UNMAPPED, UC_MEM_WRITE_UNMAPPED):
+                        return False
+                    is_write = access == UC_MEM_WRITE_UNMAPPED
+                    first_p = address & ~0xFFF
+                    last_p = (address + (size if size > 0 else 1) - 1) & ~0xFFF
+                    for p in range(first_p, last_p + 1, 4096):
+                        if p in _emu._mapped:
+                            continue
+                        if len(_probe) >= MAX_LAZY_PE_PAGES:
+                            return False
+                        info = view.lookup_pe_page(p)
+                        if info is None:
+                            return False
+                        _, raw_hi, raw_bytes, _ = info
+                        _emu.uc.mem_map(p, 4096)
+                        _emu._mapped.add(p)
+                        if raw_hi > p and raw_bytes:
+                            _emu.uc.mem_write(p, raw_bytes)
+                        _probe[p] = bool(_probe.get(p, False) or is_write)
+                    return True
+
+                emu.uc.hook_add(UC_HOOK_MEM_UNMAPPED, _on_unmapped)
 
             depth_exceeded = False
             if func.has_self_recursion:
@@ -3815,27 +3956,48 @@ def _prevalidate_func_unicorn(
             args = tuple(_scenario_call_args_for_func(func, sc_idx))
             this_root = OBJ_MUT_PTR_BASE_VA if func.use_ptr_seed else OBJ_MUT_BASE_VA
             this_va = this_root + OBJ_MUT_THIS_OFFSET
-            emu.call(
-                entry_va,
-                STACK_TOP_VA,
-                RETURN_SENTINEL_VA,
-                args=args,
-                ecx=this_va,
-                count=preval_count,
-                expected_cleanup=4 + func.ret_imm,
-            )
+            try:
+                emu.call(
+                    entry_va,
+                    STACK_TOP_VA,
+                    RETURN_SENTINEL_VA,
+                    args=args,
+                    ecx=this_va,
+                    count=preval_count,
+                    expected_cleanup=4 + func.ret_imm,
+                )
+            except UcError as exc:
+                return False, int(exc.errno)
+            except Exception:
+                return False, -1
             # Reject functions that hit step budget, recursion guard, or overflow call log
             if depth_exceeded:
-                return False
+                return False, -1
             if emu.read_u32(CALL_LOG_IDX_VA) > 2048:
-                return False
-            if func.use_ptr_seed and not func.mutates_ptr_pool:
+                return False, -1
+            if probe_out is None and func.use_ptr_seed and not func.mutates_ptr_pool:
                 l1_now = emu.read_bytes(PTR_POOL_L1_VA, PTR_POOL_L1_SIZE)
                 if l1_now != bytes([PTR_POOL_L2_FILL]) * PTR_POOL_L1_SIZE:
                     func.mutates_ptr_pool = True
+        return True, 0
+
+    func.lazy_pe_pages = {}
+    ok, err = _run_three_scenarios({})
+    if ok:
         return True
-    except Exception:
+    if not allow_lazy_pages or err not in (UC_ERR_READ_UNMAPPED, UC_ERR_WRITE_UNMAPPED):
         return False
+
+    discovered: dict[int, bool] = {}
+    probe_ok, _ = _run_three_scenarios(discovered, probe_out=discovered)
+    if not probe_ok or not discovered:
+        return False
+    # Clean non-hooked re-verification with discovered PE pages pre-mapped
+    verify_ok, _ = _run_three_scenarios(discovered, probe_out=None)
+    if not verify_ok:
+        return False
+    func.lazy_pe_pages = dict(discovered)
+    return True
 
 
 def emit_cfg_profile(
@@ -4019,7 +4181,15 @@ def emit_cfg_profile(
                 {g for f in selected_funcs if f.use_ptr_seed for g in f.global_vas}
                 - {g for f in selected_funcs if not f.use_ptr_seed for g in f.global_vas}
             )
-            rd_sl = _coalesce_rdata_slices(view, {r for f in selected_funcs for r in f.rdata_reads})
+            merged_lazy: dict[int, bool] = {}
+            for f in selected_funcs:
+                for lp, fw in f.lazy_pe_pages.items():
+                    merged_lazy[lp] = bool(merged_lazy.get(lp, False) or fw)
+            val_lazy_ro, val_lazy_rw = _partition_lazy_pe_pages(view, merged_lazy)
+            rd_sl = _merge_ro_slices(
+                _coalesce_rdata_slices(view, {r for f in selected_funcs for r in f.rdata_reads}),
+                val_lazy_ro,
+            )
             val_argc_map = _infer_callee_argc(selected_funcs, callee_stdcall_map)
             val_obj_bytes = len(selected_funcs) * OBJ_MUT_STRIDE + OBJ_MUT_TAIL_PAD
             val_aux_bytes = max(AUX_MEM_SIZE, (len(selected_funcs) + 4) * OBJ_MUT_STRIDE)
@@ -4032,6 +4202,12 @@ def emit_cfg_profile(
                     raw = view.read_bytes(lo, hi - lo)
                     if raw:
                         emu.install(lo, raw)
+                for p_va, raw_hi, raw_bytes in val_lazy_rw:
+                    if p_va not in emu._mapped:
+                        emu.uc.mem_map(p_va, 4096)
+                        emu._mapped.add(p_va)
+                    if raw_hi > p_va and raw_bytes:
+                        emu.uc.mem_write(p_va, raw_bytes)
                 for gva in all_gl:
                     emu.write_u32(gva, PTR_POOL_L1_PTR if gva in ps_globals else 0)
                 _fast_install_buf(emu, CALL_LOG_IDX_VA, bytes(4))
@@ -4106,7 +4282,12 @@ def emit_cfg_profile(
     all_iat_callees = sorted({i for f in selected_funcs for i in f.iat_callees})
     all_globals = sorted({g for f in selected_funcs for g in f.global_vas})
     all_rdata_vas = {r for f in selected_funcs for r in f.rdata_reads}
-    rdata_slices = _coalesce_rdata_slices(view, all_rdata_vas)
+    all_lazy_pages: dict[int, bool] = {}
+    for f in selected_funcs:
+        for lp, fw in f.lazy_pe_pages.items():
+            all_lazy_pages[lp] = bool(all_lazy_pages.get(lp, False) or fw)
+    lazy_ro_slices, lazy_rw_pages = _partition_lazy_pe_pages(view, all_lazy_pages)
+    rdata_slices = _merge_ro_slices(_coalesce_rdata_slices(view, all_rdata_vas), lazy_ro_slices)
 
     # Assign deterministic trampoline VAs & return values
     callee_argc_map = _infer_callee_argc(selected_funcs, callee_stdcall_map)
@@ -4232,6 +4413,14 @@ def emit_cfg_profile(
     data_regions: dict[str, Any] = {}
     for i, (lo, hi) in enumerate(rdata_slices):
         data_regions[f"rdata_{i}"] = {"start": f"{lo:#010x}", "end": f"{hi:#010x}"}
+    lazy_bss_pages: list[int] = []
+    lazy_data_idx = 0
+    for p_va, raw_hi, raw_bytes in lazy_rw_pages:
+        if raw_hi > p_va and raw_bytes:
+            data_regions[f"lazy_data_{lazy_data_idx}"] = {"start": f"{p_va:#010x}", "end": f"{raw_hi:#010x}"}
+            lazy_data_idx += 1
+        else:
+            lazy_bss_pages.append(p_va)
 
     globals_dict: dict[str, Any] = {
         f"g_{gva:08x}": {
@@ -4252,6 +4441,8 @@ def emit_cfg_profile(
         "callee_ret_buf": {"va": f"{CALLEE_RET_BUF_VA:#010x}", "size": CALLEE_RET_BUF_SIZE, "fill": 0},
         "iat_ret_buf": {"va": f"{IAT_RET_BUF_VA:#010x}", "size": IAT_RET_BUF_SIZE, "fill": 0},
     }
+    for b_idx, p_va in enumerate(lazy_bss_pages):
+        buffers_dict[f"lazy_bss_{b_idx}"] = {"va": f"{p_va:#010x}", "size": 4096, "fill": 0}
     if any_ptr_seed:
         buffers_dict["obj_mut_ptr"] = {"va": f"{OBJ_MUT_PTR_BASE_VA:#010x}", "size": obj_mut_total_bytes, "fill": PTR_POOL_L1_FILL}
         buffers_dict["aux_mem_ptr"] = {"va": f"{AUX_MEM_PTR_VA:#010x}", "size": aux_mem_total_bytes, "fill": PTR_POOL_L1_FILL}
@@ -4291,12 +4482,18 @@ def emit_cfg_profile(
             ltcg_entry_va[func.va] = next_tramp
             next_tramp += max(TRAMP_STRIDE, (len(lcode) + 15) & ~15)
 
+    lazy_bss_set = set(lazy_bss_pages)
     scenarios: list[dict[str, Any]] = []
     for sc_idx in range(3):
         mem_writes: list[dict[str, Any]] = []
         for iva in all_iat_callees:
             t_va, _ = iat_tramp_map[iva]
             mem_writes.append({"va": f"{iva:#010x}", "width": 4, "value": f"{t_va:#010x}"})
+        # Preserve non-zero ptr-seeded globals that reside on a zero-filled lazy_bss buffer page
+        # (since run_profile.py applies `buffers` after `globals`, and `memory_writes` after `buffers`).
+        for gva in sorted(ptr_seeded_globals):
+            if (gva & ~0xFFF) in lazy_bss_set:
+                mem_writes.append({"va": f"{gva:#010x}", "width": 4, "value": f"{PTR_POOL_L1_PTR:#010x}"})
         calls: list[dict[str, Any]] = []
         for f_idx, func in enumerate(selected_funcs):
             this_root = OBJ_MUT_PTR_BASE_VA if func.use_ptr_seed else OBJ_MUT_BASE_VA
@@ -4333,6 +4530,9 @@ def emit_cfg_profile(
                 raw = view.read_bytes(lo, hi - lo)
                 if raw:
                     emu.install(lo, raw)
+            for p_va, raw_hi, raw_bytes in lazy_rw_pages:
+                if raw_hi > p_va and raw_bytes:
+                    emu.install(p_va, raw_bytes)
             for gva in all_globals:
                 emu.write_u32(gva, PTR_POOL_L1_PTR if gva in ptr_seeded_globals else 0)
             for bspec in buffers_dict.values():
@@ -4414,6 +4614,7 @@ def emit_cfg_profile(
         func_writes_eax=func_writes_eax,
         view=view,
         rdata_slices=rdata_slices,
+        lazy_rw_pages=lazy_rw_pages,
         all_globals=all_globals,
         callee_ret_map=callee_ret_map,
         callee_argc_map=callee_argc_map,
@@ -4435,6 +4636,9 @@ def emit_cfg_profile(
         "direct_callees": len(all_direct_callees),
         "iat_callees": len(all_iat_callees),
         "rdata_slices": len(rdata_slices),
+        "lazy_pe_pages": len(all_lazy_pages),
+        "lazy_ro_pages": len(lazy_ro_slices),
+        "lazy_rw_pages": len(lazy_rw_pages),
         "globals": len(all_globals),
         "max_call_log_words": max_call_log_words,
         "touched_obj_words": len(sorted_obj_offs),
@@ -4451,6 +4655,7 @@ def _emit_fixture_entry_cpp(
     func_writes_eax: list[bool],
     view: PEImageView,
     rdata_slices: list[tuple[int, int]],
+    lazy_rw_pages: list[tuple[int, int, bytes]] | None = None,
     all_globals: list[int],
     callee_ret_map: dict[int, int],
     callee_argc_map: dict[int, int],
@@ -4466,6 +4671,7 @@ def _emit_fixture_entry_cpp(
     aux_mem_total_bytes = max(AUX_MEM_SIZE, (len(selected_funcs) + 4) * OBJ_MUT_STRIDE)
     obj_ptr_offs = sorted_obj_ptr_offs or []
     ps_globals = ptr_seeded_globals or set()
+    rw_pages = lazy_rw_pages or []
     ret_count = sum(1 for w in func_writes_eax if w)
     record_len = ret_count + 1 + max_call_log_words + len(sorted_obj_offs) + len(obj_ptr_offs) + len(all_globals)
 
@@ -4534,6 +4740,22 @@ def _emit_fixture_entry_cpp(
         lines.append("constexpr std::uint32_t kGlobalVas[] = { 0u };")
     lines.append("")
 
+    # Lazy writable PE pages (.data / .bss discovered via UC_HOOK_MEM_UNMAPPED)
+    if rw_pages:
+        for i, (p_va, raw_hi, raw_bytes) in enumerate(rw_pages):
+            if raw_hi > p_va and raw_bytes:
+                lines.append(f"constexpr std::uint8_t kLazyDataInit{i}[{len(raw_bytes)}u] = {{")
+                for off in range(0, len(raw_bytes), 16):
+                    chunk = raw_bytes[off : off + 16]
+                    lines.append("    " + ", ".join(f"0x{b:02x}u" for b in chunk) + ",")
+                lines.append("};")
+        lines.append(f"constexpr std::size_t kLazyRwCount = {len(rw_pages)}u;")
+        lines.append("constexpr std::uint32_t kLazyRwVas[] = {")
+        for p_va, _, _ in rw_pages:
+            lines.append(f"    {p_va:#010x}u,")
+        lines.append("};")
+        lines.append("")
+
     # Harness state
     lines.extend(
         [
@@ -4556,6 +4778,7 @@ def _emit_fixture_entry_cpp(
             f"    std::uint8_t callee_ret_buf[{CALLEE_RET_BUF_SIZE}u];",
             f"    std::uint8_t iat_ret_buf[{IAT_RET_BUF_SIZE}u];",
             *(("    std::uint8_t fs_teb[64u];",) if has_seh else ()),
+            *((f"    std::uint8_t lazy_rw_mem[{len(rw_pages) * 4096}u];",) if rw_pages else ()),
             f"    std::uint32_t globals[{max(1, len(all_globals))}u];",
             "};",
             "",
@@ -4638,15 +4861,26 @@ def _emit_fixture_entry_cpp(
             f"    if (addr >= {IAT_RET_BUF_VA:#010x}u && addr < {IAT_RET_BUF_VA + IAT_RET_BUF_SIZE:#010x}u) {{",
             f"        return g_state.iat_ret_buf[addr - {IAT_RET_BUF_VA:#010x}u];",
             "    }",
-            f"    for (std::size_t i = 0u; i < {len(rdata_slices)}u; ++i) {{",
-            "        if (addr >= kRdataSlices[i].va && addr < kRdataSlices[i].va + kRdataSlices[i].size) {",
-            "            return kRdataSlices[i].data[addr - kRdataSlices[i].va];",
-            "        }",
-            "    }",
             "    for (std::size_t i = 0u; i < kGlobalCount; ++i) {",
             "        if (addr >= kGlobalVas[i] && addr < kGlobalVas[i] + 4u) {",
             "            std::uint32_t shift = (addr - kGlobalVas[i]) * 8u;",
             "            return static_cast<std::uint8_t>((g_state.globals[i] >> shift) & 0xFFu);",
+            "        }",
+            "    }",
+            *(
+                (
+                    "    for (std::size_t i = 0u; i < kLazyRwCount; ++i) {",
+                    "        if (addr >= kLazyRwVas[i] && addr < kLazyRwVas[i] + 4096u) {",
+                    "            return g_state.lazy_rw_mem[i * 4096u + (addr - kLazyRwVas[i])];",
+                    "        }",
+                    "    }",
+                )
+                if rw_pages
+                else ()
+            ),
+            f"    for (std::size_t i = 0u; i < {len(rdata_slices)}u; ++i) {{",
+            "        if (addr >= kRdataSlices[i].va && addr < kRdataSlices[i].va + kRdataSlices[i].size) {",
+            "            return kRdataSlices[i].data[addr - kRdataSlices[i].va];",
             "        }",
             "    }",
             "    return 0u;",
@@ -4788,6 +5022,18 @@ def _emit_fixture_entry_cpp(
             "            return;",
             "        }",
             "    }",
+            *(
+                (
+                    "    for (std::size_t i = 0u; i < kLazyRwCount; ++i) {",
+                    "        if (addr >= kLazyRwVas[i] && addr < kLazyRwVas[i] + 4096u) {",
+                    "            g_state.lazy_rw_mem[i * 4096u + (addr - kLazyRwVas[i])] = val;",
+                    "            return;",
+                    "        }",
+                    "    }",
+                )
+                if rw_pages
+                else ()
+            ),
             "}",
             "",
             "void __cdecl cb_write_u16(std::uint32_t addr, std::uint16_t val) {",
@@ -4884,6 +5130,18 @@ def _emit_fixture_entry_cpp(
             *(
                 (
                     "",
+                    "void copy_mem(void* dst, const void* src, std::size_t n) {",
+                    "    volatile std::uint8_t* d = static_cast<volatile std::uint8_t*>(dst);",
+                    "    const std::uint8_t* s = static_cast<const std::uint8_t*>(src);",
+                    "    for (std::size_t i = 0u; i < n; ++i) d[i] = s[i];",
+                    "}",
+                )
+                if any(raw_hi > p_va and raw_bytes for p_va, raw_hi, raw_bytes in rw_pages)
+                else ()
+            ),
+            *(
+                (
+                    "",
                     "void fill_mem(void* dst, std::uint8_t val, std::size_t n) {",
                     "    volatile std::uint8_t* p = static_cast<volatile std::uint8_t*>(dst);",
                     "    for (std::size_t i = 0u; i < n; ++i) p[i] = val;",
@@ -4896,6 +5154,13 @@ def _emit_fixture_entry_cpp(
             "void run_scenario(HANDLE out, int sc) {",
             "    (void)sc;",
             "    zero_mem(&g_state, sizeof(g_state));",
+            *(
+                tuple(
+                    f"    copy_mem(&g_state.lazy_rw_mem[{i * 4096}u], kLazyDataInit{i}, {len(raw_bytes)}u);"
+                    for i, (p_va, raw_hi, raw_bytes) in enumerate(rw_pages)
+                    if raw_hi > p_va and raw_bytes
+                )
+            ),
             *(
                 (
                     f"    fill_mem(g_state.obj_mut_ptr, {PTR_POOL_L1_FILL:#04x}u, sizeof(g_state.obj_mut_ptr));",

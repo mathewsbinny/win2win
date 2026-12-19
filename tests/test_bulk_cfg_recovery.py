@@ -1174,6 +1174,264 @@ class TestBulkCfgRecovery(unittest.TestCase):
             )
             self.assertEqual(w4_proc.returncode, 0, f"MSVC /W4 /WX failed:\n{w4_proc.stdout}\n{w4_proc.stderr}")
 
+    def test_wave48a_lazy_pe_page_discovery_end_to_end(self) -> None:
+        """Verify Wave 48A UC_HOOK_MEM_UNMAPPED lazy PE page discovery (.rdata, initialized .data, pure .bss)."""
+        from capstone import CS_ARCH_X86, CS_MODE_32, Cs
+        import pefile
+        import raise_cfg_to_typed_cpp
+        import widen_x64
+
+        image_base = 0x00400000
+        text_rva = 0x1000
+        text_va = image_base + text_rva  # 0x00401000
+        text_size = 0x2000
+
+        rdata_rva = 0x3000
+        rdata_va = image_base + rdata_rva  # 0x00403000 (2 pages: 0x00403000, 0x00404000)
+        rdata_size = 0x2000
+
+        data_rva = 0x5000
+        data_va = image_base + data_rva  # 0x00405000 (2 raw pages: 0x405000/0x406000 + 1 virtual .bss page: 0x407000)
+        data_raw_size = 0x2000
+        data_virt_size = 0x3000
+
+        text = bytearray(b"\xcc" * text_size)
+        rdata = bytearray(b"\x00" * rdata_size)
+        data = bytearray(b"\x00" * data_raw_size)
+
+        # Populate page 2 of .rdata (0x00404004) and page 2 of .data (0x00406008)
+        struct.pack_into("<I", rdata, 0x1004, 0xCAFEBABE)
+        struct.pack_into("<I", data, 0x1008, 0x12345678)
+
+        # 1. Dynamic .rdata page 2 read (0x00404004 — not statically visible as direct memory operand):
+        #   mov edx, rdata_va; add edx, 0x1000; mov eax, [edx + 4]; add eax, [esp + 4]; ret
+        f_rdata_va = text_va + 0x200
+        c1 = bytearray()
+        c1 += b"\xba" + struct.pack("<I", rdata_va)  # mov edx, 0x00403000
+        c1 += b"\x81\xc2\x00\x10\x00\x00"  # add edx, 0x1000
+        c1 += b"\x8b\x42\x04"  # mov eax, [edx + 4]
+        c1 += b"\x03\x44\x24\x04"  # add eax, [esp + 4]
+        c1 += b"\xc3"  # ret
+        text[0x200 : 0x200 + len(c1)] = c1
+
+        # 2. Dynamic initialized .data page 2 read+write (0x00406008):
+        #   mov edx, data_va; add edx, 0x1000; mov eax, [edx + 8]; add eax, [esp + 4];
+        #   mov [edx + 8], eax; add eax, [edx + 8]; ret
+        f_data_va = text_va + 0x300
+        c2 = bytearray()
+        c2 += b"\xba" + struct.pack("<I", data_va)  # mov edx, 0x00405000
+        c2 += b"\x81\xc2\x00\x10\x00\x00"  # add edx, 0x1000
+        c2 += b"\x8b\x42\x08"  # mov eax, [edx + 8]
+        c2 += b"\x03\x44\x24\x04"  # add eax, [esp + 4]
+        c2 += b"\x89\x42\x08"  # mov [edx + 8], eax
+        c2 += b"\x03\x42\x08"  # add eax, [edx + 8]
+        c2 += b"\xc3"  # ret
+        text[0x300 : 0x300 + len(c2)] = c2
+
+        # 3. Dynamic pure virtual .bss page 3 read+write (0x0040700C):
+        #   mov edx, data_va; add edx, 0x2000; mov eax, [edx + 12]; add eax, 0x77;
+        #   mov [edx + 12], eax; add eax, [esp + 4]; ret
+        f_bss_va = text_va + 0x400
+        c3 = bytearray()
+        c3 += b"\xba" + struct.pack("<I", data_va)  # mov edx, 0x00405000
+        c3 += b"\x81\xc2\x00\x20\x00\x00"  # add edx, 0x2000
+        c3 += b"\x8b\x42\x0c"  # mov eax, [edx + 12]
+        c3 += b"\x83\xc0\x77"  # add eax, 0x77
+        c3 += b"\x89\x42\x0c"  # mov [edx + 12], eax
+        c3 += b"\x03\x44\x24\x04"  # add eax, [esp + 4]
+        c3 += b"\xc3"  # ret
+        text[0x400 : 0x400 + len(c3)] = c3
+
+        disp = bytearray()
+        for target in (f_rdata_va, f_data_va, f_bss_va):
+            disp += b"\xe8" + _rel32(text_va + 0x20 + len(disp), target)
+        disp += b"\xc3"
+        text[0x20 : 0x20 + len(disp)] = disp
+
+        dos_hdr = bytearray(0x80)
+        dos_hdr[0:2] = b"MZ"
+        struct.pack_into("<I", dos_hdr, 0x3C, 0x80)
+        pe_sig = b"PE\x00\x00"
+        coff = struct.pack("<HHIIIHH", 0x014C, 3, 0, 0, 0, 0xE0, 0x0102)
+        opt = bytearray(0xE0)
+        struct.pack_into("<H", opt, 0, 0x010B)
+        struct.pack_into("<I", opt, 16, text_rva + 0x20)
+        struct.pack_into("<I", opt, 28, image_base)
+        struct.pack_into("<I", opt, 32, 0x1000)
+        struct.pack_into("<I", opt, 36, 0x200)
+        struct.pack_into("<HH", opt, 40, 5, 1)
+        struct.pack_into("<HH", opt, 48, 5, 1)
+        struct.pack_into("<I", opt, 56, 0x8000)  # SizeOfImage
+        struct.pack_into("<I", opt, 60, 0x200)
+        struct.pack_into("<H", opt, 68, 3)
+        struct.pack_into("<I", opt, 92, 16)
+
+        def sec_hdr(name: bytes, vsize: int, rva: int, raw_size: int, raw_ptr: int, chars: int) -> bytes:
+            return struct.pack("<8sIIIIIIHHI", name.ljust(8, b"\x00"), vsize, rva, raw_size, raw_ptr, 0, 0, 0, 0, chars)
+
+        raw_text_ptr = 0x200
+        raw_rdata_ptr = raw_text_ptr + text_size
+        raw_data_ptr = raw_rdata_ptr + rdata_size
+        sec_table = (
+            sec_hdr(b".text", text_size, text_rva, text_size, raw_text_ptr, 0x60000020)
+            + sec_hdr(b".rdata", rdata_size, rdata_rva, rdata_size, raw_rdata_ptr, 0x40000040)
+            + sec_hdr(b".data", data_virt_size, data_rva, data_raw_size, raw_data_ptr, 0xC0000040)
+        )
+        headers = (bytes(dos_hdr) + pe_sig + coff + bytes(opt) + sec_table).ljust(0x200, b"\x00")
+        pe_bytes = headers + bytes(text) + bytes(rdata) + bytes(data)
+
+        with tempfile.TemporaryDirectory(prefix="w2w_cfg_w48a_") as tmp:
+            tmp_path = Path(tmp)
+            pe_path = tmp_path / "synthetic_lazy_pages.exe"
+            pe_path.write_bytes(pe_bytes)
+            view = bulk_cfg_recovery.load_pe_view(pe_path)
+            md = Cs(CS_ARCH_X86, CS_MODE_32)
+            md.detail = True
+
+            # 1. Confirm all 3 functions FAIL prevalidation when lazy pages are disabled, and PASS when enabled!
+            with pefile.PE(data=pe_bytes, fast_load=True) as pe:
+                for va, expected_page in (
+                    (f_rdata_va, rdata_va + 0x1000),
+                    (f_data_va, data_va + 0x1000),
+                    (f_bss_va, data_va + 0x2000),
+                ):
+                    fn = bulk_cfg_recovery.build_cfg_function(view, va, md)
+                    self.assertTrue(fn.emittable, fn.reject_reason)
+                    local_rd = bulk_cfg_recovery._coalesce_rdata_slices(view, fn.rdata_reads)
+                    self.assertFalse(
+                        bulk_cfg_recovery._prevalidate_func_unicorn(pe, view, fn, {}, local_rd, allow_lazy_pages=False),
+                        f"{va:#x} should fail without lazy PE page discovery",
+                    )
+                    self.assertTrue(
+                        bulk_cfg_recovery._prevalidate_func_unicorn(pe, view, fn, {}, local_rd, allow_lazy_pages=True),
+                        f"{va:#x} should pass with lazy PE page discovery",
+                    )
+                    self.assertIn(expected_page, fn.lazy_pe_pages)
+
+            # 2. Emit declarative profile
+            prof_dir = tmp_path / "synth_lazy_profile"
+            emit_res = bulk_cfg_recovery.emit_cfg_profile(
+                pe_path,
+                "synth_lazy_profile",
+                prof_dir,
+                scan_mode="calls",
+                limit=10,
+            )
+            emitted_vas = {int(v, 16) for v in emit_res["vas"]}
+            self.assertIn(f_rdata_va, emitted_vas)
+            self.assertIn(f_data_va, emitted_vas)
+            self.assertIn(f_bss_va, emitted_vas)
+            self.assertGreaterEqual(emit_res["lazy_pe_pages"], 3)
+
+            prof_json = json.loads((prof_dir / "profile.json").read_bytes())
+            self.assertTrue(any(k.startswith("lazy_data_") for k in prof_json["data_regions"]))
+            self.assertTrue(any(k.startswith("lazy_bss_") for k in prof_json["buffers"]))
+
+            # 3. Verify run_profile.py --launches 3 BEFORE raising
+            env = verify_profiles_parallel.capture_vcvars32_env()
+            proc_pre = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SRC_RECON_DIR / "run_profile.py"),
+                    "--profile",
+                    str(prof_dir / "profile.json"),
+                    "--image",
+                    str(pe_path),
+                    "--out",
+                    str(tmp_path / "run_pre"),
+                    "--launches",
+                    "3",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(
+                proc_pre.returncode,
+                0,
+                f"run_profile (pre-raise) failed:\nSTDOUT:\n{proc_pre.stdout}\nSTDERR:\n{proc_pre.stderr}",
+            )
+
+            # 4. Raise to typed C++ and re-verify parity!
+            raise_rep = raise_cfg_to_typed_cpp.raise_profile_dir(prof_dir, prof_dir)
+            self.assertEqual(raise_rep["raised_functions"], 3)
+            self.assertEqual(raise_rep["fallback_functions"], 0)
+
+            proc_post = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(SRC_RECON_DIR / "run_profile.py"),
+                    "--profile",
+                    str(prof_dir / "profile.json"),
+                    "--image",
+                    str(pe_path),
+                    "--out",
+                    str(tmp_path / "run_post"),
+                    "--launches",
+                    "3",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(
+                proc_post.returncode,
+                0,
+                f"run_profile (post-raise) failed:\nSTDOUT:\n{proc_post.stdout}\nSTDERR:\n{proc_post.stderr}",
+            )
+
+            # 5. classify_widths -> 0 unknown
+            width_report = classify_widths.classify_files([prof_dir / "synth_lazy_profile.hpp"])
+            self.assertEqual(width_report["summary"]["field_counts"]["unknown"], 0)
+            self.assertEqual(width_report["summary"]["param_and_return_counts"]["unknown"], 0)
+
+            # 6. widen_x64 --check-only -> 0 violations
+            manifest_path = tmp_path / "widen_manifest.json"
+            manifest_path.write_text(
+                json.dumps(
+                    {
+                        "schema": "win2win.x64-widening-manifest.v1",
+                        "module": "synth_lazy_profile",
+                        "sources": [
+                            str(prof_dir / "synth_lazy_profile.hpp"),
+                            str(prof_dir / "synth_lazy_profile.cpp"),
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            widen_rep = widen_x64.run_widening(manifest_path, tmp_path / "widen_out", check_only=True)
+            self.assertEqual(len(widen_rep["rejected_violations"]), 0, json.dumps(widen_rep, indent=2))
+            self.assertTrue(widen_rep.get("x64_syntax_check_passed", False), json.dumps(widen_rep, indent=2))
+
+            # 7. MSVC /W4 /WX
+            cl_exe = shutil.which("cl.exe", path=env.get("PATH") or env.get("Path"))
+            self.assertIsNotNone(cl_exe)
+            w4_proc = subprocess.run(
+                [
+                    cl_exe,
+                    "/nologo",
+                    "/c",
+                    "/W4",
+                    "/WX",
+                    "/O2",
+                    "/EHsc",
+                    "/std:c++20",
+                    str(prof_dir / "synth_lazy_profile.cpp"),
+                    str(prof_dir / "fixture_entry.cpp"),
+                ],
+                cwd=str(tmp_path),
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+            self.assertEqual(w4_proc.returncode, 0, f"MSVC /W4 /WX failed:\n{w4_proc.stdout}\n{w4_proc.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()
