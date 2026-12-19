@@ -66,8 +66,9 @@ class TestWin2WinCLI(unittest.TestCase):
             "inspect-exports",
             "inspect-func",
             "trace-chain",
+            "export-project",
         ]
-        self.assertEqual(len(win2win.COMMANDS), 25)
+        self.assertEqual(len(win2win.COMMANDS), 26)
         for cmd in expected_commands:
             self.assertIn(cmd, out, msg=f"Missing subcommand '{cmd}' in --help")
 
@@ -253,6 +254,13 @@ class TestWin2WinCLI(unittest.TestCase):
             self.assertEqual(win2win.DELEGATED_SCRIPTS.get(cmd), rel_path)
             self.assertIn(cmd, win2win.SUBCOMMAND_DELEGATED)
 
+    def test_wave52a_export_project_mapping(self) -> None:
+        self.assertEqual(
+            win2win.DELEGATED_SCRIPTS.get("export-project"),
+            "tools/source-reconstruction/project_exporter.py",
+        )
+        self.assertNotIn("export-project", win2win.SUBCOMMAND_DELEGATED)
+
     def test_delegated_subcommand_help(self) -> None:
         subcommands = [
             "convert",
@@ -271,6 +279,7 @@ class TestWin2WinCLI(unittest.TestCase):
             "inspect-exports",
             "inspect-func",
             "trace-chain",
+            "export-project",
         ]
         if (REPO_ROOT / win2win.DELEGATED_SCRIPTS["build-x64"]).is_file():
             subcommands.append("build-x64")

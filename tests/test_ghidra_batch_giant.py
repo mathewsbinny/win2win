@@ -2022,6 +2022,180 @@ uint FUN_{vas['giant_leaf']:08x}(int *param_1, uint *param_2, float param_3)
                 )
                 self.assertEqual(p64.returncode, 0, msg=f"MSVC x64 failed:\n{p64.stdout}\n{p64.stderr}")
 
+    def test_wave52b_truncated_epilogue_chkstk_tail_thunk_stub_h2_and_narrow_ret(self) -> None:
+        """Wave 52B: truncated epilogue repair, MSVC 2005/2008 __chkstk, tail-thunk stdcall, STUB_H2 vtable, narrow ret."""
+        image_base = 0x00400000
+        sec_align = 0x1000
+        file_align = 0x200
+        text_size = 0x1000
+        text = bytearray(b"\xcc" * text_size)
+
+        # 1. MSVC 2005/2008 __chkstk at 0x00401020:
+        #    push ecx; lea ecx, [esp+4]; sub ecx, eax; sbb eax, eax; not eax; and ecx, eax; ret
+        chkstk_off = 0x020
+        chkstk_va = image_base + 0x1000 + chkstk_off
+        chkstk_code = b"\x51\x8d\x4c\x24\x04\x2b\xc8\x1b\xc0\xf7\xd0\x23\xc8\xc3"
+        text[chkstk_off : chkstk_off + len(chkstk_code)] = chkstk_code
+
+        # 2. Target stdcall callee at 0x00401080 (`ret 8`) and this-adjuster tail thunk at 0x00401050:
+        #    test ecx, ecx; je +5; add ecx, -4; jmp 0x401080; xor ecx, ecx; jmp 0x401080
+        target_off = 0x080
+        target_va = image_base + 0x1000 + target_off
+        text[target_off : target_off + 3] = b"\xc2\x08\x00"  # ret 8
+
+        thunk_off = 0x050
+        thunk_va = image_base + 0x1000 + thunk_off
+        # 0x401050: 85 c9 (test ecx,ecx)
+        # 0x401052: 74 08 (je +8 -> 0x40105c)
+        # 0x401054: 83 c1 fc (add ecx, -4)
+        # 0x401057: e9 rel32 (jmp 0x401080: rel = 0x401080 - 0x40105c = 0x24)
+        # 0x40105c: 31 c9 (xor ecx, ecx)
+        # 0x40105e: e9 rel32 (jmp 0x401080: rel = 0x401080 - 0x401063 = 0x1d)
+        thunk_code = (
+            b"\x85\xc9\x74\x08\x83\xc1\xfc"
+            + b"\xe9" + struct.pack("<i", target_va - (thunk_va + 12))
+            + b"\x31\xc9"
+            + b"\xe9" + struct.pack("<i", target_va - (thunk_va + 19))
+        )
+        text[thunk_off : thunk_off + len(thunk_code)] = thunk_code
+
+        # 3. Pointer-returning callee stub at 0x004010A0 (`ret`)
+        ptr_callee_off = 0x0A0
+        ptr_callee_va = image_base + 0x1000 + ptr_callee_off
+        text[ptr_callee_off : ptr_callee_off + 1] = b"\xc3"
+
+        # 4. Main function at 0x00401100 (narrow char return with dirty upper EAX bits!):
+        #    Calls __chkstk (0x401020) for 0x1000 stack, calls tail thunk (0x401050, stdcall 8),
+        #    calls ptr_callee (0x4010A0) -> 2-hop STUB_H2 vtable call `[eax] -> [edi] -> [edx+0x18]`,
+        #    stores 0x42 into [param_1], sets eax=0x2fffe000 (dirty upper bits, AL=0), cleans stack, `ret 4`!
+        fn_off = 0x100
+        fn_va = image_base + 0x1000 + fn_off
+        code = bytearray()
+        # mov eax, 0x1000; call chkstk_va
+        code += b"\xb8\x00\x10\x00\x00"
+        code += b"\xe8" + struct.pack("<i", chkstk_va - (fn_va + len(code) + 5))
+        # push 0; push 0; call thunk_va (stdcall 8)
+        code += b"\x6a\x00\x6a\x00"
+        code += b"\xe8" + struct.pack("<i", thunk_va - (fn_va + len(code) + 5))
+        # call ptr_callee_va -> eax = stub_ret_buf (0x2fffe000)
+        code += b"\xe8" + struct.pack("<i", ptr_callee_va - (fn_va + len(code) + 5))
+        # mov edi, [eax]; mov edx, [edi]; mov eax, [edx + 0x18]; call eax (STUB_H2 vtable!)
+        code += b"\x8b\x38\x8b\x17\x8b\x42\x18\xff\xd0"
+        # mov ecx, [esp + 0x1004]; mov dword ptr [ecx], 0x42
+        code += b"\x8b\x8c\x24\x04\x10\x00\x00\xc7\x01\x42\x00\x00\x00"
+        # mov eax, 0x2fffe000 (dirty upper 24 bits, AL = 0!)
+        code += b"\xb8\x00\xe0\xff\x2f"
+        # add esp, 0x1000
+        code += b"\x81\xc4\x00\x10\x00\x00"
+        trunc_size = len(code)  # Truncate right BEFORE `ret 4`!
+        code += b"\xc2\x04\x00"  # ret 4 (3 bytes chopped off by Ghidra getNumAddresses()!)
+        full_size = len(code)
+        text[fn_off : fn_off + full_size] = code
+
+        dos = bytearray(0x80)
+        dos[0:2] = b"MZ"
+        struct.pack_into("<I", dos, 0x3C, 0x80)
+        pe_sig = b"PE\x00\x00"
+        coff = struct.pack("<HHIIIHH", 0x014C, 1, 0, 0, 0, 0xE0, 0x0102)
+        opt = struct.pack(
+            "<HBBIIIIIIIIIHHHHHHIIIIHHIIIIII",
+            0x010B, 14, 0, text_size, 0, 0,
+            0x1000, 0x1000, 0x2000, image_base, sec_align, file_align,
+            6, 0, 0, 0, 6, 0, 0, 0x2000, file_align, 0, 3, 0,
+            0x100000, 0x1000, 0x100000, 0x1000, 0, 16,
+        ) + (b"\x00" * (16 * 8))
+        sec_hdr = struct.pack(
+            "<8sIIIIIIHHI", b".text\x00\x00\x00", text_size, 0x1000, text_size, 0x200, 0, 0, 0, 0, 0x60000020
+        )
+        headers = bytearray(dos + pe_sig + coff + opt + sec_hdr)
+        headers.extend(b"\x00" * (file_align - len(headers)))
+        pe_bytes = bytes(headers + text)
+
+        raw_c = f"""
+char FUN_{fn_va:08x}(int *param_1)
+{{
+    int **ppiVar1;
+    func_0x{chkstk_va:08x}();
+    func_0x{thunk_va:08x}(0, 0);
+    ppiVar1 = (int **)func_0x{ptr_callee_va:08x}();
+    (**(code **)(*(int *)*ppiVar1 + 0x18))();
+    *param_1 = 0x42;
+    return '\\0';
+}}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            pe_path = tmp_path / "synth_w52b.exe"
+            pe_path.write_bytes(pe_bytes)
+
+            import pefile
+            with pefile.PE(data=pe_bytes, fast_load=True) as pe:
+                self.assertTrue(gbg._is_chkstk_callee(pe, image_base, chkstk_va))
+                self.assertEqual(gbg._detect_callee_stdcall_bytes(pe, image_base, thunk_va), 8)
+                self.assertEqual(
+                    gbg._repair_truncated_function_size(pe, image_base, image_base + 0x2000, fn_va, trunc_size),
+                    full_size,
+                )
+                self.assertEqual(
+                    gbg._repair_truncated_function_size(pe, image_base, image_base + 0x2000, fn_va, full_size),
+                    full_size,
+                )
+
+            decomp_json = {
+                "schema": gbg.DECOMP_SCHEMA,
+                "tool_version": "12.1.4-mock",
+                "functions": [{
+                    "va": f"0x{fn_va:08x}",
+                    "size": trunc_size,
+                    "calling_convention": "__stdcall",
+                    "return_type": "char",
+                    "params": [{"name": "param_1", "type": "int *", "storage": "Stack[0x4]:4"}],
+                    "decompiled_c": raw_c,
+                    "status": "ok",
+                    "error": None,
+                }],
+            }
+            prof_dir = tmp_path / "synth_w52b_prof"
+            gbg.emit_profile_from_decomp(
+                decomp_json,
+                image_path=pe_path,
+                out_dir=prof_dir,
+                profile_name="synth_w52b_prof",
+                zero_seed_scratch=True,
+                lazy_page_probe=True,
+            )
+            prof = json.loads((prof_dir / "profile.json").read_bytes())
+            # 1. Truncated epilogue repaired to full_size & stdcall cleanup detected as 8 (4 + 4)
+            reg = prof["regions"][f"ghidra_giant_{fn_va:08x}"]
+            self.assertEqual(int(reg["end"], 16) - int(reg["start"], 16), full_size)
+            self.assertEqual(prof["scenarios"][0]["calls"][0]["expected_cleanup"], 8)
+            # 2. MSVC 2005/2008 __chkstk got code_hex stub, tail thunk got stdcall_bytes=8
+            self.assertIn("code_hex", prof["stubs"][f"func_0x{chkstk_va:08x}"])
+            self.assertEqual(prof["stubs"][f"func_0x{thunk_va:08x}"]["stdcall_bytes"], 8)
+            # 3. STUB_H2 vtable slot seeded at 0x2fffec18
+            mw_vas = {int(m["va"], 16) for m in prof["scenarios"][0]["memory_writes"]}
+            self.assertIn(0x2FFFEC18, mw_vas)
+            # 4. Narrow `char` return skipped raw 32-bit `call_return` extraction -> uses `buffer_u32`
+            self.assertEqual(prof["extract"][0]["kind"], "buffer_u32")
+
+            # 5. End-to-end Unicorn-vs-Native behavioral verification!
+            msvc32 = _find_msvc_x86_env()
+            if msvc32 is not None:
+                out_dir = tmp_path / "run_out"
+                run_res = subprocess.run(
+                    [
+                        sys.executable,
+                        str(SRC_RECON_DIR / "run_profile.py"),
+                        "--profile", str(prof_dir / "profile.json"),
+                        "--image", str(pe_path),
+                        "--out", str(out_dir),
+                        "--launches", "2",
+                    ],
+                    env=msvc32,
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(run_res.returncode, 0, msg=f"run_profile failed:\n{run_res.stdout}\n{run_res.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

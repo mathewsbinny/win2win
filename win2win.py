@@ -155,6 +155,11 @@ COMMANDS: tuple[tuple[str, str | None, str], ...] = (
         "tools/source-reconstruction/native_inspector.py",
         "Walk call-graph chains from a start VA tagging RECOVERED, IAT, and UNRECOVERED_BLOCKER",
     ),
+    (
+        "export-project",
+        "tools/source-reconstruction/project_exporter.py",
+        "Export verified profiles into a dual-arch Win32 x86 + Native AMD64 x64 CMake project",
+    ),
 )
 
 DEMO_SCRIPT_REL = "demo/quickstart_demo.py"

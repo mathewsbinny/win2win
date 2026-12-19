@@ -2456,8 +2456,8 @@ def _is_chkstk_callee(pe: pefile.PE, image_base: int, callee_va: int) -> bool:
         return False
     md = Cs(CS_ARCH_X86, CS_MODE_32)
     md.detail = True
-    insns = list(md.disasm(code, callee_va))[:6]
-    # Classic MSVC x86 __chkstk: `push ecx; lea ecx, [esp + 4]; cmp eax, 0x1000`
+    insns = list(md.disasm(code, callee_va))[:8]
+    # Classic MSVC 2010+ x86 __chkstk: `push ecx; lea ecx, [esp + 4]; cmp eax, 0x1000`
     # or `push ecx; cmp eax, 0x1000`
     has_push_ecx = any(i.mnemonic == "push" and i.op_str == "ecx" for i in insns[:2])
     has_cmp_4k = any(
@@ -2469,7 +2469,116 @@ def _is_chkstk_callee(pe: pefile.PE, image_base: int, callee_va: int) -> bool:
         and int(i.operands[1].imm) == 0x1000
         for i in insns[:5]
     )
-    return has_push_ecx and has_cmp_4k
+    if has_push_ecx and has_cmp_4k:
+        return True
+    # MSVC 2005/2008 x86 __chkstk: `push ecx; lea ecx, [esp + 4]; sub ecx, eax; sbb eax, eax; ...`
+    has_lea_ecx_esp = any(
+        i.mnemonic == "lea"
+        and len(i.operands) == 2
+        and i.operands[0].type == X86_OP_REG
+        and i.reg_name(i.operands[0].reg) == "ecx"
+        and i.operands[1].type == X86_OP_MEM
+        and i.operands[1].mem.base != 0
+        and i.reg_name(i.operands[1].mem.base) == "esp"
+        for i in insns[:3]
+    )
+    has_sub_ecx_eax = any(
+        i.mnemonic == "sub"
+        and len(i.operands) == 2
+        and i.operands[0].type == X86_OP_REG
+        and i.reg_name(i.operands[0].reg) == "ecx"
+        and i.operands[1].type == X86_OP_REG
+        and i.reg_name(i.operands[1].reg) == "eax"
+        for i in insns[:4]
+    )
+    return has_push_ecx and has_lea_ecx_esp and has_sub_ecx_eax
+
+
+def _repair_truncated_function_size(
+    pe: pefile.PE,
+    image_base: int,
+    text_va_end: int,
+    va: int,
+    size: int,
+    max_extend: int = 512,
+) -> int:
+    """Repair a Ghidra `getNumAddresses()` span truncated before its real epilogue `ret`.
+
+    Ghidra's `func.getBody().getNumAddresses()` excludes internal alignment/jump-table gaps,
+    so `va + size` can fall short of the final `ret`/`ret imm16` instruction. When `va + size`
+    does not already end at `int3` padding or a clean terminator without forward branches past
+    `va + size`, extend up to the last valid instruction before `int3`/zero padding.
+    """
+    if Cs is None or size <= 0:
+        return size
+    rva = va - image_base
+    if rva < 0:
+        return size
+    end_va = va + size
+    if end_va >= text_va_end:
+        return size
+    try:
+        b_after = pe.get_data(end_va - image_base, 1)
+    except Exception:
+        return size
+    if not b_after or b_after[0] == 0xCC:
+        return size
+
+    ext_cap = min(max_extend, text_va_end - end_va)
+    if ext_cap <= 0:
+        return size
+    try:
+        full_code = pe.get_data(rva, size + ext_cap)
+    except Exception:
+        return size
+    if len(full_code) <= size:
+        return size
+
+    md = Cs(CS_ARCH_X86, CS_MODE_32)
+    md.detail = True
+    insns = list(md.disasm(full_code, va))
+    if not insns:
+        return size
+
+    last_in_orig = None
+    has_fwd_branch_past_end = False
+    for insn in insns:
+        if insn.address < end_va:
+            last_in_orig = insn
+            if insn.mnemonic.startswith("j") and insn.operands and insn.operands[0].type == X86_OP_IMM:
+                tgt = insn.operands[0].imm & 0xFFFFFFFF
+                if end_va <= tgt < end_va + ext_cap:
+                    has_fwd_branch_past_end = True
+        else:
+            break
+
+    if (
+        last_in_orig is not None
+        and (last_in_orig.address + last_in_orig.size) == end_va
+        and last_in_orig.mnemonic in ("ret", "retn", "jmp", "int3", "ud2")
+        and not has_fwd_branch_past_end
+    ):
+        return size
+
+    # Walk forward past `end_va` until `int3` padding, zero-padding (`00 00`), or a `ret` followed by `nop`.
+    new_end = end_va
+    saw_terminator = False
+    for insn in insns:
+        if insn.address + insn.size <= end_va:
+            continue
+        if insn.mnemonic == "int3":
+            break
+        if insn.mnemonic == "add" and bytes(insn.bytes) == b"\x00\x00":
+            break
+        if saw_terminator and insn.mnemonic == "nop":
+            break
+        new_end = insn.address + insn.size
+        if insn.mnemonic in ("ret", "retn", "jmp", "ud2"):
+            saw_terminator = True
+
+    if new_end > end_va and (saw_terminator or has_fwd_branch_past_end):
+        return new_end - va
+    return size
 
 
 def _detect_live_in_ecx(raw_code: bytes, va: int) -> bool:
@@ -2613,6 +2722,7 @@ def _x86_discover_ptr_fields(
     stub_ret_hop1: set[int] = set()
     stub_ret_hop2: set[int] = set()
     stub_ret_vtable_calls: dict[int, int] = {}
+    stub_ret_h2_vtable_calls: dict[int, int] = {}
     discovered_ptr_ret_vas: set[int] = set()
     vtable_ptr_ret_keys: set[tuple[Any, ...]] = set()
     known_ptr_ret_vas = ptr_ret_callee_vas or set()
@@ -2773,6 +2883,12 @@ def _x86_discover_ptr_fields(
                     if voff not in stub_ret_vtable_calls:
                         stub_ret_vtable_calls[voff] = call_stdcall
                     vt_key_hit = ("STUB", voff)
+                elif st is not None and st[0] == "STUB_H2" and 0 <= voff < 0x400 and (voff % 4) == 0:
+                    _add_s1(st[1])
+                    _add_s2(st[2])
+                    if voff not in stub_ret_h2_vtable_calls:
+                        stub_ret_h2_vtable_calls[voff] = call_stdcall
+                    vt_key_hit = ("STUB_H2", voff)
             elif ops and ops[0].type == X86_OP_REG:
                 rname = insn.reg_name(ops[0].reg)
                 st = reg_state.get(rname)
@@ -2793,6 +2909,12 @@ def _x86_discover_ptr_fields(
                     if st[2] not in stub_ret_vtable_calls:
                         stub_ret_vtable_calls[st[2]] = call_stdcall
                     vt_key_hit = ("STUB", st[2])
+                elif st is not None and st[0] == "STUB_H3" and 0 <= st[3] < 0x400 and (st[3] % 4) == 0:
+                    _add_s1(st[1])
+                    _add_s2(st[2])
+                    if st[3] not in stub_ret_h2_vtable_calls:
+                        stub_ret_h2_vtable_calls[st[3]] = call_stdcall
+                    vt_key_hit = ("STUB_H2", st[3])
 
             # Check for `mov eax, imm>=0x1000; call __chkstk` which adjusts esp and preserves regs
             if idx > 0 and insns[idx - 1].mnemonic == "mov" and len(insns[idx - 1].operands) == 2:
@@ -2937,7 +3059,7 @@ def _x86_discover_ptr_fields(
                         elif st[0] == "STUB_H2":
                             _add_s1(st[1])
                             _add_s2(st[2])
-                            reg_state.pop(dname, None)
+                            reg_state[dname] = ("STUB_H3", st[1], st[2], disp)
                         else:
                             reg_state.pop(dname, None)
                 else:
@@ -2977,6 +3099,7 @@ def _x86_discover_ptr_fields(
             "stub_ret_hop1": sorted(stub_ret_hop1)[:16],
             "stub_ret_hop2": sorted(stub_ret_hop2)[:8],
             "stub_ret_vtable_calls": sorted(stub_ret_vtable_calls.items()),
+            "stub_ret_h2_vtable_calls": sorted(stub_ret_h2_vtable_calls.items()),
             "discovered_ptr_ret_vas": discovered_ptr_ret_vas,
             "vtable_ptr_ret_keys": vtable_ptr_ret_keys,
         })
@@ -3281,7 +3404,11 @@ def _detect_callee_stdcall_bytes(pe: pefile.PE, image_base: int, callee_va: int)
     md = Cs(CS_ARCH_X86, CS_MODE_32)
     md.detail = True
     cur_va = callee_va
-    for _hop in range(2):
+    visited: set[int] = set()
+    for _hop in range(3):
+        if cur_va in visited:
+            return 0
+        visited.add(cur_va)
         rva = cur_va - image_base
         if rva < 0:
             return 0
@@ -3294,11 +3421,13 @@ def _detect_callee_stdcall_bytes(pe: pefile.PE, image_base: int, callee_va: int)
         insns = list(md.disasm(code, cur_va))
         if not insns:
             return 0
-        # Follow 1-hop `jmp rel32` thunk
+        # Follow direct `jmp rel32` thunk at entry
         first = insns[0]
-        if _hop == 0 and first.mnemonic == "jmp" and first.operands and first.operands[0].type == X86_OP_IMM:
+        if first.mnemonic == "jmp" and first.operands and first.operands[0].type == X86_OP_IMM:
             cur_va = first.operands[0].imm & 0xFFFFFFFF
             continue
+        tail_jmp_candidates: list[int] = []
+        block_end_va = cur_va
         for insn in insns:
             if insn.mnemonic == "ret":
                 if insn.operands and insn.operands[0].type == X86_OP_IMM:
@@ -3307,7 +3436,22 @@ def _detect_callee_stdcall_bytes(pe: pefile.PE, image_base: int, callee_va: int)
                         return val
                 return 0
             if insn.mnemonic == "int3":
+                block_end_va = insn.address
                 break
+            block_end_va = insn.address + insn.size
+            if (
+                insn.mnemonic == "jmp"
+                and insn.operands
+                and insn.operands[0].type == X86_OP_IMM
+            ):
+                tail_jmp_candidates.append(insn.operands[0].imm & 0xFFFFFFFF)
+        tail_jmp_target = next(
+            (t for t in tail_jmp_candidates if not (cur_va <= t < block_end_va)),
+            None,
+        )
+        if tail_jmp_target is not None:
+            cur_va = tail_jmp_target
+            continue
         return 0
     return 0
 
@@ -3584,6 +3728,7 @@ def emit_profile_from_decomp(
     stub_ret_hop1_all: set[int] = set()
     stub_ret_hop2_all: set[int] = set()
     stub_ret_vt_all: dict[int, int] = {}
+    stub_ret_h2_vt_all: dict[int, int] = {}
     x86_only_stubs: dict[str, dict[str, Any]] = {}
     vtable_stubs: dict[str, dict[str, Any]] = {}
     profile_imports: dict[str, dict[str, Any]] = {}
@@ -3620,6 +3765,7 @@ def emit_profile_from_decomp(
             size = int(m_entry.get("size") or fn.get("size") or 0)
             if size <= 0:
                 continue
+            size = _repair_truncated_function_size(pe, image_base, text_va_end, va, size)
 
             rva = va - image_base
             raw_code = pe.get_data(rva, size)
@@ -3743,6 +3889,9 @@ def emit_profile_from_decomp(
                 for voff, sb in (x86_ext.get("stub_ret_vtable_calls") or ()):
                     if voff not in stub_ret_vt_all:
                         stub_ret_vt_all[voff] = sb
+                for voff, sb in (x86_ext.get("stub_ret_h2_vtable_calls") or ()):
+                    if voff not in stub_ret_h2_vt_all:
+                        stub_ret_h2_vt_all[voff] = sb
                 if x86_ptr_args:
                     # Promote any 32-bit int/uint stack parameter that x86 dataflow proved is dereferenced
                     new_params: list[tuple[str, str, bool, bool]] = []
@@ -3849,6 +3998,24 @@ def emit_profile_from_decomp(
                 cleanup = 0
             expected_cleanup = 4 + cleanup
 
+            is_narrow_ret = ret_type in (
+                "std::uint8_t",
+                "std::int8_t",
+                "char",
+                "bool",
+                "std::uint16_t",
+                "std::int16_t",
+            )
+            ptr_pnames_ret = {pn for _pt, pn, is_ptr, _ir in params_norm if is_ptr}
+            returns_ptr_param = bool(
+                ptr_pnames_ret
+                and re.search(
+                    rf"\breturn\s+(?:{'|'.join(re.escape(p) for p in sorted(ptr_pnames_ret, key=len, reverse=True))})\s*;",
+                    body,
+                )
+            )
+            skip_eax_extract = bool(is_void or was_ptr_ret or is_narrow_ret or returns_ptr_param)
+
             regions[c_name] = {
                 "start": f"0x{va:08x}",
                 "end": f"0x{va + size:08x}",
@@ -3861,6 +4028,7 @@ def emit_profile_from_decomp(
                 "ret_type": ret_type,
                 "is_void": is_void,
                 "was_ptr_ret": was_ptr_ret,
+                "skip_eax_extract": skip_eax_extract,
                 "params": params_norm,
                 "calling_convention": calling_conv,
                 "live_in_ecx": live_in_ecx,
@@ -3980,6 +4148,8 @@ def emit_profile_from_decomp(
             stub_ret_ptr_seeds.append((stub_ret_sub_off + s2_off, stub_ret_leaf_off))
         for v_off, stdcall_b in sorted(stub_ret_vt_all.items()):
             stub_ret_vt_seeds.append((stub_ret_sub_off + v_off, _get_vtable_stub_va(stdcall_b, False)))
+        for v_off, stdcall_b in sorted(stub_ret_h2_vt_all.items()):
+            stub_ret_vt_seeds.append((stub_ret_leaf_off + v_off, _get_vtable_stub_va(stdcall_b, False)))
 
     # Emit <profile_name>.cpp (MSVC /W4 /WX clean!)
     cpp_path = out_dir / f"{profile_name}.cpp"
@@ -4077,7 +4247,7 @@ def emit_profile_from_decomp(
         "",
         "#ifdef _MSC_VER",
         "#pragma warning(push)",
-        "#pragma warning(disable: 4018 4101 4102 4146 4189 4244 4305 4308 4309 4389 4554 4702 4723)",
+        "#pragma warning(disable: 4018 4101 4102 4146 4189 4244 4305 4308 4309 4319 4389 4554 4702 4723)",
         "#endif",
         "",
         *cpp_defs,
@@ -4097,7 +4267,7 @@ def emit_profile_from_decomp(
     extract: list[dict[str, Any]] = []
     void_extract_word_off = 256 if (zero_seed_scratch and acyclic_ptr_seed and per_fn_bytes >= 0x4000) else 0
     for idx, fn in enumerate(emitted_funcs):
-        if not fn["is_void"] and not fn.get("was_ptr_ret"):
+        if not fn["skip_eax_extract"]:
             extract.append({"kind": "call_return", "index": idx})
     if not extract:
         seeded_words_fn0 = {off // 4 for off in (emitted_funcs[0]["ptr_field_offsets"] if emitted_funcs else ())}
@@ -4210,8 +4380,8 @@ def emit_profile_from_decomp(
 
     # Emit fixture_entry.cpp
     fixture_calls: list[str] = []
-    no_scalar_returns = all(fn["is_void"] or fn.get("was_ptr_ret") for fn in emitted_funcs)
-    record_len = 4 if no_scalar_returns else max(1, sum(1 for fn in emitted_funcs if not fn["is_void"] and not fn.get("was_ptr_ret")))
+    no_scalar_returns = all(fn["skip_eax_extract"] for fn in emitted_funcs)
+    record_len = 4 if no_scalar_returns else max(1, sum(1 for fn in emitted_funcs if not fn["skip_eax_extract"]))
 
     for f_idx, fn in enumerate(emitted_funcs):
         fn_scratch_expr = "g_scratch" if f_idx == 0 else f"(g_scratch + {f_idx * per_fn_words}u)"
@@ -4233,8 +4403,8 @@ def emit_profile_from_decomp(
                 else:
                     arg_exprs.append(f"static_cast<{pt}>({base_expr})")
         call_str = f"{fn['name']}({', '.join(arg_exprs)})"
-        if fn["is_void"] or fn.get("was_ptr_ret"):
-            fixture_calls.append(f"    (void){call_str};" if fn.get("was_ptr_ret") else f"    {call_str};")
+        if fn["skip_eax_extract"]:
+            fixture_calls.append(f"    {call_str};" if fn["is_void"] else f"    (void){call_str};")
         else:
             fixture_calls.append(f"    g_record[out_idx++] = static_cast<std::uint32_t>({call_str});")
 
